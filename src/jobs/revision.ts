@@ -48,12 +48,31 @@ export type RejectedResult = {
 
 export type SubmitResult = AcceptedAck | ConflictResult | RejectedResult;
 
+/** Who made a saved change: a person in the app, or an agent through the CLI or MCP server. */
+export type Actor = { kind: 'person' | 'agent'; label?: string };
+
+export type HistoryEntry = {
+  opId: string;
+  revision: number;
+  /** Absent on entries saved before actor attribution existed. */
+  actor?: Actor;
+  /** Catalog operation that made this revision. Absent on older entries. */
+  operation?: string;
+  at?: string;
+};
+
 export type ServerJob = {
   revision: number;
   snapshot: JobSnapshot;
   operations: Record<string, { contentHash: string; ack: AcceptedAck }>;
-  history: { opId: string; revision: number }[];
+  history: HistoryEntry[];
+  /** Saved snapshot of every revision, keyed by revision number. Absent on jobs saved before revisions were kept. */
+  snapshots?: Record<string, JobSnapshot>;
+  createdBy?: Actor;
+  createdAt?: string;
 };
+
+export type WriteMeta = { actor: Actor; operation: string; at: string };
 
 export type LocalSaveState = 'local' | 'synced' | 'offline' | 'conflict' | 'damaged';
 
@@ -499,14 +518,26 @@ export function canonicalJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
-export function createServerJob(snapshot: JobSnapshot): ServerJob {
-  return { revision: 1, snapshot: structuredClone(snapshot), operations: {}, history: [] };
+export function createServerJob(snapshot: JobSnapshot, meta?: { actor: Actor; at: string }): ServerJob {
+  const job: ServerJob = {
+    revision: 1,
+    snapshot: structuredClone(snapshot),
+    operations: {},
+    history: [],
+    snapshots: { 1: structuredClone(snapshot) },
+  };
+  if (meta) {
+    job.createdBy = meta.actor;
+    job.createdAt = meta.at;
+  }
+  return job;
 }
 
 export function submitSnapshot(
   job: ServerJob,
   request: { opId: string; baseRevision: number; snapshot: JobSnapshot },
   contentHash: string,
+  meta?: WriteMeta,
 ): { job: ServerJob; result: SubmitResult } {
   const existing = job.operations[request.opId];
   if (existing) {
@@ -540,12 +571,17 @@ export function submitSnapshot(
     contentHash,
     stable: true,
   };
+  const entry: HistoryEntry = meta
+    ? { opId: request.opId, revision, actor: meta.actor, operation: meta.operation, at: meta.at }
+    : { opId: request.opId, revision };
   return {
     job: {
+      ...job,
       revision,
       snapshot: structuredClone(request.snapshot),
       operations: { ...job.operations, [request.opId]: { contentHash, ack } },
-      history: [...job.history, { opId: request.opId, revision }],
+      history: [...job.history, entry],
+      snapshots: { ...(job.snapshots ?? {}), [revision]: structuredClone(request.snapshot) },
     },
     result: ack,
   };

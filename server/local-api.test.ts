@@ -90,3 +90,52 @@ test('a foreign origin is refused before the temp store changes', async () => {
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('the operations route runs the catalog with a named actor, and the app routes record a person', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-local-api-'));
+  const store = createJobStore(directory);
+  const server = createServer((request, response) => {
+    handleApi(store, request, response).catch(() => {
+      response.writeHead(500, { 'content-type': 'application/json' });
+      response.end('{}');
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  const base = `http://127.0.0.1:${address && typeof address === 'object' ? address.port : 0}`;
+  const post = (path: string, body: unknown) => fetch(`${base}${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  try {
+    const catalog = await (await fetch(`${base}/api/operations`)).json() as { operations: Array<{ name: string; http: string[] }> };
+    assert.equal(catalog.operations.find((item) => item.name === 'job.read')?.http.includes('GET /api/jobs/:jobId'), true);
+    const noActor = await post('/api/operations/job.read', { input: { jobId: 'SYN-JOB-1' } });
+    assert.equal(noActor.status, 400);
+    const unknownOperation = await post('/api/operations/job.delete', { input: {}, actor: { kind: 'agent' } });
+    assert.equal(unknownOperation.status, 404);
+    const created = await post('/api/jobs', { jobId: 'SYN-JOB-1', snapshot: snapshot('Synthetic Customer') });
+    assert.equal(created.status, 200);
+    const badSnapshot = await post('/api/jobs/SYN-JOB-1/draft', { opId: 'op-bad', baseRevision: 1, snapshot: { ...snapshot('Synthetic Customer'), documents: 'none' } });
+    assert.equal(badSnapshot.status, 400);
+    assert.equal(((await badSnapshot.json()) as { error: string }).error, 'invalid_snapshot');
+    const saved = await post('/api/jobs/SYN-JOB-1/draft', { opId: 'op-person', baseRevision: 1, snapshot: snapshot('Synthetic Customer Two') });
+    assert.equal(saved.status, 200);
+    const missingBase = await post('/api/operations/job.update_details', { input: { jobId: 'SYN-JOB-1', requestId: 'req-1', customerName: 'x' }, actor: { kind: 'agent' } });
+    assert.equal(missingBase.status, 428);
+    const stale = await post('/api/operations/job.update_details', { input: { jobId: 'SYN-JOB-1', baseRevision: 1, requestId: 'req-1', customerName: 'x' }, actor: { kind: 'agent' } });
+    assert.equal(stale.status, 409);
+    const read = await post('/api/operations/job.read', { input: { jobId: 'SYN-JOB-1' }, actor: { kind: 'agent', label: 'Synthetic agent' } });
+    assert.equal(read.status, 200);
+    const answer = await read.json() as { ok: boolean; result: { revision: number; createdBy: { kind: string }; history: Array<{ actor: { kind: string }; operation: string }> } };
+    assert.equal(answer.ok, true);
+    assert.equal(answer.result.revision, 2);
+    assert.deepEqual(answer.result.createdBy, { kind: 'person' });
+    assert.deepEqual(answer.result.history.map((entry) => [entry.actor.kind, entry.operation]), [['person', 'job.save_snapshot']]);
+  } finally {
+    server.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

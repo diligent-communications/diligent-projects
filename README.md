@@ -23,3 +23,7 @@ npm run preview
 Estimate charges round half-up to the nearest cent. That is the current synthetic default, not a final pricing policy.
 
 Tax, signatures, billing issuance, production storage, and the final estimate grid are outside this slice.
+
+## Agent access: CLI and MCP
+
+Every shipped Estimate operation is in one operation catalog, `server/operations.ts`. The local API, the `projects` CLI (`npm run projects -- help`) and the MCP server (`npm run mcp`) all run operations through it, with the same validation, revision checks, idempotent retries and person-or-agent history. Start `npm run api` first. [docs/AGENT_OPERATIONS.md](docs/AGENT_OPERATIONS.md) has usage and the app, HTTP, CLI and MCP parity checklist.
