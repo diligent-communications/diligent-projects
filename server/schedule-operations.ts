@@ -352,7 +352,7 @@ export const scheduleOperations: readonly OperationDefinition[] = [
     name: 'schedule.anchor.set',
     tool: 'schedule_anchor_set',
     title: 'Set the job start date',
-    description: 'Set the job start date that tasks without a predecessor start from. Dependency-driven tasks move with it; pinned tasks keep their firm dates. A confirmed task whose start moves keeps its contractor and becomes tentative.',
+    description: 'Set the job start date that tasks without a predecessor start from. Dependency-driven tasks move with it; pinned tasks keep their firm dates, and a task marked done keeps its dates and confirmation. A confirmed task whose start moves keeps its contractor and becomes tentative.',
     access: 'write',
     revisioned: true,
     idempotent: true,
@@ -371,7 +371,7 @@ export const scheduleOperations: readonly OperationDefinition[] = [
   taskWrite(
     'schedule.task.start',
     'Move a task start',
-    'Move a task to a firm start date (the phone Start quick edit). This pins the task: scheduleMode becomes pinned. Projected finish is recalculated from the current duration over workdays; later tasks that follow it move too. Any confirmed task whose start moves keeps its contractor and becomes tentative.',
+    'Move a task to a firm start date (the phone Start quick edit). This pins the task: scheduleMode becomes pinned. Projected finish is recalculated from the current duration over workdays; later open tasks that follow it move too; a task marked done stays where it is. Any confirmed task whose start moves keeps its contractor and becomes tentative.',
     'Schedule sheet Start, phone Start quick edit',
     { start: dateField('New start date, YYYY-MM-DD.') },
     ['start'],
@@ -380,7 +380,7 @@ export const scheduleOperations: readonly OperationDefinition[] = [
   taskWrite(
     'schedule.task.duration',
     'Set a task duration',
-    'Set a task duration in workdays. Start stays; projected finish and later dependent tasks move.',
+    'Set a task duration in workdays. Start stays; projected finish and later open dependent tasks move (a task marked done stays where it is).',
     'Schedule sheet Days',
     { durationDays: { type: 'integer', minimum: 1, description: 'Duration in workdays, 1 to 999.' } },
     ['durationDays'],
@@ -450,7 +450,7 @@ export const scheduleOperations: readonly OperationDefinition[] = [
   taskWrite(
     'schedule.task.completion',
     'Mark a task done or open',
-    'Mark a task done or open again. Dates and confirmation are unchanged.',
+    'Mark a task done or open again. Marking it done keeps its dates and confirmation, and it stays where it is when earlier dates move. Marking it open again returns it to normal scheduling, which can move it and the tasks after it; a confirmed task whose start moves becomes tentative.',
     'Schedule sheet Done',
     { status: { type: 'string', enum: ['complete', 'open'], description: 'complete or open.' } },
     ['status'],
@@ -514,7 +514,7 @@ export const scheduleOperations: readonly OperationDefinition[] = [
     tool: 'schedule_save',
     title: 'Save a whole schedule',
     description:
-      'Save a whole schedule document, as the app does when it syncs device edits. The server checks the same rules as every single-task edit (exact fields only, non-empty task names, no confirmed undated task, the template and phases unchanged), refuses loops, and recalculates dates. A task stays confirmed only when its recalculated start equals its confirmedForStart (the start the contractor confirmed) and its assignedContact equals its confirmedForContact (the contractor who confirmed); any other confirmed task becomes tentative, so changing or clearing a contractor needs a new confirmation. moves[] lists the tasks whose start or finish changed against the saved revision, with madeTentative when that move cost a confirmation; read the returned schedule for the final confirmation of each task. baseRevision 0 creates the schedule from this document (refused with stale_base_revision when one already exists).',
+      'Save a whole schedule document, as the app does when it syncs device edits. The server checks the same rules as every single-task edit (exact fields only, non-empty task names, no confirmed undated task, the template and phases unchanged), refuses loops, and recalculates dates; a task marked done keeps its start. A task stays confirmed only when its recalculated start equals its confirmedForStart (the start the contractor confirmed) and its assignedContact equals its confirmedForContact (the contractor who confirmed); any other confirmed task becomes tentative, so changing or clearing a contractor needs a new confirmation. moves[] lists the tasks whose start or finish changed against the saved revision, with madeTentative when that move cost a confirmation; read the returned schedule for the final confirmation of each task. baseRevision 0 creates the schedule from this document (refused with stale_base_revision when one already exists).',
     access: 'write',
     revisioned: true,
     idempotent: true,

@@ -115,6 +115,8 @@ The app edits a device draft offline with the same engine (`applyScheduleEdit` i
 
 Every Schedule write, a single edit or a whole-document save, ends in one function, `checkScheduleWrite` in `server/schedule-operations.ts`. It refuses a document with unknown or missing fields, invalid IDs, links to missing tasks, empty names, durations or lags out of range, or a confirmed undated task; refuses loops (`dependency_cycle`); refuses any change to the template or its phases (no operation edits phases, so no sync may either); and needs the job to exist for a new schedule. Then it recalculates every date and applies the confirmation rule: a task stays confirmed only for the start and the contractor that were confirmed, so a move, a dependency shift or a contractor change from any route makes it tentative and keeps its contractor. So the app cannot save a schedule an agent could not reach with single edits, and the reverse.
 
+A Schedule task marked complete stays where it is: changing the job start, its predecessor or lag, or an earlier task does not move it or clear its confirmation. Open tasks after it schedule from its dates, and marking it open again returns it to normal scheduling.
+
 `agent/schedule-agent.test.ts` builds a synthetic schedule from the template, moves a confirmed date and confirms it again through the real CLI and through the MCP server over stdio, and reads back the same saved revision with the app's own transport. It also runs the app's sync against agent edits on the same local API: an app save lands as a person, a stale app save becomes a conflict with the agent's copy, and a phase change or a loop is refused on both routes.
 
 ## Parity checklist: Draws
