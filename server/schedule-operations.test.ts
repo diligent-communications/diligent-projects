@@ -455,3 +455,39 @@ test('regression: schedule.save makes a confirmed task tentative when its contra
     cleanup();
   }
 });
+
+test('a finished task stays put through agent edits and app saves; reopening it lets it follow again', () => {
+  const { run, cleanup } = setup();
+  try {
+    ok(run('schedule.start', { jobId: 'SYN-JOB-1', requestId: 's', anchorDate: '2027-03-01' }));
+    ok(run('schedule.task.assign', { jobId: 'SYN-JOB-1', baseRevision: 1, requestId: 'a', taskId: 'excavation', assignedContact: 'Sample Excavating Co' }));
+    ok(run('schedule.task.confirmation', { jobId: 'SYN-JOB-1', baseRevision: 2, requestId: 'c', taskId: 'excavation', status: 'confirmed' }));
+    const done = ok(run('schedule.task.completion', { jobId: 'SYN-JOB-1', baseRevision: 3, requestId: 'd', taskId: 'excavation', status: 'complete' }, agent));
+    const kept = [task(done, 'excavation').start, task(done, 'excavation').finish, true, 'Sample Excavating Co'];
+
+    // An agent moves the earlier task: the finished task keeps its dates and confirmation.
+    const moved = ok(run('schedule.task.start', { jobId: 'SYN-JOB-1', baseRevision: 4, requestId: 'm', taskId: 'site-layout', start: '2027-03-15' }, agent));
+    const excavation = task(moved, 'excavation');
+    assert.deepEqual([excavation.start, excavation.finish, excavation.confirmed, excavation.assignedContact], kept);
+    assert.equal(moved.moves.some((move) => move.taskId === 'excavation'), false);
+    assert.equal(task(moved, 'footings').start, task(done, 'footings').start);
+
+    // The app saves a whole schedule it edited the same way: the one rule check agrees and keeps it as sent.
+    const fromApp = structuredClone(moved.schedule);
+    fromApp.anchorDate = '2027-03-22';
+    const footings = fromApp.tasks.find((item) => item.taskId === 'footings')!;
+    footings.lagDays = 2;
+    footings.start = '2027-03-08';
+    footings.finish = '2027-03-09';
+    const saved = ok(run('schedule.save', { jobId: 'SYN-JOB-1', baseRevision: 5, requestId: 'save', schedule: fromApp }));
+    assert.deepEqual(task(saved, 'footings'), footings);
+    assert.deepEqual(task(saved, 'excavation'), fromApp.tasks.find((item) => item.taskId === 'excavation'));
+
+    // Reopened, it follows its predecessor again and needs a new confirmation.
+    const reopened = ok(run('schedule.task.completion', { jobId: 'SYN-JOB-1', baseRevision: 6, requestId: 'o', taskId: 'excavation', status: 'open' }));
+    assert.deepEqual([task(reopened, 'excavation').start, task(reopened, 'excavation').confirmed], ['2027-03-16', false]);
+    assert.ok(reopened.needsConfirmation.some((item) => item.taskId === 'excavation'));
+  } finally {
+    cleanup();
+  }
+});
