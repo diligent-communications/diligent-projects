@@ -18,7 +18,7 @@ import {
   type EstimateTemplate,
   type LineTableRow,
 } from '../estimate/model';
-import { applyPendingQuantities, commitQuantityText, pendingQuantityCommits, pendingQuantityMessage, quantityEditUnresolved, quantityFieldAfterTyping, reconcileManualCostField, reconcileQuantityField, visiblePendingEdits, withoutPendingLines, type ManualCostField, type PendingEstimateEdits, type QuantityField } from '../estimate/quantity-input';
+import { commitQuantityText, pendingQuantityCommits, quantityEditUnresolved, quantityFieldAfterTyping, reconcileManualCostField, reconcileQuantityField, refusedQuantityField, savePendingQuantities, visiblePendingEdits, withoutPendingLines, type PendingQuantitySave, type ManualCostField, type PendingEstimateEdits, type QuantityField } from '../estimate/quantity-input';
 
 const template = freezeTemplate(templateData as EstimateTemplate);
 
@@ -60,10 +60,23 @@ export function EstimateScreen({
     const savePending = () => {
       const commits = pendingQuantityCommits(visibleRef.current);
       if (commits.length === 0) return;
-      onChangeRef.current((current) => applyPendingQuantities(current, commits));
-      // The saved text is gone from pending state, so it cannot come back if the draft later returns to its old value.
-      const saved = commits.map((commit) => commit.lineId);
-      onPendingChangeRef.current((current) => ({ ...current, quantityFields: withoutPendingLines(current.quantityFields, saved) }));
+      const typed = visibleRef.current;
+      let outcome: PendingQuantitySave | undefined;
+      onChangeRef.current((current) => {
+        outcome = savePendingQuantities(current, commits);
+        return outcome.draft;
+      });
+      if (!outcome) return;
+      const { applied, refused } = outcome;
+      // Saved text is gone from pending state, so it cannot come back if the draft later returns to its old value.
+      // A refused out-of-range quantity keeps its text and error, so it still reads as unsaved and blocks a preview.
+      onPendingChangeRef.current((current) => {
+        const quantityFields = { ...withoutPendingLines(current.quantityFields, applied) };
+        for (const [lineId, field] of Object.entries(refused)) {
+          quantityFields[lineId] = { ...field, text: typed[lineId]?.text ?? field.text };
+        }
+        return { ...current, quantityFields };
+      });
     };
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') savePending();
@@ -106,17 +119,7 @@ export function EstimateScreen({
       onChange((current) => setQuantity(current, lineId, next.quantity));
       setQuantityFields((fields) => withoutPendingLines(fields, [lineId]));
     } catch (error) {
-      setQuantityFields((fields) => ({
-        ...fields,
-        [lineId]: {
-          text: raw,
-          quantity: currentQuantity,
-          committed: currentQuantity,
-          error: error instanceof EstimateInputError && error.code === 'amount_out_of_range'
-            ? 'That quantity is outside the range this estimate can store. The draft was not changed.'
-            : pendingQuantityMessage(currentQuantity),
-        },
-      }));
+      setQuantityFields((fields) => ({ ...fields, [lineId]: refusedQuantityField(currentQuantity, raw, error) }));
     }
   }
 

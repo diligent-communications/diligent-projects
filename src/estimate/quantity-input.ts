@@ -1,6 +1,7 @@
-import { estimateRows, manualCostBaseline, manualCostTextUnapplied, setQuantity, type EstimateDraft, type EstimateTemplate } from './model.ts';
+import { EstimateInputError, estimateRows, manualCostBaseline, manualCostTextUnapplied, setQuantity, type EstimateDraft, type EstimateTemplate } from './model.ts';
 
 export const wholeQuantityMessage = 'Enter a whole quantity';
+export const quantityOutOfRangeMessage = 'That quantity is outside the range this estimate can store. The draft was not changed.';
 
 export function pendingQuantityMessage(committed: number | null): string {
   const used = committed == null ? 'no quantity' : String(committed);
@@ -105,19 +106,49 @@ export function pendingQuantityCommits(fields: Record<string, QuantityField>): Q
   return commits;
 }
 
-/** Apply exit commits only over the quantity each was typed against, so a blur that already saved it is not repeated. */
-export function applyPendingQuantities(draft: EstimateDraft, commits: QuantityCommit[]): EstimateDraft {
+/** The field shown for a typed quantity the draft refused: the text stays, with why it was not saved. */
+export function refusedQuantityField(committed: number | null, raw: string, error: unknown): QuantityField {
+  return {
+    text: raw,
+    quantity: committed,
+    committed,
+    error: error instanceof EstimateInputError && error.code === 'amount_out_of_range'
+      ? quantityOutOfRangeMessage
+      : pendingQuantityMessage(committed),
+  };
+}
+
+export type PendingQuantitySave = {
+  draft: EstimateDraft;
+  /** Lines whose typed quantity is now in the draft. Only these leave pending state. */
+  applied: string[];
+  /** Lines whose typed quantity the draft refused. Their text and error stay pending, so the preview stays blocked. */
+  refused: Record<string, QuantityField>;
+};
+
+/**
+ * Apply exit commits only over the quantity each was typed against, so a blur that already saved it is not repeated.
+ * An out-of-range quantity is never saved; it is reported as refused, not applied.
+ */
+export function savePendingQuantities(draft: EstimateDraft, commits: QuantityCommit[]): PendingQuantitySave {
   let next = draft;
+  const applied: string[] = [];
+  const refused: Record<string, QuantityField> = {};
   for (const commit of commits) {
     const line = next.lines.find((item) => item.lineId === commit.lineId);
     if (!line || line.quantity !== commit.committed) continue;
     try {
       next = setQuantity(next, commit.lineId, commit.quantity);
-    } catch {
-      // An out-of-range quantity is never saved; its message stays on the field.
+      applied.push(commit.lineId);
+    } catch (error) {
+      refused[commit.lineId] = refusedQuantityField(commit.committed, commit.quantity == null ? '' : String(commit.quantity), error);
     }
   }
-  return next;
+  return { draft: next, applied, refused };
+}
+
+export function applyPendingQuantities(draft: EstimateDraft, commits: QuantityCommit[]): EstimateDraft {
+  return savePendingQuantities(draft, commits).draft;
 }
 
 /** Manual cost box text bound to the applied manual cost it was typed against. */

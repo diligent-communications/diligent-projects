@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { canPinPreview } from '../jobs/packet.ts';
 import { screenStatusText, unsavedEditText, type LocalRecord } from '../jobs/revision.ts';
-import { deriveDraft, freezeTemplate, manualCostBaseline, manualCostTextUnapplied, reconnect, setManualCost, setQuantity, type EstimateDraft, type EstimateTemplate } from './model.ts';
+import { deriveDraft, EstimateInputError, freezeTemplate, manualCostBaseline, manualCostTextUnapplied, reconnect, setManualCost, setQuantity, type EstimateDraft, type EstimateTemplate } from './model.ts';
 import {
   applyPendingQuantities,
   commitQuantityText,
@@ -14,8 +14,10 @@ import {
   quantityEditsBlockPreview,
   quantityFieldAfterTyping,
   quantityFieldFromCommitted,
+  quantityOutOfRangeMessage,
   reconcileManualCostField,
   reconcileQuantityField,
+  savePendingQuantities,
   visiblePendingEdits,
   wholeQuantityMessage,
   withoutPendingLines,
@@ -323,4 +325,50 @@ test('pruning keeps 12.5 and unapplied 230 typed against an unchanged draft, and
   assert.deepEqual(pruned.manualCostFields, {});
   assert.equal(pruned.quantityFields['exterior-doors']?.text, '12.5');
   assert.equal(pendingEditsBlockPreview(pruned, exitTemplate, changed), true);
+});
+
+test('exit save keeps a refused out-of-range quantity and its error pending, and removes only the applied line', () => {
+  const draft = setQuantity(deriveDraft(exitTemplate, 'SYN-RANGE'), 'materials', 10);
+  assert.throws(() => setQuantity(draft, 'materials', 500000000), (error) => error instanceof EstimateInputError && error.code === 'amount_out_of_range');
+  const typed: PendingEstimateEdits = {
+    quantityFields: {
+      materials: quantityFieldAfterTyping(10, '500000000'),
+      'exterior-doors': quantityFieldAfterTyping(null, '3'),
+    },
+    manualCostFields: {},
+  };
+  const commits = pendingQuantityCommits(visiblePendingEdits(typed, exitTemplate, draft).quantityFields);
+  assert.deepEqual(commits.map((commit) => commit.lineId).sort(), ['exterior-doors', 'materials']);
+
+  // pagehide, a hidden tab, Back or another screen: the valid line is saved, the out-of-range line is refused.
+  const outcome = savePendingQuantities(draft, commits);
+  assert.deepEqual(outcome.applied, ['exterior-doors']);
+  assert.equal(outcome.draft.lines.find((line) => line.lineId === 'exterior-doors')?.quantity, 3);
+  assert.equal(materialsQuantity(outcome.draft), 10, 'the draft keeps the quantity the out-of-range text was typed over');
+  assert.deepEqual(Object.keys(outcome.refused), ['materials']);
+  assert.equal(outcome.refused.materials?.text, '500000000');
+  assert.equal(outcome.refused.materials?.committed, 10);
+  assert.equal(outcome.refused.materials?.error, quantityOutOfRangeMessage);
+  assert.equal(applyPendingQuantities(draft, commits).lines.find((line) => line.lineId === 'materials')?.quantity, 10);
+
+  // Pending state after the exit save: the applied line is gone, the refused line keeps its text and range error.
+  const afterLeave: PendingEstimateEdits = {
+    ...typed,
+    quantityFields: { ...withoutPendingLines(typed.quantityFields, outcome.applied), ...outcome.refused },
+  };
+  assert.deepEqual(Object.keys(afterLeave.quantityFields), ['materials']);
+  assert.deepEqual(prunePendingEdits(afterLeave, exitTemplate, outcome.draft), afterLeave, 'the refused entry is not pruned');
+  const shown = visiblePendingEdits(afterLeave, exitTemplate, outcome.draft).quantityFields;
+  assert.equal(shown.materials?.text, '500000000');
+  assert.equal(shown.materials?.error, quantityOutOfRangeMessage);
+  assert.equal(shown['exterior-doors']?.text, '3');
+  assert.equal(pendingEditsBlockPreview(afterLeave, exitTemplate, outcome.draft), true);
+  assert.equal(canPinPreview(exitRecord(outcome.draft), pendingEditsBlockPreview(afterLeave, exitTemplate, outcome.draft)), false);
+  assert.equal(screenStatusText(exitRecord(outcome.draft), pendingEditsBlockPreview(afterLeave, exitTemplate, outcome.draft)), unsavedEditText);
+
+  // A second exit (pagehide, then the unmount) refuses it again and changes nothing.
+  const again = savePendingQuantities(outcome.draft, pendingQuantityCommits(shown));
+  assert.equal(again.draft, outcome.draft);
+  assert.deepEqual(again.applied, []);
+  assert.equal(again.refused.materials?.error, quantityOutOfRangeMessage);
 });
