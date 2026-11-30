@@ -17,9 +17,10 @@ The Schedule workflow: a pure date engine, a revisioned server store with an ope
 | `ScheduleScreen.tsx`, `ScheduleCalendar.tsx`, `schedule.css` | Sheet and calendar UI, Start schedule, Pin/Unpin, add, rename and remove. |
 | `ScheduleWorkspace.tsx` | The screen with its device draft, sync, conflict recovery (Keep my copy / Use saved copy) and refusal recovery (Send again / Use saved copy). |
 | `preview.html`, `preview.tsx` | Development preview with synthetic data and a fake server (`/src/schedule/preview.html` on the Vite dev server, `?empty` to start from a template). Not in the production build. |
-| `tsconfig.schedule-tests.json` | Type-checks the Schedule tests and `server/schedule-*` until they join the root test config. |
+| `ScheduleRoute.tsx` | The Schedule screen inside the job shell (`#/job/<jobId>/schedule`): reads the saved schedule once, then hosts `ScheduleWorkspace`. |
+| `http-transport.ts` | The app's transport: `schedule.save` and `schedule.read` through `POST /api/operations/<name>`, recorded as a person. |
 | `../../server/schedule-store.ts` | Revisioned store, `schedules.json`, one schedule per job. |
-| `../../server/schedule-operations.ts` | Operation catalog and `runScheduleOperation`. |
+| `../../server/schedule-operations.ts` | The Schedule workflow's catalog operations, registered in the shared catalog (`server/operations.ts`), and `checkScheduleWrite`, the one rule every Schedule write ends in. |
 
 ## Rules
 
@@ -39,14 +40,8 @@ The Schedule workflow: a pure date engine, a revisioned server store with an ope
 
 Each revisioned write needs `baseRevision`. If it is missing, the API returns `base_revision_required` (428). A stale revision returns `stale_base_revision` (409). Every write also needs a `requestId`: repeating a request with the same content replays the saved result, and reusing a `requestId` for different content returns `request_id_reused` (409). History records the actor (`{ kind: 'person' | 'agent', label? }`, the Estimate catalog's shape; anything else is refused), the operation and the time. `schedule.anchor.set` takes `anchorDate: null` to clear the job start. `schedule.save` accepts only the exact document fields, refuses empty task names and confirmed undated tasks, and reports in `moves[]` against the saved revision. Store lookups use own properties only, so IDs such as `constructor` are ordinary IDs.
 
-## Not wired yet
+## Wiring
 
-This first pass leaves out the app shell (`JobApp`), the HTTP route and the shared CLI/MCP catalog. Those come after the Estimate agent-access catalog merges. To wire them:
-
-1. Register `scheduleOperations` in the shared catalog. The definitions use the same shape. Its context will need a `ScheduleStore` (create it beside the job store in the same data directory) and `today`.
-2. Before `schedule.start`, check that the job exists in the job store.
-3. Add the Schedule test files (`src/schedule/*.test.ts`, `server/schedule-operations.test.ts`) to `npm test` and `tsconfig.test.json`. `npm test` runs an explicit list of files, so CI does not run them yet; run them with `node --experimental-strip-types --test src/schedule/*.test.ts server/schedule-*.test.ts` and `npx tsc -p src/schedule/tsconfig.schedule-tests.json`.
-4. Render `ScheduleWorkspace` in `JobApp` with a `ScheduleTransport` over the HTTP `schedule.save` and `schedule.read` routes (a lost answer must reject, so it is treated as unknown).
-5. Document the operations in `docs/AGENT_OPERATIONS.md`.
+The Schedule operations are in the shared catalog, so the local API, the `projects` CLI and the MCP server run them like Estimate's. The schedule store opens beside the job store (`scheduleStoreFor`), and a schedule can only be started for a job that exists. The app reaches the same operations through `http-transport.ts`; its sync is `schedule.save`, so app writes and agent writes meet the same rule. The tests run in `npm test`. See `docs/AGENT_OPERATIONS.md` for the parity table.
 
 Holidays are not modeled. Workdays are Monday to Friday.

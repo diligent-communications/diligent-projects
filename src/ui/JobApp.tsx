@@ -9,17 +9,19 @@ import { adoptLatestApiCopy, documentRemovalResult, fetchServerDocument, flushJo
 import { canPinPreview, detailsReady, pinSavedRevision, previewStatusText } from '../jobs/packet';
 import { draftStatusText, keepBrowserCopy, keepTabCopy, recoveryPanel, screenStatusText, shouldLoadBroadcast, showLocalApiRetry, snapshotDifferences, tabNoticeFor, useOtherTab, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
 import { EstimateScreen } from './EstimateScreen';
+import { ScheduleRoute } from '../schedule/ScheduleRoute';
 import { PacketPreview } from './PacketPreview';
 
 const template = freezeTemplate(templateData as EstimateTemplate);
 const jobId = 'SYN-JOB-1';
 
-type Route = { name: 'home' } | { name: 'job' } | { name: 'estimate' } | { name: 'preview' };
+type Route = { name: 'home' } | { name: 'job' } | { name: 'estimate' } | { name: 'preview' } | { name: 'schedule' };
 
 function routeFromHash(): Route {
   const parts = window.location.hash.replace(/^#/, '').split('/').filter(Boolean);
   if (parts[0] === 'job' && parts[1] === jobId && parts[2] === 'estimate') return { name: 'estimate' };
   if (parts[0] === 'job' && parts[1] === jobId && parts[2] === 'preview') return { name: 'preview' };
+  if (parts[0] === 'job' && parts[1] === jobId && parts[2] === 'schedule') return { name: 'schedule' };
   if (parts[0] === 'job' && parts[1] === jobId) return { name: 'job' };
   return { name: 'home' };
 }
@@ -533,6 +535,27 @@ export function JobApp() {
     );
   }
 
+  const jobNav = (
+    <nav className="job-nav" aria-label="Job">
+      <a href={`#/job/${jobId}`} aria-current={route.name === 'job' ? 'page' : undefined}>Job</a>
+      {record.snapshot.draft ? <a href={`#/job/${jobId}/estimate`} aria-current={route.name === 'estimate' ? 'page' : undefined}>Estimate</a> : <span>Estimate</span>}
+      {record.snapshot.draft ? <a href={`#/job/${jobId}/preview`} aria-current={route.name === 'preview' ? 'page' : undefined}>Preview</a> : <span>Preview</span>}
+      <a href={`#/job/${jobId}/schedule`} aria-current={route.name === 'schedule' ? 'page' : undefined}>Schedule</a>
+    </nav>
+  );
+
+  if (route.name === 'schedule') {
+    // The Schedule screen has its own save status and recovery: its draft, revisions and sync are separate from the estimate's.
+    return (
+      <div className="estimate-app schedule-shell">
+        <header className="estimate-header">
+          {jobNav}
+        </header>
+        <ScheduleRoute jobId={jobId} />
+      </div>
+    );
+  }
+
   const ready = detailsReady(record.snapshot);
   const recovery = recoveryPanel(record);
   const differences = recovery ? snapshotDifferences(record.snapshot, recovery.other) : [];
@@ -540,11 +563,7 @@ export function JobApp() {
   return (
     <main className="estimate-app">
       <header className="estimate-header">
-        <nav className="job-nav" aria-label="Job">
-          <a href={`#/job/${jobId}`} aria-current={route.name === 'job' ? 'page' : undefined}>Job</a>
-          {record.snapshot.draft ? <a href={`#/job/${jobId}/estimate`} aria-current={route.name === 'estimate' ? 'page' : undefined}>Estimate</a> : <span>Estimate</span>}
-          {record.snapshot.draft ? <a href={`#/job/${jobId}/preview`} aria-current={route.name === 'preview' ? 'page' : undefined}>Preview</a> : <span>Preview</span>}
-        </nav>
+        {jobNav}
         <p className="save-status" data-draft-status="" role="status">{draftStatusText(record)}</p>
         <p className="save-status" data-save-state={unsavedEdit ? 'unsaved' : record.saveState} role="status">{screenStatusText(record, unsavedEdit, route.name === 'estimate')}</p>
         <div className="job-actions packet-actions">

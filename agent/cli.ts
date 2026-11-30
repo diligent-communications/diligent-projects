@@ -1,5 +1,5 @@
 /**
- * `projects`: every Estimate catalog operation as one command.
+ * `projects`: every catalog operation (Estimate and Schedule) as one command.
  *
  *   npm run --silent projects -- help
  *   npm run --silent projects -- <operation> --<input> <value> ... [--api URL] [--actor-label TEXT]
@@ -20,7 +20,7 @@ const globalFlags = ['api', 'actor-label', 'input', 'file'];
 
 function usage(): string {
   const lines = [
-    'Projects agent CLI: every shipped Estimate operation, through the local API (npm run api).',
+    'Projects agent CLI: every shipped Projects operation, through the local API (npm run api).',
     '',
     'Usage:',
     '  projects help                      list operations',
@@ -34,8 +34,8 @@ function usage(): string {
     '  --input <json>         Give inputs as one JSON object; flags override its fields.',
     '  --file <path>          document.attach only: read bytesBase64 (and a default name) from a file.',
     '',
-    'A write needs --baseRevision (from job.read) and takes --requestId; one is made up when left out and is',
-    'shown in the answer, including when the API does not answer. Send the same command with the same',
+    'A write needs --baseRevision (from job.read, or schedule.read for Schedule) and takes --requestId; one is made up',
+    'when left out and is shown in the answer, including when the API does not answer. Send the same command with the same',
     '--requestId to retry it safely.',
     '',
     'Operations:',
@@ -50,7 +50,7 @@ function operationHelp(definition: OperationDefinition): string {
   const lines = [`projects ${definition.name}`, '', definition.description, '', `Access: ${definition.access}. In the app: ${definition.app}. MCP tool: ${definition.tool}.`, '', 'Inputs:'];
   for (const [name, field] of Object.entries(definition.input.properties)) {
     const required = definition.input.required.includes(name) ? 'required' : 'optional';
-    const type = field.type === 'integer' && field.nullable ? 'integer or null' : field.type === 'object' ? 'JSON object' : field.type;
+    const type = field.type === 'object' ? 'JSON object' : field.nullable ? `${field.type} or null` : field.type;
     lines.push(`  --${name} <${type}> (${required})  ${field.description}`);
   }
   return `${lines.join('\n')}\n`;
@@ -62,7 +62,8 @@ function usageError(message: string, operation = ''): CliResult {
 }
 
 function parseValue(name: string, field: FieldSchema, raw: string): unknown {
-  if (field.type === 'string') return raw;
+  // A nullable text input takes the word null for null, as a nullable number does.
+  if (field.type === 'string') return field.nullable && raw === 'null' ? null : raw;
   if (field.type === 'object') {
     const number = refusedJsonNumber(raw);
     if (number !== null) throw new Error(`--${name}: ${refusedJsonNumberMessage(number)}`);
@@ -179,7 +180,7 @@ export async function runCli(argv: string[], env: Record<string, string | undefi
     input.bytesBase64 = bytes.toString('base64');
     if (input.name === undefined) input.name = basename(file);
   }
-  if (definition.revisioned && input.requestId === undefined) input.requestId = `req-${randomUUID()}`;
+  if (Object.hasOwn(definition.input.properties, 'requestId') && input.requestId === undefined) input.requestId = `req-${randomUUID()}`;
 
   const answer: OperationAnswer = await callOperation(api, definition.name, input, actor);
   const stdout = `${JSON.stringify(answer, null, 2)}\n`;

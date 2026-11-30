@@ -476,3 +476,7 @@
 @media (max-width: 420px) {
   .schedule-table tr.task-row > .col-finish { grid-column: 1 / -1; }
 }
+
+/* Inside the job shell, which already gives the page its width and side padding. */
+.schedule-shell { max-width: 1240px; padding-bottom: 0; }
+.schedule-shell > .schedule-app { padding: 4px 0 16px; }

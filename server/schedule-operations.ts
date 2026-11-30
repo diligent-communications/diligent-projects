@@ -1,207 +1,125 @@
 /**
- * The Schedule operation catalog: every shipped Schedule operation, with one place each runs.
+ * The Schedule workflow: every shipped Schedule operation, registered in the shared catalog by `operations.ts`.
  *
- * The definitions use the same shape as the Estimate catalog (`name`, `tool`, `title`, `description`, `access`,
- * `revisioned`, `app`, `appRoutes`, `input`, `run`), so the shared HTTP, CLI and MCP catalog can register them
- * directly. Until that wiring lands, `runScheduleOperation` runs them with the same validation, revision checks,
- * idempotent retries and actor history.
+ * Every write, whether a single edit from an agent or the app's whole-document sync (`schedule.save`, which the app
+ * sends through `POST /api/operations/schedule.save`), ends in `checkScheduleWrite`. That one function holds the rules
+ * a saved schedule must keep, so the app cannot save anything an agent could not, and the reverse.
+ *
+ * Schedules have their own revision sequence in `schedules.json`, beside the job store in the same data directory.
  */
-import { createHash } from 'node:crypto';
 import { calendarMonth, entriesOn, isMonth } from '../src/schedule/calendar.ts';
 import { applyScheduleEdit, needsConfirmation, recalculate, scheduleSummary, taskMoves, type ScheduleEdit } from '../src/schedule/engine.ts';
-import { documentProblem, isIsoDate, localToday, ScheduleError, type ScheduleDocument } from '../src/schedule/model.ts';
+import { documentProblem, ScheduleError, type ScheduleDocument } from '../src/schedule/model.ts';
 import { findScheduleTemplate, scheduleTemplates, startFromTemplate } from '../src/schedule/templates.ts';
-import type { ScheduleActor, ScheduleApplyResult, ScheduleHistoryEntry, ScheduleStore } from './schedule-store.ts';
+import {
+  OperationFailure,
+  baseRevisionField as revisionInput,
+  datePattern,
+  idPattern,
+  invalid,
+  jobIdField,
+  readJobOrThrow,
+  requestIdField,
+  requestHash,
+  writeFields as catalogWriteFields,
+  type FieldSchema,
+  type OperationContext,
+  type OperationDefinition,
+  type Workflow,
+} from './catalog.ts';
+import type { JobStore } from './job-store.ts';
+import { createScheduleStore, type ScheduleApplyResult, type ScheduleHistoryEntry, type ScheduleStore } from './schedule-store.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
-// Results and errors
+// Store
 
-export type ScheduleOperationErrorCode =
-  | 'invalid_input'
-  | 'unknown_operation'
-  | 'unknown_schedule'
-  | 'unknown_revision'
-  | 'unknown_template'
-  | 'base_revision_required'
-  | 'stale_base_revision'
-  | 'request_id_reused'
-  | 'schedule_exists'
-  | 'store_damaged'
-  | ScheduleError['code'];
+const schedulesByJobStore = new WeakMap<JobStore, ScheduleStore>();
 
-export type ScheduleOperationRefusal = { code: ScheduleOperationErrorCode; message: string; details?: Record<string, unknown> };
-
-export type ScheduleOperationAnswer =
-  | { ok: true; operation: string; result: unknown }
-  | { ok: false; operation: string; error: ScheduleOperationRefusal };
-
-class OperationFailure extends Error {
-  readonly code: ScheduleOperationErrorCode;
-  readonly details?: Record<string, unknown>;
-
-  constructor(code: ScheduleOperationErrorCode, message: string, details?: Record<string, unknown>) {
-    super(message);
-    this.code = code;
-    this.details = details;
+/** The schedule store beside a job store, in the same data directory. Opened once per job store. */
+export function scheduleStoreFor(store: JobStore): ScheduleStore {
+  let found = schedulesByJobStore.get(store);
+  if (!found) {
+    found = createScheduleStore(store.directory);
+    schedulesByJobStore.set(store, found);
   }
-}
-
-/** HTTP status for each refusal. The CLI and MCP report the same code. */
-export function scheduleHttpStatus(answer: ScheduleOperationAnswer): number {
-  if (answer.ok) return 200;
-  switch (answer.error.code) {
-    case 'unknown_operation':
-    case 'unknown_schedule':
-    case 'unknown_revision':
-    case 'unknown_template':
-      return 404;
-    case 'base_revision_required':
-      return 428;
-    case 'stale_base_revision':
-    case 'request_id_reused':
-    case 'schedule_exists':
-    case 'dependency_cycle':
-    case 'task_exists':
-    case 'task_has_successors':
-    case 'task_undated':
-      return 409;
-    case 'store_damaged':
-      return 503;
-    default:
-      return 400;
-  }
+  return found;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Input schemas: the same JSON Schema subset as the Estimate catalog.
+// Refusals
 
-export type FieldSchema =
-  | { type: 'string'; description: string; pattern?: string; minLength?: number; maxLength?: number; enum?: string[]; nullable?: boolean }
-  | { type: 'integer'; description: string; minimum?: number; nullable?: boolean }
-  | { type: 'object'; description: string };
+/** Schedule refusal codes and their HTTP status. Engine codes not listed here (invalid_date and so on) are 400. */
+const scheduleRefusals: Record<string, number> = {
+  unknown_schedule: 404,
+  schedule_exists: 409,
+  dependency_cycle: 409,
+  task_exists: 409,
+  task_has_successors: 409,
+  task_undated: 409,
+};
 
-export type InputSchema = { properties: Record<string, FieldSchema>; required: string[] };
+// ---------------------------------------------------------------------------------------------------------------
+// Input fields
 
-const idPattern = '^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$';
-const datePattern = '^\\d{4}-\\d{2}-\\d{2}$';
-
-const jobIdField: FieldSchema = { type: 'string', pattern: idPattern, description: 'Job record ID, such as SYN-JOB-1.' };
 const taskIdField: FieldSchema = { type: 'string', pattern: idPattern, description: 'Schedule task ID, such as framing. Task IDs never change.' };
-const baseRevisionField: Extract<FieldSchema, { type: 'integer' }> = {
-  type: 'integer',
-  minimum: 1,
-  description: 'Saved schedule revision this change is based on. A write against an older revision is refused with stale_base_revision and changes nothing.',
-};
-const requestIdField: FieldSchema = {
-  type: 'string',
-  pattern: idPattern,
-  description: 'Idempotency key. Sending the same request again with the same requestId returns the original saved result; reusing it for a different request is refused with request_id_reused.',
-};
-const dateField = (description: string): Extract<FieldSchema, { type: 'string' }> => ({ type: 'string', pattern: datePattern, description });
+const baseRevisionField = revisionInput('Saved schedule revision this change is based on. A write against an older revision is refused with stale_base_revision and changes nothing.');
+const dateField = (description: string): Extract<FieldSchema, { type: 'string' }> => ({ type: 'string', pattern: datePattern, format: 'date', description });
 
 function writeFields(extra: Record<string, FieldSchema>): Record<string, FieldSchema> {
-  return { jobId: jobIdField, baseRevision: baseRevisionField, requestId: requestIdField, ...extra };
+  return catalogWriteFields(baseRevisionField, extra);
 }
 
 const writeRequired = ['jobId', 'baseRevision', 'requestId'];
 
-export function jsonSchema(input: InputSchema): Record<string, unknown> {
-  const properties: Record<string, unknown> = {};
-  for (const [name, field] of Object.entries(input.properties)) {
-    if (field.type === 'integer' || field.type === 'string') {
-      const { nullable, ...rest } = field;
-      properties[name] = nullable ? { ...rest, type: [field.type, 'null'] } : rest;
-    } else {
-      properties[name] = field;
-    }
-  }
-  return { type: 'object', properties, required: input.required, additionalProperties: false };
-}
-
-function invalid(field: string, reason: string): never {
-  throw new OperationFailure('invalid_input', `${field}: ${reason}`, { field, reason });
-}
-
-function validateInput(definition: ScheduleOperationDefinition, raw: unknown): Record<string, unknown> {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) invalid('input', 'must be an object');
-  const input = raw as Record<string, unknown>;
-  for (const key of Object.keys(input)) {
-    if (!Object.hasOwn(definition.input.properties, key)) invalid(key, 'is not an input of this operation');
-  }
-  for (const name of definition.input.required) {
-    if (input[name] !== undefined) continue;
-    if (name === 'baseRevision') {
-      throw new OperationFailure('base_revision_required', 'baseRevision is required. Read the schedule first and send the revision your change is based on.', { field: name });
-    }
-    invalid(name, 'is required');
-  }
-  for (const [name, field] of Object.entries(definition.input.properties)) {
-    const value = input[name];
-    if (value === undefined) continue;
-    if (field.type === 'string') {
-      if (value === null) {
-        if (!field.nullable) invalid(name, 'must be a string');
-        continue;
-      }
-      if (typeof value !== 'string') invalid(name, 'must be a string');
-      if (field.minLength != null && value.length < field.minLength) invalid(name, `must be at least ${field.minLength} characters`);
-      if (field.maxLength != null && value.length > field.maxLength) invalid(name, `must be at most ${field.maxLength} characters`);
-      if (field.pattern && !new RegExp(field.pattern).test(value)) invalid(name, 'has characters this field does not allow');
-      if (field.enum && !field.enum.includes(value)) invalid(name, `must be one of ${field.enum.join(', ')}`);
-      if (field.pattern === datePattern && !isIsoDate(value)) invalid(name, 'must be a real date written YYYY-MM-DD');
-    } else if (field.type === 'integer') {
-      if (value === null) {
-        if (!field.nullable) invalid(name, 'must be a whole number');
-        continue;
-      }
-      if (typeof value !== 'number' || !Number.isSafeInteger(value)) invalid(name, 'must be a whole number');
-      if (field.minimum != null && value < field.minimum) invalid(name, `must be at least ${field.minimum}`);
-    } else if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      invalid(name, 'must be an object');
-    }
-  }
-  return input;
-}
-
 // ---------------------------------------------------------------------------------------------------------------
-// The catalog
-
-export type ScheduleOperationContext = { store: ScheduleStore; actor: ScheduleActor; now: () => string; today: () => string };
-
-export type ScheduleOperationDefinition = {
-  /** Operation name. It is also the CLI command and the HTTP route `POST /api/operations/<name>`. */
-  name: string;
-  /** MCP tool name (MCP tool names avoid dots). */
-  tool: string;
-  title: string;
-  description: string;
-  access: 'read' | 'write';
-  /** True when the write takes baseRevision and requestId. */
-  revisioned: boolean;
-  /** Where a person does the same thing in the app. */
-  app: string;
-  appRoutes: string[];
-  input: InputSchema;
-  run: (context: ScheduleOperationContext, input: Record<string, unknown>) => unknown;
-};
-
-function requestHash(operation: string, input: Record<string, unknown>, actor: ScheduleActor) {
-  const { requestId: _ignored, ...rest } = input;
-  return createHash('sha256').update(canonical({ operation, input: rest, actor })).digest('hex');
-}
-
-function canonical(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
-  if (value && typeof value === 'object') {
-    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`).join(',')}}`;
-  }
-  return JSON.stringify(value);
-}
+// The one write rule
 
 function scheduleFailure(error: unknown): never {
   if (error instanceof ScheduleError) throw new OperationFailure(error.code, error.message, error.details);
   throw error;
 }
+
+function sameJson(a: unknown, b: unknown) {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/**
+ * The rules every saved schedule keeps, for every write: an agent's single edit, `schedule.start`, and the app's
+ * whole-document sync. Returns the document to save, with every date recalculated and the confirmation rule applied
+ * (a task stays confirmed only for the start and contractor that were confirmed).
+ *
+ * - Exact fields only, valid IDs and links, non-empty names, durations and lags in range, no confirmed undated task.
+ * - No loops.
+ * - The template and its phases do not change once the schedule exists, and a new schedule's phases are its
+ *   template's. No operation edits phases, so no sync may either.
+ * - A new schedule belongs to a job that exists.
+ */
+export function checkScheduleWrite(store: JobStore, jobId: string, previous: ScheduleDocument | null, next: unknown): ScheduleDocument {
+  const problem = documentProblem(jobId, next);
+  if (problem) invalid('schedule', problem);
+  const document = next as ScheduleDocument;
+  if (previous) {
+    if (document.templateId !== previous.templateId || document.templateName !== previous.templateName || !sameJson(document.phases, previous.phases)) {
+      invalid('schedule', 'the template and phases of a saved schedule cannot change');
+    }
+  } else {
+    readJobOrThrow(store, jobId);
+    const template = findScheduleTemplate(document.templateId);
+    if (!template) throw new OperationFailure('unknown_template', `No schedule template has the ID ${document.templateId}.`);
+    const templatePhases = template.phases.map((phase) => ({ phaseId: phase.phaseId, name: phase.name }));
+    if (document.templateName !== template.name || !sameJson(document.phases, templatePhases)) {
+      invalid('schedule', 'a new schedule must keep its template\'s name and phases');
+    }
+  }
+  try {
+    return recalculate(document);
+  } catch (error) {
+    return scheduleFailure(error);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Answers
 
 function readOrThrow(store: ScheduleStore, jobId: string) {
   const found = store.read(jobId);
@@ -253,9 +171,10 @@ function writeAnswer(store: ScheduleStore, jobId: string, applied: ScheduleApply
   };
 }
 
-function editWrite(context: ScheduleOperationContext, operation: string, input: Record<string, unknown>, edit: ScheduleEdit) {
+function editWrite(context: OperationContext, operation: string, input: Record<string, unknown>, edit: ScheduleEdit) {
   const jobId = input.jobId as string;
-  const applied = context.store.apply(
+  const schedules = scheduleStoreFor(context.store);
+  const applied = schedules.apply(
     jobId,
     {
       requestId: input.requestId as string,
@@ -264,14 +183,16 @@ function editWrite(context: ScheduleOperationContext, operation: string, input: 
       meta: { actor: context.actor, operation, at: context.now() },
     },
     (current) => {
+      let edited: ScheduleDocument;
       try {
-        return applyScheduleEdit(current, edit);
+        edited = applyScheduleEdit(current, edit);
       } catch (error) {
         return scheduleFailure(error);
       }
+      return checkScheduleWrite(context.store, jobId, current, edited);
     },
   );
-  return writeAnswer(context.store, jobId, applied, input);
+  return writeAnswer(schedules, jobId, applied, input);
 }
 
 const appSheet = 'Schedule sheet';
@@ -284,7 +205,7 @@ function taskWrite(
   extra: Record<string, FieldSchema>,
   required: string[],
   toEdit: (input: Record<string, unknown>) => ScheduleEdit,
-): ScheduleOperationDefinition {
+): OperationDefinition {
   return {
     name,
     tool: name.replaceAll('.', '_'),
@@ -292,6 +213,9 @@ function taskWrite(
     description,
     access: 'write',
     revisioned: true,
+    idempotent: true,
+    destructive: name === 'schedule.task.remove',
+    subject: 'schedule',
     app,
     appRoutes: [],
     input: { properties: writeFields({ taskId: taskIdField, ...extra }), required: [...writeRequired, 'taskId', ...required] },
@@ -305,7 +229,7 @@ const scheduleModeField: FieldSchema = {
   description: 'dependency: the task follows its predecessor and lag (a pinned task is released). pinned: the task keeps its firm start date and the link is only recorded.',
 };
 
-export const scheduleOperations: readonly ScheduleOperationDefinition[] = [
+export const scheduleOperations: readonly OperationDefinition[] = [
   {
     name: 'schedule.templates',
     tool: 'schedule_templates',
@@ -313,6 +237,9 @@ export const scheduleOperations: readonly ScheduleOperationDefinition[] = [
     description: 'List reusable schedule templates with their phases, tasks, durations and dependencies. Starting a schedule copies a template; the template never changes.',
     access: 'read',
     revisioned: false,
+    idempotent: true,
+    destructive: false,
+    subject: 'schedule',
     app: 'Schedule: Start schedule',
     appRoutes: [],
     input: { properties: {}, required: [] },
@@ -325,6 +252,9 @@ export const scheduleOperations: readonly ScheduleOperationDefinition[] = [
     description: 'Read a job schedule: every task with start, projected finish, duration, predecessor, lag, scheduleMode (pinned or dependency), contractor, confirmed and complete, plus who still needs to confirm and the saved history with person or agent.',
     access: 'read',
     revisioned: false,
+    idempotent: true,
+    destructive: false,
+    subject: 'schedule',
     app: appSheet,
     appRoutes: [],
     input: {
@@ -336,9 +266,10 @@ export const scheduleOperations: readonly ScheduleOperationDefinition[] = [
     },
     run(context, input) {
       const jobId = input.jobId as string;
-      const latest = readOrThrow(context.store, jobId);
+      const schedules = scheduleStoreFor(context.store);
+      const latest = readOrThrow(schedules, jobId);
       const wanted = typeof input.revision === 'number' ? input.revision : latest.revision;
-      const found = context.store.readRevision(jobId, wanted);
+      const found = schedules.readRevision(jobId, wanted);
       if (!found) throw new OperationFailure('unknown_revision', `The schedule for job ${jobId} has no saved revision ${wanted}.`, { latestRevision: latest.revision });
       return { ...scheduleView(jobId, found.revision, found.document), latestRevision: latest.revision, history: latest.history.map(historyView) };
     },
@@ -350,6 +281,9 @@ export const scheduleOperations: readonly ScheduleOperationDefinition[] = [
     description: 'Read one month of the schedule as Monday-to-Sunday weeks. Each day lists its tasks with marker confirmed (solid dot) or tentative (question mark). Tasks with no date are listed under undated. Reading never changes the schedule.',
     access: 'read',
     revisioned: false,
+    idempotent: true,
+    destructive: false,
+    subject: 'schedule',
     app: 'Schedule calendar',
     appRoutes: [],
     input: {
@@ -361,7 +295,7 @@ export const scheduleOperations: readonly ScheduleOperationDefinition[] = [
       required: ['jobId'],
     },
     run(context, input) {
-      const found = readOrThrow(context.store, input.jobId as string);
+      const found = readOrThrow(scheduleStoreFor(context.store), input.jobId as string);
       const today = context.today();
       const month = typeof input.month === 'string' ? input.month : today.slice(0, 7);
       if (!isMonth(month)) invalid('month', 'must be a month written YYYY-MM');
@@ -377,6 +311,9 @@ export const scheduleOperations: readonly ScheduleOperationDefinition[] = [
     description: 'Create the schedule for a job by copying a template. Tasks start tentative, unassigned and dependency-driven from the job start date. Refused with schedule_exists when the job already has a schedule; repeating the same requestId returns the first result.',
     access: 'write',
     revisioned: false,
+    idempotent: true,
+    destructive: false,
+    subject: 'schedule',
     app: 'Schedule: Start schedule',
     appRoutes: [],
     input: {
@@ -393,18 +330,22 @@ export const scheduleOperations: readonly ScheduleOperationDefinition[] = [
       const templateId = typeof input.templateId === 'string' ? input.templateId : 'house-build-starter';
       const template = findScheduleTemplate(templateId);
       if (!template) throw new OperationFailure('unknown_template', `No schedule template has the ID ${templateId}.`);
-      const applied = context.store.create(
+      readJobOrThrow(context.store, jobId);
+      const schedules = scheduleStoreFor(context.store);
+      const applied = schedules.create(
         jobId,
         { requestId: input.requestId as string, contentHash: requestHash('schedule.start', input, context.actor), meta: { actor: context.actor, operation: 'schedule.start', at: context.now() } },
         () => {
+          let started: ScheduleDocument;
           try {
-            return startFromTemplate(template, jobId, typeof input.anchorDate === 'string' ? input.anchorDate : null);
+            started = startFromTemplate(template, jobId, typeof input.anchorDate === 'string' ? input.anchorDate : null);
           } catch (error) {
             return scheduleFailure(error);
           }
+          return checkScheduleWrite(context.store, jobId, null, started);
         },
       );
-      return writeAnswer(context.store, jobId, applied, input);
+      return writeAnswer(schedules, jobId, applied, input);
     },
   },
   {
@@ -414,6 +355,9 @@ export const scheduleOperations: readonly ScheduleOperationDefinition[] = [
     description: 'Set the job start date that tasks without a predecessor start from. Dependency-driven tasks move with it; pinned tasks keep their firm dates. A confirmed task whose start moves keeps its contractor and becomes tentative.',
     access: 'write',
     revisioned: true,
+    idempotent: true,
+    destructive: false,
+    subject: 'schedule',
     app: 'Schedule: Job start date',
     appRoutes: [],
     input: {
@@ -528,6 +472,9 @@ export const scheduleOperations: readonly ScheduleOperationDefinition[] = [
     description: 'Add a dependency-driven task to a phase. It starts tentative and unassigned.',
     access: 'write',
     revisioned: true,
+    idempotent: true,
+    destructive: false,
+    subject: 'schedule',
     app: 'Schedule sheet Add task',
     appRoutes: [],
     input: {
@@ -567,9 +514,12 @@ export const scheduleOperations: readonly ScheduleOperationDefinition[] = [
     tool: 'schedule_save',
     title: 'Save a whole schedule',
     description:
-      'Save a whole schedule document, as the app does when it syncs device edits. The server checks every invariant (exact fields only, non-empty task names, no confirmed undated task), refuses loops, and recalculates dates. A task stays confirmed only when its recalculated start equals its confirmedForStart (the start the contractor confirmed) and its assignedContact equals its confirmedForContact (the contractor who confirmed); any other confirmed task becomes tentative, so changing or clearing a contractor needs a new confirmation. moves[] lists the tasks whose start or finish changed against the saved revision, with madeTentative when that move cost a confirmation; read the returned schedule for the final confirmation of each task. baseRevision 0 creates the schedule from this document (refused with stale_base_revision when one already exists).',
+      'Save a whole schedule document, as the app does when it syncs device edits. The server checks the same rules as every single-task edit (exact fields only, non-empty task names, no confirmed undated task, the template and phases unchanged), refuses loops, and recalculates dates. A task stays confirmed only when its recalculated start equals its confirmedForStart (the start the contractor confirmed) and its assignedContact equals its confirmedForContact (the contractor who confirmed); any other confirmed task becomes tentative, so changing or clearing a contractor needs a new confirmation. moves[] lists the tasks whose start or finish changed against the saved revision, with madeTentative when that move cost a confirmation; read the returned schedule for the final confirmation of each task. baseRevision 0 creates the schedule from this document (refused with stale_base_revision when one already exists).',
     access: 'write',
     revisioned: true,
+    idempotent: true,
+    destructive: true,
+    subject: 'schedule',
     app: 'Schedule sync from this device',
     appRoutes: [],
     input: {
@@ -583,111 +533,28 @@ export const scheduleOperations: readonly ScheduleOperationDefinition[] = [
       const jobId = input.jobId as string;
       const problem = documentProblem(jobId, input.schedule);
       if (problem) invalid('schedule', problem);
-      const sent = input.schedule as ScheduleDocument;
-      const build = () => {
-        try {
-          return recalculate(sent);
-        } catch (error) {
-          return scheduleFailure(error);
-        }
-      };
+      const schedules = scheduleStoreFor(context.store);
       const request = {
         requestId: input.requestId as string,
         contentHash: requestHash('schedule.save', input, context.actor),
         meta: { actor: context.actor, operation: 'schedule.save', at: context.now() },
       };
       if (input.baseRevision === 0) {
-        const created = context.store.create(jobId, request, build);
+        const created = schedules.create(jobId, request, () => checkScheduleWrite(context.store, jobId, null, input.schedule));
         if (created.status === 'rejected' && created.reason === 'schedule_exists') {
-          const current = readOrThrow(context.store, jobId);
+          const current = readOrThrow(schedules, jobId);
           throw new OperationFailure(
             'stale_base_revision',
             `Job ${jobId} already has a saved schedule at revision ${current.revision}. Nothing was saved. Read it and choose which copy to keep.`,
             { baseRevision: 0, serverRevision: current.revision },
           );
         }
-        return writeAnswer(context.store, jobId, created, input);
+        return writeAnswer(schedules, jobId, created, input);
       }
-      const applied = context.store.apply(jobId, { ...request, baseRevision: input.baseRevision as number }, build);
-      return writeAnswer(context.store, jobId, applied, input);
+      const applied = schedules.apply(jobId, { ...request, baseRevision: input.baseRevision as number }, (current) => checkScheduleWrite(context.store, jobId, current, input.schedule));
+      return writeAnswer(schedules, jobId, applied, input);
     },
   },
 ];
 
-export function findScheduleOperation(name: string): ScheduleOperationDefinition | undefined {
-  return scheduleOperations.find((operation) => operation.name === name || operation.tool === name);
-}
-
-/** The catalog without handlers, in the same shape as the Estimate catalog view. */
-export function scheduleCatalogView() {
-  return scheduleOperations.map((operation) => ({
-    name: operation.name,
-    title: operation.title,
-    description: operation.description,
-    access: operation.access,
-    revisioned: operation.revisioned,
-    idempotent: true,
-    app: operation.app,
-    http: [`POST /api/operations/${operation.name}`, ...operation.appRoutes],
-    cli: `projects ${operation.name}`,
-    mcpTool: operation.tool,
-    inputSchema: jsonSchema(operation.input),
-  }));
-}
-
-/** The actor shape shared with the Estimate catalog: `{ kind: 'person' | 'agent', label?: string }`, label up to 120 characters. */
-export function validScheduleActor(value: unknown): ScheduleActor | null {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-  const actor = value as Record<string, unknown>;
-  if (actor.kind !== 'person' && actor.kind !== 'agent') return null;
-  if (Object.keys(actor).some((key) => key !== 'kind' && key !== 'label')) return null;
-  if (actor.label === undefined) return { kind: actor.kind };
-  if (typeof actor.label !== 'string' || actor.label.length > 120) return null;
-  return actor.label.trim() === '' ? { kind: actor.kind } : { kind: actor.kind, label: actor.label };
-}
-
-/** Run one Schedule operation. HTTP, CLI and MCP all end here once wired. */
-export function runScheduleOperation(
-  store: ScheduleStore,
-  name: string,
-  rawInput: unknown,
-  actor: ScheduleActor,
-  clock: { now?: () => string; today?: () => string } = {},
-): ScheduleOperationAnswer {
-  const definition = findScheduleOperation(name);
-  if (!definition) {
-    return { ok: false, operation: name, error: { code: 'unknown_operation', message: `There is no schedule operation named ${name}.` } };
-  }
-  const checkedActor = validScheduleActor(actor);
-  if (!checkedActor) {
-    return { ok: false, operation: definition.name, error: { code: 'invalid_input', message: 'actor must be { kind: "person" | "agent", label?: text up to 120 characters }.', details: { field: 'actor' } } };
-  }
-  try {
-    const input = validateInput(definition, rawInput ?? {});
-    const context: ScheduleOperationContext = {
-      store,
-      actor: checkedActor,
-      now: clock.now ?? (() => new Date().toISOString()),
-      today: clock.today ?? (() => localToday()),
-    };
-    return { ok: true, operation: definition.name, result: definition.run(context, input) };
-  } catch (error) {
-    if (error instanceof OperationFailure) {
-      const refusal: ScheduleOperationRefusal = { code: error.code, message: error.message };
-      if (error.details) refusal.details = error.details;
-      return { ok: false, operation: definition.name, error: refusal };
-    }
-    if (error instanceof ScheduleError) {
-      const refusal: ScheduleOperationRefusal = { code: error.code, message: error.message };
-      if (error.details) refusal.details = error.details;
-      return { ok: false, operation: definition.name, error: refusal };
-    }
-    if (error instanceof Error && error.message === 'store_damaged') {
-      return { ok: false, operation: definition.name, error: { code: 'store_damaged', message: 'The local schedule store could not be read. It was not replaced.' } };
-    }
-    if (error instanceof Error && error.message === 'invalid_id') {
-      return { ok: false, operation: definition.name, error: { code: 'invalid_input', message: 'An ID has characters IDs do not allow.' } };
-    }
-    throw error;
-  }
-}
+export const scheduleWorkflow: Workflow = { name: 'schedule', operations: scheduleOperations, refusals: scheduleRefusals };

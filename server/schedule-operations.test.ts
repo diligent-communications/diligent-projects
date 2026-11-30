@@ -4,8 +4,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { ScheduleDocument } from '../src/schedule/model.ts';
-import { runScheduleOperation, scheduleCatalogView, scheduleHttpStatus, scheduleOperations, type ScheduleOperationAnswer } from './schedule-operations.ts';
-import { createScheduleStore, type ScheduleActor } from './schedule-store.ts';
+import { createJobStore } from './job-store.ts';
+import { catalogView, httpStatus, runOperation, type OperationAnswer } from './operations.ts';
+import { scheduleOperations, scheduleStoreFor } from './schedule-operations.ts';
+import type { ScheduleActor } from './schedule-store.ts';
+
+type ScheduleOperationAnswer = OperationAnswer;
+const scheduleHttpStatus = httpStatus;
+const scheduleNames = new Set(scheduleOperations.map((operation) => operation.name));
+const scheduleCatalogView = () => catalogView().filter((operation) => scheduleNames.has(operation.name));
+
+/** Synthetic jobs the tests schedule. A schedule belongs to a job that exists in the job store. */
+const syntheticJobs = ['SYN-JOB-1', 'SYN-JOB-2', 'SYN-JOB-9', 'OTHER', 'constructor'];
 
 const person: ScheduleActor = { kind: 'person' };
 const agent: ScheduleActor = { kind: 'agent', label: 'synthetic-agent' };
@@ -13,9 +23,14 @@ const clock = { now: () => '2027-03-01T12:00:00.000Z', today: () => '2027-03-02'
 
 function setup() {
   const directory = mkdtempSync(join(tmpdir(), 'schedule-ops-'));
-  const store = createScheduleStore(directory);
-  const run = (name: string, input: unknown, actor: ScheduleActor = person) => runScheduleOperation(store, name, input, actor, clock);
-  return { directory, store, run, cleanup: () => rmSync(directory, { recursive: true, force: true }) };
+  const jobs = createJobStore(directory);
+  for (const jobId of syntheticJobs) {
+    jobs.createJob(jobId, { jobId, customerName: '', customerPhone: '', siteLabel: '', templateId: 'rough-bid-starter', draft: null, documents: [] }, { actor: person, at: clock.now() });
+  }
+  const store = scheduleStoreFor(jobs);
+  const runAs = (name: string, input: unknown, actor: ScheduleActor) => runOperation(jobs, name, input, actor, clock.now, clock.today);
+  const run = (name: string, input: unknown, actor: ScheduleActor = person) => runAs(name, input, actor);
+  return { directory, jobs, store, run, runAs, cleanup: () => rmSync(directory, { recursive: true, force: true }) };
 }
 
 type Accepted = {
@@ -380,13 +395,13 @@ test('regression: prototype names such as constructor work as job and request ID
 });
 
 test('actors use the shared shape { kind: person | agent, label? }; anything else is refused', () => {
-  const { store, cleanup } = setup();
+  const { runAs, cleanup } = setup();
   try {
     for (const actor of [{ kind: 'robot' }, { kind: 'agent', label: 7 }, { kind: 'agent', label: 'x'.repeat(121) }, { kind: 'person', extra: 1 }, null]) {
-      const answer = runScheduleOperation(store, 'schedule.templates', {}, actor as unknown as ScheduleActor, clock);
+      const answer = runAs('schedule.templates', {}, actor as unknown as ScheduleActor);
       assert.equal(answer.ok, false, JSON.stringify(actor));
     }
-    const started = runScheduleOperation(store, 'schedule.start', { jobId: 'SYN-JOB-1', requestId: 's' }, { kind: 'agent', label: '  ' }, clock);
+    const started = runAs('schedule.start', { jobId: 'SYN-JOB-1', requestId: 's' }, { kind: 'agent', label: '  ' });
     assert.deepEqual(ok(started).history.actor, { kind: 'agent' });
   } finally {
     cleanup();
