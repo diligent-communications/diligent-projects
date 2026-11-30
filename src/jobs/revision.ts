@@ -94,6 +94,12 @@ export type LocalRecord = {
   localRevision: number;
   stored: boolean;
   browserSaveError: boolean;
+  /** Tab that last wrote, or the tab currently editing this in-memory copy. */
+  writerId?: string;
+  /** Stored localRevision this copy was based on. Absent on older records. */
+  expectedStoredRevision?: number;
+  /** Snapshot sent with the first create, kept so a lost response can be recognized. */
+  createOrigin?: JobSnapshot | null;
 };
 
 export function isBlankSnapshot(snapshot: JobSnapshot) {
@@ -109,14 +115,18 @@ export function adoptOwnCreate(
   sentSnapshot: JobSnapshot,
   server: { revision: number; snapshot: JobSnapshot },
 ): LocalRecord {
-  if (canonicalJson(server.snapshot) !== canonicalJson(sentSnapshot)) return adoptOrConflict(latest, server);
-  if (canonicalJson(latest.snapshot) === canonicalJson(sentSnapshot)) {
+  const serverJson = canonicalJson(server.snapshot);
+  const matchesSent = serverJson === canonicalJson(sentSnapshot);
+  const matchesOrigin = latest.createOrigin != null && serverJson === canonicalJson(latest.createOrigin);
+  if (!matchesSent && !matchesOrigin) return adoptOrConflict(latest, server);
+  if (serverJson === canonicalJson(latest.snapshot)) {
     return {
       ...latest,
       snapshot: structuredClone(server.snapshot),
       baseRevision: server.revision,
       pending: null,
       conflict: null,
+      createOrigin: null,
       saveState: 'synced',
     };
   }
@@ -129,6 +139,7 @@ export function adoptOwnCreate(
       submitted: false,
     },
     conflict: null,
+    createOrigin: null,
     saveState: 'local',
   };
 }
@@ -218,11 +229,27 @@ export function adoptTabRecord(live: LocalRecord, stored: LocalRecord): LocalRec
 
 export function useOtherTab(live: LocalRecord, stored: LocalRecord | null): LocalRecord {
   if (live.conflict) return useOtherCopy(live);
-  if (stored && (!live.tabNotice || stored.localRevision >= live.tabNotice.localRevision)) return stored;
+  if (live.tabNotice) {
+    if (!stored) return useOtherCopy(live);
+    return {
+      ...stored,
+      tabNotice: null,
+      browserSaveError: false,
+      expectedStoredRevision: stored.localRevision,
+    };
+  }
+  if (stored && stored.localRevision >= live.localRevision) return stored;
   return useOtherCopy(live);
 }
 
 export function mergeSyncWrite(stored: LocalRecord, attempted: LocalRecord): LocalRecord {
+  const merged = mergeSyncWriteFields(stored, attempted);
+  if (merged.createOrigin != null) return merged;
+  const createOrigin = attempted.createOrigin ?? stored.createOrigin ?? null;
+  return createOrigin ? { ...merged, createOrigin } : merged;
+}
+
+function mergeSyncWriteFields(stored: LocalRecord, attempted: LocalRecord): LocalRecord {
   const userMoved = canonicalJson(stored.snapshot) !== canonicalJson(attempted.snapshot);
   const localRevision = Math.max(stored.localRevision, attempted.localRevision);
   const documentSync = { ...stored.documentSync, ...attempted.documentSync };
@@ -390,11 +417,13 @@ export function submitSnapshot(
 
 export function withLocalSnapshot(record: LocalRecord, snapshot: JobSnapshot): LocalRecord {
   const localRevision = record.localRevision + 1;
+  const expectedStoredRevision = record.expectedStoredRevision ?? record.localRevision;
   if (record.pending?.submitted) {
     return {
       ...record,
       snapshot,
       localRevision,
+      expectedStoredRevision,
       stored: false,
       browserSaveError: false,
       saveState: record.conflict ? 'conflict' : 'local',
@@ -409,6 +438,7 @@ export function withLocalSnapshot(record: LocalRecord, snapshot: JobSnapshot): L
     ...record,
     snapshot,
     localRevision,
+    expectedStoredRevision,
     stored: false,
     browserSaveError: false,
     pending: { ...pending, snapshot, submitted: false },

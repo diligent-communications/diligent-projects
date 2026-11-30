@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import templateData from '../estimate/template.json';
 import { deriveDraft, freezeTemplate, type EstimateDraft, type EstimateTemplate } from '../estimate/model';
 import { listJobIds, loadFile, loadRecord, saveFile } from '../jobs/browser-store';
-import { mergeDocumentSync } from '../jobs/record-save';
 import { maxDocumentBytes } from '../jobs/limits';
+import { reconcileSyncResult } from '../jobs/reconcile';
 import { fetchServerDocument, flushJob, persistRecord, recordNeedsSync, removeSavedDocument, sha256Bytes } from '../jobs/sync';
 import { pinSavedRevision, previewStatusText } from '../jobs/packet';
 import { adoptTabRecord, draftStatusText, keepBrowserCopy, saveStatusText, snapshotDifferences, useOtherTab, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
@@ -81,6 +81,7 @@ export function JobApp() {
   const [storeError, setStoreError] = useState('');
   const recordRef = useRef<LocalRecord | null>(null);
   const commitSerial = useRef(0);
+  const tabWriterId = useRef(`tab-${crypto.randomUUID()}`);
   recordRef.current = record;
 
   useEffect(() => {
@@ -93,7 +94,8 @@ export function JobApp() {
     void listJobIds().then((ids) => setKnownJob(ids.includes(jobId)));
     void loadRecord(jobId).then((loaded) => {
       if (!loaded) return;
-      setRecord(loaded.saveState === 'offline' ? { ...loaded, saveState: 'local' } : loaded);
+      const opened = loaded.saveState === 'offline' ? { ...loaded, saveState: 'local' as const } : loaded;
+      setRecord({ ...opened, writerId: tabWriterId.current });
     }).catch(() => {
       setStoreError('This browser store could not be read. Nothing was replaced.');
     });
@@ -125,19 +127,9 @@ export function JobApp() {
         if (!next) return;
         setRecord((current) => {
           if (!current) return next;
-          if (!current.conflict && next.conflict && current.localRevision >= next.localRevision) {
-            recordRef.current = current;
-            return current;
-          }
-          if (next.localRevision >= current.localRevision) {
-            recordRef.current = next;
-            return next;
-          }
-          const kept = withLocalSnapshot(next, current.snapshot);
-          kept.documentSync = mergeDocumentSync(next, { ...current, documentSync: current.documentSync });
-          kept.documentLocal = { ...next.documentLocal, ...current.documentLocal };
-          recordRef.current = kept;
-          return kept;
+          const visible = reconcileSyncResult(current, next);
+          recordRef.current = visible;
+          return visible;
         });
         setKnownJob(true);
       });
@@ -162,13 +154,14 @@ export function JobApp() {
     channel.close();
   }
 
-  async function commit(next: LocalRecord) {
+  async function commit(next: LocalRecord, purpose: 'edit' | 'resolution' = 'edit') {
     const serial = ++commitSerial.current;
-    recordRef.current = next;
-    setRecord(next);
-    const saved = await persistRecord(next);
+    const stamped = { ...next, writerId: tabWriterId.current };
+    recordRef.current = stamped;
+    setRecord(stamped);
+    const saved = await persistRecord(stamped, purpose);
     if (serial !== commitSerial.current) return saved;
-    const visible = saved.browserSaveError ? { ...next, stored: false, browserSaveError: true } : saved;
+    const visible = saved.browserSaveError ? { ...stamped, stored: false, browserSaveError: true } : saved;
     recordRef.current = visible;
     setRecord(visible);
     publish(visible);
@@ -179,8 +172,8 @@ export function JobApp() {
     try {
       const existing = await loadRecord(jobId);
       const next = existing ?? emptyRecord();
-      const saved = await persistRecord(existing ? next : { ...next, stored: false });
-      recordRef.current = saved.browserSaveError ? next : saved;
+      const saved = await persistRecord(existing ? { ...next, writerId: tabWriterId.current } : { ...next, writerId: tabWriterId.current, stored: false });
+      recordRef.current = saved.browserSaveError ? { ...next, writerId: tabWriterId.current } : { ...saved, writerId: tabWriterId.current };
       setRecord(recordRef.current);
       setKnownJob(true);
       setStoreError('');
@@ -314,7 +307,7 @@ export function JobApp() {
   function keepThisCopy() {
     const current = recordRef.current;
     if (!current) return;
-    void commit(keepBrowserCopy(current));
+    void commit(keepBrowserCopy(current), 'resolution');
   }
 
   async function useOther() {
@@ -323,11 +316,18 @@ export function JobApp() {
     const stored = await loadRecord(jobId);
     const next = useOtherTab(current, stored);
     if (current.tabNotice && !current.conflict) {
-      recordRef.current = next;
-      setRecord(next);
+      const adopted = {
+        ...next,
+        writerId: tabWriterId.current,
+        expectedStoredRevision: next.localRevision,
+        tabNotice: null,
+        browserSaveError: false,
+      };
+      recordRef.current = adopted;
+      setRecord(adopted);
       return;
     }
-    await commit(next);
+    await commit(next, 'resolution');
   }
 
   function startEstimate() {
@@ -374,7 +374,7 @@ export function JobApp() {
         </div>
       </header>
       {otherSnapshot ? (
-        <section className="job-form" data-recovery="">
+        <section className="job-form no-print recovery-panel" data-recovery="">
           <p className="field-error">{record.tabNotice ? 'Another tab has a newer copy. Your edit is still on this tab.' : 'This browser and the local API differ. Neither copy was replaced.'}</p>
           <ul>
             {differences.map((line) => <li key={line}>{line}</li>)}

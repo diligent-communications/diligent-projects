@@ -1,10 +1,17 @@
 import { canonicalJson, isBlankSnapshot, withLocalSnapshot, type DocumentCopy, type LocalRecord } from './revision.ts';
 
-export type SavePurpose = 'edit' | 'sync';
+export type SavePurpose = 'edit' | 'resolution' | 'sync';
 export type SaveOutcome = { status: 'stored'; record: LocalRecord } | { status: 'stale'; stored: LocalRecord };
 
-function asStored(record: LocalRecord): LocalRecord {
-  return { ...record, stored: true, browserSaveError: false };
+function asStored(record: LocalRecord, previous: LocalRecord | null): LocalRecord {
+  return {
+    ...record,
+    stored: true,
+    browserSaveError: false,
+    writerId: record.writerId || previous?.writerId || '',
+    expectedStoredRevision: record.localRevision,
+    createOrigin: record.createOrigin === undefined ? previous?.createOrigin ?? null : record.createOrigin,
+  };
 }
 
 export function mergeDocumentSync(stored: LocalRecord, incoming: LocalRecord): Record<string, DocumentCopy> {
@@ -25,7 +32,8 @@ function mergeLocalBytes(stored: LocalRecord, incoming: LocalRecord): Record<str
 }
 
 export function resolveRecordSave(stored: LocalRecord | null, incoming: LocalRecord, purpose: SavePurpose): SaveOutcome {
-  if (!stored) return { status: 'stored', record: asStored(incoming) };
+  if (!stored) return { status: 'stored', record: asStored(incoming, null) };
+  if (purpose === 'resolution') return resolveResolutionSave(stored, incoming);
   if (purpose === 'sync') return resolveSyncSave(stored, incoming);
   return resolveEditSave(stored, incoming);
 }
@@ -35,8 +43,14 @@ function resolveSyncSave(stored: LocalRecord, incoming: LocalRecord): SaveOutcom
   const sameRevision = stored.localRevision === incoming.localRevision
     && canonicalJson(stored.snapshot) !== canonicalJson(incoming.snapshot)
     && !isBlankSnapshot(stored.snapshot);
-  if (newer || sameRevision) return { status: 'stale', stored: asStored(stored) };
-  return { status: 'stored', record: asStored(incoming) };
+  if (newer || sameRevision) return { status: 'stale', stored: asStored(stored, null) };
+  return {
+    status: 'stored',
+    record: asStored({
+      ...incoming,
+      createOrigin: incoming.createOrigin === undefined ? stored.createOrigin ?? null : incoming.createOrigin,
+    }, stored),
+  };
 }
 
 function acceptsServerCopy(stored: LocalRecord, incoming: LocalRecord) {
@@ -45,6 +59,43 @@ function acceptsServerCopy(stored: LocalRecord, incoming: LocalRecord) {
     && incoming.pending == null
     && incoming.saveState === 'synced'
     && canonicalJson(incoming.snapshot) === canonicalJson(stored.conflict?.serverSnapshot);
+}
+
+function sameWriter(stored: LocalRecord, incoming: LocalRecord) {
+  return Boolean(incoming.writerId) && incoming.writerId === stored.writerId;
+}
+
+/** A normal edit may write only when it is based on the stored snapshot, or this same tab is continuing its own chain. */
+function rejectsStaleEdit(stored: LocalRecord, incoming: LocalRecord): boolean {
+  if (incoming.tabNotice) return true;
+  const expected = incoming.expectedStoredRevision;
+  if (expected != null && expected !== stored.localRevision) {
+    const continuation = sameWriter(stored, incoming)
+      && expected < stored.localRevision
+      && incoming.localRevision > stored.localRevision
+      && (incoming.baseRevision ?? -1) >= (stored.baseRevision ?? -1);
+    if (!continuation) return true;
+  }
+  if (stored.localRevision > incoming.localRevision) return true;
+  const baseIsAhead = (stored.baseRevision ?? -1) > (incoming.baseRevision ?? -1);
+  if (baseIsAhead && canonicalJson(stored.snapshot) !== canonicalJson(incoming.snapshot)) return true;
+  const sameRevision = stored.localRevision === incoming.localRevision
+    && canonicalJson(stored.snapshot) !== canonicalJson(incoming.snapshot)
+    && !isBlankSnapshot(stored.snapshot);
+  return sameRevision;
+}
+
+function resolveResolutionSave(stored: LocalRecord, incoming: LocalRecord): SaveOutcome {
+  return {
+    status: 'stored',
+    record: asStored({
+      ...incoming,
+      tabNotice: null,
+      documentSync: mergeDocumentSync(stored, incoming),
+      documentLocal: mergeLocalBytes(stored, incoming),
+      createOrigin: incoming.createOrigin === undefined ? stored.createOrigin ?? null : incoming.createOrigin,
+    }, stored),
+  };
 }
 
 function resolveEditSave(stored: LocalRecord, incoming: LocalRecord): SaveOutcome {
@@ -60,31 +111,28 @@ function resolveEditSave(stored: LocalRecord, incoming: LocalRecord): SaveOutcom
         tabNotice: null,
         saveState: 'synced',
         localRevision: Math.max(stored.localRevision, incoming.localRevision),
+        writerId: incoming.writerId || stored.writerId,
         documentSync: mergeDocumentSync(stored, incoming),
         documentLocal: mergeLocalBytes(stored, incoming),
-      }),
+        createOrigin: null,
+      }, stored),
     };
   }
+  if (rejectsStaleEdit(stored, incoming)) return { status: 'stale', stored: asStored(stored, null) };
   const dropsInflight = stored.pending?.submitted === true && (
     !incoming.pending?.submitted
     || incoming.pending.opId !== stored.pending.opId
     || canonicalJson(incoming.pending.snapshot) !== canonicalJson(stored.pending.snapshot)
   );
-  const baseIsAhead = (stored.baseRevision ?? -1) > (incoming.baseRevision ?? -1);
-  const revisionIsAhead = stored.localRevision > incoming.localRevision;
-  if (dropsInflight || baseIsAhead || revisionIsAhead) {
-    if (canonicalJson(stored.snapshot) === canonicalJson(incoming.snapshot) && !dropsInflight) {
-      return { status: 'stored', record: asStored(stored) };
-    }
+  if (dropsInflight) {
     const merged = withLocalSnapshot(stored, incoming.snapshot);
     merged.documentSync = mergeDocumentSync(stored, incoming);
     merged.documentLocal = mergeLocalBytes(stored, incoming);
-    return { status: 'stored', record: asStored(merged) };
+    merged.writerId = incoming.writerId || stored.writerId;
+    merged.createOrigin = incoming.createOrigin === undefined ? stored.createOrigin ?? null : incoming.createOrigin;
+    merged.expectedStoredRevision = merged.localRevision;
+    return { status: 'stored', record: asStored(merged, stored) };
   }
-  const sameRevision = stored.localRevision === incoming.localRevision
-    && canonicalJson(stored.snapshot) !== canonicalJson(incoming.snapshot)
-    && !isBlankSnapshot(stored.snapshot);
-  if (sameRevision) return { status: 'stale', stored: asStored(stored) };
   return {
     status: 'stored',
     record: asStored({
@@ -92,6 +140,7 @@ function resolveEditSave(stored: LocalRecord, incoming: LocalRecord): SaveOutcom
       baseRevision: (incoming.baseRevision ?? -1) >= (stored.baseRevision ?? -1) ? incoming.baseRevision : stored.baseRevision,
       documentSync: mergeDocumentSync(stored, incoming),
       documentLocal: mergeLocalBytes(stored, incoming),
-    }),
+      createOrigin: incoming.createOrigin === undefined ? stored.createOrigin ?? null : incoming.createOrigin,
+    }, stored),
   };
 }

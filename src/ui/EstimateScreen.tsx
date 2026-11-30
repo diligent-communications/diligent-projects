@@ -4,7 +4,7 @@ import {
   calculationText,
   deriveDraft,
   estimateRows,
-  estimateTotalCents,
+  estimateTotalLabel,
   EstimateInputError,
   formatCents,
   formatMarkup,
@@ -35,7 +35,6 @@ function useNarrowScreen() {
 }
 
 function money(cents: number | null, status?: string) {
-  if (status === 'rounding_undecided') return 'Rounding undecided';
   if (status === 'out_of_range') return 'Out of range';
   return formatCents(cents);
 }
@@ -51,7 +50,7 @@ export function EstimateScreen({
   const [quantityError, setQuantityError] = useState('');
   const narrow = useNarrowScreen();
   const rows = useMemo(() => estimateRows(template, draft), [draft]);
-  const totalCents = estimateTotalCents(rows);
+  const total = estimateTotalLabel(rows);
   const selected = lineById(rows, selectedId);
 
   function changeQuantity(lineId: string, raw: string) {
@@ -84,7 +83,7 @@ export function EstimateScreen({
         <p className="eyebrow">Estimate</p>
         <h1>{template.name}</h1>
         <p className="draft-meta">Draft {draft.jobId} from {draft.templateName}. Before tax.</p>
-        <p className="draft-meta" data-estimate-total={totalCents ?? 'unknown'}>Estimate total {formatCents(totalCents)}. Before tax.</p>
+        <p className="draft-meta" data-estimate-total={total.cents ?? 'unknown'} data-estimate-total-label={total.label}>{total.label} {formatCents(total.cents)}. Before tax.</p>
         {quantityError ? <p className="field-error" role="alert">{quantityError}</p> : null}
       </header>
       <div className="workspace">
@@ -237,6 +236,7 @@ function EstimateHelper({
       <h2>{row.name}</h2>
       <p className={overridden ? 'status-tile is-overridden' : 'status-tile'}>{overridden ? 'Overridden' : 'Calculated'}</p>
       <p className="calculation" data-markup-step="">{calculationText(row)}</p>
+      <p className="line-note" data-rounding-rule="">Charge before tax rounds half-up to the nearest cent. This is the current synthetic default.</p>
       <dl>
         <div>
           <dt>Calculated cost</dt>

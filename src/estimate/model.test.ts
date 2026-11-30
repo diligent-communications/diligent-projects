@@ -3,9 +3,11 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
+  calculationText,
   chargeBeforeTaxCents,
   deriveDraft,
   estimateRows,
+  estimateTotalLabel,
   EstimateInputError,
   freezeTemplate,
   lineById,
@@ -172,4 +174,20 @@ test('an out-of-range quantity is refused and a stored one does not close the es
   materials.quantity = 1_000_000_000_000;
   assert.equal(projectLine(materials).chargeStatus, 'out_of_range');
   assert.doesNotThrow(() => estimateRows(template, stored));
+});
+
+test('the estimate total says when an included line is incomplete', () => {
+  const { template } = loadTemplate();
+  const draft = deriveDraft(template, 'SYN-EST-1');
+  const partial = estimateTotalLabel(estimateRows(template, draft));
+  assert.equal(partial.incompleteCount, 1);
+  assert.equal(partial.cents, 22000);
+  assert.equal(partial.label, 'Partial estimate total (1 incomplete line)');
+  const filled = setQuantity(draft, 'exterior-doors', 1);
+  const complete = estimateTotalLabel(estimateRows(template, filled));
+  assert.equal(complete.incompleteCount, 0);
+  assert.equal(complete.cents, 22000 + 49500);
+  assert.equal(complete.label, 'Estimate total');
+  const doors = lineById(estimateRows(template, filled), 'exterior-doors');
+  assert.match(doors ? calculationText(doors) : '', /half-up to the nearest cent/);
 });

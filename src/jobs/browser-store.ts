@@ -53,6 +53,9 @@ export function normalizeRecord(result: LocalRecord): LocalRecord {
     localRevision: result.localRevision ?? 0,
     stored: result.stored ?? true,
     browserSaveError: result.browserSaveError ?? false,
+    writerId: result.writerId ?? '',
+    expectedStoredRevision: result.expectedStoredRevision ?? result.localRevision ?? 0,
+    createOrigin: result.createOrigin ?? null,
     pending: result.pending ? { ...result.pending, submitted: result.pending.submitted === true } : null,
   };
 }

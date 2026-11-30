@@ -65,11 +65,9 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
   for (const line of snapshot.draft.lines) {
     const projection = projectLine(line);
     if (projection.chargeStatus !== 'ready' || projection.usedCostCents == null || projection.chargeBeforeTaxCents == null) {
-      const reason = projection.chargeStatus === 'rounding_undecided'
-        ? 'The markup for this line could not be rounded to the cent. It is not in the contractor total.'
-        : projection.chargeStatus === 'out_of_range'
-          ? 'The amount is outside the range this estimate can store. This line is not in the contractor total.'
-          : 'Quantity is missing. This line is not in the contractor total.';
+      const reason = projection.chargeStatus === 'out_of_range'
+        ? 'The amount is outside the range this estimate can store. This line is not in the contractor total.'
+        : 'Quantity is missing. This line is not in the contractor total.';
       incomplete.push({ id: line.lineId, name: line.name, reason });
       continue;
     }

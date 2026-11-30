@@ -20,4 +20,6 @@ npm run preview
 
 `npm run preview` serves the production build on the same page port. It does not start the API. Run `npm run api` in a second terminal when that page needs the local API. The production build registers a service worker. The first online visit caches the page and its built assets, and one later reload can open the saved job after both the page server and the local API are stopped. That check is a browser reload, not an installed Android or Windows restart.
 
+Estimate charges round half-up to the nearest cent. That is the current synthetic default, not a final pricing policy.
+
 Tax, signatures, billing issuance, production storage, and the final estimate grid are outside this slice.

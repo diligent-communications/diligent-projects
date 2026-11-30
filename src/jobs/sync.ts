@@ -1,4 +1,5 @@
 import { deleteFile as deleteStoredFile, loadFile as loadStoredFile, loadRecord as loadStoredRecord, saveFile as saveStoredFile, saveRecord as saveStoredRecord } from './browser-store.ts';
+import { type SavePurpose } from './record-save.ts';
 import type { JobStorage } from './memory-store.ts';
 import {
   adoptOwnCreate,
@@ -43,7 +44,7 @@ function loadRecord(jobId: string) {
   return storage.loadRecord(jobId);
 }
 
-async function remember(record: LocalRecord, purpose: 'edit' | 'sync'): Promise<LocalRecord> {
+async function remember(record: LocalRecord, purpose: SavePurpose): Promise<LocalRecord> {
   const outcome = await storage.saveRecord(record, purpose);
   if (outcome.status === 'stored') return outcome.record;
   if (purpose === 'edit') {
@@ -73,10 +74,10 @@ export function saveSyncRecord(record: LocalRecord) {
   return rememberSync(record);
 }
 
-export async function persistRecord(record: LocalRecord): Promise<LocalRecord> {
+export async function persistRecord(record: LocalRecord, purpose: 'edit' | 'resolution' = 'edit'): Promise<LocalRecord> {
   const jobId = record.snapshot.jobId;
   const previous = editChains.get(jobId) ?? Promise.resolve();
-  const run = previous.then(() => remember(record, 'edit'), () => remember(record, 'edit'));
+  const run = previous.then(() => remember(record, purpose), () => remember(record, purpose));
   editChains.set(jobId, run.then(() => undefined, () => undefined));
   try {
     return await run;
@@ -86,6 +87,7 @@ export async function persistRecord(record: LocalRecord): Promise<LocalRecord> {
 }
 
 export function recordNeedsSync(record: LocalRecord): boolean {
+  if (record.browserSaveError) return false;
   if (record.conflict || record.tabNotice || record.saveState === 'offline' || record.saveState === 'damaged') return false;
   if (record.baseRevision == null || record.pending) return true;
   return record.snapshot.documents.some((document) => documentNeedsBytes(record, document.id));
@@ -190,12 +192,16 @@ async function uploadDocuments(record: LocalRecord): Promise<LocalRecord> {
 }
 
 async function createOnServer(current: LocalRecord): Promise<LocalRecord> {
-  const sentSnapshot = structuredClone(current.snapshot);
-  const response = await apiFetch('/api/jobs', { jobId: current.snapshot.jobId, snapshot: sentSnapshot });
+  let latest = await loadRecord(current.snapshot.jobId) ?? current;
+  if (!latest.createOrigin) {
+    latest = await rememberSync({ ...latest, createOrigin: structuredClone(latest.snapshot) });
+  }
+  const sentSnapshot = structuredClone(latest.snapshot);
+  const response = await apiFetch('/api/jobs', { jobId: latest.snapshot.jobId, snapshot: sentSnapshot });
   const body = await readApi(response);
   if (!response.ok) throw new Error(typeof body.error === 'string' ? body.error : 'create_failed');
-  const latest = await loadRecord(current.snapshot.jobId) ?? current;
-  return rememberSync(adoptOwnCreate(latest, sentSnapshot, {
+  const after = await loadRecord(current.snapshot.jobId) ?? latest;
+  return rememberSync(adoptOwnCreate(after, sentSnapshot, {
     revision: Number(body.revision),
     snapshot: body.snapshot as JobSnapshot,
   }));

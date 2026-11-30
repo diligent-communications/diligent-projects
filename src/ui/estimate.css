@@ -387,7 +387,7 @@ body {
 
 @media print {
   @page { size: letter; margin: 0.75in; }
-  .job-nav, .save-status, .packet-toolbar, .packet-actions { display: none !important; }
+  .job-nav, .save-status, .packet-toolbar, .packet-actions, .no-print, .recovery-panel { display: none !important; }
   .estimate-app { max-width: none; padding: 0; }
   .packet-sheet {
     width: auto;

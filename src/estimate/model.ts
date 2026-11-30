@@ -43,7 +43,7 @@ export type EstimateDraft = {
   lines: DraftLine[];
 };
 
-export type ChargeStatus = 'ready' | 'missing' | 'rounding_undecided' | 'out_of_range';
+export type ChargeStatus = 'ready' | 'missing' | 'out_of_range';
 
 export type ProjectedLine = {
   lineId: string;
@@ -227,20 +227,7 @@ export function projectLine(line: DraftLine): ProjectedLine {
       taxApplied: false,
     };
   } catch (error) {
-    if (error instanceof EstimateInputError && error.code === 'rounding_undecided') {
-      return {
-        lineId: line.lineId,
-        quantity: line.quantity,
-        quantityStatus: line.quantity == null ? 'missing' : 'present',
-        link: line.link,
-        manualCostCents: line.manualCostCents,
-        proposedCostCents,
-        usedCostCents,
-        chargeBeforeTaxCents: null,
-        chargeStatus: 'rounding_undecided',
-        taxApplied: false,
-      };
-    }
+    if (error instanceof EstimateInputError && error.code === 'amount_out_of_range') return outOfRange(line, proposedCostCents);
     throw error;
   }
 }
@@ -288,15 +275,29 @@ export function estimateRows(template: EstimateTemplate, draft: EstimateDraft): 
   return rows;
 }
 
-export function estimateTotalCents(rows: EstimateTableRow[]): number | null {
+export function estimateTotalLabel(rows: EstimateTableRow[]): { cents: number | null; incompleteCount: number; label: string } {
   let total = 0;
   let ready = false;
+  let incompleteCount = 0;
   for (const row of rows) {
-    if (row.kind !== 'line' || row.projection.chargeStatus !== 'ready' || row.projection.chargeBeforeTaxCents == null) continue;
-    total += row.projection.chargeBeforeTaxCents;
-    ready = true;
+    if (row.kind !== 'line') continue;
+    if (row.projection.chargeStatus === 'ready' && row.projection.chargeBeforeTaxCents != null) {
+      total += row.projection.chargeBeforeTaxCents;
+      ready = true;
+    } else {
+      incompleteCount += 1;
+    }
   }
-  return ready ? total : null;
+  const noun = incompleteCount === 1 ? 'line' : 'lines';
+  return {
+    cents: ready ? total : null,
+    incompleteCount,
+    label: incompleteCount === 0 ? 'Estimate total' : `Partial estimate total (${incompleteCount} incomplete ${noun})`,
+  };
+}
+
+export function estimateTotalCents(rows: EstimateTableRow[]): number | null {
+  return estimateTotalLabel(rows).cents;
 }
 
 export function lineById(rows: EstimateTableRow[], lineId: string): LineTableRow | null {
@@ -335,7 +336,7 @@ export function calculationText(row: LineTableRow): string {
   if (projection.chargeStatus === 'out_of_range') return 'This amount is outside the range this estimate can store.';
   if (projection.quantityStatus === 'missing' || projection.proposedCostCents == null) {
     if (projection.link === 'overridden' && projection.usedCostCents != null && projection.chargeBeforeTaxCents != null) {
-      return `Manual cost ${formatCents(projection.usedCostCents)} plus ${formatMarkup(row.markupBps)} markup = ${formatCents(projection.chargeBeforeTaxCents)}.`;
+      return `Manual cost ${formatCents(projection.usedCostCents)} plus ${formatMarkup(row.markupBps)} markup = ${formatCents(projection.chargeBeforeTaxCents)}. Rounded half-up to the nearest cent.`;
     }
     return 'Quantity is unknown, so the calculated cost is unknown.';
   }
@@ -344,5 +345,5 @@ export function calculationText(row: LineTableRow): string {
   const used = projection.link === 'overridden'
     ? `Manual cost ${formatCents(projection.usedCostCents)} replaces that calculated cost.`
     : `Cost used ${formatCents(projection.usedCostCents)}.`;
-  return `${quantityStep}. ${used} ${formatMarkup(row.markupBps)} markup = ${formatCents(projection.chargeBeforeTaxCents)}.`;
+  return `${quantityStep}. ${used} ${formatMarkup(row.markupBps)} markup = ${formatCents(projection.chargeBeforeTaxCents)}. Rounded half-up to the nearest cent.`;
 }

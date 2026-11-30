@@ -80,7 +80,7 @@ test('an edit typed during flush stays queued until the sent snapshot is acknowl
     saveState: 'local',
   }), 'sync');
   let release: (response: Response) => void = () => undefined;
-  const requests: { opId?: string; baseRevision?: number; quantity?: number }[] = [];
+  const requests: { opId?: string; baseRevision?: number; quantity?: number | null }[] = [];
   globalThis.fetch = async (_url, init) => {
     const body = JSON.parse(String(init?.body)) as { opId: string; baseRevision: number; snapshot: JobSnapshot };
     requests.push({ opId: body.opId, baseRevision: body.baseRevision, quantity: quantityOf(body.snapshot) });
@@ -180,7 +180,7 @@ test('typing during the initial create does not conflict with the blank server j
   assert.match(saveStatusText(done!), /Synced to the local API, revision 2/);
 });
 
-test('an edit during document upload keeps the saved base revision', async () => {
+test('an edit during document upload does not put a stale snapshot on the newer base', async () => {
   resetSyncForTests();
   const memory = createMemoryStore();
   useJobStorage(memory.store);
@@ -208,13 +208,17 @@ test('an edit during document upload keeps the saved base revision', async () =>
   edited.draft = setQuantity(edited.draft!, 'materials', 12);
   const stale = record(edited, { baseRevision: 4, localRevision: 4, pending: { opId: 'op-old', snapshot: priced(jobId, 11), submitted: false } });
   const saved = await persistRecord(stale);
-  assert.equal(saved.conflict, null);
-  assert.equal(saved.baseRevision, 5);
+  assert.equal(saved.tabNotice == null, false);
   assert.equal(quantityOf(saved.snapshot), 12);
+  const kept = await memory.store.loadRecord(jobId);
+  assert.equal(kept?.baseRevision, 5);
+  assert.equal(quantityOf(kept!.snapshot), 10);
+  assert.equal(kept?.conflict, null);
   release(jsonResponse(200, { document: snapshot.documents[0], copy: 'server' }));
   const done = await flushing;
   assert.equal(done?.conflict, null);
   assert.equal(done?.baseRevision, 5);
+  assert.equal(quantityOf(done!.snapshot), 10);
   assert.equal(done?.documentSync['doc-plan'], 'server');
 });
 
@@ -429,4 +433,133 @@ test('conflict text shows currency and explains a link change when the amounts m
   assert.match(lines.join('\n'), /manual cost/);
   assert.match(lines.join('\n'), /calculated cost/);
   assert.equal(lines.some((line) => line.includes('23000')), false);
+});
+
+test('Keep this browser copy clears a submitted conflict, survives reload, and submits cleanly', async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const jobId = 'SYN-KEEP-409';
+  const mine = priced(jobId, 14);
+  const serverCopy = priced(jobId, 11);
+  await memory.store.saveRecord(record(mine, {
+    localRevision: 3,
+    baseRevision: 2,
+    pending: { opId: 'op-mine', snapshot: mine, submitted: false },
+    saveState: 'local',
+  }), 'sync');
+  let phase: 'conflict' | 'accept' = 'conflict';
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body)) as { opId: string; baseRevision: number; snapshot: JobSnapshot };
+    if (phase === 'conflict') {
+      return jsonResponse(409, {
+        status: 'conflict',
+        reason: 'stale_base_revision',
+        granularity: 'whole-draft',
+        productionChoice: false,
+        opId: body.opId,
+        baseRevision: body.baseRevision,
+        serverRevision: 4,
+        prior: serverCopy,
+        attempted: body.snapshot,
+      });
+    }
+    return jsonResponse(200, {
+      status: 'accepted',
+      opId: body.opId,
+      baseRevision: body.baseRevision,
+      revision: body.baseRevision + 1,
+      contentHash: 'kept',
+      stable: true,
+    });
+  };
+  const conflicted = await flushJob(jobId);
+  assert.equal(conflicted?.conflict?.serverRevision, 4);
+  assert.equal(conflicted?.pending?.submitted, true);
+  assert.equal(quantityOf(conflicted!.snapshot), 14);
+  const kept = await persistRecord(keepBrowserCopy(conflicted!), 'resolution');
+  const reloaded = await memory.store.loadRecord(jobId);
+  assert.equal(reloaded?.conflict, null);
+  assert.equal(reloaded?.pending?.submitted, false);
+  assert.equal(reloaded?.baseRevision, 4);
+  assert.equal(quantityOf(reloaded!.snapshot), 14);
+  assert.equal(kept.conflict, null);
+  phase = 'accept';
+  const done = await flushJob(jobId);
+  assert.equal(done?.conflict, null);
+  assert.equal(done?.pending, null);
+  assert.equal(done?.baseRevision, 5);
+  assert.equal(quantityOf(done!.snapshot), 14);
+  assert.match(saveStatusText(done!), /Synced to the local API, revision 5/);
+});
+
+test('a lost create response keeps the later edit without a self-conflict', async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const jobId = 'SYN-LOST-CREATE';
+  const original = priced(jobId, 10);
+  original.customerName = 'Synthetic Customer';
+  await memory.store.saveRecord(record(original, { baseRevision: null, localRevision: 1, saveState: 'local' }), 'sync');
+  let creates = 0;
+  let origin: JobSnapshot | null = null;
+  globalThis.fetch = async (url, init) => {
+    const body = JSON.parse(String(init?.body)) as { snapshot?: JobSnapshot; opId?: string; baseRevision?: number };
+    if (String(url).endsWith('/api/jobs')) {
+      creates += 1;
+      if (creates === 1) {
+        origin = body.snapshot ?? null;
+        throw new Error('response_lost');
+      }
+      return jsonResponse(200, { created: false, revision: 1, snapshot: origin });
+    }
+    return jsonResponse(200, {
+      status: 'accepted',
+      opId: body.opId,
+      baseRevision: body.baseRevision,
+      revision: 2,
+      contentHash: 'follow',
+      stable: true,
+    });
+  };
+  const lost = await flushJob(jobId);
+  assert.equal(lost?.saveState, 'offline');
+  assert.equal(lost?.conflict, null);
+  const edited = withLocalSnapshot(lost!, { ...lost!.snapshot, customerName: 'Ada' });
+  await persistRecord(edited);
+  const done = await flushJob(jobId);
+  assert.equal(creates, 2);
+  assert.equal(done?.conflict, null);
+  assert.equal(done?.snapshot.customerName, 'Ada');
+  assert.equal(done?.baseRevision, 2);
+  assert.equal(done?.pending, null);
+  assert.match(saveStatusText(done!), /Synced to the local API, revision 2/);
+});
+
+test('a failed browser save does not flush or clear the warning', async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const jobId = 'SYN-SAVE-FAIL';
+  const stored = priced(jobId, 10);
+  const unsaved = priced(jobId, 12);
+  await memory.store.saveRecord(record(stored, { localRevision: 2, baseRevision: 2, pending: null, saveState: 'synced' }), 'sync');
+  memory.setFailSaves(true);
+  const failed = await persistRecord(withLocalSnapshot(record(unsaved, { localRevision: 2, baseRevision: 2, writerId: 'tab-a', expectedStoredRevision: 2 }), unsaved));
+  assert.equal(failed.browserSaveError, true);
+  assert.equal(quantityOf(failed.snapshot), 12);
+  assert.equal(recordNeedsSync(failed), false);
+  assert.match(saveStatusText(failed), /could not store the edit/);
+  let flushes = 0;
+  let visible = failed;
+  for (let step = 0; step < 4; step += 1) {
+    if (!recordNeedsSync(visible)) break;
+    flushes += 1;
+    visible = failed;
+  }
+  assert.equal(flushes, 0);
+  assert.equal(visible.browserSaveError, true);
+  const untouched = await memory.store.loadRecord(jobId);
+  assert.equal(quantityOf(untouched!.snapshot), 10);
+  memory.setFailSaves(false);
 });
