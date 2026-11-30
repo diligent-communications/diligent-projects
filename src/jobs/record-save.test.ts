@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { deriveDraft, freezeTemplate, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
 import { createMemoryStore } from './memory-store.ts';
+import { pinSavedRevision } from './packet.ts';
 import { keepBrowserCopy, useOtherTab, withLocalSnapshot, type JobSnapshot, type LocalRecord } from './revision.ts';
 import { persistRecord, resetSyncForTests, useJobStorage } from './sync.ts';
 
@@ -113,29 +114,73 @@ test('a second keystroke sent before the stale result returns does not overwrite
   assert.equal(stored?.writerId, 'tab-a');
 });
 
-test('a stale base does not copy this tab onto a newer base, while the same tab can keep typing', async () => {
+test('a same-tab flush base is adopted, and another tab or a newer stored revision is still rejected', async () => {
   resetSyncForTests();
   const memory = createMemoryStore();
   useJobStorage(memory.store);
   const jobId = 'SYN-STALE-BASE';
-  await memory.store.saveRecord(record(priced(jobId, 10), {
+  const acknowledged = priced(jobId, 10);
+  acknowledged.documents = [{ id: 'doc-plan', name: 'synthetic-plan.txt', mediaType: 'text/plain', byteLength: 4, sha256: 'abc' }];
+  await memory.store.saveRecord(record(acknowledged, {
+    localRevision: 6,
+    baseRevision: 5,
+    writerId: 'tab-a',
+    expectedStoredRevision: 6,
+    documentSync: { 'doc-plan': 'server' },
+    documentLocal: { 'doc-plan': true },
+  }), 'sync');
+  const phone = structuredClone(acknowledged);
+  phone.customerPhone = '555-0199';
+  const sameTab = record(phone, {
+    localRevision: 7,
+    baseRevision: 4,
+    expectedStoredRevision: 6,
+    writerId: 'tab-a',
+    pending: { opId: 'op-phone', snapshot: phone, submitted: false },
+  });
+  const adopted = await persistRecord(sameTab);
+  assert.equal(adopted.tabNotice, null);
+  assert.equal(adopted.baseRevision, 5);
+  assert.equal(adopted.snapshot.customerPhone, '555-0199');
+  assert.equal(adopted.documentSync['doc-plan'], 'server');
+  assert.equal(adopted.pending?.opId, 'op-phone');
+  const stored = await memory.store.loadRecord(jobId);
+  assert.equal(stored?.baseRevision, 5);
+  assert.equal(stored?.snapshot.customerPhone, '555-0199');
+  assert.equal(stored?.tabNotice, null);
+
+  const otherJob = 'SYN-STALE-OTHER';
+  await memory.store.saveRecord(record(priced(otherJob, 10), {
     localRevision: 6,
     baseRevision: 5,
     writerId: 'tab-a',
     expectedStoredRevision: 6,
   }), 'sync');
-  const staleBase = record(priced(jobId, 12), {
+  const otherTab = await persistRecord(record(priced(otherJob, 12), {
     localRevision: 7,
     baseRevision: 4,
     expectedStoredRevision: 6,
+    writerId: 'tab-b',
+  }));
+  assert.ok(otherTab.tabNotice);
+  assert.equal(quantityOf((await memory.store.loadRecord(otherJob))!.snapshot), 10);
+
+  const newerJob = 'SYN-STALE-NEWER';
+  await memory.store.saveRecord(record(priced(newerJob, 10), {
+    localRevision: 8,
+    baseRevision: 5,
     writerId: 'tab-a',
-  });
-  const rejected = await persistRecord(staleBase);
-  assert.ok(rejected.tabNotice);
-  assert.equal(quantityOf(rejected.snapshot), 12);
-  const stored = await memory.store.loadRecord(jobId);
-  assert.equal(stored?.baseRevision, 5);
-  assert.equal(quantityOf(stored!.snapshot), 10);
+    expectedStoredRevision: 8,
+  }), 'sync');
+  const newerStored = await persistRecord(record(priced(newerJob, 12), {
+    localRevision: 9,
+    baseRevision: 4,
+    expectedStoredRevision: 6,
+    writerId: 'tab-a',
+  }));
+  assert.ok(newerStored.tabNotice);
+  assert.equal((await memory.store.loadRecord(newerJob))?.localRevision, 8);
+  assert.equal(quantityOf((await memory.store.loadRecord(newerJob))!.snapshot), 10);
 
   const mine = record(priced('SYN-STALE-TYPE', 10), { localRevision: 4, baseRevision: 4, writerId: 'tab-a', expectedStoredRevision: 4 });
   await memory.store.saveRecord(mine, 'sync');
@@ -162,4 +207,92 @@ test('an explicit Keep this tab copy replaces the stored snapshot', async () => 
   assert.equal(stored?.conflict, null);
   assert.equal(quantityOf(stored!.snapshot), 12);
   assert.equal(kept.pending?.submitted, false);
+});
+
+test('a resolution save is rejected when storage moved after the comparison', async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const jobId = 'SYN-RESOLVE-MOVED';
+  const compared = record(priced(jobId, 10), { localRevision: 4, writerId: 'tab-a', expectedStoredRevision: 4 });
+  await memory.store.saveRecord(compared, 'sync');
+  const choice = keepBrowserCopy(record(priced(jobId, 12), {
+    localRevision: 4,
+    expectedStoredRevision: 4,
+    writerId: 'tab-b',
+    tabNotice: { localRevision: 4, snapshot: priced(jobId, 10) },
+  }));
+  await memory.store.saveRecord(record(priced(jobId, 14), { localRevision: 6, writerId: 'tab-a', expectedStoredRevision: 6 }), 'sync');
+  const rejected = await persistRecord({ ...choice, expectedStoredRevision: 4 }, 'resolution');
+  assert.equal(rejected.tabNotice?.localRevision, 6);
+  assert.equal(quantityOf(rejected.tabNotice!.snapshot), 14);
+  const stored = await memory.store.loadRecord(jobId);
+  assert.equal(stored?.localRevision, 6);
+  assert.equal(quantityOf(stored!.snapshot), 14);
+  assert.equal(quantityOf(rejected.snapshot), 12);
+});
+
+test('pinning a preview advances the stored revision so the same counter cannot clear it', async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const jobId = 'SYN-PIN-REV';
+  const saved = record(priced(jobId, 10), {
+    localRevision: 4,
+    baseRevision: 4,
+    saveState: 'synced',
+    pending: null,
+    writerId: 'tab-a',
+    expectedStoredRevision: 4,
+  });
+  await memory.store.saveRecord(saved, 'sync');
+  const pinned = pinSavedRevision(saved, template);
+  assert.equal(pinned.localRevision, 5);
+  const storedPin = await persistRecord({ ...pinned, writerId: 'tab-a', expectedStoredRevision: 4 });
+  assert.equal(storedPin.pinnedPreview?.revision, 4);
+  assert.equal(storedPin.localRevision, 5);
+  const older = await persistRecord({
+    ...saved,
+    writerId: 'tab-b',
+    expectedStoredRevision: 4,
+    localRevision: 4,
+    snapshot: { ...saved.snapshot, customerPhone: '555-0111' },
+  });
+  assert.ok(older.tabNotice);
+  const kept = await memory.store.loadRecord(jobId);
+  assert.equal(kept?.pinnedPreview?.revision, 4);
+  assert.equal(kept?.snapshot.customerPhone, '555-0100');
+});
+
+test('a removed document does not get its local-bytes flag back', async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const jobId = 'SYN-DOC-FLAG';
+  const snapshot = priced(jobId, 10);
+  snapshot.documents = [{ id: 'doc-plan', name: 'synthetic-plan.txt', mediaType: 'text/plain', byteLength: 4, sha256: 'abc' }];
+  await memory.store.saveRecord(record(snapshot, {
+    localRevision: 3,
+    writerId: 'tab-a',
+    expectedStoredRevision: 3,
+    documentSync: { 'doc-plan': 'browser' },
+    documentLocal: { 'doc-plan': true },
+  }), 'sync');
+  const removedSnapshot = { ...snapshot, documents: [] };
+  const removed = await persistRecord(withLocalSnapshot(record(removedSnapshot, {
+    localRevision: 3,
+    baseRevision: 4,
+    writerId: 'tab-a',
+    expectedStoredRevision: 3,
+    documentSync: {},
+    documentLocal: {},
+  }), removedSnapshot));
+  assert.equal(removed.documentLocal['doc-plan'], undefined);
+  const again = await persistRecord({
+    ...removed,
+    documentLocal: { 'doc-plan': true },
+    writerId: 'tab-a',
+  });
+  assert.equal(again.documentLocal['doc-plan'], undefined);
+  assert.equal((await memory.store.loadRecord(jobId))?.documentLocal['doc-plan'], undefined);
 });

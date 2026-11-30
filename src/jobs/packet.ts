@@ -125,6 +125,7 @@ export function pinSavedRevision(record: LocalRecord, template: EstimateTemplate
   const snapshot = structuredClone(record.snapshot);
   return {
     ...record,
+    localRevision: record.localRevision + 1,
     pinnedPreview: {
       revision: record.baseRevision,
       snapshot,

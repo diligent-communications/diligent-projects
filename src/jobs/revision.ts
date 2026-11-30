@@ -102,6 +102,19 @@ export type LocalRecord = {
   createOrigin?: JobSnapshot | null;
 };
 
+export function documentFlagsForSnapshot(snapshot: JobSnapshot, ...sources: Array<Record<string, true> | undefined>): Record<string, true> {
+  const merged: Record<string, true> = {};
+  for (const source of sources) {
+    if (!source) continue;
+    Object.assign(merged, source);
+  }
+  const live = new Set(snapshot.documents.map((document) => document.id));
+  for (const id of Object.keys(merged)) {
+    if (!live.has(id)) delete merged[id];
+  }
+  return merged;
+}
+
 export function isBlankSnapshot(snapshot: JobSnapshot) {
   return snapshot.customerName.trim() === ''
     && snapshot.customerPhone.trim() === ''
@@ -163,6 +176,25 @@ export function adoptOrConflict(local: LocalRecord, server: { revision: number; 
   };
 }
 
+export function keepTabCopy(record: LocalRecord): LocalRecord {
+  if (!record.tabNotice) return keepBrowserCopy(record);
+  const compared = record.tabNotice.localRevision;
+  return {
+    ...record,
+    tabNotice: null,
+    expectedStoredRevision: compared,
+    stored: false,
+    browserSaveError: false,
+    localRevision: Math.max(record.localRevision, compared) + 1,
+    saveState: record.conflict ? 'conflict' : 'local',
+    pending: record.conflict ? record.pending : {
+      opId: record.pending && !record.pending.submitted ? record.pending.opId : `op-${crypto.randomUUID()}`,
+      snapshot: record.snapshot,
+      submitted: false,
+    },
+  };
+}
+
 export function keepBrowserCopy(record: LocalRecord): LocalRecord {
   if (!record.conflict && !record.tabNotice) return record;
   const baseRevision = record.conflict?.serverRevision ?? record.baseRevision;
@@ -218,13 +250,64 @@ export function useOtherCopy(record: LocalRecord): LocalRecord {
   };
 }
 
+/** Revision of the stored copy this tab has already accounted for, not its in-memory keystroke counter. */
+export function storedRevisionSeen(live: LocalRecord): number {
+  if (live.tabNotice) return live.tabNotice.localRevision;
+  if (live.stored && !live.browserSaveError) return live.localRevision;
+  return live.expectedStoredRevision ?? -1;
+}
+
+export function shouldLoadBroadcast(live: LocalRecord, announcedRevision: number): boolean {
+  return announcedRevision > storedRevisionSeen(live);
+}
+
 export function adoptTabRecord(live: LocalRecord, stored: LocalRecord): LocalRecord {
-  if (stored.localRevision <= live.localRevision) return live;
-  if (live.stored && !live.browserSaveError) return stored;
+  if (live.stored && !live.browserSaveError && !live.tabNotice) {
+    if (stored.localRevision <= live.localRevision) return live;
+    return stored;
+  }
+  if (stored.localRevision <= storedRevisionSeen(live)) return live;
   return {
     ...live,
     tabNotice: { localRevision: stored.localRevision, snapshot: structuredClone(stored.snapshot) },
   };
+}
+
+export type RecoveryPanel = {
+  mode: 'tab' | 'api';
+  heading: string;
+  other: JobSnapshot;
+  keepLabel: string;
+  otherLabel: string;
+};
+
+const memoryLossWarning = 'Reloading or closing this tab loses the unsaved edit on this tab.';
+
+export function recoveryPanel(record: LocalRecord): RecoveryPanel | null {
+  if (record.tabNotice) {
+    return {
+      mode: 'tab',
+      heading: `Another tab has a newer copy. Your edit is still on this tab. ${memoryLossWarning}`,
+      other: record.tabNotice.snapshot,
+      keepLabel: "Keep this tab's copy",
+      otherLabel: 'Use the other tab',
+    };
+  }
+  if (record.conflict?.serverSnapshot) {
+    return {
+      mode: 'api',
+      heading: 'This browser and the local API differ. Neither copy was replaced.',
+      other: record.conflict.serverSnapshot,
+      keepLabel: "Keep this browser's copy",
+      otherLabel: 'Use the API copy',
+    };
+  }
+  return null;
+}
+
+export function showLocalApiRetry(record: LocalRecord): boolean {
+  if (record.conflict) return false;
+  return record.saveState === 'offline';
 }
 
 export function useOtherTab(live: LocalRecord, stored: LocalRecord | null): LocalRecord {
@@ -244,9 +327,15 @@ export function useOtherTab(live: LocalRecord, stored: LocalRecord | null): Loca
 
 export function mergeSyncWrite(stored: LocalRecord, attempted: LocalRecord): LocalRecord {
   const merged = mergeSyncWriteFields(stored, attempted);
-  if (merged.createOrigin != null) return merged;
-  const createOrigin = attempted.createOrigin ?? stored.createOrigin ?? null;
-  return createOrigin ? { ...merged, createOrigin } : merged;
+  const withOrigin = merged.createOrigin != null
+    ? merged
+    : (attempted.createOrigin ?? stored.createOrigin)
+      ? { ...merged, createOrigin: attempted.createOrigin ?? stored.createOrigin ?? null }
+      : merged;
+  return {
+    ...withOrigin,
+    documentLocal: documentFlagsForSnapshot(withOrigin.snapshot, withOrigin.documentLocal),
+  };
 }
 
 function mergeSyncWriteFields(stored: LocalRecord, attempted: LocalRecord): LocalRecord {
@@ -452,9 +541,9 @@ export function draftStatusText(record: LocalRecord): string {
 }
 
 export function saveStatusText(record: LocalRecord): string {
-  if (record.browserSaveError) return 'This browser could not store the edit. It is still on this screen.';
+  if (record.browserSaveError) return `This browser could not store the edit. It is still on this screen. ${memoryLossWarning}`;
   if (record.saveState === 'damaged') return 'The local API store could not be read. It was not replaced.';
-  if (record.tabNotice) return 'Another tab has a newer copy of this job. Your edit is still on this tab.';
+  if (record.tabNotice) return `Another tab has a newer copy of this job. Your edit is still on this tab. ${memoryLossWarning}`;
   if (!record.stored) return 'Saving in this browser.';
   if (record.conflict) {
     const unreachable = record.saveState === 'offline' ? ' The local API is unreachable.' : '';

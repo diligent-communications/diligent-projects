@@ -1,9 +1,23 @@
 import { mergeDocumentSync } from './record-save.ts';
-import { canonicalJson, withLocalSnapshot, type LocalRecord } from './revision.ts';
+import { canonicalJson, documentFlagsForSnapshot, withLocalSnapshot, type LocalRecord } from './revision.ts';
+
+function sameTabProgress(current: LocalRecord, next: LocalRecord) {
+  return Boolean(current.writerId)
+    && current.writerId === next.writerId
+    && !next.tabNotice
+    && (next.baseRevision ?? -1) >= (current.baseRevision ?? -1);
+}
+
+function noticeAfterProgress(current: LocalRecord, next: LocalRecord) {
+  if (!current.tabNotice) return next.tabNotice;
+  if (sameTabProgress(current, next)) return null;
+  return current.tabNotice;
+}
 
 /**
  * Screen state after a background flush.
  * A newly arrived conflict is always kept. A failed browser save is never replaced by an older stored record.
+ * A same-tab acknowledgement is not treated as another tab.
  */
 export function reconcileSyncResult(current: LocalRecord, next: LocalRecord): LocalRecord {
   if (current.browserSaveError) {
@@ -29,9 +43,9 @@ export function reconcileSyncResult(current: LocalRecord, next: LocalRecord): Lo
       writerId: current.writerId || next.writerId,
       conflict: next.conflict,
       saveState: 'conflict',
-      tabNotice: current.tabNotice ?? next.tabNotice,
+      tabNotice: noticeAfterProgress(current, next),
       documentSync: mergeDocumentSync(next, current),
-      documentLocal: { ...next.documentLocal, ...current.documentLocal },
+      documentLocal: documentFlagsForSnapshot(current.snapshot, next.documentLocal, current.documentLocal),
       browserSaveError: false,
     };
   }
@@ -39,8 +53,8 @@ export function reconcileSyncResult(current: LocalRecord, next: LocalRecord): Lo
   if (next.localRevision >= current.localRevision) return next;
   const kept = withLocalSnapshot(next, current.snapshot);
   kept.documentSync = mergeDocumentSync(next, current);
-  kept.documentLocal = { ...next.documentLocal, ...current.documentLocal };
+  kept.documentLocal = documentFlagsForSnapshot(kept.snapshot, next.documentLocal, current.documentLocal);
   kept.writerId = current.writerId || kept.writerId;
-  if (current.tabNotice) kept.tabNotice = current.tabNotice;
+  kept.tabNotice = noticeAfterProgress(current, next);
   return kept;
 }

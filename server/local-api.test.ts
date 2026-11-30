@@ -65,6 +65,26 @@ test('a foreign origin is refused before the temp store changes', async () => {
     });
     assert.equal(created.status, 200);
     assert.equal(store.readJob('SYN-JOB-1')?.snapshot.customerName, 'Synthetic Customer');
+    const uploaded = await fetch(`http://127.0.0.1:${port}/api/jobs/SYN-JOB-1/documents`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        document: {
+          id: 'doc-plan',
+          name: 'synthetic.html',
+          mediaType: 'text/html',
+          byteLength: 5,
+          sha256: 'abc',
+        },
+        bytesBase64: Buffer.from('<b>x</b>').toString('base64'),
+      }),
+    });
+    assert.equal(uploaded.status, 200);
+    const downloaded = await fetch(`http://127.0.0.1:${port}/api/jobs/SYN-JOB-1/documents/doc-plan`);
+    assert.equal(downloaded.status, 200);
+    assert.equal(downloaded.headers.get('x-content-type-options'), 'nosniff');
+    assert.match(downloaded.headers.get('content-disposition') ?? '', /^attachment/);
+    assert.equal(await downloaded.text(), '<b>x</b>');
   } finally {
     server.close();
     rmSync(directory, { recursive: true, force: true });

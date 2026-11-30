@@ -5,12 +5,16 @@ import { deriveDraft, freezeTemplate, setQuantity, type EstimateTemplate } from 
 import { readFileSync } from 'node:fs';
 import {
   adoptOrConflict,
+  adoptTabRecord,
   applyAck,
   canonicalJson,
   createServerJob,
   keepBrowserCopy,
+  recoveryPanel,
   retireMismatchedOp,
   saveStatusText,
+  shouldLoadBroadcast,
+  showLocalApiRetry,
   snapshotDifferences,
   submitSnapshot,
   withLocalSnapshot,
@@ -199,4 +203,71 @@ test('a submitted operation keeps its content and a newer edit becomes the next 
   );
   assert.equal(mismatch.result.status, 'rejected');
   if (mismatch.result.status === 'rejected') assert.equal(mismatch.result.reason, 'op_id_content_mismatch');
+});
+
+function localRecord(snapshot: JobSnapshot, patch: Partial<LocalRecord> = {}): LocalRecord {
+  return {
+    snapshot,
+    baseRevision: 4,
+    pending: null,
+    conflict: null,
+    tabNotice: null,
+    saveState: 'local',
+    documentSync: {},
+    documentLocal: {},
+    pinnedPreview: null,
+    localRevision: 4,
+    stored: true,
+    browserSaveError: false,
+    ...patch,
+  };
+}
+
+test('recovery shows one matching step when a tab notice and an API conflict overlap', () => {
+  const mine = snapshot('SYN-RECOVERY', 12);
+  const otherTab = snapshot('SYN-RECOVERY', 10);
+  const server = snapshot('SYN-RECOVERY', 8);
+  const both = localRecord(mine, {
+    tabNotice: { localRevision: 6, snapshot: otherTab },
+    conflict: { serverRevision: 9, serverSnapshot: server },
+    saveState: 'conflict',
+    stored: false,
+  });
+  const tabOnly = recoveryPanel(both);
+  assert.equal(tabOnly?.mode, 'tab');
+  assert.equal(tabOnly?.other, both.tabNotice?.snapshot);
+  assert.equal(tabOnly?.keepLabel, "Keep this tab's copy");
+  assert.equal(tabOnly?.otherLabel, 'Use the other tab');
+  assert.notEqual(tabOnly?.other, server);
+  assert.match(tabOnly?.heading ?? '', /Reloading or closing this tab loses the unsaved edit/);
+
+  const cleared = { ...both, tabNotice: null };
+  const apiOnly = recoveryPanel(cleared);
+  assert.equal(apiOnly?.mode, 'api');
+  assert.equal(apiOnly?.other, server);
+  assert.equal(apiOnly?.keepLabel, "Keep this browser's copy");
+  assert.equal(apiOnly?.otherLabel, 'Use the API copy');
+  assert.equal(recoveryPanel(localRecord(mine)), null);
+  assert.equal(showLocalApiRetry(cleared), false);
+  assert.equal(showLocalApiRetry(localRecord(mine, { saveState: 'offline', conflict: null })), true);
+  assert.match(saveStatusText(both), /loses the unsaved edit on this tab/);
+  assert.match(saveStatusText(localRecord(mine, { browserSaveError: true, stored: false })), /loses the unsaved edit on this tab/);
+});
+
+test('a broadcast still reaches a stale tab whose local counter moved ahead', () => {
+  const typed = localRecord(snapshot('SYN-BROADCAST', 15), {
+    localRevision: 10,
+    expectedStoredRevision: 4,
+    stored: false,
+    writerId: 'tab-b',
+    tabNotice: { localRevision: 5, snapshot: snapshot('SYN-BROADCAST', 11) },
+  });
+  assert.equal(shouldLoadBroadcast(typed, 6), true);
+  assert.equal(6 <= typed.localRevision, true);
+  assert.equal(shouldLoadBroadcast(typed, 5), false);
+  const stored = localRecord(snapshot('SYN-BROADCAST', 13), { localRevision: 6, writerId: 'tab-a', stored: true });
+  const next = adoptTabRecord(typed, stored);
+  assert.equal(next.tabNotice?.localRevision, 6);
+  assert.equal(next.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 15);
+  assert.equal(next.tabNotice?.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 13);
 });

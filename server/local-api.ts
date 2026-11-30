@@ -99,10 +99,13 @@ export async function handleApi(store: JobStore, request: IncomingMessage, respo
       if (!isStorageId(jobId) || !isStorageId(documentId)) return sendJson(response, 400, { error: 'invalid_id' });
       const found = store.readDocument(jobId, documentId);
       if (!found) return sendJson(response, 404, { error: 'unknown_document' });
+      const safeName = (found.document.name || 'document').replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 80) || 'document';
       response.writeHead(200, {
         'content-type': found.document.mediaType || 'application/octet-stream',
         'content-length': String(found.bytes.length),
         'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+        'content-disposition': `attachment; filename="${safeName}"`,
       });
       response.end(found.bytes);
       return;

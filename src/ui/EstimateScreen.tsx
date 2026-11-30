@@ -2,14 +2,12 @@ import { Fragment, useEffect, useMemo, useState } from 'react';
 import templateData from '../estimate/template.json';
 import {
   calculationText,
-  deriveDraft,
   estimateRows,
   estimateTotalLabel,
   EstimateInputError,
   formatCents,
   formatMarkup,
   freezeTemplate,
-  lineById,
   parseManualCostCents,
   reconnect,
   setManualCost,
@@ -18,21 +16,9 @@ import {
   type EstimateTemplate,
   type LineTableRow,
 } from '../estimate/model';
+import { applyQuantityText, quantityFromCommitted, type QuantityInput } from '../estimate/quantity-input';
 
 const template = freezeTemplate(templateData as EstimateTemplate);
-
-function useNarrowScreen() {
-  const query = '(max-width: 700px)';
-  const [narrow, setNarrow] = useState(() => window.matchMedia(query).matches);
-  useEffect(() => {
-    const media = window.matchMedia(query);
-    const update = () => setNarrow(media.matches);
-    update();
-    media.addEventListener('change', update);
-    return () => media.removeEventListener('change', update);
-  }, []);
-  return narrow;
-}
 
 function money(cents: number | null, status?: string) {
   if (status === 'out_of_range') return 'Out of range';
@@ -47,27 +33,34 @@ export function EstimateScreen({
   onChange: (recipe: (draft: EstimateDraft) => EstimateDraft) => void;
 }) {
   const [selectedId, setSelectedId] = useState('materials');
-  const [quantityError, setQuantityError] = useState('');
-  const narrow = useNarrowScreen();
+  const [quantityFields, setQuantityFields] = useState<Record<string, QuantityInput>>({});
   const rows = useMemo(() => estimateRows(template, draft), [draft]);
   const total = estimateTotalLabel(rows);
-  const selected = lineById(rows, selectedId);
+  const quantityError = quantityFields[selectedId]?.error ?? '';
 
   function changeQuantity(lineId: string, raw: string) {
     setSelectedId(lineId);
+    const committed = rows.find((row) => row.kind === 'line' && row.lineId === lineId);
+    const currentQuantity = committed && committed.kind === 'line' ? committed.projection.quantity : null;
+    const next = applyQuantityText(quantityFromCommitted(currentQuantity), raw);
+    if (next.error) {
+      setQuantityFields((fields) => ({ ...fields, [lineId]: next }));
+      return;
+    }
     try {
-      if (raw.trim() === '') {
-        onChange((current) => setQuantity(current, lineId, null));
-        setQuantityError('');
-        return;
-      }
-      if (!/^\d+$/.test(raw.trim())) return;
-      onChange((current) => setQuantity(current, lineId, Number(raw)));
-      setQuantityError('');
+      onChange((current) => setQuantity(current, lineId, next.quantity));
+      setQuantityFields((fields) => ({ ...fields, [lineId]: next }));
     } catch (error) {
-      setQuantityError(error instanceof EstimateInputError && error.code === 'amount_out_of_range'
-        ? 'That quantity is outside the range this estimate can store. The draft was not changed.'
-        : 'Enter a whole quantity, or leave it blank when it is unknown.');
+      setQuantityFields((fields) => ({
+        ...fields,
+        [lineId]: {
+          text: raw,
+          quantity: currentQuantity,
+          error: error instanceof EstimateInputError && error.code === 'amount_out_of_range'
+            ? 'That quantity is outside the range this estimate can store. The draft was not changed.'
+            : 'Enter a whole quantity',
+        },
+      }));
     }
   }
 
@@ -90,20 +83,12 @@ export function EstimateScreen({
         <EstimateTable
           rows={rows}
           selectedId={selectedId}
-          narrow={narrow}
-          selected={selected}
+          quantityFields={quantityFields}
           onSelect={setSelectedId}
           onQuantity={changeQuantity}
           onManual={applyManual}
           onReconnect={(lineId) => onChange((current) => reconnect(current, lineId))}
         />
-        {narrow || !selected ? null : (
-          <EstimateHelper
-            row={selected}
-            onManual={applyManual}
-            onReconnect={(lineId) => onChange((current) => reconnect(current, lineId))}
-          />
-        )}
       </div>
     </section>
   );
@@ -112,8 +97,7 @@ export function EstimateScreen({
 function EstimateTable({
   rows,
   selectedId,
-  narrow,
-  selected,
+  quantityFields,
   onSelect,
   onQuantity,
   onManual,
@@ -121,8 +105,7 @@ function EstimateTable({
 }: {
   rows: ReturnType<typeof estimateRows>;
   selectedId: string;
-  narrow: boolean;
-  selected: LineTableRow | null;
+  quantityFields: Record<string, QuantityInput>;
   onSelect: (lineId: string) => void;
   onQuantity: (lineId: string, raw: string) => void;
   onManual: (lineId: string, raw: string) => void;
@@ -141,6 +124,7 @@ function EstimateTable({
             <th scope="col">Cost</th>
             <th scope="col">Markup</th>
             <th scope="col">Charge</th>
+            <th scope="col">Estimate Helper</th>
           </tr>
         </thead>
         <tbody>
@@ -148,11 +132,14 @@ function EstimateTable({
             if (row.kind === 'category') {
               return (
                 <tr key={row.categoryId} className="category-row">
-                  <th scope="rowgroup" colSpan={7}>{row.name}</th>
+                  <th scope="rowgroup" colSpan={8}>{row.name}</th>
                 </tr>
               );
             }
             const active = row.lineId === selectedId;
+            const quantityField = quantityFields[row.lineId];
+            const quantityText = quantityField?.text ?? (row.projection.quantity == null ? '' : String(row.projection.quantity));
+            const quantityMessage = quantityField?.error ?? '';
             return (
               <Fragment key={row.lineId}>
                 <tr
@@ -166,27 +153,27 @@ function EstimateTable({
                     {row.projection.link === 'overridden' ? <span className="override-mark">Overridden</span> : null}
                   </th>
                   <td data-label="Quantity">
-                    <input
-                      aria-label={`${row.name} quantity`}
-                      inputMode="numeric"
-                      value={row.projection.quantity == null ? '' : String(row.projection.quantity)}
-                      onChange={(event) => onQuantity(row.lineId, event.target.value)}
-                      onFocus={() => onSelect(row.lineId)}
-                    />
+                    <span className="quantity-entry">
+                      <input
+                        aria-label={`${row.name} quantity`}
+                        aria-invalid={quantityMessage ? true : undefined}
+                        inputMode="decimal"
+                        value={quantityText}
+                        onChange={(event) => onQuantity(row.lineId, event.target.value)}
+                        onFocus={() => onSelect(row.lineId)}
+                      />
+                      {quantityMessage ? <span className="field-error" role="alert">{quantityMessage}</span> : null}
+                    </span>
                   </td>
                   <td data-label="Unit">{row.unit}</td>
                   <td data-label="Unit cost" className="num">{formatCents(row.unitCostCents)}</td>
                   <td data-label="Cost" className="num">{money(row.projection.usedCostCents)}</td>
                   <td data-label="Markup">{formatMarkup(row.markupBps)}</td>
                   <td data-label="Charge" className="num">{money(row.projection.chargeBeforeTaxCents, row.projection.chargeStatus)}</td>
+                  <td className="helper-cell" data-label="Estimate Helper">
+                    <EstimateHelper row={row} onManual={onManual} onReconnect={onReconnect} />
+                  </td>
                 </tr>
-                {narrow && active && selected ? (
-                  <tr className="helper-hold">
-                    <td colSpan={7}>
-                      <EstimateHelper row={selected} onManual={onManual} onReconnect={onReconnect} />
-                    </td>
-                  </tr>
-                ) : null}
               </Fragment>
             );
           })}
@@ -234,7 +221,7 @@ function EstimateHelper({
     >
       <p className="helper-kicker">Estimate Helper</p>
       <h2>{row.name}</h2>
-      <p className={overridden ? 'status-tile is-overridden' : 'status-tile'}>{overridden ? 'Overridden' : 'Calculated'}</p>
+      <p className={overridden ? 'status-tile is-overridden' : 'status-tile'}>{overridden ? 'Disconnected' : 'Calculated'}</p>
       <p className="calculation" data-markup-step="">{calculationText(row)}</p>
       <p className="line-note" data-rounding-rule="">Charge before tax rounds half-up to the nearest cent. This is the current synthetic default.</p>
       <dl>
@@ -264,7 +251,7 @@ function EstimateHelper({
       <div className="helper-actions">
         <button type="button" onClick={commit}>Use manual cost</button>
         <button type="button" onClick={() => onReconnect(row.lineId)} disabled={!overridden}>
-          Use calculated cost
+          Reconnect
         </button>
       </div>
       {manualError ? <p className="field-error" role="alert">{manualError}</p> : null}

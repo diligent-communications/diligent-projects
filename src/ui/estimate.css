@@ -22,10 +22,6 @@ html, body, #root {
   color: var(--ink);
 }
 
-body {
-  overflow-x: hidden;
-}
-
 .estimate-app {
   max-width: 1120px;
   margin: 0 auto;
@@ -46,11 +42,8 @@ body {
 .draft-meta { margin-top: 4px; }
 
 .workspace {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 300px;
-  gap: 16px;
-  align-items: start;
   margin-top: 16px;
+  min-width: 0;
 }
 
 .table-wrap {
@@ -61,6 +54,7 @@ body {
 
 .estimate-table {
   width: 100%;
+  table-layout: fixed;
   border-collapse: collapse;
   font-size: 0.92rem;
   font-variant-numeric: tabular-nums;
@@ -113,6 +107,13 @@ body {
   font-weight: 650;
 }
 
+.quantity-entry {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+
 .estimate-table input,
 .estimate-helper input {
   width: 6.5rem;
@@ -125,11 +126,21 @@ body {
   padding: 6px 8px;
 }
 
+.estimate-table thead th:last-child {
+  width: 300px;
+}
+
+.helper-cell {
+  width: 300px;
+  vertical-align: top;
+}
+
 .estimate-helper {
-  position: sticky;
-  top: 16px;
   display: grid;
   gap: 8px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
   padding: 12px;
   background: var(--surface);
   border: 1px solid var(--line);
@@ -159,7 +170,10 @@ body {
 
 .status-tile.is-overridden { color: var(--override); }
 
-.calculation { margin: 0; }
+.calculation, .estimate-helper h2, .line-note {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
 
 .estimate-helper dl {
   display: grid;
@@ -327,7 +341,8 @@ body {
 
 @media (max-width: 700px) {
   .estimate-app { padding: 10px; }
-  .workspace { display: block; }
+  .workspace { display: block; min-width: 0; }
+  .helper-cell { width: auto; max-width: 100%; }
   .estimate-table thead { display: none; }
   .estimate-table,
   .estimate-table tbody,
@@ -356,12 +371,17 @@ body {
   .category-row th::before { content: none; }
   .estimate-table input,
   .estimate-helper input { width: 100%; min-height: 44px; }
-  .estimate-helper { position: static; }
-  .estimate-table tr.helper-hold td {
+  .estimate-helper { position: static; max-width: 100%; }
+  .estimate-table td.helper-cell {
     display: block;
-    padding: 0 0 8px;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
   }
-  .estimate-table tr.helper-hold td::before { content: none; }
+  .estimate-table td.helper-cell::before {
+    display: block;
+    margin-bottom: 6px;
+  }
   .packet-sheet { width: auto; min-height: 0; padding: 12px; }
   .packet-table thead { display: none; }
   .packet-table,

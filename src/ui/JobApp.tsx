@@ -6,7 +6,7 @@ import { maxDocumentBytes } from '../jobs/limits';
 import { reconcileSyncResult } from '../jobs/reconcile';
 import { fetchServerDocument, flushJob, persistRecord, recordNeedsSync, removeSavedDocument, sha256Bytes } from '../jobs/sync';
 import { pinSavedRevision, previewStatusText } from '../jobs/packet';
-import { adoptTabRecord, draftStatusText, keepBrowserCopy, saveStatusText, snapshotDifferences, useOtherTab, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
+import { adoptTabRecord, draftStatusText, keepBrowserCopy, keepTabCopy, recoveryPanel, saveStatusText, shouldLoadBroadcast, showLocalApiRetry, snapshotDifferences, useOtherTab, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
 import { EstimateScreen } from './EstimateScreen';
 import { PacketPreview } from './PacketPreview';
 
@@ -102,15 +102,31 @@ export function JobApp() {
   }, []);
 
   useEffect(() => {
-    const channel = new BroadcastChannel('projects-estimate-SYN-JOB-1');
-    channel.onmessage = (event: MessageEvent<{ localRevision?: number }>) => {
-      const revision = event.data?.localRevision;
+    const onUnload = (event: BeforeUnloadEvent) => {
       const current = recordRef.current;
-      if (!current || typeof revision !== 'number' || revision <= current.localRevision) return;
+      if (!current || (!current.tabNotice && !current.browserSaveError)) return;
+      event.preventDefault();
+      event.returnValue = 'Reloading or closing this tab loses the unsaved edit on this tab.';
+    };
+    window.addEventListener('beforeunload', onUnload);
+    return () => window.removeEventListener('beforeunload', onUnload);
+  }, []);
+
+  useEffect(() => {
+    const channel = new BroadcastChannel('projects-estimate-SYN-JOB-1');
+    channel.onmessage = (event: MessageEvent<{ localRevision?: number; writerId?: string }>) => {
+      const revision = event.data?.localRevision;
+      const writerId = event.data?.writerId;
+      const current = recordRef.current;
+      if (!current || typeof revision !== 'number') return;
+      if (writerId && writerId === tabWriterId.current) return;
+      if (!shouldLoadBroadcast(current, revision)) return;
       void loadRecord(jobId).then((stored) => {
         const live = recordRef.current;
-        if (!stored || !live || stored.localRevision <= live.localRevision) return;
+        if (!stored || !live) return;
+        if (stored.writerId && stored.writerId === tabWriterId.current) return;
         const next = adoptTabRecord(live, stored);
+        if (next === live) return;
         recordRef.current = next;
         setRecord(next);
       }).catch(() => {
@@ -122,16 +138,19 @@ export function JobApp() {
 
   useEffect(() => {
     if (!record || !recordNeedsSync(record)) return undefined;
+    const applyFlush = (next: LocalRecord) => {
+      setRecord((current) => {
+        if (!current) return next;
+        const visible = reconcileSyncResult(current, next);
+        recordRef.current = visible;
+        return visible;
+      });
+      setKnownJob(true);
+    };
     const timer = window.setTimeout(() => {
-      void flushJob(jobId).then((next) => {
+      void flushJob(jobId, applyFlush).then((next) => {
         if (!next) return;
-        setRecord((current) => {
-          if (!current) return next;
-          const visible = reconcileSyncResult(current, next);
-          recordRef.current = visible;
-          return visible;
-        });
-        setKnownJob(true);
+        applyFlush(next);
       });
     }, 250);
     return () => window.clearTimeout(timer);
@@ -307,27 +326,48 @@ export function JobApp() {
   function keepThisCopy() {
     const current = recordRef.current;
     if (!current) return;
-    void commit(keepBrowserCopy(current), 'resolution');
+    if (current.tabNotice) {
+      const compared = current.tabNotice.localRevision;
+      void commit({ ...keepTabCopy(current), expectedStoredRevision: compared }, 'resolution');
+      return;
+    }
+    const compared = current.expectedStoredRevision ?? current.localRevision;
+    void commit({ ...keepBrowserCopy(current), expectedStoredRevision: compared }, 'resolution');
   }
 
   async function useOther() {
     const current = recordRef.current;
     if (!current) return;
-    const stored = await loadRecord(jobId);
-    const next = useOtherTab(current, stored);
-    if (current.tabNotice && !current.conflict) {
-      const adopted = {
-        ...next,
+    if (current.tabNotice) {
+      const stored = await loadRecord(jobId);
+      if (!stored || stored.localRevision !== current.tabNotice.localRevision) {
+        if (stored) {
+          const refreshed = {
+            ...current,
+            tabNotice: { localRevision: stored.localRevision, snapshot: structuredClone(stored.snapshot) },
+          };
+          recordRef.current = refreshed;
+          setRecord(refreshed);
+        }
+        return;
+      }
+      const adopted: LocalRecord = {
+        ...stored,
         writerId: tabWriterId.current,
-        expectedStoredRevision: next.localRevision,
+        conflict: current.conflict ?? stored.conflict,
+        saveState: (current.conflict ?? stored.conflict) ? 'conflict' : stored.saveState,
         tabNotice: null,
         browserSaveError: false,
+        expectedStoredRevision: stored.localRevision,
       };
       recordRef.current = adopted;
       setRecord(adopted);
       return;
     }
-    await commit(next, 'resolution');
+    const stored = await loadRecord(jobId);
+    const compared = current.expectedStoredRevision ?? current.localRevision;
+    const next = useOtherTab(current, stored);
+    await commit({ ...next, expectedStoredRevision: compared }, 'resolution');
   }
 
   function startEstimate() {
@@ -355,8 +395,8 @@ export function JobApp() {
   }
 
   const ready = detailsReady(record.snapshot);
-  const otherSnapshot = record.tabNotice?.snapshot ?? record.conflict?.serverSnapshot;
-  const differences = otherSnapshot ? snapshotDifferences(record.snapshot, otherSnapshot) : [];
+  const recovery = recoveryPanel(record);
+  const differences = recovery ? snapshotDifferences(record.snapshot, recovery.other) : [];
 
   return (
     <main className="estimate-app">
@@ -370,18 +410,18 @@ export function JobApp() {
         <p className="save-status" data-save-state={record.saveState} role="status">{saveStatusText(record)}</p>
         <div className="job-actions packet-actions">
           {record.snapshot.draft ? <button type="button" onClick={pinPreview} disabled={!canPin(record)}>Preview this saved revision</button> : null}
-          {record.saveState === 'offline' || record.saveState === 'conflict' ? <button type="button" onClick={retrySync}>Try the local API again</button> : null}
+          {showLocalApiRetry(record) ? <button type="button" onClick={retrySync}>Try the local API again</button> : null}
         </div>
       </header>
-      {otherSnapshot ? (
-        <section className="job-form no-print recovery-panel" data-recovery="">
-          <p className="field-error">{record.tabNotice ? 'Another tab has a newer copy. Your edit is still on this tab.' : 'This browser and the local API differ. Neither copy was replaced.'}</p>
+      {recovery ? (
+        <section className="job-form no-print recovery-panel" data-recovery={recovery.mode}>
+          <p className="field-error">{recovery.heading}</p>
           <ul>
             {differences.map((line) => <li key={line}>{line}</li>)}
           </ul>
           <div className="job-actions">
-            <button type="button" onClick={keepThisCopy}>Keep this browser's copy</button>
-            <button type="button" onClick={useOther}>{record.tabNotice && !record.conflict ? 'Use the other tab' : 'Use the API copy'}</button>
+            <button type="button" onClick={keepThisCopy}>{recovery.keepLabel}</button>
+            <button type="button" onClick={() => void useOther()}>{recovery.otherLabel}</button>
           </div>
         </section>
       ) : null}

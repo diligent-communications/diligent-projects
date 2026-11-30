@@ -1,4 +1,4 @@
-import { canonicalJson, isBlankSnapshot, withLocalSnapshot, type DocumentCopy, type LocalRecord } from './revision.ts';
+import { canonicalJson, documentFlagsForSnapshot, isBlankSnapshot, withLocalSnapshot, type DocumentCopy, type JobSnapshot, type LocalRecord } from './revision.ts';
 
 export type SavePurpose = 'edit' | 'resolution' | 'sync';
 export type SaveOutcome = { status: 'stored'; record: LocalRecord } | { status: 'stale'; stored: LocalRecord };
@@ -27,8 +27,8 @@ export function mergeDocumentSync(stored: LocalRecord, incoming: LocalRecord): R
   return merged;
 }
 
-function mergeLocalBytes(stored: LocalRecord, incoming: LocalRecord): Record<string, true> {
-  return { ...stored.documentLocal, ...incoming.documentLocal };
+function mergeLocalBytes(snapshot: JobSnapshot, stored: LocalRecord, incoming: LocalRecord): Record<string, true> {
+  return documentFlagsForSnapshot(snapshot, stored.documentLocal, incoming.documentLocal);
 }
 
 export function resolveRecordSave(stored: LocalRecord | null, incoming: LocalRecord, purpose: SavePurpose): SaveOutcome {
@@ -65,20 +65,38 @@ function sameWriter(stored: LocalRecord, incoming: LocalRecord) {
   return Boolean(incoming.writerId) && incoming.writerId === stored.writerId;
 }
 
+/**
+ * This tab's flush stored an acknowledged base before the screen heard about it.
+ * The edit is still this tab's next revision, not another tab's write.
+ */
+function sameTabFlushAdvance(stored: LocalRecord, incoming: LocalRecord): boolean {
+  return sameWriter(stored, incoming)
+    && (stored.baseRevision ?? -1) > (incoming.baseRevision ?? -1)
+    && stored.localRevision === incoming.expectedStoredRevision;
+}
+
+function otherTabMoved(stored: LocalRecord, incoming: LocalRecord): boolean {
+  if (incoming.writerId && stored.writerId && stored.writerId !== incoming.writerId) return true;
+  return incoming.expectedStoredRevision != null && stored.localRevision > incoming.expectedStoredRevision;
+}
+
 /** A normal edit may write only when it is based on the stored snapshot, or this same tab is continuing its own chain. */
 function rejectsStaleEdit(stored: LocalRecord, incoming: LocalRecord): boolean {
   if (incoming.tabNotice) return true;
+  const flushAdvance = sameTabFlushAdvance(stored, incoming);
   const expected = incoming.expectedStoredRevision;
   if (expected != null && expected !== stored.localRevision) {
     const continuation = sameWriter(stored, incoming)
       && expected < stored.localRevision
       && incoming.localRevision > stored.localRevision
       && (incoming.baseRevision ?? -1) >= (stored.baseRevision ?? -1);
-    if (!continuation) return true;
+    if (!continuation && !flushAdvance) return true;
   }
   if (stored.localRevision > incoming.localRevision) return true;
   const baseIsAhead = (stored.baseRevision ?? -1) > (incoming.baseRevision ?? -1);
-  if (baseIsAhead && canonicalJson(stored.snapshot) !== canonicalJson(incoming.snapshot)) return true;
+  if (baseIsAhead && canonicalJson(stored.snapshot) !== canonicalJson(incoming.snapshot)) {
+    if (!flushAdvance || otherTabMoved(stored, incoming)) return true;
+  }
   const sameRevision = stored.localRevision === incoming.localRevision
     && canonicalJson(stored.snapshot) !== canonicalJson(incoming.snapshot)
     && !isBlankSnapshot(stored.snapshot);
@@ -86,13 +104,16 @@ function rejectsStaleEdit(stored: LocalRecord, incoming: LocalRecord): boolean {
 }
 
 function resolveResolutionSave(stored: LocalRecord, incoming: LocalRecord): SaveOutcome {
+  if (incoming.expectedStoredRevision != null && incoming.expectedStoredRevision !== stored.localRevision) {
+    return { status: 'stale', stored: asStored(stored, null) };
+  }
   return {
     status: 'stored',
     record: asStored({
       ...incoming,
       tabNotice: null,
       documentSync: mergeDocumentSync(stored, incoming),
-      documentLocal: mergeLocalBytes(stored, incoming),
+      documentLocal: mergeLocalBytes(incoming.snapshot, stored, incoming),
       createOrigin: incoming.createOrigin === undefined ? stored.createOrigin ?? null : incoming.createOrigin,
     }, stored),
   };
@@ -113,7 +134,7 @@ function resolveEditSave(stored: LocalRecord, incoming: LocalRecord): SaveOutcom
         localRevision: Math.max(stored.localRevision, incoming.localRevision),
         writerId: incoming.writerId || stored.writerId,
         documentSync: mergeDocumentSync(stored, incoming),
-        documentLocal: mergeLocalBytes(stored, incoming),
+        documentLocal: mergeLocalBytes(incoming.snapshot, stored, incoming),
         createOrigin: null,
       }, stored),
     };
@@ -127,19 +148,20 @@ function resolveEditSave(stored: LocalRecord, incoming: LocalRecord): SaveOutcom
   if (dropsInflight) {
     const merged = withLocalSnapshot(stored, incoming.snapshot);
     merged.documentSync = mergeDocumentSync(stored, incoming);
-    merged.documentLocal = mergeLocalBytes(stored, incoming);
+    merged.documentLocal = mergeLocalBytes(merged.snapshot, stored, incoming);
     merged.writerId = incoming.writerId || stored.writerId;
     merged.createOrigin = incoming.createOrigin === undefined ? stored.createOrigin ?? null : incoming.createOrigin;
     merged.expectedStoredRevision = merged.localRevision;
     return { status: 'stored', record: asStored(merged, stored) };
   }
+  const snapshot = incoming.snapshot;
   return {
     status: 'stored',
     record: asStored({
       ...incoming,
       baseRevision: (incoming.baseRevision ?? -1) >= (stored.baseRevision ?? -1) ? incoming.baseRevision : stored.baseRevision,
       documentSync: mergeDocumentSync(stored, incoming),
-      documentLocal: mergeLocalBytes(stored, incoming),
+      documentLocal: mergeLocalBytes(snapshot, stored, incoming),
       createOrigin: incoming.createOrigin === undefined ? stored.createOrigin ?? null : incoming.createOrigin,
     }, stored),
   };

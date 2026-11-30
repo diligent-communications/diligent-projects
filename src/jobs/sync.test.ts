@@ -417,7 +417,153 @@ test('document bytes stay when the snapshot save fails', async () => {
   memory.setFailSaves(false);
   const removed = await removeSavedDocument(current, 'doc-plan');
   assert.equal(removed.snapshot.documents.some((item) => item.id === 'doc-plan'), false);
+  assert.ok(await memory.store.loadFile(jobId, 'doc-plan'));
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body)) as { opId?: string; baseRevision?: number };
+    return jsonResponse(200, {
+      status: 'accepted',
+      opId: body.opId,
+      baseRevision: body.baseRevision,
+      revision: Number(body.baseRevision) + 1,
+      contentHash: 'removed',
+      stable: true,
+    });
+  };
+  const synced = await flushJob(jobId);
+  assert.equal(synced?.saveState, 'synced');
+  assert.equal(synced?.snapshot.documents.some((item) => item.id === 'doc-plan'), false);
   assert.equal(await memory.store.loadFile(jobId, 'doc-plan'), null);
+});
+
+test('document bytes stay when removal conflicts before the server accepts it', async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const jobId = 'SYN-REMOVE-CONFLICT';
+  const snapshot = priced(jobId, 10);
+  snapshot.documents = [{ id: 'doc-plan', name: 'synthetic-plan.txt', mediaType: 'text/plain', byteLength: 4, sha256: 'abc' }];
+  const current = record(snapshot, {
+    documentSync: { 'doc-plan': 'browser' },
+    documentLocal: { 'doc-plan': true },
+    baseRevision: 4,
+    localRevision: 4,
+    saveState: 'synced',
+  });
+  await memory.store.saveRecord(current, 'sync');
+  await memory.store.saveFile(jobId, 'doc-plan', new TextEncoder().encode('plan').buffer);
+  const removed = await removeSavedDocument(current, 'doc-plan');
+  assert.ok(await memory.store.loadFile(jobId, 'doc-plan'));
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body)) as { opId?: string; baseRevision?: number; snapshot?: JobSnapshot };
+    return jsonResponse(409, {
+      status: 'conflict',
+      reason: 'stale_base_revision',
+      granularity: 'whole-draft',
+      productionChoice: false,
+      opId: body.opId,
+      baseRevision: body.baseRevision,
+      serverRevision: 6,
+      prior: snapshot,
+      attempted: body.snapshot,
+    });
+  };
+  const conflicted = await flushJob(jobId);
+  assert.ok(conflicted?.conflict);
+  assert.ok(await memory.store.loadFile(jobId, 'doc-plan'));
+});
+
+test('a phone edit during a same-tab document flush is saved without another-tab notice', async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const jobId = 'SYN-FLUSH-PHONE';
+  const snapshot = priced(jobId, 10);
+  const synced = record(snapshot, {
+    baseRevision: 4,
+    localRevision: 4,
+    pending: null,
+    saveState: 'synced',
+    writerId: 'tab-a',
+    expectedStoredRevision: 4,
+  });
+  await memory.store.saveRecord(synced, 'sync');
+  const withDocument = structuredClone(snapshot);
+  withDocument.documents = [{ id: 'doc-plan', name: 'synthetic-plan.txt', mediaType: 'text/plain', byteLength: 4, sha256: 'abc' }];
+  await memory.store.saveFile(jobId, 'doc-plan', new TextEncoder().encode('plan').buffer);
+  const attached = withLocalSnapshot({ ...synced, writerId: 'tab-a' }, withDocument);
+  attached.documentSync = { 'doc-plan': 'browser' };
+  attached.documentLocal = { 'doc-plan': true };
+  await persistRecord(attached);
+  let releaseUpload: (response: Response) => void = () => undefined;
+  let uploadStarted = false;
+  const progress: number[] = [];
+  globalThis.fetch = async (url, init) => {
+    const body = JSON.parse(String(init?.body)) as { opId?: string; baseRevision?: number; snapshot?: JobSnapshot };
+    if (String(url).includes('/draft')) {
+      return jsonResponse(200, {
+        status: 'accepted',
+        opId: body.opId,
+        baseRevision: body.baseRevision,
+        revision: Number(body.baseRevision) + 1,
+        contentHash: 'draft',
+        stable: true,
+      });
+    }
+    uploadStarted = true;
+    return new Promise<Response>((resolve) => {
+      releaseUpload = resolve;
+    });
+  };
+  const flushing = flushJob(jobId, (record) => {
+    if (record.baseRevision != null) progress.push(record.baseRevision);
+  });
+  await waitFor('upload', () => uploadStarted);
+  assert.equal(progress.includes(5), true);
+  const mid = await memory.store.loadRecord(jobId);
+  assert.equal(mid?.baseRevision, 5);
+  assert.equal(mid?.writerId, 'tab-a');
+  const phone = structuredClone(mid!.snapshot);
+  phone.customerPhone = '555-0199';
+  const typed = withLocalSnapshot({
+    ...mid!,
+    baseRevision: 4,
+    writerId: 'tab-a',
+    expectedStoredRevision: mid!.localRevision,
+  }, phone);
+  const saved = await persistRecord(typed);
+  assert.equal(saved.tabNotice, null);
+  assert.equal(saved.baseRevision, 5);
+  assert.equal(saved.snapshot.customerPhone, '555-0199');
+  const other = await persistRecord(record({ ...phone, customerPhone: '555-0102' }, {
+    localRevision: mid!.localRevision + 1,
+    baseRevision: 4,
+    expectedStoredRevision: mid!.localRevision,
+    writerId: 'tab-b',
+  }));
+  assert.ok(other.tabNotice);
+  assert.equal((await memory.store.loadRecord(jobId))?.snapshot.customerPhone, '555-0199');
+  releaseUpload(jsonResponse(200, { document: withDocument.documents[0], copy: 'server' }));
+  const finished = await flushing;
+  assert.equal(finished?.tabNotice, null);
+  assert.equal(finished?.snapshot.customerPhone, '555-0199');
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body)) as { opId?: string; baseRevision?: number };
+    return jsonResponse(200, {
+      status: 'accepted',
+      opId: body.opId,
+      baseRevision: body.baseRevision,
+      revision: Number(body.baseRevision) + 1,
+      contentHash: 'phone',
+      stable: true,
+    });
+  };
+  const done = await flushJob(jobId);
+  assert.equal(done?.tabNotice, null);
+  assert.equal(done?.conflict, null);
+  assert.equal(done?.pending, null);
+  assert.equal(done?.snapshot.customerPhone, '555-0199');
+  assert.equal(done?.baseRevision, 6);
+  assert.equal(done?.documentSync['doc-plan'], 'server');
 });
 
 test('conflict text shows currency and explains a link change when the amounts match', () => {

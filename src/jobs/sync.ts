@@ -18,6 +18,8 @@ import {
 
 const flushChains = new Map<string, Promise<unknown>>();
 const editChains = new Map<string, Promise<unknown>>();
+const pendingByteDeletes = new Map<string, Set<string>>();
+const flushListeners: Array<(record: LocalRecord) => void> = [];
 const requestTimeoutMs = 8000;
 
 const browserStorage: JobStorage = {
@@ -37,7 +39,25 @@ export function useJobStorage(next?: JobStorage) {
 export function resetSyncForTests() {
   flushChains.clear();
   editChains.clear();
+  pendingByteDeletes.clear();
+  flushListeners.length = 0;
   storage = browserStorage;
+}
+
+function broadcastStored(record: LocalRecord) {
+  const Channel = globalThis.BroadcastChannel;
+  if (typeof Channel !== 'function') return;
+  const channel = new Channel(`projects-estimate-${record.snapshot.jobId}`);
+  channel.postMessage({
+    localRevision: record.localRevision,
+    baseRevision: record.baseRevision,
+    writerId: record.writerId ?? '',
+  });
+  channel.close();
+}
+
+function noteFlush(record: LocalRecord) {
+  flushListeners[flushListeners.length - 1]?.(record);
 }
 
 function loadRecord(jobId: string) {
@@ -46,7 +66,21 @@ function loadRecord(jobId: string) {
 
 async function remember(record: LocalRecord, purpose: SavePurpose): Promise<LocalRecord> {
   const outcome = await storage.saveRecord(record, purpose);
-  if (outcome.status === 'stored') return outcome.record;
+  if (outcome.status === 'stored') {
+    if (purpose === 'sync') {
+      broadcastStored(outcome.record);
+      noteFlush(outcome.record);
+    }
+    return outcome.record;
+  }
+  if (purpose === 'resolution') {
+    return {
+      ...record,
+      stored: false,
+      browserSaveError: false,
+      tabNotice: { localRevision: outcome.stored.localRevision, snapshot: structuredClone(outcome.stored.snapshot) },
+    };
+  }
   if (purpose === 'edit') {
     return {
       ...record,
@@ -220,13 +254,41 @@ export async function removeSavedDocument(record: LocalRecord, documentId: strin
   next.documentLocal = documentLocal;
   const saved = await persistRecord(next);
   if (!saved.stored || saved.browserSaveError || saved.snapshot.documents.some((item) => item.id === documentId)) return saved;
-  await storage.deleteFile(record.snapshot.jobId, documentId);
+  const waiting = pendingByteDeletes.get(record.snapshot.jobId) ?? new Set<string>();
+  waiting.add(documentId);
+  pendingByteDeletes.set(record.snapshot.jobId, waiting);
   return saved;
 }
 
-export function flushJob(jobId: string): Promise<LocalRecord | null> {
+async function releaseConfirmedDocumentBytes(record: LocalRecord) {
+  if (record.pending || record.conflict || record.tabNotice || record.saveState !== 'synced') return;
+  const waiting = pendingByteDeletes.get(record.snapshot.jobId);
+  if (!waiting) return;
+  for (const documentId of [...waiting]) {
+    if (record.snapshot.documents.some((item) => item.id === documentId)) continue;
+    if (record.documentLocal[documentId] === true) continue;
+    await storage.deleteFile(record.snapshot.jobId, documentId);
+    waiting.delete(documentId);
+  }
+}
+
+export function flushJob(jobId: string, onRecord?: (record: LocalRecord) => void): Promise<LocalRecord | null> {
   const previous = flushChains.get(jobId) ?? Promise.resolve();
-  const run = previous.then(() => flushBody(jobId), () => flushBody(jobId));
+  const run = previous.then(async () => {
+    if (onRecord) flushListeners.push(onRecord);
+    try {
+      return await flushBody(jobId);
+    } finally {
+      if (onRecord) flushListeners.pop();
+    }
+  }, async () => {
+    if (onRecord) flushListeners.push(onRecord);
+    try {
+      return await flushBody(jobId);
+    } finally {
+      if (onRecord) flushListeners.pop();
+    }
+  });
   flushChains.set(jobId, run.then(() => undefined, () => undefined));
   return run;
 }
@@ -252,6 +314,7 @@ async function flushBody(jobId: string): Promise<LocalRecord | null> {
     if (!current.pending && !current.conflict && !current.tabNotice && current.baseRevision != null && !recordNeedsSync(current)) {
       current = await rememberSync({ ...current, saveState: 'synced' });
     }
+    await releaseConfirmedDocumentBytes(current);
     return current;
   } catch (error) {
     const latest = await loadRecord(jobId);
