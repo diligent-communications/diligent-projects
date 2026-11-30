@@ -1,2 +1,25 @@
 # diligent-projects
+
 Diligent Projects, a web-first construction project workspace.
+
+## Local Estimate demo
+
+This slice uses one synthetic job. It does not use a real job, production storage, or a hosted API. The demo listens only on 127.0.0.1. Use Node 24. `npm test`, `npm run dev`, and `npm run api` run TypeScript with Node's type stripping, which Node 20 cannot do. Vite itself accepts Node ^20.19.0 or >=22.12.0, and that range is not enough for those scripts. The hosted workflow uses Node 24. A plan or supporting file can be up to 8 MB. An empty (0-byte) file is refused when it is attached.
+
+```sh
+npm ci
+npm test
+npm run typecheck
+npm run build
+npm run dev
+npm run api
+npm run preview
+```
+
+`npm run dev` serves the page at http://127.0.0.1:5197/ and starts the local revision API at http://127.0.0.1:5199/. `npm run api` starts only that API. The browser keeps the open job in IndexedDB. The API writes only under the gitignored `data/` directory. The sample job is `SYN-JOB-1`. A sample plan is in `checks/fixtures/synthetic-plan.txt`. This local demo does not background-poll `GET /api/jobs/:id`. Another browser learns about a newer server revision when it edits or hits a conflict.
+
+`npm run preview` serves the production build on the same page port. It does not start the API. Run `npm run api` in a second terminal when that page needs the local API. The production build registers a service worker. The first online visit caches the page and its built assets, and one later reload can open the saved job after both the page server and the local API are stopped. That check is a browser reload, not an installed Android or Windows restart.
+
+Estimate charges round half-up to the nearest cent. That is the current synthetic default, not a final pricing policy.
+
+Tax, signatures, billing issuance, production storage, and the final estimate grid are outside this slice.

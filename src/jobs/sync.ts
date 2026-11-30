@@ -1,0 +1,484 @@
+import { deleteFile as deleteStoredFile, loadFile as loadStoredFile, loadRecord as loadStoredRecord, saveFile as saveStoredFile, saveRecord as saveStoredRecord } from './browser-store.ts';
+import { type SavePurpose } from './record-save.ts';
+import type { JobStorage } from './memory-store.ts';
+import {
+  adoptOwnCreate,
+  applyAck,
+  applyConflict,
+  mergeSyncWrite,
+  canonicalJson,
+  retireMismatchedOp,
+  tabNoticeFor,
+  useOtherCopy,
+  withCreateAttempt,
+  withLocalSnapshot,
+  type AcceptedAck,
+  type ConflictResult,
+  type JobDocument,
+  type JobSnapshot,
+  type LocalRecord,
+} from './revision.ts';
+
+const flushChains = new Map<string, Promise<unknown>>();
+const editChains = new Map<string, Promise<unknown>>();
+const pendingByteDeletes = new Map<string, Set<string>>();
+const flushListeners: Array<(record: LocalRecord) => void> = [];
+const requestTimeoutMs = 8000;
+
+class ApiRejected extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ApiRejected';
+  }
+}
+
+const browserStorage: JobStorage = {
+  loadRecord: loadStoredRecord,
+  saveRecord: saveStoredRecord,
+  loadFile: loadStoredFile,
+  saveFile: saveStoredFile,
+  deleteFile: deleteStoredFile,
+};
+
+let storage: JobStorage = browserStorage;
+
+export function useJobStorage(next?: JobStorage) {
+  storage = next ?? browserStorage;
+}
+
+export function resetSyncForTests() {
+  flushChains.clear();
+  editChains.clear();
+  pendingByteDeletes.clear();
+  apiCopyChecks.clear();
+  flushListeners.length = 0;
+  storage = browserStorage;
+}
+
+function broadcastStored(record: LocalRecord) {
+  const Channel = globalThis.BroadcastChannel;
+  if (typeof Channel !== 'function') return;
+  const channel = new Channel(`projects-estimate-${record.snapshot.jobId}`);
+  channel.postMessage({
+    localRevision: record.localRevision,
+    baseRevision: record.baseRevision,
+    writerId: record.writerId ?? '',
+  });
+  channel.close();
+}
+
+function noteFlush(record: LocalRecord) {
+  flushListeners[flushListeners.length - 1]?.(record);
+}
+
+function loadRecord(jobId: string) {
+  return storage.loadRecord(jobId);
+}
+
+async function remember(record: LocalRecord, purpose: SavePurpose): Promise<LocalRecord> {
+  const outcome = await storage.saveRecord(record, purpose);
+  if (outcome.status === 'stored') {
+    if (purpose === 'sync') {
+      broadcastStored(outcome.record);
+      noteFlush(outcome.record);
+    }
+    return outcome.record;
+  }
+  if (purpose === 'resolution') {
+    return {
+      ...record,
+      stored: false,
+      browserSaveError: false,
+      tabNotice: tabNoticeFor(outcome.stored),
+    };
+  }
+  if (purpose === 'edit') {
+    return {
+      ...record,
+      stored: false,
+      browserSaveError: false,
+      tabNotice: tabNoticeFor(outcome.stored),
+    };
+  }
+  const merged = mergeSyncWrite(outcome.stored, record);
+  const unchanged = canonicalJson(merged) === canonicalJson(outcome.stored)
+    && merged.localRevision === outcome.stored.localRevision
+    && merged.baseRevision === outcome.stored.baseRevision
+    && merged.pending?.submitted === outcome.stored.pending?.submitted
+    && merged.saveState === outcome.stored.saveState;
+  if (unchanged) return outcome.stored;
+  const retry = await storage.saveRecord(merged, 'sync');
+  return retry.status === 'stored' ? retry.record : outcome.stored;
+}
+
+function rememberSync(record: LocalRecord) {
+  return remember(record, 'sync');
+}
+
+export function saveSyncRecord(record: LocalRecord) {
+  return rememberSync(record);
+}
+
+export async function persistRecord(record: LocalRecord, purpose: 'edit' | 'resolution' = 'edit'): Promise<LocalRecord> {
+  const jobId = record.snapshot.jobId;
+  const previous = editChains.get(jobId) ?? Promise.resolve();
+  const run = previous.then(() => remember(record, purpose), () => remember(record, purpose));
+  editChains.set(jobId, run.then(() => undefined, () => undefined));
+  try {
+    return await run;
+  } catch {
+    return { ...record, stored: false, browserSaveError: true };
+  }
+}
+
+export function recordNeedsSync(record: LocalRecord): boolean {
+  if (record.browserSaveError) return false;
+  if (record.conflict || record.tabNotice || record.saveState === 'offline' || record.saveState === 'damaged') return false;
+  if (record.baseRevision == null || record.pending) return true;
+  return record.snapshot.documents.some((document) => documentNeedsBytes(record, document.id));
+}
+
+function documentNeedsBytes(record: LocalRecord, documentId: string) {
+  const state = record.documentSync[documentId];
+  if (state === 'missing') return false;
+  if (state === 'browser') return true;
+  return record.documentLocal?.[documentId] !== true;
+}
+
+function bytesToBase64(bytes: ArrayBuffer) {
+  const view = new Uint8Array(bytes);
+  let binary = '';
+  const step = 0x8000;
+  for (let index = 0; index < view.length; index += step) {
+    binary += String.fromCharCode(...view.subarray(index, index + step));
+  }
+  return btoa(binary);
+}
+
+async function apiFetch(url: string, body: unknown): Promise<Response> {
+  return fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(requestTimeoutMs),
+  });
+}
+
+async function readApi(response: Response): Promise<Record<string, unknown>> {
+  const body = await response.json() as Record<string, unknown>;
+  if (body.error === 'store_damaged') throw new Error('store_damaged');
+  return body;
+}
+
+export async function fetchServerDocument(jobId: string, documentId: string): Promise<ArrayBuffer | null> {
+  const response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/documents/${encodeURIComponent(documentId)}`, {
+    signal: AbortSignal.timeout(requestTimeoutMs),
+  });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error('document_failed');
+  return response.arrayBuffer();
+}
+
+async function uploadDocuments(record: LocalRecord): Promise<LocalRecord> {
+  let current = record;
+  for (const document of [...current.snapshot.documents]) {
+    const latest = await loadRecord(current.snapshot.jobId) ?? current;
+    if (latest.tabNotice || latest.conflict) return latest;
+    const stillThere = latest.snapshot.documents.find((item) => item.id === document.id);
+    if (!stillThere || !documentNeedsBytes(latest, document.id)) {
+      current = latest;
+      continue;
+    }
+    let bytes = await storage.loadFile(latest.snapshot.jobId, document.id);
+    if (!bytes && latest.documentSync[document.id] !== 'browser') {
+      bytes = await fetchServerDocument(latest.snapshot.jobId, document.id);
+      if (bytes) await storage.saveFile(latest.snapshot.jobId, document.id, bytes);
+    }
+    if (!bytes && latest.documentSync[document.id] === 'browser') {
+      bytes = await fetchServerDocument(latest.snapshot.jobId, document.id);
+      if (bytes) await storage.saveFile(latest.snapshot.jobId, document.id, bytes);
+    }
+    if (!bytes) {
+      const after = await loadRecord(latest.snapshot.jobId) ?? latest;
+      current = await rememberSync({
+        ...after,
+        documentSync: { ...after.documentSync, [document.id]: 'missing' },
+      });
+      continue;
+    }
+    if (latest.documentSync[document.id] !== 'browser') {
+      const after = await loadRecord(latest.snapshot.jobId) ?? latest;
+      current = await rememberSync({
+        ...after,
+        documentSync: { ...after.documentSync, [document.id]: 'server' },
+        documentLocal: { ...after.documentLocal, [document.id]: true },
+      });
+      continue;
+    }
+    const response = await apiFetch(`/api/jobs/${encodeURIComponent(latest.snapshot.jobId)}/documents`, {
+      document: stillThere,
+      bytesBase64: bytesToBase64(bytes),
+    });
+    const body = await readApi(response);
+    if (!response.ok) throw new ApiRejected('document_failed');
+    const stored = body.document as JobDocument;
+    const after = await loadRecord(latest.snapshot.jobId) ?? latest;
+    current = await rememberSync({
+      ...after,
+      documentSync: { ...after.documentSync, [document.id]: 'server' },
+      documentLocal: { ...after.documentLocal, [document.id]: true },
+      snapshot: {
+        ...after.snapshot,
+        documents: after.snapshot.documents.map((item) => item.id === document.id ? { ...item, sha256: stored.sha256, byteLength: stored.byteLength } : item),
+      },
+    });
+  }
+  return current;
+}
+
+async function createOnServer(current: LocalRecord): Promise<LocalRecord> {
+  let latest = await loadRecord(current.snapshot.jobId) ?? current;
+  // Record every snapshot actually sent, so a lost response to any attempt is still recognized as this browser's own create.
+  // A newer edit can land during that save; record the snapshot that will actually be sent.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const recorded = withCreateAttempt(latest, latest.snapshot);
+    if (recorded === latest) break;
+    latest = await rememberSync(recorded);
+  }
+  const sentSnapshot = structuredClone(latest.snapshot);
+  const response = await apiFetch('/api/jobs', { jobId: latest.snapshot.jobId, snapshot: sentSnapshot });
+  const body = await readApi(response);
+  if (!response.ok) throw new ApiRejected(typeof body.error === 'string' ? body.error : 'create_failed');
+  const after = await loadRecord(current.snapshot.jobId) ?? latest;
+  return rememberSync(adoptOwnCreate(after, sentSnapshot, {
+    revision: Number(body.revision),
+    snapshot: body.snapshot as JobSnapshot,
+  }));
+}
+
+export async function removeSavedDocument(record: LocalRecord, documentId: string): Promise<LocalRecord> {
+  const documentSync = { ...record.documentSync };
+  const documentLocal = { ...record.documentLocal };
+  delete documentSync[documentId];
+  delete documentLocal[documentId];
+  const next = withLocalSnapshot(record, {
+    ...record.snapshot,
+    documents: record.snapshot.documents.filter((item) => item.id !== documentId),
+  });
+  next.documentSync = documentSync;
+  next.documentLocal = documentLocal;
+  const saved = await persistRecord(next);
+  if (!saved.stored || saved.browserSaveError || saved.snapshot.documents.some((item) => item.id === documentId)) return saved;
+  const waiting = pendingByteDeletes.get(record.snapshot.jobId) ?? new Set<string>();
+  waiting.add(documentId);
+  pendingByteDeletes.set(record.snapshot.jobId, waiting);
+  return saved;
+}
+
+export type DocumentRemoval = 'removed' | 'other_tab' | 'not_saved';
+
+/** Why a removal did or did not take effect. Another tab's newer copy is a recovery choice, not a browser save failure. */
+export function documentRemovalResult(saved: LocalRecord, documentId: string): DocumentRemoval {
+  if (saved.tabNotice) return 'other_tab';
+  if (!saved.stored || saved.browserSaveError || saved.snapshot.documents.some((item) => item.id === documentId)) return 'not_saved';
+  return 'removed';
+}
+
+export type ApiCopyResult =
+  | { status: 'adopted'; record: LocalRecord }
+  | { status: 'refreshed'; record: LocalRecord }
+  | { status: 'edited'; record: LocalRecord }
+  | { status: 'busy'; record: LocalRecord }
+  | { status: 'unavailable'; reason: 'unreachable' | 'rejected'; record: LocalRecord };
+
+const apiCopyChecks = new Set<string>();
+
+/**
+ * After the API answers, the stored record may be newer than the one captured before the request: an edit landed
+ * while the check was in flight. Keep that live record and compare it against the copy just read; nothing is written,
+ * so the edit is not reported as another tab's copy. Returns null when the stored record has not moved.
+ */
+export function liveRecordAfterApiCheck(
+  captured: LocalRecord,
+  stored: LocalRecord | null,
+  server: { revision: number; snapshot: JobSnapshot },
+): LocalRecord | null {
+  const compared = captured.expectedStoredRevision ?? captured.localRevision;
+  if (!stored || stored.localRevision <= compared) return null;
+  if (!stored.conflict) return stored;
+  return {
+    ...stored,
+    conflict: { serverRevision: server.revision, serverSnapshot: structuredClone(server.snapshot) },
+    saveState: 'conflict',
+  };
+}
+
+async function readServerJob(jobId: string): Promise<{ revision: number; snapshot: JobSnapshot } | 'unreachable' | 'rejected'> {
+  let response: Response;
+  try {
+    response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, { signal: AbortSignal.timeout(requestTimeoutMs) });
+  } catch {
+    return 'unreachable';
+  }
+  if (!response.ok) return 'rejected';
+  try {
+    const body = await response.json() as Record<string, unknown>;
+    if (typeof body.revision !== 'number' || !body.snapshot || typeof body.snapshot !== 'object') return 'rejected';
+    return { revision: body.revision, snapshot: body.snapshot as JobSnapshot };
+  } catch {
+    return 'rejected';
+  }
+}
+
+/**
+ * "Use the API copy": read the API's current copy first. Adopt it as synced only when it is still the revision the
+ * user compared. A newer API revision replaces the compared copy so the user compares again; no answer changes nothing.
+ * The caller stamps its writer id; the save is a resolution, so another tab's newer write still wins.
+ */
+export async function adoptLatestApiCopy(current: LocalRecord): Promise<ApiCopyResult> {
+  const conflict = current.conflict;
+  if (!conflict) return { status: 'unavailable', reason: 'rejected', record: current };
+  const jobId = current.snapshot.jobId;
+  // One check at a time: a repeat click while the API is being read changes nothing.
+  if (apiCopyChecks.has(jobId)) return { status: 'busy', record: current };
+  apiCopyChecks.add(jobId);
+  try {
+    return await checkApiCopy(current, conflict);
+  } finally {
+    apiCopyChecks.delete(jobId);
+  }
+}
+
+async function checkApiCopy(current: LocalRecord, conflict: NonNullable<LocalRecord['conflict']>): Promise<ApiCopyResult> {
+  const server = await readServerJob(current.snapshot.jobId);
+  if (server === 'unreachable' || server === 'rejected') return { status: 'unavailable', reason: server, record: current };
+  const live = liveRecordAfterApiCheck(current, await loadRecord(current.snapshot.jobId).catch(() => null), server);
+  if (live) return { status: 'edited', record: live };
+  const compared = current.expectedStoredRevision ?? current.localRevision;
+  if (server.revision !== conflict.serverRevision || canonicalJson(server.snapshot) !== canonicalJson(conflict.serverSnapshot)) {
+    const refreshed: LocalRecord = {
+      ...current,
+      conflict: { serverRevision: server.revision, serverSnapshot: structuredClone(server.snapshot) },
+      saveState: 'conflict',
+      syncError: undefined,
+      stored: false,
+      browserSaveError: false,
+      localRevision: current.localRevision + 1,
+      expectedStoredRevision: compared,
+    };
+    return { status: 'refreshed', record: await persistRecord(refreshed, 'resolution') };
+  }
+  const adopted: LocalRecord = { ...useOtherCopy(current), syncError: undefined, expectedStoredRevision: compared };
+  return { status: 'adopted', record: await persistRecord(adopted, 'resolution') };
+}
+
+async function releaseConfirmedDocumentBytes(record: LocalRecord) {
+  if (record.pending || record.conflict || record.tabNotice || record.saveState !== 'synced') return;
+  const waiting = pendingByteDeletes.get(record.snapshot.jobId);
+  if (!waiting) return;
+  for (const documentId of [...waiting]) {
+    if (record.snapshot.documents.some((item) => item.id === documentId)) continue;
+    if (record.documentLocal[documentId] === true) continue;
+    await storage.deleteFile(record.snapshot.jobId, documentId);
+    waiting.delete(documentId);
+  }
+}
+
+export function flushJob(jobId: string, onRecord?: (record: LocalRecord) => void): Promise<LocalRecord | null> {
+  const previous = flushChains.get(jobId) ?? Promise.resolve();
+  const run = previous.then(async () => {
+    if (onRecord) flushListeners.push(onRecord);
+    try {
+      return await flushBody(jobId);
+    } finally {
+      if (onRecord) flushListeners.pop();
+    }
+  }, async () => {
+    if (onRecord) flushListeners.push(onRecord);
+    try {
+      return await flushBody(jobId);
+    } finally {
+      if (onRecord) flushListeners.pop();
+    }
+  });
+  flushChains.set(jobId, run.then(() => undefined, () => undefined));
+  return run;
+}
+
+async function flushBody(jobId: string): Promise<LocalRecord | null> {
+  let current = await loadRecord(jobId);
+  if (!current || current.conflict || current.tabNotice) return current;
+  if (current.saveState === 'damaged') current = { ...current, saveState: 'local', syncError: undefined };
+  try {
+    if (current.baseRevision == null) {
+      current = await createOnServer(current);
+      if (current.conflict || current.tabNotice) return current;
+    }
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      current = await loadRecord(jobId) ?? current;
+      if (!current.pending || current.baseRevision == null || current.conflict || current.tabNotice) break;
+      current = await submitPending(current);
+      if (current.conflict || current.tabNotice || current.saveState === 'offline' || current.saveState === 'damaged') return current;
+    }
+    current = await loadRecord(jobId);
+    if (!current || current.conflict || current.tabNotice) return current;
+    current = await uploadDocuments(current);
+    current = await loadRecord(jobId) ?? current;
+    if (!current.pending && !current.conflict && !current.tabNotice && current.baseRevision != null && !recordNeedsSync(current)) {
+      current = await rememberSync({ ...current, saveState: 'synced' });
+    }
+    await releaseConfirmedDocumentBytes(current);
+    return current;
+  } catch (error) {
+    const latest = await loadRecord(jobId);
+    if (!latest) return null;
+    const damaged = error instanceof Error && error.message === 'store_damaged';
+    const next = {
+      ...latest,
+      saveState: damaged ? 'damaged' as const : 'offline' as const,
+      syncError: damaged ? undefined : error instanceof ApiRejected ? 'rejected' as const : 'unreachable' as const,
+    };
+    try {
+      return await rememberSync(next);
+    } catch {
+      return { ...next, stored: false, browserSaveError: true };
+    }
+  }
+}
+
+async function submitPending(current: LocalRecord): Promise<LocalRecord> {
+  if (!current.pending || current.baseRevision == null) return current;
+  const jobId = current.snapshot.jobId;
+  const frozen = current.pending.submitted ? current : {
+    ...current,
+    pending: { ...current.pending, submitted: true },
+  };
+  current = await rememberSync(frozen);
+  if (current.tabNotice || !current.pending || current.baseRevision == null) return current;
+  const sentSnapshot = structuredClone(current.pending.snapshot);
+  const sentOp = current.pending.opId;
+  const response = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/draft`, {
+    opId: sentOp,
+    baseRevision: current.baseRevision,
+    snapshot: sentSnapshot,
+  });
+  const result = await readApi(response);
+  const latest = await loadRecord(jobId) ?? current;
+  if (result.status === 'accepted' && typeof result.opId === 'string' && typeof result.revision === 'number') {
+    return rememberSync(applyAck(latest, result as unknown as AcceptedAck, sentSnapshot));
+  }
+  if (result.status === 'conflict' && typeof result.serverRevision === 'number' && result.prior) {
+    return rememberSync(applyConflict(latest, result as unknown as ConflictResult));
+  }
+  if (result.reason === 'op_id_content_mismatch') {
+    const base = latest.pending?.opId === sentOp ? latest : { ...latest, pending: { opId: sentOp, snapshot: sentSnapshot, submitted: true } };
+    return rememberSync(retireMismatchedOp(base));
+  }
+  if (result.reason === 'unknown_job') return createOnServer(latest);
+  throw new ApiRejected(typeof result.reason === 'string' ? result.reason : 'sync_failed');
+}
+
+export async function sha256Bytes(bytes: ArrayBuffer): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return [...new Uint8Array(digest)].map((value) => value.toString(16).padStart(2, '0')).join('');
+}

@@ -1,0 +1,194 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import {
+  calculationText,
+  chargeBeforeTaxCents,
+  deriveDraft,
+  estimateRows,
+  estimateTotalLabel,
+  EstimateInputError,
+  freezeTemplate,
+  lineById,
+  parseManualCostCents,
+  projectLine,
+  reconnect,
+  setManualCost,
+  setQuantity,
+  type EstimateTemplate,
+} from './model.ts';
+
+const templateUrl = new URL('./template.json', import.meta.url);
+
+function loadTemplate() {
+  const bytes = readFileSync(templateUrl);
+  const template = freezeTemplate(JSON.parse(bytes.toString('utf8')) as EstimateTemplate);
+  return { bytes, template };
+}
+
+test('proved estimate cases stay exact and the template is unchanged', () => {
+  const loaded = loadTemplate();
+  const hashBefore = createHash('sha256').update(loaded.bytes).digest('hex');
+  const template = loaded.template;
+  assert.equal(template.id, 'rough-bid-starter');
+  assert.throws(() => {
+    template.categories[0]!.lines[0]!.quantity = 99;
+  }, TypeError);
+
+  let draft = deriveDraft(template, 'SYN-EST-1');
+  let view = projectLine(draft.lines[0]!);
+  assert.equal(view.quantity, 10);
+  assert.equal(view.proposedCostCents, 20000);
+  assert.equal(view.usedCostCents, 20000);
+  assert.equal(view.chargeBeforeTaxCents, 22000);
+  assert.equal(view.link, 'calculated');
+  assert.equal(view.manualCostCents, null);
+  assert.equal(view.taxApplied, false);
+
+  draft = setManualCost(draft, 'materials', 23000);
+  draft = setQuantity(draft, 'materials', 12);
+  view = projectLine(draft.lines[0]!);
+  assert.equal(view.proposedCostCents, 24000);
+  assert.equal(view.usedCostCents, 23000);
+  assert.equal(view.chargeBeforeTaxCents, 25300);
+  assert.equal(view.link, 'overridden');
+  assert.equal(view.manualCostCents, 23000);
+
+  draft = reconnect(draft, 'materials');
+  view = projectLine(draft.lines[0]!);
+  assert.equal(view.link, 'calculated');
+  assert.equal(view.manualCostCents, 23000);
+  assert.equal(view.usedCostCents, 24000);
+  assert.equal(view.chargeBeforeTaxCents, 26400);
+
+  const second = deriveDraft(template, 'SYN-EST-2');
+  assert.equal(second.lines[0]!.quantity, 10);
+  assert.equal(second.lines[0]!.manualCostCents, null);
+  assert.equal(projectLine(second.lines[0]!).usedCostCents, 20000);
+  assert.notEqual(second, draft);
+
+  const hashAfter = createHash('sha256').update(readFileSync(templateUrl)).digest('hex');
+  assert.equal(hashAfter, hashBefore);
+  assert.equal(template.categories[0]!.lines[0]!.quantity, 10);
+
+  const zero = projectLine(setManualCost(deriveDraft(template, 'SYN-EST-1'), 'materials', 0).lines[0]!);
+  assert.equal(zero.link, 'overridden');
+  assert.equal(zero.manualCostCents, 0);
+  assert.equal(zero.usedCostCents, 0);
+  assert.equal(zero.proposedCostCents, 20000);
+  assert.notEqual(zero.usedCostCents, null);
+
+  const missing = projectLine(setQuantity(deriveDraft(template, 'SYN-EST-1'), 'materials', null).lines[0]!);
+  assert.equal(missing.quantityStatus, 'missing');
+  assert.equal(missing.usedCostCents, null);
+  assert.equal(missing.chargeBeforeTaxCents, null);
+  assert.equal(missing.chargeStatus, 'missing');
+
+  assert.equal(chargeBeforeTaxCents(1, 1000), 1);
+  assert.equal(chargeBeforeTaxCents(23005, 1000), 25306);
+
+  const uneven = projectLine({
+    ...deriveDraft(template, 'SYN-EST-1').lines[0]!,
+    quantity: 1,
+    unitCostCents: 1,
+    manualCostCents: null,
+    link: 'calculated',
+  });
+  assert.equal(uneven.usedCostCents, 1);
+  assert.equal(uneven.chargeBeforeTaxCents, 1);
+  assert.equal(uneven.chargeStatus, 'ready');
+});
+
+test('a $230.05 manual cost at 10% markup rounds half-up and stays priced', () => {
+  const { template } = loadTemplate();
+  const draft = setManualCost(deriveDraft(template, 'SYN-EST-1'), 'materials', 23005);
+  const view = projectLine(draft.lines[0]!);
+  assert.equal(view.usedCostCents, 23005);
+  assert.equal(view.chargeBeforeTaxCents, 25306);
+  assert.equal(view.chargeStatus, 'ready');
+});
+
+test('template additions and reordering do not reject a saved draft', () => {
+  const { template } = loadTemplate();
+  const draft = deriveDraft(template, 'SYN-EST-1');
+  const reordered = freezeTemplate({
+    ...template,
+    categories: [...template.categories].reverse().map((category) => ({
+      ...category,
+      lines: [...category.lines].reverse(),
+    })),
+  });
+  assert.doesNotThrow(() => estimateRows(reordered, draft));
+  const added = freezeTemplate({
+    ...template,
+    categories: template.categories.map((category, index) => index === 0
+      ? {
+        ...category,
+        lines: [...category.lines, {
+          id: 'sample-added',
+          name: 'Sample added line',
+          unit: 'each',
+          quantity: 1,
+          unitCostCents: 100,
+          markupBps: 1000,
+          note: 'Added after the draft was saved.',
+        }],
+      }
+      : category),
+  });
+  const rows = estimateRows(added, draft);
+  const addedRow = lineById(rows, 'sample-added');
+  assert.equal(addedRow?.projection.quantityStatus, 'missing');
+  assert.equal(addedRow?.projection.chargeStatus, 'missing');
+});
+
+test('explicit zero stays distinct from an unknown quantity in the table rows', () => {
+  const { template } = loadTemplate();
+  const draft = deriveDraft(template, 'SYN-EST-1');
+  const rows = estimateRows(template, draft);
+  const carpet = lineById(rows, 'carpet');
+  const doors = lineById(rows, 'exterior-doors');
+  if (!carpet || !doors) throw new Error('missing_rows');
+  assert.equal(carpet.projection.link, 'calculated');
+  assert.equal(carpet.projection.proposedCostCents, 0);
+  assert.equal(carpet.projection.usedCostCents, 0);
+  assert.equal(doors.projection.quantityStatus, 'missing');
+  assert.equal(doors.projection.usedCostCents, null);
+  assert.equal(parseManualCostCents('0'), 0);
+  assert.equal(parseManualCostCents('230'), 23000);
+  assert.equal(parseManualCostCents(''), null);
+});
+
+test('an out-of-range quantity is refused and a stored one does not close the estimate', () => {
+  const { template } = loadTemplate();
+  const draft = deriveDraft(template, 'SYN-EST-1');
+  const before = draft.lines.find((line) => line.lineId === 'materials')?.quantity;
+  assert.throws(() => setQuantity(draft, 'materials', 1_000_000_000_000), (error: unknown) => {
+    return error instanceof EstimateInputError && error.code === 'amount_out_of_range';
+  });
+  assert.equal(draft.lines.find((line) => line.lineId === 'materials')?.quantity, before);
+  const stored = structuredClone(draft);
+  const materials = stored.lines.find((line) => line.lineId === 'materials');
+  if (!materials) throw new Error('missing_materials');
+  materials.quantity = 1_000_000_000_000;
+  assert.equal(projectLine(materials).chargeStatus, 'out_of_range');
+  assert.doesNotThrow(() => estimateRows(template, stored));
+});
+
+test('the estimate total says when an included line is incomplete', () => {
+  const { template } = loadTemplate();
+  const draft = deriveDraft(template, 'SYN-EST-1');
+  const partial = estimateTotalLabel(estimateRows(template, draft));
+  assert.equal(partial.incompleteCount, 1);
+  assert.equal(partial.cents, 22000);
+  assert.equal(partial.label, 'Partial estimate total (1 incomplete line)');
+  const filled = setQuantity(draft, 'exterior-doors', 1);
+  const complete = estimateTotalLabel(estimateRows(template, filled));
+  assert.equal(complete.incompleteCount, 0);
+  assert.equal(complete.cents, 22000 + 49500);
+  assert.equal(complete.label, 'Estimate total');
+  const doors = lineById(estimateRows(template, filled), 'exterior-doors');
+  assert.match(doors ? calculationText(doors) : '', /1 × \$450\.00 = \$450\.00\. Cost used \$450\.00, plus 10% markup = \$495\.00 charge\./);
+  assert.doesNotMatch(doors ? calculationText(doors) : '', /Rounded/);
+});

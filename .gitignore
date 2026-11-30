@@ -1,0 +1,8 @@
+node_modules/
+dist/
+data/
+checks/cache/
+checks/*.json
+checks/*.pdf
+checks/dilli-grid-pin.mjs
+*.tsbuildinfo

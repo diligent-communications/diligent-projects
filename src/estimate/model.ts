@@ -1,0 +1,363 @@
+export type LineLink = 'calculated' | 'overridden';
+
+export type TemplateLine = {
+  id: string;
+  name: string;
+  unit: string;
+  quantity: number | null;
+  unitCostCents: number;
+  markupBps: number;
+  note: string;
+};
+
+export type TemplateCategory = {
+  id: string;
+  name: string;
+  lines: TemplateLine[];
+};
+
+export type EstimateTemplate = {
+  id: string;
+  name: string;
+  categories: TemplateCategory[];
+};
+
+export type DraftLine = {
+  lineId: string;
+  categoryId: string;
+  name: string;
+  unit: string;
+  note: string;
+  quantity: number | null;
+  unitCostCents: number;
+  markupBps: number;
+  manualCostCents: number | null;
+  link: LineLink;
+};
+
+export type EstimateDraft = {
+  jobId: string;
+  templateId: string;
+  templateName: string;
+  taxApplied: false;
+  lines: DraftLine[];
+};
+
+export type ChargeStatus = 'ready' | 'missing' | 'out_of_range';
+
+export type ProjectedLine = {
+  lineId: string;
+  quantity: number | null;
+  quantityStatus: 'missing' | 'present';
+  link: LineLink;
+  manualCostCents: number | null;
+  proposedCostCents: number | null;
+  usedCostCents: number | null;
+  chargeBeforeTaxCents: number | null;
+  chargeStatus: ChargeStatus;
+  taxApplied: false;
+};
+
+export type CategoryTableRow = {
+  kind: 'category';
+  categoryId: string;
+  name: string;
+};
+
+export type LineTableRow = {
+  kind: 'line';
+  lineId: string;
+  categoryId: string;
+  name: string;
+  unit: string;
+  note: string;
+  unitCostCents: number;
+  markupBps: number;
+  projection: ProjectedLine;
+};
+
+export type EstimateTableRow = CategoryTableRow | LineTableRow;
+
+export class EstimateInputError extends Error {
+  readonly code: string;
+
+  constructor(code: string) {
+    super(code);
+    this.name = 'EstimateInputError';
+    this.code = code;
+  }
+}
+
+function freeze<T>(value: T): T {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) freeze(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+export function freezeTemplate(template: EstimateTemplate): EstimateTemplate {
+  return freeze(structuredClone(template));
+}
+
+export function deriveDraft(template: EstimateTemplate, jobId: string): EstimateDraft {
+  const lines: DraftLine[] = [];
+  for (const category of template.categories) {
+    for (const line of category.lines) {
+      lines.push({
+        lineId: line.id,
+        categoryId: category.id,
+        name: line.name,
+        unit: line.unit,
+        note: line.note,
+        quantity: line.quantity,
+        unitCostCents: line.unitCostCents,
+        markupBps: line.markupBps,
+        manualCostCents: null,
+        link: 'calculated',
+      });
+    }
+  }
+  return {
+    jobId,
+    templateId: template.id,
+    templateName: template.name,
+    taxApplied: false,
+    lines,
+  };
+}
+
+function replaceLine(draft: EstimateDraft, lineId: string, change: Partial<DraftLine>): EstimateDraft {
+  const index = draft.lines.findIndex((line) => line.lineId === lineId);
+  const current = draft.lines[index];
+  if (!current) throw new EstimateInputError(`unknown_line:${lineId}`);
+  const lines = draft.lines.slice();
+  lines[index] = { ...current, ...change };
+  return { ...draft, lines };
+}
+
+function assertStoredLine(draft: EstimateDraft, lineId: string): EstimateDraft {
+  const line = draft.lines.find((item) => item.lineId === lineId);
+  if (!line) throw new EstimateInputError(`unknown_line:${lineId}`);
+  if (projectLine(line).chargeStatus === 'out_of_range') throw new EstimateInputError('amount_out_of_range');
+  return draft;
+}
+
+export function setQuantity(draft: EstimateDraft, lineId: string, quantity: number | null): EstimateDraft {
+  if (quantity !== null && (!Number.isSafeInteger(quantity) || quantity < 0)) {
+    throw new EstimateInputError('quantity_not_whole_number');
+  }
+  return assertStoredLine(replaceLine(draft, lineId, { quantity }), lineId);
+}
+
+export function setManualCost(draft: EstimateDraft, lineId: string, manualCostCents: number): EstimateDraft {
+  if (!Number.isSafeInteger(manualCostCents) || manualCostCents < 0) {
+    throw new EstimateInputError('manual_cost_not_whole_cents');
+  }
+  return assertStoredLine(replaceLine(draft, lineId, { manualCostCents, link: 'overridden' }), lineId);
+}
+
+export function reconnect(draft: EstimateDraft, lineId: string): EstimateDraft {
+  return replaceLine(draft, lineId, { link: 'calculated' });
+}
+
+export function chargeBeforeTaxCents(costCents: number, markupBps: number): number {
+  if (!Number.isSafeInteger(costCents) || costCents < 0) {
+    throw new EstimateInputError('cost_not_whole_cents');
+  }
+  if (!Number.isSafeInteger(markupBps) || markupBps < 0) {
+    throw new EstimateInputError('markup_not_whole_basis_points');
+  }
+  const product = costCents * (10000 + markupBps);
+  if (!Number.isSafeInteger(product) || product > Number.MAX_SAFE_INTEGER - 5000) {
+    throw new EstimateInputError('amount_out_of_range');
+  }
+  return Math.floor((product + 5000) / 10000);
+}
+
+function outOfRange(line: DraftLine, proposedCostCents: number | null): ProjectedLine {
+  return {
+    lineId: line.lineId,
+    quantity: line.quantity,
+    quantityStatus: line.quantity == null ? 'missing' : 'present',
+    link: line.link,
+    manualCostCents: line.manualCostCents,
+    proposedCostCents: proposedCostCents != null && Number.isSafeInteger(proposedCostCents) ? proposedCostCents : null,
+    usedCostCents: null,
+    chargeBeforeTaxCents: null,
+    chargeStatus: 'out_of_range',
+    taxApplied: false,
+  };
+}
+
+export function projectLine(line: DraftLine): ProjectedLine {
+  const proposedCostCents = line.quantity == null ? null : line.quantity * line.unitCostCents;
+  if (proposedCostCents != null && !Number.isSafeInteger(proposedCostCents)) return outOfRange(line, proposedCostCents);
+  const usedCostCents = line.link === 'overridden' ? line.manualCostCents : proposedCostCents;
+  if (line.link === 'overridden' && usedCostCents == null) {
+    throw new EstimateInputError('overridden_without_manual_cost');
+  }
+  if (usedCostCents == null) {
+    return {
+      lineId: line.lineId,
+      quantity: line.quantity,
+      quantityStatus: 'missing',
+      link: line.link,
+      manualCostCents: line.manualCostCents,
+      proposedCostCents,
+      usedCostCents: null,
+      chargeBeforeTaxCents: null,
+      chargeStatus: 'missing',
+      taxApplied: false,
+    };
+  }
+  const product = usedCostCents * (10000 + line.markupBps);
+  if (!Number.isSafeInteger(product)) return outOfRange(line, proposedCostCents);
+  try {
+    return {
+      lineId: line.lineId,
+      quantity: line.quantity,
+      quantityStatus: line.quantity == null ? 'missing' : 'present',
+      link: line.link,
+      manualCostCents: line.manualCostCents,
+      proposedCostCents,
+      usedCostCents,
+      chargeBeforeTaxCents: chargeBeforeTaxCents(usedCostCents, line.markupBps),
+      chargeStatus: 'ready',
+      taxApplied: false,
+    };
+  } catch (error) {
+    if (error instanceof EstimateInputError && error.code === 'amount_out_of_range') return outOfRange(line, proposedCostCents);
+    throw error;
+  }
+}
+
+function lineRow(line: DraftLine): LineTableRow {
+  return {
+    kind: 'line',
+    lineId: line.lineId,
+    categoryId: line.categoryId,
+    name: line.name,
+    unit: line.unit,
+    note: line.note,
+    unitCostCents: line.unitCostCents,
+    markupBps: line.markupBps,
+    projection: projectLine(line),
+  };
+}
+
+export function estimateRows(template: EstimateTemplate, draft: EstimateDraft): EstimateTableRow[] {
+  const byId = new Map(draft.lines.map((line) => [line.lineId, line]));
+  const seen = new Set<string>();
+  const rows: EstimateTableRow[] = [];
+  for (const category of template.categories) {
+    rows.push({ kind: 'category', categoryId: category.id, name: category.name });
+    for (const source of category.lines) {
+      seen.add(source.id);
+      const line = byId.get(source.id) ?? {
+        lineId: source.id,
+        categoryId: category.id,
+        name: source.name,
+        unit: source.unit,
+        note: source.note,
+        quantity: null,
+        unitCostCents: source.unitCostCents,
+        markupBps: source.markupBps,
+        manualCostCents: null,
+        link: 'calculated' as const,
+      };
+      rows.push(lineRow(line));
+    }
+  }
+  for (const line of draft.lines) {
+    if (!seen.has(line.lineId)) rows.push(lineRow(line));
+  }
+  return rows;
+}
+
+export function estimateTotalLabel(rows: EstimateTableRow[]): { cents: number | null; incompleteCount: number; label: string } {
+  let total = 0;
+  let ready = false;
+  let incompleteCount = 0;
+  for (const row of rows) {
+    if (row.kind !== 'line') continue;
+    if (row.projection.chargeStatus === 'ready' && row.projection.chargeBeforeTaxCents != null) {
+      total += row.projection.chargeBeforeTaxCents;
+      ready = true;
+    } else {
+      incompleteCount += 1;
+    }
+  }
+  const noun = incompleteCount === 1 ? 'line' : 'lines';
+  return {
+    cents: ready ? total : null,
+    incompleteCount,
+    label: incompleteCount === 0 ? 'Estimate total' : `Partial estimate total (${incompleteCount} incomplete ${noun})`,
+  };
+}
+
+export function estimateTotalCents(rows: EstimateTableRow[]): number | null {
+  return estimateTotalLabel(rows).cents;
+}
+
+export function lineById(rows: EstimateTableRow[], lineId: string): LineTableRow | null {
+  for (const row of rows) {
+    if (row.kind === 'line' && row.lineId === lineId) return row;
+  }
+  return null;
+}
+
+export function formatCents(cents: number | null): string {
+  if (cents == null) return 'Unknown';
+  const dollars = Math.trunc(Math.abs(cents) / 100);
+  const remainder = Math.abs(cents) % 100;
+  return `$${dollars.toLocaleString('en-US')}.${String(remainder).padStart(2, '0')}`;
+}
+
+export function formatMarkup(markupBps: number): string {
+  if (markupBps % 100 === 0) return `${markupBps / 100}%`;
+  return `${markupBps} bps`;
+}
+
+export function parseManualCostCents(text: string): number | null {
+  const trimmed = text.trim();
+  if (trimmed === '') return null;
+  if (!/^\d+(\.\d{1,2})?$/.test(trimmed)) {
+    throw new EstimateInputError('manual_cost_not_whole_cents');
+  }
+  const [dollars, fraction = ''] = trimmed.split('.');
+  const cents = Number(dollars) * 100 + Number(fraction.padEnd(2, '0'));
+  if (!Number.isSafeInteger(cents)) throw new EstimateInputError('manual_cost_not_whole_cents');
+  return cents;
+}
+
+/** Text in the Manual cost box that the draft does not use yet: a different amount, an invalid amount, or a cleared override. */
+export function manualCostTextUnapplied(text: string, appliedCents: number | null): boolean {
+  try {
+    return parseManualCostCents(text) !== appliedCents;
+  } catch {
+    return true;
+  }
+}
+
+/** The manual cost the Manual cost box is compared against: none while the line is connected, so Reconnect empties the box. */
+export function manualCostBaseline(projection: { link: string; manualCostCents: number | null }): number | null {
+  return projection.link === 'overridden' ? projection.manualCostCents : null;
+}
+
+export function calculationText(row: LineTableRow): string {
+  const projection = row.projection;
+  if (projection.chargeStatus === 'out_of_range') return 'This amount is outside the range this estimate can store.';
+  if (projection.quantityStatus === 'missing' || projection.proposedCostCents == null) {
+    if (projection.link === 'overridden' && projection.usedCostCents != null && projection.chargeBeforeTaxCents != null) {
+      return `Manual cost ${formatCents(projection.usedCostCents)} plus ${formatMarkup(row.markupBps)} markup = ${formatCents(projection.chargeBeforeTaxCents)} charge.`;
+    }
+    return 'Quantity is unknown, so the calculated cost is unknown.';
+  }
+  const quantityStep = `${projection.quantity} × ${formatCents(row.unitCostCents)} = ${formatCents(projection.proposedCostCents)}`;
+  if (projection.usedCostCents == null || projection.chargeBeforeTaxCents == null) return quantityStep;
+  const used = projection.link === 'overridden'
+    ? `Manual cost ${formatCents(projection.usedCostCents)} replaces that calculated cost`
+    : `Cost used ${formatCents(projection.usedCostCents)}`;
+  return `${quantityStep}. ${used}, plus ${formatMarkup(row.markupBps)} markup = ${formatCents(projection.chargeBeforeTaxCents)} charge.`;
+}

@@ -1,0 +1,26 @@
+{
+  "name": "diligent-projects",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node --experimental-strip-types server/dev.ts",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test": "node --experimental-strip-types --test src/estimate/model.test.ts src/estimate/quantity-input.test.ts src/jobs/browser-store.test.ts src/jobs/limits.test.ts src/jobs/revision.test.ts src/jobs/packet.test.ts src/jobs/record-save.test.ts src/jobs/reconcile.test.ts src/jobs/sync.test.ts src/ui/recovery-print.test.ts server/job-store.test.ts server/local-api.test.ts",
+    "api": "node --experimental-strip-types server/listen.ts",
+    "preview": "vite preview --host 127.0.0.1 --port 5197 --strictPort"
+  },
+  "dependencies": {
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.0"
+  }
+}
