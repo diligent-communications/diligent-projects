@@ -82,13 +82,26 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
       explanation: line.lineId === 'carpet' && projection.usedCostCents === 0 ? line.note : null,
     });
   }
-  const materials = lines.find((line) => line.id === 'materials');
+  const materialsLine = snapshot.draft.lines.find((line) => line.lineId === 'materials');
+  const carpetLine = snapshot.draft.lines.find((line) => line.lineId === 'carpet');
   const carpet = lines.find((line) => line.id === 'carpet');
-  const carpetText = !carpet
+  const quantityPending = (line: { quantity: number | null; manualCostCents: number | null } | undefined) => {
+    return line != null && line.quantity == null && line.manualCostCents == null;
+  };
+  const materialsText = !materialsLine
     ? 'not in this revision'
-    : carpet.costCents === 0
-      ? 'the explained zero-cost line'
-      : 'included at the contractor charge shown in pricing';
+    : quantityPending(materialsLine)
+      ? 'pending and not yet entered'
+      : String(materialsLine.quantity ?? 'unknown');
+  const carpetText = !carpetLine
+    ? 'not in this revision'
+    : quantityPending(carpetLine)
+      ? 'pending and not yet entered'
+      : carpet == null
+        ? 'pending and not yet entered'
+        : carpet.costCents === 0
+          ? 'the explained zero-cost line'
+          : 'included at the contractor charge shown in pricing';
   return {
     jobId: snapshot.jobId,
     customerName: snapshot.customerName,
@@ -102,7 +115,7 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
     ownerPaid: { ...ownerPaid },
     schedule: schedule.map((task) => ({ ...task })),
     specifications: [
-      `This proposal covers the priced lines in saved revision ${revision}. Rough carpentry materials quantity is ${materials ? materials.quantity ?? 'unknown' : 'not in this revision'}. Flooring carpet is ${carpetText}. No real building, product, or site is specified here.`,
+      `This proposal covers the priced lines in saved revision ${revision}. Rough carpentry materials quantity is ${materialsText}. Flooring carpet is ${carpetText}. No real building, product, or site is specified here.`,
       'The schedule below is a sample placeholder, not a saved job schedule. The dates are examples. They do not confirm labor, delivery, or access.',
       'The sample excluded item and the sample owner-paid permit are placeholders. They stay outside the contractor total. Lines with a missing quantity are listed and are not in that total.',
     ],
@@ -129,6 +142,16 @@ export function pinSavedRevision(record: LocalRecord, template: EstimateTemplate
       snapshot,
       packet: buildPacket(snapshot, record.baseRevision, template),
     },
+  };
+}
+
+export function packetAmountLabels(packet: Packet): { charge: string; subtotal: string } {
+  if (packet.incomplete.length === 0) {
+    return { charge: 'Contractor proposed charge', subtotal: 'Contractor subtotal' };
+  }
+  return {
+    charge: 'Partial contractor proposed charge (incomplete estimate)',
+    subtotal: 'Partial contractor subtotal',
   };
 }
 

@@ -82,9 +82,13 @@ export function saveRecord(record: LocalRecord, purpose: SavePurpose = 'sync'): 
       handler();
     };
     get.onsuccess = () => {
-      const current = get.result as LocalRecord | undefined;
-      outcome = resolveRecordSave(current ? normalizeRecord(current) : null, record, purpose);
-      if (outcome.status === 'stored') store.put(outcome.record, record.snapshot.jobId);
+      try {
+        const current = get.result as LocalRecord | undefined;
+        outcome = resolveRecordSave(current ? normalizeRecord(current) : null, record, purpose);
+        if (outcome.status === 'stored') store.put(outcome.record, record.snapshot.jobId);
+      } catch (err) {
+        finish(() => reject(err));
+      }
     };
     get.onerror = () => finish(() => reject(get.error ?? new Error('browser_store_unreadable')));
     transaction.oncomplete = () => finish(() => {
@@ -92,6 +96,7 @@ export function saveRecord(record: LocalRecord, purpose: SavePurpose = 'sync'): 
       else reject(new Error('browser_store_unreadable'));
     });
     transaction.onerror = () => finish(() => reject(transaction.error ?? new Error('browser_store_unreadable')));
+    transaction.onabort = () => finish(() => reject(transaction.error ?? new Error('Browser save aborted')));
   }));
 }
 

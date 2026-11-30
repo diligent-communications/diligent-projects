@@ -1,5 +1,18 @@
 export const wholeQuantityMessage = 'Enter a whole quantity';
 
+export function pendingQuantityMessage(committed: number | null): string {
+  const used = committed == null ? 'no quantity' : String(committed);
+  return `${wholeQuantityMessage} (estimate still uses ${used})`;
+}
+
+function wholeQuantity(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const quantity = Number(trimmed);
+  if (!Number.isSafeInteger(quantity) || quantity < 0) return null;
+  return quantity;
+}
+
 export type QuantityInput = {
   text: string;
   error: string;
@@ -29,19 +42,46 @@ export function reconcileQuantityField(field: QuantityField | undefined, committ
   return field;
 }
 
+/** Keep the characters the user typed. Nothing here changes the committed quantity. */
 export function quantityFieldAfterTyping(committed: number | null, raw: string): QuantityField {
   return { ...applyQuantityText(quantityFromCommitted(committed), raw), committed };
 }
 
 /** Keep the characters the user typed. A non-whole value stays on screen and does not change the stored quantity. */
 export function applyQuantityText(current: QuantityInput, raw: string): QuantityInput {
-  if (raw.trim() === '') return { text: '', error: '', quantity: null };
-  if (!/^\d+$/.test(raw.trim())) {
-    return { text: raw, error: wholeQuantityMessage, quantity: current.quantity };
+  if (wholeQuantity(raw) == null && raw.trim() !== '') {
+    return { text: raw, error: pendingQuantityMessage(current.quantity), quantity: current.quantity };
   }
-  const quantity = Number(raw.trim());
-  if (!Number.isSafeInteger(quantity) || quantity < 0) {
-    return { text: raw, error: wholeQuantityMessage, quantity: current.quantity };
+  return { text: raw, error: '', quantity: current.quantity };
+}
+
+/** Accept a whole quantity, or an empty box, only when the user leaves the field or presses Enter. */
+export function commitQuantityText(committed: number | null, raw: string): QuantityField & { accepted: boolean } {
+  const trimmed = raw.trim();
+  if (trimmed === '') return { ...quantityFieldFromCommitted(null), accepted: true };
+  const quantity = wholeQuantity(raw);
+  if (quantity == null) {
+    return {
+      text: raw,
+      error: pendingQuantityMessage(committed),
+      quantity: committed,
+      committed,
+      accepted: false,
+    };
   }
-  return { text: String(quantity), error: '', quantity };
+  return { ...quantityFieldFromCommitted(quantity), accepted: true };
+}
+
+/** An error, or typed text that is not the committed quantity yet, must not be pinned into a proposal. */
+export function quantityEditUnresolved(field: QuantityField): boolean {
+  if (field.error) return true;
+  const expected = field.committed == null ? '' : String(field.committed);
+  return field.text.trim() !== expected;
+}
+
+export function quantityEditsBlockPreview(fields: Iterable<QuantityField>): boolean {
+  for (const field of fields) {
+    if (quantityEditUnresolved(field)) return true;
+  }
+  return false;
 }

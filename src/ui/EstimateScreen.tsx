@@ -16,7 +16,7 @@ import {
   type EstimateTemplate,
   type LineTableRow,
 } from '../estimate/model';
-import { quantityFieldAfterTyping, reconcileQuantityField, type QuantityField } from '../estimate/quantity-input';
+import { commitQuantityText, pendingQuantityMessage, quantityEditsBlockPreview, quantityFieldAfterTyping, reconcileQuantityField, type QuantityField } from '../estimate/quantity-input';
 
 const template = freezeTemplate(templateData as EstimateTemplate);
 
@@ -28,9 +28,11 @@ function money(cents: number | null, status?: string) {
 export function EstimateScreen({
   draft,
   onChange,
+  onQuantityPreviewBlock,
 }: {
   draft: EstimateDraft;
   onChange: (recipe: (draft: EstimateDraft) => EstimateDraft) => void;
+  onQuantityPreviewBlock?: (blocked: boolean) => void;
 }) {
   const [selectedId, setSelectedId] = useState('materials');
   const [quantityFields, setQuantityFields] = useState<Record<string, QuantityField>>({});
@@ -45,13 +47,32 @@ export function EstimateScreen({
     return visible;
   }, [quantityFields, rows]);
   const quantityError = visibleQuantities[selectedId]?.error ?? '';
+  const quantityBlocksPreview = quantityEditsBlockPreview(Object.values(visibleQuantities));
+
+  useEffect(() => {
+    onQuantityPreviewBlock?.(quantityBlocksPreview);
+  }, [onQuantityPreviewBlock, quantityBlocksPreview]);
+
+  useEffect(() => () => onQuantityPreviewBlock?.(false), [onQuantityPreviewBlock]);
+
+  function lineQuantity(lineId: string) {
+    const committed = rows.find((row) => row.kind === 'line' && row.lineId === lineId);
+    return committed && committed.kind === 'line' ? committed.projection.quantity : null;
+  }
 
   function changeQuantity(lineId: string, raw: string) {
     setSelectedId(lineId);
-    const committed = rows.find((row) => row.kind === 'line' && row.lineId === lineId);
-    const currentQuantity = committed && committed.kind === 'line' ? committed.projection.quantity : null;
-    const next = quantityFieldAfterTyping(currentQuantity, raw);
-    if (next.error) {
+    setQuantityFields((fields) => ({ ...fields, [lineId]: quantityFieldAfterTyping(lineQuantity(lineId), raw) }));
+  }
+
+  function commitQuantity(lineId: string, raw: string) {
+    const currentQuantity = lineQuantity(lineId);
+    const next = commitQuantityText(currentQuantity, raw);
+    if (!next.accepted) {
+      setQuantityFields((fields) => ({ ...fields, [lineId]: next }));
+      return;
+    }
+    if (next.quantity === currentQuantity) {
       setQuantityFields((fields) => ({ ...fields, [lineId]: next }));
       return;
     }
@@ -67,7 +88,7 @@ export function EstimateScreen({
           committed: currentQuantity,
           error: error instanceof EstimateInputError && error.code === 'amount_out_of_range'
             ? 'That quantity is outside the range this estimate can store. The draft was not changed.'
-            : 'Enter a whole quantity',
+            : pendingQuantityMessage(currentQuantity),
         },
       }));
     }
@@ -80,7 +101,7 @@ export function EstimateScreen({
   }
 
   return (
-    <section className="estimate-app">
+    <section className="estimate-screen">
       <header className="estimate-header">
         <p className="eyebrow">Estimate</p>
         <h1>{template.name}</h1>
@@ -95,6 +116,7 @@ export function EstimateScreen({
           quantityFields={visibleQuantities}
           onSelect={setSelectedId}
           onQuantity={changeQuantity}
+          onCommitQuantity={commitQuantity}
           onManual={applyManual}
           onReconnect={(lineId) => onChange((current) => reconnect(current, lineId))}
         />
@@ -109,6 +131,7 @@ function EstimateTable({
   quantityFields,
   onSelect,
   onQuantity,
+  onCommitQuantity,
   onManual,
   onReconnect,
 }: {
@@ -117,6 +140,7 @@ function EstimateTable({
   quantityFields: Record<string, QuantityField>;
   onSelect: (lineId: string) => void;
   onQuantity: (lineId: string, raw: string) => void;
+  onCommitQuantity: (lineId: string, raw: string) => void;
   onManual: (lineId: string, raw: string) => void;
   onReconnect: (lineId: string) => void;
 }) {
@@ -166,9 +190,15 @@ function EstimateTable({
                       <input
                         aria-label={`${row.name} quantity`}
                         aria-invalid={quantityMessage ? true : undefined}
-                        inputMode="decimal"
+                        inputMode="numeric"
                         value={quantityText}
                         onChange={(event) => onQuantity(row.lineId, event.target.value)}
+                        onBlur={(event) => onCommitQuantity(row.lineId, event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.key !== 'Enter') return;
+                          event.preventDefault();
+                          onCommitQuantity(row.lineId, event.currentTarget.value);
+                        }}
                         onFocus={() => onSelect(row.lineId)}
                       />
                       {quantityMessage ? <span className="field-error" role="alert">{quantityMessage}</span> : null}

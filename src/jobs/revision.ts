@@ -100,6 +100,8 @@ export type LocalRecord = {
   expectedStoredRevision?: number;
   /** Snapshot sent with the first create, kept so a lost response can be recognized. */
   createOrigin?: JobSnapshot | null;
+  /** Set when a flush stops. A rejection is an API response; unreachable means the request never completed. */
+  syncError?: 'unreachable' | 'rejected';
 };
 
 export function documentFlagsForSnapshot(snapshot: JobSnapshot, ...sources: Array<Record<string, true> | undefined>): Record<string, true> {
@@ -307,7 +309,7 @@ export function recoveryPanel(record: LocalRecord): RecoveryPanel | null {
 
 export function showLocalApiRetry(record: LocalRecord): boolean {
   if (record.conflict) return false;
-  return record.saveState === 'offline';
+  return record.saveState === 'offline' || record.saveState === 'damaged';
 }
 
 export function useOtherTab(live: LocalRecord, stored: LocalRecord | null): LocalRecord {
@@ -546,9 +548,14 @@ export function saveStatusText(record: LocalRecord): string {
   if (record.tabNotice) return `Another tab has a newer copy of this job. Your edit is still on this tab. ${memoryLossWarning}`;
   if (!record.stored) return 'Saving in this browser.';
   if (record.conflict) {
-    const unreachable = record.saveState === 'offline' ? ' The local API is unreachable.' : '';
-    return `Your edit is still on this browser. The local API has revision ${record.conflict.serverRevision} and was not changed.${unreachable}`;
+    const offlineNote = record.saveState !== 'offline'
+      ? ''
+      : record.syncError === 'rejected'
+        ? ' The local API rejected the save.'
+        : ' The local API is unreachable.';
+    return `Your edit is still on this browser. The local API has revision ${record.conflict.serverRevision} and was not changed.${offlineNote}`;
   }
+  if (record.saveState === 'offline' && record.syncError === 'rejected') return 'Saved in this browser. The local API rejected the save.';
   if (record.saveState === 'offline') return 'Saved in this browser. The local API is unreachable.';
   if (record.saveState === 'synced' && record.baseRevision != null && !record.pending && !record.conflict && !record.tabNotice) {
     return `Synced to the local API, revision ${record.baseRevision}.`;

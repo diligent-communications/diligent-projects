@@ -64,8 +64,8 @@ function documentPlace(record: LocalRecord, documentId: string) {
   return 'In this browser';
 }
 
-function canPin(record: LocalRecord) {
-  return record.stored && !record.browserSaveError && record.saveState === 'synced' && record.baseRevision != null && record.pending == null && record.conflict == null && record.tabNotice == null && record.snapshot.draft != null;
+function canPin(record: LocalRecord, quantityBlocked: boolean) {
+  return !quantityBlocked && record.stored && !record.browserSaveError && record.saveState === 'synced' && record.baseRevision != null && record.pending == null && record.conflict == null && record.tabNotice == null && record.snapshot.draft != null;
 }
 
 function detailsReady(snapshot: JobSnapshot) {
@@ -79,6 +79,7 @@ export function JobApp() {
   const [preview, setPreview] = useState<{ name: string; text?: string; url?: string; mediaType?: string; missing?: boolean } | null>(null);
   const [fileError, setFileError] = useState('');
   const [storeError, setStoreError] = useState('');
+  const [quantityBlocksPreview, setQuantityBlocksPreview] = useState(false);
   const recordRef = useRef<LocalRecord | null>(null);
   const commitSerial = useRef(0);
   const tabWriterId = useRef(`tab-${crypto.randomUUID()}`);
@@ -315,14 +316,31 @@ export function JobApp() {
   function retrySync() {
     const current = recordRef.current;
     if (!current) return;
-    const next = { ...current, saveState: 'local' as const };
+    const next = { ...current, saveState: 'local' as const, syncError: undefined };
     recordRef.current = next;
     setRecord(next);
+    void flushJob(jobId, (flushed) => {
+      setRecord((live) => {
+        if (!live) return flushed;
+        const visible = reconcileSyncResult(live, flushed);
+        recordRef.current = visible;
+        return visible;
+      });
+      setKnownJob(true);
+    }).then((flushed) => {
+      if (!flushed) return;
+      setRecord((live) => {
+        if (!live) return flushed;
+        const visible = reconcileSyncResult(live, flushed);
+        recordRef.current = visible;
+        return visible;
+      });
+    });
   }
 
   function pinPreview() {
     const current = recordRef.current;
-    if (!current || !canPin(current)) return;
+    if (!current || !canPin(current, quantityBlocksPreview)) return;
     const next = pinSavedRevision(current, template);
     void commit(next);
     window.location.hash = `#/job/${jobId}/preview`;
@@ -414,7 +432,7 @@ export function JobApp() {
         <p className="save-status" data-draft-status="" role="status">{draftStatusText(record)}</p>
         <p className="save-status" data-save-state={record.saveState} role="status">{saveStatusText(record)}</p>
         <div className="job-actions packet-actions">
-          {record.snapshot.draft ? <button type="button" onClick={pinPreview} disabled={!canPin(record)}>Preview this saved revision</button> : null}
+          {record.snapshot.draft ? <button type="button" onClick={pinPreview} disabled={!canPin(record, quantityBlocksPreview)}>Preview this saved revision</button> : null}
           {showLocalApiRetry(record) ? <button type="button" onClick={retrySync}>Try the local API again</button> : null}
         </div>
       </header>
@@ -431,7 +449,7 @@ export function JobApp() {
         </section>
       ) : null}
       {route.name === 'estimate' && record.snapshot.draft ? (
-        <EstimateScreen draft={record.snapshot.draft} onChange={updateDraft} />
+        <EstimateScreen draft={record.snapshot.draft} onChange={updateDraft} onQuantityPreviewBlock={setQuantityBlocksPreview} />
       ) : route.name === 'preview' ? (
         record.pinnedPreview ? (
           <PacketPreview packet={record.pinnedPreview.packet} status={previewStatusText(record)} />

@@ -1,9 +1,10 @@
 import { useState } from 'react';
 import { formatCents } from '../estimate/model';
-import type { Packet } from '../jobs/packet';
+import { packetAmountLabels, type Packet } from '../jobs/packet';
 
 export function PacketPreview({ packet, status }: { packet: Packet; status: string }) {
   const [view, setView] = useState<'proposal' | 'contract'>('proposal');
+  const amounts = packetAmountLabels(packet);
 
   return (
     <section className="packet" data-preview-revision={packet.revision}>
@@ -23,7 +24,7 @@ export function PacketPreview({ packet, status }: { packet: Packet; status: stri
           The excluded item, owner-paid permit, and schedule in this preview are sample placeholders. They are not saved on the estimate.
         </p>
         <p className="draft-meta">
-          {packet.customerName}. {packet.siteLabel}. Contractor proposed charge {formatCents(packet.contractorChargeCents)}. Tax not applied.
+          {packet.customerName}. {packet.siteLabel}. {amounts.charge} {formatCents(packet.contractorChargeCents)}. Tax not applied.
         </p>
         {view === 'proposal' ? <Proposal packet={packet} /> : <Contract packet={packet} />}
       </article>
@@ -51,7 +52,7 @@ function Proposal({ packet }: { packet: Packet }) {
             </tr>
           ))}
           <tr>
-            <td data-label="Item" colSpan={2}>Contractor subtotal</td>
+            <td data-label="Item" colSpan={2}>{packetAmountLabels(packet).subtotal}</td>
             <td data-label="Contractor charge" data-contractor-charge={packet.contractorChargeCents}>{formatCents(packet.contractorChargeCents)}</td>
           </tr>
         </tbody>
@@ -114,7 +115,7 @@ function Contract({ packet }: { packet: Packet }) {
           <tr><th>Customer</th><td data-label="Customer">{packet.customerName}</td></tr>
           <tr><th>Address</th><td data-label="Address">{packet.siteLabel}</td></tr>
           <tr><th>Estimate revision</th><td data-label="Estimate revision" data-contract-revision={packet.revision}>{packet.revision}</td></tr>
-          <tr><th>Contractor proposed charge</th><td data-label="Contractor proposed charge" data-contractor-charge={packet.contractorChargeCents}>{formatCents(packet.contractorChargeCents)}</td></tr>
+          <tr><th>{packetAmountLabels(packet).charge}</th><td data-label={packetAmountLabels(packet).charge} data-contractor-charge={packet.contractorChargeCents}>{formatCents(packet.contractorChargeCents)}</td></tr>
           <tr><th>Owner-paid cost</th><td data-label="Owner-paid cost">{packet.ownerPaid.name}, {formatCents(packet.ownerPaid.knownCostCents)}, responsibility {packet.ownerPaid.responsibility}, contractor charge {formatCents(packet.ownerPaid.contractorChargeCents)}</td></tr>
           <tr><th>Excluded work</th><td data-label="Excluded work">{packet.excluded.name}. {packet.excluded.reason}</td></tr>
           <tr><th>Incomplete work</th><td data-label="Incomplete work">{packet.incomplete.length === 0 ? 'None' : packet.incomplete.map((line) => `${line.name}. ${line.reason}`).join(' ')}</td></tr>

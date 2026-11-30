@@ -22,6 +22,13 @@ const pendingByteDeletes = new Map<string, Set<string>>();
 const flushListeners: Array<(record: LocalRecord) => void> = [];
 const requestTimeoutMs = 8000;
 
+class ApiRejected extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ApiRejected';
+  }
+}
+
 const browserStorage: JobStorage = {
   loadRecord: loadStoredRecord,
   saveRecord: saveStoredRecord,
@@ -209,7 +216,7 @@ async function uploadDocuments(record: LocalRecord): Promise<LocalRecord> {
       bytesBase64: bytesToBase64(bytes),
     });
     const body = await readApi(response);
-    if (!response.ok) throw new Error('document_failed');
+    if (!response.ok) throw new ApiRejected('document_failed');
     const stored = body.document as JobDocument;
     const after = await loadRecord(latest.snapshot.jobId) ?? latest;
     current = await rememberSync({
@@ -233,7 +240,7 @@ async function createOnServer(current: LocalRecord): Promise<LocalRecord> {
   const sentSnapshot = structuredClone(latest.snapshot);
   const response = await apiFetch('/api/jobs', { jobId: latest.snapshot.jobId, snapshot: sentSnapshot });
   const body = await readApi(response);
-  if (!response.ok) throw new Error(typeof body.error === 'string' ? body.error : 'create_failed');
+  if (!response.ok) throw new ApiRejected(typeof body.error === 'string' ? body.error : 'create_failed');
   const after = await loadRecord(current.snapshot.jobId) ?? latest;
   return rememberSync(adoptOwnCreate(after, sentSnapshot, {
     revision: Number(body.revision),
@@ -295,7 +302,8 @@ export function flushJob(jobId: string, onRecord?: (record: LocalRecord) => void
 
 async function flushBody(jobId: string): Promise<LocalRecord | null> {
   let current = await loadRecord(jobId);
-  if (!current || current.conflict || current.tabNotice || current.saveState === 'damaged') return current;
+  if (!current || current.conflict || current.tabNotice) return current;
+  if (current.saveState === 'damaged') current = { ...current, saveState: 'local', syncError: undefined };
   try {
     if (current.baseRevision == null) {
       current = await createOnServer(current);
@@ -320,7 +328,11 @@ async function flushBody(jobId: string): Promise<LocalRecord | null> {
     const latest = await loadRecord(jobId);
     if (!latest) return null;
     const damaged = error instanceof Error && error.message === 'store_damaged';
-    const next = { ...latest, saveState: damaged ? 'damaged' as const : 'offline' as const };
+    const next = {
+      ...latest,
+      saveState: damaged ? 'damaged' as const : 'offline' as const,
+      syncError: damaged ? undefined : error instanceof ApiRejected ? 'rejected' as const : 'unreachable' as const,
+    };
     try {
       return await rememberSync(next);
     } catch {
@@ -358,7 +370,7 @@ async function submitPending(current: LocalRecord): Promise<LocalRecord> {
     return rememberSync(retireMismatchedOp(base));
   }
   if (result.reason === 'unknown_job') return createOnServer(latest);
-  throw new Error(typeof result.reason === 'string' ? result.reason : 'sync_failed');
+  throw new ApiRejected(typeof result.reason === 'string' ? result.reason : 'sync_failed');
 }
 
 export async function sha256Bytes(bytes: ArrayBuffer): Promise<string> {

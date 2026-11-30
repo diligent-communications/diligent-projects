@@ -9,6 +9,7 @@ import {
   draftStatusText,
   keepBrowserCopy,
   saveStatusText,
+  showLocalApiRetry,
   snapshotDifferences,
   useOtherCopy,
   useOtherTab,
@@ -708,4 +709,80 @@ test('a failed browser save does not flush or clear the warning', async () => {
   const untouched = await memory.store.loadRecord(jobId);
   assert.equal(quantityOf(untouched!.snapshot), 10);
   memory.setFailSaves(false);
+});
+
+test('an API rejection is not reported as unreachable', async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const jobId = 'SYN-REJECT-1';
+  const snapshot = priced(jobId, 10);
+  await memory.store.saveRecord(record(snapshot, {
+    pending: { opId: 'op-reject', snapshot, submitted: false },
+    saveState: 'local',
+  }), 'sync');
+  globalThis.fetch = async () => jsonResponse(400, { error: 'invalid_id' });
+  const rejected = await flushJob(jobId);
+  assert.equal(rejected?.saveState, 'offline');
+  assert.equal(rejected?.syncError, 'rejected');
+  assert.match(saveStatusText(rejected!), /rejected the save/);
+  assert.equal(saveStatusText(rejected!).includes('unreachable'), false);
+  assert.equal(showLocalApiRetry(rejected!), true);
+});
+
+test('a failed fetch stays unreachable', async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const jobId = 'SYN-UNREACHABLE-1';
+  const snapshot = priced(jobId, 10);
+  await memory.store.saveRecord(record(snapshot, {
+    pending: { opId: 'op-down', snapshot, submitted: false },
+    saveState: 'local',
+  }), 'sync');
+  globalThis.fetch = async () => {
+    throw new TypeError('Failed to fetch');
+  };
+  const offline = await flushJob(jobId);
+  assert.equal(offline?.saveState, 'offline');
+  assert.equal(offline?.syncError, 'unreachable');
+  assert.match(saveStatusText(offline!), /unreachable/);
+  assert.equal(saveStatusText(offline!).includes('rejected'), false);
+});
+
+test('a damaged API store retries on the next flush without another edit', async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const jobId = 'SYN-DAMAGED-1';
+  const snapshot = priced(jobId, 10);
+  await memory.store.saveRecord(record(snapshot, {
+    pending: { opId: 'op-damaged', snapshot, submitted: false },
+    saveState: 'local',
+  }), 'sync');
+  let damaged = true;
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body)) as { opId: string; baseRevision: number };
+    if (damaged) return jsonResponse(503, { error: 'store_damaged' });
+    return jsonResponse(200, {
+      status: 'accepted',
+      opId: body.opId,
+      baseRevision: body.baseRevision,
+      revision: body.baseRevision + 1,
+      contentHash: 'repaired',
+      stable: true,
+    });
+  };
+  const failed = await flushJob(jobId);
+  assert.equal(failed?.saveState, 'damaged');
+  assert.equal(failed?.syncError, undefined);
+  assert.equal(recordNeedsSync(failed!), false);
+  assert.equal(showLocalApiRetry(failed!), true);
+  assert.match(saveStatusText(failed!), /could not be read/);
+  damaged = false;
+  const retried = await flushJob(jobId);
+  assert.equal(retried?.saveState, 'synced');
+  assert.equal(retried?.pending, null);
+  assert.equal(retried?.baseRevision, 5);
+  assert.match(saveStatusText(retried!), /Synced to the local API, revision 5/);
 });

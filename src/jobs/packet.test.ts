@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { deriveDraft, freezeTemplate, setManualCost, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
-import { buildPacket, pinSavedRevision } from './packet.ts';
+import { buildPacket, packetAmountLabels, pinSavedRevision } from './packet.ts';
 import { canonicalJson, type LocalRecord } from './revision.ts';
 
 const template = freezeTemplate(JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate);
@@ -46,7 +46,11 @@ test('a saved revision previews the starter charge and leaves later edits outsid
   assert.equal(materials?.quantity, 10);
   assert.equal(materials?.chargeCents, 22000);
   assert.equal(carpet?.costCents, 0);
-  assert.equal(carpet?.explanation, '$0.00 optional carpet alternative (excluded from base laminate and tile allowance).');
+  assert.equal(carpet?.explanation, '$0.00 lower-cost carpet substitution covered under the laminate flooring allowance. There is no added charge when carpet is substituted for laminate.');
+  assert.equal(carpet?.explanation?.includes('tile'), false);
+  assert.equal(carpet?.explanation?.includes('excluded from'), false);
+  assert.equal(packetAmountLabels(packet).charge, 'Partial contractor proposed charge (incomplete estimate)');
+  assert.equal(packetAmountLabels(packet).subtotal, 'Partial contractor subtotal');
   assert.equal(packet.lines.some((line) => line.id === 'exterior-doors'), false);
   assert.match(packet.incomplete.find((line) => line.id === 'exterior-doors')?.reason ?? '', /Quantity is missing/);
   assert.equal(packet.ownerPaid.knownCostCents, 50000);
@@ -90,10 +94,35 @@ test('a ready manual charge stays in the packet when quantity is unknown', () =>
   assert.equal(doors?.chargeCents, 49500);
   assert.equal(packet.incomplete.some((line) => line.id === 'exterior-doors'), false);
   assert.equal(packet.contractorChargeCents, 22000 + 49500);
+  assert.equal(packetAmountLabels(packet).charge, 'Contractor proposed charge');
+  assert.equal(packetAmountLabels(packet).subtotal, 'Contractor subtotal');
   const carpeted = setManualCost(draft, 'carpet', 100);
   const priced = buildPacket({ ...snapshot, draft: carpeted }, 4, template);
   assert.equal(priced.specifications.some((text) => text.includes('zero-cost')), false);
   assert.equal(priced.lines.find((line) => line.id === 'carpet')?.chargeCents, 100);
+});
+
+test('a cleared quantity is pending in specifications and is not called absent', () => {
+  const snapshot = savedRecord().snapshot;
+  const draft = setQuantity(setQuantity(snapshot.draft!, 'materials', null), 'carpet', null);
+  const packet = buildPacket({ ...snapshot, draft }, 4, template);
+  const specifications = packet.specifications.join('\n');
+  assert.match(specifications, /Rough carpentry materials quantity is pending and not yet entered/);
+  assert.match(specifications, /Flooring carpet is pending and not yet entered/);
+  assert.equal(specifications.includes('not in this revision'), false);
+  assert.match(packet.incomplete.find((line) => line.id === 'materials')?.reason ?? '', /Quantity is missing/);
+  assert.match(packet.incomplete.find((line) => line.id === 'carpet')?.reason ?? '', /Quantity is missing/);
+
+  const removed = {
+    ...snapshot,
+    draft: {
+      ...draft,
+      lines: draft.lines.filter((line) => line.lineId !== 'materials' && line.lineId !== 'carpet'),
+    },
+  };
+  const absent = buildPacket(removed, 4, template).specifications.join('\n');
+  assert.match(absent, /Rough carpentry materials quantity is not in this revision/);
+  assert.match(absent, /Flooring carpet is not in this revision/);
 });
 
 test('a $230.05 line at 10% markup stays in the contractor charge', () => {

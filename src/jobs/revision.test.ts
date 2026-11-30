@@ -250,6 +250,12 @@ test('recovery shows one matching step when a tab notice and an API conflict ove
   assert.equal(recoveryPanel(localRecord(mine)), null);
   assert.equal(showLocalApiRetry(cleared), false);
   assert.equal(showLocalApiRetry(localRecord(mine, { saveState: 'offline', conflict: null })), true);
+  assert.equal(showLocalApiRetry(localRecord(mine, { saveState: 'damaged', conflict: null })), true);
+  assert.equal(showLocalApiRetry(localRecord(mine, { saveState: 'damaged', conflict: { serverRevision: 3, serverSnapshot: mine } })), false);
+  const rejected = localRecord(mine, { saveState: 'offline', syncError: 'rejected', conflict: null });
+  assert.match(saveStatusText(rejected), /rejected the save/);
+  assert.equal(saveStatusText(rejected).includes('unreachable'), false);
+  assert.match(saveStatusText(localRecord(mine, { saveState: 'offline', syncError: 'unreachable', conflict: null })), /unreachable/);
   assert.match(saveStatusText(both), /loses the unsaved edit on this tab/);
   assert.match(saveStatusText(localRecord(mine, { browserSaveError: true, stored: false })), /loses the unsaved edit on this tab/);
 });
