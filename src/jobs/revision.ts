@@ -587,14 +587,18 @@ export function draftStatusText(record: LocalRecord): string {
   return `Saved revision ${record.baseRevision}`;
 }
 
-export const unsavedEditText = 'Not saved yet: a typed quantity or manual cost on this screen has not been applied. Press Enter to apply it.';
+export const unsavedEditText = 'Not saved yet: a typed quantity or manual cost on Estimate has not been applied. Press Enter in that field to apply it, or fix the highlighted entry.';
+
+/** Job and Preview have no estimate fields, so the message sends the user back to Estimate. */
+export const unsavedEditElsewhereText = 'Not saved yet: a typed quantity or manual cost on Estimate has not been applied. Return to Estimate to apply or clear it.';
 
 /** An edit still in a field is not in the draft, so the screen must not read as saved or synced. */
-export function screenStatusText(record: LocalRecord, unsavedEdit: boolean): string {
+export function screenStatusText(record: LocalRecord, unsavedEdit: boolean, onEstimateScreen = true): string {
   const saved = saveStatusText(record);
   if (!unsavedEdit) return saved;
-  if (saved.startsWith('Synced to the local API') || saved === 'Saved in this browser.') return unsavedEditText;
-  return `${unsavedEditText} ${saved}`;
+  const unsaved = onEstimateScreen ? unsavedEditText : unsavedEditElsewhereText;
+  if (saved.startsWith('Synced to the local API') || saved === 'Saved in this browser.') return unsaved;
+  return `${unsaved} ${saved}`;
 }
 
 export function saveStatusText(record: LocalRecord): string {

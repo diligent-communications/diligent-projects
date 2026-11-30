@@ -13,6 +13,7 @@ import {
   recoveryPanel,
   retireMismatchedOp,
   saveStatusText,
+  screenStatusText,
   shouldLoadBroadcast,
   showLocalApiRetry,
   snapshotDifferences,
@@ -20,6 +21,8 @@ import {
   withLocalSnapshot,
   type JobSnapshot,
   type LocalRecord,
+  unsavedEditElsewhereText,
+  unsavedEditText,
 } from './revision.ts';
 
 const template = freezeTemplate(JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate);
@@ -222,6 +225,21 @@ function localRecord(snapshot: JobSnapshot, patch: Partial<LocalRecord> = {}): L
     ...patch,
   };
 }
+
+test('an unsaved estimate edit tells the user to apply it on Estimate and to return to Estimate elsewhere', () => {
+  const saved = localRecord(snapshot('SYN-ROUTE', 10));
+  const onEstimate = screenStatusText(saved, true, true);
+  assert.equal(onEstimate, unsavedEditText);
+  assert.match(onEstimate, /on Estimate/);
+  assert.match(onEstimate, /Press Enter/);
+  const elsewhere = screenStatusText(saved, true, false);
+  assert.equal(elsewhere, unsavedEditElsewhereText);
+  assert.match(elsewhere, /Return to Estimate to apply or clear it/);
+  assert.doesNotMatch(elsewhere, /on this screen|Press Enter/);
+  const offline = localRecord(snapshot('SYN-ROUTE', 10), { saveState: 'offline', syncError: 'unreachable', pending: null, baseRevision: null });
+  assert.doesNotMatch(screenStatusText(offline, true, false), /on this screen|Press Enter/);
+  assert.equal(screenStatusText(saved, false, false), saveStatusText(saved));
+});
 
 test('recovery shows one matching step when a tab notice and an API conflict overlap', () => {
   const mine = snapshot('SYN-RECOVERY', 12);

@@ -338,7 +338,10 @@ function EstimateHelper({
           aria-label={`${row.name} manual cost`}
           inputMode="decimal"
           value={manualText}
-          onChange={(event) => onManualText(row.lineId, event.target.value, baseline)}
+          onChange={(event) => {
+            setManualError('');
+            onManualText(row.lineId, event.target.value, baseline);
+          }}
           onKeyDown={(event) => {
             if (event.key !== 'Enter') return;
             event.preventDefault();

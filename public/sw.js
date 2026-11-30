@@ -54,8 +54,11 @@ self.addEventListener('fetch', (event) => {
     try {
       const response = await fetch(event.request);
       if (response.ok) {
-        await cache.put(event.request, await fresh(response.clone()));
-        if (event.request.mode === 'navigate') await cache.put('/', await fresh(response.clone()));
+        // A cache write failure (such as a storage quota error) must not replace the live response.
+        try {
+          await cache.put(event.request, await fresh(response.clone()));
+          if (event.request.mode === 'navigate') await cache.put('/', await fresh(response.clone()));
+        } catch {}
       }
       return response;
     } catch {

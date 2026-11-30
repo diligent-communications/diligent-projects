@@ -495,7 +495,7 @@ export function JobApp() {
           {record.snapshot.draft ? <a href={`#/job/${jobId}/preview`} aria-current={route.name === 'preview' ? 'page' : undefined}>Preview</a> : <span>Preview</span>}
         </nav>
         <p className="save-status" data-draft-status="" role="status">{draftStatusText(record)}</p>
-        <p className="save-status" data-save-state={unsavedEdit ? 'unsaved' : record.saveState} role="status">{screenStatusText(record, unsavedEdit)}</p>
+        <p className="save-status" data-save-state={unsavedEdit ? 'unsaved' : record.saveState} role="status">{screenStatusText(record, unsavedEdit, route.name === 'estimate')}</p>
         <div className="job-actions packet-actions">
           {record.snapshot.draft ? <button type="button" onClick={pinPreview} disabled={!canPinPreview(record, unsavedEdit)}>Preview this saved revision</button> : null}
           {showLocalApiRetry(record) ? <button type="button" onClick={retrySync}>Try the local API again</button> : null}
@@ -561,7 +561,7 @@ export function JobApp() {
           {fileError ? <p className="field-error" role="alert">{fileError}</p> : null}
           {preview?.missing ? <p className="field-error" role="alert">{preview.name} is not in this browser.</p> : null}
           {preview?.text != null ? <pre className="document-preview" data-document-preview="">{preview.text}</pre> : null}
-          {preview?.url && inlinePreview(preview.mediaType ?? '') === 'image' ? <img src={preview.url} alt={preview.name} /> : null}
+          {preview?.url && inlinePreview(preview.mediaType ?? '') === 'image' ? <img className="document-preview-image" src={preview.url} alt={preview.name} /> : null}
           {preview?.url && inlinePreview(preview.mediaType ?? '') === 'download' ? <a href={preview.url} download={preview.name}>Download {preview.name}</a> : null}
           <div className="job-actions">
             <button type="button" onClick={startEstimate} disabled={!ready}>{record.snapshot.draft ? 'Open estimate' : 'Start estimate'}</button>

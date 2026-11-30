@@ -266,6 +266,10 @@ html, body, #root {
   margin-top: 16px;
 }
 
+.job-form { grid-template-columns: minmax(0, 1fr); }
+
+.job-form > * { min-width: 0; }
+
 .job-form label {
   display: grid;
   gap: 4px;
@@ -317,12 +321,27 @@ html, body, #root {
   align-items: center;
 }
 
+.document-list li > * {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
 .document-preview {
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow-x: auto;
+  max-width: 100%;
   margin: 0;
   padding: 8px;
   border: 1px solid var(--line);
   background: var(--surface);
+}
+
+.document-preview-image {
+  display: block;
+  max-width: 100%;
+  height: auto;
 }
 
 .packet-toolbar {
