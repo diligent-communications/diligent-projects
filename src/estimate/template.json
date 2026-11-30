@@ -1,0 +1,45 @@
+{
+  "id": "rough-bid-starter",
+  "name": "Synthetic rough bid starter",
+  "categories": [
+    {
+      "id": "rough-carpentry",
+      "name": "Rough carpentry",
+      "lines": [
+        {
+          "id": "materials",
+          "name": "Materials",
+          "unit": "piece",
+          "quantity": 10,
+          "unitCostCents": 2000,
+          "markupBps": 1000,
+          "note": "Synthetic framing pieces at a starter unit cost."
+        }
+      ]
+    },
+    {
+      "id": "flooring",
+      "name": "Flooring",
+      "lines": [
+        {
+          "id": "carpet",
+          "name": "Carpet",
+          "unit": "allowance",
+          "quantity": 1,
+          "unitCostCents": 0,
+          "markupBps": 0,
+          "note": "Explained $0 lower-cost substitution under the laminate allowance."
+        },
+        {
+          "id": "exterior-doors",
+          "name": "Exterior doors",
+          "unit": "each",
+          "quantity": null,
+          "unitCostCents": 45000,
+          "markupBps": 1000,
+          "note": "Opening count is unknown until the doors are measured."
+        }
+      ]
+    }
+  ]
+}

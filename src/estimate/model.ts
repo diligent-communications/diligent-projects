@@ -1,0 +1,287 @@
+export type LineLink = 'calculated' | 'overridden';
+
+export type TemplateLine = {
+  id: string;
+  name: string;
+  unit: string;
+  quantity: number | null;
+  unitCostCents: number;
+  markupBps: number;
+  note: string;
+};
+
+export type TemplateCategory = {
+  id: string;
+  name: string;
+  lines: TemplateLine[];
+};
+
+export type EstimateTemplate = {
+  id: string;
+  name: string;
+  categories: TemplateCategory[];
+};
+
+export type DraftLine = {
+  lineId: string;
+  categoryId: string;
+  name: string;
+  unit: string;
+  note: string;
+  quantity: number | null;
+  unitCostCents: number;
+  markupBps: number;
+  manualCostCents: number | null;
+  link: LineLink;
+};
+
+export type EstimateDraft = {
+  jobId: string;
+  templateId: string;
+  templateName: string;
+  taxApplied: false;
+  lines: DraftLine[];
+};
+
+export type ChargeStatus = 'ready' | 'missing' | 'rounding_undecided';
+
+export type ProjectedLine = {
+  lineId: string;
+  quantity: number | null;
+  quantityStatus: 'missing' | 'present';
+  link: LineLink;
+  manualCostCents: number | null;
+  proposedCostCents: number | null;
+  usedCostCents: number | null;
+  chargeBeforeTaxCents: number | null;
+  chargeStatus: ChargeStatus;
+  taxApplied: false;
+};
+
+export type CategoryTableRow = {
+  kind: 'category';
+  categoryId: string;
+  name: string;
+};
+
+export type LineTableRow = {
+  kind: 'line';
+  lineId: string;
+  categoryId: string;
+  name: string;
+  unit: string;
+  note: string;
+  unitCostCents: number;
+  markupBps: number;
+  projection: ProjectedLine;
+};
+
+export type EstimateTableRow = CategoryTableRow | LineTableRow;
+
+export class EstimateInputError extends Error {
+  readonly code: string;
+
+  constructor(code: string) {
+    super(code);
+    this.name = 'EstimateInputError';
+    this.code = code;
+  }
+}
+
+function freeze<T>(value: T): T {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) freeze(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+export function freezeTemplate(template: EstimateTemplate): EstimateTemplate {
+  return freeze(structuredClone(template));
+}
+
+export function deriveDraft(template: EstimateTemplate, jobId: string): EstimateDraft {
+  const lines: DraftLine[] = [];
+  for (const category of template.categories) {
+    for (const line of category.lines) {
+      lines.push({
+        lineId: line.id,
+        categoryId: category.id,
+        name: line.name,
+        unit: line.unit,
+        note: line.note,
+        quantity: line.quantity,
+        unitCostCents: line.unitCostCents,
+        markupBps: line.markupBps,
+        manualCostCents: null,
+        link: 'calculated',
+      });
+    }
+  }
+  return {
+    jobId,
+    templateId: template.id,
+    templateName: template.name,
+    taxApplied: false,
+    lines,
+  };
+}
+
+function replaceLine(draft: EstimateDraft, lineId: string, change: Partial<DraftLine>): EstimateDraft {
+  const index = draft.lines.findIndex((line) => line.lineId === lineId);
+  const current = draft.lines[index];
+  if (!current) throw new EstimateInputError(`unknown_line:${lineId}`);
+  const lines = draft.lines.slice();
+  lines[index] = { ...current, ...change };
+  return { ...draft, lines };
+}
+
+export function setQuantity(draft: EstimateDraft, lineId: string, quantity: number | null): EstimateDraft {
+  if (quantity !== null && (!Number.isSafeInteger(quantity) || quantity < 0)) {
+    throw new EstimateInputError('quantity_not_whole_number');
+  }
+  return replaceLine(draft, lineId, { quantity });
+}
+
+export function setManualCost(draft: EstimateDraft, lineId: string, manualCostCents: number): EstimateDraft {
+  if (!Number.isSafeInteger(manualCostCents) || manualCostCents < 0) {
+    throw new EstimateInputError('manual_cost_not_whole_cents');
+  }
+  return replaceLine(draft, lineId, { manualCostCents, link: 'overridden' });
+}
+
+export function reconnect(draft: EstimateDraft, lineId: string): EstimateDraft {
+  return replaceLine(draft, lineId, { link: 'calculated' });
+}
+
+export function chargeBeforeTaxCents(costCents: number, markupBps: number): number {
+  if (!Number.isSafeInteger(costCents) || costCents < 0) {
+    throw new EstimateInputError('cost_not_whole_cents');
+  }
+  if (!Number.isSafeInteger(markupBps) || markupBps < 0) {
+    throw new EstimateInputError('markup_not_whole_basis_points');
+  }
+  const product = costCents * (10000 + markupBps);
+  if (product % 10000 !== 0) throw new EstimateInputError('rounding_undecided');
+  return product / 10000;
+}
+
+export function projectLine(line: DraftLine): ProjectedLine {
+  const proposedCostCents = line.quantity == null ? null : line.quantity * line.unitCostCents;
+  if (proposedCostCents != null && !Number.isSafeInteger(proposedCostCents)) {
+    throw new EstimateInputError('cost_not_whole_cents');
+  }
+  const usedCostCents = line.link === 'overridden' ? line.manualCostCents : proposedCostCents;
+  if (line.link === 'overridden' && usedCostCents == null) {
+    throw new EstimateInputError('overridden_without_manual_cost');
+  }
+  if (usedCostCents == null) {
+    return {
+      lineId: line.lineId,
+      quantity: line.quantity,
+      quantityStatus: 'missing',
+      link: line.link,
+      manualCostCents: line.manualCostCents,
+      proposedCostCents,
+      usedCostCents: null,
+      chargeBeforeTaxCents: null,
+      chargeStatus: 'missing',
+      taxApplied: false,
+    };
+  }
+  try {
+    return {
+      lineId: line.lineId,
+      quantity: line.quantity,
+      quantityStatus: line.quantity == null ? 'missing' : 'present',
+      link: line.link,
+      manualCostCents: line.manualCostCents,
+      proposedCostCents,
+      usedCostCents,
+      chargeBeforeTaxCents: chargeBeforeTaxCents(usedCostCents, line.markupBps),
+      chargeStatus: 'ready',
+      taxApplied: false,
+    };
+  } catch (error) {
+    if (error instanceof EstimateInputError && error.code === 'rounding_undecided') {
+      return {
+        lineId: line.lineId,
+        quantity: line.quantity,
+        quantityStatus: line.quantity == null ? 'missing' : 'present',
+        link: line.link,
+        manualCostCents: line.manualCostCents,
+        proposedCostCents,
+        usedCostCents,
+        chargeBeforeTaxCents: null,
+        chargeStatus: 'rounding_undecided',
+        taxApplied: false,
+      };
+    }
+    throw error;
+  }
+}
+
+export function estimateRows(template: EstimateTemplate, draft: EstimateDraft): EstimateTableRow[] {
+  const byId = new Map(draft.lines.map((line) => [line.lineId, line]));
+  const rows: EstimateTableRow[] = [];
+  for (const category of template.categories) {
+    rows.push({ kind: 'category', categoryId: category.id, name: category.name });
+    for (const source of category.lines) {
+      const line = byId.get(source.id);
+      if (!line || line.categoryId !== category.id) {
+        throw new EstimateInputError(`draft_missing_line:${source.id}`);
+      }
+      rows.push({
+        kind: 'line',
+        lineId: line.lineId,
+        categoryId: line.categoryId,
+        name: line.name,
+        unit: line.unit,
+        note: line.note,
+        unitCostCents: line.unitCostCents,
+        markupBps: line.markupBps,
+        projection: projectLine(line),
+      });
+    }
+  }
+  return rows;
+}
+
+export function lineById(rows: EstimateTableRow[], lineId: string): LineTableRow | null {
+  for (const row of rows) {
+    if (row.kind === 'line' && row.lineId === lineId) return row;
+  }
+  return null;
+}
+
+export function formatCents(cents: number | null): string {
+  if (cents == null) return 'Unknown';
+  const dollars = Math.trunc(Math.abs(cents) / 100);
+  const remainder = Math.abs(cents) % 100;
+  return `$${dollars.toLocaleString('en-US')}.${String(remainder).padStart(2, '0')}`;
+}
+
+export function formatMarkup(markupBps: number): string {
+  if (markupBps % 100 === 0) return `${markupBps / 100}%`;
+  return `${markupBps} bps`;
+}
+
+export function parseManualCostCents(text: string): number | null {
+  const trimmed = text.trim();
+  if (trimmed === '') return null;
+  if (!/^\d+(\.\d{1,2})?$/.test(trimmed)) {
+    throw new EstimateInputError('manual_cost_not_whole_cents');
+  }
+  const [dollars, fraction = ''] = trimmed.split('.');
+  const cents = Number(dollars) * 100 + Number(fraction.padEnd(2, '0'));
+  if (!Number.isSafeInteger(cents)) throw new EstimateInputError('manual_cost_not_whole_cents');
+  return cents;
+}
+
+export function calculationText(row: LineTableRow): string {
+  const projection = row.projection;
+  if (projection.quantityStatus === 'missing' || projection.proposedCostCents == null) {
+    return 'Quantity is unknown, so the calculated cost is unknown.';
+  }
+  return `${projection.quantity} × ${formatCents(row.unitCostCents)} = ${formatCents(projection.proposedCostCents)}`;
+}
