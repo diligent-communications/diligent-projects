@@ -7,7 +7,10 @@ import { isDrawsId, type Actor, type DrawBook } from '../src/draws/model.ts';
  * File-backed Draws store. One JSON file holds every job's Draw book with its revision,
  * its request journal (for idempotent replay) and its write history (with actor attribution).
  *
- * Every change runs as one synchronous read–modify–write, so two requests in the same
+ * Writes follow the shared job store contract (`JobStore.apply` in `server/job-store.ts`):
+ * `create` and `apply` take a request ID, a content hash and the writer, check replay and the base
+ * revision, and only then run the change. The change may throw to refuse the write; nothing is
+ * saved then. Each write is one synchronous read, check and save, so two requests in the same
  * process can never interleave inside a change.
  */
 
@@ -25,6 +28,54 @@ export type DrawsRecord = {
    * per-revision snapshots), so a replayed request returns the book its original write saved.
    */
   snapshots?: Record<string, DrawBook>;
+};
+
+/** Who wrote, through which operation, and when. Same fields as the shared job store's write meta. */
+export type DrawsWriteMeta = { actor: Actor; operation: string; at: string };
+
+/** A write request. A repeated requestId with the same contentHash replays; with another, it is refused. */
+export type DrawsWriteRequest = { requestId: string; contentHash: string; meta: DrawsWriteMeta };
+
+/** What a change returns: the next book, and any result a replay must return unchanged (such as an issued charge). */
+export type DrawsChange = { book: DrawBook; data: unknown };
+
+export type DrawsApplyResult =
+  | {
+      status: 'accepted';
+      replayed: boolean;
+      requestId: string;
+      /** The revision the write was based on; null for the create. */
+      baseRevision: number | null;
+      revision: number;
+      latestRevision: number;
+      entry: HistoryEntry | null;
+      data: unknown;
+      /** The book this write saved (for a replay, the book its original write saved, when that revision was kept). */
+      book: DrawBook;
+      bookRevision: number;
+    }
+  | { status: 'conflict'; serverRevision: number }
+  | { status: 'rejected'; reason: 'request_id_reused' | 'unknown_job' | 'book_exists' };
+
+export type DrawsStore = {
+  directory: string;
+  read: (jobId: string) => DrawsRecord | null;
+  /** The saved book of one revision, or null when that revision is unknown or was saved before revisions were kept. */
+  readRevision: (jobId: string, revision: number) => { revision: number; book: DrawBook; entry: HistoryEntry | null } | null;
+  /** Create revision 1. Replaying the same request returns its first result; any other create on an existing book is refused. */
+  create: (jobId: string, request: DrawsWriteRequest, build: () => DrawsChange) => DrawsApplyResult;
+  /**
+   * Read, check and write one book in a single step. `next` runs only after the replay and base-revision
+   * checks pass, and may throw to refuse the write; nothing is saved then.
+   */
+  apply: (jobId: string, request: DrawsWriteRequest & { baseRevision: number }, next: (current: DrawBook) => DrawsChange) => DrawsApplyResult;
+  /**
+   * Keep a bill file's bytes under its SHA-256, then read them back and check length and SHA-256.
+   * Returns the digest. Throws `document_write_unverified` if the stored copy does not match.
+   */
+  writeBillDocument: (jobId: string, bytes: Uint8Array) => string;
+  /** The stored bytes for a bill file, checked against its SHA-256, or null when none is stored. */
+  readBillDocument: (jobId: string, sha256: string) => Uint8Array | null;
 };
 
 /** A plain lookup table with no inherited keys, so IDs such as "constructor" are ordinary keys. */
@@ -45,20 +96,6 @@ export function revisionBook(record: DrawsRecord, revision: number): DrawBook | 
 }
 
 type Database = { schema: 'draws-store/v1'; jobs: Record<string, DrawsRecord> };
-
-export type DrawsStore = {
-  directory: string;
-  read: (jobId: string) => DrawsRecord | null;
-  /** Run `change` against the current record (or null) and save what it returns. Returning null saves nothing. */
-  update: <T>(jobId: string, change: (record: DrawsRecord | null) => { record: DrawsRecord | null; value: T }) => T;
-  /**
-   * Keep a bill file's bytes under its SHA-256, then read them back and check length and SHA-256.
-   * Returns the digest. Throws `document_write_unverified` if the stored copy does not match.
-   */
-  writeBillDocument: (jobId: string, bytes: Uint8Array) => string;
-  /** The stored bytes for a bill file, checked against its SHA-256, or null when none is stored. */
-  readBillDocument: (jobId: string, sha256: string) => Uint8Array | null;
-};
 
 export function sha256Bytes(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
@@ -105,6 +142,68 @@ export function createDrawsStore(directory: string): DrawsStore {
     return join(directory, 'bill-documents', jobId, sha256);
   }
 
+  function readRecord(jobId: string): DrawsRecord | null {
+    requireId(jobId);
+    const stored = ownValue(load().jobs, jobId);
+    return stored ? restoreRecord(structuredClone(stored)) : null;
+  }
+
+  /**
+   * Replay, revision check, change, journal and history, saved together. `baseRevision` is null for
+   * the create. Nothing is saved when a check refuses the write or `change` throws.
+   */
+  function write(jobId: string, request: DrawsWriteRequest, baseRevision: number | null, change: (current: DrawsRecord | null) => DrawsChange): DrawsApplyResult {
+    requireId(jobId);
+    const database = load();
+    const stored = ownValue(database.jobs, jobId);
+    const current = stored ? restoreRecord(structuredClone(stored)) : null;
+    const earlier = current ? ownValue(current.journal, request.requestId) : undefined;
+    if (current && earlier) {
+      if (earlier.payloadHash !== request.contentHash || earlier.operation !== request.meta.operation) return { status: 'rejected', reason: 'request_id_reused' };
+      // The book saved by the original write, paired with its own revision. A record saved before
+      // per-revision books were kept falls back to the current book, labelled with the current revision.
+      const original = revisionBook(current, earlier.revision);
+      return {
+        status: 'accepted',
+        replayed: true,
+        requestId: request.requestId,
+        baseRevision: earlier.baseRevision ?? null,
+        revision: earlier.revision,
+        latestRevision: current.revision,
+        entry: current.history.find((item) => item.requestId === request.requestId) ?? null,
+        data: earlier.data,
+        book: original ?? current.book,
+        bookRevision: original ? earlier.revision : current.revision,
+      };
+    }
+    if (baseRevision === null && current) return { status: 'rejected', reason: 'book_exists' };
+    if (baseRevision !== null) {
+      if (!current) return { status: 'rejected', reason: 'unknown_job' };
+      if (baseRevision !== current.revision) return { status: 'conflict', serverRevision: current.revision };
+    }
+    const next = change(current);
+    const revision = (current?.revision ?? 0) + 1;
+    const entry: HistoryEntry = { requestId: request.requestId, operation: request.meta.operation, revision, actor: request.meta.actor, at: request.meta.at };
+    const journal = ownTable(current?.journal);
+    journal[request.requestId] = { operation: request.meta.operation, payloadHash: request.contentHash, revision, baseRevision, data: next.data };
+    const snapshots = ownTable(current?.snapshots);
+    snapshots[String(revision)] = next.book;
+    database.jobs[jobId] = { revision, book: next.book, journal, history: [...(current?.history ?? []), entry], snapshots };
+    save(database);
+    return {
+      status: 'accepted',
+      replayed: false,
+      requestId: request.requestId,
+      baseRevision,
+      revision,
+      latestRevision: revision,
+      entry,
+      data: next.data,
+      book: next.book,
+      bookRevision: revision,
+    };
+  }
+
   return {
     directory,
     writeBillDocument(jobId, bytes) {
@@ -126,21 +225,19 @@ export function createDrawsStore(directory: string): DrawsStore {
       if (sha256Bytes(bytes) !== sha256) throw new Error('store_damaged');
       return new Uint8Array(bytes);
     },
-    read(jobId) {
-      requireId(jobId);
-      const record = ownValue(load().jobs, jobId);
-      return record ? restoreRecord(structuredClone(record)) : null;
+    read: readRecord,
+    readRevision(jobId, revision) {
+      const record = readRecord(jobId);
+      if (!record) return null;
+      const book = revisionBook(record, revision);
+      if (!book) return null;
+      return { revision, book, entry: record.history.find((item) => item.revision === revision) ?? null };
     },
-    update(jobId, change) {
-      requireId(jobId);
-      const database = load();
-      const current = ownValue(database.jobs, jobId);
-      const { record, value } = change(current ? restoreRecord(structuredClone(current)) : null);
-      if (record) {
-        database.jobs[jobId] = record;
-        save(database);
-      }
-      return value;
+    create(jobId, request, build) {
+      return write(jobId, request, null, () => build());
+    },
+    apply(jobId, request, next) {
+      return write(jobId, request, request.baseRevision, (current) => next((current as DrawsRecord).book));
     },
   };
 }

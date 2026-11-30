@@ -3,7 +3,7 @@ import { contingencyLedger, drawHelperRows, drawTotals, findDraw, issueBlockers,
 import { DrawsError, drawsIdPattern, maxBillDocumentBytes, messageForCode, type Actor, type BillDocument, type DrawBook } from '../src/draws/model.ts';
 import { canonicalJson, reprintPacket, sha256Hex, type InvoiceNumberFormatter } from '../src/draws/packet.ts';
 import { lookupBills, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
-import { ownTable, ownValue, revisionBook, sha256Bytes, type DrawsRecord, type DrawsStore, type HistoryEntry } from './draws-store.ts';
+import { sha256Bytes, type DrawsApplyResult, type DrawsChange, type DrawsRecord, type DrawsStore, type HistoryEntry } from './draws-store.ts';
 
 /**
  * The Draws operation catalog. It follows the shared Estimate catalog conventions (`server/operations.ts`
@@ -19,10 +19,14 @@ import { ownTable, ownValue, revisionBook, sha256Bytes, type DrawsRecord, type D
  * - every answer is `{ ok: true, operation, result }` or `{ ok: false, operation, error: { code, message, details? } }`,
  *   and `drawsHttpStatus` gives the HTTP status for a refusal.
  *
- * Intended adapter (recorded deviation): Draws keeps its own `DrawsStore` with a per-job revision, request
- * journal and history until the shared catalog lands. `DrawsStore.update` is the single write path and
- * maps one-to-one onto the shared `JobStore.apply(jobId, { opId, baseRevision, contentHash, meta }, change)`
- * when the Draws book moves into the job record; no operation needs to change for that move.
+ * Writes commit through `DrawsStore.create` and `DrawsStore.apply`, which take the same request (request
+ * ID, base revision, content hash, actor, operation, time) and answer the same way (accepted, conflict,
+ * rejected) as the shared `JobStore.apply`. The Draw book is kept per job beside the job store, as the
+ * Schedule store keeps its schedule, so Estimate snapshots and app sync never carry or overwrite it.
+ *
+ * The Draws rules live in one place: `drawsCommandChange` (parse the command, then `applyDrawCommand`
+ * in `src/draws/commands.ts`). Every catalog write runs it, and an app route runs the same catalog
+ * operation by name through `runDrawsOperation`, so the app and agents share one rule path.
  */
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -262,81 +266,60 @@ function drawsFailure(error: unknown): never {
   throw error;
 }
 
-type WriteStep = (current: DrawsRecord | null, input: Record<string, unknown>, context: DrawsOperationContext, requestId: string) => { book: DrawBook; data: unknown };
+/** The write request every Draws write sends to the store: its request ID, a hash of the request, and who sent it. */
+function writeRequest(context: DrawsOperationContext, name: string, input: Record<string, unknown>) {
+  return { requestId: input.requestId as string, contentHash: requestHash(name, input, context.actor), meta: { actor: context.actor, operation: name, at: context.now() } };
+}
 
-/** One revisioned (or create) write: replay, revision check, the change, journal and history, saved together. */
-function runWrite(context: DrawsOperationContext, name: string, input: Record<string, unknown>, revisioned: boolean, step: WriteStep) {
+/** Run a change, turning a Draws rule refusal into an operation refusal; the store then saves nothing. */
+function guarded(change: () => DrawsChange): DrawsChange {
+  try {
+    return change();
+  } catch (error) {
+    return drawsFailure(error);
+  }
+}
+
+/** The shared catalog's write answer, plus the book this write saved and any result data (such as an issued charge). */
+function writeAnswer(jobId: string, applied: DrawsApplyResult, input: Record<string, unknown>) {
+  if (applied.status === 'rejected') {
+    if (applied.reason === 'request_id_reused') throw new DrawsOperationFailure('request_id_reused', undefined, { requestId: input.requestId });
+    if (applied.reason === 'book_exists') throw new DrawsOperationFailure('book_exists');
+    throw new DrawsOperationFailure('unknown_job', undefined, { jobId });
+  }
+  if (applied.status === 'conflict') {
+    throw new DrawsOperationFailure(
+      'stale_base_revision',
+      `These Draws are at saved revision ${applied.serverRevision}, not ${String(input.baseRevision)}. Nothing was saved. Read the book and apply the change to the current revision.`,
+      { baseRevision: input.baseRevision, serverRevision: applied.serverRevision },
+    );
+  }
+  return {
+    status: 'accepted',
+    replayed: applied.replayed,
+    jobId,
+    requestId: applied.requestId,
+    baseRevision: applied.baseRevision,
+    revision: applied.revision,
+    latestRevision: applied.latestRevision,
+    history: historyView(applied.entry ?? undefined),
+    data: applied.data,
+    book: applied.book,
+    bookRevision: applied.bookRevision,
+  };
+}
+
+/** A revisioned write: the store checks replay and the base revision, then `change` runs against the saved book. */
+function revisionedWrite(context: DrawsOperationContext, name: string, input: Record<string, unknown>, change: (book: DrawBook) => DrawsChange) {
   const jobId = input.jobId as string;
-  const requestId = input.requestId as string;
-  const hash = requestHash(name, input, context.actor);
-  return context.store.update(jobId, (current) => {
-    const earlier = current ? ownValue(current.journal, requestId) : undefined;
-    if (current && earlier) {
-      if (earlier.payloadHash !== hash || earlier.operation !== name) {
-        throw new DrawsOperationFailure('request_id_reused', undefined, { requestId });
-      }
-      // The book saved by the original write, paired with its own revision. A record saved before
-      // per-revision books were kept falls back to the current book, labelled with the current revision.
-      const original = revisionBook(current, earlier.revision);
-      return {
-        record: null,
-        value: {
-          status: 'accepted',
-          replayed: true,
-          jobId,
-          requestId,
-          baseRevision: earlier.baseRevision ?? null,
-          revision: earlier.revision,
-          latestRevision: current.revision,
-          history: historyView(current.history.find((entry) => entry.requestId === requestId)),
-          data: earlier.data,
-          book: original ?? current.book,
-          bookRevision: original ? earlier.revision : current.revision,
-        },
-      };
-    }
-    if (revisioned) {
-      if (!current) throw new DrawsOperationFailure('unknown_job', undefined, { jobId });
-      if (input.baseRevision !== current.revision) {
-        throw new DrawsOperationFailure(
-          'stale_base_revision',
-          `These Draws are at saved revision ${current.revision}, not ${String(input.baseRevision)}. Nothing was saved. Read the book and apply the change to the current revision.`,
-          { baseRevision: input.baseRevision, serverRevision: current.revision },
-        );
-      }
-    }
-    let next: { book: DrawBook; data: unknown };
-    try {
-      next = step(current, input, context, requestId);
-    } catch (error) {
-      drawsFailure(error);
-    }
-    const at = context.now();
-    const revision = (current?.revision ?? 0) + 1;
-    const baseRevision = revisioned ? (input.baseRevision as number) : null;
-    const entry: HistoryEntry = { requestId, operation: name, revision, actor: context.actor, at };
-    const journal = ownTable(current?.journal);
-    journal[requestId] = { operation: name, payloadHash: hash, revision, baseRevision, data: next.data };
-    const snapshots = ownTable(current?.snapshots);
-    snapshots[String(revision)] = next.book;
-    const record: DrawsRecord = { revision, book: next.book, journal, history: [...(current?.history ?? []), entry], snapshots };
-    return {
-      record,
-      value: {
-        status: 'accepted',
-        replayed: false,
-        jobId,
-        requestId,
-        baseRevision,
-        revision,
-        latestRevision: revision,
-        history: historyView(entry),
-        data: next.data,
-        book: next.book,
-        bookRevision: revision,
-      },
-    };
-  });
+  const request = { ...writeRequest(context, name, input), baseRevision: input.baseRevision as number };
+  return writeAnswer(jobId, context.store.apply(jobId, request, (book) => guarded(() => change(book))), input);
+}
+
+/** The create: replay is checked first, then a second book for the job is refused with book_exists. */
+function createWrite(context: DrawsOperationContext, name: string, input: Record<string, unknown>, build: () => DrawsChange) {
+  const jobId = input.jobId as string;
+  return writeAnswer(jobId, context.store.create(jobId, writeRequest(context, name, input), () => guarded(build)), input);
 }
 
 function readRecord(store: DrawsStore, jobId: string): DrawsRecord {
@@ -522,7 +505,7 @@ const commandText: Record<DrawCommandType, { title: string; description: string;
   issue_draw: { title: 'Issue a Draw', description: 'Issue a draft: check limits, number it, and freeze its packet and single charge.', app: 'Draws: Issue Draw, then Confirm issue' },
 };
 
-function registerBillWithDocument(current: DrawsRecord, input: Record<string, unknown>, context: DrawsOperationContext, command: DrawCommand): DrawBook {
+function registerBillWithDocument(current: DrawBook, input: Record<string, unknown>, context: DrawsOperationContext, command: DrawCommand): DrawBook {
   if (command.type !== 'register_bill') throw new Error('unreachable');
   const encoded = input.documentBase64;
   const bill = command.bill as unknown as Record<string, unknown>;
@@ -531,7 +514,7 @@ function registerBillWithDocument(current: DrawsRecord, input: Record<string, un
     if ((bill.document !== undefined && bill.document !== null) || (bill.documentSha256 !== undefined && bill.documentSha256 !== null)) {
       throw new DrawsOperationFailure('document_invalid', 'A bill with a file fingerprint or file details needs its file bytes in documentBase64. Add the bill without them, then attach the file.');
     }
-    return applyDrawCommand(current.book, command, commandContext(context, ''));
+    return applyDrawCommand(current, command, commandContext(context, ''));
   }
   if (command.source !== 'manual_upload') invalid('documentBase64', 'is only accepted for manual_upload bills');
   const bytes = decodeBillDocument(encoded as string);
@@ -544,7 +527,7 @@ function registerBillWithDocument(current: DrawsRecord, input: Record<string, un
   const document = given ?? { fileName: `bill-${sha256.slice(0, 12)}`, mediaType: 'application/octet-stream', byteLength: bytes.byteLength, sha256 };
   // registerBill checks every document field; a partial or wrong record is refused there.
   const withDocument: DrawCommand = { ...command, bill: { ...command.bill, documentSha256: sha256, document: document as BillDocument } };
-  const book = applyDrawCommand(current.book, withDocument, commandContext(context, ''));
+  const book = applyDrawCommand(current, withDocument, commandContext(context, ''));
   // Keep the bytes only once the bill itself is accepted, and confirm the stored copy reads back.
   storeBillBytes(context, book.jobId, bytes);
   return book;
@@ -560,7 +543,7 @@ function storeBillBytes(context: DrawsOperationContext, jobId: string, bytes: Ui
 }
 
 /** Attach a file to an existing bill: the fingerprint and size always come from the bytes sent. */
-function attachDocumentWithBytes(current: DrawsRecord, values: Record<string, unknown>, context: DrawsOperationContext): DrawBook {
+function attachDocumentWithBytes(current: DrawBook, values: Record<string, unknown>, context: DrawsOperationContext): DrawBook {
   const bytes = decodeBillDocument(values.documentBase64 as string);
   const sha256 = sha256Bytes(bytes);
   const given = (values.document ?? {}) as Partial<BillDocument>;
@@ -575,13 +558,39 @@ function attachDocumentWithBytes(current: DrawsRecord, values: Record<string, un
     sha256,
   };
   const command: DrawCommand = { type: 'attach_bill_document', billId: values.billId as string, document };
-  const book = applyDrawCommand(current.book, command, commandContext(context, ''));
+  const book = applyDrawCommand(current, command, commandContext(context, ''));
   storeBillBytes(context, book.jobId, bytes);
   return book;
 }
 
 function commandContext(context: DrawsOperationContext, requestId: string, chargeId = '') {
   return { actor: context.actor, requestId, now: context.now(), chargeId, formatInvoiceNumber: context.formatInvoiceNumber };
+}
+
+/**
+ * The Draws rules for one write command, in one place: check the nested input, parse the command, then
+ * apply it to the saved book with `applyDrawCommand`. Uploaded bill files are stored only after the bill
+ * itself is accepted. Every catalog write runs this; an app route reaches it through `runDrawsOperation`.
+ * Throws `DrawsError` or `DrawsOperationFailure` to refuse; nothing is saved then.
+ */
+export function drawsCommandChange(type: DrawCommandType, book: DrawBook, values: Record<string, unknown>, context: DrawsOperationContext): DrawsChange {
+  checkNestedShape(type, values);
+  if (type === 'attach_bill_document') return { book: attachDocumentWithBytes(book, values, context), data: null };
+  const spec = commandInputs[type];
+  const fields: Record<string, unknown> = { type };
+  for (const key of Object.keys(spec.properties)) if (key !== 'documentBase64' && key in values) fields[key] = values[key];
+  const command = parseDrawCommand(fields);
+  if (command.type === 'register_bill') return { book: registerBillWithDocument(book, values, context, command), data: null };
+  const chargeId = command.type === 'issue_draw' ? chargeIdFor(book.jobId, command.drawId) : '';
+  const next = applyDrawCommand(book, command, commandContext(context, values.requestId as string, chargeId));
+  if (command.type === 'issue_draw') {
+    const issue = findDraw(next, command.drawId).issue;
+    return {
+      book: next,
+      data: { chargeId: issue?.chargeId, invoiceNumber: issue?.invoiceNumber, drawNumber: issue?.drawNumber, issuedAt: issue?.issuedAt, issueDate: issue?.snapshot.issueDate, snapshot: issue?.snapshot },
+    };
+  }
+  return { book: next, data: null };
 }
 
 const commandOperations: DrawsOperationDefinition[] = drawCommandTypes.map((type) => {
@@ -602,25 +611,7 @@ const commandOperations: DrawsOperationDefinition[] = drawCommandTypes.map((type
       required: ['jobId', 'baseRevision', 'requestId', ...(spec.required ?? Object.keys(spec.properties))],
     },
     run(context, input) {
-      return runWrite(context, name, input, true, (current, values, ctx, requestId) => {
-        if (!current) throw new DrawsOperationFailure('unknown_job');
-        checkNestedShape(type, values);
-        if (type === 'attach_bill_document') return { book: attachDocumentWithBytes(current, values, ctx), data: null };
-        const fields: Record<string, unknown> = { type };
-        for (const key of Object.keys(spec.properties)) if (key !== 'documentBase64' && key in values) fields[key] = values[key];
-        const command = parseDrawCommand(fields);
-        if (command.type === 'register_bill') return { book: registerBillWithDocument(current, values, ctx, command), data: null };
-        const chargeId = command.type === 'issue_draw' ? chargeIdFor(current.book.jobId, command.drawId) : '';
-        const book = applyDrawCommand(current.book, command, commandContext(ctx, requestId, chargeId));
-        if (command.type === 'issue_draw') {
-          const issue = findDraw(book, command.drawId).issue;
-          return {
-            book,
-            data: { chargeId: issue?.chargeId, invoiceNumber: issue?.invoiceNumber, drawNumber: issue?.drawNumber, issuedAt: issue?.issuedAt, issueDate: issue?.snapshot.issueDate, snapshot: issue?.snapshot },
-          };
-        }
-        return { book, data: null };
-      });
+      return revisionedWrite(context, name, input, (book) => drawsCommandChange(type, book, input, context));
     },
   };
 });
@@ -640,11 +631,10 @@ export const drawsOperations: readonly DrawsOperationDefinition[] = [
       required: ['jobId', 'requestId', 'book'],
     },
     run(context, input) {
-      return runWrite(context, 'draws.create_book', input, false, (current, values) => {
-        if (current) throw new DrawsError('book_exists');
-        checkNewBookShape(values.book);
-        const book = parseNewBook(values.book);
-        if (book.jobId !== values.jobId) throw new DrawsError('book_job_mismatch');
+      return createWrite(context, 'draws.create_book', input, () => {
+        checkNewBookShape(input.book);
+        const book = parseNewBook(input.book);
+        if (book.jobId !== input.jobId) throw new DrawsError('book_job_mismatch');
         return { book, data: null };
       });
     },

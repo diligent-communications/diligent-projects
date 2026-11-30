@@ -29,6 +29,7 @@ import type { Actor, DrawBook, DrawPacketSnapshot } from '../src/draws/model.ts'
 import { createDrawsStore, type DrawsStore } from './draws-store.ts';
 import {
   chargeIdFor,
+  drawsCommandChange,
   drawsCatalogView,
   drawsHttpStatus,
   drawsOperations,
@@ -607,4 +608,49 @@ test('issue takes the business issue date and freezes it in the packet; Continge
   assert.match(JSON.stringify(ok(call(store, 'draws.reprint_packet', { drawId: 'd1' }))), /"issueDate":"2026-11-29"/, 'the reprint shows the frozen date');
   const schema = drawsOperations.find((operation) => operation.name === 'draws.issue_draw')?.input;
   assert.deepEqual(schema?.required, ['jobId', 'baseRevision', 'requestId', 'drawId'], 'the issue date is optional');
+});
+
+test('the Draws store answers writes like the shared job store: accepted, conflict or rejected, saving nothing on a refusal', () => {
+  const store = freshStore();
+  const meta = { actor: agent, operation: 'synthetic.write', at: now() };
+  const book = syntheticDrawBook();
+  const created = store.create('job-synthetic-1', { requestId: 'c1', contentHash: 'h1', meta }, () => ({ book, data: null }));
+  assert.equal(created.status, 'accepted');
+  assert.deepEqual(store.create('job-synthetic-1', { requestId: 'c1', contentHash: 'h1', meta }, () => assert.fail('a replay runs no change')), { ...created, replayed: true });
+  assert.deepEqual(store.create('job-synthetic-1', { requestId: 'c2', contentHash: 'h2', meta }, () => assert.fail('no second book')), { status: 'rejected', reason: 'book_exists' });
+  assert.deepEqual(store.create('job-synthetic-1', { requestId: 'c1', contentHash: 'other', meta }, () => assert.fail('a reused request runs no change')), {
+    status: 'rejected',
+    reason: 'request_id_reused',
+  });
+  const renamed = { ...book, jobLabel: 'Synthetic renamed job' };
+  assert.deepEqual(store.apply('job-synthetic-1', { requestId: 'a1', contentHash: 'h3', meta, baseRevision: 0 }, () => assert.fail('stale writes run no change')), {
+    status: 'conflict',
+    serverRevision: 1,
+  });
+  assert.deepEqual(store.apply('job-synthetic-9', { requestId: 'a1', contentHash: 'h3', meta, baseRevision: 1 }, () => assert.fail('no book')), { status: 'rejected', reason: 'unknown_job' });
+  assert.throws(() => store.apply('job-synthetic-1', { requestId: 'a1', contentHash: 'h3', meta, baseRevision: 1 }, () => { throw new Error('refused by a rule'); }), /refused by a rule/);
+  assert.equal(store.read('job-synthetic-1')?.revision, 1, 'the refused change saved nothing');
+  const applied = store.apply('job-synthetic-1', { requestId: 'a1', contentHash: 'h3', meta, baseRevision: 1 }, (current) => ({ book: { ...current, jobLabel: renamed.jobLabel }, data: { note: 'kept for replay' } }));
+  assert.equal(applied.status === 'accepted' && applied.revision, 2);
+  assert.deepEqual(applied.status === 'accepted' && applied.entry, { requestId: 'a1', operation: 'synthetic.write', revision: 2, actor: agent, at: now() }, 'the writer is recorded');
+  assert.equal(store.readRevision('job-synthetic-1', 1)?.book.jobLabel, book.jobLabel, 'revision 1 keeps its book');
+  assert.equal(store.readRevision('job-synthetic-1', 2)?.book.jobLabel, renamed.jobLabel);
+  assert.equal(store.readRevision('job-synthetic-1', 3), null);
+});
+
+test('drawsCommandChange is the one Draws rule path: it refuses the same 1-cent breach a catalog write refuses', () => {
+  const store = seeded();
+  ok(write(store, 'draws.create_draft', { drawId: 'd1' }));
+  const saved = store.read('job-synthetic-1')?.book as DrawBook;
+  const line = saved.lines[0];
+  assert.ok(line);
+  const context = { store, actor: person, now };
+  const overLimit = { drawId: 'd1', lineId: line.lineId, currentCents: line.approvedCents + 1 };
+  assert.throws(() => drawsCommandChange('set_line_amount', saved, overLimit, context));
+  const refused = write(store, 'draws.set_line_amount', overLimit);
+  assert.equal(refused.ok, false, 'the catalog write refuses it too');
+  assert.equal(store.read('job-synthetic-1')?.revision, 2, 'and saves nothing');
+  const atLimit = drawsCommandChange('set_line_amount', saved, { ...overLimit, currentCents: line.approvedCents }, context);
+  assert.equal(atLimit.book.draws[0]?.entries.find((entry) => entry.lineId === line.lineId)?.currentCents, line.approvedCents, 'billing the full approved amount is allowed');
+  assert.equal(store.read('job-synthetic-1')?.revision, 2, 'the rule path alone saves nothing');
 });
