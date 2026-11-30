@@ -55,6 +55,11 @@ export type LocalSchedule = {
   /** True only while a retry is actually scheduled (for example, waiting for the browser's online event). */
   retryScheduled: boolean;
   refusal: { code: string; message: string } | null;
+  /**
+   * When this device's tab marked the save `sending` (milliseconds since the epoch). Another tab that sees a record
+   * stuck in `sending` past a lease treats the outcome as unknown, since the sending tab may have closed.
+   */
+  sendingAt?: number | null;
 };
 
 export type ServerSchedule = {
@@ -157,9 +162,45 @@ export function nextSave(record: LocalSchedule): { requestId: string; baseRevisi
   return { requestId: record.pending.requestId, baseRevision: record.pending.baseRevision, schedule: structuredClone(record.pending.document) };
 }
 
-export function markSending(record: LocalSchedule): LocalSchedule {
+export function markSending(record: LocalSchedule, now: number = Date.now()): LocalSchedule {
   if (!record.pending) return record;
-  return { ...record, pending: { ...record.pending, submitted: true, sentOnce: true }, saveState: 'sending', retryScheduled: false };
+  return { ...record, pending: { ...record.pending, submitted: true, sentOnce: true }, saveState: 'sending', retryScheduled: false, sendingAt: now };
+}
+
+/** How long another tab's `sending` is trusted before this tab treats its outcome as unknown. */
+export const sendingLeaseMs = 30_000;
+
+/**
+ * A record another tab left in `sending`. Once the lease has run out (or there is no time on it), the sending tab may
+ * have closed, so the outcome is unknown: it becomes `uncertain` and the server is read before anything is sent.
+ * Safe even if that tab is still alive: the check finds the save by its requestId, and a resend replays it.
+ */
+export function recoverStaleSending(record: LocalSchedule, now: number, leaseMs: number = sendingLeaseMs): LocalSchedule {
+  if (record.saveState !== 'sending') return record;
+  // A lease of 0 is the person choosing Check now: take over whatever the clock says.
+  if (leaseMs > 0 && typeof record.sendingAt === 'number' && now - record.sendingAt < leaseMs) return record;
+  return { ...record, saveState: 'uncertain', retryScheduled: false, sendingAt: null };
+}
+
+/**
+ * A newer saved revision (from the host, a reconnect read or another device or agent). A `synced` device copy has
+ * no unsent edits, so it takes the newer revision. Any other state keeps the device copy: its edits are never
+ * replaced, and a stale save is caught as a conflict when it is sent.
+ */
+export function adoptNewerServer(record: LocalSchedule | null, jobId: string, server: { revision: number; document: ScheduleDocument } | null): LocalSchedule | null {
+  if (!server) return record;
+  if (!record) return localFromServer(jobId, server);
+  if (record.saveState !== 'synced' || server.revision <= record.baseRevision) return record;
+  return localFromServer(jobId, server);
+}
+
+/**
+ * After a refusal the person may give up on the device copy and take what is saved: the server's current schedule,
+ * or none when the refused save was the one that would have created it. Only on the person's choice.
+ */
+export function useServerAfterRefusal(record: LocalSchedule, server: { revision: number; document: ScheduleDocument } | null): LocalSchedule | null {
+  if (record.saveState !== 'refused') return record;
+  return server ? localFromServer(record.jobId, server) : null;
 }
 
 export function applySaveAccepted(
@@ -262,6 +303,12 @@ export function useServerCopy(record: LocalSchedule): LocalSchedule {
   };
 }
 
+function followText(document: ScheduleDocument, task: ScheduleDocument['tasks'][number]): string {
+  const predecessor = task.predecessorId === null ? null : document.tasks.find((candidate) => candidate.taskId === task.predecessorId);
+  const name = task.predecessorId === null ? 'Job start' : `"${predecessor?.name ?? task.predecessorId}"`;
+  return `${name} ${task.lagDays >= 0 ? '+' : ''}${task.lagDays}d`;
+}
+
 /** Plain-language differences between the device copy and the server copy, one line per changed task. */
 export function scheduleDifferences(device: ScheduleDocument, server: ScheduleDocument): string[] {
   const lines: string[] = [];
@@ -281,7 +328,9 @@ export function scheduleDifferences(device: ScheduleDocument, server: ScheduleDo
     if (task.assignedContact !== other.assignedContact) parts.push(`contractor "${task.assignedContact || 'none'}" vs "${other.assignedContact || 'none'}"`);
     if (task.complete !== other.complete) parts.push(task.complete ? 'done here' : 'done in saved copy');
     if (task.name !== other.name) parts.push(`renamed "${other.name}"`);
-    if (task.predecessorId !== other.predecessorId || task.lagDays !== other.lagDays || task.scheduleMode !== other.scheduleMode) parts.push('dependency differs');
+    if (task.predecessorId !== other.predecessorId || task.lagDays !== other.lagDays) {
+      parts.push(`follows ${followText(device, task)} here, ${followText(server, other)} in saved copy`);
+    }
     if (parts.length) lines.push(`${task.name}: ${parts.join('; ')}`);
   }
   const deviceIds = new Set(device.tasks.map((task) => task.taskId));
@@ -299,7 +348,7 @@ export function scheduleSaveText(record: LocalSchedule): string {
       return 'Sending…';
     case 'uncertain':
       return record.retryScheduled
-        ? 'The last save was not confirmed. Your edits are on this device. It will check the server and retry when service returns.'
+        ? 'The last save was not confirmed. Your edits are on this device. It will check the server again shortly, or use Check now.'
         : 'The last save was not confirmed. Your edits are on this device. Reconnect to check whether it saved.';
     case 'conflict':
       return `Someone else saved revision ${record.conflict?.serverRevision ?? '?'}. Your edits are still on this device and were not sent. Choose which copy to keep.`;

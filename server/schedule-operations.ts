@@ -497,7 +497,7 @@ export const scheduleOperations: readonly ScheduleOperationDefinition[] = [
   taskWrite(
     'schedule.task.assign',
     'Assign a contractor',
-    'Set the contractor or trade for a task. An empty value clears it. Confirmation is unchanged.',
+    'Set the contractor or trade for a task. An empty value clears it. Confirmation belongs to the assigned contractor, so assigning a different contractor or clearing it makes a confirmed task tentative; setting the same contractor again changes nothing.',
     'Schedule sheet Contractor',
     { assignedContact: { type: 'string', maxLength: 120, description: 'Contractor or trade name, up to 120 characters.' } },
     ['assignedContact'],
@@ -567,7 +567,7 @@ export const scheduleOperations: readonly ScheduleOperationDefinition[] = [
     tool: 'schedule_save',
     title: 'Save a whole schedule',
     description:
-      'Save a whole schedule document, as the app does when it syncs device edits. The server checks every invariant (exact fields only, non-empty task names, no confirmed undated task), refuses loops, and recalculates dates. A task stays confirmed only when its recalculated start equals its confirmedForStart, the start the contractor confirmed; any other confirmed task becomes tentative, and moves[] reports it against the saved revision. baseRevision 0 creates the schedule from this document (refused with stale_base_revision when one already exists).',
+      'Save a whole schedule document, as the app does when it syncs device edits. The server checks every invariant (exact fields only, non-empty task names, no confirmed undated task), refuses loops, and recalculates dates. A task stays confirmed only when its recalculated start equals its confirmedForStart, the start the contractor confirmed; any other confirmed task becomes tentative. moves[] lists the tasks whose start or finish changed against the saved revision, with madeTentative when that move cost a confirmation; read the returned schedule for the final confirmation of each task. baseRevision 0 creates the schedule from this document (refused with stale_base_revision when one already exists).',
     access: 'write',
     revisioned: true,
     app: 'Schedule sync from this device',

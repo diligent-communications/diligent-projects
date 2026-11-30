@@ -59,9 +59,22 @@
 }
 .view-switch button[aria-pressed="true"] { background: var(--s-ink); color: #fff; font-weight: 600; }
 
-.schedule-save, .schedule-error { margin: 10px 0 0; font-size: 0.88rem; }
-.schedule-save { color: var(--s-muted); }
-.schedule-error { padding: 8px 10px; color: var(--s-error); background: var(--s-error-surface); border-left: 3px solid var(--s-error); }
+.schedule-save { margin: 10px 0 0; font-size: 0.88rem; color: var(--s-muted); }
+
+/* Needs confirmation: filters the sheet to tasks the contractor still has to confirm. */
+.filter-toggle {
+  min-height: 36px;
+  margin-right: auto;
+  padding: 0 14px;
+  border: 1px solid var(--s-tentative);
+  background: var(--s-tentative-surface);
+  color: var(--s-tentative);
+  font: inherit;
+  font-weight: 650;
+  cursor: pointer;
+}
+.filter-toggle[aria-pressed="true"] { border-color: var(--s-ink); background: var(--s-ink); color: #fff; }
+.sheet-note { padding: 12px; }
 
 /* ---- Sheet ---- */
 
@@ -78,14 +91,15 @@
 .schedule-table caption { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 
 /*
- * Fixed columns total 920px. The sheet layout is used only from 1280px wide, where the table is at least 1208px, so
+ * Fixed columns total 920px (Confirmation is 164px so the toggle, about 147px, fits inside its 152px content box). The sheet layout is used only from 1280px wide, where the table is at least 1208px, so
  * the Task column always keeps 288px or more. Narrower screens use the card layout below.
  */
-.schedule-table col.w-confirm { width: 150px; }
-.schedule-table col.w-contact { width: 150px; }
+.schedule-table col.w-confirm { width: 164px; }
+.schedule-table col.w-contact { width: 144px; }
 .schedule-table col.w-date { width: 140px; }
 .schedule-table col.w-days { width: 64px; }
-.schedule-table col.w-after { width: 220px; }
+.schedule-table col.w-after { width: 212px; }
+.schedule-table td.col-confirm { padding-left: 6px; padding-right: 6px; }
 .schedule-table col.w-done { width: 56px; }
 
 .schedule-table th, .schedule-table td {
@@ -151,6 +165,14 @@
 .field-error { display: block; margin: 3px 0 0; padding: 3px 6px; font-size: 0.78rem; font-weight: 400; color: var(--s-error); background: var(--s-error-surface); overflow-wrap: anywhere; }
 
 .anchor-row { display: flex; align-items: center; gap: 6px; }
+.anchor-field input {
+  min-height: 32px;
+  padding: 3px 6px;
+  border: 1px solid var(--s-line);
+  background: var(--s-surface);
+  color: var(--s-ink);
+  font: inherit;
+}
 .anchor-field .inline-confirm { max-width: 420px; }
 
 .sheet-footer { padding: 8px; border-top: 1px solid var(--s-line); }
@@ -204,6 +226,9 @@
 
 .days-input { text-align: right; }
 .after-fields { display: grid; grid-template-columns: minmax(0, 1fr) 72px; gap: 4px; }
+.after-fields > .link-pending, .after-fields > .inline-confirm, .after-fields > .field-error { grid-column: 1 / -1; }
+.link-pending { display: flex; flex-wrap: wrap; gap: 4px; }
+.row-error { margin-top: 4px; }
 /* On the wide sheet the predecessor gets the whole column and lag sits under it, so long names clip less. */
 @media (min-width: 1280px) {
   .after-fields { grid-template-columns: minmax(0, 1fr); }
@@ -217,9 +242,10 @@
 .confirm-toggle {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  max-width: 100%;
   min-height: 40px;
-  padding: 4px 8px 4px 4px;
+  padding: 4px 6px 4px 4px;
   border: 1px solid var(--s-tentative);
   background: var(--s-tentative-surface);
   color: var(--s-tentative);
@@ -342,7 +368,7 @@
 .cal-entry { display: flex; align-items: center; gap: 4px; min-width: 0; font-size: 0.74rem; }
 .cal-entry.is-complete .cal-entry-name { text-decoration: line-through; color: var(--s-muted); }
 .cal-entry-name { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.cal-more { font-size: 0.72rem; color: var(--s-muted); }
+.cal-more { font-size: 0.72rem; font-weight: 600; color: var(--s-muted); }
 
 .cal-details { margin-top: 12px; padding: 10px 12px; background: var(--s-surface); border: 1px solid var(--s-line); }
 .cal-details h3 { margin: 0 0 6px; font-size: 0.95rem; }
@@ -383,7 +409,8 @@
   .done-check { width: 28px !important; height: 28px; }
   .confirm-toggle { min-height: 48px; padding: 6px 10px 6px 6px; }
   .pin-button, .row-button, .text-button { min-height: 44px; min-width: 44px; }
-  .view-switch button { min-height: 44px; }
+  .view-switch button, .filter-toggle { min-height: 44px; }
+  .anchor-field input { min-height: 44px; }
   .add-task { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .add-task input, .add-task select, .start-schedule input, .start-schedule select { min-height: 44px; }
 }
@@ -393,6 +420,8 @@
   .pin-button, .row-button, .text-button, .view-switch button { min-height: 44px; min-width: 44px; }
   .done-target { min-width: 44px; min-height: 44px; }
   .schedule-table input, .schedule-table select { min-height: 44px; }
+  .confirm-toggle, .filter-toggle, .anchor-field input { min-height: 44px; }
+  .add-task input, .add-task select, .start-schedule input, .start-schedule select { min-height: 44px; }
 }
 
 @media (max-width: 700px) {
@@ -408,12 +437,14 @@
   .schedule-table tr.task-row > .col-after { grid-column: 1 / -1; }
   .schedule-header { align-items: stretch; }
   .anchor-field { width: 100%; }
-  .anchor-field input { min-height: 44px; }
   .anchor-row { flex-wrap: wrap; }
+  .filter-toggle { flex: 1 1 100%; }
   .add-task { grid-template-columns: minmax(0, 1fr); }
   .cal-day { min-height: 56px; padding: 3px; align-items: center; }
   .cal-entries { display: flex; flex-wrap: wrap; justify-content: center; gap: 2px; }
-  .cal-entry-name, .cal-more { display: none; }
+  /* Names give way to markers. A tentative "?" is always among them, and "+N" stays visible. */
+  .cal-entry-name, .cal-more-word { display: none; }
+  .cal-more { flex-basis: 100%; text-align: center; font-size: 0.68rem; }
   .cal-count { position: static; font-size: 0.68rem; }
   .cal-grid th { text-align: center; padding: 4px 0; font-size: 0.7rem; }
   .cal-legend { flex-wrap: wrap; }

@@ -74,6 +74,8 @@ export function parseStoredSchedule(jobId: string, value: unknown): LocalSchedul
   const refusal = record.refusal;
   if (refusal !== null && (!isRecord(refusal) || typeof refusal.code !== 'string' || typeof refusal.message !== 'string')) return null;
   if (record.saveState === 'conflict' && conflict === null) return null;
+  const sendingAt = record.sendingAt;
+  if (sendingAt !== undefined && sendingAt !== null && (typeof sendingAt !== 'number' || !Number.isFinite(sendingAt))) return null;
   if ((record.saveState === 'sending' || record.saveState === 'uncertain') && (pending === null || !(pending as { submitted: boolean }).submitted)) return null;
   return {
     jobId,
@@ -84,6 +86,7 @@ export function parseStoredSchedule(jobId: string, value: unknown): LocalSchedul
     saveState: record.saveState as ScheduleSaveState,
     retryScheduled: record.retryScheduled,
     refusal: refusal as LocalSchedule['refusal'],
+    ...(typeof sendingAt === 'number' ? { sendingAt } : {}),
   };
 }
 

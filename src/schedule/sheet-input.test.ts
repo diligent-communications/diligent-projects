@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { applyScheduleEdit } from './engine.ts';
-import { newTaskId, parseDateText, parseDuration, parseLag, parseTaskName, pickedDate, unpinEffect } from './sheet-input.ts';
+import { taskById } from './model.ts';
+import { clearAnchorEffect, linkEffect, newTaskId, parseDateText, parseDuration, parseLag, parseTaskName, pickedDate, unpinEffect } from './sheet-input.ts';
 import { defaultScheduleTemplateId, findScheduleTemplate, startFromTemplate } from './templates.ts';
 
 const fresh = () => startFromTemplate(findScheduleTemplate(defaultScheduleTemplateId)!, 'SYN-JOB-1', '2027-03-01');
@@ -52,4 +53,51 @@ test('new task IDs are valid, readable and unique', () => {
   assert.equal(newTaskId(schedule, 'Deck & stairs!'), 'deck-stairs');
   assert.equal(newTaskId(schedule, 'Excavation', () => 'ab12'), 'excavation-ab12');
   assert.equal(newTaskId(schedule, '!!!'), 'task');
+});
+
+test('regression: a sheet predecessor or lag change releases a pin and says first what moves and what turns tentative', () => {
+  let schedule = fresh();
+  // Footings is pinned two weeks late and confirmed there; foundation follows it and is confirmed too.
+  schedule = applyScheduleEdit(schedule, { kind: 'moveStart', taskId: 'footings', start: '2027-03-22' });
+  schedule = applyScheduleEdit(schedule, { kind: 'setConfirmed', taskId: 'footings', confirmed: true });
+  schedule = applyScheduleEdit(schedule, { kind: 'setConfirmed', taskId: 'foundation', confirmed: true });
+
+  const lag = linkEffect(schedule, 'footings', 'excavation', 1);
+  assert.deepEqual(lag.edit, { kind: 'link', taskId: 'footings', predecessorId: 'excavation', lagDays: 1, scheduleMode: 'dependency' });
+  assert.equal(
+    lag.prompt,
+    'Following Excavation +1d releases the pin on Mon Mar 22 and moves Footings and inspection from Mon Mar 22 to Fri Mar 5 and makes it tentative. This task follows it and turns tentative: Foundation walls.',
+  );
+  const applied = applyScheduleEdit(schedule, lag.edit);
+  const footings = taskById(applied, 'footings');
+  assert.deepEqual([footings.scheduleMode, footings.pinnedStart, footings.start, footings.confirmed], ['dependency', null, '2027-03-05', false]);
+  assert.equal(taskById(applied, 'foundation').confirmed, false);
+
+  // A dependency task whose change costs no confirmation applies at once.
+  const plain = linkEffect(fresh(), 'slab', 'foundation', 0);
+  assert.equal(plain.prompt, null);
+  assert.equal(plain.edit.kind === 'link' && plain.edit.scheduleMode, 'dependency');
+  // A loop is refused before anything is asked.
+  assert.throws(() => linkEffect(fresh(), 'site-layout', 'slab', 0), /loop/);
+});
+
+test('Unpin names downstream tasks that will turn tentative', () => {
+  let schedule = fresh();
+  schedule = applyScheduleEdit(schedule, { kind: 'moveStart', taskId: 'footings', start: '2027-03-22' });
+  schedule = applyScheduleEdit(schedule, { kind: 'setConfirmed', taskId: 'foundation', confirmed: true });
+  schedule = applyScheduleEdit(schedule, { kind: 'setConfirmed', taskId: 'slab', confirmed: true });
+  const effect = unpinEffect(schedule, 'footings')!;
+  assert.deepEqual(effect.othersTentative, ['Foundation walls', 'Slab pour']);
+  assert.equal(effect.text, 'Unpinning moves Footings and inspection from Mon Mar 22 to Thu Mar 4. These tasks follow it and turn tentative: Foundation walls, Slab pour.');
+});
+
+test('clearing the job start counts only tasks that lose their date', () => {
+  let schedule = fresh();
+  assert.equal(clearAnchorEffect(schedule).undated, schedule.tasks.length);
+  // Pin footings: it and every task behind it keep their dates.
+  schedule = applyScheduleEdit(schedule, { kind: 'moveStart', taskId: 'footings', start: '2027-03-22' });
+  schedule = applyScheduleEdit(schedule, { kind: 'setConfirmed', taskId: 'excavation', confirmed: true });
+  const effect = clearAnchorEffect(schedule);
+  assert.equal(effect.undated, 2, 'site layout and excavation only');
+  assert.deepEqual(effect.othersTentative, ['Excavation']);
 });

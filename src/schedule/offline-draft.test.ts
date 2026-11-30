@@ -16,6 +16,7 @@ import {
   reconcileAfterUnknown,
   recoverAfterReload,
   retryAfterRefusal,
+  recoverStaleSending,
   scheduleDifferences,
   scheduleSaveText,
   useServerCopy,
@@ -100,7 +101,7 @@ test('unknown save outcome: read first, converge when it landed, never resend bl
   record = applySaveUnknown(record, { retryScheduled: false });
   assert.equal(nextSave(record), null, 'no resend before the server is read');
   assert.equal(scheduleSaveText(record), 'The last save was not confirmed. Your edits are on this device. Reconnect to check whether it saved.');
-  assert.match(scheduleSaveText(applySaveUnknown(record, { retryScheduled: true })), /will check the server and retry when service returns/);
+  assert.match(scheduleSaveText(applySaveUnknown(record, { retryScheduled: true })), /will check the server again shortly/);
   // Coalesce edits while held.
   record = editLocal(record, { kind: 'setDuration', taskId: 'roofing', durationDays: 5 }, newId);
   assert.equal(record.pending!.document, sent);
@@ -222,4 +223,24 @@ test('a schedule started on the device is created by its first save (baseRevisio
   const record = localFromNewSchedule('SYN-JOB-1', base, ids());
   assert.equal(record.saveState, 'local');
   assert.deepEqual([nextSave(record)!.requestId, nextSave(record)!.baseRevision], ['req-1', 0]);
+});
+
+test('regression: conflict differences show the exact predecessor and lag on each side', () => {
+  const device = applyScheduleEdit(base, { kind: 'link', taskId: 'slab', predecessorId: 'footings', lagDays: 1, scheduleMode: 'dependency' });
+  const slab = scheduleDifferences(device, base).find((line) => line.startsWith('Slab pour:'))!;
+  assert.match(slab, /follows "Footings and inspection" \+1d here, "Foundation walls" \+2d in saved copy/);
+  const anchored = applyScheduleEdit(base, { kind: 'link', taskId: 'slab', predecessorId: null, lagDays: -1, scheduleMode: 'dependency' });
+  assert.match(scheduleDifferences(anchored, base).join('\n'), /follows Job start -1d here/);
+});
+
+test('regression: a stale sending record from a closed tab becomes uncertain only after its lease', () => {
+  const sending = markSending(editLocal(localFromServer('SYN-JOB-1', { revision: 1, document: base }), { kind: 'setDuration', taskId: 'slab', durationDays: 2 }, ids()), 1_000);
+  assert.equal(sending.sendingAt, 1_000);
+  assert.equal(recoverStaleSending(sending, 20_000, 30_000), sending, 'still within the lease');
+  const recovered = recoverStaleSending(sending, 31_000, 30_000);
+  assert.deepEqual([recovered.saveState, recovered.retryScheduled, recovered.pending!.requestId], ['uncertain', false, 'req-1']);
+  assert.equal(nextSave(recovered), null, 'the server is read before anything is sent');
+  // No time on it (an older stored record) or Check now (lease 0): recovered at once.
+  assert.equal(recoverStaleSending({ ...sending, sendingAt: undefined }, 1_001, 30_000).saveState, 'uncertain');
+  assert.equal(recoverStaleSending(sending, 0, 0).saveState, 'uncertain');
 });

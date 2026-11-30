@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { calendarMonth, entriesOn, initialCalendarMonth, monthOf, sameDayInMonth, type CalendarEntry } from './calendar';
+import { calendarMonth, dayPreview, entriesOn, initialCalendarMonth, monthOf, sameDayInMonth, type CalendarEntry } from './calendar';
 import { addDays, shortDateLabel, type IsoDate, type ScheduleDocument } from './model';
 
 const weekdayHeads = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
@@ -67,8 +67,9 @@ export function ScheduleCalendar({ schedule, today }: { schedule: ScheduleDocume
             <tr key={week[0]!.date}>
               {week.map((day) => {
                 const isSelected = day.date === selected;
-                const shown = day.entries.slice(0, 3);
-                const label = `${shortDateLabel(day.date)}${day.isToday ? ', today' : ''}: ${day.entries.length === 0 ? 'no work' : `${day.entries.length} task${day.entries.length === 1 ? '' : 's'}`}`;
+                const { shown, hidden, tentative } = dayPreview(day.entries);
+                const count = day.entries.length === 0 ? 'no work' : `${day.entries.length} task${day.entries.length === 1 ? '' : 's'}${tentative > 0 ? `, ${tentative} tentative` : ''}`;
+                const label = `${shortDateLabel(day.date)}${day.isToday ? ', today' : ''}: ${count}`;
                 return (
                   <td key={day.date} className={`${day.inMonth ? '' : 'is-outside'}${day.isWeekend ? ' is-weekend' : ''}`}>
                     <button
@@ -90,7 +91,7 @@ export function ScheduleCalendar({ schedule, today }: { schedule: ScheduleDocume
                             <span className="cal-entry-name">{entry.name}</span>
                           </span>
                         ))}
-                        {day.entries.length > shown.length && <span className="cal-more">+{day.entries.length - shown.length} more</span>}
+                        {hidden > 0 && <span className="cal-more">+{hidden}<span className="cal-more-word"> more</span></span>}
                       </span>
                     </button>
                   </td>

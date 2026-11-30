@@ -1,38 +1,44 @@
 /**
  * The Schedule screen with its offline draft: device storage across reloads, sync through a host transport, and
  * conflict recovery that shows what differs and lets the person choose which copy to keep.
+ *
+ * - A device copy with no unsent edits (`synced`) takes any newer saved revision: on load, when the host passes a
+ *   newer `server`, and on reconnect, focus or Check now. Unsent edits are never replaced.
+ * - Sync runs through `createScheduleSyncController`: real backoff timers after a failure, never a tight loop.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ScheduleEdit } from './engine';
 import type { IsoDate, ScheduleDocument } from './model';
 import {
+  adoptNewerServer,
   editLocal,
   keepDeviceCopy,
   localFromNewSchedule,
-  localFromServer,
   retryAfterRefusal,
   scheduleDifferences,
   scheduleSaveText,
+  useServerAfterRefusal,
   useServerCopy,
   type LocalSchedule,
 } from './offline-draft';
 import { ScheduleScreen } from './ScheduleScreen';
 import { browserScheduleDraftStorage, type ScheduleDraftStorage } from './storage';
-import { syncScheduleOnce, type ScheduleTransport } from './sync';
+import { createScheduleSyncController, type ScheduleSyncController, type ScheduleTransport } from './sync';
 import { findScheduleTemplate, startFromTemplate } from './templates';
 
 type Notice = { tone: 'info' | 'warning'; text: string } | null;
 
 function ConflictPanel({ record, onKeep, onUseServer }: { record: LocalSchedule; onKeep: () => void; onUseServer: () => void }) {
-  const [confirmDrop, setConfirmDrop] = useState(false);
+  const [confirm, setConfirm] = useState<'keep' | 'drop' | null>(null);
   if (!record.conflict) return null;
   const lines = scheduleDifferences(record.document, record.conflict.serverDocument);
+  const revision = record.conflict.serverRevision;
   return (
     <section className="sync-panel is-conflict" aria-label="Choose which schedule to keep">
       <h2>Two versions of this schedule</h2>
       <p>
-        Someone else saved revision {record.conflict.serverRevision} while this device had unsent edits. Nothing has been overwritten.
-        {lines.length === 0 ? ' The two copies have the same tasks and dates.' : ' What differs:'}
+        Someone else saved revision {revision} while this device had unsent edits. Nothing has been overwritten.
+        {lines.length === 0 ? ' The two copies have the same tasks and dates.' : ' What differs (this device first, then the saved copy):'}
       </p>
       {lines.length > 0 && (
         <ul className="sync-differences">
@@ -40,18 +46,51 @@ function ConflictPanel({ record, onKeep, onUseServer }: { record: LocalSchedule;
         </ul>
       )}
       <div className="sync-actions">
-        <button type="button" className="row-button is-primary" onClick={onKeep}>Keep my copy</button>
-        {confirmDrop ? (
+        {confirm === 'keep' ? (
+          <span className="inline-confirm" role="group" aria-label="Keep this device's copy?">
+            <span>This replaces revision {revision} with this device&apos;s copy, including every value listed above.</span>
+            <button type="button" className="row-button is-primary" onClick={() => { setConfirm(null); onKeep(); }}>Keep my copy</button>
+            <button type="button" className="row-button" onClick={() => setConfirm(null)}>Cancel</button>
+          </span>
+        ) : confirm === 'drop' ? (
           <span className="inline-confirm" role="group" aria-label="Use the saved copy?">
             <span>This drops the edits on this device.</span>
-            <button type="button" className="row-button is-danger" onClick={() => { setConfirmDrop(false); onUseServer(); }}>Use saved copy</button>
-            <button type="button" className="row-button" onClick={() => setConfirmDrop(false)}>Cancel</button>
+            <button type="button" className="row-button is-danger" onClick={() => { setConfirm(null); onUseServer(); }}>Use saved copy</button>
+            <button type="button" className="row-button" onClick={() => setConfirm(null)}>Cancel</button>
           </span>
         ) : (
-          <button type="button" className="row-button" onClick={() => setConfirmDrop(true)}>Use saved copy</button>
+          <>
+            <button type="button" className="row-button is-primary" onClick={() => setConfirm('keep')}>Keep my copy</button>
+            <button type="button" className="row-button" onClick={() => setConfirm('drop')}>Use saved copy</button>
+          </>
         )}
       </div>
-      <p className="sync-help">Keep my copy sends this device&apos;s schedule as the next revision. Use saved copy replaces this device&apos;s schedule with revision {record.conflict.serverRevision}.</p>
+      <p className="sync-help">
+        Keep my copy sends this device&apos;s schedule as the next revision. It replaces the saved copy whole, so any change
+        made only in revision {revision} (such as a task someone else marked tentative or confirmed) is undone. Use saved copy
+        replaces this device&apos;s schedule with revision {revision} and drops the edits made here.
+      </p>
+    </section>
+  );
+}
+
+function RefusedPanel({ onSendAgain, onUseSaved }: { onSendAgain: () => void; onUseSaved?: () => void }) {
+  const [asking, setAsking] = useState(false);
+  return (
+    <section className="sync-panel" aria-label="Save refused">
+      <div className="sync-actions">
+        <button type="button" className="row-button is-primary" onClick={onSendAgain}>Send again</button>
+        {onUseSaved && (asking ? (
+          <span className="inline-confirm" role="group" aria-label="Use the saved copy?">
+            <span>This drops the edits on this device and shows what is saved.</span>
+            <button type="button" className="row-button is-danger" onClick={() => { setAsking(false); onUseSaved(); }}>Use saved copy</button>
+            <button type="button" className="row-button" onClick={() => setAsking(false)}>Cancel</button>
+          </span>
+        ) : (
+          <button type="button" className="row-button" onClick={() => setAsking(true)}>Use saved copy</button>
+        ))}
+      </div>
+      <p className="sync-help">Send again tries this device&apos;s copy once more. If the server keeps refusing it, Use saved copy takes the saved schedule instead.</p>
     </section>
   );
 }
@@ -65,7 +104,7 @@ export function ScheduleWorkspace({
 }: {
   jobId: string;
   today: IsoDate;
-  /** The saved schedule when the host already read it, or null when the job has none. */
+  /** The saved schedule when the host read it, or null when the job has none. A newer one replaces a synced copy. */
   server: { revision: number; document: ScheduleDocument } | null;
   /** How to reach `schedule.save` and `schedule.read`. Without it, edits stay on this device. */
   transport?: ScheduleTransport;
@@ -75,9 +114,12 @@ export function ScheduleWorkspace({
   // Read the device copy once. Loading can move an unreadable entry aside, so it must not run twice.
   const [initial] = useState(() => {
     const loaded = storage.load(jobId);
-    const record = loaded.status === 'loaded' ? loaded.record : server ? localFromServer(jobId, server) : null;
+    const stored = loaded.status === 'loaded' ? loaded.record : null;
+    const record = adoptNewerServer(stored, jobId, server);
     let notice: Notice = null;
-    if (loaded.status === 'loaded' && loaded.recoveredFromSending) {
+    if (stored && record !== stored) {
+      notice = { tone: 'info', text: `A newer saved revision (${record!.baseRevision}) was loaded. This device had no unsent edits.` };
+    } else if (loaded.status === 'loaded' && loaded.recoveredFromSending) {
       notice = { tone: 'info', text: 'The page closed while a save was being sent. The server will be checked before anything is sent again.' };
     } else if (loaded.status === 'damaged') {
       notice = { tone: 'warning', text: 'The copy kept on this device could not be read. It was set aside, not deleted, and the saved schedule is shown.' };
@@ -100,6 +142,16 @@ export function ScheduleWorkspace({
     [storage],
   );
 
+  // The host passed a newer saved revision (an agent or another device saved). Unsent edits are kept.
+  useEffect(() => {
+    const current = recordRef.current;
+    const next = adoptNewerServer(current, jobId, server);
+    if (next && next !== current) {
+      setRecord(next);
+      if (current) setNotice({ tone: 'info', text: `Updated to saved revision ${next.baseRevision}.` });
+    }
+  }, [server, jobId, setRecord]);
+
   // Another tab of this app changed the same job's draft.
   useEffect(
     () =>
@@ -112,36 +164,32 @@ export function ScheduleWorkspace({
     [storage, jobId],
   );
 
-  const syncing = useRef(false);
-  const sync = useCallback(async () => {
-    if (!transport || syncing.current || !recordRef.current) return;
-    syncing.current = true;
-    try {
-      // Keep going while there is something to send or check, one step at a time.
-      for (let step = 0; step < 4; step += 1) {
-        const outcome = await syncScheduleOnce(
-          { get: () => recordRef.current!, set: setRecord },
-          transport,
-          { retryScheduled: true },
-        );
-        if (outcome === 'idle' || outcome === 'unknown') break;
-        if (outcome === 'checked' && recordRef.current?.saveState === 'uncertain') break;
-      }
-    } finally {
-      syncing.current = false;
-    }
+  const controller = useRef<ScheduleSyncController | null>(null);
+  useEffect(() => {
+    if (!transport) return;
+    const sync = createScheduleSyncController({ get: () => recordRef.current, set: setRecord }, transport);
+    controller.current = sync;
+    sync.kick();
+    const check = () => void sync.checkNow();
+    const visible = () => {
+      if (document.visibilityState === 'visible') check();
+    };
+    window.addEventListener('online', check);
+    window.addEventListener('focus', check);
+    document.addEventListener('visibilitychange', visible);
+    return () => {
+      sync.dispose();
+      if (controller.current === sync) controller.current = null;
+      window.removeEventListener('online', check);
+      window.removeEventListener('focus', check);
+      document.removeEventListener('visibilitychange', visible);
+    };
   }, [transport, setRecord]);
 
-  // Send whenever there is a queued save, and check again when the browser comes back online.
+  // A new record may have something to send. The controller ignores this while it is running or waiting to retry.
   useEffect(() => {
-    if (record && (record.saveState === 'local' || record.saveState === 'uncertain')) void sync();
-  }, [record, sync]);
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const online = () => void sync();
-    window.addEventListener('online', online);
-    return () => window.removeEventListener('online', online);
-  }, [sync]);
+    controller.current?.kick();
+  }, [record]);
 
   const onEdit = (edit: ScheduleEdit) => {
     if (!recordRef.current) return;
@@ -153,6 +201,29 @@ export function ScheduleWorkspace({
     const template = findScheduleTemplate(templateId);
     if (!template) return;
     setRecord(localFromNewSchedule(jobId, startFromTemplate(template, jobId, anchorDate)));
+  };
+
+  const useSavedAfterRefusal = async () => {
+    if (!transport || !recordRef.current) return;
+    let saved;
+    try {
+      saved = await transport.read(jobId);
+    } catch {
+      setNotice({ tone: 'warning', text: 'The saved copy could not be read. Nothing was changed. Try again when connected.' });
+      return;
+    }
+    const current = recordRef.current;
+    if (!current) return;
+    const next = useServerAfterRefusal(current, saved);
+    if (next === current) return;
+    if (next) setRecord(next);
+    else {
+      // The refused save would have created the schedule: there is nothing saved, so the job has no schedule.
+      storage.remove(jobId);
+      recordRef.current = null;
+      setRecordState(null);
+    }
+    setNotice({ tone: 'info', text: next ? `Showing saved revision ${next.baseRevision}. This device's edits were dropped.` : 'Nothing is saved for this job yet. This device\'s schedule was dropped.' });
   };
 
   const saveText = record
@@ -171,15 +242,11 @@ export function ScheduleWorkspace({
         <ConflictPanel record={record} onKeep={() => setRecord(keepDeviceCopy(recordRef.current!))} onUseServer={() => setRecord(useServerCopy(recordRef.current!))} />
       )}
       {record?.saveState === 'refused' && (
-        <section className="sync-panel" aria-label="Save refused">
-          <div className="sync-actions">
-            <button type="button" className="row-button is-primary" onClick={() => setRecord(retryAfterRefusal(recordRef.current!))}>Send again</button>
-          </div>
-        </section>
+        <RefusedPanel onSendAgain={() => setRecord(retryAfterRefusal(recordRef.current!))} onUseSaved={transport ? () => void useSavedAfterRefusal() : undefined} />
       )}
-      {record?.saveState === 'uncertain' && transport && (
+      {(record?.saveState === 'uncertain' || record?.saveState === 'sending') && transport && (
         <div className="sync-actions">
-          <button type="button" className="row-button" onClick={() => void sync()}>Check now</button>
+          <button type="button" className="row-button" onClick={() => void controller.current?.checkNow({ takeOverSending: true })}>Check now</button>
         </div>
       )}
     </>

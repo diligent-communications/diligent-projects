@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { calendarMonth, entriesOn, initialCalendarMonth, sameDayInMonth, shiftMonth } from './calendar.ts';
+import { calendarMonth, dayPreview, entriesOn, initialCalendarMonth, sameDayInMonth, shiftMonth, type CalendarEntry } from './calendar.ts';
 import {
   applyScheduleEdit,
   dependencyText,
@@ -229,8 +229,10 @@ test('confirmation, contractor and completion are independent', () => {
   let schedule = fresh();
   schedule = applyScheduleEdit(schedule, { kind: 'setComplete', taskId: 'site-layout', complete: true });
   assert.equal(taskById(schedule, 'site-layout').confirmed, false);
-  schedule = applyScheduleEdit(schedule, { kind: 'setConfirmed', taskId: 'site-layout', confirmed: true });
   schedule = applyScheduleEdit(schedule, { kind: 'assign', taskId: 'site-layout', assignedContact: '  Sample Survey  ' });
+  schedule = applyScheduleEdit(schedule, { kind: 'setConfirmed', taskId: 'site-layout', confirmed: true });
+  // Assigning the same contractor again keeps the confirmation.
+  schedule = applyScheduleEdit(schedule, { kind: 'assign', taskId: 'site-layout', assignedContact: 'Sample Survey ' });
   const task = taskById(schedule, 'site-layout');
   assert.deepEqual([task.complete, task.confirmed, task.assignedContact], [true, true, 'Sample Survey']);
   assert.equal(refusal(() => applyScheduleEdit(fresh(null), { kind: 'setConfirmed', taskId: 'site-layout', confirmed: true })), 'task_undated');
@@ -388,4 +390,35 @@ test('regression: a link edit without predecessorId keeps the predecessor; null 
   assert.deepEqual([taskById(lagOnly, 'footings').predecessorId, taskById(lagOnly, 'footings').lagDays], ['excavation', 2]);
   const unlinked = applyScheduleEdit(schedule, { kind: 'link', taskId: 'footings', predecessorId: null, lagDays: 0, scheduleMode: 'dependency' });
   assert.equal(taskById(unlinked, 'footings').predecessorId, null);
+});
+
+test('reassigning or clearing the contractor makes a confirmed task tentative', () => {
+  let schedule = fresh();
+  schedule = applyScheduleEdit(schedule, { kind: 'assign', taskId: 'excavation', assignedContact: 'Sample Crew A' });
+  schedule = applyScheduleEdit(schedule, { kind: 'setConfirmed', taskId: 'excavation', confirmed: true });
+  assert.equal(needsConfirmation(schedule).some((task) => task.taskId === 'excavation'), false);
+
+  const reassigned = applyScheduleEdit(schedule, { kind: 'assign', taskId: 'excavation', assignedContact: 'Sample Crew B' });
+  const b = taskById(reassigned, 'excavation');
+  assert.deepEqual([b.assignedContact, b.confirmed, b.confirmedForStart], ['Sample Crew B', false, null]);
+  assert.equal(needsConfirmation(reassigned).some((task) => task.taskId === 'excavation'), true);
+
+  const cleared = applyScheduleEdit(schedule, { kind: 'assign', taskId: 'excavation', assignedContact: '   ' });
+  const none = taskById(cleared, 'excavation');
+  assert.deepEqual([none.assignedContact, none.confirmed, none.confirmedForStart], ['', false, null]);
+  assert.equal(needsConfirmation(cleared).some((task) => task.taskId === 'excavation'), true);
+  // Dates do not move.
+  assert.equal(none.start, taskById(schedule, 'excavation').start);
+});
+
+test('regression: a calendar day never hides its tentative work behind three confirmed tasks', () => {
+  const entry = (taskId: string, marker: 'confirmed' | 'tentative'): CalendarEntry => ({ taskId, name: taskId, phaseName: '', assignedContact: '', marker, complete: false, starts: false });
+  const day = [entry('a', 'confirmed'), entry('b', 'confirmed'), entry('c', 'confirmed'), entry('d', 'tentative'), entry('e', 'confirmed')];
+  const preview = dayPreview(day);
+  assert.deepEqual(preview.shown.map((shown) => shown.taskId), ['a', 'b', 'd']);
+  assert.deepEqual([preview.hidden, preview.tentative], [2, 1]);
+  // Tentative already in view, or none at all: the first three as they are.
+  assert.deepEqual(dayPreview([entry('t', 'tentative'), ...day]).shown.map((shown) => shown.taskId), ['t', 'a', 'b']);
+  assert.deepEqual(dayPreview(day.filter((one) => one.marker === 'confirmed')).shown.map((shown) => shown.taskId), ['a', 'b', 'c']);
+  assert.deepEqual(dayPreview([entry('x', 'tentative')]), { shown: [entry('x', 'tentative')], hidden: 0, tentative: 1 });
 });

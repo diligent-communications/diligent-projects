@@ -128,6 +128,21 @@ export function calendarMonth(document: ScheduleDocument, month: string, today: 
   };
 }
 
+/**
+ * The markers a calendar day cell has room for. Tentative work is never hidden: when the first `limit` entries are
+ * all confirmed and the day has tentative work, the last slot shows the first tentative entry instead. `hidden` is
+ * the count behind "+N", and `tentative` the day's tentative count, for the cell's label.
+ */
+export function dayPreview(entries: readonly CalendarEntry[], limit = 3): { shown: CalendarEntry[]; hidden: number; tentative: number } {
+  const tentative = entries.filter((entry) => entry.marker === 'tentative').length;
+  let shown = entries.slice(0, Math.max(0, limit));
+  if (tentative > 0 && shown.length > 0 && !shown.some((entry) => entry.marker === 'tentative')) {
+    const firstTentative = entries.find((entry) => entry.marker === 'tentative')!;
+    shown = [...shown.slice(0, -1), firstTentative];
+  }
+  return { shown, hidden: entries.length - shown.length, tentative };
+}
+
 /** Month to open the calendar on: the month of today when the schedule has work then, else the first scheduled month. */
 export function initialCalendarMonth(document: ScheduleDocument, today: IsoDate): string {
   const starts = document.tasks.map((task) => task.start).filter((start): start is IsoDate => start !== null).sort();

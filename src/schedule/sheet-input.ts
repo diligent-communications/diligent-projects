@@ -7,8 +7,8 @@
  * - Text that is blank, partial or not a number is refused with a message on that field. It never becomes 0, null
  *   or a cleared date, and the saved value is not touched.
  */
-import { applyScheduleEdit } from './engine.ts';
-import { isIsoDate, maxNameLength, ScheduleError, shortDateLabel, type IsoDate, type ScheduleDocument } from './model.ts';
+import { applyScheduleEdit, predecessorOptionLabel, taskMoves, type ScheduleEdit } from './engine.ts';
+import { isIsoDate, maxNameLength, ScheduleError, shortDateLabel, type IsoDate, type ScheduleDocument, type ScheduleTask } from './model.ts';
 
 export type Parsed<T> = { ok: true; value: T } | { ok: false; message: string };
 
@@ -60,20 +60,79 @@ export function newTaskId(document: ScheduleDocument, name: string, random: () =
   }
 }
 
-/** What releasing a pin would do, so the sheet can say it before the person agrees. Null when nothing moves. */
-export function unpinEffect(document: ScheduleDocument, taskId: string): { toStart: IsoDate | null; losesConfirmation: boolean; text: string } | null {
-  const before = document.tasks.find((task) => task.taskId === taskId);
-  if (!before) return null;
-  let after: ScheduleDocument;
+type Effect = { toStart: IsoDate | null; losesConfirmation: boolean; othersTentative: string[]; text: string };
+
+/** The edit applied to a copy, or null when the engine refuses it. Only `ScheduleError` counts as a refusal. */
+function trial(document: ScheduleDocument, edit: ScheduleEdit): ScheduleDocument | null {
   try {
-    after = applyScheduleEdit(document, { kind: 'setScheduleMode', taskId, scheduleMode: 'dependency' });
+    return applyScheduleEdit(document, edit);
   } catch (error) {
     if (error instanceof ScheduleError) return null;
     throw error;
   }
+}
+
+/** Names of tasks other than `taskId` that were confirmed before and are tentative after. */
+function othersMadeTentative(before: ScheduleDocument, after: ScheduleDocument, taskId: string): string[] {
+  return taskMoves(before, after).filter((move) => move.madeTentative && move.taskId !== taskId).map((move) => after.tasks.find((task) => task.taskId === move.taskId)!.name);
+}
+
+function listText(names: string[]): string {
+  if (names.length <= 4) return names.join(', ');
+  return `${names.slice(0, 4).join(', ')} and ${names.length - 4} more`;
+}
+
+function describe(lead: string, before: ScheduleTask, moved: ScheduleTask, others: string[]): string {
+  const losesConfirmation = before.confirmed && !moved.confirmed;
+  let text = lead;
+  if (moved.start !== before.start) text += ` moves ${before.name} from ${shortDateLabel(before.start)} to ${shortDateLabel(moved.start)}${losesConfirmation ? ' and makes it tentative' : ''}.`;
+  else text += ` keeps ${before.name} on ${shortDateLabel(before.start)}.`;
+  if (others.length > 0) text += ` ${others.length === 1 ? 'This task follows it and turns' : 'These tasks follow it and turn'} tentative: ${listText(others)}.`;
+  return text;
+}
+
+/**
+ * What releasing a pin would do, so the sheet can say it before the person agrees: the task's own move and every
+ * downstream task that loses its confirmation. Null when nothing moves.
+ */
+export function unpinEffect(document: ScheduleDocument, taskId: string): Effect | null {
+  const before = document.tasks.find((task) => task.taskId === taskId);
+  if (!before) return null;
+  const after = trial(document, { kind: 'setScheduleMode', taskId, scheduleMode: 'dependency' });
+  if (!after) return null;
   const moved = after.tasks.find((task) => task.taskId === taskId)!;
   if (moved.start === before.start) return null;
-  const losesConfirmation = before.confirmed;
-  const text = `Unpinning moves ${before.name} from ${shortDateLabel(before.start)} to ${shortDateLabel(moved.start)}${losesConfirmation ? ' and makes it tentative' : ''}.`;
-  return { toStart: moved.start, losesConfirmation, text };
+  const others = othersMadeTentative(document, after, taskId);
+  return { toStart: moved.start, losesConfirmation: before.confirmed, othersTentative: others, text: describe('Unpinning', before, moved, others) };
+}
+
+/**
+ * A predecessor or lag change from the sheet. A person changing what a task follows wants it to follow that, so the
+ * edit always returns the task to dependency-driven scheduling (a pin is released). `prompt` says what will happen
+ * first when the change releases a pin that moves the task, or turns any confirmed task tentative; otherwise it is
+ * null and the edit can be applied at once. Throws `ScheduleError` when the engine refuses the change (a loop).
+ */
+export function linkEffect(document: ScheduleDocument, taskId: string, predecessorId: string | null, lagDays: number): { edit: ScheduleEdit; prompt: string | null } {
+  const before = document.tasks.find((task) => task.taskId === taskId);
+  const edit: ScheduleEdit = { kind: 'link', taskId, predecessorId, lagDays, scheduleMode: 'dependency' };
+  if (!before) return { edit, prompt: null };
+  const after = applyScheduleEdit(document, edit);
+  const moved = after.tasks.find((task) => task.taskId === taskId)!;
+  const others = othersMadeTentative(document, after, taskId);
+  const releasesMovingPin = before.scheduleMode === 'pinned' && moved.start !== before.start;
+  const losesConfirmation = before.confirmed && !moved.confirmed;
+  if (!releasesMovingPin && !losesConfirmation && others.length === 0) return { edit, prompt: null };
+  const predecessor = predecessorId === null ? null : document.tasks.find((task) => task.taskId === predecessorId);
+  const target = `${predecessor ? predecessorOptionLabel(predecessor) : 'Job start'}${lagDays === 0 ? '' : ` ${lagDays > 0 ? '+' : ''}${lagDays}d`}`;
+  const lead = `Following ${target}${before.scheduleMode === 'pinned' ? ` releases the pin on ${shortDateLabel(before.pinnedStart)} and` : ''}`;
+  return { edit, prompt: describe(lead, before, moved, others) };
+}
+
+/** Tasks that lose their date when the job start is cleared (pinned tasks and tasks behind them keep theirs). */
+export function clearAnchorEffect(document: ScheduleDocument): { undated: number; othersTentative: string[] } {
+  const after = trial(document, { kind: 'setAnchor', anchorDate: null });
+  if (!after) return { undated: 0, othersTentative: [] };
+  const undated = after.tasks.filter((task, index) => task.start === null && document.tasks[index]?.start != null).length;
+  const othersTentative = taskMoves(document, after).filter((move) => move.madeTentative).map((move) => after.tasks.find((task) => task.taskId === move.taskId)!.name);
+  return { undated, othersTentative };
 }

@@ -277,7 +277,13 @@ export function applyScheduleEdit(document: ScheduleDocument, edit: ScheduleEdit
       if (typeof edit.assignedContact !== 'string' || edit.assignedContact.length > maxContactLength) {
         throw new ScheduleError('invalid_contact', `Contractor must be text up to ${maxContactLength} characters.`);
       }
-      task.assignedContact = edit.assignedContact.trim();
+      const assignedContact = edit.assignedContact.trim();
+      // Confirmation is the assigned contractor confirming the date. A different contractor, or none, has not.
+      if (assignedContact !== task.assignedContact) {
+        task.confirmed = false;
+        task.confirmedForStart = null;
+      }
+      task.assignedContact = assignedContact;
       break;
     }
     case 'setComplete':

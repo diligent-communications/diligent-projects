@@ -1,8 +1,8 @@
-import { Fragment, useEffect, useId, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { dependencyText, needsConfirmation, predecessorOptionLabel, scheduleSummary, type ScheduleEdit } from './engine';
 import { ScheduleError, shortDateLabel, type IsoDate, type ScheduleDocument, type ScheduleTask } from './model';
 import { ScheduleCalendar } from './ScheduleCalendar';
-import { newTaskId, parseDateText, parseDuration, parseLag, parseTaskName, unpinEffect, type Parsed } from './sheet-input';
+import { clearAnchorEffect, linkEffect, newTaskId, parseDateText, parseDuration, parseLag, parseTaskName, unpinEffect, type Parsed } from './sheet-input';
 import { defaultScheduleTemplateId, scheduleTemplates } from './templates';
 import './schedule.css';
 
@@ -195,10 +195,123 @@ function RemoveControl({ task, onEdit }: { task: ScheduleTask; onEdit: (edit: Sc
   );
 }
 
-function TaskRow({ schedule, task, tryEdit, onEdit }: { schedule: ScheduleDocument; task: ScheduleTask; tryEdit: TryEdit; onEdit: (edit: ScheduleEdit) => void }) {
+/**
+ * After and lag. A person changing what a task follows wants it to follow that, so the change always returns the
+ * task to dependency-driven scheduling and releases a pin. Picking a predecessor does not apply it: it applies on
+ * Enter, leaving the picker or Apply, so arrowing through the list never moves anything. When the change would move
+ * a pinned task or turn a confirmed task tentative, it says so first, as Unpin does.
+ */
+function LinkControl({ schedule, task, options, rowEdit }: { schedule: ScheduleDocument; task: ScheduleTask; options: ScheduleTask[]; rowEdit: TryEdit }) {
+  const saved = task.predecessorId ?? '';
+  const [choice, setChoice] = useState(saved);
+  const [prompt, setPrompt] = useState<{ text: string; edit: ScheduleEdit } | null>(null);
+  const [error, setError] = useState('');
+  const wrap = useRef<HTMLSpanElement>(null);
+  const errorId = useId();
+  useEffect(() => {
+    setChoice(saved);
+    setPrompt(null);
+  }, [saved, task.lagDays, task.scheduleMode]);
+
+  /** Returns a refusal for the control that asked, or null when applied or waiting for the person to agree. */
+  const request = (predecessorId: string | null, lagDays: number): string | null => {
+    let effect: ReturnType<typeof linkEffect>;
+    try {
+      effect = linkEffect(schedule, task.taskId, predecessorId, lagDays);
+    } catch (failure) {
+      if (failure instanceof ScheduleError) return failure.message;
+      throw failure;
+    }
+    if (effect.prompt) {
+      setPrompt({ text: effect.prompt, edit: effect.edit });
+      return null;
+    }
+    return rowEdit(effect.edit);
+  };
+  const commitChoice = () => {
+    if (choice === saved || prompt) return;
+    const refusal = request(choice || null, task.lagDays);
+    setError(refusal ?? '');
+    if (refusal) setChoice(saved);
+  };
+  const cancel = () => {
+    setChoice(saved);
+    setPrompt(null);
+    setError('');
+  };
+  const chosen = options.find((option) => option.taskId === choice);
+  return (
+    <span className="after-fields" ref={wrap}>
+      <select
+        aria-label={`${task.name} follows`}
+        aria-invalid={error ? true : undefined}
+        aria-describedby={error ? errorId : undefined}
+        title={chosen ? predecessorOptionLabel(chosen) : choice || 'Job start'}
+        value={choice}
+        onChange={(event) => setChoice(event.target.value)}
+        onBlur={(event) => {
+          if (wrap.current?.contains(event.relatedTarget as Node | null)) return;
+          commitChoice();
+        }}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            commitChoice();
+          }
+          if (event.key === 'Escape') cancel();
+        }}
+      >
+        <option value="">Job start</option>
+        {options.map((option) => <option key={option.taskId} value={option.taskId}>{predecessorOptionLabel(option)}</option>)}
+      </select>
+      <CommitField
+        label={`${task.name} lag in workdays`}
+        type="number"
+        inputMode="numeric"
+        className="lag-input"
+        value={String(task.lagDays)}
+        parse={parseLag}
+        onCommit={(lagDays) => request(task.predecessorId, lagDays)}
+      />
+      {choice !== saved && !prompt && (
+        <span className="link-pending" role="group" aria-label={`Apply the new predecessor for ${task.name}?`}>
+          <button type="button" className="row-button is-primary" onClick={commitChoice}>Apply</button>
+          <button type="button" className="row-button" onClick={cancel}>Cancel</button>
+        </span>
+      )}
+      {prompt && (
+        <span className="inline-confirm link-confirm" role="group" aria-label={`Change what ${task.name} follows?`}>
+          <span>{prompt.text}</span>
+          <button
+            type="button"
+            className="row-button is-primary"
+            onClick={() => {
+              const refusal = rowEdit(prompt.edit);
+              setPrompt(null);
+              setError(refusal ?? '');
+              if (refusal) setChoice(saved);
+            }}
+          >
+            Apply
+          </button>
+          <button type="button" className="row-button" onClick={cancel}>{task.scheduleMode === 'pinned' ? 'Keep pin' : 'Cancel'}</button>
+        </span>
+      )}
+      {error && <span id={errorId} className="field-error" role="alert">Not saved: {error}</span>}
+    </span>
+  );
+}
+
+function TaskRow({ schedule, task, tryEdit }: { schedule: ScheduleDocument; task: ScheduleTask; tryEdit: TryEdit }) {
   const options = schedule.tasks.filter((candidate) => candidate.taskId !== task.taskId);
-  // The sheet keeps the task's current mode: a pin is released only by Unpin.
-  const link = (predecessorId: string | null, lagDays: number) => tryEdit({ kind: 'link', taskId: task.taskId, predecessorId, lagDays, scheduleMode: task.scheduleMode });
+  // A refused button on this row shows on this row, next to its controls, not far above the sheet.
+  const [rowError, setRowError] = useState('');
+  const rowEdit: TryEdit = (change) => {
+    const refusal = tryEdit(change);
+    setRowError(refusal ?? '');
+    return refusal;
+  };
+  const onEdit = (change: ScheduleEdit) => void rowEdit(change);
   return (
     <tr className={`task-row${task.complete ? ' is-complete' : ''}${task.confirmed ? ' is-confirmed' : ''}`}>
       <td className="col-confirm"><ConfirmToggle task={task} onEdit={onEdit} /></td>
@@ -214,6 +327,12 @@ function TaskRow({ schedule, task, tryEdit, onEdit }: { schedule: ScheduleDocume
           <PinControl schedule={schedule} task={task} onEdit={onEdit} />
           <RemoveControl task={task} onEdit={onEdit} />
         </span>
+        {rowError && (
+          <span className="field-error row-error" role="alert">
+            Not saved: {rowError}{' '}
+            <button type="button" className="text-button" onClick={() => setRowError('')}>Dismiss</button>
+          </span>
+        )}
       </th>
       <Cell label="Contractor" className="col-contact">
         <CommitField
@@ -259,27 +378,7 @@ function TaskRow({ schedule, task, tryEdit, onEdit }: { schedule: ScheduleDocume
         />
       </Cell>
       <Cell label="After" className="col-after">
-        <span className="after-fields">
-          <select
-            aria-label={`${task.name} follows`}
-            title={task.predecessorId ? predecessorOptionLabel(options.find((option) => option.taskId === task.predecessorId) ?? { taskId: task.predecessorId, name: task.predecessorId }) : 'Job start'}
-            value={task.predecessorId ?? ''}
-            // A refused link (a loop) shows above the sheet; the select stays on the saved predecessor.
-            onChange={(event) => onEdit({ kind: 'link', taskId: task.taskId, predecessorId: event.target.value || null, lagDays: task.lagDays, scheduleMode: task.scheduleMode })}
-          >
-            <option value="">Job start</option>
-            {options.map((option) => <option key={option.taskId} value={option.taskId}>{predecessorOptionLabel(option)}</option>)}
-          </select>
-          <CommitField
-            label={`${task.name} lag in workdays`}
-            type="number"
-            inputMode="numeric"
-            className="lag-input"
-            value={String(task.lagDays)}
-            parse={parseLag}
-            onCommit={(lagDays) => link(task.predecessorId, lagDays)}
-          />
-        </span>
+        <LinkControl schedule={schedule} task={task} options={options} rowEdit={rowEdit} />
       </Cell>
       <Cell label="Done" className="col-done">
         <label className="done-target">
@@ -368,7 +467,9 @@ function AddTask({ schedule, tryEdit }: { schedule: ScheduleDocument; tryEdit: T
 /** Job start: commits a full date on Enter or leaving the field. Clearing is a separate, explicit action. */
 function JobStart({ schedule, tryEdit }: { schedule: ScheduleDocument; tryEdit: TryEdit }) {
   const [asking, setAsking] = useState(false);
-  const affected = schedule.tasks.filter((task) => task.scheduleMode === 'dependency' && task.start !== null).length;
+  // Only tasks that actually lose their date: pinned tasks and the tasks behind them keep theirs.
+  const effect = asking ? clearAnchorEffect(schedule) : null;
+  const affected = effect?.undated ?? 0;
   return (
     <div className="anchor-field">
       <span>Job start</span>
@@ -388,7 +489,10 @@ function JobStart({ schedule, tryEdit }: { schedule: ScheduleDocument; tryEdit: 
       </span>
       {asking && (
         <span className="inline-confirm" role="group" aria-label="Clear job start?">
-          <span>Clear the job start? {affected} task{affected === 1 ? '' : 's'} that follow it will have no date and become tentative.</span>
+          <span>
+            Clear the job start? {affected} task{affected === 1 ? '' : 's'} that follow it will have no date until it is set again.
+            {effect && effect.othersTentative.length > 0 && ` Confirmed now and turning tentative: ${effect.othersTentative.join(', ')}.`}
+          </span>
           <button type="button" className="row-button is-danger" onClick={() => { setAsking(false); tryEdit({ kind: 'setAnchor', anchorDate: null }); }}>Clear job start</button>
           <button type="button" className="row-button" onClick={() => setAsking(false)}>Cancel</button>
         </span>
@@ -460,23 +564,17 @@ export function ScheduleScreen({
   syncPanel?: ReactNode;
 }) {
   const [view, setView] = useState<View>('sheet');
-  const [error, setError] = useState('');
+  const [onlyToConfirm, setOnlyToConfirm] = useState(false);
 
-  /** For fields: the refusal comes back to the field that caused it. */
+  /** The refusal comes back to the field or row that caused it. */
   const tryEdit: TryEdit = (change) => {
     try {
       onEdit(change);
-      setError('');
       return null;
     } catch (failure) {
       if (failure instanceof ScheduleError) return failure.message;
       throw failure;
     }
-  };
-  /** For buttons: the refusal is shown above the sheet until the next successful edit. */
-  const edit = (change: ScheduleEdit) => {
-    const refusal = tryEdit(change);
-    if (refusal) setError(refusal);
   };
 
   if (!schedule) {
@@ -491,7 +589,10 @@ export function ScheduleScreen({
   }
 
   const summary = scheduleSummary(schedule);
-  const toConfirm = needsConfirmation(schedule).length;
+  const pendingConfirmation = needsConfirmation(schedule);
+  const toConfirm = pendingConfirmation.length;
+  const pendingIds = new Set(pendingConfirmation.map((task) => task.taskId));
+  const visible = (task: ScheduleTask) => !onlyToConfirm || pendingIds.has(task.taskId);
   return (
     <main className="schedule-app">
       <header className="schedule-header">
@@ -505,6 +606,17 @@ export function ScheduleScreen({
         <p className="schedule-stats">
           <strong>{toConfirm}</strong> to confirm · {summary.confirmed} confirmed · Finish {shortDateLabel(summary.projectedFinish)}
         </p>
+        <button
+          type="button"
+          className="filter-toggle"
+          aria-pressed={onlyToConfirm}
+          onClick={() => {
+            setOnlyToConfirm(!onlyToConfirm);
+            setView('sheet');
+          }}
+        >
+          {onlyToConfirm ? 'Show all tasks' : `Needs confirmation (${toConfirm})`}
+        </button>
         <div className="view-switch" role="group" aria-label="View">
           <button type="button" aria-pressed={view === 'sheet'} onClick={() => setView('sheet')}>Sheet</button>
           <button type="button" aria-pressed={view === 'calendar'} onClick={() => setView('calendar')}>Calendar</button>
@@ -512,11 +624,10 @@ export function ScheduleScreen({
       </div>
       {saveText && <p className="schedule-save" role="status">{saveText}</p>}
       {syncPanel}
-      {error && <p className="schedule-error" role="alert">{error}</p>}
       {view === 'sheet' ? (
         <div className="schedule-table-wrap">
           <table className="schedule-table">
-            <caption>Schedule tasks by phase</caption>
+            <caption>{onlyToConfirm ? 'Tasks that still need the contractor to confirm' : 'Schedule tasks by phase'}</caption>
             <colgroup>
               <col className="w-confirm" /><col className="w-task" /><col className="w-contact" /><col className="w-date" />
               <col className="w-days" /><col className="w-date" /><col className="w-after" /><col className="w-done" />
@@ -535,18 +646,19 @@ export function ScheduleScreen({
             </thead>
             <tbody>
               {schedule.phases.map((phase) => {
-                const tasks = schedule.tasks.filter((task) => task.phaseId === phase.phaseId);
+                const tasks = schedule.tasks.filter((task) => task.phaseId === phase.phaseId && visible(task));
                 if (tasks.length === 0) return null;
                 return (
                   <Fragment key={phase.phaseId}>
                     <tr className="phase-row"><th colSpan={8} scope="rowgroup">{phase.name}</th></tr>
-                    {tasks.map((task) => <TaskRow key={task.taskId} schedule={schedule} task={task} tryEdit={tryEdit} onEdit={edit} />)}
+                    {tasks.map((task) => <TaskRow key={task.taskId} schedule={schedule} task={task} tryEdit={tryEdit} />)}
                   </Fragment>
                 );
               })}
             </tbody>
           </table>
           {schedule.tasks.length === 0 && <p className="cal-empty">This schedule has no tasks.</p>}
+          {onlyToConfirm && schedule.tasks.length > 0 && toConfirm === 0 && <p className="cal-empty sheet-note">Every dated open task is confirmed.</p>}
           <div className="sheet-footer"><AddTask schedule={schedule} tryEdit={tryEdit} /></div>
         </div>
       ) : (
