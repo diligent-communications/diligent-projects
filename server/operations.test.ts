@@ -66,7 +66,13 @@ test('the catalog lists every operation once, with its CLI command, MCP tool, HT
     assert.match(entry.mcpTool, /^[a-z_]+$/);
     assert.equal((entry.inputSchema as { additionalProperties: boolean }).additionalProperties, false);
     const required = (entry.inputSchema as { required: string[] }).required;
-    if (entry.revisioned) assert.deepEqual(required.slice(0, 3), ['jobId', 'baseRevision', 'requestId']);
+    // A job-scoped revisioned write leads with jobId, baseRevision and requestId. Billing records are not per job:
+    // each Billing write leads with its own record ID (none for settings), then baseRevision and requestId.
+    if (entry.revisioned && entry.name.startsWith('billing.')) {
+      const leading = required.slice(0, required.indexOf('requestId') + 1);
+      assert.deepEqual(leading.slice(-2), ['baseRevision', 'requestId'], entry.name);
+      assert.ok(leading.length <= 3 && !required.includes('jobId'), entry.name);
+    } else if (entry.revisioned) assert.deepEqual(required.slice(0, 3), ['jobId', 'baseRevision', 'requestId']);
     if (entry.access === 'read') assert.equal(required.includes('requestId'), false);
   }
 });

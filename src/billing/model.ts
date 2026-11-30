@@ -1,0 +1,157 @@
+/**
+ * Billing records: the invoice number series, customers and invoices. Pure types and small checks only; the rules
+ * that change a draft, total it and freeze it live in `engine.ts`.
+ *
+ * Money is integer cents. A tax rate is basis points (825 = 8.25%); `null` means not chosen yet, which is not 0.
+ * The money and digest helpers are the shared ones in `src/draws/` (moving them to a neutral module is later work).
+ */
+import type { Actor } from '../draws/model.ts';
+
+export type { Actor };
+
+/** Default invoice number series: INV-0001, INV-0002, ... Both are settings. */
+export const defaultPrefix = 'INV-';
+export const defaultNextNumber = 1;
+
+/** Letters, digits and "-", 0 to 12 characters. */
+export const prefixPattern = /^[A-Za-z0-9-]{0,12}$/;
+
+/** The same ID rule as every other Projects record. */
+export const billingIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/;
+
+export const limits = {
+  customerName: 200,
+  billingAddress: 500,
+  phone: 50,
+  email: 200,
+  businessName: 200,
+  businessAddress: 500,
+  lineDescription: 300,
+  lines: 200,
+  memo: 1000,
+  voidReason: 300,
+} as const;
+
+export type Business = { name: string; address: string; phone: string; email: string };
+
+export type BillingSettings = {
+  revision: number;
+  prefix: string;
+  /** The sequence the next issued invoice takes. It only goes up. */
+  nextNumber: number;
+  business: Business;
+};
+
+export type Customer = {
+  customerId: string;
+  revision: number;
+  name: string;
+  billingAddress: string;
+  phone: string;
+  email: string;
+};
+
+export type InvoiceLine = { lineId: string; description: string; amountCents: number };
+
+/** What a standalone draft holds. Edited only while the invoice is a draft. */
+export type InvoiceDraft = {
+  customerId: string | null;
+  /** Optional job reference, a label only: frozen on the face as job ID and site label. */
+  jobId: string | null;
+  lines: InvoiceLine[];
+  /** Basis points; null means not chosen, which blocks issue. */
+  taxRateBps: number | null;
+  memo: string;
+};
+
+export type InvoiceTotals = {
+  subtotalCents: number;
+  taxRateBps: number | null;
+  /** null while the tax rate is not chosen: missing, not zero. */
+  taxCents: number | null;
+  /** null while the tax rate is not chosen. */
+  totalCents: number | null;
+};
+
+/** Everything an issued invoice prints, frozen at issue. Its digest is SHA-256 over its canonical JSON. */
+export type InvoiceFace = {
+  schema: 'invoice-face/v1';
+  number: string;
+  kind: InvoiceKind;
+  issueDate: string;
+  seller: Business;
+  billTo: { customerId: string; name: string; billingAddress: string };
+  job: { jobId: string; siteLabel: string } | null;
+  lines: InvoiceLine[];
+  memo: string;
+  subtotalCents: number;
+  taxRateBps: number;
+  taxCents: number;
+  totalCents: number;
+  /** The number of the voided invoice this one replaces. */
+  replacesNumber: string | null;
+};
+
+export type InvoiceKind = 'standalone' | 'draw';
+export type InvoiceStatus = 'draft' | 'issued' | 'void';
+
+export type IssueRecord = { issuedAt: string; issueDate: string; actor: Actor; requestId: string; face: InvoiceFace; digest: string };
+export type VoidRecord = { voidedAt: string; actor: Actor; requestId: string; reason: string };
+
+export type Invoice = {
+  invoiceId: string;
+  kind: InvoiceKind;
+  revision: number;
+  status: InvoiceStatus;
+  draft: InvoiceDraft;
+  number: string | null;
+  sequence: number | null;
+  issue: IssueRecord | null;
+  void: VoidRecord | null;
+  replacesInvoiceId: string | null;
+  replacedByInvoiceId: string | null;
+};
+
+/** A Billing rule refusal. The server turns it into an operation refusal with the message below. */
+export class BillingError extends Error {
+  readonly code: string;
+  readonly details: Record<string, unknown>;
+
+  constructor(code: string, details: Record<string, unknown> = {}) {
+    super(code);
+    this.name = 'BillingError';
+    this.code = code;
+    this.details = details;
+  }
+}
+
+const messages: Record<string, string> = {
+  customer_required: 'Choose a customer before issuing the invoice.',
+  invoice_empty: 'Add at least one line before issuing the invoice.',
+  tax_rate_missing: 'Choose a tax rate before issuing (0% is a deliberate no-tax choice).',
+  issue_date_invalid: 'The issue date must be a real date written YYYY-MM-DD, within one day of today.',
+  invoice_not_draft: 'This invoice is issued or void and cannot be edited. Void it and issue a corrected one instead.',
+  invoice_already_issued: 'This invoice is already issued.',
+  invoice_not_issued: 'This invoice is not issued.',
+  invoice_already_void: 'This invoice is already void.',
+  invoice_not_void: 'Only a void invoice can be replaced.',
+  invoice_already_replaced: 'This void invoice already has a replacement.',
+  unknown_line: 'This invoice has no line with that ID.',
+  too_many_lines: `An invoice holds at most ${limits.lines} lines.`,
+  amount_out_of_range: 'That amount is outside the range an invoice can hold.',
+  prefix_invalid: 'The prefix is 0 to 12 letters, digits or "-".',
+  next_number_too_low: 'The next number can only be raised; numbers are never reused.',
+};
+
+export function billingMessage(code: string): string {
+  return messages[code] ?? code;
+}
+
+/** prefix + sequence padded to 4 digits, such as INV-0007. */
+export function invoiceNumberText(prefix: string, sequence: number): string {
+  return `${prefix}${String(sequence).padStart(4, '0')}`;
+}
+
+export function isBillingId(value: unknown): value is string {
+  return typeof value === 'string' && billingIdPattern.test(value);
+}
