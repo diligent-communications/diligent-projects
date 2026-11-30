@@ -357,7 +357,7 @@ export function calculationText(row: LineTableRow): string {
   const quantityStep = `${projection.quantity} × ${formatCents(row.unitCostCents)} = ${formatCents(projection.proposedCostCents)}`;
   if (projection.usedCostCents == null || projection.chargeBeforeTaxCents == null) return quantityStep;
   const used = projection.link === 'overridden'
-    ? `Manual cost ${formatCents(projection.usedCostCents)} replaces that calculated cost.`
-    : `Cost used ${formatCents(projection.usedCostCents)}.`;
-  return `${quantityStep}. ${used} plus ${formatMarkup(row.markupBps)} markup = ${formatCents(projection.chargeBeforeTaxCents)} charge.`;
+    ? `Manual cost ${formatCents(projection.usedCostCents)} replaces that calculated cost`
+    : `Cost used ${formatCents(projection.usedCostCents)}`;
+  return `${quantityStep}. ${used}, plus ${formatMarkup(row.markupBps)} markup = ${formatCents(projection.chargeBeforeTaxCents)} charge.`;
 }

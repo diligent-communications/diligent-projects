@@ -7,12 +7,17 @@ import { deriveDraft, freezeTemplate, manualCostBaseline, manualCostTextUnapplie
 import {
   applyPendingQuantities,
   commitQuantityText,
+  noPendingEstimateEdits,
+  pendingEditsBlockPreview,
   pendingQuantityCommits,
   quantityEditsBlockPreview,
   quantityFieldAfterTyping,
   quantityFieldFromCommitted,
+  reconcileManualCostField,
   reconcileQuantityField,
+  visiblePendingEdits,
   wholeQuantityMessage,
+  type PendingEstimateEdits,
 } from './quantity-input.ts';
 
 test('typing 12.5 over 10 keeps the committed quantity and blocks a preview', () => {
@@ -194,4 +199,54 @@ test('after Reconnect the manual cost box is empty and clearing it is not an una
   assert.equal(manualCostTextUnapplied('', manualCostBaseline(line(connected))), false);
   assert.equal(canPinPreview(exitRecord(connected), manualCostTextUnapplied('', manualCostBaseline(line(connected)))), true);
   assert.equal(manualCostTextUnapplied('230', manualCostBaseline(line(connected))), true);
+});
+
+test('unapplied manual cost and invalid quantity text stay pending across screen switches until applied or cleared', () => {
+  const draft = setQuantity(deriveDraft(exitTemplate, 'SYN-ROUTE'), 'materials', 10);
+  // Typed on the Estimate screen: 230 in Materials manual cost (not applied) and 12.5 in a quantity.
+  const typed: PendingEstimateEdits = {
+    quantityFields: { 'exterior-doors': quantityFieldAfterTyping(null, '12.5') },
+    manualCostFields: { materials: { text: '230', baseline: null } },
+  };
+  // Leaving Estimate saves no invalid quantity, so the draft is unchanged and the job screen still holds the text.
+  assert.deepEqual(pendingQuantityCommits(visiblePendingEdits(typed, exitTemplate, draft).quantityFields), []);
+  for (const screen of ['job', 'preview', 'back', 'estimate']) {
+    const shown = visiblePendingEdits(typed, exitTemplate, draft);
+    assert.equal(shown.manualCostFields.materials?.text, '230', screen);
+    assert.equal(shown.quantityFields['exterior-doors']?.text, '12.5', screen);
+    assert.equal(pendingEditsBlockPreview(typed, exitTemplate, draft), true, screen);
+    assert.equal(canPinPreview(exitRecord(draft), pendingEditsBlockPreview(typed, exitTemplate, draft)), false, screen);
+  }
+  assert.equal(pendingEditsBlockPreview(noPendingEstimateEdits, exitTemplate, draft), false);
+
+  // Applying the manual cost resyncs that box; the invalid quantity still blocks.
+  const applied = setManualCost(draft, 'materials', 23000);
+  assert.equal(visiblePendingEdits(typed, exitTemplate, applied).manualCostFields.materials?.text, '230.00');
+  assert.equal(pendingEditsBlockPreview(typed, exitTemplate, applied), true);
+  // Clearing the quantity box back to the stored value lifts the block.
+  const cleared: PendingEstimateEdits = { ...typed, quantityFields: { 'exterior-doors': quantityFieldAfterTyping(null, '') } };
+  assert.equal(pendingEditsBlockPreview(cleared, exitTemplate, applied), false);
+  assert.equal(canPinPreview(exitRecord(applied), pendingEditsBlockPreview(cleared, exitTemplate, applied)), true);
+  // Clearing the unapplied manual cost text instead also lifts its block.
+  const manualCleared: PendingEstimateEdits = { quantityFields: {}, manualCostFields: { materials: { text: '', baseline: null } } };
+  assert.equal(pendingEditsBlockPreview(manualCleared, exitTemplate, draft), false);
+});
+
+test('a valid typed quantity still commits on leaving Estimate and then stops blocking', () => {
+  const draft = setQuantity(deriveDraft(exitTemplate, 'SYN-ROUTE'), 'materials', 10);
+  const typed: PendingEstimateEdits = { quantityFields: { materials: quantityFieldAfterTyping(10, '12') }, manualCostFields: {} };
+  assert.equal(pendingEditsBlockPreview(typed, exitTemplate, draft), true);
+  const saved = applyPendingQuantities(draft, pendingQuantityCommits(visiblePendingEdits(typed, exitTemplate, draft).quantityFields));
+  assert.equal(materialsQuantity(saved), 12);
+  assert.equal(pendingEditsBlockPreview(typed, exitTemplate, saved), false);
+});
+
+test('an outside change to the applied manual cost resyncs the box', () => {
+  const draft = setManualCost(setQuantity(deriveDraft(exitTemplate, 'SYN-ROUTE'), 'materials', 10), 'materials', 23000);
+  const typed: PendingEstimateEdits = { quantityFields: {}, manualCostFields: { materials: { text: '250', baseline: 23000 } } };
+  assert.equal(pendingEditsBlockPreview(typed, exitTemplate, draft), true);
+  const outside = setManualCost(draft, 'materials', 24000);
+  assert.equal(visiblePendingEdits(typed, exitTemplate, outside).manualCostFields.materials?.text, '240.00');
+  assert.equal(pendingEditsBlockPreview(typed, exitTemplate, outside), false);
+  assert.equal(reconcileManualCostField(undefined, null).text, '');
 });

@@ -4,7 +4,7 @@ Diligent Projects, a web-first construction project workspace.
 
 ## Local Estimate demo
 
-This slice uses one synthetic job. It does not use a real job, production storage, or a hosted API. The demo listens only on 127.0.0.1. Use Node 24. `npm test`, `npm run dev`, and `npm run api` run TypeScript with Node's type stripping, which Node 20 cannot do. Vite itself accepts Node ^20.19.0 or >=22.12.0, and that range is not enough for those scripts. The hosted workflow uses Node 24. A plan or supporting file can be up to 8 MB.
+This slice uses one synthetic job. It does not use a real job, production storage, or a hosted API. The demo listens only on 127.0.0.1. Use Node 24. `npm test`, `npm run dev`, and `npm run api` run TypeScript with Node's type stripping, which Node 20 cannot do. Vite itself accepts Node ^20.19.0 or >=22.12.0, and that range is not enough for those scripts. The hosted workflow uses Node 24. A plan or supporting file can be up to 8 MB. An empty (0-byte) file is refused when it is attached.
 
 ```sh
 npm ci

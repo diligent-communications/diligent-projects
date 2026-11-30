@@ -189,6 +189,6 @@ test('the estimate total says when an included line is incomplete', () => {
   assert.equal(complete.cents, 22000 + 49500);
   assert.equal(complete.label, 'Estimate total');
   const doors = lineById(estimateRows(template, filled), 'exterior-doors');
-  assert.match(doors ? calculationText(doors) : '', /1 × \$450\.00 = \$450\.00\. Cost used \$450\.00\. plus 10% markup = \$495\.00 charge\./);
+  assert.match(doors ? calculationText(doors) : '', /1 × \$450\.00 = \$450\.00\. Cost used \$450\.00, plus 10% markup = \$495\.00 charge\./);
   assert.doesNotMatch(doors ? calculationText(doors) : '', /Rounded/);
 });

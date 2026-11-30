@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import templateData from '../estimate/template.json';
 import { deriveDraft, freezeTemplate, type EstimateDraft, type EstimateTemplate } from '../estimate/model';
+import { noPendingEstimateEdits, pendingEditsBlockPreview, type PendingEstimateEdits } from '../estimate/quantity-input';
 import { listJobIds, loadFile, loadRecord, saveFile } from '../jobs/browser-store';
-import { maxDocumentBytes } from '../jobs/limits';
+import { documentSizeError } from '../jobs/limits';
 import { reconcileSyncResult, recordAfterOnline, recordAfterOpenSave, recordForOpenJob } from '../jobs/reconcile';
 import { adoptLatestApiCopy, documentRemovalResult, fetchServerDocument, flushJob, persistRecord, recordNeedsSync, removeSavedDocument, sha256Bytes } from '../jobs/sync';
 import { canPinPreview, detailsReady, pinSavedRevision, previewStatusText } from '../jobs/packet';
@@ -71,16 +72,24 @@ export function JobApp() {
   const [preview, setPreview] = useState<{ name: string; text?: string; url?: string; mediaType?: string; missing?: boolean } | null>(null);
   const [fileError, setFileError] = useState('');
   const [storeError, setStoreError] = useState('');
-  const [unsavedEdit, setUnsavedEdit] = useState(false);
+  // Typed estimate input not yet in the draft lives here, not in the Estimate screen, so switching screens keeps it and its preview block.
+  const [pendingEdits, setPendingEdits] = useState<PendingEstimateEdits>(noPendingEstimateEdits);
   const [recoveryError, setRecoveryError] = useState('');
   const [checkingApi, setCheckingApi] = useState(false);
   const checkingApiRef = useRef(false);
   const recordRef = useRef<LocalRecord | null>(null);
+  const unsavedEdit = record?.snapshot.draft ? pendingEditsBlockPreview(pendingEdits, template, record.snapshot.draft) : false;
   const unsavedEditRef = useRef(false);
   unsavedEditRef.current = unsavedEdit;
   const commitSerial = useRef(0);
   const tabWriterId = useRef(`tab-${crypto.randomUUID()}`);
   recordRef.current = record;
+
+  // Pending text belongs to one job's estimate: a different job, or a job without an estimate, starts empty.
+  const pendingJobKey = record?.snapshot.draft ? record.snapshot.jobId : null;
+  useEffect(() => {
+    setPendingEdits(noPendingEstimateEdits);
+  }, [pendingJobKey]);
 
   useEffect(() => {
     if (!record?.conflict && !record?.tabNotice) setRecoveryError('');
@@ -230,12 +239,18 @@ export function JobApp() {
   async function attachFile(file: File) {
     const current = recordRef.current;
     if (!current || !detailsReady(current.snapshot)) return;
-    if (file.size > maxDocumentBytes) {
-      setFileError('This file is over 8 MB. It was not added.');
+    const sizeError = documentSizeError(file.size);
+    if (sizeError) {
+      setFileError(sizeError);
       return;
     }
     setFileError('');
     const bytes = await file.arrayBuffer();
+    const readError = documentSizeError(bytes.byteLength);
+    if (readError) {
+      setFileError(readError);
+      return;
+    }
     const document: JobDocument = {
       id: `doc-${crypto.randomUUID()}`,
       name: file.name,
@@ -493,7 +508,7 @@ export function JobApp() {
         </section>
       ) : null}
       {route.name === 'estimate' && record.snapshot.draft ? (
-        <EstimateScreen draft={record.snapshot.draft} onChange={updateDraft} onUnsavedEdit={setUnsavedEdit} />
+        <EstimateScreen draft={record.snapshot.draft} onChange={updateDraft} pending={pendingEdits} onPendingChange={setPendingEdits} />
       ) : route.name === 'preview' ? (
         record.pinnedPreview ? (
           <PacketPreview packet={record.pinnedPreview.packet} status={previewStatusText(record)} />
