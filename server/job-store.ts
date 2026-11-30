@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { maxDocumentBytes } from '../src/jobs/limits.ts';
 import {
@@ -52,9 +52,22 @@ export type JobStore = {
     meta?: WriteMeta,
     check?: (current: JobSnapshot) => void,
   ) => SubmitResult;
+  /** The saved snapshots of a job's revisions, newest first, from one read. Revisions saved before snapshots were kept are left out. */
+  readSnapshots: (jobId: string) => Array<{ revision: number; snapshot: JobSnapshot }>;
+  /**
+   * Write a document's bytes to a temporary file and confirm they read back with the same length and SHA-256. Runs
+   * outside any read-and-write step. Nothing is stored under the document ID until `commitDocument`.
+   */
+  stageDocument: (jobId: string, documentId: string, bytes: Buffer, sha256: string) => StagedDocument;
+  /** Move staged bytes into place under their document ID with one rename, then save the record beside them. */
+  commitDocument: (jobId: string, document: JobDocument, staged: StagedDocument) => JobDocument;
+  /** stageDocument then commitDocument. The temporary file is removed whatever happens. */
   putDocument: (jobId: string, document: JobDocument, bytes: Buffer) => JobDocument;
   readDocument: (jobId: string, documentId: string) => { document: JobDocument; bytes: Buffer } | null;
 };
+
+/** Verified bytes waiting in a temporary file. `discard` removes the file if it was not committed, and is safe to repeat. */
+export type StagedDocument = { jobId: string; documentId: string; byteLength: number; sha256: string; discard: () => void };
 
 export function isStorageId(value: string) {
   return /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(value);
@@ -67,10 +80,6 @@ export function confinedPath(root: string, parts: string[]) {
   const rel = relative(base, target);
   if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) throw new Error('invalid_id');
   return target;
-}
-
-export function hashSnapshot(snapshot: JobSnapshot) {
-  return createHash('sha256').update(canonicalJson(snapshot)).digest('hex');
 }
 
 export function hashBytes(bytes: Buffer) {
@@ -107,6 +116,81 @@ export function createJobStore(directory: string): JobStore {
     const tempPath = `${databasePath}.tmp`;
     writeFileSync(tempPath, `${JSON.stringify(database)}\n`);
     renameSync(tempPath, databasePath);
+  }
+
+  /** Staged files this store wrote: where each one is, and how to mark it moved into place. */
+  const stagedFiles = new WeakMap<StagedDocument, { tempPath: string; committed: () => void }>();
+
+  function stageDocument(jobId: string, documentId: string, bytes: Buffer, sha256: string): StagedDocument {
+    requireId(jobId);
+    requireId(documentId);
+    if (bytes.length > maxDocumentBytes) throw new Error('document_too_large');
+    const folder = confinedPath(directory, ['documents', jobId]);
+    mkdirSync(folder, { recursive: true });
+    // A leading dot is not a storage ID, so a temporary file never shares a name with a document.
+    const tempPath = join(folder, `.staging-${randomUUID()}`);
+    let moved = false;
+    const staged: StagedDocument = {
+      jobId,
+      documentId,
+      byteLength: bytes.length,
+      sha256,
+      discard: () => {
+        if (!moved) rmSync(tempPath, { force: true });
+      },
+    };
+    try {
+      writeFileSync(tempPath, bytes);
+      const readBack = readFileSync(tempPath);
+      if (readBack.length !== bytes.length || hashBytes(readBack) !== sha256) throw new Error('document_write_unverified');
+    } catch (error) {
+      staged.discard();
+      throw error;
+    }
+    stagedFiles.set(staged, { tempPath, committed: () => { moved = true; } });
+    return staged;
+  }
+
+  function commitDocument(jobId: string, document: JobDocument, staged: StagedDocument): JobDocument {
+    const file = stagedFiles.get(staged);
+    if (!file || staged.jobId !== jobId || staged.documentId !== document.id) throw new Error('document_not_staged');
+    const bytesPath = confinedPath(directory, ['documents', jobId, document.id]);
+    const metaName = `${document.id}.json`;
+    requireId(metaName);
+    const metaPath = confinedPath(directory, ['documents', jobId, metaName]);
+    const stored: JobDocument = { ...document, byteLength: staged.byteLength, sha256: staged.sha256 };
+    const writeMeta = () => {
+      const metaTemp = join(confinedPath(directory, ['documents', jobId]), `.meta-${randomUUID()}`);
+      writeFileSync(metaTemp, `${JSON.stringify(stored)}\n`);
+      renameSync(metaTemp, metaPath);
+    };
+    // A document ID names one file forever. Earlier revisions may still list it after it is removed from the job,
+    // so stored bytes are never replaced: the same bytes are accepted as a repeat, different bytes are refused.
+    if (existsSync(bytesPath) || existsSync(metaPath)) {
+      let existing: Buffer | null = null;
+      try {
+        existing = readFileSync(bytesPath);
+      } catch {
+        existing = null;
+      }
+      if (!existing || existing.length !== staged.byteLength || hashBytes(existing) !== staged.sha256) throw new Error('document_id_exists');
+      staged.discard();
+      if (existsSync(metaPath)) {
+        try {
+          return JSON.parse(readFileSync(metaPath, 'utf8')) as JobDocument;
+        } catch {
+          // The sidecar is unreadable; rewrite it from the verified bytes below.
+        }
+      }
+      writeMeta();
+      return stored;
+    }
+    // The bytes were verified when staged; one rename puts them in place whole, or not at all.
+    renameSync(file.tempPath, bytesPath);
+    file.committed();
+    stagedFiles.delete(staged);
+    writeMeta();
+    return stored;
   }
 
   function apply(jobId: string, request: ApplyRequest, next: (current: JobSnapshot) => JobSnapshot): ApplyResult {
@@ -169,7 +253,10 @@ export function createJobStore(directory: string): JobStore {
     },
     apply,
     submit(jobId, request, meta, check) {
-      const contentHash = hashSnapshot(request.snapshot);
+      // Keyed like a catalog write: the same op ID with any difference in snapshot, base revision or actor is refused.
+      const contentHash = createHash('sha256')
+        .update(canonicalJson({ snapshot: request.snapshot, baseRevision: request.baseRevision, actor: meta?.actor ?? null }))
+        .digest('hex');
       const result = apply(jobId, { opId: request.opId, baseRevision: request.baseRevision, contentHash, meta }, (current) => {
         check?.(current);
         return request.snapshot;
@@ -190,44 +277,26 @@ export function createJobStore(directory: string): JobStore {
       }
       return result.ack;
     },
-    putDocument(jobId, document, bytes) {
+    readSnapshots(jobId) {
       requireId(jobId);
-      requireId(document.id);
-      if (bytes.length > maxDocumentBytes) throw new Error('document_too_large');
-      // Hash before anything is written, then confirm the stored bytes read back with the same length and hash.
-      const sha256 = hashBytes(bytes);
-      const stored = { ...document, byteLength: bytes.length, sha256 };
-      const folder = confinedPath(directory, ['documents', jobId]);
-      const bytesPath = confinedPath(directory, ['documents', jobId, document.id]);
-      const metaName = `${document.id}.json`;
-      requireId(metaName);
-      const metaPath = confinedPath(directory, ['documents', jobId, metaName]);
-      mkdirSync(folder, { recursive: true });
-      // A document ID names one file forever. Earlier revisions may still list it after it is removed from the job,
-      // so stored bytes are never replaced: the same bytes are accepted as a repeat, different bytes are refused.
-      if (existsSync(bytesPath) || existsSync(metaPath)) {
-        let existing: Buffer | null = null;
-        try {
-          existing = readFileSync(bytesPath);
-        } catch {
-          existing = null;
-        }
-        if (!existing || existing.length !== bytes.length || hashBytes(existing) !== sha256) throw new Error('document_id_exists');
-        if (existsSync(metaPath)) {
-          try {
-            return JSON.parse(readFileSync(metaPath, 'utf8')) as JobDocument;
-          } catch {
-            // The sidecar is unreadable; rewrite it from the verified bytes below.
-          }
-        }
-        writeFileSync(metaPath, `${JSON.stringify(stored)}\n`);
-        return stored;
+      const existing = read().jobs[jobId];
+      if (!existing) return [];
+      const found: Array<{ revision: number; snapshot: JobSnapshot }> = [];
+      for (let revision = existing.revision; revision >= 1; revision -= 1) {
+        const snapshot = revisionSnapshot(existing, revision);
+        if (snapshot) found.push({ revision, snapshot });
       }
-      writeFileSync(bytesPath, bytes);
-      const readBack = readFileSync(bytesPath);
-      if (readBack.length !== bytes.length || hashBytes(readBack) !== sha256) throw new Error('document_write_unverified');
-      writeFileSync(metaPath, `${JSON.stringify(stored)}\n`);
-      return stored;
+      return found;
+    },
+    stageDocument,
+    commitDocument,
+    putDocument(jobId, document, bytes) {
+      const staged = stageDocument(jobId, document.id, bytes, hashBytes(bytes));
+      try {
+        return commitDocument(jobId, document, staged);
+      } finally {
+        staged.discard();
+      }
     },
     readDocument(jobId, documentId) {
       requireId(jobId);

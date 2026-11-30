@@ -231,3 +231,55 @@ test('the app routes share the operation rules and keep the shapes the app reads
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('an app sync op ID reused with another base revision or actor is refused like a catalog requestId', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-local-api-retry-'));
+  const store = createJobStore(directory);
+  const server = createServer((request, response) => {
+    handleApi(store, request, response).catch(() => {
+      response.writeHead(500, { 'content-type': 'application/json' });
+      response.end('{}');
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  const base = `http://127.0.0.1:${address && typeof address === 'object' ? address.port : 0}`;
+  const post = async (path: string, body: unknown) => {
+    const response = await fetch(`${base}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    return { status: response.status, body: await response.json() as Record<string, unknown> };
+  };
+  try {
+    assert.equal((await post('/api/jobs', { jobId: 'SYN-JOB-1', snapshot: snapshot('Synthetic Customer') })).status, 200);
+    const renamed = snapshot('Synthetic Customer Two');
+    const first = await post('/api/jobs/SYN-JOB-1/draft', { opId: 'op-same', baseRevision: 1, snapshot: renamed });
+    assert.equal(first.status, 200);
+    assert.equal(first.body.revision, 2);
+    // The same op ID, snapshot and base is a replay of the saved write.
+    const replay = await post('/api/jobs/SYN-JOB-1/draft', { opId: 'op-same', baseRevision: 1, snapshot: renamed });
+    assert.equal(replay.status, 200);
+    assert.equal(replay.body.revision, 2);
+    // The same op ID and snapshot on another base is a different request: refused, nothing saved.
+    const otherBase = await post('/api/jobs/SYN-JOB-1/draft', { opId: 'op-same', baseRevision: 2, snapshot: renamed });
+    assert.equal(otherBase.status, 409);
+    assert.equal(otherBase.body.status, 'rejected');
+    assert.equal(otherBase.body.reason, 'op_id_content_mismatch');
+    assert.equal(store.readJob('SYN-JOB-1')?.revision, 2);
+    const unknownJob = await post('/api/jobs/NO-JOB/draft', { opId: 'op-none', baseRevision: 1, snapshot: { ...renamed, jobId: 'NO-JOB' } });
+    assert.equal(unknownJob.status, 404);
+    assert.equal(unknownJob.body.reason, 'unknown_job');
+
+    // The app routes always record a person, so a different actor is checked at the store, where the key is built.
+    const meta = (label: string) => ({ actor: { kind: 'agent' as const, label }, operation: 'test', at: '2026-01-02T03:04:05.000Z' });
+    const third = snapshot('Synthetic Customer Three');
+    assert.equal(store.submit('SYN-JOB-1', { opId: 'op-actor', baseRevision: 2, snapshot: third }, meta('Agent A')).status, 'accepted');
+    const otherActor = store.submit('SYN-JOB-1', { opId: 'op-actor', baseRevision: 2, snapshot: third }, meta('Agent B'));
+    assert.equal(otherActor.status, 'rejected');
+    assert.equal(store.submit('SYN-JOB-1', { opId: 'op-actor', baseRevision: 2, snapshot: third }, meta('Agent A')).status, 'accepted');
+    assert.equal(store.readJob('SYN-JOB-1')?.revision, 3);
+  } finally {
+    server.close();
+    await once(server, 'close');
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

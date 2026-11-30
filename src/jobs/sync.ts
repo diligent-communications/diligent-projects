@@ -36,6 +36,17 @@ class ApiRejected extends Error {
 /** Statuses the local API uses to refuse a sync write's content, before anything is saved. */
 const contentRejections = new Set([400, 413, 428]);
 
+/** 409 codes that mean the job moved under this write. Every other 409 refuses the content itself, such as details_required. */
+const revisionConflictCodes = new Set(['stale_base_revision', 'conflict']);
+
+/** A refusal of what was sent, not of when: nothing was saved, and resending the same snapshot would be refused again. */
+export function isContentRefusal(status: number, body: Record<string, unknown>): boolean {
+  if (contentRejections.has(status)) return true;
+  if (status !== 409 || body.status === 'conflict') return false;
+  const code = typeof body.code === 'string' ? body.code : typeof body.error === 'string' ? body.error : null;
+  return code !== null && !revisionConflictCodes.has(code);
+}
+
 const browserStorage: JobStorage = {
   loadRecord: loadStoredRecord,
   saveRecord: saveStoredRecord,
@@ -495,7 +506,7 @@ async function submitPending(current: LocalRecord): Promise<LocalRecord> {
   }
   if (result.reason === 'unknown_job') return createOnServer(latest);
   const reason = typeof result.reason === 'string' ? result.reason : typeof result.error === 'string' ? result.error : 'sync_failed';
-  if (contentRejections.has(response.status)) {
+  if (isContentRefusal(response.status, result)) {
     // The API refused this content and saved nothing. Do not resend the frozen copy forever: queue this browser's
     // current copy under a new op ID, so the next edit (or Retry) replaces what was refused.
     const live = await loadRecord(jobId) ?? latest;
@@ -551,9 +562,16 @@ async function refreshBody(jobId: string): Promise<ApiRefresh> {
     saveState: 'synced',
     syncError: undefined,
     localRevision: latest.localRevision + 1,
+    // Compare-and-set against the record inspected above: an edit that commits before this save wins, and the
+    // refresh is dropped. It is never merged, so an unsynced edit is never moved onto the newer base.
+    expectedStoredRevision: latest.localRevision,
     documentLocal: documentFlagsForSnapshot(snapshot, latest.documentLocal),
   };
-  return { status: 'refreshed', record: await rememberSync(refreshed) };
+  const outcome = await storage.saveRecord(refreshed, 'refresh');
+  if (outcome.status !== 'stored') return { status: 'skipped', record: outcome.stored };
+  broadcastStored(outcome.record);
+  noteFlush(outcome.record);
+  return { status: 'refreshed', record: outcome.record };
 }
 
 export async function sha256Bytes(bytes: ArrayBuffer): Promise<string> {

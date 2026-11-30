@@ -1,6 +1,10 @@
 import { canonicalJson, documentFlagsForSnapshot, isBlankSnapshot, withLocalSnapshot, type DocumentCopy, type JobSnapshot, type LocalRecord } from './revision.ts';
 
-export type SavePurpose = 'edit' | 'resolution' | 'sync';
+/**
+ * `refresh` is a strict compare-and-set for loading the API's newer revision: it is stored only when the stored
+ * record is still exactly the one the refresh inspected, and is otherwise dropped, never merged.
+ */
+export type SavePurpose = 'edit' | 'resolution' | 'sync' | 'refresh';
 export type SaveOutcome = { status: 'stored'; record: LocalRecord } | { status: 'stale'; stored: LocalRecord };
 
 function asStored(record: LocalRecord, previous: LocalRecord | null): LocalRecord {
@@ -34,8 +38,20 @@ function mergeLocalBytes(snapshot: JobSnapshot, stored: LocalRecord, incoming: L
 export function resolveRecordSave(stored: LocalRecord | null, incoming: LocalRecord, purpose: SavePurpose): SaveOutcome {
   if (!stored) return { status: 'stored', record: asStored(incoming, null) };
   if (purpose === 'resolution') return resolveResolutionSave(stored, incoming);
+  if (purpose === 'refresh') return resolveRefreshSave(stored, incoming);
   if (purpose === 'sync') return resolveSyncSave(stored, incoming);
   return resolveEditSave(stored, incoming);
+}
+
+function resolveRefreshSave(stored: LocalRecord, incoming: LocalRecord): SaveOutcome {
+  const untouched = incoming.expectedStoredRevision != null
+    && stored.localRevision === incoming.expectedStoredRevision
+    && incoming.localRevision > stored.localRevision
+    && stored.pending == null
+    && stored.conflict == null
+    && stored.tabNotice == null;
+  if (!untouched) return { status: 'stale', stored: asStored(stored, null) };
+  return { status: 'stored', record: asStored(incoming, stored) };
 }
 
 function resolveSyncSave(stored: LocalRecord, incoming: LocalRecord): SaveOutcome {

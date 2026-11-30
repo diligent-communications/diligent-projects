@@ -7,11 +7,22 @@
  * `POST /api/operations/<name>`, recorded as an agent. Standard output carries the protocol only.
  */
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { jsonSchema, operations, type OperationAnswer } from '../server/operations.ts';
 import type { Actor } from '../src/jobs/revision.ts';
 import { agentActor, apiAddress, callOperation } from './client.ts';
+import { LimitedStdioServerTransport } from './mcp-stdio.ts';
+
+/**
+ * The largest MCP message, either way, that carries an 8 MB document: 8,388,608 bytes are 11,184,812 base64
+ * characters, plus the JSON around them. The server reads requests up to this size, and a `document.read` answer of
+ * an 8 MB file is about 11.2 MB on one line, so an MCP client must accept messages this large too. The SDK's
+ * StdioClientTransport defaults to 10 MiB; pass `maxBufferSize: mcpStdioMessageLimit`.
+ */
+export const mcpStdioMessageLimit = 16 * 1024 * 1024;
+
+/** Answers whose JSON text is longer than this are sent once, as text, instead of also as `structuredContent`. */
+export const structuredContentLimit = 1024 * 1024;
 
 /** The tool list: one tool per catalog operation, with the operation's own input schema. */
 export function toolList() {
@@ -30,12 +41,18 @@ export function toolList() {
   }));
 }
 
+/**
+ * A tool answer: the operation's JSON answer as text, and the same answer as `structuredContent` when it is small.
+ * A large answer, such as `document.read` of a big file, is sent only once, so its base64 is not doubled on the wire.
+ */
 export function toolResult(answer: OperationAnswer) {
-  return {
-    content: [{ type: 'text' as const, text: JSON.stringify(answer) }],
-    structuredContent: answer as unknown as Record<string, unknown>,
+  const text = JSON.stringify(answer);
+  const result: { content: Array<{ type: 'text'; text: string }>; structuredContent?: Record<string, unknown>; isError: boolean } = {
+    content: [{ type: 'text' as const, text }],
     isError: !answer.ok,
   };
+  if (text.length <= structuredContentLimit) result.structuredContent = answer as unknown as Record<string, unknown>;
+  return result;
 }
 
 export function createMcpServer(api: string, actor: Actor) {
@@ -73,5 +90,9 @@ export async function main(argv: string[], env: Record<string, string | undefine
     return;
   }
   const server = createMcpServer(api, actor);
-  await server.connect(new StdioServerTransport());
+  const transport = new LimitedStdioServerTransport(mcpStdioMessageLimit);
+  // Standard output carries the protocol only; transport problems, such as an oversize message, go to standard error.
+  server.onerror = (error) => process.stderr.write(`projects mcp: ${error.message}
+`);
+  await server.connect(transport);
 }

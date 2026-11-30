@@ -10,6 +10,8 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { mcpStdioMessageLimit } from './mcp.ts';
+import { trailingRequestId } from './mcp-stdio.ts';
 import { createJobStore } from '../server/job-store.ts';
 import { handleApi } from '../server/local-api.ts';
 import { operations, type OperationAnswer } from '../server/operations.ts';
@@ -509,4 +511,78 @@ test('a document attached in the app is uploaded before the sync write that list
     app.restore();
     await api.close();
   }
+});
+
+test('an 8 MB document attaches and reads back over real MCP stdio, and oversize requests are refused without ending the session', async () => {
+  const api = await startApi();
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ['--experimental-strip-types', '--no-warnings', 'agent/mcp-server.ts', '--api', api.api, '--actor-label', 'Synthetic MCP agent'],
+    cwd: root,
+    stderr: 'pipe',
+    // An 8 MB document.read answer is about 11.2 MB on one line, over the SDK client's 10 MiB default.
+    maxBufferSize: mcpStdioMessageLimit,
+  });
+  let stderr = '';
+  transport.stderr?.on('data', (chunk: Buffer) => {
+    stderr += chunk.toString('utf8');
+  });
+  let closed = false;
+  const client = new Client({ name: 'synthetic-test-client', version: '0.0.0' });
+  client.onclose = () => {
+    closed = true;
+  };
+  const jobId = 'SYN-JOB-MCP-BIG';
+  const answerOf = (result: Awaited<ReturnType<typeof client.callTool>>) => JSON.parse((result.content as Array<{ text: string }>)[0]?.text ?? '{}') as OperationAnswer;
+  try {
+    await client.connect(transport);
+    ok(answerOf(await client.callTool({ name: 'job_create', arguments: { jobId, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' } })));
+
+    // Exactly 8 MiB of varied bytes: 11,184,812 base64 characters in one request.
+    const limit = 8 * 1024 * 1024;
+    const big = Buffer.alloc(limit);
+    for (let index = 0; index < limit; index += 1) big[index] = (index * 31 + (index >> 8)) & 0xff;
+    const sha256 = createHash('sha256').update(big).digest('hex');
+    const attached = await client.callTool({ name: 'document_attach', arguments: { jobId, baseRevision: 1, requestId: 'mcp-big', name: 'big.bin', bytesBase64: big.toString('base64') } });
+    assert.equal(attached.isError, false);
+    const attachedAnswer = ok(answerOf(attached));
+    const listed = (attachedAnswer.snapshot as JobSnapshot).documents[0];
+    assert.equal(listed?.byteLength, limit);
+    assert.equal(listed?.sha256, sha256);
+    assert.deepEqual(attached.structuredContent, answerOf(attached), 'a small answer also carries structuredContent');
+
+    const read = await client.callTool({ name: 'document_read', arguments: { jobId, documentId: 'doc-mcp-big' } });
+    assert.equal(read.isError, false);
+    assert.equal(read.structuredContent, undefined, 'the large answer is sent once, as text');
+    const readAnswer = ok(answerOf(read));
+    assert.equal(readAnswer.sha256Verified, true);
+    assert.equal(Buffer.from(readAnswer.bytesBase64 as string, 'base64').equals(big), true);
+
+    // One byte over 8 MiB reaches the operation and is refused cleanly.
+    const over = await client.callTool({ name: 'document_attach', arguments: { jobId, baseRevision: 2, requestId: 'mcp-over', name: 'over.bin', bytesBase64: Buffer.alloc(limit + 1, 7).toString('base64') } });
+    assert.equal(over.isError, true);
+    refusedWith(answerOf(over), 'document_too_large');
+
+    // A request over the server's message limit is answered with a protocol error; the session stays open.
+    await assert.rejects(
+      client.callTool({ name: 'document_attach', arguments: { jobId, baseRevision: 2, requestId: 'mcp-huge', name: 'huge.bin', bytesBase64: 'A'.repeat(mcpStdioMessageLimit + 1024) } }),
+      (error: Error & { code?: number }) => error.code === -32600 && /limit/.test(error.message),
+    );
+    assert.match(stderr, /over this MCP server's 16777216-byte limit/);
+
+    // The same session keeps working, and nothing was saved by the refused requests.
+    const job = ok(answerOf(await client.callTool({ name: 'job_read', arguments: { jobId } })));
+    assert.equal(job.revision, 2);
+    assert.equal(closed, false);
+    assert.deepEqual(api.store.readJob(jobId)?.snapshot.documents.map((document) => document.id), ['doc-mcp-big']);
+  } finally {
+    await client.close();
+    await api.close();
+  }
+});
+
+test('the MCP stdio transport finds the request id at the end of a skipped message', () => {
+  assert.equal(trailingRequestId('..."params":{"arguments":{"x":"AAAA"}},"jsonrpc":"2.0","id":7}'), 7);
+  assert.equal(trailingRequestId('...,"jsonrpc":"2.0","id":"req-\\"9"}'), 'req-"9');
+  assert.equal(trailingRequestId('AAAAAAAAAAAAAAAA'), null);
 });

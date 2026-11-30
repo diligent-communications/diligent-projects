@@ -29,7 +29,7 @@ import {
 } from '../src/jobs/limits.ts';
 import { buildPacket, contractorChargeLabel, detailsReady, packetAmountLabels } from '../src/jobs/packet.ts';
 import { canonicalJson, type Actor, type HistoryEntry, type JobDocument, type JobSnapshot, type SubmitResult } from '../src/jobs/revision.ts';
-import { hashBytes, isStorageId, type ApplyResult, type JobStore } from './job-store.ts';
+import { hashBytes, isStorageId, type ApplyResult, type JobStore, type StagedDocument } from './job-store.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
 // Templates
@@ -359,31 +359,35 @@ export function decodeDocumentBase64(encoded: string): Buffer {
   return bytes;
 }
 
+/** A storage error from the job store's document writes, as the refusal the caller sees. */
+function documentStoreFailure(error: unknown, documentId: string): unknown {
+  if (error instanceof Error && error.message === 'document_write_unverified') {
+    return new OperationFailure('document_write_unverified', 'The stored file did not read back with the same bytes. It was not attached.');
+  }
+  if (error instanceof Error && error.message === 'document_id_exists') {
+    return new OperationFailure(
+      'document_id_exists',
+      `Document ${documentId} is already stored for this job with different bytes. Its file was not replaced. Use a new documentId.`,
+      { documentId },
+    );
+  }
+  return error;
+}
+
 /** Store a document's bytes. A document ID already stored with different bytes is refused, so retained evidence is never replaced. */
 export function storeDocument(store: JobStore, jobId: string, document: JobDocument, bytes: Buffer): JobDocument {
   try {
     return store.putDocument(jobId, document, bytes);
   } catch (error) {
-    if (error instanceof Error && error.message === 'document_write_unverified') {
-      throw new OperationFailure('document_write_unverified', 'The stored file did not read back with the same bytes. It was not attached.');
-    }
-    if (error instanceof Error && error.message === 'document_id_exists') {
-      throw new OperationFailure(
-        'document_id_exists',
-        `Document ${document.id} is already stored for this job with different bytes. Its file was not replaced. Use a new documentId.`,
-        { documentId: document.id },
-      );
-    }
-    throw error;
+    throw documentStoreFailure(error, document.id);
   }
 }
 
 /** The newest saved record of a document: on the latest revision, or else the latest earlier revision that listed it. */
-function listedDocument(store: JobStore, jobId: string, latest: { revision: number; snapshot: JobSnapshot }, documentId: string) {
-  const onLatest = latest.snapshot.documents.find((document) => document.id === documentId);
-  if (onLatest) return onLatest;
-  for (let revision = latest.revision - 1; revision >= 1; revision -= 1) {
-    const found = store.readRevision(jobId, revision)?.snapshot.documents.find((document) => document.id === documentId);
+function listedDocument(store: JobStore, jobId: string, documentId: string) {
+  // One read of the job's saved revisions, newest first.
+  for (const { snapshot } of store.readSnapshots(jobId)) {
+    const found = snapshot.documents.find((document) => document.id === documentId);
     if (found) return found;
   }
   return null;
@@ -395,7 +399,7 @@ export function verifiedDocument(store: JobStore, jobId: string, documentId: str
   const found = store.readDocument(jobId, documentId);
   if (!found) throw new OperationFailure('unknown_document', `Job ${jobId} has no stored document ${documentId}.`);
   const actual = { byteLength: found.bytes.length, sha256: hashBytes(found.bytes) };
-  const listed = listedDocument(store, jobId, job, documentId);
+  const listed = listedDocument(store, jobId, documentId);
   const records: Array<[string, JobDocument | null]> = [['stored record', found.document], ['job revision', listed]];
   for (const [source, record] of records) {
     if (!record) continue;
@@ -750,27 +754,48 @@ export const operations: readonly OperationDefinition[] = [
       const bytes = decodeDocumentBase64(input.bytesBase64 as string);
       const documentId = (input.documentId as string | undefined) ?? `doc-${input.requestId as string}`;
       if (!isStorageId(documentId)) invalid('documentId', 'is too long; give a shorter documentId or requestId');
-      // Hash outside the store's read-and-write step.
+      const jobId = input.jobId as string;
+      readJobOrThrow(context.store, jobId);
+      // Hash, write and read back outside the store's read-and-write step. The verified bytes wait in a temporary
+      // file; they take the document ID only once every check of the new snapshot has passed.
       const sha256 = hashBytes(bytes);
-      return revisionedWrite(context, 'document.attach', input, (current) => {
-        requireDetails(current, 'attach documents');
-        if (current.documents.some((document) => document.id === documentId)) {
-          throw new OperationFailure('document_exists', `Document ${documentId} is already on this job.`);
-        }
-        const document: JobDocument = {
-          id: documentId,
-          name: input.name as string,
-          mediaType: (input.mediaType as string | undefined) || 'application/octet-stream',
-          byteLength: bytes.length,
-          sha256,
-        };
-        // Refuses a document ID already stored with other bytes, such as one removed from the job earlier.
-        const stored = storeDocument(context.store, current.jobId, document, bytes);
-        if (stored.sha256 !== sha256 || stored.byteLength !== bytes.length) {
-          throw new OperationFailure('document_write_unverified', 'The stored file did not read back with the same bytes. It was not attached.');
-        }
-        return { ...current, documents: [...current.documents, { ...document, sha256: stored.sha256, byteLength: stored.byteLength }] };
-      });
+      let staged: StagedDocument;
+      try {
+        staged = context.store.stageDocument(jobId, documentId, bytes, sha256);
+      } catch (error) {
+        throw documentStoreFailure(error, documentId);
+      }
+      try {
+        return revisionedWrite(context, 'document.attach', input, (current) => {
+          requireDetails(current, 'attach documents');
+          if (current.documents.some((document) => document.id === documentId)) {
+            throw new OperationFailure('document_exists', `Document ${documentId} is already on this job.`);
+          }
+          const document: JobDocument = {
+            id: documentId,
+            name: input.name as string,
+            mediaType: (input.mediaType as string | undefined) || 'application/octet-stream',
+            byteLength: bytes.length,
+            sha256,
+          };
+          const next = { ...current, documents: [...current.documents, document] };
+          // A refused size saves nothing: the bytes are not stored and the document ID stays free.
+          checkSnapshotSize(next);
+          // Refuses a document ID already stored with other bytes, such as one removed from the job earlier.
+          let stored: JobDocument;
+          try {
+            stored = context.store.commitDocument(jobId, document, staged);
+          } catch (error) {
+            throw documentStoreFailure(error, documentId);
+          }
+          if (stored.sha256 !== sha256 || stored.byteLength !== bytes.length) {
+            throw new OperationFailure('document_write_unverified', 'The stored file did not read back with the same bytes. It was not attached.');
+          }
+          return next;
+        });
+      } finally {
+        staged.discard();
+      }
     },
   },
   {

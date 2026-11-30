@@ -23,7 +23,7 @@ import {
   type LocalRecord,
   type ServerJob,
 } from './revision.ts';
-import { adoptLatestApiCopy, documentRemovalResult, liveRecordAfterApiCheck, flushJob, persistRecord, recordNeedsSync, removeSavedDocument, resetSyncForTests, saveSyncRecord, useJobStorage } from './sync.ts';
+import { adoptLatestApiCopy, documentRemovalResult, isContentRefusal, liveRecordAfterApiCheck, flushJob, persistRecord, recordNeedsSync, refreshFromApi, removeSavedDocument, resetSyncForTests, saveSyncRecord, useJobStorage } from './sync.ts';
 
 const template = freezeTemplate(JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate);
 
@@ -1197,4 +1197,132 @@ test('a create answered with job_exists compares the saved job instead of failin
   assert.equal(quantityOf(done!.conflict!.serverSnapshot), 12);
   assert.equal(quantityOf(done!.snapshot), 10);
   assert.equal(done?.syncError, undefined);
+});
+
+/** A fake local API: GET reads the server job, POST is the app's sync write. */
+function fakeJobApi(server: { job: ServerJob }) {
+  globalThis.fetch = async (_url, init) => {
+    if (!init?.method || init.method === 'GET') return jsonResponse(200, { revision: server.job.revision, snapshot: server.job.snapshot });
+    const body = JSON.parse(String(init.body)) as { opId: string; baseRevision: number; snapshot: JobSnapshot };
+    const { job, result } = submitSnapshot(server.job, body, canonicalJson(body.snapshot));
+    server.job = job;
+    return jsonResponse(result.status === 'conflict' ? 409 : 200, result);
+  };
+}
+
+function agentWroteRevision5(jobId: string, start: JobSnapshot) {
+  const server = { job: { ...createServerJob(start), revision: 4 } };
+  server.job = submitSnapshot(server.job, { opId: 'agent-write', baseRevision: 4, snapshot: priced(jobId, 50) }, 'agent-hash').job;
+  assert.equal(server.job.revision, 5);
+  return server;
+}
+
+test('an edit that commits inside the refresh window is kept, and its sync meets the agent write as a conflict', async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  const jobId = 'SYN-REFRESH-RACE';
+  const start = priced(jobId, 10);
+  // The browser is synced at API revision 4; an agent has since saved revision 5.
+  const server = agentWroteRevision5(jobId, start);
+  fakeJobApi(server);
+  await memory.store.saveRecord(record(start, { saveState: 'synced', baseRevision: 4, localRevision: 4 }), 'sync');
+
+  // The person's edit commits after the refresh has inspected the stored record, just before the refresh saves.
+  let editedInWindow = false;
+  useJobStorage({
+    ...memory.store,
+    async saveRecord(next, purpose) {
+      if (next.baseRevision === 5 && next.pending == null && !editedInWindow) {
+        editedInWindow = true;
+        const stored = await memory.store.loadRecord(jobId);
+        const edited = await persistRecord(withLocalSnapshot(stored!, priced(jobId, 21)));
+        assert.equal(edited.stored, true);
+      }
+      return memory.store.saveRecord(next, purpose);
+    },
+  });
+
+  const refreshed = await refreshFromApi(jobId);
+  assert.equal(editedInWindow, true);
+  assert.equal(refreshed.status, 'skipped', 'the refresh is dropped, not merged over the edit');
+  const kept = await memory.store.loadRecord(jobId);
+  assert.equal(quantityOf(kept!.snapshot), 21);
+  assert.equal(kept?.baseRevision, 4, 'the edit stays on the base it was made on');
+  assert.ok(kept?.pending);
+
+  // The next sync does not silently revert the agent's write: it is a conflict showing both copies.
+  const synced = await flushJob(jobId);
+  assert.equal(server.job.revision, 5);
+  assert.equal(quantityOf(server.job.snapshot), 50);
+  assert.equal(synced?.conflict?.serverRevision, 5);
+  assert.equal(quantityOf(synced!.conflict!.serverSnapshot), 50);
+  assert.equal(quantityOf(synced!.snapshot), 21);
+});
+
+test('a refresh with no edit in the window still loads the newer API revision', async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const jobId = 'SYN-REFRESH-CLEAN';
+  const start = priced(jobId, 10);
+  fakeJobApi(agentWroteRevision5(jobId, start));
+  await memory.store.saveRecord(record(start, { saveState: 'synced', baseRevision: 4, localRevision: 4 }), 'sync');
+  const refreshed = await refreshFromApi(jobId);
+  assert.equal(refreshed.status, 'refreshed');
+  assert.equal(refreshed.record?.baseRevision, 5);
+  assert.equal(quantityOf((await memory.store.loadRecord(jobId))!.snapshot), 50);
+});
+
+test('a 409 details_required refusal releases the frozen copy, so restoring the field syncs cleanly', async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const jobId = 'SYN-DETAILS-409';
+  const start = priced(jobId, 10);
+  const server = { job: { ...createServerJob(start), revision: 4 } };
+  // The site address was cleared to retype it, and that copy was frozen as sent.
+  const blank = { ...start, siteLabel: '' };
+  await memory.store.saveRecord(record(blank, {
+    pending: { opId: 'op-blank', snapshot: blank, submitted: true },
+    saveState: 'local',
+    localRevision: 5,
+  }), 'sync');
+  const sent: string[] = [];
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body)) as { opId: string; baseRevision: number; snapshot: JobSnapshot };
+    sent.push(body.opId);
+    if (body.snapshot.siteLabel === '') {
+      return jsonResponse(409, { error: 'details_required', code: 'details_required', reason: 'Add the customer name and site address before you attach documents.' });
+    }
+    const { job, result } = submitSnapshot(server.job, body, canonicalJson(body.snapshot));
+    server.job = job;
+    return jsonResponse(result.status === 'conflict' ? 409 : 200, result);
+  };
+  const refused = await flushJob(jobId);
+  assert.equal(refused?.saveState, 'offline');
+  assert.equal(refused?.syncError, 'rejected');
+  assert.equal(refused?.conflict, null);
+  assert.equal(refused?.pending?.submitted, false, 'the refused copy is no longer frozen');
+  assert.notEqual(refused?.pending?.opId, 'op-blank');
+  assert.equal(server.job.revision, 4);
+
+  // The person restores the address; that edit replaces the refused copy and syncs under the new op ID.
+  const stored = await memory.store.loadRecord(jobId);
+  await persistRecord(withLocalSnapshot(stored!, { ...stored!.snapshot, siteLabel: '100 Synthetic Street' }));
+  const fixed = await flushJob(jobId);
+  assert.equal(fixed?.saveState, 'synced');
+  assert.equal(fixed?.baseRevision, 5);
+  assert.equal(server.job.snapshot.siteLabel, '100 Synthetic Street');
+  assert.deepEqual(sent.filter((opId) => opId === 'op-blank'), ['op-blank'], 'the refused copy is not resent');
+});
+
+test('only revision conflicts stay on the conflict path; other 409 refusals are content refusals', () => {
+  assert.equal(isContentRefusal(409, { error: 'details_required', code: 'details_required' }), true);
+  assert.equal(isContentRefusal(409, { error: 'document_id_exists', code: 'document_id_exists' }), true);
+  assert.equal(isContentRefusal(409, { error: 'stale_base_revision', code: 'stale_base_revision' }), false);
+  assert.equal(isContentRefusal(409, { status: 'conflict', reason: 'stale_base_revision' }), false);
+  assert.equal(isContentRefusal(409, { status: 'rejected', reason: 'op_id_content_mismatch' }), false);
+  assert.equal(isContentRefusal(400, { error: 'invalid_snapshot' }), true);
+  assert.equal(isContentRefusal(413, { error: 'payload_too_large' }), true);
+  assert.equal(isContentRefusal(503, { error: 'store_damaged' }), false);
 });

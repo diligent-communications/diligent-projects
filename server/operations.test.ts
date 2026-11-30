@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -416,3 +416,71 @@ test('the parity checklist in docs/AGENT_OPERATIONS.md lists exactly the catalog
     assert.equal(row.includes(`POST /api/operations/${operation.name}`), true, operation.name);
   }
 });
+
+test('an attach refused as job_too_large stores nothing and leaves its document ID free', () => withStore((store) => {
+  const call = caller(store);
+  const jobId = 'SYN-JOB-FULL';
+  ok(call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
+  const folder = join(store.directory, 'documents', jobId);
+  const filesInFolder = () => (existsSync(folder) ? readdirSync(folder).sort() : []);
+  // A job already at the 200-document limit (written straight to the store, as an older app could have saved it).
+  const listed = Array.from({ length: 200 }, (_, index) => ({ id: `doc-old-${index}`, name: 'old.txt', mediaType: 'text/plain', byteLength: 1, sha256: 'a'.repeat(64) }));
+  const full = { ...store.readJob(jobId)!.snapshot, documents: listed };
+  assert.equal(store.submit(jobId, { opId: 'op-full', baseRevision: 1, snapshot: full }, { actor: person, operation: 'test', at: 'now' }).status, 'accepted');
+
+  const bytes = Buffer.from('synthetic plan bytes');
+  const refusal = refused(call('document.attach', { jobId, baseRevision: 2, requestId: 'req-full', documentId: 'doc-new', name: 'plan.txt', bytesBase64: bytes.toString('base64') }), 'job_too_large');
+  assert.equal(httpStatus(refusal), 413);
+  assert.equal(store.readDocument(jobId, 'doc-new'), null, 'no bytes are stored under the refused document ID');
+  assert.deepEqual(filesInFolder(), [], 'no staged or partial file is left behind');
+  assert.equal(store.readJob(jobId)?.revision, 2);
+
+  // A stale base also leaves nothing behind.
+  refused(call('document.attach', { jobId, baseRevision: 1, requestId: 'req-stale', documentId: 'doc-new', name: 'plan.txt', bytesBase64: bytes.toString('base64') }), 'stale_base_revision');
+  assert.deepEqual(filesInFolder(), []);
+
+  // With room again, the same document ID takes different bytes: it was never burned.
+  assert.equal(store.submit(jobId, { opId: 'op-room', baseRevision: 2, snapshot: { ...full, documents: listed.slice(1) } }, { actor: person, operation: 'test', at: 'now' }).status, 'accepted');
+  const other = Buffer.from('different synthetic plan bytes');
+  const attached = ok(call('document.attach', { jobId, baseRevision: 3, requestId: 'req-room', documentId: 'doc-new', name: 'plan.txt', bytesBase64: other.toString('base64') }));
+  assert.equal(attached.revision, 4);
+  assert.equal(store.readDocument(jobId, 'doc-new')?.bytes.equals(other), true);
+  assert.deepEqual(filesInFolder(), ['doc-new', 'doc-new.json'], 'only the committed file and its record remain');
+  assert.equal(Buffer.from(ok(call('document.read', { jobId, documentId: 'doc-new' })).bytesBase64 as string, 'base64').equals(other), true);
+}));
+
+test('staged document bytes are verified outside the store write, and a failed check leaves no file', () => withStore((store) => {
+  const jobId = 'SYN-JOB-STAGE';
+  store.createJob(jobId, { jobId, customerName: 'Synthetic Customer', customerPhone: '', siteLabel: '100 Synthetic Street', templateId: 'rough-bid-starter', draft: null, documents: [] });
+  const folder = join(store.directory, 'documents', jobId);
+  const bytes = Buffer.from('synthetic bytes');
+  // A hash that does not match the bytes: the read-back check refuses it and removes the temporary file.
+  assert.throws(() => store.stageDocument(jobId, 'doc-bad', bytes, 'b'.repeat(64)), /document_write_unverified/);
+  assert.deepEqual(readdirSync(folder), []);
+  // A staged file that is discarded never takes its document ID.
+  const staged = store.stageDocument(jobId, 'doc-later', bytes, createHash('sha256').update(bytes).digest('hex'));
+  assert.equal(readdirSync(folder).length, 1);
+  staged.discard();
+  staged.discard();
+  assert.deepEqual(readdirSync(folder), []);
+  assert.equal(store.readDocument(jobId, 'doc-later'), null);
+  assert.throws(() => store.commitDocument(jobId, { id: 'doc-later', name: 'x', mediaType: 'text/plain', byteLength: bytes.length, sha256: staged.sha256 }, staged));
+}));
+
+test('document.read finds an earlier revision\'s record of a removed document from one read of the store', () => withStore((store) => {
+  const call = caller(store);
+  const jobId = 'SYN-JOB-HISTORY-READ';
+  ok(call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
+  ok(call('document.attach', { jobId, baseRevision: 1, requestId: 'req-plan', name: 'plan.txt', bytesBase64: Buffer.from('plan').toString('base64') }));
+  ok(call('document.remove', { jobId, baseRevision: 2, requestId: 'req-remove', documentId: 'doc-req-plan' }));
+  for (let index = 0; index < 5; index += 1) {
+    ok(call('job.update_details', { jobId, baseRevision: 3 + index, requestId: `req-phone-${index}`, customerPhone: `555-010${index}` }));
+  }
+  const counting = { ...store, readSnapshots: (id: string) => { reads += 1; return store.readSnapshots(id); }, readRevision: () => assert.fail('no per-revision reads') };
+  let reads = 0;
+  const read = ok(runOperation(counting, 'document.read', { jobId, documentId: 'doc-req-plan' }, agent));
+  assert.equal(read.onLatestRevision, false);
+  assert.equal(Buffer.from(read.bytesBase64 as string, 'base64').toString(), 'plan');
+  assert.equal(reads, 1);
+  assert.deepEqual(store.readSnapshots(jobId).map((item) => item.revision), [8, 7, 6, 5, 4, 3, 2, 1]);
+}));

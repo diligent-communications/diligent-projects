@@ -184,7 +184,9 @@ export async function handleApi(store: JobStore, request: IncomingMessage, respo
       }
       // The revisioned store write, with the snapshot checked against the saved job after the revision check.
       const result = saveAppSnapshot(store, jobId, { opId: body.opId, baseRevision: body.baseRevision, snapshot: body.snapshot }, appActor);
-      return sendJson(response, result.status === 'conflict' ? 409 : 200, result);
+      // As the catalog: a stale base or a reused op ID with any difference is 409, an unknown job 404.
+      const status = result.status === 'conflict' ? 409 : result.status === 'rejected' ? (result.reason === 'unknown_job' ? 404 : 409) : 200;
+      return sendJson(response, status, result);
     }
     if (parts[0] === 'api' && parts[1] === 'jobs' && parts[2] && parts[3] === 'documents' && parts.length === 4 && request.method === 'POST') {
       const jobId = decodeURIComponent(parts[2]);
