@@ -14,15 +14,16 @@ export function apiAddress(value: string | undefined): string | null {
   return /^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(candidate) ? candidate : null;
 }
 
-export function actorFrom(kind: string | undefined, label: string | undefined): Actor | null {
-  const actorKind = kind ?? 'agent';
-  if (actorKind !== 'agent' && actorKind !== 'person') return null;
+/** The CLI and MCP server always record their writes as an agent. Only the label is the caller's to choose. */
+export function agentActor(label: string | undefined): Actor | null {
   const trimmed = label?.trim();
   if (trimmed && trimmed.length > 120) return null;
-  return trimmed ? { kind: actorKind, label: trimmed } : { kind: actorKind };
+  return trimmed ? { kind: 'agent', label: trimmed } : { kind: 'agent' };
 }
 
 export async function callOperation(api: string, name: string, input: Record<string, unknown>, actor: Actor): Promise<OperationAnswer> {
+  // When the answer is lost, the write may still have been saved. The requestId lets the caller check, then retry safely.
+  const details = typeof input.requestId === 'string' ? { requestId: input.requestId } : undefined;
   let response: Response;
   try {
     response = await fetch(`${api}/api/operations/${encodeURIComponent(name)}`, {
@@ -36,7 +37,11 @@ export async function callOperation(api: string, name: string, input: Record<str
     return {
       ok: false,
       operation: name,
-      error: { code: 'api_unreachable', message: `The Projects local API did not answer at ${api}. Start it with "npm run api".` },
+      error: {
+        code: 'api_unreachable',
+        message: `The Projects local API did not answer at ${api}. Start it with "npm run api".${details ? ' The write may have been saved: read the job, then send it again with the same requestId.' : ''}`,
+        ...(details ? { details } : {}),
+      },
     };
   }
   try {
@@ -48,6 +53,10 @@ export async function callOperation(api: string, name: string, input: Record<str
   return {
     ok: false,
     operation: name,
-    error: { code: 'api_unreachable', message: `The Projects local API at ${api} answered ${response.status} without an operation result.` },
+    error: {
+      code: 'api_unreachable',
+      message: `The Projects local API at ${api} answered ${response.status} without an operation result.`,
+      ...(details ? { details } : {}),
+    },
   };
 }

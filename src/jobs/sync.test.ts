@@ -524,22 +524,22 @@ test('a phone edit during a same-tab document flush is saved without another-tab
   const flushing = flushJob(jobId, (record) => {
     if (record.baseRevision != null) progress.push(record.baseRevision);
   });
+  // The file is uploaded before the sync write that lists it, so the edit lands while the job is still at revision 4.
   await waitFor('upload', () => uploadStarted);
-  assert.equal(progress.includes(5), true);
+  assert.equal(progress.includes(5), false);
   const mid = await memory.store.loadRecord(jobId);
-  assert.equal(mid?.baseRevision, 5);
+  assert.equal(mid?.baseRevision, 4);
   assert.equal(mid?.writerId, 'tab-a');
   const phone = structuredClone(mid!.snapshot);
   phone.customerPhone = '555-0199';
   const typed = withLocalSnapshot({
     ...mid!,
-    baseRevision: 4,
     writerId: 'tab-a',
     expectedStoredRevision: mid!.localRevision,
   }, phone);
   const saved = await persistRecord(typed);
   assert.equal(saved.tabNotice, null);
-  assert.equal(saved.baseRevision, 5);
+  assert.equal(saved.baseRevision, 4);
   assert.equal(saved.snapshot.customerPhone, '555-0199');
   const other = await persistRecord(record({ ...phone, customerPhone: '555-0102' }, {
     localRevision: mid!.localRevision + 1,
@@ -550,26 +550,14 @@ test('a phone edit during a same-tab document flush is saved without another-tab
   assert.ok(other.tabNotice);
   assert.equal((await memory.store.loadRecord(jobId))?.snapshot.customerPhone, '555-0199');
   releaseUpload(jsonResponse(200, { document: withDocument.documents[0], copy: 'server' }));
-  const finished = await flushing;
-  assert.equal(finished?.tabNotice, null);
-  assert.equal(finished?.snapshot.customerPhone, '555-0199');
-  globalThis.fetch = async (_url, init) => {
-    const body = JSON.parse(String(init?.body)) as { opId?: string; baseRevision?: number };
-    return jsonResponse(200, {
-      status: 'accepted',
-      opId: body.opId,
-      baseRevision: body.baseRevision,
-      revision: Number(body.baseRevision) + 1,
-      contentHash: 'phone',
-      stable: true,
-    });
-  };
-  const done = await flushJob(jobId);
+  // One sync write then carries both the document and the phone edit.
+  const done = await flushing;
+  assert.equal(progress.includes(5), true);
   assert.equal(done?.tabNotice, null);
   assert.equal(done?.conflict, null);
   assert.equal(done?.pending, null);
   assert.equal(done?.snapshot.customerPhone, '555-0199');
-  assert.equal(done?.baseRevision, 6);
+  assert.equal(done?.baseRevision, 5);
   assert.equal(done?.documentSync['doc-plan'], 'server');
 });
 
@@ -1187,4 +1175,26 @@ test('the live-record check after the API answers only steps in when the stored 
   assert.equal(kept?.conflict?.serverRevision, 3);
   const resolved = { ...moved, conflict: null, saveState: 'synced' as const };
   assert.equal(liveRecordAfterApiCheck(captured, resolved, server), resolved);
+});
+
+test('a create answered with job_exists compares the saved job instead of failing the sync', async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const jobId = 'SYN-CREATE-EXISTS';
+  const mine = priced(jobId, 10);
+  await memory.store.saveRecord(record(mine, { baseRevision: null, localRevision: 1, saveState: 'local' }), 'sync');
+  const theirs = priced(jobId, 12);
+  const sent: JobSnapshot[] = [];
+  globalThis.fetch = async (_url, init) => {
+    sent.push((JSON.parse(String(init?.body)) as { snapshot: JobSnapshot }).snapshot);
+    return jsonResponse(409, { error: 'job_exists', created: false, revision: 3, snapshot: theirs });
+  };
+  const done = await flushJob(jobId);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0]?.documents, []);
+  assert.equal(done?.conflict?.serverRevision, 3);
+  assert.equal(quantityOf(done!.conflict!.serverSnapshot), 12);
+  assert.equal(quantityOf(done!.snapshot), 10);
+  assert.equal(done?.syncError, undefined);
 });

@@ -574,6 +574,9 @@ export function submitSnapshot(
   const entry: HistoryEntry = meta
     ? { opId: request.opId, revision, actor: meta.actor, operation: meta.operation, at: meta.at }
     : { opId: request.opId, revision };
+  // A job saved before revisions were kept has no snapshot of its latest revision yet; keep it so it stays readable.
+  const kept: Record<string, JobSnapshot> = { ...(job.snapshots ?? {}) };
+  if (!kept[job.revision]) kept[job.revision] = structuredClone(job.snapshot);
   return {
     job: {
       ...job,
@@ -581,7 +584,7 @@ export function submitSnapshot(
       snapshot: structuredClone(request.snapshot),
       operations: { ...job.operations, [request.opId]: { contentHash, ack } },
       history: [...job.history, entry],
-      snapshots: { ...(job.snapshots ?? {}), [revision]: structuredClone(request.snapshot) },
+      snapshots: { ...kept, [revision]: structuredClone(request.snapshot) },
     },
     result: ack,
   };

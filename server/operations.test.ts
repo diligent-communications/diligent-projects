@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -7,7 +8,7 @@ import type { EstimateTemplate } from '../src/estimate/model.ts';
 import { pinSavedRevision } from '../src/jobs/packet.ts';
 import type { Actor, JobSnapshot, LocalRecord } from '../src/jobs/revision.ts';
 import { createJobStore, type JobStore } from './job-store.ts';
-import { catalogView, httpStatus, operations, runOperation, type OperationAnswer } from './operations.ts';
+import { catalogView, httpStatus, operations, OperationFailure, runOperation, saveAppSnapshot, type OperationAnswer } from './operations.ts';
 
 const templateText = readFileSync(new URL('../src/estimate/template.json', import.meta.url), 'utf8');
 const templateOnDisk = JSON.parse(templateText) as EstimateTemplate;
@@ -56,7 +57,7 @@ test('the catalog lists every operation once, with its CLI command, MCP tool, HT
   assert.equal(new Set(tools).size, tools.length);
   assert.deepEqual(names.sort(), [
     'document.attach', 'document.read', 'document.remove', 'estimate.read', 'estimate.reconnect', 'estimate.set_manual_cost',
-    'estimate.set_quantity', 'estimate.start', 'job.create', 'job.read', 'job.save_snapshot', 'job.update_details',
+    'estimate.set_quantity', 'estimate.start', 'job.create', 'job.read', 'job.update_details',
     'preview.read', 'revision.read', 'template.read',
   ]);
   for (const entry of catalogView()) {
@@ -225,33 +226,193 @@ test('the preview of a saved revision is the app\'s pinned preview of that revis
   assert.equal((latest.labels as { contractorCharge: string }).contractorCharge, '$1,265.00');
 }));
 
-test('whole-snapshot saves are checked, keyed by the snapshot like the app\'s sync, and record who saved them', () => withStore((store) => {
+function appSave(store: JobStore, jobId: string, opId: string, baseRevision: number, snapshot: unknown) {
+  return saveAppSnapshot(store, jobId, { opId, baseRevision, snapshot }, person, () => 'x');
+}
+
+function appRefusal(run: () => unknown, code: string, reason?: RegExp) {
+  try {
+    run();
+  } catch (error) {
+    assert.ok(error instanceof OperationFailure, `expected an operation refusal, got ${String(error)}`);
+    assert.equal(error.code, code);
+    if (reason) assert.match(error.message, reason);
+    return;
+  }
+  assert.fail(`expected ${code}`);
+}
+
+test('whole-snapshot saves are not an agent operation', () => withStore((store) => {
   const call = caller(store);
-  const jobId = 'SYN-JOB-SNAP';
-  ok(call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
-  const current = ok(call('job.read', { jobId })).snapshot as JobSnapshot;
-  refused(call('job.save_snapshot', { jobId, baseRevision: 1, requestId: 'req-bad', snapshot: { ...current, jobId: 'OTHER' } }), 'invalid_input');
-  const badLine = {
-    ...current,
-    draft: {
-      jobId, templateId: 'rough-bid-starter', templateName: 'x', taxApplied: false,
-      lines: [{ lineId: 'materials', categoryId: 'c', name: 'n', unit: 'u', note: '', quantity: 1, unitCostCents: 1, markupBps: 0, manualCostCents: null, link: 'overridden' }],
-    },
-  };
-  refused(call('job.save_snapshot', { jobId, baseRevision: 1, requestId: 'req-bad-line', snapshot: badLine }), 'invalid_input');
-  const edited = { ...current, customerPhone: '555-0123' };
-  const saved = ok(call('job.save_snapshot', { jobId, baseRevision: 1, requestId: 'op-shared', snapshot: edited }));
-  assert.equal(saved.revision, 2);
-  // The app's sync route sending the same op ID and snapshot replays the same saved revision.
-  const viaApp = store.submit(jobId, { opId: 'op-shared', baseRevision: 1, snapshot: edited }, { actor: person, operation: 'job.save_snapshot', at: 'x' });
-  assert.equal(viaApp.status, 'accepted');
-  if (viaApp.status === 'accepted') assert.equal(viaApp.revision, 2);
-  // A person's save through the app is recorded as a person.
-  const personSave = store.submit(jobId, { opId: 'op-person', baseRevision: 2, snapshot: { ...edited, siteLabel: '200 Synthetic Street' } }, { actor: person, operation: 'job.save_snapshot', at: 'x' });
-  assert.equal(personSave.status, 'accepted');
-  const history = ok(call('job.read', { jobId })).history as Array<{ actor: Actor; revision: number }>;
-  assert.deepEqual(history.map((entry) => [entry.revision, entry.actor.kind]), [[2, 'agent'], [3, 'person']]);
+  ok(call('job.create', { jobId: 'SYN-JOB-SNAP', customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
+  const current = ok(call('job.read', { jobId: 'SYN-JOB-SNAP' })).snapshot as JobSnapshot;
+  refused(call('job.save_snapshot', { jobId: 'SYN-JOB-SNAP', baseRevision: 1, requestId: 'req-snap', snapshot: current }), 'unknown_operation');
+  assert.equal(ok(call('job.read', { jobId: 'SYN-JOB-SNAP' })).revision, 1);
   refused(call('no.such_operation', {}), 'unknown_operation');
-  refused(call('job.read', { jobId, extra: true }), 'invalid_input');
+  refused(call('job.read', { jobId: 'SYN-JOB-SNAP', extra: true }), 'invalid_input');
   refused(call('job.read', { jobId: 'MISSING-JOB' }), 'unknown_job');
 }));
+
+test('the app\'s sync write is held to the same rules as each single edit, after the revision check', () => withStore((store) => {
+  const call = caller(store);
+  const jobId = 'SYN-JOB-SYNC';
+  ok(call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '' }));
+  const blank = ok(call('job.read', { jobId })).snapshot as JobSnapshot;
+  refused(call('estimate.start', { jobId, baseRevision: 1, requestId: 'r2' }), 'details_required');
+  ok(call('job.update_details', { jobId, baseRevision: 1, requestId: 'req-site', siteLabel: '100 Synthetic Street' }));
+  ok(call('estimate.start', { jobId, baseRevision: 2, requestId: 'req-start' }));
+  const current = ok(call('job.read', { jobId })).snapshot as JobSnapshot;
+  const draft = current.draft!;
+
+  // Structure: unknown fields at any level, a foreign job ID and malformed values are refused before anything is read.
+  appRefusal(() => appSave(store, jobId, 'op-1', 3, { ...current, extra: 1 }), 'invalid_input', /extra is not a snapshot field/);
+  appRefusal(() => appSave(store, jobId, 'op-1', 3, { ...current, jobId: 'OTHER' }), 'invalid_input');
+  appRefusal(() => appSave(store, jobId, 'op-1', 3, { ...current, draft: { ...draft, extra: 1 } }), 'invalid_input', /not a draft field/);
+  appRefusal(() => appSave(store, jobId, 'op-1', 3, { ...current, draft: { ...draft, lines: [{ ...draft.lines[0], color: 'red' }, ...draft.lines.slice(1)] } }), 'invalid_input', /not a line field/);
+  appRefusal(() => appSave(store, jobId, 'op-1', 3, { ...current, customerName: 'x'.repeat(501) }), 'invalid_input', /at most 500/);
+
+  // Content: the template, its fixed line values, the estimate range and stored document bytes.
+  const changeLine = (patch: Record<string, unknown>) => ({ ...current, draft: { ...draft, lines: [{ ...draft.lines[0]!, ...patch }, ...draft.lines.slice(1)] } });
+  appRefusal(() => appSave(store, jobId, 'op-1', 3, { ...current, templateId: 'no-such-template' }), 'invalid_input', /not a known template/);
+  appRefusal(() => appSave(store, jobId, 'op-1', 3, changeLine({ unitCostCents: 1 })), 'invalid_input', /unitCostCents must match the template/);
+  appRefusal(() => appSave(store, jobId, 'op-1', 3, changeLine({ markupBps: 0 })), 'invalid_input', /markupBps must match the template/);
+  appRefusal(() => appSave(store, jobId, 'op-1', 3, changeLine({ name: 'Renamed' })), 'invalid_input', /name must match the template/);
+  appRefusal(() => appSave(store, jobId, 'op-1', 3, { ...current, draft: { ...draft, lines: draft.lines.slice(1) } }), 'invalid_input', /template lines/);
+  const doors = (quantity: number, link: 'calculated' | 'overridden') => ({
+    ...current,
+    draft: { ...draft, lines: draft.lines.map((item) => item.lineId === 'exterior-doors' ? { ...item, quantity, manualCostCents: 100, link } : item) },
+  });
+  appRefusal(() => appSave(store, jobId, 'op-1', 3, doors(20_000_000, 'calculated')), 'invalid_input', /outside the range/);
+  const unstored = { id: 'doc-unstored', name: 'plan.txt', mediaType: 'text/plain', byteLength: 4, sha256: 'a'.repeat(64) };
+  appRefusal(() => appSave(store, jobId, 'op-1', 3, { ...current, documents: [unstored] }), 'invalid_input', /already stored on the local API/);
+  assert.equal(ok(call('job.read', { jobId })).revision, 3);
+
+  // A stale base is a conflict even when the content would also be refused, so the app can recover.
+  const stale = appSave(store, jobId, 'op-stale', 2, doors(20_000_000, 'calculated'));
+  assert.equal(stale.status, 'conflict');
+
+  // Starting an estimate needs the customer name and site address, as Start estimate does.
+  const otherJob = 'SYN-JOB-SYNC-2';
+  ok(call('job.create', { jobId: otherJob, customerName: 'Synthetic Customer' }));
+  const other = ok(call('job.read', { jobId: otherJob })).snapshot as JobSnapshot;
+  appRefusal(() => appSave(store, otherJob, 'op-early', 1, { ...other, draft: { ...draft, jobId: otherJob } }), 'details_required');
+  assert.equal(blank.draft, null);
+
+  // A valid save is accepted and recorded as a person; the same op ID and snapshot replays it.
+  const edited = doors(2, 'overridden');
+  const saved = appSave(store, jobId, 'op-person', 3, edited);
+  assert.equal(saved.status, 'accepted');
+  const replay = appSave(store, jobId, 'op-person', 3, edited);
+  assert.equal(replay.status, 'accepted');
+  if (replay.status === 'accepted') assert.equal(replay.revision, 4);
+  const history = ok(call('job.read', { jobId })).history as Array<{ actor: Actor; revision: number; operation: string }>;
+  assert.deepEqual(history.at(-1), { revision: 4, actor: person, operation: 'app.sync_snapshot', requestId: 'op-person', at: 'x' });
+}));
+
+test('an 8 MB attachment is stored and read back, and anything larger is refused', () => withStore((store) => {
+  const call = caller(store);
+  const jobId = 'SYN-JOB-BIG';
+  ok(call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
+  const limit = 8 * 1024 * 1024;
+  const big = Buffer.alloc(limit, 7);
+  big[0] = 1;
+  big[limit - 1] = 255;
+  const attached = ok(call('document.attach', { jobId, baseRevision: 1, requestId: 'req-big', name: 'big.bin', bytesBase64: big.toString('base64') }));
+  assert.equal((attached.snapshot as JobSnapshot).documents[0]?.byteLength, limit);
+  const readBack = ok(call('document.read', { jobId, documentId: 'doc-req-big' }));
+  assert.equal(Buffer.from(readBack.bytesBase64 as string, 'base64').equals(big), true);
+  const over = Buffer.alloc(limit + 1, 7);
+  const refusal = refused(call('document.attach', { jobId, baseRevision: 2, requestId: 'req-over', name: 'over.bin', bytesBase64: over.toString('base64') }), 'document_too_large');
+  assert.equal(httpStatus(refusal), 413);
+  refused(call('document.attach', { jobId, baseRevision: 2, requestId: 'req-far-over', name: 'over.bin', bytesBase64: 'A'.repeat(12_000_000) }), 'document_too_large');
+  // Long text that is not base64 is refused as input, not as a crash.
+  refused(call('document.attach', { jobId, baseRevision: 2, requestId: 'req-bad-long', name: 'bad.bin', bytesBase64: `${'A'.repeat(8_000_000)}!AAA` }), 'invalid_input');
+  refused(call('document.attach', { jobId, baseRevision: 2, requestId: 'req-pad', name: 'bad.bin', bytesBase64: 'AA=A' }), 'invalid_input');
+  assert.equal(ok(call('job.read', { jobId })).revision, 2);
+}));
+
+test('reconnecting a line refuses a calculated cost outside the stored range', () => withStore((store) => {
+  const call = caller(store);
+  const jobId = 'SYN-JOB-RANGE';
+  ok(call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
+  ok(call('estimate.start', { jobId, baseRevision: 1, requestId: 'req-start' }));
+  ok(call('estimate.set_manual_cost', { jobId, baseRevision: 2, requestId: 'req-manual', lineId: 'exterior-doors', manualCostCents: 100 }));
+  // Accepted: the manual cost is used, so the stored amount is in range.
+  ok(call('estimate.set_quantity', { jobId, baseRevision: 3, requestId: 'req-huge', lineId: 'exterior-doors', quantity: 20_000_000 }));
+  const before = ok(call('job.read', { jobId }));
+  refused(call('estimate.reconnect', { jobId, baseRevision: 4, requestId: 'req-reconnect', lineId: 'exterior-doors' }), 'amount_out_of_range');
+  assert.deepEqual(ok(call('job.read', { jobId })), before);
+  const helper = ok(call('estimate.read', { jobId }));
+  assert.equal(line(helper, 'exterior-doors').helper, 'disconnected');
+}));
+
+test('a requestId reused with another base revision, input or actor is refused', () => withStore((store) => {
+  const call = caller(store);
+  const jobId = 'SYN-JOB-REUSE';
+  ok(call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
+  ok(call('job.update_details', { jobId, baseRevision: 1, requestId: 'req-phone', customerPhone: '555-0100' }));
+  ok(call('job.update_details', { jobId, baseRevision: 2, requestId: 'req-other', customerPhone: '555-0101' }));
+  // Same operation and inputs on a newer base: a different request, not a replay.
+  const reused = refused(call('job.update_details', { jobId, baseRevision: 3, requestId: 'req-phone', customerPhone: '555-0100' }), 'request_id_reused');
+  assert.equal(httpStatus(reused), 409);
+  refused(caller(store, { kind: 'agent', label: 'Another agent' })('job.update_details', { jobId, baseRevision: 1, requestId: 'req-phone', customerPhone: '555-0100' }), 'request_id_reused');
+  assert.equal(ok(call('job.update_details', { jobId, baseRevision: 1, requestId: 'req-phone', customerPhone: '555-0100' })).replayed, true);
+  assert.equal(ok(call('job.read', { jobId })).revision, 3);
+  refused(call('job.update_details', { jobId, baseRevision: 3, requestId: 'req-long', customerName: 'x'.repeat(501) }), 'invalid_input');
+}));
+
+test('a removed document ID cannot be reused for different bytes, so earlier revisions keep their file', () => withStore((store) => {
+  const call = caller(store);
+  const jobId = 'SYN-JOB-REUSE-DOC';
+  ok(call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
+  const original = Buffer.from('original plan');
+  ok(call('document.attach', { jobId, baseRevision: 1, requestId: 'req-a', documentId: 'doc-plan', name: 'plan.txt', bytesBase64: original.toString('base64') }));
+  ok(call('document.remove', { jobId, baseRevision: 2, requestId: 'req-rm', documentId: 'doc-plan' }));
+  const replaced = refused(call('document.attach', {
+    jobId, baseRevision: 3, requestId: 'req-b', documentId: 'doc-plan', name: 'plan.txt', bytesBase64: Buffer.from('different plan').toString('base64'),
+  }), 'document_id_exists');
+  assert.equal(httpStatus(replaced), 409);
+  assert.equal(ok(call('job.read', { jobId })).revision, 3);
+  const kept = ok(call('document.read', { jobId, documentId: 'doc-plan' }));
+  assert.equal(Buffer.from(kept.bytesBase64 as string, 'base64').equals(original), true);
+  assert.equal(kept.onLatestRevision, false);
+  // The same bytes again are the same file, so attaching them back is allowed.
+  ok(call('document.attach', { jobId, baseRevision: 3, requestId: 'req-c', documentId: 'doc-plan', name: 'plan.txt', bytesBase64: original.toString('base64') }));
+  // The app's upload route shares the rule.
+  assert.throws(() => store.putDocument(jobId, { id: 'doc-plan', name: 'plan.txt', mediaType: 'text/plain', byteLength: 0, sha256: '' }, Buffer.from('other')), /document_id_exists/);
+}));
+
+test('document.read refuses bytes that do not match the stored record or the job\'s record', () => withStore((store) => {
+  const call = caller(store);
+  const jobId = 'SYN-JOB-INTEGRITY';
+  ok(call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
+  ok(call('document.attach', { jobId, baseRevision: 1, requestId: 'req-a', documentId: 'doc-plan', name: 'plan.txt', bytesBase64: Buffer.from('plan').toString('base64') }));
+  const folder = join(store.directory, 'documents', jobId);
+  // Same length, different bytes.
+  writeFileSync(join(folder, 'doc-plan'), 'PLAN');
+  const changed = refused(call('document.read', { jobId, documentId: 'doc-plan' }), 'document_integrity_mismatch');
+  assert.equal(httpStatus(changed), 500);
+  if (!changed.ok) assert.equal(changed.error.details?.source, 'stored record');
+  // The stored record rewritten to match the new bytes still disagrees with the job's saved record.
+  const sha = (text: string) => createHash('sha256').update(text).digest('hex');
+  writeFileSync(join(folder, 'doc-plan.json'), JSON.stringify({ id: 'doc-plan', name: 'plan.txt', mediaType: 'text/plain', byteLength: 4, sha256: sha('PLAN') }));
+  const listed = refused(call('document.read', { jobId, documentId: 'doc-plan' }), 'document_integrity_mismatch');
+  if (!listed.ok) assert.equal(listed.error.details?.source, 'job revision');
+  // A shorter file is refused by length as well.
+  writeFileSync(join(folder, 'doc-plan'), 'pla');
+  refused(call('document.read', { jobId, documentId: 'doc-plan' }), 'document_integrity_mismatch');
+}));
+
+test('the parity checklist in docs/AGENT_OPERATIONS.md lists exactly the catalog, with its CLI command and MCP tool', () => {
+  const doc = readFileSync(new URL('../docs/AGENT_OPERATIONS.md', import.meta.url), 'utf8');
+  const rows = doc.split('\n').filter((row) => /^\| `[a-z_.]+` \|/.test(row));
+  const listed = rows.map((row) => /^\| `([a-z_.]+)` \|/.exec(row)?.[1]);
+  assert.deepEqual(listed.sort(), operations.map((operation) => operation.name).sort());
+  for (const operation of operations) {
+    const row = rows.find((item) => item.startsWith(`| \`${operation.name}\` |`)) ?? '';
+    assert.match(row, new RegExp(`\| ${operation.access} \|`));
+    assert.equal(row.includes(`\`projects ${operation.name}`), true, operation.name);
+    assert.equal(row.includes(`\`${operation.tool}\``), true, operation.name);
+    assert.equal(row.includes(`POST /api/operations/${operation.name}`), true, operation.name);
+  }
+});

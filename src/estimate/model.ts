@@ -158,7 +158,8 @@ export function setManualCost(draft: EstimateDraft, lineId: string, manualCostCe
 }
 
 export function reconnect(draft: EstimateDraft, lineId: string): EstimateDraft {
-  return replaceLine(draft, lineId, { link: 'calculated' });
+  // The calculated cost may be outside the stored range even when the manual cost was not, so check it like any edit.
+  return assertStoredLine(replaceLine(draft, lineId, { link: 'calculated' }), lineId);
 }
 
 export function chargeBeforeTaxCents(costCents: number, markupBps: number): number {

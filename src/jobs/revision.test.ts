@@ -329,3 +329,15 @@ test('an idle tab takes a broadcast that only advanced the synced base revision'
   assert.equal(refreshed.tabNotice?.baseRevision, 5);
   assert.equal(refreshed.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 33);
 });
+
+test('the first write to a job saved before revisions were kept keeps its prior latest snapshot readable', () => {
+  const before = snapshot('SYN-LEGACY', 10);
+  const legacy = { ...createServerJob(before), revision: 3 };
+  delete legacy.snapshots;
+  const after = snapshot('SYN-LEGACY', 11);
+  const { job, result } = submitSnapshot(legacy, { opId: 'op-legacy', baseRevision: 3, snapshot: after }, 'hash');
+  assert.equal(result.status, 'accepted');
+  assert.deepEqual(job.snapshots?.[3], before);
+  assert.deepEqual(job.snapshots?.[4], after);
+  assert.equal(job.snapshots?.[1], undefined);
+});

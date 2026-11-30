@@ -133,7 +133,99 @@ test('the operations route runs the catalog with a named actor, and the app rout
     assert.equal(answer.ok, true);
     assert.equal(answer.result.revision, 2);
     assert.deepEqual(answer.result.createdBy, { kind: 'person' });
-    assert.deepEqual(answer.result.history.map((entry) => [entry.actor.kind, entry.operation]), [['person', 'job.save_snapshot']]);
+    assert.deepEqual(answer.result.history.map((entry) => [entry.actor.kind, entry.operation]), [['person', 'app.sync_snapshot']]);
+  } finally {
+    server.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('the app routes share the operation rules and keep the shapes the app reads', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-local-api-'));
+  const store = createJobStore(directory);
+  const server = createServer((request, response) => {
+    handleApi(store, request, response).catch(() => {
+      response.writeHead(500, { 'content-type': 'application/json' });
+      response.end('{}');
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  const base = `http://127.0.0.1:${address && typeof address === 'object' ? address.port : 0}`;
+  const post = async (path: string, body: unknown) => {
+    const response = await fetch(`${base}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: typeof body === 'string' ? body : JSON.stringify(body) });
+    return { status: response.status, body: await response.json() as Record<string, unknown> };
+  };
+  try {
+    // Create: the same create replays with 200; a different create for an existing job is job_exists with the saved job.
+    const first = await post('/api/jobs', { jobId: 'SYN-JOB-1', snapshot: snapshot('Synthetic Customer') });
+    assert.equal(first.status, 200);
+    assert.equal(first.body.created, true);
+    const again = await post('/api/jobs', { jobId: 'SYN-JOB-1', snapshot: snapshot('Synthetic Customer') });
+    assert.equal(again.status, 200);
+    assert.equal(again.body.created, false);
+    const different = await post('/api/jobs', { jobId: 'SYN-JOB-1', snapshot: snapshot('Someone Else') });
+    assert.equal(different.status, 409);
+    assert.equal(different.body.error, 'job_exists');
+    assert.equal((different.body.snapshot as JobSnapshot).customerName, 'Synthetic Customer');
+    assert.equal(different.body.revision, 1);
+    const unknownField = await post('/api/jobs', { jobId: 'SYN-JOB-2', snapshot: { ...snapshot('x'), jobId: 'SYN-JOB-2', extra: true } });
+    assert.equal(unknownField.status, 400);
+    assert.equal(unknownField.body.error, 'invalid_snapshot');
+    assert.equal(store.readJob('SYN-JOB-2'), null);
+
+    // Sync: a missing base revision is a precondition failure; a malformed one is refused.
+    const missingBase = await post('/api/jobs/SYN-JOB-1/draft', { opId: 'op-1', snapshot: snapshot('Synthetic Customer Two') });
+    assert.equal(missingBase.status, 428);
+    assert.equal(missingBase.body.error, 'base_revision_required');
+    const textBase = await post('/api/jobs/SYN-JOB-1/draft', { opId: 'op-1', baseRevision: '1', snapshot: snapshot('Synthetic Customer Two') });
+    assert.equal(textBase.status, 400);
+    // A listed document must already be stored; a stale base is reported as a conflict first.
+    const unstored = { ...snapshot('Synthetic Customer'), documents: [{ id: 'doc-plan', name: 'plan.txt', mediaType: 'text/plain', byteLength: 4, sha256: 'a'.repeat(64) }] };
+    const refusedDoc = await post('/api/jobs/SYN-JOB-1/draft', { opId: 'op-2', baseRevision: 1, snapshot: unstored });
+    assert.equal(refusedDoc.status, 400);
+    assert.equal(refusedDoc.body.error, 'invalid_snapshot');
+    const staleDoc = await post('/api/jobs/SYN-JOB-1/draft', { opId: 'op-3', baseRevision: 9, snapshot: unstored });
+    assert.equal(staleDoc.status, 409);
+    assert.equal(staleDoc.body.status, 'conflict');
+
+    // Documents: the job must exist, base64 is strict, and a stored ID never takes different bytes.
+    const plan = { id: 'doc-plan', name: 'plan.txt', mediaType: 'text/plain', byteLength: 4, sha256: '' };
+    assert.equal((await post('/api/jobs/NO-JOB/documents', { document: plan, bytesBase64: Buffer.from('plan').toString('base64') })).status, 404);
+    const badBase64 = await post('/api/jobs/SYN-JOB-1/documents', { document: plan, bytesBase64: 'cGxh bg==' });
+    assert.equal(badBase64.status, 400);
+    assert.equal(badBase64.body.error, 'invalid_input');
+    const uploaded = await post('/api/jobs/SYN-JOB-1/documents', { document: plan, bytesBase64: Buffer.from('plan').toString('base64') });
+    assert.equal(uploaded.status, 200);
+    const storedPlan = uploaded.body.document as { sha256: string; byteLength: number };
+    assert.equal((await post('/api/jobs/SYN-JOB-1/documents', { document: plan, bytesBase64: Buffer.from('plan').toString('base64') })).status, 200);
+    const overwrite = await post('/api/jobs/SYN-JOB-1/documents', { document: plan, bytesBase64: Buffer.from('other').toString('base64') });
+    assert.equal(overwrite.status, 409);
+    assert.equal(overwrite.body.error, 'document_id_exists');
+    // Once stored, the document can be listed.
+    const listed = await post('/api/jobs/SYN-JOB-1/draft', { opId: 'op-4', baseRevision: 1, snapshot: { ...snapshot('Synthetic Customer'), documents: [{ ...plan, ...storedPlan }] } });
+    assert.equal(listed.status, 200);
+    assert.equal(listed.body.revision, 2);
+
+    // An 8 MB attachment fits the operations route; a body over the limit gets a structured 413, not a dropped connection.
+    const big = Buffer.alloc(8 * 1024 * 1024, 3);
+    const attached = await post('/api/operations/document.attach', {
+      input: { jobId: 'SYN-JOB-1', baseRevision: 2, requestId: 'req-big', name: 'big.bin', bytesBase64: big.toString('base64') },
+      actor: { kind: 'agent' },
+    });
+    assert.equal(attached.status, 200, JSON.stringify(attached.body).slice(0, 200));
+    const tooBig = await post('/api/operations/document.attach', {
+      input: { jobId: 'SYN-JOB-1', baseRevision: 3, requestId: 'req-too-big', name: 'big.bin', bytesBase64: Buffer.alloc(9 * 1024 * 1024, 3).toString('base64') },
+      actor: { kind: 'agent' },
+    });
+    assert.equal(tooBig.status, 413);
+    assert.deepEqual((tooBig.body.error as { code: string }).code, 'payload_too_large');
+    assert.equal(tooBig.body.ok, false);
+    const tooBigDraft = await post('/api/jobs/SYN-JOB-1/draft', `{"opId":"op-big","baseRevision":3,"snapshot":"${'x'.repeat(1_100_000)}"}`);
+    assert.equal(tooBigDraft.status, 413);
+    assert.equal(tooBigDraft.body.error, 'payload_too_large');
+    assert.equal(store.readJob('SYN-JOB-1')?.revision, 3);
   } finally {
     server.close();
     rmSync(directory, { recursive: true, force: true });

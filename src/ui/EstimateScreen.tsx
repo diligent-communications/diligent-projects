@@ -135,6 +135,7 @@ export function EstimateScreen({
   }
 
   function reconnectLine(lineId: string) {
+    // Throws, changing nothing, when the calculated cost is outside the stored range; the helper shows why.
     onChange((current) => reconnect(current, lineId));
     dropManualText(lineId);
   }
@@ -305,6 +306,17 @@ function EstimateHelper({
     }
   }
 
+  function reconnectClick() {
+    try {
+      onReconnect(row.lineId);
+      setManualError('');
+    } catch (error) {
+      setManualError(error instanceof EstimateInputError && error.code === 'amount_out_of_range'
+        ? 'The calculated cost is outside the range this estimate can store. The line keeps its manual cost.'
+        : 'The line was not reconnected.');
+    }
+  }
+
   return (
     <aside
       className={overridden ? 'estimate-helper is-overridden' : 'estimate-helper'}
@@ -352,7 +364,7 @@ function EstimateHelper({
       {unapplied && !manualError ? <p className="field-pending" role="status">Not applied yet. Press Enter or Use manual cost.</p> : null}
       <div className="helper-actions">
         <button type="button" onClick={commit}>Use manual cost</button>
-        <button type="button" onClick={() => onReconnect(row.lineId)} disabled={!overridden}>
+        <button type="button" onClick={reconnectClick} disabled={!overridden}>
           Reconnect
         </button>
       </div>

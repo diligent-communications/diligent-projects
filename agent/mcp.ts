@@ -11,7 +11,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { jsonSchema, operations, type OperationAnswer } from '../server/operations.ts';
 import type { Actor } from '../src/jobs/revision.ts';
-import { actorFrom, apiAddress, callOperation } from './client.ts';
+import { agentActor, apiAddress, callOperation } from './client.ts';
 
 /** The tool list: one tool per catalog operation, with the operation's own input schema. */
 export function toolList() {
@@ -23,7 +23,7 @@ export function toolList() {
     annotations: {
       title: operation.title,
       readOnlyHint: operation.access === 'read',
-      destructiveHint: operation.name === 'document.remove' || operation.name === 'job.save_snapshot',
+      destructiveHint: operation.name === 'document.remove',
       idempotentHint: operation.access === 'read' || operation.revisioned || operation.name === 'job.create',
       openWorldHint: false,
     },
@@ -66,7 +66,7 @@ export async function main(argv: string[], env: Record<string, string | undefine
     process.exitCode = 2;
     return;
   }
-  const actor = actorFrom('agent', flag(argv, 'actor-label') ?? env.PROJECTS_ACTOR_LABEL ?? 'MCP agent');
+  const actor = agentActor(flag(argv, 'actor-label') ?? env.PROJECTS_ACTOR_LABEL ?? 'MCP agent');
   if (!actor) {
     process.stderr.write('projects mcp: --actor-label must be at most 120 characters.\n');
     process.exitCode = 2;

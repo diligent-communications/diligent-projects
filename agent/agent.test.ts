@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,9 +13,11 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { createJobStore } from '../server/job-store.ts';
 import { handleApi } from '../server/local-api.ts';
 import { operations, type OperationAnswer } from '../server/operations.ts';
-import type { EstimateTemplate } from '../src/estimate/model.ts';
+import { deriveDraft, type EstimateTemplate } from '../src/estimate/model.ts';
+import { createMemoryStore } from '../src/jobs/memory-store.ts';
 import { pinSavedRevision } from '../src/jobs/packet.ts';
-import type { Actor, JobSnapshot, LocalRecord } from '../src/jobs/revision.ts';
+import { saveStatusText, withLocalSnapshot, type Actor, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
+import { flushJob, persistRecord, refreshFromApi, resetSyncForTests, useJobStorage } from '../src/jobs/sync.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const planPath = join(root, 'checks', 'fixtures', 'synthetic-plan.txt');
@@ -169,8 +172,9 @@ async function syntheticJob(call: Call, jobId: string, label: string, attach: (i
   ok(await run('document.attach', { jobId, baseRevision: 8, requestId: `${jobId}-extra`, name: 'extra.txt', bytesBase64: Buffer.from('extra').toString('base64') }));
   ok(await run('document.remove', { jobId, baseRevision: 9, requestId: `${jobId}-remove`, documentId: `doc-${jobId}-extra` }));
   const current = ok(await run('job.read', { jobId })).snapshot as JobSnapshot;
-  const snapshotSave = ok(await run('job.save_snapshot', { jobId, baseRevision: 10, requestId: `${jobId}-snapshot`, snapshot: { ...current, siteLabel: '101 Synthetic Street' } }));
-  assert.equal(snapshotSave.revision, 11);
+  assert.equal(current.documents.length, 1);
+  const siteSave = ok(await run('job.update_details', { jobId, baseRevision: 10, requestId: `${jobId}-site`, siteLabel: '101 Synthetic Street' }));
+  assert.equal(siteSave.revision, 11);
 
   // 5. Every revision names this agent.
   const job = ok(await run('job.read', { jobId }));
@@ -193,7 +197,8 @@ async function syntheticJob(call: Call, jobId: string, label: string, attach: (i
 test('an agent runs the synthetic Estimate job through the CLI, and its preview is the app\'s', async () => {
   const api = await startApi();
   try {
-    const env = { PROJECTS_API: api.api, PROJECTS_ACTOR_LABEL: 'Synthetic CLI agent' };
+    // PROJECTS_ACTOR_KIND is not an option: every write below must still be recorded as an agent.
+    const env = { PROJECTS_API: api.api, PROJECTS_ACTOR_LABEL: 'Synthetic CLI agent', PROJECTS_ACTOR_KIND: 'person' };
     const call: Call = async (operation, input) => {
       const result = await runProjects([operation, '--input', JSON.stringify(input)], env);
       const answer = JSON.parse(result.stdout) as OperationAnswer;
@@ -233,7 +238,7 @@ test('an agent runs the synthetic Estimate job through the CLI, and its preview 
     assert.equal(last?.revision, 12);
     assert.equal(last?.requestId, 'op-app-edit');
     assert.deepEqual(last?.actor, { kind: 'person' });
-    assert.equal(last?.operation, 'job.save_snapshot');
+    assert.equal(last?.operation, 'app.sync_snapshot');
 
     // Usage errors never reach the API: unknown inputs, a fractional quantity, and a non-loopback address.
     const unknownFlag = await runProjects(['job.read', '--jobId', 'SYN-JOB-CLI', '--nope', '1'], env);
@@ -246,6 +251,25 @@ test('an agent runs the synthetic Estimate job through the CLI, and its preview 
     const missingBase = await runProjects(['estimate.set_quantity', '--jobId', 'SYN-JOB-CLI', '--lineId', 'carpet', '--quantity', '0'], env);
     assert.equal(missingBase.code, 1);
     assert.equal((JSON.parse(missingBase.stdout) as { error: { code: string } }).error.code, 'base_revision_required');
+
+    // The CLI cannot record a write as a person.
+    const asPerson = await runProjects(['job.update_details', '--jobId', 'SYN-JOB-CLI', '--baseRevision', '12', '--customerPhone', '555-0111', '--actor-kind', 'person'], env);
+    assert.equal(asPerson.code, 2);
+    assert.equal(ok(await call('job.read', { jobId: 'SYN-JOB-CLI' })).revision, 12);
+    const agentWrite = ok(await call('job.update_details', { jobId: 'SYN-JOB-CLI', baseRevision: 12, requestId: 'cli-agent-write', customerPhone: '555-0111' }));
+    assert.deepEqual((agentWrite.history as { actor: Actor }).actor, { kind: 'agent', label: 'Synthetic CLI agent' });
+
+    // A file over the request limit gets a structured refusal, not "the API did not answer".
+    const scratch = mkdtempSync(join(tmpdir(), 'projects-cli-'));
+    try {
+      const bigPath = join(scratch, 'too-big.bin');
+      writeFileSync(bigPath, Buffer.alloc(9 * 1024 * 1024, 1));
+      const tooBig = await runProjects(['document.attach', '--jobId', 'SYN-JOB-CLI', '--baseRevision', '13', '--file', bigPath], env);
+      assert.equal(tooBig.code, 1);
+      assert.equal((JSON.parse(tooBig.stdout) as { error: { code: string } }).error.code, 'payload_too_large');
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
 
     const help = await runProjects(['help'], env);
     assert.equal(help.code, 0);
@@ -295,6 +319,194 @@ test('an agent runs the synthetic Estimate job through the MCP server, and its p
     assert.equal(unknown.isError, true);
   } finally {
     await client.close();
+    await api.close();
+  }
+});
+
+test('the CLI shows its generated requestId when the API does not answer, so the write can be checked and retried', async () => {
+  const closed = createServer();
+  closed.listen(0, '127.0.0.1');
+  await once(closed, 'listening');
+  const address = closed.address();
+  const api = `http://127.0.0.1:${address && typeof address === 'object' ? address.port : 0}`;
+  closed.close();
+  await once(closed, 'close');
+  const result = await runProjects(['job.update_details', '--jobId', 'SYN-JOB-DOWN', '--baseRevision', '1', '--customerPhone', '555-0100'], { PROJECTS_API: api });
+  assert.equal(result.code, 1);
+  const answer = JSON.parse(result.stdout) as { ok: boolean; error: { code: string; message: string; details?: { requestId?: string } } };
+  assert.equal(answer.error.code, 'api_unreachable');
+  assert.match(answer.error.details?.requestId ?? '', /^req-[0-9a-f-]{36}$/);
+  assert.match(answer.error.message, /same requestId/);
+  const given = await runProjects(['job.update_details', '--jobId', 'SYN-JOB-DOWN', '--baseRevision', '1', '--requestId', 'req-mine', '--customerPhone', '555-0100'], { PROJECTS_API: api });
+  assert.equal((JSON.parse(given.stdout) as { error: { details?: { requestId?: string } } }).error.details?.requestId, 'req-mine');
+});
+
+/** The app's sync code, with its relative /api requests sent to the test API and its browser store in memory. */
+function appAgainst(api: string) {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = ((url: string | URL | Request, init?: RequestInit) => {
+    const target = typeof url === 'string' && url.startsWith('/') ? `${api}${url}` : url;
+    return realFetch(target, init);
+  }) as typeof fetch;
+  return {
+    memory,
+    restore() {
+      globalThis.fetch = realFetch;
+      resetSyncForTests();
+    },
+  };
+}
+
+function newAppRecord(jobId: string): LocalRecord {
+  return {
+    snapshot: { jobId, customerName: 'Synthetic Customer', customerPhone: '', siteLabel: '100 Synthetic Street', templateId: template.id, draft: null, documents: [] },
+    baseRevision: null,
+    pending: null,
+    conflict: null,
+    tabNotice: null,
+    saveState: 'local',
+    documentSync: {},
+    documentLocal: {},
+    pinnedPreview: null,
+    localRevision: 1,
+    stored: false,
+    browserSaveError: false,
+  };
+}
+
+async function appEdit(memory: ReturnType<typeof createMemoryStore>, jobId: string, change: (snapshot: JobSnapshot) => JobSnapshot) {
+  const stored = await memory.store.loadRecord(jobId);
+  if (!stored) assert.fail('no app record');
+  const saved = await persistRecord(withLocalSnapshot(stored, change(stored.snapshot)));
+  assert.equal(saved.stored, true);
+  return flushJob(jobId);
+}
+
+test('the app\'s saved copy picks up an agent\'s writes, and its saved-revision preview is the agent\'s', async () => {
+  const api = await startApi();
+  const app = appAgainst(api.api);
+  const jobId = 'SYN-JOB-SHARED';
+  const agentCall = async (operation: string, input: Record<string, unknown>) => {
+    const result = await runProjects([operation, '--input', JSON.stringify(input)], { PROJECTS_API: api.api, PROJECTS_ACTOR_LABEL: 'Synthetic agent' });
+    return JSON.parse(result.stdout) as OperationAnswer;
+  };
+  try {
+    // A person creates the job and starts the estimate in the app; it syncs as revision 2.
+    await app.memory.store.saveRecord(newAppRecord(jobId), 'sync');
+    assert.equal((await flushJob(jobId))?.baseRevision, 1);
+    const started = await appEdit(app.memory, jobId, (snapshot) => ({ ...snapshot, draft: deriveDraft(template, jobId) }));
+    assert.equal(started?.baseRevision, 2);
+    assert.equal(started?.saveState, 'synced');
+    assert.equal((await refreshFromApi(jobId)).status, 'current');
+
+    // An agent edits a quantity and attaches the plan.
+    ok(await agentCall('estimate.set_quantity', { jobId, baseRevision: 2, requestId: 'agent-doors', lineId: 'exterior-doors', quantity: 2 }));
+    ok(await agentCall('document.attach', { jobId, baseRevision: 3, requestId: 'agent-plan', name: 'synthetic-plan.txt', bytesBase64: planBytes.toString('base64') }));
+    const agentPreview = ok(await agentCall('preview.read', { jobId }));
+    assert.equal(agentPreview.revision, 4);
+
+    // Opening the job (or returning to the tab) loads the newer saved revision into the app's copy.
+    const refreshed = await refreshFromApi(jobId);
+    assert.equal(refreshed.status, 'refreshed');
+    assert.equal(refreshed.record?.baseRevision, 4);
+    assert.equal(saveStatusText(refreshed.record!), 'Synced to the local API, revision 4.');
+    assert.equal(refreshed.record?.snapshot.draft?.lines.find((line) => line.lineId === 'exterior-doors')?.quantity, 2);
+    // The agent's plan is fetched into the browser by the next sync, without a new revision.
+    const synced = await flushJob(jobId);
+    assert.equal(synced?.baseRevision, 4);
+    assert.equal(synced?.saveState, 'synced');
+    assert.equal(synced?.documentLocal['doc-agent-plan'], true);
+    assert.equal(Buffer.from(await app.memory.store.loadFile(jobId, 'doc-agent-plan') ?? new ArrayBuffer(0)).equals(planBytes), true);
+    // "Preview this saved revision" in the app is the agent's preview.read of the same revision.
+    const pinned = pinSavedRevision(synced!, template).pinnedPreview;
+    assert.equal(pinned?.revision, 4);
+    assert.deepEqual(pinned?.packet, agentPreview.packet);
+
+    // A copy with an unsaved edit keeps it; its sync then shows the agent's newer revision as a conflict.
+    const stored = await app.memory.store.loadRecord(jobId);
+    await persistRecord(withLocalSnapshot(stored!, { ...stored!.snapshot, customerPhone: '555-0199' }));
+    ok(await agentCall('job.update_details', { jobId, baseRevision: 4, requestId: 'agent-name', customerName: 'Agent Customer' }));
+    assert.equal((await refreshFromApi(jobId)).status, 'skipped');
+    assert.equal((await app.memory.store.loadRecord(jobId))?.snapshot.customerPhone, '555-0199');
+    const conflicted = await flushJob(jobId);
+    assert.equal(conflicted?.conflict?.serverRevision, 5);
+    assert.equal(conflicted?.conflict?.serverSnapshot.customerName, 'Agent Customer');
+    assert.equal(conflicted?.snapshot.customerPhone, '555-0199');
+  } finally {
+    app.restore();
+    await api.close();
+  }
+});
+
+test('a sync write the API refuses is not resent forever: the next edit replaces it', async () => {
+  const api = await startApi();
+  const app = appAgainst(api.api);
+  const jobId = 'SYN-JOB-REFUSED';
+  try {
+    await app.memory.store.saveRecord(newAppRecord(jobId), 'sync');
+    assert.equal((await flushJob(jobId))?.baseRevision, 1);
+    await appEdit(app.memory, jobId, (snapshot) => ({ ...snapshot, draft: deriveDraft(template, jobId) }));
+    const synced = await app.memory.store.loadRecord(jobId);
+    assert.equal(synced?.baseRevision, 2);
+    // A copy the API refuses: a line whose calculated charge is outside the stored range, already frozen as sent.
+    const outOfRange: JobSnapshot = {
+      ...synced!.snapshot,
+      draft: { ...synced!.snapshot.draft!, lines: synced!.snapshot.draft!.lines.map((line) => line.lineId === 'exterior-doors' ? { ...line, quantity: 20_000_000 } : line) },
+    };
+    await app.memory.store.saveRecord({
+      ...synced!,
+      snapshot: outOfRange,
+      pending: { opId: 'op-refused', snapshot: outOfRange, submitted: true },
+      saveState: 'local',
+      localRevision: synced!.localRevision + 1,
+    }, 'sync');
+    const refused = await flushJob(jobId);
+    assert.equal(refused?.saveState, 'offline');
+    assert.equal(refused?.syncError, 'rejected');
+    assert.equal(refused?.pending?.submitted, false);
+    assert.notEqual(refused?.pending?.opId, 'op-refused');
+    assert.equal(api.store.readJob(jobId)?.revision, 2);
+
+    // The person fixes the quantity; that edit replaces the refused copy and syncs.
+    const fixed = await appEdit(app.memory, jobId, (snapshot) => ({
+      ...snapshot,
+      draft: { ...snapshot.draft!, lines: snapshot.draft!.lines.map((line) => line.lineId === 'exterior-doors' ? { ...line, quantity: 2 } : line) },
+    }));
+    assert.equal(fixed?.saveState, 'synced');
+    assert.equal(fixed?.baseRevision, 3);
+    assert.equal(api.store.readJob(jobId)?.snapshot.draft?.lines.find((line) => line.lineId === 'exterior-doors')?.quantity, 2);
+  } finally {
+    app.restore();
+    await api.close();
+  }
+});
+
+test('a document attached in the app is uploaded before the sync write that lists it', async () => {
+  const api = await startApi();
+  const app = appAgainst(api.api);
+  const jobId = 'SYN-JOB-APP-DOC';
+  try {
+    // Attached before the first create succeeded: the create carries no documents, then the upload and the sync follow.
+    const record = newAppRecord(jobId);
+    const sha256 = createHash('sha256').update(planBytes).digest('hex');
+    record.snapshot.documents = [{ id: 'doc-app-plan', name: 'synthetic-plan.txt', mediaType: 'text/plain', byteLength: planBytes.length, sha256 }];
+    record.documentSync = { 'doc-app-plan': 'browser' };
+    record.documentLocal = { 'doc-app-plan': true };
+    await app.memory.store.saveFile(jobId, 'doc-app-plan', planBytes.buffer.slice(planBytes.byteOffset, planBytes.byteOffset + planBytes.byteLength));
+    await app.memory.store.saveRecord(record, 'sync');
+    const done = await flushJob(jobId);
+    assert.equal(done?.saveState, 'synced');
+    assert.equal(done?.baseRevision, 2);
+    assert.equal(done?.documentSync['doc-app-plan'], 'server');
+    const job = api.store.readJob(jobId);
+    assert.deepEqual(api.store.readRevision(jobId, 1)?.snapshot.documents, []);
+    assert.equal(job?.snapshot.documents[0]?.sha256, sha256);
+    assert.equal(api.store.readDocument(jobId, 'doc-app-plan')?.bytes.equals(planBytes), true);
+  } finally {
+    app.restore();
     await api.close();
   }
 });

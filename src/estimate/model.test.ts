@@ -192,3 +192,12 @@ test('the estimate total says when an included line is incomplete', () => {
   assert.match(doors ? calculationText(doors) : '', /1 × \$450\.00 = \$450\.00\. Cost used \$450\.00, plus 10% markup = \$495\.00 charge\./);
   assert.doesNotMatch(doors ? calculationText(doors) : '', /Rounded/);
 });
+
+test('reconnect refuses a calculated cost outside the stored range and changes nothing', () => {
+  const { template } = loadTemplate();
+  let draft = setManualCost(deriveDraft(template, 'SYN-EST-RANGE'), 'exterior-doors', 100);
+  draft = setQuantity(draft, 'exterior-doors', 20_000_000);
+  assert.throws(() => reconnect(draft, 'exterior-doors'), (error: unknown) => error instanceof EstimateInputError && error.code === 'amount_out_of_range');
+  assert.equal(draft.lines.find((line) => line.lineId === 'exterior-doors')?.link, 'overridden');
+  assert.equal(reconnect(setQuantity(draft, 'exterior-doors', 2), 'exterior-doors').lines.find((line) => line.lineId === 'exterior-doors')?.link, 'calculated');
+});

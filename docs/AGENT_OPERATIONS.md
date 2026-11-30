@@ -2,12 +2,13 @@
 
 Anything a person can do in Projects, an agent can do too. Each shipped operation has one entry in the operation catalog, `server/operations.ts`. The local HTTP API, the `projects` CLI and the MCP server all run that entry through `runOperation`, so they share one set of rules:
 
-- **Validation.** Inputs are checked against the catalog's input schema with no coercion. `"12"`, `1.5`, `true` and unknown fields are refused, `0` stays `0`, and `null` means "not known yet". Estimate edits then run the same model functions the app runs (`src/estimate/model.ts`). A whole-snapshot save is held to the same rules.
+- **Validation.** Inputs are checked against the catalog's input schema with no coercion. `"12"`, `1.5`, `true` and unknown fields are refused, `0` stays `0`, and `null` means "not known yet". Customer name, phone and site address are at most 500 characters. Estimate edits then run the same model functions the app runs (`src/estimate/model.ts`), so a quantity, manual cost or Reconnect whose amount is outside the range the estimate can store is refused with `amount_out_of_range` and changes nothing.
 - **Optimistic concurrency.** Every write to an existing job needs `baseRevision`. If it is missing, the answer is `base_revision_required` (HTTP 428). If the job has moved on, the answer is `stale_base_revision` (HTTP 409) with `serverRevision`. Nothing is written in either case.
-- **Idempotent retries.** Every write to an existing job takes a `requestId`. Sending the same request again with the same `requestId` returns the original saved result with `replayed: true`, and adds no revision, line or document. Reusing a `requestId` for a different request is refused with `request_id_reused` (HTTP 409). Retries are keyed by the request ID plus a hash of the operation, its inputs and the actor. The app's sync write is keyed by its op ID plus a hash of the snapshot, as before.
-- **Actor history.** Every revision records who saved it: `{ "kind": "person" }` for the app, or `{ "kind": "agent", "label": "..." }` for the CLI and MCP server. It also records the catalog operation and the time. Revision 1 records who created the job. `job.read` returns the history, and `revision.read` returns the exact saved snapshot of any revision.
+- **Idempotent retries.** Every write to an existing job takes a `requestId`. Sending the same request again with the same `requestId` returns the original saved result with `replayed: true`, and adds no revision, line or document. Retries are keyed by the request ID plus a hash of the operation, every input (including `baseRevision`) and the actor. Reusing a `requestId` with any difference, such as a newer `baseRevision`, is refused with `request_id_reused` (HTTP 409).
+- **Actor history.** Every revision records who saved it: `{ "kind": "person" }` for the app, or `{ "kind": "agent", "label": "..." }` for the CLI and MCP server. The CLI and MCP server always record an agent; only the label can be set. It also records the operation and the time. Revision 1 records who created the job. `job.read` returns the history, and `revision.read` returns the exact saved snapshot of any revision.
 - **Record IDs.** The IDs are the app's own: the job ID, template line IDs such as `materials`, and document IDs. An agent's document ID defaults to `doc-<requestId>`.
-- **Preview.** `preview.read` calls `buildPacket`, the same function the app's Preview screen uses, on the saved snapshot of the requested revision. For that revision its packet equals the one the app pins. Nothing is signed or sent. A job has no accepted or signed state in this slice.
+- **Documents.** An attached file is 1 byte to 8 MB (8,388,608 bytes), sent as base64. Its bytes are stored, read back and checked by length and SHA-256 before the revision is saved. A document ID names one file for good: once stored, the ID is never given different bytes, even after the document is removed from the job, so earlier revisions keep their source file. Reusing it with different bytes is refused with `document_id_exists` (HTTP 409). `document.read` checks the stored bytes against the stored record and the job's saved record of the document; a mismatch is refused with `document_integrity_mismatch` and no bytes are returned.
+- **Preview.** `preview.read` calls `buildPacket`, the same function the app's Preview screen uses, on the saved snapshot of the requested revision. For that revision its packet equals the one the app pins. It returns the packet data and amount labels, not the rendered page. Nothing is signed or sent. A job has no accepted or signed state in this slice.
 
 ## Running it
 
@@ -22,7 +23,7 @@ npm run projects -- document.attach --jobId SYN-JOB-1 --baseRevision 2 --file ch
 npm run mcp -- --actor-label "Estimating agent" # MCP server on stdio
 ```
 
-The CLI prints the operation's JSON answer, `{ "ok": true, "operation", "result" }` or `{ "ok": false, "operation", "error": { "code", "message", "details"? } }`, on standard output. It exits 0 on success, 1 on a refusal and 2 when the command itself could not be read. A command that could not be read never reaches the API. A write left without `--requestId` gets a new one, which is shown in the answer. To retry the write, send it again with that `--requestId`. `--actor-label` (or `PROJECTS_ACTOR_LABEL`) names the agent in history. `--api` (or `PROJECTS_API`) must be a `http://127.0.0.1:<port>` address.
+The CLI prints the operation's JSON answer, `{ "ok": true, "operation", "result" }` or `{ "ok": false, "operation", "error": { "code", "message", "details"? } }`, on standard output. It exits 0 on success, 1 on a refusal and 2 when the command itself could not be read. A command that could not be read never reaches the API. A write left without `--requestId` gets a new one, which is shown in the answer. When the API does not answer (`api_unreachable`), the write may still have been saved, so the answer carries that `requestId` in `error.details.requestId`: read the job, then send the write again with that `--requestId`. A request body over the API's 12 MB limit is answered with `payload_too_large` (HTTP 413). `--actor-label` (or `PROJECTS_ACTOR_LABEL`) names the agent in history. `--api` (or `PROJECTS_API`) must be a `http://127.0.0.1:<port>` address.
 
 To register the MCP server with an MCP client, give it the command `node --experimental-strip-types agent/mcp-server.ts --actor-label "<agent name>"` and the working directory of this repository. Each tool returns the same JSON answer as `structuredContent` and as text, and sets `isError` on a refusal. Read tools carry `readOnlyHint`.
 
@@ -46,17 +47,30 @@ Both the CLI and the MCP server go through the local API rather than opening `da
 | `estimate.set_manual_cost` | write | Estimate screen: Manual cost field | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.set_manual_cost` | `projects estimate.set_manual_cost` | `estimate_set_manual_cost` |
 | `estimate.reconnect` | write | Estimate Helper: Reconnect | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.reconnect` | `projects estimate.reconnect` | `estimate_reconnect` |
 | `preview.read` | read | Preview screen: Proposal and Contract views | `POST /api/operations/preview.read` | `projects preview.read` | `preview_read` |
-| `job.save_snapshot` | write | Background sync of every app edit | `POST /api/jobs/:jobId/draft` (app), `POST /api/operations/job.save_snapshot` | `projects job.save_snapshot` | `job_save_snapshot` |
 
-The app edits offline in the browser. It applies each edit with the same model functions locally, then syncs the whole snapshot through `POST /api/jobs/:jobId/draft`. On the server that route runs the same snapshot check and the same revisioned store write (`JobStore.apply`) as `job.save_snapshot`, and records the change as a person. The app's routes keep the response shapes the app already reads.
+### The app's sync write
+
+The app edits offline in the browser. It applies each edit with the same model functions locally, then syncs the whole snapshot through `POST /api/jobs/:jobId/draft`. That whole-snapshot write is the app's own route, recorded as a person with the history operation `app.sync_snapshot`. It is not a catalog operation, so agents cannot send it through the CLI, MCP or `POST /api/operations`; they use the single edits above, which enforce each rule as the change is made.
+
+The app's routes keep the response shapes the app already reads, and they share the operation layer's rules:
+
+- `POST /api/jobs/:jobId/draft` needs `baseRevision` (HTTP 428 `base_revision_required` when it is missing, 400 when it is not a whole number). The snapshot must have exactly the snapshot, document, draft and line fields, with customer fields of at most 500 characters. After the revision check (so a stale base is still a 409 conflict the app can recover from), it is checked against the saved job: the template must be known, each line's template values (name, unit, note, unit cost and markup) must be unchanged, every amount must be within the stored range, a newly started estimate and newly listed documents need the customer name and site address, and every newly listed document must match bytes already stored on the local API. A refused snapshot answers 400 `invalid_snapshot` and saves nothing.
+- `POST /api/jobs` holds the first snapshot to the same rules. The same create again answers 200 with the saved job; a different create for an existing job answers 409 `job_exists`, also with the saved job, which the app compares with its own copy. The app's create carries no documents; their bytes are uploaded once the job exists.
+- `POST /api/jobs/:jobId/documents` needs an existing job, strict base64 and at most 8 MB, and refuses a document ID already stored with different bytes (409 `document_id_exists`). The app uploads a document's bytes before the sync write that lists it.
+- `GET /api/jobs/:jobId/documents/:documentId` runs the same integrity check as `document.read`.
+- Every saved snapshot, from either side, stays under 512 KB of JSON and 200 documents (`job_too_large` otherwise), so no write can make a job larger than the app's 1 MB sync request.
+
+When the API refuses the content of a sync write, the app does not resend that copy forever. It shows "The local API rejected the save" and queues the browser's current copy under a new op ID, so the person's next edit (or Retry) replaces it.
+
+When the app opens a job, and when its tab is focused again, it reads the job from the local API. If the API has a newer saved revision, such as one an agent wrote, and the browser copy has nothing waiting to sync, the browser copy becomes that revision ("Synced to the local API, revision N"), and "Preview this saved revision" pins it. A browser copy with unsaved edits keeps them; its next sync shows the newer revision as a conflict with both copies.
 
 What an agent does differently, on purpose:
 
-- **Attaching.** An agent attaches a document in one request. The bytes are stored, read back and checked by length and SHA-256 before the revision is saved. The app stores the file in the browser first and uploads it when it syncs.
+- **Attaching.** An agent attaches a document in one request. The app stores the file in the browser first and uploads it when it syncs.
 - **Typed values.** An agent sends whole numbers: a quantity, or a manual cost in cents. The app reads quantity and dollar text, then calls the same model functions.
 - **Preview.** An agent reads a preview of any saved revision. The app pins a preview of its current saved revision in the browser.
 
-`npm test` checks this table. `server/operations.test.ts` runs every operation through the shared layer. `server/local-api.test.ts` covers the HTTP routes. `agent/agent.test.ts` runs one synthetic job end to end through the real CLI and through the MCP server over stdio, checks that between them they called every catalog operation, and compares each preview with the app's pinned preview of the same saved revision.
+`npm test` checks this table. `server/operations.test.ts` runs every operation through the shared layer and holds the app's sync write to the same rules. `server/local-api.test.ts` covers the HTTP routes. `agent/agent.test.ts` runs one synthetic job end to end through the real CLI and through the MCP server over stdio, checks that between them they called every catalog operation, and compares each preview with the app's pinned preview of the same saved revision. It also runs the app's own sync code against the local API: an agent's writes reach the app's saved copy, and a refused sync write is replaced by the next edit.
 
 ## Adding a workflow
 
@@ -65,6 +79,7 @@ When Schedule, Draws or Billing ships, add each of its operations to `operations
 ## Limits
 
 - No sign-in. The local API listens on 127.0.0.1 only, and the actor label is whatever the caller states. Production authentication is out of scope.
-- Revision snapshots are kept from this change on. A job saved before it can read back only its latest revision.
+- Revision snapshots are kept from this change on. A job saved before it keeps its latest snapshot readable from its next write on; revisions older than that cannot be read back.
 - `document.remove` takes a document off the job's list. Its stored bytes stay on the local API, as when a person removes it in the app. Earlier revisions still list it.
+- `preview.read` returns packet data, not the rendered page. Some on-screen wording exists only in the app's Preview screen (`src/ui/PacketPreview.tsx`), such as the note that the excluded item, owner-paid permit and schedule are samples.
 - One template, `rough-bid-starter`, ships today.

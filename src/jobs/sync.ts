@@ -7,6 +7,7 @@ import {
   applyConflict,
   mergeSyncWrite,
   canonicalJson,
+  documentFlagsForSnapshot,
   retireMismatchedOp,
   tabNoticeFor,
   useOtherCopy,
@@ -31,6 +32,9 @@ class ApiRejected extends Error {
     this.name = 'ApiRejected';
   }
 }
+
+/** Statuses the local API uses to refuse a sync write's content, before anything is saved. */
+const contentRejections = new Set([400, 413, 428]);
 
 const browserStorage: JobStorage = {
   loadRecord: loadStoredRecord,
@@ -236,19 +240,29 @@ async function uploadDocuments(record: LocalRecord): Promise<LocalRecord> {
   return current;
 }
 
+/**
+ * The create carries no documents: the API stores a document's bytes only for a job that exists, and lists a document
+ * only once its bytes are stored. The documents follow as uploads and then the next sync write.
+ */
+function createSnapshot(snapshot: JobSnapshot): JobSnapshot {
+  return { ...structuredClone(snapshot), documents: [] };
+}
+
 async function createOnServer(current: LocalRecord): Promise<LocalRecord> {
   let latest = await loadRecord(current.snapshot.jobId) ?? current;
   // Record every snapshot actually sent, so a lost response to any attempt is still recognized as this browser's own create.
   // A newer edit can land during that save; record the snapshot that will actually be sent.
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    const recorded = withCreateAttempt(latest, latest.snapshot);
+    const recorded = withCreateAttempt(latest, createSnapshot(latest.snapshot));
     if (recorded === latest) break;
     latest = await rememberSync(recorded);
   }
-  const sentSnapshot = structuredClone(latest.snapshot);
+  const sentSnapshot = createSnapshot(latest.snapshot);
   const response = await apiFetch('/api/jobs', { jobId: latest.snapshot.jobId, snapshot: sentSnapshot });
   const body = await readApi(response);
-  if (!response.ok) throw new ApiRejected(typeof body.error === 'string' ? body.error : 'create_failed');
+  // job_exists answers with the saved job, like a repeated create; the copies are compared below either way.
+  const existing = response.status === 409 && body.error === 'job_exists';
+  if (!response.ok && !existing) throw new ApiRejected(typeof body.error === 'string' ? body.error : 'create_failed');
   const after = await loadRecord(current.snapshot.jobId) ?? latest;
   return rememberSync(adoptOwnCreate(after, sentSnapshot, {
     revision: Number(body.revision),
@@ -417,6 +431,11 @@ async function flushBody(jobId: string): Promise<LocalRecord | null> {
     for (let attempt = 0; attempt < 8; attempt += 1) {
       current = await loadRecord(jobId) ?? current;
       if (!current.pending || current.baseRevision == null || current.conflict || current.tabNotice) break;
+      // The API lists a document only once its bytes are stored, so upload before the write that lists it.
+      current = await uploadDocuments(current);
+      if (current.conflict || current.tabNotice) return current;
+      current = await loadRecord(jobId) ?? current;
+      if (!current.pending || current.baseRevision == null) continue;
       current = await submitPending(current);
       if (current.conflict || current.tabNotice || current.saveState === 'offline' || current.saveState === 'damaged') return current;
     }
@@ -475,7 +494,66 @@ async function submitPending(current: LocalRecord): Promise<LocalRecord> {
     return rememberSync(retireMismatchedOp(base));
   }
   if (result.reason === 'unknown_job') return createOnServer(latest);
-  throw new ApiRejected(typeof result.reason === 'string' ? result.reason : 'sync_failed');
+  const reason = typeof result.reason === 'string' ? result.reason : typeof result.error === 'string' ? result.error : 'sync_failed';
+  if (contentRejections.has(response.status)) {
+    // The API refused this content and saved nothing. Do not resend the frozen copy forever: queue this browser's
+    // current copy under a new op ID, so the next edit (or Retry) replaces what was refused.
+    const live = await loadRecord(jobId) ?? latest;
+    await rememberSync({
+      ...live,
+      pending: live.pending ? { opId: `op-${crypto.randomUUID()}`, snapshot: structuredClone(live.snapshot), submitted: false } : null,
+      saveState: 'offline',
+      syncError: 'rejected',
+    });
+  }
+  throw new ApiRejected(reason);
+}
+
+export type ApiRefresh = { status: 'refreshed' | 'current' | 'skipped' | 'unavailable'; record: LocalRecord | null };
+
+/**
+ * Load the API's newer revision into a synced copy, such as one an agent wrote. Only a copy with nothing waiting to
+ * sync is replaced. A copy with unsaved edits keeps them; its next sync meets the newer revision as a conflict.
+ * Runs in the job's flush queue, so it never races a sync write.
+ */
+export function refreshFromApi(jobId: string): Promise<ApiRefresh> {
+  const previous = flushChains.get(jobId) ?? Promise.resolve();
+  const run = previous.then(() => refreshBody(jobId), () => refreshBody(jobId));
+  flushChains.set(jobId, run.then(() => undefined, () => undefined));
+  return run;
+}
+
+function refreshable(record: LocalRecord) {
+  return record.baseRevision != null
+    && record.pending == null
+    && record.conflict == null
+    && record.tabNotice == null
+    && !record.browserSaveError
+    && record.saveState !== 'damaged';
+}
+
+async function refreshBody(jobId: string): Promise<ApiRefresh> {
+  const current = await loadRecord(jobId);
+  if (!current || !refreshable(current)) return { status: 'skipped', record: current };
+  const server = await readServerJob(jobId);
+  if (server === 'unreachable' || server === 'rejected') return { status: 'unavailable', record: current };
+  if (server.revision <= (current.baseRevision ?? 0)) return { status: 'current', record: current };
+  const latest = await loadRecord(jobId);
+  // An edit landed while the API was read: keep it; its sync meets the newer revision.
+  if (!latest || latest.localRevision !== current.localRevision || !refreshable(latest)) return { status: 'skipped', record: latest };
+  const snapshot = structuredClone(server.snapshot);
+  const refreshed: LocalRecord = {
+    ...latest,
+    snapshot,
+    baseRevision: server.revision,
+    pending: null,
+    conflict: null,
+    saveState: 'synced',
+    syncError: undefined,
+    localRevision: latest.localRevision + 1,
+    documentLocal: documentFlagsForSnapshot(snapshot, latest.documentLocal),
+  };
+  return { status: 'refreshed', record: await rememberSync(refreshed) };
 }
 
 export async function sha256Bytes(bytes: ArrayBuffer): Promise<string> {

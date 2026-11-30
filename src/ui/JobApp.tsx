@@ -3,9 +3,9 @@ import templateData from '../estimate/template.json';
 import { deriveDraft, freezeTemplate, type EstimateDraft, type EstimateTemplate } from '../estimate/model';
 import { noPendingEstimateEdits, pendingEditsBlockPreview, prunePendingEdits, type PendingEstimateEdits } from '../estimate/quantity-input';
 import { listJobIds, loadFile, loadRecord, saveFile } from '../jobs/browser-store';
-import { documentSizeError } from '../jobs/limits';
+import { documentSizeError, maxDetailLength } from '../jobs/limits';
 import { reconcileSyncResult, recordAfterOnline, recordAfterOpenSave, recordForOpenJob } from '../jobs/reconcile';
-import { adoptLatestApiCopy, documentRemovalResult, fetchServerDocument, flushJob, persistRecord, recordNeedsSync, removeSavedDocument, sha256Bytes } from '../jobs/sync';
+import { adoptLatestApiCopy, documentRemovalResult, fetchServerDocument, flushJob, persistRecord, recordNeedsSync, refreshFromApi, removeSavedDocument, sha256Bytes } from '../jobs/sync';
 import { canPinPreview, detailsReady, pinSavedRevision, previewStatusText } from '../jobs/packet';
 import { adoptTabRecord, draftStatusText, keepBrowserCopy, keepTabCopy, recoveryPanel, screenStatusText, shouldLoadBroadcast, showLocalApiRetry, snapshotDifferences, tabNoticeFor, useOtherTab, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
 import { EstimateScreen } from './EstimateScreen';
@@ -108,15 +108,46 @@ export function JobApp() {
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
+  /**
+   * Load a newer saved revision from the local API, such as one an agent wrote, into a copy with nothing waiting to
+   * sync. A copy with unsaved edits keeps them; its next sync shows the newer revision as a conflict.
+   */
+  function refreshSavedCopy() {
+    void refreshFromApi(jobId).then((refresh) => {
+      if (refresh.status !== 'refreshed' || !refresh.record) return;
+      const refreshed = refresh.record;
+      setRecord((current) => {
+        if (!current) return current;
+        const visible = reconcileSyncResult(current, refreshed);
+        recordRef.current = visible;
+        return visible;
+      });
+    }).catch(() => undefined);
+  }
+
   useEffect(() => {
     void listJobIds().then((ids) => setKnownJob(ids.includes(jobId)));
     void loadRecord(jobId).then((loaded) => {
       if (!loaded) return;
       const opened = loaded.saveState === 'offline' ? { ...loaded, saveState: 'local' as const } : loaded;
-      setRecord({ ...opened, writerId: tabWriterId.current });
+      const visible = { ...opened, writerId: tabWriterId.current };
+      recordRef.current = visible;
+      setRecord(visible);
+      refreshSavedCopy();
     }).catch(() => {
       setStoreError('This browser store could not be read. Nothing was replaced.');
     });
+    // Returning to the tab checks the local API again.
+    const onFocus = () => {
+      if (document.visibilityState === 'hidden' || !recordRef.current) return;
+      refreshSavedCopy();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onFocus);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onFocus);
+    };
   }, []);
 
   useEffect(() => {
@@ -530,15 +561,15 @@ export function JobApp() {
           <h1>{jobId}</h1>
           <label>
             Customer name
-            <input aria-label="Customer name" value={record.snapshot.customerName} onChange={(event) => updateSnapshot((snapshot) => ({ ...snapshot, customerName: event.target.value }))} />
+            <input aria-label="Customer name" maxLength={maxDetailLength} value={record.snapshot.customerName} onChange={(event) => updateSnapshot((snapshot) => ({ ...snapshot, customerName: event.target.value }))} />
           </label>
           <label>
             Phone
-            <input aria-label="Customer phone" value={record.snapshot.customerPhone} onChange={(event) => updateSnapshot((snapshot) => ({ ...snapshot, customerPhone: event.target.value }))} />
+            <input aria-label="Customer phone" maxLength={maxDetailLength} value={record.snapshot.customerPhone} onChange={(event) => updateSnapshot((snapshot) => ({ ...snapshot, customerPhone: event.target.value }))} />
           </label>
           <label>
             Site address
-            <input aria-label="Site address" value={record.snapshot.siteLabel} onChange={(event) => updateSnapshot((snapshot) => ({ ...snapshot, siteLabel: event.target.value }))} />
+            <input aria-label="Site address" maxLength={maxDetailLength} value={record.snapshot.siteLabel} onChange={(event) => updateSnapshot((snapshot) => ({ ...snapshot, siteLabel: event.target.value }))} />
           </label>
           <label>
             Plan or supporting document

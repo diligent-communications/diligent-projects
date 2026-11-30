@@ -45,7 +45,13 @@ export type JobStore = {
    * and may throw to refuse the write; nothing is written then.
    */
   apply: (jobId: string, request: ApplyRequest, next: (current: JobSnapshot) => JobSnapshot) => ApplyResult;
-  submit: (jobId: string, request: { opId: string; baseRevision: number; snapshot: JobSnapshot }, meta?: WriteMeta) => SubmitResult;
+  /** A whole-snapshot write. `check` runs after the replay and revision checks and may throw to refuse it unwritten. */
+  submit: (
+    jobId: string,
+    request: { opId: string; baseRevision: number; snapshot: JobSnapshot },
+    meta?: WriteMeta,
+    check?: (current: JobSnapshot) => void,
+  ) => SubmitResult;
   putDocument: (jobId: string, document: JobDocument, bytes: Buffer) => JobDocument;
   readDocument: (jobId: string, documentId: string) => { document: JobDocument; bytes: Buffer } | null;
 };
@@ -162,9 +168,12 @@ export function createJobStore(directory: string): JobStore {
       return found;
     },
     apply,
-    submit(jobId, request, meta) {
+    submit(jobId, request, meta, check) {
       const contentHash = hashSnapshot(request.snapshot);
-      const result = apply(jobId, { opId: request.opId, baseRevision: request.baseRevision, contentHash, meta }, () => request.snapshot);
+      const result = apply(jobId, { opId: request.opId, baseRevision: request.baseRevision, contentHash, meta }, (current) => {
+        check?.(current);
+        return request.snapshot;
+      });
       if (result.status === 'rejected') return { status: 'rejected', reason: result.reason, opId: request.opId };
       if (result.status === 'conflict') {
         return {
@@ -194,6 +203,26 @@ export function createJobStore(directory: string): JobStore {
       requireId(metaName);
       const metaPath = confinedPath(directory, ['documents', jobId, metaName]);
       mkdirSync(folder, { recursive: true });
+      // A document ID names one file forever. Earlier revisions may still list it after it is removed from the job,
+      // so stored bytes are never replaced: the same bytes are accepted as a repeat, different bytes are refused.
+      if (existsSync(bytesPath) || existsSync(metaPath)) {
+        let existing: Buffer | null = null;
+        try {
+          existing = readFileSync(bytesPath);
+        } catch {
+          existing = null;
+        }
+        if (!existing || existing.length !== bytes.length || hashBytes(existing) !== sha256) throw new Error('document_id_exists');
+        if (existsSync(metaPath)) {
+          try {
+            return JSON.parse(readFileSync(metaPath, 'utf8')) as JobDocument;
+          } catch {
+            // The sidecar is unreadable; rewrite it from the verified bytes below.
+          }
+        }
+        writeFileSync(metaPath, `${JSON.stringify(stored)}\n`);
+        return stored;
+      }
       writeFileSync(bytesPath, bytes);
       const readBack = readFileSync(bytesPath);
       if (readBack.length !== bytes.length || hashBytes(readBack) !== sha256) throw new Error('document_write_unverified');

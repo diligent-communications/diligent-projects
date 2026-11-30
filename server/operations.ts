@@ -19,10 +19,17 @@ import {
   setQuantity,
   type EstimateTemplate,
 } from '../src/estimate/model.ts';
-import { documentSizeError, maxDocumentBytes } from '../src/jobs/limits.ts';
+import {
+  documentSizeError,
+  maxDetailLength,
+  maxDocumentBytes,
+  maxDocumentNameLength,
+  maxDocumentsPerJob,
+  maxSnapshotJsonBytes,
+} from '../src/jobs/limits.ts';
 import { buildPacket, contractorChargeLabel, detailsReady, packetAmountLabels } from '../src/jobs/packet.ts';
-import { canonicalJson, type Actor, type HistoryEntry, type JobDocument, type JobSnapshot } from '../src/jobs/revision.ts';
-import { hashBytes, hashSnapshot, isStorageId, type ApplyResult, type JobStore } from './job-store.ts';
+import { canonicalJson, type Actor, type HistoryEntry, type JobDocument, type JobSnapshot, type SubmitResult } from '../src/jobs/revision.ts';
+import { hashBytes, isStorageId, type ApplyResult, type JobStore } from './job-store.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
 // Templates
@@ -60,6 +67,11 @@ export type OperationErrorCode =
   | 'document_empty'
   | 'document_too_large'
   | 'document_write_unverified'
+  | 'document_id_exists'
+  | 'document_integrity_mismatch'
+  | 'job_too_large'
+  /** The request body is over the local API's limit. */
+  | 'payload_too_large'
   | 'quantity_not_whole_number'
   | 'manual_cost_not_whole_cents'
   | 'amount_out_of_range'
@@ -73,7 +85,7 @@ export type OperationAnswer =
   | { ok: true; operation: string; result: unknown }
   | { ok: false; operation: string; error: OperationRefusal };
 
-class OperationFailure extends Error {
+export class OperationFailure extends Error {
   readonly code: OperationErrorCode;
   readonly details?: Record<string, unknown>;
 
@@ -103,9 +115,14 @@ export function httpStatus(answer: OperationAnswer): number {
     case 'estimate_exists':
     case 'estimate_not_started':
     case 'details_required':
+    case 'document_id_exists':
       return 409;
     case 'document_too_large':
+    case 'job_too_large':
+    case 'payload_too_large':
       return 413;
+    case 'document_integrity_mismatch':
+      return 500;
     case 'store_damaged':
     case 'document_write_unverified':
     case 'api_unreachable':
@@ -200,8 +217,10 @@ function validateInput(definition: OperationDefinition, raw: unknown): Record<st
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Snapshot validation for whole-snapshot saves (the app's sync write). It holds a saved snapshot to the same
-// invariants the Estimate model enforces on each edit.
+// Whole-snapshot checks for the app's own create and sync routes. Agents never send whole snapshots; they use the
+// single-edit operations. The app's routes hold each snapshot to the same rules those operations enforce: a strict
+// shape with no unknown fields, the job's template, the estimate range, the customer details an estimate and its
+// documents need, and document records that match bytes already stored on the local API.
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -211,35 +230,62 @@ function wholeNonNegative(value: unknown) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
+const snapshotKeys = ['jobId', 'customerName', 'customerPhone', 'siteLabel', 'templateId', 'draft', 'documents'];
+const documentKeys = ['id', 'name', 'mediaType', 'byteLength', 'sha256'];
+const draftKeys = ['jobId', 'templateId', 'templateName', 'taxApplied', 'lines'];
+const lineKeys = ['lineId', 'categoryId', 'name', 'unit', 'note', 'quantity', 'unitCostCents', 'markupBps', 'manualCostCents', 'link'];
+
+function unknownKey(value: Record<string, unknown>, allowed: string[]) {
+  return Object.keys(value).find((key) => !allowed.includes(key)) ?? null;
+}
+
+function badSnapshot(reason: string): never {
+  throw new OperationFailure('invalid_input', `snapshot: ${reason}`, { field: 'snapshot', reason });
+}
+
+/** The structure of a whole snapshot, before any saved state is read. Returns why it is malformed, or null. */
 export function snapshotProblem(jobId: string, value: unknown): string | null {
   if (!isRecord(value)) return 'snapshot must be an object';
+  const extra = unknownKey(value, snapshotKeys);
+  if (extra) return `snapshot.${extra} is not a snapshot field`;
   if (value.jobId !== jobId) return 'snapshot.jobId must match the job';
   for (const key of ['customerName', 'customerPhone', 'siteLabel', 'templateId'] as const) {
     if (typeof value[key] !== 'string') return `snapshot.${key} must be a string`;
   }
+  for (const key of ['customerName', 'customerPhone', 'siteLabel'] as const) {
+    if ((value[key] as string).length > maxDetailLength) return `snapshot.${key} must be at most ${maxDetailLength} characters`;
+  }
   if (!Array.isArray(value.documents)) return 'snapshot.documents must be a list';
+  if (value.documents.length > maxDocumentsPerJob) return `a job may list at most ${maxDocumentsPerJob} documents`;
   const documentIds = new Set<string>();
   for (const document of value.documents) {
     if (!isRecord(document) || typeof document.id !== 'string' || !isStorageId(document.id)) return 'each document needs a valid id';
+    const extraDocumentKey = unknownKey(document, documentKeys);
+    if (extraDocumentKey) return `document ${document.id} ${extraDocumentKey} is not a document field`;
     if (documentIds.has(document.id)) return `document ${document.id} is listed twice`;
     documentIds.add(document.id);
     if (typeof document.name !== 'string' || typeof document.mediaType !== 'string' || typeof document.sha256 !== 'string') {
       return `document ${document.id} needs a name, mediaType and sha256`;
     }
+    if (document.name.length > maxDocumentNameLength || document.mediaType.length > maxDocumentNameLength) {
+      return `document ${document.id} name and mediaType must be at most ${maxDocumentNameLength} characters`;
+    }
+    if (!/^[0-9a-f]{64}$/.test(document.sha256)) return `document ${document.id} sha256 must be 64 lowercase hex characters`;
     if (!wholeNonNegative(document.byteLength)) return `document ${document.id} byteLength must be a whole number`;
   }
   if (value.draft === null) return null;
   const draft = value.draft;
   if (!isRecord(draft)) return 'snapshot.draft must be an object or null';
+  const extraDraftKey = unknownKey(draft, draftKeys);
+  if (extraDraftKey) return `snapshot.draft.${extraDraftKey} is not a draft field`;
   if (draft.jobId !== jobId) return 'snapshot.draft.jobId must match the job';
   if (typeof draft.templateId !== 'string' || typeof draft.templateName !== 'string') return 'snapshot.draft needs its template';
   if (draft.taxApplied !== false) return 'snapshot.draft.taxApplied must be false';
   if (!Array.isArray(draft.lines)) return 'snapshot.draft.lines must be a list';
-  const lineIds = new Set<string>();
   for (const line of draft.lines) {
     if (!isRecord(line) || typeof line.lineId !== 'string' || line.lineId === '') return 'each line needs a lineId';
-    if (lineIds.has(line.lineId)) return `line ${line.lineId} is listed twice`;
-    lineIds.add(line.lineId);
+    const extraLineKey = unknownKey(line, lineKeys);
+    if (extraLineKey) return `line ${line.lineId} ${extraLineKey} is not a line field`;
     for (const key of ['categoryId', 'name', 'unit', 'note'] as const) {
       if (typeof line[key] !== 'string') return `line ${line.lineId} ${key} must be a string`;
     }
@@ -249,9 +295,153 @@ export function snapshotProblem(jobId: string, value: unknown): string | null {
     if (line.manualCostCents !== null && !wholeNonNegative(line.manualCostCents)) return `line ${line.lineId} manualCostCents must be whole cents or null`;
     if (line.link !== 'calculated' && line.link !== 'overridden') return `line ${line.lineId} link must be calculated or overridden`;
     if (line.link === 'overridden' && line.manualCostCents === null) return `line ${line.lineId} is overridden without a manual cost`;
-    if (projectLine(line as never).chargeStatus === 'out_of_range') return `line ${line.lineId} amount is outside the range this estimate can store`;
   }
   return null;
+}
+
+/** Every saved snapshot fits the app's sync request. */
+function checkSnapshotSize(snapshot: JobSnapshot) {
+  if (snapshot.documents.length > maxDocumentsPerJob) {
+    throw new OperationFailure('job_too_large', `A job may list at most ${maxDocumentsPerJob} documents. Nothing was saved.`);
+  }
+  if (Buffer.byteLength(JSON.stringify(snapshot), 'utf8') > maxSnapshotJsonBytes) {
+    throw new OperationFailure('job_too_large', 'This change would make the job larger than the app can sync. Nothing was saved.');
+  }
+}
+
+/**
+ * Check a structurally valid snapshot against the saved job it would replace (null for a new job). Runs inside the
+ * store's read-and-write step, after the replay and revision checks, so a stale write is reported as a conflict first.
+ */
+export function checkSnapshotTransition(store: JobStore, jobId: string, previous: JobSnapshot | null, snapshot: JobSnapshot) {
+  const template = templates.find((item) => item.id === snapshot.templateId);
+  if (!template) return badSnapshot(`templateId ${snapshot.templateId} is not a known template`);
+  const draft = snapshot.draft;
+  if (draft) {
+    if (draft.templateId !== template.id || draft.templateName !== template.name) badSnapshot('snapshot.draft must use the job template');
+    const expected = deriveDraft(template, jobId).lines;
+    if (draft.lines.length !== expected.length) badSnapshot('snapshot.draft.lines must be the template lines');
+    draft.lines.forEach((line, index) => {
+      const fixed = expected[index]!;
+      for (const key of ['lineId', 'categoryId', 'name', 'unit', 'note', 'unitCostCents', 'markupBps'] as const) {
+        if (line[key] !== fixed[key]) badSnapshot(`line ${line.lineId} ${key} must match the template`);
+      }
+      if (projectLine(line).chargeStatus === 'out_of_range') badSnapshot(`line ${line.lineId} amount is outside the range this estimate can store`);
+    });
+    if (!previous?.draft) requireDetails(snapshot, 'start the estimate');
+  }
+  const kept = new Set((previous?.documents ?? []).map((document) => canonicalJson(document)));
+  for (const document of snapshot.documents) {
+    if (kept.has(canonicalJson(document))) continue;
+    requireDetails(snapshot, 'attach documents');
+    const stored = store.readDocument(jobId, document.id);
+    if (!stored || stored.bytes.length !== document.byteLength || hashBytes(stored.bytes) !== document.sha256) {
+      badSnapshot(`document ${document.id} must match a file already stored on the local API`);
+    }
+  }
+  checkSnapshotSize(snapshot);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Documents, shared by document.attach, document.read and the app's document routes.
+
+/** The largest base64 text an 8 MB file can need. Checked before anything else reads the text. */
+const maxDocumentBase64Length = Math.ceil(maxDocumentBytes / 3) * 4;
+
+/** Decode strict base64: length first, then a linear character check, then the decoded size. */
+export function decodeDocumentBase64(encoded: string): Buffer {
+  if (encoded.length > maxDocumentBase64Length) throw new OperationFailure('document_too_large', 'This file is over 8 MB. It was not added.');
+  // One character class and no grouping: linear time, and no stack growth on long input.
+  if (encoded.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) invalid('bytesBase64', 'must be base64');
+  const bytes = Buffer.from(encoded, 'base64');
+  const sizeError = documentSizeError(bytes.length);
+  if (sizeError) throw new OperationFailure(bytes.length === 0 ? 'document_empty' : 'document_too_large', sizeError);
+  return bytes;
+}
+
+/** Store a document's bytes. A document ID already stored with different bytes is refused, so retained evidence is never replaced. */
+export function storeDocument(store: JobStore, jobId: string, document: JobDocument, bytes: Buffer): JobDocument {
+  try {
+    return store.putDocument(jobId, document, bytes);
+  } catch (error) {
+    if (error instanceof Error && error.message === 'document_write_unverified') {
+      throw new OperationFailure('document_write_unverified', 'The stored file did not read back with the same bytes. It was not attached.');
+    }
+    if (error instanceof Error && error.message === 'document_id_exists') {
+      throw new OperationFailure(
+        'document_id_exists',
+        `Document ${document.id} is already stored for this job with different bytes. Its file was not replaced. Use a new documentId.`,
+        { documentId: document.id },
+      );
+    }
+    throw error;
+  }
+}
+
+/** The newest saved record of a document: on the latest revision, or else the latest earlier revision that listed it. */
+function listedDocument(store: JobStore, jobId: string, latest: { revision: number; snapshot: JobSnapshot }, documentId: string) {
+  const onLatest = latest.snapshot.documents.find((document) => document.id === documentId);
+  if (onLatest) return onLatest;
+  for (let revision = latest.revision - 1; revision >= 1; revision -= 1) {
+    const found = store.readRevision(jobId, revision)?.snapshot.documents.find((document) => document.id === documentId);
+    if (found) return found;
+  }
+  return null;
+}
+
+/** A stored document whose bytes match both its stored record and the job's saved record of it. Anything else is refused. */
+export function verifiedDocument(store: JobStore, jobId: string, documentId: string) {
+  const job = readJobOrThrow(store, jobId);
+  const found = store.readDocument(jobId, documentId);
+  if (!found) throw new OperationFailure('unknown_document', `Job ${jobId} has no stored document ${documentId}.`);
+  const actual = { byteLength: found.bytes.length, sha256: hashBytes(found.bytes) };
+  const listed = listedDocument(store, jobId, job, documentId);
+  const records: Array<[string, JobDocument | null]> = [['stored record', found.document], ['job revision', listed]];
+  for (const [source, record] of records) {
+    if (!record) continue;
+    if (record.byteLength !== actual.byteLength || record.sha256 !== actual.sha256) {
+      throw new OperationFailure(
+        'document_integrity_mismatch',
+        `The stored bytes of document ${documentId} do not match its ${source}. They were not returned.`,
+        { documentId, source, expected: { byteLength: record.byteLength, sha256: record.sha256 }, actual },
+      );
+    }
+  }
+  return { document: found.document, bytes: found.bytes, onLatestRevision: job.snapshot.documents.some((document) => document.id === documentId) };
+}
+
+/**
+ * The app's sync write: save a whole snapshot as the next revision. Keyed by the op ID plus a hash of the snapshot,
+ * as the app's retries expect. A malformed or refused snapshot throws OperationFailure, and nothing is written.
+ */
+export function saveAppSnapshot(
+  store: JobStore,
+  jobId: string,
+  request: { opId: string; baseRevision: number; snapshot: unknown },
+  actor: Actor,
+  now: () => string = () => new Date().toISOString(),
+): SubmitResult {
+  const problem = snapshotProblem(jobId, request.snapshot);
+  if (problem) badSnapshot(problem);
+  const snapshot = request.snapshot as JobSnapshot;
+  return store.submit(
+    jobId,
+    { opId: request.opId, baseRevision: request.baseRevision, snapshot },
+    { actor, operation: appSyncOperation, at: now() },
+    (current) => checkSnapshotTransition(store, jobId, current, snapshot),
+  );
+}
+
+/** History name of the app's whole-snapshot sync write. It is not a catalog operation: agents cannot send it. */
+export const appSyncOperation = 'app.sync_snapshot';
+
+/** The app's create: the same structure and rules, against no saved job. */
+export function checkAppCreate(store: JobStore, jobId: string, value: unknown): JobSnapshot {
+  const problem = snapshotProblem(jobId, value);
+  if (problem) badSnapshot(problem);
+  const snapshot = value as JobSnapshot;
+  checkSnapshotTransition(store, jobId, null, snapshot);
+  return snapshot;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -374,11 +564,14 @@ function revisionedWrite(
       meta: { actor: context.actor, operation, at: context.now() },
     },
     (current) => {
+      let next: JobSnapshot;
       try {
-        return change(current);
+        next = change(current);
       } catch (error) {
         return estimateError(error);
       }
+      checkSnapshotSize(next);
+      return next;
     },
   );
   return writeAnswer(context.store, jobId, applied, input);
@@ -400,7 +593,11 @@ function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revisio
   };
 }
 
-const base64Pattern = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const detailFields = (description: (name: string) => string): Record<string, FieldSchema> => ({
+  customerName: { type: 'string', maxLength: maxDetailLength, description: description('Customer name') },
+  customerPhone: { type: 'string', maxLength: maxDetailLength, description: description('Customer phone') },
+  siteLabel: { type: 'string', maxLength: maxDetailLength, description: description('Site address') },
+});
 
 export const operations: readonly OperationDefinition[] = [
   {
@@ -430,12 +627,7 @@ export const operations: readonly OperationDefinition[] = [
     app: 'Home screen: New job',
     appRoutes: ['POST /api/jobs'],
     input: {
-      properties: {
-        jobId: jobIdField,
-        customerName: { type: 'string', description: 'Customer name.' },
-        customerPhone: { type: 'string', description: 'Customer phone.' },
-        siteLabel: { type: 'string', description: 'Site address.' },
-      },
+      properties: { jobId: jobIdField, ...detailFields((name) => `${name}.`) },
       required: ['jobId'],
     },
     run(context, input) {
@@ -521,11 +713,7 @@ export const operations: readonly OperationDefinition[] = [
     app: 'Job screen: Customer name, Customer phone and Site address fields',
     appRoutes: ['POST /api/jobs/:jobId/draft'],
     input: {
-      properties: writeFields({
-        customerName: { type: 'string', description: 'Customer name.' },
-        customerPhone: { type: 'string', description: 'Customer phone.' },
-        siteLabel: { type: 'string', description: 'Site address.' },
-      }),
+      properties: writeFields(detailFields((name) => `${name}.`)),
       required: ['jobId', 'baseRevision', 'requestId'],
     },
     run(context, input) {
@@ -551,22 +739,15 @@ export const operations: readonly OperationDefinition[] = [
     appRoutes: ['POST /api/jobs/:jobId/documents', 'POST /api/jobs/:jobId/draft'],
     input: {
       properties: writeFields({
-        name: { type: 'string', minLength: 1, maxLength: 255, description: 'File name, such as synthetic-plan.txt.' },
-        mediaType: { type: 'string', maxLength: 255, description: 'Media type, such as text/plain. Defaults to application/octet-stream.' },
+        name: { type: 'string', minLength: 1, maxLength: maxDocumentNameLength, description: 'File name, such as synthetic-plan.txt.' },
+        mediaType: { type: 'string', maxLength: maxDocumentNameLength, description: 'Media type, such as text/plain. Defaults to application/octet-stream.' },
         bytesBase64: { type: 'string', description: 'File bytes, base64 encoded. The CLI fills this from --file <path>.' },
         documentId: { type: 'string', pattern: idPattern, description: 'Document record ID. Defaults to doc-<requestId>.' },
       }),
       required: ['jobId', 'baseRevision', 'requestId', 'name', 'bytesBase64'],
     },
     run(context, input) {
-      const encoded = input.bytesBase64 as string;
-      if (!base64Pattern.test(encoded)) invalid('bytesBase64', 'must be base64');
-      if (encoded.length > Math.ceil(maxDocumentBytes / 3) * 4) {
-        throw new OperationFailure('document_too_large', 'This file is over 8 MB. It was not added.');
-      }
-      const bytes = Buffer.from(encoded, 'base64');
-      const sizeError = documentSizeError(bytes.length);
-      if (sizeError) throw new OperationFailure(bytes.length === 0 ? 'document_empty' : 'document_too_large', sizeError);
+      const bytes = decodeDocumentBase64(input.bytesBase64 as string);
       const documentId = (input.documentId as string | undefined) ?? `doc-${input.requestId as string}`;
       if (!isStorageId(documentId)) invalid('documentId', 'is too long; give a shorter documentId or requestId');
       // Hash outside the store's read-and-write step.
@@ -583,15 +764,8 @@ export const operations: readonly OperationDefinition[] = [
           byteLength: bytes.length,
           sha256,
         };
-        let stored: JobDocument;
-        try {
-          stored = context.store.putDocument(current.jobId, document, bytes);
-        } catch (error) {
-          if (error instanceof Error && error.message === 'document_write_unverified') {
-            throw new OperationFailure('document_write_unverified', 'The stored file did not read back with the same bytes. It was not attached.');
-          }
-          throw error;
-        }
+        // Refuses a document ID already stored with other bytes, such as one removed from the job earlier.
+        const stored = storeDocument(context.store, current.jobId, document, bytes);
         if (stored.sha256 !== sha256 || stored.byteLength !== bytes.length) {
           throw new OperationFailure('document_write_unverified', 'The stored file did not read back with the same bytes. It was not attached.');
         }
@@ -603,7 +777,7 @@ export const operations: readonly OperationDefinition[] = [
     name: 'document.read',
     tool: 'document_read',
     title: 'Read an attached document',
-    description: 'Read an attached document\'s record and its bytes (base64), checked against the stored SHA-256.',
+    description: 'Read an attached document\'s record and its bytes (base64). The bytes are checked by length and SHA-256 against the stored record and the job\'s saved record of it; a mismatch is refused with document_integrity_mismatch.',
     access: 'read',
     revisioned: false,
     app: 'Job screen: Open on a document',
@@ -613,13 +787,12 @@ export const operations: readonly OperationDefinition[] = [
       required: ['jobId', 'documentId'],
     },
     run(context, input) {
-      const found = readDocumentBytes(context.store, input.jobId as string, input.documentId as string);
-      const job = readJobOrThrow(context.store, input.jobId as string);
+      const found = verifiedDocument(context.store, input.jobId as string, input.documentId as string);
       return {
         jobId: input.jobId,
         document: found.document,
-        onLatestRevision: job.snapshot.documents.some((document) => document.id === found.document.id),
-        sha256Verified: hashBytes(found.bytes) === found.document.sha256,
+        onLatestRevision: found.onLatestRevision,
+        sha256Verified: true,
         bytesBase64: found.bytes.toString('base64'),
       };
     },
@@ -772,35 +945,7 @@ export const operations: readonly OperationDefinition[] = [
       };
     },
   },
-  {
-    name: 'job.save_snapshot',
-    tool: 'job_save_snapshot',
-    title: 'Save a whole job snapshot',
-    description: 'Save a whole job snapshot as the next revision. This is the write the app\'s offline sync sends; the snapshot is checked against the same estimate rules as each single edit. Prefer the single-edit operations.',
-    access: 'write',
-    revisioned: true,
-    app: 'Background sync of every app edit to the local API',
-    appRoutes: ['POST /api/jobs/:jobId/draft'],
-    input: {
-      properties: writeFields({ snapshot: { type: 'object', description: 'The whole job snapshot, as job.read returns it.' } }),
-      required: ['jobId', 'baseRevision', 'requestId', 'snapshot'],
-    },
-    run(context, input) {
-      const problem = snapshotProblem(input.jobId as string, input.snapshot);
-      if (problem) invalid('snapshot', problem);
-      const snapshot = input.snapshot as JobSnapshot;
-      // Keyed by the snapshot alone, as the app's sync route is, so a retried sync replays whichever way it was sent.
-      return revisionedWrite(context, 'job.save_snapshot', input, () => snapshot, hashSnapshot(snapshot));
-    },
-  },
 ];
-
-function readDocumentBytes(store: JobStore, jobId: string, documentId: string) {
-  readJobOrThrow(store, jobId);
-  const found = store.readDocument(jobId, documentId);
-  if (!found) throw new OperationFailure('unknown_document', `Job ${jobId} has no stored document ${documentId}.`);
-  return found;
-}
 
 export function findOperation(name: string): OperationDefinition | undefined {
   return operations.find((operation) => operation.name === name || operation.tool === name);

@@ -11,11 +11,11 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 import { catalogView, findOperation, type FieldSchema, type OperationAnswer, type OperationDefinition } from '../server/operations.ts';
-import { actorFrom, apiAddress, callOperation } from './client.ts';
+import { agentActor, apiAddress, callOperation } from './client.ts';
 
 export type CliResult = { code: number; stdout: string; stderr: string };
 
-const globalFlags = ['api', 'actor-label', 'actor-kind', 'input', 'file'];
+const globalFlags = ['api', 'actor-label', 'input', 'file'];
 
 function usage(): string {
   const lines = [
@@ -29,12 +29,13 @@ function usage(): string {
     '',
     'Options for every operation:',
     '  --api <url>            Local API address (default http://127.0.0.1:5199, or PROJECTS_API).',
-    '  --actor-label <text>   Name recorded in job history (or PROJECTS_ACTOR_LABEL). Changes are recorded as an agent.',
+    '  --actor-label <text>   Name recorded in job history (or PROJECTS_ACTOR_LABEL). Changes are always recorded as an agent.',
     '  --input <json>         Give inputs as one JSON object; flags override its fields.',
     '  --file <path>          document.attach only: read bytesBase64 (and a default name) from a file.',
     '',
     'A write needs --baseRevision (from job.read) and takes --requestId; one is made up when left out and is',
-    'shown in the answer. Send the same command with the same --requestId to retry it safely.',
+    'shown in the answer, including when the API does not answer. Send the same command with the same',
+    '--requestId to retry it safely.',
     '',
     'Operations:',
   ];
@@ -111,8 +112,9 @@ export async function runCli(argv: string[], env: Record<string, string | undefi
   if (error) return usageError(error, definition.name);
   const api = apiAddress(flags.get('api') ?? env.PROJECTS_API);
   if (!api) return usageError('--api must be this PC\'s local API address, such as http://127.0.0.1:5199.', definition.name);
-  const actor = actorFrom(flags.get('actor-kind') ?? env.PROJECTS_ACTOR_KIND, flags.get('actor-label') ?? env.PROJECTS_ACTOR_LABEL);
-  if (!actor) return usageError('--actor-kind must be agent or person, and --actor-label at most 120 characters.', definition.name);
+  // Always an agent: there is no option to record a write as a person.
+  const actor = agentActor(flags.get('actor-label') ?? env.PROJECTS_ACTOR_LABEL);
+  if (!actor) return usageError('--actor-label must be at most 120 characters.', definition.name);
 
   let input: Record<string, unknown> = {};
   const inputJson = flags.get('input');
