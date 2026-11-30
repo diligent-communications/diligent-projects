@@ -487,3 +487,84 @@ test("keeping this tab's copy without an estimate syncs on the real draft route 
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('every JSON route refuses a number that is not a plain whole number before parsing, and the saved quantity and revision are unchanged', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-local-api-numbers-'));
+  const store = createJobStore(directory);
+  const server = createServer((request, response) => {
+    handleApi(store, request, response).catch(() => {
+      response.writeHead(500, { 'content-type': 'application/json' });
+      response.end('{}');
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  const base = `http://127.0.0.1:${address && typeof address === 'object' ? address.port : 0}`;
+  // Raw text, as a client could send it: JSON.stringify would never write these spellings.
+  const postText = async (path: string, text: string) => {
+    const response = await fetch(`${base}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: text });
+    return { status: response.status, body: await response.json() as Record<string, unknown> };
+  };
+  const setQuantityText = (requestId: string, quantity: string) =>
+    `{"input":{"jobId":"SYN-JOB-1","baseRevision":3,"requestId":"${requestId}","lineId":"materials","quantity":${quantity}},"actor":{"kind":"agent"}}`;
+  const savedQuantity = () => store.readJob('SYN-JOB-1')!.snapshot.draft!.lines.find((line) => line.lineId === 'materials')!.quantity;
+  const message = /must be a whole number from -9007199254740991 to 9007199254740991 written as plain digits/;
+  try {
+    assert.equal((await postText('/api/jobs', JSON.stringify({ jobId: 'SYN-JOB-1', snapshot: snapshot('Synthetic Customer') }))).status, 200);
+    assert.equal((await postText('/api/operations/estimate.start', '{"input":{"jobId":"SYN-JOB-1","baseRevision":1,"requestId":"start"},"actor":{"kind":"agent"}}')).status, 200);
+    const seven = await postText('/api/operations/estimate.set_quantity', setQuantityText('q7', '7').replace('"baseRevision":3', '"baseRevision":2'));
+    assert.equal(seven.status, 200);
+    assert.equal(savedQuantity(), 7);
+    assert.equal(store.readJob('SYN-JOB-1')!.revision, 3);
+    const savedText = JSON.stringify(store.readJob('SYN-JOB-1')!.snapshot);
+    assert.equal(savedText.split('"quantity":7').length, 2, 'the saved snapshot has one quantity of 7');
+
+    // Underflow, fractions that round to a whole number, fractions over the safe range, and 1.0 / 1e3 as the flags refuse them.
+    const refused = ['1e-400', '2.0000000000000001', '0.99999999999999999999', '9007199254740991.4', '1.0', '1e3', '7.0', '1e400'];
+    for (const literal of refused) {
+      // POST /api/operations/<name>: the catalog's answer shape.
+      const operation = await postText('/api/operations/estimate.set_quantity', setQuantityText(`raw-${literal}`, literal));
+      assert.equal(operation.status, 400, literal);
+      assert.equal(operation.body.ok, false);
+      assert.equal((operation.body.error as { code: string }).code, 'invalid_input');
+      assert.match((operation.body.error as { message: string }).message, message);
+
+      // POST /api/jobs/:jobId/draft: the saved snapshot with the quantity of 7 spelled another way.
+      const sync = await postText('/api/jobs/SYN-JOB-1/draft', `{"opId":"op-raw","baseRevision":3,"snapshot":${savedText.replace('"quantity":7', `"quantity":${literal}`)}}`);
+      assert.equal(sync.status, 400, literal);
+      assert.equal(sync.body.error, 'invalid_input');
+      assert.match(sync.body.reason as string, message);
+
+      // POST /api/jobs: a first sync carrying the same estimate.
+      const createText = savedText.replace('"quantity":7', `"quantity":${literal}`).replaceAll('SYN-JOB-1', 'SYN-JOB-2');
+      const create = await postText('/api/jobs', `{"jobId":"SYN-JOB-2","snapshot":${createText}}`);
+      assert.equal(create.status, 400, literal);
+      assert.equal(create.body.error, 'invalid_input');
+      assert.equal(store.readJob('SYN-JOB-2'), null);
+    }
+    // A number in any field is checked, such as the sync's baseRevision.
+    const spelledBase = await postText('/api/jobs/SYN-JOB-1/draft', `{"opId":"op-raw-base","baseRevision":3.0,"snapshot":${savedText}}`);
+    assert.equal(spelledBase.status, 400);
+    assert.equal(spelledBase.body.error, 'invalid_input');
+
+    // The same requestId with 7 spelled differently is refused before parsing, never replayed; with 7 itself it replays.
+    for (const spelling of ['7.0', '7.0000000000000001', '7e0']) {
+      const reused = await postText('/api/operations/estimate.set_quantity', setQuantityText('q7', spelling).replace('"baseRevision":3', '"baseRevision":2'));
+      assert.equal(reused.status, 400, spelling);
+      assert.equal((reused.body.error as { code: string }).code, 'invalid_input');
+      assert.equal('result' in reused.body, false);
+    }
+    const replayed = await postText('/api/operations/estimate.set_quantity', setQuantityText('q7', '7').replace('"baseRevision":3', '"baseRevision":2'));
+    assert.equal(replayed.status, 200);
+    assert.equal((replayed.body.result as { replayed: boolean }).replayed, true);
+
+    // Nothing was saved: the quantity is still 7, at revision 3.
+    assert.equal(savedQuantity(), 7);
+    assert.equal(store.readJob('SYN-JOB-1')!.revision, 3);
+  } finally {
+    server.close();
+    await once(server, 'close');
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

@@ -11,7 +11,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { basename } from 'node:path';
 import { catalogView, findOperation, type FieldSchema, type OperationAnswer, type OperationDefinition } from '../server/operations.ts';
-import { maxDocumentBytes, oversizeDocumentMessage } from '../src/jobs/limits.ts';
+import { maxDocumentBytes, oversizeDocumentMessage, refusedJsonNumber, refusedJsonNumberMessage } from '../src/jobs/limits.ts';
 import { agentActor, apiAddress, callOperation } from './client.ts';
 
 export type CliResult = { code: number; stdout: string; stderr: string };
@@ -64,6 +64,8 @@ function usageError(message: string, operation = ''): CliResult {
 function parseValue(name: string, field: FieldSchema, raw: string): unknown {
   if (field.type === 'string') return raw;
   if (field.type === 'object') {
+    const number = refusedJsonNumber(raw);
+    if (number !== null) throw new Error(`--${name}: ${refusedJsonNumberMessage(number)}`);
     try {
       return JSON.parse(raw);
     } catch {
@@ -125,6 +127,13 @@ export async function runCli(argv: string[], env: Record<string, string | undefi
   let input: Record<string, unknown> = {};
   const inputJson = flags.get('input');
   if (inputJson !== undefined) {
+    // Checked as text before parsing, as every JSON route does: JSON.parse would read 1e-400 as 0 and 2.0000000000000001 as 2.
+    const number = refusedJsonNumber(inputJson);
+    if (number !== null) {
+      const message = refusedJsonNumberMessage(number);
+      const answer = { ok: false, operation: definition.name, error: { code: 'invalid_input', message } };
+      return { code: 1, stdout: `${JSON.stringify(answer, null, 2)}\n`, stderr: `invalid_input: ${message}\n` };
+    }
     try {
       const parsed = JSON.parse(inputJson) as unknown;
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not_object');

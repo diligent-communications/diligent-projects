@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { appRequestLimit, documentRequestLimit, isDocumentName, isMediaType } from '../src/jobs/limits.ts';
+import { appRequestLimit, documentRequestLimit, isDocumentName, isMediaType, refusedJsonNumber, refusedJsonNumberMessage } from '../src/jobs/limits.ts';
 import { canonicalJson, type Actor, type JobDocument } from '../src/jobs/revision.ts';
 import { isDocumentId, isStorageId, type JobStore } from './job-store.ts';
 import {
@@ -76,11 +76,22 @@ function readBody(request: IncomingMessage, limit: number) {
   });
 }
 
+/** A body holding a number that is not a plain whole number, refused before it is parsed. */
+class BodyNumberRefused extends Error {
+  constructor(literal: string) {
+    super(refusedJsonNumberMessage(literal));
+  }
+}
+
 async function readJson(request: IncomingMessage, limit: number): Promise<Record<string, unknown>> {
   const raw = await readBody(request, limit);
+  const text = raw.toString('utf8');
+  // Checked as text before parsing: JSON.parse would read 1e-400 as 0 and 2.0000000000000001 as 2.
+  const number = refusedJsonNumber(text);
+  if (number !== null) throw new BodyNumberRefused(number);
   let parsed: unknown;
   try {
-    parsed = JSON.parse(raw.toString('utf8'));
+    parsed = JSON.parse(text);
   } catch {
     throw new BodyNotJson();
   }
@@ -230,6 +241,10 @@ export async function handleApi(store: JobStore, request: IncomingMessage, respo
       const message = 'The request body must be a JSON object.';
       if (operationRoute) return sendJson(response, 400, { ok: false, operation: operationName, error: { code: 'invalid_input', message } });
       return sendJson(response, 400, { error: 'invalid_input', reason: message });
+    }
+    if (error instanceof BodyNumberRefused) {
+      if (operationRoute) return sendJson(response, 400, { ok: false, operation: operationName, error: { code: 'invalid_input', message: error.message } });
+      return sendJson(response, 400, { error: 'invalid_input', reason: error.message });
     }
     if (error instanceof OperationFailure) return sendRefusal(response, error);
     // A malformed percent escape in the path, such as /api/operations/%E0%A4%A.

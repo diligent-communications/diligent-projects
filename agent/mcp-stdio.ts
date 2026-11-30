@@ -34,6 +34,9 @@ export function trailingRequestId(tail: string): string | number | null {
   return Number.isSafeInteger(value) ? value : null;
 }
 
+/** A check of one message's raw text: null to read it as normal, or a refusal with an optional reply. */
+export type LineCheck = (line: string) => { reason: string; reply: JSONRPCMessage | null } | null;
+
 export class LimitedStdioServerTransport implements Transport {
   onclose?: () => void;
   onerror?: (error: Error) => void;
@@ -49,8 +52,12 @@ export class LimitedStdioServerTransport implements Transport {
   private readonly stdin: Readable;
   private readonly stdout: Writable;
 
-  constructor(maxMessageBytes: number, stdin: Readable = process.stdin, stdout: Writable = process.stdout) {
+  /** Checks each message's raw text before it is parsed. A refusal is not delivered; its reply, if any, is sent. */
+  private readonly checkLine?: LineCheck;
+
+  constructor(maxMessageBytes: number, stdin: Readable = process.stdin, stdout: Writable = process.stdout, checkLine?: LineCheck) {
     this.maxMessageBytes = maxMessageBytes;
+    this.checkLine = checkLine;
     this.stdin = stdin;
     this.stdout = stdout;
   }
@@ -98,6 +105,13 @@ export class LimitedStdioServerTransport implements Transport {
     this.chunks = [];
     this.size = 0;
     if (line.trim() === '') return;
+    // Checked as text before parsing: a message the check refuses is answered by the check and never runs.
+    const refusal = this.checkLine?.(line);
+    if (refusal) {
+      this.onerror?.(new Error(refusal.reason));
+      if (refusal.reply) void this.send(refusal.reply);
+      return;
+    }
     let message: JSONRPCMessage;
     try {
       message = deserializeMessage(line);

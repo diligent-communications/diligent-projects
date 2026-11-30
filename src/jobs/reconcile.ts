@@ -118,7 +118,8 @@ export function reconcileSyncResult(current: LocalRecord, next: LocalRecord): Lo
  * The screen after a refresh from the local API. A refreshed record is reconciled like a flush result. A refresh that
  * found the stored record already current may follow another tab's refresh, whose broadcast this tab may have missed:
  * a clean screen still showing an older base adopts the stored record, so it never shows an older revision as synced.
- * While typed input is held on screen, only an already stored refresh is shown; nothing else replaces the draft.
+ * While typed input is held on screen, nothing replaces the draft, not even a refresh already stored. A screen with
+ * edits newer than the refreshed record keeps them on the base they were made on.
  */
 export function recordAfterApiRefresh(
   shown: LocalRecord,
@@ -127,8 +128,16 @@ export function recordAfterApiRefresh(
 ): LocalRecord {
   const stored = refresh.record;
   if (!stored || refresh.status === 'unavailable' || stored.snapshot.jobId !== shown.snapshot.jobId) return shown;
-  if (refresh.status === 'refreshed') return reconcileSyncResult(shown, stored);
+  // Typed input held on screen keeps the screen, so its text is not pruned; the stored refresh is shown once it is
+  // applied or cleared, as with a refresh that finds the stored record already current.
   if (holdingTypedInput) return shown;
+  if (refresh.status === 'refreshed') {
+    // A screen further ahead than the refreshed record holds edits typed while the refresh was saved, made on the
+    // older base. They are never moved onto the newer revision, as a flush result's newer local edit would be: their
+    // queued saves are refused as stale and keep the recovery notice, and so is any further edit made on this screen.
+    if (shown.localRevision > stored.localRevision) return shown;
+    return reconcileSyncResult(shown, stored);
+  }
   const clean = shown.stored && !shown.browserSaveError && shown.tabNotice == null && shown.conflict == null && shown.pending == null;
   if (!clean) return shown;
   if ((stored.baseRevision ?? -1) <= (shown.baseRevision ?? -1)) return shown;

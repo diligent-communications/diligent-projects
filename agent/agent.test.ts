@@ -12,6 +12,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js';
 import { runCli } from './cli.ts';
+import { callOperation } from './client.ts';
 import { mcpStdioMessageLimit } from './mcp.ts';
 import { trailingRequestId } from './mcp-stdio.ts';
 import { createJobStore } from '../server/job-store.ts';
@@ -516,6 +517,76 @@ test('a document attached in the app is uploaded before the sync write that list
   }
 });
 
+test('a job with documents finishes its first sync and its restore on the real API after a detail was cleared', async () => {
+  let api = await startApi();
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const realFetch = globalThis.fetch;
+  // The API address can change mid-test, as when the local API's data folder is lost and it starts empty.
+  globalThis.fetch = ((url: string | URL | Request, init?: RequestInit) => realFetch(typeof url === 'string' && url.startsWith('/') ? `${api.api}${url}` : url, init)) as typeof fetch;
+  const sha256 = createHash('sha256').update(planBytes).digest('hex');
+  const plan = { id: 'doc-app-plan', name: 'synthetic-plan.txt', mediaType: 'text/plain', byteLength: planBytes.length, sha256 };
+  const planBuffer = () => planBytes.buffer.slice(planBytes.byteOffset, planBytes.byteOffset + planBytes.byteLength);
+  const post = async (path: string, body: unknown) => {
+    const response = await realFetch(`${api.api}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    return { status: response.status, body: await response.json() as Record<string, unknown> };
+  };
+  try {
+    // First sync: offline, the plan was attached and the estimate started with both details filled in, then the site
+    // address was cleared before the job ever reached the API.
+    const firstJob = 'SYN-JOB-FIRST-CLEARED';
+    const record = newAppRecord(firstJob);
+    record.snapshot = { ...record.snapshot, siteLabel: '', draft: deriveDraft(template, firstJob), documents: [plan] };
+    record.documentSync = { [plan.id]: 'browser' };
+    record.documentLocal = { [plan.id]: true };
+    await memory.store.saveFile(firstJob, plan.id, planBuffer());
+    await memory.store.saveRecord(record, 'sync');
+    const first = await flushJob(firstJob);
+    assert.equal(first?.syncError, undefined);
+    assert.equal(first?.saveState, 'synced');
+    assert.equal(first?.baseRevision, 2);
+    assert.equal(api.store.readJob(firstJob)?.snapshot.siteLabel, '');
+    assert.deepEqual(api.store.readJob(firstJob)?.snapshot.documents, [plan]);
+
+    // The details rule still holds after that first sync: a document newly listed with the site address empty is refused.
+    const extra = { ...plan, id: 'doc-app-extra', name: 'extra-plan.txt' };
+    assert.equal((await post(`/api/jobs/${firstJob}/documents`, { document: extra, bytesBase64: planBytes.toString('base64') })).status, 200);
+    const newlyListed = await post(`/api/jobs/${firstJob}/draft`, { opId: 'op-extra', baseRevision: 2, snapshot: { ...api.store.readJob(firstJob)!.snapshot, documents: [plan, extra] } });
+    assert.equal(newlyListed.status, 409);
+    assert.equal(newlyListed.body.error, 'details_required');
+    assert.equal(api.store.readJob(firstJob)?.revision, 2);
+
+    // Restore: a job saved with its plan and both details has the customer name cleared and synced, then the API loses its data.
+    const restoredJob = 'SYN-JOB-RESTORE-CLEARED';
+    const saved = newAppRecord(restoredJob);
+    saved.snapshot = { ...saved.snapshot, draft: deriveDraft(template, restoredJob), documents: [plan] };
+    saved.documentSync = { [plan.id]: 'browser' };
+    saved.documentLocal = { [plan.id]: true };
+    await memory.store.saveFile(restoredJob, plan.id, planBuffer());
+    await memory.store.saveRecord(saved, 'sync');
+    assert.equal((await flushJob(restoredJob))?.saveState, 'synced');
+    const cleared = await appEdit(memory, restoredJob, (snapshot) => ({ ...snapshot, customerName: '' }));
+    assert.equal(cleared?.saveState, 'synced');
+    assert.equal(api.store.readJob(restoredJob)?.revision, 3);
+    await api.close();
+    api = await startApi();
+    const restored = await appEdit(memory, restoredJob, (snapshot) => ({ ...snapshot, customerPhone: '555-0100' }));
+    assert.equal(restored?.syncError, undefined);
+    assert.equal(restored?.saveState, 'synced');
+    const job = api.store.readJob(restoredJob);
+    assert.equal(job?.snapshot.customerName, '');
+    assert.equal(job?.snapshot.customerPhone, '555-0100');
+    assert.deepEqual(job?.snapshot.documents, [plan]);
+    assert.equal(api.store.readDocument(restoredJob, plan.id)?.bytes.equals(planBytes), true);
+    assert.notEqual(job?.snapshot.draft, null);
+  } finally {
+    globalThis.fetch = realFetch;
+    resetSyncForTests();
+    await api.close();
+  }
+});
+
 test('an 8 MB document attaches and reads back over real MCP stdio, and oversize requests are refused without ending the session', async () => {
   const api = await startApi();
   const transport = new StdioClientTransport({
@@ -633,7 +704,7 @@ test('the CLI refuses flags named after Object.prototype members as unknown, bef
 });
 
 
-test('a number too large to send is refused through CLI flags, CLI --input and MCP, and the saved quantity is unchanged', async () => {
+test('a number that is not a plain whole number is refused through CLI flags, CLI --input and MCP, and the saved quantity is unchanged', async () => {
   const api = await startApi();
   const env = { PROJECTS_API: api.api, PROJECTS_ACTOR_LABEL: 'Synthetic CLI agent' };
   const jobId = 'SYN-JOB-HUGE-NUMBER';
@@ -655,13 +726,20 @@ test('a number too large to send is refused through CLI flags, CLI --input and M
       assert.match(flag.stderr, /--quantity must be a whole number from/);
     }
 
-    // --input: JSON.parse reads 1e400 and 400 nines as Infinity. The shared client refuses them unsent.
-    for (const quantity of ['1e400', nines, `-${nines}`]) {
+    // --input: every number is checked as text before parsing. JSON.parse would read 1e400 and 400 nines as Infinity,
+    // 1e-400 as 0, and the long fractions as whole numbers; 1.0 and 1e3 are refused as the flags refuse them.
+    const refused = ['1e400', nines, `-${nines}`, '1e-400', '2.0000000000000001', '0.99999999999999999999', '9007199254740991.4', '1.0', '1e3'];
+    for (const quantity of refused) {
       const raw = await runCli(['estimate.set_quantity', '--input', `{"jobId":"${jobId}","baseRevision":3,"requestId":"huge-${quantity.length}","lineId":"materials","quantity":${quantity}}`], env);
-      assert.equal(raw.code, 1);
+      assert.equal(raw.code, 1, quantity);
       refusedWith(answerOf(raw), 'invalid_input');
-      assert.match(raw.stdout, /input\.quantity is not a finite number/);
+      assert.match(raw.stdout, /must be a whole number from -9007199254740991 to 9007199254740991 written as plain digits/);
+      assert.equal(savedQuantity(), 7);
     }
+    // A caller of the shared client that passes Infinity itself is still refused unsent.
+    const direct = await callOperation(api.api, 'estimate.set_quantity', { jobId, baseRevision: 3, requestId: 'direct-infinity', lineId: 'materials', quantity: Infinity }, { kind: 'agent' });
+    refusedWith(direct, 'invalid_input');
+    assert.match(JSON.stringify(direct), /input\.quantity is not a finite number/);
 
     // MCP: raw protocol lines, since an SDK client would itself turn Infinity into null before sending.
     const lines: string[] = [];
@@ -675,9 +753,10 @@ test('a number too large to send is refused through CLI flags, CLI --input and M
         newline = buffered.indexOf('\n');
       }
     });
+    type RawReply = { id?: number; result?: { isError?: boolean; content: Array<{ text: string }> }; error?: { code: number; message: string } };
     const reply = async (id: number) => {
       for (let waited = 0; waited < 300; waited += 1) {
-        const found = lines.map((line) => JSON.parse(line) as { id?: number; result?: { isError?: boolean; content: Array<{ text: string }> } }).find((message) => message.id === id);
+        const found = lines.map((line) => JSON.parse(line) as RawReply).find((message) => message.id === id);
         if (found) return found;
         await new Promise((resolve) => setTimeout(resolve, 50));
       }
@@ -686,21 +765,39 @@ test('a number too large to send is refused through CLI flags, CLI --input and M
     mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'synthetic-raw-client', version: '0.0.0' } } })}\n`);
     await reply(1);
     mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
-    const tools = ['1e400', nines];
-    tools.forEach((quantity, index) => {
+    refused.forEach((quantity, index) => {
       mcp.stdin.write(`{"jsonrpc":"2.0","id":${index + 2},"method":"tools/call","params":{"name":"estimate_set_quantity","arguments":{"jobId":"${jobId}","baseRevision":3,"requestId":"mcp-huge-${index}","lineId":"materials","quantity":${quantity}}}}\n`);
     });
-    for (let index = 0; index < tools.length; index += 1) {
+    for (let index = 0; index < refused.length; index += 1) {
       const message = await reply(index + 2);
-      assert.equal(message.result?.isError, true);
+      assert.equal(message.result?.isError, true, refused[index]);
       const answer = JSON.parse(message.result?.content[0]?.text ?? '{}') as OperationAnswer;
+      assert.equal(answer.operation, 'estimate.set_quantity');
       refusedWith(answer, 'invalid_input');
-      assert.match(JSON.stringify(answer), /input\.quantity is not a finite number/);
+      assert.match(JSON.stringify(answer), /must be a whole number from -9007199254740991 to 9007199254740991 written as plain digits/);
     }
+    // Another request holding such a number is refused with a protocol error, and the session keeps working.
+    mcp.stdin.write('{"jsonrpc":"2.0","id":40,"method":"tools/list","params":{"_meta":{"progressToken":1.5}}}\n');
+    assert.equal((await reply(40)).error?.code, -32602);
+    mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 41, method: 'tools/list', params: {} })}\n`);
+    assert.equal((await reply(41)).error, undefined);
 
     // Nothing was saved by any refused call: the quantity is still 7, at the same revision.
     assert.equal(savedQuantity(), 7);
     assert.equal(api.store.readJob(jobId)!.revision, 3);
+
+    // A reused requestId cannot replay with a differently spelled number: the spelling is refused before parsing.
+    const reuse = (quantity: string) => runCli(['estimate.set_quantity', '--input', `{"jobId":"${jobId}","baseRevision":3,"requestId":"spelled-2","lineId":"materials","quantity":${quantity}}`], env);
+    const first = ok(answerOf(await reuse('2')));
+    assert.equal(first.revision, 4);
+    for (const spelling of ['2.0000000000000001', '2.0', '2e0']) {
+      const again = answerOf(await reuse(spelling));
+      refusedWith(again, 'invalid_input');
+      assert.equal(JSON.stringify(again).includes('replayed'), false, spelling);
+    }
+    assert.equal(ok(answerOf(await reuse('2'))).replayed, true);
+    assert.equal(savedQuantity(), 2);
+    assert.equal(api.store.readJob(jobId)!.revision, 4);
   } finally {
     mcp.kill();
     await api.close();

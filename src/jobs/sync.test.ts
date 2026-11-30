@@ -1262,6 +1262,71 @@ test('an edit that commits inside the refresh window is kept, and its sync meets
   assert.equal(quantityOf(synced!.snapshot), 21);
 });
 
+test('edits typed while a refresh is saved are never moved onto the newer API revision, even with a further edit', async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  const jobId = 'SYN-REFRESH-AHEAD';
+  const start = priced(jobId, 10);
+  // The browser is synced at API revision 4; an agent has since saved revision 5.
+  const server = agentWroteRevision5(jobId, start);
+  fakeJobApi(server);
+  await memory.store.saveRecord(record(start, { saveState: 'synced', baseRevision: 4, localRevision: 4, writerId: 'tab-a' }), 'sync');
+
+  // As the Job screen: each edit is shown at once and its browser save is queued. Here two edits are typed while the
+  // refresh is being saved, so their saves run only after the refresh's store transaction.
+  let screen = (await memory.store.loadRecord(jobId))!;
+  let refreshStored: () => void = () => undefined;
+  const refreshSaved = new Promise<void>((resolve) => {
+    refreshStored = resolve;
+  });
+  const edits: Array<Promise<LocalRecord>> = [];
+  const edit = (quantity: number) => {
+    screen = withLocalSnapshot(screen, priced(jobId, quantity));
+    edits.push(persistRecord(screen));
+  };
+  useJobStorage({
+    ...memory.store,
+    async saveRecord(next, purpose) {
+      if (purpose === 'refresh') {
+        edit(21);
+        edit(22);
+        const outcome = await memory.store.saveRecord(next, purpose);
+        refreshStored();
+        return outcome;
+      }
+      if (purpose === 'edit') await refreshSaved;
+      return memory.store.saveRecord(next, purpose);
+    },
+  });
+
+  const refreshed = await refreshFromApi(jobId);
+  assert.equal(refreshed.status, 'refreshed');
+  assert.equal(screen.localRevision, 6, 'the screen is two local edits ahead of the stored record it read');
+  // The refresh result lands while those edits' saves are still queued.
+  screen = recordAfterApiRefresh(screen, refreshed, false);
+  assert.equal(quantityOf(screen.snapshot), 22, 'the on-screen edit is kept');
+  assert.equal(screen.baseRevision, 4, 'the on-screen edit stays on the base it was made on');
+  // A further edit before the queued saves resolve.
+  edit(23);
+  const results = await Promise.all(edits);
+  for (const result of results) assert.ok(result.tabNotice, 'every edit made on the older copy is refused as stale and keeps the recovery notice');
+
+  // Nothing made on the older copy reaches the API: the agent's revision 5 is not overwritten.
+  const synced = await flushJob(jobId);
+  assert.equal(server.job.revision, 5);
+  assert.equal(quantityOf(server.job.snapshot), 50);
+  assert.equal(synced?.baseRevision, 5);
+  assert.equal(quantityOf(synced!.snapshot), 50);
+});
+
+test('typed input held on screen when a refresh result lands keeps the screen, so the text is not pruned', () => {
+  const jobId = 'SYN-REFRESH-TYPED';
+  const shown = record(priced(jobId, 10), { saveState: 'synced', baseRevision: 4, localRevision: 4 });
+  const stored = record(priced(jobId, 50), { saveState: 'synced', baseRevision: 5, localRevision: 5 });
+  assert.equal(recordAfterApiRefresh(shown, { status: 'refreshed', record: stored }, true), shown);
+  assert.equal(recordAfterApiRefresh(shown, { status: 'refreshed', record: stored }, false).baseRevision, 5);
+});
+
 test('a refresh with no edit in the window still loads the newer API revision', async () => {
   resetSyncForTests();
   const memory = createMemoryStore();

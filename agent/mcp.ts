@@ -7,11 +7,15 @@
  * `POST /api/operations/<name>`, recorded as an agent. Standard output carries the protocol only.
  */
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { CallToolRequestSchema, ListToolsRequestSchema, type JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
+import { refusedJsonNumber, refusedJsonNumberMessage } from '../src/jobs/limits.ts';
 import { jsonSchema, operations, type OperationAnswer } from '../server/operations.ts';
 import type { Actor } from '../src/jobs/revision.ts';
 import { agentActor, apiAddress, callOperation } from './client.ts';
-import { LimitedStdioServerTransport } from './mcp-stdio.ts';
+import { LimitedStdioServerTransport, type LineCheck } from './mcp-stdio.ts';
+
+/** JSON-RPC "Invalid params". */
+const invalidParams = -32602;
 
 /**
  * The largest MCP message, either way, that carries an 8 MB document: 8,388,608 bytes are 11,184,812 base64
@@ -55,6 +59,34 @@ export function toolResult(answer: OperationAnswer) {
   return result;
 }
 
+/**
+ * The shared raw-number check on one MCP message, before it is parsed. A `tools/call` holding a number that is not a
+ * plain whole number, such as `1e-400` or `2.0000000000000001`, is answered with the operation's `invalid_input`
+ * refusal and never runs; any other request with such a number gets JSON-RPC error -32602.
+ */
+export const checkMcpLine: LineCheck = (line) => {
+  const number = refusedJsonNumber(line);
+  if (number === null) return null;
+  const reason = refusedJsonNumberMessage(number);
+  type Envelope = { id?: unknown; method?: unknown; params?: { name?: unknown } } | null;
+  let parsed: Envelope;
+  try {
+    // Read only to address the reply: nothing in this message runs.
+    parsed = JSON.parse(line) as Envelope;
+  } catch {
+    return { reason, reply: null };
+  }
+  const id = parsed?.id;
+  if (typeof id !== 'string' && !(typeof id === 'number' && Number.isSafeInteger(id))) return { reason, reply: null };
+  const toolName = parsed?.method === 'tools/call' ? parsed.params?.name : undefined;
+  const tool = toolName === undefined ? undefined : operations.find((item) => item.tool === toolName);
+  if (tool) {
+    const result = toolResult({ ok: false, operation: tool.name, error: { code: 'invalid_input', message: reason } });
+    return { reason, reply: { jsonrpc: '2.0', id, result } as JSONRPCMessage };
+  }
+  return { reason, reply: { jsonrpc: '2.0', id, error: { code: invalidParams, message: reason } } };
+};
+
 export function createMcpServer(api: string, actor: Actor) {
   const server = new Server({ name: 'diligent-projects', version: '0.1.0' }, { capabilities: { tools: {} } });
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: toolList() }));
@@ -90,7 +122,7 @@ export async function main(argv: string[], env: Record<string, string | undefine
     return;
   }
   const server = createMcpServer(api, actor);
-  const transport = new LimitedStdioServerTransport(mcpStdioMessageLimit);
+  const transport = new LimitedStdioServerTransport(mcpStdioMessageLimit, process.stdin, process.stdout, checkMcpLine);
   // Standard output carries the protocol only; transport problems, such as an oversize message, go to standard error.
   server.onerror = (error) => process.stderr.write(`projects mcp: ${error.message}
 `);

@@ -336,6 +336,11 @@ function checkSnapshotSize(snapshot: JobSnapshot) {
  * A newly started estimate needs the customer name and site address. On the app's create (`carriedEstimate`), the
  * draft is not newly started: the app only starts an estimate once both are filled in, and either may be cleared
  * afterwards, as `job.update_details` and the sync write allow. So the create does not ask for them again.
+ *
+ * Newly listed documents need them too, except on the first sync after the app's create (`carriedDocuments`). That
+ * create carries no documents, so the documents of the browser's copy, each attached while both details were filled
+ * in, are uploaded and listed by the sync that follows it, when restoring a job the API lost or on a browser job's
+ * first sync. They are carried, not newly attached, so a detail cleared since then does not hold back that sync.
  */
 export function checkSnapshotTransition(
   store: JobStore,
@@ -343,6 +348,7 @@ export function checkSnapshotTransition(
   previous: JobSnapshot | null,
   snapshot: JobSnapshot,
   carriedEstimate = false,
+  carriedDocuments = false,
 ) {
   const template = templates.find((item) => item.id === snapshot.templateId);
   if (!template) return badSnapshot(`templateId ${snapshot.templateId} is not a known template`);
@@ -363,7 +369,7 @@ export function checkSnapshotTransition(
   const kept = new Set((previous?.documents ?? []).map((document) => canonicalJson(document)));
   for (const document of snapshot.documents) {
     if (kept.has(canonicalJson(document))) continue;
-    requireDetails(snapshot, 'attach documents');
+    if (!carriedDocuments) requireDetails(snapshot, 'attach documents');
     // As document.attach: a new or changed entry needs a name, and it must repeat the stored record exactly, so a
     // stored document ID never carries a different name or media type in the job than in document.read or the download.
     if (!isDocumentName(document.name)) badSnapshot(`document ${document.id} needs a name`);
@@ -464,11 +470,14 @@ export function saveAppSnapshot(
   const problem = snapshotProblem(jobId, request.snapshot);
   if (problem) badSnapshot(problem);
   const snapshot = request.snapshot as JobSnapshot;
+  // The check runs only when baseRevision is the saved revision, so this is the sync right after the app's create,
+  // which is recorded as a person. A job created through job.create by an agent gets its documents through document.attach.
+  const firstSyncAfterAppCreate = request.baseRevision === 1 && store.readRevision(jobId, 1)?.createdBy?.kind === 'person';
   return store.submit(
     jobId,
     { opId: request.opId, baseRevision: request.baseRevision, snapshot },
     { actor, operation: appSyncOperation, at: now() },
-    (current) => checkSnapshotTransition(store, jobId, current, snapshot),
+    (current) => checkSnapshotTransition(store, jobId, current, snapshot, false, firstSyncAfterAppCreate),
   );
 }
 

@@ -41,6 +41,40 @@ export function documentSizeError(size: number): string | null {
   return null;
 }
 
+const jsonNumberToken = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+
+/**
+ * The first number in raw JSON text that is not a plain whole number from -9007199254740991 to 9007199254740991,
+ * such as `1.5`, `1.0`, `1e3`, `1e-400` or `2.0000000000000001`, or null when every number is one. Every number in
+ * these requests is a whole number, and JSON.parse would silently turn `1e-400` into 0 or `2.0000000000000001` into 2,
+ * so the CLI's `--input`, MCP stdio and the local API's JSON routes check the text with this before parsing it. Text
+ * inside strings is skipped. It does not check that the text is valid JSON; JSON.parse does that afterwards.
+ */
+export function refusedJsonNumber(text: string): string | null {
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code === 0x22) {
+      // A string: skip to its closing quote, stepping over escapes such as \" and \\.
+      index += 1;
+      while (index < text.length && text.charCodeAt(index) !== 0x22) index += text.charCodeAt(index) === 0x5c ? 2 : 1;
+      continue;
+    }
+    if (code !== 0x2d && (code < 0x30 || code > 0x39)) continue;
+    jsonNumberToken.lastIndex = index;
+    const literal = jsonNumberToken.exec(text)?.[0];
+    if (!literal) continue;
+    if (!/^-?\d+$/.test(literal) || !Number.isSafeInteger(Number(literal))) return literal;
+    index += literal.length - 1;
+  }
+  return null;
+}
+
+/** The refusal for a number found by `refusedJsonNumber`. */
+export function refusedJsonNumberMessage(literal: string): string {
+  const shown = literal.length > 40 ? `${literal.slice(0, 40)}...` : literal;
+  return `Every number must be a whole number from ${Number.MIN_SAFE_INTEGER} to ${Number.MAX_SAFE_INTEGER} written as plain digits, with no fraction or exponent. ${shown} is not, so the request was refused before it was read. Nothing was saved.`;
+}
+
 /**
  * Where the first number JSON cannot carry (NaN or ±Infinity) sits in a request body, such as `input.quantity`, or null
  * when there is none. JSON.stringify would send such a number as null, and a nullable field such as a quantity would
