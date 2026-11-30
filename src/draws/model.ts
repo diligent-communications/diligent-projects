@@ -1,0 +1,376 @@
+/**
+ * Draws, Draw Helper and Contingency data model.
+ *
+ * Money is integer cents. Rates are integer basis points (1% = 100 bps).
+ * `null` always means "not entered"; it is never treated as zero.
+ */
+
+/** Who made a change. Same shape as the shared operation catalog: a kind and an optional display label. */
+export type Actor = { kind: 'person' | 'agent'; label?: string };
+
+export type DrawCategory = { categoryId: string; name: string };
+
+/** A fixed-price line from the accepted estimate. `approvedCents` is its billing ceiling across every Draw. */
+export type DrawLine = {
+  lineId: string;
+  categoryId: string;
+  label: string;
+  approvedCents: number;
+  /** Desired markup used by the Draw Helper target. Missing markup means the target is not calculated. */
+  markupBps: number | null;
+  /** Cost entered by hand (not from a vendor bill). Missing is not zero. */
+  manualCostCents: number | null;
+  /** Calculation basis typed over the recorded cost. Missing means "use recorded cost". */
+  overrideCostCents: number | null;
+  done: boolean;
+  costCode: string | null;
+};
+
+export type ContingencyRow = {
+  rowId: string;
+  description: string;
+  amountCents: number;
+  attributedLineId: string | null;
+  costCode: string | null;
+};
+
+export type DrawLineEntry = {
+  lineId: string;
+  currentCents: number;
+  /** Percent complete used to suggest this amount, if the user chose one. */
+  percentCompleteBps: number | null;
+};
+
+export type IssueRecord = {
+  chargeId: string;
+  drawNumber: number;
+  invoiceNumber: string;
+  issuedAt: string;
+  actor: Actor;
+  requestId: string;
+  snapshot: DrawPacketSnapshot;
+};
+
+export type Draw = {
+  drawId: string;
+  status: 'draft' | 'issued';
+  /** Tax rate for the customer charge. `null` blocks issue; `0` is a deliberate no-tax choice. */
+  taxRateBps: number | null;
+  entries: DrawLineEntry[];
+  contingencyRows: ContingencyRow[];
+  issue: IssueRecord | null;
+};
+
+export type VendorBillSource = 'synthetic_feed' | 'manual_upload';
+
+/** The uploaded file behind a manual bill. Its bytes are kept by SHA-256 in the bill document store. */
+export type BillDocument = { fileName: string; mediaType: string; byteLength: number; sha256: string };
+
+/** Largest bill file Draws keeps (same limit as job documents). */
+export const maxBillDocumentBytes = 8 * 1024 * 1024;
+
+/** Longest cost code Draws stores, on a bill or a Contingency row. */
+export const maxCostCodeLength = 80;
+
+/** The local calendar day of a moment, as `YYYY-MM-DD` (not the UTC day of its ISO text). */
+export function localBusinessDate(at: Date | string): string {
+  const date = typeof at === 'string' ? new Date(at) : at;
+  if (Number.isNaN(date.getTime())) throw new DrawsError('issue_date_invalid');
+  const pad = (value: number, width = 2) => String(value).padStart(width, '0');
+  return `${pad(date.getFullYear(), 4)}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+const dayMs = 24 * 60 * 60 * 1000;
+
+/**
+ * Check a business issue date against the moment of issue: a real `YYYY-MM-DD` calendar day within one
+ * day of the UTC day of `issuedAt`, so every time zone's local day is allowed and nothing is backdated.
+ */
+export function checkIssueDate(issueDate: unknown, issuedAt: string): string {
+  if (typeof issueDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(issueDate)) throw new DrawsError('issue_date_invalid');
+  const day = Date.parse(`${issueDate}T00:00:00.000Z`);
+  if (Number.isNaN(day) || new Date(day).toISOString().slice(0, 10) !== issueDate) throw new DrawsError('issue_date_invalid');
+  const issued = Date.parse(issuedAt);
+  if (Number.isNaN(issued)) throw new DrawsError('issue_date_invalid');
+  const issuedDay = Date.parse(`${new Date(issued).toISOString().slice(0, 10)}T00:00:00.000Z`);
+  if (Math.abs(day - issuedDay) > dayMs) throw new DrawsError('issue_date_invalid', { issueDate, issuedAt });
+  return issueDate;
+}
+
+export type VendorBill = {
+  billId: string;
+  vendorLabel: string;
+  billNumber: string;
+  description: string;
+  amountCents: number;
+  costCode: string | null;
+  source: VendorBillSource;
+  documentSha256: string | null;
+  /** File name, type and size of the uploaded copy, when there is one. */
+  document: BillDocument | null;
+  /** The Draw Helper line this cost is counted against, or null while unresolved. */
+  attachedLineId: string | null;
+  /** Lines the user said this bill does not belong to; never suggested again. */
+  rejectedLineIds: string[];
+};
+
+export type ContingencyPool = { label: string; fundedCents: number | null };
+
+export type DrawBook = {
+  jobId: string;
+  customerLabel: string;
+  jobLabel: string;
+  categories: DrawCategory[];
+  /** Lines in Draw-screen order. Parts of one category may be split apart. */
+  lines: DrawLine[];
+  contingency: ContingencyPool;
+  draws: Draw[];
+  bills: VendorBill[];
+};
+
+export type PacketLine = {
+  lineId: string;
+  label: string;
+  approvedCents: number;
+  priorCents: number;
+  currentCents: number;
+  remainingCents: number;
+  done: boolean;
+};
+
+export type PacketGroup = { categoryId: string; heading: string; lines: PacketLine[] };
+
+export type PacketContingencyRow = {
+  rowId: string;
+  description: string;
+  amountCents: number;
+  attributedLineId: string | null;
+  attributedLabel: string | null;
+  costCode: string | null;
+};
+
+export type DrawPacketSnapshot = {
+  schema: 'draw-packet/v1';
+  jobId: string;
+  customerLabel: string;
+  jobLabel: string;
+  drawId: string;
+  drawNumber: number;
+  invoiceNumber: string;
+  chargeId: string;
+  issuedAt: string;
+  /**
+   * The business date the Draw was issued (`YYYY-MM-DD`, the issuer's local calendar day), frozen and
+   * digested with the packet. It is what the packet prints, never the UTC day of `issuedAt`.
+   */
+  issueDate: string;
+  taxRateBps: number;
+  groups: PacketGroup[];
+  /**
+   * Whether the Contingency pool was funded when the packet was built. Frozen and digested with the
+   * rest, so an issued packet for an unfunded pool always reads "Not funded", never "$0.00 approved".
+   * Packets issued before this field existed leave it out.
+   */
+  poolFunded?: boolean;
+  contingency: {
+    label: string;
+    fundedCents: number;
+    priorIssuedCents: number;
+    currentCents: number;
+    remainingAfterCents: number;
+    rows: PacketContingencyRow[];
+  };
+  totals: {
+    /** Fixed-price columns summed over every line: approved, prior, this Draw and remaining. */
+    fixedPrice: { approvedCents: number; priorCents: number; currentCents: number; remainingCents: number };
+    /** Fixed-price approved total plus the funded Contingency pool. */
+    contractCents: number;
+    /** Fixed-price and Contingency billing on earlier issued Draws, before tax. */
+    priorBilledBeforeTaxCents: number;
+    fixedPriceCurrentCents: number;
+    contingencyCurrentCents: number;
+    subtotalCents: number;
+    taxCents: number;
+    customerChargeCents: number;
+    billedToDateBeforeTaxCents: number;
+    balanceBeforeTaxCents: number;
+  };
+  digest: string;
+};
+
+export class DrawsError extends Error {
+  readonly code: string;
+  readonly details: Record<string, unknown>;
+
+  constructor(code: string, details: Record<string, unknown> = {}) {
+    super(code);
+    this.name = 'DrawsError';
+    this.code = code;
+    this.details = details;
+  }
+}
+
+/**
+ * The one ID rule for every Draws ID (job, Draw, category, line, Contingency row, vendor bill, request).
+ * Writes check it, so nothing is ever stored that a later operation would refuse to address.
+ */
+export const drawsIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/;
+
+export function isDrawsId(value: unknown): value is string {
+  return typeof value === 'string' && drawsIdPattern.test(value);
+}
+
+/** Add whole-cent amounts, refusing any total Draws cannot hold exactly. */
+export function checkedSum(values: Iterable<number>): number {
+  let total = 0;
+  for (const value of values) {
+    total += value;
+    if (!Number.isSafeInteger(total)) throw new DrawsError('amount_out_of_range');
+  }
+  return total;
+}
+
+export function checkedAdd(...values: number[]): number {
+  return checkedSum(values);
+}
+
+export function isWholeCents(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+export function isBps(value: unknown, max = 1_000_000): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= max;
+}
+
+/** `cents * bps / 10000`, rounded half up to the nearest cent. Same rule as the Estimate markup. */
+export function applyBps(cents: number, bps: number): number {
+  const product = cents * bps;
+  if (!Number.isSafeInteger(product) || product > Number.MAX_SAFE_INTEGER - 5000) {
+    throw new DrawsError('amount_out_of_range');
+  }
+  return Math.floor((product + 5000) / 10000);
+}
+
+/** Signed money text: `$0.00`, `$0.01`, `-$0.01`. Missing stays visibly missing. */
+export function formatMoney(cents: number | null): string {
+  if (cents == null) return 'Not entered';
+  const sign = cents < 0 ? '-' : '';
+  const abs = Math.abs(cents);
+  const dollars = Math.trunc(abs / 100);
+  return `${sign}$${dollars.toLocaleString('en-US')}.${String(abs % 100).padStart(2, '0')}`;
+}
+
+export function formatRate(bps: number | null): string {
+  if (bps == null) return 'Not chosen';
+  const whole = Math.trunc(bps / 100);
+  const fraction = bps % 100;
+  return fraction === 0 ? `${whole}%` : `${whole}.${String(fraction).padStart(2, '0').replace(/0$/, '')}%`;
+}
+
+/** Parse typed dollars (`1,234.5`) into whole cents. Empty text is `null`, never zero. */
+export function parseMoney(text: string): number | null {
+  const trimmed = text.trim().replace(/^\$/, '').replace(/,/g, '');
+  if (trimmed === '') return null;
+  if (!/^\d+(\.\d{1,2})?$/.test(trimmed)) throw new DrawsError('money_not_whole_cents');
+  const [dollars = '0', fraction = ''] = trimmed.split('.');
+  const cents = Number(dollars) * 100 + Number(fraction.padEnd(2, '0'));
+  if (!Number.isSafeInteger(cents)) throw new DrawsError('amount_out_of_range');
+  return cents;
+}
+
+/** Parse a typed percentage (`62.5`) into basis points. Empty text is `null`. */
+export function parsePercent(text: string, max = 10000): number | null {
+  const trimmed = text.trim().replace(/%$/, '');
+  if (trimmed === '') return null;
+  if (!/^\d+(\.\d{1,2})?$/.test(trimmed)) throw new DrawsError('percent_not_whole_bps');
+  const [whole = '0', fraction = ''] = trimmed.split('.');
+  const bps = Number(whole) * 100 + Number(fraction.padEnd(2, '0'));
+  if (bps > max) throw new DrawsError('percent_out_of_range');
+  return bps;
+}
+
+const messages: Record<string, string> = {
+  line_ceiling_exceeded: 'This amount would bill past the line’s approved amount.',
+  contingency_overdraw: 'This would spend more Contingency than is left in the pool.',
+  contingency_not_funded: 'Fund the Contingency category before adding Contingency rows.',
+  contingency_funding_below_use: 'Contingency cannot be funded below what is already issued or reserved.',
+  contingency_amount_zero: 'A Contingency charge must be more than $0.00.',
+  contingency_row_exists: 'That Contingency row already exists.',
+  unknown_contingency_row: 'That Contingency row does not exist.',
+  tax_rate_missing: 'Choose a tax rate (0% is allowed) before issuing this Draw.',
+  tax_rate_out_of_range: 'Enter a tax rate from 0 to 100 percent, with up to two decimals.',
+  draw_issued_locked: 'This Draw is issued and cannot be changed.',
+  draw_already_issued: 'This Draw was already issued.',
+  draw_not_issued: 'This Draw has not been issued yet, so there is no issued packet.',
+  draw_empty: 'This Draw has nothing to bill.',
+  draw_exists: 'A Draw with that ID already exists.',
+  percent_complete_stale: 'A percent-complete amount was figured before a later Draw was issued. Enter the percent again to recalculate it.',
+  pending_edits: 'Finish or fix the highlighted edits before issuing.',
+  unknown_draw: 'That Draw does not exist.',
+  unknown_line: 'That line does not exist.',
+  unknown_bill: 'That vendor bill does not exist.',
+  unknown_job: 'That job has no Draw book.',
+  bill_already_attached: 'That bill is already counted on a line.',
+  bill_attached_locked: 'Return this bill to unresolved before changing or removing it.',
+  bill_document_exists: 'This bill already has a file. Its file cannot be replaced.',
+  bill_not_attached: 'That bill is not attached to a line yet.',
+  bill_field_required: 'Enter the vendor, bill number and amount.',
+  bill_field_invalid: 'A bill field has the wrong kind of value.',
+  duplicate_bill: 'That bill is already in the invoice lookup. Attach the existing copy instead.',
+  document_digest_invalid: 'The file fingerprint must be a 64-character SHA-256.',
+  document_digest_mismatch: 'The file did not match its fingerprint. It was not added.',
+  document_empty: 'File is empty (0 bytes). Choose a non-empty file.',
+  document_too_large: 'This file is over 8 MB. It was not added.',
+  document_invalid: 'The file details are missing or not valid.',
+  document_write_unverified: 'The file could not be saved and read back. It was not added.',
+  unknown_document: 'That bill file is not stored.',
+  money_not_whole_cents: 'Enter dollars and cents, like 1250.00.',
+  money_required: 'Enter an amount.',
+  percent_not_whole_bps: 'Enter a percent with up to two decimals.',
+  percent_out_of_range: 'Percent complete must be between 0 and 100.',
+  markup_not_whole_bps: 'Enter a markup percent with up to two decimals.',
+  description_required: 'Describe the Contingency charge.',
+  cost_code_invalid: 'The cost code must be text of up to 80 characters.',
+  issue_date_invalid: 'The issue date must be the day the Draw is issued, as YYYY-MM-DD.',
+  label_required: 'Enter a name for the line.',
+  amount_out_of_range: 'This amount is outside the range Draws can store. Nothing was saved.',
+  packet_digest_mismatch: 'This issued packet no longer matches its fingerprint, so it is not shown. Contact support before reprinting.',
+  invoice_number_missing: 'An invoice number could not be assigned. Nothing was issued.',
+  invalid_id: 'An ID has characters IDs do not allow.',
+  book_exists: 'This job already has a Draw book.',
+  estimate_not_accepted: 'This job is still a Prospect. Accept its estimate before creating Draws.',
+  estimate_incomplete: 'The estimate is not ready to accept. Every line needs an amount, and the job needs a customer and site.',
+  book_invalid: 'The Draw book is not valid.',
+  book_field_invalid: 'The Draw book has a missing or invalid field.',
+  book_duplicate_id: 'The Draw book lists the same ID twice.',
+  book_unknown_category: 'A line refers to a category the book does not have.',
+  book_not_new: 'A new Draw book cannot carry Draws or bills.',
+  book_job_mismatch: 'The Draw book is for a different job.',
+  command_invalid: 'That change is not valid.',
+  command_unknown: 'That change is not one Draws supports.',
+  command_field_invalid: 'That change is missing a value or has the wrong kind of value.',
+  invalid_input: 'The request has a missing, unknown or invalid field.',
+  invalid_actor: 'The request must say whether a person or an agent made it.',
+  unknown_operation: 'There is no Draws operation with that name.',
+  base_revision_required: 'Read the Draw book first and send the revision your change is based on.',
+  stale_base_revision: 'Someone saved a newer version of these Draws. Nothing was saved. Reload and make the change again.',
+  request_id_reused: 'This request ID was already used for a different change. Nothing was saved.',
+  store_damaged: 'The Draws store could not be read. It was not replaced.',
+  server_unreachable: 'The server did not answer. Nothing was confirmed as saved.',
+};
+
+/** Plain-language text for an error code. Unknown codes get a general message, never the raw code. */
+export function messageForCode(code: string): string {
+  return messages[code] ?? 'That change could not be made. Nothing was saved.';
+}
+
+/** True when a code has its own message (used to check every code the engine can raise). */
+export function hasMessage(code: string): boolean {
+  return Object.hasOwn(messages, code);
+}
+
+
+export function errorMessage(error: unknown): string {
+  if (error instanceof DrawsError) return messageForCode(error.code);
+  return error instanceof Error ? error.message : String(error);
+}

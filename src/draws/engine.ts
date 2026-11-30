@@ -1,0 +1,580 @@
+import {
+  applyBps,
+  checkedAdd,
+  checkedSum,
+  DrawsError,
+  isBps,
+  isDrawsId,
+  isWholeCents,
+  maxCostCodeLength,
+  type ContingencyRow,
+  type Draw,
+  type DrawBook,
+  type DrawLine,
+} from './model.ts';
+
+/* ------------------------------------------------------------------ lookups */
+
+export function findLine(book: DrawBook, lineId: string): DrawLine {
+  const line = book.lines.find((item) => item.lineId === lineId);
+  if (!line) throw new DrawsError('unknown_line', { lineId });
+  return line;
+}
+
+export function findDraw(book: DrawBook, drawId: string): Draw {
+  const draw = book.draws.find((item) => item.drawId === drawId);
+  if (!draw) throw new DrawsError('unknown_draw', { drawId });
+  return draw;
+}
+
+function findDraft(book: DrawBook, drawId: string): Draw {
+  const draw = findDraw(book, drawId);
+  if (draw.status !== 'draft') throw new DrawsError('draw_issued_locked', { drawId });
+  return draw;
+}
+
+export function issuedDraws(book: DrawBook): Draw[] {
+  return book.draws
+    .filter((draw) => draw.status === 'issued' && draw.issue)
+    .sort((a, b) => (a.issue?.drawNumber ?? 0) - (b.issue?.drawNumber ?? 0));
+}
+
+export function entryCents(draw: Draw, lineId: string): number {
+  return draw.entries.find((entry) => entry.lineId === lineId)?.currentCents ?? 0;
+}
+
+function contingencyCents(draw: Draw): number {
+  return checkedSum(draw.contingencyRows.map((row) => row.amountCents));
+}
+
+/* ------------------------------------------------------------------ ledger */
+
+/** Billing on a line from issued Draws only. Drafts never count as prior billing. */
+export function priorBilledCents(book: DrawBook, lineId: string, beforeDrawNumber = Number.POSITIVE_INFINITY): number {
+  let total = 0;
+  for (const draw of issuedDraws(book)) {
+    if ((draw.issue?.drawNumber ?? 0) >= beforeDrawNumber) continue;
+    total = checkedAdd(total, entryCents(draw, lineId));
+  }
+  return total;
+}
+
+export type ContingencyLedger = {
+  label: string;
+  fundedCents: number | null;
+  issuedCents: number;
+  /** Contingency rows on every unissued draft, which hold pool money until issued or removed. */
+  reservedDraftCents: number;
+  /**
+   * Live balance shown in Draws: funded − issued − reserved by drafts. This is also exactly what
+   * any draft may still add, because its own rows are already counted as reserved.
+   */
+  remainingCents: number | null;
+};
+
+export function contingencyLedger(book: DrawBook): ContingencyLedger {
+  let issuedCents = 0;
+  let reservedDraftCents = 0;
+  for (const draw of book.draws) {
+    const cents = contingencyCents(draw);
+    if (draw.status === 'issued') issuedCents = checkedAdd(issuedCents, cents);
+    else reservedDraftCents = checkedAdd(reservedDraftCents, cents);
+  }
+  const funded = book.contingency.fundedCents;
+  return {
+    label: book.contingency.label,
+    fundedCents: funded,
+    issuedCents,
+    reservedDraftCents,
+    remainingCents: funded == null ? null : funded - issuedCents - reservedDraftCents,
+  };
+}
+
+/** Cost recorded on a line: hand-entered cost plus attached vendor bills. Nothing recorded is `null`, not zero. */
+export function recordedCostCents(book: DrawBook, lineId: string): number | null {
+  const line = findLine(book, lineId);
+  const bills = book.bills.filter((bill) => bill.attachedLineId === lineId);
+  if (line.manualCostCents == null && bills.length === 0) return null;
+  return checkedSum([line.manualCostCents ?? 0, ...bills.map((bill) => bill.amountCents)]);
+}
+
+/* --------------------------------------------------------------- Draw Helper */
+
+export type ProfitTone = 'green' | 'yellow' | 'red' | 'gray';
+export type ProfitLabel = 'Above target' | 'Below target' | 'Loss' | 'At target' | 'Not calculated';
+export type ProfitStatus = { tone: ProfitTone; label: ProfitLabel };
+
+/**
+ * Profit to date on a line: billing through the current Draw compared with cost to date
+ * and the before-tax target (cost plus desired markup).
+ *
+ * A loss needs only cost and billing, so billing below recorded cost is Red "Loss" even with no
+ * markup. The target comparisons (Green, Yellow, "At target") need the target; without it a line
+ * that is not at a loss is Gray "Not calculated".
+ */
+export function profitStatus(toDateCents: number, costCents: number | null, targetBeforeTaxCents: number | null): ProfitStatus {
+  if (costCents == null) return { tone: 'gray', label: 'Not calculated' };
+  if (toDateCents < costCents) return { tone: 'red', label: 'Loss' };
+  if (targetBeforeTaxCents == null) return { tone: 'gray', label: 'Not calculated' };
+  if (toDateCents > targetBeforeTaxCents) return { tone: 'green', label: 'Above target' };
+  if (toDateCents === targetBeforeTaxCents) return { tone: 'gray', label: 'At target' };
+  return { tone: 'yellow', label: 'Below target' };
+}
+
+export function targetBeforeTaxCents(costCents: number | null, markupBps: number | null): number | null {
+  if (costCents == null || markupBps == null) return null;
+  return applyBps(costCents, 10000 + markupBps);
+}
+
+/** Fixed-price suggestion from percent complete: approved × percent − prior billing, never below $0. */
+export function percentCompleteSuggestionCents(approvedCents: number, percentCompleteBps: number, priorCents: number): number {
+  if (!isBps(percentCompleteBps, 10000)) throw new DrawsError('percent_out_of_range');
+  return Math.max(0, applyBps(approvedCents, percentCompleteBps) - priorCents);
+}
+
+/**
+ * True when a draft entry was figured from a percent complete but no longer equals
+ * approved × percent − prior billing, because another Draw was issued after it was entered.
+ */
+export function percentCompleteIsStale(book: DrawBook, drawId: string, lineId: string): boolean {
+  const draw = findDraw(book, drawId);
+  if (draw.status !== 'draft') return false;
+  const entry = draw.entries.find((item) => item.lineId === lineId);
+  if (!entry || entry.percentCompleteBps == null) return false;
+  const line = findLine(book, lineId);
+  return percentCompleteSuggestionCents(line.approvedCents, entry.percentCompleteBps, priorBilledCents(book, lineId)) !== entry.currentCents;
+}
+
+export type DrawHelperRow = {
+  lineId: string;
+  categoryId: string;
+  label: string;
+  done: boolean;
+  approvedCents: number;
+  priorBilledCents: number;
+  actualDrawCents: number;
+  toDateCents: number;
+  unusedAllowanceCents: number;
+  percentCompleteBps: number | null;
+  /** The percent-complete amount was figured before a later Draw was issued; issue is blocked until it is entered again. */
+  percentCompleteStale: boolean;
+  /** Hand-entered part of the recorded cost; attached vendor bills make up the rest. */
+  manualCostCents: number | null;
+  recordedCostCents: number | null;
+  overrideCostCents: number | null;
+  /** Cost used for the target and suggestion: the override when there is one, otherwise recorded cost. */
+  basisCostCents: number | null;
+  markupBps: number | null;
+  /** Target from the calculation basis (override or recorded cost). Drives the suggestion. */
+  targetBeforeTaxCents: number | null;
+  /** Target from actual recorded cost. Drives the status, so an override never hides a loss. */
+  recordedTargetBeforeTaxCents: number | null;
+  suggestedBillCents: number | null;
+  suggestedTaxCents: number | null;
+  suggestedCustomerChargeCents: number | null;
+  /** Tax on this line's chosen amount for this Draw; null until a tax rate is chosen. Per line, so lines may round apart from the Draw total. */
+  actualTaxCents: number | null;
+  /** This line's chosen amount for this Draw plus its tax; null until a tax rate is chosen. */
+  actualCustomerChargeCents: number | null;
+  /** Actual Draw amount minus suggested amount; null when no suggestion. */
+  differenceFromSuggestedCents: number | null;
+  /** Target with the override basis minus target with the recorded cost; null without both. */
+  overrideEffectCents: number | null;
+  /** Billing through this Draw minus actual recorded cost. An override never changes it. */
+  profitToDateCents: number | null;
+  /** Billing through this Draw minus the override basis; null without an override. Shown only as the override's effect. */
+  basisProfitToDateCents: number | null;
+  /** Green, Yellow, Red or Gray from billing against actual recorded cost and its target. */
+  status: ProfitStatus;
+};
+
+export function drawHelperRow(book: DrawBook, drawId: string, lineId: string): DrawHelperRow {
+  const draw = findDraw(book, drawId);
+  const line = findLine(book, lineId);
+  const prior = draw.status === 'issued' && draw.issue
+    ? priorBilledCents(book, lineId, draw.issue.drawNumber)
+    : priorBilledCents(book, lineId);
+  const actual = entryCents(draw, lineId);
+  const toDate = checkedAdd(prior, actual);
+  const recorded = recordedCostCents(book, lineId);
+  const basis = line.overrideCostCents ?? recorded;
+  const target = targetBeforeTaxCents(basis, line.markupBps);
+  const suggested = target == null ? null : Math.min(Math.max(0, target - prior), Math.max(0, line.approvedCents - prior));
+  const suggestedTax = suggested == null || draw.taxRateBps == null ? null : applyBps(suggested, draw.taxRateBps);
+  const recordedTarget = targetBeforeTaxCents(recorded, line.markupBps);
+  const actualTax = draw.taxRateBps == null ? null : applyBps(actual, draw.taxRateBps);
+  return {
+    lineId,
+    categoryId: line.categoryId,
+    label: line.label,
+    done: line.done,
+    approvedCents: line.approvedCents,
+    priorBilledCents: prior,
+    actualDrawCents: actual,
+    toDateCents: toDate,
+    unusedAllowanceCents: line.approvedCents - toDate,
+    percentCompleteBps: draw.entries.find((entry) => entry.lineId === lineId)?.percentCompleteBps ?? null,
+    percentCompleteStale: percentCompleteIsStale(book, drawId, lineId),
+    manualCostCents: line.manualCostCents,
+    recordedCostCents: recorded,
+    overrideCostCents: line.overrideCostCents,
+    basisCostCents: basis,
+    markupBps: line.markupBps,
+    targetBeforeTaxCents: target,
+    recordedTargetBeforeTaxCents: recordedTarget,
+    suggestedBillCents: suggested,
+    suggestedTaxCents: suggestedTax,
+    suggestedCustomerChargeCents: suggested == null || suggestedTax == null ? null : checkedAdd(suggested, suggestedTax),
+    actualTaxCents: actualTax,
+    actualCustomerChargeCents: actualTax == null ? null : checkedAdd(actual, actualTax),
+    differenceFromSuggestedCents: suggested == null ? null : actual - suggested,
+    overrideEffectCents: line.overrideCostCents != null && recordedTarget != null && target != null ? target - recordedTarget : null,
+    profitToDateCents: recorded == null ? null : toDate - recorded,
+    basisProfitToDateCents: line.overrideCostCents == null ? null : toDate - line.overrideCostCents,
+    status: profitStatus(toDate, recorded, recordedTarget),
+  };
+}
+
+export function drawHelperRows(book: DrawBook, drawId: string): DrawHelperRow[] {
+  return book.lines.map((line) => drawHelperRow(book, drawId, line.lineId));
+}
+
+/* -------------------------------------------------------------------- totals */
+
+export type DrawTotals = {
+  fixedPriceCents: number;
+  contingencyCents: number;
+  subtotalCents: number;
+  taxRateBps: number | null;
+  taxCents: number | null;
+  customerChargeCents: number | null;
+};
+
+export function drawTotals(book: DrawBook, drawId: string): DrawTotals {
+  const draw = findDraw(book, drawId);
+  const fixedPriceCents = checkedSum(draw.entries.map((entry) => entry.currentCents));
+  const contingency = contingencyCents(draw);
+  const subtotal = checkedAdd(fixedPriceCents, contingency);
+  const tax = draw.taxRateBps == null ? null : applyBps(subtotal, draw.taxRateBps);
+  return {
+    fixedPriceCents,
+    contingencyCents: contingency,
+    subtotalCents: subtotal,
+    taxRateBps: draw.taxRateBps,
+    taxCents: tax,
+    customerChargeCents: tax == null ? null : checkedAdd(subtotal, tax),
+  };
+}
+
+/** Everything that stops a draft from being issued right now. Empty means it can be issued. */
+export function issueBlockers(book: DrawBook, drawId: string): string[] {
+  const draw = findDraw(book, drawId);
+  if (draw.status === 'issued') return ['draw_already_issued'];
+  const blockers: string[] = [];
+  if (draw.taxRateBps == null) blockers.push('tax_rate_missing');
+  if (drawTotals(book, drawId).subtotalCents === 0) blockers.push('draw_empty');
+  for (const entry of draw.entries) {
+    const line = findLine(book, entry.lineId);
+    if (priorBilledCents(book, entry.lineId) + entry.currentCents > line.approvedCents) {
+      blockers.push('line_ceiling_exceeded');
+      break;
+    }
+  }
+  if (draw.entries.some((entry) => percentCompleteIsStale(book, drawId, entry.lineId))) blockers.push('percent_complete_stale');
+  const ledger = contingencyLedger(book);
+  if (contingencyCents(draw) > 0) {
+    if (ledger.fundedCents == null) blockers.push('contingency_not_funded');
+    else if (ledger.remainingCents != null && ledger.remainingCents < 0) blockers.push('contingency_overdraw');
+  }
+  return blockers;
+}
+
+/* ----------------------------------------------------------------- mutations */
+/* Every mutation returns a new book and never edits its input. */
+
+function cloneBook(book: DrawBook): DrawBook {
+  return structuredClone(book);
+}
+
+function requireText(value: unknown, code: string, max = 200): string {
+  if (typeof value !== 'string' || value.trim() === '' || value.length > max) throw new DrawsError(code);
+  return value.trim();
+}
+
+/** Check an ID against the one Draws ID rule (after trimming) and return the trimmed ID. */
+export function requireId(value: unknown, code = 'invalid_id'): string {
+  const text = typeof value === 'string' ? value.trim() : value;
+  if (!isDrawsId(text)) throw new DrawsError(code, typeof value === 'string' ? { id: value } : {});
+  return text;
+}
+
+function requireCents(value: unknown): number {
+  if (!isWholeCents(value)) throw new DrawsError('money_not_whole_cents');
+  return value;
+}
+
+export function createDraft(book: DrawBook, rawDrawId: string): DrawBook {
+  const drawId = requireId(rawDrawId);
+  if (book.draws.some((draw) => draw.drawId === drawId)) throw new DrawsError('draw_exists', { drawId });
+  const next = cloneBook(book);
+  next.draws.push({
+    drawId,
+    status: 'draft',
+    taxRateBps: null,
+    entries: book.lines.map((line) => ({ lineId: line.lineId, currentCents: 0, percentCompleteBps: null })),
+    contingencyRows: [],
+    issue: null,
+  });
+  return next;
+}
+
+export function setTaxRate(book: DrawBook, drawId: string, taxRateBps: number | null): DrawBook {
+  if (taxRateBps !== null && !isBps(taxRateBps, 10000)) throw new DrawsError('tax_rate_out_of_range');
+  findDraft(book, drawId);
+  const next = cloneBook(book);
+  findDraw(next, drawId).taxRateBps = taxRateBps;
+  return next;
+}
+
+function assertLineFits(book: DrawBook, lineId: string, currentCents: number) {
+  const line = findLine(book, lineId);
+  const prior = priorBilledCents(book, lineId);
+  if (prior + currentCents > line.approvedCents) {
+    throw new DrawsError('line_ceiling_exceeded', {
+      lineId,
+      approvedCents: line.approvedCents,
+      priorBilledCents: prior,
+      attemptedCents: currentCents,
+      maxCurrentCents: Math.max(0, line.approvedCents - prior),
+    });
+  }
+}
+
+function putEntry(book: DrawBook, drawId: string, lineId: string, currentCents: number, percentCompleteBps: number | null): DrawBook {
+  findDraft(book, drawId);
+  findLine(book, lineId);
+  assertLineFits(book, lineId, currentCents);
+  const next = cloneBook(book);
+  const draw = findDraw(next, drawId);
+  const entry = draw.entries.find((item) => item.lineId === lineId);
+  if (entry) {
+    entry.currentCents = currentCents;
+    entry.percentCompleteBps = percentCompleteBps;
+  } else {
+    draw.entries.push({ lineId, currentCents, percentCompleteBps });
+  }
+  return next;
+}
+
+/** Set the amount billed on a line in this draft. `0` leaves the line unbilled on this Draw. */
+export function setLineAmount(book: DrawBook, drawId: string, lineId: string, currentCents: number): DrawBook {
+  return putEntry(book, drawId, lineId, requireCents(currentCents), null);
+}
+
+/** Bill a fixed-price line by percent complete: approved × percent − prior billing. */
+export function applyPercentComplete(book: DrawBook, drawId: string, lineId: string, percentCompleteBps: number): DrawBook {
+  const line = findLine(book, lineId);
+  const cents = percentCompleteSuggestionCents(line.approvedCents, percentCompleteBps, priorBilledCents(book, lineId));
+  return putEntry(book, drawId, lineId, cents, percentCompleteBps);
+}
+
+/** Mark a line done. Its approved amount, prior billing and unused allowance stay exactly as they were. */
+export function markLineDone(book: DrawBook, lineId: string, done: boolean): DrawBook {
+  findLine(book, lineId);
+  const next = cloneBook(book);
+  findLine(next, lineId).done = done;
+  return next;
+}
+
+/**
+ * Refuse a cost Draws could not turn into a target: `cost × (100% + markup)` must stay a safe integer.
+ * Checked when the value is written, so a typo can never be saved and then break every read.
+ */
+export function assertCostInRange(costCents: number | null, markupBps: number | null) {
+  if (costCents == null) return;
+  applyBps(costCents, 10000 + (markupBps ?? 0));
+}
+
+export function setManualCost(book: DrawBook, lineId: string, manualCostCents: number | null): DrawBook {
+  if (manualCostCents !== null) requireCents(manualCostCents);
+  const line = findLine(book, lineId);
+  assertCostInRange(manualCostCents, line.markupBps);
+  const next = cloneBook(book);
+  findLine(next, lineId).manualCostCents = manualCostCents;
+  return next;
+}
+
+export function setCostOverride(book: DrawBook, lineId: string, overrideCostCents: number | null): DrawBook {
+  if (overrideCostCents !== null) requireCents(overrideCostCents);
+  const line = findLine(book, lineId);
+  assertCostInRange(overrideCostCents, line.markupBps);
+  const next = cloneBook(book);
+  findLine(next, lineId).overrideCostCents = overrideCostCents;
+  return next;
+}
+
+export function setMarkup(book: DrawBook, lineId: string, markupBps: number | null): DrawBook {
+  if (markupBps !== null && !isBps(markupBps)) throw new DrawsError('markup_not_whole_bps');
+  const line = findLine(book, lineId);
+  assertCostInRange(line.overrideCostCents, markupBps);
+  assertCostInRange(line.manualCostCents, markupBps);
+  const next = cloneBook(book);
+  findLine(next, lineId).markupBps = markupBps;
+  return next;
+}
+
+/** Rename a line for future Draws. Issued packets keep the label they were issued with. */
+export function renameLine(book: DrawBook, lineId: string, label: string): DrawBook {
+  const text = requireText(label, 'label_required');
+  findLine(book, lineId);
+  const next = cloneBook(book);
+  findLine(next, lineId).label = text;
+  return next;
+}
+
+export function fundContingency(book: DrawBook, fundedCents: number | null): DrawBook {
+  if (fundedCents !== null) requireCents(fundedCents);
+  const ledger = contingencyLedger(book);
+  const used = ledger.issuedCents + ledger.reservedDraftCents;
+  if (used > 0 && (fundedCents == null || fundedCents < used)) {
+    throw new DrawsError('contingency_funding_below_use', { usedCents: used });
+  }
+  const next = cloneBook(book);
+  next.contingency.fundedCents = fundedCents;
+  return next;
+}
+
+/** Record an overage or new cost as a described Contingency row. The attributed line is never changed. */
+export function addContingencyRow(book: DrawBook, drawId: string, row: ContingencyRow): DrawBook {
+  findDraft(book, drawId);
+  if (!row || typeof row !== 'object') throw new DrawsError('command_field_invalid', { field: 'row' });
+  const rowId = requireId(row.rowId);
+  const description = requireText(row.description, 'description_required', 300);
+  const amount = requireCents(row.amountCents);
+  if (amount === 0) throw new DrawsError('contingency_amount_zero');
+  if (row.attributedLineId != null) findLine(book, row.attributedLineId);
+  if (row.costCode != null && (typeof row.costCode !== 'string' || row.costCode.length > maxCostCodeLength)) throw new DrawsError('cost_code_invalid');
+  if (book.draws.some((draw) => draw.contingencyRows.some((item) => item.rowId === rowId))) {
+    throw new DrawsError('contingency_row_exists', { rowId });
+  }
+  const ledger = contingencyLedger(book);
+  if (ledger.fundedCents == null) throw new DrawsError('contingency_not_funded');
+  const remaining = ledger.remainingCents ?? 0;
+  if (amount > remaining) {
+    throw new DrawsError('contingency_overdraw', {
+      fundedCents: ledger.fundedCents,
+      issuedCents: ledger.issuedCents,
+      reservedDraftCents: ledger.reservedDraftCents,
+      remainingCents: remaining,
+      attemptedCents: amount,
+    });
+  }
+  const next = cloneBook(book);
+  findDraw(next, drawId).contingencyRows.push({
+    rowId,
+    description,
+    amountCents: amount,
+    attributedLineId: row.attributedLineId ?? null,
+    costCode: row.costCode?.trim() ? row.costCode.trim() : null,
+  });
+  return next;
+}
+
+export function removeContingencyRow(book: DrawBook, drawId: string, rowId: string): DrawBook {
+  const draw = findDraft(book, drawId);
+  if (!draw.contingencyRows.some((row) => row.rowId === rowId)) throw new DrawsError('unknown_contingency_row', { rowId });
+  const next = cloneBook(book);
+  const target = findDraw(next, drawId);
+  target.contingencyRows = target.contingencyRows.filter((row) => row.rowId !== rowId);
+  return next;
+}
+
+export function removeDraft(book: DrawBook, drawId: string): DrawBook {
+  findDraft(book, drawId);
+  const next = cloneBook(book);
+  next.draws = next.draws.filter((draw) => draw.drawId !== drawId);
+  return next;
+}
+
+/* ------------------------------------------------------------ range check */
+
+/**
+ * Compute every figure Draws shows for this book: each line's recorded cost and targets, every
+ * Draw's Helper rows and totals, the Contingency ledger and the contract total. Throws
+ * `amount_out_of_range` when any of them could not be held exactly, so a write that would make the
+ * book unreadable is refused before it is saved.
+ */
+export function assertBookComputable(book: DrawBook): void {
+  for (const line of book.lines) {
+    const recorded = recordedCostCents(book, line.lineId);
+    assertCostInRange(recorded, line.markupBps);
+    assertCostInRange(line.overrideCostCents, line.markupBps);
+  }
+  contingencyLedger(book);
+  checkedAdd(checkedSum(book.lines.map((line) => line.approvedCents)), book.contingency.fundedCents ?? 0);
+  checkedSum(book.bills.map((bill) => bill.amountCents));
+  for (const draw of book.draws) {
+    drawTotals(book, draw.drawId);
+    drawHelperRows(book, draw.drawId);
+  }
+}
+
+/* ------------------------------------------------------------------ new book */
+
+/**
+ * Check a new Draw book from an accepted estimate before it is stored: whole-cent approved amounts,
+ * known categories, unique stable ids, and no Draws or bills carried in from elsewhere.
+ */
+export function parseNewBook(value: unknown): DrawBook {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new DrawsError('book_invalid');
+  const input = value as Partial<DrawBook>;
+  const jobId = requireId(input.jobId, 'book_field_invalid');
+  const customerLabel = requireText(input.customerLabel, 'book_field_invalid');
+  const jobLabel = requireText(input.jobLabel, 'book_field_invalid');
+  if (!Array.isArray(input.categories) || !Array.isArray(input.lines) || input.lines.length === 0) throw new DrawsError('book_field_invalid', { field: 'lines' });
+  const categoryIds = new Set<string>();
+  const categories = input.categories.map((category) => {
+    const categoryId = requireId(category?.categoryId, 'book_field_invalid');
+    if (categoryIds.has(categoryId)) throw new DrawsError('book_duplicate_id', { id: categoryId });
+    categoryIds.add(categoryId);
+    return { categoryId, name: requireText(category?.name, 'book_field_invalid') };
+  });
+  const lineIds = new Set<string>();
+  const lines: DrawLine[] = input.lines.map((line) => {
+    const lineId = requireId(line?.lineId, 'book_field_invalid');
+    if (lineIds.has(lineId)) throw new DrawsError('book_duplicate_id', { id: lineId });
+    lineIds.add(lineId);
+    const categoryId = typeof line.categoryId === 'string' ? line.categoryId.trim() : line.categoryId;
+    if (typeof categoryId !== 'string' || !categoryIds.has(categoryId)) throw new DrawsError('book_unknown_category', { lineId });
+    if (line.markupBps != null && !isBps(line.markupBps)) throw new DrawsError('markup_not_whole_bps', { lineId });
+    for (const cents of [line.manualCostCents, line.overrideCostCents]) {
+      if (cents != null && !isWholeCents(cents)) throw new DrawsError('money_not_whole_cents', { lineId });
+    }
+    return {
+      lineId,
+      categoryId,
+      label: requireText(line.label, 'book_field_invalid'),
+      approvedCents: requireCents(line.approvedCents),
+      markupBps: line.markupBps ?? null,
+      manualCostCents: line.manualCostCents ?? null,
+      overrideCostCents: line.overrideCostCents ?? null,
+      done: line.done === true,
+      costCode: typeof line.costCode === 'string' && line.costCode.trim() ? line.costCode.trim() : null,
+    };
+  });
+  const funded = input.contingency?.fundedCents ?? null;
+  if (funded !== null) requireCents(funded);
+  if ((input.draws?.length ?? 0) > 0 || (input.bills?.length ?? 0) > 0) throw new DrawsError('book_not_new');
+  const book: DrawBook = {
+    jobId,
+    customerLabel,
+    jobLabel,
+    categories,
+    lines,
+    contingency: { label: typeof input.contingency?.label === 'string' && input.contingency.label.trim() ? input.contingency.label.trim() : 'Contingency', fundedCents: funded },
+    draws: [],
+    bills: [],
+  };
+  assertBookComputable(book);
+  return book;
+}

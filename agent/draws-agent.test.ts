@@ -1,0 +1,262 @@
+/**
+ * End to end on a synthetic job: an agent, through the `projects` CLI and through the MCP server, accepts the
+ * estimate, opens the Draw book, enters costs, bills a partial fixed-price Draw, bills an overage against
+ * Contingency, issues the Draw, and reads back the same frozen packet the app's own Draws transport reads.
+ */
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { createJobStore } from '../server/job-store.ts';
+import { handleApi } from '../server/local-api.ts';
+import { drawsOperations, type OperationAnswer } from '../server/operations.ts';
+import { readDrawsStanding, drawsScreenHooks, callDrawsOperation } from '../src/draws/http-transport.ts';
+import type { DrawBook, DrawPacketSnapshot } from '../src/draws/model.ts';
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+
+async function startApi() {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-draws-agent-'));
+  const store = createJobStore(directory);
+  const server: Server = createServer((request, response) => {
+    handleApi(store, request, response).catch((error: unknown) => {
+      response.writeHead(500, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: error instanceof Error ? error.message : 'local_api_failed' }));
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  const api = `http://127.0.0.1:${address && typeof address === 'object' ? address.port : 0}`;
+  return {
+    api,
+    /** The browser's fetch behind the dev server's /api proxy. */
+    appFetch: ((url: string | URL | Request, init?: RequestInit) => fetch(`${api}${String(url)}`, init)) as typeof fetch,
+    async close() {
+      server.close();
+      await once(server, 'close');
+      rmSync(directory, { recursive: true, force: true });
+    },
+  };
+}
+
+function runProjects(args: string[], env: Record<string, string>): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    execFile(process.execPath, ['--experimental-strip-types', '--no-warnings', 'agent/projects.ts', ...args], { cwd: root, env: { ...process.env, ...env }, timeout: 30_000 }, (error, stdout, stderr) => {
+      const code = error && typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : error ? -1 : 0;
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+type Call = (operation: string, input: Record<string, unknown>) => Promise<OperationAnswer>;
+type Result = Record<string, unknown> & { revision: number };
+
+function ok(answer: OperationAnswer): Result {
+  if (!answer.ok) assert.fail(`${answer.operation} refused: ${answer.error.code} ${answer.error.message}`);
+  return answer.result as Result;
+}
+
+function refusedWith(answer: OperationAnswer, code: string) {
+  assert.equal(answer.ok, false, `${answer.operation} should be refused with ${code}`);
+  if (!answer.ok) assert.equal(answer.error.code, code);
+}
+
+type EstimateRow = { kind: string; lineId: string; projection: { quantityStatus: string; chargeBeforeTaxCents: number | null } };
+
+/** The scenario both agent routes run. Returns the issued packet as the agent reads it back. */
+async function agentBillsADraw(call: Call, jobId: string, label: string) {
+  // A synthetic job with a priced estimate.
+  ok(await call('job.create', { jobId, customerName: 'Sample Customer', siteLabel: '100 Synthetic Street' }));
+  const started = ok(await call('estimate.start', { jobId, baseRevision: 1, requestId: `${jobId}-estimate` }));
+  let revision = started.revision;
+  const estimate = ok(await call('estimate.read', { jobId }));
+  for (const row of estimate.rows as EstimateRow[]) {
+    if (row.kind !== 'line' || row.projection.quantityStatus !== 'missing') continue;
+    revision = ok(await call('estimate.set_quantity', { jobId, baseRevision: revision, requestId: `${jobId}-q-${row.lineId}`, lineId: row.lineId, quantity: 10 })).revision;
+  }
+  const priced = (ok(await call('estimate.read', { jobId })).rows as EstimateRow[]).filter((row) => row.kind === 'line');
+  assert.ok(priced.every((row) => row.projection.chargeBeforeTaxCents !== null), 'every line is priced');
+
+  // Still a Prospect: no Draws until the estimate is accepted.
+  refusedWith(await call('draws.get_book', { jobId }), 'estimate_not_accepted');
+  refusedWith(await call('draws.create_draft', { jobId, baseRevision: 1, requestId: `${jobId}-early`, drawId: 'draw-1' }), 'estimate_not_accepted');
+
+  // Accept: the Draw book is built from the estimate lines, with a hand-entered $5,000 Contingency pool.
+  const accepted = ok(await call('estimate.accept', { jobId, requestId: `${jobId}-accept`, contingencyCents: 500_000 }));
+  assert.equal(accepted.revision, 1);
+  assert.deepEqual((accepted.history as { actor: unknown }).actor, { kind: 'agent', label });
+  const book = accepted.book as DrawBook;
+  assert.deepEqual(book.lines.map((line) => [line.lineId, line.approvedCents]), priced.map((row) => [row.lineId, row.projection.chargeBeforeTaxCents]));
+  assert.equal(book.contingency.fundedCents, 500_000);
+  assert.equal(ok(await call('estimate.accept', { jobId, requestId: `${jobId}-accept`, contingencyCents: 500_000 })).replayed, true);
+  refusedWith(await call('estimate.accept', { jobId, requestId: `${jobId}-accept-2` }), 'book_exists');
+
+  const line = book.lines.find((item) => item.approvedCents >= 1000);
+  assert.ok(line, 'a line with an amount to bill');
+  const other = book.lines.find((item) => item.lineId !== line.lineId);
+  assert.ok(other);
+
+  // Enter costs: a vendor bill from the invoice lookup on one line, a hand-entered cost on another.
+  revision = ok(await call('draws.register_bill', { jobId, baseRevision: 1, requestId: `${jobId}-bill`, source: 'synthetic_feed', bill: { billId: 'bill-1', vendorLabel: 'Sample Supply Co', billNumber: 'SS-100', description: 'Synthetic materials', amountCents: 40_000 } })).revision;
+  const suggested = ok(await call('draws.suggest_bill_matches', { jobId, billId: 'bill-1' }));
+  assert.ok(Array.isArray(suggested.data));
+  assert.equal((ok(await call('draws.unresolved_costs', { jobId })).data as { bills: unknown[] }).bills.length, 1);
+  revision = ok(await call('draws.attach_bill', { jobId, baseRevision: revision, requestId: `${jobId}-attach`, billId: 'bill-1', lineId: line.lineId })).revision;
+  assert.equal((ok(await call('draws.unresolved_costs', { jobId })).data as { bills: unknown[] }).bills.length, 0);
+  assert.equal((ok(await call('draws.lookup_bills', { jobId, query: 'SS-100' })).data as unknown[]).length, 1);
+  revision = ok(await call('draws.set_manual_cost', { jobId, baseRevision: revision, requestId: `${jobId}-cost`, lineId: other.lineId, manualCostCents: 1_000 })).revision;
+
+  // A partial fixed-price Draw: half the line by percent complete, never past its approved amount.
+  revision = ok(await call('draws.create_draft', { jobId, baseRevision: revision, requestId: `${jobId}-draft`, drawId: 'draw-1' })).revision;
+  revision = ok(await call('draws.set_tax_rate', { jobId, baseRevision: revision, requestId: `${jobId}-tax`, drawId: 'draw-1', taxRateBps: 0 })).revision;
+  refusedWith(await call('draws.set_line_amount', { jobId, baseRevision: revision, requestId: `${jobId}-over`, drawId: 'draw-1', lineId: line.lineId, currentCents: line.approvedCents + 1 }), 'line_ceiling_exceeded');
+  revision = ok(await call('draws.apply_percent_complete', { jobId, baseRevision: revision, requestId: `${jobId}-half`, drawId: 'draw-1', lineId: line.lineId, percentCompleteBps: 5000 })).revision;
+
+  // An overage billed against Contingency: the pool pays, the line's approved amount stays as it was.
+  const overage = { rowId: 'overage-1', description: 'Extra blocking beyond the bid', amountCents: 120_000, attributedLineId: line.lineId, costCode: null };
+  revision = ok(await call('draws.add_contingency_row', { jobId, baseRevision: revision, requestId: `${jobId}-overage`, drawId: 'draw-1', row: overage })).revision;
+  const draft = ok(await call('draws.get_draw', { jobId, drawId: 'draw-1' })).data as { blockers: string[]; contingency: { remainingCents: number } };
+  assert.deepEqual(draft.blockers, []);
+
+  // Issue (submit) the Draw: one number, one charge, a frozen packet.
+  const issued = ok(await call('draws.issue_draw', { jobId, baseRevision: revision, requestId: `${jobId}-issue`, drawId: 'draw-1' }));
+  const issue = issued.data as { snapshot: DrawPacketSnapshot; chargeId: string; drawNumber: number };
+  assert.equal(issue.drawNumber, 1);
+  assert.equal(ok(await call('draws.issue_draw', { jobId, baseRevision: revision, requestId: `${jobId}-issue`, drawId: 'draw-1' })).replayed, true);
+  const issuedBook = issued.book as DrawBook;
+  assert.equal(issuedBook.lines.find((item) => item.lineId === line.lineId)?.approvedCents, line.approvedCents, 'the overage never raises the line');
+  const after = ok(await call('draws.get_book', { jobId })).data as { contingency: { remainingCents: number | null } };
+  assert.equal(after.contingency.remainingCents, 380_000, '$5,000 pool less the $1,200 overage');
+
+  // A later rename does not change the issued packet.
+  ok(await call('draws.rename_line', { jobId, baseRevision: issued.revision, requestId: `${jobId}-rename`, lineId: line.lineId, label: 'Renamed after issue' }));
+  const reprint = ok(await call('draws.reprint_packet', { jobId, drawId: 'draw-1' })).data as DrawPacketSnapshot;
+  assert.deepEqual(reprint, issue.snapshot);
+  const history = ok(await call('draws.history', { jobId })).data as Array<{ actor: unknown }>;
+  for (const entry of history) assert.deepEqual(entry.actor, { kind: 'agent', label });
+  return reprint;
+}
+
+/** What the app shows: its own Draws transport, as the job shell opens the Draws screen. */
+async function appPacket(appFetch: typeof fetch, jobId: string): Promise<DrawPacketSnapshot> {
+  const standing = await readDrawsStanding(jobId, appFetch);
+  if (standing.kind !== 'accepted') assert.fail(`the app found no Draw book: ${standing.kind}`);
+  const draw = standing.state.book.draws.find((item) => item.drawId === 'draw-1');
+  if (!draw?.issue) assert.fail('the app found no issued Draw');
+  return draw.issue.snapshot;
+}
+
+test('an agent accepts the estimate and bills a Draw through the CLI, and the app reads the same frozen packet', async () => {
+  const api = await startApi();
+  try {
+    const env = { PROJECTS_API: api.api, PROJECTS_ACTOR_LABEL: 'Synthetic CLI agent' };
+    const call: Call = async (operation, input) => {
+      const result = await runProjects([operation, '--input', JSON.stringify(input)], env);
+      const answer = JSON.parse(result.stdout) as OperationAnswer;
+      assert.equal(result.code, answer.ok ? 0 : 1, result.stderr);
+      return answer;
+    };
+    const packet = await agentBillsADraw(call, 'SYN-JOB-DRAW-CLI', 'Synthetic CLI agent');
+    assert.deepEqual(await appPacket(api.appFetch, 'SYN-JOB-DRAW-CLI'), packet);
+
+    // Flags work too: a boolean flag, and a made-up requestId.
+    const book = ok(await call('draws.get_book', { jobId: 'SYN-JOB-DRAW-CLI' }));
+    const lineId = ((book.data as { book: DrawBook }).book.lines[0]!).lineId;
+    const done = await runProjects(['draws.mark_line_done', '--jobId', 'SYN-JOB-DRAW-CLI', '--baseRevision', String(book.revision), '--lineId', lineId, '--done', 'true'], env);
+    assert.equal(done.code, 0, done.stdout);
+    const doneBook = ok(JSON.parse(done.stdout) as OperationAnswer).book as DrawBook;
+    assert.equal(doneBook.lines[0]?.done, true);
+    const badFlag = await runProjects(['draws.mark_line_done', '--jobId', 'SYN-JOB-DRAW-CLI', '--baseRevision', '1', '--lineId', lineId, '--done', 'yes'], env);
+    assert.equal(badFlag.code, 2);
+    const help = await runProjects(['help'], env);
+    for (const operation of drawsOperations) assert.ok(help.stdout.includes(operation.name), operation.name);
+  } finally {
+    await api.close();
+  }
+});
+
+test('an agent accepts the estimate and bills a Draw through the MCP server, and the app reads the same frozen packet', async () => {
+  const api = await startApi();
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ['--experimental-strip-types', '--no-warnings', 'agent/mcp-server.ts', '--api', api.api, '--actor-label', 'Synthetic MCP agent'],
+    cwd: root,
+    stderr: 'pipe',
+  });
+  const client = new Client({ name: 'synthetic-test-client', version: '0.0.0' });
+  try {
+    await client.connect(transport);
+    const { tools } = await client.listTools();
+    for (const operation of drawsOperations) {
+      const tool = tools.find((item) => item.name === operation.tool);
+      assert.ok(tool, operation.tool);
+      assert.equal(tool.annotations?.readOnlyHint, operation.access === 'read');
+      assert.equal(tool.annotations?.destructiveHint, operation.destructive);
+    }
+    assert.equal(tools.find((item) => item.name === 'draws_remove_draft')?.annotations?.destructiveHint, true);
+    const call: Call = async (operation, input) => {
+      const tool = drawsOperations.find((item) => item.name === operation)?.tool ?? operation.replaceAll('.', '_');
+      const result = await client.callTool({ name: tool, arguments: input });
+      const answer = result.structuredContent as OperationAnswer;
+      assert.equal(result.isError === true, !answer.ok);
+      return answer;
+    };
+    const packet = await agentBillsADraw(call, 'SYN-JOB-DRAW-MCP', 'Synthetic MCP agent');
+    assert.deepEqual(await appPacket(api.appFetch, 'SYN-JOB-DRAW-MCP'), packet);
+
+    // A person's change through the app's Draws screen hooks lands in the same book, recorded as a person.
+    const hooks = drawsScreenHooks('SYN-JOB-DRAW-MCP', api.appFetch);
+    const state = await hooks.onReload();
+    assert.ok(state);
+    const result = await hooks.onCommand({ command: { type: 'create_draft', drawId: 'draw-2' }, requestId: 'app-draft-2', baseRevision: state.revision }, state.book);
+    assert.equal(result.ok, true);
+    const history = ok(await call('draws.history', { jobId: 'SYN-JOB-DRAW-MCP' })).data as Array<{ actor: unknown; operation: string }>;
+    assert.deepEqual([history.at(-1)?.actor, history.at(-1)?.operation], [{ kind: 'person' }, 'draws.create_draft']);
+  } finally {
+    await client.close();
+    await api.close();
+  }
+});
+
+test('the local API takes an 8 MB vendor bill file on the operations route', async () => {
+  const api = await startApi();
+  try {
+    const jobId = 'SYN-JOB-DRAW-BIG';
+    const call = (name: string, input: Record<string, unknown>) => callDrawsOperation(name, input, api.appFetch) as Promise<OperationAnswer>;
+    ok(await call('job.create', { jobId, customerName: 'Sample Customer', siteLabel: '1 Synthetic Way' }));
+    ok(await call('estimate.start', { jobId, baseRevision: 1, requestId: 'start' }));
+    let revision = 2;
+    for (const row of ok(await call('estimate.read', { jobId })).rows as EstimateRow[]) {
+      if (row.kind === 'line' && row.projection.quantityStatus === 'missing') revision = ok(await call('estimate.set_quantity', { jobId, baseRevision: revision, requestId: `q-${row.lineId}`, lineId: row.lineId, quantity: 1 })).revision;
+    }
+    ok(await call('estimate.accept', { jobId, requestId: 'accept' }));
+    const bytes = Buffer.alloc(8 * 1024 * 1024, 7);
+    const stored = ok(await call('draws.register_bill', {
+      jobId,
+      baseRevision: 1,
+      requestId: 'big-bill',
+      source: 'manual_upload',
+      bill: { billId: 'big', vendorLabel: 'Sample Vendor', billNumber: 'BIG-1', description: 'Scanned bill', amountCents: 100 },
+      documentBase64: bytes.toString('base64'),
+    }));
+    assert.equal((stored.book as DrawBook).bills[0]?.document?.byteLength, bytes.length);
+  } finally {
+    await api.close();
+  }
+});
+
+test('every Draws action a person can take in the app has a catalog operation', () => {
+  const names = new Set(drawsOperations.map((operation) => operation.name));
+  // The screen sends each of its commands as draws.<type> (operationRequestFor in src/draws/client.ts).
+  const screenCommands = ['create_draft', 'remove_draft', 'set_tax_rate', 'set_line_amount', 'apply_percent_complete', 'mark_line_done', 'set_manual_cost', 'set_cost_override', 'set_markup', 'fund_contingency', 'add_contingency_row', 'remove_contingency_row', 'register_bill', 'attach_bill', 'reject_bill_match', 'detach_bill', 'update_bill', 'remove_bill', 'attach_bill_document', 'issue_draw'];
+  for (const command of screenCommands) assert.ok(names.has(`draws.${command}`), command);
+  for (const read of ['estimate.accept', 'draws.get_book', 'draws.read_bill_document']) assert.ok(names.has(read), read);
+});

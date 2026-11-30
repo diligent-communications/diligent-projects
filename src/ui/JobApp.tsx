@@ -10,18 +10,21 @@ import { canPinPreview, detailsReady, pinSavedRevision, previewStatusText } from
 import { draftStatusText, keepBrowserCopy, keepTabCopy, recoveryPanel, screenStatusText, shouldLoadBroadcast, showLocalApiRetry, snapshotDifferences, tabNoticeFor, useOtherTab, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
 import { EstimateScreen } from './EstimateScreen';
 import { ScheduleRoute } from '../schedule/ScheduleRoute';
+import { AcceptEstimatePanel, DrawsRoute } from '../draws/DrawsRoute';
+import { readDrawsStanding, type DrawsStanding } from '../draws/http-transport';
 import { PacketPreview } from './PacketPreview';
 
 const template = freezeTemplate(templateData as EstimateTemplate);
 const jobId = 'SYN-JOB-1';
 
-type Route = { name: 'home' } | { name: 'job' } | { name: 'estimate' } | { name: 'preview' } | { name: 'schedule' };
+type Route = { name: 'home' } | { name: 'job' } | { name: 'estimate' } | { name: 'preview' } | { name: 'schedule' } | { name: 'draws' };
 
 function routeFromHash(): Route {
   const parts = window.location.hash.replace(/^#/, '').split('/').filter(Boolean);
   if (parts[0] === 'job' && parts[1] === jobId && parts[2] === 'estimate') return { name: 'estimate' };
   if (parts[0] === 'job' && parts[1] === jobId && parts[2] === 'preview') return { name: 'preview' };
   if (parts[0] === 'job' && parts[1] === jobId && parts[2] === 'schedule') return { name: 'schedule' };
+  if (parts[0] === 'job' && parts[1] === jobId && parts[2] === 'draws') return { name: 'draws' };
   if (parts[0] === 'job' && parts[1] === jobId) return { name: 'job' };
   return { name: 'home' };
 }
@@ -69,6 +72,18 @@ function documentPlace(record: LocalRecord, documentId: string) {
 
 export function JobApp() {
   const [route, setRoute] = useState<Route>(() => routeFromHash());
+  // Whether the estimate is accepted (the job has a Draw book), read from the local API on each screen change.
+  const [drawsStanding, setDrawsStanding] = useState<DrawsStanding | null>(null);
+  const [drawsReads, setDrawsReads] = useState(0);
+  useEffect(() => {
+    if (route.name === 'home') return;
+    let live = true;
+    void readDrawsStanding(jobId).then((standing) => live && setDrawsStanding(standing));
+    return () => {
+      live = false;
+    };
+  }, [route.name, drawsReads]);
+  const reloadDraws = () => setDrawsReads((count) => count + 1);
   const [record, setRecord] = useState<LocalRecord | null>(null);
   const [knownJob, setKnownJob] = useState(false);
   const [preview, setPreview] = useState<{ name: string; text?: string; url?: string; mediaType?: string; missing?: boolean } | null>(null);
@@ -541,8 +556,21 @@ export function JobApp() {
       {record.snapshot.draft ? <a href={`#/job/${jobId}/estimate`} aria-current={route.name === 'estimate' ? 'page' : undefined}>Estimate</a> : <span>Estimate</span>}
       {record.snapshot.draft ? <a href={`#/job/${jobId}/preview`} aria-current={route.name === 'preview' ? 'page' : undefined}>Preview</a> : <span>Preview</span>}
       <a href={`#/job/${jobId}/schedule`} aria-current={route.name === 'schedule' ? 'page' : undefined}>Schedule</a>
+      {drawsStanding?.kind === 'accepted' ? <a href={`#/job/${jobId}/draws`} aria-current={route.name === 'draws' ? 'page' : undefined}>Draws</a> : null}
     </nav>
   );
+
+  if (route.name === 'draws') {
+    // Draws keep their own revisions in the Draw book; every change goes straight to the local API's catalog.
+    return (
+      <div className="estimate-app draws-shell">
+        <header className="estimate-header">
+          {jobNav}
+        </header>
+        <DrawsRoute jobId={jobId} standing={drawsStanding} onReload={reloadDraws} />
+      </div>
+    );
+  }
 
   if (route.name === 'schedule') {
     // The Schedule screen has its own save status and recovery: its draft, revisions and sync are separate from the estimate's.
@@ -583,6 +611,19 @@ export function JobApp() {
             <button type="button" onClick={() => void useOther()} disabled={checkingApi}>{checkingApi ? 'Checking API...' : recovery.otherLabel}</button>
           </div>
         </section>
+      ) : null}
+      {route.name === 'estimate' && record.snapshot.draft && drawsStanding?.kind === 'prospect' ? (
+        <AcceptEstimatePanel
+          jobId={jobId}
+          blocked={canPinPreview(record, unsavedEdit) ? null : 'Accept uses the estimate saved on the local API. Finish your edits and let it save first.'}
+          onAccepted={() => {
+            reloadDraws();
+            window.location.hash = `#/job/${jobId}/draws`;
+          }}
+        />
+      ) : null}
+      {route.name === 'estimate' && record.snapshot.draft && drawsStanding?.kind === 'accepted' ? (
+        <p className="save-status" role="status" data-estimate-accepted="">Estimate accepted. Billing limits are kept in the Draw book; <a href={`#/job/${jobId}/draws`}>open Draws</a>.</p>
       ) : null}
       {route.name === 'estimate' && record.snapshot.draft ? (
         <EstimateScreen draft={record.snapshot.draft} onChange={updateDraft} pending={pendingEdits} onPendingChange={setPendingEdits} />
