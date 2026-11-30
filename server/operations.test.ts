@@ -274,10 +274,10 @@ test('the app\'s sync write is held to the same rules as each single edit, after
   // Content: the template, its fixed line values, the estimate range and stored document bytes.
   const changeLine = (patch: Record<string, unknown>) => ({ ...current, draft: { ...draft, lines: [{ ...draft.lines[0]!, ...patch }, ...draft.lines.slice(1)] } });
   appRefusal(() => appSave(store, jobId, 'op-1', 3, { ...current, templateId: 'no-such-template' }), 'invalid_input', /not a known template/);
-  appRefusal(() => appSave(store, jobId, 'op-1', 3, changeLine({ unitCostCents: 1 })), 'invalid_input', /unitCostCents must match the template/);
-  appRefusal(() => appSave(store, jobId, 'op-1', 3, changeLine({ markupBps: 0 })), 'invalid_input', /markupBps must match the template/);
-  appRefusal(() => appSave(store, jobId, 'op-1', 3, changeLine({ name: 'Renamed' })), 'invalid_input', /name must match the template/);
-  appRefusal(() => appSave(store, jobId, 'op-1', 3, { ...current, draft: { ...draft, lines: draft.lines.slice(1) } }), 'invalid_input', /template lines/);
+  appRefusal(() => appSave(store, jobId, 'op-1', 3, changeLine({ unitCostCents: 1 })), 'invalid_input', /unitCostCents must match the saved estimate/);
+  appRefusal(() => appSave(store, jobId, 'op-1', 3, changeLine({ markupBps: 0 })), 'invalid_input', /markupBps must match the saved estimate/);
+  appRefusal(() => appSave(store, jobId, 'op-1', 3, changeLine({ name: 'Renamed' })), 'invalid_input', /name must match the saved estimate/);
+  appRefusal(() => appSave(store, jobId, 'op-1', 3, { ...current, draft: { ...draft, lines: draft.lines.slice(1) } }), 'invalid_input', /lines of the saved estimate/);
   const doors = (quantity: number, link: 'calculated' | 'overridden') => ({
     ...current,
     draft: { ...draft, lines: draft.lines.map((item) => item.lineId === 'exterior-doors' ? { ...item, quantity, manualCostCents: 100, link } : item) },
@@ -483,4 +483,89 @@ test('document.read finds an earlier revision\'s record of a removed document fr
   assert.equal(Buffer.from(read.bytesBase64 as string, 'base64').toString(), 'plan');
   assert.equal(reads, 1);
   assert.deepEqual(store.readSnapshots(jobId).map((item) => item.revision), [8, 7, 6, 5, 4, 3, 2, 1]);
+}));
+
+test('an estimate started from an older template still syncs from the app after the template changes', () => withStore((store) => {
+  const call = caller(store);
+  const jobId = 'SYN-JOB-OLD-TEMPLATE';
+  ok(call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
+  ok(call('estimate.start', { jobId, baseRevision: 1, requestId: 'req-start' }));
+  const started = ok(call('job.read', { jobId })).snapshot as JobSnapshot;
+  // The saved estimate was copied from an earlier template: a different price, note and markup on its first line,
+  // and one line fewer than today's template.json. It is written straight to the store, as an older release saved it.
+  const first = started.draft!.lines[0]!;
+  const oldJob = 'SYN-JOB-OLD-TEMPLATE-2';
+  const olderLines = [
+    { ...first, unitCostCents: first.unitCostCents + 1234, note: 'Older template note', markupBps: first.markupBps + 100 },
+    ...started.draft!.lines.slice(1, -1),
+  ];
+  const older: JobSnapshot = { ...structuredClone(started), jobId: oldJob, draft: { ...structuredClone(started.draft!), jobId: oldJob, lines: olderLines } };
+  assert.notEqual(older.draft!.lines.length, started.draft!.lines.length);
+  store.createJob(oldJob, older);
+  const saved = store.readJob(oldJob)!.snapshot;
+
+  // A phone-only edit from the app syncs: the fixed line values are checked against the saved estimate, not today's template.
+  assert.equal(appSave(store, oldJob, 'op-phone', 1, { ...saved, customerPhone: '555-0100' }).status, 'accepted');
+  // A quantity edit on the older line syncs too.
+  const withQuantity = saved.draft!.lines.map((item, index) => index === 0 ? { ...item, quantity: 3 } : item);
+  assert.equal(appSave(store, oldJob, 'op-qty', 2, { ...saved, customerPhone: '555-0100', draft: { ...saved.draft!, lines: withQuantity } }).status, 'accepted');
+  // The saved estimate's fixed values still cannot be changed from the app, not even back to today's template values.
+  const current = store.readJob(oldJob)!.snapshot;
+  const repriced = current.draft!.lines.map((item, index) => index === 0 ? { ...item, unitCostCents: first.unitCostCents } : item);
+  appRefusal(() => appSave(store, oldJob, 'op-reprice', 3, { ...current, draft: { ...current.draft!, lines: repriced } }), 'invalid_input', /unitCostCents must match the saved estimate/);
+  const templateLines = started.draft!.lines.map((item) => ({ ...item }));
+  appRefusal(() => appSave(store, oldJob, 'op-lines', 3, { ...current, draft: { ...current.draft!, lines: templateLines } }), 'invalid_input', /lines of the saved estimate/);
+  assert.equal(store.readJob(oldJob)!.revision, 3);
+
+  // A newly started draft is still checked against today's template.
+  const fresh = 'SYN-JOB-OLD-TEMPLATE-3';
+  ok(call('job.create', { jobId: fresh, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
+  const blank = ok(call('job.read', { jobId: fresh })).snapshot as JobSnapshot;
+  appRefusal(() => appSave(store, fresh, 'op-new', 1, { ...blank, draft: { ...older.draft!, jobId: fresh } }), 'invalid_input', /lines of the template/);
+}));
+
+test('document IDs fit the store: the schema stops at 76 characters and a long requestId gets a hashed default ID', () => withStore((store) => {
+  const call = caller(store);
+  const jobId = 'SYN-JOB-LONG-ID';
+  ok(call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
+  const bytesBase64 = Buffer.from('plan').toString('base64');
+  // The longest documentId the schema allows is stored and read back.
+  const longest = `d${'x'.repeat(75)}`;
+  assert.equal(longest.length, 76);
+  ok(call('document.attach', { jobId, baseRevision: 1, requestId: 'req-longest', documentId: longest, name: 'plan.txt', bytesBase64 }));
+  assert.equal(ok(call('document.read', { jobId, documentId: longest })).onLatestRevision, true);
+  // One more character is refused by the schema as invalid input, with nothing saved.
+  const tooLong = refused(call('document.attach', { jobId, baseRevision: 2, requestId: 'req-77', documentId: `${longest}x`, name: 'plan.txt', bytesBase64 }), 'invalid_input');
+  if (!tooLong.ok) assert.doesNotMatch(tooLong.error.message, /characters IDs do not allow/);
+  refused(call('document.read', { jobId, documentId: `${longest}x` }), 'invalid_input');
+  assert.equal(ok(call('job.read', { jobId })).revision, 2);
+  // A requestId of the longest allowed length gets a default document ID that fits, and a retry gets the same one.
+  const requestId = `r${'q'.repeat(80)}`;
+  assert.equal(requestId.length, 81);
+  const attached = ok(call('document.attach', { jobId, baseRevision: 2, requestId, name: 'plan.txt', bytesBase64 }));
+  assert.equal(ok(call('document.attach', { jobId, baseRevision: 2, requestId, name: 'plan.txt', bytesBase64 })).replayed, true);
+  const documents = (attached.snapshot as JobSnapshot).documents;
+  const added = documents[documents.length - 1]!;
+  assert.ok(added.id.length <= 76, added.id);
+  assert.match(added.id, /^doc-[0-9a-f]{64}$/);
+  assert.equal(ok(call('document.read', { jobId, documentId: added.id })).onLatestRevision, true);
+  // A short requestId keeps the readable doc-<requestId> default.
+  const short = ok(call('document.attach', { jobId, baseRevision: 3, requestId: 'req-short', name: 'plan.txt', bytesBase64 }));
+  assert.equal((short.snapshot as JobSnapshot).documents.some((document) => document.id === 'doc-req-short'), true);
+}));
+
+test('IDs named like object prototype members are ordinary IDs', () => withStore((store) => {
+  const call = caller(store);
+  // Reading a job that does not exist is unknown_job, not a server error.
+  refused(call('job.read', { jobId: 'constructor' }), 'unknown_job');
+  refused(call('job.read', { jobId: 'toString' }), 'unknown_job');
+  // A job can be named constructor, and a requestId named toString is a fresh request, not a reused one.
+  ok(call('job.create', { jobId: 'constructor', customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
+  assert.equal(ok(call('job.update_details', { jobId: 'constructor', baseRevision: 1, requestId: 'toString', customerPhone: '555-0100' })).revision, 2);
+  assert.equal(ok(call('job.update_details', { jobId: 'constructor', baseRevision: 1, requestId: 'toString', customerPhone: '555-0100' })).replayed, true);
+  ok(call('job.update_details', { jobId: 'constructor', baseRevision: 2, requestId: 'hasOwnProperty', customerPhone: '555-0101' }));
+  assert.equal(ok(call('job.read', { jobId: 'constructor' })).revision, 3);
+  // The app's routes use the same store lookups.
+  assert.equal(store.readJob('valueOf'), null);
+  assert.deepEqual(store.apply('toString', { opId: 'op-1', baseRevision: 1, contentHash: 'x' }, (current) => current), { status: 'rejected', reason: 'unknown_job' });
 }));

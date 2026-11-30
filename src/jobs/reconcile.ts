@@ -1,5 +1,5 @@
 import { mergeDocumentSync } from './record-save.ts';
-import { canonicalJson, documentFlagsForSnapshot, tabNoticeFor, withLocalSnapshot, type LocalRecord } from './revision.ts';
+import { adoptTabRecord, canonicalJson, documentFlagsForSnapshot, tabNoticeFor, withLocalSnapshot, type LocalRecord } from './revision.ts';
 
 function sameTabProgress(current: LocalRecord, next: LocalRecord) {
   return Boolean(current.writerId)
@@ -112,4 +112,26 @@ export function reconcileSyncResult(current: LocalRecord, next: LocalRecord): Lo
   kept.writerId = current.writerId || kept.writerId;
   kept.tabNotice = noticeAfterProgress(current, next);
   return kept;
+}
+
+/**
+ * The screen after a refresh from the local API. A refreshed record is reconciled like a flush result. A refresh that
+ * found the stored record already current may follow another tab's refresh, whose broadcast this tab may have missed:
+ * a clean screen still showing an older base adopts the stored record, so it never shows an older revision as synced.
+ * While typed input is held on screen, only an already stored refresh is shown; nothing else replaces the draft.
+ */
+export function recordAfterApiRefresh(
+  shown: LocalRecord,
+  refresh: { status: 'refreshed' | 'current' | 'skipped' | 'unavailable'; record: LocalRecord | null },
+  holdingTypedInput = false,
+): LocalRecord {
+  const stored = refresh.record;
+  if (!stored || refresh.status === 'unavailable' || stored.snapshot.jobId !== shown.snapshot.jobId) return shown;
+  if (refresh.status === 'refreshed') return reconcileSyncResult(shown, stored);
+  if (holdingTypedInput) return shown;
+  const clean = shown.stored && !shown.browserSaveError && shown.tabNotice == null && shown.conflict == null && shown.pending == null;
+  if (!clean) return shown;
+  if ((stored.baseRevision ?? -1) <= (shown.baseRevision ?? -1)) return shown;
+  if (stored.localRevision < shown.localRevision) return shown;
+  return adoptTabRecord(shown, stored);
 }

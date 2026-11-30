@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { appRequestLimit, documentRequestLimit, maxDocumentNameLength } from '../src/jobs/limits.ts';
 import { canonicalJson, type Actor, type JobDocument } from '../src/jobs/revision.ts';
-import { isStorageId, type JobStore } from './job-store.ts';
+import { isDocumentId, isStorageId, type JobStore } from './job-store.ts';
 import {
   OperationFailure,
   catalogView,
@@ -109,7 +109,7 @@ function sendRefusal(response: ServerResponse, failure: OperationFailure) {
 function appDocument(value: unknown): JobDocument | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const document = value as Record<string, unknown>;
-  if (typeof document.id !== 'string' || !isStorageId(document.id)) return null;
+  if (typeof document.id !== 'string' || !isDocumentId(document.id)) return null;
   if (typeof document.name !== 'string' || document.name.length > maxDocumentNameLength) return null;
   if (typeof document.mediaType !== 'string' || document.mediaType.length > maxDocumentNameLength) return null;
   return {
@@ -203,7 +203,7 @@ export async function handleApi(store: JobStore, request: IncomingMessage, respo
     if (parts[0] === 'api' && parts[1] === 'jobs' && parts[2] && parts[3] === 'documents' && parts[4] && parts.length === 5 && request.method === 'GET') {
       const jobId = decodeURIComponent(parts[2]);
       const documentId = decodeURIComponent(parts[4]);
-      if (!isStorageId(jobId) || !isStorageId(documentId)) return sendJson(response, 400, { error: 'invalid_id' });
+      if (!isStorageId(jobId) || !isDocumentId(documentId)) return sendJson(response, 400, { error: 'invalid_id' });
       // The same integrity check as document.read: bytes that do not match their records are not served.
       const found = verifiedDocument(store, jobId, documentId);
       const safeName = (found.document.name || 'document').replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 80) || 'document';

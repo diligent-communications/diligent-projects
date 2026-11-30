@@ -1,8 +1,8 @@
 /**
  * `projects`: every Estimate catalog operation as one command.
  *
- *   npm run projects -- help
- *   npm run projects -- <operation> --<input> <value> ... [--api URL] [--actor-label TEXT]
+ *   npm run --silent projects -- help
+ *   npm run --silent projects -- <operation> --<input> <value> ... [--api URL] [--actor-label TEXT]
  *
  * It prints the operation's JSON answer on standard output and nothing else, and exits 0 when the operation
  * succeeded, 1 when it was refused, and 2 when the command itself could not be read.

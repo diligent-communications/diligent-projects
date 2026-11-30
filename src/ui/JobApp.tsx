@@ -4,7 +4,7 @@ import { deriveDraft, freezeTemplate, type EstimateDraft, type EstimateTemplate 
 import { noPendingEstimateEdits, pendingEditsBlockPreview, prunePendingEdits, type PendingEstimateEdits } from '../estimate/quantity-input';
 import { listJobIds, loadFile, loadRecord, saveFile } from '../jobs/browser-store';
 import { documentSizeError, maxDetailLength } from '../jobs/limits';
-import { reconcileSyncResult, recordAfterOnline, recordAfterOpenSave, recordForOpenJob } from '../jobs/reconcile';
+import { reconcileSyncResult, recordAfterApiRefresh, recordAfterOnline, recordAfterOpenSave, recordForOpenJob } from '../jobs/reconcile';
 import { adoptLatestApiCopy, documentRemovalResult, fetchServerDocument, flushJob, persistRecord, recordNeedsSync, refreshFromApi, removeSavedDocument, sha256Bytes } from '../jobs/sync';
 import { canPinPreview, detailsReady, pinSavedRevision, previewStatusText } from '../jobs/packet';
 import { adoptTabRecord, draftStatusText, keepBrowserCopy, keepTabCopy, recoveryPanel, screenStatusText, shouldLoadBroadcast, showLocalApiRetry, snapshotDifferences, tabNoticeFor, useOtherTab, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
@@ -113,12 +113,13 @@ export function JobApp() {
    * sync. A copy with unsaved edits keeps them; its next sync shows the newer revision as a conflict.
    */
   function refreshSavedCopy() {
-    void refreshFromApi(jobId).then((refresh) => {
-      if (refresh.status !== 'refreshed' || !refresh.record) return;
-      const refreshed = refresh.record;
+    // Typed input that is not in the draft yet (a manual cost or quantity) holds the refresh, so it is never dropped.
+    if (unsavedEditRef.current) return;
+    void refreshFromApi(jobId, { writerId: tabWriterId.current, hold: () => unsavedEditRef.current }).then((refresh) => {
       setRecord((current) => {
         if (!current) return current;
-        const visible = reconcileSyncResult(current, refreshed);
+        const visible = recordAfterApiRefresh(current, refresh, unsavedEditRef.current);
+        if (visible === current) return current;
         recordRef.current = visible;
         return visible;
       });

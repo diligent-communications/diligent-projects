@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { deriveDraft, freezeTemplate, setManualCost, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
+import { pendingEditsBlockPreview, prunePendingEdits, type PendingEstimateEdits } from '../estimate/quantity-input.ts';
+import { recordAfterApiRefresh } from './reconcile.ts';
 import { canPinPreview, pinSavedRevision } from './packet.ts';
 import { createMemoryStore } from './memory-store.ts';
 import {
@@ -13,6 +15,7 @@ import {
   keepTabCopy,
   recoveryPanel,
   saveStatusText,
+  shouldLoadBroadcast,
   showLocalApiRetry,
   snapshotDifferences,
   submitSnapshot,
@@ -1325,4 +1328,217 @@ test('only revision conflicts stay on the conflict path; other 409 refusals are 
   assert.equal(isContentRefusal(400, { error: 'invalid_snapshot' }), true);
   assert.equal(isContentRefusal(413, { error: 'payload_too_large' }), true);
   assert.equal(isContentRefusal(503, { error: 'store_damaged' }), false);
+});
+
+/** Collects every message sent on a BroadcastChannel, as the other tabs would hear them. */
+function captureBroadcasts() {
+  const heard: Array<{ name: string; data: { localRevision?: number; baseRevision?: number | null; writerId?: string } }> = [];
+  const previous = globalThis.BroadcastChannel;
+  class FakeChannel {
+    name: string;
+    constructor(name: string) {
+      this.name = name;
+    }
+    postMessage(data: { localRevision?: number; baseRevision?: number | null; writerId?: string }) {
+      heard.push({ name: this.name, data: structuredClone(data) });
+    }
+    close() {}
+  }
+  globalThis.BroadcastChannel = FakeChannel as unknown as typeof BroadcastChannel;
+  return { heard, restore: () => { globalThis.BroadcastChannel = previous; } };
+}
+
+test('with two tabs, a refresh in one tab after an agent write reaches the tab that made the last edit', async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const jobId = 'SYN-TWO-TAB';
+  const start = priced(jobId, 10);
+  // Tab A made the last edit, synced at revision 4. An agent has since saved revision 5.
+  const server = agentWroteRevision5(jobId, start);
+  fakeJobApi(server);
+  await memory.store.saveRecord(record(start, { saveState: 'synced', baseRevision: 4, localRevision: 4, writerId: 'tab-A' }), 'sync');
+  const tabA = (await memory.store.loadRecord(jobId))!;
+  assert.equal(tabA.writerId, 'tab-A');
+  const channels = captureBroadcasts();
+  try {
+    // The person focuses tab B, which loads the agent's revision and tells the other tabs as itself.
+    const fromB = await refreshFromApi(jobId, { writerId: 'tab-B' });
+    assert.equal(fromB.status, 'refreshed');
+    assert.equal(fromB.record?.writerId, 'tab-B');
+    assert.equal((await memory.store.loadRecord(jobId))?.writerId, 'tab-B');
+    const message = channels.heard.at(-1)!;
+    assert.equal(message.data.writerId, 'tab-B', 'tab A must not mistake the broadcast for its own');
+    assert.notEqual(message.data.writerId, tabA.writerId);
+    assert.equal(shouldLoadBroadcast(tabA, message.data.localRevision!, message.data.baseRevision), true);
+    assert.equal(adoptTabRecord(tabA, (await memory.store.loadRecord(jobId))!).baseRevision, 5);
+
+    // Even when tab A missed that broadcast, focusing it finds the stored copy already current and adopts it,
+    // instead of showing revision 4 as synced.
+    const fromA = await refreshFromApi(jobId, { writerId: 'tab-A' });
+    assert.equal(fromA.status, 'current');
+    const shownA = recordAfterApiRefresh(tabA, fromA);
+    assert.equal(shownA.baseRevision, 5);
+    assert.equal(quantityOf(shownA.snapshot), 50);
+    assert.match(saveStatusText(shownA), /revision 5/);
+
+    // Tab A's next edit is based on the agent's revision: no other-tab notice, and the agent's write is not reverted.
+    const edited = await persistRecord({ ...withLocalSnapshot(shownA, priced(jobId, 51)), writerId: 'tab-A' });
+    assert.equal(edited.tabNotice, null);
+    const synced = await flushJob(jobId);
+    assert.equal(synced?.conflict, null);
+    assert.equal(synced?.baseRevision, 6);
+    assert.equal(quantityOf(server.job.snapshot), 51);
+  } finally {
+    channels.restore();
+  }
+});
+
+test('a refresh result never moves a tab with unsynced work or one already showing the newer copy', () => {
+  const jobId = 'SYN-REFRESH-SHOWN';
+  const stored = record(priced(jobId, 50), { saveState: 'synced', baseRevision: 5, localRevision: 5 });
+  const older = record(priced(jobId, 10), { saveState: 'synced', baseRevision: 4, localRevision: 4 });
+  assert.equal(recordAfterApiRefresh(older, { status: 'current', record: stored }).baseRevision, 5);
+  assert.equal(recordAfterApiRefresh(older, { status: 'unavailable', record: stored }), older);
+  const pending = { ...older, pending: { opId: 'op-mine', snapshot: priced(jobId, 11), submitted: false } };
+  assert.equal(recordAfterApiRefresh(pending, { status: 'current', record: stored }), pending);
+  const unsaved = { ...older, stored: false };
+  assert.equal(recordAfterApiRefresh(unsaved, { status: 'current', record: stored }), unsaved);
+  assert.equal(recordAfterApiRefresh(older, { status: 'current', record: stored }, true), older, 'typed input holds the screen');
+  const same = record(priced(jobId, 50), { saveState: 'synced', baseRevision: 5, localRevision: 5 });
+  assert.equal(recordAfterApiRefresh(same, { status: 'current', record: stored }), same);
+});
+
+test('typed input that is not in the draft holds the automatic refresh, so the text is never dropped', async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const jobId = 'SYN-REFRESH-TYPED';
+  const start = priced(jobId, 10);
+  // An agent sets the manual cost of the same line the person is typing a manual cost for.
+  const server = { job: { ...createServerJob(start), revision: 4 } };
+  const agentDraft = setManualCost(start.draft!, 'materials', 5000);
+  server.job = submitSnapshot(server.job, { opId: 'agent-cost', baseRevision: 4, snapshot: { ...start, draft: agentDraft } }, 'agent-hash').job;
+  fakeJobApi(server);
+  await memory.store.saveRecord(record(start, { saveState: 'synced', baseRevision: 4, localRevision: 4, writerId: 'tab-A' }), 'sync');
+  const shown = (await memory.store.loadRecord(jobId))!;
+
+  // Typed, not applied.
+  const typed: PendingEstimateEdits = { quantityFields: {}, manualCostFields: { materials: { text: '12.34', baseline: null } } };
+  const holding = () => pendingEditsBlockPreview(typed, template, shown.snapshot.draft!);
+  assert.equal(holding(), true);
+  const held = await refreshFromApi(jobId, { writerId: 'tab-A', hold: holding });
+  assert.equal(held.status, 'skipped');
+  assert.equal((await memory.store.loadRecord(jobId))?.baseRevision, 4, 'nothing is stored over the typed text');
+  const visible = recordAfterApiRefresh(shown, held, holding());
+  assert.equal(visible, shown);
+  assert.equal(prunePendingEdits(typed, template, visible.snapshot.draft!), typed, 'the typed text stays');
+
+  // Text typed while the API is being read also holds the refresh before anything is stored.
+  let checks = 0;
+  const typedDuringRead = await refreshFromApi(jobId, { writerId: 'tab-A', hold: () => (checks += 1) > 1 });
+  assert.equal(checks, 2);
+  assert.equal(typedDuringRead.status, 'skipped');
+  assert.equal((await memory.store.loadRecord(jobId))?.baseRevision, 4);
+
+  // Once the text is applied or cleared, the next refresh loads the agent's revision.
+  const loaded = await refreshFromApi(jobId, { writerId: 'tab-A', hold: () => false });
+  assert.equal(loaded.status, 'refreshed');
+  assert.equal(loaded.record?.baseRevision, 5);
+});
+
+/** A fake local API that has lost every job, as after its data folder was wiped, and then stores what it is sent. */
+function wipedJobApi() {
+  const jobs = new Map<string, ServerJob>();
+  const documents = new Map<string, string>();
+  const calls: string[] = [];
+  globalThis.fetch = async (url, init) => {
+    const path = String(url);
+    const method = init?.method ?? 'GET';
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+    const jobId = decodeURIComponent(path.split('/')[3] ?? '');
+    if (method === 'POST' && path === '/api/jobs') {
+      calls.push('create');
+      const snapshot = body.snapshot as JobSnapshot;
+      jobs.set(String(body.jobId), createServerJob(snapshot));
+      return jsonResponse(200, { created: true, revision: 1, snapshot });
+    }
+    if (method === 'POST' && path.endsWith('/documents')) {
+      const document = body.document as { id: string };
+      calls.push(`upload:${document.id}`);
+      if (!jobs.has(jobId)) return jsonResponse(404, { error: 'unknown_job' });
+      documents.set(`${jobId}/${document.id}`, String(body.bytesBase64));
+      return jsonResponse(200, { document, copy: 'server' });
+    }
+    if (method === 'POST' && path.endsWith('/draft')) {
+      calls.push('draft');
+      const job = jobs.get(jobId);
+      if (!job) return jsonResponse(404, { status: 'rejected', reason: 'unknown_job', opId: body.opId });
+      const snapshot = body.snapshot as JobSnapshot;
+      const unstored = snapshot.documents.find((document) => !documents.has(`${jobId}/${document.id}`));
+      if (unstored) return jsonResponse(400, { error: 'invalid_snapshot', reason: `document ${unstored.id} must match a file already stored on the local API` });
+      const { job: next, result } = submitSnapshot(job, body as { opId: string; baseRevision: number; snapshot: JobSnapshot }, canonicalJson(snapshot));
+      jobs.set(jobId, next);
+      return jsonResponse(result.status === 'conflict' ? 409 : 200, result);
+    }
+    return jsonResponse(404, { error: 'unknown_job' });
+  };
+  return { jobs, documents, calls };
+}
+
+async function browserJobWithDocuments(memory: ReturnType<typeof createMemoryStore>, jobId: string, newDocument: boolean) {
+  const kept = { id: 'doc-kept', name: 'kept-plan.txt', mediaType: 'text/plain', byteLength: 4, sha256: 'a'.repeat(64) };
+  const added = { id: 'doc-added', name: 'added-plan.txt', mediaType: 'text/plain', byteLength: 5, sha256: 'b'.repeat(64) };
+  const synced = { ...priced(jobId, 10), documents: [kept] };
+  const edited = newDocument ? { ...synced, documents: [kept, added] } : { ...synced, customerPhone: '555-0199' };
+  await memory.store.saveFile(jobId, kept.id, new TextEncoder().encode('kept').buffer);
+  if (newDocument) await memory.store.saveFile(jobId, added.id, new TextEncoder().encode('added').buffer);
+  await memory.store.saveRecord(record(edited, {
+    baseRevision: 3,
+    localRevision: 6,
+    pending: { opId: 'op-local', snapshot: edited, submitted: false },
+    // The API stored doc-kept before it lost its data; doc-added has never left this browser.
+    documentSync: newDocument ? { [kept.id]: 'server', [added.id]: 'browser' } : { [kept.id]: 'server' },
+    documentLocal: newDocument ? { [kept.id]: true, [added.id]: true } : { [kept.id]: true },
+  }), 'sync');
+}
+
+test('a browser job whose new document upload finds the job gone creates it again with every document', async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const jobId = 'SYN-LOST-UPLOAD';
+  await browserJobWithDocuments(memory, jobId, true);
+  const api = wipedJobApi();
+  const done = await flushJob(jobId);
+  assert.equal(done?.syncError, undefined);
+  assert.equal(done?.saveState, 'synced');
+  assert.equal(done?.pending, null);
+  assert.equal(api.calls[0], 'upload:doc-added', 'the new document upload finds the job gone');
+  assert.ok(api.calls.includes('create'));
+  const job = api.jobs.get(jobId)!;
+  assert.deepEqual(job.snapshot.documents.map((document) => document.id), ['doc-kept', 'doc-added']);
+  assert.equal(api.documents.has(`${jobId}/doc-kept`), true, 'a document the API had before it lost its data is uploaded again');
+  assert.equal(api.documents.has(`${jobId}/doc-added`), true);
+  assert.equal(done?.documentSync['doc-kept'], 'server');
+  assert.equal(done?.documentSync['doc-added'], 'server');
+});
+
+test('a browser job whose sync write finds the job gone uploads its stored documents again before the write', async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const jobId = 'SYN-LOST-DRAFT';
+  await browserJobWithDocuments(memory, jobId, false);
+  const api = wipedJobApi();
+  const done = await flushJob(jobId);
+  assert.equal(done?.syncError, undefined);
+  assert.equal(done?.saveState, 'synced');
+  assert.equal(api.calls[0], 'draft');
+  const job = api.jobs.get(jobId)!;
+  assert.equal(job.snapshot.customerPhone, '555-0199');
+  assert.deepEqual(job.snapshot.documents.map((document) => document.id), ['doc-kept']);
+  assert.equal(api.documents.has(`${jobId}/doc-kept`), true);
+  // Nothing is left to sync, so no later write is refused for a missing file.
+  assert.equal(recordNeedsSync(done!), false);
 });

@@ -539,7 +539,7 @@ export function submitSnapshot(
   contentHash: string,
   meta?: WriteMeta,
 ): { job: ServerJob; result: SubmitResult } {
-  const existing = job.operations[request.opId];
+  const existing = Object.hasOwn(job.operations, request.opId) ? job.operations[request.opId] : undefined;
   if (existing) {
     if (existing.contentHash !== contentHash) {
       return { job, result: { status: 'rejected', reason: 'op_id_content_mismatch', opId: request.opId } };

@@ -1,7 +1,9 @@
 /**
  * The Estimate operation catalog: one list of every shipped Estimate operation, and the one place each runs.
- * The local HTTP API, the `projects` CLI and the MCP server all call `runOperation`, so validation, revision
- * checks, idempotent retries, actor history and preview building are the same whichever way a request arrives.
+ * `POST /api/operations/<name>`, the `projects` CLI and the MCP server all call `runOperation`, so validation,
+ * revision checks, idempotent retries, actor history and preview building are the same whichever way an agent's
+ * request arrives. The app's own routes do not run catalog entries: they use `checkAppCreate`, `saveAppSnapshot`
+ * and direct store reads, which share this file's snapshot rules, revision checks and document checks.
  */
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -29,7 +31,7 @@ import {
 } from '../src/jobs/limits.ts';
 import { buildPacket, contractorChargeLabel, detailsReady, packetAmountLabels } from '../src/jobs/packet.ts';
 import { canonicalJson, type Actor, type HistoryEntry, type JobDocument, type JobSnapshot, type SubmitResult } from '../src/jobs/revision.ts';
-import { hashBytes, isStorageId, type ApplyResult, type JobStore, type StagedDocument } from './job-store.ts';
+import { hashBytes, isDocumentId, maxDocumentIdLength, type ApplyResult, type JobStore, type StagedDocument } from './job-store.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
 // Templates
@@ -143,6 +145,15 @@ export type FieldSchema =
 export type InputSchema = { properties: Record<string, FieldSchema>; required: string[] };
 
 const idPattern = '^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$';
+/** Document IDs are shorter: the `<id>.json` record stored beside the bytes must be a valid ID too. */
+const documentIdPattern = `^[A-Za-z0-9][A-Za-z0-9._-]{0,${maxDocumentIdLength - 1}}$`;
+
+/** The default document ID for a requestId: `doc-<requestId>`, or a fixed-length hash of it when that is too long. */
+export function defaultDocumentId(requestId: string) {
+  const plain = `doc-${requestId}`;
+  if (plain.length <= maxDocumentIdLength) return plain;
+  return `doc-${createHash('sha256').update(requestId).digest('hex')}`;
+}
 
 const jobIdField: FieldSchema = { type: 'string', pattern: idPattern, description: 'Job record ID, such as SYN-JOB-1.' };
 const baseRevisionField: FieldSchema = {
@@ -259,7 +270,7 @@ export function snapshotProblem(jobId: string, value: unknown): string | null {
   if (value.documents.length > maxDocumentsPerJob) return `a job may list at most ${maxDocumentsPerJob} documents`;
   const documentIds = new Set<string>();
   for (const document of value.documents) {
-    if (!isRecord(document) || typeof document.id !== 'string' || !isStorageId(document.id)) return 'each document needs a valid id';
+    if (!isRecord(document) || typeof document.id !== 'string' || !isDocumentId(document.id)) return `each document needs a valid id of at most ${maxDocumentIdLength} characters`;
     const extraDocumentKey = unknownKey(document, documentKeys);
     if (extraDocumentKey) return `document ${document.id} ${extraDocumentKey} is not a document field`;
     if (documentIds.has(document.id)) return `document ${document.id} is listed twice`;
@@ -318,13 +329,19 @@ export function checkSnapshotTransition(store: JobStore, jobId: string, previous
   if (!template) return badSnapshot(`templateId ${snapshot.templateId} is not a known template`);
   const draft = snapshot.draft;
   if (draft) {
-    if (draft.templateId !== template.id || draft.templateName !== template.name) badSnapshot('snapshot.draft must use the job template');
-    const expected = deriveDraft(template, jobId).lines;
-    if (draft.lines.length !== expected.length) badSnapshot('snapshot.draft.lines must be the template lines');
+    // An estimate is an independent copy of its template once started: a saved draft keeps its own fixed line values
+    // when the template file changes later. Only a newly started draft is checked against today's template.
+    const started = previous?.draft ?? null;
+    const source = started ? 'the saved estimate' : 'the template';
+    const expectedId = started ? started.templateId : template.id;
+    const expectedName = started ? started.templateName : template.name;
+    if (draft.templateId !== expectedId || draft.templateName !== expectedName) badSnapshot(`snapshot.draft must use ${started ? 'the saved estimate template' : 'the job template'}`);
+    const expected = started ? started.lines : deriveDraft(template, jobId).lines;
+    if (draft.lines.length !== expected.length) badSnapshot(`snapshot.draft.lines must be the lines of ${source}`);
     draft.lines.forEach((line, index) => {
       const fixed = expected[index]!;
       for (const key of ['lineId', 'categoryId', 'name', 'unit', 'note', 'unitCostCents', 'markupBps'] as const) {
-        if (line[key] !== fixed[key]) badSnapshot(`line ${line.lineId} ${key} must match the template`);
+        if (line[key] !== fixed[key]) badSnapshot(`line ${line.lineId} ${key} must match ${source}`);
       }
       if (projectLine(line).chargeStatus === 'out_of_range') badSnapshot(`line ${line.lineId} amount is outside the range this estimate can store`);
     });
@@ -465,7 +482,7 @@ export type OperationDefinition = {
   revisioned: boolean;
   /** Where a person does the same thing in the app. */
   app: string;
-  /** App HTTP routes that run this same operation, besides `POST /api/operations/<name>`. */
+  /** App HTTP routes that make the same change, besides `POST /api/operations/<name>`. They share its rules; they do not run this entry. */
   appRoutes: string[];
   input: InputSchema;
   run: (context: OperationContext, input: Record<string, unknown>) => unknown;
@@ -739,21 +756,20 @@ export const operations: readonly OperationDefinition[] = [
     description: 'Attach a plan or supporting file (base64 bytes, 1 byte to 8 MB). The stored bytes are read back and checked by length and SHA-256 before the job is saved.',
     access: 'write',
     revisioned: true,
-    app: 'Job screen: Plans and documents file picker',
+    app: 'Job screen: Plan or supporting document file picker',
     appRoutes: ['POST /api/jobs/:jobId/documents', 'POST /api/jobs/:jobId/draft'],
     input: {
       properties: writeFields({
         name: { type: 'string', minLength: 1, maxLength: maxDocumentNameLength, description: 'File name, such as synthetic-plan.txt.' },
         mediaType: { type: 'string', maxLength: maxDocumentNameLength, description: 'Media type, such as text/plain. Defaults to application/octet-stream.' },
         bytesBase64: { type: 'string', description: 'File bytes, base64 encoded. The CLI fills this from --file <path>.' },
-        documentId: { type: 'string', pattern: idPattern, description: 'Document record ID. Defaults to doc-<requestId>.' },
+        documentId: { type: 'string', pattern: documentIdPattern, description: `Document record ID, at most ${maxDocumentIdLength} characters. Defaults to doc-<requestId>, or doc-<SHA-256 of requestId> when that would be longer.` },
       }),
       required: ['jobId', 'baseRevision', 'requestId', 'name', 'bytesBase64'],
     },
     run(context, input) {
       const bytes = decodeDocumentBase64(input.bytesBase64 as string);
-      const documentId = (input.documentId as string | undefined) ?? `doc-${input.requestId as string}`;
-      if (!isStorageId(documentId)) invalid('documentId', 'is too long; give a shorter documentId or requestId');
+      const documentId = (input.documentId as string | undefined) ?? defaultDocumentId(input.requestId as string);
       const jobId = input.jobId as string;
       readJobOrThrow(context.store, jobId);
       // Hash, write and read back outside the store's read-and-write step. The verified bytes wait in a temporary
@@ -805,10 +821,10 @@ export const operations: readonly OperationDefinition[] = [
     description: 'Read an attached document\'s record and its bytes (base64). The bytes are checked by length and SHA-256 against the stored record and the job\'s saved record of it; a mismatch is refused with document_integrity_mismatch.',
     access: 'read',
     revisioned: false,
-    app: 'Job screen: Open on a document',
+    app: 'Job screen: Reopen {name} on a document',
     appRoutes: ['GET /api/jobs/:jobId/documents/:documentId'],
     input: {
-      properties: { jobId: jobIdField, documentId: { type: 'string', pattern: idPattern, description: 'Document record ID.' } },
+      properties: { jobId: jobIdField, documentId: { type: 'string', pattern: documentIdPattern, description: 'Document record ID.' } },
       required: ['jobId', 'documentId'],
     },
     run(context, input) {
@@ -829,7 +845,7 @@ export const operations: readonly OperationDefinition[] = [
     description: 'Remove a document from the job\'s saved list. Earlier revisions still list it, and its stored bytes are kept.',
     access: 'write',
     revisioned: true,
-    app: 'Job screen: Remove on a document',
+    app: 'Job screen: Remove {name} on a document',
     appRoutes: ['POST /api/jobs/:jobId/draft'],
     input: {
       properties: writeFields({ documentId: { type: 'string', pattern: idPattern, description: 'Document record ID.' } }),
@@ -912,7 +928,7 @@ export const operations: readonly OperationDefinition[] = [
     description: 'Use a manual cost (whole cents) for a line instead of the calculated cost. The line disconnects from the helper and keeps this amount when quantities change, until it is reconnected.',
     access: 'write',
     revisioned: true,
-    app: 'Estimate screen: Manual cost field (Apply)',
+    app: 'Estimate screen: Manual cost field (Enter or Use manual cost)',
     appRoutes: ['POST /api/jobs/:jobId/draft'],
     input: {
       properties: writeFields({

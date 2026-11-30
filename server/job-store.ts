@@ -73,6 +73,18 @@ export function isStorageId(value: string) {
   return /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(value);
 }
 
+/** A document ID leaves room for its `<id>.json` record beside the bytes, which is a storage ID too. */
+export const maxDocumentIdLength = 76;
+
+export function isDocumentId(value: string) {
+  return value.length <= maxDocumentIdLength && isStorageId(value);
+}
+
+/** Own entries only: an ID such as `constructor` or `toString` must not find a value on the object prototype. */
+function own<T>(entries: Record<string, T>, key: string): T | undefined {
+  return Object.hasOwn(entries, key) ? entries[key] : undefined;
+}
+
 export function confinedPath(root: string, parts: string[]) {
   if (parts.length === 0 || parts.some((part) => !isStorageId(part))) throw new Error('invalid_id');
   const base = resolve(root);
@@ -123,7 +135,7 @@ export function createJobStore(directory: string): JobStore {
 
   function stageDocument(jobId: string, documentId: string, bytes: Buffer, sha256: string): StagedDocument {
     requireId(jobId);
-    requireId(documentId);
+    if (!isDocumentId(documentId)) throw new Error('invalid_id');
     if (bytes.length > maxDocumentBytes) throw new Error('document_too_large');
     const folder = confinedPath(directory, ['documents', jobId]);
     mkdirSync(folder, { recursive: true });
@@ -197,9 +209,9 @@ export function createJobStore(directory: string): JobStore {
     requireId(jobId);
     if (!isStorageId(request.opId)) throw new Error('invalid_id');
     const database = read();
-    const existing = database.jobs[jobId];
+    const existing = own(database.jobs, jobId);
     if (!existing) return { status: 'rejected', reason: 'unknown_job' };
-    const saved = existing.operations[request.opId];
+    const saved = own(existing.operations, request.opId);
     if (saved) {
       if (saved.contentHash !== request.contentHash) return { status: 'rejected', reason: 'op_id_content_mismatch' };
       const entry = existing.history.find((item) => item.opId === request.opId) ?? null;
@@ -223,7 +235,7 @@ export function createJobStore(directory: string): JobStore {
     createJob(jobId, snapshot, meta) {
       requireId(jobId);
       const database = read();
-      const existing = database.jobs[jobId];
+      const existing = own(database.jobs, jobId);
       if (existing) return { created: false, revision: existing.revision, snapshot: existing.snapshot };
       const stored = structuredClone(snapshot);
       stored.jobId = jobId;
@@ -233,7 +245,7 @@ export function createJobStore(directory: string): JobStore {
     },
     readJob(jobId) {
       requireId(jobId);
-      const existing = read().jobs[jobId];
+      const existing = own(read().jobs, jobId);
       if (!existing) return null;
       const job: StoredJob = { revision: existing.revision, snapshot: existing.snapshot, history: existing.history };
       if (existing.createdBy) job.createdBy = existing.createdBy;
@@ -242,7 +254,7 @@ export function createJobStore(directory: string): JobStore {
     },
     readRevision(jobId, revision) {
       requireId(jobId);
-      const existing = read().jobs[jobId];
+      const existing = own(read().jobs, jobId);
       if (!existing || !Number.isSafeInteger(revision) || revision < 1 || revision > existing.revision) return null;
       const snapshot = revisionSnapshot(existing, revision);
       if (!snapshot) return null;
@@ -279,7 +291,7 @@ export function createJobStore(directory: string): JobStore {
     },
     readSnapshots(jobId) {
       requireId(jobId);
-      const existing = read().jobs[jobId];
+      const existing = own(read().jobs, jobId);
       if (!existing) return [];
       const found: Array<{ revision: number; snapshot: JobSnapshot }> = [];
       for (let revision = existing.revision; revision >= 1; revision -= 1) {
@@ -300,7 +312,7 @@ export function createJobStore(directory: string): JobStore {
     },
     readDocument(jobId, documentId) {
       requireId(jobId);
-      requireId(documentId);
+      if (!isDocumentId(documentId)) throw new Error('invalid_id');
       const metaName = `${documentId}.json`;
       requireId(metaName);
       try {
