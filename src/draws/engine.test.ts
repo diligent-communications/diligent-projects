@@ -397,10 +397,12 @@ test('every error code Draws can raise has a plain-language message', () => {
   const here = dirname(fileURLToPath(import.meta.url));
   const sources = ['engine.ts', 'commands.ts', 'packet.ts', 'vendor-bills.ts', 'model.ts', 'client.ts']
     .map((file) => readFileSync(join(here, file), 'utf8'))
-    .concat(readFileSync(join(here, '../../server/draws-operations.ts'), 'utf8'));
+    .concat(readFileSync(join(here, '../../server/draws-operations.ts'), 'utf8'))
+    // The shared catalog's own refusals (invalid_input, base_revision_required...) reach the Draws screen too.
+    .concat(readFileSync(join(here, '../../server/catalog.ts'), 'utf8'));
   const codes = new Set<string>();
   for (const source of sources) {
-    for (const match of source.matchAll(/(?:DrawsError|DrawsOperationFailure)\(\s*'([a-z_]+)'/g)) codes.add(match[1] ?? '');
+    for (const match of source.matchAll(/(?:DrawsError|DrawsRefusal|OperationFailure)\(\s*'([a-z_]+)'/g)) codes.add(match[1] ?? '');
     for (const match of source.matchAll(/requireText\([^,]+, '([a-z_]+)'/g)) codes.add(match[1] ?? '');
     for (const match of source.matchAll(/blockers\.push\('([a-z_]+)'\)/g)) codes.add(match[1] ?? '');
     for (const match of source.matchAll(/refused\([^,]+, '([a-z_]+)'/g)) codes.add(match[1] ?? '');

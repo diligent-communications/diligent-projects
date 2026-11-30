@@ -1,5 +1,5 @@
 /**
- * `projects`: every catalog operation (Estimate and Schedule) as one command.
+ * `projects`: every catalog operation (Estimate, Schedule and Draws) as one command.
  *
  *   npm run --silent projects -- help
  *   npm run --silent projects -- <operation> --<input> <value> ... [--api URL] [--actor-label TEXT]
@@ -17,6 +17,8 @@ import { agentActor, apiAddress, callOperation } from './client.ts';
 export type CliResult = { code: number; stdout: string; stderr: string };
 
 const globalFlags = ['api', 'actor-label', 'input', 'file'];
+/** Operations that take file bytes, which --file reads from disk. */
+const fileOperations = new Set(['document.attach', 'draws.register_bill', 'draws.attach_bill_document']);
 
 function usage(): string {
   const lines = [
@@ -32,9 +34,10 @@ function usage(): string {
     '  --api <url>            Local API address (default http://127.0.0.1:5199, or PROJECTS_API).',
     '  --actor-label <text>   Name recorded in job history (or PROJECTS_ACTOR_LABEL). Changes are always recorded as an agent.',
     '  --input <json>         Give inputs as one JSON object; flags override its fields.',
-    '  --file <path>          document.attach only: read bytesBase64 (and a default name) from a file.',
+    '  --file <path>          document.attach, draws.register_bill and draws.attach_bill_document: read the file bytes',
+    '                         (bytesBase64 or documentBase64, and a default name) from a file.',
     '',
-    'A write needs --baseRevision (from job.read, or schedule.read for Schedule) and takes --requestId; one is made up',
+    'A write needs --baseRevision (from job.read, schedule.read for Schedule, or draws.get_book for Draws) and takes --requestId; one is made up',
     'when left out and is shown in the answer, including when the API does not answer. Send the same command with the same',
     '--requestId to retry it safely.',
     '',
@@ -50,7 +53,7 @@ function operationHelp(definition: OperationDefinition): string {
   const lines = [`projects ${definition.name}`, '', definition.description, '', `Access: ${definition.access}. In the app: ${definition.app}. MCP tool: ${definition.tool}.`, '', 'Inputs:'];
   for (const [name, field] of Object.entries(definition.input.properties)) {
     const required = definition.input.required.includes(name) ? 'required' : 'optional';
-    const type = field.type === 'object' ? 'JSON object' : field.nullable ? `${field.type} or null` : field.type;
+    const type = field.type === 'object' ? 'JSON object' : field.type === 'boolean' ? 'true or false' : field.nullable ? `${field.type} or null` : field.type;
     lines.push(`  --${name} <${type}> (${required})  ${field.description}`);
   }
   return `${lines.join('\n')}\n`;
@@ -72,6 +75,11 @@ function parseValue(name: string, field: FieldSchema, raw: string): unknown {
     } catch {
       throw new Error(`--${name} must be JSON`);
     }
+  }
+  if (field.type === 'boolean') {
+    if (raw === 'true') return true;
+    if (raw === 'false') return false;
+    throw new Error(`--${name} must be true or false`);
   }
   if (field.nullable && raw === 'null') return null;
   // Whole numbers only: "1.5", "1e3", "" and "abc" are refused rather than rounded or read as 0.
@@ -156,7 +164,7 @@ export async function runCli(argv: string[], env: Record<string, string | undefi
   }
   const file = flags.get('file');
   if (file !== undefined) {
-    if (definition.name !== 'document.attach') return usageError('--file is only for document.attach.', definition.name);
+    if (!fileOperations.has(definition.name)) return usageError('--file is only for document.attach, draws.register_bill and draws.attach_bill_document.', definition.name);
     let size: number;
     try {
       size = statSync(file).size;
@@ -177,8 +185,13 @@ export async function runCli(argv: string[], env: Record<string, string | undefi
     } catch {
       return usageError('--file could not be read.', definition.name);
     }
-    input.bytesBase64 = bytes.toString('base64');
-    if (input.name === undefined) input.name = basename(file);
+    if (definition.name === 'document.attach') {
+      input.bytesBase64 = bytes.toString('base64');
+      if (input.name === undefined) input.name = basename(file);
+    } else {
+      input.documentBase64 = bytes.toString('base64');
+      if (definition.name === 'draws.attach_bill_document' && input.document === undefined) input.document = { fileName: basename(file), mediaType: 'application/octet-stream' };
+    }
   }
   if (Object.hasOwn(definition.input.properties, 'requestId') && input.requestId === undefined) input.requestId = `req-${randomUUID()}`;
 

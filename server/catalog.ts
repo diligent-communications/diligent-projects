@@ -50,6 +50,7 @@ export class OperationFailure extends Error {
 
 /** HTTP status of the framework codes. Any code no table lists is 400. */
 export const frameworkRefusals: Record<string, number> = {
+  invalid_input: 400,
   unknown_operation: 404,
   unknown_job: 404,
   unknown_revision: 404,
@@ -83,6 +84,8 @@ export type FieldSchema =
       nullable?: boolean;
     }
   | { type: 'integer'; description: string; minimum?: number; maximum?: number; nullable?: boolean }
+  /** true or false, never coerced from text or numbers. */
+  | { type: 'boolean'; description: string }
   | { type: 'object'; description: string };
 
 export type InputSchema = { properties: Record<string, FieldSchema>; required: string[] };
@@ -163,6 +166,8 @@ export function validateInput(definition: OperationDefinition, raw: unknown): Re
       if (typeof value !== 'number' || !Number.isSafeInteger(value)) invalid(name, 'must be a whole number');
       if (field.minimum != null && value < field.minimum) invalid(name, `must be at least ${field.minimum}`);
       if (field.maximum != null && value > field.maximum) invalid(name, `must be at most ${field.maximum}`);
+    } else if (field.type === 'boolean') {
+      if (typeof value !== 'boolean') invalid(name, 'must be true or false');
     } else if (!value || typeof value !== 'object' || Array.isArray(value)) {
       invalid(name, 'must be an object');
     }
@@ -177,7 +182,20 @@ export function validateInput(definition: OperationDefinition, raw: unknown): Re
  * What an operation can reach. `store` is the job store; a workflow with its own saved records opens its store from
  * `store.directory` (see `scheduleStoreFor`), so every workflow's records live in the one data directory.
  */
-export type OperationContext = { store: JobStore; actor: Actor; now: () => string; today: () => string };
+export type OperationContext = {
+  store: JobStore;
+  actor: Actor;
+  now: () => string;
+  today: () => string;
+  /**
+   * The customer invoice number for an issued Draw. Numbering rules are not decided yet, so the caller may plug
+   * one in; left out, Draws uses its synthetic preview numbering.
+   */
+  formatInvoiceNumber?: InvoiceNumberFormatter;
+};
+
+/** Formats the invoice number of an issued Draw from its job, Draw ID and Draw number. */
+export type InvoiceNumberFormatter = (context: { jobId: string; drawId: string; drawNumber: number }) => string;
 
 export type OperationDefinition = {
   /** Operation name. It is also the CLI command and the HTTP route `POST /api/operations/<name>`. */
@@ -207,8 +225,13 @@ export type OperationDefinition = {
 export type Workflow = {
   name: string;
   operations: readonly OperationDefinition[];
-  /** HTTP status of this workflow's own refusal codes. Codes not listed here or in `frameworkRefusals` are 400. */
+  /**
+   * HTTP status of this workflow's own refusal codes, for its own operations. Codes not listed here or in
+   * `frameworkRefusals` get `defaultRefusalStatus`.
+   */
   refusals: Record<string, number>;
+  /** Status of a refusal code neither table lists. 400 when left out; Draws uses 422 for its rule refusals. */
+  defaultRefusalStatus?: number;
 };
 
 /** The request hash behind idempotent retries: the operation, its input without requestId, and the actor. */

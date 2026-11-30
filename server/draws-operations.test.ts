@@ -27,16 +27,42 @@ import { syntheticDrawBook } from '../src/draws/fixtures.ts';
 import { sha256HexBytes } from '../src/draws/packet.ts';
 import type { Actor, DrawBook, DrawPacketSnapshot } from '../src/draws/model.ts';
 import { createDrawsStore, type DrawsStore } from './draws-store.ts';
-import {
-  chargeIdFor,
-  drawsCommandChange,
-  drawsCatalogView,
-  drawsHttpStatus,
-  drawsOperations,
-  runDrawsOperation,
-  validActor,
-  type DrawsOperationAnswer,
-} from './draws-operations.ts';
+import { chargeIdFor, createDrawBook, drawsCommandChange, drawsOperations, drawsStoreFor } from './draws-operations.ts';
+import { createJobStore, type JobStore } from './job-store.ts';
+import { OperationFailure, catalogView, httpStatus, runOperation, validActor, type InvoiceNumberFormatter, type OperationAnswer } from './operations.ts';
+
+type DrawsOperationAnswer = OperationAnswer;
+const drawsHttpStatus = httpStatus;
+const drawsCatalogView = () => catalogView().filter((entry) => entry.name.startsWith('draws.'));
+
+/** The job store each Draws store in these tests sits beside, so a write runs through the shared catalog. */
+const jobStores = new WeakMap<DrawsStore, JobStore>();
+function jobStoreOf(store: DrawsStore): JobStore {
+  let jobs = jobStores.get(store);
+  if (!jobs) {
+    jobs = createJobStore(store.directory);
+    jobStores.set(store, jobs);
+  }
+  return jobs;
+}
+
+/**
+ * Runs a Draws operation through the shared catalog (`runOperation`), as the API, CLI and MCP do. `draws.create_book`
+ * is not a catalog operation (only `estimate.accept` creates a book there); these tests start from a synthetic book
+ * through the same create path `estimate.accept` uses.
+ */
+function runDrawsOperation(store: DrawsStore, name: string, input: Record<string, unknown>, actor: unknown, options: { now?: () => string; formatInvoiceNumber?: InvoiceNumberFormatter } = {}): DrawsOperationAnswer {
+  const clock = options.now ?? (() => new Date().toISOString());
+  if (name === 'draws.create_book') {
+    try {
+      return { ok: true, operation: name, result: createDrawBook({ store, actor: actor as Actor, now: clock, formatInvoiceNumber: options.formatInvoiceNumber }, name, input) };
+    } catch (error) {
+      if (!(error instanceof OperationFailure)) throw error;
+      return { ok: false, operation: 'estimate.accept', error: { code: error.code, message: error.message, ...(error.details ? { details: error.details } : {}) } };
+    }
+  }
+  return runOperation(jobStoreOf(store), name, input, actor as Actor, clock, undefined, { formatInvoiceNumber: options.formatInvoiceNumber });
+}
 
 const person: Actor = { kind: 'person', label: 'Sample Owner' };
 const agent: Actor = { kind: 'agent', label: 'Synthetic agent' };
@@ -49,7 +75,10 @@ after(() => {
 function freshStore(): DrawsStore {
   const directory = mkdtempSync(join(tmpdir(), 'draws-ops-'));
   directories.push(directory);
-  return createDrawsStore(directory);
+  const jobs = createJobStore(directory);
+  const store = drawsStoreFor(jobs);
+  jobStores.set(store, jobs);
+  return store;
 }
 
 let counter = 0;
@@ -89,12 +118,13 @@ function seeded(): DrawsStore {
 test('the catalog follows the shared conventions: names, MCP tools, input schemas, app places', () => {
   const names = drawsOperations.map((operation) => operation.name);
   assert.equal(new Set(names).size, names.length);
-  for (const name of ['draws.create_book', 'draws.issue_draw', 'draws.add_contingency_row', 'draws.attach_bill', 'draws.get_draw', 'draws.reprint_packet', 'draws.lookup_bills', 'draws.read_bill_document']) {
+  for (const name of ['estimate.accept', 'draws.issue_draw', 'draws.add_contingency_row', 'draws.attach_bill', 'draws.get_draw', 'draws.reprint_packet', 'draws.lookup_bills', 'draws.read_bill_document']) {
     assert.ok(names.includes(name), name);
   }
   const catalog = drawsCatalogView();
   for (const entry of catalog) {
     assert.match(entry.mcpTool, /^draws_[a-z_]+$/);
+    assert.equal(entry.idempotent, true, entry.name);
     assert.equal(entry.mcpTool, entry.name.replace('.', '_'));
     assert.ok(entry.description.length > 10 && entry.title.length > 3 && entry.app.length > 3, entry.name);
     assert.equal((entry.inputSchema as { additionalProperties: boolean }).additionalProperties, false);
@@ -117,7 +147,7 @@ test('actors match the shared shape: kind plus an optional label with spaces', (
   assert.equal(validActor({ kind: 'person', label: 7 }), null);
   const store = seeded();
   ok(write(store, 'draws.create_draft', { drawId: 'd1' }, { kind: 'person', label: 'Owner With Spaces' }));
-  failure(runDrawsOperation(store, 'draws.create_draft', { jobId: 'job-synthetic-1', requestId: 'r9', baseRevision: 2, drawId: 'd9' }, { kind: 'robot' }), 400, 'invalid_actor');
+  failure(runDrawsOperation(store, 'draws.create_draft', { jobId: 'job-synthetic-1', requestId: 'r9', baseRevision: 2, drawId: 'd9' }, { kind: 'robot' }), 400, 'invalid_input');
 });
 
 test('unknown or mistyped input fields are refused before anything runs', () => {
@@ -653,4 +683,40 @@ test('drawsCommandChange is the one Draws rule path: it refuses the same 1-cent 
   const atLimit = drawsCommandChange('set_line_amount', saved, { ...overLimit, currentCents: line.approvedCents }, context);
   assert.equal(atLimit.book.draws[0]?.entries.find((entry) => entry.lineId === line.lineId)?.currentCents, line.approvedCents, 'billing the full approved amount is allowed');
   assert.equal(store.read('job-synthetic-1')?.revision, 2, 'the rule path alone saves nothing');
+});
+
+test('estimate.accept builds the Draw book from the estimate; a Prospect job has no Draws, and an unpriced estimate is not accepted', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'draws-accept-'));
+  directories.push(directory);
+  const jobs = createJobStore(directory);
+  const run = (name: string, input: Record<string, unknown>) => runOperation(jobs, name, input, agent, now);
+  const jobId = 'SYN-JOB-ACCEPT';
+  ok(run('job.create', { jobId, customerName: 'Sample Customer', siteLabel: '1 Synthetic Way' }));
+  // No estimate yet: nothing to accept, and no Draws.
+  failure(run('estimate.accept', { jobId, requestId: 'a0' }), 409, 'estimate_incomplete');
+  failure(run('draws.get_book', { jobId }), 409, 'estimate_not_accepted');
+  ok(run('estimate.start', { jobId, baseRevision: 1, requestId: 'start' }));
+  const rows = (ok(run('estimate.read', { jobId })) as unknown as { rows: Array<{ kind: string; lineId: string; projection: { quantityStatus: string; chargeBeforeTaxCents: number | null } }> }).rows;
+  const missing = rows.filter((row) => row.kind === 'line' && row.projection.quantityStatus === 'missing');
+  assert.ok(missing.length > 0, 'the template leaves quantities to enter');
+  // A missing quantity is never billed as $0: the estimate is refused until every line has an amount.
+  const incomplete = failure(run('estimate.accept', { jobId, requestId: 'a1' }), 409, 'estimate_incomplete');
+  assert.deepEqual(incomplete.details?.lineIds, missing.map((row) => row.lineId));
+  let revision = 2;
+  for (const row of missing) revision = ok(run('estimate.set_quantity', { jobId, baseRevision: revision, requestId: `q-${row.lineId}`, lineId: row.lineId, quantity: 3 })).revision;
+  const priced = (ok(run('estimate.read', { jobId })) as unknown as { rows: typeof rows }).rows.filter((row) => row.kind === 'line');
+  failure(run('estimate.accept', { jobId, requestId: 'a2', contingencyCents: -1 }), 400, 'invalid_input');
+  const accepted = ok(run('estimate.accept', { jobId, requestId: 'a2', contingencyCents: 250_000 }));
+  assert.equal(accepted.revision, 1);
+  assert.deepEqual(accepted.book.lines.map((line) => [line.lineId, line.approvedCents, line.manualCostCents]), priced.map((row) => [row.lineId, row.projection.chargeBeforeTaxCents, null]));
+  assert.equal(accepted.book.contingency.fundedCents, 250_000);
+  assert.deepEqual(accepted.book.customerLabel, 'Sample Customer');
+  // The book keeps its own approved amounts: a later estimate edit does not move a billing limit.
+  const first = priced[0]!;
+  ok(run('estimate.set_quantity', { jobId, baseRevision: revision, requestId: 'q-later', lineId: first.lineId, quantity: 99 }));
+  const book = (ok(run('draws.get_book', { jobId })).data as { book: DrawBook }).book;
+  assert.equal(book.lines[0]?.approvedCents, first.projection.chargeBeforeTaxCents);
+  // A job the API has never seen is unknown, not a Prospect.
+  failure(run('draws.get_book', { jobId: 'SYN-JOB-NONE' }), 404, 'unknown_job');
+  failure(run('estimate.accept', { jobId: 'SYN-JOB-NONE', requestId: 'x' }), 404, 'unknown_job');
 });

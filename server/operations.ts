@@ -3,7 +3,7 @@
  * `POST /api/operations/<name>`, the `projects` CLI and the MCP server all call `runOperation`, so validation,
  * revision checks, idempotent retries and actor history are the same whichever way a request arrives.
  *
- * Each workflow owns a module that builds its operations on `catalog.ts` and exports one `Workflow`. Adding a
+ * Each workflow (Estimate, Schedule, Draws) owns a module that builds its operations on `catalog.ts` and exports one `Workflow`. Adding a
  * workflow means adding it to `workflows` below; nothing else registers operations.
  */
 import type { Actor } from '../src/jobs/revision.ts';
@@ -16,12 +16,14 @@ import {
   validateInput,
   type OperationAnswer,
   type OperationDefinition,
+  type InvoiceNumberFormatter,
   type OperationRefusal,
   type Workflow,
 } from './catalog.ts';
 import { estimateWorkflow } from './estimate-operations.ts';
 import type { JobStore } from './job-store.ts';
 import { scheduleWorkflow } from './schedule-operations.ts';
+import { drawsWorkflow } from './draws-operations.ts';
 
 export * from './catalog.ts';
 export {
@@ -38,18 +40,30 @@ export {
   verifiedDocument,
 } from './estimate-operations.ts';
 export { scheduleOperations, scheduleStoreFor } from './schedule-operations.ts';
+export { drawsOperations, drawsStoreFor } from './draws-operations.ts';
 
 /** Every workflow, in catalog order. The registration point for a new workflow. */
-export const workflows: readonly Workflow[] = [estimateWorkflow, scheduleWorkflow];
+export const workflows: readonly Workflow[] = [estimateWorkflow, scheduleWorkflow, drawsWorkflow];
 
 export const operations: readonly OperationDefinition[] = workflows.flatMap((workflow) => workflow.operations);
 
-const refusalStatus: Record<string, number> = Object.assign({}, frameworkRefusals, ...workflows.map((workflow) => workflow.refusals));
+const workflowByOperation = new Map<string, Workflow>(workflows.flatMap((workflow) => workflow.operations.map((operation) => [operation.name, workflow] as const)));
 
-/** HTTP status for each refusal. The CLI and MCP server report the same code without a status. */
+/**
+ * HTTP status for each refusal: the answering operation's workflow table first, then the framework table, then that
+ * workflow's default (400 unless it says otherwise). A code means the same thing within a workflow, so two workflows
+ * may answer the same code with different statuses. The CLI and MCP server report the same code without a status.
+ */
 export function httpStatus(answer: OperationAnswer): number {
   if (answer.ok) return 200;
-  return Object.hasOwn(refusalStatus, answer.error.code) ? refusalStatus[answer.error.code]! : 400;
+  const { code } = answer.error;
+  const workflow = workflowByOperation.get(answer.operation);
+  if (workflow && Object.hasOwn(workflow.refusals, code)) return workflow.refusals[code]!;
+  if (Object.hasOwn(frameworkRefusals, code)) return frameworkRefusals[code]!;
+  if (workflow) return workflow.defaultRefusalStatus ?? 400;
+  // An app route's refusal names no operation: any workflow's table answers it, else 400.
+  for (const each of workflows) if (Object.hasOwn(each.refusals, code)) return each.refusals[code]!;
+  return 400;
 }
 
 export function findOperation(name: string): OperationDefinition | undefined {
@@ -82,6 +96,7 @@ export function runOperation(
   actor: Actor,
   now: () => string = () => new Date().toISOString(),
   today: () => string = () => localToday(),
+  options: { formatInvoiceNumber?: InvoiceNumberFormatter } = {},
 ): OperationAnswer {
   const definition = findOperation(name);
   if (!definition) {
@@ -97,7 +112,7 @@ export function runOperation(
   }
   try {
     const input = validateInput(definition, rawInput ?? {});
-    return { ok: true, operation: definition.name, result: definition.run({ store, actor: checkedActor, now, today }, input) };
+    return { ok: true, operation: definition.name, result: definition.run({ store, actor: checkedActor, now, today, formatInvoiceNumber: options.formatInvoiceNumber }, input) };
   } catch (error) {
     if (error instanceof OperationFailure) {
       const refusal: OperationRefusal = { code: error.code, message: error.message };

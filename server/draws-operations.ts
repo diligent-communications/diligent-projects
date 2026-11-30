@@ -1,90 +1,95 @@
+/**
+ * The Draws workflow: every shipped Draws operation, registered in the shared catalog by `operations.ts`.
+ *
+ * Operations are built on `catalog.ts` like Estimate and Schedule: the shared input validator (with booleans),
+ * actor check, `baseRevision` and `requestId` rules, and answer shape. Draws refusal codes and their HTTP status are
+ * this workflow's `refusals`; any other Draws rule refusal is 422.
+ *
+ * Every write, from the app's Draws screen (which sends `POST /api/operations/draws.<command>`) or from an agent,
+ * ends in the one Draws rule path, `drawsCommandChange` (parse the command, then `applyDrawCommand` in
+ * `src/draws/commands.ts`).
+ *
+ * The Draw book is created only by `estimate.accept`, from the job's estimate lines: a job whose estimate is not
+ * accepted is still a Prospect and has no Draws. Each book is kept per job in `draws.json` beside the job store
+ * (see `drawsStoreFor`), as the Schedule store keeps its schedule, so Estimate snapshots and app sync never carry or
+ * overwrite it. The book keeps its own copy of the approved amounts, so a later estimate edit never changes a
+ * billing ceiling.
+ */
 import { applyDrawCommand, drawCommandTypes, parseDrawCommand, type DrawCommand, type DrawCommandType } from '../src/draws/commands.ts';
 import { contingencyLedger, drawHelperRows, drawTotals, findDraw, issueBlockers, parseNewBook } from '../src/draws/engine.ts';
 import { DrawsError, drawsIdPattern, maxBillDocumentBytes, messageForCode, type Actor, type BillDocument, type DrawBook } from '../src/draws/model.ts';
-import { canonicalJson, reprintPacket, sha256Hex, type InvoiceNumberFormatter } from '../src/draws/packet.ts';
+import { reprintPacket, sha256Hex, type InvoiceNumberFormatter } from '../src/draws/packet.ts';
 import { lookupBills, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
-import { sha256Bytes, type DrawsApplyResult, type DrawsChange, type DrawsRecord, type DrawsStore, type HistoryEntry } from './draws-store.ts';
-
-/**
- * The Draws operation catalog. It follows the shared Estimate catalog conventions (`server/operations.ts`
- * in the agent-access work) so it can be merged into that catalog without changing callers:
- *
- * - each definition has a dotted `name` (CLI command and `POST /api/operations/<name>`), an MCP `tool`
- *   name (`draws_*`), a title, a description, the app place it matches and a JSON-schema-style `input`;
- * - unknown input fields are refused with `invalid_input` (400) before anything runs;
- * - the actor is `{ kind: 'person' | 'agent', label?: string }`;
- * - revisioned writes need `baseRevision` (missing: 428 `base_revision_required`; stale: 409
- *   `stale_base_revision` with `serverRevision`) and `requestId` (same payload again returns the first
- *   result with `replayed: true`; a different payload is 409 `request_id_reused`);
- * - every answer is `{ ok: true, operation, result }` or `{ ok: false, operation, error: { code, message, details? } }`,
- *   and `drawsHttpStatus` gives the HTTP status for a refusal.
- *
- * Writes commit through `DrawsStore.create` and `DrawsStore.apply`, which take the same request (request
- * ID, base revision, content hash, actor, operation, time) and answer the same way (accepted, conflict,
- * rejected) as the shared `JobStore.apply`. The Draw book is kept per job beside the job store, as the
- * Schedule store keeps its schedule, so Estimate snapshots and app sync never carry or overwrite it.
- *
- * The Draws rules live in one place: `drawsCommandChange` (parse the command, then `applyDrawCommand`
- * in `src/draws/commands.ts`). Every catalog write runs it, and an app route runs the same catalog
- * operation by name through `runDrawsOperation`, so the app and agents share one rule path.
- */
+import { projectLine } from '../src/estimate/model.ts';
+import {
+  OperationFailure,
+  historyView,
+  invalid,
+  jobIdField,
+  readJobOrThrow,
+  requestHash,
+  requestIdField,
+  type FieldSchema,
+  type OperationContext,
+  type OperationDefinition,
+  type Workflow,
+} from './catalog.ts';
+import { templates } from './estimate-operations.ts';
+import type { JobStore } from './job-store.ts';
+import { createDrawsStore, sha256Bytes, type DrawsApplyResult, type DrawsChange, type DrawsRecord, type DrawsStore } from './draws-store.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
-// Results and errors
+// Store
 
-export type DrawsOperationRefusal = { code: string; message: string; details?: Record<string, unknown> };
+const drawsByJobStore = new WeakMap<JobStore, DrawsStore>();
 
-export type DrawsOperationAnswer =
-  | { ok: true; operation: string; result: unknown }
-  | { ok: false; operation: string; error: DrawsOperationRefusal };
+/** The Draws store beside a job store, in the same data directory. Opened once per job store. */
+export function drawsStoreFor(store: JobStore): DrawsStore {
+  let found = drawsByJobStore.get(store);
+  if (!found) {
+    found = createDrawsStore(store.directory);
+    drawsByJobStore.set(store, found);
+  }
+  return found;
+}
 
-export class DrawsOperationFailure extends Error {
-  readonly code: string;
-  readonly details?: Record<string, unknown>;
+// ---------------------------------------------------------------------------------------------------------------
+// Refusals
 
+/** A Draws refusal: an operation refusal whose message, when not given, is the Draws wording for its code. */
+export class DrawsRefusal extends OperationFailure {
   constructor(code: string, message = messageForCode(code), details?: Record<string, unknown>) {
-    super(message);
-    this.code = code;
-    this.details = details;
+    super(code, message, details);
   }
 }
 
-const notFoundCodes = new Set(['unknown_operation', 'unknown_job', 'unknown_draw', 'unknown_line', 'unknown_bill', 'unknown_contingency_row', 'unknown_document']);
-const conflictCodes = new Set([
-  'stale_base_revision',
-  'request_id_reused',
-  'book_exists',
-  'draw_already_issued',
-  'bill_already_attached',
-  'duplicate_bill',
-  'draw_exists',
-  'contingency_row_exists',
-]);
+/** Draws refusal codes with their own status. Every other Draws rule refusal (ceiling, Contingency, tax...) is 422. */
+const drawsRefusals: Record<string, number> = {
+  unknown_draw: 404,
+  unknown_line: 404,
+  unknown_bill: 404,
+  unknown_contingency_row: 404,
+  unknown_document: 404,
+  book_exists: 409,
+  draw_already_issued: 409,
+  bill_already_attached: 409,
+  duplicate_bill: 409,
+  draw_exists: 409,
+  contingency_row_exists: 409,
+  estimate_not_accepted: 409,
+  estimate_incomplete: 409,
+  document_too_large: 413,
+  document_write_unverified: 503,
+};
 
-/** HTTP status for an answer. The CLI and MCP report the same code without a status. */
-export function drawsHttpStatus(answer: DrawsOperationAnswer): number {
-  if (answer.ok) return 200;
-  const { code } = answer.error;
-  if (notFoundCodes.has(code)) return 404;
-  if (code === 'base_revision_required') return 428;
-  if (conflictCodes.has(code)) return 409;
-  if (code === 'invalid_input' || code === 'invalid_actor') return 400;
-  if (code === 'document_too_large') return 413;
-  if (code === 'store_damaged' || code === 'document_write_unverified') return 503;
-  // Well-formed input the Draws rules refuse (ceiling, Contingency, tax, range, duplicate field values…).
-  return 422;
+/** Turn a Draws engine refusal into an operation refusal; anything else is thrown as it is. */
+function drawsFailure(error: unknown): never {
+  if (error instanceof DrawsError) throw new DrawsRefusal(error.code, messageForCode(error.code), Object.keys(error.details).length > 0 ? error.details : undefined);
+  throw error;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Input schemas: the same small JSON Schema subset as the shared catalog, plus booleans.
-
-export type FieldSchema =
-  | { type: 'string'; description: string; pattern?: string; minLength?: number; maxLength?: number; enum?: string[] }
-  | { type: 'integer'; description: string; minimum?: number; maximum?: number; nullable?: boolean }
-  | { type: 'boolean'; description: string }
-  | { type: 'object'; description: string };
-
-export type InputSchema = { properties: Record<string, FieldSchema>; required: string[] };
+// Input fields
 
 /** The same ID rule the engine checks on every nested ID, so a stored ID can always be addressed later. */
 const idPattern = drawsIdPattern.source;
@@ -93,77 +98,14 @@ const id = (description: string): FieldSchema => ({ type: 'string', pattern: idP
 const cents = (description: string, nullable = false): FieldSchema => ({ type: 'integer', minimum: 0, description, ...(nullable ? { nullable } : {}) });
 const bps = (description: string, maximum: number, nullable = false): FieldSchema => ({ type: 'integer', minimum: 0, maximum, description, ...(nullable ? { nullable } : {}) });
 
-const jobIdField = id('Job record ID, such as job-synthetic-1.');
 const baseRevisionField: FieldSchema = {
   type: 'integer',
   minimum: 1,
-  description: 'Saved Draws revision this change is based on. A write against an older revision is refused with stale_base_revision and changes nothing.',
-};
-const requestIdField: FieldSchema = {
-  type: 'string',
-  pattern: idPattern,
-  description: 'Idempotency key. Sending the same request again with the same requestId returns the original result; reusing it for a different request is refused with request_id_reused.',
+  description: 'Saved Draws revision this change is based on (from draws.get_book). A write against an older revision is refused with stale_base_revision and changes nothing.',
 };
 const drawIdField = id('Draw ID, such as draft-1.');
-const lineIdField = id('Draw line ID, such as ln-foundation.');
+const lineIdField = id('Draw line ID (the estimate line ID it came from).');
 const billIdField = id('Vendor bill ID.');
-
-export function jsonSchema(input: InputSchema): Record<string, unknown> {
-  const properties: Record<string, unknown> = {};
-  for (const [name, field] of Object.entries(input.properties)) {
-    if (field.type === 'integer') {
-      const { nullable, ...rest } = field;
-      properties[name] = nullable ? { ...rest, type: ['integer', 'null'] } : rest;
-    } else {
-      properties[name] = field;
-    }
-  }
-  return { type: 'object', properties, required: input.required, additionalProperties: false };
-}
-
-function invalid(field: string, reason: string): never {
-  throw new DrawsOperationFailure('invalid_input', `${field}: ${reason}`, { field, reason });
-}
-
-function validateInput(definition: DrawsOperationDefinition, raw: unknown): Record<string, unknown> {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) invalid('input', 'must be an object');
-  const input = raw as Record<string, unknown>;
-  for (const key of Object.keys(input)) {
-    if (!Object.hasOwn(definition.input.properties, key)) invalid(key, 'is not an input of this operation');
-  }
-  for (const name of definition.input.required) {
-    if (input[name] !== undefined) continue;
-    if (name === 'baseRevision') {
-      throw new DrawsOperationFailure('base_revision_required', undefined, { field: name });
-    }
-    invalid(name, 'is required');
-  }
-  for (const [name, field] of Object.entries(definition.input.properties)) {
-    const value = input[name];
-    if (value === undefined) continue;
-    if (field.type === 'string') {
-      if (typeof value !== 'string') invalid(name, 'must be a string');
-      if (field.minLength != null && value.length < field.minLength) invalid(name, `must be at least ${field.minLength} characters`);
-      if (field.maxLength != null && value.length > field.maxLength) invalid(name, `must be at most ${field.maxLength} characters`);
-      if (field.pattern && !new RegExp(field.pattern).test(value)) invalid(name, 'has characters this field does not allow');
-      if (field.enum && !field.enum.includes(value)) invalid(name, `must be one of ${field.enum.join(', ')}`);
-    } else if (field.type === 'integer') {
-      if (value === null) {
-        if (!field.nullable) invalid(name, 'must be a whole number');
-        continue;
-      }
-      // No coercion: "12", 12.5, true and NaN are refused, and 0 stays 0.
-      if (typeof value !== 'number' || !Number.isSafeInteger(value)) invalid(name, 'must be a whole number');
-      if (field.minimum != null && value < field.minimum) invalid(name, `must be at least ${field.minimum}`);
-      if (field.maximum != null && value > field.maximum) invalid(name, `must be at most ${field.maximum}`);
-    } else if (field.type === 'boolean') {
-      if (typeof value !== 'boolean') invalid(name, 'must be true or false');
-    } else if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      invalid(name, 'must be an object');
-    }
-  }
-  return input;
-}
 
 /**
  * Nested objects are strict too: an unknown or misspelled field (say `fundedCent`) is refused with
@@ -211,63 +153,22 @@ function checkNestedShape(type: DrawCommandType, values: Record<string, unknown>
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Actors
+// Writes
 
-/** Same rule as the shared catalog: a kind, and an optional label of up to 120 characters (spaces allowed). */
-export function validActor(value: unknown): Actor | null {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-  const record = value as Record<string, unknown>;
-  if (record.kind !== 'person' && record.kind !== 'agent') return null;
-  if (record.label === undefined) return { kind: record.kind };
-  if (typeof record.label !== 'string' || record.label.length > 120) return null;
-  return record.label.trim() === '' ? { kind: record.kind } : { kind: record.kind, label: record.label };
+/** What the Draws rule path can reach: the Draws store, the writer, the clock, and the pluggable invoice numbering. */
+export type DrawsContext = { store: DrawsStore; actor: Actor; now: () => string; formatInvoiceNumber?: InvoiceNumberFormatter };
+
+function drawsContext(context: OperationContext): DrawsContext {
+  return { store: drawsStoreFor(context.store), actor: context.actor, now: context.now, formatInvoiceNumber: context.formatInvoiceNumber };
 }
-
-// ---------------------------------------------------------------------------------------------------------------
-// The catalog
-
-export type DrawsOperationContext = { store: DrawsStore; actor: Actor; now: () => string; formatInvoiceNumber?: InvoiceNumberFormatter };
-
-export type DrawsOperationDefinition = {
-  /** Operation name. It is also the CLI command and the HTTP route `POST /api/operations/<name>`. */
-  name: string;
-  /** MCP tool name (MCP tool names avoid dots). */
-  tool: string;
-  title: string;
-  description: string;
-  access: 'read' | 'write';
-  /** True when the write takes baseRevision and requestId. */
-  revisioned: boolean;
-  /** Where a person does the same thing in the app. */
-  app: string;
-  /** App HTTP routes that run this same operation, besides `POST /api/operations/<name>`. */
-  appRoutes: string[];
-  input: InputSchema;
-  run: (context: DrawsOperationContext, input: Record<string, unknown>) => unknown;
-};
 
 /** The single charge id for a Draw. A replayed or concurrent issue can never produce a second one. */
 export function chargeIdFor(jobId: string, drawId: string): string {
   return `chg-${sha256Hex(`${jobId}\u0000${drawId}`).slice(0, 24)}`;
 }
 
-function requestHash(operation: string, input: Record<string, unknown>, actor: Actor): string {
-  const { requestId: _requestId, ...rest } = input;
-  return sha256Hex(canonicalJson({ operation, input: rest, actor }));
-}
-
-function historyView(entry: HistoryEntry | undefined) {
-  if (!entry) return null;
-  return { revision: entry.revision, requestId: entry.requestId, actor: entry.actor, operation: entry.operation, at: entry.at };
-}
-
-function drawsFailure(error: unknown): never {
-  if (error instanceof DrawsError) throw new DrawsOperationFailure(error.code, messageForCode(error.code), Object.keys(error.details).length > 0 ? error.details : undefined);
-  throw error;
-}
-
 /** The write request every Draws write sends to the store: its request ID, a hash of the request, and who sent it. */
-function writeRequest(context: DrawsOperationContext, name: string, input: Record<string, unknown>) {
+function writeRequest(context: DrawsContext, name: string, input: Record<string, unknown>) {
   return { requestId: input.requestId as string, contentHash: requestHash(name, input, context.actor), meta: { actor: context.actor, operation: name, at: context.now() } };
 }
 
@@ -280,20 +181,33 @@ function guarded(change: () => DrawsChange): DrawsChange {
   }
 }
 
+/** A job with no Draw book: unknown, or a Prospect whose estimate is not accepted yet. */
+function noBook(jobs: JobStore | null, jobId: string): never {
+  if (jobs?.readJob(jobId)) {
+    throw new DrawsRefusal(
+      'estimate_not_accepted',
+      `Job ${jobId} is still a Prospect: its estimate is not accepted, so it has no Draws yet. Accept the estimate first (estimate.accept).`,
+      { jobId },
+    );
+  }
+  throw new DrawsRefusal('unknown_job', undefined, { jobId });
+}
+
 /** The shared catalog's write answer, plus the book this write saved and any result data (such as an issued charge). */
-function writeAnswer(jobId: string, applied: DrawsApplyResult, input: Record<string, unknown>) {
+function writeAnswer(jobs: JobStore | null, jobId: string, applied: DrawsApplyResult, input: Record<string, unknown>) {
   if (applied.status === 'rejected') {
-    if (applied.reason === 'request_id_reused') throw new DrawsOperationFailure('request_id_reused', undefined, { requestId: input.requestId });
-    if (applied.reason === 'book_exists') throw new DrawsOperationFailure('book_exists');
-    throw new DrawsOperationFailure('unknown_job', undefined, { jobId });
+    if (applied.reason === 'request_id_reused') throw new DrawsRefusal('request_id_reused', undefined, { requestId: input.requestId });
+    if (applied.reason === 'book_exists') throw new DrawsRefusal('book_exists');
+    return noBook(jobs, jobId);
   }
   if (applied.status === 'conflict') {
-    throw new DrawsOperationFailure(
+    throw new DrawsRefusal(
       'stale_base_revision',
       `These Draws are at saved revision ${applied.serverRevision}, not ${String(input.baseRevision)}. Nothing was saved. Read the book and apply the change to the current revision.`,
       { baseRevision: input.baseRevision, serverRevision: applied.serverRevision },
     );
   }
+  const entry = applied.entry;
   return {
     status: 'accepted',
     replayed: applied.replayed,
@@ -302,7 +216,7 @@ function writeAnswer(jobId: string, applied: DrawsApplyResult, input: Record<str
     baseRevision: applied.baseRevision,
     revision: applied.revision,
     latestRevision: applied.latestRevision,
-    history: historyView(applied.entry ?? undefined),
+    history: entry ? historyView({ revision: entry.revision, opId: entry.requestId, actor: entry.actor, operation: entry.operation, at: entry.at }) : null,
     data: applied.data,
     book: applied.book,
     bookRevision: applied.bookRevision,
@@ -310,21 +224,32 @@ function writeAnswer(jobId: string, applied: DrawsApplyResult, input: Record<str
 }
 
 /** A revisioned write: the store checks replay and the base revision, then `change` runs against the saved book. */
-function revisionedWrite(context: DrawsOperationContext, name: string, input: Record<string, unknown>, change: (book: DrawBook) => DrawsChange) {
+function revisionedWrite(jobs: JobStore | null, context: DrawsContext, name: string, input: Record<string, unknown>, change: (book: DrawBook) => DrawsChange) {
   const jobId = input.jobId as string;
   const request = { ...writeRequest(context, name, input), baseRevision: input.baseRevision as number };
-  return writeAnswer(jobId, context.store.apply(jobId, request, (book) => guarded(() => change(book))), input);
+  return writeAnswer(jobs, jobId, context.store.apply(jobId, request, (book) => guarded(() => change(book))), input);
 }
 
-/** The create: replay is checked first, then a second book for the job is refused with book_exists. */
-function createWrite(context: DrawsOperationContext, name: string, input: Record<string, unknown>, build: () => DrawsChange) {
+/**
+ * Create a job's Draw book as saved revision 1: replay is checked first, then a second book for the job is refused
+ * with book_exists. The book is checked strictly (no unknown fields, whole cents, known categories, no Draws or
+ * bills). This is not a catalog operation: `estimate.accept` is the only way a person or agent creates a book, and
+ * it sends the book it builds from the estimate through here. Tests use it to start from a synthetic book.
+ */
+export function createDrawBook(context: DrawsContext, name: string, input: Record<string, unknown>, given: unknown = input.book) {
   const jobId = input.jobId as string;
-  return writeAnswer(jobId, context.store.create(jobId, writeRequest(context, name, input), () => guarded(build)), input);
+  const build = (): DrawsChange => {
+    checkNewBookShape(given);
+    const book = parseNewBook(given);
+    if (book.jobId !== jobId) throw new DrawsError('book_job_mismatch');
+    return { book, data: null };
+  };
+  return writeAnswer(null, jobId, context.store.create(jobId, writeRequest(context, name, input), () => guarded(build)), input);
 }
 
-function readRecord(store: DrawsStore, jobId: string): DrawsRecord {
+function readRecord(jobs: JobStore | null, store: DrawsStore, jobId: string): DrawsRecord {
   const record = store.read(jobId);
-  if (!record) throw new DrawsOperationFailure('unknown_job', undefined, { jobId });
+  if (!record) return noBook(jobs, jobId);
   return record;
 }
 
@@ -334,8 +259,8 @@ function readOperation(
   description: string,
   app: string,
   properties: Record<string, FieldSchema>,
-  read: (record: DrawsRecord, input: Record<string, unknown>, context: DrawsOperationContext) => unknown,
-): DrawsOperationDefinition {
+  read: (record: DrawsRecord, input: Record<string, unknown>, context: DrawsContext) => unknown,
+): OperationDefinition {
   return {
     name,
     tool: name.replace('.', '_'),
@@ -343,15 +268,19 @@ function readOperation(
     description,
     access: 'read',
     revisioned: false,
+    idempotent: true,
+    destructive: false,
+    subject: 'Draw book',
     app,
     appRoutes: [],
     input: { properties: { jobId: jobIdField, ...properties }, required: ['jobId', ...Object.keys(properties).filter((key) => key !== 'query')] },
-    run(context, input) {
-      const record = readRecord(context.store, input.jobId as string);
+    run(operationContext, input) {
+      const context = drawsContext(operationContext);
+      const record = readRecord(operationContext.store, context.store, input.jobId as string);
       try {
         return { jobId: input.jobId, revision: record.revision, data: read(record, input, context) };
       } catch (error) {
-        drawsFailure(error);
+        return drawsFailure(error);
       }
     },
   };
@@ -380,12 +309,12 @@ const maxBase64Length = Math.ceil(maxBillDocumentBytes / 3) * 4;
 
 /** Decode bill bytes from base64 with size checks before and after decoding. */
 export function decodeBillDocument(encoded: string): Uint8Array {
-  if (encoded.length === 0) throw new DrawsOperationFailure('document_empty');
-  if (encoded.length > maxBase64Length) throw new DrawsOperationFailure('document_too_large', undefined, { maxBytes: maxBillDocumentBytes });
+  if (encoded.length === 0) throw new DrawsRefusal('document_empty');
+  if (encoded.length > maxBase64Length) throw new DrawsRefusal('document_too_large', undefined, { maxBytes: maxBillDocumentBytes });
   if (!isBase64(encoded)) invalid('documentBase64', 'must be base64');
   const bytes = new Uint8Array(Buffer.from(encoded, 'base64'));
-  if (bytes.byteLength === 0) throw new DrawsOperationFailure('document_empty');
-  if (bytes.byteLength > maxBillDocumentBytes) throw new DrawsOperationFailure('document_too_large', undefined, { maxBytes: maxBillDocumentBytes });
+  if (bytes.byteLength === 0) throw new DrawsRefusal('document_empty');
+  if (bytes.byteLength > maxBillDocumentBytes) throw new DrawsRefusal('document_too_large', undefined, { maxBytes: maxBillDocumentBytes });
   return bytes;
 }
 
@@ -505,24 +434,24 @@ const commandText: Record<DrawCommandType, { title: string; description: string;
   issue_draw: { title: 'Issue a Draw', description: 'Issue a draft: check limits, number it, and freeze its packet and single charge.', app: 'Draws: Issue Draw, then Confirm issue' },
 };
 
-function registerBillWithDocument(current: DrawBook, input: Record<string, unknown>, context: DrawsOperationContext, command: DrawCommand): DrawBook {
+function registerBillWithDocument(current: DrawBook, input: Record<string, unknown>, context: DrawsContext, command: DrawCommand): DrawBook {
   if (command.type !== 'register_bill') throw new Error('unreachable');
   const encoded = input.documentBase64;
   const bill = command.bill as unknown as Record<string, unknown>;
   if (encoded === undefined) {
     // A fingerprint without stored bytes would point at nothing and block the real file as a duplicate later.
     if ((bill.document !== undefined && bill.document !== null) || (bill.documentSha256 !== undefined && bill.documentSha256 !== null)) {
-      throw new DrawsOperationFailure('document_invalid', 'A bill with a file fingerprint or file details needs its file bytes in documentBase64. Add the bill without them, then attach the file.');
+      throw new DrawsRefusal('document_invalid', 'A bill with a file fingerprint or file details needs its file bytes in documentBase64. Add the bill without them, then attach the file.');
     }
     return applyDrawCommand(current, command, commandContext(context, ''));
   }
   if (command.source !== 'manual_upload') invalid('documentBase64', 'is only accepted for manual_upload bills');
   const bytes = decodeBillDocument(encoded as string);
   const sha256 = sha256Bytes(bytes);
-  if (bill.documentSha256 != null && bill.documentSha256 !== sha256) throw new DrawsOperationFailure('document_digest_mismatch', undefined, { sha256 });
+  if (bill.documentSha256 != null && bill.documentSha256 !== sha256) throw new DrawsRefusal('document_digest_mismatch', undefined, { sha256 });
   const given = bill.document as Partial<BillDocument> | null | undefined;
   if (given != null && typeof given === 'object' && given.byteLength !== undefined && given.byteLength !== bytes.byteLength) {
-    throw new DrawsOperationFailure('document_invalid', 'The file size does not match the bytes sent.', { byteLength: bytes.byteLength });
+    throw new DrawsRefusal('document_invalid', 'The file size does not match the bytes sent.', { byteLength: bytes.byteLength });
   }
   const document = given ?? { fileName: `bill-${sha256.slice(0, 12)}`, mediaType: 'application/octet-stream', byteLength: bytes.byteLength, sha256 };
   // registerBill checks every document field; a partial or wrong record is refused there.
@@ -533,23 +462,23 @@ function registerBillWithDocument(current: DrawBook, input: Record<string, unkno
   return book;
 }
 
-function storeBillBytes(context: DrawsOperationContext, jobId: string, bytes: Uint8Array) {
+function storeBillBytes(context: DrawsContext, jobId: string, bytes: Uint8Array) {
   try {
     context.store.writeBillDocument(jobId, bytes);
   } catch (error) {
-    if (error instanceof Error && error.message === 'document_write_unverified') throw new DrawsOperationFailure('document_write_unverified');
+    if (error instanceof Error && error.message === 'document_write_unverified') throw new DrawsRefusal('document_write_unverified');
     throw error;
   }
 }
 
 /** Attach a file to an existing bill: the fingerprint and size always come from the bytes sent. */
-function attachDocumentWithBytes(current: DrawBook, values: Record<string, unknown>, context: DrawsOperationContext): DrawBook {
+function attachDocumentWithBytes(current: DrawBook, values: Record<string, unknown>, context: DrawsContext): DrawBook {
   const bytes = decodeBillDocument(values.documentBase64 as string);
   const sha256 = sha256Bytes(bytes);
   const given = (values.document ?? {}) as Partial<BillDocument>;
-  if (given.sha256 !== undefined && given.sha256 !== sha256) throw new DrawsOperationFailure('document_digest_mismatch', undefined, { sha256 });
+  if (given.sha256 !== undefined && given.sha256 !== sha256) throw new DrawsRefusal('document_digest_mismatch', undefined, { sha256 });
   if (given.byteLength !== undefined && given.byteLength !== bytes.byteLength) {
-    throw new DrawsOperationFailure('document_invalid', 'The file size does not match the bytes sent.', { byteLength: bytes.byteLength });
+    throw new DrawsRefusal('document_invalid', 'The file size does not match the bytes sent.', { byteLength: bytes.byteLength });
   }
   const document: BillDocument = {
     fileName: typeof given.fileName === 'string' ? given.fileName : `bill-${sha256.slice(0, 12)}`,
@@ -563,7 +492,7 @@ function attachDocumentWithBytes(current: DrawBook, values: Record<string, unkno
   return book;
 }
 
-function commandContext(context: DrawsOperationContext, requestId: string, chargeId = '') {
+function commandContext(context: DrawsContext, requestId: string, chargeId = '') {
   return { actor: context.actor, requestId, now: context.now(), chargeId, formatInvoiceNumber: context.formatInvoiceNumber };
 }
 
@@ -571,9 +500,9 @@ function commandContext(context: DrawsOperationContext, requestId: string, charg
  * The Draws rules for one write command, in one place: check the nested input, parse the command, then
  * apply it to the saved book with `applyDrawCommand`. Uploaded bill files are stored only after the bill
  * itself is accepted. Every catalog write runs this; an app route reaches it through `runDrawsOperation`.
- * Throws `DrawsError` or `DrawsOperationFailure` to refuse; nothing is saved then.
+ * Throws `DrawsError` or `DrawsRefusal` to refuse; nothing is saved then.
  */
-export function drawsCommandChange(type: DrawCommandType, book: DrawBook, values: Record<string, unknown>, context: DrawsOperationContext): DrawsChange {
+export function drawsCommandChange(type: DrawCommandType, book: DrawBook, values: Record<string, unknown>, context: DrawsContext): DrawsChange {
   checkNestedShape(type, values);
   if (type === 'attach_bill_document') return { book: attachDocumentWithBytes(book, values, context), data: null };
   const spec = commandInputs[type];
@@ -593,7 +522,94 @@ export function drawsCommandChange(type: DrawCommandType, book: DrawBook, values
   return { book: next, data: null };
 }
 
-const commandOperations: DrawsOperationDefinition[] = drawCommandTypes.map((type) => {
+
+// ---------------------------------------------------------------------------------------------------------------
+// Estimate acceptance: the only way a Draw book is created
+
+/**
+ * Build the Draw book from a job's estimate: one Draw line per estimate line, in estimate order, with the line's
+ * charge before tax as its approved amount (its billing ceiling across every Draw) and the estimate markup as the
+ * Draw Helper's desired markup. Cost to date starts empty: estimate cost is a price basis, not a recorded cost.
+ * Every line must have a calculated charge; a missing quantity is refused, never billed as $0.
+ */
+export function bookFromEstimate(store: JobStore, jobId: string, contingencyCents: number | null): DrawBook {
+  const job = readJobOrThrow(store, jobId);
+  const { snapshot } = job;
+  const draft = snapshot.draft;
+  if (!draft || draft.lines.length === 0) {
+    throw new DrawsRefusal('estimate_incomplete', `Job ${jobId} has no estimate to accept yet. Start the estimate first.`, { jobId });
+  }
+  const customerLabel = snapshot.customerName.trim();
+  const jobLabel = snapshot.siteLabel.trim();
+  if (!customerLabel || !jobLabel) {
+    throw new DrawsRefusal('estimate_incomplete', 'Enter the customer name and site before accepting the estimate; the Draw packets print them.', { jobId });
+  }
+  const notReady = draft.lines.filter((line) => projectLine(line).chargeStatus !== 'ready').map((line) => line.lineId);
+  if (notReady.length > 0) {
+    throw new DrawsRefusal('estimate_incomplete', `Every estimate line needs a calculated amount before the estimate is accepted. Missing: ${notReady.join(', ')}.`, { lineIds: notReady });
+  }
+  const template = templates.find((item) => item.id === snapshot.templateId);
+  const categoryNames = new Map((template?.categories ?? []).map((category) => [category.id, category.name] as const));
+  const categoryIds = [...new Set(draft.lines.map((line) => line.categoryId))];
+  return {
+    jobId,
+    customerLabel,
+    jobLabel,
+    categories: categoryIds.map((categoryId) => ({ categoryId, name: categoryNames.get(categoryId) ?? categoryId })),
+    lines: draft.lines.map((line) => ({
+      lineId: line.lineId,
+      categoryId: line.categoryId,
+      label: line.name,
+      approvedCents: projectLine(line).chargeBeforeTaxCents as number,
+      markupBps: line.markupBps,
+      manualCostCents: null,
+      overrideCostCents: null,
+      done: false,
+      costCode: null,
+    })),
+    contingency: { label: 'Contingency', fundedCents: contingencyCents },
+    draws: [],
+    bills: [],
+  };
+}
+
+const acceptEstimate: OperationDefinition = {
+  name: 'estimate.accept',
+  tool: 'estimate_accept',
+  title: 'Accept the estimate',
+  description:
+    'Accept the job\'s estimate and open its Draw book: every estimate line becomes a Draw line whose approved amount is its billing ceiling. Until this runs the job is a Prospect and has no Draws. Contingency is a separate pool entered by hand (null leaves it unfunded; fund it later with draws.fund_contingency). A second accept is refused with book_exists.',
+  access: 'write',
+  revisioned: false,
+  idempotent: true,
+  destructive: false,
+  subject: 'job',
+  app: 'Estimate: Accept estimate',
+  appRoutes: [],
+  input: {
+    properties: {
+      jobId: jobIdField,
+      requestId: requestIdField,
+      contingencyCents: cents('Approved Contingency pool in cents, entered by hand (often about 5% of the contract). Null or left out: not funded yet.', true),
+    },
+    required: ['jobId', 'requestId'],
+  },
+  run(operationContext, input) {
+    const context = drawsContext(operationContext);
+    const jobId = input.jobId as string;
+    // A replay returns the first answer even if the estimate changed since; only a new accept reads the estimate.
+    const existing = context.store.read(jobId);
+    const book = existing ? null : bookFromEstimate(operationContext.store, jobId, (input.contingencyCents as number | null | undefined) ?? null);
+    return createDrawBook(context, 'estimate.accept', input, book);
+  },
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// The catalog
+
+const destructiveCommands = new Set<DrawCommandType>(['remove_draft', 'remove_contingency_row', 'remove_bill', 'detach_bill', 'reject_bill_match']);
+
+const commandOperations: OperationDefinition[] = drawCommandTypes.map((type) => {
   const spec = commandInputs[type];
   const text = commandText[type];
   const name = `draws.${type}`;
@@ -604,43 +620,26 @@ const commandOperations: DrawsOperationDefinition[] = drawCommandTypes.map((type
     description: text.description,
     access: 'write',
     revisioned: true,
+    idempotent: true,
+    destructive: destructiveCommands.has(type),
+    subject: 'Draw book',
     app: text.app,
     appRoutes: [],
     input: {
       properties: { jobId: jobIdField, baseRevision: baseRevisionField, requestId: requestIdField, ...spec.properties },
       required: ['jobId', 'baseRevision', 'requestId', ...(spec.required ?? Object.keys(spec.properties))],
     },
-    run(context, input) {
-      return revisionedWrite(context, name, input, (book) => drawsCommandChange(type, book, input, context));
+    run(operationContext, input) {
+      const context = drawsContext(operationContext);
+      return revisionedWrite(operationContext.store, context, name, input, (book) => drawsCommandChange(type, book, input, context));
     },
   };
 });
 
-export const drawsOperations: readonly DrawsOperationDefinition[] = [
-  {
-    name: 'draws.create_book',
-    tool: 'draws_create_book',
-    title: 'Create the Draw book',
-    description: 'Create the Draw book for a job from its accepted estimate lines and Contingency amount, as saved revision 1. A second book for the same job is refused with book_exists.',
-    access: 'write',
-    revisioned: false,
-    app: 'Estimate accepted: Draws opens',
-    appRoutes: [],
-    input: {
-      properties: { jobId: jobIdField, requestId: requestIdField, book: { type: 'object', description: 'New Draw book: jobId, labels, categories, lines and Contingency, with no Draws or bills.' } },
-      required: ['jobId', 'requestId', 'book'],
-    },
-    run(context, input) {
-      return createWrite(context, 'draws.create_book', input, () => {
-        checkNewBookShape(input.book);
-        const book = parseNewBook(input.book);
-        if (book.jobId !== input.jobId) throw new DrawsError('book_job_mismatch');
-        return { book, data: null };
-      });
-    },
-  },
+export const drawsOperations: readonly OperationDefinition[] = [
+  acceptEstimate,
   ...commandOperations,
-  readOperation('draws.get_book', 'Read the Draw book', 'Read the Draw book, its revision and the Contingency balance.', 'Draws screen', {}, (record) => ({
+  readOperation('draws.get_book', 'Read the Draw book', 'Read the Draw book, its revision and the Contingency balance. A job whose estimate is not accepted is refused with estimate_not_accepted.', 'Draws screen', {}, (record) => ({
     book: record.book,
     contingency: contingencyLedger(record.book),
     unresolved: unresolvedBills(record.book),
@@ -684,7 +683,7 @@ export const drawsOperations: readonly DrawsOperationDefinition[] = [
     try {
       bytes = context.store.readBillDocument(record.book.jobId, bill.documentSha256);
     } catch {
-      throw new DrawsOperationFailure('store_damaged');
+      throw new DrawsRefusal('store_damaged');
     }
     if (!bytes) throw new DrawsError('unknown_document', { billId: bill.billId });
     return { billId: bill.billId, document: bill.document, sha256: bill.documentSha256, bytesBase64: Buffer.from(bytes).toString('base64') };
@@ -693,55 +692,4 @@ export const drawsOperations: readonly DrawsOperationDefinition[] = [
   readOperation('draws.history', 'Read Draws history', 'List writes with revision, request id and person or agent.', 'Draws history', {}, (record) => record.history),
 ];
 
-export function findDrawsOperation(name: string): DrawsOperationDefinition | undefined {
-  return drawsOperations.find((operation) => operation.name === name || operation.tool === name);
-}
-
-/** The catalog without its handlers, in the same shape as the shared catalog view. */
-export function drawsCatalogView() {
-  return drawsOperations.map((operation) => ({
-    name: operation.name,
-    title: operation.title,
-    description: operation.description,
-    access: operation.access,
-    revisioned: operation.revisioned,
-    idempotent: true,
-    app: operation.app,
-    http: [`POST /api/operations/${operation.name}`, ...operation.appRoutes],
-    cli: `projects ${operation.name}`,
-    mcpTool: operation.tool,
-    inputSchema: jsonSchema(operation.input),
-  }));
-}
-
-export type DrawsRunOptions = { now?: () => string; formatInvoiceNumber?: InvoiceNumberFormatter };
-
-/** Run one Draws operation. Every way in (HTTP, CLI, MCP, the app) ends here. */
-export function runDrawsOperation(store: DrawsStore, name: string, rawInput: unknown, actor: unknown, options: DrawsRunOptions = {}): DrawsOperationAnswer {
-  const definition = findDrawsOperation(name);
-  if (!definition) return { ok: false, operation: name, error: { code: 'unknown_operation', message: messageForCode('unknown_operation'), details: { name } } };
-  try {
-    const checkedActor = validActor(actor);
-    if (!checkedActor) throw new DrawsOperationFailure('invalid_actor');
-    const input = validateInput(definition, rawInput ?? {});
-    const context: DrawsOperationContext = { store, actor: checkedActor, now: options.now ?? (() => new Date().toISOString()), formatInvoiceNumber: options.formatInvoiceNumber };
-    return { ok: true, operation: definition.name, result: definition.run(context, input) };
-  } catch (error) {
-    if (error instanceof DrawsOperationFailure) {
-      const refusal: DrawsOperationRefusal = { code: error.code, message: error.message };
-      if (error.details) refusal.details = error.details;
-      return { ok: false, operation: definition.name, error: refusal };
-    }
-    if (error instanceof DrawsError) {
-      return { ok: false, operation: definition.name, error: { code: error.code, message: messageForCode(error.code), ...(Object.keys(error.details).length ? { details: error.details } : {}) } };
-    }
-    if (error instanceof Error && error.message === 'store_damaged') {
-      return { ok: false, operation: definition.name, error: { code: 'store_damaged', message: messageForCode('store_damaged') } };
-    }
-    if (error instanceof Error && error.message === 'invalid_id') {
-      return { ok: false, operation: definition.name, error: { code: 'invalid_input', message: messageForCode('invalid_id') } };
-    }
-    throw error;
-  }
-}
-
+export const drawsWorkflow: Workflow = { name: 'draws', operations: drawsOperations, refusals: drawsRefusals, defaultRefusalStatus: 422 };

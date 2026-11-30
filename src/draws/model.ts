@@ -338,6 +338,8 @@ const messages: Record<string, string> = {
   invoice_number_missing: 'An invoice number could not be assigned. Nothing was issued.',
   invalid_id: 'An ID has characters IDs do not allow.',
   book_exists: 'This job already has a Draw book.',
+  estimate_not_accepted: 'This job is still a Prospect. Accept its estimate before creating Draws.',
+  estimate_incomplete: 'The estimate is not ready to accept. Every line needs an amount, and the job needs a customer and site.',
   book_invalid: 'The Draw book is not valid.',
   book_field_invalid: 'The Draw book has a missing or invalid field.',
   book_duplicate_id: 'The Draw book lists the same ID twice.',
