@@ -587,3 +587,24 @@ test('job and request ids named like Object members (constructor, toString) are 
   assert.equal(reopened.read('constructor')?.revision, 2);
   assert.equal(reopened.read('valueOf'), null);
 });
+
+test('issue takes the business issue date and freezes it in the packet; Contingency cost codes are capped like bill cost codes', () => {
+  const store = seeded();
+  ok(write(store, 'draws.create_draft', { drawId: 'd1' }));
+  ok(write(store, 'draws.fund_contingency', { fundedCents: 500_000 }));
+  const row = (rowId: string, costCode: string) => ({ rowId, description: 'Extra blocking', amountCents: 1_000, attributedLineId: null, costCode });
+  failure(write(store, 'draws.add_contingency_row', { drawId: 'd1', row: row('c1', 'X'.repeat(81)) }), 422, 'cost_code_invalid');
+  ok(write(store, 'draws.add_contingency_row', { drawId: 'd1', row: row('c1', 'X'.repeat(80)) }));
+  ok(write(store, 'draws.set_tax_rate', { drawId: 'd1', taxRateBps: 0 }));
+  failure(write(store, 'draws.issue_draw', { drawId: 'd1', issueDate: '30-11-2026' }), 400, 'invalid_input');
+  failure(write(store, 'draws.issue_draw', { drawId: 'd1', issueDate: '2026-12-09' }), 422, 'issue_date_invalid');
+  // The server's clock reads 12:00 UTC on November 30; a person west of UTC may still be on the 29th.
+  const issued = ok(write(store, 'draws.issue_draw', { drawId: 'd1', issueDate: '2026-11-29' }));
+  const data = issued.data as { issueDate: string; issuedAt: string; snapshot: DrawPacketSnapshot };
+  assert.equal(data.issuedAt, now());
+  assert.equal(data.issueDate, '2026-11-29');
+  assert.equal(data.snapshot.issueDate, '2026-11-29');
+  assert.match(JSON.stringify(ok(call(store, 'draws.reprint_packet', { drawId: 'd1' }))), /"issueDate":"2026-11-29"/, 'the reprint shows the frozen date');
+  const schema = drawsOperations.find((operation) => operation.name === 'draws.issue_draw')?.input;
+  assert.deepEqual(schema?.required, ['jobId', 'baseRevision', 'requestId', 'drawId'], 'the issue date is optional');
+});

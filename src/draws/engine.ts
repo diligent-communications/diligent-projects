@@ -6,6 +6,7 @@ import {
   isBps,
   isDrawsId,
   isWholeCents,
+  maxCostCodeLength,
   type ContingencyRow,
   type Draw,
   type DrawBook,
@@ -452,7 +453,7 @@ export function addContingencyRow(book: DrawBook, drawId: string, row: Contingen
   const amount = requireCents(row.amountCents);
   if (amount === 0) throw new DrawsError('contingency_amount_zero');
   if (row.attributedLineId != null) findLine(book, row.attributedLineId);
-  if (row.costCode != null && typeof row.costCode !== 'string') throw new DrawsError('cost_code_invalid');
+  if (row.costCode != null && (typeof row.costCode !== 'string' || row.costCode.length > maxCostCodeLength)) throw new DrawsError('cost_code_invalid');
   if (book.draws.some((draw) => draw.contingencyRows.some((item) => item.rowId === rowId))) {
     throw new DrawsError('contingency_row_exists', { rowId });
   }

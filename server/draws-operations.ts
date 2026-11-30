@@ -425,7 +425,7 @@ const commandInputs: Record<DrawCommandType, { properties: Record<string, FieldS
   add_contingency_row: {
     properties: {
       drawId: drawIdField,
-      row: { type: 'object', description: 'Contingency charge: { rowId, description, amountCents, attributedLineId (or null), costCode (or null) }.' },
+      row: { type: 'object', description: 'Contingency charge: { rowId, description, amountCents, attributedLineId (or null), costCode (or null, up to 80 characters) }.' },
     },
   },
   remove_contingency_row: { properties: { drawId: drawIdField, rowId: id('Contingency row ID.') } },
@@ -468,7 +468,17 @@ const commandInputs: Record<DrawCommandType, { properties: Record<string, FieldS
     },
     required: ['billId', 'documentBase64'],
   },
-  issue_draw: { properties: { drawId: drawIdField } },
+  issue_draw: {
+    properties: {
+      drawId: drawIdField,
+      issueDate: {
+        type: 'string',
+        pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}$',
+        description: 'Business issue date printed on the packet (YYYY-MM-DD, the issuer’s local day). It must be within one day of the moment of issue. Left out, it is the server’s local day.',
+      },
+    },
+    required: ['drawId'],
+  },
 };
 
 const commandText: Record<DrawCommandType, { title: string; description: string; app: string }> = {
@@ -606,7 +616,7 @@ const commandOperations: DrawsOperationDefinition[] = drawCommandTypes.map((type
           const issue = findDraw(book, command.drawId).issue;
           return {
             book,
-            data: { chargeId: issue?.chargeId, invoiceNumber: issue?.invoiceNumber, drawNumber: issue?.drawNumber, issuedAt: issue?.issuedAt, snapshot: issue?.snapshot },
+            data: { chargeId: issue?.chargeId, invoiceNumber: issue?.invoiceNumber, drawNumber: issue?.drawNumber, issuedAt: issue?.issuedAt, issueDate: issue?.snapshot.issueDate, snapshot: issue?.snapshot },
           };
         }
         return { book, data: null };

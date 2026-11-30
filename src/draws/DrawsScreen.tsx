@@ -1,21 +1,20 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  commandKey,
+  billBytesMatch,
   contingencyFormAfterAdd,
   contingencyFormPending,
-  createCommandQueue,
+  createJobWriter,
   draftKey,
   emptyContingencyForm,
   identityAfterOutcome,
   identityForSubmit,
   issueGate,
   newerState,
-  nextScreenState,
+  offersReload,
   ownValue,
   pendingForDraw,
   resolveDrawId,
   resolveLineId,
-  runScreenCommand,
   textState,
   withDraft,
   withOwnValue,
@@ -23,8 +22,8 @@ import {
   type BillDocumentBytes,
   type CommandHandler,
   type CommandOutcome,
-  type CommandQueue,
   type ContingencyForm,
+  type JobWriter,
   type DraftTable,
   type FieldDraft,
   type PendingState,
@@ -37,7 +36,9 @@ import {
   errorMessage,
   formatMoney,
   formatRate,
+  localBusinessDate,
   maxBillDocumentBytes,
+  maxCostCodeLength,
   messageForCode,
   parseMoney,
   parsePercent,
@@ -47,7 +48,17 @@ import {
   type DrawBook,
   type VendorBill,
 } from './model.ts';
-import { approvedContingencyText, buildDraftPacketPreview, groupLinesForPacket, reprintPacket, sha256HexBytes, type DrawPacketView, type InvoiceNumberFormatter } from './packet.ts';
+import {
+  approvedContingencyText,
+  buildDraftPacketPreview,
+  groupLinesForPacket,
+  packetIssueDateText,
+  remainingContingencyText,
+  reprintPacket,
+  sha256HexBytes,
+  type DrawPacketView,
+  type InvoiceNumberFormatter,
+} from './packet.ts';
 import { DraftContext, useDraftField, type DraftStore } from './useDraft.ts';
 import { billDocumentBlobType, billDocumentOpenMode, billFileAccept, duplicateOf, lookupBills, readBillDocumentView, suggestMatches, unresolvedBills } from './vendor-bills.ts';
 import './draws.css';
@@ -73,10 +84,11 @@ type Props = {
   onReload?: () => Promise<ScreenState | null> | ScreenState | null;
   /**
    * Reads a stored bill file's bytes (for example with `draws.read_bill_document`, see
-   * `readBillDocumentRequestFor` and `billDocumentFromReadAnswer`), so a bill file can be opened or
-   * downloaded when the screen runs against the server. Active types (SVG, HTML, XML) only download.
+   * `readBillDocumentRequestFor` and `billDocumentFromReadAnswer`, passing `expectedSha256` on), so a
+   * bill file can be opened or downloaded when the screen runs against the server. The screen shows
+   * the bytes only when they hash to the bill record's SHA-256. Active types (SVG, HTML, XML) only download.
    */
-  onReadBillDocument?: (billId: string) => Promise<BillDocumentBytes | null>;
+  onReadBillDocument?: (billId: string, expectedSha256: string | null) => Promise<BillDocumentBytes | null>;
 };
 
 type ReadBillDocument = Props['onReadBillDocument'];
@@ -106,8 +118,6 @@ function formKey(jobId: string, drawId: string): string {
   return JSON.stringify([jobId, drawId]);
 }
 
-const noDrafts: DraftTable = {};
-
 function drawName(draw: Draw): string {
   return draw.issue ? `Draw ${draw.issue.drawNumber} · ${draw.issue.invoiceNumber}` : `Draft ${draw.drawId}`;
 }
@@ -125,7 +135,17 @@ function localId(prefix: string): string {
 
 const emptyFormView: ContingencyForm = { description: '', amount: '', lineId: '', costCode: '', error: null, identity: { rowId: '', requestId: '', payloadKey: null, uncertain: false } };
 
-export function DrawsScreen({ initialBook, book: controlledBook, baseRevision = null, actor = { kind: 'person' }, formatInvoiceNumber, onCommand, onReload, onReadBillDocument }: Props) {
+/**
+ * The Draws screen for one job. It is mounted per job ID, so switching jobs starts a fresh screen: no
+ * open confirmation, typed value, chosen file, refusal or queued write carries over to another job.
+ */
+export function DrawsScreen(props: Props) {
+  const startBook = props.book ?? props.initialBook;
+  if (!startBook) throw new Error('DrawsScreen needs a book or an initialBook.');
+  return <DrawsScreenForJob key={startBook.jobId} {...props} />;
+}
+
+function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = null, actor = { kind: 'person' }, formatInvoiceNumber, onCommand, onReload, onReadBillDocument }: Props) {
   const startBook = controlledBook ?? initialBook;
   if (!startBook) throw new Error('DrawsScreen needs a book or an initialBook.');
   const [state, setState] = useState<ScreenState>({ book: startBook, revision: controlledBook ? baseRevision : null });
@@ -145,43 +165,51 @@ export function DrawsScreen({ initialBook, book: controlledBook, baseRevision = 
   const [chosenLineId, setSelectedLineId] = useState<string | null>(startBook.lines[0]?.lineId ?? null);
   const selectedLineId = resolveLineId(book, chosenLineId);
   const [error, setError] = useState<string | null>(null);
-  const [stale, setStale] = useState(false);
+  // `stale`: a stale revision. `refresh`: the screen's own check refused a change, and its copy may be out of date.
+  const [reloadOffer, setReloadOffer] = useState<'stale' | 'refresh' | null>(null);
   const [view, setView] = useState<'sheet' | 'packet'>('sheet');
   const [inFlight, setInFlight] = useState(0);
   const busy = inFlight > 0;
-  // Typed field text is kept per job, so a field draft never carries over to another job's book.
-  const [draftsByJob, setDraftsByJob] = useState<Record<string, DraftTable>>({});
-  const drafts = ownValue(draftsByJob, jobId) ?? noDrafts;
+  // Typed field text for this job. The screen is mounted per job, so it never carries over to another job.
+  const [drafts, setDrafts] = useState<DraftTable>({});
   const [contingencyForms, setContingencyForms] = useState<Record<string, ContingencyForm>>({});
   const [confirmDelete, setConfirmDelete] = useState(false);
-  // Another job's book: nothing confirmed, refused or shown for the last job carries over.
-  const [shownJobId, setShownJobId] = useState(jobId);
-  if (shownJobId !== jobId) {
-    setShownJobId(jobId);
-    setConfirmDelete(false);
-    setError(null);
-    setStale(false);
-    setView('sheet');
-  }
   /** Bill file bytes kept by SHA-256 when the screen runs standalone (the synthetic bill store). */
   const documents = useRef(new Map<string, { bytes: Uint8Array; document: BillDocument }>());
   const stateRef = useRef(state);
   stateRef.current = state;
   const formsRef = useRef(contingencyForms);
   formsRef.current = contingencyForms;
-  const queueRef = useRef<CommandQueue | null>(null);
-  if (!queueRef.current) queueRef.current = createCommandQueue(setInFlight);
-  const queue = queueRef.current;
+  // Read when a write starts, so a write always uses the newest handler and actor for this job.
+  const runOptions = useRef({ actor, formatInvoiceNumber, onCommand });
+  runOptions.current = { actor, formatInvoiceNumber, onCommand };
+  const reloadRef = useRef(onReload);
+  reloadRef.current = onReload;
+  const serverMode = onCommand != null;
+  const writerRef = useRef<JobWriter | null>(null);
+  // One writer per mounted job screen; it reads everything else through refs. Closing it on unmount (a job
+  // switch) stops queued writes and drops late answers; a remount (React's development double mount) gets a fresh one.
+  useEffect(() => {
+    const writer = createJobWriter({
+      jobId,
+      getState: () => stateRef.current,
+      show,
+      onOutcome: (outcome) => {
+        setError(outcome.error);
+        setReloadOffer(offersReload(outcome, runOptions.current.onCommand != null));
+        if (outcome.needsReload) void reloadNow();
+      },
+      options: () => runOptions.current,
+      onInFlight: setInFlight,
+    });
+    writerRef.current = writer;
+    return () => {
+      writer.close();
+      if (writerRef.current === writer) writerRef.current = null;
+    };
+  }, [jobId]);
 
-  const updateJobDrafts = useCallback(
-    (update: (table: DraftTable) => DraftTable) =>
-      setDraftsByJob((all) => {
-        const table = ownValue(all, jobId) ?? noDrafts;
-        const next = update(table);
-        return next === table ? all : withOwnValue(all, jobId, next);
-      }),
-    [jobId],
-  );
+  const updateJobDrafts = useCallback((update: (table: DraftTable) => DraftTable) => setDrafts((table) => update(table)), []);
   const setDraft = useCallback((key: string, draft: FieldDraft | null) => updateJobDrafts((table) => withDraft(table, key, draft)), [updateJobDrafts]);
   const updateDraft = useCallback(
     (key: string, update: (current: FieldDraft | null) => FieldDraft | null) => updateJobDrafts((table) => withDraft(table, key, update(ownValue(table, key) ?? null))),
@@ -215,43 +243,27 @@ export function DrawsScreen({ initialBook, book: controlledBook, baseRevision = 
   }
 
   async function reloadNow() {
-    if (!onReload) return;
-    await queue.run('reload', async () => {
-      let loaded: ScreenState | null;
-      try {
-        loaded = await onReload();
-      } catch {
-        loaded = null;
-      }
-      if (!loaded) {
-        setError(messageForCode('server_unreachable'));
-        return;
-      }
-      show(newerState(stateRef.current, loaded));
-      setStale(false);
+    const writer = writerRef.current;
+    const load = reloadRef.current;
+    if (!load || !writer) return;
+    const result = await writer.reload(load);
+    if (result === 'failed') setError(messageForCode('server_unreachable'));
+    if (result === 'loaded') {
+      setReloadOffer(null);
       setError(null);
-    });
+    }
   }
 
   /**
-   * One write at a time: each starts from the newest saved state and revision, a repeat of a write
-   * still running is not sent again, and an answer never puts back an older book.
+   * One write at a time for this job: each starts from the newest saved state and revision, a repeat of
+   * a write still running is not sent again, an answer never puts back an older book, and nothing is
+   * sent or shown once this job's screen is gone.
    */
-  const run: Run = (command, options = {}) =>
-    queue.run(`${commandKey(command, options.documentBytes)}|${options.requestId ?? ''}`, async () => {
-      const outcome = await runScreenCommand(stateRef.current, command, {
-        actor,
-        formatInvoiceNumber,
-        onCommand,
-        requestId: options.requestId,
-        documentBytes: options.documentBytes,
-      });
-      show(nextScreenState(stateRef.current, outcome));
-      setError(outcome.error);
-      setStale(outcome.code === 'stale_base_revision');
-      if (outcome.needsReload) void reloadNow();
-      return outcome;
-    });
+  const run: Run = (command, options = {}) => {
+    const writer = writerRef.current;
+    if (!writer) return Promise.resolve({ state: stateRef.current, ok: false, code: 'job_left', error: null, requestId: '', confirmed: false, needsReload: false });
+    return writer.run(command, options);
+  };
 
   const apply: Apply = async (command, options) => {
     const outcome = await run(command, options);
@@ -357,11 +369,11 @@ export function DrawsScreen({ initialBook, book: controlledBook, baseRevision = 
         {error ? (
           <p className="draws-error is-banner" role="alert">
             {error}
-            {stale && onReload ? (
+            {reloadOffer && onReload && serverMode ? (
               <>
                 {' '}
                 <button type="button" className="draws-button" disabled={busy} onClick={() => void reloadNow()}>
-                  Reload
+                  {reloadOffer === 'stale' ? 'Reload' : 'Refresh from server'}
                 </button>
               </>
             ) : null}
@@ -785,7 +797,7 @@ function ContingencySection({
           </label>
           <label className="draws-field">
             <span>Cost code (optional)</span>
-            <input value={form.costCode} onChange={(event) => edit({ costCode: event.target.value })} />
+            <input value={form.costCode} maxLength={maxCostCodeLength} onChange={(event) => edit({ costCode: event.target.value })} />
           </label>
           <button type="submit" className="draws-button" disabled={busy}>
             Add Contingency row
@@ -853,7 +865,8 @@ function DrawSummary({
       setConfirming(false);
       return;
     }
-    const problem = await apply({ type: 'issue_draw', drawId: draw.drawId });
+    // The packet prints the issuer's own calendar day, frozen with it, never the UTC day of the issue time.
+    const problem = await apply({ type: 'issue_draw', drawId: draw.drawId, issueDate: localBusinessDate(new Date()) });
     setIssueError(problem);
     setConfirming(false);
     if (problem == null) onIssued();
@@ -906,7 +919,7 @@ function DrawSummary({
       {!locked && (tax.error || tax.state === 'dirty') ? <FieldNote field={tax} /> : null}
       {locked ? (
         <p className="draws-meta">
-          Issued {draw.issue?.issuedAt.slice(0, 10)} as {draw.issue?.invoiceNumber} by {actorText(draw.issue?.actor)}. Charge {draw.issue?.chargeId}.
+          Issued {draw.issue?.snapshot.issueDate} as {draw.issue?.invoiceNumber} by {actorText(draw.issue?.actor)}. Charge {draw.issue?.chargeId}.
         </p>
       ) : (
         <div className="issue-row">
@@ -1247,13 +1260,14 @@ function BillTools({
     setProblem(null);
     let read: BillDocumentBytes | null;
     try {
-      read = await readDocument(bill.billId);
+      read = await readDocument(bill.billId, bill.documentSha256);
     } catch {
       read = null;
     } finally {
       setOpening(false);
     }
-    if (!read) {
+    // Only the file this bill record points at is shown: the bytes must hash to the bill's own SHA-256.
+    if (!read || !billBytesMatch(read, bill.documentSha256, sha256HexBytes)) {
       setProblem(messageForCode('unknown_document'));
       return;
     }
@@ -1462,7 +1476,7 @@ export function DrawPacket({ packet, preview = false }: { packet: DrawPacketView
             {packet.customerLabel} · {packet.jobLabel}
           </p>
         </div>
-        <p className="draws-meta">{packet.issuedAt ? `Issued ${packet.issuedAt.slice(0, 10)}` : 'Not issued'}</p>
+        <p className="draws-meta">{packetIssueDateText(packet)}</p>
       </header>
 
       <section className="packet-contract" aria-label="Contract summary">
@@ -1578,7 +1592,7 @@ export function DrawPacket({ packet, preview = false }: { packet: DrawPacketView
           </div>
           <div className="is-total">
             <dt>Remaining after this Draw</dt>
-            <dd>{formatMoney(contingency.remainingAfterCents)}</dd>
+            <dd>{remainingContingencyText(packet)}</dd>
           </div>
         </dl>
       </section>

@@ -69,6 +69,34 @@ export type BillDocument = { fileName: string; mediaType: string; byteLength: nu
 /** Largest bill file Draws keeps (same limit as job documents). */
 export const maxBillDocumentBytes = 8 * 1024 * 1024;
 
+/** Longest cost code Draws stores, on a bill or a Contingency row. */
+export const maxCostCodeLength = 80;
+
+/** The local calendar day of a moment, as `YYYY-MM-DD` (not the UTC day of its ISO text). */
+export function localBusinessDate(at: Date | string): string {
+  const date = typeof at === 'string' ? new Date(at) : at;
+  if (Number.isNaN(date.getTime())) throw new DrawsError('issue_date_invalid');
+  const pad = (value: number, width = 2) => String(value).padStart(width, '0');
+  return `${pad(date.getFullYear(), 4)}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+const dayMs = 24 * 60 * 60 * 1000;
+
+/**
+ * Check a business issue date against the moment of issue: a real `YYYY-MM-DD` calendar day within one
+ * day of the UTC day of `issuedAt`, so every time zone's local day is allowed and nothing is backdated.
+ */
+export function checkIssueDate(issueDate: unknown, issuedAt: string): string {
+  if (typeof issueDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(issueDate)) throw new DrawsError('issue_date_invalid');
+  const day = Date.parse(`${issueDate}T00:00:00.000Z`);
+  if (Number.isNaN(day) || new Date(day).toISOString().slice(0, 10) !== issueDate) throw new DrawsError('issue_date_invalid');
+  const issued = Date.parse(issuedAt);
+  if (Number.isNaN(issued)) throw new DrawsError('issue_date_invalid');
+  const issuedDay = Date.parse(`${new Date(issued).toISOString().slice(0, 10)}T00:00:00.000Z`);
+  if (Math.abs(day - issuedDay) > dayMs) throw new DrawsError('issue_date_invalid', { issueDate, issuedAt });
+  return issueDate;
+}
+
 export type VendorBill = {
   billId: string;
   vendorLabel: string;
@@ -131,6 +159,11 @@ export type DrawPacketSnapshot = {
   invoiceNumber: string;
   chargeId: string;
   issuedAt: string;
+  /**
+   * The business date the Draw was issued (`YYYY-MM-DD`, the issuer's local calendar day), frozen and
+   * digested with the packet. It is what the packet prints, never the UTC day of `issuedAt`.
+   */
+  issueDate: string;
   taxRateBps: number;
   groups: PacketGroup[];
   /**
@@ -297,7 +330,8 @@ const messages: Record<string, string> = {
   percent_out_of_range: 'Percent complete must be between 0 and 100.',
   markup_not_whole_bps: 'Enter a markup percent with up to two decimals.',
   description_required: 'Describe the Contingency charge.',
-  cost_code_invalid: 'The cost code must be text.',
+  cost_code_invalid: 'The cost code must be text of up to 80 characters.',
+  issue_date_invalid: 'The issue date must be the day the Draw is issued, as YYYY-MM-DD.',
   label_required: 'Enter a name for the line.',
   amount_out_of_range: 'This amount is outside the range Draws can store. Nothing was saved.',
   packet_digest_mismatch: 'This issued packet no longer matches its fingerprint, so it is not shown. Contact support before reprinting.',

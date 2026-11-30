@@ -7,7 +7,7 @@ import {
   issuedDraws,
   priorBilledCents,
 } from './engine.ts';
-import { checkedAdd, checkedSum, DrawsError, formatMoney, type Actor, type DrawBook, type DrawPacketSnapshot, type PacketGroup } from './model.ts';
+import { checkedAdd, checkedSum, checkIssueDate, DrawsError, formatMoney, localBusinessDate, type Actor, type DrawBook, type DrawPacketSnapshot, type PacketGroup } from './model.ts';
 
 export { checkedAdd, checkedSum };
 
@@ -143,6 +143,8 @@ export type PacketMeta = {
   invoiceNumber: string;
   chargeId: string;
   issuedAt: string;
+  /** Business issue date (`YYYY-MM-DD`); empty on a draft preview. */
+  issueDate: string;
 };
 
 /**
@@ -158,6 +160,16 @@ export type DrawPacketView = Omit<DrawPacketSnapshot, 'taxRateBps' | 'totals' | 
 /** Text for the approved Contingency amount on a packet: "Not funded" when the pool was not funded (draft or issued). */
 export function approvedContingencyText(packet: Pick<DrawPacketView, 'poolFunded' | 'contingency'>): string {
   return packet.poolFunded === false ? 'Not funded' : formatMoney(packet.contingency.fundedCents);
+}
+
+/** Text for the Contingency left after this Draw: "Not funded" for an unfunded pool, never a used-up "$0.00". */
+export function remainingContingencyText(packet: Pick<DrawPacketView, 'poolFunded' | 'contingency'>): string {
+  return packet.poolFunded === false ? 'Not funded' : formatMoney(packet.contingency.remainingAfterCents);
+}
+
+/** The date a packet prints: its frozen business issue date, or "Not issued". */
+export function packetIssueDateText(packet: Pick<DrawPacketView, 'issueDate'>): string {
+  return packet.issueDate ? `Issued ${packet.issueDate}` : 'Not issued';
 }
 
 /**
@@ -212,6 +224,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
     invoiceNumber: meta.invoiceNumber,
     chargeId: meta.chargeId,
     issuedAt: meta.issuedAt,
+    issueDate: meta.issueDate,
     taxRateBps: draw.taxRateBps,
     groups,
     poolFunded: ledger.fundedCents != null,
@@ -272,6 +285,7 @@ export function buildDraftPacketPreview(book: DrawBook, drawId: string): DrawPac
     invoiceNumber: draftInvoicePlaceholder,
     chargeId: '',
     issuedAt: '',
+    issueDate: '',
   });
   return { ...view, digest: null };
 }
@@ -289,6 +303,8 @@ export type IssueRequest = {
   requestId: string;
   chargeId: string;
   issuedAt: string;
+  /** Business issue date (`YYYY-MM-DD`). Left out, it is the local calendar day of `issuedAt` where issue runs. */
+  issueDate?: string;
   actor: Actor;
   formatInvoiceNumber?: InvoiceNumberFormatter;
 };
@@ -306,11 +322,13 @@ export function issueDraw(book: DrawBook, request: IssueRequest): DrawBook {
   const formatter = request.formatInvoiceNumber ?? syntheticPreviewInvoiceNumber;
   const invoiceNumber = formatter({ jobId: book.jobId, drawId: request.drawId, drawNumber });
   if (typeof invoiceNumber !== 'string' || invoiceNumber.trim() === '') throw new DrawsError('invoice_number_missing');
+  const issueDate = checkIssueDate(request.issueDate ?? localBusinessDate(request.issuedAt), request.issuedAt);
   const snapshot = buildPacketSnapshot(book, request.drawId, {
     drawNumber,
     invoiceNumber,
     chargeId: request.chargeId,
     issuedAt: request.issuedAt,
+    issueDate,
   });
   const next = structuredClone(book);
   const target = findDraw(next, request.drawId);

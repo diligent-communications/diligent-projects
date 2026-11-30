@@ -61,6 +61,12 @@ export type CommandOutcome = {
   confirmed: boolean;
   /** The server is already past the returned revision (a replay after later writes): read the book again. */
   needsReload: boolean;
+  /**
+   * True when the screen's own check refused the change before anything was sent. Against the server
+   * the screen's copy may be out of date (an agent may have funded Contingency since), so the screen
+   * offers to read the book again.
+   */
+  checkedLocally?: boolean;
 };
 
 let counter = 0;
@@ -97,7 +103,7 @@ export async function runScreenCommand(state: ScreenState, command: DrawCommand,
     });
   } catch (caught) {
     const code = caught instanceof DrawsError ? caught.code : 'command_invalid';
-    return { state, ok: false, code, error: errorMessage(caught), requestId, confirmed: false, needsReload: false };
+    return { state, ok: false, code, error: errorMessage(caught), requestId, confirmed: false, needsReload: false, checkedLocally: true };
   }
   if (!options.onCommand) {
     return {
@@ -147,11 +153,11 @@ export function nextScreenState(current: ScreenState, outcome: Pick<CommandOutco
 
 /**
  * `incoming` unless it is older than `current`. Standalone states have no revision and always follow
- * order. A book for another job always replaces the one shown: revisions count per job, so a lower
- * revision on a different job is not older.
+ * order. A book for another job never replaces the one shown: the screen is mounted per job (keyed by
+ * job ID), so another job's book is a late answer for a job the person has left.
  */
 export function newerState(current: ScreenState, incoming: ScreenState): ScreenState {
-  if (current.book.jobId !== incoming.book.jobId) return incoming;
+  if (current.book.jobId !== incoming.book.jobId) return current;
   if (current.revision == null || incoming.revision == null) return incoming;
   return incoming.revision >= current.revision ? incoming : current;
 }
@@ -195,6 +201,10 @@ export type CommandQueue = {
   run: <T>(key: string, task: () => Promise<T>) => Promise<T>;
   /** Writes queued or running. */
   inFlight: () => number;
+  /** Whether `close` was called. A task that has not started yet checks this and sends nothing. */
+  closed: () => boolean;
+  /** Stop the queue (the screen for this job went away): tasks not yet started must not send. */
+  close: () => void;
 };
 
 export function createCommandQueue(onChange?: (inFlight: number) => void): CommandQueue {
@@ -202,8 +212,13 @@ export function createCommandQueue(onChange?: (inFlight: number) => void): Comma
   let count = 0;
   /** The last task queued, while it is still queued or running. Only it can absorb a repeat. */
   let last: { key: string; promise: Promise<unknown> } | null = null;
+  let isClosed = false;
   return {
     inFlight: () => count,
+    closed: () => isClosed,
+    close: () => {
+      isClosed = true;
+    },
     run<T>(key: string, task: () => Promise<T>): Promise<T> {
       if (last && last.key === key) return last.promise as Promise<T>;
       count += 1;
@@ -212,7 +227,7 @@ export function createCommandQueue(onChange?: (inFlight: number) => void): Comma
       const promise = tail.then(task, task).finally(() => {
         count -= 1;
         if (last === entry) last = null;
-        onChange?.(count);
+        if (!isClosed) onChange?.(count);
       });
       entry.promise = promise;
       tail = promise.catch(() => undefined);
@@ -222,9 +237,93 @@ export function createCommandQueue(onChange?: (inFlight: number) => void): Comma
   };
 }
 
-/** Queue key for a command: the same change with the same file is the same write. */
-export function commandKey(command: DrawCommand, documentBytes?: Uint8Array): string {
-  return `${JSON.stringify(command)}|${documentBytes?.byteLength ?? ''}`;
+/** Queue key for a command: the same change to the same job with the same file is the same write. */
+export function commandKey(jobId: string, command: DrawCommand, documentBytes?: Uint8Array): string {
+  return `${JSON.stringify([jobId, command])}|${documentBytes?.byteLength ?? ''}`;
+}
+
+/* ------------------------------------------------------------------ one job's writes */
+
+export type JobWriterConfig = {
+  /** The job this screen instance shows. Nothing for another job is ever sent from, or shown by, it. */
+  jobId: string;
+  /** The state shown now (kept current synchronously, not only on render). */
+  getState: () => ScreenState;
+  /** Show a new state. Called only with a state for `jobId`, and never after `close`. */
+  show: (state: ScreenState) => void;
+  /** Report an outcome for `jobId` (banner text, reload offer). Never called after `close`. */
+  onOutcome?: (outcome: CommandOutcome) => void;
+  /** The newest run options (actor, formatter, handler), read when a write starts. */
+  options: () => Pick<RunOptions, 'actor' | 'formatInvoiceNumber' | 'onCommand'>;
+  onInFlight?: (count: number) => void;
+};
+
+export type JobWriter = {
+  run: (command: DrawCommand, extra?: { documentBytes?: Uint8Array; requestId?: string }) => Promise<CommandOutcome>;
+  /** Read the book again; an answer for another job, or one after `close`, is ignored. */
+  reload: (load: () => Promise<ScreenState | null> | ScreenState | null) => Promise<'loaded' | 'failed' | 'ignored'>;
+  inFlight: () => number;
+  /** The screen for this job went away: queued writes are not sent and late answers are not shown. */
+  close: () => void;
+};
+
+/** Text for a write whose job is no longer shown. It may still have been saved on that job. */
+export const jobLeftMessage = 'You left this job before the change was answered, so it is not shown here. Open the job again to see whether it was saved.';
+
+function droppedOutcome(state: ScreenState, requestId: string): CommandOutcome {
+  return { state, ok: false, code: 'job_left', error: jobLeftMessage, requestId, confirmed: false, needsReload: false };
+}
+
+/**
+ * Every write and reload for one job, one at a time. A write starts from the newest state shown for
+ * this job; a write still queued when the job's screen closes is never sent; and an answer for another
+ * job, or one that arrives after the screen closed, is never shown.
+ */
+export function createJobWriter(config: JobWriterConfig): JobWriter {
+  const queue = createCommandQueue((count) => config.onInFlight?.(count));
+  const isCurrent = (state: ScreenState) => !queue.closed() && state.book.jobId === config.jobId;
+  return {
+    inFlight: queue.inFlight,
+    close: queue.close,
+    run(command, extra = {}) {
+      return queue.run(`${commandKey(config.jobId, command, extra.documentBytes)}|${extra.requestId ?? ''}`, async () => {
+        const start = config.getState();
+        const requestId = extra.requestId ?? newRequestId();
+        if (!isCurrent(start)) return droppedOutcome(start, requestId);
+        const outcome = await runScreenCommand(start, command, { ...config.options(), requestId, documentBytes: extra.documentBytes });
+        if (queue.closed() || (outcome.confirmed && outcome.state.book.jobId !== config.jobId)) return droppedOutcome(start, outcome.requestId);
+        config.show(nextScreenState(config.getState(), outcome));
+        config.onOutcome?.(outcome);
+        return outcome;
+      });
+    },
+    reload(load) {
+      return queue.run('reload', async () => {
+        if (queue.closed()) return 'ignored' as const;
+        let loaded: ScreenState | null;
+        try {
+          loaded = await load();
+        } catch {
+          loaded = null;
+        }
+        if (queue.closed()) return 'ignored' as const;
+        if (!loaded) return 'failed' as const;
+        if (loaded.book.jobId !== config.jobId) return 'ignored' as const;
+        config.show(newerState(config.getState(), loaded));
+        return 'loaded' as const;
+      });
+    },
+  };
+}
+
+/**
+ * Whether a refusal offers to read the book again: `stale` for a stale revision, `refresh` when
+ * (against the server) the screen's own check refused it, since its copy may be out of date.
+ */
+export function offersReload(outcome: Pick<CommandOutcome, 'ok' | 'code' | 'checkedLocally'>, serverMode: boolean): 'stale' | 'refresh' | null {
+  if (outcome.ok || !serverMode) return null;
+  if (outcome.code === 'stale_base_revision') return 'stale';
+  return outcome.checkedLocally ? 'refresh' : null;
 }
 
 /* ------------------------------------------------------------------ pending edits */
@@ -248,6 +347,12 @@ export type FieldDraft = {
    * commit compares against it (not against the older saved value).
    */
   submitted?: SubmittedValue | null;
+  /**
+   * Set when an answer settled the draft and the saved value it read may not be rendered yet (a write
+   * queued behind another one for the same field). The next saved value the field shows becomes the
+   * base, so the draft is never dropped as outdated against a saved value that lagged one render.
+   */
+  rebase?: boolean;
 };
 export type SubmittedValue = { id: string; text: string; base: string };
 export type DraftTable = Record<string, FieldDraft>;
@@ -271,6 +376,7 @@ export function withDraft(table: DraftTable, key: string, draft: FieldDraft | nu
     current.error === draft.error &&
     current.base === draft.base &&
     current.state === draft.state &&
+    Boolean(current.rebase) === Boolean(draft.rebase) &&
     sameSubmitted(current.submitted, draft.submitted)
   )
     return table;
@@ -282,15 +388,37 @@ function sameSubmitted(a: SubmittedValue | null | undefined, b: SubmittedValue |
   return a.id === b.id && a.text === b.text && a.base === b.base;
 }
 
-/** The draft for a field, or null when there is none or its saved value has since changed (unless a write for it is still out). */
+/**
+ * The draft for a field, or null when there is none or its saved value has since changed. A draft with
+ * a write still out, a refused draft, and a draft waiting to take the next saved value as its base
+ * always apply.
+ */
 export function liveDraft(table: DraftTable, key: string, base: string): FieldDraft | null {
   const draft = ownValue(table, key);
-  return draft && (draft.base === base || draft.submitted) ? draft : null;
+  return draft && (draft.base === base || draft.submitted || draft.rebase || draft.state === 'invalid') ? draft : null;
 }
 
-/** Whether a stored draft should be dropped because the saved value it was typed over has changed. */
+/**
+ * Whether a stored draft should be dropped because the saved value it was typed over has changed. A
+ * refused value is never dropped this way: it keeps its reason and blocks issue until the person edits
+ * or reverts it.
+ */
 export function draftIsOutdated(draft: FieldDraft | null | undefined, savedText: string): boolean {
-  return draft != null && !draft.submitted && draft.base !== savedText;
+  return draft != null && !draft.submitted && !draft.rebase && draft.state !== 'invalid' && draft.base !== savedText;
+}
+
+/**
+ * The draft once the field shows `savedText`: unchanged, rebased on it (after an answer), or dropped
+ * (outdated, or rebased text that now equals the saved text). The field runs this after each render.
+ */
+export function draftForSaved(draft: FieldDraft | null | undefined, savedText: string): FieldDraft | null {
+  if (!draft) return null;
+  if (draft.rebase && !draft.submitted) {
+    if (draft.text === savedText && !draft.error) return null;
+    const { rebase: _done, ...rest } = draft;
+    return { ...rest, base: savedText };
+  }
+  return draftIsOutdated(draft, savedText) ? null : draft;
 }
 
 /** Every field draft except those for one Draw (used when that draft Draw is deleted). */
@@ -330,8 +458,10 @@ export function draftAfterSettle(
     if (current.text === sent.text || (current.text === sent.base && !current.error)) return null;
     return kept(sent.base);
   }
-  if (current.text === sent.text) return refusedDraft(current.text, outcome.savedText, outcome.error ?? 'Not saved.');
-  return current.text === outcome.savedText && !current.error ? null : kept(outcome.savedText);
+  // The saved text read here may lag one render behind (an earlier queued write for this field was just
+  // saved), so the draft takes its base from the next saved value the field shows.
+  if (current.text === sent.text) return { ...refusedDraft(current.text, outcome.savedText, outcome.error ?? 'Not saved.'), rebase: true };
+  return { ...kept(outcome.savedText), rebase: true };
 }
 
 /**
@@ -352,7 +482,7 @@ export type CommitOptions<T> = {
   toText: (value: T) => string;
   /** Send the value; resolve to null when saved or to the refusal message. */
   send: (value: T) => Promise<string | null | void> | string | null | void;
-  /** A value that is never sent (for example an empty percent); the field only drops its error. */
+  /** A value that is never sent (for example an empty percent); the field goes back to the value it will hold. */
   skip?: (value: T) => boolean;
   /** Send even when the value equals the saved one (a recalculation). */
   force?: boolean;
@@ -383,9 +513,14 @@ export async function commitDraftField<T>(access: DraftAccess, options: CommitOp
     access.update((latest) => (latest?.submitted ? { ...latest, error: refusal, state: 'invalid' } : refusedDraft(text, savedText, refusal)));
     return;
   }
+  if (options.skip?.(value)) {
+    // A value that is never sent (an emptied percent): the box goes back to the value it will hold.
+    access.update((latest) => (latest?.submitted ? { ...latest, text: latest.submitted.text, error: null, state: 'dirty' } : null));
+    return;
+  }
   const valueText = options.toText(value);
   const referenceText = inFlight ? inFlight.base : options.toText(options.saved);
-  if (options.skip?.(value) || commitDecision(valueText, referenceText, Boolean(options.force) && !inFlight) === 'same') {
+  if (commitDecision(valueText, referenceText, Boolean(options.force) && !inFlight) === 'same') {
     access.update((latest) => (latest?.submitted ? { ...latest, error: null } : typedDraft(text, savedText, null)));
     return;
   }
@@ -533,7 +668,12 @@ export type BillDocumentBytes = { name: string; mediaType: string; bytes: Uint8A
  * The file from a `draws.read_bill_document` answer, or null when the read failed or the bytes do not
  * match the stored SHA-256. The screen still decides open or download from the name and type.
  */
-export function billDocumentFromReadAnswer(answer: OperationAnswerLike, checkSha256: (bytes: Uint8Array) => string): BillDocumentBytes | null {
+export function billDocumentFromReadAnswer(
+  answer: OperationAnswerLike,
+  checkSha256: (bytes: Uint8Array) => string,
+  /** The SHA-256 on the bill record the screen shows. A file with another fingerprint is refused. */
+  expectedSha256?: string | null,
+): BillDocumentBytes | null {
   if (!answer.ok) return null;
   const result = answer.result as { data?: { bytesBase64?: unknown; sha256?: unknown; document?: { fileName?: unknown; mediaType?: unknown } | null } } | null;
   const data = result?.data;
@@ -545,6 +685,7 @@ export function billDocumentFromReadAnswer(answer: OperationAnswerLike, checkSha
     return null;
   }
   if (checkSha256(bytes) !== data.sha256) return null;
+  if (expectedSha256 != null && data.sha256 !== expectedSha256) return null;
   const fileName = data.document?.fileName;
   const mediaType = data.document?.mediaType;
   return {
@@ -552,6 +693,11 @@ export function billDocumentFromReadAnswer(answer: OperationAnswerLike, checkSha
     mediaType: typeof mediaType === 'string' && mediaType.trim() ? mediaType : 'application/octet-stream',
     bytes,
   };
+}
+
+/** The bytes the screen shows for a bill, only when they hash to the bill record's own SHA-256. */
+export function billBytesMatch(read: Pick<BillDocumentBytes, 'bytes'>, expectedSha256: string | null | undefined, checkSha256: (bytes: Uint8Array) => string): boolean {
+  return typeof expectedSha256 === 'string' && checkSha256(read.bytes) === expectedSha256;
 }
 
 /** The read that reloads the screen after a stale revision, and the state it returns. */

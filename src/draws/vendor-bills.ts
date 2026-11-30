@@ -1,5 +1,5 @@
 import { findLine, requireId } from './engine.ts';
-import { applyBps, checkedSum, DrawsError, isWholeCents, maxBillDocumentBytes, type BillDocument, type DrawBook, type VendorBill, type VendorBillSource } from './model.ts';
+import { applyBps, checkedSum, DrawsError, isWholeCents, maxBillDocumentBytes, maxCostCodeLength, type BillDocument, type DrawBook, type VendorBill, type VendorBillSource } from './model.ts';
 
 /**
  * Vendor bills are job costs. Each bill lives once in the book's invoice lookup and is counted
@@ -114,7 +114,7 @@ export function registerBill(book: DrawBook, raw: BillInput, source: VendorBillS
   // A bill is a cost: refuse one too large to ever turn into a target, before it is saved.
   applyBps(amountCents, 10000);
   const description = optionalText(input, 'description', 500) ?? '';
-  const costCode = optionalText(input, 'costCode', 80);
+  const costCode = optionalText(input, 'costCode', maxCostCodeLength);
   const shaValue = input.documentSha256;
   if (shaValue !== undefined && shaValue !== null && (typeof shaValue !== 'string' || !sha256Pattern.test(shaValue))) throw new DrawsError('document_digest_invalid');
   const documentSha256 = typeof shaValue === 'string' ? shaValue : null;
@@ -167,7 +167,7 @@ export function updateBill(book: DrawBook, billId: string, raw: BillChanges): Dr
   if (input.vendorLabel !== undefined) target.vendorLabel = requiredText(input, 'vendorLabel');
   if (input.billNumber !== undefined) target.billNumber = requiredText(input, 'billNumber');
   if (input.description !== undefined) target.description = optionalText(input, 'description', 500) ?? '';
-  if (input.costCode !== undefined) target.costCode = optionalText(input, 'costCode', 80);
+  if (input.costCode !== undefined) target.costCode = optionalText(input, 'costCode', maxCostCodeLength);
   if (input.amountCents !== undefined) {
     if (!isWholeCents(input.amountCents)) throw new DrawsError('money_not_whole_cents');
     applyBps(input.amountCents, 10000);

@@ -55,7 +55,8 @@ export type DrawCommand =
   | { type: 'update_bill'; billId: string; changes: BillChanges }
   | { type: 'remove_bill'; billId: string }
   | { type: 'attach_bill_document'; billId: string; document: BillDocument }
-  | { type: 'issue_draw'; drawId: string };
+  /** `issueDate` is the issuer's local business day (`YYYY-MM-DD`); left out, the day where issue runs. */
+  | { type: 'issue_draw'; drawId: string; issueDate?: string };
 
 export type DrawCommandType = DrawCommand['type'];
 
@@ -153,6 +154,7 @@ function applyUnchecked(book: DrawBook, command: DrawCommand, context: CommandCo
         requestId: context.requestId,
         chargeId: context.chargeId,
         issuedAt: context.now,
+        issueDate: command.issueDate,
         actor: context.actor,
         formatInvoiceNumber: context.formatInvoiceNumber,
       });
@@ -208,6 +210,7 @@ export function parseDrawCommand(value: unknown): DrawCommand {
     }
   }
   if (type === 'mark_line_done' && typeof record.done !== 'boolean') throw new DrawsError('command_field_invalid', { field: 'done' });
+  if (type === 'issue_draw' && record.issueDate !== undefined && typeof record.issueDate !== 'string') throw new DrawsError('command_field_invalid', { field: 'issueDate' });
   if (type === 'add_contingency_row' && (!record.row || typeof record.row !== 'object')) {
     throw new DrawsError('command_field_invalid', { field: 'row' });
   }

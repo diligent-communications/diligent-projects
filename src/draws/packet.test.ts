@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { applyDrawCommand, type DrawCommand } from './commands.ts';
 import { syntheticDrawBook } from './fixtures.ts';
-import { DrawsError, formatMoney, type DrawBook } from './model.ts';
+import { DrawsError, formatMoney, localBusinessDate, type DrawBook } from './model.ts';
 import {
   approvedContingencyText,
   buildDraftPacketPreview,
@@ -14,6 +14,7 @@ import {
   draftInvoicePlaceholder,
   groupLinesForPacket,
   packetDigest,
+  packetIssueDateText,
   reprintPacket,
   sha256Hex,
   sha256HexBytes,
@@ -229,7 +230,7 @@ test('every issued packet reconciles, including Contingency when this Draw has n
   const screen = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'DrawsScreen.tsx'), 'utf8');
   const component = screen.slice(screen.indexOf('export function DrawPacket'));
   assert.ok(!component.includes('contingency.rows.length > 0 ?'), 'Contingency is never hidden');
-  for (const field of ['totals.contractCents', 'totals.priorBilledBeforeTaxCents', 'contingency.priorIssuedCents', 'contingency.remainingAfterCents', 'totals.fixedPrice.remainingCents']) {
+  for (const field of ['totals.contractCents', 'totals.priorBilledBeforeTaxCents', 'contingency.priorIssuedCents', 'remainingContingencyText(packet)', 'totals.fixedPrice.remainingCents']) {
     assert.ok(component.includes(field), field);
   }
 });
@@ -257,9 +258,10 @@ test('the draft preview is the same line-by-line packet, clearly not issued', ()
   const before = buildDraftPacketPreview(taxed, 'd1');
   const issued = run(taxed, { type: 'issue_draw', drawId: 'd1' });
   const frozen = reprintPacket(issued, 'd1');
-  const { digest: _d, invoiceNumber: _i, chargeId: _c, issuedAt: _a, ...previewFacts } = before;
+  const { digest: _d, invoiceNumber: _i, chargeId: _c, issuedAt: _a, issueDate: _id, ...previewFacts } = before;
   assert.equal(previewFacts.poolFunded, true);
-  const { digest: _fd, invoiceNumber: _fi, chargeId: _fc, issuedAt: _fa, ...frozenFacts } = frozen;
+  const { digest: _fd, invoiceNumber: _fi, chargeId: _fc, issuedAt: _fa, issueDate: _fid, ...frozenFacts } = frozen;
+  assert.equal(before.issueDate, '', 'a draft preview has no issue date');
   assert.deepEqual(previewFacts, frozenFacts);
   assert.throws(() => buildDraftPacketPreview(issued, 'd1'), (error: unknown) => error instanceof DrawsError && error.code === 'draw_already_issued');
 });
@@ -311,4 +313,42 @@ test('an issued Draw on an unfunded pool keeps "Not funded" in its frozen, diges
   const legacy = { ...legacyContent, digest: packetDigest(legacyContent) };
   assert.ok(verifyPacket(legacy));
   assert.equal(approvedContingencyText(legacy), formatMoney(0));
+});
+
+test('an issued packet freezes the local business issue date, so a US-evening Draw never prints the next UTC day', () => {
+  const ready = run(
+    syntheticDrawBook(),
+    { type: 'create_draft', drawId: 'd1' },
+    { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 300_000 },
+    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 825 },
+  );
+  // 9:30 pm on November 30 in Chicago is already December 1 in UTC.
+  const lateEvening = '2026-12-01T03:30:00.000Z';
+  const issueAt = (command: DrawCommand) =>
+    applyDrawCommand(ready, command, { actor: { kind: 'person' }, requestId: 'issue-evening', now: lateEvening, chargeId: 'chg-evening' });
+  const issued = issueAt({ type: 'issue_draw', drawId: 'd1', issueDate: '2026-11-30' });
+  const packet = reprintPacket(issued, 'd1');
+  assert.equal(packet.issuedAt, lateEvening);
+  assert.equal(packet.issueDate, '2026-11-30', 'the business day, not the UTC day 2026-12-01');
+  assert.equal(packetIssueDateText(packet), 'Issued 2026-11-30');
+  assert.ok(verifyPacket(packet), 'the issue date is digested with the packet');
+  assert.equal(verifyPacket({ ...packet, issueDate: '2026-12-01' }), false, 'changing the printed date breaks the fingerprint');
+  assert.equal(packetIssueDateText(buildDraftPacketPreview(ready, 'd1')), 'Not issued');
+
+  // The local calendar day of a moment, whatever the machine's time zone.
+  assert.equal(localBusinessDate(new Date(2026, 10, 30, 23, 30)), '2026-11-30');
+  assert.equal(localBusinessDate(new Date(2026, 0, 1, 0, 5)), '2026-01-01');
+  // Left out, the date is the local day where issue runs (never `issuedAt.slice(0, 10)` by construction).
+  assert.equal(reprintPacket(issueAt({ type: 'issue_draw', drawId: 'd1' }), 'd1').issueDate, localBusinessDate(lateEvening));
+  // Any time zone's day is allowed; a date more than a day from the moment of issue, or not a real day, is refused.
+  assert.equal(reprintPacket(issueAt({ type: 'issue_draw', drawId: 'd1', issueDate: '2026-12-02' }), 'd1').issueDate, '2026-12-02');
+  for (const bad of ['2026-12-05', '2026-11-29', '2026-02-30', '11/30/2026', '']) {
+    assert.throws(() => issueAt({ type: 'issue_draw', drawId: 'd1', issueDate: bad }), (error: unknown) => error instanceof DrawsError && error.code === 'issue_date_invalid', bad);
+  }
+  // The screen sends the issuer's local day and prints only the frozen date.
+  const screen = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'DrawsScreen.tsx'), 'utf8');
+  assert.match(screen, /\{ type: 'issue_draw', drawId: draw\.drawId, issueDate: localBusinessDate\(new Date\(\)\) \}/);
+  assert.match(screen, /Issued \{draw\.issue\?\.snapshot\.issueDate\}/);
+  assert.match(screen, /\{packetIssueDateText\(packet\)\}/);
+  assert.doesNotMatch(screen, /issuedAt\.slice\(0, 10\)/);
 });

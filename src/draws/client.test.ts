@@ -26,7 +26,7 @@ import { applyDrawCommand, type DrawCommand } from './commands.ts';
 import { drawHelperRow, issueBlockers, profitStatus } from './engine.ts';
 import { syntheticDrawBook } from './fixtures.ts';
 import { parseMoney, parsePercent, type DrawBook } from './model.ts';
-import { approvedContingencyText, buildDraftPacketPreview } from './packet.ts';
+import { approvedContingencyText, buildDraftPacketPreview, remainingContingencyText } from './packet.ts';
 import {
   base64ToBytes,
   billDocumentFromReadAnswer,
@@ -34,6 +34,7 @@ import {
   commitDraftField,
   contingencyFormAfterAdd,
   draftAfterType,
+  draftForSaved,
   draftIsOutdated,
   ownValue,
   readBillDocumentRequestFor,
@@ -41,7 +42,14 @@ import {
   resolveLineId,
   withOwnValue,
   withoutDrawDrafts,
+  billBytesMatch,
+  commandKey,
+  createJobWriter,
+  offersReload,
+  type CommandHandler,
+  type CommandResult,
   type ContingencyForm,
+  type FieldDraft,
 } from './client.ts';
 import { sha256HexBytes } from './packet.ts';
 import { billDocumentBlobType, billDocumentOpenMode, billFileAccept, readBillDocumentView } from './vendor-bills.ts';
@@ -370,10 +378,10 @@ function moneyFieldHarness(initialSaved: string) {
     type(text: string) {
       table = withDraft(table, key, draftAfterType(ownValue(table, key), text, saved, textState(text, parseMoney(saved) ?? 0, (typed) => parseMoney(typed) ?? 0)));
     },
-    /** The server's book arrives with a new saved value; the field's clean-up effect runs. */
+    /** A render shows a new saved value; the field's effect runs (`draftForSaved`, as in useDraftField). */
     save(text: string) {
       saved = text;
-      if (draftIsOutdated(ownValue(table, key), saved)) table = withDraft(table, key, null);
+      table = withDraft(table, key, draftForSaved(ownValue(table, key), saved));
     },
     commit(send: (cents: number) => Promise<string | null>) {
       return commitDraftField(
@@ -412,13 +420,13 @@ test('typing a newer value while a write is out keeps it pending; it never snaps
   refusedField.type('700');
   refusal.resolve('A line would bill past its approved amount.');
   await refusedDone;
-  assert.deepEqual(refusedField.draft(), { text: '700', error: null, base: '0.00', state: 'dirty' });
+  assert.deepEqual(refusedField.draft(), { text: '700', error: null, base: '0.00', state: 'dirty', rebase: true }, 'it takes the next saved value shown as its base');
 
   // With no newer typing, a refusal keeps the sent text with its reason, and a save clears it.
   const plain = moneyFieldHarness('0.00');
   plain.type('500');
   await plain.commit(async () => 'Refused.');
-  assert.deepEqual(plain.draft(), { text: '500', error: 'Refused.', base: '0.00', state: 'invalid' });
+  assert.deepEqual(plain.draft(), { text: '500', error: 'Refused.', base: '0.00', state: 'invalid', rebase: true });
   plain.type('400');
   const saving = plain.commit(async () => null);
   plain.save('400.00');
@@ -548,7 +556,9 @@ test('a stored bill file is read back through draws.read_bill_document and shown
   assert.equal(readBillDocumentView(null, { name: 'b1.pdf', mediaType: 'application/pdf' }).mode, 'download');
 
   const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
-  assert.match(screen, /onReadBillDocument\?: \(billId: string\) => Promise<BillDocumentBytes \| null>;/);
+  assert.match(screen, /onReadBillDocument\?: \(billId: string, expectedSha256: string \| null\) => Promise<BillDocumentBytes \| null>;/);
+  assert.match(screen, /read = await readDocument\(bill\.billId, bill\.documentSha256\);/);
+  assert.match(screen, /if \(!read \|\| !billBytesMatch\(read, bill\.documentSha256, sha256HexBytes\)\)/);
   assert.match(screen, /readDocument=\{onReadBillDocument\}/);
   assert.match(screen, /const canOpen = stored != null \|\| \(readDocument != null && bill\.documentSha256 != null\);/);
   assert.match(screen, /const view = readBillDocumentView\(bill\.document, read\);/);
@@ -595,10 +605,10 @@ test('Draw ids such as constructor, toString and __proto__ are plain keys, never
   assert.match(screen, /ownValue\(blockerText, code\)/);
 });
 
-test('a book for another job always shows, a later first Draw is selected, and drafts are kept per job', () => {
+test('a book for another job never replaces the one shown (the screen remounts per job), and a later first Draw is selected', () => {
   const jobA = { ...syntheticDrawBook(), jobId: 'job-a' };
   const jobB = { ...syntheticDrawBook(), jobId: 'job-b' };
-  assert.equal(newerState({ book: jobA, revision: 12 }, { book: jobB, revision: 3 }).book.jobId, 'job-b', 'a lower revision on another job is not older');
+  assert.equal(newerState({ book: jobA, revision: 3 }, { book: jobB, revision: 12 }).book.jobId, 'job-a', 'a late answer for another job is never shown');
   assert.equal(newerState({ book: jobA, revision: 12 }, { book: jobA, revision: 3 }).revision, 12);
 
   // No Draw yet: nothing is chosen. An agent then creates the first Draw: it is selected without any change event.
@@ -612,7 +622,7 @@ test('a book for another job always shows, a later first Draw is selected, and d
 
   const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
   assert.match(screen, /const drawId = resolveDrawId\(book, chosenDrawId\);/);
-  assert.match(screen, /const drafts = ownValue\(draftsByJob, jobId\) \?\? noDrafts;/);
+  assert.match(screen, /return <DrawsScreenForJob key=\{startBook\.jobId\} \{\.\.\.props\} \/>;/);
   assert.match(screen, /function formKey\(jobId: string, drawId: string\)/);
 });
 
@@ -635,4 +645,231 @@ test('the Draw Helper shows the chosen This Draw amount and its charge with tax,
   assert.match(screen, /\{!draw \|\| view === 'sheet' \? \(\s*<VendorBillPanel/);
   const conditional = screen.slice(screen.indexOf('{!draw ? ('), screen.indexOf('{!draw || view'));
   assert.ok(!conditional.includes('<VendorBillPanel'), 'Vendor bills are not inside the selected-Draw branch');
+});
+
+/* ------------------------------------------------------------------ one job's writes */
+
+function jobWriterHarness(jobId: string, book: DrawBook, onCommand: CommandHandler) {
+  let state: ScreenState = { book, revision: 4 };
+  const shown: ScreenState[] = [];
+  const outcomes: string[] = [];
+  const writer = createJobWriter({
+    jobId,
+    getState: () => state,
+    show: (next) => {
+      state = next;
+      shown.push(next);
+    },
+    onOutcome: (outcome) => outcomes.push(outcome.code ?? 'ok'),
+    options: () => ({ actor: person, onCommand }),
+  });
+  return { writer, state: () => state, shown, outcomes };
+}
+
+test('a job switch closes that job’s writes: queued commands are never sent and late answers are never shown', async () => {
+  const jobA = { ...draftBook(), jobId: 'job-a' };
+  const jobB = { ...draftBook(), jobId: 'job-b' };
+  // The same command for two jobs is two writes: the queue never joins B's change to A's running one.
+  const same: DrawCommand = { type: 'mark_line_done', lineId: 'ln-walls', done: true };
+  assert.notEqual(commandKey('job-a', same), commandKey('job-b', same));
+
+  const sent: string[] = [];
+  const firstAnswer = deferred<CommandResult>();
+  const host: CommandHandler = (request, preview) => {
+    sent.push(`${preview.jobId}:${request.command.type}`);
+    return sent.length === 1 ? firstAnswer.promise : { ok: true, book: preview, revision: 5 };
+  };
+  const a = jobWriterHarness('job-a', jobA, host);
+  const running = a.writer.run({ type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 120_000 });
+  const queued = a.writer.run({ type: 'issue_draw', drawId: 'd1' });
+  await Promise.resolve();
+  assert.deepEqual(sent, ['job-a:set_line_amount']);
+
+  // The person switches to job B: the job-A screen unmounts and closes its writer.
+  a.writer.close();
+  firstAnswer.resolve({ ok: true, book: run(jobA, { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 120_000 }), revision: 5 });
+  const late = await running;
+  const never = await queued;
+  assert.equal(late.code, 'job_left');
+  assert.equal(late.confirmed, false);
+  assert.equal(never.code, 'job_left');
+  assert.deepEqual(sent, ['job-a:set_line_amount'], 'the queued issue for job A was never sent after the switch');
+  assert.deepEqual(a.shown, [], 'the late answer for job A is not shown');
+  assert.deepEqual(a.outcomes, [], 'no banner or reload offer from the job that was left');
+
+  // The job-B screen has its own writer and state; an answer the host returns for another job is dropped.
+  const crossed = jobWriterHarness('job-b', jobB, () => ({ ok: true, book: jobA, revision: 9 }));
+  const dropped = await crossed.writer.run(same);
+  assert.equal(dropped.code, 'job_left');
+  assert.equal(crossed.state().book.jobId, 'job-b');
+  assert.deepEqual(crossed.shown, []);
+  // A reload that answers with another job's book, or after close, is ignored.
+  assert.equal(await crossed.writer.reload(() => ({ book: jobA, revision: 9 })), 'ignored');
+  assert.equal(crossed.state().book.jobId, 'job-b');
+  assert.equal(await crossed.writer.reload(() => ({ book: jobB, revision: 7 })), 'loaded');
+  assert.equal(crossed.state().revision, 7);
+  crossed.writer.close();
+  assert.equal(await crossed.writer.reload(() => ({ book: jobB, revision: 8 })), 'ignored');
+  assert.equal(crossed.state().revision, 7);
+
+  // An open writer still shows its own job's answers.
+  const b = jobWriterHarness('job-b', jobB, (_request, preview) => ({ ok: true, book: preview, revision: 5 }));
+  const saved = await b.writer.run(same);
+  assert.equal(saved.ok, true);
+  assert.equal(b.state().revision, 5);
+  assert.deepEqual(b.outcomes, ['ok']);
+
+  // The screen is a thin wrapper keyed by job ID (fresh confirm-issue, bill form, drafts and queue per job)
+  // whose writer closes on unmount.
+  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
+  assert.match(screen, /return <DrawsScreenForJob key=\{startBook\.jobId\} \{\.\.\.props\} \/>;/);
+  assert.match(screen, /return \(\) => \{\s*writer\.close\(\);/);
+  assert.doesNotMatch(screen, /draftsByJob|shownJobId|createCommandQueue/);
+});
+
+test('a refused write queued behind an earlier write for the same field stays visible and keeps blocking Issue', async () => {
+  // A $10,000 line saved at 0.00. 500 is sent; 20000 is typed and queued behind it. The 500 is saved and the
+  // queued 20000 is refused by the local check in the same microtask chain, before React renders the 500.
+  const refusal = 'This amount would bill past the line’s approved amount.';
+  const field = moneyFieldHarness('0.00');
+  const firstWrite = deferred<string | null>();
+  const sent: number[] = [];
+  let tail: Promise<unknown> = Promise.resolve();
+  const send = (cents: number): Promise<string | null> => {
+    sent.push(cents);
+    const answer = tail.then(() => (cents === 50_000 ? firstWrite.promise : refusal));
+    tail = answer;
+    return answer;
+  };
+  field.type('500');
+  const first = field.commit(send);
+  field.type('20000');
+  const second = field.commit(send);
+  assert.deepEqual(sent, [50_000, 2_000_000]);
+  firstWrite.resolve(null);
+  await Promise.all([first, second]);
+  // No render yet: the field's saved text still reads 0.00.
+  assert.equal(field.draft()?.text, '20000');
+  // The next render shows the saved 500.00. The refused 20000 stays, with its reason, and blocks Issue.
+  field.save('500.00');
+  assert.equal(field.shown(), '20000');
+  assert.deepEqual(field.draft(), { text: '20000', error: refusal, base: '500.00', state: 'invalid' });
+  assert.equal(issueGate([], pendingForDraw(field.table(), 'd1')).canIssue, false);
+  // Even a later saved change (an agent's edit) does not drop a refusal; only the person's edit or Revert does.
+  field.save('600.00');
+  assert.equal(field.shown(), '20000');
+  assert.equal(draftIsOutdated(field.draft(), '600.00'), false);
+  field.type('600.00');
+  assert.equal(field.draft(), null);
+  assert.equal(issueGate([], pendingForDraw(field.table(), 'd1')).canIssue, true);
+
+  // Text typed while the refused write was out is kept too, based on the saved value the next render shows.
+  const typing = moneyFieldHarness('0.00');
+  const gate = deferred<string | null>();
+  let chain: Promise<unknown> = Promise.resolve();
+  const queued = (cents: number): Promise<string | null> => {
+    const answer = chain.then(() => (cents === 50_000 ? gate.promise : 'Refused.'));
+    chain = answer;
+    return answer;
+  };
+  typing.type('500');
+  const one = typing.commit(queued);
+  typing.type('20000');
+  const two = typing.commit(queued);
+  typing.type('300');
+  gate.resolve(null);
+  await Promise.all([one, two]);
+  typing.save('500.00');
+  assert.deepEqual(typing.draft(), { text: '300', error: null, base: '500.00', state: 'dirty' });
+  assert.equal(issueGate([], pendingForDraw(typing.table(), 'd1')).canIssue, false);
+});
+
+test('clearing % complete and leaving the field goes back to the saved percent, never a blank box', async () => {
+  const key = draftKey('percent', 'd1', 'ln-walls');
+  const pct = (bps: number | null) => (bps == null ? '' : String(bps / 100));
+  let table: DraftTable = {};
+  const saved = '50';
+  const access = {
+    read: () => liveDraft(table, key, saved),
+    update: (change: (current: FieldDraft | null) => FieldDraft | null) => {
+      table = withDraft(table, key, change(ownValue(table, key) ?? null));
+    },
+    savedText: () => saved,
+  };
+  const sent: (number | null)[] = [];
+  const answer = deferred<string | null>();
+  const options = {
+    parse: (text: string) => parsePercent(text),
+    saved: 5_000 as number | null,
+    toText: pct,
+    skip: (bps: number | null) => bps == null,
+    send: (bps: number | null) => {
+      sent.push(bps);
+      return answer.promise;
+    },
+  };
+  table = withDraft(table, key, draftAfterType(null, '', saved, null));
+  assert.equal(liveDraft(table, key, saved)?.text, '', 'the box is blank while the person is typing');
+  await commitDraftField(access, options);
+  assert.equal(ownValue(table, key), undefined, 'after blur the draft is gone');
+  assert.equal(liveDraft(table, key, saved)?.text ?? saved, '50', 'the box shows the saved 50% again');
+  assert.deepEqual(sent, []);
+
+  // With 60% still being sent, clearing the box goes back to the 60 being sent, still pending.
+  table = withDraft(table, key, draftAfterType(null, '60', saved, 'dirty'));
+  const sending = commitDraftField(access, options);
+  table = withDraft(table, key, draftAfterType(ownValue(table, key), '', saved, null));
+  await commitDraftField(access, options);
+  assert.equal(ownValue(table, key)?.text, '60');
+  assert.equal(ownValue(table, key)?.state, 'dirty');
+  answer.resolve(null);
+  await sending;
+  assert.equal(ownValue(table, key), undefined);
+  assert.deepEqual(sent, [6_000]);
+});
+
+test('against the server, a refusal by the screen’s own check offers to read the book again', async () => {
+  const unfunded = run({ ...syntheticDrawBook(), contingency: { label: 'Contingency', fundedCents: null } }, { type: 'create_draft', drawId: 'd1' });
+  let calls = 0;
+  const outcome = await runScreenCommand(
+    { book: unfunded, revision: 3 },
+    { type: 'add_contingency_row', drawId: 'd1', row: { rowId: 'c1', description: 'Extra', amountCents: 5_000, attributedLineId: null, costCode: null } },
+    {
+      actor: person,
+      onCommand: () => {
+        calls += 1;
+        return { ok: false, code: 'never' };
+      },
+    },
+  );
+  assert.equal(outcome.code, 'contingency_not_funded');
+  assert.equal(outcome.checkedLocally, true);
+  assert.equal(calls, 0, 'nothing was sent');
+  assert.equal(offersReload(outcome, true), 'refresh', 'an agent may have funded Contingency since: offer a refresh');
+  assert.equal(offersReload(outcome, false), null, 'standalone there is no server to read');
+  assert.equal(offersReload({ ok: false, code: 'stale_base_revision' }, true), 'stale');
+  assert.equal(offersReload({ ok: false, code: 'contingency_overdraw' }, true), null, 'a server refusal already used the server book');
+  assert.equal(offersReload({ ok: true, code: null }, true), null);
+  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
+  assert.match(screen, /setReloadOffer\(offersReload\(outcome, runOptions\.current\.onCommand != null\)\);/);
+  assert.match(screen, /\{reloadOffer === 'stale' \? 'Reload' : 'Refresh from server'\}/);
+});
+
+test('an unfunded pool reads "Not funded" for Remaining after this Draw, and bill files must match the bill record', () => {
+  const unfunded = run({ ...syntheticDrawBook(), contingency: { label: 'Contingency', fundedCents: null } }, { type: 'create_draft', drawId: 'd1' });
+  assert.equal(remainingContingencyText(buildDraftPacketPreview(unfunded, 'd1')), 'Not funded');
+  const funded = run(unfunded, { type: 'fund_contingency', fundedCents: 0 });
+  assert.equal(remainingContingencyText(buildDraftPacketPreview(funded, 'd1')), '$0.00', 'a funded, used-up pool is $0.00');
+  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
+  assert.match(screen, /<dt>Remaining after this Draw<\/dt>\s*<dd>\{remainingContingencyText\(packet\)\}<\/dd>/);
+
+  const bytes = new TextEncoder().encode('%PDF-1.4 bill b1');
+  const other = new TextEncoder().encode('%PDF-1.4 bill b2');
+  const answer = { ok: true as const, result: { data: { sha256: sha256HexBytes(other), bytesBase64: bytesToBase64(other), document: { fileName: 'b2.pdf', mediaType: 'application/pdf' } } } };
+  assert.ok(billDocumentFromReadAnswer(answer, sha256HexBytes), 'self-consistent answer');
+  assert.equal(billDocumentFromReadAnswer(answer, sha256HexBytes, sha256HexBytes(bytes)), null, 'another bill’s file is refused');
+  assert.ok(billDocumentFromReadAnswer(answer, sha256HexBytes, sha256HexBytes(other)));
+  assert.equal(billBytesMatch({ bytes: other }, sha256HexBytes(bytes), sha256HexBytes), false);
+  assert.equal(billBytesMatch({ bytes }, sha256HexBytes(bytes), sha256HexBytes), true);
+  assert.equal(billBytesMatch({ bytes }, null, sha256HexBytes), false);
 });

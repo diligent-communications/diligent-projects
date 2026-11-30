@@ -2,7 +2,7 @@ import { createContext, useContext, useEffect, useRef } from 'react';
 import {
   commitDraftField,
   draftAfterType,
-  draftIsOutdated,
+  draftForSaved,
   liveDraft,
   ownValue,
   refusedDraft,
@@ -55,9 +55,12 @@ export function useDraftField(key: string, savedText: string, stateOf: (text: st
   const draft = liveDraft(drafts, key, savedText);
   const savedRef = useRef(savedText);
   savedRef.current = savedText;
-  // A draft typed over an older saved value no longer applies once that value changes (unless its own write is still out).
+  // A draft typed over an older saved value no longer applies once that value changes (unless its own
+  // write is still out, or it was refused). A draft an answer just settled takes this saved value as its base.
   useEffect(() => {
-    if (draftIsOutdated(stored, savedText)) setDraft(key, null);
+    if (!stored) return;
+    const next = draftForSaved(stored, savedText);
+    if (next !== stored) setDraft(key, next);
   }, [stored, savedText, key, setDraft]);
   const text = draft?.text ?? savedText;
 
