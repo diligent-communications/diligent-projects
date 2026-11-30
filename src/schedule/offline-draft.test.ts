@@ -9,10 +9,13 @@ import {
   applySaveUnknown,
   editLocal,
   keepDeviceCopy,
+  localFromNewSchedule,
   localFromServer,
   markSending,
   nextSave,
   reconcileAfterUnknown,
+  recoverAfterReload,
+  retryAfterRefusal,
   scheduleDifferences,
   scheduleSaveText,
   useServerCopy,
@@ -74,7 +77,7 @@ test('a stale save keeps device edits and shows the saved copy beside them', () 
   assert.equal(taskById(record.document, 'site-layout').confirmed, true);
   assert.equal(nextSave(record), null);
   assert.match(scheduleSaveText(record), /Someone else saved revision 5\. Your edits are still on this device and were not sent\./);
-  assert.deepEqual(scheduleDifferences(record.document, server), ['Site layout and stakes: confirmed here, tentative saved; contractor "none" vs "Sample Survey"']);
+  assert.deepEqual(scheduleDifferences(record.document, server), ['Site layout and stakes: confirmed here, tentative in saved copy; contractor "none" vs "Sample Survey"']);
   // More edits while in conflict stay on the device.
   record = editLocal(record, { kind: 'setComplete', taskId: 'site-layout', complete: true }, newId);
   assert.equal(record.saveState, 'conflict');
@@ -147,4 +150,76 @@ test('a refused save is kept on the device and not retried', () => {
   assert.equal(record.retryScheduled, false);
   assert.match(scheduleSaveText(record), /refused this save: This requestId was already used for a different request\. Your edits are still on this device\./);
   assert.equal(taskById(record.document, 'slab').durationDays, 2);
+});
+
+test('regression: a refused save recovers on the next edit with a fresh requestId', () => {
+  const newId = ids();
+  let record = localFromServer('SYN-JOB-1', { revision: 1, document: base });
+  record = editLocal(record, { kind: 'setDuration', taskId: 'slab', durationDays: 2 }, newId);
+  record = applySaveRefused(markSending(record), { code: 'invalid_input', message: 'schedule: bad.' });
+  assert.equal(record.saveState, 'refused');
+  assert.equal(nextSave(record), null);
+  record = editLocal(record, { kind: 'setDuration', taskId: 'slab', durationDays: 3 }, newId);
+  assert.equal(record.saveState, 'local');
+  assert.equal(record.refusal, null);
+  assert.equal(record.pending!.submitted, false);
+  assert.equal(record.pending!.sentOnce, false);
+  const send = nextSave(record)!;
+  assert.equal(send.requestId, 'req-2');
+  assert.equal(send.baseRevision, 1);
+  assert.equal(taskById(send.schedule, 'slab').durationDays, 3);
+  // Later saves work normally again.
+  record = applySaveAccepted(markSending(record), { requestId: 'req-2', revision: 2, schedule: send.schedule }, newId);
+  assert.equal(record.saveState, 'synced');
+});
+
+test('regression: Send again after a refusal uses a new requestId without another edit', () => {
+  const newId = ids();
+  let record = localFromServer('SYN-JOB-1', { revision: 1, document: base });
+  record = editLocal(record, { kind: 'setDuration', taskId: 'slab', durationDays: 2 }, newId);
+  record = applySaveRefused(markSending(record), { code: 'request_id_reused', message: 'reused.' });
+  const retried = retryAfterRefusal(record, newId);
+  assert.equal(retried.saveState, 'local');
+  assert.equal(nextSave(retried)!.requestId, 'req-2');
+  assert.equal(taskById(nextSave(retried)!.schedule, 'slab').durationDays, 2);
+  assert.equal(retryAfterRefusal(retried, newId), retried, 'only a refused record changes');
+});
+
+test('regression: after an unknown outcome is reconciled, a new edit gets a new requestId; an unchanged resend keeps the old one', () => {
+  const newId = ids();
+  let record = localFromServer('SYN-JOB-1', { revision: 7, document: base });
+  record = editLocal(record, { kind: 'setDuration', taskId: 'framing', durationDays: 9 }, newId);
+  record = applySaveUnknown(markSending(record), { retryScheduled: true });
+  const sentBody = structuredClone(record.pending!.document);
+  record = reconcileAfterUnknown(record, { revision: 7, document: base, history: [] }, newId);
+  assert.equal(record.saveState, 'local');
+  // Unchanged: the same requestId is resent with exactly the same body.
+  assert.equal(nextSave(record)!.requestId, 'req-1');
+  assert.deepEqual(nextSave(record)!.schedule, sentBody);
+  // A new edit before the resend: the old requestId is never reused with a different body.
+  const edited = editLocal(record, { kind: 'setDuration', taskId: 'roofing', durationDays: 4 }, newId);
+  const send = nextSave(edited)!;
+  assert.equal(send.requestId, 'req-2');
+  assert.equal(taskById(send.schedule, 'framing').durationDays, 9);
+  assert.equal(taskById(send.schedule, 'roofing').durationDays, 4);
+  assert.equal(edited.pending!.sentOnce, false);
+  // An edit that leaves the document identical to the sent body keeps the original request.
+  const back = editLocal(record, { kind: 'setDuration', taskId: 'framing', durationDays: 9 }, newId);
+  assert.equal(nextSave(back)!.requestId, 'req-1');
+});
+
+test('a record left sending by a closed page reloads as uncertain, so the server is read before any resend', () => {
+  const newId = ids();
+  let record = localFromServer('SYN-JOB-1', { revision: 2, document: base });
+  record = markSending(editLocal(record, { kind: 'setDuration', taskId: 'slab', durationDays: 2 }, newId));
+  const reloaded = recoverAfterReload(JSON.parse(JSON.stringify(record)));
+  assert.equal(reloaded.saveState, 'uncertain');
+  assert.equal(nextSave(reloaded), null);
+  assert.equal(recoverAfterReload(localFromServer('SYN-JOB-1', { revision: 2, document: base })).saveState, 'synced');
+});
+
+test('a schedule started on the device is created by its first save (baseRevision 0)', () => {
+  const record = localFromNewSchedule('SYN-JOB-1', base, ids());
+  assert.equal(record.saveState, 'local');
+  assert.deepEqual([nextSave(record)!.requestId, nextSave(record)!.baseRevision], ['req-1', 0]);
 });

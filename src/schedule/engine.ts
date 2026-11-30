@@ -4,6 +4,8 @@
  *
  * Rescheduling rule: when a confirmed task's start date changes, directly or because an upstream task moved, the
  * task keeps its assigned contractor and becomes tentative (`confirmed = false`) until the new date is confirmed.
+ * Each confirmed task records the start it was confirmed for (`confirmedForStart`), so the rule holds for any
+ * document, including one sent whole by a device or an agent, without trusting the sender.
  */
 import {
   addWorkdays,
@@ -17,6 +19,7 @@ import {
   maxNameLength,
   nextWorkdayOnOrAfter,
   ScheduleError,
+  shortDateLabel,
   taskById,
   type IsoDate,
   type ScheduleDocument,
@@ -45,7 +48,14 @@ export type ScheduleEdit =
    * Sets predecessor and lag together. `scheduleMode` is explicit: `dependency` returns a pinned task to following
    * its predecessor; `pinned` keeps the firm start and only records the link.
    */
-  | { kind: 'link'; taskId: string; predecessorId: string | null; lagDays: number; scheduleMode: ScheduleMode }
+  | {
+      kind: 'link';
+      taskId: string;
+      /** The task to follow, null to follow the job start, or left out to keep the current predecessor. */
+      predecessorId?: string | null;
+      lagDays: number;
+      scheduleMode: ScheduleMode;
+    }
   /** `dependency` releases a pin; `pinned` fixes the task at its current start. */
   | { kind: 'setScheduleMode'; taskId: string; scheduleMode: ScheduleMode }
   | { kind: 'setConfirmed'; taskId: string; confirmed: boolean }
@@ -94,10 +104,10 @@ function requireNoCycle(tasks: readonly ScheduleTask[]) {
 }
 
 /**
- * Recalculate every start and finish. When `previous` is given, a confirmed task whose start changed becomes
- * tentative; its assigned contractor is kept.
+ * Recalculate every start and finish. A confirmed task stays confirmed only while its start equals the start it was
+ * confirmed for; otherwise it becomes tentative and keeps its assigned contractor. An undated task is never confirmed.
  */
-export function recalculate(document: ScheduleDocument, previous?: ScheduleDocument): ScheduleDocument {
+export function recalculate(document: ScheduleDocument): ScheduleDocument {
   requireNoCycle(document.tasks);
   const next = structuredClone(document);
   const byId = new Map(next.tasks.map((task) => [task.taskId, task]));
@@ -122,12 +132,9 @@ export function recalculate(document: ScheduleDocument, previous?: ScheduleDocum
   };
   for (const task of next.tasks) place(task);
 
-  if (previous) {
-    const before = new Map(previous.tasks.map((task) => [task.taskId, task]));
-    for (const task of next.tasks) {
-      const prior = before.get(task.taskId);
-      if (prior && prior.confirmed && task.confirmed && prior.start !== task.start) task.confirmed = false;
-    }
+  for (const task of next.tasks) {
+    if (task.confirmed && (task.start === null || task.confirmedForStart !== task.start)) task.confirmed = false;
+    if (!task.confirmed) task.confirmedForStart = null;
   }
   return next;
 }
@@ -211,19 +218,30 @@ export function applyScheduleEdit(document: ScheduleDocument, edit: ScheduleEdit
       const task = taskById(draft, edit.taskId);
       const start = requireDated(task);
       const finish = requireDate(edit.finish, 'finish');
-      task.durationDays = requireDuration(durationBetween(start, finish));
+      const durationDays = requireDuration(durationBetween(start, finish));
+      const reachable = finishFor(start, durationDays);
+      if (reachable !== finish) {
+        throw new ScheduleError(
+          'finish_not_workday',
+          `${shortDateLabel(finish)} is a weekend. A finish must be a workday (Monday to Friday), such as ${shortDateLabel(reachable)}. Nothing was changed.`,
+          { finish, nearestWorkdayFinish: reachable },
+        );
+      }
+      task.durationDays = durationDays;
       break;
     }
     case 'link': {
       const task = taskById(draft, edit.taskId);
       const mode = requireMode(edit.scheduleMode);
-      if (edit.predecessorId !== null) {
-        if (edit.predecessorId === task.taskId) throw new ScheduleError('self_predecessor', 'A task cannot follow itself.', { taskId: task.taskId });
-        if (!draft.tasks.some((candidate) => candidate.taskId === edit.predecessorId)) {
-          throw new ScheduleError('unknown_predecessor', `This schedule has no task ${edit.predecessorId}.`, { predecessorId: edit.predecessorId });
+      const predecessorId = edit.predecessorId === undefined ? task.predecessorId : edit.predecessorId;
+      if (predecessorId !== null) {
+        if (typeof predecessorId !== 'string') throw new ScheduleError('unknown_predecessor', 'The predecessor must be a task ID or null.');
+        if (predecessorId === task.taskId) throw new ScheduleError('self_predecessor', 'A task cannot follow itself.', { taskId: task.taskId });
+        if (!draft.tasks.some((candidate) => candidate.taskId === predecessorId)) {
+          throw new ScheduleError('unknown_predecessor', `This schedule has no task ${predecessorId}.`, { predecessorId });
         }
       }
-      task.predecessorId = edit.predecessorId;
+      task.predecessorId = predecessorId;
       task.lagDays = requireLag(edit.lagDays);
       if (mode === 'dependency') {
         task.scheduleMode = 'dependency';
@@ -250,6 +268,8 @@ export function applyScheduleEdit(document: ScheduleDocument, edit: ScheduleEdit
       const task = taskById(draft, edit.taskId);
       if (edit.confirmed) requireDated(task);
       task.confirmed = edit.confirmed === true;
+      // Confirmation is for this exact start. Any later move makes the task tentative again.
+      task.confirmedForStart = task.confirmed ? task.start : null;
       break;
     }
     case 'assign': {
@@ -291,6 +311,7 @@ export function applyScheduleEdit(document: ScheduleDocument, edit: ScheduleEdit
         finish: null,
         assignedContact: '',
         confirmed: false,
+        confirmedForStart: null,
         complete: false,
       };
       // Keep phase order: a new task goes after the last task of its phase.
@@ -319,7 +340,7 @@ export function applyScheduleEdit(document: ScheduleDocument, edit: ScheduleEdit
     default:
       throw new ScheduleError('invalid_edit', 'That is not a schedule edit.');
   }
-  return recalculate(draft, document);
+  return recalculate(draft);
 }
 
 /** Tasks a person still needs to confirm: dated, open, and not confirmed. */

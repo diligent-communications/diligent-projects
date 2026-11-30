@@ -76,7 +76,7 @@ export function scheduleHttpStatus(answer: ScheduleOperationAnswer): number {
 // Input schemas: the same JSON Schema subset as the Estimate catalog.
 
 export type FieldSchema =
-  | { type: 'string'; description: string; pattern?: string; minLength?: number; maxLength?: number; enum?: string[] }
+  | { type: 'string'; description: string; pattern?: string; minLength?: number; maxLength?: number; enum?: string[]; nullable?: boolean }
   | { type: 'integer'; description: string; minimum?: number; nullable?: boolean }
   | { type: 'object'; description: string };
 
@@ -87,7 +87,7 @@ const datePattern = '^\\d{4}-\\d{2}-\\d{2}$';
 
 const jobIdField: FieldSchema = { type: 'string', pattern: idPattern, description: 'Job record ID, such as SYN-JOB-1.' };
 const taskIdField: FieldSchema = { type: 'string', pattern: idPattern, description: 'Schedule task ID, such as framing. Task IDs never change.' };
-const baseRevisionField: FieldSchema = {
+const baseRevisionField: Extract<FieldSchema, { type: 'integer' }> = {
   type: 'integer',
   minimum: 1,
   description: 'Saved schedule revision this change is based on. A write against an older revision is refused with stale_base_revision and changes nothing.',
@@ -97,7 +97,7 @@ const requestIdField: FieldSchema = {
   pattern: idPattern,
   description: 'Idempotency key. Sending the same request again with the same requestId returns the original saved result; reusing it for a different request is refused with request_id_reused.',
 };
-const dateField = (description: string): FieldSchema => ({ type: 'string', pattern: datePattern, description });
+const dateField = (description: string): Extract<FieldSchema, { type: 'string' }> => ({ type: 'string', pattern: datePattern, description });
 
 function writeFields(extra: Record<string, FieldSchema>): Record<string, FieldSchema> {
   return { jobId: jobIdField, baseRevision: baseRevisionField, requestId: requestIdField, ...extra };
@@ -108,9 +108,9 @@ const writeRequired = ['jobId', 'baseRevision', 'requestId'];
 export function jsonSchema(input: InputSchema): Record<string, unknown> {
   const properties: Record<string, unknown> = {};
   for (const [name, field] of Object.entries(input.properties)) {
-    if (field.type === 'integer') {
+    if (field.type === 'integer' || field.type === 'string') {
       const { nullable, ...rest } = field;
-      properties[name] = nullable ? { ...rest, type: ['integer', 'null'] } : rest;
+      properties[name] = nullable ? { ...rest, type: [field.type, 'null'] } : rest;
     } else {
       properties[name] = field;
     }
@@ -139,6 +139,10 @@ function validateInput(definition: ScheduleOperationDefinition, raw: unknown): R
     const value = input[name];
     if (value === undefined) continue;
     if (field.type === 'string') {
+      if (value === null) {
+        if (!field.nullable) invalid(name, 'must be a string');
+        continue;
+      }
       if (typeof value !== 'string') invalid(name, 'must be a string');
       if (field.minLength != null && value.length < field.minLength) invalid(name, `must be at least ${field.minLength} characters`);
       if (field.maxLength != null && value.length > field.maxLength) invalid(name, `must be at most ${field.maxLength} characters`);
@@ -412,8 +416,13 @@ export const scheduleOperations: readonly ScheduleOperationDefinition[] = [
     revisioned: true,
     app: 'Schedule: Job start date',
     appRoutes: [],
-    input: { properties: writeFields({ anchorDate: dateField('Job start date, YYYY-MM-DD.') }), required: [...writeRequired, 'anchorDate'] },
-    run: (context, input) => editWrite(context, 'schedule.anchor.set', input, { kind: 'setAnchor', anchorDate: input.anchorDate as string }),
+    input: {
+      properties: writeFields({
+        anchorDate: { ...dateField('Job start date, YYYY-MM-DD, or null to clear it. Clearing leaves tasks that follow the job start undated and tentative.'), nullable: true },
+      }),
+      required: [...writeRequired, 'anchorDate'],
+    },
+    run: (context, input) => editWrite(context, 'schedule.anchor.set', input, { kind: 'setAnchor', anchorDate: input.anchorDate as string | null }),
   },
   taskWrite(
     'schedule.task.start',
@@ -445,10 +454,15 @@ export const scheduleOperations: readonly ScheduleOperationDefinition[] = [
   taskWrite(
     'schedule.task.link',
     'Set a task predecessor and lag',
-    'Set what a task follows and the lag in workdays (negative overlaps). scheduleMode is required so a firm date is never released by accident: dependency makes the task follow this link, pinned keeps its firm start. A link that would make a loop is refused with dependency_cycle and nothing changes.',
-    'Schedule sheet After',
+    'Set what a task follows and the lag in workdays (negative overlaps). predecessorTaskId: a task ID to follow it, null to follow the job start date, or leave it out to keep the current predecessor (for example when changing only lagDays). scheduleMode is required so a firm date is never released by accident: dependency makes the task follow this link, pinned keeps its firm start. A link that would make a loop is refused with dependency_cycle and nothing changes.',
+    'Schedule sheet After and lag',
     {
-      predecessorTaskId: { type: 'string', pattern: idPattern, description: 'Task this one follows. Leave it out to follow the job start date.' },
+      predecessorTaskId: {
+        type: 'string',
+        pattern: idPattern,
+        nullable: true,
+        description: 'Task this one follows, null to follow the job start date, or leave it out to keep the current predecessor.',
+      },
       lagDays: { type: 'integer', minimum: -250, description: 'Workdays after the predecessor finishes, -250 to 250. 0 starts the next workday.' },
       scheduleMode: scheduleModeField,
     },
@@ -456,7 +470,8 @@ export const scheduleOperations: readonly ScheduleOperationDefinition[] = [
     (input) => ({
       kind: 'link',
       taskId: input.taskId as string,
-      predecessorId: typeof input.predecessorTaskId === 'string' ? input.predecessorTaskId : null,
+      // Omitted keeps the current predecessor; an explicit null unlinks.
+      ...(input.predecessorTaskId === undefined ? {} : { predecessorId: input.predecessorTaskId as string | null }),
       lagDays: input.lagDays as number,
       scheduleMode: input.scheduleMode as 'pinned' | 'dependency',
     }),
@@ -465,7 +480,7 @@ export const scheduleOperations: readonly ScheduleOperationDefinition[] = [
     'schedule.task.mode',
     'Pin or release a task',
     'pinned fixes the task at its current start date; dependency releases a pin so the task follows its predecessor and lag again.',
-    'Schedule sheet pin',
+    'Schedule sheet Pin and Unpin buttons',
     { scheduleMode: scheduleModeField },
     ['scheduleMode'],
     (input) => ({ kind: 'setScheduleMode', taskId: input.taskId as string, scheduleMode: input.scheduleMode as 'pinned' | 'dependency' }),
@@ -501,7 +516,7 @@ export const scheduleOperations: readonly ScheduleOperationDefinition[] = [
     'schedule.task.rename',
     'Rename a task',
     'Rename a task. Its ID, dates and links stay.',
-    appSheet,
+    'Schedule sheet task name',
     { name: { type: 'string', minLength: 1, maxLength: 160, description: 'Task name.' } },
     ['name'],
     (input) => ({ kind: 'rename', taskId: input.taskId as string, name: input.name as string }),
@@ -513,7 +528,7 @@ export const scheduleOperations: readonly ScheduleOperationDefinition[] = [
     description: 'Add a dependency-driven task to a phase. It starts tentative and unassigned.',
     access: 'write',
     revisioned: true,
-    app: appSheet,
+    app: 'Schedule sheet Add task',
     appRoutes: [],
     input: {
       properties: writeFields({
@@ -542,7 +557,7 @@ export const scheduleOperations: readonly ScheduleOperationDefinition[] = [
     'schedule.task.remove',
     'Remove a task',
     'Remove a task. Refused with task_has_successors while other tasks follow it.',
-    appSheet,
+    'Schedule sheet Remove',
     {},
     [],
     (input) => ({ kind: 'removeTask', taskId: input.taskId as string }),
@@ -551,33 +566,49 @@ export const scheduleOperations: readonly ScheduleOperationDefinition[] = [
     name: 'schedule.save',
     tool: 'schedule_save',
     title: 'Save a whole schedule',
-    description: 'Save a whole schedule document, as the app does when it syncs device edits. The server checks every invariant, refuses loops, and recalculates dates; a confirmed task whose sent dates do not match the recalculation becomes tentative.',
+    description:
+      'Save a whole schedule document, as the app does when it syncs device edits. The server checks every invariant (exact fields only, non-empty task names, no confirmed undated task), refuses loops, and recalculates dates. A task stays confirmed only when its recalculated start equals its confirmedForStart, the start the contractor confirmed; any other confirmed task becomes tentative, and moves[] reports it against the saved revision. baseRevision 0 creates the schedule from this document (refused with stale_base_revision when one already exists).',
     access: 'write',
     revisioned: true,
     app: 'Schedule sync from this device',
     appRoutes: [],
-    input: { properties: writeFields({ schedule: { type: 'object', description: 'The full schedule document.' } }), required: [...writeRequired, 'schedule'] },
+    input: {
+      properties: writeFields({
+        baseRevision: { ...baseRevisionField, minimum: 0, description: `${baseRevisionField.description} Use 0 to create a schedule from this document.` },
+        schedule: { type: 'object', description: 'The full schedule document.' },
+      }),
+      required: [...writeRequired, 'schedule'],
+    },
     run(context, input) {
       const jobId = input.jobId as string;
       const problem = documentProblem(jobId, input.schedule);
       if (problem) invalid('schedule', problem);
       const sent = input.schedule as ScheduleDocument;
-      const applied = context.store.apply(
-        jobId,
-        {
-          requestId: input.requestId as string,
-          baseRevision: input.baseRevision as number,
-          contentHash: requestHash('schedule.save', input, context.actor),
-          meta: { actor: context.actor, operation: 'schedule.save', at: context.now() },
-        },
-        () => {
-          try {
-            return recalculate(sent, sent);
-          } catch (error) {
-            return scheduleFailure(error);
-          }
-        },
-      );
+      const build = () => {
+        try {
+          return recalculate(sent);
+        } catch (error) {
+          return scheduleFailure(error);
+        }
+      };
+      const request = {
+        requestId: input.requestId as string,
+        contentHash: requestHash('schedule.save', input, context.actor),
+        meta: { actor: context.actor, operation: 'schedule.save', at: context.now() },
+      };
+      if (input.baseRevision === 0) {
+        const created = context.store.create(jobId, request, build);
+        if (created.status === 'rejected' && created.reason === 'schedule_exists') {
+          const current = readOrThrow(context.store, jobId);
+          throw new OperationFailure(
+            'stale_base_revision',
+            `Job ${jobId} already has a saved schedule at revision ${current.revision}. Nothing was saved. Read it and choose which copy to keep.`,
+            { baseRevision: 0, serverRevision: current.revision },
+          );
+        }
+        return writeAnswer(context.store, jobId, created, input);
+      }
+      const applied = context.store.apply(jobId, { ...request, baseRevision: input.baseRevision as number }, build);
       return writeAnswer(context.store, jobId, applied, input);
     },
   },
@@ -604,6 +635,17 @@ export function scheduleCatalogView() {
   }));
 }
 
+/** The actor shape shared with the Estimate catalog: `{ kind: 'person' | 'agent', label?: string }`, label up to 120 characters. */
+export function validScheduleActor(value: unknown): ScheduleActor | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const actor = value as Record<string, unknown>;
+  if (actor.kind !== 'person' && actor.kind !== 'agent') return null;
+  if (Object.keys(actor).some((key) => key !== 'kind' && key !== 'label')) return null;
+  if (actor.label === undefined) return { kind: actor.kind };
+  if (typeof actor.label !== 'string' || actor.label.length > 120) return null;
+  return actor.label.trim() === '' ? { kind: actor.kind } : { kind: actor.kind, label: actor.label };
+}
+
 /** Run one Schedule operation. HTTP, CLI and MCP all end here once wired. */
 export function runScheduleOperation(
   store: ScheduleStore,
@@ -616,11 +658,15 @@ export function runScheduleOperation(
   if (!definition) {
     return { ok: false, operation: name, error: { code: 'unknown_operation', message: `There is no schedule operation named ${name}.` } };
   }
+  const checkedActor = validScheduleActor(actor);
+  if (!checkedActor) {
+    return { ok: false, operation: definition.name, error: { code: 'invalid_input', message: 'actor must be { kind: "person" | "agent", label?: text up to 120 characters }.', details: { field: 'actor' } } };
+  }
   try {
     const input = validateInput(definition, rawInput ?? {});
     const context: ScheduleOperationContext = {
       store,
-      actor,
+      actor: checkedActor,
       now: clock.now ?? (() => new Date().toISOString()),
       today: clock.today ?? (() => localToday()),
     };

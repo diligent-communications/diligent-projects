@@ -8,7 +8,10 @@
  *   already landed, converge without sending again. Retry with the same requestId only when the server is still on
  *   the same base revision. Anything else becomes a conflict, never an overwrite.
  * - Edits made while a save is in flight or unresolved are coalesced on the device and sent as one later save.
+ * - A requestId is bound to exactly one body. Once a body has been sent, any different body gets a new requestId.
+ * - A refused save never dead-ends the device: the next edit (or Send again) starts a fresh save.
  * - Status text says "will retry" only when a retry is actually scheduled.
+ * - A brand-new schedule started on the device has baseRevision 0 and is created by its first save.
  */
 import { applyScheduleEdit, type ScheduleEdit } from './engine.ts';
 import { shortDateLabel, type ScheduleDocument } from './model.ts';
@@ -30,9 +33,15 @@ export type ScheduleSaveState =
 export type PendingScheduleSave = {
   requestId: string;
   baseRevision: number;
-  /** Exactly what was (or will be) sent with this requestId. It never changes once submitted. */
+  /** Exactly what was (or will be) sent with this requestId. It never changes once it has been sent. */
   document: ScheduleDocument;
+  /** True while the request is in flight or its outcome is unknown. */
   submitted: boolean;
+  /**
+   * True once this requestId has left the device at least once. The server may hold it with this exact body, so the
+   * body is frozen: a resend uses the same body, and a different body needs a new requestId.
+   */
+  sentOnce: boolean;
 };
 
 export type LocalSchedule = {
@@ -90,26 +99,67 @@ export function editLocal(record: LocalSchedule, edit: ScheduleEdit, newId: IdSo
   return withLocalDocument(record, document, newId);
 }
 
+function freshPending(baseRevision: number, document: ScheduleDocument, newId: IdSource): PendingScheduleSave {
+  return { requestId: newId(), baseRevision, document: structuredClone(document), submitted: false, sentOnce: false };
+}
+
 export function withLocalDocument(record: LocalSchedule, document: ScheduleDocument, newId: IdSource = defaultId): LocalSchedule {
-  // A submitted request is frozen; later edits wait on the device and go in the next save.
+  // A refused save is finished: nothing was written. A new edit starts a fresh save with a new requestId.
+  if (record.saveState === 'refused') {
+    return { ...record, document, pending: freshPending(record.baseRevision, document, newId), saveState: 'local', retryScheduled: false, refusal: null };
+  }
+  // In flight or unknown: the sent body is frozen; later edits wait on the device and go in the next save.
   if (record.pending?.submitted) return { ...record, document };
-  const pending: PendingScheduleSave = record.pending
-    ? { ...record.pending, document: structuredClone(document) }
-    : { requestId: newId(), baseRevision: record.baseRevision, document: structuredClone(document), submitted: false };
-  const keep = record.saveState === 'conflict' || record.saveState === 'refused';
-  return { ...record, document, pending, saveState: keep ? record.saveState : 'local' };
+  // During a conflict the person must choose first. Both copies stay as they are; the device copy keeps the edit.
+  if (record.saveState === 'conflict') return { ...record, document };
+  let pending: PendingScheduleSave;
+  if (!record.pending) pending = freshPending(record.baseRevision, document, newId);
+  else if (!record.pending.sentOnce) pending = { ...record.pending, document: structuredClone(document) };
+  // This requestId already left the device with another body. Never send it again with a different one.
+  else if (same(record.pending.document, document)) pending = record.pending;
+  else pending = freshPending(record.pending.baseRevision, document, newId);
+  return { ...record, document, pending, saveState: 'local' };
+}
+
+/** A schedule just started on this device from a template. Its first save creates it on the server. */
+export function localFromNewSchedule(jobId: string, document: ScheduleDocument, newId: IdSource = defaultId): LocalSchedule {
+  return {
+    jobId,
+    document: structuredClone(document),
+    baseRevision: 0,
+    pending: freshPending(0, document, newId),
+    conflict: null,
+    saveState: 'local',
+    retryScheduled: false,
+    refusal: null,
+  };
+}
+
+/** After a refusal, send the device copy again as a new save (new requestId) without making another edit first. */
+export function retryAfterRefusal(record: LocalSchedule, newId: IdSource = defaultId): LocalSchedule {
+  if (record.saveState !== 'refused') return record;
+  return { ...record, pending: freshPending(record.baseRevision, record.document, newId), saveState: 'local', retryScheduled: false, refusal: null };
+}
+
+/**
+ * A record read back from device storage after a reload or crash. A save that was `sending` when the page closed
+ * has an unknown outcome: it becomes `uncertain`, so the server is checked before anything is sent again.
+ */
+export function recoverAfterReload(record: LocalSchedule): LocalSchedule {
+  if (record.saveState === 'sending') return { ...record, saveState: 'uncertain', retryScheduled: false };
+  return { ...record, retryScheduled: false };
 }
 
 /** The save to send now, or null when there is nothing to send or the server must be checked first. */
 export function nextSave(record: LocalSchedule): { requestId: string; baseRevision: number; schedule: ScheduleDocument } | null {
   if (!record.pending || record.conflict) return null;
-  if (record.saveState === 'uncertain' || record.saveState === 'refused' || record.saveState === 'sending') return null;
+  if (record.saveState !== 'local') return null;
   return { requestId: record.pending.requestId, baseRevision: record.pending.baseRevision, schedule: structuredClone(record.pending.document) };
 }
 
 export function markSending(record: LocalSchedule): LocalSchedule {
   if (!record.pending) return record;
-  return { ...record, pending: { ...record.pending, submitted: true }, saveState: 'sending', retryScheduled: false };
+  return { ...record, pending: { ...record.pending, submitted: true, sentOnce: true }, saveState: 'sending', retryScheduled: false };
 }
 
 export function applySaveAccepted(
@@ -126,7 +176,7 @@ export function applySaveAccepted(
   return {
     ...record,
     baseRevision: ack.revision,
-    pending: { requestId: newId(), baseRevision: ack.revision, document: structuredClone(record.document), submitted: false },
+    pending: freshPending(ack.revision, record.document, newId),
     conflict: null,
     saveState: 'local',
     retryScheduled: false,
@@ -189,7 +239,7 @@ export function keepDeviceCopy(record: LocalSchedule, newId: IdSource = defaultI
   return {
     ...record,
     baseRevision: base,
-    pending: { requestId: newId(), baseRevision: base, document: structuredClone(record.document), submitted: false },
+    pending: freshPending(base, record.document, newId),
     conflict: null,
     saveState: 'local',
     retryScheduled: false,
@@ -226,7 +276,8 @@ export function scheduleDifferences(device: ScheduleDocument, server: ScheduleDo
     const parts: string[] = [];
     if (task.start !== other.start) parts.push(`start ${shortDateLabel(task.start)} vs ${shortDateLabel(other.start)}`);
     if (task.durationDays !== other.durationDays) parts.push(`${task.durationDays} vs ${other.durationDays} days`);
-    if (task.confirmed !== other.confirmed) parts.push(task.confirmed ? 'confirmed here, tentative saved' : 'tentative here, confirmed saved');
+    if (task.confirmed !== other.confirmed) parts.push(task.confirmed ? 'confirmed here, tentative in saved copy' : 'tentative here, confirmed in saved copy');
+    if (task.scheduleMode !== other.scheduleMode) parts.push(task.scheduleMode === 'pinned' ? 'pinned here' : 'pinned in saved copy');
     if (task.assignedContact !== other.assignedContact) parts.push(`contractor "${task.assignedContact || 'none'}" vs "${other.assignedContact || 'none'}"`);
     if (task.complete !== other.complete) parts.push(task.complete ? 'done here' : 'done in saved copy');
     if (task.name !== other.name) parts.push(`renamed "${other.name}"`);
@@ -253,6 +304,6 @@ export function scheduleSaveText(record: LocalSchedule): string {
     case 'conflict':
       return `Someone else saved revision ${record.conflict?.serverRevision ?? '?'}. Your edits are still on this device and were not sent. Choose which copy to keep.`;
     case 'refused':
-      return `The server refused this save: ${record.refusal?.message ?? 'no reason given'} Your edits are still on this device.`;
+      return `The server refused this save: ${record.refusal?.message ?? 'no reason given'} Your edits are still on this device. Fix the problem or send again.`;
   }
 }

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -233,4 +233,178 @@ test('a damaged store is reported and not replaced', () => {
   } finally {
     cleanup();
   }
+});
+
+test('regression: schedule.save makes a moved task tentative against the saved revision unless it was confirmed for the new start', () => {
+  const { run, cleanup } = setup();
+  try {
+    ok(run('schedule.start', { jobId: 'SYN-JOB-1', requestId: 's', anchorDate: '2027-03-01' }));
+    const confirmed = ok(run('schedule.task.confirmation', { jobId: 'SYN-JOB-1', baseRevision: 1, requestId: 'c', taskId: 'slab', status: 'confirmed' }));
+    const savedStart = task(confirmed, 'slab').start!;
+    assert.equal(task(confirmed, 'slab').confirmedForStart, savedStart);
+
+    // An agent moves pinnedStart and start together and leaves confirmed: true with the old confirmation.
+    const sneaky = structuredClone(confirmed.schedule);
+    const slab = sneaky.tasks.find((item) => item.taskId === 'slab')!;
+    Object.assign(slab, { scheduleMode: 'pinned', pinnedStart: '2027-05-03', start: '2027-05-03', finish: '2027-05-03' });
+    const moved = ok(run('schedule.save', { jobId: 'SYN-JOB-1', baseRevision: 2, requestId: 'save-1', schedule: sneaky }, agent));
+    assert.equal(task(moved, 'slab').start, '2027-05-03');
+    assert.equal(task(moved, 'slab').confirmed, false);
+    assert.equal(moved.moves.find((move) => move.taskId === 'slab')!.madeTentative, true);
+
+    // A device that moved the task and then re-confirmed it for the new date keeps the confirmation.
+    const reconfirmed = structuredClone(moved.schedule);
+    const again = reconfirmed.tasks.find((item) => item.taskId === 'slab')!;
+    Object.assign(again, { pinnedStart: '2027-05-10', start: '2027-05-10', finish: '2027-05-10', confirmed: true, confirmedForStart: '2027-05-10' });
+    const kept = ok(run('schedule.save', { jobId: 'SYN-JOB-1', baseRevision: 3, requestId: 'save-2', schedule: reconfirmed }));
+    assert.deepEqual([task(kept, 'slab').start, task(kept, 'slab').confirmed, task(kept, 'slab').confirmedForStart], ['2027-05-10', true, '2027-05-10']);
+    assert.equal(kept.moves.find((move) => move.taskId === 'slab')!.madeTentative, false);
+
+    // An upstream duration change sent with matching downstream dates still makes the moved downstream task tentative.
+    const upstream = structuredClone(kept.schedule);
+    upstream.tasks.find((item) => item.taskId === 'framing')!.confirmed = true;
+    upstream.tasks.find((item) => item.taskId === 'framing')!.confirmedForStart = kept.schedule.tasks.find((item) => item.taskId === 'framing')!.start;
+    const withFraming = ok(run('schedule.save', { jobId: 'SYN-JOB-1', baseRevision: 4, requestId: 'save-3', schedule: upstream }));
+    assert.equal(task(withFraming, 'framing').confirmed, true);
+    const shifted = structuredClone(withFraming.schedule);
+    shifted.tasks.find((item) => item.taskId === 'slab')!.durationDays = 4;
+    const framing = shifted.tasks.find((item) => item.taskId === 'framing')!;
+    framing.start = '2027-05-22';
+    const afterShift = ok(run('schedule.save', { jobId: 'SYN-JOB-1', baseRevision: 5, requestId: 'save-4', schedule: shifted }));
+    assert.notEqual(task(afterShift, 'framing').start, task(withFraming, 'framing').start);
+    assert.equal(task(afterShift, 'framing').confirmed, false);
+  } finally {
+    cleanup();
+  }
+});
+
+test('regression: schedule.save rejects a confirmed undated task, empty names and unknown fields', () => {
+  const { run, store, cleanup } = setup();
+  try {
+    const started = ok(run('schedule.start', { jobId: 'SYN-JOB-1', requestId: 's' }));
+    const undated = structuredClone(started.schedule);
+    undated.tasks.find((item) => item.taskId === 'slab')!.confirmed = true;
+    const refusedUndated = refused(run('schedule.save', { jobId: 'SYN-JOB-1', baseRevision: 1, requestId: 'a', schedule: undated }));
+    assert.equal(refusedUndated.code, 'invalid_input');
+    assert.match(refusedUndated.message, /no date, so it cannot be confirmed/);
+    const blank = structuredClone(started.schedule);
+    blank.tasks[0]!.name = '';
+    assert.equal(refused(run('schedule.save', { jobId: 'SYN-JOB-1', baseRevision: 1, requestId: 'b', schedule: blank })).code, 'invalid_input');
+    const extra = structuredClone(started.schedule) as unknown as { tasks: Record<string, unknown>[] };
+    extra.tasks[0]!.secret = true;
+    assert.match(refused(run('schedule.save', { jobId: 'SYN-JOB-1', baseRevision: 1, requestId: 'c', schedule: extra })).message, /unknown field secret/);
+    assert.equal(refused(run('schedule.save', { jobId: 'SYN-JOB-1', baseRevision: 1, requestId: 'd', schedule: started.schedule, note: 'x' })).code, 'invalid_input');
+    assert.equal(store.read('SYN-JOB-1')!.revision, 1);
+  } finally {
+    cleanup();
+  }
+});
+
+test('schedule.save with baseRevision 0 creates a schedule started on a device, and refuses when one exists', () => {
+  const { run, cleanup } = setup();
+  try {
+    const document = ok(run('schedule.start', { jobId: 'SYN-JOB-9', requestId: 'seed', anchorDate: '2027-03-01' })).schedule;
+    const fromDevice = { ...structuredClone(document), jobId: 'SYN-JOB-2' };
+    const created = ok(run('schedule.save', { jobId: 'SYN-JOB-2', baseRevision: 0, requestId: 'new-1', schedule: fromDevice }));
+    assert.equal(created.revision, 1);
+    assert.equal(ok(run('schedule.save', { jobId: 'SYN-JOB-2', baseRevision: 0, requestId: 'new-1', schedule: fromDevice })).replayed, true);
+    const exists = refused(run('schedule.save', { jobId: 'SYN-JOB-2', baseRevision: 0, requestId: 'new-2', schedule: fromDevice }));
+    assert.deepEqual([exists.code, exists.status, exists.details], ['stale_base_revision', 409, { baseRevision: 0, serverRevision: 1 }]);
+  } finally {
+    cleanup();
+  }
+});
+
+test('regression: schedule.anchor.set accepts null to clear the job start, like the sheet', () => {
+  const { run, cleanup } = setup();
+  try {
+    ok(run('schedule.start', { jobId: 'SYN-JOB-1', requestId: 's', anchorDate: '2027-03-01' }));
+    const cleared = ok(run('schedule.anchor.set', { jobId: 'SYN-JOB-1', baseRevision: 1, requestId: 'a', anchorDate: null }, agent));
+    assert.equal(cleared.schedule.anchorDate, null);
+    assert.equal(task(cleared, 'site-layout').start, null);
+    assert.equal(refused(run('schedule.anchor.set', { jobId: 'SYN-JOB-1', baseRevision: 2, requestId: 'b' })).details!.field, 'anchorDate');
+    assert.equal(refused(run('schedule.anchor.set', { jobId: 'SYN-JOB-1', baseRevision: 2, requestId: 'b', anchorDate: '2027-02-30' })).code, 'invalid_input');
+    const schema = scheduleCatalogView().find((operation) => operation.name === 'schedule.anchor.set')!.inputSchema as { properties: { anchorDate: { type: unknown } } };
+    assert.deepEqual(schema.properties.anchorDate.type, ['string', 'null']);
+  } finally {
+    cleanup();
+  }
+});
+
+test('regression: schedule.task.link keeps the predecessor when it is left out and unlinks on explicit null', () => {
+  const { run, cleanup } = setup();
+  try {
+    ok(run('schedule.start', { jobId: 'SYN-JOB-1', requestId: 's', anchorDate: '2027-03-01' }));
+    const lagOnly = ok(run('schedule.task.link', { jobId: 'SYN-JOB-1', baseRevision: 1, requestId: 'a', taskId: 'framing', lagDays: 1, scheduleMode: 'dependency' }, agent));
+    assert.deepEqual([task(lagOnly, 'framing').predecessorId, task(lagOnly, 'framing').lagDays], ['slab', 1]);
+    const unlinked = ok(run('schedule.task.link', { jobId: 'SYN-JOB-1', baseRevision: 2, requestId: 'b', taskId: 'framing', predecessorTaskId: null, lagDays: 0, scheduleMode: 'dependency' }, agent));
+    assert.equal(task(unlinked, 'framing').predecessorId, null);
+    assert.equal(task(unlinked, 'framing').start, '2027-03-01');
+  } finally {
+    cleanup();
+  }
+});
+
+test('regression: a weekend finish from an agent is refused, not accepted with a different date', () => {
+  const { run, store, cleanup } = setup();
+  try {
+    ok(run('schedule.start', { jobId: 'SYN-JOB-1', requestId: 's', anchorDate: '2027-03-01' }));
+    const weekend = refused(run('schedule.task.finish', { jobId: 'SYN-JOB-1', baseRevision: 1, requestId: 'f', taskId: 'excavation', finish: '2027-03-06' }, agent));
+    assert.deepEqual([weekend.code, weekend.status], ['finish_not_workday', 400]);
+    assert.equal(store.read('SYN-JOB-1')!.revision, 1);
+  } finally {
+    cleanup();
+  }
+});
+
+test('regression: prototype names such as constructor work as job and request IDs', () => {
+  const { run, store, cleanup } = setup();
+  try {
+    const started = ok(run('schedule.start', { jobId: 'constructor', requestId: 'toString', anchorDate: '2027-03-01' }));
+    assert.equal(started.revision, 1);
+    assert.equal(store.read('constructor')!.revision, 1);
+    assert.equal(refused(run('schedule.read', { jobId: 'toString' })).code, 'unknown_schedule');
+    assert.equal(refused(run('schedule.read', { jobId: 'hasOwnProperty' })).code, 'unknown_schedule');
+    // requestIds named like Object.prototype members are not falsely reported as reused.
+    const first = ok(run('schedule.task.duration', { jobId: 'constructor', baseRevision: 1, requestId: 'constructor', taskId: 'slab', durationDays: 2 }));
+    assert.equal(first.replayed, false);
+    const second = ok(run('schedule.task.duration', { jobId: 'constructor', baseRevision: 2, requestId: 'valueOf', taskId: 'slab', durationDays: 3 }));
+    assert.equal(second.revision, 3);
+    assert.equal(ok(run('schedule.task.duration', { jobId: 'constructor', baseRevision: 1, requestId: 'constructor', taskId: 'slab', durationDays: 2 })).replayed, true);
+    assert.equal(ok(run('schedule.read', { jobId: 'constructor', revision: 2 })).revision, 2);
+    ok(run('schedule.start', { jobId: 'SYN-JOB-2', requestId: 'constructor' }));
+  } finally {
+    cleanup();
+  }
+});
+
+test('actors use the shared shape { kind: person | agent, label? }; anything else is refused', () => {
+  const { store, cleanup } = setup();
+  try {
+    for (const actor of [{ kind: 'robot' }, { kind: 'agent', label: 7 }, { kind: 'agent', label: 'x'.repeat(121) }, { kind: 'person', extra: 1 }, null]) {
+      const answer = runScheduleOperation(store, 'schedule.templates', {}, actor as unknown as ScheduleActor, clock);
+      assert.equal(answer.ok, false, JSON.stringify(actor));
+    }
+    const started = runScheduleOperation(store, 'schedule.start', { jobId: 'SYN-JOB-1', requestId: 's' }, { kind: 'agent', label: '  ' }, clock);
+    assert.deepEqual(ok(started).history.actor, { kind: 'agent' });
+  } finally {
+    cleanup();
+  }
+});
+
+test('every app control named in the catalog exists on the Schedule screen', () => {
+  const screen = readFileSync(new URL('../src/schedule/ScheduleScreen.tsx', import.meta.url), 'utf8');
+  const workspace = readFileSync(new URL('../src/schedule/ScheduleWorkspace.tsx', import.meta.url), 'utf8');
+  const controls: Record<string, string[]> = {
+    'Schedule: Start schedule': ['Start schedule'],
+    'Schedule sheet Pin and Unpin buttons': ['aria-label={`Pin ', 'aria-label={`Unpin '],
+    'Schedule sheet Add task': ['+ Add task'],
+    'Schedule sheet task name': ['name`'],
+    'Schedule sheet Remove': ['aria-label={`Remove '],
+    'Schedule: Job start date': ['Job start date', 'Clear job start'],
+  };
+  for (const operation of scheduleOperations) {
+    for (const needle of controls[operation.app] ?? []) assert.ok(screen.includes(needle), `${operation.name}: ${needle}`);
+  }
+  assert.ok(workspace.includes('Keep my copy') && workspace.includes('Use saved copy'));
 });

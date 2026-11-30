@@ -35,6 +35,12 @@ export type ScheduleTask = {
   assignedContact: string;
   /** True when the assigned contractor confirmed the current date. A move to a new start date makes it false. */
   confirmed: boolean;
+  /**
+   * The exact start date that was confirmed, or null while tentative. A task stays confirmed only while its start
+   * equals this date, so any move (by any edit, device sync or agent save) makes it tentative until it is confirmed
+   * again for the new date.
+   */
+  confirmedForStart: IsoDate | null;
   complete: boolean;
 };
 
@@ -64,6 +70,7 @@ export type ScheduleErrorCode =
   | 'dependency_cycle'
   | 'task_undated'
   | 'finish_before_start'
+  | 'finish_not_workday'
   | 'self_predecessor'
   | 'invalid_mode'
   | 'invalid_task_id'
@@ -214,9 +221,37 @@ function wholeNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value);
 }
 
+const documentKeys = ['jobId', 'templateId', 'templateName', 'anchorDate', 'phases', 'tasks'] as const;
+const phaseKeys = ['phaseId', 'name'] as const;
+export const taskKeys = [
+  'taskId',
+  'phaseId',
+  'name',
+  'durationDays',
+  'predecessorId',
+  'lagDays',
+  'scheduleMode',
+  'pinnedStart',
+  'start',
+  'finish',
+  'assignedContact',
+  'confirmed',
+  'confirmedForStart',
+  'complete',
+] as const;
+
+/** The first key that is missing or not allowed, or null when the object has exactly these keys. */
+function keyProblem(value: Record<string, unknown>, keys: readonly string[], where: string): string | null {
+  for (const key of Object.keys(value)) if (!keys.includes(key)) return `${where} has an unknown field ${key}`;
+  for (const key of keys) if (!Object.hasOwn(value, key)) return `${where} is missing ${key}`;
+  return null;
+}
+
 /** The first problem with a saved or received schedule document, or null when it holds every schedule invariant. */
 export function documentProblem(jobId: string, value: unknown): string | null {
   if (!isRecord(value)) return 'schedule must be an object';
+  const documentKeysProblem = keyProblem(value, documentKeys, 'schedule');
+  if (documentKeysProblem) return documentKeysProblem;
   if (value.jobId !== jobId) return 'schedule.jobId must match the job';
   if (typeof value.templateId !== 'string' || typeof value.templateName !== 'string') return 'schedule needs its template';
   if (value.anchorDate !== null && !isIsoDate(value.anchorDate)) return 'schedule.anchorDate must be YYYY-MM-DD or null';
@@ -225,6 +260,8 @@ export function documentProblem(jobId: string, value: unknown): string | null {
   const phaseIds = new Set<string>();
   for (const phase of value.phases) {
     if (!isRecord(phase) || !isScheduleId(phase.phaseId)) return 'each phase needs a valid phaseId';
+    const phaseKeysProblem = keyProblem(phase, phaseKeys, `phase ${phase.phaseId}`);
+    if (phaseKeysProblem) return phaseKeysProblem;
     if (phaseIds.has(phase.phaseId)) return `phase ${phase.phaseId} is listed twice`;
     if (typeof phase.name !== 'string') return `phase ${phase.phaseId} needs a name`;
     phaseIds.add(phase.phaseId);
@@ -233,12 +270,14 @@ export function documentProblem(jobId: string, value: unknown): string | null {
   for (const task of value.tasks) {
     if (!isRecord(task) || !isScheduleId(task.taskId)) return 'each task needs a valid taskId';
     if (taskIds.has(task.taskId)) return `task ${task.taskId} is listed twice`;
+    const taskKeysProblem = keyProblem(task, taskKeys, `task ${task.taskId}`);
+    if (taskKeysProblem) return taskKeysProblem;
     taskIds.add(task.taskId);
   }
   for (const task of value.tasks as Record<string, unknown>[]) {
     const id = task.taskId as string;
     if (typeof task.phaseId !== 'string' || !phaseIds.has(task.phaseId)) return `task ${id} phase is not in this schedule`;
-    if (typeof task.name !== 'string' || task.name.length > maxNameLength) return `task ${id} name must be text up to ${maxNameLength} characters`;
+    if (typeof task.name !== 'string' || task.name.trim() === '' || task.name.length > maxNameLength) return `task ${id} name must be 1 to ${maxNameLength} characters`;
     if (!wholeNumber(task.durationDays) || task.durationDays < 1 || task.durationDays > maxDurationDays) return `task ${id} durationDays must be 1 to ${maxDurationDays}`;
     if (!wholeNumber(task.lagDays) || Math.abs(task.lagDays) > maxLagDays) return `task ${id} lagDays must be a whole number from -${maxLagDays} to ${maxLagDays}`;
     if (task.predecessorId !== null && (typeof task.predecessorId !== 'string' || !taskIds.has(task.predecessorId))) return `task ${id} predecessor is not in this schedule`;
@@ -250,6 +289,8 @@ export function documentProblem(jobId: string, value: unknown): string | null {
     if (task.finish !== null && !isIsoDate(task.finish)) return `task ${id} finish must be YYYY-MM-DD or null`;
     if (typeof task.assignedContact !== 'string' || task.assignedContact.length > maxContactLength) return `task ${id} assignedContact must be text up to ${maxContactLength} characters`;
     if (typeof task.confirmed !== 'boolean' || typeof task.complete !== 'boolean') return `task ${id} confirmed and complete must be true or false`;
+    if (task.confirmedForStart !== null && !isIsoDate(task.confirmedForStart)) return `task ${id} confirmedForStart must be YYYY-MM-DD or null`;
+    if (task.confirmed && task.start === null) return `task ${id} has no date, so it cannot be confirmed`;
   }
   return null;
 }

@@ -7,6 +7,7 @@ import {
   findCycle,
   needsConfirmation,
   predecessorOptionLabel,
+  recalculate,
   scheduleSummary,
   taskMoves,
 } from './engine.ts';
@@ -310,4 +311,81 @@ test('calendar year boundary, leap day, explicit weekend work, undated and empty
 test('calendar text keeps names exactly as entered (rendering escapes them)', () => {
   const schedule = applyScheduleEdit(fresh(), { kind: 'rename', taskId: 'site-layout', name: '<b>Stake & "flag"</b>' });
   assert.equal(entriesOn(schedule, '2027-03-01')[0]!.name, '<b>Stake & "flag"</b>');
+});
+
+test('regression: confirmation is tied to the exact start it was given for', () => {
+  let schedule = applyScheduleEdit(fresh(), { kind: 'setConfirmed', taskId: 'excavation', confirmed: true });
+  assert.equal(taskById(schedule, 'excavation').confirmedForStart, '2027-03-02');
+  // Moving away and back again does not restore a confirmation: it must be confirmed for the date again.
+  schedule = applyScheduleEdit(schedule, { kind: 'moveStart', taskId: 'excavation', start: '2027-03-12' });
+  assert.deepEqual([taskById(schedule, 'excavation').confirmed, taskById(schedule, 'excavation').confirmedForStart], [false, null]);
+  schedule = applyScheduleEdit(schedule, { kind: 'setConfirmed', taskId: 'excavation', confirmed: true });
+  assert.equal(taskById(schedule, 'excavation').confirmedForStart, '2027-03-12');
+  // Marking tentative clears it.
+  const tentative = applyScheduleEdit(schedule, { kind: 'setConfirmed', taskId: 'excavation', confirmed: false });
+  assert.equal(taskById(tentative, 'excavation').confirmedForStart, null);
+});
+
+test('regression: recalculation makes a confirmed task tentative when its start is not the confirmed start, or it has no date', () => {
+  const confirmed = applyScheduleEdit(fresh(), { kind: 'setConfirmed', taskId: 'slab', confirmed: true });
+  const tampered = structuredClone(confirmed);
+  const slab = taskById(tampered, 'slab');
+  slab.scheduleMode = 'pinned';
+  slab.pinnedStart = '2027-05-03';
+  slab.start = '2027-05-03'; // start and pin changed together, confirmation left on
+  const after = recalculate(tampered);
+  assert.equal(taskById(after, 'slab').start, '2027-05-03');
+  assert.equal(taskById(after, 'slab').confirmed, false);
+  // Re-confirmed for the new date (as a device does offline), it stays confirmed.
+  taskById(tampered, 'slab').confirmedForStart = '2027-05-03';
+  assert.equal(taskById(recalculate(tampered), 'slab').confirmed, true);
+  // Clearing the job start leaves dependent tasks undated and never confirmed.
+  const cleared = applyScheduleEdit(confirmed, { kind: 'setAnchor', anchorDate: null });
+  assert.deepEqual([taskById(cleared, 'slab').start, taskById(cleared, 'slab').confirmed], [null, false]);
+});
+
+test('regression: documentProblem rejects confirmed undated tasks, empty names and unknown or missing fields', () => {
+  const good = fresh(null);
+  assert.equal(documentProblem('SYN-JOB-1', good), null);
+  const undated = structuredClone(good);
+  taskById(undated, 'slab').confirmed = true;
+  assert.match(documentProblem('SYN-JOB-1', undated)!, /no date, so it cannot be confirmed/);
+  const blank = structuredClone(good);
+  taskById(blank, 'slab').name = '   ';
+  assert.match(documentProblem('SYN-JOB-1', blank)!, /name must be 1 to/);
+  const extraTask = structuredClone(good) as unknown as { tasks: Record<string, unknown>[] };
+  extraTask.tasks[0]!.note = 'x';
+  assert.match(documentProblem('SYN-JOB-1', extraTask)!, /unknown field note/);
+  const extraDoc = { ...good, owner: 'x' };
+  assert.match(documentProblem('SYN-JOB-1', extraDoc)!, /unknown field owner/);
+  const missing = structuredClone(good) as unknown as { tasks: Record<string, unknown>[] };
+  delete missing.tasks[0]!.confirmedForStart;
+  assert.match(documentProblem('SYN-JOB-1', missing)!, /missing confirmedForStart/);
+});
+
+test('regression: a weekend Finish is refused with a workday message instead of being stored as Friday', () => {
+  const schedule = fresh(); // excavation Tue 2027-03-02, 2 days
+  assert.equal(refusal(() => applyScheduleEdit(schedule, { kind: 'setFinish', taskId: 'excavation', finish: '2027-03-06' })), 'finish_not_workday');
+  assert.throws(
+    () => applyScheduleEdit(schedule, { kind: 'setFinish', taskId: 'excavation', finish: '2027-03-07' }),
+    (error: ScheduleError) => {
+      assert.match(error.message, /Sun Mar 7 is a weekend\. A finish must be a workday/);
+      assert.deepEqual(error.details, { finish: '2027-03-07', nearestWorkdayFinish: '2027-03-05' });
+      return true;
+    },
+  );
+  const monday = applyScheduleEdit(schedule, { kind: 'setFinish', taskId: 'excavation', finish: '2027-03-08' });
+  assert.deepEqual([taskById(monday, 'excavation').finish, taskById(monday, 'excavation').durationDays], ['2027-03-08', 5]);
+  // Explicit weekend work: a one-day task pinned to a Saturday may finish that Saturday.
+  const weekend = applyScheduleEdit(schedule, { kind: 'moveStart', taskId: 'excavation', start: '2027-03-06' });
+  const oneDay = applyScheduleEdit(weekend, { kind: 'setFinish', taskId: 'excavation', finish: '2027-03-06' });
+  assert.deepEqual([taskById(oneDay, 'excavation').finish, taskById(oneDay, 'excavation').durationDays], ['2027-03-06', 1]);
+});
+
+test('regression: a link edit without predecessorId keeps the predecessor; null unlinks', () => {
+  const schedule = fresh();
+  const lagOnly = applyScheduleEdit(schedule, { kind: 'link', taskId: 'footings', lagDays: 2, scheduleMode: 'dependency' });
+  assert.deepEqual([taskById(lagOnly, 'footings').predecessorId, taskById(lagOnly, 'footings').lagDays], ['excavation', 2]);
+  const unlinked = applyScheduleEdit(schedule, { kind: 'link', taskId: 'footings', predecessorId: null, lagDays: 0, scheduleMode: 'dependency' });
+  assert.equal(taskById(unlinked, 'footings').predecessorId, null);
 });

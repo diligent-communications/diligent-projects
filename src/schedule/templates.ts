@@ -112,6 +112,7 @@ export function startFromTemplate(template: ScheduleTemplate, jobId: string, anc
       finish: null,
       assignedContact: '',
       confirmed: false,
+      confirmedForStart: null,
       complete: false,
     }))),
   };

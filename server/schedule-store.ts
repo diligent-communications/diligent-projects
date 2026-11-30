@@ -68,12 +68,29 @@ function requireId(value: string) {
   if (!isScheduleStorageId(value)) throw new Error('invalid_id');
 }
 
+/**
+ * Own-property lookup. Stored maps come from JSON, so they inherit from Object.prototype; a plain `map[key]` would
+ * find `constructor` or `toString` for IDs with those names.
+ */
+function own<T>(map: Record<string, T>, key: string): T | undefined {
+  return Object.hasOwn(map, key) ? map[key] : undefined;
+}
+
+/** A map with no prototype, so any valid ID is an ordinary key. */
+function emptyMap<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>;
+}
+
+function setOwn<T>(map: Record<string, T>, key: string, value: T) {
+  Object.defineProperty(map, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
 export function createScheduleStore(directory: string): ScheduleStore {
   mkdirSync(directory, { recursive: true });
   const databasePath = join(directory, 'schedules.json');
 
   function load(): Database {
-    if (!existsSync(databasePath)) return { schedules: {} };
+    if (!existsSync(databasePath)) return { schedules: emptyMap() };
     let parsed: unknown;
     try {
       parsed = JSON.parse(readFileSync(databasePath, 'utf8'));
@@ -92,26 +109,26 @@ export function createScheduleStore(directory: string): ScheduleStore {
   }
 
   function replay(stored: StoredSchedule, requestId: string, contentHash: string): ScheduleApplyResult | null {
-    const ack = stored.requests[requestId];
+    const ack = own(stored.requests, requestId);
     if (!ack) return null;
     if (ack.contentHash !== contentHash) return { status: 'rejected', reason: 'request_id_reused' };
     const entry = stored.history.find((item) => item.requestId === requestId)!;
-    const previous = stored.revisions[String(ack.revision - 1)] ?? null;
-    return { status: 'accepted', ack, document: structuredClone(stored.revisions[String(ack.revision)]!), previous, entry, replayed: true };
+    const previous = own(stored.revisions, String(ack.revision - 1)) ?? null;
+    return { status: 'accepted', ack, document: structuredClone(own(stored.revisions, String(ack.revision))!), previous, entry, replayed: true };
   }
 
   return {
     directory,
     read(jobId) {
       requireId(jobId);
-      const stored = load().schedules[jobId];
+      const stored = own(load().schedules, jobId);
       if (!stored) return null;
       return { jobId, revision: stored.revision, document: stored.document, history: stored.history };
     },
     readRevision(jobId, revision) {
       requireId(jobId);
-      const stored = load().schedules[jobId];
-      const document = stored?.revisions[String(revision)];
+      const stored = own(load().schedules, jobId);
+      const document = stored ? own(stored.revisions, String(revision)) : undefined;
       if (!stored || !document) return null;
       return { revision, document, entry: stored.history.find((item) => item.revision === revision) ?? null };
     },
@@ -119,18 +136,16 @@ export function createScheduleStore(directory: string): ScheduleStore {
       requireId(jobId);
       requireId(request.requestId);
       const database = load();
-      const existing = database.schedules[jobId];
+      const existing = own(database.schedules, jobId);
       if (existing) return replay(existing, request.requestId, request.contentHash) ?? { status: 'rejected', reason: 'schedule_exists' };
       const document = build();
       const ack: ScheduleAck = { requestId: request.requestId, baseRevision: 0, revision: 1, contentHash: request.contentHash };
       const entry: ScheduleHistoryEntry = { requestId: request.requestId, revision: 1, ...request.meta };
-      database.schedules[jobId] = {
-        revision: 1,
-        document: structuredClone(document),
-        revisions: { '1': structuredClone(document) },
-        requests: { [request.requestId]: ack },
-        history: [entry],
-      };
+      const revisions = emptyMap<ScheduleDocument>();
+      setOwn(revisions, '1', structuredClone(document));
+      const requests = emptyMap<ScheduleAck>();
+      setOwn(requests, request.requestId, ack);
+      setOwn(database.schedules, jobId, { revision: 1, document: structuredClone(document), revisions, requests, history: [entry] });
       save(database);
       return { status: 'accepted', ack, document, previous: null, entry, replayed: false };
     },
@@ -138,7 +153,7 @@ export function createScheduleStore(directory: string): ScheduleStore {
       requireId(jobId);
       requireId(request.requestId);
       const database = load();
-      const stored = database.schedules[jobId];
+      const stored = own(database.schedules, jobId);
       if (!stored) return { status: 'rejected', reason: 'unknown_schedule' };
       const replayed = replay(stored, request.requestId, request.contentHash);
       if (replayed) return replayed;
@@ -152,8 +167,8 @@ export function createScheduleStore(directory: string): ScheduleStore {
       const entry: ScheduleHistoryEntry = { requestId: request.requestId, revision, ...request.meta };
       stored.revision = revision;
       stored.document = structuredClone(document);
-      stored.revisions[String(revision)] = structuredClone(document);
-      stored.requests[request.requestId] = ack;
+      setOwn(stored.revisions, String(revision), structuredClone(document));
+      setOwn(stored.requests, request.requestId, ack);
       stored.history.push(entry);
       save(database);
       return { status: 'accepted', ack, document, previous, entry, replayed: false };
