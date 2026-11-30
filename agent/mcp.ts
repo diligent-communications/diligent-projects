@@ -1,5 +1,5 @@
 /**
- * The Projects MCP server: every Estimate catalog operation as an MCP tool, over stdio.
+ * The Projects MCP server: every catalog operation (Estimate and Schedule) as an MCP tool, over stdio.
  *
  *   npm run --silent mcp -- [--api http://127.0.0.1:5199] [--actor-label "Estimating agent"]
  *
@@ -38,8 +38,8 @@ export function toolList() {
     annotations: {
       title: operation.title,
       readOnlyHint: operation.access === 'read',
-      destructiveHint: operation.name === 'document.remove',
-      idempotentHint: operation.access === 'read' || operation.revisioned || operation.name === 'job.create',
+      destructiveHint: operation.destructive,
+      idempotentHint: operation.idempotent,
       openWorldHint: false,
     },
   }));

@@ -17,7 +17,7 @@ import { mcpStdioMessageLimit } from './mcp.ts';
 import { trailingRequestId } from './mcp-stdio.ts';
 import { createJobStore } from '../server/job-store.ts';
 import { handleApi } from '../server/local-api.ts';
-import { operations, type OperationAnswer } from '../server/operations.ts';
+import { estimateOperations, operations, type OperationAnswer } from '../server/operations.ts';
 import { deriveDraft, type EstimateTemplate } from '../src/estimate/model.ts';
 import { createMemoryStore } from '../src/jobs/memory-store.ts';
 import { pinSavedRevision } from '../src/jobs/packet.ts';
@@ -219,7 +219,7 @@ test('an agent runs the synthetic Estimate job through the CLI, and its preview 
       return JSON.parse(result.stdout) as OperationAnswer;
     };
     const { used, preview, earlier } = await syntheticJob(call, 'SYN-JOB-CLI', 'Synthetic CLI agent', attach);
-    assert.deepEqual([...used].sort(), operations.map((operation) => operation.name).sort());
+    assert.deepEqual([...used].sort(), estimateOperations.map((operation) => operation.name).sort());
 
     const app = await appPreview(api.api, 'SYN-JOB-CLI');
     assert.equal(app.job.revision, 11);
@@ -315,7 +315,7 @@ test('an agent runs the synthetic Estimate job through the MCP server, and its p
     };
     const attach = (input: Record<string, unknown>) => call('document.attach', { ...input, name: 'synthetic-plan.txt', bytesBase64: planBytes.toString('base64') });
     const { used, preview } = await syntheticJob(call, 'SYN-JOB-MCP', 'Synthetic MCP agent', attach);
-    assert.deepEqual([...used].sort(), operations.map((operation) => operation.name).sort());
+    assert.deepEqual([...used].sort(), estimateOperations.map((operation) => operation.name).sort());
 
     const app = await appPreview(api.api, 'SYN-JOB-MCP');
     assert.deepEqual(preview.packet, app.packet);

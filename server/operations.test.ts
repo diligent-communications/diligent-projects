@@ -8,7 +8,7 @@ import type { EstimateTemplate } from '../src/estimate/model.ts';
 import { pinSavedRevision } from '../src/jobs/packet.ts';
 import type { Actor, JobSnapshot, LocalRecord } from '../src/jobs/revision.ts';
 import { createJobStore, type JobStore } from './job-store.ts';
-import { catalogView, checkAppCreate, httpStatus, operations, OperationFailure, runOperation, saveAppSnapshot, type OperationAnswer } from './operations.ts';
+import { catalogView, checkAppCreate, estimateOperations, httpStatus, operations, OperationFailure, runOperation, saveAppSnapshot, type OperationAnswer } from './operations.ts';
 
 const templateText = readFileSync(new URL('../src/estimate/template.json', import.meta.url), 'utf8');
 const templateOnDisk = JSON.parse(templateText) as EstimateTemplate;
@@ -55,7 +55,7 @@ test('the catalog lists every operation once, with its CLI command, MCP tool, HT
   const tools = operations.map((operation) => operation.tool);
   assert.equal(new Set(names).size, names.length);
   assert.equal(new Set(tools).size, tools.length);
-  assert.deepEqual(names.sort(), [
+  assert.deepEqual(estimateOperations.map((operation) => operation.name).sort(), [
     'document.attach', 'document.read', 'document.remove', 'estimate.read', 'estimate.reconnect', 'estimate.set_manual_cost',
     'estimate.set_quantity', 'estimate.start', 'job.create', 'job.read', 'job.update_details',
     'preview.read', 'revision.read', 'template.read',

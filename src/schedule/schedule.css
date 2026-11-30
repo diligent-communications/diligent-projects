@@ -1,0 +1,482 @@
+/* Schedule. Uses the app's tokens from ui/estimate.css, with fallbacks so the screen also stands alone. */
+.schedule-app {
+  --s-ink: var(--ink, #1c1917);
+  --s-muted: var(--muted, #57534e);
+  --s-surface: var(--surface, #ffffff);
+  --s-line: var(--line, #d6d3d1);
+  --s-band: var(--band, #f5f5f4);
+  --s-select: var(--select, #e7e5e4);
+  --s-confirmed: #15803d;
+  --s-confirmed-surface: #f0fdf4;
+  --s-tentative: #b45309;
+  --s-tentative-surface: #fffbeb;
+  --s-error: var(--override, #9f1239);
+  --s-error-surface: var(--override-surface, #fff1f2);
+  max-width: 1240px;
+  margin: 0 auto;
+  padding: 16px;
+  color: var(--s-ink);
+  font-family: "Segoe UI", sans-serif;
+  min-width: 0;
+}
+
+.schedule-app *, .schedule-app *::before, .schedule-app *::after { box-sizing: border-box; }
+
+.schedule-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.schedule-header h1 { margin: 0; font-size: 1.35rem; }
+.schedule-app .eyebrow { margin: 0; color: var(--s-muted); font-size: 0.85rem; }
+
+.anchor-field { display: grid; gap: 2px; font-size: 0.85rem; color: var(--s-muted); }
+
+.schedule-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin-top: 12px;
+}
+
+.schedule-stats { margin: 0; font-size: 0.92rem; color: var(--s-muted); font-variant-numeric: tabular-nums; }
+.schedule-stats strong { color: var(--s-tentative); font-size: 1.05rem; }
+
+.view-switch { display: inline-flex; border: 1px solid var(--s-line); background: var(--s-surface); }
+.view-switch button {
+  min-height: 36px;
+  padding: 0 16px;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  color: var(--s-muted);
+  cursor: pointer;
+}
+.view-switch button[aria-pressed="true"] { background: var(--s-ink); color: #fff; font-weight: 600; }
+
+.schedule-save { margin: 10px 0 0; font-size: 0.88rem; color: var(--s-muted); }
+
+/* Needs confirmation: filters the sheet to tasks the contractor still has to confirm. */
+.filter-toggle {
+  min-height: 36px;
+  margin-right: auto;
+  padding: 0 14px;
+  border: 1px solid var(--s-tentative);
+  background: var(--s-tentative-surface);
+  color: var(--s-tentative);
+  font: inherit;
+  font-weight: 650;
+  cursor: pointer;
+}
+.filter-toggle[aria-pressed="true"] { border-color: var(--s-ink); background: var(--s-ink); color: #fff; }
+.sheet-note { padding: 12px; }
+
+/* ---- Sheet ---- */
+
+.schedule-table-wrap { margin-top: 12px; background: var(--s-surface); border: 1px solid var(--s-line); min-width: 0; }
+
+.schedule-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.schedule-table caption { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+
+/*
+ * Fixed columns total 920px (Confirmation is 164px so the toggle, about 147px, fits inside its 152px content box). The sheet layout is used only from 1280px wide, where the table is at least 1208px, so
+ * the Task column always keeps 288px or more. Narrower screens use the card layout below.
+ */
+.schedule-table col.w-confirm { width: 164px; }
+.schedule-table col.w-contact { width: 144px; }
+.schedule-table col.w-date { width: 140px; }
+.schedule-table col.w-days { width: 64px; }
+.schedule-table col.w-after { width: 212px; }
+.schedule-table td.col-confirm { padding-left: 6px; padding-right: 6px; }
+.schedule-table col.w-done { width: 56px; }
+
+.schedule-table th, .schedule-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--s-line);
+  text-align: left;
+  vertical-align: middle;
+}
+
+.schedule-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--s-band);
+  font-weight: 650;
+  font-size: 0.85rem;
+}
+
+.schedule-table .num { text-align: right; }
+
+.phase-row th {
+  background: var(--s-band);
+  font-size: 0.78rem;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--s-muted);
+}
+
+.task-row:focus-within th, .task-row:focus-within td { background: var(--s-select); }
+
+.col-task { font-weight: 600; min-width: 0; }
+.schedule-table .task-name-input { font-weight: 600; }
+.task-row.is-complete .task-name-input { color: var(--s-muted); text-decoration: line-through; }
+.task-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 4px; font-weight: 400; font-size: 0.78rem; color: var(--s-muted); overflow-wrap: anywhere; }
+.pin-control { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; }
+.pin-state { font-weight: 600; color: var(--s-ink); }
+
+/* Pin and Unpin are real buttons, labelled with what they do. */
+.pin-button, .row-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  padding: 2px 10px;
+  border: 1px solid var(--s-ink);
+  background: var(--s-surface);
+  color: var(--s-ink);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.pin-button.is-quiet, .row-button { border-color: var(--s-line); }
+.row-button.is-primary { border-color: var(--s-ink); background: var(--s-ink); color: #fff; }
+.row-button.is-danger { border-color: var(--s-error); color: var(--s-error); }
+.pin-button:disabled { opacity: 0.45; cursor: not-allowed; }
+.text-button { padding: 0; border: 0; background: none; color: inherit; font: inherit; font-weight: 600; text-decoration: underline; cursor: pointer; }
+
+.inline-confirm { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; padding: 4px 6px; background: var(--s-tentative-surface); color: var(--s-ink); }
+
+/* A field whose text was not saved keeps it, marked, with its own message. */
+.field { display: block; min-width: 0; }
+/*
+ * A full, changed date not saved yet: the field is marked and a Save button sits under it. Stacked, not side by side,
+ * so the date input keeps the column's full width and the whole date (with its year) stays readable.
+ */
+.field.is-pending { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.field.is-pending > input { align-self: stretch; min-width: 0; }
+.schedule-app input.is-pending { border-color: var(--s-tentative); box-shadow: inset 0 0 0 1px var(--s-tentative); }
+.field-save {
+  flex: 0 0 auto;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--s-ink);
+  background: var(--s-ink);
+  color: #fff;
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.field-save:focus-visible { outline: 2px solid var(--s-tentative); outline-offset: 1px; }
+.schedule-app input.is-invalid { border-color: var(--s-error); box-shadow: inset 0 0 0 1px var(--s-error); }
+.field-error { display: block; margin: 3px 0 0; padding: 3px 6px; font-size: 0.78rem; font-weight: 400; color: var(--s-error); background: var(--s-error-surface); overflow-wrap: anywhere; }
+
+.anchor-row { display: flex; align-items: center; gap: 6px; }
+.anchor-field input {
+  min-height: 32px;
+  padding: 3px 6px;
+  border: 1px solid var(--s-line);
+  background: var(--s-surface);
+  color: var(--s-ink);
+  font: inherit;
+}
+.anchor-field .inline-confirm { max-width: 420px; }
+
+.sheet-footer { padding: 8px; border-top: 1px solid var(--s-line); }
+.add-task { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) 90px minmax(0, 1fr); gap: 8px 12px; align-items: end; }
+.add-task label, .start-schedule label { display: grid; gap: 2px; font-size: 0.82rem; color: var(--s-muted); min-width: 0; }
+.add-task input, .add-task select, .start-schedule input, .start-schedule select {
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  padding: 3px 6px;
+  border: 1px solid var(--s-line);
+  background: var(--s-surface);
+  color: var(--s-ink);
+  font: inherit;
+}
+.add-task-actions { display: flex; gap: 8px; grid-column: 1 / -1; }
+.add-task .field-error { grid-column: 1 / -1; }
+
+.start-schedule { display: grid; gap: 10px; max-width: 520px; margin-top: 16px; padding: 16px; background: var(--s-surface); border: 1px solid var(--s-line); }
+.start-schedule h2 { margin: 0; font-size: 1.1rem; }
+.start-schedule p { margin: 0; color: var(--s-muted); font-size: 0.9rem; }
+.start-schedule .row-button { justify-self: start; min-height: 44px; padding: 0 18px; }
+
+.sync-notice { margin: 8px 0 0; padding: 6px 10px; font-size: 0.86rem; border-left: 3px solid var(--s-line); background: var(--s-surface); }
+.sync-notice.is-warning { border-left-color: var(--s-tentative); background: var(--s-tentative-surface); }
+.sync-panel { margin-top: 10px; padding: 10px 12px; background: var(--s-surface); border: 1px solid var(--s-line); }
+.sync-panel.is-conflict { border-color: var(--s-tentative); background: var(--s-tentative-surface); }
+.sync-panel h2 { margin: 0 0 4px; font-size: 1rem; }
+.sync-panel p { margin: 0 0 6px; font-size: 0.88rem; }
+.sync-differences { margin: 0 0 8px; padding-left: 20px; font-size: 0.86rem; overflow-wrap: anywhere; }
+.sync-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; }
+.sync-actions .row-button { min-height: 44px; padding: 0 16px; }
+.sync-help { color: var(--s-muted); font-size: 0.8rem !important; }
+
+.cell-label { display: none; }
+
+.schedule-table input, .schedule-table select {
+  width: 100%;
+  min-width: 0;
+  min-height: 32px;
+  padding: 3px 6px;
+  border: 1px solid var(--s-line);
+  background: var(--s-surface);
+  color: var(--s-ink);
+  font: inherit;
+}
+.schedule-table input:focus-visible, .schedule-table select:focus-visible, .schedule-app button:focus-visible {
+  outline: 2px solid var(--s-ink);
+  outline-offset: 1px;
+}
+
+.days-input { text-align: right; }
+.after-fields { display: grid; grid-template-columns: minmax(0, 1fr) 72px; gap: 4px; }
+.after-fields > .link-pending, .after-fields > .inline-confirm, .after-fields > .field-error { grid-column: 1 / -1; }
+.link-pending { display: flex; flex-wrap: wrap; gap: 4px; }
+.row-error { margin-top: 4px; }
+/* On the wide sheet the predecessor gets the whole column and lag sits under it, so long names clip less. */
+@media (min-width: 1280px) {
+  .after-fields { grid-template-columns: minmax(0, 1fr); }
+  .after-fields .lag-input { width: 72px; }
+}
+.lag-input { text-align: right; }
+.done-target { display: inline-flex; align-items: center; justify-content: center; min-width: 32px; min-height: 32px; cursor: pointer; }
+.done-check { width: 22px !important; height: 22px; min-height: 0 !important; margin: 0; accent-color: var(--s-ink); }
+
+/* Confirmation: the primary control on each row. */
+.confirm-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-height: 40px;
+  padding: 4px 6px 4px 4px;
+  border: 1px solid var(--s-tentative);
+  background: var(--s-tentative-surface);
+  color: var(--s-tentative);
+  font: inherit;
+  font-weight: 650;
+  cursor: pointer;
+}
+.confirm-toggle.is-on { border-color: var(--s-confirmed); background: var(--s-confirmed-surface); color: var(--s-confirmed); }
+.confirm-toggle:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.confirm-track {
+  position: relative;
+  flex: none;
+  width: 44px;
+  height: 26px;
+  border-radius: 13px;
+  background: #d6d3d1;
+  transition: background 120ms ease;
+}
+.confirm-thumb {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 30%);
+  transition: transform 120ms ease;
+}
+.confirm-toggle.is-on .confirm-track { background: var(--s-confirmed); }
+.confirm-toggle.is-on .confirm-thumb { transform: translateX(18px); }
+.confirm-text { display: inline-flex; align-items: center; gap: 5px; font-size: 0.85rem; }
+
+/* Markers shared by the sheet and the calendar: solid dot confirmed, question mark tentative. */
+.cal-marker {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  vertical-align: middle;
+}
+.cal-marker.is-confirmed { background: var(--s-confirmed); }
+.cal-marker.is-tentative {
+  border: 1.5px solid var(--s-tentative);
+  color: var(--s-tentative);
+  font-size: 9px;
+  font-weight: 800;
+  line-height: 1;
+}
+.cal-marker.is-complete { opacity: 0.45; }
+
+/* ---- Calendar ---- */
+
+.schedule-calendar { margin-top: 12px; min-width: 0; }
+
+.cal-toolbar { display: flex; align-items: center; gap: 8px; }
+.cal-title { margin: 0 auto 0 4px; font-size: 1.1rem; order: -1; flex: 1 1 auto; }
+.cal-nav, .cal-today {
+  min-width: 44px;
+  min-height: 44px;
+  border: 1px solid var(--s-line);
+  background: var(--s-surface);
+  color: var(--s-ink);
+  font: inherit;
+  cursor: pointer;
+}
+.cal-nav { font-size: 1.3rem; line-height: 1; }
+.cal-today { padding: 0 14px; }
+
+.cal-legend { display: flex; gap: 16px; margin: 8px 0; font-size: 0.82rem; color: var(--s-muted); }
+.cal-legend span { display: inline-flex; align-items: center; gap: 5px; }
+
+.cal-grid { width: 100%; table-layout: fixed; border-collapse: collapse; background: var(--s-surface); border: 1px solid var(--s-line); }
+.cal-grid th { padding: 6px 4px; background: var(--s-band); font-size: 0.78rem; font-weight: 650; text-align: left; color: var(--s-muted); }
+.cal-grid td { padding: 0; border: 1px solid var(--s-line); vertical-align: top; }
+.cal-grid td.is-weekend { background: #fafaf9; }
+
+.cal-day {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  width: 100%;
+  min-width: 0;
+  min-height: 96px;
+  padding: 4px 5px;
+  border: 0;
+  background: transparent;
+  color: var(--s-ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  position: relative;
+}
+.cal-grid td.is-outside .cal-day { color: #a8a29e; }
+.cal-day.is-selected { box-shadow: inset 0 0 0 2px var(--s-ink); }
+.cal-num { font-size: 0.85rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+.cal-day.is-today .cal-num {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--s-ink);
+  color: #fff;
+}
+.cal-count {
+  position: absolute;
+  top: 5px;
+  right: 6px;
+  font-size: 0.72rem;
+  color: var(--s-muted);
+  font-variant-numeric: tabular-nums;
+}
+.cal-entries { display: grid; gap: 2px; min-width: 0; }
+.cal-entry { display: flex; align-items: center; gap: 4px; min-width: 0; font-size: 0.74rem; }
+.cal-entry.is-complete .cal-entry-name { text-decoration: line-through; color: var(--s-muted); }
+.cal-entry-name { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.cal-more { font-size: 0.72rem; font-weight: 600; color: var(--s-muted); }
+
+.cal-details { margin-top: 12px; padding: 10px 12px; background: var(--s-surface); border: 1px solid var(--s-line); }
+.cal-details h3 { margin: 0 0 6px; font-size: 0.95rem; }
+.cal-details ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+.cal-details li { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.cal-details li .cal-marker { margin-top: 4px; }
+.cal-detail-text { display: grid; min-width: 0; overflow-wrap: anywhere; }
+.cal-detail-text span { font-size: 0.82rem; color: var(--s-muted); }
+.cal-details li.is-complete strong { text-decoration: line-through; color: var(--s-muted); }
+.cal-empty { margin: 0; padding: 8px 0; color: var(--s-muted); font-size: 0.88rem; }
+
+.cal-undated { margin-top: 10px; font-size: 0.88rem; }
+.cal-undated summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; color: var(--s-tentative); font-weight: 600; }
+.cal-undated ul { margin: 0; padding-left: 20px; overflow-wrap: anywhere; }
+
+/* ---- Tablet and phone: each task becomes a card row; rows stay at least 56px for touch. ---- */
+
+@media (max-width: 1279px) {
+  .schedule-table thead, .schedule-table colgroup { display: none; }
+  .schedule-table, .schedule-table tbody, .schedule-table tr, .schedule-table th, .schedule-table td { display: block; width: 100%; }
+  .schedule-table tr.phase-row th { padding: 8px 12px; }
+  .schedule-table tr.task-row {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px 12px;
+    align-items: end;
+    min-height: 56px;
+    padding: 12px;
+    border-bottom: 1px solid var(--s-line);
+  }
+  .schedule-table tr.task-row > th, .schedule-table tr.task-row > td { padding: 0; border: 0; }
+  .schedule-table tr.task-row > .col-task { grid-column: 1 / 4; grid-row: 1; align-self: center; }
+  .schedule-table tr.task-row > .col-confirm { grid-column: 4; grid-row: 1; justify-self: end; align-self: center; }
+  .schedule-table tr.task-row > .col-after { grid-column: span 2; }
+  .cell-label { display: block; margin-bottom: 2px; font-size: 0.75rem; font-weight: 600; color: var(--s-muted); }
+  .schedule-table input, .schedule-table select { min-height: 44px; }
+  .done-target { min-width: 44px; min-height: 44px; }
+  .done-check { width: 28px !important; height: 28px; }
+  .confirm-toggle { min-height: 48px; padding: 6px 10px 6px 6px; }
+  .pin-button, .row-button, .text-button, .field-save { min-height: 44px; min-width: 44px; }
+  .view-switch button, .filter-toggle { min-height: 44px; }
+  .anchor-field input { min-height: 44px; }
+  .add-task { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .add-task input, .add-task select, .start-schedule input, .start-schedule select { min-height: 44px; }
+}
+
+/* Any touch screen, whatever its width: every control is at least 44px. */
+@media (pointer: coarse) {
+  .pin-button, .row-button, .text-button, .view-switch button, .field-save { min-height: 44px; min-width: 44px; }
+  .done-target { min-width: 44px; min-height: 44px; }
+  .schedule-table input, .schedule-table select { min-height: 44px; }
+  .filter-toggle, .anchor-field input { min-height: 44px; }
+  /* The confirm toggle is the row's main tap target: never smaller than in the narrow layout. */
+  .confirm-toggle { min-height: 48px; }
+  .add-task input, .add-task select, .start-schedule input, .start-schedule select { min-height: 44px; }
+}
+
+@media (max-width: 700px) {
+  .schedule-app { padding: 10px; }
+  .schedule-table tr.task-row { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 12px 10px; }
+  .schedule-table tr.task-row > .col-task { grid-column: 1 / -1; grid-row: 1; }
+  .schedule-table tr.task-row > .col-confirm { grid-column: 1 / -1; grid-row: 2; justify-self: stretch; }
+  .confirm-toggle { width: 100%; }
+  /* Start is the phone's quick date control: full width, first after confirmation. */
+  .schedule-table tr.task-row > .col-start { grid-column: 1 / -1; grid-row: 3; }
+  .schedule-table tr.task-row > .col-start .cell-label { font-size: 0.85rem; color: var(--s-ink); }
+  .schedule-table tr.task-row > .col-contact { grid-column: 1 / -1; }
+  .schedule-table tr.task-row > .col-after { grid-column: 1 / -1; }
+  .schedule-header { align-items: stretch; }
+  .anchor-field { width: 100%; }
+  .anchor-row { flex-wrap: wrap; }
+  .filter-toggle { flex: 1 1 100%; }
+  .add-task { grid-template-columns: minmax(0, 1fr); }
+  .cal-day { min-height: 56px; padding: 3px; align-items: center; }
+  .cal-entries { display: flex; flex-wrap: wrap; justify-content: center; gap: 2px; }
+  /* Names give way to markers. A tentative "?" is always among them, and "+N" stays visible. */
+  .cal-entry-name, .cal-more-word { display: none; }
+  .cal-more { flex-basis: 100%; text-align: center; font-size: 0.68rem; }
+  .cal-count { position: static; font-size: 0.68rem; }
+  .cal-grid th { text-align: center; padding: 4px 0; font-size: 0.7rem; }
+  .cal-legend { flex-wrap: wrap; }
+}
+
+/* Narrow phones: Finish gets the full width like Start, so neither date clips its year. */
+@media (max-width: 420px) {
+  .schedule-table tr.task-row > .col-finish { grid-column: 1 / -1; }
+}
+
+/* Inside the job shell, which already gives the page its width and side padding. */
+.schedule-shell { max-width: 1240px; padding-bottom: 0; }
+.schedule-shell > .schedule-app { padding: 4px 0 16px; }

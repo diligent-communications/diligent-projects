@@ -1,0 +1,71 @@
+/**
+ * The app's Schedule transport: `schedule.save` and `schedule.read` through the shared operation catalog
+ * (`POST /api/operations/<name>`), recorded as a person. The app's sync runs the same catalog operation, with the
+ * same rules, revision checks and idempotent retries, as an agent's `projects schedule.save`.
+ *
+ * A lost or unreadable answer rejects, so the sync treats the outcome as unknown and reads the server first.
+ */
+import type { ScheduleDocument } from './model.ts';
+import type { ServerSchedule } from './offline-draft.ts';
+import type { ScheduleSaveAnswer, ScheduleTransport } from './sync.ts';
+
+const requestTimeoutMs = 30_000;
+
+type Answer =
+  | { ok: true; operation: string; result: Record<string, unknown> }
+  | { ok: false; operation: string; error: { code: string; message: string } };
+
+class UnknownOutcome extends Error {}
+
+async function callOperation(name: string, input: Record<string, unknown>, fetcher: typeof fetch): Promise<{ status: number; answer: Answer }> {
+  const response = await fetcher(`/api/operations/${name}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ input, actor: { kind: 'person' } }),
+    signal: AbortSignal.timeout(requestTimeoutMs),
+  });
+  let answer: Answer;
+  try {
+    answer = await response.json() as Answer;
+  } catch {
+    throw new UnknownOutcome(`schedule ${name} answered ${response.status} without an operation result`);
+  }
+  if (!answer || typeof answer !== 'object' || typeof answer.ok !== 'boolean') throw new UnknownOutcome(`schedule ${name} answered without an operation result`);
+  return { status: response.status, answer };
+}
+
+export function httpScheduleTransport(fetcher: typeof fetch = (...args) => fetch(...args)): ScheduleTransport {
+  async function read(jobId: string): Promise<ServerSchedule | null> {
+    const { answer } = await callOperation('schedule.read', { jobId }, fetcher);
+    if (answer.ok) {
+      const result = answer.result as { revision: number; schedule: ScheduleDocument; history: Array<{ requestId: string; revision: number }> };
+      return { revision: result.revision, document: result.schedule, history: result.history.map((entry) => ({ requestId: entry.requestId, revision: entry.revision })) };
+    }
+    if (answer.error.code === 'unknown_schedule') return null;
+    throw new UnknownOutcome(`${answer.error.code}: ${answer.error.message}`);
+  }
+
+  return {
+    read,
+    async save(request): Promise<ScheduleSaveAnswer> {
+      const { status, answer } = await callOperation(
+        'schedule.save',
+        { jobId: request.jobId, baseRevision: request.baseRevision, requestId: request.requestId, schedule: request.schedule },
+        fetcher,
+      );
+      if (answer.ok) {
+        const result = answer.result as { requestId: string; revision: number; schedule: ScheduleDocument };
+        return { kind: 'accepted', requestId: result.requestId, revision: result.revision, schedule: result.schedule };
+      }
+      if (answer.error.code === 'stale_base_revision') {
+        // The conflict panel compares both copies, so it needs the saved one. A failed read leaves the outcome unknown.
+        const saved = await read(request.jobId);
+        if (!saved) throw new UnknownOutcome('schedule.save was stale but no saved schedule could be read');
+        return { kind: 'conflict', serverRevision: saved.revision, serverDocument: saved.document };
+      }
+      // A store or server failure says nothing about whether the save landed.
+      if (status >= 500) throw new UnknownOutcome(`${answer.error.code}: ${answer.error.message}`);
+      return { kind: 'refused', code: answer.error.code, message: answer.error.message };
+    },
+  };
+}
