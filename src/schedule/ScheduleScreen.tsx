@@ -5,8 +5,10 @@ import { ScheduleCalendar } from './ScheduleCalendar';
 import {
   clearAnchorEffect,
   datePending,
+  draftLag,
   lagPredecessor,
   linkEffect,
+  linkPending,
   newTaskId,
   parseDateText,
   parseDuration,
@@ -30,8 +32,9 @@ type TryEdit = (edit: ScheduleEdit) => string | null;
  * A field that keeps typed text until Enter or leaving the field, so a half-typed value never edits the schedule.
  * Text that cannot be saved stays in the field, marked invalid, with its own message, until the person fixes it or
  * presses Escape (which puts the saved value back). A later edit elsewhere never hides that message.
- * A date field holding a full, changed date shows a Save button beside it, so a phone date picker that closes with
- * the field still focused can be saved in one tap without leaving the field.
+ * A date field holding a full, changed date shows a Save button under it (never beside it, so the whole date stays
+ * readable), and a phone date picker that closes with the field still focused can be saved in one tap.
+ * An empty date field holding a half-typed date (`validity.badInput`) is refused with a message, not read as unchanged.
  */
 function CommitField<T>({
   value,
@@ -45,7 +48,7 @@ function CommitField<T>({
   savedLabel,
 }: {
   value: string;
-  parse: (text: string) => Parsed<T>;
+  parse: (text: string, state: { badInput: boolean }) => Parsed<T>;
   onCommit: (parsed: T) => string | null;
   label: string;
   type?: 'text' | 'number' | 'date';
@@ -58,16 +61,19 @@ function CommitField<T>({
   const [text, setText] = useState(value);
   const [error, setError] = useState('');
   const errorId = useId();
+  const input = useRef<HTMLInputElement>(null);
   useEffect(() => {
     setText(value);
     setError('');
   }, [value]);
   const commit = () => {
-    if (text === value) {
+    // A half-typed date reads as empty, so an empty field with badInput is not "unchanged".
+    const badInput = type === 'date' && input.current?.validity.badInput === true;
+    if (text === value && !badInput) {
       setError('');
       return;
     }
-    const parsed = parse(text);
+    const parsed = parse(text, { badInput });
     if (!parsed.ok) {
       setError(parsed.message);
       return;
@@ -89,6 +95,7 @@ function CommitField<T>({
   return (
     <span className={`field${pending ? ' is-pending' : ''}`}>
       <input
+        ref={input}
         aria-label={label}
         aria-invalid={error ? true : undefined}
         aria-describedby={error ? errorId : undefined}
@@ -238,6 +245,9 @@ function LinkControl({ schedule, task, options, rowEdit }: { schedule: ScheduleD
   const { choice, prompt } = draft;
   const setChoice = (next: string) => setDraft({ choice: next, prompt: null });
   const setPrompt = (next: { text: string; edit: ScheduleEdit } | null) => setDraft((current) => ({ ...current, prompt: next }));
+  // A typed lag waiting on a prompt stays in the lag field and carries across a new predecessor pick.
+  const lag = draftLag(draft, task.lagDays);
+  const pending = linkPending(draft, saved, task.lagDays);
   const [error, setError] = useState('');
   const wrap = useRef<HTMLSpanElement>(null);
   const errorId = useId();
@@ -255,14 +265,15 @@ function LinkControl({ schedule, task, options, rowEdit }: { schedule: ScheduleD
       throw failure;
     }
     if (effect.prompt) {
-      setPrompt({ text: effect.prompt, edit: effect.edit });
+      const prompt = { text: effect.prompt, edit: effect.edit };
+      setDraft((current) => ({ ...current, prompt, lag: lagDays === task.lagDays ? null : lagDays }));
       return null;
     }
     return rowEdit(effect.edit);
   };
   const commitChoice = () => {
-    if (choice === saved || prompt) return;
-    const refusal = request(choice || null, task.lagDays);
+    if (!pending || prompt) return;
+    const refusal = request(choice || null, lag);
     setError(refusal ?? '');
     if (refusal) setChoice(saved);
   };
@@ -301,15 +312,23 @@ function LinkControl({ schedule, task, options, rowEdit }: { schedule: ScheduleD
         type="number"
         inputMode="numeric"
         className="lag-input"
-        value={String(task.lagDays)}
+        value={String(lag)}
         parse={parseLag}
         // The predecessor showing in the picker, applied or not, so the new lag never lands on the old one.
         onCommit={(lagDays) => request(lagPredecessor(draft), lagDays)}
       />
-      {choice !== saved && !prompt && (
-        <span className="link-pending" role="group" aria-label={`Apply the new predecessor for ${task.name}?`}>
+      {pending && !prompt && (
+        <span className="link-pending" role="group" aria-label={`Apply the change to what ${task.name} follows?`}>
           <button type="button" className="row-button is-primary" onClick={commitChoice}>Apply</button>
-          <button type="button" className="row-button" onClick={cancel}>Cancel</button>
+          <button
+            type="button"
+            className="row-button"
+            // Keep focus in the picker so leaving it does not apply the change first; the click cancels it.
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={cancel}
+          >
+            Cancel
+          </button>
         </span>
       )}
       {prompt && (
@@ -383,7 +402,7 @@ function TaskRow({ schedule, task, tryEdit }: { schedule: ScheduleDocument; task
           className="date-input"
           value={task.start ?? ''}
           savedLabel={dateLabel}
-          parse={(text) => parseDateText(text, 'Start')}
+          parse={(text, state) => parseDateText(text, 'Start', state.badInput)}
           onCommit={(start) => tryEdit({ kind: 'moveStart', taskId: task.taskId, start })}
         />
       </Cell>
@@ -406,7 +425,7 @@ function TaskRow({ schedule, task, tryEdit }: { schedule: ScheduleDocument; task
           className="date-input"
           value={task.finish ?? ''}
           savedLabel={dateLabel}
-          parse={(text) => parseDateText(text, 'Finish')}
+          parse={(text, state) => parseDateText(text, 'Finish', state.badInput)}
           onCommit={(finish) => tryEdit({ kind: 'setFinish', taskId: task.taskId, finish })}
         />
       </Cell>
@@ -513,7 +532,7 @@ function JobStart({ schedule, tryEdit }: { schedule: ScheduleDocument; tryEdit: 
           className="date-input"
           value={schedule.anchorDate ?? ''}
           savedLabel={dateLabel}
-          parse={(text) => parseDateText(text, 'Job start')}
+          parse={(text, state) => parseDateText(text, 'Job start', state.badInput)}
           onCommit={(anchorDate) => tryEdit({ kind: 'setAnchor', anchorDate })}
         />
         {schedule.anchorDate !== null && !asking && (
@@ -531,6 +550,26 @@ function JobStart({ schedule, tryEdit }: { schedule: ScheduleDocument; tryEdit: 
         </span>
       )}
     </div>
+  );
+}
+
+/** Shown when nothing is on this device and the saved schedule could not be read: never offers to start one. */
+function ScheduleUnavailable({ checking, onCheckAgain }: { checking: boolean; onCheckAgain?: () => void }) {
+  return (
+    <section className="start-schedule schedule-unavailable" aria-label="Schedule not available offline">
+      <h2>Schedule not available</h2>
+      <p>
+        The saved schedule for this job could not be reached, and this device has no copy of it. It may already have a
+        schedule, so starting one here is not offered until it can be checked.
+      </p>
+      {onCheckAgain ? (
+        <button type="button" className="row-button is-primary" disabled={checking} onClick={onCheckAgain}>
+          {checking ? 'Checking…' : 'Check again'}
+        </button>
+      ) : (
+        <p className="start-note">Open this job when connected to see its schedule.</p>
+      )}
+    </section>
   );
 }
 
@@ -595,9 +634,16 @@ export function ScheduleScreen({
   today,
   saveText,
   syncPanel,
+  missing = 'none',
+  checking = false,
+  onCheckAgain,
 }: {
-  /** Null when the job has no schedule yet; the screen then offers Start schedule. */
+  /** Null when there is no schedule to show; `missing` says whether the job has none or it could not be read. */
   schedule: ScheduleDocument | null;
+  /** With no schedule: `none` offers Start schedule; `unknown` (server unreachable) offers Check again instead. */
+  missing?: 'none' | 'unknown';
+  checking?: boolean;
+  onCheckAgain?: () => void;
   /** Apply one edit. It may throw `ScheduleError`; the screen shows the message and nothing changes. */
   onEdit: (edit: ScheduleEdit) => void;
   /** Start a schedule from a template. */
@@ -627,7 +673,7 @@ export function ScheduleScreen({
         <header className="schedule-header"><div><h1>Schedule</h1></div></header>
         {saveText && <p className="schedule-save" role="status">{saveText}</p>}
         {syncPanel}
-        <StartSchedule onStart={onStart} />
+        {missing === 'unknown' ? <ScheduleUnavailable checking={checking} onCheckAgain={onCheckAgain} /> : <StartSchedule onStart={onStart} />}
       </main>
     );
   }

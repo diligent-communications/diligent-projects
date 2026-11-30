@@ -18,10 +18,12 @@ import {
   nextSave,
   reconcileAfterUnknown,
   recoverStaleSending,
+  localFromServer,
   sendingLeaseMs,
   type LocalSchedule,
   type ServerSchedule,
 } from './offline-draft.ts';
+import type { LoadedSchedule, ScheduleDraftStorage } from './storage.ts';
 
 export type ScheduleSaveRequest = { jobId: string; requestId: string; baseRevision: number; schedule: ScheduleDocument };
 
@@ -101,6 +103,82 @@ export async function refreshIfSynced(access: Access, transport: ScheduleTranspo
   const adopted = adoptNewerServer(latest, latest.jobId, server);
   if (adopted && adopted !== latest) access.set(adopted);
   return 'checked';
+}
+
+/**
+ * What the host knows about the saved schedule when the screen opens.
+ * - `read`: the host read the server. `server` is the saved schedule, or null when the job has none.
+ * - `unknown`: the host could not read it (offline, unreachable). A null `server` then says nothing about whether
+ *   the job has a schedule, so the screen must not offer to start one.
+ */
+export type ServerReadState = 'read' | 'unknown';
+
+export type ScheduleNotice = { tone: 'info' | 'warning'; text: string } | null;
+
+export type OpenedSchedule = {
+  record: LocalSchedule | null;
+  loaded: LoadedSchedule;
+  /** Whether the job is known to have no saved schedule. False when nothing is on the device and the server is unknown. */
+  knownEmpty: boolean;
+  /** False when a copy taken from the server could not be kept on this device. */
+  persisted: boolean;
+  notice: ScheduleNotice;
+};
+
+/**
+ * Open a job's schedule: the device copy, replaced by a newer saved revision when it has no unsent edits. A copy taken
+ * from the server is written to the device at once, so a schedule that was only viewed is still there after an
+ * offline reload, at the revision that was shown.
+ */
+export function openScheduleDraft(
+  storage: ScheduleDraftStorage,
+  jobId: string,
+  server: { revision: number; document: ScheduleDocument } | null,
+  serverState: ServerReadState = 'read',
+): OpenedSchedule {
+  const loaded = storage.load(jobId);
+  const stored = loaded.status === 'loaded' ? loaded.record : null;
+  const known = serverState === 'read' ? server : null;
+  const record = adoptNewerServer(stored, jobId, known);
+  const persisted = record && record !== stored ? storage.save(record) : true;
+  let notice: ScheduleNotice = null;
+  if (stored && record !== stored) {
+    notice = { tone: 'info', text: `A newer saved revision (${record!.baseRevision}) was loaded. This device had no unsent edits.` };
+  } else if (loaded.status === 'loaded' && loaded.recoveredFromSending) {
+    notice = { tone: 'info', text: 'The page closed while a save was being sent. The server will be checked before anything is sent again.' };
+  } else if (loaded.status === 'damaged') {
+    const shown = record ? 'the saved schedule is shown' : 'nothing else was loaded';
+    notice =
+      loaded.movedTo === null
+        ? { tone: 'warning', text: `A damaged device draft could not be copied aside (storage is full or blocked), so it was left in place, not deleted. This device will not keep a copy of this schedule until it can be set aside; ${shown}.` }
+        : { tone: 'warning', text: `The copy kept on this device could not be read. It was set aside, not deleted, and ${shown}.` };
+  } else if (!storage.durable) {
+    notice = { tone: 'warning', text: 'This browser is not letting the app keep a copy on this device. Edits will be lost if the page is closed before they are sent.' };
+  }
+  return { record, loaded, knownEmpty: record === null && serverState === 'read', persisted, notice };
+}
+
+/**
+ * Nothing on this device and the server was not read: read it now (reconnect, focus, Check again). A schedule found
+ * there is taken as the device copy. `found` and `none` settle what the job has; `unreachable` leaves it unknown.
+ * `present` means a device copy appeared meanwhile and nothing was changed.
+ */
+export async function readWhenMissing(
+  access: { get: () => LocalSchedule | null; set: (next: LocalSchedule) => void },
+  jobId: string,
+  transport: ScheduleTransport,
+): Promise<'present' | 'found' | 'none' | 'unreachable'> {
+  if (access.get()) return 'present';
+  let server: ServerSchedule | null;
+  try {
+    server = await transport.read(jobId);
+  } catch {
+    return 'unreachable';
+  }
+  if (access.get()) return 'present';
+  if (!server) return 'none';
+  access.set(localFromServer(jobId, server));
+  return 'found';
 }
 
 export type Timers = {

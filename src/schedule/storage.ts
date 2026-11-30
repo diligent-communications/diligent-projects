@@ -4,7 +4,9 @@
  * - Each job's record is one JSON entry in `localStorage` (`diligent.schedule.draft.v1:<jobId>`).
  * - A record that was `sending` when the page closed comes back `uncertain`, so the server is read before anything
  *   is sent again (check-then-retry).
- * - A stored entry that cannot be read is moved aside, never silently replaced, and reported.
+ * - A stored entry that cannot be read is moved aside, never silently replaced, and reported. When it cannot be moved
+ *   aside (storage full or blocked), it stays where it is and this device keeps no copy of the job's draft until a
+ *   later save manages to move it: a save never writes over it.
  * - When the browser gives no usable storage (private mode, blocked site data, quota), the draft falls back to memory
  *   and says so: `durable` is false and the screen tells the person edits will not survive a reload.
  * - Other tabs of the same app see each other's writes through the browser `storage` event.
@@ -22,7 +24,10 @@ export type KeyValueStorage = {
 export type LoadedSchedule =
   | { status: 'none' }
   | { status: 'loaded'; record: LocalSchedule; recoveredFromSending: boolean }
-  /** The stored entry could not be read. It was kept under `movedTo` and nothing was loaded. */
+  /**
+   * The stored entry could not be read and nothing was loaded. It was kept under `movedTo`, or, when `movedTo` is null,
+   * it could not be copied aside and was left in place: `save` then refuses to write over it until it can be moved.
+   */
   | { status: 'damaged'; movedTo: string | null };
 
 export type ScheduleDraftStorage = {
@@ -114,6 +119,25 @@ export function createScheduleDraftStorage(
   const durable = backing !== null;
   const store = backing ?? memoryStorage();
   const now = options.now ?? (() => new Date().toISOString());
+  /** Keys holding an unreadable entry that could not be copied aside. Writing there would destroy it. */
+  const held = new Set<string>();
+
+  /** Copy an unreadable entry beside its key and remove it. Returns where it went, or null when that failed. */
+  function moveAside(key: string, text: string): string | null {
+    const movedTo = `${key}.unreadable.${now()}`;
+    try {
+      store.setItem(movedTo, text);
+    } catch {
+      return null;
+    }
+    try {
+      store.removeItem(key);
+    } catch {
+      // The copy is safe; the original is still at the key and is replaced by the next save.
+    }
+    held.delete(key);
+    return movedTo;
+  }
 
   function decode(jobId: string, text: string | null): LoadedSchedule | 'damaged' {
     if (text === null) return { status: 'none' };
@@ -141,24 +165,33 @@ export function createScheduleDraftStorage(
       const decoded = decode(jobId, text);
       if (decoded !== 'damaged') return decoded;
       // Keep the unreadable entry beside the job's key rather than overwrite it.
-      const movedTo = `${key}.unreadable.${now()}`;
-      try {
-        store.setItem(movedTo, text ?? '');
-        store.removeItem(key);
-        return { status: 'damaged', movedTo };
-      } catch {
-        return { status: 'damaged', movedTo: null };
-      }
+      const movedTo = moveAside(key, text ?? '');
+      if (movedTo === null) held.add(key);
+      return { status: 'damaged', movedTo };
     },
     save(record) {
+      const key = scheduleDraftKey(record.jobId);
+      if (held.has(key)) {
+        // Try once more to set the unreadable entry aside; never write over it.
+        let text: string | null;
+        try {
+          text = store.getItem(key);
+        } catch {
+          return false;
+        }
+        if (text !== null && moveAside(key, text) === null) return false;
+        held.delete(key);
+      }
       try {
-        store.setItem(scheduleDraftKey(record.jobId), JSON.stringify({ version: 1, record }));
+        store.setItem(key, JSON.stringify({ version: 1, record }));
         return true;
       } catch {
         return false;
       }
     },
     remove(jobId) {
+      // An unreadable entry that could not be set aside is kept, not deleted.
+      if (held.has(scheduleDraftKey(jobId))) return;
       try {
         store.removeItem(scheduleDraftKey(jobId));
       } catch {

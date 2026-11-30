@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { applyScheduleEdit } from './engine.ts';
 import { taskById } from './model.ts';
-import { clearAnchorEffect, datePending, lagPredecessor, linkEffect, newTaskId, parseDateText, parseDuration, parseLag, parseTaskName, pickedDate, pickPredecessor, startScheduleAnchor, unpinEffect, type LinkDraft } from './sheet-input.ts';
+import { clearAnchorEffect, datePending, draftLag, lagPredecessor, linkEffect, linkPending, newTaskId, parseDateText, parseDuration, parseLag, parseTaskName, pickedDate, pickPredecessor, startScheduleAnchor, unpinEffect, type LinkDraft } from './sheet-input.ts';
 import { defaultScheduleTemplateId, findScheduleTemplate, startFromTemplate } from './templates.ts';
 
 const fresh = () => startFromTemplate(findScheduleTemplate(defaultScheduleTemplateId)!, 'SYN-JOB-1', '2027-03-01');
@@ -136,7 +136,7 @@ test('regression: a lag edit uses the predecessor showing in the picker, and pic
   assert.notEqual(effect.prompt, null);
   draft = { ...draft, prompt: effect.prompt };
   draft = pickPredecessor(draft, 'footings');
-  assert.deepEqual(draft, { choice: 'footings', prompt: null });
+  assert.deepEqual(draft, { choice: 'footings', prompt: null, lag: null });
   // Re-picking the same choice keeps the prompt.
   const asked: LinkDraft<string> = { choice: 'footings', prompt: 'ask' };
   assert.equal(pickPredecessor(asked, 'footings'), asked);
@@ -150,4 +150,38 @@ test('regression: Start schedule refuses a half-typed job start instead of creat
   assert.deepEqual(startScheduleAnchor('', false), { ok: true, value: null });
   assert.deepEqual(startScheduleAnchor('2027-03-01', false), { ok: true, value: '2027-03-01' });
   assert.equal(startScheduleAnchor('0202-03-01', false).ok, false);
+});
+
+test('regression: a typed lag waiting on a prompt stays visible and carries across a new predecessor pick', () => {
+  let schedule = fresh();
+  schedule = applyScheduleEdit(schedule, { kind: 'moveStart', taskId: 'slab', start: '2027-05-03' });
+  const slab = taskById(schedule, 'slab');
+  const saved = slab.predecessorId ?? '';
+  // Typing lag 3 on the pinned slab opens a prompt: the typed lag is held in the draft and shown in the field.
+  const effect = linkEffect(schedule, 'slab', saved || null, 3);
+  assert.notEqual(effect.prompt, null);
+  let draft: LinkDraft<string> = { choice: saved, prompt: effect.prompt, lag: 3 };
+  assert.equal(draftLag(draft, slab.lagDays), 3, 'the lag field shows the typed lag, not the saved one');
+  assert.equal(linkPending(draft, saved, slab.lagDays), true);
+  // Picking another predecessor drops the prompt but keeps the typed lag, so Apply uses it.
+  draft = pickPredecessor(draft, 'excavation');
+  assert.equal(draft.prompt, null);
+  assert.equal(draftLag(draft, slab.lagDays), 3);
+  const applied = linkEffect(schedule, 'slab', lagPredecessor(draft), draftLag(draft, slab.lagDays));
+  assert.deepEqual(applied.edit, { kind: 'link', taskId: 'slab', predecessorId: 'excavation', lagDays: 3, scheduleMode: 'dependency' });
+  // Picking back to the saved predecessor still leaves the typed lag pending, so it is not silently dropped.
+  draft = pickPredecessor(draft, saved);
+  assert.equal(linkPending(draft, saved, slab.lagDays), true);
+  // Nothing typed: the saved lag applies and nothing is pending.
+  const untouched: LinkDraft<string> = { choice: saved, prompt: null, lag: null };
+  assert.equal(draftLag(untouched, slab.lagDays), slab.lagDays);
+  assert.equal(linkPending(untouched, saved, slab.lagDays), false);
+});
+
+test('regression: an empty date field holding a half-typed date is refused, not read as unchanged', () => {
+  const partial = parseDateText('', 'Job start', true);
+  assert.equal(partial.ok, false);
+  assert.match((partial as { message: string }).message, /Job start is not a full date/);
+  assert.equal(parseDateText('', 'Start').ok, false, 'a blank date is still refused');
+  assert.deepEqual(parseDateText('2027-03-01', 'Start', false), { ok: true, value: '2027-03-01' });
 });

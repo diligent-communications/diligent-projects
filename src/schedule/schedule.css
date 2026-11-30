@@ -161,9 +161,12 @@
 
 /* A field whose text was not saved keeps it, marked, with its own message. */
 .field { display: block; min-width: 0; }
-/* A full, changed date not saved yet: the field is marked and a Save button sits right beside it. */
-.field.is-pending { display: flex; align-items: stretch; gap: 4px; }
-.field.is-pending > input { flex: 1 1 auto; min-width: 0; }
+/*
+ * A full, changed date not saved yet: the field is marked and a Save button sits under it. Stacked, not side by side,
+ * so the date input keeps the column's full width and the whole date (with its year) stays readable.
+ */
+.field.is-pending { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.field.is-pending > input { align-self: stretch; min-width: 0; }
 .schedule-app input.is-pending { border-color: var(--s-tentative); box-shadow: inset 0 0 0 1px var(--s-tentative); }
 .field-save {
   flex: 0 0 auto;
@@ -467,4 +470,9 @@
   .cal-count { position: static; font-size: 0.68rem; }
   .cal-grid th { text-align: center; padding: 4px 0; font-size: 0.7rem; }
   .cal-legend { flex-wrap: wrap; }
+}
+
+/* Narrow phones: Finish gets the full width like Start, so neither date clips its year. */
+@media (max-width: 420px) {
+  .schedule-table tr.task-row > .col-finish { grid-column: 1 / -1; }
 }

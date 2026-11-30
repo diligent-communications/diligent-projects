@@ -17,8 +17,13 @@ export function pickedDate(text: string): text is IsoDate {
   return isIsoDate(text) && text >= '1990-01-01' && text <= '2199-12-31';
 }
 
-export function parseDateText(text: string, field: string): Parsed<IsoDate> {
+/**
+ * A date field's text. `badInput` is the native input's `validity.badInput`: a half-typed date reads as empty text, so
+ * with it set an empty value is a partial date, not a blank one.
+ */
+export function parseDateText(text: string, field: string, badInput = false): Parsed<IsoDate> {
   const trimmed = text.trim();
+  if (badInput && trimmed === '') return { ok: false, message: `${field} is not a full date. Finish typing the month, day and 4-digit year.` };
   if (trimmed === '') return { ok: false, message: `${field} needs a full date: month, day and 4-digit year.` };
   if (!pickedDate(trimmed)) return { ok: false, message: `${field} is not a full date. Finish typing the month, day and 4-digit year.` };
   return { ok: true, value: trimmed };
@@ -149,14 +154,26 @@ export function datePending(text: string, saved: string): boolean {
 }
 
 /**
- * The After picker while a predecessor change waits to be applied. `choice` is the picked task ID ('' for Job start).
- * Picking again drops any open prompt, so Apply can only ever apply what the picker shows now.
+ * The After picker while a predecessor or lag change waits to be applied. `choice` is the picked task ID ('' for Job
+ * start). `lag` is a typed lag waiting on a prompt (null or absent when the saved lag applies): it stays in the lag
+ * field while the prompt is open. Picking again drops any open prompt, so Apply can only ever apply what the picker
+ * shows now, but keeps the typed lag, so it is applied with the new predecessor instead of silently reverting.
  */
-export type LinkDraft<P> = { choice: string; prompt: P | null };
+export type LinkDraft<P> = { choice: string; prompt: P | null; lag?: number | null };
 
 export function pickPredecessor<P>(draft: LinkDraft<P>, choice: string): LinkDraft<P> {
   if (choice === draft.choice) return draft;
-  return { choice, prompt: null };
+  return { choice, prompt: null, lag: draft.lag ?? null };
+}
+
+/** The lag a link change uses and the lag field shows: a typed one still waiting, otherwise the saved lag. */
+export function draftLag(draft: { lag?: number | null }, savedLag: number): number {
+  return draft.lag ?? savedLag;
+}
+
+/** Whether the picker or a typed lag holds a change that is not applied yet. */
+export function linkPending(draft: { choice: string; lag?: number | null }, savedChoice: string, savedLag: number): boolean {
+  return draft.choice !== savedChoice || draftLag(draft, savedLag) !== savedLag;
 }
 
 /** The predecessor a lag edit uses: the one showing in the picker, applied or not, so a lag never lands on a stale one. */

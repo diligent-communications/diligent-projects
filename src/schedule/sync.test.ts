@@ -12,7 +12,7 @@ import {
   type ServerSchedule,
 } from './offline-draft.ts';
 import { createScheduleDraftStorage, type KeyValueStorage } from './storage.ts';
-import { createScheduleSyncController, retryDelaysMs, type ScheduleSaveAnswer, type ScheduleTransport, type Timers } from './sync.ts';
+import { createScheduleSyncController, openScheduleDraft, readWhenMissing, retryDelaysMs, type ScheduleSaveAnswer, type ScheduleTransport, type Timers } from './sync.ts';
 import { scheduleTemplates, startFromTemplate } from './templates.ts';
 
 const base = startFromTemplate(scheduleTemplates[0]!, 'SYN-JOB-1', '2027-03-01');
@@ -297,3 +297,68 @@ test('regression: leaving Schedule while a save is in flight, then editing on th
   assert.equal(taskById(kept!.document, 'roofing').durationDays, 7, 'the newer edit is kept');
   assert.equal(kept!.saveState, 'uncertain', 'still checked before anything is sent again');
 });
+
+test('regression: a schedule only viewed online is kept on the device and opens after an offline reload', async () => {
+  const values = new Map<string, string>();
+  const backing: KeyValueStorage = { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => void values.set(key, value), removeItem: (key) => void values.delete(key) };
+  const revision3 = applyScheduleEdit(base, { kind: 'setDuration', taskId: 'framing', durationDays: 7 });
+
+  // View online, make no edit.
+  const online = openScheduleDraft(createScheduleDraftStorage(backing), 'SYN-JOB-1', { revision: 3, document: revision3 });
+  assert.equal(online.record!.baseRevision, 3);
+  assert.equal(online.persisted, true);
+  assert.equal(online.knownEmpty, false);
+
+  // Go offline and reload: the host could not read the server.
+  const offline = openScheduleDraft(createScheduleDraftStorage(backing), 'SYN-JOB-1', null, 'unknown');
+  assert.equal(offline.loaded.status, 'loaded');
+  assert.equal(offline.record!.baseRevision, 3);
+  assert.equal(offline.record!.saveState, 'synced');
+  assert.equal(taskById(offline.record!.document, 'framing').durationDays, 7);
+  assert.equal(offline.notice, null);
+
+  // A newer saved revision over an older synced device copy is stored too, so an offline reload does not go back.
+  const revision4 = applyScheduleEdit(revision3, { kind: 'setDuration', taskId: 'framing', durationDays: 8 });
+  const newer = openScheduleDraft(createScheduleDraftStorage(backing), 'SYN-JOB-1', { revision: 4, document: revision4 });
+  assert.equal(newer.record!.baseRevision, 4);
+  const again = openScheduleDraft(createScheduleDraftStorage(backing), 'SYN-JOB-1', null, 'unknown');
+  assert.equal(again.record!.baseRevision, 4);
+  assert.equal(taskById(again.record!.document, 'framing').durationDays, 8);
+});
+
+test('regression: with nothing on the device, an unreachable server is unknown, not "no schedule", and reconnect reads it', async () => {
+  const storage = createScheduleDraftStorage(mapBacking());
+  // Unreachable: not known to be empty, so Start schedule is not offered.
+  const unknown = openScheduleDraft(storage, 'SYN-JOB-1', null, 'unknown');
+  assert.equal(unknown.record, null);
+  assert.equal(unknown.knownEmpty, false);
+  // A server prop is ignored while its state is unknown.
+  assert.equal(openScheduleDraft(createScheduleDraftStorage(mapBacking()), 'SYN-JOB-1', { revision: 2, document: base }, 'unknown').record, null);
+  // The host read the server and the job has none: known empty (the default stays backward compatible).
+  assert.equal(openScheduleDraft(createScheduleDraftStorage(mapBacking()), 'SYN-JOB-1', null).knownEmpty, true);
+
+  const server = fakeServer({ revision: 2, document: base });
+  const { box, access } = holder(null);
+  let reachable = false;
+  const flaky: ScheduleTransport = {
+    save: server.transport.save,
+    read: async (jobId) => {
+      if (!reachable) throw new Error('offline');
+      return server.transport.read(jobId);
+    },
+  };
+  assert.equal(await readWhenMissing(access, 'SYN-JOB-1', flaky), 'unreachable');
+  assert.equal(box.record, null);
+  reachable = true;
+  assert.equal(await readWhenMissing(access, 'SYN-JOB-1', flaky), 'found');
+  assert.equal(box.record!.baseRevision, 2);
+  assert.equal(box.record!.saveState, 'synced');
+  assert.equal(await readWhenMissing(access, 'SYN-JOB-1', flaky), 'present');
+  const empty: ScheduleTransport = { save: server.transport.save, read: async () => null };
+  assert.equal(await readWhenMissing(holder(null).access, 'SYN-JOB-1', empty), 'none');
+});
+
+function mapBacking(): KeyValueStorage {
+  const values = new Map<string, string>();
+  return { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => void values.set(key, value), removeItem: (key) => void values.delete(key) };
+}

@@ -3,7 +3,7 @@ import test from 'node:test';
 import type { ScheduleDocument } from './model.ts';
 import { editLocal, keepDeviceCopy, localFromServer, markSending, nextSave, type LocalSchedule, type ServerSchedule } from './offline-draft.ts';
 import { createScheduleDraftStorage, scheduleDraftKey, type KeyValueStorage } from './storage.ts';
-import { syncScheduleOnce, type ScheduleSaveAnswer, type ScheduleTransport } from './sync.ts';
+import { openScheduleDraft, syncScheduleOnce, type ScheduleSaveAnswer, type ScheduleTransport } from './sync.ts';
 import { scheduleTemplates, startFromTemplate } from './templates.ts';
 
 const base = startFromTemplate(scheduleTemplates[0]!, 'SYN-JOB-1', '2027-03-01');
@@ -190,4 +190,44 @@ test('a conflict waits for the person, then Keep my copy sends a new save on the
   await syncScheduleOnce(access, server.transport, { retryScheduled: true, newId });
   assert.equal(record.saveState, 'synced');
   assert.equal(record.baseRevision, 3);
+});
+
+test('regression: a damaged draft that cannot be copied aside is left in place, never overwritten, and reported truthfully', () => {
+  const { values, backing } = mapStorage();
+  const key = scheduleDraftKey('SYN-JOB-1');
+  values.set(key, 'not json');
+  let full = true;
+  const guarded: KeyValueStorage = {
+    getItem: (k) => backing.getItem(k),
+    // Storage is full: any new key fails; rewriting an existing key would succeed (and destroy the damaged entry).
+    setItem: (k, v) => {
+      if (full && !values.has(k)) throw new Error('QuotaExceededError');
+      backing.setItem(k, v);
+    },
+    removeItem: (k) => backing.removeItem(k),
+  };
+  const storage = createScheduleDraftStorage(guarded, { now: () => 'T1' });
+  const opened = openScheduleDraft(storage, 'SYN-JOB-1', { revision: 1, document: base });
+  assert.deepEqual(opened.loaded, { status: 'damaged', movedTo: null });
+  assert.equal(opened.notice!.tone, 'warning');
+  assert.match(opened.notice!.text, /could not be copied aside/);
+  assert.doesNotMatch(opened.notice!.text, /It was set aside/);
+  // The server copy is shown, but it is not written over the damaged entry.
+  assert.equal(opened.record!.baseRevision, 1);
+  assert.equal(opened.persisted, false);
+  assert.equal(values.get(key), 'not json');
+  assert.equal(storage.save(edited()), false);
+  storage.remove('SYN-JOB-1');
+  assert.equal(values.get(key), 'not json', 'remove keeps it too');
+  // Once there is room, the next save sets it aside first, then writes.
+  full = false;
+  assert.equal(storage.save(edited()), true);
+  assert.equal(values.get(`${key}.unreadable.T1`), 'not json');
+  assert.equal(storage.load('SYN-JOB-1').status, 'loaded');
+
+  // When it was set aside, the notice says so.
+  const other = mapStorage();
+  other.values.set(key, 'not json');
+  const moved = openScheduleDraft(createScheduleDraftStorage(other.backing, { now: () => 'T2' }), 'SYN-JOB-1', { revision: 1, document: base });
+  assert.match(moved.notice!.text, /It was set aside, not deleted/);
 });

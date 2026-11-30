@@ -5,6 +5,9 @@
  * - A device copy with no unsent edits (`synced`) takes any newer saved revision: on load, when the host passes a
  *   newer `server`, and on reconnect, focus or Check now. Unsent edits are never replaced.
  * - Sync runs through `createScheduleSyncController`: real backoff timers after a failure, never a tight loop.
+ * - A copy taken from the server is written to the device at once, so a schedule that was only viewed opens offline.
+ * - When the host could not read the server (`serverState="unknown"`) and the device has nothing, the screen says so
+ *   and offers Check again instead of Start schedule; reconnect and focus read the server too.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ScheduleEdit } from './engine';
@@ -23,10 +26,18 @@ import {
 } from './offline-draft';
 import { ScheduleScreen } from './ScheduleScreen';
 import { browserScheduleDraftStorage, type ScheduleDraftStorage } from './storage';
-import { createScheduleSyncController, type ScheduleSyncController, type ScheduleTransport } from './sync';
+import {
+  createScheduleSyncController,
+  openScheduleDraft,
+  readWhenMissing,
+  type ScheduleNotice,
+  type ScheduleSyncController,
+  type ScheduleTransport,
+  type ServerReadState,
+} from './sync';
 import { findScheduleTemplate, startFromTemplate } from './templates';
 
-type Notice = { tone: 'info' | 'warning'; text: string } | null;
+type Notice = ScheduleNotice;
 
 function ConflictPanel({ record, onKeep, onUseServer }: { record: LocalSchedule; onKeep: () => void; onUseServer: () => void }) {
   const [confirm, setConfirm] = useState<'keep' | 'drop' | null>(null);
@@ -99,6 +110,7 @@ export function ScheduleWorkspace({
   jobId,
   today,
   server,
+  serverState = 'read',
   transport,
   storage: givenStorage,
 }: {
@@ -106,32 +118,23 @@ export function ScheduleWorkspace({
   today: IsoDate;
   /** The saved schedule when the host read it, or null when the job has none. A newer one replaces a synced copy. */
   server: { revision: number; document: ScheduleDocument } | null;
+  /** `unknown` when the host could not read the server: a null `server` then does not mean the job has no schedule. */
+  serverState?: ServerReadState;
   /** How to reach `schedule.save` and `schedule.read`. Without it, edits stay on this device. */
   transport?: ScheduleTransport;
   storage?: ScheduleDraftStorage;
 }) {
   const storage = useMemo(() => givenStorage ?? browserScheduleDraftStorage(), [givenStorage]);
   // Read the device copy once. Loading can move an unreadable entry aside, so it must not run twice.
-  const [initial] = useState(() => {
-    const loaded = storage.load(jobId);
-    const stored = loaded.status === 'loaded' ? loaded.record : null;
-    const record = adoptNewerServer(stored, jobId, server);
-    let notice: Notice = null;
-    if (stored && record !== stored) {
-      notice = { tone: 'info', text: `A newer saved revision (${record!.baseRevision}) was loaded. This device had no unsent edits.` };
-    } else if (loaded.status === 'loaded' && loaded.recoveredFromSending) {
-      notice = { tone: 'info', text: 'The page closed while a save was being sent. The server will be checked before anything is sent again.' };
-    } else if (loaded.status === 'damaged') {
-      notice = { tone: 'warning', text: 'The copy kept on this device could not be read. It was set aside, not deleted, and the saved schedule is shown.' };
-    } else if (!storage.durable) {
-      notice = { tone: 'warning', text: 'This browser is not letting the app keep a copy on this device. Edits will be lost if the page is closed before they are sent.' };
-    }
-    return { record, notice };
-  });
+  // A copy taken from the server is written to the device here, so it survives an offline reload.
+  const [initial] = useState(() => openScheduleDraft(storage, jobId, server, serverState));
   const [notice, setNotice] = useState<Notice>(initial.notice);
   const [record, setRecordState] = useState<LocalSchedule | null>(initial.record);
   const recordRef = useRef(record);
-  const [persistFailed, setPersistFailed] = useState(false);
+  const [persistFailed, setPersistFailed] = useState(!initial.persisted);
+  // Whether the job is known to have no schedule. Until then Start schedule is not offered.
+  const [knownEmpty, setKnownEmpty] = useState(initial.knownEmpty);
+  const [checking, setChecking] = useState(false);
 
   const setRecord = useCallback(
     (next: LocalSchedule) => {
@@ -144,13 +147,15 @@ export function ScheduleWorkspace({
 
   // The host passed a newer saved revision (an agent or another device saved). Unsent edits are kept.
   useEffect(() => {
+    if (serverState !== 'read') return;
     const current = recordRef.current;
     const next = adoptNewerServer(current, jobId, server);
     if (next && next !== current) {
       setRecord(next);
       if (current) setNotice({ tone: 'info', text: `Updated to saved revision ${next.baseRevision}.` });
     }
-  }, [server, jobId, setRecord]);
+    if (!next) setKnownEmpty(true);
+  }, [server, serverState, jobId, setRecord]);
 
   // Another tab of this app changed the same job's draft.
   useEffect(
@@ -165,12 +170,34 @@ export function ScheduleWorkspace({
   );
 
   const controller = useRef<ScheduleSyncController | null>(null);
+  const checkMissing = useRef<((explicit?: boolean) => Promise<void>) | null>(null);
   useEffect(() => {
     if (!transport) return;
     const sync = createScheduleSyncController({ get: () => recordRef.current, set: setRecord }, transport);
     controller.current = sync;
+    let live = true;
+    let reading = false;
+    // Nothing on this device and the server state unknown: read it, so a schedule saved elsewhere comes back.
+    const missing = async (explicit = false) => {
+      if (reading || recordRef.current) return;
+      reading = true;
+      setChecking(true);
+      const outcome = await readWhenMissing(
+        { get: () => recordRef.current, set: (next) => { if (live) setRecord(next); } },
+        jobId,
+        transport,
+      );
+      reading = false;
+      if (!live) return;
+      setChecking(false);
+      if (outcome === 'none') setKnownEmpty(true);
+      if (outcome === 'unreachable' && explicit) setNotice({ tone: 'warning', text: 'The saved schedule could not be reached. Nothing was changed.' });
+      if (outcome === 'found') setNotice(null);
+    };
+    checkMissing.current = missing;
     sync.kick();
-    const check = () => void sync.checkNow();
+    if (!recordRef.current && !initial.knownEmpty) void missing();
+    const check = () => void (recordRef.current ? sync.checkNow() : missing());
     const visible = () => {
       if (document.visibilityState === 'visible') check();
     };
@@ -178,13 +205,15 @@ export function ScheduleWorkspace({
     window.addEventListener('focus', check);
     document.addEventListener('visibilitychange', visible);
     return () => {
+      live = false;
       sync.dispose();
       if (controller.current === sync) controller.current = null;
+      if (checkMissing.current === missing) checkMissing.current = null;
       window.removeEventListener('online', check);
       window.removeEventListener('focus', check);
       document.removeEventListener('visibilitychange', visible);
     };
-  }, [transport, setRecord]);
+  }, [transport, setRecord, jobId]);
 
   // A new record may have something to send. The controller ignores this while it is running or waiting to retry.
   useEffect(() => {
@@ -222,6 +251,7 @@ export function ScheduleWorkspace({
       storage.remove(jobId);
       recordRef.current = null;
       setRecordState(null);
+      setKnownEmpty(true);
     }
     setNotice({ tone: 'info', text: next ? `Showing saved revision ${next.baseRevision}. This device's edits were dropped.` : 'Nothing is saved for this job yet. This device\'s schedule was dropped.' });
   };
@@ -252,5 +282,17 @@ export function ScheduleWorkspace({
     </>
   );
 
-  return <ScheduleScreen schedule={record?.document ?? null} today={today} saveText={saveText} syncPanel={panel} onEdit={onEdit} onStart={onStart} />;
+  return (
+    <ScheduleScreen
+      schedule={record?.document ?? null}
+      today={today}
+      saveText={saveText}
+      syncPanel={panel}
+      onEdit={onEdit}
+      onStart={onStart}
+      missing={record || knownEmpty ? 'none' : 'unknown'}
+      checking={checking}
+      onCheckAgain={transport ? () => void checkMissing.current?.(true) : undefined}
+    />
+  );
 }
