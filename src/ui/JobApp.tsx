@@ -5,7 +5,7 @@ import { listJobIds, loadFile, loadRecord, saveFile } from '../jobs/browser-stor
 import { maxDocumentBytes } from '../jobs/limits';
 import { reconcileSyncResult, recordAfterOnline, recordAfterOpenSave, recordForOpenJob } from '../jobs/reconcile';
 import { fetchServerDocument, flushJob, persistRecord, recordNeedsSync, removeSavedDocument, sha256Bytes } from '../jobs/sync';
-import { pinSavedRevision, previewStatusText } from '../jobs/packet';
+import { canPinPreview, detailsReady, pinSavedRevision, previewStatusText } from '../jobs/packet';
 import { adoptTabRecord, draftStatusText, keepBrowserCopy, keepTabCopy, recoveryPanel, saveStatusText, shouldLoadBroadcast, showLocalApiRetry, snapshotDifferences, useOtherTab, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
 import { EstimateScreen } from './EstimateScreen';
 import { PacketPreview } from './PacketPreview';
@@ -62,14 +62,6 @@ function documentPlace(record: LocalRecord, documentId: string) {
   if (state === 'server') return 'On the local API';
   if (state === 'missing') return 'Not in this browser';
   return 'In this browser';
-}
-
-function canPin(record: LocalRecord, quantityBlocked: boolean) {
-  return !quantityBlocked && record.stored && !record.browserSaveError && record.saveState === 'synced' && record.baseRevision != null && record.pending == null && record.conflict == null && record.tabNotice == null && record.snapshot.draft != null;
-}
-
-function detailsReady(snapshot: JobSnapshot) {
-  return snapshot.customerName.trim() !== '' && snapshot.siteLabel.trim() !== '';
 }
 
 export function JobApp() {
@@ -259,7 +251,7 @@ export function JobApp() {
     const current = recordRef.current;
     if (!current) return;
     if (!window.confirm(`Remove ${document.name} from this job?`)) return;
-    const saved = await removeSavedDocument(current, document.id);
+    const saved = await removeSavedDocument({ ...current, writerId: tabWriterId.current }, document.id);
     if (!saved.stored || saved.browserSaveError || saved.snapshot.documents.some((item) => item.id === document.id)) {
       setFileError(`${document.name} is still on this job because the browser could not save the change.`);
       return;
@@ -284,6 +276,7 @@ export function JobApp() {
           if (current) {
             const next = {
               ...current,
+              writerId: tabWriterId.current,
               documentLocal: { ...current.documentLocal, [document.id]: true as const },
               documentSync: {
                 ...current.documentSync,
@@ -340,7 +333,7 @@ export function JobApp() {
 
   function pinPreview() {
     const current = recordRef.current;
-    if (!current || !canPin(current, quantityBlocksPreview)) return;
+    if (!current || !canPinPreview(current, quantityBlocksPreview)) return;
     const next = pinSavedRevision(current, template);
     void commit(next);
     window.location.hash = `#/job/${jobId}/preview`;
@@ -361,35 +354,26 @@ export function JobApp() {
   async function useOther() {
     const current = recordRef.current;
     if (!current) return;
-    if (current.tabNotice) {
-      const stored = await loadRecord(jobId);
-      if (!stored || stored.localRevision !== current.tabNotice.localRevision) {
-        if (stored) {
-          const refreshed = {
-            ...current,
-            tabNotice: { localRevision: stored.localRevision, snapshot: structuredClone(stored.snapshot) },
-          };
-          recordRef.current = refreshed;
-          setRecord(refreshed);
-        }
-        return;
+    const stored = await loadRecord(jobId);
+    if (current.tabNotice && (!stored || stored.localRevision !== current.tabNotice.localRevision)) {
+      if (stored) {
+        const refreshed = {
+          ...current,
+          tabNotice: { localRevision: stored.localRevision, snapshot: structuredClone(stored.snapshot) },
+        };
+        recordRef.current = refreshed;
+        setRecord(refreshed);
       }
-      const adopted: LocalRecord = {
-        ...stored,
-        writerId: tabWriterId.current,
-        conflict: current.conflict ?? stored.conflict,
-        saveState: (current.conflict ?? stored.conflict) ? 'conflict' : stored.saveState,
-        tabNotice: null,
-        browserSaveError: false,
-        expectedStoredRevision: stored.localRevision,
-      };
+      return;
+    }
+    const next = useOtherTab(current, stored);
+    if (current.tabNotice) {
+      const adopted = { ...next, writerId: tabWriterId.current };
       recordRef.current = adopted;
       setRecord(adopted);
       return;
     }
-    const stored = await loadRecord(jobId);
     const compared = current.expectedStoredRevision ?? current.localRevision;
-    const next = useOtherTab(current, stored);
     await commit({ ...next, expectedStoredRevision: compared }, 'resolution');
   }
 
@@ -432,7 +416,7 @@ export function JobApp() {
         <p className="save-status" data-draft-status="" role="status">{draftStatusText(record)}</p>
         <p className="save-status" data-save-state={record.saveState} role="status">{saveStatusText(record)}</p>
         <div className="job-actions packet-actions">
-          {record.snapshot.draft ? <button type="button" onClick={pinPreview} disabled={!canPin(record, quantityBlocksPreview)}>Preview this saved revision</button> : null}
+          {record.snapshot.draft ? <button type="button" onClick={pinPreview} disabled={!canPinPreview(record, quantityBlocksPreview)}>Preview this saved revision</button> : null}
           {showLocalApiRetry(record) ? <button type="button" onClick={retrySync}>Try the local API again</button> : null}
         </div>
       </header>

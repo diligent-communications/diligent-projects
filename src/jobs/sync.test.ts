@@ -786,3 +786,36 @@ test('a damaged API store retries on the next flush without another edit', async
   assert.equal(retried?.baseRevision, 5);
   assert.match(saveStatusText(retried!), /Synced to the local API, revision 5/);
 });
+
+test('removing a document stores the acting tab writer id', async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const jobId = 'SYN-REMOVE-WRITER';
+  const snapshot = priced(jobId, 10);
+  snapshot.documents = [{ id: 'doc-plan', name: 'synthetic-plan.txt', mediaType: 'text/plain', byteLength: 4, sha256: 'abc' }];
+  await memory.store.saveRecord(record(snapshot, {
+    baseRevision: 4,
+    localRevision: 4,
+    pending: null,
+    saveState: 'synced',
+    writerId: 'tab-b',
+    expectedStoredRevision: 4,
+    documentSync: { 'doc-plan': 'server' },
+    documentLocal: { 'doc-plan': true },
+  }), 'sync');
+  const acting = record(snapshot, {
+    baseRevision: 4,
+    localRevision: 4,
+    pending: null,
+    saveState: 'synced',
+    writerId: 'tab-a',
+    expectedStoredRevision: 4,
+    documentSync: { 'doc-plan': 'server' },
+    documentLocal: { 'doc-plan': true },
+  });
+  const saved = await removeSavedDocument(acting, 'doc-plan');
+  assert.equal(saved.writerId, 'tab-a');
+  assert.equal(saved.snapshot.documents.some((item) => item.id === 'doc-plan'), false);
+  assert.equal((await memory.store.loadRecord(jobId))?.writerId, 'tab-a');
+});

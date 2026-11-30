@@ -93,6 +93,31 @@ test('an equal-revision stale tab keeps its notice, and Use the other tab restor
   assert.notEqual(quantityOf(adopted.snapshot), quantityOf(typed.snapshot));
 });
 
+test('Use the other tab adopts a stored copy whose conflict is already resolved', () => {
+  const jobId = 'SYN-OTHER-RESOLVED';
+  const storedSnapshot = priced(jobId, 10);
+  const stored = record(storedSnapshot, {
+    localRevision: 6,
+    writerId: 'tab-b',
+    conflict: null,
+    saveState: 'synced',
+    pending: null,
+  });
+  const live = record(priced(jobId, 12), {
+    localRevision: 5,
+    writerId: 'tab-a',
+    saveState: 'conflict',
+    conflict: { serverRevision: 3, serverSnapshot: priced(jobId, 9) },
+    tabNotice: { localRevision: 6, snapshot: storedSnapshot },
+  });
+  const adopted = useOtherTab(live, stored);
+  assert.equal(adopted.conflict, null);
+  assert.equal(adopted.tabNotice, null);
+  assert.equal(adopted.saveState, 'synced');
+  assert.equal(quantityOf(adopted.snapshot), 10);
+  assert.notEqual(quantityOf(adopted.snapshot), 9);
+});
+
 test('a second keystroke sent before the stale result returns does not overwrite the other tab', async () => {
   resetSyncForTests();
   const memory = createMemoryStore();

@@ -1,4 +1,4 @@
-import { projectLine, type EstimateTemplate } from '../estimate/model.ts';
+import { formatCents, projectLine, type EstimateTemplate } from '../estimate/model.ts';
 import { canonicalJson, type JobSnapshot, type LocalRecord } from './revision.ts';
 
 export type PacketLine = {
@@ -18,7 +18,7 @@ export type Packet = {
   siteLabel: string;
   revision: number;
   taxApplied: false;
-  contractorChargeCents: number;
+  contractorChargeCents: number | null;
   lines: PacketLine[];
   incomplete: { id: string; name: string; reason: string }[];
   excluded: { id: string; name: string; costCents: number; reason: string };
@@ -108,7 +108,7 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
     siteLabel: snapshot.siteLabel,
     revision,
     taxApplied: false,
-    contractorChargeCents: lines.reduce((sum, line) => sum + line.chargeCents, 0),
+    contractorChargeCents: lines.length === 0 ? null : lines.reduce((sum, line) => sum + line.chargeCents, 0),
     lines,
     incomplete,
     excluded: { ...excluded },
@@ -122,8 +122,8 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
     markupReference: {
       id: 'SYN-PLAN-1',
       title: 'Sample plan markup',
-      note: 'Sample placeholder, not a measurement or a real plan.',
-      documentName: snapshot.documents[0]?.name ?? null,
+      note: 'Sample plan markup placeholder (not generated from uploaded attachments)',
+      documentName: null,
     },
     contractNote: 'Sample contract for this job. This preview is not signed legal wording, and it records no signature.',
   };
@@ -143,6 +143,28 @@ export function pinSavedRevision(record: LocalRecord, template: EstimateTemplate
       packet: buildPacket(snapshot, record.baseRevision, template),
     },
   };
+}
+
+export function contractorChargeLabel(cents: number | null): string {
+  if (cents == null) return 'Unknown (no priced lines)';
+  return formatCents(cents);
+}
+
+export function detailsReady(snapshot: JobSnapshot): boolean {
+  return snapshot.customerName.trim() !== '' && snapshot.siteLabel.trim() !== '';
+}
+
+export function canPinPreview(record: LocalRecord, quantityBlocked: boolean): boolean {
+  return detailsReady(record.snapshot)
+    && !quantityBlocked
+    && record.stored
+    && !record.browserSaveError
+    && record.saveState === 'synced'
+    && record.baseRevision != null
+    && record.pending == null
+    && record.conflict == null
+    && record.tabNotice == null
+    && record.snapshot.draft != null;
 }
 
 export function packetAmountLabels(packet: Packet): { charge: string; subtotal: string } {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { deriveDraft, freezeTemplate, setManualCost, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
-import { buildPacket, packetAmountLabels, pinSavedRevision } from './packet.ts';
+import { buildPacket, canPinPreview, contractorChargeLabel, packetAmountLabels, pinSavedRevision } from './packet.ts';
 import { canonicalJson, type LocalRecord } from './revision.ts';
 
 const template = freezeTemplate(JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate);
@@ -58,7 +58,9 @@ test('a saved revision previews the starter charge and leaves later edits outsid
   assert.equal(packet.excluded.costCents, 15000);
   assert.equal(packet.schedule[0]?.id, 'SYN-T1');
   assert.equal(packet.markupReference.id, 'SYN-PLAN-1');
-  assert.equal(packet.markupReference.documentName, 'synthetic-plan.txt');
+  assert.equal(packet.markupReference.documentName, null);
+  assert.equal(packet.markupReference.note, 'Sample plan markup placeholder (not generated from uploaded attachments)');
+  assert.equal(packet.markupReference.note.includes(record.snapshot.documents[0]?.name ?? 'synthetic-plan.txt'), false);
   assert.match(packet.contractNote, /no signature/);
   assert.equal(canonicalJson(pinned.snapshot), canonicalJson(record.snapshot));
 
@@ -136,4 +138,50 @@ test('a $230.05 line at 10% markup stays in the contractor charge', () => {
   assert.match(packet.excluded.name, /Sample excluded item/);
   assert.match(packet.ownerPaid.name, /Sample owner-paid permit/);
   assert.match(packet.schedule[0]?.name ?? '', /Sample schedule/);
+});
+
+test('a proposal with no priced lines is unknown, and an explicit $0 line stays $0.00', () => {
+  const snapshot = savedRecord().snapshot;
+  const cleared = setQuantity(setQuantity(snapshot.draft!, 'materials', null), 'carpet', null);
+  const unknown = buildPacket({ ...snapshot, draft: cleared }, 4, template);
+  assert.equal(unknown.lines.length, 0);
+  assert.equal(unknown.contractorChargeCents, null);
+  assert.notEqual(unknown.contractorChargeCents, 0);
+  assert.equal(contractorChargeLabel(unknown.contractorChargeCents), 'Unknown (no priced lines)');
+
+  const carpetOnly = setQuantity(snapshot.draft!, 'materials', null);
+  const zero = buildPacket({ ...snapshot, draft: carpetOnly }, 4, template);
+  const carpet = zero.lines.find((line) => line.id === 'carpet');
+  assert.equal(carpet?.quantity, 1);
+  assert.equal(carpet?.costCents, 0);
+  assert.equal(zero.lines.length, 1);
+  assert.equal(zero.contractorChargeCents, 0);
+  assert.equal(contractorChargeLabel(zero.contractorChargeCents), '$0.00');
+  const previewSource = readFileSync(new URL('../ui/PacketPreview.tsx', import.meta.url), 'utf8');
+  assert.equal(previewSource.split('contractorChargeLabel(packet.contractorChargeCents)').length - 1, 3);
+  assert.equal(previewSource.includes('Attached source on this job'), false);
+  assert.equal(previewSource.includes('documents[0]'), false);
+});
+
+test('a preview can be pinned only when details, quantities, and the saved copy are ready', () => {
+  const ready = savedRecord();
+  assert.equal(canPinPreview(ready, false), true);
+
+  const blankName = savedRecord();
+  blankName.snapshot = { ...blankName.snapshot, customerName: '' };
+  assert.equal(canPinPreview(blankName, false), false);
+
+  const blankSite = savedRecord();
+  blankSite.snapshot = { ...blankSite.snapshot, siteLabel: '   ' };
+  assert.equal(canPinPreview(blankSite, false), false);
+
+  assert.equal(canPinPreview(ready, true), false);
+  assert.equal(canPinPreview({
+    ...ready,
+    conflict: { serverRevision: 3, serverSnapshot: ready.snapshot },
+  }, false), false);
+  assert.equal(canPinPreview({
+    ...ready,
+    tabNotice: { localRevision: 5, snapshot: ready.snapshot },
+  }, false), false);
 });

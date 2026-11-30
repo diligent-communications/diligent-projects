@@ -313,16 +313,16 @@ export function showLocalApiRetry(record: LocalRecord): boolean {
 }
 
 export function useOtherTab(live: LocalRecord, stored: LocalRecord | null): LocalRecord {
-  if (live.conflict) return useOtherCopy(live);
-  if (live.tabNotice) {
-    if (!stored) return useOtherCopy(live);
+  if (live.tabNotice && stored) {
     return {
       ...stored,
+      conflict: stored.conflict,
       tabNotice: null,
       browserSaveError: false,
       expectedStoredRevision: stored.localRevision,
     };
   }
+  if (live.conflict || live.tabNotice) return useOtherCopy(live);
   if (stored && stored.localRevision >= live.localRevision) return stored;
   return useOtherCopy(live);
 }
