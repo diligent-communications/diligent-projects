@@ -1,4 +1,5 @@
 import { deleteFile as deleteStoredFile, loadFile as loadStoredFile, loadRecord as loadStoredRecord, saveFile as saveStoredFile, saveRecord as saveStoredRecord } from './browser-store.ts';
+import { nonFiniteNumberPath } from './limits.ts';
 import { type SavePurpose } from './record-save.ts';
 import type { JobStorage } from './memory-store.ts';
 import {
@@ -7,6 +8,7 @@ import {
   applyConflict,
   mergeSyncWrite,
   canonicalJson,
+  documentFlagsForSnapshot,
   retireMismatchedOp,
   tabNoticeFor,
   useOtherCopy,
@@ -30,6 +32,28 @@ class ApiRejected extends Error {
     super(message);
     this.name = 'ApiRejected';
   }
+}
+
+/** The local API no longer has this job, such as after its data folder was wiped. The browser copy re-creates it. */
+class LostJob extends ApiRejected {
+  constructor() {
+    super('unknown_job');
+    this.name = 'LostJob';
+  }
+}
+
+/** Statuses the local API uses to refuse a sync write's content, before anything is saved. */
+const contentRejections = new Set([400, 413, 428]);
+
+/** 409 codes that mean the job moved under this write. Every other 409 refuses the content itself, such as details_required. */
+const revisionConflictCodes = new Set(['stale_base_revision', 'conflict']);
+
+/** A refusal of what was sent, not of when: nothing was saved, and resending the same snapshot would be refused again. */
+export function isContentRefusal(status: number, body: Record<string, unknown>): boolean {
+  if (contentRejections.has(status)) return true;
+  if (status !== 409 || body.status === 'conflict') return false;
+  const code = typeof body.code === 'string' ? body.code : typeof body.error === 'string' ? body.error : null;
+  return code !== null && !revisionConflictCodes.has(code);
 }
 
 const browserStorage: JobStorage = {
@@ -156,6 +180,8 @@ function bytesToBase64(bytes: ArrayBuffer) {
 }
 
 async function apiFetch(url: string, body: unknown): Promise<Response> {
+  // As the agent client: a number JSON cannot carry would be sent as null, so the write is refused here, unsent.
+  if (nonFiniteNumberPath(body, 'body')) throw new ApiRejected('non_finite_number');
   return fetch(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -220,6 +246,7 @@ async function uploadDocuments(record: LocalRecord): Promise<LocalRecord> {
       bytesBase64: bytesToBase64(bytes),
     });
     const body = await readApi(response);
+    if (response.status === 404 && body.error === 'unknown_job') throw new LostJob();
     if (!response.ok) throw new ApiRejected('document_failed');
     const stored = body.document as JobDocument;
     const after = await loadRecord(latest.snapshot.jobId) ?? latest;
@@ -236,24 +263,68 @@ async function uploadDocuments(record: LocalRecord): Promise<LocalRecord> {
   return current;
 }
 
+/**
+ * The create carries no documents: the API stores a document's bytes only for a job that exists, and lists a document
+ * only once its bytes are stored. The documents follow as uploads and then the next sync write.
+ */
+function createSnapshot(snapshot: JobSnapshot): JobSnapshot {
+  return { ...structuredClone(snapshot), documents: [] };
+}
+
 async function createOnServer(current: LocalRecord): Promise<LocalRecord> {
   let latest = await loadRecord(current.snapshot.jobId) ?? current;
   // Record every snapshot actually sent, so a lost response to any attempt is still recognized as this browser's own create.
   // A newer edit can land during that save; record the snapshot that will actually be sent.
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    const recorded = withCreateAttempt(latest, latest.snapshot);
+    const recorded = withCreateAttempt(latest, createSnapshot(latest.snapshot));
     if (recorded === latest) break;
     latest = await rememberSync(recorded);
   }
-  const sentSnapshot = structuredClone(latest.snapshot);
+  const sentSnapshot = createSnapshot(latest.snapshot);
   const response = await apiFetch('/api/jobs', { jobId: latest.snapshot.jobId, snapshot: sentSnapshot });
   const body = await readApi(response);
-  if (!response.ok) throw new ApiRejected(typeof body.error === 'string' ? body.error : 'create_failed');
+  // job_exists answers with the saved job, like a repeated create; the copies are compared below either way.
+  const existing = response.status === 409 && body.error === 'job_exists';
+  if (!response.ok && !existing) throw new ApiRejected(typeof body.error === 'string' ? body.error : 'create_failed');
   const after = await loadRecord(current.snapshot.jobId) ?? latest;
   return rememberSync(adoptOwnCreate(after, sentSnapshot, {
     revision: Number(body.revision),
     snapshot: body.snapshot as JobSnapshot,
   }));
+}
+
+/**
+ * The local API lost this job. Create it again from this browser's copy, and mark every document whose bytes are
+ * still in this browser for upload again, including ones the API had stored before it lost them. The uploads and
+ * the next sync write then restore the documents the create leaves out.
+ */
+async function recreateLostJob(current: LocalRecord): Promise<LocalRecord> {
+  const jobId = current.snapshot.jobId;
+  const latest = await loadRecord(jobId) ?? current;
+  const documentSync = { ...latest.documentSync };
+  const documentLocal = { ...latest.documentLocal };
+  let marked = false;
+  for (const document of latest.snapshot.documents) {
+    if (documentSync[document.id] === 'browser') continue;
+    if (!await storage.loadFile(jobId, document.id)) continue;
+    documentSync[document.id] = 'browser';
+    documentLocal[document.id] = true;
+    marked = true;
+  }
+  const ready = marked ? await rememberSync({ ...latest, documentSync, documentLocal }) : latest;
+  return createOnServer(ready);
+}
+
+async function uploadOrRecreate(current: LocalRecord): Promise<LocalRecord> {
+  try {
+    return await uploadDocuments(current);
+  } catch (error) {
+    if (!(error instanceof LostJob)) throw error;
+    const recreated = await recreateLostJob(current);
+    if (recreated.conflict || recreated.tabNotice) return recreated;
+    // Upload to the re-created job before the sync write that lists the documents.
+    return uploadDocuments(recreated);
+  }
 }
 
 export async function removeSavedDocument(record: LocalRecord, documentId: string): Promise<LocalRecord> {
@@ -417,12 +488,17 @@ async function flushBody(jobId: string): Promise<LocalRecord | null> {
     for (let attempt = 0; attempt < 8; attempt += 1) {
       current = await loadRecord(jobId) ?? current;
       if (!current.pending || current.baseRevision == null || current.conflict || current.tabNotice) break;
+      // The API lists a document only once its bytes are stored, so upload before the write that lists it.
+      current = await uploadOrRecreate(current);
+      if (current.conflict || current.tabNotice) return current;
+      current = await loadRecord(jobId) ?? current;
+      if (!current.pending || current.baseRevision == null) continue;
       current = await submitPending(current);
       if (current.conflict || current.tabNotice || current.saveState === 'offline' || current.saveState === 'damaged') return current;
     }
     current = await loadRecord(jobId);
     if (!current || current.conflict || current.tabNotice) return current;
-    current = await uploadDocuments(current);
+    current = await uploadOrRecreate(current);
     current = await loadRecord(jobId) ?? current;
     if (!current.pending && !current.conflict && !current.tabNotice && current.baseRevision != null && !recordNeedsSync(current)) {
       current = await rememberSync({ ...current, saveState: 'synced' });
@@ -474,8 +550,85 @@ async function submitPending(current: LocalRecord): Promise<LocalRecord> {
     const base = latest.pending?.opId === sentOp ? latest : { ...latest, pending: { opId: sentOp, snapshot: sentSnapshot, submitted: true } };
     return rememberSync(retireMismatchedOp(base));
   }
-  if (result.reason === 'unknown_job') return createOnServer(latest);
-  throw new ApiRejected(typeof result.reason === 'string' ? result.reason : 'sync_failed');
+  if (result.reason === 'unknown_job') return recreateLostJob(latest);
+  const reason = typeof result.reason === 'string' ? result.reason : typeof result.error === 'string' ? result.error : 'sync_failed';
+  if (isContentRefusal(response.status, result)) {
+    // The API refused this content and saved nothing. Do not resend the frozen copy forever: queue this browser's
+    // current copy under a new op ID, so the next edit (or Retry) replaces what was refused.
+    const live = await loadRecord(jobId) ?? latest;
+    await rememberSync({
+      ...live,
+      pending: live.pending ? { opId: `op-${crypto.randomUUID()}`, snapshot: structuredClone(live.snapshot), submitted: false } : null,
+      saveState: 'offline',
+      syncError: 'rejected',
+    });
+  }
+  throw new ApiRejected(reason);
+}
+
+export type ApiRefresh = { status: 'refreshed' | 'current' | 'skipped' | 'unavailable'; record: LocalRecord | null };
+
+export type RefreshOptions = {
+  /** The refreshing tab's writer ID. The refreshed record and its broadcast carry it, so other tabs load it. */
+  writerId?: string;
+  /** True while the screen holds typed input that is not in the draft yet. The refresh then changes nothing. */
+  hold?: () => boolean;
+};
+
+/**
+ * Load the API's newer revision into a synced copy, such as one an agent wrote. Only a copy with nothing waiting to
+ * sync is replaced. A copy with unsaved edits keeps them; its next sync meets the newer revision as a conflict.
+ * Typed input not yet in the draft also holds the refresh, so the text is never dropped behind the person's back.
+ * Runs in the job's flush queue, so it never races a sync write.
+ */
+export function refreshFromApi(jobId: string, options: RefreshOptions = {}): Promise<ApiRefresh> {
+  const previous = flushChains.get(jobId) ?? Promise.resolve();
+  const run = previous.then(() => refreshBody(jobId, options), () => refreshBody(jobId, options));
+  flushChains.set(jobId, run.then(() => undefined, () => undefined));
+  return run;
+}
+
+function refreshable(record: LocalRecord) {
+  return record.baseRevision != null
+    && record.pending == null
+    && record.conflict == null
+    && record.tabNotice == null
+    && !record.browserSaveError
+    && record.saveState !== 'damaged';
+}
+
+async function refreshBody(jobId: string, options: RefreshOptions): Promise<ApiRefresh> {
+  const held = () => options.hold?.() === true;
+  const current = await loadRecord(jobId);
+  if (!current || !refreshable(current) || held()) return { status: 'skipped', record: current };
+  const server = await readServerJob(jobId);
+  if (server === 'unreachable' || server === 'rejected') return { status: 'unavailable', record: current };
+  if (server.revision <= (current.baseRevision ?? 0)) return { status: 'current', record: current };
+  const latest = await loadRecord(jobId);
+  // An edit landed, or input was typed, while the API was read: keep it; its sync meets the newer revision.
+  if (!latest || latest.localRevision !== current.localRevision || !refreshable(latest) || held()) return { status: 'skipped', record: latest };
+  const snapshot = structuredClone(server.snapshot);
+  const refreshed: LocalRecord = {
+    ...latest,
+    snapshot,
+    baseRevision: server.revision,
+    pending: null,
+    conflict: null,
+    saveState: 'synced',
+    syncError: undefined,
+    localRevision: latest.localRevision + 1,
+    // Compare-and-set against the record inspected above: an edit that commits before this save wins, and the
+    // refresh is dropped. It is never merged, so an unsynced edit is never moved onto the newer base.
+    expectedStoredRevision: latest.localRevision,
+    documentLocal: documentFlagsForSnapshot(snapshot, latest.documentLocal),
+    // The refreshing tab wrote this record. Keeping the previous writer would make that tab ignore the broadcast.
+    writerId: options.writerId || latest.writerId,
+  };
+  const outcome = await storage.saveRecord(refreshed, 'refresh');
+  if (outcome.status !== 'stored') return { status: 'skipped', record: outcome.stored };
+  broadcastStored(outcome.record);
+  noteFlush(outcome.record);
+  return { status: 'refreshed', record: outcome.record };
 }
 
 export async function sha256Bytes(bytes: ArrayBuffer): Promise<string> {

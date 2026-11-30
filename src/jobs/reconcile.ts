@@ -1,5 +1,5 @@
 import { mergeDocumentSync } from './record-save.ts';
-import { canonicalJson, documentFlagsForSnapshot, tabNoticeFor, withLocalSnapshot, type LocalRecord } from './revision.ts';
+import { adoptTabRecord, canonicalJson, documentFlagsForSnapshot, tabNoticeFor, withLocalSnapshot, type LocalRecord } from './revision.ts';
 
 function sameTabProgress(current: LocalRecord, next: LocalRecord) {
   return Boolean(current.writerId)
@@ -112,4 +112,45 @@ export function reconcileSyncResult(current: LocalRecord, next: LocalRecord): Lo
   kept.writerId = current.writerId || kept.writerId;
   kept.tabNotice = noticeAfterProgress(current, next);
   return kept;
+}
+
+/**
+ * The screen after a refresh from the local API. A refreshed record is reconciled like a flush result. A refresh that
+ * found the stored record already current may follow another tab's refresh, whose broadcast this tab may have missed:
+ * a clean screen still showing an older base adopts the stored record, so it never shows an older revision as synced.
+ * While typed input is held on screen, nothing replaces the draft, not even a refresh already stored. A screen with
+ * edits newer than the refreshed record keeps them on the base they were made on.
+ */
+export function recordAfterApiRefresh(
+  shown: LocalRecord,
+  refresh: { status: 'refreshed' | 'current' | 'skipped' | 'unavailable'; record: LocalRecord | null },
+  holdingTypedInput = false,
+): LocalRecord {
+  const stored = refresh.record;
+  if (!stored || refresh.status === 'unavailable' || stored.snapshot.jobId !== shown.snapshot.jobId) return shown;
+  // Typed input held on screen keeps the screen, so its text is not pruned; the stored refresh is shown once it is
+  // applied or cleared, as with a refresh that finds the stored record already current.
+  if (holdingTypedInput) return shown;
+  if (refresh.status === 'refreshed') {
+    // A screen further ahead than the refreshed record holds edits typed while the refresh was saved, made on the
+    // older base. They are never moved onto the newer revision, as a flush result's newer local edit would be: their
+    // queued saves are refused as stale and keep the recovery notice, and so is any further edit made on this screen.
+    if (shown.localRevision > stored.localRevision) return shown;
+    return reconcileSyncResult(shown, stored);
+  }
+  const clean = shown.stored && !shown.browserSaveError && shown.tabNotice == null && shown.conflict == null && shown.pending == null;
+  if (!clean) return shown;
+  if ((stored.baseRevision ?? -1) <= (shown.baseRevision ?? -1)) return shown;
+  if (stored.localRevision < shown.localRevision) return shown;
+  return adoptTabRecord(shown, stored);
+}
+
+/**
+ * The screen after another tab announces a newer browser copy. Typed input not yet in the draft holds it, exactly as
+ * it holds a refresh from the local API: adopting the copy would replace the draft and prune the typed text. The tab
+ * takes the newer copy once the text is applied or cleared.
+ */
+export function recordAfterTabBroadcast(live: LocalRecord, stored: LocalRecord, holdingTypedInput: boolean): LocalRecord {
+  if (holdingTypedInput) return live;
+  return adoptTabRecord(live, stored);
 }

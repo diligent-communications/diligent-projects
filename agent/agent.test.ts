@@ -1,0 +1,805 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js';
+import { runCli } from './cli.ts';
+import { callOperation } from './client.ts';
+import { mcpStdioMessageLimit } from './mcp.ts';
+import { trailingRequestId } from './mcp-stdio.ts';
+import { createJobStore } from '../server/job-store.ts';
+import { handleApi } from '../server/local-api.ts';
+import { operations, type OperationAnswer } from '../server/operations.ts';
+import { deriveDraft, type EstimateTemplate } from '../src/estimate/model.ts';
+import { createMemoryStore } from '../src/jobs/memory-store.ts';
+import { pinSavedRevision } from '../src/jobs/packet.ts';
+import { saveStatusText, withLocalSnapshot, type Actor, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
+import { flushJob, persistRecord, refreshFromApi, resetSyncForTests, useJobStorage } from '../src/jobs/sync.ts';
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+const planPath = join(root, 'checks', 'fixtures', 'synthetic-plan.txt');
+const planBytes = readFileSync(planPath);
+const templateText = readFileSync(join(root, 'src', 'estimate', 'template.json'), 'utf8');
+const template = JSON.parse(templateText) as EstimateTemplate;
+
+type Call = (operation: string, input: Record<string, unknown>) => Promise<OperationAnswer>;
+
+async function startApi() {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-agent-'));
+  const store = createJobStore(directory);
+  const server: Server = createServer((request, response) => {
+    handleApi(store, request, response).catch((error: unknown) => {
+      response.writeHead(500, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: error instanceof Error ? error.message : 'local_api_failed' }));
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  const api = `http://127.0.0.1:${address && typeof address === 'object' ? address.port : 0}`;
+  return {
+    api,
+    store,
+    async close() {
+      server.close();
+      await once(server, 'close');
+      rmSync(directory, { recursive: true, force: true });
+    },
+  };
+}
+
+function runProjects(args: string[], env: Record<string, string>): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    execFile(process.execPath, ['--experimental-strip-types', '--no-warnings', 'agent/projects.ts', ...args], {
+      cwd: root,
+      env: { ...process.env, ...env },
+      timeout: 30_000,
+      maxBuffer: 32 * 1024 * 1024,
+    }, (error, stdout, stderr) => {
+      const code = error && typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : error ? -1 : 0;
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+function ok(answer: OperationAnswer): Record<string, unknown> {
+  if (!answer.ok) assert.fail(`${answer.operation} refused: ${answer.error.code} ${answer.error.message}`);
+  return answer.result as Record<string, unknown>;
+}
+
+function refusedWith(answer: OperationAnswer, code: string) {
+  assert.equal(answer.ok, false, `${answer.operation} should be refused with ${code}`);
+  if (!answer.ok) assert.equal(answer.error.code, code);
+}
+
+function lineRow(estimate: Record<string, unknown>, lineId: string) {
+  const row = (estimate.rows as Array<Record<string, unknown>>).find((item) => item.kind === 'line' && item.lineId === lineId);
+  if (!row) assert.fail(`missing line ${lineId}`);
+  return row as { helper: string; calculation: string; projection: Record<string, number | string | null> };
+}
+
+/** What the app shows on Preview for a saved revision: its own GET of the job, a synced record, and its own pin. */
+async function appPreview(api: string, jobId: string) {
+  const response = await fetch(`${api}/api/jobs/${jobId}`);
+  const job = await response.json() as { revision: number; snapshot: JobSnapshot };
+  const record: LocalRecord = {
+    snapshot: job.snapshot,
+    baseRevision: job.revision,
+    pending: null,
+    conflict: null,
+    tabNotice: null,
+    saveState: 'synced',
+    documentSync: {},
+    documentLocal: {},
+    pinnedPreview: null,
+    localRevision: 1,
+    stored: true,
+    browserSaveError: false,
+  };
+  return { job, packet: pinSavedRevision(record, template).pinnedPreview?.packet };
+}
+
+/**
+ * The synthetic Estimate job, run the same way through any agent route. `attach` sends the plan the way that route
+ * sends files. Returns the operations it used, for the coverage check.
+ */
+async function syntheticJob(call: Call, jobId: string, label: string, attach: (input: Record<string, unknown>) => Promise<OperationAnswer>) {
+  const used = new Set<string>();
+  const run: Call = async (operation, input) => {
+    used.add(operation);
+    return call(operation, input);
+  };
+  const expectedActor: Actor = { kind: 'agent', label };
+
+  // 1. Create the job and update customer details.
+  assert.equal(ok(await run('job.create', { jobId, customerName: 'Synthetic Customer', customerPhone: '555-0100', siteLabel: '100 Synthetic Street' })).revision, 1);
+  const details = ok(await run('job.update_details', { jobId, baseRevision: 1, requestId: `${jobId}-details`, customerPhone: '555-0199' }));
+  assert.equal(details.revision, 2);
+
+  // 2. Attach the synthetic plan and read it back byte for byte.
+  used.add('document.attach');
+  const attachInput = { jobId, baseRevision: 2, requestId: `${jobId}-plan`, mediaType: 'text/plain' };
+  const attached = ok(await attach(attachInput));
+  assert.equal(attached.revision, 3);
+  const documentId = (attached.snapshot as JobSnapshot).documents[0]?.id ?? '';
+  assert.equal((attached.snapshot as JobSnapshot).documents[0]?.name, 'synthetic-plan.txt');
+  const document = ok(await run('document.read', { jobId, documentId }));
+  assert.equal(Buffer.from(document.bytesBase64 as string, 'base64').equals(planBytes), true);
+  assert.equal(document.sha256Verified, true);
+
+  // 3. Start from the reusable template without changing it.
+  const templateBefore = ok(await run('template.read', {}));
+  assert.deepEqual(templateBefore, template);
+  assert.equal(ok(await run('estimate.start', { jobId, baseRevision: 3, requestId: `${jobId}-start` })).revision, 4);
+  assert.deepEqual(ok(await run('template.read', { templateId: 'rough-bid-starter' })), templateBefore);
+  assert.equal(readFileSync(join(root, 'src', 'estimate', 'template.json'), 'utf8'), templateText);
+
+  // 4. Edit quantities, inspect the helper, override, recalculate and reconnect.
+  ok(await run('estimate.set_quantity', { jobId, baseRevision: 4, requestId: `${jobId}-doors`, lineId: 'exterior-doors', quantity: 2 }));
+  let estimate = ok(await run('estimate.read', { jobId }));
+  assert.equal(lineRow(estimate, 'exterior-doors').calculation, '2 × $450.00 = $900.00. Cost used $900.00, plus 10% markup = $990.00 charge.');
+  assert.equal((estimate.total as { formatted: string }).formatted, '$1,210.00');
+  ok(await run('estimate.set_manual_cost', { jobId, baseRevision: 5, requestId: `${jobId}-manual`, lineId: 'materials', manualCostCents: 25000 }));
+  ok(await run('estimate.set_quantity', { jobId, baseRevision: 6, requestId: `${jobId}-materials`, lineId: 'materials', quantity: 15 }));
+  estimate = ok(await run('estimate.read', { jobId }));
+  assert.equal(lineRow(estimate, 'materials').helper, 'disconnected');
+  assert.equal(lineRow(estimate, 'materials').projection.usedCostCents, 25000);
+  assert.equal(lineRow(estimate, 'materials').projection.proposedCostCents, 30000);
+  const reconnectInput = { jobId, baseRevision: 7, requestId: `${jobId}-reconnect`, lineId: 'materials' };
+  const reconnected = ok(await run('estimate.reconnect', reconnectInput));
+  assert.equal(reconnected.revision, 8);
+  estimate = ok(await run('estimate.read', { jobId }));
+  assert.equal(lineRow(estimate, 'materials').helper, 'connected');
+  assert.equal(lineRow(estimate, 'materials').projection.usedCostCents, 30000);
+
+  // 6. A stale write is refused without touching the saved job; a retry replays; a reused request ID is refused.
+  const saved = ok(await run('job.read', { jobId }));
+  refusedWith(await run('estimate.set_quantity', { jobId, baseRevision: 7, requestId: `${jobId}-stale`, lineId: 'carpet', quantity: 3 }), 'stale_base_revision');
+  const replay = ok(await run('estimate.reconnect', reconnectInput));
+  assert.equal(replay.replayed, true);
+  assert.equal(replay.revision, 8);
+  assert.deepEqual(replay.snapshot, reconnected.snapshot);
+  const attachReplay = ok(await attach(attachInput));
+  assert.equal(attachReplay.replayed, true);
+  refusedWith(await run('estimate.reconnect', { ...reconnectInput, lineId: 'carpet' }), 'request_id_reused');
+  assert.deepEqual(ok(await run('job.read', { jobId })), saved);
+  assert.equal((saved.snapshot as JobSnapshot).documents.length, 1);
+
+  // Remove a second document and save a whole snapshot, as the app's sync does.
+  ok(await run('document.attach', { jobId, baseRevision: 8, requestId: `${jobId}-extra`, name: 'extra.txt', bytesBase64: Buffer.from('extra').toString('base64') }));
+  ok(await run('document.remove', { jobId, baseRevision: 9, requestId: `${jobId}-remove`, documentId: `doc-${jobId}-extra` }));
+  const current = ok(await run('job.read', { jobId })).snapshot as JobSnapshot;
+  assert.equal(current.documents.length, 1);
+  const siteSave = ok(await run('job.update_details', { jobId, baseRevision: 10, requestId: `${jobId}-site`, siteLabel: '101 Synthetic Street' }));
+  assert.equal(siteSave.revision, 11);
+
+  // 5. Every revision names this agent.
+  const job = ok(await run('job.read', { jobId }));
+  assert.deepEqual(job.createdBy, expectedActor);
+  const history = job.history as Array<{ revision: number; actor: Actor }>;
+  assert.deepEqual(history.map((entry) => entry.revision), [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+  for (const entry of history) assert.deepEqual(entry.actor, expectedActor);
+  const revision4 = ok(await run('revision.read', { jobId, revision: 4 }));
+  assert.deepEqual(revision4.savedBy, expectedActor);
+  assert.equal((revision4.snapshot as JobSnapshot).draft?.lines.length, 3);
+
+  // 7. The preview of the saved revision.
+  const preview = ok(await run('preview.read', { jobId }));
+  assert.equal(preview.revision, 11);
+  const earlier = ok(await run('preview.read', { jobId, revision: 8 }));
+  assert.equal(earlier.revision, 8);
+  return { used, preview, earlier };
+}
+
+test('an agent runs the synthetic Estimate job through the CLI, and its preview is the app\'s', async () => {
+  const api = await startApi();
+  try {
+    // PROJECTS_ACTOR_KIND is not an option: every write below must still be recorded as an agent.
+    const env = { PROJECTS_API: api.api, PROJECTS_ACTOR_LABEL: 'Synthetic CLI agent', PROJECTS_ACTOR_KIND: 'person' };
+    const call: Call = async (operation, input) => {
+      const result = await runProjects([operation, '--input', JSON.stringify(input)], env);
+      const answer = JSON.parse(result.stdout) as OperationAnswer;
+      assert.equal(result.code, answer.ok ? 0 : 1);
+      return answer;
+    };
+    const attach = async (input: Record<string, unknown>) => {
+      // Flags rather than --input, and the plan read from disk with --file.
+      const result = await runProjects([
+        'document.attach', '--jobId', String(input.jobId), '--baseRevision', String(input.baseRevision),
+        '--requestId', String(input.requestId), '--mediaType', String(input.mediaType), '--file', planPath,
+      ], env);
+      return JSON.parse(result.stdout) as OperationAnswer;
+    };
+    const { used, preview, earlier } = await syntheticJob(call, 'SYN-JOB-CLI', 'Synthetic CLI agent', attach);
+    assert.deepEqual([...used].sort(), operations.map((operation) => operation.name).sort());
+
+    const app = await appPreview(api.api, 'SYN-JOB-CLI');
+    assert.equal(app.job.revision, 11);
+    assert.deepEqual(preview.packet, app.packet);
+    assert.deepEqual(ok(await call('revision.read', { jobId: 'SYN-JOB-CLI', revision: 11 })).snapshot, app.job.snapshot);
+    assert.equal((earlier.packet as { revision: number }).revision, 8);
+
+    // A person's edit in the app moves the job; the agent's write on the older revision is refused and the person's edit stays.
+    const edited = { ...app.job.snapshot, customerName: 'Synthetic Customer Two' };
+    const personSave = await fetch(`${api.api}/api/jobs/SYN-JOB-CLI/draft`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ opId: 'op-app-edit', baseRevision: 11, snapshot: edited }),
+    });
+    assert.equal(personSave.status, 200);
+    refusedWith(await call('job.update_details', { jobId: 'SYN-JOB-CLI', baseRevision: 11, requestId: 'late-agent-edit', customerName: 'Agent Name' }), 'stale_base_revision');
+    const after = ok(await call('job.read', { jobId: 'SYN-JOB-CLI' }));
+    assert.equal(after.revision, 12);
+    assert.equal((after.snapshot as JobSnapshot).customerName, 'Synthetic Customer Two');
+    const last = (after.history as Array<{ revision: number; requestId: string; actor: Actor; operation: string }>).at(-1);
+    assert.equal(last?.revision, 12);
+    assert.equal(last?.requestId, 'op-app-edit');
+    assert.deepEqual(last?.actor, { kind: 'person' });
+    assert.equal(last?.operation, 'app.sync_snapshot');
+
+    // Usage errors never reach the API: unknown inputs, a fractional quantity, and a non-loopback address.
+    const unknownFlag = await runProjects(['job.read', '--jobId', 'SYN-JOB-CLI', '--nope', '1'], env);
+    assert.equal(unknownFlag.code, 2);
+    const fraction = await runProjects(['estimate.set_quantity', '--jobId', 'SYN-JOB-CLI', '--baseRevision', '12', '--lineId', 'carpet', '--quantity', '1.5'], env);
+    assert.equal(fraction.code, 2);
+    const foreign = await runProjects(['job.read', '--jobId', 'SYN-JOB-CLI', '--api', 'http://example.invalid:5199'], env);
+    assert.equal(foreign.code, 2);
+    assert.equal(ok(await call('job.read', { jobId: 'SYN-JOB-CLI' })).revision, 12);
+    const missingBase = await runProjects(['estimate.set_quantity', '--jobId', 'SYN-JOB-CLI', '--lineId', 'carpet', '--quantity', '0'], env);
+    assert.equal(missingBase.code, 1);
+    assert.equal((JSON.parse(missingBase.stdout) as { error: { code: string } }).error.code, 'base_revision_required');
+
+    // The CLI cannot record a write as a person.
+    const asPerson = await runProjects(['job.update_details', '--jobId', 'SYN-JOB-CLI', '--baseRevision', '12', '--customerPhone', '555-0111', '--actor-kind', 'person'], env);
+    assert.equal(asPerson.code, 2);
+    assert.equal(ok(await call('job.read', { jobId: 'SYN-JOB-CLI' })).revision, 12);
+    const agentWrite = ok(await call('job.update_details', { jobId: 'SYN-JOB-CLI', baseRevision: 12, requestId: 'cli-agent-write', customerPhone: '555-0111' }));
+    assert.deepEqual((agentWrite.history as { actor: Actor }).actor, { kind: 'agent', label: 'Synthetic CLI agent' });
+
+    // A file over 8 MB gets the structured size refusal before it is sent, not "the API did not answer".
+    const scratch = mkdtempSync(join(tmpdir(), 'projects-cli-'));
+    try {
+      const bigPath = join(scratch, 'too-big.bin');
+      writeFileSync(bigPath, Buffer.alloc(9 * 1024 * 1024, 1));
+      const tooBig = await runProjects(['document.attach', '--jobId', 'SYN-JOB-CLI', '--baseRevision', '13', '--file', bigPath], env);
+      assert.equal(tooBig.code, 1);
+      assert.equal((JSON.parse(tooBig.stdout) as { error: { code: string } }).error.code, 'document_too_large');
+      assert.equal(ok(await call('job.read', { jobId: 'SYN-JOB-CLI' })).revision, 13);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+
+    const help = await runProjects(['help'], env);
+    assert.equal(help.code, 0);
+    for (const operation of operations) assert.match(help.stdout, new RegExp(operation.name.replace('.', '\\.')));
+    const catalog = JSON.parse((await runProjects(['catalog'], env)).stdout) as { operations: Array<{ name: string }> };
+    assert.equal(catalog.operations.length, operations.length);
+  } finally {
+    await api.close();
+  }
+});
+
+test('an agent runs the synthetic Estimate job through the MCP server, and its preview is the app\'s', async () => {
+  const api = await startApi();
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ['--experimental-strip-types', '--no-warnings', 'agent/mcp-server.ts', '--api', api.api, '--actor-label', 'Synthetic MCP agent'],
+    cwd: root,
+    stderr: 'pipe',
+  });
+  const client = new Client({ name: 'synthetic-test-client', version: '0.0.0' });
+  try {
+    await client.connect(transport);
+    const { tools } = await client.listTools();
+    assert.deepEqual(tools.map((tool) => tool.name).sort(), operations.map((operation) => operation.tool).sort());
+    for (const tool of tools) {
+      const operation = operations.find((item) => item.tool === tool.name);
+      assert.equal(tool.annotations?.readOnlyHint, operation?.access === 'read');
+      assert.equal((tool.inputSchema as { additionalProperties?: boolean }).additionalProperties, false);
+    }
+    const call: Call = async (operation, input) => {
+      const tool = operations.find((item) => item.name === operation)?.tool ?? operation;
+      const result = await client.callTool({ name: tool, arguments: input });
+      const answer = result.structuredContent as OperationAnswer;
+      assert.equal(result.isError === true, !answer.ok);
+      assert.deepEqual(JSON.parse((result.content as Array<{ text: string }>)[0]?.text ?? '{}'), answer);
+      return answer;
+    };
+    const attach = (input: Record<string, unknown>) => call('document.attach', { ...input, name: 'synthetic-plan.txt', bytesBase64: planBytes.toString('base64') });
+    const { used, preview } = await syntheticJob(call, 'SYN-JOB-MCP', 'Synthetic MCP agent', attach);
+    assert.deepEqual([...used].sort(), operations.map((operation) => operation.name).sort());
+
+    const app = await appPreview(api.api, 'SYN-JOB-MCP');
+    assert.deepEqual(preview.packet, app.packet);
+
+    refusedWith(await call('estimate.set_quantity', { jobId: 'SYN-JOB-MCP', baseRevision: 11, requestId: 'mcp-text-qty', lineId: 'carpet', quantity: '2' }), 'invalid_input');
+    const unknown = await client.callTool({ name: 'no_such_tool', arguments: {} });
+    assert.equal(unknown.isError, true);
+  } finally {
+    await client.close();
+    await api.close();
+  }
+});
+
+test('the CLI shows its generated requestId when the API does not answer, so the write can be checked and retried', async () => {
+  const closed = createServer();
+  closed.listen(0, '127.0.0.1');
+  await once(closed, 'listening');
+  const address = closed.address();
+  const api = `http://127.0.0.1:${address && typeof address === 'object' ? address.port : 0}`;
+  closed.close();
+  await once(closed, 'close');
+  const result = await runProjects(['job.update_details', '--jobId', 'SYN-JOB-DOWN', '--baseRevision', '1', '--customerPhone', '555-0100'], { PROJECTS_API: api });
+  assert.equal(result.code, 1);
+  const answer = JSON.parse(result.stdout) as { ok: boolean; error: { code: string; message: string; details?: { requestId?: string } } };
+  assert.equal(answer.error.code, 'api_unreachable');
+  assert.match(answer.error.details?.requestId ?? '', /^req-[0-9a-f-]{36}$/);
+  assert.match(answer.error.message, /same requestId/);
+  const given = await runProjects(['job.update_details', '--jobId', 'SYN-JOB-DOWN', '--baseRevision', '1', '--requestId', 'req-mine', '--customerPhone', '555-0100'], { PROJECTS_API: api });
+  assert.equal((JSON.parse(given.stdout) as { error: { details?: { requestId?: string } } }).error.details?.requestId, 'req-mine');
+});
+
+/** The app's sync code, with its relative /api requests sent to the test API and its browser store in memory. */
+function appAgainst(api: string) {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = ((url: string | URL | Request, init?: RequestInit) => {
+    const target = typeof url === 'string' && url.startsWith('/') ? `${api}${url}` : url;
+    return realFetch(target, init);
+  }) as typeof fetch;
+  return {
+    memory,
+    restore() {
+      globalThis.fetch = realFetch;
+      resetSyncForTests();
+    },
+  };
+}
+
+function newAppRecord(jobId: string): LocalRecord {
+  return {
+    snapshot: { jobId, customerName: 'Synthetic Customer', customerPhone: '', siteLabel: '100 Synthetic Street', templateId: template.id, draft: null, documents: [] },
+    baseRevision: null,
+    pending: null,
+    conflict: null,
+    tabNotice: null,
+    saveState: 'local',
+    documentSync: {},
+    documentLocal: {},
+    pinnedPreview: null,
+    localRevision: 1,
+    stored: false,
+    browserSaveError: false,
+  };
+}
+
+async function appEdit(memory: ReturnType<typeof createMemoryStore>, jobId: string, change: (snapshot: JobSnapshot) => JobSnapshot) {
+  const stored = await memory.store.loadRecord(jobId);
+  if (!stored) assert.fail('no app record');
+  const saved = await persistRecord(withLocalSnapshot(stored, change(stored.snapshot)));
+  assert.equal(saved.stored, true);
+  return flushJob(jobId);
+}
+
+test('the app\'s saved copy picks up an agent\'s writes, and its saved-revision preview is the agent\'s', async () => {
+  const api = await startApi();
+  const app = appAgainst(api.api);
+  const jobId = 'SYN-JOB-SHARED';
+  const agentCall = async (operation: string, input: Record<string, unknown>) => {
+    const result = await runProjects([operation, '--input', JSON.stringify(input)], { PROJECTS_API: api.api, PROJECTS_ACTOR_LABEL: 'Synthetic agent' });
+    return JSON.parse(result.stdout) as OperationAnswer;
+  };
+  try {
+    // A person creates the job and starts the estimate in the app; it syncs as revision 2.
+    await app.memory.store.saveRecord(newAppRecord(jobId), 'sync');
+    assert.equal((await flushJob(jobId))?.baseRevision, 1);
+    const started = await appEdit(app.memory, jobId, (snapshot) => ({ ...snapshot, draft: deriveDraft(template, jobId) }));
+    assert.equal(started?.baseRevision, 2);
+    assert.equal(started?.saveState, 'synced');
+    assert.equal((await refreshFromApi(jobId)).status, 'current');
+
+    // An agent edits a quantity and attaches the plan.
+    ok(await agentCall('estimate.set_quantity', { jobId, baseRevision: 2, requestId: 'agent-doors', lineId: 'exterior-doors', quantity: 2 }));
+    ok(await agentCall('document.attach', { jobId, baseRevision: 3, requestId: 'agent-plan', name: 'synthetic-plan.txt', bytesBase64: planBytes.toString('base64') }));
+    const agentPreview = ok(await agentCall('preview.read', { jobId }));
+    assert.equal(agentPreview.revision, 4);
+
+    // Opening the job (or returning to the tab) loads the newer saved revision into the app's copy.
+    const refreshed = await refreshFromApi(jobId);
+    assert.equal(refreshed.status, 'refreshed');
+    assert.equal(refreshed.record?.baseRevision, 4);
+    assert.equal(saveStatusText(refreshed.record!), 'Synced to the local API, revision 4.');
+    assert.equal(refreshed.record?.snapshot.draft?.lines.find((line) => line.lineId === 'exterior-doors')?.quantity, 2);
+    // The agent's plan is fetched into the browser by the next sync, without a new revision.
+    const synced = await flushJob(jobId);
+    assert.equal(synced?.baseRevision, 4);
+    assert.equal(synced?.saveState, 'synced');
+    assert.equal(synced?.documentLocal['doc-agent-plan'], true);
+    assert.equal(Buffer.from(await app.memory.store.loadFile(jobId, 'doc-agent-plan') ?? new ArrayBuffer(0)).equals(planBytes), true);
+    // "Preview this saved revision" in the app is the agent's preview.read of the same revision.
+    const pinned = pinSavedRevision(synced!, template).pinnedPreview;
+    assert.equal(pinned?.revision, 4);
+    assert.deepEqual(pinned?.packet, agentPreview.packet);
+
+    // A copy with an unsaved edit keeps it; its sync then shows the agent's newer revision as a conflict.
+    const stored = await app.memory.store.loadRecord(jobId);
+    await persistRecord(withLocalSnapshot(stored!, { ...stored!.snapshot, customerPhone: '555-0199' }));
+    ok(await agentCall('job.update_details', { jobId, baseRevision: 4, requestId: 'agent-name', customerName: 'Agent Customer' }));
+    assert.equal((await refreshFromApi(jobId)).status, 'skipped');
+    assert.equal((await app.memory.store.loadRecord(jobId))?.snapshot.customerPhone, '555-0199');
+    const conflicted = await flushJob(jobId);
+    assert.equal(conflicted?.conflict?.serverRevision, 5);
+    assert.equal(conflicted?.conflict?.serverSnapshot.customerName, 'Agent Customer');
+    assert.equal(conflicted?.snapshot.customerPhone, '555-0199');
+  } finally {
+    app.restore();
+    await api.close();
+  }
+});
+
+test('a sync write the API refuses is not resent forever: the next edit replaces it', async () => {
+  const api = await startApi();
+  const app = appAgainst(api.api);
+  const jobId = 'SYN-JOB-REFUSED';
+  try {
+    await app.memory.store.saveRecord(newAppRecord(jobId), 'sync');
+    assert.equal((await flushJob(jobId))?.baseRevision, 1);
+    await appEdit(app.memory, jobId, (snapshot) => ({ ...snapshot, draft: deriveDraft(template, jobId) }));
+    const synced = await app.memory.store.loadRecord(jobId);
+    assert.equal(synced?.baseRevision, 2);
+    // A copy the API refuses: a line whose calculated charge is outside the stored range, already frozen as sent.
+    const outOfRange: JobSnapshot = {
+      ...synced!.snapshot,
+      draft: { ...synced!.snapshot.draft!, lines: synced!.snapshot.draft!.lines.map((line) => line.lineId === 'exterior-doors' ? { ...line, quantity: 20_000_000 } : line) },
+    };
+    await app.memory.store.saveRecord({
+      ...synced!,
+      snapshot: outOfRange,
+      pending: { opId: 'op-refused', snapshot: outOfRange, submitted: true },
+      saveState: 'local',
+      localRevision: synced!.localRevision + 1,
+    }, 'sync');
+    const refused = await flushJob(jobId);
+    assert.equal(refused?.saveState, 'offline');
+    assert.equal(refused?.syncError, 'rejected');
+    assert.equal(refused?.pending?.submitted, false);
+    assert.notEqual(refused?.pending?.opId, 'op-refused');
+    assert.equal(api.store.readJob(jobId)?.revision, 2);
+
+    // The person fixes the quantity; that edit replaces the refused copy and syncs.
+    const fixed = await appEdit(app.memory, jobId, (snapshot) => ({
+      ...snapshot,
+      draft: { ...snapshot.draft!, lines: snapshot.draft!.lines.map((line) => line.lineId === 'exterior-doors' ? { ...line, quantity: 2 } : line) },
+    }));
+    assert.equal(fixed?.saveState, 'synced');
+    assert.equal(fixed?.baseRevision, 3);
+    assert.equal(api.store.readJob(jobId)?.snapshot.draft?.lines.find((line) => line.lineId === 'exterior-doors')?.quantity, 2);
+  } finally {
+    app.restore();
+    await api.close();
+  }
+});
+
+test('a document attached in the app is uploaded before the sync write that lists it', async () => {
+  const api = await startApi();
+  const app = appAgainst(api.api);
+  const jobId = 'SYN-JOB-APP-DOC';
+  try {
+    // Attached before the first create succeeded: the create carries no documents, then the upload and the sync follow.
+    const record = newAppRecord(jobId);
+    const sha256 = createHash('sha256').update(planBytes).digest('hex');
+    record.snapshot.documents = [{ id: 'doc-app-plan', name: 'synthetic-plan.txt', mediaType: 'text/plain', byteLength: planBytes.length, sha256 }];
+    record.documentSync = { 'doc-app-plan': 'browser' };
+    record.documentLocal = { 'doc-app-plan': true };
+    await app.memory.store.saveFile(jobId, 'doc-app-plan', planBytes.buffer.slice(planBytes.byteOffset, planBytes.byteOffset + planBytes.byteLength));
+    await app.memory.store.saveRecord(record, 'sync');
+    const done = await flushJob(jobId);
+    assert.equal(done?.saveState, 'synced');
+    assert.equal(done?.baseRevision, 2);
+    assert.equal(done?.documentSync['doc-app-plan'], 'server');
+    const job = api.store.readJob(jobId);
+    assert.deepEqual(api.store.readRevision(jobId, 1)?.snapshot.documents, []);
+    assert.equal(job?.snapshot.documents[0]?.sha256, sha256);
+    assert.equal(api.store.readDocument(jobId, 'doc-app-plan')?.bytes.equals(planBytes), true);
+  } finally {
+    app.restore();
+    await api.close();
+  }
+});
+
+test('a job with documents finishes its first sync and its restore on the real API after a detail was cleared', async () => {
+  let api = await startApi();
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const realFetch = globalThis.fetch;
+  // The API address can change mid-test, as when the local API's data folder is lost and it starts empty.
+  globalThis.fetch = ((url: string | URL | Request, init?: RequestInit) => realFetch(typeof url === 'string' && url.startsWith('/') ? `${api.api}${url}` : url, init)) as typeof fetch;
+  const sha256 = createHash('sha256').update(planBytes).digest('hex');
+  const plan = { id: 'doc-app-plan', name: 'synthetic-plan.txt', mediaType: 'text/plain', byteLength: planBytes.length, sha256 };
+  const planBuffer = () => planBytes.buffer.slice(planBytes.byteOffset, planBytes.byteOffset + planBytes.byteLength);
+  const post = async (path: string, body: unknown) => {
+    const response = await realFetch(`${api.api}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    return { status: response.status, body: await response.json() as Record<string, unknown> };
+  };
+  try {
+    // First sync: offline, the plan was attached and the estimate started with both details filled in, then the site
+    // address was cleared before the job ever reached the API.
+    const firstJob = 'SYN-JOB-FIRST-CLEARED';
+    const record = newAppRecord(firstJob);
+    record.snapshot = { ...record.snapshot, siteLabel: '', draft: deriveDraft(template, firstJob), documents: [plan] };
+    record.documentSync = { [plan.id]: 'browser' };
+    record.documentLocal = { [plan.id]: true };
+    await memory.store.saveFile(firstJob, plan.id, planBuffer());
+    await memory.store.saveRecord(record, 'sync');
+    const first = await flushJob(firstJob);
+    assert.equal(first?.syncError, undefined);
+    assert.equal(first?.saveState, 'synced');
+    assert.equal(first?.baseRevision, 2);
+    assert.equal(api.store.readJob(firstJob)?.snapshot.siteLabel, '');
+    assert.deepEqual(api.store.readJob(firstJob)?.snapshot.documents, [plan]);
+
+    // The details rule still holds after that first sync: a document newly listed with the site address empty is refused.
+    const extra = { ...plan, id: 'doc-app-extra', name: 'extra-plan.txt' };
+    assert.equal((await post(`/api/jobs/${firstJob}/documents`, { document: extra, bytesBase64: planBytes.toString('base64') })).status, 200);
+    const newlyListed = await post(`/api/jobs/${firstJob}/draft`, { opId: 'op-extra', baseRevision: 2, snapshot: { ...api.store.readJob(firstJob)!.snapshot, documents: [plan, extra] } });
+    assert.equal(newlyListed.status, 409);
+    assert.equal(newlyListed.body.error, 'details_required');
+    assert.equal(api.store.readJob(firstJob)?.revision, 2);
+
+    // Restore: a job saved with its plan and both details has the customer name cleared and synced, then the API loses its data.
+    const restoredJob = 'SYN-JOB-RESTORE-CLEARED';
+    const saved = newAppRecord(restoredJob);
+    saved.snapshot = { ...saved.snapshot, draft: deriveDraft(template, restoredJob), documents: [plan] };
+    saved.documentSync = { [plan.id]: 'browser' };
+    saved.documentLocal = { [plan.id]: true };
+    await memory.store.saveFile(restoredJob, plan.id, planBuffer());
+    await memory.store.saveRecord(saved, 'sync');
+    assert.equal((await flushJob(restoredJob))?.saveState, 'synced');
+    const cleared = await appEdit(memory, restoredJob, (snapshot) => ({ ...snapshot, customerName: '' }));
+    assert.equal(cleared?.saveState, 'synced');
+    assert.equal(api.store.readJob(restoredJob)?.revision, 3);
+    await api.close();
+    api = await startApi();
+    const restored = await appEdit(memory, restoredJob, (snapshot) => ({ ...snapshot, customerPhone: '555-0100' }));
+    assert.equal(restored?.syncError, undefined);
+    assert.equal(restored?.saveState, 'synced');
+    const job = api.store.readJob(restoredJob);
+    assert.equal(job?.snapshot.customerName, '');
+    assert.equal(job?.snapshot.customerPhone, '555-0100');
+    assert.deepEqual(job?.snapshot.documents, [plan]);
+    assert.equal(api.store.readDocument(restoredJob, plan.id)?.bytes.equals(planBytes), true);
+    assert.notEqual(job?.snapshot.draft, null);
+  } finally {
+    globalThis.fetch = realFetch;
+    resetSyncForTests();
+    await api.close();
+  }
+});
+
+test('an 8 MB document attaches and reads back over real MCP stdio, and oversize requests are refused without ending the session', async () => {
+  const api = await startApi();
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ['--experimental-strip-types', '--no-warnings', 'agent/mcp-server.ts', '--api', api.api, '--actor-label', 'Synthetic MCP agent'],
+    cwd: root,
+    stderr: 'pipe',
+    // An 8 MB document.read answer is about 11.2 MB on one line, over the SDK client's 10 MiB default.
+    maxBufferSize: mcpStdioMessageLimit,
+  });
+  let stderr = '';
+  transport.stderr?.on('data', (chunk: Buffer) => {
+    stderr += chunk.toString('utf8');
+  });
+  let closed = false;
+  const client = new Client({ name: 'synthetic-test-client', version: '0.0.0' });
+  client.onclose = () => {
+    closed = true;
+  };
+  const jobId = 'SYN-JOB-MCP-BIG';
+  const answerOf = (result: Awaited<ReturnType<typeof client.callTool>>) => JSON.parse((result.content as Array<{ text: string }>)[0]?.text ?? '{}') as OperationAnswer;
+  try {
+    await client.connect(transport);
+    ok(answerOf(await client.callTool({ name: 'job_create', arguments: { jobId, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' } })));
+
+    // Exactly 8 MiB of varied bytes: 11,184,812 base64 characters in one request.
+    const limit = 8 * 1024 * 1024;
+    const big = Buffer.alloc(limit);
+    for (let index = 0; index < limit; index += 1) big[index] = (index * 31 + (index >> 8)) & 0xff;
+    const sha256 = createHash('sha256').update(big).digest('hex');
+    const attached = await client.callTool({ name: 'document_attach', arguments: { jobId, baseRevision: 1, requestId: 'mcp-big', name: 'big.bin', bytesBase64: big.toString('base64') } });
+    assert.equal(attached.isError, false);
+    const attachedAnswer = ok(answerOf(attached));
+    const listed = (attachedAnswer.snapshot as JobSnapshot).documents[0];
+    assert.equal(listed?.byteLength, limit);
+    assert.equal(listed?.sha256, sha256);
+    assert.deepEqual(attached.structuredContent, answerOf(attached), 'a small answer also carries structuredContent');
+
+    const read = await client.callTool({ name: 'document_read', arguments: { jobId, documentId: 'doc-mcp-big' } });
+    assert.equal(read.isError, false);
+    assert.equal(read.structuredContent, undefined, 'the large answer is sent once, as text');
+    const readAnswer = ok(answerOf(read));
+    assert.equal(readAnswer.sha256Verified, true);
+    assert.equal(Buffer.from(readAnswer.bytesBase64 as string, 'base64').equals(big), true);
+
+    // One byte over 8 MiB reaches the operation and is refused cleanly.
+    const over = await client.callTool({ name: 'document_attach', arguments: { jobId, baseRevision: 2, requestId: 'mcp-over', name: 'over.bin', bytesBase64: Buffer.alloc(limit + 1, 7).toString('base64') } });
+    assert.equal(over.isError, true);
+    refusedWith(answerOf(over), 'document_too_large');
+
+    // A request over the server's message limit is answered with a protocol error; the session stays open.
+    await assert.rejects(
+      client.callTool({ name: 'document_attach', arguments: { jobId, baseRevision: 2, requestId: 'mcp-huge', name: 'huge.bin', bytesBase64: 'A'.repeat(mcpStdioMessageLimit + 1024) } }),
+      (error: Error & { code?: number }) => error.code === -32600 && /limit/.test(error.message),
+    );
+    assert.match(stderr, /over this MCP server's 16777216-byte limit/);
+
+    // The same session keeps working, and nothing was saved by the refused requests.
+    const job = ok(answerOf(await client.callTool({ name: 'job_read', arguments: { jobId } })));
+    assert.equal(job.revision, 2);
+    assert.equal(closed, false);
+    assert.deepEqual(api.store.readJob(jobId)?.snapshot.documents.map((document) => document.id), ['doc-mcp-big']);
+  } finally {
+    await client.close();
+    await api.close();
+  }
+});
+
+test('the MCP stdio transport finds the request id at the end of a skipped message', () => {
+  assert.equal(trailingRequestId('..."params":{"arguments":{"x":"AAAA"}},"jsonrpc":"2.0","id":7}'), 7);
+  assert.equal(trailingRequestId('...,"jsonrpc":"2.0","id":"req-\\"9"}'), 'req-"9');
+  assert.equal(trailingRequestId('AAAAAAAAAAAAAAAA'), null);
+});
+
+test('the CLI refuses a file over 8 MB as document_too_large before reading or sending it, even above 36 MB', async () => {
+  // Nothing listens on this port, so any request would come back as api_unreachable.
+  const closed = createServer();
+  closed.listen(0, '127.0.0.1');
+  await once(closed, 'listening');
+  const address = closed.address();
+  const env = { PROJECTS_API: `http://127.0.0.1:${address && typeof address === 'object' ? address.port : 0}` };
+  closed.close();
+  await once(closed, 'close');
+  const scratch = mkdtempSync(join(tmpdir(), 'projects-cli-huge-'));
+  try {
+    const hugePath = join(scratch, 'huge.bin');
+    writeFileSync(hugePath, '');
+    truncateSync(hugePath, 37 * 1024 * 1024);
+    const result = await runCli(['document.attach', '--jobId', 'SYN-JOB-1', '--baseRevision', '1', '--mediaType', 'application/pdf', '--file', hugePath], env);
+    assert.equal(result.code, 1);
+    const answer = JSON.parse(result.stdout) as { ok: boolean; operation: string; error: { code: string; message: string } };
+    assert.equal(answer.ok, false);
+    assert.equal(answer.operation, 'document.attach');
+    assert.equal(answer.error.code, 'document_too_large');
+    assert.doesNotMatch(result.stdout + result.stderr, /api_unreachable|may have been saved/);
+
+    // Exactly 8 MB is not refused locally: it is sent, and here the API does not answer.
+    const atLimit = join(scratch, 'at-limit.bin');
+    writeFileSync(atLimit, '');
+    truncateSync(atLimit, 8 * 1024 * 1024);
+    const sent = await runCli(['document.attach', '--jobId', 'SYN-JOB-1', '--baseRevision', '1', '--mediaType', 'application/pdf', '--file', atLimit], env);
+    assert.equal((JSON.parse(sent.stdout) as { error: { code: string } }).error.code, 'api_unreachable');
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test('the CLI refuses flags named after Object.prototype members as unknown, before any request', async () => {
+  const env = { PROJECTS_API: 'http://127.0.0.1:1' };
+  for (const flag of ['__proto__', 'toString', 'constructor', 'hasOwnProperty']) {
+    const result = await runCli(['job.read', '--jobId', 'SYN-JOB-1', `--${flag}`, '5'], env);
+    assert.equal(result.code, 2, `--${flag} should be refused`);
+    assert.ok(result.stderr.includes(`--${flag} is not an input of job.read`), result.stderr);
+  }
+});
+
+
+test('a number that is not a plain whole number is refused through CLI flags, CLI --input and MCP, and the saved quantity is unchanged', async () => {
+  const api = await startApi();
+  const env = { PROJECTS_API: api.api, PROJECTS_ACTOR_LABEL: 'Synthetic CLI agent' };
+  const jobId = 'SYN-JOB-HUGE-NUMBER';
+  const answerOf = (result: { stdout: string }) => JSON.parse(result.stdout) as OperationAnswer;
+  const savedQuantity = () => api.store.readJob(jobId)!.snapshot.draft!.lines.find((line) => line.lineId === 'materials')!.quantity;
+  const nines = '9'.repeat(400);
+  const mcp = spawn(process.execPath, ['--experimental-strip-types', '--no-warnings', 'agent/mcp-server.ts', '--api', api.api, '--actor-label', 'Synthetic MCP agent'], { cwd: root, stdio: ['pipe', 'pipe', 'ignore'] });
+  try {
+    ok(answerOf(await runCli(['job.create', '--jobId', jobId, '--customerName', 'Synthetic Customer', '--siteLabel', '100 Synthetic Street'], env)));
+    ok(answerOf(await runCli(['estimate.start', '--jobId', jobId, '--baseRevision', '1'], env)));
+    ok(answerOf(await runCli(['estimate.set_quantity', '--jobId', jobId, '--baseRevision', '2', '--lineId', 'materials', '--quantity', '7'], env)));
+    assert.equal(savedQuantity(), 7);
+
+    // A flag: 400 nines would read as Infinity, and 2^53 + 1 would be rounded. Both are refused before any request.
+    for (const quantity of [nines, `-${nines}`, '9007199254740993']) {
+      const flag = await runCli(['estimate.set_quantity', '--jobId', jobId, '--baseRevision', '3', '--lineId', 'materials', '--quantity', quantity], env);
+      assert.equal(flag.code, 2);
+      refusedWith(answerOf(flag), 'invalid_input');
+      assert.match(flag.stderr, /--quantity must be a whole number from/);
+    }
+
+    // --input: every number is checked as text before parsing. JSON.parse would read 1e400 and 400 nines as Infinity,
+    // 1e-400 as 0, and the long fractions as whole numbers; 1.0 and 1e3 are refused as the flags refuse them.
+    const refused = ['1e400', nines, `-${nines}`, '1e-400', '2.0000000000000001', '0.99999999999999999999', '9007199254740991.4', '1.0', '1e3'];
+    for (const quantity of refused) {
+      const raw = await runCli(['estimate.set_quantity', '--input', `{"jobId":"${jobId}","baseRevision":3,"requestId":"huge-${quantity.length}","lineId":"materials","quantity":${quantity}}`], env);
+      assert.equal(raw.code, 1, quantity);
+      refusedWith(answerOf(raw), 'invalid_input');
+      assert.match(raw.stdout, /must be a whole number from -9007199254740991 to 9007199254740991 written as plain digits/);
+      assert.equal(savedQuantity(), 7);
+    }
+    // A caller of the shared client that passes Infinity itself is still refused unsent.
+    const direct = await callOperation(api.api, 'estimate.set_quantity', { jobId, baseRevision: 3, requestId: 'direct-infinity', lineId: 'materials', quantity: Infinity }, { kind: 'agent' });
+    refusedWith(direct, 'invalid_input');
+    assert.match(JSON.stringify(direct), /input\.quantity is not a finite number/);
+
+    // MCP: raw protocol lines, since an SDK client would itself turn Infinity into null before sending.
+    const lines: string[] = [];
+    let buffered = '';
+    mcp.stdout.on('data', (chunk: Buffer) => {
+      buffered += chunk.toString('utf8');
+      let newline = buffered.indexOf('\n');
+      while (newline !== -1) {
+        lines.push(buffered.slice(0, newline));
+        buffered = buffered.slice(newline + 1);
+        newline = buffered.indexOf('\n');
+      }
+    });
+    type RawReply = { id?: number; result?: { isError?: boolean; content: Array<{ text: string }> }; error?: { code: number; message: string } };
+    const reply = async (id: number) => {
+      for (let waited = 0; waited < 300; waited += 1) {
+        const found = lines.map((line) => JSON.parse(line) as RawReply).find((message) => message.id === id);
+        if (found) return found;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      return assert.fail(`no MCP reply to request ${id}`);
+    };
+    mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'synthetic-raw-client', version: '0.0.0' } } })}\n`);
+    await reply(1);
+    mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+    refused.forEach((quantity, index) => {
+      mcp.stdin.write(`{"jsonrpc":"2.0","id":${index + 2},"method":"tools/call","params":{"name":"estimate_set_quantity","arguments":{"jobId":"${jobId}","baseRevision":3,"requestId":"mcp-huge-${index}","lineId":"materials","quantity":${quantity}}}}\n`);
+    });
+    for (let index = 0; index < refused.length; index += 1) {
+      const message = await reply(index + 2);
+      assert.equal(message.result?.isError, true, refused[index]);
+      const answer = JSON.parse(message.result?.content[0]?.text ?? '{}') as OperationAnswer;
+      assert.equal(answer.operation, 'estimate.set_quantity');
+      refusedWith(answer, 'invalid_input');
+      assert.match(JSON.stringify(answer), /must be a whole number from -9007199254740991 to 9007199254740991 written as plain digits/);
+    }
+    // Another request holding such a number is refused with a protocol error, and the session keeps working.
+    mcp.stdin.write('{"jsonrpc":"2.0","id":40,"method":"tools/list","params":{"_meta":{"progressToken":1.5}}}\n');
+    assert.equal((await reply(40)).error?.code, -32602);
+    mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 41, method: 'tools/list', params: {} })}\n`);
+    assert.equal((await reply(41)).error, undefined);
+
+    // Nothing was saved by any refused call: the quantity is still 7, at the same revision.
+    assert.equal(savedQuantity(), 7);
+    assert.equal(api.store.readJob(jobId)!.revision, 3);
+
+    // A reused requestId cannot replay with a differently spelled number: the spelling is refused before parsing.
+    const reuse = (quantity: string) => runCli(['estimate.set_quantity', '--input', `{"jobId":"${jobId}","baseRevision":3,"requestId":"spelled-2","lineId":"materials","quantity":${quantity}}`], env);
+    const first = ok(answerOf(await reuse('2')));
+    assert.equal(first.revision, 4);
+    for (const spelling of ['2.0000000000000001', '2.0', '2e0']) {
+      const again = answerOf(await reuse(spelling));
+      refusedWith(again, 'invalid_input');
+      assert.equal(JSON.stringify(again).includes('replayed'), false, spelling);
+    }
+    assert.equal(ok(answerOf(await reuse('2'))).replayed, true);
+    assert.equal(savedQuantity(), 2);
+    assert.equal(api.store.readJob(jobId)!.revision, 4);
+  } finally {
+    mcp.kill();
+    await api.close();
+  }
+});

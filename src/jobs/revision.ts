@@ -48,12 +48,31 @@ export type RejectedResult = {
 
 export type SubmitResult = AcceptedAck | ConflictResult | RejectedResult;
 
+/** Who made a saved change: a person in the app, or an agent through the CLI or MCP server. */
+export type Actor = { kind: 'person' | 'agent'; label?: string };
+
+export type HistoryEntry = {
+  opId: string;
+  revision: number;
+  /** Absent on entries saved before actor attribution existed. */
+  actor?: Actor;
+  /** Catalog operation that made this revision. Absent on older entries. */
+  operation?: string;
+  at?: string;
+};
+
 export type ServerJob = {
   revision: number;
   snapshot: JobSnapshot;
   operations: Record<string, { contentHash: string; ack: AcceptedAck }>;
-  history: { opId: string; revision: number }[];
+  history: HistoryEntry[];
+  /** Saved snapshot of every revision, keyed by revision number. Absent on jobs saved before revisions were kept. */
+  snapshots?: Record<string, JobSnapshot>;
+  createdBy?: Actor;
+  createdAt?: string;
 };
+
+export type WriteMeta = { actor: Actor; operation: string; at: string };
 
 export type LocalSaveState = 'local' | 'synced' | 'offline' | 'conflict' | 'damaged';
 
@@ -215,8 +234,15 @@ export function keepTabCopy(record: LocalRecord): LocalRecord {
   // A later API revision still conflicts when this copy is sent.
   const comparedBase = record.tabNotice.baseRevision ?? null;
   const baseRevision = comparedBase != null && comparedBase > (record.baseRevision ?? -1) ? comparedBase : record.baseRevision;
+  // As with keepBrowserCopy: a saved estimate cannot be removed by a sync, so a tab copy that never started one keeps
+  // the estimate the compared copy already has, alongside this tab's details and documents.
+  const comparedDraft = record.tabNotice.snapshot.draft;
+  const snapshot = record.snapshot.draft === null && comparedDraft !== null
+    ? { ...record.snapshot, draft: structuredClone(comparedDraft) }
+    : record.snapshot;
   return {
     ...record,
+    snapshot,
     baseRevision,
     tabNotice: null,
     expectedStoredRevision: compared,
@@ -226,7 +252,7 @@ export function keepTabCopy(record: LocalRecord): LocalRecord {
     saveState: record.conflict ? 'conflict' : 'local',
     pending: record.conflict ? record.pending : {
       opId: record.pending && !record.pending.submitted ? record.pending.opId : `op-${crypto.randomUUID()}`,
-      snapshot: record.snapshot,
+      snapshot,
       submitted: false,
     },
   };
@@ -236,12 +262,19 @@ export function keepBrowserCopy(record: LocalRecord): LocalRecord {
   if (!record.conflict && !record.tabNotice) return record;
   const baseRevision = record.conflict?.serverRevision ?? record.baseRevision;
   const submitted = record.pending?.submitted === true;
+  // A saved estimate cannot be removed by a sync, so a browser copy that never started one keeps the estimate
+  // the API copy already has, alongside this browser's details and documents.
+  const serverDraft = record.conflict?.serverSnapshot.draft ?? null;
+  const snapshot = record.snapshot.draft === null && serverDraft !== null
+    ? { ...record.snapshot, draft: structuredClone(serverDraft) }
+    : record.snapshot;
   return {
     ...record,
+    snapshot,
     baseRevision,
     pending: {
       opId: submitted || !record.pending ? `op-${crypto.randomUUID()}` : record.pending.opId,
-      snapshot: record.snapshot,
+      snapshot,
       submitted: false,
     },
     conflict: null,
@@ -499,16 +532,28 @@ export function canonicalJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
-export function createServerJob(snapshot: JobSnapshot): ServerJob {
-  return { revision: 1, snapshot: structuredClone(snapshot), operations: {}, history: [] };
+export function createServerJob(snapshot: JobSnapshot, meta?: { actor: Actor; at: string }): ServerJob {
+  const job: ServerJob = {
+    revision: 1,
+    snapshot: structuredClone(snapshot),
+    operations: {},
+    history: [],
+    snapshots: { 1: structuredClone(snapshot) },
+  };
+  if (meta) {
+    job.createdBy = meta.actor;
+    job.createdAt = meta.at;
+  }
+  return job;
 }
 
 export function submitSnapshot(
   job: ServerJob,
   request: { opId: string; baseRevision: number; snapshot: JobSnapshot },
   contentHash: string,
+  meta?: WriteMeta,
 ): { job: ServerJob; result: SubmitResult } {
-  const existing = job.operations[request.opId];
+  const existing = Object.hasOwn(job.operations, request.opId) ? job.operations[request.opId] : undefined;
   if (existing) {
     if (existing.contentHash !== contentHash) {
       return { job, result: { status: 'rejected', reason: 'op_id_content_mismatch', opId: request.opId } };
@@ -540,12 +585,20 @@ export function submitSnapshot(
     contentHash,
     stable: true,
   };
+  const entry: HistoryEntry = meta
+    ? { opId: request.opId, revision, actor: meta.actor, operation: meta.operation, at: meta.at }
+    : { opId: request.opId, revision };
+  // A job saved before revisions were kept has no snapshot of its latest revision yet; keep it so it stays readable.
+  const kept: Record<string, JobSnapshot> = { ...(job.snapshots ?? {}) };
+  if (!kept[job.revision]) kept[job.revision] = structuredClone(job.snapshot);
   return {
     job: {
+      ...job,
       revision,
       snapshot: structuredClone(request.snapshot),
       operations: { ...job.operations, [request.opId]: { contentHash, ack } },
-      history: [...job.history, { opId: request.opId, revision }],
+      history: [...job.history, entry],
+      snapshots: { ...kept, [revision]: structuredClone(request.snapshot) },
     },
     result: ack,
   };

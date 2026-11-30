@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { deriveDraft, freezeTemplate, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
+import { deriveDraft, freezeTemplate, setManualCost, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
 import { readFileSync } from 'node:fs';
 import {
   adoptOrConflict,
@@ -10,6 +10,7 @@ import {
   canonicalJson,
   createServerJob,
   keepBrowserCopy,
+  keepTabCopy,
   recoveryPanel,
   retireMismatchedOp,
   saveStatusText,
@@ -154,6 +155,42 @@ test('a blank browser adopts the server job and independent work becomes a confl
   assert.match(snapshotDifferences(conflicted.snapshot, serverSnapshot).join('\n'), /quantity/);
 });
 
+test("keeping this browser's copy without an estimate keeps the estimate the API copy already started", () => {
+  const local: LocalRecord = {
+    snapshot: { ...snapshot('SYN-JOB-1', 1), customerName: 'Browser Customer', draft: null },
+    baseRevision: 2,
+    pending: { opId: 'op-browser', snapshot: { ...snapshot('SYN-JOB-1', 1), customerName: 'Browser Customer', draft: null }, submitted: true },
+    conflict: null,
+    tabNotice: null,
+    saveState: 'local',
+    documentSync: {},
+    documentLocal: {},
+    pinnedPreview: null,
+    localRevision: 5,
+    stored: true,
+    browserSaveError: false,
+  };
+  const serverSnapshot = snapshot('SYN-JOB-1', 12);
+  const conflicted = adoptOrConflict(local, { revision: 3, snapshot: serverSnapshot });
+  assert.equal(conflicted.saveState, 'conflict');
+  const kept = keepBrowserCopy(conflicted);
+  assert.equal(kept.conflict, null);
+  assert.equal(kept.baseRevision, 3);
+  assert.equal(kept.saveState, 'local');
+  assert.equal(kept.pending?.submitted, false);
+  assert.notEqual(kept.pending?.opId, 'op-browser');
+  // This browser's details are kept, and the server's estimate is carried with them so the API accepts the write.
+  assert.equal(kept.snapshot.customerName, 'Browser Customer');
+  assert.equal(kept.pending?.snapshot.customerName, 'Browser Customer');
+  assert.deepEqual(kept.snapshot.draft, serverSnapshot.draft);
+  assert.deepEqual(kept.pending?.snapshot.draft, serverSnapshot.draft);
+  assert.notEqual(kept.snapshot.draft, conflicted.conflict?.serverSnapshot.draft, 'a copy, not the object held by the conflict');
+
+  // A browser copy that has its own estimate keeps it.
+  const ownDraft = keepBrowserCopy(adoptOrConflict({ ...local, snapshot: snapshot('SYN-JOB-1', 7) }, { revision: 3, snapshot: serverSnapshot }));
+  assert.equal(ownDraft.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 7);
+});
+
 test('a submitted operation keeps its content and a newer edit becomes the next operation', () => {
   const sentSnapshot = snapshot('SYN-JOB-1', 10);
   const record: LocalRecord = {
@@ -278,6 +315,33 @@ test('recovery shows one matching step when a tab notice and an API conflict ove
   assert.match(saveStatusText(localRecord(mine, { browserSaveError: true, stored: false })), /loses the unsaved edit on this tab/);
 });
 
+test("keeping this tab's copy without an estimate keeps the estimate the other tab already saved", () => {
+  const otherTab = { ...snapshot('SYN-TAB-KEEP', 12), draft: setManualCost(setQuantity(deriveDraft(template, 'SYN-TAB-KEEP'), 'materials', 12), 'exterior-doors', 4321) };
+  const mine = { ...snapshot('SYN-TAB-KEEP', 1), customerName: 'This Tab Customer', draft: null };
+  const record = localRecord(mine, {
+    baseRevision: 1,
+    pending: { opId: 'op-tab', snapshot: mine, submitted: false },
+    tabNotice: { localRevision: 6, baseRevision: 2, snapshot: otherTab },
+    stored: false,
+  });
+  const kept = keepTabCopy(record);
+  assert.equal(kept.tabNotice, null);
+  assert.equal(kept.baseRevision, 2);
+  assert.equal(kept.saveState, 'local');
+  // This tab's details are kept, and the other tab's estimate is carried with them, so the sync never removes it.
+  assert.equal(kept.snapshot.customerName, 'This Tab Customer');
+  assert.equal(kept.pending?.snapshot.customerName, 'This Tab Customer');
+  assert.deepEqual(kept.snapshot.draft, otherTab.draft);
+  assert.deepEqual(kept.pending?.snapshot.draft, otherTab.draft);
+  assert.equal(kept.pending?.snapshot, kept.snapshot);
+  assert.notEqual(kept.snapshot.draft, otherTab.draft, 'a copy, not the object held by the tab notice');
+
+  // A tab copy that has its own estimate keeps it.
+  const own = keepTabCopy({ ...record, snapshot: snapshot('SYN-TAB-KEEP', 7) });
+  assert.equal(own.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 7);
+  assert.equal(own.pending?.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 7);
+});
+
 test('a broadcast still reaches a stale tab whose local counter moved ahead', () => {
   const typed = localRecord(snapshot('SYN-BROADCAST', 15), {
     localRevision: 10,
@@ -328,4 +392,16 @@ test('an idle tab takes a broadcast that only advanced the synced base revision'
   assert.equal(refreshed.tabNotice?.localRevision, 5);
   assert.equal(refreshed.tabNotice?.baseRevision, 5);
   assert.equal(refreshed.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 33);
+});
+
+test('the first write to a job saved before revisions were kept keeps its prior latest snapshot readable', () => {
+  const before = snapshot('SYN-LEGACY', 10);
+  const legacy = { ...createServerJob(before), revision: 3 };
+  delete legacy.snapshots;
+  const after = snapshot('SYN-LEGACY', 11);
+  const { job, result } = submitSnapshot(legacy, { opId: 'op-legacy', baseRevision: 3, snapshot: after }, 'hash');
+  assert.equal(result.status, 'accepted');
+  assert.deepEqual(job.snapshots?.[3], before);
+  assert.deepEqual(job.snapshots?.[4], after);
+  assert.equal(job.snapshots?.[1], undefined);
 });

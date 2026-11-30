@@ -138,9 +138,15 @@ test('template additions and reordering do not reject a saved draft', () => {
       : category),
   });
   const rows = estimateRows(added, draft);
-  const addedRow = lineById(rows, 'sample-added');
-  assert.equal(addedRow?.projection.quantityStatus, 'missing');
-  assert.equal(addedRow?.projection.chargeStatus, 'missing');
+  // A started estimate is independent of later template edits: the added line is not shown and not counted.
+  assert.equal(lineById(rows, 'sample-added'), null);
+  assert.deepEqual(rows.filter((row) => row.kind === 'line').map((row) => row.kind === 'line' && row.lineId), draft.lines.map((line) => line.lineId));
+  assert.deepEqual(estimateTotalLabel(rows), estimateTotalLabel(estimateRows(template, draft)));
+  // A category the template no longer has is named by the saved draft's own category ID.
+  const renamed = freezeTemplate({ ...template, categories: template.categories.slice(1) });
+  const firstCategory = draft.lines[0]!.categoryId;
+  const header = estimateRows(renamed, draft).find((row) => row.kind === 'category' && row.categoryId === firstCategory);
+  assert.equal(header?.kind === 'category' ? header.name : null, firstCategory);
 });
 
 test('explicit zero stays distinct from an unknown quantity in the table rows', () => {
@@ -191,4 +197,13 @@ test('the estimate total says when an included line is incomplete', () => {
   const doors = lineById(estimateRows(template, filled), 'exterior-doors');
   assert.match(doors ? calculationText(doors) : '', /1 × \$450\.00 = \$450\.00\. Cost used \$450\.00, plus 10% markup = \$495\.00 charge\./);
   assert.doesNotMatch(doors ? calculationText(doors) : '', /Rounded/);
+});
+
+test('reconnect refuses a calculated cost outside the stored range and changes nothing', () => {
+  const { template } = loadTemplate();
+  let draft = setManualCost(deriveDraft(template, 'SYN-EST-RANGE'), 'exterior-doors', 100);
+  draft = setQuantity(draft, 'exterior-doors', 20_000_000);
+  assert.throws(() => reconnect(draft, 'exterior-doors'), (error: unknown) => error instanceof EstimateInputError && error.code === 'amount_out_of_range');
+  assert.equal(draft.lines.find((line) => line.lineId === 'exterior-doors')?.link, 'overridden');
+  assert.equal(reconnect(setQuantity(draft, 'exterior-doors', 2), 'exterior-doors').lines.find((line) => line.lineId === 'exterior-doors')?.link, 'calculated');
 });

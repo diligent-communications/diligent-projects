@@ -7,11 +7,14 @@
     "dev": "node --experimental-strip-types server/dev.ts",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
-    "test": "node --experimental-strip-types --test src/estimate/model.test.ts src/estimate/quantity-input.test.ts src/jobs/browser-store.test.ts src/jobs/limits.test.ts src/jobs/revision.test.ts src/jobs/packet.test.ts src/jobs/record-save.test.ts src/jobs/reconcile.test.ts src/jobs/sync.test.ts src/ui/recovery-print.test.ts server/job-store.test.ts server/local-api.test.ts",
+    "test": "node --experimental-strip-types --test src/estimate/model.test.ts src/estimate/quantity-input.test.ts src/jobs/browser-store.test.ts src/jobs/limits.test.ts src/jobs/revision.test.ts src/jobs/packet.test.ts src/jobs/record-save.test.ts src/jobs/reconcile.test.ts src/jobs/sync.test.ts src/ui/recovery-print.test.ts server/job-store.test.ts server/local-api.test.ts server/operations.test.ts agent/agent.test.ts",
     "api": "node --experimental-strip-types server/listen.ts",
+    "projects": "node --experimental-strip-types agent/projects.ts",
+    "mcp": "node --experimental-strip-types agent/mcp-server.ts",
     "preview": "vite preview --host 127.0.0.1 --port 5197 --strictPort"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },

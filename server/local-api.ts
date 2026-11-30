@@ -1,7 +1,25 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { documentRequestLimit, maxDocumentBytes } from '../src/jobs/limits.ts';
-import type { JobDocument, JobSnapshot } from '../src/jobs/revision.ts';
-import { isStorageId, type JobStore } from './job-store.ts';
+import { appRequestLimit, documentRequestLimit, isDocumentName, isMediaType, refusedJsonNumber, refusedJsonNumberMessage } from '../src/jobs/limits.ts';
+import { canonicalJson, type Actor, type JobDocument } from '../src/jobs/revision.ts';
+import { isDocumentId, isStorageId, type JobStore } from './job-store.ts';
+import {
+  OperationFailure,
+  catalogView,
+  checkAppCreate,
+  decodeDocumentBase64,
+  httpStatus,
+  runOperation,
+  saveAppSnapshot,
+  storeDocument,
+  validActor,
+  verifiedDocument,
+} from './operations.ts';
+
+/** The app's own routes are a person using the app. */
+const appActor: Actor = { kind: 'person' };
+
+/** A body this many times over its route's limit is not read to the end; the connection is closed instead. */
+const drainFactor = 4;
 
 function header(headers: IncomingMessage['headers'], name: string) {
   const value = headers[name];
@@ -19,22 +37,66 @@ export function loopbackRejection(method: string | undefined, headers: IncomingM
   return null;
 }
 
+class BodyTooLarge extends Error {
+  constructor() {
+    super('body_too_large');
+  }
+}
+
+class BodyNotJson extends Error {
+  constructor() {
+    super('body_not_json');
+  }
+}
+
+/**
+ * Read a JSON body. A body over the limit is read to its end and dropped, so the caller still gets a 413 answer
+ * rather than a closed connection; a body far over the limit is cut off.
+ */
 function readBody(request: IncomingMessage, limit: number) {
   return new Promise<Buffer>((resolveBody, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
+    let tooLarge = false;
     request.on('data', (chunk: Buffer) => {
       size += chunk.length;
       if (size > limit) {
-        reject(new Error('body_too_large'));
-        request.destroy();
+        tooLarge = true;
+        chunks.length = 0;
+        if (size > limit * drainFactor) {
+          reject(new BodyTooLarge());
+          request.destroy();
+        }
         return;
       }
       chunks.push(chunk);
     });
-    request.on('end', () => resolveBody(Buffer.concat(chunks)));
+    request.on('end', () => (tooLarge ? reject(new BodyTooLarge()) : resolveBody(Buffer.concat(chunks))));
     request.on('error', reject);
   });
+}
+
+/** A body holding a number that is not a plain whole number, refused before it is parsed. */
+class BodyNumberRefused extends Error {
+  constructor(literal: string) {
+    super(refusedJsonNumberMessage(literal));
+  }
+}
+
+async function readJson(request: IncomingMessage, limit: number): Promise<Record<string, unknown>> {
+  const raw = await readBody(request, limit);
+  const text = raw.toString('utf8');
+  // Checked as text before parsing: JSON.parse would read 1e-400 as 0 and 2.0000000000000001 as 2.
+  const number = refusedJsonNumber(text);
+  if (number !== null) throw new BodyNumberRefused(number);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new BodyNotJson();
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new BodyNotJson();
+  return parsed as Record<string, unknown>;
 }
 
 function sendJson(response: ServerResponse, status: number, body: unknown) {
@@ -48,16 +110,70 @@ function rejectGuard(response: ServerResponse, reason: string) {
   return sendJson(response, status, { error: reason });
 }
 
+/** An operation refusal in the app routes' shape: `{ error, reason }` with the operation layer's status. */
+function sendRefusal(response: ServerResponse, failure: OperationFailure) {
+  const status = httpStatus({ ok: false, operation: '', error: { code: failure.code, message: failure.message } });
+  const error = failure.code === 'invalid_input' && failure.details?.field === 'snapshot' ? 'invalid_snapshot' : failure.code;
+  return sendJson(response, status, { error, code: failure.code, reason: failure.message });
+}
+
+function appDocument(value: unknown): JobDocument | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const document = value as Record<string, unknown>;
+  if (typeof document.id !== 'string' || !isDocumentId(document.id)) return null;
+  if (!isDocumentName(document.name)) return null;
+  if (!isMediaType(document.mediaType)) return null;
+  return {
+    id: document.id,
+    name: document.name,
+    mediaType: document.mediaType,
+    byteLength: typeof document.byteLength === 'number' ? document.byteLength : 0,
+    sha256: typeof document.sha256 === 'string' ? document.sha256 : '',
+  };
+}
+
 export async function handleApi(store: JobStore, request: IncomingMessage, response: ServerResponse) {
   const guard = loopbackRejection(request.method, request.headers);
   if (guard) return rejectGuard(response, guard);
   const url = new URL(request.url || '/', 'http://127.0.0.1');
   const parts = url.pathname.split('/').filter(Boolean);
+  const operationRoute = request.method === 'POST' && parts[0] === 'api' && parts[1] === 'operations' && parts[2] && parts.length === 3;
+  let operationName = '';
   try {
+    operationName = operationRoute ? decodeURIComponent(parts[2]!) : '';
+    if (request.method === 'GET' && url.pathname === '/api/operations') {
+      return sendJson(response, 200, { operations: catalogView() });
+    }
+    if (operationRoute) {
+      const body = await readJson(request, documentRequestLimit);
+      const actor = validActor(body.actor);
+      if (!actor) {
+        return sendJson(response, 400, {
+          ok: false,
+          operation: operationName,
+          error: { code: 'invalid_input', message: 'actor must be { "kind": "person" | "agent", "label"?: string }.', details: { field: 'actor' } },
+        });
+      }
+      const answer = runOperation(store, operationName, body.input ?? {}, actor);
+      return sendJson(response, httpStatus(answer), answer);
+    }
     if (request.method === 'POST' && url.pathname === '/api/jobs') {
-      const body = JSON.parse((await readBody(request, 1_000_000)).toString('utf8')) as { jobId?: string; snapshot?: JobSnapshot };
-      if (!body.jobId || !body.snapshot || !isStorageId(body.jobId)) return sendJson(response, 400, { error: 'invalid_id' });
-      return sendJson(response, 200, store.createJob(body.jobId, body.snapshot));
+      const body = await readJson(request, appRequestLimit);
+      const jobId = body.jobId;
+      if (typeof jobId !== 'string' || !isStorageId(jobId) || !body.snapshot || typeof body.snapshot !== 'object') {
+        return sendJson(response, 400, { error: 'invalid_id' });
+      }
+      // The same structure and rules as a sync write, against no saved job.
+      const snapshot = checkAppCreate(store, jobId, { ...body.snapshot as object, jobId });
+      const created = store.createJob(jobId, snapshot, { actor: appActor, at: new Date().toISOString() });
+      if (!created.created) {
+        // As job.create: the same create again returns the job; a different create for an existing job is job_exists.
+        // Both answers carry the saved job, which the app compares with its own copy.
+        const first = store.readRevision(jobId, 1);
+        const replay = first != null && canonicalJson(first.snapshot) === canonicalJson(snapshot);
+        return sendJson(response, replay ? 200 : 409, replay ? created : { ...created, error: 'job_exists' });
+      }
+      return sendJson(response, 200, created);
     }
     if (parts[0] === 'api' && parts[1] === 'jobs' && parts[2] && parts.length === 3 && request.method === 'GET') {
       const jobId = decodeURIComponent(parts[2]);
@@ -66,42 +182,46 @@ export async function handleApi(store: JobStore, request: IncomingMessage, respo
       if (!job) return sendJson(response, 404, { error: 'unknown_job' });
       return sendJson(response, 200, job);
     }
-    if (parts[0] === 'api' && parts[1] === 'jobs' && parts[2] && parts[3] === 'draft' && request.method === 'POST') {
+    if (parts[0] === 'api' && parts[1] === 'jobs' && parts[2] && parts[3] === 'draft' && parts.length === 4 && request.method === 'POST') {
       const jobId = decodeURIComponent(parts[2]);
-      const body = JSON.parse((await readBody(request, 1_000_000)).toString('utf8')) as {
-        opId?: string;
-        baseRevision?: number;
-        snapshot?: JobSnapshot;
-      };
-      if (!isStorageId(jobId) || !body.opId || !isStorageId(body.opId) || body.baseRevision == null || !body.snapshot) {
+      const body = await readJson(request, appRequestLimit);
+      if (!isStorageId(jobId) || typeof body.opId !== 'string' || !isStorageId(body.opId) || body.snapshot == null) {
         return sendJson(response, 400, { error: 'invalid_id' });
       }
-      const result = store.submit(jobId, { opId: body.opId, baseRevision: body.baseRevision, snapshot: body.snapshot });
-      return sendJson(response, result.status === 'conflict' ? 409 : 200, result);
+      if (body.baseRevision == null) {
+        return sendJson(response, 428, { error: 'base_revision_required', reason: 'baseRevision is required. Read the job first and send the revision your change is based on.' });
+      }
+      if (typeof body.baseRevision !== 'number' || !Number.isSafeInteger(body.baseRevision) || body.baseRevision < 1) {
+        return sendJson(response, 400, { error: 'invalid_input', reason: 'baseRevision must be a whole number of 1 or more.' });
+      }
+      // The revisioned store write, with the snapshot checked against the saved job after the revision check.
+      const result = saveAppSnapshot(store, jobId, { opId: body.opId, baseRevision: body.baseRevision, snapshot: body.snapshot }, appActor);
+      // As the catalog: a stale base or a reused op ID with any difference is 409, an unknown job 404.
+      const status = result.status === 'conflict' ? 409 : result.status === 'rejected' ? (result.reason === 'unknown_job' ? 404 : 409) : 200;
+      return sendJson(response, status, result);
     }
     if (parts[0] === 'api' && parts[1] === 'jobs' && parts[2] && parts[3] === 'documents' && parts.length === 4 && request.method === 'POST') {
       const jobId = decodeURIComponent(parts[2]);
-      const body = JSON.parse((await readBody(request, documentRequestLimit)).toString('utf8')) as {
-        document?: JobDocument;
-        bytesBase64?: string;
-      };
-      if (!isStorageId(jobId) || !body.document || !isStorageId(body.document.id) || !body.bytesBase64) {
+      const body = await readJson(request, documentRequestLimit);
+      const document = appDocument(body.document);
+      if (!isStorageId(jobId) || !document || typeof body.bytesBase64 !== 'string') {
         return sendJson(response, 400, { error: 'invalid_id' });
       }
-      const bytes = Buffer.from(body.bytesBase64, 'base64');
-      if (bytes.length > maxDocumentBytes) return sendJson(response, 413, { error: 'document_too_large' });
-      const stored = store.putDocument(jobId, body.document, bytes);
+      if (!store.readJob(jobId)) return sendJson(response, 404, { error: 'unknown_job' });
+      const bytes = decodeDocumentBase64(body.bytesBase64);
+      const stored = storeDocument(store, jobId, document, bytes);
       return sendJson(response, 200, { document: stored, copy: 'server' });
     }
-    if (parts[0] === 'api' && parts[1] === 'jobs' && parts[2] && parts[3] === 'documents' && parts[4] && request.method === 'GET') {
+    if (parts[0] === 'api' && parts[1] === 'jobs' && parts[2] && parts[3] === 'documents' && parts[4] && parts.length === 5 && request.method === 'GET') {
       const jobId = decodeURIComponent(parts[2]);
       const documentId = decodeURIComponent(parts[4]);
-      if (!isStorageId(jobId) || !isStorageId(documentId)) return sendJson(response, 400, { error: 'invalid_id' });
-      const found = store.readDocument(jobId, documentId);
-      if (!found) return sendJson(response, 404, { error: 'unknown_document' });
+      if (!isStorageId(jobId) || !isDocumentId(documentId)) return sendJson(response, 400, { error: 'invalid_id' });
+      // The same integrity check as document.read: bytes that do not match their records are not served.
+      const found = verifiedDocument(store, jobId, documentId);
       const safeName = (found.document.name || 'document').replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 80) || 'document';
       response.writeHead(200, {
-        'content-type': found.document.mediaType || 'application/octet-stream',
+        // A stored record from before media types were checked may hold text that is not a legal header value.
+        'content-type': isMediaType(found.document.mediaType) ? found.document.mediaType : 'application/octet-stream',
         'content-length': String(found.bytes.length),
         'cache-control': 'no-store',
         'x-content-type-options': 'nosniff',
@@ -112,11 +232,26 @@ export async function handleApi(store: JobStore, request: IncomingMessage, respo
     }
     sendJson(response, 404, { error: 'unknown_route' });
   } catch (error) {
+    if (error instanceof BodyTooLarge) {
+      const message = 'The request body is over the local API\'s limit. Nothing was saved.';
+      if (operationRoute) return sendJson(response, 413, { ok: false, operation: operationName, error: { code: 'payload_too_large', message } });
+      return sendJson(response, 413, { error: 'payload_too_large', reason: message });
+    }
+    if (error instanceof BodyNotJson) {
+      const message = 'The request body must be a JSON object.';
+      if (operationRoute) return sendJson(response, 400, { ok: false, operation: operationName, error: { code: 'invalid_input', message } });
+      return sendJson(response, 400, { error: 'invalid_input', reason: message });
+    }
+    if (error instanceof BodyNumberRefused) {
+      if (operationRoute) return sendJson(response, 400, { ok: false, operation: operationName, error: { code: 'invalid_input', message: error.message } });
+      return sendJson(response, 400, { error: 'invalid_input', reason: error.message });
+    }
+    if (error instanceof OperationFailure) return sendRefusal(response, error);
+    // A malformed percent escape in the path, such as /api/operations/%E0%A4%A.
+    if (error instanceof URIError) return sendJson(response, 400, { error: 'invalid_id', reason: 'The request path has a malformed percent escape.' });
     const message = error instanceof Error ? error.message : 'local_api_failed';
     if (message === 'store_damaged') return sendJson(response, 503, { error: message });
-    if (message === 'invalid_id' || message === 'document_too_large') {
-      return sendJson(response, message === 'document_too_large' ? 413 : 400, { error: message });
-    }
+    if (message === 'invalid_id') return sendJson(response, 400, { error: message });
     throw error;
   }
 }

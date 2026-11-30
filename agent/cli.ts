@@ -1,0 +1,188 @@
+/**
+ * `projects`: every Estimate catalog operation as one command.
+ *
+ *   npm run --silent projects -- help
+ *   npm run --silent projects -- <operation> --<input> <value> ... [--api URL] [--actor-label TEXT]
+ *
+ * It prints the operation's JSON answer on standard output and nothing else, and exits 0 when the operation
+ * succeeded, 1 when it was refused, and 2 when the command itself could not be read.
+ */
+import { randomUUID } from 'node:crypto';
+import { readFileSync, statSync } from 'node:fs';
+import { basename } from 'node:path';
+import { catalogView, findOperation, type FieldSchema, type OperationAnswer, type OperationDefinition } from '../server/operations.ts';
+import { maxDocumentBytes, oversizeDocumentMessage, refusedJsonNumber, refusedJsonNumberMessage } from '../src/jobs/limits.ts';
+import { agentActor, apiAddress, callOperation } from './client.ts';
+
+export type CliResult = { code: number; stdout: string; stderr: string };
+
+const globalFlags = ['api', 'actor-label', 'input', 'file'];
+
+function usage(): string {
+  const lines = [
+    'Projects agent CLI: every shipped Estimate operation, through the local API (npm run api).',
+    '',
+    'Usage:',
+    '  projects help                      list operations',
+    '  projects help <operation>          show one operation and its inputs',
+    '  projects catalog                   print the whole catalog as JSON',
+    '  projects <operation> --<input> <value> ...',
+    '',
+    'Options for every operation:',
+    '  --api <url>            Local API address (default http://127.0.0.1:5199, or PROJECTS_API).',
+    '  --actor-label <text>   Name recorded in job history (or PROJECTS_ACTOR_LABEL). Changes are always recorded as an agent.',
+    '  --input <json>         Give inputs as one JSON object; flags override its fields.',
+    '  --file <path>          document.attach only: read bytesBase64 (and a default name) from a file.',
+    '',
+    'A write needs --baseRevision (from job.read) and takes --requestId; one is made up when left out and is',
+    'shown in the answer, including when the API does not answer. Send the same command with the same',
+    '--requestId to retry it safely.',
+    '',
+    'Operations:',
+  ];
+  for (const operation of catalogView()) {
+    lines.push(`  ${operation.name.padEnd(26)} ${operation.access === 'read' ? 'read ' : 'write'}  ${operation.title}`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+function operationHelp(definition: OperationDefinition): string {
+  const lines = [`projects ${definition.name}`, '', definition.description, '', `Access: ${definition.access}. In the app: ${definition.app}. MCP tool: ${definition.tool}.`, '', 'Inputs:'];
+  for (const [name, field] of Object.entries(definition.input.properties)) {
+    const required = definition.input.required.includes(name) ? 'required' : 'optional';
+    const type = field.type === 'integer' && field.nullable ? 'integer or null' : field.type === 'object' ? 'JSON object' : field.type;
+    lines.push(`  --${name} <${type}> (${required})  ${field.description}`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+function usageError(message: string, operation = ''): CliResult {
+  const answer = { ok: false, operation, error: { code: 'invalid_input', message } };
+  return { code: 2, stdout: `${JSON.stringify(answer, null, 2)}\n`, stderr: `${message}\n` };
+}
+
+function parseValue(name: string, field: FieldSchema, raw: string): unknown {
+  if (field.type === 'string') return raw;
+  if (field.type === 'object') {
+    const number = refusedJsonNumber(raw);
+    if (number !== null) throw new Error(`--${name}: ${refusedJsonNumberMessage(number)}`);
+    try {
+      return JSON.parse(raw);
+    } catch {
+      throw new Error(`--${name} must be JSON`);
+    }
+  }
+  if (field.nullable && raw === 'null') return null;
+  // Whole numbers only: "1.5", "1e3", "" and "abc" are refused rather than rounded or read as 0.
+  if (!/^-?\d+$/.test(raw)) throw new Error(`--${name} must be a whole number${field.nullable ? ' or null' : ''}`);
+  // Digits past the safe-integer range would be rounded, or read as Infinity and sent as null: refuse them instead.
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value)) {
+    throw new Error(`--${name} must be a whole number from ${Number.MIN_SAFE_INTEGER} to ${Number.MAX_SAFE_INTEGER}`);
+  }
+  return value;
+}
+
+function readFlags(argv: string[]): { flags: Map<string, string>; error: string | null } {
+  const flags = new Map<string, string>();
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index]!;
+    if (!token.startsWith('--')) return { flags, error: `Unexpected argument ${JSON.stringify(token)}. Inputs are given as --name value.` };
+    const eq = token.indexOf('=');
+    const name = eq === -1 ? token.slice(2) : token.slice(2, eq);
+    let value: string | undefined = eq === -1 ? undefined : token.slice(eq + 1);
+    if (value === undefined) {
+      value = argv[index + 1];
+      if (value === undefined) return { flags, error: `--${name} needs a value.` };
+      index += 1;
+    }
+    if (flags.has(name)) return { flags, error: `--${name} is given twice.` };
+    flags.set(name, value);
+  }
+  return { flags, error: null };
+}
+
+export async function runCli(argv: string[], env: Record<string, string | undefined> = process.env): Promise<CliResult> {
+  const [command, ...rest] = argv;
+  if (!command || command === 'help' || command === '--help' || command === '-h') {
+    const topic = rest[0];
+    if (!topic) return { code: 0, stdout: usage(), stderr: '' };
+    const definition = findOperation(topic);
+    if (!definition) return usageError(`There is no operation named ${topic}. Run "projects help" to list them.`);
+    return { code: 0, stdout: operationHelp(definition), stderr: '' };
+  }
+  if (command === 'catalog') return { code: 0, stdout: `${JSON.stringify({ operations: catalogView() }, null, 2)}\n`, stderr: '' };
+  const definition = findOperation(command);
+  if (!definition) return usageError(`There is no operation named ${command}. Run "projects help" to list them.`, command);
+  if (rest.includes('--help')) return { code: 0, stdout: operationHelp(definition), stderr: '' };
+
+  const { flags, error } = readFlags(rest);
+  if (error) return usageError(error, definition.name);
+  const api = apiAddress(flags.get('api') ?? env.PROJECTS_API);
+  if (!api) return usageError('--api must be this PC\'s local API address, such as http://127.0.0.1:5199.', definition.name);
+  // Always an agent: there is no option to record a write as a person.
+  const actor = agentActor(flags.get('actor-label') ?? env.PROJECTS_ACTOR_LABEL);
+  if (!actor) return usageError('--actor-label must be at most 120 characters.', definition.name);
+
+  let input: Record<string, unknown> = {};
+  const inputJson = flags.get('input');
+  if (inputJson !== undefined) {
+    // Checked as text before parsing, as every JSON route does: JSON.parse would read 1e-400 as 0 and 2.0000000000000001 as 2.
+    const number = refusedJsonNumber(inputJson);
+    if (number !== null) {
+      const message = refusedJsonNumberMessage(number);
+      const answer = { ok: false, operation: definition.name, error: { code: 'invalid_input', message } };
+      return { code: 1, stdout: `${JSON.stringify(answer, null, 2)}\n`, stderr: `invalid_input: ${message}\n` };
+    }
+    try {
+      const parsed = JSON.parse(inputJson) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not_object');
+      input = parsed as Record<string, unknown>;
+    } catch {
+      return usageError('--input must be a JSON object.', definition.name);
+    }
+  }
+  for (const [name, raw] of flags) {
+    if (globalFlags.includes(name)) continue;
+    // Own properties only, so a flag such as --__proto__ or --toString is refused as unknown, never read from Object.prototype.
+    const field = Object.hasOwn(definition.input.properties, name) ? definition.input.properties[name] : undefined;
+    if (!field) return usageError(`--${name} is not an input of ${definition.name}. Run "projects help ${definition.name}".`, definition.name);
+    try {
+      input[name] = parseValue(name, field, raw);
+    } catch (parseError) {
+      return usageError((parseError as Error).message, definition.name);
+    }
+  }
+  const file = flags.get('file');
+  if (file !== undefined) {
+    if (definition.name !== 'document.attach') return usageError('--file is only for document.attach.', definition.name);
+    let size: number;
+    try {
+      size = statSync(file).size;
+    } catch {
+      return usageError('--file could not be read.', definition.name);
+    }
+    // Refused here, before the file is read or sent: a large body would otherwise be cut off by the API and look like
+    // an unreachable API rather than the size refusal it is.
+    if (size > maxDocumentBytes) {
+      const answer = { ok: false, operation: definition.name, error: { code: 'document_too_large', message: oversizeDocumentMessage } };
+      return { code: 1, stdout: `${JSON.stringify(answer, null, 2)}
+`, stderr: `document_too_large: ${oversizeDocumentMessage}
+` };
+    }
+    let bytes: Buffer;
+    try {
+      bytes = readFileSync(file);
+    } catch {
+      return usageError('--file could not be read.', definition.name);
+    }
+    input.bytesBase64 = bytes.toString('base64');
+    if (input.name === undefined) input.name = basename(file);
+  }
+  if (definition.revisioned && input.requestId === undefined) input.requestId = `req-${randomUUID()}`;
+
+  const answer: OperationAnswer = await callOperation(api, definition.name, input, actor);
+  const stdout = `${JSON.stringify(answer, null, 2)}\n`;
+  if (answer.ok) return { code: 0, stdout, stderr: '' };
+  return { code: 1, stdout, stderr: `${answer.error.code}: ${answer.error.message}\n` };
+}
