@@ -10,6 +10,7 @@ import {
   noPendingEstimateEdits,
   pendingEditsBlockPreview,
   pendingQuantityCommits,
+  prunePendingEdits,
   quantityEditsBlockPreview,
   quantityFieldAfterTyping,
   quantityFieldFromCommitted,
@@ -17,6 +18,7 @@ import {
   reconcileQuantityField,
   visiblePendingEdits,
   wholeQuantityMessage,
+  withoutPendingLines,
   type PendingEstimateEdits,
 } from './quantity-input.ts';
 
@@ -249,4 +251,76 @@ test('an outside change to the applied manual cost resyncs the box', () => {
   assert.equal(visiblePendingEdits(typed, exitTemplate, outside).manualCostFields.materials?.text, '240.00');
   assert.equal(pendingEditsBlockPreview(typed, exitTemplate, outside), false);
   assert.equal(reconcileManualCostField(undefined, null).text, '');
+});
+
+test('N1: a saved quantity is deleted from pending state and does not return when another tab sets the old value back', () => {
+  const draft = setQuantity(deriveDraft(exitTemplate, 'SYN-ROUTE'), 'materials', 12);
+  const typed: PendingEstimateEdits = { quantityFields: { materials: quantityFieldAfterTyping(12, '14') }, manualCostFields: {} };
+  // Leave Estimate: 14 is saved and that line's pending entry is removed.
+  const commits = pendingQuantityCommits(visiblePendingEdits(typed, exitTemplate, draft).quantityFields);
+  const saved = applyPendingQuantities(draft, commits);
+  assert.equal(materialsQuantity(saved), 14);
+  const afterLeave: PendingEstimateEdits = { ...typed, quantityFields: withoutPendingLines(typed.quantityFields, commits.map((commit) => commit.lineId)) };
+  assert.deepEqual(afterLeave.quantityFields, {});
+  // Even if the entry had survived, the draft change to 14 prunes it from state rather than hiding it.
+  assert.deepEqual(prunePendingEdits(typed, exitTemplate, saved).quantityFields, {});
+
+  // Another tab sets the quantity back to 12.
+  const external = setQuantity(saved, 'materials', 12);
+  for (const pending of [afterLeave, prunePendingEdits(typed, exitTemplate, saved)]) {
+    const pruned = prunePendingEdits(pending, exitTemplate, external);
+    assert.deepEqual(pruned, noPendingEstimateEdits);
+    assert.equal(visiblePendingEdits(pruned, exitTemplate, external).quantityFields.materials?.text, '12');
+    assert.equal(pendingEditsBlockPreview(pruned, exitTemplate, external), false);
+    assert.equal(canPinPreview(exitRecord(external), pendingEditsBlockPreview(pruned, exitTemplate, external)), true);
+    // A later leave or hidden-tab flush saves nothing, so 12 is not overwritten with 14.
+    const later = pendingQuantityCommits(visiblePendingEdits(pruned, exitTemplate, external).quantityFields);
+    assert.deepEqual(later, []);
+    assert.equal(materialsQuantity(applyPendingQuantities(external, later)), 12);
+  }
+});
+
+test('N2: an applied manual cost is deleted from pending state, so Reconnect leaves an empty, synced box', () => {
+  const line = (value: EstimateDraft) => value.lines.find((item) => item.lineId === 'materials')!;
+  const draft = setQuantity(deriveDraft(exitTemplate, 'SYN-ROUTE'), 'materials', 10);
+  const typed: PendingEstimateEdits = { quantityFields: {}, manualCostFields: { materials: { text: '230', baseline: manualCostBaseline(line(draft)) } } };
+  assert.equal(pendingEditsBlockPreview(typed, exitTemplate, draft), true);
+  // Use manual cost: 230.00 is applied and the entry is removed.
+  const applied = setManualCost(draft, 'materials', 23000);
+  const afterApply: PendingEstimateEdits = { ...typed, manualCostFields: withoutPendingLines(typed.manualCostFields, ['materials']) };
+  assert.deepEqual(afterApply.manualCostFields, {});
+  assert.deepEqual(prunePendingEdits(typed, exitTemplate, applied).manualCostFields, {});
+  assert.equal(visiblePendingEdits(afterApply, exitTemplate, applied).manualCostFields.materials?.text, '230.00');
+
+  // Reconnect without reloading: the baseline returns to none.
+  const connected = reconnect(applied, 'materials');
+  for (const pending of [afterApply, prunePendingEdits(typed, exitTemplate, applied)]) {
+    const pruned = prunePendingEdits(pending, exitTemplate, connected);
+    assert.deepEqual(pruned.manualCostFields, {});
+    assert.equal(visiblePendingEdits(pruned, exitTemplate, connected).manualCostFields.materials?.text, '');
+    const unsavedEdit = pendingEditsBlockPreview(pruned, exitTemplate, connected);
+    assert.equal(unsavedEdit, false);
+    assert.equal(canPinPreview(exitRecord(connected), unsavedEdit), true);
+  }
+});
+
+test('pruning keeps 12.5 and unapplied 230 typed against an unchanged draft, and drops only stale lines', () => {
+  const draft = setQuantity(deriveDraft(exitTemplate, 'SYN-ROUTE'), 'materials', 10);
+  const typed: PendingEstimateEdits = {
+    quantityFields: { 'exterior-doors': quantityFieldAfterTyping(null, '12.5') },
+    manualCostFields: { materials: { text: '230', baseline: null } },
+  };
+  assert.equal(prunePendingEdits(typed, exitTemplate, draft), typed, 'nothing stale, same object');
+  for (const screen of ['job', 'preview', 'back', 'estimate']) {
+    const kept = prunePendingEdits(typed, exitTemplate, draft);
+    assert.equal(kept.quantityFields['exterior-doors']?.text, '12.5', screen);
+    assert.equal(kept.manualCostFields.materials?.text, '230', screen);
+    assert.equal(pendingEditsBlockPreview(kept, exitTemplate, draft), true, screen);
+  }
+  // An actual change to Materials drops only the Materials manual text; the 12.5 quantity still blocks.
+  const changed = setManualCost(draft, 'materials', 24000);
+  const pruned = prunePendingEdits(typed, exitTemplate, changed);
+  assert.deepEqual(pruned.manualCostFields, {});
+  assert.equal(pruned.quantityFields['exterior-doors']?.text, '12.5');
+  assert.equal(pendingEditsBlockPreview(pruned, exitTemplate, changed), true);
 });

@@ -161,3 +161,43 @@ export function pendingEditsBlockPreview(edits: PendingEstimateEdits, template: 
   if (quantityEditsBlockPreview(Object.values(visible.quantityFields))) return true;
   return Object.values(visible.manualCostFields).some((field) => manualCostTextUnapplied(field.text, field.baseline));
 }
+
+/**
+ * Drop pending text typed against a value the draft no longer holds. Hiding it is not enough: if the draft later
+ * returns to that old value (another tab saves it back, or Reconnect clears the manual cost), the text would come back.
+ * Text typed against the current draft value stays. Returns the same object when nothing is dropped.
+ */
+export function prunePendingEdits(edits: PendingEstimateEdits, template: EstimateTemplate, draft: EstimateDraft): PendingEstimateEdits {
+  const quantities = new Map<string, number | null>();
+  const baselines = new Map<string, number | null>();
+  for (const row of estimateRows(template, draft)) {
+    if (row.kind !== 'line') continue;
+    quantities.set(row.lineId, row.projection.quantity);
+    baselines.set(row.lineId, manualCostBaseline(row.projection));
+  }
+  let changed = false;
+  const quantityFields: Record<string, QuantityField> = {};
+  for (const [lineId, field] of Object.entries(edits.quantityFields)) {
+    if (quantities.has(lineId) && quantities.get(lineId) === field.committed) quantityFields[lineId] = field;
+    else changed = true;
+  }
+  const manualCostFields: Record<string, ManualCostField> = {};
+  for (const [lineId, field] of Object.entries(edits.manualCostFields)) {
+    if (baselines.has(lineId) && baselines.get(lineId) === field.baseline) manualCostFields[lineId] = field;
+    else changed = true;
+  }
+  return changed ? { quantityFields, manualCostFields } : edits;
+}
+
+/** Remove the named lines' pending text, once it is saved, applied or reconnected. */
+export function withoutPendingLines<T>(fields: Record<string, T>, lineIds: Iterable<string>): Record<string, T> {
+  const next = { ...fields };
+  let changed = false;
+  for (const lineId of lineIds) {
+    if (lineId in next) {
+      delete next[lineId];
+      changed = true;
+    }
+  }
+  return changed ? next : fields;
+}

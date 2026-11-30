@@ -18,7 +18,7 @@ import {
   type EstimateTemplate,
   type LineTableRow,
 } from '../estimate/model';
-import { applyPendingQuantities, commitQuantityText, pendingQuantityCommits, pendingQuantityMessage, quantityEditUnresolved, quantityFieldAfterTyping, reconcileManualCostField, reconcileQuantityField, visiblePendingEdits, type ManualCostField, type PendingEstimateEdits, type QuantityField } from '../estimate/quantity-input';
+import { applyPendingQuantities, commitQuantityText, pendingQuantityCommits, pendingQuantityMessage, quantityEditUnresolved, quantityFieldAfterTyping, reconcileManualCostField, reconcileQuantityField, visiblePendingEdits, withoutPendingLines, type ManualCostField, type PendingEstimateEdits, type QuantityField } from '../estimate/quantity-input';
 
 const template = freezeTemplate(templateData as EstimateTemplate);
 
@@ -52,6 +52,8 @@ export function EstimateScreen({
   visibleRef.current = visibleQuantities;
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
+  const onPendingChangeRef = useRef(onPendingChange);
+  onPendingChangeRef.current = onPendingChange;
 
   // A valid typed quantity is saved when the user leaves without Enter or blur: pagehide, a hidden tab, Back or another screen.
   useEffect(() => {
@@ -59,6 +61,9 @@ export function EstimateScreen({
       const commits = pendingQuantityCommits(visibleRef.current);
       if (commits.length === 0) return;
       onChangeRef.current((current) => applyPendingQuantities(current, commits));
+      // The saved text is gone from pending state, so it cannot come back if the draft later returns to its old value.
+      const saved = commits.map((commit) => commit.lineId);
+      onPendingChangeRef.current((current) => ({ ...current, quantityFields: withoutPendingLines(current.quantityFields, saved) }));
     };
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') savePending();
@@ -94,12 +99,12 @@ export function EstimateScreen({
       return;
     }
     if (next.quantity === currentQuantity) {
-      setQuantityFields((fields) => ({ ...fields, [lineId]: next }));
+      setQuantityFields((fields) => withoutPendingLines(fields, [lineId]));
       return;
     }
     try {
       onChange((current) => setQuantity(current, lineId, next.quantity));
-      setQuantityFields((fields) => ({ ...fields, [lineId]: next }));
+      setQuantityFields((fields) => withoutPendingLines(fields, [lineId]));
     } catch (error) {
       setQuantityFields((fields) => ({
         ...fields,
@@ -119,6 +124,16 @@ export function EstimateScreen({
     const cents = parseManualCostCents(raw);
     if (cents == null) return;
     onChange((current) => setManualCost(current, lineId, cents));
+    dropManualText(lineId);
+  }
+
+  function dropManualText(lineId: string) {
+    onPendingChange((current) => ({ ...current, manualCostFields: withoutPendingLines(current.manualCostFields, [lineId]) }));
+  }
+
+  function reconnectLine(lineId: string) {
+    onChange((current) => reconnect(current, lineId));
+    dropManualText(lineId);
   }
 
   return (
@@ -141,7 +156,7 @@ export function EstimateScreen({
           onCommitQuantity={commitQuantity}
           onManual={applyManual}
           onManualText={changeManualText}
-          onReconnect={(lineId) => onChange((current) => reconnect(current, lineId))}
+          onReconnect={reconnectLine}
         />
       </div>
     </section>

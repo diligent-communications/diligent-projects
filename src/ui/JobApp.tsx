@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import templateData from '../estimate/template.json';
 import { deriveDraft, freezeTemplate, type EstimateDraft, type EstimateTemplate } from '../estimate/model';
-import { noPendingEstimateEdits, pendingEditsBlockPreview, type PendingEstimateEdits } from '../estimate/quantity-input';
+import { noPendingEstimateEdits, pendingEditsBlockPreview, prunePendingEdits, type PendingEstimateEdits } from '../estimate/quantity-input';
 import { listJobIds, loadFile, loadRecord, saveFile } from '../jobs/browser-store';
 import { documentSizeError } from '../jobs/limits';
 import { reconcileSyncResult, recordAfterOnline, recordAfterOpenSave, recordForOpenJob } from '../jobs/reconcile';
@@ -90,6 +90,13 @@ export function JobApp() {
   useEffect(() => {
     setPendingEdits(noPendingEstimateEdits);
   }, [pendingJobKey]);
+
+  // Whenever the draft changes (this tab, another tab, the API copy), delete text typed against a value it no longer holds.
+  const currentDraft = record?.snapshot.draft;
+  useEffect(() => {
+    if (!currentDraft) return;
+    setPendingEdits((current) => prunePendingEdits(current, template, currentDraft));
+  }, [currentDraft]);
 
   useEffect(() => {
     if (!record?.conflict && !record?.tabNotice) setRecoveryError('');
