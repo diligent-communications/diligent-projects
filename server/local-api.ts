@@ -110,7 +110,7 @@ function appDocument(value: unknown): JobDocument | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const document = value as Record<string, unknown>;
   if (typeof document.id !== 'string' || !isDocumentId(document.id)) return null;
-  if (typeof document.name !== 'string' || document.name.length > maxDocumentNameLength) return null;
+  if (typeof document.name !== 'string' || document.name.trim() === '' || document.name.length > maxDocumentNameLength) return null;
   if (!isMediaType(document.mediaType)) return null;
   return {
     id: document.id,
@@ -127,8 +127,9 @@ export async function handleApi(store: JobStore, request: IncomingMessage, respo
   const url = new URL(request.url || '/', 'http://127.0.0.1');
   const parts = url.pathname.split('/').filter(Boolean);
   const operationRoute = request.method === 'POST' && parts[0] === 'api' && parts[1] === 'operations' && parts[2] && parts.length === 3;
-  const operationName = operationRoute ? decodeURIComponent(parts[2]!) : '';
+  let operationName = '';
   try {
+    operationName = operationRoute ? decodeURIComponent(parts[2]!) : '';
     if (request.method === 'GET' && url.pathname === '/api/operations') {
       return sendJson(response, 200, { operations: catalogView() });
     }
@@ -231,6 +232,8 @@ export async function handleApi(store: JobStore, request: IncomingMessage, respo
       return sendJson(response, 400, { error: 'invalid_input', reason: message });
     }
     if (error instanceof OperationFailure) return sendRefusal(response, error);
+    // A malformed percent escape in the path, such as /api/operations/%E0%A4%A.
+    if (error instanceof URIError) return sendJson(response, 400, { error: 'invalid_id', reason: 'The request path has a malformed percent escape.' });
     const message = error instanceof Error ? error.message : 'local_api_failed';
     if (message === 'store_damaged') return sendJson(response, 503, { error: message });
     if (message === 'invalid_id') return sendJson(response, 400, { error: message });

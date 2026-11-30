@@ -20,7 +20,7 @@ npm run --silent projects -- catalog                    # the whole catalog as J
 npm run --silent projects -- job.read --jobId SYN-JOB-1
 npm run --silent projects -- estimate.set_quantity --jobId SYN-JOB-1 --baseRevision 4 --lineId exterior-doors --quantity 2
 npm run --silent projects -- document.attach --jobId SYN-JOB-1 --baseRevision 2 --file checks/fixtures/synthetic-plan.txt --mediaType text/plain
-npm run mcp -- --actor-label "Estimating agent"          # MCP server on stdio
+npm run --silent mcp -- --actor-label "Estimating agent"          # MCP server on stdio
 ```
 
 `--silent` keeps npm's own script banner off standard output, so the output is the JSON answer and nothing else. Calling Node directly does the same: `node --experimental-strip-types agent/projects.ts job.read --jobId SYN-JOB-1`.

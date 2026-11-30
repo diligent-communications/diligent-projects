@@ -23,6 +23,7 @@ import {
 } from '../src/estimate/model.ts';
 import {
   documentSizeError,
+  isMediaType,
   maxDetailLength,
   maxDocumentBytes,
   maxDocumentNameLength,
@@ -280,9 +281,8 @@ export function snapshotProblem(jobId: string, value: unknown): string | null {
     if (typeof document.name !== 'string' || typeof document.mediaType !== 'string' || typeof document.sha256 !== 'string') {
       return `document ${document.id} needs a name, mediaType and sha256`;
     }
-    if (document.name.length > maxDocumentNameLength || document.mediaType.length > maxDocumentNameLength) {
-      return `document ${document.id} name and mediaType must be at most ${maxDocumentNameLength} characters`;
-    }
+    if (document.name.length > maxDocumentNameLength) return `document ${document.id} name must be at most ${maxDocumentNameLength} characters`;
+    if (!isMediaType(document.mediaType)) return `document ${document.id} mediaType must be a type/subtype of at most ${maxMediaTypeLength} characters`;
     if (!/^[0-9a-f]{64}$/.test(document.sha256)) return `document ${document.id} sha256 must be 64 lowercase hex characters`;
     if (!wholeNonNegative(document.byteLength)) return `document ${document.id} byteLength must be a whole number`;
   }
@@ -374,9 +374,15 @@ export function checkSnapshotTransition(
   for (const document of snapshot.documents) {
     if (kept.has(canonicalJson(document))) continue;
     requireDetails(snapshot, 'attach documents');
+    // As document.attach: a new or changed entry needs a name, and it must repeat the stored record exactly, so a
+    // stored document ID never carries a different name or media type in the job than in document.read or the download.
+    if (document.name.trim() === '') badSnapshot(`document ${document.id} needs a name`);
     const stored = store.readDocument(jobId, document.id);
     if (!stored || stored.bytes.length !== document.byteLength || hashBytes(stored.bytes) !== document.sha256) {
       badSnapshot(`document ${document.id} must match a file already stored on the local API`);
+    }
+    if (stored.document.name !== document.name || stored.document.mediaType !== document.mediaType) {
+      badSnapshot(`document ${document.id} name and mediaType must match the stored file`);
     }
   }
   checkSnapshotSize(snapshot);

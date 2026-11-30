@@ -26,4 +26,4 @@ Tax, signatures, billing issuance, production storage, and the final estimate gr
 
 ## Agent access: CLI and MCP
 
-Every shipped Estimate operation is in one operation catalog, `server/operations.ts`. The local API's `POST /api/operations/<name>`, the `projects` CLI (`npm run --silent projects -- help`) and the MCP server (`npm run mcp`) all run operations through it, with the same validation, revision checks, idempotent retries and person-or-agent history. Start `npm run api` first. [docs/AGENT_OPERATIONS.md](docs/AGENT_OPERATIONS.md) has usage and the app, HTTP, CLI and MCP parity checklist.
+Every shipped Estimate operation is in one operation catalog, `server/operations.ts`. The local API's `POST /api/operations/<name>`, the `projects` CLI (`npm run --silent projects -- help`) and the MCP server (`npm run --silent mcp`, so stdout carries only the protocol) all run operations through it, with the same validation, revision checks, idempotent retries and person-or-agent history. Start `npm run api` first. [docs/AGENT_OPERATIONS.md](docs/AGENT_OPERATIONS.md) has usage and the app, HTTP, CLI and MCP parity checklist.

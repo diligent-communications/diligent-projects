@@ -1,7 +1,7 @@
 /**
  * The Projects MCP server: every Estimate catalog operation as an MCP tool, over stdio.
  *
- *   npm run mcp -- [--api http://127.0.0.1:5199] [--actor-label "Estimating agent"]
+ *   npm run --silent mcp -- [--api http://127.0.0.1:5199] [--actor-label "Estimating agent"]
  *
  * Tools are made from the operation catalog with nothing added. Each call goes to the local API's
  * `POST /api/operations/<name>`, recorded as an agent. Standard output carries the protocol only.

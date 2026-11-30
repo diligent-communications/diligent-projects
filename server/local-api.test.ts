@@ -343,3 +343,66 @@ test('document media types are legal headers on upload, a stored illegal one is 
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('an app sync and upload keep a stored document\'s name and media type, and a malformed operation name is a 400', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-local-api-'));
+  const store = createJobStore(directory);
+  const server = createServer((request, response) => {
+    handleApi(store, request, response).catch(() => {
+      response.writeHead(500, { 'content-type': 'application/json' });
+      response.end('{}');
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  const base = `http://127.0.0.1:${address && typeof address === 'object' ? address.port : 0}`;
+  const post = async (path: string, body: unknown) => {
+    const response = await fetch(`${base}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    return { status: response.status, body: await response.json() as Record<string, unknown> };
+  };
+  try {
+    assert.equal((await post('/api/jobs', { jobId: 'SYN-JOB-1', snapshot: snapshot('Synthetic Customer') })).status, 200);
+    const bytesBase64 = Buffer.from('plan').toString('base64');
+    for (const name of ['', '   ']) {
+      const unnamed = await post('/api/jobs/SYN-JOB-1/documents', { document: { id: 'doc-unnamed', name, mediaType: 'text/plain', byteLength: 4, sha256: '' }, bytesBase64 });
+      assert.equal(unnamed.status, 400, JSON.stringify(name));
+    }
+    assert.equal(store.readDocument('SYN-JOB-1', 'doc-unnamed'), null, 'nothing was stored');
+
+    const upload = await post('/api/jobs/SYN-JOB-1/documents', { document: { id: 'doc-plan', name: 'plan.txt', mediaType: 'text/plain', byteLength: 4, sha256: '' }, bytesBase64 });
+    assert.equal(upload.status, 200, JSON.stringify(upload.body));
+    const stored = upload.body.document as { id: string; name: string; mediaType: string; byteLength: number; sha256: string };
+    const listing = (document: typeof stored) => ({ ...snapshot('Synthetic Customer'), documents: [document] });
+
+    // The same bytes and hash under another name or an illegal media type are refused, and nothing is saved.
+    const changes: Array<[string, typeof stored]> = [
+      ['renamed', { ...stored, name: 'other.pdf' }],
+      ['retyped', { ...stored, mediaType: 'application/pdf' }],
+      ['illegal type', { ...stored, mediaType: 'text/html\r\nx: 1' }],
+      ['unnamed', { ...stored, name: '' }],
+      ['blank name', { ...stored, name: '   ' }],
+    ];
+    for (const [label, document] of changes) {
+      const refused = await post('/api/jobs/SYN-JOB-1/draft', { opId: `op-${label.replace(' ', '-')}`, baseRevision: 1, snapshot: listing(document) });
+      assert.equal(refused.status, 400, label);
+      assert.equal(refused.body.error, 'invalid_snapshot', label);
+    }
+    assert.equal(store.readJob('SYN-JOB-1')?.revision, 1);
+
+    // The stored record itself is accepted, and kept on the next sync.
+    const listed = await post('/api/jobs/SYN-JOB-1/draft', { opId: 'op-list', baseRevision: 1, snapshot: listing(stored) });
+    assert.equal(listed.status, 200, JSON.stringify(listed.body));
+    const kept = await post('/api/jobs/SYN-JOB-1/draft', { opId: 'op-keep', baseRevision: 2, snapshot: { ...listing(stored), customerPhone: '555-0100' } });
+    assert.equal(kept.status, 200, JSON.stringify(kept.body));
+    const renamedLater = await post('/api/jobs/SYN-JOB-1/draft', { opId: 'op-rename-later', baseRevision: 3, snapshot: listing({ ...stored, name: 'other.pdf' }) });
+    assert.equal(renamedLater.status, 400);
+    assert.deepEqual(store.readJob('SYN-JOB-1')?.snapshot.documents, [stored]);
+
+    const malformed = await fetch(`${base}/api/operations/job.read%E0%A4%A`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(malformed.status, 400);
+  } finally {
+    server.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
