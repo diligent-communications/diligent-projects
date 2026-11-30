@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { deriveDraft, freezeTemplate, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
-import { reconcileSyncResult } from './reconcile.ts';
+import { reconcileSyncResult, recordAfterOnline, recordAfterOpenSave, recordForOpenJob } from './reconcile.ts';
 import { recordNeedsSync } from './sync.ts';
 import { saveStatusText, type JobSnapshot, type LocalRecord } from './revision.ts';
 
@@ -109,4 +109,132 @@ test('reconcileSyncResult does not clear a failed browser save or restart sync',
   assert.equal(recordNeedsSync(visible), false);
   assert.match(saveStatusText(visible), /could not store the edit/);
   assert.doesNotMatch(saveStatusText(visible), /Saving in this browser/);
+});
+
+test('reconcileSyncResult keeps the unsaved tab notice when a flush returns the same revision', () => {
+  const current = record(priced('SYN-1', 14), {
+    localRevision: 6,
+    writerId: 'tab-a',
+    stored: false,
+    pending: null,
+    tabNotice: { localRevision: 6, snapshot: priced('SYN-1', 11) },
+  });
+  const next = record(priced('SYN-1', 11), {
+    localRevision: 6,
+    writerId: 'tab-b',
+    pending: null,
+    saveState: 'synced',
+    tabNotice: null,
+  });
+  const visible = reconcileSyncResult(current, next);
+  assert.equal(visible, current);
+  assert.equal(quantityOf(visible.snapshot), 14);
+  assert.equal(visible.tabNotice?.localRevision, 6);
+  assert.equal(quantityOf(visible.tabNotice!.snapshot), 11);
+});
+
+test('reconcileSyncResult refreshes the compared tab copy when a newer other-tab flush arrives', () => {
+  const current = record(priced('SYN-1', 14), {
+    localRevision: 6,
+    writerId: 'tab-a',
+    stored: false,
+    pending: null,
+    tabNotice: { localRevision: 6, snapshot: priced('SYN-1', 11) },
+  });
+  const next = record(priced('SYN-1', 9), {
+    localRevision: 8,
+    writerId: 'tab-b',
+    pending: null,
+    saveState: 'synced',
+    tabNotice: null,
+  });
+  const visible = reconcileSyncResult(current, next);
+  assert.equal(quantityOf(visible.snapshot), 14);
+  assert.equal(visible.snapshot, current.snapshot);
+  assert.equal(visible.tabNotice?.localRevision, 8);
+  assert.equal(quantityOf(visible.tabNotice!.snapshot), 9);
+  assert.match(saveStatusText(visible), /Another tab has a newer copy/);
+});
+
+test('going online leaves a synced job and a damaged store alone and retries an offline edit', () => {
+  const synced = record(priced('SYN-1', 10), { saveState: 'synced', pending: null, localRevision: 4 });
+  assert.equal(recordAfterOnline(synced), synced);
+  assert.equal(synced.saveState, 'synced');
+
+  const damaged = record(priced('SYN-1', 10), {
+    saveState: 'damaged',
+    pending: { opId: 'op-damage', snapshot: priced('SYN-1', 10), submitted: true },
+  });
+  assert.equal(recordAfterOnline(damaged), damaged);
+  assert.match(saveStatusText(damaged), /could not be read/);
+
+  const offline = record(priced('SYN-1', 14), {
+    saveState: 'offline',
+    pending: { opId: 'op-offline', snapshot: priced('SYN-1', 14), submitted: true },
+  });
+  const retry = recordAfterOnline(offline);
+  assert.equal(retry.saveState, 'local');
+  assert.equal(quantityOf(retry.snapshot), 14);
+  assert.equal(retry.pending?.opId, 'op-offline');
+  assert.equal(retry.conflict, null);
+  assert.equal(retry.tabNotice, null);
+  assert.equal(retry.browserSaveError, false);
+
+  const upload = record(priced('SYN-1', 10), {
+    saveState: 'offline',
+    pending: null,
+    snapshot: {
+      ...priced('SYN-1', 10),
+      documents: [{ id: 'doc-plan', name: 'plan.txt', mediaType: 'text/plain', byteLength: 4, sha256: 'abc' }],
+    },
+    documentSync: { 'doc-plan': 'browser' },
+  });
+  assert.equal(recordAfterOnline(upload).saveState, 'local');
+  assert.equal(recordAfterOnline(upload).documentSync['doc-plan'], 'browser');
+
+  const noticed = record(priced('SYN-1', 14), {
+    saveState: 'offline',
+    tabNotice: { localRevision: 8, snapshot: priced('SYN-1', 11) },
+    browserSaveError: true,
+    stored: false,
+  });
+  assert.equal(recordAfterOnline(noticed), noticed);
+});
+
+test('opening a job keeps an in-memory tab notice and a failed browser save', () => {
+  const stored = record(priced('SYN-1', 11), { localRevision: 6, pending: null, saveState: 'synced', writerId: 'tab-b' });
+  const unsaved = record(priced('SYN-1', 14), {
+    localRevision: 7,
+    writerId: 'tab-a',
+    stored: false,
+    pending: null,
+    tabNotice: { localRevision: 6, snapshot: priced('SYN-1', 11) },
+  });
+  const chosen = recordForOpenJob(unsaved, stored);
+  assert.equal(chosen, unsaved);
+  const kept = recordAfterOpenSave(unsaved, stored);
+  assert.equal(quantityOf(kept.snapshot), 14);
+  assert.equal(kept.tabNotice?.localRevision, 6);
+  assert.equal(quantityOf(kept.tabNotice!.snapshot), 11);
+
+  const failedMemory = record(priced('SYN-1', 15), {
+    localRevision: 7,
+    writerId: 'tab-a',
+    stored: false,
+    browserSaveError: true,
+    pending: { opId: 'op-fail', snapshot: priced('SYN-1', 15), submitted: false },
+  });
+  assert.equal(recordForOpenJob(failedMemory, stored), failedMemory);
+  const failedSave = record(priced('SYN-1', 11), { ...stored, stored: false, browserSaveError: true });
+  const visible = recordAfterOpenSave(failedMemory, failedSave);
+  assert.equal(visible.browserSaveError, true);
+  assert.equal(visible.stored, false);
+  assert.equal(quantityOf(visible.snapshot), 15);
+  assert.match(saveStatusText(visible), /could not store the edit/);
+
+  const clean = recordForOpenJob(null, stored);
+  assert.equal(clean, stored);
+  const opened = recordAfterOpenSave(stored, stored);
+  assert.equal(opened.saveState, 'synced');
+  assert.equal(opened.browserSaveError, false);
 });

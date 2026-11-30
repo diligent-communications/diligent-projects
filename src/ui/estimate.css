@@ -137,25 +137,38 @@ html, body, #root {
 
 .estimate-helper {
   display: grid;
-  gap: 8px;
+  gap: 6px;
   width: 100%;
   min-width: 0;
   max-width: 100%;
-  padding: 12px;
+  padding: 8px;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 6px;
+}
+
+.helper-detail {
+  min-width: 0;
+}
+
+.helper-detail:not([open]) > :not(summary) {
+  display: none;
+}
+
+.helper-detail summary {
+  cursor: pointer;
+  font-size: 0.85rem;
+}
+
+.helper-detail[open] {
+  display: grid;
+  gap: 6px;
 }
 
 .estimate-helper.is-overridden,
 .status-tile.is-overridden {
   background: var(--override-surface);
   border-color: var(--override);
-}
-
-.estimate-helper h2 {
-  margin: 0;
-  font-size: 1.05rem;
 }
 
 .status-tile {
@@ -170,7 +183,7 @@ html, body, #root {
 
 .status-tile.is-overridden { color: var(--override); }
 
-.calculation, .estimate-helper h2, .line-note {
+.calculation, .line-note {
   margin: 0;
   overflow-wrap: anywhere;
 }

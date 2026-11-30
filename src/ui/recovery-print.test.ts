@@ -12,8 +12,9 @@ test('print CSS hides the conflict and tab-notice recovery panel', () => {
   assert.match(printBlock, /\.no-print/);
   assert.match(printBlock, /\.recovery-panel/);
   assert.match(printBlock, /display:\s*none/);
-  assert.match(screen, /half-up to the nearest cent/);
-  assert.match(screen, /current synthetic default/);
+  assert.match(screen, /Rounded to nearest cent/);
+  assert.equal(screen.split('Rounded to nearest cent').length, 2);
+  assert.doesNotMatch(screen, /current synthetic default/);
   assert.match(readme, /half-up to the nearest cent/);
   assert.match(readme, /current synthetic default/);
 });

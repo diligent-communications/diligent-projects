@@ -336,7 +336,7 @@ export function calculationText(row: LineTableRow): string {
   if (projection.chargeStatus === 'out_of_range') return 'This amount is outside the range this estimate can store.';
   if (projection.quantityStatus === 'missing' || projection.proposedCostCents == null) {
     if (projection.link === 'overridden' && projection.usedCostCents != null && projection.chargeBeforeTaxCents != null) {
-      return `Manual cost ${formatCents(projection.usedCostCents)} plus ${formatMarkup(row.markupBps)} markup = ${formatCents(projection.chargeBeforeTaxCents)}. Rounded half-up to the nearest cent.`;
+      return `Manual cost ${formatCents(projection.usedCostCents)} plus ${formatMarkup(row.markupBps)} markup = ${formatCents(projection.chargeBeforeTaxCents)}.`;
     }
     return 'Quantity is unknown, so the calculated cost is unknown.';
   }
@@ -345,5 +345,5 @@ export function calculationText(row: LineTableRow): string {
   const used = projection.link === 'overridden'
     ? `Manual cost ${formatCents(projection.usedCostCents)} replaces that calculated cost.`
     : `Cost used ${formatCents(projection.usedCostCents)}.`;
-  return `${quantityStep}. ${used} ${formatMarkup(row.markupBps)} markup = ${formatCents(projection.chargeBeforeTaxCents)}. Rounded half-up to the nearest cent.`;
+  return `${quantityStep}. ${used} ${formatMarkup(row.markupBps)} markup = ${formatCents(projection.chargeBeforeTaxCents)}.`;
 }

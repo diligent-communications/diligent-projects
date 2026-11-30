@@ -3,7 +3,7 @@ import templateData from '../estimate/template.json';
 import { deriveDraft, freezeTemplate, type EstimateDraft, type EstimateTemplate } from '../estimate/model';
 import { listJobIds, loadFile, loadRecord, saveFile } from '../jobs/browser-store';
 import { maxDocumentBytes } from '../jobs/limits';
-import { reconcileSyncResult } from '../jobs/reconcile';
+import { reconcileSyncResult, recordAfterOnline, recordAfterOpenSave, recordForOpenJob } from '../jobs/reconcile';
 import { fetchServerDocument, flushJob, persistRecord, recordNeedsSync, removeSavedDocument, sha256Bytes } from '../jobs/sync';
 import { pinSavedRevision, previewStatusText } from '../jobs/packet';
 import { adoptTabRecord, draftStatusText, keepBrowserCopy, keepTabCopy, recoveryPanel, saveStatusText, shouldLoadBroadcast, showLocalApiRetry, snapshotDifferences, useOtherTab, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
@@ -160,7 +160,10 @@ export function JobApp() {
     const retry = () => {
       const current = recordRef.current;
       if (!current) return;
-      setRecord({ ...current, saveState: current.conflict ? 'conflict' : 'local' });
+      const next = recordAfterOnline(current);
+      if (next === current) return;
+      recordRef.current = next;
+      setRecord(next);
     };
     window.addEventListener('online', retry);
     return () => window.removeEventListener('online', retry);
@@ -189,11 +192,13 @@ export function JobApp() {
 
   async function openJob() {
     try {
-      const existing = await loadRecord(jobId);
-      const next = existing ?? emptyRecord();
-      const saved = await persistRecord(existing ? { ...next, writerId: tabWriterId.current } : { ...next, writerId: tabWriterId.current, stored: false });
-      recordRef.current = saved.browserSaveError ? { ...next, writerId: tabWriterId.current } : { ...saved, writerId: tabWriterId.current };
-      setRecord(recordRef.current);
+      const stored = await loadRecord(jobId);
+      const chosen = recordForOpenJob(recordRef.current, stored) ?? emptyRecord();
+      const stamped = { ...chosen, writerId: tabWriterId.current, ...(stored ? {} : { stored: false }) };
+      const saved = await persistRecord(stamped);
+      const visible = recordAfterOpenSave(stamped, saved);
+      recordRef.current = visible;
+      setRecord(visible);
       setKnownJob(true);
       setStoreError('');
       window.location.hash = `#/job/${jobId}`;

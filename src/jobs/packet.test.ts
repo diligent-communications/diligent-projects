@@ -46,7 +46,7 @@ test('a saved revision previews the starter charge and leaves later edits outsid
   assert.equal(materials?.quantity, 10);
   assert.equal(materials?.chargeCents, 22000);
   assert.equal(carpet?.costCents, 0);
-  assert.match(carpet?.explanation ?? '', /no added charge/);
+  assert.equal(carpet?.explanation, '$0.00 optional carpet alternative (excluded from base laminate and tile allowance).');
   assert.equal(packet.lines.some((line) => line.id === 'exterior-doors'), false);
   assert.match(packet.incomplete.find((line) => line.id === 'exterior-doors')?.reason ?? '', /Quantity is missing/);
   assert.equal(packet.ownerPaid.knownCostCents, 50000);

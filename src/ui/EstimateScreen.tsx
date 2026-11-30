@@ -16,7 +16,7 @@ import {
   type EstimateTemplate,
   type LineTableRow,
 } from '../estimate/model';
-import { applyQuantityText, quantityFromCommitted, type QuantityInput } from '../estimate/quantity-input';
+import { quantityFieldAfterTyping, reconcileQuantityField, type QuantityField } from '../estimate/quantity-input';
 
 const template = freezeTemplate(templateData as EstimateTemplate);
 
@@ -33,16 +33,24 @@ export function EstimateScreen({
   onChange: (recipe: (draft: EstimateDraft) => EstimateDraft) => void;
 }) {
   const [selectedId, setSelectedId] = useState('materials');
-  const [quantityFields, setQuantityFields] = useState<Record<string, QuantityInput>>({});
+  const [quantityFields, setQuantityFields] = useState<Record<string, QuantityField>>({});
   const rows = useMemo(() => estimateRows(template, draft), [draft]);
   const total = estimateTotalLabel(rows);
-  const quantityError = quantityFields[selectedId]?.error ?? '';
+  const visibleQuantities = useMemo(() => {
+    const visible: Record<string, QuantityField> = {};
+    for (const row of rows) {
+      if (row.kind !== 'line') continue;
+      visible[row.lineId] = reconcileQuantityField(quantityFields[row.lineId], row.projection.quantity);
+    }
+    return visible;
+  }, [quantityFields, rows]);
+  const quantityError = visibleQuantities[selectedId]?.error ?? '';
 
   function changeQuantity(lineId: string, raw: string) {
     setSelectedId(lineId);
     const committed = rows.find((row) => row.kind === 'line' && row.lineId === lineId);
     const currentQuantity = committed && committed.kind === 'line' ? committed.projection.quantity : null;
-    const next = applyQuantityText(quantityFromCommitted(currentQuantity), raw);
+    const next = quantityFieldAfterTyping(currentQuantity, raw);
     if (next.error) {
       setQuantityFields((fields) => ({ ...fields, [lineId]: next }));
       return;
@@ -56,6 +64,7 @@ export function EstimateScreen({
         [lineId]: {
           text: raw,
           quantity: currentQuantity,
+          committed: currentQuantity,
           error: error instanceof EstimateInputError && error.code === 'amount_out_of_range'
             ? 'That quantity is outside the range this estimate can store. The draft was not changed.'
             : 'Enter a whole quantity',
@@ -83,7 +92,7 @@ export function EstimateScreen({
         <EstimateTable
           rows={rows}
           selectedId={selectedId}
-          quantityFields={quantityFields}
+          quantityFields={visibleQuantities}
           onSelect={setSelectedId}
           onQuantity={changeQuantity}
           onManual={applyManual}
@@ -105,7 +114,7 @@ function EstimateTable({
 }: {
   rows: ReturnType<typeof estimateRows>;
   selectedId: string;
-  quantityFields: Record<string, QuantityInput>;
+  quantityFields: Record<string, QuantityField>;
   onSelect: (lineId: string) => void;
   onQuantity: (lineId: string, raw: string) => void;
   onManual: (lineId: string, raw: string) => void;
@@ -137,9 +146,9 @@ function EstimateTable({
               );
             }
             const active = row.lineId === selectedId;
-            const quantityField = quantityFields[row.lineId];
-            const quantityText = quantityField?.text ?? (row.projection.quantity == null ? '' : String(row.projection.quantity));
-            const quantityMessage = quantityField?.error ?? '';
+            const quantityField = quantityFields[row.lineId] ?? reconcileQuantityField(undefined, row.projection.quantity);
+            const quantityText = quantityField.text;
+            const quantityMessage = quantityField.error;
             return (
               <Fragment key={row.lineId}>
                 <tr
@@ -219,26 +228,27 @@ function EstimateHelper({
       data-helper-for={row.lineId}
       aria-label={`Estimate Helper for ${row.name}`}
     >
-      <p className="helper-kicker">Estimate Helper</p>
-      <h2>{row.name}</h2>
       <p className={overridden ? 'status-tile is-overridden' : 'status-tile'}>{overridden ? 'Disconnected' : 'Calculated'}</p>
       <p className="calculation" data-markup-step="">{calculationText(row)}</p>
-      <p className="line-note" data-rounding-rule="">Charge before tax rounds half-up to the nearest cent. This is the current synthetic default.</p>
-      <dl>
-        <div>
-          <dt>Calculated cost</dt>
-          <dd>{formatCents(row.projection.proposedCostCents)}</dd>
-        </div>
-        <div>
-          <dt>Cost used</dt>
-          <dd>{formatCents(row.projection.usedCostCents)}</dd>
-        </div>
-        <div>
-          <dt>Charge before tax</dt>
-          <dd>{money(row.projection.chargeBeforeTaxCents, row.projection.chargeStatus)}</dd>
-        </div>
-      </dl>
-      <p className="line-note">{row.note}</p>
+      <details className="helper-detail">
+        <summary>Detail</summary>
+        <p className="line-note" data-rounding-rule="">Rounded to nearest cent</p>
+        <dl>
+          <div>
+            <dt>Calculated cost</dt>
+            <dd>{formatCents(row.projection.proposedCostCents)}</dd>
+          </div>
+          <div>
+            <dt>Cost used</dt>
+            <dd>{formatCents(row.projection.usedCostCents)}</dd>
+          </div>
+          <div>
+            <dt>Charge before tax</dt>
+            <dd>{money(row.projection.chargeBeforeTaxCents, row.projection.chargeStatus)}</dd>
+          </div>
+        </dl>
+        <p className="line-note">{row.note}</p>
+      </details>
       <label>
         Manual cost
         <input

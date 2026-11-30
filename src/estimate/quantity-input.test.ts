@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { applyQuantityText, quantityFromCommitted, wholeQuantityMessage } from './quantity-input.ts';
+import { applyQuantityText, quantityFieldAfterTyping, quantityFromCommitted, reconcileQuantityField, wholeQuantityMessage } from './quantity-input.ts';
 
 test('typing and pasting a decimal keeps the raw text and never stores 125', () => {
   const steps = ['1', '12', '12.', '12.5'];
@@ -35,4 +35,28 @@ test('typing and pasting a decimal keeps the raw text and never stores 125', () 
   assert.equal(pastedOntoEmpty.error, wholeQuantityMessage);
   assert.equal(pastedOntoEmpty.quantity, null);
   assert.notEqual(pastedOntoEmpty.quantity, 125);
+});
+
+test('an external draft replacement resyncs the input and an unchanged committed quantity keeps 12.5', () => {
+  const typed = quantityFieldAfterTyping(14, '12.5');
+  assert.equal(typed.text, '12.5');
+  assert.equal(typed.error, wholeQuantityMessage);
+  assert.equal(typed.quantity, 14);
+  assert.notEqual(typed.quantity, 125);
+  const stillTyping = reconcileQuantityField(typed, 14);
+  assert.equal(stillTyping.text, '12.5');
+  assert.equal(stillTyping.error, wholeQuantityMessage);
+  assert.notEqual(stillTyping.quantity, 125);
+
+  const committed = quantityFieldAfterTyping(14, '14');
+  const replaced = reconcileQuantityField(committed, 11);
+  assert.equal(replaced.text, '11');
+  assert.equal(replaced.error, '');
+  assert.equal(replaced.quantity, 11);
+  assert.equal(replaced.committed, 11);
+
+  const staleError = reconcileQuantityField(typed, 11);
+  assert.equal(staleError.text, '11');
+  assert.equal(staleError.error, '');
+  assert.equal(staleError.quantity, 11);
 });

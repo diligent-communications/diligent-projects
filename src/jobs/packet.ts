@@ -79,9 +79,7 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
       quantity: line.quantity,
       costCents: projection.usedCostCents,
       chargeCents: projection.chargeBeforeTaxCents,
-      explanation: line.lineId === 'carpet' && projection.usedCostCents === 0
-        ? `${line.note} The laminate allowance is the base, and carpet can be selected instead at no added charge.`
-        : null,
+      explanation: line.lineId === 'carpet' && projection.usedCostCents === 0 ? line.note : null,
     });
   }
   const materials = lines.find((line) => line.id === 'materials');
