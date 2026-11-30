@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import templateData from '../estimate/template.json';
 import {
   calculationText,
@@ -8,6 +8,7 @@ import {
   formatCents,
   formatMarkup,
   freezeTemplate,
+  manualCostTextUnapplied,
   parseManualCostCents,
   reconnect,
   setManualCost,
@@ -16,7 +17,7 @@ import {
   type EstimateTemplate,
   type LineTableRow,
 } from '../estimate/model';
-import { commitQuantityText, pendingQuantityMessage, quantityEditsBlockPreview, quantityFieldAfterTyping, reconcileQuantityField, type QuantityField } from '../estimate/quantity-input';
+import { applyPendingQuantities, commitQuantityText, pendingQuantityCommits, pendingQuantityMessage, quantityEditUnresolved, quantityEditsBlockPreview, quantityFieldAfterTyping, reconcileQuantityField, type QuantityField } from '../estimate/quantity-input';
 
 const template = freezeTemplate(templateData as EstimateTemplate);
 
@@ -28,14 +29,16 @@ function money(cents: number | null, status?: string) {
 export function EstimateScreen({
   draft,
   onChange,
-  onQuantityPreviewBlock,
+  onUnsavedEdit,
 }: {
   draft: EstimateDraft;
   onChange: (recipe: (draft: EstimateDraft) => EstimateDraft) => void;
-  onQuantityPreviewBlock?: (blocked: boolean) => void;
+  /** True while a typed quantity or manual cost is on screen but not in the draft. It blocks a preview and warns on unload. */
+  onUnsavedEdit?: (unsaved: boolean) => void;
 }) {
   const [selectedId, setSelectedId] = useState('materials');
   const [quantityFields, setQuantityFields] = useState<Record<string, QuantityField>>({});
+  const [manualUnapplied, setManualUnapplied] = useState<Record<string, boolean>>({});
   const rows = useMemo(() => estimateRows(template, draft), [draft]);
   const total = estimateTotalLabel(rows);
   const visibleQuantities = useMemo(() => {
@@ -47,13 +50,40 @@ export function EstimateScreen({
     return visible;
   }, [quantityFields, rows]);
   const quantityError = visibleQuantities[selectedId]?.error ?? '';
-  const quantityBlocksPreview = quantityEditsBlockPreview(Object.values(visibleQuantities));
+  const unsavedEdit = quantityEditsBlockPreview(Object.values(visibleQuantities)) || Object.values(manualUnapplied).some(Boolean);
+  const visibleRef = useRef(visibleQuantities);
+  visibleRef.current = visibleQuantities;
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
 
   useEffect(() => {
-    onQuantityPreviewBlock?.(quantityBlocksPreview);
-  }, [onQuantityPreviewBlock, quantityBlocksPreview]);
+    onUnsavedEdit?.(unsavedEdit);
+  }, [onUnsavedEdit, unsavedEdit]);
 
-  useEffect(() => () => onQuantityPreviewBlock?.(false), [onQuantityPreviewBlock]);
+  useEffect(() => () => onUnsavedEdit?.(false), [onUnsavedEdit]);
+
+  // A valid typed quantity is saved when the user leaves without Enter or blur: pagehide, a hidden tab, Back or another screen.
+  useEffect(() => {
+    const savePending = () => {
+      const commits = pendingQuantityCommits(visibleRef.current);
+      if (commits.length === 0) return;
+      onChangeRef.current((current) => applyPendingQuantities(current, commits));
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') savePending();
+    };
+    window.addEventListener('pagehide', savePending);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('pagehide', savePending);
+      document.removeEventListener('visibilitychange', onVisibility);
+      savePending();
+    };
+  }, []);
+
+  const noteManualUnapplied = useCallback((lineId: string, unapplied: boolean) => {
+    setManualUnapplied((current) => (current[lineId] === unapplied ? current : { ...current, [lineId]: unapplied }));
+  }, []);
 
   function lineQuantity(lineId: string) {
     const committed = rows.find((row) => row.kind === 'line' && row.lineId === lineId);
@@ -118,6 +148,7 @@ export function EstimateScreen({
           onQuantity={changeQuantity}
           onCommitQuantity={commitQuantity}
           onManual={applyManual}
+          onManualUnapplied={noteManualUnapplied}
           onReconnect={(lineId) => onChange((current) => reconnect(current, lineId))}
         />
       </div>
@@ -133,6 +164,7 @@ function EstimateTable({
   onQuantity,
   onCommitQuantity,
   onManual,
+  onManualUnapplied,
   onReconnect,
 }: {
   rows: ReturnType<typeof estimateRows>;
@@ -142,6 +174,7 @@ function EstimateTable({
   onQuantity: (lineId: string, raw: string) => void;
   onCommitQuantity: (lineId: string, raw: string) => void;
   onManual: (lineId: string, raw: string) => void;
+  onManualUnapplied: (lineId: string, unapplied: boolean) => void;
   onReconnect: (lineId: string) => void;
 }) {
   return (
@@ -173,11 +206,13 @@ function EstimateTable({
             const quantityField = quantityFields[row.lineId] ?? reconcileQuantityField(undefined, row.projection.quantity);
             const quantityText = quantityField.text;
             const quantityMessage = quantityField.error;
+            const quantityUnsaved = !quantityMessage && quantityEditUnresolved(quantityField);
             return (
               <Fragment key={row.lineId}>
                 <tr
                   className={active ? 'line-row is-selected' : 'line-row'}
                   data-line-id={row.lineId}
+                  data-unsaved={quantityUnsaved || quantityMessage ? '' : undefined}
                   aria-selected={active}
                   onClick={() => onSelect(row.lineId)}
                 >
@@ -202,6 +237,7 @@ function EstimateTable({
                         onFocus={() => onSelect(row.lineId)}
                       />
                       {quantityMessage ? <span className="field-error" role="alert">{quantityMessage}</span> : null}
+                      {quantityUnsaved ? <span className="field-pending" role="status">Not saved yet. Press Enter to save.</span> : null}
                     </span>
                   </td>
                   <td data-label="Unit">{row.unit}</td>
@@ -210,7 +246,7 @@ function EstimateTable({
                   <td data-label="Markup">{formatMarkup(row.markupBps)}</td>
                   <td data-label="Charge" className="num">{money(row.projection.chargeBeforeTaxCents, row.projection.chargeStatus)}</td>
                   <td className="helper-cell" data-label="Estimate Helper">
-                    <EstimateHelper row={row} onManual={onManual} onReconnect={onReconnect} />
+                    <EstimateHelper row={row} onManual={onManual} onManualUnapplied={onManualUnapplied} onReconnect={onReconnect} />
                   </td>
                 </tr>
               </Fragment>
@@ -225,15 +261,24 @@ function EstimateTable({
 function EstimateHelper({
   row,
   onManual,
+  onManualUnapplied,
   onReconnect,
 }: {
   row: LineTableRow;
   onManual: (lineId: string, raw: string) => void;
+  onManualUnapplied: (lineId: string, unapplied: boolean) => void;
   onReconnect: (lineId: string) => void;
 }) {
   const [manualText, setManualText] = useState('');
   const [manualError, setManualError] = useState('');
   const overridden = row.projection.link === 'overridden';
+  const unapplied = manualCostTextUnapplied(manualText, row.projection.manualCostCents);
+
+  useEffect(() => {
+    onManualUnapplied(row.lineId, unapplied);
+  }, [onManualUnapplied, row.lineId, unapplied]);
+
+  useEffect(() => () => onManualUnapplied(row.lineId, false), [onManualUnapplied, row.lineId]);
 
   useEffect(() => {
     setManualText(row.projection.manualCostCents == null ? '' : (row.projection.manualCostCents / 100).toFixed(2));
@@ -286,8 +331,14 @@ function EstimateHelper({
           inputMode="decimal"
           value={manualText}
           onChange={(event) => setManualText(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key !== 'Enter') return;
+            event.preventDefault();
+            commit();
+          }}
         />
       </label>
+      {unapplied && !manualError ? <p className="field-pending" role="status">Not applied yet. Press Enter or Use manual cost.</p> : null}
       <div className="helper-actions">
         <button type="button" onClick={commit}>Use manual cost</button>
         <button type="button" onClick={() => onReconnect(row.lineId)} disabled={!overridden}>

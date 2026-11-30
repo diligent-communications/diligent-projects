@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { deriveDraft, freezeTemplate, setManualCost, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
-import { pinSavedRevision } from './packet.ts';
+import { canPinPreview, pinSavedRevision } from './packet.ts';
 import { createMemoryStore } from './memory-store.ts';
 import {
   adoptTabRecord,
@@ -23,7 +23,7 @@ import {
   type LocalRecord,
   type ServerJob,
 } from './revision.ts';
-import { flushJob, persistRecord, recordNeedsSync, removeSavedDocument, resetSyncForTests, saveSyncRecord, useJobStorage } from './sync.ts';
+import { adoptLatestApiCopy, documentRemovalResult, flushJob, persistRecord, recordNeedsSync, removeSavedDocument, resetSyncForTests, saveSyncRecord, useJobStorage } from './sync.ts';
 
 const template = freezeTemplate(JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate);
 
@@ -904,4 +904,182 @@ test("Keep this tab's copy still raises an API conflict when the API moved past 
   assert.equal(recoveryPanel(settled!)?.mode, 'api');
   assert.equal(server.job.revision, 6);
   assert.equal(quantityOf(server.job.snapshot), 44);
+});
+
+async function apiCopyConflict(jobId: string) {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const mine = priced(jobId, 14);
+  const compared = priced(jobId, 10);
+  const conflicted = record(mine, {
+    localRevision: 3,
+    baseRevision: 1,
+    pending: { opId: 'op-mine', snapshot: mine, submitted: true },
+    conflict: { serverRevision: 2, serverSnapshot: compared },
+    saveState: 'conflict',
+    writerId: 'tab-a',
+  });
+  await memory.store.saveRecord(conflicted, 'sync');
+  const live = { ...(await memory.store.loadRecord(jobId))!, writerId: 'tab-a' };
+  return { memory, live };
+}
+
+function serveJob(revision: number, snapshot: JobSnapshot, urls: string[]) {
+  globalThis.fetch = async (url, init) => {
+    urls.push(`${init?.method ?? 'GET'} ${String(url)}`);
+    return jsonResponse(200, { revision, snapshot, operations: {}, history: [] });
+  };
+}
+
+test('Use the API copy adopts the compared copy only after the API confirms the same revision', async () => {
+  const jobId = 'SYN-API-SAME';
+  const { memory, live } = await apiCopyConflict(jobId);
+  const urls: string[] = [];
+  serveJob(2, priced(jobId, 10), urls);
+  const result = await adoptLatestApiCopy(live);
+  assert.deepEqual(urls, [`GET /api/jobs/${jobId}`]);
+  assert.equal(result.status, 'adopted');
+  const reloaded = await memory.store.loadRecord(jobId);
+  assert.equal(reloaded?.conflict, null);
+  assert.equal(reloaded?.pending, null);
+  assert.equal(reloaded?.baseRevision, 2);
+  assert.equal(reloaded?.saveState, 'synced');
+  assert.equal(quantityOf(reloaded!.snapshot), 10);
+  assert.match(saveStatusText(result.record), /Synced to the local API, revision 2/);
+  assert.equal(canPinPreview(result.record, false), true);
+});
+
+test('Use the API copy shows the newer API revision instead of installing the outdated compared copy', async () => {
+  const jobId = 'SYN-API-MOVED';
+  const { memory, live } = await apiCopyConflict(jobId);
+  const urls: string[] = [];
+  serveJob(4, priced(jobId, 40), urls);
+  const result = await adoptLatestApiCopy(live);
+  assert.equal(result.status, 'refreshed');
+  const reloaded = await memory.store.loadRecord(jobId);
+  assert.equal(reloaded?.saveState, 'conflict');
+  assert.equal(reloaded?.conflict?.serverRevision, 4);
+  assert.equal(quantityOf(reloaded!.conflict!.serverSnapshot), 40);
+  assert.equal(quantityOf(reloaded!.snapshot), 14, 'this browser keeps its own copy');
+  assert.equal(reloaded?.baseRevision, 1);
+  assert.doesNotMatch(saveStatusText(result.record), /Synced to the local API/);
+  assert.match(saveStatusText(result.record), /revision 4/);
+  assert.equal(canPinPreview(result.record, false), false);
+  assert.equal(recoveryPanel(result.record)?.otherLabel, 'Use the API copy');
+  assert.match(snapshotDifferences(result.record.snapshot, recoveryPanel(result.record)!.other).join(' '), /this tab has 14, the other copy has 40/);
+
+  const again = await adoptLatestApiCopy({ ...reloaded!, writerId: 'tab-a' });
+  assert.equal(again.status, 'adopted');
+  const settled = await memory.store.loadRecord(jobId);
+  assert.equal(settled?.baseRevision, 4);
+  assert.equal(settled?.saveState, 'synced');
+  assert.equal(quantityOf(settled!.snapshot), 40);
+});
+
+test('Use the API copy changes nothing when the API cannot be reached or does not answer', async () => {
+  const jobId = 'SYN-API-DOWN';
+  const { memory, live } = await apiCopyConflict(jobId);
+  const before = await memory.store.loadRecord(jobId);
+  globalThis.fetch = async () => {
+    throw new TypeError('fetch failed');
+  };
+  const down = await adoptLatestApiCopy(live);
+  assert.equal(down.status, 'unavailable');
+  assert.equal(down.status === 'unavailable' ? down.reason : '', 'unreachable');
+  assert.equal(down.record.conflict?.serverRevision, 2);
+  assert.notEqual(down.record.saveState, 'synced');
+  assert.equal(canPinPreview(down.record, false), false);
+  assert.throws(() => pinSavedRevision(down.record, template));
+  assert.deepEqual(await memory.store.loadRecord(jobId), before);
+
+  globalThis.fetch = async () => jsonResponse(404, { error: 'unknown_job' });
+  const missing = await adoptLatestApiCopy(live);
+  assert.equal(missing.status, 'unavailable');
+  assert.equal(missing.status === 'unavailable' ? missing.reason : '', 'rejected');
+  assert.equal(canPinPreview(missing.record, false), false);
+  assert.deepEqual(await memory.store.loadRecord(jobId), before);
+});
+
+test("a lost create response from a later attempt is still recognized as this browser's own create", async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const jobId = 'SYN-LOST-CREATE-2';
+  const snapshotA = { ...priced(jobId, 10), customerName: 'Synthetic A' };
+  await memory.store.saveRecord(record(snapshotA, { baseRevision: null, localRevision: 1, saveState: 'local' }), 'sync');
+  let serverCopy: JobSnapshot | null = null;
+  const creates: string[] = [];
+  const submitted: JobSnapshot[] = [];
+  globalThis.fetch = async (url, init) => {
+    const body = JSON.parse(String(init?.body)) as { snapshot: JobSnapshot; opId?: string; baseRevision?: number };
+    if (String(url).endsWith('/api/jobs')) {
+      creates.push(body.snapshot.customerName);
+      if (creates.length === 1) throw new TypeError('fetch failed');
+      if (creates.length === 2) {
+        serverCopy = body.snapshot;
+        throw new TypeError('response lost');
+      }
+      return jsonResponse(200, { created: false, revision: 1, snapshot: serverCopy });
+    }
+    submitted.push(body.snapshot);
+    return jsonResponse(200, {
+      status: 'accepted',
+      opId: body.opId,
+      baseRevision: body.baseRevision,
+      revision: 2,
+      contentHash: 'c',
+      stable: true,
+    });
+  };
+  const first = await flushJob(jobId);
+  assert.equal(first?.saveState, 'offline');
+  await persistRecord(withLocalSnapshot(first!, { ...first!.snapshot, customerName: 'Synthetic B' }));
+  const second = await flushJob(jobId);
+  assert.equal(second?.saveState, 'offline');
+  assert.equal(second?.conflict, null);
+  await persistRecord(withLocalSnapshot(second!, { ...second!.snapshot, customerName: 'Synthetic C' }));
+  const done = await flushJob(jobId);
+  assert.deepEqual(creates, ['Synthetic A', 'Synthetic B', 'Synthetic C']);
+  assert.equal(done?.conflict, null);
+  assert.equal(done?.snapshot.customerName, 'Synthetic C');
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0]?.customerName, 'Synthetic C');
+  assert.equal(done?.baseRevision, 2);
+  assert.equal(done?.pending, null);
+  assert.equal(done?.createOrigin, null);
+});
+
+test("a document removal over another tab's newer copy shows the other-tab recovery, not a browser save failure", async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const jobId = 'SYN-REMOVE-STALE';
+  const snapshot = priced(jobId, 10);
+  snapshot.documents = [{ id: 'doc-plan', name: 'synthetic-plan.txt', mediaType: 'text/plain', byteLength: 4, sha256: 'abc' }];
+  const shared = {
+    pending: null,
+    saveState: 'synced' as const,
+    documentSync: { 'doc-plan': 'server' as const },
+    documentLocal: { 'doc-plan': true as const },
+  };
+  const otherTab = priced(jobId, 25);
+  otherTab.documents = snapshot.documents;
+  await memory.store.saveRecord(record(otherTab, { ...shared, baseRevision: 5, localRevision: 6, writerId: 'tab-b', expectedStoredRevision: 6 }), 'sync');
+  const acting = record(snapshot, { ...shared, baseRevision: 4, localRevision: 4, writerId: 'tab-a', expectedStoredRevision: 4 });
+  const saved = await removeSavedDocument(acting, 'doc-plan');
+  assert.equal(documentRemovalResult(saved, 'doc-plan'), 'other_tab');
+  assert.ok(saved.tabNotice);
+  assert.equal(recoveryPanel(saved)?.mode, 'tab');
+  assert.equal(quantityOf(recoveryPanel(saved)!.other), 25);
+  assert.equal(saved.snapshot.documents.length, 0, 'this tab still shows its removal until the user chooses');
+  assert.doesNotMatch(saveStatusText(saved), /could not store/);
+  const stored = await memory.store.loadRecord(jobId);
+  assert.equal(quantityOf(stored!.snapshot), 25);
+  assert.equal(stored?.snapshot.documents.length, 1);
+
+  memory.setFailSaves(true);
+  const failed = await removeSavedDocument(acting, 'doc-plan');
+  memory.setFailSaves(false);
+  assert.equal(documentRemovalResult(failed, 'doc-plan'), 'not_saved');
 });

@@ -331,6 +331,15 @@ export function parseManualCostCents(text: string): number | null {
   return cents;
 }
 
+/** Text in the Manual cost box that the draft does not use yet: a different amount, an invalid amount, or a cleared override. */
+export function manualCostTextUnapplied(text: string, appliedCents: number | null): boolean {
+  try {
+    return parseManualCostCents(text) !== appliedCents;
+  } catch {
+    return true;
+  }
+}
+
 export function calculationText(row: LineTableRow): string {
   const projection = row.projection;
   if (projection.chargeStatus === 'out_of_range') return 'This amount is outside the range this estimate can store.';

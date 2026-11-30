@@ -104,8 +104,11 @@ export type LocalRecord = {
   writerId?: string;
   /** Stored localRevision this copy was based on. Absent on older records. */
   expectedStoredRevision?: number;
-  /** Snapshot sent with the first create, kept so a lost response can be recognized. */
-  createOrigin?: JobSnapshot | null;
+  /**
+   * Snapshots sent with create attempts, kept so a lost create response can be recognized as this browser's own.
+   * Older records hold the first attempt's snapshot alone.
+   */
+  createOrigin?: JobSnapshot | JobSnapshot[] | null;
   /** Set when a flush stops. A rejection is an API response; unreachable means the request never completed. */
   syncError?: 'unreachable' | 'rejected';
 };
@@ -131,6 +134,25 @@ export function isBlankSnapshot(snapshot: JobSnapshot) {
     && snapshot.documents.length === 0;
 }
 
+/** The first attempt is always kept; after that only the most recent attempts are, so an offline week cannot grow the record without bound. */
+export const maxCreateAttempts = 25;
+
+export function createAttempts(record: LocalRecord): JobSnapshot[] {
+  const origin = record.createOrigin;
+  if (!origin) return [];
+  return Array.isArray(origin) ? origin : [origin];
+}
+
+/** Record a create snapshot before it is sent. A repeat of an already recorded snapshot changes nothing. */
+export function withCreateAttempt(record: LocalRecord, snapshot: JobSnapshot): LocalRecord {
+  const attempts = createAttempts(record);
+  const json = canonicalJson(snapshot);
+  if (attempts.some((attempt) => canonicalJson(attempt) === json)) return record;
+  const next = [...attempts, structuredClone(snapshot)];
+  const capped = next.length > maxCreateAttempts ? [next[0]!, ...next.slice(next.length - maxCreateAttempts + 1)] : next;
+  return { ...record, createOrigin: capped };
+}
+
 export function adoptOwnCreate(
   latest: LocalRecord,
   sentSnapshot: JobSnapshot,
@@ -138,7 +160,7 @@ export function adoptOwnCreate(
 ): LocalRecord {
   const serverJson = canonicalJson(server.snapshot);
   const matchesSent = serverJson === canonicalJson(sentSnapshot);
-  const matchesOrigin = latest.createOrigin != null && serverJson === canonicalJson(latest.createOrigin);
+  const matchesOrigin = createAttempts(latest).some((attempt) => serverJson === canonicalJson(attempt));
   if (!matchesSent && !matchesOrigin) return adoptOrConflict(latest, server);
   if (serverJson === canonicalJson(latest.snapshot)) {
     return {
@@ -561,6 +583,16 @@ export function withLocalSnapshot(record: LocalRecord, snapshot: JobSnapshot): L
 export function draftStatusText(record: LocalRecord): string {
   if (record.conflict || record.pending || record.baseRevision == null || record.saveState === 'local') return 'Draft';
   return `Saved revision ${record.baseRevision}`;
+}
+
+export const unsavedEditText = 'Not saved yet: a typed quantity or manual cost on this screen has not been applied. Press Enter to apply it.';
+
+/** An edit still in a field is not in the draft, so the screen must not read as saved or synced. */
+export function screenStatusText(record: LocalRecord, unsavedEdit: boolean): string {
+  const saved = saveStatusText(record);
+  if (!unsavedEdit) return saved;
+  if (saved.startsWith('Synced to the local API') || saved === 'Saved in this browser.') return unsavedEditText;
+  return `${unsavedEditText} ${saved}`;
 }
 
 export function saveStatusText(record: LocalRecord): string {

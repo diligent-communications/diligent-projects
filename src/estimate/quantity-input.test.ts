@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { canPinPreview } from '../jobs/packet.ts';
+import { screenStatusText, unsavedEditText, type LocalRecord } from '../jobs/revision.ts';
+import { deriveDraft, freezeTemplate, manualCostTextUnapplied, setManualCost, setQuantity, type EstimateDraft, type EstimateTemplate } from './model.ts';
 import {
+  applyPendingQuantities,
   commitQuantityText,
+  pendingQuantityCommits,
   quantityEditsBlockPreview,
   quantityFieldAfterTyping,
   quantityFieldFromCommitted,
@@ -92,4 +98,87 @@ test('an external draft replacement resyncs the input and an unchanged committed
   assert.equal(staleError.text, '11');
   assert.equal(staleError.error, '');
   assert.equal(staleError.quantity, 11);
+});
+
+const exitTemplate = freezeTemplate(JSON.parse(readFileSync(new URL('./template.json', import.meta.url), 'utf8')) as EstimateTemplate);
+
+function exitRecord(draft: EstimateDraft): LocalRecord {
+  return {
+    snapshot: {
+      jobId: 'SYN-EXIT',
+      customerName: 'Synthetic Customer',
+      customerPhone: '555-0100',
+      siteLabel: '100 Synthetic Street',
+      templateId: exitTemplate.id,
+      draft,
+      documents: [],
+    },
+    baseRevision: 3,
+    pending: null,
+    conflict: null,
+    tabNotice: null,
+    saveState: 'synced',
+    documentSync: {},
+    documentLocal: {},
+    pinnedPreview: null,
+    localRevision: 3,
+    stored: true,
+    browserSaveError: false,
+  };
+}
+
+function materialsQuantity(draft: EstimateDraft) {
+  return draft.lines.find((line) => line.lineId === 'materials')?.quantity;
+}
+
+test('a valid typed 12 over 10 is saved when the user leaves without Enter or blur', () => {
+  const draft = setQuantity(deriveDraft(exitTemplate, 'SYN-EXIT'), 'materials', 10);
+  const typed = { materials: quantityFieldAfterTyping(10, '12') };
+  assert.equal(quantityEditsBlockPreview(Object.values(typed)), true, 'unsaved until it is in the draft');
+  assert.equal(screenStatusText(exitRecord(draft), true), unsavedEditText);
+  assert.doesNotMatch(screenStatusText(exitRecord(draft), true), /Synced to the local API/);
+  const commits = pendingQuantityCommits(typed);
+  assert.deepEqual(commits, [{ lineId: 'materials', committed: 10, quantity: 12 }]);
+  const saved = applyPendingQuantities(draft, commits);
+  assert.equal(materialsQuantity(saved), 12);
+  // pagehide, then the unmount after Back, must not apply it a second time or over a newer value.
+  assert.equal(applyPendingQuantities(saved, commits), saved);
+  const outside = setQuantity(draft, 'materials', 30);
+  assert.equal(applyPendingQuantities(outside, commits), outside);
+  // Once the draft has it, the field reconciles to the committed text and nothing is unsaved.
+  const settled = reconcileQuantityField(typed.materials, 12);
+  assert.equal(quantityEditsBlockPreview([settled]), false);
+  assert.match(screenStatusText(exitRecord(saved), false), /Synced to the local API, revision 3/);
+});
+
+test('typing 12.5 over 10 is never saved on exit, not even as 1 or 12, and keeps the warning and preview block', () => {
+  const draft = setQuantity(deriveDraft(exitTemplate, 'SYN-EXIT'), 'materials', 10);
+  for (const raw of ['12.', '12.5', '1.5', 'abc']) {
+    const typed = { materials: quantityFieldAfterTyping(10, raw) };
+    assert.deepEqual(pendingQuantityCommits(typed), [], raw);
+    assert.equal(materialsQuantity(applyPendingQuantities(draft, pendingQuantityCommits(typed))), 10, raw);
+    assert.equal(quantityEditsBlockPreview(Object.values(typed)), true, raw);
+    assert.equal(canPinPreview(exitRecord(draft), quantityEditsBlockPreview(Object.values(typed))), false, raw);
+  }
+  assert.equal(canPinPreview(exitRecord(draft), false), true);
+  assert.equal(screenStatusText(exitRecord(draft), true), unsavedEditText);
+});
+
+test('an unapplied manual cost blocks a preview and reads as unsaved', () => {
+  assert.equal(manualCostTextUnapplied('', null), false);
+  assert.equal(manualCostTextUnapplied('230', null), true);
+  assert.equal(manualCostTextUnapplied('230', 23000), false);
+  assert.equal(manualCostTextUnapplied('230.00', 23000), false);
+  assert.equal(manualCostTextUnapplied('231', 23000), true);
+  assert.equal(manualCostTextUnapplied('', 23000), true, 'a cleared box is not what the estimate uses');
+  assert.equal(manualCostTextUnapplied('23.456', 23000), true);
+  assert.equal(manualCostTextUnapplied('abc', null), true);
+  const draft = setQuantity(deriveDraft(exitTemplate, 'SYN-EXIT'), 'materials', 10);
+  const applied = setManualCost(draft, 'materials', 23000);
+  const unapplied = manualCostTextUnapplied('250', 23000);
+  assert.equal(canPinPreview(exitRecord(applied), unapplied), false);
+  assert.equal(canPinPreview(exitRecord(applied), manualCostTextUnapplied('230.00', 23000)), true);
+  const offline = { ...exitRecord(applied), saveState: 'offline' as const, syncError: 'unreachable' as const };
+  assert.match(screenStatusText(offline, true), /Not saved yet/);
+  assert.match(screenStatusText(offline, true), /The local API is unreachable/);
 });

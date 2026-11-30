@@ -9,6 +9,8 @@ import {
   canonicalJson,
   retireMismatchedOp,
   tabNoticeFor,
+  useOtherCopy,
+  withCreateAttempt,
   withLocalSnapshot,
   type AcceptedAck,
   type ConflictResult,
@@ -235,8 +237,12 @@ async function uploadDocuments(record: LocalRecord): Promise<LocalRecord> {
 
 async function createOnServer(current: LocalRecord): Promise<LocalRecord> {
   let latest = await loadRecord(current.snapshot.jobId) ?? current;
-  if (!latest.createOrigin) {
-    latest = await rememberSync({ ...latest, createOrigin: structuredClone(latest.snapshot) });
+  // Record every snapshot actually sent, so a lost response to any attempt is still recognized as this browser's own create.
+  // A newer edit can land during that save; record the snapshot that will actually be sent.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const recorded = withCreateAttempt(latest, latest.snapshot);
+    if (recorded === latest) break;
+    latest = await rememberSync(recorded);
   }
   const sentSnapshot = structuredClone(latest.snapshot);
   const response = await apiFetch('/api/jobs', { jobId: latest.snapshot.jobId, snapshot: sentSnapshot });
@@ -266,6 +272,65 @@ export async function removeSavedDocument(record: LocalRecord, documentId: strin
   waiting.add(documentId);
   pendingByteDeletes.set(record.snapshot.jobId, waiting);
   return saved;
+}
+
+export type DocumentRemoval = 'removed' | 'other_tab' | 'not_saved';
+
+/** Why a removal did or did not take effect. Another tab's newer copy is a recovery choice, not a browser save failure. */
+export function documentRemovalResult(saved: LocalRecord, documentId: string): DocumentRemoval {
+  if (saved.tabNotice) return 'other_tab';
+  if (!saved.stored || saved.browserSaveError || saved.snapshot.documents.some((item) => item.id === documentId)) return 'not_saved';
+  return 'removed';
+}
+
+export type ApiCopyResult =
+  | { status: 'adopted'; record: LocalRecord }
+  | { status: 'refreshed'; record: LocalRecord }
+  | { status: 'unavailable'; reason: 'unreachable' | 'rejected'; record: LocalRecord };
+
+async function readServerJob(jobId: string): Promise<{ revision: number; snapshot: JobSnapshot } | 'unreachable' | 'rejected'> {
+  let response: Response;
+  try {
+    response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, { signal: AbortSignal.timeout(requestTimeoutMs) });
+  } catch {
+    return 'unreachable';
+  }
+  if (!response.ok) return 'rejected';
+  try {
+    const body = await response.json() as Record<string, unknown>;
+    if (typeof body.revision !== 'number' || !body.snapshot || typeof body.snapshot !== 'object') return 'rejected';
+    return { revision: body.revision, snapshot: body.snapshot as JobSnapshot };
+  } catch {
+    return 'rejected';
+  }
+}
+
+/**
+ * "Use the API copy": read the API's current copy first. Adopt it as synced only when it is still the revision the
+ * user compared. A newer API revision replaces the compared copy so the user compares again; no answer changes nothing.
+ * The caller stamps its writer id; the save is a resolution, so another tab's newer write still wins.
+ */
+export async function adoptLatestApiCopy(current: LocalRecord): Promise<ApiCopyResult> {
+  const conflict = current.conflict;
+  if (!conflict) return { status: 'unavailable', reason: 'rejected', record: current };
+  const server = await readServerJob(current.snapshot.jobId);
+  if (server === 'unreachable' || server === 'rejected') return { status: 'unavailable', reason: server, record: current };
+  const compared = current.expectedStoredRevision ?? current.localRevision;
+  if (server.revision !== conflict.serverRevision || canonicalJson(server.snapshot) !== canonicalJson(conflict.serverSnapshot)) {
+    const refreshed: LocalRecord = {
+      ...current,
+      conflict: { serverRevision: server.revision, serverSnapshot: structuredClone(server.snapshot) },
+      saveState: 'conflict',
+      syncError: undefined,
+      stored: false,
+      browserSaveError: false,
+      localRevision: current.localRevision + 1,
+      expectedStoredRevision: compared,
+    };
+    return { status: 'refreshed', record: await persistRecord(refreshed, 'resolution') };
+  }
+  const adopted: LocalRecord = { ...useOtherCopy(current), syncError: undefined, expectedStoredRevision: compared };
+  return { status: 'adopted', record: await persistRecord(adopted, 'resolution') };
 }
 
 async function releaseConfirmedDocumentBytes(record: LocalRecord) {

@@ -4,9 +4,9 @@ import { deriveDraft, freezeTemplate, type EstimateDraft, type EstimateTemplate 
 import { listJobIds, loadFile, loadRecord, saveFile } from '../jobs/browser-store';
 import { maxDocumentBytes } from '../jobs/limits';
 import { reconcileSyncResult, recordAfterOnline, recordAfterOpenSave, recordForOpenJob } from '../jobs/reconcile';
-import { fetchServerDocument, flushJob, persistRecord, recordNeedsSync, removeSavedDocument, sha256Bytes } from '../jobs/sync';
+import { adoptLatestApiCopy, documentRemovalResult, fetchServerDocument, flushJob, persistRecord, recordNeedsSync, removeSavedDocument, sha256Bytes } from '../jobs/sync';
 import { canPinPreview, detailsReady, pinSavedRevision, previewStatusText } from '../jobs/packet';
-import { adoptTabRecord, draftStatusText, keepBrowserCopy, keepTabCopy, recoveryPanel, saveStatusText, shouldLoadBroadcast, showLocalApiRetry, snapshotDifferences, tabNoticeFor, useOtherTab, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
+import { adoptTabRecord, draftStatusText, keepBrowserCopy, keepTabCopy, recoveryPanel, screenStatusText, shouldLoadBroadcast, showLocalApiRetry, snapshotDifferences, tabNoticeFor, useOtherTab, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
 import { EstimateScreen } from './EstimateScreen';
 import { PacketPreview } from './PacketPreview';
 
@@ -71,11 +71,18 @@ export function JobApp() {
   const [preview, setPreview] = useState<{ name: string; text?: string; url?: string; mediaType?: string; missing?: boolean } | null>(null);
   const [fileError, setFileError] = useState('');
   const [storeError, setStoreError] = useState('');
-  const [quantityBlocksPreview, setQuantityBlocksPreview] = useState(false);
+  const [unsavedEdit, setUnsavedEdit] = useState(false);
+  const [recoveryError, setRecoveryError] = useState('');
   const recordRef = useRef<LocalRecord | null>(null);
+  const unsavedEditRef = useRef(false);
+  unsavedEditRef.current = unsavedEdit;
   const commitSerial = useRef(0);
   const tabWriterId = useRef(`tab-${crypto.randomUUID()}`);
   recordRef.current = record;
+
+  useEffect(() => {
+    if (!record?.conflict && !record?.tabNotice) setRecoveryError('');
+  }, [record?.conflict, record?.tabNotice]);
 
   useEffect(() => {
     const onHash = () => setRoute(routeFromHash());
@@ -97,7 +104,8 @@ export function JobApp() {
   useEffect(() => {
     const onUnload = (event: BeforeUnloadEvent) => {
       const current = recordRef.current;
-      if (!current || (!current.tabNotice && !current.browserSaveError)) return;
+      // A typed quantity or manual cost not yet in the draft also warns. A valid quantity is saved on pagehide, but the browser may not finish that save.
+      if (!unsavedEditRef.current && (!current || (!current.tabNotice && !current.browserSaveError))) return;
       event.preventDefault();
       event.returnValue = 'Reloading or closing this tab loses the unsaved edit on this tab.';
     };
@@ -203,14 +211,17 @@ export function JobApp() {
   function updateSnapshot(recipe: (snapshot: JobSnapshot) => JobSnapshot) {
     const current = recordRef.current;
     if (!current) return;
-    const next = withLocalSnapshot(current, recipe(current.snapshot));
+    const snapshot = recipe(current.snapshot);
+    if (snapshot === current.snapshot) return;
+    const next = withLocalSnapshot(current, snapshot);
     void commit(next);
   }
 
   function updateDraft(recipe: (draft: EstimateDraft) => EstimateDraft) {
     updateSnapshot((snapshot) => {
       if (!snapshot.draft) return snapshot;
-      return { ...snapshot, draft: recipe(snapshot.draft) };
+      const draft = recipe(snapshot.draft);
+      return draft === snapshot.draft ? snapshot : { ...snapshot, draft };
     });
   }
 
@@ -252,7 +263,15 @@ export function JobApp() {
     if (!current) return;
     if (!window.confirm(`Remove ${document.name} from this job?`)) return;
     const saved = await removeSavedDocument({ ...current, writerId: tabWriterId.current }, document.id);
-    if (!saved.stored || saved.browserSaveError || saved.snapshot.documents.some((item) => item.id === document.id)) {
+    const removal = documentRemovalResult(saved, document.id);
+    if (removal === 'other_tab') {
+      // Show the other tab's copy for comparison; this tab's removal is still on screen until the user chooses.
+      recordRef.current = saved;
+      setRecord(saved);
+      setFileError(`${document.name} was not removed yet because another tab changed this job. Compare the copies and choose one.`);
+      return;
+    }
+    if (removal === 'not_saved') {
       setFileError(`${document.name} is still on this job because the browser could not save the change.`);
       return;
     }
@@ -333,7 +352,7 @@ export function JobApp() {
 
   function pinPreview() {
     const current = recordRef.current;
-    if (!current || !canPinPreview(current, quantityBlocksPreview)) return;
+    if (!current || !canPinPreview(current, unsavedEdit)) return;
     const next = pinSavedRevision(current, template);
     void commit(next);
     window.location.hash = `#/job/${jobId}/preview`;
@@ -342,6 +361,7 @@ export function JobApp() {
   function keepThisCopy() {
     const current = recordRef.current;
     if (!current) return;
+    setRecoveryError('');
     if (current.tabNotice) {
       const compared = current.tabNotice.localRevision;
       void commit({ ...keepTabCopy(current), expectedStoredRevision: compared }, 'resolution');
@@ -363,6 +383,25 @@ export function JobApp() {
         };
         recordRef.current = refreshed;
         setRecord(refreshed);
+      }
+      return;
+    }
+    if (!current.tabNotice && current.conflict) {
+      // Read the API's current copy before using it; an outdated compared copy must not be recorded as synced.
+      setRecoveryError('');
+      const result = await adoptLatestApiCopy({ ...current, writerId: tabWriterId.current });
+      if (result.status === 'unavailable') {
+        setRecoveryError(result.reason === 'unreachable'
+          ? 'The local API could not be reached, so its copy was not used. Both copies are still here. Try again when the local API is running.'
+          : 'The local API did not return its current copy, so nothing was replaced. Both copies are still here. Try again.');
+        return;
+      }
+      const visible = result.record;
+      recordRef.current = visible;
+      setRecord(visible);
+      publish(visible);
+      if (result.status === 'refreshed' && visible.conflict) {
+        setRecoveryError(`The local API has moved to revision ${visible.conflict.serverRevision} since these copies were compared. Compare the current API copy below before you choose.`);
       }
       return;
     }
@@ -414,15 +453,16 @@ export function JobApp() {
           {record.snapshot.draft ? <a href={`#/job/${jobId}/preview`} aria-current={route.name === 'preview' ? 'page' : undefined}>Preview</a> : <span>Preview</span>}
         </nav>
         <p className="save-status" data-draft-status="" role="status">{draftStatusText(record)}</p>
-        <p className="save-status" data-save-state={record.saveState} role="status">{saveStatusText(record)}</p>
+        <p className="save-status" data-save-state={unsavedEdit ? 'unsaved' : record.saveState} role="status">{screenStatusText(record, unsavedEdit)}</p>
         <div className="job-actions packet-actions">
-          {record.snapshot.draft ? <button type="button" onClick={pinPreview} disabled={!canPinPreview(record, quantityBlocksPreview)}>Preview this saved revision</button> : null}
+          {record.snapshot.draft ? <button type="button" onClick={pinPreview} disabled={!canPinPreview(record, unsavedEdit)}>Preview this saved revision</button> : null}
           {showLocalApiRetry(record) ? <button type="button" onClick={retrySync}>Try the local API again</button> : null}
         </div>
       </header>
       {recovery ? (
         <section className="job-form no-print recovery-panel" data-recovery={recovery.mode}>
           <p className="field-error">{recovery.heading}</p>
+          {recoveryError ? <p className="field-error" role="alert" data-recovery-error="">{recoveryError}</p> : null}
           <ul>
             {differences.map((line) => <li key={line}>{line}</li>)}
           </ul>
@@ -433,7 +473,7 @@ export function JobApp() {
         </section>
       ) : null}
       {route.name === 'estimate' && record.snapshot.draft ? (
-        <EstimateScreen draft={record.snapshot.draft} onChange={updateDraft} onQuantityPreviewBlock={setQuantityBlocksPreview} />
+        <EstimateScreen draft={record.snapshot.draft} onChange={updateDraft} onUnsavedEdit={setUnsavedEdit} />
       ) : route.name === 'preview' ? (
         record.pinnedPreview ? (
           <PacketPreview packet={record.pinnedPreview.packet} status={previewStatusText(record)} />

@@ -1,3 +1,5 @@
+import { setQuantity, type EstimateDraft } from './model.ts';
+
 export const wholeQuantityMessage = 'Enter a whole quantity';
 
 export function pendingQuantityMessage(committed: number | null): string {
@@ -84,4 +86,36 @@ export function quantityEditsBlockPreview(fields: Iterable<QuantityField>): bool
     if (quantityEditUnresolved(field)) return true;
   }
   return false;
+}
+
+export type QuantityCommit = { lineId: string; committed: number | null; quantity: number | null };
+
+/**
+ * Typed quantities that are safe to save when the user leaves without pressing Enter or leaving the field:
+ * pagehide, a hidden tab, Back or switching screens. Invalid or decimal text is never saved, not even its whole prefix.
+ */
+export function pendingQuantityCommits(fields: Record<string, QuantityField>): QuantityCommit[] {
+  const commits: QuantityCommit[] = [];
+  for (const [lineId, field] of Object.entries(fields)) {
+    if (!quantityEditUnresolved(field)) continue;
+    const next = commitQuantityText(field.committed, field.text);
+    if (!next.accepted || next.quantity === field.committed) continue;
+    commits.push({ lineId, committed: field.committed, quantity: next.quantity });
+  }
+  return commits;
+}
+
+/** Apply exit commits only over the quantity each was typed against, so a blur that already saved it is not repeated. */
+export function applyPendingQuantities(draft: EstimateDraft, commits: QuantityCommit[]): EstimateDraft {
+  let next = draft;
+  for (const commit of commits) {
+    const line = next.lines.find((item) => item.lineId === commit.lineId);
+    if (!line || line.quantity !== commit.committed) continue;
+    try {
+      next = setQuantity(next, commit.lineId, commit.quantity);
+    } catch {
+      // An out-of-range quantity is never saved; its message stays on the field.
+    }
+  }
+  return next;
 }
