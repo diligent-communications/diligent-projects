@@ -2,7 +2,22 @@ import { Fragment, useEffect, useId, useRef, useState, type ReactNode } from 're
 import { dependencyText, needsConfirmation, predecessorOptionLabel, scheduleSummary, type ScheduleEdit } from './engine';
 import { ScheduleError, shortDateLabel, type IsoDate, type ScheduleDocument, type ScheduleTask } from './model';
 import { ScheduleCalendar } from './ScheduleCalendar';
-import { clearAnchorEffect, linkEffect, newTaskId, parseDateText, parseDuration, parseLag, parseTaskName, unpinEffect, type Parsed } from './sheet-input';
+import {
+  clearAnchorEffect,
+  datePending,
+  lagPredecessor,
+  linkEffect,
+  newTaskId,
+  parseDateText,
+  parseDuration,
+  parseLag,
+  parseTaskName,
+  pickPredecessor,
+  startScheduleAnchor,
+  unpinEffect,
+  type LinkDraft,
+  type Parsed,
+} from './sheet-input';
 import { defaultScheduleTemplateId, scheduleTemplates } from './templates';
 import './schedule.css';
 
@@ -15,6 +30,8 @@ type TryEdit = (edit: ScheduleEdit) => string | null;
  * A field that keeps typed text until Enter or leaving the field, so a half-typed value never edits the schedule.
  * Text that cannot be saved stays in the field, marked invalid, with its own message, until the person fixes it or
  * presses Escape (which puts the saved value back). A later edit elsewhere never hides that message.
+ * A date field holding a full, changed date shows a Save button beside it, so a phone date picker that closes with
+ * the field still focused can be saved in one tap without leaving the field.
  */
 function CommitField<T>({
   value,
@@ -68,13 +85,14 @@ function CommitField<T>({
     setError('');
   };
   const shown = savedLabel ? savedLabel(value) : value || 'blank';
+  const pending = type === 'date' && !error && datePending(text, value);
   return (
-    <span className="field">
+    <span className={`field${pending ? ' is-pending' : ''}`}>
       <input
         aria-label={label}
         aria-invalid={error ? true : undefined}
         aria-describedby={error ? errorId : undefined}
-        className={`${className ?? ''}${error ? ' is-invalid' : ''}`}
+        className={`${className ?? ''}${error ? ' is-invalid' : ''}${pending ? ' is-pending' : ''}`}
         type={type}
         min={min}
         inputMode={inputMode}
@@ -86,6 +104,19 @@ function CommitField<T>({
           if (event.key === 'Escape') restore();
         }}
       />
+      {pending && (
+        <button
+          type="button"
+          className="field-save"
+          aria-label={`Save ${label}`}
+          title="Not saved yet"
+          // Keep focus in the field so leaving it does not save first; the click saves once.
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={commit}
+        >
+          Save
+        </button>
+      )}
       {error && (
         <span id={errorId} className="field-error" role="alert">
           Not saved: {error} Saved value: {shown}.{' '}
@@ -203,14 +234,15 @@ function RemoveControl({ task, onEdit }: { task: ScheduleTask; onEdit: (edit: Sc
  */
 function LinkControl({ schedule, task, options, rowEdit }: { schedule: ScheduleDocument; task: ScheduleTask; options: ScheduleTask[]; rowEdit: TryEdit }) {
   const saved = task.predecessorId ?? '';
-  const [choice, setChoice] = useState(saved);
-  const [prompt, setPrompt] = useState<{ text: string; edit: ScheduleEdit } | null>(null);
+  const [draft, setDraft] = useState<LinkDraft<{ text: string; edit: ScheduleEdit }>>({ choice: saved, prompt: null });
+  const { choice, prompt } = draft;
+  const setChoice = (next: string) => setDraft({ choice: next, prompt: null });
+  const setPrompt = (next: { text: string; edit: ScheduleEdit } | null) => setDraft((current) => ({ ...current, prompt: next }));
   const [error, setError] = useState('');
   const wrap = useRef<HTMLSpanElement>(null);
   const errorId = useId();
   useEffect(() => {
-    setChoice(saved);
-    setPrompt(null);
+    setDraft({ choice: saved, prompt: null });
   }, [saved, task.lagDays, task.scheduleMode]);
 
   /** Returns a refusal for the control that asked, or null when applied or waiting for the person to agree. */
@@ -236,7 +268,6 @@ function LinkControl({ schedule, task, options, rowEdit }: { schedule: ScheduleD
   };
   const cancel = () => {
     setChoice(saved);
-    setPrompt(null);
     setError('');
   };
   const chosen = options.find((option) => option.taskId === choice);
@@ -248,7 +279,8 @@ function LinkControl({ schedule, task, options, rowEdit }: { schedule: ScheduleD
         aria-describedby={error ? errorId : undefined}
         title={chosen ? predecessorOptionLabel(chosen) : choice || 'Job start'}
         value={choice}
-        onChange={(event) => setChoice(event.target.value)}
+        // A new pick drops any open prompt, so Apply never applies an earlier choice.
+        onChange={(event) => setDraft((current) => pickPredecessor(current, event.target.value))}
         onBlur={(event) => {
           if (wrap.current?.contains(event.relatedTarget as Node | null)) return;
           commitChoice();
@@ -271,7 +303,8 @@ function LinkControl({ schedule, task, options, rowEdit }: { schedule: ScheduleD
         className="lag-input"
         value={String(task.lagDays)}
         parse={parseLag}
-        onCommit={(lagDays) => request(task.predecessorId, lagDays)}
+        // The predecessor showing in the picker, applied or not, so the new lag never lands on the old one.
+        onCommit={(lagDays) => request(lagPredecessor(draft), lagDays)}
       />
       {choice !== saved && !prompt && (
         <span className="link-pending" role="group" aria-label={`Apply the new predecessor for ${task.name}?`}>
@@ -506,6 +539,7 @@ function StartSchedule({ onStart }: { onStart?: (templateId: string, anchorDate:
   const [templateId, setTemplateId] = useState(defaultScheduleTemplateId);
   const [anchor, setAnchor] = useState('');
   const [error, setError] = useState('');
+  const anchorInput = useRef<HTMLInputElement>(null);
   const template = scheduleTemplates.find((candidate) => candidate.id === templateId);
   const taskCount = template?.phases.reduce((count, phase) => count + phase.tasks.length, 0) ?? 0;
   return (
@@ -515,14 +549,14 @@ function StartSchedule({ onStart }: { onStart?: (templateId: string, anchorDate:
       onSubmit={(event) => {
         event.preventDefault();
         if (!onStart) return setError('Starting a schedule is not available here.');
-        let anchorDate: IsoDate | null = null;
-        if (anchor.trim() !== '') {
-          const parsed = parseDateText(anchor, 'Job start');
-          if (!parsed.ok) return setError(parsed.message);
-          anchorDate = parsed.value;
+        // A half-typed date reads as empty; badInput tells it apart from no date, so it is never dropped silently.
+        const parsed = startScheduleAnchor(anchor, anchorInput.current?.validity.badInput === true);
+        if (!parsed.ok) {
+          anchorInput.current?.focus();
+          return setError(parsed.message);
         }
         setError('');
-        onStart(templateId, anchorDate);
+        onStart(templateId, parsed.value);
       }}
     >
       <h2>Start a schedule</h2>
@@ -536,7 +570,17 @@ function StartSchedule({ onStart }: { onStart?: (templateId: string, anchorDate:
       {template && <p className="start-note">{template.phases.length} phases, {taskCount} tasks. Every task starts tentative and unassigned.</p>}
       <label>
         <span>Job start (optional)</span>
-        <input type="date" aria-label="Job start date for the new schedule" value={anchor} onChange={(event) => setAnchor(event.target.value)} />
+        <input
+          ref={anchorInput}
+          type="date"
+          aria-label="Job start date for the new schedule"
+          aria-invalid={error ? true : undefined}
+          value={anchor}
+          onChange={(event) => {
+            setAnchor(event.target.value);
+            setError('');
+          }}
+        />
       </label>
       <button type="submit" className="row-button is-primary">Start schedule</button>
       {error && <p className="field-error" role="alert">{error}</p>}

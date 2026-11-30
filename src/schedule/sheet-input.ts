@@ -109,8 +109,9 @@ export function unpinEffect(document: ScheduleDocument, taskId: string): Effect 
 /**
  * A predecessor or lag change from the sheet. A person changing what a task follows wants it to follow that, so the
  * edit always returns the task to dependency-driven scheduling (a pin is released). `prompt` says what will happen
- * first when the change releases a pin that moves the task, or turns any confirmed task tentative; otherwise it is
- * null and the edit can be applied at once. Throws `ScheduleError` when the engine refuses the change (a loop).
+ * first whenever the change releases a pin (even when the date happens to stay the same, since the task will then move
+ * with upstream changes) or turns any confirmed task tentative; otherwise it is null and the edit can be applied at
+ * once. Throws `ScheduleError` when the engine refuses the change (a loop).
  */
 export function linkEffect(document: ScheduleDocument, taskId: string, predecessorId: string | null, lagDays: number): { edit: ScheduleEdit; prompt: string | null } {
   const before = document.tasks.find((task) => task.taskId === taskId);
@@ -119,13 +120,14 @@ export function linkEffect(document: ScheduleDocument, taskId: string, predecess
   const after = applyScheduleEdit(document, edit);
   const moved = after.tasks.find((task) => task.taskId === taskId)!;
   const others = othersMadeTentative(document, after, taskId);
-  const releasesMovingPin = before.scheduleMode === 'pinned' && moved.start !== before.start;
+  const releasesPin = before.scheduleMode === 'pinned';
   const losesConfirmation = before.confirmed && !moved.confirmed;
-  if (!releasesMovingPin && !losesConfirmation && others.length === 0) return { edit, prompt: null };
+  if (!releasesPin && !losesConfirmation && others.length === 0) return { edit, prompt: null };
   const predecessor = predecessorId === null ? null : document.tasks.find((task) => task.taskId === predecessorId);
   const target = `${predecessor ? predecessorOptionLabel(predecessor) : 'Job start'}${lagDays === 0 ? '' : ` ${lagDays > 0 ? '+' : ''}${lagDays}d`}`;
   const lead = `Following ${target}${before.scheduleMode === 'pinned' ? ` releases the pin on ${shortDateLabel(before.pinnedStart)} and` : ''}`;
-  return { edit, prompt: describe(lead, before, moved, others) };
+  const release = releasesPin ? ` It will no longer hold a firm date: it moves whenever ${predecessor ? predecessor.name : 'the job start'} moves.` : '';
+  return { edit, prompt: `${describe(lead, before, moved, others)}${release}` };
 }
 
 /** Tasks that lose their date when the job start is cleared (pinned tasks and tasks behind them keep theirs). */
@@ -135,4 +137,39 @@ export function clearAnchorEffect(document: ScheduleDocument): { undated: number
   const undated = after.tasks.filter((task, index) => task.start === null && document.tasks[index]?.start != null).length;
   const othersTentative = taskMoves(document, after).filter((move) => move.madeTentative).map((move) => after.tasks.find((task) => task.taskId === move.taskId)!.name);
   return { undated, othersTentative };
+}
+
+/**
+ * A date field holds a change that is ready to save but not saved yet: a full date that differs from the saved one.
+ * The field then shows a Save button beside it, so a phone date picker that closes with the field still focused can
+ * be committed in one tap. Partial typing is never ready (see `pickedDate`), and nothing commits on its own.
+ */
+export function datePending(text: string, saved: string): boolean {
+  return text !== saved && pickedDate(text.trim());
+}
+
+/**
+ * The After picker while a predecessor change waits to be applied. `choice` is the picked task ID ('' for Job start).
+ * Picking again drops any open prompt, so Apply can only ever apply what the picker shows now.
+ */
+export type LinkDraft<P> = { choice: string; prompt: P | null };
+
+export function pickPredecessor<P>(draft: LinkDraft<P>, choice: string): LinkDraft<P> {
+  if (choice === draft.choice) return draft;
+  return { choice, prompt: null };
+}
+
+/** The predecessor a lag edit uses: the one showing in the picker, applied or not, so a lag never lands on a stale one. */
+export function lagPredecessor(draft: { choice: string }): string | null {
+  return draft.choice === '' ? null : draft.choice;
+}
+
+/**
+ * The optional job start on Start schedule. A native date input reports an empty value for a half-typed date, with
+ * `badInput` set, so an empty value is "no date" only when the input is not holding a half-typed one.
+ */
+export function startScheduleAnchor(text: string, badInput: boolean): Parsed<IsoDate | null> {
+  if (badInput) return { ok: false, message: 'Job start is not a full date. Finish the month, day and 4-digit year, or clear it to start without a date.' };
+  if (text.trim() === '') return { ok: true, value: null };
+  return parseDateText(text, 'Job start');
 }

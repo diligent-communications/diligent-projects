@@ -161,6 +161,23 @@
 
 /* A field whose text was not saved keeps it, marked, with its own message. */
 .field { display: block; min-width: 0; }
+/* A full, changed date not saved yet: the field is marked and a Save button sits right beside it. */
+.field.is-pending { display: flex; align-items: stretch; gap: 4px; }
+.field.is-pending > input { flex: 1 1 auto; min-width: 0; }
+.schedule-app input.is-pending { border-color: var(--s-tentative); box-shadow: inset 0 0 0 1px var(--s-tentative); }
+.field-save {
+  flex: 0 0 auto;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--s-ink);
+  background: var(--s-ink);
+  color: #fff;
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.field-save:focus-visible { outline: 2px solid var(--s-tentative); outline-offset: 1px; }
 .schedule-app input.is-invalid { border-color: var(--s-error); box-shadow: inset 0 0 0 1px var(--s-error); }
 .field-error { display: block; margin: 3px 0 0; padding: 3px 6px; font-size: 0.78rem; font-weight: 400; color: var(--s-error); background: var(--s-error-surface); overflow-wrap: anywhere; }
 
@@ -408,7 +425,7 @@
   .done-target { min-width: 44px; min-height: 44px; }
   .done-check { width: 28px !important; height: 28px; }
   .confirm-toggle { min-height: 48px; padding: 6px 10px 6px 6px; }
-  .pin-button, .row-button, .text-button { min-height: 44px; min-width: 44px; }
+  .pin-button, .row-button, .text-button, .field-save { min-height: 44px; min-width: 44px; }
   .view-switch button, .filter-toggle { min-height: 44px; }
   .anchor-field input { min-height: 44px; }
   .add-task { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -417,10 +434,12 @@
 
 /* Any touch screen, whatever its width: every control is at least 44px. */
 @media (pointer: coarse) {
-  .pin-button, .row-button, .text-button, .view-switch button { min-height: 44px; min-width: 44px; }
+  .pin-button, .row-button, .text-button, .view-switch button, .field-save { min-height: 44px; min-width: 44px; }
   .done-target { min-width: 44px; min-height: 44px; }
   .schedule-table input, .schedule-table select { min-height: 44px; }
-  .confirm-toggle, .filter-toggle, .anchor-field input { min-height: 44px; }
+  .filter-toggle, .anchor-field input { min-height: 44px; }
+  /* The confirm toggle is the row's main tap target: never smaller than in the narrow layout. */
+  .confirm-toggle { min-height: 48px; }
   .add-task input, .add-task select, .start-schedule input, .start-schedule select { min-height: 44px; }
 }
 

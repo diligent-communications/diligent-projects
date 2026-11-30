@@ -225,8 +225,21 @@ export function applySaveAccepted(
   };
 }
 
+/**
+ * True when an answer for `sentRequestId` still belongs to this record's save. A late answer (another tab settled the
+ * save, or a newer edit replaced it) must never touch the record.
+ */
+function answersPending(record: LocalSchedule, sentRequestId: string) {
+  return record.pending !== null && record.pending.requestId === sentRequestId;
+}
+
 /** 409 stale revision: nothing was written. Keep the device copy and show the server copy beside it. */
-export function applySaveConflict(record: LocalSchedule, server: { serverRevision: number; serverDocument: ScheduleDocument }): LocalSchedule {
+export function applySaveConflict(
+  record: LocalSchedule,
+  sentRequestId: string,
+  server: { serverRevision: number; serverDocument: ScheduleDocument },
+): LocalSchedule {
+  if (!answersPending(record, sentRequestId)) return record;
   return {
     ...record,
     pending: record.pending ? { ...record.pending, submitted: false } : null,
@@ -237,12 +250,15 @@ export function applySaveConflict(record: LocalSchedule, server: { serverRevisio
 }
 
 /** Any other refusal (bad input, reused requestId). Nothing was written and nothing is retried automatically. */
-export function applySaveRefused(record: LocalSchedule, refusal: { code: string; message: string }): LocalSchedule {
+export function applySaveRefused(record: LocalSchedule, sentRequestId: string, refusal: { code: string; message: string }): LocalSchedule {
+  if (!answersPending(record, sentRequestId)) return record;
   return { ...record, saveState: 'refused', retryScheduled: false, refusal };
 }
 
 /** No answer: the save may or may not have landed. */
-export function applySaveUnknown(record: LocalSchedule, options: { retryScheduled: boolean }): LocalSchedule {
+export function applySaveUnknown(record: LocalSchedule, sentRequestId: string, options: { retryScheduled: boolean }): LocalSchedule {
+  // Only the save still in flight becomes unknown. A settled or replaced save is left as it is.
+  if (!answersPending(record, sentRequestId) || (record.saveState !== 'sending' && record.saveState !== 'uncertain')) return record;
   return { ...record, saveState: 'uncertain', retryScheduled: options.retryScheduled };
 }
 
@@ -270,7 +286,7 @@ export function reconcileAfterUnknown(record: LocalSchedule, server: ServerSched
     // Not written and nothing else changed: resend the same request, same requestId and same body.
     return { ...record, pending: { ...pending, submitted: false }, saveState: 'local', retryScheduled: false };
   }
-  return applySaveConflict(record, { serverRevision: server.revision, serverDocument: server.document });
+  return applySaveConflict(record, pending.requestId, { serverRevision: server.revision, serverDocument: server.document });
 }
 
 /** Keep the device copy: send it as a new save on top of the server's revision. */

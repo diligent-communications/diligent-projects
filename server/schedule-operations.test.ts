@@ -255,7 +255,7 @@ test('regression: schedule.save makes a moved task tentative against the saved r
     // A device that moved the task and then re-confirmed it for the new date keeps the confirmation.
     const reconfirmed = structuredClone(moved.schedule);
     const again = reconfirmed.tasks.find((item) => item.taskId === 'slab')!;
-    Object.assign(again, { pinnedStart: '2027-05-10', start: '2027-05-10', finish: '2027-05-10', confirmed: true, confirmedForStart: '2027-05-10' });
+    Object.assign(again, { pinnedStart: '2027-05-10', start: '2027-05-10', finish: '2027-05-10', confirmed: true, confirmedForStart: '2027-05-10', confirmedForContact: again.assignedContact });
     const kept = ok(run('schedule.save', { jobId: 'SYN-JOB-1', baseRevision: 3, requestId: 'save-2', schedule: reconfirmed }));
     assert.deepEqual([task(kept, 'slab').start, task(kept, 'slab').confirmed, task(kept, 'slab').confirmedForStart], ['2027-05-10', true, '2027-05-10']);
     assert.equal(kept.moves.find((move) => move.taskId === 'slab')!.madeTentative, false);
@@ -264,6 +264,7 @@ test('regression: schedule.save makes a moved task tentative against the saved r
     const upstream = structuredClone(kept.schedule);
     upstream.tasks.find((item) => item.taskId === 'framing')!.confirmed = true;
     upstream.tasks.find((item) => item.taskId === 'framing')!.confirmedForStart = kept.schedule.tasks.find((item) => item.taskId === 'framing')!.start;
+    upstream.tasks.find((item) => item.taskId === 'framing')!.confirmedForContact = '';
     const withFraming = ok(run('schedule.save', { jobId: 'SYN-JOB-1', baseRevision: 4, requestId: 'save-3', schedule: upstream }));
     assert.equal(task(withFraming, 'framing').confirmed, true);
     const shifted = structuredClone(withFraming.schedule);
@@ -407,4 +408,35 @@ test('every app control named in the catalog exists on the Schedule screen', () 
     for (const needle of controls[operation.app] ?? []) assert.ok(screen.includes(needle), `${operation.name}: ${needle}`);
   }
   assert.ok(workspace.includes('Keep my copy') && workspace.includes('Use saved copy'));
+});
+
+test('regression: schedule.save makes a confirmed task tentative when its contractor is changed or cleared without a new confirmation', () => {
+  const { run, cleanup } = setup();
+  try {
+    ok(run('schedule.start', { jobId: 'SYN-JOB-1', requestId: 's', anchorDate: '2027-03-01' }));
+    ok(run('schedule.task.assign', { jobId: 'SYN-JOB-1', baseRevision: 1, requestId: 'a', taskId: 'slab', assignedContact: 'Sample Crew A' }));
+    const confirmed = ok(run('schedule.task.confirmation', { jobId: 'SYN-JOB-1', baseRevision: 2, requestId: 'c', taskId: 'slab', status: 'confirmed' }));
+    assert.deepEqual([task(confirmed, 'slab').confirmed, task(confirmed, 'slab').confirmedForContact], [true, 'Sample Crew A']);
+
+    // A whole-document write swaps contractor A for B and leaves confirmed: true with A's confirmation.
+    const swapped = structuredClone(confirmed.schedule);
+    swapped.tasks.find((item) => item.taskId === 'slab')!.assignedContact = 'Sample Crew B';
+    const toB = ok(run('schedule.save', { jobId: 'SYN-JOB-1', baseRevision: 3, requestId: 'save-b', schedule: swapped }, agent));
+    assert.deepEqual([task(toB, 'slab').assignedContact, task(toB, 'slab').confirmed, task(toB, 'slab').confirmedForContact], ['Sample Crew B', false, null]);
+
+    // Clearing the contractor the same way also makes it tentative.
+    const cleared = structuredClone(confirmed.schedule);
+    cleared.tasks.find((item) => item.taskId === 'slab')!.assignedContact = '';
+    const none = ok(run('schedule.save', { jobId: 'SYN-JOB-1', baseRevision: 4, requestId: 'save-none', schedule: cleared }, agent));
+    assert.deepEqual([task(none, 'slab').assignedContact, task(none, 'slab').confirmed], ['', false]);
+
+    // A device that reassigned offline and then had the new contractor confirm keeps that confirmation.
+    const reassigned = structuredClone(none.schedule);
+    const slab = reassigned.tasks.find((item) => item.taskId === 'slab')!;
+    Object.assign(slab, { assignedContact: 'Sample Crew C', confirmed: true, confirmedForStart: slab.start, confirmedForContact: 'Sample Crew C' });
+    const kept = ok(run('schedule.save', { jobId: 'SYN-JOB-1', baseRevision: 5, requestId: 'save-c', schedule: reassigned }));
+    assert.deepEqual([task(kept, 'slab').assignedContact, task(kept, 'slab').confirmed, task(kept, 'slab').confirmedForContact], ['Sample Crew C', true, 'Sample Crew C']);
+  } finally {
+    cleanup();
+  }
 });

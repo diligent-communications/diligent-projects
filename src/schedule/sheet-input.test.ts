@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { applyScheduleEdit } from './engine.ts';
 import { taskById } from './model.ts';
-import { clearAnchorEffect, linkEffect, newTaskId, parseDateText, parseDuration, parseLag, parseTaskName, pickedDate, unpinEffect } from './sheet-input.ts';
+import { clearAnchorEffect, datePending, lagPredecessor, linkEffect, newTaskId, parseDateText, parseDuration, parseLag, parseTaskName, pickedDate, pickPredecessor, startScheduleAnchor, unpinEffect, type LinkDraft } from './sheet-input.ts';
 import { defaultScheduleTemplateId, findScheduleTemplate, startFromTemplate } from './templates.ts';
 
 const fresh = () => startFromTemplate(findScheduleTemplate(defaultScheduleTemplateId)!, 'SYN-JOB-1', '2027-03-01');
@@ -66,7 +66,7 @@ test('regression: a sheet predecessor or lag change releases a pin and says firs
   assert.deepEqual(lag.edit, { kind: 'link', taskId: 'footings', predecessorId: 'excavation', lagDays: 1, scheduleMode: 'dependency' });
   assert.equal(
     lag.prompt,
-    'Following Excavation +1d releases the pin on Mon Mar 22 and moves Footings and inspection from Mon Mar 22 to Fri Mar 5 and makes it tentative. This task follows it and turns tentative: Foundation walls.',
+    'Following Excavation +1d releases the pin on Mon Mar 22 and moves Footings and inspection from Mon Mar 22 to Fri Mar 5 and makes it tentative. This task follows it and turns tentative: Foundation walls. It will no longer hold a firm date: it moves whenever Excavation moves.',
   );
   const applied = applyScheduleEdit(schedule, lag.edit);
   const footings = taskById(applied, 'footings');
@@ -100,4 +100,54 @@ test('clearing the job start counts only tasks that lose their date', () => {
   const effect = clearAnchorEffect(schedule);
   assert.equal(effect.undated, 2, 'site layout and excavation only');
   assert.deepEqual(effect.othersTentative, ['Excavation']);
+});
+
+test('regression: releasing a pin through a predecessor or lag change always asks first, even when the date stays the same', () => {
+  // Pin footings on the date its dependency already gives it: the link change keeps the date and costs no confirmation.
+  let schedule = fresh();
+  const calculated = taskById(schedule, 'footings').start!;
+  schedule = applyScheduleEdit(schedule, { kind: 'setScheduleMode', taskId: 'footings', scheduleMode: 'pinned' });
+  assert.equal(taskById(schedule, 'footings').pinnedStart, calculated);
+  const same = linkEffect(schedule, 'footings', 'excavation', 0);
+  assert.equal(taskById(applyScheduleEdit(schedule, same.edit), 'footings').start, calculated, 'the date does not move now');
+  assert.notEqual(same.prompt, null);
+  assert.match(same.prompt!, /releases the pin on .* keeps Footings and inspection on .*It will no longer hold a firm date: it moves whenever Excavation moves\./);
+  // The same link on a task that is not pinned applies at once.
+  assert.equal(linkEffect(fresh(), 'footings', 'excavation', 0).prompt, null);
+});
+
+test('regression: a full, changed date shows as ready to save; partial typing and the saved value do not', () => {
+  assert.equal(datePending('2027-03-25', '2027-03-12'), true);
+  assert.equal(datePending('2027-03-12', '2027-03-12'), false);
+  for (const partial of ['', '0202-03-25', '2027-02-30']) assert.equal(datePending(partial, '2027-03-12'), false, partial);
+  assert.equal(datePending('2027-03-25', ''), true, 'an undated task given a date');
+});
+
+test('regression: a lag edit uses the predecessor showing in the picker, and picking again drops an open prompt', () => {
+  let schedule = fresh();
+  schedule = applyScheduleEdit(schedule, { kind: 'moveStart', taskId: 'slab', start: '2027-05-03' });
+  let draft: LinkDraft<string> = { choice: taskById(schedule, 'slab').predecessorId ?? '', prompt: null };
+  // Pick a new predecessor and go straight to lag: the lag request carries the new predecessor, not the saved one.
+  draft = pickPredecessor(draft, 'excavation');
+  assert.equal(lagPredecessor(draft), 'excavation');
+  const effect = linkEffect(schedule, 'slab', lagPredecessor(draft), 2);
+  assert.deepEqual(effect.edit, { kind: 'link', taskId: 'slab', predecessorId: 'excavation', lagDays: 2, scheduleMode: 'dependency' });
+  // The pinned slab asks first; changing the picker while that prompt is open drops it.
+  assert.notEqual(effect.prompt, null);
+  draft = { ...draft, prompt: effect.prompt };
+  draft = pickPredecessor(draft, 'footings');
+  assert.deepEqual(draft, { choice: 'footings', prompt: null });
+  // Re-picking the same choice keeps the prompt.
+  const asked: LinkDraft<string> = { choice: 'footings', prompt: 'ask' };
+  assert.equal(pickPredecessor(asked, 'footings'), asked);
+  assert.equal(lagPredecessor({ choice: '' }), null, 'Job start');
+});
+
+test('regression: Start schedule refuses a half-typed job start instead of creating an undated schedule', () => {
+  const half = startScheduleAnchor('', true);
+  assert.equal(half.ok, false);
+  assert.match((half as { message: string }).message, /not a full date.*or clear it/);
+  assert.deepEqual(startScheduleAnchor('', false), { ok: true, value: null });
+  assert.deepEqual(startScheduleAnchor('2027-03-01', false), { ok: true, value: '2027-03-01' });
+  assert.equal(startScheduleAnchor('0202-03-01', false).ok, false);
 });

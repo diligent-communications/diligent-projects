@@ -77,13 +77,13 @@ export async function syncScheduleOnce(
   try {
     answer = await transport.save({ jobId: current.jobId, ...request });
   } catch {
-    access.set(applySaveUnknown(access.get(), { retryScheduled: options.retryScheduled }));
+    access.set(applySaveUnknown(access.get(), request.requestId, { retryScheduled: options.retryScheduled }));
     return 'unknown';
   }
   const latest = access.get();
   if (answer.kind === 'accepted') access.set(applySaveAccepted(latest, answer, options.newId));
-  else if (answer.kind === 'conflict') access.set(applySaveConflict(latest, answer));
-  else access.set(applySaveRefused(latest, { code: answer.code, message: answer.message }));
+  else if (answer.kind === 'conflict') access.set(applySaveConflict(latest, request.requestId, answer));
+  else access.set(applySaveRefused(latest, request.requestId, { code: answer.code, message: answer.message }));
   return 'sent';
 }
 
@@ -150,8 +150,15 @@ export function createScheduleSyncController(
   let again = false;
   let disposed = false;
 
-  // An answer that arrives after dispose is still recorded: the device must keep the truth about a save that left it.
-  const recordAccess: Access = { get: () => access.get()!, set: (next) => access.set(next) };
+  // An answer that arrives after dispose is dropped. The screen that owned this controller is gone, so its record may
+  // be stale: writing it would replace newer device edits. The stored record still says `sending`, which the next
+  // mount loads as `uncertain` and settles by check-then-retry.
+  const recordAccess: Access = {
+    get: () => access.get()!,
+    set: (next) => {
+      if (!disposed) access.set(next);
+    },
+  };
 
   const clearTimer = () => {
     if (timer !== null) timers.clearTimeout(timer);

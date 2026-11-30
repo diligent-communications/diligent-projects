@@ -422,3 +422,21 @@ test('regression: a calendar day never hides its tentative work behind three con
   assert.deepEqual(dayPreview(day.filter((one) => one.marker === 'confirmed')).shown.map((shown) => shown.taskId), ['a', 'b', 'c']);
   assert.deepEqual(dayPreview([entry('x', 'tentative')]), { shown: [entry('x', 'tentative')], hidden: 0, tentative: 1 });
 });
+
+test('regression: recalculate keeps a confirmation only for the contractor who confirmed', () => {
+  let schedule = applyScheduleEdit(fresh(), { kind: 'assign', taskId: 'excavation', assignedContact: 'Sample Crew A' });
+  schedule = applyScheduleEdit(schedule, { kind: 'setConfirmed', taskId: 'excavation', confirmed: true });
+  assert.equal(taskById(schedule, 'excavation').confirmedForContact, 'Sample Crew A');
+  // A whole document with a different contractor but the old confirmation: tentative.
+  const swapped = structuredClone(schedule);
+  taskById(swapped, 'excavation').assignedContact = 'Sample Crew B';
+  const b = taskById(recalculate(swapped), 'excavation');
+  assert.deepEqual([b.confirmed, b.confirmedForStart, b.confirmedForContact], [false, null, null]);
+  // Reassigned and confirmed by the new contractor: kept.
+  const reconfirmed = structuredClone(swapped);
+  taskById(reconfirmed, 'excavation').confirmedForContact = 'Sample Crew B';
+  assert.equal(taskById(recalculate(reconfirmed), 'excavation').confirmed, true);
+  // Unconfirming clears both records.
+  const off = taskById(applyScheduleEdit(schedule, { kind: 'setConfirmed', taskId: 'excavation', confirmed: false }), 'excavation');
+  assert.deepEqual([off.confirmedForStart, off.confirmedForContact], [null, null]);
+});

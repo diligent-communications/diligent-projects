@@ -246,7 +246,7 @@ test('regression: a sibling tab left on "Sending…" by a closed tab recovers af
 test('a refused save can be dropped for the saved copy', async () => {
   const { useServerAfterRefusal } = await import('./offline-draft.ts');
   const edited = editLocal(localFromServer('SYN-JOB-1', { revision: 3, document: base }), { kind: 'setDuration', taskId: 'slab', durationDays: 2 }, ids());
-  const refused = applySaveRefused(markSending(edited, 0), { code: 'invalid_schedule', message: 'Bad input.' });
+  const refused = applySaveRefused(markSending(edited, 0), edited.pending!.requestId, { code: 'invalid_schedule', message: 'Bad input.' });
   const saved = useServerAfterRefusal(refused, { revision: 4, document: base })!;
   assert.deepEqual([saved.saveState, saved.baseRevision, saved.pending, saved.refusal], ['synced', 4, null, null]);
   assert.equal(taskById(saved.document, 'slab').durationDays, taskById(base, 'slab').durationDays);
@@ -254,4 +254,46 @@ test('a refused save can be dropped for the saved copy', async () => {
   assert.equal(useServerAfterRefusal(refused, null), null);
   // Only from a refusal.
   assert.equal(useServerAfterRefusal(edited, null), edited);
+});
+
+test('regression: leaving Schedule while a save is in flight, then editing on the next mount, never loses the edit to the late failure', async () => {
+  const storage = createScheduleDraftStorage(null);
+  const newId = ids();
+  const first = editLocal(localFromServer('SYN-JOB-1', { revision: 1, document: base }), { kind: 'setDuration', taskId: 'slab', durationDays: 2 }, newId);
+  storage.save(first);
+  // The first mount's controller writes through to storage, like the workspace's setRecord.
+  let mountOne: LocalSchedule | null = first;
+  let failSave: (error: Error) => void = () => {};
+  const hanging: ScheduleTransport = {
+    save: () => new Promise<ScheduleSaveAnswer>((_resolve, reject) => (failSave = reject)),
+    read: () => Promise.reject(new Error('offline')),
+  };
+  const sync = createScheduleSyncController(
+    { get: () => mountOne, set: (next) => { mountOne = next; storage.save(next); } },
+    hanging,
+    { timers: manualTimers().timers, newId },
+  );
+  sync.kick();
+  await flush();
+  assert.equal(mountOne!.saveState, 'sending');
+  // Leave Schedule: the screen unmounts.
+  sync.dispose();
+
+  // Come back: the stored `sending` loads as uncertain; edit while offline.
+  const loaded = storage.load('SYN-JOB-1');
+  assert.equal(loaded.status, 'loaded');
+  const remounted = loaded.status === 'loaded' ? loaded.record : null;
+  assert.equal(remounted!.saveState, 'uncertain');
+  const edited = editLocal(remounted!, { kind: 'setDuration', taskId: 'roofing', durationDays: 7 }, newId);
+  storage.save(edited);
+
+  // The old request finally fails. Nothing from the disposed controller reaches storage.
+  failSave(new Error('timeout'));
+  await flush();
+  await flush();
+  const after = storage.load('SYN-JOB-1');
+  assert.equal(after.status, 'loaded');
+  const kept = after.status === 'loaded' ? after.record : null;
+  assert.equal(taskById(kept!.document, 'roofing').durationDays, 7, 'the newer edit is kept');
+  assert.equal(kept!.saveState, 'uncertain', 'still checked before anything is sent again');
 });

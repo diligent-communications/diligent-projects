@@ -41,6 +41,12 @@ export type ScheduleTask = {
    * again for the new date.
    */
   confirmedForStart: IsoDate | null;
+  /**
+   * The contractor who confirmed, or null while tentative. A task stays confirmed only while its assigned contractor is
+   * still this one, so reassigning or clearing the contractor (by any edit, device sync or agent save) makes it
+   * tentative until the new contractor confirms.
+   */
+  confirmedForContact: string | null;
   complete: boolean;
 };
 
@@ -237,6 +243,7 @@ export const taskKeys = [
   'assignedContact',
   'confirmed',
   'confirmedForStart',
+  'confirmedForContact',
   'complete',
 ] as const;
 
@@ -290,6 +297,9 @@ export function documentProblem(jobId: string, value: unknown): string | null {
     if (typeof task.assignedContact !== 'string' || task.assignedContact.length > maxContactLength) return `task ${id} assignedContact must be text up to ${maxContactLength} characters`;
     if (typeof task.confirmed !== 'boolean' || typeof task.complete !== 'boolean') return `task ${id} confirmed and complete must be true or false`;
     if (task.confirmedForStart !== null && !isIsoDate(task.confirmedForStart)) return `task ${id} confirmedForStart must be YYYY-MM-DD or null`;
+    if (task.confirmedForContact !== null && (typeof task.confirmedForContact !== 'string' || task.confirmedForContact.length > maxContactLength)) {
+      return `task ${id} confirmedForContact must be text up to ${maxContactLength} characters or null`;
+    }
     if (task.confirmed && task.start === null) return `task ${id} has no date, so it cannot be confirmed`;
   }
   return null;

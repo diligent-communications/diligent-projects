@@ -4,8 +4,9 @@
  *
  * Rescheduling rule: when a confirmed task's start date changes, directly or because an upstream task moved, the
  * task keeps its assigned contractor and becomes tentative (`confirmed = false`) until the new date is confirmed.
- * Each confirmed task records the start it was confirmed for (`confirmedForStart`), so the rule holds for any
- * document, including one sent whole by a device or an agent, without trusting the sender.
+ * Each confirmed task records the start it was confirmed for (`confirmedForStart`) and the contractor who confirmed
+ * (`confirmedForContact`), so the rule holds for any document, including one sent whole by a device or an agent,
+ * without trusting the sender: a different start, or a different or cleared contractor, makes the task tentative.
  */
 import {
   addWorkdays,
@@ -133,8 +134,13 @@ export function recalculate(document: ScheduleDocument): ScheduleDocument {
   for (const task of next.tasks) place(task);
 
   for (const task of next.tasks) {
-    if (task.confirmed && (task.start === null || task.confirmedForStart !== task.start)) task.confirmed = false;
-    if (!task.confirmed) task.confirmedForStart = null;
+    if (task.confirmed && (task.start === null || task.confirmedForStart !== task.start || task.confirmedForContact !== task.assignedContact)) {
+      task.confirmed = false;
+    }
+    if (!task.confirmed) {
+      task.confirmedForStart = null;
+      task.confirmedForContact = null;
+    }
   }
   return next;
 }
@@ -270,6 +276,7 @@ export function applyScheduleEdit(document: ScheduleDocument, edit: ScheduleEdit
       task.confirmed = edit.confirmed === true;
       // Confirmation is for this exact start. Any later move makes the task tentative again.
       task.confirmedForStart = task.confirmed ? task.start : null;
+      task.confirmedForContact = task.confirmed ? task.assignedContact : null;
       break;
     }
     case 'assign': {
@@ -282,6 +289,7 @@ export function applyScheduleEdit(document: ScheduleDocument, edit: ScheduleEdit
       if (assignedContact !== task.assignedContact) {
         task.confirmed = false;
         task.confirmedForStart = null;
+        task.confirmedForContact = null;
       }
       task.assignedContact = assignedContact;
       break;
@@ -318,6 +326,7 @@ export function applyScheduleEdit(document: ScheduleDocument, edit: ScheduleEdit
         assignedContact: '',
         confirmed: false,
         confirmedForStart: null,
+        confirmedForContact: null,
         complete: false,
       };
       // Keep phase order: a new task goes after the last task of its phase.

@@ -73,7 +73,7 @@ test('a stale save keeps device edits and shows the saved copy beside them', () 
   record = editLocal(record, { kind: 'setConfirmed', taskId: 'site-layout', confirmed: true }, newId);
   record = markSending(record);
   const server = applyScheduleEdit(base, { kind: 'assign', taskId: 'site-layout', assignedContact: 'Sample Survey' });
-  record = applySaveConflict(record, { serverRevision: 5, serverDocument: server });
+  record = applySaveConflict(record, 'req-1', { serverRevision: 5, serverDocument: server });
   assert.equal(record.saveState, 'conflict');
   assert.equal(taskById(record.document, 'site-layout').confirmed, true);
   assert.equal(nextSave(record), null);
@@ -98,10 +98,10 @@ test('unknown save outcome: read first, converge when it landed, never resend bl
   record = editLocal(record, { kind: 'moveStart', taskId: 'framing', start: '2027-04-05' }, newId);
   record = markSending(record);
   const sent = record.pending!.document;
-  record = applySaveUnknown(record, { retryScheduled: false });
+  record = applySaveUnknown(record, 'req-1', { retryScheduled: false });
   assert.equal(nextSave(record), null, 'no resend before the server is read');
   assert.equal(scheduleSaveText(record), 'The last save was not confirmed. Your edits are on this device. Reconnect to check whether it saved.');
-  assert.match(scheduleSaveText(applySaveUnknown(record, { retryScheduled: true })), /will check the server again shortly/);
+  assert.match(scheduleSaveText(applySaveUnknown(record, 'req-1', { retryScheduled: true })), /will check the server again shortly/);
   // Coalesce edits while held.
   record = editLocal(record, { kind: 'setDuration', taskId: 'roofing', durationDays: 5 }, newId);
   assert.equal(record.pending!.document, sent);
@@ -134,7 +134,7 @@ test('landed write with no later device edits adopts the newest server copy', ()
   const newId = ids();
   let record = localFromServer('SYN-JOB-1', { revision: 2, document: base });
   record = editLocal(record, { kind: 'setDuration', taskId: 'slab', durationDays: 2 }, newId);
-  record = applySaveUnknown(markSending(record), { retryScheduled: true });
+  record = applySaveUnknown(markSending(record), 'req-1', { retryScheduled: true });
   const later = applyScheduleEdit(record.pending!.document, { kind: 'assign', taskId: 'slab', assignedContact: 'Sample Concrete' });
   const settled = reconcileAfterUnknown(record, { revision: 4, document: later, history: [{ requestId: 'req-1', revision: 3 }, { requestId: 'other', revision: 4 }] }, newId);
   assert.equal(settled.saveState, 'synced');
@@ -146,7 +146,7 @@ test('a refused save is kept on the device and not retried', () => {
   const newId = ids();
   let record = localFromServer('SYN-JOB-1', { revision: 1, document: base });
   record = editLocal(record, { kind: 'setDuration', taskId: 'slab', durationDays: 2 }, newId);
-  record = applySaveRefused(markSending(record), { code: 'request_id_reused', message: 'This requestId was already used for a different request.' });
+  record = applySaveRefused(markSending(record), record.pending!.requestId, { code: 'request_id_reused', message: 'This requestId was already used for a different request.' });
   assert.equal(nextSave(record), null);
   assert.equal(record.retryScheduled, false);
   assert.match(scheduleSaveText(record), /refused this save: This requestId was already used for a different request\. Your edits are still on this device\./);
@@ -157,7 +157,7 @@ test('regression: a refused save recovers on the next edit with a fresh requestI
   const newId = ids();
   let record = localFromServer('SYN-JOB-1', { revision: 1, document: base });
   record = editLocal(record, { kind: 'setDuration', taskId: 'slab', durationDays: 2 }, newId);
-  record = applySaveRefused(markSending(record), { code: 'invalid_input', message: 'schedule: bad.' });
+  record = applySaveRefused(markSending(record), record.pending!.requestId, { code: 'invalid_input', message: 'schedule: bad.' });
   assert.equal(record.saveState, 'refused');
   assert.equal(nextSave(record), null);
   record = editLocal(record, { kind: 'setDuration', taskId: 'slab', durationDays: 3 }, newId);
@@ -178,7 +178,7 @@ test('regression: Send again after a refusal uses a new requestId without anothe
   const newId = ids();
   let record = localFromServer('SYN-JOB-1', { revision: 1, document: base });
   record = editLocal(record, { kind: 'setDuration', taskId: 'slab', durationDays: 2 }, newId);
-  record = applySaveRefused(markSending(record), { code: 'request_id_reused', message: 'reused.' });
+  record = applySaveRefused(markSending(record), record.pending!.requestId, { code: 'request_id_reused', message: 'reused.' });
   const retried = retryAfterRefusal(record, newId);
   assert.equal(retried.saveState, 'local');
   assert.equal(nextSave(retried)!.requestId, 'req-2');
@@ -190,7 +190,7 @@ test('regression: after an unknown outcome is reconciled, a new edit gets a new 
   const newId = ids();
   let record = localFromServer('SYN-JOB-1', { revision: 7, document: base });
   record = editLocal(record, { kind: 'setDuration', taskId: 'framing', durationDays: 9 }, newId);
-  record = applySaveUnknown(markSending(record), { retryScheduled: true });
+  record = applySaveUnknown(markSending(record), 'req-1', { retryScheduled: true });
   const sentBody = structuredClone(record.pending!.document);
   record = reconcileAfterUnknown(record, { revision: 7, document: base, history: [] }, newId);
   assert.equal(record.saveState, 'local');
@@ -243,4 +243,36 @@ test('regression: a stale sending record from a closed tab becomes uncertain onl
   // No time on it (an older stored record) or Check now (lease 0): recovered at once.
   assert.equal(recoverStaleSending({ ...sending, sendingAt: undefined }, 1_001, 30_000).saveState, 'uncertain');
   assert.equal(recoverStaleSending(sending, 0, 0).saveState, 'uncertain');
+});
+
+test('regression: a late unknown answer never touches a draft another tab already settled or a newer edit replaced', () => {
+  const newId = ids();
+  const sending = markSending(editLocal(localFromServer('SYN-JOB-1', { revision: 1, document: base }), { kind: 'setDuration', taskId: 'slab', durationDays: 2 }, newId));
+  // Another tab found the save landed and settled the draft.
+  const settled = reconcileAfterUnknown({ ...sending, saveState: 'uncertain' }, { revision: 2, document: sending.pending!.document, history: [{ requestId: 'req-1', revision: 2 }] }, newId);
+  assert.equal(settled.saveState, 'synced');
+  assert.equal(applySaveUnknown(settled, 'req-1', { retryScheduled: true }), settled);
+  // That tab then made a new edit (new requestId, not sent yet).
+  const newer = editLocal(settled, { kind: 'setDuration', taskId: 'roofing', durationDays: 6 }, newId);
+  assert.equal(newer.pending!.requestId, 'req-2');
+  assert.equal(applySaveUnknown(newer, 'req-1', { retryScheduled: true }), newer);
+  assert.equal(newer.saveState, 'local');
+  assert.equal(newer.pending!.submitted, false);
+});
+
+test('regression: a late conflict or refusal never reopens a settled draft or marks a newer edit', () => {
+  const newId = ids();
+  const sending = markSending(editLocal(localFromServer('SYN-JOB-1', { revision: 1, document: base }), { kind: 'setDuration', taskId: 'slab', durationDays: 2 }, newId));
+  const settled = applySaveAccepted(sending, { requestId: 'req-1', revision: 2, schedule: sending.pending!.document }, newId);
+  const other = applyScheduleEdit(base, { kind: 'setDuration', taskId: 'framing', durationDays: 9 });
+  assert.equal(applySaveConflict(settled, 'req-1', { serverRevision: 3, serverDocument: other }), settled);
+  assert.equal(applySaveRefused(settled, 'req-1', { code: 'invalid_input', message: 'late.' }), settled);
+  const newer = editLocal(settled, { kind: 'setDuration', taskId: 'roofing', durationDays: 6 }, newId);
+  assert.equal(applySaveConflict(newer, 'req-1', { serverRevision: 3, serverDocument: other }), newer);
+  assert.equal(applySaveRefused(newer, 'req-1', { code: 'invalid_input', message: 'late.' }), newer);
+  // The answer for the save actually in flight still applies.
+  const inFlight = markSending(newer);
+  assert.equal(applySaveConflict(inFlight, 'req-2', { serverRevision: 3, serverDocument: other }).saveState, 'conflict');
+  assert.equal(applySaveRefused(inFlight, 'req-2', { code: 'invalid_input', message: 'bad.' }).saveState, 'refused');
+  assert.equal(applySaveUnknown(inFlight, 'req-2', { retryScheduled: false }).saveState, 'uncertain');
 });
