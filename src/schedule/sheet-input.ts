@@ -159,11 +159,42 @@ export function datePending(text: string, saved: string): boolean {
  * field while the prompt is open. Picking again drops any open prompt, so Apply can only ever apply what the picker
  * shows now, but keeps the typed lag, so it is applied with the new predecessor instead of silently reverting.
  */
-export type LinkDraft<P> = { choice: string; prompt: P | null; lag?: number | null };
+/** `reset` counts Cancels, so the lag field drops typed text even when the saved lag it shows did not change. */
+export type LinkDraft<P> = { choice: string; prompt: P | null; lag?: number | null; reset?: number };
 
 export function pickPredecessor<P>(draft: LinkDraft<P>, choice: string): LinkDraft<P> {
   if (choice === draft.choice) return draft;
-  return { choice, prompt: null, lag: draft.lag ?? null };
+  return { choice, prompt: null, lag: draft.lag ?? null, ...(draft.reset === undefined ? {} : { reset: draft.reset }) };
+}
+
+/** Cancel a pending link change: the saved predecessor and lag come back, and the lag field drops any typed text. */
+export function cancelLink<P>(draft: LinkDraft<P>, savedChoice: string): LinkDraft<P> {
+  return { choice: savedChoice, prompt: null, lag: null, reset: (draft.reset ?? 0) + 1 };
+}
+
+/**
+ * The text a committing field shows after its saved value or reset count changes: the saved value when either
+ * changed, otherwise the text the person typed.
+ */
+export function syncedFieldText(
+  text: string,
+  previous: { value: string; reset: number },
+  next: { value: string; reset: number },
+): string {
+  return previous.value !== next.value || previous.reset !== next.reset ? next.value : text;
+}
+
+/** Whether leaving a field has nothing to save: the text matches the saved value and no half-typed date is held. */
+export function fieldUnchanged(text: string, value: string, badInput: boolean): boolean {
+  return text === value && !badInput;
+}
+
+/**
+ * Put the saved value back into the input element itself. A blank date field holding a half-typed date already
+ * reads as '' to React, so setting the text alone would leave the partial date showing.
+ */
+export function resetNativeInput(element: { value: string } | null, value: string): void {
+  if (element) element.value = value;
 }
 
 /** The lag a link change uses and the lag field shows: a typed one still waiting, otherwise the saved lag. */

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { applyScheduleEdit } from './engine.ts';
 import { taskById } from './model.ts';
-import { clearAnchorEffect, datePending, draftLag, lagPredecessor, linkEffect, linkPending, newTaskId, parseDateText, parseDuration, parseLag, parseTaskName, pickedDate, pickPredecessor, startScheduleAnchor, unpinEffect, type LinkDraft } from './sheet-input.ts';
+import { cancelLink, clearAnchorEffect, datePending, draftLag, fieldUnchanged, lagPredecessor, linkEffect, linkPending, newTaskId, parseDateText, parseDuration, parseLag, parseTaskName, pickedDate, pickPredecessor, resetNativeInput, startScheduleAnchor, syncedFieldText, unpinEffect, type LinkDraft } from './sheet-input.ts';
 import { defaultScheduleTemplateId, findScheduleTemplate, startFromTemplate } from './templates.ts';
 
 const fresh = () => startFromTemplate(findScheduleTemplate(defaultScheduleTemplateId)!, 'SYN-JOB-1', '2027-03-01');
@@ -184,4 +184,42 @@ test('regression: an empty date field holding a half-typed date is refused, not 
   assert.match((partial as { message: string }).message, /Job start is not a full date/);
   assert.equal(parseDateText('', 'Start').ok, false, 'a blank date is still refused');
   assert.deepEqual(parseDateText('2027-03-01', 'Start', false), { ok: true, value: '2027-03-01' });
+});
+
+test('regression: Cancel on a pending After change drops a typed lag, so leaving the lag field later commits nothing', () => {
+  const schedule = fresh();
+  const slab = taskById(schedule, 'slab');
+  const saved = slab.predecessorId ?? '';
+  const savedLag = String(slab.lagDays);
+  // Pick a different After: Apply and Cancel appear.
+  let draft: LinkDraft<string> = { choice: saved, prompt: null };
+  draft = pickPredecessor(draft, 'excavation');
+  assert.equal(linkPending(draft, saved, slab.lagDays), true);
+  // Type a lag in the lag field without pressing Enter: it is the field's own text, not yet in the draft.
+  let field = { text: '5', synced: { value: String(draftLag(draft, slab.lagDays)), reset: draft.reset ?? 0 } };
+  assert.equal(fieldUnchanged(field.text, field.synced.value, false), false, 'leaving now would commit the typed lag');
+  // Click Cancel. The saved lag the field shows is unchanged, so only the reset count tells the field to drop its text.
+  draft = cancelLink(draft, saved);
+  assert.equal(draft.choice, saved);
+  assert.equal(linkPending(draft, saved, slab.lagDays), false);
+  const next = { value: String(draftLag(draft, slab.lagDays)), reset: draft.reset ?? 0 };
+  assert.equal(next.value, field.synced.value, 'the saved lag shown did not change');
+  field = { text: syncedFieldText(field.text, field.synced, next), synced: next };
+  assert.equal(field.text, savedLag);
+  // Leaving the lag field now has nothing to commit.
+  assert.equal(fieldUnchanged(field.text, field.synced.value, false), true);
+  // A later pick keeps the reset count, so the field does not reset again on its own.
+  assert.equal(pickPredecessor(draft, 'excavation').reset, draft.reset);
+  assert.equal(syncedFieldText('7', next, { ...next }), '7', 'typed text stays when nothing changed');
+});
+
+test('regression: Put it back and Escape clear a half-typed date from a blank date field', () => {
+  // A blank date field holding a half-typed date reads as '' to React, so the element itself must be reset.
+  const element = { value: '2027-03-' };
+  resetNativeInput(element, '');
+  assert.equal(element.value, '');
+  resetNativeInput(null, '');
+  const dated = { value: '' };
+  resetNativeInput(dated, '2027-03-01');
+  assert.equal(dated.value, '2027-03-01');
 });

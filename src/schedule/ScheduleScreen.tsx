@@ -3,9 +3,11 @@ import { dependencyText, needsConfirmation, predecessorOptionLabel, scheduleSumm
 import { ScheduleError, shortDateLabel, type IsoDate, type ScheduleDocument, type ScheduleTask } from './model';
 import { ScheduleCalendar } from './ScheduleCalendar';
 import {
+  cancelLink,
   clearAnchorEffect,
   datePending,
   draftLag,
+  fieldUnchanged,
   lagPredecessor,
   linkEffect,
   linkPending,
@@ -15,7 +17,9 @@ import {
   parseLag,
   parseTaskName,
   pickPredecessor,
+  resetNativeInput,
   startScheduleAnchor,
+  syncedFieldText,
   unpinEffect,
   type LinkDraft,
   type Parsed,
@@ -35,6 +39,7 @@ type TryEdit = (edit: ScheduleEdit) => string | null;
  * A date field holding a full, changed date shows a Save button under it (never beside it, so the whole date stays
  * readable), and a phone date picker that closes with the field still focused can be saved in one tap.
  * An empty date field holding a half-typed date (`validity.badInput`) is refused with a message, not read as unchanged.
+ * A change to `resetKey` (a Cancel elsewhere) drops typed text even when the saved value is the same.
  */
 function CommitField<T>({
   value,
@@ -46,8 +51,10 @@ function CommitField<T>({
   min,
   inputMode,
   savedLabel,
+  resetKey = 0,
 }: {
   value: string;
+  resetKey?: number;
   parse: (text: string, state: { badInput: boolean }) => Parsed<T>;
   onCommit: (parsed: T) => string | null;
   label: string;
@@ -62,14 +69,19 @@ function CommitField<T>({
   const [error, setError] = useState('');
   const errorId = useId();
   const input = useRef<HTMLInputElement>(null);
+  const synced = useRef({ value, reset: resetKey });
   useEffect(() => {
-    setText(value);
+    const previous = synced.current;
+    const next = { value, reset: resetKey };
+    synced.current = next;
+    setText((current) => syncedFieldText(current, previous, next));
+    if (previous.reset !== next.reset) resetNativeInput(input.current, value);
     setError('');
-  }, [value]);
+  }, [value, resetKey]);
   const commit = () => {
     // A half-typed date reads as empty, so an empty field with badInput is not "unchanged".
     const badInput = type === 'date' && input.current?.validity.badInput === true;
-    if (text === value && !badInput) {
+    if (fieldUnchanged(text, value, badInput)) {
       setError('');
       return;
     }
@@ -87,6 +99,8 @@ function CommitField<T>({
     setText(value);
   };
   const restore = () => {
+    // Clear a half-typed date from the element too: React's text may already equal the blank saved value.
+    resetNativeInput(input.current, value);
     setText(value);
     setError('');
   };
@@ -243,7 +257,7 @@ function LinkControl({ schedule, task, options, rowEdit }: { schedule: ScheduleD
   const saved = task.predecessorId ?? '';
   const [draft, setDraft] = useState<LinkDraft<{ text: string; edit: ScheduleEdit }>>({ choice: saved, prompt: null });
   const { choice, prompt } = draft;
-  const setChoice = (next: string) => setDraft({ choice: next, prompt: null });
+  const setChoice = (next: string) => setDraft((current) => ({ choice: next, prompt: null, reset: current.reset }));
   const setPrompt = (next: { text: string; edit: ScheduleEdit } | null) => setDraft((current) => ({ ...current, prompt: next }));
   // A typed lag waiting on a prompt stays in the lag field and carries across a new predecessor pick.
   const lag = draftLag(draft, task.lagDays);
@@ -252,7 +266,7 @@ function LinkControl({ schedule, task, options, rowEdit }: { schedule: ScheduleD
   const wrap = useRef<HTMLSpanElement>(null);
   const errorId = useId();
   useEffect(() => {
-    setDraft({ choice: saved, prompt: null });
+    setDraft((current) => ({ choice: saved, prompt: null, reset: current.reset }));
   }, [saved, task.lagDays, task.scheduleMode]);
 
   /** Returns a refusal for the control that asked, or null when applied or waiting for the person to agree. */
@@ -278,7 +292,8 @@ function LinkControl({ schedule, task, options, rowEdit }: { schedule: ScheduleD
     if (refusal) setChoice(saved);
   };
   const cancel = () => {
-    setChoice(saved);
+    // Also drops a lag typed but not committed, so leaving the lag field later cannot apply it.
+    setDraft((current) => cancelLink(current, saved));
     setError('');
   };
   const chosen = options.find((option) => option.taskId === choice);
@@ -313,6 +328,7 @@ function LinkControl({ schedule, task, options, rowEdit }: { schedule: ScheduleD
         inputMode="numeric"
         className="lag-input"
         value={String(lag)}
+        resetKey={draft.reset ?? 0}
         parse={parseLag}
         // The predecessor showing in the picker, applied or not, so the new lag never lands on the old one.
         onCommit={(lagDays) => request(lagPredecessor(draft), lagDays)}

@@ -9,6 +9,8 @@
  *   later save manages to move it: a save never writes over it.
  * - When the browser gives no usable storage (private mode, blocked site data, quota), the draft falls back to memory
  *   and says so: `durable` is false and the screen tells the person edits will not survive a reload.
+ * - When storage can be read but not written (full, or read-only), a draft already on the device is still read and
+ *   shown; new edits are kept in memory over it, the stored entry is left untouched, and `durable` is false.
  * - Other tabs of the same app see each other's writes through the browser `storage` event.
  */
 import { documentProblem, isScheduleId, type ScheduleDocument } from './model.ts';
@@ -104,6 +106,19 @@ function memoryStorage(): KeyValueStorage {
   };
 }
 
+/**
+ * Reads come from memory first, then from `backing`; writes and removals stay in memory, so the stored entries are
+ * read but never changed.
+ */
+function readThroughMemory(backing: KeyValueStorage): KeyValueStorage {
+  const values = new Map<string, string | null>();
+  return {
+    getItem: (key) => (values.has(key) ? values.get(key)! : backing.getItem(key)),
+    setItem: (key, value) => void values.set(key, value),
+    removeItem: (key) => void values.set(key, null),
+  };
+}
+
 type StorageEvents = {
   addEventListener: (type: 'storage', listener: (event: { key: string | null; newValue: string | null }) => void) => void;
   removeEventListener: (type: 'storage', listener: (event: { key: string | null; newValue: string | null }) => void) => void;
@@ -114,10 +129,10 @@ type StorageEvents = {
  */
 export function createScheduleDraftStorage(
   backing: KeyValueStorage | null,
-  options: { events?: StorageEvents; now?: () => string } = {},
+  options: { events?: StorageEvents; now?: () => string; readOnly?: boolean } = {},
 ): ScheduleDraftStorage {
-  const durable = backing !== null;
-  const store = backing ?? memoryStorage();
+  const durable = backing !== null && !options.readOnly;
+  const store = backing === null ? memoryStorage() : options.readOnly ? readThroughMemory(backing) : backing;
   const now = options.now ?? (() => new Date().toISOString());
   /** Keys holding an unreadable entry that could not be copied aside. Writing there would destroy it. */
   const held = new Set<string>();
@@ -215,18 +230,39 @@ export function createScheduleDraftStorage(
   };
 }
 
-/** `localStorage` when this browser allows writing to it, otherwise memory only. */
-export function browserScheduleDraftStorage(): ScheduleDraftStorage {
-  let backing: KeyValueStorage | null = null;
+/**
+ * Draft storage over a browser `Storage`. Writable: used directly. Readable but not writable (full, read-only): its
+ * existing entries are still read, new edits stay in memory and `durable` is false. Neither, or absent: memory only.
+ */
+export function deviceScheduleDraftStorage(
+  candidate: KeyValueStorage | null,
+  options: { events?: StorageEvents; now?: () => string } = {},
+): ScheduleDraftStorage {
+  if (candidate === null) return createScheduleDraftStorage(null, options);
+  const probe = `${prefix}probe`;
   try {
-    const candidate = globalThis.localStorage;
-    const probe = `${prefix}probe`;
     candidate.setItem(probe, '1');
     candidate.removeItem(probe);
-    backing = candidate;
+    return createScheduleDraftStorage(candidate, options);
   } catch {
-    backing = null;
+    // Not writable; check whether it can still be read.
+  }
+  try {
+    candidate.getItem(probe);
+  } catch {
+    return createScheduleDraftStorage(null, options);
+  }
+  return createScheduleDraftStorage(candidate, { ...options, readOnly: true });
+}
+
+/** `localStorage` when this browser allows it (read-only when it cannot be written), otherwise memory only. */
+export function browserScheduleDraftStorage(): ScheduleDraftStorage {
+  let candidate: KeyValueStorage | null = null;
+  try {
+    candidate = globalThis.localStorage ?? null;
+  } catch {
+    candidate = null;
   }
   const events = typeof window === 'undefined' ? undefined : (window as unknown as StorageEvents);
-  return createScheduleDraftStorage(backing, { events });
+  return deviceScheduleDraftStorage(candidate, { events });
 }

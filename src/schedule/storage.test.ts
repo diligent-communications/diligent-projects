@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { ScheduleDocument } from './model.ts';
 import { editLocal, keepDeviceCopy, localFromServer, markSending, nextSave, type LocalSchedule, type ServerSchedule } from './offline-draft.ts';
-import { createScheduleDraftStorage, scheduleDraftKey, type KeyValueStorage } from './storage.ts';
+import { createScheduleDraftStorage, deviceScheduleDraftStorage, scheduleDraftKey, type KeyValueStorage } from './storage.ts';
 import { openScheduleDraft, syncScheduleOnce, type ScheduleSaveAnswer, type ScheduleTransport } from './sync.ts';
 import { scheduleTemplates, startFromTemplate } from './templates.ts';
 
@@ -85,6 +85,52 @@ test('without usable storage the draft lives in memory and says so; a failed wri
     removeItem: () => {},
   });
   assert.equal(full.save(edited()), false);
+});
+
+test('regression: storage that can be read but not written still shows the draft already on the device', () => {
+  const { values, backing } = mapStorage();
+  const record = edited(3);
+  createScheduleDraftStorage(backing).save(record);
+  const stored = values.get(scheduleDraftKey('SYN-JOB-1'));
+  // Now full (or read-only): every write throws, reads still work.
+  const full: KeyValueStorage = {
+    getItem: backing.getItem,
+    setItem: () => {
+      throw new Error('QuotaExceededError');
+    },
+    removeItem: () => {
+      throw new Error('blocked');
+    },
+  };
+  const storage = deviceScheduleDraftStorage(full);
+  assert.equal(storage.durable, false);
+  const loaded = storage.load('SYN-JOB-1');
+  assert.equal(loaded.status, 'loaded');
+  assert.deepEqual((loaded as { record: LocalSchedule }).record, record);
+  // New edits are kept in memory over it; the stored entry is never changed.
+  const next = editLocal(record, { kind: 'setDuration', taskId: 'slab', durationDays: 4 }, ids());
+  assert.equal(storage.save(next), true);
+  assert.deepEqual((storage.load('SYN-JOB-1') as { record: LocalSchedule }).record, next);
+  storage.remove('SYN-JOB-1');
+  assert.equal(storage.load('SYN-JOB-1').status, 'none');
+  assert.equal(values.get(scheduleDraftKey('SYN-JOB-1')), stored);
+  // The screen says the device copy is shown but new edits cannot be saved to it.
+  const opened = openScheduleDraft(deviceScheduleDraftStorage(full), 'SYN-JOB-1', null, 'unknown');
+  assert.deepEqual(opened.record, record);
+  assert.equal(opened.notice?.tone, 'warning');
+  assert.match(opened.notice!.text, /copy already on this device is shown, but new edits cannot be saved/);
+  // Storage that cannot be read either falls back to memory only.
+  const blocked = deviceScheduleDraftStorage({
+    getItem: () => {
+      throw new Error('SecurityError');
+    },
+    setItem: full.setItem,
+    removeItem: full.removeItem,
+  });
+  assert.equal(blocked.durable, false);
+  assert.equal(blocked.load('SYN-JOB-1').status, 'none');
+  // Writable storage is used directly.
+  assert.equal(deviceScheduleDraftStorage(backing).durable, true);
 });
 
 test('another tab writing the same job is delivered to subscribers', () => {

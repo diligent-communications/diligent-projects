@@ -153,7 +153,8 @@ export function openScheduleDraft(
         ? { tone: 'warning', text: `A damaged device draft could not be copied aside (storage is full or blocked), so it was left in place, not deleted. This device will not keep a copy of this schedule until it can be set aside; ${shown}.` }
         : { tone: 'warning', text: `The copy kept on this device could not be read. It was set aside, not deleted, and ${shown}.` };
   } else if (!storage.durable) {
-    notice = { tone: 'warning', text: 'This browser is not letting the app keep a copy on this device. Edits will be lost if the page is closed before they are sent.' };
+    const kept = loaded.status === 'loaded' ? ' The copy already on this device is shown, but new edits cannot be saved to it.' : '';
+    notice = { tone: 'warning', text: `This browser is not letting the app save to this device.${kept} Edits will be lost if the page is closed before they are sent.` };
   }
   return { record, loaded, knownEmpty: record === null && serverState === 'read', persisted, notice };
 }
