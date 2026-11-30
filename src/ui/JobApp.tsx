@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import templateData from '../estimate/template.json';
 import { deriveDraft, freezeTemplate, type EstimateDraft, type EstimateTemplate } from '../estimate/model';
-import { deleteFile, listJobIds, loadFile, loadRecord, saveFile } from '../jobs/browser-store';
+import { listJobIds, loadFile, loadRecord, saveFile } from '../jobs/browser-store';
+import { mergeDocumentSync } from '../jobs/record-save';
 import { maxDocumentBytes } from '../jobs/limits';
-import { flushJob, persistRecord, sha256Bytes } from '../jobs/sync';
+import { fetchServerDocument, flushJob, persistRecord, recordNeedsSync, removeSavedDocument, sha256Bytes } from '../jobs/sync';
 import { pinSavedRevision, previewStatusText } from '../jobs/packet';
-import { draftStatusText, keepBrowserCopy, saveStatusText, snapshotDifferences, useOtherCopy, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
+import { adoptTabRecord, draftStatusText, keepBrowserCopy, saveStatusText, snapshotDifferences, useOtherTab, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
 import { EstimateScreen } from './EstimateScreen';
 import { PacketPreview } from './PacketPreview';
 
@@ -39,11 +40,28 @@ function emptyRecord(): LocalRecord {
     tabNotice: null,
     saveState: 'local',
     documentSync: {},
+    documentLocal: {},
     pinnedPreview: null,
     localRevision: 0,
     stored: false,
     browserSaveError: false,
   };
+}
+
+function inlinePreview(mediaType: string): 'text' | 'image' | 'download' {
+  if (mediaType === 'image/svg+xml' || mediaType === 'text/html' || mediaType === 'application/xhtml+xml' || mediaType === 'text/xml' || mediaType === 'application/xml') return 'download';
+  if (mediaType.startsWith('image/')) return 'image';
+  if (mediaType === 'text/plain' || mediaType === 'application/json') return 'text';
+  return 'download';
+}
+
+function documentPlace(record: LocalRecord, documentId: string) {
+  const local = record.documentLocal?.[documentId] === true;
+  const state = record.documentSync[documentId];
+  if (local && state === 'server') return 'In this browser and the local API';
+  if (state === 'server') return 'On the local API';
+  if (state === 'missing') return 'Not in this browser';
+  return 'In this browser';
 }
 
 function canPin(record: LocalRecord) {
@@ -62,6 +80,7 @@ export function JobApp() {
   const [fileError, setFileError] = useState('');
   const [storeError, setStoreError] = useState('');
   const recordRef = useRef<LocalRecord | null>(null);
+  const commitSerial = useRef(0);
   recordRef.current = record;
 
   useEffect(() => {
@@ -89,12 +108,7 @@ export function JobApp() {
       void loadRecord(jobId).then((stored) => {
         const live = recordRef.current;
         if (!stored || !live || stored.localRevision <= live.localRevision) return;
-        if (live.stored && !live.pending && !live.browserSaveError) {
-          recordRef.current = stored;
-          setRecord(stored);
-          return;
-        }
-        const next = { ...live, tabNotice: { localRevision: stored.localRevision, snapshot: stored.snapshot } };
+        const next = adoptTabRecord(live, stored);
         recordRef.current = next;
         setRecord(next);
       }).catch(() => {
@@ -105,25 +119,25 @@ export function JobApp() {
   }, []);
 
   useEffect(() => {
-    if (!record) return;
-    const needsNetwork = record.baseRevision == null
-      || record.pending != null
-      || record.snapshot.documents.some((document) => record.documentSync[document.id] !== 'server');
-    if (!needsNetwork || record.saveState === 'offline' || record.saveState === 'conflict' || record.saveState === 'damaged' || record.tabNotice) return undefined;
+    if (!record || !recordNeedsSync(record)) return undefined;
     const timer = window.setTimeout(() => {
       void flushJob(jobId).then((next) => {
         if (!next) return;
         setRecord((current) => {
-          if (!current || next.localRevision >= current.localRevision) {
+          if (!current) return next;
+          if (!current.conflict && next.conflict && current.localRevision >= next.localRevision) {
+            recordRef.current = current;
+            return current;
+          }
+          if (next.localRevision >= current.localRevision) {
             recordRef.current = next;
             return next;
           }
-          if (next.conflict) {
-            const merged = { ...current, conflict: next.conflict, saveState: 'conflict' as const };
-            recordRef.current = merged;
-            return merged;
-          }
-          return current;
+          const kept = withLocalSnapshot(next, current.snapshot);
+          kept.documentSync = mergeDocumentSync(next, { ...current, documentSync: current.documentSync });
+          kept.documentLocal = { ...next.documentLocal, ...current.documentLocal };
+          recordRef.current = kept;
+          return kept;
         });
         setKnownJob(true);
       });
@@ -149,23 +163,15 @@ export function JobApp() {
   }
 
   async function commit(next: LocalRecord) {
+    const serial = ++commitSerial.current;
     recordRef.current = next;
     setRecord(next);
     const saved = await persistRecord(next);
-    const current = recordRef.current;
-    if (!current || current.localRevision !== next.localRevision) {
-      if (saved.tabNotice && current && current.localRevision === next.localRevision) {
-        recordRef.current = { ...current, tabNotice: saved.tabNotice, stored: saved.stored, browserSaveError: saved.browserSaveError };
-        setRecord(recordRef.current);
-      }
-      return saved;
-    }
-    const visible = saved.tabNotice
-      ? { ...current, tabNotice: saved.tabNotice, stored: saved.stored, browserSaveError: saved.browserSaveError }
-      : { ...current, stored: saved.stored, browserSaveError: saved.browserSaveError };
+    if (serial !== commitSerial.current) return saved;
+    const visible = saved.browserSaveError ? { ...next, stored: false, browserSaveError: true } : saved;
     recordRef.current = visible;
     setRecord(visible);
-    publish(saved);
+    publish(visible);
     return visible;
   }
 
@@ -214,49 +220,79 @@ export function JobApp() {
       byteLength: bytes.byteLength,
       sha256: await sha256Bytes(bytes),
     };
-    await saveFile(jobId, document.id, bytes);
+    try {
+      await saveFile(jobId, document.id, bytes);
+    } catch {
+      setFileError('This browser could not store that file. It was not added.');
+      return;
+    }
     const latest = recordRef.current ?? current;
     const next = withLocalSnapshot(latest, {
       ...latest.snapshot,
       documents: [...latest.snapshot.documents, document],
     });
     next.documentSync = { ...latest.documentSync, [document.id]: 'browser' };
-    await commit({ ...next, documentSync: { ...latest.documentSync, [document.id]: 'browser' } });
+    next.documentLocal = { ...latest.documentLocal, [document.id]: true };
+    await commit(next);
     setPreview(null);
   }
 
   async function removeDocument(document: JobDocument) {
     const current = recordRef.current;
     if (!current) return;
-    await deleteFile(jobId, document.id);
-    const latest = recordRef.current ?? current;
-    const sync = { ...latest.documentSync };
-    delete sync[document.id];
-    const next = withLocalSnapshot(latest, {
-      ...latest.snapshot,
-      documents: latest.snapshot.documents.filter((item) => item.id !== document.id),
-    });
-    next.documentSync = sync;
-    await commit(next);
+    if (!window.confirm(`Remove ${document.name} from this job?`)) return;
+    const saved = await removeSavedDocument(current, document.id);
+    if (!saved.stored || saved.browserSaveError || saved.snapshot.documents.some((item) => item.id === document.id)) {
+      setFileError(`${document.name} is still on this job because the browser could not save the change.`);
+      return;
+    }
+    recordRef.current = saved;
+    setRecord(saved);
+    publish(saved);
     if (preview?.url) URL.revokeObjectURL(preview.url);
     setPreview(null);
+    setFileError('');
   }
 
   async function reopenDocument(document: JobDocument) {
-    const bytes = await loadFile(jobId, document.id);
     if (preview?.url) URL.revokeObjectURL(preview.url);
-    if (!bytes) {
-      setPreview({ name: document.name, missing: true });
-      return;
+    try {
+      let bytes = await loadFile(jobId, document.id);
+      if (!bytes) {
+        bytes = await fetchServerDocument(jobId, document.id);
+        if (bytes) {
+          await saveFile(jobId, document.id, bytes);
+          const current = recordRef.current;
+          if (current) {
+            const next = {
+              ...current,
+              documentLocal: { ...current.documentLocal, [document.id]: true as const },
+              documentSync: {
+                ...current.documentSync,
+                [document.id]: current.documentSync[document.id] === 'browser' ? 'browser' as const : 'server' as const,
+              },
+            };
+            recordRef.current = next;
+            setRecord(next);
+            void persistRecord(next);
+          }
+        }
+      }
+      if (!bytes) {
+        setPreview({ name: document.name, missing: true });
+        return;
+      }
+      const mediaType = document.mediaType || 'application/octet-stream';
+      const mode = inlinePreview(mediaType);
+      if (mode === 'text') {
+        setPreview({ name: document.name, mediaType, text: new TextDecoder().decode(bytes) });
+        return;
+      }
+      const url = URL.createObjectURL(new Blob([bytes], { type: mediaType }));
+      setPreview({ name: document.name, mediaType, url });
+    } catch {
+      setFileError(`${document.name} could not be opened from this browser or the local API.`);
     }
-    const mediaType = document.mediaType || 'application/octet-stream';
-    const text = mediaType.startsWith('text/') || mediaType === 'application/json';
-    if (text) {
-      setPreview({ name: document.name, mediaType, text: new TextDecoder().decode(bytes) });
-      return;
-    }
-    const url = URL.createObjectURL(new Blob([bytes], { type: mediaType }));
-    setPreview({ name: document.name, mediaType, url });
   }
 
   function retrySync() {
@@ -281,10 +317,17 @@ export function JobApp() {
     void commit(keepBrowserCopy(current));
   }
 
-  function useOther() {
+  async function useOther() {
     const current = recordRef.current;
     if (!current) return;
-    void commit(useOtherCopy(current));
+    const stored = await loadRecord(jobId);
+    const next = useOtherTab(current, stored);
+    if (current.tabNotice && !current.conflict) {
+      recordRef.current = next;
+      setRecord(next);
+      return;
+    }
+    await commit(next);
   }
 
   function startEstimate() {
@@ -380,7 +423,7 @@ export function JobApp() {
             {record.snapshot.documents.map((document) => (
               <li key={document.id}>
                 <span>{document.name}</span>
-                <span>{record.documentSync[document.id] === 'server' ? 'In this browser and the local API' : 'In this browser'}</span>
+                <span>{documentPlace(record, document.id)}</span>
                 <button type="button" onClick={() => void reopenDocument(document)}>Reopen {document.name}</button>
                 <button type="button" onClick={() => void removeDocument(document)}>Remove {document.name}</button>
               </li>
@@ -389,8 +432,8 @@ export function JobApp() {
           {fileError ? <p className="field-error" role="alert">{fileError}</p> : null}
           {preview?.missing ? <p className="field-error" role="alert">{preview.name} is not in this browser.</p> : null}
           {preview?.text != null ? <pre className="document-preview" data-document-preview="">{preview.text}</pre> : null}
-          {preview?.url && preview.mediaType?.startsWith('image/') ? <img src={preview.url} alt={preview.name} /> : null}
-          {preview?.url && !preview.mediaType?.startsWith('image/') ? <iframe title={preview.name} src={preview.url} /> : null}
+          {preview?.url && inlinePreview(preview.mediaType ?? '') === 'image' ? <img src={preview.url} alt={preview.name} /> : null}
+          {preview?.url && inlinePreview(preview.mediaType ?? '') === 'download' ? <a href={preview.url} download={preview.name}>Download {preview.name}</a> : null}
           <div className="job-actions">
             <button type="button" onClick={startEstimate} disabled={!ready}>{record.snapshot.draft ? 'Open estimate' : 'Start estimate'}</button>
           </div>

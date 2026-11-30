@@ -4,6 +4,7 @@ import {
   calculationText,
   deriveDraft,
   estimateRows,
+  estimateTotalCents,
   EstimateInputError,
   formatCents,
   formatMarkup,
@@ -50,6 +51,7 @@ export function EstimateScreen({
   const [quantityError, setQuantityError] = useState('');
   const narrow = useNarrowScreen();
   const rows = useMemo(() => estimateRows(template, draft), [draft]);
+  const totalCents = estimateTotalCents(rows);
   const selected = lineById(rows, selectedId);
 
   function changeQuantity(lineId: string, raw: string) {
@@ -82,6 +84,7 @@ export function EstimateScreen({
         <p className="eyebrow">Estimate</p>
         <h1>{template.name}</h1>
         <p className="draft-meta">Draft {draft.jobId} from {draft.templateName}. Before tax.</p>
+        <p className="draft-meta" data-estimate-total={totalCents ?? 'unknown'}>Estimate total {formatCents(totalCents)}. Before tax.</p>
         {quantityError ? <p className="field-error" role="alert">{quantityError}</p> : null}
       </header>
       <div className="workspace">
@@ -233,7 +236,7 @@ function EstimateHelper({
       <p className="helper-kicker">Estimate Helper</p>
       <h2>{row.name}</h2>
       <p className={overridden ? 'status-tile is-overridden' : 'status-tile'}>{overridden ? 'Overridden' : 'Calculated'}</p>
-      <p className="calculation">{calculationText(row)}</p>
+      <p className="calculation" data-markup-step="">{calculationText(row)}</p>
       <dl>
         <div>
           <dt>Calculated cost</dt>

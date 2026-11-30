@@ -169,8 +169,10 @@ export function chargeBeforeTaxCents(costCents: number, markupBps: number): numb
     throw new EstimateInputError('markup_not_whole_basis_points');
   }
   const product = costCents * (10000 + markupBps);
-  if (product % 10000 !== 0) throw new EstimateInputError('rounding_undecided');
-  return product / 10000;
+  if (!Number.isSafeInteger(product) || product > Number.MAX_SAFE_INTEGER - 5000) {
+    throw new EstimateInputError('amount_out_of_range');
+  }
+  return Math.floor((product + 5000) / 10000);
 }
 
 function outOfRange(line: DraftLine, proposedCostCents: number | null): ProjectedLine {
@@ -243,30 +245,58 @@ export function projectLine(line: DraftLine): ProjectedLine {
   }
 }
 
+function lineRow(line: DraftLine): LineTableRow {
+  return {
+    kind: 'line',
+    lineId: line.lineId,
+    categoryId: line.categoryId,
+    name: line.name,
+    unit: line.unit,
+    note: line.note,
+    unitCostCents: line.unitCostCents,
+    markupBps: line.markupBps,
+    projection: projectLine(line),
+  };
+}
+
 export function estimateRows(template: EstimateTemplate, draft: EstimateDraft): EstimateTableRow[] {
   const byId = new Map(draft.lines.map((line) => [line.lineId, line]));
+  const seen = new Set<string>();
   const rows: EstimateTableRow[] = [];
   for (const category of template.categories) {
     rows.push({ kind: 'category', categoryId: category.id, name: category.name });
     for (const source of category.lines) {
-      const line = byId.get(source.id);
-      if (!line || line.categoryId !== category.id) {
-        throw new EstimateInputError(`draft_missing_line:${source.id}`);
-      }
-      rows.push({
-        kind: 'line',
-        lineId: line.lineId,
-        categoryId: line.categoryId,
-        name: line.name,
-        unit: line.unit,
-        note: line.note,
-        unitCostCents: line.unitCostCents,
-        markupBps: line.markupBps,
-        projection: projectLine(line),
-      });
+      seen.add(source.id);
+      const line = byId.get(source.id) ?? {
+        lineId: source.id,
+        categoryId: category.id,
+        name: source.name,
+        unit: source.unit,
+        note: source.note,
+        quantity: null,
+        unitCostCents: source.unitCostCents,
+        markupBps: source.markupBps,
+        manualCostCents: null,
+        link: 'calculated' as const,
+      };
+      rows.push(lineRow(line));
     }
   }
+  for (const line of draft.lines) {
+    if (!seen.has(line.lineId)) rows.push(lineRow(line));
+  }
   return rows;
+}
+
+export function estimateTotalCents(rows: EstimateTableRow[]): number | null {
+  let total = 0;
+  let ready = false;
+  for (const row of rows) {
+    if (row.kind !== 'line' || row.projection.chargeStatus !== 'ready' || row.projection.chargeBeforeTaxCents == null) continue;
+    total += row.projection.chargeBeforeTaxCents;
+    ready = true;
+  }
+  return ready ? total : null;
 }
 
 export function lineById(rows: EstimateTableRow[], lineId: string): LineTableRow | null {
@@ -304,7 +334,15 @@ export function calculationText(row: LineTableRow): string {
   const projection = row.projection;
   if (projection.chargeStatus === 'out_of_range') return 'This amount is outside the range this estimate can store.';
   if (projection.quantityStatus === 'missing' || projection.proposedCostCents == null) {
+    if (projection.link === 'overridden' && projection.usedCostCents != null && projection.chargeBeforeTaxCents != null) {
+      return `Manual cost ${formatCents(projection.usedCostCents)} plus ${formatMarkup(row.markupBps)} markup = ${formatCents(projection.chargeBeforeTaxCents)}.`;
+    }
     return 'Quantity is unknown, so the calculated cost is unknown.';
   }
-  return `${projection.quantity} × ${formatCents(row.unitCostCents)} = ${formatCents(projection.proposedCostCents)}`;
+  const quantityStep = `${projection.quantity} × ${formatCents(row.unitCostCents)} = ${formatCents(projection.proposedCostCents)}`;
+  if (projection.usedCostCents == null || projection.chargeBeforeTaxCents == null) return quantityStep;
+  const used = projection.link === 'overridden'
+    ? `Manual cost ${formatCents(projection.usedCostCents)} replaces that calculated cost.`
+    : `Cost used ${formatCents(projection.usedCostCents)}.`;
+  return `${quantityStep}. ${used} ${formatMarkup(row.markupBps)} markup = ${formatCents(projection.chargeBeforeTaxCents)}.`;
 }

@@ -382,6 +382,7 @@ body {
     font-size: 0.78rem;
     font-weight: 650;
   }
+  .packet-table tbody th { display: none; }
 }
 
 @media print {
@@ -400,6 +401,7 @@ body {
   .packet-table tr { display: table-row; }
   .packet-table thead { display: table-header-group; }
   .packet-table th,
+  .packet-table tbody th,
   .packet-table td { display: table-cell; width: auto; }
   .packet-table td::before { content: none; }
 }

@@ -1,4 +1,4 @@
-import type { EstimateDraft } from '../estimate/model.ts';
+import { formatCents, type EstimateDraft, type LineLink } from '../estimate/model.ts';
 import type { Packet } from './packet.ts';
 
 export type JobDocument = {
@@ -57,6 +57,8 @@ export type ServerJob = {
 
 export type LocalSaveState = 'local' | 'synced' | 'offline' | 'conflict' | 'damaged';
 
+export type DocumentCopy = 'browser' | 'server' | 'missing';
+
 export type PendingWrite = {
   opId: string;
   snapshot: JobSnapshot;
@@ -86,7 +88,8 @@ export type LocalRecord = {
   conflict: LocalConflict | null;
   tabNotice: TabNotice | null;
   saveState: LocalSaveState;
-  documentSync: Record<string, 'browser' | 'server'>;
+  documentSync: Record<string, DocumentCopy>;
+  documentLocal: Record<string, true>;
   pinnedPreview: PinnedPreview | null;
   localRevision: number;
   stored: boolean;
@@ -99,6 +102,35 @@ export function isBlankSnapshot(snapshot: JobSnapshot) {
     && snapshot.siteLabel.trim() === ''
     && snapshot.draft == null
     && snapshot.documents.length === 0;
+}
+
+export function adoptOwnCreate(
+  latest: LocalRecord,
+  sentSnapshot: JobSnapshot,
+  server: { revision: number; snapshot: JobSnapshot },
+): LocalRecord {
+  if (canonicalJson(server.snapshot) !== canonicalJson(sentSnapshot)) return adoptOrConflict(latest, server);
+  if (canonicalJson(latest.snapshot) === canonicalJson(sentSnapshot)) {
+    return {
+      ...latest,
+      snapshot: structuredClone(server.snapshot),
+      baseRevision: server.revision,
+      pending: null,
+      conflict: null,
+      saveState: 'synced',
+    };
+  }
+  return {
+    ...latest,
+    baseRevision: server.revision,
+    pending: {
+      opId: latest.pending && !latest.pending.submitted ? latest.pending.opId : `op-${crypto.randomUUID()}`,
+      snapshot: structuredClone(latest.snapshot),
+      submitted: false,
+    },
+    conflict: null,
+    saveState: 'local',
+  };
 }
 
 export function adoptOrConflict(local: LocalRecord, server: { revision: number; snapshot: JobSnapshot }): LocalRecord {
@@ -144,19 +176,108 @@ export function keepBrowserCopy(record: LocalRecord): LocalRecord {
 export function useOtherCopy(record: LocalRecord): LocalRecord {
   const snapshot = record.tabNotice?.snapshot ?? record.conflict?.serverSnapshot;
   if (!snapshot) return record;
-  const serverRevision = record.conflict?.serverRevision ?? record.baseRevision;
+  const localRevision = Math.max(record.localRevision, record.tabNotice?.localRevision ?? 0) + 1;
+  if (record.conflict) {
+    return {
+      ...record,
+      snapshot: structuredClone(record.conflict.serverSnapshot),
+      baseRevision: record.conflict.serverRevision,
+      pending: null,
+      conflict: null,
+      tabNotice: null,
+      saveState: 'synced',
+      stored: false,
+      browserSaveError: false,
+      localRevision,
+    };
+  }
+  const pending = record.pending && canonicalJson(record.pending.snapshot) === canonicalJson(snapshot)
+    ? { ...record.pending, submitted: false }
+    : null;
   return {
     ...record,
     snapshot: structuredClone(snapshot),
-    baseRevision: record.tabNotice && !record.conflict ? record.baseRevision : serverRevision,
-    pending: null,
+    pending,
     conflict: null,
     tabNotice: null,
-    saveState: record.conflict ? 'synced' : record.saveState === 'offline' ? 'offline' : 'local',
+    saveState: pending ? 'local' : record.saveState === 'offline' ? 'offline' : 'local',
     stored: false,
     browserSaveError: false,
-    localRevision: Math.max(record.localRevision, record.tabNotice?.localRevision ?? record.localRevision),
+    localRevision,
   };
+}
+
+export function adoptTabRecord(live: LocalRecord, stored: LocalRecord): LocalRecord {
+  if (stored.localRevision <= live.localRevision) return live;
+  if (live.stored && !live.browserSaveError) return stored;
+  return {
+    ...live,
+    tabNotice: { localRevision: stored.localRevision, snapshot: structuredClone(stored.snapshot) },
+  };
+}
+
+export function useOtherTab(live: LocalRecord, stored: LocalRecord | null): LocalRecord {
+  if (live.conflict) return useOtherCopy(live);
+  if (stored && (!live.tabNotice || stored.localRevision >= live.tabNotice.localRevision)) return stored;
+  return useOtherCopy(live);
+}
+
+export function mergeSyncWrite(stored: LocalRecord, attempted: LocalRecord): LocalRecord {
+  const userMoved = canonicalJson(stored.snapshot) !== canonicalJson(attempted.snapshot);
+  const localRevision = Math.max(stored.localRevision, attempted.localRevision);
+  const documentSync = { ...stored.documentSync, ...attempted.documentSync };
+  const documentLocal = { ...stored.documentLocal, ...attempted.documentLocal };
+  if (attempted.pending?.submitted) {
+    const base = {
+      ...stored,
+      baseRevision: (stored.baseRevision ?? -1) >= (attempted.baseRevision ?? -1) ? stored.baseRevision : attempted.baseRevision,
+      pending: attempted.pending,
+      documentSync,
+      documentLocal,
+      conflict: stored.conflict ?? attempted.conflict,
+      saveState: stored.conflict || attempted.conflict ? 'conflict' as const : stored.saveState,
+    };
+    if (!userMoved) return { ...base, localRevision };
+    return withLocalSnapshot(base, stored.snapshot);
+  }
+  if (attempted.conflict) {
+    const choseServer = !stored.conflict && canonicalJson(stored.snapshot) === canonicalJson(attempted.conflict.serverSnapshot);
+    const newerChoice = stored.localRevision > attempted.localRevision && !stored.conflict;
+    if (choseServer || newerChoice) return { ...stored, documentSync, documentLocal, localRevision };
+    return { ...stored, conflict: attempted.conflict, saveState: 'conflict', documentSync, documentLocal, localRevision };
+  }
+  if (attempted.saveState === 'synced' && attempted.pending == null) {
+    if (!userMoved) {
+      return {
+        ...stored,
+        ...attempted,
+        snapshot: stored.snapshot,
+        pending: null,
+        conflict: null,
+        tabNotice: null,
+        documentSync,
+        documentLocal,
+        localRevision,
+      };
+    }
+    return {
+      ...stored,
+      baseRevision: attempted.baseRevision ?? stored.baseRevision,
+      pending: {
+        opId: stored.pending && !stored.pending.submitted ? stored.pending.opId : `op-${crypto.randomUUID()}`,
+        snapshot: structuredClone(stored.snapshot),
+        submitted: false,
+      },
+      conflict: null,
+      tabNotice: null,
+      saveState: 'local',
+      documentSync,
+      documentLocal,
+      localRevision: localRevision + 1,
+    };
+  }
+  if (!userMoved) return { ...attempted, snapshot: stored.snapshot, documentSync, documentLocal, localRevision };
+  return { ...stored, documentSync, documentLocal, localRevision };
 }
 
 export function retireMismatchedOp(record: LocalRecord): LocalRecord {
@@ -178,15 +299,30 @@ export function snapshotDifferences(local: JobSnapshot, other: JobSnapshot): str
     const left = local.draft?.lines.find((line) => line.lineId === id);
     const right = other.draft?.lines.find((line) => line.lineId === id);
     if (left?.quantity !== right?.quantity) lines.push(`${left?.name ?? right?.name ?? id} quantity: this tab has ${left?.quantity ?? 'unknown'}, the other copy has ${right?.quantity ?? 'unknown'}.`);
-    if (left?.manualCostCents !== right?.manualCostCents || left?.link !== right?.link) {
-      lines.push(`${left?.name ?? right?.name ?? id} manual cost: this tab has ${left?.manualCostCents ?? 'none'}, the other copy has ${right?.manualCostCents ?? 'none'}.`);
+    const name = left?.name ?? right?.name ?? id;
+    if (left?.manualCostCents !== right?.manualCostCents) {
+      lines.push(`${name} manual cost: this tab has ${moneyLabel(left?.manualCostCents)}, the other copy has ${moneyLabel(right?.manualCostCents)}.`);
+    }
+    if (left?.link !== right?.link) {
+      lines.push(`${name} uses ${linkLabel(left?.link)} on this tab and ${linkLabel(right?.link)} on the other copy.`);
     }
   }
   const localDocs = local.documents.map((document) => document.name).join(', ') || 'none';
   const otherDocs = other.documents.map((document) => document.name).join(', ') || 'none';
   if (localDocs !== otherDocs) lines.push(`Documents: this tab has ${localDocs}, the other copy has ${otherDocs}.`);
-  if (lines.length === 0) lines.push('The copies differ, and the field-by-field list is empty.');
+  if (lines.length === 0) lines.push('These copies are not the same. Compare them before you choose.');
   return lines;
+}
+
+function moneyLabel(cents: number | null | undefined) {
+  if (cents == null) return 'no manual cost';
+  return formatCents(cents);
+}
+
+function linkLabel(link: LineLink | undefined) {
+  if (link === 'overridden') return 'a manual cost';
+  if (link === 'calculated') return 'the calculated cost';
+  return 'no estimate line';
 }
 
 export function canonicalJson(value: unknown): string {
@@ -295,28 +431,35 @@ export function saveStatusText(record: LocalRecord): string {
     return `Your edit is still on this browser. The local API has revision ${record.conflict.serverRevision} and was not changed.${unreachable}`;
   }
   if (record.saveState === 'offline') return 'Saved in this browser. The local API is unreachable.';
-  if (record.baseRevision != null && !record.pending) return `Synced to the local API, revision ${record.baseRevision}.`;
+  if (record.saveState === 'synced' && record.baseRevision != null && !record.pending && !record.conflict && !record.tabNotice) {
+    return `Synced to the local API, revision ${record.baseRevision}.`;
+  }
   return 'Saved in this browser.';
 }
 
-export function applyAck(record: LocalRecord, ack: AcceptedAck): LocalRecord {
-  if (!record.pending || record.pending.opId !== ack.opId) return record;
-  const pendingMatches = canonicalJson(record.pending.snapshot) === canonicalJson(record.snapshot);
-  if (!pendingMatches) {
+export function applyAck(record: LocalRecord, ack: AcceptedAck, sentSnapshot?: JobSnapshot): LocalRecord {
+  const sent = sentSnapshot ?? (record.pending?.opId === ack.opId ? record.pending.snapshot : undefined);
+  if (!sent) return record;
+  if (!sentSnapshot && record.pending?.opId !== ack.opId) return record;
+  if (canonicalJson(record.snapshot) === canonicalJson(sent)) {
     return {
       ...record,
+      snapshot: structuredClone(sent),
       baseRevision: ack.revision,
-      pending: { opId: `op-${crypto.randomUUID()}`, snapshot: record.snapshot, submitted: false },
+      pending: null,
       conflict: null,
-      saveState: 'local',
+      saveState: 'synced',
     };
   }
+  const queued = record.pending && record.pending.opId !== ack.opId && !record.pending.submitted
+    ? record.pending.opId
+    : `op-${crypto.randomUUID()}`;
   return {
     ...record,
     baseRevision: ack.revision,
-    pending: null,
+    pending: { opId: queued, snapshot: structuredClone(record.snapshot), submitted: false },
     conflict: null,
-    saveState: 'synced',
+    saveState: 'local',
   };
 }
 

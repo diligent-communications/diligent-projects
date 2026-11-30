@@ -16,6 +16,12 @@ export function PacketPreview({ packet, status }: { packet: Packet; status: stri
         </div>
       </div>
       <article className="packet-sheet" data-page="letter" data-packet-view={view}>
+        <p className="packet-identity" data-packet-job={packet.jobId} data-packet-revision={packet.revision}>
+          Job {packet.jobId}. Saved revision {packet.revision}.
+        </p>
+        <p className="draft-meta" data-slice-limits="">
+          The excluded item, owner-paid permit, and schedule in this preview are sample placeholders. They are not saved on the estimate.
+        </p>
         <p className="draft-meta">
           {packet.customerName}. {packet.siteLabel}. Contractor proposed charge {formatCents(packet.contractorChargeCents)}. Tax not applied.
         </p>
@@ -104,6 +110,7 @@ function Contract({ packet }: { packet: Packet }) {
       <p>{packet.contractNote}</p>
       <table className="packet-table">
         <tbody>
+          <tr><th>Job</th><td data-label="Job" data-contract-job={packet.jobId}>{packet.jobId}</td></tr>
           <tr><th>Customer</th><td data-label="Customer">{packet.customerName}</td></tr>
           <tr><th>Address</th><td data-label="Address">{packet.siteLabel}</td></tr>
           <tr><th>Estimate revision</th><td data-label="Estimate revision" data-contract-revision={packet.revision}>{packet.revision}</td></tr>

@@ -1,4 +1,5 @@
-import { canonicalJson, isBlankSnapshot, type LocalRecord } from './revision.ts';
+import { resolveRecordSave, type SaveOutcome, type SavePurpose } from './record-save.ts';
+import type { LocalRecord } from './revision.ts';
 
 const databaseName = 'projects-estimate-local';
 
@@ -48,6 +49,7 @@ export function normalizeRecord(result: LocalRecord): LocalRecord {
     ...result,
     pinnedPreview: result.pinnedPreview ?? null,
     tabNotice: result.tabNotice ?? null,
+    documentLocal: result.documentLocal ?? {},
     localRevision: result.localRevision ?? 0,
     stored: result.stored ?? true,
     browserSaveError: result.browserSaveError ?? false,
@@ -62,9 +64,9 @@ export async function loadRecord(jobId: string): Promise<LocalRecord | null> {
   return normalizeRecord(result);
 }
 
-export type SaveOutcome = { status: 'stored'; record: LocalRecord } | { status: 'stale'; stored: LocalRecord };
+export type { SaveOutcome } from './record-save.ts';
 
-export function saveRecord(record: LocalRecord): Promise<SaveOutcome> {
+export function saveRecord(record: LocalRecord, purpose: SavePurpose = 'sync'): Promise<SaveOutcome> {
   return openDatabase().then((database) => new Promise((resolve, reject) => {
     const transaction = database.transaction('jobs', 'readwrite');
     const store = transaction.objectStore('jobs');
@@ -78,20 +80,8 @@ export function saveRecord(record: LocalRecord): Promise<SaveOutcome> {
     };
     get.onsuccess = () => {
       const current = get.result as LocalRecord | undefined;
-      if (current) {
-        const stored = normalizeRecord(current);
-        const newer = stored.localRevision > record.localRevision;
-        const sameRevision = stored.localRevision === record.localRevision
-          && canonicalJson(stored.snapshot) !== canonicalJson(record.snapshot)
-          && !isBlankSnapshot(stored.snapshot);
-        if (newer || sameRevision) {
-          outcome = { status: 'stale', stored };
-          return;
-        }
-      }
-      const next = { ...record, stored: true, browserSaveError: false };
-      store.put(next, record.snapshot.jobId);
-      outcome = { status: 'stored', record: next };
+      outcome = resolveRecordSave(current ? normalizeRecord(current) : null, record, purpose);
+      if (outcome.status === 'stored') store.put(outcome.record, record.snapshot.jobId);
     };
     get.onerror = () => finish(() => reject(get.error ?? new Error('browser_store_unreadable')));
     transaction.oncomplete = () => finish(() => {

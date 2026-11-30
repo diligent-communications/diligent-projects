@@ -38,23 +38,23 @@ export type Packet = {
 
 const excluded = {
   id: 'L2',
-  name: 'Optional item',
+  name: 'Sample excluded item',
   costCents: 15000,
-  reason: 'Excluded from the base proposal. This cost is not in the contractor subtotal.',
+  reason: 'Sample placeholder for this preview. It is not a saved estimate line, and this cost is not in the contractor subtotal.',
 };
 
 const ownerPaid = {
   id: 'OP1',
-  name: 'Permit',
+  name: 'Sample owner-paid permit',
   knownCostCents: 50000,
   responsibility: 'Owner',
   contractorChargeCents: 0,
-  obligation: 'The owner pays this known cost directly. It is outside the contractor subtotal.',
+  obligation: 'Sample placeholder. The owner pays this known cost directly. It is outside the contractor subtotal.',
 };
 
 const schedule = [
-  { id: 'SYN-T1', name: 'Start sample work', state: 'confirmed', date: '2026-04-06', dependsOn: null },
-  { id: 'SYN-T2', name: 'Follow sample work', state: 'tentative', date: '2026-04-13', dependsOn: 'SYN-T1' },
+  { id: 'SYN-T1', name: 'Sample schedule: start work', state: 'confirmed', date: '2026-04-06', dependsOn: null },
+  { id: 'SYN-T2', name: 'Sample schedule: follow-on work', state: 'tentative', date: '2026-04-13', dependsOn: 'SYN-T1' },
 ];
 
 export function buildPacket(snapshot: JobSnapshot, revision: number, template: EstimateTemplate): Packet {
@@ -66,10 +66,10 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
     const projection = projectLine(line);
     if (projection.chargeStatus !== 'ready' || projection.usedCostCents == null || projection.chargeBeforeTaxCents == null) {
       const reason = projection.chargeStatus === 'rounding_undecided'
-        ? 'Markup rounding is undecided. This line is not in the packet totals.'
+        ? 'The markup for this line could not be rounded to the cent. It is not in the contractor total.'
         : projection.chargeStatus === 'out_of_range'
-          ? 'The amount is outside the range this estimate can store. This line is not in the packet totals.'
-          : 'Quantity missing. This line is incomplete and is not in the packet totals.';
+          ? 'The amount is outside the range this estimate can store. This line is not in the contractor total.'
+          : 'Quantity is missing. This line is not in the contractor total.';
       incomplete.push({ id: line.lineId, name: line.name, reason });
       continue;
     }
@@ -106,17 +106,17 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
     ownerPaid: { ...ownerPaid },
     schedule: schedule.map((task) => ({ ...task })),
     specifications: [
-      `Synthetic specification S1. This sample describes only the lines in this revision. Rough carpentry materials quantity is ${materials ? materials.quantity ?? 'unknown' : 'not in this revision'}. Flooring carpet is ${carpetText}. No real building, product, or site is specified here.`,
-      'Synthetic specification S2. The schedule template below is a sample pair of tasks. Dates are illustrative. They do not confirm labor, delivery, or access for a real job.',
-      'Synthetic specification S3. Excluded optional work stays out of the contractor subtotal. Incomplete lines are listed and are not in that subtotal. The owner-paid permit is listed with its known cost and is not a contractor charge.',
+      `This proposal covers the priced lines in saved revision ${revision}. Rough carpentry materials quantity is ${materials ? materials.quantity ?? 'unknown' : 'not in this revision'}. Flooring carpet is ${carpetText}. No real building, product, or site is specified here.`,
+      'The schedule below is a sample placeholder, not a saved job schedule. The dates are examples. They do not confirm labor, delivery, or access.',
+      'The sample excluded item and the sample owner-paid permit are placeholders. They stay outside the contractor total. Lines with a missing quantity are listed and are not in that total.',
     ],
     markupReference: {
       id: 'SYN-PLAN-1',
-      title: 'Synthetic markup complete',
-      note: 'Not a measurement. Completed synthetic plan markup reference. This is not a measured takeoff and not a real plan.',
+      title: 'Sample plan markup',
+      note: 'Sample placeholder, not a measurement or a real plan.',
       documentName: snapshot.documents[0]?.name ?? null,
     },
-    contractNote: 'Synthetic sample contract fields for this job only. This preview is not legal wording, and it records no signature.',
+    contractNote: 'Sample contract for this job. This preview is not signed legal wording, and it records no signature.',
   };
 }
 

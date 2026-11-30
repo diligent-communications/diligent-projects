@@ -83,9 +83,8 @@ test('proved estimate cases stay exact and the template is unchanged', () => {
   assert.equal(missing.chargeBeforeTaxCents, null);
   assert.equal(missing.chargeStatus, 'missing');
 
-  assert.throws(() => chargeBeforeTaxCents(1, 1000), (error: unknown) => {
-    return error instanceof EstimateInputError && error.code === 'rounding_undecided';
-  });
+  assert.equal(chargeBeforeTaxCents(1, 1000), 1);
+  assert.equal(chargeBeforeTaxCents(23005, 1000), 25306);
 
   const uneven = projectLine({
     ...deriveDraft(template, 'SYN-EST-1').lines[0]!,
@@ -95,8 +94,51 @@ test('proved estimate cases stay exact and the template is unchanged', () => {
     link: 'calculated',
   });
   assert.equal(uneven.usedCostCents, 1);
-  assert.equal(uneven.chargeBeforeTaxCents, null);
-  assert.equal(uneven.chargeStatus, 'rounding_undecided');
+  assert.equal(uneven.chargeBeforeTaxCents, 1);
+  assert.equal(uneven.chargeStatus, 'ready');
+});
+
+test('a $230.05 manual cost at 10% markup rounds half-up and stays priced', () => {
+  const { template } = loadTemplate();
+  const draft = setManualCost(deriveDraft(template, 'SYN-EST-1'), 'materials', 23005);
+  const view = projectLine(draft.lines[0]!);
+  assert.equal(view.usedCostCents, 23005);
+  assert.equal(view.chargeBeforeTaxCents, 25306);
+  assert.equal(view.chargeStatus, 'ready');
+});
+
+test('template additions and reordering do not reject a saved draft', () => {
+  const { template } = loadTemplate();
+  const draft = deriveDraft(template, 'SYN-EST-1');
+  const reordered = freezeTemplate({
+    ...template,
+    categories: [...template.categories].reverse().map((category) => ({
+      ...category,
+      lines: [...category.lines].reverse(),
+    })),
+  });
+  assert.doesNotThrow(() => estimateRows(reordered, draft));
+  const added = freezeTemplate({
+    ...template,
+    categories: template.categories.map((category, index) => index === 0
+      ? {
+        ...category,
+        lines: [...category.lines, {
+          id: 'sample-added',
+          name: 'Sample added line',
+          unit: 'each',
+          quantity: 1,
+          unitCostCents: 100,
+          markupBps: 1000,
+          note: 'Added after the draft was saved.',
+        }],
+      }
+      : category),
+  });
+  const rows = estimateRows(added, draft);
+  const addedRow = lineById(rows, 'sample-added');
+  assert.equal(addedRow?.projection.quantityStatus, 'missing');
+  assert.equal(addedRow?.projection.chargeStatus, 'missing');
 });
 
 test('explicit zero stays distinct from an unknown quantity in the table rows', () => {

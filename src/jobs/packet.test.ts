@@ -25,6 +25,7 @@ function savedRecord(): LocalRecord {
     tabNotice: null,
     saveState: 'synced',
     documentSync: { 'doc-1': 'server' },
+    documentLocal: {},
     pinnedPreview: null,
     localRevision: 4,
     stored: true,
@@ -47,7 +48,7 @@ test('a saved revision previews the starter charge and leaves later edits outsid
   assert.equal(carpet?.costCents, 0);
   assert.match(carpet?.explanation ?? '', /no added charge/);
   assert.equal(packet.lines.some((line) => line.id === 'exterior-doors'), false);
-  assert.match(packet.incomplete.find((line) => line.id === 'exterior-doors')?.reason ?? '', /Quantity missing/);
+  assert.match(packet.incomplete.find((line) => line.id === 'exterior-doors')?.reason ?? '', /Quantity is missing/);
   assert.equal(packet.ownerPaid.knownCostCents, 50000);
   assert.equal(packet.ownerPaid.contractorChargeCents, 0);
   assert.equal(packet.excluded.costCents, 15000);
@@ -93,4 +94,17 @@ test('a ready manual charge stays in the packet when quantity is unknown', () =>
   const priced = buildPacket({ ...snapshot, draft: carpeted }, 4, template);
   assert.equal(priced.specifications.some((text) => text.includes('zero-cost')), false);
   assert.equal(priced.lines.find((line) => line.id === 'carpet')?.chargeCents, 100);
+});
+
+test('a $230.05 line at 10% markup stays in the contractor charge', () => {
+  const snapshot = savedRecord().snapshot;
+  const draft = setManualCost(snapshot.draft!, 'materials', 23005);
+  const packet = buildPacket({ ...snapshot, draft }, 4, template);
+  const materials = packet.lines.find((line) => line.id === 'materials');
+  assert.equal(materials?.chargeCents, 25306);
+  assert.equal(packet.incomplete.some((line) => line.id === 'materials'), false);
+  assert.equal(packet.contractorChargeCents, packet.lines.reduce((sum, line) => sum + line.chargeCents, 0));
+  assert.match(packet.excluded.name, /Sample excluded item/);
+  assert.match(packet.ownerPaid.name, /Sample owner-paid permit/);
+  assert.match(packet.schedule[0]?.name ?? '', /Sample schedule/);
 });
