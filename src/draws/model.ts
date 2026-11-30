@@ -291,6 +291,7 @@ export function parsePercent(text: string, max = 10000): number | null {
 
 const messages: Record<string, string> = {
   line_ceiling_exceeded: 'This amount would bill past the line’s approved amount.',
+  line_finished: 'This line is marked finished, so no more can be billed on it. Reopen the line to bill it again.',
   contingency_overdraw: 'This would spend more Contingency than is left in the pool.',
   contingency_not_funded: 'Fund the Contingency category before adding Contingency rows.',
   contingency_funding_below_use: 'Contingency cannot be funded below what is already issued or reserved.',

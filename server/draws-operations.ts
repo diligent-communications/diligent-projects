@@ -328,7 +328,7 @@ const commandInputs: Record<DrawCommandType, { properties: Record<string, FieldS
   apply_percent_complete: {
     properties: { drawId: drawIdField, lineId: lineIdField, percentCompleteBps: bps('Percent complete in basis points (5000 = 50%). Bills approved × percent − prior billing.', 10000) },
   },
-  mark_line_done: { properties: { lineId: lineIdField, done: { type: 'boolean', description: 'True marks the line done; its approved amount and unused allowance are kept.' } } },
+  mark_line_done: { properties: { lineId: lineIdField, done: { type: 'boolean', description: 'True marks the line finished, which closes it to billing until it is reopened with false. Its approved amount and unused allowance are kept.' } } },
   set_manual_cost: { properties: { lineId: lineIdField, manualCostCents: cents('Hand-entered cost to date in cents; null clears it.', true) } },
   set_cost_override: { properties: { lineId: lineIdField, overrideCostCents: cents('Cost basis for the Draw Helper target in cents; null goes back to recorded cost. Status and profit always use recorded cost.', true) } },
   set_markup: { properties: { lineId: lineIdField, markupBps: bps('Desired markup in basis points (2000 = 20%); null means not set.', 1_000_000, true) } },
@@ -399,7 +399,7 @@ const commandText: Record<DrawCommandType, { title: string; description: string;
   set_tax_rate: { title: 'Choose the Draw tax rate', description: 'Choose the Draw tax rate in basis points (0 is a deliberate no-tax choice; null means not chosen).', app: 'Draws: Tax rate %' },
   set_line_amount: { title: 'Set a line amount', description: 'Set the amount billed on a fixed-price line in a draft (0 leaves it unbilled).', app: 'Draws sheet: This Draw' },
   apply_percent_complete: { title: 'Bill by percent complete', description: 'Bill a line by percent complete: approved × percent − prior billing.', app: 'Draws sheet: % complete' },
-  mark_line_done: { title: 'Mark a line done', description: 'Mark a line done or not done; its approved amount and unused allowance are kept.', app: 'Draws sheet: Done' },
+  mark_line_done: { title: 'Mark a line finished', description: 'Mark a line finished (closed: no more billing on it, refused with line_finished) or reopen it; its approved amount, prior billing and unused allowance are kept, and issued Draws never change.', app: 'Draws sheet: Finished' },
   set_manual_cost: { title: 'Record hand-entered cost', description: 'Record hand-entered cost to date on a line (null clears it). Refused if Draws could not compute its target.', app: 'Draw Helper: Cost entered by hand' },
   set_cost_override: {
     title: 'Override the cost basis',

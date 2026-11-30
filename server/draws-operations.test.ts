@@ -420,7 +420,8 @@ test('review 3: overlapping screen writes run in order against the newest revisi
       return outcome;
     });
   const results = await Promise.all([
-    send({ type: 'mark_line_done', lineId: 'ln-walls', done: true }),
+    // A different line from the one billed below: a finished line refuses billing (line_finished).
+    send({ type: 'mark_line_done', lineId: 'ln-paint-a', done: true }),
     send({ type: 'set_tax_rate', drawId: 'd1', taxRateBps: 825 }),
     send({ type: 'set_tax_rate', drawId: 'd1', taxRateBps: 825 }), // Enter followed by blur
     send({ type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 50_000 }),

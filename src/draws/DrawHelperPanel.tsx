@@ -86,7 +86,9 @@ function HelperTile({
       <button type="button" className="draws-helper-tile-head" aria-expanded={selected} onClick={() => onSelect(row.lineId)}>
         <span className="draws-helper-line-label">{row.label}</span>
         <span className={`status-badge tone-${row.status.tone}`}>{row.status.label}</span>
+        {row.done ? <span className="closed-badge">Closed</span> : null}
       </button>
+      {row.done ? <p className="draws-meta draws-helper-closed">Finished: closed to billing. Reopen the line on the sheet to bill it again.</p> : null}
       <dl className="draws-helper-figures">
         <div className="is-chosen">
           <dt>This Draw (before tax)</dt>
@@ -167,7 +169,7 @@ function HelperTile({
               <dd>{formatMoney(row.unusedAllowanceCents)}</dd>
             </div>
           </dl>
-          {!locked && row.suggestedBillCents != null ? (
+          {!locked && !row.done && row.suggestedBillCents != null ? (
             <button type="button" className="draws-button" disabled={busy} onClick={() => onUseSuggestion(row.lineId, row.suggestedBillCents ?? 0)}>
               Bill suggested {formatMoney(row.suggestedBillCents)}
             </button>
