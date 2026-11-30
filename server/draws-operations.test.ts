@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import {
+  billDocumentFromReadAnswer,
   createCommandQueue,
   freshAddIdentity,
   identityAfterOutcome,
@@ -12,6 +13,7 @@ import {
   newerState,
   nextScreenState,
   operationRequestFor,
+  readBillDocumentRequestFor,
   reloadRequestFor,
   resultFromOperationAnswer,
   runScreenCommand,
@@ -22,6 +24,7 @@ import {
 import { applyDrawCommand } from '../src/draws/commands.ts';
 import { contingencyLedger } from '../src/draws/engine.ts';
 import { syntheticDrawBook } from '../src/draws/fixtures.ts';
+import { sha256HexBytes } from '../src/draws/packet.ts';
 import type { Actor, DrawBook, DrawPacketSnapshot } from '../src/draws/model.ts';
 import { createDrawsStore, type DrawsStore } from './draws-store.ts';
 import {
@@ -279,6 +282,12 @@ test('an uploaded bill file is stored by SHA-256, read back, and deduplicated', 
   assert.equal(read.sha256, sha256);
   assert.deepEqual(Buffer.from(read.bytesBase64, 'base64'), bytes);
   assert.deepEqual(read.document, document);
+  // The screen's server-mode reader goes through the same operation and checks the bytes against the SHA-256.
+  const request = readBillDocumentRequestFor('job-synthetic-1', 'u1');
+  const screenRead = billDocumentFromReadAnswer(runDrawsOperation(store, request.name, request.input, person, { now }), sha256HexBytes);
+  assert.equal(screenRead?.name, 'sl-1001.pdf');
+  assert.equal(screenRead?.mediaType, 'application/pdf');
+  assert.deepEqual(Buffer.from(screenRead?.bytes ?? new Uint8Array()), bytes);
 
   // Same file again under a new bill number: refused as the same document.
   failure(write(store, 'draws.register_bill', { source: 'manual_upload', bill: { ...bill, billId: 'u2', billNumber: 'OTHER' }, documentBase64: bytes.toString('base64') }), 409, 'duplicate_bill');

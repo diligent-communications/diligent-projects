@@ -1,6 +1,6 @@
 import { textState, type PendingState } from './client.ts';
 import type { DrawHelperRow } from './engine.ts';
-import { errorMessage, formatMoney, formatRate, parseMoney, parsePercent } from './model.ts';
+import { formatMoney, formatRate, parseMoney, parsePercent } from './model.ts';
 import { useDraftField, type DraftField } from './useDraft.ts';
 
 /** A commit handler may report a refusal (message) so the field shows it beside itself. */
@@ -79,15 +79,25 @@ function HelperTile({
   const differs = row.differenceFromSuggestedCents != null && row.differenceFromSuggestedCents !== 0;
   return (
     <li
-      className={`helper-tile tone-${row.status.tone}${selected ? ' is-selected' : ''}`}
+      className={`draws-helper-tile tone-${row.status.tone}${selected ? ' is-selected' : ''}`}
       data-line-id={row.lineId}
       data-status={row.status.label}
     >
-      <button type="button" className="helper-tile-head" aria-expanded={selected} onClick={() => onSelect(row.lineId)}>
-        <span className="helper-line-label">{row.label}</span>
+      <button type="button" className="draws-helper-tile-head" aria-expanded={selected} onClick={() => onSelect(row.lineId)}>
+        <span className="draws-helper-line-label">{row.label}</span>
         <span className={`status-badge tone-${row.status.tone}`}>{row.status.label}</span>
       </button>
-      <dl className="helper-figures">
+      <dl className="draws-helper-figures">
+        <div className="is-chosen">
+          <dt>This Draw (before tax)</dt>
+          <dd data-actual-draw-cents={row.actualDrawCents}>{formatMoney(row.actualDrawCents)}</dd>
+        </div>
+        <div className="is-chosen">
+          <dt>This Draw charge (with tax)</dt>
+          <dd data-actual-charge-cents={row.actualCustomerChargeCents ?? undefined}>
+            {row.actualCustomerChargeCents == null ? 'Choose tax rate' : `${formatMoney(row.actualCustomerChargeCents)} (tax ${formatMoney(row.actualTaxCents)})`}
+          </dd>
+        </div>
         <div>
           <dt>Cost to date</dt>
           <dd>{formatMoney(row.recordedCostCents)}</dd>
@@ -116,7 +126,7 @@ function HelperTile({
         </div>
       </dl>
       {overridden ? (
-        <p className="helper-note is-override">
+        <p className="draws-helper-note is-override">
           Cost basis overridden to {formatMoney(row.overrideCostCents)} (actual recorded cost {formatMoney(row.recordedCostCents)})
           {row.overrideEffectCents != null ? `; target changes by ${formatMoney(row.overrideEffectCents)}` : ''}
           {row.basisProfitToDateCents != null ? `; profit on the override basis would read ${formatMoney(row.basisProfitToDateCents)}` : ''}. Status and profit to date
@@ -124,14 +134,14 @@ function HelperTile({
         </p>
       ) : null}
       {differs ? (
-        <p className="helper-note">
+        <p className="draws-helper-note">
           This Draw bills {formatMoney(row.actualDrawCents)}, {formatMoney(Math.abs(row.differenceFromSuggestedCents ?? 0))}{' '}
           {(row.differenceFromSuggestedCents ?? 0) > 0 ? 'more' : 'less'} than suggested.
         </p>
       ) : null}
       {selected ? (
-        <div className="helper-detail">
-          <dl className="helper-figures">
+        <div className="draws-helper-detail">
+          <dl className="draws-helper-figures">
             <div>
               <dt>Approved (ceiling)</dt>
               <dd>{formatMoney(row.approvedCents)}</dd>
@@ -157,38 +167,35 @@ function HelperTile({
               <dd>{formatMoney(row.unusedAllowanceCents)}</dd>
             </div>
           </dl>
-          {!locked ? (
-            <>
-              {row.suggestedBillCents != null ? (
-                <button type="button" className="draws-button" disabled={busy} onClick={() => onUseSuggestion(row.lineId, row.suggestedBillCents ?? 0)}>
-                  Bill suggested {formatMoney(row.suggestedBillCents)}
-                </button>
-              ) : null}
-              <MoneyField
-                draftKey={`manual:-:${row.lineId}`}
-                label="Cost entered by hand"
-                hint="Added to attached vendor bills. Leave empty for none."
-                value={row.manualCostCents}
-                current={row.manualCostCents}
-                onCommit={(cents) => onManualCost(row.lineId, cents)}
-              />
-              <MoneyField
-                draftKey={`override:-:${row.lineId}`}
-                label="Override cost basis"
-                hint="Changes the target and suggestion only. Leave empty to use recorded cost."
-                value={row.overrideCostCents}
-                current={row.overrideCostCents}
-                onCommit={(cents) => onOverride(row.lineId, cents)}
-              />
-              <PercentField
-                draftKey={`markup:-:${row.lineId}`}
-                label="Desired markup %"
-                hint="Used for the target. Leave empty for none (target not calculated)."
-                value={row.markupBps}
-                onCommit={(bps) => onMarkup(row.lineId, bps)}
-              />
-            </>
+          {!locked && row.suggestedBillCents != null ? (
+            <button type="button" className="draws-button" disabled={busy} onClick={() => onUseSuggestion(row.lineId, row.suggestedBillCents ?? 0)}>
+              Bill suggested {formatMoney(row.suggestedBillCents)}
+            </button>
           ) : null}
+          {/* Cost and markup belong to the line, not to one Draw, so they stay editable while an issued Draw is shown. */}
+          <MoneyField
+            draftKey={`manual:-:${row.lineId}`}
+            label="Cost entered by hand"
+            hint="Added to attached vendor bills. Leave empty for none."
+            value={row.manualCostCents}
+            current={row.manualCostCents}
+            onCommit={(cents) => onManualCost(row.lineId, cents)}
+          />
+          <MoneyField
+            draftKey={`override:-:${row.lineId}`}
+            label="Override cost basis"
+            hint="Changes the target and suggestion only. Leave empty to use recorded cost."
+            value={row.overrideCostCents}
+            current={row.overrideCostCents}
+            onCommit={(cents) => onOverride(row.lineId, cents)}
+          />
+          <PercentField
+            draftKey={`markup:-:${row.lineId}`}
+            label="Desired markup %"
+            hint="Used for the target. Leave empty for none (target not calculated)."
+            value={row.markupBps}
+            onCommit={(bps) => onMarkup(row.lineId, bps)}
+          />
         </div>
       ) : null}
     </li>
@@ -222,22 +229,7 @@ export function MoneyField({
   onCommit: Commit<number | null>;
 }) {
   const field = useDraftField(draftKey, moneyText(value), (text) => readState(text, value, parseMoney));
-  async function commit() {
-    let cents: number | null;
-    try {
-      cents = parseMoney(field.text);
-    } catch (caught) {
-      field.refuse(errorMessage(caught));
-      return;
-    }
-    if (cents === value) {
-      field.clearError();
-      return;
-    }
-    const problem = (await onCommit(cents)) ?? null;
-    if (problem == null) field.discard();
-    else field.refuse(problem);
-  }
+  const commit = () => field.commit({ parse: parseMoney, saved: value, toText: moneyText, send: (cents) => onCommit(cents) });
   return (
     <label className="draws-field">
       <span>{label}</span>
@@ -260,22 +252,7 @@ export function MoneyField({
 
 export function PercentField({ label, hint, value, draftKey, onCommit }: { label: string; hint?: string; value: number | null; draftKey: string; onCommit: Commit<number | null> }) {
   const field = useDraftField(draftKey, percentText(value), (text) => readState(text, value, (typed) => parsePercent(typed, 1_000_000)));
-  async function commit() {
-    let bps: number | null;
-    try {
-      bps = parsePercent(field.text, 1_000_000);
-    } catch (caught) {
-      field.refuse(errorMessage(caught));
-      return;
-    }
-    if (bps === value) {
-      field.clearError();
-      return;
-    }
-    const problem = (await onCommit(bps)) ?? null;
-    if (problem == null) field.discard();
-    else field.refuse(problem);
-  }
+  const commit = () => field.commit({ parse: (typed) => parsePercent(typed, 1_000_000), saved: value, toText: percentText, send: (bps) => onCommit(bps) });
   return (
     <label className="draws-field">
       <span>{label}</span>

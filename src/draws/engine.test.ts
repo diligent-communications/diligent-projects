@@ -457,7 +457,7 @@ test('the Draw Helper suggests a before-tax amount, its tax and the customer cha
   assert.equal(row.suggestedTaxCents, 9_900);
   assert.equal(row.suggestedCustomerChargeCents, 129_900);
   const panel = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'DrawHelperPanel.tsx'), 'utf8');
-  const tile = panel.slice(panel.indexOf('<dl className="helper-figures">'), panel.indexOf('{overridden ?'));
+  const tile = panel.slice(panel.indexOf('<dl className="draws-helper-figures">'), panel.indexOf('{overridden ?'));
   assert.ok(tile.includes('suggestedCustomerChargeCents') && tile.includes('suggestedTaxCents'), 'the tile shows suggested tax and charge without expanding');
 });
 

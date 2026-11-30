@@ -171,6 +171,10 @@ export type DrawHelperRow = {
   suggestedBillCents: number | null;
   suggestedTaxCents: number | null;
   suggestedCustomerChargeCents: number | null;
+  /** Tax on this line's chosen amount for this Draw; null until a tax rate is chosen. Per line, so lines may round apart from the Draw total. */
+  actualTaxCents: number | null;
+  /** This line's chosen amount for this Draw plus its tax; null until a tax rate is chosen. */
+  actualCustomerChargeCents: number | null;
   /** Actual Draw amount minus suggested amount; null when no suggestion. */
   differenceFromSuggestedCents: number | null;
   /** Target with the override basis minus target with the recorded cost; null without both. */
@@ -197,6 +201,7 @@ export function drawHelperRow(book: DrawBook, drawId: string, lineId: string): D
   const suggested = target == null ? null : Math.min(Math.max(0, target - prior), Math.max(0, line.approvedCents - prior));
   const suggestedTax = suggested == null || draw.taxRateBps == null ? null : applyBps(suggested, draw.taxRateBps);
   const recordedTarget = targetBeforeTaxCents(recorded, line.markupBps);
+  const actualTax = draw.taxRateBps == null ? null : applyBps(actual, draw.taxRateBps);
   return {
     lineId,
     categoryId: line.categoryId,
@@ -219,6 +224,8 @@ export function drawHelperRow(book: DrawBook, drawId: string, lineId: string): D
     suggestedBillCents: suggested,
     suggestedTaxCents: suggestedTax,
     suggestedCustomerChargeCents: suggested == null || suggestedTax == null ? null : checkedAdd(suggested, suggestedTax),
+    actualTaxCents: actualTax,
+    actualCustomerChargeCents: actualTax == null ? null : checkedAdd(actual, actualTax),
     differenceFromSuggestedCents: suggested == null ? null : actual - suggested,
     overrideEffectCents: line.overrideCostCents != null && recordedTarget != null && target != null ? target - recordedTarget : null,
     profitToDateCents: recorded == null ? null : toDate - recorded,

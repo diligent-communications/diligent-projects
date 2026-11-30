@@ -153,11 +153,9 @@ export type DrawPacketView = Omit<DrawPacketSnapshot, 'taxRateBps' | 'totals' | 
   taxRateBps: number | null;
   totals: Omit<DrawPacketSnapshot['totals'], 'taxCents' | 'customerChargeCents'> & { taxCents: number | null; customerChargeCents: number | null };
   digest: string | null;
-  /** On a draft preview: false when the Contingency pool has not been funded. Issued packets leave it out. */
-  poolFunded?: boolean;
 };
 
-/** Text for the approved Contingency amount on a packet: "Not funded" on a draft whose pool was never funded. */
+/** Text for the approved Contingency amount on a packet: "Not funded" when the pool was not funded (draft or issued). */
 export function approvedContingencyText(packet: Pick<DrawPacketView, 'poolFunded' | 'contingency'>): string {
   return packet.poolFunded === false ? 'Not funded' : formatMoney(packet.contingency.fundedCents);
 }
@@ -216,6 +214,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
     issuedAt: meta.issuedAt,
     taxRateBps: draw.taxRateBps,
     groups,
+    poolFunded: ledger.fundedCents != null,
     contingency: {
       label: book.contingency.label,
       fundedCents: funded,
@@ -274,7 +273,7 @@ export function buildDraftPacketPreview(book: DrawBook, drawId: string): DrawPac
     chargeId: '',
     issuedAt: '',
   });
-  return { ...view, digest: null, poolFunded: book.contingency.fundedCents != null };
+  return { ...view, digest: null };
 }
 
 function deepFreeze<T>(value: T): T {

@@ -133,6 +133,12 @@ export type DrawPacketSnapshot = {
   issuedAt: string;
   taxRateBps: number;
   groups: PacketGroup[];
+  /**
+   * Whether the Contingency pool was funded when the packet was built. Frozen and digested with the
+   * rest, so an issued packet for an unfunded pool always reads "Not funded", never "$0.00 approved".
+   * Packets issued before this field existed leave it out.
+   */
+  poolFunded?: boolean;
   contingency: {
     label: string;
     fundedCents: number;

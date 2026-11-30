@@ -27,7 +27,24 @@ import { drawHelperRow, issueBlockers, profitStatus } from './engine.ts';
 import { syntheticDrawBook } from './fixtures.ts';
 import { parseMoney, parsePercent, type DrawBook } from './model.ts';
 import { approvedContingencyText, buildDraftPacketPreview } from './packet.ts';
-import { billDocumentBlobType, billDocumentOpenMode, billFileAccept } from './vendor-bills.ts';
+import {
+  base64ToBytes,
+  billDocumentFromReadAnswer,
+  bytesToBase64,
+  commitDraftField,
+  contingencyFormAfterAdd,
+  draftAfterType,
+  draftIsOutdated,
+  ownValue,
+  readBillDocumentRequestFor,
+  resolveDrawId,
+  resolveLineId,
+  withOwnValue,
+  withoutDrawDrafts,
+  type ContingencyForm,
+} from './client.ts';
+import { sha256HexBytes } from './packet.ts';
+import { billDocumentBlobType, billDocumentOpenMode, billFileAccept, readBillDocumentView } from './vendor-bills.ts';
 
 const person = { kind: 'person' as const };
 
@@ -100,7 +117,7 @@ test('review 1: the screen keeps drafts in its own table, not in field cleanup',
     assert.ok(screen.includes(field), field);
   }
   assert.match(screen, /pendingForDraw\(drafts, draw\.drawId\)/);
-  assert.match(screen, /contingencyFormPending\(contingencyForms\[draw\.drawId\]\)/);
+  assert.match(screen, /contingencyFormPending\(ownValue\(contingencyForms, formKey\(jobId, draw\.drawId\)\)\)/);
   assert.match(panel, /useDraftField\(draftKey,/);
 });
 
@@ -304,4 +321,318 @@ test('an unfunded Contingency pool reads "Not funded" on the draft packet, not "
   assert.equal(approvedContingencyText(buildDraftPacketPreview(funded, 'd1')), '$0.00', 'a deliberate $0 pool is funded');
   const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
   assert.equal((screen.match(/approvedContingencyText\(packet\)/g) ?? []).length, 2);
+});
+
+/* ------------------------------------------------------------------ styles stay on the Draws screen */
+
+test('every Draws style is scoped under .draws-screen and no class collides with the Estimate Bid Helper', () => {
+  const css = readFileSync(new URL('./draws.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  const headers = [...css.matchAll(/([^{};]+)\{/g)].map((match) => (match[1] ?? '').trim()).filter((header) => !header.startsWith('@'));
+  assert.ok(headers.length > 50, 'rules were found');
+  for (const header of headers) {
+    for (const selector of header.split(',')) assert.match(selector.trim(), /^\.draws-screen(?![\w-])/, `scoped: ${selector.trim()}`);
+  }
+  assert.doesNotMatch(css, /(?<![\w-])\.helper-detail/, 'the Estimate Bid Helper class is not styled here');
+  assert.doesNotMatch(css, /\.num(?![\w-])/, 'no generic .num rule');
+  // Markup uses only the Draws names, so estimate.css `.helper-detail:not([open]) > :not(summary)` can never hide the expanded Draw Helper.
+  for (const file of ['./DrawHelperPanel.tsx', './DrawsScreen.tsx']) {
+    const source = readFileSync(new URL(file, import.meta.url), 'utf8');
+    const tokens = [...source.matchAll(/className=(?:"([^"]*)"|\{`([^`]*)`\})/g)].flatMap((match) => (match[1] ?? match[2] ?? '').split(/\s+/));
+    for (const banned of ['helper-detail', 'num', 'helper-figures', 'helper-tile', 'helper-note']) assert.ok(!tokens.includes(banned), `${file} uses ${banned}`);
+  }
+  const panel = readFileSync(new URL('./DrawHelperPanel.tsx', import.meta.url), 'utf8');
+  assert.match(panel, /<div className="draws-helper-detail">/);
+  const estimate = readFileSync(new URL('../ui/estimate.css', import.meta.url), 'utf8');
+  assert.match(estimate, /\.helper-detail:not\(\[open\]\)/, 'the rule this guards against still exists in the Estimate styles');
+});
+
+/* ------------------------------------------------------------------ typing while a write is out */
+
+function deferred<T>() {
+  let resolve: (value: T) => void = () => undefined;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+/** One money field driven exactly as the screen drives it: the draft table, typing, commits and saved-value changes. */
+function moneyFieldHarness(initialSaved: string) {
+  const key = draftKey('amount', 'd1', 'ln-walls');
+  let table: DraftTable = {};
+  let saved = initialSaved;
+  const toText = (cents: number) => (cents / 100).toFixed(2);
+  return {
+    key,
+    table: () => table,
+    draft: () => ownValue(table, key) ?? null,
+    shown: () => liveDraft(table, key, saved)?.text ?? saved,
+    type(text: string) {
+      table = withDraft(table, key, draftAfterType(ownValue(table, key), text, saved, textState(text, parseMoney(saved) ?? 0, (typed) => parseMoney(typed) ?? 0)));
+    },
+    /** The server's book arrives with a new saved value; the field's clean-up effect runs. */
+    save(text: string) {
+      saved = text;
+      if (draftIsOutdated(ownValue(table, key), saved)) table = withDraft(table, key, null);
+    },
+    commit(send: (cents: number) => Promise<string | null>) {
+      return commitDraftField(
+        {
+          read: () => liveDraft(table, key, saved),
+          update: (change) => {
+            table = withDraft(table, key, change(ownValue(table, key) ?? null));
+          },
+          savedText: () => saved,
+        },
+        { parse: (typed) => parseMoney(typed) ?? 0, saved: parseMoney(saved) ?? 0, toText, send },
+      );
+    },
+  };
+}
+
+test('typing a newer value while a write is out keeps it pending; it never snaps back or clears the Issue gate', async () => {
+  const field = moneyFieldHarness('0.00');
+  const answer = deferred<string | null>();
+  field.type('500');
+  const done = field.commit(() => answer.promise);
+  field.type('700');
+  field.save('500.00'); // the server's book can land before the field hears the answer
+  assert.equal(field.shown(), '700', 'the saved 500 does not replace newer typing');
+  answer.resolve(null);
+  await done;
+  assert.equal(field.shown(), '700');
+  assert.deepEqual(field.draft(), { text: '700', error: null, base: '500.00', state: 'dirty' });
+  assert.equal(issueGate([], pendingForDraw(field.table(), 'd1')).canIssue, false, 'the unsent 700 still blocks Issue');
+
+  // A refusal marks only the text that was sent; newer typing stays pending, without the old reason.
+  const refusedField = moneyFieldHarness('0.00');
+  const refusal = deferred<string | null>();
+  refusedField.type('500');
+  const refusedDone = refusedField.commit(() => refusal.promise);
+  refusedField.type('700');
+  refusal.resolve('A line would bill past its approved amount.');
+  await refusedDone;
+  assert.deepEqual(refusedField.draft(), { text: '700', error: null, base: '0.00', state: 'dirty' });
+
+  // With no newer typing, a refusal keeps the sent text with its reason, and a save clears it.
+  const plain = moneyFieldHarness('0.00');
+  plain.type('500');
+  await plain.commit(async () => 'Refused.');
+  assert.deepEqual(plain.draft(), { text: '500', error: 'Refused.', base: '0.00', state: 'invalid' });
+  plain.type('400');
+  const saving = plain.commit(async () => null);
+  plain.save('400.00');
+  await saving;
+  assert.equal(plain.draft(), null);
+});
+
+test('0, then 500, then 0 again before the 500 answers sends the final 0', async () => {
+  const field = moneyFieldHarness('0.00');
+  const sent: number[] = [];
+  const answers: ReturnType<typeof deferred<string | null>>[] = [];
+  const send = (cents: number) => {
+    sent.push(cents);
+    const answer = deferred<string | null>();
+    answers.push(answer);
+    return answer.promise;
+  };
+  field.type('500');
+  const first = field.commit(send);
+  field.type('0');
+  const second = field.commit(send);
+  assert.deepEqual(sent, [50_000, 0], 'the 0 is compared with the 500 in flight, not with the 0 saved before it');
+  // Committing the in-flight value again does not send it twice.
+  const repeat = field.commit(send);
+  assert.deepEqual(sent, [50_000, 0]);
+  field.save('500.00');
+  answers[0]?.resolve(null);
+  await first;
+  assert.equal(field.shown(), '0', 'an older answer never settles the newer value');
+  assert.equal(issueGate([], pendingForDraw(field.table(), 'd1')).canIssue, false);
+  field.save('0.00');
+  answers[1]?.resolve(null);
+  await Promise.all([second, repeat]);
+  assert.equal(field.draft(), null);
+  assert.equal(field.shown(), '0.00');
+});
+
+test('a Contingency add that answers after more typing keeps the new charge; the form clears only what was sent', () => {
+  const identity = freshAddIdentity();
+  const sent = { description: 'Extra blocking', amount: '200', lineId: '', costCode: '' };
+  const latestSame: ContingencyForm = { ...emptyContingencyForm(), ...sent, identity };
+  const saved = identityAfterOutcome(identity, { ok: true, code: null });
+  const cleared = contingencyFormAfterAdd(latestSame, sent, saved, null);
+  assert.equal(cleared.description, '');
+  assert.equal(contingencyFormPending(cleared), null);
+
+  const typedMeanwhile: ContingencyForm = { ...latestSame, description: 'Second charge', amount: '75' };
+  const kept = contingencyFormAfterAdd(typedMeanwhile, sent, saved, null);
+  assert.equal(kept.description, 'Second charge');
+  assert.equal(kept.amount, '75');
+  assert.equal(kept.identity, saved.identity, 'the next add is a new row and request');
+  assert.notEqual(kept.identity.rowId, identity.rowId);
+  assert.equal(contingencyFormPending(kept), 'dirty', 'the unadded charge still blocks Issue');
+
+  const refused = identityAfterOutcome(identity, { ok: false, code: 'contingency_overdraw' });
+  assert.equal(contingencyFormAfterAdd(latestSame, sent, refused, 'Too much.').error, 'Too much.');
+  assert.equal(contingencyFormAfterAdd(typedMeanwhile, sent, refused, 'Too much.').error, null, 'a refusal is not pinned on content it never saw');
+
+  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
+  assert.match(screen, /contingencyFormAfterAdd\(latest, sent, after, refusal\)/);
+  // The bill upload and bill correction forms are locked while their own save is out.
+  assert.match(screen, /<fieldset className="draws-fieldset" disabled=\{uploading\}>/);
+  assert.match(screen, /<fieldset className="draws-fieldset" disabled=\{saving\}>/);
+});
+
+/* ------------------------------------------------------------------ write queue */
+
+test('the write queue joins a repeat only with the last write queued, so 100, 200, 100 ends on 100', async () => {
+  const queue = createCommandQueue();
+  let saved = 0;
+  const runs: number[] = [];
+  const firstGate = deferred<void>();
+  const write = (value: number) =>
+    queue.run(`set_line_amount|${value}`, async () => {
+      runs.push(value);
+      if (runs.length === 1) await firstGate.promise;
+      saved = value;
+      return value;
+    });
+  const answers = [write(100), write(200), write(100)];
+  firstGate.resolve();
+  assert.deepEqual(await Promise.all(answers), [100, 200, 100]);
+  assert.deepEqual(runs, [100, 200, 100]);
+  assert.equal(saved, 100);
+
+  // A repeat of the last write (Enter then blur) is still one write.
+  const enter = write(300);
+  const blur = write(300);
+  assert.equal(enter, blur);
+  await Promise.all([enter, blur]);
+  assert.deepEqual(runs, [100, 200, 100, 300]);
+  assert.equal(queue.inFlight(), 0);
+});
+
+/* ------------------------------------------------------------------ bill files against the server */
+
+test('a stored bill file is read back through draws.read_bill_document and shown with the download-only rule', () => {
+  assert.deepEqual(readBillDocumentRequestFor('job-1', 'b1'), { name: 'draws.read_bill_document', input: { jobId: 'job-1', billId: 'b1' } });
+  for (const size of [0, 1, 2, 3, 4, 5, 100, 1001]) {
+    const bytes = new Uint8Array(size).map((_value, index) => (index * 37 + 11) & 255);
+    assert.deepEqual(base64ToBytes(bytesToBase64(bytes)), bytes, `size ${size}`);
+    assert.equal(bytesToBase64(bytes), Buffer.from(bytes).toString('base64'));
+  }
+  assert.throws(() => base64ToBytes('abc'));
+  const bytes = new TextEncoder().encode('%PDF-1.4 synthetic bill');
+  const answer = { ok: true as const, result: { data: { billId: 'b1', sha256: sha256HexBytes(bytes), bytesBase64: bytesToBase64(bytes), document: { fileName: 'b1.pdf', mediaType: 'application/pdf' } } } };
+  const read = billDocumentFromReadAnswer(answer, sha256HexBytes);
+  assert.deepEqual(read, { name: 'b1.pdf', mediaType: 'application/pdf', bytes });
+  assert.equal(billDocumentFromReadAnswer({ ...answer, result: { data: { ...answer.result.data, sha256: '0'.repeat(64) } } }, sha256HexBytes), null, 'bytes that do not match the stored SHA-256 are refused');
+  assert.equal(billDocumentFromReadAnswer({ ok: false, error: { code: 'unknown_document', message: 'x' } }, sha256HexBytes), null);
+  // A feed bill with no file record still downloads, as bytes with no active type.
+  assert.deepEqual(billDocumentFromReadAnswer({ ok: true, result: { data: { ...answer.result.data, document: null } } }, sha256HexBytes)?.mediaType, 'application/octet-stream');
+
+  const pdf = { fileName: 'b1.pdf', mediaType: 'application/pdf' };
+  assert.deepEqual(readBillDocumentView(pdf, { name: 'b1.pdf', mediaType: 'application/pdf' }), { fileName: 'b1.pdf', mode: 'open', blobType: 'application/pdf' });
+  for (const active of [
+    { name: 'b1.svg', mediaType: 'image/svg+xml' },
+    { name: 'b1.html', mediaType: 'text/html' },
+    { name: 'b1.xml', mediaType: 'application/xml' },
+    { name: 'b1.pdf', mediaType: 'image/svg+xml' },
+    { name: 'b1.svg', mediaType: 'application/pdf' },
+  ]) {
+    assert.deepEqual(readBillDocumentView(pdf, active).mode, 'download', JSON.stringify(active));
+    assert.equal(readBillDocumentView(pdf, active).blobType, 'application/octet-stream');
+  }
+  assert.equal(readBillDocumentView({ fileName: 'b1.svg', mediaType: 'image/svg+xml' }, { name: 'b1.pdf', mediaType: 'application/pdf' }).mode, 'download', 'a stored active type never opens');
+  assert.equal(readBillDocumentView(null, { name: 'b1.pdf', mediaType: 'application/pdf' }).mode, 'download');
+
+  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
+  assert.match(screen, /onReadBillDocument\?: \(billId: string\) => Promise<BillDocumentBytes \| null>;/);
+  assert.match(screen, /readDocument=\{onReadBillDocument\}/);
+  assert.match(screen, /const canOpen = stored != null \|\| \(readDocument != null && bill\.documentSha256 != null\);/);
+  assert.match(screen, /const view = readBillDocumentView\(bill\.document, read\);/);
+});
+
+/* ------------------------------------------------------------------ deleted drafts, odd ids, jobs */
+
+test('deleting a draft Draw drops its typed and refused values, so a new draft with the same id starts clean', () => {
+  let table: DraftTable = {};
+  table = withDraft(table, draftKey('amount', 'draft-2', 'ln-walls'), refusedDraft('999999', '0.00', 'Too much.'));
+  table = withDraft(table, draftKey('tax', 'draft-2'), typedDraft('8.25', '', 'dirty'));
+  table = withDraft(table, draftKey('amount', 'draft-1', 'ln-walls'), typedDraft('5', '0.00', 'dirty'));
+  table = withDraft(table, draftKey('fund', '*'), typedDraft('10', '5000.00', 'dirty'));
+  const after = withoutDrawDrafts(table, 'draft-2');
+  assert.deepEqual(Object.keys(after).sort(), [draftKey('amount', 'draft-1', 'ln-walls'), draftKey('fund', '*')].sort());
+  assert.deepEqual(Object.keys(pendingForDraw(after, 'draft-2')), [draftKey('fund', '*')], 'only the pool field (every Draw) remains');
+  assert.equal(withoutDrawDrafts(after, 'draft-9'), after);
+  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
+  assert.match(screen, /updateJobDrafts\(\(table\) => withoutDrawDrafts\(table, removed\)\)/);
+});
+
+test('Draw ids such as constructor, toString and __proto__ are plain keys, never inherited values', () => {
+  const forms: Record<string, ContingencyForm> = {};
+  for (const id of ['constructor', 'toString', 'hasOwnProperty', '__proto__']) {
+    assert.equal(ownValue(forms, id), undefined, id);
+    assert.equal(contingencyFormPending(ownValue(forms, id)), null, id);
+    assert.deepEqual(pendingForDraw({}, id), {}, id);
+  }
+  const set = withOwnValue(forms, '__proto__', { ...emptyContingencyForm(), amount: '5' });
+  assert.equal(Object.getPrototypeOf(set), Object.prototype, 'the prototype is never replaced');
+  assert.equal(ownValue(set, '__proto__')?.amount, '5');
+  assert.equal(ownValue(withOwnValue(set, '__proto__', undefined), '__proto__'), undefined);
+  const drafts = withDraft({}, draftKey('tax', 'constructor'), typedDraft('5', '', 'dirty'));
+  assert.deepEqual(Object.keys(pendingForDraw(drafts, 'constructor')), [draftKey('tax', 'constructor')]);
+  assert.equal(liveDraft({}, 'toString', ''), null);
+
+  let book = run(syntheticDrawBook(), { type: 'create_draft', drawId: 'constructor' });
+  book = run(book, { type: 'create_draft', drawId: 'toString' });
+  assert.equal(resolveDrawId(book, 'constructor'), 'constructor');
+  assert.equal(resolveDrawId(book, 'valueOf'), 'toString');
+
+  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(screen, /contingencyForms\[|formsRef\.current\[|blockerText\[/, 'no plain-object lookup by id');
+  assert.match(screen, /ownValue\(blockerText, code\)/);
+});
+
+test('a book for another job always shows, a later first Draw is selected, and drafts are kept per job', () => {
+  const jobA = { ...syntheticDrawBook(), jobId: 'job-a' };
+  const jobB = { ...syntheticDrawBook(), jobId: 'job-b' };
+  assert.equal(newerState({ book: jobA, revision: 12 }, { book: jobB, revision: 3 }).book.jobId, 'job-b', 'a lower revision on another job is not older');
+  assert.equal(newerState({ book: jobA, revision: 12 }, { book: jobA, revision: 3 }).revision, 12);
+
+  // No Draw yet: nothing is chosen. An agent then creates the first Draw: it is selected without any change event.
+  assert.equal(resolveDrawId(jobA, null), null);
+  const withDraw = run(jobA, { type: 'create_draft', drawId: 'agent-1' });
+  assert.equal(resolveDrawId(withDraw, null), 'agent-1');
+  const two = run(withDraw, { type: 'create_draft', drawId: 'agent-2' });
+  assert.equal(resolveDrawId(two, 'agent-1'), 'agent-1', 'a chosen Draw stays chosen');
+  assert.equal(resolveDrawId(run(two, { type: 'remove_draft', drawId: 'agent-2' }), 'agent-2'), 'agent-1', 'a removed Draw falls back to the newest');
+  assert.equal(resolveLineId(jobA, 'gone'), jobA.lines[0]?.lineId);
+
+  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
+  assert.match(screen, /const drawId = resolveDrawId\(book, chosenDrawId\);/);
+  assert.match(screen, /const drafts = ownValue\(draftsByJob, jobId\) \?\? noDrafts;/);
+  assert.match(screen, /function formKey\(jobId: string, drawId: string\)/);
+});
+
+test('the Draw Helper shows the chosen This Draw amount and its charge with tax, and Vendor bills open before any Draw', () => {
+  let book = run(syntheticDrawBook(), { type: 'create_draft', drawId: 'd1' });
+  book = run(book, { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 100_000 });
+  const untaxed = drawHelperRow(book, 'd1', 'ln-walls');
+  assert.equal(untaxed.actualDrawCents, 100_000);
+  assert.equal(untaxed.actualTaxCents, null, 'no tax rate yet: missing, not $0');
+  assert.equal(untaxed.actualCustomerChargeCents, null);
+  const taxed = drawHelperRow(run(book, { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 825 }), 'd1', 'ln-walls');
+  assert.equal(taxed.actualTaxCents, 8_250);
+  assert.equal(taxed.actualCustomerChargeCents, 108_250);
+  assert.equal(drawHelperRow(run(book, { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 }), 'd1', 'ln-walls').actualCustomerChargeCents, 100_000);
+
+  const panel = readFileSync(new URL('./DrawHelperPanel.tsx', import.meta.url), 'utf8');
+  const tile = panel.slice(panel.indexOf('<dl className="draws-helper-figures">'), panel.indexOf('{overridden ?'));
+  assert.ok(tile.includes('row.actualDrawCents') && tile.includes('row.actualCustomerChargeCents') && tile.includes('row.actualTaxCents'), 'shown on every tile, not only when it differs from a suggestion');
+  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
+  assert.match(screen, /\{!draw \|\| view === 'sheet' \? \(\s*<VendorBillPanel/);
+  const conditional = screen.slice(screen.indexOf('{!draw ? ('), screen.indexOf('{!draw || view'));
+  assert.ok(!conditional.includes('<VendorBillPanel'), 'Vendor bills are not inside the selected-Draw branch');
 });

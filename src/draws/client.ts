@@ -145,10 +145,41 @@ export function nextScreenState(current: ScreenState, outcome: Pick<CommandOutco
   return newerState(current, outcome.state);
 }
 
-/** `incoming` unless it is older than `current`. Standalone states have no revision and always follow order. */
+/**
+ * `incoming` unless it is older than `current`. Standalone states have no revision and always follow
+ * order. A book for another job always replaces the one shown: revisions count per job, so a lower
+ * revision on a different job is not older.
+ */
 export function newerState(current: ScreenState, incoming: ScreenState): ScreenState {
+  if (current.book.jobId !== incoming.book.jobId) return incoming;
   if (current.revision == null || incoming.revision == null) return incoming;
   return incoming.revision >= current.revision ? incoming : current;
+}
+
+/** The Draw to show: the chosen one while it exists, otherwise the newest Draw (or none). */
+export function resolveDrawId(book: Pick<DrawBook, 'draws'>, drawId: string | null): string | null {
+  if (drawId != null && book.draws.some((draw) => draw.drawId === drawId)) return drawId;
+  return book.draws.at(-1)?.drawId ?? null;
+}
+
+/** The line to highlight: the chosen one while it exists, otherwise the first line (or none). */
+export function resolveLineId(book: Pick<DrawBook, 'lines'>, lineId: string | null): string | null {
+  if (lineId != null && book.lines.some((line) => line.lineId === lineId)) return lineId;
+  return book.lines[0]?.lineId ?? null;
+}
+
+/** A value kept under `key` in a plain record, never one inherited from Object.prototype (`constructor`, `toString`). */
+export function ownValue<T>(record: Record<string, T> | null | undefined, key: string): T | undefined {
+  return record != null && Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
+/** `record` with `key` set (or removed when `value` is undefined), always as an own property, even for `__proto__`. */
+export function withOwnValue<T>(record: Record<string, T>, key: string, value: T | undefined): Record<string, T> {
+  const next: Record<string, T> = {};
+  const put = (name: string, item: T) => Object.defineProperty(next, name, { value: item, enumerable: true, writable: true, configurable: true });
+  for (const [name, item] of Object.entries(record)) if (name !== key) put(name, item);
+  if (value !== undefined) put(key, value);
+  return next;
 }
 
 /* ------------------------------------------------------------------ one write at a time */
@@ -156,8 +187,10 @@ export function newerState(current: ScreenState, incoming: ScreenState): ScreenS
 export type CommandQueue = {
   /**
    * Run `task` after every earlier task has finished, so each write starts from the newest saved
-   * state and revision. A task with the same key as one still queued or running is not run again:
-   * its caller gets the same answer (Enter followed by blur sends one write, not two).
+   * state and revision. A task with the same key as the last one queued (still queued or running)
+   * is not run again: its caller gets the same answer (Enter followed by blur sends one write, not
+   * two). A repeat of an earlier write with another write after it is sent again, so 100, 200, 100
+   * ends on 100.
    */
   run: <T>(key: string, task: () => Promise<T>) => Promise<T>;
   /** Writes queued or running. */
@@ -167,21 +200,23 @@ export type CommandQueue = {
 export function createCommandQueue(onChange?: (inFlight: number) => void): CommandQueue {
   let tail: Promise<unknown> = Promise.resolve();
   let count = 0;
-  const active = new Map<string, Promise<unknown>>();
+  /** The last task queued, while it is still queued or running. Only it can absorb a repeat. */
+  let last: { key: string; promise: Promise<unknown> } | null = null;
   return {
     inFlight: () => count,
     run<T>(key: string, task: () => Promise<T>): Promise<T> {
-      const existing = active.get(key);
-      if (existing) return existing as Promise<T>;
+      if (last && last.key === key) return last.promise as Promise<T>;
       count += 1;
       onChange?.(count);
+      const entry: { key: string; promise: Promise<unknown> } = { key, promise: Promise.resolve() };
       const promise = tail.then(task, task).finally(() => {
         count -= 1;
-        active.delete(key);
+        if (last === entry) last = null;
         onChange?.(count);
       });
+      entry.promise = promise;
       tail = promise.catch(() => undefined);
-      active.set(key, promise);
+      last = entry;
       return promise;
     },
   };
@@ -202,7 +237,19 @@ export type PendingState = 'dirty' | 'invalid';
  * preview or switching Draws never loses it. `base` is the saved value the text was typed over; when the
  * saved value changes, the draft no longer applies. `state` is what it means for issue.
  */
-export type FieldDraft = { text: string; error: string | null; base: string; state: PendingState | null };
+export type FieldDraft = {
+  text: string;
+  error: string | null;
+  base: string;
+  state: PendingState | null;
+  /**
+   * The newest value sent and not yet answered: its id, the text sent, and the saved text it becomes.
+   * While it is set the draft is never dropped for a changed saved value, newer typing is kept, and a
+   * commit compares against it (not against the older saved value).
+   */
+  submitted?: SubmittedValue | null;
+};
+export type SubmittedValue = { id: string; text: string; base: string };
 export type DraftTable = Record<string, FieldDraft>;
 
 /** Scope `*` marks a field that changes every Draw's packet (the Contingency pool); `-` one that changes none. */
@@ -218,14 +265,139 @@ export function withDraft(table: DraftTable, key: string, draft: FieldDraft | nu
     delete next[key];
     return next;
   }
-  if (current && current.text === draft.text && current.error === draft.error && current.base === draft.base && current.state === draft.state) return table;
-  return { ...table, [key]: draft };
+  if (
+    current &&
+    current.text === draft.text &&
+    current.error === draft.error &&
+    current.base === draft.base &&
+    current.state === draft.state &&
+    sameSubmitted(current.submitted, draft.submitted)
+  )
+    return table;
+  return withOwnValue(table, key, draft);
 }
 
-/** The draft for a field, or null when there is none or its saved value has since changed. */
+function sameSubmitted(a: SubmittedValue | null | undefined, b: SubmittedValue | null | undefined): boolean {
+  if (!a || !b) return !a && !b;
+  return a.id === b.id && a.text === b.text && a.base === b.base;
+}
+
+/** The draft for a field, or null when there is none or its saved value has since changed (unless a write for it is still out). */
 export function liveDraft(table: DraftTable, key: string, base: string): FieldDraft | null {
-  const draft = Object.hasOwn(table, key) ? table[key] : undefined;
-  return draft && draft.base === base ? draft : null;
+  const draft = ownValue(table, key);
+  return draft && (draft.base === base || draft.submitted) ? draft : null;
+}
+
+/** Whether a stored draft should be dropped because the saved value it was typed over has changed. */
+export function draftIsOutdated(draft: FieldDraft | null | undefined, savedText: string): boolean {
+  return draft != null && !draft.submitted && draft.base !== savedText;
+}
+
+/** Every field draft except those for one Draw (used when that draft Draw is deleted). */
+export function withoutDrawDrafts(table: DraftTable, drawId: string): DraftTable {
+  let next = table;
+  for (const key of Object.keys(table)) if (key.split(':')[1] === drawId) next = withDraft(next, key, null);
+  return next;
+}
+
+/** Typing into a field. While a write for it is out, the draft is kept (even text equal to the saved text). */
+export function draftAfterType(current: FieldDraft | null | undefined, text: string, base: string, state: PendingState | null): FieldDraft | null {
+  if (current?.submitted) return { text, error: null, base: current.base, state: 'dirty', submitted: current.submitted };
+  return typedDraft(text, base, state);
+}
+
+/** The draft while `submitted` is being sent: the text stays, marked as not yet applied. */
+export function draftForSubmit(current: FieldDraft | null | undefined, text: string, base: string, submitted: SubmittedValue): FieldDraft {
+  return { text, error: null, base: current?.base ?? base, state: 'dirty', submitted };
+}
+
+/**
+ * The draft once the answer for `submittedId` comes back. Only the newest write's answer settles the
+ * draft, and only text that still equals what was sent is cleared (saved) or marked refused. Newer
+ * typing stays pending, based on the value just saved (or on the current saved value after a refusal).
+ */
+export function draftAfterSettle(
+  current: FieldDraft | null | undefined,
+  submittedId: string,
+  outcome: { ok: boolean; error: string | null; savedText: string },
+): FieldDraft | null {
+  if (!current) return null;
+  const sent = current.submitted;
+  if (!sent || sent.id !== submittedId) return current;
+  // Newer text keeps its own state: still pending, or refused by its own check before it was sent.
+  const kept = (base: string): FieldDraft => ({ text: current.text, error: current.error, base, state: current.error ? 'invalid' : 'dirty' });
+  if (outcome.ok) {
+    if (current.text === sent.text || (current.text === sent.base && !current.error)) return null;
+    return kept(sent.base);
+  }
+  if (current.text === sent.text) return refusedDraft(current.text, outcome.savedText, outcome.error ?? 'Not saved.');
+  return current.text === outcome.savedText && !current.error ? null : kept(outcome.savedText);
+}
+
+/**
+ * Whether a commit sends. `reference` is the value the field will hold once every write already sent
+ * lands: the newest in-flight value, or the saved value when nothing is out. So 0, then 500, then 0
+ * again before the 500 answers sends the final 0.
+ */
+export function commitDecision<T>(value: T, reference: T, force = false): 'send' | 'same' {
+  return !force && value === reference ? 'same' : 'send';
+}
+
+export type CommitOptions<T> = {
+  /** Read the typed text. A throw is shown as the refusal. */
+  parse: (text: string) => T;
+  /** The saved value. */
+  saved: T;
+  /** The saved text a value becomes (the same text the field shows once it is saved). */
+  toText: (value: T) => string;
+  /** Send the value; resolve to null when saved or to the refusal message. */
+  send: (value: T) => Promise<string | null | void> | string | null | void;
+  /** A value that is never sent (for example an empty percent); the field only drops its error. */
+  skip?: (value: T) => boolean;
+  /** Send even when the value equals the saved one (a recalculation). */
+  force?: boolean;
+};
+
+/** How a commit reads and changes one field's draft. `update` must work on the newest draft. */
+export type DraftAccess = {
+  read: () => FieldDraft | null;
+  update: (change: (current: FieldDraft | null) => FieldDraft | null) => void;
+  savedText: () => string;
+};
+
+/**
+ * Send a field's typed value unless it equals the value the field will hold anyway (the newest value
+ * already sent, or the saved one). When the answer comes back, only text still equal to what was sent
+ * is cleared or marked refused; anything typed meanwhile stays pending and keeps blocking issue.
+ */
+export async function commitDraftField<T>(access: DraftAccess, options: CommitOptions<T>): Promise<void> {
+  const current = access.read();
+  const savedText = access.savedText();
+  const text = current?.text ?? savedText;
+  const inFlight = current?.submitted ?? null;
+  let value: T;
+  try {
+    value = options.parse(text);
+  } catch (caught) {
+    const refusal = errorMessage(caught);
+    access.update((latest) => (latest?.submitted ? { ...latest, error: refusal, state: 'invalid' } : refusedDraft(text, savedText, refusal)));
+    return;
+  }
+  const valueText = options.toText(value);
+  const referenceText = inFlight ? inFlight.base : options.toText(options.saved);
+  if (options.skip?.(value) || commitDecision(valueText, referenceText, Boolean(options.force) && !inFlight) === 'same') {
+    access.update((latest) => (latest?.submitted ? { ...latest, error: null } : typedDraft(text, savedText, null)));
+    return;
+  }
+  const sent: SubmittedValue = { id: newRequestId('edit'), text, base: valueText };
+  access.update((latest) => draftForSubmit(latest, text, savedText, sent));
+  let problem: string | null;
+  try {
+    problem = (await options.send(value)) ?? null;
+  } catch (caught) {
+    problem = errorMessage(caught);
+  }
+  access.update((latest) => draftAfterSettle(latest, sent.id, { ok: problem == null, error: problem, savedText: access.savedText() }));
 }
 
 /** Draft for typed text: none when it is exactly the saved text; otherwise its pending state. */
@@ -282,6 +454,29 @@ export function identityAfterOutcome(identity: AddIdentity, outcome: { ok: boole
 
 export type ContingencyForm = { description: string; amount: string; lineId: string; costCode: string; error: string | null; identity: AddIdentity };
 
+export type ContingencyFields = Pick<ContingencyForm, 'description' | 'amount' | 'lineId' | 'costCode'>;
+
+function sameContingencyFields(a: ContingencyFields, b: ContingencyFields): boolean {
+  return a.description === b.description && a.amount === b.amount && a.lineId === b.lineId && a.costCode === b.costCode;
+}
+
+/**
+ * The Contingency form once an add answers. A saved add empties the form only when it still holds
+ * exactly what was sent; a charge typed while the add was out stays, with a fresh identity (it is a
+ * new row). A refusal is shown only on the content it refused.
+ */
+export function contingencyFormAfterAdd(
+  latest: ContingencyForm,
+  sent: ContingencyFields,
+  after: { identity: AddIdentity; reset: boolean },
+  error: string | null,
+): ContingencyForm {
+  const unchanged = sameContingencyFields(latest, sent);
+  if (after.reset) return unchanged ? { ...emptyContingencyForm(), identity: after.identity } : { ...latest, error: null, identity: after.identity };
+  if (!unchanged) return { ...latest, identity: after.identity };
+  return { ...latest, identity: after.identity, error };
+}
+
 export function emptyContingencyForm(): ContingencyForm {
   return { description: '', amount: '', lineId: '', costCode: '', error: null, identity: freshAddIdentity() };
 }
@@ -325,6 +520,38 @@ export function operationRequestFor(jobId: string, request: CommandRequest): { n
     input.document = { fileName, mediaType };
   }
   return { name: `draws.${type}`, input };
+}
+
+/** The read for a stored bill file (`draws.read_bill_document`). */
+export function readBillDocumentRequestFor(jobId: string, billId: string): { name: string; input: Record<string, unknown> } {
+  return { name: 'draws.read_bill_document', input: { jobId, billId } };
+}
+
+export type BillDocumentBytes = { name: string; mediaType: string; bytes: Uint8Array };
+
+/**
+ * The file from a `draws.read_bill_document` answer, or null when the read failed or the bytes do not
+ * match the stored SHA-256. The screen still decides open or download from the name and type.
+ */
+export function billDocumentFromReadAnswer(answer: OperationAnswerLike, checkSha256: (bytes: Uint8Array) => string): BillDocumentBytes | null {
+  if (!answer.ok) return null;
+  const result = answer.result as { data?: { bytesBase64?: unknown; sha256?: unknown; document?: { fileName?: unknown; mediaType?: unknown } | null } } | null;
+  const data = result?.data;
+  if (!data || typeof data.bytesBase64 !== 'string' || typeof data.sha256 !== 'string') return null;
+  let bytes: Uint8Array;
+  try {
+    bytes = base64ToBytes(data.bytesBase64);
+  } catch {
+    return null;
+  }
+  if (checkSha256(bytes) !== data.sha256) return null;
+  const fileName = data.document?.fileName;
+  const mediaType = data.document?.mediaType;
+  return {
+    name: typeof fileName === 'string' && fileName.trim() ? fileName : 'bill',
+    mediaType: typeof mediaType === 'string' && mediaType.trim() ? mediaType : 'application/octet-stream',
+    bytes,
+  };
 }
 
 /** The read that reloads the screen after a stale revision, and the state it returns. */
@@ -381,6 +608,26 @@ export function bytesToBase64(bytes: Uint8Array): string {
     out += base64Alphabet[(triple >> 12) & 63];
     out += b === undefined ? '=' : base64Alphabet[(triple >> 6) & 63];
     out += c === undefined ? '=' : base64Alphabet[triple & 63];
+  }
+  return out;
+}
+
+/** Decode base64 without Node's Buffer. Throws on text that is not base64. */
+export function base64ToBytes(text: string): Uint8Array {
+  const clean = text.replace(/\s+/g, '');
+  if (clean.length % 4 !== 0 || /[^A-Za-z0-9+/=]/.test(clean) || /=[^=]/.test(clean)) throw new Error('Not base64.');
+  const padding = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0;
+  const out = new Uint8Array((clean.length / 4) * 3 - padding);
+  let index = 0;
+  for (let offset = 0; offset < clean.length; offset += 4) {
+    let triple = 0;
+    for (let part = 0; part < 4; part += 1) {
+      const char = clean[offset + part] ?? '=';
+      triple = (triple << 6) | (char === '=' ? 0 : base64Alphabet.indexOf(char));
+    }
+    if (index < out.length) out[index++] = (triple >> 16) & 255;
+    if (index < out.length) out[index++] = (triple >> 8) & 255;
+    if (index < out.length) out[index++] = triple & 255;
   }
   return out;
 }

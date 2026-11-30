@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useRef, useState } from 'react';
 import {
   commandKey,
+  contingencyFormAfterAdd,
   contingencyFormPending,
   createCommandQueue,
   draftKey,
@@ -10,10 +11,16 @@ import {
   issueGate,
   newerState,
   nextScreenState,
+  ownValue,
   pendingForDraw,
+  resolveDrawId,
+  resolveLineId,
   runScreenCommand,
   textState,
   withDraft,
+  withOwnValue,
+  withoutDrawDrafts,
+  type BillDocumentBytes,
   type CommandHandler,
   type CommandOutcome,
   type CommandQueue,
@@ -42,7 +49,7 @@ import {
 } from './model.ts';
 import { approvedContingencyText, buildDraftPacketPreview, groupLinesForPacket, reprintPacket, sha256HexBytes, type DrawPacketView, type InvoiceNumberFormatter } from './packet.ts';
 import { DraftContext, useDraftField, type DraftStore } from './useDraft.ts';
-import { billDocumentBlobType, billDocumentOpenMode, billFileAccept, duplicateOf, lookupBills, suggestMatches, unresolvedBills } from './vendor-bills.ts';
+import { billDocumentBlobType, billDocumentOpenMode, billFileAccept, duplicateOf, lookupBills, readBillDocumentView, suggestMatches, unresolvedBills } from './vendor-bills.ts';
 import './draws.css';
 
 type Props = {
@@ -64,7 +71,15 @@ type Props = {
    * after a stale revision, and after a replayed answer when the server has moved on.
    */
   onReload?: () => Promise<ScreenState | null> | ScreenState | null;
+  /**
+   * Reads a stored bill file's bytes (for example with `draws.read_bill_document`, see
+   * `readBillDocumentRequestFor` and `billDocumentFromReadAnswer`), so a bill file can be opened or
+   * downloaded when the screen runs against the server. Active types (SVG, HTML, XML) only download.
+   */
+  onReadBillDocument?: (billId: string) => Promise<BillDocumentBytes | null>;
 };
+
+type ReadBillDocument = Props['onReadBillDocument'];
 
 type ApplyOptions = { documentBytes?: Uint8Array; requestId?: string };
 /** What `apply` reports: null when the change was saved, otherwise the message to show. */
@@ -83,8 +98,15 @@ const blockerText: Record<string, string> = {
 };
 
 function reasonText(code: string): string {
-  return blockerText[code] ?? messageForCode(code);
+  return ownValue(blockerText, code) ?? messageForCode(code);
 }
+
+/** Contingency forms are kept per job and Draw, so a Draw id reused on another job starts clean. */
+function formKey(jobId: string, drawId: string): string {
+  return JSON.stringify([jobId, drawId]);
+}
+
+const noDrafts: DraftTable = {};
 
 function drawName(draw: Draw): string {
   return draw.issue ? `Draw ${draw.issue.drawNumber} · ${draw.issue.invoiceNumber}` : `Draft ${draw.drawId}`;
@@ -103,7 +125,7 @@ function localId(prefix: string): string {
 
 const emptyFormView: ContingencyForm = { description: '', amount: '', lineId: '', costCode: '', error: null, identity: { rowId: '', requestId: '', payloadKey: null, uncertain: false } };
 
-export function DrawsScreen({ initialBook, book: controlledBook, baseRevision = null, actor = { kind: 'person' }, formatInvoiceNumber, onCommand, onReload }: Props) {
+export function DrawsScreen({ initialBook, book: controlledBook, baseRevision = null, actor = { kind: 'person' }, formatInvoiceNumber, onCommand, onReload, onReadBillDocument }: Props) {
   const startBook = controlledBook ?? initialBook;
   if (!startBook) throw new Error('DrawsScreen needs a book or an initialBook.');
   const [state, setState] = useState<ScreenState>({ book: startBook, revision: controlledBook ? baseRevision : null });
@@ -115,16 +137,32 @@ export function DrawsScreen({ initialBook, book: controlledBook, baseRevision = 
     if (next !== state) setState(next);
   }
   const book = state.book;
-  const [drawId, setDrawId] = useState<string | null>(startBook.draws.at(-1)?.drawId ?? null);
-  const [selectedLineId, setSelectedLineId] = useState<string | null>(startBook.lines[0]?.lineId ?? null);
+  const jobId = book.jobId;
+  // The chosen Draw and line, resolved against the book shown: a Draw that arrives later (for example
+  // one an agent created) is selected, and a Draw or line that is gone falls back to the newest one.
+  const [chosenDrawId, setDrawId] = useState<string | null>(startBook.draws.at(-1)?.drawId ?? null);
+  const drawId = resolveDrawId(book, chosenDrawId);
+  const [chosenLineId, setSelectedLineId] = useState<string | null>(startBook.lines[0]?.lineId ?? null);
+  const selectedLineId = resolveLineId(book, chosenLineId);
   const [error, setError] = useState<string | null>(null);
   const [stale, setStale] = useState(false);
   const [view, setView] = useState<'sheet' | 'packet'>('sheet');
   const [inFlight, setInFlight] = useState(0);
   const busy = inFlight > 0;
-  const [drafts, setDrafts] = useState<DraftTable>({});
+  // Typed field text is kept per job, so a field draft never carries over to another job's book.
+  const [draftsByJob, setDraftsByJob] = useState<Record<string, DraftTable>>({});
+  const drafts = ownValue(draftsByJob, jobId) ?? noDrafts;
   const [contingencyForms, setContingencyForms] = useState<Record<string, ContingencyForm>>({});
   const [confirmDelete, setConfirmDelete] = useState(false);
+  // Another job's book: nothing confirmed, refused or shown for the last job carries over.
+  const [shownJobId, setShownJobId] = useState(jobId);
+  if (shownJobId !== jobId) {
+    setShownJobId(jobId);
+    setConfirmDelete(false);
+    setError(null);
+    setStale(false);
+    setView('sheet');
+  }
   /** Bill file bytes kept by SHA-256 when the screen runs standalone (the synthetic bill store). */
   const documents = useRef(new Map<string, { bytes: Uint8Array; document: BillDocument }>());
   const stateRef = useRef(state);
@@ -135,8 +173,21 @@ export function DrawsScreen({ initialBook, book: controlledBook, baseRevision = 
   if (!queueRef.current) queueRef.current = createCommandQueue(setInFlight);
   const queue = queueRef.current;
 
-  const setDraft = useCallback((key: string, draft: FieldDraft | null) => setDrafts((table) => withDraft(table, key, draft)), []);
-  const draftStore = useMemo<DraftStore>(() => ({ drafts, setDraft }), [drafts, setDraft]);
+  const updateJobDrafts = useCallback(
+    (update: (table: DraftTable) => DraftTable) =>
+      setDraftsByJob((all) => {
+        const table = ownValue(all, jobId) ?? noDrafts;
+        const next = update(table);
+        return next === table ? all : withOwnValue(all, jobId, next);
+      }),
+    [jobId],
+  );
+  const setDraft = useCallback((key: string, draft: FieldDraft | null) => updateJobDrafts((table) => withDraft(table, key, draft)), [updateJobDrafts]);
+  const updateDraft = useCallback(
+    (key: string, update: (current: FieldDraft | null) => FieldDraft | null) => updateJobDrafts((table) => withDraft(table, key, update(ownValue(table, key) ?? null))),
+    [updateJobDrafts],
+  );
+  const draftStore = useMemo<DraftStore>(() => ({ drafts, setDraft, updateDraft }), [drafts, setDraft, updateDraft]);
 
   const draw = book.draws.find((item) => item.drawId === drawId) ?? null;
   const locked = draw?.status === 'issued';
@@ -154,7 +205,7 @@ export function DrawsScreen({ initialBook, book: controlledBook, baseRevision = 
   const draftPending: Record<string, PendingState> = {};
   if (draw && !locked) {
     Object.assign(draftPending, pendingForDraw(drafts, draw.drawId));
-    const formState = contingencyFormPending(contingencyForms[draw.drawId]);
+    const formState = contingencyFormPending(ownValue(contingencyForms, formKey(jobId, draw.drawId)));
     if (formState) draftPending[draftKey('contingency', draw.drawId)] = formState;
   }
 
@@ -207,14 +258,14 @@ export function DrawsScreen({ initialBook, book: controlledBook, baseRevision = 
     return outcome.ok ? null : (outcome.error ?? messageForCode(outcome.code ?? 'command_invalid'));
   };
 
-  const setContingencyForm = useCallback((id: string, update: ((form: ContingencyForm) => ContingencyForm) | null) => {
-    setContingencyForms((forms) => {
-      const next = { ...forms };
-      if (update == null) delete next[id];
-      else next[id] = update(forms[id] ?? emptyContingencyForm());
-      return next;
-    });
-  }, []);
+  const setContingencyForm = useCallback(
+    (id: string, update: ((form: ContingencyForm) => ContingencyForm) | null) => {
+      const key = formKey(jobId, id);
+      setContingencyForms((forms) => withOwnValue(forms, key, update == null ? undefined : update(ownValue(forms, key) ?? emptyContingencyForm())));
+    },
+    [jobId],
+  );
+  const contingencyFormFor = useCallback((id: string) => ownValue(formsRef.current, formKey(jobId, id)), [jobId]);
 
   async function newDraft() {
     const preferred = `draft-${book.draws.length + 1}`;
@@ -231,6 +282,8 @@ export function DrawsScreen({ initialBook, book: controlledBook, baseRevision = 
     if ((await apply({ type: 'remove_draft', drawId: removed })) == null) {
       setConfirmDelete(false);
       setContingencyForm(removed, null);
+      // A new draft may reuse this id: none of this Draw's typed or refused values may come back on it.
+      updateJobDrafts((table) => withoutDrawDrafts(table, removed));
       setDrawId(stateRef.current.book.draws.filter((item) => item.drawId !== removed).at(-1)?.drawId ?? null);
       setView('sheet');
     }
@@ -351,8 +404,8 @@ export function DrawsScreen({ initialBook, book: controlledBook, baseRevision = 
                   locked={locked}
                   busy={busy}
                   remainingCents={ledger.remainingCents}
-                  form={contingencyForms[draw.drawId] ?? emptyFormView}
-                  formsRef={formsRef}
+                  form={ownValue(contingencyForms, formKey(jobId, draw.drawId)) ?? emptyFormView}
+                  formOf={contingencyFormFor}
                   setForm={setContingencyForm}
                   run={run}
                   apply={apply}
@@ -382,9 +435,12 @@ export function DrawsScreen({ initialBook, book: controlledBook, baseRevision = 
                 onMarkup={(lineId, bps) => apply({ type: 'set_markup', lineId, markupBps: bps })}
               />
             </div>
-            <VendorBillPanel book={book} apply={apply} busy={busy} documents={documents.current} standalone={!onCommand} />
           </>
         )}
+        {/* Vendor bills can be added, looked up and matched at any time, even before the first draft Draw. */}
+        {!draw || view === 'sheet' ? (
+          <VendorBillPanel book={book} apply={apply} busy={busy} documents={documents.current} standalone={!onCommand} readDocument={onReadBillDocument} />
+        ) : null}
       </section>
     </DraftContext.Provider>
   );
@@ -451,11 +507,11 @@ function DrawSheet({
         <thead>
           <tr>
             <th scope="col" className="col-item">Item</th>
-            <th scope="col" className="num">Approved</th>
-            <th scope="col" className="num">Prior</th>
-            <th scope="col" className="num col-entry">This Draw</th>
-            <th scope="col" className="num col-pct">% complete</th>
-            <th scope="col" className="num">Remaining</th>
+            <th scope="col" className="draws-num">Approved</th>
+            <th scope="col" className="draws-num">Prior</th>
+            <th scope="col" className="draws-num col-entry">This Draw</th>
+            <th scope="col" className="draws-num col-pct">% complete</th>
+            <th scope="col" className="draws-num">Remaining</th>
             <th scope="col" className="col-done">Done</th>
           </tr>
         </thead>
@@ -513,39 +569,24 @@ function SheetRow({
     text.trim() === '' ? null : textState(text, row.percentCompleteBps, (typed) => parsePercent(typed)),
   );
 
-  async function commitAmount() {
-    let cents: number;
-    try {
-      cents = parseMoney(amount.text) ?? 0;
-    } catch (caught) {
-      amount.refuse(errorMessage(caught));
-      return;
-    }
-    if (cents === row.actualDrawCents) {
-      amount.clearError();
-      return;
-    }
-    // A refused amount stays in the box with its reason and blocks issue; it is never swapped for the old value.
-    const problem = await apply({ type: 'set_line_amount', drawId, lineId: row.lineId, currentCents: cents });
-    if (problem == null) amount.discard();
-    else amount.refuse(problem);
-  }
-  async function commitPercent(force = false) {
-    let bps: number | null;
-    try {
-      bps = parsePercent(percent.text);
-    } catch (caught) {
-      percent.refuse(errorMessage(caught));
-      return;
-    }
-    if (bps == null || (!force && bps === row.percentCompleteBps)) {
-      percent.clearError();
-      return;
-    }
-    const problem = await apply({ type: 'apply_percent_complete', drawId, lineId: row.lineId, percentCompleteBps: bps });
-    if (problem == null) percent.discard();
-    else percent.refuse(problem);
-  }
+  // A refused amount stays in the box with its reason and blocks issue; it is never swapped for the old
+  // value, and anything typed while a write is out stays pending.
+  const commitAmount = () =>
+    amount.commit({
+      parse: (typed) => parseMoney(typed) ?? 0,
+      saved: row.actualDrawCents,
+      toText: centsText,
+      send: (cents) => apply({ type: 'set_line_amount', drawId, lineId: row.lineId, currentCents: cents }),
+    });
+  const commitPercent = (force = false) =>
+    percent.commit({
+      parse: (typed) => parsePercent(typed),
+      saved: row.percentCompleteBps,
+      toText: pctText,
+      skip: (bps) => bps == null,
+      force,
+      send: (bps) => apply({ type: 'apply_percent_complete', drawId, lineId: row.lineId, percentCompleteBps: bps ?? 0 }),
+    });
   const amountState = locked ? null : amount.state;
   const percentState = locked ? null : percent.state;
   const invalidAmount = amountState != null;
@@ -563,9 +604,9 @@ function SheetRow({
           <span className={`status-badge tone-${row.status.tone}`}>{row.status.label}</span>
         </span>
       </th>
-      <td className="num" data-label="Approved">{formatMoney(row.approvedCents)}</td>
-      <td className="num" data-label="Prior">{formatMoney(row.priorBilledCents)}</td>
-      <td className="num col-entry" data-label="This Draw">
+      <td className="draws-num" data-label="Approved">{formatMoney(row.approvedCents)}</td>
+      <td className="draws-num" data-label="Prior">{formatMoney(row.priorBilledCents)}</td>
+      <td className="draws-num col-entry" data-label="This Draw">
         {locked ? (
           formatMoney(row.actualDrawCents)
         ) : (
@@ -585,7 +626,7 @@ function SheetRow({
           </>
         )}
       </td>
-      <td className="num col-pct" data-label="% complete">
+      <td className="draws-num col-pct" data-label="% complete">
         {locked ? (
           row.percentCompleteBps == null ? '—' : formatRate(row.percentCompleteBps)
         ) : (
@@ -615,7 +656,7 @@ function SheetRow({
           </>
         )}
       </td>
-      <td className="num" data-label="Remaining">{formatMoney(row.unusedAllowanceCents)}</td>
+      <td className="draws-num" data-label="Remaining">{formatMoney(row.unusedAllowanceCents)}</td>
       <td className="col-done" data-label="Done">
         <label className="done-toggle">
           <input
@@ -638,7 +679,7 @@ function ContingencySection({
   busy,
   remainingCents,
   form,
-  formsRef,
+  formOf,
   setForm,
   run,
   apply,
@@ -649,7 +690,7 @@ function ContingencySection({
   busy: boolean;
   remainingCents: number | null;
   form: ContingencyForm;
-  formsRef: { current: Record<string, ContingencyForm> };
+  formOf: (drawId: string) => ContingencyForm | undefined;
   setForm: (drawId: string, update: ((form: ContingencyForm) => ContingencyForm) | null) => void;
   run: Run;
   apply: Apply;
@@ -659,7 +700,7 @@ function ContingencySection({
   const edit = (patch: Partial<ContingencyForm>) => setForm(drawId, (current) => ({ ...current, ...patch, error: null }));
 
   async function add() {
-    const current = formsRef.current[drawId] ?? emptyContingencyForm();
+    const current = formOf(drawId) ?? emptyContingencyForm();
     let cents: number | null;
     try {
       cents = parseMoney(current.amount);
@@ -677,8 +718,10 @@ function ContingencySection({
     setForm(drawId, (latest) => ({ ...latest, identity }));
     const outcome = await run({ type: 'add_contingency_row', drawId, row: { rowId: identity.rowId, ...content } }, { requestId: identity.requestId });
     const after = identityAfterOutcome(identity, outcome);
-    if (after.reset) setForm(drawId, () => ({ ...emptyContingencyForm(), identity: after.identity }));
-    else setForm(drawId, (latest) => ({ ...latest, identity: after.identity, error: outcome.error ?? messageForCode(outcome.code ?? 'command_invalid') }));
+    // Anything typed while the add was out is kept; only the content that was sent is cleared or marked refused.
+    const sent = { description: current.description, amount: current.amount, lineId: current.lineId, costCode: current.costCode };
+    const refusal = outcome.ok ? null : (outcome.error ?? messageForCode(outcome.code ?? 'command_invalid'));
+    setForm(drawId, (latest) => contingencyFormAfterAdd(latest, sent, after, refusal));
   }
   const typed = contingencyFormPending(form) != null;
   return (
@@ -696,7 +739,7 @@ function ContingencySection({
                 {line ? `For ${line.label}` : 'No line reference'}
                 {row.costCode ? ` · Cost code ${row.costCode}` : ''}
               </span>
-              <span className="num">{formatMoney(row.amountCents)}</span>
+              <span className="draws-num">{formatMoney(row.amountCents)}</span>
               {!locked ? (
                 <button type="button" className="draws-button is-quiet" disabled={busy} onClick={() => void apply({ type: 'remove_contingency_row', drawId, rowId: row.rowId })}>
                   Remove
@@ -790,22 +833,19 @@ function DrawSummary({
   const gate = issueGate(blockers, pending);
   if (confirming && (!gate.canIssue || locked)) setConfirming(false);
 
-  async function commitTax() {
-    let bps: number | null;
-    try {
-      bps = parsePercent(tax.text);
-    } catch {
-      tax.refuse(messageForCode('tax_rate_out_of_range'));
-      return;
-    }
-    if (bps === draw.taxRateBps) {
-      tax.clearError();
-      return;
-    }
-    const problem = await apply({ type: 'set_tax_rate', drawId: draw.drawId, taxRateBps: bps });
-    if (problem == null) tax.discard();
-    else tax.refuse(problem);
-  }
+  const commitTax = () =>
+    tax.commit({
+      parse: (typed) => {
+        try {
+          return parsePercent(typed);
+        } catch {
+          throw new Error(messageForCode('tax_rate_out_of_range'));
+        }
+      },
+      saved: draw.taxRateBps,
+      toText: pctText,
+      send: (bps) => apply({ type: 'set_tax_rate', drawId: draw.drawId, taxRateBps: bps }),
+    });
 
   async function issue() {
     // Re-check at the moment of confirming: any pending or refused edit stops the issue.
@@ -925,14 +965,14 @@ async function readChosenFile(chosen: File | undefined): Promise<ChosenFile | st
  * Show a stored bill file. A PDF or plain image opens in a tab; anything that could run script in the
  * app's origin (SVG, HTML, XML, or an unknown type) is only downloaded, as bytes with no active type.
  */
-function showDocument(stored: { bytes: Uint8Array; document: BillDocument }) {
-  const url = URL.createObjectURL(new Blob([stored.bytes.slice().buffer], { type: billDocumentBlobType(stored.document) }));
-  if (billDocumentOpenMode(stored.document) === 'open') {
+function showDocument(bytes: Uint8Array, fileName: string, mode: 'open' | 'download', blobType: string) {
+  const url = URL.createObjectURL(new Blob([bytes.slice().buffer], { type: mode === 'open' ? blobType : 'application/octet-stream' }));
+  if (mode === 'open') {
     window.open(url, '_blank', 'noopener');
   } else {
     const link = window.document.createElement('a');
     link.href = url;
-    link.download = stored.document.fileName || 'bill';
+    link.download = fileName || 'bill';
     link.rel = 'noopener';
     window.document.body.appendChild(link);
     link.click();
@@ -941,7 +981,21 @@ function showDocument(stored: { bytes: Uint8Array; document: BillDocument }) {
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
-function VendorBillPanel({ book, apply, busy, documents, standalone }: { book: DrawBook; apply: Apply; busy: boolean; documents: DocumentStore; standalone: boolean }) {
+function VendorBillPanel({
+  book,
+  apply,
+  busy,
+  documents,
+  standalone,
+  readDocument,
+}: {
+  book: DrawBook;
+  apply: Apply;
+  busy: boolean;
+  documents: DocumentStore;
+  standalone: boolean;
+  readDocument: ReadBillDocument;
+}) {
   const unresolved = unresolvedBills(book);
   const [query, setQuery] = useState('');
   const emptyUpload = { vendorLabel: '', billNumber: '', description: '', amount: '', costCode: '' };
@@ -949,6 +1003,8 @@ function VendorBillPanel({ book, apply, busy, documents, standalone }: { book: D
   const [file, setFile] = useState<ChosenFile | null>(null);
   const [fileKey, setFileKey] = useState(0);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  // While its own add is out the form is locked, so nothing typed meanwhile can be cleared by the answer.
+  const [uploading, setUploading] = useState(false);
   const found = query.trim() ? lookupBills(book, query) : [];
   const possibleDuplicate =
     upload.vendorLabel.trim() && upload.billNumber.trim()
@@ -975,23 +1031,29 @@ function VendorBillPanel({ book, apply, busy, documents, standalone }: { book: D
       setUploadError(messageForCode('bill_field_required'));
       return;
     }
-    const problem = await apply(
-      {
-        type: 'register_bill',
-        source: 'manual_upload',
-        bill: {
-          billId: localId('bill'),
-          vendorLabel: upload.vendorLabel,
-          billNumber: upload.billNumber,
-          description: upload.description,
-          amountCents: cents,
-          costCode: upload.costCode || null,
-          documentSha256: file?.document.sha256 ?? null,
-          document: file?.document ?? null,
+    setUploading(true);
+    let problem: string | null;
+    try {
+      problem = await apply(
+        {
+          type: 'register_bill',
+          source: 'manual_upload',
+          bill: {
+            billId: localId('bill'),
+            vendorLabel: upload.vendorLabel,
+            billNumber: upload.billNumber,
+            description: upload.description,
+            amountCents: cents,
+            costCode: upload.costCode || null,
+            documentSha256: file?.document.sha256 ?? null,
+            document: file?.document ?? null,
+          },
         },
-      },
-      { documentBytes: file?.bytes },
-    );
+        { documentBytes: file?.bytes },
+      );
+    } finally {
+      setUploading(false);
+    }
     setUploadError(problem);
     if (problem == null) {
       if (file && standalone) documents.set(file.document.sha256, { bytes: file.bytes, document: file.document });
@@ -1019,7 +1081,7 @@ function VendorBillPanel({ book, apply, busy, documents, standalone }: { book: D
                     <span>
                       {bill.vendorLabel} · {bill.billNumber}
                     </span>
-                    <span className="num">{formatMoney(bill.amountCents)}</span>
+                    <span className="draws-num">{formatMoney(bill.amountCents)}</span>
                   </p>
                   <p className="draws-meta">{bill.description || 'No description'}</p>
                   {suggestions.length === 0 ? <p className="draws-meta">No suggested line. Attach it by hand below.</p> : null}
@@ -1046,7 +1108,7 @@ function VendorBillPanel({ book, apply, busy, documents, standalone }: { book: D
                     ))}
                   </ul>
                   <AttachSelect book={book} billId={bill.billId} apply={apply} busy={busy} />
-                  <BillTools bill={bill} apply={apply} busy={busy} documents={documents} standalone={standalone} />
+                  <BillTools bill={bill} apply={apply} busy={busy} documents={documents} standalone={standalone} readDocument={readDocument} />
                 </li>
               );
             })}
@@ -1067,7 +1129,7 @@ function VendorBillPanel({ book, apply, busy, documents, standalone }: { book: D
                     <span>
                       {bill.vendorLabel} · {bill.billNumber}
                     </span>
-                    <span className="num">{formatMoney(bill.amountCents)}</span>
+                    <span className="draws-num">{formatMoney(bill.amountCents)}</span>
                   </p>
                   <p className="draws-meta">
                     {bill.source === 'manual_upload' ? 'Uploaded by hand' : 'From bill feed'} · {line ? `Counted on ${line.label}` : 'Unresolved'}
@@ -1079,7 +1141,7 @@ function VendorBillPanel({ book, apply, busy, documents, standalone }: { book: D
                   ) : (
                     <AttachSelect book={book} billId={bill.billId} apply={apply} busy={busy} />
                   )}
-                  <BillTools bill={bill} apply={apply} busy={busy} documents={documents} standalone={standalone} />
+                  <BillTools bill={bill} apply={apply} busy={busy} documents={documents} standalone={standalone} readDocument={readDocument} />
                 </li>
               );
             })}
@@ -1089,42 +1151,45 @@ function VendorBillPanel({ book, apply, busy, documents, standalone }: { book: D
           <h2>Add a bill by hand</h2>
           <form
             className="upload-form"
+            aria-busy={uploading || undefined}
             onSubmit={(event) => {
               event.preventDefault();
               void registerUpload();
             }}
           >
-            <label className="draws-field">
-              <span>Bill file (PDF, PNG, JPEG or WebP, up to 8 MB)</span>
-              <input key={fileKey} type="file" accept={billFileAccept} onChange={(event) => void chooseFile(event.target.files?.[0])} />
-              {file ? (
-                <small>
-                  {file.document.fileName} · {Math.max(1, Math.round(file.document.byteLength / 1024))} KB · fingerprint {file.document.sha256.slice(0, 12)}
-                </small>
-              ) : null}
-            </label>
-            {(
-              [
-                ['vendorLabel', 'Vendor'],
-                ['billNumber', 'Bill number'],
-                ['description', 'Description'],
-                ['amount', 'Amount'],
-                ['costCode', 'Cost code (optional)'],
-              ] as const
-            ).map(([key, label]) => (
-              <label key={key} className="draws-field">
-                <span>{label}</span>
-                <input value={upload[key]} inputMode={key === 'amount' ? 'decimal' : undefined} onChange={(event) => setUpload({ ...upload, [key]: event.target.value })} />
+            <fieldset className="draws-fieldset" disabled={uploading}>
+              <label className="draws-field">
+                <span>Bill file (PDF, PNG, JPEG or WebP, up to 8 MB)</span>
+                <input key={fileKey} type="file" accept={billFileAccept} onChange={(event) => void chooseFile(event.target.files?.[0])} />
+                {file ? (
+                  <small>
+                    {file.document.fileName} · {Math.max(1, Math.round(file.document.byteLength / 1024))} KB · fingerprint {file.document.sha256.slice(0, 12)}
+                  </small>
+                ) : null}
               </label>
-            ))}
-            {possibleDuplicate ? (
-              <p className="draws-error" role="status">
-                Already in the invoice lookup as {possibleDuplicate.vendorLabel} · {possibleDuplicate.billNumber} ({formatMoney(possibleDuplicate.amountCents)}). Attach that copy instead.
-              </p>
-            ) : null}
-            <button type="submit" className="draws-button" disabled={busy}>
-              Add to invoice lookup
-            </button>
+              {(
+                [
+                  ['vendorLabel', 'Vendor'],
+                  ['billNumber', 'Bill number'],
+                  ['description', 'Description'],
+                  ['amount', 'Amount'],
+                  ['costCode', 'Cost code (optional)'],
+                ] as const
+              ).map(([key, label]) => (
+                <label key={key} className="draws-field">
+                  <span>{label}</span>
+                  <input value={upload[key]} inputMode={key === 'amount' ? 'decimal' : undefined} onChange={(event) => setUpload({ ...upload, [key]: event.target.value })} />
+                </label>
+              ))}
+              {possibleDuplicate ? (
+                <p className="draws-error" role="status">
+                  Already in the invoice lookup as {possibleDuplicate.vendorLabel} · {possibleDuplicate.billNumber} ({formatMoney(possibleDuplicate.amountCents)}). Attach that copy instead.
+                </p>
+              ) : null}
+              <button type="submit" className="draws-button" disabled={busy || uploading}>
+                Add to invoice lookup
+              </button>
+            </fieldset>
             {uploadError ? (
               <p className="draws-error" role="alert">
                 {uploadError}
@@ -1138,7 +1203,21 @@ function VendorBillPanel({ book, apply, busy, documents, standalone }: { book: D
 }
 
 /** A bill's file (open, download or attach one) and, while it is unattached, Edit and Remove. */
-function BillTools({ bill, apply, busy, documents, standalone }: { bill: VendorBill; apply: Apply; busy: boolean; documents: DocumentStore; standalone: boolean }) {
+function BillTools({
+  bill,
+  apply,
+  busy,
+  documents,
+  standalone,
+  readDocument,
+}: {
+  bill: VendorBill;
+  apply: Apply;
+  busy: boolean;
+  documents: DocumentStore;
+  standalone: boolean;
+  readDocument: ReadBillDocument;
+}) {
   const [mode, setMode] = useState<'none' | 'edit' | 'remove'>('none');
   const fromBill = () => ({
     vendorLabel: bill.vendorLabel,
@@ -1152,6 +1231,35 @@ function BillTools({ bill, apply, busy, documents, standalone }: { bill: VendorB
   const [fileKey, setFileKey] = useState(0);
   const unattached = bill.attachedLineId == null;
   const stored = bill.document ? documents.get(bill.document.sha256) : undefined;
+  const [saving, setSaving] = useState(false);
+  const [opening, setOpening] = useState(false);
+  // Standalone the bytes are in memory; against the server they are read back when asked for.
+  const canOpen = stored != null || (readDocument != null && bill.documentSha256 != null);
+  const openMode = stored ? billDocumentOpenMode(stored.document) : bill.document ? billDocumentOpenMode(bill.document) : 'download';
+
+  async function openFile() {
+    if (stored) {
+      showDocument(stored.bytes, stored.document.fileName, billDocumentOpenMode(stored.document), billDocumentBlobType(stored.document));
+      return;
+    }
+    if (!readDocument) return;
+    setOpening(true);
+    setProblem(null);
+    let read: BillDocumentBytes | null;
+    try {
+      read = await readDocument(bill.billId);
+    } catch {
+      read = null;
+    } finally {
+      setOpening(false);
+    }
+    if (!read) {
+      setProblem(messageForCode('unknown_document'));
+      return;
+    }
+    const view = readBillDocumentView(bill.document, read);
+    showDocument(read.bytes, view.fileName, view.mode, view.blobType);
+  }
 
   async function save() {
     let cents: number | null;
@@ -1172,7 +1280,14 @@ function BillTools({ bill, apply, busy, documents, standalone }: { bill: VendorB
       amountCents: cents,
       costCode: fields.costCode.trim() ? fields.costCode : null,
     };
-    const refused = await apply({ type: 'update_bill', billId: bill.billId, changes });
+    // The correction form is locked while its save is out, so the answer never closes over newer edits.
+    setSaving(true);
+    let refused: string | null;
+    try {
+      refused = await apply({ type: 'update_bill', billId: bill.billId, changes });
+    } finally {
+      setSaving(false);
+    }
     setProblem(refused);
     if (refused == null) setMode('none');
   }
@@ -1196,11 +1311,11 @@ function BillTools({ bill, apply, busy, documents, standalone }: { bill: VendorB
       {bill.document ? (
         <p className="draws-meta">
           File {bill.document.fileName} ({Math.max(1, Math.round(bill.document.byteLength / 1024))} KB)
-          {stored ? (
+          {canOpen ? (
             <>
               {' '}
-              <button type="button" className="draws-link" onClick={() => showDocument(stored)}>
-                {billDocumentOpenMode(stored.document) === 'open' ? 'Open' : 'Download'}
+              <button type="button" className="draws-link" disabled={opening} onClick={() => void openFile()}>
+                {opening ? 'Reading…' : openMode === 'open' ? 'Open' : 'Download'}
               </button>
             </>
           ) : null}
@@ -1255,31 +1370,34 @@ function BillTools({ bill, apply, busy, documents, standalone }: { bill: VendorB
         <form
           className="upload-form"
           aria-label="Correct bill"
+          aria-busy={saving || undefined}
           onSubmit={(event) => {
             event.preventDefault();
             void save();
           }}
         >
-          {(
-            [
-              ['vendorLabel', 'Vendor'],
-              ['billNumber', 'Bill number'],
-              ['description', 'Description'],
-              ['amount', 'Amount'],
-              ['costCode', 'Cost code (optional)'],
-            ] as const
-          ).map(([key, label]) => (
-            <label key={key} className="draws-field">
-              <span>{label}</span>
-              <input value={fields[key]} inputMode={key === 'amount' ? 'decimal' : undefined} onChange={(event) => setFields({ ...fields, [key]: event.target.value })} />
-            </label>
-          ))}
-          <button type="submit" className="draws-button" disabled={busy}>
-            Save bill
-          </button>
-          <button type="button" className="draws-button is-quiet" onClick={() => setMode('none')}>
-            Cancel
-          </button>
+          <fieldset className="draws-fieldset" disabled={saving}>
+            {(
+              [
+                ['vendorLabel', 'Vendor'],
+                ['billNumber', 'Bill number'],
+                ['description', 'Description'],
+                ['amount', 'Amount'],
+                ['costCode', 'Cost code (optional)'],
+              ] as const
+            ).map(([key, label]) => (
+              <label key={key} className="draws-field">
+                <span>{label}</span>
+                <input value={fields[key]} inputMode={key === 'amount' ? 'decimal' : undefined} onChange={(event) => setFields({ ...fields, [key]: event.target.value })} />
+              </label>
+            ))}
+            <button type="submit" className="draws-button" disabled={busy || saving}>
+              Save bill
+            </button>
+            <button type="button" className="draws-button is-quiet" onClick={() => setMode('none')}>
+              Cancel
+            </button>
+          </fieldset>
         </form>
       ) : null}
       {problem ? (
@@ -1387,10 +1505,10 @@ export function DrawPacket({ packet, preview = false }: { packet: DrawPacketView
           <thead>
             <tr>
               <th scope="col" className="col-item">Item</th>
-              <th scope="col" className="num">Approved</th>
-              <th scope="col" className="num">Prior</th>
-              <th scope="col" className="num">This Draw</th>
-              <th scope="col" className="num">Remaining</th>
+              <th scope="col" className="draws-num">Approved</th>
+              <th scope="col" className="draws-num">Prior</th>
+              <th scope="col" className="draws-num">This Draw</th>
+              <th scope="col" className="draws-num">Remaining</th>
             </tr>
           </thead>
           {packet.groups.map((group) => (
@@ -1405,10 +1523,10 @@ export function DrawPacket({ packet, preview = false }: { packet: DrawPacketView
                   <th scope="row" className="col-item" data-label="Item">
                     {line.label}
                   </th>
-                  <td className="num" data-label="Approved">{formatMoney(line.approvedCents)}</td>
-                  <td className="num" data-label="Prior">{formatMoney(line.priorCents)}</td>
-                  <td className="num" data-label="This Draw">{formatMoney(line.currentCents)}</td>
-                  <td className="num" data-label="Remaining">{formatMoney(line.remainingCents)}</td>
+                  <td className="draws-num" data-label="Approved">{formatMoney(line.approvedCents)}</td>
+                  <td className="draws-num" data-label="Prior">{formatMoney(line.priorCents)}</td>
+                  <td className="draws-num" data-label="This Draw">{formatMoney(line.currentCents)}</td>
+                  <td className="draws-num" data-label="Remaining">{formatMoney(line.remainingCents)}</td>
                 </tr>
               ))}
             </tbody>
@@ -1418,10 +1536,10 @@ export function DrawPacket({ packet, preview = false }: { packet: DrawPacketView
               <th scope="row" className="col-item" data-label="Item">
                 Fixed-price total
               </th>
-              <td className="num" data-label="Approved">{formatMoney(totals.fixedPrice.approvedCents)}</td>
-              <td className="num" data-label="Prior">{formatMoney(totals.fixedPrice.priorCents)}</td>
-              <td className="num" data-label="This Draw">{formatMoney(totals.fixedPrice.currentCents)}</td>
-              <td className="num" data-label="Remaining">{formatMoney(totals.fixedPrice.remainingCents)}</td>
+              <td className="draws-num" data-label="Approved">{formatMoney(totals.fixedPrice.approvedCents)}</td>
+              <td className="draws-num" data-label="Prior">{formatMoney(totals.fixedPrice.priorCents)}</td>
+              <td className="draws-num" data-label="This Draw">{formatMoney(totals.fixedPrice.currentCents)}</td>
+              <td className="draws-num" data-label="Remaining">{formatMoney(totals.fixedPrice.remainingCents)}</td>
             </tr>
           </tfoot>
         </table>
@@ -1440,7 +1558,7 @@ export function DrawPacket({ packet, preview = false }: { packet: DrawPacketView
                   {row.attributedLabel ? `For ${row.attributedLabel}` : ''}
                   {row.costCode ? `${row.attributedLabel ? ' · ' : ''}Cost code ${row.costCode}` : ''}
                 </span>
-                <span className="num">{formatMoney(row.amountCents)}</span>
+                <span className="draws-num">{formatMoney(row.amountCents)}</span>
               </li>
             ))}
           </ul>

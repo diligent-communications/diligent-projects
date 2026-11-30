@@ -231,6 +231,19 @@ export function billDocumentBlobType(document: Pick<BillDocument, 'fileName' | '
   return billDocumentOpenMode(document) === 'open' ? document.mediaType.split(';')[0]?.trim().toLowerCase() || 'application/octet-stream' : 'application/octet-stream';
 }
 
+/**
+ * How to show a file read back from the server: it opens only when the stored record and the file
+ * that came back both say it is safe to open, so a changed name or type can never make it active.
+ */
+export function readBillDocumentView(
+  stored: Pick<BillDocument, 'fileName' | 'mediaType'> | null,
+  read: { name: string; mediaType: string },
+): { fileName: string; mode: 'open' | 'download'; blobType: string } {
+  const readDocument = { fileName: read.name, mediaType: read.mediaType };
+  const mode = stored && billDocumentOpenMode(stored) === 'open' && billDocumentOpenMode(readDocument) === 'open' ? 'open' : 'download';
+  return { fileName: read.name || stored?.fileName || 'bill', mode, blobType: mode === 'open' ? billDocumentBlobType(readDocument) : 'application/octet-stream' };
+}
+
 /** Ranked Draw Helper lines that look like this bill's cost. Rejected lines are never suggested again. */
 export function suggestMatches(book: DrawBook, billId: string, limit = 3): MatchSuggestion[] {
   const bill = findBill(book, billId);

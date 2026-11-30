@@ -8,6 +8,7 @@ import { applyDrawCommand, type DrawCommand } from './commands.ts';
 import { syntheticDrawBook } from './fixtures.ts';
 import { DrawsError, formatMoney, type DrawBook } from './model.ts';
 import {
+  approvedContingencyText,
   buildDraftPacketPreview,
   checkedSum,
   draftInvoicePlaceholder,
@@ -256,8 +257,8 @@ test('the draft preview is the same line-by-line packet, clearly not issued', ()
   const before = buildDraftPacketPreview(taxed, 'd1');
   const issued = run(taxed, { type: 'issue_draw', drawId: 'd1' });
   const frozen = reprintPacket(issued, 'd1');
-  const { digest: _d, invoiceNumber: _i, chargeId: _c, issuedAt: _a, poolFunded, ...previewFacts } = before;
-  assert.equal(poolFunded, true);
+  const { digest: _d, invoiceNumber: _i, chargeId: _c, issuedAt: _a, ...previewFacts } = before;
+  assert.equal(previewFacts.poolFunded, true);
   const { digest: _fd, invoiceNumber: _fi, chargeId: _fc, issuedAt: _fa, ...frozenFacts } = frozen;
   assert.deepEqual(previewFacts, frozenFacts);
   assert.throws(() => buildDraftPacketPreview(issued, 'd1'), (error: unknown) => error instanceof DrawsError && error.code === 'draw_already_issued');
@@ -273,4 +274,41 @@ test('the byte SHA-256 used for uploaded bills matches node:crypto', () => {
 test('packet totals use checked sums', () => {
   assert.equal(checkedSum([1, 2]), 3);
   assert.throws(() => checkedSum([Number.MAX_SAFE_INTEGER, 1]), (error: unknown) => error instanceof DrawsError && error.code === 'amount_out_of_range');
+});
+
+test('an issued Draw on an unfunded pool keeps "Not funded" in its frozen, digested packet', () => {
+  const unfunded: DrawBook = { ...syntheticDrawBook(), contingency: { label: 'Contingency', fundedCents: null } };
+  const book = run(
+    unfunded,
+    { type: 'create_draft', drawId: 'd1' },
+    { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 300_000 },
+    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 825 },
+  );
+  const preview = buildDraftPacketPreview(book, 'd1');
+  assert.equal(preview.poolFunded, false);
+  assert.equal(approvedContingencyText(preview), 'Not funded');
+
+  const issued = run(book, { type: 'issue_draw', drawId: 'd1' });
+  const frozen = reprintPacket(issued, 'd1');
+  assert.equal(frozen.poolFunded, false, 'the funded fact is frozen with the packet');
+  assert.equal(approvedContingencyText(frozen), 'Not funded', 'never "$0.00 approved"');
+  assert.ok(verifyPacket(frozen));
+  // The fact is part of the digest: changing it breaks the stored packet.
+  assert.equal(verifyPacket({ ...structuredClone(frozen), poolFunded: true }), false);
+
+  // Funding the pool later never rewrites the issued packet.
+  const fundedLater = run(issued, { type: 'fund_contingency', fundedCents: 500_000 });
+  assert.equal(approvedContingencyText(reprintPacket(fundedLater, 'd1')), 'Not funded');
+
+  // A deliberate $0 pool is funded: it reads $0.00 on the frozen packet too.
+  const zero = run(book, { type: 'fund_contingency', fundedCents: 0 }, { type: 'issue_draw', drawId: 'd1' });
+  const zeroPacket = reprintPacket(zero, 'd1');
+  assert.equal(zeroPacket.poolFunded, true);
+  assert.equal(approvedContingencyText(zeroPacket), formatMoney(0));
+
+  // A packet issued before the field existed still verifies and keeps showing its stored amount.
+  const { poolFunded: _dropped, digest: _digest, ...legacyContent } = structuredClone(frozen);
+  const legacy = { ...legacyContent, digest: packetDigest(legacyContent) };
+  assert.ok(verifyPacket(legacy));
+  assert.equal(approvedContingencyText(legacy), formatMoney(0));
 });
