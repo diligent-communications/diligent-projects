@@ -14,9 +14,20 @@ import {
   setMarkup,
   setTaxRate,
 } from './engine.ts';
-import { DrawsError, type Actor, type ContingencyRow, type DrawBook } from './model.ts';
+import { DrawsError, type Actor, type BillDocument, type ContingencyRow, type DrawBook } from './model.ts';
 import { issueDraw, type InvoiceNumberFormatter } from './packet.ts';
-import { attachBill, detachBill, reassignBill, registerBill, rejectMatch, type BillInput } from './vendor-bills.ts';
+import {
+  attachBill,
+  attachBillDocument,
+  detachBill,
+  reassignBill,
+  registerBill,
+  rejectMatch,
+  removeBill,
+  updateBill,
+  type BillChanges,
+  type BillInput,
+} from './vendor-bills.ts';
 
 /**
  * Every Draws write, as data. The app, the local API and agent routes all apply the same
@@ -41,6 +52,9 @@ export type DrawCommand =
   | { type: 'reassign_bill'; billId: string; lineId: string }
   | { type: 'reject_bill_match'; billId: string; lineId: string }
   | { type: 'detach_bill'; billId: string }
+  | { type: 'update_bill'; billId: string; changes: BillChanges }
+  | { type: 'remove_bill'; billId: string }
+  | { type: 'attach_bill_document'; billId: string; document: BillDocument }
   | { type: 'issue_draw'; drawId: string };
 
 export type DrawCommandType = DrawCommand['type'];
@@ -64,6 +78,9 @@ export const drawCommandTypes: readonly DrawCommandType[] = [
   'reassign_bill',
   'reject_bill_match',
   'detach_bill',
+  'update_bill',
+  'remove_bill',
+  'attach_bill_document',
   'issue_draw',
 ];
 
@@ -124,6 +141,12 @@ function applyUnchecked(book: DrawBook, command: DrawCommand, context: CommandCo
       return rejectMatch(book, command.billId, command.lineId);
     case 'detach_bill':
       return detachBill(book, command.billId);
+    case 'update_bill':
+      return updateBill(book, command.billId, command.changes);
+    case 'remove_bill':
+      return removeBill(book, command.billId);
+    case 'attach_bill_document':
+      return attachBillDocument(book, command.billId, command.document);
     case 'issue_draw':
       return issueDraw(book, {
         drawId: command.drawId,
@@ -161,6 +184,9 @@ export function parseDrawCommand(value: unknown): DrawCommand {
     reassign_bill: ['billId', 'lineId'],
     reject_bill_match: ['billId', 'lineId'],
     detach_bill: ['billId'],
+    update_bill: ['billId'],
+    remove_bill: ['billId'],
+    attach_bill_document: ['billId'],
     issue_draw: ['drawId'],
   };
   for (const field of strings[type] ?? []) {
@@ -184,6 +210,12 @@ export function parseDrawCommand(value: unknown): DrawCommand {
   if (type === 'mark_line_done' && typeof record.done !== 'boolean') throw new DrawsError('command_field_invalid', { field: 'done' });
   if (type === 'add_contingency_row' && (!record.row || typeof record.row !== 'object')) {
     throw new DrawsError('command_field_invalid', { field: 'row' });
+  }
+  if (type === 'update_bill' && (!record.changes || typeof record.changes !== 'object' || Array.isArray(record.changes))) {
+    throw new DrawsError('command_field_invalid', { field: 'changes' });
+  }
+  if (type === 'attach_bill_document' && (!record.document || typeof record.document !== 'object' || Array.isArray(record.document))) {
+    throw new DrawsError('command_field_invalid', { field: 'document' });
   }
   if (type === 'register_bill') {
     if (!record.bill || typeof record.bill !== 'object') throw new DrawsError('command_field_invalid', { field: 'bill' });

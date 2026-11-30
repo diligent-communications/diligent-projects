@@ -4,6 +4,7 @@ import {
   checkedSum,
   DrawsError,
   isBps,
+  isDrawsId,
   isWholeCents,
   type ContingencyRow,
   type Draw,
@@ -105,13 +106,18 @@ export type ProfitStatus = { tone: ProfitTone; label: ProfitLabel };
 /**
  * Profit to date on a line: billing through the current Draw compared with cost to date
  * and the before-tax target (cost plus desired markup).
+ *
+ * A loss needs only cost and billing, so billing below recorded cost is Red "Loss" even with no
+ * markup. The target comparisons (Green, Yellow, "At target") need the target; without it a line
+ * that is not at a loss is Gray "Not calculated".
  */
 export function profitStatus(toDateCents: number, costCents: number | null, targetBeforeTaxCents: number | null): ProfitStatus {
-  if (costCents == null || targetBeforeTaxCents == null) return { tone: 'gray', label: 'Not calculated' };
+  if (costCents == null) return { tone: 'gray', label: 'Not calculated' };
+  if (toDateCents < costCents) return { tone: 'red', label: 'Loss' };
+  if (targetBeforeTaxCents == null) return { tone: 'gray', label: 'Not calculated' };
   if (toDateCents > targetBeforeTaxCents) return { tone: 'green', label: 'Above target' };
   if (toDateCents === targetBeforeTaxCents) return { tone: 'gray', label: 'At target' };
-  if (toDateCents >= costCents) return { tone: 'yellow', label: 'Below target' };
-  return { tone: 'red', label: 'Loss' };
+  return { tone: 'yellow', label: 'Below target' };
 }
 
 export function targetBeforeTaxCents(costCents: number | null, markupBps: number | null): number | null {
@@ -287,13 +293,20 @@ function requireText(value: unknown, code: string, max = 200): string {
   return value.trim();
 }
 
+/** Check an ID against the one Draws ID rule (after trimming) and return the trimmed ID. */
+export function requireId(value: unknown, code = 'invalid_id'): string {
+  const text = typeof value === 'string' ? value.trim() : value;
+  if (!isDrawsId(text)) throw new DrawsError(code, typeof value === 'string' ? { id: value } : {});
+  return text;
+}
+
 function requireCents(value: unknown): number {
   if (!isWholeCents(value)) throw new DrawsError('money_not_whole_cents');
   return value;
 }
 
-export function createDraft(book: DrawBook, drawId: string): DrawBook {
-  requireText(drawId, 'invalid_id', 80);
+export function createDraft(book: DrawBook, rawDrawId: string): DrawBook {
+  const drawId = requireId(rawDrawId);
   if (book.draws.some((draw) => draw.drawId === drawId)) throw new DrawsError('draw_exists', { drawId });
   const next = cloneBook(book);
   next.draws.push({
@@ -426,14 +439,15 @@ export function fundContingency(book: DrawBook, fundedCents: number | null): Dra
 /** Record an overage or new cost as a described Contingency row. The attributed line is never changed. */
 export function addContingencyRow(book: DrawBook, drawId: string, row: ContingencyRow): DrawBook {
   findDraft(book, drawId);
-  requireText(row.rowId, 'invalid_id', 80);
+  if (!row || typeof row !== 'object') throw new DrawsError('command_field_invalid', { field: 'row' });
+  const rowId = requireId(row.rowId);
   const description = requireText(row.description, 'description_required', 300);
   const amount = requireCents(row.amountCents);
   if (amount === 0) throw new DrawsError('contingency_amount_zero');
   if (row.attributedLineId != null) findLine(book, row.attributedLineId);
   if (row.costCode != null && typeof row.costCode !== 'string') throw new DrawsError('cost_code_invalid');
-  if (book.draws.some((draw) => draw.contingencyRows.some((item) => item.rowId === row.rowId))) {
-    throw new DrawsError('contingency_row_exists', { rowId: row.rowId });
+  if (book.draws.some((draw) => draw.contingencyRows.some((item) => item.rowId === rowId))) {
+    throw new DrawsError('contingency_row_exists', { rowId });
   }
   const ledger = contingencyLedger(book);
   if (ledger.fundedCents == null) throw new DrawsError('contingency_not_funded');
@@ -449,7 +463,7 @@ export function addContingencyRow(book: DrawBook, drawId: string, row: Contingen
   }
   const next = cloneBook(book);
   findDraw(next, drawId).contingencyRows.push({
-    rowId: row.rowId,
+    rowId,
     description,
     amountCents: amount,
     attributedLineId: row.attributedLineId ?? null,
@@ -506,30 +520,31 @@ export function assertBookComputable(book: DrawBook): void {
 export function parseNewBook(value: unknown): DrawBook {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new DrawsError('book_invalid');
   const input = value as Partial<DrawBook>;
-  const jobId = requireText(input.jobId, 'book_field_invalid', 80);
+  const jobId = requireId(input.jobId, 'book_field_invalid');
   const customerLabel = requireText(input.customerLabel, 'book_field_invalid');
   const jobLabel = requireText(input.jobLabel, 'book_field_invalid');
   if (!Array.isArray(input.categories) || !Array.isArray(input.lines) || input.lines.length === 0) throw new DrawsError('book_field_invalid', { field: 'lines' });
   const categoryIds = new Set<string>();
   const categories = input.categories.map((category) => {
-    const categoryId = requireText(category?.categoryId, 'book_field_invalid', 80);
+    const categoryId = requireId(category?.categoryId, 'book_field_invalid');
     if (categoryIds.has(categoryId)) throw new DrawsError('book_duplicate_id', { id: categoryId });
     categoryIds.add(categoryId);
     return { categoryId, name: requireText(category?.name, 'book_field_invalid') };
   });
   const lineIds = new Set<string>();
   const lines: DrawLine[] = input.lines.map((line) => {
-    const lineId = requireText(line?.lineId, 'book_field_invalid', 80);
+    const lineId = requireId(line?.lineId, 'book_field_invalid');
     if (lineIds.has(lineId)) throw new DrawsError('book_duplicate_id', { id: lineId });
     lineIds.add(lineId);
-    if (!categoryIds.has(line.categoryId)) throw new DrawsError('book_unknown_category', { lineId });
+    const categoryId = typeof line.categoryId === 'string' ? line.categoryId.trim() : line.categoryId;
+    if (typeof categoryId !== 'string' || !categoryIds.has(categoryId)) throw new DrawsError('book_unknown_category', { lineId });
     if (line.markupBps != null && !isBps(line.markupBps)) throw new DrawsError('markup_not_whole_bps', { lineId });
     for (const cents of [line.manualCostCents, line.overrideCostCents]) {
       if (cents != null && !isWholeCents(cents)) throw new DrawsError('money_not_whole_cents', { lineId });
     }
     return {
       lineId,
-      categoryId: line.categoryId,
+      categoryId,
       label: requireText(line.label, 'book_field_invalid'),
       approvedCents: requireCents(line.approvedCents),
       markupBps: line.markupBps ?? null,

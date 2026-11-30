@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { textState, type PendingState } from './client.ts';
 import type { DrawHelperRow } from './engine.ts';
 import { errorMessage, formatMoney, formatRate, parseMoney, parsePercent } from './model.ts';
+import { useDraftField, type DraftField } from './useDraft.ts';
 
 /** A commit handler may report a refusal (message) so the field shows it beside itself. */
 type Commit<T> = (value: T) => Promise<string | null> | void;
@@ -10,6 +11,8 @@ type Props = {
   selectedLineId: string | null;
   locked: boolean;
   taxRateBps: number | null;
+  /** A write is in flight: buttons that send one wait. */
+  busy?: boolean;
   onSelect: (lineId: string) => void;
   onUseSuggestion: (lineId: string, cents: number) => unknown;
   onOverride: (lineId: string, cents: number | null) => Promise<string | null> | void;
@@ -21,7 +24,7 @@ type Props = {
  * Right-side Draw Helper. One tile per Draw line, keyed and ordered by stable line id, so it
  * follows the sheet. Each tile carries a color and a short text status; color is never alone.
  */
-export function DrawHelperPanel({ rows, selectedLineId, locked, taxRateBps, onSelect, onUseSuggestion, onOverride, onManualCost, onMarkup }: Props) {
+export function DrawHelperPanel({ rows, selectedLineId, locked, taxRateBps, busy = false, onSelect, onUseSuggestion, onOverride, onManualCost, onMarkup }: Props) {
   return (
     <aside className="draw-helper" aria-label="Draw Helper">
       <header className="draw-helper-head">
@@ -38,6 +41,7 @@ export function DrawHelperPanel({ rows, selectedLineId, locked, taxRateBps, onSe
             row={row}
             selected={row.lineId === selectedLineId}
             locked={locked}
+            busy={busy}
             onSelect={onSelect}
             onUseSuggestion={onUseSuggestion}
             onOverride={onOverride}
@@ -54,6 +58,7 @@ function HelperTile({
   row,
   selected,
   locked,
+  busy,
   onSelect,
   onUseSuggestion,
   onOverride,
@@ -63,6 +68,7 @@ function HelperTile({
   row: DrawHelperRow;
   selected: boolean;
   locked: boolean;
+  busy: boolean;
   onSelect: (lineId: string) => void;
   onUseSuggestion: Props['onUseSuggestion'];
   onOverride: Props['onOverride'];
@@ -154,12 +160,12 @@ function HelperTile({
           {!locked ? (
             <>
               {row.suggestedBillCents != null ? (
-                <button type="button" className="draws-button" onClick={() => onUseSuggestion(row.lineId, row.suggestedBillCents ?? 0)}>
+                <button type="button" className="draws-button" disabled={busy} onClick={() => onUseSuggestion(row.lineId, row.suggestedBillCents ?? 0)}>
                   Bill suggested {formatMoney(row.suggestedBillCents)}
                 </button>
               ) : null}
               <MoneyField
-                key={`manual-${row.manualCostCents}`}
+                draftKey={`manual:-:${row.lineId}`}
                 label="Cost entered by hand"
                 hint="Added to attached vendor bills. Leave empty for none."
                 value={row.manualCostCents}
@@ -167,7 +173,7 @@ function HelperTile({
                 onCommit={(cents) => onManualCost(row.lineId, cents)}
               />
               <MoneyField
-                key={`override-${row.overrideCostCents}`}
+                draftKey={`override:-:${row.lineId}`}
                 label="Override cost basis"
                 hint="Changes the target and suggestion only. Leave empty to use recorded cost."
                 value={row.overrideCostCents}
@@ -175,7 +181,7 @@ function HelperTile({
                 onCommit={(cents) => onOverride(row.lineId, cents)}
               />
               <PercentField
-                key={`markup-${row.markupBps}`}
+                draftKey={`markup:-:${row.lineId}`}
                 label="Desired markup %"
                 hint="Used for the target. Leave empty for none (target not calculated)."
                 value={row.markupBps}
@@ -189,95 +195,116 @@ function HelperTile({
   );
 }
 
+const moneyText = (cents: number | null) => (cents == null ? '' : (cents / 100).toFixed(2));
+const percentText = (bps: number | null) => (bps == null ? '' : String(bps / 100));
+
+function readState<T>(text: string, saved: T, parse: (text: string) => T): PendingState | null {
+  return textState(text, saved, parse);
+}
+
+/**
+ * A money field whose typed text is kept by the screen under `draftKey`, so a refused or unapplied
+ * value survives the field being hidden and shown again.
+ */
 export function MoneyField({
   label,
   hint,
   value,
   current,
+  draftKey,
   onCommit,
 }: {
   label: string;
   hint?: string;
   value: number | null;
   current: number | null;
+  draftKey: string;
   onCommit: Commit<number | null>;
 }) {
-  const initial = value == null ? '' : (value / 100).toFixed(2);
-  const [text, setText] = useState(initial);
-  const [error, setError] = useState<string | null>(null);
+  const field = useDraftField(draftKey, moneyText(value), (text) => readState(text, value, parseMoney));
   async function commit() {
     let cents: number | null;
     try {
-      cents = parseMoney(text);
+      cents = parseMoney(field.text);
     } catch (caught) {
-      setError(errorMessage(caught));
+      field.refuse(errorMessage(caught));
       return;
     }
     if (cents === value) {
-      setError(null);
+      field.clearError();
       return;
     }
-    setError((await onCommit(cents)) ?? null);
+    const problem = (await onCommit(cents)) ?? null;
+    if (problem == null) field.discard();
+    else field.refuse(problem);
   }
   return (
     <label className="draws-field">
       <span>{label}</span>
       <input
         inputMode="decimal"
-        value={text}
+        value={field.text}
         placeholder={current == null ? 'Not entered' : formatMoney(current)}
-        onChange={(event) => {
-          setText(event.target.value);
-          setError(null);
-        }}
+        onChange={(event) => field.type(event.target.value)}
         onKeyDown={(event) => {
           if (event.key === 'Enter') void commit();
         }}
         onBlur={() => void commit()}
-        aria-invalid={error ? true : undefined}
+        aria-invalid={field.error ? true : undefined}
       />
       {hint ? <small>{hint}</small> : null}
-      {error ? <small className="draws-error" role="alert">{error}</small> : null}
+      <FieldNote field={field} />
     </label>
   );
 }
 
-export function PercentField({ label, hint, value, onCommit }: { label: string; hint?: string; value: number | null; onCommit: Commit<number | null> }) {
-  const [text, setText] = useState(value == null ? '' : String(value / 100));
-  const [error, setError] = useState<string | null>(null);
+export function PercentField({ label, hint, value, draftKey, onCommit }: { label: string; hint?: string; value: number | null; draftKey: string; onCommit: Commit<number | null> }) {
+  const field = useDraftField(draftKey, percentText(value), (text) => readState(text, value, (typed) => parsePercent(typed, 1_000_000)));
   async function commit() {
     let bps: number | null;
     try {
-      bps = parsePercent(text, 1_000_000);
+      bps = parsePercent(field.text, 1_000_000);
     } catch (caught) {
-      setError(errorMessage(caught));
+      field.refuse(errorMessage(caught));
       return;
     }
     if (bps === value) {
-      setError(null);
+      field.clearError();
       return;
     }
-    setError((await onCommit(bps)) ?? null);
+    const problem = (await onCommit(bps)) ?? null;
+    if (problem == null) field.discard();
+    else field.refuse(problem);
   }
   return (
     <label className="draws-field">
       <span>{label}</span>
       <input
         inputMode="decimal"
-        value={text}
+        value={field.text}
         placeholder={value == null ? 'Not set' : formatRate(value)}
-        onChange={(event) => {
-          setText(event.target.value);
-          setError(null);
-        }}
+        onChange={(event) => field.type(event.target.value)}
         onKeyDown={(event) => {
           if (event.key === 'Enter') void commit();
         }}
         onBlur={() => void commit()}
-        aria-invalid={error ? true : undefined}
+        aria-invalid={field.error ? true : undefined}
       />
       {hint ? <small>{hint}</small> : null}
-      {error ? <small className="draws-error" role="alert">{error}</small> : null}
+      <FieldNote field={field} />
     </label>
+  );
+}
+
+/** The reason a value was refused, or that it is not applied yet, with a way back to the saved value. */
+export function FieldNote({ field }: { field: DraftField }) {
+  if (!field.error && field.state !== 'dirty') return null;
+  return (
+    <small className={field.error ? 'draws-error' : 'draws-pending'} role={field.error ? 'alert' : undefined}>
+      {field.error ?? 'Not applied yet.'}{' '}
+      <button type="button" className="draws-link" onMouseDown={(event) => event.preventDefault()} onClick={field.discard}>
+        Revert
+      </button>
+    </small>
   );
 }

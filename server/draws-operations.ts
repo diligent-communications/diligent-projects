@@ -1,9 +1,9 @@
 import { applyDrawCommand, drawCommandTypes, parseDrawCommand, type DrawCommand, type DrawCommandType } from '../src/draws/commands.ts';
 import { contingencyLedger, drawHelperRows, drawTotals, findDraw, issueBlockers, parseNewBook } from '../src/draws/engine.ts';
-import { DrawsError, maxBillDocumentBytes, messageForCode, type Actor, type BillDocument, type DrawBook } from '../src/draws/model.ts';
+import { DrawsError, drawsIdPattern, maxBillDocumentBytes, messageForCode, type Actor, type BillDocument, type DrawBook } from '../src/draws/model.ts';
 import { canonicalJson, reprintPacket, sha256Hex, type InvoiceNumberFormatter } from '../src/draws/packet.ts';
 import { lookupBills, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
-import { sha256Bytes, type DrawsRecord, type DrawsStore, type HistoryEntry } from './draws-store.ts';
+import { ownTable, ownValue, revisionBook, sha256Bytes, type DrawsRecord, type DrawsStore, type HistoryEntry } from './draws-store.ts';
 
 /**
  * The Draws operation catalog. It follows the shared Estimate catalog conventions (`server/operations.ts`
@@ -82,7 +82,8 @@ export type FieldSchema =
 
 export type InputSchema = { properties: Record<string, FieldSchema>; required: string[] };
 
-const idPattern = '^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$';
+/** The same ID rule the engine checks on every nested ID, so a stored ID can always be addressed later. */
+const idPattern = drawsIdPattern.source;
 
 const id = (description: string): FieldSchema => ({ type: 'string', pattern: idPattern, description });
 const cents = (description: string, nullable = false): FieldSchema => ({ type: 'integer', minimum: 0, description, ...(nullable ? { nullable } : {}) });
@@ -160,6 +161,51 @@ function validateInput(definition: DrawsOperationDefinition, raw: unknown): Reco
   return input;
 }
 
+/**
+ * Nested objects are strict too: an unknown or misspelled field (say `fundedCent`) is refused with
+ * invalid_input instead of being dropped, so a value is never silently lost.
+ */
+function strictObject(value: unknown, field: string, allowed: readonly string[]): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) invalid(field, 'must be an object');
+  const record = value as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (!allowed.includes(key)) invalid(`${field}.${key}`, 'is not a field of this object');
+  }
+  return record;
+}
+
+function strictList(value: unknown, field: string, allowed: readonly string[]) {
+  if (value === undefined) return;
+  if (!Array.isArray(value)) invalid(field, 'must be a list');
+  value.forEach((item, index) => strictObject(item, `${field}[${index}]`, allowed));
+}
+
+const bookFields = ['jobId', 'customerLabel', 'jobLabel', 'categories', 'lines', 'contingency', 'draws', 'bills'] as const;
+const categoryFields = ['categoryId', 'name'] as const;
+const lineFields = ['lineId', 'categoryId', 'label', 'approvedCents', 'markupBps', 'manualCostCents', 'overrideCostCents', 'done', 'costCode'] as const;
+const contingencyFields = ['label', 'fundedCents'] as const;
+const rowFields = ['rowId', 'description', 'amountCents', 'attributedLineId', 'costCode'] as const;
+const billFields = ['billId', 'vendorLabel', 'billNumber', 'description', 'amountCents', 'costCode', 'documentSha256', 'document'] as const;
+const documentFields = ['fileName', 'mediaType', 'byteLength', 'sha256'] as const;
+const billChangeFields = ['vendorLabel', 'billNumber', 'description', 'amountCents', 'costCode'] as const;
+
+function checkNewBookShape(value: unknown) {
+  const book = strictObject(value, 'book', bookFields);
+  strictList(book.categories, 'book.categories', categoryFields);
+  strictList(book.lines, 'book.lines', lineFields);
+  if (book.contingency !== undefined && book.contingency !== null) strictObject(book.contingency, 'book.contingency', contingencyFields);
+}
+
+function checkNestedShape(type: DrawCommandType, values: Record<string, unknown>) {
+  if (type === 'add_contingency_row') strictObject(values.row, 'row', rowFields);
+  if (type === 'register_bill') {
+    const bill = strictObject(values.bill, 'bill', billFields);
+    if (bill.document !== undefined && bill.document !== null) strictObject(bill.document, 'bill.document', documentFields);
+  }
+  if (type === 'update_bill') strictObject(values.changes, 'changes', billChangeFields);
+  if (type === 'attach_bill_document' && values.document !== undefined) strictObject(values.document, 'document', documentFields);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Actors
 
@@ -224,11 +270,14 @@ function runWrite(context: DrawsOperationContext, name: string, input: Record<st
   const requestId = input.requestId as string;
   const hash = requestHash(name, input, context.actor);
   return context.store.update(jobId, (current) => {
-    const earlier = current?.journal[requestId];
-    if (earlier) {
+    const earlier = current ? ownValue(current.journal, requestId) : undefined;
+    if (current && earlier) {
       if (earlier.payloadHash !== hash || earlier.operation !== name) {
         throw new DrawsOperationFailure('request_id_reused', undefined, { requestId });
       }
+      // The book saved by the original write, paired with its own revision. A record saved before
+      // per-revision books were kept falls back to the current book, labelled with the current revision.
+      const original = revisionBook(current, earlier.revision);
       return {
         record: null,
         value: {
@@ -238,10 +287,11 @@ function runWrite(context: DrawsOperationContext, name: string, input: Record<st
           requestId,
           baseRevision: earlier.baseRevision ?? null,
           revision: earlier.revision,
-          latestRevision: current?.revision ?? earlier.revision,
-          history: historyView(current?.history.find((entry) => entry.requestId === requestId)),
+          latestRevision: current.revision,
+          history: historyView(current.history.find((entry) => entry.requestId === requestId)),
           data: earlier.data,
-          book: current?.book ?? null,
+          book: original ?? current.book,
+          bookRevision: original ? earlier.revision : current.revision,
         },
       };
     }
@@ -265,15 +315,26 @@ function runWrite(context: DrawsOperationContext, name: string, input: Record<st
     const revision = (current?.revision ?? 0) + 1;
     const baseRevision = revisioned ? (input.baseRevision as number) : null;
     const entry: HistoryEntry = { requestId, operation: name, revision, actor: context.actor, at };
-    const record: DrawsRecord = {
-      revision,
-      book: next.book,
-      journal: { ...(current?.journal ?? {}), [requestId]: { operation: name, payloadHash: hash, revision, baseRevision, data: next.data } },
-      history: [...(current?.history ?? []), entry],
-    };
+    const journal = ownTable(current?.journal);
+    journal[requestId] = { operation: name, payloadHash: hash, revision, baseRevision, data: next.data };
+    const snapshots = ownTable(current?.snapshots);
+    snapshots[String(revision)] = next.book;
+    const record: DrawsRecord = { revision, book: next.book, journal, history: [...(current?.history ?? []), entry], snapshots };
     return {
       record,
-      value: { status: 'accepted', replayed: false, jobId, requestId, baseRevision, revision, latestRevision: revision, history: historyView(entry), data: next.data, book: next.book },
+      value: {
+        status: 'accepted',
+        replayed: false,
+        jobId,
+        requestId,
+        baseRevision,
+        revision,
+        latestRevision: revision,
+        history: historyView(entry),
+        data: next.data,
+        book: next.book,
+        bookRevision: revision,
+      },
     };
   });
 }
@@ -388,6 +449,25 @@ const commandInputs: Record<DrawCommandType, { properties: Record<string, FieldS
   reassign_bill: { properties: { billId: billIdField, lineId: lineIdField } },
   reject_bill_match: { properties: { billId: billIdField, lineId: lineIdField } },
   detach_bill: { properties: { billId: billIdField } },
+  update_bill: {
+    properties: {
+      billId: billIdField,
+      changes: { type: 'object', description: 'Corrected fields of an unattached bill: { vendorLabel?, billNumber?, description?, amountCents?, costCode? }. Omitted fields keep their value.' },
+    },
+  },
+  remove_bill: { properties: { billId: billIdField } },
+  attach_bill_document: {
+    properties: {
+      billId: billIdField,
+      documentBase64: {
+        type: 'string',
+        maxLength: maxBase64Length,
+        description: 'The bill file bytes, base64 encoded (1 byte to 8 MB). The SHA-256 and size are computed from these bytes, and the stored copy is read back before the bill is saved.',
+      },
+      document: { type: 'object', description: 'Optional file name and type: { fileName, mediaType }. byteLength and sha256, if sent, must match the bytes.' },
+    },
+    required: ['billId', 'documentBase64'],
+  },
   issue_draw: { properties: { drawId: drawIdField } },
 };
 
@@ -418,6 +498,17 @@ const commandText: Record<DrawCommandType, { title: string; description: string;
   reassign_bill: { title: 'Move a vendor bill', description: 'Move an attached bill to a different line.', app: 'Vendor bills: Attach to' },
   reject_bill_match: { title: 'Reject a bill match', description: 'Reject a line for a bill; an attached bill on that line becomes unresolved.', app: 'Vendor bills: Reject' },
   detach_bill: { title: 'Return a bill to unresolved', description: 'Return an attached bill to unresolved costs.', app: 'Vendor bills: Return to unresolved' },
+  update_bill: {
+    title: 'Correct a vendor bill',
+    description: 'Correct the vendor, number, description, amount or cost code of an unattached bill. The corrected bill is checked for duplicates again.',
+    app: 'Vendor bills: Edit',
+  },
+  remove_bill: { title: 'Remove a vendor bill', description: 'Remove an unattached bill from the invoice lookup, for example one entered by mistake.', app: 'Vendor bills: Remove' },
+  attach_bill_document: {
+    title: 'Add a file to a vendor bill',
+    description: 'Store the file behind a bill that has none yet. Its SHA-256 comes from the bytes, and a file already on another bill is refused as a duplicate.',
+    app: 'Vendor bills: Attach file',
+  },
   issue_draw: { title: 'Issue a Draw', description: 'Issue a draft: check limits, number it, and freeze its packet and single charge.', app: 'Draws: Issue Draw, then Confirm issue' },
 };
 
@@ -426,7 +517,10 @@ function registerBillWithDocument(current: DrawsRecord, input: Record<string, un
   const encoded = input.documentBase64;
   const bill = command.bill as unknown as Record<string, unknown>;
   if (encoded === undefined) {
-    if (bill.document !== undefined && bill.document !== null) throw new DrawsOperationFailure('document_invalid', 'A bill with file details needs its file bytes in documentBase64.');
+    // A fingerprint without stored bytes would point at nothing and block the real file as a duplicate later.
+    if ((bill.document !== undefined && bill.document !== null) || (bill.documentSha256 !== undefined && bill.documentSha256 !== null)) {
+      throw new DrawsOperationFailure('document_invalid', 'A bill with a file fingerprint or file details needs its file bytes in documentBase64. Add the bill without them, then attach the file.');
+    }
     return applyDrawCommand(current.book, command, commandContext(context, ''));
   }
   if (command.source !== 'manual_upload') invalid('documentBase64', 'is only accepted for manual_upload bills');
@@ -442,12 +536,37 @@ function registerBillWithDocument(current: DrawsRecord, input: Record<string, un
   const withDocument: DrawCommand = { ...command, bill: { ...command.bill, documentSha256: sha256, document: document as BillDocument } };
   const book = applyDrawCommand(current.book, withDocument, commandContext(context, ''));
   // Keep the bytes only once the bill itself is accepted, and confirm the stored copy reads back.
+  storeBillBytes(context, book.jobId, bytes);
+  return book;
+}
+
+function storeBillBytes(context: DrawsOperationContext, jobId: string, bytes: Uint8Array) {
   try {
-    context.store.writeBillDocument(book.jobId, bytes);
+    context.store.writeBillDocument(jobId, bytes);
   } catch (error) {
     if (error instanceof Error && error.message === 'document_write_unverified') throw new DrawsOperationFailure('document_write_unverified');
     throw error;
   }
+}
+
+/** Attach a file to an existing bill: the fingerprint and size always come from the bytes sent. */
+function attachDocumentWithBytes(current: DrawsRecord, values: Record<string, unknown>, context: DrawsOperationContext): DrawBook {
+  const bytes = decodeBillDocument(values.documentBase64 as string);
+  const sha256 = sha256Bytes(bytes);
+  const given = (values.document ?? {}) as Partial<BillDocument>;
+  if (given.sha256 !== undefined && given.sha256 !== sha256) throw new DrawsOperationFailure('document_digest_mismatch', undefined, { sha256 });
+  if (given.byteLength !== undefined && given.byteLength !== bytes.byteLength) {
+    throw new DrawsOperationFailure('document_invalid', 'The file size does not match the bytes sent.', { byteLength: bytes.byteLength });
+  }
+  const document: BillDocument = {
+    fileName: typeof given.fileName === 'string' ? given.fileName : `bill-${sha256.slice(0, 12)}`,
+    mediaType: typeof given.mediaType === 'string' ? given.mediaType : 'application/octet-stream',
+    byteLength: bytes.byteLength,
+    sha256,
+  };
+  const command: DrawCommand = { type: 'attach_bill_document', billId: values.billId as string, document };
+  const book = applyDrawCommand(current.book, command, commandContext(context, ''));
+  storeBillBytes(context, book.jobId, bytes);
   return book;
 }
 
@@ -475,6 +594,8 @@ const commandOperations: DrawsOperationDefinition[] = drawCommandTypes.map((type
     run(context, input) {
       return runWrite(context, name, input, true, (current, values, ctx, requestId) => {
         if (!current) throw new DrawsOperationFailure('unknown_job');
+        checkNestedShape(type, values);
+        if (type === 'attach_bill_document') return { book: attachDocumentWithBytes(current, values, ctx), data: null };
         const fields: Record<string, unknown> = { type };
         for (const key of Object.keys(spec.properties)) if (key !== 'documentBase64' && key in values) fields[key] = values[key];
         const command = parseDrawCommand(fields);
@@ -511,6 +632,7 @@ export const drawsOperations: readonly DrawsOperationDefinition[] = [
     run(context, input) {
       return runWrite(context, 'draws.create_book', input, false, (current, values) => {
         if (current) throw new DrawsError('book_exists');
+        checkNewBookShape(values.book);
         const book = parseNewBook(values.book);
         if (book.jobId !== values.jobId) throw new DrawsError('book_job_mismatch');
         return { book, data: null };

@@ -1,4 +1,4 @@
-import { findLine } from './engine.ts';
+import { findLine, requireId } from './engine.ts';
 import { applyBps, checkedSum, DrawsError, isWholeCents, maxBillDocumentBytes, type BillDocument, type DrawBook, type VendorBill, type VendorBillSource } from './model.ts';
 
 /**
@@ -104,7 +104,8 @@ export function registerBill(book: DrawBook, raw: BillInput, source: VendorBillS
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new DrawsError('bill_field_invalid', { field: 'bill' });
   if (source !== 'synthetic_feed' && source !== 'manual_upload') throw new DrawsError('bill_field_invalid', { field: 'source' });
   const input = raw as unknown as Record<string, unknown>;
-  const billId = requiredText(input, 'billId', 80);
+  if (input.billId === undefined || input.billId === null || input.billId === '') throw new DrawsError('bill_field_required', { field: 'billId' });
+  const billId = requireId(input.billId);
   const vendorLabel = requiredText(input, 'vendorLabel');
   const billNumber = requiredText(input, 'billNumber');
   if (input.amountCents === undefined || input.amountCents === null) throw new DrawsError('bill_field_required', { field: 'amountCents' });
@@ -135,6 +136,99 @@ export function registerBill(book: DrawBook, raw: BillInput, source: VendorBillS
     rejectedLineIds: [],
   });
   return next;
+}
+
+/** Bill fields a person may correct on an unattached bill. Omitted fields keep their value. */
+export type BillChanges = {
+  vendorLabel?: string;
+  billNumber?: string;
+  description?: string;
+  amountCents?: number;
+  costCode?: string | null;
+};
+
+function requireUnattached(book: DrawBook, billId: string): VendorBill {
+  const bill = findBill(book, billId);
+  if (bill.attachedLineId != null) throw new DrawsError('bill_attached_locked', { billId, attachedLineId: bill.attachedLineId });
+  return bill;
+}
+
+/**
+ * Correct a mistyped bill (vendor, number, description, amount or cost code). Only an unattached
+ * bill can change, so a cost already counted on a line never moves under it. The corrected bill
+ * is checked against every other bill for duplicates, as when it was added.
+ */
+export function updateBill(book: DrawBook, billId: string, raw: BillChanges): DrawBook {
+  requireUnattached(book, billId);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new DrawsError('bill_field_invalid', { field: 'changes' });
+  const input = raw as unknown as Record<string, unknown>;
+  const next = structuredClone(book);
+  const target = findBill(next, billId);
+  if (input.vendorLabel !== undefined) target.vendorLabel = requiredText(input, 'vendorLabel');
+  if (input.billNumber !== undefined) target.billNumber = requiredText(input, 'billNumber');
+  if (input.description !== undefined) target.description = optionalText(input, 'description', 500) ?? '';
+  if (input.costCode !== undefined) target.costCode = optionalText(input, 'costCode', 80);
+  if (input.amountCents !== undefined) {
+    if (!isWholeCents(input.amountCents)) throw new DrawsError('money_not_whole_cents');
+    applyBps(input.amountCents, 10000);
+    target.amountCents = input.amountCents;
+  }
+  const others = { ...next, bills: next.bills.filter((bill) => bill.billId !== billId) };
+  const existing = duplicateOf(others, { billId, vendorLabel: target.vendorLabel, billNumber: target.billNumber, documentSha256: target.documentSha256 });
+  if (existing) throw new DrawsError('duplicate_bill', { existingBillId: existing.billId });
+  return next;
+}
+
+/** Remove an unattached bill from the invoice lookup, for example one entered by mistake. */
+export function removeBill(book: DrawBook, billId: string): DrawBook {
+  requireUnattached(book, billId);
+  const next = structuredClone(book);
+  next.bills = next.bills.filter((bill) => bill.billId !== billId);
+  return next;
+}
+
+/**
+ * Add the file behind a bill that has none yet (a feed bill or a bill typed in without its file).
+ * The file record's `sha256` is its fingerprint; a file already on another bill is refused as a duplicate.
+ */
+export function attachBillDocument(book: DrawBook, billId: string, rawDocument: BillDocument): DrawBook {
+  const bill = findBill(book, billId);
+  if (bill.documentSha256 != null) throw new DrawsError('bill_document_exists', { billId });
+  const digest = rawDocument && typeof rawDocument === 'object' ? (rawDocument as { sha256?: unknown }).sha256 : undefined;
+  if (typeof digest !== 'string' || !sha256Pattern.test(digest)) throw new DrawsError('document_digest_invalid');
+  const document = parseDocument(rawDocument, digest);
+  const other = book.bills.find((item) => item.billId !== billId && item.documentSha256 === digest);
+  if (other) throw new DrawsError('duplicate_bill', { existingBillId: other.billId });
+  const next = structuredClone(book);
+  const target = findBill(next, billId);
+  target.documentSha256 = digest;
+  target.document = document;
+  return next;
+}
+
+/* ------------------------------------------------------------------ opening a bill file */
+
+const activeMediaTypes = new Set(['image/svg+xml', 'text/html', 'application/xhtml+xml', 'application/xml', 'text/xml']);
+const activeExtensions = /\.(svg|svgz|html?|xhtml|xht|xml|xsl|xslt|mht|mhtml)$/i;
+const viewableMediaTypes = new Set(['application/pdf', 'image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+
+/** The file types the upload form offers. Anything else can still arrive, and is only ever downloaded. */
+export const billFileAccept = '.pdf,.png,.jpg,.jpeg,.webp,application/pdf,image/png,image/jpeg,image/webp';
+
+/**
+ * How a stored bill file may be shown. Same rule as Job documents: SVG, HTML and XML can carry script,
+ * so they are never opened in the app's origin, whatever their name or type claims. Only a PDF or a
+ * plain raster image opens in a tab; everything else downloads as `application/octet-stream`.
+ */
+export function billDocumentOpenMode(document: Pick<BillDocument, 'fileName' | 'mediaType'>): 'open' | 'download' {
+  const mediaType = document.mediaType.split(';')[0]?.trim().toLowerCase() ?? '';
+  if (activeMediaTypes.has(mediaType) || activeExtensions.test(document.fileName.trim())) return 'download';
+  return viewableMediaTypes.has(mediaType) ? 'open' : 'download';
+}
+
+/** The media type to give the browser for a stored file: its own type only when it is safe to open. */
+export function billDocumentBlobType(document: Pick<BillDocument, 'fileName' | 'mediaType'>): string {
+  return billDocumentOpenMode(document) === 'open' ? document.mediaType.split(';')[0]?.trim().toLowerCase() || 'application/octet-stream' : 'application/octet-stream';
 }
 
 /** Ranked Draw Helper lines that look like this bill's cost. Rejected lines are never suggested again. */

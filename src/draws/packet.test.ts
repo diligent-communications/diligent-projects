@@ -256,7 +256,8 @@ test('the draft preview is the same line-by-line packet, clearly not issued', ()
   const before = buildDraftPacketPreview(taxed, 'd1');
   const issued = run(taxed, { type: 'issue_draw', drawId: 'd1' });
   const frozen = reprintPacket(issued, 'd1');
-  const { digest: _d, invoiceNumber: _i, chargeId: _c, issuedAt: _a, ...previewFacts } = before;
+  const { digest: _d, invoiceNumber: _i, chargeId: _c, issuedAt: _a, poolFunded, ...previewFacts } = before;
+  assert.equal(poolFunded, true);
   const { digest: _fd, invoiceNumber: _fi, chargeId: _fc, issuedAt: _fa, ...frozenFacts } = frozen;
   assert.deepEqual(previewFacts, frozenFacts);
   assert.throws(() => buildDraftPacketPreview(issued, 'd1'), (error: unknown) => error instanceof DrawsError && error.code === 'draw_already_issued');

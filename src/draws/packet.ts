@@ -7,7 +7,7 @@ import {
   issuedDraws,
   priorBilledCents,
 } from './engine.ts';
-import { checkedAdd, checkedSum, DrawsError, type Actor, type DrawBook, type DrawPacketSnapshot, type PacketGroup } from './model.ts';
+import { checkedAdd, checkedSum, DrawsError, formatMoney, type Actor, type DrawBook, type DrawPacketSnapshot, type PacketGroup } from './model.ts';
 
 export { checkedAdd, checkedSum };
 
@@ -153,7 +153,14 @@ export type DrawPacketView = Omit<DrawPacketSnapshot, 'taxRateBps' | 'totals' | 
   taxRateBps: number | null;
   totals: Omit<DrawPacketSnapshot['totals'], 'taxCents' | 'customerChargeCents'> & { taxCents: number | null; customerChargeCents: number | null };
   digest: string | null;
+  /** On a draft preview: false when the Contingency pool has not been funded. Issued packets leave it out. */
+  poolFunded?: boolean;
 };
+
+/** Text for the approved Contingency amount on a packet: "Not funded" on a draft whose pool was never funded. */
+export function approvedContingencyText(packet: Pick<DrawPacketView, 'poolFunded' | 'contingency'>): string {
+  return packet.poolFunded === false ? 'Not funded' : formatMoney(packet.contingency.fundedCents);
+}
 
 /**
  * The one packet builder. Issue freezes its result; the draft preview shows the same figures before
@@ -267,7 +274,7 @@ export function buildDraftPacketPreview(book: DrawBook, drawId: string): DrawPac
     chargeId: '',
     issuedAt: '',
   });
-  return { ...view, digest: null };
+  return { ...view, digest: null, poolFunded: book.contingency.fundedCents != null };
 }
 
 function deepFreeze<T>(value: T): T {

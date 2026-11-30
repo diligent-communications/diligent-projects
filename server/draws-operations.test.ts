@@ -4,7 +4,23 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { operationRequestFor, resultFromOperationAnswer, runScreenCommand, type CommandHandler, type ScreenState } from '../src/draws/client.ts';
+import {
+  createCommandQueue,
+  freshAddIdentity,
+  identityAfterOutcome,
+  identityForSubmit,
+  newerState,
+  nextScreenState,
+  operationRequestFor,
+  reloadRequestFor,
+  resultFromOperationAnswer,
+  runScreenCommand,
+  stateFromReadAnswer,
+  type CommandHandler,
+  type ScreenState,
+} from '../src/draws/client.ts';
+import { applyDrawCommand } from '../src/draws/commands.ts';
+import { contingencyLedger } from '../src/draws/engine.ts';
 import { syntheticDrawBook } from '../src/draws/fixtures.ts';
 import type { Actor, DrawBook, DrawPacketSnapshot } from '../src/draws/model.ts';
 import { createDrawsStore, type DrawsStore } from './draws-store.ts';
@@ -238,7 +254,7 @@ test('vendor bills through operations: suggest, accept, look up, upload, and no 
   ok(write(store, 'draws.attach_bill', { billId: 'b1', lineId: 'ln-walls' }, agent));
   failure(write(store, 'draws.attach_bill', { billId: 'b1', lineId: 'ln-foundation' }), 409, 'bill_already_attached');
 
-  ok(write(store, 'draws.register_bill', { source: 'manual_upload', bill: { billId: 'u1', vendorLabel: 'Sample Concrete', billNumber: 'C-1', description: 'Footing pour', amountCents: 50_000, documentSha256: 'b'.repeat(64) } }));
+  ok(write(store, 'draws.register_bill', { source: 'manual_upload', bill: { billId: 'u1', vendorLabel: 'Sample Concrete', billNumber: 'C-1', description: 'Footing pour', amountCents: 50_000 } }));
   failure(write(store, 'draws.register_bill', { source: 'manual_upload', bill: { billId: 'u2', vendorLabel: 'Sample Concrete', billNumber: 'C-1', description: 'Footing pour', amountCents: 50_000 } }), 409, 'duplicate_bill');
   // Punctuation and spacing in the bill number do not hide a duplicate.
   failure(write(store, 'draws.register_bill', { source: 'manual_upload', bill: { billId: 'u3', vendorLabel: 'sample  concrete', billNumber: 'C 1', description: 'Footing pour', amountCents: 50_000 } }), 409, 'duplicate_bill');
@@ -338,4 +354,227 @@ test('the store survives reopening and refuses a damaged id', () => {
   const reopened = createDrawsStore(store.directory);
   assert.equal(reopened.read('job-synthetic-1')?.revision, 2);
   assert.throws(() => reopened.read('../x'), /invalid_id/);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Review fixes (comment 7287534169)
+
+function readState(store: DrawsStore): ScreenState {
+  const request = reloadRequestFor('job-synthetic-1');
+  const state = stateFromReadAnswer(runDrawsOperation(store, request.name, request.input, person, { now }));
+  assert.ok(state);
+  return state;
+}
+
+test('review 3: overlapping screen writes run in order against the newest revision, and a stale one reloads', async () => {
+  const store = seeded();
+  ok(write(store, 'draws.create_draft', { drawId: 'd1' }));
+  const handler = serverHandler(store, person);
+  let shown: ScreenState = readState(store);
+  const queue = createCommandQueue();
+  // The screen's own pattern: each queued write starts from what is shown now, and only a newer answer replaces it.
+  const send = (command: Parameters<typeof runScreenCommand>[1]) =>
+    queue.run(JSON.stringify(command), async () => {
+      const outcome = await runScreenCommand(shown, command, { actor: person, onCommand: handler });
+      shown = nextScreenState(shown, outcome);
+      return outcome;
+    });
+  const results = await Promise.all([
+    send({ type: 'mark_line_done', lineId: 'ln-walls', done: true }),
+    send({ type: 'set_tax_rate', drawId: 'd1', taxRateBps: 825 }),
+    send({ type: 'set_tax_rate', drawId: 'd1', taxRateBps: 825 }), // Enter followed by blur
+    send({ type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 50_000 }),
+  ]);
+  assert.deepEqual(results.map((result) => result.code), [null, null, null, null]);
+  const saved = store.read('job-synthetic-1');
+  assert.equal(saved?.revision, 5, 'three writes, not four: the repeat was not sent again');
+  assert.equal(shown.revision, saved?.revision);
+  assert.deepEqual(shown.book, saved?.book);
+
+  // Someone else writes; the next screen write is stale and changes nothing on screen.
+  ok(write(store, 'draws.set_markup', { lineId: 'ln-walls', markupBps: 1500 }, agent));
+  const before = shown;
+  const stale = await send({ type: 'mark_line_done', lineId: 'ln-grading', done: true });
+  assert.equal(stale.code, 'stale_base_revision');
+  assert.equal(shown, before, 'the old captured state is never put back, and nothing newer is lost');
+  // Reload reads the current book; the same change then goes through.
+  shown = newerState(shown, readState(store));
+  assert.equal(shown.revision, 6);
+  const retried = await send({ type: 'mark_line_done', lineId: 'ln-grading', done: true });
+  assert.equal(retried.ok, true, retried.error ?? '');
+  assert.equal(shown.revision, 7);
+});
+
+test('review 4: a Contingency add whose answer was lost is retried with the same ids and charges the pool once', async () => {
+  const store = seeded();
+  ok(write(store, 'draws.create_draft', { drawId: 'd1' }));
+  const handler = serverHandler(store, person);
+  // The server saves the add, then the answer is lost.
+  const losing: CommandHandler = (request, preview) => {
+    handler(request, preview);
+    throw new Error('connection reset');
+  };
+  const state = readState(store);
+  const content = { description: 'Extra footing', amountCents: 120_000, attributedLineId: 'ln-foundation', costCode: null };
+  let identity = identityForSubmit(freshAddIdentity(), JSON.stringify(content));
+  const command = (rowId: string) => ({ type: 'add_contingency_row' as const, drawId: 'd1', row: { rowId, ...content } });
+  const lost = await runScreenCommand(state, command(identity.rowId), { actor: person, onCommand: losing, requestId: identity.requestId });
+  assert.equal(lost.code, 'server_unreachable');
+  const reserved = () => contingencyLedger(store.read('job-synthetic-1')?.book ?? syntheticDrawBook()).reservedDraftCents;
+  assert.equal(reserved(), 120_000, 'it was saved');
+  identity = identityAfterOutcome(identity, lost).identity;
+
+  // Press Add again: same request and row, so the server replays the first answer.
+  identity = identityForSubmit(identity, JSON.stringify(content));
+  const retry = await runScreenCommand(state, command(identity.rowId), { actor: person, onCommand: handler, requestId: identity.requestId });
+  assert.equal(retry.ok, true, retry.error ?? '');
+  assert.equal(reserved(), 120_000, 'charged once');
+  assert.equal(retry.state.book.draws[0]?.contingencyRows.length, 1);
+
+  // Even after a reload (new base revision) the kept row id refuses a second charge.
+  const reloaded = readState(store);
+  const again = await runScreenCommand(reloaded, command(identity.rowId), { actor: person, onCommand: handler, requestId: 'add-other-request' });
+  assert.equal(again.code, 'contingency_row_exists');
+  assert.equal(reserved(), 120_000);
+});
+
+test('review 5: every nested ID is checked with the same rule at write time', () => {
+  const store = seeded();
+  ok(write(store, 'draws.create_draft', { drawId: 'd1' }));
+  ok(write(store, 'draws.fund_contingency', { fundedCents: 500_000 }));
+  failure(write(store, 'draws.register_bill', { source: 'synthetic_feed', bill: { billId: 'SL 1001', vendorLabel: 'V', billNumber: 'N', description: '', amountCents: 1 } }), 422, 'invalid_id');
+  failure(write(store, 'draws.add_contingency_row', { drawId: 'd1', row: { rowId: 'row:1', description: 'x', amountCents: 1, attributedLineId: null, costCode: null } }), 422, 'invalid_id');
+  // A row id is trimmed before it is checked and stored, so it can be removed later.
+  ok(write(store, 'draws.add_contingency_row', { drawId: 'd1', row: { rowId: '  row-1 ', description: 'x', amountCents: 1, attributedLineId: null, costCode: null } }));
+  assert.equal(store.read('job-synthetic-1')?.book.draws[0]?.contingencyRows[0]?.rowId, 'row-1');
+  ok(write(store, 'draws.remove_contingency_row', { drawId: 'd1', rowId: 'row-1' }));
+
+  const book = syntheticDrawBook();
+  const badLine = { ...book, jobId: 'job-2', lines: book.lines.map((line, index) => (index === 0 ? { ...line, lineId: 'ln walls' } : line)) };
+  failure(runDrawsOperation(freshStore(), 'draws.create_book', { jobId: 'job-2', requestId: 'c', book: badLine }, person, { now }), 422, 'book_field_invalid');
+  const badCategory = { ...book, jobId: 'job-2', categories: [{ categoryId: 'cat site', name: 'Site' }] };
+  failure(runDrawsOperation(freshStore(), 'draws.create_book', { jobId: 'job-2', requestId: 'c', book: badCategory }, person, { now }), 422, 'book_field_invalid');
+  // Engine level: a draft id with a space is refused too.
+  assert.throws(() => applyDrawCommand(book, { type: 'create_draft', drawId: 'draft 1' }, { actor: person, requestId: 'r', now: now(), chargeId: '' }), /invalid_id/);
+});
+
+test('review 6: an unattached bill can be corrected or removed, and a file can be attached to an indexed bill', () => {
+  const store = seeded();
+  ok(write(store, 'draws.register_bill', { source: 'manual_upload', bill: { billId: 'm1', vendorLabel: 'Sample Concrete', billNumber: 'C-1', description: 'Footing', amountCents: 5_000_000 } }));
+  // Mistyped amount: corrected in place, no false bill number needed.
+  ok(write(store, 'draws.update_bill', { billId: 'm1', changes: { amountCents: 50_000 } }));
+  assert.equal(store.read('job-synthetic-1')?.book.bills[0]?.amountCents, 50_000);
+  // A correction that collides with another bill is still a duplicate.
+  ok(write(store, 'draws.register_bill', { source: 'synthetic_feed', bill: { billId: 'f1', vendorLabel: 'Sample Lumber', billNumber: 'L-9', description: 'Lumber', amountCents: 10_000 } }));
+  failure(write(store, 'draws.update_bill', { billId: 'm1', changes: { vendorLabel: 'sample lumber', billNumber: 'L 9' } }), 409, 'duplicate_bill');
+  // Attached bills are locked until returned to unresolved.
+  ok(write(store, 'draws.attach_bill', { billId: 'm1', lineId: 'ln-foundation' }));
+  failure(write(store, 'draws.update_bill', { billId: 'm1', changes: { amountCents: 1 } }), 422, 'bill_attached_locked');
+  failure(write(store, 'draws.remove_bill', { billId: 'm1' }), 422, 'bill_attached_locked');
+  ok(write(store, 'draws.detach_bill', { billId: 'm1' }));
+  ok(write(store, 'draws.remove_bill', { billId: 'm1' }));
+  assert.deepEqual(store.read('job-synthetic-1')?.book.bills.map((bill) => bill.billId), ['f1']);
+  // The same vendor bill can now be entered again, correctly.
+  ok(write(store, 'draws.register_bill', { source: 'manual_upload', bill: { billId: 'm2', vendorLabel: 'Sample Concrete', billNumber: 'C-1', description: 'Footing', amountCents: 50_000 } }));
+
+  // A feed bill gets a file later; the fingerprint and size come from the bytes, which read back.
+  const bytes = new TextEncoder().encode('%PDF-1.4 synthetic lumber bill');
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  ok(write(store, 'draws.attach_bill_document', { billId: 'f1', documentBase64: Buffer.from(bytes).toString('base64'), document: { fileName: 'lumber.pdf', mediaType: 'application/pdf' } }));
+  const feed = store.read('job-synthetic-1')?.book.bills.find((bill) => bill.billId === 'f1');
+  assert.equal(feed?.documentSha256, sha256);
+  assert.deepEqual(feed?.document, { fileName: 'lumber.pdf', mediaType: 'application/pdf', byteLength: bytes.byteLength, sha256 });
+  const read = ok(call(store, 'draws.read_bill_document', { billId: 'f1' })).data as { bytesBase64: string };
+  assert.equal(read.bytesBase64, Buffer.from(bytes).toString('base64'));
+  failure(write(store, 'draws.attach_bill_document', { billId: 'f1', documentBase64: Buffer.from('other').toString('base64') }), 422, 'bill_document_exists');
+  failure(write(store, 'draws.attach_bill_document', { billId: 'm2', documentBase64: Buffer.from(bytes).toString('base64') }), 409, 'duplicate_bill');
+  failure(write(store, 'draws.attach_bill_document', { billId: 'm2', documentBase64: Buffer.from('x').toString('base64'), document: { sha256: 'a'.repeat(64) } }), 422, 'document_digest_mismatch');
+
+  // A fingerprint without bytes is refused, so a bill can never point at a file that is not stored.
+  const dangling = failure(
+    write(store, 'draws.register_bill', { source: 'manual_upload', bill: { billId: 'm3', vendorLabel: 'V', billNumber: 'N-3', description: '', amountCents: 1, documentSha256: 'b'.repeat(64) } }),
+    422,
+    'document_invalid',
+  );
+  assert.match(dangling.message, /attach the file/);
+
+  // The screen adapter sends the bytes and lets the server work out the fingerprint.
+  const request = operationRequestFor('job-synthetic-1', {
+    command: { type: 'attach_bill_document', billId: 'm2', document: { fileName: 'c.pdf', mediaType: 'application/pdf', byteLength: 3, sha256: 'c'.repeat(64) } },
+    requestId: 'r-attach',
+    baseRevision: 9,
+    documentBytes: new Uint8Array([1, 2, 3]),
+  });
+  assert.equal(request.name, 'draws.attach_bill_document');
+  assert.deepEqual(request.input.document, { fileName: 'c.pdf', mediaType: 'application/pdf' });
+  assert.equal(request.input.documentBase64, 'AQID');
+});
+
+test('review 9: a replay returns the book its original write saved, and the screen reloads when the server has moved on', async () => {
+  const store = seeded();
+  ok(write(store, 'draws.create_draft', { drawId: 'd1' }));
+  const base = store.read('job-synthetic-1')?.revision ?? 0;
+  const taxInput = { requestId: 'tax-1', baseRevision: base, drawId: 'd1', taxRateBps: 825 };
+  const first = ok(call(store, 'draws.set_tax_rate', taxInput));
+  // Another write lands before the retry.
+  ok(write(store, 'draws.mark_line_done', { lineId: 'ln-walls', done: true }, agent));
+  const replay = ok(call(store, 'draws.set_tax_rate', taxInput)) as WriteResult & { bookRevision: number };
+  assert.equal(replay.replayed, true);
+  assert.equal(replay.revision, first.revision);
+  assert.equal(replay.bookRevision, first.revision);
+  assert.equal(replay.latestRevision, first.revision + 1);
+  assert.deepEqual(replay.book, first.book, 'the original revision snapshot, not the current book');
+  assert.equal(replay.book.lines.find((line) => line.lineId === 'ln-walls')?.done, false);
+
+  // The adapter pairs the book with its own revision and flags that the server is ahead.
+  const result = resultFromOperationAnswer(call(store, 'draws.set_tax_rate', taxInput));
+  assert.equal(result.ok && result.revision, first.revision);
+  assert.equal(result.ok && result.latestRevision, first.revision + 1);
+  const outcome = await runScreenCommand({ book: first.book, revision: base }, { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 825 }, {
+    actor: person,
+    requestId: 'tax-1',
+    onCommand: serverHandler(store, person),
+  });
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.needsReload, true);
+  // After the reload the next write is based on the newest revision and is not falsely stale.
+  const reloaded = readState(store);
+  assert.equal(reloaded.revision, first.revision + 1);
+  const next = await runScreenCommand(reloaded, { type: 'mark_line_done', lineId: 'ln-grading', done: true }, { actor: person, onCommand: serverHandler(store, person) });
+  assert.equal(next.ok, true, next.error ?? '');
+  assert.equal(next.needsReload, false);
+});
+
+test('nested book, row and bill inputs refuse unknown fields instead of dropping them', () => {
+  const store = seeded();
+  ok(write(store, 'draws.create_draft', { drawId: 'd1' }));
+  ok(write(store, 'draws.fund_contingency', { fundedCents: 500_000 }));
+  const row = failure(write(store, 'draws.add_contingency_row', { drawId: 'd1', row: { rowId: 'r1', description: 'x', amountCents: 1, attributedLine: 'ln-walls', costCode: null } }), 400, 'invalid_input');
+  assert.match(row.message, /row\.attributedLine/);
+  failure(write(store, 'draws.register_bill', { source: 'synthetic_feed', bill: { billId: 'b1', vendorLabel: 'V', billNumber: 'N', description: '', amountCent: 1 } }), 400, 'invalid_input');
+  failure(write(store, 'draws.update_bill', { billId: 'b1', changes: { amount: 1 } }), 400, 'invalid_input');
+  const book = syntheticDrawBook();
+  const fresh = freshStore();
+  const create = (value: unknown) => runDrawsOperation(fresh, 'draws.create_book', { jobId: 'job-synthetic-1', requestId: 'c', book: value }, person, { now });
+  failure(create({ ...book, contingency: { label: 'Contingency', fundedCent: 1 } }), 400, 'invalid_input');
+  failure(create({ ...book, lines: book.lines.map((line) => ({ ...line, markup: 10 })) }), 400, 'invalid_input');
+  failure(create({ ...book, extra: true }), 400, 'invalid_input');
+  assert.equal(fresh.read('job-synthetic-1'), null);
+});
+
+test('job and request ids named like Object members (constructor, toString) are ordinary ids', () => {
+  const store = freshStore();
+  failure(runDrawsOperation(store, 'draws.get_book', { jobId: 'constructor' }, person, { now }), 404, 'unknown_job');
+  failure(runDrawsOperation(store, 'draws.create_draft', { jobId: 'constructor', requestId: 'r1', baseRevision: 1, drawId: 'd1' }, person, { now }), 404, 'unknown_job');
+  ok(runDrawsOperation(store, 'draws.create_book', { jobId: 'constructor', requestId: 'constructor', book: { ...syntheticDrawBook(), jobId: 'constructor' } }, person, { now }));
+  const draft = ok(runDrawsOperation(store, 'draws.create_draft', { jobId: 'constructor', requestId: 'hasOwnProperty', baseRevision: 1, drawId: 'd1' }, person, { now }));
+  assert.equal(draft.replayed, false);
+  assert.equal(draft.revision, 2);
+  // Another job using constructor as a request id is not a false reuse either.
+  ok(runDrawsOperation(store, 'draws.create_book', { jobId: 'job-synthetic-1', requestId: 'toString', book: syntheticDrawBook() }, person, { now }));
+  const second = ok(runDrawsOperation(store, 'draws.create_draft', { jobId: 'job-synthetic-1', requestId: 'constructor', baseRevision: 1, drawId: 'd1' }, person, { now }));
+  assert.equal(second.replayed, false);
+  const reopened = createDrawsStore(store.directory);
+  assert.equal(reopened.read('constructor')?.revision, 2);
+  assert.equal(reopened.read('valueOf'), null);
 });

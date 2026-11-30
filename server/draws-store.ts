@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Actor, DrawBook } from '../src/draws/model.ts';
+import { isDrawsId, type Actor, type DrawBook } from '../src/draws/model.ts';
 
 /**
  * File-backed Draws store. One JSON file holds every job's Draw book with its revision,
@@ -20,7 +20,29 @@ export type DrawsRecord = {
   book: DrawBook;
   journal: Record<string, JournalEntry>;
   history: HistoryEntry[];
+  /**
+   * The saved book of each revision, keyed by revision number (same idea as the shared JobStore's
+   * per-revision snapshots), so a replayed request returns the book its original write saved.
+   */
+  snapshots?: Record<string, DrawBook>;
 };
+
+/** A plain lookup table with no inherited keys, so IDs such as "constructor" are ordinary keys. */
+export function ownTable<T>(source?: Record<string, T> | null): Record<string, T> {
+  const table = Object.create(null) as Record<string, T>;
+  if (source) for (const key of Object.keys(source)) table[key] = source[key] as T;
+  return table;
+}
+
+/** The value stored under `key` itself, never one inherited from Object.prototype. */
+export function ownValue<T>(table: Record<string, T> | null | undefined, key: string): T | undefined {
+  return table && Object.hasOwn(table, key) ? table[key] : undefined;
+}
+
+/** The book saved at `revision`, or null when that revision's book was not kept. */
+export function revisionBook(record: DrawsRecord, revision: number): DrawBook | null {
+  return ownValue(record.snapshots, String(revision)) ?? (revision === record.revision ? record.book : null);
+}
 
 type Database = { schema: 'draws-store/v1'; jobs: Record<string, DrawsRecord> };
 
@@ -43,7 +65,11 @@ export function sha256Bytes(bytes: Uint8Array): string {
 }
 
 export function isDrawsStorageId(value: unknown): value is string {
-  return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(value);
+  return isDrawsId(value);
+}
+
+function restoreRecord(record: DrawsRecord): DrawsRecord {
+  return { ...record, journal: ownTable(record.journal), snapshots: ownTable(record.snapshots) };
 }
 
 export function createDrawsStore(directory: string): DrawsStore {
@@ -60,7 +86,7 @@ export function createDrawsStore(directory: string): DrawsStore {
     }
     const jobs = (parsed as { jobs?: unknown } | null)?.jobs;
     if (!jobs || typeof jobs !== 'object' || Array.isArray(jobs)) throw new Error('store_damaged');
-    return { schema: 'draws-store/v1', jobs: jobs as Database['jobs'] };
+    return { schema: 'draws-store/v1', jobs: ownTable(jobs as Database['jobs']) };
   }
 
   function save(database: Database) {
@@ -102,14 +128,14 @@ export function createDrawsStore(directory: string): DrawsStore {
     },
     read(jobId) {
       requireId(jobId);
-      const record = load().jobs[jobId];
-      return record ? structuredClone(record) : null;
+      const record = ownValue(load().jobs, jobId);
+      return record ? restoreRecord(structuredClone(record)) : null;
     },
     update(jobId, change) {
       requireId(jobId);
       const database = load();
-      const current = database.jobs[jobId];
-      const { record, value } = change(current ? structuredClone(current) : null);
+      const current = ownValue(database.jobs, jobId);
+      const { record, value } = change(current ? restoreRecord(structuredClone(current)) : null);
       if (record) {
         database.jobs[jobId] = record;
         save(database);

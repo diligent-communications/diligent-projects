@@ -171,6 +171,16 @@ export class DrawsError extends Error {
   }
 }
 
+/**
+ * The one ID rule for every Draws ID (job, Draw, category, line, Contingency row, vendor bill, request).
+ * Writes check it, so nothing is ever stored that a later operation would refuse to address.
+ */
+export const drawsIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/;
+
+export function isDrawsId(value: unknown): value is string {
+  return typeof value === 'string' && drawsIdPattern.test(value);
+}
+
 /** Add whole-cent amounts, refusing any total Draws cannot hold exactly. */
 export function checkedSum(values: Iterable<number>): number {
   let total = 0;
@@ -262,6 +272,8 @@ const messages: Record<string, string> = {
   unknown_bill: 'That vendor bill does not exist.',
   unknown_job: 'That job has no Draw book.',
   bill_already_attached: 'That bill is already counted on a line.',
+  bill_attached_locked: 'Return this bill to unresolved before changing or removing it.',
+  bill_document_exists: 'This bill already has a file. Its file cannot be replaced.',
   bill_not_attached: 'That bill is not attached to a line yet.',
   bill_field_required: 'Enter the vendor, bill number and amount.',
   bill_field_invalid: 'A bill field has the wrong kind of value.',
