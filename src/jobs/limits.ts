@@ -5,6 +5,19 @@ export const documentRequestLimit = 12_000_000;
 export const maxDetailLength = 500;
 /** Longest document name or media type, in characters. */
 export const maxDocumentNameLength = 255;
+/** Longest document media type, in characters (RFC 6838 caps each part at 127). */
+export const maxMediaTypeLength = 127;
+/**
+ * A media type the local API can send back as a Content-Type header: type/subtype in RFC 6838 token characters only,
+ * so no spaces, parameters, control characters, CR/LF or non-ASCII text. The same pattern is the catalog's schema.
+ */
+export const mediaTypePattern = "^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+$";
+const mediaTypeExpression = new RegExp(mediaTypePattern);
+
+export function isMediaType(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= maxMediaTypeLength && mediaTypeExpression.test(value);
+}
+
 /** Most documents one job may list. */
 export const maxDocumentsPerJob = 200;
 /** Largest saved job snapshot, as JSON. Every write checks it, so no job outgrows the app's sync request. */

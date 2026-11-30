@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { deriveDraft, freezeTemplate, setManualCost, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
 import { pendingEditsBlockPreview, prunePendingEdits, type PendingEstimateEdits } from '../estimate/quantity-input.ts';
-import { recordAfterApiRefresh } from './reconcile.ts';
+import { recordAfterApiRefresh, recordAfterTabBroadcast } from './reconcile.ts';
 import { canPinPreview, pinSavedRevision } from './packet.ts';
 import { createMemoryStore } from './memory-store.ts';
 import {
@@ -1541,4 +1541,46 @@ test('a browser job whose sync write finds the job gone uploads its stored docum
   assert.equal(api.documents.has(`${jobId}/doc-kept`), true);
   // Nothing is left to sync, so no later write is refused for a missing file.
   assert.equal(recordNeedsSync(done!), false);
+});
+
+test('with two tabs, another tab\'s refresh of an agent write never drops this tab\'s unapplied typed input', async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const jobId = 'SYN-REFRESH-TWO-TABS';
+  const start = priced(jobId, 10);
+  // An agent sets the manual cost of the line tab B is typing a manual cost for.
+  const server = { job: { ...createServerJob(start), revision: 4 } };
+  const agentDraft = setManualCost(start.draft!, 'materials', 5000);
+  server.job = submitSnapshot(server.job, { opId: 'agent-cost', baseRevision: 4, snapshot: { ...start, draft: agentDraft } }, 'agent-hash').job;
+  fakeJobApi(server);
+  await memory.store.saveRecord(record(start, { saveState: 'synced', baseRevision: 4, localRevision: 4, writerId: 'tab-A' }), 'sync');
+  const tabB = { ...(await memory.store.loadRecord(jobId))!, writerId: 'tab-B' };
+
+  // Tab B: a manual cost typed, not applied.
+  const typed: PendingEstimateEdits = { quantityFields: {}, manualCostFields: { materials: { text: '12.34', baseline: null } } };
+  const holding = () => pendingEditsBlockPreview(typed, template, tabB.snapshot.draft!);
+  assert.equal(holding(), true);
+
+  // Tab A is focused, has no typed input, refreshes the agent's revision into the browser store and announces it.
+  const refreshed = await refreshFromApi(jobId, { writerId: 'tab-A', hold: () => false });
+  assert.equal(refreshed.status, 'refreshed');
+  const announced = (await memory.store.loadRecord(jobId))!;
+  assert.equal(announced.baseRevision, 5);
+  assert.equal(shouldLoadBroadcast(tabB, announced.localRevision, announced.baseRevision), true);
+
+  // Adopting it outright would replace B's draft, and the prune would delete the typed text with no notice.
+  const adopted = adoptTabRecord(tabB, announced);
+  assert.notEqual(adopted, tabB);
+  assert.notDeepEqual(prunePendingEdits(typed, template, adopted.snapshot.draft!), typed);
+
+  // Tab B holds the announcement while the text is unapplied: its screen and typed text stay as they are.
+  const held = recordAfterTabBroadcast(tabB, announced, holding());
+  assert.equal(held, tabB);
+  assert.equal(prunePendingEdits(typed, template, held.snapshot.draft!), typed, 'the typed text stays');
+
+  // Once the text is applied or cleared, tab B takes the agent's revision.
+  const later = recordAfterTabBroadcast(tabB, announced, false);
+  assert.equal(later.baseRevision, 5);
+  assert.equal(later.snapshot.draft!.lines.find((line) => line.lineId === 'materials')?.manualCostCents, 5000);
 });

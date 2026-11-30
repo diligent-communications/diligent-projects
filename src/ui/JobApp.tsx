@@ -3,11 +3,11 @@ import templateData from '../estimate/template.json';
 import { deriveDraft, freezeTemplate, type EstimateDraft, type EstimateTemplate } from '../estimate/model';
 import { noPendingEstimateEdits, pendingEditsBlockPreview, prunePendingEdits, type PendingEstimateEdits } from '../estimate/quantity-input';
 import { listJobIds, loadFile, loadRecord, saveFile } from '../jobs/browser-store';
-import { documentSizeError, maxDetailLength } from '../jobs/limits';
-import { reconcileSyncResult, recordAfterApiRefresh, recordAfterOnline, recordAfterOpenSave, recordForOpenJob } from '../jobs/reconcile';
+import { documentSizeError, isMediaType, maxDetailLength } from '../jobs/limits';
+import { reconcileSyncResult, recordAfterApiRefresh, recordAfterOnline, recordAfterOpenSave, recordAfterTabBroadcast, recordForOpenJob } from '../jobs/reconcile';
 import { adoptLatestApiCopy, documentRemovalResult, fetchServerDocument, flushJob, persistRecord, recordNeedsSync, refreshFromApi, removeSavedDocument, sha256Bytes } from '../jobs/sync';
 import { canPinPreview, detailsReady, pinSavedRevision, previewStatusText } from '../jobs/packet';
-import { adoptTabRecord, draftStatusText, keepBrowserCopy, keepTabCopy, recoveryPanel, screenStatusText, shouldLoadBroadcast, showLocalApiRetry, snapshotDifferences, tabNoticeFor, useOtherTab, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
+import { draftStatusText, keepBrowserCopy, keepTabCopy, recoveryPanel, screenStatusText, shouldLoadBroadcast, showLocalApiRetry, snapshotDifferences, tabNoticeFor, useOtherTab, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
 import { EstimateScreen } from './EstimateScreen';
 import { PacketPreview } from './PacketPreview';
 
@@ -163,6 +163,30 @@ export function JobApp() {
     return () => window.removeEventListener('beforeunload', onUnload);
   }, []);
 
+  // Another tab's announcement held back by typed input on this tab. It is loaded once the text is applied or cleared.
+  const heldBroadcast = useRef(false);
+
+  function loadAnnouncedCopy() {
+    if (unsavedEditRef.current) {
+      heldBroadcast.current = true;
+      return;
+    }
+    heldBroadcast.current = false;
+    void loadRecord(jobId).then((stored) => {
+      const live = recordRef.current;
+      if (!stored || !live) return;
+      if (stored.writerId && stored.writerId === tabWriterId.current) return;
+      // Text typed while the browser store was being read holds the copy too, so it is never pruned.
+      const next = recordAfterTabBroadcast(live, stored, unsavedEditRef.current);
+      if (unsavedEditRef.current) heldBroadcast.current = true;
+      if (next === live) return;
+      recordRef.current = next;
+      setRecord(next);
+    }).catch(() => {
+      setStoreError('This browser store could not be read. Nothing was replaced.');
+    });
+  }
+
   useEffect(() => {
     const channel = new BroadcastChannel('projects-estimate-SYN-JOB-1');
     channel.onmessage = (event: MessageEvent<{ localRevision?: number; baseRevision?: number | null; writerId?: string }>) => {
@@ -172,20 +196,14 @@ export function JobApp() {
       if (!current || typeof revision !== 'number') return;
       if (writerId && writerId === tabWriterId.current) return;
       if (!shouldLoadBroadcast(current, revision, event.data?.baseRevision)) return;
-      void loadRecord(jobId).then((stored) => {
-        const live = recordRef.current;
-        if (!stored || !live) return;
-        if (stored.writerId && stored.writerId === tabWriterId.current) return;
-        const next = adoptTabRecord(live, stored);
-        if (next === live) return;
-        recordRef.current = next;
-        setRecord(next);
-      }).catch(() => {
-        setStoreError('This browser store could not be read. Nothing was replaced.');
-      });
+      loadAnnouncedCopy();
     };
     return () => channel.close();
   }, []);
+
+  useEffect(() => {
+    if (!unsavedEdit && heldBroadcast.current) loadAnnouncedCopy();
+  }, [unsavedEdit]);
 
   useEffect(() => {
     if (!record || !recordNeedsSync(record)) return undefined;
@@ -293,7 +311,8 @@ export function JobApp() {
     const document: JobDocument = {
       id: `doc-${crypto.randomUUID()}`,
       name: file.name,
-      mediaType: file.type || 'application/octet-stream',
+      // The local API serves the type back as a Content-Type header, so anything that is not a plain type/subtype is stored as bytes.
+      mediaType: isMediaType(file.type) ? file.type : 'application/octet-stream',
       byteLength: bytes.byteLength,
       sha256: await sha256Bytes(bytes),
     };

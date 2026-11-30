@@ -247,31 +247,23 @@ function lineRow(line: DraftLine): LineTableRow {
   };
 }
 
+/**
+ * The table rows of a saved estimate. A started estimate is an independent copy of its template, so the rows are the
+ * draft's own lines, grouped by their own category. Today's template only supplies category names (a category it no
+ * longer has is shown by its ID); a line added to the template later never appears in an estimate started earlier.
+ */
 export function estimateRows(template: EstimateTemplate, draft: EstimateDraft): EstimateTableRow[] {
-  const byId = new Map(draft.lines.map((line) => [line.lineId, line]));
-  const seen = new Set<string>();
-  const rows: EstimateTableRow[] = [];
-  for (const category of template.categories) {
-    rows.push({ kind: 'category', categoryId: category.id, name: category.name });
-    for (const source of category.lines) {
-      seen.add(source.id);
-      const line = byId.get(source.id) ?? {
-        lineId: source.id,
-        categoryId: category.id,
-        name: source.name,
-        unit: source.unit,
-        note: source.note,
-        quantity: null,
-        unitCostCents: source.unitCostCents,
-        markupBps: source.markupBps,
-        manualCostCents: null,
-        link: 'calculated' as const,
-      };
-      rows.push(lineRow(line));
-    }
-  }
+  const categoryName = new Map(template.categories.map((category) => [category.id, category.name]));
+  const groups = new Map<string, DraftLine[]>();
   for (const line of draft.lines) {
-    if (!seen.has(line.lineId)) rows.push(lineRow(line));
+    const group = groups.get(line.categoryId);
+    if (group) group.push(line);
+    else groups.set(line.categoryId, [line]);
+  }
+  const rows: EstimateTableRow[] = [];
+  for (const [categoryId, lines] of groups) {
+    rows.push({ kind: 'category', categoryId, name: categoryName.get(categoryId) ?? categoryId });
+    for (const line of lines) rows.push(lineRow(line));
   }
   return rows;
 }

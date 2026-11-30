@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { appRequestLimit, documentRequestLimit, maxDocumentNameLength } from '../src/jobs/limits.ts';
+import { appRequestLimit, documentRequestLimit, isMediaType, maxDocumentNameLength } from '../src/jobs/limits.ts';
 import { canonicalJson, type Actor, type JobDocument } from '../src/jobs/revision.ts';
 import { isDocumentId, isStorageId, type JobStore } from './job-store.ts';
 import {
@@ -111,7 +111,7 @@ function appDocument(value: unknown): JobDocument | null {
   const document = value as Record<string, unknown>;
   if (typeof document.id !== 'string' || !isDocumentId(document.id)) return null;
   if (typeof document.name !== 'string' || document.name.length > maxDocumentNameLength) return null;
-  if (typeof document.mediaType !== 'string' || document.mediaType.length > maxDocumentNameLength) return null;
+  if (!isMediaType(document.mediaType)) return null;
   return {
     id: document.id,
     name: document.name,
@@ -208,7 +208,8 @@ export async function handleApi(store: JobStore, request: IncomingMessage, respo
       const found = verifiedDocument(store, jobId, documentId);
       const safeName = (found.document.name || 'document').replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 80) || 'document';
       response.writeHead(200, {
-        'content-type': found.document.mediaType || 'application/octet-stream',
+        // A stored record from before media types were checked may hold text that is not a legal header value.
+        'content-type': isMediaType(found.document.mediaType) ? found.document.mediaType : 'application/octet-stream',
         'content-length': String(found.bytes.length),
         'cache-control': 'no-store',
         'x-content-type-options': 'nosniff',

@@ -27,7 +27,9 @@ import {
   maxDocumentBytes,
   maxDocumentNameLength,
   maxDocumentsPerJob,
+  maxMediaTypeLength,
   maxSnapshotJsonBytes,
+  mediaTypePattern,
 } from '../src/jobs/limits.ts';
 import { buildPacket, contractorChargeLabel, detailsReady, packetAmountLabels } from '../src/jobs/packet.ts';
 import { canonicalJson, type Actor, type HistoryEntry, type JobDocument, type JobSnapshot, type SubmitResult } from '../src/jobs/revision.ts';
@@ -323,12 +325,33 @@ function checkSnapshotSize(snapshot: JobSnapshot) {
 /**
  * Check a structurally valid snapshot against the saved job it would replace (null for a new job). Runs inside the
  * store's read-and-write step, after the replay and revision checks, so a stale write is reported as a conflict first.
+ *
+ * `creating` is the app's create of a job the API does not have, such as the first sync of a job made offline or the
+ * re-creation of a job after the API's data was lost. A draft it carries may have been started from an older template,
+ * so it is checked as a saved estimate of its own (structure, unique line IDs, storable amounts), not against today's
+ * template.
  */
-export function checkSnapshotTransition(store: JobStore, jobId: string, previous: JobSnapshot | null, snapshot: JobSnapshot) {
+export function checkSnapshotTransition(
+  store: JobStore,
+  jobId: string,
+  previous: JobSnapshot | null,
+  snapshot: JobSnapshot,
+  creating = false,
+) {
   const template = templates.find((item) => item.id === snapshot.templateId);
   if (!template) return badSnapshot(`templateId ${snapshot.templateId} is not a known template`);
   const draft = snapshot.draft;
-  if (draft) {
+  if (draft && creating) {
+    if (draft.templateId !== snapshot.templateId) badSnapshot('snapshot.draft must use the job template');
+    const lineIds = new Set<string>();
+    for (const line of draft.lines) {
+      if (lineIds.has(line.lineId)) badSnapshot(`line ${line.lineId} is listed twice`);
+      lineIds.add(line.lineId);
+      if (line.categoryId === '') badSnapshot(`line ${line.lineId} needs a categoryId`);
+      if (projectLine(line).chargeStatus === 'out_of_range') badSnapshot(`line ${line.lineId} amount is outside the range this estimate can store`);
+    }
+    requireDetails(snapshot, 'start the estimate');
+  } else if (draft) {
     // An estimate is an independent copy of its template once started: a saved draft keeps its own fixed line values
     // when the template file changes later. Only a newly started draft is checked against today's template.
     const started = previous?.draft ?? null;
@@ -384,7 +407,7 @@ function documentStoreFailure(error: unknown, documentId: string): unknown {
   if (error instanceof Error && error.message === 'document_id_exists') {
     return new OperationFailure(
       'document_id_exists',
-      `Document ${documentId} is already stored for this job with different bytes. Its file was not replaced. Use a new documentId.`,
+      `Document ${documentId} is already stored for this job with different bytes, name or media type. Its file was not replaced. Use a new documentId.`,
       { documentId },
     );
   }
@@ -456,12 +479,15 @@ export function saveAppSnapshot(
 /** History name of the app's whole-snapshot sync write. It is not a catalog operation: agents cannot send it. */
 export const appSyncOperation = 'app.sync_snapshot';
 
-/** The app's create: the same structure and rules, against no saved job. */
+/**
+ * The app's create: the same structure and rules, against no saved job. A draft it carries is kept as the saved
+ * estimate it already is, so an estimate started from an older template is created rather than stranded.
+ */
 export function checkAppCreate(store: JobStore, jobId: string, value: unknown): JobSnapshot {
   const problem = snapshotProblem(jobId, value);
   if (problem) badSnapshot(problem);
   const snapshot = value as JobSnapshot;
-  checkSnapshotTransition(store, jobId, null, snapshot);
+  checkSnapshotTransition(store, jobId, null, snapshot, true);
   return snapshot;
 }
 
@@ -761,7 +787,7 @@ export const operations: readonly OperationDefinition[] = [
     input: {
       properties: writeFields({
         name: { type: 'string', minLength: 1, maxLength: maxDocumentNameLength, description: 'File name, such as synthetic-plan.txt.' },
-        mediaType: { type: 'string', maxLength: maxDocumentNameLength, description: 'Media type, such as text/plain. Defaults to application/octet-stream.' },
+        mediaType: { type: 'string', maxLength: maxMediaTypeLength, pattern: mediaTypePattern, description: 'Media type, such as text/plain: type/subtype only, with no parameters. Defaults to application/octet-stream.' },
         bytesBase64: { type: 'string', description: 'File bytes, base64 encoded. The CLI fills this from --file <path>.' },
         documentId: { type: 'string', pattern: documentIdPattern, description: `Document record ID, at most ${maxDocumentIdLength} characters. Defaults to doc-<requestId>, or doc-<SHA-256 of requestId> when that would be longer.` },
       }),
@@ -848,7 +874,7 @@ export const operations: readonly OperationDefinition[] = [
     app: 'Job screen: Remove {name} on a document',
     appRoutes: ['POST /api/jobs/:jobId/draft'],
     input: {
-      properties: writeFields({ documentId: { type: 'string', pattern: idPattern, description: 'Document record ID.' } }),
+      properties: writeFields({ documentId: { type: 'string', pattern: documentIdPattern, description: 'Document record ID.' } }),
       required: ['jobId', 'baseRevision', 'requestId', 'documentId'],
     },
     run(context, input) {

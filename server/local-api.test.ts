@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { deriveDraft, type EstimateTemplate } from '../src/estimate/model.ts';
 import type { JobSnapshot } from '../src/jobs/revision.ts';
 import { createJobStore } from './job-store.ts';
 import { handleApi, loopbackRejection } from './local-api.ts';
+
+const templateOnDisk = JSON.parse(readFileSync(new URL('../src/estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate;
 
 function snapshot(customerName: string): JobSnapshot {
   return {
@@ -280,6 +283,63 @@ test('an app sync op ID reused with another base revision or actor is refused li
   } finally {
     server.close();
     await once(server, 'close');
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('document media types are legal headers on upload, a stored illegal one is served as bytes, and a create keeps an older-template estimate', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-local-api-'));
+  const store = createJobStore(directory);
+  const server = createServer((request, response) => {
+    handleApi(store, request, response).catch(() => {
+      response.writeHead(500, { 'content-type': 'application/json' });
+      response.end('{}');
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  const base = `http://127.0.0.1:${address && typeof address === 'object' ? address.port : 0}`;
+  const post = async (path: string, body: unknown) => {
+    const response = await fetch(`${base}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    return { status: response.status, body: await response.json() as Record<string, unknown> };
+  };
+  try {
+    assert.equal((await post('/api/jobs', { jobId: 'SYN-JOB-1', snapshot: snapshot('Synthetic Customer') })).status, 200);
+    const bytesBase64 = Buffer.from('plan').toString('base64');
+    for (const mediaType of ['text/plain\r\nx-injected: 1', 'text/plain\n', 'text/plaín', 'text/日本', 'text/plain; charset=utf-8', '']) {
+      const upload = await post('/api/jobs/SYN-JOB-1/documents', { document: { id: 'doc-bad', name: 'plan.txt', mediaType, byteLength: 4, sha256: '' }, bytesBase64 });
+      assert.equal(upload.status, 400, JSON.stringify(mediaType));
+    }
+    assert.equal(store.readDocument('SYN-JOB-1', 'doc-bad'), null, 'nothing was stored');
+
+    // A record stored before media types were checked is served as plain bytes instead of failing the response.
+    store.putDocument('SYN-JOB-1', { id: 'doc-old', name: 'old.txt', mediaType: 'text/plain\nx-injected: 1', byteLength: 4, sha256: '' }, Buffer.from('plan'));
+    const download = await fetch(`${base}/api/jobs/SYN-JOB-1/documents/doc-old`);
+    assert.equal(download.status, 200);
+    assert.equal(download.headers.get('content-type'), 'application/octet-stream');
+    assert.equal(download.headers.get('x-injected'), null);
+    assert.equal(Buffer.from(await download.arrayBuffer()).toString(), 'plan');
+
+    // A job re-created after the API lost its data keeps the estimate it carries, even one from an older template.
+    const lines = deriveDraft(templateOnDisk, 'SYN-JOB-LOST').lines.slice(0, -1).map((line, index) => ({
+      ...line,
+      quantity: line.quantity ?? 1,
+      ...(index === 0 ? { unitCostCents: line.unitCostCents + 99, markupBps: line.markupBps + 50, note: 'Older template note' } : {}),
+    }));
+    const lost: JobSnapshot = {
+      ...snapshot('Synthetic Customer'),
+      jobId: 'SYN-JOB-LOST',
+      draft: { jobId: 'SYN-JOB-LOST', templateId: templateOnDisk.id, templateName: 'Older template name', taxApplied: false, lines },
+    };
+    const recreated = await post('/api/jobs', { jobId: 'SYN-JOB-LOST', snapshot: lost });
+    assert.equal(recreated.status, 200, JSON.stringify(recreated.body));
+    assert.deepEqual(store.readJob('SYN-JOB-LOST')?.snapshot.draft, lost.draft);
+    // Its next sync is checked against that saved estimate.
+    const synced = await post('/api/jobs/SYN-JOB-LOST/draft', { opId: 'op-phone', baseRevision: 1, snapshot: { ...lost, customerPhone: '555-0100' } });
+    assert.equal(synced.status, 200);
+  } finally {
+    server.close();
     rmSync(directory, { recursive: true, force: true });
   }
 });

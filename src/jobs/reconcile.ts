@@ -135,3 +135,13 @@ export function recordAfterApiRefresh(
   if (stored.localRevision < shown.localRevision) return shown;
   return adoptTabRecord(shown, stored);
 }
+
+/**
+ * The screen after another tab announces a newer browser copy. Typed input not yet in the draft holds it, exactly as
+ * it holds a refresh from the local API: adopting the copy would replace the draft and prune the typed text. The tab
+ * takes the newer copy once the text is applied or cleared.
+ */
+export function recordAfterTabBroadcast(live: LocalRecord, stored: LocalRecord, holdingTypedInput: boolean): LocalRecord {
+  if (holdingTypedInput) return live;
+  return adoptTabRecord(live, stored);
+}

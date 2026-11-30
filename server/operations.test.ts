@@ -8,7 +8,7 @@ import type { EstimateTemplate } from '../src/estimate/model.ts';
 import { pinSavedRevision } from '../src/jobs/packet.ts';
 import type { Actor, JobSnapshot, LocalRecord } from '../src/jobs/revision.ts';
 import { createJobStore, type JobStore } from './job-store.ts';
-import { catalogView, httpStatus, operations, OperationFailure, runOperation, saveAppSnapshot, type OperationAnswer } from './operations.ts';
+import { catalogView, checkAppCreate, httpStatus, operations, OperationFailure, runOperation, saveAppSnapshot, type OperationAnswer } from './operations.ts';
 
 const templateText = readFileSync(new URL('../src/estimate/template.json', import.meta.url), 'utf8');
 const templateOnDisk = JSON.parse(templateText) as EstimateTemplate;
@@ -568,4 +568,102 @@ test('IDs named like object prototype members are ordinary IDs', () => withStore
   // The app's routes use the same store lookups.
   assert.equal(store.readJob('valueOf'), null);
   assert.deepEqual(store.apply('toString', { opId: 'op-1', baseRevision: 1, contentHash: 'x' }, (current) => current), { status: 'rejected', reason: 'unknown_job' });
+}));
+
+/** A saved estimate copied from an earlier template: one line fewer than today's template.json, other fixed values, and a retired category. */
+function olderTemplateSnapshot(started: JobSnapshot, jobId: string): JobSnapshot {
+  const lines = started.draft!.lines.slice(0, -1).map((item, index) => ({
+    ...item,
+    quantity: item.quantity ?? 1,
+    ...(index === 0 ? { unitCostCents: item.unitCostCents + 1234, markupBps: item.markupBps + 100, note: 'Older template note', categoryId: 'retired-category' } : {}),
+  }));
+  return { ...structuredClone(started), jobId, draft: { ...structuredClone(started.draft!), jobId, templateName: 'Older template name', lines } };
+}
+
+test('estimate.read shows a saved estimate\'s own lines, never a line the template gained later, and agrees with preview.read', () => withStore((store) => {
+  const call = caller(store);
+  const jobId = 'SYN-JOB-READ-OLD';
+  ok(call('job.create', { jobId: 'SYN-JOB-READ-NEW', customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
+  ok(call('estimate.start', { jobId: 'SYN-JOB-READ-NEW', baseRevision: 1, requestId: 'req-start' }));
+  const started = ok(call('job.read', { jobId: 'SYN-JOB-READ-NEW' })).snapshot as JobSnapshot;
+  const older = olderTemplateSnapshot(started, jobId);
+  const missingLine = started.draft!.lines.at(-1)!.lineId;
+  store.createJob(jobId, older);
+
+  const estimate = ok(call('estimate.read', { jobId }));
+  const rows = estimate.rows as Array<{ kind: string; lineId?: string; categoryId?: string; name?: string }>;
+  assert.deepEqual(rows.filter((row) => row.kind === 'line').map((row) => row.lineId), older.draft!.lines.map((item) => item.lineId));
+  assert.equal(rows.some((row) => row.lineId === missingLine), false, 'today\'s added line is not shown');
+  // A category today's template does not have is named by the saved draft's own category ID.
+  assert.equal(rows.find((row) => row.kind === 'category' && row.categoryId === 'retired-category')?.name, 'retired-category');
+  const total = estimate.total as { incompleteCount: number; label: string; cents: number };
+  assert.equal(total.incompleteCount, 0);
+  assert.equal(total.label, 'Estimate total');
+  refused(call('estimate.set_quantity', { jobId, baseRevision: 1, requestId: 'req-missing', lineId: missingLine, quantity: 1 }), 'unknown_line');
+
+  const preview = ok(call('preview.read', { jobId }));
+  const packet = preview.packet as { incomplete: unknown[]; lines: Array<{ id: string; category: string }> };
+  assert.equal(packet.incomplete.length, total.incompleteCount, 'estimate.read and preview.read agree on completeness');
+  assert.equal(packet.lines.find((item) => item.id === older.draft!.lines[0]!.lineId)?.category, 'retired-category');
+}));
+
+test('the app\'s create keeps an estimate started from an older template, as after the API\'s data was lost', () => withStore((store) => {
+  const call = caller(store);
+  ok(call('job.create', { jobId: 'SYN-JOB-CREATE-NEW', customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
+  ok(call('estimate.start', { jobId: 'SYN-JOB-CREATE-NEW', baseRevision: 1, requestId: 'req-start' }));
+  const started = ok(call('job.read', { jobId: 'SYN-JOB-CREATE-NEW' })).snapshot as JobSnapshot;
+  const jobId = 'SYN-JOB-CREATE-OLD';
+  const older = olderTemplateSnapshot(started, jobId);
+  assert.deepEqual(checkAppCreate(store, jobId, older), older);
+
+  // The draft is still checked as a saved estimate of its own.
+  const twice = { ...older, draft: { ...older.draft!, lines: [...older.draft!.lines, older.draft!.lines[0]!] } };
+  appRefusal(() => checkAppCreate(store, jobId, twice), 'invalid_input', /listed twice/);
+  const huge = { ...older, draft: { ...older.draft!, lines: older.draft!.lines.map((item, index) => index === 0 ? { ...item, quantity: 1_000_000_000_000 } : item) } };
+  appRefusal(() => checkAppCreate(store, jobId, huge), 'invalid_input', /outside the range/);
+  const fraction = { ...older, draft: { ...older.draft!, lines: older.draft!.lines.map((item, index) => index === 0 ? { ...item, unitCostCents: 1.5 } : item) } };
+  appRefusal(() => checkAppCreate(store, jobId, fraction), 'invalid_input', /whole cents/);
+  const otherTemplate = { ...older, draft: { ...older.draft!, templateId: 'some-other-template' } };
+  appRefusal(() => checkAppCreate(store, jobId, otherTemplate), 'invalid_input', /job template/);
+  appRefusal(() => checkAppCreate(store, jobId, { ...older, siteLabel: '' }), 'details_required');
+}));
+
+test('media types must be legal Content-Type values, and document.remove takes the same 76-character document ID', () => withStore((store) => {
+  const call = caller(store);
+  const jobId = 'SYN-JOB-MEDIA';
+  ok(call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
+  const bytesBase64 = Buffer.from('plan').toString('base64');
+  const illegal = ['text/plain\r\nx-injected: 1', 'text/plain\n', 'text/plaín', 'text/日本', 'text/plain; charset=utf-8', 'text plain', 'text', `a/${'b'.repeat(126)}`];
+  illegal.forEach((mediaType, index) => {
+    refused(call('document.attach', { jobId, baseRevision: 1, requestId: `req-bad-${index}`, name: 'plan.txt', bytesBase64, mediaType }), 'invalid_input');
+  });
+  assert.equal(store.readJob(jobId)!.revision, 1);
+  ok(call('document.attach', { jobId, baseRevision: 1, requestId: 'req-ok', name: 'plan.txt', bytesBase64, mediaType: 'application/vnd.synthetic+json' }));
+
+  type Schema = { properties: Record<string, { pattern?: string }> };
+  const schemaOf = (name: string) => catalogView().find((entry) => entry.name === name)!.inputSchema as Schema;
+  const attachId = schemaOf('document.attach').properties.documentId!.pattern;
+  assert.equal(schemaOf('document.remove').properties.documentId!.pattern, attachId);
+  assert.equal(schemaOf('document.read').properties.documentId!.pattern, attachId);
+  refused(call('document.remove', { jobId, baseRevision: 2, requestId: 'req-rm-77', documentId: `d${'x'.repeat(76)}` }), 'invalid_input');
+}));
+
+test('a document ID re-attached with the same bytes keeps one name and media type everywhere', () => withStore((store) => {
+  const call = caller(store);
+  const jobId = 'SYN-JOB-REATTACH';
+  ok(call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
+  const bytesBase64 = Buffer.from('plan').toString('base64');
+  ok(call('document.attach', { jobId, baseRevision: 1, requestId: 'req-1', documentId: 'doc-plan', name: 'plan.txt', mediaType: 'text/plain', bytesBase64 }));
+  ok(call('document.remove', { jobId, baseRevision: 2, requestId: 'req-rm', documentId: 'doc-plan' }));
+  const changes = [{ name: 'renamed.txt', mediaType: 'text/plain' }, { name: 'plan.txt', mediaType: 'application/octet-stream' }];
+  changes.forEach((changed, index) => {
+    const answer = refused(call('document.attach', { jobId, baseRevision: 3, requestId: `req-changed-${index}`, documentId: 'doc-plan', bytesBase64, ...changed }), 'document_id_exists');
+    assert.equal(httpStatus(answer), 409);
+  });
+  assert.equal(store.readJob(jobId)!.revision, 3);
+  // The same bytes, name and media type re-attach cleanly, and every read agrees.
+  ok(call('document.attach', { jobId, baseRevision: 3, requestId: 'req-again', documentId: 'doc-plan', name: 'plan.txt', mediaType: 'text/plain', bytesBase64 }));
+  const listed = (ok(call('job.read', { jobId })).snapshot as JobSnapshot).documents.find((item) => item.id === 'doc-plan');
+  const read = ok(call('document.read', { jobId, documentId: 'doc-plan' })).document as { name: string; mediaType: string };
+  assert.deepEqual({ name: read.name, mediaType: read.mediaType }, { name: listed!.name, mediaType: listed!.mediaType });
 }));

@@ -186,14 +186,18 @@ export function createJobStore(directory: string): JobStore {
         existing = null;
       }
       if (!existing || existing.length !== staged.byteLength || hashBytes(existing) !== staged.sha256) throw new Error('document_id_exists');
-      staged.discard();
+      let kept: JobDocument | null = null;
       if (existsSync(metaPath)) {
         try {
-          return JSON.parse(readFileSync(metaPath, 'utf8')) as JobDocument;
+          kept = JSON.parse(readFileSync(metaPath, 'utf8')) as JobDocument;
         } catch {
           // The sidecar is unreadable; rewrite it from the verified bytes below.
         }
       }
+      // The same ID also keeps its name and media type, so the job, document.read and the app's download never disagree.
+      if (kept && (kept.name !== document.name || kept.mediaType !== document.mediaType)) throw new Error('document_id_exists');
+      staged.discard();
+      if (kept) return kept;
       writeMeta();
       return stored;
     }

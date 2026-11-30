@@ -129,7 +129,8 @@ export async function runCli(argv: string[], env: Record<string, string | undefi
   }
   for (const [name, raw] of flags) {
     if (globalFlags.includes(name)) continue;
-    const field = definition.input.properties[name];
+    // Own properties only, so a flag such as --__proto__ or --toString is refused as unknown, never read from Object.prototype.
+    const field = Object.hasOwn(definition.input.properties, name) ? definition.input.properties[name] : undefined;
     if (!field) return usageError(`--${name} is not an input of ${definition.name}. Run "projects help ${definition.name}".`, definition.name);
     try {
       input[name] = parseValue(name, field, raw);

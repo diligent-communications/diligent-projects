@@ -10,6 +10,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { runCli } from './cli.ts';
 import { mcpStdioMessageLimit } from './mcp.ts';
 import { trailingRequestId } from './mcp-stdio.ts';
 import { createJobStore } from '../server/job-store.ts';
@@ -586,3 +587,13 @@ test('the MCP stdio transport finds the request id at the end of a skipped messa
   assert.equal(trailingRequestId('...,"jsonrpc":"2.0","id":"req-\\"9"}'), 'req-"9');
   assert.equal(trailingRequestId('AAAAAAAAAAAAAAAA'), null);
 });
+
+test('the CLI refuses flags named after Object.prototype members as unknown, before any request', async () => {
+  const env = { PROJECTS_API: 'http://127.0.0.1:1' };
+  for (const flag of ['__proto__', 'toString', 'constructor', 'hasOwnProperty']) {
+    const result = await runCli(['job.read', '--jobId', 'SYN-JOB-1', `--${flag}`, '5'], env);
+    assert.equal(result.code, 2, `--${flag} should be refused`);
+    assert.ok(result.stderr.includes(`--${flag} is not an input of job.read`), result.stderr);
+  }
+});
+
