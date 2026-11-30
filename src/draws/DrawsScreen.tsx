@@ -524,7 +524,7 @@ function DrawSheet({
             <th scope="col" className="draws-num col-entry">This Draw</th>
             <th scope="col" className="draws-num col-pct">% complete</th>
             <th scope="col" className="draws-num">Remaining</th>
-            <th scope="col" className="col-done">Done</th>
+            <th scope="col" className="col-done">Finished</th>
           </tr>
         </thead>
         {groups.map((group) => (
@@ -614,6 +614,7 @@ function SheetRow({
         <span className="draws-item-cell">
           <span className="draws-line-label">{row.label}</span>
           <span className={`status-badge tone-${row.status.tone}`}>{row.status.label}</span>
+          {row.done ? <span className="closed-badge" title="Finished: closed to billing until reopened">Closed</span> : null}
         </span>
       </th>
       <td className="draws-num" data-label="Approved">{formatMoney(row.approvedCents)}</td>
@@ -635,6 +636,7 @@ function SheetRow({
               }}
             />
             <FieldNote field={amount} />
+            {row.done && !amount.error ? <small className="draws-meta">Finished. Reopen to bill more.</small> : null}
           </>
         )}
       </td>
@@ -669,7 +671,7 @@ function SheetRow({
         )}
       </td>
       <td className="draws-num" data-label="Remaining">{formatMoney(row.unusedAllowanceCents)}</td>
-      <td className="col-done" data-label="Done">
+      <td className="col-done" data-label="Finished">
         <label className="done-toggle">
           <input
             type="checkbox"
@@ -677,7 +679,7 @@ function SheetRow({
             disabled={locked || busy}
             onChange={(event) => void apply({ type: 'mark_line_done', lineId: row.lineId, done: event.target.checked })}
           />
-          <span>{row.done ? 'Done' : 'Open'}</span>
+          <span>{row.done ? 'Finished' : 'Open'}</span>
         </label>
       </td>
     </tr>

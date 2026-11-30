@@ -47,7 +47,16 @@
 
 .draws-screen .draws-eyebrow { font-weight: 650; text-transform: uppercase; letter-spacing: 0.04em; font-size: 0.75rem; }
 
-.draws-screen .draws-num { text-align: right; font-variant-numeric: tabular-nums; }
+/*
+ * Money never breaks mid-number, at any width. The screen allows long words to wrap anywhere, so every money
+ * value (number cells, totals and Draw Helper figures) opts out here, once, instead of per table or card.
+ */
+.draws-screen .draws-num,
+.draws-screen .draw-totals dd,
+.draws-screen .draws-helper-figures dd { overflow-wrap: normal; }
+.draws-screen .draws-num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+/* Notes under an amount field are sentences, not money: they wrap as usual. */
+.draws-screen .draws-num small { white-space: normal; overflow-wrap: anywhere; }
 
 /* ---------------------------------------------------------------- header */
 
@@ -244,8 +253,19 @@
 
 .draws-screen .draws-line-label { display: block; }
 .draws-screen .draws-item-cell { display: block; min-width: 0; }
-.draws-screen .draws-table td.draws-num { white-space: nowrap; overflow-wrap: normal; text-align: right; }
 .draws-screen .done-toggle span { white-space: nowrap; }
+.draws-screen .closed-badge {
+  display: inline-block;
+  margin: 2px 0 0 4px;
+  padding: 1px 6px;
+  border: 1px dashed var(--d-muted);
+  border-radius: 999px;
+  color: var(--d-muted);
+  font-size: 0.72rem;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.draws-screen .draws-helper-closed { padding: 0 10px; }
 
 .draws-screen .status-badge {
   display: inline-block;
@@ -493,7 +513,7 @@
     font-size: 0.78rem;
     font-weight: 650;
   }
-  .draws-screen .draws-table .draws-line-row td.draws-num { text-align: left; white-space: normal; }
+  .draws-screen .draws-table .draws-line-row td.draws-num { text-align: left; }
   .draws-screen .draws-table td.draws-num input { text-align: left; min-height: 44px; }
 }
 

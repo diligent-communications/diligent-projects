@@ -140,6 +140,19 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
   ok(await call('draws.rename_line', { jobId, baseRevision: issued.revision, requestId: `${jobId}-rename`, lineId: line.lineId, label: 'Renamed after issue' }));
   const reprint = ok(await call('draws.reprint_packet', { jobId, drawId: 'draw-1' })).data as DrawPacketSnapshot;
   assert.deepEqual(reprint, issue.snapshot);
+
+  // A finished line is closed: no more billing on it until it is reopened. The issued packet never changes.
+  revision = ok(await call('draws.get_book', { jobId })).revision;
+  revision = ok(await call('draws.mark_line_done', { jobId, baseRevision: revision, requestId: `${jobId}-finish`, lineId: line.lineId, done: true })).revision;
+  revision = ok(await call('draws.create_draft', { jobId, baseRevision: revision, requestId: `${jobId}-draft-2`, drawId: 'draw-2' })).revision;
+  const closed = await call('draws.set_line_amount', { jobId, baseRevision: revision, requestId: `${jobId}-closed`, drawId: 'draw-2', lineId: line.lineId, currentCents: 100 });
+  refusedWith(closed, 'line_finished');
+  if (!closed.ok) assert.match(closed.error.message, /reopen/i);
+  assert.deepEqual(ok(await call('draws.reprint_packet', { jobId, drawId: 'draw-1' })).data, issue.snapshot);
+  revision = ok(await call('draws.mark_line_done', { jobId, baseRevision: revision, requestId: `${jobId}-reopen`, lineId: line.lineId, done: false })).revision;
+  revision = ok(await call('draws.set_line_amount', { jobId, baseRevision: revision, requestId: `${jobId}-reopened`, drawId: 'draw-2', lineId: line.lineId, currentCents: 100 })).revision;
+  ok(await call('draws.remove_draft', { jobId, baseRevision: revision, requestId: `${jobId}-drop-2`, drawId: 'draw-2' }));
+  assert.deepEqual(ok(await call('draws.reprint_packet', { jobId, drawId: 'draw-1' })).data, issue.snapshot);
   const history = ok(await call('draws.history', { jobId })).data as Array<{ actor: unknown }>;
   for (const entry of history) assert.deepEqual(entry.actor, { kind: 'agent', label });
   return reprint;

@@ -350,9 +350,21 @@ function assertLineFits(book: DrawBook, lineId: string, currentCents: number) {
   }
 }
 
+/**
+ * A finished line is closed to billing until it is reopened. A draft amount already on the line when it was
+ * finished stands and may be lowered or cleared, but nothing may be added or raised.
+ */
+function assertLineOpenFor(book: DrawBook, draw: Draw, lineId: string, currentCents: number) {
+  const line = findLine(book, lineId);
+  if (!line.done) return;
+  const standing = entryCents(draw, lineId);
+  if (currentCents > standing) throw new DrawsError('line_finished', { lineId, standingCents: standing, attemptedCents: currentCents });
+}
+
 function putEntry(book: DrawBook, drawId: string, lineId: string, currentCents: number, percentCompleteBps: number | null): DrawBook {
-  findDraft(book, drawId);
+  const draft = findDraft(book, drawId);
   findLine(book, lineId);
+  assertLineOpenFor(book, draft, lineId, currentCents);
   assertLineFits(book, lineId, currentCents);
   const next = cloneBook(book);
   const draw = findDraw(next, drawId);
@@ -378,7 +390,10 @@ export function applyPercentComplete(book: DrawBook, drawId: string, lineId: str
   return putEntry(book, drawId, lineId, cents, percentCompleteBps);
 }
 
-/** Mark a line done. Its approved amount, prior billing and unused allowance stay exactly as they were. */
+/**
+ * Mark a line finished (closed to billing) or reopen it. Its approved amount, prior billing and unused allowance
+ * stay exactly as they were; nothing moves to Contingency, and issued Draws are never touched.
+ */
 export function markLineDone(book: DrawBook, lineId: string, done: boolean): DrawBook {
   findLine(book, lineId);
   const next = cloneBook(book);

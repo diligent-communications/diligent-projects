@@ -132,6 +132,73 @@ test('a line marked done keeps its approved amount, prior billing and unused all
   assert.equal(drawHelperRow(book, 'd2', 'ln-grading').unusedAllowanceCents, 50_000);
 });
 
+test('a finished line refuses new billing with its own code until it is reopened', () => {
+  let book = run(
+    syntheticDrawBook(),
+    { type: 'create_draft', drawId: 'd1' },
+    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 },
+    { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-grading', currentCents: 250_000 },
+    { type: 'issue_draw', drawId: 'd1' },
+    { type: 'mark_line_done', lineId: 'ln-grading', done: true },
+    { type: 'create_draft', drawId: 'd2' },
+    { type: 'set_tax_rate', drawId: 'd2', taxRateBps: 0 },
+  );
+  rejects(() => run(book, { type: 'set_line_amount', drawId: 'd2', lineId: 'ln-grading', currentCents: 1 }), 'line_finished');
+  rejects(() => run(book, { type: 'apply_percent_complete', drawId: 'd2', lineId: 'ln-grading', percentCompleteBps: 10_000 }), 'line_finished');
+  assert.match(errorMessage(new DrawsError('line_finished')), /reopen/i);
+  // Setting $0 adds nothing, so it is allowed. Other lines bill as usual.
+  book = run(book, { type: 'set_line_amount', drawId: 'd2', lineId: 'ln-grading', currentCents: 0 });
+  book = run(book, { type: 'set_line_amount', drawId: 'd2', lineId: 'ln-foundation', currentCents: 100_000 });
+  // Nothing is repriced or moved: approved, prior billing and unused allowance stay, Contingency is untouched.
+  const row = drawHelperRow(book, 'd2', 'ln-grading');
+  assert.deepEqual([row.approvedCents, row.priorBilledCents, row.unusedAllowanceCents], [300_000, 250_000, 50_000]);
+  assert.equal(contingencyLedger(book).remainingCents, 500_000);
+
+  // Reopen: billing is allowed again, up to the approved amount and no further.
+  book = run(book, { type: 'mark_line_done', lineId: 'ln-grading', done: false });
+  rejects(() => run(book, { type: 'set_line_amount', drawId: 'd2', lineId: 'ln-grading', currentCents: 50_001 }), 'line_ceiling_exceeded');
+  book = run(book, { type: 'set_line_amount', drawId: 'd2', lineId: 'ln-grading', currentCents: 50_000 });
+  assert.equal(drawHelperRow(book, 'd2', 'ln-grading').unusedAllowanceCents, 0);
+  assert.deepEqual(issueBlockers(book, 'd2'), []);
+});
+
+test('a draft amount already on a line when it is finished stands, and can be lowered but not raised', () => {
+  let book = run(
+    syntheticDrawBook(),
+    { type: 'create_draft', drawId: 'd1' },
+    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 },
+    { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-grading', currentCents: 100_000 },
+    { type: 'mark_line_done', lineId: 'ln-grading', done: true },
+  );
+  assert.equal(drawHelperRow(book, 'd1', 'ln-grading').actualDrawCents, 100_000);
+  rejects(() => run(book, { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-grading', currentCents: 100_001 }), 'line_finished');
+  book = run(book, { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-grading', currentCents: 60_000 });
+  assert.equal(drawHelperRow(book, 'd1', 'ln-grading').actualDrawCents, 60_000);
+  rejects(() => run(book, { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-grading', currentCents: 100_000 }), 'line_finished');
+  assert.deepEqual(issueBlockers(book, 'd1'), [], 'the standing amount can still be issued');
+  book = run(book, { type: 'issue_draw', drawId: 'd1' });
+  assert.equal(priorBilledCents(book, 'ln-grading'), 60_000);
+});
+
+test('finishing or reopening a line never changes an issued Draw', () => {
+  let book = run(
+    syntheticDrawBook(),
+    { type: 'create_draft', drawId: 'd1' },
+    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 },
+    { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-grading', currentCents: 250_000 },
+    { type: 'issue_draw', drawId: 'd1' },
+  );
+  const issued = structuredClone(book.draws.find((draw) => draw.drawId === 'd1'));
+  const totals = drawTotals(book, 'd1');
+  book = run(book, { type: 'mark_line_done', lineId: 'ln-grading', done: true });
+  assert.deepEqual(book.draws.find((draw) => draw.drawId === 'd1'), issued);
+  assert.deepEqual(drawTotals(book, 'd1'), totals);
+  assert.equal(drawHelperRow(book, 'd1', 'ln-grading').actualDrawCents, 250_000);
+  book = run(book, { type: 'mark_line_done', lineId: 'ln-grading', done: false });
+  assert.deepEqual(book.draws.find((draw) => draw.drawId === 'd1'), issued);
+  assert.deepEqual(drawTotals(book, 'd1'), totals);
+});
+
 test('$1,200 Contingency overage against a $5,000 pool leaves $3,800 and preserves the fixed-price line', () => {
   let book = run(
     syntheticDrawBook(),
@@ -461,6 +528,16 @@ test('the Draw Helper suggests a before-tax amount, its tax and the customer cha
   const panel = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'DrawHelperPanel.tsx'), 'utf8');
   const tile = panel.slice(panel.indexOf('<dl className="draws-helper-figures">'), panel.indexOf('{overridden ?'));
   assert.ok(tile.includes('suggestedCustomerChargeCents') && tile.includes('suggestedTaxCents'), 'the tile shows suggested tax and charge without expanding');
+});
+
+test('money values never break mid-number, at any width', () => {
+  const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'draws.css'), 'utf8');
+  // The screen lets long words wrap anywhere; money cells, totals and Helper figures opt out in one shared rule.
+  assert.match(css, /\.draws-screen \.draws-num,\s*\.draws-screen \.draw-totals dd,\s*\.draws-screen \.draws-helper-figures dd \{ overflow-wrap: normal; \}/);
+  assert.match(css, /\.draws-screen \.draws-num \{[^}]*white-space: nowrap;[^}]*\}/);
+  // No narrower layout turns wrapping back on for a money cell.
+  assert.doesNotMatch(css, /draws-num(?! small)[^{,]*\{[^}]*white-space: normal/);
+  assert.doesNotMatch(css, /draws-num(?! small)[^{,]*\{[^}]*overflow-wrap: anywhere/);
 });
 
 test('printed packets hide live data and keep the desktop table', () => {
