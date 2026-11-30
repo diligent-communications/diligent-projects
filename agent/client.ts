@@ -3,6 +3,7 @@
  * `POST /api/operations/<name>`, so the API process stays the only writer of the job store.
  */
 import type { OperationAnswer } from '../server/operations.ts';
+import { nonFiniteNumberPath } from '../src/jobs/limits.ts';
 import type { Actor } from '../src/jobs/revision.ts';
 
 export const defaultApi = 'http://127.0.0.1:5199';
@@ -24,6 +25,16 @@ export function agentActor(label: string | undefined): Actor | null {
 export async function callOperation(api: string, name: string, input: Record<string, unknown>, actor: Actor): Promise<OperationAnswer> {
   // When the answer is lost, the write may still have been saved. The requestId lets the caller check, then retry safely.
   const details = typeof input.requestId === 'string' ? { requestId: input.requestId } : undefined;
+  // CLI flags, CLI --input and MCP arguments all arrive here. A number such as 1e400 parses as Infinity, which
+  // JSON.stringify would send as null, and a nullable quantity would then be saved as unknown. Refuse it unsent.
+  const nonFinite = nonFiniteNumberPath(input);
+  if (nonFinite) {
+    return {
+      ok: false,
+      operation: name,
+      error: { code: 'invalid_input', message: `${nonFinite} is not a finite number, so it cannot be sent. Nothing was sent or saved.` },
+    };
+  }
   let response: Response;
   try {
     response = await fetch(`${api}/api/operations/${encodeURIComponent(name)}`, {

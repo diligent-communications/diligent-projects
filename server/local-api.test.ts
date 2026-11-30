@@ -346,6 +346,13 @@ test('document media types are legal headers on upload, a stored illegal one is 
     assert.match(String(removed.body.reason), /cannot remove the saved estimate/);
     assert.equal(store.readJob('SYN-JOB-LOST')?.revision, 2);
     assert.deepEqual(store.readJob('SYN-JOB-LOST')?.snapshot.draft, lost.draft);
+
+    // The customer name and site address may be cleared after the estimate is started (job.update_details and the
+    // sync write allow it), so re-creating such a job carries its estimate rather than answering details_required.
+    const cleared: JobSnapshot = { ...lost, jobId: 'SYN-JOB-LOST-CLEARED', customerName: '', siteLabel: '', draft: { ...lost.draft!, jobId: 'SYN-JOB-LOST-CLEARED' } };
+    const recreatedCleared = await post('/api/jobs', { jobId: 'SYN-JOB-LOST-CLEARED', snapshot: cleared });
+    assert.equal(recreatedCleared.status, 200, JSON.stringify(recreatedCleared.body));
+    assert.deepEqual(store.readJob('SYN-JOB-LOST-CLEARED')?.snapshot, cleared);
   } finally {
     server.close();
     rmSync(directory, { recursive: true, force: true });

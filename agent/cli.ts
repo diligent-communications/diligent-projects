@@ -73,7 +73,12 @@ function parseValue(name: string, field: FieldSchema, raw: string): unknown {
   if (field.nullable && raw === 'null') return null;
   // Whole numbers only: "1.5", "1e3", "" and "abc" are refused rather than rounded or read as 0.
   if (!/^-?\d+$/.test(raw)) throw new Error(`--${name} must be a whole number${field.nullable ? ' or null' : ''}`);
-  return Number(raw);
+  // Digits past the safe-integer range would be rounded, or read as Infinity and sent as null: refuse them instead.
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value)) {
+    throw new Error(`--${name} must be a whole number from ${Number.MIN_SAFE_INTEGER} to ${Number.MAX_SAFE_INTEGER}`);
+  }
+  return value;
 }
 
 function readFlags(argv: string[]): { flags: Map<string, string>; error: string | null } {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
@@ -10,6 +10,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js';
 import { runCli } from './cli.ts';
 import { mcpStdioMessageLimit } from './mcp.ts';
 import { trailingRequestId } from './mcp-stdio.ts';
@@ -631,3 +632,77 @@ test('the CLI refuses flags named after Object.prototype members as unknown, bef
   }
 });
 
+
+test('a number too large to send is refused through CLI flags, CLI --input and MCP, and the saved quantity is unchanged', async () => {
+  const api = await startApi();
+  const env = { PROJECTS_API: api.api, PROJECTS_ACTOR_LABEL: 'Synthetic CLI agent' };
+  const jobId = 'SYN-JOB-HUGE-NUMBER';
+  const answerOf = (result: { stdout: string }) => JSON.parse(result.stdout) as OperationAnswer;
+  const savedQuantity = () => api.store.readJob(jobId)!.snapshot.draft!.lines.find((line) => line.lineId === 'materials')!.quantity;
+  const nines = '9'.repeat(400);
+  const mcp = spawn(process.execPath, ['--experimental-strip-types', '--no-warnings', 'agent/mcp-server.ts', '--api', api.api, '--actor-label', 'Synthetic MCP agent'], { cwd: root, stdio: ['pipe', 'pipe', 'ignore'] });
+  try {
+    ok(answerOf(await runCli(['job.create', '--jobId', jobId, '--customerName', 'Synthetic Customer', '--siteLabel', '100 Synthetic Street'], env)));
+    ok(answerOf(await runCli(['estimate.start', '--jobId', jobId, '--baseRevision', '1'], env)));
+    ok(answerOf(await runCli(['estimate.set_quantity', '--jobId', jobId, '--baseRevision', '2', '--lineId', 'materials', '--quantity', '7'], env)));
+    assert.equal(savedQuantity(), 7);
+
+    // A flag: 400 nines would read as Infinity, and 2^53 + 1 would be rounded. Both are refused before any request.
+    for (const quantity of [nines, `-${nines}`, '9007199254740993']) {
+      const flag = await runCli(['estimate.set_quantity', '--jobId', jobId, '--baseRevision', '3', '--lineId', 'materials', '--quantity', quantity], env);
+      assert.equal(flag.code, 2);
+      refusedWith(answerOf(flag), 'invalid_input');
+      assert.match(flag.stderr, /--quantity must be a whole number from/);
+    }
+
+    // --input: JSON.parse reads 1e400 and 400 nines as Infinity. The shared client refuses them unsent.
+    for (const quantity of ['1e400', nines, `-${nines}`]) {
+      const raw = await runCli(['estimate.set_quantity', '--input', `{"jobId":"${jobId}","baseRevision":3,"requestId":"huge-${quantity.length}","lineId":"materials","quantity":${quantity}}`], env);
+      assert.equal(raw.code, 1);
+      refusedWith(answerOf(raw), 'invalid_input');
+      assert.match(raw.stdout, /input\.quantity is not a finite number/);
+    }
+
+    // MCP: raw protocol lines, since an SDK client would itself turn Infinity into null before sending.
+    const lines: string[] = [];
+    let buffered = '';
+    mcp.stdout.on('data', (chunk: Buffer) => {
+      buffered += chunk.toString('utf8');
+      let newline = buffered.indexOf('\n');
+      while (newline !== -1) {
+        lines.push(buffered.slice(0, newline));
+        buffered = buffered.slice(newline + 1);
+        newline = buffered.indexOf('\n');
+      }
+    });
+    const reply = async (id: number) => {
+      for (let waited = 0; waited < 300; waited += 1) {
+        const found = lines.map((line) => JSON.parse(line) as { id?: number; result?: { isError?: boolean; content: Array<{ text: string }> } }).find((message) => message.id === id);
+        if (found) return found;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      return assert.fail(`no MCP reply to request ${id}`);
+    };
+    mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'synthetic-raw-client', version: '0.0.0' } } })}\n`);
+    await reply(1);
+    mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+    const tools = ['1e400', nines];
+    tools.forEach((quantity, index) => {
+      mcp.stdin.write(`{"jsonrpc":"2.0","id":${index + 2},"method":"tools/call","params":{"name":"estimate_set_quantity","arguments":{"jobId":"${jobId}","baseRevision":3,"requestId":"mcp-huge-${index}","lineId":"materials","quantity":${quantity}}}}\n`);
+    });
+    for (let index = 0; index < tools.length; index += 1) {
+      const message = await reply(index + 2);
+      assert.equal(message.result?.isError, true);
+      const answer = JSON.parse(message.result?.content[0]?.text ?? '{}') as OperationAnswer;
+      refusedWith(answer, 'invalid_input');
+      assert.match(JSON.stringify(answer), /input\.quantity is not a finite number/);
+    }
+
+    // Nothing was saved by any refused call: the quantity is still 7, at the same revision.
+    assert.equal(savedQuantity(), 7);
+    assert.equal(api.store.readJob(jobId)!.revision, 3);
+  } finally {
+    mcp.kill();
+    await api.close();
+  }
+});

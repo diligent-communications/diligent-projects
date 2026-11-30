@@ -1,4 +1,5 @@
 import { deleteFile as deleteStoredFile, loadFile as loadStoredFile, loadRecord as loadStoredRecord, saveFile as saveStoredFile, saveRecord as saveStoredRecord } from './browser-store.ts';
+import { nonFiniteNumberPath } from './limits.ts';
 import { type SavePurpose } from './record-save.ts';
 import type { JobStorage } from './memory-store.ts';
 import {
@@ -179,6 +180,8 @@ function bytesToBase64(bytes: ArrayBuffer) {
 }
 
 async function apiFetch(url: string, body: unknown): Promise<Response> {
+  // As the agent client: a number JSON cannot carry would be sent as null, so the write is refused here, unsent.
+  if (nonFiniteNumberPath(body, 'body')) throw new ApiRejected('non_finite_number');
   return fetch(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },

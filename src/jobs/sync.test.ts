@@ -1319,6 +1319,30 @@ test('a 409 details_required refusal releases the frozen copy, so restoring the 
   assert.deepEqual(sent.filter((opId) => opId === 'op-blank'), ['op-blank'], 'the refused copy is not resent');
 });
 
+test('a sync write holding a number JSON cannot carry is refused unsent, never saved as null', async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const jobId = 'SYN-NON-FINITE';
+  const start = priced(jobId, 10);
+  const broken = { ...start, draft: { ...start.draft!, lines: start.draft!.lines.map((line) => line.lineId === 'materials' ? { ...line, quantity: Infinity } : line) } };
+  await memory.store.saveRecord(record(broken, {
+    pending: { opId: 'op-non-finite', snapshot: broken, submitted: false },
+    saveState: 'local',
+    localRevision: 5,
+  }), 'sync');
+  let requests = 0;
+  globalThis.fetch = async () => {
+    requests += 1;
+    return jsonResponse(500, {});
+  };
+  const refused = await flushJob(jobId);
+  assert.equal(requests, 0, 'nothing is sent');
+  assert.equal(refused?.saveState, 'offline');
+  assert.equal(refused?.syncError, 'rejected');
+  assert.equal(quantityOf(refused!.snapshot), Infinity, 'the browser copy is kept as it is');
+});
+
 test('only revision conflicts stay on the conflict path; other 409 refusals are content refusals', () => {
   assert.equal(isContentRefusal(409, { error: 'details_required', code: 'details_required' }), true);
   assert.equal(isContentRefusal(409, { error: 'document_id_exists', code: 'document_id_exists' }), true);

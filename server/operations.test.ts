@@ -649,7 +649,10 @@ test('the app\'s create keeps an estimate started from an older template, as aft
   appRefusal(() => checkAppCreate(store, jobId, fraction), 'invalid_input', /whole cents/);
   const otherTemplate = { ...older, draft: { ...older.draft!, templateId: 'some-other-template' } };
   appRefusal(() => checkAppCreate(store, jobId, otherTemplate), 'invalid_input', /job template/);
-  appRefusal(() => checkAppCreate(store, jobId, { ...older, siteLabel: '' }), 'details_required');
+  // A carried estimate is not newly started: the app starts one only once the customer name and site address are
+  // filled in, and either may be cleared later, as job.update_details and the sync write allow. Create keeps it as is.
+  const cleared = { ...older, customerName: '', siteLabel: '' };
+  assert.deepEqual(checkAppCreate(store, jobId, cleared), cleared);
 }));
 
 test('media types must be legal Content-Type values, and document.remove takes the same 76-character document ID', () => withStore((store) => {

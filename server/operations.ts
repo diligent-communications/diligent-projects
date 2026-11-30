@@ -332,12 +332,17 @@ function checkSnapshotSize(snapshot: JobSnapshot) {
  * values. An estimate is an independent copy of its template once started, and the app's copy may have been started
  * from an older template, offline or in a tab running an older bundle, so a later template change never strands it.
  * The same check applies to the app's create and to its sync write. A saved estimate cannot be removed.
+ *
+ * A newly started estimate needs the customer name and site address. On the app's create (`carriedEstimate`), the
+ * draft is not newly started: the app only starts an estimate once both are filled in, and either may be cleared
+ * afterwards, as `job.update_details` and the sync write allow. So the create does not ask for them again.
  */
 export function checkSnapshotTransition(
   store: JobStore,
   jobId: string,
   previous: JobSnapshot | null,
   snapshot: JobSnapshot,
+  carriedEstimate = false,
 ) {
   const template = templates.find((item) => item.id === snapshot.templateId);
   if (!template) return badSnapshot(`templateId ${snapshot.templateId} is not a known template`);
@@ -353,7 +358,7 @@ export function checkSnapshotTransition(
       if (line.categoryId === '') badSnapshot(`line ${line.lineId} needs a categoryId`);
       if (projectLine(line).chargeStatus === 'out_of_range') badSnapshot(`line ${line.lineId} amount is outside the range this estimate can store`);
     }
-    if (!previous?.draft) requireDetails(snapshot, 'start the estimate');
+    if (!previous?.draft && !carriedEstimate) requireDetails(snapshot, 'start the estimate');
   }
   const kept = new Set((previous?.documents ?? []).map((document) => canonicalJson(document)));
   for (const document of snapshot.documents) {
@@ -472,13 +477,14 @@ export const appSyncOperation = 'app.sync_snapshot';
 
 /**
  * The app's create: the same structure and rules, against no saved job. A draft it carries is kept as the saved
- * estimate it already is, so an estimate started from an older template is created rather than stranded.
+ * estimate it already is, so an estimate started from an older template is created rather than stranded, and one
+ * whose customer name or site address was cleared after it was started is created as it is.
  */
 export function checkAppCreate(store: JobStore, jobId: string, value: unknown): JobSnapshot {
   const problem = snapshotProblem(jobId, value);
   if (problem) badSnapshot(problem);
   const snapshot = value as JobSnapshot;
-  checkSnapshotTransition(store, jobId, null, snapshot);
+  checkSnapshotTransition(store, jobId, null, snapshot, true);
   return snapshot;
 }
 

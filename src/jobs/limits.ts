@@ -40,3 +40,26 @@ export function documentSizeError(size: number): string | null {
   if (size > maxDocumentBytes) return oversizeDocumentMessage;
   return null;
 }
+
+/**
+ * Where the first number JSON cannot carry (NaN or ±Infinity) sits in a request body, such as `input.quantity`, or null
+ * when there is none. JSON.stringify would send such a number as null, and a nullable field such as a quantity would
+ * then save "unknown" in place of the saved value. Every client route checks its body with this before sending it.
+ */
+export function nonFiniteNumberPath(value: unknown, path = 'input'): string | null {
+  if (typeof value === 'number') return Number.isFinite(value) ? null : path;
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index += 1) {
+      const found = nonFiniteNumberPath(value[index], `${path}[${index}]`);
+      if (found) return found;
+    }
+    return null;
+  }
+  if (value && typeof value === 'object') {
+    for (const [key, item] of Object.entries(value)) {
+      const found = nonFiniteNumberPath(item, `${path}.${key}`);
+      if (found) return found;
+    }
+  }
+  return null;
+}
