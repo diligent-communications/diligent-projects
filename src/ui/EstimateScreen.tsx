@@ -8,6 +8,7 @@ import {
   formatCents,
   formatMarkup,
   freezeTemplate,
+  manualCostBaseline,
   manualCostTextUnapplied,
   parseManualCostCents,
   reconnect,
@@ -272,7 +273,8 @@ function EstimateHelper({
   const [manualText, setManualText] = useState('');
   const [manualError, setManualError] = useState('');
   const overridden = row.projection.link === 'overridden';
-  const unapplied = manualCostTextUnapplied(manualText, row.projection.manualCostCents);
+  const baseline = manualCostBaseline(row.projection);
+  const unapplied = manualCostTextUnapplied(manualText, baseline);
 
   useEffect(() => {
     onManualUnapplied(row.lineId, unapplied);
@@ -281,9 +283,9 @@ function EstimateHelper({
   useEffect(() => () => onManualUnapplied(row.lineId, false), [onManualUnapplied, row.lineId]);
 
   useEffect(() => {
-    setManualText(row.projection.manualCostCents == null ? '' : (row.projection.manualCostCents / 100).toFixed(2));
+    setManualText(baseline == null ? '' : (baseline / 100).toFixed(2));
     setManualError('');
-  }, [row.lineId, row.projection.manualCostCents, row.projection.link]);
+  }, [row.lineId, baseline, row.projection.link]);
 
   function commit() {
     try {

@@ -159,6 +159,8 @@ export function adoptOwnCreate(
   server: { revision: number; snapshot: JobSnapshot },
 ): LocalRecord {
   const serverJson = canonicalJson(server.snapshot);
+  // A create only produces revision 1; a later revision is another write, even if its content equals an earlier attempt.
+  if (server.revision !== 1) return adoptOrConflict(latest, server);
   const matchesSent = serverJson === canonicalJson(sentSnapshot);
   const matchesOrigin = createAttempts(latest).some((attempt) => serverJson === canonicalJson(attempt));
   if (!matchesSent && !matchesOrigin) return adoptOrConflict(latest, server);

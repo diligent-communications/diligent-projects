@@ -340,12 +340,17 @@ export function manualCostTextUnapplied(text: string, appliedCents: number | nul
   }
 }
 
+/** The manual cost the Manual cost box is compared against: none while the line is connected, so Reconnect empties the box. */
+export function manualCostBaseline(projection: { link: string; manualCostCents: number | null }): number | null {
+  return projection.link === 'overridden' ? projection.manualCostCents : null;
+}
+
 export function calculationText(row: LineTableRow): string {
   const projection = row.projection;
   if (projection.chargeStatus === 'out_of_range') return 'This amount is outside the range this estimate can store.';
   if (projection.quantityStatus === 'missing' || projection.proposedCostCents == null) {
     if (projection.link === 'overridden' && projection.usedCostCents != null && projection.chargeBeforeTaxCents != null) {
-      return `Manual cost ${formatCents(projection.usedCostCents)} plus ${formatMarkup(row.markupBps)} markup = ${formatCents(projection.chargeBeforeTaxCents)}.`;
+      return `Manual cost ${formatCents(projection.usedCostCents)} plus ${formatMarkup(row.markupBps)} markup = ${formatCents(projection.chargeBeforeTaxCents)} charge.`;
     }
     return 'Quantity is unknown, so the calculated cost is unknown.';
   }
@@ -354,5 +359,5 @@ export function calculationText(row: LineTableRow): string {
   const used = projection.link === 'overridden'
     ? `Manual cost ${formatCents(projection.usedCostCents)} replaces that calculated cost.`
     : `Cost used ${formatCents(projection.usedCostCents)}.`;
-  return `${quantityStep}. ${used} ${formatMarkup(row.markupBps)} markup = ${formatCents(projection.chargeBeforeTaxCents)}.`;
+  return `${quantityStep}. ${used} plus ${formatMarkup(row.markupBps)} markup = ${formatCents(projection.chargeBeforeTaxCents)} charge.`;
 }

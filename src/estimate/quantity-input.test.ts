@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { canPinPreview } from '../jobs/packet.ts';
 import { screenStatusText, unsavedEditText, type LocalRecord } from '../jobs/revision.ts';
-import { deriveDraft, freezeTemplate, manualCostTextUnapplied, setManualCost, setQuantity, type EstimateDraft, type EstimateTemplate } from './model.ts';
+import { deriveDraft, freezeTemplate, manualCostBaseline, manualCostTextUnapplied, reconnect, setManualCost, setQuantity, type EstimateDraft, type EstimateTemplate } from './model.ts';
 import {
   applyPendingQuantities,
   commitQuantityText,
@@ -181,4 +181,17 @@ test('an unapplied manual cost blocks a preview and reads as unsaved', () => {
   const offline = { ...exitRecord(applied), saveState: 'offline' as const, syncError: 'unreachable' as const };
   assert.match(screenStatusText(offline, true), /Not saved yet/);
   assert.match(screenStatusText(offline, true), /The local API is unreachable/);
+});
+
+test('after Reconnect the manual cost box is empty and clearing it is not an unapplied edit', () => {
+  const draft = setQuantity(deriveDraft(exitTemplate, 'SYN-RECONNECT'), 'materials', 10);
+  const overridden = setManualCost(draft, 'materials', 23000);
+  const line = (value: EstimateDraft) => value.lines.find((item) => item.lineId === 'materials')!;
+  assert.equal(manualCostBaseline(line(overridden)), 23000);
+  const connected = reconnect(overridden, 'materials');
+  assert.equal(line(connected).manualCostCents, 23000, 'the inactive amount is retained');
+  assert.equal(manualCostBaseline(line(connected)), null);
+  assert.equal(manualCostTextUnapplied('', manualCostBaseline(line(connected))), false);
+  assert.equal(canPinPreview(exitRecord(connected), manualCostTextUnapplied('', manualCostBaseline(line(connected)))), true);
+  assert.equal(manualCostTextUnapplied('230', manualCostBaseline(line(connected))), true);
 });

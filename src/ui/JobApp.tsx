@@ -73,6 +73,8 @@ export function JobApp() {
   const [storeError, setStoreError] = useState('');
   const [unsavedEdit, setUnsavedEdit] = useState(false);
   const [recoveryError, setRecoveryError] = useState('');
+  const [checkingApi, setCheckingApi] = useState(false);
+  const checkingApiRef = useRef(false);
   const recordRef = useRef<LocalRecord | null>(null);
   const unsavedEditRef = useRef(false);
   unsavedEditRef.current = unsavedEdit;
@@ -360,7 +362,7 @@ export function JobApp() {
 
   function keepThisCopy() {
     const current = recordRef.current;
-    if (!current) return;
+    if (!current || checkingApiRef.current) return;
     setRecoveryError('');
     if (current.tabNotice) {
       const compared = current.tabNotice.localRevision;
@@ -373,7 +375,7 @@ export function JobApp() {
 
   async function useOther() {
     const current = recordRef.current;
-    if (!current) return;
+    if (!current || checkingApiRef.current) return;
     const stored = await loadRecord(jobId);
     if (current.tabNotice && (!stored || stored.localRevision !== current.tabNotice.localRevision)) {
       if (stored) {
@@ -389,7 +391,25 @@ export function JobApp() {
     if (!current.tabNotice && current.conflict) {
       // Read the API's current copy before using it; an outdated compared copy must not be recorded as synced.
       setRecoveryError('');
-      const result = await adoptLatestApiCopy({ ...current, writerId: tabWriterId.current });
+      checkingApiRef.current = true;
+      setCheckingApi(true);
+      let result: Awaited<ReturnType<typeof adoptLatestApiCopy>>;
+      try {
+        result = await adoptLatestApiCopy({ ...current, writerId: tabWriterId.current });
+      } finally {
+        checkingApiRef.current = false;
+        setCheckingApi(false);
+      }
+      if (result.status === 'busy') return;
+      if (result.status === 'edited') {
+        // An edit landed during the check: keep it and compare it with the API copy just read.
+        const live = recordRef.current ?? result.record;
+        const visible = result.record.conflict ? { ...live, conflict: result.record.conflict, saveState: 'conflict' as const } : live;
+        recordRef.current = visible;
+        setRecord(visible);
+        if (visible.conflict) setRecoveryError(`This job changed while the API copy was being checked, so nothing was replaced. Your edit is kept. Compare it with API revision ${visible.conflict.serverRevision} below before you choose.`);
+        return;
+      }
       if (result.status === 'unavailable') {
         setRecoveryError(result.reason === 'unreachable'
           ? 'The local API could not be reached, so its copy was not used. Both copies are still here. Try again when the local API is running.'
@@ -467,8 +487,8 @@ export function JobApp() {
             {differences.map((line) => <li key={line}>{line}</li>)}
           </ul>
           <div className="job-actions">
-            <button type="button" onClick={keepThisCopy}>{recovery.keepLabel}</button>
-            <button type="button" onClick={() => void useOther()}>{recovery.otherLabel}</button>
+            <button type="button" onClick={keepThisCopy} disabled={checkingApi}>{recovery.keepLabel}</button>
+            <button type="button" onClick={() => void useOther()} disabled={checkingApi}>{checkingApi ? 'Checking API...' : recovery.otherLabel}</button>
           </div>
         </section>
       ) : null}

@@ -50,6 +50,7 @@ export function resetSyncForTests() {
   flushChains.clear();
   editChains.clear();
   pendingByteDeletes.clear();
+  apiCopyChecks.clear();
   flushListeners.length = 0;
   storage = browserStorage;
 }
@@ -286,7 +287,31 @@ export function documentRemovalResult(saved: LocalRecord, documentId: string): D
 export type ApiCopyResult =
   | { status: 'adopted'; record: LocalRecord }
   | { status: 'refreshed'; record: LocalRecord }
+  | { status: 'edited'; record: LocalRecord }
+  | { status: 'busy'; record: LocalRecord }
   | { status: 'unavailable'; reason: 'unreachable' | 'rejected'; record: LocalRecord };
+
+const apiCopyChecks = new Set<string>();
+
+/**
+ * After the API answers, the stored record may be newer than the one captured before the request: an edit landed
+ * while the check was in flight. Keep that live record and compare it against the copy just read; nothing is written,
+ * so the edit is not reported as another tab's copy. Returns null when the stored record has not moved.
+ */
+export function liveRecordAfterApiCheck(
+  captured: LocalRecord,
+  stored: LocalRecord | null,
+  server: { revision: number; snapshot: JobSnapshot },
+): LocalRecord | null {
+  const compared = captured.expectedStoredRevision ?? captured.localRevision;
+  if (!stored || stored.localRevision <= compared) return null;
+  if (!stored.conflict) return stored;
+  return {
+    ...stored,
+    conflict: { serverRevision: server.revision, serverSnapshot: structuredClone(server.snapshot) },
+    saveState: 'conflict',
+  };
+}
 
 async function readServerJob(jobId: string): Promise<{ revision: number; snapshot: JobSnapshot } | 'unreachable' | 'rejected'> {
   let response: Response;
@@ -313,8 +338,22 @@ async function readServerJob(jobId: string): Promise<{ revision: number; snapsho
 export async function adoptLatestApiCopy(current: LocalRecord): Promise<ApiCopyResult> {
   const conflict = current.conflict;
   if (!conflict) return { status: 'unavailable', reason: 'rejected', record: current };
+  const jobId = current.snapshot.jobId;
+  // One check at a time: a repeat click while the API is being read changes nothing.
+  if (apiCopyChecks.has(jobId)) return { status: 'busy', record: current };
+  apiCopyChecks.add(jobId);
+  try {
+    return await checkApiCopy(current, conflict);
+  } finally {
+    apiCopyChecks.delete(jobId);
+  }
+}
+
+async function checkApiCopy(current: LocalRecord, conflict: NonNullable<LocalRecord['conflict']>): Promise<ApiCopyResult> {
   const server = await readServerJob(current.snapshot.jobId);
   if (server === 'unreachable' || server === 'rejected') return { status: 'unavailable', reason: server, record: current };
+  const live = liveRecordAfterApiCheck(current, await loadRecord(current.snapshot.jobId).catch(() => null), server);
+  if (live) return { status: 'edited', record: live };
   const compared = current.expectedStoredRevision ?? current.localRevision;
   if (server.revision !== conflict.serverRevision || canonicalJson(server.snapshot) !== canonicalJson(conflict.serverSnapshot)) {
     const refreshed: LocalRecord = {

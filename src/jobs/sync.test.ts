@@ -23,7 +23,7 @@ import {
   type LocalRecord,
   type ServerJob,
 } from './revision.ts';
-import { adoptLatestApiCopy, documentRemovalResult, flushJob, persistRecord, recordNeedsSync, removeSavedDocument, resetSyncForTests, saveSyncRecord, useJobStorage } from './sync.ts';
+import { adoptLatestApiCopy, documentRemovalResult, liveRecordAfterApiCheck, flushJob, persistRecord, recordNeedsSync, removeSavedDocument, resetSyncForTests, saveSyncRecord, useJobStorage } from './sync.ts';
 
 const template = freezeTemplate(JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate);
 
@@ -1082,4 +1082,109 @@ test("a document removal over another tab's newer copy shows the other-tab recov
   const failed = await removeSavedDocument(acting, 'doc-plan');
   memory.setFailSaves(false);
   assert.equal(documentRemovalResult(failed, 'doc-plan'), 'not_saved');
+});
+
+test('a lost create recovered at a later server revision is a conflict, not a rebase', async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const jobId = 'SYN-LOST-CREATE-REV3';
+  const original = priced(jobId, 10);
+  await memory.store.saveRecord(record(original, { baseRevision: null, localRevision: 1, saveState: 'local' }), 'sync');
+  let creates = 0;
+  let origin: JobSnapshot | null = null;
+  const writes: string[] = [];
+  globalThis.fetch = async (url, init) => {
+    const body = JSON.parse(String(init?.body)) as { snapshot?: JobSnapshot };
+    if (String(url).endsWith('/api/jobs')) {
+      creates += 1;
+      if (creates === 1) {
+        origin = body.snapshot ?? null;
+        throw new TypeError('response lost');
+      }
+      // Another browser changed 10 to 12 (revision 2) and back to 10 (revision 3).
+      return jsonResponse(200, { created: false, revision: 3, snapshot: origin });
+    }
+    writes.push(String(url));
+    return jsonResponse(500, { error: 'unexpected_write' });
+  };
+  const lost = await flushJob(jobId);
+  assert.equal(lost?.saveState, 'offline');
+  await persistRecord(withLocalSnapshot(lost!, priced(jobId, 15)));
+  const done = await flushJob(jobId);
+  assert.equal(creates, 2);
+  assert.deepEqual(writes, [], 'nothing is submitted over revision 3');
+  assert.equal(done?.saveState, 'conflict');
+  assert.equal(done?.conflict?.serverRevision, 3);
+  assert.equal(quantityOf(done!.conflict!.serverSnapshot), 10);
+  assert.equal(quantityOf(done!.snapshot), 15, 'this browser keeps its own copy');
+  assert.notEqual(done?.baseRevision, 3);
+});
+
+test('Use the API copy ignores a repeat click while the API is being read', async () => {
+  const jobId = 'SYN-API-TWICE';
+  const { memory, live } = await apiCopyConflict(jobId);
+  const urls: string[] = [];
+  let release: () => void = () => undefined;
+  globalThis.fetch = async (url, init) => {
+    urls.push(`${init?.method ?? 'GET'} ${String(url)}`);
+    await new Promise<void>((resolve) => { release = resolve; });
+    return jsonResponse(200, { revision: 2, snapshot: priced(jobId, 10), operations: {}, history: [] });
+  };
+  const first = adoptLatestApiCopy(live);
+  const second = await adoptLatestApiCopy(live);
+  assert.equal(second.status, 'busy');
+  assert.equal(second.record, live);
+  await waitFor('get', () => urls.length === 1);
+  release();
+  const done = await first;
+  assert.equal(done.status, 'adopted');
+  assert.deepEqual(urls, [`GET /api/jobs/${jobId}`]);
+  const reloaded = await memory.store.loadRecord(jobId);
+  assert.equal(reloaded?.tabNotice ?? null, null, 'no other tab is reported');
+  assert.equal(reloaded?.saveState, 'synced');
+  serveJob(2, priced(jobId, 10), urls);
+  assert.notEqual((await adoptLatestApiCopy({ ...reloaded!, conflict: live.conflict })).status, 'busy', 'the guard clears after the check');
+});
+
+test('an edit made while Use the API copy is checking is kept and compared again, not shown as another tab', async () => {
+  const jobId = 'SYN-API-EDIT';
+  const { memory, live } = await apiCopyConflict(jobId);
+  let release: () => void = () => undefined;
+  let requested = false;
+  globalThis.fetch = async () => {
+    requested = true;
+    await new Promise<void>((resolve) => { release = resolve; });
+    return jsonResponse(200, { revision: 3, snapshot: priced(jobId, 30), operations: {}, history: [] });
+  };
+  const pending = adoptLatestApiCopy(live);
+  await waitFor('get', () => requested);
+  const edited = await persistRecord(withLocalSnapshot(live, priced(jobId, 21)));
+  assert.equal(edited.stored, true);
+  release();
+  const result = await pending;
+  assert.equal(result.status, 'edited');
+  assert.equal(result.record.tabNotice ?? null, null);
+  assert.equal(quantityOf(result.record.snapshot), 21);
+  assert.equal(result.record.saveState, 'conflict');
+  assert.equal(result.record.conflict?.serverRevision, 3);
+  assert.equal(quantityOf(result.record.conflict!.serverSnapshot), 30);
+  const stored = await memory.store.loadRecord(jobId);
+  assert.equal(quantityOf(stored!.snapshot), 21, 'the edit stays stored');
+  assert.equal(stored?.tabNotice ?? null, null);
+  assert.notEqual(stored?.saveState, 'synced');
+});
+
+test('the live-record check after the API answers only steps in when the stored record moved', () => {
+  const jobId = 'SYN-API-LIVE';
+  const captured = record(priced(jobId, 14), { localRevision: 3, conflict: { serverRevision: 2, serverSnapshot: priced(jobId, 10) }, saveState: 'conflict' });
+  const server = { revision: 3, snapshot: priced(jobId, 30) };
+  assert.equal(liveRecordAfterApiCheck(captured, null, server), null);
+  assert.equal(liveRecordAfterApiCheck(captured, captured, server), null);
+  const moved = withLocalSnapshot(captured, priced(jobId, 21));
+  const kept = liveRecordAfterApiCheck(captured, moved, server);
+  assert.equal(quantityOf(kept!.snapshot), 21);
+  assert.equal(kept?.conflict?.serverRevision, 3);
+  const resolved = { ...moved, conflict: null, saveState: 'synced' as const };
+  assert.equal(liveRecordAfterApiCheck(captured, resolved, server), resolved);
 });
