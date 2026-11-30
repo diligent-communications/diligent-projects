@@ -4,9 +4,14 @@ import test from 'node:test';
 import { deriveDraft, freezeTemplate, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
 import { readFileSync } from 'node:fs';
 import {
+  adoptOrConflict,
+  applyAck,
   canonicalJson,
   createServerJob,
+  keepBrowserCopy,
+  retireMismatchedOp,
   saveStatusText,
+  snapshotDifferences,
   submitSnapshot,
   withLocalSnapshot,
   type JobSnapshot,
@@ -65,11 +70,15 @@ test('one accepted edit replays the same revision and a stale write keeps the lo
   const local: LocalRecord = {
     snapshot: snapshot('SYN-JOB-1', 14),
     baseRevision: 2,
-    pending: { opId: 'op-qty-14', snapshot: snapshot('SYN-JOB-1', 14) },
+    pending: { opId: 'op-qty-14', snapshot: snapshot('SYN-JOB-1', 14), submitted: false },
     conflict: null,
+    tabNotice: null,
     saveState: 'local',
     documentSync: {},
     pinnedPreview: null,
+    localRevision: 2,
+    stored: true,
+    browserSaveError: false,
   };
   assert.equal(stale.result.status, 'conflict');
   if (stale.result.status !== 'conflict') return;
@@ -84,4 +93,107 @@ test('one accepted edit replays the same revision and a stale write keeps the lo
   const changed = withLocalSnapshot({ ...local, pending: null, saveState: 'synced' }, snapshot('SYN-JOB-1', 15));
   assert.equal(changed.pending?.snapshot.draft?.lines[0]?.quantity, 15);
   assert.equal(template.categories[0]?.lines[0]?.quantity, 10);
+});
+
+test('a blank browser adopts the server job and independent work becomes a conflict', () => {
+  const blank: LocalRecord = {
+    snapshot: {
+      jobId: 'SYN-JOB-1',
+      customerName: '',
+      customerPhone: '',
+      siteLabel: '',
+      templateId: template.id,
+      draft: null,
+      documents: [],
+    },
+    baseRevision: null,
+    pending: null,
+    conflict: null,
+    tabNotice: null,
+    saveState: 'local',
+    documentSync: {},
+    pinnedPreview: null,
+    localRevision: 0,
+    stored: true,
+    browserSaveError: false,
+  };
+  const serverSnapshot = snapshot('SYN-JOB-1', 10);
+  const adopted = adoptOrConflict(blank, { revision: 4, snapshot: serverSnapshot });
+  assert.equal(adopted.saveState, 'synced');
+  assert.equal(adopted.baseRevision, 4);
+  assert.equal(adopted.pending, null);
+  assert.equal(adopted.snapshot.customerName, 'Synthetic Customer');
+  assert.equal(adopted.conflict, null);
+
+  const independent: LocalRecord = {
+    ...blank,
+    snapshot: snapshot('SYN-JOB-1', 14),
+    pending: { opId: 'op-local-14', snapshot: snapshot('SYN-JOB-1', 14), submitted: false },
+    localRevision: 3,
+  };
+  const conflicted = adoptOrConflict(independent, { revision: 4, snapshot: serverSnapshot });
+  assert.equal(conflicted.saveState, 'conflict');
+  assert.equal(conflicted.baseRevision, null);
+  assert.equal(conflicted.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 14);
+  assert.equal(conflicted.conflict?.serverRevision, 4);
+  assert.equal(conflicted.conflict?.serverSnapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 10);
+  const kept = keepBrowserCopy(conflicted);
+  assert.equal(kept.conflict, null);
+  assert.equal(kept.baseRevision, 4);
+  assert.equal(kept.pending?.submitted, false);
+  assert.equal(kept.pending?.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 14);
+  assert.match(snapshotDifferences(conflicted.snapshot, serverSnapshot).join('\n'), /quantity/);
+});
+
+test('a submitted operation keeps its content and a newer edit becomes the next operation', () => {
+  const sentSnapshot = snapshot('SYN-JOB-1', 10);
+  const record: LocalRecord = {
+    snapshot: sentSnapshot,
+    baseRevision: 4,
+    pending: { opId: 'op-sent', snapshot: sentSnapshot, submitted: true },
+    conflict: null,
+    tabNotice: null,
+    saveState: 'local',
+    documentSync: {},
+    pinnedPreview: null,
+    localRevision: 4,
+    stored: true,
+    browserSaveError: false,
+  };
+  const edited = withLocalSnapshot(record, snapshot('SYN-JOB-1', 12));
+  assert.equal(edited.pending?.opId, 'op-sent');
+  assert.equal(edited.pending?.submitted, true);
+  assert.equal(edited.pending?.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 10);
+  assert.equal(edited.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 12);
+  assert.equal(edited.stored, false);
+  assert.match(saveStatusText(edited), /Saving in this browser/);
+  assert.match(saveStatusText({ ...edited, stored: true }), /Saved in this browser/);
+  const acked = applyAck(edited, {
+    status: 'accepted',
+    opId: 'op-sent',
+    baseRevision: 4,
+    revision: 5,
+    contentHash: 'abc',
+    stable: true,
+  });
+  assert.equal(acked.baseRevision, 5);
+  assert.notEqual(acked.pending?.opId, 'op-sent');
+  assert.equal(acked.pending?.submitted, false);
+  assert.equal(acked.pending?.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 12);
+  const retired = retireMismatchedOp(record);
+  assert.notEqual(retired.pending?.opId, 'op-sent');
+  assert.equal(retired.pending?.submitted, false);
+  assert.equal(retired.pending?.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 10);
+  const accepted = submitSnapshot(
+    createServerJob(sentSnapshot),
+    { opId: 'op-sent', baseRevision: 1, snapshot: sentSnapshot },
+    hash(sentSnapshot),
+  );
+  const mismatch = submitSnapshot(
+    accepted.job,
+    { opId: 'op-sent', baseRevision: 1, snapshot: snapshot('SYN-JOB-1', 12) },
+    hash(snapshot('SYN-JOB-1', 12)),
+  );
+  assert.equal(mismatch.result.status, 'rejected');
+  if (mismatch.result.status === 'rejected') assert.equal(mismatch.result.reason, 'op_id_content_mismatch');
 });

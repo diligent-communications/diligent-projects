@@ -43,7 +43,7 @@ export type EstimateDraft = {
   lines: DraftLine[];
 };
 
-export type ChargeStatus = 'ready' | 'missing' | 'rounding_undecided';
+export type ChargeStatus = 'ready' | 'missing' | 'rounding_undecided' | 'out_of_range';
 
 export type ProjectedLine = {
   lineId: string;
@@ -136,18 +136,25 @@ function replaceLine(draft: EstimateDraft, lineId: string, change: Partial<Draft
   return { ...draft, lines };
 }
 
+function assertStoredLine(draft: EstimateDraft, lineId: string): EstimateDraft {
+  const line = draft.lines.find((item) => item.lineId === lineId);
+  if (!line) throw new EstimateInputError(`unknown_line:${lineId}`);
+  if (projectLine(line).chargeStatus === 'out_of_range') throw new EstimateInputError('amount_out_of_range');
+  return draft;
+}
+
 export function setQuantity(draft: EstimateDraft, lineId: string, quantity: number | null): EstimateDraft {
   if (quantity !== null && (!Number.isSafeInteger(quantity) || quantity < 0)) {
     throw new EstimateInputError('quantity_not_whole_number');
   }
-  return replaceLine(draft, lineId, { quantity });
+  return assertStoredLine(replaceLine(draft, lineId, { quantity }), lineId);
 }
 
 export function setManualCost(draft: EstimateDraft, lineId: string, manualCostCents: number): EstimateDraft {
   if (!Number.isSafeInteger(manualCostCents) || manualCostCents < 0) {
     throw new EstimateInputError('manual_cost_not_whole_cents');
   }
-  return replaceLine(draft, lineId, { manualCostCents, link: 'overridden' });
+  return assertStoredLine(replaceLine(draft, lineId, { manualCostCents, link: 'overridden' }), lineId);
 }
 
 export function reconnect(draft: EstimateDraft, lineId: string): EstimateDraft {
@@ -166,11 +173,24 @@ export function chargeBeforeTaxCents(costCents: number, markupBps: number): numb
   return product / 10000;
 }
 
+function outOfRange(line: DraftLine, proposedCostCents: number | null): ProjectedLine {
+  return {
+    lineId: line.lineId,
+    quantity: line.quantity,
+    quantityStatus: line.quantity == null ? 'missing' : 'present',
+    link: line.link,
+    manualCostCents: line.manualCostCents,
+    proposedCostCents: proposedCostCents != null && Number.isSafeInteger(proposedCostCents) ? proposedCostCents : null,
+    usedCostCents: null,
+    chargeBeforeTaxCents: null,
+    chargeStatus: 'out_of_range',
+    taxApplied: false,
+  };
+}
+
 export function projectLine(line: DraftLine): ProjectedLine {
   const proposedCostCents = line.quantity == null ? null : line.quantity * line.unitCostCents;
-  if (proposedCostCents != null && !Number.isSafeInteger(proposedCostCents)) {
-    throw new EstimateInputError('cost_not_whole_cents');
-  }
+  if (proposedCostCents != null && !Number.isSafeInteger(proposedCostCents)) return outOfRange(line, proposedCostCents);
   const usedCostCents = line.link === 'overridden' ? line.manualCostCents : proposedCostCents;
   if (line.link === 'overridden' && usedCostCents == null) {
     throw new EstimateInputError('overridden_without_manual_cost');
@@ -189,6 +209,8 @@ export function projectLine(line: DraftLine): ProjectedLine {
       taxApplied: false,
     };
   }
+  const product = usedCostCents * (10000 + line.markupBps);
+  if (!Number.isSafeInteger(product)) return outOfRange(line, proposedCostCents);
   try {
     return {
       lineId: line.lineId,
@@ -280,6 +302,7 @@ export function parseManualCostCents(text: string): number | null {
 
 export function calculationText(row: LineTableRow): string {
   const projection = row.projection;
+  if (projection.chargeStatus === 'out_of_range') return 'This amount is outside the range this estimate can store.';
   if (projection.quantityStatus === 'missing' || projection.proposedCostCents == null) {
     return 'Quantity is unknown, so the calculated cost is unknown.';
   }

@@ -1,23 +1,56 @@
-import { loadFile, loadRecord, saveRecord } from './browser-store.ts';
+import { loadFile, loadRecord, saveRecord, type SaveOutcome } from './browser-store.ts';
 import {
+  adoptOrConflict,
+  applyAck,
+  applyConflict,
   canonicalJson,
+  retireMismatchedOp,
+  type AcceptedAck,
+  type ConflictResult,
   type JobDocument,
+  type JobSnapshot,
   type LocalRecord,
 } from './revision.ts';
 
-let chain: Promise<unknown> = Promise.resolve();
+const flushChains = new Map<string, Promise<unknown>>();
+const requestTimeoutMs = 8000;
 
-function enqueue<T>(work: () => Promise<T>): Promise<T> {
-  const run = chain.then(work, work);
-  chain = run.then(() => undefined, () => undefined);
-  return run;
+async function remember(record: LocalRecord, purpose: 'edit' | 'sync'): Promise<LocalRecord> {
+  const outcome: SaveOutcome = await saveRecord(record);
+  if (outcome.status === 'stored') return outcome.record;
+  if (purpose === 'edit') {
+    return {
+      ...record,
+      stored: false,
+      browserSaveError: false,
+      tabNotice: { localRevision: outcome.stored.localRevision, snapshot: outcome.stored.snapshot },
+    };
+  }
+  const stored = outcome.stored;
+  if (record.saveState === 'synced' && record.pending == null && record.baseRevision != null) {
+    const conflicted: LocalRecord = {
+      ...stored,
+      conflict: { serverRevision: record.baseRevision, serverSnapshot: record.snapshot },
+      saveState: 'conflict',
+    };
+    const saved = await saveRecord(conflicted);
+    return saved.status === 'stored' ? saved.record : conflicted;
+  }
+  return stored;
 }
 
-export function persistRecord(record: LocalRecord): Promise<void> {
-  return enqueue(async () => {
-    await saveRecord(record);
-  });
+function rememberSync(record: LocalRecord) {
+  return remember(record, 'sync');
 }
+
+export async function persistRecord(record: LocalRecord): Promise<LocalRecord> {
+  try {
+    return await remember(record, 'edit');
+  } catch {
+    return { ...record, stored: false, browserSaveError: true };
+  }
+}
+
 function bytesToBase64(bytes: ArrayBuffer) {
   const view = new Uint8Array(bytes);
   let binary = '';
@@ -28,109 +61,126 @@ function bytesToBase64(bytes: ArrayBuffer) {
   return btoa(binary);
 }
 
+async function apiFetch(url: string, body: unknown): Promise<Response> {
+  return fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(requestTimeoutMs),
+  });
+}
+
+async function readApi(response: Response): Promise<Record<string, unknown>> {
+  const body = await response.json() as Record<string, unknown>;
+  if (body.error === 'store_damaged') throw new Error('store_damaged');
+  return body;
+}
+
 async function uploadDocuments(record: LocalRecord): Promise<LocalRecord> {
   let current = record;
-  for (const document of current.snapshot.documents) {
-    if (current.documentSync[document.id] === 'server') continue;
-    const bytes = await loadFile(current.snapshot.jobId, document.id);
+  for (const document of [...current.snapshot.documents]) {
+    const latest = await loadRecord(current.snapshot.jobId) ?? current;
+    if (latest.tabNotice) return latest;
+    const stillThere = latest.snapshot.documents.find((item) => item.id === document.id);
+    if (!stillThere || latest.documentSync[document.id] === 'server') {
+      current = latest;
+      continue;
+    }
+    const bytes = await loadFile(latest.snapshot.jobId, document.id);
     if (!bytes) continue;
-    const response = await fetch(`/api/jobs/${encodeURIComponent(current.snapshot.jobId)}/documents`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ document, bytesBase64: bytesToBase64(bytes) }),
+    const response = await apiFetch(`/api/jobs/${encodeURIComponent(latest.snapshot.jobId)}/documents`, {
+      document: stillThere,
+      bytesBase64: bytesToBase64(bytes),
     });
+    const body = await readApi(response);
     if (!response.ok) throw new Error('document_failed');
-    const body = await response.json() as { document: JobDocument };
-    current = await loadRecord(current.snapshot.jobId) ?? current;
-    current = {
-      ...current,
-      documentSync: { ...current.documentSync, [document.id]: 'server' },
+    const stored = body.document as JobDocument;
+    const after = await loadRecord(latest.snapshot.jobId) ?? latest;
+    current = await rememberSync({
+      ...after,
+      documentSync: { ...after.documentSync, [document.id]: 'server' },
       snapshot: {
-        ...current.snapshot,
-        documents: current.snapshot.documents.map((item) => item.id === document.id ? { ...item, sha256: body.document.sha256, byteLength: body.document.byteLength } : item),
+        ...after.snapshot,
+        documents: after.snapshot.documents.map((item) => item.id === document.id ? { ...item, sha256: stored.sha256, byteLength: stored.byteLength } : item),
       },
-    };
-    await saveRecord(current);
+    });
   }
   return current;
 }
 
+async function createOnServer(current: LocalRecord): Promise<LocalRecord> {
+  const response = await apiFetch('/api/jobs', { jobId: current.snapshot.jobId, snapshot: current.snapshot });
+  const body = await readApi(response);
+  if (!response.ok) throw new Error(typeof body.error === 'string' ? body.error : 'create_failed');
+  const latest = await loadRecord(current.snapshot.jobId) ?? current;
+  return rememberSync(adoptOrConflict(latest, {
+    revision: Number(body.revision),
+    snapshot: body.snapshot as JobSnapshot,
+  }));
+}
+
 export function flushJob(jobId: string): Promise<LocalRecord | null> {
-  return enqueue(() => flushBody(jobId));
+  const previous = flushChains.get(jobId) ?? Promise.resolve();
+  const run = previous.then(() => flushBody(jobId), () => flushBody(jobId));
+  flushChains.set(jobId, run.then(() => undefined, () => undefined));
+  return run;
 }
 
 async function flushBody(jobId: string): Promise<LocalRecord | null> {
   let current = await loadRecord(jobId);
-  if (!current) return null;
+  if (!current || current.conflict || current.tabNotice || current.saveState === 'damaged') return current;
   try {
     if (current.baseRevision == null) {
-      const sent = current.snapshot;
-      const response = await fetch('/api/jobs', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ jobId, snapshot: sent }),
-      });
-      if (!response.ok) throw new Error('create_failed');
-      const body = await response.json() as { created: boolean; revision: number; snapshot: LocalRecord['snapshot'] };
-      current = await loadRecord(jobId);
-      if (!current) return null;
-      const unchanged = canonicalJson(current.snapshot) === canonicalJson(sent);
-      current = {
+      current = await createOnServer(current);
+      if (current.conflict || current.tabNotice) return current;
+    }
+    current = await loadRecord(jobId) ?? current;
+    if (current.pending && current.baseRevision != null && !current.conflict) {
+      const frozen = current.pending.submitted ? current : {
         ...current,
-        baseRevision: body.revision,
-        pending: unchanged && (body.created || canonicalJson(body.snapshot) === canonicalJson(sent)) ? null : current.pending,
-        conflict: unchanged ? null : current.conflict,
-        saveState: unchanged && !current.pending ? 'synced' : current.saveState,
+        pending: { ...current.pending, submitted: true },
       };
-      if (unchanged && current.pending == null) current = { ...current, saveState: current.conflict ? 'conflict' : 'synced' };
-      await saveRecord(current);
-    }
-    current = await loadRecord(jobId);
-    if (!current) return null;
-    if (current.pending && current.baseRevision != null) {
+      current = await rememberSync(frozen);
+      if (current.tabNotice || !current.pending) return current;
       const pending = current.pending;
-      const response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/draft`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ opId: pending.opId, baseRevision: current.baseRevision, snapshot: pending.snapshot }),
+      const response = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/draft`, {
+        opId: pending.opId,
+        baseRevision: current.baseRevision,
+        snapshot: pending.snapshot,
       });
-      const result = await response.json() as { status?: string; revision?: number; opId?: string; serverRevision?: number; prior?: LocalRecord['snapshot']; reason?: string };
-      current = await loadRecord(jobId);
-      if (!current) return null;
-      if (result.status === 'accepted' && result.opId && result.revision != null) {
-        const stillSame = current.pending?.opId === result.opId && canonicalJson(current.snapshot) === canonicalJson(pending.snapshot);
-        current = stillSame
-          ? { ...current, baseRevision: result.revision, pending: null, conflict: null, saveState: 'synced' }
-          : {
-            ...current,
-            baseRevision: result.revision,
-            pending: { opId: `op-${crypto.randomUUID()}`, snapshot: current.snapshot },
-            conflict: null,
-            saveState: 'local',
-          };
-      } else if (result.status === 'conflict' && result.serverRevision != null && result.prior) {
-        current = {
-          ...current,
-          conflict: { serverRevision: result.serverRevision, serverSnapshot: result.prior },
-          saveState: 'conflict',
-        };
+      const result = await readApi(response);
+      current = await loadRecord(jobId) ?? current;
+      if (result.status === 'accepted' && typeof result.opId === 'string' && typeof result.revision === 'number') {
+        const ack = result as unknown as AcceptedAck;
+        const pendingStill = current.pending?.opId === pending.opId ? current : { ...current, pending };
+        current = await rememberSync(applyAck(pendingStill, ack));
+      } else if (result.status === 'conflict' && typeof result.serverRevision === 'number' && result.prior) {
+        current = await rememberSync(applyConflict(current, result as unknown as ConflictResult));
+      } else if (result.reason === 'op_id_content_mismatch') {
+        current = await rememberSync(retireMismatchedOp(current.pending?.opId === pending.opId ? current : { ...current, pending }));
+      } else if (result.reason === 'unknown_job') {
+        current = await createOnServer(await loadRecord(jobId) ?? current);
       } else {
-        throw new Error(result.reason || 'sync_failed');
+        throw new Error(typeof result.reason === 'string' ? result.reason : 'sync_failed');
       }
-      await saveRecord(current);
     }
     current = await loadRecord(jobId);
-    if (!current) return null;
+    if (!current || current.conflict || current.tabNotice) return current;
     current = await uploadDocuments(current);
-    if (!current.pending && !current.conflict) current = { ...current, saveState: 'synced' };
-    await saveRecord(current);
+    if (!current.pending && !current.conflict && !current.tabNotice && current.baseRevision != null) {
+      current = await rememberSync({ ...current, saveState: 'synced' });
+    }
     return current;
-  } catch {
+  } catch (error) {
     const latest = await loadRecord(jobId);
     if (!latest) return null;
-    const offline = { ...latest, saveState: 'offline' as const };
-    await saveRecord(offline);
-    return offline;
+    const damaged = error instanceof Error && error.message === 'store_damaged';
+    const next = { ...latest, saveState: damaged ? 'damaged' as const : 'offline' as const };
+    try {
+      return await rememberSync(next);
+    } catch {
+      return { ...next, stored: false, browserSaveError: true };
+    }
   }
 }
 

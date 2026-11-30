@@ -35,6 +35,7 @@ function useNarrowScreen() {
 
 function money(cents: number | null, status?: string) {
   if (status === 'rounding_undecided') return 'Rounding undecided';
+  if (status === 'out_of_range') return 'Out of range';
   return formatCents(cents);
 }
 
@@ -46,18 +47,27 @@ export function EstimateScreen({
   onChange: (recipe: (draft: EstimateDraft) => EstimateDraft) => void;
 }) {
   const [selectedId, setSelectedId] = useState('materials');
+  const [quantityError, setQuantityError] = useState('');
   const narrow = useNarrowScreen();
   const rows = useMemo(() => estimateRows(template, draft), [draft]);
   const selected = lineById(rows, selectedId);
 
   function changeQuantity(lineId: string, raw: string) {
     setSelectedId(lineId);
-    if (raw.trim() === '') {
-      onChange((current) => setQuantity(current, lineId, null));
-      return;
+    try {
+      if (raw.trim() === '') {
+        onChange((current) => setQuantity(current, lineId, null));
+        setQuantityError('');
+        return;
+      }
+      if (!/^\d+$/.test(raw.trim())) return;
+      onChange((current) => setQuantity(current, lineId, Number(raw)));
+      setQuantityError('');
+    } catch (error) {
+      setQuantityError(error instanceof EstimateInputError && error.code === 'amount_out_of_range'
+        ? 'That quantity is outside the range this estimate can store. The draft was not changed.'
+        : 'Enter a whole quantity, or leave it blank when it is unknown.');
     }
-    if (!/^\d+$/.test(raw.trim())) return;
-    onChange((current) => setQuantity(current, lineId, Number(raw)));
   }
 
   function applyManual(lineId: string, raw: string) {
@@ -72,6 +82,7 @@ export function EstimateScreen({
         <p className="eyebrow">Estimate</p>
         <h1>{template.name}</h1>
         <p className="draft-meta">Draft {draft.jobId} from {draft.templateName}. Before tax.</p>
+        {quantityError ? <p className="field-error" role="alert">{quantityError}</p> : null}
       </header>
       <div className="workspace">
         <EstimateTable
@@ -207,7 +218,9 @@ function EstimateHelper({
       if (manualText.trim() === '') setManualError('Enter a cost, including 0, to override the calculation.');
       else setManualError('');
     } catch (error) {
-      setManualError(error instanceof EstimateInputError ? 'Enter a dollar amount with up to two decimals.' : 'The manual cost was not applied.');
+      setManualError(error instanceof EstimateInputError && error.code === 'amount_out_of_range'
+        ? 'That amount is outside the range this estimate can store. The draft was not changed.'
+        : error instanceof EstimateInputError ? 'Enter a dollar amount with up to two decimals.' : 'The manual cost was not applied.');
     }
   }
 

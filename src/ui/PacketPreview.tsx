@@ -2,10 +2,6 @@ import { useState } from 'react';
 import { formatCents } from '../estimate/model';
 import type { Packet } from '../jobs/packet';
 
-function money(cents: number) {
-  return `${formatCents(cents)} (${cents} cents)`;
-}
-
 export function PacketPreview({ packet, status }: { packet: Packet; status: string }) {
   const [view, setView] = useState<'proposal' | 'contract'>('proposal');
 
@@ -21,7 +17,7 @@ export function PacketPreview({ packet, status }: { packet: Packet; status: stri
       </div>
       <article className="packet-sheet" data-page="letter" data-packet-view={view}>
         <p className="draft-meta">
-          Customer {packet.customerName}. Job {packet.jobId}. {packet.siteLabel}. Estimate revision {packet.revision}. Contractor proposed charge {money(packet.contractorChargeCents)}. Tax not applied. This preview is frozen at this revision.
+          {packet.customerName}. {packet.siteLabel}. Contractor proposed charge {formatCents(packet.contractorChargeCents)}. Tax not applied.
         </p>
         {view === 'proposal' ? <Proposal packet={packet} /> : <Contract packet={packet} />}
       </article>
@@ -38,27 +34,25 @@ function Proposal({ packet }: { packet: Packet }) {
       <h2>Pricing</h2>
       <table className="packet-table">
         <thead>
-          <tr><th>Line</th><th>Item</th><th>Quantity</th><th>Cost</th><th>Contractor charge</th></tr>
+          <tr><th>Item</th><th>Quantity</th><th>Contractor charge</th></tr>
         </thead>
         <tbody>
           {packet.lines.map((line) => (
             <tr key={line.id} data-line={line.id}>
-              <td>{line.id}</td>
-              <td>{line.name}{line.explanation ? <><br /><span data-carpet-explanation={line.id === 'carpet' ? '' : undefined}>{line.explanation}</span></> : null}</td>
-              <td data-quantity={line.quantity}>{line.quantity} {line.unit}</td>
-              <td>{money(line.costCents)}</td>
-              <td>{money(line.chargeCents)}</td>
+              <td data-label="Item">{line.name}{line.explanation ? <><br /><span data-carpet-explanation={line.id === 'carpet' ? '' : undefined}>{line.explanation}</span></> : null}</td>
+              <td data-label="Quantity" data-quantity={line.quantity ?? 'unknown'}>{line.quantity == null ? 'Unknown' : `${line.quantity} ${line.unit}`}</td>
+              <td data-label="Contractor charge">{formatCents(line.chargeCents)}</td>
             </tr>
           ))}
           <tr>
-            <td colSpan={4}>Contractor subtotal</td>
-            <td data-contractor-charge={packet.contractorChargeCents}>{money(packet.contractorChargeCents)}</td>
+            <td data-label="Item" colSpan={2}>Contractor subtotal</td>
+            <td data-label="Contractor charge" data-contractor-charge={packet.contractorChargeCents}>{formatCents(packet.contractorChargeCents)}</td>
           </tr>
         </tbody>
       </table>
       <h2>Outside the contractor subtotal</h2>
       <p data-owner-paid="">
-        {packet.ownerPaid.id} {packet.ownerPaid.name}. Known cost {money(packet.ownerPaid.knownCostCents)}. Responsibility {packet.ownerPaid.responsibility}. Contractor charge {money(packet.ownerPaid.contractorChargeCents)}. {packet.ownerPaid.obligation}
+        {packet.ownerPaid.name}. Known cost {formatCents(packet.ownerPaid.knownCostCents)}. Responsibility {packet.ownerPaid.responsibility}. Contractor charge {formatCents(packet.ownerPaid.contractorChargeCents)}. {packet.ownerPaid.obligation}
       </p>
       <h2>Schedule template</h2>
       <table className="packet-table" data-schedule="">
@@ -66,14 +60,17 @@ function Proposal({ packet }: { packet: Packet }) {
           <tr><th>Task</th><th>State</th><th>Date</th><th>Depends on</th></tr>
         </thead>
         <tbody>
-          {packet.schedule.map((task) => (
-            <tr key={task.id}>
-              <td>{task.id} {task.name}</td>
-              <td>{task.state}</td>
-              <td>{task.date}</td>
-              <td>{task.dependsOn ?? '—'}</td>
-            </tr>
-          ))}
+          {packet.schedule.map((task) => {
+            const dependsOn = task.dependsOn ? packet.schedule.find((item) => item.id === task.dependsOn)?.name ?? 'None' : 'None';
+            return (
+              <tr key={task.id}>
+                <td data-label="Task">{task.name}</td>
+                <td data-label="State">{task.state}</td>
+                <td data-label="Date">{task.date}</td>
+                <td data-label="Depends on">{dependsOn}</td>
+              </tr>
+            );
+          })}
         </tbody>
       </table>
       <h2>Plan markup</h2>
@@ -81,7 +78,6 @@ function Proposal({ packet }: { packet: Packet }) {
         <svg viewBox="0 0 360 160" width="100%" role="img" aria-label="Synthetic plan markup complete">
           <rect x="8" y="8" width="344" height="144" fill="#fff" stroke="#1c1917" />
           <rect x="40" y="36" width="180" height="90" fill="none" stroke="#1c1917" />
-          <text x="48" y="28" fontSize="14">{packet.markupReference.id}</text>
           <text x="48" y="78" fontSize="14">{packet.markupReference.title}</text>
           <text x="48" y="100" fontSize="14">Not a measurement</text>
         </svg>
@@ -90,12 +86,12 @@ function Proposal({ packet }: { packet: Packet }) {
           {packet.markupReference.documentName ? ` Attached source on this job: ${packet.markupReference.documentName}.` : ''}
         </figcaption>
       </figure>
-      <h2>Exclusions and owner obligations</h2>
+      <h2>Exclusions and incomplete work</h2>
       <p data-excluded="">
-        {packet.excluded.id} {packet.excluded.name}. {packet.excluded.reason} Cost recorded on the line and not charged: {money(packet.excluded.costCents)}.
+        {packet.excluded.name}. {packet.excluded.reason} Known cost {formatCents(packet.excluded.costCents)} is not a contractor charge.
       </p>
       {packet.incomplete.map((line) => (
-        <p key={line.id} data-incomplete={line.id}>{line.id} {line.name}. {line.reason}</p>
+        <p key={line.id} data-incomplete={line.id}>{line.name}. {line.reason}</p>
       ))}
     </div>
   );
@@ -108,13 +104,14 @@ function Contract({ packet }: { packet: Packet }) {
       <p>{packet.contractNote}</p>
       <table className="packet-table">
         <tbody>
-          <tr><th>Customer</th><td>{packet.customerName}</td></tr>
-          <tr><th>Job</th><td>{packet.jobId}</td></tr>
-          <tr><th>Address</th><td>{packet.siteLabel}</td></tr>
-          <tr><th>Estimate revision</th><td data-contract-revision={packet.revision}>{packet.revision}</td></tr>
-          <tr><th>Contractor proposed charge</th><td data-contractor-charge={packet.contractorChargeCents}>{money(packet.contractorChargeCents)}</td></tr>
-          <tr><th>Owner-paid cost</th><td>{packet.ownerPaid.name}, {money(packet.ownerPaid.knownCostCents)}, responsibility {packet.ownerPaid.responsibility}, contractor charge {money(packet.ownerPaid.contractorChargeCents)}</td></tr>
-          <tr><th>Tax</th><td>Not applied</td></tr>
+          <tr><th>Customer</th><td data-label="Customer">{packet.customerName}</td></tr>
+          <tr><th>Address</th><td data-label="Address">{packet.siteLabel}</td></tr>
+          <tr><th>Estimate revision</th><td data-label="Estimate revision" data-contract-revision={packet.revision}>{packet.revision}</td></tr>
+          <tr><th>Contractor proposed charge</th><td data-label="Contractor proposed charge" data-contractor-charge={packet.contractorChargeCents}>{formatCents(packet.contractorChargeCents)}</td></tr>
+          <tr><th>Owner-paid cost</th><td data-label="Owner-paid cost">{packet.ownerPaid.name}, {formatCents(packet.ownerPaid.knownCostCents)}, responsibility {packet.ownerPaid.responsibility}, contractor charge {formatCents(packet.ownerPaid.contractorChargeCents)}</td></tr>
+          <tr><th>Excluded work</th><td data-label="Excluded work">{packet.excluded.name}. {packet.excluded.reason}</td></tr>
+          <tr><th>Incomplete work</th><td data-label="Incomplete work">{packet.incomplete.length === 0 ? 'None' : packet.incomplete.map((line) => `${line.name}. ${line.reason}`).join(' ')}</td></tr>
+          <tr><th>Tax</th><td data-label="Tax">Not applied</td></tr>
         </tbody>
       </table>
     </div>

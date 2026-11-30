@@ -6,7 +6,7 @@ export type PacketLine = {
   name: string;
   category: string;
   unit: string;
-  quantity: number;
+  quantity: number | null;
   costCents: number;
   chargeCents: number;
   explanation: string | null;
@@ -40,7 +40,7 @@ const excluded = {
   id: 'L2',
   name: 'Optional item',
   costCents: 15000,
-  reason: 'Excluded from the base proposal. Its cost is not in the contractor subtotal.',
+  reason: 'Excluded from the base proposal. This cost is not in the contractor subtotal.',
 };
 
 const ownerPaid = {
@@ -64,14 +64,13 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
   const incomplete: Packet['incomplete'] = [];
   for (const line of snapshot.draft.lines) {
     const projection = projectLine(line);
-    if (projection.chargeStatus !== 'ready' || projection.usedCostCents == null || projection.chargeBeforeTaxCents == null || line.quantity == null) {
-      incomplete.push({
-        id: line.lineId,
-        name: line.name,
-        reason: projection.chargeStatus === 'rounding_undecided'
-          ? 'Markup rounding is undecided. This line is not in the packet totals.'
-          : 'Quantity missing. This line is incomplete and is not in the packet totals.',
-      });
+    if (projection.chargeStatus !== 'ready' || projection.usedCostCents == null || projection.chargeBeforeTaxCents == null) {
+      const reason = projection.chargeStatus === 'rounding_undecided'
+        ? 'Markup rounding is undecided. This line is not in the packet totals.'
+        : projection.chargeStatus === 'out_of_range'
+          ? 'The amount is outside the range this estimate can store. This line is not in the packet totals.'
+          : 'Quantity missing. This line is incomplete and is not in the packet totals.';
+      incomplete.push({ id: line.lineId, name: line.name, reason });
       continue;
     }
     lines.push({
@@ -89,6 +88,11 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
   }
   const materials = lines.find((line) => line.id === 'materials');
   const carpet = lines.find((line) => line.id === 'carpet');
+  const carpetText = !carpet
+    ? 'not in this revision'
+    : carpet.costCents === 0
+      ? 'the explained zero-cost line'
+      : 'included at the contractor charge shown in pricing';
   return {
     jobId: snapshot.jobId,
     customerName: snapshot.customerName,
@@ -102,9 +106,9 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
     ownerPaid: { ...ownerPaid },
     schedule: schedule.map((task) => ({ ...task })),
     specifications: [
-      `Synthetic specification S1. This sample describes only the lines in this revision. Rough carpentry materials quantity is ${materials ? materials.quantity : 'not in this revision'}. Flooring carpet is ${carpet ? 'the explained zero-cost line' : 'not in this revision'}. No real building, product, or site is specified here.`,
+      `Synthetic specification S1. This sample describes only the lines in this revision. Rough carpentry materials quantity is ${materials ? materials.quantity ?? 'unknown' : 'not in this revision'}. Flooring carpet is ${carpetText}. No real building, product, or site is specified here.`,
       'Synthetic specification S2. The schedule template below is a sample pair of tasks. Dates are illustrative. They do not confirm labor, delivery, or access for a real job.',
-      'Synthetic specification S3. Excluded optional work and the unresolved line stay out of the contractor subtotal. The owner-paid permit is listed with its known cost and is not a contractor charge. This paragraph is sample packet text so the proposal can continue onto a second letter page.',
+      'Synthetic specification S3. Excluded optional work stays out of the contractor subtotal. Incomplete lines are listed and are not in that subtotal. The owner-paid permit is listed with its known cost and is not a contractor charge.',
     ],
     markupReference: {
       id: 'SYN-PLAN-1',
@@ -117,7 +121,7 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
 }
 
 export function pinSavedRevision(record: LocalRecord, template: EstimateTemplate): LocalRecord {
-  if (record.saveState !== 'synced' || record.baseRevision == null || record.pending != null || record.conflict != null) {
+  if (record.saveState !== 'synced' || record.baseRevision == null || record.pending != null || record.conflict != null || record.tabNotice != null) {
     throw new Error('saved_revision_required');
   }
   const snapshot = structuredClone(record.snapshot);

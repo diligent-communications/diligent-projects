@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { deriveDraft, freezeTemplate, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
+import { deriveDraft, freezeTemplate, setManualCost, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
 import { buildPacket, pinSavedRevision } from './packet.ts';
 import { canonicalJson, type LocalRecord } from './revision.ts';
 
@@ -22,9 +22,13 @@ function savedRecord(): LocalRecord {
     baseRevision: 4,
     pending: null,
     conflict: null,
+    tabNotice: null,
     saveState: 'synced',
     documentSync: { 'doc-1': 'server' },
     pinnedPreview: null,
+    localRevision: 4,
+    stored: true,
+    browserSaveError: false,
   };
 }
 
@@ -59,7 +63,7 @@ test('a saved revision previews the starter charge and leaves later edits outsid
       ...pinned.snapshot,
       draft: setQuantity(pinned.snapshot.draft!, 'materials', 12),
     },
-    pending: { opId: 'op-later', snapshot: pinned.snapshot },
+    pending: { opId: 'op-later', snapshot: pinned.snapshot, submitted: false },
     saveState: 'local' as const,
   };
   assert.equal(edited.pinnedPreview?.packet.lines.find((line) => line.id === 'materials')?.quantity, 10);
@@ -72,4 +76,21 @@ test('the packet charge is the sum of the ready lines', () => {
   const snapshot = savedRecord().snapshot;
   const packet = buildPacket(snapshot, 4, template);
   assert.equal(packet.contractorChargeCents, packet.lines.reduce((sum, line) => sum + line.chargeCents, 0));
+  assert.match(packet.specifications[0] ?? '', /zero-cost/);
+  assert.equal(packet.specifications.some((text) => text.includes('second letter page')), false);
+});
+
+test('a ready manual charge stays in the packet when quantity is unknown', () => {
+  const snapshot = savedRecord().snapshot;
+  const draft = setManualCost(snapshot.draft!, 'exterior-doors', 45000);
+  const packet = buildPacket({ ...snapshot, draft }, 4, template);
+  const doors = packet.lines.find((line) => line.id === 'exterior-doors');
+  assert.equal(doors?.quantity, null);
+  assert.equal(doors?.chargeCents, 49500);
+  assert.equal(packet.incomplete.some((line) => line.id === 'exterior-doors'), false);
+  assert.equal(packet.contractorChargeCents, 22000 + 49500);
+  const carpeted = setManualCost(draft, 'carpet', 100);
+  const priced = buildPacket({ ...snapshot, draft: carpeted }, 4, template);
+  assert.equal(priced.specifications.some((text) => text.includes('zero-cost')), false);
+  assert.equal(priced.lines.find((line) => line.id === 'carpet')?.chargeCents, 100);
 });

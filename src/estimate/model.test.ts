@@ -115,3 +115,19 @@ test('explicit zero stays distinct from an unknown quantity in the table rows', 
   assert.equal(parseManualCostCents('230'), 23000);
   assert.equal(parseManualCostCents(''), null);
 });
+
+test('an out-of-range quantity is refused and a stored one does not close the estimate', () => {
+  const { template } = loadTemplate();
+  const draft = deriveDraft(template, 'SYN-EST-1');
+  const before = draft.lines.find((line) => line.lineId === 'materials')?.quantity;
+  assert.throws(() => setQuantity(draft, 'materials', 1_000_000_000_000), (error: unknown) => {
+    return error instanceof EstimateInputError && error.code === 'amount_out_of_range';
+  });
+  assert.equal(draft.lines.find((line) => line.lineId === 'materials')?.quantity, before);
+  const stored = structuredClone(draft);
+  const materials = stored.lines.find((line) => line.lineId === 'materials');
+  if (!materials) throw new Error('missing_materials');
+  materials.quantity = 1_000_000_000_000;
+  assert.equal(projectLine(materials).chargeStatus, 'out_of_range');
+  assert.doesNotThrow(() => estimateRows(template, stored));
+});

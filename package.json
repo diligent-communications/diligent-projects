@@ -7,9 +7,8 @@
     "dev": "node --experimental-strip-types server/dev.ts",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
-    "test": "node --experimental-strip-types --test src/estimate/model.test.ts src/jobs/revision.test.ts src/jobs/packet.test.ts server/job-store.test.ts",
-    "preview": "vite preview --host 127.0.0.1 --port 5197 --strictPort",
-    "check:grid": "node checks/dilli-grid-pin.mjs"
+    "test": "node --experimental-strip-types --test src/estimate/model.test.ts src/jobs/revision.test.ts src/jobs/packet.test.ts server/job-store.test.ts server/local-api.test.ts",
+    "preview": "vite preview --host 127.0.0.1 --port 5197 --strictPort"
   },
   "dependencies": {
     "react": "^19.3.1",

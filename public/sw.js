@@ -1,11 +1,48 @@
-const CACHE = 'estimate-shell-v2';
+const CACHE = 'estimate-shell-v5';
+
+async function fresh(response) {
+  const headers = new Headers(response.headers);
+  headers.delete('content-encoding');
+  headers.delete('content-length');
+  headers.delete('vary');
+  return new Response(await response.arrayBuffer(), {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+function assetUrls(html) {
+  const urls = new Set(['/', '/sw.js']);
+  for (const match of html.matchAll(/(?:src|href)="([^"]+)"/g)) {
+    const path = match[1];
+    if (path.startsWith('/assets/')) urls.add(path);
+  }
+  return [...urls];
+}
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(CACHE).then((cache) => cache.add('/')).then(() => self.skipWaiting()));
+  event.waitUntil((async () => {
+    const response = await fetch('/');
+    if (!response.ok) throw new Error('shell_unavailable');
+    const html = await response.clone().text();
+    const cache = await caches.open(CACHE);
+    await cache.put('/', await fresh(response));
+    for (const url of assetUrls(html).filter((item) => item !== '/')) {
+      const asset = await fetch(url);
+      if (!asset.ok) throw new Error('asset_unavailable');
+      await cache.put(url, await fresh(asset));
+    }
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys.filter((key) => key !== CACHE).map((key) => caches.delete(key)));
+    await self.clients.claim();
+  })());
 });
 
 self.addEventListener('fetch', (event) => {
@@ -17,17 +54,13 @@ self.addEventListener('fetch', (event) => {
     try {
       const response = await fetch(event.request);
       if (response.ok) {
-        await cache.put(event.request, response.clone());
-        if (event.request.mode === 'navigate') await cache.put('/', response.clone());
+        await cache.put(event.request, await fresh(response.clone()));
+        if (event.request.mode === 'navigate') await cache.put('/', await fresh(response.clone()));
       }
       return response;
     } catch {
-      const cached = await cache.match(event.request);
+      const cached = await cache.match(event.request) || await cache.match(url.pathname) || (event.request.mode === 'navigate' ? await cache.match('/') : undefined);
       if (cached) return cached;
-      if (event.request.mode === 'navigate') {
-        const shell = await cache.match('/');
-        if (shell) return shell;
-      }
       return new Response('Offline', { status: 503, headers: { 'content-type': 'text/plain' } });
     }
   })());

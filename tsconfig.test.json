@@ -9,5 +9,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["src/estimate/model.test.ts", "src/jobs/revision.test.ts", "src/jobs/packet.test.ts", "server/job-store.test.ts"]
+  "include": ["src/estimate/model.test.ts", "src/jobs/revision.test.ts", "src/jobs/packet.test.ts", "server/job-store.test.ts", "server/local-api.test.ts", "server/local-api.ts", "server/listen.ts", "server/dev.ts"]
 }
