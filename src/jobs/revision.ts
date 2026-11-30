@@ -255,12 +255,19 @@ export function keepBrowserCopy(record: LocalRecord): LocalRecord {
   if (!record.conflict && !record.tabNotice) return record;
   const baseRevision = record.conflict?.serverRevision ?? record.baseRevision;
   const submitted = record.pending?.submitted === true;
+  // A saved estimate cannot be removed by a sync, so a browser copy that never started one keeps the estimate
+  // the API copy already has, alongside this browser's details and documents.
+  const serverDraft = record.conflict?.serverSnapshot.draft ?? null;
+  const snapshot = record.snapshot.draft === null && serverDraft !== null
+    ? { ...record.snapshot, draft: structuredClone(serverDraft) }
+    : record.snapshot;
   return {
     ...record,
+    snapshot,
     baseRevision,
     pending: {
       opId: submitted || !record.pending ? `op-${crypto.randomUUID()}` : record.pending.opId,
-      snapshot: record.snapshot,
+      snapshot,
       submitted: false,
     },
     conflict: null,

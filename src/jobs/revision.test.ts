@@ -154,6 +154,42 @@ test('a blank browser adopts the server job and independent work becomes a confl
   assert.match(snapshotDifferences(conflicted.snapshot, serverSnapshot).join('\n'), /quantity/);
 });
 
+test("keeping this browser's copy without an estimate keeps the estimate the API copy already started", () => {
+  const local: LocalRecord = {
+    snapshot: { ...snapshot('SYN-JOB-1', 1), customerName: 'Browser Customer', draft: null },
+    baseRevision: 2,
+    pending: { opId: 'op-browser', snapshot: { ...snapshot('SYN-JOB-1', 1), customerName: 'Browser Customer', draft: null }, submitted: true },
+    conflict: null,
+    tabNotice: null,
+    saveState: 'local',
+    documentSync: {},
+    documentLocal: {},
+    pinnedPreview: null,
+    localRevision: 5,
+    stored: true,
+    browserSaveError: false,
+  };
+  const serverSnapshot = snapshot('SYN-JOB-1', 12);
+  const conflicted = adoptOrConflict(local, { revision: 3, snapshot: serverSnapshot });
+  assert.equal(conflicted.saveState, 'conflict');
+  const kept = keepBrowserCopy(conflicted);
+  assert.equal(kept.conflict, null);
+  assert.equal(kept.baseRevision, 3);
+  assert.equal(kept.saveState, 'local');
+  assert.equal(kept.pending?.submitted, false);
+  assert.notEqual(kept.pending?.opId, 'op-browser');
+  // This browser's details are kept, and the server's estimate is carried with them so the API accepts the write.
+  assert.equal(kept.snapshot.customerName, 'Browser Customer');
+  assert.equal(kept.pending?.snapshot.customerName, 'Browser Customer');
+  assert.deepEqual(kept.snapshot.draft, serverSnapshot.draft);
+  assert.deepEqual(kept.pending?.snapshot.draft, serverSnapshot.draft);
+  assert.notEqual(kept.snapshot.draft, conflicted.conflict?.serverSnapshot.draft, 'a copy, not the object held by the conflict');
+
+  // A browser copy that has its own estimate keeps it.
+  const ownDraft = keepBrowserCopy(adoptOrConflict({ ...local, snapshot: snapshot('SYN-JOB-1', 7) }, { revision: 3, snapshot: serverSnapshot }));
+  assert.equal(ownDraft.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 7);
+});
+
 test('a submitted operation keeps its content and a newer edit becomes the next operation', () => {
   const sentSnapshot = snapshot('SYN-JOB-1', 10);
   const record: LocalRecord = {

@@ -8,9 +8,10 @@
  * succeeded, 1 when it was refused, and 2 when the command itself could not be read.
  */
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { basename } from 'node:path';
 import { catalogView, findOperation, type FieldSchema, type OperationAnswer, type OperationDefinition } from '../server/operations.ts';
+import { maxDocumentBytes, oversizeDocumentMessage } from '../src/jobs/limits.ts';
 import { agentActor, apiAddress, callOperation } from './client.ts';
 
 export type CliResult = { code: number; stdout: string; stderr: string };
@@ -141,6 +142,20 @@ export async function runCli(argv: string[], env: Record<string, string | undefi
   const file = flags.get('file');
   if (file !== undefined) {
     if (definition.name !== 'document.attach') return usageError('--file is only for document.attach.', definition.name);
+    let size: number;
+    try {
+      size = statSync(file).size;
+    } catch {
+      return usageError('--file could not be read.', definition.name);
+    }
+    // Refused here, before the file is read or sent: a large body would otherwise be cut off by the API and look like
+    // an unreachable API rather than the size refusal it is.
+    if (size > maxDocumentBytes) {
+      const answer = { ok: false, operation: definition.name, error: { code: 'document_too_large', message: oversizeDocumentMessage } };
+      return { code: 1, stdout: `${JSON.stringify(answer, null, 2)}
+`, stderr: `document_too_large: ${oversizeDocumentMessage}
+` };
+    }
     let bytes: Buffer;
     try {
       bytes = readFileSync(file);

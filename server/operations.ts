@@ -342,6 +342,7 @@ export function checkSnapshotTransition(
   const template = templates.find((item) => item.id === snapshot.templateId);
   if (!template) return badSnapshot(`templateId ${snapshot.templateId} is not a known template`);
   const draft = snapshot.draft;
+  if (previous?.draft && !draft) badSnapshot('snapshot.draft cannot remove the saved estimate');
   if (draft && creating) {
     if (draft.templateId !== snapshot.templateId) badSnapshot('snapshot.draft must use the job template');
     const lineIds = new Set<string>();

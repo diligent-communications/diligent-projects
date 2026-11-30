@@ -338,6 +338,14 @@ test('document media types are legal headers on upload, a stored illegal one is 
     // Its next sync is checked against that saved estimate.
     const synced = await post('/api/jobs/SYN-JOB-LOST/draft', { opId: 'op-phone', baseRevision: 1, snapshot: { ...lost, customerPhone: '555-0100' } });
     assert.equal(synced.status, 200);
+
+    // A sync cannot remove a saved estimate: draft null over a saved draft is refused and nothing changes.
+    const removed = await post('/api/jobs/SYN-JOB-LOST/draft', { opId: 'op-remove', baseRevision: 2, snapshot: { ...lost, customerPhone: '555-0100', draft: null } });
+    assert.equal(removed.status, 400, JSON.stringify(removed.body));
+    assert.equal(removed.body.error, 'invalid_snapshot');
+    assert.match(String(removed.body.reason), /cannot remove the saved estimate/);
+    assert.equal(store.readJob('SYN-JOB-LOST')?.revision, 2);
+    assert.deepEqual(store.readJob('SYN-JOB-LOST')?.snapshot.draft, lost.draft);
   } finally {
     server.close();
     rmSync(directory, { recursive: true, force: true });

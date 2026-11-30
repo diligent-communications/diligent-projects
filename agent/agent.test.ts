@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -262,14 +262,15 @@ test('an agent runs the synthetic Estimate job through the CLI, and its preview 
     const agentWrite = ok(await call('job.update_details', { jobId: 'SYN-JOB-CLI', baseRevision: 12, requestId: 'cli-agent-write', customerPhone: '555-0111' }));
     assert.deepEqual((agentWrite.history as { actor: Actor }).actor, { kind: 'agent', label: 'Synthetic CLI agent' });
 
-    // A file over the request limit gets a structured refusal, not "the API did not answer".
+    // A file over 8 MB gets the structured size refusal before it is sent, not "the API did not answer".
     const scratch = mkdtempSync(join(tmpdir(), 'projects-cli-'));
     try {
       const bigPath = join(scratch, 'too-big.bin');
       writeFileSync(bigPath, Buffer.alloc(9 * 1024 * 1024, 1));
       const tooBig = await runProjects(['document.attach', '--jobId', 'SYN-JOB-CLI', '--baseRevision', '13', '--file', bigPath], env);
       assert.equal(tooBig.code, 1);
-      assert.equal((JSON.parse(tooBig.stdout) as { error: { code: string } }).error.code, 'payload_too_large');
+      assert.equal((JSON.parse(tooBig.stdout) as { error: { code: string } }).error.code, 'document_too_large');
+      assert.equal(ok(await call('job.read', { jobId: 'SYN-JOB-CLI' })).revision, 13);
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }
@@ -586,6 +587,39 @@ test('the MCP stdio transport finds the request id at the end of a skipped messa
   assert.equal(trailingRequestId('..."params":{"arguments":{"x":"AAAA"}},"jsonrpc":"2.0","id":7}'), 7);
   assert.equal(trailingRequestId('...,"jsonrpc":"2.0","id":"req-\\"9"}'), 'req-"9');
   assert.equal(trailingRequestId('AAAAAAAAAAAAAAAA'), null);
+});
+
+test('the CLI refuses a file over 8 MB as document_too_large before reading or sending it, even above 36 MB', async () => {
+  // Nothing listens on this port, so any request would come back as api_unreachable.
+  const closed = createServer();
+  closed.listen(0, '127.0.0.1');
+  await once(closed, 'listening');
+  const address = closed.address();
+  const env = { PROJECTS_API: `http://127.0.0.1:${address && typeof address === 'object' ? address.port : 0}` };
+  closed.close();
+  await once(closed, 'close');
+  const scratch = mkdtempSync(join(tmpdir(), 'projects-cli-huge-'));
+  try {
+    const hugePath = join(scratch, 'huge.bin');
+    writeFileSync(hugePath, '');
+    truncateSync(hugePath, 37 * 1024 * 1024);
+    const result = await runCli(['document.attach', '--jobId', 'SYN-JOB-1', '--baseRevision', '1', '--mediaType', 'application/pdf', '--file', hugePath], env);
+    assert.equal(result.code, 1);
+    const answer = JSON.parse(result.stdout) as { ok: boolean; operation: string; error: { code: string; message: string } };
+    assert.equal(answer.ok, false);
+    assert.equal(answer.operation, 'document.attach');
+    assert.equal(answer.error.code, 'document_too_large');
+    assert.doesNotMatch(result.stdout + result.stderr, /api_unreachable|may have been saved/);
+
+    // Exactly 8 MB is not refused locally: it is sent, and here the API does not answer.
+    const atLimit = join(scratch, 'at-limit.bin');
+    writeFileSync(atLimit, '');
+    truncateSync(atLimit, 8 * 1024 * 1024);
+    const sent = await runCli(['document.attach', '--jobId', 'SYN-JOB-1', '--baseRevision', '1', '--mediaType', 'application/pdf', '--file', atLimit], env);
+    assert.equal((JSON.parse(sent.stdout) as { error: { code: string } }).error.code, 'api_unreachable');
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });
 
 test('the CLI refuses flags named after Object.prototype members as unknown, before any request', async () => {
