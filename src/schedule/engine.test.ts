@@ -242,6 +242,87 @@ test('confirmation, contractor and completion are independent', () => {
   assert.equal(summary.taskCount, schedule.tasks.length);
 });
 
+/** Assign, confirm and mark a task done. */
+function finish(schedule: ScheduleDocument, taskId: string): ScheduleDocument {
+  let next = applyScheduleEdit(schedule, { kind: 'assign', taskId, assignedContact: `Sample ${taskId} crew` });
+  next = applyScheduleEdit(next, { kind: 'setConfirmed', taskId, confirmed: true });
+  return applyScheduleEdit(next, { kind: 'setComplete', taskId, complete: true });
+}
+
+function datesAndConfirmation(schedule: ScheduleDocument, taskId: string) {
+  const task = taskById(schedule, taskId);
+  return [task.start, task.finish, task.confirmed, task.confirmedForStart, task.assignedContact];
+}
+
+test('a finished task stays put when an earlier task is moved directly; later open work schedules from its dates', () => {
+  // Mon 2027-03-01 anchor: site-layout 03-01, excavation 03-02..03-03, footings 03-04..03-05.
+  const schedule = finish(fresh(), 'excavation');
+  const before = datesAndConfirmation(schedule, 'excavation');
+  assert.deepEqual(before, ['2027-03-02', '2027-03-03', true, '2027-03-02', 'Sample excavation crew']);
+
+  const moved = applyScheduleEdit(schedule, { kind: 'moveStart', taskId: 'site-layout', start: '2027-03-15' });
+  assert.equal(taskById(moved, 'site-layout').start, '2027-03-15');
+  assert.deepEqual(datesAndConfirmation(moved, 'excavation'), before);
+  assert.equal(taskMoves(schedule, moved).some((move) => move.taskId === 'excavation'), false);
+  // The open successor follows the finished task's actual finish, not the moved upstream task.
+  assert.equal(taskById(moved, 'footings').start, '2027-03-04');
+
+  // Open work after the finished task still recalculates: a lag on footings counts from excavation's actual finish.
+  const lagged = applyScheduleEdit(moved, { kind: 'link', taskId: 'footings', lagDays: 2, scheduleMode: 'dependency' });
+  assert.equal(taskById(lagged, 'footings').start, '2027-03-08');
+  assert.equal(taskById(lagged, 'foundation').start, '2027-03-10');
+  assert.deepEqual(datesAndConfirmation(lagged, 'excavation'), before);
+
+  // An upstream duration change does not move it either.
+  const longer = applyScheduleEdit(schedule, { kind: 'setDuration', taskId: 'site-layout', durationDays: 5 });
+  assert.deepEqual(datesAndConfirmation(longer, 'excavation'), before);
+});
+
+test('a finished task keeps its dates and confirmation when its own predecessor or lag changes', () => {
+  const schedule = finish(fresh(), 'footings');
+  const before = datesAndConfirmation(schedule, 'footings');
+  const lagged = applyScheduleEdit(schedule, { kind: 'link', taskId: 'footings', lagDays: 4, scheduleMode: 'dependency' });
+  assert.deepEqual(datesAndConfirmation(lagged, 'footings'), before);
+  assert.equal(taskById(lagged, 'footings').lagDays, 4);
+  const relinked = applyScheduleEdit(schedule, { kind: 'link', taskId: 'footings', predecessorId: 'site-layout', lagDays: 0, scheduleMode: 'dependency' });
+  assert.deepEqual(datesAndConfirmation(relinked, 'footings'), before);
+  assert.equal(taskById(relinked, 'footings').predecessorId, 'site-layout');
+  // Releasing a pin on a finished task does not move it.
+  const pinned = finish(applyScheduleEdit(fresh(), { kind: 'moveStart', taskId: 'footings', start: '2027-03-10' }), 'footings');
+  const released = applyScheduleEdit(pinned, { kind: 'setScheduleMode', taskId: 'footings', scheduleMode: 'dependency' });
+  assert.deepEqual(datesAndConfirmation(released, 'footings'), datesAndConfirmation(pinned, 'footings'));
+});
+
+test('a finished task keeps its dates and confirmation when the job start changes or is cleared', () => {
+  const schedule = finish(fresh(), 'site-layout');
+  const before = datesAndConfirmation(schedule, 'site-layout');
+  const later = applyScheduleEdit(schedule, { kind: 'setAnchor', anchorDate: '2027-03-22' });
+  assert.deepEqual(datesAndConfirmation(later, 'site-layout'), before);
+  assert.equal(taskById(later, 'excavation').start, '2027-03-02');
+  const cleared = applyScheduleEdit(schedule, { kind: 'setAnchor', anchorDate: null });
+  assert.deepEqual(datesAndConfirmation(cleared, 'site-layout'), before);
+  assert.equal(taskById(cleared, 'excavation').start, '2027-03-02');
+});
+
+test('reopening a finished task returns it to dependency-driven scheduling; its own date edits still apply', () => {
+  const schedule = applyScheduleEdit(finish(fresh(), 'excavation'), { kind: 'moveStart', taskId: 'site-layout', start: '2027-03-15' });
+  const reopened = applyScheduleEdit(schedule, { kind: 'setComplete', taskId: 'excavation', complete: false });
+  const task = taskById(reopened, 'excavation');
+  assert.deepEqual([task.start, task.finish, task.confirmed, task.assignedContact], ['2027-03-16', '2027-03-17', false, 'Sample excavation crew']);
+  assert.equal(taskById(reopened, 'footings').start, '2027-03-18');
+  assert.equal(taskMoves(schedule, reopened).find((move) => move.taskId === 'excavation')!.madeTentative, true);
+
+  // Correcting a finished task's own dates is a direct edit and applies, like any move.
+  const corrected = applyScheduleEdit(schedule, { kind: 'moveStart', taskId: 'excavation', start: '2027-03-04' });
+  assert.deepEqual(
+    [taskById(corrected, 'excavation').start, taskById(corrected, 'excavation').finish, taskById(corrected, 'excavation').confirmed],
+    ['2027-03-04', '2027-03-05', false],
+  );
+  const longer = applyScheduleEdit(schedule, { kind: 'setDuration', taskId: 'excavation', durationDays: 3 });
+  assert.deepEqual([taskById(longer, 'excavation').start, taskById(longer, 'excavation').finish], ['2027-03-02', '2027-03-04']);
+  assert.equal(taskById(longer, 'footings').start, '2027-03-05');
+});
+
 test('predecessor labels keep at least 64 characters visible', () => {
   const long = 'Install the second-floor engineered floor system and sheathing at the north wing addition';
   const label = predecessorOptionLabel({ taskId: 'x', name: long });

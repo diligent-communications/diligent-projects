@@ -7,6 +7,11 @@
  * Each confirmed task records the start it was confirmed for (`confirmedForStart`) and the contractor who confirmed
  * (`confirmedForContact`), so the rule holds for any document, including one sent whole by a device or an agent,
  * without trusting the sender: a different start, or a different or cleared contractor, makes the task tentative.
+ *
+ * Finished-task rule: a dated task marked done (`complete`) stays where it is. A job start change, a predecessor or lag
+ * change, or an upstream move does not shift it, so it keeps its start, finish and confirmation, and open tasks that
+ * follow it schedule from its actual dates. Only an edit to its own start or length moves it. Marking it not done
+ * returns it to normal scheduling.
  */
 import {
   addWorkdays,
@@ -105,8 +110,9 @@ function requireNoCycle(tasks: readonly ScheduleTask[]) {
 }
 
 /**
- * Recalculate every start and finish. A confirmed task stays confirmed only while its start equals the start it was
- * confirmed for; otherwise it becomes tentative and keeps its assigned contractor. An undated task is never confirmed.
+ * Recalculate every start and finish. A dated finished task keeps its start; only its finish follows its duration.
+ * A confirmed task stays confirmed only while its start equals the start it was confirmed for; otherwise it becomes
+ * tentative and keeps its assigned contractor. An undated task is never confirmed.
  */
 export function recalculate(document: ScheduleDocument): ScheduleDocument {
   requireNoCycle(document.tasks);
@@ -117,7 +123,10 @@ export function recalculate(document: ScheduleDocument): ScheduleDocument {
   const place = (task: ScheduleTask) => {
     if (done.has(task.taskId)) return;
     let start: IsoDate | null;
-    if (task.scheduleMode === 'pinned') {
+    if (task.complete && task.start !== null) {
+      // Finished work stays put: nothing upstream moves it.
+      start = task.start;
+    } else if (task.scheduleMode === 'pinned') {
       start = task.pinnedStart;
     } else if (task.predecessorId) {
       const predecessor = byId.get(task.predecessorId);
@@ -215,6 +224,8 @@ export function applyScheduleEdit(document: ScheduleDocument, edit: ScheduleEdit
       const task = taskById(draft, edit.taskId);
       task.scheduleMode = 'pinned';
       task.pinnedStart = requireDate(edit.start, 'start');
+      // A finished task keeps its stored start through recalculation, so its own move sets that start directly.
+      if (task.complete) task.start = task.pinnedStart;
       break;
     }
     case 'setDuration':
