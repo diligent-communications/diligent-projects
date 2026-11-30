@@ -97,6 +97,13 @@ test('an agent runs the whole Estimate workflow through the shared layer with th
   // Attach: empty and non-base64 files are refused; a good file is stored, read back and verified.
   refused(call('document.attach', { jobId, baseRevision: 2, requestId: 'req-empty', name: 'empty.txt', bytesBase64: '' }), 'document_empty');
   refused(call('document.attach', { jobId, baseRevision: 2, requestId: 'req-bad64', name: 'plan.txt', bytesBase64: 'not base64!' }), 'invalid_input');
+  // A name with only spaces is refused as the app's upload and /draft refuse it: a 400, with nothing saved or stored.
+  const blankName = refused(call('document.attach', { jobId, baseRevision: 2, requestId: 'req-blank-name', documentId: 'doc-blank-name', name: '   ', bytesBase64: 'eA==' }), 'invalid_input');
+  assert.equal(httpStatus(blankName), 400);
+  if (!blankName.ok) assert.equal(blankName.error.details?.field, 'name');
+  assert.equal(ok(call('job.read', { jobId })).revision, 2);
+  assert.equal((ok(call('job.read', { jobId })).snapshot as JobSnapshot).documents.length, 0);
+  assert.equal(store.readDocument(jobId, 'doc-blank-name'), null);
   const plan = Buffer.from('Synthetic plan: 1,200 sq ft single story.\n');
   const attachInput = { jobId, baseRevision: 2, requestId: 'req-plan', name: 'synthetic-plan.txt', mediaType: 'text/plain', bytesBase64: plan.toString('base64') };
   const attached = ok(call('document.attach', attachInput));

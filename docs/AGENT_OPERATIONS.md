@@ -31,7 +31,7 @@ To register the MCP server with an MCP client, give it the command `node --exper
 
 MCP stdio carries each message as one line of JSON, and an 8 MB file is 11,184,812 base64 characters, so messages carrying one are about 11.2 MB:
 
-- **The server** reads messages of up to 16 MiB (16,777,216 bytes, `mcpStdioMessageLimit` in `agent/mcp.ts`), so `document.attach` of an 8 MB file fits. A file over 8 MB that fits in that message is refused by the operation with `document_too_large`. A message over 16 MiB is not read: its request is answered with JSON-RPC error `-32600`, nothing runs, and the session stays open. (The SDK's own `StdioServerTransport` closes the session instead, so the server uses `agent/mcp-stdio.ts`.)
+- **The server** reads messages of up to 16 MiB (16,777,216 bytes, `mcpStdioMessageLimit` in `agent/mcp.ts`), so `document.attach` of an 8 MB file fits. A file just over 8 MB is refused by the operation with `document_too_large`. From about 9,000,000 bytes the request to the local API is over its 12 MB HTTP body limit, so it is refused with `payload_too_large` before the operation runs. A message over 16 MiB is not read and nothing runs. When `id` is the last member of that message, its request is answered with JSON-RPC error `-32600`; when `id` comes earlier, no answer is sent and the client waits for its own timeout. The session stays open either way. (The SDK's own `StdioServerTransport` closes the session instead, so the server uses `agent/mcp-stdio.ts`.)
 - **The client** must accept messages of about 11.2 million bytes to receive `document.read` of an 8 MB file. The MCP SDK's `StdioClientTransport` (1.32.2) defaults to 10 MiB, which holds the answer for a file up to about 7.8 million bytes; pass `maxBufferSize: 16 * 1024 * 1024`. With the default, a larger answer ends that client's session. Other MCP clients have their own limits.
 
 Both the CLI and the MCP server go through the local API rather than opening `data/` themselves, so the API stays the single writer of the job store. Use Node 24.
@@ -87,7 +87,7 @@ When Schedule, Draws or Billing ships, add each of its operations to `operations
 
 ## Limits
 
-- No sign-in. The local API listens on 127.0.0.1 only, and the actor label is whatever the caller states. Production authentication is out of scope.
+- No sign-in. The local API listens on 127.0.0.1 only, and the actor label is whatever the caller states. A raw `POST /api/operations/*` request also states its own actor kind, `person` or `agent`; the CLI and the MCP server always send `agent`. Production authentication is out of scope.
 - Revision snapshots are kept from this change on. A job saved before it keeps its latest snapshot readable from its next write on; revisions older than that cannot be read back.
 - `document.remove` takes a document off the job's list. Its stored bytes stay on the local API, as when a person removes it in the app. Earlier revisions still list it.
 - `preview.read` returns packet data, not the rendered page. Some on-screen wording exists only in the app's Preview screen (`src/ui/PacketPreview.tsx`), such as the note that the excluded item, owner-paid permit and schedule are samples.

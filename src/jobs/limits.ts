@@ -5,6 +5,12 @@ export const documentRequestLimit = 12_000_000;
 export const maxDetailLength = 500;
 /** Longest document name or media type, in characters. */
 export const maxDocumentNameLength = 255;
+
+/** A document name every write accepts: a string with at least one non-space character, at most 255 characters. Shared by document.attach, the app's upload and /draft. */
+export function isDocumentName(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '' && value.length <= maxDocumentNameLength;
+}
+
 /** Longest document media type, in characters (RFC 6838 caps each part at 127). */
 export const maxMediaTypeLength = 127;
 /**

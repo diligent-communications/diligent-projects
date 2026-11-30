@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { appRequestLimit, documentRequestLimit, isMediaType, maxDocumentNameLength } from '../src/jobs/limits.ts';
+import { appRequestLimit, documentRequestLimit, isDocumentName, isMediaType } from '../src/jobs/limits.ts';
 import { canonicalJson, type Actor, type JobDocument } from '../src/jobs/revision.ts';
 import { isDocumentId, isStorageId, type JobStore } from './job-store.ts';
 import {
@@ -110,7 +110,7 @@ function appDocument(value: unknown): JobDocument | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const document = value as Record<string, unknown>;
   if (typeof document.id !== 'string' || !isDocumentId(document.id)) return null;
-  if (typeof document.name !== 'string' || document.name.trim() === '' || document.name.length > maxDocumentNameLength) return null;
+  if (!isDocumentName(document.name)) return null;
   if (!isMediaType(document.mediaType)) return null;
   return {
     id: document.id,

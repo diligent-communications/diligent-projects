@@ -23,6 +23,7 @@ import {
 } from '../src/estimate/model.ts';
 import {
   documentSizeError,
+  isDocumentName,
   isMediaType,
   maxDetailLength,
   maxDocumentBytes,
@@ -376,7 +377,7 @@ export function checkSnapshotTransition(
     requireDetails(snapshot, 'attach documents');
     // As document.attach: a new or changed entry needs a name, and it must repeat the stored record exactly, so a
     // stored document ID never carries a different name or media type in the job than in document.read or the download.
-    if (document.name.trim() === '') badSnapshot(`document ${document.id} needs a name`);
+    if (!isDocumentName(document.name)) badSnapshot(`document ${document.id} needs a name`);
     const stored = store.readDocument(jobId, document.id);
     if (!stored || stored.bytes.length !== document.byteLength || hashBytes(stored.bytes) !== document.sha256) {
       badSnapshot(`document ${document.id} must match a file already stored on the local API`);
@@ -792,7 +793,7 @@ export const operations: readonly OperationDefinition[] = [
     appRoutes: ['POST /api/jobs/:jobId/documents', 'POST /api/jobs/:jobId/draft'],
     input: {
       properties: writeFields({
-        name: { type: 'string', minLength: 1, maxLength: maxDocumentNameLength, description: 'File name, such as synthetic-plan.txt.' },
+        name: { type: 'string', minLength: 1, maxLength: maxDocumentNameLength, description: 'File name, such as synthetic-plan.txt. It needs at least one non-space character.' },
         mediaType: { type: 'string', maxLength: maxMediaTypeLength, pattern: mediaTypePattern, description: 'Media type, such as text/plain: type/subtype only, with no parameters. Defaults to application/octet-stream.' },
         bytesBase64: { type: 'string', description: 'File bytes, base64 encoded. The CLI fills this from --file <path>.' },
         documentId: { type: 'string', pattern: documentIdPattern, description: `Document record ID, at most ${maxDocumentIdLength} characters. Defaults to doc-<requestId>, or doc-<SHA-256 of requestId> when that would be longer.` },
@@ -800,6 +801,8 @@ export const operations: readonly OperationDefinition[] = [
       required: ['jobId', 'baseRevision', 'requestId', 'name', 'bytesBase64'],
     },
     run(context, input) {
+      // The same name rule as the app's upload and /draft: a name with only spaces is refused before anything is stored.
+      if (!isDocumentName(input.name)) invalid('name', 'must contain a non-space character');
       const bytes = decodeDocumentBase64(input.bytesBase64 as string);
       const documentId = (input.documentId as string | undefined) ?? defaultDocumentId(input.requestId as string);
       const jobId = input.jobId as string;
