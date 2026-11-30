@@ -278,13 +278,14 @@ test('the app\'s sync write is held to the same rules as each single edit, after
   appRefusal(() => appSave(store, jobId, 'op-1', 3, { ...current, draft: { ...draft, lines: [{ ...draft.lines[0], color: 'red' }, ...draft.lines.slice(1)] } }), 'invalid_input', /not a line field/);
   appRefusal(() => appSave(store, jobId, 'op-1', 3, { ...current, customerName: 'x'.repeat(501) }), 'invalid_input', /at most 500/);
 
-  // Content: the template, its fixed line values, the estimate range and stored document bytes.
+  // Content: the template, the draft as a saved estimate of its own, the estimate range and stored document bytes.
   const changeLine = (patch: Record<string, unknown>) => ({ ...current, draft: { ...draft, lines: [{ ...draft.lines[0]!, ...patch }, ...draft.lines.slice(1)] } });
   appRefusal(() => appSave(store, jobId, 'op-1', 3, { ...current, templateId: 'no-such-template' }), 'invalid_input', /not a known template/);
-  appRefusal(() => appSave(store, jobId, 'op-1', 3, changeLine({ unitCostCents: 1 })), 'invalid_input', /unitCostCents must match the saved estimate/);
-  appRefusal(() => appSave(store, jobId, 'op-1', 3, changeLine({ markupBps: 0 })), 'invalid_input', /markupBps must match the saved estimate/);
-  appRefusal(() => appSave(store, jobId, 'op-1', 3, changeLine({ name: 'Renamed' })), 'invalid_input', /name must match the saved estimate/);
-  appRefusal(() => appSave(store, jobId, 'op-1', 3, { ...current, draft: { ...draft, lines: draft.lines.slice(1) } }), 'invalid_input', /lines of the saved estimate/);
+  appRefusal(() => appSave(store, jobId, 'op-1', 3, { ...current, draft: { ...draft, templateId: 'other-template' } }), 'invalid_input', /must use the job template/);
+  appRefusal(() => appSave(store, jobId, 'op-1', 3, { ...current, draft: { ...draft, lines: [] } }), 'invalid_input', /at least one line/);
+  appRefusal(() => appSave(store, jobId, 'op-1', 3, { ...current, draft: { ...draft, lines: [draft.lines[0]!, ...draft.lines] } }), 'invalid_input', /listed twice/);
+  appRefusal(() => appSave(store, jobId, 'op-1', 3, changeLine({ categoryId: '' })), 'invalid_input', /needs a categoryId/);
+  appRefusal(() => appSave(store, jobId, 'op-1', 3, { ...current, draft: null }), 'invalid_input', /cannot remove the saved estimate/);
   const doors = (quantity: number, link: 'calculated' | 'overridden') => ({
     ...current,
     draft: { ...draft, lines: draft.lines.map((item) => item.lineId === 'exterior-doors' ? { ...item, quantity, manualCostCents: 100, link } : item) },
@@ -498,37 +499,53 @@ test('an estimate started from an older template still syncs from the app after 
   ok(call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
   ok(call('estimate.start', { jobId, baseRevision: 1, requestId: 'req-start' }));
   const started = ok(call('job.read', { jobId })).snapshot as JobSnapshot;
-  // The saved estimate was copied from an earlier template: a different price, note and markup on its first line,
-  // and one line fewer than today's template.json. It is written straight to the store, as an older release saved it.
+  // An estimate copied from an earlier template: a different price, note and markup on its first line, and one line
+  // fewer than today's template.json.
   const first = started.draft!.lines[0]!;
+  const olderFor = (id: string) => ({
+    ...structuredClone(started.draft!),
+    jobId: id,
+    lines: [
+      { ...first, unitCostCents: first.unitCostCents + 1234, note: 'Older template note', markupBps: first.markupBps + 100, quantity: 3 },
+      ...started.draft!.lines.slice(1, -1),
+    ],
+  });
+  assert.notEqual(olderFor(jobId).lines.length, started.draft!.lines.length);
+
+  // Saved in the store, as an older release saved it: edits from the app sync.
   const oldJob = 'SYN-JOB-OLD-TEMPLATE-2';
-  const olderLines = [
-    { ...first, unitCostCents: first.unitCostCents + 1234, note: 'Older template note', markupBps: first.markupBps + 100 },
-    ...started.draft!.lines.slice(1, -1),
-  ];
-  const older: JobSnapshot = { ...structuredClone(started), jobId: oldJob, draft: { ...structuredClone(started.draft!), jobId: oldJob, lines: olderLines } };
-  assert.notEqual(older.draft!.lines.length, started.draft!.lines.length);
-  store.createJob(oldJob, older);
+  store.createJob(oldJob, { ...structuredClone(started), jobId: oldJob, draft: olderFor(oldJob) });
   const saved = store.readJob(oldJob)!.snapshot;
-
-  // A phone-only edit from the app syncs: the fixed line values are checked against the saved estimate, not today's template.
   assert.equal(appSave(store, oldJob, 'op-phone', 1, { ...saved, customerPhone: '555-0100' }).status, 'accepted');
-  // A quantity edit on the older line syncs too.
-  const withQuantity = saved.draft!.lines.map((item, index) => index === 0 ? { ...item, quantity: 3 } : item);
+  const withQuantity = saved.draft!.lines.map((item, index) => index === 0 ? { ...item, quantity: 5 } : item);
   assert.equal(appSave(store, oldJob, 'op-qty', 2, { ...saved, customerPhone: '555-0100', draft: { ...saved.draft!, lines: withQuantity } }).status, 'accepted');
-  // The saved estimate's fixed values still cannot be changed from the app, not even back to today's template values.
-  const current = store.readJob(oldJob)!.snapshot;
-  const repriced = current.draft!.lines.map((item, index) => index === 0 ? { ...item, unitCostCents: first.unitCostCents } : item);
-  appRefusal(() => appSave(store, oldJob, 'op-reprice', 3, { ...current, draft: { ...current.draft!, lines: repriced } }), 'invalid_input', /unitCostCents must match the saved estimate/);
-  const templateLines = started.draft!.lines.map((item) => ({ ...item }));
-  appRefusal(() => appSave(store, oldJob, 'op-lines', 3, { ...current, draft: { ...current.draft!, lines: templateLines } }), 'invalid_input', /lines of the saved estimate/);
-  assert.equal(store.readJob(oldJob)!.revision, 3);
+  assert.equal(store.readJob(oldJob)!.snapshot.draft!.lines[0]!.quantity, 5);
 
-  // A newly started draft is still checked against today's template.
-  const fresh = 'SYN-JOB-OLD-TEMPLATE-3';
-  ok(call('job.create', { jobId: fresh, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
-  const blank = ok(call('job.read', { jobId: fresh })).snapshot as JobSnapshot;
-  appRefusal(() => appSave(store, fresh, 'op-new', 1, { ...blank, draft: { ...older.draft!, jobId: fresh } }), 'invalid_input', /lines of the template/);
+  // Started offline, or in a tab running an older bundle, on a job the API already has without an estimate: the first
+  // sync of that estimate is accepted as it is, not refused against today's template.
+  const draftless = 'SYN-JOB-OLD-TEMPLATE-3';
+  ok(call('job.create', { jobId: draftless, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
+  const blank = ok(call('job.read', { jobId: draftless })).snapshot as JobSnapshot;
+  const offline = olderFor(draftless);
+  assert.equal(appSave(store, draftless, 'op-offline', 1, { ...blank, draft: offline }).status, 'accepted');
+  assert.deepEqual(store.readJob(draftless)!.snapshot.draft, offline);
+  // A newly started estimate still needs the customer name and site address.
+  const noSite = 'SYN-JOB-OLD-TEMPLATE-4';
+  ok(call('job.create', { jobId: noSite, customerName: 'Synthetic Customer', siteLabel: '' }));
+  const noSiteBlank = ok(call('job.read', { jobId: noSite })).snapshot as JobSnapshot;
+  appRefusal(() => appSave(store, noSite, 'op-no-site', 1, { ...noSiteBlank, draft: olderFor(noSite) }), 'details_required');
+  assert.equal(store.readJob(noSite)!.revision, 1);
+
+  // "Keep this browser's copy" with an older-template estimate over a newer saved estimate is accepted, keeping the
+  // browser's typed quantities rather than stranding them after the conflict panel is gone.
+  const kept = 'SYN-JOB-OLD-TEMPLATE-5';
+  ok(call('job.create', { jobId: kept, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
+  ok(call('estimate.start', { jobId: kept, baseRevision: 1, requestId: 'req-start-new' }));
+  const newer = ok(call('job.read', { jobId: kept })).snapshot as JobSnapshot;
+  const browser = olderFor(kept);
+  assert.equal(appSave(store, kept, 'op-keep-browser', 2, { ...newer, draft: browser }).status, 'accepted');
+  assert.deepEqual(store.readJob(kept)!.snapshot.draft, browser);
+  assert.equal(store.readJob(kept)!.snapshot.draft!.lines[0]!.quantity, 3);
 }));
 
 test('document IDs fit the store: the schema stops at 76 characters and a long requestId gets a hashed default ID', () => withStore((store) => {

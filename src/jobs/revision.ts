@@ -234,8 +234,15 @@ export function keepTabCopy(record: LocalRecord): LocalRecord {
   // A later API revision still conflicts when this copy is sent.
   const comparedBase = record.tabNotice.baseRevision ?? null;
   const baseRevision = comparedBase != null && comparedBase > (record.baseRevision ?? -1) ? comparedBase : record.baseRevision;
+  // As with keepBrowserCopy: a saved estimate cannot be removed by a sync, so a tab copy that never started one keeps
+  // the estimate the compared copy already has, alongside this tab's details and documents.
+  const comparedDraft = record.tabNotice.snapshot.draft;
+  const snapshot = record.snapshot.draft === null && comparedDraft !== null
+    ? { ...record.snapshot, draft: structuredClone(comparedDraft) }
+    : record.snapshot;
   return {
     ...record,
+    snapshot,
     baseRevision,
     tabNotice: null,
     expectedStoredRevision: compared,
@@ -245,7 +252,7 @@ export function keepTabCopy(record: LocalRecord): LocalRecord {
     saveState: record.conflict ? 'conflict' : 'local',
     pending: record.conflict ? record.pending : {
       opId: record.pending && !record.pending.submitted ? record.pending.opId : `op-${crypto.randomUUID()}`,
-      snapshot: record.snapshot,
+      snapshot,
       submitted: false,
     },
   };

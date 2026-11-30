@@ -327,24 +327,25 @@ function checkSnapshotSize(snapshot: JobSnapshot) {
  * Check a structurally valid snapshot against the saved job it would replace (null for a new job). Runs inside the
  * store's read-and-write step, after the replay and revision checks, so a stale write is reported as a conflict first.
  *
- * `creating` is the app's create of a job the API does not have, such as the first sync of a job made offline or the
- * re-creation of a job after the API's data was lost. A draft it carries may have been started from an older template,
- * so it is checked as a saved estimate of its own (structure, unique line IDs, storable amounts), not against today's
- * template.
+ * A draft the app sends is checked as a saved estimate of its own (the job template's ID, at least one line, unique
+ * line IDs, a category on each line, storable amounts), not against today's template or the saved estimate's fixed
+ * values. An estimate is an independent copy of its template once started, and the app's copy may have been started
+ * from an older template, offline or in a tab running an older bundle, so a later template change never strands it.
+ * The same check applies to the app's create and to its sync write. A saved estimate cannot be removed.
  */
 export function checkSnapshotTransition(
   store: JobStore,
   jobId: string,
   previous: JobSnapshot | null,
   snapshot: JobSnapshot,
-  creating = false,
 ) {
   const template = templates.find((item) => item.id === snapshot.templateId);
   if (!template) return badSnapshot(`templateId ${snapshot.templateId} is not a known template`);
   const draft = snapshot.draft;
   if (previous?.draft && !draft) badSnapshot('snapshot.draft cannot remove the saved estimate');
-  if (draft && creating) {
+  if (draft) {
     if (draft.templateId !== snapshot.templateId) badSnapshot('snapshot.draft must use the job template');
+    if (draft.lines.length === 0) badSnapshot('snapshot.draft needs at least one line');
     const lineIds = new Set<string>();
     for (const line of draft.lines) {
       if (lineIds.has(line.lineId)) badSnapshot(`line ${line.lineId} is listed twice`);
@@ -352,24 +353,6 @@ export function checkSnapshotTransition(
       if (line.categoryId === '') badSnapshot(`line ${line.lineId} needs a categoryId`);
       if (projectLine(line).chargeStatus === 'out_of_range') badSnapshot(`line ${line.lineId} amount is outside the range this estimate can store`);
     }
-    requireDetails(snapshot, 'start the estimate');
-  } else if (draft) {
-    // An estimate is an independent copy of its template once started: a saved draft keeps its own fixed line values
-    // when the template file changes later. Only a newly started draft is checked against today's template.
-    const started = previous?.draft ?? null;
-    const source = started ? 'the saved estimate' : 'the template';
-    const expectedId = started ? started.templateId : template.id;
-    const expectedName = started ? started.templateName : template.name;
-    if (draft.templateId !== expectedId || draft.templateName !== expectedName) badSnapshot(`snapshot.draft must use ${started ? 'the saved estimate template' : 'the job template'}`);
-    const expected = started ? started.lines : deriveDraft(template, jobId).lines;
-    if (draft.lines.length !== expected.length) badSnapshot(`snapshot.draft.lines must be the lines of ${source}`);
-    draft.lines.forEach((line, index) => {
-      const fixed = expected[index]!;
-      for (const key of ['lineId', 'categoryId', 'name', 'unit', 'note', 'unitCostCents', 'markupBps'] as const) {
-        if (line[key] !== fixed[key]) badSnapshot(`line ${line.lineId} ${key} must match ${source}`);
-      }
-      if (projectLine(line).chargeStatus === 'out_of_range') badSnapshot(`line ${line.lineId} amount is outside the range this estimate can store`);
-    });
     if (!previous?.draft) requireDetails(snapshot, 'start the estimate');
   }
   const kept = new Set((previous?.documents ?? []).map((document) => canonicalJson(document)));
@@ -495,7 +478,7 @@ export function checkAppCreate(store: JobStore, jobId: string, value: unknown): 
   const problem = snapshotProblem(jobId, value);
   if (problem) badSnapshot(problem);
   const snapshot = value as JobSnapshot;
-  checkSnapshotTransition(store, jobId, null, snapshot, true);
+  checkSnapshotTransition(store, jobId, null, snapshot);
   return snapshot;
 }
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { deriveDraft, freezeTemplate, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
+import { deriveDraft, freezeTemplate, setManualCost, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
 import { readFileSync } from 'node:fs';
 import {
   adoptOrConflict,
@@ -10,6 +10,7 @@ import {
   canonicalJson,
   createServerJob,
   keepBrowserCopy,
+  keepTabCopy,
   recoveryPanel,
   retireMismatchedOp,
   saveStatusText,
@@ -312,6 +313,33 @@ test('recovery shows one matching step when a tab notice and an API conflict ove
   assert.match(saveStatusText(localRecord(mine, { saveState: 'offline', syncError: 'unreachable', conflict: null })), /unreachable/);
   assert.match(saveStatusText(both), /loses the unsaved edit on this tab/);
   assert.match(saveStatusText(localRecord(mine, { browserSaveError: true, stored: false })), /loses the unsaved edit on this tab/);
+});
+
+test("keeping this tab's copy without an estimate keeps the estimate the other tab already saved", () => {
+  const otherTab = { ...snapshot('SYN-TAB-KEEP', 12), draft: setManualCost(setQuantity(deriveDraft(template, 'SYN-TAB-KEEP'), 'materials', 12), 'exterior-doors', 4321) };
+  const mine = { ...snapshot('SYN-TAB-KEEP', 1), customerName: 'This Tab Customer', draft: null };
+  const record = localRecord(mine, {
+    baseRevision: 1,
+    pending: { opId: 'op-tab', snapshot: mine, submitted: false },
+    tabNotice: { localRevision: 6, baseRevision: 2, snapshot: otherTab },
+    stored: false,
+  });
+  const kept = keepTabCopy(record);
+  assert.equal(kept.tabNotice, null);
+  assert.equal(kept.baseRevision, 2);
+  assert.equal(kept.saveState, 'local');
+  // This tab's details are kept, and the other tab's estimate is carried with them, so the sync never removes it.
+  assert.equal(kept.snapshot.customerName, 'This Tab Customer');
+  assert.equal(kept.pending?.snapshot.customerName, 'This Tab Customer');
+  assert.deepEqual(kept.snapshot.draft, otherTab.draft);
+  assert.deepEqual(kept.pending?.snapshot.draft, otherTab.draft);
+  assert.equal(kept.pending?.snapshot, kept.snapshot);
+  assert.notEqual(kept.snapshot.draft, otherTab.draft, 'a copy, not the object held by the tab notice');
+
+  // A tab copy that has its own estimate keeps it.
+  const own = keepTabCopy({ ...record, snapshot: snapshot('SYN-TAB-KEEP', 7) });
+  assert.equal(own.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 7);
+  assert.equal(own.pending?.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 7);
 });
 
 test('a broadcast still reaches a stale tab whose local counter moved ahead', () => {

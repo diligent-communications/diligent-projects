@@ -5,8 +5,8 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { deriveDraft, type EstimateTemplate } from '../src/estimate/model.ts';
-import type { JobSnapshot } from '../src/jobs/revision.ts';
+import { deriveDraft, setManualCost, setQuantity, type EstimateTemplate } from '../src/estimate/model.ts';
+import { keepTabCopy, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
 import { createJobStore } from './job-store.ts';
 import { handleApi, loopbackRejection } from './local-api.ts';
 
@@ -409,6 +409,72 @@ test('an app sync and upload keep a stored document\'s name and media type, and 
 
     const malformed = await fetch(`${base}/api/operations/job.read%E0%A4%A`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
     assert.equal(malformed.status, 400);
+  } finally {
+    server.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("keeping this tab's copy without an estimate syncs on the real draft route and keeps the saved estimate", async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-local-api-'));
+  const store = createJobStore(directory);
+  const server = createServer((request, response) => {
+    handleApi(store, request, response).catch(() => {
+      response.writeHead(500, { 'content-type': 'application/json' });
+      response.end('{}');
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  const base = `http://127.0.0.1:${address && typeof address === 'object' ? address.port : 0}`;
+  const post = async (path: string, body: unknown) => {
+    const response = await fetch(`${base}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    return { status: response.status, body: await response.json() as Record<string, unknown> };
+  };
+  try {
+    // Both tabs synced revision 1 with no estimate. The other tab saved an estimate with a quantity and a manual amount.
+    assert.equal((await post('/api/jobs', { jobId: 'SYN-JOB-1', snapshot: snapshot('Synthetic Customer') })).status, 200);
+    const estimate = setManualCost(setQuantity(deriveDraft(templateOnDisk, 'SYN-JOB-1'), 'materials', 12), 'exterior-doors', 4321);
+    const otherTab: JobSnapshot = { ...snapshot('Synthetic Customer'), draft: estimate };
+    assert.equal((await post('/api/jobs/SYN-JOB-1/draft', { opId: 'op-other-tab', baseRevision: 1, snapshot: otherTab })).status, 200);
+
+    // This tab saved a details edit from its older, draft-less copy and met the other tab's copy. It keeps its own.
+    const mine: JobSnapshot = { ...snapshot('This Tab Customer'), draft: null };
+    const record: LocalRecord = {
+      snapshot: mine,
+      baseRevision: 1,
+      pending: { opId: 'op-this-tab', snapshot: mine, submitted: false },
+      conflict: null,
+      tabNotice: { localRevision: 6, baseRevision: 2, snapshot: otherTab },
+      saveState: 'local',
+      documentSync: {},
+      documentLocal: {},
+      pinnedPreview: null,
+      localRevision: 5,
+      stored: false,
+      browserSaveError: false,
+    };
+    const kept = keepTabCopy(record);
+    assert.equal(kept.baseRevision, 2);
+    const synced = await post('/api/jobs/SYN-JOB-1/draft', { opId: kept.pending!.opId, baseRevision: kept.baseRevision, snapshot: kept.pending!.snapshot });
+    assert.equal(synced.status, 200, JSON.stringify(synced.body));
+    const saved = store.readJob('SYN-JOB-1')!;
+    assert.equal(saved.revision, 3);
+    assert.equal(saved.snapshot.customerName, 'This Tab Customer');
+    const lines = saved.snapshot.draft?.lines ?? [];
+    assert.equal(lines.find((line) => line.lineId === 'materials')?.quantity, 12);
+    const doors = lines.find((line) => line.lineId === 'exterior-doors');
+    assert.equal(doors?.manualCostCents, 4321);
+    assert.equal(doors?.link, 'overridden');
+    assert.deepEqual(saved.snapshot.draft, estimate);
+
+    // Without the carried estimate the same write is still refused: a sync cannot remove a saved estimate.
+    const removal = await post('/api/jobs/SYN-JOB-1/draft', { opId: 'op-removal', baseRevision: 3, snapshot: mine });
+    assert.equal(removal.status, 400);
+    assert.equal(removal.body.error, 'invalid_snapshot');
+    assert.match(String(removal.body.reason), /cannot remove the saved estimate/);
+    assert.equal(store.readJob('SYN-JOB-1')!.revision, 3);
   } finally {
     server.close();
     rmSync(directory, { recursive: true, force: true });
