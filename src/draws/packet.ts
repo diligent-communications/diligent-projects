@@ -1,0 +1,273 @@
+import {
+  contingencyLedger,
+  drawTotals,
+  entryCents,
+  findDraw,
+  issueBlockers,
+  issuedDraws,
+  priorBilledCents,
+} from './engine.ts';
+import { DrawsError, type Actor, type DrawBook, type DrawPacketSnapshot, type PacketGroup } from './model.ts';
+
+/* ------------------------------------------------------------ invoice number */
+
+export type InvoiceNumberContext = { jobId: string; drawId: string; drawNumber: number };
+
+/**
+ * Public invoice numbering is still an owner decision, so the number comes from a pluggable
+ * formatter. The default is clearly a preview and is never mistaken for a real series.
+ */
+export type InvoiceNumberFormatter = (context: InvoiceNumberContext) => string;
+
+export const syntheticPreviewInvoiceNumber: InvoiceNumberFormatter = ({ jobId, drawNumber }) =>
+  `PREVIEW-${jobId}-D${String(drawNumber).padStart(2, '0')}`;
+
+/* ------------------------------------------------------------------- digest */
+
+export function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(',')}]`;
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value)
+      .sort()
+      .filter((key) => (value as Record<string, unknown>)[key] !== undefined)
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+const K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
+  0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+  0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+  0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08,
+  0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+  0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+/** Synchronous SHA-256 of UTF-8 text, so the browser and the server compute the same packet digest. */
+export function sha256Hex(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  const bitLength = bytes.length * 8;
+  const padded = new Uint8Array(((bytes.length + 9 + 63) >> 6) << 6);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(padded.length - 8, Math.floor(bitLength / 0x100000000));
+  view.setUint32(padded.length - 4, bitLength >>> 0);
+  const h = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+  const w = new Uint32Array(64);
+  const rotr = (x: number, n: number) => (x >>> n) | (x << (32 - n));
+  for (let offset = 0; offset < padded.length; offset += 64) {
+    for (let i = 0; i < 16; i += 1) w[i] = view.getUint32(offset + i * 4);
+    for (let i = 16; i < 64; i += 1) {
+      const a = w[i - 15] ?? 0;
+      const b = w[i - 2] ?? 0;
+      const s0 = rotr(a, 7) ^ rotr(a, 18) ^ (a >>> 3);
+      const s1 = rotr(b, 17) ^ rotr(b, 19) ^ (b >>> 10);
+      w[i] = ((w[i - 16] ?? 0) + s0 + (w[i - 7] ?? 0) + s1) >>> 0;
+    }
+    let [a, b, c, d, e, f, g, hh] = [h[0] ?? 0, h[1] ?? 0, h[2] ?? 0, h[3] ?? 0, h[4] ?? 0, h[5] ?? 0, h[6] ?? 0, h[7] ?? 0];
+    for (let i = 0; i < 64; i += 1) {
+      const s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (hh + s1 + ch + (K[i] ?? 0) + (w[i] ?? 0)) >>> 0;
+      const s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (s0 + maj) >>> 0;
+      hh = g;
+      g = f;
+      f = e;
+      e = (d + t1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (t1 + t2) >>> 0;
+    }
+    h[0] = ((h[0] ?? 0) + a) >>> 0;
+    h[1] = ((h[1] ?? 0) + b) >>> 0;
+    h[2] = ((h[2] ?? 0) + c) >>> 0;
+    h[3] = ((h[3] ?? 0) + d) >>> 0;
+    h[4] = ((h[4] ?? 0) + e) >>> 0;
+    h[5] = ((h[5] ?? 0) + f) >>> 0;
+    h[6] = ((h[6] ?? 0) + g) >>> 0;
+    h[7] = ((h[7] ?? 0) + hh) >>> 0;
+  }
+  return Array.from(h, (word) => word.toString(16).padStart(8, '0')).join('');
+}
+
+export function packetDigest(snapshot: Omit<DrawPacketSnapshot, 'digest'> | DrawPacketSnapshot): string {
+  const { digest: _ignored, ...content } = snapshot as DrawPacketSnapshot;
+  return sha256Hex(canonicalJson(content));
+}
+
+export function verifyPacket(snapshot: DrawPacketSnapshot): boolean {
+  return packetDigest(snapshot) === snapshot.digest;
+}
+
+/* ------------------------------------------------------------------ grouping */
+
+/**
+ * Group lines under one heading per category, in Draw-screen order: a category appears where its
+ * first line appears, and its split parts follow in screen order. Lines stay keyed by stable id,
+ * so two lines with the same label remain two rows.
+ */
+export function groupLinesForPacket<T extends { lineId: string; categoryId: string }>(
+  book: Pick<DrawBook, 'categories'>,
+  lines: T[],
+): { categoryId: string; heading: string; lines: T[] }[] {
+  const groups = new Map<string, { categoryId: string; heading: string; lines: T[] }>();
+  for (const line of lines) {
+    let group = groups.get(line.categoryId);
+    if (!group) {
+      const heading = book.categories.find((category) => category.categoryId === line.categoryId)?.name ?? 'Other';
+      group = { categoryId: line.categoryId, heading, lines: [] };
+      groups.set(line.categoryId, group);
+    }
+    group.lines.push(line);
+  }
+  return [...groups.values()];
+}
+
+/* ------------------------------------------------------------------- packet */
+
+export type PacketMeta = {
+  drawNumber: number;
+  invoiceNumber: string;
+  chargeId: string;
+  issuedAt: string;
+};
+
+/** Build the customer-visible facts for a draft as they stand now, including its digest. */
+export function buildPacketSnapshot(book: DrawBook, drawId: string, meta: PacketMeta): DrawPacketSnapshot {
+  const draw = findDraw(book, drawId);
+  if (draw.taxRateBps == null) throw new DrawsError('tax_rate_missing');
+  const lines = book.lines.map((line) => {
+    const prior = priorBilledCents(book, line.lineId, meta.drawNumber);
+    const current = entryCents(draw, line.lineId);
+    return {
+      lineId: line.lineId,
+      categoryId: line.categoryId,
+      label: line.label,
+      approvedCents: line.approvedCents,
+      priorCents: prior,
+      currentCents: current,
+      remainingCents: line.approvedCents - prior - current,
+      done: line.done,
+    };
+  });
+  const groups: PacketGroup[] = groupLinesForPacket(book, lines).map((group) => ({
+    categoryId: group.categoryId,
+    heading: group.heading,
+    lines: group.lines.map(({ categoryId: _category, ...line }) => line),
+  }));
+  const ledger = contingencyLedger(book);
+  const priorIssuedContingency = issuedDraws(book)
+    .filter((item) => (item.issue?.drawNumber ?? 0) < meta.drawNumber)
+    .reduce((sum, item) => sum + item.contingencyRows.reduce((rows, row) => rows + row.amountCents, 0), 0);
+  const totals = drawTotals(book, drawId);
+  const funded = ledger.fundedCents ?? 0;
+  const contractCents = book.lines.reduce((sum, line) => sum + line.approvedCents, 0) + funded;
+  const billedToDate =
+    lines.reduce((sum, line) => sum + line.priorCents + line.currentCents, 0) + priorIssuedContingency + totals.contingencyCents;
+  const content: Omit<DrawPacketSnapshot, 'digest'> = {
+    schema: 'draw-packet/v1',
+    jobId: book.jobId,
+    customerLabel: book.customerLabel,
+    jobLabel: book.jobLabel,
+    drawId,
+    drawNumber: meta.drawNumber,
+    invoiceNumber: meta.invoiceNumber,
+    chargeId: meta.chargeId,
+    issuedAt: meta.issuedAt,
+    taxRateBps: draw.taxRateBps,
+    groups,
+    contingency: {
+      label: book.contingency.label,
+      fundedCents: funded,
+      priorIssuedCents: priorIssuedContingency,
+      currentCents: totals.contingencyCents,
+      remainingAfterCents: funded - priorIssuedContingency - totals.contingencyCents,
+      rows: draw.contingencyRows.map((row) => ({
+        rowId: row.rowId,
+        description: row.description,
+        amountCents: row.amountCents,
+        attributedLineId: row.attributedLineId,
+        attributedLabel: row.attributedLineId ? (book.lines.find((line) => line.lineId === row.attributedLineId)?.label ?? null) : null,
+        costCode: row.costCode,
+      })),
+    },
+    totals: {
+      contractCents,
+      fixedPriceCurrentCents: totals.fixedPriceCents,
+      contingencyCurrentCents: totals.contingencyCents,
+      subtotalCents: totals.subtotalCents,
+      taxCents: totals.taxCents ?? 0,
+      customerChargeCents: totals.customerChargeCents ?? totals.subtotalCents,
+      billedToDateBeforeTaxCents: billedToDate,
+      balanceBeforeTaxCents: contractCents - billedToDate,
+    },
+  };
+  return deepFreeze({ ...content, digest: packetDigest(content) });
+}
+
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) deepFreeze(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+export type IssueRequest = {
+  drawId: string;
+  requestId: string;
+  chargeId: string;
+  issuedAt: string;
+  actor: Actor;
+  formatInvoiceNumber?: InvoiceNumberFormatter;
+};
+
+/**
+ * Lock a draft: re-check every limit against the current book, assign the next Draw number,
+ * and freeze its packet. Later renames, edits and new charges never reach the frozen packet.
+ */
+export function issueDraw(book: DrawBook, request: IssueRequest): DrawBook {
+  const draw = findDraw(book, request.drawId);
+  if (draw.status === 'issued') throw new DrawsError('draw_already_issued', { drawId: request.drawId, chargeId: draw.issue?.chargeId });
+  const blockers = issueBlockers(book, request.drawId);
+  if (blockers.length > 0) throw new DrawsError(blockers[0] ?? 'issue_blocked', { blockers });
+  const drawNumber = issuedDraws(book).length + 1;
+  const formatter = request.formatInvoiceNumber ?? syntheticPreviewInvoiceNumber;
+  const invoiceNumber = formatter({ jobId: book.jobId, drawId: request.drawId, drawNumber });
+  if (typeof invoiceNumber !== 'string' || invoiceNumber.trim() === '') throw new DrawsError('invoice_number_missing');
+  const snapshot = buildPacketSnapshot(book, request.drawId, {
+    drawNumber,
+    invoiceNumber,
+    chargeId: request.chargeId,
+    issuedAt: request.issuedAt,
+  });
+  const next = structuredClone(book);
+  const target = findDraw(next, request.drawId);
+  target.status = 'issued';
+  target.issue = {
+    chargeId: request.chargeId,
+    drawNumber,
+    invoiceNumber,
+    issuedAt: request.issuedAt,
+    actor: request.actor,
+    requestId: request.requestId,
+    snapshot: structuredClone(snapshot),
+  };
+  return next;
+}
+
+/** The stored packet for an issued Draw, exactly as issued. Refuses a packet whose digest no longer matches. */
+export function reprintPacket(book: DrawBook, drawId: string): DrawPacketSnapshot {
+  const draw = findDraw(book, drawId);
+  if (draw.status !== 'issued' || !draw.issue) throw new DrawsError('draw_not_issued', { drawId });
+  const snapshot = draw.issue.snapshot;
+  if (!verifyPacket(snapshot)) throw new DrawsError('packet_digest_mismatch', { drawId });
+  return deepFreeze(structuredClone(snapshot));
+}

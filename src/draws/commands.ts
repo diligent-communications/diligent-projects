@@ -1,0 +1,182 @@
+import {
+  addContingencyRow,
+  applyPercentComplete,
+  createDraft,
+  fundContingency,
+  markLineDone,
+  removeContingencyRow,
+  removeDraft,
+  renameLine,
+  setCostOverride,
+  setLineAmount,
+  setManualCost,
+  setMarkup,
+  setTaxRate,
+} from './engine.ts';
+import { DrawsError, type Actor, type ContingencyRow, type DrawBook } from './model.ts';
+import { issueDraw, type InvoiceNumberFormatter } from './packet.ts';
+import { attachBill, detachBill, reassignBill, registerBill, rejectMatch, type BillInput } from './vendor-bills.ts';
+
+/**
+ * Every Draws write, as data. The app, the local API and agent routes all apply the same
+ * commands through `applyDrawCommand`, so validation and results never differ by caller.
+ */
+export type DrawCommand =
+  | { type: 'create_draft'; drawId: string }
+  | { type: 'remove_draft'; drawId: string }
+  | { type: 'set_tax_rate'; drawId: string; taxRateBps: number | null }
+  | { type: 'set_line_amount'; drawId: string; lineId: string; currentCents: number }
+  | { type: 'apply_percent_complete'; drawId: string; lineId: string; percentCompleteBps: number }
+  | { type: 'mark_line_done'; lineId: string; done: boolean }
+  | { type: 'set_manual_cost'; lineId: string; manualCostCents: number | null }
+  | { type: 'set_cost_override'; lineId: string; overrideCostCents: number | null }
+  | { type: 'set_markup'; lineId: string; markupBps: number | null }
+  | { type: 'rename_line'; lineId: string; label: string }
+  | { type: 'fund_contingency'; fundedCents: number | null }
+  | { type: 'add_contingency_row'; drawId: string; row: ContingencyRow }
+  | { type: 'remove_contingency_row'; drawId: string; rowId: string }
+  | { type: 'register_bill'; bill: BillInput; source: 'synthetic_feed' | 'manual_upload' }
+  | { type: 'attach_bill'; billId: string; lineId: string }
+  | { type: 'reassign_bill'; billId: string; lineId: string }
+  | { type: 'reject_bill_match'; billId: string; lineId: string }
+  | { type: 'detach_bill'; billId: string }
+  | { type: 'issue_draw'; drawId: string };
+
+export type DrawCommandType = DrawCommand['type'];
+
+export const drawCommandTypes: readonly DrawCommandType[] = [
+  'create_draft',
+  'remove_draft',
+  'set_tax_rate',
+  'set_line_amount',
+  'apply_percent_complete',
+  'mark_line_done',
+  'set_manual_cost',
+  'set_cost_override',
+  'set_markup',
+  'rename_line',
+  'fund_contingency',
+  'add_contingency_row',
+  'remove_contingency_row',
+  'register_bill',
+  'attach_bill',
+  'reassign_bill',
+  'reject_bill_match',
+  'detach_bill',
+  'issue_draw',
+];
+
+/** Facts the caller supplies for a command that needs them (only `issue_draw` today). */
+export type CommandContext = {
+  actor: Actor;
+  requestId: string;
+  now: string;
+  chargeId: string;
+  formatInvoiceNumber?: InvoiceNumberFormatter;
+};
+
+export function applyDrawCommand(book: DrawBook, command: DrawCommand, context: CommandContext): DrawBook {
+  switch (command.type) {
+    case 'create_draft':
+      return createDraft(book, command.drawId);
+    case 'remove_draft':
+      return removeDraft(book, command.drawId);
+    case 'set_tax_rate':
+      return setTaxRate(book, command.drawId, command.taxRateBps);
+    case 'set_line_amount':
+      return setLineAmount(book, command.drawId, command.lineId, command.currentCents);
+    case 'apply_percent_complete':
+      return applyPercentComplete(book, command.drawId, command.lineId, command.percentCompleteBps);
+    case 'mark_line_done':
+      return markLineDone(book, command.lineId, command.done === true);
+    case 'set_manual_cost':
+      return setManualCost(book, command.lineId, command.manualCostCents);
+    case 'set_cost_override':
+      return setCostOverride(book, command.lineId, command.overrideCostCents);
+    case 'set_markup':
+      return setMarkup(book, command.lineId, command.markupBps);
+    case 'rename_line':
+      return renameLine(book, command.lineId, command.label);
+    case 'fund_contingency':
+      return fundContingency(book, command.fundedCents);
+    case 'add_contingency_row':
+      return addContingencyRow(book, command.drawId, command.row);
+    case 'remove_contingency_row':
+      return removeContingencyRow(book, command.drawId, command.rowId);
+    case 'register_bill':
+      return registerBill(book, command.bill, command.source);
+    case 'attach_bill':
+      return attachBill(book, command.billId, command.lineId);
+    case 'reassign_bill':
+      return reassignBill(book, command.billId, command.lineId);
+    case 'reject_bill_match':
+      return rejectMatch(book, command.billId, command.lineId);
+    case 'detach_bill':
+      return detachBill(book, command.billId);
+    case 'issue_draw':
+      return issueDraw(book, {
+        drawId: command.drawId,
+        requestId: context.requestId,
+        chargeId: context.chargeId,
+        issuedAt: context.now,
+        actor: context.actor,
+        formatInvoiceNumber: context.formatInvoiceNumber,
+      });
+  }
+}
+
+/** Shape check for commands from untrusted callers (HTTP, CLI, MCP). Values are checked again by the engine. */
+export function parseDrawCommand(value: unknown): DrawCommand {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new DrawsError('command_invalid');
+  const type = (value as { type?: unknown }).type;
+  if (typeof type !== 'string' || !(drawCommandTypes as readonly string[]).includes(type)) {
+    throw new DrawsError('command_unknown', { type });
+  }
+  const record = value as Record<string, unknown>;
+  const strings: Record<string, string[]> = {
+    create_draft: ['drawId'],
+    remove_draft: ['drawId'],
+    set_tax_rate: ['drawId'],
+    set_line_amount: ['drawId', 'lineId'],
+    apply_percent_complete: ['drawId', 'lineId'],
+    mark_line_done: ['lineId'],
+    set_manual_cost: ['lineId'],
+    set_cost_override: ['lineId'],
+    set_markup: ['lineId'],
+    rename_line: ['lineId', 'label'],
+    add_contingency_row: ['drawId'],
+    remove_contingency_row: ['drawId', 'rowId'],
+    attach_bill: ['billId', 'lineId'],
+    reassign_bill: ['billId', 'lineId'],
+    reject_bill_match: ['billId', 'lineId'],
+    detach_bill: ['billId'],
+    issue_draw: ['drawId'],
+  };
+  for (const field of strings[type] ?? []) {
+    if (typeof record[field] !== 'string') throw new DrawsError('command_field_invalid', { field });
+  }
+  const numbers: Record<string, [string, boolean][]> = {
+    set_tax_rate: [['taxRateBps', true]],
+    set_line_amount: [['currentCents', false]],
+    apply_percent_complete: [['percentCompleteBps', false]],
+    set_manual_cost: [['manualCostCents', true]],
+    set_cost_override: [['overrideCostCents', true]],
+    set_markup: [['markupBps', true]],
+    fund_contingency: [['fundedCents', true]],
+  };
+  for (const [field, nullable] of numbers[type] ?? []) {
+    const fieldValue = record[field];
+    if (!(typeof fieldValue === 'number' || (nullable && fieldValue === null))) {
+      throw new DrawsError('command_field_invalid', { field });
+    }
+  }
+  if (type === 'mark_line_done' && typeof record.done !== 'boolean') throw new DrawsError('command_field_invalid', { field: 'done' });
+  if (type === 'add_contingency_row' && (!record.row || typeof record.row !== 'object')) {
+    throw new DrawsError('command_field_invalid', { field: 'row' });
+  }
+  if (type === 'register_bill') {
+    if (!record.bill || typeof record.bill !== 'object') throw new DrawsError('command_field_invalid', { field: 'bill' });
+    if (record.source !== 'synthetic_feed' && record.source !== 'manual_upload') throw new DrawsError('command_field_invalid', { field: 'source' });
+  }
+  return structuredClone(value) as DrawCommand;
+}
