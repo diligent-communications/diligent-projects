@@ -1,6 +1,7 @@
 import {
   addContingencyRow,
   applyPercentComplete,
+  assertBookComputable,
   createDraft,
   fundContingency,
   markLineDone,
@@ -75,7 +76,17 @@ export type CommandContext = {
   formatInvoiceNumber?: InvoiceNumberFormatter;
 };
 
+/**
+ * Apply one command and return the new book. The result is refused (`amount_out_of_range`) when any
+ * figure Draws shows would no longer fit, so nothing unreadable is ever saved.
+ */
 export function applyDrawCommand(book: DrawBook, command: DrawCommand, context: CommandContext): DrawBook {
+  const next = applyUnchecked(book, command, context);
+  assertBookComputable(next);
+  return next;
+}
+
+function applyUnchecked(book: DrawBook, command: DrawCommand, context: CommandContext): DrawBook {
   switch (command.type) {
     case 'create_draft':
       return createDraft(book, command.drawId);

@@ -1,6 +1,9 @@
 import { useState } from 'react';
 import type { DrawHelperRow } from './engine.ts';
-import { errorMessage, formatMoney, formatRate, parseMoney } from './model.ts';
+import { errorMessage, formatMoney, formatRate, parseMoney, parsePercent } from './model.ts';
+
+/** A commit handler may report a refusal (message) so the field shows it beside itself. */
+type Commit<T> = (value: T) => Promise<string | null> | void;
 
 type Props = {
   rows: DrawHelperRow[];
@@ -8,21 +11,25 @@ type Props = {
   locked: boolean;
   taxRateBps: number | null;
   onSelect: (lineId: string) => void;
-  onUseSuggestion: (lineId: string, cents: number) => void;
-  onOverride: (lineId: string, cents: number | null) => void;
-  onManualCost: (lineId: string, cents: number | null) => void;
+  onUseSuggestion: (lineId: string, cents: number) => unknown;
+  onOverride: (lineId: string, cents: number | null) => Promise<string | null> | void;
+  onManualCost: (lineId: string, cents: number | null) => Promise<string | null> | void;
+  onMarkup: (lineId: string, bps: number | null) => Promise<string | null> | void;
 };
 
 /**
  * Right-side Draw Helper. One tile per Draw line, keyed and ordered by stable line id, so it
  * follows the sheet. Each tile carries a color and a short text status; color is never alone.
  */
-export function DrawHelperPanel({ rows, selectedLineId, locked, taxRateBps, onSelect, onUseSuggestion, onOverride, onManualCost }: Props) {
+export function DrawHelperPanel({ rows, selectedLineId, locked, taxRateBps, onSelect, onUseSuggestion, onOverride, onManualCost, onMarkup }: Props) {
   return (
     <aside className="draw-helper" aria-label="Draw Helper">
       <header className="draw-helper-head">
         <p className="draws-eyebrow">Draw Helper</p>
-        <p className="draws-meta">Profit to date compares billing through this Draw with cost to date. Tax is shown separately{taxRateBps == null ? ' once a rate is chosen' : ` at ${formatRate(taxRateBps)}`}.</p>
+        <p className="draws-meta">
+          Status and profit to date compare billing through this Draw with actual cost to date. A cost override changes only the target and
+          suggestion. Suggested amounts are before tax; suggested tax and charge use {taxRateBps == null ? 'the tax rate once one is chosen' : formatRate(taxRateBps)}.
+        </p>
       </header>
       <ol className="draw-helper-list">
         {rows.map((row) => (
@@ -35,6 +42,7 @@ export function DrawHelperPanel({ rows, selectedLineId, locked, taxRateBps, onSe
             onUseSuggestion={onUseSuggestion}
             onOverride={onOverride}
             onManualCost={onManualCost}
+            onMarkup={onMarkup}
           />
         ))}
       </ol>
@@ -50,14 +58,16 @@ function HelperTile({
   onUseSuggestion,
   onOverride,
   onManualCost,
+  onMarkup,
 }: {
   row: DrawHelperRow;
   selected: boolean;
   locked: boolean;
   onSelect: (lineId: string) => void;
-  onUseSuggestion: (lineId: string, cents: number) => void;
-  onOverride: (lineId: string, cents: number | null) => void;
-  onManualCost: (lineId: string, cents: number | null) => void;
+  onUseSuggestion: Props['onUseSuggestion'];
+  onOverride: Props['onOverride'];
+  onManualCost: Props['onManualCost'];
+  onMarkup: Props['onMarkup'];
 }) {
   const overridden = row.overrideCostCents != null;
   const differs = row.differenceFromSuggestedCents != null && row.differenceFromSuggestedCents !== 0;
@@ -81,8 +91,18 @@ function HelperTile({
           <dd>{row.targetBeforeTaxCents == null ? 'Not calculated' : formatMoney(row.targetBeforeTaxCents)}</dd>
         </div>
         <div>
-          <dt>Suggested this Draw</dt>
+          <dt>Suggested this Draw (before tax)</dt>
           <dd>{row.suggestedBillCents == null ? 'Not calculated' : formatMoney(row.suggestedBillCents)}</dd>
+        </div>
+        <div>
+          <dt>Suggested tax</dt>
+          <dd>{row.suggestedBillCents == null ? 'Not calculated' : row.suggestedTaxCents == null ? 'Choose tax rate' : formatMoney(row.suggestedTaxCents)}</dd>
+        </div>
+        <div>
+          <dt>Suggested charge (with tax)</dt>
+          <dd data-suggested-charge-cents={row.suggestedCustomerChargeCents ?? undefined}>
+            {row.suggestedBillCents == null ? 'Not calculated' : row.suggestedCustomerChargeCents == null ? 'Choose tax rate' : formatMoney(row.suggestedCustomerChargeCents)}
+          </dd>
         </div>
         <div>
           <dt>Billed through this Draw</dt>
@@ -91,8 +111,10 @@ function HelperTile({
       </dl>
       {overridden ? (
         <p className="helper-note is-override">
-          Cost basis overridden to {formatMoney(row.overrideCostCents)} (recorded {formatMoney(row.recordedCostCents)})
-          {row.overrideEffectCents != null ? `; target changes by ${formatMoney(row.overrideEffectCents)}` : ''}.
+          Cost basis overridden to {formatMoney(row.overrideCostCents)} (actual recorded cost {formatMoney(row.recordedCostCents)})
+          {row.overrideEffectCents != null ? `; target changes by ${formatMoney(row.overrideEffectCents)}` : ''}
+          {row.basisProfitToDateCents != null ? `; profit on the override basis would read ${formatMoney(row.basisProfitToDateCents)}` : ''}. Status and profit to date
+          still use actual cost.
         </p>
       ) : null}
       {differs ? (
@@ -117,11 +139,11 @@ function HelperTile({
               <dd>{formatRate(row.markupBps)}</dd>
             </div>
             <div>
-              <dt>Suggested tax</dt>
-              <dd>{row.suggestedTaxCents == null ? 'Choose tax rate' : formatMoney(row.suggestedTaxCents)}</dd>
+              <dt>Target on actual cost</dt>
+              <dd>{row.recordedTargetBeforeTaxCents == null ? 'Not calculated' : formatMoney(row.recordedTargetBeforeTaxCents)}</dd>
             </div>
             <div>
-              <dt>Profit to date</dt>
+              <dt>Profit to date (actual cost)</dt>
               <dd>{row.profitToDateCents == null ? 'Not calculated' : formatMoney(row.profitToDateCents)}</dd>
             </div>
             <div>
@@ -147,10 +169,17 @@ function HelperTile({
               <MoneyField
                 key={`override-${row.overrideCostCents}`}
                 label="Override cost basis"
-                hint="Leave empty to use recorded cost."
+                hint="Changes the target and suggestion only. Leave empty to use recorded cost."
                 value={row.overrideCostCents}
                 current={row.overrideCostCents}
                 onCommit={(cents) => onOverride(row.lineId, cents)}
+              />
+              <PercentField
+                key={`markup-${row.markupBps}`}
+                label="Desired markup %"
+                hint="Used for the target. Leave empty for none (target not calculated)."
+                value={row.markupBps}
+                onCommit={(bps) => onMarkup(row.lineId, bps)}
               />
             </>
           ) : null}
@@ -171,23 +200,24 @@ export function MoneyField({
   hint?: string;
   value: number | null;
   current: number | null;
-  onCommit: (cents: number | null) => void;
+  onCommit: Commit<number | null>;
 }) {
   const initial = value == null ? '' : (value / 100).toFixed(2);
   const [text, setText] = useState(initial);
   const [error, setError] = useState<string | null>(null);
-  function commit() {
+  async function commit() {
+    let cents: number | null;
     try {
-      const cents = parseMoney(text);
-      if (cents === value) {
-        setError(null);
-        return;
-      }
-      onCommit(cents);
-      setError(null);
+      cents = parseMoney(text);
     } catch (caught) {
       setError(errorMessage(caught));
+      return;
     }
+    if (cents === value) {
+      setError(null);
+      return;
+    }
+    setError((await onCommit(cents)) ?? null);
   }
   return (
     <label className="draws-field">
@@ -196,11 +226,54 @@ export function MoneyField({
         inputMode="decimal"
         value={text}
         placeholder={current == null ? 'Not entered' : formatMoney(current)}
-        onChange={(event) => setText(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.key === 'Enter') commit();
+        onChange={(event) => {
+          setText(event.target.value);
+          setError(null);
         }}
-        onBlur={commit}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter') void commit();
+        }}
+        onBlur={() => void commit()}
+        aria-invalid={error ? true : undefined}
+      />
+      {hint ? <small>{hint}</small> : null}
+      {error ? <small className="draws-error" role="alert">{error}</small> : null}
+    </label>
+  );
+}
+
+export function PercentField({ label, hint, value, onCommit }: { label: string; hint?: string; value: number | null; onCommit: Commit<number | null> }) {
+  const [text, setText] = useState(value == null ? '' : String(value / 100));
+  const [error, setError] = useState<string | null>(null);
+  async function commit() {
+    let bps: number | null;
+    try {
+      bps = parsePercent(text, 1_000_000);
+    } catch (caught) {
+      setError(errorMessage(caught));
+      return;
+    }
+    if (bps === value) {
+      setError(null);
+      return;
+    }
+    setError((await onCommit(bps)) ?? null);
+  }
+  return (
+    <label className="draws-field">
+      <span>{label}</span>
+      <input
+        inputMode="decimal"
+        value={text}
+        placeholder={value == null ? 'Not set' : formatRate(value)}
+        onChange={(event) => {
+          setText(event.target.value);
+          setError(null);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter') void commit();
+        }}
+        onBlur={() => void commit()}
         aria-invalid={error ? true : undefined}
       />
       {hint ? <small>{hint}</small> : null}

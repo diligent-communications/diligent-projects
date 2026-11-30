@@ -1,17 +1,32 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { applyDrawCommand, type DrawCommand } from './commands.ts';
 import { syntheticDrawBook } from './fixtures.ts';
 import { DrawsError, formatMoney, type DrawBook } from './model.ts';
-import { groupLinesForPacket, packetDigest, reprintPacket, sha256Hex, syntheticPreviewInvoiceNumber, verifyPacket } from './packet.ts';
+import {
+  buildDraftPacketPreview,
+  checkedSum,
+  draftInvoicePlaceholder,
+  groupLinesForPacket,
+  packetDigest,
+  reprintPacket,
+  sha256Hex,
+  sha256HexBytes,
+  syntheticPreviewInvoiceNumber,
+  verifyPacket,
+  type DrawPacketView,
+} from './packet.ts';
 
 let sequence = 0;
 function run(book: DrawBook, ...commands: DrawCommand[]): DrawBook {
   return commands.reduce((current, command) => {
     sequence += 1;
     return applyDrawCommand(current, command, {
-      actor: { kind: 'agent', id: 'agent-synthetic' },
+      actor: { kind: 'agent', label: 'Synthetic agent' },
       requestId: `req-${sequence}`,
       now: '2026-11-30T12:00:00.000Z',
       chargeId: `chg-${sequence}`,
@@ -139,7 +154,7 @@ test('the invoice number formatter is pluggable and the default is a clear previ
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 1 },
   );
   const issued = applyDrawCommand(book, { type: 'issue_draw', drawId: 'd1' }, {
-    actor: { kind: 'person', id: 'p' },
+    actor: { kind: 'person' },
     requestId: 'r',
     now: '2026-11-30T00:00:00.000Z',
     chargeId: 'chg-custom',
@@ -147,4 +162,114 @@ test('the invoice number formatter is pluggable and the default is a clear previ
   });
   assert.equal(reprintPacket(issued, 'd1').invoiceNumber, 'TEST-1');
   assert.equal(issued.draws[0]?.issue?.actor.kind, 'person');
+});
+
+/* ---------------------------------------------------------------- review fixes */
+
+function reconciles(packet: DrawPacketView) {
+  const lines = packet.groups.flatMap((group) => group.lines);
+  const sum = (pick: (line: (typeof lines)[number]) => number) => lines.reduce((total, line) => total + pick(line), 0);
+  const { totals, contingency } = packet;
+  assert.equal(totals.fixedPrice.approvedCents, sum((line) => line.approvedCents));
+  assert.equal(totals.fixedPrice.priorCents, sum((line) => line.priorCents));
+  assert.equal(totals.fixedPrice.currentCents, sum((line) => line.currentCents));
+  assert.equal(totals.fixedPrice.remainingCents, sum((line) => line.remainingCents));
+  assert.equal(totals.contractCents, totals.fixedPrice.approvedCents + contingency.fundedCents);
+  assert.equal(contingency.currentCents, contingency.rows.reduce((total, row) => total + row.amountCents, 0));
+  assert.equal(contingency.remainingAfterCents, contingency.fundedCents - contingency.priorIssuedCents - contingency.currentCents);
+  assert.equal(totals.priorBilledBeforeTaxCents, totals.fixedPrice.priorCents + contingency.priorIssuedCents);
+  assert.equal(totals.subtotalCents, totals.fixedPrice.currentCents + contingency.currentCents);
+  assert.equal(totals.billedToDateBeforeTaxCents, totals.priorBilledBeforeTaxCents + totals.subtotalCents);
+  // The balance is exactly what is left on the lines plus what is left in the Contingency pool.
+  assert.equal(totals.balanceBeforeTaxCents, totals.fixedPrice.remainingCents + contingency.remainingAfterCents);
+  assert.equal(totals.balanceBeforeTaxCents, totals.contractCents - totals.billedToDateBeforeTaxCents);
+}
+
+test('every issued packet reconciles, including Contingency when this Draw has none', () => {
+  const first = run(
+    syntheticDrawBook(),
+    { type: 'create_draft', drawId: 'd1' },
+    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 },
+    { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-foundation', currentCents: 800_000 },
+    { type: 'issue_draw', drawId: 'd1' },
+  );
+  const one = reprintPacket(first, 'd1');
+  reconciles(one);
+  // First Draw of $8,000 with no Contingency rows: the $5,000 pool is still on the page.
+  assert.equal(one.totals.fixedPrice.remainingCents, 3_500_000);
+  assert.equal(one.contingency.fundedCents, 500_000);
+  assert.equal(one.contingency.remainingAfterCents, 500_000);
+  assert.equal(one.totals.contractCents, 4_300_000 + 500_000);
+  assert.equal(one.totals.balanceBeforeTaxCents, 4_000_000);
+
+  const later = run(
+    first,
+    { type: 'create_draft', drawId: 'd2' },
+    { type: 'set_tax_rate', drawId: 'd2', taxRateBps: 825 },
+    { type: 'add_contingency_row', drawId: 'd2', row: { rowId: 'c1', description: 'Rock removal', amountCents: 120_000, attributedLineId: 'ln-foundation', costCode: null } },
+    { type: 'issue_draw', drawId: 'd2' },
+    // A different draft holds Contingency; it never appears on an issued packet.
+    { type: 'create_draft', drawId: 'd3' },
+    { type: 'add_contingency_row', drawId: 'd3', row: { rowId: 'c2', description: 'Held', amountCents: 50_000, attributedLineId: null, costCode: null } },
+    { type: 'set_tax_rate', drawId: 'd3', taxRateBps: 0 },
+    { type: 'set_line_amount', drawId: 'd3', lineId: 'ln-walls', currentCents: 10_000 },
+    { type: 'issue_draw', drawId: 'd3' },
+  );
+  const two = reprintPacket(later, 'd2');
+  reconciles(two);
+  assert.equal(two.contingency.priorIssuedCents, 0);
+  assert.equal(two.contingency.remainingAfterCents, 380_000);
+  const three = reprintPacket(later, 'd3');
+  reconciles(three);
+  assert.equal(three.contingency.priorIssuedCents, 120_000);
+  assert.equal(three.contingency.currentCents, 50_000);
+  assert.equal(three.totals.priorBilledBeforeTaxCents, 800_000 + 120_000);
+  // The screen packet always renders the Contingency section and the contract figures.
+  const screen = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'DrawsScreen.tsx'), 'utf8');
+  const component = screen.slice(screen.indexOf('export function DrawPacket'));
+  assert.ok(!component.includes('contingency.rows.length > 0 ?'), 'Contingency is never hidden');
+  for (const field of ['totals.contractCents', 'totals.priorBilledBeforeTaxCents', 'contingency.priorIssuedCents', 'contingency.remainingAfterCents', 'totals.fixedPrice.remainingCents']) {
+    assert.ok(component.includes(field), field);
+  }
+});
+
+test('the draft preview is the same line-by-line packet, clearly not issued', () => {
+  const book = run(
+    syntheticDrawBook(),
+    { type: 'create_draft', drawId: 'd1' },
+    { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 300_000 },
+    { type: 'add_contingency_row', drawId: 'd1', row: { rowId: 'c1', description: 'Extra blocking', amountCents: 20_000, attributedLineId: 'ln-walls', costCode: '06-100' } },
+  );
+  const preview = buildDraftPacketPreview(book, 'd1');
+  reconciles(preview);
+  assert.equal(preview.digest, null);
+  assert.equal(preview.invoiceNumber, draftInvoicePlaceholder);
+  assert.equal(preview.drawNumber, 1);
+  assert.equal(preview.taxRateBps, null);
+  assert.equal(preview.totals.taxCents, null, 'missing tax is shown as missing, not $0');
+  assert.equal(preview.totals.customerChargeCents, null);
+  assert.deepEqual(preview.groups.map((group) => group.heading), ['Site work', 'Framing', 'Finishes']);
+  assert.equal(preview.contingency.rows[0]?.attributedLabel, 'Wall framing');
+
+  // Once a tax rate is chosen, the preview shows exactly what issue freezes.
+  const taxed = run(book, { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 825 });
+  const before = buildDraftPacketPreview(taxed, 'd1');
+  const issued = run(taxed, { type: 'issue_draw', drawId: 'd1' });
+  const frozen = reprintPacket(issued, 'd1');
+  const { digest: _d, invoiceNumber: _i, chargeId: _c, issuedAt: _a, ...previewFacts } = before;
+  const { digest: _fd, invoiceNumber: _fi, chargeId: _fc, issuedAt: _fa, ...frozenFacts } = frozen;
+  assert.deepEqual(previewFacts, frozenFacts);
+  assert.throws(() => buildDraftPacketPreview(issued, 'd1'), (error: unknown) => error instanceof DrawsError && error.code === 'draw_already_issued');
+});
+
+test('the byte SHA-256 used for uploaded bills matches node:crypto', () => {
+  for (const size of [0, 1, 55, 56, 64, 1000, 70_000]) {
+    const bytes = new Uint8Array(size).map((_value, index) => (index * 31 + 7) & 255);
+    assert.equal(sha256HexBytes(bytes), createHash('sha256').update(bytes).digest('hex'));
+  }
+});
+
+test('packet totals use checked sums', () => {
+  assert.equal(checkedSum([1, 2]), 3);
+  assert.throws(() => checkedSum([Number.MAX_SAFE_INTEGER, 1]), (error: unknown) => error instanceof DrawsError && error.code === 'amount_out_of_range');
 });

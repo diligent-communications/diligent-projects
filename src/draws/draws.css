@@ -405,16 +405,58 @@
 .packet-lines .col-item { width: 36%; }
 .packet-digest { margin: 0; color: var(--d-muted); font-size: 0.72rem; font-family: Consolas, monospace; }
 
+/* ------------------------------------------------------- pending and confirm */
+
+.draws-pending { display: block; color: var(--d-yellow); font-size: 0.78rem; font-weight: 600; }
+.draws-line-row.has-pending { background: var(--d-yellow-bg); }
+.draws-link {
+  border: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.draws-button.is-danger { border-color: var(--d-red); color: var(--d-red); font-weight: 650; }
+.draws-button:disabled { cursor: not-allowed; opacity: 0.7; }
+.confirm-inline,
+.issue-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--d-red);
+  background: var(--d-red-bg);
+}
+.issue-confirm p { margin: 0; flex: 1 1 20rem; }
+
+/* ------------------------------------------------------------- packet parts */
+
+.packet-preview-badge {
+  margin: 0;
+  padding: 6px 10px;
+  border: 2px dashed var(--d-yellow);
+  background: var(--d-yellow-bg);
+  color: var(--d-yellow);
+  font-weight: 700;
+}
+.draw-packet.is-preview { border-style: dashed; }
+.packet-lines tfoot th,
+.packet-lines tfoot td { font-weight: 700; border-top: 2px solid var(--d-ink); }
+
 /* ------------------------------------------------------------- responsive */
 
-@media (max-width: 1100px) {
+@media screen and (max-width: 1100px) {
   .draws-workspace { grid-template-columns: minmax(0, 1fr); }
   .draw-helper { position: static; max-height: none; }
   .draw-helper-list { grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); }
   .vendor-body { grid-template-columns: minmax(0, 1fr); }
 }
 
-@media (max-width: 900px) {
+/* Stacked phone and tablet layout is for screens only; printed packets keep the desktop table. */
+@media screen and (max-width: 900px) {
   .draws-table thead { display: none; }
   .draws-table,
   .draws-table tbody,
@@ -447,12 +489,12 @@
   .draws-table td.num input { text-align: left; min-height: 44px; }
 }
 
-@media (min-width: 701px) and (max-width: 900px) {
+@media screen and (min-width: 701px) and (max-width: 900px) {
   .draws-table tr.draws-line-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .draws-table tr.draws-line-row > th { grid-column: 1 / -1; }
 }
 
-@media (max-width: 700px) {
+@media screen and (max-width: 700px) {
   .draws-screen { padding: 10px; }
   .draws-tabs { margin-left: 0; }
   .draws-screen input,
@@ -466,7 +508,19 @@
 }
 
 @media print {
-  .draws-toolbar, .draw-helper, .vendor-panel, .contingency-form, .issue-row { display: none !important; }
-  .draws-screen { padding: 0; max-width: none; }
-  .draw-packet { border: 0; padding: 0; }
+  @page { size: letter; margin: 0.75in; }
+  /* A reprint shows only the frozen packet: no live Contingency balance, draft holds, tools or messages. */
+  .draws-header, .draws-toolbar, .draws-error.is-banner, .draw-helper, .vendor-panel, .contingency-form, .issue-row { display: none !important; }
+  .draws-screen { padding: 0; max-width: none; background: none; }
+  .draw-packet { border: 0; padding: 0; max-width: none; }
+  .draws-table { display: table; width: 100%; }
+  .draws-table thead { display: table-header-group; }
+  .draws-table tbody { display: table-row-group; }
+  .draws-table tfoot { display: table-footer-group; }
+  .draws-table tr { display: table-row; }
+  .draws-table th,
+  .draws-table td { display: table-cell; width: auto; }
+  .draws-table th::before,
+  .draws-table td::before { content: none; }
+  .draws-table tr { break-inside: avoid; }
 }

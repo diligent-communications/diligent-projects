@@ -5,7 +5,8 @@
  * `null` always means "not entered"; it is never treated as zero.
  */
 
-export type Actor = { kind: 'person' | 'agent'; id: string };
+/** Who made a change. Same shape as the shared operation catalog: a kind and an optional display label. */
+export type Actor = { kind: 'person' | 'agent'; label?: string };
 
 export type DrawCategory = { categoryId: string; name: string };
 
@@ -62,6 +63,12 @@ export type Draw = {
 
 export type VendorBillSource = 'synthetic_feed' | 'manual_upload';
 
+/** The uploaded file behind a manual bill. Its bytes are kept by SHA-256 in the bill document store. */
+export type BillDocument = { fileName: string; mediaType: string; byteLength: number; sha256: string };
+
+/** Largest bill file Draws keeps (same limit as job documents). */
+export const maxBillDocumentBytes = 8 * 1024 * 1024;
+
 export type VendorBill = {
   billId: string;
   vendorLabel: string;
@@ -71,6 +78,8 @@ export type VendorBill = {
   costCode: string | null;
   source: VendorBillSource;
   documentSha256: string | null;
+  /** File name, type and size of the uploaded copy, when there is one. */
+  document: BillDocument | null;
   /** The Draw Helper line this cost is counted against, or null while unresolved. */
   attachedLineId: string | null;
   /** Lines the user said this bill does not belong to; never suggested again. */
@@ -133,7 +142,12 @@ export type DrawPacketSnapshot = {
     rows: PacketContingencyRow[];
   };
   totals: {
+    /** Fixed-price columns summed over every line: approved, prior, this Draw and remaining. */
+    fixedPrice: { approvedCents: number; priorCents: number; currentCents: number; remainingCents: number };
+    /** Fixed-price approved total plus the funded Contingency pool. */
     contractCents: number;
+    /** Fixed-price and Contingency billing on earlier issued Draws, before tax. */
+    priorBilledBeforeTaxCents: number;
     fixedPriceCurrentCents: number;
     contingencyCurrentCents: number;
     subtotalCents: number;
@@ -155,6 +169,20 @@ export class DrawsError extends Error {
     this.code = code;
     this.details = details;
   }
+}
+
+/** Add whole-cent amounts, refusing any total Draws cannot hold exactly. */
+export function checkedSum(values: Iterable<number>): number {
+  let total = 0;
+  for (const value of values) {
+    total += value;
+    if (!Number.isSafeInteger(total)) throw new DrawsError('amount_out_of_range');
+  }
+  return total;
+}
+
+export function checkedAdd(...values: number[]): number {
+  return checkedSum(values);
 }
 
 export function isWholeCents(value: unknown): value is number {
@@ -217,23 +245,78 @@ const messages: Record<string, string> = {
   contingency_overdraw: 'This would spend more Contingency than is left in the pool.',
   contingency_not_funded: 'Fund the Contingency category before adding Contingency rows.',
   contingency_funding_below_use: 'Contingency cannot be funded below what is already issued or reserved.',
+  contingency_amount_zero: 'A Contingency charge must be more than $0.00.',
+  contingency_row_exists: 'That Contingency row already exists.',
+  unknown_contingency_row: 'That Contingency row does not exist.',
   tax_rate_missing: 'Choose a tax rate (0% is allowed) before issuing this Draw.',
+  tax_rate_out_of_range: 'Enter a tax rate from 0 to 100 percent, with up to two decimals.',
   draw_issued_locked: 'This Draw is issued and cannot be changed.',
   draw_already_issued: 'This Draw was already issued.',
+  draw_not_issued: 'This Draw has not been issued yet, so there is no issued packet.',
   draw_empty: 'This Draw has nothing to bill.',
+  draw_exists: 'A Draw with that ID already exists.',
+  percent_complete_stale: 'A percent-complete amount was figured before a later Draw was issued. Enter the percent again to recalculate it.',
+  pending_edits: 'Finish or fix the highlighted edits before issuing.',
   unknown_draw: 'That Draw does not exist.',
   unknown_line: 'That line does not exist.',
   unknown_bill: 'That vendor bill does not exist.',
+  unknown_job: 'That job has no Draw book.',
   bill_already_attached: 'That bill is already counted on a line.',
+  bill_not_attached: 'That bill is not attached to a line yet.',
+  bill_field_required: 'Enter the vendor, bill number and amount.',
+  bill_field_invalid: 'A bill field has the wrong kind of value.',
   duplicate_bill: 'That bill is already in the invoice lookup. Attach the existing copy instead.',
+  document_digest_invalid: 'The file fingerprint must be a 64-character SHA-256.',
+  document_digest_mismatch: 'The file did not match its fingerprint. It was not added.',
+  document_empty: 'File is empty (0 bytes). Choose a non-empty file.',
+  document_too_large: 'This file is over 8 MB. It was not added.',
+  document_invalid: 'The file details are missing or not valid.',
+  document_write_unverified: 'The file could not be saved and read back. It was not added.',
+  unknown_document: 'That bill file is not stored.',
   money_not_whole_cents: 'Enter dollars and cents, like 1250.00.',
+  money_required: 'Enter an amount.',
   percent_not_whole_bps: 'Enter a percent with up to two decimals.',
   percent_out_of_range: 'Percent complete must be between 0 and 100.',
+  markup_not_whole_bps: 'Enter a markup percent with up to two decimals.',
   description_required: 'Describe the Contingency charge.',
-  amount_out_of_range: 'This amount is outside the range Draws can store.',
+  cost_code_invalid: 'The cost code must be text.',
+  label_required: 'Enter a name for the line.',
+  amount_out_of_range: 'This amount is outside the range Draws can store. Nothing was saved.',
+  packet_digest_mismatch: 'This issued packet no longer matches its fingerprint, so it is not shown. Contact support before reprinting.',
+  invoice_number_missing: 'An invoice number could not be assigned. Nothing was issued.',
+  invalid_id: 'An ID has characters IDs do not allow.',
+  book_exists: 'This job already has a Draw book.',
+  book_invalid: 'The Draw book is not valid.',
+  book_field_invalid: 'The Draw book has a missing or invalid field.',
+  book_duplicate_id: 'The Draw book lists the same ID twice.',
+  book_unknown_category: 'A line refers to a category the book does not have.',
+  book_not_new: 'A new Draw book cannot carry Draws or bills.',
+  book_job_mismatch: 'The Draw book is for a different job.',
+  command_invalid: 'That change is not valid.',
+  command_unknown: 'That change is not one Draws supports.',
+  command_field_invalid: 'That change is missing a value or has the wrong kind of value.',
+  invalid_input: 'The request has a missing, unknown or invalid field.',
+  invalid_actor: 'The request must say whether a person or an agent made it.',
+  unknown_operation: 'There is no Draws operation with that name.',
+  base_revision_required: 'Read the Draw book first and send the revision your change is based on.',
+  stale_base_revision: 'Someone saved a newer version of these Draws. Nothing was saved. Reload and make the change again.',
+  request_id_reused: 'This request ID was already used for a different change. Nothing was saved.',
+  store_damaged: 'The Draws store could not be read. It was not replaced.',
+  server_unreachable: 'The server did not answer. Nothing was confirmed as saved.',
 };
 
+/** Plain-language text for an error code. Unknown codes get a general message, never the raw code. */
+export function messageForCode(code: string): string {
+  return messages[code] ?? 'That change could not be made. Nothing was saved.';
+}
+
+/** True when a code has its own message (used to check every code the engine can raise). */
+export function hasMessage(code: string): boolean {
+  return Object.hasOwn(messages, code);
+}
+
+
 export function errorMessage(error: unknown): string {
-  if (error instanceof DrawsError) return messages[error.code] ?? error.code;
+  if (error instanceof DrawsError) return messageForCode(error.code);
   return error instanceof Error ? error.message : String(error);
 }

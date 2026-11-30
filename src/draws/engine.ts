@@ -1,5 +1,7 @@
 import {
   applyBps,
+  checkedAdd,
+  checkedSum,
   DrawsError,
   isBps,
   isWholeCents,
@@ -40,7 +42,7 @@ export function entryCents(draw: Draw, lineId: string): number {
 }
 
 function contingencyCents(draw: Draw): number {
-  return draw.contingencyRows.reduce((sum, row) => sum + row.amountCents, 0);
+  return checkedSum(draw.contingencyRows.map((row) => row.amountCents));
 }
 
 /* ------------------------------------------------------------------ ledger */
@@ -50,7 +52,7 @@ export function priorBilledCents(book: DrawBook, lineId: string, beforeDrawNumbe
   let total = 0;
   for (const draw of issuedDraws(book)) {
     if ((draw.issue?.drawNumber ?? 0) >= beforeDrawNumber) continue;
-    total += entryCents(draw, lineId);
+    total = checkedAdd(total, entryCents(draw, lineId));
   }
   return total;
 }
@@ -73,8 +75,8 @@ export function contingencyLedger(book: DrawBook): ContingencyLedger {
   let reservedDraftCents = 0;
   for (const draw of book.draws) {
     const cents = contingencyCents(draw);
-    if (draw.status === 'issued') issuedCents += cents;
-    else reservedDraftCents += cents;
+    if (draw.status === 'issued') issuedCents = checkedAdd(issuedCents, cents);
+    else reservedDraftCents = checkedAdd(reservedDraftCents, cents);
   }
   const funded = book.contingency.fundedCents;
   return {
@@ -91,7 +93,7 @@ export function recordedCostCents(book: DrawBook, lineId: string): number | null
   const line = findLine(book, lineId);
   const bills = book.bills.filter((bill) => bill.attachedLineId === lineId);
   if (line.manualCostCents == null && bills.length === 0) return null;
-  return (line.manualCostCents ?? 0) + bills.reduce((sum, bill) => sum + bill.amountCents, 0);
+  return checkedSum([line.manualCostCents ?? 0, ...bills.map((bill) => bill.amountCents)]);
 }
 
 /* --------------------------------------------------------------- Draw Helper */
@@ -123,6 +125,19 @@ export function percentCompleteSuggestionCents(approvedCents: number, percentCom
   return Math.max(0, applyBps(approvedCents, percentCompleteBps) - priorCents);
 }
 
+/**
+ * True when a draft entry was figured from a percent complete but no longer equals
+ * approved × percent − prior billing, because another Draw was issued after it was entered.
+ */
+export function percentCompleteIsStale(book: DrawBook, drawId: string, lineId: string): boolean {
+  const draw = findDraw(book, drawId);
+  if (draw.status !== 'draft') return false;
+  const entry = draw.entries.find((item) => item.lineId === lineId);
+  if (!entry || entry.percentCompleteBps == null) return false;
+  const line = findLine(book, lineId);
+  return percentCompleteSuggestionCents(line.approvedCents, entry.percentCompleteBps, priorBilledCents(book, lineId)) !== entry.currentCents;
+}
+
 export type DrawHelperRow = {
   lineId: string;
   categoryId: string;
@@ -134,13 +149,19 @@ export type DrawHelperRow = {
   toDateCents: number;
   unusedAllowanceCents: number;
   percentCompleteBps: number | null;
+  /** The percent-complete amount was figured before a later Draw was issued; issue is blocked until it is entered again. */
+  percentCompleteStale: boolean;
   /** Hand-entered part of the recorded cost; attached vendor bills make up the rest. */
   manualCostCents: number | null;
   recordedCostCents: number | null;
   overrideCostCents: number | null;
+  /** Cost used for the target and suggestion: the override when there is one, otherwise recorded cost. */
   basisCostCents: number | null;
   markupBps: number | null;
+  /** Target from the calculation basis (override or recorded cost). Drives the suggestion. */
   targetBeforeTaxCents: number | null;
+  /** Target from actual recorded cost. Drives the status, so an override never hides a loss. */
+  recordedTargetBeforeTaxCents: number | null;
   suggestedBillCents: number | null;
   suggestedTaxCents: number | null;
   suggestedCustomerChargeCents: number | null;
@@ -148,7 +169,11 @@ export type DrawHelperRow = {
   differenceFromSuggestedCents: number | null;
   /** Target with the override basis minus target with the recorded cost; null without both. */
   overrideEffectCents: number | null;
+  /** Billing through this Draw minus actual recorded cost. An override never changes it. */
   profitToDateCents: number | null;
+  /** Billing through this Draw minus the override basis; null without an override. Shown only as the override's effect. */
+  basisProfitToDateCents: number | null;
+  /** Green, Yellow, Red or Gray from billing against actual recorded cost and its target. */
   status: ProfitStatus;
 };
 
@@ -159,7 +184,7 @@ export function drawHelperRow(book: DrawBook, drawId: string, lineId: string): D
     ? priorBilledCents(book, lineId, draw.issue.drawNumber)
     : priorBilledCents(book, lineId);
   const actual = entryCents(draw, lineId);
-  const toDate = prior + actual;
+  const toDate = checkedAdd(prior, actual);
   const recorded = recordedCostCents(book, lineId);
   const basis = line.overrideCostCents ?? recorded;
   const target = targetBeforeTaxCents(basis, line.markupBps);
@@ -177,19 +202,22 @@ export function drawHelperRow(book: DrawBook, drawId: string, lineId: string): D
     toDateCents: toDate,
     unusedAllowanceCents: line.approvedCents - toDate,
     percentCompleteBps: draw.entries.find((entry) => entry.lineId === lineId)?.percentCompleteBps ?? null,
+    percentCompleteStale: percentCompleteIsStale(book, drawId, lineId),
     manualCostCents: line.manualCostCents,
     recordedCostCents: recorded,
     overrideCostCents: line.overrideCostCents,
     basisCostCents: basis,
     markupBps: line.markupBps,
     targetBeforeTaxCents: target,
+    recordedTargetBeforeTaxCents: recordedTarget,
     suggestedBillCents: suggested,
     suggestedTaxCents: suggestedTax,
-    suggestedCustomerChargeCents: suggested == null || suggestedTax == null ? null : suggested + suggestedTax,
+    suggestedCustomerChargeCents: suggested == null || suggestedTax == null ? null : checkedAdd(suggested, suggestedTax),
     differenceFromSuggestedCents: suggested == null ? null : actual - suggested,
     overrideEffectCents: line.overrideCostCents != null && recordedTarget != null && target != null ? target - recordedTarget : null,
-    profitToDateCents: basis == null ? null : toDate - basis,
-    status: profitStatus(toDate, basis, target),
+    profitToDateCents: recorded == null ? null : toDate - recorded,
+    basisProfitToDateCents: line.overrideCostCents == null ? null : toDate - line.overrideCostCents,
+    status: profitStatus(toDate, recorded, recordedTarget),
   };
 }
 
@@ -210,9 +238,9 @@ export type DrawTotals = {
 
 export function drawTotals(book: DrawBook, drawId: string): DrawTotals {
   const draw = findDraw(book, drawId);
-  const fixedPriceCents = draw.entries.reduce((sum, entry) => sum + entry.currentCents, 0);
+  const fixedPriceCents = checkedSum(draw.entries.map((entry) => entry.currentCents));
   const contingency = contingencyCents(draw);
-  const subtotal = fixedPriceCents + contingency;
+  const subtotal = checkedAdd(fixedPriceCents, contingency);
   const tax = draw.taxRateBps == null ? null : applyBps(subtotal, draw.taxRateBps);
   return {
     fixedPriceCents,
@@ -220,7 +248,7 @@ export function drawTotals(book: DrawBook, drawId: string): DrawTotals {
     subtotalCents: subtotal,
     taxRateBps: draw.taxRateBps,
     taxCents: tax,
-    customerChargeCents: tax == null ? null : subtotal + tax,
+    customerChargeCents: tax == null ? null : checkedAdd(subtotal, tax),
   };
 }
 
@@ -238,6 +266,7 @@ export function issueBlockers(book: DrawBook, drawId: string): string[] {
       break;
     }
   }
+  if (draw.entries.some((entry) => percentCompleteIsStale(book, drawId, entry.lineId))) blockers.push('percent_complete_stale');
   const ledger = contingencyLedger(book);
   if (contingencyCents(draw) > 0) {
     if (ledger.fundedCents == null) blockers.push('contingency_not_funded');
@@ -336,9 +365,19 @@ export function markLineDone(book: DrawBook, lineId: string, done: boolean): Dra
   return next;
 }
 
+/**
+ * Refuse a cost Draws could not turn into a target: `cost × (100% + markup)` must stay a safe integer.
+ * Checked when the value is written, so a typo can never be saved and then break every read.
+ */
+export function assertCostInRange(costCents: number | null, markupBps: number | null) {
+  if (costCents == null) return;
+  applyBps(costCents, 10000 + (markupBps ?? 0));
+}
+
 export function setManualCost(book: DrawBook, lineId: string, manualCostCents: number | null): DrawBook {
   if (manualCostCents !== null) requireCents(manualCostCents);
-  findLine(book, lineId);
+  const line = findLine(book, lineId);
+  assertCostInRange(manualCostCents, line.markupBps);
   const next = cloneBook(book);
   findLine(next, lineId).manualCostCents = manualCostCents;
   return next;
@@ -346,7 +385,8 @@ export function setManualCost(book: DrawBook, lineId: string, manualCostCents: n
 
 export function setCostOverride(book: DrawBook, lineId: string, overrideCostCents: number | null): DrawBook {
   if (overrideCostCents !== null) requireCents(overrideCostCents);
-  findLine(book, lineId);
+  const line = findLine(book, lineId);
+  assertCostInRange(overrideCostCents, line.markupBps);
   const next = cloneBook(book);
   findLine(next, lineId).overrideCostCents = overrideCostCents;
   return next;
@@ -354,7 +394,9 @@ export function setCostOverride(book: DrawBook, lineId: string, overrideCostCent
 
 export function setMarkup(book: DrawBook, lineId: string, markupBps: number | null): DrawBook {
   if (markupBps !== null && !isBps(markupBps)) throw new DrawsError('markup_not_whole_bps');
-  findLine(book, lineId);
+  const line = findLine(book, lineId);
+  assertCostInRange(line.overrideCostCents, markupBps);
+  assertCostInRange(line.manualCostCents, markupBps);
   const next = cloneBook(book);
   findLine(next, lineId).markupBps = markupBps;
   return next;
@@ -432,6 +474,29 @@ export function removeDraft(book: DrawBook, drawId: string): DrawBook {
   return next;
 }
 
+/* ------------------------------------------------------------ range check */
+
+/**
+ * Compute every figure Draws shows for this book: each line's recorded cost and targets, every
+ * Draw's Helper rows and totals, the Contingency ledger and the contract total. Throws
+ * `amount_out_of_range` when any of them could not be held exactly, so a write that would make the
+ * book unreadable is refused before it is saved.
+ */
+export function assertBookComputable(book: DrawBook): void {
+  for (const line of book.lines) {
+    const recorded = recordedCostCents(book, line.lineId);
+    assertCostInRange(recorded, line.markupBps);
+    assertCostInRange(line.overrideCostCents, line.markupBps);
+  }
+  contingencyLedger(book);
+  checkedAdd(checkedSum(book.lines.map((line) => line.approvedCents)), book.contingency.fundedCents ?? 0);
+  checkedSum(book.bills.map((bill) => bill.amountCents));
+  for (const draw of book.draws) {
+    drawTotals(book, draw.drawId);
+    drawHelperRows(book, draw.drawId);
+  }
+}
+
 /* ------------------------------------------------------------------ new book */
 
 /**
@@ -477,7 +542,7 @@ export function parseNewBook(value: unknown): DrawBook {
   const funded = input.contingency?.fundedCents ?? null;
   if (funded !== null) requireCents(funded);
   if ((input.draws?.length ?? 0) > 0 || (input.bills?.length ?? 0) > 0) throw new DrawsError('book_not_new');
-  return {
+  const book: DrawBook = {
     jobId,
     customerLabel,
     jobLabel,
@@ -487,4 +552,6 @@ export function parseNewBook(value: unknown): DrawBook {
     draws: [],
     bills: [],
   };
+  assertBookComputable(book);
+  return book;
 }

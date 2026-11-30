@@ -1,5 +1,5 @@
 import { findLine } from './engine.ts';
-import { DrawsError, isWholeCents, type DrawBook, type VendorBill, type VendorBillSource } from './model.ts';
+import { applyBps, checkedSum, DrawsError, isWholeCents, maxBillDocumentBytes, type BillDocument, type DrawBook, type VendorBill, type VendorBillSource } from './model.ts';
 
 /**
  * Vendor bills are job costs. Each bill lives once in the book's invoice lookup and is counted
@@ -14,6 +14,8 @@ export type BillInput = {
   amountCents: number;
   costCode?: string | null;
   documentSha256?: string | null;
+  /** File name, type and size of the uploaded copy. Its `sha256` must equal `documentSha256`. */
+  document?: BillDocument | null;
 };
 
 export type MatchSuggestion = { lineId: string; label: string; score: number; reasons: string[] };
@@ -36,45 +38,99 @@ function words(text: string): Set<string> {
   );
 }
 
+/**
+ * Comparison key for a vendor name or bill number: case, spaces and punctuation are ignored, so
+ * `SL-1001`, `sl 1001` and `SL1001` from the same vendor are the same bill.
+ */
+export function billKey(text: string): string {
+  return text.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
 /** The existing indexed bill that is the same document or the same vendor bill number, if any. */
-export function duplicateOf(book: DrawBook, input: BillInput): VendorBill | null {
+export function duplicateOf(book: DrawBook, input: Pick<BillInput, 'billId' | 'vendorLabel' | 'billNumber' | 'documentSha256'>): VendorBill | null {
   const sha = input.documentSha256 ?? null;
+  const vendor = billKey(input.vendorLabel);
+  const number = billKey(input.billNumber);
   return (
     book.bills.find(
       (bill) =>
         bill.billId === input.billId ||
         (sha != null && bill.documentSha256 === sha) ||
-        (normalized(bill.vendorLabel) === normalized(input.vendorLabel) && normalized(bill.billNumber) === normalized(input.billNumber)),
+        (billKey(bill.vendorLabel) === vendor && billKey(bill.billNumber) === number),
     ) ?? null
   );
 }
 
+const sha256Pattern = /^[0-9a-f]{64}$/;
+
+function requiredText(input: Record<string, unknown>, field: string, max = 200): string {
+  const value = input[field];
+  if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) throw new DrawsError('bill_field_required', { field });
+  if (typeof value !== 'string' || value.length > max) throw new DrawsError('bill_field_invalid', { field });
+  return value.trim();
+}
+
+function optionalText(input: Record<string, unknown>, field: string, max: number): string | null {
+  const value = input[field];
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string' || value.length > max) throw new DrawsError('bill_field_invalid', { field });
+  return value.trim() === '' ? null : value.trim();
+}
+
+function parseDocument(value: unknown, sha: string | null): BillDocument | null {
+  if (value === undefined || value === null) return null;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new DrawsError('document_invalid');
+  const record = value as Record<string, unknown>;
+  const fileName = record.fileName;
+  const mediaType = record.mediaType;
+  const byteLength = record.byteLength;
+  const digest = record.sha256;
+  if (typeof fileName !== 'string' || fileName.trim() === '' || fileName.length > 255) throw new DrawsError('document_invalid', { field: 'fileName' });
+  if (typeof mediaType !== 'string' || mediaType.length > 120) throw new DrawsError('document_invalid', { field: 'mediaType' });
+  if (typeof byteLength !== 'number' || !Number.isSafeInteger(byteLength)) throw new DrawsError('document_invalid', { field: 'byteLength' });
+  if (byteLength <= 0) throw new DrawsError('document_empty');
+  if (byteLength > maxBillDocumentBytes) throw new DrawsError('document_too_large');
+  if (typeof digest !== 'string' || !sha256Pattern.test(digest)) throw new DrawsError('document_digest_invalid');
+  if (sha !== digest) throw new DrawsError('document_digest_mismatch');
+  return { fileName: fileName.trim(), mediaType, byteLength, sha256: digest };
+}
+
 /**
  * Index a bill from the synthetic feed or a manual upload so later lookups find it.
+ * Every field is type-checked before it is used, so a wrong value is refused with a code, never a crash.
  * A bill already in the lookup is refused with its existing id; attach that copy instead.
  */
-export function registerBill(book: DrawBook, input: BillInput, source: VendorBillSource): DrawBook {
-  for (const [key, value] of [
-    ['billId', input.billId],
-    ['vendorLabel', input.vendorLabel],
-    ['billNumber', input.billNumber],
-  ] as const) {
-    if (typeof value !== 'string' || value.trim() === '' || value.length > 200) throw new DrawsError('bill_field_required', { field: key });
-  }
+export function registerBill(book: DrawBook, raw: BillInput, source: VendorBillSource): DrawBook {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new DrawsError('bill_field_invalid', { field: 'bill' });
+  if (source !== 'synthetic_feed' && source !== 'manual_upload') throw new DrawsError('bill_field_invalid', { field: 'source' });
+  const input = raw as unknown as Record<string, unknown>;
+  const billId = requiredText(input, 'billId', 80);
+  const vendorLabel = requiredText(input, 'vendorLabel');
+  const billNumber = requiredText(input, 'billNumber');
+  if (input.amountCents === undefined || input.amountCents === null) throw new DrawsError('bill_field_required', { field: 'amountCents' });
   if (!isWholeCents(input.amountCents)) throw new DrawsError('money_not_whole_cents');
-  if (input.documentSha256 != null && !/^[0-9a-f]{64}$/.test(input.documentSha256)) throw new DrawsError('document_digest_invalid');
-  const existing = duplicateOf(book, input);
+  const amountCents = input.amountCents;
+  // A bill is a cost: refuse one too large to ever turn into a target, before it is saved.
+  applyBps(amountCents, 10000);
+  const description = optionalText(input, 'description', 500) ?? '';
+  const costCode = optionalText(input, 'costCode', 80);
+  const shaValue = input.documentSha256;
+  if (shaValue !== undefined && shaValue !== null && (typeof shaValue !== 'string' || !sha256Pattern.test(shaValue))) throw new DrawsError('document_digest_invalid');
+  const documentSha256 = typeof shaValue === 'string' ? shaValue : null;
+  const document = parseDocument(input.document, documentSha256);
+  const existing = duplicateOf(book, { billId, vendorLabel, billNumber, documentSha256 });
   if (existing) throw new DrawsError('duplicate_bill', { existingBillId: existing.billId });
   const next = structuredClone(book);
   next.bills.push({
-    billId: input.billId.trim(),
-    vendorLabel: input.vendorLabel.trim(),
-    billNumber: input.billNumber.trim(),
-    description: (input.description ?? '').trim(),
-    amountCents: input.amountCents,
-    costCode: input.costCode?.trim() ? input.costCode.trim() : null,
+    billId,
+    vendorLabel,
+    billNumber,
+    description,
+    amountCents,
+    costCode,
     source,
-    documentSha256: input.documentSha256 ?? null,
+    documentSha256,
+    document,
     attachedLineId: null,
     rejectedLineIds: [],
   });
@@ -164,5 +220,5 @@ export function detachBill(book: DrawBook, billId: string): DrawBook {
 /** Costs not yet counted on any line. They stay visible until resolved. */
 export function unresolvedBills(book: DrawBook): { bills: VendorBill[]; totalCents: number } {
   const bills = book.bills.filter((bill) => bill.attachedLineId == null);
-  return { bills, totalCents: bills.reduce((sum, bill) => sum + bill.amountCents, 0) };
+  return { bills, totalCents: checkedSum(bills.map((bill) => bill.amountCents)) };
 }
