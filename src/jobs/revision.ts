@@ -67,8 +67,14 @@ export type PendingWrite = {
 
 export type TabNotice = {
   localRevision: number;
+  /** API revision the compared copy was synced to. Absent on older records. */
+  baseRevision?: number | null;
   snapshot: JobSnapshot;
 };
+
+export function tabNoticeFor(stored: LocalRecord): TabNotice {
+  return { localRevision: stored.localRevision, baseRevision: stored.baseRevision, snapshot: structuredClone(stored.snapshot) };
+}
 
 export type LocalConflict = {
   serverRevision: number;
@@ -181,8 +187,13 @@ export function adoptOrConflict(local: LocalRecord, server: { revision: number; 
 export function keepTabCopy(record: LocalRecord): LocalRecord {
   if (!record.tabNotice) return keepBrowserCopy(record);
   const compared = record.tabNotice.localRevision;
+  // The user chose this copy over the compared one, so it builds on the API revision that copy was synced to.
+  // A later API revision still conflicts when this copy is sent.
+  const comparedBase = record.tabNotice.baseRevision ?? null;
+  const baseRevision = comparedBase != null && comparedBase > (record.baseRevision ?? -1) ? comparedBase : record.baseRevision;
   return {
     ...record,
+    baseRevision,
     tabNotice: null,
     expectedStoredRevision: compared,
     stored: false,
@@ -259,20 +270,30 @@ export function storedRevisionSeen(live: LocalRecord): number {
   return live.expectedStoredRevision ?? -1;
 }
 
-export function shouldLoadBroadcast(live: LocalRecord, announcedRevision: number): boolean {
-  return announcedRevision > storedRevisionSeen(live);
+/** API revision of the stored copy this tab has already accounted for. */
+function storedBaseSeen(live: LocalRecord): number {
+  if (live.tabNotice) return live.tabNotice.baseRevision ?? -1;
+  return live.baseRevision ?? -1;
+}
+
+/** Load a newer stored copy, or the same copy once its save to the API was acknowledged. */
+export function shouldLoadBroadcast(live: LocalRecord, announcedRevision: number, announcedBase?: number | null): boolean {
+  const seen = storedRevisionSeen(live);
+  if (announcedRevision > seen) return true;
+  return announcedRevision === seen && announcedBase != null && announcedBase > storedBaseSeen(live);
 }
 
 export function adoptTabRecord(live: LocalRecord, stored: LocalRecord): LocalRecord {
+  const baseAhead = (stored.baseRevision ?? -1) > storedBaseSeen(live);
   if (live.stored && !live.browserSaveError && !live.tabNotice) {
-    if (stored.localRevision <= live.localRevision) return live;
+    if (stored.localRevision < live.localRevision) return live;
+    if (stored.localRevision === live.localRevision && !baseAhead) return live;
     return stored;
   }
-  if (stored.localRevision <= storedRevisionSeen(live)) return live;
-  return {
-    ...live,
-    tabNotice: { localRevision: stored.localRevision, snapshot: structuredClone(stored.snapshot) },
-  };
+  const seen = storedRevisionSeen(live);
+  if (stored.localRevision < seen) return live;
+  if (stored.localRevision === seen && !(live.tabNotice && baseAhead)) return live;
+  return { ...live, tabNotice: tabNoticeFor(stored) };
 }
 
 export type RecoveryPanel = {

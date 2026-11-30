@@ -1,5 +1,5 @@
 import { mergeDocumentSync } from './record-save.ts';
-import { canonicalJson, documentFlagsForSnapshot, withLocalSnapshot, type LocalRecord } from './revision.ts';
+import { canonicalJson, documentFlagsForSnapshot, tabNoticeFor, withLocalSnapshot, type LocalRecord } from './revision.ts';
 
 function sameTabProgress(current: LocalRecord, next: LocalRecord) {
   return Boolean(current.writerId)
@@ -27,10 +27,7 @@ function retainTabNotice(current: LocalRecord, next: LocalRecord): LocalRecord {
   if (!otherWriterStored(current, next) || next.localRevision <= notice.localRevision) return current;
   return {
     ...current,
-    tabNotice: {
-      localRevision: next.localRevision,
-      snapshot: structuredClone(next.snapshot),
-    },
+    tabNotice: tabNoticeFor(next),
   };
 }
 

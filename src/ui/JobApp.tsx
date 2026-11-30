@@ -6,7 +6,7 @@ import { maxDocumentBytes } from '../jobs/limits';
 import { reconcileSyncResult, recordAfterOnline, recordAfterOpenSave, recordForOpenJob } from '../jobs/reconcile';
 import { fetchServerDocument, flushJob, persistRecord, recordNeedsSync, removeSavedDocument, sha256Bytes } from '../jobs/sync';
 import { canPinPreview, detailsReady, pinSavedRevision, previewStatusText } from '../jobs/packet';
-import { adoptTabRecord, draftStatusText, keepBrowserCopy, keepTabCopy, recoveryPanel, saveStatusText, shouldLoadBroadcast, showLocalApiRetry, snapshotDifferences, useOtherTab, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
+import { adoptTabRecord, draftStatusText, keepBrowserCopy, keepTabCopy, recoveryPanel, saveStatusText, shouldLoadBroadcast, showLocalApiRetry, snapshotDifferences, tabNoticeFor, useOtherTab, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
 import { EstimateScreen } from './EstimateScreen';
 import { PacketPreview } from './PacketPreview';
 
@@ -107,13 +107,13 @@ export function JobApp() {
 
   useEffect(() => {
     const channel = new BroadcastChannel('projects-estimate-SYN-JOB-1');
-    channel.onmessage = (event: MessageEvent<{ localRevision?: number; writerId?: string }>) => {
+    channel.onmessage = (event: MessageEvent<{ localRevision?: number; baseRevision?: number | null; writerId?: string }>) => {
       const revision = event.data?.localRevision;
       const writerId = event.data?.writerId;
       const current = recordRef.current;
       if (!current || typeof revision !== 'number') return;
       if (writerId && writerId === tabWriterId.current) return;
-      if (!shouldLoadBroadcast(current, revision)) return;
+      if (!shouldLoadBroadcast(current, revision, event.data?.baseRevision)) return;
       void loadRecord(jobId).then((stored) => {
         const live = recordRef.current;
         if (!stored || !live) return;
@@ -359,7 +359,7 @@ export function JobApp() {
       if (stored) {
         const refreshed = {
           ...current,
-          tabNotice: { localRevision: stored.localRevision, snapshot: structuredClone(stored.snapshot) },
+          tabNotice: tabNoticeFor(stored),
         };
         recordRef.current = refreshed;
         setRecord(refreshed);

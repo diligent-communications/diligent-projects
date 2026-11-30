@@ -6,16 +6,22 @@ import { pinSavedRevision } from './packet.ts';
 import { createMemoryStore } from './memory-store.ts';
 import {
   adoptTabRecord,
+  canonicalJson,
+  createServerJob,
   draftStatusText,
   keepBrowserCopy,
+  keepTabCopy,
+  recoveryPanel,
   saveStatusText,
   showLocalApiRetry,
   snapshotDifferences,
+  submitSnapshot,
   useOtherCopy,
   useOtherTab,
   withLocalSnapshot,
   type JobSnapshot,
   type LocalRecord,
+  type ServerJob,
 } from './revision.ts';
 import { flushJob, persistRecord, recordNeedsSync, removeSavedDocument, resetSyncForTests, saveSyncRecord, useJobStorage } from './sync.ts';
 
@@ -818,4 +824,84 @@ test('removing a document stores the acting tab writer id', async () => {
   assert.equal(saved.writerId, 'tab-a');
   assert.equal(saved.snapshot.documents.some((item) => item.id === 'doc-plan'), false);
   assert.equal((await memory.store.loadRecord(jobId))?.writerId, 'tab-a');
+});
+
+function fakeDraftApi(server: { job: ServerJob }, sentBases: number[]) {
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body)) as { opId: string; baseRevision: number; snapshot: JobSnapshot };
+    sentBases.push(body.baseRevision);
+    const { job, result } = submitSnapshot(server.job, body, canonicalJson(body.snapshot));
+    server.job = job;
+    return jsonResponse(result.status === 'conflict' ? 409 : 200, result);
+  };
+}
+
+async function twoTabCollision(jobId: string) {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const start = priced(jobId, 10);
+  const server = { job: { ...createServerJob(start), revision: 4 } };
+  const sentBases: number[] = [];
+  fakeDraftApi(server, sentBases);
+  await memory.store.saveRecord(record(start, { saveState: 'synced', baseRevision: 4, localRevision: 4, writerId: 'tab-a' }), 'sync');
+  const tabA = { ...(await memory.store.loadRecord(jobId))!, writerId: 'tab-a' };
+  const tabB = { ...(await memory.store.loadRecord(jobId))!, writerId: 'tab-b' };
+
+  await persistRecord(withLocalSnapshot(tabA, priced(jobId, 21)));
+  const syncedA = await flushJob(jobId);
+  assert.equal(syncedA?.saveState, 'synced');
+  assert.equal(syncedA?.baseRevision, 5);
+  assert.equal(server.job.revision, 5);
+
+  const collided = await persistRecord(withLocalSnapshot(tabB, priced(jobId, 33)));
+  assert.ok(collided.tabNotice);
+  assert.equal(collided.baseRevision, 4);
+  assert.equal(collided.tabNotice.baseRevision, 5);
+  assert.equal(recoveryPanel(collided)?.keepLabel, "Keep this tab's copy");
+  sentBases.length = 0;
+  return { memory, server, sentBases, collided };
+}
+
+async function keepThisTab(collided: LocalRecord) {
+  const compared = collided.tabNotice!.localRevision;
+  return persistRecord({ ...keepTabCopy(collided), expectedStoredRevision: compared }, 'resolution');
+}
+
+test("Keep this tab's copy after the other tab synced saves in one step without a second conflict", async () => {
+  const jobId = 'SYN-KEEP-TAB-1';
+  const { server, sentBases, collided } = await twoTabCollision(jobId);
+  const kept = await keepThisTab(collided);
+  assert.equal(kept.stored, true);
+  assert.equal(kept.tabNotice, null);
+  assert.equal(kept.baseRevision, 5);
+
+  const settled = await flushJob(jobId);
+  assert.deepEqual(sentBases, [5]);
+  assert.equal(settled?.conflict, null);
+  assert.equal(settled?.saveState, 'synced');
+  assert.equal(settled?.baseRevision, 6);
+  assert.equal(recoveryPanel(settled!), null);
+  assert.match(saveStatusText(settled!), /Synced to the local API, revision 6/);
+  assert.equal(server.job.revision, 6);
+  assert.equal(quantityOf(server.job.snapshot), 33);
+});
+
+test("Keep this tab's copy still raises an API conflict when the API moved past the compared revision", async () => {
+  const jobId = 'SYN-KEEP-TAB-2';
+  const { server, sentBases, collided } = await twoTabCollision(jobId);
+  const elsewhere = priced(jobId, 44);
+  server.job = submitSnapshot(server.job, { opId: 'op-elsewhere', baseRevision: 5, snapshot: elsewhere }, canonicalJson(elsewhere)).job;
+  assert.equal(server.job.revision, 6);
+
+  await keepThisTab(collided);
+  const settled = await flushJob(jobId);
+  assert.deepEqual(sentBases, [5]);
+  assert.equal(settled?.saveState, 'conflict');
+  assert.equal(settled?.conflict?.serverRevision, 6);
+  assert.equal(quantityOf(settled!.conflict!.serverSnapshot), 44);
+  assert.equal(quantityOf(settled!.snapshot), 33);
+  assert.equal(recoveryPanel(settled!)?.mode, 'api');
+  assert.equal(server.job.revision, 6);
+  assert.equal(quantityOf(server.job.snapshot), 44);
 });

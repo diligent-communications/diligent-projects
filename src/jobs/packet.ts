@@ -85,8 +85,9 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
   const materialsLine = snapshot.draft.lines.find((line) => line.lineId === 'materials');
   const carpetLine = snapshot.draft.lines.find((line) => line.lineId === 'carpet');
   const carpet = lines.find((line) => line.id === 'carpet');
-  const quantityPending = (line: { quantity: number | null; manualCostCents: number | null } | undefined) => {
-    return line != null && line.quantity == null && line.manualCostCents == null;
+  const quantityPending = (line: { quantity: number | null; manualCostCents: number | null; link: string } | undefined) => {
+    const manualActive = line?.link === 'overridden' && line.manualCostCents != null;
+    return line != null && line.quantity == null && !manualActive;
   };
   const materialsText = !materialsLine
     ? 'not in this revision'

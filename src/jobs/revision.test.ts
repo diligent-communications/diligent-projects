@@ -277,3 +277,37 @@ test('a broadcast still reaches a stale tab whose local counter moved ahead', ()
   assert.equal(next.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 15);
   assert.equal(next.tabNotice?.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 13);
 });
+
+test('an idle tab takes a broadcast that only advanced the synced base revision', () => {
+  const edited = snapshot('SYN-BASE-BROADCAST', 21);
+  const idle = localRecord(edited, {
+    localRevision: 5,
+    baseRevision: 4,
+    stored: true,
+    saveState: 'local',
+    writerId: 'tab-a',
+    pending: { opId: 'op-a', snapshot: edited, submitted: true },
+  });
+  assert.equal(shouldLoadBroadcast(idle, 5), false);
+  assert.equal(shouldLoadBroadcast(idle, 5, 4), false);
+  assert.equal(shouldLoadBroadcast(idle, 5, 5), true);
+  const acked = localRecord(edited, { localRevision: 5, baseRevision: 5, stored: true, saveState: 'synced', pending: null, writerId: 'tab-a' });
+  const next = adoptTabRecord(idle, acked);
+  assert.equal(next.baseRevision, 5);
+  assert.equal(next.pending, null);
+  assert.equal(next.saveState, 'synced');
+  assert.equal(adoptTabRecord(next, acked), next);
+
+  const noticed = localRecord(snapshot('SYN-BASE-BROADCAST', 33), {
+    localRevision: 6,
+    expectedStoredRevision: 4,
+    stored: false,
+    writerId: 'tab-b',
+    tabNotice: { localRevision: 5, baseRevision: 4, snapshot: edited },
+  });
+  assert.equal(shouldLoadBroadcast(noticed, 5, 5), true);
+  const refreshed = adoptTabRecord(noticed, acked);
+  assert.equal(refreshed.tabNotice?.localRevision, 5);
+  assert.equal(refreshed.tabNotice?.baseRevision, 5);
+  assert.equal(refreshed.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 33);
+});

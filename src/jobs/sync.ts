@@ -8,6 +8,7 @@ import {
   mergeSyncWrite,
   canonicalJson,
   retireMismatchedOp,
+  tabNoticeFor,
   withLocalSnapshot,
   type AcceptedAck,
   type ConflictResult,
@@ -85,7 +86,7 @@ async function remember(record: LocalRecord, purpose: SavePurpose): Promise<Loca
       ...record,
       stored: false,
       browserSaveError: false,
-      tabNotice: { localRevision: outcome.stored.localRevision, snapshot: structuredClone(outcome.stored.snapshot) },
+      tabNotice: tabNoticeFor(outcome.stored),
     };
   }
   if (purpose === 'edit') {
@@ -93,7 +94,7 @@ async function remember(record: LocalRecord, purpose: SavePurpose): Promise<Loca
       ...record,
       stored: false,
       browserSaveError: false,
-      tabNotice: { localRevision: outcome.stored.localRevision, snapshot: outcome.stored.snapshot },
+      tabNotice: tabNoticeFor(outcome.stored),
     };
   }
   const merged = mergeSyncWrite(outcome.stored, record);

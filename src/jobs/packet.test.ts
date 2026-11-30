@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { deriveDraft, freezeTemplate, setManualCost, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
+import { deriveDraft, freezeTemplate, reconnect, setManualCost, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
 import { buildPacket, canPinPreview, contractorChargeLabel, packetAmountLabels, pinSavedRevision } from './packet.ts';
 import { canonicalJson, type LocalRecord } from './revision.ts';
 
@@ -125,6 +125,22 @@ test('a cleared quantity is pending in specifications and is not called absent',
   const absent = buildPacket(removed, 4, template).specifications.join('\n');
   assert.match(absent, /Rough carpentry materials quantity is not in this revision/);
   assert.match(absent, /Flooring carpet is not in this revision/);
+});
+
+test('a cleared quantity after an override and Reconnect is still pending, not unknown', () => {
+  const snapshot = savedRecord().snapshot;
+  const overridden = setManualCost(snapshot.draft!, 'materials', 1005);
+  const reconnected = reconnect(overridden, 'materials');
+  assert.equal(reconnected.lines.find((line) => line.lineId === 'materials')?.manualCostCents, 1005);
+  const draft = setQuantity(setQuantity(reconnected, 'materials', null), 'carpet', null);
+  const specifications = buildPacket({ ...snapshot, draft }, 31, template).specifications.join('\n');
+  assert.match(specifications, /Rough carpentry materials quantity is pending and not yet entered/);
+  assert.match(specifications, /Flooring carpet is pending and not yet entered/);
+  assert.equal(specifications.includes('quantity is unknown'), false);
+
+  const stillOverridden = setQuantity(overridden, 'materials', null);
+  const active = buildPacket({ ...snapshot, draft: stillOverridden }, 31, template).specifications.join('\n');
+  assert.match(active, /Rough carpentry materials quantity is unknown/);
 });
 
 test('a $230.05 line at 10% markup stays in the contractor charge', () => {
