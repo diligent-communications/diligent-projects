@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { after, before, test } from 'node:test';
 import { createServer, type ViteDevServer } from 'vite';
-import { activeChangeOrderConfirmation, operationRequestFor, type ChangeOrderConfirmation } from './client.ts';
+import { activeChangeOrderConfirmation, emptyContingencyForm, operationRequestFor, type ChangeOrderConfirmation } from './client.ts';
 import { drawsScreenHooks } from './http-transport.ts';
 import { sha256HexBytes } from './packet.ts';
 
@@ -37,7 +37,11 @@ test('confirmation only applies to its own order and while that order is eligibl
 
 test('change-order refusals produce a message underneath only their own sheet row', async () => {
   const { changeOrderMessageRow } = await vite.ssrLoadModule('/src/draws/ChangeOrderPane.tsx') as typeof import('./ChangeOrderPane.tsx');
-  const controls = { errors: { 'line:co-a': 'This order has already billed.', 'change-orders-add': 'Enter an amount.' }, setProblem: () => {} };
+  const controls = {
+    errors: { 'line:co-a': 'This order has already billed.' },
+    setProblem: () => {},
+    addRow: { form: { ...emptyContingencyForm(), error: 'Enter an amount.' }, edit: () => {}, discard: () => {}, add: () => {} },
+  };
   assert.deepEqual(changeOrderMessageRow('line:co-b', controls), []);
   assert.deepEqual(changeOrderMessageRow('line:co-a', controls).map(({ key, fallback }) => [key, fallback]), [['line:co-a:change-order-message', 'This order has already billed.']]);
   assert.deepEqual(changeOrderMessageRow('change-orders-add', controls).map(({ key, fallback }) => [key, fallback]), [['change-orders-add:change-order-message', 'Enter an amount.']]);
