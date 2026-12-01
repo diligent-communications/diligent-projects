@@ -394,6 +394,32 @@
   margin: 0;
 }
 
+.accept-line-choices {
+  display: grid;
+  max-height: min(14rem, 30dvh);
+  gap: var(--base-size-8);
+  overflow: auto;
+  min-width: 0;
+  margin: 0;
+  padding: var(--base-size-8);
+  border: var(--borderWidth-thin) solid var(--borderColor-default);
+}
+
+/* With the Draw Helper open, the job reference yields room to the picker and pricing. */
+@media (min-width: 601px) {
+  .view-meta:has(> [data-draws-pricing]) > span:first-child,
+  .view-meta:has(> [data-draws-pricing]) > .view-select {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .view-meta:has(> [data-draws-pricing]) > span:first-child {
+    flex-shrink: 3;
+  }
+}
+
 .dialog-actions {
   display: flex;
   justify-content: flex-end;

@@ -38,7 +38,7 @@ import { DrawHelperPanel, FieldNote, Money, MoneyField, sheetMoney, StatusWord }
 import { ChangeOrderPane, changeOrderMessageRow, changeOrderSheetRows, useChangeOrderControls } from './ChangeOrderPane.tsx';
 import { readChosenFile, showDocument, type ChosenFile, type DocumentStore } from './draws-documents.ts';
 import { DrawPacket } from './DrawPacket.tsx';
-import { contingencyKey, drawColumns, drawNarrow, drawSheetRows, lineIdOfKey, lineKey, type DrawSheetRow } from './draws-sheet.ts';
+import { contingencyKey, costPlusDrawColumns, drawColumns, drawNarrow, drawSheetRows, lineIdOfKey, lineKey, lineLimitCell, type DrawSheetRow } from './draws-sheet.ts';
 import type { BillToChoice, DrawsBillingReads } from './http-transport.ts';
 import { InvoiceFace, printableFromFrozen } from '../billing/InvoiceFace.tsx';
 import { invoiceHref } from '../billing/BillingChrome.tsx';
@@ -123,7 +123,7 @@ type Run = (command: DrawCommand, options?: ApplyOptions) => Promise<CommandOutc
 const blockerText: Record<string, string> = {
   tax_rate_missing: 'Choose a tax rate.',
   draw_empty: 'Bill at least one line or Contingency row.',
-  line_ceiling_exceeded: 'A line would bill past its approved amount.',
+  line_ceiling_exceeded: 'A line would bill past its billing limit.',
   contingency_overdraw: 'Contingency rows exceed the pool balance.',
   contingency_not_funded: 'Fund Contingency first (Contingency, in the header).',
   draw_already_issued: 'Already issued.',
@@ -649,7 +649,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     <DraftContext.Provider value={draftStore}>
       <ViewHead
         title="Draws"
-        meta={drawPicker}
+        meta={<>{drawPicker}{book.pricing === 'cost_plus' ? <span className="status-word" data-draws-pricing="">Cost-Plus</span> : null}</>}
         actions={
           <>
             <button
@@ -806,7 +806,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
               key={draw.drawId}
               table="draws"
               label={`Lines on ${drawLabel}`}
-              columns={drawColumns}
+              columns={book.pricing === 'cost_plus' ? costPlusDrawColumns : drawColumns}
               narrow={drawNarrow}
               rows={sheetRows}
               rowNoun="lines"
@@ -882,7 +882,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
                   row={paneLine}
                   locked={locked}
                   busy={busy}
-                  lineFields={narrow ? <LineFields row={paneLine} drawId={draw.drawId} locked={locked} busy={busy} apply={apply} /> : null}
+                  lineFields={narrow ? <LineFields row={paneLine} drawId={draw.drawId} locked={locked} busy={busy} apply={apply} costPlusJob={book.pricing === 'cost_plus'} /> : null}
                   onUseSuggestion={(lineId, cents) => apply({ type: 'set_line_amount', drawId: draw.drawId, lineId, currentCents: cents })}
                   onOverride={(lineId, cents) => apply({ type: 'set_cost_override', lineId, overrideCostCents: cents })}
                   onManualCost={(lineId, cents) => apply({ type: 'set_manual_cost', lineId, manualCostCents: cents })}
@@ -957,11 +957,13 @@ function messageRowFor(row: DrawSheetRow, context: RowContext): SheetRow | null 
 /** One sheet row for the grid: what each cell shows, and the cells you can type in. */
 function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
   const { draw, locked } = context;
+  const costPlusJob = context.book.pricing === 'cost_plus';
   if (row.kind === 'band') {
     return { key: row.key, className: row.className, values: {}, cells: { item: <div className="cell band-title">{row.name}</div> }, fallback: <strong>{row.name}</strong> };
   }
   if (row.kind === 'total') {
     const { totals } = row;
+    const limit = costPlusJob ? totals.billableCents ?? null : totals.leftCents;
     return {
       key: row.key,
       className: row.className,
@@ -970,13 +972,13 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
         item: (
           <div className="cell cell-main" data-lines-total={row.key === 'total' ? totals.thisDrawCents : undefined}>
             <span className="row-title">{row.label}</span>
-            <span className="row-narrow">Left {sheetMoney(totals.leftCents)}</span>
+            <span className="row-narrow">{costPlusJob ? 'Billable' : 'Left'} <Money cents={limit} /></span>
           </div>
         ),
         approved: <div className="cell cell-money"><Money cents={totals.approvedCents} /></div>,
         prior: <div className="cell cell-money"><Money cents={totals.priorCents} /></div>,
         thisDraw: <div className="cell cell-money cell-side"><Money cents={totals.thisDrawCents} /></div>,
-        left: <div className="cell cell-money"><Money cents={totals.leftCents} /></div>,
+        left: <div className="cell cell-money"><Money cents={limit} /></div>,
       },
       fallback: <><strong>{row.label}</strong><span className="money">{sheetMoney(totals.thisDrawCents)}</span></>,
     };
@@ -1055,11 +1057,12 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
   }
   if (row.kind !== 'line') throw new Error('Expected a Draw line');
   const line = row.line;
+  const costPlusLine = line.pricing === 'cost_plus';
   return {
     key: row.key,
     className: row.className,
     values: {},
-    editable: locked ? [] : ['thisDraw', 'percent'],
+    editable: locked ? [] : costPlusLine || costPlusJob ? ['thisDraw'] : ['thisDraw', 'percent'],
     cells: {
       item: <LineItemCell row={line} rowKey={row.key} drawId={draw.drawId} locked={locked} apply={context.apply} open={context.open} />,
       approved: <div className="cell cell-money"><Money cents={line.approvedCents} /></div>,
@@ -1071,10 +1074,10 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
       ),
       percent: (
         <div className="cell cell-money">
-          {locked ? (line.percentCompleteBps == null ? <span className="money-missing">—</span> : formatRate(line.percentCompleteBps)) : <PercentCell row={line} rowKey={row.key} drawId={draw.drawId} apply={context.apply} />}
+          {costPlusLine ? 'Cost+' : locked ? (line.percentCompleteBps == null ? <span className="money-missing">—</span> : formatRate(line.percentCompleteBps)) : <PercentCell row={line} rowKey={row.key} drawId={draw.drawId} apply={context.apply} />}
         </div>
       ),
-      left: <div className="cell cell-money"><Money cents={line.unusedAllowanceCents} /></div>,
+      left: <div className="cell cell-money"><Money cents={lineLimitCell(line, costPlusJob)} /></div>,
       done: (
         <div className="cell draws-done">
           <input
@@ -1209,14 +1212,14 @@ function LineMessageCell({ row, drawId, busy, apply }: { row: DrawHelperRow; dra
 }
 
 /** On a phone the pane carries the rest of the line: Approved, Prior, percent complete, Left and Done. */
-function LineFields({ row, drawId, locked, busy, apply }: { row: DrawHelperRow; drawId: string; locked: boolean; busy: boolean; apply: Apply }) {
+function LineFields({ row, drawId, locked, busy, apply, costPlusJob }: { row: DrawHelperRow; drawId: string; locked: boolean; busy: boolean; apply: Apply; costPlusJob: boolean }) {
   const { percent, commitPercent } = useLineFields({ row, drawId, apply });
   return (
     <>
       <h3>Line</h3>
       <dl className="helper-rows">
         <div>
-          <dt>Approved</dt>
+          <dt>{costPlusJob ? 'Estimate' : 'Approved'}</dt>
           <dd><Money cents={row.approvedCents} /></dd>
         </div>
         <div>
@@ -1224,12 +1227,13 @@ function LineFields({ row, drawId, locked, busy, apply }: { row: DrawHelperRow; 
           <dd><Money cents={row.priorBilledCents} /></dd>
         </div>
         <div>
-          <dt>Left</dt>
-          <dd><Money cents={row.unusedAllowanceCents} /></dd>
+          <dt>{costPlusJob ? 'Billable' : 'Left'}</dt>
+          <dd><Money cents={lineLimitCell(row, costPlusJob)} /></dd>
         </div>
+        {!costPlusJob && row.pricing === 'cost_plus' ? <div><dt>%</dt><dd>Cost+</dd></div> : null}
       </dl>
       <div className="helper-fields">
-        {locked ? null : (
+        {locked || costPlusJob || row.pricing === 'cost_plus' ? null : (
           <label className="helper-field">
             % complete
             <input

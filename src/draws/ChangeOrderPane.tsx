@@ -215,7 +215,7 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
           }} />
         </div>
       )}
-      {draft && !mode ? <>
+      {draft && !mode && !active ? <>
         <label className="helper-field">Description<input value={fields.description} disabled={busy} onChange={(event) => edit('description', event.target.value)} /></label>
         <label className="helper-field">Amount<input value={fields.amount} inputMode="decimal" disabled={busy} onChange={(event) => edit('amount', event.target.value)} /></label>
         <label className="helper-field">For
@@ -228,7 +228,7 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
         <div className="helper-actions">
           {edited ? <button type="button" className="button" disabled={busy} onClick={() => void save()}>Save</button> : null}
           <button type="button" className="button" disabled={busy || edited} onClick={() => setMode('approve')}>Approve…</button>
-          <button type="button" className="button button-plain" disabled={busy} onClick={async () => report(await controls.apply({ type: 'remove_change_order', changeOrderId }))}>Remove</button>
+          <button type="button" className="button button-plain" disabled={busy} onClick={() => setConfirmation({ type: 'remove_change_order', changeOrderId })}>Remove…</button>
         </div>
       </> : null}
       {voidable && !mode ? <button type="button" className="button" disabled={busy} onClick={() => setMode('void')}>Void…</button> : null}
@@ -247,10 +247,10 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
         </div>
       </> : null}
       {active ? <div className="confirm-panel no-print" role="group" aria-label="Confirm change order">
-        <p>{active.type === 'approve_change_order' ? `Approve ${order.description} for ${savedAmount}?` : `Void CO ${order.number} · ${order.description}?`}</p>
+        <p>{active.type === 'approve_change_order' ? `Approve ${order.description} for ${savedAmount}?` : active.type === 'void_change_order' ? `Void CO ${order.number} · ${order.description}?` : `Remove ${order.description}?`}</p>
         <button type="button" className={active.type === 'approve_change_order' ? 'button button-main' : 'button button-danger'} disabled={busy}
           onClick={async () => { const refusal = await controls.apply(active); report(refusal); if (!refusal) cancel(); }}>
-          {active.type === 'approve_change_order' ? 'Approve change order' : 'Void change order'}
+          {active.type === 'approve_change_order' ? 'Approve change order' : active.type === 'void_change_order' ? 'Void change order' : 'Remove change order'}
         </button>
         <button type="button" className="button button-plain" disabled={busy} onClick={cancel}>Cancel</button>
       </div> : null}

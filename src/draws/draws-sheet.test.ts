@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { applyDrawCommand, type CommandContext, type DrawCommand } from './commands.ts';
-import { drawColumns, drawLineTotals, drawNarrow, drawSheetRows, lineIdOfKey, lineKey, statusWord } from './draws-sheet.ts';
+import { costPlusDrawColumns, drawColumns, drawLineTotals, drawNarrow, drawSheetRows, lineIdOfKey, lineKey, lineLimitCell, statusWord } from './draws-sheet.ts';
 import { drawHelperRows, drawTotals } from './engine.ts';
 import { syntheticDrawBook } from './fixtures.ts';
 import type { DrawBook } from './model.ts';
@@ -101,6 +101,36 @@ test('Draws sheet: a finished line is closed, and an issued Draw has no add row'
   assert.equal(sheet.find((row) => row.key === 'line:ln-paint-b')?.className, 'draws-line is-closed');
   const locked = sheetFor(closed, false).sheet;
   assert.equal(locked.at(-1)?.kind, 'contingency', 'no add row once the Draw cannot change');
+});
+
+test('Cost-Plus uses the accepted estimate, recorded ceiling and remaining capacity separately', () => {
+  const book = syntheticDrawBook();
+  const foundation = book.lines[0]!;
+  Object.assign(foundation, { pricing: 'cost_plus', markupBps: 1000, manualCostCents: 5 });
+  const mixed = run(book, { type: 'create_draft', drawId: 'd1' },
+    { type: 'set_line_amount', drawId: 'd1', lineId: foundation.lineId, currentCents: 6 });
+  const { lines, sheet } = sheetFor(mixed);
+  const row = lines.find((line) => line.lineId === foundation.lineId)!;
+  assert.equal(row.approvedCents, foundation.approvedCents);
+  assert.equal(lineLimitCell(row, false), 0);
+  assert.equal(lineLimitCell(row, true), 6);
+  assert.equal(sheet[sheet.findIndex((item) => item.key === 'band:cat-site') + 1]?.key, lineKey(foundation.lineId));
+  const mixedTotal = sheet.find((item) => item.key === 'total');
+  assert.ok(mixedTotal?.kind === 'total');
+  assert.deepEqual(mixedTotal.totals, drawLineTotals(lines.filter((line) => line.pricing !== 'cost_plus')));
+  assert.deepEqual(row.status, { label: 'At target', tone: 'gray' });
+  assert.deepEqual(costPlusDrawColumns.map((column) => column.title), ['Item', 'Estimate', 'Prior', 'This Draw', 'Billable', 'Done', 'Suggested', 'Status']);
+
+  mixed.pricing = 'cost_plus';
+  for (const item of mixed.lines) item.pricing = 'cost_plus';
+  const whole = sheetFor(mixed);
+  const missing = whole.lines.find((line) => line.lineId === 'ln-paint-b')!;
+  assert.equal(missing.unusedAllowanceCents, 0);
+  assert.equal(lineLimitCell(missing, false), null);
+  assert.equal(lineLimitCell(missing, true), null);
+  const wholeTotal = whole.sheet.find((item) => item.key === 'total');
+  assert.ok(wholeTotal?.kind === 'total');
+  assert.equal(wholeTotal.totals.billableCents, null);
 });
 
 test('approved and draft change orders sit between bid lines and Contingency with their own totals', () => {

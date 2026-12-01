@@ -694,7 +694,7 @@ export function readChangeOrderDocumentRequestFor(jobId: string, changeOrderId: 
   return { name: 'draws.read_change_order_document', input: { jobId, changeOrderId } };
 }
 
-export type ChangeOrderConfirmation = Extract<DrawCommand, { type: 'approve_change_order' | 'void_change_order' }>;
+export type ChangeOrderConfirmation = Extract<DrawCommand, { type: 'approve_change_order' | 'void_change_order' | 'remove_change_order' }>;
 
 export function activeChangeOrderConfirmation(
   confirmation: ChangeOrderConfirmation | null,
@@ -702,7 +702,7 @@ export function activeChangeOrderConfirmation(
   canVoid: boolean,
 ): ChangeOrderConfirmation | null {
   if (confirmation?.changeOrderId !== order.changeOrderId) return null;
-  const eligible = confirmation.type === 'approve_change_order' ? order.status === 'draft' : order.status === 'approved' && canVoid;
+  const eligible = confirmation.type === 'void_change_order' ? order.status === 'approved' && canVoid : order.status === 'draft';
   return eligible ? confirmation : null;
 }
 

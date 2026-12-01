@@ -10,7 +10,7 @@ import type { Customer } from '../billing/model.ts';
 import type { InvoiceRow, Reprint } from '../billing/http-transport.ts';
 import type { EstimateDraft } from '../estimate/model.ts';
 import type { Packet } from '../jobs/packet.ts';
-import type { DrawBook, EstimateLockEvent } from './model.ts';
+import type { DrawBook, DrawPricing, EstimateLockEvent } from './model.ts';
 import { sha256HexBytes } from './packet.ts';
 
 const requestTimeoutMs = 60_000;
@@ -50,10 +50,21 @@ export async function readDrawsStanding(jobId: string, fetcher?: typeof fetch): 
   return { kind: 'unknown', message: answer.error.message };
 }
 
-/** Accept the estimate on the server copy of the job and open its Draw book. */
-export async function acceptEstimate(jobId: string, requestId: string, contingencyCents: number | null, estimateRevision: number, fetcher?: typeof fetch): Promise<{ ok: true; book: DrawBook; revision: number } | { ok: false; code: string; message: string }> {
-  const answer = await callDrawsOperation('estimate.accept', { jobId, requestId, contingencyCents, estimateRevision }, fetcher);
-  if (!answer.ok) return { ok: false, code: answer.error.code, message: answer.error.message };
+/**
+ * Accept the saved estimate. Omit terms on reacceptance so the operation uses
+ * the pricing already recorded on the Draw book.
+ */
+export async function acceptEstimate(jobId: string, requestId: string, contingencyCents: number | null, estimateRevision: number, terms?: { pricing: DrawPricing; costPlusLineIds: readonly string[] }, fetcher?: typeof fetch): Promise<{ ok: true; book: DrawBook; revision: number } | { ok: false; code: string; message: string; lineId?: string }> {
+  const input: Record<string, unknown> = { jobId, requestId, contingencyCents, estimateRevision };
+  if (terms) {
+    input.pricing = terms.pricing;
+    if (terms.pricing === 'fixed_price' && terms.costPlusLineIds.length) input.costPlus = { lineIds: terms.costPlusLineIds };
+  }
+  const answer = await callDrawsOperation('estimate.accept', input, fetcher);
+  if (!answer.ok) {
+    const { code, message, details } = answer.error;
+    return { ok: false, code, message, lineId: typeof details?.lineId === 'string' ? details.lineId : undefined };
+  }
   const result = answer.result as { book: DrawBook; revision: number };
   return { ok: true, book: result.book, revision: result.revision };
 }

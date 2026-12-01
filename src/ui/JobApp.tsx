@@ -802,8 +802,11 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
         <AcceptEstimateAction
           jobId={jobId}
           estimateRevision={record.baseRevision}
-          existingContingency={estimateLock.drawRevision !== null ? estimateLock.contingencyCents : undefined}
-          blocked={canPinPreview(record, unsavedEdit) ? null : 'Accept uses the estimate saved on the local API. Finish your edits and let it save first.'}
+          lines={workingDraft?.lines ?? []}
+          existingBook={drawsStanding?.kind === 'accepted' ? drawsStanding.state.book : undefined}
+          blocked={estimateLock.drawRevision !== null && drawsStanding?.kind !== 'accepted'
+            ? 'The saved Draw book is unavailable.'
+            : canPinPreview(record, unsavedEdit) ? null : 'Accept uses the estimate saved on the local API. Finish your edits and let it save first.'}
           onAccepted={() => {
             reloadDraws();
             const current = routeFromHash(window.location.hash);

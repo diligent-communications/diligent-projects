@@ -25,6 +25,10 @@ test('confirmation only applies to its own order and while that order is eligibl
   const voiding: ChangeOrderConfirmation = { type: 'void_change_order', changeOrderId: 'co-a', reason: 'Scope changed' };
   assert.equal(activeChangeOrderConfirmation(voiding, { ...order, status: 'approved' }, true), voiding);
   assert.equal(activeChangeOrderConfirmation(voiding, { ...order, status: 'approved' }, false), null);
+  const removal: ChangeOrderConfirmation = { type: 'remove_change_order', changeOrderId: 'co-a' };
+  assert.equal(activeChangeOrderConfirmation(removal, order, false), removal);
+  assert.equal(activeChangeOrderConfirmation(removal, { ...order, changeOrderId: 'co-b' }, false), null);
+  assert.equal(activeChangeOrderConfirmation(removal, { ...order, status: 'approved' }, true), null);
   const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
   assert.match(screen, /key=\{JSON\.stringify\(\[draw\.drawId, paneOrder\.changeOrderId\]\)\}/);
   const pane = readFileSync(new URL('./ChangeOrderPane.tsx', import.meta.url), 'utf8');

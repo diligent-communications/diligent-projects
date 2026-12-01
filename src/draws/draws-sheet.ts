@@ -29,6 +29,21 @@ export const drawColumns: SheetColumn[] = [
   { key: 'status', title: 'Status', type: 'text', width: 80, sortable: false },
 ];
 
+export const costPlusDrawColumns: SheetColumn[] = drawColumns
+  .filter((column) => column.key !== 'percent')
+  .map((column) => {
+    if (column.key === 'item') return { ...column, width: 152 };
+    if (column.key === 'approved') return { ...column, title: 'Estimate' };
+    if (column.key === 'left') return { ...column, title: 'Billable' };
+    return column;
+  });
+
+/** In a mixed job the limit cell shows remaining capacity. In a Cost-Plus job it shows the ceiling to date. */
+export function lineLimitCell(line: DrawHelperRow, costPlusJob: boolean): number | null {
+  if (line.ceilingCents === null) return null;
+  return costPlusJob ? line.ceilingCents : line.unusedAllowanceCents;
+}
+
 /** On a phone: the line on two lines (its name, then the status word), and This Draw on the right. */
 export const drawNarrow = { main: 'item', side: 'thisDraw', sideWidth: 112 };
 
@@ -37,7 +52,7 @@ export function statusWord(status: ProfitStatus): string {
   return status.label === 'Not calculated' ? 'Not figured' : status.label;
 }
 
-export type DrawTotalsRow = { approvedCents: number; priorCents: number; thisDrawCents: number; leftCents: number };
+export type DrawTotalsRow = { approvedCents: number; priorCents: number; thisDrawCents: number; leftCents: number; billableCents?: number | null };
 
 export type DrawSheetRow =
   | { kind: 'band'; key: string; className: 'row-band-category'; name: string }
@@ -72,7 +87,7 @@ export function drawLineTotals(lines: readonly DrawHelperRow[]): DrawTotalsRow {
  * line stays plain. The totals row sums the fixed-price lines only, so it sits under them, before Contingency.
  * The add row is there only while the Draw can still change.
  */
-export function drawSheetRows(book: Pick<DrawBook, 'categories' | 'lines' | 'contingency' | 'changeOrders'>, lines: readonly DrawHelperRow[], contingencyRows: readonly ContingencyRow[], editable: boolean): DrawSheetRow[] {
+export function drawSheetRows(book: Pick<DrawBook, 'categories' | 'lines' | 'contingency' | 'changeOrders' | 'pricing'>, lines: readonly DrawHelperRow[], contingencyRows: readonly ContingencyRow[], editable: boolean): DrawSheetRow[] {
   const sheet: DrawSheetRow[] = [];
   const bidLines = lines.filter((line) => !line.changeOrderId);
   const lineRow = (line: DrawHelperRow): DrawSheetRow => {
@@ -83,7 +98,15 @@ export function drawSheetRows(book: Pick<DrawBook, 'categories' | 'lines' | 'con
     sheet.push({ kind: 'band', key: `band:${group.categoryId}`, className: 'row-band-category', name: group.heading });
     sheet.push(...group.lines.map(lineRow));
   }
-  sheet.push({ kind: 'total', key: 'total', className: 'row-total', label: 'Lines total', totals: drawLineTotals(bidLines) });
+  const costPlusJob = book.pricing === 'cost_plus';
+  const totaledLines = bidLines.filter((line) => (line.pricing === 'cost_plus') === costPlusJob);
+  const totals = drawLineTotals(totaledLines);
+  if (costPlusJob) {
+    totals.billableCents = totaledLines.some((line) => line.ceilingCents === null)
+      ? null
+      : totaledLines.reduce((sum, line) => sum + (line.ceilingCents ?? 0), 0);
+  }
+  sheet.push({ kind: 'total', key: 'total', className: 'row-total', label: 'Lines total', totals });
   const orderLines = new Map(lines.filter((line) => line.changeOrderId).map((line) => [line.changeOrderId, line]));
   const orders = book.changeOrders ?? [];
   const approved = orders.flatMap((order) => {
@@ -98,7 +121,9 @@ export function drawSheetRows(book: Pick<DrawBook, 'categories' | 'lines' | 'con
       sheet.push({ kind: 'change-order-draft', key: lineKey(order.changeOrderId), className: 'draws-line', order });
     }
     if (editable) sheet.push({ kind: 'change-order-add', key: 'change-orders-add', className: 'draws-contingency-add' });
-    sheet.push({ kind: 'total', key: 'change-orders-total', className: 'row-total', label: 'Change orders total', totals: drawLineTotals(approved) });
+    const orderTotals = drawLineTotals(approved);
+    if (costPlusJob) orderTotals.billableCents = orderTotals.approvedCents;
+    sheet.push({ kind: 'total', key: 'change-orders-total', className: 'row-total', label: 'Change orders total', totals: orderTotals });
   }
   sheet.push({ kind: 'band', key: 'band:contingency', className: 'row-band-category', name: book.contingency.label });
   for (const row of contingencyRows) {
