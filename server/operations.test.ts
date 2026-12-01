@@ -54,6 +54,9 @@ function line(result: Record<string, unknown>, lineId: string) {
 test('the catalog lists every operation once, with its CLI command, MCP tool, HTTP route and a strict input schema except for estimate.accept', () => {
   const names = operations.map((operation) => operation.name);
   const tools = operations.map((operation) => operation.tool);
+  assert.deepEqual(names.filter((name) => name.startsWith('contract.')).sort(), [
+    'contract.attach_signed_copy', 'contract.read', 'contract.read_signed_copy', 'contract.record_signed', 'contract.void_signing',
+  ]);
   assert.equal(new Set(names).size, names.length);
   assert.equal(new Set(tools).size, tools.length);
   assert.deepEqual(estimateOperations.map((operation) => operation.name).sort(), [
