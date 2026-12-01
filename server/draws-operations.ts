@@ -16,8 +16,9 @@
  * billing ceiling.
  */
 import { applyDrawCommand, drawCommandTypes, parseDrawCommand, type DrawCommand, type DrawCommandType } from '../src/draws/commands.ts';
-import { contingencyLedger, drawHelperRows, drawTotals, findDraw, issueBlockers, parseNewBook } from '../src/draws/engine.ts';
-import { DrawsError, drawsIdPattern, maxBillDocumentBytes, messageForCode, type Actor, type BillDocument, type DrawBook } from '../src/draws/model.ts';
+import { findChangeOrder, readChangeOrders } from '../src/draws/change-orders.ts';
+import { contingencyLedger, drawHelperRows, drawTotals, entryCents, findDraw, issueBlockers, parseNewBook } from '../src/draws/engine.ts';
+import { changeOrdersCategoryId, DrawsError, drawsIdPattern, maxBillDocumentBytes, messageForCode, type Actor, type BillDocument, type DrawBook } from '../src/draws/model.ts';
 import { reprintPacket, sha256Hex } from '../src/draws/packet.ts';
 import { lookupBills, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
 import { maxUnlockReasonLength, projectLine } from '../src/estimate/model.ts';
@@ -64,6 +65,7 @@ const drawsRefusals: Record<string, number> = {
   unknown_line: 404,
   unknown_bill: 404,
   unknown_contingency_row: 404,
+  unknown_change_order: 404,
   unknown_document: 404,
   book_exists: 409,
   draw_already_issued: 409,
@@ -71,6 +73,14 @@ const drawsRefusals: Record<string, number> = {
   duplicate_bill: 409,
   draw_exists: 409,
   contingency_row_exists: 409,
+  change_order_exists: 409,
+  change_order_not_draft: 409,
+  change_order_not_approved: 409,
+  change_order_billed: 409,
+  change_order_has_costs: 409,
+  change_order_document_exists: 409,
+  change_order_void: 409,
+  change_order_row_fixed: 409,
   estimate_not_accepted: 409,
   estimate_incomplete: 409,
   estimate_already_unlocked: 409,
@@ -110,8 +120,9 @@ const baseRevisionField: FieldSchema = {
   description: 'Saved Draws revision this change is based on (from draws.get_book). A write against an older revision is refused with stale_base_revision and changes nothing.',
 };
 const drawIdField = id('Draw ID, such as draft-1.');
-const lineIdField = id('Draw line ID (the estimate line ID it came from).');
+const lineIdField = id('Draw line ID (the estimate line ID or approved change order ID it came from).');
 const billIdField = id('Vendor bill ID.');
+const changeOrderIdField = id('Change order ID.');
 
 /**
  * Nested objects are strict too: an unknown or misspelled field (say `fundedCent`) is refused with
@@ -140,6 +151,7 @@ const rowFields = ['rowId', 'description', 'amountCents', 'attributedLineId', 'c
 const billFields = ['billId', 'vendorLabel', 'billNumber', 'description', 'amountCents', 'costCode', 'documentSha256', 'document'] as const;
 const documentFields = ['fileName', 'mediaType', 'byteLength', 'sha256'] as const;
 const billChangeFields = ['vendorLabel', 'billNumber', 'description', 'amountCents', 'costCode'] as const;
+const changeOrderChangeFields = ['description', 'amountCents', 'attributedLineId', 'costCode'] as const;
 
 function checkNewBookShape(value: unknown) {
   const book = strictObject(value, 'book', bookFields);
@@ -155,6 +167,9 @@ function checkNestedShape(type: DrawCommandType, values: Record<string, unknown>
     if (bill.document !== undefined && bill.document !== null) strictObject(bill.document, 'bill.document', documentFields);
   }
   if (type === 'update_bill') strictObject(values.changes, 'changes', billChangeFields);
+  if (type === 'add_change_order') strictObject(values.changeOrder, 'changeOrder', ['changeOrderId', 'pricing', ...changeOrderChangeFields]);
+  if (type === 'update_change_order') strictObject(values.changes, 'changes', changeOrderChangeFields);
+  if (type === 'attach_change_order_document') strictObject(values.document, 'document', ['fileName', 'mediaType']);
   if (type === 'attach_bill_document' && values.document !== undefined) strictObject(values.document, 'document', documentFields);
 }
 
@@ -350,6 +365,38 @@ const commandInputs: Record<DrawCommandType, { properties: Record<string, FieldS
     },
   },
   remove_contingency_row: { properties: { drawId: drawIdField, rowId: id('Contingency row ID.') } },
+  add_change_order: {
+    properties: {
+      changeOrder: { type: 'object', description: 'Draft change order: { changeOrderId, description, amountCents, pricing? (fixed_price), attributedLineId?, costCode? }.' },
+    },
+  },
+  update_change_order: {
+    properties: {
+      changeOrderId: changeOrderIdField,
+      changes: { type: 'object', description: 'Draft changes: { description?, amountCents?, attributedLineId?, costCode? }. Omitted fields are kept and null clears an attribution or code.' },
+    },
+  },
+  remove_change_order: { properties: { changeOrderId: changeOrderIdField } },
+  approve_change_order: {
+    properties: {
+      changeOrderId: changeOrderIdField,
+      approvedBy: { type: 'string', minLength: 1, maxLength: 200, description: 'Name of the customer who approved this outside Projects.' },
+      approvedOn: { type: 'string', description: 'Approval day in YYYY-MM-DD, today or earlier.' },
+    },
+  },
+  void_change_order: {
+    properties: {
+      changeOrderId: changeOrderIdField,
+      reason: { type: 'string', minLength: 1, maxLength: 300, description: 'Reason to keep in the change order’s void record.' },
+    },
+  },
+  attach_change_order_document: {
+    properties: {
+      changeOrderId: changeOrderIdField,
+      documentBase64: { type: 'string', maxLength: maxBase64Length, description: 'Signed copy bytes, base64 encoded (1 byte to 8 MB).' },
+      document: { type: 'object', description: 'File details: { fileName, mediaType }. SHA-256 and length come from the bytes.' },
+    },
+  },
   register_bill: {
     properties: {
       bill: {
@@ -422,6 +469,12 @@ const commandText: Record<DrawCommandType, { title: string; description: string;
   fund_contingency: { title: 'Fund Contingency', description: 'Set the approved Contingency pool amount.', app: 'Draws: the Contingency figure in the header line, then Approved Contingency' },
   add_contingency_row: { title: 'Add a Contingency charge', description: 'Add a described Contingency charge to a draft, optionally attributed to a line or cost code.', app: "Draws sheet: the Contingency band's add row (New charge, Amount, Add), or Add charge in its pane" },
   remove_contingency_row: { title: 'Remove a Contingency charge', description: 'Remove a Contingency charge from a draft.', app: 'Draws sheet: Remove on a Contingency charge, or Remove in its pane' },
+  add_change_order: { title: 'Draft a change order', description: 'Add a positive, fixed-price draft change order to this job’s register.', app: 'Draws: Change orders add row (planned in slice 3)' },
+  update_change_order: { title: 'Edit a change order', description: 'Edit a draft change order’s description, amount or attribution.', app: 'Draws: change order pane (planned in slice 3)' },
+  remove_change_order: { title: 'Remove a draft change order', description: 'Remove a draft from the change order register.', app: 'Draws: change order pane, Remove (planned in slice 3)' },
+  approve_change_order: { title: 'Record a change order approval', description: 'Record the customer’s approval, assign the next change order number and create its billable row.', app: 'Draws: change order pane, Approve… (planned in slice 3)' },
+  void_change_order: { title: 'Void an approved change order', description: 'Remove an approved change order’s billable row if it has no billing or costs. Keep its paperwork and number.', app: 'Draws: change order pane, Void… (planned in slice 3)' },
+  attach_change_order_document: { title: 'Attach a signed change order', description: 'Store the signed copy once, with a verified SHA-256 and length.', app: 'Draws: change order pane, Attach (planned in slice 3)' },
   register_bill: {
     title: 'Add a vendor bill',
     description: 'Add a vendor bill to the invoice lookup (synthetic feed or manual upload with its file). Duplicates by file, or by vendor and bill number ignoring case, spaces and punctuation, are refused.',
@@ -494,7 +547,12 @@ function storeBillBytes(context: DrawsContext, jobId: string, bytes: Uint8Array)
 }
 
 /** Attach a file to an existing bill: the fingerprint and size always come from the bytes sent. */
-function attachDocumentWithBytes(current: DrawBook, values: Record<string, unknown>, context: DrawsContext): DrawBook {
+function attachDocumentWithBytes(
+  type: 'attach_bill_document' | 'attach_change_order_document',
+  current: DrawBook,
+  values: Record<string, unknown>,
+  context: DrawsContext,
+): DrawBook {
   const bytes = decodeBillDocument(values.documentBase64 as string);
   const sha256 = sha256Bytes(bytes);
   const given = (values.document ?? {}) as Partial<BillDocument>;
@@ -508,7 +566,12 @@ function attachDocumentWithBytes(current: DrawBook, values: Record<string, unkno
     byteLength: bytes.byteLength,
     sha256,
   };
-  const command: DrawCommand = { type: 'attach_bill_document', billId: values.billId as string, document };
+  const command: DrawCommand = type === 'attach_bill_document'
+    ? { type, billId: values.billId as string, document }
+    : {
+      type, changeOrderId: values.changeOrderId as string,
+      document: { ...document, fileName: given.fileName as string, mediaType: given.mediaType as string },
+    };
   const book = applyDrawCommand(current, command, commandContext(context, ''));
   storeBillBytes(context, book.jobId, bytes);
   return book;
@@ -526,7 +589,9 @@ function commandContext(context: DrawsContext, requestId: string, chargeId = '')
  */
 export function drawsCommandChange(type: DrawCommandType, book: DrawBook, values: Record<string, unknown>, context: DrawsContext): DrawsChange {
   checkNestedShape(type, values);
-  if (type === 'attach_bill_document') return { book: attachDocumentWithBytes(book, values, context), data: null };
+  if (type === 'attach_bill_document' || type === 'attach_change_order_document') {
+    return { book: attachDocumentWithBytes(type, book, values, context), data: null };
+  }
   const spec = commandInputs[type];
   const fields: Record<string, unknown> = { type };
   for (const key of Object.keys(spec.properties)) if (key !== 'documentBase64' && key in values) fields[key] = values[key];
@@ -536,6 +601,13 @@ export function drawsCommandChange(type: DrawCommandType, book: DrawBook, values
     requireVoidDrawInvoice(context.billing, findDraw(book, command.drawId));
   }
   if (command.type === 'register_bill') return { book: registerBillWithDocument(book, values, context, command), data: null };
+  if (command.type === 'void_change_order' && findChangeOrder(book, command.changeOrderId).status === 'approved') {
+    // A Draw can be reopened, cleared or deleted. Its earlier issue still recorded billing.
+    const snapshots = Object.values(context.store.read(book.jobId)?.snapshots ?? {});
+    if (snapshots.some((snapshot) => snapshot.draws.some((draw) => draw.status === 'issued' && entryCents(draw, command.changeOrderId) > 0))) {
+      throw new DrawsError('change_order_billed', { changeOrderId: command.changeOrderId });
+    }
+  }
   const chargeId = command.type === 'issue_draw' ? chargeIdFor(book.jobId, command.drawId) : '';
   const next = applyDrawCommand(book, command, commandContext(context, values.requestId as string, chargeId));
   if (command.type === 'issue_draw') {
@@ -585,7 +657,7 @@ function bookFromEstimate(job: StoredJob, contingencyCents: number | null): Draw
   const template = templates.find((item) => item.id === snapshot.templateId);
   const categoryNames = new Map((template?.categories ?? []).map((category) => [category.id, category.name] as const));
   const categoryIds = [...new Set(draft.lines.map((line) => line.categoryId))];
-  if (categoryIds.includes('change-orders') || draft.lines.some((line) => line.lineId === 'change-orders')) {
+  if (categoryIds.includes(changeOrdersCategoryId) || draft.lines.some((line) => line.lineId === changeOrdersCategoryId)) {
     throw new DrawsRefusal('estimate_reserved_id');
   }
   return {
@@ -607,12 +679,18 @@ function bookFromEstimate(job: StoredJob, contingencyCents: number | null): Draw
     contingency: { label: 'Contingency', fundedCents: contingencyCents },
     draws: [],
     bills: [],
+    changeOrders: [],
   };
 }
 
 function mergeAcceptedBook(existing: DrawsRecord, accepted: DrawBook, previousNames: ReadonlyMap<string, string>): DrawBook {
   const current = existing.book;
   const incoming = new Map(accepted.lines.map((line) => [line.lineId, line]));
+  for (const order of current.changeOrders ?? []) {
+    if (incoming.has(order.changeOrderId)) {
+      throw new DrawsRefusal('estimate_line_in_use', 'An estimate line uses a change order ID. Give the estimate line a different ID.', { lineId: order.changeOrderId });
+    }
+  }
   const billed = new Set(current.draws.flatMap((draw) => draw.entries.filter((entry) => entry.currentCents > 0).map((entry) => entry.lineId)));
   // A voided invoice is still an issued document, even if its Draw was reopened and deleted.
   for (const snapshot of Object.values(existing.snapshots ?? {})) {
@@ -645,7 +723,7 @@ function mergeAcceptedBook(existing: DrawsRecord, accepted: DrawBook, previousNa
   return {
     ...current,
     categories: [...current.categories, ...accepted.categories.filter((category) => !knownCategories.has(category.categoryId))],
-    lines: [...lines, ...incoming.values()],
+    lines: [...lines.filter((line) => !line.changeOrderId), ...incoming.values(), ...lines.filter((line) => line.changeOrderId)],
   };
 }
 
@@ -771,7 +849,7 @@ const readEstimateLock: OperationDefinition = {
 // ---------------------------------------------------------------------------------------------------------------
 // The catalog
 
-const destructiveCommands = new Set<DrawCommandType>(['remove_draft', 'remove_contingency_row', 'remove_bill', 'detach_bill', 'reject_bill_match', 'reopen_draw']);
+const destructiveCommands = new Set<DrawCommandType>(['remove_draft', 'remove_contingency_row', 'remove_change_order', 'void_change_order', 'remove_bill', 'detach_bill', 'reject_bill_match', 'reopen_draw']);
 
 const commandOperations: OperationDefinition[] = drawCommandTypes.map((type) => {
   const spec = commandInputs[type];
@@ -838,11 +916,12 @@ export const drawsOperations: readonly OperationDefinition[] = [
   readOperation(
     'draws.get_book',
     'Read the Draw book',
-    'Read the Draw book, its revision, the Contingency balance, and the invoice of each issued Draw (invoices: { drawId: { invoiceId, number, status, replacedByNumber } }; status missing means the invoice write was lost and a retry or restart finishes it). A job whose estimate is not accepted is refused with estimate_not_accepted.',
+    'Read the Draw book, its revision, the Contingency balance, each change order with billedCents and leftToBillCents, and the invoice of each issued Draw. An invoice status of missing means a retry or restart finishes the invoice write. A job whose estimate is not accepted is refused with estimate_not_accepted.',
     "Draws (with each issued Draw's invoice number and status); Billing: Reopen Draw N reads its revision",
     {},
     (record, _input, context) => ({
       book: record.book,
+      changeOrders: readChangeOrders(record.book),
       contingency: contingencyLedger(record.book),
       unresolved: unresolvedBills(record.book),
       invoices: drawInvoiceFacts(context.billing as BillingStore, record.book),
@@ -870,6 +949,19 @@ export const drawsOperations: readonly OperationDefinition[] = [
   readOperation('draws.reprint_packet', 'Reprint an issued packet', 'Reprint an issued Draw packet exactly as issued.', "Draws: an issued Draw's Invoice in the header line (its packet under the face)", { drawId: drawIdField }, (record, input) =>
     reprintPacket(record.book, input.drawId as string),
   ),
+  readOperation('draws.read_change_order_document', 'Read a signed change order', 'Read the signed copy and its bytes (base64), checked against its SHA-256.', 'Draws: change order pane, Open (planned in slice 3)', { changeOrderId: changeOrderIdField }, (record, input, context) => {
+    const { changeOrderId, document } = findChangeOrder(record.book, input.changeOrderId as string);
+    const missing = 'That change order’s signed copy is not stored.';
+    if (!document) throw new DrawsRefusal('unknown_document', missing, { changeOrderId });
+    let bytes: Uint8Array | null;
+    try {
+      bytes = context.store.readBillDocument(record.book.jobId, document.sha256);
+    } catch {
+      throw new DrawsRefusal('store_damaged');
+    }
+    if (!bytes) throw new DrawsRefusal('unknown_document', missing, { changeOrderId });
+    return { changeOrderId, document, sha256: document.sha256, bytesBase64: Buffer.from(bytes).toString('base64') };
+  }),
   readOperation('draws.suggest_bill_matches', 'Suggest bill matches', 'Suggest Draw Helper lines for a vendor bill.', 'Vendor bills: Review matches', { billId: billIdField }, (record, input) =>
     suggestMatches(record.book, input.billId as string),
   ),

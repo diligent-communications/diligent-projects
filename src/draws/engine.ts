@@ -10,6 +10,7 @@ import {
   type ContingencyRow,
   type Draw,
   type DrawBook,
+  type DrawCharge,
   type DrawLine,
 } from './model.ts';
 
@@ -19,6 +20,11 @@ export function findLine(book: DrawBook, lineId: string): DrawLine {
   const line = book.lines.find((item) => item.lineId === lineId);
   if (!line) throw new DrawsError('unknown_line', { lineId });
   return line;
+}
+
+/** The total that this row can bill across all Draws. */
+export function lineCeilingCents(_book: DrawBook, line: DrawLine): number {
+  return line.approvedCents;
 }
 
 export function findDraw(book: DrawBook, drawId: string): Draw {
@@ -142,15 +148,18 @@ export function percentCompleteIsStale(book: DrawBook, drawId: string, lineId: s
   const entry = draw.entries.find((item) => item.lineId === lineId);
   if (!entry || entry.percentCompleteBps == null) return false;
   const line = findLine(book, lineId);
-  return percentCompleteSuggestionCents(line.approvedCents, entry.percentCompleteBps, priorBilledCents(book, lineId)) !== entry.currentCents;
+  return percentCompleteSuggestionCents(lineCeilingCents(book, line), entry.percentCompleteBps, priorBilledCents(book, lineId)) !== entry.currentCents;
 }
 
 export type DrawHelperRow = {
   lineId: string;
+  changeOrderId: string | null;
+  pricing: 'fixed_price';
   categoryId: string;
   label: string;
   done: boolean;
   approvedCents: number;
+  ceilingCents: number;
   priorBilledCents: number;
   actualDrawCents: number;
   toDateCents: number;
@@ -199,20 +208,24 @@ export function drawHelperRow(book: DrawBook, drawId: string, lineId: string): D
   const recorded = recordedCostCents(book, lineId);
   const basis = line.overrideCostCents ?? recorded;
   const target = targetBeforeTaxCents(basis, line.markupBps);
-  const suggested = target == null ? null : Math.min(Math.max(0, target - prior), Math.max(0, line.approvedCents - prior));
+  const ceiling = lineCeilingCents(book, line);
+  const suggested = target == null ? null : Math.min(Math.max(0, target - prior), Math.max(0, ceiling - prior));
   const suggestedTax = suggested == null || draw.taxRateBps == null ? null : applyBps(suggested, draw.taxRateBps);
   const recordedTarget = targetBeforeTaxCents(recorded, line.markupBps);
   const actualTax = draw.taxRateBps == null ? null : applyBps(actual, draw.taxRateBps);
   return {
     lineId,
+    changeOrderId: line.changeOrderId ?? null,
+    pricing: line.pricing ?? 'fixed_price',
     categoryId: line.categoryId,
     label: line.label,
     done: line.done,
     approvedCents: line.approvedCents,
+    ceilingCents: ceiling,
     priorBilledCents: prior,
     actualDrawCents: actual,
     toDateCents: toDate,
-    unusedAllowanceCents: line.approvedCents - toDate,
+    unusedAllowanceCents: ceiling - toDate,
     percentCompleteBps: draw.entries.find((entry) => entry.lineId === lineId)?.percentCompleteBps ?? null,
     percentCompleteStale: percentCompleteIsStale(book, drawId, lineId),
     manualCostCents: line.manualCostCents,
@@ -244,6 +257,7 @@ export function drawHelperRows(book: DrawBook, drawId: string): DrawHelperRow[] 
 export type DrawTotals = {
   fixedPriceCents: number;
   contingencyCents: number;
+  charges: DrawCharge[];
   subtotalCents: number;
   taxRateBps: number | null;
   taxCents: number | null;
@@ -252,13 +266,25 @@ export type DrawTotals = {
 
 export function drawTotals(book: DrawBook, drawId: string): DrawTotals {
   const draw = findDraw(book, drawId);
-  const fixedPriceCents = checkedSum(draw.entries.map((entry) => entry.currentCents));
+  const changeOrderIds = new Set(book.lines.flatMap((line) => line.changeOrderId ? [line.lineId] : []));
+  let fixedPriceCents = 0;
+  let changeOrderCents = 0;
+  for (const { lineId, currentCents } of draw.entries) {
+    if (changeOrderIds.has(lineId)) changeOrderCents = checkedAdd(changeOrderCents, currentCents);
+    else fixedPriceCents = checkedAdd(fixedPriceCents, currentCents);
+  }
   const contingency = contingencyCents(draw);
-  const subtotal = checkedAdd(fixedPriceCents, contingency);
+  const charges: DrawCharge[] = [
+    { kind: 'fixed-price', amountCents: fixedPriceCents },
+    { kind: 'change-orders', amountCents: changeOrderCents },
+    { kind: 'contingency', amountCents: contingency },
+  ];
+  const subtotal = checkedSum(charges.map((charge) => charge.amountCents));
   const tax = draw.taxRateBps == null ? null : applyBps(subtotal, draw.taxRateBps);
   return {
     fixedPriceCents,
     contingencyCents: contingency,
+    charges: charges.filter((charge) => charge.amountCents > 0),
     subtotalCents: subtotal,
     taxRateBps: draw.taxRateBps,
     taxCents: tax,
@@ -274,8 +300,9 @@ export function issueBlockers(book: DrawBook, drawId: string): string[] {
   if (draw.taxRateBps == null) blockers.push('tax_rate_missing');
   if (drawTotals(book, drawId).subtotalCents === 0) blockers.push('draw_empty');
   for (const entry of draw.entries) {
+    if (entry.currentCents === 0) continue;
     const line = findLine(book, entry.lineId);
-    if (priorBilledCents(book, entry.lineId) + entry.currentCents > line.approvedCents) {
+    if (entry.currentCents > lineCeilingCents(book, line) - priorBilledCents(book, entry.lineId)) {
       blockers.push('line_ceiling_exceeded');
       break;
     }
@@ -334,6 +361,8 @@ export function reopenDraw(book: DrawBook, drawId: string): DrawBook {
   ];
   target.status = 'draft';
   target.issue = null;
+  const lineIds = new Set(book.lines.map((line) => line.lineId));
+  target.entries = target.entries.filter((entry) => entry.currentCents > 0 || lineIds.has(entry.lineId));
   return next;
 }
 
@@ -387,13 +416,14 @@ export function setTaxRate(book: DrawBook, drawId: string, taxRateBps: number | 
 function assertLineFits(book: DrawBook, lineId: string, currentCents: number) {
   const line = findLine(book, lineId);
   const prior = priorBilledCents(book, lineId);
-  if (prior + currentCents > line.approvedCents) {
+  const ceiling = lineCeilingCents(book, line);
+  if (currentCents > ceiling - prior) {
     throw new DrawsError('line_ceiling_exceeded', {
       lineId,
       approvedCents: line.approvedCents,
       priorBilledCents: prior,
       attemptedCents: currentCents,
-      maxCurrentCents: Math.max(0, line.approvedCents - prior),
+      maxCurrentCents: Math.max(0, ceiling - prior),
     });
   }
 }
@@ -434,7 +464,7 @@ export function setLineAmount(book: DrawBook, drawId: string, lineId: string, cu
 /** Bill a fixed-price line by percent complete: approved × percent − prior billing. */
 export function applyPercentComplete(book: DrawBook, drawId: string, lineId: string, percentCompleteBps: number): DrawBook {
   const line = findLine(book, lineId);
-  const cents = percentCompleteSuggestionCents(line.approvedCents, percentCompleteBps, priorBilledCents(book, lineId));
+  const cents = percentCompleteSuggestionCents(lineCeilingCents(book, line), percentCompleteBps, priorBilledCents(book, lineId));
   return putEntry(book, drawId, lineId, cents, percentCompleteBps);
 }
 
@@ -489,7 +519,7 @@ export function setMarkup(book: DrawBook, lineId: string, markupBps: number | nu
 /** Rename a line for future Draws. Issued packets keep the label they were issued with. */
 export function renameLine(book: DrawBook, lineId: string, label: string): DrawBook {
   const text = requireText(label, 'label_required');
-  findLine(book, lineId);
+  if (findLine(book, lineId).changeOrderId) throw new DrawsError('change_order_row_fixed', { lineId });
   const next = cloneBook(book);
   findLine(next, lineId).label = text;
   return next;

@@ -4,9 +4,10 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { buildDrawFace } from '../billing/engine.ts';
 import { applyDrawCommand, type DrawCommand } from './commands.ts';
 import { syntheticDrawBook } from './fixtures.ts';
-import { DrawsError, formatMoney, localBusinessDate, type DrawBook } from './model.ts';
+import { DrawsError, formatMoney, localBusinessDate, type DrawBook, type DrawPacketSnapshot } from './model.ts';
 import {
   approvedContingencyText,
   buildDraftPacketPreview,
@@ -22,6 +23,12 @@ import {
 } from './packet.ts';
 
 let sequence = 0;
+function legacyPacketContent(packet: DrawPacketSnapshot) {
+  assert.equal(packet.schema, 'draw-packet/v2');
+  const { digest: _digest, changeOrders: _changeOrders, charges: _charges, schema: _schema, ...content } = packet;
+  return { schema: 'draw-packet/v1' as const, ...content };
+}
+
 function run(book: DrawBook, ...commands: DrawCommand[]): DrawBook {
   return commands.reduce((current, command) => {
     sequence += 1;
@@ -173,8 +180,7 @@ test('issue records the server-derived invoice ID and Bill To, never an invoice 
   // A Draw issued before this change: a PREVIEW- number inside the packet and its digest. Left alone, it still verifies.
   const legacy = structuredClone(issued);
   const target = legacy.draws[0]!;
-  const { digest: _old, ...content } = target.issue!.snapshot;
-  const oldContent = { ...content, invoiceNumber: 'PREVIEW-job-synthetic-1-D01' };
+  const oldContent = { ...legacyPacketContent(target.issue!.snapshot), invoiceNumber: 'PREVIEW-job-synthetic-1-D01' };
   target.issue = { chargeId: target.issue!.chargeId, drawNumber: 1, invoiceNumber: 'PREVIEW-job-synthetic-1-D01', issuedAt: target.issue!.issuedAt, actor: target.issue!.actor, requestId: 'r', snapshot: { ...oldContent, digest: packetDigest(oldContent) } };
   assert.equal(reprintPacket(legacy, 'd1').invoiceNumber, 'PREVIEW-job-synthetic-1-D01');
 });
@@ -246,6 +252,46 @@ test('every issued packet reconciles, including Contingency when this Draw has n
   for (const field of ['totals.contractCents', 'totals.priorBilledBeforeTaxCents', 'contingency.priorIssuedCents', 'remainingContingencyText(packet)', 'totals.fixedPrice.remainingCents']) {
     assert.ok(component.includes(field), field);
   }
+});
+
+test('a packet issued by the previous build still verifies and yields the original two invoice lines', () => {
+  const packet: DrawPacketSnapshot = {
+    schema: 'draw-packet/v1',
+    jobId: 'syn-slice1-baseline', customerLabel: 'Synthetic Customer', jobLabel: 'Synthetic Site',
+    drawId: 'baseline', drawNumber: 1, chargeId: 'chg-61bc9f1aa55399555b209385',
+    issuedAt: '2026-12-01T12:49:35.932Z', issueDate: '2026-12-01', taxRateBps: 825, poolFunded: true,
+    groups: [
+      { categoryId: 'rough-carpentry', heading: 'Rough carpentry', lines: [
+        { lineId: 'materials', label: 'Materials', approvedCents: 22_000, priorCents: 0, currentCents: 12_000, remainingCents: 10_000, done: false },
+      ] },
+      { categoryId: 'flooring', heading: 'Flooring', lines: [
+        { lineId: 'carpet', label: 'Carpet', approvedCents: 0, priorCents: 0, currentCents: 0, remainingCents: 0, done: false },
+        { lineId: 'exterior-doors', label: 'Exterior doors', approvedCents: 495_000, priorCents: 0, currentCents: 0, remainingCents: 495_000, done: false },
+      ] },
+    ],
+    contingency: {
+      label: 'Contingency', fundedCents: 50_000, priorIssuedCents: 0, currentCents: 2_500, remainingAfterCents: 47_500,
+      rows: [{ rowId: 'baseline-contingency', description: 'Synthetic contingency', amountCents: 2_500, attributedLineId: 'materials', attributedLabel: 'Materials', costCode: null }],
+    },
+    totals: {
+      fixedPrice: { approvedCents: 517_000, priorCents: 0, currentCents: 12_000, remainingCents: 505_000 },
+      contractCents: 567_000, priorBilledBeforeTaxCents: 0, fixedPriceCurrentCents: 12_000, contingencyCurrentCents: 2_500,
+      subtotalCents: 14_500, taxCents: 1_196, customerChargeCents: 15_696, billedToDateBeforeTaxCents: 14_500, balanceBeforeTaxCents: 552_500,
+    },
+    digest: '6721f2b97001d2995e5f681901ec360f10d93070b19cd87a847543a7985dc0b6',
+  };
+  assert.equal(verifyPacket(packet), true);
+  const face = buildDrawFace({
+    packet, number: 'INV-0001', replacesNumber: null,
+    seller: { name: 'Synthetic Builder', address: '', phone: '', email: '' },
+    billTo: { name: 'Synthetic Customer', billingAddress: '', customerId: null },
+  });
+  assert.deepEqual(face.packet, packet);
+  assert.deepEqual(face.lines, [
+    { lineId: 'fixed-price', description: 'Fixed-price work, Draw 1', amountCents: 12_000 },
+    { lineId: 'contingency', description: 'Contingency, Draw 1', amountCents: 2_500 },
+  ]);
+  assert.equal(face.totalCents, 15_696);
 });
 
 test('the draft preview is the same line-by-line packet, clearly not issued', () => {
@@ -322,7 +368,7 @@ test('an issued Draw on an unfunded pool keeps "Not funded" in its frozen, diges
   assert.equal(approvedContingencyText(zeroPacket), formatMoney(0));
 
   // A packet issued before the field existed still verifies and keeps showing its stored amount.
-  const { poolFunded: _dropped, digest: _digest, ...legacyContent } = structuredClone(frozen);
+  const { poolFunded: _dropped, ...legacyContent } = legacyPacketContent(frozen);
   const legacy = { ...legacyContent, digest: packetDigest(legacyContent) };
   assert.ok(verifyPacket(legacy));
   assert.equal(approvedContingencyText(legacy), formatMoney(0));

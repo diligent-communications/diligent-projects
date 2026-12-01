@@ -2,7 +2,7 @@
  * Billing rules, pure: draft edits, totals, what blocks issue, the frozen face and its digest.
  * Nothing here reads a store or the clock; the server passes in what it needs.
  */
-import { DrawsError, applyBps, checkIssueDate, checkedAdd, checkedSum } from '../draws/model.ts';
+import { DrawsError, applyBps, checkIssueDate, checkedAdd, checkedSum, drawChargeLabels, type DrawCharge } from '../draws/model.ts';
 import type { DrawPacketSnapshot } from '../draws/model.ts';
 import { canonicalJson, sha256Hex, verifyPacket } from '../draws/packet.ts';
 import {
@@ -117,17 +117,20 @@ export type DrawFaceInput = {
 };
 
 /**
- * The printed face of a Draw invoice, frozen from the issued Draw packet: the Draw's two charges as lines
- * ("Fixed-price work, Draw 2" and "Contingency, Draw 2", a zero row left out), the packet's subtotal, tax and
- * customer charge as the totals, the job site from the book, and the whole packet embedded. The packet must still
- * match its own digest.
+ * Freeze the printed invoice with the issued packet's charge lines, totals, job site and the full supporting
+ * packet. Earlier packets have two charge amounts and omit either line when its amount is zero.
  */
 export function buildDrawFace(input: DrawFaceInput): InvoiceFace {
   const { packet } = input;
   if (!verifyPacket(packet)) throw new BillingError('packet_digest_mismatch', { drawId: packet.drawId });
-  const lines: InvoiceLine[] = [];
-  if (packet.totals.fixedPriceCurrentCents > 0) lines.push({ lineId: 'fixed-price', description: `Fixed-price work, Draw ${packet.drawNumber}`, amountCents: packet.totals.fixedPriceCurrentCents });
-  if (packet.totals.contingencyCurrentCents > 0) lines.push({ lineId: 'contingency', description: `Contingency, Draw ${packet.drawNumber}`, amountCents: packet.totals.contingencyCurrentCents });
+  const legacyCharges: DrawCharge[] = [
+    { kind: 'fixed-price', amountCents: packet.totals.fixedPriceCurrentCents },
+    { kind: 'contingency', amountCents: packet.totals.contingencyCurrentCents },
+  ];
+  const charges = packet.schema === 'draw-packet/v2' ? packet.charges : legacyCharges.filter((charge) => charge.amountCents > 0);
+  const lines: InvoiceLine[] = charges.map((charge) => ({
+    lineId: charge.kind, description: `${drawChargeLabels[charge.kind]}, Draw ${packet.drawNumber}`, amountCents: charge.amountCents,
+  }));
   // The face prints the packet's own figures; the lines must add up to them exactly.
   const subtotalCents = money(() => checkedSum(lines.map((line) => line.amountCents)));
   if (subtotalCents !== packet.totals.subtotalCents) throw new BillingError('amount_out_of_range', { subtotalCents, packetSubtotalCents: packet.totals.subtotalCents });

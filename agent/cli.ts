@@ -18,7 +18,7 @@ export type CliResult = { code: number; stdout: string; stderr: string };
 
 const globalFlags = ['api', 'actor-label', 'input', 'file'];
 /** Operations that take file bytes, which --file reads from disk. */
-const fileOperations = new Set(['document.attach', 'draws.register_bill', 'draws.attach_bill_document']);
+const fileOperations = new Set(['document.attach', 'draws.register_bill', 'draws.attach_bill_document', 'draws.attach_change_order_document']);
 
 function usage(): string {
   const lines = [
@@ -34,7 +34,7 @@ function usage(): string {
     '  --api <url>            Local API address (default http://127.0.0.1:5199, or PROJECTS_API).',
     '  --actor-label <text>   Name recorded in job history (or PROJECTS_ACTOR_LABEL). Changes are always recorded as an agent.',
     '  --input <json>         Give inputs as one JSON object; flags override its fields.',
-    '  --file <path>          document.attach, draws.register_bill and draws.attach_bill_document: read the file bytes',
+    `  --file <path>          Read file bytes for ${[...fileOperations].join(', ')}`,
     '                         (bytesBase64 or documentBase64, and a default name) from a file.',
     '',
     'A write needs --baseRevision (from job.read, schedule.read for Schedule, draws.get_book for Draws, or for Billing the record\'s own',
@@ -165,7 +165,7 @@ export async function runCli(argv: string[], env: Record<string, string | undefi
   }
   const file = flags.get('file');
   if (file !== undefined) {
-    if (!fileOperations.has(definition.name)) return usageError('--file is only for document.attach, draws.register_bill and draws.attach_bill_document.', definition.name);
+    if (!fileOperations.has(definition.name)) return usageError(`--file is only for ${[...fileOperations].join(', ')}.`, definition.name);
     let size: number;
     try {
       size = statSync(file).size;
@@ -191,7 +191,9 @@ export async function runCli(argv: string[], env: Record<string, string | undefi
       if (input.name === undefined) input.name = basename(file);
     } else {
       input.documentBase64 = bytes.toString('base64');
-      if (definition.name === 'draws.attach_bill_document' && input.document === undefined) input.document = { fileName: basename(file), mediaType: 'application/octet-stream' };
+      if ((definition.name === 'draws.attach_bill_document' || definition.name === 'draws.attach_change_order_document') && input.document === undefined) {
+        input.document = { fileName: basename(file), mediaType: 'application/octet-stream' };
+      }
     }
   }
   if (Object.hasOwn(definition.input.properties, 'requestId') && input.requestId === undefined) input.requestId = `req-${randomUUID()}`;

@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -264,8 +264,60 @@ async function readFirstIssuedPacket(appFetch: typeof fetch, invoiceId: string):
   return (ok(answer) as unknown as { face: { packet: DrawPacketSnapshot } }).face.packet;
 }
 
+const signedCopy = Buffer.from('Synthetic signed change order');
+
+async function agentBillsChangeOrders(call: Call, jobId: string, appFetch: typeof fetch) {
+  let revision = ok(await call('draws.get_book', { jobId })).revision;
+  const send = async (operation: string, requestId: string, fields: Record<string, unknown>) => {
+    const result = ok(await call(operation, { jobId, requestId, baseRevision: revision, ...fields }));
+    revision = result.revision;
+    return result;
+  };
+  const add = (changeOrderId: string, amountCents: number) =>
+    send('draws.add_change_order', `add-${changeOrderId}`, { changeOrder: { changeOrderId, amountCents, description: 'Add a side door' } });
+  const approve = (changeOrderId: string) =>
+    send('draws.approve_change_order', `approve-${changeOrderId}`, { changeOrderId, approvedBy: 'Synthetic Customer', approvedOn: '2020-01-01' });
+  await add('co-draft', 2000);
+  await send('draws.update_change_order', 'edit-co', { changeOrderId: 'co-draft', changes: { amountCents: 1800 } });
+  await send('draws.remove_change_order', 'remove-co', { changeOrderId: 'co-draft' });
+  await add('co-1', 10_000);
+  await approve('co-1');
+  await add('co-2', 2500);
+  await approve('co-2');
+  await send('draws.void_change_order', 'void-co', { changeOrderId: 'co-2', reason: 'Synthetic cancellation' });
+  const attached = await send('draws.attach_change_order_document', 'attach-co-file', {
+    changeOrderId: 'co-1', documentBase64: signedCopy.toString('base64'),
+    document: { fileName: 'signed-synthetic.txt', mediaType: 'text/plain' },
+  });
+  const copy = ok(await call('draws.read_change_order_document', { jobId, changeOrderId: 'co-1' })).data as { bytesBase64: string; sha256: string };
+  assert.equal(copy.bytesBase64, signedCopy.toString('base64'));
+  assert.equal(copy.sha256, (attached.book as DrawBook).changeOrders?.[0]?.document?.sha256);
+
+  await send('estimate.unlock', 'unlock-with-orders', { reason: 'Synthetic amendment' });
+  const reaccepted = await send('estimate.accept', 'accept-with-orders', {});
+  assert.deepEqual((reaccepted.book as DrawBook).changeOrders, (attached.book as DrawBook).changeOrders);
+  assert.equal((reaccepted.book as DrawBook).lines.find((line) => line.lineId === 'co-1')?.approvedCents, 10_000);
+
+  for (const [drawId, currentCents] of [['co-draw-1', 6000], ['co-draw-2', 4000]] as const) {
+    await send('draws.create_draft', `draft-${drawId}`, { drawId });
+    await send('draws.set_tax_rate', `tax-${drawId}`, { drawId, taxRateBps: 0 });
+    await send('draws.set_line_amount', `amount-${drawId}`, { drawId, lineId: 'co-1', currentCents });
+    const issued = await send('draws.issue_draw', `issue-${drawId}`, { drawId });
+    const packet = (issued.data as { snapshot: DrawPacketSnapshot }).snapshot;
+    assert.equal(packet.schema, 'draw-packet/v2');
+    assert.deepEqual(packet.charges, [{ kind: 'change-orders', amountCents: currentCents }]);
+    const invoiceId = (issued.invoice as { invoiceId: string }).invoiceId;
+    assert.deepEqual(await readFirstIssuedPacket(appFetch, invoiceId), packet);
+  }
+  const app = await readDrawsStanding(jobId, appFetch);
+  assert.equal(app.kind, 'accepted');
+  assert.deepEqual(app.state.book.changeOrders?.map((order) => [order.number, order.status]), [[1, 'approved'], [2, 'void']]);
+  assert.equal(app.state.book.draws.find((draw) => draw.drawId === 'co-draw-2')?.issue?.snapshot.totals.subtotalCents, 4000);
+}
+
 test('an agent accepts the estimate and bills a Draw through the CLI, and the app reads the same frozen packet', async () => {
   const api = await startApi();
+  const documentDir = mkdtempSync(join(tmpdir(), 'projects-signed-copy-'));
   try {
     const env = { PROJECTS_API: api.api, PROJECTS_ACTOR_LABEL: 'Synthetic CLI agent' };
     const call: Call = async (operation, input) => {
@@ -276,6 +328,18 @@ test('an agent accepts the estimate and bills a Draw through the CLI, and the ap
     };
     const packet = await agentBillsADraw(call, 'SYN-JOB-DRAW-CLI', 'Synthetic CLI agent');
     assert.deepEqual(await appPacket(api.appFetch, 'SYN-JOB-DRAW-CLI'), packet);
+    const file = join(documentDir, 'signed-synthetic.txt');
+    writeFileSync(file, signedCopy);
+    await agentBillsChangeOrders(async (operation, input) => {
+      if (operation !== 'draws.attach_change_order_document') return call(operation, input);
+      const { documentBase64: _bytes, document: _metadata, ...fields } = input;
+      const result = await runProjects([operation, '--input', JSON.stringify(fields), '--file', file], env);
+      assert.equal(result.code, 0, result.stderr);
+      const answer = JSON.parse(result.stdout) as OperationAnswer;
+      const book = ok(answer).book as DrawBook;
+      assert.equal(book.changeOrders?.[0]?.document?.fileName, 'signed-synthetic.txt');
+      return answer;
+    }, 'SYN-JOB-DRAW-CLI', api.appFetch);
 
     // Flags work too: a boolean flag, and a made-up requestId.
     const book = ok(await call('draws.get_book', { jobId: 'SYN-JOB-DRAW-CLI' }));
@@ -290,6 +354,7 @@ test('an agent accepts the estimate and bills a Draw through the CLI, and the ap
     for (const operation of drawsOperations) assert.ok(help.stdout.includes(operation.name), operation.name);
   } finally {
     await api.close();
+    rmSync(documentDir, { recursive: true, force: true });
   }
 });
 
@@ -321,6 +386,7 @@ test('an agent accepts the estimate and bills a Draw through the MCP server, and
     };
     const packet = await agentBillsADraw(call, 'SYN-JOB-DRAW-MCP', 'Synthetic MCP agent');
     assert.deepEqual(await appPacket(api.appFetch, 'SYN-JOB-DRAW-MCP'), packet);
+    await agentBillsChangeOrders(call, 'SYN-JOB-DRAW-MCP', api.appFetch);
 
     // A person's change through the app's Draws screen hooks lands in the same book, recorded as a person.
     const hooks = drawsScreenHooks('SYN-JOB-DRAW-MCP', api.appFetch);

@@ -10,9 +10,13 @@ export type Actor = { kind: 'person' | 'agent'; label?: string };
 
 export type DrawCategory = { categoryId: string; name: string };
 
-/** A fixed-price line from the accepted estimate. `approvedCents` is its billing ceiling across every Draw. */
+export const changeOrdersCategoryId = 'change-orders';
+
+/** A billable row from the accepted estimate or from an approved change order. */
 export type DrawLine = {
   lineId: string;
+  changeOrderId?: string;
+  pricing?: 'fixed_price';
   categoryId: string;
   label: string;
   approvedCents: number;
@@ -79,6 +83,28 @@ export type VendorBillSource = 'synthetic_feed' | 'manual_upload';
 /** The uploaded file behind a manual bill. Its bytes are kept by SHA-256 in the bill document store. */
 export type BillDocument = { fileName: string; mediaType: string; byteLength: number; sha256: string };
 
+export type ChangeOrderApproval = {
+  approvedBy: string;
+  approvedOn: string;
+  recordedAt: string;
+  actor: Actor;
+  requestId: string;
+};
+
+export type ChangeOrder = {
+  changeOrderId: string;
+  description: string;
+  amountCents: number;
+  pricing: 'fixed_price';
+  attributedLineId: string | null;
+  costCode: string | null;
+  document: BillDocument | null;
+} & (
+  | { status: 'draft'; number: null; approval: null; void: null }
+  | { status: 'approved'; number: number; approval: ChangeOrderApproval; void: null }
+  | { status: 'void'; number: number; approval: ChangeOrderApproval; void: { voidedAt: string; actor: Actor; requestId: string; reason: string } }
+);
+
 /** Largest bill file Draws keeps (same limit as job documents). */
 export const maxBillDocumentBytes = 8 * 1024 * 1024;
 
@@ -143,6 +169,8 @@ export type DrawBook = {
   contingency: ContingencyPool;
   draws: Draw[];
   bills: VendorBill[];
+  /** Books written before the change-order register can omit it. */
+  changeOrders?: ChangeOrder[];
   estimateHistory?: EstimateLockEvent[];
 };
 
@@ -167,8 +195,38 @@ export type PacketContingencyRow = {
   costCode: string | null;
 };
 
-export type DrawPacketSnapshot = {
-  schema: 'draw-packet/v1';
+export type DrawCharge = {
+  kind: 'fixed-price' | 'change-orders' | 'contingency';
+  amountCents: number;
+};
+
+export const drawChargeLabels: Record<DrawCharge['kind'], string> = {
+  'fixed-price': 'Fixed-price work',
+  'change-orders': 'Change orders',
+  contingency: 'Contingency',
+};
+
+export type PacketChangeOrder = {
+  changeOrderId: string;
+  number: number;
+  description: string;
+  pricing: ChangeOrder['pricing'];
+  approvedBy: string;
+  approvedOn: string;
+  document: Pick<BillDocument, 'fileName' | 'sha256'> | null;
+  attributedLineId: string | null;
+  costCode: string | null;
+  approvedCents: number;
+  priorCents: number;
+  currentCents: number;
+  remainingCents: number;
+};
+
+export type DrawPacketVersion =
+  | { schema: 'draw-packet/v1' }
+  | { schema: 'draw-packet/v2'; changeOrders: PacketChangeOrder[]; charges: DrawCharge[] };
+
+export type DrawPacketSnapshot = DrawPacketVersion & {
   jobId: string;
   customerLabel: string;
   jobLabel: string;
@@ -203,11 +261,11 @@ export type DrawPacketSnapshot = {
     rows: PacketContingencyRow[];
   };
   totals: {
-    /** Fixed-price columns summed over every line: approved, prior, this Draw and remaining. */
+    /** Estimate line columns summed: approved, prior, this Draw and remaining. */
     fixedPrice: { approvedCents: number; priorCents: number; currentCents: number; remainingCents: number };
-    /** Fixed-price approved total plus the funded Contingency pool. */
+    /** Approved estimate and change orders plus the funded Contingency pool. */
     contractCents: number;
-    /** Fixed-price and Contingency billing on earlier issued Draws, before tax. */
+    /** Billing on earlier issued Draws, before tax. */
     priorBilledBeforeTaxCents: number;
     fixedPriceCurrentCents: number;
     contingencyCurrentCents: number;
@@ -320,6 +378,19 @@ const messages: Record<string, string> = {
   contingency_amount_zero: 'A Contingency charge must be more than $0.00.',
   contingency_row_exists: 'That Contingency row already exists.',
   unknown_contingency_row: 'That Contingency row does not exist.',
+  unknown_change_order: 'That change order does not exist.',
+  change_order_exists: 'That change order ID is already in use.',
+  change_order_amount_zero: 'A change order amount must be more than $0.00.',
+  change_order_not_draft: 'Only a draft change order can be changed, approved or removed.',
+  change_order_not_approved: 'Only an approved change order can be voided.',
+  change_order_billed: 'This change order has billing and cannot be voided.',
+  change_order_has_costs: 'Clear the hand-entered cost and detach its vendor bills before voiding this change order.',
+  change_order_document_exists: 'This change order already has a signed copy.',
+  change_order_void: 'A void change order cannot take a new signed copy.',
+  change_order_row_fixed: 'The change order description is fixed at approval.',
+  change_order_void_reason_required: 'Enter a reason for voiding this change order.',
+  approval_name_required: 'Enter the name of the customer who approved the change order.',
+  approval_date_invalid: 'Enter a real approval date that is today or earlier.',
   tax_rate_missing: 'Choose a tax rate (0% is allowed) before issuing this Draw.',
   tax_rate_out_of_range: 'Enter a tax rate from 0 to 100 percent, with up to two decimals.',
   draw_issued_locked: 'This Draw is issued and cannot be changed.',

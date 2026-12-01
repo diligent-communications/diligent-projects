@@ -49,6 +49,7 @@ import { Icon } from '../shell/icons.tsx';
 import { useDocumentTitle } from '../ui/document-title.ts';
 import { contingencyLedger, drawHelperRows, drawTotals, issueBlockers, issuedDraws, type DrawHelperRow } from './engine.ts';
 import {
+  drawChargeLabels,
   errorMessage,
   formatMoney,
   formatRate,
@@ -1377,14 +1378,12 @@ function DrawSummary({
   return (
     <section className="draw-summary" aria-label="Draw totals">
       <dl className="draw-totals">
-        <div>
-          <dt>Fixed-price lines</dt>
-          <dd>{formatMoney(totals.fixedPriceCents)}</dd>
-        </div>
-        <div>
-          <dt>{book.contingency.label}</dt>
-          <dd>{formatMoney(totals.contingencyCents)}</dd>
-        </div>
+        {totals.charges.map((charge) => (
+          <div key={charge.kind}>
+            <dt>{charge.kind === 'contingency' ? book.contingency.label : drawChargeLabels[charge.kind]}</dt>
+            <dd>{formatMoney(charge.amountCents)}</dd>
+          </div>
+        ))}
         <div>
           <dt>Before tax</dt>
           <dd>{formatMoney(totals.subtotalCents)}</dd>
