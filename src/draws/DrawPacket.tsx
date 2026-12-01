@@ -36,6 +36,8 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
   const final = packet.final ? totals.final : undefined;
   const costPlus = packet.schema === 'draw-packet/v2' ? packet.costPlus ?? [] : [];
   const costs = packet.schema === 'draw-packet/v2' ? packet.costs ?? [] : [];
+  const contractPriorCents = totals.priorBilledBeforeTaxCents - (totals.costPlus?.priorCents ?? 0);
+  const contractCurrentCents = totals.subtotalCents - (totals.costPlus?.currentCents ?? 0);
   const pricingLabel = packet.schema === 'draw-packet/v2' && packet.pricing === 'cost_plus' ? ' · Cost-Plus' : '';
   const changeOrderCurrent = final && packet.schema === 'draw-packet/v2'
     ? checkedSum(packet.changeOrders.map((order) => order.currentCents)) : 0;
@@ -87,17 +89,17 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
             <dd data-contract-cents={totals.contractCents}>{formatMoney(totals.contractCents)}</dd>
           </div>
           <div>
-            <dt>Billed on earlier Draws (before tax)</dt>
-            <dd>{formatMoney(totals.priorBilledBeforeTaxCents - (final ? totals.costPlus?.priorCents ?? 0 : 0))}</dd>
+            <dt>{costPlus.length > 0 ? 'Billed on earlier Draws, contract work' : 'Billed on earlier Draws (before tax)'}</dt>
+            <dd>{formatMoney(contractPriorCents)}</dd>
           </div>
           <div>
-            <dt>This Draw (before tax)</dt>
-            <dd>{formatMoney(totals.subtotalCents - (final ? totals.costPlus?.currentCents ?? 0 : 0))}</dd>
+            <dt>{costPlus.length > 0 ? 'This Draw, contract work' : 'This Draw (before tax)'}</dt>
+            <dd>{formatMoney(contractCurrentCents)}</dd>
           </div>
           {final ? <CloseoutRows total={final.contract} /> : <>
             <div>
-              <dt>Billed to date (before tax)</dt>
-              <dd>{formatMoney(totals.billedToDateBeforeTaxCents)}</dd>
+              <dt>{costPlus.length > 0 ? 'Billed to date, contract work' : 'Billed to date (before tax)'}</dt>
+              <dd>{formatMoney(checkedAdd(contractPriorCents, contractCurrentCents))}</dd>
             </div>
             <div className="is-total">
               <dt>{supporting ? 'Contract left to bill before tax' : 'Contract balance before tax'}</dt>

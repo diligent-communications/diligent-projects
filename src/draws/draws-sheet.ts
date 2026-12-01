@@ -6,7 +6,7 @@
  */
 import type { SheetColumn } from '../grid/layout.ts';
 import type { DrawHelperRow, ProfitStatus } from './engine.ts';
-import type { ChangeOrder, ContingencyRow, DrawBook } from './model.ts';
+import type { ChangeOrder, ContingencyRow, Draw, DrawBook } from './model.ts';
 import { groupLinesForPacket } from './packet.ts';
 
 /**
@@ -46,6 +46,11 @@ export function lineLimitCell(line: DrawHelperRow, costPlusJob: boolean): number
 
 /** On a phone: the line on two lines (its name, then the status word), and This Draw on the right. */
 export const drawNarrow = { main: 'item', side: 'thisDraw', sideWidth: 112 };
+
+/** An issued Draw uses the mark frozen in its packet. */
+export function drawKindLabel(draw: Draw): 'Draw' | 'Final Draw' {
+  return (draw.issue ? draw.issue.snapshot?.final : draw.final) ? 'Final Draw' : 'Draw';
+}
 
 /** The owner's four meanings, each with its word. Gray rows stay plain. */
 export function statusWord(status: ProfitStatus): string {

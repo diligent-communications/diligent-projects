@@ -38,11 +38,13 @@ import { DrawHelperPanel, FieldNote, Money, MoneyField, sheetMoney, StatusWord }
 import { ChangeOrderPane, changeOrderMessageRow, changeOrderSheetRows, useChangeOrderControls } from './ChangeOrderPane.tsx';
 import { readChosenFile, showDocument, type ChosenFile, type DocumentStore } from './draws-documents.ts';
 import { DrawPacket } from './DrawPacket.tsx';
-import { contingencyKey, costPlusDrawColumns, drawColumns, drawNarrow, drawSheetRows, lineIdOfKey, lineKey, lineLimitCell, type DrawSheetRow } from './draws-sheet.ts';
+import { contingencyKey, costPlusDrawColumns, drawColumns, drawKindLabel, drawNarrow, drawSheetRows, lineIdOfKey, lineKey, lineLimitCell, type DrawSheetRow } from './draws-sheet.ts';
 import type { BillToChoice, DrawsBillingReads } from './http-transport.ts';
-import { InvoiceFace, printableFromFrozen } from '../billing/InvoiceFace.tsx';
+import { draftNumberText, InvoiceFace, printableFromFrozen } from '../billing/InvoiceFace.tsx';
 import { invoiceHref } from '../billing/BillingChrome.tsx';
-import type { Reprint } from '../billing/http-transport.ts';
+import { buildDrawFace } from '../billing/engine.ts';
+import { buildDrawWaiver } from '../billing/waiver.ts';
+import type { Reprint, SettingsView } from '../billing/http-transport.ts';
 import { CellInput, CellMessage } from '../grid/cells.tsx';
 import { SheetGrid, useNarrowScreen, type SheetRow } from '../grid/SheetGrid.tsx';
 import { ViewHead } from '../shell/AppShell.tsx';
@@ -69,6 +71,8 @@ import {
 } from './model.ts';
 import {
   buildDraftPacketPreview,
+  buildPacketSnapshot,
+  formatVariance,
   groupLinesForPacket,
   reprintPacket,
   sha256HexBytes,
@@ -146,11 +150,13 @@ function formKey(jobId: string, drawId: string): string {
  */
 export function drawName(draw: Draw, invoices?: Record<string, DrawInvoiceFact>): string {
   if (!draw.issue) {
+    if (draw.final) return 'Draft (Final)';
     const reopened = draw.priorIssues?.at(-1);
     return reopened ? `Draft, reopened Draw ${reopened.drawNumber}` : `Draft ${draw.drawId}`;
   }
   const number = ownValue(invoices, draw.drawId)?.number ?? draw.issue.invoiceNumber;
-  return number ? `Draw ${draw.issue.drawNumber} · ${number}` : `Draw ${draw.issue.drawNumber}`;
+  const label = `${drawKindLabel(draw)} ${draw.issue.drawNumber}`;
+  return number ? `${label} · ${number}` : label;
 }
 
 /** An issue whose Draw was saved but whose invoice was not: the exact request to send again to finish it. */
@@ -644,6 +650,12 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   );
 
   const issueTotals = activeConfirm && draw && !locked ? drawTotals(book, draw.drawId) : null;
+  const finalDraft = Boolean(draw?.final && !locked);
+
+  function markFinal(target: Draw, final: boolean) {
+    setIssueConfirm(null);
+    void apply({ type: 'mark_draw_final', drawId: target.drawId, final });
+  }
 
   return (
     <DraftContext.Provider value={draftStore}>
@@ -686,7 +698,8 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         {activeConfirm && draw && !locked && issueTotals ? (
           <div className="confirm-panel no-print" role="group" aria-label="Confirm issue">
             <p>
-              Issue this as Draw {issuedDraws(book).length + 1} and invoice it for {formatMoney(issueTotals.customerChargeCents)} ({formatMoney(issueTotals.subtotalCents)} before tax, tax {formatRate(draw.taxRateBps)})?
+              Issue this as {drawKindLabel(draw)} {issuedDraws(book).length + 1} and invoice it for {formatMoney(issueTotals.customerChargeCents)} ({formatMoney(issueTotals.subtotalCents)} before tax, tax {formatRate(draw.taxRateBps)})?
+              {finalDraft ? <span className="draw-waiver-kind">Waiver: conditional final</span> : null}
             </p>
             {readBillTo ? (
               <label className="draws-field bill-to-field">
@@ -798,7 +811,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
           locked && billing && draw.issue?.invoiceId ? (
             <InvoiceTab key={draw.issue.invoiceId} invoiceId={draw.issue.invoiceId} status={invoiceFact?.status ?? null} readInvoice={billing.readInvoice} />
           ) : (
-            <PacketView book={book} draw={draw} />
+            <PacketView book={book} draw={draw} billing={billing} billToId={activeConfirm?.billTo.status === 'ready' ? activeConfirm.billToId : undefined} />
           )
         ) : (
           <>
@@ -831,26 +844,36 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
               locked={locked}
               pending={draftPending}
               apply={apply}
-              deleteControl={
-                locked ? null : confirmDelete ? (
-                  <span className="confirm-inline" role="group" aria-label="Delete draft">
-                    <span>
-                      Delete {drawLabel}
-                      {draw.contingencyRows.length > 0 ? ` and release its ${formatMoney(draw.contingencyRows.reduce((sum, row) => sum + row.amountCents, 0))} Contingency hold` : ''}?
+              draftControls={locked ? null : (
+                <>
+                  {finalDraft ? (
+                    <span className="confirm-inline">
+                      <strong>Final Draw</strong>
+                      <button type="button" className="button button-plain" disabled={busy} onClick={() => markFinal(draw, false)}>Unmark</button>
                     </span>
-                    <button type="button" className="button draws-danger" disabled={busy} onClick={() => void deleteDraft()}>
-                      Delete draft
+                  ) : (
+                    <button type="button" className="button button-plain" disabled={busy} onClick={() => markFinal(draw, true)}>Mark as Final Draw</button>
+                  )}
+                  {confirmDelete ? (
+                    <span className="confirm-inline" role="group" aria-label="Delete draft">
+                      <span>
+                        Delete {drawLabel}
+                        {draw.contingencyRows.length > 0 ? ` and release its ${formatMoney(draw.contingencyRows.reduce((sum, row) => sum + row.amountCents, 0))} Contingency hold` : ''}?
+                      </span>
+                      <button type="button" className="button draws-danger" disabled={busy} onClick={() => void deleteDraft()}>
+                        Delete draft
+                      </button>
+                      <button type="button" className="button button-plain" onClick={() => setConfirmDelete(false)}>
+                        Keep it
+                      </button>
+                    </span>
+                  ) : (
+                    <button type="button" className="button button-plain" disabled={busy} onClick={() => setConfirmDelete(true)}>
+                      Delete draft…
                     </button>
-                    <button type="button" className="button button-plain" onClick={() => setConfirmDelete(false)}>
-                      Keep it
-                    </button>
-                  </span>
-                ) : (
-                  <button type="button" className="button button-plain" disabled={busy} onClick={() => setConfirmDelete(true)}>
-                    Delete draft…
-                  </button>
-                )
-              }
+                  )}
+                </>
+              )}
             />
           </>
         )}
@@ -1374,16 +1397,17 @@ function DrawSummary({
   locked,
   pending,
   apply,
-  deleteControl,
+  draftControls,
 }: {
   book: DrawBook;
   draw: Draw;
   locked: boolean;
   pending: Record<string, PendingState>;
   apply: Apply;
-  deleteControl: ReactNode;
+  draftControls: ReactNode;
 }) {
   const totals = drawTotals(book, draw.drawId);
+  const closeout = !locked && draw.final ? buildDraftPacketPreview(book, draw.drawId).totals.final?.overall : undefined;
   const blockers = issueBlockers(book, draw.drawId);
   const tax = useDraftField(draftKey('tax', draw.drawId), pctText(draw.taxRateBps), (text) => textState(text, draw.taxRateBps, (typed) => parsePercent(typed)));
   const gate = issueGate(blockers, pending);
@@ -1444,11 +1468,15 @@ function DrawSummary({
           <dt>Customer charge</dt>
           <dd>{totals.customerChargeCents == null ? 'Not ready' : formatMoney(totals.customerChargeCents)}</dd>
         </div>
+        {closeout ? <>
+          <div><dt>Billed to date</dt><dd>{formatMoney(closeout.billedCents)}</dd></div>
+          <div><dt>Variance</dt><dd>{formatVariance(closeout.varianceCents)}</dd></div>
+        </> : null}
       </dl>
       {!locked && (tax.error || tax.state === 'dirty') ? <FieldNote field={tax} /> : null}
       {locked ? (
         <p className="draws-meta">
-          Issued {draw.issue?.snapshot.issueDate} as Draw {draw.issue?.drawNumber}{draw.issue?.invoiceNumber ? ` (${draw.issue.invoiceNumber})` : ''} by {actorText(draw.issue?.actor)}.
+          Issued {draw.issue?.snapshot.issueDate} as {drawKindLabel(draw)} {draw.issue?.drawNumber}{draw.issue?.invoiceNumber ? ` (${draw.issue.invoiceNumber})` : ''} by {actorText(draw.issue?.actor)}.
         </p>
       ) : (
         <div className="issue-row">
@@ -1459,7 +1487,7 @@ function DrawSummary({
               ))}
             </ul>
           ) : null}
-          {deleteControl}
+          <div className="draw-draft-actions">{draftControls}</div>
         </div>
       )}
     </section>
@@ -1966,7 +1994,7 @@ function InvoiceTab({ invoiceId, status, readInvoice }: { invoiceId: string; sta
   );
 }
 
-function PacketView({ book, draw }: { book: DrawBook; draw: Draw }) {
+function PacketView({ book, draw, billing, billToId }: { book: DrawBook; draw: Draw; billing?: DrawsBillingReads; billToId?: string }) {
   let packet: DrawPacketView | null = null;
   let problem: string | null = null;
   try {
@@ -1975,5 +2003,66 @@ function PacketView({ book, draw }: { book: DrawBook; draw: Draw }) {
     problem = errorMessage(caught);
   }
   if (problem || !packet) return <p className="draws-error is-banner alert-strip is-danger" role="alert">{problem}</p>;
-  return <DrawPacket packet={packet} preview={draw.status !== 'issued'} />;
+  const preview = draw.status === 'draft';
+  return <>
+    <DrawPacket packet={packet} preview={preview} />
+    {preview && billing && packet.totals.customerChargeCents != null ? (
+      <DraftWaiver book={book} draw={draw} drawNumber={packet.drawNumber} billing={billing} billToId={billToId} />
+    ) : null}
+  </>;
+}
+
+type DraftWaiverRead = { ok: true; settings: SettingsView; billTo: BillToChoice } | { ok: false; message: string };
+
+function DraftWaiver({ book, draw, drawNumber, billing, billToId }: { book: DrawBook; draw: Draw; drawNumber: number; billing: DrawsBillingReads; billToId?: string }) {
+  const [read, setRead] = useState<DraftWaiverRead | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let live = true;
+    void Promise.all([billing.readSettings(), billing.readBillTo()]).then(([settings, billTo]) => {
+      if (!live) return;
+      if (!settings.ok) setRead(settings);
+      else if (!billTo.ok) setRead(billTo);
+      else setRead({ ok: true, settings: settings.value, billTo: billTo.value });
+    });
+    return () => { live = false; };
+  }, [billing, attempt]);
+
+  if (!read) return <p className="draws-meta" role="status">Loading waiver…</p>;
+  if (!read.ok) return (
+    <p className="draws-error" role="alert">
+      {read.message}{' '}
+      <button type="button" className="button" onClick={() => { setRead(null); setAttempt((count) => count + 1); }}>Retry</button>
+    </p>
+  );
+  const { settings, billTo } = read;
+  if (!(draw.final ? settings.waivers.finalText : settings.waivers.progressText).trim()) {
+    return draw.final ? <p className="draws-error" role="status">{messageForCode('waiver_text_missing')}</p> : null;
+  }
+  const customer = billTo.customers.find((item) => item.customerId === (billToId ?? billTo.defaultCustomerId));
+  const issueDate = localBusinessDate(new Date());
+  const packet = buildPacketSnapshot(book, draw.drawId, { drawNumber, chargeId: '', issuedAt: '', issueDate });
+  const face = buildDrawFace({
+    packet, number: draftNumberText, seller: settings.business, replacesNumber: null,
+    billTo: { customerId: customer?.customerId ?? null, name: customer?.name ?? book.customerLabel, billingAddress: customer?.billingAddress ?? '' },
+  });
+  const waiver = buildDrawWaiver(face, settings.waivers);
+  if (!waiver) return null;
+  return (
+    <section className="draw-packet invoice-waiver draws-draft-waiver" aria-label={waiver.title}>
+      <h2>{waiver.title}</h2>
+      <p className="invoice-waiver-body">{waiver.body}</p>
+      <dl className="invoice-waiver-terms">
+        <div><dt>Invoice number</dt><dd>{draftNumberText}</dd></div>
+        <div><dt>Amount</dt><dd>{formatMoney(waiver.amountCents)}</dd></div>
+        <div><dt>Through date</dt><dd>{waiver.throughDate}</dd></div>
+      </dl>
+      <div className="invoice-waiver-signer">
+        {waiver.claimant ? <strong>{waiver.claimant}</strong> : null}
+        {waiver.signerName ? <span>{waiver.signerName}</span> : null}
+        {waiver.signerTitle ? <span>{waiver.signerTitle}</span> : null}
+      </div>
+      <div className="invoice-waiver-signature"><span>Signature</span><span>Date</span></div>
+    </section>
+  );
 }

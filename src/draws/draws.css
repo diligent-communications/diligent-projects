@@ -190,6 +190,9 @@
 
 .draws-screen .issue-row { display: grid; gap: var(--base-size-8); margin-top: var(--base-size-12); justify-items: start; }
 .draws-screen .issue-blockers { margin: 0; padding-left: var(--base-size-16); color: var(--d-red); }
+.draws-screen .draw-draft-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--base-size-8); }
+.draws-screen .draw-waiver-kind { display: block; }
+.draws-screen .draws-draft-waiver { margin-top: var(--base-size-16); }
 
 .draws-screen .draws-field {
   display: grid;
@@ -343,7 +346,8 @@
   .draws-screen .draws-table tfoot,
   .draws-screen .draws-table tr,
   .draws-screen .draws-table th,
-  .draws-screen .draws-table td { display: block; width: 100%; }
+  .draws-screen .draws-table td,
+  .draws-screen .draws-table caption { display: block; width: 100%; }
   .draws-screen .draws-table .col-item { width: 100%; }
   .draws-screen .draws-line-row { padding: 4px 0; border-bottom: 2px solid var(--d-line); }
   .draws-screen .draws-line-row th,
@@ -380,8 +384,11 @@
   @page { size: letter; margin: 0.75in; }
   /* A reprint shows only the frozen packet: no live sheet, totals box, vendor bills, tools or messages. */
   .draws-screen .sheet-grid, .draws-screen .draw-summary, .draws-screen .draws-error.is-banner, .draws-screen .draws-pending.is-banner, .draws-screen .draws-invoice-tools, .draws-screen .vendor-panel { display: none !important; }
-  .draws-screen { padding: 0; }
-  .draws-screen .draw-packet { border: 0; padding: 0; max-width: none; }
+  .draws-screen { display: block; padding: 0; }
+  /* Use page flow so a split table reserves room before the next packet section. */
+  .draws-screen .draw-packet { display: block; border: 0; padding: 0; max-width: none; }
+  .draws-screen .draw-packet > * + * { margin-top: 12px; }
+  .draws-screen .draw-packet h3 { break-after: avoid; }
   .draws-screen .draws-table { display: table; width: 100%; }
   .draws-screen .draws-table thead { display: table-header-group; }
   .draws-screen .draws-table tbody { display: table-row-group; }
