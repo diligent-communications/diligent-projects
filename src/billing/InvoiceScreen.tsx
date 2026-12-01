@@ -31,7 +31,7 @@ export function unsavedDraftText(unsaved: readonly string[], failed: boolean): s
   const parts = [...new Set(unsaved)];
   if (parts.length === 0 && !failed) return null;
   const named = parts.length > 0 ? `Finish ${parts.join(', ')} first` : 'Fix the edit that was not saved first';
-  return `${named}: leave a field to save it, and add or clear the new line. Nothing unsaved is ever issued.`;
+  return `${named}. Leave a field to save it; add or clear a typed new line.`;
 }
 
 export const paymentsNote = 'Payments are checked in the accounting system.';
@@ -370,7 +370,7 @@ function LinesTable({
   const [description, setDescription] = useState('');
   const [amount, setAmount] = useState('');
   const addRowTyped = description.trim() !== '' || amount.trim() !== '';
-  const reportAddRow = markUnsaved('add-line', 'the new line (Add line, or clear it)');
+  const reportAddRow = markUnsaved('add-line', 'the new line');
   useEffect(() => reportAddRow(addRowTyped), [addRowTyped]);
   const newLineId = useMemo(() => newRequestId('line'), [invoice.draft.lines.length]);
 
