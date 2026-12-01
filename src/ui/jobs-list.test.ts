@@ -11,6 +11,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
 import { deriveDraft, freezeTemplate, type EstimateTemplate } from '../estimate/model.ts';
 import { buildPacket } from '../jobs/packet.ts';
+import { routeFromHash } from '../shell/routes.ts';
 
 const templateData: unknown = JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8'));
 
@@ -35,11 +36,10 @@ test('Jobs is a grid of job, customer, site and stage; a phone shows the job on 
   // Beside the 192 px sidebar at a 1280 px window, with the page's 16 px gutters, every column fits.
   assert.ok(jobColumns.reduce((sum, column) => sum + column.width, 0) <= 1280 - 192 - 32);
 
-  const opened: string[] = [];
   const rows = jobRows([
     { jobId: 'SYN-JOB-1', customerName: 'Sample Customer', siteLabel: '12 Test Lane', stage: 'prospect' },
     { jobId: 'SYN-JOB-2', customerName: '  ', siteLabel: null, stage: null },
-  ], (jobId) => opened.push(jobId));
+  ]);
   assert.deepEqual(rows.map((row) => row.key), ['SYN-JOB-1', 'SYN-JOB-2']);
   assert.deepEqual(rows.map((row) => row.className), ['jobs-list-row', 'jobs-list-row'], 'not the Job page row class, which lays out a grid of its own');
   assert.deepEqual(rows[0]!.values, { job: 'SYN-JOB-1', customer: 'Sample Customer', site: '12 Test Lane', stage: 'Prospect' });
@@ -51,11 +51,9 @@ test('Jobs is a grid of job, customer, site and stage; a phone shows the job on 
   assert.match(cells(1, 'customer'), /<span class="money-missing">—<\/span>/, 'a missing customer is a dash');
   assert.match(cells(1, 'stage'), /<span class="money-missing">—<\/span>/, 'an unknown stage is a dash');
 
-  const link = rows[0]!.cells.job as { props: { children: [{ props: { onClick: (event: { preventDefault(): void }) => void } }] } };
-  let prevented = false;
-  link.props.children[0].props.onClick({ preventDefault: () => { prevented = true; } });
-  assert.ok(prevented);
-  assert.deepEqual(opened, ['SYN-JOB-1'], 'the job link opens the job through the app, not by the address alone');
+  const routeForRow = (index: number) => routeFromHash(/href="([^"]+)"/.exec(cells(index, 'job'))?.[1] ?? '');
+  assert.deepEqual(routeForRow(0), { name: 'job', jobId: 'SYN-JOB-1' }, 'the first row opens its own job');
+  assert.deepEqual(routeForRow(1), { name: 'job', jobId: 'SYN-JOB-2' }, 'the second row opens a different job');
 });
 
 test('the estimate packet is paper alone: no toolbar or status line, and the plan sketch takes the paper colours', async () => {

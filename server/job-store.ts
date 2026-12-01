@@ -38,6 +38,7 @@ export type JobStore = {
   directory: string;
   createJob: (jobId: string, snapshot: JobSnapshot, meta?: { actor: Actor; at: string }) => { created: boolean; revision: number; snapshot: JobSnapshot };
   readJob: (jobId: string) => StoredJob | null;
+  listJobs: () => Array<Pick<JobSnapshot, 'jobId' | 'customerName' | 'siteLabel'>>;
   /** The saved snapshot of one revision, or null when that revision is unknown or was saved before revisions were kept. */
   readRevision: (jobId: string, revision: number) => { revision: number; snapshot: JobSnapshot; entry: HistoryEntry | null; createdBy?: Actor } | null;
   /**
@@ -255,6 +256,11 @@ export function createJobStore(directory: string): JobStore {
       if (existing.createdBy) job.createdBy = existing.createdBy;
       if (existing.createdAt) job.createdAt = existing.createdAt;
       return job;
+    },
+    listJobs() {
+      return Object.values(read().jobs).map(({ snapshot: { jobId, customerName, siteLabel } }) => ({
+        jobId, customerName, siteLabel,
+      }));
     },
     readRevision(jobId, revision) {
       requireId(jobId);
