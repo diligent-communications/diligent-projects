@@ -643,7 +643,7 @@ export function JobApp() {
     return shell(
       <div className="estimate-app schedule-shell">
         <ScheduleRoute jobId={jobId} />
-      </div>,
+      </div>, undefined, null,
     );
   }
 

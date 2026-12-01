@@ -7,6 +7,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { httpScheduleTransport } from './http-transport';
 import { localToday, type ScheduleDocument } from './model';
 import { ScheduleWorkspace } from './ScheduleWorkspace';
+import { ViewHead } from '../shell/AppShell';
 import type { ServerReadState } from './sync';
 import './schedule.css';
 
@@ -27,6 +28,13 @@ export function ScheduleRoute({ jobId }: { jobId: string }) {
     };
   }, [jobId, transport]);
 
-  if (!opened) return <p className="save-status" role="status">Opening the schedule...</p>;
+  if (!opened) {
+    return (
+      <>
+        <ViewHead title="Schedule" meta={<span>{jobId}</span>} />
+        <p className="save-status" role="status">Opening the schedule...</p>
+      </>
+    );
+  }
   return <ScheduleWorkspace key={jobId} jobId={jobId} today={localToday()} server={opened.server} serverState={opened.state} transport={transport} />;
 }

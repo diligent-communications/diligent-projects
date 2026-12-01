@@ -1,7 +1,25 @@
-import { Fragment, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+/**
+ * The Schedule screen: its header line, the sheet on the grid (or the calendar) and the task pane.
+ *
+ * - The header line: "Schedule", the job, the job start date (it opens the job start in the pane), the projected
+ *   finish, then Sheet and Calendar, and Needs confirmation with its count.
+ * - The sheet: Confirmed (the primary control), Task, Contractor, Start, Days, Finish, After, Done, under a dark band
+ *   per phase. Task, Contractor, Start, Days and Finish are typed in the row with the shared cells and keyboard model.
+ *   A refused value stays in its cell, and its message and Revert sit under the task name on its own row.
+ * - The task pane (the shared helper pane) follows the focused row on a wide screen: what the task follows and its lag,
+ *   Pin and Unpin, and Remove, each with its "this will move" prompt. On a phone a tap on the task opens it from the
+ *   foot of the screen with Start first, then every other field of the line.
+ * - Rows are not tinted: nearly every row would be. The toggle and its word carry the tone.
+ */
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { dependencyText, needsConfirmation, predecessorOptionLabel, scheduleSummary, type ScheduleEdit } from './engine';
 import { ScheduleError, shortDateLabel, type IsoDate, type ScheduleDocument, type ScheduleTask } from './model';
 import { ScheduleCalendar } from './ScheduleCalendar';
+import { cellCommit, reselectAfterEdit, savedCellText, scheduleColumns, scheduleNarrow, scheduleSheetRows, taskIdOfKey, taskKey, typedColumns, typedOver, type TypedCell, type TypedColumn } from './schedule-sheet';
+import { CellInput, CellMessage } from '../grid/cells';
+import { SheetGrid, useNarrowScreen, type SheetRow } from '../grid/SheetGrid';
+import { ViewHead } from '../shell/AppShell';
+import { HelperPane } from '../shell/HelperPane';
 import {
   cancelLink,
   clearAnchorEffect,
@@ -128,7 +146,7 @@ function CommitField<T>({
       {pending && (
         <button
           type="button"
-          className="field-save"
+          className="button field-save"
           aria-label={`Save ${label}`}
           title="Not saved yet"
           // Keep focus in the field so leaving it does not save first; the click saves once.
@@ -150,8 +168,10 @@ function CommitField<T>({
 
 const dateLabel = (value: string) => (value ? shortDateLabel(value) : 'no date');
 
+/** The row's primary control: a large switch whose colour and word carry the tone (green confirmed, yellow tentative). */
 function ConfirmToggle({ task, onEdit }: { task: ScheduleTask; onEdit: (edit: ScheduleEdit) => void }) {
   const undated = task.start === null;
+  const tone = undated ? 'tone-gray' : task.confirmed ? 'tone-green' : 'tone-yellow';
   return (
     <button
       type="button"
@@ -160,24 +180,12 @@ function ConfirmToggle({ task, onEdit }: { task: ScheduleTask; onEdit: (edit: Sc
       aria-label={`${task.name}: ${task.confirmed ? 'confirmed' : 'tentative'}`}
       title={undated ? 'Give the task a date before confirming it' : task.confirmed ? 'Mark tentative' : `Mark confirmed for ${shortDateLabel(task.start)}`}
       disabled={undated}
-      className={`confirm-toggle${task.confirmed ? ' is-on' : ''}`}
+      className={`confirm-toggle ${tone}${task.confirmed ? ' is-on' : ''}`}
       onClick={() => onEdit({ kind: 'setConfirmed', taskId: task.taskId, confirmed: !task.confirmed })}
     >
       <span className="confirm-track" aria-hidden="true"><span className="confirm-thumb" /></span>
-      <span className="confirm-text">
-        {task.confirmed ? <span className="cal-marker is-confirmed" aria-hidden="true" /> : <span className="cal-marker is-tentative" aria-hidden="true">?</span>}
-        {task.confirmed ? 'Confirmed' : 'Tentative'}
-      </span>
+      <span className="confirm-text">{undated ? 'No date' : task.confirmed ? 'Confirmed' : 'Tentative'}</span>
     </button>
-  );
-}
-
-function Cell({ label, className, children }: { label: string; className?: string; children: ReactNode }) {
-  return (
-    <td className={className}>
-      <span className="cell-label" aria-hidden="true">{label}</span>
-      {children}
-    </td>
   );
 }
 
@@ -192,13 +200,13 @@ function PinControl({ schedule, task, onEdit }: { schedule: ScheduleDocument; ta
         {asking ? (
           <span className="inline-confirm" role="group" aria-label={`Unpin ${task.name}?`}>
             <span>{asking}</span>
-            <button type="button" className="pin-button" onClick={() => { setAsking(null); release(); }}>Unpin</button>
-            <button type="button" className="pin-button is-quiet" onClick={() => setAsking(null)}>Keep pin</button>
+            <button type="button" className="button" onClick={() => { setAsking(null); release(); }}>Unpin</button>
+            <button type="button" className="button button-plain" onClick={() => setAsking(null)}>Keep pin</button>
           </span>
         ) : (
           <button
             type="button"
-            className="pin-button"
+            className="button"
             aria-label={`Unpin ${task.name} so it follows ${task.predecessorId ? 'its predecessor' : 'the job start'} again`}
             onClick={() => {
               const effect = unpinEffect(schedule, task.taskId);
@@ -217,7 +225,7 @@ function PinControl({ schedule, task, onEdit }: { schedule: ScheduleDocument; ta
       <span className="dep-text">{dependencyText(schedule, task)}</span>
       <button
         type="button"
-        className="pin-button"
+        className="button"
         disabled={task.start === null}
         title={task.start === null ? 'Give the task a date before pinning it' : undefined}
         aria-label={`Pin ${task.name} to ${shortDateLabel(task.start)}`}
@@ -233,7 +241,7 @@ function RemoveControl({ task, onEdit }: { task: ScheduleTask; onEdit: (edit: Sc
   const [asking, setAsking] = useState(false);
   if (!asking) {
     return (
-      <button type="button" className="row-button" aria-label={`Remove ${task.name}`} onClick={() => setAsking(true)}>
+      <button type="button" className="button" aria-label={`Remove ${task.name}`} onClick={() => setAsking(true)}>
         Remove
       </button>
     );
@@ -241,8 +249,8 @@ function RemoveControl({ task, onEdit }: { task: ScheduleTask; onEdit: (edit: Sc
   return (
     <span className="inline-confirm" role="group" aria-label={`Remove ${task.name}?`}>
       <span>Remove this task?</span>
-      <button type="button" className="row-button is-danger" onClick={() => { setAsking(false); onEdit({ kind: 'removeTask', taskId: task.taskId }); }}>Remove</button>
-      <button type="button" className="row-button" onClick={() => setAsking(false)}>Cancel</button>
+      <button type="button" className="button button-danger" onClick={() => { setAsking(false); onEdit({ kind: 'removeTask', taskId: task.taskId }); }}>Remove</button>
+      <button type="button" className="button" onClick={() => setAsking(false)}>Cancel</button>
     </span>
   );
 }
@@ -299,7 +307,7 @@ function LinkControl({ schedule, task, options, rowEdit }: { schedule: ScheduleD
   const chosen = options.find((option) => option.taskId === choice);
   return (
     <span className="after-fields" ref={wrap}>
-      <select
+      <span className="helper-field"><span>Follows</span><select
         aria-label={`${task.name} follows`}
         aria-invalid={error ? true : undefined}
         aria-describedby={error ? errorId : undefined}
@@ -321,8 +329,8 @@ function LinkControl({ schedule, task, options, rowEdit }: { schedule: ScheduleD
       >
         <option value="">Job start</option>
         {options.map((option) => <option key={option.taskId} value={option.taskId}>{predecessorOptionLabel(option)}</option>)}
-      </select>
-      <CommitField
+      </select></span>
+      <span className="helper-field"><span>Lag in workdays</span><CommitField
         label={`${task.name} lag in workdays`}
         type="number"
         inputMode="numeric"
@@ -332,13 +340,13 @@ function LinkControl({ schedule, task, options, rowEdit }: { schedule: ScheduleD
         parse={parseLag}
         // The predecessor showing in the picker, applied or not, so the new lag never lands on the old one.
         onCommit={(lagDays) => request(lagPredecessor(draft), lagDays)}
-      />
+      /></span>
       {pending && !prompt && (
         <span className="link-pending" role="group" aria-label={`Apply the change to what ${task.name} follows?`}>
-          <button type="button" className="row-button is-primary" onClick={commitChoice}>Apply</button>
+          <button type="button" className="button button-main" onClick={commitChoice}>Apply</button>
           <button
             type="button"
-            className="row-button"
+            className="button"
             // Keep focus in the picker so leaving it does not apply the change first; the click cancels it.
             onMouseDown={(event) => event.preventDefault()}
             onClick={cancel}
@@ -352,7 +360,7 @@ function LinkControl({ schedule, task, options, rowEdit }: { schedule: ScheduleD
           <span>{prompt.text}</span>
           <button
             type="button"
-            className="row-button is-primary"
+            className="button button-main"
             onClick={() => {
               const refusal = rowEdit(prompt.edit);
               setPrompt(null);
@@ -362,7 +370,7 @@ function LinkControl({ schedule, task, options, rowEdit }: { schedule: ScheduleD
           >
             Apply
           </button>
-          <button type="button" className="row-button" onClick={cancel}>{task.scheduleMode === 'pinned' ? 'Keep pin' : 'Cancel'}</button>
+          <button type="button" className="button" onClick={cancel}>{task.scheduleMode === 'pinned' ? 'Keep pin' : 'Cancel'}</button>
         </span>
       )}
       {error && <span id={errorId} className="field-error" role="alert">Not saved: {error}</span>}
@@ -370,96 +378,98 @@ function LinkControl({ schedule, task, options, rowEdit }: { schedule: ScheduleD
   );
 }
 
-function TaskRow({ schedule, task, tryEdit }: { schedule: ScheduleDocument; task: ScheduleTask; tryEdit: TryEdit }) {
+/**
+ * The task pane: on a phone, Start first (the quick date edit: Finish follows from the current duration) and then every
+ * other field of the line; at every width, what the task follows and its lag, Pin and Unpin, and Remove, each with
+ * its "this will move" prompt. A refusal shows here, beside the control that caused it.
+ */
+function TaskPane({ schedule, task, tryEdit, phone }: { schedule: ScheduleDocument; task: ScheduleTask; tryEdit: TryEdit; phone: boolean }) {
   const options = schedule.tasks.filter((candidate) => candidate.taskId !== task.taskId);
-  // A refused button on this row shows on this row, next to its controls, not far above the sheet.
-  const [rowError, setRowError] = useState('');
-  const rowEdit: TryEdit = (change) => {
+  const [paneError, setPaneError] = useState('');
+  const paneEdit: TryEdit = (change) => {
     const refusal = tryEdit(change);
-    setRowError(refusal ?? '');
+    setPaneError(refusal ?? '');
     return refusal;
   };
-  const onEdit = (change: ScheduleEdit) => void rowEdit(change);
+  const onEdit = (change: ScheduleEdit) => void paneEdit(change);
   return (
-    <tr className={`task-row${task.complete ? ' is-complete' : ''}${task.confirmed ? ' is-confirmed' : ''}`}>
-      <td className="col-confirm"><ConfirmToggle task={task} onEdit={onEdit} /></td>
-      <th scope="row" className="col-task">
-        <CommitField
-          label={`${task.name} name`}
-          className="task-name-input"
-          value={task.name}
-          parse={parseTaskName}
-          onCommit={(name) => tryEdit({ kind: 'rename', taskId: task.taskId, name })}
-        />
-        <span className="task-meta">
-          <PinControl schedule={schedule} task={task} onEdit={onEdit} />
-          <RemoveControl task={task} onEdit={onEdit} />
-        </span>
-        {rowError && (
-          <span className="field-error row-error" role="alert">
-            Not saved: {rowError}{' '}
-            <button type="button" className="text-button" onClick={() => setRowError('')}>Dismiss</button>
+    <div className="schedule-pane" data-task-pane={task.taskId}>
+      {phone ? (
+        <div className="pane-fields">
+          <span className="helper-field pane-start">
+            <span>Start</span>
+            <CommitField
+              label={`${task.name} start`}
+              type="date"
+              className="date-input"
+              value={task.start ?? ''}
+              savedLabel={dateLabel}
+              parse={(text, state) => parseDateText(text, 'Start', state.badInput)}
+              onCommit={(start) => tryEdit({ kind: 'moveStart', taskId: task.taskId, start })}
+            />
           </span>
-        )}
-      </th>
-      <Cell label="Contractor" className="col-contact">
-        <CommitField
-          label={`${task.name} contractor`}
-          className="contact-input"
-          value={task.assignedContact}
-          parse={(text) => ({ ok: true, value: text })}
-          onCommit={(text) => tryEdit({ kind: 'assign', taskId: task.taskId, assignedContact: text })}
-        />
-      </Cell>
-      <Cell label="Start" className="col-start">
-        <CommitField
-          label={`${task.name} start`}
-          type="date"
-          className="date-input"
-          value={task.start ?? ''}
-          savedLabel={dateLabel}
-          parse={(text, state) => parseDateText(text, 'Start', state.badInput)}
-          onCommit={(start) => tryEdit({ kind: 'moveStart', taskId: task.taskId, start })}
-        />
-      </Cell>
-      <Cell label="Days" className="col-days">
-        <CommitField
-          label={`${task.name} duration in workdays`}
-          type="number"
-          inputMode="numeric"
-          min={1}
-          className="days-input"
-          value={String(task.durationDays)}
-          parse={parseDuration}
-          onCommit={(durationDays) => tryEdit({ kind: 'setDuration', taskId: task.taskId, durationDays })}
-        />
-      </Cell>
-      <Cell label="Finish" className="col-finish">
-        <CommitField
-          label={`${task.name} projected finish`}
-          type="date"
-          className="date-input"
-          value={task.finish ?? ''}
-          savedLabel={dateLabel}
-          parse={(text, state) => parseDateText(text, 'Finish', state.badInput)}
-          onCommit={(finish) => tryEdit({ kind: 'setFinish', taskId: task.taskId, finish })}
-        />
-      </Cell>
-      <Cell label="After" className="col-after">
-        <LinkControl schedule={schedule} task={task} options={options} rowEdit={rowEdit} />
-      </Cell>
-      <Cell label="Done" className="col-done">
-        <label className="done-target">
-          <input
-            type="checkbox"
-            className="done-check"
-            aria-label={`${task.name} done`}
-            checked={task.complete}
-            onChange={(event) => onEdit({ kind: 'setComplete', taskId: task.taskId, complete: event.target.checked })}
-          />
-        </label>
-      </Cell>
-    </tr>
+          <span className="helper-field">
+            <span>Task</span>
+            <CommitField label={`${task.name} name`} value={task.name} parse={parseTaskName} onCommit={(name) => tryEdit({ kind: 'rename', taskId: task.taskId, name })} />
+          </span>
+          <span className="helper-field">
+            <span>Contractor</span>
+            <CommitField
+              label={`${task.name} contractor`}
+              value={task.assignedContact}
+              parse={(text) => ({ ok: true, value: text.trim() })}
+              onCommit={(text) => tryEdit({ kind: 'assign', taskId: task.taskId, assignedContact: text })}
+            />
+          </span>
+          <span className="helper-field">
+            <span>Days</span>
+            <CommitField
+              label={`${task.name} duration in workdays`}
+              type="number"
+              inputMode="numeric"
+              min={1}
+              value={String(task.durationDays)}
+              parse={parseDuration}
+              onCommit={(durationDays) => tryEdit({ kind: 'setDuration', taskId: task.taskId, durationDays })}
+            />
+          </span>
+          <span className="helper-field">
+            <span>Finish</span>
+            <CommitField
+              label={`${task.name} projected finish`}
+              type="date"
+              className="date-input"
+              value={task.finish ?? ''}
+              savedLabel={dateLabel}
+              parse={(text, state) => parseDateText(text, 'Finish', state.badInput)}
+              onCommit={(finish) => tryEdit({ kind: 'setFinish', taskId: task.taskId, finish })}
+            />
+          </span>
+          <label className="pane-done">
+            <input
+              type="checkbox"
+              className="done-check"
+              aria-label={`${task.name} done`}
+              checked={task.complete}
+              onChange={(event) => onEdit({ kind: 'setComplete', taskId: task.taskId, complete: event.target.checked })}
+            />
+            <span>Done</span>
+          </label>
+        </div>
+      ) : null}
+      <LinkControl schedule={schedule} task={task} options={options} rowEdit={paneEdit} />
+      <h3>Date</h3>
+      <PinControl schedule={schedule} task={task} onEdit={onEdit} />
+      <div className="helper-actions pane-remove">
+        <RemoveControl task={task} onEdit={onEdit} />
+      </div>
+      {paneError && (
+        <p className="field-error" role="alert">
+          Not saved: {paneError}{' '}
+          <button type="button" className="text-button" onClick={() => setPaneError('')}>Dismiss</button>
+        </p>
+      )}
+    </div>
   );
 }
 
@@ -473,7 +483,7 @@ function AddTask({ schedule, tryEdit }: { schedule: ScheduleDocument; tryEdit: T
   if (schedule.phases.length === 0) return null;
   if (!open) {
     return (
-      <button type="button" className="row-button add-task-open" onClick={() => setOpen(true)}>
+      <button type="button" className="button add-task-open" onClick={() => setOpen(true)}>
         + Add task
       </button>
     );
@@ -524,8 +534,8 @@ function AddTask({ schedule, tryEdit }: { schedule: ScheduleDocument; tryEdit: T
         </select>
       </label>
       <div className="add-task-actions">
-        <button type="submit" className="row-button is-primary">Add task</button>
-        <button type="button" className="row-button" onClick={() => { setOpen(false); setError(''); }}>Cancel</button>
+        <button type="submit" className="button button-main">Add task</button>
+        <button type="button" className="button" onClick={() => { setOpen(false); setError(''); }}>Cancel</button>
       </div>
       {error && <p className="field-error" role="alert">{error}</p>}
     </form>
@@ -552,7 +562,7 @@ function JobStart({ schedule, tryEdit }: { schedule: ScheduleDocument; tryEdit: 
           onCommit={(anchorDate) => tryEdit({ kind: 'setAnchor', anchorDate })}
         />
         {schedule.anchorDate !== null && !asking && (
-          <button type="button" className="row-button" onClick={() => setAsking(true)}>Clear</button>
+          <button type="button" className="button" onClick={() => setAsking(true)}>Clear</button>
         )}
       </span>
       {asking && (
@@ -561,8 +571,8 @@ function JobStart({ schedule, tryEdit }: { schedule: ScheduleDocument; tryEdit: 
             Clear the job start? {affected} task{affected === 1 ? '' : 's'} that follow it will have no date until it is set again.
             {effect && effect.othersTentative.length > 0 && ` Confirmed now and turning tentative: ${effect.othersTentative.join(', ')}.`}
           </span>
-          <button type="button" className="row-button is-danger" onClick={() => { setAsking(false); tryEdit({ kind: 'setAnchor', anchorDate: null }); }}>Clear job start</button>
-          <button type="button" className="row-button" onClick={() => setAsking(false)}>Cancel</button>
+          <button type="button" className="button button-danger" onClick={() => { setAsking(false); tryEdit({ kind: 'setAnchor', anchorDate: null }); }}>Clear job start</button>
+          <button type="button" className="button" onClick={() => setAsking(false)}>Cancel</button>
         </span>
       )}
     </div>
@@ -573,18 +583,12 @@ function JobStart({ schedule, tryEdit }: { schedule: ScheduleDocument; tryEdit: 
 function ScheduleUnavailable({ checking, onCheckAgain }: { checking: boolean; onCheckAgain?: () => void }) {
   return (
     <section className="start-schedule schedule-unavailable" aria-label="Schedule not available offline">
-      <h2>Schedule not available</h2>
-      <p>
-        The saved schedule for this job could not be reached, and this device has no copy of it. It may already have a
-        schedule, so starting one here is not offered until it can be checked.
-      </p>
+      <p className="field-error" role="alert">The saved schedule could not be reached, and this device has no copy of it.</p>
       {onCheckAgain ? (
-        <button type="button" className="row-button is-primary" disabled={checking} onClick={onCheckAgain}>
+        <button type="button" className="button button-main" disabled={checking} onClick={onCheckAgain}>
           {checking ? 'Checking…' : 'Check again'}
         </button>
-      ) : (
-        <p className="start-note">Open this job when connected to see its schedule.</p>
-      )}
+      ) : null}
     </section>
   );
 }
@@ -595,8 +599,6 @@ function StartSchedule({ onStart }: { onStart?: (templateId: string, anchorDate:
   const [anchor, setAnchor] = useState('');
   const [error, setError] = useState('');
   const anchorInput = useRef<HTMLInputElement>(null);
-  const template = scheduleTemplates.find((candidate) => candidate.id === templateId);
-  const taskCount = template?.phases.reduce((count, phase) => count + phase.tasks.length, 0) ?? 0;
   return (
     <form
       className="start-schedule"
@@ -614,15 +616,12 @@ function StartSchedule({ onStart }: { onStart?: (templateId: string, anchorDate:
         onStart(templateId, parsed.value);
       }}
     >
-      <h2>Start a schedule</h2>
-      <p>This job has no schedule yet. Start from a template; you can change every task afterwards. The template itself does not change.</p>
       <label>
         <span>Template</span>
         <select value={templateId} onChange={(event) => setTemplateId(event.target.value)}>
           {scheduleTemplates.map((candidate) => <option key={candidate.id} value={candidate.id}>{candidate.name}</option>)}
         </select>
       </label>
-      {template && <p className="start-note">{template.phases.length} phases, {taskCount} tasks. Every task starts tentative and unassigned.</p>}
       <label>
         <span>Job start (optional)</span>
         <input
@@ -637,23 +636,37 @@ function StartSchedule({ onStart }: { onStart?: (templateId: string, anchorDate:
           }}
         />
       </label>
-      <button type="submit" className="row-button is-primary">Start schedule</button>
+      <button type="submit" className="button button-main">Start schedule</button>
       {error && <p className="field-error" role="alert">{error}</p>}
     </form>
   );
 }
 
+const cellLabels: Record<TypedColumn, string> = {
+  task: 'name',
+  contact: 'contractor',
+  start: 'start',
+  days: 'duration in workdays',
+  finish: 'projected finish',
+};
+
+/** Typed text not yet in the schedule, per task and column, and why it was refused when it was. */
+type Typed = Record<string, TypedCell>;
+const typedId = (taskId: string, column: TypedColumn) => `${taskId}\u0000${column}`;
+
 export function ScheduleScreen({
+  jobId = '',
   schedule,
   onEdit,
   onStart,
   today,
-  saveText,
   syncPanel,
   missing = 'none',
   checking = false,
   onCheckAgain,
 }: {
+  /** The job, named in the header line. */
+  jobId?: string;
   /** Null when there is no schedule to show; `missing` says whether the job has none or it could not be read. */
   schedule: ScheduleDocument | null;
   /** With no schedule: `none` offers Start schedule; `unknown` (server unreachable) offers Check again instead. */
@@ -665,12 +678,32 @@ export function ScheduleScreen({
   /** Start a schedule from a template. */
   onStart?: (templateId: string, anchorDate: IsoDate | null) => void;
   today: IsoDate;
+  /** Kept for hosts that still pass it; the save state is the status footer's item. */
   saveText?: string;
-  /** Sync and conflict recovery controls, shown under the save status. */
+  /** Sync and conflict recovery choices: the alert strip under the header line. */
   syncPanel?: ReactNode;
 }) {
+  const narrow = useNarrowScreen();
   const [view, setView] = useState<View>('sheet');
   const [onlyToConfirm, setOnlyToConfirm] = useState(false);
+  // The task whose row has focus (a wide screen's pane follows it), and on a phone the task opened by a tap.
+  const [focusedId, setFocusedId] = useState<string | null>(null);
+  const [openedId, setOpenedId] = useState<string | null>(null);
+  // Escape or Close shut the pane on this task; it opens again when another task takes focus.
+  const [dismissedId, setDismissedId] = useState<string | null>(null);
+  // The job start, opened in the pane from the header line.
+  const [jobPane, setJobPane] = useState(false);
+  const [typed, setTyped] = useState<Typed>({});
+  // Refusals of the row's own buttons (Confirmed, Done), shown on that row.
+  const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
+  // The cell an edit was committed from. After the redraw, the cell the keyboard moved into gets its whole text selected
+  // again: the redraw may have rewritten its value (a moved date), which drops the selection.
+  const editedFrom = useRef<Element | null | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (editedFrom.current === undefined) return;
+    reselectAfterEdit(document.activeElement as HTMLInputElement | null, editedFrom.current);
+    editedFrom.current = undefined;
+  });
 
   /** The refusal comes back to the field or row that caused it. */
   const tryEdit: TryEdit = (change) => {
@@ -683,10 +716,12 @@ export function ScheduleScreen({
     }
   };
 
+  const head = (meta: ReactNode, actions?: ReactNode) => <ViewHead title="Schedule" meta={meta} actions={actions} />;
+
   if (!schedule) {
     return (
       <div className="schedule-app">
-        <header className="schedule-header"><div><h1>Schedule</h1></div></header>
+        {head(jobId ? <span>{jobId}</span> : null)}
         {syncPanel}
         {missing === 'unknown' ? <ScheduleUnavailable checking={checking} onCheckAgain={onCheckAgain} /> : <StartSchedule onStart={onStart} />}
       </div>
@@ -698,76 +733,202 @@ export function ScheduleScreen({
   const toConfirm = pendingConfirmation.length;
   const pendingIds = new Set(pendingConfirmation.map((task) => task.taskId));
   const visible = (task: ScheduleTask) => !onlyToConfirm || pendingIds.has(task.taskId);
+
+  const dropTyped = (id: string) => setTyped((current) => {
+    if (!(id in current)) return current;
+    const next = { ...current };
+    delete next[id];
+    return next;
+  });
+  const rowEdit = (taskId: string, change: ScheduleEdit) => {
+    const refusal = tryEdit(change);
+    setRowErrors((current) => {
+      const next = { ...current };
+      if (refusal) next[taskId] = refusal;
+      else delete next[taskId];
+      return next;
+    });
+  };
+  const commitCell = (taskId: string, column: TypedColumn, text: string) => {
+    const id = typedId(taskId, column);
+    const task = schedule.tasks.find((one) => one.taskId === taskId);
+    if (!task) return dropTyped(id);
+    const result = cellCommit(task, column, text);
+    if (result.kind === 'none') return dropTyped(id);
+    if (result.kind === 'edit') editedFrom.current = document.activeElement;
+    const refusal = result.kind === 'refused' ? result.message : tryEdit(result.edit);
+    if (refusal) setTyped((current) => ({ ...current, [id]: { text, error: refusal, saved: savedCellText(task, column) } }));
+    else dropTyped(id);
+  };
+  const openTask = (taskId: string) => {
+    setJobPane(false);
+    setFocusedId(taskId);
+    setOpenedId(taskId);
+    setDismissedId(null);
+  };
+
+  const cell = (rowKey: string, task: ScheduleTask, column: TypedColumn) => {
+    const id = typedId(task.taskId, column);
+    const saved = savedCellText(task, column);
+    const field = typedOver(typed[id], saved);
+    const text = field?.text ?? saved;
+    return (
+      <CellInput
+        row={rowKey}
+        column={column}
+        label={`${task.name} ${cellLabels[column]}`}
+        inputMode={column === 'days' ? 'numeric' : 'text'}
+        text={text}
+        saved={saved}
+        state={field?.error ? 'refused' : text !== saved ? 'pending' : 'saved'}
+        onText={(next) => setTyped((current) => ({ ...current, [id]: { text: next, error: '', saved } }))}
+        onCommit={(next) => commitCell(task.taskId, column, next)}
+        onRevert={() => dropTyped(id)}
+      />
+    );
+  };
+
+  const sheet = scheduleSheetRows(schedule, visible);
+  const sheetRows: SheetRow[] = sheet.map((row) => {
+    if (row.kind === 'band') {
+      // The band's words sit in the first column: Confirmed on a wide screen, the task on a phone.
+      const band = <div className="cell band-title">{row.name}</div>;
+      return { key: row.key, className: row.className, values: {}, cells: narrow ? { task: band } : { confirm: band }, fallback: <strong>{row.name}</strong> };
+    }
+    const task = row.task;
+    const messages = typedColumns
+      .map((column) => ({ column, error: typedOver(typed[typedId(task.taskId, column)], savedCellText(task, column))?.error ?? '' }))
+      .filter((one) => one.error !== '');
+    const rowError = rowErrors[task.taskId] ?? '';
+    const hasMessage = messages.length > 0 || rowError !== '';
+    const lineTwo = `${task.assignedContact || 'No contractor'} · ${shortDateLabel(task.start)}`;
+    return {
+      key: row.key,
+      // A row showing a refused value's line is taller; the class makes the grid lay the row out again.
+      className: hasMessage ? `${row.className} has-cell-message` : row.className,
+      values: {},
+      editable: narrow ? [] : typedColumns,
+      cells: {
+        confirm: <div className="cell cell-side cell-confirm"><ConfirmToggle task={task} onEdit={(change) => rowEdit(task.taskId, change)} /></div>,
+        task: (
+          <div className="cell cell-main" data-task-id={task.taskId}>
+            {narrow ? (
+              <>
+                <button type="button" className="row-title row-open" onClick={() => openTask(task.taskId)}>{task.name}</button>
+                <span className="row-narrow">{task.complete ? 'Done · ' : ''}{lineTwo}</span>
+              </>
+            ) : cell(row.key, task, 'task')}
+            {messages.map((one) => (
+              <CellMessage key={one.column} onRevert={() => dropTyped(typedId(task.taskId, one.column))}>{one.error}</CellMessage>
+            ))}
+            {rowError ? <CellMessage onRevert={() => setRowErrors((current) => ({ ...current, [task.taskId]: '' }))}>{rowError}</CellMessage> : null}
+          </div>
+        ),
+        contact: <div className="cell">{cell(row.key, task, 'contact')}</div>,
+        start: <div className="cell cell-date">{cell(row.key, task, 'start')}</div>,
+        days: <div className="cell cell-money">{cell(row.key, task, 'days')}</div>,
+        finish: <div className="cell cell-date">{cell(row.key, task, 'finish')}</div>,
+        after: (
+          <div className="cell cell-text">
+            <button type="button" className="after-open" title={row.after} aria-label={`${task.name}: ${row.after}. Change in the task pane`} onClick={() => openTask(task.taskId)}>
+              {row.after}
+            </button>
+          </div>
+        ),
+        done: (
+          <div className="cell cell-done">
+            <input
+              type="checkbox"
+              className="done-check"
+              aria-label={`${task.name} done`}
+              checked={task.complete}
+              onChange={(event) => rowEdit(task.taskId, { kind: 'setComplete', taskId: task.taskId, complete: event.target.checked })}
+            />
+          </div>
+        ),
+      },
+      fallback: (
+        <>
+          <span>{task.name}</span>
+          <span>{task.confirmed ? 'Confirmed' : 'Tentative'} · {lineTwo}</span>
+        </>
+      ),
+    };
+  });
+
+  // The pane follows the focused task on a wide screen; on a phone it opens when a task is tapped.
+  const paneId = narrow ? openedId : focusedId;
+  const paneTask = view === 'sheet' && paneId && paneId !== dismissedId ? schedule.tasks.find((task) => task.taskId === paneId) ?? null : null;
+  const closePane = () => {
+    if (jobPane) return setJobPane(false);
+    setDismissedId(paneTask?.taskId ?? null);
+    setOpenedId(null);
+    // Back to the task's row, so the keyboard carries on in the sheet.
+    const box = paneTask && !narrow ? document.querySelector<HTMLInputElement>(`.cell-slot[data-row="${taskKey(paneTask.taskId)}"][data-column="task"] [data-cell-input]`) : null;
+    if (box?.isConnected) box.focus();
+  };
+
   return (
     <div className="schedule-app">
-      <header className="schedule-header">
-        <div>
-          <p className="eyebrow">{schedule.templateName}</p>
-          <h1>Schedule</h1>
-        </div>
-        <JobStart schedule={schedule} tryEdit={tryEdit} />
-      </header>
-      <div className="schedule-bar">
-        <p className="schedule-stats">
-          <strong>{toConfirm}</strong> to confirm · {summary.confirmed} confirmed · Finish {shortDateLabel(summary.projectedFinish)}
-        </p>
-        <button
-          type="button"
-          className="filter-toggle"
-          aria-pressed={onlyToConfirm}
-          onClick={() => {
-            setOnlyToConfirm(!onlyToConfirm);
-            setView('sheet');
-          }}
-        >
-          {onlyToConfirm ? 'Show all tasks' : `Needs confirmation (${toConfirm})`}
-        </button>
-        <div className="view-switch" role="group" aria-label="View">
-          <button type="button" aria-pressed={view === 'sheet'} onClick={() => setView('sheet')}>Sheet</button>
-          <button type="button" aria-pressed={view === 'calendar'} onClick={() => setView('calendar')}>Calendar</button>
-        </div>
-      </div>
+      {head(
+        <>
+          {jobId ? <span>{jobId}</span> : null}
+          <button type="button" className="button button-plain head-start" aria-label={`Job start: ${schedule.anchorDate ? shortDateLabel(schedule.anchorDate) : 'no date'}. Change`} onClick={() => setJobPane(true)}>
+            {schedule.anchorDate ? `Starts ${shortDateLabel(schedule.anchorDate)}` : 'No start date'}
+          </button>
+          {summary.projectedFinish ? <span>Finish {shortDateLabel(summary.projectedFinish)}</span> : null}
+        </>,
+        <>
+          <span className="segmented" role="group" aria-label="View">
+            <button type="button" className="button" aria-pressed={view === 'sheet'} onClick={() => setView('sheet')}>Sheet</button>
+            <button type="button" className="button" aria-pressed={view === 'calendar'} onClick={() => setView('calendar')}>Calendar</button>
+          </span>
+          <button
+            type="button"
+            className="button filter-toggle"
+            aria-pressed={onlyToConfirm}
+            onClick={() => {
+              setOnlyToConfirm(!onlyToConfirm);
+              setView('sheet');
+            }}
+          >
+            Needs confirmation <span className="count">{toConfirm}</span>
+          </button>
+        </>,
+      )}
       {syncPanel}
       {view === 'sheet' ? (
-        <div className="schedule-table-wrap">
-          <table className="schedule-table">
-            <caption>{onlyToConfirm ? 'Tasks that still need the contractor to confirm' : 'Schedule tasks by phase'}</caption>
-            <colgroup>
-              <col className="w-confirm" /><col className="w-task" /><col className="w-contact" /><col className="w-date" />
-              <col className="w-days" /><col className="w-date" /><col className="w-after" /><col className="w-done" />
-            </colgroup>
-            <thead>
-              <tr>
-                <th scope="col">Confirmed</th>
-                <th scope="col">Task</th>
-                <th scope="col">Contractor</th>
-                <th scope="col">Start</th>
-                <th scope="col" className="num">Days</th>
-                <th scope="col">Finish</th>
-                <th scope="col">After</th>
-                <th scope="col">Done</th>
-              </tr>
-            </thead>
-            <tbody>
-              {schedule.phases.map((phase) => {
-                const tasks = schedule.tasks.filter((task) => task.phaseId === phase.phaseId && visible(task));
-                if (tasks.length === 0) return null;
-                return (
-                  <Fragment key={phase.phaseId}>
-                    <tr className="phase-row"><th colSpan={8} scope="rowgroup">{phase.name}</th></tr>
-                    {tasks.map((task) => <TaskRow key={task.taskId} schedule={schedule} task={task} tryEdit={tryEdit} />)}
-                  </Fragment>
-                );
-              })}
-            </tbody>
-          </table>
-          {schedule.tasks.length === 0 && <p className="cal-empty">This schedule has no tasks.</p>}
-          {onlyToConfirm && schedule.tasks.length > 0 && toConfirm === 0 && <p className="cal-empty sheet-note">Every dated open task is confirmed.</p>}
+        <>
+          <SheetGrid
+            table="schedule"
+            label={onlyToConfirm ? 'Tasks that still need the contractor to confirm' : 'Schedule tasks by phase'}
+            columns={scheduleColumns}
+            narrow={scheduleNarrow}
+            rows={sheetRows}
+            rowNoun="tasks"
+            empty={onlyToConfirm ? 'Every dated open task is confirmed.' : 'This schedule has no tasks.'}
+            onFocusRow={(key) => {
+              const taskId = key ? taskIdOfKey(key) : null;
+              if (key && !taskId) return;
+              if (taskId) setJobPane(false);
+              if (taskId !== focusedId) setDismissedId(null);
+              setFocusedId(taskId);
+              if (taskId === null) setOpenedId(null);
+            }}
+            onEscape={(key) => setDismissedId(taskIdOfKey(key))}
+          />
           <div className="sheet-footer"><AddTask schedule={schedule} tryEdit={tryEdit} /></div>
-        </div>
+        </>
       ) : (
         <ScheduleCalendar schedule={schedule} today={today} />
       )}
+      <HelperPane open={jobPane || paneTask !== null} title={jobPane ? 'Job start' : paneTask?.name ?? ''} onClose={closePane}>
+        {jobPane ? (
+          <div className="schedule-pane"><JobStart schedule={schedule} tryEdit={tryEdit} /></div>
+        ) : paneTask ? (
+          <TaskPane key={paneTask.taskId} schedule={schedule} task={paneTask} tryEdit={tryEdit} phone={narrow} />
+        ) : null}
+      </HelperPane>
     </div>
   );
 }

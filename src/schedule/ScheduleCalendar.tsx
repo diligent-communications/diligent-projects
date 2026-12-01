@@ -50,7 +50,7 @@ export function ScheduleCalendar({ schedule, today }: { schedule: ScheduleDocume
     <section className="schedule-calendar" aria-label="Schedule calendar">
       <div className="cal-toolbar">
         <button type="button" className="cal-nav" onClick={() => goMonth(view.previousMonth)} aria-label="Previous month">‹</button>
-        <h2 className="cal-title" aria-live="polite">{view.label}</h2>
+        <p className="cal-title" aria-live="polite">{view.label}</p>
         <button type="button" className="cal-nav" onClick={() => goMonth(view.nextMonth)} aria-label="Next month">›</button>
         <button type="button" className="cal-today" onClick={() => select(today, false)}>Today</button>
       </div>
@@ -102,7 +102,7 @@ export function ScheduleCalendar({ schedule, today }: { schedule: ScheduleDocume
         </tbody>
       </table>
       <section className="cal-details" aria-label="Selected day">
-        <h3>{shortDateLabel(selected)}{selected === today ? ' · Today' : ''}</h3>
+        <p className="cal-details-head">{shortDateLabel(selected)}{selected === today ? ' · Today' : ''}</p>
         {details.length === 0 ? (
           <p className="cal-empty">No scheduled work.</p>
         ) : (
