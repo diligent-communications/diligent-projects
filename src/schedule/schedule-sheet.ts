@@ -124,8 +124,36 @@ export function cellCommit(task: ScheduleTask, column: TypedColumn, text: string
     if (!parsed.ok) return { kind: 'refused', message: parsed.message };
     return parsed.value === task.durationDays ? { kind: 'none' } : { kind: 'edit', edit: { kind: 'setDuration', taskId, durationDays: parsed.value } };
   }
+  // A date left blank falls back to the saved or calculated date, as Escape does: nothing to save.
+  if (text.trim() === '') return { kind: 'none' };
   const parsed = parseSheetDate(text, column === 'start' ? 'Start' : 'Finish');
   if (!parsed.ok) return { kind: 'refused', message: parsed.message };
   if (column === 'start') return parsed.value === task.start ? { kind: 'none' } : { kind: 'edit', edit: { kind: 'moveStart', taskId, start: parsed.value } };
   return parsed.value === task.finish ? { kind: 'none' } : { kind: 'edit', edit: { kind: 'setFinish', taskId, finish: parsed.value } };
+}
+
+/** Typed text in a cell, the saved text it was typed over, and why it was refused when it was. */
+export type TypedCell = { text: string; error: string; saved: string };
+
+/**
+ * The typed text a cell shows: only while the saved value under it is the one it was typed over. Once the task's
+ * value changes (another edit, a newer revision, the job start), the cell shows the task's current value again.
+ */
+export function typedOver(entry: TypedCell | undefined, saved: string): TypedCell | undefined {
+  return entry && entry.saved === saved ? entry : undefined;
+}
+
+/**
+ * After an edit, the cell the keyboard moved into gets its whole text selected again, so typing replaces it as in
+ * every other cell. The edit's redraw may have rewritten that cell's value (a date the edit moved), and a value
+ * written into a focused box drops its selection. Nothing happens when focus stayed in the cell that was committed,
+ * or is not in a Schedule cell. Returns whether it selected.
+ */
+export function reselectAfterEdit(
+  active: { matches(selector: string): boolean; select(): void } | null,
+  committedFrom: unknown,
+): boolean {
+  if (!active || active === committedFrom || !active.matches('.sheet-grid[data-sheet="schedule"] [data-cell-input]')) return false;
+  active.select();
+  return true;
 }

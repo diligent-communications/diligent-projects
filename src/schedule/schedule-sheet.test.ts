@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { applyScheduleEdit, needsConfirmation } from './engine.ts';
 import { taskById } from './model.ts';
-import { afterText, cellCommit, parseSheetDate, savedCellText, scheduleColumns, scheduleNarrow, scheduleSheetRows, sheetDateText, taskIdOfKey, taskKey } from './schedule-sheet.ts';
+import { afterText, cellCommit, parseSheetDate, reselectAfterEdit, savedCellText, scheduleColumns, scheduleNarrow, scheduleSheetRows, sheetDateText, taskIdOfKey, taskKey, typedOver, type TypedCell } from './schedule-sheet.ts';
 import { defaultScheduleTemplateId, findScheduleTemplate, startFromTemplate } from './templates.ts';
 
 const fresh = () => startFromTemplate(findScheduleTemplate(defaultScheduleTemplateId)!, 'SYN-JOB-1', '2027-03-01');
@@ -96,4 +96,44 @@ test('the phone Start quick edit moves Start and recalculates Finish from the cu
   assert.equal(moved.durationDays, task.durationDays);
   assert.equal(savedCellText(moved, 'finish'), sheetDateText(moved.finish));
   assert.notEqual(moved.finish, task.finish);
+});
+
+test('regression: a blank date cell that is left changes nothing and shows the saved or calculated date again', () => {
+  const undated = startFromTemplate(findScheduleTemplate(defaultScheduleTemplateId)!, 'SYN-JOB-1', null);
+  const task = undated.tasks[0]!;
+  assert.equal(task.start, null);
+  // Leaving an undated task's blank Start or Finish (Tab, Enter, an arrow or a click away) is not a refusal.
+  assert.deepEqual(cellCommit(task, 'start', ''), { kind: 'none' });
+  assert.deepEqual(cellCommit(task, 'finish', '  '), { kind: 'none' });
+  // On a dated task, a date cleared and left falls back to the date it had, as Escape does.
+  const dated = fresh().tasks[0]!;
+  assert.deepEqual(cellCommit(dated, 'start', ''), { kind: 'none' });
+  assert.deepEqual(cellCommit(dated, 'finish', ''), { kind: 'none' });
+});
+
+test('regression: typed or refused text is shown only over the value it was typed over, so a new date shows', () => {
+  const undated = startFromTemplate(findScheduleTemplate(defaultScheduleTemplateId)!, 'SYN-JOB-1', null);
+  const task = undated.tasks[0]!;
+  const refused: TypedCell = { text: '3/5', error: 'Start is not a full date.', saved: savedCellText(task, 'start') };
+  assert.equal(typedOver(refused, savedCellText(task, 'start')), refused, 'kept while the task still has no date');
+  // The job start is set: the task now has a date, and the cell shows it, not the old text or its refusal.
+  const dated = applyScheduleEdit(undated, { kind: 'setAnchor', anchorDate: '2027-03-01' });
+  const now = savedCellText(taskById(dated, task.taskId), 'start');
+  assert.equal(now, '3/1/2027');
+  assert.equal(typedOver(refused, now), undefined);
+  assert.equal(typedOver(undefined, now), undefined);
+});
+
+test('regression: after an edit, the cell the keyboard moved into has its whole text selected again', () => {
+  const cell = (inSchedule: boolean) => {
+    const box = { selected: 0, matches: (selector: string) => inSchedule && selector.includes('[data-sheet="schedule"]') && selector.includes('[data-cell-input]'), select: () => { box.selected += 1; } };
+    return box;
+  };
+  const from = cell(true);
+  const into = cell(true);
+  assert.equal(reselectAfterEdit(into, from), true);
+  assert.equal(into.selected, 1, 'typing then replaces the moved date');
+  assert.equal(reselectAfterEdit(from, from), false, 'no move: the committed cell is left alone');
+  assert.equal(reselectAfterEdit(cell(false), from), false, 'focus outside the Schedule sheet is left alone');
+  assert.equal(reselectAfterEdit(null, from), false);
 });

@@ -11,11 +11,11 @@
  *   foot of the screen with Start first, then every other field of the line.
  * - Rows are not tinted: nearly every row would be. The toggle and its word carry the tone.
  */
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { dependencyText, needsConfirmation, predecessorOptionLabel, scheduleSummary, type ScheduleEdit } from './engine';
 import { ScheduleError, shortDateLabel, type IsoDate, type ScheduleDocument, type ScheduleTask } from './model';
 import { ScheduleCalendar } from './ScheduleCalendar';
-import { cellCommit, savedCellText, scheduleColumns, scheduleNarrow, scheduleSheetRows, taskIdOfKey, taskKey, typedColumns, type TypedColumn } from './schedule-sheet';
+import { cellCommit, reselectAfterEdit, savedCellText, scheduleColumns, scheduleNarrow, scheduleSheetRows, taskIdOfKey, taskKey, typedColumns, typedOver, type TypedCell, type TypedColumn } from './schedule-sheet';
 import { CellInput, CellMessage } from '../grid/cells';
 import { SheetGrid, useNarrowScreen, type SheetRow } from '../grid/SheetGrid';
 import { ViewHead } from '../shell/AppShell';
@@ -651,7 +651,7 @@ const cellLabels: Record<TypedColumn, string> = {
 };
 
 /** Typed text not yet in the schedule, per task and column, and why it was refused when it was. */
-type Typed = Record<string, { text: string; error: string }>;
+type Typed = Record<string, TypedCell>;
 const typedId = (taskId: string, column: TypedColumn) => `${taskId}\u0000${column}`;
 
 export function ScheduleScreen({
@@ -696,6 +696,14 @@ export function ScheduleScreen({
   const [typed, setTyped] = useState<Typed>({});
   // Refusals of the row's own buttons (Confirmed, Done), shown on that row.
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
+  // The cell an edit was committed from. After the redraw, the cell the keyboard moved into gets its whole text selected
+  // again: the redraw may have rewritten its value (a moved date), which drops the selection.
+  const editedFrom = useRef<Element | null | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (editedFrom.current === undefined) return;
+    reselectAfterEdit(document.activeElement as HTMLInputElement | null, editedFrom.current);
+    editedFrom.current = undefined;
+  });
 
   /** The refusal comes back to the field or row that caused it. */
   const tryEdit: TryEdit = (change) => {
@@ -747,8 +755,9 @@ export function ScheduleScreen({
     if (!task) return dropTyped(id);
     const result = cellCommit(task, column, text);
     if (result.kind === 'none') return dropTyped(id);
+    if (result.kind === 'edit') editedFrom.current = document.activeElement;
     const refusal = result.kind === 'refused' ? result.message : tryEdit(result.edit);
-    if (refusal) setTyped((current) => ({ ...current, [id]: { text, error: refusal } }));
+    if (refusal) setTyped((current) => ({ ...current, [id]: { text, error: refusal, saved: savedCellText(task, column) } }));
     else dropTyped(id);
   };
   const openTask = (taskId: string) => {
@@ -761,7 +770,7 @@ export function ScheduleScreen({
   const cell = (rowKey: string, task: ScheduleTask, column: TypedColumn) => {
     const id = typedId(task.taskId, column);
     const saved = savedCellText(task, column);
-    const field = typed[id];
+    const field = typedOver(typed[id], saved);
     const text = field?.text ?? saved;
     return (
       <CellInput
@@ -772,7 +781,7 @@ export function ScheduleScreen({
         text={text}
         saved={saved}
         state={field?.error ? 'refused' : text !== saved ? 'pending' : 'saved'}
-        onText={(next) => setTyped((current) => ({ ...current, [id]: { text: next, error: '' } }))}
+        onText={(next) => setTyped((current) => ({ ...current, [id]: { text: next, error: '', saved } }))}
         onCommit={(next) => commitCell(task.taskId, column, next)}
         onRevert={() => dropTyped(id)}
       />
@@ -788,7 +797,7 @@ export function ScheduleScreen({
     }
     const task = row.task;
     const messages = typedColumns
-      .map((column) => ({ column, error: typed[typedId(task.taskId, column)]?.error ?? '' }))
+      .map((column) => ({ column, error: typedOver(typed[typedId(task.taskId, column)], savedCellText(task, column))?.error ?? '' }))
       .filter((one) => one.error !== '');
     const rowError = rowErrors[task.taskId] ?? '';
     const hasMessage = messages.length > 0 || rowError !== '';
