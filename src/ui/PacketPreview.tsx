@@ -1,21 +1,17 @@
-import { useState } from 'react';
 import { formatCents } from '../estimate/model';
 import { contractorChargeLabel, packetAmountLabels, type Packet } from '../jobs/packet';
 
-export function PacketPreview({ packet, status }: { packet: Packet; status: string }) {
-  const [view, setView] = useState<'proposal' | 'contract'>('proposal');
+export type PacketView = 'proposal' | 'contract';
+
+/**
+ * The estimate packet as paper: the proposal or the contract for one saved revision. Its choices (Proposal, Contract,
+ * Print) are the header line's actions, so the page is the paper alone.
+ */
+export function PacketPreview({ packet, view }: { packet: Packet; view: PacketView }) {
   const amounts = packetAmountLabels(packet);
 
   return (
     <section className="packet" data-preview-revision={packet.revision}>
-      <div className="packet-toolbar">
-        <p className="save-status" data-preview-status="" role="status">{status}</p>
-        <div className="job-actions packet-actions" role="group" aria-label="Preview">
-          <button type="button" aria-pressed={view === 'proposal'} onClick={() => setView('proposal')}>Proposal</button>
-          <button type="button" aria-pressed={view === 'contract'} onClick={() => setView('contract')}>Contract</button>
-          <button type="button" onClick={() => window.print()}>Print</button>
-        </div>
-      </div>
       <article className="packet-sheet" data-page="letter" data-packet-view={view}>
         {/* The header row repeats on every printed page so a separated page still names the job and saved revision. */}
         <table className="packet-frame" role="presentation">
@@ -105,8 +101,8 @@ function Proposal({ packet }: { packet: Packet }) {
         <h2>Plan markup</h2>
         <figure data-markup={packet.markupReference.id}>
           <svg viewBox="0 0 360 160" width="100%" role="img" aria-label="Synthetic plan markup complete">
-            <rect x="8" y="8" width="344" height="144" fill="#fff" stroke="#1c1917" />
-            <rect x="40" y="36" width="180" height="90" fill="none" stroke="#1c1917" />
+            <rect className="plan-page" x="8" y="8" width="344" height="144" />
+            <rect className="plan-outline" x="40" y="36" width="180" height="90" />
             <text x="48" y="78" fontSize="14">{packet.markupReference.title}</text>
             <text x="48" y="100" fontSize="14">Not a measurement</text>
           </svg>

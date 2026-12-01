@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type ReactNode } from 'react';
 import templateData from '../estimate/template.json';
 import { deriveDraft, freezeTemplate, type EstimateDraft, type EstimateTemplate } from '../estimate/model';
 import { noPendingEstimateEdits, pendingEditsBlockPreview, prunePendingEdits, type PendingEstimateEdits } from '../estimate/quantity-input';
@@ -8,12 +8,16 @@ import { reconcileSyncResult, recordAfterApiRefresh, recordAfterOnline, recordAf
 import { adoptLatestApiCopy, documentRemovalResult, fetchServerDocument, flushJob, persistRecord, recordNeedsSync, refreshFromApi, removeSavedDocument, sha256Bytes } from '../jobs/sync';
 import { canPinPreview, detailsReady, pinSavedRevision, previewStatusText } from '../jobs/packet';
 import { draftStatusText, keepBrowserCopy, keepTabCopy, recoveryPanel, screenStatusText, shouldLoadBroadcast, showLocalApiRetry, snapshotDifferences, tabNoticeFor, useOtherTab, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
+import { canonicalJson } from '../jobs/revision';
 import { EstimateScreen } from './EstimateScreen';
 import { ScheduleRoute } from '../schedule/ScheduleRoute';
 import { DrawsRoute } from '../draws/DrawsRoute';
 import { AcceptEstimateAction } from './AcceptEstimateDialog';
 import { readDrawsStanding, type DrawsStanding } from '../draws/http-transport';
-import { PacketPreview } from './PacketPreview';
+import { PacketPreview, type PacketView } from './PacketPreview';
+import { jobColumns, jobNarrow, jobRows } from './jobs-list';
+import { previewPinStep } from './preview-pin';
+import { SheetGrid } from '../grid/SheetGrid';
 import { BillingRoute } from '../billing/BillingRoute';
 import { useDocumentTitle } from './document-title';
 import { AppShell } from '../shell/AppShell';
@@ -100,6 +104,9 @@ export function JobApp() {
   // Typed estimate input not yet in the draft lives here, not in the Estimate screen, so switching screens keeps it and its preview block.
   const [pendingEdits, setPendingEdits] = useState<PendingEstimateEdits>(noPendingEstimateEdits);
   const [recoveryError, setRecoveryError] = useState('');
+  const [packetView, setPacketView] = useState<PacketView>('proposal');
+  // The page reads the local API once when it loads; Preview pins only after that read has settled.
+  const [loadRefreshSettled, setLoadRefreshSettled] = useState(false);
   const [checkingApi, setCheckingApi] = useState(false);
   const checkingApiRef = useRef(false);
   const recordRef = useRef<LocalRecord | null>(null);
@@ -137,9 +144,12 @@ export function JobApp() {
    * Load a newer saved revision from the local API, such as one an agent wrote, into a copy with nothing waiting to
    * sync. A copy with unsaved edits keeps them; its next sync shows the newer revision as a conflict.
    */
-  function refreshSavedCopy() {
+  function refreshSavedCopy(onSettled?: () => void) {
     // Typed input that is not in the draft yet (a manual cost or quantity) holds the refresh, so it is never dropped.
-    if (unsavedEditRef.current) return;
+    if (unsavedEditRef.current) {
+      onSettled?.();
+      return;
+    }
     void refreshFromApi(jobId, { writerId: tabWriterId.current, hold: () => unsavedEditRef.current }).then((refresh) => {
       setRecord((current) => {
         if (!current) return current;
@@ -148,19 +158,23 @@ export function JobApp() {
         recordRef.current = visible;
         return visible;
       });
-    }).catch(() => undefined);
+    }).catch(() => undefined).finally(() => onSettled?.());
   }
 
   useEffect(() => {
     void listJobIds().then((ids) => setKnownJob(ids.includes(jobId)));
     void loadRecord(jobId).then((loaded) => {
-      if (!loaded) return;
+      if (!loaded) {
+        setLoadRefreshSettled(true);
+        return;
+      }
       const opened = loaded.saveState === 'offline' ? { ...loaded, saveState: 'local' as const } : loaded;
       const visible = { ...opened, writerId: tabWriterId.current };
       recordRef.current = visible;
       setRecord(visible);
-      refreshSavedCopy();
+      refreshSavedCopy(() => setLoadRefreshSettled(true));
     }).catch(() => {
+      setLoadRefreshSettled(true);
       setStoreError('This browser store could not be read. Nothing was replaced.');
     });
     // Returning to the tab checks the local API again.
@@ -458,6 +472,23 @@ export function JobApp() {
     window.location.hash = `#/job/${jobId}/preview`;
   }
 
+  // Opening Preview shows the saved revision's packet: once the page's load-time API read has settled, the first time
+  // the tab can pin on each visit it pins the current saved revision, as Estimate's Preview does (preview-pin.ts).
+  // While the tab stays open, later edits do not change it.
+  const previewVisit = useRef<'waiting' | 'pinned'>('waiting');
+  useEffect(() => {
+    if (route.name !== 'preview') {
+      previewVisit.current = 'waiting';
+      return;
+    }
+    const current = recordRef.current;
+    if (previewVisit.current === 'pinned' || !current) return;
+    const step = previewPinStep(current, unsavedEdit, loadRefreshSettled);
+    if (step === 'wait') return;
+    previewVisit.current = 'pinned';
+    if (step === 'pin') void commit(pinSavedRevision(current, template));
+  });
+
   function keepThisCopy() {
     const current = recordRef.current;
     if (!current || checkingApiRef.current) return;
@@ -576,16 +607,25 @@ export function JobApp() {
   }
 
   if (route.name === 'home' || !record) {
+    // Jobs: the grid of jobs, one row today. New job is the header's action while the job does not exist yet.
+    const jobs = knownJob || record ? [{
+      jobId,
+      customerName: record?.snapshot.customerName ?? null,
+      siteLabel: record?.snapshot.siteLabel ?? null,
+      stage: drawsStanding?.kind === 'accepted' ? 'accepted' as const : drawsStanding?.kind === 'prospect' ? 'prospect' as const : null,
+    }] : [];
     return shell(
-      <div className="estimate-app">
-        <header className="estimate-header">
-          <h1>Synthetic job</h1>
-        </header>
-        <div className="job-actions">
-          <button type="button" onClick={() => void openJob()}>{knownJob ? 'Open job' : 'New job'}</button>
-        </div>
+      <div className="estimate-app jobs-shell">
         {storeError ? <p className="field-error" role="alert">{storeError}</p> : null}
+        {jobs.length > 0 ? (
+          <SheetGrid table="jobs" label="Jobs" columns={jobColumns} narrow={jobNarrow} rows={jobRows(jobs, () => void openJob())} rowNoun="jobs" empty="No jobs yet." />
+        ) : (
+          <p className="jobs-empty">No jobs yet.</p>
+        )}
       </div>,
+      jobs.length === 0 ? <button type="button" className="button button-main" onClick={() => void openJob()}>New job</button> : undefined,
+      'Jobs',
+      null,
     );
   }
 
@@ -610,7 +650,6 @@ export function JobApp() {
   const ready = detailsReady(record.snapshot);
   const recovery = recoveryPanel(record);
   const differences = recovery ? snapshotDifferences(record.snapshot, recovery.other) : [];
-  const previewAction = record.snapshot.draft ? <button type="button" className="button" onClick={pinPreview} disabled={!canPinPreview(record, unsavedEdit)}>Preview this saved revision</button> : null;
   // Estimate's one header line: its name and the job, with Preview and Accept estimate at the right.
   const onEstimate = route.name === 'estimate' && record.snapshot.draft !== null;
   const estimateActions = onEstimate ? (
@@ -628,79 +667,116 @@ export function JobApp() {
       ) : null}
     </>
   ) : null;
+  const onPreview = route.name === 'preview';
+  const pinned = record.pinnedPreview;
+  // Preview's header line: the packet's two views and Print. The revision shown is a label beside the job.
+  const previewActions = onPreview && pinned ? (
+    <div className="preview-actions" role="group" aria-label="Preview">
+      <button type="button" className="button" aria-pressed={packetView === 'proposal'} onClick={() => setPacketView('proposal')}>Proposal</button>
+      <button type="button" className="button" aria-pressed={packetView === 'contract'} onClick={() => setPacketView('contract')}>Contract</button>
+      <button type="button" className="button" onClick={() => window.print()}>Print</button>
+    </div>
+  ) : null;
+  const previewMeta = (
+    <>
+      {jobId}
+      {jobMeta ? <span>{jobMeta}</span> : null}
+      {pinned ? (
+        <span data-preview-status="" title={previewStatusText(record)}>
+          Saved revision {pinned.revision}{canonicalJson(record.snapshot) !== canonicalJson(pinned.snapshot) ? ' · later edits not shown' : ''}
+        </span>
+      ) : null}
+    </>
+  );
+  // The Job page's one action: start the estimate once the customer's name and site are in.
+  const jobActions = route.name === 'job' && !record.snapshot.draft ? (
+    <button type="button" className="button button-main" onClick={startEstimate} disabled={!ready}>Start estimate</button>
+  ) : null;
+
+  const updateDetail = (field: 'customerName' | 'customerPhone' | 'siteLabel') => (event: ChangeEvent<HTMLInputElement>) => {
+    const value = event.target.value;
+    updateSnapshot((snapshot) => ({ ...snapshot, [field]: value }));
+  };
 
   return shell(
-    <div className={onEstimate ? 'estimate-app estimate-shell' : 'estimate-app'}>
+    <>
       {recovery ? (
-        <section className="job-form no-print recovery-panel" data-recovery={recovery.mode}>
-          <p className="field-error">{recovery.heading}</p>
-          {recoveryError ? <p className="field-error" role="alert" data-recovery-error="">{recoveryError}</p> : null}
-          <ul>
+        <section className="recovery-strip no-print recovery-panel" data-recovery={recovery.mode}>
+          <p className="recovery-heading">{recovery.heading}</p>
+          {recoveryError ? <p className="recovery-error" data-recovery-error="">{recoveryError}</p> : null}
+          <ul className="recovery-differences">
             {differences.map((line) => <li key={line}>{line}</li>)}
           </ul>
-          <div className="job-actions">
-            <button type="button" onClick={keepThisCopy} disabled={checkingApi}>{recovery.keepLabel}</button>
-            <button type="button" onClick={() => void useOther()} disabled={checkingApi}>{checkingApi ? 'Checking API...' : recovery.otherLabel}</button>
+          <div className="recovery-actions">
+            <button type="button" className="button" onClick={keepThisCopy} disabled={checkingApi}>{recovery.keepLabel}</button>
+            <button type="button" className="button" onClick={() => void useOther()} disabled={checkingApi}>{checkingApi ? 'Checking API...' : recovery.otherLabel}</button>
           </div>
         </section>
       ) : null}
-      {route.name === 'estimate' && record.snapshot.draft ? (
-        <EstimateScreen draft={record.snapshot.draft} onChange={updateDraft} pending={pendingEdits} onPendingChange={setPendingEdits} />
-      ) : route.name === 'preview' ? (
-        record.pinnedPreview ? (
-          <PacketPreview packet={record.pinnedPreview.packet} status={previewStatusText(record)} />
+      <div className={onEstimate ? 'estimate-app estimate-shell' : onPreview ? 'estimate-app preview-shell' : 'estimate-app'}>
+        {route.name === 'estimate' && record.snapshot.draft ? (
+          <EstimateScreen draft={record.snapshot.draft} onChange={updateDraft} pending={pendingEdits} onPendingChange={setPendingEdits} />
+        ) : onPreview ? (
+          pinned ? (
+            <PacketPreview packet={pinned.packet} view={packetView} />
+          ) : (
+            <p className="preview-empty" data-preview-status="">{previewStatusText(record)}</p>
+          )
         ) : (
-          <section className="job-form">
-            <h1>Preview</h1>
-            <p data-preview-status="">{previewStatusText(record)}</p>
-          </section>
-        )
-      ) : (
-        <section className="job-form">
-          <h1>{jobId}</h1>
-          <label>
-            Customer name
-            <input aria-label="Customer name" maxLength={maxDetailLength} value={record.snapshot.customerName} onChange={(event) => updateSnapshot((snapshot) => ({ ...snapshot, customerName: event.target.value }))} />
-          </label>
-          <label>
-            Phone
-            <input aria-label="Customer phone" maxLength={maxDetailLength} value={record.snapshot.customerPhone} onChange={(event) => updateSnapshot((snapshot) => ({ ...snapshot, customerPhone: event.target.value }))} />
-          </label>
-          <label>
-            Site address
-            <input aria-label="Site address" maxLength={maxDetailLength} value={record.snapshot.siteLabel} onChange={(event) => updateSnapshot((snapshot) => ({ ...snapshot, siteLabel: event.target.value }))} />
-          </label>
-          <label>
-            Plan or supporting document
-            <input aria-label="Plan or supporting document" type="file" disabled={!ready} onChange={(event) => {
-              const file = event.target.files?.[0];
-              if (file) void attachFile(file);
-              event.target.value = '';
-            }} />
-          </label>
-          <ul className="document-list">
-            {record.snapshot.documents.map((document) => (
-              <li key={document.id}>
-                <span>{document.name}</span>
-                <span>{documentPlace(record, document.id)}</span>
-                <button type="button" onClick={() => void reopenDocument(document)}>Reopen {document.name}</button>
-                <button type="button" onClick={() => void removeDocument(document)}>Remove {document.name}</button>
-              </li>
-            ))}
-          </ul>
-          {fileError ? <p className="field-error" role="alert">{fileError}</p> : null}
-          {preview?.missing ? <p className="field-error" role="alert">{preview.name} is not in this browser.</p> : null}
-          {preview?.text != null ? <pre className="document-preview" data-document-preview="">{preview.text}</pre> : null}
-          {preview?.url && inlinePreview(preview.mediaType ?? '') === 'image' ? <img className="document-preview-image" src={preview.url} alt={preview.name} /> : null}
-          {preview?.url && inlinePreview(preview.mediaType ?? '') === 'download' ? <a href={preview.url} download={preview.name}>Download {preview.name}</a> : null}
-          <div className="job-actions">
-            <button type="button" onClick={startEstimate} disabled={!ready}>{record.snapshot.draft ? 'Open estimate' : 'Start estimate'}</button>
+          <div className="job-page">
+            <section className="job-section" aria-labelledby="job-customer">
+              <h2 id="job-customer" className="job-section-head">Customer</h2>
+              <div className="job-rows">
+                <label className="job-row">
+                  <span className="job-label">Name</span>
+                  <input className="job-input" aria-label="Customer name" maxLength={maxDetailLength} value={record.snapshot.customerName} onChange={updateDetail('customerName')} />
+                </label>
+                <label className="job-row">
+                  <span className="job-label">Phone</span>
+                  <input className="job-input" aria-label="Customer phone" type="tel" maxLength={maxDetailLength} value={record.snapshot.customerPhone} onChange={updateDetail('customerPhone')} />
+                </label>
+                <label className="job-row">
+                  <span className="job-label">Site address</span>
+                  <input className="job-input" aria-label="Site address" maxLength={maxDetailLength} value={record.snapshot.siteLabel} onChange={updateDetail('siteLabel')} />
+                </label>
+              </div>
+            </section>
+            <section className="job-section" aria-labelledby="job-documents">
+              <h2 id="job-documents" className="job-section-head">Plans and documents</h2>
+              <ul className="job-rows document-list">
+                {record.snapshot.documents.map((document) => (
+                  <li key={document.id} className="job-row document-row">
+                    <span className="job-file-name">{document.name}</span>
+                    <span className="job-file-place">{documentPlace(record, document.id)}</span>
+                    <span className="job-row-actions">
+                      <button type="button" className="button" aria-label={`Open ${document.name}`} onClick={() => void reopenDocument(document)}>Open</button>
+                      <button type="button" className="button button-plain" aria-label={`Remove ${document.name}`} onClick={() => void removeDocument(document)}>Remove</button>
+                    </span>
+                  </li>
+                ))}
+                <li className="job-row document-add">
+                  <label className="button" aria-disabled={!ready || undefined}>
+                    Add a file
+                    <input className="visually-hidden" aria-label="Add a file" type="file" disabled={!ready} onChange={(event) => {
+                      const file = event.target.files?.[0];
+                      if (file) void attachFile(file);
+                      event.target.value = '';
+                    }} />
+                  </label>
+                </li>
+              </ul>
+              {fileError ? <p className="field-error" role="alert">{fileError}</p> : null}
+              {preview?.missing ? <p className="field-error" role="alert">{preview.name} is not in this browser.</p> : null}
+              {preview?.text != null ? <pre className="document-preview" data-document-preview="">{preview.text}</pre> : null}
+              {preview?.url && inlinePreview(preview.mediaType ?? '') === 'image' ? <img className="document-preview-image" src={preview.url} alt={preview.name} /> : null}
+              {preview?.url && inlinePreview(preview.mediaType ?? '') === 'download' ? <a href={preview.url} download={preview.name}>Download {preview.name}</a> : null}
+            </section>
           </div>
-        </section>
-      )}
-    </div>,
-    onEstimate ? estimateActions : previewAction,
-    onEstimate ? 'Estimate' : jobId,
-    onEstimate ? <>{jobId}{jobMeta ? <span>{jobMeta}</span> : null}</> : jobMeta,
+        )}
+      </div>
+    </>,
+    onEstimate ? estimateActions : onPreview ? previewActions : jobActions,
+    onEstimate ? 'Estimate' : onPreview ? 'Preview' : jobId,
+    onEstimate ? <>{jobId}{jobMeta ? <span>{jobMeta}</span> : null}</> : onPreview ? previewMeta : jobMeta,
   );
 }
