@@ -24,7 +24,7 @@ import {
 const flushChains = new Map<string, Promise<unknown>>();
 const editChains = new Map<string, Promise<unknown>>();
 const pendingByteDeletes = new Map<string, Set<string>>();
-const flushListeners: Array<(record: LocalRecord) => void> = [];
+const flushListeners = new Map<string, (record: LocalRecord) => void>();
 const requestTimeoutMs = 8000;
 
 class ApiRejected extends Error {
@@ -75,14 +75,19 @@ export function resetSyncForTests() {
   editChains.clear();
   pendingByteDeletes.clear();
   apiCopyChecks.clear();
-  flushListeners.length = 0;
+  flushListeners.clear();
   storage = browserStorage;
 }
 
-function broadcastStored(record: LocalRecord) {
+export function jobBroadcastName(jobId: string) {
+  return `projects-estimate-${jobId}`;
+}
+
+export function broadcastStored(record: LocalRecord) {
+  if (!record.stored || record.browserSaveError) return;
   const Channel = globalThis.BroadcastChannel;
   if (typeof Channel !== 'function') return;
-  const channel = new Channel(`projects-estimate-${record.snapshot.jobId}`);
+  const channel = new Channel(jobBroadcastName(record.snapshot.jobId));
   channel.postMessage({
     localRevision: record.localRevision,
     baseRevision: record.baseRevision,
@@ -92,7 +97,7 @@ function broadcastStored(record: LocalRecord) {
 }
 
 function noteFlush(record: LocalRecord) {
-  flushListeners[flushListeners.length - 1]?.(record);
+  flushListeners.get(record.snapshot.jobId)?.(record);
 }
 
 function loadRecord(jobId: string) {
@@ -395,9 +400,37 @@ async function readServerJob(jobId: string): Promise<{ revision: number; snapsho
   try {
     const body = await response.json() as Record<string, unknown>;
     if (typeof body.revision !== 'number' || !body.snapshot || typeof body.snapshot !== 'object') return 'rejected';
-    return { revision: body.revision, snapshot: body.snapshot as JobSnapshot };
+    const snapshot = body.snapshot as JobSnapshot;
+    return snapshot.jobId === jobId ? { revision: body.revision, snapshot } : 'rejected';
   } catch {
     return 'rejected';
+  }
+}
+
+/** Open an API-only job as a synced browser copy, without replacing another tab's record if it just opened the job. */
+export async function loadApiJob(jobId: string, writerId: string): Promise<LocalRecord | null> {
+  const server = await readServerJob(jobId);
+  if (server === 'unreachable' || server === 'rejected') return null;
+  const record: LocalRecord = {
+    snapshot: server.snapshot,
+    baseRevision: server.revision,
+    pending: null,
+    conflict: null,
+    tabNotice: null,
+    saveState: 'synced',
+    documentSync: Object.fromEntries(server.snapshot.documents.map(({ id }) => [id, 'server'] as const)),
+    documentLocal: {},
+    pinnedPreview: null,
+    localRevision: 0,
+    stored: false,
+    browserSaveError: false,
+    writerId,
+  };
+  try {
+    const outcome = await storage.saveRecord(record, 'refresh');
+    return outcome.status === 'stored' ? outcome.record : outcome.stored;
+  } catch {
+    return { ...record, browserSaveError: true };
   }
 }
 
@@ -457,21 +490,15 @@ async function releaseConfirmedDocumentBytes(record: LocalRecord) {
 
 export function flushJob(jobId: string, onRecord?: (record: LocalRecord) => void): Promise<LocalRecord | null> {
   const previous = flushChains.get(jobId) ?? Promise.resolve();
-  const run = previous.then(async () => {
-    if (onRecord) flushListeners.push(onRecord);
+  const flush = async () => {
+    if (onRecord) flushListeners.set(jobId, onRecord);
     try {
       return await flushBody(jobId);
     } finally {
-      if (onRecord) flushListeners.pop();
+      if (onRecord) flushListeners.delete(jobId);
     }
-  }, async () => {
-    if (onRecord) flushListeners.push(onRecord);
-    try {
-      return await flushBody(jobId);
-    } finally {
-      if (onRecord) flushListeners.pop();
-    }
-  });
+  };
+  const run = previous.then(flush, flush);
   flushChains.set(jobId, run.then(() => undefined, () => undefined));
   return run;
 }
@@ -620,6 +647,7 @@ async function refreshBody(jobId: string, options: RefreshOptions): Promise<ApiR
     // Compare-and-set against the record inspected above: an edit that commits before this save wins, and the
     // refresh is dropped. It is never merged, so an unsynced edit is never moved onto the newer base.
     expectedStoredRevision: latest.localRevision,
+    documentSync: Object.fromEntries(snapshot.documents.map(({ id }) => [id, 'server'] as const)),
     documentLocal: documentFlagsForSnapshot(snapshot, latest.documentLocal),
     // The refreshing tab wrote this record. Keeping the previous writer would make that tab ignore the broadcast.
     writerId: options.writerId || latest.writerId,

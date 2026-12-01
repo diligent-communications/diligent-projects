@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import type { EstimateTemplate } from '../src/estimate/model.ts';
+import { deriveDraft, setQuantity, type EstimateTemplate } from '../src/estimate/model.ts';
 import { pinSavedRevision } from '../src/jobs/packet.ts';
 import type { Actor, JobSnapshot, LocalRecord } from '../src/jobs/revision.ts';
 import { createJobStore, type JobStore } from './job-store.ts';
@@ -76,6 +76,34 @@ test('the catalog lists every operation once, with its CLI command, MCP tool, HT
     if (entry.access === 'read') assert.equal(required.includes('requestId'), false);
   }
 });
+
+test('job.list reads all saved jobs with their own details and Draw standing, without changing either store', () => withStore((store) => {
+  const call = caller(store);
+  assert.deepEqual(ok(call('job.list', {})), { jobs: [] });
+  assert.deepEqual(readdirSync(store.directory), []);
+  const acceptedId = 'SYN-LIST-ACCEPTED';
+  const prospectId = 'SYN-LIST-PROSPECT';
+  ok(call('job.create', { jobId: prospectId, customerName: 'Sample Prospect', siteLabel: '1 Synthetic Lane' }));
+  ok(call('job.create', { jobId: acceptedId, customerName: 'Sample Accepted', siteLabel: '2 Synthetic Lane' }));
+  const draft = deriveDraft(templateOnDisk, acceptedId);
+  const priced = draft.lines.reduce((working, line) => setQuantity(working, line.lineId, 1), draft);
+  const saved = store.readJob(acceptedId)!;
+  const acceptedSnapshot = { ...saved.snapshot, draft: priced };
+  assert.equal(store.submit(acceptedId, { opId: 'sample-draft', baseRevision: 1, snapshot: acceptedSnapshot }).status, 'accepted');
+  ok(call('estimate.accept', { jobId: acceptedId, requestId: 'sample-accept', contingencyCents: 12345 }));
+  const files = ['jobs.json', 'draws.json'].map((name) => join(store.directory, name));
+  const before = files.map((name) => readFileSync(name));
+  const expected = {
+    jobs: [
+      { jobId: prospectId, customerName: 'Sample Prospect', siteLabel: '1 Synthetic Lane', stage: 'prospect' },
+      { jobId: acceptedId, customerName: 'Sample Accepted', siteLabel: '2 Synthetic Lane', stage: 'accepted' },
+    ],
+  };
+  assert.deepEqual(ok(call('job.list', {})), expected);
+  assert.deepEqual(ok(caller(store, person)('job.list', {})), expected);
+  refused(call('job.list', { jobId: prospectId }), 'invalid_input');
+  assert.deepEqual(files.map((name) => readFileSync(name)), before);
+}));
 
 test('an agent runs the whole Estimate workflow through the shared layer with the app\'s rules', () => withStore((store) => {
   const call = caller(store);

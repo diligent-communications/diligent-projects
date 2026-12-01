@@ -26,7 +26,7 @@ import {
   type LocalRecord,
   type ServerJob,
 } from './revision.ts';
-import { adoptLatestApiCopy, documentRemovalResult, isContentRefusal, liveRecordAfterApiCheck, flushJob, persistRecord, recordNeedsSync, refreshFromApi, removeSavedDocument, resetSyncForTests, saveSyncRecord, useJobStorage } from './sync.ts';
+import { adoptLatestApiCopy, documentRemovalResult, isContentRefusal, liveRecordAfterApiCheck, flushJob, loadApiJob, persistRecord, recordNeedsSync, refreshFromApi, removeSavedDocument, resetSyncForTests, saveSyncRecord, useJobStorage } from './sync.ts';
 
 const template = freezeTemplate(JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate);
 
@@ -1436,6 +1436,79 @@ function captureBroadcasts() {
   globalThis.BroadcastChannel = FakeChannel as unknown as typeof BroadcastChannel;
   return { heard, restore: () => { globalThis.BroadcastChannel = previous; } };
 }
+
+test('overlapping saves, recovery and broadcasts stay with the job that started them', async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const first = 'SYN-FLUSH-A';
+  const second = 'SYN-FLUSH-B';
+  for (const [jobId, quantity] of [[first, 17], [second, 29]] as const) {
+    const snapshot = priced(jobId, quantity);
+    await memory.store.saveRecord(record(snapshot, {
+      pending: { opId: `op-${jobId}`, snapshot, submitted: false },
+    }), 'sync');
+  }
+
+  const realFetch = globalThis.fetch;
+  const answer = new Map<string, (response: Response) => void>();
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body)) as { snapshot: JobSnapshot };
+    return new Promise<Response>((resolve) => answer.set(body.snapshot.jobId, resolve));
+  };
+  const channels = captureBroadcasts();
+  const progressA: LocalRecord[] = [];
+  const progressB: LocalRecord[] = [];
+  try {
+    const a = flushJob(first, (copy) => progressA.push(copy));
+    await waitFor('first request', () => answer.has(first));
+    const b = flushJob(second, (copy) => progressB.push(copy));
+    await waitFor('both requests', () => answer.has(second));
+    answer.get(first)!(jsonResponse(409, {
+      status: 'conflict', opId: `op-${first}`, baseRevision: 4, serverRevision: 5, prior: priced(first, 101),
+    }));
+    const conflict = await a;
+    answer.get(second)!(jsonResponse(200, {
+      status: 'accepted', opId: `op-${second}`, baseRevision: 4, revision: 5, contentHash: 'sample-write', stable: true,
+    }));
+    const synced = await b;
+    assert.equal(quantityOf(conflict!.snapshot), 17);
+    assert.equal(quantityOf(conflict!.conflict!.serverSnapshot), 101);
+    assert.equal(conflict!.conflict!.serverSnapshot.jobId, first);
+    assert.equal(quantityOf(synced!.snapshot), 29);
+    assert.equal(synced!.baseRevision, 5);
+    assert.equal(synced!.conflict, null);
+    assert.deepEqual([...new Set(progressA.map((copy) => copy.snapshot.jobId))], [first]);
+    assert.deepEqual([...new Set(progressB.map((copy) => copy.snapshot.jobId))], [second]);
+    assert.ok(progressA.some((copy) => copy.conflict !== null));
+    assert.ok(progressB.some((copy) => copy.baseRevision === 5));
+    assert.deepEqual([...new Set(channels.heard.map(({ name }) => name))], [`projects-estimate-${first}`, `projects-estimate-${second}`]);
+  } finally {
+    globalThis.fetch = realFetch;
+    channels.restore();
+  }
+});
+
+test('a fresh browser opens only the requested API job and leaves an existing device copy in place', async () => {
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  const jobId = 'SYN-API-ONLY';
+  const snapshot = { ...priced(jobId, 7), documents: [{ id: 'doc-plan', name: 'sample.txt', mediaType: 'text/plain', byteLength: 1, sha256: 'a'.repeat(64) }] };
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => jsonResponse(200, { revision: 5, snapshot });
+  try {
+    assert.equal(await loadApiJob('SYN-DIFFERENT', 'tab-A'), null, 'a different job response cannot populate this address');
+    const opened = await loadApiJob(jobId, 'tab-A');
+    assert.deepEqual(opened?.snapshot, snapshot);
+    assert.equal(opened?.baseRevision, 5);
+    assert.deepEqual(opened?.documentSync, { 'doc-plan': 'server' });
+    const pending = await persistRecord(withLocalSnapshot(opened!, { ...snapshot, customerName: 'Sample Local Edit' }));
+    assert.deepEqual(await loadApiJob(jobId, 'tab-B'), pending, 'opening the same job in a second tab never replaces the queued edit');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
 
 test('with two tabs, a refresh in one tab after an agent write reaches the tab that made the last edit', async () => {
   resetSyncForTests();

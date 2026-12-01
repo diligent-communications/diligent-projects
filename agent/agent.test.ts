@@ -19,6 +19,7 @@ import { createJobStore } from '../server/job-store.ts';
 import { handleApi } from '../server/local-api.ts';
 import { estimateOperations, operations, type OperationAnswer } from '../server/operations.ts';
 import { deriveDraft, type EstimateTemplate } from '../src/estimate/model.ts';
+import { readJobs } from '../src/jobs/list.ts';
 import { createMemoryStore } from '../src/jobs/memory-store.ts';
 import { pinSavedRevision } from '../src/jobs/packet.ts';
 import { saveStatusText, withLocalSnapshot, type Actor, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
@@ -105,6 +106,10 @@ async function appPreview(api: string, jobId: string) {
     browserSaveError: false,
   };
   return { job, packet: pinSavedRevision(record, template).pinnedPreview?.packet };
+}
+
+function appJobs(api: string) {
+  return readJobs((path, init) => fetch(new URL(String(path), api), init));
 }
 
 /**
@@ -220,6 +225,14 @@ test('an agent runs the synthetic Estimate job through the CLI, and its preview 
     };
     const { used, preview, earlier } = await syntheticJob(call, 'SYN-JOB-CLI', 'Synthetic CLI agent', attach);
     assert.deepEqual([...used].sort(), estimateOperations.map((operation) => operation.name).sort());
+    const newId = 'SYN-CLI-SECOND';
+    ok(await call('job.create', { jobId: newId, customerName: 'Sample CLI Customer', siteLabel: '2 Synthetic Lane' }));
+    const listed = ok(await call('job.list', {})).jobs;
+    assert.deepEqual(listed, [
+      { jobId: 'SYN-JOB-CLI', customerName: 'Synthetic Customer', siteLabel: '101 Synthetic Street', stage: 'prospect' },
+      { jobId: newId, customerName: 'Sample CLI Customer', siteLabel: '2 Synthetic Lane', stage: 'prospect' },
+    ]);
+    assert.deepEqual(await appJobs(api.api), listed);
 
     const app = await appPreview(api.api, 'SYN-JOB-CLI');
     assert.equal(app.job.revision, 11);
@@ -316,6 +329,14 @@ test('an agent runs the synthetic Estimate job through the MCP server, and its p
     const attach = (input: Record<string, unknown>) => call('document.attach', { ...input, name: 'synthetic-plan.txt', bytesBase64: planBytes.toString('base64') });
     const { used, preview } = await syntheticJob(call, 'SYN-JOB-MCP', 'Synthetic MCP agent', attach);
     assert.deepEqual([...used].sort(), estimateOperations.map((operation) => operation.name).sort());
+    const newId = 'SYN-MCP-SECOND';
+    ok(await call('job.create', { jobId: newId, customerName: 'Sample MCP Customer', siteLabel: '3 Synthetic Lane' }));
+    const listed = ok(await call('job.list', {})).jobs;
+    assert.deepEqual(listed, [
+      { jobId: 'SYN-JOB-MCP', customerName: 'Synthetic Customer', siteLabel: '101 Synthetic Street', stage: 'prospect' },
+      { jobId: newId, customerName: 'Sample MCP Customer', siteLabel: '3 Synthetic Lane', stage: 'prospect' },
+    ]);
+    assert.deepEqual(await appJobs(api.api), listed);
 
     const app = await appPreview(api.api, 'SYN-JOB-MCP');
     assert.deepEqual(preview.packet, app.packet);
