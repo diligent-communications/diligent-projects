@@ -143,6 +143,11 @@ test("the schedule's save state is a footer item, with Check now while a save is
     return [item.short, item.tone, item.action?.label ?? null];
   };
   assert.deepEqual(words('synced'), ['Saved', 'ok', null]);
+  const synced = { ...base, saveState: 'synced' } as LocalSchedule;
+  const cellRefused = scheduleStatus(synced, 'Saved revision 2.', undefined, 'Days must be 1 or more.');
+  assert.deepEqual([cellRefused.short, cellRefused.state, cellRefused.tone], ['Not saved', 'unsaved', 'attention']);
+  assert.match(cellRefused.detail, /Days must be 1 or more/);
+  assert.equal(scheduleStatus(synced, 'Saved revision 2.').short, 'Saved', 'Revert exposes the saved schedule again');
   assert.deepEqual(words('local'), ['Not sent', 'busy', null]);
   assert.deepEqual(words('sending'), ['Sending', 'busy', 'Check now']);
   assert.deepEqual(words('uncertain'), ['Not confirmed', 'attention', 'Check now']);

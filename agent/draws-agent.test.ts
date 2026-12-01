@@ -83,6 +83,7 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
     revision = ok(await call('estimate.set_quantity', { jobId, baseRevision: revision, requestId: `${jobId}-q-${row.lineId}`, lineId: row.lineId, quantity: 10 })).revision;
   }
   const priced = (ok(await call('estimate.read', { jobId })).rows as EstimateRow[]).filter((row) => row.kind === 'line');
+  const acceptedEstimateRevision = revision;
   assert.ok(priced.every((row) => row.projection.chargeBeforeTaxCents !== null), 'every line is priced');
 
   // Still a Prospect: no Draws until the estimate is accepted.
@@ -103,6 +104,16 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
   assert.ok(line, 'a line with an amount to bill');
   const other = book.lines.find((item) => item.lineId !== line.lineId);
   assert.ok(other);
+  const lockedEdit = { jobId, baseRevision: acceptedEstimateRevision, requestId: `${jobId}-locked-quantity`, lineId: line.lineId, quantity: 11 };
+  refusedWith(await call('estimate.set_quantity', lockedEdit), 'estimate_locked');
+  refusedWith(await call('estimate.set_manual_cost', { ...lockedEdit, quantity: undefined, manualCostCents: 123 }), 'estimate_locked');
+  const renamed = ok(await call('estimate.rename_line', {
+    jobId, baseRevision: acceptedEstimateRevision, requestId: `${jobId}-estimate-rename`, lineId: other.lineId, name: 'Renamed estimate line',
+  }));
+  assert.deepEqual((renamed.history as { actor: unknown }).actor, { kind: 'agent', label });
+  const acceptedPreview = ok(await call('preview.read', { jobId }));
+  assert.equal(acceptedPreview.revision, acceptedEstimateRevision);
+  assert.equal(acceptedPreview.accepted, true);
 
   // Enter costs: a vendor bill from the invoice lookup on one line, a hand-entered cost on another.
   revision = ok(await call('draws.register_bill', { jobId, baseRevision: 1, requestId: `${jobId}-bill`, source: 'synthetic_feed', bill: { billId: 'bill-1', vendorLabel: 'Sample Supply Co', billNumber: 'SS-100', description: 'Synthetic materials', amountCents: 40_000 } })).revision;
@@ -149,8 +160,44 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
   const after = ok(await call('draws.get_book', { jobId })).data as { contingency: { remainingCents: number | null } };
   assert.equal(after.contingency.remainingCents, 380_000, '$5,000 pool less the $1,200 overage');
 
+  // Unlock and edit both a billed line and an unbilled line. Only the unbilled amendment can be accepted.
+  const unlockInput = { jobId, baseRevision: issued.revision, requestId: `${jobId}-unlock`, reason: 'Synthetic estimate amendment' };
+  refusedWith(await call('estimate.unlock', { ...unlockInput, reason: '  ' }), 'invalid_input');
+  const unlocked = ok(await call('estimate.unlock', unlockInput));
+  assert.equal(ok(await call('estimate.unlock', unlockInput)).replayed, true);
+  const lock = ok(await call('estimate.lock_status', { jobId }));
+  assert.equal(lock.locked, false);
+  assert.equal(lock.acceptedRevision, acceptedEstimateRevision);
+  assert.deepEqual((lock.history as unknown[])[1], {
+    kind: 'unlocked', at: (unlocked.history as { at: string }).at, actor: { kind: 'agent', label }, reason: unlockInput.reason,
+  });
+  const edited = ok(await call('estimate.set_manual_cost', { jobId, baseRevision: renamed.revision, requestId: `${jobId}-edit-billed`, lineId: line.lineId, manualCostCents: 1 }));
+  const editedOther = ok(await call('estimate.set_manual_cost', { jobId, baseRevision: edited.revision, requestId: `${jobId}-edit-unbilled`, lineId: other.lineId, manualCostCents: other.approvedCents + 123 }));
+  const workingPreview = ok(await call('preview.read', { jobId }));
+  assert.equal(workingPreview.accepted, false);
+  assert.equal(workingPreview.revision, editedOther.revision);
+  assert.deepEqual((ok(await call('draws.get_book', { jobId })).data as { book: DrawBook }).book.lines, issuedBook.lines);
+  const reacceptInput = { jobId, requestId: `${jobId}-reaccept`, contingencyCents: 0 };
+  refusedWith(await call('estimate.accept', reacceptInput), 'estimate_line_billed');
+  assert.equal(ok(await call('estimate.lock_status', { jobId })).locked, false);
+  const restored = ok(await call('estimate.reconnect', { jobId, baseRevision: editedOther.revision, requestId: `${jobId}-restore`, lineId: line.lineId }));
+  const reaccepted = ok(await call('estimate.accept', { ...reacceptInput, estimateRevision: restored.revision }));
+  const reacceptedBook = reaccepted.book as DrawBook;
+  assert.deepEqual(reacceptedBook.lines.find((item) => item.lineId === line.lineId), issuedBook.lines.find((item) => item.lineId === line.lineId));
+  assert.notEqual(reacceptedBook.lines.find((item) => item.lineId === other.lineId)?.approvedCents, other.approvedCents);
+  assert.equal(reacceptedBook.lines.find((item) => item.lineId === other.lineId)?.label, 'Renamed estimate line');
+  assert.deepEqual(reacceptedBook.contingency, issuedBook.contingency);
+  assert.deepEqual(reacceptedBook.bills, issuedBook.bills);
+  assert.deepEqual(reacceptedBook.draws, issuedBook.draws);
+  assert.deepEqual(reacceptedBook.estimateHistory?.map((event) => event.kind), ['accepted', 'unlocked', 'accepted']);
+  assert.equal(ok(await call('estimate.lock_status', { jobId })).acceptedRevision, restored.revision);
+  assert.deepEqual(ok(await call('preview.read', { jobId, revision: acceptedEstimateRevision })).packet, acceptedPreview.packet);
+  assert.deepEqual(ok(await call('draws.reprint_packet', { jobId, drawId: 'draw-1' })).data, issue.snapshot);
+  assert.deepEqual(ok(await call('billing.reprint_invoice', { invoiceId: invoice.invoiceId })).face, face.face);
+  refusedWith(await call('estimate.set_quantity', { ...lockedEdit, baseRevision: restored.revision }), 'estimate_locked');
+
   // A later rename does not change the issued packet.
-  ok(await call('draws.rename_line', { jobId, baseRevision: issued.revision, requestId: `${jobId}-rename`, lineId: line.lineId, label: 'Renamed after issue' }));
+  ok(await call('draws.rename_line', { jobId, baseRevision: reaccepted.revision, requestId: `${jobId}-rename`, lineId: line.lineId, label: 'Renamed after issue' }));
   const reprint = ok(await call('draws.reprint_packet', { jobId, drawId: 'draw-1' })).data as DrawPacketSnapshot;
   assert.deepEqual(reprint, issue.snapshot);
 

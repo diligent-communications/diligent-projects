@@ -88,7 +88,7 @@ export type FieldSchema =
   | { type: 'boolean'; description: string }
   | { type: 'object'; description: string };
 
-export type InputSchema = { properties: Record<string, FieldSchema>; required: string[] };
+export type InputSchema = { properties: Record<string, FieldSchema>; required: string[]; additionalProperties?: boolean };
 
 export const idPattern = '^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$';
 export const datePattern = '^\\d{4}-\\d{2}-\\d{2}$';
@@ -119,7 +119,7 @@ export function jsonSchema(input: InputSchema): Record<string, unknown> {
       properties[name] = field;
     }
   }
-  return { type: 'object', properties, required: input.required, additionalProperties: false };
+  return { type: 'object', properties, required: input.required, additionalProperties: input.additionalProperties ?? false };
 }
 
 /** A real calendar date written YYYY-MM-DD, such as 2027-02-28 (not 2027-02-30). */
@@ -134,7 +134,7 @@ export function validateInput(definition: OperationDefinition, raw: unknown): Re
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) invalid('input', 'must be an object');
   const input = raw as Record<string, unknown>;
   for (const key of Object.keys(input)) {
-    if (!Object.hasOwn(definition.input.properties, key)) invalid(key, 'is not an input of this operation');
+    if (!definition.input.additionalProperties && !Object.hasOwn(definition.input.properties, key)) invalid(key, 'is not an input of this operation');
   }
   for (const name of definition.input.required) {
     if (input[name] !== undefined) continue;

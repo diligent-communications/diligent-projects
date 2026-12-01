@@ -11,12 +11,12 @@
  *   foot of the screen with Start first, then every other field of the line.
  * - Rows are not tinted: nearly every row would be. The toggle and its word carry the tone.
  */
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { dependencyText, needsConfirmation, predecessorOptionLabel, scheduleSummary, type ScheduleEdit } from './engine';
 import { ScheduleError, shortDateLabel, type IsoDate, type ScheduleDocument, type ScheduleTask } from './model';
 import { ScheduleCalendar } from './ScheduleCalendar';
 import { cellCommit, reselectAfterEdit, savedCellText, scheduleColumns, scheduleNarrow, scheduleSheetRows, taskIdOfKey, taskKey, typedColumns, typedOver, type TypedCell, type TypedColumn } from './schedule-sheet';
-import { CellInput, CellMessage } from '../grid/cells';
+import { CellInput, CellMessage, useCellSelection } from '../grid/cells';
 import { SheetGrid, useNarrowScreen, type SheetRow } from '../grid/SheetGrid';
 import { ViewHead } from '../shell/AppShell';
 import { HelperPane } from '../shell/HelperPane';
@@ -49,6 +49,7 @@ type View = 'sheet' | 'calendar';
 
 /** Apply one edit. Returns the refusal message, or null when it was applied. */
 type TryEdit = (edit: ScheduleEdit) => string | null;
+const FieldRefusal = createContext<((id: string, error: string) => void) | undefined>(undefined);
 
 /**
  * A field that keeps typed text until Enter or leaving the field, so a half-typed value never edits the schedule.
@@ -86,7 +87,14 @@ function CommitField<T>({
   const [text, setText] = useState(value);
   const [error, setError] = useState('');
   const errorId = useId();
+  const reportRefusal = useContext(FieldRefusal);
+  useEffect(() => {
+    if (!error) return;
+    reportRefusal?.(errorId, error);
+    return () => reportRefusal?.(errorId, '');
+  }, [error, errorId, reportRefusal]);
   const input = useRef<HTMLInputElement>(null);
+  const selection = useCellSelection();
   const synced = useRef({ value, reset: resetKey });
   useEffect(() => {
     const previous = synced.current;
@@ -136,6 +144,7 @@ function CommitField<T>({
         min={min}
         inputMode={inputMode}
         value={text}
+        {...(type !== 'date' ? selection : {})}
         onChange={(event) => setText(event.target.value)}
         onBlur={commit}
         onKeyDown={(event) => {
@@ -664,6 +673,7 @@ export function ScheduleScreen({
   missing = 'none',
   checking = false,
   onCheckAgain,
+  onRefusal,
 }: {
   /** The job, named in the header line. */
   jobId?: string;
@@ -673,6 +683,7 @@ export function ScheduleScreen({
   missing?: 'none' | 'unknown';
   checking?: boolean;
   onCheckAgain?: () => void;
+  onRefusal?: (error: string) => void;
   /** Apply one edit. It may throw `ScheduleError`; the screen shows the message and nothing changes. */
   onEdit: (edit: ScheduleEdit) => void;
   /** Start a schedule from a template. */
@@ -696,6 +707,19 @@ export function ScheduleScreen({
   const [typed, setTyped] = useState<Typed>({});
   // Refusals of the row's own buttons (Confirmed, Done), shown on that row.
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const reportFieldRefusal = useCallback((id: string, error: string) => {
+    setFieldErrors((current) => {
+      if (error) return { ...current, [id]: error };
+      if (!(id in current)) return current;
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
+  }, []);
+  const refusal = Object.values(typed).find((field) => field.error)?.error
+    || Object.values(rowErrors).find(Boolean) || Object.values(fieldErrors).find(Boolean) || '';
+  useEffect(() => { onRefusal?.(refusal); }, [onRefusal, refusal]);
   // The cell an edit was committed from. After the redraw, the cell the keyboard moved into gets its whole text selected
   // again: the redraw may have rewritten its value (a moved date), which drops the selection.
   const editedFrom = useRef<Element | null | undefined>(undefined);
@@ -759,6 +783,7 @@ export function ScheduleScreen({
     const refusal = result.kind === 'refused' ? result.message : tryEdit(result.edit);
     if (refusal) setTyped((current) => ({ ...current, [id]: { text, error: refusal, saved: savedCellText(task, column) } }));
     else dropTyped(id);
+    return !refusal;
   };
   const openTask = (taskId: string) => {
     setJobPane(false);
@@ -922,11 +947,13 @@ export function ScheduleScreen({
         <ScheduleCalendar schedule={schedule} today={today} />
       )}
       <HelperPane open={jobPane || paneTask !== null} title={jobPane ? 'Job start' : paneTask?.name ?? ''} onClose={closePane}>
-        {jobPane ? (
-          <div className="schedule-pane"><JobStart schedule={schedule} tryEdit={tryEdit} /></div>
-        ) : paneTask ? (
-          <TaskPane key={paneTask.taskId} schedule={schedule} task={paneTask} tryEdit={tryEdit} phone={narrow} />
-        ) : null}
+        <FieldRefusal.Provider value={reportFieldRefusal}>
+          {jobPane ? (
+            <div className="schedule-pane"><JobStart schedule={schedule} tryEdit={tryEdit} /></div>
+          ) : paneTask ? (
+            <TaskPane key={paneTask.taskId} schedule={schedule} task={paneTask} tryEdit={tryEdit} phone={narrow} />
+          ) : null}
+        </FieldRefusal.Provider>
       </HelperPane>
     </div>
   );

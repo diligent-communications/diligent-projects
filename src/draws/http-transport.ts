@@ -8,7 +8,9 @@
 import { billDocumentFromReadAnswer, operationRequestFor, readBillDocumentRequestFor, reloadRequestFor, resultFromOperationAnswer, stateFromReadAnswer, type BillDocumentBytes, type CommandHandler, type ScreenState } from './client.ts';
 import type { Customer } from '../billing/model.ts';
 import type { InvoiceRow, Reprint } from '../billing/http-transport.ts';
-import type { DrawBook } from './model.ts';
+import type { EstimateDraft } from '../estimate/model.ts';
+import type { Packet } from '../jobs/packet.ts';
+import type { DrawBook, EstimateLockEvent } from './model.ts';
 import { sha256HexBytes } from './packet.ts';
 
 const requestTimeoutMs = 60_000;
@@ -49,11 +51,26 @@ export async function readDrawsStanding(jobId: string, fetcher?: typeof fetch): 
 }
 
 /** Accept the estimate on the server copy of the job and open its Draw book. */
-export async function acceptEstimate(jobId: string, requestId: string, contingencyCents: number | null, fetcher?: typeof fetch): Promise<{ ok: true; book: DrawBook; revision: number } | { ok: false; code: string; message: string }> {
-  const answer = await callDrawsOperation('estimate.accept', { jobId, requestId, contingencyCents }, fetcher);
+export async function acceptEstimate(jobId: string, requestId: string, contingencyCents: number | null, estimateRevision: number, fetcher?: typeof fetch): Promise<{ ok: true; book: DrawBook; revision: number } | { ok: false; code: string; message: string }> {
+  const answer = await callDrawsOperation('estimate.accept', { jobId, requestId, contingencyCents, estimateRevision }, fetcher);
   if (!answer.ok) return { ok: false, code: answer.error.code, message: answer.error.message };
   const result = answer.result as { book: DrawBook; revision: number };
   return { ok: true, book: result.book, revision: result.revision };
+}
+
+export type EstimateLockStatus = {
+  locked: boolean;
+  acceptedRevision: number | null;
+  drawRevision: number | null;
+  contingencyCents: number | null;
+  history: EstimateLockEvent[];
+  acceptedDraft: EstimateDraft | null;
+  packet: Packet | null;
+};
+
+export async function readEstimateLock(jobId: string) {
+  const answer = await callDrawsOperation('estimate.lock_status', { jobId });
+  return answer.ok ? answer.result as EstimateLockStatus : null;
 }
 
 /** The Draws screen's server hooks: commands, reload and bill files, all through the catalog. */

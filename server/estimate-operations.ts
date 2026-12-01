@@ -14,8 +14,10 @@ import {
   estimateTotalLabel,
   formatCents,
   freezeTemplate,
+  maxEstimateLineNameLength,
   projectLine,
   reconnect,
+  renameEstimateLine,
   setManualCost,
   setQuantity,
   type EstimateTemplate,
@@ -51,6 +53,8 @@ import {
   type Workflow,
 } from './catalog.ts';
 import { hashBytes, isDocumentId, maxDocumentIdLength, type ApplyResult, type JobStore, type StagedDocument } from './job-store.ts';
+import { checkEstimateLock, estimateLockState } from './estimate-lock.ts';
+import { drawsStoreFor } from './draws-store.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
 // Templates
@@ -91,6 +95,8 @@ const estimateRefusals: Record<string, number> = {
   document_exists: 409,
   estimate_exists: 409,
   estimate_not_started: 409,
+  estimate_locked: 409,
+  accepted_revision_unavailable: 409,
   details_required: 409,
   document_id_exists: 409,
   document_too_large: 413,
@@ -217,6 +223,7 @@ export function checkSnapshotTransition(
   carriedEstimate = false,
   carriedDocuments = false,
 ) {
+  if (previous) checkEstimateLock(store, previous, snapshot);
   const template = templates.find((item) => item.id === snapshot.templateId);
   if (!template) return badSnapshot(`templateId ${snapshot.templateId} is not a known template`);
   const draft = snapshot.draft;
@@ -225,10 +232,12 @@ export function checkSnapshotTransition(
     if (draft.templateId !== snapshot.templateId) badSnapshot('snapshot.draft must use the job template');
     if (draft.lines.length === 0) badSnapshot('snapshot.draft needs at least one line');
     const lineIds = new Set<string>();
+    const previousNames = new Map(previous?.draft?.lines.map((line) => [line.lineId, line.name]));
     for (const line of draft.lines) {
       if (lineIds.has(line.lineId)) badSnapshot(`line ${line.lineId} is listed twice`);
       lineIds.add(line.lineId);
       if (line.categoryId === '') badSnapshot(`line ${line.lineId} needs a categoryId`);
+      if (previousNames.has(line.lineId) && previousNames.get(line.lineId) !== line.name) checkLineName(line.name);
       if (projectLine(line).chargeStatus === 'out_of_range') badSnapshot(`line ${line.lineId} amount is outside the range this estimate can store`);
     }
     if (!previous?.draft && !carriedEstimate) requireDetails(snapshot, 'start the estimate');
@@ -249,6 +258,12 @@ export function checkSnapshotTransition(
     }
   }
   checkSnapshotSize(snapshot);
+}
+
+function checkLineName(name: string) {
+  if (name.trim().length === 0 || name.length > maxEstimateLineNameLength) {
+    invalid('name', `enter a line name with at most ${maxEstimateLineNameLength} characters`);
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -454,6 +469,7 @@ function revisionedWrite(
       } catch (error) {
         return estimateError(error);
       }
+      checkEstimateLock(context.store, current, next);
       checkSnapshotSize(next);
       return next;
     },
@@ -794,6 +810,33 @@ export const estimateOperations: readonly OperationDefinition[] = [
     },
   },
   {
+    name: 'estimate.rename_line',
+    tool: 'estimate_rename_line',
+    title: 'Rename an estimate line',
+    description: 'Change the line name and keep its ID and amounts. Saved job revisions retain the old name. This can be used while the estimate is accepted.',
+    access: 'write',
+    revisioned: true,
+    idempotent: true,
+    destructive: false,
+    subject: 'job',
+    app: 'Estimate Helper pane: Line name',
+    appRoutes: ['POST /api/jobs/:jobId/draft'],
+    input: {
+      properties: writeFields({
+        lineId: lineIdField,
+        name: { type: 'string', maxLength: maxEstimateLineNameLength, description: 'New name for this estimate line.' },
+      }),
+      required: ['jobId', 'baseRevision', 'requestId', 'lineId', 'name'],
+    },
+    run(context, input) {
+      return revisionedWrite(context, 'estimate.rename_line', input, (current) => {
+        const name = input.name as string;
+        checkLineName(name);
+        return { ...current, draft: renameEstimateLine(requireDraft(current), input.lineId as string, name) };
+      });
+    },
+  },
+  {
     name: 'estimate.set_quantity',
     tool: 'estimate_set_quantity',
     title: 'Set a line quantity',
@@ -869,7 +912,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     name: 'preview.read',
     tool: 'preview_read',
     title: 'Read the proposal and contract preview',
-    description: 'Build the proposal and contract preview from one saved revision, exactly as the app\'s Preview screen does. Defaults to the latest saved revision. Nothing is signed or sent.',
+    description: 'Build the proposal and contract from one saved revision. Defaults to the accepted revision while locked and the latest saved revision while unlocked. Nothing is signed or sent.',
     access: 'read',
     revisioned: false,
     idempotent: true,
@@ -879,13 +922,20 @@ export const estimateOperations: readonly OperationDefinition[] = [
     appRoutes: [],
     input: { properties: { jobId: jobIdField, revision: revisionField }, required: ['jobId'] },
     run(context, input) {
-      const found = savedRevision(context.store, input.jobId as string, input.revision);
+      const jobId = input.jobId as string;
+      const job = readJobOrThrow(context.store, jobId);
+      const lock = estimateLockState(context.store, drawsStoreFor(context.store).read(jobId), job);
+      if (input.revision === undefined && lock.locked && lock.acceptedRevision === null) {
+        throw new OperationFailure('accepted_revision_unavailable', 'The accepted estimate revision is unavailable.');
+      }
+      const found = savedRevision(context.store, jobId, input.revision ?? (lock.locked ? lock.acceptedRevision ?? undefined : undefined));
       requireDetails(found.snapshot, 'preview the proposal');
       const draft = requireDraft(found.snapshot);
       const packet = buildPacket(found.snapshot, found.revision, findTemplate(draft.templateId));
       return {
         jobId: input.jobId,
         revision: found.revision,
+        accepted: found.revision === lock.acceptedRevision || lock.history.some((event) => event.kind === 'accepted' && event.estimateRevision === found.revision),
         views: ['proposal', 'contract'],
         signed: false,
         packet,

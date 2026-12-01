@@ -129,6 +129,10 @@ export type VendorBill = {
 
 export type ContingencyPool = { label: string; fundedCents: number | null };
 
+export type EstimateLockEvent =
+  | { kind: 'accepted'; estimateRevision: number | null; actor: Actor; at: string }
+  | { kind: 'unlocked'; reason: string; actor: Actor; at: string };
+
 export type DrawBook = {
   jobId: string;
   customerLabel: string;
@@ -139,6 +143,7 @@ export type DrawBook = {
   contingency: ContingencyPool;
   draws: Draw[];
   bills: VendorBill[];
+  estimateHistory?: EstimateLockEvent[];
 };
 
 export type PacketLine = {
@@ -361,6 +366,11 @@ const messages: Record<string, string> = {
   book_exists: 'This job already has a Draw book.',
   estimate_not_accepted: 'This job is still a Prospect. Accept its estimate before creating Draws.',
   estimate_incomplete: 'The estimate is not ready to accept. Every line needs an amount, and the job needs a customer and site.',
+  estimate_reserved_id: 'Change orders has a reserved ID. Change the estimate line or category ID before accepting.',
+  estimate_revision_changed: 'The saved estimate changed. Reload it before accepting.',
+  estimate_already_unlocked: 'This estimate is already unlocked.',
+  estimate_line_billed: 'Keep the approved amount on lines that already have billing.',
+  estimate_line_in_use: 'This estimate line has an ID or reference in use on the Draw book.',
   book_invalid: 'The Draw book is not valid.',
   book_field_invalid: 'The Draw book has a missing or invalid field.',
   book_duplicate_id: 'The Draw book lists the same ID twice.',
