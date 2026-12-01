@@ -16,6 +16,7 @@ import { AcceptEstimateAction } from './AcceptEstimateDialog';
 import { readDrawsStanding, type DrawsStanding } from '../draws/http-transport';
 import { PacketPreview, type PacketView } from './PacketPreview';
 import { jobColumns, jobNarrow, jobRows } from './jobs-list';
+import { previewPinStep } from './preview-pin';
 import { SheetGrid } from '../grid/SheetGrid';
 import { BillingRoute } from '../billing/BillingRoute';
 import { useDocumentTitle } from './document-title';
@@ -104,6 +105,8 @@ export function JobApp() {
   const [pendingEdits, setPendingEdits] = useState<PendingEstimateEdits>(noPendingEstimateEdits);
   const [recoveryError, setRecoveryError] = useState('');
   const [packetView, setPacketView] = useState<PacketView>('proposal');
+  // The page reads the local API once when it loads; Preview pins only after that read has settled.
+  const [loadRefreshSettled, setLoadRefreshSettled] = useState(false);
   const [checkingApi, setCheckingApi] = useState(false);
   const checkingApiRef = useRef(false);
   const recordRef = useRef<LocalRecord | null>(null);
@@ -141,9 +144,12 @@ export function JobApp() {
    * Load a newer saved revision from the local API, such as one an agent wrote, into a copy with nothing waiting to
    * sync. A copy with unsaved edits keeps them; its next sync shows the newer revision as a conflict.
    */
-  function refreshSavedCopy() {
+  function refreshSavedCopy(onSettled?: () => void) {
     // Typed input that is not in the draft yet (a manual cost or quantity) holds the refresh, so it is never dropped.
-    if (unsavedEditRef.current) return;
+    if (unsavedEditRef.current) {
+      onSettled?.();
+      return;
+    }
     void refreshFromApi(jobId, { writerId: tabWriterId.current, hold: () => unsavedEditRef.current }).then((refresh) => {
       setRecord((current) => {
         if (!current) return current;
@@ -152,19 +158,23 @@ export function JobApp() {
         recordRef.current = visible;
         return visible;
       });
-    }).catch(() => undefined);
+    }).catch(() => undefined).finally(() => onSettled?.());
   }
 
   useEffect(() => {
     void listJobIds().then((ids) => setKnownJob(ids.includes(jobId)));
     void loadRecord(jobId).then((loaded) => {
-      if (!loaded) return;
+      if (!loaded) {
+        setLoadRefreshSettled(true);
+        return;
+      }
       const opened = loaded.saveState === 'offline' ? { ...loaded, saveState: 'local' as const } : loaded;
       const visible = { ...opened, writerId: tabWriterId.current };
       recordRef.current = visible;
       setRecord(visible);
-      refreshSavedCopy();
+      refreshSavedCopy(() => setLoadRefreshSettled(true));
     }).catch(() => {
+      setLoadRefreshSettled(true);
       setStoreError('This browser store could not be read. Nothing was replaced.');
     });
     // Returning to the tab checks the local API again.
@@ -462,8 +472,9 @@ export function JobApp() {
     window.location.hash = `#/job/${jobId}/preview`;
   }
 
-  // Opening Preview shows the saved revision's packet: the first time the tab can pin it on each visit, it pins the
-  // current saved revision, as Estimate's Preview does. While the tab stays open, later edits do not change it.
+  // Opening Preview shows the saved revision's packet: once the page's load-time API read has settled, the first time
+  // the tab can pin on each visit it pins the current saved revision, as Estimate's Preview does (preview-pin.ts).
+  // While the tab stays open, later edits do not change it.
   const previewVisit = useRef<'waiting' | 'pinned'>('waiting');
   useEffect(() => {
     if (route.name !== 'preview') {
@@ -471,11 +482,11 @@ export function JobApp() {
       return;
     }
     const current = recordRef.current;
-    if (previewVisit.current === 'pinned' || !current || !canPinPreview(current, unsavedEdit)) return;
+    if (previewVisit.current === 'pinned' || !current) return;
+    const step = previewPinStep(current, unsavedEdit, loadRefreshSettled);
+    if (step === 'wait') return;
     previewVisit.current = 'pinned';
-    const pinned = current.pinnedPreview;
-    if (pinned && pinned.revision === current.baseRevision && canonicalJson(pinned.snapshot) === canonicalJson(current.snapshot)) return;
-    void commit(pinSavedRevision(current, template));
+    if (step === 'pin') void commit(pinSavedRevision(current, template));
   });
 
   function keepThisCopy() {
