@@ -173,7 +173,9 @@ test('a proposal with no priced lines is unknown, and an explicit $0 line stays 
   assert.equal(zero.lines.length, 1);
   assert.equal(zero.contractorChargeCents, 0);
   assert.equal(contractorChargeLabel(zero.contractorChargeCents), '$0.00');
-  const previewSource = readFileSync(new URL('../ui/PacketPreview.tsx', import.meta.url), 'utf8');
+  const previewSource = ['PacketPreview', 'ProposalPaper', 'ContractPaper']
+    .map((file) => readFileSync(new URL(`../ui/${file}.tsx`, import.meta.url), 'utf8'))
+    .join('\n');
   assert.equal(previewSource.split('contractorChargeLabel(packet.contractorChargeCents)').length - 1, 3);
   assert.equal(previewSource.includes('Attached source on this job'), false);
   assert.equal(previewSource.includes('documents[0]'), false);
