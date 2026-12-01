@@ -1,20 +1,25 @@
-/** Settings: the invoice number series and the business details printed on invoices. */
-import { useState } from 'react';
+/**
+ * Settings: rows of label, value and control under two small headings, "Invoice numbers" and "Printed on invoices".
+ * The next invoice number previews as it will print. A refused value shows on its own row. "Saved" goes to the footer.
+ */
+import { useEffect, useState, type ReactNode } from 'react';
 import { BillingHeader } from './BillingChrome.tsx';
 import { nextNumberPreview } from './display.ts';
 import { readBilling, type BillingWriter, type SettingsView } from './http-transport.ts';
 import { limits, prefixPattern, type Business } from './model.ts';
 import { ReadGate, useBillingRead } from './ReadGate.tsx';
 import { useDocumentTitle } from '../ui/document-title.ts';
+import { removeStatusItem, setStatusItem } from '../shell/status.ts';
 
 export function SettingsScreen({ send }: { send: BillingWriter }) {
   useDocumentTitle('Billing settings', 1);
   const { state, reload, set } = useBillingRead(() => readBilling<SettingsView>('get_settings'), []);
   const [savedRevision, setSavedRevision] = useState<number | null>(null);
+  useEffect(() => () => removeStatusItem('billing-settings'), []);
   return (
     <section className="billing-page" aria-label="Billing settings">
       <BillingHeader title="Billing settings" current="settings" />
-      <ReadGate state={state} onRetry={reload} loading="Loading settings…">
+      <ReadGate state={state} onRetry={reload} what="the settings" loading="Loading settings…">
         {(settings) => <SettingsForm
             key={settings.revision}
             settings={settings}
@@ -39,6 +44,24 @@ function fieldFor(code: string): Field {
   return 'form';
 }
 
+/** How the next invoice will print, or a dash while the prefix or number would not be taken. */
+export function nextInvoiceText(prefix: string, nextNumber: string, refused: boolean): string {
+  const value = /^\d+$/.test(nextNumber.trim()) ? Number(nextNumber.trim()) : null;
+  if (refused || !prefixPattern.test(prefix) || value === null || value < 1) return '—';
+  return nextNumberPreview(prefix, value);
+}
+
+/** One settings row: its label, its control, and under them the row's own refusal. */
+function Row({ id, label, children, error }: { id: string; label: string; children: ReactNode; error?: ReactNode }) {
+  return (
+    <div className="settings-row" data-setting={id}>
+      <label className="settings-label" htmlFor={`setting-${id}`}>{label}</label>
+      <div className="settings-control">{children}</div>
+      {error}
+    </div>
+  );
+}
+
 function SettingsForm({ settings, send, justSaved, onSaved, onReload }: { settings: SettingsView; send: BillingWriter; justSaved: boolean; onSaved: (value: SettingsView) => void; onReload: () => void }) {
   const [prefix, setPrefix] = useState(settings.prefix);
   const [nextNumber, setNextNumber] = useState(String(settings.nextNumber));
@@ -49,12 +72,30 @@ function SettingsForm({ settings, send, justSaved, onSaved, onReload }: { settin
 
   const nextValue = /^\d+$/.test(nextNumber.trim()) ? Number(nextNumber.trim()) : null;
   const prefixOk = prefixPattern.test(prefix);
-  const nextText = prefixOk && nextValue !== null && nextValue >= 1 ? nextNumberPreview(prefix, nextValue) : '—';
+  const nextText = nextInvoiceText(prefix, nextNumber, problem?.field === 'prefix' || problem?.field === 'nextNumber');
   const changed = prefix !== settings.prefix || nextValue !== settings.nextNumber || (Object.keys(business) as (keyof Business)[]).some((key) => business[key] !== settings.business[key]);
-  const edit = (key: keyof Business) => (event: { target: { value: string } }) => {
+  const edited = () => {
     setSaved(false);
+    setProblem((current) => (current?.stale ? current : null));
+  };
+  const edit = (key: keyof Business) => (event: { target: { value: string } }) => {
+    edited();
     setBusiness((current) => ({ ...current, [key]: event.target.value }));
   };
+
+  // The footer says whether these settings are saved; the page keeps only what needs a choice.
+  useEffect(() => {
+    const state = changed ? 'unsaved' : saved ? 'saved' : 'clean';
+    if (state === 'clean') return removeStatusItem('billing-settings');
+    setStatusItem({
+      key: 'billing-settings',
+      name: 'Settings',
+      short: state === 'saved' ? 'Saved' : 'Not saved',
+      detail: state === 'saved' ? `Billing settings saved, revision ${settings.revision}.` : 'Billing settings have changes that are not saved yet.',
+      tone: state === 'saved' ? 'ok' : 'attention',
+      state,
+    });
+  }, [changed, saved, settings.revision]);
 
   async function save() {
     if (!prefixOk) return setProblem({ field: 'prefix', message: 'Use up to 12 letters, digits or "-".', stale: false });
@@ -66,11 +107,11 @@ function SettingsForm({ settings, send, justSaved, onSaved, onReload }: { settin
     if (nextValue !== settings.nextNumber) input.nextNumber = nextValue;
     const outcome = await send<SettingsView>('update_settings', input);
     setBusy(false);
-    if (!outcome.ok) return setProblem({ field: outcome.kind === 'refused' ? fieldFor(outcome.code) : 'form', message: outcome.message, stale: outcome.kind === 'stale' });
+    if (!outcome.ok) return setProblem({ field: outcome.kind === 'refused' ? fieldFor(outcome.code) : 'form', message: outcome.kind === 'stale' ? 'These settings were changed elsewhere. Nothing was saved.' : outcome.message, stale: outcome.kind === 'stale' });
     onSaved(outcome.data);
   }
 
-  const error = (field: Field) => (problem?.field === field ? <p className="billing-error" role="alert">{problem.message}</p> : null);
+  const error = (field: Field) => (problem?.field === field ? <p className="field-error settings-error" role="alert">{problem.message}</p> : null);
 
   return (
     <form
@@ -80,44 +121,36 @@ function SettingsForm({ settings, send, justSaved, onSaved, onReload }: { settin
         void save();
       }}
     >
-      <fieldset className="billing-group">
-        <legend>Invoice numbers</legend>
-        <label className="billing-field">
-          Invoice prefix
-          <input value={prefix} maxLength={12} onChange={(event) => { setSaved(false); setPrefix(event.target.value); }} aria-invalid={problem?.field === 'prefix' || undefined} />
-          {error('prefix')}
-        </label>
-        <label className="billing-field">
-          Next number
-          <input value={nextNumber} inputMode="numeric" onChange={(event) => { setSaved(false); setNextNumber(event.target.value); }} aria-invalid={problem?.field === 'nextNumber' || undefined} />
-          {error('nextNumber')}
-        </label>
-        <p className="billing-field-note" data-next-invoice="">Next invoice <strong>{nextText}</strong></p>
-      </fieldset>
-      <fieldset className="billing-group">
-        <legend>Printed on invoices</legend>
-        <label className="billing-field">
-          Business name
-          <input value={business.name} maxLength={limits.businessName} onChange={edit('name')} />
-        </label>
-        <label className="billing-field is-wide">
-          Address
-          <textarea value={business.address} maxLength={limits.businessAddress} rows={3} onChange={edit('address')} />
-        </label>
-        <label className="billing-field">
-          Phone
-          <input value={business.phone} maxLength={50} inputMode="tel" onChange={edit('phone')} />
-        </label>
-        <label className="billing-field">
-          Email
-          <input value={business.email} maxLength={200} type="email" onChange={edit('email')} />
-        </label>
-      </fieldset>
-      <div className="billing-form-actions">
-        <button type="submit" className="billing-button is-primary" disabled={busy || !changed}>Save settings</button>
-        {saved && !changed ? <span className="billing-muted" role="status">Saved</span> : null}
+      <h2 className="settings-head">Invoice numbers</h2>
+      <Row id="prefix" label="Invoice prefix" error={error('prefix')}>
+        <input id="setting-prefix" value={prefix} maxLength={12} onChange={(event) => { edited(); setPrefix(event.target.value); }} aria-invalid={problem?.field === 'prefix' || undefined} />
+      </Row>
+      <Row id="nextNumber" label="Next number" error={error('nextNumber')}>
+        <input id="setting-nextNumber" value={nextNumber} inputMode="numeric" onChange={(event) => { edited(); setNextNumber(event.target.value); }} aria-invalid={problem?.field === 'nextNumber' || undefined} />
+      </Row>
+      <div className="settings-row" data-setting="next-invoice">
+        <span className="settings-label">Next invoice</span>
+        <span className="settings-value" data-next-invoice="">{nextText}</span>
+      </div>
+
+      <h2 className="settings-head">Printed on invoices</h2>
+      <Row id="business-name" label="Business name">
+        <input id="setting-business-name" value={business.name} maxLength={limits.businessName} onChange={edit('name')} />
+      </Row>
+      <Row id="business-address" label="Address">
+        <textarea id="setting-business-address" value={business.address} maxLength={limits.businessAddress} rows={3} onChange={edit('address')} />
+      </Row>
+      <Row id="business-phone" label="Phone">
+        <input id="setting-business-phone" value={business.phone} maxLength={50} inputMode="tel" onChange={edit('phone')} />
+      </Row>
+      <Row id="business-email" label="Email">
+        <input id="setting-business-email" value={business.email} maxLength={200} inputMode="email" onChange={edit('email')} />
+      </Row>
+
+      <div className="settings-actions">
+        <button type="submit" className="button button-main" disabled={busy || !changed}>Save settings</button>
         {error('form')}
-        {problem?.stale ? <button type="button" className="billing-button" onClick={onReload}>Reload</button> : null}
+        {problem?.stale ? <button type="button" className="button" onClick={onReload}>Reload</button> : null}
       </div>
     </form>
   );

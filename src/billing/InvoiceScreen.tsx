@@ -1,7 +1,8 @@
 /**
  * One invoice. A draft opens in the editor (Edit and Preview tabs, Issue then Confirm, Delete draft then confirm).
  * An issued or void invoice shows its frozen face, read through `billing.reprint_invoice`, with Print, Void, and for
- * a void standalone invoice, Create corrected invoice.
+ * a void standalone invoice, Create corrected invoice. The tabs and actions sit in the shell's header line; a
+ * confirm step stays in the page.
  *
  * Draft edits save as each field is left. They run one at a time, each on the revision the last one returned.
  */
@@ -17,6 +18,9 @@ import { ReadGate, useBillingRead } from './ReadGate.tsx';
 import { callDrawsOperation } from '../draws/http-transport.ts';
 import { newRequestId as newDrawsRequestId } from '../draws/client.ts';
 import { useDocumentTitle } from '../ui/document-title.ts';
+import { CellInput, CellMessage, SheetKeysContext, type SheetKeys } from '../grid/cells.tsx';
+import { moveTarget } from '../grid/keys.ts';
+import { HelperPane } from '../shell/HelperPane.tsx';
 
 /** The Draws screen with one Draw open: where a Draw invoice links back to. */
 export function drawHref(jobId: string, drawId: string) {
@@ -44,7 +48,7 @@ export function InvoiceScreen({ invoiceId, send, jobIds }: { invoiceId: string; 
   };
   return (
     <section className="billing-page" aria-label="Invoice">
-      <ReadGate state={state} onRetry={reload} loading="Loading invoice…">
+      <ReadGate state={state} onRetry={reload} what="this invoice" loading="Loading invoice…">
         {(view) =>
           view.invoice.status === 'draft' ? (
             <DraftEditor key={generation} view={view} send={send} jobIds={jobIds} onView={set} onReload={reloadFresh} />
@@ -57,8 +61,11 @@ export function InvoiceScreen({ invoiceId, send, jobIds }: { invoiceId: string; 
   );
 }
 
+const statusTone: Record<InvoiceView['invoice']['status'], string> = { issued: 'tone-green', void: 'tone-red', draft: 'tone-gray' };
+
+/** The invoice's status as a word on its tone, as the register shows it. */
 function StatusChip({ status }: { status: InvoiceView['invoice']['status'] }) {
-  return <span className={`billing-status is-${status}`}>{statusText(status)}</span>;
+  return <span className={`status-word ${statusTone[status]}`} data-status={status}>{statusText(status)}</span>;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -150,7 +157,7 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
 
   const problemAt = (control: string) =>
     problem && problem.control === control && problem.kind !== 'stale' ? (
-      <span className="billing-error" role="alert">
+      <span className="field-error billing-error" role="alert">
         {problem.message}
         {problem.kind === 'unconfirmed' ? <button type="button" className="billing-link" onClick={onReload}>Reload</button> : null}
       </span>
@@ -209,23 +216,56 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
           </>
         }
         actions={
-          <div className="billing-tabs" role="tablist" aria-label="Draft">
-            <button type="button" role="tab" className="billing-tab" aria-selected={tab === 'edit'} onClick={() => setTab('edit')}>Edit</button>
-            <button type="button" role="tab" className="billing-tab" aria-selected={tab === 'preview'} onClick={() => setTab('preview')}>Preview</button>
-          </div>
+          <>
+            <div className="billing-tabs" role="tablist" aria-label="Draft">
+              <button type="button" role="tab" className="billing-tab" aria-selected={tab === 'edit'} onClick={() => setTab('edit')}>Edit</button>
+              <button type="button" role="tab" className="billing-tab" aria-selected={tab === 'preview'} onClick={() => setTab('preview')}>Preview</button>
+            </div>
+            {confirm === null ? (
+              <>
+                <button type="button" className="button button-main" disabled={!canIssue} onClick={() => setConfirm('issue')}>Issue invoice…</button>
+                <button type="button" className="button button-plain" onClick={() => setConfirm('delete')}>Delete draft…</button>
+              </>
+            ) : null}
+          </>
         }
       />
       {problem?.kind === 'stale' ? (
         <div className="billing-banner" role="alert">
           <span>This invoice was changed elsewhere. Nothing was saved.</span>
-          <button type="button" className="billing-button" onClick={onReload}>Reload</button>
+          <button type="button" className="button" onClick={onReload}>Reload</button>
+        </div>
+      ) : null}
+
+      {confirm === 'issue' ? (
+        <div className="billing-confirm no-print" role="group" aria-label="Confirm issue">
+          <p>Issue as {nextNumberText ?? 'the next number'} for {totals.totalCents === null ? '—' : formatMoney(totals.totalCents)}? It cannot be edited after.</p>
+          <button type="button" className="button button-main" onClick={() => void issue()} disabled={busy || !canIssue}>Confirm</button>
+          <button type="button" className="button button-plain" onClick={() => setConfirm(null)} disabled={busy}>Cancel</button>
+        </div>
+      ) : confirm === 'delete' ? (
+        <div className="billing-confirm is-void no-print" role="group" aria-label="Confirm delete">
+          <p>Delete this draft?</p>
+          <button type="button" className="button button-danger" onClick={() => void remove()} disabled={busy}>Delete draft</button>
+          <button type="button" className="button button-plain" onClick={() => setConfirm(null)} disabled={busy}>Cancel</button>
+        </div>
+      ) : null}
+      {unsavedText || blockers.length > 0 || problemAt('issue') || problemAt('delete') ? (
+        <div className="draft-actions no-print">
+          {unsavedText ? (
+            <span className="billing-muted" data-issue-blocker="" data-unsaved="">{unsavedText}</span>
+          ) : blockers.length > 0 ? (
+            <span className="billing-muted" data-issue-blocker="">{billingMessage(blockers[0]!)}</span>
+          ) : null}
+          {problemAt('issue')}
+          {problemAt('delete')}
         </div>
       ) : null}
 
       {/* Both tabs stay mounted, so switching to Preview never drops text typed in the editor but not yet saved. */}
       {tab === 'preview' ? (
         <div className="invoice-sheet">
-          <ReadGate state={settings.state} onRetry={settings.reload} loading="Loading preview…">
+          <ReadGate state={settings.state} onRetry={settings.reload} what="the business details" loading="Loading preview…">
             {(value) => <InvoiceFace face={draftPreviewFace(view, value.business, customer)} />}
           </ReadGate>
         </div>
@@ -235,7 +275,7 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
           <div className="draft-fields">
             <div className="billing-field">
               <label htmlFor="draft-customer">Customer</label>
-              <ReadGate state={customers.state} onRetry={customers.reload} loading="Loading customers…">
+              <ReadGate state={customers.state} onRetry={customers.reload} what="the customers" loading="Loading customers…">
                 {() => (
                   <select
                     id="draft-customer"
@@ -264,13 +304,8 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
               {problemAt('job')}
             </label>
           </div>
-          {addingCustomer ? (
-            <div className="billing-panel">
-              <CustomerForm saveLabel="Add customer" onSave={addCustomer} onCancel={() => setAddingCustomer(false)} />
-            </div>
-          ) : null}
 
-          <LinesTable view={view} edit={edit} problemAt={problemAt} setProblem={setProblem} markUnsaved={markUnsaved} />
+          <LinesTable view={view} edit={edit} problem={problem} problemAt={problemAt} setProblem={setProblem} markUnsaved={markUnsaved} />
 
           <div className="draft-lower">
             <div className="draft-fields is-stacked">
@@ -320,57 +355,83 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
         </div>
       )}
 
-      <div className="draft-actions no-print">
-        {confirm === 'issue' ? (
-          <div className="billing-confirm" role="group" aria-label="Confirm issue">
-            <p>Issue as {nextNumberText ?? 'the next number'} for {totals.totalCents === null ? '—' : formatMoney(totals.totalCents)}? It cannot be edited after.</p>
-            <button type="button" className="billing-button is-primary" onClick={() => void issue()} disabled={busy || !canIssue}>Confirm</button>
-            <button type="button" className="billing-button is-quiet" onClick={() => setConfirm(null)} disabled={busy}>Cancel</button>
-          </div>
-        ) : confirm === 'delete' ? (
-          <div className="billing-confirm" role="group" aria-label="Confirm delete">
-            <p>Delete this draft?</p>
-            <button type="button" className="billing-button is-danger" onClick={() => void remove()} disabled={busy}>Delete draft</button>
-            <button type="button" className="billing-button is-quiet" onClick={() => setConfirm(null)} disabled={busy}>Cancel</button>
-          </div>
-        ) : (
-          <>
-            <button type="button" className="billing-button is-primary" disabled={!canIssue} onClick={() => setConfirm('issue')}>Issue invoice…</button>
-            {unsavedText ? (
-              <span className="billing-muted" data-issue-blocker="" data-unsaved="">{unsavedText}</span>
-            ) : blockers.length > 0 ? (
-              <span className="billing-muted" data-issue-blocker="">{billingMessage(blockers[0]!)}</span>
-            ) : null}
-            <button type="button" className="billing-button is-quiet draft-delete" onClick={() => setConfirm('delete')}>Delete draft…</button>
-          </>
-        )}
-        {problemAt('issue')}
-        {problemAt('delete')}
-      </div>
+      <HelperPane open={addingCustomer} title="New customer" onClose={() => setAddingCustomer(false)}>
+        {addingCustomer ? <CustomerForm saveLabel="Add customer" onSave={addCustomer} onCancel={() => setAddingCustomer(false)} /> : null}
+      </HelperPane>
     </>
   );
 }
 
+/** The lines table's rows and columns for the keyboard model: each line, then the add row. */
+const lineColumns = ['description', 'amount'] as const;
+type LineColumn = (typeof lineColumns)[number];
+const addRow = 'add';
+
+/**
+ * The draft's lines: a plain small table of flat inputs with the add row at its foot. Enter, Tab and the arrows save
+ * and move as on every sheet (src/grid/keys.ts); Enter in the add row adds the line. Typed text is kept here, by line
+ * and column, until its save lands, so a save of another field never replaces it.
+ */
 function LinesTable({
   view,
   edit,
+  problem,
   problemAt,
   setProblem,
   markUnsaved,
 }: {
   view: InvoiceView;
   edit: (control: string, name: string, input: Record<string, unknown>) => Promise<WriteOutcome<InvoiceView>>;
+  problem: Problem | null;
   problemAt: (control: string) => ReactNode;
-  setProblem: (problem: Problem | null) => void;
+  setProblem: (problem: Problem | null | ((current: Problem | null) => Problem | null)) => void;
   markUnsaved: (key: string, label: string) => (dirty: boolean) => void;
 }) {
   const { invoice } = view;
-  const [description, setDescription] = useState('');
-  const [amount, setAmount] = useState('');
-  const addRowTyped = description.trim() !== '' || amount.trim() !== '';
-  const reportAddRow = markUnsaved('add-line', 'the new line');
-  useEffect(() => reportAddRow(addRowTyped), [addRowTyped]);
+  const lines = invoice.draft.lines;
+  /** Text typed and not saved yet, by `<row>:<column>`; the add row's text lives here too. */
+  const [typed, setTyped] = useState<Record<string, string>>({});
+  const typedRef = useRef(typed);
+  typedRef.current = typed;
+  const tableRef = useRef<HTMLTableElement>(null);
   const newLineId = useMemo(() => newRequestId('line'), [invoice.draft.lines.length]);
+
+  const savedText = (line: InvoiceLine, column: LineColumn) => (column === 'description' ? line.description : amountInputText(line.amountCents));
+  const typedAt = (row: string, column: LineColumn) => typed[`${row}:${column}`];
+  const setText = (row: string, column: LineColumn, text: string) => setTyped((current) => ({ ...current, [`${row}:${column}`]: text }));
+  /** Drop typed text once it is saved, unless something newer was typed meanwhile. */
+  const dropText = (row: string, column: LineColumn, only?: string) =>
+    setTyped((current) => {
+      const key = `${row}:${column}`;
+      if (!(key in current) || (only !== undefined && current[key] !== only)) return current;
+      const next = { ...current };
+      delete next[key];
+      return next;
+    });
+  const clearLineProblem = (lineId: string) => setProblem((current) => (current?.control === `line:${lineId}` ? null : current));
+
+  // What blocks issue: a line's typed text that differs from its saved value, and anything typed in the add row.
+  const lineDirty = (line: InvoiceLine, column: LineColumn) => {
+    const text = typedAt(line.lineId, column);
+    return text !== undefined && text !== savedText(line, column);
+  };
+  const dirtyKeys: [string, string][] = [];
+  for (const line of lines) {
+    if (lineDirty(line, 'description')) dirtyKeys.push([`desc:${line.lineId}`, 'a line description']);
+    if (lineDirty(line, 'amount')) dirtyKeys.push([`amount:${line.lineId}`, 'a line amount']);
+  }
+  if ((typedAt(addRow, 'description') ?? '').trim() !== '' || (typedAt(addRow, 'amount') ?? '').trim() !== '') dirtyKeys.push(['add-line', 'the new line']);
+  const dirtySignature = JSON.stringify(dirtyKeys);
+  const reported = useRef(new Map<string, string>());
+  useEffect(() => {
+    const now = new Map(dirtyKeys);
+    for (const [key, label] of reported.current) if (!now.has(key)) markUnsaved(key, label)(false);
+    for (const [key, label] of now) if (!reported.current.has(key)) markUnsaved(key, label)(true);
+    reported.current = now;
+  }, [dirtySignature]);
+  useEffect(() => () => {
+    for (const [key, label] of reported.current) markUnsaved(key, label)(false);
+  }, []);
 
   function amountCents(text: string, control: string): number | null | undefined {
     try {
@@ -386,87 +447,150 @@ function LinesTable({
     }
   }
 
-  function saveLine(line: InvoiceLine, field: 'description' | 'amount', text: string) {
+  function saveLine(line: InvoiceLine, column: LineColumn, text: string) {
     const control = `line:${line.lineId}`;
-    if (field === 'description') {
+    if (column === 'description') {
       const value = text.trim();
-      if (value === line.description) return;
+      // The saved value typed again (a trailing space too) is no change: nothing to send, nothing pending.
+      if (value === line.description) {
+        dropText(line.lineId, column, text);
+        return clearLineProblem(line.lineId);
+      }
       if (!value) return setProblem({ control, message: 'Enter a description.', kind: 'local' });
-      void edit(control, 'put_invoice_line', { line: { ...line, description: value } });
+      void edit(control, 'put_invoice_line', { line: { ...line, description: value } }).then((outcome) => outcome.ok && dropText(line.lineId, column, text));
       return;
     }
     const cents = amountCents(text, control);
-    if (cents === undefined || cents === line.amountCents) return;
-    void edit(control, 'put_invoice_line', { line: { ...line, amountCents: cents } });
+    if (cents === undefined) return;
+    if (cents === line.amountCents) {
+      // 400 over 400.00 is the same amount.
+      dropText(line.lineId, column, text);
+      return clearLineProblem(line.lineId);
+    }
+    void edit(control, 'put_invoice_line', { line: { ...line, amountCents: cents } }).then((outcome) => outcome.ok && dropText(line.lineId, column, text));
   }
 
-  async function addLine() {
-    const value = description.trim();
-    if (!value) return setProblem({ control: 'add-line', message: 'Enter a description.', kind: 'local' });
-    const cents = amountCents(amount, 'add-line');
-    if (cents == null) return;
-    const outcome = await edit('add-line', 'put_invoice_line', { line: { lineId: newLineId.replace(/^line-/, 'ln-'), description: value, amountCents: cents } });
-    if (outcome.ok) {
-      setDescription('');
-      setAmount('');
-    }
+  function revertLine(lineId: string) {
+    dropText(lineId, 'description');
+    dropText(lineId, 'amount');
+    clearLineProblem(lineId);
   }
+
+  async function addLine(): Promise<boolean> {
+    const description = typedRef.current[`${addRow}:description`] ?? '';
+    const amount = typedRef.current[`${addRow}:amount`] ?? '';
+    const value = description.trim();
+    if (!value) {
+      setProblem({ control: 'add-line', message: 'Enter a description.', kind: 'local' });
+      return false;
+    }
+    const cents = amountCents(amount, 'add-line');
+    if (cents == null) return false;
+    const outcome = await edit('add-line', 'put_invoice_line', { line: { lineId: newLineId.replace(/^line-/, 'ln-'), description: value, amountCents: cents } });
+    if (!outcome.ok) return false;
+    dropText(addRow, 'description', description);
+    dropText(addRow, 'amount', amount);
+    return true;
+  }
+
+  // The keyboard model over this plain table: each line's two cells, then the add row's.
+  const rowKeys = [...lines.map((line) => line.lineId), addRow];
+  const rowKeysRef = useRef(rowKeys);
+  rowKeysRef.current = rowKeys;
+  const addLineRef = useRef(addLine);
+  addLineRef.current = addLine;
+  const keys = useMemo<SheetKeys>(() => {
+    const box = (row: string, column: string) => tableRef.current?.querySelector<HTMLInputElement>(`[data-line-cell="${CSS.escape(`${row}:${column}`)}"] [data-cell-input]`) ?? null;
+    const focusBox = (row: string, column: string) => {
+      const input = box(row, column);
+      if (!input) return false;
+      input.focus();
+      input.select();
+      return true;
+    };
+    return {
+      move(row, column, move) {
+        // Enter in the add row adds the line, then the add row is ready for the next one.
+        if (row === addRow && move === 'down') {
+          void addLineRef.current().then((added) => added && window.setTimeout(() => focusBox(addRow, 'description')));
+          return true;
+        }
+        const target = moveTarget(rowKeysRef.current, lineColumns, (one, two) => box(one, two) !== null, { row, column }, move);
+        return target ? focusBox(target.row, target.column) : false;
+      },
+      idleEscape() {},
+      redrawing() {
+        return false;
+      },
+    };
+  }, []);
+
+  const cell = (row: string, column: LineColumn, saved: string, label: string, onCommit: (text: string) => void, refused: boolean) => {
+    const text = typedAt(row, column) ?? saved;
+    return (
+      <CellInput
+        row={row}
+        column={column}
+        label={label}
+        inputMode={column === 'amount' ? 'decimal' : 'text'}
+        text={text}
+        saved={saved}
+        state={text === saved ? 'saved' : refused ? 'refused' : 'pending'}
+        onText={(value) => setText(row, column, value)}
+        onCommit={onCommit}
+        onRevert={() => (row === addRow ? (dropText(addRow, column), setProblem((current) => (current?.control === 'add-line' ? null : current))) : revertLine(row))}
+      />
+    );
+  };
 
   return (
-    <div className="billing-table-wrap">
-      <table className="billing-table draft-lines">
-        <caption>Lines</caption>
-        <thead>
-          <tr>
-            <th scope="col" className="col-description">Description</th>
-            <th scope="col" className="col-amount billing-num">Amount</th>
-            <th scope="col" className="col-remove"><span className="billing-sr">Remove</span></th>
-          </tr>
-        </thead>
-        <tbody>
-          {invoice.draft.lines.map((line) => (
-            <tr key={line.lineId}>
-              <td className="col-description">
-                <CommitField aria-label="Description" saved={line.description} maxLength={limits.lineDescription} onDirty={markUnsaved(`desc:${line.lineId}`, 'a line description')} onCommit={(value) => saveLine(line, 'description', value)} />
-                {problemAt(`line:${line.lineId}`)}
+    <SheetKeysContext.Provider value={keys}>
+      <div className="billing-table-wrap sheet-grid draft-lines-wrap">
+        <table className="billing-table draft-lines" ref={tableRef}>
+          <caption>Lines</caption>
+          <thead>
+            <tr>
+              <th scope="col" className="col-description">Description</th>
+              <th scope="col" className="col-amount billing-num">Amount</th>
+              <th scope="col" className="col-remove"><span className="billing-sr">Remove</span></th>
+            </tr>
+          </thead>
+          <tbody>
+            {lines.map((line) => {
+              const control = `line:${line.lineId}`;
+              const mine = problem?.control === control ? problem : null;
+              const refused = mine !== null && (mine.kind === 'local' || mine.kind === 'refused');
+              return (
+                <tr key={line.lineId} className={mine ? 'has-cell-message' : undefined}>
+                  <td className="col-description" data-line-cell={`${line.lineId}:description`}>
+                    {cell(line.lineId, 'description', line.description, 'Description', (text) => saveLine(line, 'description', text), refused)}
+                    {refused ? <CellMessage onRevert={() => revertLine(line.lineId)}>{mine.message}</CellMessage> : problemAt(control)}
+                  </td>
+                  <td className="col-amount billing-num cell-money" data-line-cell={`${line.lineId}:amount`}>
+                    {cell(line.lineId, 'amount', amountInputText(line.amountCents), 'Amount', (text) => saveLine(line, 'amount', text), refused)}
+                  </td>
+                  <td className="col-remove">
+                    <button type="button" className="button button-plain" aria-label={`Remove ${line.description}`} onClick={() => void edit(control, 'remove_invoice_line', { lineId: line.lineId })}>Remove</button>
+                  </td>
+                </tr>
+              );
+            })}
+            <tr className="add-line-row">
+              <td className="col-description" data-line-cell={`${addRow}:description`}>
+                {cell(addRow, 'description', '', 'New line description', () => undefined, problem?.control === 'add-line')}
+                {problemAt('add-line')}
               </td>
-              <td className="col-amount billing-num">
-                <CommitField aria-label="Amount" saved={amountInputText(line.amountCents)} inputMode="decimal" onDirty={markUnsaved(`amount:${line.lineId}`, 'a line amount')} onCommit={(value) => saveLine(line, 'amount', value)} />
+              <td className="col-amount billing-num cell-money" data-line-cell={`${addRow}:amount`}>
+                {cell(addRow, 'amount', '', 'New line amount', () => undefined, problem?.control === 'add-line')}
               </td>
               <td className="col-remove">
-                <button type="button" className="billing-button is-quiet" aria-label={`Remove ${line.description}`} onClick={() => void edit(`line:${line.lineId}`, 'remove_invoice_line', { lineId: line.lineId })}>Remove</button>
+                <button type="button" className="button" onClick={() => void addLine()}>Add line</button>
               </td>
             </tr>
-          ))}
-          <tr className="add-line-row">
-            <td className="col-description">
-              <input
-                aria-label="New line description"
-                placeholder="Description"
-                value={description}
-                maxLength={limits.lineDescription}
-                onChange={(event) => setDescription(event.target.value)}
-                onKeyDown={(event) => event.key === 'Enter' && void addLine()}
-              />
-              {problemAt('add-line')}
-            </td>
-            <td className="col-amount billing-num">
-              <input
-                aria-label="New line amount"
-                placeholder="0.00"
-                inputMode="decimal"
-                value={amount}
-                onChange={(event) => setAmount(event.target.value)}
-                onKeyDown={(event) => event.key === 'Enter' && void addLine()}
-              />
-            </td>
-            <td className="col-remove">
-              <button type="button" className="billing-button" onClick={() => void addLine()}>Add line</button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
+          </tbody>
+        </table>
+      </div>
+    </SheetKeysContext.Provider>
   );
 }
 
@@ -551,7 +675,7 @@ function IssuedInvoice({ view, send, onView }: { view: InvoiceView; send: Billin
 
   const problemAt = (control: 'void' | 'correct' | 'reopen') =>
     problem?.control === control ? (
-      <span className="billing-error" role="alert">
+      <span className="field-error billing-error" role="alert">
         {problem.stale ? 'This invoice was changed elsewhere. Nothing was saved.' : problem.message}
         {problem.stale ? <button type="button" className="billing-link" onClick={() => void reloadInvoice()}>Reload</button> : null}
       </span>
@@ -566,19 +690,19 @@ function IssuedInvoice({ view, send, onView }: { view: InvoiceView; send: Billin
           <>
             <StatusChip status={invoice.status} />
             {voided && invoice.void ? <span data-void-detail="">Voided {dayOf(invoice.void.voidedAt)} · {invoice.void.reason}</span> : null}
-            {voided && view.replacedByNumber && invoice.replacedByInvoiceId ? <span>Replaced by <a href={invoiceHref(invoice.replacedByInvoiceId)}>{view.replacedByNumber}</a></span> : null}
-            {source ? <span data-draw-link=""><a href={drawHref(source.jobId, source.drawId)}>Draw {source.drawNumber} · {source.jobId}</a></span> : null}
+            {voided && view.replacedByNumber && invoice.replacedByInvoiceId ? <span>Replaced by <a className="billing-link-text" href={invoiceHref(invoice.replacedByInvoiceId)}>{view.replacedByNumber}</a></span> : null}
+            {source ? <span data-draw-link=""><a className="billing-link-text" href={drawHref(source.jobId, source.drawId)}>Draw {source.drawNumber} · {source.jobId}</a></span> : null}
           </>
         }
         actions={
           <>
-            <button type="button" className="billing-button" onClick={() => window.print()} disabled={reprint.state.status !== 'ready'}>Print</button>
-            {!voided && voiding === null ? <button type="button" className="billing-button is-danger" onClick={() => setVoiding('reason')}>Void invoice…</button> : null}
+            <button type="button" className="button" onClick={() => window.print()} disabled={reprint.state.status !== 'ready'}>Print</button>
+            {!voided && voiding === null ? <button type="button" className="button" onClick={() => setVoiding('reason')}>Void invoice…</button> : null}
             {voided && source && !invoice.replacedByInvoiceId ? (
-              <button type="button" className="billing-button is-primary" onClick={() => void reopenDraw()} disabled={busy}>Reopen Draw {source.drawNumber}</button>
+              <button type="button" className="button button-main" onClick={() => void reopenDraw()} disabled={busy}>Reopen Draw {source.drawNumber}</button>
             ) : null}
             {voided && invoice.kind === 'standalone' && !invoice.replacedByInvoiceId ? (
-              <button type="button" className="billing-button is-primary" onClick={() => void createCorrected()} disabled={busy}>Create corrected invoice</button>
+              <button type="button" className="button button-main" onClick={() => void createCorrected()} disabled={busy}>Create corrected invoice</button>
             ) : null}
           </>
         }
@@ -597,19 +721,19 @@ function IssuedInvoice({ view, send, onView }: { view: InvoiceView; send: Billin
             Reason
             <input value={reason} maxLength={limits.voidReason} autoFocus onChange={(event) => setReason(event.target.value)} />
           </label>
-          <button type="submit" className="billing-button is-danger" disabled={!reason.trim()}>Continue</button>
-          <button type="button" className="billing-button is-quiet" onClick={() => setVoiding(null)}>Cancel</button>
+          <button type="submit" className="button button-danger" disabled={!reason.trim()}>Continue</button>
+          <button type="button" className="button button-plain" onClick={() => setVoiding(null)}>Cancel</button>
         </form>
       ) : voiding === 'confirm' ? (
         <div className="billing-confirm is-void no-print" role="group" aria-label="Confirm void">
           <p>Void {number}? Its number is never reused and this cannot be undone.</p>
-          <button type="button" className="billing-button is-danger" onClick={() => void voidInvoice()} disabled={busy}>Void invoice</button>
-          <button type="button" className="billing-button is-quiet" onClick={() => setVoiding('reason')} disabled={busy}>Back</button>
+          <button type="button" className="button button-danger" onClick={() => void voidInvoice()} disabled={busy}>Void invoice</button>
+          <button type="button" className="button button-plain" onClick={() => setVoiding('reason')} disabled={busy}>Back</button>
           {problemAt('void')}
         </div>
       ) : null}
       <div className="invoice-sheet">
-        <ReadGate state={reprint.state} onRetry={reprint.reload} loading="Loading invoice face…">
+        <ReadGate state={reprint.state} onRetry={reprint.reload} what="the invoice face" loading="Loading invoice face…">
           {(value) => <InvoiceFace face={printableFromFrozen(value.face)} voided={value.status === 'void'} digest={value.digest} />}
         </ReadGate>
       </div>
