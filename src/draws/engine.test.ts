@@ -540,6 +540,30 @@ test('money values never break mid-number, at any width', () => {
   assert.doesNotMatch(css, /draws-num(?! small)[^{,]*\{[^}]*overflow-wrap: anywhere/);
 });
 
+test('packet money cells share the right edge of their headings and do not wrap', () => {
+  const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'draws.css'), 'utf8');
+  // The table's left align is more specific than .draws-num, so the packet's money cells need their own right-align.
+  const rule = css.match(/\.draws-screen \.draws-table thead th\.draws-num,\s*\.draws-screen \.packet-lines td\.draws-num \{[^}]*\}/);
+  assert.ok(rule, 'headings and packet money cells share one alignment rule');
+  assert.match(rule[0], /text-align: right/);
+  assert.match(rule[0], /white-space: nowrap/);
+  // The stacked screen keeps the label on the left and the amount on the right, on one line. Print is outside this query.
+  const narrow = css.match(/\.draws-screen \.draws-table \.draws-line-row td\.draws-num \{[^}]*\}/);
+  assert.ok(narrow, 'the narrow screen still right-aligns packet money');
+  assert.match(narrow[0], /text-align: right/);
+  assert.match(narrow[0], /white-space: nowrap/);
+  assert.match(css, /\.draws-screen \.draws-table \.draws-line-row td\.draws-num::before \{[^}]*text-align: left/);
+  const stacked = css.slice(css.indexOf('@media screen and (max-width: 900px)'), css.indexOf(narrow[0]));
+  assert.match(stacked, /\.draws-screen \.draws-table tfoot,/);
+  const before = css.slice(0, css.indexOf(narrow[0]));
+  assert.match(before.slice(before.lastIndexOf('@media')), /@media screen and \(max-width: 900px\)/);
+});
+
+test('the Draws heading size leaves the invoice title to the invoice face', () => {
+  const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'draws.css'), 'utf8');
+  assert.match(css, /\.draws-screen h2:not\(\.section-head\):where\(:not\(\.invoice-ident h2\)\) \{[^}]*font-size: var\(--base-text-size-sm\)/);
+});
+
 test('printed packets hide live data and keep the desktop table', () => {
   const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'draws.css'), 'utf8');
   const print = css.slice(css.indexOf('@media print'));
