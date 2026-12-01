@@ -5,6 +5,7 @@ import {
   stateFromReadAnswer,
   resultFromOperationAnswer,
   drawIssuedWithoutInvoice,
+  changeOrderAddPending,
   contingencyFormPending,
   createCommandQueue,
   draftKey,
@@ -178,6 +179,29 @@ test('the Draws footer uses the pending edits that block Issue, and returns to S
   assert.match(screen, /issueGate\(issueBlockers\(book, draw\.drawId\), draftPending\)/);
   assert.match(screen, /drawsStatus\(\{ sending: inFlight, error, pending: draftPending,/);
   assert.match(screen, /className="row-narrow">\s*\{addButton\('phone'\)\}/);
+});
+
+test('a typed change order add row makes the Draws footer Not saved, and Add or clearing it returns to Saved', () => {
+  const drawId = 'd1';
+  const typed = { description: 'Extra panel', amount: '20.00' };
+  const pending = { [draftKey('change-order', drawId)]: changeOrderAddPending(typed, null)! };
+  assert.equal(issueGate([], pending).canIssue, false);
+  const waiting = drawsStatus({ sending: 0, error: null, pending });
+  assert.deepEqual([waiting.short, waiting.state], ['Not saved', 'unsaved']);
+
+  const added = { description: '', amount: '' };
+  assert.equal(changeOrderAddPending(added, null), null);
+  assert.equal(drawsStatus({ sending: 0, error: null, pending: {} }).short, 'Saved');
+
+  const typedAgain = { description: 'Temporary', amount: '' };
+  assert.equal(changeOrderAddPending(typedAgain, null), 'dirty');
+  assert.equal(drawsStatus({ sending: 0, error: null, pending: { [draftKey('change-order', drawId)]: 'dirty' } }).short, 'Not saved');
+  const cleared = { description: '', amount: '' };
+  assert.equal(changeOrderAddPending(cleared, null), null);
+  assert.equal(drawsStatus({ sending: 0, error: null, pending: {} }).short, 'Saved');
+
+  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
+  assert.match(screen, /changeOrderAddPending\(changeOrders\.form, ownValue\(changeOrders\.errors, 'change-orders-add'\)/);
 });
 
 test('review 3: writes run one at a time, a repeat of a running write is not sent twice, and the counter does not clear early', async () => {

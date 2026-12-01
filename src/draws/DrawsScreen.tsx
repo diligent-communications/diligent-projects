@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import {
   billBytesMatch,
+  changeOrderAddPending,
   contingencyFormAfterAdd,
   contingencyFormPending,
   createJobWriter,
@@ -357,12 +358,31 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   }, [book, draw]);
   const rows = computed.rows;
   const ledger = contingencyLedger(book);
+  /**
+   * One write at a time for this job: each starts from the newest saved state and revision, a repeat of
+   * a write still running is not sent again, an answer never puts back an older book, and nothing is
+   * sent or shown once this job's screen is gone.
+   */
+  const run: Run = (command, options = {}) => {
+    const writer = writerRef.current;
+    if (!writer) return Promise.resolve({ state: stateRef.current, ok: false, code: 'job_left', error: null, requestId: '', confirmed: false, needsReload: false });
+    return writer.run(command, options);
+  };
+
+  const apply: Apply = async (command, options) => {
+    const outcome = await run(command, options);
+    return outcome.ok ? null : (outcome.error ?? messageForCode(outcome.code ?? 'command_invalid'));
+  };
+
+  const changeOrders = useChangeOrderControls(apply);
   // Every unapplied or refused edit for this Draw, kept by the screen whether or not its field is showing.
   const draftPending: Record<string, PendingState> = {};
   if (draw && !locked) {
     Object.assign(draftPending, pendingForDraw(drafts, draw.drawId));
     const formState = contingencyFormPending(ownValue(contingencyForms, formKey(jobId, draw.drawId)));
     if (formState) draftPending[draftKey('contingency', draw.drawId)] = formState;
+    const orderState = changeOrderAddPending(changeOrders.form, ownValue(changeOrders.errors, 'change-orders-add') ?? null);
+    if (orderState) draftPending[draftKey('change-order', draw.drawId)] = orderState;
   }
   const issueReady = draw != null && !locked && issueGate(issueBlockers(book, draw.drawId), draftPending).canIssue;
   const activeConfirm = activeIssueConfirm(issueConfirm, draw?.drawId ?? null, issueReady, locked);
@@ -442,24 +462,6 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
       setError(null);
     }
   }
-
-  /**
-   * One write at a time for this job: each starts from the newest saved state and revision, a repeat of
-   * a write still running is not sent again, an answer never puts back an older book, and nothing is
-   * sent or shown once this job's screen is gone.
-   */
-  const run: Run = (command, options = {}) => {
-    const writer = writerRef.current;
-    if (!writer) return Promise.resolve({ state: stateRef.current, ok: false, code: 'job_left', error: null, requestId: '', confirmed: false, needsReload: false });
-    return writer.run(command, options);
-  };
-
-  const apply: Apply = async (command, options) => {
-    const outcome = await run(command, options);
-    return outcome.ok ? null : (outcome.error ?? messageForCode(outcome.code ?? 'command_invalid'));
-  };
-
-  const changeOrders = useChangeOrderControls(apply);
 
   const setContingencyForm = useCallback(
     (id: string, update: ((form: ContingencyForm) => ContingencyForm) | null) => {

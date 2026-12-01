@@ -651,6 +651,12 @@ export function contingencyFormPending(form: ContingencyForm | undefined): Pendi
   return form.description.trim() || form.amount.trim() || form.costCode.trim() || form.lineId ? 'dirty' : null;
 }
 
+/** A typed Change order that was not added blocks issue; a refusal on that row is invalid until the inputs are cleared. */
+export function changeOrderAddPending(form: { description: string; amount: string }, error: string | null): PendingState | null {
+  if (error) return 'invalid';
+  return form.description || form.amount ? 'dirty' : null;
+}
+
 export type IssueGate = { canIssue: boolean; reasons: string[] };
 
 /** Issue is allowed only with no blockers and no unapplied or refused edits anywhere on the Draw. */

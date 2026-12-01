@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 import { CellMessage } from '../grid/cells.tsx';
 import type { SheetRow } from '../grid/SheetGrid.tsx';
-import { activeChangeOrderConfirmation, freshAddIdentity, identityForSubmit, ownValue, withOwnValue, type AddIdentity, type BillDocumentBytes, type ChangeOrderConfirmation } from './client.ts';
+import { activeChangeOrderConfirmation, changeOrderAddPending, freshAddIdentity, identityForSubmit, ownValue, withOwnValue, type AddIdentity, type BillDocumentBytes, type ChangeOrderConfirmation } from './client.ts';
 import type { DrawCommand } from './commands.ts';
 import { readChosenFile, showDocument, type DocumentStore } from './draws-documents.ts';
 import { lineKey, type DrawSheetRow } from './draws-sheet.ts';
@@ -85,7 +85,8 @@ export function changeOrderSheetRows(row: DrawSheetRow, controls: Controls, busy
   const disabled = busy || controls.adding;
   const add = () => { if (!disabled) void controls.add(); };
   const button = <button type="button" className="button button-plain draws-cell-button" disabled={disabled} onClick={add}>Add</button>;
-  const inputState = ownValue(controls.errors, row.key) ? 'refused' : controls.form.description || controls.form.amount ? 'pending' : 'saved';
+  const addPending = changeOrderAddPending(controls.form, ownValue(controls.errors, row.key) ?? null);
+  const inputState = addPending === 'invalid' ? 'refused' : addPending ? 'pending' : 'saved';
   return [{
     key: row.key,
     className: row.className,
