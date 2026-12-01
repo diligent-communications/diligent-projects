@@ -87,6 +87,31 @@ test('a load refresh that finds nothing newer leaves the stored pin as it is', (
   assert.equal(previewPinStep(synced, true, true), 'wait', 'typed input not yet in the draft holds the pin');
 });
 
+test('a same-revision pin follows the frozen digest on acceptance and the working packet on unlock', async () => {
+  const revision = 4;
+  const draft = pinSavedRevision(saved(revision, 10), template);
+  const working = draft.pinnedPreview!.packet;
+  const digest = 'a'.repeat(64);
+  const frozen = { ...working, digest };
+  assert.equal(previewPinStep(draft, false, true, revision, digest), 'pin', 'a draft pin cannot stand in for the accepted packet');
+  const result = await fetchPreviewPin(draft, revision, () => true, async (_url, init) => {
+    assert.deepEqual(JSON.parse(String(init?.body)).input, { jobId, revision });
+    return packetAnswer(frozen);
+  });
+  assert.equal(result.kind, 'ready');
+  assert.equal(previewPinStep(result.record, false, true, revision, digest), 'shown');
+  assert.equal(previewPinStep(result.record, false, true, revision, 'b'.repeat(64)), 'pin', 'a different digest must be replaced');
+  assert.equal(previewPinStep(result.record, false, true, revision, null), 'pin', 'unlocking at the same revision needs working paper');
+  assert.equal(previewPinStep(draft, false, true, revision), 'shown', 'without a lock read the last pin remains available');
+
+  const unlocked = await fetchPreviewPin(result.record, revision, () => true, async (_url, init) => {
+    assert.deepEqual(JSON.parse(String(init?.body)).input, { jobId }, 'explicitly asking for this revision would return its historical accepted packet');
+    return packetAnswer(working);
+  }, true);
+  assert.equal(unlocked.kind, 'ready');
+  assert.equal(previewPinStep(unlocked.record, false, true, revision, null), 'shown');
+});
+
 test('a pin from before the packet was versioned refreshes online and remains available offline', async () => {
   const current = pinSavedRevision(saved(4, 10), template);
   const pin = current.pinnedPreview!;
