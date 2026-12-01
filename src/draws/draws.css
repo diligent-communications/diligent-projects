@@ -404,3 +404,11 @@
   border-color: var(--borderColor-danger-emphasis);
   background: var(--bgColor-danger-muted);
 }
+
+@media screen and (max-width: 600px) {
+  .draws-screen .draws-sync .sync-actions,
+  .draws-screen .draws-sync .inline-confirm {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

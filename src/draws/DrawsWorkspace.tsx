@@ -6,12 +6,34 @@ import { browserDrawsDraftStorage } from './draft-storage.ts';
 import { drawsDraftTransport, syncDrawsOnce } from './draft-sync.ts';
 import { DrawsScreen } from './DrawsScreen.tsx';
 import { drawsBillingReads, drawsScreenHooks } from './http-transport.ts';
+import { formatMoney, formatRate } from './model.ts';
 import {
   adoptNewerServer, canRunOnline, drawsDifferences, dropEdit, enqueue, keepDeviceEdits, localFromServer,
-  recoverStaleSending, shownBook, useSavedCopy, worksOffline, type DrawsBase, type LocalDraws,
+  recoverStaleSending, shownBook, useSavedCopy, worksOffline, type DrawsBase, type LocalDraws, type OfflineDrawCommand,
 } from './offline-draft.ts';
 
 const waitForEdits = 'Send or resolve the Draws edits on this device first.';
+
+function editLabel(command: OfflineDrawCommand, base: DrawsBase) {
+  const draft = 'drawId' in command ? `Draft ${command.drawId}` : null;
+  const line = 'lineId' in command ? base.book.lines.find((item) => item.lineId === command.lineId)?.label ?? command.lineId : null;
+  let edit: string;
+  switch (command.type) {
+    case 'create_draft': edit = 'New draft'; break;
+    case 'remove_draft': edit = 'Delete draft'; break;
+    case 'mark_draw_final': edit = command.final ? 'Mark as Final Draw' : 'Unmark Final Draw'; break;
+    case 'set_tax_rate': edit = `Tax rate ${formatRate(command.taxRateBps)}`; break;
+    case 'set_line_amount': edit = `This Draw ${formatMoney(command.currentCents)}`; break;
+    case 'apply_percent_complete': edit = `Percent complete ${formatRate(command.percentCompleteBps)}`; break;
+    case 'add_contingency_row': edit = `Contingency charge · ${command.row.description} ${formatMoney(command.row.amountCents)}`; break;
+    case 'remove_contingency_row': edit = 'Remove Contingency charge'; break;
+    case 'mark_line_done': edit = command.done ? 'Mark Done' : 'Reopen line'; break;
+    case 'set_manual_cost': edit = `Manual cost ${formatMoney(command.manualCostCents)}`; break;
+    case 'set_cost_override': edit = `Cost override ${formatMoney(command.overrideCostCents)}`; break;
+    case 'set_markup': edit = `Markup ${formatRate(command.markupBps)}`; break;
+  }
+  return [draft, line, edit].filter(Boolean).join(' · ');
+}
 
 function ResolutionStrip({ record, check, change }: {
   record: LocalDraws;
@@ -23,17 +45,19 @@ function ResolutionStrip({ record, check, change }: {
   if (record.saveState === 'conflict' && !conflict) {
     return <section className="sync-panel is-conflict draws-sync no-print" aria-label="Draws have two versions">
       <p className="sync-title">A revision was saved elsewhere. Reconnect to see the saved copy.</p>
-      <button type="button" className="button" onClick={check}>Check now</button>
+      <div className="sync-actions"><button type="button" className="button" onClick={check}>Check now</button></div>
     </section>;
   }
   if (!conflict && !refusal) return null;
   const differences = conflict ? drawsDifferences(shownBook(record), conflict.serverBook) : [];
   const behind = record.queue.length - 1;
+  const refusedCommand = refusal && record.queue[0]?.command;
   const send = confirm === 'send';
   const drop = confirm === 'drop';
   const action = send ? 'Send my edits' : drop ? 'Drop this edit' : 'Use saved copy';
   return (
     <section className={`sync-panel draws-sync no-print ${conflict ? 'is-conflict' : 'is-refused'}`} aria-label={conflict ? 'Draws have two versions' : 'Draws edit refused'}>
+      {refusedCommand && <p className="sync-title">{editLabel(refusedCommand, record.base)}</p>}
       <p className="sync-title" role="status">
         {conflict
           ? `Revision ${conflict.serverRevision} was saved elsewhere while this device had unsent edits.${differences.length ? '' : ' The two copies show the same values.'}`
