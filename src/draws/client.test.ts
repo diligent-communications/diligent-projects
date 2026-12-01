@@ -151,6 +151,62 @@ test('review 2: an unadded or refused Contingency row and a refused funding chan
   assert.deepEqual(pendingForDraw(helperOnly, 'd1'), {});
 });
 
+test('the Draws footer uses the pending edits that block Issue, and returns to Saved after add or revert', () => {
+  const drawId = 'd1';
+  const typed = { ...emptyContingencyForm(), description: 'Extra footing', amount: '12.00' };
+  const pending = { [draftKey('contingency', drawId)]: contingencyFormPending(typed)! };
+  assert.equal(issueGate([], pending).canIssue, false);
+  const waiting = drawsStatus({ sending: 0, error: null, pending });
+  assert.deepEqual([waiting.short, waiting.state, waiting.tone], ['Not saved', 'unsaved', 'attention']);
+  assert.equal(waiting.detail, 'Not saved yet.');
+
+  const funded = pendingForDraw(withDraft({}, draftKey('fund', '*'), typedDraft('6000.00', '5000.00', 'dirty')), drawId);
+  assert.equal(issueGate([], funded).canIssue, false);
+  assert.equal(drawsStatus({ sending: 0, error: null, pending: funded }).short, 'Not saved');
+  assert.equal(drawsStatus({ sending: 1, error: null, pending: funded }).short, 'Saving', 'a write still out stays Saving');
+  assert.equal(drawsStatus({ sending: 0, error: 'Refused.', pending: funded }).detail, 'Refused.', 'a refusal still names itself');
+
+  const sent = { description: typed.description, amount: typed.amount, lineId: typed.lineId, costCode: typed.costCode };
+  const added = contingencyFormAfterAdd(typed, sent, { identity: freshAddIdentity(), reset: true }, null);
+  assert.equal(contingencyFormPending(added), null);
+  assert.equal(drawsStatus({ sending: 0, error: null, pending: {} }).short, 'Saved');
+
+  assert.equal(contingencyFormPending(emptyContingencyForm()), null);
+  assert.equal(drawsStatus({ sending: 0, error: null, pending: pendingForDraw({}, drawId) }).short, 'Saved');
+
+  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
+  assert.match(screen, /issueGate\(issueBlockers\(book, draw\.drawId\), draftPending\)/);
+  assert.match(screen, /drawsStatus\(\{ sending: inFlight, error, pending: draftPending,/);
+  assert.match(screen, /className="row-narrow">\s*\{addButton\('phone'\)\}/);
+});
+
+test('a refused Contingency add reverts with its row, so the banner and Not saved leave with it', () => {
+  const drawId = 'd1';
+  const refusals = [
+    messageForCode('description_required'),
+    messageForCode('money_required'),
+    messageForCode('contingency_amount_zero'),
+    messageForCode('contingency_overdraw'),
+  ];
+  for (const message of refusals) {
+    const refused = { ...emptyContingencyForm(), description: message === messageForCode('description_required') ? '' : 'Extra footing', amount: message === messageForCode('money_required') ? '' : '1.00', error: message };
+    const pending = { [draftKey('contingency', drawId)]: contingencyFormPending(refused)! };
+    assert.equal(contingencyFormPending(refused), 'invalid', message);
+    assert.equal(issueGate([], pending).canIssue, false, message);
+    assert.equal(drawsStatus({ sending: 0, error: null, pending }).short, 'Not saved', message);
+  }
+  // Revert drops the form. The refusal no longer blocks Issue or the footer, and it is not a screen banner.
+  assert.equal(contingencyFormPending(undefined), null);
+  assert.equal(issueGate([], {}).canIssue, true);
+  assert.equal(drawsStatus({ sending: 0, error: null, pending: {} }).short, 'Saved');
+
+  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
+  assert.match(screen, /fieldKey: draftKey\('contingency', addDrawId\)/);
+  assert.match(screen, /addRefused \? addForm\?\.error \?\? null : null/);
+  assert.match(screen, /function discardContingency\(id: string\) \{\s*releaseAddBanner\(contingencyFormFor\(id\)\?\.error \?\? null\);\s*setFieldReload\(\(current\) => \(current\?\.key === draftKey\('contingency', id\) \? null : current\)\);\s*setContingencyForm\(id, null\);\s*\}/);
+  assert.doesNotMatch(screen, /changeOrderAddPending/);
+});
+
 test('review 3: writes run one at a time, a repeat of a running write is not sent twice, and the counter does not clear early', async () => {
   const counts: number[] = [];
   const queue = createCommandQueue((count) => counts.push(count));
@@ -265,7 +321,7 @@ test('review 4: a Contingency add keeps its request and row id until it is known
 
 test('review 4: the screen sends the form identity with the Contingency add', () => {
   const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
-  assert.match(screen, /row: \{ rowId: identity\.rowId, \.\.\.content \} \}, \{ requestId: identity\.requestId \}/);
+  assert.match(screen, /row: \{ rowId: identity\.rowId, \.\.\.content \} \},\s*\{ requestId: identity\.requestId, fieldKey: draftKey\('contingency', addDrawId\) \}/);
   assert.doesNotMatch(screen, /rowId: localId\(/);
 });
 
