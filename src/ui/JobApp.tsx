@@ -13,7 +13,8 @@ import { EstimateScreen } from './EstimateScreen';
 import { ScheduleRoute } from '../schedule/ScheduleRoute';
 import { DrawsRoute } from '../draws/DrawsRoute';
 import { AcceptEstimateAction } from './AcceptEstimateDialog';
-import { readDrawsStanding, type DrawsStanding } from '../draws/http-transport';
+import { readDrawsStanding, readEstimateLock, type DrawsStanding, type EstimateLockStatus } from '../draws/http-transport';
+import { EstimateUnlockSettings } from './EstimateUnlockSettings';
 import { PacketPreview, type PacketView } from './PacketPreview';
 import { jobColumns, jobNarrow, jobRows } from './jobs-list';
 import { previewPinStep } from './preview-pin';
@@ -97,6 +98,25 @@ export function JobApp() {
   }, [route.name, drawsReads]);
   const reloadDraws = () => setDrawsReads((count) => count + 1);
   const [record, setRecord] = useState<LocalRecord | null>(null);
+  const [estimateLock, setEstimateLock] = useState<EstimateLockStatus | null>(null);
+  const hasEstimate = Boolean(record?.snapshot.draft);
+  useEffect(() => {
+    if (!hasEstimate) return;
+    let current = true;
+    let readNumber = 0;
+    function refresh() {
+      const request = ++readNumber;
+      void readEstimateLock(jobId).then((lock) => {
+        if (lock && current && request === readNumber) setEstimateLock(lock);
+      });
+    }
+    refresh();
+    window.addEventListener('focus', refresh);
+    return () => {
+      current = false;
+      window.removeEventListener('focus', refresh);
+    };
+  }, [hasEstimate, route.name, drawsReads]);
   const [knownJob, setKnownJob] = useState(false);
   const [preview, setPreview] = useState<{ name: string; text?: string; url?: string; mediaType?: string; missing?: boolean } | null>(null);
   const [fileError, setFileError] = useState('');
@@ -466,6 +486,10 @@ export function JobApp() {
 
   function pinPreview() {
     const current = recordRef.current;
+    if (estimateLock?.locked) {
+      window.location.hash = `#/job/${jobId}/preview`;
+      return;
+    }
     if (!current || !canPinPreview(current, unsavedEdit)) return;
     const next = pinSavedRevision(current, template);
     void commit(next);
@@ -482,7 +506,7 @@ export function JobApp() {
       return;
     }
     const current = recordRef.current;
-    if (previewVisit.current === 'pinned' || !current) return;
+    if (previewVisit.current === 'pinned' || !current || estimateLock?.locked) return;
     const step = previewPinStep(current, unsavedEdit, loadRefreshSettled);
     if (step === 'wait') return;
     previewVisit.current = 'pinned';
@@ -576,6 +600,8 @@ export function JobApp() {
 
   // The job record's save state goes to the status footer, on every screen; it is no longer a line at the top.
   const onEstimateScreen = route.name === 'estimate';
+  const amountLocked = estimateLock?.locked === true;
+  const lockLabel = amountLocked ? 'Accepted estimate' : estimateLock ? 'Unlocked working copy' : 'Acceptance status unavailable';
   // The job record's item shows on the screens that show that record: the Job page, Estimate and Preview.
   const jobRecordOpen = route.name === 'job' || route.name === 'estimate' || route.name === 'preview';
   useEffect(() => {
@@ -583,7 +609,10 @@ export function JobApp() {
       removeStatusItem('estimate');
       return;
     }
-    setStatusItem(estimateStatus(record, unsavedEdit, onEstimateScreen, retrySync));
+    const status = estimateStatus(record, unsavedEdit, onEstimateScreen, retrySync);
+    setStatusItem(onEstimateScreen && hasEstimate
+      ? { ...status, short: `${lockLabel} · ${status.short}`, detail: `${lockLabel}. ${status.detail}` }
+      : status);
   });
 
   const stage = { hasEstimate: Boolean(record?.snapshot.draft), accepted: drawsStanding?.kind === 'accepted' };
@@ -601,7 +630,9 @@ export function JobApp() {
     // themselves in the header line.
     return shell(
       <div className="estimate-app billing-shell">
-        <BillingRoute view={route.view} jobIds={[jobId]} />
+        <BillingRoute view={route.view} jobIds={[jobId]} jobSettings={record?.snapshot.draft && estimateLock && estimateLock.history.length > 0 ? (
+          <EstimateUnlockSettings key={jobId} jobId={jobId} lock={estimateLock} onChange={reloadDraws} />
+        ) : undefined} />
       </div>,
       undefined,
       null,
@@ -654,12 +685,22 @@ export function JobApp() {
   const differences = recovery ? snapshotDifferences(record.snapshot, recovery.other) : [];
   // Estimate's one header line: its name and the job, with Preview and Accept estimate at the right.
   const onEstimate = route.name === 'estimate' && record.snapshot.draft !== null;
+  const lockStatus = <span className="status-word">{lockLabel}</span>;
+  const workingDraft = record.snapshot.draft;
+  const acceptedDraft = estimateLock?.acceptedDraft;
+  const currentNames = new Map(workingDraft?.lines.map((line) => [line.lineId, line.name]));
+  const screenDraft = amountLocked ? (acceptedDraft ? {
+    ...acceptedDraft,
+    lines: acceptedDraft.lines.map((line) => ({ ...line, name: currentNames.get(line.lineId) ?? line.name })),
+  } : null) : workingDraft;
   const estimateActions = onEstimate ? (
     <>
-      <button type="button" className="button" onClick={pinPreview} disabled={!canPinPreview(record, unsavedEdit)}>Preview</button>
-      {drawsStanding?.kind === 'prospect' ? (
+      <button type="button" className="button" onClick={pinPreview} disabled={!amountLocked && !canPinPreview(record, unsavedEdit)}>Preview</button>
+      {estimateLock && !amountLocked ? (
         <AcceptEstimateAction
           jobId={jobId}
+          estimateRevision={record.baseRevision}
+          existingContingency={estimateLock.drawRevision !== null ? estimateLock.contingencyCents : undefined}
           blocked={canPinPreview(record, unsavedEdit) ? null : 'Accept uses the estimate saved on the local API. Finish your edits and let it save first.'}
           onAccepted={() => {
             reloadDraws();
@@ -671,8 +712,9 @@ export function JobApp() {
   ) : null;
   const onPreview = route.name === 'preview';
   const pinned = record.pinnedPreview;
+  const displayedPacket = amountLocked ? estimateLock.packet : pinned?.packet;
   // Preview's header line: the packet's two views and Print. The revision shown is a label beside the job.
-  const previewActions = onPreview && pinned ? (
+  const previewActions = onPreview && displayedPacket ? (
     <>
       <span className="segmented" role="group" aria-label="Preview">
         <button type="button" className="button" aria-pressed={packetView === 'proposal'} onClick={() => setPacketView('proposal')}>Proposal</button>
@@ -683,9 +725,10 @@ export function JobApp() {
   ) : null;
   const previewMeta = (
     <>
-      {pinned ? (
+      {lockStatus}
+      {displayedPacket ? (
         <span data-preview-status="" title={previewStatusText(record)}>
-          Saved revision {pinned.revision}{canonicalJson(record.snapshot) !== canonicalJson(pinned.snapshot) ? ' · later edits not shown' : ''}
+          Saved revision {displayedPacket.revision}{!amountLocked && pinned && canonicalJson(record.snapshot) !== canonicalJson(pinned.snapshot) ? ' · later edits not shown' : ''}
         </span>
       ) : null}
     </>
@@ -716,13 +759,14 @@ export function JobApp() {
         </section>
       ) : null}
       <div className={onEstimate ? 'estimate-app estimate-shell' : onPreview ? 'estimate-app preview-shell' : 'estimate-app'}>
-        {route.name === 'estimate' && record.snapshot.draft ? (
-          <EstimateScreen draft={record.snapshot.draft} onChange={updateDraft} pending={pendingEdits} onPendingChange={setPendingEdits} />
+        {onEstimate ? (
+          screenDraft ? <EstimateScreen draft={screenDraft} amountLocked={amountLocked} onChange={updateDraft} pending={pendingEdits} onPendingChange={setPendingEdits} />
+            : <p className="page-state">The accepted estimate is unavailable.</p>
         ) : onPreview ? (
-          pinned ? (
-            <PacketPreview packet={pinned.packet} view={packetView} />
+          displayedPacket ? (
+            <PacketPreview packet={displayedPacket} view={packetView} estimateStatus={lockLabel} />
           ) : (
-            <p className="page-state" data-preview-status="">{previewStatusText(record)}</p>
+            <p className="page-state" data-preview-status="">{amountLocked ? 'The accepted packet is unavailable.' : previewStatusText(record)}</p>
           )
         ) : (
           <div className="form-page job-page">

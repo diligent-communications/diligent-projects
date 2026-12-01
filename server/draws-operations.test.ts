@@ -716,9 +716,25 @@ test('estimate.accept builds the Draw book from the estimate; a Prospect job has
   assert.deepEqual(accepted.book.customerLabel, 'Sample Customer');
   // The book keeps its own approved amounts: a later estimate edit does not move a billing limit.
   const first = priced[0]!;
+  failure(run('estimate.set_quantity', { jobId, baseRevision: revision, requestId: 'q-locked', lineId: first.lineId, quantity: 99 }), 409, 'estimate_locked');
+  ok(run('estimate.unlock', { jobId, baseRevision: accepted.revision, requestId: 'unlock', reason: 'Synthetic scope correction' }));
   ok(run('estimate.set_quantity', { jobId, baseRevision: revision, requestId: 'q-later', lineId: first.lineId, quantity: 99 }));
   const book = (ok(run('draws.get_book', { jobId })).data as { book: DrawBook }).book;
   assert.equal(book.lines[0]?.approvedCents, first.projection.chargeBeforeTaxCents);
+  const drawOnlyLine = { ...book.lines[0]!, lineId: 'extra-draw-row', categoryId: 'change-orders', approvedCents: 7500 };
+  const extra = drawsStoreFor(jobs).apply(jobId, {
+    baseRevision: 2, requestId: 'fixture-add-row', contentHash: 'fixture', meta: { actor: agent, operation: 'fixture', at: now() },
+  }, (current) => ({ book: {
+    ...current,
+    lines: [...current.lines, drawOnlyLine],
+    categories: [...current.categories, { categoryId: 'change-orders', name: 'Change orders' }],
+  }, data: null }));
+  assert.equal(extra.status, 'accepted');
+  failure(run('estimate.accept', { jobId, requestId: 'a3', estimateRevision: revision }), 409, 'estimate_revision_changed');
+  const amended = ok(run('estimate.accept', { jobId, requestId: 'a3', estimateRevision: revision + 1 }));
+  assert.deepEqual(amended.book.lines.find((line) => line.lineId === drawOnlyLine.lineId), drawOnlyLine);
+  assert.deepEqual(amended.book.categories.at(-1), { categoryId: 'change-orders', name: 'Change orders' });
+  assert.notEqual(amended.book.lines[0]?.approvedCents, first.projection.chargeBeforeTaxCents);
   // A job the API has never seen is unknown, not a Prospect.
   failure(run('draws.get_book', { jobId: 'SYN-JOB-NONE' }), 404, 'unknown_job');
   failure(run('estimate.accept', { jobId: 'SYN-JOB-NONE', requestId: 'x' }), 404, 'unknown_job');

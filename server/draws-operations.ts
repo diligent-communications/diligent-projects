@@ -20,7 +20,8 @@ import { contingencyLedger, drawHelperRows, drawTotals, findDraw, issueBlockers,
 import { DrawsError, drawsIdPattern, maxBillDocumentBytes, messageForCode, type Actor, type BillDocument, type DrawBook } from '../src/draws/model.ts';
 import { reprintPacket, sha256Hex } from '../src/draws/packet.ts';
 import { lookupBills, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
-import { projectLine } from '../src/estimate/model.ts';
+import { maxUnlockReasonLength, projectLine } from '../src/estimate/model.ts';
+import { buildPacket } from '../src/jobs/packet.ts';
 import {
   OperationFailure,
   historyView,
@@ -35,7 +36,8 @@ import {
   type Workflow,
 } from './catalog.ts';
 import { templates } from './estimate-operations.ts';
-import type { JobStore } from './job-store.ts';
+import { estimateLockState } from './estimate-lock.ts';
+import type { JobStore, StoredJob } from './job-store.ts';
 import { drawsStoreFor, sha256Bytes, type DrawsApplyResult, type DrawsChange, type DrawsRecord, type DrawsStore } from './draws-store.ts';
 import { billingStoreFor, type BillingStore } from './billing-store.ts';
 import { checkDrawIssue, drawInvoiceFacts, drawInvoiceFactsFor, drawInvoiceId, issueDrawInvoice, requireVoidDrawInvoice } from './draw-invoices.ts';
@@ -71,6 +73,10 @@ const drawsRefusals: Record<string, number> = {
   contingency_row_exists: 409,
   estimate_not_accepted: 409,
   estimate_incomplete: 409,
+  estimate_already_unlocked: 409,
+  estimate_revision_changed: 409,
+  estimate_line_billed: 409,
+  estimate_line_in_use: 409,
   unknown_customer: 404,
   invoice_not_void: 409,
   later_draw_issued: 409,
@@ -560,9 +566,9 @@ export function drawsCommandChange(type: DrawCommandType, book: DrawBook, values
  * Draw Helper's desired markup. Cost to date starts empty: estimate cost is a price basis, not a recorded cost.
  * Every line must have a calculated charge; a missing quantity is refused, never billed as $0.
  */
-export function bookFromEstimate(store: JobStore, jobId: string, contingencyCents: number | null): DrawBook {
-  const job = readJobOrThrow(store, jobId);
+function bookFromEstimate(job: StoredJob, contingencyCents: number | null): DrawBook {
   const { snapshot } = job;
+  const { jobId } = snapshot;
   const draft = snapshot.draft;
   if (!draft || draft.lines.length === 0) {
     throw new DrawsRefusal('estimate_incomplete', `Job ${jobId} has no estimate to accept yet. Start the estimate first.`, { jobId });
@@ -579,6 +585,9 @@ export function bookFromEstimate(store: JobStore, jobId: string, contingencyCent
   const template = templates.find((item) => item.id === snapshot.templateId);
   const categoryNames = new Map((template?.categories ?? []).map((category) => [category.id, category.name] as const));
   const categoryIds = [...new Set(draft.lines.map((line) => line.categoryId))];
+  if (categoryIds.includes('change-orders') || draft.lines.some((line) => line.lineId === 'change-orders')) {
+    throw new DrawsRefusal('estimate_reserved_id');
+  }
   return {
     jobId,
     customerLabel,
@@ -601,12 +610,53 @@ export function bookFromEstimate(store: JobStore, jobId: string, contingencyCent
   };
 }
 
+function mergeAcceptedBook(existing: DrawsRecord, accepted: DrawBook, previousNames: ReadonlyMap<string, string>): DrawBook {
+  const current = existing.book;
+  const incoming = new Map(accepted.lines.map((line) => [line.lineId, line]));
+  const billed = new Set(current.draws.flatMap((draw) => draw.entries.filter((entry) => entry.currentCents > 0).map((entry) => entry.lineId)));
+  // A voided invoice is still an issued document. Its Draw may have since been reopened and edited.
+  if (current.draws.some((draw) => draw.priorIssues?.length)) {
+    for (const snapshot of Object.values(existing.snapshots ?? {})) {
+      for (const draw of snapshot.draws) {
+        if (draw.status !== 'issued') continue;
+        for (const entry of draw.entries) if (entry.currentCents > 0) billed.add(entry.lineId);
+      }
+    }
+  }
+  const lines = current.lines.flatMap((line) => {
+    const next = incoming.get(line.lineId);
+    incoming.delete(line.lineId);
+    if (!next && !previousNames.has(line.lineId)) return [line];
+    if (!previousNames.has(line.lineId)) {
+      throw new DrawsRefusal('estimate_line_in_use', `${line.label} uses an ID already on the Draw book. Give the estimate line a different ID.`, { lineId: line.lineId });
+    }
+    if (billed.has(line.lineId) && next?.approvedCents !== line.approvedCents) {
+      throw new DrawsRefusal('estimate_line_billed', `${line.label} already has billing. Keep its approved amount at ${line.approvedCents} cents before accepting again.`, { lineId: line.lineId, approvedCents: line.approvedCents });
+    }
+    if (!next && (
+      current.bills.some((bill) => bill.attachedLineId === line.lineId) ||
+      current.draws.some((draw) => draw.entries.some((entry) => entry.lineId === line.lineId) || draw.contingencyRows.some((row) => row.attributedLineId === line.lineId))
+    )) {
+      throw new DrawsRefusal('estimate_line_in_use', `${line.label} is used in the Draw book. Keep it on the estimate before accepting again.`, { lineId: line.lineId });
+    }
+    if (!next) return [];
+    const label = next.label === previousNames.get(line.lineId) ? line.label : next.label;
+    return [{ ...line, label, categoryId: next.categoryId, approvedCents: next.approvedCents }];
+  });
+  const knownCategories = new Set(current.categories.map((category) => category.categoryId));
+  return {
+    ...current,
+    categories: [...current.categories, ...accepted.categories.filter((category) => !knownCategories.has(category.categoryId))],
+    lines: [...lines, ...incoming.values()],
+  };
+}
+
 const acceptEstimate: OperationDefinition = {
   name: 'estimate.accept',
   tool: 'estimate_accept',
   title: 'Accept the estimate',
   description:
-    'Accept the job\'s estimate and open its Draw book: every estimate line becomes a Draw line whose approved amount is its billing ceiling. Until this runs the job is a Prospect and has no Draws. Contingency is a separate pool entered by hand (null leaves it unfunded; fund it later with draws.fund_contingency). A second accept is refused with book_exists.',
+    'Accept and lock a saved estimate and open its Draw book. After an unlock, accept again to update unbilled estimate amounts. The existing Contingency pool and billed amounts are kept.',
   access: 'write',
   revisioned: false,
   idempotent: true,
@@ -615,9 +665,11 @@ const acceptEstimate: OperationDefinition = {
   app: 'Estimate: Accept estimate',
   appRoutes: [],
   input: {
+    additionalProperties: true,
     properties: {
       jobId: jobIdField,
       requestId: requestIdField,
+      estimateRevision: { type: 'integer', minimum: 1, description: 'Estimate revision being accepted. If omitted, accept the latest saved revision.' },
       contingencyCents: cents('Approved Contingency pool in cents, entered by hand (often about 5% of the contract). Null or left out: not funded yet.', true),
     },
     required: ['jobId', 'requestId'],
@@ -625,10 +677,96 @@ const acceptEstimate: OperationDefinition = {
   run(operationContext, input) {
     const context = drawsContext(operationContext);
     const jobId = input.jobId as string;
-    // A replay returns the first answer even if the estimate changed since; only a new accept reads the estimate.
     const existing = context.store.read(jobId);
-    const book = existing ? null : bookFromEstimate(operationContext.store, jobId, (input.contingencyCents as number | null | undefined) ?? null);
-    return createDrawBook(context, 'estimate.accept', input, book);
+    const request = writeRequest(context, 'estimate.accept', input);
+    const accept = (): DrawsChange => guarded(() => {
+      const job = readJobOrThrow(operationContext.store, jobId);
+      const lock = estimateLockState(operationContext.store, existing, job);
+      if (lock.locked) throw new DrawsRefusal('book_exists', 'This estimate is already accepted. Unlock it in Settings before accepting again.');
+      if (input.estimateRevision !== undefined && input.estimateRevision !== job.revision) {
+        throw new DrawsRefusal('estimate_revision_changed', undefined, { serverRevision: job.revision });
+      }
+      const proposed = parseNewBook(bookFromEstimate(job, (input.contingencyCents as number | null | undefined) ?? null));
+      const previous = lock.acceptedRevision === null ? null : operationContext.store.readRevision(jobId, lock.acceptedRevision);
+      const previousNames = new Map(previous?.snapshot.draft?.lines.map((line) => [line.lineId, line.name]) ??
+        existing?.book.lines.map((line) => [line.lineId, line.label]));
+      const book = existing ? mergeAcceptedBook(existing, proposed, previousNames) : proposed;
+      const acceptance = { kind: 'accepted' as const, estimateRevision: job.revision, actor: context.actor, at: request.meta.at };
+      return { book: { ...book, estimateHistory: [...lock.history, acceptance] }, data: null };
+    });
+    const applied = existing
+      ? context.store.apply(jobId, { ...request, baseRevision: existing.revision }, accept)
+      : context.store.create(jobId, request, accept);
+    return writeAnswer(operationContext.store, jobId, applied, input);
+  },
+};
+
+const unlockEstimate: OperationDefinition = {
+  name: 'estimate.unlock',
+  tool: 'estimate_unlock',
+  title: 'Unlock the estimate',
+  description: 'Unlock the accepted estimate for editing. Record who unlocked it, when and why. Draws, issued documents and saved acceptances are kept.',
+  access: 'write',
+  revisioned: true,
+  idempotent: true,
+  destructive: false,
+  subject: 'Draw book',
+  app: 'Settings: Unlock estimate',
+  appRoutes: [],
+  input: {
+    properties: {
+      jobId: jobIdField,
+      baseRevision: baseRevisionField,
+      requestId: requestIdField,
+      reason: { type: 'string', maxLength: maxUnlockReasonLength, description: 'Why the estimate is being unlocked.' },
+    },
+    required: ['jobId', 'baseRevision', 'requestId', 'reason'],
+  },
+  run(operationContext, input) {
+    const context = drawsContext(operationContext);
+    const jobId = input.jobId as string;
+    const reason = (input.reason as string).trim();
+    if (!reason) invalid('reason', 'enter a reason for unlocking the estimate');
+    const request = { ...writeRequest(context, 'estimate.unlock', input), baseRevision: input.baseRevision as number };
+    const applied = context.store.apply(jobId, request, (book) => {
+      const job = readJobOrThrow(operationContext.store, jobId);
+      const lock = estimateLockState(operationContext.store, context.store.read(jobId), job);
+      if (!lock.locked) throw new DrawsRefusal('estimate_already_unlocked');
+      const unlock = { kind: 'unlocked' as const, actor: context.actor, at: request.meta.at, reason };
+      return { book: { ...book, estimateHistory: [...lock.history, unlock] }, data: null };
+    });
+    return writeAnswer(operationContext.store, jobId, applied, input);
+  },
+};
+
+const readEstimateLock: OperationDefinition = {
+  name: 'estimate.lock_status',
+  tool: 'estimate_lock_status',
+  title: 'Read the estimate lock and its history',
+  description: 'Read whether the estimate is accepted, its acceptance and unlock history, and the saved proposal and contract data while it is locked.',
+  access: 'read',
+  revisioned: false,
+  idempotent: true,
+  destructive: false,
+  subject: 'job',
+  app: 'Estimate, Preview, Contract and Settings: acceptance status and history',
+  appRoutes: [],
+  input: { properties: { jobId: jobIdField }, required: ['jobId'] },
+  run(context, input) {
+    const jobId = input.jobId as string;
+    const job = readJobOrThrow(context.store, jobId);
+    const record = drawsStoreFor(context.store).read(jobId);
+    const lock = estimateLockState(context.store, record, job);
+    const saved = lock.locked && lock.acceptedRevision !== null ? context.store.readRevision(jobId, lock.acceptedRevision) : null;
+    const template = templates.find((item) => item.id === saved?.snapshot.templateId);
+    const packet = saved?.snapshot.draft && template ? buildPacket(saved.snapshot, saved.revision, template) : null;
+    return {
+      ...lock,
+      drawRevision: record?.revision ?? null,
+      contingencyCents: record?.book.contingency.fundedCents ?? null,
+      acceptedDraft: saved?.snapshot.draft ?? null,
+      packet,
+    };
   },
 };
 
@@ -696,6 +834,8 @@ function issueDrawWithInvoice(operationContext: OperationContext, context: Draws
 
 export const drawsOperations: readonly OperationDefinition[] = [
   acceptEstimate,
+  unlockEstimate,
+  readEstimateLock,
   ...commandOperations,
   readOperation(
     'draws.get_book',

@@ -7,7 +7,7 @@ export type PacketView = 'proposal' | 'contract';
  * The estimate packet as paper: the proposal or the contract for one saved revision. Its choices (Proposal, Contract,
  * Print) are the header line's actions, so the page is the paper alone.
  */
-export function PacketPreview({ packet, view }: { packet: Packet; view: PacketView }) {
+export function PacketPreview({ packet, view, estimateStatus }: { packet: Packet; view: PacketView; estimateStatus?: string }) {
   const amounts = packetAmountLabels(packet);
 
   return (
@@ -16,13 +16,13 @@ export function PacketPreview({ packet, view }: { packet: Packet; view: PacketVi
         {/* The header row repeats on every printed page so a separated page still names the job and saved revision. */}
         <table className="packet-frame" role="presentation">
           <thead className="packet-running-head" aria-hidden="true">
-            <tr><td data-print-identity="">Job {packet.jobId}. Saved revision {packet.revision}.</td></tr>
+            <tr><td data-print-identity="">Job {packet.jobId}. Saved revision {packet.revision}.{estimateStatus ? ` ${estimateStatus}.` : ''}</td></tr>
           </thead>
           <tbody>
             <tr>
               <td>
                 <p className="packet-identity" data-packet-job={packet.jobId} data-packet-revision={packet.revision}>
-                  Job {packet.jobId}. Saved revision {packet.revision}.
+                  Job {packet.jobId}. Saved revision {packet.revision}.{estimateStatus ? ` ${estimateStatus}.` : ''}
                 </p>
                 <p className="draft-meta" data-slice-limits="">
                   The excluded item, owner-paid permit, and schedule in this preview are sample placeholders. They are not saved on the estimate.

@@ -167,6 +167,7 @@ async function syntheticJob(call: Call, jobId: string, label: string, attach: (i
   assert.equal(replay.replayed, true);
   assert.equal(replay.revision, 8);
   assert.deepEqual(replay.snapshot, reconnected.snapshot);
+  refusedWith(await run('estimate.rename_line', { jobId, baseRevision: 8, requestId: `${jobId}-unknown-rename`, lineId: 'missing-line', name: 'Synthetic rename' }), 'unknown_line');
   const attachReplay = ok(await attach(attachInput));
   assert.equal(attachReplay.replayed, true);
   refusedWith(await run('estimate.reconnect', { ...reconnectInput, lineId: 'carpet' }), 'request_id_reused');
@@ -303,7 +304,7 @@ test('an agent runs the synthetic Estimate job through the MCP server, and its p
     for (const tool of tools) {
       const operation = operations.find((item) => item.tool === tool.name);
       assert.equal(tool.annotations?.readOnlyHint, operation?.access === 'read');
-      assert.equal((tool.inputSchema as { additionalProperties?: boolean }).additionalProperties, false);
+      assert.equal((tool.inputSchema as { additionalProperties?: boolean }).additionalProperties, operation?.name === 'estimate.accept', tool.name);
     }
     const call: Call = async (operation, input) => {
       const tool = operations.find((item) => item.name === operation)?.tool ?? operation;

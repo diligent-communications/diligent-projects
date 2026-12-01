@@ -11,14 +11,16 @@ import { ReadGate, useBillingRead } from './ReadGate.tsx';
 import { useDocumentTitle } from '../ui/document-title.ts';
 import { removeStatusItem, setStatusItem } from '../shell/status.ts';
 
-export function SettingsScreen({ send }: { send: BillingWriter }) {
-  useDocumentTitle('Billing settings', 1);
+export function SettingsScreen({ send, children }: { send: BillingWriter; children?: ReactNode }) {
+  const title = children ? 'Settings' : 'Billing settings';
+  useDocumentTitle(title, 1);
   const { state, reload, set } = useBillingRead(() => readBilling<SettingsView>('get_settings'), []);
   const [savedRevision, setSavedRevision] = useState<number | null>(null);
   useEffect(() => () => removeStatusItem('billing-settings'), []);
   return (
-    <section className="billing-page" aria-label="Billing settings">
-      <BillingHeader title="Billing settings" current="settings" />
+    <section className="billing-page" aria-label={title}>
+      <BillingHeader title={title} current="settings" />
+      {children}
       <ReadGate state={state} onRetry={reload} what="the settings" loading="Loading settings…">
         {(settings) => <SettingsForm
             key={settings.revision}

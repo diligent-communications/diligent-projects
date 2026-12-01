@@ -21,7 +21,13 @@ export function contingencyCents(text: string): number | null | 'invalid' {
  * The header's Accept estimate button and its dialog. `blocked` says why the estimate cannot be accepted yet (unsaved
  * edits must reach the local API first); the button is off then, with the reason as its title.
  */
-export function AcceptEstimateAction({ jobId, blocked, onAccepted }: { jobId: string; blocked: string | null; onAccepted: () => void }) {
+export function AcceptEstimateAction({ jobId, blocked, estimateRevision, existingContingency, onAccepted }: {
+  jobId: string;
+  blocked: string | null;
+  estimateRevision: number | null;
+  existingContingency?: number | null;
+  onAccepted: () => void;
+}) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [open, setOpen] = useState(false);
   const [contingency, setContingency] = useState('');
@@ -38,7 +44,7 @@ export function AcceptEstimateAction({ jobId, blocked, onAccepted }: { jobId: st
     if (!open && node.open) node.close();
   }, [open]);
 
-  const cents = contingencyCents(contingency);
+  const cents = existingContingency === undefined ? contingencyCents(contingency) : existingContingency;
 
   function next() {
     if (cents === 'invalid') {
@@ -50,10 +56,10 @@ export function AcceptEstimateAction({ jobId, blocked, onAccepted }: { jobId: st
   }
 
   async function accept() {
-    if (cents === 'invalid') return;
+    if (cents === 'invalid' || estimateRevision === null) return;
     setBusy(true);
     setError(null);
-    const outcome = await acceptEstimate(jobId, requestId, cents);
+    const outcome = await acceptEstimate(jobId, requestId, cents, estimateRevision);
     setBusy(false);
     if (outcome.ok) {
       setOpen(false);
@@ -82,9 +88,12 @@ export function AcceptEstimateAction({ jobId, blocked, onAccepted }: { jobId: st
         }}>
           <h2 id="accept-dialog-title">Accept estimate</h2>
           {step === 'amount' ? (
-            <label className="helper-field">
+            existingContingency !== undefined ? <p>Contingency {formatMoney(existingContingency)}</p> : <label className="helper-field">
               Contingency
-              <input aria-label="Approved Contingency" inputMode="decimal" autoComplete="off" value={contingency} onChange={(event) => setContingency(event.target.value)} placeholder="0.00" autoFocus />
+              <input aria-label="Approved Contingency" inputMode="decimal" autoComplete="off" value={contingency} onChange={(event) => {
+                setContingency(event.target.value);
+                setRequestId(newRequestId('accept'));
+              }} placeholder="0.00" autoFocus />
             </label>
           ) : (
             <p data-accept-confirm="">Accept with {cents === null ? 'no Contingency' : `Contingency ${formatMoney(cents === 'invalid' ? null : cents)}`}?</p>
