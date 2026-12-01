@@ -23,7 +23,12 @@ import { commitQuantityText, pendingQuantityCommits, quantityEditUnresolved, qua
 import { CellInput, CellMessage } from '../grid/cells';
 import { SheetGrid, useNarrowScreen, type SheetRow } from '../grid/SheetGrid';
 import { HelperPane } from '../shell/HelperPane';
-import { estimateColumns, estimateNarrow, estimateSheetRows, lineIdOfKey, lineKey } from './estimate-sheet';
+import { removeStatusItem, setStatusItem } from '../shell/status';
+import { maxProposalTextLength, proposalContent, ProposalInputError, setProposalPlans, setProposalScheduleTemplate } from '../estimate/proposal';
+import { findScheduleTemplate, scheduleTemplates } from '../schedule/templates';
+import type { JobDocument } from '../jobs/revision';
+import { editProposalRow, estimateColumns, estimateNarrow, estimateSheetRows, lineIdOfKey, lineKey, type ProposalField, type ProposalSheetRow } from './estimate-sheet';
+import { ProposalPane, ProposalPlans } from './ProposalPane';
 
 const template = freezeTemplate(templateData as EstimateTemplate);
 
@@ -44,6 +49,7 @@ export function EstimateScreen({
   onChange,
   pending,
   onPendingChange,
+  documents,
 }: {
   draft: EstimateDraft;
   amountLocked?: boolean;
@@ -51,6 +57,7 @@ export function EstimateScreen({
   /** Typed quantity and manual cost text not yet in the draft. The job screen holds it so it survives switching screens. */
   pending: PendingEstimateEdits;
   onPendingChange: (recipe: (pending: PendingEstimateEdits) => PendingEstimateEdits) => void;
+  documents: readonly JobDocument[];
 }) {
   const narrow = useNarrowScreen();
   // The line whose row has focus (a wide screen's pane follows it), and on a phone the line opened by a tap.
@@ -58,6 +65,7 @@ export function EstimateScreen({
   const [openedId, setOpenedId] = useState<string | null>(null);
   // Escape closed the pane on this line; it opens again when another line takes focus.
   const [dismissedId, setDismissedId] = useState<string | null>(null);
+  const [proposalFields, setProposalFields] = useState<Record<string, ProposalField>>({});
   // Why a manual cost was refused, per line, against the manual cost and link it was refused over. It stays on the
   // line's row whichever line the pane is on, until that line's manual cost or link changes.
   const [manualErrors, setManualErrors] = useState<Record<string, { message: string; baseline: number | null; link: string }>>({});
@@ -182,7 +190,125 @@ export function EstimateScreen({
     dropManualText(lineId);
   }
 
-  const sheet = useMemo(() => estimateSheetRows(rows), [rows]);
+  const proposal = proposalContent(draft);
+  const sheet = useMemo(() => estimateSheetRows(rows, draft, amountLocked), [rows, draft, amountLocked]);
+  const proposalPending = !amountLocked && Object.keys(proposalFields).length > 0;
+  useEffect(() => {
+    if (amountLocked) setProposalFields({});
+  }, [amountLocked]);
+  useEffect(() => {
+    if (!proposalPending) return;
+    setStatusItem({ key: 'proposal', name: 'Proposal', short: 'Not saved', detail: 'Apply or clear the unfinished proposal rows.', tone: 'attention', state: 'unsaved' });
+    return () => removeStatusItem('proposal');
+  }, [proposalPending]);
+
+  function revertProposal(key: string) {
+    setProposalFields((fields) => withoutPendingLines(fields, [key]));
+  }
+
+  function setProposalField(key: string, field: ProposalField) {
+    setProposalFields((fields) => ({ ...fields, [key]: field }));
+  }
+
+  function saveProposal(row: Extract<ProposalSheetRow, { kind: 'proposal-add' | 'proposal-row' }>, field: ProposalField) {
+    if (amountLocked) return;
+    try {
+      const id = row.kind === 'proposal-row' ? row.row.id : crypto.randomUUID();
+      onChange((current) => editProposalRow(current, amountLocked, { kind: 'put', list: row.list, id, field }));
+      revertProposal(row.key);
+    } catch (error) {
+      setProposalField(row.key, { ...field, error: error instanceof ProposalInputError ? error.message
+        : error instanceof EstimateInputError ? 'Enter an amount with up to two decimals.' : 'The proposal row could not be saved.' });
+    }
+  }
+
+  function proposalGridRow(row: ProposalSheetRow): SheetRow {
+    const { key, className, label } = row;
+    if (row.kind === 'proposal-add') {
+      const field = proposalFields[key] ?? { text: '', amount: '' };
+      const addLabel = `New ${label.toLowerCase()}`;
+      const input = (name: 'text' | 'amount', title: string) => (
+        <span className="cell-edit" data-cell-state={field.error ? 'refused' : proposalFields[key] ? 'pending' : 'saved'}>
+          <input aria-label={title} placeholder={title} value={field[name]} aria-invalid={Boolean(field.error)}
+            inputMode={name === 'amount' ? 'decimal' : 'text'} maxLength={name === 'text' ? maxProposalTextLength : undefined}
+            onChange={(event) => {
+              const next = { text: field.text, amount: field.amount, [name]: event.target.value };
+              if (next.text || next.amount) setProposalField(key, next);
+              else revertProposal(key);
+            }}
+            onKeyDown={(event) => {
+              if (event.key !== 'Enter' && event.key !== 'Escape') return;
+              event.preventDefault();
+              if (event.key === 'Enter') saveProposal(row, field);
+              else revertProposal(key);
+            }} />
+        </span>
+      );
+      const add = <button type="button" className="button proposal-action" aria-label={`Add ${label.toLowerCase()}`}
+        onClick={() => saveProposal(row, field)} onKeyDown={(event) => {
+          if (event.key !== 'Escape') return;
+          event.preventDefault();
+          revertProposal(key);
+        }}>Add</button>;
+      return {
+        key, className: field.error ? `${className} has-cell-message` : className, values: {},
+        cells: {
+          item: <div className="cell cell-main proposal-item">{input('text', addLabel)}
+            {narrow && row.hasCost ? input('amount', 'Amount') : null}
+            {field.error ? <CellMessage onRevert={() => revertProposal(key)}>{field.error}</CellMessage> : null}
+          </div>,
+          quantity: narrow ? <div className="cell cell-side">{add}</div> : undefined,
+          cost: !narrow && row.hasCost ? <div className="cell">{input('amount', 'Amount')}</div> : undefined,
+          helper: !narrow ? <div className="cell">{add}</div> : undefined,
+        },
+        fallback: addLabel,
+      };
+    }
+    if (row.kind === 'proposal-schedule') {
+      const title = proposal.scheduleTemplateId ? findScheduleTemplate(proposal.scheduleTemplateId)?.name ?? proposal.scheduleTemplateId : 'None';
+      const picker = amountLocked ? <span>{title}</span> : (
+        <select aria-label={label} value={proposal.scheduleTemplateId ?? ''} onChange={(event) => {
+          const id = event.target.value || null;
+          onChange((current) => setProposalScheduleTemplate(current, id));
+        }}>
+          <option value="">None</option>
+          {scheduleTemplates.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+        </select>
+      );
+      return {
+        key, className, values: {},
+        cells: {
+          item: <div className="cell cell-main proposal-item"><span className="row-title">{label}</span>{narrow ? picker : null}</div>,
+          cost: !narrow ? <div className="cell proposal-schedule-picker">{picker}</div> : undefined,
+        },
+        fallback: <>{label} · {title}</>,
+      };
+    }
+    const plans = row.kind === 'proposal-plans';
+    const title = row.kind === 'proposal-row' ? row.row.text : label;
+    const detail = plans ? `${proposal.planDocumentIds.length} of ${documents.length}`
+      : row.kind === 'proposal-row' && 'costCents' in row.row ? formatCents(row.row.costCents) : null;
+    return {
+      key, className, values: {},
+      cells: {
+        item: <div className="cell cell-main proposal-item">
+          <button type="button" className="row-title row-open" onClick={() => {
+            setFocusedId(key);
+            setOpenedId(key);
+            setDismissedId(null);
+          }}>{title}</button>
+          <span className="row-narrow">{detail ?? label}
+            {proposalFields[key] && !amountLocked ? ' · Not saved' : ''}</span>
+        </div>,
+        cost: detail ? <div className={plans ? 'cell' : 'cell cell-money'}>{detail}</div> : undefined,
+        helper: proposalFields[key] && !amountLocked ? (
+          <div className="cell"><span className="cell-flag" data-cell-state={proposalFields[key].error ? 'refused' : 'pending'}>Not saved</span></div>
+        ) : undefined,
+      },
+      fallback: <>{title}{detail ? ` · ${detail}` : ''}</>,
+    };
+  }
+
   const sheetRows: SheetRow[] = sheet.map((row) => {
     if (row.kind === 'band') {
       return {
@@ -212,6 +338,7 @@ export function EstimateScreen({
         fallback: <><strong>{row.label}</strong><span className="money">{row.chargeCents == null ? '—' : formatCents(row.chargeCents)}</span></>,
       };
     }
+    if (row.kind !== 'line') return proposalGridRow(row);
     const line = row.line;
     const field = visibleQuantities[line.lineId] ?? reconcileQuantityField(undefined, line.projection.quantity);
     const saved = line.projection.quantity == null ? '' : String(line.projection.quantity);
@@ -287,6 +414,7 @@ export function EstimateScreen({
   // The pane follows the focused line on a wide screen; on a phone it opens when a line is tapped.
   const paneId = narrow ? openedId : focusedId;
   const paneLine = paneId && paneId !== dismissedId ? rows.find((one): one is LineTableRow => one.kind === 'line' && one.lineId === paneId) ?? null : null;
+  const paneProposal = paneId !== dismissedId ? sheet.find((row) => row.key === paneId && (row.kind === 'proposal-row' || row.kind === 'proposal-plans')) : undefined;
 
   return (
     <section className="estimate-screen">
@@ -299,19 +427,18 @@ export function EstimateScreen({
         rowNoun="lines"
         empty="This estimate has no lines."
         onFocusRow={(key) => {
-          const lineId = key ? lineIdOfKey(key) : null;
-          if (key && !lineId) return;
-          if (lineId !== focusedId) setDismissedId(null);
-          setFocusedId(lineId);
-          if (lineId === null) setOpenedId(null);
+          const id = key ? lineIdOfKey(key) ?? key : null;
+          if (id !== focusedId) setDismissedId(null);
+          setFocusedId(id);
+          if (id === null) setOpenedId(null);
         }}
-        onEscape={(key) => setDismissedId(lineIdOfKey(key))}
+        onEscape={(key) => setDismissedId(lineIdOfKey(key) ?? key)}
       />
       <HelperPane
-        open={paneLine !== null}
-        title={paneLine?.name ?? ''}
+        open={paneLine !== null || paneProposal !== undefined}
+        title={paneLine?.name ?? (paneProposal?.kind === 'proposal-row' ? paneProposal.row.text : 'Plans')}
         onClose={() => {
-          setDismissedId(paneLine?.lineId ?? null);
+          setDismissedId(paneId);
           setOpenedId(null);
           // Back to the line's quantity, so the keyboard carries on down the column.
           const quantity = paneLine ? document.querySelector<HTMLInputElement>(`.cell-slot[data-row="${lineKey(paneLine.lineId)}"][data-column="quantity"] [data-cell-input]`) : null;
@@ -332,6 +459,24 @@ export function EstimateScreen({
             onManualText={changeManualText}
             onReconnect={reconnectLine}
           />
+        ) : paneProposal?.kind === 'proposal-row' ? (
+          <ProposalPane key={paneProposal.key} row={paneProposal} locked={amountLocked}
+            field={proposalFields[paneProposal.key]} onField={(field) => setProposalField(paneProposal.key, field)}
+            onSave={(field) => saveProposal(paneProposal, field)} onRevert={() => revertProposal(paneProposal.key)}
+            onRemove={() => {
+              onChange((current) => editProposalRow(current, amountLocked, { kind: 'remove', list: paneProposal.list, id: paneProposal.row.id }));
+              revertProposal(paneProposal.key);
+              setOpenedId(null);
+            }} />
+        ) : paneProposal?.kind === 'proposal-plans' ? (
+          <ProposalPlans documents={documents} selected={proposal.planDocumentIds} locked={amountLocked} onToggle={(id, checked) => {
+            if (amountLocked) return;
+            onChange((current) => {
+              const selected = proposalContent(current).planDocumentIds;
+              const next = checked ? [...new Set([...selected, id])] : selected.filter((item) => item !== id);
+              return setProposalPlans(current, next, new Set(documents.map((document) => document.id)));
+            });
+          }} />
         ) : null}
       </HelperPane>
     </section>

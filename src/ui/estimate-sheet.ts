@@ -3,7 +3,8 @@
  * a totals row at the foot (cost and charge). Pure, so it is tested without a browser. The charge total is the
  * model's own `estimateTotalLabel`, the same figure `estimate.read` gives agents.
  */
-import { estimateTotalLabel, type EstimateTableRow, type LineTableRow } from '../estimate/model.ts';
+import { estimateTotalLabel, parseManualCostCents, type EstimateDraft, type EstimateTableRow, type LineTableRow } from '../estimate/model.ts';
+import { proposalContent, proposalListFields, putProposalRow, removeProposalRow, type ProposalList, type ProposalRow, type ProposalCostRow } from '../estimate/proposal.ts';
 import type { SheetColumn } from '../grid/layout.ts';
 
 /**
@@ -29,9 +30,37 @@ export const estimateColumns: SheetColumn[] = [
 export const estimateNarrow = { main: 'item', side: 'quantity', sideWidth: 112 };
 
 export type EstimateSheetRow =
-  | { kind: 'band'; key: string; className: 'row-band-category'; name: string }
+  | { kind: 'band'; key: string; className: 'row-band-category' | 'row-band-sub'; name: string }
   | { kind: 'line'; key: string; className: string; line: LineTableRow; overridden: boolean }
-  | { kind: 'total'; key: 'total'; className: 'row-total'; label: string; costCents: number | null; chargeCents: number | null; complete: boolean };
+  | { kind: 'total'; key: 'total'; className: 'row-total'; label: string; costCents: number | null; chargeCents: number | null; complete: boolean }
+  | ProposalSheetRow;
+
+type ProposalEntry = { list: ProposalList; label: string; hasCost: boolean };
+export type ProposalSheetRow =
+  | ({ kind: 'proposal-add'; key: string; className: 'proposal-add' } & ProposalEntry)
+  | ({ kind: 'proposal-row'; key: string; className: 'proposal-row'; row: ProposalRow | ProposalCostRow } & ProposalEntry)
+  | { kind: 'proposal-schedule' | 'proposal-plans'; key: string; className: 'proposal-row'; label: string };
+
+const proposalSections = [
+  { list: 'specifications', name: 'Specifications', label: 'Specification', hasCost: false },
+  { list: 'owner_paid', name: 'Owner-paid costs', label: 'Owner-paid cost', hasCost: true },
+  { list: 'exclusions', name: 'Exclusions', label: 'Exclusion', hasCost: true },
+  { list: 'owner_obligations', name: 'Owner obligations', label: 'Obligation', hasCost: false },
+] as const;
+
+export type ProposalField = { text: string; amount: string; error?: string };
+export type ProposalRowEdit =
+  | { kind: 'put'; list: ProposalList; id: string; field: ProposalField }
+  | { kind: 'remove'; list: ProposalList; id: string };
+
+export function editProposalRow(draft: EstimateDraft, locked: boolean, edit: ProposalRowEdit): EstimateDraft {
+  if (locked) return draft;
+  if (edit.kind === 'remove') return removeProposalRow(draft, edit.list, edit.id);
+  const { list, id, field } = edit;
+  const section = proposalSections.find((section) => section.list === list);
+  const cents = section?.hasCost ? parseManualCostCents(field.amount) : undefined;
+  return putProposalRow(draft, list, id, field.text.trim(), cents);
+}
 
 export const lineKey = (lineId: string) => `line:${lineId}`;
 
@@ -54,7 +83,7 @@ export function estimateCostTotal(rows: readonly EstimateTableRow[]): number | n
   return any ? total : null;
 }
 
-export function estimateSheetRows(rows: readonly EstimateTableRow[]): EstimateSheetRow[] {
+export function estimateSheetRows(rows: readonly EstimateTableRow[], draft: EstimateDraft, locked = false): EstimateSheetRow[] {
   const sheet: EstimateSheetRow[] = [];
   for (const row of rows) {
     if (row.kind === 'category') {
@@ -67,5 +96,19 @@ export function estimateSheetRows(rows: readonly EstimateTableRow[]): EstimateSh
   }
   const total = estimateTotalLabel([...rows]);
   sheet.push({ kind: 'total', key: 'total', className: 'row-total', label: total.label, costCents: estimateCostTotal(rows), chargeCents: total.cents, complete: total.incompleteCount === 0 });
+  const proposal = proposalContent(draft);
+  sheet.push({ kind: 'band', key: 'proposal', className: 'row-band-category', name: 'Proposal' });
+  for (const { name, ...entry } of proposalSections) {
+    sheet.push({ kind: 'band', key: `proposal:band:${entry.list}`, className: 'row-band-sub', name });
+    for (const row of proposal[proposalListFields[entry.list]]) {
+      sheet.push({ ...entry, kind: 'proposal-row', key: `proposal:row:${entry.list}:${row.id}`, className: 'proposal-row', row });
+    }
+    if (!locked) sheet.push({ ...entry, kind: 'proposal-add', key: `proposal:add:${entry.list}`, className: 'proposal-add' });
+  }
+  sheet.push(
+    { kind: 'band', key: 'proposal:attachments', className: 'row-band-sub', name: 'Proposal attachments' },
+    { kind: 'proposal-schedule', key: 'proposal:schedule', className: 'proposal-row', label: 'Schedule template' },
+    { kind: 'proposal-plans', key: 'proposal:plans', className: 'proposal-row', label: 'Plans' },
+  );
   return sheet;
 }
