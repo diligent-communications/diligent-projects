@@ -299,6 +299,29 @@
 }
 
 .invoice-packet { margin-top: 28px; padding-top: 16px; border-top: 2px solid var(--ink); break-before: page; }
+.invoice-waiver {
+  position: relative;
+  margin-top: 28px;
+  padding-top: 16px;
+  border-top: 2px solid var(--ink);
+  break-before: page;
+  overflow-wrap: anywhere;
+}
+.invoice-waiver h2 { margin: 0; font-size: 1.25rem; }
+.invoice-waiver-body { white-space: pre-wrap; }
+.invoice-waiver-terms { display: flex; flex-wrap: wrap; gap: 12px 28px; }
+.invoice-waiver-terms dt { color: var(--muted); }
+.invoice-waiver-terms dd { margin: 0; font-weight: 600; }
+.invoice-waiver-signer { display: grid; }
+.invoice-waiver-signature {
+  display: grid;
+  grid-template-columns: 2fr 1fr;
+  gap: 24px;
+  margin-top: 36px;
+  break-inside: avoid;
+}
+.invoice-waiver-signature span { border-top: 1px solid var(--ink); padding-top: 4px; }
+
 .invoice-packet > h2 { margin: 0 0 10px; font-size: 1rem; }
 .invoice-packet-body.draws-screen { padding: 0; max-width: none; background: none; }
 .invoice-packet-body .draw-packet { border: 0; padding: 0; max-width: none; }
@@ -387,4 +410,6 @@
   .invoice-totals,
   .invoice-parties { break-inside: avoid; page-break-inside: avoid; }
   .invoice-void-mark { position: fixed; font-size: 140pt; }
+  .invoice-waiver-void { display: none; }
+  .invoice-waiver { margin: 0; padding: 0; border: 0; }
 }

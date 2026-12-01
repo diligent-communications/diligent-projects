@@ -7,6 +7,8 @@
  */
 import type { Actor, DrawPacketSnapshot } from '../draws/model.ts';
 
+import type { InvoiceWaiver, WaiverSettings } from './waiver.ts';
+
 export type { Actor };
 
 /** Default invoice number series: INV-0001, INV-0002, ... Both are settings. */
@@ -40,6 +42,7 @@ export type BillingSettings = {
   /** The sequence the next issued invoice takes. It only goes up. */
   nextNumber: number;
   business: Business;
+  waivers: WaiverSettings;
 };
 
 export type Customer = {
@@ -94,6 +97,7 @@ export type InvoiceFace = {
   /** Draw invoices only: the Draw number, and the whole frozen Draw packet as its supporting document. */
   drawNumber?: number;
   packet?: DrawPacketSnapshot;
+  waiver?: InvoiceWaiver;
 };
 
 /** Where a Draw invoice came from. */

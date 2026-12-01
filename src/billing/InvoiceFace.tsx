@@ -30,6 +30,7 @@ export type PrintableFace = {
   /** Draw invoices only: the Draw number and the frozen Draw packet printed after the invoice. */
   drawNumber?: number;
   packet?: DrawPacketView;
+  waiver?: FrozenFace['waiver'];
 };
 
 export const draftNumberText = 'Assigned when issued';
@@ -155,6 +156,23 @@ export function InvoiceFace({ face, voided = false, digest = null }: { face: Pri
           <div className="draws-screen invoice-packet-body">
             <DrawPacket packet={face.packet} supporting />
           </div>
+        </section>
+      ) : null}
+      {face.waiver ? (
+        <section className="invoice-waiver" aria-label={face.waiver.title}>
+          {voided ? <div className="invoice-void-mark invoice-waiver-void" data-waiver-void-mark="">VOID</div> : null}
+          <h2>{face.waiver.title}</h2>
+          <p className="invoice-waiver-body">{face.waiver.body}</p>
+          <dl className="invoice-waiver-terms">
+            <div><dt>Amount</dt><dd>{formatMoney(face.waiver.amountCents)}</dd></div>
+            <div><dt>Through date</dt><dd>{face.waiver.throughDate}</dd></div>
+          </dl>
+          <div className="invoice-waiver-signer">
+            {face.waiver.claimant ? <strong>{face.waiver.claimant}</strong> : null}
+            {face.waiver.signerName ? <span>{face.waiver.signerName}</span> : null}
+            {face.waiver.signerTitle ? <span>{face.waiver.signerTitle}</span> : null}
+          </div>
+          <div className="invoice-waiver-signature"><span>Signature</span><span>Date</span></div>
         </section>
       ) : null}
     </article>

@@ -8,7 +8,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -40,6 +40,7 @@ async function startApi() {
   const api = `http://127.0.0.1:${address && typeof address === 'object' ? address.port : 0}`;
   return {
     api,
+    directory,
     /** A person's read on the same operations route the app will use. */
     async personRead(name: string, input: Record<string, unknown>): Promise<OperationAnswer> {
       const response = await fetch(`${api}/api/operations/${name}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ input, actor: { kind: 'person' } }) });
@@ -260,7 +261,10 @@ test('the full run: standalone and Draw invoices across the app transport, the r
 
     // 1. Settings and a customer.
     const settings = ok(await cli('billing.get_settings', {}));
-    ok(await cli('billing.update_settings', { baseRevision: settings.revision, requestId: 'run-series', prefix: 'SYN-', nextNumber: 101, business: { name: 'Sample Builder Co', address: '9 Sample Road' } }));
+    ok(await cli('billing.update_settings', { baseRevision: settings.revision, requestId: 'run-series', prefix: 'SYN-', nextNumber: 101, business: { name: 'Sample Builder Co', address: '9 Sample Road' }, waivers: {
+      progressText: 'Synthetic example: {business}; {customer}; {jobSite}; {invoiceNumber}; Draw {drawNumber}; {amount}; {throughDate}.',
+      finalText: 'Synthetic final {amount}.', signerName: 'Sample Signer', signerTitle: 'Sample Role',
+    } }));
     const customer = ok(await mcp('billing.create_customer', { requestId: 'run-customer', customerId: 'cus-run-a', name: 'Synthetic Customer A', billingAddress: '2 Sample Avenue' })).data.customer;
     assert.equal((ok(await mcp('billing.list_customers', {})).customers as Result[]).length, 1);
 
@@ -281,6 +285,7 @@ test('the full run: standalone and Draw invoices across the app transport, the r
     const standalone = ok(await cli('billing.issue_invoice', issueStandalone));
     assert.equal(standalone.data.invoice.number, 'SYN-0101');
     assert.equal(standalone.data.totals.totalCents, 54_125);
+    assert.equal(standalone.data.invoice.issue.face.waiver, undefined);
 
     // 3. Replayed by the same sender: the same number. A new request is refused.
     const replay = ok(await cli('billing.issue_invoice', issueStandalone));
@@ -333,6 +338,12 @@ test('the full run: standalone and Draw invoices across the app transport, the r
     assert.deepEqual([drawFace.face.subtotalCents, drawFace.face.taxCents, drawFace.face.totalCents], [packet.totals.subtotalCents, packet.totals.taxCents, packet.totals.customerChargeCents]);
     assert.equal(drawFace.face.billTo.name, 'Renamed Synthetic Customer');
     assert.equal(drawFace.face.drawNumber, 1);
+    assert.deepEqual(drawFace.face.waiver, {
+      kind: 'conditional_progress', title: 'Conditional Progress Waiver',
+      body: 'Synthetic example: Renamed Builder Co; Renamed Synthetic Customer; 100 Synthetic Street; SYN-0102; Draw 1; $1,299.00; 2026-11-30.',
+      amountCents: drawFace.face.totalCents, throughDate: '2026-11-30', claimant: 'Renamed Builder Co',
+      customer: 'Renamed Synthetic Customer', jobSite: '100 Synthetic Street', signerName: 'Sample Signer', signerTitle: 'Sample Role',
+    });
     const afterDefault = await billingReads.readBillTo();
     assert.ok(afterDefault.ok);
     assert.equal(afterDefault.value.defaultCustomerId, customer.customerId, 'the next Draw defaults to this Bill to');
@@ -348,6 +359,14 @@ test('the full run: standalone and Draw invoices across the app transport, the r
     ok(await mcp('draws.rename_line', { jobId, baseRevision: (await readDrawsStanding(jobId, appFetch) as { state: { revision: number } }).state.revision, requestId: 'run-rename-line', lineId: line.lineId, label: 'Renamed synthetic line' }));
     const job = ok(await cli('job.read', { jobId }));
     ok(await cli('job.update_details', { jobId, baseRevision: job.revision, requestId: 'run-job-customer', customerName: 'Renamed Sample Customer' }));
+    const waiverSettings = ok(await mcp('billing.get_settings', {}));
+    const changedWaivers = ok(await mcp('billing.update_settings', {
+      baseRevision: waiverSettings.revision, requestId: 'run-new-waiver', waivers: { progressText: 'Revised synthetic {invoiceNumber}: {amount}.' },
+    }));
+    const appSettings = await appRead<Result>('get_settings', {});
+    assert.ok(appSettings.ok);
+    assert.deepEqual(appSettings.value.waivers, changedWaivers.data.waivers);
+    assert.equal(appSettings.value.waivers.signerName, 'Sample Signer');
     const appDrawFace = await billingReads.readInvoice(drawInvoiceId);
     assert.ok(appDrawFace.ok);
     assert.deepEqual([appDrawFace.value.face, appDrawFace.value.digest], [drawFace.face, drawFace.digest]);
@@ -375,6 +394,9 @@ test('the full run: standalone and Draw invoices across the app transport, the r
     assert.equal(reissued.invoice.number, 'SYN-0103');
     const newFace = ok(await cli('billing.reprint_invoice', { invoiceId: reissued.invoice.invoiceId }));
     assert.equal(newFace.face.replacesNumber, 'SYN-0102');
+    assert.equal(newFace.face.waiver.body, 'Revised synthetic SYN-0103: $1,190.75.');
+    assert.equal(newFace.face.waiver.amountCents, newFace.face.totalCents);
+    assert.notEqual(newFace.face.waiver.amountCents, drawFace.face.waiver.amountCents);
     const oldFace = ok(await mcp('billing.reprint_invoice', { invoiceId: drawInvoiceId }));
     assert.deepEqual([oldFace.status, oldFace.replacedByNumber], ['void', 'SYN-0103']);
     assert.deepEqual(oldFace.face, drawFace.face, 'the void invoice reprints unchanged apart from its status');
@@ -402,6 +424,20 @@ test('the full run: standalone and Draw invoices across the app transport, the r
     const frozenEdit = await appBilling('update_invoice', { invoiceId: 'inv-run-1', baseRevision: standalone.revision, changes: { memo: 'late' } });
     assert.equal(frozenEdit.ok, false);
     if (!frozenEdit.ok) assert.equal(frozenEdit.code, 'invoice_not_draft');
+
+    const noWording = ok(await cli('billing.get_settings', {}));
+    ok(await cli('billing.update_settings', { baseRevision: noWording.revision, requestId: 'run-waiver-empty', waivers: { progressText: '' } }));
+    drawsRevision = ok(await mcp('draws.create_draft', { jobId, baseRevision: finalBook.state.revision, requestId: 'run-draft-2', drawId: 'draw-2' })).revision;
+    drawsRevision = ok(await cli('draws.set_line_amount', { jobId, baseRevision: drawsRevision, requestId: 'run-amount-2', drawId: 'draw-2', lineId: line.lineId, currentCents: 100 })).revision;
+    drawsRevision = ok(await cli('draws.set_tax_rate', { jobId, baseRevision: drawsRevision, requestId: 'run-tax-2', drawId: 'draw-2', taxRateBps: 0 })).revision;
+    const second = ok(await mcp('draws.issue_draw', { jobId, baseRevision: drawsRevision, requestId: 'run-issue-draw-2', drawId: 'draw-2' }));
+    assert.equal(ok(await cli('billing.reprint_invoice', { invoiceId: second.invoice.invoiceId })).face.waiver, undefined);
+
+    const billingPath = join(api.directory, 'billing.json');
+    const database = JSON.parse(readFileSync(billingPath, 'utf8'));
+    database.invoices[drawInvoiceId].issue.face.waiver.body = 'Tampered synthetic wording.';
+    writeFileSync(billingPath, JSON.stringify(database));
+    refusedWith(await mcp('billing.reprint_invoice', { invoiceId: drawInvoiceId }), 'invoice_face_mismatch');
 
     // 11. Between them the CLI and MCP called every Billing operation.
     const billingNames = billingOperations.map((operation) => operation.name).sort();

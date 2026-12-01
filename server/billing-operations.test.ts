@@ -62,6 +62,20 @@ test('the catalog lists every Billing operation with the right access and destru
   assert.deepEqual(destructive, ['billing.remove_invoice', 'billing.remove_invoice_line', 'billing.void_invoice']);
 });
 
+test('settings refuse unknown fields in either waiver wording and retain the saved revision', () => {
+  const call = caller(freshJobs());
+  const before = ok(call('billing.get_settings', {}));
+  assert.deepEqual(before.waivers, { progressText: '', finalText: '', signerName: '', signerTitle: '' });
+  for (const setting of ['progressText', 'finalText']) {
+    const answer = refused(call('billing.update_settings', {
+      baseRevision: before.revision, requestId: `invalid-${setting}`, waivers: { [setting]: 'Synthetic {amout}.' },
+    }), 'waiver_text_invalid');
+    if (!answer.ok) assert.match(answer.error.message, /\{amout\}/);
+    assert.equal(httpStatus(answer), 422);
+  }
+  assert.deepEqual(ok(call('billing.get_settings', {})), before);
+});
+
 test('settings: default series INV-0001; the next number can only be raised and the prefix is checked', () => {
   const call = caller(freshJobs());
   const settings = ok(call('billing.get_settings', {}));

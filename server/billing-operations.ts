@@ -12,6 +12,7 @@
  * a wrong one is voided and a corrected one issued under a new number that points back to it.
  */
 import { createHash } from 'node:crypto';
+import { unknownWaiverField, waiverFields, waiverSignerLimit, waiverTextLimit, type WaiverSettings } from '../src/billing/waiver.ts';
 import { buildStandaloneFace, checkInvoiceIssueDate, emptyDraft, faceDigest, invoiceTotals, issueBlockers, putLine, removeLine, requireDraft, verifyFace } from '../src/billing/engine.ts';
 import {
   BillingError,
@@ -273,6 +274,23 @@ function readBusiness(value: unknown, current: Business): Business {
   };
 }
 
+function readWaivers(value: unknown, current: WaiverSettings): WaiverSettings {
+  const record = strictObject(value, 'waivers', ['progressText', 'finalText', 'signerName', 'signerTitle']);
+  const next = { ...current };
+  for (const key of ['progressText', 'finalText'] as const) {
+    const wording = optionalText(record, 'waivers', key, waiverTextLimit);
+    if (wording === undefined) continue;
+    const field = unknownWaiverField(wording);
+    if (field !== undefined) {
+      throw new BillingRefusal('waiver_text_invalid', `Unknown waiver field {${field}}.`, { field, setting: key });
+    }
+    next[key] = wording;
+  }
+  next.signerName = optionalText(record, 'waivers', 'signerName', waiverSignerLimit) ?? current.signerName;
+  next.signerTitle = optionalText(record, 'waivers', 'signerTitle', waiverSignerLimit) ?? current.signerTitle;
+  return next;
+}
+
 const updateSettings = writeOperation(
   {
     name: 'billing.update_settings',
@@ -288,6 +306,7 @@ const updateSettings = writeOperation(
       prefix: { type: 'string', maxLength: 12, description: 'Invoice number prefix, such as INV-. Letters, digits and "-", up to 12 characters; may be empty.' },
       nextNumber: { type: 'integer', minimum: 1, description: 'The sequence the next issued invoice takes. It can only be raised, never lowered.' },
       business: { type: 'object', description: 'Business details printed on invoices: { name?, address?, phone?, email? }. Omitted fields keep their value.' },
+      waivers: { type: 'object', description: `Lien waivers: { progressText?, finalText?, signerName?, signerTitle? }. Omitted fields keep their value. Wording fields: ${waiverFields.map((field) => `{${field}}`).join(', ')}.` },
     },
     required: ['baseRevision', 'requestId'],
   },
@@ -304,6 +323,7 @@ const updateSettings = writeOperation(
       prefix: (input.prefix as string | undefined) ?? settings.prefix,
       nextNumber: (input.nextNumber as number | undefined) ?? settings.nextNumber,
       business,
+      waivers: input.waivers === undefined ? settings.waivers : readWaivers(input.waivers, settings.waivers),
     };
     return { subject: 'settings', revision: database.settings.revision, data: settingsView(database) };
   },
@@ -625,7 +645,7 @@ const getSettings = readOperation(
   {
     name: 'billing.get_settings',
     title: 'Read Billing settings',
-    description: 'Read the invoice number prefix, next number (and how it will print), the business details printed on invoices, and the settings revision.',
+    description: 'Read the invoice number prefix, next number (and how it will print), the business details printed on invoices, lien waiver wording and signer, and the settings revision.',
     app: 'Settings',
     subject: 'Billing settings',
     properties: {},

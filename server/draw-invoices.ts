@@ -10,6 +10,7 @@
  */
 import { createHash } from 'node:crypto';
 import { buildDrawFace, faceDigest } from '../src/billing/engine.ts';
+import { buildDrawWaiver } from '../src/billing/waiver.ts';
 import { BillingError, billingMessage, type Invoice, type InvoiceStatus } from '../src/billing/model.ts';
 import { findDraw, latestIssuedDraw } from '../src/draws/engine.ts';
 import type { Draw, DrawBook } from '../src/draws/model.ts';
@@ -114,6 +115,8 @@ function writeDrawInvoice(database: BillingDatabase, jobId: string, draw: Draw, 
   const replaced = priorId ? ownValue(database.invoices, priorId) ?? null : null;
   const { sequence, number } = allocateInvoiceNumber(database);
   const face = buildDrawFace({ number, seller: database.settings.business, billTo, packet: issue.snapshot, replacesNumber: replaced?.number ?? null });
+  const waiver = buildDrawWaiver(face, database.settings.waivers);
+  if (waiver) face.waiver = waiver;
   const invoice: Invoice = {
     invoiceId,
     kind: 'draw',
