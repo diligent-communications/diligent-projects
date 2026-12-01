@@ -510,6 +510,15 @@ export function setLineAmount(book: DrawBook, drawId: string, lineId: string, cu
   return putEntry(book, drawId, lineId, requireCents(currentCents), null);
 }
 
+/** Apply what the helper suggests on this draft, using the book being saved. */
+export function applySuggestion(book: DrawBook, drawId: string, lineId: string): DrawBook {
+  findDraft(book, drawId);
+  const row = drawHelperRow(book, drawId, lineId);
+  if (row.done) throw new DrawsError('line_finished', { lineId });
+  if (row.suggestedBillCents === null) throw new DrawsError('suggestion_missing', { lineId });
+  return setLineAmount(book, drawId, lineId, row.suggestedBillCents);
+}
+
 /** Bill a fixed-price line by percent complete: approved × percent − prior billing. */
 export function applyPercentComplete(book: DrawBook, drawId: string, lineId: string, percentCompleteBps: number): DrawBook {
   const line = findLine(book, lineId);

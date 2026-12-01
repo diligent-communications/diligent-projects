@@ -7,8 +7,9 @@
  */
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -507,4 +508,114 @@ test('contract wording saves and reads back through the CLI, the MCP server and 
     await client.close();
     await api.close();
   }
+});
+
+test('CLI and MCP share the app’s Draw suggestion, bill preflight, invoice search and interrupted issue recovery', async (t) => {
+  const { api, directory, personRead, close } = await startApi();
+  const mcpClient = new Client({ name: 'small-agent-gaps-test', version: '0.0.0' });
+  t.after(async () => {
+    await mcpClient.close();
+    await close();
+  });
+  await mcpClient.connect(new StdioClientTransport({
+    command: process.execPath, cwd: root, stderr: 'pipe',
+    args: ['--experimental-strip-types', 'agent/mcp-server.ts', '--api', api, '--actor-label', 'Synthetic MCP'],
+  }));
+  const file = join(directory, 'synthetic-bill.txt');
+  const bytes = Buffer.from('Synthetic bill for preflight');
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  writeFileSync(file, bytes);
+  const cli: Call = async (name, input) => {
+    const args = [name, '--input', JSON.stringify(input)];
+    if (name === 'draws.preflight_bill') args.push('--file', file);
+    const reply = await runProjects(args, { PROJECTS_API: api, PROJECTS_ACTOR_LABEL: 'Synthetic CLI' });
+    const answer = JSON.parse(reply.stdout) as OperationAnswer;
+    assert.equal(reply.code, answer.ok ? 0 : 1);
+    return answer;
+  };
+  const mcp: Call = async (name, input) => {
+    const args = name === 'draws.preflight_bill' ? { ...input, documentBase64: bytes.toString('base64') } : input;
+    const reply = await mcpClient.callTool({ name: name.replace('.', '_'), arguments: args });
+    const answer = reply.structuredContent as OperationAnswer;
+    assert.equal(reply.isError === true, !answer.ok);
+    return answer;
+  };
+
+  ok(await personRead('billing.update_settings', { baseRevision: 1, requestId: 'parity-settings', contract: { text: 'Synthetic contract {contractAmount}.' } }));
+  for (const [route, call, other] of [['cli', cli, mcp], ['mcp', mcp, cli]] as const) {
+    const jobId = 'synthetic-parity-' + route;
+    const drawId = 'draw-1';
+    const lineId = 'materials';
+    let revision = ok(await personRead('job.create', { jobId, customerName: 'Synthetic ' + route, siteLabel: 'Synthetic Site' })).revision;
+    const input = (requestId: string, fields: Record<string, unknown>) => ({ jobId, baseRevision: revision, requestId, ...fields });
+    const write = async (name: string, requestId: string, fields: Record<string, unknown>, send = personRead) => {
+      const result = ok(await send(name, input(requestId, fields)));
+      revision = result.revision;
+      return result;
+    };
+    await write('estimate.start', 'start', {});
+    await write('estimate.set_quantity', 'doors', { lineId: 'exterior-doors', quantity: 1 });
+    revision = ok(await personRead('estimate.accept', {
+      jobId, requestId: 'accept', estimateRevision: revision, contingencyCents: 0, pricing: route === 'mcp' ? 'cost_plus' : 'fixed_price',
+    })).revision;
+    await write('contract.record_signed', 'sign', { signedBy: 'Synthetic Signer', signedOn: '2020-01-01' });
+    await write('draws.create_draft', 'draft', { drawId });
+    await write('draws.set_tax_rate', 'tax', { drawId, taxRateBps: 825 });
+    refusedWith(await call('draws.apply_suggestion', input('missing-cost', { drawId, lineId })), 'suggestion_missing');
+    const stale = input('stale', { drawId, lineId });
+    await write('draws.set_manual_cost', 'cost', { lineId, manualCostCents: 30_000 });
+    refusedWith(await call('draws.apply_suggestion', stale), 'stale_base_revision');
+    await write('draws.set_cost_override', 'override', { lineId, overrideCostCents: 500_000 });
+    const applied = await write('draws.apply_suggestion', 'apply', { drawId, lineId }, call);
+    const expected = route === 'cli' ? 22_000 : 33_000;
+    assert.equal(applied.book.draws[0].entries[0].currentCents, expected);
+    await write('draws.mark_line_done', 'done', { lineId, done: true });
+    refusedWith(await call('draws.apply_suggestion', input('closed', { drawId, lineId })), 'line_finished');
+
+    await write('draws.register_bill', 'register', {
+      source: 'manual_upload',
+      bill: {
+        billId: 'vendor-bill', vendorLabel: 'Synthetic Supply', billNumber: 'SS-17', description: 'Synthetic supplies', amountCents: 1000,
+        document: { fileName: 'synthetic-bill.txt', mediaType: 'text/plain', byteLength: bytes.length, sha256 },
+      },
+      documentBase64: bytes.toString('base64'),
+    });
+    const checked = ok(await call('draws.preflight_bill', { jobId, vendorLabel: 'Another Synthetic Vendor', billNumber: '99' }));
+    assert.equal(checked.data.sha256, sha256);
+    assert.equal(checked.data.duplicate.billId, 'vendor-bill');
+    assert.equal(checked.revision, revision);
+    const byNumber = ok(await personRead('draws.preflight_bill', { jobId, vendorLabel: 'synthetic supply!', billNumber: 'ss 17' }));
+    assert.equal(byNumber.data.duplicate.billId, 'vendor-bill');
+    assert.equal(byNumber.data.sha256, null);
+
+    const invoiceTarget = { jobId, drawId };
+    const blocker = join(directory, 'billing.json.tmp');
+    const issue = input('issue', { drawId });
+    mkdirSync(blocker);
+    try {
+      refusedWith(await personRead('draws.issue_draw', issue), 'draw_invoice_not_saved');
+    } finally {
+      rmdirSync(blocker);
+    }
+    const pending = ok(await call('draws.get_draw', invoiceTarget)).data;
+    assert.equal(pending.invoice.status, 'missing');
+    assert.equal(pending.invoice.number, null);
+    refusedWith(await call('draws.finish_invoice', { ...invoiceTarget, invoiceId: 'another-issue' }), 'draw_invoice_changed');
+    const target = { ...invoiceTarget, invoiceId: pending.invoice.invoiceId };
+    const finished = ok(await call('draws.finish_invoice', target));
+    assert.equal(finished.invoice.number, route === 'cli' ? 'INV-0001' : 'INV-0002');
+    assert.deepEqual(ok(await other('draws.finish_invoice', target)), finished);
+    const originalIssueReplay = ok(await personRead('draws.issue_draw', issue));
+    assert.equal(originalIssueReplay.replayed, true);
+    assert.equal(originalIssueReplay.invoice.number, finished.invoice.number);
+    const printed = ok(await personRead('billing.reprint_invoice', { invoiceId: target.invoiceId }));
+    assert.deepEqual(printed.face.packet, pending.draw.issue.snapshot);
+    for (const query of ['  synthetic ' + route.toUpperCase() + ' ', finished.invoice.number.toLowerCase()]) {
+      const found = ok(await call('billing.list_invoices', { query, status: 'issued', kind: 'draw' })).invoices;
+      assert.deepEqual(found.map((row: InvoiceRow) => row.invoiceId), [target.invoiceId]);
+    }
+    assert.deepEqual(ok(await call('billing.list_invoices', { query: 'not present' })).invoices, []);
+  }
+  assert.equal(ok(await personRead('billing.list_invoices', {})).invoices.length, 2);
+  assert.equal(ok(await personRead('billing.get_settings', {})).nextNumberText, 'INV-0003');
 });

@@ -3,7 +3,7 @@ import { applyDrawCommand, type DrawCommand } from './commands.ts';
 import { DrawsError, errorMessage, formatMoney, formatRate, type DrawBook } from './model.ts';
 
 const offlineKinds = [
-  'create_draft', 'remove_draft', 'mark_draw_final', 'set_tax_rate', 'set_line_amount',
+  'create_draft', 'remove_draft', 'mark_draw_final', 'set_tax_rate', 'set_line_amount', 'apply_suggestion',
   'apply_percent_complete', 'add_contingency_row', 'remove_contingency_row', 'mark_line_done',
   'set_manual_cost', 'set_cost_override', 'set_markup',
 ] as const;

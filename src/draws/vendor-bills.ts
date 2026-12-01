@@ -61,6 +61,14 @@ export function duplicateOf(book: DrawBook, input: Pick<BillInput, 'billId' | 'v
   );
 }
 
+/** Preview the warning on a bill being added, before there is a bill ID. */
+export function preflightBill(book: DrawBook, vendorLabel: string, billNumber: string, sha256: string | null) {
+  const duplicate = vendorLabel.trim() && billNumber.trim()
+    ? duplicateOf(book, { billId: '', vendorLabel, billNumber, documentSha256: sha256 })
+    : null;
+  return { sha256, duplicate };
+}
+
 const sha256Pattern = /^[0-9a-f]{64}$/;
 
 function requiredText(input: Record<string, unknown>, field: string, max = 200): string {

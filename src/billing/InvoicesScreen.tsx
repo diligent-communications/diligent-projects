@@ -3,6 +3,7 @@ import { useMemo, useState } from 'react';
 import { BillingHeader, invoiceHref } from './BillingChrome.tsx';
 import { forText, formatMoney, statusText } from './display.ts';
 import { readBilling, type BillingWriter, type InvoiceRow, type InvoiceView } from './http-transport.ts';
+import { matchesInvoiceQuery } from './invoice-search.ts';
 import { ReadGate, useBillingRead } from './ReadGate.tsx';
 import { useDocumentTitle } from '../ui/document-title.ts';
 import { SheetGrid, type SheetColumn, type SheetRow } from '../grid/SheetGrid.tsx';
@@ -18,8 +19,7 @@ const filters: { key: Filter; label: string }[] = [
 
 /** Rows matching a chip and the search text (number or customer). */
 export function filterRows(rows: readonly InvoiceRow[], filter: Filter, query: string): InvoiceRow[] {
-  const text = query.trim().toLowerCase();
-  return rows.filter((row) => (filter === 'all' || row.status === filter) && (!text || (row.number ?? '').toLowerCase().includes(text) || (row.customerName ?? '').toLowerCase().includes(text)));
+  return rows.filter((row) => (filter === 'all' || row.status === filter) && matchesInvoiceQuery(row, query));
 }
 
 export function InvoicesScreen({ send }: { send: BillingWriter }) {
