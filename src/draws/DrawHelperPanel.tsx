@@ -45,6 +45,7 @@ type Props = {
  */
 export function DrawHelperPanel({ row, locked, busy = false, lineFields, onUseSuggestion, onOverride, onManualCost, onMarkup }: Props) {
   const overridden = row.overrideCostCents != null;
+  const costPlus = row.pricing === 'cost_plus';
   const suggestion = row.done ? null : row.suggestedBillCents;
   return (
     <div className="draw-helper" data-helper-for={row.lineId} data-status={row.status.label}>
@@ -93,7 +94,7 @@ export function DrawHelperPanel({ row, locked, busy = false, lineFields, onUseSu
           </button>
         </div>
       ) : null}
-      <h3>Cost and profit to date</h3>
+      <h3>{costPlus ? 'Cost-Plus' : 'Cost and profit to date'}</h3>
       <dl className="helper-rows" data-helper-figures="profit">
         <div>
           <dt>Cost to date</dt>
@@ -107,10 +108,27 @@ export function DrawHelperPanel({ row, locked, busy = false, lineFields, onUseSu
           <dt>Profit to date</dt>
           <dd><Money cents={row.profitToDateCents} /></dd>
         </div>
-        <div>
-          <dt>Target</dt>
-          <dd><Money cents={row.recordedTargetBeforeTaxCents} /></dd>
-        </div>
+        {costPlus ? (
+          <>
+            <div>
+              <dt>Markup</dt>
+              <dd><Money cents={row.ceilingCents == null || row.recordedCostCents == null ? null : row.ceilingCents - row.recordedCostCents} /></dd>
+            </div>
+            <div>
+              <dt>Billable to date</dt>
+              <dd><Money cents={row.ceilingCents} /></dd>
+            </div>
+            <div>
+              <dt>Markup %</dt>
+              <dd>{row.markupBps == null ? <span className="money-missing">—</span> : formatRate(row.markupBps)}</dd>
+            </div>
+          </>
+        ) : (
+          <div>
+            <dt>Target</dt>
+            <dd><Money cents={row.recordedTargetBeforeTaxCents} /></dd>
+          </div>
+        )}
         {overridden ? (
           <>
             <div>
@@ -138,7 +156,7 @@ export function DrawHelperPanel({ row, locked, busy = false, lineFields, onUseSu
           value={row.overrideCostCents}
           onCommit={(cents) => onOverride(row.lineId, cents)}
         />
-        <PercentField draftKey={`markup:-:${row.lineId}`} label="Markup %" value={row.markupBps} onCommit={(bps) => onMarkup(row.lineId, bps)} />
+        {costPlus ? null : <PercentField draftKey={`markup:-:${row.lineId}`} label="Markup %" value={row.markupBps} onCommit={(bps) => onMarkup(row.lineId, bps)} />}
       </div>
     </div>
   );

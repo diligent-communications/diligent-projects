@@ -1,12 +1,14 @@
 /**
- * Accept estimate: a header action on Estimate that opens a small dialog for the Contingency amount, then a confirm
+ * Accept estimate: a header action on Estimate that opens a dialog for pricing and Contingency, then a confirm
  * step. It sends `estimate.accept`, which builds the Draw book from the estimate saved on the local API. Contingency
  * is entered by hand and may be left empty (not funded yet).
  */
 import { useEffect, useRef, useState } from 'react';
 import { newRequestId } from '../draws/client.ts';
 import { acceptEstimate } from '../draws/http-transport.ts';
-import { formatMoney, parseMoney } from '../draws/model.ts';
+import { formatMoney, parseMoney, type DrawBook, type DrawPricing } from '../draws/model.ts';
+
+type EstimateLineChoice = { lineId: string; name: string };
 
 /** The Contingency text as cents, null for empty, or 'invalid'. */
 export function contingencyCents(text: string): number | null | 'invalid' {
@@ -21,18 +23,21 @@ export function contingencyCents(text: string): number | null | 'invalid' {
  * The header's Accept estimate button and its dialog. `blocked` says why the estimate cannot be accepted yet (unsaved
  * edits must reach the local API first); the button is off then, with the reason as its title.
  */
-export function AcceptEstimateAction({ jobId, blocked, estimateRevision, existingContingency, onAccepted }: {
+export function AcceptEstimateAction({ jobId, blocked, estimateRevision, lines, existingBook, onAccepted }: {
   jobId: string;
   blocked: string | null;
   estimateRevision: number | null;
-  existingContingency?: number | null;
+  lines: readonly EstimateLineChoice[];
+  existingBook?: DrawBook;
   onAccepted: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [open, setOpen] = useState(false);
   const [contingency, setContingency] = useState('');
+  const [pricing, setPricing] = useState<DrawPricing>('fixed_price');
+  const [selected, setSelected] = useState<string[]>([]);
   const [step, setStep] = useState<'amount' | 'confirm'>('amount');
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ message: string; lineId?: string } | null>(null);
   const [busy, setBusy] = useState(false);
   // One request ID per attempt, kept across a retry of the same values so a lost answer cannot accept twice.
   const [requestId, setRequestId] = useState(() => newRequestId('accept'));
@@ -44,11 +49,19 @@ export function AcceptEstimateAction({ jobId, blocked, estimateRevision, existin
     if (!open && node.open) node.close();
   }, [open]);
 
-  const cents = existingContingency === undefined ? contingencyCents(contingency) : existingContingency;
+  const cents = existingBook ? existingBook.contingency.fundedCents : contingencyCents(contingency);
+  const acceptedPricing = existingBook ? existingBook.pricing ?? 'fixed_price' : pricing;
+  const pricingLabel = acceptedPricing === 'cost_plus' ? 'Cost-Plus' : 'Fixed-Price';
+  const selectedLines = acceptedPricing === 'fixed_price'
+    ? existingBook
+      ? existingBook.lines.filter((line) => !line.changeOrderId && line.pricing === 'cost_plus').map((line) => ({ lineId: line.lineId, name: line.label }))
+      : lines.filter((line) => selected.includes(line.lineId))
+    : [];
+  const costPlusLineIds = selectedLines.map((line) => line.lineId);
 
   function next() {
     if (cents === 'invalid') {
-      setError('Enter the Contingency amount in dollars and cents, like 5000.00, or leave it empty.');
+      setError({ message: 'Enter the Contingency amount in dollars and cents, like 5000.00, or leave it empty.' });
       return;
     }
     setError(null);
@@ -56,18 +69,20 @@ export function AcceptEstimateAction({ jobId, blocked, estimateRevision, existin
   }
 
   async function accept() {
-    if (cents === 'invalid' || estimateRevision === null) return;
+    if (busy || blocked !== null || cents === 'invalid' || estimateRevision === null) return;
     setBusy(true);
     setError(null);
-    const outcome = await acceptEstimate(jobId, requestId, cents, estimateRevision);
+    const outcome = await acceptEstimate(jobId, requestId, cents, estimateRevision, existingBook ? undefined : { pricing, costPlusLineIds });
     setBusy(false);
     if (outcome.ok) {
       setOpen(false);
+      setStep('amount');
+      setRequestId(newRequestId('accept'));
       onAccepted();
       return;
     }
     if (outcome.code !== 'server_unreachable') setRequestId(newRequestId('accept'));
-    setError(outcome.message);
+    setError(outcome);
   }
 
   function close() {
@@ -88,17 +103,50 @@ export function AcceptEstimateAction({ jobId, blocked, estimateRevision, existin
         }}>
           <h2 id="accept-dialog-title">Accept estimate</h2>
           {step === 'amount' ? (
-            existingContingency !== undefined ? <p>Contingency {formatMoney(existingContingency)}</p> : <label className="helper-field">
-              Contingency
-              <input aria-label="Approved Contingency" inputMode="decimal" autoComplete="off" value={contingency} onChange={(event) => {
-                setContingency(event.target.value);
-                setRequestId(newRequestId('accept'));
-              }} placeholder="0.00" autoFocus />
-            </label>
+            <>
+              {existingBook ? <p>Pricing · {pricingLabel}</p> : (
+                <label className="helper-field">
+                  Pricing
+                  <select value={pricing} onChange={(event) => {
+                    setPricing(event.target.value === 'cost_plus' ? 'cost_plus' : 'fixed_price');
+                    setRequestId(newRequestId('accept'));
+                  }}>
+                    <option value="fixed_price">Fixed-Price</option>
+                    <option value="cost_plus">Cost-Plus</option>
+                  </select>
+                </label>
+              )}
+              {existingBook ? <p>Contingency {formatMoney(existingBook.contingency.fundedCents) || 'not funded'}</p> : (
+                <label className="helper-field">
+                  Contingency
+                  <input aria-label="Approved Contingency" inputMode="decimal" autoComplete="off" value={contingency} onChange={(event) => {
+                    setContingency(event.target.value);
+                    setRequestId(newRequestId('accept'));
+                  }} placeholder="0.00" />
+                </label>
+              )}
+              {acceptedPricing === 'fixed_price' && (!existingBook || selectedLines.length > 0) ? (
+                <fieldset className="accept-line-choices">
+                  <legend>Cost-Plus lines</legend>
+                  {(existingBook ? selectedLines : lines).map((line) => existingBook ? (
+                    <p key={line.lineId}>{line.name}</p>
+                  ) : (
+                    <label key={line.lineId} className="helper-check">
+                      <input type="checkbox" checked={costPlusLineIds.includes(line.lineId)} onChange={(event) => {
+                        const checked = event.target.checked;
+                        setSelected((current) => checked ? [...current, line.lineId] : current.filter((id) => id !== line.lineId));
+                        setRequestId(newRequestId('accept'));
+                      }} />
+                      {line.name}
+                    </label>
+                  ))}
+                </fieldset>
+              ) : null}
+            </>
           ) : (
-            <p data-accept-confirm="">Accept with {cents === null ? 'no Contingency' : `Contingency ${formatMoney(cents === 'invalid' ? null : cents)}`}?</p>
+            <p data-accept-confirm="">Accept as {pricingLabel} with {cents === null ? 'no Contingency' : `Contingency ${formatMoney(cents === 'invalid' ? null : cents)}`}{selectedLines.length ? ` and ${selectedLines.length} Cost-Plus ${selectedLines.length === 1 ? 'line' : 'lines'}` : ''}?</p>
           )}
-          {error ? <p className="field-error" role="alert">{error}</p> : null}
+          {error ? <p className="field-error" role="alert" data-line-id={error.lineId}>{error.message}</p> : null}
           <div className="dialog-actions">
             {step === 'amount' ? (
               <>

@@ -394,6 +394,17 @@
   margin: 0;
 }
 
+.accept-line-choices {
+  display: grid;
+  max-height: min(14rem, 30dvh);
+  gap: var(--base-size-8);
+  overflow: auto;
+  min-width: 0;
+  margin: 0;
+  padding: var(--base-size-8);
+  border: var(--borderWidth-thin) solid var(--borderColor-default);
+}
+
 .dialog-actions {
   display: flex;
   justify-content: flex-end;
