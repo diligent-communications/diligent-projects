@@ -3,6 +3,8 @@ import { readEstimateLock, type EstimateLockStatus } from '../draws/http-transpo
 import { previewStatusText } from '../jobs/packet';
 import { canonicalJson, type LocalRecord } from '../jobs/revision';
 import { ViewHead } from '../shell/AppShell';
+import { ContractBar } from './ContractBar';
+import { contractPacketDigest } from './ContractPaper';
 import { PacketPreview, type PacketView } from './PacketPreview';
 import { fetchPreviewPin, previewPinStep } from './preview-pin';
 
@@ -21,53 +23,65 @@ export function PreviewScreen({
   record, unsavedEdit, loadRefreshSettled, refreshSavedCopy, isCurrent, onPin, view, onViewChange,
 }: PreviewProps) {
   const jobId = record.snapshot.jobId;
-  const [visit, setVisit] = useState<{ lock: EstimateLockStatus | null } | null>(null);
-  const [complete, setComplete] = useState(false);
-  const [readFailed, setReadFailed] = useState(false);
+  const [visit, setVisit] = useState<{ jobId: string; lock: EstimateLockStatus | null; key: number } | null>(null);
+  const [attempt, setAttempt] = useState<{ key: number; revision: number; failed: boolean } | null>(null);
+  const [focus, setFocus] = useState(0);
+  const { baseRevision, snapshot } = record;
+
+  useEffect(() => {
+    const onFocus = () => setFocus((count) => count + 1);
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, []);
 
   useEffect(() => {
     if (!loadRefreshSettled) return;
     let live = true;
-    // Revisiting a job can follow an agent write. Wait for the saved copy and lock before choosing the revision.
+    // Refresh the saved copy and lock together before choosing a revision.
     void Promise.all([refreshSavedCopy(), readEstimateLock(jobId)]).then(([, lock]) => {
-      if (live) setVisit({ lock });
+      if (live) setVisit((previous) => ({ jobId, lock, key: (previous?.key ?? 0) + 1 }));
     });
     return () => { live = false; };
-  }, [jobId, loadRefreshSettled, refreshSavedCopy]);
+  }, [jobId, baseRevision, snapshot, focus, loadRefreshSettled, refreshSavedCopy]);
 
-  const lock = visit?.lock;
-  const revision = lock?.locked ? lock.acceptedRevision : record.baseRevision;
+  const currentVisit = visit?.jobId === jobId ? visit : null;
+  const lock = currentVisit?.lock;
+  const revision = lock?.locked ? lock.acceptedRevision : baseRevision;
+  const pinned = record.pinnedPreview;
+  const pinDigest = contractPacketDigest(pinned?.packet);
+  const lockDigest = contractPacketDigest(lock?.packet);
+  const wrongPacket = !!lock && (lock.locked ? pinned?.revision !== revision || (!!lockDigest && pinDigest !== lockDigest)
+    : pinDigest !== null);
+  const checked = attempt?.key === currentVisit?.key && attempt?.revision === revision;
   useEffect(() => {
-    if (complete || revision === null) return;
-    const step = previewPinStep(record, unsavedEdit, visit !== null, revision);
-    if (step === 'wait') return;
-    if (step === 'shown') {
-      setComplete(true);
-      return;
-    }
+    if (!currentVisit || checked || revision === null) return;
+    const step = previewPinStep(record, unsavedEdit, true, revision);
+    if (step === 'wait' || (step === 'shown' && !wrongPacket)) return;
     let live = true;
     const stillCurrent = () => live && isCurrent(record);
-    setReadFailed(false);
     void fetchPreviewPin(record, revision, stillCurrent).then((result) => {
-      if (!stillCurrent()) return;
-      if (result.kind === 'unavailable') setReadFailed(true);
-      if (result.kind === 'ready') {
-        setComplete(true);
-        onPin(result.record);
-      }
+      if (!stillCurrent() || result.kind === 'moved') return;
+      const packet = result.kind === 'ready' ? result.record.pinnedPreview?.packet : null;
+      const digest = contractPacketDigest(packet);
+      const failed = !packet || (lockDigest !== null && digest !== lockDigest) || (lock?.locked === false && digest !== null);
+      setAttempt({ key: currentVisit.key, revision, failed });
+      if (!failed && result.kind === 'ready') onPin(result.record);
     });
     return () => { live = false; };
-  }, [complete, record, unsavedEdit, visit, revision, isCurrent, onPin]);
+  }, [record, unsavedEdit, currentVisit, revision, checked, wrongPacket, lockDigest, lock, isCurrent, onPin]);
 
-  // An offline visit can show an older pin, but that packet cannot be labeled as the accepted revision.
-  const pinned = record.pinnedPreview;
-  const packet = pinned?.packet;
-  const lockLabel = lock?.locked && (!pinned || pinned.revision === lock.acceptedRevision) ? 'Accepted estimate'
-    : lock && !lock.locked ? 'Unlocked working copy' : 'Acceptance status unavailable';
+  const readFailed = checked && attempt?.failed;
+  const packet = wrongPacket || (readFailed && pinned?.revision !== revision) ? null : pinned?.packet;
+  const lockLabel = lock?.locked ? 'Accepted estimate'
+    : lock ? lock.acceptedRevision === null ? 'Not accepted' : 'Unlocked working copy' : 'Acceptance status unavailable';
   const laterEdits = !lock?.locked && pinned && canonicalJson(record.snapshot) !== canonicalJson(pinned.snapshot);
-  const emptyState = readFailed ? 'Preview needs the local API.'
+  const digest = contractPacketDigest(packet);
+  const paperStatus = view === 'contract' && digest ? `Accepted estimate · ${digest}`
+    : view === 'contract' && lock?.locked === false ? 'Not accepted' : lockLabel;
+  const emptyState = readFailed || (currentVisit && !lock && baseRevision !== null) ? 'Preview needs the local API.'
     : lock?.locked && revision === null ? 'The accepted packet is unavailable.'
-      : !visit && record.baseRevision !== null ? 'Loading preview…' : previewStatusText(record);
+      : revision !== null && (wrongPacket || !currentVisit || previewPinStep(record, unsavedEdit, true, revision) === 'pin')
+        ? `Loading preview of revision ${revision}…` : previewStatusText(record);
 
   return (
     <>
@@ -80,18 +94,20 @@ export function PreviewScreen({
             </span>
           ) : null}
         </>
-      )} actions={packet ? (
+      )} actions={(
         <>
           <span className="segmented" role="group" aria-label="Preview">
             <button type="button" className="button" aria-pressed={view === 'proposal'} onClick={() => onViewChange('proposal')}>Proposal</button>
             <button type="button" className="button" aria-pressed={view === 'contract'} onClick={() => onViewChange('contract')}>Contract</button>
           </span>
-          <button type="button" className="button" onClick={() => window.print()}>Print</button>
+          <button type="button" className="button" disabled={!packet} onClick={() => window.print()}>Print</button>
         </>
-      ) : null} />
+      )} />
+      {view === 'contract' && <ContractBar key={jobId} jobId={jobId} refreshKey={currentVisit?.key ?? 0}
+        locked={lock?.locked ?? null} acceptedRevision={lock?.acceptedRevision ?? null} />}
       <div className="estimate-app preview-shell">
         {packet ? (
-          <PacketPreview packet={packet} view={view} estimateStatus={lockLabel} />
+          <PacketPreview packet={packet} view={view} estimateStatus={paperStatus} />
         ) : (
           <p className="page-state" data-preview-status="">{emptyState}</p>
         )}

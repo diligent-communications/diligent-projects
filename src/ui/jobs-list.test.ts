@@ -94,7 +94,7 @@ test('the empty estimate packet is paper alone, with pricing and incomplete line
   assert.match(rule(estimate, '.packet-sheet h1'), /font-size: 1\.6rem;/);
 });
 
-test('the proposal prints the saved sections in order and the contract leaves wording unprinted', async () => {
+test('the proposal prints its saved sections and the contract prints frozen wording only after acceptance', async () => {
   const { PacketPreview } = await vite.ssrLoadModule('/src/ui/PacketPreview.tsx') as PacketModule;
   const template = freezeTemplate(templateData as EstimateTemplate);
   const draft = setQuantity(deriveDraft(template, 'SYN-PAPER'), 'exterior-doors', 3);
@@ -127,6 +127,19 @@ test('the proposal prints the saved sections in order and the contract leaves wo
   assert.match(proposal, /Gutter guards · Known cost \$150\.00, not a contractor charge.*>Landscaping<\/p>/);
   assert.doesNotMatch(proposal, /<svg|sample|Wording held|\d{4}-\d{2}-\d{2}/i);
   const contract = renderToStaticMarkup(createElement(PacketPreview, { packet, view: 'contract' }));
-  assert.match(contract, /Synthetic Builder.*Building permit · \$500\.00.*Street use permit · Not known yet.*Gutter guards.*Landscaping/);
-  assert.doesNotMatch(contract, /Wording held|Signature|sample/i);
+  assert.match(contract, /Synthetic Builder.*Building permit.*\$500\.00.*Street use permit.*Not known yet.*Gutter guards.*Landscaping/);
+  assert.doesNotMatch(contract, /Wording held|sample/i);
+  assert.match(contract, /<h2>Signatures<\/h2>.*Synthetic Customer.*Signature.*Date/);
+  const digest = 'a'.repeat(64);
+  const accepted = { ...packet, digest, contract: {
+    wording: 'Wording held for the contract.',
+    signerName: 'Synthetic Signer',
+    signerTitle: 'Builder',
+    terms: { pricing: 'fixed_price', contingencyCents: 50000, costPlusLines: [{ lineId: 'exterior-doors', markupBps: 825 }] },
+  } } as unknown as typeof packet;
+  const frozen = renderToStaticMarkup(createElement(PacketPreview, { packet: accepted, view: 'contract', estimateStatus: `Accepted estimate · ${digest}` }));
+  assert.match(frozen, /data-print-identity="">Job SYN-PAPER\. Saved revision 3\. Accepted estimate · a{64}/);
+  assert.match(frozen, /data-contractor-charge="170500">\$1,705\.00/);
+  assert.match(frozen, /Fixed-Price.*8\.25% markup.*Contingency approved.*\$500\.00.*Tax not applied/);
+  assert.match(frozen, /<h2>Terms<\/h2>.*Wording held for the contract\..*<h2>Signatures<\/h2>.*Synthetic Signer · Builder/);
 });
