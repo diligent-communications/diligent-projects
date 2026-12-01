@@ -26,8 +26,8 @@ test('each copied grid file is the pinned file, by size and SHA-256', async () =
     ['LICENSE-tabulator', 'dilli-grid.browser.js', 'dilli-grid.css', 'tabulator.min.css', 'tabulator.min.js'],
     'the record lists the five copied files',
   );
-  // The same values Diligent Communications records for this copy, version 2.5.18 over Tabulator 6.7.1.
-  assert.equal(pinned.find((one) => one.file === 'dilli-grid.browser.js')?.sha256, '33116715190f4f2cc49b64d08d275c8543a4d34c4d8a7ec22a94e4696a7ef0d6');
+  // Version 2.5.18 with the Projects presentation patch, over Tabulator 6.7.1.
+  assert.equal(pinned.find((one) => one.file === 'dilli-grid.browser.js')?.sha256, '9acaebafb7d054c22ed030c228a7b29fcc78ff6ee992def9467b8e32b8bba2f4');
   assert.equal(pinned.find((one) => one.file === 'tabulator.min.js')?.sha256, 'ab294457cabbded4acf633a66912ca6358a71e6590e0c245369ca05d7e4ccfd1');
   for (const one of pinned) {
     const bytes = await readFile(new URL(one.file, folder));

@@ -583,7 +583,8 @@ export function JobApp() {
       removeStatusItem('estimate');
       return;
     }
-    setStatusItem(estimateStatus(record, unsavedEdit, onEstimateScreen, retrySync));
+    const jobPage = route.name === 'job';
+    setStatusItem(estimateStatus(record, !jobPage && unsavedEdit, onEstimateScreen, retrySync, jobPage));
   });
 
   const stage = { hasEstimate: Boolean(record?.snapshot.draft), accepted: drawsStanding?.kind === 'accepted' };

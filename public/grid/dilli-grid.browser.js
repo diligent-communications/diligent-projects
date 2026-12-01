@@ -1130,13 +1130,15 @@
       if (!currentTable() || table._dgApplying) return;
       layout.sort = sorters.slice(0, SHEET ? 3 : 1).map(function (s) { return { key: s.field.indexOf('_b_') === 0 ? s.field.slice(3) : s.field, dir: s.dir }; }); markDirty();
     });
-    table.on('rowClick', function (e, row) { if (!currentTable() || e.target.closest('button,a,input,select,textarea')) return; selected = row.getData()._row; paintPanel(); });
-    // A click on an eligible host-editor cell opens the host editor; the cell's own controls keep their events.
-    table.on('cellClick', function (e, cell) {
-      if (!currentTable()) return;
-      if (e.target.closest('button,a,input,select,textarea,label,[contenteditable="true"],[role="button"]') || textEntryIn(e.target, table.element)) return;
-      if (hostEditable(cell)) activateHost(cell);
-    });
+    if (!PRESENT) {
+      table.on('rowClick', function (e, row) { if (!currentTable() || e.target.closest('button,a,input,select,textarea')) return; selected = row.getData()._row; paintPanel(); });
+      // A click on an eligible host-editor cell opens the host editor; the cell's own controls keep their events.
+      table.on('cellClick', function (e, cell) {
+        if (!currentTable()) return;
+        if (e.target.closest('button,a,input,select,textarea,label,[contenteditable="true"],[role="button"]') || textEntryIn(e.target, table.element)) return;
+        if (hostEditable(cell)) activateHost(cell);
+      });
+    }
     // Escape (any cancelled edit) returns focus to the same cell by identity, after the editor is
     // gone or after a deferred rebuild repaints it, so arrows and Enter work at once.
     table.on('cellEditCancelled', function (cell) {
@@ -1495,7 +1497,7 @@
       var bound = bindingOf(c.key);
       if (bound) { var line = el('span', bindingLine(bound), 'dg-binding'); line.setAttribute('data-grid-binding', bound.mode); if (bound.detail) line.title = bound.detail; row.append(line); }
       // A host column that cannot say what it maps to is shown as unverified, never as a normal column.
-      else if (!legacy) { var gap = el('span', 'Binding not described \u00b7 this column is not verified', 'dg-binding dg-binding-missing'); gap.setAttribute('data-grid-binding', 'missing'); row.append(gap); }
+      else if (!legacy && !PRESENT) { var gap = el('span', 'Binding not described \u00b7 this column is not verified', 'dg-binding dg-binding-missing'); gap.setAttribute('data-grid-binding', 'missing'); row.append(gap); }
       menuBox.panel.append(row);
     });
     menuBox.panel.append(showExistingForm()); if (!PRESENT) menuBox.panel.append(addFieldForm());
@@ -1524,7 +1526,7 @@
     var box = el('div', null, 'dg-add dg-existing'); box.setAttribute('data-grid-show-existing', '');
     box.append(el('strong', 'Show existing information'));
     var hidden = ordered().filter(function (c) { var m = meta(c.key); return readable(c.key) && c.hidden && m && !(m.binding && m.binding.mode === 'action'); });
-    if (!hidden.length) { box.append(el('p', 'Every available field is already shown.', 'tracker-muted')); return box; }
+    if (!hidden.length) { if (!PRESENT) box.append(el('p', 'Every available field is already shown.', 'tracker-muted')); return box; }
     var pick = el('select'); pick.setAttribute('aria-label', 'Field to show');
     hidden.forEach(function (c) { pick.append(optionEl(c.key, meta(c.key).title, hidden[0].key)); });
     var about = el('p', '', 'dg-binding'); about.setAttribute('data-grid-existing-binding', '');

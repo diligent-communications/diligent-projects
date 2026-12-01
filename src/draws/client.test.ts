@@ -28,7 +28,7 @@ import {
 import { applyDrawCommand, type DrawCommand } from './commands.ts';
 import { drawHelperRow, issueBlockers, profitStatus } from './engine.ts';
 import { syntheticDrawBook } from './fixtures.ts';
-import { messageForCode, parseMoney, parsePercent, type DrawBook } from './model.ts';
+import { formatMoney, messageForCode, parseMoney, parsePercent, type DrawBook } from './model.ts';
 import { approvedContingencyText, buildDraftPacketPreview, remainingContingencyText } from './packet.ts';
 import {
   base64ToBytes,
@@ -368,11 +368,11 @@ function deferred<T>() {
 }
 
 /** One money field driven exactly as the screen drives it: the draft table, typing, commits and saved-value changes. */
-function moneyFieldHarness(initialSaved: string) {
+function moneyFieldHarness(initialSaved: string, normalize = false) {
   const key = draftKey('amount', 'd1', 'ln-walls');
   let table: DraftTable = {};
   let saved = initialSaved;
-  const toText = (cents: number) => (cents / 100).toFixed(2);
+  const toText = normalize ? formatMoney : (cents: number) => (cents / 100).toFixed(2);
   return {
     key,
     table: () => table,
@@ -395,11 +395,34 @@ function moneyFieldHarness(initialSaved: string) {
           },
           savedText: () => saved,
         },
-        { parse: (typed) => parseMoney(typed) ?? 0, saved: parseMoney(saved) ?? 0, toText, send },
+        { parse: (typed) => parseMoney(typed) ?? 0, saved: parseMoney(saved) ?? 0, toText, send, normalize },
       );
     },
   };
 }
+
+test('the editable This Draw amount returns to currency formatting after committing zero', async () => {
+  const field = moneyFieldHarness('$0.00', true);
+  field.type('0');
+  assert.equal(field.shown(), '0', 'the user can still type into a zero amount');
+  assert.equal(await field.commit(async () => assert.fail('an equivalent amount needs no write')), true);
+  assert.equal(field.shown(), '$0.00');
+  assert.equal(field.draft(), null);
+
+  field.save('$12.34');
+  field.type('0');
+  assert.equal(await field.commit(async (cents) => {
+    assert.equal(cents, 0);
+    field.save('$0.00');
+    return null;
+  }), true);
+  assert.equal(field.shown(), '$0.00');
+
+  field.type('999999');
+  assert.equal(await field.commit(async () => 'Above the approved amount.'), false);
+  assert.equal(field.shown(), '999999');
+  assert.equal(field.draft()?.error, 'Above the approved amount.');
+});
 
 test('typing a newer value while a write is out keeps it pending; it never snaps back or clears the Issue gate', async () => {
   const field = moneyFieldHarness('0.00');
@@ -854,7 +877,7 @@ test('against the server, a refusal by the screen’s own check offers to read t
   assert.equal(offersReload({ ok: false, code: 'contingency_overdraw' }, true), null, 'a server refusal already used the server book');
   assert.equal(offersReload({ ok: true, code: null }, true), null);
   const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
-  assert.match(screen, /setReloadOffer\(offersReload\(outcome, runOptions\.current\.onCommand != null\)\);/);
+  assert.match(screen, /const offer = offersReload\(outcome, runOptions\.current\.onCommand != null\);[\s\S]*setFieldReload\(outcome\.ok \? null : \{ key: fieldKey, offer \}\);[\s\S]*setReloadOffer\(offer\);/);
   assert.match(screen, /\{reloadOffer === 'stale' \? 'Reload' : 'Refresh from server'\}/);
 });
 

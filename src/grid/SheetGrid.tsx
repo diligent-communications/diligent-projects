@@ -360,6 +360,8 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
   useEffect(() => {
     const grid = gridRef.current;
     if (state !== 'ready' || !grid) return;
+    const page = rootRef.current?.closest('.app-shell');
+    const scrollTop = page?.scrollTop;
     // A redraw puts the cell nodes into new places, which drops focus. Put it, and the caret, back afterwards.
     const active = document.activeElement;
     const remade = remadeFocus.current;
@@ -383,9 +385,11 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
       nodes: Object.fromEntries(columns.map((column) => [column.key, [container(row.key, column.key)]])),
     }));
     void within(grid.render({ [SECTION]: gridRows }, { kind: gridRows.length ? 'loaded' : 'loaded-empty' }), GRID_START_LIMIT).then((drawn) => {
+      if (gridRef.current !== grid) return;
       restore();
+      if (page && scrollTop !== undefined && page.scrollTop !== scrollTop) page.scrollTop = scrollTop;
       redrawing.current = false;
-      if (drawn !== true && gridRef.current === grid) {
+      if (drawn !== true) {
         gridRef.current = null;
         try {
           grid.destroy();

@@ -153,7 +153,12 @@ function HeadLine({ title, facts, meta, actions }: { title: ReactNode; facts: Re
 export function StatusBar() {
   const items = useStatusItems();
   const [open, setOpen] = useState<string | null>(null);
+  const [openState, setOpenState] = useState<string | null>(null);
   const shown = items.find((item) => item.key === open) ?? null;
+  const revertedDraw = shown?.key === 'draws' && openState === 'failed' && shown.state === 'saved';
+  useEffect(() => {
+    if (revertedDraw) setOpen(null);
+  }, [revertedDraw]);
   useEffect(() => {
     if (!shown) return undefined;
     const onKey = (event: KeyboardEvent) => {
@@ -164,18 +169,21 @@ export function StatusBar() {
   }, [shown]);
   return (
     <footer className="status-bar" aria-label="Status">
-      {shown ? <StatusDetail item={shown} onClose={() => setOpen(null)} /> : null}
+      {shown && !revertedDraw ? <StatusDetail item={shown} onClose={() => setOpen(null)} /> : null}
       <div className="status-items">
         {items.map((item) => (
           <button
             key={item.key}
             type="button"
             className={`status-item status-${item.tone}`}
-            aria-expanded={open === item.key}
+            aria-expanded={open === item.key && !revertedDraw}
             title={item.detail}
             data-status-item={item.key}
             data-save-state={item.state}
-            onClick={() => setOpen(open === item.key ? null : item.key)}
+            onClick={() => {
+              setOpen(open === item.key ? null : item.key);
+              setOpenState(item.state);
+            }}
           >
             <span className="status-dot" aria-hidden="true" />
             <span className="status-name">{item.name}</span>

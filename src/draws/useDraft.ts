@@ -44,7 +44,7 @@ export type DraftField = {
    * Send the typed value (see `commitDraftField`): newer typing while a write is out is never
    * dropped, and a commit compares against the newest value already sent.
    */
-  commit: <T>(options: CommitOptions<T>) => Promise<void>;
+  commit: <T>(options: CommitOptions<T>) => Promise<boolean>;
 };
 
 export function useDraftField(key: string, savedText: string, stateOf: (text: string) => PendingState | null): DraftField {
