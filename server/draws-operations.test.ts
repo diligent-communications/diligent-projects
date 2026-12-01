@@ -22,10 +22,10 @@ import {
   type ScreenState,
 } from '../src/draws/client.ts';
 import { applyDrawCommand } from '../src/draws/commands.ts';
-import { contingencyLedger } from '../src/draws/engine.ts';
+import { contingencyLedger, type DrawHelperRow, type DrawTotals } from '../src/draws/engine.ts';
 import { syntheticDrawBook } from '../src/draws/fixtures.ts';
-import { sha256HexBytes } from '../src/draws/packet.ts';
-import type { Actor, DrawBook, DrawPacketSnapshot } from '../src/draws/model.ts';
+import { buildDraftPacketPreview, sha256HexBytes } from '../src/draws/packet.ts';
+import type { Actor, ChangeOrder, DrawBook, DrawPacketSnapshot } from '../src/draws/model.ts';
 import { deriveDraft, setQuantity } from '../src/estimate/model.ts';
 import { createDrawsStore, type DrawsStore } from './draws-store.ts';
 import { chargeIdFor, createDrawBook, drawsCommandChange, drawsOperations, drawsStoreFor } from './draws-operations.ts';
@@ -117,6 +117,147 @@ function seeded(): DrawsStore {
   ok(call(store, 'draws.create_book', { requestId: 'create-1', book: syntheticDrawBook() }));
   return store;
 }
+
+test('change orders bill from their own limits and freeze their paperwork across issue, reopen and reissue', () => {
+  const store = seeded();
+  const send = (name: string, input: Record<string, unknown>) => ok(write(store, `draws.${name}`, input));
+  const refuse = (name: string, input: Record<string, unknown>, status: number, code: string) =>
+    failure(write(store, `draws.${name}`, input), status, code);
+  const add = (changeOrderId: string, amountCents: number) => ({
+    changeOrder: { changeOrderId, description: 'Add a side door', amountCents, attributedLineId: 'ln-foundation', costCode: 'SYN-DOOR' },
+  });
+  const approval = (changeOrderId: string) => ({ changeOrderId, approvedBy: 'Synthetic Customer', approvedOn: '2026-11-29' });
+  const bill = (drawId: string, lineId: string, currentCents: number) => ({ drawId, lineId, currentCents });
+  const newDraw = (drawId: string) => {
+    send('create_draft', { drawId });
+    send('set_tax_rate', { drawId, taxRateBps: 825 });
+  };
+  const readDraw = (drawId: string) => ok(call(store, 'draws.get_draw', { drawId })).data as { helperRows: DrawHelperRow[]; totals: DrawTotals };
+  const register = () => (ok(call(store, 'draws.get_book', {})).data as {
+    changeOrders: (ChangeOrder & { billedCents: number; leftToBillCents: number | null })[];
+  }).changeOrders;
+  const packet = (drawId: string) => ok(call(store, 'draws.reprint_packet', { drawId })).data as DrawPacketSnapshot;
+
+  refuse('add_change_order', add('co-1', 0), 422, 'change_order_amount_zero');
+  refuse('add_change_order', add('co-1', -1), 422, 'money_not_whole_cents');
+  refuse('add_change_order', add('ln-foundation', 1), 409, 'change_order_exists');
+  refuse('add_change_order', add('change-orders', 1), 409, 'change_order_exists');
+  send('add_change_order', add('co-draft', 50_000));
+  send('update_change_order', { changeOrderId: 'co-draft', changes: { description: 'Second option', amountCents: 51_000, attributedLineId: null } });
+  assert.deepEqual([register()[0]?.number, register()[0]?.amountCents, register()[0]?.attributedLineId, register()[0]?.leftToBillCents], [null, 51_000, null, null]);
+  send('remove_change_order', { changeOrderId: 'co-draft' });
+  assert.deepEqual(register(), []);
+
+  send('add_change_order', add('co-1', 100_000));
+  newDraw('d1');
+  refuse('set_line_amount', bill('d1', 'co-1', 1), 404, 'unknown_line');
+  for (const approvedOn of ['2026-02-30', '2026-12-02']) {
+    refuse('approve_change_order', { ...approval('co-1'), approvedOn }, 422, 'approval_date_invalid');
+  }
+  const approvalWrite = { ...approval('co-1'), baseRevision: store.read('job-synthetic-1')!.revision, requestId: 'approve-co-1' };
+  const approved = ok(call(store, 'draws.approve_change_order', approvalWrite, agent));
+  assert.deepEqual(approved.book.changeOrders?.[0]?.approval, {
+    approvedBy: 'Synthetic Customer', approvedOn: '2026-11-29', recordedAt: now(), actor: agent, requestId: 'approve-co-1',
+  });
+  assert.equal(approved.book.lines.find((line) => line.lineId === 'co-1')?.categoryId, 'change-orders');
+  refuse('update_change_order', { changeOrderId: 'co-1', changes: { amountCents: 100_001 } }, 409, 'change_order_not_draft');
+  refuse('rename_line', { lineId: 'co-1', label: 'Different' }, 409, 'change_order_row_fixed');
+
+  newDraw('d2');
+  for (const [lineId, limit] of [['ln-foundation', 1_000_000], ['co-1', 100_000]] as const) {
+    refuse('set_line_amount', bill('d1', lineId, limit + 1), 422, 'line_ceiling_exceeded');
+    send('set_line_amount', bill('d2', lineId, limit - (lineId === 'co-1' ? 60_000 : 20_000) + 1));
+  }
+  send('set_line_amount', bill('d1', 'ln-foundation', 20_000));
+  send('set_line_amount', bill('d1', 'co-1', 60_000));
+  refuse('void_change_order', { changeOrderId: 'co-1', reason: 'Synthetic correction' }, 409, 'change_order_billed');
+  send('add_contingency_row', { drawId: 'd1', row: { rowId: 'pool-1', description: 'Add drain', amountCents: 12_000, attributedLineId: 'ln-foundation' } });
+  const d1 = send('issue_draw', { drawId: 'd1' });
+  const d1Invoice = (d1 as WriteResult & { invoice: { invoiceId: string } }).invoice.invoiceId;
+  const first = packet('d1');
+  assert.equal(first.schema, 'draw-packet/v2');
+  assert.deepEqual(first.charges.map((charge) => [charge.kind, charge.amountCents]), [['fixed-price', 20_000], ['change-orders', 60_000], ['contingency', 12_000]]);
+  assert.equal(first.charges.reduce((total, charge) => total + charge.amountCents, 0), first.totals.subtotalCents);
+  assert.deepEqual([first.totals.fixedPrice.approvedCents, first.totals.contractCents, first.totals.taxCents], [4_300_000, 4_900_000, 7_590]);
+  assert.equal(first.changeOrders[0]?.document, null);
+  const frozenFace = ok(billing(store, 'billing.reprint_invoice', { invoiceId: d1Invoice }));
+  const lines = (frozenFace as unknown as { face: Face }).face.lines;
+  assert.deepEqual(lines.map((line) => [line.lineId, line.amountCents]), first.charges.map((charge) => [charge.kind, charge.amountCents]));
+
+  refuse('issue_draw', { drawId: 'd2' }, 422, 'line_ceiling_exceeded');
+  send('set_line_amount', bill('d2', 'ln-foundation', 0));
+  refuse('issue_draw', { drawId: 'd2' }, 422, 'line_ceiling_exceeded');
+  refuse('set_line_amount', bill('d2', 'co-1', 40_001), 422, 'line_ceiling_exceeded');
+  send('set_line_amount', bill('d2', 'co-1', 0));
+  const d2Before = readDraw('d2');
+  const coRow = d2Before.helperRows.find((row) => row.lineId === 'co-1')!;
+  const bidRow = d2Before.helperRows.find((row) => row.lineId === 'ln-foundation')!;
+  assert.deepEqual([coRow.ceilingCents, coRow.priorBilledCents, coRow.unusedAllowanceCents], [100_000, 60_000, 40_000]);
+  assert.deepEqual([bidRow.approvedCents, bidRow.priorBilledCents, bidRow.unusedAllowanceCents], [1_000_000, 20_000, 980_000]);
+  const preview = buildDraftPacketPreview(store.read('job-synthetic-1')!.book, 'd2');
+  assert.equal(preview.schema, 'draw-packet/v2');
+  assert.equal(preview.changeOrders[0]?.remainingCents, coRow.unusedAllowanceCents);
+  assert.deepEqual(preview.charges, [], 'zero amounts are omitted');
+
+  send('add_change_order', add('co-2', 50_000));
+  send('approve_change_order', approval('co-2'));
+  assert.deepEqual(register().map((order) => [order.number, order.billedCents, order.leftToBillCents]), [[1, 60_000, 40_000], [2, 0, 50_000]]);
+  send('set_manual_cost', { lineId: 'co-2', manualCostCents: 0 });
+  refuse('void_change_order', { changeOrderId: 'co-2', reason: 'Synthetic cancellation' }, 409, 'change_order_has_costs');
+  send('set_manual_cost', { lineId: 'co-2', manualCostCents: null });
+  const voidInput = {
+    changeOrderId: 'co-2', reason: 'Synthetic cancellation', baseRevision: store.read('job-synthetic-1')!.revision, requestId: 'void-co-2',
+  };
+  const voided = ok(call(store, 'draws.void_change_order', voidInput));
+  assert.equal(voided.book.lines.some((line) => line.lineId === 'co-2'), false);
+  refuse('add_change_order', add('co-2', 1), 409, 'change_order_exists');
+  send('add_change_order', add('co-3', 25_000));
+  send('approve_change_order', approval('co-3'));
+  assert.deepEqual(register().map((order) => [order.number, order.status]), [[1, 'approved'], [2, 'void'], [3, 'approved']]);
+  const voidReplay = ok(call(store, 'draws.void_change_order', voidInput));
+  const approvalReplay = ok(call(store, 'draws.approve_change_order', approvalWrite, agent));
+  assert.equal(voidReplay.replayed, true);
+  assert.deepEqual(voidReplay.book, voided.book);
+  assert.equal(approvalReplay.replayed, true);
+  assert.deepEqual(approvalReplay.book, approved.book);
+
+  const document = { fileName: 'signed-synthetic.txt', mediaType: 'text/plain' };
+  const bytes = Buffer.from('Synthetic signed copy');
+  const documentInput = { changeOrderId: 'co-1', document, documentBase64: bytes.toString('base64') };
+  send('attach_change_order_document', documentInput);
+  refuse('attach_change_order_document', documentInput, 409, 'change_order_document_exists');
+  const copy = ok(call(store, 'draws.read_change_order_document', { changeOrderId: 'co-1' })).data as { bytesBase64: string; sha256: string };
+  assert.equal(copy.bytesBase64, documentInput.documentBase64);
+  assert.equal(copy.sha256, sha256HexBytes(bytes));
+  send('mark_line_done', { lineId: 'ln-foundation', done: true });
+  send('set_line_amount', bill('d2', 'co-1', 35_000));
+  const second = send('issue_draw', { drawId: 'd2' });
+  const d2Invoice = (second as WriteResult & { invoice: { invoiceId: string } }).invoice.invoiceId;
+  const d2Packet = packet('d2');
+  assert.equal(d2Packet.schema, 'draw-packet/v2');
+  assert.deepEqual(d2Packet.changeOrders.map((order) => order.number), [1, 3]);
+  assert.deepEqual(d2Packet.changeOrders[0]?.document, { fileName: document.fileName, sha256: copy.sha256 });
+  assert.equal(d2Packet.totals.contractCents, 4_925_000);
+  assert.deepEqual(packet('d1'), first);
+  assert.deepEqual(ok(billing(store, 'billing.reprint_invoice', { invoiceId: d1Invoice })), frozenFace);
+
+  const d2Face = (ok(billing(store, 'billing.reprint_invoice', { invoiceId: d2Invoice })) as unknown as { face: Face }).face;
+  ok(voidInvoice(store, d2Invoice, 'void-d2'));
+  const reopened = send('reopen_draw', { drawId: 'd2' });
+  assert.equal(register()[0]?.leftToBillCents, 40_000, 'reopened amounts stop counting as prior');
+  const reopenedPreview = buildDraftPacketPreview(reopened.book, 'd2');
+  assert.equal(readDraw('d2').totals.subtotalCents, 35_000);
+  assert.equal(reopenedPreview.totals.subtotalCents, 35_000);
+  send('set_line_amount', bill('d2', 'co-1', 30_000));
+  send('issue_draw', { drawId: 'd2' });
+  const reissued = packet('d2');
+  assert.equal(reissued.schema, 'draw-packet/v2');
+  assert.deepEqual(reissued.changeOrders.map((order) => order.changeOrderId), d2Packet.changeOrders.map((order) => order.changeOrderId));
+  assert.deepEqual(reissued.groups, d2Packet.groups);
+  assert.equal(reissued.drawNumber, d2Packet.drawNumber);
+  assert.equal(register().length, 3);
+  assert.deepEqual((ok(billing(store, 'billing.reprint_invoice', { invoiceId: d2Invoice })) as unknown as { face: Face }).face, d2Face);
+});
 
 test('the catalog follows the shared conventions: names, MCP tools, input schemas, app places', () => {
   const names = drawsOperations.map((operation) => operation.name);

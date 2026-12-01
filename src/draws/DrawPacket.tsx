@@ -6,7 +6,7 @@
  * `supporting` prints it under a Draw invoice: one heading ("Progress Draw N, supporting packet") and no wording that
  * implies a payment balance, because the invoice above it carries the charge.
  */
-import { formatMoney, formatRate } from './model.ts';
+import { checkedSum, drawChargeLabels, formatMoney, formatRate } from './model.ts';
 import { approvedContingencyText, packetIssueDateText, remainingContingencyText, type DrawPacketView } from './packet.ts';
 
 export function DrawPacket({ packet, preview = false, supporting = false }: { packet: DrawPacketView; preview?: boolean; supporting?: boolean }) {
@@ -42,6 +42,12 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
             <dt>Fixed-price contract</dt>
             <dd>{formatMoney(totals.fixedPrice.approvedCents)}</dd>
           </div>
+          {packet.schema === 'draw-packet/v2' && packet.changeOrders.length > 0 ? (
+            <div>
+              <dt>Approved change orders</dt>
+              <dd>{formatMoney(checkedSum(packet.changeOrders.map((order) => order.approvedCents)))}</dd>
+            </div>
+          ) : null}
           <div>
             <dt>{contingency.label} approved</dt>
             <dd>{approvedContingencyText(packet)}</dd>
@@ -115,6 +121,38 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
         </table>
       </div>
 
+      {packet.schema === 'draw-packet/v2' && packet.changeOrders.length > 0 ? (
+        <div className="draws-table-wrap">
+          <table className="draws-table packet-lines">
+            <caption>Change orders</caption>
+            <thead>
+              <tr>
+                <th scope="col" className="col-item">Item</th>
+                <th scope="col" className="draws-num">Approved</th>
+                <th scope="col" className="draws-num">Prior</th>
+                <th scope="col" className="draws-num">This Draw</th>
+                <th scope="col" className="draws-num">Remaining</th>
+              </tr>
+            </thead>
+            <tbody>
+              {packet.changeOrders.map((order) => (
+                <tr key={order.changeOrderId} className="draws-line-row" data-line-id={order.changeOrderId}>
+                  <th scope="row" className="col-item" data-label="Item">
+                    CO {order.number} · {order.description}
+                    <br />
+                    <span className="draws-meta">{order.approvedBy} · {order.approvedOn}</span>
+                  </th>
+                  <td className="draws-num" data-label="Approved">{formatMoney(order.approvedCents)}</td>
+                  <td className="draws-num" data-label="Prior">{formatMoney(order.priorCents)}</td>
+                  <td className="draws-num" data-label="This Draw">{formatMoney(order.currentCents)}</td>
+                  <td className="draws-num" data-label="Remaining">{formatMoney(order.remainingCents)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+
       <section className="packet-contingency" aria-label={contingency.label}>
         <h3>{contingency.label}</h3>
         {contingency.rows.length === 0 ? (
@@ -154,14 +192,23 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
       </section>
 
       <dl className="draw-totals packet-due">
-        <div>
-          <dt>Fixed-price lines this Draw</dt>
-          <dd>{formatMoney(totals.fixedPriceCurrentCents)}</dd>
-        </div>
-        <div>
-          <dt>{contingency.label} this Draw</dt>
-          <dd>{formatMoney(totals.contingencyCurrentCents)}</dd>
-        </div>
+        {packet.schema === 'draw-packet/v2' ? packet.charges.map((charge) => (
+          <div key={charge.kind}>
+            <dt>{charge.kind === 'contingency' ? contingency.label : drawChargeLabels[charge.kind]}</dt>
+            <dd>{formatMoney(charge.amountCents)}</dd>
+          </div>
+        )) : (
+          <>
+            <div>
+              <dt>Fixed-price lines this Draw</dt>
+              <dd>{formatMoney(totals.fixedPriceCurrentCents)}</dd>
+            </div>
+            <div>
+              <dt>{contingency.label} this Draw</dt>
+              <dd>{formatMoney(totals.contingencyCurrentCents)}</dd>
+            </div>
+          </>
+        )}
         <div>
           <dt>Before tax</dt>
           <dd>{formatMoney(totals.subtotalCents)}</dd>
@@ -171,7 +218,7 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
           <dd>{totals.taxCents == null ? 'Choose tax rate' : formatMoney(totals.taxCents)}</dd>
         </div>
         <div className="is-total">
-          <dt>{supporting ? 'This Draw' : 'Amount due this Draw'}</dt>
+          <dt>{supporting || packet.schema === 'draw-packet/v2' ? 'This Draw' : 'Amount due this Draw'}</dt>
           <dd>{totals.customerChargeCents == null ? 'Not ready' : formatMoney(totals.customerChargeCents)}</dd>
         </div>
       </dl>

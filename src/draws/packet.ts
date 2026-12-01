@@ -5,9 +5,13 @@ import {
   findDraw,
   issueBlockers,
   issuedDraws,
+  lineCeilingCents,
   priorBilledCents,
 } from './engine.ts';
-import { checkedAdd, checkedSum, checkIssueDate, DrawsError, formatMoney, localBusinessDate, type Actor, type DrawBook, type DrawPacketSnapshot, type PacketGroup } from './model.ts';
+import {
+  checkedAdd, checkedSum, checkIssueDate, DrawsError, formatMoney, localBusinessDate,
+  type Actor, type DrawBook, type DrawPacketSnapshot, type DrawPacketVersion, type PacketChangeOrder, type PacketGroup,
+} from './model.ts';
 
 export { checkedAdd, checkedSum };
 
@@ -138,11 +142,14 @@ export type PacketMeta = {
  * What a packet shows. An issued packet always has a tax rate, totals and a digest; a draft preview
  * may not have a tax rate yet, so its tax and customer charge can be missing (never shown as $0).
  */
-export type DrawPacketView = Omit<DrawPacketSnapshot, 'taxRateBps' | 'totals' | 'digest'> & {
+type PacketViewFields = Omit<DrawPacketSnapshot, 'schema' | 'taxRateBps' | 'totals' | 'digest'> & {
   taxRateBps: number | null;
   totals: Omit<DrawPacketSnapshot['totals'], 'taxCents' | 'customerChargeCents'> & { taxCents: number | null; customerChargeCents: number | null };
   digest: string | null;
 };
+
+export type DrawPacketView = DrawPacketVersion & PacketViewFields;
+type PacketVersion2 = Extract<DrawPacketVersion, { schema: 'draw-packet/v2' }>;
 
 /** Text for the approved Contingency amount on a packet: "Not funded" when the pool was not funded (draft or issued). */
 export function approvedContingencyText(packet: Pick<DrawPacketView, 'poolFunded' | 'contingency'>): string {
@@ -163,27 +170,44 @@ export function packetIssueDateText(packet: Pick<DrawPacketView, 'issueDate'>): 
  * The one packet builder. Issue freezes its result; the draft preview shows the same figures before
  * issue, so the owner checks exactly what the customer will see.
  */
-export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta): Omit<DrawPacketView, 'digest'> {
+export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta): PacketVersion2 & Omit<PacketViewFields, 'digest'> {
   const draw = findDraw(book, drawId);
   const lines = book.lines.map((line) => {
     const prior = priorBilledCents(book, line.lineId, meta.drawNumber);
     const current = entryCents(draw, line.lineId);
     return {
       lineId: line.lineId,
+      changeOrderId: line.changeOrderId,
       categoryId: line.categoryId,
       label: line.label,
       approvedCents: line.approvedCents,
       priorCents: prior,
       currentCents: current,
-      remainingCents: line.approvedCents - checkedAdd(prior, current),
+      remainingCents: lineCeilingCents(book, line) - checkedAdd(prior, current),
       done: line.done,
     };
   });
-  const groups: PacketGroup[] = groupLinesForPacket(book, lines).map((group) => ({
+  const estimateLines = lines.filter((line) => !line.changeOrderId);
+  const groups: PacketGroup[] = groupLinesForPacket(book, estimateLines).map((group) => ({
     categoryId: group.categoryId,
     heading: group.heading,
-    lines: group.lines.map(({ categoryId: _category, ...line }) => line),
+    lines: group.lines.map(({ categoryId: _category, changeOrderId: _order, ...line }) => line),
   }));
+  const changeOrders: PacketChangeOrder[] = [];
+  for (const order of book.changeOrders ?? []) {
+    if (order.status !== 'approved') continue;
+    const line = lines.find((row) => row.changeOrderId === order.changeOrderId);
+    if (!line) throw new DrawsError('unknown_line', { lineId: order.changeOrderId });
+    const { approvedBy, approvedOn } = order.approval;
+    const { approvedCents, priorCents, currentCents, remainingCents } = line;
+    changeOrders.push({
+      changeOrderId: order.changeOrderId, number: order.number, description: order.description, pricing: order.pricing,
+      approvedBy, approvedOn, document: order.document ? { fileName: order.document.fileName, sha256: order.document.sha256 } : null,
+      attributedLineId: order.attributedLineId, costCode: order.costCode,
+      approvedCents, priorCents, currentCents, remainingCents,
+    });
+  }
+  changeOrders.sort((a, b) => a.number - b.number);
   const ledger = contingencyLedger(book);
   const priorIssuedContingency = checkedSum(
     issuedDraws(book)
@@ -193,16 +217,16 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
   const totals = drawTotals(book, drawId);
   const funded = ledger.fundedCents ?? 0;
   const fixedPrice = {
-    approvedCents: checkedSum(lines.map((line) => line.approvedCents)),
-    priorCents: checkedSum(lines.map((line) => line.priorCents)),
-    currentCents: checkedSum(lines.map((line) => line.currentCents)),
-    remainingCents: checkedSum(lines.map((line) => line.remainingCents)),
+    approvedCents: checkedSum(estimateLines.map((line) => line.approvedCents)),
+    priorCents: checkedSum(estimateLines.map((line) => line.priorCents)),
+    currentCents: checkedSum(estimateLines.map((line) => line.currentCents)),
+    remainingCents: checkedSum(estimateLines.map((line) => line.remainingCents)),
   };
-  const contractCents = checkedAdd(fixedPrice.approvedCents, funded);
-  const priorBilled = checkedAdd(fixedPrice.priorCents, priorIssuedContingency);
+  const contractCents = checkedAdd(fixedPrice.approvedCents, checkedSum(changeOrders.map((order) => order.approvedCents)), funded);
+  const priorBilled = checkedAdd(fixedPrice.priorCents, checkedSum(changeOrders.map((order) => order.priorCents)), priorIssuedContingency);
   const billedToDate = checkedAdd(priorBilled, totals.subtotalCents);
   return {
-    schema: 'draw-packet/v1',
+    schema: 'draw-packet/v2',
     jobId: book.jobId,
     customerLabel: book.customerLabel,
     jobLabel: book.jobLabel,
@@ -213,6 +237,8 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
     issueDate: meta.issueDate,
     taxRateBps: draw.taxRateBps,
     groups,
+    changeOrders,
+    charges: totals.charges,
     poolFunded: ledger.fundedCents != null,
     contingency: {
       label: book.contingency.label,
@@ -245,10 +271,10 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
 }
 
 /** Build the customer-visible facts for a draft as they stand now, including its digest. */
-export function buildPacketSnapshot(book: DrawBook, drawId: string, meta: PacketMeta): DrawPacketSnapshot {
+export function buildPacketSnapshot(book: DrawBook, drawId: string, meta: PacketMeta): DrawPacketSnapshot & PacketVersion2 {
   const view = buildDrawPacket(book, drawId, meta);
   if (view.taxRateBps == null || view.totals.taxCents == null || view.totals.customerChargeCents == null) throw new DrawsError('tax_rate_missing');
-  const content: Omit<DrawPacketSnapshot, 'digest'> = {
+  const content = {
     ...view,
     taxRateBps: view.taxRateBps,
     totals: { ...view.totals, taxCents: view.totals.taxCents, customerChargeCents: view.totals.customerChargeCents },

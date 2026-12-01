@@ -18,6 +18,16 @@ import {
 import { DrawsError, type Actor, type BillDocument, type ContingencyRow, type DrawBook } from './model.ts';
 import { issueDraw } from './packet.ts';
 import {
+  addChangeOrder,
+  approveChangeOrder,
+  attachChangeOrderDocument,
+  removeChangeOrder,
+  updateChangeOrder,
+  voidChangeOrder,
+  type ChangeOrderChanges,
+  type ChangeOrderInput,
+} from './change-orders.ts';
+import {
   attachBill,
   attachBillDocument,
   detachBill,
@@ -48,6 +58,12 @@ export type DrawCommand =
   | { type: 'fund_contingency'; fundedCents: number | null }
   | { type: 'add_contingency_row'; drawId: string; row: ContingencyRow }
   | { type: 'remove_contingency_row'; drawId: string; rowId: string }
+  | { type: 'add_change_order'; changeOrder: ChangeOrderInput }
+  | { type: 'update_change_order'; changeOrderId: string; changes: ChangeOrderChanges }
+  | { type: 'remove_change_order'; changeOrderId: string }
+  | { type: 'approve_change_order'; changeOrderId: string; approvedBy: string; approvedOn: string }
+  | { type: 'void_change_order'; changeOrderId: string; reason: string }
+  | { type: 'attach_change_order_document'; changeOrderId: string; document: BillDocument }
   | { type: 'register_bill'; bill: BillInput; source: 'synthetic_feed' | 'manual_upload' }
   | { type: 'attach_bill'; billId: string; lineId: string }
   | { type: 'reassign_bill'; billId: string; lineId: string }
@@ -80,6 +96,12 @@ export const drawCommandTypes: readonly DrawCommandType[] = [
   'fund_contingency',
   'add_contingency_row',
   'remove_contingency_row',
+  'add_change_order',
+  'update_change_order',
+  'remove_change_order',
+  'approve_change_order',
+  'void_change_order',
+  'attach_change_order_document',
   'register_bill',
   'attach_bill',
   'reassign_bill',
@@ -92,7 +114,7 @@ export const drawCommandTypes: readonly DrawCommandType[] = [
   'reopen_draw',
 ];
 
-/** Facts the caller supplies for a command that needs them (only `issue_draw` today). */
+/** Facts the caller supplies to record issue, approval or void. */
 export type CommandContext = {
   actor: Actor;
   requestId: string;
@@ -140,6 +162,18 @@ function applyUnchecked(book: DrawBook, command: DrawCommand, context: CommandCo
       return addContingencyRow(book, command.drawId, command.row);
     case 'remove_contingency_row':
       return removeContingencyRow(book, command.drawId, command.rowId);
+    case 'add_change_order':
+      return addChangeOrder(book, command.changeOrder);
+    case 'update_change_order':
+      return updateChangeOrder(book, command.changeOrderId, command.changes);
+    case 'remove_change_order':
+      return removeChangeOrder(book, command.changeOrderId);
+    case 'approve_change_order':
+      return approveChangeOrder(book, command.changeOrderId, command.approvedBy, command.approvedOn, context);
+    case 'void_change_order':
+      return voidChangeOrder(book, command.changeOrderId, command.reason, context);
+    case 'attach_change_order_document':
+      return attachChangeOrderDocument(book, command.changeOrderId, command.document);
     case 'register_bill':
       return registerBill(book, command.bill, command.source);
     case 'attach_bill':
@@ -193,6 +227,11 @@ export function parseDrawCommand(value: unknown): DrawCommand {
     rename_line: ['lineId', 'label'],
     add_contingency_row: ['drawId'],
     remove_contingency_row: ['drawId', 'rowId'],
+    update_change_order: ['changeOrderId'],
+    remove_change_order: ['changeOrderId'],
+    approve_change_order: ['changeOrderId', 'approvedBy', 'approvedOn'],
+    void_change_order: ['changeOrderId', 'reason'],
+    attach_change_order_document: ['changeOrderId'],
     attach_bill: ['billId', 'lineId'],
     reassign_bill: ['billId', 'lineId'],
     reject_bill_match: ['billId', 'lineId'],
@@ -227,10 +266,13 @@ export function parseDrawCommand(value: unknown): DrawCommand {
   if (type === 'add_contingency_row' && (!record.row || typeof record.row !== 'object')) {
     throw new DrawsError('command_field_invalid', { field: 'row' });
   }
-  if (type === 'update_bill' && (!record.changes || typeof record.changes !== 'object' || Array.isArray(record.changes))) {
+  if (type === 'add_change_order' && (!record.changeOrder || typeof record.changeOrder !== 'object' || Array.isArray(record.changeOrder))) {
+    throw new DrawsError('command_field_invalid', { field: 'changeOrder' });
+  }
+  if ((type === 'update_bill' || type === 'update_change_order') && (!record.changes || typeof record.changes !== 'object' || Array.isArray(record.changes))) {
     throw new DrawsError('command_field_invalid', { field: 'changes' });
   }
-  if (type === 'attach_bill_document' && (!record.document || typeof record.document !== 'object' || Array.isArray(record.document))) {
+  if ((type === 'attach_bill_document' || type === 'attach_change_order_document') && (!record.document || typeof record.document !== 'object' || Array.isArray(record.document))) {
     throw new DrawsError('command_field_invalid', { field: 'document' });
   }
   if (type === 'register_bill') {
