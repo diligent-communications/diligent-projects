@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { BillingError, defaultNextNumber, defaultPrefix, invoiceNumberText, type Actor, type BillingSettings, type Customer, type Invoice } from '../src/billing/model.ts';
+import { defaultWaivers } from '../src/billing/waiver.ts';
 import { ownTable, ownValue } from './draws-store.ts';
 import type { JobStore } from './job-store.ts';
 
@@ -45,7 +46,7 @@ export type BillingStore = {
 };
 
 export function defaultSettings(): BillingSettings {
-  return { revision: 1, prefix: defaultPrefix, nextNumber: defaultNextNumber, business: { name: '', address: '', phone: '', email: '' } };
+  return { revision: 1, prefix: defaultPrefix, nextNumber: defaultNextNumber, business: { name: '', address: '', phone: '', email: '' }, waivers: { ...defaultWaivers } };
 }
 
 function emptyDatabase(): BillingDatabase {
@@ -95,7 +96,7 @@ export function createBillingStore(directory: string): BillingStore {
     const database = parsed as unknown as BillingDatabase;
     return {
       schema: 'billing-store/v1',
-      settings: database.settings,
+      settings: { ...database.settings, waivers: { ...defaultWaivers, ...database.settings.waivers } },
       customers: ownTable(database.customers),
       invoices: ownTable(database.invoices),
       requests: ownTable(database.requests),

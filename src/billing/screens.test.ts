@@ -181,6 +181,17 @@ test('the Draw kind of the face has a job site block and the supporting packet (
   assert.deepEqual(face.lines.map((line) => line.lineId), ['fixed-price', 'contingency']);
 });
 
+test('a frozen waiver follows the supporting packet and carries VOID on a void reprint', async () => {
+  const { InvoiceFace, printableFromFrozen } = await load<FaceModule>('/src/billing/InvoiceFace.tsx');
+  const { fixtureDrawFace } = await load<FixtureModule>('/src/billing/face-fixture.ts');
+  const { buildDrawWaiver, defaultWaivers } = await load<typeof import('./waiver.ts')>('/src/billing/waiver.ts');
+  const face = fixtureDrawFace();
+  face.waiver = buildDrawWaiver(face, { ...defaultWaivers, progressText: 'Synthetic wording for {invoiceNumber}.', signerName: 'Sample Signer' });
+  const html = renderToStaticMarkup(createElement(InvoiceFace, { face: printableFromFrozen(face), voided: true }));
+  assert.match(html, /class="invoice-packet".*class="invoice-waiver".*data-waiver-void-mark="">VOID/s);
+  assert.match(text(html), /Amount \$13,044\.13 Through date .* Sample Signer Signature Date/);
+});
+
 type DisplayModule = typeof import('./display.ts');
 type InvoiceScreenModule = typeof import('./InvoiceScreen.tsx');
 type DrawsScreenModule = typeof import('../draws/DrawsScreen.tsx');

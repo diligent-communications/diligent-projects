@@ -1,5 +1,5 @@
 /**
- * Settings: rows of label, value and control under two small headings, "Invoice numbers" and "Printed on invoices".
+ * Settings: rows of label, value and control under section headings.
  * The next invoice number previews as it will print. A refused value shows on its own row. "Saved" goes to the footer.
  */
 import { useEffect, useState, type ReactNode } from 'react';
@@ -7,6 +7,7 @@ import { BillingHeader } from './BillingChrome.tsx';
 import { nextNumberPreview } from './display.ts';
 import { readBilling, type BillingWriter, type SettingsView } from './http-transport.ts';
 import { limits, prefixPattern, type Business } from './model.ts';
+import { waiverSignerLimit, waiverTextLimit, type WaiverSettings } from './waiver.ts';
 import { ReadGate, useBillingRead } from './ReadGate.tsx';
 import { useDocumentTitle } from '../ui/document-title.ts';
 import { removeStatusItem, setStatusItem } from '../shell/status.ts';
@@ -68,6 +69,7 @@ function SettingsForm({ settings, send, justSaved, onSaved, onReload }: { settin
   const [prefix, setPrefix] = useState(settings.prefix);
   const [nextNumber, setNextNumber] = useState(String(settings.nextNumber));
   const [business, setBusiness] = useState<Business>(settings.business);
+  const [waivers, setWaivers] = useState<WaiverSettings>(settings.waivers);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<{ field: Field; message: string; stale: boolean } | null>(null);
   const [saved, setSaved] = useState(justSaved);
@@ -75,7 +77,8 @@ function SettingsForm({ settings, send, justSaved, onSaved, onReload }: { settin
   const nextValue = /^\d+$/.test(nextNumber.trim()) ? Number(nextNumber.trim()) : null;
   const prefixOk = prefixPattern.test(prefix);
   const nextText = nextInvoiceText(prefix, nextNumber, problem?.field === 'prefix' || problem?.field === 'nextNumber');
-  const changed = prefix !== settings.prefix || nextValue !== settings.nextNumber || (Object.keys(business) as (keyof Business)[]).some((key) => business[key] !== settings.business[key]);
+  const waiversChanged = (Object.keys(waivers) as (keyof WaiverSettings)[]).some((key) => waivers[key] !== settings.waivers[key]);
+  const changed = waiversChanged || prefix !== settings.prefix || nextValue !== settings.nextNumber || (Object.keys(business) as (keyof Business)[]).some((key) => business[key] !== settings.business[key]);
   const edited = () => {
     setSaved(false);
     setProblem((current) => (current?.stale ? current : null));
@@ -83,6 +86,11 @@ function SettingsForm({ settings, send, justSaved, onSaved, onReload }: { settin
   const edit = (key: keyof Business) => (event: { target: { value: string } }) => {
     edited();
     setBusiness((current) => ({ ...current, [key]: event.target.value }));
+  };
+
+  const editWaiver = (key: keyof WaiverSettings) => (event: { target: { value: string } }) => {
+    edited();
+    setWaivers((current) => ({ ...current, [key]: event.target.value }));
   };
 
   // The footer says whether these settings are saved; the page keeps only what needs a choice.
@@ -106,6 +114,7 @@ function SettingsForm({ settings, send, justSaved, onSaved, onReload }: { settin
     setBusy(true);
     setProblem(null);
     const input: Record<string, unknown> = { baseRevision: settings.revision, business };
+    if (waiversChanged) input.waivers = waivers;
     if (prefix !== settings.prefix) input.prefix = prefix;
     if (nextValue !== settings.nextNumber) input.nextNumber = nextValue;
     const outcome = await send<SettingsView>('update_settings', input);
@@ -148,6 +157,20 @@ function SettingsForm({ settings, send, justSaved, onSaved, onReload }: { settin
       </Row>
       <Row id="business-email" label="Email">
         <input id="setting-business-email" value={business.email} maxLength={200} inputMode="email" onChange={edit('email')} />
+      </Row>
+
+      <h2 className="section-head">Lien waivers</h2>
+      <Row id="progress-waiver" label="Progress waiver wording">
+        <textarea id="setting-progress-waiver" value={waivers.progressText} maxLength={waiverTextLimit} rows={3} onChange={editWaiver('progressText')} />
+      </Row>
+      <Row id="final-waiver" label="Final waiver wording">
+        <textarea id="setting-final-waiver" value={waivers.finalText} maxLength={waiverTextLimit} rows={3} onChange={editWaiver('finalText')} />
+      </Row>
+      <Row id="signer-name" label="Signer name">
+        <input id="setting-signer-name" value={waivers.signerName} maxLength={waiverSignerLimit} onChange={editWaiver('signerName')} />
+      </Row>
+      <Row id="signer-title" label="Signer title">
+        <input id="setting-signer-title" value={waivers.signerTitle} maxLength={waiverSignerLimit} onChange={editWaiver('signerTitle')} />
       </Row>
 
       <div className="form-actions">

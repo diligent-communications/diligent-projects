@@ -200,21 +200,21 @@ Billing is Projects-wide, not per job: one invoice number series, Billing custom
 
 | Operation | Access | In the app | HTTP API | CLI | MCP tool |
 | --- | --- | --- | --- | --- | --- |
-| `billing.get_settings` | read | Settings | `POST /api/operations/billing.get_settings` | `projects billing.get_settings` | `billing_get_settings` |
-| `billing.update_settings` | write | Settings: Save settings | `POST /api/operations/billing.update_settings` | `projects billing.update_settings` | `billing_update_settings` |
+| `billing.get_settings` | read | Settings, including lien waiver wording and signer | `POST /api/operations/billing.get_settings` | `projects billing.get_settings` | `billing_get_settings` |
+| `billing.update_settings` | write | Settings: Save settings, including optional `waivers { progressText?, finalText?, signerName?, signerTitle? }` | `POST /api/operations/billing.update_settings` | `projects billing.update_settings` | `billing_update_settings` |
 | `billing.list_customers` | read | Customers; the Customer picker on a draft; the Bill to picker in Draws | `POST /api/operations/billing.list_customers` | `projects billing.list_customers` | `billing_list_customers` |
 | `billing.get_customer` | read | Customers: a customer's pane | `POST /api/operations/billing.get_customer` | `projects billing.get_customer` | `billing_get_customer` |
 | `billing.create_customer` | write | Customers: New customer in the header line; New customer… on a draft | `POST /api/operations/billing.create_customer` | `projects billing.create_customer` | `billing_create_customer` |
 | `billing.update_customer` | write | Customers: a customer's name opens it in the pane; Save customer | `POST /api/operations/billing.update_customer` | `projects billing.update_customer` | `billing_update_customer` |
 | `billing.list_invoices` | read | Invoices; the Bill to default in Draws | `POST /api/operations/billing.list_invoices` | `projects billing.list_invoices` | `billing_list_invoices` |
-| `billing.get_invoice` | read | An invoice: Edit and Preview of a draft, the face of an issued or void invoice | `POST /api/operations/billing.get_invoice` | `projects billing.get_invoice` | `billing_get_invoice` |
+| `billing.get_invoice` | read | An invoice: Edit and Preview of a draft, the face of an issued or void invoice with its waiver when present | `POST /api/operations/billing.get_invoice` | `projects billing.get_invoice` | `billing_get_invoice` |
 | `billing.create_invoice` | write | Invoices: New invoice; a void invoice: Create corrected invoice | `POST /api/operations/billing.create_invoice` | `projects billing.create_invoice` | `billing_create_invoice` |
 | `billing.update_invoice` | write | Invoice draft: Customer, Job, Tax rate %, Memo | `POST /api/operations/billing.update_invoice` | `projects billing.update_invoice` | `billing_update_invoice` |
 | `billing.put_invoice_line` | write | Invoice draft: the lines' Description and Amount, and the add row's Add line | `POST /api/operations/billing.put_invoice_line` | `projects billing.put_invoice_line` | `billing_put_invoice_line` |
 | `billing.remove_invoice_line` | write | Invoice draft: Remove on a line | `POST /api/operations/billing.remove_invoice_line` | `projects billing.remove_invoice_line` | `billing_remove_invoice_line` |
 | `billing.remove_invoice` | write | Invoice draft: Delete draft… in the header line, then Delete draft | `POST /api/operations/billing.remove_invoice` | `projects billing.remove_invoice` | `billing_remove_invoice` |
 | `billing.issue_invoice` | write | Invoice draft: Issue invoice… in the header line, then Confirm | `POST /api/operations/billing.issue_invoice` | `projects billing.issue_invoice` | `billing_issue_invoice` |
-| `billing.reprint_invoice` | read | An issued or void invoice: its face and Print; Draws: an issued Draw's Invoice | `POST /api/operations/billing.reprint_invoice` | `projects billing.reprint_invoice` | `billing_reprint_invoice` |
+| `billing.reprint_invoice` | read | An issued or void invoice: its face and Print, including its waiver when present; Draws: an issued Draw's Invoice | `POST /api/operations/billing.reprint_invoice` | `projects billing.reprint_invoice` | `billing_reprint_invoice` |
 | `billing.void_invoice` | write | An issued invoice: Void invoice…, a reason, then Void invoice | `POST /api/operations/billing.void_invoice` | `projects billing.void_invoice` | `billing_void_invoice` |
 | `billing.history` | read | Agents only for now | `POST /api/operations/billing.history` | `projects billing.history` | `billing_history` |
 
