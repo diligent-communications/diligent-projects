@@ -151,6 +151,13 @@ test('review 2: an unadded or refused Contingency row and a refused funding chan
   assert.deepEqual(pendingForDraw(helperOnly, 'd1'), {});
 });
 
+test('a phone Contingency add row has its own Add button, and the wide sheet keeps one too', () => {
+  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
+  assert.match(screen, /const addButton = \(place: string\) => \(\s*<button key=\{place\} type="button" className="button button-plain draws-cell-button" disabled=\{context\.busy\} onClick=\{context\.add\}>Add<\/button>\s*\);/);
+  assert.match(screen, /className="row-narrow">\s*\{addButton\('phone'\)\}/);
+  assert.match(screen, /done: <div className="cell">\{addButton\('wide'\)\}<\/div>/);
+});
+
 test('review 3: writes run one at a time, a repeat of a running write is not sent twice, and the counter does not clear early', async () => {
   const counts: number[] = [];
   const queue = createCommandQueue((count) => counts.push(count));

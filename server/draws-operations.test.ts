@@ -25,7 +25,7 @@ import { applyDrawCommand } from '../src/draws/commands.ts';
 import { contingencyLedger, type DrawHelperRow, type DrawTotals } from '../src/draws/engine.ts';
 import { syntheticDrawBook } from '../src/draws/fixtures.ts';
 import { buildDraftPacketPreview, sha256HexBytes } from '../src/draws/packet.ts';
-import type { Actor, ChangeOrder, DrawBook, DrawPacketSnapshot } from '../src/draws/model.ts';
+import { formatMoney, type Actor, type ChangeOrder, type DrawBook, type DrawPacketSnapshot } from '../src/draws/model.ts';
 import { deriveDraft, setQuantity } from '../src/estimate/model.ts';
 import { createDrawsStore, type DrawsStore } from './draws-store.ts';
 import { chargeIdFor, createDrawBook, drawsCommandChange, drawsOperations, drawsStoreFor } from './draws-operations.ts';
@@ -1000,7 +1000,8 @@ test('reaccept protects a billed line after its invoice is voided and its reopen
   const run = (name: string, input: Record<string, unknown>) =>
     runOperation(jobs, name, { jobId, ...input }, agent, now, () => '2026-11-30');
   const accepted = ok(run('estimate.accept', { requestId: 'accept' }));
-  const approvedCents = accepted.book.lines.find((line) => line.lineId === lineId)!.approvedCents;
+  const acceptedLine = accepted.book.lines.find((line) => line.lineId === lineId)!;
+  const approvedCents = acceptedLine.approvedCents;
   let baseRevision = accepted.revision;
   const drawId = 'draw-1';
   const writeDraw = (op: string, input: Record<string, unknown> = {}) => {
@@ -1021,6 +1022,8 @@ test('reaccept protects a billed line after its invoice is voided and its reopen
   ok(run('estimate.unlock', { baseRevision, requestId: 'unlock', reason: 'Synthetic amendment' }));
   ok(run('estimate.set_quantity', { baseRevision: 1, requestId: 'amend', lineId, quantity: 99 }));
   const refused = failure(run('estimate.accept', { requestId: 'reaccept', estimateRevision: 2 }), 409, 'estimate_line_billed');
+  assert.equal(refused.message, `${acceptedLine.label} already has billing. Keep its approved amount at ${formatMoney(approvedCents)} before accepting again.`);
+  assert.equal(refused.code, 'estimate_line_billed');
   assert.deepEqual(refused.details, { lineId, approvedCents });
   const after = (ok(run('draws.get_book', {})).data as { book: DrawBook }).book;
   assert.equal(after.lines.find((line) => line.lineId === lineId)?.approvedCents, approvedCents);
