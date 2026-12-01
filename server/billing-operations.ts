@@ -713,6 +713,7 @@ const listInvoices = readOperation(
           customerName: face?.billTo.name ?? (customerId ? ownValue(database.customers, customerId)?.name ?? null : null),
           jobId: face ? face.job?.jobId ?? null : invoice.draft.jobId,
           drawNumber: invoice.kind === 'draw' ? invoice.source?.drawNumber ?? face?.drawNumber ?? null : null,
+          ...(face?.packet?.final ? { final: true } : {}),
           totalCents: view.totals.totalCents,
           replacesInvoiceId: invoice.replacesInvoiceId,
           replacesNumber: view.replacesNumber,

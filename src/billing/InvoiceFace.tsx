@@ -69,6 +69,7 @@ export function InvoiceFace({ face, voided = false, digest = null }: { face: Pri
   const preview = face.number === null;
   const rows = totalsRows(face);
   const drawNumber = face.kind === 'draw' ? face.drawNumber ?? null : null;
+  const drawLabel = face.packet?.final ? 'Final Draw' : 'Progress Draw';
   return (
     <article className={`invoice-face${voided ? ' is-void' : ''}${preview ? ' is-preview' : ''}`} aria-label={`Invoice ${face.number ?? 'draft'}`} data-kind={face.kind}>
       {voided ? <div className="invoice-void-mark" data-void-mark="">VOID</div> : null}
@@ -109,7 +110,7 @@ export function InvoiceFace({ face, voided = false, digest = null }: { face: Pri
             <h3>{face.kind === 'draw' ? 'Job site' : 'Job'}</h3>
             {face.job.siteLabel ? <span className="invoice-face-line">{face.job.siteLabel}</span> : null}
             <span className="invoice-face-line">{face.job.jobId}</span>
-            {drawNumber !== null ? <span className="invoice-face-line">Progress Draw {drawNumber}</span> : null}
+            {drawNumber !== null ? <span className="invoice-face-line">{drawLabel} {drawNumber}</span> : null}
           </div>
         ) : null}
       </section>
@@ -152,7 +153,7 @@ export function InvoiceFace({ face, voided = false, digest = null }: { face: Pri
       ) : null}
 
       {face.packet ? (
-        <section className="invoice-packet" aria-label={`Progress Draw ${face.packet.drawNumber}, supporting packet`}>
+        <section className="invoice-packet" aria-label={`${drawLabel} ${face.packet.drawNumber}, supporting packet`}>
           <div className="draws-screen invoice-packet-body">
             <DrawPacket packet={face.packet} supporting />
           </div>

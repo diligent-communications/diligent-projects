@@ -36,13 +36,10 @@ export function unknownWaiverField(text: string): string | undefined {
   }
 }
 
-function drawWaiverKind(): WaiverKind {
-  return 'conditional_progress';
-}
-
 export function buildDrawWaiver(face: InvoiceFace, settings: WaiverSettings): InvoiceWaiver | undefined {
-  const kind = drawWaiverKind();
-  const text = kind === 'conditional_progress' ? settings.progressText : settings.finalText;
+  const isFinal = face.packet?.final === true;
+  const kind = isFinal ? 'conditional_final' : 'conditional_progress';
+  const text = isFinal ? settings.finalText : settings.progressText;
   if (!text.trim()) return undefined;
 
   const fields: Record<(typeof waiverFields)[number], string> = {
@@ -56,7 +53,7 @@ export function buildDrawWaiver(face: InvoiceFace, settings: WaiverSettings): In
   };
   return {
     kind,
-    title: kind === 'conditional_progress' ? 'Conditional Progress Waiver' : 'Conditional Final Waiver',
+    title: isFinal ? 'Conditional Final Waiver' : 'Conditional Progress Waiver',
     body: text.replace(placeholder, (token, field: keyof typeof fields) => Object.hasOwn(fields, field) ? fields[field] : token),
     amountCents: face.totalCents,
     throughDate: face.issueDate,

@@ -313,6 +313,7 @@ export function issueBlockers(book: DrawBook, drawId: string): string[] {
     if (refusal && !blockers.includes(refusal.code)) blockers.push(refusal.code);
   }
   if (billedEntries.some((entry) => percentCompleteIsStale(book, drawId, entry.lineId))) blockers.push('percent_complete_stale');
+  if (draw.final && otherDraftIds(book, drawId).length > 0) blockers.push('final_other_drafts_open');
   if (reopenedDraftAhead(book, draw)) blockers.push('reopened_draw_open');
   const ledger = contingencyLedger(book);
   if (contingencyCents(draw) > 0) {
@@ -320,6 +321,10 @@ export function issueBlockers(book: DrawBook, drawId: string): string[] {
     else if (ledger.remainingCents != null && ledger.remainingCents < 0) blockers.push('contingency_overdraw');
   }
   return blockers;
+}
+
+export function otherDraftIds(book: DrawBook, drawId: string): string[] {
+  return book.draws.filter((draw) => draw.status === 'draft' && draw.drawId !== drawId).map((draw) => draw.drawId);
 }
 
 /** The Draw number a reopened draft held before it was reopened, or null for a draft never issued. */
@@ -397,6 +402,8 @@ function requireCents(value: unknown): number {
 
 export function createDraft(book: DrawBook, rawDrawId: string): DrawBook {
   const drawId = requireId(rawDrawId);
+  const issuedFinal = book.draws.find((draw) => draw.status === 'issued' && draw.issue?.snapshot.final);
+  if (issuedFinal) throw new DrawsError('final_draw_issued', { drawId: issuedFinal.drawId, drawNumber: issuedFinal.issue?.drawNumber });
   if (book.draws.some((draw) => draw.drawId === drawId)) throw new DrawsError('draw_exists', { drawId });
   const next = cloneBook(book);
   next.draws.push({
@@ -407,6 +414,17 @@ export function createDraft(book: DrawBook, rawDrawId: string): DrawBook {
     contingencyRows: [],
     issue: null,
   });
+  return next;
+}
+
+export function markDrawFinal(book: DrawBook, drawId: string, final: boolean): DrawBook {
+  findDraft(book, drawId);
+  if (final) {
+    const other = book.draws.find((draw) => draw.status === 'draft' && draw.drawId !== drawId && draw.final);
+    if (other) throw new DrawsError('final_draw_exists', { drawId: other.drawId });
+  }
+  const next = cloneBook(book);
+  findDraw(next, drawId).final = final;
   return next;
 }
 
