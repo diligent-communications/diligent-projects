@@ -13,6 +13,8 @@ test('the eight columns, in order, fit beside the helper pane at a 1280 px windo
   // Room beside the pane at 1280 px is 766 px, 751 px when the page's scroll bar shows (measured for Estimate).
   assert.ok(total <= 751, `columns take ${total} px`);
   assert.ok(scheduleColumns.find((column) => column.key === 'task')!.width >= 166, 'Task keeps the 166 px it had before the sidebar');
+  assert.equal(scheduleColumns.find((column) => column.key === 'task')!.grow, true, 'Task takes spare room');
+  assert.notEqual(scheduleColumns.find((column) => column.key === 'contact')!.grow, true, 'empty Contractor does not take spare room before Task');
   assert.ok(scheduleColumns.every((column) => column.sortable === false), 'a banded sheet keeps the document order');
   assert.equal(scheduleColumns[0]!.key, 'confirm', 'Confirmed stays the first column');
   assert.deepEqual([scheduleNarrow.main, scheduleNarrow.side], ['task', 'confirm'], 'on a phone the confirm toggle is on the right');

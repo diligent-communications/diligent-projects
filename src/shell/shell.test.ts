@@ -203,7 +203,7 @@ test('the shell draws the navigation, one header line, the job tabs, the helper 
   assert.doesNotMatch(html, /Jobs · Billing|app-bar|billing-nav/, 'the old navigation is gone');
 });
 
-test('a Billing screen fills the header line itself and has no tabs', async () => {
+test('a Billing screen fills the header line itself and has no tabs; an invoice screen has a back link to Invoices', async () => {
   const { AppShell } = await load<ShellModule>('/src/shell/AppShell.tsx');
   const html = renderToStaticMarkup(createElement(AppShell, {
     route: { name: 'billing', view: { name: 'invoices' } },
@@ -216,6 +216,26 @@ test('a Billing screen fills the header line itself and has no tabs', async () =
   assert.match(html, /<header class="view-head"><div class="view-head-slot"><\/div><\/header>/, 'an empty header line the screen draws into');
   assert.doesNotMatch(html, /job-tabs/);
   assert.match(html, /<a class="nav-link" href="#\/billing" aria-current="page" data-nav="invoices">/);
+
+  const invoiceHtml = renderToStaticMarkup(createElement(AppShell, {
+    route: { name: 'billing', view: { name: 'invoice', invoiceId: 'inv-1' } },
+    jobId,
+    stage: { hasEstimate: true, accepted: true },
+    jobCount: 1,
+    title: null,
+    children: createElement('p', null, 'invoice'),
+  }));
+  assert.match(invoiceHtml, /<a class="back" href="#\/billing">[\s\S]*?<span>Invoices<\/span><\/a>/, 'an invoice screen links back to Invoices');
+
+  const emptyHead = renderToStaticMarkup(createElement(AppShell, {
+    route: { name: 'home' },
+    jobId,
+    stage: { hasEstimate: true, accepted: true },
+    jobCount: 1,
+    title: 'Jobs',
+    children: createElement('p', null, 'jobs'),
+  }));
+  assert.doesNotMatch(emptyHead, /view-more/, 'no More button when the header has no facts or actions');
 });
 
 test('Draws and an open invoice draft have their own footer items: saving, saved, and a failed change in the attention colour', () => {
@@ -226,7 +246,10 @@ test('Draws and an open invoice draft have their own footer items: saving, saved
   assert.deepEqual([failed.short, failed.tone, failed.detail], ['Not saved', 'attention', 'This Draw was changed elsewhere.'], 'a failure wins over a change still out');
   failed.action?.run();
   assert.deepEqual(reloads, ['reload']);
-  assert.equal(invoiceDraftStatus({ sending: 0, problem: null, unsaved: [] }).short, 'Saved');
+  const savedDraft = invoiceDraftStatus({ sending: 0, problem: null, unsaved: [], revision: 4 });
+  assert.equal(savedDraft.short, 'Saved');
+  assert.equal(savedDraft.detail, 'Saved, revision 4.');
+  assert.doesNotMatch(invoiceDraftStatus({ sending: 0, problem: null, unsaved: [] }).detail, /Every edit to this draft is saved/);
   assert.equal(invoiceDraftStatus({ sending: 1, problem: null, unsaved: [] }).short, 'Saving');
   const typed = invoiceDraftStatus({ sending: 0, problem: null, unsaved: ['Tax rate'] });
   assert.deepEqual([typed.key, typed.short, typed.tone, typed.detail], ['invoice', 'Not saved', 'attention', 'Not saved yet: Tax rate.']);

@@ -209,7 +209,7 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
 
   // The footer's item for this draft, while it is open.
   useEffect(() => {
-    setStatusItem(invoiceDraftStatus({ sending, problem: problem && problem.control !== 'issue' && problem.control !== 'delete' ? problem.message : null, unsaved: Object.values(unsaved) }));
+    setStatusItem(invoiceDraftStatus({ sending, problem: problem && problem.control !== 'issue' && problem.control !== 'delete' ? problem.message : null, unsaved: Object.values(unsaved), revision: invoice.revision }));
   });
   useEffect(() => () => removeStatusItem('invoice'), []);
 
@@ -221,7 +221,12 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
         meta={
           <>
             <StatusChip status="draft" />
-            {view.replacesNumber ? <span>Replaces {view.replacesNumber}</span> : null}
+            {view.replacesNumber ? (
+              <span>
+                Replaces{' '}
+                {invoice.replacesInvoiceId ? <a className="link-text" href={invoiceHref(invoice.replacesInvoiceId)}>{view.replacesNumber}</a> : view.replacesNumber}
+              </span>
+            ) : null}
           </>
         }
         actions={
@@ -247,13 +252,13 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
       ) : null}
 
       {confirm === 'issue' ? (
-        <div className="billing-confirm no-print" role="group" aria-label="Confirm issue">
-          <p>Issue as {nextNumberText ?? 'the next number'} for {totals.totalCents === null ? '—' : formatMoney(totals.totalCents)}? It cannot be edited after.</p>
-          <button type="button" className="button button-main" onClick={() => void issue()} disabled={busy || !canIssue}>Confirm</button>
+        <div className="confirm-panel no-print" role="group" aria-label="Confirm issue">
+          <p>Issue as {nextNumberText ?? 'the next number'} for {totals.totalCents === null ? '—' : formatMoney(totals.totalCents)}?</p>
+          <button type="button" className="button button-main" onClick={() => void issue()} disabled={busy || !canIssue}>Issue invoice</button>
           <button type="button" className="button button-plain" onClick={() => setConfirm(null)} disabled={busy}>Cancel</button>
         </div>
       ) : confirm === 'delete' ? (
-        <div className="billing-confirm is-void no-print" role="group" aria-label="Confirm delete">
+        <div className="confirm-panel no-print" role="group" aria-label="Confirm delete">
           <p>Delete this draft?</p>
           <button type="button" className="button button-danger" onClick={() => void remove()} disabled={busy}>Delete draft</button>
           <button type="button" className="button button-plain" onClick={() => setConfirm(null)} disabled={busy}>Cancel</button>
@@ -572,10 +577,12 @@ function LinesTable({
               return (
                 <tr key={line.lineId} className={mine ? 'has-cell-message' : undefined}>
                   <td className="col-description" data-line-cell={`${line.lineId}:description`}>
+                    <span className="draft-line-label" aria-hidden="true">Description</span>
                     {cell(line.lineId, 'description', line.description, 'Description', (text) => saveLine(line, 'description', text), refused)}
                     {refused ? <CellMessage onRevert={() => revertLine(line.lineId)}>{mine.message}</CellMessage> : problemAt(control)}
                   </td>
                   <td className="col-amount billing-num cell-money" data-line-cell={`${line.lineId}:amount`}>
+                    <span className="draft-line-label" aria-hidden="true">Amount</span>
                     {cell(line.lineId, 'amount', amountInputText(line.amountCents), 'Amount', (text) => saveLine(line, 'amount', text), refused)}
                   </td>
                   <td className="col-remove">
@@ -586,10 +593,12 @@ function LinesTable({
             })}
             <tr className="add-line-row">
               <td className="col-description" data-line-cell={`${addRow}:description`}>
+                <span className="draft-line-label" aria-hidden="true">Description</span>
                 {cell(addRow, 'description', '', 'New line description', () => undefined, problem?.control === 'add-line')}
                 {problemAt('add-line')}
               </td>
               <td className="col-amount billing-num cell-money" data-line-cell={`${addRow}:amount`}>
+                <span className="draft-line-label" aria-hidden="true">Amount</span>
                 {cell(addRow, 'amount', '', 'New line amount', () => undefined, problem?.control === 'add-line')}
               </td>
               <td className="col-remove">
@@ -609,7 +618,7 @@ function LinesTable({
 function IssuedInvoice({ view, send, onView }: { view: InvoiceView; send: BillingWriter; onView: (view: InvoiceView) => void }) {
   const { invoice } = view;
   const reprint = useBillingRead(() => readBilling<Reprint>('reprint_invoice', { invoiceId: invoice.invoiceId }), [invoice.invoiceId, invoice.revision]);
-  const [voiding, setVoiding] = useState<'reason' | 'confirm' | null>(null);
+  const [voiding, setVoiding] = useState(false);
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<{ control: 'void' | 'correct' | 'reopen'; message: string; stale: boolean } | null>(null);
@@ -648,7 +657,8 @@ function IssuedInvoice({ view, send, onView }: { view: InvoiceView; send: Billin
     const outcome = await send<InvoiceView>('void_invoice', { invoiceId: invoice.invoiceId, baseRevision: invoice.revision, reason: reason.trim() });
     setBusy(false);
     if (outcome.ok) {
-      setVoiding(null);
+      setVoiding(false);
+      setReason('');
       onView(outcome.data);
       return;
     }
@@ -677,7 +687,7 @@ function IssuedInvoice({ view, send, onView }: { view: InvoiceView; send: Billin
     const fresh = await readBilling<InvoiceView>('get_invoice', { invoiceId: invoice.invoiceId });
     if (fresh.ok) {
       setProblem(null);
-      setVoiding(null);
+      setVoiding(false);
       onView(fresh.value);
     }
   }
@@ -700,13 +710,14 @@ function IssuedInvoice({ view, send, onView }: { view: InvoiceView; send: Billin
             <StatusChip status={invoice.status} />
             {voided && invoice.void ? <span data-void-detail="">Voided {dayOf(invoice.void.voidedAt)} · {invoice.void.reason}</span> : null}
             {voided && view.replacedByNumber && invoice.replacedByInvoiceId ? <span>Replaced by <a className="link-text" href={invoiceHref(invoice.replacedByInvoiceId)}>{view.replacedByNumber}</a></span> : null}
+            {view.replacesNumber && invoice.replacesInvoiceId ? <span>Replaces <a className="link-text" href={invoiceHref(invoice.replacesInvoiceId)}>{view.replacesNumber}</a></span> : null}
             {source ? <span data-draw-link=""><a className="link-text" href={drawHref(source.jobId, source.drawId)}>Draw {source.drawNumber} · {source.jobId}</a></span> : null}
           </>
         }
         actions={
           <>
             <button type="button" className="button" onClick={() => window.print()} disabled={reprint.state.status !== 'ready'}>Print</button>
-            {!voided && voiding === null ? <button type="button" className="button" onClick={() => setVoiding('reason')}>Void invoice…</button> : null}
+            {!voided && !voiding ? <button type="button" className="button" onClick={() => setVoiding(true)}>Void invoice…</button> : null}
             {voided && source && !invoice.replacedByInvoiceId ? (
               <button type="button" className="button button-main" onClick={() => void reopenDraw()} disabled={busy}>Reopen Draw {source.drawNumber}</button>
             ) : null}
@@ -716,30 +727,32 @@ function IssuedInvoice({ view, send, onView }: { view: InvoiceView; send: Billin
           </>
         }
       />
+      {voided && invoice.void ? (
+        <p className="invoice-void-summary no-print" data-void-summary="">
+          Voided {dayOf(invoice.void.voidedAt)} · {invoice.void.reason}
+        </p>
+      ) : null}
       {problemAt('correct')}
       {problemAt('reopen')}
-      {voiding === 'reason' ? (
+      {voiding ? (
         <form
-          className="billing-confirm is-void no-print"
+          className="confirm-panel no-print"
+          role="group"
+          aria-label="Confirm void"
           onSubmit={(event) => {
             event.preventDefault();
-            if (reason.trim()) setVoiding('confirm');
+            if (reason.trim()) void voidInvoice();
           }}
         >
+          <p>Void {number}? Its number is never reused and this cannot be undone.</p>
           <label className="billing-field is-wide">
             Reason
             <input value={reason} maxLength={limits.voidReason} autoFocus onChange={(event) => setReason(event.target.value)} />
           </label>
-          <button type="submit" className="button button-danger" disabled={!reason.trim()}>Continue</button>
-          <button type="button" className="button button-plain" onClick={() => setVoiding(null)}>Cancel</button>
-        </form>
-      ) : voiding === 'confirm' ? (
-        <div className="billing-confirm is-void no-print" role="group" aria-label="Confirm void">
-          <p>Void {number}? Its number is never reused and this cannot be undone.</p>
-          <button type="button" className="button button-danger" onClick={() => void voidInvoice()} disabled={busy}>Void invoice</button>
-          <button type="button" className="button button-plain" onClick={() => setVoiding('reason')} disabled={busy}>Back</button>
+          <button type="submit" className="button button-danger" disabled={busy || !reason.trim()}>Void invoice</button>
+          <button type="button" className="button button-plain" onClick={() => setVoiding(false)} disabled={busy}>Cancel</button>
           {problemAt('void')}
-        </div>
+        </form>
       ) : null}
       <div className="invoice-sheet">
         <ReadGate state={reprint.state} onRetry={reprint.reload} what="the invoice face" loading="Loading invoice face…">

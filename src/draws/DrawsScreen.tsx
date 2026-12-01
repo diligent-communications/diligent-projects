@@ -118,7 +118,7 @@ type Apply = (command: DrawCommand, options?: ApplyOptions) => Promise<string | 
 type Run = (command: DrawCommand, options?: ApplyOptions) => Promise<CommandOutcome>;
 
 const blockerText: Record<string, string> = {
-  tax_rate_missing: 'Choose a tax rate (0% is allowed).',
+  tax_rate_missing: 'Choose a tax rate.',
   draw_empty: 'Bill at least one line or Contingency row.',
   line_ceiling_exceeded: 'A line would bill past its approved amount.',
   contingency_overdraw: 'Contingency rows exceed the pool balance.',
@@ -227,11 +227,11 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [unfinished, setUnfinished] = useState<UnfinishedIssue | null>(null);
   const [confirmReopen, setConfirmReopen] = useState(false);
-  // One more each time the header's Issue Draw is pressed: the issue box under the sheet opens its confirm step.
-  const [issueAsked, setIssueAsked] = useState(0);
-  // The last Issue Draw press the summary has answered. It lives here, not in the summary, so a press from Packet
-  // view, which mounts the summary again, still opens the confirm step.
-  const issueSeen = useRef(0);
+  const [confirmingIssue, setConfirmingIssue] = useState(false);
+  const [issueError, setIssueError] = useState<string | null>(null);
+  const [billTo, setBillTo] = useState<BillToRead>({ status: 'idle' });
+  /** The chosen Bill to customer ID; '' bills the job's customer label with no address. */
+  const [billToId, setBillToId] = useState<string>('');
   /** Bill file bytes kept by SHA-256 when the screen runs standalone (the synthetic bill store). */
   const documents = useRef(new Map<string, { bytes: Uint8Array; document: BillDocument }>());
   const stateRef = useRef(state);
@@ -299,6 +299,42 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     if (formState) draftPending[draftKey('contingency', draw.drawId)] = formState;
   }
   const issueReady = draw != null && !locked && issueGate(issueBlockers(book, draw.drawId), draftPending).canIssue;
+  if (confirmingIssue && (!issueReady || locked)) setConfirmingIssue(false);
+  const readBillTo = billing?.readBillTo;
+  const billToReady = !readBillTo || billTo.status === 'ready';
+
+  async function loadBillTo() {
+    if (!readBillTo) return;
+    setBillTo({ status: 'loading' });
+    const read = await readBillTo();
+    if (!read.ok) return setBillTo({ status: 'failed', message: read.message });
+    setBillTo({ status: 'ready', value: read.value });
+    setBillToId(read.value.defaultCustomerId ?? '');
+  }
+
+  function openIssueConfirm() {
+    setIssueError(null);
+    setConfirmingIssue(true);
+    void loadBillTo();
+  }
+
+  async function issueDraw() {
+    if (!draw || locked) return;
+    // Re-check at the moment of confirming: any pending or refused edit stops the issue.
+    if (!issueGate(issueBlockers(book, draw.drawId), draftPending).canIssue) {
+      setConfirmingIssue(false);
+      return;
+    }
+    // The packet prints the issuer's own calendar day, frozen with it, never the UTC day of the issue time.
+    const base: DrawCommand = { type: 'issue_draw', drawId: draw.drawId, issueDate: localBusinessDate(new Date()) };
+    const command: DrawCommand = billToId ? { ...base, billToCustomerId: billToId } : base;
+    const requestId = newRequestId('issue');
+    const outcome = await run(command, { requestId });
+    setConfirmingIssue(false);
+    setIssueError(outcome.ok || drawIssuedWithoutInvoice(outcome) ? null : (outcome.error ?? messageForCode(outcome.code ?? 'command_invalid')));
+    // A retry must send exactly this request: the same command, request ID and base revision.
+    afterIssue(outcome, { command, requestId: outcome.requestId || requestId, baseRevision: outcome.baseRevision ?? null }, draw.drawId);
+  }
 
   function show(next: ScreenState) {
     stateRef.current = next;
@@ -379,6 +415,8 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     const id = book.draws.some((item) => item.drawId === preferred) ? localId('draft') : preferred;
     if ((await apply({ type: 'create_draft', drawId: id })) == null) {
       setDrawId(id);
+      setConfirmingIssue(false);
+      setIssueError(null);
       setView('sheet');
     }
   }
@@ -508,6 +546,8 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         setDrawId(event.target.value || null);
         setConfirmDelete(false);
         setConfirmReopen(false);
+        setConfirmingIssue(false);
+        setIssueError(null);
       }}
     >
       {book.draws.length === 0 ? <option value="">No Draws yet</option> : null}
@@ -518,6 +558,8 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
       ))}
     </select>
   );
+
+  const issueTotals = confirmingIssue && draw && !locked ? drawTotals(book, draw.drawId) : null;
 
   return (
     <DraftContext.Provider value={draftStore}>
@@ -535,7 +577,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
             >
               {ledger.label} <span className="money">{ledger.fundedCents == null ? 'not funded' : `${sheetMoney(ledger.remainingCents ?? 0)} left`}</span>
             </button>
-            <button type="button" className="button" disabled={busy} onClick={() => void newDraft()}>
+            <button type="button" className={!draw ? 'button button-main' : 'button'} disabled={busy} onClick={() => void newDraft()}>
               New draft
             </button>
             {draw ? (
@@ -543,15 +585,12 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
                 {locked ? 'Invoice' : 'Packet'}
               </button>
             ) : null}
-            {draw && !locked ? (
+            {draw && !locked && !confirmingIssue ? (
               <button
                 type="button"
                 className="button button-main"
                 disabled={busy || !issueReady}
-                onClick={() => {
-                  setView('sheet');
-                  setIssueAsked((count) => count + 1);
-                }}
+                onClick={() => openIssueConfirm()}
               >
                 Issue Draw…
               </button>
@@ -560,6 +599,48 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         }
       />
       <section className="draws-screen" aria-label="Draws" aria-busy={busy || undefined}>
+        {confirmingIssue && draw && !locked && issueTotals ? (
+          <div className="confirm-panel no-print" role="group" aria-label="Confirm issue">
+            <p>
+              Issue this as Draw {issuedDraws(book).length + 1} and invoice it for {formatMoney(issueTotals.customerChargeCents)} ({formatMoney(issueTotals.subtotalCents)} before tax, tax {formatRate(draw.taxRateBps)})?
+            </p>
+            {readBillTo ? (
+              <label className="draws-field bill-to-field">
+                <span>Bill to</span>
+                {billTo.status === 'ready' ? (
+                  <select value={billToId} onChange={(event) => setBillToId(event.target.value)}>
+                    <option value="">{book.customerLabel || 'Job customer'} (job customer, no address)</option>
+                    {billTo.value.customers.map((customer) => (
+                      <option key={customer.customerId} value={customer.customerId}>
+                        {customer.name}
+                      </option>
+                    ))}
+                  </select>
+                ) : billTo.status === 'failed' ? (
+                  <span className="draws-error" role="alert">
+                    {billTo.message}{' '}
+                    <button type="button" className="button" onClick={() => void loadBillTo()}>
+                      Retry
+                    </button>
+                  </span>
+                ) : (
+                  <span className="draws-meta" role="status">Loading customers…</span>
+                )}
+              </label>
+            ) : null}
+            <button type="button" className="button button-main" disabled={busy || !issueReady || !billToReady} onClick={() => void issueDraw()}>
+              Issue Draw
+            </button>
+            <button type="button" className="button button-plain" onClick={() => setConfirmingIssue(false)} disabled={busy}>
+              Cancel
+            </button>
+          </div>
+        ) : null}
+        {issueError ? (
+          <p className="draws-error is-banner alert-strip is-danger" role="alert">
+            {issueError}
+          </p>
+        ) : null}
         {error ? (
           <p className="draws-error is-banner alert-strip is-danger" role="alert">
             {error}
@@ -661,14 +742,8 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
               book={book}
               draw={draw}
               locked={locked}
-              busy={busy}
               pending={draftPending}
               apply={apply}
-              run={run}
-              readBillTo={billing?.readBillTo}
-              issueAsked={issueAsked}
-              issueSeen={issueSeen}
-              onIssue={(outcome, request) => afterIssue(outcome, request, draw.drawId)}
               deleteControl={
                 locked ? null : confirmDelete ? (
                   <span className="confirm-inline" role="group" aria-label="Delete draft">
@@ -1188,64 +1263,21 @@ function DrawSummary({
   book,
   draw,
   locked,
-  busy,
   pending,
   apply,
-  run,
-  readBillTo,
-  issueAsked,
-  issueSeen,
-  onIssue,
   deleteControl,
 }: {
   book: DrawBook;
   draw: Draw;
   locked: boolean;
-  busy: boolean;
   pending: Record<string, PendingState>;
   apply: Apply;
-  run: Run;
-  /** Billing's customers and the job's previous Bill to. Standalone screens have none and issue without a Bill to. */
-  readBillTo?: DrawsBillingReads['readBillTo'];
-  /** Counts presses of the header's Issue Draw; each one opens the confirm step here. */
-  issueAsked: number;
-  /** The last press of the header's Issue Draw this summary answered, kept by the screen. */
-  issueSeen: { current: number };
-  onIssue: (outcome: CommandOutcome, request: CommandRequest) => void;
   deleteControl: ReactNode;
 }) {
   const totals = drawTotals(book, draw.drawId);
   const blockers = issueBlockers(book, draw.drawId);
   const tax = useDraftField(draftKey('tax', draw.drawId), pctText(draw.taxRateBps), (text) => textState(text, draw.taxRateBps, (typed) => parsePercent(typed)));
-  const [confirming, setConfirming] = useState(false);
-  const [issueError, setIssueError] = useState<string | null>(null);
-  const [billTo, setBillTo] = useState<BillToRead>({ status: 'idle' });
-  /** The chosen Bill to customer ID; '' bills the job's customer label with no address. */
-  const [billToId, setBillToId] = useState<string>('');
-  const boxRef = useRef<HTMLElement>(null);
   const gate = issueGate(blockers, pending);
-  if (confirming && (!gate.canIssue || locked)) setConfirming(false);
-  useEffect(() => {
-    if (issueAsked === issueSeen.current) return;
-    issueSeen.current = issueAsked;
-    openConfirm();
-    window.setTimeout(() => boxRef.current?.scrollIntoView({ block: 'end' }), 0);
-  });
-
-  async function loadBillTo() {
-    if (!readBillTo) return;
-    setBillTo({ status: 'loading' });
-    const read = await readBillTo();
-    if (!read.ok) return setBillTo({ status: 'failed', message: read.message });
-    setBillTo({ status: 'ready', value: read.value });
-    setBillToId(read.value.defaultCustomerId ?? '');
-  }
-
-  function openConfirm() {
-    setIssueError(null);
-    setConfirming(true);
-    void loadBillTo();
-  }
 
   const commitTax = () =>
     tax.commit({
@@ -1261,28 +1293,8 @@ function DrawSummary({
       send: (bps) => apply({ type: 'set_tax_rate', drawId: draw.drawId, taxRateBps: bps }),
     });
 
-  async function issue() {
-    // Re-check at the moment of confirming: any pending or refused edit stops the issue.
-    if (!issueGate(issueBlockers(book, draw.drawId), pending).canIssue) {
-      setConfirming(false);
-      return;
-    }
-    // The packet prints the issuer's own calendar day, frozen with it, never the UTC day of the issue time.
-    const base: DrawCommand = { type: 'issue_draw', drawId: draw.drawId, issueDate: localBusinessDate(new Date()) };
-    const command: DrawCommand = billToId ? { ...base, billToCustomerId: billToId } : base;
-    const requestId = newRequestId('issue');
-    const outcome = await run(command, { requestId });
-    setConfirming(false);
-    setIssueError(outcome.ok || drawIssuedWithoutInvoice(outcome) ? null : (outcome.error ?? messageForCode(outcome.code ?? 'command_invalid')));
-    // A retry must send exactly this request: the same command, request ID and base revision.
-    onIssue(outcome, { command, requestId: outcome.requestId || requestId, baseRevision: outcome.baseRevision ?? null });
-  }
-
-  const billToReady = !readBillTo || billTo.status === 'ready';
-
-  const nextNumber = issuedDraws(book).length + 1;
   return (
-    <section className="draw-summary" aria-label="Draw totals" ref={boxRef}>
+    <section className="draw-summary" aria-label="Draw totals">
       <dl className="draw-totals">
         <div>
           <dt>Fixed-price lines</dt>
@@ -1329,7 +1341,7 @@ function DrawSummary({
       {!locked && (tax.error || tax.state === 'dirty') ? <FieldNote field={tax} /> : null}
       {locked ? (
         <p className="draws-meta">
-          Issued {draw.issue?.snapshot.issueDate} as Draw {draw.issue?.drawNumber}{draw.issue?.invoiceNumber ? ` (${draw.issue.invoiceNumber})` : ''} by {actorText(draw.issue?.actor)}. Charge {draw.issue?.chargeId}.
+          Issued {draw.issue?.snapshot.issueDate} as Draw {draw.issue?.drawNumber}{draw.issue?.invoiceNumber ? ` (${draw.issue.invoiceNumber})` : ''} by {actorText(draw.issue?.actor)}.
         </p>
       ) : (
         <div className="issue-row">
@@ -1339,48 +1351,6 @@ function DrawSummary({
                 <li key={code}>{reasonText(code)}</li>
               ))}
             </ul>
-          ) : null}
-          {confirming ? (
-            <div className="issue-confirm" role="group" aria-label="Confirm issue">
-              <p>
-                Issue this as Draw {nextNumber} and invoice it for {formatMoney(totals.customerChargeCents)} ({formatMoney(totals.subtotalCents)} before tax, tax {formatRate(draw.taxRateBps)})?
-              </p>
-              {readBillTo ? (
-                <label className="draws-field bill-to-field">
-                  <span>Bill to</span>
-                  {billTo.status === 'ready' ? (
-                    <select value={billToId} onChange={(event) => setBillToId(event.target.value)}>
-                      <option value="">{book.customerLabel || 'Job customer'} (job customer, no address)</option>
-                      {billTo.value.customers.map((customer) => (
-                        <option key={customer.customerId} value={customer.customerId}>
-                          {customer.name}
-                        </option>
-                      ))}
-                    </select>
-                  ) : billTo.status === 'failed' ? (
-                    <span className="draws-error" role="alert">
-                      {billTo.message}{' '}
-                      <button type="button" className="button" onClick={() => void loadBillTo()}>
-                        Retry
-                      </button>
-                    </span>
-                  ) : (
-                    <span className="draws-meta" role="status">Loading customers…</span>
-                  )}
-                </label>
-              ) : null}
-              <button type="button" className="button button-main" disabled={busy || !gate.canIssue || !billToReady} onClick={() => void issue()}>
-                Confirm issue
-              </button>
-              <button type="button" className="button button-plain" onClick={() => setConfirming(false)}>
-                Cancel
-              </button>
-            </div>
-          ) : null}
-          {issueError ? (
-            <p className="draws-error" role="alert">
-              {issueError}
-            </p>
           ) : null}
           {deleteControl}
         </div>

@@ -94,7 +94,7 @@
 .confirm-toggle {
   display: inline-flex;
   align-items: center;
-  gap: var(--base-size-6);
+  gap: var(--base-size-4);
   max-width: 100%;
   height: var(--control-small-size);
   padding: 0 var(--base-size-8) 0 var(--base-size-4);
@@ -125,8 +125,8 @@
 .confirm-track {
   position: relative;
   flex: none;
-  width: var(--base-size-32);
-  height: var(--base-size-20);
+  width: var(--control-small-size);
+  height: var(--base-size-16);
   border-radius: var(--borderRadius-full);
   background: var(--borderColor-default);
 }
@@ -135,8 +135,8 @@
   position: absolute;
   top: var(--base-size-2);
   left: var(--base-size-2);
-  width: var(--base-size-16);
-  height: var(--base-size-16);
+  width: var(--base-size-12);
+  height: var(--base-size-12);
   border-radius: 50%;
   background: var(--bgColor-default);
   transition: transform 120ms ease;
@@ -633,6 +633,7 @@
 /* A thumb gets 44 px: the toggle, the Done box and every button of this area. */
 @media (max-width: 600px), (pointer: coarse) {
   .confirm-toggle {
+    gap: var(--base-size-6);
     height: var(--base-size-44);
     padding: 0 var(--base-size-12) 0 var(--base-size-6);
     font-size: var(--base-text-size-sm);

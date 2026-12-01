@@ -98,21 +98,8 @@
   font-weight: var(--base-text-weight-semibold);
 }
 
-/* A choice the person must make, in the page under the header line: one strip with its buttons. */
-.billing-confirm {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--base-size-8) var(--base-size-12);
-  padding: var(--base-size-8) var(--base-size-12);
-  border: var(--borderWidth-thin) solid var(--borderColor-default);
-  border-radius: var(--borderRadius-medium);
-  background: var(--bgColor-muted);
-}
-
-.billing-confirm p { flex: 1 1 18rem; margin: 0; }
-.billing-confirm.is-void { border-color: var(--borderColor-danger-emphasis); background: var(--bgColor-danger-muted); }
-.billing-confirm .billing-field { flex: 1 1 18rem; }
+/* On a phone a void invoice shows its reason and date directly under the header without opening More. */
+.invoice-void-summary { display: none; }
 
 /* ------------------------------------------------------------- read states */
 
@@ -176,6 +163,7 @@
 
 .draft-lines .col-amount { width: 9rem; }
 .draft-lines .col-remove { width: 6.5rem; text-align: right; }
+.draft-lines .draft-line-label { display: none; }
 .draft-lines .add-line-row td { background: var(--bgColor-muted); }
 
 /* The add row's boxes show even at rest, so the empty row reads as a place to type. */
@@ -325,14 +313,33 @@
   .billing-search { flex: 1 1 100%; width: 100%; }
   .draft-fields { grid-template-columns: minmax(0, 1fr); }
 
-  /* Draft lines: description across, then amount and Remove. */
+  /* Draft lines: shared two-line ruled rows with labelled Description and Amount, and Remove or Add line on line 2. */
   .draft-lines thead { display: none; }
   .draft-lines,
   .draft-lines tbody { display: block; width: 100%; }
-  .draft-lines tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--base-size-4) var(--base-size-8); padding: var(--base-size-8); border-bottom: var(--borderWidth-thin) solid var(--borderColor-muted); }
+  .draft-lines tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 7.5rem;
+    gap: var(--base-size-2) 0;
+    padding: var(--base-size-6) 0;
+    border-bottom: var(--borderWidth-thin) solid var(--borderColor-muted);
+  }
+  .draft-lines tr.add-line-row { background: var(--bgColor-muted); }
   .draft-lines tr:last-child { border-bottom: 0; }
-  .draft-lines tr > td { display: block; width: auto !important; height: auto; padding: 0; border: 0; }
-  .draft-lines .col-description { grid-column: 1 / -1; }
+  .draft-lines tr > td { display: block; width: auto !important; height: auto; padding: 0 var(--base-size-8); border: 0; }
+  .draft-lines .col-description { grid-column: 1; }
+  .draft-lines .col-amount { grid-column: 2; border-left: var(--borderWidth-thin) solid var(--borderColor-muted); }
+  .draft-lines .col-remove { grid-column: 1 / -1; text-align: left; }
+  .draft-lines .col-remove .button-plain { padding-left: var(--base-size-6); }
+  .draft-lines .draft-line-label {
+    display: block;
+    padding: 0 var(--base-size-6);
+    color: var(--fgColor-muted);
+    font-size: var(--base-text-size-xs);
+    font-weight: var(--base-text-weight-semibold);
+    line-height: var(--base-text-lineHeight-tight);
+  }
+  .draft-lines .col-amount .draft-line-label { text-align: right; }
 
   .invoice-face { min-height: 0; padding: 16px; font-size: 0.85rem; }
   .invoice-face-head { grid-template-columns: minmax(0, 1fr); }
@@ -345,6 +352,16 @@
   .invoice-void-mark { font-size: 4.5rem; }
 }
 
+@media screen and (max-width: 600px) {
+  .invoice-void-summary {
+    display: block;
+    margin: 0;
+    color: var(--fgColor-muted);
+    font-size: var(--base-text-size-xs);
+    overflow-wrap: anywhere;
+  }
+}
+
 /* ------------------------------------------------------------------- print */
 
 @media print {
@@ -353,7 +370,7 @@
   html:has(.billing-screen) #root { background: var(--bgColor-default); }
   .billing-screen .no-print,
   .billing-screen .billing-banner,
-  .billing-screen .billing-confirm,
+  .billing-screen .confirm-panel,
   .billing-screen .draft-editor,
   .billing-screen .billing-error { display: none !important; }
   .billing-screen .billing-page { display: block; }

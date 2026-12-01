@@ -106,12 +106,12 @@ export function drawsStatus({ sending, error, reload }: { sending: number; error
 }
 
 /** An open invoice draft's item: edits still out, an edit that failed, or text typed and not left yet. */
-export function invoiceDraftStatus({ sending, problem, unsaved }: { sending: number; problem: string | null; unsaved: readonly string[] }): StatusItem {
+export function invoiceDraftStatus({ sending, problem, unsaved, revision }: { sending: number; problem: string | null; unsaved: readonly string[]; revision?: number }): StatusItem {
   const base = { key: 'invoice', name: 'Invoice draft' };
   if (problem) return { ...base, short: 'Not saved', detail: problem, tone: 'attention', state: 'failed' };
   if (sending > 0) return { ...base, short: 'Saving', detail: 'An edit to this draft is being saved.', tone: 'busy', state: 'sending' };
   if (unsaved.length > 0) return { ...base, short: 'Not saved', detail: `Not saved yet: ${unsaved.join(', ')}.`, tone: 'attention', state: 'unsaved' };
-  return { ...base, short: 'Saved', detail: 'Every edit to this draft is saved.', tone: 'ok', state: 'saved' };
+  return { ...base, short: 'Saved', detail: revision != null ? `Saved, revision ${revision}.` : 'Saved.', tone: 'ok', state: 'saved' };
 }
 
 /*
