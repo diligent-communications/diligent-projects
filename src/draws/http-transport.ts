@@ -5,7 +5,7 @@
  *
  * A lost or unreadable answer is `server_unreachable`: the screen keeps the change unconfirmed and offers a reload.
  */
-import { billDocumentFromReadAnswer, operationRequestFor, readBillDocumentRequestFor, reloadRequestFor, resultFromOperationAnswer, stateFromReadAnswer, type BillDocumentBytes, type CommandHandler, type ScreenState } from './client.ts';
+import { billDocumentFromReadAnswer, operationRequestFor, readBillDocumentRequestFor, readChangeOrderDocumentRequestFor, reloadRequestFor, resultFromOperationAnswer, stateFromReadAnswer, type BillDocumentBytes, type CommandHandler, type ScreenState } from './client.ts';
 import type { Customer } from '../billing/model.ts';
 import type { InvoiceRow, Reprint } from '../billing/http-transport.ts';
 import type { EstimateDraft } from '../estimate/model.ts';
@@ -87,7 +87,11 @@ export function drawsScreenHooks(jobId: string, fetcher?: typeof fetch) {
     const request = readBillDocumentRequestFor(jobId, billId);
     return billDocumentFromReadAnswer(await callDrawsOperation(request.name, request.input, fetcher), sha256HexBytes, expectedSha256);
   };
-  return { onCommand, onReload, onReadBillDocument };
+  const onReadChangeOrderDocument = async (changeOrderId: string, expectedSha256: string): Promise<BillDocumentBytes | null> => {
+    const request = readChangeOrderDocumentRequestFor(jobId, changeOrderId);
+    return billDocumentFromReadAnswer(await callDrawsOperation(request.name, request.input, fetcher), sha256HexBytes, expectedSha256);
+  };
+  return { onCommand, onReload, onReadBillDocument, onReadChangeOrderDocument };
 }
 
 /** The Bill to choice at issue: Billing's customers, and the customer on the job's previous Draw invoice (the default). */

@@ -50,7 +50,7 @@ test('Draws sheet: nine columns, the helper columns last, nothing sorts, This Dr
   for (const key of ['approved', 'prior', 'thisDraw', 'left']) assert.ok(drawColumns.find((column) => column.key === key)!.width >= 89 + 9, key);
 });
 
-test('Draws sheet: a dark band per category, its lines tinted by state, the lines total, then the Contingency band, its charges and the add row', () => {
+test('Draws sheet: tinted category rows, lines total, Change orders controls and the Contingency rows', () => {
   const { sheet } = sheetFor(fourTones());
   assert.deepEqual(sheet.map((row) => [row.key, row.className]), [
     ['band:cat-site', 'row-band-category'],
@@ -62,6 +62,9 @@ test('Draws sheet: a dark band per category, its lines tinted by state, the line
     ['line:ln-paint-a', 'draws-line'],
     ['line:ln-paint-b', 'draws-line'],
     ['total', 'row-total'],
+    ['band:change-orders', 'row-band-category'],
+    ['change-orders-add', 'draws-contingency-add'],
+    ['change-orders-total', 'row-total'],
     ['band:contingency', 'row-band-category'],
     ['contingency:c1', 'draws-contingency-row'],
     ['contingency-add', 'draws-contingency-add'],
@@ -83,7 +86,7 @@ test('Draws sheet: a dark band per category, its lines tinted by state, the line
 test('Draws sheet: the lines total sums approved, prior, this Draw and left, and this Draw matches the engine', () => {
   const book = fourTones();
   const { lines, sheet } = sheetFor(book);
-  const total = sheet.find((row) => row.kind === 'total');
+  const total = sheet.find((row) => row.key === 'total');
   assert.ok(total && total.kind === 'total');
   assert.deepEqual(total.totals, drawLineTotals(lines));
   assert.equal(total.totals.thisDrawCents, drawTotals(book, 'd1').fixedPriceCents);
@@ -98,4 +101,41 @@ test('Draws sheet: a finished line is closed, and an issued Draw has no add row'
   assert.equal(sheet.find((row) => row.key === 'line:ln-paint-b')?.className, 'draws-line is-closed');
   const locked = sheetFor(closed, false).sheet;
   assert.equal(locked.at(-1)?.kind, 'contingency', 'no add row once the Draw cannot change');
+});
+
+test('approved and draft change orders sit between bid lines and Contingency with their own totals', () => {
+  const book = run(
+    fourTones(),
+    { type: 'add_change_order', changeOrder: { changeOrderId: 'co-draft', description: 'Extra panel', amountCents: 2_000 } },
+    { type: 'add_change_order', changeOrder: { changeOrderId: 'co-approved', description: 'Add a side door', amountCents: 10_000, attributedLineId: 'ln-foundation' } },
+    { type: 'approve_change_order', changeOrderId: 'co-approved', approvedBy: 'Synthetic Customer', approvedOn: '2026-11-30' },
+    { type: 'create_draft', drawId: 'earlier' },
+    { type: 'set_line_amount', drawId: 'earlier', lineId: 'co-approved', currentCents: 3_000 },
+    { type: 'set_tax_rate', drawId: 'earlier', taxRateBps: 0 },
+    { type: 'issue_draw', drawId: 'earlier' },
+    { type: 'set_line_amount', drawId: 'd1', lineId: 'co-approved', currentCents: 2_000 },
+  );
+  const { sheet } = sheetFor(book);
+  assert.deepEqual(sheet.slice(8).map((row) => row.key), [
+    'total', 'band:change-orders', 'line:co-approved', 'line:co-draft', 'change-orders-add',
+    'change-orders-total', 'band:contingency', 'contingency:c1', 'contingency-add',
+  ]);
+  const approved = sheet.find((row) => row.key === 'line:co-approved');
+  assert.ok(approved?.kind === 'line');
+  assert.equal(approved.line.label, 'CO 1 · Add a side door');
+  const draft = sheet.find((row) => row.key === 'line:co-draft');
+  assert.ok(draft?.kind === 'change-order-draft');
+  assert.equal(draft.order.amountCents, 2_000);
+  assert.equal(draft.className, 'draws-line');
+  const ordersTotal = sheet.find((row) => row.key === 'change-orders-total');
+  assert.ok(ordersTotal?.kind === 'total');
+  assert.deepEqual(ordersTotal.totals, { approvedCents: 10_000, priorCents: 3_000, thisDrawCents: 2_000, leftCents: 5_000 });
+  const linesTotal = sheet.find((row) => row.key === 'total');
+  assert.ok(linesTotal?.kind === 'total');
+  assert.deepEqual(linesTotal.totals, { approvedCents: 4_300_000, priorCents: 0, thisDrawCents: 1_475_000, leftCents: 2_825_000 });
+  assert.deepEqual(drawTotals(book, 'd1').charges, [
+    { kind: 'fixed-price', amountCents: 1_475_000 },
+    { kind: 'change-orders', amountCents: 2_000 },
+    { kind: 'contingency', amountCents: 20_000 },
+  ]);
 });

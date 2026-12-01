@@ -35,6 +35,8 @@ import {
 } from './client.ts';
 import type { DrawCommand } from './commands.ts';
 import { DrawHelperPanel, FieldNote, Money, MoneyField, sheetMoney, StatusWord } from './DrawHelperPanel.tsx';
+import { ChangeOrderPane, changeOrderMessageRow, changeOrderSheetRows, useChangeOrderControls } from './ChangeOrderPane.tsx';
+import { readChosenFile, showDocument, type ChosenFile, type DocumentStore } from './draws-documents.ts';
 import { DrawPacket } from './DrawPacket.tsx';
 import { contingencyKey, drawColumns, drawNarrow, drawSheetRows, lineIdOfKey, lineKey, type DrawSheetRow } from './draws-sheet.ts';
 import type { BillToChoice, DrawsBillingReads } from './http-transport.ts';
@@ -54,7 +56,6 @@ import {
   formatMoney,
   formatRate,
   localBusinessDate,
-  maxBillDocumentBytes,
   maxCostCodeLength,
   messageForCode,
   parseMoney,
@@ -103,6 +104,7 @@ type Props = {
    * the bytes only when they hash to the bill record's SHA-256. Active types (SVG, HTML, XML) only download.
    */
   onReadBillDocument?: (billId: string, expectedSha256: string | null) => Promise<BillDocumentBytes | null>;
+  onReadChangeOrderDocument?: (changeOrderId: string, expectedSha256: string) => Promise<BillDocumentBytes | null>;
   /** Invoice facts for each issued Draw, from the same `draws.get_book` read as `book`. */
   invoices?: Record<string, DrawInvoiceFact>;
   /** Billing reads for the Bill to choice and the Invoice tab. Without them (standalone) issue has no Bill to and the tab shows the packet. */
@@ -238,7 +240,7 @@ export function DrawsScreen(props: Props) {
   return <DrawsScreenForJob key={startBook.jobId} {...props} />;
 }
 
-function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = null, actor = { kind: 'person' }, onCommand, onReload, onReadBillDocument, invoices: controlledInvoices, billing, initialDrawId = null }: Props) {
+function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = null, actor = { kind: 'person' }, onCommand, onReload, onReadBillDocument, onReadChangeOrderDocument, invoices: controlledInvoices, billing, initialDrawId = null }: Props) {
   const startBook = controlledBook ?? initialBook;
   if (!startBook) throw new Error('DrawsScreen needs a book or an initialBook.');
   const [state, setState] = useState<ScreenState>({ book: startBook, revision: controlledBook ? baseRevision : null, invoices: controlledInvoices });
@@ -451,6 +453,8 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     return outcome.ok ? null : (outcome.error ?? messageForCode(outcome.code ?? 'command_invalid'));
   };
 
+  const changeOrders = useChangeOrderControls(apply);
+
   const setContingencyForm = useCallback(
     (id: string, update: ((form: ContingencyForm) => ContingencyForm) | null) => {
       const key = formKey(jobId, id);
@@ -566,10 +570,11 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   const rowPane = narrow ? openedKey : focusedKey;
   const paneKey: PaneKey | null = poolOpen ? POOL : rowPane && rowPane !== dismissedKey && view === 'sheet' && draw ? rowPane : null;
   const paneLine = paneKey ? rows.find((row) => lineKey(row.lineId) === paneKey) ?? null : null;
+  const paneOrder = book.changeOrders?.find((order) => order.status !== 'void' && lineKey(order.changeOrderId) === paneKey) ?? null;
   const paneCharge = paneKey && draw ? draw.contingencyRows.find((row) => contingencyKey(row.rowId) === paneKey) ?? null : null;
   const paneAdd = paneKey === ADD && draw && !locked;
-  const paneTitle = paneKey === POOL ? ledger.label : paneLine ? paneLine.label : paneCharge ? paneCharge.description : paneAdd ? `New ${ledger.label} charge` : '';
-  const paneOpen = paneKey === POOL || paneLine != null || paneCharge != null || Boolean(paneAdd);
+  const paneTitle = paneKey === POOL ? ledger.label : paneLine ? paneLine.label : paneOrder ? paneOrder.description : paneCharge ? paneCharge.description : paneAdd ? `New ${ledger.label} charge` : '';
+  const paneOpen = paneKey === POOL || paneLine != null || paneOrder != null || paneCharge != null || Boolean(paneAdd);
 
   function openRow(key: PaneKey) {
     setPoolOpen(false);
@@ -598,8 +603,8 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
 
   const sheet = draw ? drawSheetRows(book, rows, draw.contingencyRows, !locked) : [];
   const sheetRows: SheetRow[] = draw
-    ? sheet.flatMap((row) =>
-        sheetRowsFor(row, {
+    ? sheet.flatMap((row) => [
+        ...(changeOrderSheetRows(row, changeOrders, busy, openRow) ?? sheetRowsFor(row, {
           book,
           draw,
           locked,
@@ -611,8 +616,9 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
           editForm,
           add: () => void addContingency(draw.drawId),
           discard: () => setContingencyForm(draw.drawId, null),
-        }),
-      )
+        })),
+        ...changeOrderMessageRow(row.key, changeOrders),
+      ])
     : [];
 
   const drawPicker = (
@@ -856,18 +862,34 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
       <HelperPane open={paneOpen} title={paneTitle} onClose={closePane}>
         {paneKey === POOL ? (
           <PoolPane ledger={ledger} apply={apply} />
-        ) : paneLine && draw ? (
-          <DrawHelperPanel
-            key={paneLine.lineId}
-            row={paneLine}
-            locked={locked}
-            busy={busy}
-            lineFields={narrow ? <LineFields row={paneLine} drawId={draw.drawId} locked={locked} busy={busy} apply={apply} /> : null}
-            onUseSuggestion={(lineId, cents) => apply({ type: 'set_line_amount', drawId: draw.drawId, lineId, currentCents: cents })}
-            onOverride={(lineId, cents) => apply({ type: 'set_cost_override', lineId, overrideCostCents: cents })}
-            onManualCost={(lineId, cents) => apply({ type: 'set_manual_cost', lineId, manualCostCents: cents })}
-            onMarkup={(lineId, bps) => apply({ type: 'set_markup', lineId, markupBps: bps })}
-          />
+        ) : (paneLine || paneOrder) && draw ? (
+          <>
+            {paneOrder ? (
+              <ChangeOrderPane
+                key={JSON.stringify([draw.drawId, paneOrder.changeOrderId])}
+                order={paneOrder}
+                lines={book.lines}
+                canVoid={!book.draws.some((item) => item.entries.some((entry) => entry.lineId === paneOrder.changeOrderId && entry.currentCents > 0))}
+                busy={busy}
+                controls={changeOrders}
+                documents={documents.current}
+                readDocument={onReadChangeOrderDocument}
+              />
+            ) : null}
+            {paneLine ? (
+                <DrawHelperPanel
+                  key={paneLine.lineId}
+                  row={paneLine}
+                  locked={locked}
+                  busy={busy}
+                  lineFields={narrow ? <LineFields row={paneLine} drawId={draw.drawId} locked={locked} busy={busy} apply={apply} /> : null}
+                  onUseSuggestion={(lineId, cents) => apply({ type: 'set_line_amount', drawId: draw.drawId, lineId, currentCents: cents })}
+                  onOverride={(lineId, cents) => apply({ type: 'set_cost_override', lineId, overrideCostCents: cents })}
+                  onManualCost={(lineId, cents) => apply({ type: 'set_manual_cost', lineId, manualCostCents: cents })}
+                  onMarkup={(lineId, bps) => apply({ type: 'set_markup', lineId, markupBps: bps })}
+                />
+            ) : null}
+          </>
         ) : paneCharge && draw ? (
           <ChargePane book={book} row={paneCharge} locked={locked} busy={busy} onRemove={() => void apply({ type: 'remove_contingency_row', drawId: draw.drawId, rowId: paneCharge.rowId })} />
         ) : paneAdd && draw ? (
@@ -946,7 +968,7 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
       values: {},
       cells: {
         item: (
-          <div className="cell cell-main" data-lines-total={totals.thisDrawCents}>
+          <div className="cell cell-main" data-lines-total={row.key === 'total' ? totals.thisDrawCents : undefined}>
             <span className="row-title">{row.label}</span>
             <span className="row-narrow">Left {sheetMoney(totals.leftCents)}</span>
           </div>
@@ -1031,6 +1053,7 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
       fallback: null,
     };
   }
+  if (row.kind !== 'line') throw new Error('Expected a Draw line');
   const line = row.line;
   return {
     key: row.key,
@@ -1437,39 +1460,6 @@ function DrawSummary({
       )}
     </section>
   );
-}
-
-type ChosenFile = { document: BillDocument; bytes: Uint8Array };
-type DocumentStore = Map<string, { bytes: Uint8Array; document: BillDocument }>;
-
-/** Read a chosen file with the same size limits the server applies. Returns the file or the message to show. */
-async function readChosenFile(chosen: File | undefined): Promise<ChosenFile | string | null> {
-  if (!chosen) return null;
-  if (chosen.size <= 0) return messageForCode('document_empty');
-  if (chosen.size > maxBillDocumentBytes) return messageForCode('document_too_large');
-  const bytes = new Uint8Array(await chosen.arrayBuffer());
-  const sha256 = sha256HexBytes(bytes);
-  return { bytes, document: { fileName: chosen.name || 'bill', mediaType: chosen.type || 'application/octet-stream', byteLength: bytes.byteLength, sha256 } };
-}
-
-/**
- * Show a stored bill file. A PDF or plain image opens in a tab; anything that could run script in the
- * app's origin (SVG, HTML, XML, or an unknown type) is only downloaded, as bytes with no active type.
- */
-function showDocument(bytes: Uint8Array, fileName: string, mode: 'open' | 'download', blobType: string) {
-  const url = URL.createObjectURL(new Blob([bytes.slice().buffer], { type: mode === 'open' ? blobType : 'application/octet-stream' }));
-  if (mode === 'open') {
-    window.open(url, '_blank', 'noopener');
-  } else {
-    const link = window.document.createElement('a');
-    link.href = url;
-    link.download = fileName || 'bill';
-    link.rel = 'noopener';
-    window.document.body.appendChild(link);
-    link.click();
-    link.remove();
-  }
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
 function VendorBillPanel({

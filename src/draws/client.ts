@@ -1,5 +1,6 @@
 import { applyDrawCommand, type DrawCommand } from './commands.ts';
 import { DrawsError, errorMessage, hasMessage, messageForCode, type Actor, type DrawBook } from './model.ts';
+import type { ChangeOrder } from './model.ts';
 
 /**
  * How the Draws screen sends a change. Standalone (no handler) it applies commands to its own
@@ -591,8 +592,8 @@ export function pendingForDraw(table: DraftTable, drawId: string): Record<string
  */
 export type AddIdentity = { rowId: string; requestId: string; payloadKey: string | null; uncertain: boolean };
 
-export function freshAddIdentity(): AddIdentity {
-  return { rowId: newRequestId('cont'), requestId: newRequestId('add'), payloadKey: null, uncertain: false };
+export function freshAddIdentity(prefix = 'cont'): AddIdentity {
+  return { rowId: newRequestId(prefix), requestId: newRequestId('add'), payloadKey: null, uncertain: false };
 }
 
 /** The identity to send: the same request id for the same content; a new one (same row id) if the content changed. */
@@ -675,7 +676,7 @@ export function operationRequestFor(jobId: string, request: CommandRequest): { n
   const { type, ...fields } = request.command;
   const input: Record<string, unknown> = { jobId, baseRevision: request.baseRevision, requestId: request.requestId, ...fields };
   if (request.documentBytes && type === 'register_bill') input.documentBase64 = bytesToBase64(request.documentBytes);
-  if (type === 'attach_bill_document') {
+  if (request.command.type === 'attach_bill_document' || request.command.type === 'attach_change_order_document') {
     // The server takes the bytes and works out the fingerprint and size itself.
     if (request.documentBytes) input.documentBase64 = bytesToBase64(request.documentBytes);
     const { fileName, mediaType } = request.command.document;
@@ -687,6 +688,22 @@ export function operationRequestFor(jobId: string, request: CommandRequest): { n
 /** The read for a stored bill file (`draws.read_bill_document`). */
 export function readBillDocumentRequestFor(jobId: string, billId: string): { name: string; input: Record<string, unknown> } {
   return { name: 'draws.read_bill_document', input: { jobId, billId } };
+}
+
+export function readChangeOrderDocumentRequestFor(jobId: string, changeOrderId: string): { name: string; input: Record<string, unknown> } {
+  return { name: 'draws.read_change_order_document', input: { jobId, changeOrderId } };
+}
+
+export type ChangeOrderConfirmation = Extract<DrawCommand, { type: 'approve_change_order' | 'void_change_order' }>;
+
+export function activeChangeOrderConfirmation(
+  confirmation: ChangeOrderConfirmation | null,
+  order: Pick<ChangeOrder, 'changeOrderId' | 'status'>,
+  canVoid: boolean,
+): ChangeOrderConfirmation | null {
+  if (confirmation?.changeOrderId !== order.changeOrderId) return null;
+  const eligible = confirmation.type === 'approve_change_order' ? order.status === 'draft' : order.status === 'approved' && canVoid;
+  return eligible ? confirmation : null;
 }
 
 export type BillDocumentBytes = { name: string; mediaType: string; bytes: Uint8Array };
