@@ -46,6 +46,13 @@
   font-size: 1.35rem;
 }
 
+@media print, (min-width: 701px) {
+  .packet-sheet :is([data-pricing], [data-owner-paid]) tr > :nth-child(3) {
+    width: 8rem;
+    white-space: nowrap;
+  }
+}
+
 @media screen and (max-width: 700px) {
   .packet-sheet [data-packet="proposal"] .packet-table tbody tr {
     display: grid;
@@ -57,7 +64,7 @@
     gap: 0 12px;
   }
 
-  .packet-sheet [data-packet="proposal"] .packet-table tbody td {
+  .packet-sheet [data-packet="proposal"] .packet-table tbody tr > td[data-label] {
     display: block;
     border: 0;
     padding: 0;
@@ -77,7 +84,7 @@
 
   .packet-sheet [data-pricing] td:nth-child(4),
   .packet-sheet [data-owner-paid] td:nth-child(2),
-  .packet-sheet [data-schedule] td:nth-child(3) { grid-area: amount; text-align: right; }
+  .packet-sheet [data-schedule] td:nth-child(3) { grid-area: amount; justify-self: end; text-align: right; }
 
   .packet-sheet [data-pricing] td:nth-child(2),
   .packet-sheet [data-owner-paid] td:nth-child(3),
@@ -85,7 +92,7 @@
 
   .packet-sheet [data-pricing] td:nth-child(3),
   .packet-sheet [data-owner-paid] td:nth-child(4),
-  .packet-sheet [data-schedule] td:nth-child(4) { grid-area: other; color: var(--muted); text-align: right; }
+  .packet-sheet [data-schedule] td:nth-child(4) { grid-area: other; justify-self: end; color: var(--muted); text-align: right; }
 
   .packet-sheet [data-owner-paid] td:nth-child(4)::before { content: "Contractor "; }
   .packet-sheet [data-schedule] td:nth-child(3)::after { content: " workdays"; }
