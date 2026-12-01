@@ -11,16 +11,19 @@ export type Actor = { kind: 'person' | 'agent'; label?: string };
 export type DrawCategory = { categoryId: string; name: string };
 
 export const changeOrdersCategoryId = 'change-orders';
+export type DrawPricing = 'fixed_price' | 'cost_plus';
 
 /** A billable row from the accepted estimate or from an approved change order. */
 export type DrawLine = {
   lineId: string;
   changeOrderId?: string;
-  pricing?: 'fixed_price';
+  /** Absent on older books, which use fixed-price terms. */
+  pricing?: DrawPricing;
   categoryId: string;
   label: string;
+  /** Accepted estimate on a Cost-Plus line, billing ceiling on a fixed-price line. */
   approvedCents: number;
-  /** Desired markup used by the Draw Helper target. Missing markup means the target is not calculated. */
+  /** Fixed at acceptance on Cost-Plus lines. Missing markup means the target is not calculated. */
   markupBps: number | null;
   /** Cost entered by hand (not from a vendor bill). Missing is not zero. */
   manualCostCents: number | null;
@@ -161,6 +164,8 @@ export type EstimateLockEvent =
 
 export type DrawBook = {
   jobId: string;
+  /** Absent on older books, which use fixed-price terms. */
+  pricing?: DrawPricing;
   customerLabel: string;
   jobLabel: string;
   categories: DrawCategory[];
@@ -176,6 +181,7 @@ export type DrawBook = {
 
 export type PacketLine = {
   lineId: string;
+  pricing?: 'fixed_price';
   label: string;
   approvedCents: number;
   priorCents: number;
@@ -196,12 +202,13 @@ export type PacketContingencyRow = {
 };
 
 export type DrawCharge = {
-  kind: 'fixed-price' | 'change-orders' | 'contingency';
+  kind: 'fixed-price' | 'cost-plus' | 'change-orders' | 'contingency';
   amountCents: number;
 };
 
 export const drawChargeLabels: Record<DrawCharge['kind'], string> = {
   'fixed-price': 'Fixed-price work',
+  'cost-plus': 'Cost-Plus work',
   'change-orders': 'Change orders',
   contingency: 'Contingency',
 };
@@ -222,9 +229,36 @@ export type PacketChangeOrder = {
   remainingCents: number;
 };
 
+export type PacketCostPlusLine = {
+  lineId: string;
+  pricing: 'cost_plus';
+  label: string;
+  estimateCents: number;
+  costToDateCents: number | null;
+  markupBps: number | null;
+  billableToDateCents: number | null;
+  priorCents: number;
+  currentCents: number;
+};
+
+export type PacketCost = {
+  lineId: string;
+  description: string;
+  amountCents: number;
+} & (
+  | { source: 'manual' }
+  | { source: 'vendor_bill'; billId: string; vendorLabel: string; billNumber: string; documentSha256: string | null }
+);
+
 export type DrawPacketVersion =
   | { schema: 'draw-packet/v1' }
-  | { schema: 'draw-packet/v2'; changeOrders: PacketChangeOrder[]; charges: DrawCharge[] };
+  | {
+      schema: 'draw-packet/v2'; changeOrders: PacketChangeOrder[]; charges: DrawCharge[];
+      /** Older v2 packets predate Cost-Plus and omit these fields. */
+      pricing?: DrawPricing;
+      costPlus?: PacketCostPlusLine[];
+      costs?: PacketCost[];
+    };
 
 export type DrawPacketSnapshot = DrawPacketVersion & {
   jobId: string;
@@ -263,7 +297,9 @@ export type DrawPacketSnapshot = DrawPacketVersion & {
   totals: {
     /** Estimate line columns summed: approved, prior, this Draw and remaining. */
     fixedPrice: { approvedCents: number; priorCents: number; currentCents: number; remainingCents: number };
-    /** Approved estimate and change orders plus the funded Contingency pool. */
+    /** Older packets omit Cost-Plus totals. */
+    costPlus?: { estimateCents: number; priorCents: number; currentCents: number };
+    /** Fixed-price estimate lines and change orders plus the funded Contingency pool. */
     contractCents: number;
     /** Billing on earlier issued Draws, before tax. */
     priorBilledBeforeTaxCents: number;
@@ -370,7 +406,11 @@ export function parsePercent(text: string, max = 10000): number | null {
 }
 
 const messages: Record<string, string> = {
-  line_ceiling_exceeded: 'This amount would bill past the line’s approved amount.',
+  line_ceiling_exceeded: 'This amount would bill past the line’s billing limit.',
+  cost_plus_cost_missing: 'Record a cost on this Cost-Plus line before billing it.',
+  cost_plus_markup_missing: 'This Cost-Plus line has no accepted markup and cannot be billed.',
+  cost_plus_markup_fixed: 'The markup on this Cost-Plus line was fixed at acceptance.',
+  percent_not_for_cost_plus: 'Enter an amount to bill on this Cost-Plus line.',
   line_finished: 'This line is marked finished, so no more can be billed on it. Reopen the line to bill it again.',
   contingency_overdraw: 'This would spend more Contingency than is left in the pool.',
   contingency_not_funded: 'Fund the Contingency category before adding Contingency rows.',
@@ -442,6 +482,7 @@ const messages: Record<string, string> = {
   estimate_already_unlocked: 'This estimate is already unlocked.',
   estimate_line_billed: 'Keep the approved amount on lines that already have billing.',
   estimate_line_in_use: 'This estimate line has an ID or reference in use on the Draw book.',
+  estimate_pricing_fixed: 'Pricing is fixed at acceptance.',
   book_invalid: 'The Draw book is not valid.',
   book_field_invalid: 'The Draw book has a missing or invalid field.',
   book_duplicate_id: 'The Draw book lists the same ID twice.',

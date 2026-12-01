@@ -10,6 +10,7 @@ import {
   drawHelperRow,
   drawTotals,
   issueBlockers,
+  lineCeilingCents,
   parseNewBook,
   percentCompleteIsStale,
   percentCompleteSuggestionCents,
@@ -37,6 +38,30 @@ function run(book: DrawBook, ...commands: DrawCommand[]): DrawBook {
 function rejects(fn: () => unknown, code: string) {
   assert.throws(fn, (error: unknown) => error instanceof DrawsError && error.code === code);
 }
+
+test('Cost-Plus needs recorded cost and accepted markup, and a zero markup can bill past the estimate', () => {
+  const fixture = syntheticDrawBook();
+  const missingMarkup = fixture.lines[0]!;
+  const noMarkup = fixture.lines[1]!;
+  Object.assign(missingMarkup, { pricing: 'cost_plus', markupBps: null });
+  Object.assign(noMarkup, { pricing: 'cost_plus', markupBps: 0, approvedCents: 0 });
+  const setAmount = (lineId: string, currentCents: number) => ({ type: 'set_line_amount' as const, drawId: 'd1', lineId, currentCents });
+  const book = run(fixture, { type: 'create_draft', drawId: 'd1' }, { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 });
+  rejects(() => run(book, setAmount(noMarkup.lineId, 1)), 'cost_plus_cost_missing');
+  const recorded = run(book,
+    { type: 'set_manual_cost', lineId: missingMarkup.lineId, manualCostCents: 5 },
+    { type: 'set_manual_cost', lineId: noMarkup.lineId, manualCostCents: 5 },
+    { type: 'set_cost_override', lineId: noMarkup.lineId, overrideCostCents: 9 },
+  );
+  assert.equal(lineCeilingCents(recorded, missingMarkup), null);
+  assert.equal(lineCeilingCents(recorded, noMarkup), 5);
+  assert.equal(drawHelperRow(recorded, 'd1', noMarkup.lineId).suggestedBillCents, 5);
+  rejects(() => run(recorded, setAmount(missingMarkup.lineId, 1)), 'cost_plus_markup_missing');
+  rejects(() => run(recorded, setAmount(noMarkup.lineId, 6)), 'line_ceiling_exceeded');
+  rejects(() => run(recorded, { type: 'set_manual_cost', lineId: noMarkup.lineId, manualCostCents: Number.MAX_SAFE_INTEGER }), 'amount_out_of_range');
+  const issued = run(recorded, setAmount(noMarkup.lineId, 5), { type: 'issue_draw', drawId: 'd1' });
+  assert.equal(issued.draws[0]?.issue?.snapshot.totals.subtotalCents, 5);
+});
 
 test('$10,000 fixed-price line billed $8,000 then $2,000 reaches its ceiling exactly', () => {
   let book = run(

@@ -25,8 +25,11 @@ import {
 let sequence = 0;
 function legacyPacketContent(packet: DrawPacketSnapshot) {
   assert.equal(packet.schema, 'draw-packet/v2');
-  const { digest: _digest, changeOrders: _changeOrders, charges: _charges, schema: _schema, ...content } = packet;
-  return { schema: 'draw-packet/v1' as const, ...content };
+  const { digest: _digest, changeOrders: _changeOrders, charges: _charges, schema: _schema,
+    pricing: _pricing, costPlus: _costPlus, costs: _costs, totals, groups, ...content } = packet;
+  const { costPlus: _costPlusTotals, ...legacyTotals } = totals;
+  const legacyGroups = groups.map((group) => ({ ...group, lines: group.lines.map(({ pricing: _pricing, ...line }) => line) }));
+  return { schema: 'draw-packet/v1' as const, ...content, totals: legacyTotals, groups: legacyGroups };
 }
 
 function run(book: DrawBook, ...commands: DrawCommand[]): DrawBook {
@@ -191,19 +194,33 @@ function reconciles(packet: DrawPacketView) {
   const lines = packet.groups.flatMap((group) => group.lines);
   const sum = (pick: (line: (typeof lines)[number]) => number) => lines.reduce((total, line) => total + pick(line), 0);
   const { totals, contingency } = packet;
+  const orders = packet.schema === 'draw-packet/v2' ? packet.changeOrders : [];
+  const orderApproved = checkedSum(orders.map((order) => order.approvedCents));
+  const orderPrior = checkedSum(orders.map((order) => order.priorCents));
+  const orderCurrent = checkedSum(orders.map((order) => order.currentCents));
+  const orderRemaining = checkedSum(orders.map((order) => order.remainingCents));
+  const costPlus = packet.schema === 'draw-packet/v2' ? packet.costPlus ?? [] : [];
+  const costPlusPrior = checkedSum(costPlus.map((line) => line.priorCents));
+  const costPlusCurrent = checkedSum(costPlus.map((line) => line.currentCents));
+  if (totals.costPlus) {
+    assert.deepEqual(totals.costPlus, {
+      estimateCents: checkedSum(costPlus.map((line) => line.estimateCents)), priorCents: costPlusPrior, currentCents: costPlusCurrent,
+    });
+  }
   assert.equal(totals.fixedPrice.approvedCents, sum((line) => line.approvedCents));
   assert.equal(totals.fixedPrice.priorCents, sum((line) => line.priorCents));
   assert.equal(totals.fixedPrice.currentCents, sum((line) => line.currentCents));
   assert.equal(totals.fixedPrice.remainingCents, sum((line) => line.remainingCents));
-  assert.equal(totals.contractCents, totals.fixedPrice.approvedCents + contingency.fundedCents);
+  assert.equal(totals.contractCents, totals.fixedPrice.approvedCents + orderApproved + contingency.fundedCents);
   assert.equal(contingency.currentCents, contingency.rows.reduce((total, row) => total + row.amountCents, 0));
   assert.equal(contingency.remainingAfterCents, contingency.fundedCents - contingency.priorIssuedCents - contingency.currentCents);
-  assert.equal(totals.priorBilledBeforeTaxCents, totals.fixedPrice.priorCents + contingency.priorIssuedCents);
-  assert.equal(totals.subtotalCents, totals.fixedPrice.currentCents + contingency.currentCents);
+  assert.equal(totals.priorBilledBeforeTaxCents, totals.fixedPrice.priorCents + orderPrior + costPlusPrior + contingency.priorIssuedCents);
+  assert.equal(totals.subtotalCents, totals.fixedPrice.currentCents + orderCurrent + costPlusCurrent + contingency.currentCents);
+  if (packet.schema === 'draw-packet/v2') assert.equal(checkedSum(packet.charges.map((charge) => charge.amountCents)), totals.subtotalCents);
   assert.equal(totals.billedToDateBeforeTaxCents, totals.priorBilledBeforeTaxCents + totals.subtotalCents);
-  // The balance is exactly what is left on the lines plus what is left in the Contingency pool.
-  assert.equal(totals.balanceBeforeTaxCents, totals.fixedPrice.remainingCents + contingency.remainingAfterCents);
-  assert.equal(totals.balanceBeforeTaxCents, totals.contractCents - totals.billedToDateBeforeTaxCents);
+  assert.equal(totals.balanceBeforeTaxCents, totals.fixedPrice.remainingCents + orderRemaining + contingency.remainingAfterCents);
+  const contractBilled = totals.billedToDateBeforeTaxCents - costPlusPrior - costPlusCurrent;
+  assert.equal(totals.balanceBeforeTaxCents, totals.contractCents - contractBilled);
 }
 
 test('every issued packet reconciles, including Contingency when this Draw has none', () => {
@@ -292,6 +309,67 @@ test('a packet issued by the previous build still verifies and yields the origin
     { lineId: 'contingency', description: 'Contingency, Draw 1', amountCents: 2_500 },
   ]);
   assert.equal(face.totalCents, 15_696);
+});
+
+test('a v2 packet issued before Cost-Plus keeps its original digest and fields', () => {
+  const book = run(syntheticDrawBook(),
+    { type: 'create_draft', drawId: 'd1' },
+    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 },
+    { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-foundation', currentCents: 500 },
+    { type: 'issue_draw', drawId: 'd1' },
+  );
+  const issue = book.draws[0]!.issue!;
+  const packet = issue.snapshot;
+  assert.equal(packet.schema, 'draw-packet/v2');
+  // Digest from this synthetic issue on the build before Cost-Plus.
+  issue.snapshot = {
+    ...legacyPacketContent(packet), schema: 'draw-packet/v2', chargeId: 'charge-1', changeOrders: [], charges: packet.charges,
+    digest: '9c94922278a9927b851ee65bb27f42e666469558e7b172b5d1ceae583f251d9c',
+  };
+  assert.deepEqual(reprintPacket(book, 'd1'), issue.snapshot);
+});
+
+test('packets reconcile fixed-price, Cost-Plus, change orders and Contingency across two Draws', () => {
+  const fixture = syntheticDrawBook();
+  const line = fixture.lines.find((item) => item.lineId === 'ln-walls')!;
+  line.pricing = 'cost_plus';
+  line.markupBps = 1000;
+  const first = run(fixture,
+    { type: 'add_change_order', changeOrder: { changeOrderId: 'co-1', description: 'Add a side door', amountCents: 100_000 } },
+    { type: 'approve_change_order', changeOrderId: 'co-1', approvedBy: 'Synthetic Customer', approvedOn: '2026-11-29' },
+    { type: 'register_bill', source: 'synthetic_feed', bill: { billId: 'materials-1', vendorLabel: 'Synthetic Vendor', billNumber: '01', description: 'Materials', amountCents: 14_000 } },
+    { type: 'attach_bill', billId: 'materials-1', lineId: line.lineId },
+    { type: 'set_manual_cost', lineId: line.lineId, manualCostCents: 1000 },
+    { type: 'create_draft', drawId: 'd1' },
+    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 825 },
+    { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-foundation', currentCents: 247_500 },
+    { type: 'set_line_amount', drawId: 'd1', lineId: line.lineId, currentCents: 16_500 },
+    { type: 'set_line_amount', drawId: 'd1', lineId: 'co-1', currentCents: 60_000 },
+    { type: 'add_contingency_row', drawId: 'd1', row: { rowId: 'c1', description: 'Extra work', amountCents: 12_000, attributedLineId: null, costCode: null } },
+    { type: 'issue_draw', drawId: 'd1' },
+  );
+  const one = reprintPacket(first, 'd1');
+  reconciles(one);
+  assert.equal(one.schema, 'draw-packet/v2');
+  assert.equal(one.totals.contractCents, 4_300_000 - line.approvedCents + 100_000 + 500_000);
+  assert.deepEqual([one.totals.subtotalCents, one.totals.taxCents, one.totals.customerChargeCents], [336_000, 27_720, 363_720]);
+  assert.deepEqual(one.charges.map(({ kind, amountCents }) => [kind, amountCents]), [
+    ['fixed-price', 247_500], ['cost-plus', 16_500], ['change-orders', 60_000], ['contingency', 12_000],
+  ]);
+
+  const later = run(first,
+    { type: 'set_manual_cost', lineId: line.lineId, manualCostCents: 1100 },
+    { type: 'create_draft', drawId: 'd2' },
+    { type: 'set_tax_rate', drawId: 'd2', taxRateBps: 0 },
+    { type: 'set_line_amount', drawId: 'd2', lineId: line.lineId, currentCents: 110 },
+    { type: 'set_line_amount', drawId: 'd2', lineId: 'co-1', currentCents: 40_000 },
+    { type: 'issue_draw', drawId: 'd2' },
+  );
+  const two = reprintPacket(later, 'd2');
+  reconciles(two);
+  assert.equal(two.totals.priorBilledBeforeTaxCents, 336_000);
+  assert.equal(two.totals.subtotalCents, 40_110);
+  assert.deepEqual(reprintPacket(later, 'd1'), one);
 });
 
 test('the draft preview is the same line-by-line packet, clearly not issued', () => {

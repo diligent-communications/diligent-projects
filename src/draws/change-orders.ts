@@ -39,9 +39,8 @@ export function findChangeOrder(book: DrawBook, changeOrderId: string): ChangeOr
 export function readChangeOrders(book: DrawBook) {
   return (book.changeOrders ?? []).map((order) => {
     const billedCents = priorBilledCents(book, order.changeOrderId);
-    const leftToBillCents = order.status === 'approved'
-      ? lineCeilingCents(book, findLine(book, order.changeOrderId)) - billedCents
-      : order.status === 'void' ? 0 : null;
+    const ceiling = order.status === 'approved' ? lineCeilingCents(book, findLine(book, order.changeOrderId)) : null;
+    const leftToBillCents = ceiling == null ? (order.status === 'void' ? 0 : null) : ceiling - billedCents;
     return { ...order, billedCents, leftToBillCents };
   });
 }

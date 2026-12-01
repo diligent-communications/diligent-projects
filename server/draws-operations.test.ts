@@ -882,6 +882,56 @@ test('estimate.accept builds the Draw book from the estimate; a Prospect job has
   failure(run('estimate.accept', { jobId: 'SYN-JOB-NONE', requestId: 'x' }), 404, 'unknown_job');
 });
 
+test('Cost-Plus job and row pricing are fixed when an estimate is reaccepted', () => {
+  const store = freshStore();
+  const jobs = jobStoreOf(store);
+  const jobId = 'job-synthetic-1';
+  const template = templates[0]!;
+  const draft = setQuantity(deriveDraft(template, jobId), 'exterior-doors', 3);
+  const snapshot = {
+    jobId, customerName: 'Synthetic Customer', customerPhone: '', siteLabel: '1 Synthetic Way', templateId: template.id,
+    draft, documents: [],
+  };
+  jobs.createJob(jobId, snapshot);
+  const run = (name: string, input: Record<string, unknown>) => call(store, name, input, agent);
+  const accept = (requestId: string, terms: Record<string, unknown> = {}) => run('estimate.accept', { requestId, ...terms });
+  failure(accept('wrong-job', { pricing: 'cost_plus', costPlus: { lineIds: ['materials'] } }), 400, 'invalid_input');
+  failure(accept('wrong-id', { costPlus: { lineIds: ['absent'] } }), 404, 'unknown_line');
+  failure(accept('wrong-list', { costPlus: { lineIds: ['materials', 1] } }), 400, 'invalid_input');
+  const accepted = ok(accept('accept', { costPlus: { lineIds: ['materials'] } }));
+  assert.equal(store.read(jobId)?.book.pricing, 'fixed_price');
+  assert.equal(store.read(jobId)?.book.lines[0]?.pricing, 'cost_plus');
+  assert.deepEqual(jobs.readJob(jobId)?.snapshot, snapshot);
+  ok(run('estimate.unlock', { baseRevision: accepted.revision, requestId: 'unlock', reason: 'Synthetic amendment' }));
+  failure(accept('switch-job', { pricing: 'cost_plus' }), 409, 'estimate_pricing_fixed');
+  failure(accept('switch-row', { costPlus: { lineIds: ['carpet'] } }), 409, 'estimate_pricing_fixed');
+  const amendment = structuredClone(snapshot);
+  amendment.draft.lines.find((line) => line.lineId === 'materials')!.markupBps = 2000;
+  const updated = jobs.submit(jobId, {
+    baseRevision: 1, opId: 'amend', snapshot: amendment,
+  }, { actor: agent, operation: 'synthetic.amend', at: now() });
+  assert.equal(updated.status, 'accepted');
+  const reaccepted = ok(accept('reaccept'));
+  const material = reaccepted.book.lines.find((line) => line.lineId === 'materials');
+  assert.equal(reaccepted.book.pricing, 'fixed_price');
+  assert.equal(material?.pricing, 'cost_plus');
+  assert.equal(material?.markupBps, 1000);
+  assert.equal(reaccepted.book.lines.find((line) => line.lineId === 'carpet')?.pricing, 'fixed_price');
+});
+
+test('a Draw book saved before pricing reads as fixed-price throughout', () => {
+  const store = freshStore();
+  const book = syntheticDrawBook();
+  const saved = store.create(book.jobId, {
+    requestId: 'legacy-book', contentHash: 'legacy-book', meta: { actor: agent, operation: 'fixture', at: now() },
+  }, () => ({ book, data: null }));
+  assert.equal(saved.status, 'accepted');
+  const read = (ok(call(store, 'draws.get_book', {})).data as { book: DrawBook }).book;
+  assert.equal(read.pricing, 'fixed_price');
+  assert.ok(read.lines.every((line) => line.pricing === 'fixed_price'));
+  assert.deepEqual(store.read(book.jobId)?.book, book);
+});
+
 /* ------------------------------------------------------------------ Draw invoices (Billing slice B) */
 
 /** A Billing operation through the same catalog, beside the Draws store's job store. */

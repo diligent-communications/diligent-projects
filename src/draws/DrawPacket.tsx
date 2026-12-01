@@ -11,6 +11,9 @@ import { approvedContingencyText, packetIssueDateText, remainingContingencyText,
 
 export function DrawPacket({ packet, preview = false, supporting = false }: { packet: DrawPacketView; preview?: boolean; supporting?: boolean }) {
   const { totals, contingency } = packet;
+  const costPlus = packet.schema === 'draw-packet/v2' ? packet.costPlus ?? [] : [];
+  const costs = packet.schema === 'draw-packet/v2' ? packet.costs ?? [] : [];
+  const pricingLabel = packet.schema === 'draw-packet/v2' && packet.pricing === 'cost_plus' ? ' · Cost-Plus' : '';
   return (
     <article className={`draw-packet${preview ? ' is-preview' : ''}`} data-digest={packet.digest ?? undefined}>
       {preview ? (
@@ -21,11 +24,11 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
       <header className="draw-packet-head">
         <div>
           {supporting ? (
-            <h2>Progress Draw {packet.drawNumber}, supporting packet</h2>
+            <h2>Progress Draw {packet.drawNumber}, supporting packet{pricingLabel}</h2>
           ) : (
             <>
               <p className="draws-eyebrow">Progress Draw {packet.drawNumber}</p>
-              <h2>{packet.invoiceNumber ? `Invoice ${packet.invoiceNumber}` : `Draw ${packet.drawNumber}`}</h2>
+              <h2>{packet.invoiceNumber ? `Invoice ${packet.invoiceNumber}` : `Draw ${packet.drawNumber}`}{pricingLabel}</h2>
             </>
           )}
           <p className="draws-meta">
@@ -75,7 +78,7 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
         </dl>
       </section>
 
-      <div className="draws-table-wrap">
+      {packet.groups.length > 0 || costPlus.length === 0 ? <div className="draws-table-wrap">
         <table className="draws-table packet-lines">
           <caption>Draw {packet.drawNumber} fixed-price lines</caption>
           <thead>
@@ -119,7 +122,70 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
             </tr>
           </tfoot>
         </table>
-      </div>
+      </div> : null}
+
+      {costPlus.length > 0 ? (
+        <section className="draws-table-wrap">
+          <h3>Cost-Plus work</h3>
+          <table className="draws-table packet-lines" aria-label="Cost-Plus work">
+            <thead>
+              <tr>
+                <th scope="col" className="col-item">Item</th>
+                <th scope="col" className="draws-num">Estimate</th>
+                <th scope="col" className="draws-num">Cost to date</th>
+                <th scope="col" className="draws-num">Markup</th>
+                <th scope="col" className="draws-num">Prior</th>
+                <th scope="col" className="draws-num">This Draw</th>
+              </tr>
+            </thead>
+            <tbody>
+              {costPlus.map((line) => (
+                <tr key={line.lineId} className="draws-line-row" data-line-id={line.lineId}>
+                  <th scope="row" className="col-item" data-label="Item">{line.label}</th>
+                  <td className="draws-num" data-label="Estimate">{formatMoney(line.estimateCents)}</td>
+                  <td className="draws-num" data-label="Cost to date">{formatMoney(line.costToDateCents)}</td>
+                  <td className="draws-num" data-label="Markup">{formatRate(line.markupBps)}</td>
+                  <td className="draws-num" data-label="Prior">{formatMoney(line.priorCents)}</td>
+                  <td className="draws-num" data-label="This Draw">{formatMoney(line.currentCents)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      ) : null}
+
+      {costs.length > 0 ? (
+        <section className="draws-table-wrap">
+          <h3>Cost-Plus costs</h3>
+          <table className="draws-table packet-lines" aria-label="Cost-Plus costs">
+            <thead>
+              <tr>
+                <th scope="col" className="col-item">Description</th>
+                <th scope="col">Vendor</th>
+                <th scope="col">Bill number</th>
+                <th scope="col" className="draws-num">Amount</th>
+              </tr>
+            </thead>
+            {costPlus.map((line) => {
+              const lineCosts = costs.filter((cost) => cost.lineId === line.lineId);
+              if (lineCosts.length === 0) return null;
+              return (
+                <tbody key={line.lineId}>
+                  <tr className="draws-category-row"><th scope="rowgroup" colSpan={4}>{line.label}</th></tr>
+                  {lineCosts.map((cost) => (
+                    <tr key={cost.source === 'vendor_bill' ? `bill-${cost.billId}` : 'manual'} className="draws-line-row">
+                      <th scope="row" className="col-item" data-label="Description">{cost.description || '—'}</th>
+                      <td data-label="Vendor">{cost.source === 'vendor_bill' ? cost.vendorLabel : '—'}</td>
+                      <td data-label="Bill number">{cost.source === 'vendor_bill' ? cost.billNumber : '—'}</td>
+                      <td className="draws-num" data-label="Amount">{formatMoney(cost.amountCents)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              );
+            })}
+          </table>
+        </section>
+      ) : null}
 
       {packet.schema === 'draw-packet/v2' && packet.changeOrders.length > 0 ? (
         <div className="draws-table-wrap">

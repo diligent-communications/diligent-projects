@@ -7,10 +7,12 @@ import {
   issuedDraws,
   lineCeilingCents,
   priorBilledCents,
+  recordedCostCents,
 } from './engine.ts';
 import {
   checkedAdd, checkedSum, checkIssueDate, DrawsError, formatMoney, localBusinessDate,
-  type Actor, type DrawBook, type DrawPacketSnapshot, type DrawPacketVersion, type PacketChangeOrder, type PacketGroup,
+  type Actor, type DrawBook, type DrawPacketSnapshot, type DrawPacketVersion, type PacketChangeOrder, type PacketCost,
+  type PacketCostPlusLine, type PacketGroup,
 } from './model.ts';
 
 export { checkedAdd, checkedSum };
@@ -172,21 +174,35 @@ export function packetIssueDateText(packet: Pick<DrawPacketView, 'issueDate'>): 
  */
 export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta): PacketVersion2 & Omit<PacketViewFields, 'digest'> {
   const draw = findDraw(book, drawId);
-  const lines = book.lines.map((line) => {
-    const prior = priorBilledCents(book, line.lineId, meta.drawNumber);
-    const current = entryCents(draw, line.lineId);
-    return {
-      lineId: line.lineId,
-      changeOrderId: line.changeOrderId,
-      categoryId: line.categoryId,
-      label: line.label,
-      approvedCents: line.approvedCents,
-      priorCents: prior,
-      currentCents: current,
-      remainingCents: lineCeilingCents(book, line) - checkedAdd(prior, current),
-      done: line.done,
-    };
-  });
+  const lines = [];
+  const costPlus: PacketCostPlusLine[] = [];
+  const costs: PacketCost[] = [];
+  for (const line of book.lines) {
+    const { lineId, label, approvedCents } = line;
+    const priorCents = priorBilledCents(book, lineId, meta.drawNumber);
+    const currentCents = entryCents(draw, lineId);
+    const ceiling = lineCeilingCents(book, line);
+    if (line.pricing === 'cost_plus') {
+      costPlus.push({
+        lineId, label, pricing: 'cost_plus', estimateCents: approvedCents, priorCents, currentCents,
+        costToDateCents: recordedCostCents(book, lineId), markupBps: line.markupBps, billableToDateCents: ceiling,
+      });
+      if (line.manualCostCents != null) {
+        costs.push({ lineId, source: 'manual', description: 'Hand-entered cost', amountCents: line.manualCostCents });
+      }
+      for (const bill of book.bills) {
+        if (bill.attachedLineId !== lineId) continue;
+        const { billId, vendorLabel, billNumber, description, amountCents, documentSha256 } = bill;
+        costs.push({ lineId, source: 'vendor_bill', billId, vendorLabel, billNumber, description, amountCents, documentSha256 });
+      }
+    } else {
+      lines.push({
+        lineId, label, approvedCents, priorCents, currentCents, pricing: 'fixed_price' as const,
+        categoryId: line.categoryId, changeOrderId: line.changeOrderId, done: line.done,
+        remainingCents: (ceiling ?? approvedCents) - checkedAdd(priorCents, currentCents),
+      });
+    }
+  }
   const estimateLines = lines.filter((line) => !line.changeOrderId);
   const groups: PacketGroup[] = groupLinesForPacket(book, estimateLines).map((group) => ({
     categoryId: group.categoryId,
@@ -222,9 +238,16 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
     currentCents: checkedSum(estimateLines.map((line) => line.currentCents)),
     remainingCents: checkedSum(estimateLines.map((line) => line.remainingCents)),
   };
+  const costPlusTotals = {
+    estimateCents: checkedSum(costPlus.map((line) => line.estimateCents)),
+    priorCents: checkedSum(costPlus.map((line) => line.priorCents)),
+    currentCents: checkedSum(costPlus.map((line) => line.currentCents)),
+  };
   const contractCents = checkedAdd(fixedPrice.approvedCents, checkedSum(changeOrders.map((order) => order.approvedCents)), funded);
-  const priorBilled = checkedAdd(fixedPrice.priorCents, checkedSum(changeOrders.map((order) => order.priorCents)), priorIssuedContingency);
+  const contractPriorCents = checkedAdd(fixedPrice.priorCents, checkedSum(changeOrders.map((order) => order.priorCents)), priorIssuedContingency);
+  const priorBilled = checkedAdd(contractPriorCents, costPlusTotals.priorCents);
   const billedToDate = checkedAdd(priorBilled, totals.subtotalCents);
+  const contractBilledCents = checkedAdd(contractPriorCents, totals.subtotalCents - costPlusTotals.currentCents);
   return {
     schema: 'draw-packet/v2',
     jobId: book.jobId,
@@ -238,6 +261,9 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
     taxRateBps: draw.taxRateBps,
     groups,
     changeOrders,
+    pricing: book.pricing ?? 'fixed_price',
+    costPlus,
+    costs,
     charges: totals.charges,
     poolFunded: ledger.fundedCents != null,
     contingency: {
@@ -257,6 +283,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
     },
     totals: {
       fixedPrice,
+      costPlus: costPlusTotals,
       contractCents,
       priorBilledBeforeTaxCents: priorBilled,
       fixedPriceCurrentCents: totals.fixedPriceCents,
@@ -265,7 +292,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
       taxCents: totals.taxCents,
       customerChargeCents: totals.customerChargeCents,
       billedToDateBeforeTaxCents: billedToDate,
-      balanceBeforeTaxCents: contractCents - billedToDate,
+      balanceBeforeTaxCents: contractCents - contractBilledCents,
     },
   };
 }
