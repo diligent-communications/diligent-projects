@@ -95,18 +95,18 @@ The Schedule screen is the Schedule link in the job's navigation (`#/job/<jobId>
 | `schedule.read` | read | Schedule sheet (opening the Schedule screen) | `POST /api/operations/schedule.read` | `projects schedule.read` | `schedule_read` |
 | `schedule.calendar` | read | Schedule calendar (browsing never writes) | `POST /api/operations/schedule.calendar` | `projects schedule.calendar` | `schedule_calendar` |
 | `schedule.start` | write | Schedule: Start schedule | `POST /api/operations/schedule.start` | `projects schedule.start` | `schedule_start` |
-| `schedule.anchor.set` | write | Schedule: Job start date and Clear job start | `POST /api/operations/schedule.anchor.set` | `projects schedule.anchor.set` | `schedule_anchor_set` |
-| `schedule.task.start` | write | Schedule sheet Start, phone Start quick edit | `POST /api/operations/schedule.task.start` | `projects schedule.task.start` | `schedule_task_start` |
+| `schedule.anchor.set` | write | Schedule header line: Job start, in the pane, and Clear job start | `POST /api/operations/schedule.anchor.set` | `projects schedule.anchor.set` | `schedule_anchor_set` |
+| `schedule.task.start` | write | Schedule sheet Start, phone Start quick edit in the task pane | `POST /api/operations/schedule.task.start` | `projects schedule.task.start` | `schedule_task_start` |
 | `schedule.task.duration` | write | Schedule sheet Days | `POST /api/operations/schedule.task.duration` | `projects schedule.task.duration` | `schedule_task_duration` |
 | `schedule.task.finish` | write | Schedule sheet Finish | `POST /api/operations/schedule.task.finish` | `projects schedule.task.finish` | `schedule_task_finish` |
-| `schedule.task.link` | write | Schedule sheet After and lag | `POST /api/operations/schedule.task.link` | `projects schedule.task.link` | `schedule_task_link` |
-| `schedule.task.mode` | write | Schedule sheet Pin and Unpin | `POST /api/operations/schedule.task.mode` | `projects schedule.task.mode` | `schedule_task_mode` |
+| `schedule.task.link` | write | Schedule task pane: Follows and lag | `POST /api/operations/schedule.task.link` | `projects schedule.task.link` | `schedule_task_link` |
+| `schedule.task.mode` | write | Schedule task pane: Pin and Unpin | `POST /api/operations/schedule.task.mode` | `projects schedule.task.mode` | `schedule_task_mode` |
 | `schedule.task.confirmation` | write | Schedule sheet Confirmed toggle | `POST /api/operations/schedule.task.confirmation` | `projects schedule.task.confirmation` | `schedule_task_confirmation` |
 | `schedule.task.assign` | write | Schedule sheet Contractor | `POST /api/operations/schedule.task.assign` | `projects schedule.task.assign` | `schedule_task_assign` |
 | `schedule.task.completion` | write | Schedule sheet Done | `POST /api/operations/schedule.task.completion` | `projects schedule.task.completion` | `schedule_task_completion` |
 | `schedule.task.rename` | write | Schedule sheet task name | `POST /api/operations/schedule.task.rename` | `projects schedule.task.rename` | `schedule_task_rename` |
 | `schedule.task.add` | write | Schedule sheet + Add task | `POST /api/operations/schedule.task.add` | `projects schedule.task.add` | `schedule_task_add` |
-| `schedule.task.remove` | write | Schedule sheet Remove | `POST /api/operations/schedule.task.remove` | `projects schedule.task.remove` | `schedule_task_remove` |
+| `schedule.task.remove` | write | Schedule task pane: Remove | `POST /api/operations/schedule.task.remove` | `projects schedule.task.remove` | `schedule_task_remove` |
 | `schedule.save` | write | Schedule sync from this device (every sheet edit, Keep my copy) | `POST /api/operations/schedule.save` (the app sync) | `projects schedule.save` | `schedule_save` |
 
 ### The Schedule app sync

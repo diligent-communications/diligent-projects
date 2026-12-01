@@ -1,0 +1,99 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { applyScheduleEdit, needsConfirmation } from './engine.ts';
+import { taskById } from './model.ts';
+import { afterText, cellCommit, parseSheetDate, savedCellText, scheduleColumns, scheduleNarrow, scheduleSheetRows, sheetDateText, taskIdOfKey, taskKey } from './schedule-sheet.ts';
+import { defaultScheduleTemplateId, findScheduleTemplate, startFromTemplate } from './templates.ts';
+
+const fresh = () => startFromTemplate(findScheduleTemplate(defaultScheduleTemplateId)!, 'SYN-JOB-1', '2027-03-01');
+
+test('the eight columns, in order, fit beside the helper pane at a 1280 px window, with Task no narrower than before', () => {
+  assert.deepEqual(scheduleColumns.map((column) => column.title), ['Confirmed', 'Task', 'Contractor', 'Start', 'Days', 'Finish', 'After', 'Done']);
+  const total = scheduleColumns.reduce((sum, column) => sum + column.width, 0);
+  // Room beside the pane at 1280 px is 766 px, 751 px when the page's scroll bar shows (measured for Estimate).
+  assert.ok(total <= 751, `columns take ${total} px`);
+  assert.ok(scheduleColumns.find((column) => column.key === 'task')!.width >= 166, 'Task keeps the 166 px it had before the sidebar');
+  assert.ok(scheduleColumns.every((column) => column.sortable === false), 'a banded sheet keeps the document order');
+  assert.equal(scheduleColumns[0]!.key, 'confirm', 'Confirmed stays the first column');
+  assert.deepEqual([scheduleNarrow.main, scheduleNarrow.side], ['task', 'confirm'], 'on a phone the confirm toggle is on the right');
+});
+
+test('rows: a dark band per phase, then its tasks in order; a finished task reads as done; no row is tinted', () => {
+  let schedule = fresh();
+  const first = schedule.tasks[0]!;
+  schedule = applyScheduleEdit(schedule, { kind: 'setComplete', taskId: first.taskId, complete: true });
+  const rows = scheduleSheetRows(schedule);
+  assert.equal(rows[0]!.kind, 'band');
+  assert.equal(rows[0]!.className, 'row-band-category');
+  assert.equal(rows.filter((row) => row.kind === 'band').length, schedule.phases.length);
+  assert.deepEqual(rows.filter((row) => row.kind === 'task').map((row) => row.key), schedule.tasks.map((task) => taskKey(task.taskId)));
+  const done = rows.find((row) => row.key === taskKey(first.taskId))!;
+  assert.match(done.className, /\bis-done\b/);
+  assert.ok(rows.every((row) => !/\btone-/.test(row.className)), 'Schedule rows are not tinted');
+  assert.equal(taskIdOfKey(taskKey('framing')), 'framing');
+  assert.equal(taskIdOfKey('band:shell'), null);
+});
+
+test('the Needs confirmation filter drops tasks and the bands left empty', () => {
+  const schedule = fresh();
+  const pending = new Set(needsConfirmation(schedule).map((task) => task.taskId));
+  const confirmed = applyScheduleEdit(schedule, { kind: 'setConfirmed', taskId: schedule.tasks[0]!.taskId, confirmed: true });
+  const left = new Set(needsConfirmation(confirmed).map((task) => task.taskId));
+  const rows = scheduleSheetRows(confirmed, (task) => left.has(task.taskId));
+  assert.equal(rows.filter((row) => row.kind === 'task').length, pending.size - 1);
+  for (const [index, row] of rows.entries()) {
+    if (row.kind === 'band') assert.equal(rows[index + 1]?.kind, 'task', `${row.key} has a task under it`);
+  }
+});
+
+test('After shows words: the task it follows with its lag, the job start, or the date it is pinned to', () => {
+  let schedule = fresh();
+  const [a, b] = schedule.tasks;
+  assert.equal(afterText(schedule, a!), 'Job start');
+  schedule = applyScheduleEdit(schedule, { kind: 'link', taskId: b!.taskId, predecessorId: a!.taskId, lagDays: 2, scheduleMode: 'dependency' });
+  assert.equal(afterText(schedule, taskById(schedule, b!.taskId)), `After ${a!.name} +2d`);
+  schedule = applyScheduleEdit(schedule, { kind: 'moveStart', taskId: b!.taskId, start: '2027-04-05' });
+  assert.equal(afterText(schedule, taskById(schedule, b!.taskId)), 'Pinned Mon Apr 5');
+});
+
+test('dates are typed as month/day/4-digit year or year-month-day; blank and half-typed dates are refused', () => {
+  assert.equal(sheetDateText('2027-03-05'), '3/5/2027');
+  assert.equal(sheetDateText(null), '');
+  assert.deepEqual(parseSheetDate('3/5/2027', 'Start'), { ok: true, value: '2027-03-05' });
+  assert.deepEqual(parseSheetDate(' 2027-03-05 ', 'Start'), { ok: true, value: '2027-03-05' });
+  for (const text of ['', '3/5', '3/5/27', '2/30/2027', '13/1/2027', '2027-3-5', 'soon', '3/5/0027']) {
+    assert.equal(parseSheetDate(text, 'Start').ok, false, JSON.stringify(text));
+  }
+  assert.match((parseSheetDate('', 'Finish') as { message: string }).message, /^Finish needs a full date/);
+});
+
+test('a typed cell commits one edit, nothing for the saved value again, or a refusal for its own row', () => {
+  const schedule = fresh();
+  const task = schedule.tasks[0]!;
+  for (const column of ['task', 'contact', 'start', 'days', 'finish'] as const) {
+    assert.deepEqual(cellCommit(task, column, savedCellText(task, column)), { kind: 'none' }, `${column}: the saved value changes nothing`);
+  }
+  // The same start in the other spelling changes nothing too: a moved Start would pin the task.
+  assert.deepEqual(cellCommit(task, 'start', task.start!), { kind: 'none' });
+  assert.deepEqual(cellCommit(task, 'start', '3/8/2027'), { kind: 'edit', edit: { kind: 'moveStart', taskId: task.taskId, start: '2027-03-08' } });
+  assert.deepEqual(cellCommit(task, 'days', ' 4 '), { kind: 'edit', edit: { kind: 'setDuration', taskId: task.taskId, durationDays: 4 } });
+  assert.deepEqual(cellCommit(task, 'contact', ' Sample Framing '), { kind: 'edit', edit: { kind: 'assign', taskId: task.taskId, assignedContact: 'Sample Framing' } });
+  assert.deepEqual(cellCommit(task, 'task', 'Layout'), { kind: 'edit', edit: { kind: 'rename', taskId: task.taskId, name: 'Layout' } });
+  assert.equal(cellCommit(task, 'days', '').kind, 'refused', 'blank days is refused, never 0');
+  assert.equal(cellCommit(task, 'days', '0').kind, 'refused');
+  assert.equal(cellCommit(task, 'task', '  ').kind, 'refused');
+  assert.equal(cellCommit(task, 'finish', '3/8').kind, 'refused');
+});
+
+test('the phone Start quick edit moves Start and recalculates Finish from the current duration', () => {
+  let schedule = fresh();
+  const task = schedule.tasks.find((one) => one.durationDays > 1)!;
+  const commit = cellCommit(task, 'start', '3/15/2027');
+  assert.equal(commit.kind, 'edit');
+  schedule = applyScheduleEdit(schedule, (commit as { edit: Parameters<typeof applyScheduleEdit>[1] }).edit);
+  const moved = taskById(schedule, task.taskId);
+  assert.equal(moved.start, '2027-03-15');
+  assert.equal(moved.durationDays, task.durationDays);
+  assert.equal(savedCellText(moved, 'finish'), sheetDateText(moved.finish));
+  assert.notEqual(moved.finish, task.finish);
+});

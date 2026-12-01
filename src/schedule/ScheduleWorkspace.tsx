@@ -48,10 +48,9 @@ function ConflictPanel({ record, onKeep, onUseServer }: { record: LocalSchedule;
   const revision = record.conflict.serverRevision;
   return (
     <section className="sync-panel is-conflict" aria-label="Choose which schedule to keep">
-      <h2>Two versions of this schedule</h2>
-      <p>
-        Someone else saved revision {revision} while this device had unsent edits. Nothing has been overwritten.
-        {lines.length === 0 ? ' The two copies have the same tasks and dates.' : ' What differs (this device first, then the saved copy):'}
+      <p className="sync-title">
+        Revision {revision} was saved elsewhere while this device had unsent edits.
+        {lines.length === 0 ? ' The two copies have the same tasks and dates.' : ' This device first, then the saved copy:'}
       </p>
       {lines.length > 0 && (
         <ul className="sync-differences">
@@ -61,28 +60,23 @@ function ConflictPanel({ record, onKeep, onUseServer }: { record: LocalSchedule;
       <div className="sync-actions">
         {confirm === 'keep' ? (
           <span className="inline-confirm" role="group" aria-label="Keep this device's copy?">
-            <span>This replaces revision {revision} with this device&apos;s copy, including every value listed above.</span>
-            <button type="button" className="row-button is-primary" onClick={() => { setConfirm(null); onKeep(); }}>Keep my copy</button>
-            <button type="button" className="row-button" onClick={() => setConfirm(null)}>Cancel</button>
+            <span>This replaces revision {revision} whole with this device&apos;s copy, including every value listed above. A change made only in revision {revision} is undone.</span>
+            <button type="button" className="button button-main" onClick={() => { setConfirm(null); onKeep(); }}>Keep my copy</button>
+            <button type="button" className="button" onClick={() => setConfirm(null)}>Cancel</button>
           </span>
         ) : confirm === 'drop' ? (
           <span className="inline-confirm" role="group" aria-label="Use the saved copy?">
             <span>This drops the edits on this device.</span>
-            <button type="button" className="row-button is-danger" onClick={() => { setConfirm(null); onUseServer(); }}>Use saved copy</button>
-            <button type="button" className="row-button" onClick={() => setConfirm(null)}>Cancel</button>
+            <button type="button" className="button button-danger" onClick={() => { setConfirm(null); onUseServer(); }}>Use saved copy</button>
+            <button type="button" className="button" onClick={() => setConfirm(null)}>Cancel</button>
           </span>
         ) : (
           <>
-            <button type="button" className="row-button is-primary" onClick={() => setConfirm('keep')}>Keep my copy</button>
-            <button type="button" className="row-button" onClick={() => setConfirm('drop')}>Use saved copy</button>
+            <button type="button" className="button button-main" onClick={() => setConfirm('keep')}>Keep my copy</button>
+            <button type="button" className="button" onClick={() => setConfirm('drop')}>Use saved copy</button>
           </>
         )}
       </div>
-      <p className="sync-help">
-        Keep my copy sends this device&apos;s schedule as the next revision. It replaces the saved copy whole, so any change
-        made only in revision {revision} (such as a task someone else marked tentative or confirmed) is undone. Use saved copy
-        replaces this device&apos;s schedule with revision {revision} and drops the edits made here.
-      </p>
     </section>
   );
 }
@@ -90,20 +84,20 @@ function ConflictPanel({ record, onKeep, onUseServer }: { record: LocalSchedule;
 function RefusedPanel({ onSendAgain, onUseSaved }: { onSendAgain: () => void; onUseSaved?: () => void }) {
   const [asking, setAsking] = useState(false);
   return (
-    <section className="sync-panel" aria-label="Save refused">
+    <section className="sync-panel is-refused" aria-label="Save refused">
+      <p className="sync-title">The last save was refused.</p>
       <div className="sync-actions">
-        <button type="button" className="row-button is-primary" onClick={onSendAgain}>Send again</button>
+        <button type="button" className="button button-main" onClick={onSendAgain}>Send again</button>
         {onUseSaved && (asking ? (
           <span className="inline-confirm" role="group" aria-label="Use the saved copy?">
             <span>This drops the edits on this device and shows what is saved.</span>
-            <button type="button" className="row-button is-danger" onClick={() => { setAsking(false); onUseSaved(); }}>Use saved copy</button>
-            <button type="button" className="row-button" onClick={() => setAsking(false)}>Cancel</button>
+            <button type="button" className="button button-danger" onClick={() => { setAsking(false); onUseSaved(); }}>Use saved copy</button>
+            <button type="button" className="button" onClick={() => setAsking(false)}>Cancel</button>
           </span>
         ) : (
-          <button type="button" className="row-button" onClick={() => setAsking(true)}>Use saved copy</button>
+          <button type="button" className="button" onClick={() => setAsking(true)}>Use saved copy</button>
         ))}
       </div>
-      <p className="sync-help">Send again tries this device&apos;s copy once more. If the server keeps refusing it, Use saved copy takes the saved schedule instead.</p>
     </section>
   );
 }
@@ -291,7 +285,7 @@ export function ScheduleWorkspace({
       )}
       {(record?.saveState === 'uncertain' || record?.saveState === 'sending') && transport && (
         <div className="sync-actions">
-          <button type="button" className="row-button" onClick={() => void controller.current?.checkNow({ takeOverSending: true })}>Check now</button>
+          <button type="button" className="button" onClick={() => void controller.current?.checkNow({ takeOverSending: true })}>Check now</button>
         </div>
       )}
     </>
@@ -299,6 +293,7 @@ export function ScheduleWorkspace({
 
   return (
     <ScheduleScreen
+      jobId={jobId}
       schedule={record?.document ?? null}
       today={today}
       saveText={saveText}
