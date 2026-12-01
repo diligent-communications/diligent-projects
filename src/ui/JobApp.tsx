@@ -7,9 +7,8 @@ import { readJobs, visibleJobs, type JobListEntry } from '../jobs/list';
 import { documentSizeError, isMediaType, maxDetailLength } from '../jobs/limits';
 import { reconcileSyncResult, recordAfterApiRefresh, recordAfterOnline, recordAfterOpenSave, recordAfterTabBroadcast, recordForOpenJob } from '../jobs/reconcile';
 import { adoptLatestApiCopy, broadcastStored, documentRemovalResult, fetchServerDocument, flushJob, jobBroadcastName, loadApiJob, persistRecord, recordNeedsSync, refreshFromApi, removeSavedDocument, sha256Bytes } from '../jobs/sync';
-import { canPinPreview, detailsReady, pinSavedRevision, previewStatusText } from '../jobs/packet';
+import { canPinPreview, detailsReady } from '../jobs/packet';
 import { keepBrowserCopy, keepTabCopy, recoveryPanel, shouldLoadBroadcast, snapshotDifferences, tabNoticeFor, useOtherTab, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
-import { canonicalJson } from '../jobs/revision';
 import { EstimateScreen } from './EstimateScreen';
 import { ScheduleRoute } from '../schedule/ScheduleRoute';
 import { DrawsRoute } from '../draws/DrawsRoute';
@@ -17,9 +16,9 @@ import { AcceptEstimateAction } from './AcceptEstimateDialog';
 import { readDrawsStanding, type DrawsStanding } from '../draws/http-transport';
 import { EstimateUnlockSettings } from './EstimateUnlockSettings';
 import { useEstimateLock } from './estimate-lock-read';
-import { PacketPreview, type PacketView } from './PacketPreview';
+import type { PacketView } from './PacketPreview';
+import { PreviewScreen } from './PreviewScreen';
 import { jobColumns, jobNarrow, jobRows } from './jobs-list';
-import { previewPinStep } from './preview-pin';
 import { SheetGrid } from '../grid/SheetGrid';
 import { BillingRoute } from '../billing/BillingRoute';
 import { useDocumentTitle } from './document-title';
@@ -248,7 +247,7 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
   }, [jobId, screen, drawsReads]);
   const reloadDraws = () => setDrawsReads((count) => count + 1);
   const [record, setRecord] = useState(initialRecord);
-  const estimateLock = useEstimateLock(jobId, screen, record, drawsReads);
+  const estimateLock = useEstimateLock(jobId, screen === 'preview' ? undefined : screen, record, drawsReads);
   const hasEstimate = Boolean(record?.snapshot.draft);
   const [preview, setPreview] = useState<{ name: string; text?: string; url?: string; mediaType?: string; missing?: boolean } | null>(null);
   const [fileError, setFileError] = useState('');
@@ -292,13 +291,10 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
    * Load a newer saved revision from the local API, such as one an agent wrote, into a copy with nothing waiting to
    * sync. A copy with unsaved edits keeps them; its next sync shows the newer revision as a conflict.
    */
-  function refreshSavedCopy(onSettled?: () => void) {
+  const refreshSavedCopy = useCallback(async () => {
     // Typed input that is not in the draft yet (a manual cost or quantity) holds the refresh, so it is never dropped.
-    if (unsavedEditRef.current) {
-      onSettled?.();
-      return;
-    }
-    void refreshFromApi(jobId, { writerId, hold: () => unsavedEditRef.current }).then((refresh) => {
+    if (unsavedEditRef.current) return;
+    await refreshFromApi(jobId, { writerId, hold: () => unsavedEditRef.current }).then((refresh) => {
       setRecord((current) => {
         if (!current) return current;
         const visible = recordAfterApiRefresh(current, refresh, unsavedEditRef.current);
@@ -306,8 +302,8 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
         recordRef.current = visible;
         return visible;
       });
-    }).catch(() => undefined).finally(() => onSettled?.());
-  }
+    }).catch(() => undefined);
+  }, [jobId, writerId]);
 
   useEffect(() => {
     let live = true;
@@ -327,7 +323,7 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
           recordRef.current = visible;
           setRecord(visible);
           if (stored) {
-            refreshSavedCopy(() => live && setLoadRefreshSettled(true));
+            void refreshSavedCopy().finally(() => live && setLoadRefreshSettled(true));
             return;
           }
         }
@@ -346,7 +342,7 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
     // Returning to the tab checks the local API again.
     const onFocus = () => {
       if (document.visibilityState === 'hidden') return;
-      if (recordRef.current) refreshSavedCopy();
+      if (recordRef.current) void refreshSavedCopy();
       else void openCopy();
     };
     window.addEventListener('focus', onFocus);
@@ -358,12 +354,12 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
       window.removeEventListener('online', onFocus);
       document.removeEventListener('visibilitychange', onFocus);
     };
-  }, [jobId, writerId]);
+  }, [jobId, writerId, refreshSavedCopy]);
 
-  const active = route !== null;
+  const active = route !== null && screen !== 'preview';
   useEffect(() => {
-    if (active && recordRef.current) refreshSavedCopy();
-  }, [active]);
+    if (active && recordRef.current) void refreshSavedCopy();
+  }, [active, refreshSavedCopy]);
 
   useEffect(() => {
     const onUnload = (event: BeforeUnloadEvent) => {
@@ -451,7 +447,7 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
     return () => window.removeEventListener('online', retry);
   }, []);
 
-  async function commit(next: LocalRecord, purpose: 'edit' | 'resolution' = 'edit') {
+  const commit = useCallback(async (next: LocalRecord, purpose: 'edit' | 'resolution' = 'edit') => {
     const serial = ++commitSerial.current;
     const stamped = { ...next, writerId };
     recordRef.current = stamped;
@@ -463,7 +459,10 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
     setRecord(visible);
     broadcastStored(visible);
     return visible;
-  }
+  }, [writerId]);
+  const isCurrentPreviewRecord = useCallback((candidate: LocalRecord) => (
+    recordRef.current === candidate && !unsavedEditRef.current
+  ), []);
 
   function updateSnapshot(recipe: (snapshot: JobSnapshot) => JobSnapshot) {
     const current = recordRef.current;
@@ -613,35 +612,6 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
     });
   }
 
-  function pinPreview() {
-    const current = recordRef.current;
-    if (estimateLock?.locked) {
-      window.location.hash = jobHref(jobId, 'preview');
-      return;
-    }
-    if (!current || !canPinPreview(current, unsavedEdit)) return;
-    const next = pinSavedRevision(current, template);
-    void commit(next);
-    window.location.hash = jobHref(jobId, 'preview');
-  }
-
-  // Opening Preview shows the saved revision's packet: once the page's load-time API read has settled, the first time
-  // the tab can pin on each visit it pins the current saved revision, as Estimate's Preview does (preview-pin.ts).
-  // While the tab stays open, later edits do not change it.
-  const previewVisit = useRef<'waiting' | 'pinned'>('waiting');
-  useEffect(() => {
-    if (route?.name !== 'preview') {
-      previewVisit.current = 'waiting';
-      return;
-    }
-    const current = recordRef.current;
-    if (previewVisit.current === 'pinned' || !current || estimateLock?.locked) return;
-    const step = previewPinStep(current, unsavedEdit, loadRefreshSettled);
-    if (step === 'wait') return;
-    previewVisit.current = 'pinned';
-    if (step === 'pin') void commit(pinSavedRevision(current, template));
-  });
-
   function keepThisCopy() {
     const current = recordRef.current;
     if (!current || checkingApiRef.current) return;
@@ -749,8 +719,8 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
   const stage = { hasEstimate: Boolean(record?.snapshot.draft), accepted: drawsStanding?.kind === 'accepted' };
   // Inside a job the header line names the job, with its customer beside it; its parts are the tabs under it.
   const customer = record?.snapshot.customerName || null;
-  const shell = (children: ReactNode, actions?: ReactNode, title: string | null = 'Job', meta?: ReactNode) => (
-    <AppShell route={route} jobId={jobId} customer={customer} stage={stage} jobCount={jobCount} title={title} meta={meta} actions={actions}>
+  const shell = (children: ReactNode, actions?: ReactNode, title: string | null = 'Job') => (
+    <AppShell route={route} jobId={jobId} customer={customer} stage={stage} jobCount={jobCount} title={title} actions={actions}>
       {children}
     </AppShell>
   );
@@ -797,7 +767,7 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
   } : null) : workingDraft;
   const estimateActions = onEstimate ? (
     <>
-      <button type="button" className="button" onClick={pinPreview} disabled={!amountLocked && !canPinPreview(record, unsavedEdit)}>Preview</button>
+      <button type="button" className="button" onClick={() => { window.location.hash = jobHref(jobId, 'preview'); }} disabled={!amountLocked && !canPinPreview(record, unsavedEdit)}>Preview</button>
       {estimateLock && !amountLocked ? (
         <AcceptEstimateAction
           jobId={jobId}
@@ -817,28 +787,6 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
     </>
   ) : null;
   const onPreview = route.name === 'preview';
-  const pinned = record.pinnedPreview;
-  const displayedPacket = amountLocked ? estimateLock.packet : pinned?.packet;
-  // Preview's header line: the packet's two views and Print. The revision shown is a label beside the job.
-  const previewActions = onPreview && displayedPacket ? (
-    <>
-      <span className="segmented" role="group" aria-label="Preview">
-        <button type="button" className="button" aria-pressed={packetView === 'proposal'} onClick={() => setPacketView('proposal')}>Proposal</button>
-        <button type="button" className="button" aria-pressed={packetView === 'contract'} onClick={() => setPacketView('contract')}>Contract</button>
-      </span>
-      <button type="button" className="button" onClick={() => window.print()}>Print</button>
-    </>
-  ) : null;
-  const previewMeta = (
-    <>
-      {lockStatus}
-      {displayedPacket ? (
-        <span data-preview-status="" title={previewStatusText(record)}>
-          Saved revision {displayedPacket.revision}{!amountLocked && pinned && canonicalJson(record.snapshot) !== canonicalJson(pinned.snapshot) ? ' · later edits not shown' : ''}
-        </span>
-      ) : null}
-    </>
-  );
   // The Job page's one action: start the estimate once the customer's name and site are in.
   const jobActions = route.name === 'job' && !record.snapshot.draft ? (
     <button type="button" className="button button-main" onClick={startEstimate} disabled={!ready}>Start estimate</button>
@@ -864,16 +812,14 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
           </div>
         </section>
       ) : null}
-      <div className={onEstimate ? 'estimate-app estimate-shell' : onPreview ? 'estimate-app preview-shell' : 'estimate-app'}>
+      {onPreview ? (
+        <PreviewScreen record={record} unsavedEdit={unsavedEdit} loadRefreshSettled={loadRefreshSettled}
+          refreshSavedCopy={refreshSavedCopy} isCurrent={isCurrentPreviewRecord} onPin={commit}
+          view={packetView} onViewChange={setPacketView} />
+      ) : <div className={onEstimate ? 'estimate-app estimate-shell' : 'estimate-app'}>
         {onEstimate ? (
           screenDraft ? <EstimateScreen draft={screenDraft} amountLocked={amountLocked} onChange={updateDraft} pending={pendingEdits} onPendingChange={setPendingEdits} />
             : <p className="page-state">The accepted estimate is unavailable.</p>
-        ) : onPreview ? (
-          displayedPacket ? (
-            <PacketPreview packet={displayedPacket} view={packetView} estimateStatus={lockLabel} />
-          ) : (
-            <p className="page-state" data-preview-status="">{amountLocked ? 'The accepted packet is unavailable.' : previewStatusText(record)}</p>
-          )
         ) : (
           <div className="form-page job-page">
             <section aria-labelledby="job-customer">
@@ -925,10 +871,9 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
             </section>
           </div>
         )}
-      </div>
+      </div>}
     </>,
-    onEstimate ? estimateActions : onPreview ? previewActions : jobActions,
-    onEstimate ? 'Estimate' : onPreview ? 'Preview' : 'Job',
-    onPreview ? previewMeta : undefined,
+    onEstimate ? estimateActions : jobActions,
+    onPreview ? null : onEstimate ? 'Estimate' : 'Job',
   );
 }
