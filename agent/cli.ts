@@ -18,7 +18,10 @@ export type CliResult = { code: number; stdout: string; stderr: string };
 
 const globalFlags = ['api', 'actor-label', 'input', 'file'];
 /** Operations that take file bytes, which --file reads from disk. */
-const fileOperations = new Set(['document.attach', 'draws.register_bill', 'draws.attach_bill_document', 'draws.attach_change_order_document']);
+const fileOperationsWithMetadata = new Set([
+  'draws.attach_bill_document', 'draws.attach_change_order_document', 'contract.record_signed', 'contract.attach_signed_copy',
+]);
+const fileOperations = new Set(['document.attach', 'draws.register_bill', ...fileOperationsWithMetadata]);
 
 function usage(): string {
   const lines = [
@@ -37,7 +40,7 @@ function usage(): string {
     `  --file <path>          Read file bytes for ${[...fileOperations].join(', ')}`,
     '                         (bytesBase64 or documentBase64, and a default name) from a file.',
     '',
-    'A write needs --baseRevision (from job.read, schedule.read for Schedule, draws.get_book for Draws, or for Billing the record\'s own',
+    'A write needs --baseRevision (from job.read, schedule.read, draws.get_book, contract.read, or for Billing the record\'s own',
     'billing.get_settings, billing.get_customer or billing.get_invoice) and takes --requestId; one is made up',
     'when left out and is shown in the answer, including when the API does not answer. Send the same command with the same',
     '--requestId to retry it safely.',
@@ -191,7 +194,7 @@ export async function runCli(argv: string[], env: Record<string, string | undefi
       if (input.name === undefined) input.name = basename(file);
     } else {
       input.documentBase64 = bytes.toString('base64');
-      if ((definition.name === 'draws.attach_bill_document' || definition.name === 'draws.attach_change_order_document') && input.document === undefined) {
+      if (fileOperationsWithMetadata.has(definition.name) && input.document === undefined) {
         input.document = { fileName: basename(file), mediaType: 'application/octet-stream' };
       }
     }

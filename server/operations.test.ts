@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { deriveDraft, setQuantity, type EstimateTemplate } from '../src/estimate/model.ts';
 import { proposalContent, putProposalRow, removeProposalRow, setProposalPlans, setProposalScheduleTemplate } from '../src/estimate/proposal.ts';
-import { pinSavedRevision } from '../src/jobs/packet.ts';
+import { pinSavedRevision, type Packet } from '../src/jobs/packet.ts';
 import { snapshotDifferences, type Actor, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
 import { createJobStore, type JobStore } from './job-store.ts';
 import { catalogView, checkAppCreate, estimateOperations, httpStatus, operations, OperationFailure, runOperation, saveAppSnapshot, type OperationAnswer } from './operations.ts';
@@ -54,6 +54,9 @@ function line(result: Record<string, unknown>, lineId: string) {
 test('the catalog lists every operation once, with its CLI command, MCP tool, HTTP route and a strict input schema except for estimate.accept', () => {
   const names = operations.map((operation) => operation.name);
   const tools = operations.map((operation) => operation.tool);
+  assert.deepEqual(names.filter((name) => name.startsWith('contract.')).sort(), [
+    'contract.attach_signed_copy', 'contract.read', 'contract.read_signed_copy', 'contract.record_signed', 'contract.void_signing',
+  ]);
   assert.equal(new Set(names).size, names.length);
   assert.equal(new Set(tools).size, tools.length);
   assert.deepEqual(estimateOperations.map((operation) => operation.name).sort(), [
@@ -267,6 +270,18 @@ test('the preview of a saved revision is the app\'s pinned preview of that revis
   const latest = ok(call('preview.read', { jobId }));
   assert.equal(latest.revision, 4);
   assert.equal((latest.labels as { contractorCharge: string }).contractorCharge, '$1,265.00');
+  const business = { name: 'Synthetic Builder', address: '101 Synthetic Street', phone: '555-0100', email: '' };
+  ok(call('billing.update_settings', {
+    baseRevision: 1, requestId: 'preview-settings', business,
+    contract: { text: 'Proposed charge {contractAmount} for {customer}.', signerName: 'Synthetic Signer', signerTitle: 'Manager' },
+  }));
+  const packet = ok(call('preview.read', { jobId, revision: 3 })).packet as Packet;
+  assert.equal(packet.schema, 'estimate-packet/v1');
+  assert.equal(packet.revision, 3);
+  assert.deepEqual(packet.business, business);
+  assert.deepEqual(packet.contract, {
+    wording: 'Proposed charge $275.00 for Synthetic Customer.', signerName: 'Synthetic Signer', signerTitle: 'Manager', terms: null,
+  });
 }));
 
 function appSave(store: JobStore, jobId: string, opId: string, baseRevision: number, snapshot: unknown) {

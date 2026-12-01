@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { deriveDraft, freezeTemplate, reconnect, setManualCost, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
+import { proposalContent } from '../estimate/proposal.ts';
 import { buildPacket, canPinPreview, contractorChargeLabel, packetAmountLabels, pinSavedRevision } from './packet.ts';
 import { canonicalJson, type LocalRecord } from './revision.ts';
 
@@ -53,15 +54,16 @@ test('a saved revision previews the starter charge and leaves later edits outsid
   assert.equal(packetAmountLabels(packet).subtotal, 'Partial contractor subtotal');
   assert.equal(packet.lines.some((line) => line.id === 'exterior-doors'), false);
   assert.match(packet.incomplete.find((line) => line.id === 'exterior-doors')?.reason ?? '', /Quantity is missing/);
-  assert.equal(packet.ownerPaid.knownCostCents, 50000);
-  assert.equal(packet.ownerPaid.contractorChargeCents, 0);
-  assert.equal(packet.excluded.costCents, 15000);
-  assert.equal(packet.schedule[0]?.id, 'SYN-T1');
-  assert.equal(packet.markupReference.id, 'SYN-PLAN-1');
-  assert.equal(packet.markupReference.documentName, null);
-  assert.equal(packet.markupReference.note, 'Sample plan markup placeholder (not generated from uploaded attachments)');
-  assert.equal(packet.markupReference.note.includes(record.snapshot.documents[0]?.name ?? 'synthetic-plan.txt'), false);
-  assert.match(packet.contractNote, /no signature/);
+  assert.equal(packet.schema, 'estimate-packet/v1');
+  assert.deepEqual(packet.ownerPaid, []);
+  assert.equal(packet.ownerPaidKnownCents, 0);
+  assert.equal(packet.ownerPaidUnknownCount, 0);
+  assert.deepEqual(packet.exclusions, []);
+  assert.equal(packet.schedule, null);
+  assert.deepEqual(packet.plans, [], 'an attached plan appears only when selected');
+  assert.equal(packet.contract, null);
+  assert.equal(packet.business, null);
+  assert.doesNotMatch(JSON.stringify(packet), /sample/i);
   assert.equal(canonicalJson(pinned.snapshot), canonicalJson(record.snapshot));
 
   const edited = {
@@ -83,8 +85,8 @@ test('the packet charge is the sum of the ready lines', () => {
   const snapshot = savedRecord().snapshot;
   const packet = buildPacket(snapshot, 4, template);
   assert.equal(packet.contractorChargeCents, packet.lines.reduce((sum, line) => sum + line.chargeCents, 0));
-  assert.match(packet.specifications[0] ?? '', /zero-cost/);
-  assert.equal(packet.specifications.some((text) => text.includes('second letter page')), false);
+  assert.match(packet.lines.find((line) => line.id === 'carpet')?.explanation ?? '', /lower-cost/);
+  assert.deepEqual(packet.specifications, []);
 });
 
 test('a ready manual charge stays in the packet when quantity is unknown', () => {
@@ -100,18 +102,16 @@ test('a ready manual charge stays in the packet when quantity is unknown', () =>
   assert.equal(packetAmountLabels(packet).subtotal, 'Contractor subtotal');
   const carpeted = setManualCost(draft, 'carpet', 100);
   const priced = buildPacket({ ...snapshot, draft: carpeted }, 4, template);
-  assert.equal(priced.specifications.some((text) => text.includes('zero-cost')), false);
+  assert.equal(priced.lines.find((line) => line.id === 'carpet')?.explanation, null);
   assert.equal(priced.lines.find((line) => line.id === 'carpet')?.chargeCents, 100);
 });
 
-test('a cleared quantity is pending in specifications and is not called absent', () => {
+test('a cleared quantity is reported under incomplete work and a removed line is absent', () => {
   const snapshot = savedRecord().snapshot;
   const draft = setQuantity(setQuantity(snapshot.draft!, 'materials', null), 'carpet', null);
   const packet = buildPacket({ ...snapshot, draft }, 4, template);
-  const specifications = packet.specifications.join('\n');
-  assert.match(specifications, /Rough carpentry materials quantity is pending and not yet entered/);
-  assert.match(specifications, /Flooring carpet is pending and not yet entered/);
-  assert.equal(specifications.includes('not in this revision'), false);
+  assert.deepEqual(packet.specifications, []);
+  assert.equal(packet.lines.some((line) => line.id === 'materials' || line.id === 'carpet'), false);
   assert.match(packet.incomplete.find((line) => line.id === 'materials')?.reason ?? '', /Quantity is missing/);
   assert.match(packet.incomplete.find((line) => line.id === 'carpet')?.reason ?? '', /Quantity is missing/);
 
@@ -122,25 +122,26 @@ test('a cleared quantity is pending in specifications and is not called absent',
       lines: draft.lines.filter((line) => line.lineId !== 'materials' && line.lineId !== 'carpet'),
     },
   };
-  const absent = buildPacket(removed, 4, template).specifications.join('\n');
-  assert.match(absent, /Rough carpentry materials quantity is not in this revision/);
-  assert.match(absent, /Flooring carpet is not in this revision/);
+  const absent = buildPacket(removed, 4, template);
+  assert.equal([...absent.lines, ...absent.incomplete].some((line) => line.id === 'materials' || line.id === 'carpet'), false);
 });
 
-test('a cleared quantity after an override and Reconnect is still pending, not unknown', () => {
+test('Reconnect makes a cleared quantity incomplete while a manual override can price it', () => {
   const snapshot = savedRecord().snapshot;
   const overridden = setManualCost(snapshot.draft!, 'materials', 1005);
   const reconnected = reconnect(overridden, 'materials');
   assert.equal(reconnected.lines.find((line) => line.lineId === 'materials')?.manualCostCents, 1005);
   const draft = setQuantity(setQuantity(reconnected, 'materials', null), 'carpet', null);
-  const specifications = buildPacket({ ...snapshot, draft }, 31, template).specifications.join('\n');
-  assert.match(specifications, /Rough carpentry materials quantity is pending and not yet entered/);
-  assert.match(specifications, /Flooring carpet is pending and not yet entered/);
-  assert.equal(specifications.includes('quantity is unknown'), false);
+  const reconnectedPacket = buildPacket({ ...snapshot, draft }, 31, template);
+  assert.match(reconnectedPacket.incomplete.find((line) => line.id === 'materials')?.reason ?? '', /Quantity is missing/);
+  assert.match(reconnectedPacket.incomplete.find((line) => line.id === 'carpet')?.reason ?? '', /Quantity is missing/);
+  assert.equal(reconnectedPacket.lines.some((line) => line.id === 'materials'), false);
 
   const stillOverridden = setQuantity(overridden, 'materials', null);
-  const active = buildPacket({ ...snapshot, draft: stillOverridden }, 31, template).specifications.join('\n');
-  assert.match(active, /Rough carpentry materials quantity is unknown/);
+  const active = buildPacket({ ...snapshot, draft: stillOverridden }, 31, template);
+  assert.equal(active.lines.find((line) => line.id === 'materials')?.quantity, null);
+  assert.equal(active.lines.find((line) => line.id === 'materials')?.costCents, 1005);
+  assert.equal(active.incomplete.some((line) => line.id === 'materials'), false);
 });
 
 test('a $230.05 line at 10% markup stays in the contractor charge', () => {
@@ -151,9 +152,48 @@ test('a $230.05 line at 10% markup stays in the contractor charge', () => {
   assert.equal(materials?.chargeCents, 25306);
   assert.equal(packet.incomplete.some((line) => line.id === 'materials'), false);
   assert.equal(packet.contractorChargeCents, packet.lines.reduce((sum, line) => sum + line.chargeCents, 0));
-  assert.match(packet.excluded.name, /Sample excluded item/);
-  assert.match(packet.ownerPaid.name, /Sample owner-paid permit/);
-  assert.match(packet.schedule[0]?.name ?? '', /Sample schedule/);
+  assert.deepEqual(packet.exclusions, []);
+  assert.deepEqual(packet.ownerPaid, []);
+  assert.equal(packet.schedule, null);
+});
+
+test('the saved proposal keeps account of known and unknown owner costs outside the estimate price', () => {
+  const snapshot = savedRecord().snapshot;
+  const draft = setQuantity(snapshot.draft!, 'exterior-doors', 3);
+  draft.proposal = {
+    ...proposalContent(draft),
+    specifications: [{ id: 'scope', text: 'Use the listed framing finish.' }],
+    ownerPaid: [{ id: 'permit', text: 'Building permit', costCents: 50000 }, { id: 'other-permit', text: 'Street permit', costCents: null }],
+    exclusions: [{ id: 'guards', text: 'Gutter guards', costCents: 15000 }, { id: 'landscape', text: 'Landscaping', costCents: null }],
+    ownerObligations: [{ id: 'access', text: 'Provide site access.' }],
+    planDocumentIds: ['doc-1'],
+    scheduleTemplateId: 'house-build-starter',
+  };
+  const packet = buildPacket({ ...snapshot, draft }, 4, template, {
+    business: { name: 'Synthetic Builder', address: '10 Synthetic Way', phone: '', email: '' },
+    contract: { text: '{business} proposes {contractAmount} at {jobSite} for {customer} (revision {estimateRevision}, accepted {acceptedDate}).', signerName: 'Synthetic Signer', signerTitle: 'Manager' },
+  });
+  assert.deepEqual(packet.lines.map((line) => [line.id, line.chargeCents, line.responsibility]), [
+    ['materials', 22000, 'Contractor'], ['carpet', 0, 'Contractor'], ['exterior-doors', 148500, 'Contractor'],
+  ]);
+  assert.equal(packet.contractorChargeCents, 170500);
+  assert.deepEqual(packet.specifications, draft.proposal.specifications);
+  assert.deepEqual(packet.ownerPaid, draft.proposal.ownerPaid.map((row) => ({ ...row, responsibility: 'Owner', contractorChargeCents: 0 })));
+  assert.equal(packet.ownerPaidKnownCents, 50000);
+  assert.equal(packet.ownerPaidUnknownCount, 1);
+  assert.deepEqual(packet.exclusions, draft.proposal.exclusions);
+  assert.deepEqual(packet.ownerObligations, draft.proposal.ownerObligations);
+  assert.deepEqual(packet.plans, [{ id: 'doc-1', name: 'synthetic-plan.txt', sha256: 'abc' }]);
+  assert.equal(packet.schedule?.name, 'House build starter');
+  assert.deepEqual(packet.schedule?.phases.map((phase) => phase.phaseId), ['site', 'framing', 'rough', 'finish']);
+  assert.deepEqual(packet.schedule?.phases[0]?.tasks[1], { taskId: 'excavation', name: 'Excavation', durationDays: 2, predecessorId: 'site-layout', lagDays: 0 });
+  assert.doesNotMatch(JSON.stringify(packet.schedule), /\d{4}-\d{2}-\d{2}/);
+  assert.equal(packet.business?.name, 'Synthetic Builder');
+  assert.deepEqual(packet.contract, {
+    wording: 'Synthetic Builder proposes $1,705.00 at 100 Synthetic Street for Synthetic Customer (revision 4, accepted {acceptedDate}).',
+    signerName: 'Synthetic Signer', signerTitle: 'Manager', terms: null,
+  });
+  assert.doesNotMatch(JSON.stringify(packet), /sample/i);
 });
 
 test('a proposal with no priced lines is unknown, and an explicit $0 line stays $0.00', () => {
@@ -173,10 +213,14 @@ test('a proposal with no priced lines is unknown, and an explicit $0 line stays 
   assert.equal(zero.lines.length, 1);
   assert.equal(zero.contractorChargeCents, 0);
   assert.equal(contractorChargeLabel(zero.contractorChargeCents), '$0.00');
+  const zeroWithoutTemplateId = buildPacket({ ...snapshot, draft: {
+    ...carpetOnly, lines: carpetOnly.lines.map((line) => line.lineId === 'carpet' ? { ...line, lineId: 'alternate', note: 'No charge for this alternate.' } : line),
+  } }, 4, template);
+  assert.equal(zeroWithoutTemplateId.lines[0]?.explanation, 'No charge for this alternate.');
   const previewSource = ['PacketPreview', 'ProposalPaper', 'ContractPaper']
     .map((file) => readFileSync(new URL(`../ui/${file}.tsx`, import.meta.url), 'utf8'))
     .join('\n');
-  assert.equal(previewSource.split('contractorChargeLabel(packet.contractorChargeCents)').length - 1, 3);
+  assert.equal(previewSource.split('contractorChargeLabel(packet.contractorChargeCents)').length - 1, 2, 'one charge on each paper');
   assert.equal(previewSource.includes('Attached source on this job'), false);
   assert.equal(previewSource.includes('documents[0]'), false);
 });

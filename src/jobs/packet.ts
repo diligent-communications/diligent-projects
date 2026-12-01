@@ -1,5 +1,10 @@
+import type { ContractWording } from '../billing/contract-wording.ts';
+import type { Business } from '../billing/model.ts';
+import { wordingField } from '../billing/wording-fields.ts';
 import { formatCents, projectLine, type EstimateTemplate } from '../estimate/model.ts';
-import { canonicalJson, type JobSnapshot, type LocalRecord } from './revision.ts';
+import { proposalContent, type ProposalCostRow, type ProposalRow } from '../estimate/proposal.ts';
+import { findScheduleTemplate, type ScheduleTemplate } from '../schedule/templates.ts';
+import { canonicalJson, type JobDocument, type JobSnapshot, type LocalRecord } from './revision.ts';
 
 export type PacketLine = {
   id: string;
@@ -10,9 +15,13 @@ export type PacketLine = {
   costCents: number;
   chargeCents: number;
   explanation: string | null;
+  responsibility: 'Contractor';
 };
 
+type PacketOwnerCost = ProposalCostRow & { responsibility: 'Owner'; contractorChargeCents: 0 };
+
 export type Packet = {
+  schema: 'estimate-packet/v1';
   jobId: string;
   customerName: string;
   siteLabel: string;
@@ -21,43 +30,24 @@ export type Packet = {
   contractorChargeCents: number | null;
   lines: PacketLine[];
   incomplete: { id: string; name: string; reason: string }[];
-  excluded: { id: string; name: string; costCents: number; reason: string };
-  ownerPaid: {
-    id: string;
-    name: string;
-    knownCostCents: number;
-    responsibility: string;
-    contractorChargeCents: number;
-    obligation: string;
-  };
-  schedule: { id: string; name: string; state: string; date: string; dependsOn: string | null }[];
-  specifications: [string, string, string];
-  markupReference: { id: string; title: string; note: string; documentName: string | null };
-  contractNote: string;
+  specifications: ProposalRow[];
+  ownerPaid: PacketOwnerCost[];
+  ownerPaidKnownCents: number | null;
+  ownerPaidUnknownCount: number;
+  schedule: ScheduleTemplate | null;
+  plans: Pick<JobDocument, 'id' | 'name' | 'sha256'>[];
+  exclusions: ProposalCostRow[];
+  ownerObligations: ProposalRow[];
+  business: Business | null;
+  contract: { wording: string; signerName: string; signerTitle: string; terms: null } | null;
 };
 
-const excluded = {
-  id: 'L2',
-  name: 'Sample excluded item',
-  costCents: 15000,
-  reason: 'Sample placeholder for this preview. It is not a saved estimate line, and this cost is not in the contractor subtotal.',
+type PacketContext = {
+  business: Business;
+  contract: ContractWording;
 };
 
-const ownerPaid = {
-  id: 'OP1',
-  name: 'Sample owner-paid permit',
-  knownCostCents: 50000,
-  responsibility: 'Owner',
-  contractorChargeCents: 0,
-  obligation: 'Sample placeholder. The owner pays this known cost directly. It is outside the contractor subtotal.',
-};
-
-const schedule = [
-  { id: 'SYN-T1', name: 'Sample schedule: start work', state: 'confirmed', date: '2026-04-06', dependsOn: null },
-  { id: 'SYN-T2', name: 'Sample schedule: follow-on work', state: 'tentative', date: '2026-04-13', dependsOn: 'SYN-T1' },
-];
-
-export function buildPacket(snapshot: JobSnapshot, revision: number, template: EstimateTemplate): Packet {
+export function buildPacket(snapshot: JobSnapshot, revision: number, template: EstimateTemplate, context?: PacketContext): Packet {
   if (!snapshot.draft) throw new Error('preview_needs_estimate');
   const categoryName = new Map(template.categories.map((category) => [category.id, category.name]));
   const lines: PacketLine[] = [];
@@ -79,54 +69,62 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
       quantity: line.quantity,
       costCents: projection.usedCostCents,
       chargeCents: projection.chargeBeforeTaxCents,
-      explanation: line.lineId === 'carpet' && projection.usedCostCents === 0 ? line.note : null,
+      explanation: projection.chargeBeforeTaxCents === 0 ? line.note : null,
+      responsibility: 'Contractor',
     });
   }
-  const materialsLine = snapshot.draft.lines.find((line) => line.lineId === 'materials');
-  const carpetLine = snapshot.draft.lines.find((line) => line.lineId === 'carpet');
-  const carpet = lines.find((line) => line.id === 'carpet');
-  const quantityPending = (line: { quantity: number | null; manualCostCents: number | null; link: string } | undefined) => {
-    const manualActive = line?.link === 'overridden' && line.manualCostCents != null;
-    return line != null && line.quantity == null && !manualActive;
+
+  const contractorChargeCents = lines.length === 0 ? null : lines.reduce((sum, line) => sum + line.chargeCents, 0);
+  const proposal = proposalContent(snapshot.draft);
+  let ownerPaidKnownCents = 0;
+  let ownerPaidUnknownCount = 0;
+  const ownerPaid = proposal.ownerPaid.map((row): PacketOwnerCost => {
+    if (row.costCents === null) ownerPaidUnknownCount += 1;
+    else ownerPaidKnownCents += row.costCents;
+    return { ...row, responsibility: 'Owner', contractorChargeCents: 0 };
+  });
+  const schedule = proposal.scheduleTemplateId === null ? null : findScheduleTemplate(proposal.scheduleTemplateId) ?? null;
+  const documents = new Map(snapshot.documents.map((document) => [document.id, document]));
+  const plans = proposal.planDocumentIds.flatMap((documentId) => {
+    const document = documents.get(documentId);
+    return document ? [{ id: document.id, name: document.name, sha256: document.sha256 }] : [];
+  });
+  const business = context?.business && Object.values(context.business).some((value) => value.trim()) ? { ...context.business } : null;
+  const wording = context?.contract;
+  const fields: Record<string, string | undefined> = {
+    business: business?.name,
+    customer: snapshot.customerName,
+    jobSite: snapshot.siteLabel,
+    contractAmount: contractorChargeCents === null ? undefined : formatCents(contractorChargeCents),
+    estimateRevision: String(revision),
   };
-  const materialsText = !materialsLine
-    ? 'not in this revision'
-    : quantityPending(materialsLine)
-      ? 'pending and not yet entered'
-      : String(materialsLine.quantity ?? 'unknown');
-  const carpetText = !carpetLine
-    ? 'not in this revision'
-    : quantityPending(carpetLine)
-      ? 'pending and not yet entered'
-      : carpet == null
-        ? 'pending and not yet entered'
-        : carpet.costCents === 0
-          ? 'the explained zero-cost line'
-          : 'included at the contractor charge shown in pricing';
+
   return {
+    schema: 'estimate-packet/v1',
     jobId: snapshot.jobId,
     customerName: snapshot.customerName,
     siteLabel: snapshot.siteLabel,
     revision,
     taxApplied: false,
-    contractorChargeCents: lines.length === 0 ? null : lines.reduce((sum, line) => sum + line.chargeCents, 0),
+    contractorChargeCents,
     lines,
     incomplete,
-    excluded: { ...excluded },
-    ownerPaid: { ...ownerPaid },
-    schedule: schedule.map((task) => ({ ...task })),
-    specifications: [
-      `This proposal covers the priced lines in saved revision ${revision}. Rough carpentry materials quantity is ${materialsText}. Flooring carpet is ${carpetText}. No real building, product, or site is specified here.`,
-      'The schedule below is a sample placeholder, not a saved job schedule. The dates are examples. They do not confirm labor, delivery, or access.',
-      'The sample excluded item and the sample owner-paid permit are placeholders. They stay outside the contractor total. Lines with a missing quantity are listed and are not in that total.',
-    ],
-    markupReference: {
-      id: 'SYN-PLAN-1',
-      title: 'Sample plan markup',
-      note: 'Sample plan markup placeholder (not generated from uploaded attachments)',
-      documentName: null,
-    },
-    contractNote: 'Sample contract for this job. This preview is not signed legal wording, and it records no signature.',
+    specifications: proposal.specifications.map((row) => ({ ...row })),
+    ownerPaid,
+    ownerPaidKnownCents: Number.isSafeInteger(ownerPaidKnownCents) ? ownerPaidKnownCents : null,
+    ownerPaidUnknownCount,
+    schedule: structuredClone(schedule),
+    plans,
+    exclusions: proposal.exclusions.map((row) => ({ ...row })),
+    ownerObligations: proposal.ownerObligations.map((row) => ({ ...row })),
+    business,
+    contract: wording && Object.values(wording).some((value) => value.trim()) ? {
+      // The acceptance date and contingency are available only when building the accepted packet.
+      wording: wording.text.replace(wordingField, (token, field: string) => Object.hasOwn(fields, field) ? fields[field] ?? token : token),
+      signerName: wording.signerName,
+      signerTitle: wording.signerTitle,
+      terms: null,
+    } : null,
   };
 }
 

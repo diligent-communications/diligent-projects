@@ -1,4 +1,4 @@
-import { contractorChargeLabel, packetAmountLabels, type Packet } from '../jobs/packet';
+import type { Packet } from '../jobs/packet';
 import { ProposalPaper } from './ProposalPaper';
 import { ContractPaper } from './ContractPaper';
 
@@ -9,8 +9,6 @@ export type PacketView = 'proposal' | 'contract';
  * Print) are the header line's actions, so the page is the paper alone.
  */
 export function PacketPreview({ packet, view, estimateStatus }: { packet: Packet; view: PacketView; estimateStatus?: string }) {
-  const amounts = packetAmountLabels(packet);
-
   return (
     <section className="packet" data-preview-revision={packet.revision}>
       <article className="packet-sheet" data-page="letter" data-packet-view={view}>
@@ -24,12 +22,6 @@ export function PacketPreview({ packet, view, estimateStatus }: { packet: Packet
               <td>
                 <p className="packet-identity" data-packet-job={packet.jobId} data-packet-revision={packet.revision}>
                   Job {packet.jobId}. Saved revision {packet.revision}.{estimateStatus ? ` ${estimateStatus}.` : ''}
-                </p>
-                <p className="draft-meta" data-slice-limits="">
-                  The excluded item, owner-paid permit, and schedule in this preview are sample placeholders. They are not saved on the estimate.
-                </p>
-                <p className="draft-meta">
-                  {packet.customerName}. {packet.siteLabel}. {amounts.charge} {contractorChargeLabel(packet.contractorChargeCents)}. Tax not applied.
                 </p>
                 {view === 'proposal' ? <ProposalPaper packet={packet} /> : <ContractPaper packet={packet} />}
               </td>

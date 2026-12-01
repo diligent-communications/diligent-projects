@@ -164,6 +164,19 @@ export type EstimateLockEvent =
   | { kind: 'accepted'; estimateRevision: number | null; actor: Actor; at: string }
   | { kind: 'unlocked'; reason: string; actor: Actor; at: string };
 
+export type ContractSigning = {
+  signingId: string;
+  estimateRevision: number;
+  packetDigest: string | null;
+  signedBy: string;
+  signedOn: string;
+  recordedAt: string;
+  actor: Actor;
+  requestId: string;
+  document: BillDocument | null;
+  void: { voidedAt: string; actor: Actor; requestId: string; reason: string } | null;
+};
+
 export type DrawBook = {
   jobId: string;
   /** Absent on older books, which use fixed-price terms. */
@@ -179,6 +192,7 @@ export type DrawBook = {
   /** Books written before the change-order register can omit it. */
   changeOrders?: ChangeOrder[];
   estimateHistory?: EstimateLockEvent[];
+  contract?: { signings: ContractSigning[] };
 };
 
 export type PacketLine = {
@@ -440,6 +454,13 @@ const messages: Record<string, string> = {
   change_order_void_reason_required: 'Enter a reason for voiding this change order.',
   approval_name_required: 'Enter the name of the customer who approved the change order.',
   approval_date_invalid: 'Enter a real approval date that is today or earlier.',
+  contract_already_signed: 'This accepted contract is already recorded as signed.',
+  contract_not_signed: 'This accepted contract has no live signing.',
+  contract_document_exists: 'This signing already has a copy attached.',
+  estimate_unlocked: 'Accept and lock the estimate before recording the signing.',
+  signer_name_required: 'Enter the name of the customer who signed, up to 200 characters.',
+  signed_date_invalid: 'Enter a real signing date that is today or earlier.',
+  void_reason_required: 'Enter a reason for voiding the signing, up to 300 characters.',
   tax_rate_missing: 'Choose a tax rate (0% is allowed) before issuing this Draw.',
   tax_rate_out_of_range: 'Enter a tax rate from 0 to 100 percent, with up to two decimals.',
   draw_issued_locked: 'This Draw is issued and cannot be changed.',

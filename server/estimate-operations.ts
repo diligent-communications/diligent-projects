@@ -71,6 +71,7 @@ import {
 import { hashBytes, isDocumentId, maxDocumentIdLength, type ApplyResult, type JobStore, type StagedDocument } from './job-store.ts';
 import { checkEstimateLock, estimateLockState, requireEstimateUnlocked } from './estimate-lock.ts';
 import { drawsStoreFor } from './draws-store.ts';
+import { billingStoreFor } from './billing-store.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
 // Templates
@@ -1037,7 +1038,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     name: 'preview.read',
     tool: 'preview_read',
     title: 'Read the proposal and contract preview',
-    description: 'Build the proposal and contract from one saved revision. Defaults to the accepted revision while locked and the latest saved revision while unlocked. Nothing is signed or sent.',
+    description: 'Read the versioned proposal and contract packet from one saved estimate revision and current Settings. Defaults to the accepted revision while locked and the latest saved revision while unlocked.',
     access: 'read',
     revisioned: false,
     idempotent: true,
@@ -1056,7 +1057,8 @@ export const estimateOperations: readonly OperationDefinition[] = [
       const found = savedRevision(context.store, jobId, input.revision ?? (lock.locked ? lock.acceptedRevision ?? undefined : undefined));
       requireDetails(found.snapshot, 'preview the proposal');
       const draft = requireDraft(found.snapshot);
-      const packet = buildPacket(found.snapshot, found.revision, findTemplate(draft.templateId));
+      const { business, contract } = billingStoreFor(context.store).read().settings;
+      const packet = buildPacket(found.snapshot, found.revision, findTemplate(draft.templateId), { business, contract });
       return {
         jobId: input.jobId,
         revision: found.revision,
