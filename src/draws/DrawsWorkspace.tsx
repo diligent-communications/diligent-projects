@@ -96,7 +96,7 @@ function ResolutionStrip({ record, check, change }: {
   );
 }
 
-export function DrawsWorkspace({ jobId, base, initialDrawId }: { jobId: string; base: DrawsBase; initialDrawId: string | null }) {
+export function DrawsWorkspace({ jobId, base, source, initialDrawId }: { jobId: string; base: DrawsBase; source: 'server' | 'device'; initialDrawId: string | null }) {
   const storage = useMemo(browserDrawsDraftStorage, []);
   const transport = useMemo(() => drawsDraftTransport(), []);
   const hooks = useMemo(() => drawsScreenHooks(jobId), [jobId]);
@@ -118,8 +118,10 @@ export function DrawsWorkspace({ jobId, base, initialDrawId }: { jobId: string; 
 
   useEffect(() => {
     const current = recordRef.current;
-    if (current.saveState !== 'refused') setRecord(adoptNewerServer(current, base));
-  }, [base, setRecord]);
+    if (source === 'server' && (current.saveState !== 'refused' || base.revision === current.base.revision)) {
+      setRecord(adoptNewerServer(current, base));
+    }
+  }, [base, setRecord, source]);
 
   useEffect(() => storage.subscribe(jobId, (loaded) => {
     if (loaded.status !== 'loaded') return;
@@ -149,7 +151,7 @@ export function DrawsWorkspace({ jobId, base, initialDrawId }: { jobId: string; 
           const next = adoptNewerServer(current, saved);
           if (next !== current) {
             access.set(next);
-            return 'checked';
+            if (next.saveState !== 'local') return 'checked';
           }
         }
         const outcome = await syncDrawsOnce(access, transport, options);
@@ -214,9 +216,8 @@ export function DrawsWorkspace({ jobId, base, initialDrawId }: { jobId: string; 
     if (!saved || saved.revision === null || controller.current !== sync) return null;
     const current = recordRef.current;
     const savedBase = { book: saved.book, revision: saved.revision, invoices: saved.invoices ?? {} };
-    const next = canRunOnline(current) && saved.book.jobId === jobId && savedBase.revision >= current.base.revision
-      ? localFromServer(jobId, savedBase)
-      : current.saveState === 'refused' ? current : adoptNewerServer(current, savedBase);
+    const next = current.saveState === 'refused' && savedBase.revision !== current.base.revision
+      ? current : adoptNewerServer(current, savedBase);
     setRecord(next);
     return { ...next.base, book: shownBook(next) };
   };

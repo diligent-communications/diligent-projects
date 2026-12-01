@@ -28,5 +28,5 @@ export function DrawsRoute({ jobId, standing, onReload, drawId = null }: { jobId
       </>
     );
   }
-  return <DrawsWorkspace key={jobId} jobId={jobId} base={standing.state} initialDrawId={drawId} />;
+  return <DrawsWorkspace key={jobId} jobId={jobId} base={standing.state} source={standing.source} initialDrawId={drawId} />;
 }
