@@ -22,9 +22,9 @@ import { deriveDraft, setQuantity, type EstimateTemplate } from '../src/estimate
 import { putProposalRow, setProposalPlans } from '../src/estimate/proposal.ts';
 import { readJobs } from '../src/jobs/list.ts';
 import { createMemoryStore } from '../src/jobs/memory-store.ts';
-import { pinSavedRevision } from '../src/jobs/packet.ts';
 import { keepBrowserCopy, keepTabCopy, saveStatusText, useOtherCopy, useOtherTab, withLocalSnapshot, type Actor, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
 import { flushJob, persistRecord, refreshFromApi, removeSavedDocument, resetSyncForTests, useJobStorage } from '../src/jobs/sync.ts';
+import { fetchPreviewPin } from '../src/ui/preview-pin.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const planPath = join(root, 'checks', 'fixtures', 'synthetic-plan.txt');
@@ -106,7 +106,9 @@ async function appPreview(api: string, jobId: string) {
     stored: true,
     browserSaveError: false,
   };
-  return { job, packet: pinSavedRevision(record, template).pinnedPreview?.packet };
+  const pin = await fetchPreviewPin(record, job.revision, () => true, (path, init) => fetch(new URL(String(path), api), init));
+  assert.equal(pin.kind, 'ready');
+  return { job, packet: pin.record.pinnedPreview?.packet };
 }
 
 function appJobs(api: string) {
@@ -220,6 +222,7 @@ async function syntheticProposal(call: Call, api: string, jobId: string, used: S
 
   await edit('proposal.put_row', { list: 'specifications', rowId: 'finish', text: 'Use the listed finish.' });
   await edit('proposal.put_row', { list: 'owner_paid', rowId: 'permit', text: 'Building permit', costCents: 50000 });
+  await edit('proposal.put_row', { list: 'owner_paid', rowId: 'other-permit', text: 'Street use permit' });
   await edit('proposal.put_row', { list: 'exclusions', rowId: 'landscape', text: 'Landscaping', costCents: null });
   await edit('proposal.put_row', { list: 'exclusions', rowId: 'guards', text: 'Gutter guards', costCents: 15000 });
   await edit('proposal.put_row', { list: 'owner_obligations', rowId: 'access', text: 'Provide site access.' });
@@ -231,7 +234,10 @@ async function syntheticProposal(call: Call, api: string, jobId: string, used: S
   const estimate = ok(await call('estimate.read', { jobId }));
   assert.deepEqual(estimate.proposal, {
     specifications: [{ id: 'finish', text: 'Use the listed finish.' }],
-    ownerPaid: [{ id: 'permit', text: 'Building permit', costCents: 50000 }],
+    ownerPaid: [
+      { id: 'permit', text: 'Building permit', costCents: 50000 },
+      { id: 'other-permit', text: 'Street use permit', costCents: null },
+    ],
     exclusions: [
       { id: 'landscape', text: 'Landscaping', costCents: null },
       { id: 'guards', text: 'Gutter guards', costCents: 15000 },
@@ -245,6 +251,15 @@ async function syntheticProposal(call: Call, api: string, jobId: string, used: S
   assert.deepEqual(saved.job.snapshot.draft?.proposal, estimate.proposal);
   assert.deepEqual(saved.job.snapshot.draft?.lines, initial.job.snapshot.draft?.lines);
   assert.equal(saved.packet?.contractorChargeCents, initial.packet?.contractorChargeCents);
+  const preview = ok(await call('preview.read', { jobId, revision: baseRevision }));
+  assert.deepEqual(preview.packet, saved.packet);
+  assert.equal(saved.packet?.schema, 'estimate-packet/v1');
+  assert.equal(saved.packet?.contractorChargeCents, 132000);
+  assert.equal(saved.packet?.ownerPaidKnownCents, 50000);
+  assert.equal(saved.packet?.ownerPaidUnknownCount, 1);
+  assert.deepEqual(saved.packet?.exclusions, (estimate.proposal as { exclusions: unknown }).exclusions);
+  assert.equal(saved.packet?.schedule?.phases.length, 4);
+  assert.deepEqual(saved.packet?.plans, [{ id: documentId, name: 'synthetic-plan.txt', sha256: createHash('sha256').update(planBytes).digest('hex') }]);
 }
 
 test('an agent runs the synthetic Estimate job through the CLI, and its preview is the app\'s', async () => {
@@ -497,7 +512,9 @@ test('the app\'s saved copy picks up an agent\'s writes, and its saved-revision 
     assert.equal(synced?.documentLocal['doc-agent-plan'], true);
     assert.equal(Buffer.from(await app.memory.store.loadFile(jobId, 'doc-agent-plan') ?? new ArrayBuffer(0)).equals(planBytes), true);
     // "Preview this saved revision" in the app is the agent's preview.read of the same revision.
-    const pinned = pinSavedRevision(synced!, template).pinnedPreview;
+    const appPin = await fetchPreviewPin(synced!, 4, () => true, (path, init) => fetch(new URL(String(path), api.api), init));
+    assert.equal(appPin.kind, 'ready');
+    const pinned = appPin.record.pinnedPreview;
     assert.equal(pinned?.revision, 4);
     assert.deepEqual(pinned?.packet, agentPreview.packet);
 

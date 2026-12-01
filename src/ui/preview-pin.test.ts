@@ -62,7 +62,9 @@ test('loading on Preview after an agent write waits for the load refresh, then p
   assert.equal(shown.baseRevision, 5);
 
   assert.equal(previewPinStep(shown, false, true), 'pin', 'once settled, the newer saved revision is pinned');
-  const apiPacket = { ...buildPacket(priced(50), 5, template), contractNote: 'Synthetic wording returned by the local API.' };
+  const apiPacket = { ...buildPacket(priced(50), 5, template), contract: {
+    wording: 'Synthetic wording returned by the local API.', signerName: '', signerTitle: '', terms: null,
+  } };
   const result = await fetchPreviewPin(shown, 5, () => true, async (url, init) => {
     assert.equal(url, '/api/operations/preview.read');
     assert.equal(init?.method, 'POST');
@@ -83,6 +85,25 @@ test('a load refresh that finds nothing newer leaves the stored pin as it is', (
   assert.equal(previewPinStep(synced, false, true), 'pin', 'no pin yet: pin the saved revision');
   assert.equal(previewPinStep(pinSavedRevision(synced, template), false, true), 'shown');
   assert.equal(previewPinStep(synced, true, true), 'wait', 'typed input not yet in the draft holds the pin');
+});
+
+test('a pin from before the packet was versioned refreshes online and remains available offline', async () => {
+  const current = pinSavedRevision(saved(4, 10), template);
+  const pin = current.pinnedPreview!;
+  const { schema: _schema, ...oldPacket } = pin.packet;
+  const old = { ...current, pinnedPreview: { ...pin, packet: oldPacket as Packet } };
+
+  assert.equal(previewPinStep(old, false, false), 'wait');
+  assert.equal(previewPinStep(old, true, true), 'wait');
+  assert.equal(previewPinStep(old, false, true), 'pin');
+  assert.deepEqual(await fetchPreviewPin(old, 4, () => true, async () => { throw new TypeError('transport unavailable'); }), { kind: 'unavailable' });
+  assert.deepEqual(old.pinnedPreview.packet, oldPacket);
+  assert.equal(materials(old), 10);
+
+  const result = await fetchPreviewPin(old, 4, () => true, async () => packetAnswer(pin.packet));
+  assert.equal(result.kind, 'ready');
+  assert.deepEqual(result.record.pinnedPreview, pin);
+  assert.equal(previewPinStep(result.record, false, true), 'shown');
 });
 
 test('a fetched packet is dropped if the record moves before its read completes', async () => {
