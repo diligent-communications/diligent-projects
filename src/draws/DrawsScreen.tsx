@@ -306,7 +306,9 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   const issueReady = draw != null && !locked && issueGate(issueBlockers(book, draw.drawId), draftPending).canIssue;
   const refusedField = Object.keys(draftPending).find((key) => drafts[key]?.error);
   const error = commandError ?? (refusedField ? drafts[refusedField]?.error ?? null : null);
-  const reloadOffer = commandError ? commandReloadOffer : fieldReload && fieldReload.key === refusedField ? fieldReload.offer : null;
+  const fieldBanner = fieldReload && draftPending[fieldReload.key] === 'invalid' ? drafts[fieldReload.key]?.error : null;
+  const bannerError = commandError ?? fieldBanner;
+  const reloadOffer = commandError ? commandReloadOffer : fieldBanner ? fieldReload?.offer : null;
 
   function show(next: ScreenState) {
     stateRef.current = next;
@@ -327,6 +329,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     if (result === 'failed') setError(messageForCode('server_unreachable'));
     if (result === 'loaded') {
       setReloadOffer(null);
+      setFieldReload(null);
       setError(null);
     }
   }
@@ -568,9 +571,9 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         }
       />
       <section className="draws-screen" aria-label="Draws" aria-busy={busy || undefined}>
-        {error ? (
+        {bannerError ? (
           <p className="draws-error is-banner alert-strip is-danger" role="alert">
-            {error}
+            {bannerError}
             {reloadOffer && onReload && serverMode ? (
               <>
                 {' '}
