@@ -649,7 +649,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     <DraftContext.Provider value={draftStore}>
       <ViewHead
         title="Draws"
-        meta={<>{drawPicker}{book.pricing === 'cost_plus' ? <span className="status-word">Cost-Plus</span> : null}</>}
+        meta={<>{drawPicker}{book.pricing === 'cost_plus' ? <span className="status-word" data-draws-pricing="">Cost-Plus</span> : null}</>}
         actions={
           <>
             <button
