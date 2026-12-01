@@ -153,6 +153,60 @@ export function drawName(draw: Draw, invoices?: Record<string, DrawInvoiceFact>)
 /** An issue whose Draw was saved but whose invoice was not: the exact request to send again to finish it. */
 type UnfinishedIssue = { drawId: string; drawNumber: number | null; request: CommandRequest; message: string };
 
+export type BillToRead = { status: 'idle' | 'loading' } | { status: 'failed'; message: string } | { status: 'ready'; value: BillToChoice };
+
+/** Issue Draw confirmation state, bound to the Draw that opened it and its own Bill to read/choice. */
+export type IssueConfirm = {
+  drawId: string;
+  openId: number;
+  billTo: BillToRead;
+  /** The chosen Bill to customer ID; '' bills the job's customer label with no address. */
+  billToId: string;
+};
+
+export function openIssueConfirmState(drawId: string, openId: number, hasReadBillTo: boolean): IssueConfirm {
+  return {
+    drawId,
+    openId,
+    billTo: { status: hasReadBillTo ? 'loading' : 'idle' },
+    billToId: '',
+  };
+}
+
+export function activeIssueConfirm(
+  confirm: IssueConfirm | null,
+  selectedDrawId: string | null,
+  issueReady: boolean,
+  locked: boolean,
+): IssueConfirm | null {
+  if (!confirm || !selectedDrawId || confirm.drawId !== selectedDrawId || !issueReady || locked) return null;
+  return confirm;
+}
+
+export function issueConfirmWithBillToRead(
+  confirm: IssueConfirm | null,
+  drawId: string,
+  openId: number,
+  read: { ok: true; value: BillToChoice } | { ok: false; message: string },
+): IssueConfirm | null {
+  if (!confirm || confirm.drawId !== drawId || confirm.openId !== openId) return confirm;
+  if (!read.ok) return { ...confirm, billTo: { status: 'failed', message: read.message } };
+  return { ...confirm, billTo: { status: 'ready', value: read.value }, billToId: read.value.defaultCustomerId ?? '' };
+}
+
+export function issueConfirmWithBillToId(confirm: IssueConfirm | null, drawId: string, billToId: string): IssueConfirm | null {
+  if (!confirm || confirm.drawId !== drawId) return confirm;
+  return { ...confirm, billToId };
+}
+
+export function issueCommandForConfirm(
+  confirm: IssueConfirm | null,
+  base: Extract<DrawCommand, { type: 'issue_draw' }>,
+): DrawCommand | null {
+  if (!confirm || confirm.drawId !== base.drawId) return null;
+  return confirm.billToId ? { ...base, billToCustomerId: confirm.billToId } : base;
+}
+
 function actorText(actor: Actor | undefined): string {
   if (!actor) return 'someone';
   return actor.label ?? (actor.kind === 'agent' ? 'an agent' : 'a person');
@@ -227,11 +281,9 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [unfinished, setUnfinished] = useState<UnfinishedIssue | null>(null);
   const [confirmReopen, setConfirmReopen] = useState(false);
-  const [confirmingIssue, setConfirmingIssue] = useState(false);
-  const [issueError, setIssueError] = useState<string | null>(null);
-  const [billTo, setBillTo] = useState<BillToRead>({ status: 'idle' });
-  /** The chosen Bill to customer ID; '' bills the job's customer label with no address. */
-  const [billToId, setBillToId] = useState<string>('');
+  const [issueConfirm, setIssueConfirm] = useState<IssueConfirm | null>(null);
+  const issueConfirmSeq = useRef(0);
+  const [issueError, setIssueError] = useState<{ drawId: string; message: string } | null>(null);
   /** Bill file bytes kept by SHA-256 when the screen runs standalone (the synthetic bill store). */
   const documents = useRef(new Map<string, { bytes: Uint8Array; document: BillDocument }>());
   const stateRef = useRef(state);
@@ -299,41 +351,52 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     if (formState) draftPending[draftKey('contingency', draw.drawId)] = formState;
   }
   const issueReady = draw != null && !locked && issueGate(issueBlockers(book, draw.drawId), draftPending).canIssue;
-  if (confirmingIssue && (!issueReady || locked)) setConfirmingIssue(false);
+  const activeConfirm = activeIssueConfirm(issueConfirm, draw?.drawId ?? null, issueReady, locked);
+  if (issueConfirm && !activeConfirm) setIssueConfirm(null);
+  const activeIssueError = issueError && draw && issueError.drawId === draw.drawId ? issueError.message : null;
+  if (issueError && !activeIssueError) setIssueError(null);
   const readBillTo = billing?.readBillTo;
-  const billToReady = !readBillTo || billTo.status === 'ready';
+  const billToReady = !readBillTo || activeConfirm?.billTo.status === 'ready';
 
-  async function loadBillTo() {
+  async function loadBillTo(targetDrawId: string, openId: number) {
     if (!readBillTo) return;
-    setBillTo({ status: 'loading' });
+    setIssueConfirm((current) =>
+      current && current.drawId === targetDrawId && current.openId === openId ? { ...current, billTo: { status: 'loading' } } : current,
+    );
     const read = await readBillTo();
-    if (!read.ok) return setBillTo({ status: 'failed', message: read.message });
-    setBillTo({ status: 'ready', value: read.value });
-    setBillToId(read.value.defaultCustomerId ?? '');
+    setIssueConfirm((current) => issueConfirmWithBillToRead(current, targetDrawId, openId, read));
   }
 
   function openIssueConfirm() {
+    if (!draw || locked || !issueReady) return;
+    const openId = ++issueConfirmSeq.current;
     setIssueError(null);
-    setConfirmingIssue(true);
-    void loadBillTo();
+    setIssueConfirm(openIssueConfirmState(draw.drawId, openId, Boolean(readBillTo)));
+    void loadBillTo(draw.drawId, openId);
   }
 
   async function issueDraw() {
-    if (!draw || locked) return;
+    const confirm = activeIssueConfirm(issueConfirm, draw?.drawId ?? null, issueReady, locked);
+    if (!confirm || !draw || locked) return;
     // Re-check at the moment of confirming: any pending or refused edit stops the issue.
     if (!issueGate(issueBlockers(book, draw.drawId), draftPending).canIssue) {
-      setConfirmingIssue(false);
+      setIssueConfirm(null);
       return;
     }
     // The packet prints the issuer's own calendar day, frozen with it, never the UTC day of the issue time.
-    const base: DrawCommand = { type: 'issue_draw', drawId: draw.drawId, issueDate: localBusinessDate(new Date()) };
-    const command: DrawCommand = billToId ? { ...base, billToCustomerId: billToId } : base;
+    const base = { type: 'issue_draw', drawId: draw.drawId, issueDate: localBusinessDate(new Date()) } as const;
+    const command = issueCommandForConfirm(confirm, base);
+    if (!command) return;
     const requestId = newRequestId('issue');
     const outcome = await run(command, { requestId });
-    setConfirmingIssue(false);
-    setIssueError(outcome.ok || drawIssuedWithoutInvoice(outcome) ? null : (outcome.error ?? messageForCode(outcome.code ?? 'command_invalid')));
+    setIssueConfirm((current) => (current?.openId === confirm.openId ? null : current));
+    setIssueError(
+      outcome.ok || drawIssuedWithoutInvoice(outcome)
+        ? null
+        : { drawId: confirm.drawId, message: outcome.error ?? messageForCode(outcome.code ?? 'command_invalid') },
+    );
     // A retry must send exactly this request: the same command, request ID and base revision.
-    afterIssue(outcome, { command, requestId: outcome.requestId || requestId, baseRevision: outcome.baseRevision ?? null }, draw.drawId);
+    afterIssue(outcome, { command, requestId: outcome.requestId || requestId, baseRevision: outcome.baseRevision ?? null }, confirm.drawId);
   }
 
   function show(next: ScreenState) {
@@ -415,7 +478,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     const id = book.draws.some((item) => item.drawId === preferred) ? localId('draft') : preferred;
     if ((await apply({ type: 'create_draft', drawId: id })) == null) {
       setDrawId(id);
-      setConfirmingIssue(false);
+      setIssueConfirm(null);
       setIssueError(null);
       setView('sheet');
     }
@@ -475,6 +538,8 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     const removed = draw.drawId;
     if ((await apply({ type: 'remove_draft', drawId: removed })) == null) {
       setConfirmDelete(false);
+      setIssueConfirm(null);
+      setIssueError(null);
       setContingencyForm(removed, null);
       // A new draft may reuse this id: none of this Draw's typed or refused values may come back on it.
       updateJobDrafts((table) => withoutDrawDrafts(table, removed));
@@ -546,7 +611,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         setDrawId(event.target.value || null);
         setConfirmDelete(false);
         setConfirmReopen(false);
-        setConfirmingIssue(false);
+        setIssueConfirm(null);
         setIssueError(null);
       }}
     >
@@ -559,7 +624,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     </select>
   );
 
-  const issueTotals = confirmingIssue && draw && !locked ? drawTotals(book, draw.drawId) : null;
+  const issueTotals = activeConfirm && draw && !locked ? drawTotals(book, draw.drawId) : null;
 
   return (
     <DraftContext.Provider value={draftStore}>
@@ -585,7 +650,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
                 {locked ? 'Invoice' : 'Packet'}
               </button>
             ) : null}
-            {draw && !locked && !confirmingIssue ? (
+            {draw && !locked && !activeConfirm ? (
               <button
                 type="button"
                 className="button button-main"
@@ -599,7 +664,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         }
       />
       <section className="draws-screen" aria-label="Draws" aria-busy={busy || undefined}>
-        {confirmingIssue && draw && !locked && issueTotals ? (
+        {activeConfirm && draw && !locked && issueTotals ? (
           <div className="confirm-panel no-print" role="group" aria-label="Confirm issue">
             <p>
               Issue this as Draw {issuedDraws(book).length + 1} and invoice it for {formatMoney(issueTotals.customerChargeCents)} ({formatMoney(issueTotals.subtotalCents)} before tax, tax {formatRate(draw.taxRateBps)})?
@@ -607,19 +672,22 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
             {readBillTo ? (
               <label className="draws-field bill-to-field">
                 <span>Bill to</span>
-                {billTo.status === 'ready' ? (
-                  <select value={billToId} onChange={(event) => setBillToId(event.target.value)}>
+                {activeConfirm.billTo.status === 'ready' ? (
+                  <select
+                    value={activeConfirm.billToId}
+                    onChange={(event) => setIssueConfirm((current) => issueConfirmWithBillToId(current, activeConfirm.drawId, event.target.value))}
+                  >
                     <option value="">{book.customerLabel || 'Job customer'} (job customer, no address)</option>
-                    {billTo.value.customers.map((customer) => (
+                    {activeConfirm.billTo.value.customers.map((customer) => (
                       <option key={customer.customerId} value={customer.customerId}>
                         {customer.name}
                       </option>
                     ))}
                   </select>
-                ) : billTo.status === 'failed' ? (
+                ) : activeConfirm.billTo.status === 'failed' ? (
                   <span className="draws-error" role="alert">
-                    {billTo.message}{' '}
-                    <button type="button" className="button" onClick={() => void loadBillTo()}>
+                    {activeConfirm.billTo.message}{' '}
+                    <button type="button" className="button" onClick={() => void loadBillTo(activeConfirm.drawId, activeConfirm.openId)}>
                       Retry
                     </button>
                   </span>
@@ -631,14 +699,14 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
             <button type="button" className="button button-main" disabled={busy || !issueReady || !billToReady} onClick={() => void issueDraw()}>
               Issue Draw
             </button>
-            <button type="button" className="button button-plain" onClick={() => setConfirmingIssue(false)} disabled={busy}>
+            <button type="button" className="button button-plain" onClick={() => setIssueConfirm(null)} disabled={busy}>
               Cancel
             </button>
           </div>
         ) : null}
-        {issueError ? (
+        {activeIssueError ? (
           <p className="draws-error is-banner alert-strip is-danger" role="alert">
-            {issueError}
+            {activeIssueError}
           </p>
         ) : null}
         {error ? (
@@ -1256,8 +1324,6 @@ function AddChargePane({ book, form, busy, remainingCents, edit, add, discard }:
     </form>
   );
 }
-
-type BillToRead = { status: 'idle' | 'loading' } | { status: 'failed'; message: string } | { status: 'ready'; value: BillToChoice };
 
 function DrawSummary({
   book,

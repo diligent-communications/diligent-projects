@@ -652,6 +652,7 @@ function IssuedInvoice({ view, send, onView }: { view: InvoiceView; send: Billin
   }
 
   async function voidInvoice() {
+    if (!reason.trim()) return;
     setBusy(true);
     setProblem(null);
     const outcome = await send<InvoiceView>('void_invoice', { invoiceId: invoice.invoiceId, baseRevision: invoice.revision, reason: reason.trim() });
@@ -735,24 +736,16 @@ function IssuedInvoice({ view, send, onView }: { view: InvoiceView; send: Billin
       {problemAt('correct')}
       {problemAt('reopen')}
       {voiding ? (
-        <form
-          className="confirm-panel no-print"
-          role="group"
-          aria-label="Confirm void"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (reason.trim()) void voidInvoice();
-          }}
-        >
+        <div className="confirm-panel no-print" role="group" aria-label="Confirm void">
           <p>Void {number}? Its number is never reused and this cannot be undone.</p>
           <label className="billing-field is-wide">
             Reason
             <input value={reason} maxLength={limits.voidReason} autoFocus onChange={(event) => setReason(event.target.value)} />
           </label>
-          <button type="submit" className="button button-danger" disabled={busy || !reason.trim()}>Void invoice</button>
+          <button type="button" className="button button-danger" disabled={busy || !reason.trim()} onClick={() => void voidInvoice()}>Void invoice</button>
           <button type="button" className="button button-plain" onClick={() => setVoiding(false)} disabled={busy}>Cancel</button>
           {problemAt('void')}
-        </form>
+        </div>
       ) : null}
       <div className="invoice-sheet">
         <ReadGate state={reprint.state} onRetry={reprint.reload} what="the invoice face" loading="Loading invoice face…">

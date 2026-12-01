@@ -3,11 +3,16 @@
  * module loader (the same transform the app build uses) and rendered to HTML with React's server renderer.
  */
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
+import { resolveDrawId } from '../draws/client.ts';
+import { applyDrawCommand } from '../draws/commands.ts';
+import { issueBlockers } from '../draws/engine.ts';
+import { syntheticDrawBook } from '../draws/fixtures.ts';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 let vite: ViteDevServer;
@@ -211,4 +216,91 @@ test('the tab title follows the most specific thing on screen', async () => {
   assert.equal(titleFor([]), defaultTitle);
   assert.equal(titleFor([{ title: 'Draws SYN-JOB-1', level: 0, order: 3 }, { title: 'Draws · Job', level: 1, order: 1 }, { title: 'SYN-0102', level: 2, order: 2 }]), 'SYN-0102');
   assert.equal(titleFor([{ title: 'Billing', level: 0, order: 2 }, { title: 'Invoices', level: 1, order: 1 }]), 'Invoices');
+});
+
+test('regression: Issue Draw confirmation and Bill to choice are bound to the Draw that opened them and close when it changes or is deleted', async () => {
+  const source = readFileSync(new URL('../draws/DrawsScreen.tsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /const \[confirmingIssue, setConfirmingIssue\]/, 'confirmation is not an unkeyed boolean');
+  assert.doesNotMatch(source, /const \[billToId, setBillToId\]/, 'Bill to choice is not unkeyed state');
+
+  const mod = await load<Record<string, unknown>>('/src/draws/DrawsScreen.tsx');
+  assert.equal(typeof mod.openIssueConfirmState, 'function', 'openIssueConfirmState is exported');
+  assert.equal(typeof mod.activeIssueConfirm, 'function', 'activeIssueConfirm is exported');
+  assert.equal(typeof mod.issueConfirmWithBillToRead, 'function', 'issueConfirmWithBillToRead is exported');
+  assert.equal(typeof mod.issueConfirmWithBillToId, 'function', 'issueConfirmWithBillToId is exported');
+  assert.equal(typeof mod.issueCommandForConfirm, 'function', 'issueCommandForConfirm is exported');
+
+  const openIssueConfirmState = mod.openIssueConfirmState as (drawId: string, openId: number, hasReadBillTo: boolean) => unknown;
+  const activeIssueConfirm = mod.activeIssueConfirm as (confirm: unknown, selectedDrawId: string | null, issueReady: boolean, locked: boolean) => unknown;
+  const issueConfirmWithBillToRead = mod.issueConfirmWithBillToRead as (confirm: unknown, drawId: string, openId: number, read: unknown) => unknown;
+  const issueConfirmWithBillToId = mod.issueConfirmWithBillToId as (confirm: unknown, drawId: string, billToId: string) => unknown;
+  const issueCommandForConfirm = mod.issueCommandForConfirm as (
+    confirm: unknown,
+    base: { type: 'issue_draw'; drawId: string; issueDate: string },
+  ) => unknown;
+
+  // Prepare two issuable drafts (d1 and d2).
+  const meta = { actor: { kind: 'person' as const }, requestId: 'r', now: '2026-12-01T00:00:00.000Z', chargeId: 'chg-test' };
+  let book = applyDrawCommand(syntheticDrawBook(), { type: 'create_draft', drawId: 'd1' }, meta);
+  book = applyDrawCommand(book, { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 825 }, meta);
+  book = applyDrawCommand(book, { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 100_000 }, meta);
+  book = applyDrawCommand(book, { type: 'create_draft', drawId: 'd2' }, meta);
+  book = applyDrawCommand(book, { type: 'set_tax_rate', drawId: 'd2', taxRateBps: 825 }, meta);
+  book = applyDrawCommand(book, { type: 'set_line_amount', drawId: 'd2', lineId: 'ln-walls', currentCents: 50_000 }, meta);
+  assert.deepEqual(issueBlockers(book, 'd1'), []);
+  assert.deepEqual(issueBlockers(book, 'd2'), []);
+
+  // Open Issue Draw on d1 and pick a non-default Bill to customer.
+  let confirm = openIssueConfirmState('d1', 1, true);
+  confirm = issueConfirmWithBillToRead(confirm, 'd1', 1, {
+    ok: true,
+    value: {
+      defaultCustomerId: 'cus-a',
+      customers: [
+        { customerId: 'cus-a', name: 'Synthetic Customer A' },
+        { customerId: 'cus-b', name: 'Synthetic Customer B' },
+      ],
+    },
+  });
+  confirm = issueConfirmWithBillToId(confirm, 'd1', 'cus-b');
+  assert.ok(activeIssueConfirm(confirm, 'd1', true, false));
+  assert.deepEqual(issueCommandForConfirm(confirm, { type: 'issue_draw', drawId: 'd1', issueDate: '2026-12-01' }), {
+    type: 'issue_draw',
+    drawId: 'd1',
+    issueDate: '2026-12-01',
+    billToCustomerId: 'cus-b',
+  });
+
+  // Delete d1: selection falls back to d2 (also issuable). The confirmation must close and refuse to issue d2.
+  const afterDelete = applyDrawCommand(book, { type: 'remove_draft', drawId: 'd1' }, meta);
+  const fallback = resolveDrawId(afterDelete, 'd1');
+  assert.equal(fallback, 'd2');
+  assert.equal(activeIssueConfirm(confirm, fallback, true, false), null, 'confirmation closes when selection falls back to another issuable draft');
+  assert.equal(issueCommandForConfirm(confirm, { type: 'issue_draw', drawId: fallback, issueDate: '2026-12-01' }), null, 'confirmation bound to d1 cannot issue d2');
+  assert.equal(activeIssueConfirm(confirm, null, false, false), null, 'confirmation closes when the Draw goes away');
+
+  // Opening a fresh confirmation on d2 starts with no leftover Bill to choice, and a late read for d1 cannot overwrite it.
+  const d2Confirm = openIssueConfirmState('d2', 2, true);
+  const afterLateD1Read = issueConfirmWithBillToRead(d2Confirm, 'd1', 1, {
+    ok: true,
+    value: { defaultCustomerId: 'cus-b', customers: [{ customerId: 'cus-b', name: 'Synthetic Customer B' }] },
+  });
+  assert.equal(afterLateD1Read, d2Confirm, 'late Bill to read for d1 is ignored');
+
+  // DrawsScreen wires confirmation and Bill to through the Draw-bound helpers.
+  assert.match(source, /activeIssueConfirm\(/);
+  assert.match(source, /issueCommandForConfirm\(/);
+});
+
+test('regression: pressing Enter in the void Reason field does not submit the irreversible void', () => {
+  const source = readFileSync(new URL('./InvoiceScreen.tsx', import.meta.url), 'utf8');
+  const start = source.indexOf('{voiding ? (');
+  assert.ok(start >= 0, 'void confirmation block exists');
+  const block = source.slice(start, source.indexOf(') : null}', start));
+  assert.match(block, /aria-label="Confirm void"/);
+  assert.doesNotMatch(block, /<form\b/, 'Confirm void is not a form, so Enter in Reason cannot trigger implicit submit');
+  assert.doesNotMatch(block, /onSubmit\s*=/, 'Confirm void has no form submit handler');
+  assert.doesNotMatch(block, /type="submit"/, 'Void invoice is not a submit button');
+  assert.match(block, /<button[^>]*type="button"[^>]*onClick=\{\(\) => void voidInvoice\(\)\}[^>]*>Void invoice<\/button>/, 'Void invoice triggers only via its button click');
+  assert.doesNotMatch(block, /onKey(?:Down|Up|Press)\s*=/, 'Reason input does not submit on keyboard Enter');
 });
