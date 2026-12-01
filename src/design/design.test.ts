@@ -123,7 +123,13 @@ test('each tone: its status word on its tint reads at 4.5 to 1 or better, in lig
       const ratio = contrast(values.get(tone.fg)!, values.get(tone.fill)!, values.get('--bgColor-default')!);
       assert.ok(ratio >= 4.5, `${theme} ${tone.tone}: ${ratio.toFixed(2)} to 1`);
     }
+    // Disabled buttons (such as Save settings) use muted tokens instead of lowering opacity, so they stay readable.
+    const disabledRatio = contrast(values.get('--fgColor-muted')!, values.get('--bgColor-muted')!, values.get('--bgColor-default')!);
+    assert.ok(disabledRatio >= 4.5, `${theme} disabled button: ${disabledRatio.toFixed(2)} to 1`);
   }
+  const ui = withoutComments(read('ui.css'));
+  assert.match(ui, /\.button:disabled \{[^}]*background: var\(--bgColor-muted\);[^}]*color: var\(--fgColor-muted\);[^}]*\}/);
+  assert.doesNotMatch(ui, /\.button:disabled \{[^}]*opacity:/);
 });
 
 test('shared sheet rules: money never wraps, rows are 36 px, and print hides the shell', () => {
@@ -217,6 +223,8 @@ test("Schedule's sheet is the grid at every desktop width: its columns fit besid
 
 test('the phone header never hides a dialog its actions open: an open modal that is not drawn would lock the page', () => {
   const ui = withoutComments(read('ui.css'));
+  assert.match(ui, /\.view-head:has\(\.view-meta > :not\(\.status-word, \[data-void-detail\]\), \.view-actions > :not\(\.button-main, dialog\)\) \.view-more/);
+  assert.doesNotMatch(ui, /:has\([^)]*:has\(/, 'CSS forbids nested :has() selectors');
   const rules = Array.from(ui.matchAll(/([^{}]+)\{([^{}]*)\}/g), ([, selector, body]) => ({ selector: selector!.trim(), body: body! }));
   const hiding = rules.filter((rule) => /display:\s*none/.test(rule.body) && /\.view-actions\s*>/.test(rule.selector));
   assert.ok(hiding.length > 0, 'the phone rule that hides the header actions was found');

@@ -21,13 +21,13 @@ import type { SheetColumn } from '../grid/layout.ts';
  * its word. Start and Finish hold 12/31/2026 in their box.
  */
 export const scheduleColumns: SheetColumn[] = [
-  { key: 'confirm', title: 'Confirmed', type: 'action', width: 112, sortable: false, pin: 'left' },
-  { key: 'task', title: 'Task', type: 'text', width: 166, sortable: false },
-  { key: 'contact', title: 'Contractor', type: 'text', width: 100, sortable: false, grow: true },
-  { key: 'start', title: 'Start', type: 'date', width: 90, sortable: false },
-  { key: 'days', title: 'Days', type: 'number', width: 48, sortable: false },
-  { key: 'finish', title: 'Finish', type: 'date', width: 90, sortable: false },
-  { key: 'after', title: 'After', type: 'text', width: 96, sortable: false, grow: true },
+  { key: 'confirm', title: 'Confirmed', type: 'action', width: 120, sortable: false, pin: 'left' },
+  { key: 'task', title: 'Task', type: 'text', width: 188, sortable: false, grow: true },
+  { key: 'contact', title: 'Contractor', type: 'text', width: 82, sortable: false },
+  { key: 'start', title: 'Start', type: 'date', width: 88, sortable: false },
+  { key: 'days', title: 'Days', type: 'number', width: 46, sortable: false },
+  { key: 'finish', title: 'Finish', type: 'date', width: 88, sortable: false },
+  { key: 'after', title: 'After', type: 'text', width: 90, sortable: false, grow: true },
   { key: 'done', title: 'Done', type: 'action', width: 48, sortable: false },
 ];
 

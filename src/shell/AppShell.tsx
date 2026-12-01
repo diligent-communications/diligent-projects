@@ -36,11 +36,15 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
   const [pane, setPane] = useState<HTMLElement | null>(null);
   const [paneOpen, setPaneOpen] = useState(false);
   const helper = useMemo(() => ({ node: pane, setOpen: setPaneOpen }), [pane]);
-  const back = nav.jobTabs ? <a className="back" href="#/"><Icon name="back" /><span>Jobs</span></a> : null;
+  const back = nav.jobTabs ? (
+    <a className="back" href="#/"><Icon name="back" /><span>Jobs</span></a>
+  ) : route.name === 'billing' && route.view.name === 'invoice' ? (
+    <a className="back" href="#/billing"><Icon name="back" /><span>Invoices</span></a>
+  ) : null;
   const jobFacts = nav.jobTabs ? (
     <>
       <span>{jobId}</span>
-      {customer ? <span>{customer}</span> : null}
+      {customer ? <span className="view-job-customer">{customer}</span> : null}
     </>
   ) : null;
   return (
@@ -135,16 +139,21 @@ function HeadLine({ title, facts, meta, actions }: { title: ReactNode; facts: Re
   const closeAfterAction = (event: MouseEvent<HTMLDivElement>) => {
     if (more && event.target instanceof Element && event.target.closest('button')) setMore(false);
   };
+  const hasTail = Boolean(facts || meta || actions);
   return (
     <>
       <h1>{title}</h1>
-      <button type="button" className="button button-plain view-more" aria-expanded={more} aria-label="More" onClick={() => setMore((open) => !open)}>
-        <Icon name="more" />
-      </button>
-      <div className="view-tail" data-open={more || undefined} onClick={closeAfterAction}>
-        {facts || meta ? <div className="view-meta">{facts}{meta}</div> : null}
-        {actions ? <div className="view-actions">{actions}</div> : null}
-      </div>
+      {hasTail ? (
+        <>
+          <button type="button" className="button button-plain view-more" aria-expanded={more} aria-label="More" onClick={() => setMore((open) => !open)}>
+            <Icon name="more" />
+          </button>
+          <div className="view-tail" data-open={more || undefined} onClick={closeAfterAction}>
+            {facts || meta ? <div className="view-meta">{facts}{meta}</div> : null}
+            {actions ? <div className="view-actions">{actions}</div> : null}
+          </div>
+        </>
+      ) : null}
     </>
   );
 }

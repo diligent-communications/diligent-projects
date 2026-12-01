@@ -128,8 +128,7 @@
 
 .draws-screen .draws-danger { border-color: var(--borderColor-danger-emphasis); color: var(--fgColor-danger); }
 
-.draws-screen .confirm-inline,
-.draws-screen .issue-confirm {
+.draws-screen .confirm-inline {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -139,8 +138,6 @@
   border-radius: var(--borderRadius-medium);
   background: var(--d-yellow-bg);
 }
-
-.draws-screen .issue-confirm p { flex: 1 1 20rem; margin: 0; }
 
 /* ------------------------------------------------ the issue box under the sheet */
 

@@ -45,7 +45,7 @@ export function totalsRows(totals: { subtotalCents: number; taxRateBps: number |
 export function statusText(status: InvoiceStatus): string {
   if (status === 'draft') return 'Draft';
   if (status === 'issued') return 'Issued';
-  return 'VOID';
+  return 'Void';
 }
 
 /** The business day of an ISO time, in the viewer's time zone: "2026-11-30". */

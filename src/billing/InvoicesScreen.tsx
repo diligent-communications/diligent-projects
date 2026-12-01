@@ -77,9 +77,9 @@ export const registerColumns: SheetColumn[] = [
   { key: 'number', title: 'Number', type: 'text', width: 130 },
   { key: 'date', title: 'Date', type: 'text', width: 112 },
   { key: 'customer', title: 'Customer', type: 'text', width: 220 },
-  { key: 'for', title: 'For', type: 'text', width: 200, grow: true },
+  { key: 'for', title: 'For', type: 'text', width: 156, grow: true },
   { key: 'total', title: 'Total', type: 'cents', width: 128 },
-  { key: 'status', title: 'Status', type: 'text', width: 180 },
+  { key: 'status', title: 'Status', type: 'text', width: 224 },
 ];
 
 const registerNarrow = { main: 'number', side: 'total', sideWidth: 124 };

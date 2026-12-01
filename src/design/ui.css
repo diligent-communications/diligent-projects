@@ -398,8 +398,8 @@ a.job-tab:hover {
   margin-left: auto;
 }
 
-/* The header line never wraps: when the helper pane leaves it little room, the screen's facts give way first and
-   the name and actions stay whole. */
+/* The header line never wraps: when the helper pane leaves it little room, the customer name yields before a
+   screen's own facts or pickers do, and the name and actions stay whole. */
 @media (min-width: 601px) {
   .view-head {
     flex-wrap: nowrap;
@@ -421,11 +421,32 @@ a.job-tab:hover {
     min-width: 0;
     overflow: hidden;
     white-space: nowrap;
-    mask-image: linear-gradient(to right, black calc(100% - var(--base-size-24)), transparent);
   }
 
   .view-meta > * {
     flex: none;
+  }
+
+  .view-meta > .view-job-customer {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
+@media (min-width: 1200px) and (max-width: 1439px) {
+  .app-shell[data-helper="open"] .view-head,
+  .app-shell[data-helper="open"] .view-meta {
+    gap: var(--base-size-4) var(--base-size-8);
+  }
+
+  .app-shell[data-helper="open"] .view-actions {
+    gap: var(--base-size-6);
+  }
+
+  .app-shell[data-helper="open"] .view-job-customer {
+    display: none;
   }
 }
 
@@ -467,13 +488,18 @@ a.job-tab:hover {
     white-space: nowrap;
   }
 
-  .view-head:has(.view-meta, .view-actions > :not(.button-main, dialog)) .view-more {
+  .view-head:has(.view-meta > :not(.status-word, [data-void-detail]), .view-actions > :not(.button-main, dialog)) .view-more {
     display: inline-flex;
     order: 2;
     flex: none;
   }
 
-  /* A record's status word (Draft, Issued, VOID) stays in the line; the other facts wait under More. A dialog an
+  /* On a phone a void invoice shows its reason and date in the page, so More does not repeat it. */
+  .view-tail [data-void-detail] {
+    display: none;
+  }
+
+  /* A record's status word (Draft, Issued, Void) stays in the line; the other facts wait under More. A dialog an
      action opens (Accept estimate) is never hidden with it: an open modal that is not drawn would lock the page. */
   .view-tail:not([data-open]) .view-meta > :not(.status-word),
   .view-tail:not([data-open]) .view-meta:not(:has(> .status-word)),
@@ -627,11 +653,11 @@ a.job-tab:hover {
   -webkit-tap-highlight-color: transparent;
 }
 
-.button:hover {
+.button:not(:disabled):hover {
   background: var(--control-bgColor-hover);
 }
 
-.button:active {
+.button:not(:disabled):active {
   background: var(--control-bgColor-active);
 }
 
@@ -669,11 +695,6 @@ a.job-tab:hover {
   z-index: 1;
 }
 
-.button:disabled {
-  cursor: default;
-  opacity: 0.6;
-}
-
 /* The main action carries the one accent colour, quietly. */
 .button-main {
   border-color: transparent;
@@ -682,8 +703,8 @@ a.job-tab:hover {
   font-weight: var(--base-text-weight-semibold);
 }
 
-.button-main:hover,
-.button-main:active {
+.button-main:not(:disabled):hover,
+.button-main:not(:disabled):active {
   border-color: var(--borderColor-accent-emphasis);
   background: var(--bgColor-accent-muted);
 }
@@ -694,7 +715,7 @@ a.job-tab:hover {
   color: var(--fgColor-muted);
 }
 
-.button-plain:hover {
+.button-plain:not(:disabled):hover {
   background: var(--control-bgColor-hover);
   color: var(--fgColor-default);
 }
@@ -705,8 +726,21 @@ a.job-tab:hover {
   font-weight: var(--base-text-weight-semibold);
 }
 
-.button-danger:hover {
+.button-danger:not(:disabled):hover {
   background: var(--bgColor-danger-muted);
+}
+
+/* Disabled controls use muted tokens instead of lowering opacity, so their label stays readable in dark theme too. */
+.button:disabled {
+  cursor: default;
+  border-color: var(--borderColor-default);
+  background: var(--bgColor-muted);
+  color: var(--fgColor-muted);
+}
+
+.button-plain:disabled {
+  border-color: transparent;
+  background: transparent;
 }
 
 /* A link in the page, and an action that reads as one inside a line of words (Revert, Reload, Put it back). */
@@ -796,6 +830,32 @@ a.job-tab:hover {
 .alert-strip.is-attention {
   border-color: var(--borderColor-attention-emphasis);
   background: var(--bgColor-attention-muted);
+}
+
+/* One inline confirm panel for Issue Draw, Issue invoice and Void invoice: right under the header line, with the
+   action named on its confirm button and Cancel beside it. */
+.confirm-panel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--base-size-8) var(--base-size-12);
+  padding: var(--base-size-8) var(--base-size-12);
+  border: var(--borderWidth-thin) solid var(--borderColor-attention-emphasis);
+  border-radius: var(--borderRadius-medium);
+  background: var(--bgColor-attention-muted);
+  color: var(--fgColor-default);
+  font-family: var(--fontStack-system);
+  font-size: var(--base-text-size-sm);
+}
+
+.confirm-panel p {
+  flex: 1 1 18rem;
+  margin: 0;
+}
+
+.confirm-panel .billing-field,
+.confirm-panel .bill-to-field {
+  flex: 1 1 14rem;
 }
 
 /* ------------------------------------------------------ loading and empty */

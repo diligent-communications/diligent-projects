@@ -826,7 +826,7 @@ export function ScheduleScreen({
       .filter((one) => one.error !== '');
     const rowError = rowErrors[task.taskId] ?? '';
     const hasMessage = messages.length > 0 || rowError !== '';
-    const lineTwo = `${task.assignedContact || 'No contractor'} · ${shortDateLabel(task.start)}`;
+    const lineTwo = [task.complete ? 'Done' : null, shortDateLabel(task.start), task.assignedContact || null].filter(Boolean).join(' · ');
     return {
       key: row.key,
       // A row showing a refused value's line is taller; the class makes the grid lay the row out again.
@@ -840,7 +840,7 @@ export function ScheduleScreen({
             {narrow ? (
               <>
                 <button type="button" className="row-title row-open" onClick={() => openTask(task.taskId)}>{task.name}</button>
-                <span className="row-narrow">{task.complete ? 'Done · ' : ''}{lineTwo}</span>
+                <span className="row-narrow">{lineTwo}</span>
               </>
             ) : cell(row.key, task, 'task')}
             {messages.map((one) => (
