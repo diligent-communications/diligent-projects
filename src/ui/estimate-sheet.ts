@@ -6,16 +6,23 @@
 import { estimateTotalLabel, type EstimateTableRow, type LineTableRow } from '../estimate/model.ts';
 import type { SheetColumn } from '../grid/layout.ts';
 
-/** Item, Quantity, Unit, Unit cost, Cost, Markup, Charge, Helper. A banded sheet keeps the document's order: nothing sorts. */
+/**
+ * Item, Quantity, Unit, Unit cost, Cost, Markup, Charge, Helper. A banded sheet keeps the document's order: nothing
+ * sorts. The widths add up to 748 px, so all eight fit beside the helper pane at a 1280 px window (766 px of room,
+ * with room left for a page scroll bar). Measured at 14 px with 8 px cell padding: Cost and Charge hold
+ * $9,999,999.99 (in the totals row's semibold too), Unit cost $99,999.99, Quantity a five-digit number in its box,
+ * Unit "allowance", Markup its heading, Helper the Manual cost word. Item gives the most; a long name ends in an
+ * ellipsis and its row's other cells stay whole.
+ */
 export const estimateColumns: SheetColumn[] = [
-  { key: 'item', title: 'Item', type: 'text', width: 220, sortable: false, pin: 'left' },
-  { key: 'quantity', title: 'Quantity', type: 'number', width: 88, sortable: false },
-  { key: 'unit', title: 'Unit', type: 'text', width: 88, sortable: false },
-  { key: 'unitCost', title: 'Unit cost', type: 'cents', width: 104, sortable: false },
-  { key: 'cost', title: 'Cost', type: 'cents', width: 112, sortable: false },
-  { key: 'markup', title: 'Markup', type: 'text', width: 80, sortable: false },
-  { key: 'charge', title: 'Charge', type: 'cents', width: 120, sortable: false },
-  { key: 'helper', title: 'Helper', type: 'text', width: 116, sortable: false },
+  { key: 'item', title: 'Item', type: 'text', width: 132, sortable: false, pin: 'left' },
+  { key: 'quantity', title: 'Quantity', type: 'number', width: 72, sortable: false },
+  { key: 'unit', title: 'Unit', type: 'text', width: 80, sortable: false },
+  { key: 'unitCost', title: 'Unit cost', type: 'cents', width: 88, sortable: false },
+  { key: 'cost', title: 'Cost', type: 'cents', width: 108, sortable: false },
+  { key: 'markup', title: 'Markup', type: 'text', width: 64, sortable: false },
+  { key: 'charge', title: 'Charge', type: 'cents', width: 108, sortable: false },
+  { key: 'helper', title: 'Helper', type: 'text', width: 96, sortable: false },
 ];
 
 /** On a phone: the line on two lines, and Quantity on the right. */

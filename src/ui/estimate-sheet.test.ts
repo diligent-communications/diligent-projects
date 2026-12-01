@@ -64,3 +64,13 @@ test('Estimate sheet: the only tinted row is a line cut off from its calculation
   assert.ok(total.kind === 'total');
   if (total.kind === 'total') assert.deepEqual([total.costCents, total.chargeCents], [15_000, 16_500]);
 });
+
+test('Estimate sheet: all eight columns fit beside the helper pane at a 1280 px window, with room for a page scroll bar', () => {
+  // 1280 − 192 sidebar − 288 pane − 2 × 16 gutter − 2 sheet border = 766 px, less a 15 px page scroll bar = 751 px.
+  const total = estimateColumns.reduce((sum, column) => sum + column.width, 0);
+  assert.ok(total <= 751, `columns take ${total} px`);
+  const width = (key: string) => estimateColumns.find((column) => column.key === key)!.width;
+  // Measured in the browser at 14 px with 8 px cell padding and a 1 px rule: $9,999,999.99 semibold is 88 px.
+  assert.ok(width('cost') >= 88 + 17 && width('charge') >= 88 + 17, 'Cost and Charge hold seven figures without wrapping or cutting');
+  assert.ok(width('quantity') >= 52 + 17, 'the Quantity box takes a five-digit number');
+});
