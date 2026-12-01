@@ -400,3 +400,10 @@
   .draws-screen .draws-table td::before { content: none; }
   .draws-screen .draws-table tr { break-inside: avoid; }
 }
+.draws-sync > p:first-child {
+  margin-block-start: 0;
+}
+
+.draws-sync .inline-confirm {
+  flex-wrap: wrap;
+}

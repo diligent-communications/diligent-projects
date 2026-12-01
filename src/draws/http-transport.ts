@@ -12,6 +12,8 @@ import type { EstimateDraft } from '../estimate/model.ts';
 import type { Packet } from '../jobs/packet.ts';
 import type { DrawBook, DrawPricing, EstimateLockEvent } from './model.ts';
 import { sha256HexBytes } from './packet.ts';
+import { browserDrawsDraftStorage } from './draft-storage.ts';
+import { adoptNewerServer, canRunOnline, localFromServer, type DrawsBase } from './offline-draft.ts';
 
 const requestTimeoutMs = 60_000;
 
@@ -36,17 +38,30 @@ export async function callDrawsOperation(name: string, input: Record<string, unk
 }
 
 /** Where the job stands for Draws: accepted (with its book), still a Prospect, or not known because the API did not answer. */
-export type DrawsStanding = { kind: 'accepted'; state: ScreenState } | { kind: 'prospect' } | { kind: 'unknown'; message: string };
+export type DrawsStanding = { kind: 'accepted'; state: DrawsBase; source: 'server' | 'device' } | { kind: 'prospect' } | { kind: 'unknown'; message: string };
 
-export async function readDrawsStanding(jobId: string, fetcher?: typeof fetch): Promise<DrawsStanding> {
+export async function readDrawsStanding(jobId: string, fetcher?: typeof fetch, storage = browserDrawsDraftStorage()): Promise<DrawsStanding> {
   const request = reloadRequestFor(jobId);
   const answer = await callDrawsOperation(request.name, request.input, fetcher);
+  const loaded = storage.load(jobId);
   if (answer.ok) {
     const state = stateFromReadAnswer(answer);
-    return state ? { kind: 'accepted', state } : { kind: 'unknown', message: 'The Draw book could not be read.' };
+    if (state?.book.jobId === jobId && state.revision !== null) {
+      const base = { book: state.book, revision: state.revision, invoices: state.invoices ?? {} };
+      if (loaded.status !== 'loaded') storage.save(localFromServer(jobId, base));
+      else if (canRunOnline(loaded.record)) {
+        const next = adoptNewerServer(loaded.record, base);
+        if (next !== loaded.record) storage.save(next);
+      }
+      return { kind: 'accepted', state: base, source: 'server' };
+    }
+    return { kind: 'unknown', message: 'The Draw book could not be read.' };
   }
   // The job exists but its estimate is not accepted, or the API has never seen the job: either way there are no Draws.
   if (answer.error.code === 'estimate_not_accepted' || answer.error.code === 'unknown_job') return { kind: 'prospect' };
+  if (answer.error.code === 'server_unreachable' && loaded.status === 'loaded') {
+    return { kind: 'accepted', state: loaded.record.base, source: 'device' };
+  }
   return { kind: 'unknown', message: answer.error.message };
 }
 
