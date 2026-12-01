@@ -362,6 +362,58 @@
   margin-top: var(--base-size-4);
 }
 
+.estimate-screen .proposal-action {
+  min-height: var(--base-size-24);
+  padding-block: 0;
+}
+
+.estimate-screen .proposal-row select {
+  width: 100%;
+  min-width: 0;
+  height: var(--base-size-24);
+  padding-inline: var(--base-size-4);
+  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border-radius: var(--borderRadius-medium);
+  background: var(--bgColor-default);
+  color: var(--fgColor-default);
+  font: inherit;
+}
+
+@media (min-width: 601px) {
+  .estimate-screen .sheet-grid [data-grid-host] .tabulator-cell:has(.proposal-item, .proposal-schedule-picker),
+  .estimate-screen .sheet-grid [data-grid-host] .tabulator-cell:has(.proposal-item, .proposal-schedule-picker) .dg-cell {
+    overflow: visible;
+    z-index: 2;
+  }
+
+  .estimate-screen .sheet-grid .proposal-item,
+  .estimate-screen .sheet-grid .proposal-schedule-picker {
+    position: relative;
+    background: var(--bgColor-default);
+  }
+
+  .estimate-screen .sheet-grid .proposal-item {
+    width: 260px;
+  }
+
+  .estimate-screen .sheet-grid .proposal-schedule-picker {
+    width: 154px;
+    white-space: nowrap;
+  }
+}
+
+.proposal-document {
+  display: flex;
+  align-items: start;
+  gap: var(--base-size-8);
+  overflow-wrap: anywhere;
+}
+
+.estimate-helper .helper-field textarea {
+  resize: vertical;
+  font: inherit;
+}
+
 /* Accept estimate: a small dialog over the page. */
 .accept-dialog {
   box-sizing: border-box;
