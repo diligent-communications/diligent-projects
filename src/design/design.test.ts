@@ -186,16 +186,21 @@ test('paper text is dark on a white page in both themes: the fence sets the text
 });
 
 test("Schedule's wide sheet starts only where its table has the room it had before the sidebar", () => {
-  // Before the shell the wide sheet started at a 1280 px window. The sidebar (from 1000 px) takes its width from
-  // that room, so the switch moves out by the sidebar's width, and the card layout covers everything below it.
+  // Before the shell, at a 1280 px window, the Schedule sheet sat in the .estimate-app wrapper at its 1120 px cap.
+  // The sidebar (from 1000 px) now takes its width beside the page, so the wide sheet starts only once the wrapper
+  // reaches that cap again: 1120 px plus the sidebar plus 16 px for a scrollbar. Below that the card layout is used.
   const tokens = copiedBlock('tokens.css');
   const size32 = Number(/--base-size-32: ([\d.]+)rem;/.exec(tokens)?.[1]) * 16;
   const sidebar = Number(/--sidebar-width: calc\(var\(--base-size-32\) \* (\d+)\);/.exec(tokens)?.[1]) * size32;
   assert.equal(sidebar, 192);
   assert.match(withoutComments(read('ui.css')), /@media \(min-width: 1000px\) \{\s*\.app-shell \{\s*display: grid;\s*grid-template-columns: var\(--sidebar-width\)/);
+  const wrapper = Number(/\.estimate-app \{\s*max-width: (\d+)px;/.exec(withoutComments(read('../ui/estimate.css')))?.[1]);
+  assert.equal(wrapper, 1120);
   const schedule = withoutComments(read('../schedule/schedule.css'));
   const wide = Array.from(schedule.matchAll(/@media \(min-width: (\d+)px\)/g), ([, px]) => Number(px));
   const narrow = Array.from(schedule.matchAll(/@media \(max-width: (\d+)px\)/g), ([, px]) => Number(px));
-  assert.deepEqual(wide, [1280 + sidebar], 'the wide sheet starts at 1280 px plus the sidebar');
-  assert.ok(narrow.includes(1280 + sidebar - 1), 'the card layout covers every width below it');
+  const room = wrapper + sidebar + 16;
+  assert.deepEqual(wide, [room], 'the wide sheet starts where the wrapper has its full width beside the sidebar');
+  assert.ok(room > 1280, 'so a 1280 px window shows the card layout rather than a squeezed Task column');
+  assert.ok(narrow.includes(room - 1), 'the card layout covers every width below it');
 });
