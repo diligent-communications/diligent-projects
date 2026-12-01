@@ -7,11 +7,11 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { deriveDraft, freezeTemplate, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
 import { createMemoryStore } from '../jobs/memory-store.ts';
-import { pinSavedRevision } from '../jobs/packet.ts';
+import { buildPacket, pinSavedRevision, type Packet } from '../jobs/packet.ts';
 import { recordAfterApiRefresh } from '../jobs/reconcile.ts';
 import type { JobSnapshot, LocalRecord } from '../jobs/revision.ts';
 import { refreshFromApi, resetSyncForTests, useJobStorage } from '../jobs/sync.ts';
-import { previewPinStep } from './preview-pin.ts';
+import { fetchPreviewPin, previewPinStep } from './preview-pin.ts';
 
 const template = freezeTemplate(JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate);
 const jobId = 'SYN-PREVIEW-LOAD';
@@ -30,15 +30,23 @@ function priced(quantity: number): JobSnapshot {
 
 const materials = (record: LocalRecord) => record.pinnedPreview?.packet.lines.find((line) => line.id === 'materials')?.quantity;
 
+function saved(revision: number, quantity: number): LocalRecord {
+  return {
+    snapshot: priced(quantity), baseRevision: revision, pending: null, conflict: null, tabNotice: null, saveState: 'synced',
+    documentSync: {}, documentLocal: {}, pinnedPreview: null, localRevision: revision, stored: true, browserSaveError: false,
+  };
+}
+
+function packetAnswer(packet: Packet, result = { jobId: packet.jobId, revision: packet.revision }) {
+  return Response.json({ ok: true, operation: 'preview.read', result: { ...result, packet } });
+}
+
 test('loading on Preview after an agent write waits for the load refresh, then pins the newer revision', async () => {
   resetSyncForTests();
   const memory = createMemoryStore();
   useJobStorage(memory.store);
   // The browser is synced at revision 4 and its Preview already holds revision 4 (the usual state after a visit).
-  const synced: LocalRecord = {
-    snapshot: priced(10), baseRevision: 4, pending: null, conflict: null, tabNotice: null, saveState: 'synced',
-    documentSync: {}, documentLocal: {}, pinnedPreview: null, localRevision: 4, stored: true, browserSaveError: false,
-  };
+  const synced = saved(4, 10);
   const stored = pinSavedRevision(synced, template);
   await memory.store.saveRecord(stored, 'sync');
   // An agent has since saved revision 5 with quantity 50.
@@ -54,18 +62,88 @@ test('loading on Preview after an agent write waits for the load refresh, then p
   assert.equal(shown.baseRevision, 5);
 
   assert.equal(previewPinStep(shown, false, true), 'pin', 'once settled, the newer saved revision is pinned');
-  const pinned = pinSavedRevision(shown, template);
+  const apiPacket = { ...buildPacket(priced(50), 5, template), contractNote: 'Synthetic wording returned by the local API.' };
+  const result = await fetchPreviewPin(shown, 5, () => true, async (url, init) => {
+    assert.equal(url, '/api/operations/preview.read');
+    assert.equal(init?.method, 'POST');
+    assert.deepEqual(JSON.parse(String(init?.body)), { input: { jobId, revision: 5 }, actor: { kind: 'person' } });
+    return packetAnswer(apiPacket);
+  });
+  assert.equal(result.kind, 'ready');
+  const pinned = result.record;
   assert.equal(pinned.pinnedPreview?.revision, 5);
   assert.equal(materials(pinned), 50, 'the packet shows the agent quantity');
+  assert.deepEqual(pinned.pinnedPreview?.packet, apiPacket, 'the pin carries the API packet, including its wording and amounts');
+  assert.deepEqual(pinned.pinnedPreview?.snapshot, shown.snapshot);
   assert.equal(previewPinStep(pinned, false, true), 'shown');
 });
 
 test('a load refresh that finds nothing newer leaves the stored pin as it is', () => {
-  const synced: LocalRecord = {
-    snapshot: priced(10), baseRevision: 4, pending: null, conflict: null, tabNotice: null, saveState: 'synced',
-    documentSync: {}, documentLocal: {}, pinnedPreview: null, localRevision: 4, stored: true, browserSaveError: false,
-  };
+  const synced = saved(4, 10);
   assert.equal(previewPinStep(synced, false, true), 'pin', 'no pin yet: pin the saved revision');
   assert.equal(previewPinStep(pinSavedRevision(synced, template), false, true), 'shown');
   assert.equal(previewPinStep(synced, true, true), 'wait', 'typed input not yet in the draft holds the pin');
+});
+
+test('a fetched packet is dropped if the record moves before its read completes', async () => {
+  const start = pinSavedRevision(saved(4, 10), template);
+  const old = { ...saved(5, 50), pinnedPreview: start.pinnedPreview };
+  let current = old;
+  let reply!: (response: Response) => void;
+  const waiting = new Promise<Response>((resolve) => { reply = resolve; });
+  const result = fetchPreviewPin(old, 5, () => current === old, async () => waiting);
+  current = { ...saved(6, 60), pinnedPreview: start.pinnedPreview };
+  reply(packetAnswer(buildPacket(old.snapshot, 5, template)));
+
+  assert.deepEqual(await result, { kind: 'moved' });
+  assert.equal(current.pinnedPreview?.revision, 4);
+  assert.equal(materials(current), 10);
+  assert.equal(previewPinStep(current, false, true), 'pin', 'an eligible newer record can start its own read');
+});
+
+test('without the API the last pin survives and a saved record without a pin stays empty', async () => {
+  const last = pinSavedRevision(saved(4, 10), template);
+  const current = saved(5, 50);
+  const offline = async () => { throw new TypeError('transport unavailable'); };
+
+  const withPin = { ...current, pinnedPreview: last.pinnedPreview };
+  assert.deepEqual(await fetchPreviewPin(withPin, 5, () => true, offline), { kind: 'unavailable' });
+  assert.deepEqual(withPin.pinnedPreview, last.pinnedPreview);
+  assert.equal(materials(withPin), 10);
+  assert.deepEqual(await fetchPreviewPin(current, 5, () => true, offline), { kind: 'unavailable' });
+  assert.equal(current.pinnedPreview, null);
+});
+
+test('an accepted revision behind the current job pins its own saved snapshot and amounts', async () => {
+  const working = saved(5, 50);
+  const accepted = priced(10);
+  const packet = buildPacket(accepted, 4, template);
+  const called: unknown[] = [];
+
+  assert.equal(previewPinStep(working, false, true, 4), 'pin');
+  const result = await fetchPreviewPin(working, 4, () => true, async (url, init) => {
+    called.push([url, JSON.parse(String(init?.body)).input]);
+    return url === '/api/operations/preview.read'
+      ? packetAnswer(packet)
+      : Response.json({ ok: true, operation: 'revision.read', result: { jobId, revision: 4, snapshot: accepted } });
+  });
+  assert.deepEqual(called, [
+    ['/api/operations/preview.read', { jobId, revision: 4 }],
+    ['/api/operations/revision.read', { jobId, revision: 4 }],
+  ]);
+  assert.equal(result.kind, 'ready');
+  assert.equal(result.record.baseRevision, 5, 'pinning an older accepted packet does not replace the working revision');
+  assert.deepEqual(result.record.snapshot, working.snapshot);
+  assert.deepEqual(result.record.pinnedPreview, { revision: 4, packet, snapshot: accepted });
+  assert.equal(previewPinStep(result.record, false, true, 4), 'shown');
+  assert.equal(previewPinStep(result.record, false, true), 'pin', 'unlock can pin the working revision again');
+});
+
+test('the API packet must identify the requested job and saved revision', async () => {
+  const current = saved(5, 50);
+  const packet = buildPacket(current.snapshot, 5, template);
+  for (const wrong of [{ ...packet, jobId: 'SYN-WRONG-JOB' }, { ...packet, revision: 6 }]) {
+    const result = await fetchPreviewPin(current, 5, () => true, async () => packetAnswer(wrong, { jobId, revision: 5 }));
+    assert.deepEqual(result, { kind: 'unavailable' });
+  }
 });
