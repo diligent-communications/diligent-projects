@@ -49,10 +49,10 @@ export function ScheduleCalendar({ schedule, today }: { schedule: ScheduleDocume
   return (
     <section className="schedule-calendar" aria-label="Schedule calendar">
       <div className="cal-toolbar">
-        <button type="button" className="cal-nav" onClick={() => goMonth(view.previousMonth)} aria-label="Previous month">‹</button>
+        <button type="button" className="button cal-nav" onClick={() => goMonth(view.previousMonth)} aria-label="Previous month">‹</button>
         <p className="cal-title" aria-live="polite">{view.label}</p>
-        <button type="button" className="cal-nav" onClick={() => goMonth(view.nextMonth)} aria-label="Next month">›</button>
-        <button type="button" className="cal-today" onClick={() => select(today, false)}>Today</button>
+        <button type="button" className="button cal-nav" onClick={() => goMonth(view.nextMonth)} aria-label="Next month">›</button>
+        <button type="button" className="button cal-today" onClick={() => select(today, false)}>Today</button>
       </div>
       <p className="cal-legend">
         <span><Marker entry={{ marker: 'confirmed', complete: false }} /> Confirmed</span>

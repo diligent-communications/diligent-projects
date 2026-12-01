@@ -494,7 +494,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     idempotent: true,
     destructive: false,
     subject: 'job',
-    app: 'Job screen: Start estimate uses this template',
+    app: 'Job page: Start estimate uses this template',
     appRoutes: [],
     input: {
       properties: { templateId: { type: 'string', pattern: idPattern, description: 'Template ID. Defaults to rough-bid-starter.' } },
@@ -514,7 +514,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     idempotent: true,
     destructive: false,
     subject: 'job',
-    app: 'Home screen: New job',
+    app: 'Jobs: New job in the header line',
     appRoutes: ['POST /api/jobs'],
     input: {
       properties: { jobId: jobIdField, ...detailFields((name) => `${name}.`) },
@@ -560,7 +560,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     idempotent: true,
     destructive: false,
     subject: 'job',
-    app: 'Job screen (opening the job)',
+    app: "Jobs: a job's row (opening the job)",
     appRoutes: ['GET /api/jobs/:jobId'],
     input: { properties: { jobId: jobIdField }, required: ['jobId'] },
     run(context, input) {
@@ -585,7 +585,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     idempotent: true,
     destructive: false,
     subject: 'job',
-    app: 'Draft status "Saved revision N" on the Job and Estimate screens',
+    app: 'Status footer: Job or Estimate, its full line "Saved revision N"',
     appRoutes: [],
     input: { properties: { jobId: jobIdField, revision: { ...revisionField, description: 'Saved revision to read.' } }, required: ['jobId', 'revision'] },
     run(context, input) {
@@ -609,7 +609,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     idempotent: true,
     destructive: false,
     subject: 'job',
-    app: 'Job screen: Customer name, Customer phone and Site address fields',
+    app: 'Job page: Customer rows (Name, Phone, Site address)',
     appRoutes: ['POST /api/jobs/:jobId/draft'],
     input: {
       properties: writeFields(detailFields((name) => `${name}.`)),
@@ -637,7 +637,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     idempotent: true,
     destructive: false,
     subject: 'job',
-    app: 'Job screen: Plan or supporting document file picker',
+    app: 'Job page: Plans and documents, Add a file',
     appRoutes: ['POST /api/jobs/:jobId/documents', 'POST /api/jobs/:jobId/draft'],
     input: {
       properties: writeFields({
@@ -707,7 +707,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     idempotent: true,
     destructive: false,
     subject: 'job',
-    app: 'Job screen: Reopen {name} on a document',
+    app: "Job page: Open on a document's row",
     appRoutes: ['GET /api/jobs/:jobId/documents/:documentId'],
     input: {
       properties: { jobId: jobIdField, documentId: { type: 'string', pattern: documentIdPattern, description: 'Document record ID.' } },
@@ -734,7 +734,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     idempotent: true,
     destructive: true,
     subject: 'job',
-    app: 'Job screen: Remove {name} on a document',
+    app: "Job page: Remove on a document's row",
     appRoutes: ['POST /api/jobs/:jobId/draft'],
     input: {
       properties: writeFields({ documentId: { type: 'string', pattern: documentIdPattern, description: 'Document record ID.' } }),
@@ -759,7 +759,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     idempotent: true,
     destructive: false,
     subject: 'job',
-    app: 'Job screen: Start estimate',
+    app: 'Job page: Start estimate in the header line',
     appRoutes: ['POST /api/jobs/:jobId/draft'],
     input: {
       properties: writeFields({ templateId: { type: 'string', pattern: idPattern, description: 'Template ID. Defaults to the job\'s template.' } }),
@@ -784,7 +784,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     idempotent: true,
     destructive: false,
     subject: 'job',
-    app: 'Estimate screen: line table and Estimate Helper sidebar',
+    app: 'Estimate: the sheet and the Estimate Helper pane',
     appRoutes: [],
     input: { properties: { jobId: jobIdField, revision: revisionField }, required: ['jobId'] },
     run(context, input) {
@@ -803,7 +803,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     idempotent: true,
     destructive: false,
     subject: 'job',
-    app: 'Estimate screen: Quantity field (Enter)',
+    app: 'Estimate sheet: Quantity (Enter, Tab or leaving the cell)',
     appRoutes: ['POST /api/jobs/:jobId/draft'],
     input: {
       properties: writeFields({
@@ -829,7 +829,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     idempotent: true,
     destructive: false,
     subject: 'job',
-    app: 'Estimate screen: Manual cost field (Enter or Use manual cost)',
+    app: 'Estimate Helper pane: Manual cost (Enter or Use manual cost)',
     appRoutes: ['POST /api/jobs/:jobId/draft'],
     input: {
       properties: writeFields({
@@ -855,7 +855,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     idempotent: true,
     destructive: false,
     subject: 'job',
-    app: 'Estimate Helper: Reconnect',
+    app: 'Estimate Helper pane: Reconnect',
     appRoutes: ['POST /api/jobs/:jobId/draft'],
     input: { properties: writeFields({ lineId: lineIdField }), required: ['jobId', 'baseRevision', 'requestId', 'lineId'] },
     run(context, input) {
@@ -875,7 +875,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     idempotent: true,
     destructive: false,
     subject: 'job',
-    app: 'Preview screen: Proposal and Contract views (Preview saved revision)',
+    app: 'Preview: Proposal and Contract',
     appRoutes: [],
     input: { properties: { jobId: jobIdField, revision: revisionField }, required: ['jobId'] },
     run(context, input) {

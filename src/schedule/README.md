@@ -17,7 +17,6 @@ The Schedule workflow: a pure date engine, a revisioned server store with an ope
 | `schedule-sheet.ts` | The sheet on the grid, pure: columns, the phone shape, rows (a dark band per phase), the typed date format and what a typed cell commits. |
 | `ScheduleScreen.tsx`, `ScheduleCalendar.tsx`, `schedule.css` | The header line, the sheet on the shared grid, the task pane (Follows and lag, Pin/Unpin, Remove; on a phone Start first and every field), Start schedule, add, and the calendar. |
 | `ScheduleWorkspace.tsx` | The screen with its device draft, sync, conflict recovery (Keep my copy / Use saved copy) and refusal recovery (Send again / Use saved copy). |
-| `preview.html`, `preview.tsx` | Development preview with synthetic data and a fake server (`/src/schedule/preview.html` on the Vite dev server, `?empty` to start from a template). Not in the production build. |
 | `ScheduleRoute.tsx` | The Schedule screen inside the job shell (`#/job/<jobId>/schedule`): reads the saved schedule once, then hosts `ScheduleWorkspace`. |
 | `http-transport.ts` | The app's transport: `schedule.save` and `schedule.read` through `POST /api/operations/<name>`, recorded as a person. |
 | `../../server/schedule-store.ts` | Revisioned store, `schedules.json`, one schedule per job. |

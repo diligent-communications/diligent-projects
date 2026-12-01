@@ -21,6 +21,9 @@
 
 .draws-screen {
   display: grid;
+  /* One column as wide as the screen: an issued Draw's invoice (the 8.5 in face) reflows on a phone as it does in
+     Billing, instead of widening the column and the whole page with it. */
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--base-size-16);
   min-width: 0;
   padding: var(--base-size-8) 0 0;
@@ -34,7 +37,7 @@
 .draws-screen *::before,
 .draws-screen *::after { box-sizing: border-box; }
 
-.draws-screen h2 { margin: 0 0 var(--base-size-8); font-size: var(--base-text-size-sm); font-weight: var(--base-text-weight-semibold); }
+.draws-screen h2:not(.section-head) { margin: 0 0 var(--base-size-8); font-size: var(--base-text-size-sm); font-weight: var(--base-text-weight-semibold); }
 
 .draws-screen .draws-eyebrow,
 .draws-screen .draws-meta {
@@ -110,34 +113,12 @@
   font-weight: var(--base-text-weight-semibold);
 }
 
-.draws-screen .draws-error.is-banner,
-.draws-screen .draws-pending.is-banner {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--base-size-8) var(--base-size-12);
-  margin: 0;
-  padding: var(--base-size-8) var(--base-size-12);
-  border: var(--borderWidth-thin) solid var(--borderColor-danger-emphasis);
-  border-radius: var(--borderRadius-medium);
-  background: var(--d-red-bg);
-}
-
-.draws-screen .draws-pending {
+.draws-screen .draws-pending:not(.alert-strip) {
   color: var(--d-yellow);
   font-size: var(--base-text-size-xs);
   font-weight: var(--base-text-weight-semibold);
 }
 
-.draws-screen .draws-pending.is-banner {
-  border-color: var(--borderColor-attention-emphasis);
-  background: var(--d-yellow-bg);
-  color: var(--d-ink);
-  font-size: var(--base-text-size-sm);
-  font-weight: var(--base-text-weight-normal);
-}
-
-.draws-screen .draws-invoice-banner > span { flex: 1 1 16rem; min-width: 0; }
 .draws-screen .draws-invoice-banner a,
 .draws-screen .draws-invoice-tools a { color: var(--fgColor-accent); }
 .draws-screen .draws-invoice-tools { display: flex; flex-wrap: wrap; gap: var(--base-size-8); margin: 0 0 var(--base-size-8); }
@@ -145,15 +126,6 @@
 .draws-screen .draws-empty { margin: 0; color: var(--d-muted); }
 
 .draws-screen .draws-danger { border-color: var(--borderColor-danger-emphasis); color: var(--fgColor-danger); }
-
-.draws-screen .draws-link {
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--fgColor-accent);
-  font: inherit;
-  cursor: pointer;
-}
 
 .draws-screen .confirm-inline,
 .draws-screen .issue-confirm {

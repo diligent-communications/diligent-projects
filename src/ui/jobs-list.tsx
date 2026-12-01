@@ -18,7 +18,7 @@ export type JobListEntry = {
 export const jobColumns: SheetColumn[] = [
   { key: 'job', title: 'Job', type: 'text', width: 160 },
   { key: 'customer', title: 'Customer', type: 'text', width: 240 },
-  { key: 'site', title: 'Site', type: 'text', width: 320 },
+  { key: 'site', title: 'Site', type: 'text', width: 320, grow: true },
   { key: 'stage', title: 'Stage', type: 'text', width: 128 },
 ];
 

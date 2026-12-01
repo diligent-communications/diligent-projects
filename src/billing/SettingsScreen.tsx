@@ -54,8 +54,8 @@ export function nextInvoiceText(prefix: string, nextNumber: string, refused: boo
 /** One settings row: its label, its control, and under them the row's own refusal. */
 function Row({ id, label, children, error }: { id: string; label: string; children: ReactNode; error?: ReactNode }) {
   return (
-    <div className="settings-row" data-setting={id}>
-      <label className="settings-label" htmlFor={`setting-${id}`}>{label}</label>
+    <div className="form-row" data-setting={id}>
+      <label className="form-label" htmlFor={`setting-${id}`}>{label}</label>
       <div className="settings-control">{children}</div>
       {error}
     </div>
@@ -96,6 +96,7 @@ function SettingsForm({ settings, send, justSaved, onSaved, onReload }: { settin
       state,
     });
   }, [changed, saved, settings.revision]);
+  useEffect(() => () => removeStatusItem('billing-settings'), []);
 
   async function save() {
     if (!prefixOk) return setProblem({ field: 'prefix', message: 'Use up to 12 letters, digits or "-".', stale: false });
@@ -111,29 +112,29 @@ function SettingsForm({ settings, send, justSaved, onSaved, onReload }: { settin
     onSaved(outcome.data);
   }
 
-  const error = (field: Field) => (problem?.field === field ? <p className="field-error settings-error" role="alert">{problem.message}</p> : null);
+  const error = (field: Field) => (problem?.field === field ? <p className="field-error" role="alert">{problem.message}</p> : null);
 
   return (
     <form
-      className="settings-form"
+      className="form-page settings-form"
       onSubmit={(event) => {
         event.preventDefault();
         void save();
       }}
     >
-      <h2 className="settings-head">Invoice numbers</h2>
+      <h2 className="section-head">Invoice numbers</h2>
       <Row id="prefix" label="Invoice prefix" error={error('prefix')}>
         <input id="setting-prefix" value={prefix} maxLength={12} onChange={(event) => { edited(); setPrefix(event.target.value); }} aria-invalid={problem?.field === 'prefix' || undefined} />
       </Row>
       <Row id="nextNumber" label="Next number" error={error('nextNumber')}>
         <input id="setting-nextNumber" value={nextNumber} inputMode="numeric" onChange={(event) => { edited(); setNextNumber(event.target.value); }} aria-invalid={problem?.field === 'nextNumber' || undefined} />
       </Row>
-      <div className="settings-row" data-setting="next-invoice">
-        <span className="settings-label">Next invoice</span>
+      <div className="form-row" data-setting="next-invoice">
+        <span className="form-label">Next invoice</span>
         <span className="settings-value" data-next-invoice="">{nextText}</span>
       </div>
 
-      <h2 className="settings-head">Printed on invoices</h2>
+      <h2 className="section-head">Printed on invoices</h2>
       <Row id="business-name" label="Business name">
         <input id="setting-business-name" value={business.name} maxLength={limits.businessName} onChange={edit('name')} />
       </Row>
@@ -147,7 +148,7 @@ function SettingsForm({ settings, send, justSaved, onSaved, onReload }: { settin
         <input id="setting-business-email" value={business.email} maxLength={200} inputMode="email" onChange={edit('email')} />
       </Row>
 
-      <div className="settings-actions">
+      <div className="form-actions">
         <button type="submit" className="button button-main" disabled={busy || !changed}>Save settings</button>
         {error('form')}
         {problem?.stale ? <button type="button" className="button" onClick={onReload}>Reload</button> : null}

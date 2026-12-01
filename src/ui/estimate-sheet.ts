@@ -15,7 +15,7 @@ import type { SheetColumn } from '../grid/layout.ts';
  * ellipsis and its row's other cells stay whole.
  */
 export const estimateColumns: SheetColumn[] = [
-  { key: 'item', title: 'Item', type: 'text', width: 132, sortable: false, pin: 'left' },
+  { key: 'item', title: 'Item', type: 'text', width: 132, sortable: false, pin: 'left', grow: true },
   { key: 'quantity', title: 'Quantity', type: 'number', width: 72, sortable: false },
   { key: 'unit', title: 'Unit', type: 'text', width: 80, sortable: false },
   { key: 'unitCost', title: 'Unit cost', type: 'cents', width: 88, sortable: false },

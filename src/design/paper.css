@@ -26,7 +26,13 @@
     display: none !important;
   }
 
-  .app-main {
+  .app-main,
+  .estimate-app {
+    max-width: none;
     padding: 0;
+  }
+
+  .no-print {
+    display: none !important;
   }
 }

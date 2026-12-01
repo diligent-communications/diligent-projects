@@ -38,81 +38,7 @@
 
 /* ----------------------------------------------------------------- controls */
 
-/* Buttons are the shared .button parts (src/design/ui.css). A step that cannot be undone takes the danger colour. */
-.billing-screen .button-danger {
-  border-color: var(--borderColor-danger-emphasis);
-  color: var(--fgColor-danger);
-  font-weight: var(--base-text-weight-semibold);
-}
-
-.billing-screen .button-danger:hover { background: var(--bgColor-danger-muted); }
-
-/* A link inside Billing: the app's accent, underlined on hover. */
-.billing-link-text {
-  color: var(--fgColor-accent);
-  text-decoration: none;
-}
-
-.billing-link-text:hover { text-decoration: underline; }
-
-/* An action inside a message, such as Reload. */
-.billing-link {
-  margin-left: var(--base-size-8);
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--fgColor-accent);
-  font: inherit;
-  font-weight: var(--base-text-weight-semibold);
-  cursor: pointer;
-}
-
-.billing-link:hover { text-decoration: underline; }
-
-/* Edit and Preview: two joined buttons in the header line; the open one carries the accent quietly. */
-.billing-tabs { display: flex; }
-
-.billing-tab {
-  min-height: var(--base-size-44);
-  padding: 0 var(--base-size-12);
-  border: var(--borderWidth-thin) solid var(--borderColor-default);
-  border-radius: 0;
-  background: var(--control-bgColor-rest);
-  color: var(--fgColor-muted);
-  font: inherit;
-  font-size: var(--base-text-size-sm);
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.billing-tab:first-child { border-radius: var(--borderRadius-medium) 0 0 var(--borderRadius-medium); }
-.billing-tab:last-child { border-radius: 0 var(--borderRadius-medium) var(--borderRadius-medium) 0; }
-.billing-tab + .billing-tab { border-left: 0; }
-.billing-tab:hover { background: var(--control-bgColor-hover); }
-.billing-tab[aria-selected="true"] { background: var(--bgColor-accent-muted); color: var(--fgColor-accent); font-weight: var(--base-text-weight-semibold); }
-
-@media (min-width: 601px) and (pointer: fine) {
-  .billing-tab { min-height: var(--control-small-size); padding: 0 var(--base-size-8); font-size: var(--base-text-size-xs); }
-}
-
-/* The register's status chips, drawn from the tokens. */
-.billing-chips { display: flex; flex-wrap: wrap; gap: var(--base-size-6); }
-
-.billing-chip {
-  min-height: var(--base-size-32);
-  padding: var(--base-size-4) var(--base-size-12);
-  border: var(--borderWidth-thin) solid var(--borderColor-default);
-  border-radius: var(--borderRadius-full);
-  background: var(--control-bgColor-rest);
-  color: var(--fgColor-default);
-  font: inherit;
-  font-size: var(--base-text-size-xs);
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.billing-chip[aria-pressed="true"] { border-color: transparent; background: var(--bgColor-accent-muted); color: var(--fgColor-accent); font-weight: var(--base-text-weight-semibold); }
-
+/* Billing's own fields outside the shared cells. */
 .billing-screen input:not([data-cell-input]),
 .billing-screen select,
 .billing-screen textarea {
@@ -173,7 +99,6 @@
 }
 
 /* A choice the person must make, in the page under the header line: one strip with its buttons. */
-.billing-banner,
 .billing-confirm {
   display: flex;
   flex-wrap: wrap;
@@ -185,22 +110,11 @@
   background: var(--bgColor-muted);
 }
 
-.billing-banner { border-color: var(--borderColor-danger-emphasis); background: var(--bgColor-danger-muted); color: var(--fgColor-danger); font-weight: var(--base-text-weight-semibold); }
-.billing-banner span,
 .billing-confirm p { flex: 1 1 18rem; margin: 0; }
 .billing-confirm.is-void { border-color: var(--borderColor-danger-emphasis); background: var(--bgColor-danger-muted); }
 .billing-confirm .billing-field { flex: 1 1 18rem; }
 
 /* ------------------------------------------------------------- read states */
-
-/* Loading and empty: a quiet line where the content goes. A failed read is the shared .sheet-alert with Retry. */
-.billing-state {
-  margin: 0;
-  padding: var(--base-size-8) 0;
-  color: var(--fgColor-muted);
-}
-
-.billing-state p { margin: 0; }
 
 /* ------------------------------------------------------------- the register */
 
@@ -211,53 +125,13 @@
 
 .customer-form { display: grid; gap: var(--base-size-8); }
 
-.helper-field textarea {
-  box-sizing: border-box;
-  width: 100%;
-  padding: var(--base-size-6) var(--base-size-8);
-  border: var(--borderWidth-thin) solid var(--borderColor-default);
-  border-radius: var(--borderRadius-medium);
-  background: var(--bgColor-default);
-  color: var(--fgColor-default);
-  font: inherit;
-  font-size: var(--base-text-size-sm);
-  font-weight: var(--base-text-weight-normal);
-  resize: vertical;
-}
-
 .customer-form .helper-actions { margin-top: var(--base-size-4); }
 
 /* ---------------------------------------------------------------- settings */
 
-/* Rows of label and control under two small headings. No boxes. */
-.settings-form { display: grid; max-width: 44rem; }
-
-.settings-head {
-  margin: var(--base-size-16) 0 var(--base-size-4);
-  color: var(--fgColor-muted);
-  font-size: var(--base-text-size-xs);
-  font-weight: var(--base-text-weight-semibold);
-}
-
-.settings-head:first-child { margin-top: 0; }
-
-.settings-row {
-  display: grid;
-  grid-template-columns: minmax(8rem, 12rem) minmax(0, 1fr);
-  align-items: center;
-  gap: var(--base-size-2) var(--base-size-16);
-  min-height: var(--base-size-44);
-  padding: var(--base-size-4) 0;
-  border-bottom: var(--borderWidth-thin) solid var(--borderColor-muted);
-}
-
-.settings-label { color: var(--fgColor-default); }
-.billing-screen .settings-control input,
-.billing-screen .settings-control textarea { width: 100%; max-width: 24rem; }
+.settings-control input,
+.settings-control textarea { width: 100%; }
 .settings-value { font-weight: var(--base-text-weight-semibold); white-space: nowrap; }
-.settings-row .settings-error { grid-column: 2; }
-
-.settings-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--base-size-8); padding-top: var(--base-size-12); }
 
 /* -------------------------------------------------------------- draft editor */
 
@@ -447,14 +321,8 @@
   .draft-lower { grid-template-columns: minmax(0, 1fr); }
 }
 
-@media screen and (max-width: 600px) {
-  .settings-row { grid-template-columns: minmax(0, 1fr); }
-  .settings-row .settings-error { grid-column: 1; }
-}
-
 @media screen and (max-width: 700px) {
   .billing-search { flex: 1 1 100%; width: 100%; }
-  .billing-tab { min-height: var(--base-size-44); }
   .draft-fields { grid-template-columns: minmax(0, 1fr); }
 
   /* Draft lines: description across, then amount and Remove. */

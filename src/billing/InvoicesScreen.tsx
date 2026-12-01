@@ -51,9 +51,9 @@ export function InvoicesScreen({ send }: { send: BillingWriter }) {
       />
       {createError ? <p className="billing-error" role="alert">{createError}</p> : null}
       <div className="billing-toolbar">
-        <div className="billing-chips" role="group" aria-label="Status">
+        <div className="segmented" role="group" aria-label="Status">
           {filters.map((item) => (
-            <button key={item.key} type="button" className="billing-chip" aria-pressed={filter === item.key} onClick={() => setFilter(item.key)}>{item.label}</button>
+            <button key={item.key} type="button" className="button" aria-pressed={filter === item.key} onClick={() => setFilter(item.key)}>{item.label}</button>
           ))}
         </div>
         <input className="billing-search" type="search" aria-label="Search invoices" placeholder="Search number or customer" value={query} onChange={(event) => setQuery(event.target.value)} />
@@ -77,7 +77,7 @@ export const registerColumns: SheetColumn[] = [
   { key: 'number', title: 'Number', type: 'text', width: 130 },
   { key: 'date', title: 'Date', type: 'text', width: 112 },
   { key: 'customer', title: 'Customer', type: 'text', width: 220 },
-  { key: 'for', title: 'For', type: 'text', width: 200 },
+  { key: 'for', title: 'For', type: 'text', width: 200, grow: true },
   { key: 'total', title: 'Total', type: 'cents', width: 128 },
   { key: 'status', title: 'Status', type: 'text', width: 180 },
 ];
@@ -135,6 +135,6 @@ export function registerRows(rows: readonly InvoiceRow[]): SheetRow[] {
 
 function InvoiceTable({ rows, filter, query }: { rows: InvoiceRow[]; filter: Filter; query: string }) {
   const shown = useMemo(() => registerRows(filterRows(rows, filter, query)), [rows, filter, query]);
-  if (shown.length === 0) return <div className="billing-state is-empty" data-read-state="empty"><p>No invoices match.</p></div>;
+  if (shown.length === 0) return <div className="page-state is-empty" data-read-state="empty"><p>No invoices match.</p></div>;
   return <SheetGrid table="invoices" label="Invoices" columns={registerColumns} narrow={registerNarrow} rows={shown} rowNoun="invoices" empty="No invoices match." />;
 }

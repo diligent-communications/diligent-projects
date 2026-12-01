@@ -8,7 +8,7 @@
  */
 import { jobHref, type Route } from './routes.ts';
 
-export type NavIcon = 'jobs' | 'job' | 'estimate' | 'preview' | 'schedule' | 'draws' | 'invoices' | 'customers' | 'settings' | 'back' | 'close';
+export type NavIcon = 'jobs' | 'job' | 'estimate' | 'preview' | 'schedule' | 'draws' | 'invoices' | 'customers' | 'settings' | 'back' | 'close' | 'more';
 
 export type NavEntry = {
   key: string;

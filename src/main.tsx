@@ -9,7 +9,7 @@ import './design/ui.css';
 import './design/sheet.css';
 import './design/paper.css';
 import { JobApp } from './ui/JobApp';
-import './ui/estimate.css';
+import './ui/job.css';
 import './billing/billing.css';
 
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {

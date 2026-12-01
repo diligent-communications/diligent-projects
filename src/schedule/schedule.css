@@ -35,36 +35,6 @@
   font-size: var(--base-text-size-xs);
 }
 
-.segmented {
-  display: inline-flex;
-}
-
-.segmented .button {
-  border-radius: 0;
-}
-
-.segmented .button:first-child {
-  border-radius: var(--borderRadius-medium) 0 0 var(--borderRadius-medium);
-}
-
-.segmented .button + .button {
-  margin-left: calc(var(--borderWidth-thin) * -1);
-  border-radius: 0 var(--borderRadius-medium) var(--borderRadius-medium) 0;
-}
-
-.segmented .button[aria-pressed="true"],
-.filter-toggle[aria-pressed="true"] {
-  border-color: var(--borderColor-accent-emphasis);
-  background: var(--bgColor-accent-muted);
-  color: var(--fgColor-accent);
-  font-weight: var(--base-text-weight-semibold);
-}
-
-.segmented .button[aria-pressed="true"] {
-  position: relative;
-  z-index: 1;
-}
-
 /* ----------------------------------------------------------------- sheet */
 
 .schedule-app .sheet-grid {
@@ -246,19 +216,6 @@
 
 /* --------------------------------------------- alerts under the header line */
 
-.sync-notice {
-  margin: var(--base-size-8) 0 0;
-  padding: var(--base-size-6) var(--base-size-12);
-  border-left: var(--base-size-4) solid var(--borderColor-default);
-  background: var(--bgColor-muted);
-  font-size: var(--base-text-size-sm);
-}
-
-.sync-notice.is-warning {
-  border-left-color: var(--borderColor-attention-emphasis);
-  background: var(--bgColor-attention-muted);
-}
-
 .sync-panel {
   margin-top: var(--base-size-8);
   padding: var(--base-size-8) var(--base-size-12);
@@ -288,25 +245,6 @@
 }
 
 /* -------------------------------------------- fields, prompts and refusals */
-
-.button-danger {
-  border-color: var(--borderColor-danger-emphasis);
-  color: var(--fgColor-danger);
-}
-
-.text-button {
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--fgColor-accent);
-  font: inherit;
-  font-weight: var(--base-text-weight-semibold);
-  cursor: pointer;
-}
-
-.text-button:hover {
-  text-decoration: underline;
-}
 
 /* A choice to make before something moves: its words and its buttons, in the attention tone. */
 .inline-confirm {
@@ -481,31 +419,10 @@
   font-weight: var(--base-text-weight-semibold);
 }
 
-.cal-nav,
-.cal-today {
-  min-width: var(--base-size-44);
-  min-height: var(--control-medium-size);
-  border: var(--borderWidth-thin) solid var(--borderColor-default);
-  border-radius: var(--borderRadius-medium);
-  background: var(--control-bgColor-rest);
-  color: var(--fgColor-default);
-  font: inherit;
-  cursor: pointer;
-}
-
-.cal-nav:hover,
-.cal-today:hover {
-  background: var(--control-bgColor-hover);
-}
-
+/* Month and Today are the shared buttons; the arrows are a little larger. */
 .cal-nav {
   font-size: var(--base-text-size-lg);
   line-height: 1;
-}
-
-.cal-today {
-  padding: 0 var(--base-size-12);
-  font-size: var(--base-text-size-sm);
 }
 
 .cal-legend {
@@ -757,14 +674,6 @@
 @media (max-width: 600px) {
   .add-task {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .view-head .view-actions {
-    width: 100%;
-  }
-
-  .filter-toggle {
-    flex: 1;
   }
 
   /* Names give way to markers. A tentative "?" is always among them, and "+N" stays visible. */

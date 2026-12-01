@@ -413,12 +413,15 @@ test('every app control named in the catalog exists on the Schedule screen', () 
   const workspace = readFileSync(new URL('../src/schedule/ScheduleWorkspace.tsx', import.meta.url), 'utf8');
   const controls: Record<string, string[]> = {
     'Schedule: Start schedule': ['Start schedule'],
-    'Schedule sheet Pin and Unpin buttons': ['aria-label={`Pin ', 'aria-label={`Unpin '],
-    'Schedule sheet Add task': ['+ Add task'],
-    'Schedule sheet task name': ['name`'],
-    'Schedule sheet Remove': ['aria-label={`Remove '],
-    'Schedule: Job start date': ['Job start date', 'Clear job start'],
+    'Task pane: Pin and Unpin': ['aria-label={`Pin ', 'aria-label={`Unpin '],
+    'Schedule sheet: + Add task': ['+ Add task'],
+    'Schedule sheet: Task; task pane: Task': ['name`'],
+    'Task pane: Remove': ['aria-label={`Remove '],
+    'Schedule: Starts in the header line, then Job start date or Clear job start': ['Starts ', 'Job start date', 'Clear job start'],
+    'Task pane: Follows and Lag in workdays': ['<span>Follows</span>', '<span>Lag in workdays</span>'],
   };
+  // Every key above is a catalog entry's app text, so a renamed control cannot pass by matching nothing.
+  for (const app of Object.keys(controls)) assert.ok(scheduleOperations.some((operation) => operation.app === app), `catalog names ${app}`);
   for (const operation of scheduleOperations) {
     for (const needle of controls[operation.app] ?? []) assert.ok(screen.includes(needle), `${operation.name}: ${needle}`);
   }

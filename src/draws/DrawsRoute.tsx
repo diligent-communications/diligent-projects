@@ -11,24 +11,23 @@ import { drawsBillingReads, drawsScreenHooks, type DrawsStanding } from './http-
 export function DrawsRoute({ jobId, standing, onReload, drawId = null }: { jobId: string; standing: DrawsStanding | null; onReload: () => void; drawId?: string | null }) {
   const hooks = useMemo(() => drawsScreenHooks(jobId), [jobId]);
   const billing = useMemo(() => drawsBillingReads(jobId), [jobId]);
-  if (!standing) return <><ViewHead title="Draws" meta={<span>{jobId}</span>} /><p className="save-status" role="status">Opening Draws...</p></>;
+  if (!standing) return <><ViewHead title="Draws" /><p className="page-state" role="status">Opening Draws…</p></>;
   if (standing.kind === 'unknown') {
     return (
       <>
-        <ViewHead title="Draws" meta={<span>{jobId}</span>} actions={<button type="button" className="button" onClick={onReload}>Try again</button>} />
-        <section className="job-form">
-          <p className="field-error" role="alert">{standing.message}</p>
-        </section>
+        <ViewHead title="Draws" />
+        <div className="sheet-alert" role="alert">
+          <span>{standing.message}</span>
+          <button type="button" className="button" onClick={onReload}>Try again</button>
+        </div>
       </>
     );
   }
   if (standing.kind === 'prospect') {
     return (
       <>
-        <ViewHead title="Draws" meta={<span>{jobId}</span>} />
-        <section className="job-form">
-          <p>Accept the estimate to open Draws. <a href={`#/job/${jobId}/estimate`}>Go to the estimate</a></p>
-        </section>
+        <ViewHead title="Draws" />
+        <p className="page-state">Accept the estimate to open Draws. <a href={`#/job/${jobId}/estimate`}>Go to the estimate</a></p>
       </>
     );
   }

@@ -58,7 +58,7 @@ export function ReadGate<T>({
   children: (value: T) => ReactNode;
 }) {
   if (state.status === 'loading') {
-    return <p className="billing-state" role="status" data-read-state="loading">{loading}</p>;
+    return <p className="page-state" role="status" data-read-state="loading">{loading}</p>;
   }
   if (state.status === 'failed') {
     return (
@@ -69,7 +69,7 @@ export function ReadGate<T>({
     );
   }
   if (isEmpty?.(state.value)) {
-    return <div className="billing-state is-empty" data-read-state="empty">{empty}</div>;
+    return <div className="page-state is-empty" data-read-state="empty">{empty}</div>;
   }
   return <>{children(state.value)}</>;
 }

@@ -16,6 +16,7 @@ const paths: Record<NavIcon, string[]> = {
   settings: ['M2.5 4.5h6M11.5 4.5h2M2.5 11.5h2M7.5 11.5h6', 'M10 6a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3ZM6 13a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z'],
   back: ['M9.5 3.5 5 8l4.5 4.5'],
   close: ['M4 4l8 8M12 4l-8 8'],
+  more: ['M3.25 8h1M7.5 8h1M11.75 8h1'],
 };
 
 export function Icon({ name }: { name: NavIcon }) {

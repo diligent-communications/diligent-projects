@@ -1,6 +1,8 @@
 /**
- * The status footer's store. Each area publishes one item for the record it has open (the estimate, the schedule)
- * and the footer reads them. A choice the person must make stays in the page; the item only points at it.
+ * The status footer's store. Each area publishes one item for the record it has open (the job's estimate, the
+ * schedule, the Draw book, an invoice draft, Billing settings) while that record's screen is open, and takes it away
+ * when the screen closes. The footer reads them. A choice the person must make stays in the page; the item only
+ * points at it.
  */
 import { useSyncExternalStore } from 'react';
 import { draftStatusText, screenStatusText, showLocalApiRetry, type LocalRecord } from '../jobs/revision.ts';
@@ -23,7 +25,7 @@ export type StatusItem = {
   state: string;
 };
 
-const order = ['estimate', 'schedule'];
+const order = ['estimate', 'schedule', 'draws', 'invoice', 'billing-settings'];
 const items = new Map<string, StatusItem>();
 let snapshot: StatusItem[] = [];
 const listeners = new Set<() => void>();
@@ -93,6 +95,23 @@ export function scheduleStatus(record: LocalSchedule, detail: string, checkNow?:
     case 'conflict': return { ...base, short: 'Two versions', tone: 'attention' };
     case 'refused': return { ...base, short: 'Refused', tone: 'attention' };
   }
+}
+
+/** The Draw book's item, from the Draws screen's one writer: changes still out, and a change that failed. */
+export function drawsStatus({ sending, error, reload }: { sending: number; error: string | null; reload?: () => void }): StatusItem {
+  const base = { key: 'draws', name: 'Draws' };
+  if (error) return { ...base, short: 'Not saved', detail: error, tone: 'attention', state: 'failed', action: reload ? { label: 'Reload Draws', run: reload } : undefined };
+  if (sending > 0) return { ...base, short: 'Saving', detail: sending === 1 ? 'One change is being saved.' : `${sending} changes are being saved.`, tone: 'busy', state: 'sending' };
+  return { ...base, short: 'Saved', detail: 'Every change to these Draws is saved.', tone: 'ok', state: 'saved' };
+}
+
+/** An open invoice draft's item: edits still out, an edit that failed, or text typed and not left yet. */
+export function invoiceDraftStatus({ sending, problem, unsaved }: { sending: number; problem: string | null; unsaved: readonly string[] }): StatusItem {
+  const base = { key: 'invoice', name: 'Invoice draft' };
+  if (problem) return { ...base, short: 'Not saved', detail: problem, tone: 'attention', state: 'failed' };
+  if (sending > 0) return { ...base, short: 'Saving', detail: 'An edit to this draft is being saved.', tone: 'busy', state: 'sending' };
+  if (unsaved.length > 0) return { ...base, short: 'Not saved', detail: `Not saved yet: ${unsaved.join(', ')}.`, tone: 'attention', state: 'unsaved' };
+  return { ...base, short: 'Saved', detail: 'Every edit to this draft is saved.', tone: 'ok', state: 'saved' };
 }
 
 /*

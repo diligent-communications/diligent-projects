@@ -23,11 +23,11 @@ import type { SheetColumn } from '../grid/layout.ts';
 export const scheduleColumns: SheetColumn[] = [
   { key: 'confirm', title: 'Confirmed', type: 'action', width: 112, sortable: false, pin: 'left' },
   { key: 'task', title: 'Task', type: 'text', width: 166, sortable: false },
-  { key: 'contact', title: 'Contractor', type: 'text', width: 100, sortable: false },
+  { key: 'contact', title: 'Contractor', type: 'text', width: 100, sortable: false, grow: true },
   { key: 'start', title: 'Start', type: 'date', width: 90, sortable: false },
   { key: 'days', title: 'Days', type: 'number', width: 48, sortable: false },
   { key: 'finish', title: 'Finish', type: 'date', width: 90, sortable: false },
-  { key: 'after', title: 'After', type: 'text', width: 96, sortable: false },
+  { key: 'after', title: 'After', type: 'text', width: 96, sortable: false, grow: true },
   { key: 'done', title: 'Done', type: 'action', width: 48, sortable: false },
 ];
 

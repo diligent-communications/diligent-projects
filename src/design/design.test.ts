@@ -46,7 +46,7 @@ function stylesheets(dir = new URL('../', import.meta.url), prefix = ''): string
 
 test('no raw colour outside the two token files: every other rule names a token', () => {
   const files = stylesheets();
-  assert.ok(files.includes('ui/estimate.css') && files.includes('schedule/schedule.css') && files.includes('draws/draws.css') && files.includes('billing/billing.css'), 'the four area stylesheets are read');
+  assert.ok(files.includes('ui/job.css') && files.includes('schedule/schedule.css') && files.includes('draws/draws.css') && files.includes('billing/billing.css'), 'the four area stylesheets are read');
   const raw = /#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch)\(|:\s*(?:[^;{}]*\s)?(?:white|black)\s*(?:;|\}|!)/;
   for (const file of files) {
     if (file === 'design/tokens.css' || file === 'design/projects.css') continue;
@@ -198,8 +198,7 @@ test("Schedule's sheet is the grid at every desktop width: its columns fit besid
   assert.match(ui, /@media \(min-width: 1000px\) \{\s*\.app-shell \{\s*display: grid;\s*grid-template-columns: var\(--sidebar-width\)/);
   const helper = Number(/--helper-width: calc\(var\(--base-size-32\) \* (\d+)\);/.exec(ui)?.[1]) * size32;
   assert.equal(helper, 288, 'the pane at 1280 px');
-  const estimate = withoutComments(read('../ui/estimate.css'));
-  const gutter = Number(/\.estimate-app \{\s*max-width: \d+px;\s*margin: 0 auto;\s*padding: (\d+)px;/.exec(estimate)?.[1]);
+  const gutter = Number(/\.estimate-app \{\s*max-width: \d+px;\s*margin: 0 auto;\s*padding: (\d+)px;/.exec(ui)?.[1]);
   assert.equal(gutter, 16);
 
   const schedule = withoutComments(read('../schedule/schedule.css'));
@@ -214,4 +213,52 @@ test("Schedule's sheet is the grid at every desktop width: its columns fit besid
   const total = scheduleColumns.reduce((sum, column) => sum + column.width, 0);
   assert.ok(total <= room - 15, `the eight columns take ${total} px of ${room - 15}`);
   assert.ok(scheduleColumns.find((column) => column.key === 'task')!.width >= 166, 'Task at least as wide as before the sidebar');
+});
+
+test('the phone header never hides a dialog its actions open: an open modal that is not drawn would lock the page', () => {
+  const ui = withoutComments(read('ui.css'));
+  const rules = Array.from(ui.matchAll(/([^{}]+)\{([^{}]*)\}/g), ([, selector, body]) => ({ selector: selector!.trim(), body: body! }));
+  const hiding = rules.filter((rule) => /display:\s*none/.test(rule.body) && /\.view-actions\s*>/.test(rule.selector));
+  assert.ok(hiding.length > 0, 'the phone rule that hides the header actions was found');
+  for (const rule of hiding) {
+    // Split the list at its own commas, not those inside :not(…) or :has(…).
+    const selectors = rule.selector.split(/,(?![^(]*\))/);
+    for (const selector of selectors.filter((one) => /\.view-actions\s*>/.test(one))) {
+      assert.match(selector, /:not\([^)]*\bdialog\b[^)]*\)/, `a dialog is excluded from: ${selector.trim()}`);
+    }
+  }
+});
+
+test('a sheet grows a column only on an uncapped page, so the helper pane opening or closing never changes its widths', async () => {
+  const { roomForGrowth, helperWidthFor } = await import('../grid/layout.ts');
+  const app = read('../ui/JobApp.tsx');
+  const css = ['../ui/job.css', '../schedule/schedule.css', '../billing/billing.css', '../draws/draws.css', 'ui.css'].map((file) => withoutComments(read(file))).join('\n');
+  const uncapped = (shell: string) => new RegExp(`\.estimate-app\.${shell} \{[^}]*max-width: none;`).test(css);
+  // Each sheet's columns, and the page (shell) JobApp draws it in.
+  const sheets = [
+    { file: '../ui/estimate-sheet.ts', shell: 'estimate-shell' },
+    { file: '../schedule/schedule-sheet.ts', shell: 'schedule-shell' },
+    { file: '../draws/draws-sheet.ts', shell: 'draws-shell' },
+    { file: '../ui/jobs-list.tsx', shell: 'jobs-shell' },
+    { file: '../billing/InvoicesScreen.tsx', shell: 'billing-shell' },
+    { file: '../billing/CustomersScreen.tsx', shell: 'billing-shell' },
+  ];
+  for (const sheet of sheets) {
+    assert.ok(app.includes(`estimate-app ${sheet.shell}`), `${sheet.shell} is a page JobApp draws`);
+    if (/grow: true/.test(read(sheet.file))) assert.ok(uncapped(sheet.shell), `${sheet.file} grows a column, so its page ${sheet.shell} must not be capped`);
+  }
+  // Both kinds are covered: Draws is still a capped page (1120 px), and Estimate an uncapped one.
+  assert.equal(uncapped('draws-shell'), false, 'the Draws page keeps its cap');
+  assert.equal(uncapped('estimate-shell'), true);
+
+  // Why a capped page may not grow: the pane takes less than its own width from the sheet there, so the room counted
+  // with the pane open and with it closed differ, and the grid would be made again on every toggle.
+  const sheetWidth = (window: number, paneOpen: boolean, cap: number | null) => {
+    const main = window - 192 - (paneOpen ? helperWidthFor(window) : 0);
+    return (cap === null ? main : Math.min(cap, main)) - 32;
+  };
+  for (const window of [1280, 1366, 1440, 1536, 1600, 1920]) {
+    assert.equal(roomForGrowth(sheetWidth(window, false, null), window, false), roomForGrowth(sheetWidth(window, true, null), window, true), `${window} px, uncapped: the same room`);
+  }
+  assert.notEqual(roomForGrowth(sheetWidth(1440, false, 1120), 1440, false), roomForGrowth(sheetWidth(1440, true, 1120), 1440, true), '1440 px, capped: the room differs');
 });

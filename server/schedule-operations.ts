@@ -195,7 +195,7 @@ function editWrite(context: OperationContext, operation: string, input: Record<s
   return writeAnswer(schedules, jobId, applied, input);
 }
 
-const appSheet = 'Schedule sheet';
+const appSheet = 'Schedule sheet (opening Schedule)';
 
 function taskWrite(
   name: string,
@@ -284,7 +284,7 @@ export const scheduleOperations: readonly OperationDefinition[] = [
     idempotent: true,
     destructive: false,
     subject: 'schedule',
-    app: 'Schedule calendar',
+    app: 'Schedule: Calendar (browsing never writes)',
     appRoutes: [],
     input: {
       properties: {
@@ -358,7 +358,7 @@ export const scheduleOperations: readonly OperationDefinition[] = [
     idempotent: true,
     destructive: false,
     subject: 'schedule',
-    app: 'Schedule: Job start date',
+    app: 'Schedule: Starts in the header line, then Job start date or Clear job start',
     appRoutes: [],
     input: {
       properties: writeFields({
@@ -372,7 +372,7 @@ export const scheduleOperations: readonly OperationDefinition[] = [
     'schedule.task.start',
     'Move a task start',
     'Move a task to a firm start date (the phone Start quick edit). This pins the task: scheduleMode becomes pinned. Projected finish is recalculated from the current duration over workdays; later open tasks that follow it move too; a task marked done stays where it is. Any confirmed task whose start moves keeps its contractor and becomes tentative.',
-    'Schedule sheet Start, phone Start quick edit',
+    'Schedule sheet: Start; task pane: Start',
     { start: dateField('New start date, YYYY-MM-DD.') },
     ['start'],
     (input) => ({ kind: 'moveStart', taskId: input.taskId as string, start: input.start as string }),
@@ -381,7 +381,7 @@ export const scheduleOperations: readonly OperationDefinition[] = [
     'schedule.task.duration',
     'Set a task duration',
     'Set a task duration in workdays. Start stays; projected finish and later open dependent tasks move (a task marked done stays where it is).',
-    'Schedule sheet Days',
+    'Schedule sheet: Days; task pane: Days',
     { durationDays: { type: 'integer', minimum: 1, description: 'Duration in workdays, 1 to 999.' } },
     ['durationDays'],
     (input) => ({ kind: 'setDuration', taskId: input.taskId as string, durationDays: input.durationDays as number }),
@@ -390,7 +390,7 @@ export const scheduleOperations: readonly OperationDefinition[] = [
     'schedule.task.finish',
     'Set a task projected finish',
     'Set a task projected finish date. Start stays; the duration becomes the workdays from start to this finish.',
-    'Schedule sheet Finish',
+    'Schedule sheet: Finish; task pane: Finish',
     { finish: dateField('Projected finish, YYYY-MM-DD, on or after the start.') },
     ['finish'],
     (input) => ({ kind: 'setFinish', taskId: input.taskId as string, finish: input.finish as string }),
@@ -399,7 +399,7 @@ export const scheduleOperations: readonly OperationDefinition[] = [
     'schedule.task.link',
     'Set a task predecessor and lag',
     'Set what a task follows and the lag in workdays (negative overlaps). predecessorTaskId: a task ID to follow it, null to follow the job start date, or leave it out to keep the current predecessor (for example when changing only lagDays). scheduleMode is required so a firm date is never released by accident: dependency makes the task follow this link, pinned keeps its firm start. A link that would make a loop is refused with dependency_cycle and nothing changes.',
-    'Schedule sheet After and lag',
+    'Task pane: Follows and Lag in workdays',
     {
       predecessorTaskId: {
         type: 'string',
@@ -424,7 +424,7 @@ export const scheduleOperations: readonly OperationDefinition[] = [
     'schedule.task.mode',
     'Pin or release a task',
     'pinned fixes the task at its current start date; dependency releases a pin so the task follows its predecessor and lag again.',
-    'Schedule sheet Pin and Unpin buttons',
+    'Task pane: Pin and Unpin',
     { scheduleMode: scheduleModeField },
     ['scheduleMode'],
     (input) => ({ kind: 'setScheduleMode', taskId: input.taskId as string, scheduleMode: input.scheduleMode as 'pinned' | 'dependency' }),
@@ -433,7 +433,7 @@ export const scheduleOperations: readonly OperationDefinition[] = [
     'schedule.task.confirmation',
     'Confirm a task or mark it tentative',
     'Record whether the assigned contractor confirmed the task date. confirmed shows a solid dot on the calendar, tentative a question mark. A task with no date cannot be confirmed.',
-    'Schedule sheet Confirmed toggle',
+    'Schedule sheet: Confirmed toggle',
     { status: { type: 'string', enum: ['confirmed', 'tentative'], description: 'confirmed or tentative.' } },
     ['status'],
     (input) => ({ kind: 'setConfirmed', taskId: input.taskId as string, confirmed: input.status === 'confirmed' }),
@@ -442,7 +442,7 @@ export const scheduleOperations: readonly OperationDefinition[] = [
     'schedule.task.assign',
     'Assign a contractor',
     'Set the contractor or trade for a task. An empty value clears it. Confirmation belongs to the assigned contractor, so assigning a different contractor or clearing it makes a confirmed task tentative; setting the same contractor again changes nothing.',
-    'Schedule sheet Contractor',
+    'Schedule sheet: Contractor; task pane: Contractor',
     { assignedContact: { type: 'string', maxLength: 120, description: 'Contractor or trade name, up to 120 characters.' } },
     ['assignedContact'],
     (input) => ({ kind: 'assign', taskId: input.taskId as string, assignedContact: input.assignedContact as string }),
@@ -451,7 +451,7 @@ export const scheduleOperations: readonly OperationDefinition[] = [
     'schedule.task.completion',
     'Mark a task done or open',
     'Mark a task done or open again. Marking it done keeps its dates and confirmation, and it stays where it is when earlier dates move. Marking it open again returns it to normal scheduling, which can move it and the tasks after it; a confirmed task whose start moves becomes tentative.',
-    'Schedule sheet Done',
+    'Schedule sheet: Done; task pane: Done',
     { status: { type: 'string', enum: ['complete', 'open'], description: 'complete or open.' } },
     ['status'],
     (input) => ({ kind: 'setComplete', taskId: input.taskId as string, complete: input.status === 'complete' }),
@@ -460,7 +460,7 @@ export const scheduleOperations: readonly OperationDefinition[] = [
     'schedule.task.rename',
     'Rename a task',
     'Rename a task. Its ID, dates and links stay.',
-    'Schedule sheet task name',
+    'Schedule sheet: Task; task pane: Task',
     { name: { type: 'string', minLength: 1, maxLength: 160, description: 'Task name.' } },
     ['name'],
     (input) => ({ kind: 'rename', taskId: input.taskId as string, name: input.name as string }),
@@ -475,7 +475,7 @@ export const scheduleOperations: readonly OperationDefinition[] = [
     idempotent: true,
     destructive: false,
     subject: 'schedule',
-    app: 'Schedule sheet Add task',
+    app: 'Schedule sheet: + Add task',
     appRoutes: [],
     input: {
       properties: writeFields({
@@ -504,7 +504,7 @@ export const scheduleOperations: readonly OperationDefinition[] = [
     'schedule.task.remove',
     'Remove a task',
     'Remove a task. Refused with task_has_successors while other tasks follow it.',
-    'Schedule sheet Remove',
+    'Task pane: Remove',
     {},
     [],
     (input) => ({ kind: 'removeTask', taskId: input.taskId as string }),
@@ -520,7 +520,7 @@ export const scheduleOperations: readonly OperationDefinition[] = [
     idempotent: true,
     destructive: true,
     subject: 'schedule',
-    app: 'Schedule sync from this device',
+    app: 'Schedule sync from this device (every sheet edit, Keep my copy)',
     appRoutes: [],
     input: {
       properties: writeFields({

@@ -74,6 +74,7 @@ import {
 } from './packet.ts';
 import { DraftContext, useDraftField, type DraftStore } from './useDraft.ts';
 import { billDocumentBlobType, billDocumentOpenMode, billFileAccept, duplicateOf, lookupBills, readBillDocumentView, suggestMatches, unresolvedBills } from './vendor-bills.ts';
+import { drawsStatus, removeStatusItem, setStatusItem } from '../shell/status.ts';
 import './draws.css';
 
 type Props = {
@@ -228,6 +229,9 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   const [confirmReopen, setConfirmReopen] = useState(false);
   // One more each time the header's Issue Draw is pressed: the issue box under the sheet opens its confirm step.
   const [issueAsked, setIssueAsked] = useState(0);
+  // The last Issue Draw press the summary has answered. It lives here, not in the summary, so a press from Packet
+  // view, which mounts the summary again, still opens the confirm step.
+  const issueSeen = useRef(0);
   /** Bill file bytes kept by SHA-256 when the screen runs standalone (the synthetic bill store). */
   const documents = useRef(new Map<string, { bytes: Uint8Array; document: BillDocument }>());
   const stateRef = useRef(state);
@@ -300,6 +304,12 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     stateRef.current = next;
     setState(next);
   }
+
+  // The footer's Draws item, while this screen is open.
+  useEffect(() => {
+    setStatusItem(drawsStatus({ sending: inFlight, error, reload: reloadOffer && onReload && serverMode ? () => void reloadNow() : undefined }));
+  });
+  useEffect(() => () => removeStatusItem('draws'), []);
 
   async function reloadNow() {
     const writer = writerRef.current;
@@ -513,12 +523,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     <DraftContext.Provider value={draftStore}>
       <ViewHead
         title="Draws"
-        meta={
-          <>
-            <span>{jobId}</span>
-            {drawPicker}
-          </>
-        }
+        meta={drawPicker}
         actions={
           <>
             <button
@@ -556,7 +561,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
       />
       <section className="draws-screen" aria-label="Draws" aria-busy={busy || undefined}>
         {error ? (
-          <p className="draws-error is-banner" role="alert">
+          <p className="draws-error is-banner alert-strip is-danger" role="alert">
             {error}
             {reloadOffer && onReload && serverMode ? (
               <>
@@ -569,7 +574,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
           </p>
         ) : null}
         {unfinished && unfinished.drawId === draw?.drawId ? (
-          <div className="draws-error is-banner draws-invoice-banner" role="alert" data-invoice-unfinished="">
+          <div className="draws-error is-banner alert-strip is-danger draws-invoice-banner" role="alert" data-invoice-unfinished="">
             <span>
               Draw {unfinished.drawNumber ?? ''} is issued. Its invoice is not finished: {unfinished.message}
             </span>
@@ -578,12 +583,12 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
             </button>
           </div>
         ) : draw && locked && invoiceFact?.status === 'missing' ? (
-          <p className="draws-error is-banner" role="alert" data-invoice-unfinished="">
+          <p className="draws-error is-banner alert-strip is-danger" role="alert" data-invoice-unfinished="">
             {drawLabel} is issued. Its invoice is not finished. The local API finishes it when it next starts.
           </p>
         ) : null}
         {draw && locked && invoiceFact?.status === 'void' ? (
-          <div className="draws-pending is-banner draws-invoice-banner" role="status" data-invoice-void="">
+          <div className="draws-pending is-banner alert-strip is-attention draws-invoice-banner" role="status" data-invoice-void="">
             {confirmReopen ? (
               <>
                 <span>
@@ -609,12 +614,12 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
           </div>
         ) : null}
         {computed.problem ? (
-          <p className="draws-error is-banner" role="alert">
+          <p className="draws-error is-banner alert-strip is-danger" role="alert">
             {computed.problem}
           </p>
         ) : null}
         {draw && !locked && view === 'packet' && Object.keys(draftPending).length > 0 ? (
-          <p className="draws-pending is-banner" role="status">
+          <p className="draws-pending is-banner alert-strip is-attention" role="status">
             Edits not yet applied are not in this preview.
           </p>
         ) : null}
@@ -662,6 +667,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
               run={run}
               readBillTo={billing?.readBillTo}
               issueAsked={issueAsked}
+              issueSeen={issueSeen}
               onIssue={(outcome, request) => afterIssue(outcome, request, draw.drawId)}
               deleteControl={
                 locked ? null : confirmDelete ? (
@@ -1188,6 +1194,7 @@ function DrawSummary({
   run,
   readBillTo,
   issueAsked,
+  issueSeen,
   onIssue,
   deleteControl,
 }: {
@@ -1202,6 +1209,8 @@ function DrawSummary({
   readBillTo?: DrawsBillingReads['readBillTo'];
   /** Counts presses of the header's Issue Draw; each one opens the confirm step here. */
   issueAsked: number;
+  /** The last press of the header's Issue Draw this summary answered, kept by the screen. */
+  issueSeen: { current: number };
   onIssue: (outcome: CommandOutcome, request: CommandRequest) => void;
   deleteControl: ReactNode;
 }) {
@@ -1216,10 +1225,9 @@ function DrawSummary({
   const boxRef = useRef<HTMLElement>(null);
   const gate = issueGate(blockers, pending);
   if (confirming && (!gate.canIssue || locked)) setConfirming(false);
-  const asked = useRef(issueAsked);
   useEffect(() => {
-    if (issueAsked === asked.current) return;
-    asked.current = issueAsked;
+    if (issueAsked === issueSeen.current) return;
+    issueSeen.current = issueAsked;
     openConfirm();
     window.setTimeout(() => boxRef.current?.scrollIntoView({ block: 'end' }), 0);
   });
@@ -1503,7 +1511,7 @@ function VendorBillPanel({
       </summary>
       <div className="vendor-body">
         <section aria-label="Unresolved vendor bills">
-          <h2>Review matches</h2>
+          <h2 className="section-head">Review matches</h2>
           {unresolved.bills.length === 0 ? <p className="draws-meta">Every vendor bill is counted on a line.</p> : null}
           <ul className="bill-list">
             {unresolved.bills.map((bill) => {
@@ -1517,7 +1525,7 @@ function VendorBillPanel({
                     <span className="draws-num">{formatMoney(bill.amountCents)}</span>
                   </p>
                   <p className="draws-meta">{bill.description || 'No description'}</p>
-                  {suggestions.length === 0 ? <p className="draws-meta">No suggested line. Attach it by hand below.</p> : null}
+                  {suggestions.length === 0 ? <p className="draws-meta">No suggested line.</p> : null}
                   <ul className="suggestions">
                     {suggestions.map((suggestion) => (
                       <li key={suggestion.lineId}>
@@ -1548,7 +1556,7 @@ function VendorBillPanel({
           </ul>
         </section>
         <section aria-label="Invoice lookup">
-          <h2>Invoice lookup</h2>
+          <h2 className="section-head">Invoice lookup</h2>
           <label className="draws-field">
             <span>Search vendor, number, description or cost code</span>
             <input type="search" value={query} onChange={(event) => setQuery(event.target.value)} />
@@ -1581,7 +1589,7 @@ function VendorBillPanel({
           </ul>
         </section>
         <section aria-label="Add a vendor bill">
-          <h2>Add a bill by hand</h2>
+          <h2 className="section-head">Add a bill by hand</h2>
           <form
             className="upload-form"
             aria-busy={uploading || undefined}
@@ -1748,7 +1756,7 @@ function BillTools({
           {canOpen ? (
             <>
               {' '}
-              <button type="button" className="draws-link" disabled={opening} onClick={() => void openFile()}>
+              <button type="button" className="link-button" disabled={opening} onClick={() => void openFile()}>
                 {opening ? 'Reading…' : openMode === 'open' ? 'Open' : 'Download'}
               </button>
             </>
@@ -1890,7 +1898,7 @@ function InvoiceTab({ invoiceId, status, readInvoice }: { invoiceId: string; sta
   if (read.status === 'loading') return <p className="draws-meta" role="status">Loading invoice…</p>;
   if (read.status === 'failed') {
     return (
-      <p className="draws-error is-banner" role="alert">
+      <p className="draws-error is-banner alert-strip is-danger" role="alert">
         {read.message}{' '}
         <button type="button" className="button" onClick={() => setReads((count) => count + 1)}>
           Retry
@@ -1922,6 +1930,6 @@ function PacketView({ book, draw }: { book: DrawBook; draw: Draw }) {
   } catch (caught) {
     problem = errorMessage(caught);
   }
-  if (problem || !packet) return <p className="draws-error is-banner" role="alert">{problem}</p>;
+  if (problem || !packet) return <p className="draws-error is-banner alert-strip is-danger" role="alert">{problem}</p>;
   return <DrawPacket packet={packet} preview={draw.status !== 'issued'} />;
 }
