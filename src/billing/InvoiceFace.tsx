@@ -12,9 +12,6 @@ import { fingerprintText, formatMoney, totalsRows } from './display.ts';
 import type { Business, Customer, InvoiceFace as FrozenFace, InvoiceLine } from './model.ts';
 import type { InvoiceView } from './http-transport.ts';
 
-/** The supporting Draw packet a Draw invoice carries (slice B freezes it into the face; slice D connects it). */
-export type DrawFacePart = { drawNumber: number; packet: DrawPacketView };
-
 /** What the face prints. An issued face has every field; a draft preview may lack the number and the tax. */
 export type PrintableFace = {
   number: string | null;
@@ -30,13 +27,15 @@ export type PrintableFace = {
   taxCents: number | null;
   totalCents: number | null;
   replacesNumber: string | null;
-  draw?: DrawFacePart | null;
+  /** Draw invoices only: the Draw number and the frozen Draw packet printed after the invoice. */
+  drawNumber?: number;
+  packet?: DrawPacketView;
 };
 
 export const draftNumberText = 'Assigned when issued';
 
 /** A frozen face, as the face prints it. */
-export function printableFromFrozen(face: FrozenFace & { draw?: DrawFacePart | null }): PrintableFace {
+export function printableFromFrozen(face: FrozenFace): PrintableFace {
   return { ...face, billTo: { name: face.billTo.name, billingAddress: face.billTo.billingAddress } };
 }
 
@@ -57,7 +56,6 @@ export function draftPreviewFace(view: InvoiceView, seller: Business, customer: 
     taxCents: view.totals.taxCents,
     totalCents: view.totals.totalCents,
     replacesNumber: view.replacesNumber,
-    draw: null,
   };
 }
 
@@ -69,7 +67,7 @@ function Lines({ text }: { text: string }) {
 export function InvoiceFace({ face, voided = false, digest = null }: { face: PrintableFace; voided?: boolean; digest?: string | null }) {
   const preview = face.number === null;
   const rows = totalsRows(face);
-  const drawNumber = face.draw?.drawNumber ?? null;
+  const drawNumber = face.kind === 'draw' ? face.drawNumber ?? null : null;
   return (
     <article className={`invoice-face${voided ? ' is-void' : ''}${preview ? ' is-preview' : ''}`} aria-label={`Invoice ${face.number ?? 'draft'}`} data-kind={face.kind}>
       {voided ? <div className="invoice-void-mark" data-void-mark="">VOID</div> : null}
@@ -152,11 +150,11 @@ export function InvoiceFace({ face, voided = false, digest = null }: { face: Pri
         </footer>
       ) : null}
 
-      {face.draw ? (
-        <section className="invoice-packet" aria-label={`Progress Draw ${face.draw.drawNumber}, supporting packet`}>
-          <h2>Progress Draw {face.draw.drawNumber}, supporting packet</h2>
+      {face.packet ? (
+        <section className="invoice-packet" aria-label={`Progress Draw ${face.packet.drawNumber}, supporting packet`}>
+          <h2>Progress Draw {face.packet.drawNumber}, supporting packet</h2>
           <div className="draws-screen invoice-packet-body">
-            <DrawPacket packet={face.draw.packet} />
+            <DrawPacket packet={face.packet} />
           </div>
         </section>
       ) : null}

@@ -156,16 +156,17 @@ test('a draft preview shows "Assigned when issued" and withholds the total until
 });
 
 test('the Draw kind of the face has a job site block and the supporting packet (fixture face)', async () => {
-  const { InvoiceFace } = await load<FaceModule>('/src/billing/InvoiceFace.tsx');
+  const { InvoiceFace, printableFromFrozen } = await load<FaceModule>('/src/billing/InvoiceFace.tsx');
   const { fixtureDrawFace } = await load<FixtureModule>('/src/billing/face-fixture.ts');
   const face = fixtureDrawFace();
-  const html = renderToStaticMarkup(createElement(InvoiceFace, { face }));
+  const html = renderToStaticMarkup(createElement(InvoiceFace, { face: printableFromFrozen(face) }));
   const body = text(html);
   assert.match(html, /data-kind="draw"/);
-  assert.match(body, /Job site 100 Synthetic Street SYN-JOB-1 Progress Draw 1/);
+  assert.match(body, /Job site 100 Synthetic Street job-synthetic-1 Progress Draw 1/);
   assert.match(body, /Fixed-price work, Draw 1 \$10,800\.00 Contingency, Draw 1 \$1,250\.00/);
   assert.match(body, /Subtotal \$12,050\.00 Tax \(8\.25%\) \$994\.13 This invoice \$13,044\.13/);
   assert.match(body, /Progress Draw 1, supporting packet/);
   assert.match(html, /class="draw-packet"/);
-  assert.equal(face.totalCents, face.subtotalCents + (face.taxCents ?? 0));
+  assert.equal(face.totalCents, face.subtotalCents + face.taxCents);
+  assert.deepEqual(face.lines.map((line) => line.lineId), ['fixed-price', 'contingency']);
 });
