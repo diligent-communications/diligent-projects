@@ -78,7 +78,7 @@
 
 .billing-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
-.billing-muted, .billing-quiet { color: var(--muted); font-size: 0.85rem; }
+.billing-muted { color: var(--muted); font-size: 0.85rem; }
 
 .billing-sr {
   position: absolute;

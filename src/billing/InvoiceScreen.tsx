@@ -34,8 +34,6 @@ export function unsavedDraftText(unsaved: readonly string[], failed: boolean): s
   return `${named}. Leave a field to save it; add or clear a typed new line.`;
 }
 
-export const paymentsNote = 'Payments are checked in the accounting system.';
-
 export function InvoiceScreen({ invoiceId, send, jobIds }: { invoiceId: string; send: BillingWriter; jobIds: readonly string[] }) {
   const { state, reload, set } = useBillingRead(() => readBilling<InvoiceView>('get_invoice', { invoiceId }), [invoiceId]);
   // An explicit reload starts the editor fresh: no stale banner, and no refused text left in a field.
@@ -570,7 +568,6 @@ function IssuedInvoice({ view, send, onView }: { view: InvoiceView; send: Billin
             {voided && invoice.void ? <span data-void-detail="">Voided {dayOf(invoice.void.voidedAt)} · {invoice.void.reason}</span> : null}
             {voided && view.replacedByNumber && invoice.replacedByInvoiceId ? <span>Replaced by <a href={invoiceHref(invoice.replacedByInvoiceId)}>{view.replacedByNumber}</a></span> : null}
             {source ? <span data-draw-link=""><a href={drawHref(source.jobId, source.drawId)}>Draw {source.drawNumber} · {source.jobId}</a></span> : null}
-            {!voided ? <span className="billing-quiet" data-payments-note="">{paymentsNote}</span> : null}
           </>
         }
         actions={
