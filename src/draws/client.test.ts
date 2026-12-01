@@ -352,7 +352,7 @@ test('every Draws style is scoped under .draws-screen and no class collides with
     for (const banned of ['helper-detail', 'num', 'helper-figures', 'helper-tile', 'helper-note']) assert.ok(!tokens.includes(banned), `${file} uses ${banned}`);
   }
   const panel = readFileSync(new URL('./DrawHelperPanel.tsx', import.meta.url), 'utf8');
-  assert.match(panel, /<div className="draws-helper-detail">/);
+  assert.match(panel, /<div className="helper-fields">/, 'the fields of the open line sit in the shared pane block, never in an Estimate helper-detail');
   const estimate = readFileSync(new URL('../ui/estimate.css', import.meta.url), 'utf8');
   assert.match(estimate, /\.helper-detail:not\(\[open\]\)/, 'the rule this guards against still exists in the Estimate styles');
 });
@@ -642,8 +642,8 @@ test('the Draw Helper shows the chosen This Draw amount and its charge with tax,
   assert.equal(drawHelperRow(run(book, { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 }), 'd1', 'ln-walls').actualCustomerChargeCents, 100_000);
 
   const panel = readFileSync(new URL('./DrawHelperPanel.tsx', import.meta.url), 'utf8');
-  const tile = panel.slice(panel.indexOf('<dl className="draws-helper-figures">'), panel.indexOf('{overridden ?'));
-  assert.ok(tile.includes('row.actualDrawCents') && tile.includes('row.actualCustomerChargeCents') && tile.includes('row.actualTaxCents'), 'shown on every tile, not only when it differs from a suggestion');
+  const figures = panel.slice(panel.indexOf('data-helper-figures="draw"'), panel.indexOf('data-helper-figures="profit"'));
+  assert.ok(figures.includes('row.actualDrawCents') && figures.includes('row.actualCustomerChargeCents') && figures.includes('row.actualTaxCents'), 'shown for every open line, not only when it differs from a suggestion');
   const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
   assert.match(screen, /\{!draw \|\| view === 'sheet' \? \(\s*<VendorBillPanel/);
   const conditional = screen.slice(screen.indexOf('{!draw ? ('), screen.indexOf('{!draw || view'));

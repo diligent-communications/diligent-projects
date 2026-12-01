@@ -128,19 +128,19 @@ The Draws screen is the Draws link in the job's navigation (`#/job/<jobId>/draws
 | Operation | Access | In the app | HTTP API | CLI | MCP tool |
 | --- | --- | --- | --- | --- | --- |
 | `estimate.accept` | write | Estimate: Accept estimate | `POST /api/operations/estimate.accept` (the app) | `projects estimate.accept` | `estimate_accept` |
-| `draws.create_draft` | write | Draws: New draft Draw | `POST /api/operations/draws.create_draft` (the app) | `projects draws.create_draft` | `draws_create_draft` |
+| `draws.create_draft` | write | Draws header: New draft | `POST /api/operations/draws.create_draft` (the app) | `projects draws.create_draft` | `draws_create_draft` |
 | `draws.remove_draft` | write | Draws: Delete draft | `POST /api/operations/draws.remove_draft` (the app) | `projects draws.remove_draft` | `draws_remove_draft` |
 | `draws.set_tax_rate` | write | Draws: Tax rate % | `POST /api/operations/draws.set_tax_rate` (the app) | `projects draws.set_tax_rate` | `draws_set_tax_rate` |
 | `draws.set_line_amount` | write | Draws sheet: This Draw | `POST /api/operations/draws.set_line_amount` (the app) | `projects draws.set_line_amount` | `draws_set_line_amount` |
 | `draws.apply_percent_complete` | write | Draws sheet: % complete | `POST /api/operations/draws.apply_percent_complete` (the app) | `projects draws.apply_percent_complete` | `draws_apply_percent_complete` |
-| `draws.mark_line_done` | write | Draws sheet: Finished | `POST /api/operations/draws.mark_line_done` (the app) | `projects draws.mark_line_done` | `draws_mark_line_done` |
+| `draws.mark_line_done` | write | Draws sheet: Done | `POST /api/operations/draws.mark_line_done` (the app) | `projects draws.mark_line_done` | `draws_mark_line_done` |
 | `draws.set_manual_cost` | write | Draw Helper: Cost entered by hand | `POST /api/operations/draws.set_manual_cost` (the app) | `projects draws.set_manual_cost` | `draws_set_manual_cost` |
-| `draws.set_cost_override` | write | Draw Helper: Override cost basis | `POST /api/operations/draws.set_cost_override` (the app) | `projects draws.set_cost_override` | `draws_set_cost_override` |
-| `draws.set_markup` | write | Draw Helper: Desired markup % | `POST /api/operations/draws.set_markup` (the app) | `projects draws.set_markup` | `draws_set_markup` |
+| `draws.set_cost_override` | write | Draw Helper: Cost to figure from | `POST /api/operations/draws.set_cost_override` (the app) | `projects draws.set_cost_override` | `draws_set_cost_override` |
+| `draws.set_markup` | write | Draw Helper: Markup % | `POST /api/operations/draws.set_markup` (the app) | `projects draws.set_markup` | `draws_set_markup` |
 | `draws.rename_line` | write | No screen control yet (agents only) | `POST /api/operations/draws.rename_line` (the app) | `projects draws.rename_line` | `draws_rename_line` |
-| `draws.fund_contingency` | write | Draws: Approved Contingency | `POST /api/operations/draws.fund_contingency` (the app) | `projects draws.fund_contingency` | `draws_fund_contingency` |
-| `draws.add_contingency_row` | write | Draws: Add Contingency row | `POST /api/operations/draws.add_contingency_row` (the app) | `projects draws.add_contingency_row` | `draws_add_contingency_row` |
-| `draws.remove_contingency_row` | write | Draws: Contingency row Remove | `POST /api/operations/draws.remove_contingency_row` (the app) | `projects draws.remove_contingency_row` | `draws_remove_contingency_row` |
+| `draws.fund_contingency` | write | Draws header: Contingency, then Approved Contingency | `POST /api/operations/draws.fund_contingency` (the app) | `projects draws.fund_contingency` | `draws_fund_contingency` |
+| `draws.add_contingency_row` | write | Draws sheet: the Contingency band's add row (Add, or Add charge in the pane) | `POST /api/operations/draws.add_contingency_row` (the app) | `projects draws.add_contingency_row` | `draws_add_contingency_row` |
+| `draws.remove_contingency_row` | write | Draws sheet: a Contingency charge's remove, or Remove in the pane | `POST /api/operations/draws.remove_contingency_row` (the app) | `projects draws.remove_contingency_row` | `draws_remove_contingency_row` |
 | `draws.register_bill` | write | Vendor bills: Add a bill by hand | `POST /api/operations/draws.register_bill` (the app) | `projects draws.register_bill` | `draws_register_bill` |
 | `draws.attach_bill` | write | Vendor bills: Accept / Attach to | `POST /api/operations/draws.attach_bill` (the app) | `projects draws.attach_bill` | `draws_attach_bill` |
 | `draws.reassign_bill` | write | No screen control yet (agents only) | `POST /api/operations/draws.reassign_bill` (the app) | `projects draws.reassign_bill` | `draws_reassign_bill` |
@@ -149,7 +149,7 @@ The Draws screen is the Draws link in the job's navigation (`#/job/<jobId>/draws
 | `draws.update_bill` | write | Vendor bills: Edit | `POST /api/operations/draws.update_bill` (the app) | `projects draws.update_bill` | `draws_update_bill` |
 | `draws.remove_bill` | write | Vendor bills: Remove | `POST /api/operations/draws.remove_bill` (the app) | `projects draws.remove_bill` | `draws_remove_bill` |
 | `draws.attach_bill_document` | write | Vendor bills: Attach file | `POST /api/operations/draws.attach_bill_document` (the app) | `projects draws.attach_bill_document` | `draws_attach_bill_document` |
-| `draws.issue_draw` | write | Draws: Issue Draw…, Bill to, then Confirm issue; Finish the invoice after an unfinished invoice | `POST /api/operations/draws.issue_draw` (the app) | `projects draws.issue_draw` | `draws_issue_draw` |
+| `draws.issue_draw` | write | Draws header: Issue Draw…, then Bill to and Confirm issue under the sheet; Finish the invoice after an unfinished invoice | `POST /api/operations/draws.issue_draw` (the app) | `projects draws.issue_draw` | `draws_issue_draw` |
 | `draws.reopen_draw` | write | Draws: void invoice banner, Reopen Draw…, then Reopen Draw; a void Draw invoice in Billing: Reopen Draw N | `POST /api/operations/draws.reopen_draw` | `projects draws.reopen_draw` | `draws_reopen_draw` |
 | `draws.get_book` | read | Draws screen (with each issued Draw's invoice number and status); Billing: Reopen Draw N reads its revision | `POST /api/operations/draws.get_book` (the app) | `projects draws.get_book` | `draws_get_book` |
 | `draws.get_draw` | read | Draws sheet and Draw Helper | `POST /api/operations/draws.get_draw` | `projects draws.get_draw` | `draws_get_draw` |

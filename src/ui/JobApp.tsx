@@ -594,7 +594,7 @@ export function JobApp() {
     return shell(
       <div className="estimate-app draws-shell">
         <DrawsRoute jobId={jobId} standing={drawsStanding} onReload={reloadDraws} drawId={route.drawId} />
-      </div>,
+      </div>, undefined, null,
     );
   }
 

@@ -4,29 +4,32 @@
  * Accept estimate, src/ui/AcceptEstimateDialog.tsx).
  */
 import { useMemo } from 'react';
+import { ViewHead } from '../shell/AppShell.tsx';
 import { DrawsScreen } from './DrawsScreen.tsx';
 import { drawsBillingReads, drawsScreenHooks, type DrawsStanding } from './http-transport.ts';
 
 export function DrawsRoute({ jobId, standing, onReload, drawId = null }: { jobId: string; standing: DrawsStanding | null; onReload: () => void; drawId?: string | null }) {
   const hooks = useMemo(() => drawsScreenHooks(jobId), [jobId]);
   const billing = useMemo(() => drawsBillingReads(jobId), [jobId]);
-  if (!standing) return <p className="save-status" role="status">Opening Draws...</p>;
+  if (!standing) return <><ViewHead title="Draws" meta={<span>{jobId}</span>} /><p className="save-status" role="status">Opening Draws...</p></>;
   if (standing.kind === 'unknown') {
     return (
-      <section className="job-form">
-        <h1>Draws</h1>
-        <p className="field-error" role="alert">{standing.message}</p>
-        <div className="job-actions"><button type="button" onClick={onReload}>Try again</button></div>
-      </section>
+      <>
+        <ViewHead title="Draws" meta={<span>{jobId}</span>} actions={<button type="button" className="button" onClick={onReload}>Try again</button>} />
+        <section className="job-form">
+          <p className="field-error" role="alert">{standing.message}</p>
+        </section>
+      </>
     );
   }
   if (standing.kind === 'prospect') {
     return (
-      <section className="job-form">
-        <h1>Draws</h1>
-        <p>This job is still a Prospect. Accept its estimate to open the Draw book.</p>
-        <p><a href={`#/job/${jobId}/estimate`}>Go to the estimate</a></p>
-      </section>
+      <>
+        <ViewHead title="Draws" meta={<span>{jobId}</span>} />
+        <section className="job-form">
+          <p>Accept the estimate to open Draws. <a href={`#/job/${jobId}/estimate`}>Go to the estimate</a></p>
+        </section>
+      </>
     );
   }
   return (
