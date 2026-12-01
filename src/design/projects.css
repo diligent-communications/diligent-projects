@@ -1,0 +1,118 @@
+/*
+ * What Projects adds to the copied tokens. With tokens.css, this is the only stylesheet that may hold a raw
+ * colour: every other rule names a token.
+ */
+
+/* Four more values from the same @primer/primitives 11.10.0 package: Comms has no danger background and no
+   strong tone borders. Offered back to Comms so the two blocks stay equal. */
+:root {
+  --bgColor-danger-muted: #ffebe9;
+  --borderColor-success-emphasis: #1a7f37;
+  --borderColor-attention-emphasis: #9a6700;
+  --borderColor-danger-emphasis: #cf222e;
+  /* The VOID word across a voided invoice face. */
+  --paper-void-mark: rgba(159, 18, 57, 0.22);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bgColor-danger-muted: #f851491a;
+    --borderColor-success-emphasis: #238636;
+    --borderColor-attention-emphasis: #9e6a03;
+    --borderColor-danger-emphasis: #da3633;
+  }
+}
+
+/*
+ * Paper: the invoice face, the estimate packet and the Draw packet are pages. They stay white with dark ink on
+ * screen in the dark theme and in print. Inside the fence every colour token is set back to its light value,
+ * and the older names the pages use keep the exact values they were approved with.
+ */
+.paper,
+.invoice-face,
+.packet-sheet,
+.draw-packet {
+  color-scheme: light;
+  --fgColor-default: #1f2328;
+  --fgColor-muted: #59636e;
+  --fgColor-accent: #0969da;
+  --fgColor-onEmphasis: #ffffff;
+  --fgColor-attention: #9a6700;
+  --fgColor-done: #8250df;
+  --fgColor-success: #1a7f37;
+  --fgColor-danger: #d1242f;
+  --bgColor-default: #ffffff;
+  --bgColor-muted: #f6f8fa;
+  --bgColor-inset: #f6f8fa;
+  --bgColor-accent-emphasis: #0969da;
+  --bgColor-accent-muted: #ddf4ff;
+  --bgColor-attention-muted: #fff8c5;
+  --bgColor-done-muted: #fbefff;
+  --bgColor-success-muted: #dafbe1;
+  --bgColor-neutral-muted: #818b981f;
+  --bgColor-emphasis: #25292e;
+  --borderColor-default: #d1d9e0;
+  --borderColor-muted: #d1d9e0b3;
+  --borderColor-accent-emphasis: #0969da;
+  --control-bgColor-rest: #f6f8fa;
+  --control-bgColor-hover: #eff2f5;
+  --control-bgColor-active: #e6eaef;
+  --control-transparent-bgColor-hover: #818b981a;
+  --control-transparent-bgColor-selected: #818b9826;
+  --overlay-backdrop-bgColor: #c8d1da66;
+  --shadow-floating-small: 0 0 0 1px #d1d9e040, 0 6px 12px -3px #25292e0a, 0 6px 18px 0 #25292e1f;
+  --shadow-floating-large: 0 0 0 1px #d1d9e000, 0 40px 80px 0 #25292e3d;
+  --bgColor-danger-muted: #ffebe9;
+  --borderColor-success-emphasis: #1a7f37;
+  --borderColor-attention-emphasis: #9a6700;
+  --borderColor-danger-emphasis: #cf222e;
+  --paper: #fafaf9;
+  --ink: #1c1917;
+  --muted: #57534e;
+  --surface: #ffffff;
+  --line: #d6d3d1;
+  --band: #f5f5f4;
+  --select: #e7e5e4;
+  --override: #9f1239;
+  --override-surface: #fff1f2;
+}
+
+/* Print is always light, whatever the screen's theme. */
+@media print {
+  :root {
+    color-scheme: light;
+  --fgColor-default: #1f2328;
+  --fgColor-muted: #59636e;
+  --fgColor-accent: #0969da;
+  --fgColor-onEmphasis: #ffffff;
+  --fgColor-attention: #9a6700;
+  --fgColor-done: #8250df;
+  --fgColor-success: #1a7f37;
+  --fgColor-danger: #d1242f;
+  --bgColor-default: #ffffff;
+  --bgColor-muted: #f6f8fa;
+  --bgColor-inset: #f6f8fa;
+  --bgColor-accent-emphasis: #0969da;
+  --bgColor-accent-muted: #ddf4ff;
+  --bgColor-attention-muted: #fff8c5;
+  --bgColor-done-muted: #fbefff;
+  --bgColor-success-muted: #dafbe1;
+  --bgColor-neutral-muted: #818b981f;
+  --bgColor-emphasis: #25292e;
+  --borderColor-default: #d1d9e0;
+  --borderColor-muted: #d1d9e0b3;
+  --borderColor-accent-emphasis: #0969da;
+  --control-bgColor-rest: #f6f8fa;
+  --control-bgColor-hover: #eff2f5;
+  --control-bgColor-active: #e6eaef;
+  --control-transparent-bgColor-hover: #818b981a;
+  --control-transparent-bgColor-selected: #818b9826;
+  --overlay-backdrop-bgColor: #c8d1da66;
+  --shadow-floating-small: 0 0 0 1px #d1d9e040, 0 6px 12px -3px #25292e0a, 0 6px 18px 0 #25292e1f;
+  --shadow-floating-large: 0 0 0 1px #d1d9e000, 0 40px 80px 0 #25292e3d;
+    --bgColor-danger-muted: #ffebe9;
+    --borderColor-success-emphasis: #1a7f37;
+    --borderColor-attention-emphasis: #9a6700;
+    --borderColor-danger-emphasis: #cf222e;
+  }
+}

@@ -1,4 +1,4 @@
-const CACHE = 'estimate-shell-v5';
+const CACHE = 'estimate-shell-v6';
 
 async function fresh(response) {
   const headers = new Headers(response.headers);
@@ -16,7 +16,8 @@ function assetUrls(html) {
   const urls = new Set(['/', '/sw.js']);
   for (const match of html.matchAll(/(?:src|href)="([^"]+)"/g)) {
     const path = match[1];
-    if (path.startsWith('/assets/')) urls.add(path);
+    // The app's built files and the pinned grid (public/grid): without the grid an offline reload has no sheets.
+    if (path.startsWith('/assets/') || path.startsWith('/grid/')) urls.add(path);
   }
   return [...urls];
 }

@@ -4,22 +4,26 @@
  * nothing here reaches the Estimate screen and no Estimate rule reaches the Draws screen.
  */
 
+.draws-screen,
+.draws-screen .draw-packet {
+  --d-ink: var(--ink);
+  --d-muted: var(--muted);
+  --d-paper: var(--paper);
+  --d-surface: var(--surface);
+  --d-line: var(--line);
+  --d-band: var(--band);
+  --d-select: var(--select);
+  --d-green: var(--fgColor-success);
+  --d-green-bg: var(--bgColor-success-muted);
+  --d-yellow: var(--fgColor-attention);
+  --d-yellow-bg: var(--bgColor-attention-muted);
+  --d-red: var(--override);
+  --d-red-bg: var(--override-surface);
+  --d-gray: var(--fgColor-muted);
+  --d-gray-bg: var(--bgColor-muted);
+}
+
 .draws-screen {
-  --d-ink: var(--ink, #1c1917);
-  --d-muted: var(--muted, #57534e);
-  --d-paper: var(--paper, #fafaf9);
-  --d-surface: var(--surface, #ffffff);
-  --d-line: var(--line, #d6d3d1);
-  --d-band: var(--band, #f5f5f4);
-  --d-select: var(--select, #e7e5e4);
-  --d-green: #166534;
-  --d-green-bg: #dcfce7;
-  --d-yellow: #854d0e;
-  --d-yellow-bg: #fef9c3;
-  --d-red: var(--override, #9f1239);
-  --d-red-bg: var(--override-surface, #fff1f2);
-  --d-gray: #44403c;
-  --d-gray-bg: #f5f5f4;
   max-width: 1280px;
   margin: 0 auto;
   padding: 16px;
@@ -325,10 +329,10 @@
   min-width: 0;
 }
 
-.draws-screen .draws-helper-tile.tone-green { border-left-color: var(--d-green); }
-.draws-screen .draws-helper-tile.tone-yellow { border-left-color: #ca8a04; }
-.draws-screen .draws-helper-tile.tone-red { border-left-color: var(--d-red); }
-.draws-screen .draws-helper-tile.tone-gray { border-left-color: #a8a29e; }
+.draws-screen .draws-helper-tile.tone-green { border-left-color: var(--borderColor-success-emphasis); }
+.draws-screen .draws-helper-tile.tone-yellow { border-left-color: var(--borderColor-attention-emphasis); }
+.draws-screen .draws-helper-tile.tone-red { border-left-color: var(--borderColor-danger-emphasis); }
+.draws-screen .draws-helper-tile.tone-gray { border-left-color: var(--borderColor-default); }
 .draws-screen .draws-helper-tile.is-selected { background: var(--d-band); }
 
 .draws-screen .draws-helper-tile-head {

@@ -2,8 +2,16 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="color-scheme" content="light dark" />
     <title>Projects</title>
+    <!-- The grid component, a pinned copy (public/grid/PINNED.md): its stylesheets first, then the app's, which give it Projects' look. -->
+    <link rel="stylesheet" href="/grid/tabulator.min.css" />
+    <link rel="stylesheet" href="/grid/dilli-grid.css" />
+    <!-- Its scripts run in order after the page is read. They are plain files, not bundled. -->
+    <script defer src="/grid/tabulator.min.js"></script>
+    <script defer src="/grid/dilli-grid.browser.js"></script>
   </head>
   <body>
     <div id="root"></div>

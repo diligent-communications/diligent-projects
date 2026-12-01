@@ -25,6 +25,8 @@ import {
   type LocalSchedule,
 } from './offline-draft';
 import { ScheduleScreen } from './ScheduleScreen';
+import { removeStatusItem, scheduleStatus, setStatusItem, setTabCount } from '../shell/status';
+import { needsConfirmation } from './engine';
 import { browserScheduleDraftStorage, type ScheduleDraftStorage } from './storage';
 import {
   createScheduleSyncController,
@@ -263,6 +265,19 @@ export function ScheduleWorkspace({
         ? 'On this device. It will be sent when this screen is connected to the job.'
         : scheduleSaveText({ ...record, retryScheduled: false })
     : undefined;
+
+  // The save state is the status footer's Schedule item, not a line on the page. It stays after the screen closes,
+  // with no action: sync runs only while this screen is open.
+  const checkNow = transport ? () => void controller.current?.checkNow({ takeOverSending: true }) : undefined;
+  useEffect(() => {
+    if (record && saveText) setStatusItem(scheduleStatus(record, saveText, checkNow));
+    else removeStatusItem('schedule');
+    setTabCount('schedule', record ? needsConfirmation(record.document).length : null);
+  });
+  useEffect(() => () => {
+    const last = recordRef.current;
+    if (last) setStatusItem(scheduleStatus(last, scheduleSaveText(last)));
+  }, []);
 
   const panel = (
     <>

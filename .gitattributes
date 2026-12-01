@@ -1,0 +1,5 @@
+# Pinned copies are compared byte for byte with their recorded hashes: never convert their line endings.
+public/grid/** -text
+src/design/tokens.css -text
+src/design/grid-vars.css -text
+src/design/LICENSE-PRIMER -text

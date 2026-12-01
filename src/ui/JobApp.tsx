@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import templateData from '../estimate/template.json';
 import { deriveDraft, freezeTemplate, type EstimateDraft, type EstimateTemplate } from '../estimate/model';
 import { noPendingEstimateEdits, pendingEditsBlockPreview, prunePendingEdits, type PendingEstimateEdits } from '../estimate/quantity-input';
@@ -13,15 +13,16 @@ import { ScheduleRoute } from '../schedule/ScheduleRoute';
 import { AcceptEstimatePanel, DrawsRoute } from '../draws/DrawsRoute';
 import { readDrawsStanding, type DrawsStanding } from '../draws/http-transport';
 import { PacketPreview } from './PacketPreview';
-import { AppBar, billingViewFromParts, type BillingView } from '../billing/BillingChrome';
 import { BillingRoute } from '../billing/BillingRoute';
 import { useDocumentTitle } from './document-title';
+import { AppShell } from '../shell/AppShell';
+import { areaTitle } from '../shell/nav';
+import { routeFromHash, type Route } from '../shell/routes';
+import { estimateStatus, removeStatusItem, setStatusItem } from '../shell/status';
 
 
 const template = freezeTemplate(templateData as EstimateTemplate);
 const jobId = 'SYN-JOB-1';
-
-type Route = { name: 'home' } | { name: 'job' } | { name: 'estimate' } | { name: 'preview' } | { name: 'schedule' } | { name: 'draws'; drawId: string | null } | { name: 'billing'; view: BillingView };
 
 const routeTitles: Record<Route['name'], string> = {
   home: 'Jobs',
@@ -32,18 +33,6 @@ const routeTitles: Record<Route['name'], string> = {
   draws: `Draws ${jobId}`,
   billing: 'Billing',
 };
-
-function routeFromHash(): Route {
-  const parts = window.location.hash.replace(/^#/, '').split('/').filter(Boolean);
-  const billing = billingViewFromParts(parts);
-  if (billing) return { name: 'billing', view: billing };
-  if (parts[0] === 'job' && parts[1] === jobId && parts[2] === 'estimate') return { name: 'estimate' };
-  if (parts[0] === 'job' && parts[1] === jobId && parts[2] === 'preview') return { name: 'preview' };
-  if (parts[0] === 'job' && parts[1] === jobId && parts[2] === 'schedule') return { name: 'schedule' };
-  if (parts[0] === 'job' && parts[1] === jobId && parts[2] === 'draws') return { name: 'draws', drawId: parts[3] ? decodeURIComponent(parts[3]) : null };
-  if (parts[0] === 'job' && parts[1] === jobId) return { name: 'job' };
-  return { name: 'home' };
-}
 
 function emptyRecord(): LocalRecord {
   return {
@@ -87,14 +76,14 @@ function documentPlace(record: LocalRecord, documentId: string) {
 }
 
 export function JobApp() {
-  const [route, setRoute] = useState<Route>(() => routeFromHash());
+  const [route, setRoute] = useState<Route>(() => routeFromHash(window.location.hash, jobId));
   // The tab title (and the default Save as PDF name) names the screen; a screen showing a document names it more exactly.
   useDocumentTitle(routeTitles[route.name], 0);
-  // Whether the estimate is accepted (the job has a Draw book), read from the local API on each screen change.
+  // Whether the estimate is accepted (the job has a Draw book), read from the local API on each screen change. The
+  // navigation opens Draws only then.
   const [drawsStanding, setDrawsStanding] = useState<DrawsStanding | null>(null);
   const [drawsReads, setDrawsReads] = useState(0);
   useEffect(() => {
-    if (route.name === 'home' || route.name === 'billing') return;
     let live = true;
     void readDrawsStanding(jobId).then((standing) => live && setDrawsStanding(standing));
     return () => {
@@ -138,7 +127,7 @@ export function JobApp() {
   }, [record?.conflict, record?.tabNotice]);
 
   useEffect(() => {
-    const onHash = () => setRoute(routeFromHash());
+    const onHash = () => setRoute(routeFromHash(window.location.hash, jobId));
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
@@ -553,84 +542,76 @@ export function JobApp() {
     window.location.hash = `#/job/${jobId}/estimate`;
   }
 
+  // The job record's save state goes to the status footer, on every screen; it is no longer a line at the top.
+  const onEstimateScreen = route.name === 'estimate';
+  useEffect(() => {
+    if (!record) {
+      removeStatusItem('estimate');
+      return;
+    }
+    setStatusItem(estimateStatus(record, unsavedEdit, onEstimateScreen, retrySync));
+  });
+
+  const stage = { hasEstimate: Boolean(record?.snapshot.draft), accepted: drawsStanding?.kind === 'accepted' };
+  // Inside a job the header line names the job, with its customer beside it; its parts are the tabs under it.
+  const inJob = route.name !== 'home' && route.name !== 'billing';
+  const shell = (children: ReactNode, actions?: ReactNode, title: string | null = inJob ? jobId : areaTitle(route)) => (
+    <AppShell route={route} jobId={jobId} stage={stage} jobCount={knownJob ? 1 : 0} title={title} meta={inJob ? record?.snapshot.customerName || null : null} actions={actions}>
+      {children}
+    </AppShell>
+  );
+
   if (route.name === 'billing') {
-    // Billing is not part of a job: it reads and writes the local API's Billing records directly.
-    return (
-      <main className="estimate-app billing-shell">
-        <AppBar current="billing" />
+    // Billing is not part of a job: it reads and writes the local API's Billing records directly. Its screens name
+    // themselves in the header line.
+    return shell(
+      <div className="estimate-app billing-shell">
         <BillingRoute view={route.view} jobIds={[jobId]} />
-      </main>
+      </div>,
+      undefined,
+      null,
     );
   }
 
   if (route.name === 'home' || !record) {
-    return (
-      <main className="estimate-app">
-        <AppBar current="jobs" />
+    return shell(
+      <div className="estimate-app">
         <header className="estimate-header">
-          <p className="eyebrow">Jobs</p>
           <h1>Synthetic job</h1>
         </header>
         <div className="job-actions">
           <button type="button" onClick={() => void openJob()}>{knownJob ? 'Open job' : 'New job'}</button>
         </div>
         {storeError ? <p className="field-error" role="alert">{storeError}</p> : null}
-      </main>
+      </div>,
     );
   }
 
-  const jobNav = (
-    <nav className="job-nav" aria-label="Job">
-      <a href={`#/job/${jobId}`} aria-current={route.name === 'job' ? 'page' : undefined}>Job</a>
-      {record.snapshot.draft ? <a href={`#/job/${jobId}/estimate`} aria-current={route.name === 'estimate' ? 'page' : undefined}>Estimate</a> : <span>Estimate</span>}
-      {record.snapshot.draft ? <a href={`#/job/${jobId}/preview`} aria-current={route.name === 'preview' ? 'page' : undefined}>Preview</a> : <span>Preview</span>}
-      <a href={`#/job/${jobId}/schedule`} aria-current={route.name === 'schedule' ? 'page' : undefined}>Schedule</a>
-      {drawsStanding?.kind === 'accepted' ? <a href={`#/job/${jobId}/draws`} aria-current={route.name === 'draws' ? 'page' : undefined}>Draws</a> : null}
-    </nav>
-  );
-
   if (route.name === 'draws') {
     // Draws keep their own revisions in the Draw book; every change goes straight to the local API's catalog.
-    return (
+    return shell(
       <div className="estimate-app draws-shell">
-        <AppBar current="jobs" />
-        <header className="estimate-header">
-          {jobNav}
-        </header>
         <DrawsRoute jobId={jobId} standing={drawsStanding} onReload={reloadDraws} drawId={route.drawId} />
-      </div>
+      </div>,
     );
   }
 
   if (route.name === 'schedule') {
     // The Schedule screen has its own save status and recovery: its draft, revisions and sync are separate from the estimate's.
-    return (
+    return shell(
       <div className="estimate-app schedule-shell">
-        <AppBar current="jobs" />
-        <header className="estimate-header">
-          {jobNav}
-        </header>
         <ScheduleRoute jobId={jobId} />
-      </div>
+      </div>,
     );
   }
 
   const ready = detailsReady(record.snapshot);
   const recovery = recoveryPanel(record);
   const differences = recovery ? snapshotDifferences(record.snapshot, recovery.other) : [];
+  const previewAction = record.snapshot.draft ? <button type="button" className="button" onClick={pinPreview} disabled={!canPinPreview(record, unsavedEdit)}>Preview this saved revision</button> : null;
 
-  return (
-    <main className="estimate-app">
-      <AppBar current="jobs" />
-      <header className="estimate-header">
-        {jobNav}
-        <p className="save-status" data-draft-status="" role="status">{draftStatusText(record)}</p>
-        <p className="save-status" data-save-state={unsavedEdit ? 'unsaved' : record.saveState} role="status">{screenStatusText(record, unsavedEdit, route.name === 'estimate')}</p>
-        <div className="job-actions packet-actions">
-          {record.snapshot.draft ? <button type="button" onClick={pinPreview} disabled={!canPinPreview(record, unsavedEdit)}>Preview this saved revision</button> : null}
-          {showLocalApiRetry(record) ? <button type="button" onClick={retrySync}>Try the local API again</button> : null}
-        </div>
-      </header>
+  return shell(
+    <div className="estimate-app">
       {recovery ? (
         <section className="job-form no-print recovery-panel" data-recovery={recovery.mode}>
           <p className="field-error">{recovery.heading}</p>
@@ -653,9 +634,6 @@ export function JobApp() {
             window.location.hash = `#/job/${jobId}/draws`;
           }}
         />
-      ) : null}
-      {route.name === 'estimate' && record.snapshot.draft && drawsStanding?.kind === 'accepted' ? (
-        <p className="save-status" role="status" data-estimate-accepted="">Estimate accepted. Billing limits are kept in the Draw book; <a href={`#/job/${jobId}/draws`}>open Draws</a>.</p>
       ) : null}
       {route.name === 'estimate' && record.snapshot.draft ? (
         <EstimateScreen draft={record.snapshot.draft} onChange={updateDraft} pending={pendingEdits} onPendingChange={setPendingEdits} />
@@ -711,6 +689,7 @@ export function JobApp() {
           </div>
         </section>
       )}
-    </main>
+    </div>,
+    previewAction,
   );
 }

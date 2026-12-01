@@ -1,14 +1,17 @@
+/*
+ * The older colour names the four areas use, each pointing at a token (src/design). Light and dark follow the
+ * system setting. On paper (.invoice-face, .packet-sheet, .draw-packet) projects.css gives them their light values.
+ */
 :root {
-  color-scheme: light;
-  --ink: #1c1917;
-  --muted: #57534e;
-  --paper: #fafaf9;
-  --surface: #ffffff;
-  --line: #d6d3d1;
-  --band: #f5f5f4;
-  --select: #e7e5e4;
-  --override: #9f1239;
-  --override-surface: #fff1f2;
+  --ink: var(--fgColor-default);
+  --muted: var(--fgColor-muted);
+  --paper: var(--bgColor-default);
+  --surface: var(--bgColor-default);
+  --line: var(--borderColor-default);
+  --band: var(--bgColor-muted);
+  --select: var(--control-bgColor-active);
+  --override: var(--fgColor-danger);
+  --override-surface: var(--bgColor-danger-muted);
   font-family: "Segoe UI", sans-serif;
   font-size: 16px;
 }
@@ -97,7 +100,7 @@ html, body, #root {
   background: var(--select);
 }
 
-.line-row.is-selected th { box-shadow: inset 3px 0 0 #44403c; }
+.line-row.is-selected th { box-shadow: inset 3px 0 0 var(--fgColor-default); }
 
 .override-mark {
   display: inline-block;

@@ -1,0 +1,310 @@
+/*
+ * Every sheet is the pinned grid (public/grid) in its plain mode, behind src/grid/SheetGrid.tsx. Its own variables
+ * are set in grid-vars.css; these rules give it Projects' look, from the same tokens, as Comms restyles it.
+ * Owner's answers (2026-11-30): rows are 36 px; a row's colour is a whole-row tint with its status word; category
+ * bands are dark and subsection bands pale.
+ */
+
+:root {
+  --dg-row-min-height: calc(var(--base-size-32) + var(--base-size-4));
+}
+
+.sheet-grid {
+  min-width: 0;
+  font-family: var(--fontStack-system);
+}
+
+.sheet-grid .tabulator {
+  border-radius: var(--borderRadius-medium);
+}
+
+.sheet-grid .tabulator .tabulator-header {
+  color: var(--fgColor-muted);
+  font-size: var(--base-text-size-xs);
+}
+
+.sheet-grid .tabulator .tabulator-header .tabulator-col .tabulator-col-content {
+  padding: var(--base-size-6) var(--base-size-8);
+}
+
+/* The grid's own controls: Columns and Reset layout. A thumb keeps 44 by 44 px; a mouse on a screen wider than
+   600 px gets the small control. */
+.sheet-grid [data-grid-toolbar] .dg-toolbar select,
+.sheet-grid [data-grid-toolbar] .dg-mini,
+.sheet-grid [data-grid-toolbar] .dg-tab,
+.sheet-grid [data-grid-toolbar] .tracker-clear,
+.sheet-grid [data-grid-toolbar] .dg-menu > summary {
+  box-sizing: border-box;
+  min-width: var(--base-size-44);
+  min-height: var(--base-size-44);
+  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border-radius: var(--borderRadius-medium);
+  background: var(--control-bgColor-rest);
+  color: var(--fgColor-default);
+  font: inherit;
+  font-size: var(--base-text-size-sm);
+}
+
+.sheet-grid [data-grid-toolbar] .dg-menu > summary {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 var(--base-size-12);
+  list-style: none;
+  cursor: pointer;
+}
+
+.sheet-grid [data-grid-toolbar] .dg-menu > summary::-webkit-details-marker {
+  display: none;
+}
+
+:root[data-dilli-grid="on"] .sheet-grid [data-grid-toolbar] .dg-menu-panel input[type="checkbox"] {
+  width: var(--base-size-44);
+  height: var(--base-size-44);
+}
+
+.sheet-grid [data-grid-toolbar] .dg-col-row select,
+.sheet-grid [data-grid-toolbar] .dg-col-row input[type="number"] {
+  box-sizing: border-box;
+  min-width: var(--base-size-44);
+  min-height: var(--base-size-44);
+}
+
+.sheet-grid [data-grid-host] .tabulator .tabulator-header .tabulator-col.tabulator-sortable {
+  box-sizing: border-box;
+  min-width: var(--base-size-44);
+  min-height: var(--base-size-44);
+}
+
+@media (min-width: 601px) and (pointer: fine) {
+  .sheet-grid [data-grid-host] .tabulator .tabulator-header .tabulator-col.tabulator-sortable {
+    min-width: 0;
+    min-height: 0;
+  }
+
+  .sheet-grid [data-grid-toolbar] .dg-toolbar select,
+  .sheet-grid [data-grid-toolbar] .dg-mini,
+  .sheet-grid [data-grid-toolbar] .dg-tab,
+  .sheet-grid [data-grid-toolbar] .tracker-clear,
+  .sheet-grid [data-grid-toolbar] .dg-menu > summary {
+    min-width: 0;
+    min-height: var(--control-medium-size);
+  }
+
+  :root[data-dilli-grid="on"] .sheet-grid [data-grid-toolbar] .dg-menu-panel input[type="checkbox"] {
+    width: var(--base-size-16);
+    height: var(--base-size-16);
+  }
+
+  .sheet-grid [data-grid-toolbar] .dg-col-row select,
+  .sheet-grid [data-grid-toolbar] .dg-col-row input[type="number"] {
+    min-width: 0;
+    min-height: 0;
+  }
+}
+
+/* ------------------------------------------------------------------ cells */
+
+/* A cell: the host's own node, drawn by React into the container the grid is handed. */
+.sheet-grid .cell {
+  display: flex;
+  align-items: center;
+  gap: var(--base-size-4);
+  min-width: 0;
+  width: 100%;
+  color: var(--fgColor-default);
+  font-size: var(--base-text-size-sm);
+}
+
+.sheet-grid .cell-main {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0;
+}
+
+.sheet-grid .cell-text > span,
+.sheet-grid .row-title {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sheet-grid .row-title {
+  color: var(--fgColor-default);
+  font-weight: var(--base-text-weight-semibold);
+}
+
+.sheet-grid a.row-title {
+  color: var(--fgColor-accent);
+  text-decoration: none;
+}
+
+.sheet-grid a.row-title:hover {
+  text-decoration: underline;
+}
+
+.sheet-grid .row-narrow {
+  display: none;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--fgColor-muted);
+  font-size: var(--base-text-size-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Money: right-aligned tabular figures that never wrap and are never cut. Missing is a muted dash, never zero. */
+.money,
+.sheet-grid .cell-money {
+  justify-content: flex-end;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+
+.money-missing {
+  color: var(--fgColor-muted);
+}
+
+.muted {
+  color: var(--fgColor-muted);
+}
+
+/* ------------------------------------------------------------ row tones */
+
+/* One set of tones for every area, always with the status word too. A tone tints the whole row; the tint is laid
+   over the page colour, so a pinned cell stays opaque. */
+.tone-green { --tone-fg: var(--fgColor-success); --tone-fill: var(--bgColor-success-muted); --tone-edge: var(--borderColor-success-emphasis); }
+.tone-yellow { --tone-fg: var(--fgColor-attention); --tone-fill: var(--bgColor-attention-muted); --tone-edge: var(--borderColor-attention-emphasis); }
+.tone-red { --tone-fg: var(--fgColor-danger); --tone-fill: var(--bgColor-danger-muted); --tone-edge: var(--borderColor-danger-emphasis); }
+.tone-gray { --tone-fg: var(--fgColor-muted); --tone-fill: transparent; --tone-edge: transparent; }
+
+.sheet-grid [data-grid-host] .tabulator-row.tone-green .tabulator-cell,
+.sheet-grid [data-grid-host] .tabulator-row.tone-yellow .tabulator-cell,
+.sheet-grid [data-grid-host] .tabulator-row.tone-red .tabulator-cell {
+  background: linear-gradient(var(--tone-fill), var(--tone-fill)), var(--bgColor-default);
+}
+
+/* The status word on its tint, as a chip. */
+.status-word {
+  display: inline-block;
+  padding: 0 var(--base-size-6);
+  border-radius: var(--borderRadius-full);
+  background: var(--tone-fill, var(--bgColor-neutral-muted));
+  color: var(--tone-fg, var(--fgColor-default));
+  font-size: var(--base-text-size-xs);
+  font-weight: var(--base-text-weight-semibold);
+  line-height: var(--base-size-20);
+  white-space: nowrap;
+}
+
+.status-word.tone-gray {
+  background: var(--bgColor-neutral-muted);
+}
+
+/* -------------------------------------------------- bands and the totals row */
+
+/* A band is a row of its own: its words run across the row. Category bands are dark in both themes, subsection
+   bands pale. The totals row is the last row: a strong rule above, a muted fill, semibold. */
+.sheet-grid [data-grid-host] .tabulator-row.row-band-category .tabulator-cell {
+  background: var(--bgColor-emphasis);
+  color: var(--fgColor-onEmphasis);
+  font-weight: var(--base-text-weight-semibold);
+}
+
+.sheet-grid [data-grid-host] .tabulator-row.row-band-sub .tabulator-cell {
+  background: var(--bgColor-muted);
+  font-size: var(--base-text-size-xs);
+  font-weight: var(--base-text-weight-semibold);
+}
+
+.sheet-grid [data-grid-host] .tabulator-row.row-total {
+  border-top: var(--base-size-2) solid var(--fgColor-default);
+}
+
+.sheet-grid [data-grid-host] .tabulator-row.row-total .tabulator-cell {
+  background: var(--bgColor-muted);
+  font-weight: var(--base-text-weight-semibold);
+}
+
+/* ---------------------------------------------------------------- phone */
+
+/* At 600 px and under a sheet is two columns: a main cell holding two lines, and the one value on the right. */
+@media (max-width: 600px) {
+  .sheet-grid .row-wide {
+    display: none;
+  }
+
+  .sheet-grid .row-narrow {
+    display: block;
+  }
+
+  .sheet-grid .cell-side {
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 0;
+  }
+}
+
+/* ------------------------------------------------- without the grid */
+
+/* The rows as a plain read-only list, when the grid could not start. */
+.sheet-fallback {
+  margin: 0;
+  padding: 0;
+  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border-radius: var(--borderRadius-medium);
+  list-style: none;
+}
+
+.sheet-fallback:empty {
+  display: none;
+}
+
+.sheet-fallback-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--base-size-8);
+  min-height: var(--base-size-44);
+  padding: var(--base-size-4) var(--base-size-12);
+  font-size: var(--base-text-size-sm);
+}
+
+.sheet-fallback-row + .sheet-fallback-row {
+  border-top: var(--borderWidth-thin) solid var(--borderColor-muted);
+}
+
+.sheet-alert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--base-size-8);
+  margin: 0 0 var(--base-size-8);
+  color: var(--fgColor-attention);
+  font-size: var(--base-text-size-sm);
+  font-weight: var(--base-text-weight-semibold);
+}
+
+/* The container the wrapper hands the grid for each cell. */
+.sheet-grid .cell-slot {
+  width: 100%;
+  min-width: 0;
+}
+
+.sheet-tools:empty {
+  display: none;
+}
+
+.sheet-grid .row-narrow-inline {
+  display: none;
+}
+
+@media (max-width: 600px) {
+  .sheet-grid .row-narrow-inline {
+    display: inline;
+    color: var(--fgColor-default);
+    font-weight: var(--base-text-weight-normal);
+  }
+}

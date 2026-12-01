@@ -685,12 +685,11 @@ export function ScheduleScreen({
 
   if (!schedule) {
     return (
-      <main className="schedule-app">
+      <div className="schedule-app">
         <header className="schedule-header"><div><h1>Schedule</h1></div></header>
-        {saveText && <p className="schedule-save" role="status">{saveText}</p>}
         {syncPanel}
         {missing === 'unknown' ? <ScheduleUnavailable checking={checking} onCheckAgain={onCheckAgain} /> : <StartSchedule onStart={onStart} />}
-      </main>
+      </div>
     );
   }
 
@@ -700,7 +699,7 @@ export function ScheduleScreen({
   const pendingIds = new Set(pendingConfirmation.map((task) => task.taskId));
   const visible = (task: ScheduleTask) => !onlyToConfirm || pendingIds.has(task.taskId);
   return (
-    <main className="schedule-app">
+    <div className="schedule-app">
       <header className="schedule-header">
         <div>
           <p className="eyebrow">{schedule.templateName}</p>
@@ -728,7 +727,6 @@ export function ScheduleScreen({
           <button type="button" aria-pressed={view === 'calendar'} onClick={() => setView('calendar')}>Calendar</button>
         </div>
       </div>
-      {saveText && <p className="schedule-save" role="status">{saveText}</p>}
       {syncPanel}
       {view === 'sheet' ? (
         <div className="schedule-table-wrap">
@@ -770,6 +768,6 @@ export function ScheduleScreen({
       ) : (
         <ScheduleCalendar schedule={schedule} today={today} />
       )}
-    </main>
+    </div>
   );
 }

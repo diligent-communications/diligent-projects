@@ -1,0 +1,218 @@
+/**
+ * The shell: routes keep their addresses, the navigation follows the route and the job's stage (the owner's option B,
+ * a job's parts as tabs), and the status footer has one item per open record. The TSX parts are loaded through
+ * Vite's server-side module loader and rendered to HTML, as the Billing screen tests do.
+ */
+import assert from 'node:assert/strict';
+import { after, before, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { createServer, type ViteDevServer } from 'vite';
+import { jobTabs, navModel } from './nav.ts';
+import { billingViewFromParts, routeFromHash, type Route } from './routes.ts';
+import { estimateStatus, removeStatusItem, scheduleStatus, setStatusItem, setTabCount, statusItems, subscribeStatus, tabCounts } from './status.ts';
+import type { LocalRecord } from '../jobs/revision.ts';
+import type { LocalSchedule } from '../schedule/offline-draft.ts';
+
+const jobId = 'SYN-JOB-1';
+const root = fileURLToPath(new URL('../..', import.meta.url));
+let vite: ViteDevServer;
+
+before(async () => {
+  vite = await createServer({
+    root,
+    configFile: false,
+    logLevel: 'silent',
+    appType: 'custom',
+    server: { middlewareMode: true, hmr: false, ws: false },
+    optimizeDeps: { noDiscovery: true, include: [] },
+  });
+});
+
+after(async () => {
+  await vite?.close();
+});
+
+async function load<T>(path: string): Promise<T> {
+  return (await vite.ssrLoadModule(path)) as T;
+}
+
+test('every route keeps its address', () => {
+  assert.deepEqual(routeFromHash('', jobId), { name: 'home' });
+  assert.deepEqual(routeFromHash('#/', jobId), { name: 'home' });
+  assert.deepEqual(routeFromHash('#/job/SYN-JOB-1', jobId), { name: 'job' });
+  assert.deepEqual(routeFromHash('#/job/SYN-JOB-1/estimate', jobId), { name: 'estimate' });
+  assert.deepEqual(routeFromHash('#/job/SYN-JOB-1/preview', jobId), { name: 'preview' });
+  assert.deepEqual(routeFromHash('#/job/SYN-JOB-1/schedule', jobId), { name: 'schedule' });
+  assert.deepEqual(routeFromHash('#/job/SYN-JOB-1/draws', jobId), { name: 'draws', drawId: null });
+  assert.deepEqual(routeFromHash('#/job/SYN-JOB-1/draws/d%202', jobId), { name: 'draws', drawId: 'd 2' });
+  assert.deepEqual(routeFromHash('#/job/OTHER/estimate', jobId), { name: 'home' }, 'another job is not open here');
+  assert.deepEqual(routeFromHash('#/billing', jobId), { name: 'billing', view: { name: 'invoices' } });
+  assert.deepEqual(routeFromHash('#/billing/invoice/inv%2F1', jobId), { name: 'billing', view: { name: 'invoice', invoiceId: 'inv/1' } });
+  assert.deepEqual(routeFromHash('#/billing/customers', jobId), { name: 'billing', view: { name: 'customers' } });
+  assert.deepEqual(routeFromHash('#/billing/settings', jobId), { name: 'billing', view: { name: 'settings' } });
+  assert.equal(billingViewFromParts(['job']), null);
+});
+
+const keys = (entries: { key: string }[]) => entries.map((entry) => entry.key);
+const current = (entries: { key: string; current: boolean }[]) => entries.filter((entry) => entry.current).map((entry) => entry.key);
+
+test('the sidebar holds Jobs, then Invoices and Customers under Billing, and Settings at the foot', () => {
+  const prospect = { hasEstimate: false, accepted: false };
+  for (const route of [{ name: 'home' }, { name: 'estimate' }, { name: 'billing', view: { name: 'customers' } }] as Route[]) {
+    const nav = navModel(route, jobId, prospect, 1);
+    assert.deepEqual(nav.sections.map((section) => section.heading), [null, 'Billing']);
+    assert.deepEqual(nav.sections.map((section) => keys(section.entries)), [['jobs'], ['invoices', 'customers']]);
+    assert.deepEqual(keys(nav.foot), ['settings']);
+  }
+  assert.equal(navModel({ name: 'home' }, jobId, prospect, 1).sections[0]?.entries[0]?.count, 1, 'Jobs carries its count');
+  assert.deepEqual(current(navModel({ name: 'billing', view: { name: 'invoice', invoiceId: 'i' } }, jobId, prospect, 1).sections[1]!.entries), ['invoices'], 'an invoice is under Invoices');
+  assert.deepEqual(current(navModel({ name: 'billing', view: { name: 'settings' } }, jobId, prospect, 1).foot), ['settings']);
+  assert.deepEqual(current(navModel({ name: 'schedule' }, jobId, prospect, 1).sections[0]!.entries), ['jobs'], 'inside a job, Jobs is where you are');
+});
+
+test("a job's parts are tabs; one that cannot open yet is muted, and Schedule carries its count", () => {
+  assert.equal(navModel({ name: 'home' }, jobId, { hasEstimate: true, accepted: true }, 1).jobTabs, null, 'no tabs outside a job');
+  assert.equal(navModel({ name: 'billing', view: { name: 'invoices' } }, jobId, { hasEstimate: true, accepted: true }, 1).jobTabs, null);
+
+  const fresh = jobTabs({ name: 'job' }, jobId, { hasEstimate: false, accepted: false });
+  assert.deepEqual(keys(fresh), ['job', 'estimate', 'preview', 'schedule', 'draws']);
+  assert.deepEqual(fresh.map((tab) => tab.href), ['#/job/SYN-JOB-1', null, null, '#/job/SYN-JOB-1/schedule', null]);
+  assert.deepEqual(current(fresh), ['job']);
+  assert.equal(fresh.find((tab) => tab.key === 'schedule')?.count, undefined, 'no count before the schedule is read');
+
+  const estimating = jobTabs({ name: 'estimate' }, jobId, { hasEstimate: true, accepted: false, toConfirm: 3 });
+  assert.deepEqual(estimating.map((tab) => tab.href), ['#/job/SYN-JOB-1', '#/job/SYN-JOB-1/estimate', '#/job/SYN-JOB-1/preview', '#/job/SYN-JOB-1/schedule', null]);
+  assert.equal(estimating.find((tab) => tab.key === 'schedule')?.count, 3);
+
+  const accepted = jobTabs({ name: 'draws', drawId: 'd1' }, jobId, { hasEstimate: true, accepted: true, toConfirm: 0 });
+  assert.equal(accepted.find((tab) => tab.key === 'draws')?.href, '#/job/SYN-JOB-1/draws');
+  assert.deepEqual(current(accepted), ['draws']);
+  assert.equal(accepted.find((tab) => tab.key === 'schedule')?.count, 0);
+});
+
+function record(overrides: Partial<LocalRecord>): LocalRecord {
+  return {
+    snapshot: { jobId, customerName: '', customerPhone: '', siteLabel: '', templateId: 't', draft: null, documents: [] },
+    baseRevision: 5,
+    pending: null,
+    conflict: null,
+    tabNotice: null,
+    saveState: 'synced',
+    documentSync: {},
+    documentLocal: {},
+    pinnedPreview: null,
+    localRevision: 1,
+    stored: true,
+    browserSaveError: false,
+    ...overrides,
+  };
+}
+
+test("the estimate's save state is a footer item: saved, saving, waiting, two versions, not saved", () => {
+  const saved = estimateStatus(record({}), false, true);
+  assert.deepEqual([saved.name, saved.short, saved.tone, saved.state], ['Job', 'Saved', 'ok', 'synced']);
+  assert.match(saved.detail, /^Saved revision 5\. /);
+  assert.equal(saved.action, undefined);
+
+  assert.deepEqual([estimateStatus(record({ saveState: 'local', pending: { opId: 'o', snapshot: record({}).snapshot, submitted: false } }), false, true).short, estimateStatus(record({ stored: false }), false, true).tone], ['Saving', 'busy']);
+
+  let retried = 0;
+  const offline = estimateStatus(record({ saveState: 'offline', syncError: 'unreachable' }), false, true, () => retried++);
+  assert.deepEqual([offline.short, offline.tone], ['Waiting to send', 'attention']);
+  assert.equal(offline.action?.label, 'Try the local API again', 'a stopped API offers its action in the footer');
+  offline.action?.run();
+  assert.equal(retried, 1);
+
+  const conflict = estimateStatus(record({ saveState: 'conflict', conflict: { serverRevision: 7, serverSnapshot: record({}).snapshot } }), false, true, () => undefined);
+  assert.deepEqual([conflict.short, conflict.tone, conflict.action], ['Two versions', 'attention', undefined], 'the choice itself stays in the page');
+
+  const unsaved = estimateStatus(record({}), true, true);
+  assert.deepEqual([unsaved.short, unsaved.tone, unsaved.state], ['Not saved', 'attention', 'unsaved']);
+  assert.match(unsaved.detail, /Not saved yet/);
+});
+
+test("the schedule's save state is a footer item, with Check now while a save is not confirmed", () => {
+  const base = { jobId, document: {} as LocalSchedule['document'], baseRevision: 2, pending: null, conflict: null, retryScheduled: false, refusal: null } as const;
+  const words = (saveState: LocalSchedule['saveState']) => {
+    const item = scheduleStatus({ ...base, saveState } as LocalSchedule, 'detail', () => undefined);
+    return [item.short, item.tone, item.action?.label ?? null];
+  };
+  assert.deepEqual(words('synced'), ['Saved', 'ok', null]);
+  assert.deepEqual(words('local'), ['Not sent', 'busy', null]);
+  assert.deepEqual(words('sending'), ['Sending', 'busy', 'Check now']);
+  assert.deepEqual(words('uncertain'), ['Not confirmed', 'attention', 'Check now']);
+  assert.deepEqual(words('conflict'), ['Two versions', 'attention', null]);
+  assert.deepEqual(words('refused'), ['Refused', 'attention', null]);
+});
+
+test('the footer store keeps one item per record, in a fixed order, and wakes its readers only on a change', () => {
+  let wakes = 0;
+  const stop = subscribeStatus(() => wakes++);
+  const item = (key: string, short: string) => ({ key, name: key, short, detail: short, tone: 'ok' as const, state: 'synced' });
+  setStatusItem(item('schedule', 'Saved'));
+  setStatusItem(item('estimate', 'Saved'));
+  assert.deepEqual(statusItems().map((one) => one.key), ['estimate', 'schedule']);
+  assert.equal(wakes, 2);
+  setStatusItem(item('estimate', 'Saved'));
+  assert.equal(wakes, 2, 'the same words do not wake the footer');
+  setStatusItem(item('estimate', 'Saving'));
+  assert.equal(wakes, 3);
+  removeStatusItem('estimate');
+  removeStatusItem('schedule');
+  assert.deepEqual(statusItems(), []);
+  stop();
+  setTabCount('schedule', 4);
+  assert.equal(tabCounts().schedule, 4);
+  setTabCount('schedule', null);
+  assert.equal(tabCounts().schedule, undefined);
+});
+
+type ShellModule = typeof import('./AppShell.tsx');
+type StatusModule = typeof import('./status.ts');
+
+test('the shell draws the navigation, one header line, the job tabs, the helper slot and the footer', async () => {
+  const { AppShell } = await load<ShellModule>('/src/shell/AppShell.tsx');
+  const status = await load<StatusModule>('/src/shell/status.ts');
+  status.setStatusItem({ key: 'estimate', name: 'Estimate', short: 'Waiting to send', detail: 'The local API is unreachable.', tone: 'attention', state: 'offline' });
+  const html = renderToStaticMarkup(createElement(AppShell, {
+    route: { name: 'estimate' },
+    jobId,
+    stage: { hasEstimate: true, accepted: false, toConfirm: 2 },
+    jobCount: 1,
+    title: jobId,
+    meta: 'Sample Customer',
+    actions: createElement('button', { type: 'button', className: 'button' }, 'Preview this saved revision'),
+    children: createElement('p', null, 'sheet'),
+  }));
+  status.removeStatusItem('estimate');
+  assert.equal((html.match(/<header class="view-head">/g) ?? []).length, 1, 'one header line');
+  assert.match(html, /<nav class="nav" aria-label="Main">/);
+  assert.match(html, /<a class="back" href="#\/">/, 'a way back to Jobs');
+  assert.match(html, /<h1>SYN-JOB-1<\/h1><span class="view-meta">Sample Customer<\/span>/);
+  assert.match(html, /<nav class="job-tabs" aria-label="Job">/);
+  assert.match(html, /<a class="job-tab" href="#\/job\/SYN-JOB-1\/estimate" aria-current="page" data-nav="estimate">/);
+  assert.match(html, /<span class="job-tab is-muted" aria-disabled="true" data-nav="draws">/, 'Draws is muted before acceptance');
+  assert.match(html, /data-nav="schedule">[\s\S]*?<span class="count">2<\/span>/);
+  assert.match(html, /<aside class="helper-pane" aria-label="Helper" hidden=""><\/aside>/, 'the helper pane slot is there, empty');
+  assert.match(html, /<footer class="status-bar" aria-label="Status">/);
+  assert.match(html, /class="status-item status-attention"[^>]*data-status-item="estimate" data-save-state="offline"/);
+  assert.match(html, /Waiting to send/);
+  assert.doesNotMatch(html, /Jobs · Billing|app-bar|billing-nav/, 'the old navigation is gone');
+});
+
+test('a Billing screen fills the header line itself and has no tabs', async () => {
+  const { AppShell } = await load<ShellModule>('/src/shell/AppShell.tsx');
+  const html = renderToStaticMarkup(createElement(AppShell, {
+    route: { name: 'billing', view: { name: 'invoices' } },
+    jobId,
+    stage: { hasEstimate: true, accepted: true },
+    jobCount: 1,
+    title: null,
+    children: createElement('p', null, 'register'),
+  }));
+  assert.match(html, /<header class="view-head"><\/header>/, 'an empty header line the screen draws into');
+  assert.doesNotMatch(html, /job-tabs/);
+  assert.match(html, /<a class="nav-link" href="#\/billing" aria-current="page" data-nav="invoices">/);
+});
