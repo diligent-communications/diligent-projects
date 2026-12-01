@@ -100,10 +100,14 @@ export function saveRecord(record: LocalRecord, purpose: SavePurpose = 'sync'): 
   }));
 }
 
-export async function listJobIds(): Promise<string[]> {
+export async function listJobRecords(): Promise<LocalRecord[]> {
   const database = await openDatabase();
-  const keys = await requestResult(database.transaction('jobs').objectStore('jobs').getAllKeys());
-  return keys.map((key) => String(key));
+  try {
+    const records = await requestResult<LocalRecord[]>(database.transaction('jobs').objectStore('jobs').getAll());
+    return records.map(normalizeRecord);
+  } finally {
+    database.close();
+  }
 }
 
 export async function saveFile(jobId: string, documentId: string, bytes: ArrayBuffer): Promise<void> {

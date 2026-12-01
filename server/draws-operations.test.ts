@@ -26,12 +26,13 @@ import { contingencyLedger } from '../src/draws/engine.ts';
 import { syntheticDrawBook } from '../src/draws/fixtures.ts';
 import { sha256HexBytes } from '../src/draws/packet.ts';
 import type { Actor, DrawBook, DrawPacketSnapshot } from '../src/draws/model.ts';
+import { deriveDraft, setQuantity } from '../src/estimate/model.ts';
 import { createDrawsStore, type DrawsStore } from './draws-store.ts';
 import { chargeIdFor, createDrawBook, drawsCommandChange, drawsOperations, drawsStoreFor } from './draws-operations.ts';
 import { createJobStore, type JobStore } from './job-store.ts';
 import { billingStoreFor } from './billing-store.ts';
 import { catchUpDrawInvoices, issueDrawInvoice } from './draw-invoices.ts';
-import { OperationFailure, catalogView, httpStatus, runOperation, validActor, type OperationAnswer } from './operations.ts';
+import { OperationFailure, catalogView, httpStatus, runOperation, templates, validActor, type OperationAnswer } from './operations.ts';
 
 type DrawsOperationAnswer = OperationAnswer;
 const drawsHttpStatus = httpStatus;
@@ -766,6 +767,51 @@ function invoiceRevision(store: DrawsStore, invoiceId: string): number {
 function voidInvoice(store: DrawsStore, invoiceId: string, requestId: string) {
   return billing(store, 'billing.void_invoice', { invoiceId, baseRevision: invoiceRevision(store, invoiceId), requestId, reason: 'Synthetic correction' });
 }
+
+test('reaccept protects a billed line after its invoice is voided and its reopened Draw is deleted', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'draws-accept-void-'));
+  directories.push(directory);
+  const jobs = createJobStore(directory);
+  const store = drawsStoreFor(jobs);
+  const template = templates[0]!;
+  const jobId = 'SYN-VOID-REACCEPT';
+  const lineId = 'materials';
+  jobs.createJob(jobId, {
+    jobId, customerName: 'Synthetic Customer', customerPhone: '', siteLabel: '1 Synthetic Way', templateId: template.id,
+    draft: setQuantity(deriveDraft(template, jobId), 'exterior-doors', 3), documents: [],
+  });
+  const run = (name: string, input: Record<string, unknown>) =>
+    runOperation(jobs, name, { jobId, ...input }, agent, now, () => '2026-11-30');
+  const accepted = ok(run('estimate.accept', { requestId: 'accept' }));
+  const approvedCents = accepted.book.lines.find((line) => line.lineId === lineId)!.approvedCents;
+  let baseRevision = accepted.revision;
+  const drawId = 'draw-1';
+  const writeDraw = (op: string, input: Record<string, unknown> = {}) => {
+    const answer = run(`draws.${op}`, { requestId: op, baseRevision, drawId, ...input });
+    baseRevision = ok(answer).revision;
+    return answer;
+  };
+  writeDraw('create_draft');
+  writeDraw('set_tax_rate', { taxRateBps: 0 });
+  writeDraw('set_line_amount', { lineId, currentCents: 100 });
+  const { invoiceId } = invoiceOf(writeDraw('issue_draw'));
+  const issued = reprint(store, invoiceId);
+  ok(voidInvoice(store, invoiceId, 'void'));
+  writeDraw('reopen_draw');
+  writeDraw('remove_draft');
+  assert.deepEqual((ok(run('draws.get_book', {})).data as { book: DrawBook }).book.draws, []);
+
+  ok(run('estimate.unlock', { baseRevision, requestId: 'unlock', reason: 'Synthetic amendment' }));
+  ok(run('estimate.set_quantity', { baseRevision: 1, requestId: 'amend', lineId, quantity: 99 }));
+  const refused = failure(run('estimate.accept', { requestId: 'reaccept', estimateRevision: 2 }), 409, 'estimate_line_billed');
+  assert.deepEqual(refused.details, { lineId, approvedCents });
+  const after = (ok(run('draws.get_book', {})).data as { book: DrawBook }).book;
+  assert.equal(after.lines.find((line) => line.lineId === lineId)?.approvedCents, approvedCents);
+  const voided = reprint(store, invoiceId);
+  assert.equal(voided.status, 'void');
+  assert.deepEqual(voided.face, issued.face);
+  assert.equal(voided.digest, issued.digest);
+});
 
 /** A draft Draw ready to issue: tax 0%, and `cents` billed on the foundation line. */
 function readyDraw(store: DrawsStore, drawId: string, cents: number) {

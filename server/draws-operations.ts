@@ -614,13 +614,11 @@ function mergeAcceptedBook(existing: DrawsRecord, accepted: DrawBook, previousNa
   const current = existing.book;
   const incoming = new Map(accepted.lines.map((line) => [line.lineId, line]));
   const billed = new Set(current.draws.flatMap((draw) => draw.entries.filter((entry) => entry.currentCents > 0).map((entry) => entry.lineId)));
-  // A voided invoice is still an issued document. Its Draw may have since been reopened and edited.
-  if (current.draws.some((draw) => draw.priorIssues?.length)) {
-    for (const snapshot of Object.values(existing.snapshots ?? {})) {
-      for (const draw of snapshot.draws) {
-        if (draw.status !== 'issued') continue;
-        for (const entry of draw.entries) if (entry.currentCents > 0) billed.add(entry.lineId);
-      }
+  // A voided invoice is still an issued document, even if its Draw was reopened and deleted.
+  for (const snapshot of Object.values(existing.snapshots ?? {})) {
+    for (const draw of snapshot.draws) {
+      if (draw.status !== 'issued') continue;
+      for (const entry of draw.entries) if (entry.currentCents > 0) billed.add(entry.lineId);
     }
   }
   const lines = current.lines.flatMap((line) => {
