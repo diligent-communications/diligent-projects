@@ -142,7 +142,7 @@ export function EstimateScreen({
     const next = commitQuantityText(currentQuantity, raw);
     if (!next.accepted) {
       setQuantityFields((fields) => ({ ...fields, [lineId]: next }));
-      return;
+      return false;
     }
     if (next.quantity === currentQuantity) {
       setQuantityFields((fields) => withoutPendingLines(fields, [lineId]));
@@ -153,6 +153,7 @@ export function EstimateScreen({
       setQuantityFields((fields) => withoutPendingLines(fields, [lineId]));
     } catch (error) {
       setQuantityFields((fields) => ({ ...fields, [lineId]: refusedQuantityField(currentQuantity, raw, error) }));
+      return false;
     }
   }
 

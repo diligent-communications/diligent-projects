@@ -9,6 +9,11 @@
   max-width: none;
 }
 
+/* A write briefly adds the sync controls above the grid. Keep that height change from moving the page. */
+.app-shell:has(.schedule-app) {
+  overflow-anchor: none;
+}
+
 .schedule-app,
 .schedule-pane {
   --s-error: var(--fgColor-danger);

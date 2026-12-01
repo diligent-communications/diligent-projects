@@ -272,14 +272,14 @@ export type JobWriterConfig = {
   /** Show a new state. Called only with a state for `jobId`, and never after `close`. */
   show: (state: ScreenState) => void;
   /** Report an outcome for `jobId` (banner text, reload offer). Never called after `close`. */
-  onOutcome?: (outcome: CommandOutcome) => void;
+  onOutcome?: (outcome: CommandOutcome, fieldKey?: string) => void;
   /** The newest run options (actor, handler), read when a write starts. */
   options: () => Pick<RunOptions, 'actor' | 'onCommand'>;
   onInFlight?: (count: number) => void;
 };
 
 export type JobWriter = {
-  run: (command: DrawCommand, extra?: { documentBytes?: Uint8Array; requestId?: string }) => Promise<CommandOutcome>;
+  run: (command: DrawCommand, extra?: { documentBytes?: Uint8Array; requestId?: string; fieldKey?: string }) => Promise<CommandOutcome>;
   /** Read the book again; an answer for another job, or one after `close`, is ignored. */
   reload: (load: () => Promise<ScreenState | null> | ScreenState | null) => Promise<'loaded' | 'failed' | 'ignored'>;
   inFlight: () => number;
@@ -313,7 +313,7 @@ export function createJobWriter(config: JobWriterConfig): JobWriter {
         const outcome: CommandOutcome = { ...(await runScreenCommand(start, command, { ...config.options(), requestId, documentBytes: extra.documentBytes })), baseRevision: start.revision };
         if (queue.closed() || (outcome.confirmed && outcome.state.book.jobId !== config.jobId)) return droppedOutcome(start, outcome.requestId);
         config.show(nextScreenState(config.getState(), outcome));
-        config.onOutcome?.(outcome);
+        config.onOutcome?.(outcome, extra.fieldKey);
         return outcome;
       });
     },
@@ -506,6 +506,8 @@ export type CommitOptions<T> = {
   skip?: (value: T) => boolean;
   /** Send even when the value equals the saved one (a recalculation). */
   force?: boolean;
+  /** Display the formatted saved value even when the typed text meant the same amount. */
+  normalize?: boolean;
 };
 
 /** How a commit reads and changes one field's draft. `update` must work on the newest draft. */
@@ -520,7 +522,7 @@ export type DraftAccess = {
  * already sent, or the saved one). When the answer comes back, only text still equal to what was sent
  * is cleared or marked refused; anything typed meanwhile stays pending and keeps blocking issue.
  */
-export async function commitDraftField<T>(access: DraftAccess, options: CommitOptions<T>): Promise<void> {
+export async function commitDraftField<T>(access: DraftAccess, options: CommitOptions<T>): Promise<boolean> {
   const current = access.read();
   const savedText = access.savedText();
   const text = current?.text ?? savedText;
@@ -531,18 +533,22 @@ export async function commitDraftField<T>(access: DraftAccess, options: CommitOp
   } catch (caught) {
     const refusal = errorMessage(caught);
     access.update((latest) => (latest?.submitted ? { ...latest, error: refusal, state: 'invalid' } : refusedDraft(text, savedText, refusal)));
-    return;
+    return false;
   }
   if (options.skip?.(value)) {
     // A value that is never sent (an emptied percent): the box goes back to the value it will hold.
     access.update((latest) => (latest?.submitted ? { ...latest, text: latest.submitted.text, error: null, state: 'dirty' } : null));
-    return;
+    return true;
   }
   const valueText = options.toText(value);
   const referenceText = inFlight ? inFlight.base : options.toText(options.saved);
   if (commitDecision(valueText, referenceText, Boolean(options.force) && !inFlight) === 'same') {
-    access.update((latest) => (latest?.submitted ? { ...latest, error: null } : typedDraft(text, savedText, null)));
-    return;
+    access.update((latest) => {
+      if (latest?.submitted) return { ...latest, error: null };
+      if (options.normalize && latest?.text === text) return null;
+      return typedDraft(text, savedText, null);
+    });
+    return true;
   }
   const sent: SubmittedValue = { id: newRequestId('edit'), text, base: valueText };
   access.update((latest) => draftForSubmit(latest, text, savedText, sent));
@@ -553,6 +559,7 @@ export async function commitDraftField<T>(access: DraftAccess, options: CommitOp
     problem = errorMessage(caught);
   }
   access.update((latest) => draftAfterSettle(latest, sent.id, { ok: problem == null, error: problem, savedText: access.savedText() }));
+  return problem == null;
 }
 
 /** Draft for typed text: none when it is exactly the saved text; otherwise its pending state. */

@@ -63,3 +63,32 @@ test('regression: a blur from a redraw the app causes never saves half-typed tex
   onBlur({ currentTarget: { value: '150', isConnected: true } });
   assert.deepEqual(saved, ['150'], 'the person leaving the cell saves what they typed');
 });
+
+test('entering an input selects its value once and lets a second click place the caret', async () => {
+  const { selectOnEntry } = await vite.ssrLoadModule('/src/grid/cells.tsx') as CellsModule;
+  let selection = [0, 0];
+  const box = { select: () => { selection = [0, '12'.length]; } };
+  selectOnEntry(box, true);
+  assert.deepEqual(selection, [0, 2], 'typing 13 replaces both digits of 12');
+  selection = [1, 1];
+  selectOnEntry(box, false);
+  assert.deepEqual(selection, [1, 1], 'a second click can set the caret');
+});
+
+test('Enter only moves after acceptance, including an asynchronously refused Draw edit', async () => {
+  const { enterAfterCommit } = await vite.ssrLoadModule('/src/grid/cells.tsx') as CellsModule;
+  let moves = 0;
+  const move = () => { moves += 1; };
+  enterAfterCommit(false, move);
+  const refusal = Promise.resolve(false);
+  enterAfterCommit(refusal, move);
+  await refusal;
+  assert.equal(moves, 0);
+  enterAfterCommit(undefined, move);
+  assert.equal(moves, 1, 'a local accepted edit keeps keyboard movement immediate');
+  const accepted = Promise.resolve(true);
+  enterAfterCommit(accepted, move);
+  assert.equal(moves, 1);
+  await accepted;
+  assert.equal(moves, 2);
+});

@@ -5,7 +5,7 @@
  * A cell keeps no value of its own. The area owns the text (its draft or pending-text rules stay as they are) and
  * hands the cell `text`, `onText`, `onCommit` and `onRevert`. The cell only decides when to save and where to go.
  */
-import { createContext, useContext, useRef, type ReactNode } from 'react';
+import { createContext, useContext, useRef, type FocusEvent, type MouseEvent, type PointerEvent, type ReactNode } from 'react';
 import { keyAction, type CellMove } from './keys.ts';
 
 /**
@@ -38,6 +38,36 @@ export function cellBlurHandler(keys: Pick<SheetKeys, 'redrawing'> | null, commi
 
 export const SheetKeysContext = createContext<SheetKeys | null>(null);
 
+type CommitAnswer = void | boolean | Promise<boolean>;
+
+export function enterAfterCommit(answer: CommitAnswer, move: () => void) {
+  if (answer instanceof Promise) {
+    void answer.then((accepted) => { if (accepted) move(); });
+  } else if (answer !== false) {
+    move();
+  }
+}
+
+export function selectOnEntry(box: Pick<HTMLInputElement, 'select'>, entering: boolean) {
+  if (entering) box.select();
+}
+
+export function useCellSelection(preserveOnFocus?: () => boolean) {
+  const pointerEntry = useRef(false);
+  return {
+    onFocus(event: FocusEvent<HTMLInputElement>) {
+      selectOnEntry(event.currentTarget, !preserveOnFocus?.());
+    },
+    onPointerDown(event: PointerEvent<HTMLInputElement>) {
+      pointerEntry.current = event.currentTarget !== event.currentTarget.ownerDocument.activeElement;
+    },
+    onClick(event: MouseEvent<HTMLInputElement>) {
+      selectOnEntry(event.currentTarget, pointerEntry.current);
+      pointerEntry.current = false;
+    },
+  };
+}
+
 export function CellInput({
   row,
   column,
@@ -62,17 +92,19 @@ export function CellInput({
   inputMode?: 'text' | 'numeric' | 'decimal';
   onText: (text: string) => void;
   /** Save what was typed. Called on leaving the cell by a key, or by blur. */
-  onCommit: (text: string) => void;
+  onCommit: (text: string) => CommitAnswer;
   onRevert: () => void;
 }) {
   const keys = useContext(SheetKeysContext);
   // The text last handed to onCommit. A key saves and moves; the blur that follows must not save the same text again.
-  const committed = useRef<string | null>(null);
+  const committed = useRef<{ value: string; answer: CommitAnswer } | null>(null);
+  const selection = useCellSelection(keys?.redrawing);
 
   function commit(value: string) {
-    if (committed.current === value) return;
-    committed.current = value;
-    onCommit(value);
+    if (committed.current?.value === value) return committed.current.answer;
+    const answer = onCommit(value);
+    committed.current = { value, answer };
+    return answer;
   }
 
   return (
@@ -85,6 +117,7 @@ export function CellInput({
         autoComplete="off"
         spellCheck={false}
         value={text}
+        {...selection}
         onChange={(event) => {
           committed.current = null;
           onText(event.target.value);
@@ -103,7 +136,19 @@ export function CellInput({
             }
             return;
           }
-          commit(event.currentTarget.value);
+          const box = event.currentTarget;
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            event.stopPropagation();
+            if (state === 'refused' || event.repeat) return;
+            const answer = commit(box.value);
+            const submitted = committed.current;
+            enterAfterCommit(answer, () => {
+              if (committed.current === submitted && box.ownerDocument.activeElement === box) keys?.move(row, column, action);
+            });
+            return;
+          }
+          commit(box.value);
           const moved = keys?.move(row, column, action) ?? false;
           // Tab with nowhere to go in the sheet leaves it, as the browser does; every other key stays in the cell.
           if (moved || action !== 'next' && action !== 'prev') event.preventDefault();

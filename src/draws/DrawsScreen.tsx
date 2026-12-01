@@ -112,7 +112,7 @@ type Props = {
 
 type ReadBillDocument = Props['onReadBillDocument'];
 
-type ApplyOptions = { documentBytes?: Uint8Array; requestId?: string };
+type ApplyOptions = { documentBytes?: Uint8Array; requestId?: string; fieldKey?: string };
 /** What `apply` reports: null when the change was saved, otherwise the message to show. */
 type Apply = (command: DrawCommand, options?: ApplyOptions) => Promise<string | null>;
 type Run = (command: DrawCommand, options?: ApplyOptions) => Promise<CommandOutcome>;
@@ -166,7 +166,6 @@ function localId(prefix: string): string {
 
 const emptyFormView: ContingencyForm = { description: '', amount: '', lineId: '', costCode: '', error: null, identity: { rowId: '', requestId: '', payloadKey: null, uncertain: false } };
 
-const centsText = (cents: number) => (cents / 100).toFixed(2);
 const pctText = (bps: number | null) => (bps == null ? '' : String(bps / 100));
 
 /** What the helper pane shows: the Contingency pool, a line, a Contingency charge, or the add row's charge. */
@@ -215,9 +214,10 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   const [openedKey, setOpenedKey] = useState<PaneKey | null>(null);
   const [dismissedKey, setDismissedKey] = useState<PaneKey | null>(null);
   const [poolOpen, setPoolOpen] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [commandError, setError] = useState<string | null>(null);
   // `stale`: a stale revision. `refresh`: the screen's own check refused a change, and its copy may be out of date.
-  const [reloadOffer, setReloadOffer] = useState<'stale' | 'refresh' | null>(null);
+  const [commandReloadOffer, setReloadOffer] = useState<'stale' | 'refresh' | null>(null);
+  const [fieldReload, setFieldReload] = useState<{ key: string; offer: 'stale' | 'refresh' | null } | null>(null);
   const [view, setView] = useState<'sheet' | 'packet'>('sheet');
   const [inFlight, setInFlight] = useState(0);
   const busy = inFlight > 0;
@@ -252,10 +252,15 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
       jobId,
       getState: () => stateRef.current,
       show,
-      onOutcome: (outcome) => {
+      onOutcome: (outcome, fieldKey) => {
+        const offer = offersReload(outcome, runOptions.current.onCommand != null);
+        if (fieldKey) {
+          setFieldReload(outcome.ok ? null : { key: fieldKey, offer });
+        } else {
         // An issue whose Draw was saved but whose invoice was not has its own banner (below), never "Nothing was saved".
-        setError(drawIssuedWithoutInvoice(outcome) ? null : outcome.error);
-        setReloadOffer(offersReload(outcome, runOptions.current.onCommand != null));
+          setError(drawIssuedWithoutInvoice(outcome) ? null : outcome.error);
+          setReloadOffer(offer);
+        }
         if (outcome.needsReload) void reloadNow();
       },
       options: () => runOptions.current,
@@ -299,6 +304,11 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     if (formState) draftPending[draftKey('contingency', draw.drawId)] = formState;
   }
   const issueReady = draw != null && !locked && issueGate(issueBlockers(book, draw.drawId), draftPending).canIssue;
+  const refusedField = Object.keys(draftPending).find((key) => drafts[key]?.error);
+  const error = commandError ?? (refusedField ? drafts[refusedField]?.error ?? null : null);
+  const fieldBanner = fieldReload && draftPending[fieldReload.key] === 'invalid' ? drafts[fieldReload.key]?.error : null;
+  const bannerError = commandError ?? fieldBanner;
+  const reloadOffer = commandError ? commandReloadOffer : fieldBanner ? fieldReload?.offer : null;
 
   function show(next: ScreenState) {
     stateRef.current = next;
@@ -319,6 +329,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     if (result === 'failed') setError(messageForCode('server_unreachable'));
     if (result === 'loaded') {
       setReloadOffer(null);
+      setFieldReload(null);
       setError(null);
     }
   }
@@ -560,9 +571,9 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         }
       />
       <section className="draws-screen" aria-label="Draws" aria-busy={busy || undefined}>
-        {error ? (
+        {bannerError ? (
           <p className="draws-error is-banner alert-strip is-danger" role="alert">
-            {error}
+            {bannerError}
             {reloadOffer && onReload && serverMode ? (
               <>
                 {' '}
@@ -763,7 +774,7 @@ function messageRowFor(row: DrawSheetRow, context: RowContext): SheetRow | null 
   }
   if (row.kind !== 'line' || locked) return null;
   const line = row.line;
-  const amountDraft = liveDraft(context.drafts, draftKey('amount', draw.drawId, line.lineId), centsText(line.actualDrawCents));
+  const amountDraft = liveDraft(context.drafts, draftKey('amount', draw.drawId, line.lineId), formatMoney(line.actualDrawCents));
   const percentDraft = liveDraft(context.drafts, draftKey('percent', draw.drawId, line.lineId), pctText(line.percentCompleteBps));
   const kinds = `${amountDraft?.error ? ' msg-amount' : ''}${percentDraft?.error ? ' msg-percent' : !percentDraft?.state && line.percentCompleteStale ? ' msg-stale' : ''}`;
   if (!kinds) return null;
@@ -924,10 +935,12 @@ type LineCellProps = { row: DrawHelperRow; rowKey: string; drawId: string; apply
 
 /** A line's This Draw and percent fields. Typed text lives in the screen's draft table, so it outlasts the row. */
 function useLineFields({ row, drawId, apply }: Omit<LineCellProps, 'rowKey'>) {
-  const amount = useDraftField(draftKey('amount', drawId, row.lineId), centsText(row.actualDrawCents), (text) =>
+  const amountKey = draftKey('amount', drawId, row.lineId);
+  const percentKey = draftKey('percent', drawId, row.lineId);
+  const amount = useDraftField(amountKey, formatMoney(row.actualDrawCents), (text) =>
     textState(text, row.actualDrawCents, (typed) => parseMoney(typed) ?? 0),
   );
-  const percent = useDraftField(draftKey('percent', drawId, row.lineId), pctText(row.percentCompleteBps), (text) =>
+  const percent = useDraftField(percentKey, pctText(row.percentCompleteBps), (text) =>
     text.trim() === '' ? null : textState(text, row.percentCompleteBps, (typed) => parsePercent(typed)),
   );
   // A refused amount stays in the box with its reason and blocks issue; it is never swapped for the old
@@ -936,8 +949,9 @@ function useLineFields({ row, drawId, apply }: Omit<LineCellProps, 'rowKey'>) {
     amount.commit({
       parse: (typed) => parseMoney(typed) ?? 0,
       saved: row.actualDrawCents,
-      toText: centsText,
-      send: (cents) => apply({ type: 'set_line_amount', drawId, lineId: row.lineId, currentCents: cents }),
+      toText: formatMoney,
+      normalize: true,
+      send: (cents) => apply({ type: 'set_line_amount', drawId, lineId: row.lineId, currentCents: cents }, { fieldKey: amountKey }),
     });
   const commitPercent = (force = false) =>
     percent.commit({
@@ -946,7 +960,7 @@ function useLineFields({ row, drawId, apply }: Omit<LineCellProps, 'rowKey'>) {
       toText: pctText,
       skip: (bps) => bps == null,
       force,
-      send: (bps) => apply({ type: 'apply_percent_complete', drawId, lineId: row.lineId, percentCompleteBps: bps ?? 0 }),
+      send: (bps) => apply({ type: 'apply_percent_complete', drawId, lineId: row.lineId, percentCompleteBps: bps ?? 0 }, { fieldKey: percentKey }),
     });
   return { amount, percent, commitAmount, commitPercent };
 }
@@ -964,10 +978,10 @@ function AmountCell({ row, rowKey, drawId, apply }: LineCellProps) {
       label={`This Draw for ${row.label}`}
       inputMode="decimal"
       text={amount.text}
-      saved={centsText(row.actualDrawCents)}
+      saved={formatMoney(row.actualDrawCents)}
       state={cellState(amount)}
       onText={amount.type}
-      onCommit={() => void commitAmount()}
+      onCommit={commitAmount}
       onRevert={amount.discard}
     />
   );
@@ -985,7 +999,7 @@ function PercentCell({ row, rowKey, drawId, apply }: LineCellProps) {
       saved={pctText(row.percentCompleteBps)}
       state={cellState(percent, row.percentCompleteStale)}
       onText={percent.type}
-      onCommit={() => void commitPercent()}
+      onCommit={() => commitPercent()}
       onRevert={percent.discard}
     />
   );

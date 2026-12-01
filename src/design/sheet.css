@@ -431,7 +431,9 @@
 }
 
 /* SheetGrid hands the grid no groups, so its group picker only ever offers "none". */
-.sheet-grid [data-grid-toolbar] [data-grid-group] {
+.sheet-grid [data-grid-toolbar] [data-grid-group],
+.sheet-grid [data-grid-toolbar] [data-grid-binding="missing"],
+.sheet-grid [data-grid-toolbar] [data-grid-show-existing]:has(> .tracker-muted) {
   display: none;
 }
 
