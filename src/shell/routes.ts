@@ -5,38 +5,46 @@
 
 export type BillingView = { name: 'invoices' } | { name: 'invoice'; invoiceId: string } | { name: 'customers' } | { name: 'settings' };
 
-export type Route =
-  | { name: 'home' }
-  | { name: 'job' }
-  | { name: 'estimate' }
-  | { name: 'preview' }
-  | { name: 'schedule' }
+export type JobRoute = { jobId: string } & (
+  | { name: 'job' | 'estimate' | 'preview' | 'schedule' }
   | { name: 'draws'; drawId: string | null }
-  | { name: 'billing'; view: BillingView };
+);
+
+export type Route = JobRoute | { name: 'home' } | { name: 'billing'; view: BillingView };
+
+function decodePart(part: string | undefined) {
+  if (!part) return null;
+  try {
+    return decodeURIComponent(part);
+  } catch {
+    return null;
+  }
+}
 
 /** The Billing view for hash parts after "billing", or null when the hash is not a Billing route. */
 export function billingViewFromParts(parts: readonly string[]): BillingView | null {
   if (parts[0] !== 'billing') return null;
-  if (parts[1] === 'invoice' && parts[2]) return { name: 'invoice', invoiceId: decodeURIComponent(parts[2]) };
+  const invoiceId = parts[1] === 'invoice' ? decodePart(parts[2]) : null;
+  if (invoiceId) return { name: 'invoice', invoiceId };
   if (parts[1] === 'customers') return { name: 'customers' };
   if (parts[1] === 'settings') return { name: 'settings' };
   return { name: 'invoices' };
 }
 
-/** The route a hash names for the one open job. An unknown address is Jobs. */
-export function routeFromHash(hash: string, jobId: string): Route {
+/** The hash identifies the job on every job screen. */
+export function routeFromHash(hash: string): Route {
   const parts = hash.replace(/^#/, '').split('/').filter(Boolean);
   const billing = billingViewFromParts(parts);
   if (billing) return { name: 'billing', view: billing };
-  if (parts[0] !== 'job' || parts[1] !== jobId) return { name: 'home' };
-  if (parts[2] === 'estimate') return { name: 'estimate' };
-  if (parts[2] === 'preview') return { name: 'preview' };
-  if (parts[2] === 'schedule') return { name: 'schedule' };
-  if (parts[2] === 'draws') return { name: 'draws', drawId: parts[3] ? decodeURIComponent(parts[3]) : null };
-  return { name: 'job' };
+  const jobId = parts[0] === 'job' ? decodePart(parts[1]) : null;
+  if (!jobId) return { name: 'home' };
+  const part = parts[2];
+  if (part === 'estimate' || part === 'preview' || part === 'schedule') return { name: part, jobId };
+  if (part === 'draws') return { name: 'draws', jobId, drawId: decodePart(parts[3]) };
+  return { name: 'job', jobId };
 }
 
-export const jobHref = (jobId: string, part?: 'estimate' | 'preview' | 'schedule' | 'draws') => `#/job/${jobId}${part ? `/${part}` : ''}`;
+export const jobHref = (jobId: string, part?: 'estimate' | 'preview' | 'schedule' | 'draws') => `#/job/${encodeURIComponent(jobId)}${part ? `/${part}` : ''}`;
 
 export function invoiceHref(invoiceId: string) {
   return `#/billing/invoice/${encodeURIComponent(invoiceId)}`;
