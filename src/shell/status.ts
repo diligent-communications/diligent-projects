@@ -98,15 +98,11 @@ export function scheduleStatus(record: LocalSchedule, detail: string, checkNow?:
   }
 }
 
-/**
- * The Draw book's item, from the Draws screen's one writer: changes still out, a change that failed,
- * and the same pending edits that block Issue (a typed row not yet added).
- */
-export function drawsStatus({ sending, error, reload, pending }: { sending: number; error: string | null; reload?: () => void; pending?: Record<string, string> }): StatusItem {
+/** The Draw book's item, from the Draws screen's one writer: changes still out, and a change that failed. */
+export function drawsStatus({ sending, error, reload }: { sending: number; error: string | null; reload?: () => void }): StatusItem {
   const base = { key: 'draws', name: 'Draws' };
   if (error) return { ...base, short: 'Not saved', detail: error, tone: 'attention', state: 'failed', action: reload ? { label: 'Reload Draws', run: reload } : undefined };
   if (sending > 0) return { ...base, short: 'Saving', detail: sending === 1 ? 'One change is being saved.' : `${sending} changes are being saved.`, tone: 'busy', state: 'sending' };
-  if (pending && Object.keys(pending).length > 0) return { ...base, short: 'Not saved', detail: 'Not saved yet.', tone: 'attention', state: 'unsaved' };
   return { ...base, short: 'Saved', detail: 'Every change to these Draws is saved.', tone: 'ok', state: 'saved' };
 }
 
