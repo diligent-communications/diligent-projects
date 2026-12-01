@@ -5,8 +5,9 @@
  * A screen that names itself (Billing) fills the header line through `ViewHead`; inside a job the header line is a
  * way back to Jobs and the job's name, with the screen's actions at the right.
  */
-import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { HelperSlotContext } from './HelperPane.tsx';
 import { Icon } from './icons.tsx';
 import { navModel, type JobStage, type NavEntry } from './nav.ts';
 import type { Route } from './routes.ts';
@@ -28,44 +29,49 @@ export function AppShell({ route, jobId, stage, jobCount, title, meta, actions, 
   const counts = useTabCounts();
   const nav = navModel(route, jobId, { ...stage, toConfirm: stage.toConfirm ?? counts.schedule ?? null }, jobCount);
   const [slot, setSlot] = useState<HTMLElement | null>(null);
+  const [pane, setPane] = useState<HTMLElement | null>(null);
+  const [paneOpen, setPaneOpen] = useState(false);
+  const helper = useMemo(() => ({ node: pane, setOpen: setPaneOpen }), [pane]);
   return (
     <HeadSlot.Provider value={slot}>
-      <div className="app-shell" data-route={route.name}>
-        <header className="bar">
-          <a className="home" href="#/"><span className="home-mark" aria-hidden="true">P</span>Projects</a>
-          <nav className="nav" aria-label="Main">
-            {nav.sections.map((section) => (
-              <div className="nav-section" key={section.heading ?? 'top'}>
-                {section.heading ? <p className="nav-head" aria-hidden="true">{section.heading}</p> : null}
-                {section.entries.map((entry) => <NavLink key={entry.key} entry={entry} className="nav-link" />)}
+      <HelperSlotContext.Provider value={helper}>
+        <div className="app-shell" data-route={route.name} data-helper={paneOpen ? 'open' : undefined}>
+          <header className="bar">
+            <a className="home" href="#/"><span className="home-mark" aria-hidden="true">P</span>Projects</a>
+            <nav className="nav" aria-label="Main">
+              {nav.sections.map((section) => (
+                <div className="nav-section" key={section.heading ?? 'top'}>
+                  {section.heading ? <p className="nav-head" aria-hidden="true">{section.heading}</p> : null}
+                  {section.entries.map((entry) => <NavLink key={entry.key} entry={entry} className="nav-link" />)}
+                </div>
+              ))}
+              <div className="nav-section nav-foot">
+                {nav.foot.map((entry) => <NavLink key={entry.key} entry={entry} className="nav-link" />)}
               </div>
-            ))}
-            <div className="nav-section nav-foot">
-              {nav.foot.map((entry) => <NavLink key={entry.key} entry={entry} className="nav-link" />)}
-            </div>
-          </nav>
-        </header>
-        <main className="app-main">
-          {title === null ? (
-            <header className="view-head" ref={setSlot} />
-          ) : (
-            <header className="view-head">
-              {nav.jobTabs ? <a className="back" href="#/"><Icon name="back" /><span>Jobs</span></a> : null}
-              <h1>{title}</h1>
-              {meta ? <span className="view-meta">{meta}</span> : null}
-              {actions ? <div className="view-actions">{actions}</div> : null}
-            </header>
-          )}
-          {nav.jobTabs ? (
-            <nav className="job-tabs" aria-label="Job">
-              {nav.jobTabs.map((entry) => <NavLink key={entry.key} entry={entry} className="job-tab" />)}
             </nav>
-          ) : null}
-          {children}
-        </main>
-        <aside className="helper-pane" aria-label="Helper" hidden />
-      </div>
-      <StatusBar />
+          </header>
+          <main className="app-main">
+            {title === null ? (
+              <header className="view-head" ref={setSlot} />
+            ) : (
+              <header className="view-head">
+                {nav.jobTabs ? <a className="back" href="#/"><Icon name="back" /><span>Jobs</span></a> : null}
+                <h1>{title}</h1>
+                {meta ? <span className="view-meta">{meta}</span> : null}
+                {actions ? <div className="view-actions">{actions}</div> : null}
+              </header>
+            )}
+            {nav.jobTabs ? (
+              <nav className="job-tabs" aria-label="Job">
+                {nav.jobTabs.map((entry) => <NavLink key={entry.key} entry={entry} className="job-tab" />)}
+              </nav>
+            ) : null}
+            {children}
+          </main>
+          <aside className="helper-pane" aria-label="Helper" hidden={!paneOpen} ref={setPane} />
+        </div>
+        <StatusBar />
+      </HelperSlotContext.Provider>
     </HeadSlot.Provider>
   );
 }

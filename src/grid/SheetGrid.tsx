@@ -5,7 +5,12 @@
  * - Renders the skeleton the grid looks for: a toolbar host and a grid host.
  * - Keeps one container node for each row and column. React draws the cell into that node through a portal, and the
  *   grid is handed the same nodes every time, so a cell's state survives a redraw or a remake.
- * - Calls the grid's `render` only when the rows, their order, classes or values change.
+ * - Calls the grid's `render` only when the rows, their order or classes change, or a value a column sorts by. A
+ *   changed value in a column that does not sort redraws through React alone, so the cell nodes never move while
+ *   someone types. After a redraw that does happen, focus and the caret go back where they were.
+ * - Gives the cells inside it the one keyboard model (keys.ts, cells.tsx): Enter, Tab and the arrows save and move
+ *   to the next cell you can change.
+ * - Tells the host which row has focus, and when focus leaves both the sheet and the helper pane.
  * - Remakes the grid when the screen crosses 600 px, with that width's own layout.
  * - Remembers the layout on this device only (src/grid/layout.ts). Reset layout is the grid's own control.
  * - If the grid script is missing or does not mount within five seconds, the rows are a plain read-only list with
@@ -13,6 +18,8 @@
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { SheetKeysContext, type SheetKeys } from './cells.tsx';
+import { moveTarget } from './keys.ts';
 import { defaultView, layoutStore, type KeyValueStore, type LayoutMode, type NarrowShape, type SheetColumn } from './layout.ts';
 
 export type { SheetColumn } from './layout.ts';
@@ -26,6 +33,8 @@ export type SheetRow = {
   cells: Record<string, ReactNode>;
   /** The row as one line of the plain list, when the grid could not start. */
   fallback: ReactNode;
+  /** The columns whose cell in this row you can change: where Enter, Tab and the arrows may go. */
+  editable?: readonly string[];
 };
 
 type GridRow = { key: string; kind: 'row'; id: string; values: Record<string, string | number | null>; nodes: Record<string, HTMLElement[]>; className: string };
@@ -46,6 +55,28 @@ declare global {
 export const GRID_START_LIMIT = 5000;
 const SECTION = 'rows';
 const NARROW = '(max-width: 600px)';
+
+/** Whether the screen is 600 px wide or less, where a sheet is two columns and the helper pane rises from the foot. */
+export function useNarrowScreen() {
+  const [mode, setMode] = useState<LayoutMode>(() => screenMode());
+  useEffect(() => {
+    if (typeof window.matchMedia !== 'function') return undefined;
+    const query = window.matchMedia(NARROW);
+    const follow = () => setMode(screenMode());
+    query.addEventListener('change', follow);
+    return () => query.removeEventListener('change', follow);
+  }, []);
+  return mode === 'narrow';
+}
+
+/**
+ * The redraw signature: row keys, order and classes, and only the values of columns that sort. Values that only
+ * React draws are left out, so typing a quantity never makes the grid move the cell nodes.
+ */
+export function redrawSignature(rows: readonly Pick<SheetRow, 'key' | 'className' | 'values'>[], columns: readonly SheetColumn[]): string {
+  const sorted = columns.filter((column) => column.sortable !== false).map((column) => column.key);
+  return JSON.stringify(rows.map((row) => [row.key, row.className ?? '', sorted.map((key) => row.values[key] ?? null)]));
+}
 
 function screenMode(): LayoutMode {
   return typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia(NARROW).matches ? 'narrow' : 'wide';
@@ -79,7 +110,7 @@ function within<T>(promise: Promise<T>, limit: number): Promise<T | 'late'> {
   return Promise.race([promise, late]).finally(() => window.clearTimeout(timer));
 }
 
-export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty }: {
+export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty, onFocusRow, onEscape }: {
   /** The sheet's name: the grid's table and the key its layout is kept under. */
   table: string;
   label: string;
@@ -88,20 +119,30 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty 
   rows: readonly SheetRow[];
   rowNoun: string;
   empty: string;
+  /** The row that has focus, or null once focus or a pointer goes outside both the sheet and the helper pane. */
+  onFocusRow?: (row: string | null) => void;
+  /** Escape in a cell with nothing to put back. */
+  onEscape?: (row: string) => void;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
   const gridRef = useRef<GridInstance | null>(null);
   const containers = useRef(new Map<string, HTMLElement>());
-  const [mode, setMode] = useState<LayoutMode>(() => screenMode());
+  const mode: LayoutMode = useNarrowScreen() ? 'narrow' : 'wide';
   const [state, setState] = useState<'starting' | 'ready' | 'failed'>('starting');
-
-  useEffect(() => {
-    if (typeof window.matchMedia !== 'function') return undefined;
-    const query = window.matchMedia(NARROW);
-    const follow = () => setMode(screenMode());
-    query.addEventListener('change', follow);
-    return () => query.removeEventListener('change', follow);
-  }, []);
+  // One more each time a grid is made. A remake can go from ready to ready in one update, so the rows are handed to
+  // the new grid by this, not by the state alone.
+  const [made, setMade] = useState(0);
+  const rowsRef = useRef(rows);
+  rowsRef.current = rows;
+  const columnsRef = useRef(columns);
+  columnsRef.current = columns;
+  // Up while the wrapper redraws or remakes the grid: a box blurred by that is not the person leaving it, so it saves
+  // nothing (cells.tsx). Down once the rows are drawn again and focus is back.
+  const redrawing = useRef(false);
+  // The box that had focus when a remake took the old grid down, and its caret, for the new grid's first draw.
+  const remadeFocus = useRef<{ box: HTMLElement; caret: readonly [number | null, number | null] | null } | null>(null);
+  const hooks = useRef({ onFocusRow, onEscape });
+  hooks.current = { onFocusRow, onEscape };
 
   // One container per row and column, kept across redraws; those of rows that are gone are dropped.
   const container = (rowKey: string, columnKey: string) => {
@@ -110,12 +151,116 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty 
     if (!node) {
       node = document.createElement('div');
       node.className = 'cell-slot';
+      node.dataset.row = rowKey;
+      node.dataset.column = columnKey;
       containers.current.set(id, node);
     }
     return node;
   };
   const live = new Set(rows.flatMap((row) => columns.map((column) => `${row.key}\u0000${column.key}`)));
   for (const id of containers.current.keys()) if (!live.has(id)) containers.current.delete(id);
+
+  // The keyboard model for the cells drawn here: the target is the next cell you can change whose box is on screen
+  // (a column hidden by the layout, or by a phone's two columns, has none).
+  const keys = useMemo<SheetKeys>(() => {
+    const box = (row: string, column: string) => {
+      const node = containers.current.get(`${row}\u0000${column}`);
+      const input = node?.querySelector<HTMLInputElement>('[data-cell-input]');
+      return input && input.isConnected && !input.disabled ? input : null;
+    };
+    return {
+      move(row, column, move) {
+        const current = rowsRef.current;
+        const editable = new Map(current.map((one) => [one.key, one.editable ?? []]));
+        const target = moveTarget(
+          current.map((one) => one.key),
+          columnsRef.current.map((one) => one.key),
+          (rowKey, columnKey) => (editable.get(rowKey) ?? []).includes(columnKey) && box(rowKey, columnKey) !== null,
+          { row, column },
+          move,
+        );
+        const input = target ? box(target.row, target.column) : null;
+        if (!input) return false;
+        input.focus();
+        input.select();
+        return true;
+      },
+      idleEscape(row) {
+        hooks.current.onEscape?.(row);
+      },
+      redrawing() {
+        return redrawing.current;
+      },
+    };
+  }, []);
+
+  // The focused row, for the helper pane. Focus or a pointer outside the sheet and the pane means none.
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root) return undefined;
+    const rowOf = (target: EventTarget | null) => {
+      if (!(target instanceof Element)) return null;
+      const cell = target.closest('.cell-slot') ?? target.closest('.tabulator-cell')?.querySelector('.cell-slot');
+      return cell instanceof HTMLElement ? cell.dataset.row ?? null : null;
+    };
+    const outside = (target: EventTarget | null) => target instanceof Node && !root.contains(target) && !(target instanceof Element && target.closest('.helper-pane'));
+    const onFocusIn = (event: FocusEvent) => {
+      const row = rowOf(event.target);
+      if (row) hooks.current.onFocusRow?.(row);
+    };
+    // A press outside closes the pane only once the pointer is up and its click has run: closing it on the press
+    // would widen the page under the pointer and move the button being pressed.
+    let pressing = false;
+    const onLeave = (event: Event) => {
+      if (!outside(event.target)) return;
+      if (event.type === 'focusin') {
+        if (!pressing) hooks.current.onFocusRow?.(null);
+        return;
+      }
+      pressing = true;
+      const release = () => {
+        window.removeEventListener('pointerup', release, true);
+        window.removeEventListener('pointercancel', release, true);
+        window.setTimeout(() => {
+          pressing = false;
+          const now = document.activeElement;
+          if (!now || !(root.contains(now) || now.closest('.helper-pane'))) hooks.current.onFocusRow?.(null);
+        }, 0);
+      };
+      window.addEventListener('pointerup', release, true);
+      window.addEventListener('pointercancel', release, true);
+    };
+    // The grid redraws rows on its own too (a width change, such as the helper pane opening beside it), and moving a
+    // focused box drops its focus. A cell's box that loses focus to nothing, not to a click, gets it back with its caret.
+    let pointedAt = 0;
+    const onPointer = () => {
+      pointedAt = Date.now();
+    };
+    const onFocusOut = (event: FocusEvent) => {
+      const lost = event.target;
+      if (event.relatedTarget || !(lost instanceof HTMLInputElement) || !lost.matches('[data-cell-input]') || Date.now() - pointedAt < 500) return;
+      const caret = [lost.selectionStart, lost.selectionEnd] as const;
+      window.requestAnimationFrame(() => {
+        if (!lost.isConnected || !root.contains(lost) || document.activeElement === lost) return;
+        const now = document.activeElement;
+        if (now && now !== document.body && !(now.classList.contains('tabulator-cell') && now.contains(lost))) return;
+        lost.focus({ preventScroll: true });
+        if (caret[0] !== null && caret[1] !== null) lost.setSelectionRange(caret[0], caret[1]);
+      });
+    };
+    root.addEventListener('focusin', onFocusIn);
+    root.addEventListener('focusout', onFocusOut);
+    document.addEventListener('pointerdown', onPointer, true);
+    document.addEventListener('focusin', onLeave);
+    document.addEventListener('pointerdown', onLeave);
+    return () => {
+      root.removeEventListener('focusout', onFocusOut);
+      document.removeEventListener('pointerdown', onPointer, true);
+      root.removeEventListener('focusin', onFocusIn);
+      document.removeEventListener('focusin', onLeave);
+      document.removeEventListener('pointerdown', onLeave);
+    };
+  }, [state]);
 
   const shape = useMemo(() => JSON.stringify(columns.map((column) => [column.key, column.title, column.type, column.width, column.sortable ?? true])), [columns]);
 
@@ -136,7 +281,8 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty 
             presentation: true,
             root: rootRef.current,
             sections: [{ name: SECTION, placeholder: empty }],
-            columns: columns.map((column) => ({ key: column.key, title: column.title, type: column.type, width: column.width, ...(column.sortable === false ? { sortable: false } : {}) })),
+            // The grid floors a column at 80 px unless it is told otherwise; a narrower column keeps its own width.
+            columns: columns.map((column) => ({ key: column.key, title: column.title, type: column.type, width: column.width, minWidth: Math.min(80, column.width), ...(column.sortable === false ? { sortable: false } : {}) })),
             groups: [],
             defaultView: defaultView(mode, room, columns, narrow),
             savedLayout: layoutStore(deviceStorage(), table, mode, columns),
@@ -156,15 +302,23 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty 
           // Nothing more to end.
         }
         made = null;
+        redrawing.current = false;
         setState('failed');
         return;
       }
       gridRef.current = made;
+      setMade((count) => count + 1);
       setState('ready');
     })();
     return () => {
       ended = true;
       gridRef.current = null;
+      // A remake (the 600 px crossing) takes every box out of the page; the next draw puts them back, with focus.
+      redrawing.current = true;
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && rootRef.current?.contains(active)) {
+        remadeFocus.current = { box: active, caret: active instanceof HTMLInputElement ? [active.selectionStart, active.selectionEnd] : null };
+      }
       try {
         made?.destroy();
       } catch {
@@ -174,12 +328,26 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty 
     // `columns` and `narrow` are read through `shape`; a new array with the same columns does not remake the grid.
   }, [mode, table, shape, rowNoun, empty]);
 
-  // Hand the grid its rows when the rows, their order, classes or values change. Values that only React draws
-  // (a cell's own words) change through React alone.
-  const signature = JSON.stringify(rows.map((row) => [row.key, row.className ?? '', row.values]));
+  // Hand the grid its rows when the rows, their order or classes change, or a value a column sorts by. Everything
+  // else a cell shows changes through React alone.
+  const signature = redrawSignature(rows, columns);
   useEffect(() => {
     const grid = gridRef.current;
     if (state !== 'ready' || !grid) return;
+    // A redraw puts the cell nodes into new places, which drops focus. Put it, and the caret, back afterwards.
+    const active = document.activeElement;
+    const remade = remadeFocus.current;
+    remadeFocus.current = null;
+    const held = active instanceof HTMLElement && rootRef.current?.contains(active) ? active : remade?.box ?? null;
+    const caret = held === remade?.box ? remade.caret : held instanceof HTMLInputElement ? [held.selectionStart, held.selectionEnd] as const : null;
+    const restore = () => {
+      if (!held || !held.isConnected || document.activeElement === held) return;
+      const now = document.activeElement;
+      if (now && now !== document.body && !rootRef.current?.contains(now)) return;
+      held.focus({ preventScroll: true });
+      if (caret && held instanceof HTMLInputElement && caret[0] !== null && caret[1] !== null) held.setSelectionRange(caret[0], caret[1]);
+    };
+    redrawing.current = true;
     const gridRows: GridRow[] = rows.map((row) => ({
       key: row.key,
       kind: 'row',
@@ -189,6 +357,8 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty 
       nodes: Object.fromEntries(columns.map((column) => [column.key, [container(row.key, column.key)]])),
     }));
     void within(grid.render({ [SECTION]: gridRows }, { kind: gridRows.length ? 'loaded' : 'loaded-empty' }), GRID_START_LIMIT).then((drawn) => {
+      restore();
+      redrawing.current = false;
       if (drawn !== true && gridRef.current === grid) {
         gridRef.current = null;
         try {
@@ -199,7 +369,7 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty 
         setState('failed');
       }
     });
-  }, [state, signature]);
+  }, [state, signature, made]);
 
   return (
     <div className="sheet-grid" ref={rootRef} data-sheet={table} data-sheet-state={state}>
@@ -217,7 +387,9 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty 
         <>
           <div className="sheet-tools" data-grid-toolbar="" />
           <div data-grid-host={SECTION} aria-label={label} />
-          {typeof document === 'undefined' ? null : rows.flatMap((row) => columns.map((column) => createPortal(row.cells[column.key] ?? null, container(row.key, column.key), `${row.key}\u0000${column.key}`)))}
+          <SheetKeysContext.Provider value={keys}>
+            {typeof document === 'undefined' ? null : rows.flatMap((row) => columns.map((column) => createPortal(row.cells[column.key] ?? null, container(row.key, column.key), `${row.key}\u0000${column.key}`)))}
+          </SheetKeysContext.Provider>
         </>
       )}
     </div>

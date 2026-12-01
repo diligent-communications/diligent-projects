@@ -1,9 +1,8 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import templateData from '../estimate/template.json';
 import {
   calculationText,
   estimateRows,
-  estimateTotalLabel,
   EstimateInputError,
   formatCents,
   formatMarkup,
@@ -19,12 +18,22 @@ import {
   type LineTableRow,
 } from '../estimate/model';
 import { commitQuantityText, pendingQuantityCommits, quantityEditUnresolved, quantityFieldAfterTyping, reconcileManualCostField, reconcileQuantityField, refusedQuantityField, savePendingQuantities, visiblePendingEdits, withoutPendingLines, type PendingQuantitySave, type ManualCostField, type PendingEstimateEdits, type QuantityField } from '../estimate/quantity-input';
+import { CellInput, CellMessage } from '../grid/cells';
+import { SheetGrid, useNarrowScreen, type SheetRow } from '../grid/SheetGrid';
+import { HelperPane } from '../shell/HelperPane';
+import { estimateColumns, estimateNarrow, estimateSheetRows, lineIdOfKey, lineKey } from './estimate-sheet';
 
 const template = freezeTemplate(templateData as EstimateTemplate);
 
 function money(cents: number | null, status?: string) {
-  if (status === 'out_of_range') return 'Out of range';
-  return formatCents(cents);
+  if (status === 'out_of_range') return <span>Out of range</span>;
+  if (cents == null) return <span className="money-missing">—</span>;
+  return <span>{formatCents(cents)}</span>;
+}
+
+/** The Helper column's one word, and the pane's: Calculated, or Manual cost in the red tone. */
+function HelperWord({ overridden }: { overridden: boolean }) {
+  return overridden ? <span className="status-word tone-red">Manual cost</span> : <span className="helper-word">Calculated</span>;
 }
 
 export function EstimateScreen({
@@ -39,15 +48,21 @@ export function EstimateScreen({
   pending: PendingEstimateEdits;
   onPendingChange: (recipe: (pending: PendingEstimateEdits) => PendingEstimateEdits) => void;
 }) {
-  const [selectedId, setSelectedId] = useState('materials');
+  const narrow = useNarrowScreen();
+  // The line whose row has focus (a wide screen's pane follows it), and on a phone the line opened by a tap.
+  const [focusedId, setFocusedId] = useState<string | null>(null);
+  const [openedId, setOpenedId] = useState<string | null>(null);
+  // Escape closed the pane on this line; it opens again when another line takes focus.
+  const [dismissedId, setDismissedId] = useState<string | null>(null);
+  // Why a manual cost was refused, per line, against the manual cost and link it was refused over. It stays on the
+  // line's row whichever line the pane is on, until that line's manual cost or link changes.
+  const [manualErrors, setManualErrors] = useState<Record<string, { message: string; baseline: number | null; link: string }>>({});
   const setQuantityFields = (recipe: (fields: Record<string, QuantityField>) => Record<string, QuantityField>) => {
     onPendingChange((current) => ({ ...current, quantityFields: recipe(current.quantityFields) }));
   };
   const rows = useMemo(() => estimateRows(template, draft), [draft]);
-  const total = estimateTotalLabel(rows);
   const visible = useMemo(() => visiblePendingEdits(pending, template, draft), [pending, draft]);
   const visibleQuantities = visible.quantityFields;
-  const quantityError = visibleQuantities[selectedId]?.error ?? '';
   const visibleRef = useRef(visibleQuantities);
   visibleRef.current = visibleQuantities;
   const onChangeRef = useRef(onChange);
@@ -90,6 +105,25 @@ export function EstimateScreen({
     };
   }, []);
 
+  function setManualError(row: LineTableRow, message: string) {
+    setManualErrors((current) => {
+      const next = { ...current };
+      if (message) next[row.lineId] = { message, baseline: manualCostBaseline(row.projection), link: row.projection.link };
+      else delete next[row.lineId];
+      return next;
+    });
+  }
+
+  function manualErrorFor(row: LineTableRow): string {
+    const entry = manualErrors[row.lineId];
+    return entry && entry.baseline === manualCostBaseline(row.projection) && entry.link === row.projection.link ? entry.message : '';
+  }
+
+  function revertManual(row: LineTableRow) {
+    dropManualText(row.lineId);
+    setManualError(row, '');
+  }
+
   function changeManualText(lineId: string, text: string, baseline: number | null) {
     onPendingChange((current) => ({ ...current, manualCostFields: { ...current.manualCostFields, [lineId]: { text, baseline } } }));
   }
@@ -100,7 +134,6 @@ export function EstimateScreen({
   }
 
   function changeQuantity(lineId: string, raw: string) {
-    setSelectedId(lineId);
     setQuantityFields((fields) => ({ ...fields, [lineId]: quantityFieldAfterTyping(lineQuantity(lineId), raw) }));
   }
 
@@ -123,6 +156,10 @@ export function EstimateScreen({
     }
   }
 
+  function revertQuantity(lineId: string) {
+    setQuantityFields((fields) => withoutPendingLines(fields, [lineId]));
+  }
+
   function applyManual(lineId: string, raw: string) {
     const cents = parseManualCostCents(raw);
     if (cents == null) return;
@@ -135,164 +172,189 @@ export function EstimateScreen({
   }
 
   function reconnectLine(lineId: string) {
-    // Throws, changing nothing, when the calculated cost is outside the stored range; the helper shows why.
+    // Throws, changing nothing, when the calculated cost is outside the stored range; the pane shows why.
     onChange((current) => reconnect(current, lineId));
     dropManualText(lineId);
   }
 
+  const sheet = useMemo(() => estimateSheetRows(rows), [rows]);
+  const sheetRows: SheetRow[] = sheet.map((row) => {
+    if (row.kind === 'band') {
+      return {
+        key: row.key,
+        className: row.className,
+        values: {},
+        cells: { item: <div className="cell band-title">{row.name}</div> },
+        fallback: <strong>{row.name}</strong>,
+      };
+    }
+    if (row.kind === 'total') {
+      return {
+        key: row.key,
+        className: row.className,
+        values: {},
+        cells: {
+          item: (
+            <div className="cell cell-main" data-estimate-total={row.chargeCents ?? 'unknown'} data-estimate-total-label={row.label}>
+              <span className="row-title">{row.label}</span>
+              <span className="row-narrow">Cost {row.costCents == null ? '—' : formatCents(row.costCents)}</span>
+            </div>
+          ),
+          quantity: <div className="cell cell-money cell-side"><span className="row-narrow">{money(row.chargeCents)}</span></div>,
+          cost: <div className="cell cell-money" data-estimate-cost-total={row.costCents ?? 'unknown'}>{money(row.costCents)}</div>,
+          charge: <div className="cell cell-money">{money(row.chargeCents)}</div>,
+        },
+        fallback: <><strong>{row.label}</strong><span className="money">{row.chargeCents == null ? '—' : formatCents(row.chargeCents)}</span></>,
+      };
+    }
+    const line = row.line;
+    const field = visibleQuantities[line.lineId] ?? reconcileQuantityField(undefined, line.projection.quantity);
+    const saved = line.projection.quantity == null ? '' : String(line.projection.quantity);
+    const state = field.error ? 'refused' : quantityEditUnresolved(field) ? 'pending' : 'saved';
+    // A manual cost typed in the pane and not applied, or refused, shows on its own row too, whichever line the pane
+    // is on: the mark on the Helper cell, and the message with Revert under the item name.
+    const manualField = visible.manualCostFields[line.lineId] ?? reconcileManualCostField(undefined, manualCostBaseline(line.projection));
+    const manualError = manualErrorFor(line);
+    const manualText = manualField.text.trim();
+    const manualMessage = manualError || (manualCostTextUnapplied(manualField.text, manualField.baseline)
+      ? manualText === '' ? 'Manual cost cleared and not applied' : `Manual cost ${manualText} not applied`
+      : '');
+    return {
+      key: row.key,
+      // A row showing a refused value's line is taller; the class makes the grid lay the row out again.
+      className: field.error || manualMessage ? `${row.className} has-cell-message` : row.className,
+      values: {},
+      editable: ['quantity'],
+      cells: {
+        item: (
+          <div className="cell cell-main" data-line-id={line.lineId}>
+            <button type="button" className="row-title row-open" onClick={() => {
+              setFocusedId(line.lineId);
+              setOpenedId(line.lineId);
+              setDismissedId(null);
+            }}>{line.name}</button>
+            <span className="row-narrow">{manualMessage
+              ? <span className="cell-flag" data-cell-state={manualError ? 'refused' : 'pending'}><HelperWord overridden={row.overridden} /></span>
+              : <HelperWord overridden={row.overridden} />} · {line.unit} · {line.projection.chargeStatus === 'out_of_range' ? 'Out of range' : formatCents(line.projection.chargeBeforeTaxCents)}</span>
+            {field.error ? <CellMessage onRevert={() => revertQuantity(line.lineId)}>{field.error}</CellMessage> : null}
+            {manualMessage ? <CellMessage onRevert={() => revertManual(line)}>{manualMessage}</CellMessage> : null}
+          </div>
+        ),
+        quantity: (
+          <div className="cell cell-money cell-side">
+            <CellInput
+              row={row.key}
+              column="quantity"
+              label={`${line.name} quantity`}
+              inputMode="numeric"
+              text={field.text}
+              saved={saved}
+              state={state}
+              onText={(text) => changeQuantity(line.lineId, text)}
+              onCommit={(text) => commitQuantity(line.lineId, text)}
+              onRevert={() => revertQuantity(line.lineId)}
+            />
+          </div>
+        ),
+        unit: <div className="cell cell-text"><span>{line.unit}</span></div>,
+        unitCost: <div className="cell cell-money">{money(line.unitCostCents)}</div>,
+        cost: <div className="cell cell-money">{money(line.projection.usedCostCents)}</div>,
+        markup: <div className="cell cell-money">{formatMarkup(line.markupBps)}</div>,
+        charge: <div className="cell cell-money">{money(line.projection.chargeBeforeTaxCents, line.projection.chargeStatus)}</div>,
+        helper: (
+          <div className="cell">
+            {manualMessage
+              ? <span className="cell-flag" data-cell-state={manualError ? 'refused' : 'pending'}><HelperWord overridden={row.overridden} /></span>
+              : <HelperWord overridden={row.overridden} />}
+          </div>
+        ),
+      },
+      fallback: (
+        <>
+          <span>{line.name}</span>
+          <span className="money">{field.text || '—'} {line.unit}</span>
+          <span className="money">{line.projection.chargeBeforeTaxCents == null ? '—' : formatCents(line.projection.chargeBeforeTaxCents)}</span>
+        </>
+      ),
+    };
+  });
+
+  // The pane follows the focused line on a wide screen; on a phone it opens when a line is tapped.
+  const paneId = narrow ? openedId : focusedId;
+  const paneLine = paneId && paneId !== dismissedId ? rows.find((one): one is LineTableRow => one.kind === 'line' && one.lineId === paneId) ?? null : null;
+
   return (
     <section className="estimate-screen">
-      <header className="estimate-header">
-        <p className="eyebrow">Estimate</p>
-        <h1>{template.name}</h1>
-        <p className="draft-meta">Draft {draft.jobId} from {draft.templateName}. Before tax.</p>
-        <p className="draft-meta" data-estimate-total={total.cents ?? 'unknown'} data-estimate-total-label={total.label}>{total.label} {formatCents(total.cents)}. Before tax.</p>
-        {quantityError ? <p className="field-error" role="alert">{quantityError}</p> : null}
-      </header>
-      <div className="workspace">
-        <EstimateTable
-          rows={rows}
-          selectedId={selectedId}
-          quantityFields={visibleQuantities}
-          manualCostFields={visible.manualCostFields}
-          onSelect={setSelectedId}
-          onQuantity={changeQuantity}
-          onCommitQuantity={commitQuantity}
-          onManual={applyManual}
-          onManualText={changeManualText}
-          onReconnect={reconnectLine}
-        />
-      </div>
+      <SheetGrid
+        table="estimate"
+        label="Estimate lines"
+        columns={estimateColumns}
+        narrow={estimateNarrow}
+        rows={sheetRows}
+        rowNoun="lines"
+        empty="This estimate has no lines."
+        onFocusRow={(key) => {
+          const lineId = key ? lineIdOfKey(key) : null;
+          if (key && !lineId) return;
+          if (lineId !== focusedId) setDismissedId(null);
+          setFocusedId(lineId);
+          if (lineId === null) setOpenedId(null);
+        }}
+        onEscape={(key) => setDismissedId(lineIdOfKey(key))}
+      />
+      <HelperPane
+        open={paneLine !== null}
+        title={paneLine?.name ?? ''}
+        onClose={() => {
+          setDismissedId(paneLine?.lineId ?? null);
+          setOpenedId(null);
+          // Back to the line's quantity, so the keyboard carries on down the column.
+          const quantity = paneLine ? document.querySelector<HTMLInputElement>(`.cell-slot[data-row="${lineKey(paneLine.lineId)}"][data-column="quantity"] [data-cell-input]`) : null;
+          if (quantity?.isConnected && !narrow) quantity.focus();
+        }}
+      >
+        {paneLine ? (
+          <EstimateHelper
+            key={paneLine.lineId}
+            row={paneLine}
+            quantityError={visibleQuantities[paneLine.lineId]?.error ?? ''}
+            manualField={visible.manualCostFields[paneLine.lineId] ?? reconcileManualCostField(undefined, manualCostBaseline(paneLine.projection))}
+            manualError={manualErrorFor(paneLine)}
+            onManualError={(message) => setManualError(paneLine, message)}
+            onManual={applyManual}
+            onManualText={changeManualText}
+            onReconnect={reconnectLine}
+          />
+        ) : null}
+      </HelperPane>
     </section>
-  );
-}
-
-function EstimateTable({
-  rows,
-  selectedId,
-  quantityFields,
-  manualCostFields,
-  onSelect,
-  onQuantity,
-  onCommitQuantity,
-  onManual,
-  onManualText,
-  onReconnect,
-}: {
-  rows: ReturnType<typeof estimateRows>;
-  selectedId: string;
-  quantityFields: Record<string, QuantityField>;
-  manualCostFields: Record<string, ManualCostField>;
-  onSelect: (lineId: string) => void;
-  onQuantity: (lineId: string, raw: string) => void;
-  onCommitQuantity: (lineId: string, raw: string) => void;
-  onManual: (lineId: string, raw: string) => void;
-  onManualText: (lineId: string, text: string, baseline: number | null) => void;
-  onReconnect: (lineId: string) => void;
-}) {
-  return (
-    <div className="table-wrap">
-      <table className="estimate-table">
-        <caption>Estimate lines</caption>
-        <thead>
-          <tr>
-            <th scope="col">Item</th>
-            <th scope="col">Quantity</th>
-            <th scope="col">Unit</th>
-            <th scope="col">Unit cost</th>
-            <th scope="col">Cost</th>
-            <th scope="col">Markup</th>
-            <th scope="col">Charge</th>
-            <th scope="col">Estimate Helper</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((row) => {
-            if (row.kind === 'category') {
-              return (
-                <tr key={row.categoryId} className="category-row">
-                  <th scope="rowgroup" colSpan={8}>{row.name}</th>
-                </tr>
-              );
-            }
-            const active = row.lineId === selectedId;
-            const quantityField = quantityFields[row.lineId] ?? reconcileQuantityField(undefined, row.projection.quantity);
-            const quantityText = quantityField.text;
-            const quantityMessage = quantityField.error;
-            const quantityUnsaved = !quantityMessage && quantityEditUnresolved(quantityField);
-            return (
-              <Fragment key={row.lineId}>
-                <tr
-                  className={active ? 'line-row is-selected' : 'line-row'}
-                  data-line-id={row.lineId}
-                  data-unsaved={quantityUnsaved || quantityMessage ? '' : undefined}
-                  aria-selected={active}
-                  onClick={() => onSelect(row.lineId)}
-                >
-                  <th scope="row" data-label="Item">
-                    <span>{row.name}</span>
-                    {row.projection.link === 'overridden' ? <span className="override-mark">Overridden</span> : null}
-                  </th>
-                  <td data-label="Quantity">
-                    <span className="quantity-entry">
-                      <input
-                        aria-label={`${row.name} quantity`}
-                        aria-invalid={quantityMessage ? true : undefined}
-                        inputMode="numeric"
-                        value={quantityText}
-                        onChange={(event) => onQuantity(row.lineId, event.target.value)}
-                        onBlur={(event) => onCommitQuantity(row.lineId, event.target.value)}
-                        onKeyDown={(event) => {
-                          if (event.key !== 'Enter') return;
-                          event.preventDefault();
-                          onCommitQuantity(row.lineId, event.currentTarget.value);
-                        }}
-                        onFocus={() => onSelect(row.lineId)}
-                      />
-                      {quantityMessage ? <span className="field-error" role="alert">{quantityMessage}</span> : null}
-                      {quantityUnsaved ? <span className="field-pending" role="status">Not saved yet. Press Enter to save.</span> : null}
-                    </span>
-                  </td>
-                  <td data-label="Unit">{row.unit}</td>
-                  <td data-label="Unit cost" className="num">{formatCents(row.unitCostCents)}</td>
-                  <td data-label="Cost" className="num">{money(row.projection.usedCostCents)}</td>
-                  <td data-label="Markup">{formatMarkup(row.markupBps)}</td>
-                  <td data-label="Charge" className="num">{money(row.projection.chargeBeforeTaxCents, row.projection.chargeStatus)}</td>
-                  <td className="helper-cell" data-label="Estimate Helper">
-                    <EstimateHelper row={row} manualField={manualCostFields[row.lineId] ?? reconcileManualCostField(undefined, manualCostBaseline(row.projection))} onManual={onManual} onManualText={onManualText} onReconnect={onReconnect} />
-                  </td>
-                </tr>
-              </Fragment>
-            );
-          })}
-        </tbody>
-      </table>
-    </div>
   );
 }
 
 function EstimateHelper({
   row,
+  quantityError,
   manualField,
+  manualError,
+  onManualError,
   onManual,
   onManualText,
   onReconnect,
 }: {
   row: LineTableRow;
+  quantityError: string;
   manualField: ManualCostField;
+  manualError: string;
+  onManualError: (message: string) => void;
   onManual: (lineId: string, raw: string) => void;
   onManualText: (lineId: string, text: string, baseline: number | null) => void;
   onReconnect: (lineId: string) => void;
 }) {
-  const [manualError, setManualError] = useState('');
+  const setManualError = onManualError;
   const overridden = row.projection.link === 'overridden';
   const manualText = manualField.text;
   const baseline = manualField.baseline;
   const unapplied = manualCostTextUnapplied(manualText, baseline);
-
-  useEffect(() => {
-    setManualError('');
-  }, [row.lineId, baseline, row.projection.link]);
 
   function commit() {
     try {
@@ -318,33 +380,30 @@ function EstimateHelper({
   }
 
   return (
-    <aside
-      className={overridden ? 'estimate-helper is-overridden' : 'estimate-helper'}
-      data-helper-for={row.lineId}
-      aria-label={`Estimate Helper for ${row.name}`}
-    >
-      <p className={overridden ? 'status-tile is-overridden' : 'status-tile'}>{overridden ? 'Disconnected' : 'Calculated'}</p>
+    <div className="estimate-helper" data-helper-for={row.lineId} data-link={row.projection.link}>
+      <p className="helper-status"><HelperWord overridden={overridden} /></p>
+      {quantityError ? <p className="field-error" role="alert">{quantityError}</p> : null}
       <p className="calculation" data-markup-step="">{calculationText(row)}</p>
+      <dl className="helper-rows">
+        <div>
+          <dt>Calculated cost</dt>
+          <dd>{formatCents(row.projection.proposedCostCents)}</dd>
+        </div>
+        <div>
+          <dt>Cost used</dt>
+          <dd>{formatCents(row.projection.usedCostCents)}</dd>
+        </div>
+        <div>
+          <dt>Charge before tax</dt>
+          <dd>{row.projection.chargeStatus === 'out_of_range' ? 'Out of range' : formatCents(row.projection.chargeBeforeTaxCents)}</dd>
+        </div>
+      </dl>
       <details className="helper-detail">
         <summary>Detail</summary>
         <p className="line-note" data-rounding-rule="">Rounded to nearest cent</p>
-        <dl>
-          <div>
-            <dt>Calculated cost</dt>
-            <dd>{formatCents(row.projection.proposedCostCents)}</dd>
-          </div>
-          <div>
-            <dt>Cost used</dt>
-            <dd>{formatCents(row.projection.usedCostCents)}</dd>
-          </div>
-          <div>
-            <dt>Charge before tax</dt>
-            <dd>{money(row.projection.chargeBeforeTaxCents, row.projection.chargeStatus)}</dd>
-          </div>
-        </dl>
         <p className="line-note">{row.note}</p>
       </details>
-      <label>
+      <label className="helper-field">
         Manual cost
         <input
           aria-label={`${row.name} manual cost`}
@@ -363,12 +422,12 @@ function EstimateHelper({
       </label>
       {unapplied && !manualError ? <p className="field-pending" role="status">Not applied yet. Press Enter or Use manual cost.</p> : null}
       <div className="helper-actions">
-        <button type="button" onClick={commit}>Use manual cost</button>
-        <button type="button" onClick={reconnectClick} disabled={!overridden}>
+        <button type="button" className="button" onClick={commit}>Use manual cost</button>
+        <button type="button" className="button" onClick={reconnectClick} disabled={!overridden}>
           Reconnect
         </button>
       </div>
       {manualError ? <p className="field-error" role="alert">{manualError}</p> : null}
-    </aside>
+    </div>
   );
 }

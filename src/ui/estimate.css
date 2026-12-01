@@ -55,38 +55,7 @@ html, body, #root {
   border: 1px solid var(--line);
 }
 
-.estimate-table {
-  width: 100%;
-  table-layout: fixed;
-  border-collapse: collapse;
-  font-size: 0.92rem;
-  font-variant-numeric: tabular-nums;
-}
-
-.estimate-table caption {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
-}
-
-.estimate-table th,
-.estimate-table td {
-  border-bottom: 1px solid var(--line);
-  padding: 6px 8px;
-  text-align: left;
-  vertical-align: middle;
-}
-
-.estimate-table thead th {
-  position: sticky;
-  top: 0;
-  background: var(--band);
-  font-weight: 650;
-}
-
-.num, .estimate-table td.num { text-align: right; }
+.num { text-align: right; }
 
 .category-row th {
   background: var(--band);
@@ -101,55 +70,6 @@ html, body, #root {
 }
 
 .line-row.is-selected th { box-shadow: inset 3px 0 0 var(--fgColor-default); }
-
-.override-mark {
-  display: inline-block;
-  margin-left: 8px;
-  color: var(--override);
-  font-size: 0.75rem;
-  font-weight: 650;
-}
-
-.quantity-entry {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 4px;
-  min-width: 0;
-  max-width: 100%;
-}
-
-.estimate-table input,
-.estimate-helper input {
-  width: 6.5rem;
-  max-width: 100%;
-  font: inherit;
-  color: inherit;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  padding: 6px 8px;
-}
-
-.estimate-table thead th:last-child {
-  width: 300px;
-}
-
-.helper-cell {
-  width: 300px;
-  vertical-align: top;
-}
-
-.estimate-helper {
-  display: grid;
-  gap: 6px;
-  width: 100%;
-  min-width: 0;
-  max-width: 100%;
-  padding: 8px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 6px;
-}
 
 .helper-detail {
   min-width: 0;
@@ -169,64 +89,9 @@ html, body, #root {
   gap: 6px;
 }
 
-.estimate-helper.is-overridden,
-.status-tile.is-overridden {
-  background: var(--override-surface);
-  border-color: var(--override);
-}
-
-.status-tile {
-  margin: 0;
-  width: fit-content;
-  padding: 2px 8px;
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  font-size: 0.8rem;
-  font-weight: 650;
-}
-
-.status-tile.is-overridden { color: var(--override); }
-
 .calculation, .line-note {
   margin: 0;
   overflow-wrap: anywhere;
-}
-
-.estimate-helper dl {
-  display: grid;
-  gap: 6px;
-  margin: 0;
-}
-
-.estimate-helper dl div {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.estimate-helper dt { color: var(--muted); }
-.estimate-helper dd { margin: 0; font-variant-numeric: tabular-nums; }
-
-.estimate-helper label {
-  display: grid;
-  gap: 4px;
-  font-size: 0.85rem;
-}
-
-.helper-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.helper-actions button {
-  font: inherit;
-  color: var(--ink);
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  padding: 8px 10px;
-  min-height: 40px;
 }
 
 
@@ -294,8 +159,7 @@ html, body, #root {
 .job-form input { width: 100%; }
 
 .job-actions button:disabled,
-.document-list button:disabled,
-.helper-actions button:disabled {
+.document-list button:disabled {
   color: var(--muted);
   background: var(--band);
   border-style: dashed;
@@ -418,62 +282,9 @@ html, body, #root {
   border: 1px solid var(--line);
 }
 
-/* Seven columns plus the 300px Helper only fit side by side above 1100px. Narrower screens show each line as a card. */
+/* Draws' two-column workspace stacks below 1100 px. */
 @media (max-width: 1100px) {
   .workspace { display: block; min-width: 0; }
-  .helper-cell { width: auto; max-width: 100%; }
-  .estimate-table thead { display: none; }
-  .estimate-table,
-  .estimate-table tbody,
-  .estimate-table tr,
-  .estimate-table th,
-  .estimate-table td { display: block; width: 100%; }
-  .estimate-table th,
-  .estimate-table td {
-    display: grid;
-    grid-template-columns: 7.2rem minmax(0, 1fr);
-    gap: 8px;
-    align-items: center;
-    text-align: left;
-  }
-  .category-row th {
-    grid-template-columns: 1fr;
-    text-align: left;
-  }
-  .estimate-table td::before,
-  .line-row th::before {
-    content: attr(data-label);
-    color: var(--muted);
-    font-size: 0.78rem;
-    font-weight: 650;
-  }
-  .category-row th::before { content: none; }
-  .estimate-table input,
-  .estimate-helper input { width: 100%; min-height: 44px; }
-  .estimate-helper { position: static; max-width: 100%; }
-  .estimate-table td.helper-cell {
-    display: block;
-    width: 100%;
-    max-width: 100%;
-    min-width: 0;
-  }
-  .estimate-table td.helper-cell::before {
-    display: block;
-    margin-bottom: 6px;
-  }
-  .estimate-table td.num::before { text-align: left; }
-}
-
-/* Tablet and narrow desktop: two label and value pairs per card row, Helper across the full card. */
-@media (min-width: 701px) and (max-width: 1100px) {
-  .estimate-table tr.line-row {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .estimate-table tr.line-row > th,
-  .estimate-table tr.line-row > td.helper-cell { grid-column: 1 / -1; }
-  .estimate-table tr.line-row input { max-width: 14rem; }
-  .estimate-table .estimate-helper input { max-width: 100%; }
 }
 
 @media (max-width: 700px) {
@@ -537,4 +348,108 @@ html, body, #root {
   .packet-sheet h2 { break-after: avoid; page-break-after: avoid; }
   .packet-section,
   .packet-table tr { break-inside: avoid; page-break-inside: avoid; }
+}
+
+/* ------------------------------------------------ Estimate on the grid */
+
+/* The sheet takes the page's full width beside the sidebar, with the shell's 16 px gutter. */
+.estimate-app.estimate-shell {
+  max-width: none;
+}
+
+.estimate-screen {
+  min-width: 0;
+}
+
+.estimate-screen .helper-word {
+  color: var(--fgColor-muted);
+  font-size: var(--base-text-size-xs);
+}
+
+/* The Estimate Helper, in the helper pane for the line that is open. */
+.estimate-helper {
+  display: grid;
+  gap: var(--base-size-8);
+  min-width: 0;
+}
+
+.estimate-helper p {
+  margin: 0;
+}
+
+.estimate-helper .helper-status {
+  margin-top: var(--base-size-4);
+}
+
+.helper-field {
+  display: grid;
+  gap: var(--base-size-4);
+  color: var(--fgColor-muted);
+  font-size: var(--base-text-size-xs);
+  font-weight: var(--base-text-weight-semibold);
+}
+
+.helper-field input {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: var(--base-size-44);
+  padding: 0 var(--base-size-8);
+  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border-radius: var(--borderRadius-medium);
+  background: var(--bgColor-default);
+  color: var(--fgColor-default);
+  font: inherit;
+  font-size: var(--base-text-size-sm);
+  font-weight: var(--base-text-weight-normal);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (min-width: 601px) and (pointer: fine) {
+  .helper-field input {
+    min-height: var(--control-medium-size);
+  }
+}
+
+.helper-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--base-size-8);
+}
+
+/* Accept estimate: a small dialog over the page. */
+.accept-dialog {
+  box-sizing: border-box;
+  width: min(24rem, calc(100vw - var(--base-size-32)));
+  padding: var(--base-size-16);
+  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border-radius: var(--borderRadius-large);
+  background: var(--bgColor-default);
+  color: var(--fgColor-default);
+  box-shadow: var(--shadow-floating-large);
+  font-family: var(--fontStack-system);
+  font-size: var(--base-text-size-sm);
+}
+
+.accept-dialog::backdrop {
+  background: var(--overlay-backdrop-bgColor);
+}
+
+.accept-dialog form {
+  display: grid;
+  gap: var(--base-size-12);
+}
+
+.accept-dialog h2 {
+  margin: 0;
+  font-size: var(--base-text-size-md);
+}
+
+.accept-dialog p {
+  margin: 0;
+}
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--base-size-8);
 }

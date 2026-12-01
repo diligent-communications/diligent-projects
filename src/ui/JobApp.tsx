@@ -10,7 +10,8 @@ import { canPinPreview, detailsReady, pinSavedRevision, previewStatusText } from
 import { draftStatusText, keepBrowserCopy, keepTabCopy, recoveryPanel, screenStatusText, shouldLoadBroadcast, showLocalApiRetry, snapshotDifferences, tabNoticeFor, useOtherTab, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
 import { EstimateScreen } from './EstimateScreen';
 import { ScheduleRoute } from '../schedule/ScheduleRoute';
-import { AcceptEstimatePanel, DrawsRoute } from '../draws/DrawsRoute';
+import { DrawsRoute } from '../draws/DrawsRoute';
+import { AcceptEstimateAction } from './AcceptEstimateDialog';
 import { readDrawsStanding, type DrawsStanding } from '../draws/http-transport';
 import { PacketPreview } from './PacketPreview';
 import { BillingRoute } from '../billing/BillingRoute';
@@ -555,8 +556,9 @@ export function JobApp() {
   const stage = { hasEstimate: Boolean(record?.snapshot.draft), accepted: drawsStanding?.kind === 'accepted' };
   // Inside a job the header line names the job, with its customer beside it; its parts are the tabs under it.
   const inJob = route.name !== 'home' && route.name !== 'billing';
-  const shell = (children: ReactNode, actions?: ReactNode, title: string | null = inJob ? jobId : areaTitle(route)) => (
-    <AppShell route={route} jobId={jobId} stage={stage} jobCount={knownJob ? 1 : 0} title={title} meta={inJob ? record?.snapshot.customerName || null : null} actions={actions}>
+  const jobMeta = inJob ? record?.snapshot.customerName || null : null;
+  const shell = (children: ReactNode, actions?: ReactNode, title: string | null = inJob ? jobId : areaTitle(route), meta: ReactNode = jobMeta) => (
+    <AppShell route={route} jobId={jobId} stage={stage} jobCount={knownJob ? 1 : 0} title={title} meta={meta} actions={actions}>
       {children}
     </AppShell>
   );
@@ -609,9 +611,26 @@ export function JobApp() {
   const recovery = recoveryPanel(record);
   const differences = recovery ? snapshotDifferences(record.snapshot, recovery.other) : [];
   const previewAction = record.snapshot.draft ? <button type="button" className="button" onClick={pinPreview} disabled={!canPinPreview(record, unsavedEdit)}>Preview this saved revision</button> : null;
+  // Estimate's one header line: its name and the job, with Preview and Accept estimate at the right.
+  const onEstimate = route.name === 'estimate' && record.snapshot.draft !== null;
+  const estimateActions = onEstimate ? (
+    <>
+      <button type="button" className="button" onClick={pinPreview} disabled={!canPinPreview(record, unsavedEdit)}>Preview</button>
+      {drawsStanding?.kind === 'prospect' ? (
+        <AcceptEstimateAction
+          jobId={jobId}
+          blocked={canPinPreview(record, unsavedEdit) ? null : 'Accept uses the estimate saved on the local API. Finish your edits and let it save first.'}
+          onAccepted={() => {
+            reloadDraws();
+            window.location.hash = `#/job/${jobId}/draws`;
+          }}
+        />
+      ) : null}
+    </>
+  ) : null;
 
   return shell(
-    <div className="estimate-app">
+    <div className={onEstimate ? 'estimate-app estimate-shell' : 'estimate-app'}>
       {recovery ? (
         <section className="job-form no-print recovery-panel" data-recovery={recovery.mode}>
           <p className="field-error">{recovery.heading}</p>
@@ -624,16 +643,6 @@ export function JobApp() {
             <button type="button" onClick={() => void useOther()} disabled={checkingApi}>{checkingApi ? 'Checking API...' : recovery.otherLabel}</button>
           </div>
         </section>
-      ) : null}
-      {route.name === 'estimate' && record.snapshot.draft && drawsStanding?.kind === 'prospect' ? (
-        <AcceptEstimatePanel
-          jobId={jobId}
-          blocked={canPinPreview(record, unsavedEdit) ? null : 'Accept uses the estimate saved on the local API. Finish your edits and let it save first.'}
-          onAccepted={() => {
-            reloadDraws();
-            window.location.hash = `#/job/${jobId}/draws`;
-          }}
-        />
       ) : null}
       {route.name === 'estimate' && record.snapshot.draft ? (
         <EstimateScreen draft={record.snapshot.draft} onChange={updateDraft} pending={pendingEdits} onPendingChange={setPendingEdits} />
@@ -690,6 +699,8 @@ export function JobApp() {
         </section>
       )}
     </div>,
-    previewAction,
+    onEstimate ? estimateActions : previewAction,
+    onEstimate ? 'Estimate' : jobId,
+    onEstimate ? <>{jobId}{jobMeta ? <span>{jobMeta}</span> : null}</> : jobMeta,
   );
 }
