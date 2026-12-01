@@ -594,11 +594,126 @@ a.job-tab:hover {
 
 /* ----------------------------------------------------------- the helper pane */
 
-/* The slot on the right that the open area fills, following the job's stage and the focused row. Empty until
-   the areas move onto the grid; it takes no room while it is closed. */
+/* The slot on the right that the open area fills for the line in hand (src/shell/HelperPane.tsx). It takes no room
+   while it is closed. From 1200 px it is a column beside the sheet; from 601 to 1199 px it opens over the sheet from
+   the right edge; on a phone it is a sheet from the foot of the screen. A rule on its left, its own header line the
+   height of the page's, then ruled rows. No card. */
 .helper-pane {
   box-sizing: border-box;
   width: var(--helper-width);
-  padding: 0 var(--base-size-16) var(--base-size-32);
+  padding: 0 0 var(--base-size-32);
+  background: var(--bgColor-default);
+  color: var(--fgColor-default);
   border-left: var(--borderWidth-thin) solid var(--borderColor-default);
+  font-family: var(--fontStack-system);
+  font-size: var(--base-text-size-sm);
+  line-height: var(--base-text-lineHeight-normal);
+}
+
+.helper-pane[hidden] {
+  display: none;
+}
+
+.helper-head {
+  display: flex;
+  align-items: center;
+  gap: var(--base-size-8);
+  box-sizing: border-box;
+  min-height: calc(var(--base-size-44) + var(--base-size-4));
+  padding: var(--base-size-4) var(--base-size-8) var(--base-size-4) var(--base-size-16);
+  border-bottom: var(--borderWidth-thin) solid var(--borderColor-default);
+}
+
+.helper-head h2 {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font-size: var(--base-text-size-md);
+  font-weight: var(--base-text-weight-semibold);
+  line-height: var(--base-text-lineHeight-tight);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.helper-close {
+  min-width: var(--base-size-44);
+}
+
+.helper-body {
+  padding: var(--base-size-8) var(--base-size-16);
+}
+
+/* Small headings and ruled rows of label and value, for every area's pane. */
+.helper-body h3 {
+  margin: var(--base-size-12) 0 var(--base-size-4);
+  color: var(--fgColor-muted);
+  font-size: var(--base-text-size-xs);
+  font-weight: var(--base-text-weight-semibold);
+}
+
+.helper-rows {
+  margin: 0;
+}
+
+.helper-rows > div {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--base-size-12);
+  padding: var(--base-size-6) 0;
+  border-bottom: var(--borderWidth-thin) solid var(--borderColor-muted);
+}
+
+.helper-rows dt {
+  color: var(--fgColor-muted);
+}
+
+.helper-rows dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+@media (min-width: 1200px) {
+  .app-shell[data-helper="open"] {
+    grid-template-columns: var(--sidebar-width) minmax(0, 1fr) var(--helper-width);
+  }
+
+  .app-shell[data-helper="open"] .helper-pane {
+    position: sticky;
+    top: 0;
+    height: var(--page-room);
+    overflow-y: auto;
+  }
+}
+
+@media (min-width: 601px) and (max-width: 1199px) {
+  /* Under the header line, so the screen's actions stay in reach. */
+  .helper-pane {
+    position: fixed;
+    top: calc(var(--base-size-44) + var(--base-size-4));
+    right: 0;
+    bottom: calc(var(--status-room) + var(--borderWidth-thin) + env(safe-area-inset-bottom));
+    z-index: 30;
+    overflow-y: auto;
+    box-shadow: var(--shadow-floating-small);
+  }
+}
+
+@media (max-width: 600px) {
+  .helper-pane {
+    position: fixed;
+    right: 0;
+    bottom: calc(var(--status-room) + var(--borderWidth-thin) + env(safe-area-inset-bottom));
+    left: 0;
+    z-index: 30;
+    width: auto;
+    max-height: 75dvh;
+    overflow-y: auto;
+    border-top: var(--borderWidth-thin) solid var(--borderColor-default);
+    border-left: 0;
+    border-radius: var(--borderRadius-large) var(--borderRadius-large) 0 0;
+    box-shadow: var(--shadow-floating-large);
+  }
 }

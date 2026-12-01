@@ -308,3 +308,171 @@
     font-weight: var(--base-text-weight-normal);
   }
 }
+
+/* ------------------------------------------------- cells you can change */
+
+/* A flat in-cell input (src/grid/cells.tsx): no box until hover or focus, then the accent ring. The 28 px box sits
+   in the 36 px row; a thumb gets 44 px. Money and counts sit to the right, as the column's other figures do. */
+.sheet-grid .cell-edit {
+  position: relative;
+  display: block;
+  width: 100%;
+  min-width: 0;
+}
+
+.sheet-grid .cell-edit input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: var(--control-small-size);
+  margin: 0;
+  padding: 0 var(--base-size-6);
+  border: var(--borderWidth-thin) solid transparent;
+  border-radius: var(--borderRadius-medium);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+.sheet-grid .cell-money .cell-edit input {
+  text-align: right;
+}
+
+.sheet-grid .cell-edit input:hover {
+  border-color: var(--borderColor-default);
+  background: var(--bgColor-default);
+}
+
+.sheet-grid .cell-edit input:focus {
+  outline: none;
+  border-color: var(--borderColor-accent-emphasis);
+  background: var(--bgColor-default);
+  box-shadow: inset 0 0 0 var(--borderWidth-thin) var(--borderColor-accent-emphasis);
+}
+
+@media (max-width: 600px), (pointer: coarse) {
+  .sheet-grid .cell-edit input {
+    height: var(--base-size-44);
+  }
+}
+
+/* A refused value, or one typed and not in the record yet, marks its cell's corner. */
+.sheet-grid .cell-edit[data-cell-state="refused"]::after,
+.sheet-grid .cell-edit[data-cell-state="pending"]:not(:focus-within)::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  border-style: solid;
+  border-width: 0 var(--base-size-8) var(--base-size-8) 0;
+  border-color: transparent var(--borderColor-danger-emphasis) transparent transparent;
+  border-top-right-radius: var(--borderRadius-medium);
+  pointer-events: none;
+}
+
+.sheet-grid .cell-edit[data-cell-state="pending"]:not(:focus-within)::after {
+  border-right-color: var(--borderColor-attention-emphasis);
+}
+
+/* Its message and Revert: a second line under the item name, never under a narrow money cell. */
+.sheet-grid .cell-message {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 var(--base-size-8);
+  max-width: 100%;
+  color: var(--fgColor-danger);
+  font-size: var(--base-text-size-xs);
+  line-height: var(--base-text-lineHeight-normal);
+  white-space: normal;
+}
+
+.sheet-grid .cell-message-revert {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--fgColor-accent);
+  font: inherit;
+  font-weight: var(--base-text-weight-semibold);
+  cursor: pointer;
+}
+
+.sheet-grid .cell-message-revert:hover {
+  text-decoration: underline;
+}
+
+/* A band's words run across its row: the first cell lets them out over the empty cells beside it. */
+.sheet-grid [data-grid-host] .tabulator-row.row-band-category .tabulator-cell:first-child,
+.sheet-grid [data-grid-host] .tabulator-row.row-band-sub .tabulator-cell:first-child {
+  z-index: 2;
+  overflow: visible;
+}
+
+.sheet-grid [data-grid-host] .tabulator-row.row-band-category .tabulator-cell:first-child:not(.tabulator-frozen),
+.sheet-grid [data-grid-host] .tabulator-row.row-band-sub .tabulator-cell:first-child:not(.tabulator-frozen) {
+  position: relative;
+}
+
+.sheet-grid [data-grid-host] .tabulator-row.row-band-category .dg-cell,
+.sheet-grid [data-grid-host] .tabulator-row.row-band-sub .dg-cell {
+  overflow: visible;
+}
+
+.sheet-grid .band-title {
+  white-space: nowrap;
+}
+
+/* A row's name as the control that opens it in the helper pane. */
+.sheet-grid .row-open {
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sheet-grid .row-open:hover {
+  text-decoration: underline;
+}
+
+/* SheetGrid hands the grid no groups, so its group picker only ever offers "none". */
+.sheet-grid [data-grid-toolbar] [data-grid-group] {
+  display: none;
+}
+
+/* A row with a box in it keeps the 36 px height: the 28 px box and 4 px above and below. */
+.sheet-grid [data-grid-host] .tabulator-row .tabulator-cell:has(.cell-edit) {
+  padding-top: var(--base-size-4);
+  padding-bottom: var(--base-size-4);
+}
+
+/* The totals row's words run on over the empty cells beside them, as a band's do. */
+.sheet-grid [data-grid-host] .tabulator-row.row-total .tabulator-cell:first-child,
+.sheet-grid [data-grid-host] .tabulator-row.row-total .tabulator-cell:first-child .dg-cell {
+  z-index: 2;
+  overflow: visible;
+}
+
+.sheet-grid [data-grid-host] .tabulator-row.row-total .tabulator-cell:first-child .row-title {
+  overflow: visible;
+}
+
+/* The sheet is as tall as its rows. The grid sizes its scroller to the rows alone, so once a narrow page gives it a
+   sideways scroll bar the bar would take a row's room and add a second, vertical scroll. */
+.sheet-grid [data-grid-host] .tabulator .tabulator-tableholder {
+  height: auto !important;
+}
+
+/* A band's words take the band's own colour, and its empty cells lose their rules. */
+.sheet-grid [data-grid-host] .tabulator-row.row-band-category .cell,
+.sheet-grid [data-grid-host] .tabulator-row.row-band-sub .cell {
+  color: inherit;
+}
+
+.sheet-grid [data-grid-host] .tabulator-row.row-band-category .tabulator-cell,
+.sheet-grid [data-grid-host] .tabulator-row.row-band-sub .tabulator-cell {
+  border-right-color: transparent;
+}
