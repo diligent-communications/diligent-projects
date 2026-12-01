@@ -71,10 +71,10 @@ export function useStatusItems(): StatusItem[] {
 }
 
 /** The job record's item: its estimate, or the job's details before there is one. */
-export function estimateStatus(record: LocalRecord, unsavedEdit: boolean, onEstimateScreen: boolean, retry?: () => void): StatusItem {
+export function estimateStatus(record: LocalRecord, unsavedEdit: boolean, onEstimateScreen: boolean, retry?: () => void, jobPage = false): StatusItem {
   const detail = `${draftStatusText(record)}. ${screenStatusText(record, unsavedEdit, onEstimateScreen)}`;
   const state = unsavedEdit ? 'unsaved' : record.saveState;
-  const base = { key: 'estimate', name: record.snapshot.draft ? 'Estimate' : 'Job', detail, state };
+  const base = { key: 'estimate', name: !jobPage && record.snapshot.draft ? 'Estimate' : 'Job', detail, state };
   const action = retry && showLocalApiRetry(record) ? { label: 'Try the local API again', run: retry } : undefined;
   if (unsavedEdit || record.browserSaveError) return { ...base, short: 'Not saved', tone: 'attention', action };
   if (record.saveState === 'damaged') return { ...base, short: 'Store unreadable', tone: 'attention', action };
@@ -85,8 +85,9 @@ export function estimateStatus(record: LocalRecord, unsavedEdit: boolean, onEsti
 }
 
 /** The schedule's item, from its device record and the words its screen used to show under the toolbar. */
-export function scheduleStatus(record: LocalSchedule, detail: string, checkNow?: () => void): StatusItem {
+export function scheduleStatus(record: LocalSchedule, detail: string, checkNow?: () => void, cellRefusal = ''): StatusItem {
   const base = { key: 'schedule', name: 'Schedule', detail, state: record.saveState };
+  if (cellRefusal) return { ...base, detail: `${cellRefusal} ${detail}`, state: 'unsaved', short: 'Not saved', tone: 'attention' };
   switch (record.saveState) {
     case 'synced': return { ...base, short: 'Saved', tone: 'ok' };
     case 'local': return { ...base, short: 'Not sent', tone: 'busy' };

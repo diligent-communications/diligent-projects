@@ -360,41 +360,55 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
   useEffect(() => {
     const grid = gridRef.current;
     if (state !== 'ready' || !grid) return;
-    // A redraw puts the cell nodes into new places, which drops focus. Put it, and the caret, back afterwards.
-    const active = document.activeElement;
-    const remade = remadeFocus.current;
-    remadeFocus.current = null;
-    const held = active instanceof HTMLElement && rootRef.current?.contains(active) ? active : remade?.box ?? null;
-    const caret = held === remade?.box ? remade.caret : held instanceof HTMLInputElement ? [held.selectionStart, held.selectionEnd] as const : null;
-    const restore = () => {
-      if (!held || !held.isConnected || document.activeElement === held) return;
-      const now = document.activeElement;
-      if (now && now !== document.body && !rootRef.current?.contains(now)) return;
-      held.focus({ preventScroll: true });
-      if (caret && held instanceof HTMLInputElement && caret[0] !== null && caret[1] !== null) held.setSelectionRange(caret[0], caret[1]);
-    };
-    redrawing.current = true;
-    const gridRows: GridRow[] = rows.map((row) => ({
-      key: row.key,
-      kind: 'row',
-      id: row.key,
-      values: row.values,
-      className: row.className ?? '',
-      nodes: Object.fromEntries(columns.map((column) => [column.key, [container(row.key, column.key)]])),
-    }));
-    void within(grid.render({ [SECTION]: gridRows }, { kind: gridRows.length ? 'loaded' : 'loaded-empty' }), GRID_START_LIMIT).then((drawn) => {
-      restore();
-      redrawing.current = false;
-      if (drawn !== true && gridRef.current === grid) {
-        gridRef.current = null;
-        try {
-          grid.destroy();
-        } catch {
-          // Already ended.
-        }
-        setState('failed');
-      }
+    // React can commit a cell edit during a native click. Give the grid's
+    // delegated event handlers time to finish before replacing their rows.
+    const frame = window.requestAnimationFrame(() => {
+      if (gridRef.current === grid) renderRows();
     });
+    return () => window.cancelAnimationFrame(frame);
+
+    function renderRows() {
+      if (!grid) return;
+      const page = rootRef.current?.closest('.app-shell');
+      const scrollTop = page?.scrollTop;
+      // A redraw puts the cell nodes into new places, which drops focus. Put it, and the caret, back afterwards.
+      const active = document.activeElement;
+      const remade = remadeFocus.current;
+      remadeFocus.current = null;
+      const held = active instanceof HTMLElement && rootRef.current?.contains(active) ? active : remade?.box ?? null;
+      const caret = held === remade?.box ? remade.caret : held instanceof HTMLInputElement ? [held.selectionStart, held.selectionEnd] as const : null;
+      const restore = () => {
+        if (!held || !held.isConnected || document.activeElement === held) return;
+        const now = document.activeElement;
+        if (now && now !== document.body && !rootRef.current?.contains(now)) return;
+        held.focus({ preventScroll: true });
+        if (caret && held instanceof HTMLInputElement && caret[0] !== null && caret[1] !== null) held.setSelectionRange(caret[0], caret[1]);
+      };
+      redrawing.current = true;
+      const gridRows: GridRow[] = rows.map((row) => ({
+        key: row.key,
+        kind: 'row',
+        id: row.key,
+        values: row.values,
+        className: row.className ?? '',
+        nodes: Object.fromEntries(columns.map((column) => [column.key, [container(row.key, column.key)]])),
+      }));
+      void within(grid.render({ [SECTION]: gridRows }, { kind: gridRows.length ? 'loaded' : 'loaded-empty' }), GRID_START_LIMIT).then((drawn) => {
+        if (gridRef.current !== grid) return;
+        restore();
+        if (page && scrollTop !== undefined && page.scrollTop !== scrollTop) page.scrollTop = scrollTop;
+        redrawing.current = false;
+        if (drawn !== true) {
+          gridRef.current = null;
+          try {
+            grid.destroy();
+          } catch {
+            // Already ended.
+          }
+          setState('failed');
+        }
+      });
+    }
   }, [state, signature, made]);
 
   return (

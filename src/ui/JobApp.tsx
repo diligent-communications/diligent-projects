@@ -729,13 +729,14 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
 
   // The job record's save state goes to the status footer, on every screen; it is no longer a line at the top.
   const onEstimateScreen = screen === 'estimate';
+  const jobPage = screen === 'job';
   const amountLocked = estimateLock?.locked === true;
   const lockLabel = amountLocked ? 'Accepted estimate' : estimateLock ? 'Unlocked working copy' : 'Acceptance status unavailable';
   // The job record's item shows on the screens that show that record: the Job page, Estimate and Preview.
   const jobRecordOpen = screen === 'job' || screen === 'estimate' || screen === 'preview';
   useEffect(() => {
     if (!record || !jobRecordOpen) return;
-    const status = estimateStatus(record, unsavedEdit, onEstimateScreen, retrySync);
+    const status = estimateStatus(record, !jobPage && unsavedEdit, onEstimateScreen, retrySync, jobPage);
     setStatusItem(onEstimateScreen && hasEstimate
       ? { ...status, short: `${lockLabel} · ${status.short}`, detail: `${lockLabel}. ${status.detail}` }
       : status);

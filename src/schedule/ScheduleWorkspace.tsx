@@ -263,8 +263,9 @@ export function ScheduleWorkspace({
   // The save state is the status footer's Schedule item, not a line on the page. It stays after the screen closes,
   // with no action: sync runs only while this screen is open.
   const checkNow = transport ? () => void controller.current?.checkNow({ takeOverSending: true }) : undefined;
+  const [cellRefusal, setCellRefusal] = useState('');
   useEffect(() => {
-    if (record && saveText) setStatusItem(scheduleStatus(record, saveText, checkNow));
+    if (record && saveText) setStatusItem(scheduleStatus(record, saveText, checkNow, cellRefusal));
     else removeStatusItem('schedule');
     setTabCount(`schedule:${jobId}`, record ? needsConfirmation(record.document).length : null);
   });
@@ -297,6 +298,7 @@ export function ScheduleWorkspace({
       saveText={saveText}
       syncPanel={panel}
       onEdit={onEdit}
+      onRefusal={setCellRefusal}
       onStart={onStart}
       missing={record || knownEmpty ? 'none' : 'unknown'}
       checking={checking}
