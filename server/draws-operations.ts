@@ -69,6 +69,10 @@ const drawsRefusals: Record<string, number> = {
   unknown_document: 404,
   book_exists: 409,
   draw_already_issued: 409,
+  draw_issued_locked: 409,
+  final_draw_exists: 409,
+  final_draw_issued: 409,
+  final_other_drafts_open: 409,
   bill_already_attached: 409,
   duplicate_bill: 409,
   draw_exists: 409,
@@ -101,7 +105,12 @@ const drawsRefusals: Record<string, number> = {
 
 /** Turn a Draws engine refusal into an operation refusal; anything else is thrown as it is. */
 function drawsFailure(error: unknown): never {
-  if (error instanceof DrawsError) throw new DrawsRefusal(error.code, messageForCode(error.code), Object.keys(error.details).length > 0 ? error.details : undefined);
+  if (error instanceof DrawsError) {
+    const message = error.code === 'final_other_drafts_open' && Array.isArray(error.details.drawIds)
+      ? `Issue or delete these drafts before issuing the Final Draw: ${error.details.drawIds.join(', ')}.`
+      : messageForCode(error.code);
+    throw new DrawsRefusal(error.code, message, Object.keys(error.details).length > 0 ? error.details : undefined);
+  }
   throw error;
 }
 
@@ -353,6 +362,7 @@ export function decodeBillDocument(encoded: string): Uint8Array {
 const commandInputs: Record<DrawCommandType, { properties: Record<string, FieldSchema>; required?: string[] }> = {
   create_draft: { properties: { drawId: drawIdField } },
   remove_draft: { properties: { drawId: drawIdField } },
+  mark_draw_final: { properties: { drawId: drawIdField, final: { type: 'boolean', description: 'True marks this draft Final; false unmarks it.' } } },
   set_tax_rate: { properties: { drawId: drawIdField, taxRateBps: bps('Tax rate in basis points (825 = 8.25%). 0 is a deliberate no-tax choice; null means not chosen and blocks issue.', 10000, true) } },
   set_line_amount: { properties: { drawId: drawIdField, lineId: lineIdField, currentCents: cents('Amount billed on this line in this Draw, in cents. 0 leaves it unbilled.') } },
   apply_percent_complete: {
@@ -458,8 +468,9 @@ const commandInputs: Record<DrawCommandType, { properties: Record<string, FieldS
 };
 
 const commandText: Record<DrawCommandType, { title: string; description: string; app: string }> = {
-  create_draft: { title: 'Start a draft Draw', description: 'Start a draft Draw with every line at $0.', app: 'Draws: New draft in the header line' },
+  create_draft: { title: 'Start a draft Draw', description: 'Start a draft Draw with every line at $0. Refused while a Final Draw is issued.', app: 'Draws: New draft in the header line' },
   remove_draft: { title: 'Delete a draft Draw', description: 'Delete an unissued draft Draw and release its Contingency reservation.', app: 'Draws: Delete draft… under the totals, then confirm' },
+  mark_draw_final: { title: 'Mark or unmark a Final Draw', description: 'Set or clear the Final mark on a draft. Only one draft per job may be Final.', app: 'Agents only until the Final Draws screen controls are added' },
   set_tax_rate: { title: 'Choose the Draw tax rate', description: 'Choose the Draw tax rate in basis points (0 is a deliberate no-tax choice; null means not chosen).', app: 'Draws totals: Tax rate %' },
   set_line_amount: { title: 'Set a line amount', description: 'Set the amount billed on a line in a draft (0 leaves it unbilled). Cost-Plus limits use recorded cost plus accepted markup, with no cap at the estimate.', app: 'Draws sheet: This Draw' },
   apply_percent_complete: { title: 'Bill by percent complete', description: 'Bill a fixed-price line by percent complete: approved × percent − prior billing. Cost-Plus lines take an amount.', app: 'Draws sheet: %' },
@@ -475,12 +486,12 @@ const commandText: Record<DrawCommandType, { title: string; description: string;
   fund_contingency: { title: 'Fund Contingency', description: 'Set the approved Contingency pool amount.', app: 'Draws: the Contingency figure in the header line, then Approved Contingency' },
   add_contingency_row: { title: 'Add a Contingency charge', description: 'Add a described Contingency charge to a draft, optionally attributed to a line or cost code.', app: "Draws sheet: the Contingency band's add row (New charge, Amount, Add), or Add charge in its pane" },
   remove_contingency_row: { title: 'Remove a Contingency charge', description: 'Remove a Contingency charge from a draft.', app: 'Draws sheet: Remove on a Contingency charge, or Remove in its pane' },
-  add_change_order: { title: 'Draft a change order', description: 'Add a positive, fixed-price draft change order to this job’s register.', app: 'Draws: Change orders add row (planned in slice 3)' },
-  update_change_order: { title: 'Edit a change order', description: 'Edit a draft change order’s description, amount or attribution.', app: 'Draws: change order pane (planned in slice 3)' },
-  remove_change_order: { title: 'Remove a draft change order', description: 'Remove a draft from the change order register.', app: 'Draws: change order pane, Remove (planned in slice 3)' },
-  approve_change_order: { title: 'Record a change order approval', description: 'Record the customer’s approval, assign the next change order number and create its billable row.', app: 'Draws: change order pane, Approve… (planned in slice 3)' },
-  void_change_order: { title: 'Void an approved change order', description: 'Remove an approved change order’s billable row if it has no billing or costs. Keep its paperwork and number.', app: 'Draws: change order pane, Void… (planned in slice 3)' },
-  attach_change_order_document: { title: 'Attach a signed change order', description: 'Store the signed copy once, with a verified SHA-256 and length.', app: 'Draws: change order pane, Attach (planned in slice 3)' },
+  add_change_order: { title: 'Draft a change order', description: 'Add a positive, fixed-price draft change order to this job’s register.', app: 'Draws sheet: Change orders band, New change order, Amount, Add' },
+  update_change_order: { title: 'Edit a change order', description: 'Edit a draft change order’s description, amount or attribution.', app: 'Draws: Change order pane, draft fields' },
+  remove_change_order: { title: 'Remove a draft change order', description: 'Remove a draft from the change order register.', app: 'Draws: Change order pane, Remove' },
+  approve_change_order: { title: 'Record a change order approval', description: 'Record the customer’s approval, assign the next change order number and create its billable row.', app: 'Draws: Change order pane, Approve…' },
+  void_change_order: { title: 'Void an approved change order', description: 'Remove an approved change order’s billable row if it has no billing or costs. Keep its paperwork and number.', app: 'Draws: Change order pane, Void…' },
+  attach_change_order_document: { title: 'Attach a signed change order', description: 'Store the signed copy once, with a verified SHA-256 and length.', app: 'Draws: Change order pane, Attach' },
   register_bill: {
     title: 'Add a vendor bill',
     description: 'Add a vendor bill to the invoice lookup (synthetic feed or manual upload with its file). Duplicates by file, or by vendor and bill number ignoring case, spaces and punctuation, are refused.',
@@ -504,7 +515,7 @@ const commandText: Record<DrawCommandType, { title: string; description: string;
   issue_draw: {
     title: 'Issue a Draw and its invoice',
     description:
-      'Issue a draft and its invoice in one step: check limits and Billing first (writing nothing), give the Draw its number and freeze its packet and single charge, then issue one Billing invoice from it that takes the next number in the series and embeds the packet. A retry with the same requestId returns the same Draw and invoice number; if the invoice write was lost, that retry finishes it. The answer has invoice { invoiceId, number, status }.',
+      'Issue a draft and one numbered invoice with its frozen packet and waiver. Issuing a Final Draw requires final waiver wording and every other draft to be issued or deleted. A retry with the same requestId returns the same Draw and invoice number; if the invoice write was lost, that retry finishes it. The answer has invoice { invoiceId, number, status }.',
     app: 'Draws: Issue Draw… in the header line, then Bill to and Confirm issue under the sheet; Finish the invoice after an unfinished invoice',
   },
   reopen_draw: {
@@ -984,7 +995,7 @@ export const drawsOperations: readonly OperationDefinition[] = [
   readOperation('draws.reprint_packet', 'Reprint an issued packet', 'Reprint an issued Draw packet exactly as issued.', "Draws: an issued Draw's Invoice in the header line (its packet under the face)", { drawId: drawIdField }, (record, input) =>
     reprintPacket(record.book, input.drawId as string),
   ),
-  readOperation('draws.read_change_order_document', 'Read a signed change order', 'Read the signed copy and its bytes (base64), checked against its SHA-256.', 'Draws: change order pane, Open (planned in slice 3)', { changeOrderId: changeOrderIdField }, (record, input, context) => {
+  readOperation('draws.read_change_order_document', 'Read a signed change order', 'Read the signed copy and its bytes (base64), checked against its SHA-256.', 'Draws: Change order pane, Open', { changeOrderId: changeOrderIdField }, (record, input, context) => {
     const { changeOrderId, document } = findChangeOrder(record.book, input.changeOrderId as string);
     const missing = 'That change order’s signed copy is not stored.';
     if (!document) throw new DrawsRefusal('unknown_document', missing, { changeOrderId });

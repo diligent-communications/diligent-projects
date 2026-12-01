@@ -72,6 +72,8 @@ export type PriorIssue = { invoiceId: string | null; drawNumber: number; issueDa
 export type Draw = {
   drawId: string;
   status: 'draft' | 'issued';
+  /** Older Draws omit this mark and are progress Draws. */
+  final?: boolean;
   /** Tax rate for the customer charge. `null` blocks issue; `0` is a deliberate no-tax choice. */
   taxRateBps: number | null;
   entries: DrawLineEntry[];
@@ -250,6 +252,10 @@ export type PacketCost = {
   | { source: 'vendor_bill'; billId: string; vendorLabel: string; billNumber: string; documentSha256: string | null }
 );
 
+export type FinalBilling = { approvedCents: number; billedCents: number; varianceCents: number };
+
+export type FinalDrawTotals = Record<DrawCharge['kind'] | 'contract' | 'overall', FinalBilling>;
+
 export type DrawPacketVersion =
   | { schema: 'draw-packet/v1' }
   | {
@@ -266,6 +272,8 @@ export type DrawPacketSnapshot = DrawPacketVersion & {
   jobLabel: string;
   drawId: string;
   drawNumber: number;
+  /** Older packets omit the mark. Their stored data and digest stay as issued. */
+  final?: boolean;
   /**
    * Only on packets issued before Draw invoices (a synthetic `PREVIEW-` number). New packets carry no invoice
    * number: the Billing invoice owns it and embeds this packet. The digest covers whatever fields were stored.
@@ -295,6 +303,7 @@ export type DrawPacketSnapshot = DrawPacketVersion & {
     rows: PacketContingencyRow[];
   };
   totals: {
+    final?: FinalDrawTotals;
     /** Estimate line columns summed: approved, prior, this Draw and remaining. */
     fixedPrice: { approvedCents: number; priorCents: number; currentCents: number; remainingCents: number };
     /** Older packets omit Cost-Plus totals. */
@@ -435,6 +444,10 @@ const messages: Record<string, string> = {
   tax_rate_out_of_range: 'Enter a tax rate from 0 to 100 percent, with up to two decimals.',
   draw_issued_locked: 'This Draw is issued and cannot be changed.',
   draw_already_issued: 'This Draw was already issued.',
+  final_draw_exists: 'Another draft is already marked Final. Unmark it first.',
+  final_other_drafts_open: 'Issue or delete the other drafts before issuing the Final Draw.',
+  final_draw_issued: 'Void the Final Draw’s invoice and reopen the Draw before starting another draft.',
+  waiver_text_missing: 'Enter Final waiver wording in Settings before issuing the Final Draw.',
   draw_not_issued: 'This Draw has not been issued yet, so there is no issued packet or invoice.',
   later_draw_issued: 'A later Draw is issued on this job. Only the latest issued Draw can be voided and reopened.',
   invoice_not_void: 'Void this Draw’s invoice (with a reason) before reopening the Draw.',

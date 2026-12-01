@@ -959,6 +959,32 @@ function voidInvoice(store: DrawsStore, invoiceId: string, requestId: string) {
   return billing(store, 'billing.void_invoice', { invoiceId, baseRevision: invoiceRevision(store, invoiceId), requestId, reason: 'Synthetic correction' });
 }
 
+test('blank final wording refuses issue before either store writes; blank progress wording permits issue', () => {
+  const store = seeded();
+  const billingStore = billingStoreFor(jobStoreOf(store));
+  for (const drawId of ['progress', 'final']) {
+    ok(write(store, 'draws.create_draft', { drawId }));
+    ok(write(store, 'draws.set_tax_rate', { drawId, taxRateBps: 0 }));
+    ok(write(store, 'draws.set_line_amount', { drawId, lineId: 'ln-foundation', currentCents: 100 }));
+  }
+  const progress = invoiceOf(write(store, 'draws.issue_draw', { drawId: 'progress' }));
+  assert.equal(progress.number, 'INV-0001');
+  assert.equal('waiver' in reprint(store, progress.invoiceId).face, false);
+  const beforeMark = store.read('job-synthetic-1')?.revision;
+  failure(write(store, 'draws.mark_draw_final', { drawId: 'final', final: 'true' }), 400, 'invalid_input');
+  assert.equal(store.read('job-synthetic-1')?.revision, beforeMark);
+  ok(write(store, 'draws.mark_draw_final', { drawId: 'final', final: true }));
+  ok(billing(store, 'billing.update_settings', { baseRevision: 1, requestId: 'progress-only', waivers: { progressText: 'Synthetic progress.', finalText: ' \n ' } }));
+  const beforeDraws = store.read('job-synthetic-1');
+  const beforeBilling = billingStore.read();
+  const issue = { drawId: 'final', requestId: 'final-once' };
+  failure(write(store, 'draws.issue_draw', issue), 422, 'waiver_text_missing');
+  assert.deepEqual(store.read('job-synthetic-1'), beforeDraws);
+  assert.deepEqual(billingStore.read(), beforeBilling);
+  ok(billing(store, 'billing.update_settings', { baseRevision: 2, requestId: 'final-text', waivers: { finalText: 'Synthetic final for {amount}.' } }));
+  assert.equal(invoiceOf(write(store, 'draws.issue_draw', issue)).number, 'INV-0002');
+});
+
 test('reaccept protects a billed line after its invoice is voided and its reopened Draw is deleted', () => {
   const directory = mkdtempSync(join(tmpdir(), 'draws-accept-void-'));
   directories.push(directory);

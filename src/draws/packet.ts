@@ -6,13 +6,14 @@ import {
   issueBlockers,
   issuedDraws,
   lineCeilingCents,
+  otherDraftIds,
   priorBilledCents,
   recordedCostCents,
 } from './engine.ts';
 import {
   checkedAdd, checkedSum, checkIssueDate, DrawsError, formatMoney, localBusinessDate,
   type Actor, type DrawBook, type DrawPacketSnapshot, type DrawPacketVersion, type PacketChangeOrder, type PacketCost,
-  type PacketCostPlusLine, type PacketGroup,
+  type FinalBilling, type PacketCostPlusLine, type PacketGroup,
 } from './model.ts';
 
 export { checkedAdd, checkedSum };
@@ -168,6 +169,15 @@ export function packetIssueDateText(packet: Pick<DrawPacketView, 'issueDate'>): 
   return packet.issueDate ? `Issued ${packet.issueDate}` : 'Not issued';
 }
 
+export function formatVariance(cents: number): string {
+  const sign = cents < 0 ? '−' : cents > 0 ? '+' : '';
+  return sign + formatMoney(Math.abs(cents));
+}
+
+function finalBilling(approvedCents: number, billedCents: number): FinalBilling {
+  return { approvedCents, billedCents, varianceCents: billedCents - approvedCents };
+}
+
 /**
  * The one packet builder. Issue freezes its result; the draft preview shows the same figures before
  * issue, so the owner checks exactly what the customer will see.
@@ -243,11 +253,21 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
     priorCents: checkedSum(costPlus.map((line) => line.priorCents)),
     currentCents: checkedSum(costPlus.map((line) => line.currentCents)),
   };
-  const contractCents = checkedAdd(fixedPrice.approvedCents, checkedSum(changeOrders.map((order) => order.approvedCents)), funded);
-  const contractPriorCents = checkedAdd(fixedPrice.priorCents, checkedSum(changeOrders.map((order) => order.priorCents)), priorIssuedContingency);
+  const changeOrderApprovedCents = checkedSum(changeOrders.map((order) => order.approvedCents));
+  const changeOrderPriorCents = checkedSum(changeOrders.map((order) => order.priorCents));
+  const contractCents = checkedAdd(fixedPrice.approvedCents, changeOrderApprovedCents, funded);
+  const contractPriorCents = checkedAdd(fixedPrice.priorCents, changeOrderPriorCents, priorIssuedContingency);
   const priorBilled = checkedAdd(contractPriorCents, costPlusTotals.priorCents);
   const billedToDate = checkedAdd(priorBilled, totals.subtotalCents);
   const contractBilledCents = checkedAdd(contractPriorCents, totals.subtotalCents - costPlusTotals.currentCents);
+  const final = draw.final ? {
+    'fixed-price': finalBilling(fixedPrice.approvedCents, checkedAdd(fixedPrice.priorCents, fixedPrice.currentCents)),
+    'cost-plus': finalBilling(costPlusTotals.estimateCents, checkedAdd(costPlusTotals.priorCents, costPlusTotals.currentCents)),
+    'change-orders': finalBilling(changeOrderApprovedCents, checkedAdd(changeOrderPriorCents, checkedSum(changeOrders.map((order) => order.currentCents)))),
+    contingency: finalBilling(funded, checkedAdd(priorIssuedContingency, totals.contingencyCents)),
+    contract: finalBilling(contractCents, contractBilledCents),
+    overall: finalBilling(checkedAdd(contractCents, costPlusTotals.estimateCents), billedToDate),
+  } : undefined;
   return {
     schema: 'draw-packet/v2',
     jobId: book.jobId,
@@ -255,6 +275,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
     jobLabel: book.jobLabel,
     drawId,
     drawNumber: meta.drawNumber,
+    ...(final ? { final: true } : {}),
     chargeId: meta.chargeId,
     issuedAt: meta.issuedAt,
     issueDate: meta.issueDate,
@@ -282,6 +303,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
       })),
     },
     totals: {
+      ...(final ? { final } : {}),
       fixedPrice,
       costPlus: costPlusTotals,
       contractCents,
@@ -356,6 +378,9 @@ export function issueDraw(book: DrawBook, request: IssueRequest): DrawBook {
   const draw = findDraw(book, request.drawId);
   if (draw.status === 'issued') throw new DrawsError('draw_already_issued', { drawId: request.drawId, chargeId: draw.issue?.chargeId });
   const blockers = issueBlockers(book, request.drawId);
+  if (blockers.includes('final_other_drafts_open')) {
+    throw new DrawsError('final_other_drafts_open', { blockers, drawIds: otherDraftIds(book, request.drawId) });
+  }
   if (blockers.length > 0) throw new DrawsError(blockers[0] ?? 'issue_blocked', { blockers });
   const drawNumber = issuedDraws(book).length + 1;
   const issueDate = checkIssueDate(request.issueDate ?? localBusinessDate(request.issuedAt), request.issuedAt);

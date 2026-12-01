@@ -6,24 +6,51 @@
  * `supporting` prints it under a Draw invoice: one heading ("Progress Draw N, supporting packet") and no wording that
  * implies a payment balance, because the invoice above it carries the charge.
  */
-import { checkedSum, drawChargeLabels, formatMoney, formatRate } from './model.ts';
-import { approvedContingencyText, packetIssueDateText, remainingContingencyText, type DrawPacketView } from './packet.ts';
+import { checkedAdd, checkedSum, drawChargeLabels, formatMoney, formatRate, type FinalBilling } from './model.ts';
+import { approvedContingencyText, formatVariance, packetIssueDateText, remainingContingencyText, type DrawPacketView } from './packet.ts';
+
+function BillingHeadings({ final }: { final: boolean }) {
+  return final ? <>
+    <th scope="col" className="draws-num">Total billed</th>
+    <th scope="col" className="draws-num">Variance</th>
+  </> : <th scope="col" className="draws-num">Remaining</th>;
+}
+
+function CloseoutCells({ approved, prior, current }: { approved: number; prior: number; current: number }) {
+  const billed = checkedAdd(prior, current);
+  return <>
+    <td className="draws-num" data-label="Total billed">{formatMoney(billed)}</td>
+    <td className="draws-num" data-label="Variance">{formatVariance(billed - approved)}</td>
+  </>;
+}
+
+function CloseoutRows({ total, funded = true }: { total: FinalBilling; funded?: boolean }) {
+  return <>
+    <div><dt>Total billed</dt><dd>{formatMoney(total.billedCents)}</dd></div>
+    <div className="is-total"><dt>Variance</dt><dd>{funded ? formatVariance(total.varianceCents) : '—'}</dd></div>
+  </>;
+}
 
 export function DrawPacket({ packet, preview = false, supporting = false }: { packet: DrawPacketView; preview?: boolean; supporting?: boolean }) {
   const { totals, contingency } = packet;
+  const final = packet.final ? totals.final : undefined;
   const costPlus = packet.schema === 'draw-packet/v2' ? packet.costPlus ?? [] : [];
   const costs = packet.schema === 'draw-packet/v2' ? packet.costs ?? [] : [];
   const pricingLabel = packet.schema === 'draw-packet/v2' && packet.pricing === 'cost_plus' ? ' · Cost-Plus' : '';
+  const changeOrderCurrent = final && packet.schema === 'draw-packet/v2'
+    ? checkedSum(packet.changeOrders.map((order) => order.currentCents)) : 0;
   return (
     <article className={`draw-packet${preview ? ' is-preview' : ''}`} data-digest={packet.digest ?? undefined}>
       {preview ? (
         <p className="packet-preview-badge" role="note">
-          Draft preview — not yet issued. Nothing here is final until the Draw is issued.
+          {final ? 'Draft preview' : 'Draft preview — not yet issued. Nothing here is final until the Draw is issued.'}
         </p>
       ) : null}
       <header className="draw-packet-head">
         <div>
-          {supporting ? (
+          {final ? (
+            <h2>Final Draw {packet.drawNumber}{pricingLabel}</h2>
+          ) : supporting ? (
             <h2>Progress Draw {packet.drawNumber}, supporting packet{pricingLabel}</h2>
           ) : (
             <>
@@ -61,20 +88,27 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
           </div>
           <div>
             <dt>Billed on earlier Draws (before tax)</dt>
-            <dd>{formatMoney(totals.priorBilledBeforeTaxCents)}</dd>
+            <dd>{formatMoney(totals.priorBilledBeforeTaxCents - (final ? totals.costPlus?.priorCents ?? 0 : 0))}</dd>
           </div>
           <div>
             <dt>This Draw (before tax)</dt>
-            <dd>{formatMoney(totals.subtotalCents)}</dd>
+            <dd>{formatMoney(totals.subtotalCents - (final ? totals.costPlus?.currentCents ?? 0 : 0))}</dd>
           </div>
-          <div>
-            <dt>Billed to date (before tax)</dt>
-            <dd>{formatMoney(totals.billedToDateBeforeTaxCents)}</dd>
-          </div>
-          <div className="is-total">
-            <dt>{supporting ? 'Contract left to bill before tax' : 'Contract balance before tax'}</dt>
-            <dd data-balance-cents={totals.balanceBeforeTaxCents}>{formatMoney(totals.balanceBeforeTaxCents)}</dd>
-          </div>
+          {final ? <CloseoutRows total={final.contract} /> : <>
+            <div>
+              <dt>Billed to date (before tax)</dt>
+              <dd>{formatMoney(totals.billedToDateBeforeTaxCents)}</dd>
+            </div>
+            <div className="is-total">
+              <dt>{supporting ? 'Contract left to bill before tax' : 'Contract balance before tax'}</dt>
+              <dd data-balance-cents={totals.balanceBeforeTaxCents}>{formatMoney(totals.balanceBeforeTaxCents)}</dd>
+            </div>
+          </>}
+          {final && costPlus.length > 0 ? <>
+            <div><dt>Overall approved and estimated</dt><dd>{formatMoney(final.overall.approvedCents)}</dd></div>
+            <div><dt>Overall total billed</dt><dd>{formatMoney(final.overall.billedCents)}</dd></div>
+            <div className="is-total"><dt>Overall variance</dt><dd>{formatVariance(final.overall.varianceCents)}</dd></div>
+          </> : null}
         </dl>
       </section>
 
@@ -87,13 +121,13 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
               <th scope="col" className="draws-num">Approved</th>
               <th scope="col" className="draws-num">Prior</th>
               <th scope="col" className="draws-num">This Draw</th>
-              <th scope="col" className="draws-num">Remaining</th>
+              <BillingHeadings final={!!final} />
             </tr>
           </thead>
           {packet.groups.map((group) => (
             <tbody key={group.categoryId}>
               <tr className="draws-category-row">
-                <th scope="colgroup" colSpan={5}>
+                <th scope="colgroup" colSpan={final ? 6 : 5}>
                   {group.heading}
                 </th>
               </tr>
@@ -105,7 +139,8 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
                   <td className="draws-num" data-label="Approved">{formatMoney(line.approvedCents)}</td>
                   <td className="draws-num" data-label="Prior">{formatMoney(line.priorCents)}</td>
                   <td className="draws-num" data-label="This Draw">{formatMoney(line.currentCents)}</td>
-                  <td className="draws-num" data-label="Remaining">{formatMoney(line.remainingCents)}</td>
+                  {final ? <CloseoutCells approved={line.approvedCents} prior={line.priorCents} current={line.currentCents} />
+                    : <td className="draws-num" data-label="Remaining">{formatMoney(line.remainingCents)}</td>}
                 </tr>
               ))}
             </tbody>
@@ -118,7 +153,8 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
               <td className="draws-num" data-label="Approved">{formatMoney(totals.fixedPrice.approvedCents)}</td>
               <td className="draws-num" data-label="Prior">{formatMoney(totals.fixedPrice.priorCents)}</td>
               <td className="draws-num" data-label="This Draw">{formatMoney(totals.fixedPrice.currentCents)}</td>
-              <td className="draws-num" data-label="Remaining">{formatMoney(totals.fixedPrice.remainingCents)}</td>
+              {final ? <CloseoutCells approved={totals.fixedPrice.approvedCents} prior={totals.fixedPrice.priorCents} current={totals.fixedPrice.currentCents} />
+                : <td className="draws-num" data-label="Remaining">{formatMoney(totals.fixedPrice.remainingCents)}</td>}
             </tr>
           </tfoot>
         </table>
@@ -132,10 +168,13 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
               <tr>
                 <th scope="col" className="col-item">Item</th>
                 <th scope="col" className="draws-num">Estimate</th>
-                <th scope="col" className="draws-num">Cost to date</th>
-                <th scope="col" className="draws-num">Markup</th>
+                {final ? null : <>
+                  <th scope="col" className="draws-num">Cost to date</th>
+                  <th scope="col" className="draws-num">Markup</th>
+                </>}
                 <th scope="col" className="draws-num">Prior</th>
                 <th scope="col" className="draws-num">This Draw</th>
+                {final ? <BillingHeadings final /> : null}
               </tr>
             </thead>
             <tbody>
@@ -143,13 +182,25 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
                 <tr key={line.lineId} className="draws-line-row" data-line-id={line.lineId}>
                   <th scope="row" className="col-item" data-label="Item">{line.label}</th>
                   <td className="draws-num" data-label="Estimate">{formatMoney(line.estimateCents)}</td>
-                  <td className="draws-num" data-label="Cost to date">{formatMoney(line.costToDateCents)}</td>
-                  <td className="draws-num" data-label="Markup">{formatRate(line.markupBps)}</td>
+                  {final ? null : <>
+                    <td className="draws-num" data-label="Cost to date">{formatMoney(line.costToDateCents)}</td>
+                    <td className="draws-num" data-label="Markup">{formatRate(line.markupBps)}</td>
+                  </>}
                   <td className="draws-num" data-label="Prior">{formatMoney(line.priorCents)}</td>
                   <td className="draws-num" data-label="This Draw">{formatMoney(line.currentCents)}</td>
+                  {final ? <CloseoutCells approved={line.estimateCents} prior={line.priorCents} current={line.currentCents} /> : null}
                 </tr>
               ))}
             </tbody>
+            {final && totals.costPlus ? (
+              <tfoot><tr className="draws-line-row is-total">
+                <th scope="row" className="col-item" data-label="Item">Cost-Plus total</th>
+                <td className="draws-num" data-label="Estimate">{formatMoney(totals.costPlus.estimateCents)}</td>
+                <td className="draws-num" data-label="Prior">{formatMoney(totals.costPlus.priorCents)}</td>
+                <td className="draws-num" data-label="This Draw">{formatMoney(totals.costPlus.currentCents)}</td>
+                <CloseoutCells approved={totals.costPlus.estimateCents} prior={totals.costPlus.priorCents} current={totals.costPlus.currentCents} />
+              </tr></tfoot>
+            ) : null}
           </table>
         </section>
       ) : null}
@@ -197,7 +248,7 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
                 <th scope="col" className="draws-num">Approved</th>
                 <th scope="col" className="draws-num">Prior</th>
                 <th scope="col" className="draws-num">This Draw</th>
-                <th scope="col" className="draws-num">Remaining</th>
+                <BillingHeadings final={!!final} />
               </tr>
             </thead>
             <tbody>
@@ -211,10 +262,21 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
                   <td className="draws-num" data-label="Approved">{formatMoney(order.approvedCents)}</td>
                   <td className="draws-num" data-label="Prior">{formatMoney(order.priorCents)}</td>
                   <td className="draws-num" data-label="This Draw">{formatMoney(order.currentCents)}</td>
-                  <td className="draws-num" data-label="Remaining">{formatMoney(order.remainingCents)}</td>
+                  {final ? <CloseoutCells approved={order.approvedCents} prior={order.priorCents} current={order.currentCents} />
+                    : <td className="draws-num" data-label="Remaining">{formatMoney(order.remainingCents)}</td>}
                 </tr>
               ))}
             </tbody>
+            {final ? (
+              <tfoot><tr className="draws-line-row is-total">
+                <th scope="row" className="col-item" data-label="Item">Change orders total</th>
+                <td className="draws-num" data-label="Approved">{formatMoney(final['change-orders'].approvedCents)}</td>
+                <td className="draws-num" data-label="Prior">{formatMoney(final['change-orders'].billedCents - changeOrderCurrent)}</td>
+                <td className="draws-num" data-label="This Draw">{formatMoney(changeOrderCurrent)}</td>
+                <td className="draws-num" data-label="Total billed">{formatMoney(final['change-orders'].billedCents)}</td>
+                <td className="draws-num" data-label="Variance">{formatVariance(final['change-orders'].varianceCents)}</td>
+              </tr></tfoot>
+            ) : null}
           </table>
         </div>
       ) : null}
@@ -250,10 +312,10 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
             <dt>This Draw</dt>
             <dd>{formatMoney(contingency.currentCents)}</dd>
           </div>
-          <div className="is-total">
+          {final ? <CloseoutRows total={final.contingency} funded={packet.poolFunded !== false} /> : <div className="is-total">
             <dt>Remaining after this Draw</dt>
             <dd>{remainingContingencyText(packet)}</dd>
-          </div>
+          </div>}
         </dl>
       </section>
 

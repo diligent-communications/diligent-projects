@@ -13,6 +13,8 @@ import { resolveDrawId } from '../draws/client.ts';
 import { applyDrawCommand } from '../draws/commands.ts';
 import { issueBlockers } from '../draws/engine.ts';
 import { syntheticDrawBook } from '../draws/fixtures.ts';
+import { buildDrawFace } from './engine.ts';
+import { buildDrawWaiver, defaultWaivers } from './waiver.ts';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 let vite: ViteDevServer;
@@ -190,6 +192,44 @@ test('a frozen waiver follows the supporting packet and carries VOID on a void r
   const html = renderToStaticMarkup(createElement(InvoiceFace, { face: printableFromFrozen(face), voided: true }));
   assert.match(html, /class="invoice-packet".*class="invoice-waiver".*data-waiver-void-mark="">VOID/s);
   assert.match(text(html), /Amount \$13,044\.13 Through date .* Sample Signer Signature Date/);
+});
+
+test('a Final Draw invoice prints the close-out columns and conditional final waiver', async () => {
+  const { InvoiceFace, printableFromFrozen } = await load<FaceModule>('/src/billing/InvoiceFace.tsx');
+  const { forText } = await load<DisplayModule>('/src/billing/display.ts');
+  const fixture = syntheticDrawBook();
+  const costPlus = fixture.lines[1]!;
+  costPlus.pricing = 'cost_plus';
+  costPlus.approvedCents = 1000;
+  const drawId = 'final';
+  const requests = [
+    { type: 'create_draft', drawId },
+    { type: 'set_tax_rate', drawId, taxRateBps: 0 },
+    { type: 'set_line_amount', drawId, lineId: 'ln-foundation', currentCents: 995_000 },
+    { type: 'set_manual_cost', lineId: costPlus.lineId, manualCostCents: 1000 },
+    { type: 'set_line_amount', drawId, lineId: costPlus.lineId, currentCents: 1100 },
+    { type: 'mark_draw_final', drawId, final: true },
+    { type: 'issue_draw', drawId, issueDate: '2026-11-30' },
+  ] as const;
+  const book = requests.reduce((current, command) => applyDrawCommand(current, command, {
+    actor: { kind: 'person' }, now: '2026-11-30T12:00:00Z', chargeId: 'synthetic-charge', requestId: 'synthetic-issue',
+  }), fixture);
+  const face = buildDrawFace({
+    number: 'SYN-0103', seller, billTo: { customerId: null, name: 'Synthetic Customer', billingAddress: '' },
+    packet: book.draws[0]!.issue!.snapshot, replacesNumber: null,
+  });
+  face.waiver = buildDrawWaiver(face, { ...defaultWaivers, finalText: 'Synthetic final wording for {amount}.' });
+  const html = renderToStaticMarkup(createElement(InvoiceFace, { face: printableFromFrozen(face) }));
+  const body = text(html);
+  assert.match(body, /Job site 100 Synthetic Street job-synthetic-1 Final Draw 1/);
+  assert.match(html, /<h2>Final Draw 1<\/h2>/);
+  assert.match(body, /Item Approved Prior This Draw Total billed Variance/);
+  assert.match(body, /Item Estimate Prior This Draw Total billed Variance/);
+  assert.match(body, /Foundation \$10,000\.00 \$0\.00 \$9,950\.00 \$9,950\.00 −\$50\.00/);
+  assert.match(body, /Wall framing \$10\.00 \$0\.00 \$11\.00 \$11\.00 \+\$1\.00/);
+  assert.match(body, /Conditional Final Waiver Synthetic final wording for \$9,961\.00\./);
+  assert.doesNotMatch(body, /remaining|left to bill|payments?|amount due|balance/i);
+  assert.equal(forText({ kind: 'draw', jobId: book.jobId, drawNumber: 1, final: true }), `Final Draw 1 · ${book.jobId}`);
 });
 
 type DisplayModule = typeof import('./display.ts');

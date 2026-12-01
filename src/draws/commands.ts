@@ -5,6 +5,7 @@ import {
   createDraft,
   fundContingency,
   markLineDone,
+  markDrawFinal,
   removeContingencyRow,
   removeDraft,
   renameLine,
@@ -47,6 +48,7 @@ import {
 export type DrawCommand =
   | { type: 'create_draft'; drawId: string }
   | { type: 'remove_draft'; drawId: string }
+  | { type: 'mark_draw_final'; drawId: string; final: boolean }
   | { type: 'set_tax_rate'; drawId: string; taxRateBps: number | null }
   | { type: 'set_line_amount'; drawId: string; lineId: string; currentCents: number }
   | { type: 'apply_percent_complete'; drawId: string; lineId: string; percentCompleteBps: number }
@@ -85,6 +87,7 @@ export type DrawCommandType = DrawCommand['type'];
 export const drawCommandTypes: readonly DrawCommandType[] = [
   'create_draft',
   'remove_draft',
+  'mark_draw_final',
   'set_tax_rate',
   'set_line_amount',
   'apply_percent_complete',
@@ -140,6 +143,8 @@ function applyUnchecked(book: DrawBook, command: DrawCommand, context: CommandCo
       return createDraft(book, command.drawId);
     case 'remove_draft':
       return removeDraft(book, command.drawId);
+    case 'mark_draw_final':
+      return markDrawFinal(book, command.drawId, command.final);
     case 'set_tax_rate':
       return setTaxRate(book, command.drawId, command.taxRateBps);
     case 'set_line_amount':
@@ -217,6 +222,7 @@ export function parseDrawCommand(value: unknown): DrawCommand {
   const strings: Record<string, string[]> = {
     create_draft: ['drawId'],
     remove_draft: ['drawId'],
+    mark_draw_final: ['drawId'],
     set_tax_rate: ['drawId'],
     set_line_amount: ['drawId', 'lineId'],
     apply_percent_complete: ['drawId', 'lineId'],
@@ -261,6 +267,7 @@ export function parseDrawCommand(value: unknown): DrawCommand {
     }
   }
   if (type === 'mark_line_done' && typeof record.done !== 'boolean') throw new DrawsError('command_field_invalid', { field: 'done' });
+  if (type === 'mark_draw_final' && typeof record.final !== 'boolean') throw new DrawsError('command_field_invalid', { field: 'final' });
   if (type === 'issue_draw' && record.issueDate !== undefined && typeof record.issueDate !== 'string') throw new DrawsError('command_field_invalid', { field: 'issueDate' });
   if (type === 'issue_draw' && record.billToCustomerId !== undefined && typeof record.billToCustomerId !== 'string') throw new DrawsError('command_field_invalid', { field: 'billToCustomerId' });
   if (type === 'add_contingency_row' && (!record.row || typeof record.row !== 'object')) {

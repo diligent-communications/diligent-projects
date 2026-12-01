@@ -67,7 +67,10 @@ export function fingerprintText(digest: string): string {
 }
 
 /** What the register's For column says: "Draw 2 · SYN-JOB-1" for a Draw invoice, the job reference for a standalone one. */
-export function forText(row: { kind: InvoiceKind; jobId: string | null; drawNumber?: number | null }): string {
-  if (row.kind === 'draw' && row.drawNumber != null) return row.jobId ? `Draw ${row.drawNumber} · ${row.jobId}` : `Draw ${row.drawNumber}`;
+export function forText(row: { kind: InvoiceKind; jobId: string | null; drawNumber?: number | null; final?: boolean }): string {
+  if (row.kind === 'draw' && row.drawNumber != null) {
+    const draw = `${row.final ? 'Final Draw' : 'Draw'} ${row.drawNumber}`;
+    return row.jobId ? `${draw} · ${row.jobId}` : draw;
+  }
   return row.jobId ?? '';
 }

@@ -1,7 +1,7 @@
 /**
  * Draw invoices: the one place that reads both the Draws store and the Billing store.
  *
- * Issuing a progress Draw issues one numbered invoice with the frozen Draw packet behind it, in one operation
+ * Issuing a Draw issues one numbered invoice with the frozen Draw packet behind it, in one operation
  * (`draws.issue_draw`), as two store writes in a fixed order: the Draw is saved first (it is the origin), then the
  * invoice is issued from that frozen Draw under an ID derived from the job, Draw and issue request. A retry of the
  * same request derives the same ID and finds the invoice; the start-up catch-up finishes any issue whose invoice
@@ -13,7 +13,7 @@ import { buildDrawFace, faceDigest } from '../src/billing/engine.ts';
 import { buildDrawWaiver } from '../src/billing/waiver.ts';
 import { BillingError, billingMessage, type Invoice, type InvoiceStatus } from '../src/billing/model.ts';
 import { findDraw, latestIssuedDraw } from '../src/draws/engine.ts';
-import type { Draw, DrawBook } from '../src/draws/model.ts';
+import { messageForCode, type Draw, type DrawBook } from '../src/draws/model.ts';
 import { OperationFailure } from './catalog.ts';
 import { allocateInvoiceNumber, nextNumberHolder, type BillingDatabase, type BillingStore } from './billing-store.ts';
 import { ownValue, type DrawsStore } from './draws-store.ts';
@@ -47,6 +47,12 @@ function fact(database: BillingDatabase, invoiceId: string): DrawInvoiceFact {
 // ---------------------------------------------------------------------------------------------------------------
 // Issue
 
+function requireFinalWaiverText(database: BillingDatabase, final: boolean | undefined) {
+  if (final && !database.settings.waivers.finalText.trim()) {
+    throw new OperationFailure('waiver_text_missing', messageForCode('waiver_text_missing'), { kind: 'conditional_final' });
+  }
+}
+
 /**
  * Check first and write nothing: everything that would stop the invoice once the Draw is saved. A replayed request
  * skips this (it only finishes what it started), and so does a Draw that is not a draft (Draws refuses that itself).
@@ -57,6 +63,7 @@ export function checkDrawIssue(billing: BillingStore, draws: DrawsStore, input: 
   const draw = record.book.draws.find((item) => item.drawId === input.drawId);
   if (!draw || draw.status !== 'draft') return;
   const database = billing.read();
+  requireFinalWaiverText(database, draw.final);
   if (input.billToCustomerId !== undefined && !ownValue(database.customers, input.billToCustomerId)) {
     throw new OperationFailure('unknown_customer', `No Billing customer has the ID ${input.billToCustomerId}. Nothing was issued.`, { customerId: input.billToCustomerId });
   }
@@ -100,6 +107,7 @@ export function issueDrawInvoice(billing: BillingStore, book: DrawBook, drawId: 
 function writeDrawInvoice(database: BillingDatabase, jobId: string, draw: Draw, at: string) {
   const issue = draw.issue!;
   const invoiceId = issue.invoiceId!;
+  requireFinalWaiverText(database, issue.snapshot.final);
   const live = liveDrawInvoice(database, jobId, draw.drawId);
   if (live) throw new BillingError('draw_invoice_exists', { invoiceId: live.invoiceId, number: live.number });
   let billTo: { customerId: string | null; name: string; billingAddress: string };

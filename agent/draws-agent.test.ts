@@ -19,6 +19,7 @@ import { handleApi } from '../server/local-api.ts';
 import { drawsOperations, type OperationAnswer } from '../server/operations.ts';
 import { readDrawsStanding, drawsScreenHooks, callDrawsOperation } from '../src/draws/http-transport.ts';
 import type { DrawBook, DrawPacketSnapshot } from '../src/draws/model.ts';
+import type { InvoiceFace } from '../src/billing/model.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 
@@ -492,6 +493,167 @@ test('the local API takes an 8 MB vendor bill file on the operations route', asy
     }));
     assert.equal((stored.book as DrawBook).bills[0]?.document?.byteLength, bytes.length);
   } finally {
+    await api.close();
+  }
+});
+
+test('CLI and MCP close out a mixed job, freeze both waivers, and reopen the Final Draw', async () => {
+  const api = await startApi();
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ['--experimental-strip-types', '--no-warnings', 'agent/mcp-server.ts', '--api', api.api, '--actor-label', 'Synthetic Final MCP'],
+    cwd: root,
+    stderr: 'pipe',
+  });
+  const client = new Client({ name: 'synthetic-final-client', version: '0.0.0' });
+  try {
+    await client.connect(transport);
+    const app: Call = (operation, input) => callDrawsOperation(operation, input, api.appFetch) as Promise<OperationAnswer>;
+    const cli: Call = async (operation, input) => {
+      const result = await runProjects([operation, '--input', JSON.stringify(input)], { PROJECTS_API: api.api, PROJECTS_ACTOR_LABEL: 'Synthetic Final CLI' });
+      const answer = JSON.parse(result.stdout) as OperationAnswer;
+      assert.equal(result.code, answer.ok ? 0 : 1, result.stderr);
+      return answer;
+    };
+    const mcp: Call = async (operation, input) => {
+      const result = await client.callTool({ name: operation.replaceAll('.', '_'), arguments: input });
+      const answer = result.structuredContent as OperationAnswer;
+      assert.equal(result.isError === true, !answer.ok);
+      return answer;
+    };
+    const jobId = 'SYN-JOB-FINAL';
+    ok(await app('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '10 Synthetic Way' }));
+    ok(await app('estimate.start', { jobId, baseRevision: 1, requestId: 'start' }));
+    ok(await app('estimate.set_quantity', { jobId, baseRevision: 2, requestId: 'quantity', lineId: 'exterior-doors', quantity: 10 }));
+    let revision = ok(await cli('estimate.accept', { jobId, requestId: 'accept', contingencyCents: 50_000, costPlus: { lineIds: ['materials'] } })).revision;
+    const settings = await app('billing.get_settings', {});
+    refusedWith(await mcp('billing.update_settings', { baseRevision: ok(settings).revision, requestId: 'waiver-typo', waivers: { finalText: '{amout}' } }), 'waiver_text_invalid');
+    ok(await mcp('billing.update_settings', {
+      baseRevision: ok(settings).revision, requestId: 'waivers',
+      waivers: { progressText: 'Synthetic progress wording for {invoiceNumber}, {amount}.', finalText: 'Synthetic final wording for {invoiceNumber}, {amount}.', signerName: 'Synthetic Signer' },
+    }));
+    const send = async (call: Call, name: string, requestId: string, fields: Record<string, unknown>) => {
+      const answer = ok(await call(`draws.${name}`, { jobId, baseRevision: revision, requestId, ...fields }));
+      revision = answer.revision;
+      return answer;
+    };
+    const addOrder = async (changeOrderId: string, amountCents: number) => {
+      await send(mcp, 'add_change_order', `add-${changeOrderId}`, { changeOrder: { changeOrderId, description: 'Add a side door', amountCents } });
+      await send(mcp, 'approve_change_order', `approve-${changeOrderId}`, { changeOrderId, approvedBy: 'Synthetic Customer', approvedOn: '2020-01-01' });
+    };
+    const attachCost = async (billId: string, amountCents: number) => {
+      await send(app, 'register_bill', `register-${billId}`, { source: 'synthetic_feed', bill: { billId, vendorLabel: 'Synthetic Vendor', billNumber: billId, description: 'Materials', amountCents } });
+      await send(app, 'attach_bill', `attach-${billId}`, { billId, lineId: 'materials' });
+    };
+    const startDraw = async (drawId: string) => {
+      await send(app, 'create_draft', `draft-${drawId}`, { drawId });
+      await send(app, 'set_tax_rate', `tax-${drawId}`, { drawId, taxRateBps: 825 });
+    };
+    const bill = (drawId: string, lineId: string, currentCents: number) =>
+      send(app, 'set_line_amount', `bill-${drawId}-${lineId}`, { drawId, lineId, currentCents });
+    const readInvoice = async (issued: Result) => {
+      const invoiceId = (issued.invoice as { invoiceId: string }).invoiceId;
+      const reprint = ok(await app('billing.reprint_invoice', { invoiceId }));
+      return { invoiceId, reprint, face: reprint.face as InvoiceFace };
+    };
+
+    await addOrder('co-1', 100_000);
+    await attachCost('materials-1', 15_000);
+    await startDraw('progress');
+    await send(app, 'apply_percent_complete', 'doors-half', { drawId: 'progress', lineId: 'exterior-doors', percentCompleteBps: 5000 });
+    await bill('progress', 'materials', 16_500);
+    await bill('progress', 'co-1', 60_000);
+    await send(app, 'add_contingency_row', 'extra', { drawId: 'progress', row: { rowId: 'c1', description: 'Extra work', amountCents: 12_000, attributedLineId: 'exterior-doors', costCode: null } });
+    const progress = await readInvoice(await send(cli, 'issue_draw', 'progress-issue', { drawId: 'progress' }));
+    assert.equal(progress.face.waiver?.kind, 'conditional_progress');
+    assert.equal(progress.face.waiver.amountCents, 363_720);
+    assert.equal(progress.face.waiver.amountCents, progress.face.totalCents);
+
+    await addOrder('co-2', 50_000);
+    await attachCost('materials-2', 6000);
+    const drawId = 'closeout';
+    await startDraw(drawId);
+    await bill(drawId, 'exterior-doors', 247_500);
+    await bill(drawId, 'materials', 6600);
+    await bill(drawId, 'co-1', 40_000);
+    await bill(drawId, 'co-2', 45_000);
+    const mark = { jobId, baseRevision: revision, requestId: 'mark-final', drawId, final: true };
+    const marked = ok(await cli('draws.mark_draw_final', mark));
+    revision = marked.revision;
+    assert.equal((marked.book as DrawBook).draws.find((draw) => draw.drawId === drawId)?.final, true);
+    const replayed = ok(await cli('draws.mark_draw_final', mark));
+    assert.equal(replayed.replayed, true);
+    assert.equal(replayed.revision, marked.revision);
+    assert.deepEqual(replayed.book, marked.book);
+    const unmarked = await send(mcp, 'mark_draw_final', 'unmark', { drawId, final: false });
+    assert.equal((unmarked.book as DrawBook).draws.find((draw) => draw.drawId === drawId)?.final, false);
+    await send(mcp, 'mark_draw_final', 'mark-again', { drawId, final: true });
+    await send(app, 'create_draft', 'other-draft', { drawId: 'other' });
+    refusedWith(await mcp('draws.mark_draw_final', { jobId, baseRevision: revision, requestId: 'other-final', drawId: 'other', final: true }), 'final_draw_exists');
+    const blocked = await mcp('draws.issue_draw', { jobId, baseRevision: revision, requestId: 'blocked-issue', drawId });
+    refusedWith(blocked, 'final_other_drafts_open');
+    if (!blocked.ok) {
+      assert.deepEqual(blocked.error.details?.drawIds, ['other']);
+      assert.match(blocked.error.message, /other\./);
+    }
+    await send(app, 'remove_draft', 'remove-other', { drawId: 'other' });
+    const issue = { jobId, baseRevision: revision, requestId: 'final-issue', drawId };
+    const issued = ok(await mcp('draws.issue_draw', issue));
+    revision = issued.revision;
+    const final = await readInvoice(issued);
+    const savedPacket = final.face.packet;
+    assert.ok(savedPacket?.final);
+    assert.deepEqual([savedPacket.totals.subtotalCents, savedPacket.totals.taxCents, final.face.totalCents], [339_100, 27_976, 367_076]);
+    assert.deepEqual(savedPacket.totals.final, {
+      'fixed-price': { approvedCents: 495_000, billedCents: 495_000, varianceCents: 0 },
+      'cost-plus': { approvedCents: 22_000, billedCents: 23_100, varianceCents: 1100 },
+      'change-orders': { approvedCents: 150_000, billedCents: 145_000, varianceCents: -5000 },
+      contingency: { approvedCents: 50_000, billedCents: 12_000, varianceCents: -38_000 },
+      contract: { approvedCents: 695_000, billedCents: 652_000, varianceCents: -43_000 },
+      overall: { approvedCents: 717_000, billedCents: 675_100, varianceCents: -41_900 },
+    });
+    assert.equal(final.face.waiver?.kind, 'conditional_final');
+    assert.equal(final.face.waiver.amountCents, final.face.totalCents);
+    assert.match(final.face.waiver.body, /Synthetic final wording for INV-0002, \$3,670\.76/);
+    const retry = ok(await mcp('draws.issue_draw', issue));
+    assert.equal(retry.replayed, true);
+    assert.deepEqual(retry.invoice, issued.invoice);
+    assert.deepEqual(retry.data, issued.data);
+    refusedWith(await cli('draws.mark_draw_final', { jobId, baseRevision: revision, requestId: 'issued-unmark', drawId, final: false }), 'draw_issued_locked');
+    refusedWith(await cli('draws.create_draft', { jobId, baseRevision: revision, requestId: 'too-late', drawId: 'later' }), 'final_draw_issued');
+    const standing = await readDrawsStanding(jobId, api.appFetch);
+    assert.equal(standing.kind, 'accepted');
+    assert.deepEqual(standing.state.book.draws.find((draw) => draw.drawId === drawId)?.issue?.snapshot, savedPacket);
+
+    const updated = ok(await app('billing.get_settings', {}));
+    ok(await app('billing.update_settings', { baseRevision: updated.revision, requestId: 'new-wording', waivers: { finalText: 'Synthetic replacement {amount}.', progressText: 'Synthetic revised progress.' } }));
+    await send(app, 'rename_line', 'rename-doors', { lineId: 'exterior-doors', label: 'Synthetic doors renamed' });
+    assert.deepEqual(ok(await app('draws.reprint_packet', { jobId, drawId })).data, savedPacket);
+    assert.deepEqual(ok(await app('billing.reprint_invoice', { invoiceId: final.invoiceId })), final.reprint);
+    assert.deepEqual(ok(await app('billing.reprint_invoice', { invoiceId: progress.invoiceId })), progress.reprint);
+    const invoice = ok(await app('billing.get_invoice', { invoiceId: final.invoiceId })).invoice as { revision: number };
+    ok(await mcp('billing.void_invoice', { invoiceId: final.invoiceId, baseRevision: invoice.revision, requestId: 'void', reason: 'Synthetic correction' }));
+    refusedWith(await cli('draws.create_draft', { jobId, baseRevision: revision, requestId: 'void-not-reopened', drawId: 'later' }), 'final_draw_issued');
+    const reopened = await send(cli, 'reopen_draw', 'reopen', { drawId });
+    assert.equal((reopened.book as DrawBook).draws.find((draw) => draw.drawId === drawId)?.final, true);
+    await send(mcp, 'mark_draw_final', 'unmark-reopened', { drawId, final: false });
+    await send(app, 'create_draft', 'later-draft', { drawId: 'later' });
+    await send(app, 'set_line_amount', 'correct-co', { drawId, lineId: 'co-2', currentCents: 40_000 });
+    const replacement = await readInvoice(await send(cli, 'issue_draw', 'replacement', { drawId }));
+    assert.equal(replacement.face.drawNumber, 2);
+    assert.equal(replacement.face.number, 'INV-0003');
+    assert.equal(replacement.face.replacesNumber, 'INV-0002');
+    assert.equal(replacement.face.waiver?.kind, 'conditional_progress');
+    assert.equal(replacement.face.packet?.final, undefined);
+    const voidReprint = ok(await app('billing.reprint_invoice', { invoiceId: final.invoiceId }));
+    assert.equal(voidReprint.status, 'void');
+    assert.equal(voidReprint.replacedByNumber, 'INV-0003');
+    assert.deepEqual(voidReprint.face, final.face);
+    assert.equal(voidReprint.digest, final.reprint.digest);
+    const register = ok(await app('billing.list_invoices', { jobId })).invoices as { number: string; final?: boolean }[];
+    assert.deepEqual(register.map((row) => [row.number, row.final]), [['INV-0001', undefined], ['INV-0002', true], ['INV-0003', undefined]]);
+  } finally {
+    await client.close();
     await api.close();
   }
 });
