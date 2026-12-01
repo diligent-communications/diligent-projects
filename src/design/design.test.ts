@@ -185,22 +185,43 @@ test('paper text is dark on a white page in both themes: the fence sets the text
   assert.ok(ratio >= 7, `ink on paper: ${ratio.toFixed(2)} to 1`);
 });
 
-test("Schedule's wide sheet starts only where its table has the room it had before the sidebar", () => {
-  // Before the shell, at a 1280 px window, the Schedule sheet sat in the .estimate-app wrapper at its 1120 px cap.
-  // The sidebar (from 1000 px) now takes its width beside the page, so the wide sheet starts only once the wrapper
-  // reaches that cap again: 1120 px plus the sidebar plus 16 px for a scrollbar. Below that the card layout is used.
+test("Schedule keeps its wide sheet from 1280 px, with the Task column at least as wide as before the sidebar", () => {
+  // Before the shell, at a 1280 px window, the sheet sat in the .estimate-app wrapper at its 1120 px cap: a table of
+  // about 1086 px and a Task column of about 166 px. The shell's sidebar (from 1000 px) now takes its width beside the
+  // page, so from 1280 px until the wrapper reaches its cap again the sheet takes that room back from its own gutters
+  // and fixed columns. The switch to the card layout stays where it was, below 1280 px.
   const tokens = copiedBlock('tokens.css');
   const size32 = Number(/--base-size-32: ([\d.]+)rem;/.exec(tokens)?.[1]) * 16;
   const sidebar = Number(/--sidebar-width: calc\(var\(--base-size-32\) \* (\d+)\);/.exec(tokens)?.[1]) * size32;
   assert.equal(sidebar, 192);
   assert.match(withoutComments(read('ui.css')), /@media \(min-width: 1000px\) \{\s*\.app-shell \{\s*display: grid;\s*grid-template-columns: var\(--sidebar-width\)/);
-  const wrapper = Number(/\.estimate-app \{\s*max-width: (\d+)px;/.exec(withoutComments(read('../ui/estimate.css')))?.[1]);
-  assert.equal(wrapper, 1120);
+  const estimate = withoutComments(read('../ui/estimate.css'));
+  const wrapper = /\.estimate-app \{\s*max-width: (\d+)px;\s*margin: 0 auto;\s*padding: (\d+)px;/.exec(estimate);
+  assert.deepEqual([Number(wrapper?.[1]), Number(wrapper?.[2])], [1120, 16]);
+
   const schedule = withoutComments(read('../schedule/schedule.css'));
-  const wide = Array.from(schedule.matchAll(/@media \(min-width: (\d+)px\)/g), ([, px]) => Number(px));
-  const narrow = Array.from(schedule.matchAll(/@media \(max-width: (\d+)px\)/g), ([, px]) => Number(px));
-  const room = wrapper + sidebar + 16;
-  assert.deepEqual(wide, [room], 'the wide sheet starts where the wrapper has its full width beside the sidebar');
-  assert.ok(room > 1280, 'so a 1280 px window shows the card layout rather than a squeezed Task column');
-  assert.ok(narrow.includes(room - 1), 'the card layout covers every width below it');
+  const queries = Array.from(schedule.matchAll(/@media \(([^)]*)\)(?: and \(([^)]*)\))? \{/g), ([, a, b]) => [a, b].filter(Boolean).join(' and '));
+  assert.ok(queries.includes('min-width: 1280px'), 'the wide sheet starts at 1280 px, as on main');
+  assert.ok(queries.includes('max-width: 1279px'), 'the card layout is below 1280 px, as on main');
+
+  const columns = (css: string) => new Map(Array.from(css.matchAll(/\.schedule-table col\.(w-[a-z]+) \{ width: (\d+)px; \}/g), ([, name, px]) => [name!, Number(px)]));
+  const base = columns(schedule.slice(0, schedule.indexOf('@media')));
+  // A date column is used twice (Start and Finish).
+  const fixed = (widths: Map<string, number>) => [...widths].reduce((sum, [name, px]) => sum + (name === 'w-date' ? 2 * px : px), 0);
+  assert.equal(fixed(base), 920);
+  const tight = schedule.slice(schedule.indexOf('@media (min-width: 1280px) and (max-width: 1327px) {'));
+  assert.ok(tight.length > 0, 'the sheet takes its room back from 1280 px to 1327 px');
+  const block = tight.slice(0, tight.indexOf('\n}'));
+  const gutter = Number(/\.estimate-app\.schedule-shell \{ padding-left: (\d+)px; padding-right: \1px; \}/.exec(block)?.[1]);
+  const narrowed = new Map([...base, ...columns(block)]);
+
+  // Table width at a window width: the page beside the sidebar and a 16 px scrollbar, the wrapper's cap and gutters,
+  // and the table's 1 px borders. Measured in the browser: 1086 px at the cap, 1055 px at 1280 px.
+  const table = (window: number, pad: number) => Math.min(window - sidebar - 16, Number(wrapper![1])) - 2 * pad - 2;
+  const taskBefore = table(1280 + sidebar, 16) - fixed(base);
+  assert.equal(taskBefore, 166, 'Task before the sidebar, at the cap');
+  const taskAt1280 = table(1280, gutter) - fixed(narrowed);
+  assert.ok(taskAt1280 >= taskBefore, `Task at a 1280 px window: ${taskAt1280} px`);
+  // From 1328 px the wrapper is at its cap again with its usual gutters and columns.
+  assert.ok(table(1328, 16) >= 1120 - 2 * 16 - 2);
 });

@@ -90,8 +90,9 @@
 .schedule-table caption { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 
 /*
- * Fixed columns total 920px (Confirmation is 164px so the toggle, about 147px, fits inside its 152px content box). The sheet layout is used only from 1328px wide: the 1120px .estimate-app wrapper (which caps the table at about 1086px) plus the 192px sidebar the shell adds from 1000px and 16px for a scrollbar. That is the room it had at 1280px before the sidebar, so
- * the Task column keeps the width it had then (about 166px). Narrower screens use the card layout below.
+ * Fixed columns total 920px (Confirmation is 164px so the toggle, about 147px, fits inside its 152px content box). The sheet layout is used from 1280px wide. Its table sits in the 1120px .estimate-app wrapper, which caps it at about 1086px, so
+ * Task keeps about 166px. Beside the shell's 192px sidebar the wrapper is narrower until 1328px; the rules at the end of this file
+ * take that room back there. Narrower screens use the card layout below.
  */
 .schedule-table col.w-confirm { width: 164px; }
 .schedule-table col.w-contact { width: 144px; }
@@ -249,7 +250,7 @@
 .link-pending { display: flex; flex-wrap: wrap; gap: 4px; }
 .row-error { margin-top: 4px; }
 /* On the wide sheet the predecessor gets the whole column and lag sits under it, so long names clip less. */
-@media (min-width: 1328px) {
+@media (min-width: 1280px) {
   .after-fields { grid-template-columns: minmax(0, 1fr); }
   .after-fields .lag-input { width: 72px; }
 }
@@ -405,7 +406,7 @@
 
 /* ---- Tablet and phone: each task becomes a card row; rows stay at least 56px for touch. ---- */
 
-@media (max-width: 1327px) {
+@media (max-width: 1279px) {
   .schedule-table thead, .schedule-table colgroup { display: none; }
   .schedule-table, .schedule-table tbody, .schedule-table tr, .schedule-table th, .schedule-table td { display: block; width: 100%; }
   .schedule-table tr.phase-row th { padding: 8px 12px; }
@@ -479,3 +480,14 @@
 /* Inside the job shell, which already gives the page its width and side padding. */
 .schedule-shell { max-width: 1240px; padding-bottom: 0; }
 .schedule-shell > .schedule-app { padding: 4px 0 16px; }
+
+/*
+ * From 1280px to 1327px the shell's 192px sidebar leaves the wrapper about 48px narrower than its 1120px cap, which
+ * would squeeze the Task column. The sheet takes that room back from its own side gutters and two fixed columns, so
+ * Task keeps at least the 166px it has at the cap. From 1328px the wrapper is at its cap and these rules are not needed.
+ */
+@media (min-width: 1280px) and (max-width: 1327px) {
+  .estimate-app.schedule-shell { padding-left: 8px; padding-right: 8px; }
+  .schedule-table col.w-contact { width: 128px; }
+  .schedule-table col.w-after { width: 196px; }
+}
