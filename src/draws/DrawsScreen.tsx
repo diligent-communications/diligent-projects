@@ -80,7 +80,7 @@ import {
 } from './packet.ts';
 import { DraftContext, useDraftField, type DraftStore } from './useDraft.ts';
 import { billDocumentBlobType, billDocumentOpenMode, billFileAccept, duplicateOf, lookupBills, readBillDocumentView, suggestMatches, unresolvedBills } from './vendor-bills.ts';
-import { drawsStatus, removeStatusItem, setStatusItem } from '../shell/status.ts';
+import { drawsStatus, removeStatusItem, setStatusItem, type StatusItem } from '../shell/status.ts';
 import './draws.css';
 
 type Props = {
@@ -93,7 +93,7 @@ type Props = {
   actor?: Actor;
   /**
    * Sends each command (with its request id and base revision) to the shared operations. The screen
-   * shows only the book the server returns; a refusal leaves it unchanged and is shown in words.
+   * shows the book its host returns; a refusal leaves it unchanged and is shown in words.
    */
   onCommand?: CommandHandler;
   /**
@@ -115,6 +115,8 @@ type Props = {
   billing?: DrawsBillingReads;
   /** The Draw to open first (a link from its invoice); otherwise the newest Draw. */
   initialDrawId?: string | null;
+  device?: { status: StatusItem; panel: ReactNode };
+  issueDisabledReason?: string;
 };
 
 type ReadBillDocument = Props['onReadBillDocument'];
@@ -246,7 +248,7 @@ export function DrawsScreen(props: Props) {
   return <DrawsScreenForJob key={startBook.jobId} {...props} />;
 }
 
-function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = null, actor = { kind: 'person' }, onCommand, onReload, onReadBillDocument, onReadChangeOrderDocument, invoices: controlledInvoices, billing, initialDrawId = null }: Props) {
+function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = null, actor = { kind: 'person' }, onCommand, onReload, onReadBillDocument, onReadChangeOrderDocument, invoices: controlledInvoices, billing, initialDrawId = null, device, issueDisabledReason }: Props) {
   const startBook = controlledBook ?? initialBook;
   if (!startBook) throw new Error('DrawsScreen needs a book or an initialBook.');
   const [state, setState] = useState<ScreenState>({ book: startBook, revision: controlledBook ? baseRevision : null, invoices: controlledInvoices });
@@ -364,7 +366,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     const formState = contingencyFormPending(ownValue(contingencyForms, formKey(jobId, draw.drawId)));
     if (formState) draftPending[draftKey('contingency', draw.drawId)] = formState;
   }
-  const issueReady = draw != null && !locked && issueGate(issueBlockers(book, draw.drawId), draftPending).canIssue;
+  const issueReady = draw != null && !locked && !issueDisabledReason && issueGate(issueBlockers(book, draw.drawId), draftPending).canIssue;
   const activeConfirm = activeIssueConfirm(issueConfirm, draw?.drawId ?? null, issueReady, locked);
   if (issueConfirm && !activeConfirm) setIssueConfirm(null);
   const activeIssueError = issueError && draw && issueError.drawId === draw.drawId ? issueError.message : null;
@@ -426,7 +428,10 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
 
   // The footer's Draws item, while this screen is open.
   useEffect(() => {
-    setStatusItem(drawsStatus({ sending: inFlight, error, reload: reloadOffer && onReload && serverMode ? () => void reloadNow() : undefined }));
+    const screenStatus = drawsStatus({ sending: inFlight, error, reload: reloadOffer && onReload && serverMode ? () => void reloadNow() : undefined });
+    const status = device?.status;
+    if (!status || status.state === 'synced') setStatusItem(!status || inFlight || error ? screenStatus : status);
+    else setStatusItem(error ? { ...status, detail: `${status.detail} ${error}`, action: screenStatus.action ?? status.action } : status);
   });
   useEffect(() => () => removeStatusItem('draws'), []);
 
@@ -686,6 +691,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
                 type="button"
                 className="button button-main"
                 disabled={busy || !issueReady}
+                title={issueDisabledReason}
                 onClick={() => openIssueConfirm()}
               >
                 Issue Draw…
@@ -695,6 +701,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         }
       />
       <section className="draws-screen" aria-label="Draws" aria-busy={busy || undefined}>
+        {device?.panel}
         {activeConfirm && draw && !locked && issueTotals ? (
           <div className="confirm-panel no-print" role="group" aria-label="Confirm issue">
             <p>
@@ -838,6 +845,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
               onEscape={(key) => setDismissedKey(key)}
             />
             <DrawSummary
+              issueDisabledReason={issueDisabledReason}
               key={`s-${draw.drawId}`}
               book={book}
               draw={draw}
@@ -1400,6 +1408,7 @@ function DrawSummary({
   pending,
   apply,
   draftControls,
+  issueDisabledReason,
 }: {
   book: DrawBook;
   draw: Draw;
@@ -1407,6 +1416,7 @@ function DrawSummary({
   pending: Record<string, PendingState>;
   apply: Apply;
   draftControls: ReactNode;
+  issueDisabledReason?: string;
 }) {
   const totals = drawTotals(book, draw.drawId);
   const closeout = !locked && draw.final ? buildDraftPacketPreview(book, draw.drawId).totals.final?.overall : undefined;
@@ -1482,8 +1492,9 @@ function DrawSummary({
         </p>
       ) : (
         <div className="issue-row">
-          {gate.reasons.length > 0 ? (
+          {gate.reasons.length > 0 || issueDisabledReason ? (
             <ul className="issue-blockers" aria-label="Before this Draw can be issued">
+              {issueDisabledReason && <li>{issueDisabledReason}</li>}
               {gate.reasons.map((code) => (
                 <li key={code}>{reasonText(code)}</li>
               ))}

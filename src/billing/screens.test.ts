@@ -3,16 +3,23 @@
  * module loader (the same transform the app build uses) and rendered to HTML with React's server renderer.
  */
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
+import { createJobStore } from '../../server/job-store.ts';
+import { runOperation } from '../../server/operations.ts';
 import { resolveDrawId } from '../draws/client.ts';
 import { applyDrawCommand } from '../draws/commands.ts';
 import { issueBlockers } from '../draws/engine.ts';
 import { syntheticDrawBook } from '../draws/fixtures.ts';
+import { createDrawsDraftStorage } from '../draws/draft-storage.ts';
+import { readDrawsStanding } from '../draws/http-transport.ts';
+import { adoptNewerServer, enqueue, shownBook } from '../draws/offline-draft.ts';
 import { buildDrawFace } from './engine.ts';
 import { buildDrawWaiver, defaultWaivers } from './waiver.ts';
 
@@ -257,6 +264,109 @@ test('a Draw is named by its number and invoice, and a reopened draft by the Dra
   assert.equal(drawName({ drawId: 'd2', status: 'draft', issue: null, priorIssues: [{ invoiceId: 'inv-2', drawNumber: 2, issueDate: '2026-11-30', requestId: 'r' }] } as never), 'Draft, reopened Draw 2');
   assert.equal(drawName({ drawId: 'draft-3', status: 'draft', issue: null } as never), 'Draft draft-3');
 });
+
+const invoiceRefreshCases = [
+  { change: 'finished', unsent: false },
+  { change: 'finished', unsent: true },
+  { change: 'void', unsent: false },
+  { change: 'void', unsent: true },
+];
+for (const { change, unsent } of invoiceRefreshCases) {
+  test(`Draws refreshes a ${change} invoice at the same revision with ${unsent ? 'one unsent edit' : 'an empty queue'}`, async (t) => {
+    const directory = mkdtempSync(join(tmpdir(), 'projects-invoice-refresh-'));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const jobs = createJobStore(directory);
+    const jobId = 'synthetic-invoice-refresh';
+    const actor = { kind: 'person' as const };
+    const operation = (name: string, input: Record<string, unknown>) => runOperation(jobs, name, input, actor);
+    function call<T = { revision: number }>(name: string, input: Record<string, unknown>): T {
+      const answer = operation(name, input);
+      if (!answer.ok) assert.fail(`${name}: ${answer.error.code} ${answer.error.message}`);
+      return answer.result as T;
+    }
+    const storage = createDrawsDraftStorage(null);
+    const read = async () => {
+      const standing = await readDrawsStanding(jobId, async (url, init) =>
+        Response.json(operation(String(url).split('/').at(-1)!, JSON.parse(String(init?.body)).input)), storage);
+      assert.equal(standing.kind, 'accepted');
+      assert.equal(standing.source, 'server');
+      return standing.state;
+    };
+    const loadDevice = () => {
+      const loaded = storage.load(jobId);
+      assert.equal(loaded.status, 'loaded');
+      return loaded.record;
+    };
+    const { DrawsScreen } = await load<DrawsScreenModule>('/src/draws/DrawsScreen.tsx');
+    const render = (record: ReturnType<typeof loadDevice>) => renderToStaticMarkup(createElement(DrawsScreen, {
+      book: shownBook(record), baseRevision: record.base.revision, invoices: record.base.invoices, initialDrawId: 'issued',
+      onCommand: () => ({ ok: false as const, code: 'server_unreachable' }),
+    }));
+
+    call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: 'Synthetic Site' });
+    const started = call('estimate.start', { jobId, baseRevision: 1, requestId: 'start' });
+    const priced = call('estimate.set_quantity', { jobId, baseRevision: started.revision, requestId: 'price', lineId: 'exterior-doors', quantity: 3 });
+    let { revision } = call('estimate.accept', { jobId, estimateRevision: priced.revision, requestId: 'accept' });
+    function write(name: string, requestId: string, fields: Record<string, unknown>) {
+      ({ revision } = call(name, { jobId, baseRevision: revision, requestId, ...fields }));
+    }
+    write('draws.create_draft', 'create', { drawId: 'issued' });
+    write('draws.create_draft', 'other-create', { drawId: 'other' });
+    write('draws.set_line_amount', 'amount', { drawId: 'issued', lineId: 'materials', currentCents: 10_000 });
+    write('draws.set_tax_rate', 'tax', { drawId: 'issued', taxRateBps: 0 });
+
+    const issue = { jobId, baseRevision: revision, requestId: 'issue', drawId: 'issued' };
+    if (change === 'finished') {
+      const blockBillingSave = join(directory, 'billing.json.tmp');
+      mkdirSync(blockBillingSave);
+      const failedInvoice = operation('draws.issue_draw', issue);
+      assert.equal(failedInvoice.ok, false);
+      assert.equal(failedInvoice.error.code, 'draw_invoice_not_saved');
+      rmdirSync(blockBillingSave);
+    }
+    type IssueResult = { invoice: { invoiceId: string; number: string } };
+    const issued = change === 'void' ? call<IssueResult>('draws.issue_draw', issue) : null;
+
+    const savedRevision = (await read()).revision;
+    let record = loadDevice();
+    assert.equal(record.base.invoices.issued?.status, issued ? 'issued' : 'missing');
+    if (!issued) assert.match(render(record), /data-invoice-unfinished/);
+    if (unsent) {
+      const edit = enqueue(record, { type: 'set_tax_rate', drawId: 'other', taxRateBps: 825 }, () => 'offline-tax');
+      assert.ok(edit.ok);
+      record = edit.record;
+      storage.save(record);
+    }
+
+    async function refresh() {
+      const saved = await read();
+      assert.equal(saved.revision, savedRevision, 'Billing did not advance the Draws revision');
+      // The standing read writes to the device when clean. An open workspace also refreshes its pending record.
+      const next = unsent ? adoptNewerServer(record, saved) : loadDevice();
+      assert.deepEqual(next.queue, record.queue);
+      if (unsent) {
+        assert.equal(next.base.book, record.base.book);
+        assert.equal(next.saveState, 'local');
+        assert.equal(shownBook(next).draws.find((draw) => draw.drawId === 'other')?.taxRateBps, 825);
+        storage.save(next);
+      }
+      record = next;
+    }
+
+    if (issued) {
+      call('billing.void_invoice', { invoiceId: issued.invoice.invoiceId, baseRevision: 1, requestId: 'void', reason: 'Synthetic amount correction' });
+      await refresh();
+      assert.equal(record.base.invoices.issued?.status, 'void');
+      assert.match(render(record), /data-invoice-void[^]*Reopen Draw…/);
+    } else {
+      const finished = call<IssueResult>('draws.issue_draw', issue);
+      await refresh();
+      assert.equal(record.base.invoices.issued?.status, 'issued');
+      assert.equal(record.base.invoices.issued?.number, finished.invoice.number);
+      assert.doesNotMatch(render(record), /data-invoice-unfinished|data-invoice-void/);
+    }
+  });
+}
 
 test('a draft with unsaved text, a failed edit or a typed new line says what to finish before issue', async () => {
   const { unsavedDraftText } = await load<InvoiceScreenModule>('/src/billing/InvoiceScreen.tsx');

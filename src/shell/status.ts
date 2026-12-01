@@ -7,6 +7,7 @@
 import { useSyncExternalStore } from 'react';
 import { draftStatusText, screenStatusText, showLocalApiRetry, type LocalRecord } from '../jobs/revision.ts';
 import type { LocalSchedule } from '../schedule/offline-draft.ts';
+import { drawsSaveText, type LocalDraws } from '../draws/offline-draft.ts';
 
 export type StatusTone = 'ok' | 'busy' | 'attention';
 
@@ -88,7 +89,11 @@ export function estimateStatus(record: LocalRecord, unsavedEdit: boolean, onEsti
 export function scheduleStatus(record: LocalSchedule, detail: string, checkNow?: () => void, cellRefusal = ''): StatusItem {
   const base = { key: 'schedule', name: 'Schedule', detail, state: record.saveState };
   if (cellRefusal) return { ...base, detail: `${cellRefusal} ${detail}`, state: 'unsaved', short: 'Not saved', tone: 'attention' };
-  switch (record.saveState) {
+  return deviceStatus(base, record.saveState, checkNow);
+}
+
+function deviceStatus(base: Pick<StatusItem, 'key' | 'name' | 'detail' | 'state'>, state: LocalSchedule['saveState'], checkNow?: () => void): StatusItem {
+  switch (state) {
     case 'synced': return { ...base, short: 'Saved', tone: 'ok' };
     case 'local': return { ...base, short: 'Not sent', tone: 'busy' };
     case 'sending': return { ...base, short: 'Sending', tone: 'busy', action: checkNow ? { label: 'Check now', run: checkNow } : undefined };
@@ -96,6 +101,20 @@ export function scheduleStatus(record: LocalSchedule, detail: string, checkNow?:
     case 'conflict': return { ...base, short: 'Two versions', tone: 'attention' };
     case 'refused': return { ...base, short: 'Refused', tone: 'attention' };
   }
+}
+
+export function drawsDeviceStatus(record: LocalDraws, checkNow: () => void, persistFailed: boolean): StatusItem {
+  const count = record.queue.length;
+  const saveText = drawsSaveText(record);
+  const queueDetail = count > 0 && record.saveState !== 'local'
+    ? ` ${count} ${count === 1 ? 'edit is' : 'edits are'} waiting on this device.`
+    : '';
+  const warning = persistFailed && count > 0 ? ' Keep this page open. This device could not store the latest edits.' : '';
+  const base = { key: 'draws', name: 'Draws', detail: saveText + queueDetail + warning, state: record.saveState };
+  const status = deviceStatus(base, record.saveState, checkNow);
+  return record.saveState === 'local' || (record.saveState === 'conflict' && !record.conflict)
+    ? { ...status, action: { label: 'Check now', run: checkNow } }
+    : status;
 }
 
 /** The Draw book's item, from the Draws screen's one writer: changes still out, and a change that failed. */

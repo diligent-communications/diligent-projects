@@ -400,3 +400,15 @@
   .draws-screen .draws-table td::before { content: none; }
   .draws-screen .draws-table tr { break-inside: avoid; }
 }
+.draws-screen .draws-sync.is-refused {
+  border-color: var(--borderColor-danger-emphasis);
+  background: var(--bgColor-danger-muted);
+}
+
+@media screen and (max-width: 600px) {
+  .draws-screen .draws-sync .sync-actions,
+  .draws-screen .draws-sync .inline-confirm {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

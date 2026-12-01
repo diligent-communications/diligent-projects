@@ -139,7 +139,15 @@ export function applyUnknown(record: LocalDraws, requestId: string, retrySchedul
 }
 
 export function adoptNewerServer(record: LocalDraws, server: DrawsBase): LocalDraws {
-  if (server.book.jobId !== record.jobId || server.revision <= (record.conflict?.serverRevision ?? record.base.revision)) return record;
+  if (server.book.jobId !== record.jobId) return record;
+  if (server.revision === record.base.revision) {
+    if (canRunOnline(record)) return { ...record, base: server };
+    // Billing can void or finish an invoice without advancing Draws. The invoice facts belong to the
+    // same base book, so refresh them without changing that book, the queue, or its send state.
+    if (JSON.stringify(server.invoices) === JSON.stringify(record.base.invoices)) return record;
+    return { ...record, base: { ...record.base, invoices: server.invoices } };
+  }
+  if (server.revision <= (record.conflict?.serverRevision ?? record.base.revision)) return record;
   // A newer read alone cannot tell whether the in-flight request was one of the writes.
   if (record.saveState === 'sending' || record.saveState === 'uncertain') return record;
   if (canRunOnline(record)) return localFromServer(record.jobId, server);
