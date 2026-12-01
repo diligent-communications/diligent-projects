@@ -1002,7 +1002,7 @@ test('reaccept protects a billed line after its invoice is voided and its reopen
   const accepted = ok(run('estimate.accept', { requestId: 'accept' }));
   const acceptedLine = accepted.book.lines.find((line) => line.lineId === lineId)!;
   const approvedCents = acceptedLine.approvedCents;
-  let baseRevision = accepted.revision;
+  let baseRevision = ok(run('contract.record_signed', { baseRevision: accepted.revision, requestId: 'sign', signedBy: 'Synthetic Customer', signedOn: '2020-01-01' })).revision;
   const drawId = 'draw-1';
   const writeDraw = (op: string, input: Record<string, unknown> = {}) => {
     const answer = run(`draws.${op}`, { requestId: op, baseRevision, drawId, ...input });

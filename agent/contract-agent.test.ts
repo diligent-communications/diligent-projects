@@ -118,6 +118,11 @@ test('the CLI and MCP share contract standing, signing identity, copies and void
     await drawWrite('draws.create_draft', 'new-draw', { drawId });
     await drawWrite('draws.set_tax_rate', 'tax', { drawId, taxRateBps: 825 });
     await drawWrite('draws.set_line_amount', 'bill', { drawId, lineId: 'materials', currentCents: 11000 });
+    refuses(await cli('contract.record_signed', request('future', { signedBy, signedOn: '9999-01-01' })), 'signed_date_invalid');
+    refuses(await mcp('contract.record_signed', request('wrong-revision', { signedBy, signedOn, estimateRevision: priced.revision + 1 })), 'estimate_revision_changed');
+    const record = request('first-signing', { signedBy: ` ${signedBy} `, signedOn, estimateRevision: priced.revision });
+    const first = ok<ContractWrite>(await cli('contract.record_signed', record));
+    revision = first.revision;
     const { invoice } = await drawWrite('draws.issue_draw', 'issue', { drawId });
     assert.ok(invoice);
     const billing = drawsBillingReads(jobId, appFetch);
@@ -141,11 +146,6 @@ test('the CLI and MCP share contract standing, signing identity, copies and void
     };
     const status = (call: Call, value: ContractStatus) => read((name, input) => contract(call, name.slice('contract.'.length), input), value);
 
-    refuses(await contract(cli, 'record_signed', request('future', { signedBy, signedOn: '9999-01-01' })), 'signed_date_invalid');
-    refuses(await contract(mcp, 'record_signed', request('wrong-revision', { signedBy, signedOn, estimateRevision: priced.revision + 1 })), 'estimate_revision_changed');
-    const record = request('first-signing', { signedBy: ` ${signedBy} `, signedOn, estimateRevision: priced.revision });
-    const first = ok<ContractWrite>(await contract(cli, 'record_signed', record));
-    revision = first.revision;
     const original = first.data.signing;
     assert.deepEqual(original, {
       signingId: 'first-signing', estimateRevision: priced.revision, packetDigest: packet.digest, signedBy, signedOn,

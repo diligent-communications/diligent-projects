@@ -135,6 +135,7 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
   // An overage billed against Contingency: the pool pays, the line's approved amount stays as it was.
   const overage = { rowId: 'overage-1', description: 'Extra blocking beyond the bid', amountCents: 120_000, attributedLineId: line.lineId, costCode: null };
   revision = ok(await call('draws.add_contingency_row', { jobId, baseRevision: revision, requestId: `${jobId}-overage`, drawId: 'draw-1', row: overage })).revision;
+  revision = ok(await call('contract.record_signed', { jobId, baseRevision: revision, requestId: `${jobId}-sign`, signedBy: 'Synthetic Customer', signedOn: '2020-01-01' })).revision;
   const draft = ok(await call('draws.get_draw', { jobId, drawId: 'draw-1' })).data as { blockers: string[]; contingency: { remainingCents: number } };
   assert.deepEqual(draft.blockers, []);
 
@@ -227,6 +228,7 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
 
   // Void, reopen, fix and issue again: the same Draw number, a new invoice number, linked both ways.
   revision = ok(await call('draws.get_book', { jobId })).revision;
+  revision = ok(await call('contract.record_signed', { jobId, baseRevision: revision, requestId: `${jobId}-sign-again`, signedBy: 'Synthetic Customer', signedOn: '2020-01-01' })).revision;
   refusedWith(await call('draws.reopen_draw', { jobId, baseRevision: revision, requestId: `${jobId}-reopen-early`, drawId: 'draw-1' }), 'invoice_not_void');
   const before = ok(await call('billing.get_invoice', { invoiceId: invoice.invoiceId })) as unknown as { invoice: { revision: number } };
   ok(await call('billing.void_invoice', { invoiceId: invoice.invoiceId, baseRevision: before.invoice.revision, requestId: `${jobId}-void`, reason: 'Wrong amount billed' }));
@@ -298,6 +300,7 @@ async function agentBillsChangeOrders(call: Call, jobId: string, appFetch: typeo
   const reaccepted = await send('estimate.accept', 'accept-with-orders', {});
   assert.deepEqual((reaccepted.book as DrawBook).changeOrders, (attached.book as DrawBook).changeOrders);
   assert.equal((reaccepted.book as DrawBook).lines.find((line) => line.lineId === 'co-1')?.approvedCents, 10_000);
+  await send('contract.record_signed', 'sign-with-orders', { signedBy: 'Synthetic Customer', signedOn: '2020-01-01' });
 
   for (const [drawId, currentCents] of [['co-draw-1', 6000], ['co-draw-2', 4000]] as const) {
     await send('draws.create_draft', `draft-${drawId}`, { drawId });
@@ -334,6 +337,7 @@ async function agentBillsCostPlus(call: Call, jobId: string, appFetch: typeof fe
     revision = answer.revision;
     return answer;
   };
+  await send('contract.record_signed', 'sign', { signedBy: 'Synthetic Customer', signedOn: '2020-01-01' });
   const lineId = 'materials';
   await send('draws.register_bill', 'register', { source: 'synthetic_feed', bill: {
     billId: 'cost', vendorLabel: 'Synthetic Vendor', billNumber: 'S-1', description: 'Materials', amountCents: 5,
@@ -526,6 +530,7 @@ test('CLI and MCP close out a mixed job, freeze both waivers, and reopen the Fin
     ok(await app('estimate.start', { jobId, baseRevision: 1, requestId: 'start' }));
     ok(await app('estimate.set_quantity', { jobId, baseRevision: 2, requestId: 'quantity', lineId: 'exterior-doors', quantity: 10 }));
     let revision = ok(await cli('estimate.accept', { jobId, requestId: 'accept', contingencyCents: 50_000, costPlus: { lineIds: ['materials'] } })).revision;
+    revision = ok(await mcp('contract.record_signed', { jobId, baseRevision: revision, requestId: 'sign', signedBy: 'Synthetic Customer', signedOn: '2020-01-01' })).revision;
     const settings = await app('billing.get_settings', {});
     refusedWith(await mcp('billing.update_settings', { baseRevision: ok(settings).revision, requestId: 'waiver-typo', waivers: { finalText: '{amout}' } }), 'waiver_text_invalid');
     ok(await mcp('billing.update_settings', {

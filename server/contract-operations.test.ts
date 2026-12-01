@@ -157,6 +157,12 @@ test('an unchanged reacceptance carries its live signing, a changed packet needs
   write('draws.create_draft', 'draft', { drawId });
   write('draws.set_tax_rate', 'tax', { drawId, taxRateBps: 825 });
   write('draws.set_line_amount', 'line', { drawId, lineId: 'materials', currentCents: 11_000 });
+  const first = call('preview.read') as unknown as Preview;
+  const signingInput = { signedBy: 'Synthetic Customer', signedOn: '2026-12-01' };
+  const signed = write('contract.record_signed', 'signed-first', signingInput).data as { signing: { estimateRevision: number; packetDigest: string } };
+  assert.equal(signed.signing.estimateRevision, 3);
+  assert.equal(signed.signing.packetDigest, first.packet.digest);
+  assert.equal(call('preview.read').signed, 'signed_copy_pending');
   const { invoiceId } = write('draws.issue_draw', 'issue', { drawId }).invoice as { invoiceId: string };
   const recorded = () => {
     const { draw } = call('draws.get_draw', { drawId }).data as { draw: Draw };
@@ -168,12 +174,8 @@ test('an unchanged reacceptance carries its live signing, a changed packet needs
   };
   const before = recorded();
   assert.match(before.issued?.snapshot.digest ?? '', /^[a-f0-9]{64}$/);
-  const first = call('preview.read') as unknown as Preview;
-  const signingInput = { signedBy: 'Synthetic Customer', signedOn: '2026-12-01' };
-  const signed = write('contract.record_signed', 'signed-first', signingInput).data as { signing: { estimateRevision: number; packetDigest: string } };
-  assert.equal(signed.signing.estimateRevision, 3);
-  assert.equal(signed.signing.packetDigest, first.packet.digest);
-  assert.equal(call('preview.read').signed, 'signed_copy_pending');
+  const replay = call('contract.record_signed', { baseRevision: 4, requestId: 'signed-first', ...signingInput });
+  assert.equal(replay.replayed, true);
   assert.deepEqual(recorded(), before);
   write('contract.attach_signed_copy', 'copy-first', { document: { fileName: 'synthetic-signed.txt', mediaType: 'text/plain' }, documentBase64: 'eA==' });
   assert.equal(call('preview.read').signed, 'signed_copy_attached');

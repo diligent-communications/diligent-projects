@@ -15,7 +15,7 @@ export const jobColumns: SheetColumn[] = [
 
 export const jobNarrow = { main: 'job', side: 'stage', sideWidth: 112 };
 
-const stageWords = { prospect: 'Prospect', accepted: 'Accepted' } as const;
+const stageWords = { prospect: 'Prospect', accepted: 'Accepted', signed: 'Signed' } as const;
 
 export function stageText(stage: JobListEntry['stage']): string | null {
   return stage === null ? null : stageWords[stage];
