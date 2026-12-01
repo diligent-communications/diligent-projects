@@ -48,4 +48,4 @@ The Schedule operations are in the shared catalog, so the local API, the `projec
 
 Holidays are not modeled. Workdays are Monday to Friday.
 
-Schedule uses shared device storage and sync timing from \`../offline/\`. Schedule owns the v1 device key, record validation, and the rules for each sync step.
+Schedule uses shared device storage and sync timing from `../offline/`. Schedule owns the v1 device key, record validation, and the rules for each sync step.
