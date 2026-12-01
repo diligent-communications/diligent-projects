@@ -4,9 +4,8 @@ import { previewStatusText } from '../jobs/packet';
 import { canonicalJson, type LocalRecord } from '../jobs/revision';
 import { ViewHead } from '../shell/AppShell';
 import { ContractBar } from './ContractBar';
-import { contractPacketDigest } from './ContractPaper';
 import { PacketPreview, type PacketView } from './PacketPreview';
-import { fetchPreviewPin, previewPinStep } from './preview-pin';
+import { fetchPreviewPin, previewPacketDigest, previewPacketMatches, previewPinStep } from './preview-pin';
 
 type PreviewProps = {
   record: LocalRecord;
@@ -48,34 +47,32 @@ export function PreviewScreen({
   const lock = currentVisit?.lock;
   const revision = lock?.locked ? lock.acceptedRevision : baseRevision;
   const pinned = record.pinnedPreview;
-  const pinDigest = contractPacketDigest(pinned?.packet);
-  const lockDigest = contractPacketDigest(lock?.packet);
-  const wrongPacket = !!lock && (lock.locked ? pinned?.revision !== revision || (!!lockDigest && pinDigest !== lockDigest)
-    : pinDigest !== null);
+  const working = lock?.locked === false;
+  const expectedDigest = working ? null : previewPacketDigest(lock?.packet) ?? undefined;
+  const wrongPacket = (!!lock?.locked && pinned?.revision !== revision) || !previewPacketMatches(pinned?.packet, expectedDigest);
   const checked = attempt?.key === currentVisit?.key && attempt?.revision === revision;
   useEffect(() => {
     if (!currentVisit || checked || revision === null) return;
-    const step = previewPinStep(record, unsavedEdit, true, revision);
-    if (step === 'wait' || (step === 'shown' && !wrongPacket)) return;
+    const step = previewPinStep(record, unsavedEdit, true, revision, expectedDigest);
+    if (step !== 'pin') return;
     let live = true;
     const stillCurrent = () => live && isCurrent(record);
-    void fetchPreviewPin(record, revision, stillCurrent).then((result) => {
+    void fetchPreviewPin(record, revision, stillCurrent, undefined, working).then((result) => {
       if (!stillCurrent() || result.kind === 'moved') return;
       const packet = result.kind === 'ready' ? result.record.pinnedPreview?.packet : null;
-      const digest = contractPacketDigest(packet);
-      const failed = !packet || (lockDigest !== null && digest !== lockDigest) || (lock?.locked === false && digest !== null);
+      const failed = !packet || !previewPacketMatches(packet, expectedDigest);
       setAttempt({ key: currentVisit.key, revision, failed });
       if (!failed && result.kind === 'ready') onPin(result.record);
     });
     return () => { live = false; };
-  }, [record, unsavedEdit, currentVisit, revision, checked, wrongPacket, lockDigest, lock, isCurrent, onPin]);
+  }, [record, unsavedEdit, currentVisit, revision, checked, expectedDigest, working, isCurrent, onPin]);
 
   const readFailed = checked && attempt?.failed;
   const packet = wrongPacket || (readFailed && pinned?.revision !== revision) ? null : pinned?.packet;
   const lockLabel = lock?.locked ? 'Accepted estimate'
     : lock ? lock.acceptedRevision === null ? 'Not accepted' : 'Unlocked working copy' : 'Acceptance status unavailable';
   const laterEdits = !lock?.locked && pinned && canonicalJson(record.snapshot) !== canonicalJson(pinned.snapshot);
-  const digest = contractPacketDigest(packet);
+  const digest = previewPacketDigest(packet);
   const paperStatus = view === 'contract' && digest ? `Accepted estimate · ${digest}`
     : view === 'contract' && lock?.locked === false ? 'Not accepted' : lockLabel;
   const emptyState = readFailed || (currentVisit && !lock && baseRevision !== null) ? 'Preview needs the local API.'

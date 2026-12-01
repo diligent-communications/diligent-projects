@@ -6,17 +6,13 @@ import { PacketBusiness } from './ProposalPaper';
 // Frozen-packet fields are optional while older pins and acceptances are still readable.
 type ContractTerms = {
   pricing: DrawPricing;
-  costPlusLines: { lineId: string; name?: string; markupBps: number | null }[];
+  costPlusLines: { lineId: string; label?: string; markupBps: number | null }[];
   contingencyCents: number | null;
 };
 type ContractPacket = Omit<Packet, 'contract'> & {
   digest?: string;
   contract: (Omit<NonNullable<Packet['contract']>, 'terms'> & { terms?: ContractTerms | null }) | null;
 };
-
-export function contractPacketDigest(packet: Packet | null | undefined) {
-  return (packet as ContractPacket | null | undefined)?.digest ?? null;
-}
 
 function ContractScope({ packet }: { packet: Packet }) {
   const content = packet.schema === 'estimate-packet/v1' ? packet : null;
@@ -125,7 +121,7 @@ export function ContractPaper({ packet }: { packet: Packet }) {
         {terms && <dl className="packet-parties">
           <div><dt>Pricing</dt><dd>{terms.pricing === 'cost_plus' ? 'Cost-Plus' : 'Fixed-Price'}</dd></div>
           {terms.costPlusLines.map((line) => (
-            <div key={line.lineId}><dt>Cost-Plus</dt><dd>{line.name ?? packet.lines.find((item) => item.id === line.lineId)?.name ?? line.lineId} · {formatRate(line.markupBps)} markup</dd></div>
+            <div key={line.lineId}><dt>Cost-Plus</dt><dd>{line.label ?? packet.lines.find((item) => item.id === line.lineId)?.name ?? line.lineId} · {formatRate(line.markupBps)} markup</dd></div>
           ))}
           <div><dt>Contingency approved</dt><dd>{terms.contingencyCents === null ? 'Not set' : formatCents(terms.contingencyCents)}</dd></div>
         </dl>}
