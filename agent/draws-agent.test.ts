@@ -126,11 +126,24 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
   const draft = ok(await call('draws.get_draw', { jobId, drawId: 'draw-1' })).data as { blockers: string[]; contingency: { remainingCents: number } };
   assert.deepEqual(draft.blockers, []);
 
-  // Issue (submit) the Draw: one number, one charge, a frozen packet.
-  const issued = ok(await call('draws.issue_draw', { jobId, baseRevision: revision, requestId: `${jobId}-issue`, drawId: 'draw-1' }));
-  const issue = issued.data as { snapshot: DrawPacketSnapshot; chargeId: string; drawNumber: number };
+  // Issue (submit) the Draw: one Draw number, one charge, a frozen packet, and one numbered invoice billed to a customer.
+  const customerId = `cus-${jobId}`;
+  ok(await call('billing.create_customer', { requestId: `${jobId}-customer`, customerId, name: 'Synthetic Customer A', billingAddress: '1 Sample Road' }));
+  const issueInput = { jobId, baseRevision: revision, requestId: `${jobId}-issue`, drawId: 'draw-1', billToCustomerId: customerId };
+  const issued = ok(await call('draws.issue_draw', issueInput));
+  const issue = issued.data as { snapshot: DrawPacketSnapshot; chargeId: string; drawNumber: number; invoiceId: string };
   assert.equal(issue.drawNumber, 1);
-  assert.equal(ok(await call('draws.issue_draw', { jobId, baseRevision: revision, requestId: `${jobId}-issue`, drawId: 'draw-1' })).replayed, true);
+  assert.equal(issue.snapshot.invoiceNumber, undefined, 'the packet carries no invoice number');
+  const invoice = issued.invoice as { invoiceId: string; number: string; status: string };
+  assert.deepEqual(invoice, { invoiceId: issue.invoiceId, number: 'INV-0001', status: 'issued' });
+  const replayedIssue = ok(await call('draws.issue_draw', issueInput));
+  assert.equal(replayedIssue.replayed, true);
+  assert.deepEqual(replayedIssue.invoice, invoice, 'a replayed issue gives the same invoice and number');
+  assert.equal((ok(await call('billing.list_invoices', { jobId })).invoices as unknown[]).length, 1, 'one invoice for the Draw');
+  const face = ok(await call('billing.reprint_invoice', { invoiceId: invoice.invoiceId })) as unknown as { face: { packet: DrawPacketSnapshot; totalCents: number; billTo: { name: string }; kind: string }; digest: string };
+  assert.deepEqual(face.face.packet, issue.snapshot, 'the invoice embeds the frozen packet');
+  assert.equal(face.face.totalCents, issue.snapshot.totals.customerChargeCents);
+  assert.equal(face.face.billTo.name, 'Synthetic Customer A');
   const issuedBook = issued.book as DrawBook;
   assert.equal(issuedBook.lines.find((item) => item.lineId === line.lineId)?.approvedCents, line.approvedCents, 'the overage never raises the line');
   const after = ok(await call('draws.get_book', { jobId })).data as { contingency: { remainingCents: number | null } };
@@ -153,6 +166,37 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
   revision = ok(await call('draws.set_line_amount', { jobId, baseRevision: revision, requestId: `${jobId}-reopened`, drawId: 'draw-2', lineId: line.lineId, currentCents: 100 })).revision;
   ok(await call('draws.remove_draft', { jobId, baseRevision: revision, requestId: `${jobId}-drop-2`, drawId: 'draw-2' }));
   assert.deepEqual(ok(await call('draws.reprint_packet', { jobId, drawId: 'draw-1' })).data, issue.snapshot);
+
+  // The frozen invoice does not move when the customer, the business settings, the job or the Draw change.
+  const customer = ok(await call('billing.get_customer', { customerId })) as unknown as { customer: { revision: number } };
+  ok(await call('billing.update_customer', { customerId, baseRevision: customer.customer.revision, requestId: `${jobId}-rename-customer`, changes: { name: 'Synthetic Customer Renamed' } }));
+  const settings = ok(await call('billing.get_settings', {}));
+  ok(await call('billing.update_settings', { baseRevision: settings.revision, requestId: `${jobId}-business`, business: { name: 'Sample Builder Renamed' } }));
+  const job = ok(await call('job.read', { jobId }));
+  ok(await call('job.update_details', { jobId, baseRevision: job.revision, requestId: `${jobId}-job-edit`, customerName: 'Sample Customer Renamed' }));
+  assert.deepEqual(ok(await call('billing.reprint_invoice', { invoiceId: invoice.invoiceId })).face, face.face);
+  assert.equal(ok(await call('billing.reprint_invoice', { invoiceId: invoice.invoiceId })).digest, face.digest);
+
+  // Void, reopen, fix and issue again: the same Draw number, a new invoice number, linked both ways.
+  revision = ok(await call('draws.get_book', { jobId })).revision;
+  refusedWith(await call('draws.reopen_draw', { jobId, baseRevision: revision, requestId: `${jobId}-reopen-early`, drawId: 'draw-1' }), 'invoice_not_void');
+  const before = ok(await call('billing.get_invoice', { invoiceId: invoice.invoiceId })) as unknown as { invoice: { revision: number } };
+  ok(await call('billing.void_invoice', { invoiceId: invoice.invoiceId, baseRevision: before.invoice.revision, requestId: `${jobId}-void`, reason: 'Wrong amount billed' }));
+  const voidBook = ok(await call('draws.get_book', { jobId })).data as { invoices: Record<string, { status: string; number: string }> };
+  assert.deepEqual([voidBook.invoices['draw-1']?.status, voidBook.invoices['draw-1']?.number], ['void', 'INV-0001'], 'the Draw stays issued with its invoice void');
+  revision = ok(await call('draws.reopen_draw', { jobId, baseRevision: revision, requestId: `${jobId}-reopen-1`, drawId: 'draw-1' })).revision;
+  revision = ok(await call('draws.set_line_amount', { jobId, baseRevision: revision, requestId: `${jobId}-fix`, drawId: 'draw-1', lineId: line.lineId, currentCents: 1_000 })).revision;
+  const reissued = ok(await call('draws.issue_draw', { jobId, baseRevision: revision, requestId: `${jobId}-reissue`, drawId: 'draw-1', billToCustomerId: customerId }));
+  assert.equal((reissued.data as { drawNumber: number }).drawNumber, 1, 'the reissued Draw keeps its number');
+  const second = reissued.invoice as { invoiceId: string; number: string };
+  assert.equal(second.number, 'INV-0002');
+  const linked = ok(await call('billing.get_invoice', { invoiceId: second.invoiceId })) as unknown as { replacesNumber: string };
+  assert.equal(linked.replacesNumber, 'INV-0001');
+  const old = ok(await call('billing.reprint_invoice', { invoiceId: invoice.invoiceId }));
+  assert.deepEqual([old.status, old.replacedByNumber], ['void', 'INV-0002']);
+  assert.deepEqual(old.face, face.face, 'the void invoice keeps its face');
+  assert.equal(((ok(await call('draws.get_draw', { jobId, drawId: 'draw-1' })).data as { priorInvoices: { number: string }[] }).priorInvoices)[0]?.number, 'INV-0001');
+
   const history = ok(await call('draws.history', { jobId })).data as Array<{ actor: unknown }>;
   for (const entry of history) assert.deepEqual(entry.actor, { kind: 'agent', label });
   return reprint;
@@ -164,7 +208,13 @@ async function appPacket(appFetch: typeof fetch, jobId: string): Promise<DrawPac
   if (standing.kind !== 'accepted') assert.fail(`the app found no Draw book: ${standing.kind}`);
   const draw = standing.state.book.draws.find((item) => item.drawId === 'draw-1');
   if (!draw?.issue) assert.fail('the app found no issued Draw');
-  return draw.issue.snapshot;
+  return draw.priorIssues?.length ? (await readFirstIssuedPacket(appFetch, draw.priorIssues[0]!.invoiceId!)) : draw.issue.snapshot;
+}
+
+/** The first issue's packet, as the app reads it from its void invoice once the Draw was reopened and issued again. */
+async function readFirstIssuedPacket(appFetch: typeof fetch, invoiceId: string): Promise<DrawPacketSnapshot> {
+  const answer = (await callDrawsOperation('billing.reprint_invoice', { invoiceId }, appFetch)) as OperationAnswer;
+  return (ok(answer) as unknown as { face: { packet: DrawPacketSnapshot } }).face.packet;
 }
 
 test('an agent accepts the estimate and bills a Draw through the CLI, and the app reads the same frozen packet', async () => {

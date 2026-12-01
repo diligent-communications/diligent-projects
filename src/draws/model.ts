@@ -44,12 +44,23 @@ export type DrawLineEntry = {
 export type IssueRecord = {
   chargeId: string;
   drawNumber: number;
-  invoiceNumber: string;
+  /**
+   * The Billing invoice issued for this Draw (`inv-` + a digest of job, Draw and issue request). Billing owns the
+   * invoice and its number; Draws keeps only the reference. A Draw issued before Draw invoices has none.
+   */
+  invoiceId?: string;
+  /** The Billing customer the invoice is billed to; null or absent means the Draw book's customer label. */
+  billToCustomerId?: string | null;
+  /** Only on a Draw issued before Draw invoices: its synthetic preview number. Never set on a new issue. */
+  invoiceNumber?: string;
   issuedAt: string;
   actor: Actor;
   requestId: string;
   snapshot: DrawPacketSnapshot;
 };
+
+/** An earlier issue of a Draw that was voided and reopened. Kept so the voided invoice stays linked to its Draw. */
+export type PriorIssue = { invoiceId: string | null; drawNumber: number; issueDate: string; requestId: string };
 
 export type Draw = {
   drawId: string;
@@ -59,6 +70,8 @@ export type Draw = {
   entries: DrawLineEntry[];
   contingencyRows: ContingencyRow[];
   issue: IssueRecord | null;
+  /** Earlier issues of this Draw, oldest first. Present only on a Draw that was reopened. */
+  priorIssues?: PriorIssue[];
 };
 
 export type VendorBillSource = 'synthetic_feed' | 'manual_upload';
@@ -156,7 +169,11 @@ export type DrawPacketSnapshot = {
   jobLabel: string;
   drawId: string;
   drawNumber: number;
-  invoiceNumber: string;
+  /**
+   * Only on packets issued before Draw invoices (a synthetic `PREVIEW-` number). New packets carry no invoice
+   * number: the Billing invoice owns it and embeds this packet. The digest covers whatever fields were stored.
+   */
+  invoiceNumber?: string;
   chargeId: string;
   issuedAt: string;
   /**
@@ -302,7 +319,10 @@ const messages: Record<string, string> = {
   tax_rate_out_of_range: 'Enter a tax rate from 0 to 100 percent, with up to two decimals.',
   draw_issued_locked: 'This Draw is issued and cannot be changed.',
   draw_already_issued: 'This Draw was already issued.',
-  draw_not_issued: 'This Draw has not been issued yet, so there is no issued packet.',
+  draw_not_issued: 'This Draw has not been issued yet, so there is no issued packet or invoice.',
+  later_draw_issued: 'A later Draw is issued on this job. Only the latest issued Draw can be voided and reopened.',
+  invoice_not_void: 'Void this Draw’s invoice (with a reason) before reopening the Draw.',
+  reopened_draw_open: 'A reopened Draw on this job is still a draft. Issue or delete it before issuing another Draw.',
   draw_empty: 'This Draw has nothing to bill.',
   draw_exists: 'A Draw with that ID already exists.',
   percent_complete_stale: 'A percent-complete amount was figured before a later Draw was issued. Enter the percent again to recalculate it.',
@@ -336,7 +356,6 @@ const messages: Record<string, string> = {
   label_required: 'Enter a name for the line.',
   amount_out_of_range: 'This amount is outside the range Draws can store. Nothing was saved.',
   packet_digest_mismatch: 'This issued packet no longer matches its fingerprint, so it is not shown. Contact support before reprinting.',
-  invoice_number_missing: 'An invoice number could not be assigned. Nothing was issued.',
   invalid_id: 'An ID has characters IDs do not allow.',
   book_exists: 'This job already has a Draw book.',
   estimate_not_accepted: 'This job is still a Prospect. Accept its estimate before creating Draws.',

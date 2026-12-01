@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -29,7 +29,9 @@ import type { Actor, DrawBook, DrawPacketSnapshot } from '../src/draws/model.ts'
 import { createDrawsStore, type DrawsStore } from './draws-store.ts';
 import { chargeIdFor, createDrawBook, drawsCommandChange, drawsOperations, drawsStoreFor } from './draws-operations.ts';
 import { createJobStore, type JobStore } from './job-store.ts';
-import { OperationFailure, catalogView, httpStatus, runOperation, validActor, type InvoiceNumberFormatter, type OperationAnswer } from './operations.ts';
+import { billingStoreFor } from './billing-store.ts';
+import { catchUpDrawInvoices, issueDrawInvoice } from './draw-invoices.ts';
+import { OperationFailure, catalogView, httpStatus, runOperation, validActor, type OperationAnswer } from './operations.ts';
 
 type DrawsOperationAnswer = OperationAnswer;
 const drawsHttpStatus = httpStatus;
@@ -51,17 +53,17 @@ function jobStoreOf(store: DrawsStore): JobStore {
  * is not a catalog operation (only `estimate.accept` creates a book there); these tests start from a synthetic book
  * through the same create path `estimate.accept` uses.
  */
-function runDrawsOperation(store: DrawsStore, name: string, input: Record<string, unknown>, actor: unknown, options: { now?: () => string; formatInvoiceNumber?: InvoiceNumberFormatter } = {}): DrawsOperationAnswer {
+function runDrawsOperation(store: DrawsStore, name: string, input: Record<string, unknown>, actor: unknown, options: { now?: () => string } = {}): DrawsOperationAnswer {
   const clock = options.now ?? (() => new Date().toISOString());
   if (name === 'draws.create_book') {
     try {
-      return { ok: true, operation: name, result: createDrawBook({ store, actor: actor as Actor, now: clock, formatInvoiceNumber: options.formatInvoiceNumber }, name, input) };
+      return { ok: true, operation: name, result: createDrawBook({ store, actor: actor as Actor, now: clock }, name, input) };
     } catch (error) {
       if (!(error instanceof OperationFailure)) throw error;
       return { ok: false, operation: 'estimate.accept', error: { code: error.code, message: error.message, ...(error.details ? { details: error.details } : {}) } };
     }
   }
-  return runOperation(jobStoreOf(store), name, input, actor as Actor, clock, undefined, { formatInvoiceNumber: options.formatInvoiceNumber });
+  return runOperation(jobStoreOf(store), name, input, actor as Actor, clock, () => '2026-11-30');
 }
 
 const person: Actor = { kind: 'person', label: 'Sample Owner' };
@@ -720,4 +722,267 @@ test('estimate.accept builds the Draw book from the estimate; a Prospect job has
   // A job the API has never seen is unknown, not a Prospect.
   failure(run('draws.get_book', { jobId: 'SYN-JOB-NONE' }), 404, 'unknown_job');
   failure(run('estimate.accept', { jobId: 'SYN-JOB-NONE', requestId: 'x' }), 404, 'unknown_job');
+});
+
+/* ------------------------------------------------------------------ Draw invoices (Billing slice B) */
+
+/** A Billing operation through the same catalog, beside the Draws store's job store. */
+function billing(store: DrawsStore, name: string, input: Record<string, unknown>, actor: Actor = person): DrawsOperationAnswer {
+  return runOperation(jobStoreOf(store), name, input, actor, now, () => '2026-11-30');
+}
+
+type InvoiceAnswer = { invoiceId: string; number: string | null; status: string };
+type Face = { number: string; kind: string; lines: { lineId: string; description: string; amountCents: number }[]; subtotalCents: number; taxCents: number; totalCents: number; billTo: { customerId: string | null; name: string }; replacesNumber: string | null; drawNumber?: number; packet?: DrawPacketSnapshot };
+type Reprint = { invoiceId: string; number: string; status: string; face: Face; digest: string; replacedByNumber: string | null };
+
+function invoiceOf(answer: DrawsOperationAnswer): InvoiceAnswer {
+  return (ok(answer) as unknown as { invoice: InvoiceAnswer }).invoice;
+}
+
+function reprint(store: DrawsStore, invoiceId: string): Reprint {
+  return ok(billing(store, 'billing.reprint_invoice', { invoiceId })) as unknown as Reprint;
+}
+
+function invoiceRevision(store: DrawsStore, invoiceId: string): number {
+  return (ok(billing(store, 'billing.get_invoice', { invoiceId })) as unknown as { invoice: { revision: number } }).invoice.revision;
+}
+
+function voidInvoice(store: DrawsStore, invoiceId: string, requestId: string) {
+  return billing(store, 'billing.void_invoice', { invoiceId, baseRevision: invoiceRevision(store, invoiceId), requestId, reason: 'Synthetic correction' });
+}
+
+/** A draft Draw ready to issue: tax 0%, and `cents` billed on the foundation line. */
+function readyDraw(store: DrawsStore, drawId: string, cents: number) {
+  ok(write(store, 'draws.create_draft', { drawId }));
+  ok(write(store, 'draws.set_tax_rate', { drawId, taxRateBps: 0 }));
+  ok(write(store, 'draws.set_line_amount', { drawId, lineId: 'ln-foundation', currentCents: cents }));
+}
+
+function standalone(store: DrawsStore, invoiceId: string) {
+  ok(billing(store, 'billing.create_invoice', { requestId: `new-${invoiceId}`, invoiceId, customerId: 'cus-a' }));
+  ok(billing(store, 'billing.put_invoice_line', { invoiceId, baseRevision: 1, requestId: `line-${invoiceId}`, line: { lineId: 'l1', description: 'Synthetic work', amountCents: 10_000 } }));
+  ok(billing(store, 'billing.update_invoice', { invoiceId, baseRevision: 2, requestId: `tax-${invoiceId}`, changes: { taxRateBps: 0 } }));
+  return billing(store, 'billing.issue_invoice', { invoiceId, baseRevision: 3, requestId: `issue-${invoiceId}` });
+}
+
+function withCustomer(): DrawsStore {
+  const store = seeded();
+  ok(billing(store, 'billing.create_customer', { requestId: 'cus-a', customerId: 'cus-a', name: 'Synthetic Customer A', billingAddress: '1 Sample Road' }));
+  return store;
+}
+
+test('issuing a Draw issues one numbered invoice with its packet; a replay gives the same number; one series with standalone invoices', () => {
+  const store = withCustomer();
+  assert.equal((ok(standalone(store, 'inv-s1')).data as { invoice: { number: string } }).invoice.number, 'INV-0001');
+  ok(write(store, 'draws.create_draft', { drawId: 'd1' }));
+  ok(write(store, 'draws.set_tax_rate', { drawId: 'd1', taxRateBps: 825 }));
+  ok(write(store, 'draws.set_line_amount', { drawId: 'd1', lineId: 'ln-foundation', currentCents: 800_000 }));
+  ok(write(store, 'draws.add_contingency_row', { drawId: 'd1', row: { rowId: 'c1', description: 'Synthetic overage', amountCents: 120_000, attributedLineId: null, costCode: null } }));
+  const base = store.read('job-synthetic-1')?.revision;
+
+  // A Bill To customer that does not exist is refused before anything is written.
+  failure(call(store, 'draws.issue_draw', { requestId: 'issue-bad', baseRevision: base, drawId: 'd1', billToCustomerId: 'cus-missing' }), 404, 'unknown_customer');
+  assert.equal(store.read('job-synthetic-1')?.revision, base, 'nothing was saved');
+
+  const input = { requestId: 'issue-1', baseRevision: base, drawId: 'd1', billToCustomerId: 'cus-a' };
+  const first = ok(call(store, 'draws.issue_draw', input));
+  const invoice = invoiceOf(call(store, 'draws.issue_draw', input));
+  assert.deepEqual(invoiceOf({ ok: true, operation: 'draws.issue_draw', result: first }), invoice);
+  assert.equal(invoice.number, 'INV-0002', 'the Draw invoice takes the next number in the one series');
+  assert.equal(invoice.status, 'issued');
+  const data = first.data as { snapshot: DrawPacketSnapshot; invoiceId: string; billToCustomerId: string };
+  assert.equal(data.invoiceId, invoice.invoiceId);
+  assert.equal(data.billToCustomerId, 'cus-a');
+  assert.equal(data.snapshot.invoiceNumber, undefined, 'the packet has no invoice number');
+
+  const printed = reprint(store, invoice.invoiceId);
+  assert.equal(printed.face.kind, 'draw');
+  assert.deepEqual(printed.face.packet, data.snapshot, 'the frozen packet is embedded');
+  assert.equal(printed.face.drawNumber, 1);
+  assert.deepEqual(printed.face.lines.map((line) => [line.description, line.amountCents]), [['Fixed-price work, Draw 1', 800_000], ['Contingency, Draw 1', 120_000]]);
+  assert.deepEqual([printed.face.subtotalCents, printed.face.taxCents, printed.face.totalCents], [920_000, 75_900, 995_900]);
+  assert.equal(printed.face.totalCents, data.snapshot.totals.customerChargeCents);
+  assert.deepEqual(printed.face.billTo, { customerId: 'cus-a', name: 'Synthetic Customer A', billingAddress: '1 Sample Road' });
+
+  const book = ok(call(store, 'draws.get_book', {})).data as { invoices: Record<string, unknown> };
+  assert.deepEqual(book.invoices.d1, { invoiceId: invoice.invoiceId, number: 'INV-0002', status: 'issued', replacedByNumber: null });
+  const draw = ok(call(store, 'draws.get_draw', { drawId: 'd1' })).data as { invoice: unknown; priorInvoices: unknown[] };
+  assert.deepEqual(draw.invoice, book.invoices.d1);
+  assert.deepEqual(draw.priorInvoices, []);
+
+  assert.equal((ok(standalone(store, 'inv-s2')).data as { invoice: { number: string } }).invoice.number, 'INV-0003', 'consecutive numbers across both kinds');
+  const register = ok(billing(store, 'billing.list_invoices', {})) as unknown as { invoices: { number: string; kind: string }[] };
+  assert.deepEqual(register.invoices.map((row) => [row.number, row.kind]), [['INV-0001', 'standalone'], ['INV-0002', 'draw'], ['INV-0003', 'standalone']]);
+});
+
+test('a Draw issued with no Bill To bills the book\'s customer label; the face lists only the charges it has', () => {
+  const store = seeded();
+  readyDraw(store, 'd1', 50_000);
+  const invoice = invoiceOf(write(store, 'draws.issue_draw', { drawId: 'd1' }));
+  const face = reprint(store, invoice.invoiceId).face;
+  assert.deepEqual(face.billTo, { customerId: null, name: 'Sample Customer', billingAddress: '' });
+  assert.deepEqual(face.lines.map((line) => line.lineId), ['fixed-price'], 'a zero Contingency row is left out');
+});
+
+test('no second invoice for a Draw: a second issue is refused, a replay adds nothing, and the store refuses a second live invoice', () => {
+  const store = withCustomer();
+  readyDraw(store, 'd1', 10_000);
+  const base = store.read('job-synthetic-1')?.revision;
+  const invoice = invoiceOf(call(store, 'draws.issue_draw', { requestId: 'issue-1', baseRevision: base, drawId: 'd1' }));
+  invoiceOf(call(store, 'draws.issue_draw', { requestId: 'issue-1', baseRevision: base, drawId: 'd1' }));
+  failure(write(store, 'draws.issue_draw', { drawId: 'd1' }), 409, 'draw_already_issued');
+  const draws = ok(billing(store, 'billing.list_invoices', { kind: 'draw' })) as unknown as { invoices: unknown[] };
+  assert.equal(draws.invoices.length, 1);
+
+  // Even if a Draw record somehow carried a second invoice ID, Billing refuses a second invoice that is not void.
+  const book = structuredClone(store.read('job-synthetic-1')!.book);
+  book.draws[0]!.issue!.invoiceId = 'inv-other';
+  assert.throws(() => issueDrawInvoice(billingStoreFor(jobStoreOf(store)), book, 'd1', now()), (error: unknown) => error instanceof OperationFailure && error.code === 'draw_invoice_exists');
+  assert.equal(reprint(store, invoice.invoiceId).status, 'issued');
+  assert.equal((ok(billing(store, 'billing.list_invoices', { kind: 'draw' })) as unknown as { invoices: unknown[] }).invoices.length, 1);
+
+  // A Draw invoice is corrected through its Draw, not as a standalone replacement.
+  ok(voidInvoice(store, invoice.invoiceId, 'void-1'));
+  const refused = billing(store, 'billing.create_invoice', { requestId: 'fix-draw', replacesInvoiceId: invoice.invoiceId });
+  assert.equal(refused.ok, false);
+  if (!refused.ok) {
+    assert.equal(refused.error.code, 'draw_invoice_not_replaceable');
+    assert.match(refused.error.message, /reopen/i);
+    assert.equal(httpStatus(refused), 409);
+  }
+});
+
+test('a Draw issued with its invoice write lost is finished by a retry of the same request and by the start-up catch-up', () => {
+  const store = withCustomer();
+  const blocker = join(store.directory, 'billing.json.tmp');
+  readyDraw(store, 'd1', 10_000);
+  const base = store.read('job-synthetic-1')!.revision;
+  mkdirSync(blocker); // the next Billing save fails, as if the process stopped between the two writes
+  const lost = failure(call(store, 'draws.issue_draw', { requestId: 'lost-1', baseRevision: base, drawId: 'd1' }), 503, 'draw_invoice_not_saved');
+  assert.match(lost.message, /same request/);
+  assert.equal(store.read('job-synthetic-1')?.book.draws[0]?.status, 'issued', 'the Draw is issued');
+  const pending = ok(call(store, 'draws.get_book', {})).data as { invoices: Record<string, { status: string; number: string | null }> };
+  assert.deepEqual([pending.invoices.d1?.status, pending.invoices.d1?.number], ['missing', null]);
+  rmSync(blocker, { recursive: true });
+  const retried = ok(call(store, 'draws.issue_draw', { requestId: 'lost-1', baseRevision: base, drawId: 'd1' }));
+  assert.equal(retried.replayed, true);
+  assert.equal(invoiceOf({ ok: true, operation: 'draws.issue_draw', result: retried }).number, 'INV-0001');
+
+  readyDraw(store, 'd2', 10_000);
+  mkdirSync(blocker);
+  const base2 = store.read('job-synthetic-1')!.revision;
+  failure(call(store, 'draws.issue_draw', { requestId: 'lost-2', baseRevision: base2, drawId: 'd2' }), 503, 'draw_invoice_not_saved');
+  rmSync(blocker, { recursive: true });
+  const caughtUp = catchUpDrawInvoices(billingStoreFor(jobStoreOf(store)), store, now());
+  assert.deepEqual(caughtUp.issued.map((item) => [item.drawId, item.number]), [['d2', 'INV-0002']]);
+  assert.deepEqual(caughtUp.failed, []);
+  assert.deepEqual(catchUpDrawInvoices(billingStoreFor(jobStoreOf(store)), store, now()).issued, [], 'a second run finds nothing to do');
+  assert.equal(invoiceOf(call(store, 'draws.issue_draw', { requestId: 'lost-2', baseRevision: base2, drawId: 'd2' })).number, 'INV-0002', 'the retry finds the same invoice');
+});
+
+test('void then reopen, fix and reissue: same Draw number, new invoice number, links both ways; reopen and void rules', () => {
+  const store = withCustomer();
+  readyDraw(store, 'd1', 100_000);
+  const first = invoiceOf(write(store, 'draws.issue_draw', { drawId: 'd1', billToCustomerId: 'cus-a' }));
+  failure(write(store, 'draws.reopen_draw', { drawId: 'd1' }), 409, 'invoice_not_void');
+  failure(write(store, 'draws.reopen_draw', { drawId: 'nope' }), 404, 'unknown_draw');
+  ok(voidInvoice(store, first.invoiceId, 'void-d1'));
+  failure(voidInvoice(store, first.invoiceId, 'void-d1-again'), 409, 'invoice_already_void');
+
+  // Voiding changes only the invoice: Draw 2 can still be issued, and then Draw 1 can no longer be reopened.
+  readyDraw(store, 'd2', 100_000);
+  ok(write(store, 'draws.add_contingency_row', { drawId: 'd2', row: { rowId: 'c1', description: 'Synthetic overage', amountCents: 10_000, attributedLineId: null, costCode: null } }));
+  const second = invoiceOf(write(store, 'draws.issue_draw', { drawId: 'd2', billToCustomerId: 'cus-a' }));
+  assert.equal(second.number, 'INV-0002');
+  const later = failure(write(store, 'draws.reopen_draw', { drawId: 'd1' }), 409, 'later_draw_issued');
+  assert.equal(later.details?.laterDrawId, 'd2');
+
+  // A third Draw makes Draw 2 an earlier one: its invoice cannot be voided until Draw 3 is unwound.
+  readyDraw(store, 'd3', 10_000);
+  const third = invoiceOf(write(store, 'draws.issue_draw', { drawId: 'd3' }));
+  const blocked = failure(voidInvoice(store, second.invoiceId, 'void-d2-early'), 409, 'later_draw_issued');
+  assert.match(blocked.message, /Draw 3/);
+  ok(voidInvoice(store, third.invoiceId, 'void-d3'));
+  ok(write(store, 'draws.reopen_draw', { drawId: 'd3' }));
+  ok(write(store, 'draws.remove_draft', { drawId: 'd3' }));
+  assert.equal(reprint(store, third.invoiceId).status, 'void', 'a deleted reopened draft leaves its void invoice on record');
+
+  const voidedFace = reprint(store, second.invoiceId).face;
+  const ledgerBefore = (ok(call(store, 'draws.get_book', {})).data as { contingency: { issuedCents: number; reservedDraftCents: number } }).contingency;
+  ok(voidInvoice(store, second.invoiceId, 'void-d2'));
+  const reopened = ok(write(store, 'draws.reopen_draw', { drawId: 'd2' }));
+  const draft = reopened.book.draws.find((draw) => draw.drawId === 'd2')!;
+  assert.equal(draft.status, 'draft');
+  assert.equal(draft.taxRateBps, 0, 'the tax rate is kept');
+  assert.equal(draft.entries.find((entry) => entry.lineId === 'ln-foundation')?.currentCents, 100_000, 'amounts are kept');
+  assert.equal(draft.contingencyRows.length, 1, 'Contingency rows are kept');
+  assert.deepEqual(draft.priorIssues?.map((prior) => [prior.invoiceId, prior.drawNumber]), [[second.invoiceId, 2]]);
+  const ledgerAfter = (ok(call(store, 'draws.get_book', {})).data as { contingency: { issuedCents: number; reservedDraftCents: number } }).contingency;
+  assert.equal(ledgerAfter.issuedCents, ledgerBefore.issuedCents - 10_000, 'its Contingency is no longer issued');
+  assert.equal(ledgerAfter.reservedDraftCents, ledgerBefore.reservedDraftCents + 10_000, 'and is held by drafts again');
+
+  // While the reopened Draw is a draft, no other Draw on the job can be issued.
+  readyDraw(store, 'd4', 10_000);
+  const view = ok(call(store, 'draws.get_draw', { drawId: 'd4' })).data as { blockers: string[] };
+  assert.ok(view.blockers.includes('reopened_draw_open'));
+  failure(write(store, 'draws.issue_draw', { drawId: 'd4' }), 422, 'reopened_draw_open');
+  assert.deepEqual((ok(call(store, 'draws.get_draw', { drawId: 'd2' })).data as { blockers: string[] }).blockers, []);
+
+  // Fix and issue again.
+  ok(write(store, 'draws.set_line_amount', { drawId: 'd2', lineId: 'ln-foundation', currentCents: 90_000 }));
+  const reissue = ok(write(store, 'draws.issue_draw', { drawId: 'd2', billToCustomerId: 'cus-a' }));
+  assert.equal((reissue.data as { drawNumber: number }).drawNumber, 2, 'the Draw keeps its number');
+  const replacement = invoiceOf({ ok: true, operation: 'draws.issue_draw', result: reissue });
+  assert.equal(replacement.number, 'INV-0004', 'a new number; the void numbers are never reused');
+  const newFace = reprint(store, replacement.invoiceId).face;
+  assert.equal(newFace.replacesNumber, 'INV-0002');
+  assert.equal(newFace.totalCents, 100_000);
+  const old = reprint(store, second.invoiceId);
+  assert.deepEqual([old.status, old.replacedByNumber], ['void', 'INV-0004']);
+  assert.deepEqual(old.face, voidedFace, 'the void invoice reprints unchanged apart from its status');
+  const replacementView = ok(billing(store, 'billing.get_invoice', { invoiceId: replacement.invoiceId })) as unknown as { invoice: { replacesInvoiceId: string }; replacesNumber: string };
+  assert.deepEqual([replacementView.invoice.replacesInvoiceId, replacementView.replacesNumber], [second.invoiceId, 'INV-0002']);
+  const book = ok(call(store, 'draws.get_book', {})).data as { invoices: Record<string, { number: string; status: string; replacedByNumber: string | null }> };
+  assert.deepEqual(book.invoices.d2, { invoiceId: replacement.invoiceId, number: 'INV-0004', status: 'issued', replacedByNumber: null });
+  assert.deepEqual(book.invoices.d1, { invoiceId: first.invoiceId, number: 'INV-0001', status: 'void', replacedByNumber: null });
+  assert.deepEqual((ok(call(store, 'draws.get_draw', { drawId: 'd2' })).data as { priorInvoices: unknown[] }).priorInvoices, [{ invoiceId: second.invoiceId, number: 'INV-0002', status: 'void', replacedByNumber: 'INV-0004' }]);
+
+  // Now the other Draw can be issued, as Draw 3.
+  assert.equal((ok(write(store, 'draws.issue_draw', { drawId: 'd4' })).data as { drawNumber: number }).drawNumber, 3);
+});
+
+test('a frozen Draw invoice reprints unchanged after edits to the customer, the settings and the Draw book', () => {
+  const store = withCustomer();
+  readyDraw(store, 'd1', 100_000);
+  const invoice = invoiceOf(write(store, 'draws.issue_draw', { drawId: 'd1', billToCustomerId: 'cus-a' }));
+  const before = reprint(store, invoice.invoiceId);
+  ok(billing(store, 'billing.update_customer', { customerId: 'cus-a', baseRevision: 1, requestId: 'cus-edit', changes: { name: 'Synthetic Customer Renamed', billingAddress: '2 Other Road' } }));
+  ok(billing(store, 'billing.update_settings', { baseRevision: 1, requestId: 'settings-edit', prefix: 'SYN-', nextNumber: 50, business: { name: 'Sample Builder Renamed' } }));
+  ok(write(store, 'draws.rename_line', { lineId: 'ln-foundation', label: 'Renamed foundation' }));
+  ok(write(store, 'draws.fund_contingency', { fundedCents: 600_000 }));
+  const after = reprint(store, invoice.invoiceId);
+  assert.deepEqual(after.face, before.face);
+  assert.equal(after.digest, before.digest);
+  assert.equal(after.number, 'INV-0001');
+});
+
+test('a number text another invoice already prints is refused at issue, for a Draw and for a standalone invoice', () => {
+  const store = withCustomer();
+  // Prefix "INV-1" with sequence 5 prints INV-10005.
+  ok(billing(store, 'billing.update_settings', { baseRevision: 1, requestId: 's1', prefix: 'INV-1', nextNumber: 5 }));
+  assert.equal((ok(standalone(store, 'inv-a')).data as { invoice: { number: string } }).invoice.number, 'INV-10005');
+  // Prefix "INV-" with sequence 10005 would print it again.
+  ok(billing(store, 'billing.update_settings', { baseRevision: 2, requestId: 's2', prefix: 'INV-', nextNumber: 10005 }));
+  readyDraw(store, 'd1', 10_000);
+  const base = store.read('job-synthetic-1')!.revision;
+  const refused = failure(write(store, 'draws.issue_draw', { drawId: 'd1' }), 409, 'invoice_number_taken');
+  assert.match(refused.message, /INV-10005/);
+  assert.equal(store.read('job-synthetic-1')?.revision, base, 'the Draw was not issued');
+  const standaloneRefused = standalone(store, 'inv-b');
+  assert.equal(standaloneRefused.ok, false);
+  if (!standaloneRefused.ok) assert.equal(standaloneRefused.error.code, 'invoice_number_taken');
+  assert.equal((ok(billing(store, 'billing.get_settings', {})) as unknown as { nextNumber: number }).nextNumber, 10005, 'nothing moved the counter');
+  // Raising the next number past it issues normally.
+  ok(billing(store, 'billing.update_settings', { baseRevision: 3, requestId: 's3', nextNumber: 10006 }));
+  assert.equal(invoiceOf(write(store, 'draws.issue_draw', { drawId: 'd1' })).number, 'INV-10006');
 });

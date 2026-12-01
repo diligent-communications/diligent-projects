@@ -16,7 +16,6 @@ import {
   validateInput,
   type OperationAnswer,
   type OperationDefinition,
-  type InvoiceNumberFormatter,
   type OperationRefusal,
   type Workflow,
 } from './catalog.ts';
@@ -43,6 +42,7 @@ export {
 export { scheduleOperations, scheduleStoreFor } from './schedule-operations.ts';
 export { drawsOperations, drawsStoreFor } from './draws-operations.ts';
 export { billingOperations, billingStoreFor } from './billing-operations.ts';
+export { catchUpDrawInvoices } from './draw-invoices.ts';
 
 /** Every workflow, in catalog order. The registration point for a new workflow. */
 export const workflows: readonly Workflow[] = [estimateWorkflow, scheduleWorkflow, drawsWorkflow, billingWorkflow];
@@ -98,7 +98,6 @@ export function runOperation(
   actor: Actor,
   now: () => string = () => new Date().toISOString(),
   today: () => string = () => localToday(),
-  options: { formatInvoiceNumber?: InvoiceNumberFormatter } = {},
 ): OperationAnswer {
   const definition = findOperation(name);
   if (!definition) {
@@ -114,7 +113,7 @@ export function runOperation(
   }
   try {
     const input = validateInput(definition, rawInput ?? {});
-    return { ok: true, operation: definition.name, result: definition.run({ store, actor: checkedActor, now, today, formatInvoiceNumber: options.formatInvoiceNumber }, input) };
+    return { ok: true, operation: definition.name, result: definition.run({ store, actor: checkedActor, now, today }, input) };
   } catch (error) {
     if (error instanceof OperationFailure) {
       const refusal: OperationRefusal = { code: error.code, message: error.message };

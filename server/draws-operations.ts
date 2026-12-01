@@ -18,7 +18,7 @@
 import { applyDrawCommand, drawCommandTypes, parseDrawCommand, type DrawCommand, type DrawCommandType } from '../src/draws/commands.ts';
 import { contingencyLedger, drawHelperRows, drawTotals, findDraw, issueBlockers, parseNewBook } from '../src/draws/engine.ts';
 import { DrawsError, drawsIdPattern, maxBillDocumentBytes, messageForCode, type Actor, type BillDocument, type DrawBook } from '../src/draws/model.ts';
-import { reprintPacket, sha256Hex, type InvoiceNumberFormatter } from '../src/draws/packet.ts';
+import { reprintPacket, sha256Hex } from '../src/draws/packet.ts';
 import { lookupBills, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
 import { projectLine } from '../src/estimate/model.ts';
 import {
@@ -36,22 +36,15 @@ import {
 } from './catalog.ts';
 import { templates } from './estimate-operations.ts';
 import type { JobStore } from './job-store.ts';
-import { createDrawsStore, sha256Bytes, type DrawsApplyResult, type DrawsChange, type DrawsRecord, type DrawsStore } from './draws-store.ts';
+import { drawsStoreFor, sha256Bytes, type DrawsApplyResult, type DrawsChange, type DrawsRecord, type DrawsStore } from './draws-store.ts';
+import { billingStoreFor, type BillingStore } from './billing-store.ts';
+import { checkDrawIssue, drawInvoiceFacts, drawInvoiceFactsFor, drawInvoiceId, issueDrawInvoice, requireVoidDrawInvoice } from './draw-invoices.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
 // Store
 
-const drawsByJobStore = new WeakMap<JobStore, DrawsStore>();
-
-/** The Draws store beside a job store, in the same data directory. Opened once per job store. */
-export function drawsStoreFor(store: JobStore): DrawsStore {
-  let found = drawsByJobStore.get(store);
-  if (!found) {
-    found = createDrawsStore(store.directory);
-    drawsByJobStore.set(store, found);
-  }
-  return found;
-}
+// The store opener lives beside the store, so Billing's Draw invoice glue opens the same store (see draw-invoices.ts).
+export { drawsStoreFor };
 
 // ---------------------------------------------------------------------------------------------------------------
 // Refusals
@@ -78,8 +71,14 @@ const drawsRefusals: Record<string, number> = {
   contingency_row_exists: 409,
   estimate_not_accepted: 409,
   estimate_incomplete: 409,
+  unknown_customer: 404,
+  invoice_not_void: 409,
+  later_draw_issued: 409,
+  draw_invoice_exists: 409,
+  invoice_number_taken: 409,
   document_too_large: 413,
   document_write_unverified: 503,
+  draw_invoice_not_saved: 503,
 };
 
 /** Turn a Draws engine refusal into an operation refusal; anything else is thrown as it is. */
@@ -155,11 +154,14 @@ function checkNestedShape(type: DrawCommandType, values: Record<string, unknown>
 // ---------------------------------------------------------------------------------------------------------------
 // Writes
 
-/** What the Draws rule path can reach: the Draws store, the writer, the clock, and the pluggable invoice numbering. */
-export type DrawsContext = { store: DrawsStore; actor: Actor; now: () => string; formatInvoiceNumber?: InvoiceNumberFormatter };
+/**
+ * What the Draws rule path can reach: the Draws store, the writer and the clock; the Billing store, read to check that
+ * a Draw's invoice is void before it is reopened; and, for an issue, the invoice ID the server derived for it.
+ */
+export type DrawsContext = { store: DrawsStore; actor: Actor; now: () => string; billing?: BillingStore; invoiceId?: string };
 
 function drawsContext(context: OperationContext): DrawsContext {
-  return { store: drawsStoreFor(context.store), actor: context.actor, now: context.now, formatInvoiceNumber: context.formatInvoiceNumber };
+  return { store: drawsStoreFor(context.store), actor: context.actor, now: context.now, billing: billingStoreFor(context.store) };
 }
 
 /** The single charge id for a Draw. A replayed or concurrent issue can never produce a second one. */
@@ -388,9 +390,11 @@ const commandInputs: Record<DrawCommandType, { properties: Record<string, FieldS
         pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}$',
         description: 'Business issue date printed on the packet (YYYY-MM-DD, the issuer’s local day). It must be within one day of the moment of issue. Left out, it is the server’s local day.',
       },
+      billToCustomerId: id('Billing customer the Draw’s invoice is billed to (from billing.list_customers). Left out, the invoice bills the job’s customer name with no address.'),
     },
     required: ['drawId'],
   },
+  reopen_draw: { properties: { drawId: drawIdField } },
 };
 
 const commandText: Record<DrawCommandType, { title: string; description: string; app: string }> = {
@@ -431,7 +435,18 @@ const commandText: Record<DrawCommandType, { title: string; description: string;
     description: 'Store the file behind a bill that has none yet. Its SHA-256 comes from the bytes, and a file already on another bill is refused as a duplicate.',
     app: 'Vendor bills: Attach file',
   },
-  issue_draw: { title: 'Issue a Draw', description: 'Issue a draft: check limits, number it, and freeze its packet and single charge.', app: 'Draws: Issue Draw, then Confirm issue' },
+  issue_draw: {
+    title: 'Issue a Draw and its invoice',
+    description:
+      'Issue a draft and its invoice in one step: check limits and Billing first (writing nothing), give the Draw its number and freeze its packet and single charge, then issue one Billing invoice from it that takes the next number in the series and embeds the packet. A retry with the same requestId returns the same Draw and invoice number; if the invoice write was lost, that retry finishes it. The answer has invoice { invoiceId, number, status }.',
+    app: 'Draws: Issue Draw, then Confirm issue',
+  },
+  reopen_draw: {
+    title: 'Reopen an issued Draw',
+    description:
+      'Return the latest issued Draw to draft after its invoice was voided (billing.void_invoice), keeping its amounts, Contingency rows and tax rate for editing. Refused with draw_not_issued, invoice_not_void (naming the invoice) or later_draw_issued. While it is a draft no other Draw on the job can be issued (reopened_draw_open). Issuing it again keeps its Draw number and issues a new invoice that replaces the void one.',
+    app: 'Draws: void invoice banner, Reopen Draw (screen not built yet)',
+  },
 };
 
 function registerBillWithDocument(current: DrawBook, input: Record<string, unknown>, context: DrawsContext, command: DrawCommand): DrawBook {
@@ -493,7 +508,7 @@ function attachDocumentWithBytes(current: DrawBook, values: Record<string, unkno
 }
 
 function commandContext(context: DrawsContext, requestId: string, chargeId = '') {
-  return { actor: context.actor, requestId, now: context.now(), chargeId, formatInvoiceNumber: context.formatInvoiceNumber };
+  return { actor: context.actor, requestId, now: context.now(), chargeId, invoiceId: context.invoiceId };
 }
 
 /**
@@ -509,6 +524,10 @@ export function drawsCommandChange(type: DrawCommandType, book: DrawBook, values
   const fields: Record<string, unknown> = { type };
   for (const key of Object.keys(spec.properties)) if (key !== 'documentBase64' && key in values) fields[key] = values[key];
   const command = parseDrawCommand(fields);
+  if (command.type === 'reopen_draw') {
+    if (!context.billing) throw new Error('reopen_draw needs the Billing store');
+    requireVoidDrawInvoice(context.billing, findDraw(book, command.drawId));
+  }
   if (command.type === 'register_bill') return { book: registerBillWithDocument(book, values, context, command), data: null };
   const chargeId = command.type === 'issue_draw' ? chargeIdFor(book.jobId, command.drawId) : '';
   const next = applyDrawCommand(book, command, commandContext(context, values.requestId as string, chargeId));
@@ -516,7 +535,15 @@ export function drawsCommandChange(type: DrawCommandType, book: DrawBook, values
     const issue = findDraw(next, command.drawId).issue;
     return {
       book: next,
-      data: { chargeId: issue?.chargeId, invoiceNumber: issue?.invoiceNumber, drawNumber: issue?.drawNumber, issuedAt: issue?.issuedAt, issueDate: issue?.snapshot.issueDate, snapshot: issue?.snapshot },
+      data: {
+        chargeId: issue?.chargeId,
+        invoiceId: issue?.invoiceId ?? null,
+        billToCustomerId: issue?.billToCustomerId ?? null,
+        drawNumber: issue?.drawNumber,
+        issuedAt: issue?.issuedAt,
+        issueDate: issue?.snapshot.issueDate,
+        snapshot: issue?.snapshot,
+      },
     };
   }
   return { book: next, data: null };
@@ -607,7 +634,7 @@ const acceptEstimate: OperationDefinition = {
 // ---------------------------------------------------------------------------------------------------------------
 // The catalog
 
-const destructiveCommands = new Set<DrawCommandType>(['remove_draft', 'remove_contingency_row', 'remove_bill', 'detach_bill', 'reject_bill_match']);
+const destructiveCommands = new Set<DrawCommandType>(['remove_draft', 'remove_contingency_row', 'remove_bill', 'detach_bill', 'reject_bill_match', 'reopen_draw']);
 
 const commandOperations: OperationDefinition[] = drawCommandTypes.map((type) => {
   const spec = commandInputs[type];
@@ -631,29 +658,69 @@ const commandOperations: OperationDefinition[] = drawCommandTypes.map((type) => 
     },
     run(operationContext, input) {
       const context = drawsContext(operationContext);
+      if (type === 'issue_draw') return issueDrawWithInvoice(operationContext, context, input);
       return revisionedWrite(operationContext.store, context, name, input, (book) => drawsCommandChange(type, book, input, context));
     },
   };
 });
 
+/**
+ * `draws.issue_draw`: one operation, two store writes in a fixed order. Check Billing first and write nothing; save
+ * the issued Draw, whose issue record carries the derived invoice ID; then issue the invoice from that frozen Draw.
+ * If the invoice write fails the Draw stays issued and nothing contradicts it: the same request (or the start-up
+ * catch-up) finishes it.
+ */
+function issueDrawWithInvoice(operationContext: OperationContext, context: DrawsContext, input: Record<string, unknown>) {
+  const billing = context.billing as BillingStore;
+  const jobId = input.jobId as string;
+  const drawId = input.drawId as string;
+  const requestId = input.requestId as string;
+  checkDrawIssue(billing, context.store, { jobId, drawId, requestId, billToCustomerId: input.billToCustomerId as string | undefined });
+  const issuing: DrawsContext = { ...context, invoiceId: drawInvoiceId(jobId, drawId, requestId) };
+  const answer = revisionedWrite(operationContext.store, issuing, 'draws.issue_draw', input, (book) => drawsCommandChange('issue_draw', book, input, issuing));
+  let invoice;
+  try {
+    invoice = issueDrawInvoice(billing, answer.book, drawId, context.now());
+  } catch (error) {
+    const drawNumber = findDraw(answer.book, drawId).issue?.drawNumber;
+    const reason = error instanceof OperationFailure ? error.message : 'The Billing store could not be written.';
+    throw new DrawsRefusal(
+      error instanceof OperationFailure ? error.code : 'draw_invoice_not_saved',
+      `Draw ${drawNumber} is issued, but its invoice was not saved: ${reason} Send the same request again (same requestId) to finish it.`,
+      { drawIssued: true, drawId, drawNumber, ...(error instanceof OperationFailure ? error.details : {}) },
+    );
+  }
+  return { ...answer, invoice: invoice ? { invoiceId: invoice.invoiceId, number: invoice.number, status: invoice.status } : null };
+}
+
 export const drawsOperations: readonly OperationDefinition[] = [
   acceptEstimate,
   ...commandOperations,
-  readOperation('draws.get_book', 'Read the Draw book', 'Read the Draw book, its revision and the Contingency balance. A job whose estimate is not accepted is refused with estimate_not_accepted.', 'Draws screen', {}, (record) => ({
-    book: record.book,
-    contingency: contingencyLedger(record.book),
-    unresolved: unresolvedBills(record.book),
-  })),
+  readOperation(
+    'draws.get_book',
+    'Read the Draw book',
+    'Read the Draw book, its revision, the Contingency balance, and the invoice of each issued Draw (invoices: { drawId: { invoiceId, number, status, replacedByNumber } }; status missing means the invoice write was lost and a retry or restart finishes it). A job whose estimate is not accepted is refused with estimate_not_accepted.',
+    'Draws screen',
+    {},
+    (record, _input, context) => ({
+      book: record.book,
+      contingency: contingencyLedger(record.book),
+      unresolved: unresolvedBills(record.book),
+      invoices: drawInvoiceFacts(context.billing as BillingStore, record.book),
+    }),
+  ),
   readOperation(
     'draws.get_draw',
     'Read one Draw',
-    'Read one Draw with Draw Helper rows, totals and anything blocking issue.',
+    'Read one Draw with Draw Helper rows, totals, anything blocking issue, its invoice (invoiceId, number, status, replacedByNumber) and the invoices of earlier issues voided before a reopen.',
     'Draws sheet and Draw Helper',
     { drawId: drawIdField },
-    (record, input) => {
+    (record, input, context) => {
       const drawId = input.drawId as string;
+      const draw = findDraw(record.book, drawId);
       return {
-        draw: findDraw(record.book, drawId),
+        draw,
+        ...drawInvoiceFactsFor(context.billing as BillingStore, draw),
         helperRows: drawHelperRows(record.book, drawId),
         totals: drawTotals(record.book, drawId),
         blockers: issueBlockers(record.book, drawId),

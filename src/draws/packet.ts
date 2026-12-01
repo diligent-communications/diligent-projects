@@ -11,19 +11,6 @@ import { checkedAdd, checkedSum, checkIssueDate, DrawsError, formatMoney, localB
 
 export { checkedAdd, checkedSum };
 
-/* ------------------------------------------------------------ invoice number */
-
-export type InvoiceNumberContext = { jobId: string; drawId: string; drawNumber: number };
-
-/**
- * Public invoice numbering is still an owner decision, so the number comes from a pluggable
- * formatter. The default is clearly a preview and is never mistaken for a real series.
- */
-export type InvoiceNumberFormatter = (context: InvoiceNumberContext) => string;
-
-export const syntheticPreviewInvoiceNumber: InvoiceNumberFormatter = ({ jobId, drawNumber }) =>
-  `PREVIEW-${jobId}-D${String(drawNumber).padStart(2, '0')}`;
-
 /* ------------------------------------------------------------------- digest */
 
 export function canonicalJson(value: unknown): string {
@@ -138,9 +125,9 @@ export function groupLinesForPacket<T extends { lineId: string; categoryId: stri
 
 /* ------------------------------------------------------------------- packet */
 
+/** What a packet carries besides the book. No invoice number: the Billing invoice owns it and embeds the packet. */
 export type PacketMeta = {
   drawNumber: number;
-  invoiceNumber: string;
   chargeId: string;
   issuedAt: string;
   /** Business issue date (`YYYY-MM-DD`); empty on a draft preview. */
@@ -221,7 +208,6 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
     jobLabel: book.jobLabel,
     drawId,
     drawNumber: meta.drawNumber,
-    invoiceNumber: meta.invoiceNumber,
     chargeId: meta.chargeId,
     issuedAt: meta.issuedAt,
     issueDate: meta.issueDate,
@@ -270,19 +256,15 @@ export function buildPacketSnapshot(book: DrawBook, drawId: string, meta: Packet
   return deepFreeze({ ...content, digest: packetDigest(content) });
 }
 
-/** Text a draft preview shows where the invoice number will go. */
-export const draftInvoicePlaceholder = 'Assigned when issued';
-
 /**
  * A full line-by-line preview of a draft's packet, built by the same builder issue uses. It has the
- * Draw number it would get if issued now, no invoice number, charge or digest yet.
+ * Draw number it would get if issued now, and no charge or digest yet.
  */
 export function buildDraftPacketPreview(book: DrawBook, drawId: string): DrawPacketView {
   const draw = findDraw(book, drawId);
   if (draw.status !== 'draft') throw new DrawsError('draw_already_issued', { drawId });
   const view = buildDrawPacket(book, drawId, {
     drawNumber: issuedDraws(book).length + 1,
-    invoiceNumber: draftInvoicePlaceholder,
     chargeId: '',
     issuedAt: '',
     issueDate: '',
@@ -306,12 +288,16 @@ export type IssueRequest = {
   /** Business issue date (`YYYY-MM-DD`). Left out, it is the local calendar day of `issuedAt` where issue runs. */
   issueDate?: string;
   actor: Actor;
-  formatInvoiceNumber?: InvoiceNumberFormatter;
+  /** The Billing invoice the server issues for this Draw (derived from job, Draw and request). The browser preview has none. */
+  invoiceId?: string;
+  /** The Billing customer to bill; left out, the invoice bills the Draw book's customer label. */
+  billToCustomerId?: string | null;
 };
 
 /**
  * Lock a draft: re-check every limit against the current book, assign the next Draw number,
  * and freeze its packet. Later renames, edits and new charges never reach the frozen packet.
+ * The issue record keeps the reference to the Billing invoice; the number lives on that invoice.
  */
 export function issueDraw(book: DrawBook, request: IssueRequest): DrawBook {
   const draw = findDraw(book, request.drawId);
@@ -319,13 +305,9 @@ export function issueDraw(book: DrawBook, request: IssueRequest): DrawBook {
   const blockers = issueBlockers(book, request.drawId);
   if (blockers.length > 0) throw new DrawsError(blockers[0] ?? 'issue_blocked', { blockers });
   const drawNumber = issuedDraws(book).length + 1;
-  const formatter = request.formatInvoiceNumber ?? syntheticPreviewInvoiceNumber;
-  const invoiceNumber = formatter({ jobId: book.jobId, drawId: request.drawId, drawNumber });
-  if (typeof invoiceNumber !== 'string' || invoiceNumber.trim() === '') throw new DrawsError('invoice_number_missing');
   const issueDate = checkIssueDate(request.issueDate ?? localBusinessDate(request.issuedAt), request.issuedAt);
   const snapshot = buildPacketSnapshot(book, request.drawId, {
     drawNumber,
-    invoiceNumber,
     chargeId: request.chargeId,
     issuedAt: request.issuedAt,
     issueDate,
@@ -336,7 +318,7 @@ export function issueDraw(book: DrawBook, request: IssueRequest): DrawBook {
   target.issue = {
     chargeId: request.chargeId,
     drawNumber,
-    invoiceNumber,
+    ...(request.invoiceId ? { invoiceId: request.invoiceId, billToCustomerId: request.billToCustomerId ?? null } : {}),
     issuedAt: request.issuedAt,
     actor: request.actor,
     requestId: request.requestId,

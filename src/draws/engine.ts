@@ -281,12 +281,60 @@ export function issueBlockers(book: DrawBook, drawId: string): string[] {
     }
   }
   if (draw.entries.some((entry) => percentCompleteIsStale(book, drawId, entry.lineId))) blockers.push('percent_complete_stale');
+  if (reopenedDraftAhead(book, draw)) blockers.push('reopened_draw_open');
   const ledger = contingencyLedger(book);
   if (contingencyCents(draw) > 0) {
     if (ledger.fundedCents == null) blockers.push('contingency_not_funded');
     else if (ledger.remainingCents != null && ledger.remainingCents < 0) blockers.push('contingency_overdraw');
   }
   return blockers;
+}
+
+/** The Draw number a reopened draft held before it was reopened, or null for a draft never issued. */
+function reopenedNumber(draw: Draw): number | null {
+  const prior = draw.priorIssues ?? [];
+  return draw.status === 'draft' && prior.length > 0 ? (prior[prior.length - 1]?.drawNumber ?? null) : null;
+}
+
+/**
+ * True when another reopened draft must be issued (or deleted) before this draft. While a reopened Draw is a draft,
+ * no other Draw can be issued, so the count-based Draw number gives the reopened Draw its old number back. When two
+ * Draws were reopened in turn, the one with the lower old number goes first.
+ */
+function reopenedDraftAhead(book: DrawBook, draw: Draw): boolean {
+  const own = reopenedNumber(draw) ?? Number.POSITIVE_INFINITY;
+  return book.draws.some((other) => other.drawId !== draw.drawId && (reopenedNumber(other) ?? Number.POSITIVE_INFINITY) < own);
+}
+
+/** The issued Draw with the highest Draw number, or null when nothing is issued. */
+export function latestIssuedDraw(book: DrawBook): Draw | null {
+  const issued = issuedDraws(book);
+  return issued[issued.length - 1] ?? null;
+}
+
+/**
+ * Return an issued Draw to draft so it can be fixed and issued again. Its line amounts, Contingency rows and tax
+ * rate stay for editing; its issue reference moves to `priorIssues`; its Contingency rows go back to being held by
+ * drafts because the ledger reads status. Only the latest issued Draw can be reopened. That its invoice is void is
+ * checked by the server, which reads Billing.
+ */
+export function reopenDraw(book: DrawBook, drawId: string): DrawBook {
+  const draw = findDraw(book, drawId);
+  if (draw.status !== 'issued' || !draw.issue) throw new DrawsError('draw_not_issued', { drawId });
+  const latest = latestIssuedDraw(book);
+  if (latest && latest.drawId !== drawId) {
+    throw new DrawsError('later_draw_issued', { drawId, laterDrawId: latest.drawId, laterDrawNumber: latest.issue?.drawNumber });
+  }
+  const next = cloneBook(book);
+  const target = findDraw(next, drawId);
+  const issue = draw.issue;
+  target.priorIssues = [
+    ...(draw.priorIssues ?? []),
+    { invoiceId: issue.invoiceId ?? null, drawNumber: issue.drawNumber, issueDate: issue.snapshot.issueDate, requestId: issue.requestId },
+  ];
+  target.status = 'draft';
+  target.issue = null;
+  return next;
 }
 
 /* ----------------------------------------------------------------- mutations */

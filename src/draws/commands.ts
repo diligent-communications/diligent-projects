@@ -8,6 +8,7 @@ import {
   removeContingencyRow,
   removeDraft,
   renameLine,
+  reopenDraw,
   setCostOverride,
   setLineAmount,
   setManualCost,
@@ -15,7 +16,7 @@ import {
   setTaxRate,
 } from './engine.ts';
 import { DrawsError, type Actor, type BillDocument, type ContingencyRow, type DrawBook } from './model.ts';
-import { issueDraw, type InvoiceNumberFormatter } from './packet.ts';
+import { issueDraw } from './packet.ts';
 import {
   attachBill,
   attachBillDocument,
@@ -55,8 +56,13 @@ export type DrawCommand =
   | { type: 'update_bill'; billId: string; changes: BillChanges }
   | { type: 'remove_bill'; billId: string }
   | { type: 'attach_bill_document'; billId: string; document: BillDocument }
-  /** `issueDate` is the issuer's local business day (`YYYY-MM-DD`); left out, the day where issue runs. */
-  | { type: 'issue_draw'; drawId: string; issueDate?: string };
+  /**
+   * `issueDate` is the issuer's local business day (`YYYY-MM-DD`); left out, the day where issue runs.
+   * `billToCustomerId` names the Billing customer the Draw's invoice bills; left out, the book's customer label.
+   */
+  | { type: 'issue_draw'; drawId: string; issueDate?: string; billToCustomerId?: string }
+  /** Return the latest issued Draw to draft after its invoice was voided. The server checks the void in Billing. */
+  | { type: 'reopen_draw'; drawId: string };
 
 export type DrawCommandType = DrawCommand['type'];
 
@@ -83,6 +89,7 @@ export const drawCommandTypes: readonly DrawCommandType[] = [
   'remove_bill',
   'attach_bill_document',
   'issue_draw',
+  'reopen_draw',
 ];
 
 /** Facts the caller supplies for a command that needs them (only `issue_draw` today). */
@@ -91,7 +98,8 @@ export type CommandContext = {
   requestId: string;
   now: string;
   chargeId: string;
-  formatInvoiceNumber?: InvoiceNumberFormatter;
+  /** The Billing invoice ID the server derives for an issue. The browser's local preview has none. */
+  invoiceId?: string;
 };
 
 /**
@@ -156,8 +164,11 @@ function applyUnchecked(book: DrawBook, command: DrawCommand, context: CommandCo
         issuedAt: context.now,
         issueDate: command.issueDate,
         actor: context.actor,
-        formatInvoiceNumber: context.formatInvoiceNumber,
+        invoiceId: context.invoiceId,
+        billToCustomerId: command.billToCustomerId ?? null,
       });
+    case 'reopen_draw':
+      return reopenDraw(book, command.drawId);
   }
 }
 
@@ -190,6 +201,7 @@ export function parseDrawCommand(value: unknown): DrawCommand {
     remove_bill: ['billId'],
     attach_bill_document: ['billId'],
     issue_draw: ['drawId'],
+    reopen_draw: ['drawId'],
   };
   for (const field of strings[type] ?? []) {
     if (typeof record[field] !== 'string') throw new DrawsError('command_field_invalid', { field });
@@ -211,6 +223,7 @@ export function parseDrawCommand(value: unknown): DrawCommand {
   }
   if (type === 'mark_line_done' && typeof record.done !== 'boolean') throw new DrawsError('command_field_invalid', { field: 'done' });
   if (type === 'issue_draw' && record.issueDate !== undefined && typeof record.issueDate !== 'string') throw new DrawsError('command_field_invalid', { field: 'issueDate' });
+  if (type === 'issue_draw' && record.billToCustomerId !== undefined && typeof record.billToCustomerId !== 'string') throw new DrawsError('command_field_invalid', { field: 'billToCustomerId' });
   if (type === 'add_contingency_row' && (!record.row || typeof record.row !== 'object')) {
     throw new DrawsError('command_field_invalid', { field: 'row' });
   }

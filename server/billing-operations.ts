@@ -26,24 +26,16 @@ import {
   type InvoiceDraft,
 } from '../src/billing/model.ts';
 import { OperationFailure, invalid, requestHash, requestIdField, type FieldSchema, type OperationContext, type OperationDefinition, type Workflow } from './catalog.ts';
-import { createBillingStore, type BillingChange, type BillingDatabase, type BillingStore } from './billing-store.ts';
+import { allocateInvoiceNumber, billingStoreFor, type BillingChange, type BillingDatabase } from './billing-store.ts';
 import type { JobStore } from './job-store.ts';
-import { ownValue } from './draws-store.ts';
+import { drawsStoreFor, ownValue } from './draws-store.ts';
+import { checkDrawInvoiceVoidable } from './draw-invoices.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
 // Store
 
-const billingByJobStore = new WeakMap<JobStore, BillingStore>();
-
-/** The Billing store beside a job store, in the same data directory. Opened once per job store. */
-export function billingStoreFor(store: JobStore): BillingStore {
-  let found = billingByJobStore.get(store);
-  if (!found) {
-    found = createBillingStore(store.directory);
-    billingByJobStore.set(store, found);
-  }
-  return found;
-}
+// The store opener lives beside the store, so the Draws workflow's invoice glue opens the same store (see draw-invoices.ts).
+export { billingStoreFor };
 
 // ---------------------------------------------------------------------------------------------------------------
 // Refusals
@@ -67,6 +59,9 @@ const billingRefusals: Record<string, number> = {
   invoice_already_void: 409,
   invoice_not_void: 409,
   invoice_already_replaced: 409,
+  draw_invoice_not_replaceable: 409,
+  later_draw_issued: 409,
+  invoice_number_taken: 409,
   invoice_face_mismatch: 503,
 };
 
@@ -402,7 +397,8 @@ const createInvoice = writeOperation(
     let replacesInvoiceId: string | null = null;
     if (input.replacesInvoiceId !== undefined) {
       const source = findInvoice(database, input.replacesInvoiceId as string);
-      if (source.kind !== 'standalone' || source.status !== 'void') throw new BillingError('invoice_not_void', { invoiceId: source.invoiceId, status: source.status, kind: source.kind });
+      if (source.kind === 'draw') throw new BillingError('draw_invoice_not_replaceable', { invoiceId: source.invoiceId, number: source.number, source: source.source ?? null });
+      if (source.status !== 'void') throw new BillingError('invoice_not_void', { invoiceId: source.invoiceId, status: source.status, kind: source.kind });
       const otherDraft = Object.values(database.invoices).find((item) => item.replacesInvoiceId === source.invoiceId);
       if (source.replacedByInvoiceId || otherDraft) {
         throw new BillingError('invoice_already_replaced', { invoiceId: source.invoiceId, replacedByInvoiceId: source.replacedByInvoiceId ?? otherDraft?.invoiceId });
@@ -572,17 +568,14 @@ const issueInvoice = writeOperation(
       if (replaced.status !== 'void') throw new BillingError('invoice_not_void', { invoiceId: replaced.invoiceId });
       if (replaced.replacedByInvoiceId) throw new BillingError('invoice_already_replaced', { invoiceId: replaced.invoiceId, replacedByInvoiceId: replaced.replacedByInvoiceId });
     }
-    const { settings } = database;
-    const sequence = settings.nextNumber;
-    const number = invoiceNumberText(settings.prefix, sequence);
-    const face = buildStandaloneFace({ number, issueDate, seller: settings.business, customer, job, draft, replacesNumber: replaced?.number ?? null });
+    // A refusal after this point saves nothing, so the number taken here is used only if the issue is saved.
+    const { sequence, number } = allocateInvoiceNumber(database);
+    const face = buildStandaloneFace({ number, issueDate, seller: database.settings.business, customer, job, draft, replacesNumber: replaced?.number ?? null });
     invoice.status = 'issued';
     invoice.number = number;
     invoice.sequence = sequence;
     invoice.issue = { issuedAt, issueDate, actor: context.actor, requestId: input.requestId as string, face, digest: faceDigest(face) };
     invoice.revision += 1;
-    // The counter moves with the issue in the same save. It is not a settings edit, so the settings revision stays.
-    settings.nextNumber = sequence + 1;
     if (replaced) {
       replaced.replacedByInvoiceId = invoice.invoiceId;
       replaced.revision += 1;
@@ -596,7 +589,7 @@ const voidInvoice = writeOperation(
     name: 'billing.void_invoice',
     title: 'Void an issued invoice',
     description:
-      'Mark an issued invoice void, with a reason. It stays on record, its number is never reused, and a reprint shows it void. This cannot be undone. Correct it with billing.create_invoice --replacesInvoiceId, then issue that.',
+      'Mark an issued invoice void, with a reason. It stays on record, its number is never reused, and a reprint shows it void. This cannot be undone. Correct a standalone invoice with billing.create_invoice --replacesInvoiceId, then issue that. A Draw invoice can be voided only for the latest issued Draw of its job (otherwise later_draw_issued); then reopen the Draw with draws.reopen_draw, fix it and issue it again.',
     app: 'Issued invoice: Void invoice, reason, then confirm',
     subject: 'invoice',
     revisioned: true,
@@ -614,6 +607,8 @@ const voidInvoice = writeOperation(
     if (invoice.status === 'void') throw new BillingError('invoice_already_void', { invoiceId: invoice.invoiceId, number: invoice.number });
     if (invoice.status !== 'issued') throw new BillingError('invoice_not_issued', { invoiceId: invoice.invoiceId });
     checkBase('invoice', invoice.revision, input.baseRevision);
+    // A Draw invoice can be voided only while its Draw is the job's latest issued Draw, so void then reopen unwinds in order.
+    if (invoice.kind === 'draw') checkDrawInvoiceVoidable(drawsStoreFor(context.store), invoice);
     const reason = (input.reason as string).trim();
     if (!reason) invalid('reason', 'must not be blank');
     invoice.status = 'void';

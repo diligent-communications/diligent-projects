@@ -3,7 +3,8 @@
  * Nothing here reads a store or the clock; the server passes in what it needs.
  */
 import { DrawsError, applyBps, checkIssueDate, checkedAdd, checkedSum } from '../draws/model.ts';
-import { canonicalJson, sha256Hex } from '../draws/packet.ts';
+import type { DrawPacketSnapshot } from '../draws/model.ts';
+import { canonicalJson, sha256Hex, verifyPacket } from '../draws/packet.ts';
 import {
   BillingError,
   limits,
@@ -104,6 +105,49 @@ export function buildStandaloneFace(input: FaceInput): InvoiceFace {
     taxCents: totals.taxCents as number,
     totalCents: totals.totalCents as number,
     replacesNumber: input.replacesNumber,
+  };
+}
+
+export type DrawFaceInput = {
+  number: string;
+  seller: Business;
+  billTo: { customerId: string | null; name: string; billingAddress: string };
+  packet: DrawPacketSnapshot;
+  replacesNumber: string | null;
+};
+
+/**
+ * The printed face of a Draw invoice, frozen from the issued Draw packet: the Draw's two charges as lines
+ * ("Fixed-price work, Draw 2" and "Contingency, Draw 2", a zero row left out), the packet's subtotal, tax and
+ * customer charge as the totals, the job site from the book, and the whole packet embedded. The packet must still
+ * match its own digest.
+ */
+export function buildDrawFace(input: DrawFaceInput): InvoiceFace {
+  const { packet } = input;
+  if (!verifyPacket(packet)) throw new BillingError('packet_digest_mismatch', { drawId: packet.drawId });
+  const lines: InvoiceLine[] = [];
+  if (packet.totals.fixedPriceCurrentCents > 0) lines.push({ lineId: 'fixed-price', description: `Fixed-price work, Draw ${packet.drawNumber}`, amountCents: packet.totals.fixedPriceCurrentCents });
+  if (packet.totals.contingencyCurrentCents > 0) lines.push({ lineId: 'contingency', description: `Contingency, Draw ${packet.drawNumber}`, amountCents: packet.totals.contingencyCurrentCents });
+  // The face prints the packet's own figures; the lines must add up to them exactly.
+  const subtotalCents = money(() => checkedSum(lines.map((line) => line.amountCents)));
+  if (subtotalCents !== packet.totals.subtotalCents) throw new BillingError('amount_out_of_range', { subtotalCents, packetSubtotalCents: packet.totals.subtotalCents });
+  return {
+    schema: 'invoice-face/v1',
+    number: input.number,
+    kind: 'draw',
+    issueDate: packet.issueDate,
+    seller: { ...input.seller },
+    billTo: { ...input.billTo },
+    job: { jobId: packet.jobId, siteLabel: packet.jobLabel },
+    lines,
+    memo: '',
+    subtotalCents,
+    taxRateBps: packet.taxRateBps,
+    taxCents: packet.totals.taxCents,
+    totalCents: packet.totals.customerChargeCents,
+    replacesNumber: input.replacesNumber,
+    drawNumber: packet.drawNumber,
+    packet: structuredClone(packet),
   };
 }
 

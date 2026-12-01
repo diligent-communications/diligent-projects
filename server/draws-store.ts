@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDrawsId, type Actor, type DrawBook } from '../src/draws/model.ts';
+import type { JobStore } from './job-store.ts';
 
 /**
  * File-backed Draws store. One JSON file holds every job's Draw book with its revision,
@@ -60,6 +61,8 @@ export type DrawsApplyResult =
 export type DrawsStore = {
   directory: string;
   read: (jobId: string) => DrawsRecord | null;
+  /** Every job that has a Draw book. */
+  jobIds: () => string[];
   /** The saved book of one revision, or null when that revision is unknown or was saved before revisions were kept. */
   readRevision: (jobId: string, revision: number) => { revision: number; book: DrawBook; entry: HistoryEntry | null } | null;
   /** Create revision 1. Replaying the same request returns its first result; any other create on an existing book is refused. */
@@ -226,6 +229,7 @@ export function createDrawsStore(directory: string): DrawsStore {
       return new Uint8Array(bytes);
     },
     read: readRecord,
+    jobIds: () => Object.keys(load().jobs),
     readRevision(jobId, revision) {
       const record = readRecord(jobId);
       if (!record) return null;
@@ -240,4 +244,16 @@ export function createDrawsStore(directory: string): DrawsStore {
       return write(jobId, request, request.baseRevision, (current) => next((current as DrawsRecord).book));
     },
   };
+}
+
+const drawsByJobStore = new WeakMap<JobStore, DrawsStore>();
+
+/** The Draws store beside a job store, in the same data directory. Opened once per job store. */
+export function drawsStoreFor(store: JobStore): DrawsStore {
+  let found = drawsByJobStore.get(store);
+  if (!found) {
+    found = createDrawsStore(store.directory);
+    drawsByJobStore.set(store, found);
+  }
+  return found;
 }

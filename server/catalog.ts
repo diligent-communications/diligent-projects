@@ -187,15 +187,7 @@ export type OperationContext = {
   actor: Actor;
   now: () => string;
   today: () => string;
-  /**
-   * The customer invoice number for an issued Draw. Numbering rules are not decided yet, so the caller may plug
-   * one in; left out, Draws uses its synthetic preview numbering.
-   */
-  formatInvoiceNumber?: InvoiceNumberFormatter;
 };
-
-/** Formats the invoice number of an issued Draw from its job, Draw ID and Draw number. */
-export type InvoiceNumberFormatter = (context: { jobId: string; drawId: string; drawNumber: number }) => string;
 
 export type OperationDefinition = {
   /** Operation name. It is also the CLI command and the HTTP route `POST /api/operations/<name>`. */
