@@ -49,6 +49,7 @@ import {
   maxSnapshotJsonBytes,
   mediaTypePattern,
 } from '../src/jobs/limits.ts';
+import { readContract } from '../src/draws/contract.ts';
 import { buildPacket, contractorChargeLabel, detailsReady, packetAmountLabels } from '../src/jobs/packet.ts';
 import { canonicalJson, type Actor, type JobDocument, type JobSnapshot, type SubmitResult } from '../src/jobs/revision.ts';
 import { findScheduleTemplate } from '../src/schedule/templates.ts';
@@ -70,6 +71,7 @@ import {
 } from './catalog.ts';
 import { hashBytes, isDocumentId, maxDocumentIdLength, type ApplyResult, type JobStore, type StagedDocument } from './job-store.ts';
 import { checkEstimateLock, estimateLockState, requireEstimateUnlocked } from './estimate-lock.ts';
+import { readAcceptedEstimatePacket } from './draws-operations.ts';
 import { drawsStoreFor } from './draws-store.ts';
 import { billingStoreFor } from './billing-store.ts';
 
@@ -117,6 +119,7 @@ const estimateRefusals: Record<string, number> = {
   estimate_not_started: 409,
   estimate_locked: 409,
   accepted_revision_unavailable: 409,
+  packet_digest_mismatch: 422,
   details_required: 409,
   document_id_exists: 409,
   document_too_large: 413,
@@ -1038,7 +1041,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     name: 'preview.read',
     tool: 'preview_read',
     title: 'Read the proposal and contract preview',
-    description: 'Read the versioned proposal and contract packet from one saved estimate revision and current Settings. Defaults to the accepted revision while locked and the latest saved revision while unlocked.',
+    description: 'Read the frozen proposal and contract for an accepted revision, or build the working preview from the saved estimate and current Settings. Defaults to the accepted revision while locked and the latest working revision while unlocked.',
     access: 'read',
     revisioned: false,
     idempotent: true,
@@ -1050,23 +1053,35 @@ export const estimateOperations: readonly OperationDefinition[] = [
     run(context, input) {
       const jobId = input.jobId as string;
       const job = readJobOrThrow(context.store, jobId);
-      const lock = estimateLockState(context.store, drawsStoreFor(context.store).read(jobId), job);
+      const record = drawsStoreFor(context.store).read(jobId);
+      const book = record?.book ?? null;
+      const lock = estimateLockState(context.store, record, job);
       if (input.revision === undefined && lock.locked && lock.acceptedRevision === null) {
         throw new OperationFailure('accepted_revision_unavailable', 'The accepted estimate revision is unavailable.');
       }
-      const found = savedRevision(context.store, jobId, input.revision ?? (lock.locked ? lock.acceptedRevision ?? undefined : undefined));
-      requireDetails(found.snapshot, 'preview the proposal');
-      const draft = requireDraft(found.snapshot);
-      const { business, contract } = billingStoreFor(context.store).read().settings;
-      const packet = buildPacket(found.snapshot, found.revision, findTemplate(draft.templateId), { business, contract });
+      const revision = (input.revision as number | undefined) ?? (lock.locked ? lock.acceptedRevision! : job.revision);
+      const frozen = readAcceptedEstimatePacket(book, revision);
+      const working = input.revision === undefined && !lock.locked;
+      const accepted = frozen ? !working : lock.history.some((event) => event.kind === 'accepted' && event.estimateRevision === revision);
+      let packet;
+      if (frozen && accepted) {
+        packet = frozen.packet;
+      } else {
+        const found = savedRevision(context.store, jobId, revision);
+        requireDetails(found.snapshot, 'preview the proposal');
+        const draft = requireDraft(found.snapshot);
+        const { business, contract } = billingStoreFor(context.store).read().settings;
+        packet = buildPacket(found.snapshot, revision, findTemplate(draft.templateId), { business, contract });
+      }
+      const signing = readContract(book, { acceptedRevision: accepted ? revision : null, packetDigest: packet.digest ?? null, locked: lock.locked });
       return {
-        jobId: input.jobId,
-        revision: found.revision,
-        accepted: found.revision === lock.acceptedRevision || lock.history.some((event) => event.kind === 'accepted' && event.estimateRevision === found.revision),
+        jobId,
+        revision,
+        accepted,
         views: ['proposal', 'contract'],
-        signed: false,
+        signed: signing.status,
         packet,
-        labels: { ...packetAmountLabels(packet), contractorCharge: contractorChargeLabel(packet.contractorChargeCents) },
+        labels: { ...packetAmountLabels({ ...packet, contract: null }), contractorCharge: contractorChargeLabel(packet.contractorChargeCents) },
       };
     },
   },

@@ -1,6 +1,7 @@
 import type { ContractWording } from '../billing/contract-wording.ts';
 import type { Business } from '../billing/model.ts';
 import { wordingField } from '../billing/wording-fields.ts';
+import { sha256Hex } from '../draws/packet.ts';
 import { formatCents, projectLine, type EstimateTemplate } from '../estimate/model.ts';
 import { proposalContent, type ProposalCostRow, type ProposalRow } from '../estimate/proposal.ts';
 import { findScheduleTemplate, type ScheduleTemplate } from '../schedule/templates.ts';
@@ -22,6 +23,7 @@ type PacketOwnerCost = ProposalCostRow & { responsibility: 'Owner'; contractorCh
 
 export type Packet = {
   schema: 'estimate-packet/v1';
+  digest?: string;
   jobId: string;
   customerName: string;
   siteLabel: string;
@@ -41,6 +43,10 @@ export type Packet = {
   business: Business | null;
   contract: { wording: string; signerName: string; signerTitle: string; terms: null } | null;
 };
+
+export function estimatePacketDigest({ digest: _digest, ...content }: Pick<Packet, 'jobId' | 'revision' | 'digest'>): string {
+  return sha256Hex(canonicalJson(content));
+}
 
 type PacketContext = {
   business: Business;

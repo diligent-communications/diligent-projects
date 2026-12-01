@@ -265,7 +265,7 @@ test('the preview of a saved revision is the app\'s pinned preview of that revis
     const app = pinSavedRevision(record, templateOnDisk).pinnedPreview?.packet;
     const preview = ok(call('preview.read', { jobId, revision }));
     assert.deepEqual(preview.packet, app);
-    assert.equal(preview.signed, false);
+    assert.equal(preview.signed, 'not_accepted');
   }
   const latest = ok(call('preview.read', { jobId }));
   assert.equal(latest.revision, 4);

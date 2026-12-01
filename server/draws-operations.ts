@@ -15,14 +15,15 @@
  * overwrite it. The book keeps its own copy of the approved amounts, so a later estimate edit never changes a
  * billing ceiling.
  */
+import { wordingField } from '../src/billing/wording-fields.ts';
 import { applyDrawCommand, drawCommandTypes, parseDrawCommand, type DrawCommand, type DrawCommandType } from '../src/draws/commands.ts';
 import { findChangeOrder, readChangeOrders } from '../src/draws/change-orders.ts';
 import { contingencyLedger, drawHelperRows, drawTotals, entryCents, findDraw, issueBlockers, parseNewBook } from '../src/draws/engine.ts';
-import { changeOrdersCategoryId, DrawsError, drawsIdPattern, formatMoney, isDrawsId, maxBillDocumentBytes, messageForCode, type Actor, type BillDocument, type DrawBook, type DrawPricing } from '../src/draws/model.ts';
+import { changeOrdersCategoryId, DrawsError, drawsIdPattern, formatMoney, isDrawsId, localBusinessDate, maxBillDocumentBytes, messageForCode, type Actor, type BillDocument, type DrawBook, type DrawPricing } from '../src/draws/model.ts';
 import { reprintPacket, sha256Hex } from '../src/draws/packet.ts';
 import { lookupBills, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
-import { maxUnlockReasonLength, projectLine } from '../src/estimate/model.ts';
-import { buildPacket } from '../src/jobs/packet.ts';
+import { formatCents, maxUnlockReasonLength, projectLine } from '../src/estimate/model.ts';
+import { buildPacket, estimatePacketDigest, type Packet } from '../src/jobs/packet.ts';
 import {
   OperationFailure,
   historyView,
@@ -650,6 +651,52 @@ export function drawsCommandChange(type: DrawCommandType, book: DrawBook, values
 // ---------------------------------------------------------------------------------------------------------------
 // Estimate acceptance: the only way a Draw book is created
 
+type FrozenEstimatePacket = Omit<Packet, 'contract'> & {
+  digest: string;
+  contract: Omit<NonNullable<Packet['contract']>, 'terms'> & {
+    terms: { pricing: DrawPricing; costPlusLines: { lineId: string; label: string; markupBps: number | null }[]; contingencyCents: number | null };
+  };
+};
+
+type AcceptedEstimatePacket = { estimateRevision: number; acceptedAt: string; packet: FrozenEstimatePacket };
+type AcceptedPacketBook = DrawBook & { acceptedPackets?: AcceptedEstimatePacket[] };
+
+export function readAcceptedEstimatePacket(book: AcceptedPacketBook | null, revision: number | null) {
+  const accepted = book?.acceptedPackets?.slice().reverse().find((entry) => entry.estimateRevision === revision);
+  if (!accepted) return null;
+  const { packet } = accepted;
+  if (!packet || packet.jobId !== book?.jobId || packet.revision !== revision || packet.digest !== estimatePacketDigest(packet)) {
+    throw new DrawsRefusal('packet_digest_mismatch', 'The accepted packet no longer matches its fingerprint.', { revision });
+  }
+  return accepted;
+}
+
+function freezeAcceptedEstimatePacket(job: StoredJob, book: DrawBook, settings: ReturnType<BillingStore['read']>['settings'], acceptedAt: string): FrozenEstimatePacket {
+  const templateId = job.snapshot.draft!.templateId;
+  const template = templates.find((item) => item.id === templateId) ?? { id: templateId, name: '', categories: [] };
+  const contingencyCents = book.contingency.fundedCents;
+  const date = localBusinessDate(acceptedAt);
+  const wording = settings.contract.text.replace(wordingField, (token, field: string) => {
+    if (field === 'acceptedDate') return date;
+    if (field === 'contingency') return contingencyCents === null ? 'Not funded' : formatCents(contingencyCents);
+    return token;
+  });
+  const packet = buildPacket(job.snapshot, job.revision, template, { business: settings.business, contract: { ...settings.contract, text: wording } });
+  const lines = new Map(book.lines.map((line) => [line.lineId, line]));
+  const costPlusLines = packet.lines.flatMap(({ id, name }) => {
+    const line = lines.get(id);
+    return line?.pricing === 'cost_plus' ? [{ lineId: id, label: name, markupBps: line.markupBps }] : [];
+  });
+  const content = {
+    ...packet,
+    contract: {
+      wording: packet.contract?.wording ?? '', signerName: settings.contract.signerName, signerTitle: settings.contract.signerTitle,
+      terms: { pricing: book.pricing ?? 'fixed_price', costPlusLines, contingencyCents },
+    },
+  };
+  return { ...content, digest: estimatePacketDigest(content) };
+}
+
 /**
  * Build the Draw book from a job's estimate: one Draw line per estimate line, in estimate order, with the line's
  * charge before tax as its approved amount and the estimate markup as its starting Draw markup. Cost to date
@@ -776,7 +823,7 @@ const acceptEstimate: OperationDefinition = {
   tool: 'estimate_accept',
   title: 'Accept the estimate',
   description:
-    'Accept and lock a saved estimate and open its Draw book. Set pricing for the job and optionally name Cost-Plus lines on a fixed-price job. After unlock, reacceptance keeps the existing pricing terms, Contingency pool and billed amounts.',
+    'Accept and lock a saved estimate, freeze its proposal and contract, and open its Draw book. Set pricing for the job and optionally name Cost-Plus lines on a fixed-price job. After unlock, reacceptance keeps the existing pricing terms, Contingency pool and billed amounts.',
   access: 'write',
   revisioned: false,
   idempotent: true,
@@ -814,8 +861,22 @@ const acceptEstimate: OperationDefinition = {
       const previousNames = new Map(previous?.snapshot.draft?.lines.map((line) => [line.lineId, line.name]) ??
         existing?.book.lines.map((line) => [line.lineId, line.label]));
       const book = existing ? mergeAcceptedBook(existing, proposed, previousNames) : proposed;
-      const acceptance = { kind: 'accepted' as const, estimateRevision: job.revision, actor: context.actor, at: request.meta.at };
-      return { book: { ...book, estimateHistory: [...lock.history, acceptance] }, data: null };
+      const acceptedAt = request.meta.at;
+      const acceptance = { kind: 'accepted' as const, estimateRevision: job.revision, actor: context.actor, at: acceptedAt };
+      const previousBook: AcceptedPacketBook | null = existing?.book ?? null;
+      const previousPacket = readAcceptedEstimatePacket(previousBook, job.revision);
+      const acceptedPackets = previousBook?.acceptedPackets ?? [];
+      const settings = billingStoreFor(operationContext.store).read().settings;
+      // An audit-only reacceptance keeps the original paper, including the date printed in its wording.
+      const unchanged = previousPacket && freezeAcceptedEstimatePacket(job, book, settings, previousPacket.acceptedAt).digest === previousPacket.packet.digest;
+      const next: AcceptedPacketBook = {
+        ...book,
+        estimateHistory: [...lock.history, acceptance],
+        acceptedPackets: unchanged ? acceptedPackets : [
+          ...acceptedPackets, { estimateRevision: job.revision, acceptedAt, packet: freezeAcceptedEstimatePacket(job, book, settings, acceptedAt) },
+        ],
+      };
+      return { book: next, data: null };
     });
     const applied = existing
       ? context.store.apply(jobId, { ...request, baseRevision: existing.revision }, accept)
@@ -882,7 +943,8 @@ const readEstimateLock: OperationDefinition = {
     const lock = estimateLockState(context.store, record, job);
     const saved = lock.locked && lock.acceptedRevision !== null ? context.store.readRevision(jobId, lock.acceptedRevision) : null;
     const template = templates.find((item) => item.id === saved?.snapshot.templateId);
-    const packet = saved?.snapshot.draft && template ? buildPacket(saved.snapshot, saved.revision, template) : null;
+    const frozen = readAcceptedEstimatePacket(record?.book ?? null, lock.acceptedRevision);
+    const packet = frozen?.packet ?? (saved?.snapshot.draft && template ? buildPacket(saved.snapshot, saved.revision, template) : null);
     return {
       ...lock,
       drawRevision: record?.revision ?? null,

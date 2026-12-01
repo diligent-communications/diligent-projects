@@ -107,7 +107,11 @@ test('the CLI and MCP share contract standing, signing identity, copies and void
       revision = ok(await mcp('estimate.accept', { jobId, requestId, estimateRevision })).revision;
     };
     await accept(priced.revision, 'accept');
-    assert.equal((await read(mcp, 'not_signed')).acceptedRevision, priced.revision);
+    const accepted = await read(mcp, 'not_signed');
+    assert.equal(accepted.acceptedRevision, priced.revision);
+    const { packet } = ok<{ packet: { digest: string } }>(await mcp('preview.read', { jobId }));
+    assert.match(packet.digest, /^[a-f0-9]{64}$/);
+    assert.equal(accepted.packetDigest, packet.digest);
     const filePath = join(directory, 'signed.txt');
     await writeFile(filePath, copy);
 
@@ -144,7 +148,7 @@ test('the CLI and MCP share contract standing, signing identity, copies and void
     revision = first.revision;
     const original = first.data.signing;
     assert.deepEqual(original, {
-      signingId: 'first-signing', estimateRevision: priced.revision, packetDigest: null, signedBy, signedOn,
+      signingId: 'first-signing', estimateRevision: priced.revision, packetDigest: packet.digest, signedBy, signedOn,
       recordedAt: original.recordedAt, actor: { kind: 'agent', label: actor }, requestId: 'first-signing', document: null, void: null,
     });
     assert.ok(Number.isFinite(Date.parse(original.recordedAt)));
