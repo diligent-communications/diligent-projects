@@ -146,6 +146,15 @@ export function pinSavedRevision(record: LocalRecord, template: EstimateTemplate
   };
 }
 
+/** Store the local API's packet alongside the exact saved snapshot it describes. */
+export function pinFetchedRevision(record: LocalRecord, snapshot: JobSnapshot, packet: Packet): LocalRecord {
+  return {
+    ...record,
+    localRevision: record.localRevision + 1,
+    pinnedPreview: structuredClone({ revision: packet.revision, snapshot, packet }),
+  };
+}
+
 export function contractorChargeLabel(cents: number | null): string {
   if (cents == null) return 'Unknown (no priced lines)';
   return formatCents(cents);
