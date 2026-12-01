@@ -18,7 +18,7 @@
 import { applyDrawCommand, drawCommandTypes, parseDrawCommand, type DrawCommand, type DrawCommandType } from '../src/draws/commands.ts';
 import { findChangeOrder, readChangeOrders } from '../src/draws/change-orders.ts';
 import { contingencyLedger, drawHelperRows, drawTotals, entryCents, findDraw, issueBlockers, parseNewBook } from '../src/draws/engine.ts';
-import { changeOrdersCategoryId, DrawsError, drawsIdPattern, isDrawsId, maxBillDocumentBytes, messageForCode, type Actor, type BillDocument, type DrawBook, type DrawPricing } from '../src/draws/model.ts';
+import { changeOrdersCategoryId, DrawsError, drawsIdPattern, formatMoney, isDrawsId, maxBillDocumentBytes, messageForCode, type Actor, type BillDocument, type DrawBook, type DrawPricing } from '../src/draws/model.ts';
 import { reprintPacket, sha256Hex } from '../src/draws/packet.ts';
 import { lookupBills, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
 import { maxUnlockReasonLength, projectLine } from '../src/estimate/model.ts';
@@ -749,7 +749,7 @@ function mergeAcceptedBook(existing: DrawsRecord, accepted: DrawBook, previousNa
       throw new DrawsRefusal('estimate_line_in_use', `${line.label} uses an ID already on the Draw book. Give the estimate line a different ID.`, { lineId: line.lineId });
     }
     if (billed.has(line.lineId) && next?.approvedCents !== line.approvedCents) {
-      throw new DrawsRefusal('estimate_line_billed', `${line.label} already has billing. Keep its approved amount at ${line.approvedCents} cents before accepting again.`, { lineId: line.lineId, approvedCents: line.approvedCents });
+      throw new DrawsRefusal('estimate_line_billed', `${line.label} already has billing. Keep its approved amount at ${formatMoney(line.approvedCents)} before accepting again.`, { lineId: line.lineId, approvedCents: line.approvedCents });
     }
     if (!next && (
       current.bills.some((bill) => bill.attachedLineId === line.lineId) ||

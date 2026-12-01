@@ -151,6 +151,35 @@ test('review 2: an unadded or refused Contingency row and a refused funding chan
   assert.deepEqual(pendingForDraw(helperOnly, 'd1'), {});
 });
 
+test('the Draws footer uses the pending edits that block Issue, and returns to Saved after add or revert', () => {
+  const drawId = 'd1';
+  const typed = { ...emptyContingencyForm(), description: 'Extra footing', amount: '12.00' };
+  const pending = { [draftKey('contingency', drawId)]: contingencyFormPending(typed)! };
+  assert.equal(issueGate([], pending).canIssue, false);
+  const waiting = drawsStatus({ sending: 0, error: null, pending });
+  assert.deepEqual([waiting.short, waiting.state, waiting.tone], ['Not saved', 'unsaved', 'attention']);
+  assert.equal(waiting.detail, 'Not saved yet.');
+
+  const funded = pendingForDraw(withDraft({}, draftKey('fund', '*'), typedDraft('6000.00', '5000.00', 'dirty')), drawId);
+  assert.equal(issueGate([], funded).canIssue, false);
+  assert.equal(drawsStatus({ sending: 0, error: null, pending: funded }).short, 'Not saved');
+  assert.equal(drawsStatus({ sending: 1, error: null, pending: funded }).short, 'Saving', 'a write still out stays Saving');
+  assert.equal(drawsStatus({ sending: 0, error: 'Refused.', pending: funded }).detail, 'Refused.', 'a refusal still names itself');
+
+  const sent = { description: typed.description, amount: typed.amount, lineId: typed.lineId, costCode: typed.costCode };
+  const added = contingencyFormAfterAdd(typed, sent, { identity: freshAddIdentity(), reset: true }, null);
+  assert.equal(contingencyFormPending(added), null);
+  assert.equal(drawsStatus({ sending: 0, error: null, pending: {} }).short, 'Saved');
+
+  assert.equal(contingencyFormPending(emptyContingencyForm()), null);
+  assert.equal(drawsStatus({ sending: 0, error: null, pending: pendingForDraw({}, drawId) }).short, 'Saved');
+
+  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
+  assert.match(screen, /issueGate\(issueBlockers\(book, draw\.drawId\), draftPending\)/);
+  assert.match(screen, /drawsStatus\(\{ sending: inFlight, error, pending: draftPending,/);
+  assert.match(screen, /className="row-narrow">\s*\{addButton\('phone'\)\}/);
+});
+
 test('review 3: writes run one at a time, a repeat of a running write is not sent twice, and the counter does not clear early', async () => {
   const counts: number[] = [];
   const queue = createCommandQueue((count) => counts.push(count));

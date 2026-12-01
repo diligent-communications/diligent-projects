@@ -111,7 +111,10 @@ export function drawSheetRows(book: Pick<DrawBook, 'categories' | 'lines' | 'con
       ? null
       : totaledLines.reduce((sum, line) => sum + (line.ceilingCents ?? 0), 0);
   }
-  sheet.push({ kind: 'total', key: 'total', className: 'row-total', label: 'Lines total', totals });
+  // Cost-Plus lines stay in the bands above this row and are not in its sum. Name it as the packet does.
+  // A Fixed-Price-only job, and a job whose every line is Cost-Plus, keeps "Lines total".
+  const linesLabel = !costPlusJob && bidLines.some((line) => line.pricing === 'cost_plus') ? 'Fixed-price total' : 'Lines total';
+  sheet.push({ kind: 'total', key: 'total', className: 'row-total', label: linesLabel, totals });
   const orderLines = new Map(lines.filter((line) => line.changeOrderId).map((line) => [line.changeOrderId, line]));
   const orders = book.changeOrders ?? [];
   const approved = orders.flatMap((order) => {

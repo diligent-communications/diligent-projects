@@ -424,9 +424,9 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     setState(next);
   }
 
-  // The footer's Draws item, while this screen is open.
+  // The footer's Draws item, while this screen is open. `draftPending` is the same record that blocks Issue.
   useEffect(() => {
-    setStatusItem(drawsStatus({ sending: inFlight, error, reload: reloadOffer && onReload && serverMode ? () => void reloadNow() : undefined }));
+    setStatusItem(drawsStatus({ sending: inFlight, error, pending: draftPending, reload: reloadOffer && onReload && serverMode ? () => void reloadNow() : undefined }));
   });
   useEffect(() => () => removeStatusItem('draws'), []);
 
@@ -1047,6 +1047,11 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
       event.preventDefault();
       context.add();
     };
+    // Add sits in the item cell's second line, as on the Change orders row, so a phone can tap it.
+    // The wide sheet still shows it in Done. Two elements, so the phone copy is not the wide one.
+    const addButton = (place: string) => (
+      <button key={place} type="button" className="button button-plain draws-cell-button" disabled={context.busy} onClick={context.add}>Add</button>
+    );
     return {
       key: row.key,
       className: row.className,
@@ -1058,6 +1063,7 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
               <input aria-label="New Contingency charge" placeholder="New charge" value={form.description} onChange={(event) => context.editForm({ description: event.target.value })} onKeyDown={onEnter} />
             </span>
             <span className="row-narrow">
+              {addButton('phone')}
               <button type="button" className="row-open" onClick={() => context.open(row.key)}>Line and cost code</button>
             </span>
           </div>
@@ -1069,11 +1075,7 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
             </span>
           </div>
         ),
-        done: (
-          <div className="cell">
-            <button type="button" className="button button-plain draws-cell-button" disabled={context.busy} onClick={context.add}>Add</button>
-          </div>
-        ),
+        done: <div className="cell">{addButton('wide')}</div>,
       },
       fallback: null,
     };

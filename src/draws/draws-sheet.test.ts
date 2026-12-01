@@ -88,6 +88,7 @@ test('Draws sheet: the lines total sums approved, prior, this Draw and left, and
   const { lines, sheet } = sheetFor(book);
   const total = sheet.find((row) => row.key === 'total');
   assert.ok(total && total.kind === 'total');
+  assert.equal(total.label, 'Lines total', 'a Fixed-Price-only job keeps Lines total');
   assert.deepEqual(total.totals, drawLineTotals(lines));
   assert.equal(total.totals.thisDrawCents, drawTotals(book, 'd1').fixedPriceCents);
   assert.equal(total.totals.thisDrawCents, 150_000 + 1_100_000 + 100_000 + 125_000);
@@ -117,6 +118,7 @@ test('Cost-Plus uses the accepted estimate, recorded ceiling and remaining capac
   assert.equal(sheet[sheet.findIndex((item) => item.key === 'band:cat-site') + 1]?.key, lineKey(foundation.lineId));
   const mixedTotal = sheet.find((item) => item.key === 'total');
   assert.ok(mixedTotal?.kind === 'total');
+  assert.equal(mixedTotal.label, 'Fixed-price total', 'Cost-Plus lines sit above this row and are not in its sum');
   assert.deepEqual(mixedTotal.totals, drawLineTotals(lines.filter((line) => line.pricing !== 'cost_plus')));
   assert.deepEqual(row.status, { label: 'At target', tone: 'gray' });
   assert.deepEqual(costPlusDrawColumns.map((column) => column.title), ['Item', 'Estimate', 'Prior', 'This Draw', 'Billable', 'Done', 'Suggested', 'Status']);
@@ -130,6 +132,7 @@ test('Cost-Plus uses the accepted estimate, recorded ceiling and remaining capac
   assert.equal(lineLimitCell(missing, true), null);
   const wholeTotal = whole.sheet.find((item) => item.key === 'total');
   assert.ok(wholeTotal?.kind === 'total');
+  assert.equal(wholeTotal.label, 'Lines total', 'a job whose every line is Cost-Plus keeps Lines total');
   assert.equal(wholeTotal.totals.billableCents, null);
 });
 
