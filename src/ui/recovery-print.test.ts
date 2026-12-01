@@ -7,7 +7,7 @@ test('print CSS hides the conflict and tab-notice recovery panel', () => {
   const app = readFileSync(new URL('./JobApp.tsx', import.meta.url), 'utf8');
   const screen = readFileSync(new URL('./EstimateScreen.tsx', import.meta.url), 'utf8');
   const readme = readFileSync(new URL('../../README.md', import.meta.url), 'utf8');
-  assert.match(app, /className="job-form no-print recovery-panel"/);
+  assert.match(app, /<section className="recovery-strip no-print recovery-panel"/);
   const printBlock = css.slice(css.indexOf('@media print'));
   assert.match(printBlock, /\.no-print/);
   assert.match(printBlock, /\.recovery-panel/);

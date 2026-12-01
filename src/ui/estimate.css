@@ -110,23 +110,9 @@ html, body, #root {
 
 .save-status[data-save-state="unsaved"] { font-weight: 650; }
 
-.job-nav {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px;
-  margin-bottom: 8px;
-}
-
-.job-nav a,
-.job-nav span {
-  color: var(--ink);
-  font-weight: 650;
-}
-
-.job-nav span { color: var(--muted); }
-
 .save-status { margin: 8px 0 0; }
 
+/* The older form and its buttons: Draws' opening and refused states still use them. */
 .job-form,
 .job-actions {
   display: grid;
@@ -145,8 +131,7 @@ html, body, #root {
 }
 
 .job-form input,
-.job-actions button,
-.document-list button {
+.job-actions button {
   font: inherit;
   color: var(--ink);
   background: var(--surface);
@@ -158,8 +143,7 @@ html, body, #root {
 
 .job-form input { width: 100%; }
 
-.job-actions button:disabled,
-.document-list button:disabled {
+.job-actions button:disabled {
   color: var(--muted);
   background: var(--band);
   border-style: dashed;
@@ -167,82 +151,238 @@ html, body, #root {
   cursor: not-allowed;
 }
 
-.packet-actions button[aria-pressed="true"] {
-  color: var(--surface);
-  background: var(--ink);
-  border-color: var(--ink);
-  font-weight: 650;
-}
-
-.document-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: grid;
-  gap: 8px;
-}
-
-.document-list li {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  align-items: center;
-}
-
-.document-list li > * {
-  min-width: 0;
-  max-width: 100%;
-  overflow-wrap: anywhere;
-}
-
 .document-preview {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   overflow-x: auto;
   max-width: 100%;
-  margin: 0;
-  padding: 8px;
-  border: 1px solid var(--line);
-  background: var(--surface);
+  margin: var(--base-size-12) 0 0;
+  padding: var(--base-size-8);
+  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  background: var(--bgColor-muted);
 }
 
 .document-preview-image {
   display: block;
   max-width: 100%;
   height: auto;
+  margin-top: var(--base-size-12);
 }
 
-.packet-toolbar {
+/* ------------------------------------------------------- Jobs and the Job page */
+
+/* Jobs: the grid takes the page's full width, as Estimate's does. */
+.estimate-app.jobs-shell {
+  max-width: none;
+}
+
+.jobs-empty,
+.preview-empty {
+  margin: 0;
+  color: var(--fgColor-muted);
+  font-family: var(--fontStack-system);
+  font-size: var(--base-text-size-sm);
+}
+
+/* The Job page: rows of label and control under small headings, as Settings. No cards. */
+.job-page {
+  display: grid;
+  gap: var(--base-size-24);
+  max-width: 48rem;
+  font-family: var(--fontStack-system);
+  font-size: var(--base-text-size-sm);
+}
+
+.job-section-head {
+  margin: 0 0 var(--base-size-4);
+  color: var(--fgColor-muted);
+  font-size: var(--base-text-size-xs);
+  font-weight: var(--base-text-weight-semibold);
+}
+
+.job-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: var(--borderWidth-thin) solid var(--borderColor-default);
+}
+
+.job-row {
+  display: grid;
+  grid-template-columns: 10rem minmax(0, 1fr);
+  align-items: center;
+  gap: var(--base-size-4) var(--base-size-12);
+  min-height: var(--base-size-44);
+  padding: var(--base-size-4) 0;
+  border-bottom: var(--borderWidth-thin) solid var(--borderColor-muted);
+}
+
+.job-label {
+  color: var(--fgColor-muted);
+}
+
+.job-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: var(--base-size-44);
+  padding: 0 var(--base-size-8);
+  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border-radius: var(--borderRadius-medium);
+  background: var(--bgColor-default);
+  color: var(--fgColor-default);
+  font: inherit;
+}
+
+.document-row {
+  grid-template-columns: minmax(0, 1fr) auto auto;
+}
+
+.job-file-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.job-file-place {
+  color: var(--fgColor-muted);
+  font-size: var(--base-text-size-xs);
+  white-space: nowrap;
+}
+
+.job-row-actions {
+  display: flex;
+  gap: var(--base-size-4);
+}
+
+.document-add {
+  grid-template-columns: auto;
+  justify-content: start;
+}
+
+.document-add .button:focus-within {
+  outline: calc(var(--borderWidth-thin) * 2) solid var(--borderColor-accent-emphasis);
+  outline-offset: calc(var(--borderWidth-thin) * 2);
+}
+
+.document-add .button[aria-disabled="true"] {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.job-page .field-error {
+  margin-top: var(--base-size-8);
+  color: var(--fgColor-danger);
+}
+
+@media (min-width: 601px) and (pointer: fine) {
+  .job-row { min-height: calc(var(--base-size-20) * 2); }
+  .job-input { min-height: var(--control-medium-size); }
+}
+
+/* A phone: two-line ruled rows. The label over its control; a file's name over where it is kept, Open and Remove on the right. */
+@media (max-width: 600px) {
+  .job-row { grid-template-columns: minmax(0, 1fr); padding: var(--base-size-8) 0; }
+  .document-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .document-row .job-file-place { grid-column: 1; white-space: normal; }
+  .document-row .job-row-actions { grid-column: 2; grid-row: 1 / span 2; }
+}
+
+/* A choice the person must make between two copies: one strip under the header line, with its buttons. */
+.recovery-strip {
+  display: grid;
+  gap: var(--base-size-8);
+  padding: var(--base-size-8) var(--base-size-16);
+  border-bottom: var(--borderWidth-thin) solid var(--borderColor-attention-emphasis);
+  background: var(--bgColor-attention-muted);
+  color: var(--fgColor-default);
+  font-family: var(--fontStack-system);
+  font-size: var(--base-text-size-sm);
+}
+
+.recovery-heading {
+  margin: 0;
+  font-weight: var(--base-text-weight-semibold);
+  overflow-wrap: anywhere;
+}
+
+.recovery-error {
+  margin: 0;
+  color: var(--fgColor-danger);
+  overflow-wrap: anywhere;
+}
+
+.recovery-differences {
+  margin: 0;
+  padding-left: var(--base-size-20);
+  overflow-wrap: anywhere;
+}
+
+.recovery-differences:empty { display: none; }
+
+.recovery-actions {
   display: flex;
   flex-wrap: wrap;
-  justify-content: space-between;
-  gap: 12px;
-  align-items: center;
+  gap: var(--base-size-8);
 }
 
-.packet-actions {
-  grid-auto-flow: column;
-  margin-top: 0;
+/* Preview's header actions: Proposal and Contract show which is open. */
+.preview-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--base-size-8);
 }
 
+.preview-actions .button[aria-pressed="true"] {
+  border-color: var(--fgColor-default);
+  background: var(--control-bgColor-active);
+  font-weight: var(--base-text-weight-semibold);
+}
+
+/* ------------------------------------------------------ the estimate packet */
+
+/* Paper, in the family of the invoice face: the same page width, margins, type and heading sizes. */
 .packet-sheet {
   width: 8.5in;
   max-width: 100%;
   min-height: 11in;
-  margin: 16px auto;
-  padding: 0.75in;
-  background: var(--surface);
+  margin: 0 auto;
+  padding: 0.6in 0.65in;
   border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 0.9rem;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
 }
 
+.packet-sheet p { margin: 0 0 8px; }
+
+.packet-sheet .draft-meta { margin: 0 0 4px; color: var(--muted); font-size: 0.72rem; }
+
 .packet-sheet h1 {
-  margin: 12px 0;
-  font-size: 1.5rem;
+  margin: 16px 0 6px;
+  padding-bottom: 12px;
+  border-bottom: 2px solid var(--ink);
+  font-size: 1.6rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
 }
 
 .packet-sheet h2 {
-  margin: 16px 0 8px;
-  font-size: 1rem;
+  margin: 18px 0 6px;
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
 }
 
 .packet-table {
@@ -254,9 +394,43 @@ html, body, #root {
 .packet-table th,
 .packet-table td {
   border-bottom: 1px solid var(--line);
-  padding: 6px 8px;
+  padding: 6px 12px 6px 0;
   text-align: left;
   vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.packet-table thead th {
+  border-bottom-color: var(--ink);
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.packet-table tbody th {
+  width: 11rem;
+  color: var(--muted);
+  font-weight: 400;
+}
+
+/* Money in the pricing table sits at the right and never wraps. */
+[data-packet="proposal"] .packet-table:not([data-schedule]) th:last-child,
+[data-packet="proposal"] .packet-table:not([data-schedule]) td:last-child {
+  width: 9rem;
+  padding-right: 0;
+  text-align: right;
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+
+/* A quantity and its unit stay on one line. */
+[data-packet="proposal"] .packet-table:not([data-schedule]) th:nth-child(2),
+[data-packet="proposal"] .packet-table:not([data-schedule]) td[data-quantity] {
+  width: 7rem;
+  white-space: nowrap;
+  overflow-wrap: normal;
 }
 
 .packet-frame,
@@ -274,13 +448,23 @@ html, body, #root {
 .packet-item-note {
   display: block;
   margin-top: 2px;
+  color: var(--muted);
 }
+
+.packet-sheet figure { margin: 0; }
+
+.packet-sheet figcaption { color: var(--muted); font-size: 0.72rem; }
 
 .packet-sheet svg {
   max-width: 360px;
   height: auto;
   border: 1px solid var(--line);
 }
+
+/* The plan sketch takes its colours from the paper. */
+.packet-sheet svg .plan-page { fill: var(--surface); stroke: var(--ink); }
+.packet-sheet svg .plan-outline { fill: none; stroke: var(--ink); }
+.packet-sheet svg text { fill: var(--ink); }
 
 /* Draws' two-column workspace stacks below 1100 px. */
 @media (max-width: 1100px) {
@@ -289,19 +473,27 @@ html, body, #root {
 
 @media (max-width: 700px) {
   .estimate-app { padding: 10px; }
-  .packet-sheet { width: auto; min-height: 0; padding: 12px; }
+  .packet-sheet { min-height: 0; padding: 16px; font-size: 0.85rem; }
+}
+
+/* On a phone the packet's tables are label and value rows: screen only, print keeps the tables. */
+@media screen and (max-width: 700px) {
   .packet-table thead { display: none; }
   .packet-table,
   .packet-table tbody,
   .packet-table tr,
   .packet-table th,
   .packet-table td { display: block; width: 100%; }
-  .packet-table td {
+  .packet-table td,
+  [data-packet="proposal"] .packet-table:not([data-schedule]) td:last-child {
     display: grid;
     grid-template-columns: 7.2rem minmax(0, 1fr);
     gap: 8px;
     align-items: start;
+    width: 100%;
+    padding-right: 0;
     text-align: left;
+    white-space: normal;
   }
   .packet-table td::before {
     content: attr(data-label);
@@ -314,7 +506,7 @@ html, body, #root {
 
 @media print {
   @page { size: letter; margin: 0.75in; }
-  .job-nav, .save-status, .packet-toolbar, .packet-actions, .no-print, .recovery-panel { display: none !important; }
+  .save-status, .no-print, .recovery-panel { display: none !important; }
   .estimate-app { max-width: none; padding: 0; }
   .packet-sheet {
     width: auto;
@@ -322,6 +514,7 @@ html, body, #root {
     margin: 0;
     padding: 0;
     border: 0;
+    font-size: 10pt;
   }
   .packet-table { display: table; width: 100%; }
   .packet-table tbody { display: table-row-group; }
@@ -329,7 +522,7 @@ html, body, #root {
   .packet-table thead { display: table-header-group; }
   .packet-table th,
   .packet-table tbody th,
-  .packet-table td { display: table-cell; width: auto; }
+  .packet-table td { display: table-cell; }
   .packet-table td::before { content: none; }
   .packet-frame { display: table; width: 100%; border-collapse: collapse; }
   .packet-frame > thead.packet-running-head { display: table-header-group; }
