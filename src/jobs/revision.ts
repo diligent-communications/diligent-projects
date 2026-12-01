@@ -1,4 +1,5 @@
 import { formatCents, type EstimateDraft, type LineLink } from '../estimate/model.ts';
+import type { EstimateProposal, ProposalCostRow, ProposalRow } from '../estimate/proposal.ts';
 import type { Packet } from './packet.ts';
 
 export type JobDocument = {
@@ -506,8 +507,44 @@ export function snapshotDifferences(local: JobSnapshot, other: JobSnapshot): str
   const localDocs = local.documents.map((document) => document.name).join(', ') || 'none';
   const otherDocs = other.documents.map((document) => document.name).join(', ') || 'none';
   if (localDocs !== otherDocs) lines.push(`Documents: this tab has ${localDocs}, the other copy has ${otherDocs}.`);
+  const proposalLists = {
+    specifications: 'Specifications',
+    ownerPaid: 'Owner-paid costs',
+    exclusions: 'Exclusions',
+    ownerObligations: 'Owner obligations',
+  } satisfies Partial<Record<keyof EstimateProposal, string>>;
+  const leftProposal = local.draft?.proposal;
+  const rightProposal = other.draft?.proposal;
+  for (const [field, label] of Object.entries(proposalLists) as Array<[keyof typeof proposalLists, string]>) {
+    const left = leftProposal?.[field] ?? [];
+    const right = rightProposal?.[field] ?? [];
+    if (canonicalJson(left) !== canonicalJson(right)) {
+      lines.push(`${label}: this tab has ${proposalRowsLabel(left)}, the other copy has ${proposalRowsLabel(right)}.`);
+    }
+  }
+  const leftTemplate = leftProposal?.scheduleTemplateId ?? null;
+  const rightTemplate = rightProposal?.scheduleTemplateId ?? null;
+  if (leftTemplate !== rightTemplate) {
+    lines.push(`Proposal schedule template: this tab has ${leftTemplate ?? 'none'}, the other copy has ${rightTemplate ?? 'none'}.`);
+  }
+  if (canonicalJson(leftProposal?.planDocumentIds ?? []) !== canonicalJson(rightProposal?.planDocumentIds ?? [])) {
+    lines.push(`Proposal plans: this tab has ${proposalPlansLabel(local)}, the other copy has ${proposalPlansLabel(other)}.`);
+  }
+  if (Boolean(leftProposal) !== Boolean(rightProposal) && lines.length === 0) {
+    lines.push(leftProposal ? 'Proposal content: only this tab has a saved section.' : 'Proposal content: only the other copy has a saved section.');
+  }
   if (lines.length === 0) lines.push('These copies are not the same. Compare them before you choose.');
   return lines;
+}
+
+function proposalRowsLabel(rows: Array<ProposalRow | ProposalCostRow>) {
+  return rows.map((row) => 'costCents' in row
+    ? `"${row.text}" (${row.costCents === null ? 'amount unknown' : formatCents(row.costCents)})`
+    : `"${row.text}"`).join(', ') || 'none';
+}
+
+function proposalPlansLabel(snapshot: JobSnapshot) {
+  return snapshot.draft?.proposal?.planDocumentIds.map((id) => snapshot.documents.find((document) => document.id === id)?.name ?? id).join(', ') || 'none';
 }
 
 function moneyLabel(cents: number | null | undefined) {

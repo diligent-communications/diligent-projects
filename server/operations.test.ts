@@ -5,8 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { deriveDraft, setQuantity, type EstimateTemplate } from '../src/estimate/model.ts';
+import { proposalContent, putProposalRow, removeProposalRow, setProposalPlans, setProposalScheduleTemplate } from '../src/estimate/proposal.ts';
 import { pinSavedRevision } from '../src/jobs/packet.ts';
-import type { Actor, JobSnapshot, LocalRecord } from '../src/jobs/revision.ts';
+import { snapshotDifferences, type Actor, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
 import { createJobStore, type JobStore } from './job-store.ts';
 import { catalogView, checkAppCreate, estimateOperations, httpStatus, operations, OperationFailure, runOperation, saveAppSnapshot, type OperationAnswer } from './operations.ts';
 
@@ -58,7 +59,8 @@ test('the catalog lists every operation once, with its CLI command, MCP tool, HT
   assert.deepEqual(estimateOperations.map((operation) => operation.name).sort(), [
     'document.attach', 'document.read', 'document.remove', 'estimate.read', 'estimate.reconnect', 'estimate.rename_line', 'estimate.set_manual_cost',
     'estimate.set_quantity', 'estimate.start', 'job.create', 'job.read', 'job.update_details',
-    'preview.read', 'revision.read', 'template.read',
+    'preview.read', 'proposal.put_row', 'proposal.remove_row', 'proposal.set_plans', 'proposal.set_schedule_template',
+    'revision.read', 'template.read',
   ]);
   for (const entry of catalogView()) {
     assert.equal(entry.cli, `projects ${entry.name}`);
@@ -282,6 +284,91 @@ function appRefusal(run: () => unknown, code: string, reason?: RegExp) {
   }
   assert.fail(`expected ${code}`);
 }
+
+test('proposal sync keeps its optional block and unknown costs, and acceptance protects every edit', () => withStore((store) => {
+  const call = caller(store);
+  const jobId = 'SYN-PROPOSAL-LOCK';
+  const documentId = 'synthetic-plan';
+  const put = { list: 'owner_paid', rowId: 'permit', text: 'Building permit' };
+  const snapshot = () => store.readJob(jobId)!.snapshot;
+  ok(call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
+  refused(call('proposal.put_row', { jobId, baseRevision: 1, requestId: 'early-row', ...put }), 'estimate_not_started');
+  ok(call('document.attach', { jobId, baseRevision: 1, requestId: 'attach-plan', documentId, name: 'plan.txt', bytesBase64: 'eA==' }));
+  ok(call('estimate.start', { jobId, baseRevision: 2, requestId: 'start' }));
+  ok(call('estimate.set_quantity', { jobId, baseRevision: 3, requestId: 'price', lineId: 'exterior-doors', quantity: 3 }));
+  const before = snapshot();
+  assert.ok(before.draft);
+  assert.equal(Object.hasOwn(before.draft, 'proposal'), false);
+  assert.deepEqual(ok(call('estimate.read', { jobId })).proposal, proposalContent(before.draft));
+  assert.equal(Object.hasOwn(snapshot().draft!, 'proposal'), false);
+
+  const draft = setProposalPlans(
+    putProposalRow(putProposalRow(before.draft, 'owner_paid', 'permit', 'Building permit'), 'exclusions', 'guards', 'Gutter guards', 15000),
+    [documentId],
+    new Set([documentId]),
+  );
+  const withProposal = { ...before, draft };
+  assert.equal(appSave(store, jobId, 'with-proposal', 4, withProposal).status, 'accepted');
+  assert.equal(appSave(store, jobId, 'with-proposal', 4, withProposal).status, 'accepted');
+  assert.deepEqual(snapshot().draft?.proposal, draft.proposal);
+  assert.deepEqual(snapshotDifferences(withProposal, before), [
+    'Owner-paid costs: this tab has "Building permit" (amount unknown), the other copy has none.',
+    'Exclusions: this tab has "Gutter guards" ($150.00), the other copy has none.',
+    'Proposal plans: this tab has plan.txt, the other copy has none.',
+  ]);
+  assert.equal((ok(call('estimate.read', { jobId })).total as { cents: number }).cents, 170500);
+  assert.equal((ok(call('preview.read', { jobId })).packet as { contractorChargeCents: number }).contractorChargeCents, 170500);
+  appRefusal(() => appSave(store, jobId, 'drop-proposal', 5, before), 'invalid_input', /cannot remove the saved proposal/);
+  appRefusal(() => appSave(store, jobId, 'unknown-plan', 5, {
+    ...withProposal, draft: { ...draft, proposal: { ...draft.proposal, planDocumentIds: ['missing-plan'] } },
+  }), 'invalid_input', /is not a document on this job/);
+  assert.equal(store.readJob(jobId)!.revision, 5);
+
+  const accepted = ok(call('estimate.accept', { jobId, requestId: 'accept' }));
+  const { book } = ok(call('draws.get_book', { jobId })).data as { book: { lines: { lineId: string; approvedCents: number }[] } };
+  assert.deepEqual(book.lines.map((line) => line.lineId), draft.lines.map((line) => line.lineId));
+  assert.equal(book.lines.reduce((sum, line) => sum + line.approvedCents, 0), 170500);
+
+  const changes = [
+    ['proposal.put_row', { ...put, costCents: 0 }, putProposalRow(draft, 'owner_paid', 'permit', 'Building permit', 0)],
+    ['proposal.remove_row', { list: 'owner_paid', rowId: 'permit' }, removeProposalRow(draft, 'owner_paid', 'permit')],
+    ['proposal.set_schedule_template', { scheduleTemplateId: 'house-build-starter' }, setProposalScheduleTemplate(draft, 'house-build-starter')],
+    ['proposal.set_plans', { plans: { documentIds: [] } }, setProposalPlans(draft, [], new Set([documentId]))],
+  ] as const;
+  for (const [operation, input, edited] of changes) {
+    refused(call(operation, { jobId, baseRevision: 5, requestId: `locked-${operation}`, ...input }), 'estimate_locked');
+    appRefusal(() => appSave(store, jobId, `app-locked-${operation}`, 5, { ...withProposal, draft: edited }), 'estimate_locked');
+  }
+  refused(call('document.remove', { jobId, baseRevision: 5, requestId: 'remove-locked', documentId }), 'estimate_locked');
+  assert.deepEqual(snapshot(), withProposal);
+  assert.equal(store.readJob(jobId)!.revision, 5);
+
+  ok(call('estimate.unlock', { jobId, baseRevision: accepted.revision, requestId: 'unlock', reason: 'Synthetic scope correction' }));
+  ok(call('proposal.put_row', { jobId, baseRevision: 5, requestId: 'known-zero', ...put, costCents: 0 }));
+  const removed = ok(call('document.remove', { jobId, baseRevision: 6, requestId: 'remove-plan', documentId }));
+  assert.equal(removed.revision, 7);
+  assert.deepEqual(snapshot().documents, []);
+  assert.deepEqual(snapshot().draft?.proposal?.planDocumentIds, []);
+  assert.deepEqual(ok(call('estimate.read', { jobId, revision: 5 })).proposal, draft.proposal);
+  assert.deepEqual(snapshot().draft?.proposal?.ownerPaid, [{ id: 'permit', text: 'Building permit', costCents: 0 }]);
+}));
+
+test('proposal operations reject missing identities and malformed rows or selectors without changing the saved estimate', () => withStore((store) => {
+  const call = caller(store);
+  const jobId = 'SYN-PROPOSAL-INPUT';
+  ok(call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
+  ok(call('estimate.start', { jobId, baseRevision: 1, requestId: 'start' }));
+  const edit = (name: string, inputs: Record<string, unknown>) => call(name, { jobId, baseRevision: 2, requestId: 'refused-edit', ...inputs });
+  const before = store.readJob(jobId);
+  assert.equal(httpStatus(refused(edit('proposal.set_plans', { plans: { documentIds: ['missing-plan'] } }), 'unknown_document')), 404);
+  refused(edit('proposal.set_plans', { plans: { documentIds: ['repeat', 'repeat'] } }), 'invalid_input');
+  assert.equal(httpStatus(refused(edit('proposal.set_schedule_template', { scheduleTemplateId: 'missing-schedule' }), 'unknown_schedule_template')), 404);
+  assert.equal(httpStatus(refused(edit('proposal.remove_row', { list: 'specifications', rowId: 'missing-row' }), 'unknown_row')), 404);
+  refused(edit('proposal.put_row', { list: 'specifications', rowId: 'row', text: '   ' }), 'invalid_input');
+  refused(edit('proposal.put_row', { list: 'owner_obligations', rowId: 'row', text: 'Provide access.', costCents: 0 }), 'invalid_input');
+  refused(edit('proposal.put_row', { list: 'exclusions', rowId: 'row', text: 'Landscaping', costCents: -1 }), 'invalid_input');
+  assert.deepEqual(store.readJob(jobId), before);
+}));
 
 test('whole-snapshot saves are not an agent operation', () => withStore((store) => {
   const call = caller(store);

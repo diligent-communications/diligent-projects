@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { deriveDraft, freezeTemplate, setManualCost, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
+import { putProposalRow, setProposalPlans } from '../estimate/proposal.ts';
 import { pendingEditsBlockPreview, prunePendingEdits, type PendingEstimateEdits } from '../estimate/quantity-input.ts';
 import { recordAfterApiRefresh, recordAfterTabBroadcast } from './reconcile.ts';
 import { canPinPreview, pinSavedRevision } from './packet.ts';
@@ -414,6 +415,8 @@ test('document bytes stay when the snapshot save fails', async () => {
   const jobId = 'SYN-REMOVE-1';
   const snapshot = priced(jobId, 10);
   snapshot.documents = [{ id: 'doc-plan', name: 'synthetic-plan.txt', mediaType: 'text/plain', byteLength: 4, sha256: 'abc' }];
+  const withSpecification = putProposalRow(snapshot.draft!, 'specifications', 'finish', 'Use the listed finish.');
+  snapshot.draft = setProposalPlans(withSpecification, ['doc-plan'], new Set(['doc-plan']));
   const current = record(snapshot, {
     documentSync: { 'doc-plan': 'browser' },
     documentLocal: { 'doc-plan': true },
@@ -427,9 +430,12 @@ test('document bytes stay when the snapshot save fails', async () => {
   memory.setFailSaves(false);
   const removed = await removeSavedDocument(current, 'doc-plan');
   assert.equal(removed.snapshot.documents.some((item) => item.id === 'doc-plan'), false);
+  assert.deepEqual(removed.snapshot.draft?.proposal?.planDocumentIds, []);
   assert.ok(await memory.store.loadFile(jobId, 'doc-plan'));
   globalThis.fetch = async (_url, init) => {
-    const body = JSON.parse(String(init?.body)) as { opId?: string; baseRevision?: number };
+    const body = JSON.parse(String(init?.body)) as { opId?: string; baseRevision?: number; snapshot: JobSnapshot };
+    assert.deepEqual(body.snapshot.documents, []);
+    assert.deepEqual(body.snapshot.draft?.proposal, withSpecification.proposal);
     return jsonResponse(200, {
       status: 'accepted',
       opId: body.opId,
@@ -442,6 +448,7 @@ test('document bytes stay when the snapshot save fails', async () => {
   const synced = await flushJob(jobId);
   assert.equal(synced?.saveState, 'synced');
   assert.equal(synced?.snapshot.documents.some((item) => item.id === 'doc-plan'), false);
+  assert.deepEqual(synced?.snapshot.draft?.proposal, withSpecification.proposal);
   assert.equal(await memory.store.loadFile(jobId, 'doc-plan'), null);
 });
 

@@ -58,6 +58,10 @@ Both the CLI and the MCP server go through the local API rather than opening `da
 | `estimate.set_quantity` | write | Estimate sheet: Quantity (Enter, Tab or leaving the cell) | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.set_quantity` | `projects estimate.set_quantity` | `estimate_set_quantity` |
 | `estimate.set_manual_cost` | write | Estimate Helper pane: Manual cost (Enter or Use manual cost) | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.set_manual_cost` | `projects estimate.set_manual_cost` | `estimate_set_manual_cost` |
 | `estimate.reconnect` | write | Estimate Helper pane: Reconnect | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.reconnect` | `projects estimate.reconnect` | `estimate_reconnect` |
+| `proposal.put_row` | write | Estimate Proposal: Add or edit a row (screen planned) | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/proposal.put_row` | `projects proposal.put_row` | `proposal_put_row` |
+| `proposal.remove_row` | write | Estimate Proposal: Remove a row (screen planned) | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/proposal.remove_row` | `projects proposal.remove_row` | `proposal_remove_row` |
+| `proposal.set_schedule_template` | write | Estimate Proposal: Schedule template (screen planned) | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/proposal.set_schedule_template` | `projects proposal.set_schedule_template` | `proposal_set_schedule_template` |
+| `proposal.set_plans` | write | Estimate Proposal: Plans checklist (screen planned) | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/proposal.set_plans` | `projects proposal.set_plans` | `proposal_set_plans` |
 | `preview.read` | read | Preview: Proposal and Contract | `POST /api/operations/preview.read` | `projects preview.read` | `preview_read` |
 | Print (not an operation) | read | Preview screen: Print (the browser's print or Save as PDF of the rendered packet) | none: agents read the same pinned packet data with `POST /api/operations/preview.read` | none: `projects preview.read` | none: `preview_read` |
 
