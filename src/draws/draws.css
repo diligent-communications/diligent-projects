@@ -383,8 +383,11 @@
   @page { size: letter; margin: 0.75in; }
   /* A reprint shows only the frozen packet: no live sheet, totals box, vendor bills, tools or messages. */
   .draws-screen .sheet-grid, .draws-screen .draw-summary, .draws-screen .draws-error.is-banner, .draws-screen .draws-pending.is-banner, .draws-screen .draws-invoice-tools, .draws-screen .vendor-panel { display: none !important; }
-  .draws-screen { padding: 0; }
-  .draws-screen .draw-packet { border: 0; padding: 0; max-width: none; }
+  .draws-screen { display: block; padding: 0; }
+  /* Use page flow so a split table reserves room before the next packet section. */
+  .draws-screen .draw-packet { display: block; border: 0; padding: 0; max-width: none; }
+  .draws-screen .draw-packet > * + * { margin-top: 12px; }
+  .draws-screen .draw-packet h3 { break-after: avoid; }
   .draws-screen .draws-table { display: table; width: 100%; }
   .draws-screen .draws-table thead { display: table-header-group; }
   .draws-screen .draws-table tbody { display: table-row-group; }
