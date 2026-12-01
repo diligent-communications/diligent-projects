@@ -547,10 +547,15 @@ test('packet money cells share the right edge of their headings and do not wrap'
   assert.ok(rule, 'headings and packet money cells share one alignment rule');
   assert.match(rule[0], /text-align: right/);
   assert.match(rule[0], /white-space: nowrap/);
-  // A stacked phone row may left-align a cell, and only on a screen, so print keeps the shared right edge.
-  const left = css.match(/\.draws-line-row td\.draws-num \{[^}]*text-align: left[^}]*\}/);
-  assert.ok(left, 'the phone row still names its left align');
-  const before = css.slice(0, css.indexOf(left[0]));
+  // The stacked screen keeps the label on the left and the amount on the right, on one line. Print is outside this query.
+  const narrow = css.match(/\.draws-screen \.draws-table \.draws-line-row td\.draws-num \{[^}]*\}/);
+  assert.ok(narrow, 'the narrow screen still right-aligns packet money');
+  assert.match(narrow[0], /text-align: right/);
+  assert.match(narrow[0], /white-space: nowrap/);
+  assert.match(css, /\.draws-screen \.draws-table \.draws-line-row td\.draws-num::before \{[^}]*text-align: left/);
+  const stacked = css.slice(css.indexOf('@media screen and (max-width: 900px)'), css.indexOf(narrow[0]));
+  assert.match(stacked, /\.draws-screen \.draws-table tfoot,/);
+  const before = css.slice(0, css.indexOf(narrow[0]));
   assert.match(before.slice(before.lastIndexOf('@media')), /@media screen and \(max-width: 900px\)/);
 });
 

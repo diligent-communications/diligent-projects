@@ -337,6 +337,7 @@
   .draws-screen .draws-table thead { display: none; }
   .draws-screen .draws-table,
   .draws-screen .draws-table tbody,
+  .draws-screen .draws-table tfoot,
   .draws-screen .draws-table tr,
   .draws-screen .draws-table th,
   .draws-screen .draws-table td { display: block; width: 100%; }
@@ -359,7 +360,8 @@
     font-size: 0.78rem;
     font-weight: 650;
   }
-  .draws-screen .draws-table .draws-line-row td.draws-num { text-align: left; }
+  .draws-screen .draws-table .draws-line-row td.draws-num { text-align: right; white-space: nowrap; }
+  .draws-screen .draws-table .draws-line-row td.draws-num::before { text-align: left; }
 }
 
 @media screen and (min-width: 701px) and (max-width: 900px) {
