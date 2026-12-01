@@ -13,14 +13,18 @@ import { ScheduleRoute } from '../schedule/ScheduleRoute';
 import { AcceptEstimatePanel, DrawsRoute } from '../draws/DrawsRoute';
 import { readDrawsStanding, type DrawsStanding } from '../draws/http-transport';
 import { PacketPreview } from './PacketPreview';
+import { AppBar, billingViewFromParts, type BillingView } from '../billing/BillingChrome';
+import { BillingRoute } from '../billing/BillingRoute';
 
 const template = freezeTemplate(templateData as EstimateTemplate);
 const jobId = 'SYN-JOB-1';
 
-type Route = { name: 'home' } | { name: 'job' } | { name: 'estimate' } | { name: 'preview' } | { name: 'schedule' } | { name: 'draws' };
+type Route = { name: 'home' } | { name: 'job' } | { name: 'estimate' } | { name: 'preview' } | { name: 'schedule' } | { name: 'draws' } | { name: 'billing'; view: BillingView };
 
 function routeFromHash(): Route {
   const parts = window.location.hash.replace(/^#/, '').split('/').filter(Boolean);
+  const billing = billingViewFromParts(parts);
+  if (billing) return { name: 'billing', view: billing };
   if (parts[0] === 'job' && parts[1] === jobId && parts[2] === 'estimate') return { name: 'estimate' };
   if (parts[0] === 'job' && parts[1] === jobId && parts[2] === 'preview') return { name: 'preview' };
   if (parts[0] === 'job' && parts[1] === jobId && parts[2] === 'schedule') return { name: 'schedule' };
@@ -76,7 +80,7 @@ export function JobApp() {
   const [drawsStanding, setDrawsStanding] = useState<DrawsStanding | null>(null);
   const [drawsReads, setDrawsReads] = useState(0);
   useEffect(() => {
-    if (route.name === 'home') return;
+    if (route.name === 'home' || route.name === 'billing') return;
     let live = true;
     void readDrawsStanding(jobId).then((standing) => live && setDrawsStanding(standing));
     return () => {
@@ -535,9 +539,20 @@ export function JobApp() {
     window.location.hash = `#/job/${jobId}/estimate`;
   }
 
+  if (route.name === 'billing') {
+    // Billing is not part of a job: it reads and writes the local API's Billing records directly.
+    return (
+      <main className="estimate-app billing-shell">
+        <AppBar current="billing" />
+        <BillingRoute view={route.view} jobIds={[jobId]} />
+      </main>
+    );
+  }
+
   if (route.name === 'home' || !record) {
     return (
       <main className="estimate-app">
+        <AppBar current="jobs" />
         <header className="estimate-header">
           <p className="eyebrow">Jobs</p>
           <h1>Synthetic job</h1>
@@ -564,6 +579,7 @@ export function JobApp() {
     // Draws keep their own revisions in the Draw book; every change goes straight to the local API's catalog.
     return (
       <div className="estimate-app draws-shell">
+        <AppBar current="jobs" />
         <header className="estimate-header">
           {jobNav}
         </header>
@@ -576,6 +592,7 @@ export function JobApp() {
     // The Schedule screen has its own save status and recovery: its draft, revisions and sync are separate from the estimate's.
     return (
       <div className="estimate-app schedule-shell">
+        <AppBar current="jobs" />
         <header className="estimate-header">
           {jobNav}
         </header>
@@ -590,6 +607,7 @@ export function JobApp() {
 
   return (
     <main className="estimate-app">
+      <AppBar current="jobs" />
       <header className="estimate-header">
         {jobNav}
         <p className="save-status" data-draft-status="" role="status">{draftStatusText(record)}</p>
