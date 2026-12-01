@@ -1,4 +1,5 @@
 import { formatCents, type EstimateDraft, type LineLink } from '../estimate/model.ts';
+import type { EstimateProposal, ProposalCostRow, ProposalRow } from '../estimate/proposal.ts';
 import type { Packet } from './packet.ts';
 
 export type JobDocument = {
@@ -227,6 +228,24 @@ export function adoptOrConflict(local: LocalRecord, server: { revision: number; 
   };
 }
 
+/** A kept snapshot must carry any saved estimate or proposal that this device never had. */
+function keepEstimateContent(snapshot: JobSnapshot, compared?: JobSnapshot): JobSnapshot {
+  const { draft } = snapshot;
+  if (!compared?.draft || draft?.proposal) return snapshot;
+  const { proposal } = compared.draft;
+  if (draft && !proposal) return snapshot;
+
+  // A carried proposal must still be able to reference each of its plans.
+  const planIds = new Set(proposal?.planDocumentIds);
+  const missingPlans = compared.documents.filter((document) =>
+    planIds.has(document.id) && !snapshot.documents.some((local) => local.id === document.id));
+  return {
+    ...snapshot,
+    draft: draft && proposal ? { ...draft, proposal: structuredClone(proposal) } : structuredClone(compared.draft),
+    documents: missingPlans.length ? [...snapshot.documents, ...missingPlans] : snapshot.documents,
+  };
+}
+
 export function keepTabCopy(record: LocalRecord): LocalRecord {
   if (!record.tabNotice) return keepBrowserCopy(record);
   const compared = record.tabNotice.localRevision;
@@ -234,12 +253,7 @@ export function keepTabCopy(record: LocalRecord): LocalRecord {
   // A later API revision still conflicts when this copy is sent.
   const comparedBase = record.tabNotice.baseRevision ?? null;
   const baseRevision = comparedBase != null && comparedBase > (record.baseRevision ?? -1) ? comparedBase : record.baseRevision;
-  // As with keepBrowserCopy: a saved estimate cannot be removed by a sync, so a tab copy that never started one keeps
-  // the estimate the compared copy already has, alongside this tab's details and documents.
-  const comparedDraft = record.tabNotice.snapshot.draft;
-  const snapshot = record.snapshot.draft === null && comparedDraft !== null
-    ? { ...record.snapshot, draft: structuredClone(comparedDraft) }
-    : record.snapshot;
+  const snapshot = keepEstimateContent(record.snapshot, record.tabNotice.snapshot);
   return {
     ...record,
     snapshot,
@@ -262,12 +276,7 @@ export function keepBrowserCopy(record: LocalRecord): LocalRecord {
   if (!record.conflict && !record.tabNotice) return record;
   const baseRevision = record.conflict?.serverRevision ?? record.baseRevision;
   const submitted = record.pending?.submitted === true;
-  // A saved estimate cannot be removed by a sync, so a browser copy that never started one keeps the estimate
-  // the API copy already has, alongside this browser's details and documents.
-  const serverDraft = record.conflict?.serverSnapshot.draft ?? null;
-  const snapshot = record.snapshot.draft === null && serverDraft !== null
-    ? { ...record.snapshot, draft: structuredClone(serverDraft) }
-    : record.snapshot;
+  const snapshot = keepEstimateContent(record.snapshot, record.conflict?.serverSnapshot);
   return {
     ...record,
     snapshot,
@@ -506,8 +515,44 @@ export function snapshotDifferences(local: JobSnapshot, other: JobSnapshot): str
   const localDocs = local.documents.map((document) => document.name).join(', ') || 'none';
   const otherDocs = other.documents.map((document) => document.name).join(', ') || 'none';
   if (localDocs !== otherDocs) lines.push(`Documents: this tab has ${localDocs}, the other copy has ${otherDocs}.`);
+  const proposalLists = {
+    specifications: 'Specifications',
+    ownerPaid: 'Owner-paid costs',
+    exclusions: 'Exclusions',
+    ownerObligations: 'Owner obligations',
+  } satisfies Partial<Record<keyof EstimateProposal, string>>;
+  const leftProposal = local.draft?.proposal;
+  const rightProposal = other.draft?.proposal;
+  for (const [field, label] of Object.entries(proposalLists) as Array<[keyof typeof proposalLists, string]>) {
+    const left = leftProposal?.[field] ?? [];
+    const right = rightProposal?.[field] ?? [];
+    if (canonicalJson(left) !== canonicalJson(right)) {
+      lines.push(`${label}: this tab has ${proposalRowsLabel(left)}, the other copy has ${proposalRowsLabel(right)}.`);
+    }
+  }
+  const leftTemplate = leftProposal?.scheduleTemplateId ?? null;
+  const rightTemplate = rightProposal?.scheduleTemplateId ?? null;
+  if (leftTemplate !== rightTemplate) {
+    lines.push(`Proposal schedule template: this tab has ${leftTemplate ?? 'none'}, the other copy has ${rightTemplate ?? 'none'}.`);
+  }
+  if (canonicalJson(leftProposal?.planDocumentIds ?? []) !== canonicalJson(rightProposal?.planDocumentIds ?? [])) {
+    lines.push(`Proposal plans: this tab has ${proposalPlansLabel(local)}, the other copy has ${proposalPlansLabel(other)}.`);
+  }
+  if (Boolean(leftProposal) !== Boolean(rightProposal) && lines.length === 0) {
+    lines.push(leftProposal ? 'Proposal content: only this tab has a saved section.' : 'Proposal content: only the other copy has a saved section.');
+  }
   if (lines.length === 0) lines.push('These copies are not the same. Compare them before you choose.');
   return lines;
+}
+
+function proposalRowsLabel(rows: Array<ProposalRow | ProposalCostRow>) {
+  return rows.map((row) => 'costCents' in row
+    ? `"${row.text}" (${row.costCents === null ? 'amount unknown' : formatCents(row.costCents)})`
+    : `"${row.text}"`).join(', ') || 'none';
+}
+
+function proposalPlansLabel(snapshot: JobSnapshot) {
+  return snapshot.draft?.proposal?.planDocumentIds.map((id) => snapshot.documents.find((document) => document.id === id)?.name ?? id).join(', ') || 'none';
 }
 
 function moneyLabel(cents: number | null | undefined) {

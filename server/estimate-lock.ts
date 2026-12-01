@@ -35,21 +35,32 @@ export function estimateLockState(store: JobStore, record: DrawsRecord | null, j
   };
 }
 
-/** A name-only line edit can be saved while locked. All pricing inputs and line identities are protected. */
+function isEstimateLocked(store: JobStore, jobId: string) {
+  const record = drawsStoreFor(store).read(jobId);
+  if (!record) return false;
+  const state = record.book.estimateHistory?.at(-1);
+  return state ? state.kind === 'accepted' : record.history.some((event) => event.operation === 'estimate.accept');
+}
+
+function estimateLocked(): never {
+  throw new OperationFailure('estimate_locked', 'This estimate is accepted. Unlock it in Settings before changing amounts or proposal content.');
+}
+
+export function requireEstimateUnlocked(store: JobStore, jobId: string) {
+  if (isEstimateLocked(store, jobId)) estimateLocked();
+}
+
+/** A name-only line edit can be saved while locked. Pricing inputs, line identities and proposal content are protected. */
 export function checkEstimateLock(store: JobStore, before: JobSnapshot, after: JobSnapshot) {
   const { draft } = before;
-  if (!draft || draft === after.draft) return;
-  const record = drawsStoreFor(store).read(before.jobId);
-  if (!record) return;
-  const state = record.book.estimateHistory?.at(-1);
-  if (state ? state.kind === 'unlocked' : !record.history.some((event) => event.operation === 'estimate.accept')) return;
+  if (!draft || draft === after.draft || !isEstimateLocked(store, before.jobId)) return;
   if (!after.draft || canonicalJson(pricing(draft)) !== canonicalJson(pricing(after.draft))) {
-    throw new OperationFailure('estimate_locked', 'This estimate is accepted. Unlock it in Settings before changing amounts.');
+    estimateLocked();
   }
 }
 
 function pricing(draft: EstimateDraft) {
-  return [draft.templateId, draft.taxApplied, draft.lines.map((line) => [
+  return [draft.templateId, draft.taxApplied, draft.proposal ?? null, draft.lines.map((line) => [
     line.lineId, line.categoryId, line.unit, line.quantity, line.unitCostCents, line.markupBps, line.manualCostCents, line.link,
   ])];
 }

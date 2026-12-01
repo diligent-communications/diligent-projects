@@ -1,3 +1,4 @@
+import { removeProposalPlan } from '../estimate/proposal.ts';
 import { deleteFile as deleteStoredFile, loadFile as loadStoredFile, loadRecord as loadStoredRecord, saveFile as saveStoredFile, saveRecord as saveStoredRecord } from './browser-store.ts';
 import { nonFiniteNumberPath } from './limits.ts';
 import { type SavePurpose } from './record-save.ts';
@@ -270,10 +271,12 @@ async function uploadDocuments(record: LocalRecord): Promise<LocalRecord> {
 
 /**
  * The create carries no documents: the API stores a document's bytes only for a job that exists, and lists a document
- * only once its bytes are stored. The documents follow as uploads and then the next sync write.
+ * only once its bytes are stored. The documents and proposal plan selections follow in the next sync write.
  */
 function createSnapshot(snapshot: JobSnapshot): JobSnapshot {
-  return { ...structuredClone(snapshot), documents: [] };
+  const copy = structuredClone(snapshot);
+  if (copy.draft?.proposal) copy.draft.proposal.planDocumentIds = [];
+  return { ...copy, documents: [] };
 }
 
 async function createOnServer(current: LocalRecord): Promise<LocalRecord> {
@@ -340,6 +343,7 @@ export async function removeSavedDocument(record: LocalRecord, documentId: strin
   const next = withLocalSnapshot(record, {
     ...record.snapshot,
     documents: record.snapshot.documents.filter((item) => item.id !== documentId),
+    draft: removeProposalPlan(record.snapshot.draft, documentId),
   });
   next.documentSync = documentSync;
   next.documentLocal = documentLocal;

@@ -18,12 +18,13 @@ import { trailingRequestId } from './mcp-stdio.ts';
 import { createJobStore } from '../server/job-store.ts';
 import { handleApi } from '../server/local-api.ts';
 import { estimateOperations, operations, type OperationAnswer } from '../server/operations.ts';
-import { deriveDraft, type EstimateTemplate } from '../src/estimate/model.ts';
+import { deriveDraft, setQuantity, type EstimateTemplate } from '../src/estimate/model.ts';
+import { putProposalRow, setProposalPlans } from '../src/estimate/proposal.ts';
 import { readJobs } from '../src/jobs/list.ts';
 import { createMemoryStore } from '../src/jobs/memory-store.ts';
 import { pinSavedRevision } from '../src/jobs/packet.ts';
-import { saveStatusText, withLocalSnapshot, type Actor, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
-import { flushJob, persistRecord, refreshFromApi, resetSyncForTests, useJobStorage } from '../src/jobs/sync.ts';
+import { keepBrowserCopy, keepTabCopy, saveStatusText, useOtherCopy, useOtherTab, withLocalSnapshot, type Actor, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
+import { flushJob, persistRecord, refreshFromApi, removeSavedDocument, resetSyncForTests, useJobStorage } from '../src/jobs/sync.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const planPath = join(root, 'checks', 'fixtures', 'synthetic-plan.txt');
@@ -205,6 +206,47 @@ async function syntheticJob(call: Call, jobId: string, label: string, attach: (i
   return { used, preview, earlier };
 }
 
+async function syntheticProposal(call: Call, api: string, jobId: string, used: Set<string>) {
+  const initial = await appPreview(api, jobId);
+  const documentId = initial.job.snapshot.documents[0]?.id;
+  assert.ok(documentId);
+  let baseRevision = initial.job.revision;
+  async function edit(operation: string, fields: Record<string, unknown>) {
+    const answer = ok(await call(operation, { jobId, baseRevision, requestId: `proposal-${baseRevision}`, ...fields }));
+    assert.equal(answer.revision, baseRevision + 1);
+    used.add(operation);
+    baseRevision++;
+  }
+
+  await edit('proposal.put_row', { list: 'specifications', rowId: 'finish', text: 'Use the listed finish.' });
+  await edit('proposal.put_row', { list: 'owner_paid', rowId: 'permit', text: 'Building permit', costCents: 50000 });
+  await edit('proposal.put_row', { list: 'exclusions', rowId: 'landscape', text: 'Landscaping', costCents: null });
+  await edit('proposal.put_row', { list: 'exclusions', rowId: 'guards', text: 'Gutter guards', costCents: 15000 });
+  await edit('proposal.put_row', { list: 'owner_obligations', rowId: 'access', text: 'Provide site access.' });
+  await edit('proposal.put_row', { list: 'exclusions', rowId: 'temporary', text: 'Temporary row' });
+  await edit('proposal.remove_row', { list: 'exclusions', rowId: 'temporary' });
+  await edit('proposal.set_schedule_template', { scheduleTemplateId: 'house-build-starter' });
+  await edit('proposal.set_plans', { plans: { documentIds: [documentId] } });
+
+  const estimate = ok(await call('estimate.read', { jobId }));
+  assert.deepEqual(estimate.proposal, {
+    specifications: [{ id: 'finish', text: 'Use the listed finish.' }],
+    ownerPaid: [{ id: 'permit', text: 'Building permit', costCents: 50000 }],
+    exclusions: [
+      { id: 'landscape', text: 'Landscaping', costCents: null },
+      { id: 'guards', text: 'Gutter guards', costCents: 15000 },
+    ],
+    ownerObligations: [{ id: 'access', text: 'Provide site access.' }],
+    scheduleTemplateId: 'house-build-starter',
+    planDocumentIds: [documentId],
+  });
+  const saved = await appPreview(api, jobId);
+  assert.equal(saved.job.revision, baseRevision);
+  assert.deepEqual(saved.job.snapshot.draft?.proposal, estimate.proposal);
+  assert.deepEqual(saved.job.snapshot.draft?.lines, initial.job.snapshot.draft?.lines);
+  assert.equal(saved.packet?.contractorChargeCents, initial.packet?.contractorChargeCents);
+}
+
 test('an agent runs the synthetic Estimate job through the CLI, and its preview is the app\'s', async () => {
   const api = await startApi();
   try {
@@ -225,7 +267,6 @@ test('an agent runs the synthetic Estimate job through the CLI, and its preview 
       return JSON.parse(result.stdout) as OperationAnswer;
     };
     const { used, preview, earlier } = await syntheticJob(call, 'SYN-JOB-CLI', 'Synthetic CLI agent', attach);
-    assert.deepEqual([...used].sort(), estimateOperations.map((operation) => operation.name).sort());
     const newId = 'SYN-CLI-SECOND';
     ok(await call('job.create', { jobId: newId, customerName: 'Sample CLI Customer', siteLabel: '2 Synthetic Lane' }));
     const listed = ok(await call('job.list', {})).jobs;
@@ -296,6 +337,8 @@ test('an agent runs the synthetic Estimate job through the CLI, and its preview 
     for (const operation of operations) assert.match(help.stdout, new RegExp(operation.name.replace('.', '\\.')));
     const catalog = JSON.parse((await runProjects(['catalog'], env)).stdout) as { operations: Array<{ name: string }> };
     assert.equal(catalog.operations.length, operations.length);
+    await syntheticProposal(call, api.api, 'SYN-JOB-CLI', used);
+    assert.deepEqual([...used].sort(), estimateOperations.map((operation) => operation.name).sort());
   } finally {
     await api.close();
   }
@@ -329,7 +372,6 @@ test('an agent runs the synthetic Estimate job through the MCP server, and its p
     };
     const attach = (input: Record<string, unknown>) => call('document.attach', { ...input, name: 'synthetic-plan.txt', bytesBase64: planBytes.toString('base64') });
     const { used, preview } = await syntheticJob(call, 'SYN-JOB-MCP', 'Synthetic MCP agent', attach);
-    assert.deepEqual([...used].sort(), estimateOperations.map((operation) => operation.name).sort());
     const newId = 'SYN-MCP-SECOND';
     ok(await call('job.create', { jobId: newId, customerName: 'Sample MCP Customer', siteLabel: '3 Synthetic Lane' }));
     const listed = ok(await call('job.list', {})).jobs;
@@ -345,6 +387,8 @@ test('an agent runs the synthetic Estimate job through the MCP server, and its p
     refusedWith(await call('estimate.set_quantity', { jobId: 'SYN-JOB-MCP', baseRevision: 11, requestId: 'mcp-text-qty', lineId: 'carpet', quantity: '2' }), 'invalid_input');
     const unknown = await client.callTool({ name: 'no_such_tool', arguments: {} });
     assert.equal(unknown.isError, true);
+    await syntheticProposal(call, api.api, 'SYN-JOB-MCP', used);
+    assert.deepEqual([...used].sort(), estimateOperations.map((operation) => operation.name).sort());
   } finally {
     await client.close();
     await api.close();
@@ -469,6 +513,57 @@ test('the app\'s saved copy picks up an agent\'s writes, and its saved-revision 
   }
 });
 
+test('keeping estimate edits after a browser or tab conflict also saves the proposal from the other copy', async () => {
+  const api = await startApi();
+  const app = appAgainst(api.api);
+  try {
+    for (const mode of ['browser', 'tab'] as const) {
+      const jobId = `SYN-PROPOSAL-KEEP-${mode}`;
+      const agentCall = (operation: string, input: Record<string, unknown>) =>
+        callOperation(api.api, operation, { jobId, ...input }, { kind: 'agent' });
+      await app.memory.store.saveRecord(newAppRecord(jobId), 'sync');
+      await flushJob(jobId);
+      const started = await appEdit(app.memory, jobId, (snapshot) => ({ ...snapshot, draft: deriveDraft(template, jobId) }));
+      assert.ok(started?.snapshot.draft);
+      const edited = withLocalSnapshot(started, {
+        ...started.snapshot,
+        draft: setQuantity(started.snapshot.draft, 'exterior-doors', 4),
+      });
+      assert.equal(edited.snapshot.draft?.proposal, undefined);
+
+      const documentId = 'doc-proposal-plan';
+      ok(await agentCall('document.attach', { baseRevision: 2, requestId: 'attach', documentId, name: 'synthetic-plan.txt', bytesBase64: planBytes.toString('base64') }));
+      ok(await agentCall('proposal.put_row', { baseRevision: 3, requestId: 'permit', list: 'owner_paid', rowId: 'permit', text: 'Building permit', costCents: 50000 }));
+      const saved = ok(await agentCall('proposal.set_plans', { baseRevision: 4, requestId: 'select-plan', plans: { documentIds: [documentId] } })).snapshot as JobSnapshot;
+
+      if (mode === 'tab') assert.equal((await refreshFromApi(jobId)).status, 'refreshed');
+      const attempted = await persistRecord(edited);
+      const conflicted = mode === 'tab' ? attempted : await flushJob(jobId);
+      assert.ok(mode === 'tab' ? conflicted?.tabNotice : conflicted?.conflict);
+      assert.ok(conflicted);
+      const other = mode === 'tab' ? useOtherTab(conflicted, await app.memory.store.loadRecord(jobId)) : useOtherCopy(conflicted);
+      assert.deepEqual(other.snapshot, saved);
+
+      const keep = mode === 'tab' ? keepTabCopy : keepBrowserCopy;
+      const ownProposal = putProposalRow(edited.snapshot.draft!, 'specifications', 'finish', 'Keep this finish.');
+      assert.deepEqual(keep({ ...conflicted, snapshot: { ...conflicted.snapshot, draft: ownProposal } }).snapshot.draft?.proposal, ownProposal.proposal);
+
+      assert.equal((await persistRecord(keep(conflicted), 'resolution')).stored, true);
+      const synced = await flushJob(jobId);
+      const job = api.store.readJob(jobId);
+      assert.equal(synced?.saveState, 'synced');
+      assert.equal(synced?.pending, null);
+      assert.equal(job?.revision, 6);
+      assert.deepEqual(job?.snapshot.draft?.lines, edited.snapshot.draft?.lines);
+      assert.deepEqual(job?.snapshot.draft?.proposal, saved.draft?.proposal);
+      assert.deepEqual(job?.snapshot.documents, saved.documents);
+    }
+  } finally {
+    app.restore();
+    await api.close();
+  }
+});
+
 test('a sync write the API refuses is not resent forever: the next edit replaces it', async () => {
   const api = await startApi();
   const app = appAgainst(api.api);
@@ -549,6 +644,11 @@ test('a job with documents finishes its first sync and its restore on the real A
   globalThis.fetch = ((url: string | URL | Request, init?: RequestInit) => realFetch(typeof url === 'string' && url.startsWith('/') ? `${api.api}${url}` : url, init)) as typeof fetch;
   const sha256 = createHash('sha256').update(planBytes).digest('hex');
   const plan = { id: 'doc-app-plan', name: 'synthetic-plan.txt', mediaType: 'text/plain', byteLength: planBytes.length, sha256 };
+  const draftWithPlan = (jobId: string) => setProposalPlans(
+    putProposalRow(deriveDraft(template, jobId), 'specifications', 'finish', 'Use the listed finish.'),
+    [plan.id],
+    new Set([plan.id]),
+  );
   const planBuffer = () => planBytes.buffer.slice(planBytes.byteOffset, planBytes.byteOffset + planBytes.byteLength);
   const post = async (path: string, body: unknown) => {
     const response = await realFetch(`${api.api}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
@@ -559,7 +659,7 @@ test('a job with documents finishes its first sync and its restore on the real A
     // address was cleared before the job ever reached the API.
     const firstJob = 'SYN-JOB-FIRST-CLEARED';
     const record = newAppRecord(firstJob);
-    record.snapshot = { ...record.snapshot, siteLabel: '', draft: deriveDraft(template, firstJob), documents: [plan] };
+    record.snapshot = { ...record.snapshot, siteLabel: '', draft: draftWithPlan(firstJob), documents: [plan] };
     record.documentSync = { [plan.id]: 'browser' };
     record.documentLocal = { [plan.id]: true };
     await memory.store.saveFile(firstJob, plan.id, planBuffer());
@@ -570,6 +670,17 @@ test('a job with documents finishes its first sync and its restore on the real A
     assert.equal(first?.baseRevision, 2);
     assert.equal(api.store.readJob(firstJob)?.snapshot.siteLabel, '');
     assert.deepEqual(api.store.readJob(firstJob)?.snapshot.documents, [plan]);
+    assert.deepEqual(api.store.readRevision(firstJob, 1)?.snapshot.draft?.proposal?.planDocumentIds, []);
+    assert.deepEqual(api.store.readJob(firstJob)?.snapshot.draft, record.snapshot.draft);
+    assert.deepEqual(first?.snapshot.draft, record.snapshot.draft);
+
+    // An older bundle may send a draft without proposal content. It cannot erase the saved block.
+    const droppedDraft = deriveDraft(template, firstJob);
+    const dropped = await post(`/api/jobs/${firstJob}/draft`, {
+      opId: 'op-drop-proposal', baseRevision: 2, snapshot: { ...api.store.readJob(firstJob)!.snapshot, draft: droppedDraft },
+    });
+    assert.equal(dropped.status, 400);
+    assert.equal(dropped.body.error, 'invalid_snapshot');
 
     // The details rule still holds after that first sync: a document newly listed with the site address empty is refused.
     const extra = { ...plan, id: 'doc-app-extra', name: 'extra-plan.txt' };
@@ -582,7 +693,7 @@ test('a job with documents finishes its first sync and its restore on the real A
     // Restore: a job saved with its plan and both details has the customer name cleared and synced, then the API loses its data.
     const restoredJob = 'SYN-JOB-RESTORE-CLEARED';
     const saved = newAppRecord(restoredJob);
-    saved.snapshot = { ...saved.snapshot, draft: deriveDraft(template, restoredJob), documents: [plan] };
+    saved.snapshot = { ...saved.snapshot, draft: draftWithPlan(restoredJob), documents: [plan] };
     saved.documentSync = { [plan.id]: 'browser' };
     saved.documentLocal = { [plan.id]: true };
     await memory.store.saveFile(restoredJob, plan.id, planBuffer());
@@ -602,6 +713,20 @@ test('a job with documents finishes its first sync and its restore on the real A
     assert.deepEqual(job?.snapshot.documents, [plan]);
     assert.equal(api.store.readDocument(restoredJob, plan.id)?.bytes.equals(planBytes), true);
     assert.notEqual(job?.snapshot.draft, null);
+    assert.deepEqual(api.store.readRevision(restoredJob, 1)?.snapshot.draft?.proposal?.planDocumentIds, []);
+    assert.deepEqual(job?.snapshot.draft, saved.snapshot.draft);
+    assert.deepEqual(restored?.snapshot.draft, saved.snapshot.draft);
+
+    // The browser's remove action sends the document list and proposal plan list in the same saved revision.
+    assert.ok(restored);
+    await removeSavedDocument(restored, plan.id);
+    const afterRemoval = await flushJob(restoredJob);
+    const storedAfterRemoval = api.store.readJob(restoredJob);
+    assert.equal(afterRemoval?.saveState, 'synced');
+    assert.equal(storedAfterRemoval?.revision, job!.revision + 1);
+    assert.deepEqual(storedAfterRemoval?.snapshot.documents, []);
+    assert.deepEqual(storedAfterRemoval?.snapshot.draft?.proposal, { ...saved.snapshot.draft?.proposal, planDocumentIds: [] });
+    assert.deepEqual(afterRemoval?.snapshot, storedAfterRemoval?.snapshot);
   } finally {
     globalThis.fetch = realFetch;
     resetSyncForTests();

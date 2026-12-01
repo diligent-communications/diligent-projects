@@ -20,8 +20,23 @@ import {
   renameEstimateLine,
   setManualCost,
   setQuantity,
+  type EstimateDraft,
   type EstimateTemplate,
 } from '../src/estimate/model.ts';
+import {
+  maxProposalTextLength,
+  proposalContent,
+  ProposalInputError,
+  proposalListFields,
+  proposalRowIdPattern,
+  proposalShapeProblem,
+  putProposalRow,
+  removeProposalPlan,
+  removeProposalRow,
+  setProposalPlans,
+  setProposalScheduleTemplate,
+  type ProposalList,
+} from '../src/estimate/proposal.ts';
 import {
   documentSizeError,
   isDocumentName,
@@ -36,6 +51,7 @@ import {
 } from '../src/jobs/limits.ts';
 import { buildPacket, contractorChargeLabel, detailsReady, packetAmountLabels } from '../src/jobs/packet.ts';
 import { canonicalJson, type Actor, type JobDocument, type JobSnapshot, type SubmitResult } from '../src/jobs/revision.ts';
+import { findScheduleTemplate } from '../src/schedule/templates.ts';
 import {
   OperationFailure,
   baseRevisionField as revisionInput,
@@ -53,7 +69,7 @@ import {
   type Workflow,
 } from './catalog.ts';
 import { hashBytes, isDocumentId, maxDocumentIdLength, type ApplyResult, type JobStore, type StagedDocument } from './job-store.ts';
-import { checkEstimateLock, estimateLockState } from './estimate-lock.ts';
+import { checkEstimateLock, estimateLockState, requireEstimateUnlocked } from './estimate-lock.ts';
 import { drawsStoreFor } from './draws-store.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -91,6 +107,9 @@ function writeFields(extra: Record<string, FieldSchema>): Record<string, FieldSc
 /** Estimate refusal codes and their HTTP status. */
 const estimateRefusals: Record<string, number> = {
   unknown_document: 404,
+  unknown_row: 404,
+  unknown_schedule_template: 404,
+  proposal_row_limit: 422,
   job_exists: 409,
   document_exists: 409,
   estimate_exists: 409,
@@ -120,7 +139,7 @@ function wholeNonNegative(value: unknown) {
 
 const snapshotKeys = ['jobId', 'customerName', 'customerPhone', 'siteLabel', 'templateId', 'draft', 'documents'];
 const documentKeys = ['id', 'name', 'mediaType', 'byteLength', 'sha256'];
-const draftKeys = ['jobId', 'templateId', 'templateName', 'taxApplied', 'lines'];
+const draftKeys = ['jobId', 'templateId', 'templateName', 'taxApplied', 'lines', 'proposal'];
 const lineKeys = ['lineId', 'categoryId', 'name', 'unit', 'note', 'quantity', 'unitCostCents', 'markupBps', 'manualCostCents', 'link'];
 
 function unknownKey(value: Record<string, unknown>, allowed: string[]) {
@@ -168,6 +187,10 @@ export function snapshotProblem(jobId: string, value: unknown): string | null {
   if (draft.jobId !== jobId) return 'snapshot.draft.jobId must match the job';
   if (typeof draft.templateId !== 'string' || typeof draft.templateName !== 'string') return 'snapshot.draft needs its template';
   if (draft.taxApplied !== false) return 'snapshot.draft.taxApplied must be false';
+  if (Object.hasOwn(draft, 'proposal')) {
+    const problem = proposalShapeProblem(draft.proposal);
+    if (problem) return `snapshot.draft.proposal: ${problem}`;
+  }
   if (!Array.isArray(draft.lines)) return 'snapshot.draft.lines must be a list';
   for (const line of draft.lines) {
     if (!isRecord(line) || typeof line.lineId !== 'string' || line.lineId === '') return 'each line needs a lineId';
@@ -223,11 +246,21 @@ export function checkSnapshotTransition(
   carriedEstimate = false,
   carriedDocuments = false,
 ) {
+  if (previous?.draft?.proposal && !snapshot.draft?.proposal) badSnapshot('snapshot.draft.proposal cannot remove the saved proposal');
   if (previous) checkEstimateLock(store, previous, snapshot);
   const template = templates.find((item) => item.id === snapshot.templateId);
   if (!template) return badSnapshot(`templateId ${snapshot.templateId} is not a known template`);
   const draft = snapshot.draft;
   if (previous?.draft && !draft) badSnapshot('snapshot.draft cannot remove the saved estimate');
+  if (draft?.proposal) {
+    const { scheduleTemplateId, planDocumentIds } = draft.proposal;
+    if (scheduleTemplateId !== null && !findScheduleTemplate(scheduleTemplateId)) {
+      badSnapshot(`Schedule template ${scheduleTemplateId} is not known`);
+    }
+    const availableIds = new Set(snapshot.documents.map((document) => document.id));
+    const missing = planDocumentIds.find((id) => !availableIds.has(id));
+    if (missing !== undefined) badSnapshot(`Proposal plan ${missing} is not a document on this job`);
+  }
   if (draft) {
     if (draft.templateId !== snapshot.templateId) badSnapshot('snapshot.draft must use the job template');
     if (draft.lines.length === 0) badSnapshot('snapshot.draft needs at least one line');
@@ -402,6 +435,7 @@ function requireDraft(snapshot: JobSnapshot) {
 }
 
 function estimateError(error: unknown): never {
+  if (error instanceof ProposalInputError) throw new OperationFailure(error.code, error.message);
   if (error instanceof EstimateInputError) {
     if (error.code.startsWith('unknown_line:')) {
       const lineId = error.code.slice('unknown_line:'.length);
@@ -477,6 +511,37 @@ function revisionedWrite(
   return writeAnswer(context.store, jobId, applied, input);
 }
 
+const proposalRowFields: Record<string, FieldSchema> = {
+  list: { type: 'string', enum: Object.keys(proposalListFields), description: 'Proposal list that owns the row.' },
+  rowId: { type: 'string', pattern: proposalRowIdPattern, description: 'Stable row ID, unique within its proposal list.' },
+};
+
+function proposalWrite({
+  name, tool, title, description, app, destructive = false, fields, required, change,
+}: Pick<OperationDefinition, 'name' | 'tool' | 'title' | 'description' | 'app'> & {
+  destructive?: boolean;
+  fields: Record<string, FieldSchema>;
+  required: string[];
+  change: (current: JobSnapshot, draft: EstimateDraft, input: Record<string, unknown>) => EstimateDraft;
+}): OperationDefinition {
+  return {
+    name, tool, title, description, app, destructive,
+    access: 'write',
+    revisioned: true,
+    idempotent: true,
+    subject: 'job',
+    appRoutes: ['POST /api/jobs/:jobId/draft'],
+    input: { properties: writeFields(fields), required: ['jobId', 'baseRevision', 'requestId', ...required] },
+    run(context, input) {
+      return revisionedWrite(context, name, input, (current) => {
+        const draft = requireDraft(current);
+        requireEstimateUnlocked(context.store, current.jobId);
+        return { ...current, draft: change(current, draft, input) };
+      });
+    },
+  };
+}
+
 function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revision: number) {
   const draft = requireDraft(snapshot);
   const rows = estimateRows(template, draft);
@@ -486,6 +551,7 @@ function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revisio
     revision,
     templateId: draft.templateId,
     taxApplied: false,
+    proposal: proposalContent(draft),
     rows: rows.map((row) => row.kind === 'category'
       ? row
       : { ...row, helper: row.projection.link === 'overridden' ? 'disconnected' : 'connected', calculation: calculationText(row) }),
@@ -744,7 +810,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     name: 'document.remove',
     tool: 'document_remove',
     title: 'Remove a document from the job',
-    description: 'Remove a document from the job\'s saved list. Earlier revisions still list it, and its stored bytes are kept.',
+    description: 'Remove a document from the job and its proposal plan list in one revision. Earlier revisions and stored bytes are kept. A plan on an accepted estimate can only be removed after unlocking.',
     access: 'write',
     revisioned: true,
     idempotent: true,
@@ -761,7 +827,11 @@ export const estimateOperations: readonly OperationDefinition[] = [
         if (!current.documents.some((document) => document.id === input.documentId)) {
           throw new OperationFailure('unknown_document', `Document ${String(input.documentId)} is not on this job.`);
         }
-        return { ...current, documents: current.documents.filter((document) => document.id !== input.documentId) };
+        return {
+          ...current,
+          documents: current.documents.filter((document) => document.id !== input.documentId),
+          draft: removeProposalPlan(current.draft, input.documentId as string),
+        };
       });
     },
   },
@@ -794,7 +864,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     name: 'estimate.read',
     tool: 'estimate_read',
     title: 'Read the estimate and Estimate Helper',
-    description: 'Read the estimate lines of a saved revision with the Estimate Helper calculation for each line: quantity times unit cost, the cost used (calculated or manual), markup, charge before tax, and whether the line is connected to the helper. Missing quantities stay unknown and are never counted as $0.',
+    description: 'Read the estimate lines, Estimate Helper calculations and proposal content of a saved revision. Missing quantities and unknown proposal costs stay unknown.',
     access: 'read',
     revisioned: false,
     idempotent: true,
@@ -908,6 +978,61 @@ export const estimateOperations: readonly OperationDefinition[] = [
       }));
     },
   },
+  proposalWrite({
+    name: 'proposal.put_row',
+    tool: 'proposal_put_row',
+    title: 'Add or replace a proposal row',
+    description: 'Save a specification, owner-paid cost, exclusion or owner obligation by row ID. An omitted or null amount on a cost row means unknown.',
+    app: 'Estimate Proposal: Add or edit a row (screen planned)',
+    fields: {
+      ...proposalRowFields,
+      text: { type: 'string', minLength: 1, maxLength: maxProposalTextLength, description: 'Proposal row text.' },
+      costCents: { type: 'integer', minimum: 0, nullable: true, description: 'Whole cents, for owner-paid costs and exclusions only. Null means unknown.' },
+    },
+    required: ['list', 'rowId', 'text'],
+    change: (_current, draft, input) => putProposalRow(draft, input.list as ProposalList, input.rowId as string, input.text as string, input.costCents as number | null | undefined),
+  }),
+  proposalWrite({
+    name: 'proposal.remove_row',
+    tool: 'proposal_remove_row',
+    title: 'Remove a proposal row',
+    description: 'Remove a proposal row by its list and ID. Earlier saved revisions keep it.',
+    app: 'Estimate Proposal: Remove a row (screen planned)',
+    destructive: true,
+    fields: proposalRowFields,
+    required: ['list', 'rowId'],
+    change: (_current, draft, input) => removeProposalRow(draft, input.list as ProposalList, input.rowId as string),
+  }),
+  proposalWrite({
+    name: 'proposal.set_schedule_template',
+    tool: 'proposal_set_schedule_template',
+    title: 'Choose the proposal schedule template',
+    description: 'Choose a reusable Schedule template, or pass null to clear it.',
+    app: 'Estimate Proposal: Schedule template (screen planned)',
+    fields: {
+      scheduleTemplateId: { type: 'string', pattern: idPattern, nullable: true, description: 'Schedule template ID, or null to clear it.' },
+    },
+    required: ['scheduleTemplateId'],
+    change: (_current, draft, input) => {
+      const id = input.scheduleTemplateId as string | null;
+      if (id !== null && !findScheduleTemplate(id)) throw new OperationFailure('unknown_schedule_template', `No Schedule template has the ID ${id}.`);
+      return setProposalScheduleTemplate(draft, id);
+    },
+  }),
+  proposalWrite({
+    name: 'proposal.set_plans',
+    tool: 'proposal_set_plans',
+    title: 'Choose the proposal plan documents',
+    description: 'Set the ordered list of documents from this job to include as plans.',
+    app: 'Estimate Proposal: Plans checklist (screen planned)',
+    fields: { plans: { type: 'object', description: 'Object with documentIds, an array of IDs from the job. An empty array clears the plan list.' } },
+    required: ['plans'],
+    change: (current, draft, input) => {
+      const plans = input.plans as Record<string, unknown>;
+      if (Object.keys(plans).some((key) => key !== 'documentIds')) invalid('plans', 'must contain only documentIds');
+      return setProposalPlans(draft, plans.documentIds as string[], new Set(current.documents.map((document) => document.id)));
+    },
+  }),
   {
     name: 'preview.read',
     tool: 'preview_read',

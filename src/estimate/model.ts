@@ -1,3 +1,5 @@
+import type { EstimateProposal } from './proposal.ts';
+
 export type LineLink = 'calculated' | 'overridden';
 
 export type TemplateLine = {
@@ -41,6 +43,7 @@ export type EstimateDraft = {
   templateName: string;
   taxApplied: false;
   lines: DraftLine[];
+  proposal?: EstimateProposal;
 };
 
 export type ChargeStatus = 'ready' | 'missing' | 'out_of_range';
