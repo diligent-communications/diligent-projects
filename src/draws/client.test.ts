@@ -129,7 +129,8 @@ test('review 1: the screen keeps drafts in its own table, not in field cleanup',
     assert.ok(screen.includes(field), field);
   }
   assert.match(screen, /pendingForDraw\(drafts, draw\.drawId\)/);
-  assert.match(screen, /contingencyFormPending\(ownValue\(contingencyForms, formKey\(jobId, draw\.drawId\)\)\)/);
+  assert.match(screen, /const pending = contingencyFormPending\(row\)/);
+  assert.match(screen, /for \(const \{ key, pending \} of pendingAdds\) draftPending\[draftKey\(key, draw.drawId\)\] = pending/);
   assert.match(panel, /useDraftField\(draftKey,/);
 });
 
@@ -272,7 +273,8 @@ test('review 4: a Contingency add keeps its request and row id until it is known
 
 test('review 4: the screen sends the form identity with the Contingency add', () => {
   const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
-  assert.match(screen, /row: \{ rowId: identity\.rowId, \.\.\.content \} \}, \{ requestId: identity\.requestId \}/);
+  assert.match(screen, /type: 'add_contingency_row', drawId: editableDrawId, row: \{ rowId: identity\.rowId, \.\.\.charge \}/);
+  assert.match(screen, /run\(command, \{ requestId: identity\.requestId, fieldKey: key \}\)/);
   assert.doesNotMatch(screen, /rowId: localId\(/);
 });
 
@@ -527,7 +529,8 @@ test('a Contingency add that answers after more typing keeps the new charge; the
   assert.equal(contingencyFormAfterAdd(typedMeanwhile, sent, refused, 'Too much.').error, null, 'a refusal is not pinned on content it never saw');
 
   const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
-  assert.match(screen, /contingencyFormAfterAdd\(latest, sent, after, refusal\)/);
+  assert.match(screen, /if \(latest\?\.identity !== identity\) return latest;/);
+  assert.match(screen, /contingencyFormAfterAdd\(latest, current, after, refusal\)/);
   // The bill upload and bill correction forms are locked while their own save is out.
   assert.match(screen, /<fieldset className="draws-fieldset" disabled=\{uploading\}>/);
   assert.match(screen, /<fieldset className="draws-fieldset" disabled=\{saving\}>/);
@@ -664,7 +667,7 @@ test('a book for another job never replaces the one shown (the screen remounts p
   const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
   assert.match(screen, /const drawId = resolveDrawId\(book, chosenDrawId\);/);
   assert.match(screen, /return <DrawsScreenForJob key=\{startBook\.jobId\} \{\.\.\.props\} \/>;/);
-  assert.match(screen, /function formKey\(jobId: string, drawId: string\)/);
+  assert.match(screen, /if \(addRows.drawId !== editableDrawId\) setAddRows\(\{ drawId: editableDrawId, forms: \{\} \}\);/);
 });
 
 test('the Draw Helper shows the chosen This Draw amount and its charge with tax, and Vendor bills open before any Draw', () => {
@@ -893,7 +896,7 @@ test('against the server, a refusal by the screen’s own check offers to read t
   assert.equal(offersReload({ ok: true, code: null }, true), null);
   const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
   assert.match(screen, /const offer = offersReload\(outcome, runOptions\.current\.onCommand != null\);[\s\S]*setFieldReload\(outcome\.ok \? null : \{ key: fieldKey, offer \}\);[\s\S]*setReloadOffer\(offer\);/);
-  assert.match(screen, /\{reloadOffer === 'stale' \? 'Reload' : 'Refresh from server'\}/);
+  assert.match(screen, /\{offer === 'stale' \? 'Reload' : 'Refresh from server'\}/);
 });
 
 test('an unfunded pool reads "Not funded" for Remaining after this Draw, and bill files must match the bill record', () => {

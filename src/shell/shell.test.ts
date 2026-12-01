@@ -276,3 +276,29 @@ test('Draws and an open invoice draft have their own footer items: saving, saved
   assert.deepEqual(statusItems().map((one) => one.key), ['estimate', 'draws', 'invoice'], 'the footer keeps one fixed order');
   for (const key of ['estimate', 'draws', 'invoice']) removeStatusItem(key);
 });
+
+test('Draws add rows take the footer until submitted or discarded, then the device queue takes over', () => {
+  const options = { sending: 0, error: null };
+  const checkNow = { label: 'Check now', run: () => {} };
+  const device = { ...drawsStatus(options), state: 'local', short: 'Not sent', detail: 'One change on this device.', action: checkNow };
+  const pending = drawsStatus({ ...options, pendingAdd: true, device });
+  assert.equal(pending.short, 'Not saved');
+  assert.match(pending.detail, /not been added yet.*One change on this device/);
+  assert.equal(pending.action, checkNow);
+  assert.equal(drawsStatus({ ...options, device }), device);
+
+  let refreshed = false;
+  const refusal = drawsStatus({
+    ...options, pendingAdd: true, error: 'Amount exceeds the pool.',
+    reloadLabel: 'Refresh from server', reload: () => { refreshed = true; },
+  });
+  assert.equal(refusal.short, 'Not saved');
+  assert.equal(refusal.detail, 'Amount exceeds the pool.');
+  assert.equal(refusal.action?.label, 'Refresh from server');
+  refusal.action?.run();
+  assert.equal(refreshed, true);
+  assert.equal(drawsStatus(options).short, 'Saved');
+
+  const refused = { ...device, state: 'refused', short: 'Refused', detail: 'The server refused this edit.', action: undefined };
+  assert.equal(drawsStatus({ ...options, device: refused }), refused);
+});

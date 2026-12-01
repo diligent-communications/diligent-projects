@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 import { CellMessage } from '../grid/cells.tsx';
 import type { SheetRow } from '../grid/SheetGrid.tsx';
-import { activeChangeOrderConfirmation, freshAddIdentity, identityForSubmit, ownValue, withOwnValue, type AddIdentity, type BillDocumentBytes, type ChangeOrderConfirmation } from './client.ts';
+import { activeChangeOrderConfirmation, contingencyFormPending, ownValue, withOwnValue, type ContingencyForm, type BillDocumentBytes, type ChangeOrderConfirmation } from './client.ts';
 import type { DrawCommand } from './commands.ts';
 import { readChosenFile, showDocument, type DocumentStore } from './draws-documents.ts';
 import { lineKey, type DrawSheetRow } from './draws-sheet.ts';
@@ -18,50 +18,30 @@ function amountCents(text: string): number {
   return cents;
 }
 
-export function useChangeOrderControls(apply: Apply) {
+type ChangeOrderAdd = {
+  form: ContingencyForm;
+  edit: (field: 'description' | 'amount', value: string) => void;
+  discard: () => void;
+  add: () => void;
+};
+
+export function useChangeOrderControls(apply: Apply, addRow: ChangeOrderAdd) {
   const [errors, setErrors] = useState<Record<string, string>>({});
-  const [form, setForm] = useState({ description: '', amount: '' });
-  const [adding, setAdding] = useState(false);
-  const addIdentity = useRef<AddIdentity | null>(null);
   const setProblem = (key: string, problem: string | null) => setErrors((current) => withOwnValue(current, key, problem ?? undefined));
-  const edit = (field: keyof typeof form, value: string) => {
-    setForm((current) => ({ ...current, [field]: value }));
-    setProblem(addKey, null);
-  };
-  async function add() {
-    if (adding) return;
-    setAdding(true);
-    try {
-      const content = { description: form.description, amountCents: amountCents(form.amount) };
-      const identity = identityForSubmit(addIdentity.current ?? freshAddIdentity('co'), JSON.stringify(content));
-      addIdentity.current = identity;
-      const problem = await apply(
-        { type: 'add_change_order', changeOrder: { changeOrderId: identity.rowId, ...content } },
-        { requestId: identity.requestId },
-      );
-      setProblem(addKey, problem);
-      if (!problem) {
-        addIdentity.current = null;
-        setForm({ description: '', amount: '' });
-      }
-    } catch (caught) {
-      setProblem(addKey, errorMessage(caught));
-    } finally {
-      setAdding(false);
-    }
-  }
-  return { apply, errors, setProblem, form, edit, add, adding };
+  return { apply, errors, setProblem, addRow };
 }
 
 type Controls = ReturnType<typeof useChangeOrderControls>;
 
-export function changeOrderMessageRow(key: string, controls: Pick<Controls, 'errors' | 'setProblem'>): SheetRow[] {
-  const problem = ownValue(controls.errors, key);
+export function changeOrderMessageRow(key: string, controls: Pick<Controls, 'errors' | 'setProblem' | 'addRow'>): SheetRow[] {
+  const add = key === addKey ? controls.addRow : null;
+  const error = add ? add.form.error : ownValue(controls.errors, key);
+  const problem = error ?? (add && contingencyFormPending(add.form) ? 'Not added yet' : null);
   return problem ? [{
     key: `${key}:change-order-message`,
-    className: 'row-message is-refused',
+    className: `row-message${error ? ' is-refused' : ''}`,
     values: {},
-    cells: { item: <div className="cell cell-main"><CellMessage onRevert={() => controls.setProblem(key, null)}>{problem}</CellMessage></div> },
+    cells: { item: <div className="cell cell-main"><CellMessage onRevert={add ? add.discard : () => controls.setProblem(key, null)}>{problem}</CellMessage></div> },
     fallback: problem,
   }] : [];
 }
@@ -82,10 +62,17 @@ export function changeOrderSheetRows(row: DrawSheetRow, controls: Controls, busy
     fallback: <><span>{row.order.description}</span><span>Draft</span></>,
   }];
   if (row.kind !== 'change-order-add') return null;
-  const disabled = busy || controls.adding;
-  const add = () => { if (!disabled) void controls.add(); };
+  const { form, edit, add, discard } = controls.addRow;
+  const disabled = busy;
+  function onKeyDown(event: React.KeyboardEvent<HTMLInputElement>) {
+    if (event.key !== 'Enter' && event.key !== 'Escape') return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === 'Escape') discard();
+    else if (!disabled) add();
+  }
   const button = <button type="button" className="button button-plain draws-cell-button" disabled={disabled} onClick={add}>Add</button>;
-  const inputState = ownValue(controls.errors, row.key) ? 'refused' : controls.form.description || controls.form.amount ? 'pending' : 'saved';
+  const inputState = form.error ? 'refused' : contingencyFormPending(form) ? 'pending' : 'saved';
   return [{
     key: row.key,
     className: row.className,
@@ -93,19 +80,15 @@ export function changeOrderSheetRows(row: DrawSheetRow, controls: Controls, busy
     cells: {
       item: <div className="cell cell-main">
         <span className="cell-edit" data-cell-state={inputState}>
-          <input aria-label="New change order" placeholder="New change order" value={controls.form.description} disabled={disabled}
-            onChange={(event) => controls.edit('description', event.target.value)} onKeyDown={(event) => {
-              if (event.key === 'Enter') { event.preventDefault(); add(); }
-            }} />
+          <input aria-label="New change order" placeholder="New change order" value={form.description} disabled={disabled}
+            onChange={(event) => edit('description', event.target.value)} onKeyDown={onKeyDown} />
         </span>
         <span className="row-narrow">{button}</span>
       </div>,
       thisDraw: <div className="cell cell-money cell-side">
         <span className="cell-edit" data-cell-state={inputState}>
-          <input aria-label="New change order amount" placeholder="Amount" inputMode="decimal" value={controls.form.amount} disabled={disabled}
-            onChange={(event) => controls.edit('amount', event.target.value)} onKeyDown={(event) => {
-              if (event.key === 'Enter') { event.preventDefault(); add(); }
-            }} />
+          <input aria-label="New change order amount" placeholder="Amount" inputMode="decimal" value={form.amount} disabled={disabled}
+            onChange={(event) => edit('amount', event.target.value)} onKeyDown={onKeyDown} />
         </span>
       </div>,
       done: <div className="cell">{button}</div>,

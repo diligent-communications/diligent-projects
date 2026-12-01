@@ -117,10 +117,24 @@ export function drawsDeviceStatus(record: LocalDraws, checkNow: () => void, pers
     : status;
 }
 
-/** The Draw book's item, from the Draws screen's one writer: changes still out, and a change that failed. */
-export function drawsStatus({ sending, error, reload }: { sending: number; error: string | null; reload?: () => void }): StatusItem {
+/** The Draw book's item combines its device queue, writer and unsubmitted add rows. */
+export function drawsStatus({ sending, error, pendingAdd, device, reload, reloadLabel = 'Reload Draws' }: {
+  sending: number;
+  error: string | null;
+  pendingAdd?: boolean;
+  device?: StatusItem;
+  reload?: () => void;
+  reloadLabel?: string;
+}): StatusItem {
   const base = { key: 'draws', name: 'Draws' };
-  if (error) return { ...base, short: 'Not saved', detail: error, tone: 'attention', state: 'failed', action: reload ? { label: 'Reload Draws', run: reload } : undefined };
+  const action = reload ? { label: reloadLabel, run: reload } : device?.action;
+  const deviceDetail = device && device.state !== 'synced' ? device.detail : null;
+  if (pendingAdd || error) {
+    const detail = [error ?? 'An add row has not been added yet.', deviceDetail].filter(Boolean).join(' ');
+    if (!pendingAdd && deviceDetail && device) return { ...device, detail, action };
+    return { ...base, short: 'Not saved', detail, tone: 'attention', state: error ? 'failed' : 'unsaved', action };
+  }
+  if (device && (device.state !== 'synced' || sending === 0)) return device;
   if (sending > 0) return { ...base, short: 'Saving', detail: sending === 1 ? 'One change is being saved.' : `${sending} changes are being saved.`, tone: 'busy', state: 'sending' };
   return { ...base, short: 'Saved', detail: 'Every change to these Draws is saved.', tone: 'ok', state: 'saved' };
 }

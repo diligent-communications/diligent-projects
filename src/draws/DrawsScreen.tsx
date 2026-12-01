@@ -7,6 +7,7 @@ import {
   draftKey,
   drawIssuedWithoutInvoice,
   emptyContingencyForm,
+  freshAddIdentity,
   identityAfterOutcome,
   identityForSubmit,
   issueGate,
@@ -19,7 +20,6 @@ import {
   resolveDrawId,
   textState,
   withDraft,
-  withOwnValue,
   withoutDrawDrafts,
   type BillDocumentBytes,
   type CommandHandler,
@@ -134,16 +134,11 @@ const blockerText: Record<string, string> = {
   contingency_not_funded: 'Fund Contingency first (Contingency, in the header).',
   draw_already_issued: 'Already issued.',
   percent_complete_stale: 'A percent-complete amount is out of date. Recalculate it on the marked line.',
-  pending_edits: 'Finish, fix or revert the marked edits first, including Approved Contingency and a Contingency row not yet added.',
+  pending_edits: 'Finish, fix or revert the marked edits first, including Approved Contingency and rows not yet added.',
 };
 
 function reasonText(code: string): string {
   return ownValue(blockerText, code) ?? messageForCode(code);
-}
-
-/** Contingency forms are kept per job and Draw, so a Draw id reused on another job starts clean. */
-function formKey(jobId: string, drawId: string): string {
-  return JSON.stringify([jobId, drawId]);
 }
 
 /**
@@ -237,6 +232,10 @@ const pctText = (bps: number | null) => (bps == null ? '' : String(bps / 100));
 type PaneKey = string;
 const POOL = 'pool';
 const ADD = 'contingency-add';
+const CHANGE_ORDER_ADD = 'change-orders-add';
+type AddRowKey = typeof ADD | typeof CHANGE_ORDER_ADD;
+type AddRow = ContingencyForm & { offer?: ReturnType<typeof offersReload> };
+type AddRows = { drawId: string | null; forms: Partial<Record<AddRowKey, AddRow>> };
 
 /**
  * The Draws screen for one job. It is mounted per job ID, so switching jobs starts a fresh screen: no
@@ -288,7 +287,6 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   const busy = inFlight > 0;
   // Typed field text for this job. The screen is mounted per job, so it never carries over to another job.
   const [drafts, setDrafts] = useState<DraftTable>({});
-  const [contingencyForms, setContingencyForms] = useState<Record<string, ContingencyForm>>({});
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [unfinished, setUnfinished] = useState<UnfinishedIssue | null>(null);
   const [confirmReopen, setConfirmReopen] = useState(false);
@@ -299,8 +297,6 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   const documents = useRef(new Map<string, { bytes: Uint8Array; document: BillDocument }>());
   const stateRef = useRef(state);
   stateRef.current = state;
-  const formsRef = useRef(contingencyForms);
-  formsRef.current = contingencyForms;
   // Read when a write starts, so a write always uses the newest handler and actor for this job.
   const runOptions = useRef({ actor, onCommand });
   runOptions.current = { actor, onCommand };
@@ -317,6 +313,10 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
       show,
       onOutcome: (outcome, fieldKey) => {
         const offer = offersReload(outcome, runOptions.current.onCommand != null);
+        if (fieldKey === ADD || fieldKey === CHANGE_ORDER_ADD) {
+          if (outcome.needsReload) void reloadNow();
+          return;
+        }
         if (fieldKey) {
           setFieldReload(outcome.ok ? null : { key: fieldKey, offer });
         } else {
@@ -346,6 +346,18 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
 
   const draw = book.draws.find((item) => item.drawId === drawId) ?? null;
   const locked = draw?.status === 'issued';
+  // Unsubmitted add rows and their refusals belong to this editable Draw visit.
+  const editableDrawId = locked ? null : drawId;
+  const [addRows, setAddRows] = useState<AddRows>({ drawId: editableDrawId, forms: {} });
+  const addForms = addRows.drawId === editableDrawId ? addRows.forms : {};
+  if (addRows.drawId !== editableDrawId) setAddRows({ drawId: editableDrawId, forms: {} });
+  const form = addForms[ADD] ?? emptyFormView;
+  const changeOrderForm = addForms[CHANGE_ORDER_ADD] ?? emptyFormView;
+  const pendingAdds = ([ADD, CHANGE_ORDER_ADD] as const).flatMap((key) => {
+    const row = addForms[key];
+    const pending = contingencyFormPending(row);
+    return row && pending ? [{ key, row, pending }] : [];
+  });
   const invoiceFact = draw ? ownValue(invoices, draw.drawId) : undefined;
   const drawLabel = draw ? drawName(draw, invoices) : '';
   useDocumentTitle(`Draws · ${book.jobLabel}`, 1);
@@ -363,8 +375,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   const draftPending: Record<string, PendingState> = {};
   if (draw && !locked) {
     Object.assign(draftPending, pendingForDraw(drafts, draw.drawId));
-    const formState = contingencyFormPending(ownValue(contingencyForms, formKey(jobId, draw.drawId)));
-    if (formState) draftPending[draftKey('contingency', draw.drawId)] = formState;
+    for (const { key, pending } of pendingAdds) draftPending[draftKey(key, draw.drawId)] = pending;
   }
   const issueReady = draw != null && !locked && !issueDisabledReason && issueGate(issueBlockers(book, draw.drawId), draftPending).canIssue;
   const activeConfirm = activeIssueConfirm(issueConfirm, draw?.drawId ?? null, issueReady, locked);
@@ -416,10 +427,15 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   }
 
   const refusedField = Object.keys(draftPending).find((key) => drafts[key]?.error);
-  const error = commandError ?? (refusedField ? drafts[refusedField]?.error ?? null : null);
   const fieldBanner = fieldReload && draftPending[fieldReload.key] === 'invalid' ? drafts[fieldReload.key]?.error : null;
   const bannerError = commandError ?? fieldBanner;
   const reloadOffer = commandError ? commandReloadOffer : fieldBanner ? fieldReload?.offer : null;
+  const addRefusals = pendingAdds.flatMap(({ key, row }) => row.error ? [{ key, message: row.error, offer: row.offer }] : []);
+  const refusalDetail = [
+    commandError ?? (refusedField ? drafts[refusedField]?.error : null),
+    ...addRefusals.map(({ message }) => message),
+  ].filter(Boolean).join(' ') || null;
+  const footerOffer = reloadOffer ?? addRefusals.find(({ offer }) => offer)?.offer;
 
   function show(next: ScreenState) {
     stateRef.current = next;
@@ -428,10 +444,14 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
 
   // The footer's Draws item, while this screen is open.
   useEffect(() => {
-    const screenStatus = drawsStatus({ sending: inFlight, error, reload: reloadOffer && onReload && serverMode ? () => void reloadNow() : undefined });
-    const status = device?.status;
-    if (!status || status.state === 'synced') setStatusItem(!status || inFlight || error ? screenStatus : status);
-    else setStatusItem(error ? { ...status, detail: `${status.detail} ${error}`, action: screenStatus.action ?? status.action } : status);
+    setStatusItem(drawsStatus({
+      sending: inFlight,
+      error: refusalDetail,
+      pendingAdd: pendingAdds.length > 0,
+      device: device?.status,
+      reload: footerOffer && onReload && serverMode ? () => void reloadNow() : undefined,
+      reloadLabel: footerOffer === 'refresh' ? 'Refresh from server' : 'Reload',
+    }));
   });
   useEffect(() => () => removeStatusItem('draws'), []);
 
@@ -445,6 +465,14 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
       setReloadOffer(null);
       setFieldReload(null);
       setError(null);
+      setAddRows((current) => {
+        const forms = { ...current.forms };
+        for (const key of [ADD, CHANGE_ORDER_ADD] as const) {
+          const row = forms[key];
+          if (row?.offer) forms[key] = { ...row, error: null, offer: null };
+        }
+        return { ...current, forms };
+      });
     }
   }
 
@@ -464,42 +492,62 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     return outcome.ok ? null : (outcome.error ?? messageForCode(outcome.code ?? 'command_invalid'));
   };
 
-  const changeOrders = useChangeOrderControls(apply);
-
-  const setContingencyForm = useCallback(
-    (id: string, update: ((form: ContingencyForm) => ContingencyForm) | null) => {
-      const key = formKey(jobId, id);
-      setContingencyForms((forms) => withOwnValue(forms, key, update == null ? undefined : update(ownValue(forms, key) ?? emptyContingencyForm())));
-    },
-    [jobId],
-  );
-  const contingencyFormFor = useCallback((id: string) => ownValue(formsRef.current, formKey(jobId, id)), [jobId]);
-
-  /** Add the typed Contingency charge to this Draw. */
-  async function addContingency(addDrawId: string) {
-    const current = contingencyFormFor(addDrawId) ?? emptyContingencyForm();
-    let cents: number | null;
-    try {
-      cents = parseMoney(current.amount);
-    } catch (caught) {
-      setContingencyForm(addDrawId, (latest) => ({ ...latest, error: errorMessage(caught) }));
-      return;
-    }
-    if (cents == null) {
-      setContingencyForm(addDrawId, (latest) => ({ ...latest, error: messageForCode('money_required') }));
-      return;
-    }
-    const content = { description: current.description, amountCents: cents, attributedLineId: current.lineId || null, costCode: current.costCode || null };
-    // Same request and row id for the same charge until it is known to be saved, so a retry can never charge twice.
-    const identity = identityForSubmit(current.identity, JSON.stringify(content));
-    setContingencyForm(addDrawId, (latest) => ({ ...latest, identity }));
-    const outcome = await run({ type: 'add_contingency_row', drawId: addDrawId, row: { rowId: identity.rowId, ...content } }, { requestId: identity.requestId });
-    const after = identityAfterOutcome(identity, outcome);
-    // Anything typed while the add was out is kept; only the content that was sent is cleared or marked refused.
-    const sent = { description: current.description, amount: current.amount, lineId: current.lineId, costCode: current.costCode };
-    const refusal = outcome.ok ? null : (outcome.error ?? messageForCode(outcome.code ?? 'command_invalid'));
-    setContingencyForm(addDrawId, (latest) => contingencyFormAfterAdd(latest, sent, after, refusal));
+  function updateAddRow(key: AddRowKey, update: (current: AddRow | undefined) => AddRow | undefined) {
+    setAddRows((current) => {
+      if (current.drawId !== editableDrawId) return current;
+      return { ...current, forms: { ...current.forms, [key]: update(current.forms[key]) } };
+    });
   }
+
+  const discardAddRow = (key: AddRowKey) => updateAddRow(key, () => undefined);
+  const editAddRow = (key: AddRowKey, patch: Partial<ContingencyForm>) => updateAddRow(key, (current) => ({
+    ...(current ?? newAddRow(key)), ...patch, error: null, offer: null,
+  }));
+
+  function newAddRow(key: AddRowKey): AddRow {
+    return key === ADD ? emptyContingencyForm() : { ...emptyFormView, identity: freshAddIdentity('co') };
+  }
+
+  async function addRow(key: AddRowKey) {
+    if (!editableDrawId || busy) return;
+    const current = addForms[key] ?? newAddRow(key);
+    let cents: number;
+    try {
+      const parsed = parseMoney(current.amount);
+      if (parsed == null) throw new Error(messageForCode('money_required'));
+      cents = parsed;
+    } catch (caught) {
+      updateAddRow(key, () => ({ ...current, error: errorMessage(caught), offer: null }));
+      return;
+    }
+    const content = { description: current.description, amountCents: cents };
+    const charge = { ...content, attributedLineId: current.lineId || null, costCode: current.costCode || null };
+    const identity = identityForSubmit(current.identity, JSON.stringify(key === ADD ? charge : content));
+    updateAddRow(key, () => ({ ...current, identity }));
+    const command: DrawCommand = key === ADD
+      ? { type: 'add_contingency_row', drawId: editableDrawId, row: { rowId: identity.rowId, ...charge } }
+      : { type: 'add_change_order', changeOrder: { changeOrderId: identity.rowId, ...content } };
+    const outcome = await run(command, { requestId: identity.requestId, fieldKey: key });
+    const after = identityAfterOutcome(identity, outcome);
+    if (key === CHANGE_ORDER_ADD && after.identity.rowId !== identity.rowId) after.identity = freshAddIdentity('co');
+    const refusal = outcome.ok ? null : (outcome.error ?? messageForCode(outcome.code ?? 'command_invalid'));
+    updateAddRow(key, (latest) => {
+      if (latest?.identity !== identity) return latest;
+      const settled = contingencyFormAfterAdd(latest, current, after, refusal);
+      if (!contingencyFormPending(settled) && !settled.identity.uncertain) return undefined;
+      return {
+        ...settled,
+        offer: settled.error ? offersReload(outcome, serverMode) : null,
+      };
+    });
+  }
+
+  const changeOrders = useChangeOrderControls(apply, {
+    form: changeOrderForm,
+    edit: (field, value) => editAddRow(CHANGE_ORDER_ADD, { [field]: value }),
+    discard: () => discardAddRow(CHANGE_ORDER_ADD),
+    add: () => void addRow(CHANGE_ORDER_ADD),
+  });
 
   async function newDraft() {
     const preferred = `draft-${book.draws.length + 1}`;
@@ -568,7 +616,6 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
       setConfirmDelete(false);
       setIssueConfirm(null);
       setIssueError(null);
-      setContingencyForm(removed, null);
       // A new draft may reuse this id: none of this Draw's typed or refused values may come back on it.
       updateJobDrafts((table) => withoutDrawDrafts(table, removed));
       setDrawId(stateRef.current.book.draws.filter((item) => item.drawId !== removed).at(-1)?.drawId ?? null);
@@ -606,11 +653,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     }
   }
 
-  const form = draw ? ownValue(contingencyForms, formKey(jobId, draw.drawId)) ?? emptyFormView : emptyFormView;
-  const editForm = (patch: Partial<ContingencyForm>) => {
-    // Typing clears a refusal message; the identity is kept so a retry still cannot charge twice.
-    if (draw) setContingencyForm(draw.drawId, (current) => ({ ...current, ...patch, error: null }));
-  };
+  const editForm = (patch: Partial<ContingencyForm>) => editAddRow(ADD, patch);
 
   const sheet = draw ? drawSheetRows(book, rows, draw.contingencyRows, !locked) : [];
   const sheetRows: SheetRow[] = draw
@@ -625,8 +668,8 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
           apply,
           open: openRow,
           editForm,
-          add: () => void addContingency(draw.drawId),
-          discard: () => setContingencyForm(draw.drawId, null),
+          add: () => void addRow(ADD),
+          discard: () => discardAddRow(ADD),
         })),
         ...changeOrderMessageRow(row.key, changeOrders),
       ])
@@ -748,19 +791,11 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
             {activeIssueError}
           </p>
         ) : null}
-        {bannerError ? (
-          <p className="draws-error is-banner alert-strip is-danger" role="alert">
-            {bannerError}
-            {reloadOffer && onReload && serverMode ? (
-              <>
-                {' '}
-                <button type="button" className="button" disabled={busy} onClick={() => void reloadNow()}>
-                  {reloadOffer === 'stale' ? 'Reload' : 'Refresh from server'}
-                </button>
-              </>
-            ) : null}
-          </p>
-        ) : null}
+        {bannerError && <DrawsRefusal message={bannerError} offer={reloadOffer} reload={onReload && serverMode ? reloadNow : undefined} busy={busy} />}
+        {addRefusals.map(({ key, message, offer }) => (
+          <DrawsRefusal key={key} message={message} offer={offer} reload={onReload && serverMode ? reloadNow : undefined} busy={busy} />
+        ))}
+
         {unfinished && unfinished.drawId === draw?.drawId ? (
           <div className="draws-error is-banner alert-strip is-danger draws-invoice-banner" role="alert" data-invoice-unfinished="">
             <span>
@@ -924,7 +959,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         ) : paneCharge && draw ? (
           <ChargePane book={book} row={paneCharge} locked={locked} busy={busy} onRemove={() => void apply({ type: 'remove_contingency_row', drawId: draw.drawId, rowId: paneCharge.rowId })} />
         ) : paneAdd && draw ? (
-          <AddChargePane book={book} form={form} busy={busy} remainingCents={ledger.remainingCents} edit={editForm} add={() => void addContingency(draw.drawId)} discard={() => setContingencyForm(draw.drawId, null)} />
+          <AddChargePane book={book} form={form} busy={busy} remainingCents={ledger.remainingCents} edit={editForm} add={() => void addRow(ADD)} discard={() => discardAddRow(ADD)} />
         ) : null}
       </HelperPane>
     </DraftContext.Provider>
@@ -1051,9 +1086,11 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
     const typed = contingencyFormPending(form) != null;
     const state = form.error ? 'refused' : typed ? 'pending' : 'saved';
     const onEnter = (event: KeyboardEvent<HTMLInputElement>) => {
-      if (event.key !== 'Enter') return;
+      if (event.key !== 'Enter' && event.key !== 'Escape') return;
       event.preventDefault();
-      context.add();
+      event.stopPropagation();
+      if (event.key === 'Escape') context.discard();
+      else if (!context.busy) context.add();
     };
     // Add sits in the item cell's second line, as on the Change orders row, so a phone can tap it.
     // The wide sheet still shows it in Done. Two elements, so the phone copy is not the wide one.
@@ -1363,6 +1400,12 @@ function AddChargePane({ book, form, busy, remainingCents, edit, add, discard }:
   return (
     <form
       className="helper-fields"
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        event.stopPropagation();
+        discard();
+      }}
       onSubmit={(event) => {
         event.preventDefault();
         add();
@@ -1398,6 +1441,22 @@ function AddChargePane({ book, form, busy, remainingCents, edit, add, discard }:
         {typed ? <button type="button" className="button button-plain" disabled={busy} onClick={discard}>Discard</button> : null}
       </div>
     </form>
+  );
+}
+
+function DrawsRefusal({ message, offer, reload, busy }: {
+  message: string;
+  offer?: ReturnType<typeof offersReload>;
+  reload?: () => void;
+  busy: boolean;
+}) {
+  return (
+    <p className="draws-error is-banner alert-strip is-danger" role="alert">
+      {message}
+      {offer && reload && <> <button type="button" className="button" disabled={busy} onClick={reload}>
+        {offer === 'stale' ? 'Reload' : 'Refresh from server'}
+      </button></>}
+    </p>
   );
 }
 
