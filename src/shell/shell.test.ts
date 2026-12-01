@@ -11,7 +11,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
 import { jobTabs, navModel } from './nav.ts';
 import { billingViewFromParts, routeFromHash, type Route } from './routes.ts';
-import { estimateStatus, removeStatusItem, scheduleStatus, setStatusItem, setTabCount, statusItems, subscribeStatus, tabCounts } from './status.ts';
+import { drawsStatus, estimateStatus, invoiceDraftStatus, removeStatusItem, scheduleStatus, setStatusItem, setTabCount, statusItems, subscribeStatus, tabCounts } from './status.ts';
 import type { LocalRecord } from '../jobs/revision.ts';
 import type { LocalSchedule } from '../schedule/offline-draft.ts';
 
@@ -190,7 +190,8 @@ test('the shell draws the navigation, one header line, the job tabs, the helper 
   assert.equal((html.match(/<header class="view-head">/g) ?? []).length, 1, 'one header line');
   assert.match(html, /<nav class="nav" aria-label="Main">/);
   assert.match(html, /<a class="back" href="#\/">/, 'a way back to Jobs');
-  assert.match(html, /<h1>SYN-JOB-1<\/h1><span class="view-meta">Sample Customer<\/span>/);
+  // The name, then (muted, after More for a phone) the job's ID and the screen's own facts, then the actions.
+  assert.match(html, /<h1>SYN-JOB-1<\/h1><button type="button" class="button button-plain view-more"[^>]*>[\s\S]*?<\/button><div class="view-tail"><div class="view-meta"><span>SYN-JOB-1<\/span>Sample Customer<\/div><div class="view-actions">/);
   assert.match(html, /<nav class="job-tabs" aria-label="Job">/);
   assert.match(html, /<a class="job-tab" href="#\/job\/SYN-JOB-1\/estimate" aria-current="page" data-nav="estimate">/);
   assert.match(html, /<span class="job-tab is-muted" aria-disabled="true" data-nav="draws">/, 'Draws is muted before acceptance');
@@ -212,7 +213,27 @@ test('a Billing screen fills the header line itself and has no tabs', async () =
     title: null,
     children: createElement('p', null, 'register'),
   }));
-  assert.match(html, /<header class="view-head"><\/header>/, 'an empty header line the screen draws into');
+  assert.match(html, /<header class="view-head"><div class="view-head-slot"><\/div><\/header>/, 'an empty header line the screen draws into');
   assert.doesNotMatch(html, /job-tabs/);
   assert.match(html, /<a class="nav-link" href="#\/billing" aria-current="page" data-nav="invoices">/);
+});
+
+test('Draws and an open invoice draft have their own footer items: saving, saved, and a failed change in the attention colour', () => {
+  assert.deepEqual([drawsStatus({ sending: 0, error: null }).short, drawsStatus({ sending: 2, error: null }).short], ['Saved', 'Saving']);
+  const reloads: string[] = [];
+  const failed = drawsStatus({ sending: 1, error: 'This Draw was changed elsewhere.', reload: () => reloads.push('reload') });
+  assert.equal(failed.key, 'draws');
+  assert.deepEqual([failed.short, failed.tone, failed.detail], ['Not saved', 'attention', 'This Draw was changed elsewhere.'], 'a failure wins over a change still out');
+  failed.action?.run();
+  assert.deepEqual(reloads, ['reload']);
+  assert.equal(invoiceDraftStatus({ sending: 0, problem: null, unsaved: [] }).short, 'Saved');
+  assert.equal(invoiceDraftStatus({ sending: 1, problem: null, unsaved: [] }).short, 'Saving');
+  const typed = invoiceDraftStatus({ sending: 0, problem: null, unsaved: ['Tax rate'] });
+  assert.deepEqual([typed.key, typed.short, typed.tone, typed.detail], ['invoice', 'Not saved', 'attention', 'Not saved yet: Tax rate.']);
+  assert.equal(invoiceDraftStatus({ sending: 0, problem: 'Amount must be 1 cent or more.', unsaved: ['an amount'] }).detail, 'Amount must be 1 cent or more.');
+  setStatusItem(invoiceDraftStatus({ sending: 0, problem: null, unsaved: [] }));
+  setStatusItem(drawsStatus({ sending: 0, error: null }));
+  setStatusItem({ key: 'estimate', name: 'Estimate', short: 'Saved', detail: 'Saved', tone: 'ok', state: 'synced' });
+  assert.deepEqual(statusItems().map((one) => one.key), ['estimate', 'draws', 'invoice'], 'the footer keeps one fixed order');
+  for (const key of ['estimate', 'draws', 'invoice']) removeStatusItem(key);
 });

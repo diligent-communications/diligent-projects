@@ -46,7 +46,7 @@ function stylesheets(dir = new URL('../', import.meta.url), prefix = ''): string
 
 test('no raw colour outside the two token files: every other rule names a token', () => {
   const files = stylesheets();
-  assert.ok(files.includes('ui/estimate.css') && files.includes('schedule/schedule.css') && files.includes('draws/draws.css') && files.includes('billing/billing.css'), 'the four area stylesheets are read');
+  assert.ok(files.includes('ui/job.css') && files.includes('schedule/schedule.css') && files.includes('draws/draws.css') && files.includes('billing/billing.css'), 'the four area stylesheets are read');
   const raw = /#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch)\(|:\s*(?:[^;{}]*\s)?(?:white|black)\s*(?:;|\}|!)/;
   for (const file of files) {
     if (file === 'design/tokens.css' || file === 'design/projects.css') continue;
@@ -198,8 +198,7 @@ test("Schedule's sheet is the grid at every desktop width: its columns fit besid
   assert.match(ui, /@media \(min-width: 1000px\) \{\s*\.app-shell \{\s*display: grid;\s*grid-template-columns: var\(--sidebar-width\)/);
   const helper = Number(/--helper-width: calc\(var\(--base-size-32\) \* (\d+)\);/.exec(ui)?.[1]) * size32;
   assert.equal(helper, 288, 'the pane at 1280 px');
-  const estimate = withoutComments(read('../ui/estimate.css'));
-  const gutter = Number(/\.estimate-app \{\s*max-width: \d+px;\s*margin: 0 auto;\s*padding: (\d+)px;/.exec(estimate)?.[1]);
+  const gutter = Number(/\.estimate-app \{\s*max-width: \d+px;\s*margin: 0 auto;\s*padding: (\d+)px;/.exec(ui)?.[1]);
   assert.equal(gutter, 16);
 
   const schedule = withoutComments(read('../schedule/schedule.css'));

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { defaultView, keptLayout, layoutKey, layoutStore, type SheetColumn } from './layout.ts';
+import { defaultView, grownColumns, keptLayout, layoutKey, layoutStore, type SheetColumn } from './layout.ts';
 
 const columns: SheetColumn[] = [
   { key: 'number', title: 'Number', type: 'text', width: 130 },
@@ -57,4 +57,18 @@ test('a layout is kept per sheet and screen width on this device, and forgotten 
   const store = layoutStore(broken, 'invoices', 'wide', columns);
   assert.equal(store.load(), null);
   assert.doesNotThrow(() => store.save({ columns: [] }));
+});
+
+test('a growing column takes the room the others leave, in 16 px steps, and never shrinks below its width', () => {
+  const sheet: SheetColumn[] = [
+    { key: 'item', title: 'Item', type: 'text', width: 132, grow: true },
+    { key: 'qty', title: 'Quantity', type: 'number', width: 72 },
+    { key: 'after', title: 'After', type: 'text', width: 96, grow: true },
+  ];
+  const used = 132 + 72 + 96 + 2;
+  assert.deepEqual(grownColumns(sheet, used + 10), sheet, 'no step of spare room: as declared');
+  assert.deepEqual(grownColumns(sheet, used - 200), sheet, 'too narrow: as declared, the sheet scrolls as before');
+  const grown = grownColumns(sheet, used + 100);
+  assert.deepEqual(grown.map((column) => column.width), [132 + 48, 72, 96 + 48], 'the spare 100 px is shared, 48 px each');
+  assert.equal(grownColumns(columns, 2000), columns, 'a sheet with no growing column is unchanged');
 });

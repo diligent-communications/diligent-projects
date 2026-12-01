@@ -399,30 +399,30 @@ const commandInputs: Record<DrawCommandType, { properties: Record<string, FieldS
 };
 
 const commandText: Record<DrawCommandType, { title: string; description: string; app: string }> = {
-  create_draft: { title: 'Start a draft Draw', description: 'Start a draft Draw with every line at $0.', app: 'Draws: New draft Draw' },
-  remove_draft: { title: 'Delete a draft Draw', description: 'Delete an unissued draft Draw and release its Contingency reservation.', app: 'Draws: Delete draft' },
-  set_tax_rate: { title: 'Choose the Draw tax rate', description: 'Choose the Draw tax rate in basis points (0 is a deliberate no-tax choice; null means not chosen).', app: 'Draws: Tax rate %' },
+  create_draft: { title: 'Start a draft Draw', description: 'Start a draft Draw with every line at $0.', app: 'Draws: New draft in the header line' },
+  remove_draft: { title: 'Delete a draft Draw', description: 'Delete an unissued draft Draw and release its Contingency reservation.', app: 'Draws: Delete draft… under the totals, then confirm' },
+  set_tax_rate: { title: 'Choose the Draw tax rate', description: 'Choose the Draw tax rate in basis points (0 is a deliberate no-tax choice; null means not chosen).', app: 'Draws totals: Tax rate %' },
   set_line_amount: { title: 'Set a line amount', description: 'Set the amount billed on a fixed-price line in a draft (0 leaves it unbilled).', app: 'Draws sheet: This Draw' },
-  apply_percent_complete: { title: 'Bill by percent complete', description: 'Bill a line by percent complete: approved × percent − prior billing.', app: 'Draws sheet: % complete' },
-  mark_line_done: { title: 'Mark a line finished', description: 'Mark a line finished (closed: no more billing on it, refused with line_finished) or reopen it; its approved amount, prior billing and unused allowance are kept, and issued Draws never change.', app: 'Draws sheet: Finished' },
-  set_manual_cost: { title: 'Record hand-entered cost', description: 'Record hand-entered cost to date on a line (null clears it). Refused if Draws could not compute its target.', app: 'Draw Helper: Cost entered by hand' },
+  apply_percent_complete: { title: 'Bill by percent complete', description: 'Bill a line by percent complete: approved × percent − prior billing.', app: 'Draws sheet: %' },
+  mark_line_done: { title: 'Mark a line finished', description: 'Mark a line finished (closed: no more billing on it, refused with line_finished) or reopen it; its approved amount, prior billing and unused allowance are kept, and issued Draws never change.', app: 'Draws sheet: Done' },
+  set_manual_cost: { title: 'Record hand-entered cost', description: 'Record hand-entered cost to date on a line (null clears it). Refused if Draws could not compute its target.', app: 'Draw Helper pane: Cost entered by hand' },
   set_cost_override: {
     title: 'Override the cost basis',
     description: 'Override the Draw Helper cost basis for a line (null reconnects to recorded cost). The override moves the target and suggestion only; status and profit use recorded cost.',
-    app: 'Draw Helper: Override cost basis',
+    app: 'Draw Helper pane: Cost to figure from',
   },
-  set_markup: { title: 'Set desired markup', description: 'Set the desired markup in basis points used for the Draw Helper target.', app: 'Draw Helper: Desired markup %' },
-  rename_line: { title: 'Rename a line', description: 'Rename a line for future Draws; issued packets keep their labels.', app: 'Estimate line name' },
-  fund_contingency: { title: 'Fund Contingency', description: 'Set the approved Contingency pool amount.', app: 'Draws: Approved Contingency' },
-  add_contingency_row: { title: 'Add a Contingency charge', description: 'Add a described Contingency charge to a draft, optionally attributed to a line or cost code.', app: 'Draws: Add Contingency row' },
-  remove_contingency_row: { title: 'Remove a Contingency charge', description: 'Remove a Contingency charge from a draft.', app: 'Draws: Contingency row Remove' },
+  set_markup: { title: 'Set desired markup', description: 'Set the desired markup in basis points used for the Draw Helper target.', app: 'Draw Helper pane: Markup %' },
+  rename_line: { title: 'Rename a line', description: 'Rename a line for future Draws; issued packets keep their labels.', app: 'Agents only for now' },
+  fund_contingency: { title: 'Fund Contingency', description: 'Set the approved Contingency pool amount.', app: 'Draws: the Contingency figure in the header line, then Approved Contingency' },
+  add_contingency_row: { title: 'Add a Contingency charge', description: 'Add a described Contingency charge to a draft, optionally attributed to a line or cost code.', app: "Draws sheet: the Contingency band's add row (New charge, Amount, Add), or Add charge in its pane" },
+  remove_contingency_row: { title: 'Remove a Contingency charge', description: 'Remove a Contingency charge from a draft.', app: 'Draws sheet: Remove on a Contingency charge, or Remove in its pane' },
   register_bill: {
     title: 'Add a vendor bill',
     description: 'Add a vendor bill to the invoice lookup (synthetic feed or manual upload with its file). Duplicates by file, or by vendor and bill number ignoring case, spaces and punctuation, are refused.',
     app: 'Vendor bills: Add a bill by hand',
   },
   attach_bill: { title: 'Attach a vendor bill', description: 'Accept a suggested match or attach a looked-up bill to a line.', app: 'Vendor bills: Accept / Attach to' },
-  reassign_bill: { title: 'Move a vendor bill', description: 'Move an attached bill to a different line.', app: 'Vendor bills: Attach to' },
+  reassign_bill: { title: 'Move a vendor bill', description: 'Move an attached bill to a different line.', app: 'Agents only for now' },
   reject_bill_match: { title: 'Reject a bill match', description: 'Reject a line for a bill; an attached bill on that line becomes unresolved.', app: 'Vendor bills: Reject' },
   detach_bill: { title: 'Return a bill to unresolved', description: 'Return an attached bill to unresolved costs.', app: 'Vendor bills: Return to unresolved' },
   update_bill: {
@@ -440,13 +440,13 @@ const commandText: Record<DrawCommandType, { title: string; description: string;
     title: 'Issue a Draw and its invoice',
     description:
       'Issue a draft and its invoice in one step: check limits and Billing first (writing nothing), give the Draw its number and freeze its packet and single charge, then issue one Billing invoice from it that takes the next number in the series and embeds the packet. A retry with the same requestId returns the same Draw and invoice number; if the invoice write was lost, that retry finishes it. The answer has invoice { invoiceId, number, status }.',
-    app: 'Draws: Issue Draw, then Confirm issue',
+    app: 'Draws: Issue Draw… in the header line, then Bill to and Confirm issue under the sheet; Finish the invoice after an unfinished invoice',
   },
   reopen_draw: {
     title: 'Reopen an issued Draw',
     description:
       'Return the latest issued Draw to draft after its invoice was voided (billing.void_invoice), keeping its amounts, Contingency rows and tax rate for editing. Refused with draw_not_issued, invoice_not_void (naming the invoice) or later_draw_issued. While it is a draft no other Draw on the job can be issued (reopened_draw_open). Issuing it again keeps its Draw number and issues a new invoice that replaces the void one.',
-    app: 'Draws: void invoice banner, Reopen Draw; a void Draw invoice in Billing: Reopen Draw N',
+    app: 'Draws: void invoice banner, Reopen Draw…, then Reopen Draw; a void Draw invoice in Billing: Reopen Draw N',
   },
 };
 
@@ -701,7 +701,7 @@ export const drawsOperations: readonly OperationDefinition[] = [
     'draws.get_book',
     'Read the Draw book',
     'Read the Draw book, its revision, the Contingency balance, and the invoice of each issued Draw (invoices: { drawId: { invoiceId, number, status, replacedByNumber } }; status missing means the invoice write was lost and a retry or restart finishes it). A job whose estimate is not accepted is refused with estimate_not_accepted.',
-    'Draws screen',
+    "Draws (with each issued Draw's invoice number and status); Billing: Reopen Draw N reads its revision",
     {},
     (record, _input, context) => ({
       book: record.book,
@@ -714,7 +714,7 @@ export const drawsOperations: readonly OperationDefinition[] = [
     'draws.get_draw',
     'Read one Draw',
     'Read one Draw with Draw Helper rows, totals, anything blocking issue, its invoice (invoiceId, number, status, replacedByNumber) and the invoices of earlier issues voided before a reopen.',
-    'Draws sheet and Draw Helper',
+    'Draws sheet and the Draw Helper pane',
     { drawId: drawIdField },
     (record, input, context) => {
       const drawId = input.drawId as string;
@@ -729,7 +729,7 @@ export const drawsOperations: readonly OperationDefinition[] = [
       };
     },
   ),
-  readOperation('draws.reprint_packet', 'Reprint an issued packet', 'Reprint an issued Draw packet exactly as issued.', 'Draws: Issued packet', { drawId: drawIdField }, (record, input) =>
+  readOperation('draws.reprint_packet', 'Reprint an issued packet', 'Reprint an issued Draw packet exactly as issued.', "Draws: an issued Draw's Invoice in the header line (its packet under the face)", { drawId: drawIdField }, (record, input) =>
     reprintPacket(record.book, input.drawId as string),
   ),
   readOperation('draws.suggest_bill_matches', 'Suggest bill matches', 'Suggest Draw Helper lines for a vendor bill.', 'Vendor bills: Review matches', { billId: billIdField }, (record, input) =>
@@ -757,7 +757,7 @@ export const drawsOperations: readonly OperationDefinition[] = [
     return { billId: bill.billId, document: bill.document, sha256: bill.documentSha256, bytesBase64: Buffer.from(bytes).toString('base64') };
   }),
   readOperation('draws.unresolved_costs', 'List unresolved costs', 'List vendor bills not yet counted on any line.', 'Vendor bills: unresolved', {}, (record) => unresolvedBills(record.book)),
-  readOperation('draws.history', 'Read Draws history', 'List writes with revision, request id and person or agent.', 'Draws history', {}, (record) => record.history),
+  readOperation('draws.history', 'Read Draws history', 'List writes with revision, request id and person or agent.', 'Agents only for now', {}, (record) => record.history),
 ];
 
 export const drawsWorkflow: Workflow = { name: 'draws', operations: drawsOperations, refusals: drawsRefusals, defaultRefusalStatus: 422 };

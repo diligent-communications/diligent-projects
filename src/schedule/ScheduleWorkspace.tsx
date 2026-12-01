@@ -268,15 +268,13 @@ export function ScheduleWorkspace({
     else removeStatusItem('schedule');
     setTabCount('schedule', record ? needsConfirmation(record.document).length : null);
   });
-  useEffect(() => () => {
-    const last = recordRef.current;
-    if (last) setStatusItem(scheduleStatus(last, scheduleSaveText(last)));
-  }, []);
+  // Leaving Schedule takes its item away: the footer shows only the records on the screen.
+  useEffect(() => () => removeStatusItem('schedule'), []);
 
   const panel = (
     <>
-      {notice && <p className={`sync-notice is-${notice.tone}`} role="status">{notice.text}</p>}
-      {persistFailed && <p className="sync-notice is-warning" role="alert">This device could not keep a copy of the latest edit (storage is full or blocked). Keep this page open until it is sent.</p>}
+      {notice && <p className={`sync-notice alert-strip${notice.tone === 'warning' ? ' is-attention' : ''}`} role="status">{notice.text}</p>}
+      {persistFailed && <p className="sync-notice alert-strip is-attention" role="alert">This device could not keep a copy of the latest edit (storage is full or blocked). Keep this page open until it is sent.</p>}
       {record?.conflict && (
         <ConflictPanel record={record} onKeep={() => setRecord(keepDeviceCopy(recordRef.current!))} onUseServer={() => setRecord(useServerCopy(recordRef.current!))} />
       )}

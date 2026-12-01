@@ -279,7 +279,7 @@ const updateSettings = writeOperation(
     title: 'Change Billing settings',
     description:
       'Change the invoice number prefix (0 to 12 letters, digits or "-"), the next number (it can only be raised; numbers are never reused), or the business name, address, phone and email printed on invoices. Issued invoices keep what they printed.',
-    app: 'Billing settings',
+    app: 'Settings: Save settings',
     subject: 'Billing settings',
     revisioned: true,
     properties: {
@@ -314,7 +314,7 @@ const createCustomer = writeOperation(
     name: 'billing.create_customer',
     title: 'Add a customer',
     description: 'Add a Billing customer: name (required), billing address, phone and email. Left out, the customer ID is derived from the requestId.',
-    app: 'Billing customers: New customer',
+    app: 'Customers: New customer in the header line; New customer… on a draft',
     subject: 'customer',
     revisioned: false,
     properties: {
@@ -348,7 +348,7 @@ const updateCustomer = writeOperation(
     name: 'billing.update_customer',
     title: 'Edit a customer',
     description: 'Change a customer\'s name, billing address, phone or email. Issued invoices keep the Bill To they printed.',
-    app: 'Billing customers: edit in place',
+    app: "Customers: a customer's name opens it in the pane; Save customer",
     subject: 'customer',
     revisioned: true,
     properties: {
@@ -378,7 +378,7 @@ const createInvoice = writeOperation(
     title: 'Start a standalone invoice',
     description:
       'Start a standalone draft invoice, optionally for a customer and with a job reference (a label only). With replacesInvoiceId it copies the customer, job, lines, tax rate and memo of a voided standalone invoice, to be corrected and issued under a new number. No number is used until issue.',
-    app: 'Billing: New invoice; a void invoice: Create corrected invoice',
+    app: 'Invoices: New invoice; a void invoice: Create corrected invoice',
     subject: 'invoice',
     revisioned: false,
     properties: {
@@ -434,7 +434,7 @@ const updateInvoice = writeOperation(
     name: 'billing.update_invoice',
     title: 'Edit a draft invoice',
     description: 'Change a draft\'s customer, job reference, tax rate (basis points; 0 is a deliberate no-tax choice, null means not chosen and blocks issue) or memo. An issued or void invoice is refused with invoice_not_draft.',
-    app: 'Invoice draft: customer, tax rate %, memo',
+    app: 'Invoice draft: Customer, Job, Tax rate %, Memo',
     subject: 'invoice',
     revisioned: true,
     properties: {
@@ -476,7 +476,7 @@ const putInvoiceLine = writeOperation(
     name: 'billing.put_invoice_line',
     title: 'Add or change an invoice line',
     description: 'Add a line to a draft invoice, or replace the line with the same lineId. Amount is whole cents, 1 or more; there are no negative or credit lines.',
-    app: 'Invoice draft: Add line, line Description and Amount',
+    app: "Invoice draft: the lines' Description and Amount, and the add row's Add line",
     subject: 'invoice',
     revisioned: true,
     properties: {
@@ -502,7 +502,7 @@ const removeInvoiceLine = writeOperation(
     name: 'billing.remove_invoice_line',
     title: 'Remove an invoice line',
     description: 'Remove a line from a draft invoice.',
-    app: 'Invoice draft: line Remove',
+    app: 'Invoice draft: Remove on a line',
     subject: 'invoice',
     revisioned: true,
     destructive: true,
@@ -517,7 +517,7 @@ const removeInvoice = writeOperation(
     name: 'billing.remove_invoice',
     title: 'Delete a draft invoice',
     description: 'Delete a draft invoice. It never had a number, so none is lost. An issued or void invoice cannot be deleted (invoice_not_draft).',
-    app: 'Invoice draft: Delete draft, then confirm',
+    app: 'Invoice draft: Delete draft… in the header line, then Delete draft',
     subject: 'invoice',
     revisioned: true,
     destructive: true,
@@ -539,7 +539,7 @@ const issueInvoice = writeOperation(
     title: 'Issue a standalone invoice',
     description:
       'Issue a draft: check it (customer_required, invoice_empty, tax_rate_missing), take the next number in the series, and freeze its face with a digest. A retry with the same requestId returns the same number; a new issue of an issued invoice is refused with invoice_already_issued.',
-    app: 'Invoice draft: Issue invoice, then Confirm',
+    app: 'Invoice draft: Issue invoice… in the header line, then Confirm',
     subject: 'invoice',
     revisioned: true,
     properties: {
@@ -590,7 +590,7 @@ const voidInvoice = writeOperation(
     title: 'Void an issued invoice',
     description:
       'Mark an issued invoice void, with a reason. It stays on record, its number is never reused, and a reprint shows it void. This cannot be undone. Correct a standalone invoice with billing.create_invoice --replacesInvoiceId, then issue that. A Draw invoice can be voided only for the latest issued Draw of its job (otherwise later_draw_issued); then reopen the Draw with draws.reopen_draw, fix it and issue it again.',
-    app: 'Issued invoice: Void invoice, reason, then confirm',
+    app: 'An issued invoice: Void invoice…, a reason, then Void invoice',
     subject: 'invoice',
     revisioned: true,
     destructive: true,
@@ -626,7 +626,7 @@ const getSettings = readOperation(
     name: 'billing.get_settings',
     title: 'Read Billing settings',
     description: 'Read the invoice number prefix, next number (and how it will print), the business details printed on invoices, and the settings revision.',
-    app: 'Billing settings',
+    app: 'Settings',
     subject: 'Billing settings',
     properties: {},
     required: [],
@@ -639,7 +639,7 @@ const listCustomers = readOperation(
     name: 'billing.list_customers',
     title: 'List customers',
     description: 'List Billing customers by name, optionally filtered by text in the name, phone, email or address.',
-    app: 'Billing customers',
+    app: 'Customers; the Customer picker on a draft; the Bill to picker in Draws',
     subject: 'customer',
     properties: { query: { type: 'string', maxLength: 200, description: 'Search text. Empty lists every customer.' } },
     required: [],
@@ -652,7 +652,7 @@ const listCustomers = readOperation(
 );
 
 const getCustomer = readOperation(
-  { name: 'billing.get_customer', title: 'Read a customer', description: 'Read one customer and its revision.', app: 'Billing customers', subject: 'customer', properties: { customerId: customerIdField }, required: ['customerId'] },
+  { name: 'billing.get_customer', title: 'Read a customer', description: 'Read one customer and its revision.', app: "Customers: a customer's pane", subject: 'customer', properties: { customerId: customerIdField }, required: ['customerId'] },
   (database, input) => ({ customer: findCustomer(database, input.customerId as string) }),
 );
 
@@ -661,7 +661,7 @@ const listInvoices = readOperation(
     name: 'billing.list_invoices',
     title: 'List invoices',
     description: 'The invoice register, without faces: number, date, customer, job reference (and Draw number for a Draw invoice), total, status, and the invoices each replaces or is replaced by. Issued invoices first by number, then drafts.',
-    app: 'Billing: Invoices',
+    app: 'Invoices; the Bill to default in Draws',
     subject: 'invoice',
     properties: {
       status: { type: 'string', enum: ['draft', 'issued', 'void'], description: 'Only invoices with this status.' },
@@ -709,7 +709,7 @@ const getInvoice = readOperation(
     name: 'billing.get_invoice',
     title: 'Read an invoice',
     description: 'Read one invoice record and its revision. A draft also has its totals (tax and total missing until a tax rate is chosen) and what blocks issue.',
-    app: 'Invoice screen',
+    app: 'An invoice: Edit and Preview of a draft, the face of an issued or void invoice',
     subject: 'invoice',
     properties: { invoiceId: invoiceIdField },
     required: ['invoiceId'],
@@ -723,7 +723,7 @@ const reprintInvoice = readOperation(
     title: 'Reprint an invoice',
     description:
       'Return the frozen face of an issued or void invoice exactly as issued, checked against its digest, with its status, void details and the number that replaced it. Later customer or settings edits never reach it. A draft is refused with invoice_not_issued.',
-    app: 'Invoice screen: Print',
+    app: "An issued or void invoice: its face and Print; Draws: an issued Draw's Invoice",
     subject: 'invoice',
     properties: { invoiceId: invoiceIdField },
     required: ['invoiceId'],
@@ -754,7 +754,7 @@ const history = readOperation(
     name: 'billing.history',
     title: 'Read Billing history',
     description: 'List every Billing write with its record, revision, request ID, operation, time and person or agent.',
-    app: 'Billing history (agents only for now)',
+    app: 'Agents only for now',
     subject: 'Billing',
     properties: {},
     required: [],

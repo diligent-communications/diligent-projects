@@ -345,7 +345,7 @@ test('every Draws style is scoped under .draws-screen and no class collides with
   }
   assert.doesNotMatch(css, /(?<![\w-])\.helper-detail/, 'the Estimate Bid Helper class is not styled here');
   assert.doesNotMatch(css, /\.num(?![\w-])/, 'no generic .num rule');
-  // Markup uses only the Draws names, so estimate.css `.helper-detail:not([open]) > :not(summary)` can never hide the expanded Draw Helper.
+  // Markup uses only the Draws names, so job.css `.helper-detail:not([open]) > :not(summary)` can never hide the expanded Draw Helper.
   for (const file of ['./DrawHelperPanel.tsx', './DrawsScreen.tsx', './DrawPacket.tsx']) {
     const source = readFileSync(new URL(file, import.meta.url), 'utf8');
     const tokens = [...source.matchAll(/className=(?:"([^"]*)"|\{`([^`]*)`\})/g)].flatMap((match) => (match[1] ?? match[2] ?? '').split(/\s+/));
@@ -353,7 +353,7 @@ test('every Draws style is scoped under .draws-screen and no class collides with
   }
   const panel = readFileSync(new URL('./DrawHelperPanel.tsx', import.meta.url), 'utf8');
   assert.match(panel, /<div className="helper-fields">/, 'the fields of the open line sit in the shared pane block, never in an Estimate helper-detail');
-  const estimate = readFileSync(new URL('../ui/estimate.css', import.meta.url), 'utf8');
+  const estimate = readFileSync(new URL('../ui/job.css', import.meta.url), 'utf8');
   assert.match(estimate, /\.helper-detail:not\(\[open\]\)/, 'the rule this guards against still exists in the Estimate styles');
 });
 

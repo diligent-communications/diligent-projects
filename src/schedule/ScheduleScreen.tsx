@@ -159,7 +159,7 @@ function CommitField<T>({
       {error && (
         <span id={errorId} className="field-error" role="alert">
           Not saved: {error} Saved value: {shown}.{' '}
-          <button type="button" className="text-button" onClick={restore}>Put it back</button>
+          <button type="button" className="link-button" onClick={restore}>Put it back</button>
         </span>
       )}
     </span>
@@ -466,7 +466,7 @@ function TaskPane({ schedule, task, tryEdit, phone }: { schedule: ScheduleDocume
       {paneError && (
         <p className="field-error" role="alert">
           Not saved: {paneError}{' '}
-          <button type="button" className="text-button" onClick={() => setPaneError('')}>Dismiss</button>
+          <button type="button" className="link-button" onClick={() => setPaneError('')}>Dismiss</button>
         </p>
       )}
     </div>
@@ -582,14 +582,14 @@ function JobStart({ schedule, tryEdit }: { schedule: ScheduleDocument; tryEdit: 
 /** Shown when nothing is on this device and the saved schedule could not be read: never offers to start one. */
 function ScheduleUnavailable({ checking, onCheckAgain }: { checking: boolean; onCheckAgain?: () => void }) {
   return (
-    <section className="start-schedule schedule-unavailable" aria-label="Schedule not available offline">
-      <p className="field-error" role="alert">The saved schedule could not be reached, and this device has no copy of it.</p>
+    <div className="sheet-alert schedule-unavailable" role="alert" aria-label="Schedule not available offline">
+      <span>The saved schedule could not be reached, and this device has no copy of it.</span>
       {onCheckAgain ? (
-        <button type="button" className="button button-main" disabled={checking} onClick={onCheckAgain}>
+        <button type="button" className="button" disabled={checking} onClick={onCheckAgain}>
           {checking ? 'Checking…' : 'Check again'}
         </button>
       ) : null}
-    </section>
+    </div>
   );
 }
 
@@ -721,7 +721,7 @@ export function ScheduleScreen({
   if (!schedule) {
     return (
       <div className="schedule-app">
-        {head(jobId ? <span>{jobId}</span> : null)}
+        {head(null)}
         {syncPanel}
         {missing === 'unknown' ? <ScheduleUnavailable checking={checking} onCheckAgain={onCheckAgain} /> : <StartSchedule onStart={onStart} />}
       </div>
@@ -872,7 +872,6 @@ export function ScheduleScreen({
     <div className="schedule-app">
       {head(
         <>
-          {jobId ? <span>{jobId}</span> : null}
           <button type="button" className="button button-plain head-start" aria-label={`Job start: ${schedule.anchorDate ? shortDateLabel(schedule.anchorDate) : 'no date'}. Change`} onClick={() => setJobPane(true)}>
             {schedule.anchorDate ? `Starts ${shortDateLabel(schedule.anchorDate)}` : 'No start date'}
           </button>

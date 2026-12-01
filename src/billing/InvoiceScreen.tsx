@@ -21,6 +21,7 @@ import { useDocumentTitle } from '../ui/document-title.ts';
 import { CellInput, CellMessage, SheetKeysContext, type SheetKeys } from '../grid/cells.tsx';
 import { moveTarget } from '../grid/keys.ts';
 import { HelperPane } from '../shell/HelperPane.tsx';
+import { invoiceDraftStatus, removeStatusItem, setStatusItem } from '../shell/status.ts';
 
 /** The Draws screen with one Draw open: where a Draw invoice links back to. */
 export function drawHref(jobId: string, drawId: string) {
@@ -35,7 +36,7 @@ export function unsavedDraftText(unsaved: readonly string[], failed: boolean): s
   const parts = [...new Set(unsaved)];
   if (parts.length === 0 && !failed) return null;
   const named = parts.length > 0 ? `Finish ${parts.join(', ')} first` : 'Fix the edit that was not saved first';
-  return `${named}. Leave a field to save it; add or clear a typed new line.`;
+  return `${named}.`;
 }
 
 export function InvoiceScreen({ invoiceId, send, jobIds }: { invoiceId: string; send: BillingWriter; jobIds: readonly string[] }) {
@@ -121,6 +122,7 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
   const [addingCustomer, setAddingCustomer] = useState(false);
   const [confirm, setConfirm] = useState<'issue' | 'delete' | null>(null);
   const [busy, setBusy] = useState(false);
+  const [sending, setSending] = useState(0);
   /** Controls with unsaved text, by key, with the words that name them. */
   const [unsaved, setUnsaved] = useState<Record<string, string>>({});
   const markUnsaved = (key: string, label: string) => (dirty: boolean) =>
@@ -140,8 +142,9 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
 
   /** Send one draft write after the ones already out, on the latest revision. */
   function edit(control: string, name: string, input: Record<string, unknown>): Promise<WriteOutcome<InvoiceView>> {
+    setSending((count) => count + 1);
     const next = queue.current.then(async () => {
-      const outcome = await send<InvoiceView>(name, { invoiceId: invoice.invoiceId, baseRevision: viewRef.current.invoice.revision, ...input });
+      const outcome = await send<InvoiceView>(name, { invoiceId: invoice.invoiceId, baseRevision: viewRef.current.invoice.revision, ...input }).finally(() => setSending((count) => count - 1));
       if (outcome.ok) {
         viewRef.current = outcome.data;
         onView(outcome.data);
@@ -159,7 +162,7 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
     problem && problem.control === control && problem.kind !== 'stale' ? (
       <span className="field-error billing-error" role="alert">
         {problem.message}
-        {problem.kind === 'unconfirmed' ? <button type="button" className="billing-link" onClick={onReload}>Reload</button> : null}
+        {problem.kind === 'unconfirmed' ? <button type="button" className="link-button" onClick={onReload}>Reload</button> : null}
       </span>
     ) : null;
 
@@ -204,6 +207,12 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
   const canIssue = blockers.length === 0 && unsavedText === null && !failedEdit;
   if (confirm === 'issue' && !canIssue && !busy) setConfirm(null);
 
+  // The footer's item for this draft, while it is open.
+  useEffect(() => {
+    setStatusItem(invoiceDraftStatus({ sending, problem: problem && problem.control !== 'issue' && problem.control !== 'delete' ? problem.message : null, unsaved: Object.values(unsaved) }));
+  });
+  useEffect(() => () => removeStatusItem('invoice'), []);
+
   return (
     <>
       <BillingHeader
@@ -217,10 +226,10 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
         }
         actions={
           <>
-            <div className="billing-tabs" role="tablist" aria-label="Draft">
-              <button type="button" role="tab" className="billing-tab" aria-selected={tab === 'edit'} onClick={() => setTab('edit')}>Edit</button>
-              <button type="button" role="tab" className="billing-tab" aria-selected={tab === 'preview'} onClick={() => setTab('preview')}>Preview</button>
-            </div>
+            <span className="segmented" role="group" aria-label="Draft">
+              <button type="button" className="button" aria-pressed={tab === 'edit'} onClick={() => setTab('edit')}>Edit</button>
+              <button type="button" className="button" aria-pressed={tab === 'preview'} onClick={() => setTab('preview')}>Preview</button>
+            </span>
             {confirm === null ? (
               <>
                 <button type="button" className="button button-main" disabled={!canIssue} onClick={() => setConfirm('issue')}>Issue invoice…</button>
@@ -231,7 +240,7 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
         }
       />
       {problem?.kind === 'stale' ? (
-        <div className="billing-banner" role="alert">
+        <div className="billing-banner alert-strip is-danger" role="alert">
           <span>This invoice was changed elsewhere. Nothing was saved.</span>
           <button type="button" className="button" onClick={onReload}>Reload</button>
         </div>
@@ -677,7 +686,7 @@ function IssuedInvoice({ view, send, onView }: { view: InvoiceView; send: Billin
     problem?.control === control ? (
       <span className="field-error billing-error" role="alert">
         {problem.stale ? 'This invoice was changed elsewhere. Nothing was saved.' : problem.message}
-        {problem.stale ? <button type="button" className="billing-link" onClick={() => void reloadInvoice()}>Reload</button> : null}
+        {problem.stale ? <button type="button" className="link-button" onClick={() => void reloadInvoice()}>Reload</button> : null}
       </span>
     ) : null;
 
@@ -690,8 +699,8 @@ function IssuedInvoice({ view, send, onView }: { view: InvoiceView; send: Billin
           <>
             <StatusChip status={invoice.status} />
             {voided && invoice.void ? <span data-void-detail="">Voided {dayOf(invoice.void.voidedAt)} · {invoice.void.reason}</span> : null}
-            {voided && view.replacedByNumber && invoice.replacedByInvoiceId ? <span>Replaced by <a className="billing-link-text" href={invoiceHref(invoice.replacedByInvoiceId)}>{view.replacedByNumber}</a></span> : null}
-            {source ? <span data-draw-link=""><a className="billing-link-text" href={drawHref(source.jobId, source.drawId)}>Draw {source.drawNumber} · {source.jobId}</a></span> : null}
+            {voided && view.replacedByNumber && invoice.replacedByInvoiceId ? <span>Replaced by <a className="link-text" href={invoiceHref(invoice.replacedByInvoiceId)}>{view.replacedByNumber}</a></span> : null}
+            {source ? <span data-draw-link=""><a className="link-text" href={drawHref(source.jobId, source.drawId)}>Draw {source.drawNumber} · {source.jobId}</a></span> : null}
           </>
         }
         actions={

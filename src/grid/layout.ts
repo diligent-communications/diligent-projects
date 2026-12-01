@@ -13,7 +13,27 @@ export type SheetColumn = {
   width: number;
   sortable?: boolean;
   pin?: 'left' | 'right';
+  /** Takes a share of the room the columns leave, so its words are not cut on a wide window or with the pane closed. */
+  grow?: boolean;
 };
+
+/** The grid's own border, left and right, inside the sheet's room. */
+const GRID_EDGES = 2;
+/** Spare room is shared out in steps of this many pixels, so a small change of width does not remake the grid. */
+const GROW_STEP = 16;
+
+/**
+ * The wide columns for the room the sheet has: each growing column gets an equal share of what the declared widths
+ * leave, never less than its own width. With no room to spare (1280 px with the pane open) they are as declared.
+ */
+export function grownColumns(columns: readonly SheetColumn[], room: number): readonly SheetColumn[] {
+  const growing = columns.filter((column) => column.grow);
+  if (growing.length === 0) return columns;
+  const used = columns.reduce((sum, column) => sum + column.width, 0) + GRID_EDGES;
+  const share = Math.floor(Math.max(0, Math.floor(room) - used) / growing.length / GROW_STEP) * GROW_STEP;
+  if (share === 0) return columns;
+  return columns.map((column) => (column.grow ? { ...column, width: column.width + share } : column));
+}
 
 export type LayoutMode = 'wide' | 'narrow';
 

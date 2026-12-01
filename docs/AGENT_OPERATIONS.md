@@ -43,20 +43,20 @@ Both the CLI and the MCP server go through the local API rather than opening `da
 
 | Operation | Access | In the app | HTTP API | CLI | MCP tool |
 | --- | --- | --- | --- | --- | --- |
-| `template.read` | read | Job screen: Start estimate uses this template | `POST /api/operations/template.read` | `projects template.read` | `template_read` |
+| `template.read` | read | Job page: Start estimate uses this template | `POST /api/operations/template.read` | `projects template.read` | `template_read` |
 | `job.create` | write | Jobs: New job in the header line | `POST /api/jobs` (app), `POST /api/operations/job.create` | `projects job.create` | `job_create` |
-| `job.read` | read | Opening the job | `GET /api/jobs/:jobId` (app), `POST /api/operations/job.read` | `projects job.read` | `job_read` |
-| `revision.read` | read | Draft status "Saved revision N" | `POST /api/operations/revision.read` | `projects revision.read` | `revision_read` |
-| `job.update_details` | write | Job screen: Customer rows (Name, Phone, Site address) | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/job.update_details` | `projects job.update_details` | `job_update_details` |
-| `document.attach` | write | Job screen: Plans and documents, Add a file | sync `POST /api/jobs/:jobId/documents` + `/draft`, `POST /api/operations/document.attach` | `projects document.attach --file <path>` | `document_attach` |
-| `document.read` | read | Job screen: Open on a document's row | `GET /api/jobs/:jobId/documents/:documentId` (app), `POST /api/operations/document.read` | `projects document.read` | `document_read` |
-| `document.remove` | write | Job screen: Remove on a document's row | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/document.remove` | `projects document.remove` | `document_remove` |
-| `estimate.start` | write | Job screen: Start estimate in the header line | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.start` | `projects estimate.start` | `estimate_start` |
-| `estimate.read` | read | Estimate screen: the sheet and the Estimate Helper pane | `POST /api/operations/estimate.read` | `projects estimate.read` | `estimate_read` |
-| `estimate.set_quantity` | write | Estimate screen: Quantity field | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.set_quantity` | `projects estimate.set_quantity` | `estimate_set_quantity` |
-| `estimate.set_manual_cost` | write | Estimate Helper pane: Manual cost field (Enter or Use manual cost) | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.set_manual_cost` | `projects estimate.set_manual_cost` | `estimate_set_manual_cost` |
+| `job.read` | read | Jobs: a job's row (opening the job) | `GET /api/jobs/:jobId` (app), `POST /api/operations/job.read` | `projects job.read` | `job_read` |
+| `revision.read` | read | Status footer: Job or Estimate, its full line "Saved revision N" | `POST /api/operations/revision.read` | `projects revision.read` | `revision_read` |
+| `job.update_details` | write | Job page: Customer rows (Name, Phone, Site address) | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/job.update_details` | `projects job.update_details` | `job_update_details` |
+| `document.attach` | write | Job page: Plans and documents, Add a file | sync `POST /api/jobs/:jobId/documents` + `/draft`, `POST /api/operations/document.attach` | `projects document.attach --file <path>` | `document_attach` |
+| `document.read` | read | Job page: Open on a document's row | `GET /api/jobs/:jobId/documents/:documentId` (app), `POST /api/operations/document.read` | `projects document.read` | `document_read` |
+| `document.remove` | write | Job page: Remove on a document's row | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/document.remove` | `projects document.remove` | `document_remove` |
+| `estimate.start` | write | Job page: Start estimate in the header line | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.start` | `projects estimate.start` | `estimate_start` |
+| `estimate.read` | read | Estimate: the sheet and the Estimate Helper pane | `POST /api/operations/estimate.read` | `projects estimate.read` | `estimate_read` |
+| `estimate.set_quantity` | write | Estimate sheet: Quantity (Enter, Tab or leaving the cell) | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.set_quantity` | `projects estimate.set_quantity` | `estimate_set_quantity` |
+| `estimate.set_manual_cost` | write | Estimate Helper pane: Manual cost (Enter or Use manual cost) | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.set_manual_cost` | `projects estimate.set_manual_cost` | `estimate_set_manual_cost` |
 | `estimate.reconnect` | write | Estimate Helper pane: Reconnect | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.reconnect` | `projects estimate.reconnect` | `estimate_reconnect` |
-| `preview.read` | read | Preview screen: Proposal and Contract views | `POST /api/operations/preview.read` | `projects preview.read` | `preview_read` |
+| `preview.read` | read | Preview: Proposal and Contract | `POST /api/operations/preview.read` | `projects preview.read` | `preview_read` |
 | Print (not an operation) | read | Preview screen: Print (the browser's print or Save as PDF of the rendered packet) | none: agents read the same pinned packet data with `POST /api/operations/preview.read` | none: `projects preview.read` | none: `preview_read` |
 
 ### The app's sync write
@@ -92,21 +92,21 @@ The Schedule screen is the Schedule link in the job's navigation (`#/job/<jobId>
 | Operation | Access | In the app | HTTP API | CLI | MCP tool |
 | --- | --- | --- | --- | --- | --- |
 | `schedule.templates` | read | Schedule: Start schedule | `POST /api/operations/schedule.templates` | `projects schedule.templates` | `schedule_templates` |
-| `schedule.read` | read | Schedule sheet (opening the Schedule screen) | `POST /api/operations/schedule.read` | `projects schedule.read` | `schedule_read` |
-| `schedule.calendar` | read | Schedule calendar (browsing never writes) | `POST /api/operations/schedule.calendar` | `projects schedule.calendar` | `schedule_calendar` |
+| `schedule.read` | read | Schedule sheet (opening Schedule) | `POST /api/operations/schedule.read` | `projects schedule.read` | `schedule_read` |
+| `schedule.calendar` | read | Schedule: Calendar (browsing never writes) | `POST /api/operations/schedule.calendar` | `projects schedule.calendar` | `schedule_calendar` |
 | `schedule.start` | write | Schedule: Start schedule | `POST /api/operations/schedule.start` | `projects schedule.start` | `schedule_start` |
-| `schedule.anchor.set` | write | Schedule header line: Job start, in the pane, and Clear job start | `POST /api/operations/schedule.anchor.set` | `projects schedule.anchor.set` | `schedule_anchor_set` |
-| `schedule.task.start` | write | Schedule sheet Start, phone Start quick edit in the task pane | `POST /api/operations/schedule.task.start` | `projects schedule.task.start` | `schedule_task_start` |
-| `schedule.task.duration` | write | Schedule sheet Days | `POST /api/operations/schedule.task.duration` | `projects schedule.task.duration` | `schedule_task_duration` |
-| `schedule.task.finish` | write | Schedule sheet Finish | `POST /api/operations/schedule.task.finish` | `projects schedule.task.finish` | `schedule_task_finish` |
-| `schedule.task.link` | write | Schedule task pane: Follows and lag | `POST /api/operations/schedule.task.link` | `projects schedule.task.link` | `schedule_task_link` |
-| `schedule.task.mode` | write | Schedule task pane: Pin and Unpin | `POST /api/operations/schedule.task.mode` | `projects schedule.task.mode` | `schedule_task_mode` |
-| `schedule.task.confirmation` | write | Schedule sheet Confirmed toggle | `POST /api/operations/schedule.task.confirmation` | `projects schedule.task.confirmation` | `schedule_task_confirmation` |
-| `schedule.task.assign` | write | Schedule sheet Contractor | `POST /api/operations/schedule.task.assign` | `projects schedule.task.assign` | `schedule_task_assign` |
-| `schedule.task.completion` | write | Schedule sheet Done | `POST /api/operations/schedule.task.completion` | `projects schedule.task.completion` | `schedule_task_completion` |
-| `schedule.task.rename` | write | Schedule sheet task name | `POST /api/operations/schedule.task.rename` | `projects schedule.task.rename` | `schedule_task_rename` |
-| `schedule.task.add` | write | Schedule sheet + Add task | `POST /api/operations/schedule.task.add` | `projects schedule.task.add` | `schedule_task_add` |
-| `schedule.task.remove` | write | Schedule task pane: Remove | `POST /api/operations/schedule.task.remove` | `projects schedule.task.remove` | `schedule_task_remove` |
+| `schedule.anchor.set` | write | Schedule: Starts in the header line, then Job start date or Clear job start | `POST /api/operations/schedule.anchor.set` | `projects schedule.anchor.set` | `schedule_anchor_set` |
+| `schedule.task.start` | write | Schedule sheet: Start; task pane: Start | `POST /api/operations/schedule.task.start` | `projects schedule.task.start` | `schedule_task_start` |
+| `schedule.task.duration` | write | Schedule sheet: Days; task pane: Days | `POST /api/operations/schedule.task.duration` | `projects schedule.task.duration` | `schedule_task_duration` |
+| `schedule.task.finish` | write | Schedule sheet: Finish; task pane: Finish | `POST /api/operations/schedule.task.finish` | `projects schedule.task.finish` | `schedule_task_finish` |
+| `schedule.task.link` | write | Task pane: Follows and Lag in workdays | `POST /api/operations/schedule.task.link` | `projects schedule.task.link` | `schedule_task_link` |
+| `schedule.task.mode` | write | Task pane: Pin and Unpin | `POST /api/operations/schedule.task.mode` | `projects schedule.task.mode` | `schedule_task_mode` |
+| `schedule.task.confirmation` | write | Schedule sheet: Confirmed toggle | `POST /api/operations/schedule.task.confirmation` | `projects schedule.task.confirmation` | `schedule_task_confirmation` |
+| `schedule.task.assign` | write | Schedule sheet: Contractor; task pane: Contractor | `POST /api/operations/schedule.task.assign` | `projects schedule.task.assign` | `schedule_task_assign` |
+| `schedule.task.completion` | write | Schedule sheet: Done; task pane: Done | `POST /api/operations/schedule.task.completion` | `projects schedule.task.completion` | `schedule_task_completion` |
+| `schedule.task.rename` | write | Schedule sheet: Task; task pane: Task | `POST /api/operations/schedule.task.rename` | `projects schedule.task.rename` | `schedule_task_rename` |
+| `schedule.task.add` | write | Schedule sheet: + Add task | `POST /api/operations/schedule.task.add` | `projects schedule.task.add` | `schedule_task_add` |
+| `schedule.task.remove` | write | Task pane: Remove | `POST /api/operations/schedule.task.remove` | `projects schedule.task.remove` | `schedule_task_remove` |
 | `schedule.save` | write | Schedule sync from this device (every sheet edit, Keep my copy) | `POST /api/operations/schedule.save` (the app sync) | `projects schedule.save` | `schedule_save` |
 
 ### The Schedule app sync
@@ -128,37 +128,37 @@ The Draws screen is the Draws link in the job's navigation (`#/job/<jobId>/draws
 | Operation | Access | In the app | HTTP API | CLI | MCP tool |
 | --- | --- | --- | --- | --- | --- |
 | `estimate.accept` | write | Estimate: Accept estimate | `POST /api/operations/estimate.accept` (the app) | `projects estimate.accept` | `estimate_accept` |
-| `draws.create_draft` | write | Draws header: New draft | `POST /api/operations/draws.create_draft` (the app) | `projects draws.create_draft` | `draws_create_draft` |
-| `draws.remove_draft` | write | Draws: Delete draft | `POST /api/operations/draws.remove_draft` (the app) | `projects draws.remove_draft` | `draws_remove_draft` |
-| `draws.set_tax_rate` | write | Draws: Tax rate % | `POST /api/operations/draws.set_tax_rate` (the app) | `projects draws.set_tax_rate` | `draws_set_tax_rate` |
+| `draws.create_draft` | write | Draws: New draft in the header line | `POST /api/operations/draws.create_draft` (the app) | `projects draws.create_draft` | `draws_create_draft` |
+| `draws.remove_draft` | write | Draws: Delete draft… under the totals, then confirm | `POST /api/operations/draws.remove_draft` (the app) | `projects draws.remove_draft` | `draws_remove_draft` |
+| `draws.set_tax_rate` | write | Draws totals: Tax rate % | `POST /api/operations/draws.set_tax_rate` (the app) | `projects draws.set_tax_rate` | `draws_set_tax_rate` |
 | `draws.set_line_amount` | write | Draws sheet: This Draw | `POST /api/operations/draws.set_line_amount` (the app) | `projects draws.set_line_amount` | `draws_set_line_amount` |
-| `draws.apply_percent_complete` | write | Draws sheet: % complete | `POST /api/operations/draws.apply_percent_complete` (the app) | `projects draws.apply_percent_complete` | `draws_apply_percent_complete` |
+| `draws.apply_percent_complete` | write | Draws sheet: % | `POST /api/operations/draws.apply_percent_complete` (the app) | `projects draws.apply_percent_complete` | `draws_apply_percent_complete` |
 | `draws.mark_line_done` | write | Draws sheet: Done | `POST /api/operations/draws.mark_line_done` (the app) | `projects draws.mark_line_done` | `draws_mark_line_done` |
-| `draws.set_manual_cost` | write | Draw Helper: Cost entered by hand | `POST /api/operations/draws.set_manual_cost` (the app) | `projects draws.set_manual_cost` | `draws_set_manual_cost` |
-| `draws.set_cost_override` | write | Draw Helper: Cost to figure from | `POST /api/operations/draws.set_cost_override` (the app) | `projects draws.set_cost_override` | `draws_set_cost_override` |
-| `draws.set_markup` | write | Draw Helper: Markup % | `POST /api/operations/draws.set_markup` (the app) | `projects draws.set_markup` | `draws_set_markup` |
-| `draws.rename_line` | write | No screen control yet (agents only) | `POST /api/operations/draws.rename_line` (the app) | `projects draws.rename_line` | `draws_rename_line` |
-| `draws.fund_contingency` | write | Draws header: Contingency, then Approved Contingency | `POST /api/operations/draws.fund_contingency` (the app) | `projects draws.fund_contingency` | `draws_fund_contingency` |
-| `draws.add_contingency_row` | write | Draws sheet: the Contingency band's add row (Add, or Add charge in the pane) | `POST /api/operations/draws.add_contingency_row` (the app) | `projects draws.add_contingency_row` | `draws_add_contingency_row` |
-| `draws.remove_contingency_row` | write | Draws sheet: a Contingency charge's remove, or Remove in the pane | `POST /api/operations/draws.remove_contingency_row` (the app) | `projects draws.remove_contingency_row` | `draws_remove_contingency_row` |
+| `draws.set_manual_cost` | write | Draw Helper pane: Cost entered by hand | `POST /api/operations/draws.set_manual_cost` (the app) | `projects draws.set_manual_cost` | `draws_set_manual_cost` |
+| `draws.set_cost_override` | write | Draw Helper pane: Cost to figure from | `POST /api/operations/draws.set_cost_override` (the app) | `projects draws.set_cost_override` | `draws_set_cost_override` |
+| `draws.set_markup` | write | Draw Helper pane: Markup % | `POST /api/operations/draws.set_markup` (the app) | `projects draws.set_markup` | `draws_set_markup` |
+| `draws.rename_line` | write | Agents only for now | `POST /api/operations/draws.rename_line` (the app) | `projects draws.rename_line` | `draws_rename_line` |
+| `draws.fund_contingency` | write | Draws: the Contingency figure in the header line, then Approved Contingency | `POST /api/operations/draws.fund_contingency` (the app) | `projects draws.fund_contingency` | `draws_fund_contingency` |
+| `draws.add_contingency_row` | write | Draws sheet: the Contingency band's add row (New charge, Amount, Add), or Add charge in its pane | `POST /api/operations/draws.add_contingency_row` (the app) | `projects draws.add_contingency_row` | `draws_add_contingency_row` |
+| `draws.remove_contingency_row` | write | Draws sheet: Remove on a Contingency charge, or Remove in its pane | `POST /api/operations/draws.remove_contingency_row` (the app) | `projects draws.remove_contingency_row` | `draws_remove_contingency_row` |
 | `draws.register_bill` | write | Vendor bills: Add a bill by hand | `POST /api/operations/draws.register_bill` (the app) | `projects draws.register_bill` | `draws_register_bill` |
 | `draws.attach_bill` | write | Vendor bills: Accept / Attach to | `POST /api/operations/draws.attach_bill` (the app) | `projects draws.attach_bill` | `draws_attach_bill` |
-| `draws.reassign_bill` | write | No screen control yet (agents only) | `POST /api/operations/draws.reassign_bill` (the app) | `projects draws.reassign_bill` | `draws_reassign_bill` |
+| `draws.reassign_bill` | write | Agents only for now | `POST /api/operations/draws.reassign_bill` (the app) | `projects draws.reassign_bill` | `draws_reassign_bill` |
 | `draws.reject_bill_match` | write | Vendor bills: Reject | `POST /api/operations/draws.reject_bill_match` (the app) | `projects draws.reject_bill_match` | `draws_reject_bill_match` |
 | `draws.detach_bill` | write | Vendor bills: Return to unresolved | `POST /api/operations/draws.detach_bill` (the app) | `projects draws.detach_bill` | `draws_detach_bill` |
 | `draws.update_bill` | write | Vendor bills: Edit | `POST /api/operations/draws.update_bill` (the app) | `projects draws.update_bill` | `draws_update_bill` |
 | `draws.remove_bill` | write | Vendor bills: Remove | `POST /api/operations/draws.remove_bill` (the app) | `projects draws.remove_bill` | `draws_remove_bill` |
 | `draws.attach_bill_document` | write | Vendor bills: Attach file | `POST /api/operations/draws.attach_bill_document` (the app) | `projects draws.attach_bill_document` | `draws_attach_bill_document` |
-| `draws.issue_draw` | write | Draws header: Issue Draw…, then Bill to and Confirm issue under the sheet; Finish the invoice after an unfinished invoice | `POST /api/operations/draws.issue_draw` (the app) | `projects draws.issue_draw` | `draws_issue_draw` |
+| `draws.issue_draw` | write | Draws: Issue Draw… in the header line, then Bill to and Confirm issue under the sheet; Finish the invoice after an unfinished invoice | `POST /api/operations/draws.issue_draw` (the app) | `projects draws.issue_draw` | `draws_issue_draw` |
 | `draws.reopen_draw` | write | Draws: void invoice banner, Reopen Draw…, then Reopen Draw; a void Draw invoice in Billing: Reopen Draw N | `POST /api/operations/draws.reopen_draw` | `projects draws.reopen_draw` | `draws_reopen_draw` |
-| `draws.get_book` | read | Draws screen (with each issued Draw's invoice number and status); Billing: Reopen Draw N reads its revision | `POST /api/operations/draws.get_book` (the app) | `projects draws.get_book` | `draws_get_book` |
-| `draws.get_draw` | read | Draws sheet and Draw Helper | `POST /api/operations/draws.get_draw` | `projects draws.get_draw` | `draws_get_draw` |
-| `draws.reprint_packet` | read | Draws: Issued packet | `POST /api/operations/draws.reprint_packet` | `projects draws.reprint_packet` | `draws_reprint_packet` |
+| `draws.get_book` | read | Draws (with each issued Draw's invoice number and status); Billing: Reopen Draw N reads its revision | `POST /api/operations/draws.get_book` (the app) | `projects draws.get_book` | `draws_get_book` |
+| `draws.get_draw` | read | Draws sheet and the Draw Helper pane | `POST /api/operations/draws.get_draw` | `projects draws.get_draw` | `draws_get_draw` |
+| `draws.reprint_packet` | read | Draws: an issued Draw's Invoice in the header line (its packet under the face) | `POST /api/operations/draws.reprint_packet` | `projects draws.reprint_packet` | `draws_reprint_packet` |
 | `draws.suggest_bill_matches` | read | Vendor bills: Review matches | `POST /api/operations/draws.suggest_bill_matches` | `projects draws.suggest_bill_matches` | `draws_suggest_bill_matches` |
 | `draws.lookup_bills` | read | Vendor bills: Invoice lookup | `POST /api/operations/draws.lookup_bills` | `projects draws.lookup_bills` | `draws_lookup_bills` |
 | `draws.read_bill_document` | read | Vendor bills: file | `POST /api/operations/draws.read_bill_document` (the app) | `projects draws.read_bill_document` | `draws_read_bill_document` |
 | `draws.unresolved_costs` | read | Vendor bills: unresolved | `POST /api/operations/draws.unresolved_costs` | `projects draws.unresolved_costs` | `draws_unresolved_costs` |
-| `draws.history` | read | Draws history | `POST /api/operations/draws.history` | `projects draws.history` | `draws_history` |
+| `draws.history` | read | Agents only for now | `POST /api/operations/draws.history` | `projects draws.history` | `draws_history` |
 
 `draws.mark_line_done` with `done: true` marks a line finished, which closes it: a draft cannot add or raise an amount on it (`set_line_amount` or `apply_percent_complete` is refused with `line_finished`, whose message says to reopen the line) until `done: false` reopens it, after which it bills again up to its approved amount. A draft amount already on the line when it was finished stands: it can be lowered, cleared or issued, but not raised. The line keeps its approved amount, prior billing and unused allowance; nothing moves to Contingency, and issued Draws are never changed. Further cost on a finished line goes to Contingency or a change order. The sheet and the Draw Helper show a finished line as Closed.
 
@@ -190,23 +190,23 @@ Billing is Projects-wide, not per job: one invoice number series, Billing custom
 
 | Operation | Access | In the app | HTTP API | CLI | MCP tool |
 | --- | --- | --- | --- | --- | --- |
-| `billing.get_settings` | read | Billing: Settings (`#/billing/settings`) | `POST /api/operations/billing.get_settings` | `projects billing.get_settings` | `billing_get_settings` |
-| `billing.update_settings` | write | Billing: Settings, Save | `POST /api/operations/billing.update_settings` | `projects billing.update_settings` | `billing_update_settings` |
-| `billing.list_customers` | read | Billing: Customers; the Customer picker on a draft; the Bill to picker in Draws | `POST /api/operations/billing.list_customers` | `projects billing.list_customers` | `billing_list_customers` |
-| `billing.get_customer` | read | Billing: Customers | `POST /api/operations/billing.get_customer` | `projects billing.get_customer` | `billing_get_customer` |
-| `billing.create_customer` | write | Billing: Customers, New customer; New customer… on a draft | `POST /api/operations/billing.create_customer` | `projects billing.create_customer` | `billing_create_customer` |
-| `billing.update_customer` | write | Billing: Customers, a row's name opens it in the helper pane, then Save | `POST /api/operations/billing.update_customer` | `projects billing.update_customer` | `billing_update_customer` |
-| `billing.list_invoices` | read | Billing: Invoices (`#/billing`); the Bill to default in Draws | `POST /api/operations/billing.list_invoices` | `projects billing.list_invoices` | `billing_list_invoices` |
-| `billing.get_invoice` | read | Billing: Invoice (`#/billing/invoice/<id>`) | `POST /api/operations/billing.get_invoice` | `projects billing.get_invoice` | `billing_get_invoice` |
-| `billing.create_invoice` | write | Billing: New invoice; a void standalone invoice: Create corrected invoice | `POST /api/operations/billing.create_invoice` | `projects billing.create_invoice` | `billing_create_invoice` |
+| `billing.get_settings` | read | Settings | `POST /api/operations/billing.get_settings` | `projects billing.get_settings` | `billing_get_settings` |
+| `billing.update_settings` | write | Settings: Save settings | `POST /api/operations/billing.update_settings` | `projects billing.update_settings` | `billing_update_settings` |
+| `billing.list_customers` | read | Customers; the Customer picker on a draft; the Bill to picker in Draws | `POST /api/operations/billing.list_customers` | `projects billing.list_customers` | `billing_list_customers` |
+| `billing.get_customer` | read | Customers: a customer's pane | `POST /api/operations/billing.get_customer` | `projects billing.get_customer` | `billing_get_customer` |
+| `billing.create_customer` | write | Customers: New customer in the header line; New customer… on a draft | `POST /api/operations/billing.create_customer` | `projects billing.create_customer` | `billing_create_customer` |
+| `billing.update_customer` | write | Customers: a customer's name opens it in the pane; Save customer | `POST /api/operations/billing.update_customer` | `projects billing.update_customer` | `billing_update_customer` |
+| `billing.list_invoices` | read | Invoices; the Bill to default in Draws | `POST /api/operations/billing.list_invoices` | `projects billing.list_invoices` | `billing_list_invoices` |
+| `billing.get_invoice` | read | An invoice: Edit and Preview of a draft, the face of an issued or void invoice | `POST /api/operations/billing.get_invoice` | `projects billing.get_invoice` | `billing_get_invoice` |
+| `billing.create_invoice` | write | Invoices: New invoice; a void invoice: Create corrected invoice | `POST /api/operations/billing.create_invoice` | `projects billing.create_invoice` | `billing_create_invoice` |
 | `billing.update_invoice` | write | Invoice draft: Customer, Job, Tax rate %, Memo | `POST /api/operations/billing.update_invoice` | `projects billing.update_invoice` | `billing_update_invoice` |
-| `billing.put_invoice_line` | write | Invoice draft: Add line, line Description and Amount | `POST /api/operations/billing.put_invoice_line` | `projects billing.put_invoice_line` | `billing_put_invoice_line` |
-| `billing.remove_invoice_line` | write | Invoice draft: line Remove | `POST /api/operations/billing.remove_invoice_line` | `projects billing.remove_invoice_line` | `billing_remove_invoice_line` |
-| `billing.remove_invoice` | write | Invoice draft: Delete draft…, then Delete draft | `POST /api/operations/billing.remove_invoice` | `projects billing.remove_invoice` | `billing_remove_invoice` |
-| `billing.issue_invoice` | write | Invoice draft: Issue invoice…, then Confirm | `POST /api/operations/billing.issue_invoice` | `projects billing.issue_invoice` | `billing_issue_invoice` |
-| `billing.reprint_invoice` | read | Issued or void invoice face and Print; Draws: an issued Draw's Invoice tab | `POST /api/operations/billing.reprint_invoice` | `projects billing.reprint_invoice` | `billing_reprint_invoice` |
-| `billing.void_invoice` | write | Issued invoice: Void invoice…, reason, then Void invoice | `POST /api/operations/billing.void_invoice` | `projects billing.void_invoice` | `billing_void_invoice` |
-| `billing.history` | read | None (agents only) | `POST /api/operations/billing.history` | `projects billing.history` | `billing_history` |
+| `billing.put_invoice_line` | write | Invoice draft: the lines' Description and Amount, and the add row's Add line | `POST /api/operations/billing.put_invoice_line` | `projects billing.put_invoice_line` | `billing_put_invoice_line` |
+| `billing.remove_invoice_line` | write | Invoice draft: Remove on a line | `POST /api/operations/billing.remove_invoice_line` | `projects billing.remove_invoice_line` | `billing_remove_invoice_line` |
+| `billing.remove_invoice` | write | Invoice draft: Delete draft… in the header line, then Delete draft | `POST /api/operations/billing.remove_invoice` | `projects billing.remove_invoice` | `billing_remove_invoice` |
+| `billing.issue_invoice` | write | Invoice draft: Issue invoice… in the header line, then Confirm | `POST /api/operations/billing.issue_invoice` | `projects billing.issue_invoice` | `billing_issue_invoice` |
+| `billing.reprint_invoice` | read | An issued or void invoice: its face and Print; Draws: an issued Draw's Invoice | `POST /api/operations/billing.reprint_invoice` | `projects billing.reprint_invoice` | `billing_reprint_invoice` |
+| `billing.void_invoice` | write | An issued invoice: Void invoice…, a reason, then Void invoice | `POST /api/operations/billing.void_invoice` | `projects billing.void_invoice` | `billing_void_invoice` |
+| `billing.history` | read | Agents only for now | `POST /api/operations/billing.history` | `projects billing.history` | `billing_history` |
 
 In the app, Billing is reached from the navigation on every screen (the sidebar on a wide screen, the bar along the top on a narrow one): Invoices (`#/billing`), one invoice (`#/billing/invoice/<id>`), Customers and Settings. A job's parts (Job, Estimate, Preview, Schedule, Draws) are tabs under the job's name. A Draw invoice opens from Draws too: an issued Draw is named "Draw N · <invoice number>" and its Invoice tab shows the frozen face from `billing.reprint_invoice` with the supporting packet under it; a Draw invoice in Billing links to its Draw (`#/job/<jobId>/draws/<drawId>`), and the Draws void banner links to the invoice. Issue in Draws asks for a Bill to customer (defaulting to the customer on the job's previous Draw invoice) and sends `billToCustomerId`. If a Draw is issued but its invoice is not saved, the screen says so, reloads the book and offers Finish the invoice, which resends the same request ID and base revision. `agent/billing-agent.test.ts` runs the synthetic Billing story end to end through the real CLI and through the MCP server over stdio (set the series, add a customer, draft, issue, reprint, void and reissue a standalone invoice) and checks that each route called every Billing operation. Its last test is the full run: a standalone invoice and a Draw invoiced, replayed, voided, reopened, fixed and invoiced again, alternating the CLI, the MCP server and the app's own transports. `server/billing-operations.test.ts` covers the number series, money and freeze rules through the shared catalog.
 

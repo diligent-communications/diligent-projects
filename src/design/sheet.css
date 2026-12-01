@@ -240,10 +240,6 @@
 
 /* At 600 px and under a sheet is two columns: a main cell holding two lines, and the one value on the right. */
 @media (max-width: 600px) {
-  .sheet-grid .row-wide {
-    display: none;
-  }
-
   .sheet-grid .row-narrow {
     display: block;
   }
@@ -394,20 +390,6 @@
   font-size: var(--base-text-size-xs);
   line-height: var(--base-text-lineHeight-normal);
   white-space: normal;
-}
-
-.sheet-grid .cell-message-revert {
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--fgColor-accent);
-  font: inherit;
-  font-weight: var(--base-text-weight-semibold);
-  cursor: pointer;
-}
-
-.sheet-grid .cell-message-revert:hover {
-  text-decoration: underline;
 }
 
 /* A band's words run across its row: the first cell lets them out over the empty cells beside it. */

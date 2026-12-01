@@ -31,8 +31,8 @@ export function ScheduleRoute({ jobId }: { jobId: string }) {
   if (!opened) {
     return (
       <>
-        <ViewHead title="Schedule" meta={<span>{jobId}</span>} />
-        <p className="save-status" role="status">Opening the schedule...</p>
+        <ViewHead title="Schedule" />
+        <p className="page-state" role="status">Opening the schedule…</p>
       </>
     );
   }

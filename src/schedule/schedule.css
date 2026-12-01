@@ -35,36 +35,6 @@
   font-size: var(--base-text-size-xs);
 }
 
-.segmented {
-  display: inline-flex;
-}
-
-.segmented .button {
-  border-radius: 0;
-}
-
-.segmented .button:first-child {
-  border-radius: var(--borderRadius-medium) 0 0 var(--borderRadius-medium);
-}
-
-.segmented .button + .button {
-  margin-left: calc(var(--borderWidth-thin) * -1);
-  border-radius: 0 var(--borderRadius-medium) var(--borderRadius-medium) 0;
-}
-
-.segmented .button[aria-pressed="true"],
-.filter-toggle[aria-pressed="true"] {
-  border-color: var(--borderColor-accent-emphasis);
-  background: var(--bgColor-accent-muted);
-  color: var(--fgColor-accent);
-  font-weight: var(--base-text-weight-semibold);
-}
-
-.segmented .button[aria-pressed="true"] {
-  position: relative;
-  z-index: 1;
-}
-
 /* ----------------------------------------------------------------- sheet */
 
 .schedule-app .sheet-grid {
@@ -246,19 +216,6 @@
 
 /* --------------------------------------------- alerts under the header line */
 
-.sync-notice {
-  margin: var(--base-size-8) 0 0;
-  padding: var(--base-size-6) var(--base-size-12);
-  border-left: var(--base-size-4) solid var(--borderColor-default);
-  background: var(--bgColor-muted);
-  font-size: var(--base-text-size-sm);
-}
-
-.sync-notice.is-warning {
-  border-left-color: var(--borderColor-attention-emphasis);
-  background: var(--bgColor-attention-muted);
-}
-
 .sync-panel {
   margin-top: var(--base-size-8);
   padding: var(--base-size-8) var(--base-size-12);
@@ -288,25 +245,6 @@
 }
 
 /* -------------------------------------------- fields, prompts and refusals */
-
-.button-danger {
-  border-color: var(--borderColor-danger-emphasis);
-  color: var(--fgColor-danger);
-}
-
-.text-button {
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--fgColor-accent);
-  font: inherit;
-  font-weight: var(--base-text-weight-semibold);
-  cursor: pointer;
-}
-
-.text-button:hover {
-  text-decoration: underline;
-}
 
 /* A choice to make before something moves: its words and its buttons, in the attention tone. */
 .inline-confirm {

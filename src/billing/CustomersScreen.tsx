@@ -111,7 +111,7 @@ export function CustomerForm({
 export const customerColumns: SheetColumn[] = [
   { key: 'name', title: 'Name', type: 'text', width: 220 },
   { key: 'phone', title: 'Phone', type: 'text', width: 140 },
-  { key: 'address', title: 'Billing address', type: 'text', width: 300 },
+  { key: 'address', title: 'Billing address', type: 'text', width: 300, grow: true },
 ];
 
 /** On a phone: the name with the email under it, and the phone on the right. */

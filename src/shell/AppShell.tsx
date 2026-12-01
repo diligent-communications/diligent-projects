@@ -5,7 +5,7 @@
  * A screen that names itself (Billing) fills the header line through `ViewHead`; inside a job the header line is a
  * way back to Jobs and the job's name, with the screen's actions at the right.
  */
-import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useMemo, useState, type MouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { HelperSlotContext } from './HelperPane.tsx';
 import { Icon } from './icons.tsx';
@@ -14,10 +14,14 @@ import type { Route } from './routes.ts';
 import { useStatusItems, useTabCounts, type StatusItem } from './status.ts';
 
 const HeadSlot = createContext<HTMLElement | null>(null);
+/** Inside a job, the job's own facts that open every screen's header line: its ID and its customer. */
+const JobFacts = createContext<ReactNode>(null);
 
-export function AppShell({ route, jobId, stage, jobCount, title, meta, actions, children }: {
+export function AppShell({ route, jobId, customer, stage, jobCount, title, meta, actions, children }: {
   route: Route;
   jobId: string;
+  /** The open job's customer, shown beside its ID in the header line. */
+  customer?: string | null;
   stage: JobStage;
   jobCount: number;
   /** The header line's name. Null when the screen fills the header line itself through ViewHead. */
@@ -32,8 +36,16 @@ export function AppShell({ route, jobId, stage, jobCount, title, meta, actions, 
   const [pane, setPane] = useState<HTMLElement | null>(null);
   const [paneOpen, setPaneOpen] = useState(false);
   const helper = useMemo(() => ({ node: pane, setOpen: setPaneOpen }), [pane]);
+  const back = nav.jobTabs ? <a className="back" href="#/"><Icon name="back" /><span>Jobs</span></a> : null;
+  const jobFacts = nav.jobTabs ? (
+    <>
+      <span>{jobId}</span>
+      {customer ? <span>{customer}</span> : null}
+    </>
+  ) : null;
   return (
     <HeadSlot.Provider value={slot}>
+     <JobFacts.Provider value={jobFacts}>
       <HelperSlotContext.Provider value={helper}>
         <div className="app-shell" data-route={route.name} data-helper={paneOpen ? 'open' : undefined}>
           <header className="bar">
@@ -52,13 +64,14 @@ export function AppShell({ route, jobId, stage, jobCount, title, meta, actions, 
           </header>
           <main className="app-main">
             {title === null ? (
-              <header className="view-head" ref={setSlot} />
+              <header className="view-head">
+                {back}
+                <div className="view-head-slot" ref={setSlot} />
+              </header>
             ) : (
               <header className="view-head">
-                {nav.jobTabs ? <a className="back" href="#/"><Icon name="back" /><span>Jobs</span></a> : null}
-                <h1>{title}</h1>
-                {meta ? <span className="view-meta">{meta}</span> : null}
-                {actions ? <div className="view-actions">{actions}</div> : null}
+                {back}
+                <HeadLine title={title} facts={jobFacts} meta={meta} actions={actions} />
               </header>
             )}
             {nav.jobTabs ? (
@@ -72,6 +85,7 @@ export function AppShell({ route, jobId, stage, jobCount, title, meta, actions, 
         </div>
         <StatusBar />
       </HelperSlotContext.Provider>
+     </JobFacts.Provider>
     </HeadSlot.Provider>
   );
 }
@@ -96,15 +110,43 @@ function NavLink({ entry, className }: { entry: NavEntry; className: string }) {
  */
 export function ViewHead({ title, meta, actions }: { title: ReactNode; meta?: ReactNode; actions?: ReactNode }) {
   const slot = useContext(HeadSlot);
-  const content = (
-    <>
-      <h1>{title}</h1>
-      {meta ? <div className="view-meta">{meta}</div> : null}
-      {actions ? <div className="view-actions">{actions}</div> : null}
-    </>
-  );
+  const facts = useContext(JobFacts);
+  const content = <HeadLine title={title} facts={facts} meta={meta} actions={actions} />;
   if (slot) return createPortal(content, slot);
   return <header className="view-head">{content}</header>;
+}
+
+/**
+ * The one header line every screen draws: its name; then, muted, the job's facts inside a job and the screen's own;
+ * then its actions at the right. On a phone it stays one line: the name and the screen's main action, with the facts
+ * and the other actions under More, which opens them from the foot of the screen.
+ */
+function HeadLine({ title, facts, meta, actions }: { title: ReactNode; facts: ReactNode; meta?: ReactNode; actions?: ReactNode }) {
+  const [more, setMore] = useState(false);
+  useEffect(() => {
+    if (!more) return undefined;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMore(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [more]);
+  // Pressing an action in the opened sheet does it and closes the sheet; a picker stays open until it is left.
+  const closeAfterAction = (event: MouseEvent<HTMLDivElement>) => {
+    if (more && event.target instanceof Element && event.target.closest('button')) setMore(false);
+  };
+  return (
+    <>
+      <h1>{title}</h1>
+      <button type="button" className="button button-plain view-more" aria-expanded={more} aria-label="More" onClick={() => setMore((open) => !open)}>
+        <Icon name="more" />
+      </button>
+      <div className="view-tail" data-open={more || undefined} onClick={closeAfterAction}>
+        {facts || meta ? <div className="view-meta">{facts}{meta}</div> : null}
+        {actions ? <div className="view-actions">{actions}</div> : null}
+      </div>
+    </>
+  );
 }
 
 /** The status footer: one item for each record open in this session. A click opens its full line and action. */

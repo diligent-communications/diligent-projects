@@ -79,7 +79,7 @@ test('the estimate packet is paper alone: no toolbar or status line, and the pla
     return css.slice(at, css.indexOf('}', at));
   };
   const billing = readFileSync(new URL('../billing/billing.css', import.meta.url), 'utf8');
-  const estimate = readFileSync(new URL('./estimate.css', import.meta.url), 'utf8');
+  const estimate = readFileSync(new URL('./job.css', import.meta.url), 'utf8');
   const face = rule(billing, '.invoice-face');
   const sheet = rule(estimate, '.packet-sheet');
   for (const property of ['width', 'max-width', 'min-height', 'padding', 'font-size', 'line-height']) {

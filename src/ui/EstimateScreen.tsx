@@ -420,7 +420,7 @@ function EstimateHelper({
           }}
         />
       </label>
-      {unapplied && !manualError ? <p className="field-pending" role="status">Not applied yet. Press Enter or Use manual cost.</p> : null}
+      {unapplied && !manualError ? <p className="field-pending" role="status">Not applied yet.</p> : null}
       <div className="helper-actions">
         <button type="button" className="button" onClick={commit}>Use manual cost</button>
         <button type="button" className="button" onClick={reconnectClick} disabled={!overridden}>

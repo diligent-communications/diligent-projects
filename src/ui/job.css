@@ -1,154 +1,17 @@
 /*
- * The older colour names the four areas use, each pointing at a token (src/design). Light and dark follow the
- * system setting. On paper (.invoice-face, .packet-sheet, .draw-packet) projects.css gives them their light values.
+ * The job's own screens: the Job page's documents, the recovery strip, the estimate packet (paper), the Estimate
+ * Helper in the pane and the Accept estimate dialog. The page frame and the shared parts are in src/design.
  */
-:root {
-  --ink: var(--fgColor-default);
-  --muted: var(--fgColor-muted);
-  --paper: var(--bgColor-default);
-  --surface: var(--bgColor-default);
-  --line: var(--borderColor-default);
-  --band: var(--bgColor-muted);
-  --select: var(--control-bgColor-active);
-  --override: var(--fgColor-danger);
-  --override-surface: var(--bgColor-danger-muted);
-  font-family: "Segoe UI", sans-serif;
-  font-size: 16px;
-}
 
-* { box-sizing: border-box; }
-
-html, body, #root {
-  margin: 0;
-  min-height: 100%;
-  background: var(--paper);
-  color: var(--ink);
-}
-
-.estimate-app {
-  max-width: 1120px;
-  margin: 0 auto;
-  padding: 16px;
-}
-
-.estimate-header h1 {
-  margin: 0;
-  font-size: 1.35rem;
-}
-
-.eyebrow, .draft-meta, .line-note, .helper-kicker {
+.draft-meta, .line-note {
   margin: 0;
   color: var(--muted);
   font-size: 0.85rem;
-}
-
-.draft-meta { margin-top: 4px; }
-
-.workspace {
-  margin-top: 16px;
-  min-width: 0;
-}
-
-.table-wrap {
-  min-width: 0;
-  background: var(--surface);
-  border: 1px solid var(--line);
-}
-
-.num { text-align: right; }
-
-.category-row th {
-  background: var(--band);
-  font-size: 0.82rem;
-  letter-spacing: 0.01em;
-  text-transform: uppercase;
-}
-
-.line-row.is-selected th,
-.line-row.is-selected td {
-  background: var(--select);
-}
-
-.line-row.is-selected th { box-shadow: inset 3px 0 0 var(--fgColor-default); }
-
-.helper-detail {
-  min-width: 0;
-}
-
-.helper-detail:not([open]) > :not(summary) {
-  display: none;
-}
-
-.helper-detail summary {
-  cursor: pointer;
-  font-size: 0.85rem;
-}
-
-.helper-detail[open] {
-  display: grid;
-  gap: 6px;
 }
 
 .calculation, .line-note {
   margin: 0;
   overflow-wrap: anywhere;
-}
-
-
-.field-error {
-  margin: 0;
-  color: var(--override);
-  font-size: 0.85rem;
-}
-
-.field-pending {
-  margin: 0;
-  color: var(--ink);
-  font-size: 0.85rem;
-  font-weight: 650;
-}
-
-.save-status[data-save-state="unsaved"] { font-weight: 650; }
-
-.save-status { margin: 8px 0 0; }
-
-/* The older form and its buttons: Draws' opening and refused states still use them. */
-.job-form,
-.job-actions {
-  display: grid;
-  gap: 12px;
-  max-width: 36rem;
-  margin-top: 16px;
-}
-
-.job-form { grid-template-columns: minmax(0, 1fr); }
-
-.job-form > * { min-width: 0; }
-
-.job-form label {
-  display: grid;
-  gap: 4px;
-}
-
-.job-form input,
-.job-actions button {
-  font: inherit;
-  color: var(--ink);
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  padding: 8px 10px;
-  min-height: 40px;
-}
-
-.job-form input { width: 100%; }
-
-.job-actions button:disabled {
-  color: var(--muted);
-  background: var(--band);
-  border-style: dashed;
-  opacity: 0.6;
-  cursor: not-allowed;
 }
 
 .document-preview {
@@ -174,63 +37,6 @@ html, body, #root {
 /* Jobs: the grid takes the page's full width, as Estimate's does. */
 .estimate-app.jobs-shell {
   max-width: none;
-}
-
-.jobs-empty,
-.preview-empty {
-  margin: 0;
-  color: var(--fgColor-muted);
-  font-family: var(--fontStack-system);
-  font-size: var(--base-text-size-sm);
-}
-
-/* The Job page: rows of label and control under small headings, as Settings. No cards. */
-.job-page {
-  display: grid;
-  gap: var(--base-size-24);
-  max-width: 48rem;
-  font-family: var(--fontStack-system);
-  font-size: var(--base-text-size-sm);
-}
-
-.job-section-head {
-  margin: 0 0 var(--base-size-4);
-  color: var(--fgColor-muted);
-  font-size: var(--base-text-size-xs);
-  font-weight: var(--base-text-weight-semibold);
-}
-
-.job-rows {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  border-top: var(--borderWidth-thin) solid var(--borderColor-default);
-}
-
-.job-row {
-  display: grid;
-  grid-template-columns: 10rem minmax(0, 1fr);
-  align-items: center;
-  gap: var(--base-size-4) var(--base-size-12);
-  min-height: var(--base-size-44);
-  padding: var(--base-size-4) 0;
-  border-bottom: var(--borderWidth-thin) solid var(--borderColor-muted);
-}
-
-.job-label {
-  color: var(--fgColor-muted);
-}
-
-.job-input {
-  box-sizing: border-box;
-  width: 100%;
-  min-height: var(--base-size-44);
-  padding: 0 var(--base-size-8);
-  border: var(--borderWidth-thin) solid var(--borderColor-default);
-  border-radius: var(--borderRadius-medium);
-  background: var(--bgColor-default);
-  color: var(--fgColor-default);
-  font: inherit;
 }
 
 .document-row {
@@ -268,28 +74,13 @@ html, body, #root {
   opacity: 0.6;
 }
 
-.visually-hidden {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
-}
-
 .job-page .field-error {
   margin-top: var(--base-size-8);
   color: var(--fgColor-danger);
 }
 
-@media (min-width: 601px) and (pointer: fine) {
-  .job-row { min-height: calc(var(--base-size-20) * 2); }
-  .job-input { min-height: var(--control-medium-size); }
-}
-
-/* A phone: two-line ruled rows. The label over its control; a file's name over where it is kept, Open and Remove on the right. */
+/* A phone: a file's name over where it is kept, Open and Remove on the right. */
 @media (max-width: 600px) {
-  .job-row { grid-template-columns: minmax(0, 1fr); padding: var(--base-size-8) 0; }
   .document-row { grid-template-columns: minmax(0, 1fr) auto; }
   .document-row .job-file-place { grid-column: 1; white-space: normal; }
   .document-row .job-row-actions { grid-column: 2; grid-row: 1 / span 2; }
@@ -331,19 +122,6 @@ html, body, #root {
   display: flex;
   flex-wrap: wrap;
   gap: var(--base-size-8);
-}
-
-/* Preview's header actions: Proposal and Contract show which is open. */
-.preview-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--base-size-8);
-}
-
-.preview-actions .button[aria-pressed="true"] {
-  border-color: var(--fgColor-default);
-  background: var(--control-bgColor-active);
-  font-weight: var(--base-text-weight-semibold);
 }
 
 /* ------------------------------------------------------ the estimate packet */
@@ -466,13 +244,7 @@ html, body, #root {
 .packet-sheet svg .plan-outline { fill: none; stroke: var(--ink); }
 .packet-sheet svg text { fill: var(--ink); }
 
-/* Draws' two-column workspace stacks below 1100 px. */
-@media (max-width: 1100px) {
-  .workspace { display: block; min-width: 0; }
-}
-
 @media (max-width: 700px) {
-  .estimate-app { padding: 10px; }
   .packet-sheet { min-height: 0; padding: 16px; font-size: 0.85rem; }
 }
 
@@ -505,9 +277,7 @@ html, body, #root {
 }
 
 @media print {
-  @page { size: letter; margin: 0.75in; }
-  .save-status, .no-print, .recovery-panel { display: none !important; }
-  .estimate-app { max-width: none; padding: 0; }
+  .recovery-panel { display: none !important; }
   .packet-sheet {
     width: auto;
     min-height: 0;
@@ -560,6 +330,24 @@ html, body, #root {
 }
 
 /* The Estimate Helper, in the helper pane for the line that is open. */
+.helper-detail {
+  min-width: 0;
+}
+
+.helper-detail:not([open]) > :not(summary) {
+  display: none;
+}
+
+.helper-detail summary {
+  cursor: pointer;
+  font-size: 0.85rem;
+}
+
+.helper-detail[open] {
+  display: grid;
+  gap: 6px;
+}
+
 .estimate-helper {
   display: grid;
   gap: var(--base-size-8);
@@ -572,41 +360,6 @@ html, body, #root {
 
 .estimate-helper .helper-status {
   margin-top: var(--base-size-4);
-}
-
-.helper-field {
-  display: grid;
-  gap: var(--base-size-4);
-  color: var(--fgColor-muted);
-  font-size: var(--base-text-size-xs);
-  font-weight: var(--base-text-weight-semibold);
-}
-
-.helper-field input {
-  box-sizing: border-box;
-  width: 100%;
-  min-height: var(--base-size-44);
-  padding: 0 var(--base-size-8);
-  border: var(--borderWidth-thin) solid var(--borderColor-default);
-  border-radius: var(--borderRadius-medium);
-  background: var(--bgColor-default);
-  color: var(--fgColor-default);
-  font: inherit;
-  font-size: var(--base-text-size-sm);
-  font-weight: var(--base-text-weight-normal);
-  font-variant-numeric: tabular-nums;
-}
-
-@media (min-width: 601px) and (pointer: fine) {
-  .helper-field input {
-    min-height: var(--control-medium-size);
-  }
-}
-
-.helper-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--base-size-8);
 }
 
 /* Accept estimate: a small dialog over the page. */

@@ -201,7 +201,7 @@ test('a Draw is named by its number and invoice, and a reopened draft by the Dra
 test('a draft with unsaved text, a failed edit or a typed new line says what to finish before issue', async () => {
   const { unsavedDraftText } = await load<InvoiceScreenModule>('/src/billing/InvoiceScreen.tsx');
   assert.equal(unsavedDraftText([], false), null);
-  assert.equal(unsavedDraftText(['Tax rate', 'the new line'], false), 'Finish Tax rate, the new line first. Leave a field to save it; add or clear a typed new line.');
+  assert.equal(unsavedDraftText(['Tax rate', 'the new line'], false), 'Finish Tax rate, the new line first.');
   assert.match(unsavedDraftText(['a line amount', 'a line amount'], false) ?? '', /^Finish a line amount first/);
   assert.match(unsavedDraftText([], true) ?? '', /^Fix the edit that was not saved first/);
 });

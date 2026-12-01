@@ -205,7 +205,7 @@ export function FieldNote({ field }: { field: DraftField }) {
   return (
     <span className={field.error ? 'field-error' : 'field-pending'} role={field.error ? 'alert' : undefined}>
       {field.error ?? 'Not applied yet.'}{' '}
-      <button type="button" className="field-revert" onMouseDown={(event) => event.preventDefault()} onClick={field.discard}>
+      <button type="button" className="link-button" onMouseDown={(event) => event.preventDefault()} onClick={field.discard}>
         Revert
       </button>
     </span>

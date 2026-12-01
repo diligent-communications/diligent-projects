@@ -11,7 +11,8 @@
  * - Gives the cells inside it the one keyboard model (keys.ts, cells.tsx): Enter, Tab and the arrows save and move
  *   to the next cell you can change.
  * - Tells the host which row has focus, and when focus leaves both the sheet and the helper pane.
- * - Remakes the grid when the screen crosses 600 px, with that width's own layout.
+ * - Remakes the grid when the screen crosses 600 px, with that width's own layout, and when the room a growing column
+ *   can take changes (the helper pane opening or closing, a wider window).
  * - Remembers the layout on this device only (src/grid/layout.ts). Reset layout is the grid's own control.
  * - If the grid script is missing or does not mount within five seconds, the rows are a plain read-only list with
  *   one alert and Reload.
@@ -20,7 +21,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { SheetKeysContext, type SheetKeys } from './cells.tsx';
 import { moveTarget } from './keys.ts';
-import { defaultView, layoutStore, type KeyValueStore, type LayoutMode, type NarrowShape, type SheetColumn } from './layout.ts';
+import { defaultView, grownColumns, layoutStore, type KeyValueStore, type LayoutMode, type NarrowShape, type SheetColumn } from './layout.ts';
 
 export type { SheetColumn } from './layout.ts';
 
@@ -262,11 +263,31 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
     };
   }, [state]);
 
-  const shape = useMemo(() => JSON.stringify(columns.map((column) => [column.key, column.title, column.type, column.width, column.sortable ?? true])), [columns]);
+  // The sheet's own width, for a column that grows into spare room. Only a wide screen grows a column.
+  const [room, setRoom] = useState(0);
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root || typeof ResizeObserver === 'undefined') return undefined;
+    // A sheet that is out of sight (width 0) keeps the width it last had.
+    const measure = () => {
+      if (root.clientWidth > 0) setRoom(root.clientWidth);
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(root);
+    measure();
+    return () => observer.disconnect();
+  }, []);
+  const sized = mode === 'wide' && room > 0 ? grownColumns(columns, room) : columns;
+  const sizedRef = useRef(sized);
+  sizedRef.current = sized;
+  const shape = useMemo(() => JSON.stringify(sized.map((column) => [column.key, column.title, column.type, column.width, column.sortable ?? true])), [sized]);
 
   // Make the grid for this screen width; take it down when the width crosses 600 px, the columns change or the
   // screen closes.
+  // A wide sheet waits for its first measured width, so it is made once at its grown widths.
+  const measuring = mode === 'wide' && room === 0 && typeof ResizeObserver !== 'undefined';
   useEffect(() => {
+    if (measuring) return undefined;
     let ended = false;
     let made: GridInstance | null = null;
     const deadline = Date.now() + GRID_START_LIMIT;
@@ -275,16 +296,16 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
       let mounted = false;
       try {
         if (await gridScript(deadline) && !ended && rootRef.current) {
-          const room = rootRef.current.clientWidth || document.documentElement.clientWidth;
+          const width = rootRef.current.clientWidth || document.documentElement.clientWidth;
           made = window.DilliGrid!.create(document, {
             table,
             presentation: true,
             root: rootRef.current,
             sections: [{ name: SECTION, placeholder: empty }],
             // The grid floors a column at 80 px unless it is told otherwise; a narrower column keeps its own width.
-            columns: columns.map((column) => ({ key: column.key, title: column.title, type: column.type, width: column.width, minWidth: Math.min(80, column.width), ...(column.sortable === false ? { sortable: false } : {}) })),
+            columns: sizedRef.current.map((column) => ({ key: column.key, title: column.title, type: column.type, width: column.width, minWidth: Math.min(80, column.width), ...(column.sortable === false ? { sortable: false } : {}) })),
             groups: [],
-            defaultView: defaultView(mode, room, columns, narrow),
+            defaultView: defaultView(mode, width, sizedRef.current, narrow),
             savedLayout: layoutStore(deviceStorage(), table, mode, columns),
             rowNoun,
             maxHeight: 'none',
@@ -325,8 +346,9 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
         // Already ended.
       }
     };
-    // `columns` and `narrow` are read through `shape`; a new array with the same columns does not remake the grid.
-  }, [mode, table, shape, rowNoun, empty]);
+    // `columns`, their grown widths and `narrow` are read through `shape`; a new array with the same columns does not
+    // remake the grid.
+  }, [mode, table, shape, rowNoun, empty, measuring]);
 
   // Hand the grid its rows when the rows, their order or classes change, or a value a column sorts by. Everything
   // else a cell shows changes through React alone.

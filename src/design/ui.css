@@ -45,6 +45,67 @@
 
 /* ---------------------------------------------------------------- the frame */
 
+/*
+ * The older colour names the areas still use, each pointing at a token. Light and dark follow the system setting.
+ * On paper (.invoice-face, .packet-sheet, .draw-packet) projects.css gives them their light values.
+ */
+:root {
+  --ink: var(--fgColor-default);
+  --muted: var(--fgColor-muted);
+  --paper: var(--bgColor-default);
+  --surface: var(--bgColor-default);
+  --line: var(--borderColor-default);
+  --band: var(--bgColor-muted);
+  --select: var(--control-bgColor-active);
+  --override: var(--fgColor-danger);
+  --override-surface: var(--bgColor-danger-muted);
+  font-family: var(--fontStack-system);
+  font-size: 16px;
+}
+
+* { box-sizing: border-box; }
+
+html, body, #root {
+  margin: 0;
+  min-height: 100%;
+  background: var(--paper);
+  color: var(--ink);
+}
+
+/* Every screen's page inside the shell: the 16 px gutter, 10 px on a phone. A sheet takes the full width. */
+.estimate-app {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 16px;
+}
+
+@media (max-width: 700px) {
+  .estimate-app { padding: 10px; }
+}
+
+/* A field's own refusal, and a value typed but not applied yet. */
+.field-error {
+  margin: 0;
+  color: var(--fgColor-danger);
+  font-size: 0.85rem;
+}
+
+.field-pending {
+  margin: 0;
+  color: var(--fgColor-default);
+  font-size: 0.85rem;
+  font-weight: var(--base-text-weight-semibold);
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 /* The page scrolls in the room above the status footer, so the footer never covers a row or a control. */
 html:has(.app-shell),
 html:has(.app-shell) body {
@@ -337,6 +398,94 @@ a.job-tab:hover {
   margin-left: auto;
 }
 
+/* The slot a screen draws its own header line into, and the facts and actions after the name: both lay out as part
+   of the header line itself. More is for a phone only. */
+.view-head-slot,
+.view-tail {
+  display: contents;
+}
+
+.view-head .view-more {
+  display: none;
+}
+
+/* On a phone the header line stays one line: the way back, the name, the main action and More. The facts and the
+   other actions open from the foot of the screen under More. */
+@media (max-width: 600px) {
+  .view-head {
+    flex-wrap: nowrap;
+    gap: var(--base-size-8);
+    padding: 0 var(--base-size-8) 0 var(--base-size-4);
+  }
+
+  .view-head h1 {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .view-head .back span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .view-head:has(.view-meta, .view-actions > :not(.button-main)) .view-more {
+    display: inline-flex;
+    order: 2;
+    flex: none;
+  }
+
+  .view-tail:not([data-open]) .view-meta,
+  .view-tail:not([data-open]) .view-actions > :not(.button-main) {
+    display: none;
+  }
+
+  .view-tail:not([data-open]) .view-actions {
+    order: 1;
+    flex: none;
+    flex-wrap: nowrap;
+  }
+
+  .view-tail[data-open] {
+    position: fixed;
+    right: 0;
+    bottom: calc(var(--status-room) + var(--borderWidth-thin) + env(safe-area-inset-bottom));
+    left: 0;
+    z-index: 35;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--base-size-12);
+    max-height: 75dvh;
+    overflow-y: auto;
+    padding: var(--base-size-16);
+    border-top: var(--borderWidth-thin) solid var(--borderColor-default);
+    border-radius: var(--borderRadius-large) var(--borderRadius-large) 0 0;
+    background: var(--bgColor-default);
+    box-shadow: var(--shadow-floating-large);
+  }
+
+  .view-tail[data-open] .view-meta {
+    font-size: var(--base-text-size-sm);
+  }
+
+  .view-tail[data-open] .view-actions {
+    flex-direction: column;
+    align-items: stretch;
+    margin-left: 0;
+  }
+
+  .view-tail[data-open] .view-actions > * {
+    width: 100%;
+  }
+}
+
 /* A picker in the header line's facts (such as the Draw), and a compact figure that opens its detail. */
 .view-select {
   box-sizing: border-box;
@@ -452,6 +601,33 @@ a.job-tab:hover {
   border-color: var(--borderColor-accent-emphasis);
   background: var(--bgColor-accent-muted);
   color: var(--fgColor-accent);
+  font-weight: var(--base-text-weight-semibold);
+}
+
+/* One choice of a few, such as Sheet or Calendar: joined buttons, the chosen one pressed. */
+.segmented {
+  display: inline-flex;
+}
+
+.segmented .button {
+  border-radius: 0;
+}
+
+.segmented .button:first-child {
+  border-radius: var(--borderRadius-medium) 0 0 var(--borderRadius-medium);
+}
+
+.segmented .button:last-child {
+  border-radius: 0 var(--borderRadius-medium) var(--borderRadius-medium) 0;
+}
+
+.segmented .button + .button {
+  margin-left: calc(var(--borderWidth-thin) * -1);
+}
+
+.segmented .button[aria-pressed="true"] {
+  position: relative;
+  z-index: 1;
 }
 
 .button:disabled {
@@ -484,14 +660,45 @@ a.job-tab:hover {
   color: var(--fgColor-default);
 }
 
-.button-quiet {
-  border-color: transparent;
-  background: transparent;
-  color: var(--fgColor-accent);
+.button-danger {
+  border-color: var(--borderColor-danger-emphasis);
+  color: var(--fgColor-danger);
+  font-weight: var(--base-text-weight-semibold);
 }
 
-.button-quiet:hover {
-  background: var(--bgColor-accent-muted);
+.button-danger:hover {
+  background: var(--bgColor-danger-muted);
+}
+
+/* A link in the page, and an action that reads as one inside a line of words (Revert, Reload, Put it back). */
+.app-main a:not([class]),
+.link-text {
+  color: var(--fgColor-accent);
+  text-decoration: none;
+}
+
+.link-button,
+.cell-message-revert {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--fgColor-accent);
+  font: inherit;
+  font-weight: var(--base-text-weight-semibold);
+  cursor: pointer;
+}
+
+.app-main a:not([class]):hover,
+.link-text:hover,
+.link-button:hover,
+.cell-message-revert:hover {
+  text-decoration: underline;
+}
+
+.link-button:disabled,
+.cell-message-revert:disabled {
+  cursor: default;
+  opacity: 0.6;
 }
 
 @media (min-width: 601px) and (pointer: fine) {
@@ -512,6 +719,158 @@ a.job-tab:hover {
     min-height: var(--control-small-size);
     padding: 0 var(--base-size-8);
     font-size: var(--base-text-size-xs);
+  }
+}
+
+/* ------------------------------------------------------------ alert strips */
+
+/* A line under the header that needs a look or a choice: its words, then its buttons. Danger for a refusal or a
+   failure, attention for something waiting. */
+.alert-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--base-size-8) var(--base-size-12);
+  margin: 0 0 var(--base-size-8);
+  padding: var(--base-size-8) var(--base-size-12);
+  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border-radius: var(--borderRadius-medium);
+  background: var(--bgColor-muted);
+  color: var(--fgColor-default);
+  font-family: var(--fontStack-system);
+  font-size: var(--base-text-size-sm);
+  overflow-wrap: anywhere;
+}
+
+.alert-strip > span {
+  flex: 1 1 16rem;
+  min-width: 0;
+}
+
+.alert-strip.is-danger {
+  border-color: var(--borderColor-danger-emphasis);
+  background: var(--bgColor-danger-muted);
+  color: var(--fgColor-danger);
+  font-weight: var(--base-text-weight-semibold);
+}
+
+.alert-strip.is-attention {
+  border-color: var(--borderColor-attention-emphasis);
+  background: var(--bgColor-attention-muted);
+}
+
+/* ------------------------------------------------------ loading and empty */
+
+/* Loading and empty: a quiet line where the content goes. A failed read is the shared .sheet-alert with its Retry. */
+.page-state {
+  margin: 0;
+  padding: var(--base-size-8) 0;
+  color: var(--fgColor-muted);
+  font-family: var(--fontStack-system);
+  font-size: var(--base-text-size-sm);
+}
+
+.page-state p {
+  margin: 0;
+}
+
+/* ------------------------------------------------- rows of label and control */
+
+/* Settings and the Job page: rows of label and control under small headings, ruled, no boxes. On a phone the label
+   sits over its control. */
+.form-page {
+  display: grid;
+  max-width: 48rem;
+  font-family: var(--fontStack-system);
+  font-size: var(--base-text-size-sm);
+}
+
+.section-head {
+  margin: 0 0 var(--base-size-4);
+  padding-bottom: var(--base-size-4);
+  border-bottom: var(--borderWidth-thin) solid var(--borderColor-default);
+  color: var(--fgColor-muted);
+  font-size: var(--base-text-size-xs);
+  font-weight: var(--base-text-weight-semibold);
+}
+
+.form-page > .section-head {
+  margin-bottom: 0;
+}
+
+.form-page > .section-head:not(:first-child),
+.form-page > section + section {
+  margin-top: var(--base-size-24);
+}
+
+.form-page > section > .section-head {
+  margin-bottom: 0;
+}
+
+.form-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.form-row {
+  display: grid;
+  grid-template-columns: 10rem minmax(0, 1fr);
+  align-items: center;
+  gap: var(--base-size-4) var(--base-size-12);
+  min-height: var(--base-size-44);
+  padding: var(--base-size-4) 0;
+  border-bottom: var(--borderWidth-thin) solid var(--borderColor-muted);
+}
+
+.form-label {
+  color: var(--fgColor-muted);
+}
+
+/* A row's own refusal sits under its control. */
+.form-row > .field-error {
+  grid-column: 2;
+  margin: 0;
+}
+
+.form-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: var(--base-size-44);
+  padding: 0 var(--base-size-8);
+  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border-radius: var(--borderRadius-medium);
+  background: var(--bgColor-default);
+  color: var(--fgColor-default);
+  font: inherit;
+}
+
+.form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--base-size-8);
+  padding-top: var(--base-size-12);
+}
+
+@media (min-width: 601px) and (pointer: fine) {
+  .form-row {
+    min-height: calc(var(--base-size-20) * 2);
+  }
+
+  .form-input {
+    min-height: var(--control-medium-size);
+  }
+}
+
+@media (max-width: 600px) {
+  .form-row {
+    grid-template-columns: minmax(0, 1fr);
+    padding: var(--base-size-8) 0;
+  }
+
+  .form-row > .field-error {
+    grid-column: 1;
   }
 }
 
@@ -719,7 +1078,18 @@ a.job-tab:hover {
   margin-top: var(--base-size-16);
 }
 
-.helper-field select {
+/* A field in a pane: its small label over its box. Every pane's inputs, choices and longer text look the same. */
+.helper-field {
+  display: grid;
+  gap: var(--base-size-4);
+  color: var(--fgColor-muted);
+  font-size: var(--base-text-size-xs);
+  font-weight: var(--base-text-weight-semibold);
+}
+
+.helper-field input,
+.helper-field select,
+.helper-field textarea {
   box-sizing: border-box;
   width: 100%;
   min-height: var(--base-size-44);
@@ -731,6 +1101,18 @@ a.job-tab:hover {
   font: inherit;
   font-size: var(--base-text-size-sm);
   font-weight: var(--base-text-weight-normal);
+  font-variant-numeric: tabular-nums;
+}
+
+.helper-field textarea {
+  padding: var(--base-size-6) var(--base-size-8);
+  resize: vertical;
+}
+
+.helper-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--base-size-8);
 }
 
 .helper-check {
@@ -746,17 +1128,8 @@ a.job-tab:hover {
   margin: 0;
 }
 
-.field-revert {
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--fgColor-accent);
-  font: inherit;
-  font-weight: var(--base-text-weight-semibold);
-  cursor: pointer;
-}
-
 @media (min-width: 601px) and (pointer: fine) {
+  .helper-field input,
   .helper-field select {
     min-height: var(--control-medium-size);
   }

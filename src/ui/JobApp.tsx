@@ -576,8 +576,10 @@ export function JobApp() {
 
   // The job record's save state goes to the status footer, on every screen; it is no longer a line at the top.
   const onEstimateScreen = route.name === 'estimate';
+  // The job record's item shows on the screens that show that record: the Job page, Estimate and Preview.
+  const jobRecordOpen = route.name === 'job' || route.name === 'estimate' || route.name === 'preview';
   useEffect(() => {
-    if (!record) {
+    if (!record || !jobRecordOpen) {
       removeStatusItem('estimate');
       return;
     }
@@ -587,9 +589,9 @@ export function JobApp() {
   const stage = { hasEstimate: Boolean(record?.snapshot.draft), accepted: drawsStanding?.kind === 'accepted' };
   // Inside a job the header line names the job, with its customer beside it; its parts are the tabs under it.
   const inJob = route.name !== 'home' && route.name !== 'billing';
-  const jobMeta = inJob ? record?.snapshot.customerName || null : null;
-  const shell = (children: ReactNode, actions?: ReactNode, title: string | null = inJob ? jobId : areaTitle(route), meta: ReactNode = jobMeta) => (
-    <AppShell route={route} jobId={jobId} stage={stage} jobCount={knownJob ? 1 : 0} title={title} meta={meta} actions={actions}>
+  const customer = inJob ? record?.snapshot.customerName || null : null;
+  const shell = (children: ReactNode, actions?: ReactNode, title: string | null = inJob ? 'Job' : areaTitle(route), meta?: ReactNode) => (
+    <AppShell route={route} jobId={jobId} customer={customer} stage={stage} jobCount={knownJob ? 1 : 0} title={title} meta={meta} actions={actions}>
       {children}
     </AppShell>
   );
@@ -620,7 +622,7 @@ export function JobApp() {
         {jobs.length > 0 ? (
           <SheetGrid table="jobs" label="Jobs" columns={jobColumns} narrow={jobNarrow} rows={jobRows(jobs, () => void openJob())} rowNoun="jobs" empty="No jobs yet." />
         ) : (
-          <p className="jobs-empty">No jobs yet.</p>
+          <p className="page-state">No jobs yet.</p>
         )}
       </div>,
       jobs.length === 0 ? <button type="button" className="button button-main" onClick={() => void openJob()}>New job</button> : undefined,
@@ -671,16 +673,16 @@ export function JobApp() {
   const pinned = record.pinnedPreview;
   // Preview's header line: the packet's two views and Print. The revision shown is a label beside the job.
   const previewActions = onPreview && pinned ? (
-    <div className="preview-actions" role="group" aria-label="Preview">
-      <button type="button" className="button" aria-pressed={packetView === 'proposal'} onClick={() => setPacketView('proposal')}>Proposal</button>
-      <button type="button" className="button" aria-pressed={packetView === 'contract'} onClick={() => setPacketView('contract')}>Contract</button>
+    <>
+      <span className="segmented" role="group" aria-label="Preview">
+        <button type="button" className="button" aria-pressed={packetView === 'proposal'} onClick={() => setPacketView('proposal')}>Proposal</button>
+        <button type="button" className="button" aria-pressed={packetView === 'contract'} onClick={() => setPacketView('contract')}>Contract</button>
+      </span>
       <button type="button" className="button" onClick={() => window.print()}>Print</button>
-    </div>
+    </>
   ) : null;
   const previewMeta = (
     <>
-      {jobId}
-      {jobMeta ? <span>{jobMeta}</span> : null}
       {pinned ? (
         <span data-preview-status="" title={previewStatusText(record)}>
           Saved revision {pinned.revision}{canonicalJson(record.snapshot) !== canonicalJson(pinned.snapshot) ? ' · later edits not shown' : ''}
@@ -720,32 +722,32 @@ export function JobApp() {
           pinned ? (
             <PacketPreview packet={pinned.packet} view={packetView} />
           ) : (
-            <p className="preview-empty" data-preview-status="">{previewStatusText(record)}</p>
+            <p className="page-state" data-preview-status="">{previewStatusText(record)}</p>
           )
         ) : (
-          <div className="job-page">
-            <section className="job-section" aria-labelledby="job-customer">
-              <h2 id="job-customer" className="job-section-head">Customer</h2>
-              <div className="job-rows">
-                <label className="job-row">
-                  <span className="job-label">Name</span>
-                  <input className="job-input" aria-label="Customer name" maxLength={maxDetailLength} value={record.snapshot.customerName} onChange={updateDetail('customerName')} />
+          <div className="form-page job-page">
+            <section aria-labelledby="job-customer">
+              <h2 id="job-customer" className="section-head">Customer</h2>
+              <div className="form-rows">
+                <label className="form-row">
+                  <span className="form-label">Name</span>
+                  <input className="form-input" aria-label="Customer name" maxLength={maxDetailLength} value={record.snapshot.customerName} onChange={updateDetail('customerName')} />
                 </label>
-                <label className="job-row">
-                  <span className="job-label">Phone</span>
-                  <input className="job-input" aria-label="Customer phone" type="tel" maxLength={maxDetailLength} value={record.snapshot.customerPhone} onChange={updateDetail('customerPhone')} />
+                <label className="form-row">
+                  <span className="form-label">Phone</span>
+                  <input className="form-input" aria-label="Customer phone" type="tel" maxLength={maxDetailLength} value={record.snapshot.customerPhone} onChange={updateDetail('customerPhone')} />
                 </label>
-                <label className="job-row">
-                  <span className="job-label">Site address</span>
-                  <input className="job-input" aria-label="Site address" maxLength={maxDetailLength} value={record.snapshot.siteLabel} onChange={updateDetail('siteLabel')} />
+                <label className="form-row">
+                  <span className="form-label">Site address</span>
+                  <input className="form-input" aria-label="Site address" maxLength={maxDetailLength} value={record.snapshot.siteLabel} onChange={updateDetail('siteLabel')} />
                 </label>
               </div>
             </section>
-            <section className="job-section" aria-labelledby="job-documents">
-              <h2 id="job-documents" className="job-section-head">Plans and documents</h2>
-              <ul className="job-rows document-list">
+            <section aria-labelledby="job-documents">
+              <h2 id="job-documents" className="section-head">Plans and documents</h2>
+              <ul className="form-rows document-list">
                 {record.snapshot.documents.map((document) => (
-                  <li key={document.id} className="job-row document-row">
+                  <li key={document.id} className="form-row document-row">
                     <span className="job-file-name">{document.name}</span>
                     <span className="job-file-place">{documentPlace(record, document.id)}</span>
                     <span className="job-row-actions">
@@ -754,7 +756,7 @@ export function JobApp() {
                     </span>
                   </li>
                 ))}
-                <li className="job-row document-add">
+                <li className="form-row document-add">
                   <label className="button" aria-disabled={!ready || undefined}>
                     Add a file
                     <input className="visually-hidden" aria-label="Add a file" type="file" disabled={!ready} onChange={(event) => {
@@ -776,7 +778,7 @@ export function JobApp() {
       </div>
     </>,
     onEstimate ? estimateActions : onPreview ? previewActions : jobActions,
-    onEstimate ? 'Estimate' : onPreview ? 'Preview' : jobId,
-    onEstimate ? <>{jobId}{jobMeta ? <span>{jobMeta}</span> : null}</> : onPreview ? previewMeta : jobMeta,
+    onEstimate ? 'Estimate' : onPreview ? 'Preview' : 'Job',
+    onPreview ? previewMeta : undefined,
   );
 }
