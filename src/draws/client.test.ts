@@ -200,8 +200,21 @@ test('a typed change order add row makes the Draws footer Not saved, and Add or 
   assert.equal(changeOrderAddPending(cleared, null), null);
   assert.equal(drawsStatus({ sending: 0, error: null, pending: {} }).short, 'Saved');
 
+  const refused = changeOrderAddPending({ description: 'Side panel', amount: '' }, 'Enter an amount.');
+  assert.equal(refused, 'invalid');
+  const refusedPending = { [draftKey('change-order', drawId)]: refused! };
+  assert.equal(issueGate([], refusedPending).canIssue, false);
+  assert.equal(drawsStatus({ sending: 0, error: null, pending: refusedPending }).short, 'Not saved');
+  const reverted = { description: '', amount: '' };
+  assert.equal(changeOrderAddPending(reverted, null), null);
+  assert.equal(issueGate([], {}).canIssue, true);
+  assert.equal(drawsStatus({ sending: 0, error: null, pending: {} }).short, 'Saved');
+
   const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
+  const pane = readFileSync(new URL('./ChangeOrderPane.tsx', import.meta.url), 'utf8');
   assert.match(screen, /changeOrderAddPending\(changeOrders\.form, ownValue\(changeOrders\.errors, 'change-orders-add'\)/);
+  assert.match(pane, /function revertAdd\(\) \{\s*addIdentity\.current = null;\s*setForm\(\{ description: '', amount: '' \}\);\s*setProblem\(addKey, null\);\s*\}/);
+  assert.match(pane, /key === addKey \? controls\.revertAdd\(\) : controls\.setProblem\(key, null\)/);
 });
 
 test('review 3: writes run one at a time, a repeat of a running write is not sent twice, and the counter does not clear early', async () => {

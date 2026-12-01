@@ -37,7 +37,7 @@ test('confirmation only applies to its own order and while that order is eligibl
 
 test('change-order refusals produce a message underneath only their own sheet row', async () => {
   const { changeOrderMessageRow } = await vite.ssrLoadModule('/src/draws/ChangeOrderPane.tsx') as typeof import('./ChangeOrderPane.tsx');
-  const controls = { errors: { 'line:co-a': 'This order has already billed.', 'change-orders-add': 'Enter an amount.' }, setProblem: () => {} };
+  const controls = { errors: { 'line:co-a': 'This order has already billed.', 'change-orders-add': 'Enter an amount.' }, setProblem: () => {}, revertAdd: () => {} };
   assert.deepEqual(changeOrderMessageRow('line:co-b', controls), []);
   assert.deepEqual(changeOrderMessageRow('line:co-a', controls).map(({ key, fallback }) => [key, fallback]), [['line:co-a:change-order-message', 'This order has already billed.']]);
   assert.deepEqual(changeOrderMessageRow('change-orders-add', controls).map(({ key, fallback }) => [key, fallback]), [['change-orders-add:change-order-message', 'Enter an amount.']]);

@@ -28,6 +28,13 @@ export function useChangeOrderControls(apply: Apply) {
     setForm((current) => ({ ...current, [field]: value }));
     setProblem(addKey, null);
   };
+  // Revert on the add row drops the typed text and the refusal together. Clearing only the message
+  // would leave the row pending with nothing on screen to say why.
+  function revertAdd() {
+    addIdentity.current = null;
+    setForm({ description: '', amount: '' });
+    setProblem(addKey, null);
+  }
   async function add() {
     if (adding) return;
     setAdding(true);
@@ -50,18 +57,19 @@ export function useChangeOrderControls(apply: Apply) {
       setAdding(false);
     }
   }
-  return { apply, errors, setProblem, form, edit, add, adding };
+  return { apply, errors, setProblem, form, edit, add, adding, revertAdd };
 }
 
 type Controls = ReturnType<typeof useChangeOrderControls>;
 
-export function changeOrderMessageRow(key: string, controls: Pick<Controls, 'errors' | 'setProblem'>): SheetRow[] {
+export function changeOrderMessageRow(key: string, controls: Pick<Controls, 'errors' | 'setProblem' | 'revertAdd'>): SheetRow[] {
   const problem = ownValue(controls.errors, key);
+  const revert = () => (key === addKey ? controls.revertAdd() : controls.setProblem(key, null));
   return problem ? [{
     key: `${key}:change-order-message`,
     className: 'row-message is-refused',
     values: {},
-    cells: { item: <div className="cell cell-main"><CellMessage onRevert={() => controls.setProblem(key, null)}>{problem}</CellMessage></div> },
+    cells: { item: <div className="cell cell-main"><CellMessage onRevert={revert}>{problem}</CellMessage></div> },
     fallback: problem,
   }] : [];
 }
