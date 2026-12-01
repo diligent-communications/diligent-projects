@@ -1,0 +1,102 @@
+import { operationRequestFor, reloadRequestFor, resultFromOperationAnswer, stateFromReadAnswer, type CommandResult } from './client.ts';
+import { callDrawsOperation } from './http-transport.ts';
+import { messageForCode } from './model.ts';
+import {
+  adoptNewerServer, applyAccepted, applyRefused, applyStale, applyUnknown, canRunOnline, markSending, nextSend,
+  type DrawsBase, type DrawsSend, type LocalDraws,
+} from './offline-draft.ts';
+
+export type DrawsTransport = {
+  send: (request: DrawsSend) => Promise<CommandResult>;
+  /** A failed read rejects, leaving the last confirmed copy on the device. */
+  read: (jobId: string) => Promise<DrawsBase>;
+};
+
+type Access = { get: () => LocalDraws; set: (record: LocalDraws) => void };
+type SyncStep = 'idle' | 'sent' | 'checked' | 'unknown' | 'unreachable';
+
+/**
+ * Perform one write or finish reading a competing save. The driver persists `set` synchronously,
+ * coordinates tabs and schedules retries. An unknown write is resolved by the server's idempotent
+ * replay before anything else is sent, even if the server has moved on since that write.
+ */
+export async function syncDrawsOnce(
+  access: Access,
+  transport: DrawsTransport,
+  options: { retryScheduled: boolean; now?: () => number },
+): Promise<SyncStep> {
+  const current = access.get();
+  if (current.saveState === 'conflict' && !current.conflict) {
+    return readCompetingSave(access, transport, current, options.retryScheduled);
+  }
+  const request = nextSend(current);
+  if (!request) return 'idle';
+  const sending = markSending(current, options.now?.());
+  access.set(sending);
+
+  let answer: CommandResult;
+  try {
+    answer = await transport.send(request);
+  } catch {
+    answer = { ok: false, code: 'server_unreachable' };
+  }
+  const latest = access.get();
+  if (latest.jobId !== request.jobId || latest.saveState !== 'sending'
+      || latest.queue[0]?.requestId !== request.requestId || latest.sendingAt !== sending.sendingAt) return 'idle';
+
+  if (answer.ok && answer.requestId === request.requestId && answer.book.jobId === request.jobId
+      && typeof answer.revision === 'number' && Number.isSafeInteger(answer.revision) && answer.revision > request.baseRevision) {
+    const accepted = applyAccepted(latest, request.requestId, { book: answer.book, revision: answer.revision, invoices: latest.base.invoices });
+    if ((answer.latestRevision ?? answer.revision) > answer.revision) {
+      const next: LocalDraws = canRunOnline(accepted) ? accepted : { ...accepted, saveState: 'conflict' };
+      access.set(next);
+      return readCompetingSave(access, transport, next, options.retryScheduled);
+    }
+    access.set(accepted);
+    return 'sent';
+  }
+  if (answer.ok || answer.code === 'server_unreachable' || answer.code === 'store_damaged') {
+    access.set(applyUnknown(latest, request.requestId, options.retryScheduled));
+    return 'unknown';
+  }
+  if (answer.code === 'stale_base_revision') {
+    const waiting = applyStale(latest, request.requestId);
+    access.set(waiting);
+    return readCompetingSave(access, transport, waiting, options.retryScheduled);
+  }
+  access.set(applyRefused(latest, request.requestId, { code: answer.code, message: answer.message ?? messageForCode(answer.code) }));
+  return 'sent';
+}
+
+async function readCompetingSave(access: Access, transport: DrawsTransport, expected: LocalDraws, retryScheduled: boolean): Promise<SyncStep> {
+  let server: DrawsBase | null;
+  try {
+    server = await transport.read(expected.jobId);
+  } catch {
+    server = null;
+  }
+  const latest = access.get();
+  if (latest.jobId !== expected.jobId || latest.base.revision !== expected.base.revision || latest.saveState !== expected.saveState
+      || latest.queue[0]?.requestId !== expected.queue[0]?.requestId || latest.conflict !== null) return 'idle';
+  if (!server || server.book.jobId !== latest.jobId || server.revision <= latest.base.revision) {
+    if (latest.saveState === 'conflict' && latest.retryScheduled !== retryScheduled) access.set({ ...latest, retryScheduled });
+    return 'unreachable';
+  }
+  access.set(adoptNewerServer(latest, server));
+  return 'checked';
+}
+
+export function drawsDraftTransport(fetcher?: typeof fetch): DrawsTransport {
+  return {
+    async send(request) {
+      const { name, input } = operationRequestFor(request.jobId, request);
+      return resultFromOperationAnswer(await callDrawsOperation(name, input, fetcher));
+    },
+    async read(jobId) {
+      const { name, input } = reloadRequestFor(jobId);
+      const state = stateFromReadAnswer(await callDrawsOperation(name, input, fetcher));
+      if (!state || state.revision === null || !Number.isSafeInteger(state.revision)) throw new Error('The saved Draw book could not be read.');
+      return { book: state.book, revision: state.revision, invoices: state.invoices ?? {} };
+    },
+  };
+}
