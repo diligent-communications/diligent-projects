@@ -21,7 +21,7 @@ function ResolutionStrip({ record, check, change }: {
   const [confirm, setConfirm] = useState<'send' | 'drop' | 'saved' | null>(null);
   const { conflict, refusal } = record;
   if (record.saveState === 'conflict' && !conflict) {
-    return <section className="sync-panel is-conflict draws-sync" aria-label="Draws have two versions">
+    return <section className="sync-panel is-conflict draws-sync no-print" aria-label="Draws have two versions">
       <p className="sync-title">A revision was saved elsewhere. Reconnect to see the saved copy.</p>
       <button type="button" className="button" onClick={check}>Check now</button>
     </section>;
@@ -33,7 +33,7 @@ function ResolutionStrip({ record, check, change }: {
   const drop = confirm === 'drop';
   const action = send ? 'Send my edits' : drop ? 'Drop this edit' : 'Use saved copy';
   return (
-    <section className={`sync-panel draws-sync ${conflict ? 'is-conflict' : 'is-refused'}`} aria-label={conflict ? 'Draws have two versions' : 'Draws edit refused'}>
+    <section className={`sync-panel draws-sync no-print ${conflict ? 'is-conflict' : 'is-refused'}`} aria-label={conflict ? 'Draws have two versions' : 'Draws edit refused'}>
       <p className="sync-title" role="status">
         {conflict
           ? `Revision ${conflict.serverRevision} was saved elsewhere while this device had unsent edits.${differences.length ? '' : ' The two copies show the same values.'}`
