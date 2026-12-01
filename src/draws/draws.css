@@ -37,7 +37,8 @@
 .draws-screen *::before,
 .draws-screen *::after { box-sizing: border-box; }
 
-.draws-screen h2:not(.section-head) { margin: 0 0 var(--base-size-8); font-size: var(--base-text-size-sm); font-weight: var(--base-text-weight-semibold); }
+/* The invoice face owns its title. This screen's heading size must not shrink INVOICE when the face is printed from Draws. :where keeps this rule no more specific than before, so the packet's own h2 still wins. */
+.draws-screen h2:not(.section-head):where(:not(.invoice-ident h2)) { margin: 0 0 var(--base-size-8); font-size: var(--base-text-size-sm); font-weight: var(--base-text-weight-semibold); }
 
 .draws-screen .draws-eyebrow,
 .draws-screen .draws-meta {
@@ -289,7 +290,9 @@
 }
 
 .draws-screen .draws-table thead th { background: var(--d-band); color: var(--d-muted); font-size: 0.78rem; font-weight: 650; }
-.draws-screen .draws-table thead th.draws-num { text-align: right; }
+/* The table aligns every cell left, which beats .draws-num. Money cells use the same right edge as their headings and stay on one line. */
+.draws-screen .draws-table thead th.draws-num,
+.draws-screen .packet-lines td.draws-num { text-align: right; white-space: nowrap; }
 .draws-screen .draws-table .draws-category-row th { background: var(--d-band); font-size: 0.82rem; font-weight: 700; }
 .draws-screen .packet-lines .col-item { width: 36%; }
 .draws-screen .packet-lines tfoot th,

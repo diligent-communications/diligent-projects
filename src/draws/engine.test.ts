@@ -540,6 +540,25 @@ test('money values never break mid-number, at any width', () => {
   assert.doesNotMatch(css, /draws-num(?! small)[^{,]*\{[^}]*overflow-wrap: anywhere/);
 });
 
+test('packet money cells share the right edge of their headings and do not wrap', () => {
+  const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'draws.css'), 'utf8');
+  // The table's left align is more specific than .draws-num, so the packet's money cells need their own right-align.
+  const rule = css.match(/\.draws-screen \.draws-table thead th\.draws-num,\s*\.draws-screen \.packet-lines td\.draws-num \{[^}]*\}/);
+  assert.ok(rule, 'headings and packet money cells share one alignment rule');
+  assert.match(rule[0], /text-align: right/);
+  assert.match(rule[0], /white-space: nowrap/);
+  // A stacked phone row may left-align a cell, and only on a screen, so print keeps the shared right edge.
+  const left = css.match(/\.draws-line-row td\.draws-num \{[^}]*text-align: left[^}]*\}/);
+  assert.ok(left, 'the phone row still names its left align');
+  const before = css.slice(0, css.indexOf(left[0]));
+  assert.match(before.slice(before.lastIndexOf('@media')), /@media screen and \(max-width: 900px\)/);
+});
+
+test('the Draws heading size leaves the invoice title to the invoice face', () => {
+  const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'draws.css'), 'utf8');
+  assert.match(css, /\.draws-screen h2:not\(\.section-head\):where\(:not\(\.invoice-ident h2\)\) \{[^}]*font-size: var\(--base-text-size-sm\)/);
+});
+
 test('printed packets hide live data and keep the desktop table', () => {
   const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'draws.css'), 'utf8');
   const print = css.slice(css.indexOf('@media print'));
