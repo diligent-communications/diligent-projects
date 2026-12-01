@@ -7,7 +7,7 @@
  */
 import { billDocumentFromReadAnswer, operationRequestFor, readBillDocumentRequestFor, readChangeOrderDocumentRequestFor, reloadRequestFor, resultFromOperationAnswer, stateFromReadAnswer, type BillDocumentBytes, type CommandHandler, type ScreenState } from './client.ts';
 import type { Customer } from '../billing/model.ts';
-import type { InvoiceRow, Reprint } from '../billing/http-transport.ts';
+import { readBilling, type InvoiceRow, type Reprint, type SettingsView } from '../billing/http-transport.ts';
 import type { EstimateDraft } from '../estimate/model.ts';
 import type { Packet } from '../jobs/packet.ts';
 import type { DrawBook, DrawPricing, EstimateLockEvent } from './model.ts';
@@ -110,6 +110,7 @@ export type BillToChoice = { customers: Customer[]; defaultCustomerId: string | 
 
 export type DrawsBillingReads = {
   readBillTo: () => Promise<{ ok: true; value: BillToChoice } | { ok: false; message: string }>;
+  readSettings: () => ReturnType<typeof readBilling<SettingsView>>;
   readInvoice: (invoiceId: string) => Promise<{ ok: true; value: Reprint } | { ok: false; message: string }>;
 };
 
@@ -119,7 +120,7 @@ export function previousBillTo(rows: readonly Pick<InvoiceRow, 'kind' | 'custome
   return named.at(-1)?.customerId ?? null;
 }
 
-/** The Billing reads the Draws screen needs, through the same catalog (`billing.list_customers`, `list_invoices`, `reprint_invoice`). */
+/** The Billing reads for Bill to, draft waiver previews and frozen invoice reprints. */
 export function drawsBillingReads(jobId: string, fetcher?: typeof fetch): DrawsBillingReads {
   return {
     async readBillTo() {
@@ -134,6 +135,7 @@ export function drawsBillingReads(jobId: string, fetcher?: typeof fetch): DrawsB
       const previous = previousBillTo(rows);
       return { ok: true, value: { customers: list, defaultCustomerId: previous && list.some((item) => item.customerId === previous) ? previous : null } };
     },
+    readSettings: () => readBilling<SettingsView>('get_settings', {}, fetcher),
     async readInvoice(invoiceId) {
       const answer = await callDrawsOperation('billing.reprint_invoice', { invoiceId }, fetcher);
       return answer.ok ? { ok: true, value: answer.result as Reprint } : { ok: false, message: answer.error.message };

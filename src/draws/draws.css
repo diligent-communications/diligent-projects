@@ -190,6 +190,9 @@
 
 .draws-screen .issue-row { display: grid; gap: var(--base-size-8); margin-top: var(--base-size-12); justify-items: start; }
 .draws-screen .issue-blockers { margin: 0; padding-left: var(--base-size-16); color: var(--d-red); }
+.draws-screen .draw-draft-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--base-size-8); }
+.draws-screen .draw-waiver-kind { display: block; }
+.draws-screen .draws-draft-waiver { margin-top: var(--base-size-16); }
 
 .draws-screen .draws-field {
   display: grid;
