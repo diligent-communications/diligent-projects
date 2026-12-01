@@ -7,14 +7,15 @@ import {
   baseRevisionField, idPattern, jobIdField, readJobOrThrow, writeFields,
   type FieldSchema, type OperationContext, type OperationDefinition, type Workflow,
 } from './catalog.ts';
-import { decodeBillDocument, DrawsRefusal, revisionedWrite, storeBillBytes, type DrawsContext } from './draws-operations.ts';
+import { decodeBillDocument, DrawsRefusal, readAcceptedEstimatePacket, revisionedWrite, storeBillBytes, type DrawsContext } from './draws-operations.ts';
 import { drawsStoreFor, sha256Bytes, type DrawsRecord } from './draws-store.ts';
 import { estimateLockState } from './estimate-lock.ts';
 
 function acceptedEstimate(context: OperationContext, record: DrawsRecord | null, jobId: string): ContractAcceptance {
   const job = readJobOrThrow(context.store, jobId);
   const { acceptedRevision, locked } = estimateLockState(context.store, record, job);
-  return { acceptedRevision, locked, packetDigest: null };
+  const frozen = readAcceptedEstimatePacket(record?.book ?? null, acceptedRevision);
+  return { acceptedRevision, locked, packetDigest: frozen?.packet.digest ?? null };
 }
 
 function readOperation(
