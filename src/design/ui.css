@@ -121,6 +121,11 @@ html:has(.app-shell) body {
   color: var(--fgColor-default);
 }
 
+@media (max-width: 600px) {
+  /* Draws measures its two-column grid before the populated sheet makes the shell scroll. */
+  .app-shell:has(.draws-screen) { scrollbar-gutter: stable; }
+}
+
 .app-main {
   min-width: 0;
   padding-bottom: var(--base-size-32);

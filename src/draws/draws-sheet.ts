@@ -6,7 +6,7 @@
  */
 import type { SheetColumn } from '../grid/layout.ts';
 import type { DrawHelperRow, ProfitStatus } from './engine.ts';
-import type { ContingencyRow, DrawBook } from './model.ts';
+import type { ChangeOrder, ContingencyRow, DrawBook } from './model.ts';
 import { groupLinesForPacket } from './packet.ts';
 
 /**
@@ -42,7 +42,9 @@ export type DrawTotalsRow = { approvedCents: number; priorCents: number; thisDra
 export type DrawSheetRow =
   | { kind: 'band'; key: string; className: 'row-band-category'; name: string }
   | { kind: 'line'; key: string; className: string; line: DrawHelperRow }
-  | { kind: 'total'; key: 'total'; className: 'row-total'; label: string; totals: DrawTotalsRow }
+  | { kind: 'total'; key: 'total' | 'change-orders-total'; className: 'row-total'; label: string; totals: DrawTotalsRow }
+  | { kind: 'change-order-draft'; key: string; className: 'draws-line'; order: ChangeOrder }
+  | { kind: 'change-order-add'; key: 'change-orders-add'; className: 'draws-contingency-add' }
   | { kind: 'contingency'; key: string; className: 'draws-contingency-row'; row: ContingencyRow; lineLabel: string | null }
   | { kind: 'add'; key: 'contingency-add'; className: 'draws-contingency-add' };
 
@@ -70,16 +72,34 @@ export function drawLineTotals(lines: readonly DrawHelperRow[]): DrawTotalsRow {
  * line stays plain. The totals row sums the fixed-price lines only, so it sits under them, before Contingency.
  * The add row is there only while the Draw can still change.
  */
-export function drawSheetRows(book: Pick<DrawBook, 'categories' | 'lines' | 'contingency'>, lines: readonly DrawHelperRow[], contingencyRows: readonly ContingencyRow[], editable: boolean): DrawSheetRow[] {
+export function drawSheetRows(book: Pick<DrawBook, 'categories' | 'lines' | 'contingency' | 'changeOrders'>, lines: readonly DrawHelperRow[], contingencyRows: readonly ContingencyRow[], editable: boolean): DrawSheetRow[] {
   const sheet: DrawSheetRow[] = [];
-  for (const group of groupLinesForPacket(book, [...lines])) {
+  const bidLines = lines.filter((line) => !line.changeOrderId);
+  const lineRow = (line: DrawHelperRow): DrawSheetRow => {
+    const tone = line.status.tone === 'gray' ? '' : ` tone-${line.status.tone}`;
+    return { kind: 'line', key: lineKey(line.lineId), className: `draws-line${tone}${line.done ? ' is-closed' : ''}`, line };
+  };
+  for (const group of groupLinesForPacket(book, bidLines)) {
     sheet.push({ kind: 'band', key: `band:${group.categoryId}`, className: 'row-band-category', name: group.heading });
-    for (const line of group.lines) {
-      const tone = line.status.tone === 'gray' ? '' : ` tone-${line.status.tone}`;
-      sheet.push({ kind: 'line', key: lineKey(line.lineId), className: `draws-line${tone}${line.done ? ' is-closed' : ''}`, line });
-    }
+    sheet.push(...group.lines.map(lineRow));
   }
-  sheet.push({ kind: 'total', key: 'total', className: 'row-total', label: 'Lines total', totals: drawLineTotals(lines) });
+  sheet.push({ kind: 'total', key: 'total', className: 'row-total', label: 'Lines total', totals: drawLineTotals(bidLines) });
+  const orderLines = new Map(lines.filter((line) => line.changeOrderId).map((line) => [line.changeOrderId, line]));
+  const orders = book.changeOrders ?? [];
+  const approved = orders.flatMap((order) => {
+    const line = orderLines.get(order.changeOrderId);
+    return order.status === 'approved' && line ? [{ number: order.number, line }] : [];
+  }).sort((a, b) => a.number - b.number).map(({ line }) => line);
+  const drafts = orders.filter((order) => order.status === 'draft');
+  if (editable || approved.length || drafts.length) {
+    sheet.push({ kind: 'band', key: 'band:change-orders', className: 'row-band-category', name: 'Change orders' });
+    sheet.push(...approved.map(lineRow));
+    for (const order of drafts) {
+      sheet.push({ kind: 'change-order-draft', key: lineKey(order.changeOrderId), className: 'draws-line', order });
+    }
+    if (editable) sheet.push({ kind: 'change-order-add', key: 'change-orders-add', className: 'draws-contingency-add' });
+    sheet.push({ kind: 'total', key: 'change-orders-total', className: 'row-total', label: 'Change orders total', totals: drawLineTotals(approved) });
+  }
   sheet.push({ kind: 'band', key: 'band:contingency', className: 'row-band-category', name: book.contingency.label });
   for (const row of contingencyRows) {
     const line = row.attributedLineId ? book.lines.find((item) => item.lineId === row.attributedLineId) : undefined;

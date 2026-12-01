@@ -42,6 +42,7 @@ export function DrawsRoute({ jobId, standing, onReload, drawId = null }: { jobId
       onCommand={hooks.onCommand}
       onReload={hooks.onReload}
       onReadBillDocument={hooks.onReadBillDocument}
+      onReadChangeOrderDocument={hooks.onReadChangeOrderDocument}
     />
   );
 }
