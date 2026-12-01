@@ -15,11 +15,23 @@ import { readDrawsStanding, type DrawsStanding } from '../draws/http-transport';
 import { PacketPreview } from './PacketPreview';
 import { AppBar, billingViewFromParts, type BillingView } from '../billing/BillingChrome';
 import { BillingRoute } from '../billing/BillingRoute';
+import { useDocumentTitle } from './document-title';
+
 
 const template = freezeTemplate(templateData as EstimateTemplate);
 const jobId = 'SYN-JOB-1';
 
-type Route = { name: 'home' } | { name: 'job' } | { name: 'estimate' } | { name: 'preview' } | { name: 'schedule' } | { name: 'draws' } | { name: 'billing'; view: BillingView };
+type Route = { name: 'home' } | { name: 'job' } | { name: 'estimate' } | { name: 'preview' } | { name: 'schedule' } | { name: 'draws'; drawId: string | null } | { name: 'billing'; view: BillingView };
+
+const routeTitles: Record<Route['name'], string> = {
+  home: 'Jobs',
+  job: `Job ${jobId}`,
+  estimate: `Estimate ${jobId}`,
+  preview: `Estimate ${jobId}`,
+  schedule: `Schedule ${jobId}`,
+  draws: `Draws ${jobId}`,
+  billing: 'Billing',
+};
 
 function routeFromHash(): Route {
   const parts = window.location.hash.replace(/^#/, '').split('/').filter(Boolean);
@@ -28,7 +40,7 @@ function routeFromHash(): Route {
   if (parts[0] === 'job' && parts[1] === jobId && parts[2] === 'estimate') return { name: 'estimate' };
   if (parts[0] === 'job' && parts[1] === jobId && parts[2] === 'preview') return { name: 'preview' };
   if (parts[0] === 'job' && parts[1] === jobId && parts[2] === 'schedule') return { name: 'schedule' };
-  if (parts[0] === 'job' && parts[1] === jobId && parts[2] === 'draws') return { name: 'draws' };
+  if (parts[0] === 'job' && parts[1] === jobId && parts[2] === 'draws') return { name: 'draws', drawId: parts[3] ? decodeURIComponent(parts[3]) : null };
   if (parts[0] === 'job' && parts[1] === jobId) return { name: 'job' };
   return { name: 'home' };
 }
@@ -76,6 +88,8 @@ function documentPlace(record: LocalRecord, documentId: string) {
 
 export function JobApp() {
   const [route, setRoute] = useState<Route>(() => routeFromHash());
+  // The tab title (and the default Save as PDF name) names the screen; a screen showing a document names it more exactly.
+  useDocumentTitle(routeTitles[route.name], 0);
   // Whether the estimate is accepted (the job has a Draw book), read from the local API on each screen change.
   const [drawsStanding, setDrawsStanding] = useState<DrawsStanding | null>(null);
   const [drawsReads, setDrawsReads] = useState(0);
@@ -583,7 +597,7 @@ export function JobApp() {
         <header className="estimate-header">
           {jobNav}
         </header>
-        <DrawsRoute jobId={jobId} standing={drawsStanding} onReload={reloadDraws} />
+        <DrawsRoute jobId={jobId} standing={drawsStanding} onReload={reloadDraws} drawId={route.drawId} />
       </div>
     );
   }

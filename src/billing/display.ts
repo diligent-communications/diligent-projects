@@ -3,7 +3,7 @@
  * tax rate is missing, never "$0.00".
  */
 import { formatMoney } from '../draws/model.ts';
-import type { InvoiceStatus } from './model.ts';
+import type { InvoiceKind, InvoiceStatus } from './model.ts';
 
 export { formatMoney };
 
@@ -64,4 +64,10 @@ export function nextNumberPreview(prefix: string, nextNumber: number): string {
 /** The short fingerprint printed in the face footer. */
 export function fingerprintText(digest: string): string {
   return digest.slice(0, 12);
+}
+
+/** What the register's For column says: "Draw 2 · SYN-JOB-1" for a Draw invoice, the job reference for a standalone one. */
+export function forText(row: { kind: InvoiceKind; jobId: string | null; drawNumber?: number | null }): string {
+  if (row.kind === 'draw' && row.drawNumber != null) return row.jobId ? `Draw ${row.drawNumber} · ${row.jobId}` : `Draw ${row.drawNumber}`;
+  return row.jobId ?? '';
 }

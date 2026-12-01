@@ -951,6 +951,37 @@ test('void then reopen, fix and reissue: same Draw number, new invoice number, l
   assert.equal((ok(write(store, 'draws.issue_draw', { drawId: 'd4' })).data as { drawNumber: number }).drawNumber, 3);
 });
 
+test('two reopened Draws keep their numbers: the lower one cannot be deleted while the higher is still open', () => {
+  const store = withCustomer();
+  readyDraw(store, 'd1', 100_000);
+  const first = invoiceOf(write(store, 'draws.issue_draw', { drawId: 'd1', billToCustomerId: 'cus-a' }));
+  readyDraw(store, 'd2', 50_000);
+  const second = invoiceOf(write(store, 'draws.issue_draw', { drawId: 'd2', billToCustomerId: 'cus-a' }));
+
+  // Unwind from the latest: void and reopen 2, then 1.
+  ok(voidInvoice(store, second.invoiceId, 'void-2'));
+  ok(write(store, 'draws.reopen_draw', { drawId: 'd2' }));
+  ok(voidInvoice(store, first.invoiceId, 'void-1'));
+  ok(write(store, 'draws.reopen_draw', { drawId: 'd1' }));
+
+  // Deleting reopened Draw 1 while reopened Draw 2 is open would hand Draw 2 the number 1 on reissue.
+  const refused = failure(write(store, 'draws.remove_draft', { drawId: 'd1' }), 409, 'reopened_draw_later_open');
+  assert.match(refused.message, /later reopened Draw/);
+  assert.equal(refused.details?.laterDrawNumber, 2);
+
+  // Reissue 1 then 2: each keeps its number and replaces its own void invoice.
+  const reissue1 = ok(write(store, 'draws.issue_draw', { drawId: 'd1', billToCustomerId: 'cus-a' }));
+  assert.equal((reissue1.data as { drawNumber: number }).drawNumber, 1);
+  const reissue2 = ok(write(store, 'draws.issue_draw', { drawId: 'd2', billToCustomerId: 'cus-a' }));
+  assert.equal((reissue2.data as { drawNumber: number }).drawNumber, 2);
+  const new1 = invoiceOf({ ok: true, operation: 'draws.issue_draw', result: reissue1 });
+  const new2 = invoiceOf({ ok: true, operation: 'draws.issue_draw', result: reissue2 });
+  assert.equal(reprint(store, new1.invoiceId).face.replacesNumber, first.number);
+  assert.equal(reprint(store, new2.invoiceId).face.replacesNumber, second.number);
+  assert.equal(reprint(store, new1.invoiceId).face.drawNumber, 1);
+  assert.equal(reprint(store, new2.invoiceId).face.drawNumber, 2);
+});
+
 test('a frozen Draw invoice reprints unchanged after edits to the customer, the settings and the Draw book', () => {
   const store = withCustomer();
   readyDraw(store, 'd1', 100_000);

@@ -240,8 +240,8 @@ test('every issued packet reconciles, including Contingency when this Draw has n
   assert.equal(three.contingency.currentCents, 50_000);
   assert.equal(three.totals.priorBilledBeforeTaxCents, 800_000 + 120_000);
   // The screen packet always renders the Contingency section and the contract figures.
-  const screen = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'DrawsScreen.tsx'), 'utf8');
-  const component = screen.slice(screen.indexOf('export function DrawPacket'));
+  const packetSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'DrawPacket.tsx'), 'utf8');
+  const component = packetSource.slice(packetSource.indexOf('export function DrawPacket'));
   assert.ok(!component.includes('contingency.rows.length > 0 ?'), 'Contingency is never hidden');
   for (const field of ['totals.contractCents', 'totals.priorBilledBeforeTaxCents', 'contingency.priorIssuedCents', 'remainingContingencyText(packet)', 'totals.fixedPrice.remainingCents']) {
     assert.ok(component.includes(field), field);
@@ -359,7 +359,8 @@ test('an issued packet freezes the local business issue date, so a US-evening Dr
     assert.throws(() => issueAt({ type: 'issue_draw', drawId: 'd1', issueDate: bad }), (error: unknown) => error instanceof DrawsError && error.code === 'issue_date_invalid', bad);
   }
   // The screen sends the issuer's local day and prints only the frozen date.
-  const screen = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'DrawsScreen.tsx'), 'utf8');
+  const here = dirname(fileURLToPath(import.meta.url));
+  const screen = readFileSync(join(here, 'DrawsScreen.tsx'), 'utf8') + readFileSync(join(here, 'DrawPacket.tsx'), 'utf8');
   assert.match(screen, /\{ type: 'issue_draw', drawId: draw\.drawId, issueDate: localBusinessDate\(new Date\(\)\) \}/);
   assert.match(screen, /Issued \{draw\.issue\?\.snapshot\.issueDate\}/);
   assert.match(screen, /\{packetIssueDateText\(packet\)\}/);

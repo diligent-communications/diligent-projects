@@ -1,9 +1,10 @@
 /** Invoices: the register as one dense table, with status chips, one search box and New invoice. */
 import { useMemo, useState } from 'react';
 import { BillingHeader, invoiceHref } from './BillingChrome.tsx';
-import { formatMoney, statusText } from './display.ts';
+import { forText, formatMoney, statusText } from './display.ts';
 import { readBilling, type BillingWriter, type InvoiceRow, type InvoiceView } from './http-transport.ts';
 import { ReadGate, useBillingRead } from './ReadGate.tsx';
+import { useDocumentTitle } from '../ui/document-title.ts';
 
 type Filter = 'all' | 'draft' | 'issued' | 'void';
 
@@ -20,12 +21,8 @@ export function filterRows(rows: readonly InvoiceRow[], filter: Filter, query: s
   return rows.filter((row) => (filter === 'all' || row.status === filter) && (!text || (row.number ?? '').toLowerCase().includes(text) || (row.customerName ?? '').toLowerCase().includes(text)));
 }
 
-/** What the For column says: the Draw and job for a Draw invoice, the job reference for a standalone one. */
-function forText(row: InvoiceRow): string {
-  return row.jobId ?? '';
-}
-
 export function InvoicesScreen({ send }: { send: BillingWriter }) {
+  useDocumentTitle('Invoices', 1);
   const { state, reload } = useBillingRead(() => readBilling<{ invoices: InvoiceRow[] }>('list_invoices'), []);
   const [filter, setFilter] = useState<Filter>('all');
   const [query, setQuery] = useState('');

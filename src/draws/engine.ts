@@ -553,7 +553,14 @@ export function removeContingencyRow(book: DrawBook, drawId: string, rowId: stri
 }
 
 export function removeDraft(book: DrawBook, drawId: string): DrawBook {
-  findDraft(book, drawId);
+  const draft = findDraft(book, drawId);
+  // A reopened Draw keeps its number only while every lower-numbered Draw stays counted. Deleting a reopened draft
+  // while a reopened draft with a higher old number is still open would hand that one this lower number on reissue.
+  const own = reopenedNumber(draft);
+  if (own != null) {
+    const later = book.draws.find((other) => other.drawId !== drawId && (reopenedNumber(other) ?? 0) > own);
+    if (later) throw new DrawsError('reopened_draw_later_open', { drawId, drawNumber: own, laterDrawId: later.drawId, laterDrawNumber: reopenedNumber(later) });
+  }
   const next = cloneBook(book);
   next.draws = next.draws.filter((draw) => draw.drawId !== drawId);
   return next;

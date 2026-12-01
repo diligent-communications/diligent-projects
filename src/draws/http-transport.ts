@@ -6,6 +6,8 @@
  * A lost or unreadable answer is `server_unreachable`: the screen keeps the change unconfirmed and offers a reload.
  */
 import { billDocumentFromReadAnswer, operationRequestFor, readBillDocumentRequestFor, reloadRequestFor, resultFromOperationAnswer, stateFromReadAnswer, type BillDocumentBytes, type CommandHandler, type ScreenState } from './client.ts';
+import type { Customer } from '../billing/model.ts';
+import type { InvoiceRow, Reprint } from '../billing/http-transport.ts';
 import type { DrawBook } from './model.ts';
 import { sha256HexBytes } from './packet.ts';
 
@@ -69,4 +71,40 @@ export function drawsScreenHooks(jobId: string, fetcher?: typeof fetch) {
     return billDocumentFromReadAnswer(await callDrawsOperation(request.name, request.input, fetcher), sha256HexBytes, expectedSha256);
   };
   return { onCommand, onReload, onReadBillDocument };
+}
+
+/** The Bill to choice at issue: Billing's customers, and the customer on the job's previous Draw invoice (the default). */
+export type BillToChoice = { customers: Customer[]; defaultCustomerId: string | null };
+
+export type DrawsBillingReads = {
+  readBillTo: () => Promise<{ ok: true; value: BillToChoice } | { ok: false; message: string }>;
+  readInvoice: (invoiceId: string) => Promise<{ ok: true; value: Reprint } | { ok: false; message: string }>;
+};
+
+/** The customer billed on the job's latest Draw invoice that names a customer, or null. Rows come in number order. */
+export function previousBillTo(rows: readonly Pick<InvoiceRow, 'kind' | 'customerId'>[]): string | null {
+  const named = rows.filter((row) => row.kind === 'draw' && row.customerId);
+  return named.at(-1)?.customerId ?? null;
+}
+
+/** The Billing reads the Draws screen needs, through the same catalog (`billing.list_customers`, `list_invoices`, `reprint_invoice`). */
+export function drawsBillingReads(jobId: string, fetcher?: typeof fetch): DrawsBillingReads {
+  return {
+    async readBillTo() {
+      const [customers, invoices] = await Promise.all([
+        callDrawsOperation('billing.list_customers', {}, fetcher),
+        callDrawsOperation('billing.list_invoices', { jobId, kind: 'draw' }, fetcher),
+      ]);
+      if (!customers.ok) return { ok: false, message: customers.error.message };
+      if (!invoices.ok) return { ok: false, message: invoices.error.message };
+      const list = (customers.result as { customers: Customer[] }).customers;
+      const rows = (invoices.result as { invoices: InvoiceRow[] }).invoices;
+      const previous = previousBillTo(rows);
+      return { ok: true, value: { customers: list, defaultCustomerId: previous && list.some((item) => item.customerId === previous) ? previous : null } };
+    },
+    async readInvoice(invoiceId) {
+      const answer = await callDrawsOperation('billing.reprint_invoice', { invoiceId }, fetcher);
+      return answer.ok ? { ok: true, value: answer.result as Reprint } : { ok: false, message: answer.error.message };
+    },
+  };
 }

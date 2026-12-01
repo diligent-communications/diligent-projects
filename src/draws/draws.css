@@ -184,6 +184,21 @@
   border: 1px solid var(--d-red);
 }
 
+.draws-screen .draws-invoice-banner.is-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 0 0 10px;
+  padding: 8px 12px;
+  border: 1px solid currentColor;
+}
+.draws-screen .draws-invoice-banner > span { flex: 1 1 16rem; min-width: 0; }
+.draws-screen .draws-pending.draws-invoice-banner { background: var(--d-yellow-bg); font-size: 0.85rem; }
+.draws-screen .draws-invoice-tools { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 10px; }
+.draws-screen .bill-to-field { flex: 1 1 14rem; min-width: 0; }
+.draws-screen .bill-to-field select { max-width: 100%; }
+
 .draws-screen .draws-empty { padding: 24px; background: var(--d-surface); border: 1px dashed var(--d-line); }
 
 /* ------------------------------------------------------------- workspace */
@@ -538,7 +553,7 @@
 @media print {
   @page { size: letter; margin: 0.75in; }
   /* A reprint shows only the frozen packet: no live Contingency balance, draft holds, tools or messages. */
-  .draws-screen .draws-header, .draws-screen .draws-toolbar, .draws-screen .draws-error.is-banner, .draws-screen .draw-helper, .draws-screen .vendor-panel, .draws-screen .contingency-form, .draws-screen .issue-row { display: none !important; }
+  .draws-screen .draws-header, .draws-screen .draws-toolbar, .draws-screen .draws-error.is-banner, .draws-screen .draws-invoice-banner, .draws-screen .draw-helper, .draws-screen .vendor-panel, .draws-screen .contingency-form, .draws-screen .issue-row { display: none !important; }
   .draws-screen { padding: 0; max-width: none; background: none; }
   .draws-screen .draw-packet { border: 0; padding: 0; max-width: none; }
   .draws-screen .draws-table { display: table; width: 100%; }

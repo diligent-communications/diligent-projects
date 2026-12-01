@@ -7,10 +7,11 @@ import { useMemo, useState } from 'react';
 import { newRequestId } from './client.ts';
 import { DrawsScreen } from './DrawsScreen.tsx';
 import { parseMoney } from './model.ts';
-import { acceptEstimate, drawsScreenHooks, type DrawsStanding } from './http-transport.ts';
+import { acceptEstimate, drawsBillingReads, drawsScreenHooks, type DrawsStanding } from './http-transport.ts';
 
-export function DrawsRoute({ jobId, standing, onReload }: { jobId: string; standing: DrawsStanding | null; onReload: () => void }) {
+export function DrawsRoute({ jobId, standing, onReload, drawId = null }: { jobId: string; standing: DrawsStanding | null; onReload: () => void; drawId?: string | null }) {
   const hooks = useMemo(() => drawsScreenHooks(jobId), [jobId]);
+  const billing = useMemo(() => drawsBillingReads(jobId), [jobId]);
   if (!standing) return <p className="save-status" role="status">Opening Draws...</p>;
   if (standing.kind === 'unknown') {
     return (
@@ -34,6 +35,9 @@ export function DrawsRoute({ jobId, standing, onReload }: { jobId: string; stand
     <DrawsScreen
       book={standing.state.book}
       baseRevision={standing.state.revision}
+      invoices={standing.state.invoices}
+      billing={billing}
+      initialDrawId={drawId}
       actor={{ kind: 'person' }}
       onCommand={hooks.onCommand}
       onReload={hooks.onReload}

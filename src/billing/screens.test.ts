@@ -167,6 +167,48 @@ test('the Draw kind of the face has a job site block and the supporting packet (
   assert.match(body, /Subtotal \$12,050\.00 Tax \(8\.25%\) \$994\.13 This invoice \$13,044\.13/);
   assert.match(body, /Progress Draw 1, supporting packet/);
   assert.match(html, /class="draw-packet"/);
+  // One packet heading, not two, and nothing on the printed Draw invoice implies a payment balance.
+  assert.equal(body.match(/supporting packet/g)?.length, 1, 'one supporting-packet heading');
+  assert.doesNotMatch(body, /Draw 1 Contract summary/, 'the packet does not repeat its own "Draw 1" heading');
+  assert.doesNotMatch(body, /due|paid|balance/i, 'no amount due, paid or balance on the Draw face either');
+  assert.match(body, /Tax 8\.25% \$994\.13 This Draw \$13,044\.13 Packet fingerprint/, 'the last packet row reads This Draw');
   assert.equal(face.totalCents, face.subtotalCents + face.taxCents);
   assert.deepEqual(face.lines.map((line) => line.lineId), ['fixed-price', 'contingency']);
+});
+
+type DisplayModule = typeof import('./display.ts');
+type InvoiceScreenModule = typeof import('./InvoiceScreen.tsx');
+type DrawsScreenModule = typeof import('../draws/DrawsScreen.tsx');
+type TitleModule = typeof import('../ui/document-title.ts');
+
+test('the register names a Draw invoice by its Draw and job', async () => {
+  const { forText } = await load<DisplayModule>('/src/billing/display.ts');
+  assert.equal(forText({ kind: 'draw', jobId: 'SYN-JOB-1', drawNumber: 2 }), 'Draw 2 · SYN-JOB-1');
+  assert.equal(forText({ kind: 'standalone', jobId: 'SYN-JOB-1', drawNumber: null }), 'SYN-JOB-1');
+  assert.equal(forText({ kind: 'standalone', jobId: null, drawNumber: null }), '');
+});
+
+test('a Draw is named by its number and invoice, and a reopened draft by the Draw it was', async () => {
+  const { drawName } = await load<DrawsScreenModule>('/src/draws/DrawsScreen.tsx');
+  const issue = { drawNumber: 2, invoiceId: 'inv-2' } as never;
+  const issued = { drawId: 'd2', status: 'issued', issue } as never;
+  assert.equal(drawName(issued, { d2: { invoiceId: 'inv-2', number: 'SYN-0107', status: 'issued', replacedByNumber: null } }), 'Draw 2 · SYN-0107');
+  assert.equal(drawName(issued), 'Draw 2', 'no invoice facts read yet');
+  assert.equal(drawName({ drawId: 'd2', status: 'draft', issue: null, priorIssues: [{ invoiceId: 'inv-2', drawNumber: 2, issueDate: '2026-11-30', requestId: 'r' }] } as never), 'Draft, reopened Draw 2');
+  assert.equal(drawName({ drawId: 'draft-3', status: 'draft', issue: null } as never), 'Draft draft-3');
+});
+
+test('a draft with unsaved text, a failed edit or a typed new line says what to finish before issue', async () => {
+  const { unsavedDraftText } = await load<InvoiceScreenModule>('/src/billing/InvoiceScreen.tsx');
+  assert.equal(unsavedDraftText([], false), null);
+  assert.equal(unsavedDraftText(['Tax rate', 'the new line'], false), 'Finish Tax rate, the new line first. Leave a field to save it; add or clear a typed new line.');
+  assert.match(unsavedDraftText(['a line amount', 'a line amount'], false) ?? '', /^Finish a line amount first/);
+  assert.match(unsavedDraftText([], true) ?? '', /^Fix the edit that was not saved first/);
+});
+
+test('the tab title follows the most specific thing on screen', async () => {
+  const { titleFor, defaultTitle } = await load<TitleModule>('/src/ui/document-title.ts');
+  assert.equal(titleFor([]), defaultTitle);
+  assert.equal(titleFor([{ title: 'Draws SYN-JOB-1', level: 0, order: 3 }, { title: 'Draws · Job', level: 1, order: 1 }, { title: 'SYN-0102', level: 2, order: 2 }]), 'SYN-0102');
+  assert.equal(titleFor([{ title: 'Billing', level: 0, order: 2 }, { title: 'Invoices', level: 1, order: 1 }]), 'Invoices');
 });

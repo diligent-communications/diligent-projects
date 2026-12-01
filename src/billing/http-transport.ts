@@ -60,6 +60,8 @@ export type InvoiceRow = {
   customerId: string | null;
   customerName: string | null;
   jobId: string | null;
+  /** The Draw number of a Draw invoice; null for a standalone invoice. */
+  drawNumber: number | null;
   totalCents: number | null;
   replacesInvoiceId: string | null;
   replacesNumber: string | null;
