@@ -159,6 +159,7 @@ test('an unchanged reacceptance carries its live signing, a changed packet needs
   write('draws.set_line_amount', 'line', { drawId, lineId: 'materials', currentCents: 11_000 });
   const first = call('preview.read') as unknown as Preview;
   const signingInput = { signedBy: 'Synthetic Customer', signedOn: '2026-12-01' };
+  const firstSigningBase = drawRevision;
   const signed = write('contract.record_signed', 'signed-first', signingInput).data as { signing: { estimateRevision: number; packetDigest: string } };
   assert.equal(signed.signing.estimateRevision, 3);
   assert.equal(signed.signing.packetDigest, first.packet.digest);
@@ -174,7 +175,7 @@ test('an unchanged reacceptance carries its live signing, a changed packet needs
   };
   const before = recorded();
   assert.match(before.issued?.snapshot.digest ?? '', /^[a-f0-9]{64}$/);
-  const replay = call('contract.record_signed', { baseRevision: 4, requestId: 'signed-first', ...signingInput });
+  const replay = call('contract.record_signed', { baseRevision: firstSigningBase, requestId: 'signed-first', ...signingInput });
   assert.equal(replay.replayed, true);
   assert.deepEqual(recorded(), before);
   write('contract.attach_signed_copy', 'copy-first', { document: { fileName: 'synthetic-signed.txt', mediaType: 'text/plain' }, documentBase64: 'eA==' });

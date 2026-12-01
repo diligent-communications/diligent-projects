@@ -118,8 +118,6 @@ test('the CLI and MCP share contract standing, signing identity, copies and void
     await drawWrite('draws.create_draft', 'new-draw', { drawId });
     await drawWrite('draws.set_tax_rate', 'tax', { drawId, taxRateBps: 825 });
     await drawWrite('draws.set_line_amount', 'bill', { drawId, lineId: 'materials', currentCents: 11000 });
-    refuses(await cli('contract.record_signed', request('future', { signedBy, signedOn: '9999-01-01' })), 'signed_date_invalid');
-    refuses(await mcp('contract.record_signed', request('wrong-revision', { signedBy, signedOn, estimateRevision: priced.revision + 1 })), 'estimate_revision_changed');
     const record = request('first-signing', { signedBy: ` ${signedBy} `, signedOn, estimateRevision: priced.revision });
     const first = ok<ContractWrite>(await cli('contract.record_signed', record));
     revision = first.revision;
@@ -182,6 +180,8 @@ test('the CLI and MCP share contract standing, signing identity, copies and void
     const newPrice = ok(await mcp('estimate.set_quantity', { jobId, baseRevision: priced.revision, requestId: 'new-price', lineId: 'exterior-doors', quantity: 4 }));
     await accept(newPrice.revision, 'accept-changed');
     await status(mcp, 'needs_signature');
+    refuses(await contract(cli, 'record_signed', request('future', { signedBy, signedOn: '9999-01-01' })), 'signed_date_invalid');
+    refuses(await contract(mcp, 'record_signed', request('wrong-revision', { signedBy, signedOn, estimateRevision: newPrice.revision + 1 })), 'estimate_revision_changed');
     refuses(await contract(cli, 'read_signed_copy', { jobId }), 'unknown_document');
     assert.deepEqual(ok<{ data: unknown }>(await contract(mcp, 'read_signed_copy', { jobId, signingId: original.signingId })).data, storedCopy);
     const newSigning = ok<ContractWrite>(await contract(mcp, 'record_signed', request('new-signing', { signedBy, signedOn, ...upload })));
