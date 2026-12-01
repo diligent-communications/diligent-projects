@@ -203,6 +203,8 @@ test('a Final Draw invoice prints the close-out columns and conditional final wa
   costPlus.approvedCents = 1000;
   const drawId = 'final';
   const requests = [
+    { type: 'add_change_order', changeOrder: { changeOrderId: 'co-test', description: 'Synthetic addition', amountCents: 1000 } },
+    { type: 'approve_change_order', changeOrderId: 'co-test', approvedBy: 'Synthetic Customer', approvedOn: '2026-11-30' },
     { type: 'create_draft', drawId },
     { type: 'set_tax_rate', drawId, taxRateBps: 0 },
     { type: 'set_line_amount', drawId, lineId: 'ln-foundation', currentCents: 995_000 },
@@ -223,6 +225,8 @@ test('a Final Draw invoice prints the close-out columns and conditional final wa
   const body = text(html);
   assert.match(body, /Job site 100 Synthetic Street job-synthetic-1 Final Draw 1/);
   assert.match(html, /<h2>Final Draw 1<\/h2>/);
+  assert.match(html, /<h3>Fixed-price work<\/h3><table[^>]*aria-label="Fixed-price work"/);
+  assert.match(html, /<h3>Change orders<\/h3><table[^>]*aria-label="Change orders"/);
   assert.match(body, /Item Approved Prior This Draw Total billed Variance/);
   assert.match(body, /Item Estimate Prior This Draw Total billed Variance/);
   assert.match(body, /Foundation \$10,000\.00 \$0\.00 \$9,950\.00 \$9,950\.00 −\$50\.00/);

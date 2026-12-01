@@ -113,8 +113,9 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
       </section>
 
       {packet.groups.length > 0 || costPlus.length === 0 ? <div className="draws-table-wrap">
-        <table className="draws-table packet-lines">
-          <caption>Draw {packet.drawNumber} fixed-price lines</caption>
+        {final ? <h3>Fixed-price work</h3> : null}
+        <table className="draws-table packet-lines" aria-label={final ? 'Fixed-price work' : undefined}>
+          {final ? null : <caption>Draw {packet.drawNumber} fixed-price lines</caption>}
           <thead>
             <tr>
               <th scope="col" className="col-item">Item</th>
@@ -240,8 +241,9 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
 
       {packet.schema === 'draw-packet/v2' && packet.changeOrders.length > 0 ? (
         <div className="draws-table-wrap">
-          <table className="draws-table packet-lines">
-            <caption>Change orders</caption>
+          {final ? <h3>Change orders</h3> : null}
+          <table className="draws-table packet-lines" aria-label={final ? 'Change orders' : undefined}>
+            {final ? null : <caption>Change orders</caption>}
             <thead>
               <tr>
                 <th scope="col" className="col-item">Item</th>
