@@ -3,7 +3,7 @@
  * `POST /api/operations/<name>`, the `projects` CLI and the MCP server all call `runOperation`, so validation,
  * revision checks, idempotent retries and actor history are the same whichever way a request arrives.
  *
- * Each workflow (Estimate, Schedule, Draws) owns a module that builds its operations on `catalog.ts` and exports one `Workflow`. Adding a
+ * Each workflow (Estimate, Schedule, Draws, Billing) owns a module that builds its operations on `catalog.ts` and exports one `Workflow`. Adding a
  * workflow means adding it to `workflows` below; nothing else registers operations.
  */
 import type { Actor } from '../src/jobs/revision.ts';
@@ -24,6 +24,7 @@ import { estimateWorkflow } from './estimate-operations.ts';
 import type { JobStore } from './job-store.ts';
 import { scheduleWorkflow } from './schedule-operations.ts';
 import { drawsWorkflow } from './draws-operations.ts';
+import { billingWorkflow } from './billing-operations.ts';
 
 export * from './catalog.ts';
 export {
@@ -41,9 +42,10 @@ export {
 } from './estimate-operations.ts';
 export { scheduleOperations, scheduleStoreFor } from './schedule-operations.ts';
 export { drawsOperations, drawsStoreFor } from './draws-operations.ts';
+export { billingOperations, billingStoreFor } from './billing-operations.ts';
 
 /** Every workflow, in catalog order. The registration point for a new workflow. */
-export const workflows: readonly Workflow[] = [estimateWorkflow, scheduleWorkflow, drawsWorkflow];
+export const workflows: readonly Workflow[] = [estimateWorkflow, scheduleWorkflow, drawsWorkflow, billingWorkflow];
 
 export const operations: readonly OperationDefinition[] = workflows.flatMap((workflow) => workflow.operations);
 

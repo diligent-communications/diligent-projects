@@ -1,5 +1,5 @@
 /**
- * `projects`: every catalog operation (Estimate, Schedule and Draws) as one command.
+ * `projects`: every catalog operation (Estimate, Schedule, Draws and Billing) as one command.
  *
  *   npm run --silent projects -- help
  *   npm run --silent projects -- <operation> --<input> <value> ... [--api URL] [--actor-label TEXT]
@@ -37,14 +37,15 @@ function usage(): string {
     '  --file <path>          document.attach, draws.register_bill and draws.attach_bill_document: read the file bytes',
     '                         (bytesBase64 or documentBase64, and a default name) from a file.',
     '',
-    'A write needs --baseRevision (from job.read, schedule.read for Schedule, or draws.get_book for Draws) and takes --requestId; one is made up',
+    'A write needs --baseRevision (from job.read, schedule.read for Schedule, draws.get_book for Draws, or for Billing the record\'s own',
+    'billing.get_settings, billing.get_customer or billing.get_invoice) and takes --requestId; one is made up',
     'when left out and is shown in the answer, including when the API does not answer. Send the same command with the same',
     '--requestId to retry it safely.',
     '',
     'Operations:',
   ];
   for (const operation of catalogView()) {
-    lines.push(`  ${operation.name.padEnd(26)} ${operation.access === 'read' ? 'read ' : 'write'}  ${operation.title}`);
+    lines.push(`  ${operation.name.padEnd(28)} ${operation.access === 'read' ? 'read ' : 'write'}  ${operation.title}`);
   }
   return `${lines.join('\n')}\n`;
 }

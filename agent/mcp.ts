@@ -1,5 +1,5 @@
 /**
- * The Projects MCP server: every catalog operation (Estimate, Schedule and Draws) as an MCP tool, over stdio.
+ * The Projects MCP server: every catalog operation (Estimate, Schedule, Draws and Billing) as an MCP tool, over stdio.
  *
  *   npm run --silent mcp -- [--api http://127.0.0.1:5199] [--actor-label "Estimating agent"]
  *
