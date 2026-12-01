@@ -315,6 +315,71 @@ async function agentBillsChangeOrders(call: Call, jobId: string, appFetch: typeo
   assert.equal(app.state.book.draws.find((draw) => draw.drawId === 'co-draw-2')?.issue?.snapshot.totals.subtotalCents, 4000);
 }
 
+async function agentBillsCostPlus(call: Call, jobId: string, appFetch: typeof fetch, wholeJob: boolean) {
+  ok(await call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '10 Synthetic Way' }));
+  const started = ok(await call('estimate.start', { jobId, baseRevision: 1, requestId: 'start' }));
+  ok(await call('estimate.set_quantity', { jobId, baseRevision: started.revision, requestId: 'quantity', lineId: 'exterior-doors', quantity: 10 }));
+  const terms = wholeJob ? { pricing: 'cost_plus' } : { costPlus: { lineIds: ['materials'] } };
+  const accepted = ok(await call('estimate.accept', { jobId, requestId: 'accept', contingencyCents: 500, ...terms }));
+  const book = accepted.book as DrawBook;
+  assert.equal(book.pricing, wholeJob ? 'cost_plus' : 'fixed_price');
+  for (const line of book.lines) assert.equal(line.pricing, wholeJob || line.lineId === 'materials' ? 'cost_plus' : 'fixed_price');
+  assert.equal(book.lines.find((line) => line.lineId === 'materials')?.markupBps, 1000);
+
+  let revision = accepted.revision;
+  const command = (name: string, requestId: string, fields: Record<string, unknown>) => call(name, { jobId, requestId, baseRevision: revision, ...fields });
+  const send = async (name: string, requestId: string, fields: Record<string, unknown>) => {
+    const answer = ok(await command(name, requestId, fields));
+    revision = answer.revision;
+    return answer;
+  };
+  const lineId = 'materials';
+  await send('draws.register_bill', 'register', { source: 'synthetic_feed', bill: {
+    billId: 'cost', vendorLabel: 'Synthetic Vendor', billNumber: 'S-1', description: 'Materials', amountCents: 5,
+  } });
+  await send('draws.attach_bill', 'attach', { billId: 'cost', lineId });
+  for (const drawId of ['draw-1', 'draw-2']) {
+    await send('draws.create_draft', `draft-${drawId}`, { drawId });
+    await send('draws.set_tax_rate', `tax-${drawId}`, { drawId, taxRateBps: 0 });
+  }
+  const drawId = 'draw-1';
+  const breach = await command('draws.set_line_amount', 'over', { drawId, lineId, currentCents: 7 });
+  refusedWith(breach, 'line_ceiling_exceeded');
+  assert.ok(!breach.ok);
+  assert.equal(breach.error.details?.recordedCostCents, 5);
+  assert.equal(breach.error.details?.markupBps, 1000);
+  assert.equal(breach.error.details?.maxCurrentCents, 6);
+  refusedWith(await command('draws.apply_percent_complete', 'percent', { drawId, lineId, percentCompleteBps: 5000 }), 'percent_not_for_cost_plus');
+  refusedWith(await command('draws.set_markup', 'markup', { lineId, markupBps: 0 }), 'cost_plus_markup_fixed');
+  await send('draws.set_line_amount', 'amount-1', { drawId, lineId, currentCents: 6 });
+  await send('draws.set_line_amount', 'amount-2', { drawId: 'draw-2', lineId, currentCents: 1 });
+  const issued = await send('draws.issue_draw', 'issue-1', { drawId });
+  const snapshot = (issued.data as { snapshot: DrawPacketSnapshot }).snapshot;
+  const invoiceId = (issued.invoice as { invoiceId: string }).invoiceId;
+  assert.equal(snapshot.schema, 'draw-packet/v2');
+  assert.deepEqual(snapshot.charges, [{ kind: 'cost-plus', amountCents: 6 }]);
+  assert.equal(snapshot.costPlus?.find((line) => line.lineId === lineId)?.billableToDateCents, 6);
+  assert.deepEqual(snapshot.costs, [{
+    lineId, source: 'vendor_bill', billId: 'cost', vendorLabel: 'Synthetic Vendor', billNumber: 'S-1',
+    description: 'Materials', amountCents: 5, documentSha256: null,
+  }]);
+  const savedInvoice = ok(await call('billing.reprint_invoice', { invoiceId }));
+  const face = savedInvoice.face as { lines: { lineId: string; amountCents: number }[] };
+  assert.deepEqual(face.lines.map(({ lineId, amountCents }) => [lineId, amountCents]), [['cost-plus', 6]]);
+  refusedWith(await command('draws.issue_draw', 'issue-2-over', { drawId: 'draw-2' }), 'line_ceiling_exceeded');
+
+  await send('draws.detach_bill', 'detach', { billId: 'cost' });
+  refusedWith(await command('draws.issue_draw', 'issue-2-missing', { drawId: 'draw-2' }), 'cost_plus_cost_missing');
+  await send('draws.set_line_amount', 'clear', { drawId: 'draw-2', lineId, currentCents: 0 });
+  await send('draws.add_contingency_row', 'contingency', { drawId: 'draw-2', row: { rowId: 'extra', description: 'Synthetic work', amountCents: 10 } });
+  await send('draws.issue_draw', 'issue-2', { drawId: 'draw-2' });
+
+  assert.deepEqual(ok(await call('draws.reprint_packet', { jobId, drawId })).data, snapshot);
+  assert.deepEqual(ok(await call('billing.reprint_invoice', { invoiceId })), savedInvoice);
+  assert.deepEqual(await appPacket(appFetch, jobId), snapshot);
+  assert.deepEqual(await readFirstIssuedPacket(appFetch, invoiceId), snapshot);
+}
+
 test('an agent accepts the estimate and bills a Draw through the CLI, and the app reads the same frozen packet', async () => {
   const api = await startApi();
   const documentDir = mkdtempSync(join(tmpdir(), 'projects-signed-copy-'));
@@ -340,6 +405,7 @@ test('an agent accepts the estimate and bills a Draw through the CLI, and the ap
       assert.equal(book.changeOrders?.[0]?.document?.fileName, 'signed-synthetic.txt');
       return answer;
     }, 'SYN-JOB-DRAW-CLI', api.appFetch);
+    await agentBillsCostPlus(call, 'SYN-COST-PLUS-CLI', api.appFetch, true);
 
     // Flags work too: a boolean flag, and a made-up requestId.
     const book = ok(await call('draws.get_book', { jobId: 'SYN-JOB-DRAW-CLI' }));
@@ -387,6 +453,7 @@ test('an agent accepts the estimate and bills a Draw through the MCP server, and
     const packet = await agentBillsADraw(call, 'SYN-JOB-DRAW-MCP', 'Synthetic MCP agent');
     assert.deepEqual(await appPacket(api.appFetch, 'SYN-JOB-DRAW-MCP'), packet);
     await agentBillsChangeOrders(call, 'SYN-JOB-DRAW-MCP', api.appFetch);
+    await agentBillsCostPlus(call, 'SYN-COST-PLUS-MCP', api.appFetch, false);
 
     // A person's change through the app's Draws screen hooks lands in the same book, recorded as a person.
     const hooks = drawsScreenHooks('SYN-JOB-DRAW-MCP', api.appFetch);

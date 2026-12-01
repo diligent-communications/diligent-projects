@@ -18,7 +18,7 @@
 import { applyDrawCommand, drawCommandTypes, parseDrawCommand, type DrawCommand, type DrawCommandType } from '../src/draws/commands.ts';
 import { findChangeOrder, readChangeOrders } from '../src/draws/change-orders.ts';
 import { contingencyLedger, drawHelperRows, drawTotals, entryCents, findDraw, issueBlockers, parseNewBook } from '../src/draws/engine.ts';
-import { changeOrdersCategoryId, DrawsError, drawsIdPattern, maxBillDocumentBytes, messageForCode, type Actor, type BillDocument, type DrawBook } from '../src/draws/model.ts';
+import { changeOrdersCategoryId, DrawsError, drawsIdPattern, isDrawsId, maxBillDocumentBytes, messageForCode, type Actor, type BillDocument, type DrawBook, type DrawPricing } from '../src/draws/model.ts';
 import { reprintPacket, sha256Hex } from '../src/draws/packet.ts';
 import { lookupBills, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
 import { maxUnlockReasonLength, projectLine } from '../src/estimate/model.ts';
@@ -87,6 +87,7 @@ const drawsRefusals: Record<string, number> = {
   estimate_revision_changed: 409,
   estimate_line_billed: 409,
   estimate_line_in_use: 409,
+  estimate_pricing_fixed: 409,
   unknown_customer: 404,
   invoice_not_void: 409,
   later_draw_issued: 409,
@@ -143,9 +144,9 @@ function strictList(value: unknown, field: string, allowed: readonly string[]) {
   value.forEach((item, index) => strictObject(item, `${field}[${index}]`, allowed));
 }
 
-const bookFields = ['jobId', 'customerLabel', 'jobLabel', 'categories', 'lines', 'contingency', 'draws', 'bills'] as const;
+const bookFields = ['jobId', 'pricing', 'customerLabel', 'jobLabel', 'categories', 'lines', 'contingency', 'draws', 'bills'] as const;
 const categoryFields = ['categoryId', 'name'] as const;
-const lineFields = ['lineId', 'categoryId', 'label', 'approvedCents', 'markupBps', 'manualCostCents', 'overrideCostCents', 'done', 'costCode'] as const;
+const lineFields = ['lineId', 'pricing', 'categoryId', 'label', 'approvedCents', 'markupBps', 'manualCostCents', 'overrideCostCents', 'done', 'costCode'] as const;
 const contingencyFields = ['label', 'fundedCents'] as const;
 const rowFields = ['rowId', 'description', 'amountCents', 'attributedLineId', 'costCode'] as const;
 const billFields = ['billId', 'vendorLabel', 'billNumber', 'description', 'amountCents', 'costCode', 'documentSha256', 'document'] as const;
@@ -217,6 +218,11 @@ function noBook(jobs: JobStore | null, jobId: string): never {
   throw new DrawsRefusal('unknown_job', undefined, { jobId });
 }
 
+/** Older books omitted fixed-price terms. Expose the defaults without rewriting saved revisions or packets. */
+function bookWithPricing(book: DrawBook): DrawBook {
+  return { ...book, pricing: book.pricing ?? 'fixed_price', lines: book.lines.map((line) => ({ ...line, pricing: line.pricing ?? 'fixed_price' })) };
+}
+
 /** The shared catalog's write answer, plus the book this write saved and any result data (such as an issued charge). */
 function writeAnswer(jobs: JobStore | null, jobId: string, applied: DrawsApplyResult, input: Record<string, unknown>) {
   if (applied.status === 'rejected') {
@@ -242,7 +248,7 @@ function writeAnswer(jobs: JobStore | null, jobId: string, applied: DrawsApplyRe
     latestRevision: applied.latestRevision,
     history: entry ? historyView({ revision: entry.revision, opId: entry.requestId, actor: entry.actor, operation: entry.operation, at: entry.at }) : null,
     data: applied.data,
-    book: applied.book,
+    book: bookWithPricing(applied.book),
     bookRevision: applied.bookRevision,
   };
 }
@@ -455,8 +461,8 @@ const commandText: Record<DrawCommandType, { title: string; description: string;
   create_draft: { title: 'Start a draft Draw', description: 'Start a draft Draw with every line at $0.', app: 'Draws: New draft in the header line' },
   remove_draft: { title: 'Delete a draft Draw', description: 'Delete an unissued draft Draw and release its Contingency reservation.', app: 'Draws: Delete draft… under the totals, then confirm' },
   set_tax_rate: { title: 'Choose the Draw tax rate', description: 'Choose the Draw tax rate in basis points (0 is a deliberate no-tax choice; null means not chosen).', app: 'Draws totals: Tax rate %' },
-  set_line_amount: { title: 'Set a line amount', description: 'Set the amount billed on a fixed-price line in a draft (0 leaves it unbilled).', app: 'Draws sheet: This Draw' },
-  apply_percent_complete: { title: 'Bill by percent complete', description: 'Bill a line by percent complete: approved × percent − prior billing.', app: 'Draws sheet: %' },
+  set_line_amount: { title: 'Set a line amount', description: 'Set the amount billed on a line in a draft (0 leaves it unbilled). Cost-Plus limits use recorded cost plus accepted markup, with no cap at the estimate.', app: 'Draws sheet: This Draw' },
+  apply_percent_complete: { title: 'Bill by percent complete', description: 'Bill a fixed-price line by percent complete: approved × percent − prior billing. Cost-Plus lines take an amount.', app: 'Draws sheet: %' },
   mark_line_done: { title: 'Mark a line finished', description: 'Mark a line finished (closed: no more billing on it, refused with line_finished) or reopen it; its approved amount, prior billing and unused allowance are kept, and issued Draws never change.', app: 'Draws sheet: Done' },
   set_manual_cost: { title: 'Record hand-entered cost', description: 'Record hand-entered cost to date on a line (null clears it). Refused if Draws could not compute its target.', app: 'Draw Helper pane: Cost entered by hand' },
   set_cost_override: {
@@ -464,7 +470,7 @@ const commandText: Record<DrawCommandType, { title: string; description: string;
     description: 'Override the Draw Helper cost basis for a line (null reconnects to recorded cost). The override moves the target and suggestion only; status and profit use recorded cost.',
     app: 'Draw Helper pane: Cost to figure from',
   },
-  set_markup: { title: 'Set desired markup', description: 'Set the desired markup in basis points used for the Draw Helper target.', app: 'Draw Helper pane: Markup %' },
+  set_markup: { title: 'Set desired markup', description: 'Set the desired markup in basis points used for a fixed-price Draw Helper target. Cost-Plus markup is fixed at acceptance.', app: 'Draw Helper pane: Markup %' },
   rename_line: { title: 'Rename a line', description: 'Rename a line for future Draws; issued packets keep their labels.', app: 'Agents only for now' },
   fund_contingency: { title: 'Fund Contingency', description: 'Set the approved Contingency pool amount.', app: 'Draws: the Contingency figure in the header line, then Approved Contingency' },
   add_contingency_row: { title: 'Add a Contingency charge', description: 'Add a described Contingency charge to a draft, optionally attributed to a line or cost code.', app: "Draws sheet: the Contingency band's add row (New charge, Amount, Add), or Add charge in its pane" },
@@ -634,11 +640,11 @@ export function drawsCommandChange(type: DrawCommandType, book: DrawBook, values
 
 /**
  * Build the Draw book from a job's estimate: one Draw line per estimate line, in estimate order, with the line's
- * charge before tax as its approved amount (its billing ceiling across every Draw) and the estimate markup as the
- * Draw Helper's desired markup. Cost to date starts empty: estimate cost is a price basis, not a recorded cost.
+ * charge before tax as its approved amount and the estimate markup as its starting Draw markup. Cost to date
+ * starts empty: estimate cost is a price basis, not a recorded cost.
  * Every line must have a calculated charge; a missing quantity is refused, never billed as $0.
  */
-function bookFromEstimate(job: StoredJob, contingencyCents: number | null): DrawBook {
+function bookFromEstimate(job: StoredJob, contingencyCents: number | null, pricing: DrawPricing, costPlusIds: ReadonlySet<string>): DrawBook {
   const { snapshot } = job;
   const { jobId } = snapshot;
   const draft = snapshot.draft;
@@ -660,13 +666,19 @@ function bookFromEstimate(job: StoredJob, contingencyCents: number | null): Draw
   if (categoryIds.includes(changeOrdersCategoryId) || draft.lines.some((line) => line.lineId === changeOrdersCategoryId)) {
     throw new DrawsRefusal('estimate_reserved_id');
   }
+  const estimateIds = new Set(draft.lines.map((line) => line.lineId));
+  for (const lineId of costPlusIds) {
+    if (!estimateIds.has(lineId)) throw new DrawsRefusal('unknown_line', undefined, { lineId });
+  }
   return {
     jobId,
+    pricing,
     customerLabel,
     jobLabel,
     categories: categoryIds.map((categoryId) => ({ categoryId, name: categoryNames.get(categoryId) ?? categoryId })),
     lines: draft.lines.map((line) => ({
       lineId: line.lineId,
+      pricing: costPlusIds.has(line.lineId) ? 'cost_plus' : pricing,
       categoryId: line.categoryId,
       label: line.name,
       approvedCents: projectLine(line).chargeBeforeTaxCents as number,
@@ -681,6 +693,25 @@ function bookFromEstimate(job: StoredJob, contingencyCents: number | null): Draw
     bills: [],
     changeOrders: [],
   };
+}
+
+function acceptancePricing(input: Record<string, unknown>, existing: DrawBook | undefined) {
+  const saved = existing ? existing.pricing ?? 'fixed_price' : undefined;
+  const requested = input.pricing as DrawPricing | undefined;
+  if (saved && requested && saved !== requested) throw new DrawsRefusal('estimate_pricing_fixed', undefined, { pricing: saved });
+  const pricing = saved ?? requested ?? 'fixed_price';
+  const costPlusIds = new Set<string>();
+  if (input.costPlus !== undefined) {
+    if (pricing === 'cost_plus') invalid('costPlus', 'is only accepted for a fixed-price job');
+    const { lineIds } = strictObject(input.costPlus, 'costPlus', ['lineIds']);
+    if (!Array.isArray(lineIds) || !lineIds.every(isDrawsId)) invalid('costPlus.lineIds', 'must be a list of estimate line IDs');
+    for (const lineId of lineIds) {
+      const savedLine = existing?.lines.find((line) => line.lineId === lineId);
+      if (savedLine && savedLine.pricing !== 'cost_plus') throw new DrawsRefusal('estimate_pricing_fixed', undefined, { lineId, pricing: 'fixed_price' });
+      costPlusIds.add(lineId);
+    }
+  }
+  return { pricing, costPlusIds };
 }
 
 function mergeAcceptedBook(existing: DrawsRecord, accepted: DrawBook, previousNames: ReadonlyMap<string, string>): DrawBook {
@@ -722,6 +753,7 @@ function mergeAcceptedBook(existing: DrawsRecord, accepted: DrawBook, previousNa
   const knownCategories = new Set(current.categories.map((category) => category.categoryId));
   return {
     ...current,
+    pricing: current.pricing ?? 'fixed_price',
     categories: [...current.categories, ...accepted.categories.filter((category) => !knownCategories.has(category.categoryId))],
     lines: [...lines.filter((line) => !line.changeOrderId), ...incoming.values(), ...lines.filter((line) => line.changeOrderId)],
   };
@@ -732,7 +764,7 @@ const acceptEstimate: OperationDefinition = {
   tool: 'estimate_accept',
   title: 'Accept the estimate',
   description:
-    'Accept and lock a saved estimate and open its Draw book. After an unlock, accept again to update unbilled estimate amounts. The existing Contingency pool and billed amounts are kept.',
+    'Accept and lock a saved estimate and open its Draw book. Set pricing for the job and optionally name Cost-Plus lines on a fixed-price job. After unlock, reacceptance keeps the existing pricing terms, Contingency pool and billed amounts.',
   access: 'write',
   revisioned: false,
   idempotent: true,
@@ -747,6 +779,8 @@ const acceptEstimate: OperationDefinition = {
       requestId: requestIdField,
       estimateRevision: { type: 'integer', minimum: 1, description: 'Estimate revision being accepted. If omitted, accept the latest saved revision.' },
       contingencyCents: cents('Approved Contingency pool in cents, entered by hand (often about 5% of the contract). Null or left out: not funded yet.', true),
+      pricing: { type: 'string', enum: ['fixed_price', 'cost_plus'], description: 'Job pricing. New jobs default to fixed_price; later acceptances keep the job’s accepted pricing.' },
+      costPlus: { type: 'object', description: 'Cost-Plus lines on a fixed-price job: { lineIds: [estimate line ID, ...] }. Existing line pricing and accepted Cost-Plus markup are fixed.' },
     },
     required: ['jobId', 'requestId'],
   },
@@ -762,7 +796,8 @@ const acceptEstimate: OperationDefinition = {
       if (input.estimateRevision !== undefined && input.estimateRevision !== job.revision) {
         throw new DrawsRefusal('estimate_revision_changed', undefined, { serverRevision: job.revision });
       }
-      const proposed = parseNewBook(bookFromEstimate(job, (input.contingencyCents as number | null | undefined) ?? null));
+      const { pricing, costPlusIds } = acceptancePricing(input, existing?.book);
+      const proposed = parseNewBook(bookFromEstimate(job, (input.contingencyCents as number | null | undefined) ?? null, pricing, costPlusIds));
       const previous = lock.acceptedRevision === null ? null : operationContext.store.readRevision(jobId, lock.acceptedRevision);
       const previousNames = new Map(previous?.snapshot.draft?.lines.map((line) => [line.lineId, line.name]) ??
         existing?.book.lines.map((line) => [line.lineId, line.label]));
@@ -920,7 +955,7 @@ export const drawsOperations: readonly OperationDefinition[] = [
     "Draws (with each issued Draw's invoice number and status); Billing: Reopen Draw N reads its revision",
     {},
     (record, _input, context) => ({
-      book: record.book,
+      book: bookWithPricing(record.book),
       changeOrders: readChangeOrders(record.book),
       contingency: contingencyLedger(record.book),
       unresolved: unresolvedBills(record.book),
