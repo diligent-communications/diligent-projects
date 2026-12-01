@@ -7,6 +7,9 @@
  * tight loop: after a failed read or save it waits on a real timer with bounded backoff (2s, 4s, 8s, then every 15s).
  * A reconnect, focus or Check now runs at once. The record says "will retry" only while that timer is set.
  */
+import { createSyncController, type SyncAccess, type SyncController, type SyncControllerOptions, type SyncStep } from '../offline/sync-controller.ts';
+export { retryDelaysMs, type SyncStep, type Timers } from '../offline/sync-controller.ts';
+
 import type { ScheduleDocument } from './model.ts';
 import {
   adoptNewerServer,
@@ -41,9 +44,7 @@ export type ScheduleTransport = {
   read: (jobId: string) => Promise<ServerSchedule | null>;
 };
 
-type Access = { get: () => LocalSchedule; set: (next: LocalSchedule) => void };
-
-export type SyncStep = 'idle' | 'sent' | 'checked' | 'unknown' | 'unreachable';
+type Access = SyncAccess<LocalSchedule>;
 
 /**
  * Run one step. Every state change goes through `set` before the network is touched, so a reload at any point finds
@@ -182,165 +183,21 @@ export async function readWhenMissing(
   return 'found';
 }
 
-export type Timers = {
-  setTimeout: (run: () => void, ms: number) => unknown;
-  clearTimeout: (handle: unknown) => void;
-  now: () => number;
-};
+export type ScheduleSyncController = SyncController;
 
-/** Waits after the 1st, 2nd, 3rd and later consecutive failures. The last one repeats. */
-export const retryDelaysMs: readonly number[] = [2_000, 4_000, 8_000, 15_000];
-
-export type ScheduleSyncController = {
-  /** Something may need sending: run now unless a run is going or a backoff timer is already waiting. */
-  kick: () => void;
-  /**
-   * Reconnect, focus or Check now: cancel any wait and run at once. A `sending` left by another tab is taken over
-   * once its lease has run out, or at once with `takeOverSending`. A synced copy reads the server for a newer revision.
-   */
-  checkNow: (options?: { takeOverSending?: boolean }) => Promise<void>;
-  /** True while a retry timer is set. */
-  retryPending: () => boolean;
-  dispose: () => void;
-};
-
-/**
- * Drive `syncScheduleOnce` for one record. `access.get()` returns null when there is nothing on the device yet.
- * After a failure the next attempt waits `delays[n]`; a success resets the backoff. A record another tab left
- * `sending` is watched: once its lease runs out it becomes `uncertain` here and the server is checked.
- */
+/** Drive Schedule's sync steps with the shared device controller. */
 export function createScheduleSyncController(
   access: { get: () => LocalSchedule | null; set: (next: LocalSchedule) => void },
   transport: ScheduleTransport,
-  options: { timers?: Timers; delays?: readonly number[]; leaseMs?: number; newId?: () => string; maxSteps?: number } = {},
+  options: SyncControllerOptions & { newId?: () => string } = {},
 ): ScheduleSyncController {
-  const timers: Timers = options.timers ?? {
-    setTimeout: (run, ms) => globalThis.setTimeout(run, ms),
-    clearTimeout: (handle) => globalThis.clearTimeout(handle as ReturnType<typeof setTimeout>),
-    now: () => Date.now(),
-  };
-  const delays = options.delays ?? retryDelaysMs;
-  const leaseMs = options.leaseMs ?? sendingLeaseMs;
-  const maxSteps = options.maxSteps ?? 6;
-  let failures = 0;
-  let timer: unknown = null;
-  let leaseTimer: unknown = null;
-  let running = false;
-  let again = false;
-  let disposed = false;
-
-  // An answer that arrives after dispose is dropped. The screen that owned this controller is gone, so its record may
-  // be stale: writing it would replace newer device edits. The stored record still says `sending`, which the next
-  // mount loads as `uncertain` and settles by check-then-retry.
-  const recordAccess: Access = {
-    get: () => access.get()!,
-    set: (next) => {
-      if (!disposed) access.set(next);
-    },
-  };
-
-  const clearTimer = () => {
-    if (timer !== null) timers.clearTimeout(timer);
-    timer = null;
-  };
-  const clearLease = () => {
-    if (leaseTimer !== null) timers.clearTimeout(leaseTimer);
-    leaseTimer = null;
-  };
-
-  const needsWork = (record: LocalSchedule | null) => record !== null && (record.saveState === 'local' || record.saveState === 'uncertain');
-
-  const retryIn = (ms: number) => {
-    clearTimer();
-    timer = timers.setTimeout(() => {
-      timer = null;
-      void run();
-    }, ms);
-  };
-
-  /** Another tab's `sending` (this controller is not running): wait out its lease, then treat it as unknown. */
-  const watchForeignSending = () => {
-    const record = access.get();
-    if (disposed || running || !record || record.saveState !== 'sending' || leaseTimer !== null) return;
-    const age = typeof record.sendingAt === 'number' ? timers.now() - record.sendingAt : leaseMs;
-    leaseTimer = timers.setTimeout(() => {
-      leaseTimer = null;
-      const latest = access.get();
-      if (disposed || running || !latest || latest.saveState !== 'sending') return;
-      const recovered = recoverStaleSending(latest, timers.now(), leaseMs);
-      if (recovered === latest) return watchForeignSending();
-      access.set(recovered);
-      void run();
-    }, Math.max(0, leaseMs - age));
-  };
-
-  async function run(): Promise<void> {
-    if (disposed) return;
-    if (running) {
-      again = true;
-      return;
-    }
-    running = true;
-    clearLease();
-    try {
-      do {
-        again = false;
-        for (let step = 0; step < maxSteps; step += 1) {
-          if (disposed || !needsWork(access.get())) break;
-          const outcome = await syncScheduleOnce(recordAccess, transport, { retryScheduled: !disposed, newId: options.newId, now: timers.now });
-          if (outcome === 'unknown' || outcome === 'unreachable') {
-            failures += 1;
-            if (!disposed) retryIn(delays[Math.min(failures - 1, delays.length - 1)]!);
-            return;
-          }
-          // Only an answer from the save itself resets the backoff. A read that leads to a resend does not, so a
-          // save that keeps failing while reads work still waits longer each time.
-          if (outcome === 'sent') failures = 0;
-          if (outcome === 'idle') {
-            if (!again) return;
-            break;
-          }
-        }
-      } while (again && !disposed);
-      // Still work after the step budget (edits keep arriving): continue on a timer, never in a tight loop.
-      if (!disposed && needsWork(access.get())) retryIn(delays[0]!);
-    } finally {
-      running = false;
-      watchForeignSending();
-    }
-  }
-
-  return {
-    kick() {
-      if (disposed) return;
-      watchForeignSending();
-      if (timer !== null || !needsWork(access.get())) return;
-      void run();
-    },
-    async checkNow(checkOptions = {}) {
-      if (disposed) return;
-      clearTimer();
-      failures = 0;
-      const record = access.get();
-      if (record && record.saveState === 'sending' && !running) {
-        const recovered = recoverStaleSending(record, timers.now(), checkOptions.takeOverSending ? 0 : leaseMs);
-        if (recovered !== record) {
-          clearLease();
-          access.set(recovered);
-        }
-      }
-      const latest = access.get();
-      if (latest && latest.saveState === 'synced' && !running) {
-        await refreshIfSynced(recordAccess, transport);
-        return;
-      }
-      await run();
-    },
-    retryPending: () => timer !== null,
-    dispose() {
-      disposed = true;
-      clearTimer();
-      clearLease();
-    },
-  };
+  return createSyncController(access, {
+    needsWork: (record) => record.saveState === 'local' || record.saveState === 'uncertain',
+    step: (recordAccess, stepOptions) => syncScheduleOnce(recordAccess, transport, { ...stepOptions, newId: options.newId }),
+    isSending: (record) => record.saveState === 'sending',
+    sendingAt: (record) => record.sendingAt,
+    recoverStaleSending,
+    refresh: (recordAccess, record) => record.saveState === 'synced'
+      && refreshIfSynced(recordAccess, transport),
+  }, { ...options, leaseMs: options.leaseMs ?? sendingLeaseMs });
 }

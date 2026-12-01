@@ -47,3 +47,5 @@ Each revisioned write needs `baseRevision`. If it is missing, the API returns `b
 The Schedule operations are in the shared catalog, so the local API, the `projects` CLI and the MCP server run them like Estimate's. The schedule store opens beside the job store (`scheduleStoreFor`), and a schedule can only be started for a job that exists. The app reaches the same operations through `http-transport.ts`; its sync is `schedule.save`, so app writes and agent writes meet the same rule. The tests run in `npm test`. See `docs/AGENT_OPERATIONS.md` for the parity table.
 
 Holidays are not modeled. Workdays are Monday to Friday.
+
+Schedule uses shared device storage and sync timing from `../offline/`. Schedule owns the v1 device key, record validation, and the rules for each sync step.
