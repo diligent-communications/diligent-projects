@@ -228,3 +228,37 @@ test('the phone header never hides a dialog its actions open: an open modal that
     }
   }
 });
+
+test('a sheet grows a column only on an uncapped page, so the helper pane opening or closing never changes its widths', async () => {
+  const { roomForGrowth, helperWidthFor } = await import('../grid/layout.ts');
+  const app = read('../ui/JobApp.tsx');
+  const css = ['../ui/job.css', '../schedule/schedule.css', '../billing/billing.css', '../draws/draws.css', 'ui.css'].map((file) => withoutComments(read(file))).join('\n');
+  const uncapped = (shell: string) => new RegExp(`\.estimate-app\.${shell} \{[^}]*max-width: none;`).test(css);
+  // Each sheet's columns, and the page (shell) JobApp draws it in.
+  const sheets = [
+    { file: '../ui/estimate-sheet.ts', shell: 'estimate-shell' },
+    { file: '../schedule/schedule-sheet.ts', shell: 'schedule-shell' },
+    { file: '../draws/draws-sheet.ts', shell: 'draws-shell' },
+    { file: '../ui/jobs-list.tsx', shell: 'jobs-shell' },
+    { file: '../billing/InvoicesScreen.tsx', shell: 'billing-shell' },
+    { file: '../billing/CustomersScreen.tsx', shell: 'billing-shell' },
+  ];
+  for (const sheet of sheets) {
+    assert.ok(app.includes(`estimate-app ${sheet.shell}`), `${sheet.shell} is a page JobApp draws`);
+    if (/grow: true/.test(read(sheet.file))) assert.ok(uncapped(sheet.shell), `${sheet.file} grows a column, so its page ${sheet.shell} must not be capped`);
+  }
+  // Both kinds are covered: Draws is still a capped page (1120 px), and Estimate an uncapped one.
+  assert.equal(uncapped('draws-shell'), false, 'the Draws page keeps its cap');
+  assert.equal(uncapped('estimate-shell'), true);
+
+  // Why a capped page may not grow: the pane takes less than its own width from the sheet there, so the room counted
+  // with the pane open and with it closed differ, and the grid would be made again on every toggle.
+  const sheetWidth = (window: number, paneOpen: boolean, cap: number | null) => {
+    const main = window - 192 - (paneOpen ? helperWidthFor(window) : 0);
+    return (cap === null ? main : Math.min(cap, main)) - 32;
+  };
+  for (const window of [1280, 1366, 1440, 1536, 1600, 1920]) {
+    assert.equal(roomForGrowth(sheetWidth(window, false, null), window, false), roomForGrowth(sheetWidth(window, true, null), window, true), `${window} px, uncapped: the same room`);
+  }
+  assert.notEqual(roomForGrowth(sheetWidth(1440, false, 1120), 1440, false), roomForGrowth(sheetWidth(1440, true, 1120), 1440, true), '1440 px, capped: the room differs');
+});

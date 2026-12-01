@@ -18,7 +18,7 @@ import { groupLinesForPacket } from './packet.ts';
  * target" (71 px). Item gives the most; a long name ends in an ellipsis and the row's other cells stay whole.
  */
 export const drawColumns: SheetColumn[] = [
-  { key: 'item', title: 'Item', type: 'text', width: 104, sortable: false, pin: 'left', grow: true },
+  { key: 'item', title: 'Item', type: 'text', width: 104, sortable: false, pin: 'left' },
   { key: 'approved', title: 'Approved', type: 'cents', width: 98, sortable: false },
   { key: 'prior', title: 'Prior', type: 'cents', width: 98, sortable: false },
   { key: 'thisDraw', title: 'This Draw', type: 'cents', width: 98, sortable: false },
