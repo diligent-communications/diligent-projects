@@ -676,14 +676,6 @@
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .view-head .view-actions {
-    width: 100%;
-  }
-
-  .filter-toggle {
-    flex: 1;
-  }
-
   /* Names give way to markers. A tentative "?" is always among them, and "+N" stays visible. */
   .cal-day {
     align-items: center;

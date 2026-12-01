@@ -197,6 +197,8 @@
   font-weight: var(--base-text-weight-semibold);
   line-height: var(--base-size-20);
   white-space: nowrap;
+  /* The word stays whole; words beside it in a narrow cell give way. */
+  flex: none;
 }
 
 .status-word.tone-gray {

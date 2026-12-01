@@ -446,7 +446,8 @@ a.job-tab:hover {
   .view-head {
     flex-wrap: nowrap;
     gap: var(--base-size-8);
-    padding: 0 var(--base-size-8) 0 var(--base-size-4);
+    /* The same 10 px gutter as the page under it. */
+    padding: 0 var(--base-size-8) 0 10px;
   }
 
   .view-head h1 {
@@ -472,9 +473,15 @@ a.job-tab:hover {
     flex: none;
   }
 
-  .view-tail:not([data-open]) .view-meta,
+  /* A record's status word (Draft, Issued, VOID) stays in the line; the other facts wait under More. */
+  .view-tail:not([data-open]) .view-meta > :not(.status-word),
+  .view-tail:not([data-open]) .view-meta:not(:has(> .status-word)),
   .view-tail:not([data-open]) .view-actions > :not(.button-main) {
     display: none;
+  }
+
+  .view-tail:not([data-open]) .view-meta {
+    flex: none;
   }
 
   .view-tail:not([data-open]) .view-actions {
