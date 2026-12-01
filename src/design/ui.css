@@ -398,6 +398,37 @@ a.job-tab:hover {
   margin-left: auto;
 }
 
+/* The header line never wraps: when the helper pane leaves it little room, the screen's facts give way first and
+   the name and actions stay whole. */
+@media (min-width: 601px) {
+  .view-head {
+    flex-wrap: nowrap;
+  }
+
+  .view-head h1,
+  .view-head .back,
+  .view-actions {
+    flex: none;
+  }
+
+  .view-actions {
+    flex-wrap: nowrap;
+  }
+
+  .view-meta {
+    flex: 1 1 auto;
+    flex-wrap: nowrap;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    mask-image: linear-gradient(to right, black calc(100% - var(--base-size-24)), transparent);
+  }
+
+  .view-meta > * {
+    flex: none;
+  }
+}
+
 /* The slot a screen draws its own header line into, and the facts and actions after the name: both lay out as part
    of the header line itself. More is for a phone only. */
 .view-head-slot,
