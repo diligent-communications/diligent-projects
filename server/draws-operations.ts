@@ -48,6 +48,7 @@ import { checkDrawIssue, drawInvoiceFacts, drawInvoiceFactsFor, drawInvoiceId, i
 
 // The store opener lives beside the store, so Billing's Draw invoice glue opens the same store (see draw-invoices.ts).
 export { drawsStoreFor };
+export { revisionedWrite, storeBillBytes };
 
 // ---------------------------------------------------------------------------------------------------------------
 // Refusals

@@ -360,6 +360,10 @@ test('an agent runs the synthetic Estimate job through the MCP server, and its p
     for (const tool of tools) {
       const operation = operations.find((item) => item.tool === tool.name);
       assert.equal(tool.annotations?.readOnlyHint, operation?.access === 'read');
+      if (tool.name.startsWith('contract_')) {
+        assert.equal(tool.annotations?.destructiveHint, tool.name === 'contract_void_signing', tool.name);
+        assert.equal(tool.annotations?.idempotentHint, true, tool.name);
+      }
       assert.equal((tool.inputSchema as { additionalProperties?: boolean }).additionalProperties, operation?.name === 'estimate.accept', tool.name);
     }
     const call: Call = async (operation, input) => {
