@@ -1,0 +1,32 @@
+/*
+ * Paper: the one print block for the app. Letter, 0.75 in margins. The shell (navigation, header line, job tabs,
+ * helper pane and status footer) is hidden and the page flows in one column. The colours are set back to their
+ * light values in projects.css. Each area keeps its own print rules for what is inside its pages.
+ */
+@media print {
+  @page { size: letter; margin: 0.75in; }
+
+  html:has(.app-shell),
+  html:has(.app-shell) body {
+    height: auto;
+    overflow: visible;
+  }
+
+  .app-shell {
+    display: block;
+    height: auto;
+    overflow: visible;
+  }
+
+  .app-shell > .bar,
+  .app-shell .view-head,
+  .app-shell .job-tabs,
+  .app-shell .helper-pane,
+  .status-bar {
+    display: none !important;
+  }
+
+  .app-main {
+    padding: 0;
+  }
+}

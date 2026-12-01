@@ -1,10 +1,11 @@
-/** Invoices: the register as one dense table, with status chips, one search box and New invoice. */
+/** Invoices: the register on the grid, with status chips, one search box and New invoice above it. */
 import { useMemo, useState } from 'react';
 import { BillingHeader, invoiceHref } from './BillingChrome.tsx';
 import { forText, formatMoney, statusText } from './display.ts';
 import { readBilling, type BillingWriter, type InvoiceRow, type InvoiceView } from './http-transport.ts';
 import { ReadGate, useBillingRead } from './ReadGate.tsx';
 import { useDocumentTitle } from '../ui/document-title.ts';
+import { SheetGrid, type SheetColumn, type SheetRow } from '../grid/SheetGrid.tsx';
 
 type Filter = 'all' | 'draft' | 'issued' | 'void';
 
@@ -46,7 +47,7 @@ export function InvoicesScreen({ send }: { send: BillingWriter }) {
       <BillingHeader
         title="Invoices"
         current="invoices"
-        actions={<button type="button" className="billing-button is-primary" onClick={() => void newInvoice()} disabled={creating}>New invoice</button>}
+        actions={<button type="button" className="button button-main" onClick={() => void newInvoice()} disabled={creating}>New invoice</button>}
       />
       {createError ? <p className="billing-error" role="alert">{createError}</p> : null}
       <div className="billing-toolbar">
@@ -70,39 +71,69 @@ export function InvoicesScreen({ send }: { send: BillingWriter }) {
   );
 }
 
+/** The register's columns. On a phone it is two columns: the invoice on two lines, and its total and status. */
+export const registerColumns: SheetColumn[] = [
+  { key: 'number', title: 'Number', type: 'text', width: 130 },
+  { key: 'date', title: 'Date', type: 'text', width: 112 },
+  { key: 'customer', title: 'Customer', type: 'text', width: 220 },
+  { key: 'for', title: 'For', type: 'text', width: 200 },
+  { key: 'total', title: 'Total', type: 'cents', width: 128 },
+  { key: 'status', title: 'Status', type: 'text', width: 180 },
+];
+
+const registerNarrow = { main: 'number', side: 'total', sideWidth: 124 };
+
+const tone: Record<InvoiceRow['status'], string> = { issued: 'tone-green', void: 'tone-red', draft: 'tone-gray' };
+
+/** One grid row per invoice: what it sorts by, and what each cell shows on a wide screen and on a phone. */
+export function registerRows(rows: readonly InvoiceRow[]): SheetRow[] {
+  return rows.map((row) => {
+    const number = row.number ?? 'Draft';
+    const customer = row.customerName ?? 'No customer';
+    const total = row.totalCents === null ? null : formatMoney(row.totalCents);
+    const status = <span className={`status-word ${tone[row.status]}`}>{statusText(row.status)}</span>;
+    const second = [row.issueDate ?? '', forText(row)].filter(Boolean).join(' · ');
+    return {
+      key: row.invoiceId,
+      className: `register-row is-${row.status}`,
+      values: { number: row.number ?? '', date: row.issueDate ?? '', customer: row.customerName ?? '', for: forText(row), total: row.totalCents, status: statusText(row.status) },
+      cells: {
+        number: (
+          <div className="cell cell-main">
+            <a className="row-title" href={invoiceHref(row.invoiceId)}>{number}<span className="row-narrow-inline"> · {customer}</span></a>
+            {second ? <span className="row-narrow">{second}</span> : null}
+          </div>
+        ),
+        date: <div className="cell cell-text"><span>{row.issueDate ?? ''}</span></div>,
+        customer: <div className="cell cell-text"><span className={row.customerName ? undefined : 'muted'}>{customer}</span></div>,
+        for: <div className="cell cell-text"><span>{forText(row)}</span></div>,
+        total: (
+          <div className="cell cell-money cell-side">
+            {total === null ? <span className="money-missing">—</span> : <span>{total}</span>}
+            <span className="row-narrow">{status}</span>
+          </div>
+        ),
+        status: (
+          <div className="cell cell-text">
+            {status}
+            {row.status === 'void' && row.replacedByNumber ? <span className="muted">replaced by {row.replacedByNumber}</span> : null}
+          </div>
+        ),
+      },
+      fallback: (
+        <>
+          <a href={invoiceHref(row.invoiceId)}>{number}</a>
+          <span>{customer}</span>
+          <span className="money">{total ?? '—'}</span>
+          {status}
+        </>
+      ),
+    };
+  });
+}
+
 function InvoiceTable({ rows, filter, query }: { rows: InvoiceRow[]; filter: Filter; query: string }) {
-  const shown = useMemo(() => filterRows(rows, filter, query), [rows, filter, query]);
+  const shown = useMemo(() => registerRows(filterRows(rows, filter, query)), [rows, filter, query]);
   if (shown.length === 0) return <div className="billing-state is-empty" data-read-state="empty"><p>No invoices match.</p></div>;
-  return (
-    <div className="billing-table-wrap">
-      <table className="billing-table invoice-register">
-        <caption>Invoices</caption>
-        <thead>
-          <tr>
-            <th scope="col" className="col-number">Number</th>
-            <th scope="col" className="col-date">Date</th>
-            <th scope="col" className="col-customer">Customer</th>
-            <th scope="col" className="col-for">For</th>
-            <th scope="col" className="col-total billing-num">Total</th>
-            <th scope="col" className="col-status">Status</th>
-          </tr>
-        </thead>
-        <tbody>
-          {shown.map((row) => (
-            <tr key={row.invoiceId} className={`register-row is-${row.status}`}>
-              <td className="col-number"><a href={invoiceHref(row.invoiceId)}>{row.number ?? 'Draft'}</a></td>
-              <td className="col-date">{row.issueDate ?? ''}</td>
-              <td className="col-customer">{row.customerName ?? <span className="billing-muted">No customer</span>}</td>
-              <td className="col-for">{forText(row)}</td>
-              <td className="col-total billing-num">{row.totalCents === null ? '—' : formatMoney(row.totalCents)}</td>
-              <td className="col-status">
-                <span className={`billing-status is-${row.status}`}>{statusText(row.status)}</span>
-                {row.status === 'void' && row.replacedByNumber ? <span className="billing-replaced">replaced by {row.replacedByNumber}</span> : null}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  );
+  return <SheetGrid table="invoices" label="Invoices" columns={registerColumns} narrow={registerNarrow} rows={shown} rowNoun="invoices" empty="No invoices match." />;
 }

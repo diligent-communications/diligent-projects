@@ -1,0 +1,604 @@
+/*
+ * The shared parts, ported from Diligent Communications with its class names: buttons, counts, icons, the focus
+ * ring, the navigation, the header line and the status footer. A thumb gets 44 px controls; a mouse on a screen
+ * wider than 600 px gets Primer's 28 px small control. Breakpoints: 600 px (phone) and 1000 px (sidebar).
+ *
+ * The four areas keep their own type size for now, so nothing here sets the body's size: the shell's parts set
+ * their own.
+ */
+
+:root {
+  /* The status footer's height, and the room the page has above it. */
+  --status-room: var(--base-size-44);
+  --page-room: calc(100dvh - var(--status-room) - var(--borderWidth-thin) - env(safe-area-inset-bottom));
+  /* The helper pane, beside the sheet from 1200 px: 288 px, 320 px from 1440 px. */
+  --helper-width: calc(var(--base-size-32) * 9);
+}
+
+@media (min-width: 1440px) {
+  :root {
+    --helper-width: calc(var(--base-size-32) * 10);
+  }
+}
+
+@media (min-width: 601px) and (pointer: fine) {
+  :root {
+    --status-room: var(--base-size-24);
+  }
+}
+
+::selection {
+  background: var(--bgColor-accent-muted);
+  color: var(--fgColor-default);
+}
+
+:focus-visible {
+  outline: calc(var(--borderWidth-thin) * 2) solid var(--borderColor-accent-emphasis);
+  outline-offset: calc(var(--borderWidth-thin) * 2);
+}
+
+.icon {
+  width: var(--base-size-16);
+  height: var(--base-size-16);
+  flex: none;
+}
+
+/* ---------------------------------------------------------------- the frame */
+
+/* The page scrolls in the room above the status footer, so the footer never covers a row or a control. */
+html:has(.app-shell),
+html:has(.app-shell) body {
+  height: 100%;
+  overflow: hidden;
+}
+
+.app-shell {
+  box-sizing: border-box;
+  height: var(--page-room);
+  overflow-y: auto;
+  background: var(--bgColor-default);
+  color: var(--fgColor-default);
+}
+
+.app-main {
+  min-width: 0;
+  padding-bottom: var(--base-size-32);
+}
+
+/* -------------------------------------------------------------- navigation */
+
+.bar {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: var(--base-size-8);
+  padding: 0 var(--base-size-8) 0 var(--base-size-16);
+  background: var(--bgColor-inset);
+  border-bottom: var(--borderWidth-thin) solid var(--borderColor-default);
+  font-family: var(--fontStack-system);
+  line-height: var(--base-text-lineHeight-normal);
+}
+
+.home {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--base-size-8);
+  color: var(--fgColor-default);
+  font-size: var(--base-text-size-sm);
+  font-weight: var(--base-text-weight-semibold);
+  line-height: var(--base-size-44);
+  text-decoration: none;
+}
+
+.home-mark {
+  display: inline-grid;
+  place-items: center;
+  width: var(--base-size-20);
+  height: var(--base-size-20);
+  border-radius: var(--borderRadius-small);
+  background: var(--fgColor-default);
+  color: var(--bgColor-default);
+  font-size: var(--base-text-size-xs);
+  font-weight: var(--base-text-weight-semibold);
+  line-height: 1;
+}
+
+.nav {
+  display: flex;
+  margin-left: auto;
+}
+
+.nav-section {
+  display: contents;
+}
+
+.nav-link,
+.job-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--base-size-6);
+  box-sizing: border-box;
+  min-height: var(--base-size-44);
+  padding: 0 var(--base-size-8);
+  color: var(--fgColor-muted);
+  font-family: var(--fontStack-system);
+  font-size: var(--base-text-size-sm);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.nav-link[aria-current="page"],
+.job-tab[aria-current="page"] {
+  color: var(--fgColor-default);
+  font-weight: var(--base-text-weight-semibold);
+}
+
+a.nav-link:hover,
+a.job-tab:hover {
+  color: var(--fgColor-default);
+}
+
+.nav-link .icon,
+.job-tab .icon {
+  color: var(--fgColor-muted);
+}
+
+/* An entry that cannot open yet. */
+.nav-link.is-muted,
+.job-tab.is-muted {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.nav-link .count:empty,
+.nav-head {
+  display: none;
+}
+
+.count {
+  display: inline-block;
+  min-width: var(--base-size-20);
+  padding: 0 var(--base-size-6);
+  border-radius: var(--borderRadius-full);
+  background: var(--bgColor-neutral-muted);
+  color: var(--fgColor-default);
+  font-size: var(--base-text-size-xs);
+  font-weight: var(--base-text-weight-semibold);
+  line-height: var(--base-size-20);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.nav-link .count {
+  display: none;
+}
+
+@media (max-width: 600px) {
+  /* On a phone the four places fill the bar, each with its icon over its name. */
+  .home {
+    display: none;
+  }
+
+  .bar {
+    padding: 0 var(--base-size-4);
+  }
+
+  .nav {
+    flex: 1;
+    justify-content: space-between;
+    margin-left: 0;
+  }
+
+  .nav-link {
+    flex: 1;
+    flex-direction: column;
+    justify-content: center;
+    gap: 0;
+    padding: var(--base-size-4) var(--base-size-2);
+    font-size: var(--base-text-size-xs);
+  }
+
+  .nav-link[aria-current="page"]::after {
+    content: "";
+    position: absolute;
+    right: var(--base-size-8);
+    bottom: 0;
+    left: var(--base-size-8);
+    height: var(--base-size-2);
+    border-radius: var(--borderRadius-full);
+    background: var(--borderColor-accent-emphasis);
+  }
+}
+
+@media (min-width: 1000px) {
+  .app-shell {
+    display: grid;
+    grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
+    align-items: start;
+  }
+
+  .bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--base-size-2);
+    height: var(--page-room);
+    padding: var(--base-size-8);
+    box-sizing: border-box;
+    border-bottom: 0;
+    border-right: var(--borderWidth-thin) solid var(--borderColor-default);
+  }
+
+  .home {
+    padding: 0 var(--base-size-8);
+    line-height: var(--base-size-32);
+    margin-bottom: var(--base-size-8);
+  }
+
+  .nav {
+    flex: 1;
+    flex-direction: column;
+    gap: var(--base-size-2);
+    margin-left: 0;
+  }
+
+  .nav-section {
+    display: flex;
+    flex-direction: column;
+    gap: var(--base-size-2);
+  }
+
+  .nav-link {
+    padding: 0 var(--base-size-8);
+    border-radius: var(--borderRadius-medium);
+  }
+
+  a.nav-link:hover {
+    background: var(--control-transparent-bgColor-hover);
+  }
+
+  .nav-link[aria-current="page"] {
+    background: var(--control-transparent-bgColor-selected);
+  }
+
+  .nav-link[aria-current="page"]::before {
+    content: "";
+    position: absolute;
+    top: var(--base-size-6);
+    bottom: var(--base-size-6);
+    left: calc(var(--base-size-8) * -1);
+    width: var(--base-size-2);
+    border-radius: var(--borderRadius-full);
+    background: var(--borderColor-accent-emphasis);
+  }
+
+  .nav-link .count {
+    display: inline-block;
+    margin-left: auto;
+    background: transparent;
+    color: var(--fgColor-muted);
+    font-weight: var(--base-text-weight-normal);
+  }
+
+  .nav-head {
+    display: block;
+    margin: var(--base-size-12) 0 var(--base-size-4);
+    padding: 0 var(--base-size-8);
+    color: var(--fgColor-muted);
+    font-size: var(--base-text-size-xs);
+    font-weight: var(--base-text-weight-semibold);
+  }
+
+  .nav-foot {
+    margin-top: auto;
+  }
+}
+
+/* ---------------------------------------------------------- the header line */
+
+/* Every screen opens with one quiet line: its name, what belongs beside it, and its actions at the right. */
+.view-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--base-size-4) var(--base-size-12);
+  box-sizing: border-box;
+  min-height: calc(var(--base-size-44) + var(--base-size-4));
+  padding: var(--base-size-4) var(--base-size-16);
+  border-bottom: var(--borderWidth-thin) solid var(--borderColor-default);
+  font-family: var(--fontStack-system);
+  font-size: var(--base-text-size-sm);
+  line-height: var(--base-text-lineHeight-normal);
+}
+
+.view-head h1 {
+  margin: 0;
+  font-size: var(--base-text-size-md);
+  font-weight: var(--base-text-weight-semibold);
+  line-height: var(--base-text-lineHeight-tight);
+}
+
+.view-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--base-size-4) var(--base-size-12);
+  color: var(--fgColor-muted);
+  font-size: var(--base-text-size-xs);
+}
+
+.view-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--base-size-8);
+  margin-left: auto;
+}
+
+.view-head .back {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--base-size-4);
+  min-height: var(--base-size-44);
+  color: var(--fgColor-muted);
+  text-decoration: none;
+}
+
+.view-head .back:hover {
+  color: var(--fgColor-default);
+}
+
+/* An open job's parts, as tabs under its name. */
+.job-tabs {
+  display: flex;
+  padding: 0 var(--base-size-8);
+  border-bottom: var(--borderWidth-thin) solid var(--borderColor-default);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.job-tab {
+  min-height: calc(var(--base-size-32) + var(--base-size-4));
+  margin-bottom: calc(var(--borderWidth-thin) * -1);
+  padding: 0 var(--base-size-12);
+  border-bottom: var(--base-size-2) solid transparent;
+}
+
+.job-tab[aria-current="page"] {
+  border-bottom-color: var(--borderColor-accent-emphasis);
+}
+
+@media (max-width: 600px) {
+  .job-tabs {
+    padding: 0 var(--base-size-4);
+  }
+
+  .job-tab {
+    flex: 1;
+    justify-content: center;
+    min-height: var(--base-size-44);
+    padding: 0 var(--base-size-2);
+    font-size: var(--base-text-size-xs);
+  }
+
+  .job-tab .icon {
+    display: none;
+  }
+}
+
+/* ------------------------------------------------------------------ buttons */
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--base-size-6);
+  box-sizing: border-box;
+  min-width: var(--base-size-44);
+  min-height: var(--base-size-44);
+  padding: 0 var(--base-size-12);
+  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border-radius: var(--borderRadius-medium);
+  background: var(--control-bgColor-rest);
+  color: var(--fgColor-default);
+  font: inherit;
+  font-family: var(--fontStack-system);
+  font-size: var(--base-text-size-sm);
+  font-weight: var(--base-text-weight-medium);
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.button:hover {
+  background: var(--control-bgColor-hover);
+}
+
+.button:active {
+  background: var(--control-bgColor-active);
+}
+
+.button:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+/* The main action carries the one accent colour, quietly. */
+.button-main {
+  border-color: transparent;
+  background: var(--bgColor-accent-muted);
+  color: var(--fgColor-accent);
+  font-weight: var(--base-text-weight-semibold);
+}
+
+.button-main:hover,
+.button-main:active {
+  border-color: var(--borderColor-accent-emphasis);
+  background: var(--bgColor-accent-muted);
+}
+
+.button-plain {
+  border-color: transparent;
+  background: transparent;
+  color: var(--fgColor-muted);
+}
+
+.button-plain:hover {
+  background: var(--control-bgColor-hover);
+  color: var(--fgColor-default);
+}
+
+.button-quiet {
+  border-color: transparent;
+  background: transparent;
+  color: var(--fgColor-accent);
+}
+
+.button-quiet:hover {
+  background: var(--bgColor-accent-muted);
+}
+
+@media (min-width: 601px) and (pointer: fine) {
+  .nav-link {
+    min-height: var(--control-small-size);
+  }
+
+  .view-head .back {
+    min-height: var(--control-small-size);
+  }
+
+  .view-head {
+    min-height: calc(var(--base-size-44) + var(--base-size-4));
+  }
+
+  .button {
+    min-width: 0;
+    min-height: var(--control-small-size);
+    padding: 0 var(--base-size-8);
+    font-size: var(--base-text-size-xs);
+  }
+}
+
+/* --------------------------------------------------------- the status footer */
+
+/* A slim bar along the foot of the window, as an editor's status bar: one item for each record open in this
+   session. One that needs attention takes the attention colour. A click opens its whole line over the bar. */
+.status-bar {
+  position: fixed;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 4;
+  display: flex;
+  align-items: stretch;
+  box-sizing: content-box;
+  height: var(--status-room);
+  padding: 0 var(--base-size-4) env(safe-area-inset-bottom);
+  border-top: var(--borderWidth-thin) solid var(--borderColor-default);
+  background: var(--bgColor-inset);
+  color: var(--fgColor-muted);
+  font-family: var(--fontStack-system);
+  font-size: var(--base-text-size-xs);
+}
+
+.status-items {
+  display: flex;
+  align-items: stretch;
+  gap: var(--base-size-2);
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.status-item {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--base-size-6);
+  box-sizing: border-box;
+  min-width: var(--base-size-44);
+  height: var(--status-room);
+  padding: 0 var(--base-size-8);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--fgColor-muted);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.status-item:hover,
+.status-item[aria-expanded="true"] {
+  background: var(--control-transparent-bgColor-hover);
+  color: var(--fgColor-default);
+}
+
+.status-name {
+  font-weight: var(--base-text-weight-medium);
+}
+
+.status-short::before {
+  content: "·";
+  margin-right: var(--base-size-6);
+}
+
+.status-dot {
+  width: var(--base-size-6);
+  height: var(--base-size-6);
+  flex: none;
+  border-radius: var(--borderRadius-full);
+  background: var(--fgColor-muted);
+}
+
+.status-ok .status-dot {
+  background: var(--fgColor-success);
+}
+
+.status-attention,
+.status-attention:hover {
+  color: var(--fgColor-attention);
+}
+
+.status-attention .status-dot {
+  background: var(--fgColor-attention);
+}
+
+/* What an item said in full, over the bar. */
+.status-detail {
+  position: fixed;
+  bottom: calc(var(--status-room) + var(--borderWidth-thin) + env(safe-area-inset-bottom) + var(--base-size-8));
+  left: var(--base-size-8);
+  box-sizing: border-box;
+  width: min(36rem, calc(100vw - var(--base-size-16)));
+  padding: var(--base-size-8) var(--base-size-12);
+  border-radius: var(--borderRadius-large);
+  background: var(--bgColor-default);
+  color: var(--fgColor-default);
+  box-shadow: var(--shadow-floating-small);
+  font-size: var(--base-text-size-sm);
+}
+
+.status-detail p {
+  margin: 0 0 var(--base-size-8);
+  overflow-wrap: anywhere;
+}
+
+.status-detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--base-size-8);
+}
+
+/* ----------------------------------------------------------- the helper pane */
+
+/* The slot on the right that the open area fills, following the job's stage and the focused row. Empty until
+   the areas move onto the grid; it takes no room while it is closed. */
+.helper-pane {
+  box-sizing: border-box;
+  width: var(--helper-width);
+  padding: 0 var(--base-size-16) var(--base-size-32);
+  border-left: var(--borderWidth-thin) solid var(--borderColor-default);
+}

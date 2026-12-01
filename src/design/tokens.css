@@ -1,0 +1,105 @@
+/*
+ * Copied unchanged from Diligent Communications, modules/app/public/app.css lines 8 to 107.
+ * Do not edit: everything below this comment is checked against src/design/PINNED.md.
+ * Primer values, MIT licence: LICENSE-PRIMER. Projects' additions are in projects.css.
+ */
+:root {
+  color-scheme: light dark;
+
+  --base-size-2: 0.125rem;
+  --base-size-4: 0.25rem;
+  --base-size-6: 0.375rem;
+  --base-size-8: 0.5rem;
+  --base-size-12: 0.75rem;
+  --base-size-16: 1rem;
+  --base-size-20: 1.25rem;
+  --base-size-24: 1.5rem;
+  --base-size-32: 2rem;
+  --base-size-44: 2.75rem;
+  --base-text-size-xs: 0.75rem;
+  --base-text-size-sm: 0.875rem;
+  --base-text-size-md: 1rem;
+  --base-text-size-lg: 1.25rem;
+  --base-text-lineHeight-tight: 1.25;
+  --base-text-lineHeight-snug: 1.375;
+  --base-text-lineHeight-normal: 1.5;
+  --base-text-weight-normal: 400;
+  --base-text-weight-medium: 500;
+  --base-text-weight-semibold: 600;
+  --borderRadius-small: 0.1875rem;
+  --borderRadius-medium: 0.375rem;
+  --borderRadius-large: 0.75rem;
+  --borderRadius-full: 624.9375rem;
+  --borderWidth-thin: 0.0625rem;
+  --control-small-size: 1.75rem;
+  /* The navigation column on a wide screen, as the Brief's grid was measured beside it (WIDE_ROOM in app.js). */
+  --sidebar-width: calc(var(--base-size-32) * 6);
+  --control-medium-size: 2rem;
+  --breakpoint-medium: 48rem;
+  --fontStack-system: "Mona Sans VF", -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Backtick Fix", "Noto Sans", Helvetica, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
+  --fontStack-monospace: ui-monospace, SFMono-Regular, SF Mono, Menlo, Consolas, Liberation Mono, monospace;
+
+  --fgColor-default: #1f2328;
+  --fgColor-muted: #59636e;
+  --fgColor-accent: #0969da;
+  --fgColor-onEmphasis: #ffffff;
+  --fgColor-attention: #9a6700;
+  --fgColor-done: #8250df;
+  --fgColor-success: #1a7f37;
+  --fgColor-danger: #d1242f;
+  --bgColor-default: #ffffff;
+  --bgColor-muted: #f6f8fa;
+  --bgColor-inset: #f6f8fa;
+  --bgColor-accent-emphasis: #0969da;
+  --bgColor-accent-muted: #ddf4ff;
+  --bgColor-attention-muted: #fff8c5;
+  --bgColor-done-muted: #fbefff;
+  --bgColor-success-muted: #dafbe1;
+  --bgColor-neutral-muted: #818b981f;
+  --bgColor-emphasis: #25292e;
+  --borderColor-default: #d1d9e0;
+  --borderColor-muted: #d1d9e0b3;
+  --borderColor-accent-emphasis: #0969da;
+  --control-bgColor-rest: #f6f8fa;
+  --control-bgColor-hover: #eff2f5;
+  --control-bgColor-active: #e6eaef;
+  --control-transparent-bgColor-hover: #818b981a;
+  --control-transparent-bgColor-selected: #818b9826;
+  --overlay-backdrop-bgColor: #c8d1da66;
+  --shadow-floating-small: 0 0 0 1px #d1d9e040, 0 6px 12px -3px #25292e0a, 0 6px 18px 0 #25292e1f;
+  --shadow-floating-large: 0 0 0 1px #d1d9e000, 0 40px 80px 0 #25292e3d;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fgColor-default: #f0f6fc;
+    --fgColor-muted: #9198a1;
+    --fgColor-accent: #4493f8;
+    --fgColor-onEmphasis: #ffffff;
+    --fgColor-attention: #d29922;
+    --fgColor-done: #ab7df8;
+    --fgColor-success: #3fb950;
+    --fgColor-danger: #f85149;
+    --bgColor-default: #0d1117;
+    --bgColor-muted: #151b23;
+    --bgColor-inset: #010409;
+    --bgColor-accent-emphasis: #1f6feb;
+    --bgColor-accent-muted: #388bfd1a;
+    --bgColor-attention-muted: #bb800926;
+    --bgColor-done-muted: #ab7df826;
+    --bgColor-success-muted: #2ea04326;
+    --bgColor-neutral-muted: #656c7633;
+    --bgColor-emphasis: #3d444d;
+    --borderColor-default: #3d444d;
+    --borderColor-muted: #3d444db3;
+    --borderColor-accent-emphasis: #1f6feb;
+    --control-bgColor-rest: #212830;
+    --control-bgColor-hover: #262c36;
+    --control-bgColor-active: #2a313c;
+    --control-transparent-bgColor-hover: #656c7633;
+    --control-transparent-bgColor-selected: #656c7640;
+    --overlay-backdrop-bgColor: #21283066;
+    --shadow-floating-small: 0 0 0 1px #3d444d, 0 6px 12px -3px #01040966, 0 6px 18px 0 #01040966;
+    --shadow-floating-large: 0 0 0 1px #3d444d, 0 24px 48px 0 #010409;
+  }
+}

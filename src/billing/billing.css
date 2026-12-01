@@ -1,37 +1,15 @@
 /*
- * Billing screens, the app bar and the invoice face. Uses the Estimate palette and type through its tokens.
- * Rules are scoped under .billing-screen, .app-bar or .invoice-face, so nothing here reaches the other screens.
+ * Billing screens and the invoice face. Colours come from the tokens (src/design) through the older names.
+ * Rules are scoped under .billing-screen or .invoice-face, so nothing here reaches the other screens.
  */
-
-/* ------------------------------------------------------------------ app bar */
-
-.app-bar {
-  display: flex;
-  gap: 16px;
-  align-items: center;
-  margin: 0 0 12px;
-  padding: 0 0 8px;
-  border-bottom: 1px solid var(--line);
-  font-size: 0.9rem;
-}
-
-.app-bar a {
-  color: var(--muted);
-  font-weight: 650;
-  text-decoration: none;
-  padding: 4px 0;
-}
-
-.app-bar a:hover { color: var(--ink); text-decoration: underline; }
-.app-bar a[aria-current="page"] { color: var(--ink); box-shadow: inset 0 -2px 0 var(--ink); }
 
 /* ------------------------------------------------------------------- screen */
 
 .billing-screen {
-  --b-red: var(--override, #9f1239);
-  --b-red-bg: var(--override-surface, #fff1f2);
-  --b-green: #166534;
-  --b-green-bg: #dcfce7;
+  --b-red: var(--override);
+  --b-red-bg: var(--override-surface);
+  --b-green: var(--fgColor-success);
+  --b-green-bg: var(--bgColor-success-muted);
   min-width: 0;
   font-variant-numeric: tabular-nums;
 }
@@ -41,43 +19,6 @@
 .billing-screen *::after { box-sizing: border-box; }
 
 .billing-page { display: grid; gap: 12px; min-width: 0; }
-
-.billing-header {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 8px 24px;
-}
-
-.billing-title { min-width: 0; }
-.billing-title h1 { margin: 0; font-size: 1.35rem; }
-
-.billing-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 12px;
-  margin-top: 4px;
-  color: var(--muted);
-  font-size: 0.85rem;
-}
-
-.billing-header-side {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px 16px;
-}
-
-.billing-nav { display: flex; gap: 14px; font-size: 0.9rem; }
-.billing-nav a { color: var(--muted); font-weight: 650; text-decoration: none; }
-.billing-nav a:hover { color: var(--ink); text-decoration: underline; }
-.billing-nav a[aria-current="page"] { color: var(--ink); }
-
-.billing-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-
 .billing-muted { color: var(--muted); font-size: 0.85rem; }
 
 .billing-sr {
@@ -112,7 +53,7 @@
 .billing-button { border-color: var(--ink); }
 .billing-button:hover:not(:disabled) { background: var(--band); }
 .billing-button.is-primary { background: var(--ink); color: var(--surface); font-weight: 650; }
-.billing-button.is-primary:hover:not(:disabled) { background: #44403c; }
+.billing-button.is-primary:hover:not(:disabled) { background: var(--fgColor-muted); }
 .billing-button.is-quiet { border-color: var(--line); color: var(--muted); }
 .billing-button.is-danger { border-color: var(--b-red); color: var(--b-red); font-weight: 650; }
 .billing-button:disabled { cursor: not-allowed; opacity: 0.55; }
@@ -162,8 +103,7 @@
 .billing-screen input:focus-visible,
 .billing-screen select:focus-visible,
 .billing-screen textarea:focus-visible,
-.billing-screen a:focus-visible,
-.app-bar a:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.billing-screen a:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 
 .billing-field {
   display: grid;
@@ -371,9 +311,9 @@
   margin: 0 auto;
   padding: 0.6in 0.65in;
   overflow: hidden;
-  background: var(--surface, #fff);
-  border: 1px solid var(--line, #d6d3d1);
-  color: var(--ink, #1c1917);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--ink);
   font-size: 0.9rem;
   line-height: 1.4;
   font-variant-numeric: tabular-nums;
@@ -382,7 +322,7 @@
 .invoice-face.is-preview { border-style: dashed; }
 
 .invoice-face-line { display: block; overflow-wrap: anywhere; }
-.invoice-face .is-pending { color: var(--muted, #57534e); font-style: italic; }
+.invoice-face .is-pending { color: var(--muted); font-style: italic; }
 
 .invoice-face-head {
   display: grid;
@@ -390,7 +330,7 @@
   gap: 16px 32px;
   align-items: start;
   padding-bottom: 18px;
-  border-bottom: 2px solid var(--ink, #1c1917);
+  border-bottom: 2px solid var(--ink);
 }
 
 .invoice-seller-name { display: block; font-size: 1.1rem; margin-bottom: 2px; }
@@ -399,7 +339,7 @@
 .invoice-ident h2 { margin: 0 0 6px; font-size: 1.6rem; letter-spacing: 0.08em; }
 .invoice-ident dl { display: grid; gap: 2px; margin: 0; }
 .invoice-ident dl div { display: flex; justify-content: flex-end; gap: 12px; }
-.invoice-ident dt { color: var(--muted, #57534e); }
+.invoice-ident dt { color: var(--muted); }
 .invoice-ident dd { margin: 0; min-width: 7.5rem; font-weight: 650; white-space: nowrap; }
 
 .invoice-parties {
@@ -411,7 +351,7 @@
 
 .invoice-party h3 {
   margin: 0 0 4px;
-  color: var(--muted, #57534e);
+  color: var(--muted);
   font-size: 0.72rem;
   font-weight: 700;
   letter-spacing: 0.06em;
@@ -420,8 +360,8 @@
 
 .invoice-lines { width: 100%; border-collapse: collapse; table-layout: fixed; }
 .invoice-lines th,
-.invoice-lines td { padding: 6px 0; border-bottom: 1px solid var(--line, #d6d3d1); text-align: left; vertical-align: top; overflow-wrap: anywhere; }
-.invoice-lines th { color: var(--muted, #57534e); font-size: 0.75rem; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; border-bottom-color: var(--ink, #1c1917); }
+.invoice-lines td { padding: 6px 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+.invoice-lines th { color: var(--muted); font-size: 0.75rem; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; border-bottom-color: var(--ink); }
 .invoice-lines th.billing-num,
 .invoice-lines td.billing-num { width: 9rem; padding-left: 12px; text-align: right; overflow-wrap: normal; }
 
@@ -436,12 +376,12 @@
 }
 
 .invoice-totals div { display: flex; justify-content: space-between; gap: 16px; padding: 3px 0; }
-.invoice-totals dt { color: var(--muted, #57534e); }
+.invoice-totals dt { color: var(--muted); }
 .invoice-totals dd { margin: 0; font-weight: 600; }
-.invoice-totals .is-total { margin-top: 4px; padding-top: 6px; border-top: 2px solid var(--ink, #1c1917); font-size: 1.05rem; }
-.invoice-totals .is-total dt { color: var(--ink, #1c1917); font-weight: 700; }
+.invoice-totals .is-total { margin-top: 4px; padding-top: 6px; border-top: 2px solid var(--ink); font-size: 1.05rem; }
+.invoice-totals .is-total dt { color: var(--ink); font-weight: 700; }
 .invoice-totals .is-total dd { font-weight: 700; }
-.invoice-totals .is-missing dd { color: var(--muted, #57534e); font-weight: 500; font-style: italic; }
+.invoice-totals .is-missing dd { color: var(--muted); font-weight: 500; font-style: italic; }
 
 .invoice-totals.is-draft { width: 100%; margin: 0; padding: 10px 12px; background: var(--surface); border: 1px solid var(--line); }
 
@@ -452,8 +392,8 @@
   gap: 4px 16px;
   margin-top: 28px;
   padding-top: 8px;
-  border-top: 1px solid var(--line, #d6d3d1);
-  color: var(--muted, #57534e);
+  border-top: 1px solid var(--line);
+  color: var(--muted);
   font-size: 0.72rem;
 }
 
@@ -464,7 +404,7 @@
   align-items: center;
   justify-content: center;
   pointer-events: none;
-  color: rgba(159, 18, 57, 0.22);
+  color: var(--paper-void-mark);
   font-size: 9rem;
   font-weight: 800;
   letter-spacing: 0.12em;
@@ -473,7 +413,7 @@
   print-color-adjust: exact;
 }
 
-.invoice-packet { margin-top: 28px; padding-top: 16px; border-top: 2px solid var(--ink, #1c1917); break-before: page; }
+.invoice-packet { margin-top: 28px; padding-top: 16px; border-top: 2px solid var(--ink); break-before: page; }
 .invoice-packet > h2 { margin: 0 0 10px; font-size: 1rem; }
 .invoice-packet-body.draws-screen { padding: 0; max-width: none; background: none; }
 .invoice-packet-body .draw-packet { border: 0; padding: 0; max-width: none; }
@@ -487,7 +427,6 @@
 }
 
 @media screen and (max-width: 700px) {
-  .billing-header-side { justify-content: flex-start; width: 100%; }
   .billing-search { flex: 1 1 100%; width: 100%; }
   .billing-screen input,
   .billing-screen select,
@@ -558,8 +497,7 @@
 @media print {
   html:has(.billing-screen),
   html:has(.billing-screen) body,
-  html:has(.billing-screen) #root { background: #fff; }
-  .app-bar,
+  html:has(.billing-screen) #root { background: var(--bgColor-default); }
   .billing-screen .no-print,
   .billing-screen .billing-banner,
   .billing-screen .billing-confirm,

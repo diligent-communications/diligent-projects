@@ -1,0 +1,22 @@
+/*
+ * Copied unchanged from Diligent Communications, modules/app/public/app.css lines 2114 to 2131:
+ * the names the grid reads. Do not edit: everything below this comment is checked against src/design/PINNED.md.
+ */
+:root {
+  --paper: var(--bgColor-default);
+  --ink: var(--fgColor-default);
+  --ink-mid: var(--fgColor-muted);
+  --border: var(--borderColor-default);
+  --accent: var(--fgColor-accent);
+  --on-accent: var(--fgColor-onEmphasis);
+  --late: var(--fgColor-attention);
+  --workspace-font-size: var(--base-text-size-md);
+  --dg-radius: 0;
+  --dg-header-bg: var(--bgColor-muted);
+  --dg-row-alt: var(--bgColor-default);
+  --dg-row-rule-color: var(--borderColor-muted);
+  --dg-column-rule-color: var(--borderColor-muted);
+  --dg-row-min-height: calc(var(--base-size-32) + var(--base-size-8));
+  --dg-cell-block-padding: var(--base-size-6);
+  --dg-cell-inline-padding: var(--base-size-8);
+}

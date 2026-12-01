@@ -1,0 +1,123 @@
+/**
+ * The status footer's store. Each area publishes one item for the record it has open (the estimate, the schedule)
+ * and the footer reads them. A choice the person must make stays in the page; the item only points at it.
+ */
+import { useSyncExternalStore } from 'react';
+import { draftStatusText, screenStatusText, showLocalApiRetry, type LocalRecord } from '../jobs/revision.ts';
+import type { LocalSchedule } from '../schedule/offline-draft.ts';
+
+export type StatusTone = 'ok' | 'busy' | 'attention';
+
+export type StatusItem = {
+  key: string;
+  /** The record: Estimate, Schedule. */
+  name: string;
+  /** A word or two after the name: Saved, Saving, Not saved, Two versions. */
+  short: string;
+  /** The full line, shown when the item is opened. */
+  detail: string;
+  tone: StatusTone;
+  /** The action the full line already offered, such as trying the local API again. */
+  action?: { label: string; run: () => void };
+  /** Machine-readable state for checks and agents, as the old status lines carried it. */
+  state: string;
+};
+
+const order = ['estimate', 'schedule'];
+const items = new Map<string, StatusItem>();
+let snapshot: StatusItem[] = [];
+const listeners = new Set<() => void>();
+
+function publish() {
+  snapshot = [...items.values()].sort((a, b) => rank(a.key) - rank(b.key) || a.key.localeCompare(b.key));
+  for (const listener of listeners) listener();
+}
+
+function rank(key: string) {
+  const at = order.indexOf(key);
+  return at < 0 ? order.length : at;
+}
+
+export function setStatusItem(item: StatusItem) {
+  const before = items.get(item.key);
+  if (before && before.short === item.short && before.detail === item.detail && before.tone === item.tone && before.state === item.state && before.action?.label === item.action?.label && before.name === item.name) {
+    // Same words: keep the new action's closure without waking the footer.
+    items.set(item.key, item);
+    snapshot = snapshot.map((one) => (one.key === item.key ? item : one));
+    return;
+  }
+  items.set(item.key, item);
+  publish();
+}
+
+export function removeStatusItem(key: string) {
+  if (!items.delete(key)) return;
+  publish();
+}
+
+export function statusItems(): StatusItem[] {
+  return snapshot;
+}
+
+export function subscribeStatus(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+export function useStatusItems(): StatusItem[] {
+  return useSyncExternalStore(subscribeStatus, statusItems, statusItems);
+}
+
+/** The job record's item: its estimate, or the job's details before there is one. */
+export function estimateStatus(record: LocalRecord, unsavedEdit: boolean, onEstimateScreen: boolean, retry?: () => void): StatusItem {
+  const detail = `${draftStatusText(record)}. ${screenStatusText(record, unsavedEdit, onEstimateScreen)}`;
+  const state = unsavedEdit ? 'unsaved' : record.saveState;
+  const base = { key: 'estimate', name: record.snapshot.draft ? 'Estimate' : 'Job', detail, state };
+  const action = retry && showLocalApiRetry(record) ? { label: 'Try the local API again', run: retry } : undefined;
+  if (unsavedEdit || record.browserSaveError) return { ...base, short: 'Not saved', tone: 'attention', action };
+  if (record.saveState === 'damaged') return { ...base, short: 'Store unreadable', tone: 'attention', action };
+  if (record.conflict || record.tabNotice) return { ...base, short: 'Two versions', tone: 'attention', action };
+  if (record.saveState === 'offline') return { ...base, short: 'Waiting to send', tone: 'attention', action };
+  if (!record.stored || record.saveState === 'local' || record.pending) return { ...base, short: 'Saving', tone: 'busy', action };
+  return { ...base, short: 'Saved', tone: 'ok', action };
+}
+
+/** The schedule's item, from its device record and the words its screen used to show under the toolbar. */
+export function scheduleStatus(record: LocalSchedule, detail: string, checkNow?: () => void): StatusItem {
+  const base = { key: 'schedule', name: 'Schedule', detail, state: record.saveState };
+  switch (record.saveState) {
+    case 'synced': return { ...base, short: 'Saved', tone: 'ok' };
+    case 'local': return { ...base, short: 'Not sent', tone: 'busy' };
+    case 'sending': return { ...base, short: 'Sending', tone: 'busy', action: checkNow ? { label: 'Check now', run: checkNow } : undefined };
+    case 'uncertain': return { ...base, short: 'Not confirmed', tone: 'attention', action: checkNow ? { label: 'Check now', run: checkNow } : undefined };
+    case 'conflict': return { ...base, short: 'Two versions', tone: 'attention' };
+    case 'refused': return { ...base, short: 'Refused', tone: 'attention' };
+  }
+}
+
+/*
+ * Counts beside a job's tabs, published by the screen that knows them: Schedule's tasks still to confirm. A count
+ * is known once that screen has read its record in this session.
+ */
+let counts: Readonly<Record<string, number>> = {};
+const countListeners = new Set<() => void>();
+
+export function setTabCount(key: string, count: number | null) {
+  if (count === null ? !(key in counts) : counts[key] === count) return;
+  const next = { ...counts };
+  if (count === null) delete next[key];
+  else next[key] = count;
+  counts = next;
+  for (const listener of countListeners) listener();
+}
+
+export function tabCounts(): Readonly<Record<string, number>> {
+  return counts;
+}
+
+export function useTabCounts(): Readonly<Record<string, number>> {
+  return useSyncExternalStore((listener) => {
+    countListeners.add(listener);
+    return () => countListeners.delete(listener);
+  }, tabCounts, tabCounts);
+}

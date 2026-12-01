@@ -1,17 +1,17 @@
-/* Schedule. Uses the app's tokens from ui/estimate.css, with fallbacks so the screen also stands alone. */
+/* Schedule. Its colour names point at the tokens (src/design), through the older names in ui/estimate.css. */
 .schedule-app {
-  --s-ink: var(--ink, #1c1917);
-  --s-muted: var(--muted, #57534e);
-  --s-surface: var(--surface, #ffffff);
-  --s-line: var(--line, #d6d3d1);
-  --s-band: var(--band, #f5f5f4);
-  --s-select: var(--select, #e7e5e4);
-  --s-confirmed: #15803d;
-  --s-confirmed-surface: #f0fdf4;
-  --s-tentative: #b45309;
-  --s-tentative-surface: #fffbeb;
-  --s-error: var(--override, #9f1239);
-  --s-error-surface: var(--override-surface, #fff1f2);
+  --s-ink: var(--ink);
+  --s-muted: var(--muted);
+  --s-surface: var(--surface);
+  --s-line: var(--line);
+  --s-band: var(--band);
+  --s-select: var(--select);
+  --s-confirmed: var(--fgColor-success);
+  --s-confirmed-surface: var(--bgColor-success-muted);
+  --s-tentative: var(--fgColor-attention);
+  --s-tentative-surface: var(--bgColor-attention-muted);
+  --s-error: var(--override);
+  --s-error-surface: var(--override-surface);
   max-width: 1240px;
   margin: 0 auto;
   padding: 16px;
@@ -57,9 +57,8 @@
   color: var(--s-muted);
   cursor: pointer;
 }
-.view-switch button[aria-pressed="true"] { background: var(--s-ink); color: #fff; font-weight: 600; }
+.view-switch button[aria-pressed="true"] { background: var(--bgColor-emphasis); color: var(--fgColor-onEmphasis); font-weight: 600; }
 
-.schedule-save { margin: 10px 0 0; font-size: 0.88rem; color: var(--s-muted); }
 
 /* Needs confirmation: filters the sheet to tasks the contractor still has to confirm. */
 .filter-toggle {
@@ -73,7 +72,7 @@
   font-weight: 650;
   cursor: pointer;
 }
-.filter-toggle[aria-pressed="true"] { border-color: var(--s-ink); background: var(--s-ink); color: #fff; }
+.filter-toggle[aria-pressed="true"] { border-color: var(--bgColor-emphasis); background: var(--bgColor-emphasis); color: var(--fgColor-onEmphasis); }
 .sheet-note { padding: 12px; }
 
 /* ---- Sheet ---- */
@@ -91,8 +90,9 @@
 .schedule-table caption { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 
 /*
- * Fixed columns total 920px (Confirmation is 164px so the toggle, about 147px, fits inside its 152px content box). The sheet layout is used only from 1280px wide, where the table is at least 1208px, so
- * the Task column always keeps 288px or more. Narrower screens use the card layout below.
+ * Fixed columns total 920px (Confirmation is 164px so the toggle, about 147px, fits inside its 152px content box). The sheet layout is used from 1280px wide. Its table sits in the 1120px .estimate-app wrapper, which caps it at about 1086px, so
+ * Task keeps about 166px. Beside the shell's 192px sidebar the wrapper is narrower until 1328px; the rules at the end of this file
+ * take that room back there. Narrower screens use the card layout below.
  */
 .schedule-table col.w-confirm { width: 164px; }
 .schedule-table col.w-contact { width: 144px; }
@@ -152,7 +152,7 @@
   cursor: pointer;
 }
 .pin-button.is-quiet, .row-button { border-color: var(--s-line); }
-.row-button.is-primary { border-color: var(--s-ink); background: var(--s-ink); color: #fff; }
+.row-button.is-primary { border-color: var(--bgColor-emphasis); background: var(--bgColor-emphasis); color: var(--fgColor-onEmphasis); }
 .row-button.is-danger { border-color: var(--s-error); color: var(--s-error); }
 .pin-button:disabled { opacity: 0.45; cursor: not-allowed; }
 .text-button { padding: 0; border: 0; background: none; color: inherit; font: inherit; font-weight: 600; text-decoration: underline; cursor: pointer; }
@@ -172,9 +172,9 @@
   flex: 0 0 auto;
   min-height: 32px;
   padding: 0 10px;
-  border: 1px solid var(--s-ink);
-  background: var(--s-ink);
-  color: #fff;
+  border: 1px solid var(--bgColor-emphasis);
+  background: var(--bgColor-emphasis);
+  color: var(--fgColor-onEmphasis);
   font: inherit;
   font-size: 0.82rem;
   font-weight: 600;
@@ -282,7 +282,7 @@
   width: 44px;
   height: 26px;
   border-radius: 13px;
-  background: #d6d3d1;
+  background: var(--borderColor-default);
   transition: background 120ms ease;
 }
 .confirm-thumb {
@@ -292,8 +292,8 @@
   width: 20px;
   height: 20px;
   border-radius: 50%;
-  background: #fff;
-  box-shadow: 0 1px 2px rgb(0 0 0 / 30%);
+  background: var(--fgColor-onEmphasis);
+  box-shadow: var(--shadow-floating-small);
   transition: transform 120ms ease;
 }
 .confirm-toggle.is-on .confirm-track { background: var(--s-confirmed); }
@@ -345,7 +345,7 @@
 .cal-grid { width: 100%; table-layout: fixed; border-collapse: collapse; background: var(--s-surface); border: 1px solid var(--s-line); }
 .cal-grid th { padding: 6px 4px; background: var(--s-band); font-size: 0.78rem; font-weight: 650; text-align: left; color: var(--s-muted); }
 .cal-grid td { padding: 0; border: 1px solid var(--s-line); vertical-align: top; }
-.cal-grid td.is-weekend { background: #fafaf9; }
+.cal-grid td.is-weekend { background: var(--bgColor-muted); }
 
 .cal-day {
   display: flex;
@@ -364,7 +364,7 @@
   cursor: pointer;
   position: relative;
 }
-.cal-grid td.is-outside .cal-day { color: #a8a29e; }
+.cal-grid td.is-outside .cal-day { color: var(--fgColor-muted); }
 .cal-day.is-selected { box-shadow: inset 0 0 0 2px var(--s-ink); }
 .cal-num { font-size: 0.85rem; font-weight: 600; font-variant-numeric: tabular-nums; }
 .cal-day.is-today .cal-num {
@@ -373,8 +373,8 @@
   width: 24px;
   height: 24px;
   border-radius: 50%;
-  background: var(--s-ink);
-  color: #fff;
+  background: var(--bgColor-emphasis);
+  color: var(--fgColor-onEmphasis);
 }
 .cal-count {
   position: absolute;
@@ -480,3 +480,14 @@
 /* Inside the job shell, which already gives the page its width and side padding. */
 .schedule-shell { max-width: 1240px; padding-bottom: 0; }
 .schedule-shell > .schedule-app { padding: 4px 0 16px; }
+
+/*
+ * From 1280px to 1327px the shell's 192px sidebar leaves the wrapper about 48px narrower than its 1120px cap, which
+ * would squeeze the Task column. The sheet takes that room back from its own side gutters and two fixed columns, so
+ * Task keeps at least the 166px it has at the cap. From 1328px the wrapper is at its cap and these rules are not needed.
+ */
+@media (min-width: 1280px) and (max-width: 1327px) {
+  .estimate-app.schedule-shell { padding-left: 8px; padding-right: 8px; }
+  .schedule-table col.w-contact { width: 128px; }
+  .schedule-table col.w-after { width: 196px; }
+}
