@@ -3,6 +3,95 @@
  * helper pane and status footer) is hidden and the page flows in one column. The colours are set back to their
  * light values in projects.css. Each area keeps its own print rules for what is inside its pages.
  */
+.packet-business,
+.packet-parties,
+.packet-sheet [data-packet] section > p {
+  overflow-wrap: anywhere;
+}
+
+.packet-business {
+  margin: 0 0 12px;
+  white-space: pre-line;
+}
+
+.packet-parties {
+  margin: 0 0 12px;
+}
+
+.packet-parties > div {
+  display: grid;
+  grid-template-columns: 8rem minmax(0, 1fr);
+}
+
+.packet-parties dt,
+.packet-tax {
+  color: var(--muted);
+}
+
+.packet-parties dd {
+  margin: 0;
+}
+
+.packet-total,
+.packet-owner-total {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  margin: 8px 0 4px;
+}
+
+.packet-total [data-contractor-charge] {
+  font-size: 1.35rem;
+}
+
+@media screen and (max-width: 700px) {
+  .packet-sheet [data-packet="proposal"] .packet-table tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "item amount" "info other";
+    min-height: 36px;
+    border-bottom: 1px solid var(--line);
+    padding: 4px 0;
+    gap: 0 12px;
+  }
+
+  .packet-sheet [data-packet="proposal"] .packet-table tbody td {
+    display: block;
+    border: 0;
+    padding: 0;
+    width: auto;
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .packet-sheet [data-packet="proposal"] .packet-table td::before {
+    content: none;
+  }
+
+  .packet-sheet [data-pricing] td:nth-child(1),
+  .packet-sheet [data-owner-paid] td:nth-child(1),
+  .packet-sheet [data-schedule] td:nth-child(2) { grid-area: item; }
+
+  .packet-sheet [data-pricing] td:nth-child(4),
+  .packet-sheet [data-owner-paid] td:nth-child(2),
+  .packet-sheet [data-schedule] td:nth-child(3) { grid-area: amount; text-align: right; }
+
+  .packet-sheet [data-pricing] td:nth-child(2),
+  .packet-sheet [data-owner-paid] td:nth-child(3),
+  .packet-sheet [data-schedule] td:nth-child(1) { grid-area: info; color: var(--muted); }
+
+  .packet-sheet [data-pricing] td:nth-child(3),
+  .packet-sheet [data-owner-paid] td:nth-child(4),
+  .packet-sheet [data-schedule] td:nth-child(4) { grid-area: other; color: var(--muted); text-align: right; }
+
+  .packet-sheet [data-owner-paid] td:nth-child(4)::before { content: "Contractor "; }
+  .packet-sheet [data-schedule] td:nth-child(3)::after { content: " workdays"; }
+  .packet-sheet [data-schedule] td:nth-child(4)::before { content: "Follows "; }
+}
+
 @media print {
   @page { size: letter; margin: 0.75in; }
 
@@ -34,5 +123,10 @@
 
   .no-print {
     display: none !important;
+  }
+
+  .packet-total,
+  .packet-owner-total {
+    break-inside: avoid;
   }
 }

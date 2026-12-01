@@ -18,7 +18,8 @@ export function previewPinStep(record: LocalRecord, unsavedEdit: boolean, refres
   if (isWorkingRevision ? !canPinPreview(record, unsavedEdit) :
     unsavedEdit || !record.stored || record.browserSaveError || record.saveState !== 'synced') return 'wait';
   const pinned = record.pinnedPreview;
-  if (pinned?.revision === revision && (!isWorkingRevision || canonicalJson(pinned.snapshot) === canonicalJson(record.snapshot))) return 'shown';
+  if (pinned?.packet.schema === 'estimate-packet/v1' && pinned.revision === revision
+    && (!isWorkingRevision || canonicalJson(pinned.snapshot) === canonicalJson(record.snapshot))) return 'shown';
   return 'pin';
 }
 

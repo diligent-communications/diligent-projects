@@ -9,7 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { createElement, Fragment } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
-import { deriveDraft, freezeTemplate, type EstimateTemplate } from '../estimate/model.ts';
+import { deriveDraft, freezeTemplate, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
+import { proposalContent } from '../estimate/proposal.ts';
 import { buildPacket } from '../jobs/packet.ts';
 import { routeFromHash } from '../shell/routes.ts';
 
@@ -56,19 +57,24 @@ test('Jobs is a grid of job, customer, site and stage; a phone shows the job on 
   assert.deepEqual(routeForRow(1), { name: 'job', jobId: 'SYN-JOB-2' }, 'the second row opens a different job');
 });
 
-test('the estimate packet is paper alone: no toolbar or status line, and the plan sketch takes the paper colours', async () => {
+test('the empty estimate packet is paper alone, with pricing and incomplete lines but no sample sections', async () => {
   const { PacketPreview } = await vite.ssrLoadModule('/src/ui/PacketPreview.tsx') as PacketModule;
   const template = freezeTemplate(templateData as EstimateTemplate);
-  const snapshot = { jobId: 'SYN-JOB-1', customerName: 'Sample Customer', customerPhone: '', siteLabel: '12 Test Lane', templateId: template.id, draft: deriveDraft(template, 'SYN-JOB-1'), documents: [] };
+  const snapshot = { jobId: 'SYN-JOB-1', customerName: 'Synthetic Customer', customerPhone: '', siteLabel: '12 Test Lane', templateId: template.id, draft: deriveDraft(template, 'SYN-JOB-1'), documents: [] };
   const packet = buildPacket(snapshot, 3, template);
   const proposal = renderToStaticMarkup(createElement(PacketPreview, { packet, view: 'proposal' }));
   assert.match(proposal, /^<section class="packet" data-preview-revision="3"><article class="packet-sheet" data-page="letter" data-packet-view="proposal">/, 'the paper comes first');
   assert.doesNotMatch(proposal, /packet-toolbar|role="status"|Preview of saved revision/);
   assert.match(proposal, /data-packet="proposal"/);
-  assert.match(proposal, /<rect class="plan-page"/);
-  assert.doesNotMatch(proposal, /#[0-9a-fA-F]{3,8}\b|fill="|stroke="/, 'no raw colour in the sketch');
+  assert.match(proposal, /\$220\.00/);
+  assert.match(proposal, /data-line="carpet".*\$0\.00 lower-cost carpet substitution/);
+  assert.match(proposal, /data-incomplete="exterior-doors"/);
+  assert.match(proposal, /Tax not applied/);
+  assert.doesNotMatch(proposal, /sample|data-slice-limits|<svg|Specifications|Costs paid directly by the owner|Schedule template|Marked-up plans|Exclusions|Owner obligations/i);
+  assert.doesNotMatch(proposal, /#[0-9a-fA-F]{3,8}\b|fill="|stroke="/, 'paper colors come from the shared tokens');
   const contract = renderToStaticMarkup(createElement(PacketPreview, { packet, view: 'contract' }));
   assert.match(contract, /data-packet="contract"/);
+  assert.doesNotMatch(contract, /sample|data-slice-limits/i);
 
   // The packet shares the invoice face's page: width, margins, type size and title size.
   const rule = (css: string, selector: string) => {
@@ -86,4 +92,41 @@ test('the estimate packet is paper alone: no toolbar or status line, and the pla
   }
   assert.match(billing, /\.invoice-ident h2 \{[^}]*font-size: 1\.6rem/);
   assert.match(rule(estimate, '.packet-sheet h1'), /font-size: 1\.6rem;/);
+});
+
+test('the proposal prints the saved sections in order and the contract leaves wording unprinted', async () => {
+  const { PacketPreview } = await vite.ssrLoadModule('/src/ui/PacketPreview.tsx') as PacketModule;
+  const template = freezeTemplate(templateData as EstimateTemplate);
+  const draft = setQuantity(deriveDraft(template, 'SYN-PAPER'), 'exterior-doors', 3);
+  draft.proposal = {
+    ...proposalContent(draft),
+    specifications: [{ id: 'finish', text: 'Provide a smooth finish.' }],
+    ownerPaid: [{ id: 'permit', text: 'Building permit', costCents: 50000 }, { id: 'street', text: 'Street use permit', costCents: null }],
+    exclusions: [{ id: 'guards', text: 'Gutter guards', costCents: 15000 }, { id: 'landscape', text: 'Landscaping', costCents: null }],
+    ownerObligations: [{ id: 'access', text: 'Provide site access.' }],
+    scheduleTemplateId: 'house-build-starter',
+    planDocumentIds: ['plan-a'],
+  };
+  const snapshot = {
+    jobId: 'SYN-PAPER', customerName: 'Synthetic Customer', customerPhone: '', siteLabel: '12 Test Lane',
+    templateId: template.id, draft, documents: [{ id: 'plan-a', name: 'synthetic-plan.txt', sha256: 'abc', mediaType: 'text/plain', byteLength: 3 }],
+  };
+  const business = { name: 'Synthetic Builder', address: '100 Test Lane', phone: '555-0100', email: '' };
+  const packet = buildPacket(snapshot, 3, template, { business, contract: { text: 'Wording held for the contract.', signerName: '', signerTitle: '' } });
+  const proposal = renderToStaticMarkup(createElement(PacketPreview, { packet, view: 'proposal' }));
+  assert.deepEqual(Array.from(proposal.matchAll(/<h[12]>([^<>]+)<\/h[12]>/g), (match) => match[1]), [
+    'Proposal', 'Specifications', 'Pricing', 'Costs paid directly by the owner', 'Schedule template', 'Marked-up plans', 'Exclusions', 'Owner obligations',
+  ]);
+  assert.match(proposal, /<h1>Proposal<\/h1>.*Synthetic Builder.*Synthetic Customer.*12 Test Lane/);
+  assert.match(proposal, /Contractor proposed charge.*data-contractor-charge="170500">\$1,705\.00/);
+  assert.match(proposal, /Building permit.*\$500\.00.*>Owner<.*>\$0\.00</);
+  assert.match(proposal, /Street use permit.*>Not known yet<.*>Owner<.*>\$0\.00</);
+  assert.match(proposal, /Owner-paid costs, known \(1 not known yet\)<\/strong><span>\$500\.00/);
+  assert.match(proposal, /Site and foundation.*Excavation.*>2<.*Site layout and stakes/);
+  assert.match(proposal, /<h2>Marked-up plans<\/h2><p>synthetic-plan\.txt<\/p>/);
+  assert.match(proposal, /Gutter guards · Known cost \$150\.00, not a contractor charge.*>Landscaping<\/p>/);
+  assert.doesNotMatch(proposal, /<svg|sample|Wording held|\d{4}-\d{2}-\d{2}/i);
+  const contract = renderToStaticMarkup(createElement(PacketPreview, { packet, view: 'contract' }));
+  assert.match(contract, /Synthetic Builder.*Building permit · \$500\.00.*Street use permit · Not known yet.*Gutter guards.*Landscaping/);
+  assert.doesNotMatch(contract, /Wording held|Signature|sample/i);
 });
