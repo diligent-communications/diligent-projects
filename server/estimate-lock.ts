@@ -1,0 +1,55 @@
+import type { EstimateLockEvent } from '../src/draws/model.ts';
+import { projectLine, type EstimateDraft } from '../src/estimate/model.ts';
+import { canonicalJson, type JobSnapshot } from '../src/jobs/revision.ts';
+import { OperationFailure } from './catalog.ts';
+import { drawsStoreFor, revisionBook, type DrawsRecord } from './draws-store.ts';
+import type { JobStore, StoredJob } from './job-store.ts';
+
+/** The Draw book owns the lock. Older books recorded acceptance in their write history. */
+export function estimateLockState(store: JobStore, record: DrawsRecord | null, job: StoredJob) {
+  const history: EstimateLockEvent[] = record?.book.estimateHistory ?? [];
+  if (history.length > 0) {
+    const accepted = [...history].reverse().find((event) => event.kind === 'accepted');
+    return { locked: history.at(-1)?.kind === 'accepted', acceptedRevision: accepted?.estimateRevision ?? null, history };
+  }
+  const original = record?.history.find((event) => event.operation === 'estimate.accept');
+  if (!record || !original) return { locked: false, acceptedRevision: null, history };
+  const approved = (revisionBook(record, original.revision) ?? record.book).lines;
+  const dated = new Map(job.history.map((event) => [event.revision, event.at]));
+  // Older acceptance writes kept the book and actor, but did not name the estimate revision.
+  // Recover the latest earlier snapshot that matches its approved line identities and amounts.
+  const accepted = store.readSnapshots(job.snapshot.jobId).find(({ revision, snapshot }) => {
+    const at = dated.get(revision);
+    if (at && at > original.at) return false;
+    const lines = snapshot.draft?.lines;
+    return lines?.length === approved.length && lines.every((line, index) => {
+      const originalLine = approved[index];
+      return originalLine?.lineId === line.lineId && originalLine.approvedCents === projectLine(line).chargeBeforeTaxCents;
+    });
+  });
+  const estimateRevision = accepted?.revision ?? null;
+  return {
+    locked: true,
+    acceptedRevision: estimateRevision,
+    history: [{ kind: 'accepted', estimateRevision, actor: original.actor, at: original.at }] satisfies EstimateLockEvent[],
+  };
+}
+
+/** A name-only line edit can be saved while locked. All pricing inputs and line identities are protected. */
+export function checkEstimateLock(store: JobStore, before: JobSnapshot, after: JobSnapshot) {
+  const { draft } = before;
+  if (!draft || draft === after.draft) return;
+  const record = drawsStoreFor(store).read(before.jobId);
+  if (!record) return;
+  const state = record.book.estimateHistory?.at(-1);
+  if (state ? state.kind === 'unlocked' : !record.history.some((event) => event.operation === 'estimate.accept')) return;
+  if (!after.draft || canonicalJson(pricing(draft)) !== canonicalJson(pricing(after.draft))) {
+    throw new OperationFailure('estimate_locked', 'This estimate is accepted. Unlock it in Settings before changing amounts.');
+  }
+}
+
+function pricing(draft: EstimateDraft) {
+  return [draft.templateId, draft.taxApplied, draft.lines.map((line) => [
+    line.lineId, line.categoryId, line.unit, line.quantity, line.unitCostCents, line.markupBps, line.manualCostCents, line.link,
+  ])];
+}

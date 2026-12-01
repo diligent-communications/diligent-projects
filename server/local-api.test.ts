@@ -32,6 +32,64 @@ test('request guards stay on loopback and reject the wrong metadata', () => {
   assert.equal(loopbackRejection('POST', { host: '127.0.0.1:5199', 'content-type': 'text/plain' }), 'unsupported_content_type');
 });
 
+test('the app sync route locks estimate prices and line identity, while a rename keeps its revision history', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-estimate-lock-'));
+  const store = createJobStore(directory);
+  const server = createServer((request, response) => void handleApi(store, request, response));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const post = (path: string, body: unknown) => fetch(`http://127.0.0.1:${address.port}${path}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const original = snapshot('Synthetic Customer');
+  const { jobId } = original;
+  const draft = setQuantity(deriveDraft(templateOnDisk, jobId), 'exterior-doors', 2);
+  original.draft = draft;
+  const sync = (opId: string, updated: typeof draft, baseRevision = 1) =>
+    post(`/api/jobs/${jobId}/draft`, { opId, baseRevision, snapshot: { ...original, draft: updated } });
+  try {
+    assert.equal((await post('/api/jobs', { jobId, snapshot: original })).status, 200);
+    const operation = (name: string, input: object) => post(`/api/operations/${name}`, { input: { jobId, ...input }, actor: { kind: 'person' } });
+    assert.equal((await operation('estimate.accept', { requestId: 'accept-app', estimateRevision: 1 })).status, 200);
+    for (const updated of [
+      setQuantity(draft, 'exterior-doors', 3),
+      setManualCost(draft, 'materials', 500),
+      { ...draft, lines: draft.lines.slice(1) },
+      { ...draft, lines: draft.lines.map((line) => ({ ...line, unitCostCents: line.unitCostCents + 1 })) },
+    ]) {
+      const response = await sync('locked-edit', updated);
+      assert.equal(response.status, 409);
+      assert.equal((await response.json()).code, 'estimate_locked');
+    }
+    assert.equal(store.readJob(jobId)?.revision, 1);
+    const renamed = { ...draft, lines: draft.lines.map((line) => line.lineId === 'materials' ? { ...line, name: 'Framing materials' } : line) };
+    assert.equal((await sync('rename-app', renamed)).status, 200);
+    assert.equal(store.readRevision(jobId, 1)?.snapshot.draft?.lines[0]?.name, 'Materials');
+    assert.equal(store.readRevision(jobId, 2)?.snapshot.draft?.lines[0]?.name, 'Framing materials');
+    assert.equal(store.readRevision(jobId, 2)?.entry?.actor?.kind, 'person');
+    assert.equal((await operation('estimate.unlock', { requestId: 'unlock-app', baseRevision: 1, reason: 'Synthetic edit' })).status, 200);
+    assert.equal((await sync('edit-app', setQuantity(renamed, 'exterior-doors', 3), 2)).status, 200);
+    for (const field of ['lineId', 'categoryId'] as const) {
+      const updated = { ...renamed, lines: renamed.lines.map((line, index) => index === 0 ? { ...line, [field]: 'change-orders' } : line) };
+      assert.equal((await sync(`reserve-${field}`, updated, store.readJob(jobId)!.revision)).status, 200);
+      const refused = await operation('estimate.accept', { requestId: 'reject-reserved' });
+      assert.equal(refused.status, 422);
+      assert.equal((await refused.json()).error.code, 'estimate_reserved_id');
+    }
+    assert.equal((await sync('restore-ids', setQuantity(renamed, 'exterior-doors', 3), 5)).status, 200);
+    assert.equal((await operation('estimate.accept', { requestId: 'reaccept-app', estimateRevision: 6 })).status, 200);
+    const rejected = await sync('locked-again', setQuantity(renamed, 'exterior-doors', 4), 6);
+    assert.equal(rejected.status, 409);
+    assert.equal((await rejected.json()).code, 'estimate_locked');
+  } finally {
+    server.close();
+    await once(server, 'close');
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test('a foreign origin is refused before the temp store changes', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'projects-local-api-'));
   const store = createJobStore(directory);

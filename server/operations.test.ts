@@ -50,13 +50,13 @@ function line(result: Record<string, unknown>, lineId: string) {
   return row as { projection: Record<string, unknown>; helper: string; calculation: string };
 }
 
-test('the catalog lists every operation once, with its CLI command, MCP tool, HTTP route and a strict input schema', () => {
+test('the catalog lists every operation once, with its CLI command, MCP tool, HTTP route and a strict input schema except for estimate.accept', () => {
   const names = operations.map((operation) => operation.name);
   const tools = operations.map((operation) => operation.tool);
   assert.equal(new Set(names).size, names.length);
   assert.equal(new Set(tools).size, tools.length);
   assert.deepEqual(estimateOperations.map((operation) => operation.name).sort(), [
-    'document.attach', 'document.read', 'document.remove', 'estimate.read', 'estimate.reconnect', 'estimate.set_manual_cost',
+    'document.attach', 'document.read', 'document.remove', 'estimate.read', 'estimate.reconnect', 'estimate.rename_line', 'estimate.set_manual_cost',
     'estimate.set_quantity', 'estimate.start', 'job.create', 'job.read', 'job.update_details',
     'preview.read', 'revision.read', 'template.read',
   ]);
@@ -64,7 +64,7 @@ test('the catalog lists every operation once, with its CLI command, MCP tool, HT
     assert.equal(entry.cli, `projects ${entry.name}`);
     assert.equal(entry.http[0], `POST /api/operations/${entry.name}`);
     assert.match(entry.mcpTool, /^[a-z_]+$/);
-    assert.equal((entry.inputSchema as { additionalProperties: boolean }).additionalProperties, false);
+    assert.equal((entry.inputSchema as { additionalProperties: boolean }).additionalProperties, entry.name === 'estimate.accept', entry.name);
     const required = (entry.inputSchema as { required: string[] }).required;
     // A job-scoped revisioned write leads with jobId, baseRevision and requestId. Billing records are not per job:
     // each Billing write leads with its own record ID (none for settings), then baseRevision and requestId.

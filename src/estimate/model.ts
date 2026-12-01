@@ -136,6 +136,13 @@ function replaceLine(draft: EstimateDraft, lineId: string, change: Partial<Draft
   return { ...draft, lines };
 }
 
+export const maxEstimateLineNameLength = 500;
+export const maxUnlockReasonLength = 500;
+
+export function renameEstimateLine(draft: EstimateDraft, lineId: string, name: string): EstimateDraft {
+  return replaceLine(draft, lineId, { name: name.trim() });
+}
+
 function assertStoredLine(draft: EstimateDraft, lineId: string): EstimateDraft {
   const line = draft.lines.find((item) => item.lineId === lineId);
   if (!line) throw new EstimateInputError(`unknown_line:${lineId}`);

@@ -15,6 +15,8 @@ import { ScheduleRoute } from '../schedule/ScheduleRoute';
 import { DrawsRoute } from '../draws/DrawsRoute';
 import { AcceptEstimateAction } from './AcceptEstimateDialog';
 import { readDrawsStanding, type DrawsStanding } from '../draws/http-transport';
+import { EstimateUnlockSettings } from './EstimateUnlockSettings';
+import { useEstimateLock } from './estimate-lock-read';
 import { PacketPreview, type PacketView } from './PacketPreview';
 import { jobColumns, jobNarrow, jobRows } from './jobs-list';
 import { previewPinStep } from './preview-pin';
@@ -84,6 +86,9 @@ function documentPlace(record: LocalRecord, documentId: string) {
 export function JobApp() {
   const [route, setRoute] = useState(() => routeFromHash(window.location.hash));
   const activeJob = 'jobId' in route ? route.jobId : null;
+  // Billing lives outside the job routes. Settings uses the job the person came from.
+  const [settingsJobId, setSettingsJobId] = useState(activeJob);
+  const [settingsLockReads, setSettingsLockReads] = useState(0);
   const [writerId] = useState(() => `tab-${crypto.randomUUID()}`);
   const [sessions, setSessions] = useState(() => new Map<string, LocalRecord | null>(activeJob ? [[activeJob, null]] : []));
   const [savedJobs, setSavedJobs] = useState<JobListEntry[] | null>(null);
@@ -102,6 +107,9 @@ export function JobApp() {
       const next = routeFromHash(window.location.hash);
       if ('jobId' in next) {
         setSessions((current) => current.has(next.jobId) ? current : new Map(current).set(next.jobId, null));
+        setSettingsJobId(next.jobId);
+      } else if (next.name === 'home') {
+        setSettingsJobId(null);
       }
       setRoute(next);
     };
@@ -160,6 +168,9 @@ export function JobApp() {
   const jobs = visibleJobs(savedJobs ?? [], local.values());
   const allJobs = jobs.length;
   const rootStage = { hasEstimate: false, accepted: false };
+  const settingsOpen = route.name === 'billing' && route.view.name === 'settings';
+  const settingsJob = settingsJobId ? local.get(settingsJobId) : undefined;
+  const settingsLock = useEstimateLock(settingsJobId, settingsOpen ? 'settings' : undefined, settingsJob, settingsLockReads);
 
   return (
     <>
@@ -177,7 +188,11 @@ export function JobApp() {
       {route.name === 'billing' ? (
         <AppShell route={route} jobId="" stage={rootStage} jobCount={allJobs} title={null}>
           <div className="estimate-app billing-shell">
-            <BillingRoute view={route.view} jobIds={(savedJobs ?? []).map((job) => job.jobId)} />
+            <BillingRoute view={route.view} jobIds={(savedJobs ?? []).map((job) => job.jobId)} jobSettings={
+              settingsJobId && settingsLock && settingsLock.history.length > 0 ? (
+                <EstimateUnlockSettings key={settingsJobId} jobId={settingsJobId} lock={settingsLock} onChange={() => setSettingsLockReads((count) => count + 1)} />
+              ) : undefined
+            } />
           </div>
         </AppShell>
       ) : null}
@@ -233,6 +248,8 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
   }, [jobId, screen, drawsReads]);
   const reloadDraws = () => setDrawsReads((count) => count + 1);
   const [record, setRecord] = useState(initialRecord);
+  const estimateLock = useEstimateLock(jobId, screen, record, drawsReads);
+  const hasEstimate = Boolean(record?.snapshot.draft);
   const [preview, setPreview] = useState<{ name: string; text?: string; url?: string; mediaType?: string; missing?: boolean } | null>(null);
   const [fileError, setFileError] = useState('');
   const [storeError, setStoreError] = useState('');
@@ -598,6 +615,10 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
 
   function pinPreview() {
     const current = recordRef.current;
+    if (estimateLock?.locked) {
+      window.location.hash = jobHref(jobId, 'preview');
+      return;
+    }
     if (!current || !canPinPreview(current, unsavedEdit)) return;
     const next = pinSavedRevision(current, template);
     void commit(next);
@@ -614,7 +635,7 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
       return;
     }
     const current = recordRef.current;
-    if (previewVisit.current === 'pinned' || !current) return;
+    if (previewVisit.current === 'pinned' || !current || estimateLock?.locked) return;
     const step = previewPinStep(current, unsavedEdit, loadRefreshSettled);
     if (step === 'wait') return;
     previewVisit.current = 'pinned';
@@ -709,10 +730,16 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
   // The job record's save state goes to the status footer, on every screen; it is no longer a line at the top.
   const onEstimateScreen = screen === 'estimate';
   const jobPage = screen === 'job';
+  const amountLocked = estimateLock?.locked === true;
+  const lockLabel = amountLocked ? 'Accepted estimate' : estimateLock ? 'Unlocked working copy' : 'Acceptance status unavailable';
   // The job record's item shows on the screens that show that record: the Job page, Estimate and Preview.
   const jobRecordOpen = screen === 'job' || screen === 'estimate' || screen === 'preview';
   useEffect(() => {
-    if (record && jobRecordOpen) setStatusItem(estimateStatus(record, !jobPage && unsavedEdit, onEstimateScreen, retrySync, jobPage));
+    if (!record || !jobRecordOpen) return;
+    const status = estimateStatus(record, !jobPage && unsavedEdit, onEstimateScreen, retrySync, jobPage);
+    setStatusItem(onEstimateScreen && hasEstimate
+      ? { ...status, short: `${lockLabel} · ${status.short}`, detail: `${lockLabel}. ${status.detail}` }
+      : status);
   });
   useEffect(() => {
     if (jobRecordOpen) return () => removeStatusItem('estimate');
@@ -760,12 +787,22 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
   const differences = recovery ? snapshotDifferences(record.snapshot, recovery.other) : [];
   // Estimate's one header line: its name and the job, with Preview and Accept estimate at the right.
   const onEstimate = route.name === 'estimate' && record.snapshot.draft !== null;
+  const lockStatus = <span className="status-word">{lockLabel}</span>;
+  const workingDraft = record.snapshot.draft;
+  const acceptedDraft = estimateLock?.acceptedDraft;
+  const currentNames = new Map(workingDraft?.lines.map((line) => [line.lineId, line.name]));
+  const screenDraft = amountLocked ? (acceptedDraft ? {
+    ...acceptedDraft,
+    lines: acceptedDraft.lines.map((line) => ({ ...line, name: currentNames.get(line.lineId) ?? line.name })),
+  } : null) : workingDraft;
   const estimateActions = onEstimate ? (
     <>
-      <button type="button" className="button" onClick={pinPreview} disabled={!canPinPreview(record, unsavedEdit)}>Preview</button>
-      {drawsStanding?.kind === 'prospect' ? (
+      <button type="button" className="button" onClick={pinPreview} disabled={!amountLocked && !canPinPreview(record, unsavedEdit)}>Preview</button>
+      {estimateLock && !amountLocked ? (
         <AcceptEstimateAction
           jobId={jobId}
+          estimateRevision={record.baseRevision}
+          existingContingency={estimateLock.drawRevision !== null ? estimateLock.contingencyCents : undefined}
           blocked={canPinPreview(record, unsavedEdit) ? null : 'Accept uses the estimate saved on the local API. Finish your edits and let it save first.'}
           onAccepted={() => {
             reloadDraws();
@@ -778,8 +815,9 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
   ) : null;
   const onPreview = route.name === 'preview';
   const pinned = record.pinnedPreview;
+  const displayedPacket = amountLocked ? estimateLock.packet : pinned?.packet;
   // Preview's header line: the packet's two views and Print. The revision shown is a label beside the job.
-  const previewActions = onPreview && pinned ? (
+  const previewActions = onPreview && displayedPacket ? (
     <>
       <span className="segmented" role="group" aria-label="Preview">
         <button type="button" className="button" aria-pressed={packetView === 'proposal'} onClick={() => setPacketView('proposal')}>Proposal</button>
@@ -790,9 +828,10 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
   ) : null;
   const previewMeta = (
     <>
-      {pinned ? (
+      {lockStatus}
+      {displayedPacket ? (
         <span data-preview-status="" title={previewStatusText(record)}>
-          Saved revision {pinned.revision}{canonicalJson(record.snapshot) !== canonicalJson(pinned.snapshot) ? ' · later edits not shown' : ''}
+          Saved revision {displayedPacket.revision}{!amountLocked && pinned && canonicalJson(record.snapshot) !== canonicalJson(pinned.snapshot) ? ' · later edits not shown' : ''}
         </span>
       ) : null}
     </>
@@ -823,13 +862,14 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
         </section>
       ) : null}
       <div className={onEstimate ? 'estimate-app estimate-shell' : onPreview ? 'estimate-app preview-shell' : 'estimate-app'}>
-        {route.name === 'estimate' && record.snapshot.draft ? (
-          <EstimateScreen draft={record.snapshot.draft} onChange={updateDraft} pending={pendingEdits} onPendingChange={setPendingEdits} />
+        {onEstimate ? (
+          screenDraft ? <EstimateScreen draft={screenDraft} amountLocked={amountLocked} onChange={updateDraft} pending={pendingEdits} onPendingChange={setPendingEdits} />
+            : <p className="page-state">The accepted estimate is unavailable.</p>
         ) : onPreview ? (
-          pinned ? (
-            <PacketPreview packet={pinned.packet} view={packetView} />
+          displayedPacket ? (
+            <PacketPreview packet={displayedPacket} view={packetView} estimateStatus={lockLabel} />
           ) : (
-            <p className="page-state" data-preview-status="">{previewStatusText(record)}</p>
+            <p className="page-state" data-preview-status="">{amountLocked ? 'The accepted packet is unavailable.' : previewStatusText(record)}</p>
           )
         ) : (
           <div className="form-page job-page">

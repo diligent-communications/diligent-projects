@@ -7,10 +7,12 @@ import {
   formatCents,
   formatMarkup,
   freezeTemplate,
+  maxEstimateLineNameLength,
   manualCostBaseline,
   manualCostTextUnapplied,
   parseManualCostCents,
   reconnect,
+  renameEstimateLine,
   setManualCost,
   setQuantity,
   type EstimateDraft,
@@ -38,11 +40,13 @@ function HelperWord({ overridden }: { overridden: boolean }) {
 
 export function EstimateScreen({
   draft,
+  amountLocked = false,
   onChange,
   pending,
   onPendingChange,
 }: {
   draft: EstimateDraft;
+  amountLocked?: boolean;
   onChange: (recipe: (draft: EstimateDraft) => EstimateDraft) => void;
   /** Typed quantity and manual cost text not yet in the draft. The job screen holds it so it survives switching screens. */
   pending: PendingEstimateEdits;
@@ -61,7 +65,7 @@ export function EstimateScreen({
     onPendingChange((current) => ({ ...current, quantityFields: recipe(current.quantityFields) }));
   };
   const rows = useMemo(() => estimateRows(template, draft), [draft]);
-  const visible = useMemo(() => visiblePendingEdits(pending, template, draft), [pending, draft]);
+  const visible = useMemo(() => amountLocked ? { quantityFields: {}, manualCostFields: {} } : visiblePendingEdits(pending, template, draft), [pending, draft, amountLocked]);
   const visibleQuantities = visible.quantityFields;
   const visibleRef = useRef(visibleQuantities);
   visibleRef.current = visibleQuantities;
@@ -225,7 +229,7 @@ export function EstimateScreen({
       // A row showing a refused value's line is taller; the class makes the grid lay the row out again.
       className: field.error || manualMessage ? `${row.className} has-cell-message` : row.className,
       values: {},
-      editable: ['quantity'],
+      editable: amountLocked ? [] : ['quantity'],
       cells: {
         item: (
           <div className="cell cell-main" data-line-id={line.lineId}>
@@ -243,7 +247,7 @@ export function EstimateScreen({
         ),
         quantity: (
           <div className="cell cell-money cell-side">
-            <CellInput
+            {amountLocked ? <span>{saved || '—'}</span> : <CellInput
               row={row.key}
               column="quantity"
               label={`${line.name} quantity`}
@@ -254,7 +258,7 @@ export function EstimateScreen({
               onText={(text) => changeQuantity(line.lineId, text)}
               onCommit={(text) => commitQuantity(line.lineId, text)}
               onRevert={() => revertQuantity(line.lineId)}
-            />
+            />}
           </div>
         ),
         unit: <div className="cell cell-text"><span>{line.unit}</span></div>,
@@ -318,6 +322,8 @@ export function EstimateScreen({
           <EstimateHelper
             key={paneLine.lineId}
             row={paneLine}
+            amountLocked={amountLocked}
+            onRename={(name) => onChange((current) => renameEstimateLine(current, paneLine.lineId, name))}
             quantityError={visibleQuantities[paneLine.lineId]?.error ?? ''}
             manualField={visible.manualCostFields[paneLine.lineId] ?? reconcileManualCostField(undefined, manualCostBaseline(paneLine.projection))}
             manualError={manualErrorFor(paneLine)}
@@ -334,6 +340,8 @@ export function EstimateScreen({
 
 function EstimateHelper({
   row,
+  amountLocked,
+  onRename,
   quantityError,
   manualField,
   manualError,
@@ -343,6 +351,8 @@ function EstimateHelper({
   onReconnect,
 }: {
   row: LineTableRow;
+  amountLocked: boolean;
+  onRename: (name: string) => void;
   quantityError: string;
   manualField: ManualCostField;
   manualError: string;
@@ -356,6 +366,14 @@ function EstimateHelper({
   const manualText = manualField.text;
   const baseline = manualField.baseline;
   const unapplied = manualCostTextUnapplied(manualText, baseline);
+  const [name, setName] = useState(row.name);
+  useEffect(() => setName(row.name), [row.name]);
+
+  function commitName() {
+    const next = name.trim();
+    if (next && next !== row.name) onRename(next);
+    else setName(row.name);
+  }
 
   function commit() {
     try {
@@ -382,6 +400,12 @@ function EstimateHelper({
 
   return (
     <div className="estimate-helper" data-helper-for={row.lineId} data-link={row.projection.link}>
+      <label className="helper-field">
+        Line name
+        <input value={name} maxLength={maxEstimateLineNameLength} onChange={(event) => setName(event.target.value)} onBlur={commitName} onKeyDown={(event) => {
+          if (event.key === 'Enter') event.currentTarget.blur();
+        }} />
+      </label>
       <p className="helper-status"><HelperWord overridden={overridden} /></p>
       {quantityError ? <p className="field-error" role="alert">{quantityError}</p> : null}
       <p className="calculation" data-markup-step="">{calculationText(row)}</p>
@@ -404,6 +428,7 @@ function EstimateHelper({
         <p className="line-note" data-rounding-rule="">Rounded to nearest cent</p>
         <p className="line-note">{row.note}</p>
       </details>
+      {!amountLocked ? <>
       <label className="helper-field">
         Manual cost
         <input
@@ -429,6 +454,7 @@ function EstimateHelper({
         </button>
       </div>
       {manualError ? <p className="field-error" role="alert">{manualError}</p> : null}
+      </> : null}
     </div>
   );
 }
