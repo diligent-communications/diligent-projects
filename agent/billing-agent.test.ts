@@ -447,3 +447,63 @@ test('the full run: standalone and Draw invoices across the app transport, the r
     await api.close();
   }
 });
+
+test('contract wording saves and reads back through the CLI, the MCP server and the app', async () => {
+  const api = await startApi();
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ['--experimental-strip-types', '--no-warnings', 'agent/mcp-server.ts', '--api', api.api, '--actor-label', 'Synthetic MCP agent'],
+    cwd: root,
+    stderr: 'pipe',
+  });
+  const client = new Client({ name: 'synthetic-contract-wording', version: '0.0.0' });
+  try {
+    await client.connect(transport);
+    const env = { PROJECTS_API: api.api, PROJECTS_ACTOR_LABEL: 'Synthetic CLI agent' };
+    const cli: Call = async (operation, input) => {
+      const result = await runProjects([operation, '--input', JSON.stringify(input)], env);
+      const answer = JSON.parse(result.stdout) as OperationAnswer;
+      assert.equal(result.code, answer.ok ? 0 : 1, result.stderr);
+      return answer;
+    };
+    const mcp: Call = async (operation, input) => {
+      const result = await client.callTool({ name: operation.replaceAll('.', '_'), arguments: input });
+      const answer = result.structuredContent as OperationAnswer;
+      assert.equal(result.isError === true, !answer.ok);
+      return answer;
+    };
+    const appFetch = ((url: string | URL | Request, init?: RequestInit) => fetch(`${api.api}${String(url)}`, init)) as typeof fetch;
+    const appWrite = createBillingWriter(appFetch);
+    const appRead = <T>(name: string, input: Record<string, unknown> = {}) => readBilling<T>(name, input, appFetch);
+
+    const before = ok(await cli('billing.get_settings', {}));
+    assert.deepEqual(before.contract, { text: '', signerName: '', signerTitle: '' });
+    const typo = await mcp('billing.update_settings', {
+      baseRevision: before.revision, requestId: 'contract-typo', contract: { text: 'Synthetic {amout}.' },
+    });
+    refusedWith(typo, 'contract_text_invalid');
+    if (!typo.ok) assert.match(typo.error.message, /\{amout\}/);
+    assert.deepEqual(ok(await cli('billing.get_settings', {})).contract, before.contract);
+
+    const text = 'Synthetic terms for {business}, {customer}, {jobSite}, {contractAmount}, {contingency}, {estimateRevision} and {acceptedDate}.';
+    const saved = ok(await cli('billing.update_settings', {
+      baseRevision: before.revision, requestId: 'contract-cli', contract: { text, signerName: 'Sample Signer', signerTitle: 'Sample Role' },
+    }));
+    assert.deepEqual(saved.data.contract, { text, signerName: 'Sample Signer', signerTitle: 'Sample Role' });
+    assert.deepEqual(ok(await mcp('billing.get_settings', {})).contract, saved.data.contract);
+    const appSettings = await appRead<Result>('get_settings');
+    assert.ok(appSettings.ok);
+    assert.deepEqual(appSettings.value.contract, saved.data.contract);
+
+    const appSaved = await appWrite<Result>('update_settings', {
+      baseRevision: saved.revision, contract: { signerTitle: 'Sample Officer' },
+    });
+    assert.equal(appSaved.ok, true);
+    if (appSaved.ok) assert.deepEqual(appSaved.data.contract, { text, signerName: 'Sample Signer', signerTitle: 'Sample Officer' });
+    assert.equal(ok(await mcp('billing.get_settings', {})).contract.signerTitle, 'Sample Officer');
+    assert.equal(ok(await cli('billing.get_settings', {})).contract.text, text);
+  } finally {
+    await client.close();
+    await api.close();
+  }
+});

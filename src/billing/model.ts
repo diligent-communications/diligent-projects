@@ -7,6 +7,7 @@
  */
 import type { Actor, DrawPacketSnapshot } from '../draws/model.ts';
 
+import type { ContractWording } from './contract-wording.ts';
 import type { InvoiceWaiver, WaiverSettings } from './waiver.ts';
 
 export type { Actor };
@@ -43,6 +44,8 @@ export type BillingSettings = {
   nextNumber: number;
   business: Business;
   waivers: WaiverSettings;
+  /** Projects-wide contract wording. Empty text means none has been entered. */
+  contract: ContractWording;
 };
 
 export type Customer = {
