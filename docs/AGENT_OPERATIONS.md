@@ -221,8 +221,8 @@ Billing is Projects-wide, not per job: one invoice number series, Billing custom
 
 | Operation | Access | In the app | HTTP API | CLI | MCP tool |
 | --- | --- | --- | --- | --- | --- |
-| `billing.get_settings` | read | Settings, including lien waiver wording and signer. Draws: draft Packet waiver preview. | `POST /api/operations/billing.get_settings` | `projects billing.get_settings` | `billing_get_settings` |
-| `billing.update_settings` | write | Settings: Save settings, including optional `waivers { progressText?, finalText?, signerName?, signerTitle? }` | `POST /api/operations/billing.update_settings` | `projects billing.update_settings` | `billing_update_settings` |
+| `billing.get_settings` | read | Settings, including lien waiver wording and signer, and contract wording. Draws: draft Packet waiver preview. | `POST /api/operations/billing.get_settings` | `projects billing.get_settings` | `billing_get_settings` |
+| `billing.update_settings` | write | Settings: Save settings, including optional `waivers { progressText?, finalText?, signerName?, signerTitle? }` and `contract { text?, signerName?, signerTitle? }` | `POST /api/operations/billing.update_settings` | `projects billing.update_settings` | `billing_update_settings` |
 | `billing.list_customers` | read | Customers; the Customer picker on a draft; the Bill to picker in Draws | `POST /api/operations/billing.list_customers` | `projects billing.list_customers` | `billing_list_customers` |
 | `billing.get_customer` | read | Customers: a customer's pane | `POST /api/operations/billing.get_customer` | `projects billing.get_customer` | `billing_get_customer` |
 | `billing.create_customer` | write | Customers: New customer in the header line; New customer… on a draft | `POST /api/operations/billing.create_customer` | `projects billing.create_customer` | `billing_create_customer` |

@@ -255,3 +255,81 @@ test('per-record revisions: a customer edit never makes an invoice edit stale; h
   assert.equal(history.at(-1)?.subject, 'invoice:inv-1');
   assert.deepEqual(history[0]?.actor, agent);
 });
+
+const emptyContract = { text: '', signerName: '', signerTitle: '' };
+
+test('contract wording saves and reads back, and a misspelt field is refused by name', () => {
+  const call = caller(freshJobs());
+  const before = ok(call('billing.get_settings', {}));
+  assert.deepEqual(before.contract, emptyContract);
+
+  const wording = 'Synthetic terms for {business}, {customer}, {jobSite}, {contractAmount}, {contingency}, {estimateRevision} and {acceptedDate}.';
+  const typo = refused(call('billing.update_settings', {
+    baseRevision: before.revision, requestId: 'contract-typo', contract: { text: 'Synthetic {amout}.' },
+  }), 'contract_text_invalid');
+  assert.equal(httpStatus(typo), 422);
+  if (!typo.ok) {
+    assert.match(typo.error.message, /\{amout\}/);
+    assert.equal(typo.error.details?.field, 'amout');
+  }
+  assert.deepEqual(ok(call('billing.get_settings', {})).contract, emptyContract, 'a refusal writes nothing');
+
+  const saved = ok(call('billing.update_settings', {
+    baseRevision: before.revision, requestId: 'contract-save', contract: { text: wording, signerName: 'Sample Signer', signerTitle: 'Sample Role' },
+  }));
+  assert.deepEqual(saved.data.contract, { text: wording, signerName: 'Sample Signer', signerTitle: 'Sample Role' });
+  assert.equal(saved.data.contract.text.includes('{contractAmount}'), true, 'the wording is stored as entered');
+  assert.deepEqual(ok(call('billing.get_settings', {})).contract, saved.data.contract);
+
+  const titleOnly = ok(call('billing.update_settings', {
+    baseRevision: saved.revision, requestId: 'contract-title', contract: { signerTitle: 'Sample Officer' },
+  }));
+  assert.deepEqual(titleOnly.data.contract, { text: wording, signerName: 'Sample Signer', signerTitle: 'Sample Officer' });
+
+  const waiverOnly = ok(call('billing.update_settings', {
+    baseRevision: titleOnly.revision, requestId: 'waiver-keeps-contract', waivers: { progressText: 'Synthetic progress.' },
+  }));
+  assert.equal(waiverOnly.data.contract.text, wording, 'a waiver edit leaves the contract wording');
+  assert.equal(waiverOnly.data.waivers.progressText, 'Synthetic progress.');
+
+  refused(call('billing.update_settings', {
+    baseRevision: waiverOnly.revision, requestId: 'contract-long', contract: { text: 'x'.repeat(20_001) },
+  }), 'invalid_input');
+  const atLimit = ok(call('billing.update_settings', {
+    baseRevision: waiverOnly.revision, requestId: 'contract-limit', contract: { text: 'y'.repeat(20_000) },
+  }));
+  assert.equal(atLimit.data.contract.text.length, 20_000);
+  refused(call('billing.update_settings', {
+    baseRevision: atLimit.revision, requestId: 'contract-signer-long', contract: { signerName: 'n'.repeat(201) },
+  }), 'invalid_input');
+  assert.equal(ok(call('billing.get_settings', {})).contract.signerName, 'Sample Signer');
+});
+
+test('an older settings record with no contract block still reads', () => {
+  const jobs = freshJobs();
+  const path = join(jobs.directory, 'billing.json');
+  const stored = {
+    schema: 'billing-store/v1',
+    settings: {
+      revision: 4,
+      prefix: 'SYN-',
+      nextNumber: 7,
+      business: { name: 'Sample Builder', address: '', phone: '', email: '' },
+      waivers: { progressText: 'Synthetic progress.', finalText: '', signerName: 'Sample Signer', signerTitle: '' },
+    },
+    customers: {},
+    invoices: {},
+    requests: {},
+    history: [],
+  };
+  writeFileSync(path, `${JSON.stringify(stored)}\n`);
+  const settings = ok(caller(jobs)('billing.get_settings', {}));
+  assert.deepEqual(settings.contract, emptyContract);
+  assert.equal(settings.revision, 4);
+  assert.equal(settings.prefix, 'SYN-');
+  assert.equal(settings.nextNumber, 7);
+  assert.equal(settings.waivers.progressText, 'Synthetic progress.');
+  assert.equal(settings.waivers.signerName, 'Sample Signer');
+  const onDisk = JSON.parse(readFileSync(path, 'utf8')) as { settings: Record<string, unknown> };
+  assert.equal(Object.hasOwn(onDisk.settings, 'contract'), false, 'reading does not rewrite the file');
+});

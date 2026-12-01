@@ -12,6 +12,7 @@
  * a wrong one is voided and a corrected one issued under a new number that points back to it.
  */
 import { createHash } from 'node:crypto';
+import { contractFields, contractSignerLimit, contractTextLimit, unknownContractField, type ContractWording } from '../src/billing/contract-wording.ts';
 import { unknownWaiverField, waiverFields, waiverSignerLimit, waiverTextLimit, type WaiverSettings } from '../src/billing/waiver.ts';
 import { buildStandaloneFace, checkInvoiceIssueDate, emptyDraft, faceDigest, invoiceTotals, issueBlockers, putLine, removeLine, requireDraft, verifyFace } from '../src/billing/engine.ts';
 import {
@@ -291,12 +292,28 @@ function readWaivers(value: unknown, current: WaiverSettings): WaiverSettings {
   return next;
 }
 
+function readContract(value: unknown, current: ContractWording): ContractWording {
+  const record = strictObject(value, 'contract', ['text', 'signerName', 'signerTitle']);
+  const next = { ...current };
+  const wording = optionalText(record, 'contract', 'text', contractTextLimit);
+  if (wording !== undefined) {
+    const field = unknownContractField(wording);
+    if (field !== undefined) {
+      throw new BillingRefusal('contract_text_invalid', `Unknown contract field {${field}}.`, { field });
+    }
+    next.text = wording;
+  }
+  next.signerName = optionalText(record, 'contract', 'signerName', contractSignerLimit) ?? current.signerName;
+  next.signerTitle = optionalText(record, 'contract', 'signerTitle', contractSignerLimit) ?? current.signerTitle;
+  return next;
+}
+
 const updateSettings = writeOperation(
   {
     name: 'billing.update_settings',
     title: 'Change Billing settings',
     description:
-      'Change the invoice number prefix (0 to 12 letters, digits or "-"), the next number (it can only be raised; numbers are never reused), or the business name, address, phone and email printed on invoices. Issued invoices keep what they printed.',
+      'Change the invoice number prefix (0 to 12 letters, digits or "-"), the next number (it can only be raised; numbers are never reused), the business name, address, phone and email printed on invoices, or the contract wording, signer name and title. Issued invoices keep what they printed.',
     app: 'Settings: Save settings',
     subject: 'Billing settings',
     revisioned: true,
@@ -307,6 +324,7 @@ const updateSettings = writeOperation(
       nextNumber: { type: 'integer', minimum: 1, description: 'The sequence the next issued invoice takes. It can only be raised, never lowered.' },
       business: { type: 'object', description: 'Business details printed on invoices: { name?, address?, phone?, email? }. Omitted fields keep their value.' },
       waivers: { type: 'object', description: `Lien waivers: { progressText?, finalText?, signerName?, signerTitle? }. Omitted fields keep their value. Wording fields: ${waiverFields.map((field) => `{${field}}`).join(', ')}.` },
+      contract: { type: 'object', description: `Contract wording: { text?, signerName?, signerTitle? }. Omitted fields keep their value. Text may be empty and is at most ${contractTextLimit} characters. Wording fields: ${contractFields.map((field) => `{${field}}`).join(', ')}.` },
     },
     required: ['baseRevision', 'requestId'],
   },
@@ -324,6 +342,7 @@ const updateSettings = writeOperation(
       nextNumber: (input.nextNumber as number | undefined) ?? settings.nextNumber,
       business,
       waivers: input.waivers === undefined ? settings.waivers : readWaivers(input.waivers, settings.waivers),
+      contract: input.contract === undefined ? settings.contract : readContract(input.contract, settings.contract),
     };
     return { subject: 'settings', revision: database.settings.revision, data: settingsView(database) };
   },
@@ -645,7 +664,7 @@ const getSettings = readOperation(
   {
     name: 'billing.get_settings',
     title: 'Read Billing settings',
-    description: 'Read the invoice number prefix, next number (and how it will print), the business details printed on invoices, lien waiver wording and signer, and the settings revision.',
+    description: 'Read the invoice number prefix, next number (and how it will print), the business details printed on invoices, lien waiver wording and signer, contract wording, signer name and title, and the settings revision.',
     app: 'Settings',
     subject: 'Billing settings',
     properties: {},

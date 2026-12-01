@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { defaultContract } from '../src/billing/contract-wording.ts';
 import { BillingError, defaultNextNumber, defaultPrefix, invoiceNumberText, type Actor, type BillingSettings, type Customer, type Invoice } from '../src/billing/model.ts';
 import { defaultWaivers } from '../src/billing/waiver.ts';
 import { ownTable, ownValue } from './draws-store.ts';
@@ -46,7 +47,7 @@ export type BillingStore = {
 };
 
 export function defaultSettings(): BillingSettings {
-  return { revision: 1, prefix: defaultPrefix, nextNumber: defaultNextNumber, business: { name: '', address: '', phone: '', email: '' }, waivers: { ...defaultWaivers } };
+  return { revision: 1, prefix: defaultPrefix, nextNumber: defaultNextNumber, business: { name: '', address: '', phone: '', email: '' }, waivers: { ...defaultWaivers }, contract: { ...defaultContract } };
 }
 
 function emptyDatabase(): BillingDatabase {
@@ -96,7 +97,12 @@ export function createBillingStore(directory: string): BillingStore {
     const database = parsed as unknown as BillingDatabase;
     return {
       schema: 'billing-store/v1',
-      settings: { ...database.settings, waivers: { ...defaultWaivers, ...database.settings.waivers } },
+      settings: {
+        ...database.settings,
+        waivers: { ...defaultWaivers, ...database.settings.waivers },
+        // An older record has no contract block. Reading fills the empty default and does not rewrite the file.
+        contract: { ...defaultContract, ...database.settings.contract },
+      },
       customers: ownTable(database.customers),
       invoices: ownTable(database.invoices),
       requests: ownTable(database.requests),

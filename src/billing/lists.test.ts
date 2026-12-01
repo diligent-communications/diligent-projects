@@ -74,6 +74,35 @@ test('a failed read where the local API did not answer says what could not be re
   assert.match(html, /<button type="button" class="button">Retry<\/button>/);
 });
 
+test('Settings shows a Contract heading with wording, signer name and signer title', async () => {
+  const { SettingsForm } = await load<SettingsModule>('/src/billing/SettingsScreen.tsx');
+  const { defaultContract } = await load<typeof import('./contract-wording.ts')>('/src/billing/contract-wording.ts');
+  const { defaultWaivers } = await load<typeof import('./waiver.ts')>('/src/billing/waiver.ts');
+  const html = renderToStaticMarkup(createElement(SettingsForm, {
+    settings: {
+      revision: 1,
+      prefix: 'INV-',
+      nextNumber: 1,
+      nextNumberText: 'INV-0001',
+      business: { name: '', address: '', phone: '', email: '' },
+      waivers: { ...defaultWaivers, signerName: 'Waiver Signer' },
+      contract: { ...defaultContract, text: 'Synthetic terms for {contractAmount}.', signerName: 'Sample Signer', signerTitle: 'Sample Role' },
+    },
+    send: async () => ({ ok: false as const, kind: 'refused' as const, code: 'x', message: 'x', details: {} }),
+    justSaved: false,
+    onSaved: () => undefined,
+    onReload: () => undefined,
+  }));
+  assert.match(html, /<h2 class="section-head">Contract<\/h2>/);
+  assert.match(html, /for="setting-contract-wording">Contract wording<\/label>/);
+  assert.match(html, /<textarea id="setting-contract-wording"[^>]*>Synthetic terms for \{contractAmount\}.<\/textarea>/);
+  assert.match(html, /id="setting-contract-signer-name"[^>]*value="Sample Signer"/);
+  assert.match(html, /for="setting-contract-signer-name">Signer name<\/label>/);
+  assert.match(html, /id="setting-contract-signer-title"[^>]*value="Sample Role"/);
+  assert.match(html, /for="setting-contract-signer-title">Signer title<\/label>/);
+  assert.match(html, /id="setting-signer-name"[^>]*value="Waiver Signer"/, 'the waiver signer row stays');
+});
+
 test('the next invoice previews as it will print, and shows a dash while the prefix or number would be refused', async () => {
   const { nextInvoiceText } = await load<SettingsModule>('/src/billing/SettingsScreen.tsx');
   assert.equal(nextInvoiceText('SYN-', '105', false), 'SYN-0105');

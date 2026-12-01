@@ -1,5 +1,6 @@
 import { formatMoney } from '../draws/model.ts';
 import type { InvoiceFace } from './model.ts';
+import { unknownWordingField, wordingField } from './wording-fields.ts';
 
 export type WaiverKind = 'conditional_progress' | 'conditional_final';
 
@@ -28,12 +29,8 @@ export const waiverTextLimit = 8000;
 export const waiverSignerLimit = 200;
 export const waiverFields = ['business', 'customer', 'jobSite', 'invoiceNumber', 'drawNumber', 'amount', 'throughDate'] as const;
 
-const placeholder = /\{([^{}\r\n]*)\}/g;
-
 export function unknownWaiverField(text: string): string | undefined {
-  for (const [, field] of text.matchAll(placeholder)) {
-    if (!waiverFields.some((known) => known === field)) return field;
-  }
+  return unknownWordingField(text, waiverFields, 'waiver_text_invalid')?.field;
 }
 
 export function buildDrawWaiver(face: InvoiceFace, settings: WaiverSettings): InvoiceWaiver | undefined {
@@ -54,7 +51,7 @@ export function buildDrawWaiver(face: InvoiceFace, settings: WaiverSettings): In
   return {
     kind,
     title: isFinal ? 'Conditional Final Waiver' : 'Conditional Progress Waiver',
-    body: text.replace(placeholder, (token, field: keyof typeof fields) => Object.hasOwn(fields, field) ? fields[field] : token),
+    body: text.replace(wordingField, (token, field: keyof typeof fields) => Object.hasOwn(fields, field) ? fields[field] : token),
     amountCents: face.totalCents,
     throughDate: face.issueDate,
     claimant: fields.business,

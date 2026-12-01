@@ -6,6 +6,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { BillingHeader } from './BillingChrome.tsx';
 import { nextNumberPreview } from './display.ts';
 import { readBilling, type BillingWriter, type SettingsView } from './http-transport.ts';
+import { contractSignerLimit, contractTextLimit, type ContractWording } from './contract-wording.ts';
 import { limits, prefixPattern, type Business } from './model.ts';
 import { waiverSignerLimit, waiverTextLimit, type WaiverSettings } from './waiver.ts';
 import { ReadGate, useBillingRead } from './ReadGate.tsx';
@@ -65,11 +66,12 @@ function Row({ id, label, children, error }: { id: string; label: string; childr
   );
 }
 
-function SettingsForm({ settings, send, justSaved, onSaved, onReload }: { settings: SettingsView; send: BillingWriter; justSaved: boolean; onSaved: (value: SettingsView) => void; onReload: () => void }) {
+export function SettingsForm({ settings, send, justSaved, onSaved, onReload }: { settings: SettingsView; send: BillingWriter; justSaved: boolean; onSaved: (value: SettingsView) => void; onReload: () => void }) {
   const [prefix, setPrefix] = useState(settings.prefix);
   const [nextNumber, setNextNumber] = useState(String(settings.nextNumber));
   const [business, setBusiness] = useState<Business>(settings.business);
   const [waivers, setWaivers] = useState<WaiverSettings>(settings.waivers);
+  const [contract, setContract] = useState<ContractWording>(settings.contract);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<{ field: Field; message: string; stale: boolean } | null>(null);
   const [saved, setSaved] = useState(justSaved);
@@ -78,7 +80,8 @@ function SettingsForm({ settings, send, justSaved, onSaved, onReload }: { settin
   const prefixOk = prefixPattern.test(prefix);
   const nextText = nextInvoiceText(prefix, nextNumber, problem?.field === 'prefix' || problem?.field === 'nextNumber');
   const waiversChanged = (Object.keys(waivers) as (keyof WaiverSettings)[]).some((key) => waivers[key] !== settings.waivers[key]);
-  const changed = waiversChanged || prefix !== settings.prefix || nextValue !== settings.nextNumber || (Object.keys(business) as (keyof Business)[]).some((key) => business[key] !== settings.business[key]);
+  const contractChanged = (Object.keys(contract) as (keyof ContractWording)[]).some((key) => contract[key] !== settings.contract[key]);
+  const changed = contractChanged || waiversChanged || prefix !== settings.prefix || nextValue !== settings.nextNumber || (Object.keys(business) as (keyof Business)[]).some((key) => business[key] !== settings.business[key]);
   const edited = () => {
     setSaved(false);
     setProblem((current) => (current?.stale ? current : null));
@@ -91,6 +94,11 @@ function SettingsForm({ settings, send, justSaved, onSaved, onReload }: { settin
   const editWaiver = (key: keyof WaiverSettings) => (event: { target: { value: string } }) => {
     edited();
     setWaivers((current) => ({ ...current, [key]: event.target.value }));
+  };
+
+  const editContract = (key: keyof ContractWording) => (event: { target: { value: string } }) => {
+    edited();
+    setContract((current) => ({ ...current, [key]: event.target.value }));
   };
 
   // The footer says whether these settings are saved; the page keeps only what needs a choice.
@@ -115,6 +123,7 @@ function SettingsForm({ settings, send, justSaved, onSaved, onReload }: { settin
     setProblem(null);
     const input: Record<string, unknown> = { baseRevision: settings.revision, business };
     if (waiversChanged) input.waivers = waivers;
+    if (contractChanged) input.contract = contract;
     if (prefix !== settings.prefix) input.prefix = prefix;
     if (nextValue !== settings.nextNumber) input.nextNumber = nextValue;
     const outcome = await send<SettingsView>('update_settings', input);
@@ -171,6 +180,17 @@ function SettingsForm({ settings, send, justSaved, onSaved, onReload }: { settin
       </Row>
       <Row id="signer-title" label="Signer title">
         <input id="setting-signer-title" value={waivers.signerTitle} maxLength={waiverSignerLimit} onChange={editWaiver('signerTitle')} />
+      </Row>
+
+      <h2 className="section-head">Contract</h2>
+      <Row id="contract-wording" label="Contract wording">
+        <textarea id="setting-contract-wording" value={contract.text} maxLength={contractTextLimit} rows={3} onChange={editContract('text')} />
+      </Row>
+      <Row id="contract-signer-name" label="Signer name">
+        <input id="setting-contract-signer-name" value={contract.signerName} maxLength={contractSignerLimit} onChange={editContract('signerName')} />
+      </Row>
+      <Row id="contract-signer-title" label="Signer title">
+        <input id="setting-contract-signer-title" value={contract.signerTitle} maxLength={contractSignerLimit} onChange={editContract('signerTitle')} />
       </Row>
 
       <div className="form-actions">
