@@ -1,7 +1,8 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { defaultNextNumber, defaultPrefix, type Actor, type BillingSettings, type Customer, type Invoice } from '../src/billing/model.ts';
+import { BillingError, defaultNextNumber, defaultPrefix, invoiceNumberText, type Actor, type BillingSettings, type Customer, type Invoice } from '../src/billing/model.ts';
 import { ownTable, ownValue } from './draws-store.ts';
+import type { JobStore } from './job-store.ts';
 
 /**
  * File-backed Billing store: one `billing.json` beside the other stores, holding the number series settings, every
@@ -53,6 +54,27 @@ function emptyDatabase(): BillingDatabase {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** The number the next issued invoice would print, and the invoice that already prints it, if any. */
+export function nextNumberHolder(database: BillingDatabase): { sequence: number; number: string; heldBy: Invoice | null } {
+  const sequence = database.settings.nextNumber;
+  const number = invoiceNumberText(database.settings.prefix, sequence);
+  return { sequence, number, heldBy: Object.values(database.invoices).find((invoice) => invoice.number === number) ?? null };
+}
+
+/**
+ * Take the next number in the one series, inside the store write that freezes the invoice. Both invoice kinds call
+ * this and nothing else moves the counter. The sequence never repeats, and neither does the printed text: two
+ * prefixes can print the same text (prefix "INV-1" with sequence 5 and prefix "INV-" with sequence 10005 both print
+ * INV-10005), so a number text any invoice already holds is refused, and nothing is saved.
+ */
+export function allocateInvoiceNumber(database: BillingDatabase): { sequence: number; number: string } {
+  const { sequence, number, heldBy } = nextNumberHolder(database);
+  if (heldBy) throw new BillingError('invoice_number_taken', { number, invoiceId: heldBy.invoiceId });
+  // The counter moves with the issue in the same save. It is not a settings edit, so the settings revision stays.
+  database.settings.nextNumber = sequence + 1;
+  return { sequence, number };
 }
 
 export function createBillingStore(directory: string): BillingStore {
@@ -113,4 +135,16 @@ export function createBillingStore(directory: string): BillingStore {
       return { status: 'accepted', replayed: false, requestId: request.requestId, subject: result.subject, revision: result.revision, entry, data: result.data };
     },
   };
+}
+
+const billingByJobStore = new WeakMap<JobStore, BillingStore>();
+
+/** The Billing store beside a job store, in the same data directory. Opened once per job store. */
+export function billingStoreFor(store: JobStore): BillingStore {
+  let found = billingByJobStore.get(store);
+  if (!found) {
+    found = createBillingStore(store.directory);
+    billingByJobStore.set(store, found);
+  }
+  return found;
 }

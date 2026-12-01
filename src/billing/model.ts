@@ -5,7 +5,7 @@
  * Money is integer cents. A tax rate is basis points (825 = 8.25%); `null` means not chosen yet, which is not 0.
  * The money and digest helpers are the shared ones in `src/draws/` (moving them to a neutral module is later work).
  */
-import type { Actor } from '../draws/model.ts';
+import type { Actor, DrawPacketSnapshot } from '../draws/model.ts';
 
 export type { Actor };
 
@@ -80,7 +80,8 @@ export type InvoiceFace = {
   kind: InvoiceKind;
   issueDate: string;
   seller: Business;
-  billTo: { customerId: string; name: string; billingAddress: string };
+  /** A Draw invoice issued with no Billing customer bills the Draw book's customer label: customerId null, no address. */
+  billTo: { customerId: string | null; name: string; billingAddress: string };
   job: { jobId: string; siteLabel: string } | null;
   lines: InvoiceLine[];
   memo: string;
@@ -90,7 +91,13 @@ export type InvoiceFace = {
   totalCents: number;
   /** The number of the voided invoice this one replaces. */
   replacesNumber: string | null;
+  /** Draw invoices only: the Draw number, and the whole frozen Draw packet as its supporting document. */
+  drawNumber?: number;
+  packet?: DrawPacketSnapshot;
 };
+
+/** Where a Draw invoice came from. */
+export type InvoiceSource = { jobId: string; drawId: string; drawNumber: number };
 
 export type InvoiceKind = 'standalone' | 'draw';
 export type InvoiceStatus = 'draft' | 'issued' | 'void';
@@ -110,6 +117,8 @@ export type Invoice = {
   void: VoidRecord | null;
   replacesInvoiceId: string | null;
   replacedByInvoiceId: string | null;
+  /** Draw invoices only. */
+  source?: InvoiceSource | null;
 };
 
 /** A Billing rule refusal. The server turns it into an operation refusal with the message below. */
@@ -135,6 +144,11 @@ const messages: Record<string, string> = {
   invoice_not_issued: 'This invoice is not issued.',
   invoice_already_void: 'This invoice is already void.',
   invoice_not_void: 'Only a void invoice can be replaced.',
+  draw_invoice_not_replaceable: 'This is a Draw invoice. Correct it by reopening its Draw (draws.reopen_draw), fixing it and issuing the Draw again; that issues the replacement invoice.',
+  later_draw_issued: 'A later Draw is issued on this job. Only the invoice of the latest issued Draw can be voided; void and reopen the later Draw first.',
+  invoice_number_taken: 'The next invoice number is already printed on another invoice. Change the prefix or raise the next number in Billing settings.',
+  packet_digest_mismatch: 'The issued Draw packet no longer matches its fingerprint, so no invoice was made from it.',
+  draw_invoice_exists: 'This Draw already has an invoice that is not void. Void it before issuing the Draw again.',
   invoice_already_replaced: 'This void invoice already has a replacement.',
   unknown_line: 'This invoice has no line with that ID.',
   too_many_lines: `An invoice holds at most ${limits.lines} lines.`,

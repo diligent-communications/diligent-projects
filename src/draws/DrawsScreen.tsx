@@ -57,7 +57,6 @@ import {
   reprintPacket,
   sha256HexBytes,
   type DrawPacketView,
-  type InvoiceNumberFormatter,
 } from './packet.ts';
 import { DraftContext, useDraftField, type DraftStore } from './useDraft.ts';
 import { billDocumentBlobType, billDocumentOpenMode, billFileAccept, duplicateOf, lookupBills, readBillDocumentView, suggestMatches, unresolvedBills } from './vendor-bills.ts';
@@ -71,7 +70,6 @@ type Props = {
   /** Saved revision of the controlled book; sent with every command as its base revision. */
   baseRevision?: number | null;
   actor?: Actor;
-  formatInvoiceNumber?: InvoiceNumberFormatter;
   /**
    * Sends each command (with its request id and base revision) to the shared operations. The screen
    * shows only the book the server returns; a refusal leaves it unchanged and is shown in words.
@@ -119,7 +117,9 @@ function formKey(jobId: string, drawId: string): string {
 }
 
 function drawName(draw: Draw): string {
-  return draw.issue ? `Draw ${draw.issue.drawNumber} · ${draw.issue.invoiceNumber}` : `Draft ${draw.drawId}`;
+  // The invoice number lives in Billing; only a Draw issued before Draw invoices carries its old preview number.
+  if (!draw.issue) return `Draft ${draw.drawId}`;
+  return draw.issue.invoiceNumber ? `Draw ${draw.issue.drawNumber} · ${draw.issue.invoiceNumber}` : `Draw ${draw.issue.drawNumber}`;
 }
 
 function actorText(actor: Actor | undefined): string {
@@ -145,7 +145,7 @@ export function DrawsScreen(props: Props) {
   return <DrawsScreenForJob key={startBook.jobId} {...props} />;
 }
 
-function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = null, actor = { kind: 'person' }, formatInvoiceNumber, onCommand, onReload, onReadBillDocument }: Props) {
+function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = null, actor = { kind: 'person' }, onCommand, onReload, onReadBillDocument }: Props) {
   const startBook = controlledBook ?? initialBook;
   if (!startBook) throw new Error('DrawsScreen needs a book or an initialBook.');
   const [state, setState] = useState<ScreenState>({ book: startBook, revision: controlledBook ? baseRevision : null });
@@ -181,8 +181,8 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   const formsRef = useRef(contingencyForms);
   formsRef.current = contingencyForms;
   // Read when a write starts, so a write always uses the newest handler and actor for this job.
-  const runOptions = useRef({ actor, formatInvoiceNumber, onCommand });
-  runOptions.current = { actor, formatInvoiceNumber, onCommand };
+  const runOptions = useRef({ actor, onCommand });
+  runOptions.current = { actor, onCommand };
   const reloadRef = useRef(onReload);
   reloadRef.current = onReload;
   const serverMode = onCommand != null;
@@ -921,7 +921,7 @@ function DrawSummary({
       {!locked && (tax.error || tax.state === 'dirty') ? <FieldNote field={tax} /> : null}
       {locked ? (
         <p className="draws-meta">
-          Issued {draw.issue?.snapshot.issueDate} as {draw.issue?.invoiceNumber} by {actorText(draw.issue?.actor)}. Charge {draw.issue?.chargeId}.
+          Issued {draw.issue?.snapshot.issueDate} as Draw {draw.issue?.drawNumber}{draw.issue?.invoiceNumber ? ` (${draw.issue.invoiceNumber})` : ''} by {actorText(draw.issue?.actor)}. Charge {draw.issue?.chargeId}.
         </p>
       ) : (
         <div className="issue-row">
@@ -1473,7 +1473,7 @@ export function DrawPacket({ packet, preview = false }: { packet: DrawPacketView
       <header className="draw-packet-head">
         <div>
           <p className="draws-eyebrow">Progress Draw {packet.drawNumber}</p>
-          <h2>Invoice {packet.invoiceNumber}</h2>
+          <h2>{packet.invoiceNumber ? `Invoice ${packet.invoiceNumber}` : `Draw ${packet.drawNumber}`}</h2>
           <p className="draws-meta">
             {packet.customerLabel} · {packet.jobLabel}
           </p>

@@ -11,14 +11,12 @@ import {
   approvedContingencyText,
   buildDraftPacketPreview,
   checkedSum,
-  draftInvoicePlaceholder,
   groupLinesForPacket,
   packetDigest,
   packetIssueDateText,
   reprintPacket,
   sha256Hex,
   sha256HexBytes,
-  syntheticPreviewInvoiceNumber,
   verifyPacket,
   type DrawPacketView,
 } from './packet.ts';
@@ -70,7 +68,7 @@ test('an issued Draw reprints unchanged after later charges, row renames and edi
   );
   const first = reprintPacket(book, 'd1');
   assert.equal(first.drawNumber, 1);
-  assert.equal(first.invoiceNumber, 'PREVIEW-job-synthetic-1-D01');
+  assert.equal('invoiceNumber' in first, false, 'a new packet carries no invoice number: the Billing invoice owns it');
   assert.equal(first.taxRateBps, 825);
   assert.equal(first.totals.subtotalCents, 850_000);
   assert.equal(first.totals.taxCents, 70_125);
@@ -147,8 +145,7 @@ test('cover balance shows $0.00 when fully billed and $0.01 with one cent left; 
   assert.equal(formatMoney(-1), '-$0.01');
 });
 
-test('the invoice number formatter is pluggable and the default is a clear preview', () => {
-  assert.equal(syntheticPreviewInvoiceNumber({ jobId: 'job-x', drawId: 'd', drawNumber: 3 }), 'PREVIEW-job-x-D03');
+test('issue records the server-derived invoice ID and Bill To, never an invoice number; a packet issued before Draw invoices still verifies', () => {
   const book = run(
     syntheticDrawBook(),
     { type: 'create_draft', drawId: 'd1' },
@@ -160,10 +157,26 @@ test('the invoice number formatter is pluggable and the default is a clear previ
     requestId: 'r',
     now: '2026-11-30T00:00:00.000Z',
     chargeId: 'chg-custom',
-    formatInvoiceNumber: ({ drawNumber }) => `TEST-${drawNumber}`,
+    invoiceId: 'inv-synthetic-1',
   });
-  assert.equal(reprintPacket(issued, 'd1').invoiceNumber, 'TEST-1');
+  const issue = issued.draws[0]?.issue;
+  assert.equal(issue?.invoiceId, 'inv-synthetic-1');
+  assert.equal(issue?.billToCustomerId, null);
+  assert.equal(issue?.invoiceNumber, undefined);
+  assert.equal(reprintPacket(issued, 'd1').invoiceNumber, undefined);
   assert.equal(issued.draws[0]?.issue?.actor.kind, 'person');
+
+  // The browser's local preview has no invoice ID: its issue record carries no invoice reference at all.
+  const local = run(book, { type: 'issue_draw', drawId: 'd1', billToCustomerId: 'cus-a' });
+  assert.equal(local.draws[0]?.issue?.invoiceId, undefined);
+
+  // A Draw issued before this change: a PREVIEW- number inside the packet and its digest. Left alone, it still verifies.
+  const legacy = structuredClone(issued);
+  const target = legacy.draws[0]!;
+  const { digest: _old, ...content } = target.issue!.snapshot;
+  const oldContent = { ...content, invoiceNumber: 'PREVIEW-job-synthetic-1-D01' };
+  target.issue = { chargeId: target.issue!.chargeId, drawNumber: 1, invoiceNumber: 'PREVIEW-job-synthetic-1-D01', issuedAt: target.issue!.issuedAt, actor: target.issue!.actor, requestId: 'r', snapshot: { ...oldContent, digest: packetDigest(oldContent) } };
+  assert.equal(reprintPacket(legacy, 'd1').invoiceNumber, 'PREVIEW-job-synthetic-1-D01');
 });
 
 /* ---------------------------------------------------------------- review fixes */
@@ -245,7 +258,7 @@ test('the draft preview is the same line-by-line packet, clearly not issued', ()
   const preview = buildDraftPacketPreview(book, 'd1');
   reconciles(preview);
   assert.equal(preview.digest, null);
-  assert.equal(preview.invoiceNumber, draftInvoicePlaceholder);
+  assert.equal(preview.invoiceNumber, undefined, 'a draft preview has no invoice number either');
   assert.equal(preview.drawNumber, 1);
   assert.equal(preview.taxRateBps, null);
   assert.equal(preview.totals.taxCents, null, 'missing tax is shown as missing, not $0');

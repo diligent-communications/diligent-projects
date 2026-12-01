@@ -1,9 +1,22 @@
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
+import { billingStoreFor } from './billing-store.ts';
+import { catchUpDrawInvoices } from './draw-invoices.ts';
+import { drawsStoreFor } from './draws-store.ts';
 import { createJobStore } from './job-store.ts';
 import { handleApi } from './local-api.ts';
 
 const store = createJobStore(resolve(process.cwd(), 'data'));
+
+// Finish any Draw issue whose invoice write was lost (the process stopped between the two writes).
+try {
+  const caughtUp = catchUpDrawInvoices(billingStoreFor(store), drawsStoreFor(store), new Date().toISOString());
+  for (const item of caughtUp.issued) process.stdout.write(`issued missing invoice ${item.number} for ${item.jobId} Draw ${item.drawId}\n`);
+  for (const item of caughtUp.failed) process.stderr.write(`could not issue the invoice for ${item.jobId} Draw ${item.drawId}: ${item.code}\n`);
+} catch (error) {
+  process.stderr.write(`invoice catch-up skipped: ${error instanceof Error ? error.message : String(error)}\n`);
+}
+
 const server = createServer((request, response) => {
   handleApi(store, request, response).catch((error: unknown) => {
     const message = error instanceof Error ? error.message : 'local_api_failed';

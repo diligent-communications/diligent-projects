@@ -1,6 +1,5 @@
 import { applyDrawCommand, type DrawCommand } from './commands.ts';
 import { DrawsError, errorMessage, messageForCode, type Actor, type DrawBook } from './model.ts';
-import type { InvoiceNumberFormatter } from './packet.ts';
 
 /**
  * How the Draws screen sends a change. Standalone (no handler) it applies commands to its own
@@ -77,7 +76,6 @@ export function newRequestId(prefix = 'req'): string {
 
 export type RunOptions = {
   actor: Actor;
-  formatInvoiceNumber?: InvoiceNumberFormatter;
   onCommand?: CommandHandler;
   requestId?: string;
   now?: () => string;
@@ -99,7 +97,6 @@ export async function runScreenCommand(state: ScreenState, command: DrawCommand,
       requestId,
       now,
       chargeId: `chg-local-${state.book.jobId}-${'drawId' in command ? command.drawId : 'none'}`,
-      formatInvoiceNumber: options.formatInvoiceNumber,
     });
   } catch (caught) {
     const code = caught instanceof DrawsError ? caught.code : 'command_invalid';
@@ -253,8 +250,8 @@ export type JobWriterConfig = {
   show: (state: ScreenState) => void;
   /** Report an outcome for `jobId` (banner text, reload offer). Never called after `close`. */
   onOutcome?: (outcome: CommandOutcome) => void;
-  /** The newest run options (actor, formatter, handler), read when a write starts. */
-  options: () => Pick<RunOptions, 'actor' | 'formatInvoiceNumber' | 'onCommand'>;
+  /** The newest run options (actor, handler), read when a write starts. */
+  options: () => Pick<RunOptions, 'actor' | 'onCommand'>;
   onInFlight?: (count: number) => void;
 };
 
