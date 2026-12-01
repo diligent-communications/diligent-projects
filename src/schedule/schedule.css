@@ -90,7 +90,7 @@
 .schedule-table caption { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 
 /*
- * Fixed columns total 920px (Confirmation is 164px so the toggle, about 147px, fits inside its 152px content box). The sheet layout is used only from 1280px wide, where the table is at least 1208px, so
+ * Fixed columns total 920px (Confirmation is 164px so the toggle, about 147px, fits inside its 152px content box). The sheet layout is used only from 1472px wide (1280px plus the 192px sidebar the shell adds from 1000px), where the table is at least 1208px, so
  * the Task column always keeps 288px or more. Narrower screens use the card layout below.
  */
 .schedule-table col.w-confirm { width: 164px; }
@@ -249,7 +249,7 @@
 .link-pending { display: flex; flex-wrap: wrap; gap: 4px; }
 .row-error { margin-top: 4px; }
 /* On the wide sheet the predecessor gets the whole column and lag sits under it, so long names clip less. */
-@media (min-width: 1280px) {
+@media (min-width: 1472px) {
   .after-fields { grid-template-columns: minmax(0, 1fr); }
   .after-fields .lag-input { width: 72px; }
 }
@@ -405,7 +405,7 @@
 
 /* ---- Tablet and phone: each task becomes a card row; rows stay at least 56px for touch. ---- */
 
-@media (max-width: 1279px) {
+@media (max-width: 1471px) {
   .schedule-table thead, .schedule-table colgroup { display: none; }
   .schedule-table, .schedule-table tbody, .schedule-table tr, .schedule-table th, .schedule-table td { display: block; width: 100%; }
   .schedule-table tr.phase-row th { padding: 8px 12px; }

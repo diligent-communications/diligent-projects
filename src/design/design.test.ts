@@ -172,3 +172,30 @@ test('the service worker caches the grid files, under a new cache name', () => {
   assert.match(worker, /const CACHE = 'estimate-shell-v6';/);
   assert.match(worker, /path\.startsWith\('\/assets\/'\) \|\| path\.startsWith\('\/grid\/'\)/);
 });
+
+test('paper text is dark on a white page in both themes: the fence sets the text and page colour itself', () => {
+  // A colour inherited from the screen keeps the screen theme's ink, so redefining the tokens alone is not enough.
+  const projects = withoutComments(read('projects.css'));
+  const selector = '.paper,\n.invoice-face,\n.packet-sheet,\n.draw-packet {';
+  const body = projects.slice(projects.indexOf(selector), projects.indexOf('}', projects.indexOf(selector)));
+  assert.match(body, /\n  color: var\(--ink\);/);
+  assert.match(body, /\n  background-color: var\(--surface\);/);
+  const fence = declarations(projects, selector);
+  const ratio = contrast(fence.get('--ink')!, fence.get('--surface')!, fence.get('--surface')!);
+  assert.ok(ratio >= 7, `ink on paper: ${ratio.toFixed(2)} to 1`);
+});
+
+test("Schedule's wide sheet starts only where its table has the room it had before the sidebar", () => {
+  // Before the shell the wide sheet started at a 1280 px window. The sidebar (from 1000 px) takes its width from
+  // that room, so the switch moves out by the sidebar's width, and the card layout covers everything below it.
+  const tokens = copiedBlock('tokens.css');
+  const size32 = Number(/--base-size-32: ([\d.]+)rem;/.exec(tokens)?.[1]) * 16;
+  const sidebar = Number(/--sidebar-width: calc\(var\(--base-size-32\) \* (\d+)\);/.exec(tokens)?.[1]) * size32;
+  assert.equal(sidebar, 192);
+  assert.match(withoutComments(read('ui.css')), /@media \(min-width: 1000px\) \{\s*\.app-shell \{\s*display: grid;\s*grid-template-columns: var\(--sidebar-width\)/);
+  const schedule = withoutComments(read('../schedule/schedule.css'));
+  const wide = Array.from(schedule.matchAll(/@media \(min-width: (\d+)px\)/g), ([, px]) => Number(px));
+  const narrow = Array.from(schedule.matchAll(/@media \(max-width: (\d+)px\)/g), ([, px]) => Number(px));
+  assert.deepEqual(wide, [1280 + sidebar], 'the wide sheet starts at 1280 px plus the sidebar');
+  assert.ok(narrow.includes(1280 + sidebar - 1), 'the card layout covers every width below it');
+});

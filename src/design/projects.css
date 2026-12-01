@@ -33,6 +33,9 @@
 .packet-sheet,
 .draw-packet {
   color-scheme: light;
+  /* Text and page colour are set here too: a colour inherited from the screen keeps the screen theme's ink. */
+  color: var(--ink);
+  background-color: var(--surface);
   --fgColor-default: #1f2328;
   --fgColor-muted: #59636e;
   --fgColor-accent: #0969da;
