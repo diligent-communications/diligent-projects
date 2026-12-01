@@ -129,10 +129,18 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
   const containers = useRef(new Map<string, HTMLElement>());
   const mode: LayoutMode = useNarrowScreen() ? 'narrow' : 'wide';
   const [state, setState] = useState<'starting' | 'ready' | 'failed'>('starting');
+  // One more each time a grid is made. A remake can go from ready to ready in one update, so the rows are handed to
+  // the new grid by this, not by the state alone.
+  const [made, setMade] = useState(0);
   const rowsRef = useRef(rows);
   rowsRef.current = rows;
   const columnsRef = useRef(columns);
   columnsRef.current = columns;
+  // Up while the wrapper redraws or remakes the grid: a box blurred by that is not the person leaving it, so it saves
+  // nothing (cells.tsx). Down once the rows are drawn again and focus is back.
+  const redrawing = useRef(false);
+  // The box that had focus when a remake took the old grid down, and its caret, for the new grid's first draw.
+  const remadeFocus = useRef<{ box: HTMLElement; caret: readonly [number | null, number | null] | null } | null>(null);
   const hooks = useRef({ onFocusRow, onEscape });
   hooks.current = { onFocusRow, onEscape };
 
@@ -179,6 +187,9 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
       },
       idleEscape(row) {
         hooks.current.onEscape?.(row);
+      },
+      redrawing() {
+        return redrawing.current;
       },
     };
   }, []);
@@ -291,15 +302,23 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
           // Nothing more to end.
         }
         made = null;
+        redrawing.current = false;
         setState('failed');
         return;
       }
       gridRef.current = made;
+      setMade((count) => count + 1);
       setState('ready');
     })();
     return () => {
       ended = true;
       gridRef.current = null;
+      // A remake (the 600 px crossing) takes every box out of the page; the next draw puts them back, with focus.
+      redrawing.current = true;
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && rootRef.current?.contains(active)) {
+        remadeFocus.current = { box: active, caret: active instanceof HTMLInputElement ? [active.selectionStart, active.selectionEnd] : null };
+      }
       try {
         made?.destroy();
       } catch {
@@ -317,8 +336,10 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
     if (state !== 'ready' || !grid) return;
     // A redraw puts the cell nodes into new places, which drops focus. Put it, and the caret, back afterwards.
     const active = document.activeElement;
-    const held = active instanceof HTMLElement && rootRef.current?.contains(active) ? active : null;
-    const caret = held instanceof HTMLInputElement ? [held.selectionStart, held.selectionEnd] as const : null;
+    const remade = remadeFocus.current;
+    remadeFocus.current = null;
+    const held = active instanceof HTMLElement && rootRef.current?.contains(active) ? active : remade?.box ?? null;
+    const caret = held === remade?.box ? remade.caret : held instanceof HTMLInputElement ? [held.selectionStart, held.selectionEnd] as const : null;
     const restore = () => {
       if (!held || !held.isConnected || document.activeElement === held) return;
       const now = document.activeElement;
@@ -326,6 +347,7 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
       held.focus({ preventScroll: true });
       if (caret && held instanceof HTMLInputElement && caret[0] !== null && caret[1] !== null) held.setSelectionRange(caret[0], caret[1]);
     };
+    redrawing.current = true;
     const gridRows: GridRow[] = rows.map((row) => ({
       key: row.key,
       kind: 'row',
@@ -336,6 +358,7 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
     }));
     void within(grid.render({ [SECTION]: gridRows }, { kind: gridRows.length ? 'loaded' : 'loaded-empty' }), GRID_START_LIMIT).then((drawn) => {
       restore();
+      redrawing.current = false;
       if (drawn !== true && gridRef.current === grid) {
         gridRef.current = null;
         try {
@@ -346,7 +369,7 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
         setState('failed');
       }
     });
-  }, [state, signature]);
+  }, [state, signature, made]);
 
   return (
     <div className="sheet-grid" ref={rootRef} data-sheet={table} data-sheet-state={state}>

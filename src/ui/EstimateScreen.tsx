@@ -54,6 +54,9 @@ export function EstimateScreen({
   const [openedId, setOpenedId] = useState<string | null>(null);
   // Escape closed the pane on this line; it opens again when another line takes focus.
   const [dismissedId, setDismissedId] = useState<string | null>(null);
+  // Why a manual cost was refused, per line, against the manual cost and link it was refused over. It stays on the
+  // line's row whichever line the pane is on, until that line's manual cost or link changes.
+  const [manualErrors, setManualErrors] = useState<Record<string, { message: string; baseline: number | null; link: string }>>({});
   const setQuantityFields = (recipe: (fields: Record<string, QuantityField>) => Record<string, QuantityField>) => {
     onPendingChange((current) => ({ ...current, quantityFields: recipe(current.quantityFields) }));
   };
@@ -101,6 +104,25 @@ export function EstimateScreen({
       savePending();
     };
   }, []);
+
+  function setManualError(row: LineTableRow, message: string) {
+    setManualErrors((current) => {
+      const next = { ...current };
+      if (message) next[row.lineId] = { message, baseline: manualCostBaseline(row.projection), link: row.projection.link };
+      else delete next[row.lineId];
+      return next;
+    });
+  }
+
+  function manualErrorFor(row: LineTableRow): string {
+    const entry = manualErrors[row.lineId];
+    return entry && entry.baseline === manualCostBaseline(row.projection) && entry.link === row.projection.link ? entry.message : '';
+  }
+
+  function revertManual(row: LineTableRow) {
+    dropManualText(row.lineId);
+    setManualError(row, '');
+  }
 
   function changeManualText(lineId: string, text: string, baseline: number | null) {
     onPendingChange((current) => ({ ...current, manualCostFields: { ...current.manualCostFields, [lineId]: { text, baseline } } }));
@@ -189,10 +211,18 @@ export function EstimateScreen({
     const field = visibleQuantities[line.lineId] ?? reconcileQuantityField(undefined, line.projection.quantity);
     const saved = line.projection.quantity == null ? '' : String(line.projection.quantity);
     const state = field.error ? 'refused' : quantityEditUnresolved(field) ? 'pending' : 'saved';
+    // A manual cost typed in the pane and not applied, or refused, shows on its own row too, whichever line the pane
+    // is on: the mark on the Helper cell, and the message with Revert under the item name.
+    const manualField = visible.manualCostFields[line.lineId] ?? reconcileManualCostField(undefined, manualCostBaseline(line.projection));
+    const manualError = manualErrorFor(line);
+    const manualText = manualField.text.trim();
+    const manualMessage = manualError || (manualCostTextUnapplied(manualField.text, manualField.baseline)
+      ? manualText === '' ? 'Manual cost cleared and not applied' : `Manual cost ${manualText} not applied`
+      : '');
     return {
       key: row.key,
       // A row showing a refused value's line is taller; the class makes the grid lay the row out again.
-      className: field.error ? `${row.className} has-cell-message` : row.className,
+      className: field.error || manualMessage ? `${row.className} has-cell-message` : row.className,
       values: {},
       editable: ['quantity'],
       cells: {
@@ -203,8 +233,11 @@ export function EstimateScreen({
               setOpenedId(line.lineId);
               setDismissedId(null);
             }}>{line.name}</button>
-            <span className="row-narrow"><HelperWord overridden={row.overridden} /> · {line.unit} · {line.projection.chargeStatus === 'out_of_range' ? 'Out of range' : formatCents(line.projection.chargeBeforeTaxCents)}</span>
+            <span className="row-narrow">{manualMessage
+              ? <span className="cell-flag" data-cell-state={manualError ? 'refused' : 'pending'}><HelperWord overridden={row.overridden} /></span>
+              : <HelperWord overridden={row.overridden} />} · {line.unit} · {line.projection.chargeStatus === 'out_of_range' ? 'Out of range' : formatCents(line.projection.chargeBeforeTaxCents)}</span>
             {field.error ? <CellMessage onRevert={() => revertQuantity(line.lineId)}>{field.error}</CellMessage> : null}
+            {manualMessage ? <CellMessage onRevert={() => revertManual(line)}>{manualMessage}</CellMessage> : null}
           </div>
         ),
         quantity: (
@@ -228,7 +261,13 @@ export function EstimateScreen({
         cost: <div className="cell cell-money">{money(line.projection.usedCostCents)}</div>,
         markup: <div className="cell cell-money">{formatMarkup(line.markupBps)}</div>,
         charge: <div className="cell cell-money">{money(line.projection.chargeBeforeTaxCents, line.projection.chargeStatus)}</div>,
-        helper: <div className="cell"><HelperWord overridden={row.overridden} /></div>,
+        helper: (
+          <div className="cell">
+            {manualMessage
+              ? <span className="cell-flag" data-cell-state={manualError ? 'refused' : 'pending'}><HelperWord overridden={row.overridden} /></span>
+              : <HelperWord overridden={row.overridden} />}
+          </div>
+        ),
       },
       fallback: (
         <>
@@ -280,6 +319,8 @@ export function EstimateScreen({
             row={paneLine}
             quantityError={visibleQuantities[paneLine.lineId]?.error ?? ''}
             manualField={visible.manualCostFields[paneLine.lineId] ?? reconcileManualCostField(undefined, manualCostBaseline(paneLine.projection))}
+            manualError={manualErrorFor(paneLine)}
+            onManualError={(message) => setManualError(paneLine, message)}
             onManual={applyManual}
             onManualText={changeManualText}
             onReconnect={reconnectLine}
@@ -294,6 +335,8 @@ function EstimateHelper({
   row,
   quantityError,
   manualField,
+  manualError,
+  onManualError,
   onManual,
   onManualText,
   onReconnect,
@@ -301,19 +344,17 @@ function EstimateHelper({
   row: LineTableRow;
   quantityError: string;
   manualField: ManualCostField;
+  manualError: string;
+  onManualError: (message: string) => void;
   onManual: (lineId: string, raw: string) => void;
   onManualText: (lineId: string, text: string, baseline: number | null) => void;
   onReconnect: (lineId: string) => void;
 }) {
-  const [manualError, setManualError] = useState('');
+  const setManualError = onManualError;
   const overridden = row.projection.link === 'overridden';
   const manualText = manualField.text;
   const baseline = manualField.baseline;
   const unapplied = manualCostTextUnapplied(manualText, baseline);
-
-  useEffect(() => {
-    setManualError('');
-  }, [row.lineId, baseline, row.projection.link]);
 
   function commit() {
     try {

@@ -8,11 +8,33 @@
 import { createContext, useContext, useRef, type ReactNode } from 'react';
 import { keyAction, type CellMove } from './keys.ts';
 
-/** What SheetGrid gives the cells drawn inside it: moving to another cell, and Escape on a cell with nothing to put back. */
+/**
+ * What SheetGrid gives the cells drawn inside it: moving to another cell, Escape on a cell with nothing to put back,
+ * and whether the sheet is redrawing (moving or remaking its rows) right now.
+ */
 export type SheetKeys = {
   move(row: string, column: string, move: CellMove): boolean;
   idleEscape(row: string): void;
+  redrawing(): boolean;
 };
+
+/**
+ * Whether a blur saves the box's text. Only the person leaving the cell saves. A redraw the app causes takes the box out
+ * of the page for a moment and blurs it: that must never save half-typed text, which stays pending in the box while
+ * focus and caret come back.
+ */
+export function blurSaves(box: { isConnected: boolean }, keys: Pick<SheetKeys, 'redrawing'> | null): boolean {
+  if (!box.isConnected) return false;
+  return !(keys?.redrawing() ?? false);
+}
+
+/** The box's handlers for blur: save the text once, and only when the person left the cell. */
+export function cellBlurHandler(keys: Pick<SheetKeys, 'redrawing'> | null, commit: (value: string) => void) {
+  return (event: { currentTarget: { value: string; isConnected: boolean } }) => {
+    if (!blurSaves(event.currentTarget, keys)) return;
+    commit(event.currentTarget.value);
+  };
+}
 
 export const SheetKeysContext = createContext<SheetKeys | null>(null);
 
@@ -67,7 +89,7 @@ export function CellInput({
           committed.current = null;
           onText(event.target.value);
         }}
-        onBlur={(event) => commit(event.target.value)}
+        onBlur={cellBlurHandler(keys, commit)}
         onKeyDown={(event) => {
           const action = keyAction(event);
           if (action === null) return;

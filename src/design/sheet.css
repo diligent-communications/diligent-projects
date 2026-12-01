@@ -476,3 +476,27 @@
 .sheet-grid [data-grid-host] .tabulator-row.row-band-sub .tabulator-cell {
   border-right-color: transparent;
 }
+
+/* A cell with no box that still carries a refused or not-yet-applied value (Estimate's manual cost, on its Helper
+   cell) marks its corner the same way. */
+.sheet-grid .cell-flag {
+  position: relative;
+  display: inline-block;
+  padding-right: var(--base-size-8);
+}
+
+.sheet-grid .cell-flag[data-cell-state="refused"]::after,
+.sheet-grid .cell-flag[data-cell-state="pending"]::after {
+  content: "";
+  position: absolute;
+  top: calc(var(--base-size-4) * -1);
+  right: calc(var(--base-size-4) * -1);
+  border-style: solid;
+  border-width: 0 var(--base-size-8) var(--base-size-8) 0;
+  border-color: transparent var(--borderColor-danger-emphasis) transparent transparent;
+  pointer-events: none;
+}
+
+.sheet-grid .cell-flag[data-cell-state="pending"]::after {
+  border-right-color: var(--borderColor-attention-emphasis);
+}

@@ -47,3 +47,19 @@ test('a cell you can change is a flat box that carries its state for the corner 
   const message = renderToStaticMarkup(createElement(CellMessage, { onRevert: () => undefined, children: 'Enter a whole quantity' }));
   assert.equal(message, '<span class="cell-message" role="alert"><span class="cell-message-text">Enter a whole quantity</span><button type="button" class="cell-message-revert">Revert</button></span>');
 });
+
+test('regression: a blur from a redraw the app causes never saves half-typed text; only the person leaving the cell saves', async () => {
+  const { cellBlurHandler } = await vite.ssrLoadModule('/src/grid/cells.tsx') as CellsModule;
+  // The saved quantity is 120. A stray "q", then Backspace: the box is empty, its row's class changes, and the grid
+  // redraws the row while the box has focus. Removing the box blurs it.
+  let sheetRedrawing = true;
+  const saved: string[] = [];
+  const onBlur = cellBlurHandler({ redrawing: () => sheetRedrawing }, (value) => saved.push(value));
+  onBlur({ currentTarget: { value: '', isConnected: true } });
+  assert.deepEqual(saved, [], 'the redraw\'s blur saves nothing: the empty text stays pending, 120 stays saved');
+  sheetRedrawing = false;
+  onBlur({ currentTarget: { value: '', isConnected: false } });
+  assert.deepEqual(saved, [], 'a box the grid has taken out of the page saves nothing either');
+  onBlur({ currentTarget: { value: '150', isConnected: true } });
+  assert.deepEqual(saved, ['150'], 'the person leaving the cell saves what they typed');
+});
