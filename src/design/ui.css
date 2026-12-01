@@ -467,16 +467,17 @@ a.job-tab:hover {
     white-space: nowrap;
   }
 
-  .view-head:has(.view-meta, .view-actions > :not(.button-main)) .view-more {
+  .view-head:has(.view-meta, .view-actions > :not(.button-main, dialog)) .view-more {
     display: inline-flex;
     order: 2;
     flex: none;
   }
 
-  /* A record's status word (Draft, Issued, VOID) stays in the line; the other facts wait under More. */
+  /* A record's status word (Draft, Issued, VOID) stays in the line; the other facts wait under More. A dialog an
+     action opens (Accept estimate) is never hidden with it: an open modal that is not drawn would lock the page. */
   .view-tail:not([data-open]) .view-meta > :not(.status-word),
   .view-tail:not([data-open]) .view-meta:not(:has(> .status-word)),
-  .view-tail:not([data-open]) .view-actions > :not(.button-main) {
+  .view-tail:not([data-open]) .view-actions > :not(.button-main, dialog) {
     display: none;
   }
 
@@ -519,7 +520,7 @@ a.job-tab:hover {
     margin-left: 0;
   }
 
-  .view-tail[data-open] .view-actions > * {
+  .view-tail[data-open] .view-actions > :not(dialog) {
     width: 100%;
   }
 }

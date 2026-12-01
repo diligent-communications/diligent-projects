@@ -21,6 +21,9 @@
 
 .draws-screen {
   display: grid;
+  /* One column as wide as the screen: an issued Draw's invoice (the 8.5 in face) reflows on a phone as it does in
+     Billing, instead of widening the column and the whole page with it. */
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--base-size-16);
   min-width: 0;
   padding: var(--base-size-8) 0 0;

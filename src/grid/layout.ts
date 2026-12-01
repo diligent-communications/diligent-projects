@@ -35,6 +35,44 @@ export function grownColumns(columns: readonly SheetColumn[], room: number): rea
   return columns.map((column) => (column.grow ? { ...column, width: column.width + share } : column));
 }
 
+/** From this window width the helper pane opens beside the sheet; below it, it opens over the sheet (ui.css). */
+export const PANE_BESIDE_FROM = 1200;
+/** Room kept free for a page scroll bar that may come or go. */
+const SCROLL_BAR_ROOM = 16;
+
+/** The helper pane's width beside the sheet, as ui.css sets it: 288 px, 320 px from 1440 px. */
+export function helperWidthFor(windowWidth: number): number {
+  return windowWidth >= 1440 ? 320 : 288;
+}
+
+/**
+ * The room a growing column may share: the sheet's width as it is with the helper pane beside it, whether the pane is
+ * open or not. Opening or closing the pane therefore never changes a column's width, so it never remakes the grid or
+ * moves the sheet under a press. Below 1200 px the pane opens over the sheet and takes nothing from it.
+ */
+export function roomForGrowth(sheetWidth: number, windowWidth: number, paneOpen: boolean): number {
+  const pane = windowWidth >= PANE_BESIDE_FROM && !paneOpen ? helperWidthFor(windowWidth) : 0;
+  return Math.max(0, Math.floor(sheetWidth) - pane - SCROLL_BAR_ROOM);
+}
+
+/**
+ * A layout as it is kept, without a growing column's width when that width is only the share of spare room it had
+ * when the layout was saved. The person's own width for it (one they resized to) is kept.
+ */
+export function withoutGrownWidths(layout: KeptLayout, declared: readonly SheetColumn[], grown: readonly SheetColumn[]): KeptLayout {
+  const declaredWidth = new Map(declared.map((column) => [column.key, column.width]));
+  const grownWidth = new Map(grown.filter((column) => column.grow).map((column) => [column.key, column.width]));
+  return {
+    ...layout,
+    columns: layout.columns.map((column) => {
+      const share = grownWidth.get(column.key);
+      if (share === undefined || share === declaredWidth.get(column.key) || column.width !== share) return column;
+      const { width: _grown, ...rest } = column;
+      return rest;
+    }),
+  };
+}
+
 export type LayoutMode = 'wide' | 'narrow';
 
 /** The two columns of a phone's two-line rows: the main cell, and the one value on the right. */
@@ -88,7 +126,7 @@ export const layoutKey = (table: string, mode: LayoutMode) => `projects.sheet-la
  * The grid's `savedLayout` hook for one sheet and one screen width. A layout that cannot be read or kept is the
  * sheet's first layout; a failed write leaves the grid working. Saving null (the first layout again) forgets it.
  */
-export function layoutStore(storage: KeyValueStore | null, table: string, mode: LayoutMode, columns: readonly SheetColumn[]) {
+export function layoutStore(storage: KeyValueStore | null, table: string, mode: LayoutMode, columns: readonly SheetColumn[], grown: readonly SheetColumn[] = columns) {
   const key = layoutKey(table, mode);
   return {
     load(): KeptLayout | null {
@@ -103,7 +141,7 @@ export function layoutStore(storage: KeyValueStore | null, table: string, mode: 
       try {
         const kept = keptLayout(layout, columns);
         if (kept === null) storage?.removeItem(key);
-        else storage?.setItem(key, JSON.stringify(kept));
+        else storage?.setItem(key, JSON.stringify(withoutGrownWidths(kept, columns, grown)));
       } catch {
         // Not kept on this device. The grid still works.
       }

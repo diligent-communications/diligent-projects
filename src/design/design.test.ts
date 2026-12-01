@@ -214,3 +214,17 @@ test("Schedule's sheet is the grid at every desktop width: its columns fit besid
   assert.ok(total <= room - 15, `the eight columns take ${total} px of ${room - 15}`);
   assert.ok(scheduleColumns.find((column) => column.key === 'task')!.width >= 166, 'Task at least as wide as before the sidebar');
 });
+
+test('the phone header never hides a dialog its actions open: an open modal that is not drawn would lock the page', () => {
+  const ui = withoutComments(read('ui.css'));
+  const rules = Array.from(ui.matchAll(/([^{}]+)\{([^{}]*)\}/g), ([, selector, body]) => ({ selector: selector!.trim(), body: body! }));
+  const hiding = rules.filter((rule) => /display:\s*none/.test(rule.body) && /\.view-actions\s*>/.test(rule.selector));
+  assert.ok(hiding.length > 0, 'the phone rule that hides the header actions was found');
+  for (const rule of hiding) {
+    // Split the list at its own commas, not those inside :not(…) or :has(…).
+    const selectors = rule.selector.split(/,(?![^(]*\))/);
+    for (const selector of selectors.filter((one) => /\.view-actions\s*>/.test(one))) {
+      assert.match(selector, /:not\([^)]*\bdialog\b[^)]*\)/, `a dialog is excluded from: ${selector.trim()}`);
+    }
+  }
+});

@@ -913,3 +913,15 @@ test('the book read carries each issued Draw\'s invoice facts, and a write answe
   const voided = { d1: { ...invoices.d1, status: 'void' as const } };
   assert.deepEqual(newerState(afterWrite, { book, revision: 5, invoices: voided }).invoices, voided, 'a read at the same revision brings the new facts (voided in Billing)');
 });
+
+test('the Draws screen is one column as wide as the screen, so an issued invoice on a phone reflows instead of widening the page', () => {
+  const css = readFileSync(new URL('./draws.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  const at = css.indexOf('\n.draws-screen {');
+  assert.ok(at >= 0, 'the screen rule is there');
+  const rule = css.slice(at, css.indexOf('}', at));
+  assert.match(rule, /display: grid;/);
+  // An implicit auto column takes the 8.5 in invoice face's own width (816 px) at 360 px; minmax(0, 1fr) does not.
+  assert.match(rule, /grid-template-columns: minmax\(0, 1fr\);/);
+  const face = readFileSync(new URL('../billing/billing.css', import.meta.url), 'utf8');
+  assert.match(face, /\.invoice-face \{[^}]*width: 8\.5in;[^}]*max-width: 100%;/, 'the face shrinks to its column');
+});

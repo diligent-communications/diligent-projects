@@ -12,7 +12,7 @@
  *   to the next cell you can change.
  * - Tells the host which row has focus, and when focus leaves both the sheet and the helper pane.
  * - Remakes the grid when the screen crosses 600 px, with that width's own layout, and when the room a growing column
- *   can take changes (the helper pane opening or closing, a wider window).
+ *   can take changes with the window's width. The helper pane opening or closing never changes it (layout.ts).
  * - Remembers the layout on this device only (src/grid/layout.ts). Reset layout is the grid's own control.
  * - If the grid script is missing or does not mount within five seconds, the rows are a plain read-only list with
  *   one alert and Reload.
@@ -21,7 +21,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { SheetKeysContext, type SheetKeys } from './cells.tsx';
 import { moveTarget } from './keys.ts';
-import { defaultView, grownColumns, layoutStore, type KeyValueStore, type LayoutMode, type NarrowShape, type SheetColumn } from './layout.ts';
+import { defaultView, grownColumns, layoutStore, roomForGrowth, type KeyValueStore, type LayoutMode, type NarrowShape, type SheetColumn } from './layout.ts';
 
 export type { SheetColumn } from './layout.ts';
 
@@ -268,9 +268,12 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
   useEffect(() => {
     const root = rootRef.current;
     if (!root || typeof ResizeObserver === 'undefined') return undefined;
-    // A sheet that is out of sight (width 0) keeps the width it last had.
+    // A sheet that is out of sight (width 0) keeps the width it last had. The room is measured as if the helper pane
+    // were beside the sheet, open or not, so the pane opening or closing changes nothing here.
     const measure = () => {
-      if (root.clientWidth > 0) setRoom(root.clientWidth);
+      if (root.clientWidth === 0) return;
+      const paneOpen = root.closest('.app-shell')?.getAttribute('data-helper') === 'open';
+      setRoom(Math.max(1, roomForGrowth(root.clientWidth, window.innerWidth, paneOpen)));
     };
     const observer = new ResizeObserver(measure);
     observer.observe(root);
@@ -306,7 +309,8 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
             columns: sizedRef.current.map((column) => ({ key: column.key, title: column.title, type: column.type, width: column.width, minWidth: Math.min(80, column.width), ...(column.sortable === false ? { sortable: false } : {}) })),
             groups: [],
             defaultView: defaultView(mode, width, sizedRef.current, narrow),
-            savedLayout: layoutStore(deviceStorage(), table, mode, columns),
+            // A grown width is never kept as the person's layout: it was only the spare room of that moment.
+            savedLayout: layoutStore(deviceStorage(), table, mode, columns, sizedRef.current),
             rowNoun,
             maxHeight: 'none',
           });
