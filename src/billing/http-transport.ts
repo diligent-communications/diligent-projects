@@ -1,0 +1,142 @@
+/**
+ * The app's Billing transport. Every read and write goes through the shared operation catalog
+ * (`POST /api/operations/billing.<name>`), recorded as a person, so the screens hit the same rules, revision checks
+ * and idempotent retries as an agent's `projects billing.<name>` or MCP `billing_<name>`.
+ *
+ * Reads answer `ok` with the view, or `failed` with a message the screen shows next to Retry.
+ * Writes answer `ok`, or one of three refusals the screens treat differently:
+ * - `stale`: the record moved on (409 `stale_base_revision`); the screen offers a reload.
+ * - `refused`: a rule said no; the screen shows the server's message next to the control.
+ * - `unconfirmed`: no answer came back; nothing is known to be saved, and a retry reuses the same request ID.
+ */
+import type { BillingSettings, Customer, Invoice, InvoiceFace, InvoiceKind, InvoiceStatus, InvoiceTotals, VoidRecord } from './model.ts';
+
+const requestTimeoutMs = 60_000;
+
+export type BillingAnswer =
+  | { ok: true; operation: string; result: unknown }
+  | { ok: false; operation: string; error: { code: string; message: string; details?: Record<string, unknown> } };
+
+export type Fetcher = typeof fetch;
+
+const unreachable = 'The local API did not answer. Nothing was confirmed as saved.';
+
+export async function callBillingOperation(name: string, input: Record<string, unknown>, fetcher: Fetcher = (...args) => fetch(...args)): Promise<BillingAnswer> {
+  const operation = `billing.${name}`;
+  try {
+    const response = await fetcher(`/api/operations/${operation}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ input, actor: { kind: 'person' } }),
+      signal: AbortSignal.timeout(requestTimeoutMs),
+    });
+    const answer = (await response.json()) as BillingAnswer;
+    if (!answer || typeof answer !== 'object' || typeof answer.ok !== 'boolean') throw new Error('no operation answer');
+    return answer;
+  } catch {
+    return { ok: false, operation, error: { code: 'server_unreachable', message: unreachable } };
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Answer shapes (slice A)
+
+export type InvoiceView = {
+  invoice: Invoice;
+  numberText: string;
+  totals: InvoiceTotals;
+  blockers: string[];
+  replacesNumber: string | null;
+  replacedByNumber: string | null;
+};
+
+export type InvoiceRow = {
+  invoiceId: string;
+  kind: InvoiceKind;
+  status: InvoiceStatus;
+  revision: number;
+  number: string | null;
+  issueDate: string | null;
+  customerId: string | null;
+  customerName: string | null;
+  jobId: string | null;
+  totalCents: number | null;
+  replacesInvoiceId: string | null;
+  replacesNumber: string | null;
+  replacedByInvoiceId: string | null;
+  replacedByNumber: string | null;
+};
+
+export type Reprint = {
+  invoiceId: string;
+  number: string;
+  status: InvoiceStatus;
+  face: InvoiceFace;
+  digest: string;
+  issuedAt: string;
+  void: VoidRecord | null;
+  replacedByInvoiceId: string | null;
+  replacedByNumber: string | null;
+};
+
+export type SettingsView = BillingSettings & { nextNumberText: string };
+
+// ---------------------------------------------------------------------------------------------------------------
+// Reads
+
+export type ReadOutcome<T> = { ok: true; value: T } | { ok: false; code: string; message: string };
+
+export function readOutcome<T>(answer: BillingAnswer): ReadOutcome<T> {
+  if (answer.ok) return { ok: true, value: answer.result as T };
+  return { ok: false, code: answer.error.code, message: answer.error.message };
+}
+
+export async function readBilling<T>(name: string, input: Record<string, unknown> = {}, fetcher?: Fetcher): Promise<ReadOutcome<T>> {
+  return readOutcome<T>(await callBillingOperation(name, input, fetcher));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Writes
+
+export type WriteOutcome<T> =
+  | { ok: true; data: T; revision: number; replayed: boolean }
+  | { ok: false; kind: 'stale' | 'refused' | 'unconfirmed'; code: string; message: string; details: Record<string, unknown> };
+
+/** Map a write answer to what the screen does with it. */
+export function writeOutcome<T>(answer: BillingAnswer): WriteOutcome<T> {
+  if (answer.ok) {
+    const result = answer.result as { data: T; revision: number; replayed?: boolean };
+    return { ok: true, data: result.data, revision: result.revision, replayed: result.replayed === true };
+  }
+  const { code, message, details = {} } = answer.error;
+  const kind = code === 'stale_base_revision' ? 'stale' : code === 'server_unreachable' ? 'unconfirmed' : 'refused';
+  return { ok: false, kind, code, message, details };
+}
+
+let counter = 0;
+
+export function newRequestId(prefix = 'app'): string {
+  counter += 1;
+  const random = Math.random().toString(36).slice(2, 8);
+  return `${prefix}-${Date.now().toString(36)}-${counter.toString(36)}${random}`;
+}
+
+/**
+ * Sends Billing writes. A write whose answer was lost keeps its request ID, so sending the same change again replays
+ * the first one instead of applying it twice (an issue gets the same number). Any definite answer forgets it.
+ */
+export function createBillingWriter(fetcher?: Fetcher) {
+  const unconfirmed = new Map<string, string>();
+  return async function send<T>(name: string, input: Record<string, unknown>): Promise<WriteOutcome<T>> {
+    const key = `${name}:${JSON.stringify(input)}`;
+    const requestId = unconfirmed.get(key) ?? newRequestId(name.replace(/_/g, '-'));
+    const outcome = writeOutcome<T>(await callBillingOperation(name, { ...input, requestId }, fetcher));
+    if (!outcome.ok && outcome.kind === 'unconfirmed') unconfirmed.set(key, requestId);
+    else unconfirmed.delete(key);
+    return outcome;
+  };
+}
+
+export type BillingWriter = ReturnType<typeof createBillingWriter>;
+
+export type { Customer };

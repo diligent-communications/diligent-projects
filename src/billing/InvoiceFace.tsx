@@ -1,0 +1,165 @@
+/**
+ * The printed invoice. One component for both kinds, rendering only a face: the frozen face from
+ * `billing.reprint_invoice` for an issued or void invoice, or a draft preview built by `draftPreviewFace` (number
+ * "Assigned when issued", total withheld until a tax rate is chosen). Never list or register data.
+ *
+ * Letter page, print-first. Seller top left; INVOICE, number and date top right; Bill To; the job; lines; totals
+ * with the total labeled "This invoice". No amount due, paid or balance. A void invoice has VOID across it.
+ */
+import { DrawPacket } from '../draws/DrawsScreen.tsx';
+import type { DrawPacketView } from '../draws/packet.ts';
+import { fingerprintText, formatMoney, totalsRows } from './display.ts';
+import type { Business, Customer, InvoiceFace as FrozenFace, InvoiceLine } from './model.ts';
+import type { InvoiceView } from './http-transport.ts';
+
+/** The supporting Draw packet a Draw invoice carries (slice B freezes it into the face; slice D connects it). */
+export type DrawFacePart = { drawNumber: number; packet: DrawPacketView };
+
+/** What the face prints. An issued face has every field; a draft preview may lack the number and the tax. */
+export type PrintableFace = {
+  number: string | null;
+  kind: FrozenFace['kind'];
+  issueDate: string | null;
+  seller: Business;
+  billTo: { name: string; billingAddress: string } | null;
+  job: { jobId: string; siteLabel: string } | null;
+  lines: InvoiceLine[];
+  memo: string;
+  subtotalCents: number;
+  taxRateBps: number | null;
+  taxCents: number | null;
+  totalCents: number | null;
+  replacesNumber: string | null;
+  draw?: DrawFacePart | null;
+};
+
+export const draftNumberText = 'Assigned when issued';
+
+/** A frozen face, as the face prints it. */
+export function printableFromFrozen(face: FrozenFace & { draw?: DrawFacePart | null }): PrintableFace {
+  return { ...face, billTo: { name: face.billTo.name, billingAddress: face.billTo.billingAddress } };
+}
+
+/** The draft preview: the draft as it would print now, from the current customer and settings. */
+export function draftPreviewFace(view: InvoiceView, seller: Business, customer: Customer | null): PrintableFace {
+  const { draft } = view.invoice;
+  return {
+    number: null,
+    kind: view.invoice.kind,
+    issueDate: null,
+    seller,
+    billTo: customer ? { name: customer.name, billingAddress: customer.billingAddress } : null,
+    job: draft.jobId ? { jobId: draft.jobId, siteLabel: '' } : null,
+    lines: draft.lines,
+    memo: draft.memo,
+    subtotalCents: view.totals.subtotalCents,
+    taxRateBps: view.totals.taxRateBps,
+    taxCents: view.totals.taxCents,
+    totalCents: view.totals.totalCents,
+    replacesNumber: view.replacesNumber,
+    draw: null,
+  };
+}
+
+function Lines({ text }: { text: string }) {
+  const rows = text.split(/\r?\n/).filter((row) => row.trim() !== '');
+  return <>{rows.map((row, index) => <span key={index} className="invoice-face-line">{row}</span>)}</>;
+}
+
+export function InvoiceFace({ face, voided = false, digest = null }: { face: PrintableFace; voided?: boolean; digest?: string | null }) {
+  const preview = face.number === null;
+  const rows = totalsRows(face);
+  const drawNumber = face.draw?.drawNumber ?? null;
+  return (
+    <article className={`invoice-face${voided ? ' is-void' : ''}${preview ? ' is-preview' : ''}`} aria-label={`Invoice ${face.number ?? 'draft'}`} data-kind={face.kind}>
+      {voided ? <div className="invoice-void-mark" data-void-mark="">VOID</div> : null}
+      <header className="invoice-face-head">
+        <div className="invoice-seller">
+          {face.seller.name ? <strong className="invoice-seller-name">{face.seller.name}</strong> : null}
+          <Lines text={face.seller.address} />
+          {face.seller.phone ? <span className="invoice-face-line">{face.seller.phone}</span> : null}
+          {face.seller.email ? <span className="invoice-face-line">{face.seller.email}</span> : null}
+        </div>
+        <div className="invoice-ident">
+          <h2>INVOICE</h2>
+          <dl>
+            <div>
+              <dt>Number</dt>
+              <dd className={preview ? 'is-pending' : undefined} data-invoice-number="">{face.number ?? draftNumberText}</dd>
+            </div>
+            <div>
+              <dt>Date</dt>
+              <dd>{face.issueDate ?? '—'}</dd>
+            </div>
+          </dl>
+        </div>
+      </header>
+
+      <section className="invoice-parties">
+        <div className="invoice-party">
+          <h3>Bill to</h3>
+          {face.billTo ? (
+            <>
+              <strong className="invoice-face-line">{face.billTo.name}</strong>
+              <Lines text={face.billTo.billingAddress} />
+            </>
+          ) : <span className="invoice-face-line is-pending">Choose a customer</span>}
+        </div>
+        {face.job ? (
+          <div className="invoice-party">
+            <h3>{face.kind === 'draw' ? 'Job site' : 'Job'}</h3>
+            {face.job.siteLabel ? <span className="invoice-face-line">{face.job.siteLabel}</span> : null}
+            <span className="invoice-face-line">{face.job.jobId}</span>
+            {drawNumber !== null ? <span className="invoice-face-line">Progress Draw {drawNumber}</span> : null}
+          </div>
+        ) : null}
+      </section>
+
+      <table className="invoice-lines">
+        <thead>
+          <tr>
+            <th scope="col">Description</th>
+            <th scope="col" className="billing-num">Amount</th>
+          </tr>
+        </thead>
+        <tbody>
+          {face.lines.length === 0 ? (
+            <tr><td colSpan={2} className="is-pending">No lines yet</td></tr>
+          ) : face.lines.map((line) => (
+            <tr key={line.lineId}>
+              <td>{line.description}</td>
+              <td className="billing-num">{formatMoney(line.amountCents)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+
+      {face.memo.trim() ? <p className="invoice-memo">{face.memo}</p> : null}
+
+      <dl className="invoice-totals">
+        {rows.map((row) => (
+          <div key={row.key} className={`${row.key === 'total' ? 'is-total' : ''}${row.missing ? ' is-missing' : ''}`.trim() || undefined} data-total-row={row.key}>
+            <dt>{row.label}</dt>
+            <dd className="billing-num">{row.value}</dd>
+          </div>
+        ))}
+      </dl>
+
+      {face.replacesNumber || digest ? (
+        <footer className="invoice-face-foot">
+          {face.replacesNumber ? <span>Replaces {face.replacesNumber} (void)</span> : null}
+          {digest ? <span>Fingerprint {fingerprintText(digest)}</span> : null}
+        </footer>
+      ) : null}
+
+      {face.draw ? (
+        <section className="invoice-packet" aria-label={`Progress Draw ${face.draw.drawNumber}, supporting packet`}>
+          <h2>Progress Draw {face.draw.drawNumber}, supporting packet</h2>
+          <div className="draws-screen invoice-packet-body">
+            <DrawPacket packet={face.draw.packet} />
+          </div>
+        </section>
+      ) : null}
+    </article>
+  );
+}
