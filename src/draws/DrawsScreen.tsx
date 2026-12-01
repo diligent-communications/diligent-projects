@@ -5,10 +5,12 @@ import {
   contingencyFormPending,
   createJobWriter,
   draftKey,
+  drawIssuedWithoutInvoice,
   emptyContingencyForm,
   identityAfterOutcome,
   identityForSubmit,
   issueGate,
+  newRequestId,
   newerState,
   offersReload,
   ownValue,
@@ -22,7 +24,9 @@ import {
   type BillDocumentBytes,
   type CommandHandler,
   type CommandOutcome,
+  type CommandRequest,
   type ContingencyForm,
+  type DrawInvoiceFact,
   type JobWriter,
   type DraftTable,
   type FieldDraft,
@@ -31,6 +35,12 @@ import {
 } from './client.ts';
 import type { DrawCommand } from './commands.ts';
 import { DrawHelperPanel, FieldNote, MoneyField } from './DrawHelperPanel.tsx';
+import { DrawPacket } from './DrawPacket.tsx';
+import type { BillToChoice, DrawsBillingReads } from './http-transport.ts';
+import { InvoiceFace, printableFromFrozen } from '../billing/InvoiceFace.tsx';
+import { invoiceHref } from '../billing/BillingChrome.tsx';
+import type { Reprint } from '../billing/http-transport.ts';
+import { useDocumentTitle } from '../ui/document-title.ts';
 import { contingencyLedger, drawHelperRows, drawTotals, issueBlockers, issuedDraws, type DrawHelperRow } from './engine.ts';
 import {
   errorMessage,
@@ -49,11 +59,8 @@ import {
   type VendorBill,
 } from './model.ts';
 import {
-  approvedContingencyText,
   buildDraftPacketPreview,
   groupLinesForPacket,
-  packetIssueDateText,
-  remainingContingencyText,
   reprintPacket,
   sha256HexBytes,
   type DrawPacketView,
@@ -87,6 +94,12 @@ type Props = {
    * the bytes only when they hash to the bill record's SHA-256. Active types (SVG, HTML, XML) only download.
    */
   onReadBillDocument?: (billId: string, expectedSha256: string | null) => Promise<BillDocumentBytes | null>;
+  /** Invoice facts for each issued Draw, from the same `draws.get_book` read as `book`. */
+  invoices?: Record<string, DrawInvoiceFact>;
+  /** Billing reads for the Bill to choice and the Invoice tab. Without them (standalone) issue has no Bill to and the tab shows the packet. */
+  billing?: DrawsBillingReads;
+  /** The Draw to open first (a link from its invoice); otherwise the newest Draw. */
+  initialDrawId?: string | null;
 };
 
 type ReadBillDocument = Props['onReadBillDocument'];
@@ -116,11 +129,21 @@ function formKey(jobId: string, drawId: string): string {
   return JSON.stringify([jobId, drawId]);
 }
 
-function drawName(draw: Draw): string {
-  // The invoice number lives in Billing; only a Draw issued before Draw invoices carries its old preview number.
-  if (!draw.issue) return `Draft ${draw.drawId}`;
-  return draw.issue.invoiceNumber ? `Draw ${draw.issue.drawNumber} · ${draw.issue.invoiceNumber}` : `Draw ${draw.issue.drawNumber}`;
+/**
+ * "Draw 2 · INV-0007" for an issued Draw (its invoice number read from Billing; a Draw issued before Draw invoices
+ * carries its old preview number), "Draft, reopened Draw 2" for a reopened draft, otherwise "Draft <id>".
+ */
+export function drawName(draw: Draw, invoices?: Record<string, DrawInvoiceFact>): string {
+  if (!draw.issue) {
+    const reopened = draw.priorIssues?.at(-1);
+    return reopened ? `Draft, reopened Draw ${reopened.drawNumber}` : `Draft ${draw.drawId}`;
+  }
+  const number = ownValue(invoices, draw.drawId)?.number ?? draw.issue.invoiceNumber;
+  return number ? `Draw ${draw.issue.drawNumber} · ${number}` : `Draw ${draw.issue.drawNumber}`;
 }
+
+/** An issue whose Draw was saved but whose invoice was not: the exact request to send again to finish it. */
+type UnfinishedIssue = { drawId: string; drawNumber: number | null; request: CommandRequest; message: string };
 
 function actorText(actor: Actor | undefined): string {
   if (!actor) return 'someone';
@@ -145,22 +168,29 @@ export function DrawsScreen(props: Props) {
   return <DrawsScreenForJob key={startBook.jobId} {...props} />;
 }
 
-function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = null, actor = { kind: 'person' }, onCommand, onReload, onReadBillDocument }: Props) {
+function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = null, actor = { kind: 'person' }, onCommand, onReload, onReadBillDocument, invoices: controlledInvoices, billing, initialDrawId = null }: Props) {
   const startBook = controlledBook ?? initialBook;
   if (!startBook) throw new Error('DrawsScreen needs a book or an initialBook.');
-  const [state, setState] = useState<ScreenState>({ book: startBook, revision: controlledBook ? baseRevision : null });
-  const [synced, setSynced] = useState({ book: controlledBook, revision: baseRevision });
-  if (controlledBook && (synced.book !== controlledBook || synced.revision !== baseRevision)) {
-    setSynced({ book: controlledBook, revision: baseRevision });
+  const [state, setState] = useState<ScreenState>({ book: startBook, revision: controlledBook ? baseRevision : null, invoices: controlledInvoices });
+  const [synced, setSynced] = useState({ book: controlledBook, revision: baseRevision, invoices: controlledInvoices });
+  if (controlledBook && (synced.book !== controlledBook || synced.revision !== baseRevision || synced.invoices !== controlledInvoices)) {
+    setSynced({ book: controlledBook, revision: baseRevision, invoices: controlledInvoices });
     // A pushed book older than the one already shown (an answer the screen has already moved past) is ignored.
-    const next = newerState(state, { book: controlledBook, revision: baseRevision });
+    const next = newerState(state, { book: controlledBook, revision: baseRevision, invoices: controlledInvoices });
     if (next !== state) setState(next);
   }
   const book = state.book;
+  const invoices = state.invoices;
   const jobId = book.jobId;
   // The chosen Draw and line, resolved against the book shown: a Draw that arrives later (for example
   // one an agent created) is selected, and a Draw or line that is gone falls back to the newest one.
-  const [chosenDrawId, setDrawId] = useState<string | null>(startBook.draws.at(-1)?.drawId ?? null);
+  const [chosenDrawId, setDrawId] = useState<string | null>(initialDrawId ?? startBook.draws.at(-1)?.drawId ?? null);
+  const [linkedDrawId, setLinkedDrawId] = useState(initialDrawId);
+  if (initialDrawId !== linkedDrawId) {
+    // A link to another Draw of this job (from its invoice) while the screen is open.
+    setLinkedDrawId(initialDrawId);
+    if (initialDrawId) setDrawId(initialDrawId);
+  }
   const drawId = resolveDrawId(book, chosenDrawId);
   const [chosenLineId, setSelectedLineId] = useState<string | null>(startBook.lines[0]?.lineId ?? null);
   const selectedLineId = resolveLineId(book, chosenLineId);
@@ -174,6 +204,8 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   const [drafts, setDrafts] = useState<DraftTable>({});
   const [contingencyForms, setContingencyForms] = useState<Record<string, ContingencyForm>>({});
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [unfinished, setUnfinished] = useState<UnfinishedIssue | null>(null);
+  const [confirmReopen, setConfirmReopen] = useState(false);
   /** Bill file bytes kept by SHA-256 when the screen runs standalone (the synthetic bill store). */
   const documents = useRef(new Map<string, { bytes: Uint8Array; document: BillDocument }>());
   const stateRef = useRef(state);
@@ -195,7 +227,8 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
       getState: () => stateRef.current,
       show,
       onOutcome: (outcome) => {
-        setError(outcome.error);
+        // An issue whose Draw was saved but whose invoice was not has its own banner (below), never "Nothing was saved".
+        setError(drawIssuedWithoutInvoice(outcome) ? null : outcome.error);
         setReloadOffer(offersReload(outcome, runOptions.current.onCommand != null));
         if (outcome.needsReload) void reloadNow();
       },
@@ -219,6 +252,9 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
 
   const draw = book.draws.find((item) => item.drawId === drawId) ?? null;
   const locked = draw?.status === 'issued';
+  const invoiceFact = draw ? ownValue(invoices, draw.drawId) : undefined;
+  const drawLabel = draw ? drawName(draw, invoices) : '';
+  useDocumentTitle(`Draws · ${book.jobLabel}`, 1);
   // Sheet and Draw Helper share one order: categories grouped in Draw-screen order, keyed by stable line id.
   const computed = useMemo(() => {
     try {
@@ -288,6 +324,55 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     }
   }
 
+  /** After Issue: an issued Draw whose invoice was not saved is reloaded and offered a retry of the same request. */
+  function afterIssue(outcome: CommandOutcome, request: CommandRequest, issuingDrawId: string) {
+    if (outcome.ok) {
+      setUnfinished(null);
+      setView('packet');
+      // The issue answer carries the book, not the register: read the book again for the invoice number.
+      void reloadNow();
+      return;
+    }
+    if (drawIssuedWithoutInvoice(outcome)) {
+      const drawNumber = typeof outcome.details?.drawNumber === 'number' ? outcome.details.drawNumber : null;
+      setUnfinished({ drawId: issuingDrawId, drawNumber, request, message: outcome.error ?? '' });
+      void reloadNow();
+    }
+  }
+
+  /** Finish an unfinished Draw invoice: the same command, request ID and base revision, so the same invoice is finished. */
+  async function finishInvoice() {
+    if (!unfinished) return;
+    const handler = runOptions.current.onCommand;
+    if (!handler) return;
+    setInFlight((count) => count + 1);
+    let result: Awaited<ReturnType<CommandHandler>> | null;
+    try {
+      result = await handler(unfinished.request, stateRef.current.book);
+    } catch {
+      result = null;
+    }
+    setInFlight((count) => count - 1);
+    if (result && result.ok) {
+      setUnfinished(null);
+      setView('packet');
+      void reloadNow();
+      return;
+    }
+    const message = result && !result.ok ? (result.message ?? messageForCode(result.code)) : messageForCode('server_unreachable');
+    setUnfinished((current) => (current ? { ...current, message } : current));
+  }
+
+  async function reopenDraw() {
+    if (!draw || !locked) return;
+    const outcome = await run({ type: 'reopen_draw', drawId: draw.drawId });
+    setConfirmReopen(false);
+    if (outcome.ok) {
+      setView('sheet');
+      void reloadNow();
+    }
+  }
+
   async function deleteDraft() {
     if (!draw || locked) return;
     const removed = draw.drawId;
@@ -321,12 +406,13 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
               onChange={(event) => {
                 setDrawId(event.target.value || null);
                 setConfirmDelete(false);
+                setConfirmReopen(false);
               }}
             >
               {book.draws.length === 0 ? <option value="">No Draws yet</option> : null}
               {book.draws.map((item) => (
                 <option key={item.drawId} value={item.drawId}>
-                  {drawName(item)}
+                  {drawName(item, invoices)}
                 </option>
               ))}
             </select>
@@ -338,7 +424,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
             confirmDelete ? (
               <span className="confirm-inline" role="group" aria-label="Delete draft">
                 <span>
-                  Delete {drawName(draw)}
+                  Delete {drawLabel}
                   {draw.contingencyRows.length > 0 ? ` and release its ${formatMoney(draw.contingencyRows.reduce((sum, row) => sum + row.amountCents, 0))} Contingency hold` : ''}?
                 </span>
                 <button type="button" className="draws-button is-danger" disabled={busy} onClick={() => void deleteDraft()}>
@@ -360,7 +446,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
                 Sheet
               </button>
               <button type="button" role="tab" aria-selected={view === 'packet'} className="draws-tab" onClick={() => setView('packet')}>
-                {locked ? 'Issued packet' : 'Packet preview'}
+                {locked ? 'Invoice' : 'Packet preview'}
               </button>
             </div>
           ) : null}
@@ -379,6 +465,46 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
             ) : null}
           </p>
         ) : null}
+        {unfinished && unfinished.drawId === draw?.drawId ? (
+          <div className="draws-error is-banner draws-invoice-banner" role="alert" data-invoice-unfinished="">
+            <span>
+              Draw {unfinished.drawNumber ?? ''} is issued. Its invoice is not finished: {unfinished.message}
+            </span>
+            <button type="button" className="draws-button is-primary" disabled={busy} onClick={() => void finishInvoice()}>
+              Finish the invoice
+            </button>
+          </div>
+        ) : draw && locked && invoiceFact?.status === 'missing' ? (
+          <p className="draws-error is-banner" role="alert" data-invoice-unfinished="">
+            {drawLabel} is issued. Its invoice is not finished. The local API finishes it when it next starts.
+          </p>
+        ) : null}
+        {draw && locked && invoiceFact?.status === 'void' ? (
+          <div className="draws-pending is-banner draws-invoice-banner" role="status" data-invoice-void="">
+            {confirmReopen ? (
+              <>
+                <span>
+                  Reopen Draw {draw.issue?.drawNumber} as a draft? Its amounts stay for editing, and invoice {invoiceFact.number} stays on record as void.
+                </span>
+                <button type="button" className="draws-button is-primary" disabled={busy} onClick={() => void reopenDraw()}>
+                  Reopen Draw
+                </button>
+                <button type="button" className="draws-button is-quiet" onClick={() => setConfirmReopen(false)}>
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <>
+                <span>
+                  Invoice <a href={invoiceHref(invoiceFact.invoiceId)}>{invoiceFact.number}</a> is void. Reopen Draw {draw.issue?.drawNumber} to fix it and invoice it again.
+                </span>
+                <button type="button" className="draws-button is-primary" disabled={busy || !serverMode} onClick={() => setConfirmReopen(true)}>
+                  Reopen Draw…
+                </button>
+              </>
+            )}
+          </div>
+        ) : null}
         {computed.problem ? (
           <p className="draws-error is-banner" role="alert">
             {computed.problem}
@@ -393,7 +519,11 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         {!draw ? (
           <p className="draws-empty">Start a draft Draw to bill fixed-price lines and Contingency.</p>
         ) : view === 'packet' ? (
-          <PacketView book={book} draw={draw} />
+          locked && billing && draw.issue?.invoiceId ? (
+            <InvoiceTab key={draw.issue.invoiceId} invoiceId={draw.issue.invoiceId} status={invoiceFact?.status ?? null} readInvoice={billing.readInvoice} />
+          ) : (
+            <PacketView book={book} draw={draw} />
+          )
         ) : (
           <>
             <div className="draws-workspace">
@@ -402,6 +532,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
                   key={draw.drawId}
                   book={book}
                   draw={draw}
+                  label={drawLabel}
                   rows={rows}
                   locked={locked}
                   busy={busy}
@@ -430,7 +561,9 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
                   busy={busy}
                   pending={draftPending}
                   apply={apply}
-                  onIssued={() => setView('packet')}
+                  run={run}
+                  readBillTo={billing?.readBillTo}
+                  onIssue={(outcome, request) => afterIssue(outcome, request, draw.drawId)}
                 />
               </div>
               <DrawHelperPanel
@@ -495,6 +628,7 @@ function ContingencyBalance({ ledger, apply }: { ledger: ReturnType<typeof conti
 function DrawSheet({
   book,
   draw,
+  label,
   rows,
   locked,
   busy,
@@ -504,6 +638,7 @@ function DrawSheet({
 }: {
   book: DrawBook;
   draw: Draw;
+  label: string;
   rows: DrawHelperRow[];
   locked: boolean;
   busy: boolean;
@@ -515,7 +650,7 @@ function DrawSheet({
   return (
     <div className="draws-table-wrap">
       <table className="draws-table">
-        <caption>Fixed-price lines on {drawName(draw)}</caption>
+        <caption>Fixed-price lines on {label}</caption>
         <thead>
           <tr>
             <th scope="col" className="col-item">Item</th>
@@ -822,6 +957,8 @@ function ContingencySection({
   );
 }
 
+type BillToRead = { status: 'idle' | 'loading' } | { status: 'failed'; message: string } | { status: 'ready'; value: BillToChoice };
+
 function DrawSummary({
   book,
   draw,
@@ -829,7 +966,9 @@ function DrawSummary({
   busy,
   pending,
   apply,
-  onIssued,
+  run,
+  readBillTo,
+  onIssue,
 }: {
   book: DrawBook;
   draw: Draw;
@@ -837,15 +976,36 @@ function DrawSummary({
   busy: boolean;
   pending: Record<string, PendingState>;
   apply: Apply;
-  onIssued: () => void;
+  run: Run;
+  /** Billing's customers and the job's previous Bill to. Standalone screens have none and issue without a Bill to. */
+  readBillTo?: DrawsBillingReads['readBillTo'];
+  onIssue: (outcome: CommandOutcome, request: CommandRequest) => void;
 }) {
   const totals = drawTotals(book, draw.drawId);
   const blockers = issueBlockers(book, draw.drawId);
   const tax = useDraftField(draftKey('tax', draw.drawId), pctText(draw.taxRateBps), (text) => textState(text, draw.taxRateBps, (typed) => parsePercent(typed)));
   const [confirming, setConfirming] = useState(false);
   const [issueError, setIssueError] = useState<string | null>(null);
+  const [billTo, setBillTo] = useState<BillToRead>({ status: 'idle' });
+  /** The chosen Bill to customer ID; '' bills the job's customer label with no address. */
+  const [billToId, setBillToId] = useState<string>('');
   const gate = issueGate(blockers, pending);
   if (confirming && (!gate.canIssue || locked)) setConfirming(false);
+
+  async function loadBillTo() {
+    if (!readBillTo) return;
+    setBillTo({ status: 'loading' });
+    const read = await readBillTo();
+    if (!read.ok) return setBillTo({ status: 'failed', message: read.message });
+    setBillTo({ status: 'ready', value: read.value });
+    setBillToId(read.value.defaultCustomerId ?? '');
+  }
+
+  function openConfirm() {
+    setIssueError(null);
+    setConfirming(true);
+    void loadBillTo();
+  }
 
   const commitTax = () =>
     tax.commit({
@@ -868,11 +1028,17 @@ function DrawSummary({
       return;
     }
     // The packet prints the issuer's own calendar day, frozen with it, never the UTC day of the issue time.
-    const problem = await apply({ type: 'issue_draw', drawId: draw.drawId, issueDate: localBusinessDate(new Date()) });
-    setIssueError(problem);
+    const base: DrawCommand = { type: 'issue_draw', drawId: draw.drawId, issueDate: localBusinessDate(new Date()) };
+    const command: DrawCommand = billToId ? { ...base, billToCustomerId: billToId } : base;
+    const requestId = newRequestId('issue');
+    const outcome = await run(command, { requestId });
     setConfirming(false);
-    if (problem == null) onIssued();
+    setIssueError(outcome.ok || drawIssuedWithoutInvoice(outcome) ? null : (outcome.error ?? messageForCode(outcome.code ?? 'command_invalid')));
+    // A retry must send exactly this request: the same command, request ID and base revision.
+    onIssue(outcome, { command, requestId: outcome.requestId || requestId, baseRevision: outcome.baseRevision ?? null });
   }
+
+  const billToReady = !readBillTo || billTo.status === 'ready';
 
   const nextNumber = issuedDraws(book).length + 1;
   return (
@@ -932,15 +1098,39 @@ function DrawSummary({
               ))}
             </ul>
           ) : (
-            <p className="draws-meta">Ready to issue. Check the packet preview first: issuing freezes the packet and its invoice number, and cannot be undone.</p>
+            <p className="draws-meta">Ready to issue. Check the packet preview first: issuing freezes the packet and invoices it under the next number.</p>
           )}
           {confirming ? (
             <div className="issue-confirm" role="group" aria-label="Confirm issue">
               <p>
-                Issue this as Draw {nextNumber} for {formatMoney(totals.customerChargeCents)} ({formatMoney(totals.subtotalCents)} before tax, tax {formatRate(draw.taxRateBps)})?
-                This cannot be undone.
+                Issue this as Draw {nextNumber} and invoice it for {formatMoney(totals.customerChargeCents)} ({formatMoney(totals.subtotalCents)} before tax, tax {formatRate(draw.taxRateBps)})?
+                The invoice takes the next number and cannot be edited after; a wrong one is voided.
               </p>
-              <button type="button" className="draws-button is-primary" disabled={busy || !gate.canIssue} onClick={() => void issue()}>
+              {readBillTo ? (
+                <label className="draws-field bill-to-field">
+                  <span>Bill to</span>
+                  {billTo.status === 'ready' ? (
+                    <select value={billToId} onChange={(event) => setBillToId(event.target.value)}>
+                      <option value="">{book.customerLabel || 'Job customer'} (job customer, no address)</option>
+                      {billTo.value.customers.map((customer) => (
+                        <option key={customer.customerId} value={customer.customerId}>
+                          {customer.name}
+                        </option>
+                      ))}
+                    </select>
+                  ) : billTo.status === 'failed' ? (
+                    <span className="draws-error" role="alert">
+                      {billTo.message}{' '}
+                      <button type="button" className="draws-button" onClick={() => void loadBillTo()}>
+                        Retry
+                      </button>
+                    </span>
+                  ) : (
+                    <span className="draws-meta" role="status">Loading customers…</span>
+                  )}
+                </label>
+              ) : null}
+              <button type="button" className="draws-button is-primary" disabled={busy || !gate.canIssue || !billToReady} onClick={() => void issue()}>
                 Confirm issue
               </button>
               <button type="button" className="draws-button is-quiet" onClick={() => setConfirming(false)}>
@@ -948,7 +1138,7 @@ function DrawSummary({
               </button>
             </div>
           ) : (
-            <button type="button" className="draws-button is-primary" disabled={busy || !gate.canIssue} onClick={() => setConfirming(true)}>
+            <button type="button" className="draws-button is-primary" disabled={busy || !gate.canIssue} onClick={openConfirm}>
               Issue Draw…
             </button>
           )}
@@ -1448,6 +1638,54 @@ function AttachSelect({ book, billId, apply, busy }: { book: DrawBook; billId: s
   );
 }
 
+type InvoiceRead = { status: 'loading' } | { status: 'failed'; message: string } | { status: 'ready'; value: Reprint };
+
+/**
+ * The Invoice tab of an issued Draw: the frozen invoice face read through `billing.reprint_invoice`, with the Draw's
+ * supporting packet under it (the face carries its own copy of the packet). Read again when the invoice's status changes.
+ */
+function InvoiceTab({ invoiceId, status, readInvoice }: { invoiceId: string; status: DrawInvoiceFact['status'] | null; readInvoice: DrawsBillingReads['readInvoice'] }) {
+  const [read, setRead] = useState<InvoiceRead>({ status: 'loading' });
+  const [reads, setReads] = useState(0);
+  useEffect(() => {
+    let live = true;
+    setRead({ status: 'loading' });
+    void readInvoice(invoiceId).then((answer) => {
+      if (!live) return;
+      setRead(answer.ok ? { status: 'ready', value: answer.value } : { status: 'failed', message: answer.message });
+    });
+    return () => {
+      live = false;
+    };
+  }, [invoiceId, status, reads, readInvoice]);
+  useDocumentTitle(read.status === 'ready' ? read.value.number : null, 2);
+  if (read.status === 'loading') return <p className="draws-meta" role="status">Loading invoice…</p>;
+  if (read.status === 'failed') {
+    return (
+      <p className="draws-error is-banner" role="alert">
+        {read.message}{' '}
+        <button type="button" className="draws-button" onClick={() => setReads((count) => count + 1)}>
+          Retry
+        </button>
+      </p>
+    );
+  }
+  const reprint = read.value;
+  return (
+    <div className="draws-invoice">
+      <div className="draws-invoice-tools no-print">
+        <button type="button" className="draws-button" onClick={() => window.print()}>
+          Print
+        </button>
+        <a className="draws-button is-quiet" href={invoiceHref(reprint.invoiceId)}>
+          Open {reprint.number} in Billing
+        </a>
+      </div>
+      <InvoiceFace face={printableFromFrozen(reprint.face)} voided={reprint.status === 'void'} digest={reprint.digest} />
+    </div>
+  );
+}
+
 function PacketView({ book, draw }: { book: DrawBook; draw: Draw }) {
   let packet: DrawPacketView | null = null;
   let problem: string | null = null;
@@ -1458,170 +1696,4 @@ function PacketView({ book, draw }: { book: DrawBook; draw: Draw }) {
   }
   if (problem || !packet) return <p className="draws-error is-banner" role="alert">{problem}</p>;
   return <DrawPacket packet={packet} preview={draw.status !== 'issued'} />;
-}
-
-/** The customer packet. Every figure comes from the packet builder, so the page adds up: lines, Contingency and contract. */
-export function DrawPacket({ packet, preview = false }: { packet: DrawPacketView; preview?: boolean }) {
-  const { totals, contingency } = packet;
-  return (
-    <article className={`draw-packet${preview ? ' is-preview' : ''}`} data-digest={packet.digest ?? undefined}>
-      {preview ? (
-        <p className="packet-preview-badge" role="note">
-          Draft preview — not yet issued. Nothing here is final until the Draw is issued.
-        </p>
-      ) : null}
-      <header className="draw-packet-head">
-        <div>
-          <p className="draws-eyebrow">Progress Draw {packet.drawNumber}</p>
-          <h2>{packet.invoiceNumber ? `Invoice ${packet.invoiceNumber}` : `Draw ${packet.drawNumber}`}</h2>
-          <p className="draws-meta">
-            {packet.customerLabel} · {packet.jobLabel}
-          </p>
-        </div>
-        <p className="draws-meta">{packetIssueDateText(packet)}</p>
-      </header>
-
-      <section className="packet-contract" aria-label="Contract summary">
-        <h3>Contract summary</h3>
-        <dl className="draw-totals">
-          <div>
-            <dt>Fixed-price contract</dt>
-            <dd>{formatMoney(totals.fixedPrice.approvedCents)}</dd>
-          </div>
-          <div>
-            <dt>{contingency.label} approved</dt>
-            <dd>{approvedContingencyText(packet)}</dd>
-          </div>
-          <div className="is-total">
-            <dt>Contract total</dt>
-            <dd data-contract-cents={totals.contractCents}>{formatMoney(totals.contractCents)}</dd>
-          </div>
-          <div>
-            <dt>Billed on earlier Draws (before tax)</dt>
-            <dd>{formatMoney(totals.priorBilledBeforeTaxCents)}</dd>
-          </div>
-          <div>
-            <dt>This Draw (before tax)</dt>
-            <dd>{formatMoney(totals.subtotalCents)}</dd>
-          </div>
-          <div>
-            <dt>Billed to date (before tax)</dt>
-            <dd>{formatMoney(totals.billedToDateBeforeTaxCents)}</dd>
-          </div>
-          <div className="is-total">
-            <dt>Contract balance before tax</dt>
-            <dd data-balance-cents={totals.balanceBeforeTaxCents}>{formatMoney(totals.balanceBeforeTaxCents)}</dd>
-          </div>
-        </dl>
-      </section>
-
-      <div className="draws-table-wrap">
-        <table className="draws-table packet-lines">
-          <caption>Draw {packet.drawNumber} fixed-price lines</caption>
-          <thead>
-            <tr>
-              <th scope="col" className="col-item">Item</th>
-              <th scope="col" className="draws-num">Approved</th>
-              <th scope="col" className="draws-num">Prior</th>
-              <th scope="col" className="draws-num">This Draw</th>
-              <th scope="col" className="draws-num">Remaining</th>
-            </tr>
-          </thead>
-          {packet.groups.map((group) => (
-            <tbody key={group.categoryId}>
-              <tr className="draws-category-row">
-                <th scope="colgroup" colSpan={5}>
-                  {group.heading}
-                </th>
-              </tr>
-              {group.lines.map((line) => (
-                <tr key={line.lineId} className="draws-line-row" data-line-id={line.lineId}>
-                  <th scope="row" className="col-item" data-label="Item">
-                    {line.label}
-                  </th>
-                  <td className="draws-num" data-label="Approved">{formatMoney(line.approvedCents)}</td>
-                  <td className="draws-num" data-label="Prior">{formatMoney(line.priorCents)}</td>
-                  <td className="draws-num" data-label="This Draw">{formatMoney(line.currentCents)}</td>
-                  <td className="draws-num" data-label="Remaining">{formatMoney(line.remainingCents)}</td>
-                </tr>
-              ))}
-            </tbody>
-          ))}
-          <tfoot>
-            <tr className="draws-line-row is-total">
-              <th scope="row" className="col-item" data-label="Item">
-                Fixed-price total
-              </th>
-              <td className="draws-num" data-label="Approved">{formatMoney(totals.fixedPrice.approvedCents)}</td>
-              <td className="draws-num" data-label="Prior">{formatMoney(totals.fixedPrice.priorCents)}</td>
-              <td className="draws-num" data-label="This Draw">{formatMoney(totals.fixedPrice.currentCents)}</td>
-              <td className="draws-num" data-label="Remaining">{formatMoney(totals.fixedPrice.remainingCents)}</td>
-            </tr>
-          </tfoot>
-        </table>
-      </div>
-
-      <section className="packet-contingency" aria-label={contingency.label}>
-        <h3>{contingency.label}</h3>
-        {contingency.rows.length === 0 ? (
-          <p className="draws-meta">No {contingency.label} charges on this Draw.</p>
-        ) : (
-          <ul className="contingency-rows">
-            {contingency.rows.map((row) => (
-              <li key={row.rowId}>
-                <span className="contingency-desc">{row.description}</span>
-                <span className="draws-meta">
-                  {row.attributedLabel ? `For ${row.attributedLabel}` : ''}
-                  {row.costCode ? `${row.attributedLabel ? ' · ' : ''}Cost code ${row.costCode}` : ''}
-                </span>
-                <span className="draws-num">{formatMoney(row.amountCents)}</span>
-              </li>
-            ))}
-          </ul>
-        )}
-        <dl className="draw-totals">
-          <div>
-            <dt>Approved</dt>
-            <dd>{approvedContingencyText(packet)}</dd>
-          </div>
-          <div>
-            <dt>Billed on earlier Draws</dt>
-            <dd>{formatMoney(contingency.priorIssuedCents)}</dd>
-          </div>
-          <div>
-            <dt>This Draw</dt>
-            <dd>{formatMoney(contingency.currentCents)}</dd>
-          </div>
-          <div className="is-total">
-            <dt>Remaining after this Draw</dt>
-            <dd>{remainingContingencyText(packet)}</dd>
-          </div>
-        </dl>
-      </section>
-
-      <dl className="draw-totals packet-due">
-        <div>
-          <dt>Fixed-price lines this Draw</dt>
-          <dd>{formatMoney(totals.fixedPriceCurrentCents)}</dd>
-        </div>
-        <div>
-          <dt>{contingency.label} this Draw</dt>
-          <dd>{formatMoney(totals.contingencyCurrentCents)}</dd>
-        </div>
-        <div>
-          <dt>Before tax</dt>
-          <dd>{formatMoney(totals.subtotalCents)}</dd>
-        </div>
-        <div>
-          <dt>Tax {formatRate(packet.taxRateBps)}</dt>
-          <dd>{totals.taxCents == null ? 'Choose tax rate' : formatMoney(totals.taxCents)}</dd>
-        </div>
-        <div className="is-total">
-          <dt>Amount due this Draw</dt>
-          <dd>{totals.customerChargeCents == null ? 'Not ready' : formatMoney(totals.customerChargeCents)}</dd>
-        </div>
-      </dl>
-      {packet.digest ? <p className="packet-digest">Packet fingerprint {packet.digest.slice(0, 16)}</p> : null}
-    </article>
-  );
 }

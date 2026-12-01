@@ -1,5 +1,5 @@
 import { applyDrawCommand, type DrawCommand } from './commands.ts';
-import { DrawsError, errorMessage, messageForCode, type Actor, type DrawBook } from './model.ts';
+import { DrawsError, errorMessage, hasMessage, messageForCode, type Actor, type DrawBook } from './model.ts';
 
 /**
  * How the Draws screen sends a change. Standalone (no handler) it applies commands to its own
@@ -39,12 +39,21 @@ export type CommandResult =
       book?: DrawBook;
       revision?: number | null;
       requestId?: string;
+      /** The refusal's details from the server (for example `drawIssued: true` when the Draw was saved but its invoice was not). */
+      details?: Record<string, unknown>;
     };
 
 /** Gets each change. `localPreview` is the screen's own check of the change and is never shown as saved. */
 export type CommandHandler = (request: CommandRequest, localPreview: DrawBook) => CommandResult | Promise<CommandResult>;
 
-export type ScreenState = { book: DrawBook; revision: number | null };
+/** The invoice facts `draws.get_book` returns for each issued Draw, read from Billing. `missing`: the invoice write was lost. */
+export type DrawInvoiceFact = { invoiceId: string; number: string | null; status: 'issued' | 'void' | 'missing'; replacedByNumber: string | null };
+
+/**
+ * What the screen shows: the book and its revision, and (from `draws.get_book`) each issued Draw's invoice facts.
+ * A write answer carries no invoice facts; the facts last read are kept until the next read.
+ */
+export type ScreenState = { book: DrawBook; revision: number | null; invoices?: Record<string, DrawInvoiceFact> };
 
 export type CommandOutcome = {
   state: ScreenState;
@@ -66,7 +75,20 @@ export type CommandOutcome = {
    * offers to read the book again.
    */
   checkedLocally?: boolean;
+  /** The server's refusal details, when it sent any. */
+  details?: Record<string, unknown>;
+  /** The base revision the change was sent with (set by the job writer). */
+  baseRevision?: number | null;
 };
+
+/**
+ * True when a refused issue still issued the Draw: its invoice was not saved (`draw_invoice_not_saved`, or a Billing
+ * refusal sent with `drawIssued: true`). Sending the same request again, with the same request ID, finishes it.
+ */
+export function drawIssuedWithoutInvoice(outcome: Pick<CommandOutcome, 'ok' | 'code' | 'details'>): boolean {
+  if (outcome.ok) return false;
+  return outcome.code === 'draw_invoice_not_saved' || outcome.details?.drawIssued === true;
+}
 
 let counter = 0;
 export function newRequestId(prefix = 'req'): string {
@@ -82,8 +104,8 @@ export type RunOptions = {
   documentBytes?: Uint8Array;
 };
 
-function refused(state: ScreenState, code: string, requestId: string, message?: string, confirmed = false): CommandOutcome {
-  return { state, ok: false, code, error: message ?? messageForCode(code), requestId, confirmed, needsReload: false };
+function refused(state: ScreenState, code: string, requestId: string, message?: string, confirmed = false, details?: Record<string, unknown>): CommandOutcome {
+  return { state, ok: false, code, error: message ?? messageForCode(code), requestId, confirmed, needsReload: false, ...(details ? { details } : {}) };
 }
 
 /** Check a change locally, then apply it (standalone) or send it and keep only the server's answer. */
@@ -123,9 +145,9 @@ export async function runScreenCommand(state: ScreenState, command: DrawCommand,
   if (!result.ok) {
     // Reload the server's book when it sent one (for example after a stale revision); never keep the local preview.
     if (result.book) {
-      return refused({ book: result.book, revision: result.revision ?? result.serverRevision ?? state.revision }, result.code, result.requestId ?? requestId, result.message ?? messageForCode(result.code), true);
+      return refused({ book: result.book, revision: result.revision ?? result.serverRevision ?? state.revision }, result.code, result.requestId ?? requestId, result.message ?? messageForCode(result.code), true, result.details);
     }
-    return refused(state, result.code, result.requestId ?? requestId, result.message ?? messageForCode(result.code));
+    return refused(state, result.code, result.requestId ?? requestId, result.message ?? messageForCode(result.code), false, result.details);
   }
   const revision = result.revision ?? state.revision;
   if (command.type === 'issue_draw') {
@@ -155,8 +177,9 @@ export function nextScreenState(current: ScreenState, outcome: Pick<CommandOutco
  */
 export function newerState(current: ScreenState, incoming: ScreenState): ScreenState {
   if (current.book.jobId !== incoming.book.jobId) return current;
-  if (current.revision == null || incoming.revision == null) return incoming;
-  return incoming.revision >= current.revision ? incoming : current;
+  const next = current.revision == null || incoming.revision == null || incoming.revision >= current.revision ? incoming : current;
+  // A write answer has no invoice facts: keep the last ones read until the next read brings new ones.
+  return next.invoices === undefined && current.invoices !== undefined ? { ...next, invoices: current.invoices } : next;
 }
 
 /** The Draw to show: the chosen one while it exists, otherwise the newest Draw (or none). */
@@ -287,7 +310,7 @@ export function createJobWriter(config: JobWriterConfig): JobWriter {
         const start = config.getState();
         const requestId = extra.requestId ?? newRequestId();
         if (!isCurrent(start)) return droppedOutcome(start, requestId);
-        const outcome = await runScreenCommand(start, command, { ...config.options(), requestId, documentBytes: extra.documentBytes });
+        const outcome: CommandOutcome = { ...(await runScreenCommand(start, command, { ...config.options(), requestId, documentBytes: extra.documentBytes })), baseRevision: start.revision };
         if (queue.closed() || (outcome.confirmed && outcome.state.book.jobId !== config.jobId)) return droppedOutcome(start, outcome.requestId);
         config.show(nextScreenState(config.getState(), outcome));
         config.onOutcome?.(outcome);
@@ -704,9 +727,9 @@ export function reloadRequestFor(jobId: string): { name: string; input: Record<s
 
 export function stateFromReadAnswer(answer: OperationAnswerLike): ScreenState | null {
   if (!answer.ok) return null;
-  const result = answer.result as { revision?: unknown; data?: { book?: DrawBook } } | null;
+  const result = answer.result as { revision?: unknown; data?: { book?: DrawBook; invoices?: Record<string, DrawInvoiceFact> } } | null;
   if (!result?.data?.book || typeof result.revision !== 'number') return null;
-  return { book: result.data.book, revision: result.revision };
+  return { book: result.data.book, revision: result.revision, invoices: result.data.invoices ?? {} };
 }
 
 type OperationAnswerLike =
@@ -728,12 +751,17 @@ export function resultFromOperationAnswer(answer: OperationAnswerLike): CommandR
       latestRevision: result.latestRevision ?? null,
     };
   }
-  const serverRevision = answer.error.details?.serverRevision;
+  const { code, details } = answer.error;
+  const serverRevision = details?.serverRevision;
+  // Draws codes have the screen's own words. A Billing refusal (invoice_number_taken, draw_invoice_exists,
+  // unknown_customer) and an issued Draw whose invoice was not saved keep the server's message, which says what happened.
+  const serverWords = !hasMessage(code) || details?.drawIssued === true;
   return {
     ok: false,
-    code: answer.error.code,
-    message: messageForCode(answer.error.code),
+    code,
+    message: serverWords && answer.error.message ? answer.error.message : messageForCode(code),
     serverRevision: typeof serverRevision === 'number' ? serverRevision : undefined,
+    ...(details ? { details } : {}),
   };
 }
 

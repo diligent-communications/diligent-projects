@@ -660,7 +660,7 @@ const listInvoices = readOperation(
   {
     name: 'billing.list_invoices',
     title: 'List invoices',
-    description: 'The invoice register, without faces: number, date, customer, job reference, total, status, and the invoices each replaces or is replaced by. Issued invoices first by number, then drafts.',
+    description: 'The invoice register, without faces: number, date, customer, job reference (and Draw number for a Draw invoice), total, status, and the invoices each replaces or is replaced by. Issued invoices first by number, then drafts.',
     app: 'Billing: Invoices',
     subject: 'invoice',
     properties: {
@@ -692,6 +692,7 @@ const listInvoices = readOperation(
           customerId,
           customerName: face?.billTo.name ?? (customerId ? ownValue(database.customers, customerId)?.name ?? null : null),
           jobId: face ? face.job?.jobId ?? null : invoice.draft.jobId,
+          drawNumber: invoice.kind === 'draw' ? invoice.source?.drawNumber ?? face?.drawNumber ?? null : null,
           totalCents: view.totals.totalCents,
           replacesInvoiceId: invoice.replacesInvoiceId,
           replacesNumber: view.replacesNumber,

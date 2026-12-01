@@ -7,8 +7,12 @@
     "noEmit": true,
     "allowImportingTsExtensions": true,
     "skipLibCheck": true,
+    "jsx": "react-jsx",
+    "resolveJsonModule": true,
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "types": [
-      "node"
+      "node",
+      "vite/client"
     ]
   },
   "include": [
@@ -55,6 +59,8 @@
     "server/draws-operations.ts",
     "server/draws-store.ts",
     "server/draws-operations.test.ts",
-    "agent/draws-agent.test.ts"
+    "agent/draws-agent.test.ts",
+    "src/billing/transport.test.ts",
+    "src/billing/screens.test.ts"
   ]
 }

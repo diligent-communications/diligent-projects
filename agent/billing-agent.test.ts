@@ -2,7 +2,8 @@
  * End to end with synthetic data: an agent, through the real `projects` CLI and through the MCP server over stdio,
  * sets the invoice number series, adds a customer, drafts, issues, reprints, voids and reissues a standalone invoice
  * against one local API. Between them the steps call every Billing operation, and a person's plain read of the
- * operations route returns the same frozen face.
+ * operations route returns the same frozen face. The last test is the full run of plan section 7: standalone and
+ * Draw invoices together, alternating the CLI, the MCP server and the app's own transports.
  */
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
@@ -18,6 +19,9 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { createJobStore } from '../server/job-store.ts';
 import { handleApi } from '../server/local-api.ts';
 import { billingOperations, type OperationAnswer } from '../server/operations.ts';
+import { forText } from '../src/billing/display.ts';
+import { createBillingWriter, readBilling, type InvoiceRow } from '../src/billing/http-transport.ts';
+import { drawsBillingReads, drawsScreenHooks, readDrawsStanding } from '../src/draws/http-transport.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 
@@ -209,6 +213,199 @@ test('an agent sets the series and issues, reprints, voids and reissues a standa
     assert.deepEqual([...run.used].sort(), billingOperations.map((operation) => operation.name).sort(), 'MCP called every Billing operation');
     const person = ok(await api.personRead('billing.reprint_invoice', { invoiceId: 'inv-syn-1' }));
     assert.deepEqual([person.face, person.digest], [run.face, run.digest]);
+  } finally {
+    await client.close();
+    await api.close();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// The full run (plan section 7): Billing settings and a customer, a standalone invoice, and a Draw invoiced, voided,
+// reopened, fixed and invoiced again, alternating the real CLI, the MCP server over stdio and the app's own
+// transports against one local API.
+
+type EstimateRow = { kind: string; lineId: string; projection: { quantityStatus: string; chargeBeforeTaxCents: number | null } };
+
+test('the full run: standalone and Draw invoices across the app transport, the real CLI and the MCP server', async () => {
+  const api = await startApi();
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ['--experimental-strip-types', '--no-warnings', 'agent/mcp-server.ts', '--api', api.api, '--actor-label', 'Synthetic MCP agent'],
+    cwd: root,
+    stderr: 'pipe',
+  });
+  const client = new Client({ name: 'synthetic-full-run', version: '0.0.0' });
+  const used = new Set<string>();
+  try {
+    await client.connect(transport);
+    const env = { PROJECTS_API: api.api, PROJECTS_ACTOR_LABEL: 'Synthetic CLI agent' };
+    const cli: Call = async (operation, input) => {
+      used.add(operation);
+      const result = await runProjects([operation, '--input', JSON.stringify(input)], env);
+      const answer = JSON.parse(result.stdout) as OperationAnswer;
+      assert.equal(result.code, answer.ok ? 0 : 1, result.stderr);
+      return answer;
+    };
+    const mcp: Call = async (operation, input) => {
+      used.add(operation);
+      const result = await client.callTool({ name: operation.replaceAll('.', '_'), arguments: input });
+      const answer = result.structuredContent as OperationAnswer;
+      assert.equal(result.isError === true, !answer.ok);
+      return answer;
+    };
+    // The app's own transports, as the screens call them (relative URLs behind the dev server's /api proxy).
+    const appFetch = ((url: string | URL | Request, init?: RequestInit) => fetch(`${api.api}${String(url)}`, init)) as typeof fetch;
+    const appBilling = createBillingWriter(appFetch);
+    const appRead = <T>(name: string, input: Record<string, unknown>) => readBilling<T>(name, input, appFetch);
+
+    // 1. Settings and a customer.
+    const settings = ok(await cli('billing.get_settings', {}));
+    ok(await cli('billing.update_settings', { baseRevision: settings.revision, requestId: 'run-series', prefix: 'SYN-', nextNumber: 101, business: { name: 'Sample Builder Co', address: '9 Sample Road' } }));
+    const customer = ok(await mcp('billing.create_customer', { requestId: 'run-customer', customerId: 'cus-run-a', name: 'Synthetic Customer A', billingAddress: '2 Sample Avenue' })).data.customer;
+    assert.equal((ok(await mcp('billing.list_customers', {})).customers as Result[]).length, 1);
+
+    // 2. A standalone draft with two lines: tax and total missing, not zero; issue refused until a rate is set.
+    let revision = ok(await cli('billing.create_invoice', { requestId: 'run-draft', invoiceId: 'inv-run-1', customerId: customer.customerId })).revision as number;
+    revision = ok(await mcp('billing.put_invoice_line', { invoiceId: 'inv-run-1', baseRevision: revision, requestId: 'run-l1', line: { lineId: 'l1', description: 'Synthetic repair labor', amountCents: 40_000 } })).revision;
+    revision = ok(await cli('billing.put_invoice_line', { invoiceId: 'inv-run-1', baseRevision: revision, requestId: 'run-l2', line: { lineId: 'l2', description: 'Synthetic materials', amountCents: 10_000 } })).revision;
+    revision = ok(await mcp('billing.put_invoice_line', { invoiceId: 'inv-run-1', baseRevision: revision, requestId: 'run-l3', line: { lineId: 'l3', description: 'Entered by mistake', amountCents: 1 } })).revision;
+    revision = ok(await cli('billing.remove_invoice_line', { invoiceId: 'inv-run-1', baseRevision: revision, requestId: 'run-l3-out', lineId: 'l3' })).revision;
+    const draftView = ok(await mcp('billing.get_invoice', { invoiceId: 'inv-run-1' }));
+    assert.deepEqual(draftView.totals, { subtotalCents: 50_000, taxRateBps: null, taxCents: null, totalCents: null });
+    refusedWith(await cli('billing.issue_invoice', { invoiceId: 'inv-run-1', baseRevision: revision, requestId: 'run-early' }), 'tax_rate_missing');
+    revision = ok(await mcp('billing.update_invoice', { invoiceId: 'inv-run-1', baseRevision: revision, requestId: 'run-tax', changes: { taxRateBps: 825 } })).revision;
+    // A deleted draft takes no number.
+    const scrap = ok(await cli('billing.create_invoice', { requestId: 'run-scrap' }));
+    ok(await mcp('billing.remove_invoice', { invoiceId: scrap.data.invoice.invoiceId, baseRevision: scrap.revision, requestId: 'run-scrap-out' }));
+    const issueStandalone = { invoiceId: 'inv-run-1', baseRevision: revision, requestId: 'run-issue-1' };
+    const standalone = ok(await cli('billing.issue_invoice', issueStandalone));
+    assert.equal(standalone.data.invoice.number, 'SYN-0101');
+    assert.equal(standalone.data.totals.totalCents, 54_125);
+
+    // 3. Replayed by the same sender: the same number. A new request is refused.
+    const replay = ok(await cli('billing.issue_invoice', issueStandalone));
+    assert.deepEqual([replay.replayed, replay.data.invoice.number], [true, 'SYN-0101']);
+    refusedWith(await mcp('billing.issue_invoice', { ...issueStandalone, requestId: 'run-issue-1b' }), 'invoice_already_issued');
+
+    // 4. Edit the customer and the business: the reprint is unchanged, and the app reads the same face.
+    const firstFace = ok(await cli('billing.reprint_invoice', { invoiceId: 'inv-run-1' }));
+    const current = ok(await mcp('billing.get_customer', { customerId: customer.customerId })).customer;
+    ok(await cli('billing.update_customer', { customerId: customer.customerId, baseRevision: current.revision, requestId: 'run-rename', changes: { name: 'Renamed Synthetic Customer' } }));
+    ok(await mcp('billing.update_settings', { baseRevision: ok(await mcp('billing.get_settings', {})).revision, requestId: 'run-business', business: { name: 'Renamed Builder Co' } }));
+    const appStandalone = await appRead<Result>('reprint_invoice', { invoiceId: 'inv-run-1' });
+    assert.ok(appStandalone.ok);
+    assert.deepEqual([appStandalone.value.face, appStandalone.value.digest], [firstFace.face, firstFace.digest]);
+
+    // 5. Accept an estimate and issue a Draw, from the app, billed to the customer.
+    const jobId = 'SYN-JOB-RUN';
+    ok(await cli('job.create', { jobId, customerName: 'Sample Customer', siteLabel: '100 Synthetic Street' }));
+    let jobRevision = ok(await mcp('estimate.start', { jobId, baseRevision: 1, requestId: 'run-estimate' })).revision as number;
+    for (const row of ok(await cli('estimate.read', { jobId })).rows as EstimateRow[]) {
+      if (row.kind !== 'line' || row.projection.quantityStatus !== 'missing') continue;
+      jobRevision = ok(await mcp('estimate.set_quantity', { jobId, baseRevision: jobRevision, requestId: `run-q-${row.lineId}`, lineId: row.lineId, quantity: 10 })).revision;
+    }
+    ok(await cli('estimate.accept', { jobId, requestId: 'run-accept', contingencyCents: 500_000 }));
+    const hooks = drawsScreenHooks(jobId, appFetch);
+    const billingReads = drawsBillingReads(jobId, appFetch);
+    const standing = await readDrawsStanding(jobId, appFetch);
+    if (standing.kind !== 'accepted') assert.fail('the app found no Draw book');
+    const line = standing.state.book.lines.find((item) => item.approvedCents >= 200_000);
+    assert.ok(line, 'a line with an amount to bill');
+    let drawsRevision = ok(await mcp('draws.create_draft', { jobId, baseRevision: standing.state.revision, requestId: 'run-draft-1', drawId: 'draw-1' })).revision;
+    drawsRevision = ok(await cli('draws.set_line_amount', { jobId, baseRevision: drawsRevision, requestId: 'run-amount', drawId: 'draw-1', lineId: line.lineId, currentCents: 100_000 })).revision;
+    drawsRevision = ok(await mcp('draws.add_contingency_row', { jobId, baseRevision: drawsRevision, requestId: 'run-overage', drawId: 'draw-1', row: { rowId: 'c1', description: 'Synthetic overage', amountCents: 20_000, attributedLineId: line.lineId, costCode: null } })).revision;
+    drawsRevision = ok(await cli('draws.set_tax_rate', { jobId, baseRevision: drawsRevision, requestId: 'run-draw-tax', drawId: 'draw-1', taxRateBps: 825 })).revision;
+    const before = await billingReads.readBillTo();
+    assert.ok(before.ok);
+    assert.equal(before.value.defaultCustomerId, null, 'no previous Draw invoice: no default Bill to');
+    assert.deepEqual(before.value.customers.map((item) => item.customerId), [customer.customerId]);
+    const drawIssue = { command: { type: 'issue_draw' as const, drawId: 'draw-1', issueDate: '2026-11-30', billToCustomerId: customer.customerId }, requestId: 'run-issue-draw', baseRevision: drawsRevision };
+    const issued = await hooks.onCommand(drawIssue, standing.state.book);
+    assert.ok(issued.ok, JSON.stringify(issued));
+    const afterIssue = await readDrawsStanding(jobId, appFetch);
+    if (afterIssue.kind !== 'accepted') assert.fail('no book');
+    const fact = afterIssue.state.invoices?.['draw-1'];
+    assert.deepEqual([fact?.number, fact?.status], ['SYN-0102', 'issued']);
+    const drawInvoiceId = fact!.invoiceId;
+    const drawFace = ok(await mcp('billing.reprint_invoice', { invoiceId: drawInvoiceId }));
+    const packet = afterIssue.state.book.draws.find((item) => item.drawId === 'draw-1')!.issue!.snapshot;
+    assert.deepEqual(drawFace.face.packet, packet, 'the frozen packet is embedded');
+    assert.deepEqual([drawFace.face.subtotalCents, drawFace.face.taxCents, drawFace.face.totalCents], [packet.totals.subtotalCents, packet.totals.taxCents, packet.totals.customerChargeCents]);
+    assert.equal(drawFace.face.billTo.name, 'Renamed Synthetic Customer');
+    assert.equal(drawFace.face.drawNumber, 1);
+    const afterDefault = await billingReads.readBillTo();
+    assert.ok(afterDefault.ok);
+    assert.equal(afterDefault.value.defaultCustomerId, customer.customerId, 'the next Draw defaults to this Bill to');
+
+    // 6. The same issue again from the app (a lost answer retried): replayed, the same number, one invoice for the Draw.
+    const replayDraw = await hooks.onCommand(drawIssue, standing.state.book);
+    assert.ok(replayDraw.ok && replayDraw.replayed, JSON.stringify(replayDraw));
+    const afterReplay = await readDrawsStanding(jobId, appFetch);
+    assert.equal(afterReplay.kind === 'accepted' ? afterReplay.state.invoices?.['draw-1']?.number : null, 'SYN-0102');
+    assert.equal((ok(await cli('billing.list_invoices', { jobId })).invoices as Result[]).length, 1);
+
+    // 7. Rename a Draw line and edit the job's customer: the Draw invoice reprints unchanged, in the app too.
+    ok(await mcp('draws.rename_line', { jobId, baseRevision: (await readDrawsStanding(jobId, appFetch) as { state: { revision: number } }).state.revision, requestId: 'run-rename-line', lineId: line.lineId, label: 'Renamed synthetic line' }));
+    const job = ok(await cli('job.read', { jobId }));
+    ok(await cli('job.update_details', { jobId, baseRevision: job.revision, requestId: 'run-job-customer', customerName: 'Renamed Sample Customer' }));
+    const appDrawFace = await billingReads.readInvoice(drawInvoiceId);
+    assert.ok(appDrawFace.ok);
+    assert.deepEqual([appDrawFace.value.face, appDrawFace.value.digest], [drawFace.face, drawFace.digest]);
+
+    // 8. Reopen is refused until the invoice is void. Void it; the reprint shows it void with its number.
+    const book8 = await readDrawsStanding(jobId, appFetch);
+    if (book8.kind !== 'accepted') assert.fail('no book');
+    refusedWith(await cli('draws.reopen_draw', { jobId, baseRevision: book8.state.revision, requestId: 'run-reopen-early', drawId: 'draw-1' }), 'invoice_not_void');
+    const invoiceRevision = ok(await mcp('billing.get_invoice', { invoiceId: drawInvoiceId })).invoice.revision;
+    ok(await mcp('billing.void_invoice', { invoiceId: drawInvoiceId, baseRevision: invoiceRevision, requestId: 'run-void', reason: 'Wrong amount on the line' }));
+    const voidFace = ok(await cli('billing.reprint_invoice', { invoiceId: drawInvoiceId }));
+    assert.deepEqual([voidFace.status, voidFace.number], ['void', 'SYN-0102']);
+    const voidRead = await readDrawsStanding(jobId, appFetch);
+    if (voidRead.kind !== 'accepted') assert.fail('no book');
+    assert.equal(voidRead.state.invoices?.['draw-1']?.status, 'void', 'the Draws screen sees the void invoice');
+
+    // 9. Reopen from the app, fix the amount, issue again: the same Draw number, a new invoice number, linked both ways.
+    const reopened = await hooks.onCommand({ command: { type: 'reopen_draw', drawId: 'draw-1' }, requestId: 'run-reopen', baseRevision: voidRead.state.revision }, voidRead.state.book);
+    assert.ok(reopened.ok, JSON.stringify(reopened));
+    const draft = reopened.book.draws.find((item) => item.drawId === 'draw-1')!;
+    assert.deepEqual([draft.status, draft.priorIssues?.at(-1)?.drawNumber], ['draft', 1]);
+    drawsRevision = ok(await cli('draws.set_line_amount', { jobId, baseRevision: reopened.revision, requestId: 'run-fix', drawId: 'draw-1', lineId: line.lineId, currentCents: 90_000 })).revision;
+    const reissued = ok(await mcp('draws.issue_draw', { jobId, baseRevision: drawsRevision, requestId: 'run-reissue', drawId: 'draw-1', billToCustomerId: customer.customerId }));
+    assert.equal(reissued.data.drawNumber, 1, 'the Draw keeps its number');
+    assert.equal(reissued.invoice.number, 'SYN-0103');
+    const newFace = ok(await cli('billing.reprint_invoice', { invoiceId: reissued.invoice.invoiceId }));
+    assert.equal(newFace.face.replacesNumber, 'SYN-0102');
+    const oldFace = ok(await mcp('billing.reprint_invoice', { invoiceId: drawInvoiceId }));
+    assert.deepEqual([oldFace.status, oldFace.replacedByNumber], ['void', 'SYN-0103']);
+    assert.deepEqual(oldFace.face, drawFace.face, 'the void invoice reprints unchanged apart from its status');
+    const replacement = ok(await cli('billing.get_invoice', { invoiceId: reissued.invoice.invoiceId }));
+    assert.deepEqual([replacement.invoice.replacesInvoiceId, replacement.invoice.source.drawId, replacement.invoice.source.jobId], [drawInvoiceId, 'draw-1', jobId]);
+    const finalBook = await readDrawsStanding(jobId, appFetch);
+    if (finalBook.kind !== 'accepted') assert.fail('no book');
+    assert.deepEqual(finalBook.state.invoices?.['draw-1'], { invoiceId: reissued.invoice.invoiceId, number: 'SYN-0103', status: 'issued', replacedByNumber: null });
+    const priorInvoices = (ok(await mcp('draws.get_draw', { jobId, drawId: 'draw-1' })).data as { priorInvoices: unknown[] }).priorInvoices;
+    assert.deepEqual(priorInvoices, [{ invoiceId: drawInvoiceId, number: 'SYN-0102', status: 'void', replacedByNumber: 'SYN-0103' }]);
+
+    // 10. The register: issued, void, issued; the Draw rows name their Draw; the next number is one past the last.
+    const register = await appRead<{ invoices: Result[] }>('list_invoices', {});
+    assert.ok(register.ok);
+    assert.deepEqual(register.value.invoices.map((row) => [row.number, row.status, row.kind, row.drawNumber]), [
+      ['SYN-0101', 'issued', 'standalone', null],
+      ['SYN-0102', 'void', 'draw', 1],
+      ['SYN-0103', 'issued', 'draw', 1],
+    ]);
+    assert.deepEqual(register.value.invoices.map((row) => forText(row as unknown as InvoiceRow)), ['', `Draw 1 · ${jobId}`, `Draw 1 · ${jobId}`]);
+    assert.equal(ok(await cli('billing.get_settings', {})).nextNumberText, 'SYN-0104');
+    assert.ok((ok(await mcp('billing.history', {})).history as Result[]).length > 0);
+
+    // An app write goes through the same rules: the frozen standalone invoice refuses an edit.
+    const frozenEdit = await appBilling('update_invoice', { invoiceId: 'inv-run-1', baseRevision: standalone.revision, changes: { memo: 'late' } });
+    assert.equal(frozenEdit.ok, false);
+    if (!frozenEdit.ok) assert.equal(frozenEdit.code, 'invoice_not_draft');
+
+    // 11. Between them the CLI and MCP called every Billing operation.
+    const billingNames = billingOperations.map((operation) => operation.name).sort();
+    assert.deepEqual([...used].filter((name) => name.startsWith('billing.')).sort(), billingNames, 'every Billing operation was called');
   } finally {
     await client.close();
     await api.close();

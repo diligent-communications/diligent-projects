@@ -4,6 +4,7 @@ import { BillingHeader } from './BillingChrome.tsx';
 import { readBilling, type BillingWriter, type WriteOutcome } from './http-transport.ts';
 import { limits, type Customer } from './model.ts';
 import { ReadGate, useBillingRead } from './ReadGate.tsx';
+import { useDocumentTitle } from '../ui/document-title.ts';
 
 type CustomerFields = Pick<Customer, 'name' | 'billingAddress' | 'phone' | 'email'>;
 
@@ -78,6 +79,7 @@ export function CustomerForm({
 }
 
 export function CustomersScreen({ send }: { send: BillingWriter }) {
+  useDocumentTitle('Customers', 1);
   const { state, reload } = useBillingRead(() => readBilling<{ customers: Customer[] }>('list_customers'), []);
   const [editing, setEditing] = useState<string | null>(null);
 

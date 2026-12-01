@@ -6,7 +6,7 @@
  * Letter page, print-first. Seller top left; INVOICE, number and date top right; Bill To; the job; lines; totals
  * with the total labeled "This invoice". No amount due, paid or balance. A void invoice has VOID across it.
  */
-import { DrawPacket } from '../draws/DrawsScreen.tsx';
+import { DrawPacket } from '../draws/DrawPacket.tsx';
 import type { DrawPacketView } from '../draws/packet.ts';
 import { fingerprintText, formatMoney, totalsRows } from './display.ts';
 import type { Business, Customer, InvoiceFace as FrozenFace, InvoiceLine } from './model.ts';
@@ -152,9 +152,8 @@ export function InvoiceFace({ face, voided = false, digest = null }: { face: Pri
 
       {face.packet ? (
         <section className="invoice-packet" aria-label={`Progress Draw ${face.packet.drawNumber}, supporting packet`}>
-          <h2>Progress Draw {face.packet.drawNumber}, supporting packet</h2>
           <div className="draws-screen invoice-packet-body">
-            <DrawPacket packet={face.packet} />
+            <DrawPacket packet={face.packet} supporting />
           </div>
         </section>
       ) : null}

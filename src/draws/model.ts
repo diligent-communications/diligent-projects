@@ -323,6 +323,7 @@ const messages: Record<string, string> = {
   later_draw_issued: 'A later Draw is issued on this job. Only the latest issued Draw can be voided and reopened.',
   invoice_not_void: 'Void this Draw’s invoice (with a reason) before reopening the Draw.',
   reopened_draw_open: 'A reopened Draw on this job is still a draft. Issue or delete it before issuing another Draw.',
+  reopened_draw_later_open: 'A later reopened Draw on this job is still a draft. Issue or delete that Draw first, so every Draw keeps its number.',
   draw_empty: 'This Draw has nothing to bill.',
   draw_exists: 'A Draw with that ID already exists.',
   percent_complete_stale: 'A percent-complete amount was figured before a later Draw was issued. Enter the percent again to recalculate it.',

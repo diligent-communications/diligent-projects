@@ -5,8 +5,10 @@ import { nextNumberPreview } from './display.ts';
 import { readBilling, type BillingWriter, type SettingsView } from './http-transport.ts';
 import { limits, prefixPattern, type Business } from './model.ts';
 import { ReadGate, useBillingRead } from './ReadGate.tsx';
+import { useDocumentTitle } from '../ui/document-title.ts';
 
 export function SettingsScreen({ send }: { send: BillingWriter }) {
+  useDocumentTitle('Billing settings', 1);
   const { state, reload, set } = useBillingRead(() => readBilling<SettingsView>('get_settings'), []);
   const [savedRevision, setSavedRevision] = useState<number | null>(null);
   return (

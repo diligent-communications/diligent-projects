@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
+  stateFromReadAnswer,
+  resultFromOperationAnswer,
+  drawIssuedWithoutInvoice,
   contingencyFormPending,
   createCommandQueue,
   draftKey,
@@ -25,7 +28,7 @@ import {
 import { applyDrawCommand, type DrawCommand } from './commands.ts';
 import { drawHelperRow, issueBlockers, profitStatus } from './engine.ts';
 import { syntheticDrawBook } from './fixtures.ts';
-import { parseMoney, parsePercent, type DrawBook } from './model.ts';
+import { messageForCode, parseMoney, parsePercent, type DrawBook } from './model.ts';
 import { approvedContingencyText, buildDraftPacketPreview, remainingContingencyText } from './packet.ts';
 import {
   base64ToBytes,
@@ -327,8 +330,8 @@ test('an unfunded Contingency pool reads "Not funded" on the draft packet, not "
   assert.equal(approvedContingencyText(preview), 'Not funded');
   const funded = run(unfunded, { type: 'fund_contingency', fundedCents: 0 });
   assert.equal(approvedContingencyText(buildDraftPacketPreview(funded, 'd1')), '$0.00', 'a deliberate $0 pool is funded');
-  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
-  assert.equal((screen.match(/approvedContingencyText\(packet\)/g) ?? []).length, 2);
+  const packetSource = readFileSync(new URL('./DrawPacket.tsx', import.meta.url), 'utf8');
+  assert.equal((packetSource.match(/approvedContingencyText\(packet\)/g) ?? []).length, 2);
 });
 
 /* ------------------------------------------------------------------ styles stay on the Draws screen */
@@ -343,7 +346,7 @@ test('every Draws style is scoped under .draws-screen and no class collides with
   assert.doesNotMatch(css, /(?<![\w-])\.helper-detail/, 'the Estimate Bid Helper class is not styled here');
   assert.doesNotMatch(css, /\.num(?![\w-])/, 'no generic .num rule');
   // Markup uses only the Draws names, so estimate.css `.helper-detail:not([open]) > :not(summary)` can never hide the expanded Draw Helper.
-  for (const file of ['./DrawHelperPanel.tsx', './DrawsScreen.tsx']) {
+  for (const file of ['./DrawHelperPanel.tsx', './DrawsScreen.tsx', './DrawPacket.tsx']) {
     const source = readFileSync(new URL(file, import.meta.url), 'utf8');
     const tokens = [...source.matchAll(/className=(?:"([^"]*)"|\{`([^`]*)`\})/g)].flatMap((match) => (match[1] ?? match[2] ?? '').split(/\s+/));
     for (const banned of ['helper-detail', 'num', 'helper-figures', 'helper-tile', 'helper-note']) assert.ok(!tokens.includes(banned), `${file} uses ${banned}`);
@@ -860,8 +863,8 @@ test('an unfunded pool reads "Not funded" for Remaining after this Draw, and bil
   assert.equal(remainingContingencyText(buildDraftPacketPreview(unfunded, 'd1')), 'Not funded');
   const funded = run(unfunded, { type: 'fund_contingency', fundedCents: 0 });
   assert.equal(remainingContingencyText(buildDraftPacketPreview(funded, 'd1')), '$0.00', 'a funded, used-up pool is $0.00');
-  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
-  assert.match(screen, /<dt>Remaining after this Draw<\/dt>\s*<dd>\{remainingContingencyText\(packet\)\}<\/dd>/);
+  const packetSource = readFileSync(new URL('./DrawPacket.tsx', import.meta.url), 'utf8');
+  assert.match(packetSource, /<dt>Remaining after this Draw<\/dt>\s*<dd>\{remainingContingencyText\(packet\)\}<\/dd>/);
 
   const bytes = new TextEncoder().encode('%PDF-1.4 bill b1');
   const other = new TextEncoder().encode('%PDF-1.4 bill b2');
@@ -872,4 +875,41 @@ test('an unfunded pool reads "Not funded" for Remaining after this Draw, and bil
   assert.equal(billBytesMatch({ bytes: other }, sha256HexBytes(bytes), sha256HexBytes), false);
   assert.equal(billBytesMatch({ bytes }, sha256HexBytes(bytes), sha256HexBytes), true);
   assert.equal(billBytesMatch({ bytes }, null, sha256HexBytes), false);
+});
+
+/* ------------------------------------------------------------------ Draw invoices on the Draws screen */
+
+test('a Draw issued without its invoice is told apart, and Billing refusals keep the server words', () => {
+  const lost = resultFromOperationAnswer({ ok: false, error: { code: 'draw_invoice_not_saved', message: 'Draw 1 is issued, but its invoice was not saved.', details: { drawIssued: true, drawNumber: 1 } } });
+  assert.equal(lost.ok, false);
+  if (!lost.ok) {
+    assert.equal(lost.message, 'Draw 1 is issued, but its invoice was not saved.');
+    assert.doesNotMatch(lost.message ?? '', /Nothing was saved/);
+    assert.equal(drawIssuedWithoutInvoice({ ok: false, code: lost.code, details: lost.details }), true);
+  }
+  // A Billing refusal sent with drawIssued: the Draw is issued too.
+  assert.equal(drawIssuedWithoutInvoice({ ok: false, code: 'invoice_number_taken', details: { drawIssued: true } }), true);
+  // Refused before anything was saved: its own server message, and not "issued".
+  for (const code of ['invoice_number_taken', 'draw_invoice_exists', 'unknown_customer']) {
+    const refused = resultFromOperationAnswer({ ok: false, error: { code, message: `Server words for ${code}.` } });
+    assert.equal(!refused.ok && refused.message, `Server words for ${code}.`, code);
+    assert.equal(drawIssuedWithoutInvoice({ ok: false, code, details: undefined }), false, code);
+  }
+  // A Draws code keeps the screen's own words.
+  const stale = resultFromOperationAnswer({ ok: false, error: { code: 'tax_rate_missing', message: 'server text' } });
+  assert.equal(!stale.ok && stale.message, messageForCode('tax_rate_missing'));
+  assert.equal(drawIssuedWithoutInvoice({ ok: true, code: null }), false);
+});
+
+test('the book read carries each issued Draw\'s invoice facts, and a write answer keeps the last ones read', () => {
+  const book = draftBook();
+  const invoices = { d1: { invoiceId: 'inv-1', number: 'SYN-0102', status: 'issued' as const, replacedByNumber: null } };
+  const read = stateFromReadAnswer({ ok: true, result: { revision: 4, data: { book, invoices } } });
+  assert.deepEqual(read?.invoices, invoices);
+  assert.deepEqual(stateFromReadAnswer({ ok: true, result: { revision: 4, data: { book } } })?.invoices, {}, 'none issued yet');
+  const afterWrite = newerState(read!, { book, revision: 5 });
+  assert.equal(afterWrite.revision, 5);
+  assert.deepEqual(afterWrite.invoices, invoices, 'a write answer has no facts: the last read ones stay');
+  const voided = { d1: { ...invoices.d1, status: 'void' as const } };
+  assert.deepEqual(newerState(afterWrite, { book, revision: 5, invoices: voided }).invoices, voided, 'a read at the same revision brings the new facts (voided in Billing)');
 });
