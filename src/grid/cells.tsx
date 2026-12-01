@@ -5,7 +5,7 @@
  * A cell keeps no value of its own. The area owns the text (its draft or pending-text rules stay as they are) and
  * hands the cell `text`, `onText`, `onCommit` and `onRevert`. The cell only decides when to save and where to go.
  */
-import { createContext, useContext, useRef, type ReactNode } from 'react';
+import { createContext, useContext, useRef, type FocusEvent, type MouseEvent, type PointerEvent, type ReactNode } from 'react';
 import { keyAction, type CellMove } from './keys.ts';
 
 /**
@@ -52,6 +52,22 @@ export function selectOnEntry(box: Pick<HTMLInputElement, 'select'>, entering: b
   if (entering) box.select();
 }
 
+export function useCellSelection(preserveOnFocus?: () => boolean) {
+  const pointerEntry = useRef(false);
+  return {
+    onFocus(event: FocusEvent<HTMLInputElement>) {
+      selectOnEntry(event.currentTarget, !preserveOnFocus?.());
+    },
+    onPointerDown(event: PointerEvent<HTMLInputElement>) {
+      pointerEntry.current = event.currentTarget !== event.currentTarget.ownerDocument.activeElement;
+    },
+    onClick(event: MouseEvent<HTMLInputElement>) {
+      selectOnEntry(event.currentTarget, pointerEntry.current);
+      pointerEntry.current = false;
+    },
+  };
+}
+
 export function CellInput({
   row,
   column,
@@ -82,7 +98,7 @@ export function CellInput({
   const keys = useContext(SheetKeysContext);
   // The text last handed to onCommit. A key saves and moves; the blur that follows must not save the same text again.
   const committed = useRef<{ value: string; answer: CommitAnswer } | null>(null);
-  const pointerEntry = useRef(false);
+  const selection = useCellSelection(keys?.redrawing);
 
   function commit(value: string) {
     if (committed.current?.value === value) return committed.current.answer;
@@ -101,14 +117,7 @@ export function CellInput({
         autoComplete="off"
         spellCheck={false}
         value={text}
-        onFocus={(event) => selectOnEntry(event.currentTarget, !keys?.redrawing())}
-        onPointerDown={(event) => {
-          pointerEntry.current = event.currentTarget !== event.currentTarget.ownerDocument.activeElement;
-        }}
-        onClick={(event) => {
-          selectOnEntry(event.currentTarget, pointerEntry.current);
-          pointerEntry.current = false;
-        }}
+        {...selection}
         onChange={(event) => {
           committed.current = null;
           onText(event.target.value);

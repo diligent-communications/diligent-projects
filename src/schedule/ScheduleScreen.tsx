@@ -16,7 +16,7 @@ import { dependencyText, needsConfirmation, predecessorOptionLabel, scheduleSumm
 import { ScheduleError, shortDateLabel, type IsoDate, type ScheduleDocument, type ScheduleTask } from './model';
 import { ScheduleCalendar } from './ScheduleCalendar';
 import { cellCommit, reselectAfterEdit, savedCellText, scheduleColumns, scheduleNarrow, scheduleSheetRows, taskIdOfKey, taskKey, typedColumns, typedOver, type TypedCell, type TypedColumn } from './schedule-sheet';
-import { CellInput, CellMessage } from '../grid/cells';
+import { CellInput, CellMessage, useCellSelection } from '../grid/cells';
 import { SheetGrid, useNarrowScreen, type SheetRow } from '../grid/SheetGrid';
 import { ViewHead } from '../shell/AppShell';
 import { HelperPane } from '../shell/HelperPane';
@@ -94,6 +94,7 @@ function CommitField<T>({
     return () => reportRefusal?.(errorId, '');
   }, [error, errorId, reportRefusal]);
   const input = useRef<HTMLInputElement>(null);
+  const selection = useCellSelection();
   const synced = useRef({ value, reset: resetKey });
   useEffect(() => {
     const previous = synced.current;
@@ -143,6 +144,7 @@ function CommitField<T>({
         min={min}
         inputMode={inputMode}
         value={text}
+        {...(type !== 'date' ? selection : {})}
         onChange={(event) => setText(event.target.value)}
         onBlur={commit}
         onKeyDown={(event) => {

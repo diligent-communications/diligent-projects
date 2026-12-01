@@ -29,6 +29,7 @@ import { applyDrawCommand, type DrawCommand } from './commands.ts';
 import { drawHelperRow, issueBlockers, profitStatus } from './engine.ts';
 import { syntheticDrawBook } from './fixtures.ts';
 import { formatMoney, messageForCode, parseMoney, parsePercent, type DrawBook } from './model.ts';
+import { drawsStatus } from '../shell/status.ts';
 import { approvedContingencyText, buildDraftPacketPreview, remainingContingencyText } from './packet.ts';
 import {
   base64ToBytes,
@@ -378,6 +379,9 @@ function moneyFieldHarness(initialSaved: string, normalize = false) {
     table: () => table,
     draft: () => ownValue(table, key) ?? null,
     shown: () => liveDraft(table, key, saved)?.text ?? saved,
+    discard() {
+      table = withDraft(table, key, null);
+    },
     type(text: string) {
       table = withDraft(table, key, draftAfterType(ownValue(table, key), text, saved, textState(text, parseMoney(saved) ?? 0, (typed) => parseMoney(typed) ?? 0)));
     },
@@ -422,6 +426,10 @@ test('the editable This Draw amount returns to currency formatting after committ
   assert.equal(await field.commit(async () => 'Above the approved amount.'), false);
   assert.equal(field.shown(), '999999');
   assert.equal(field.draft()?.error, 'Above the approved amount.');
+  assert.equal(drawsStatus({ sending: 0, error: field.draft()?.error ?? null }).short, 'Not saved');
+  field.discard();
+  assert.equal(field.shown(), '$0.00');
+  assert.equal(drawsStatus({ sending: 0, error: field.draft()?.error ?? null }).short, 'Saved');
 });
 
 test('typing a newer value while a write is out keeps it pending; it never snaps back or clears the Issue gate', async () => {

@@ -158,7 +158,8 @@ export function StatusBar() {
   const revertedDraw = shown?.key === 'draws' && openState === 'failed' && shown.state === 'saved';
   useEffect(() => {
     if (revertedDraw) setOpen(null);
-  }, [revertedDraw]);
+    else if (shown?.key === 'draws' && shown.state === 'failed') setOpenState('failed');
+  }, [revertedDraw, shown?.key, shown?.state]);
   useEffect(() => {
     if (!shown) return undefined;
     const onKey = (event: KeyboardEvent) => {
