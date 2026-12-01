@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import {
   billBytesMatch,
   contingencyFormAfterAdd,
@@ -10,13 +10,13 @@ import {
   identityAfterOutcome,
   identityForSubmit,
   issueGate,
+  liveDraft,
   newRequestId,
   newerState,
   offersReload,
   ownValue,
   pendingForDraw,
   resolveDrawId,
-  resolveLineId,
   textState,
   withDraft,
   withOwnValue,
@@ -34,12 +34,18 @@ import {
   type ScreenState,
 } from './client.ts';
 import type { DrawCommand } from './commands.ts';
-import { DrawHelperPanel, FieldNote, MoneyField } from './DrawHelperPanel.tsx';
+import { DrawHelperPanel, FieldNote, Money, MoneyField, sheetMoney, StatusWord } from './DrawHelperPanel.tsx';
 import { DrawPacket } from './DrawPacket.tsx';
+import { contingencyKey, drawColumns, drawNarrow, drawSheetRows, lineIdOfKey, lineKey, type DrawSheetRow } from './draws-sheet.ts';
 import type { BillToChoice, DrawsBillingReads } from './http-transport.ts';
 import { InvoiceFace, printableFromFrozen } from '../billing/InvoiceFace.tsx';
 import { invoiceHref } from '../billing/BillingChrome.tsx';
 import type { Reprint } from '../billing/http-transport.ts';
+import { CellInput, CellMessage } from '../grid/cells.tsx';
+import { SheetGrid, useNarrowScreen, type SheetRow } from '../grid/SheetGrid.tsx';
+import { ViewHead } from '../shell/AppShell.tsx';
+import { HelperPane } from '../shell/HelperPane.tsx';
+import { Icon } from '../shell/icons.tsx';
 import { useDocumentTitle } from '../ui/document-title.ts';
 import { contingencyLedger, drawHelperRows, drawTotals, issueBlockers, issuedDraws, type DrawHelperRow } from './engine.ts';
 import {
@@ -54,6 +60,7 @@ import {
   parsePercent,
   type Actor,
   type BillDocument,
+  type ContingencyRow,
   type Draw,
   type DrawBook,
   type VendorBill,
@@ -114,10 +121,10 @@ const blockerText: Record<string, string> = {
   draw_empty: 'Bill at least one line or Contingency row.',
   line_ceiling_exceeded: 'A line would bill past its approved amount.',
   contingency_overdraw: 'Contingency rows exceed the pool balance.',
-  contingency_not_funded: 'Fund Contingency first (Approved Contingency, above).',
+  contingency_not_funded: 'Fund Contingency first (Contingency, in the header).',
   draw_already_issued: 'Already issued.',
-  percent_complete_stale: 'A percent-complete amount is out of date. Recalculate it on the highlighted line.',
-  pending_edits: 'Finish, fix or revert the highlighted edits first, including the Approved Contingency amount and a Contingency row not yet added. Values that were not applied are never issued.',
+  percent_complete_stale: 'A percent-complete amount is out of date. Recalculate it on the marked line.',
+  pending_edits: 'Finish, fix or revert the marked edits first, including Approved Contingency and a Contingency row not yet added.',
 };
 
 function reasonText(code: string): string {
@@ -158,6 +165,14 @@ function localId(prefix: string): string {
 
 const emptyFormView: ContingencyForm = { description: '', amount: '', lineId: '', costCode: '', error: null, identity: { rowId: '', requestId: '', payloadKey: null, uncertain: false } };
 
+const centsText = (cents: number) => (cents / 100).toFixed(2);
+const pctText = (bps: number | null) => (bps == null ? '' : String(bps / 100));
+
+/** What the helper pane shows: the Contingency pool, a line, a Contingency charge, or the add row's charge. */
+type PaneKey = string;
+const POOL = 'pool';
+const ADD = 'contingency-add';
+
 /**
  * The Draws screen for one job. It is mounted per job ID, so switching jobs starts a fresh screen: no
  * open confirmation, typed value, chosen file, refusal or queued write carries over to another job.
@@ -182,8 +197,8 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   const book = state.book;
   const invoices = state.invoices;
   const jobId = book.jobId;
-  // The chosen Draw and line, resolved against the book shown: a Draw that arrives later (for example
-  // one an agent created) is selected, and a Draw or line that is gone falls back to the newest one.
+  // The chosen Draw, resolved against the book shown: a Draw that arrives later (for example one an agent created)
+  // is selected, and a Draw that is gone falls back to the newest one.
   const [chosenDrawId, setDrawId] = useState<string | null>(initialDrawId ?? startBook.draws.at(-1)?.drawId ?? null);
   const [linkedDrawId, setLinkedDrawId] = useState(initialDrawId);
   if (initialDrawId !== linkedDrawId) {
@@ -192,8 +207,13 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     if (initialDrawId) setDrawId(initialDrawId);
   }
   const drawId = resolveDrawId(book, chosenDrawId);
-  const [chosenLineId, setSelectedLineId] = useState<string | null>(startBook.lines[0]?.lineId ?? null);
-  const selectedLineId = resolveLineId(book, chosenLineId);
+  const narrow = useNarrowScreen();
+  // The row with focus (a wide screen's pane follows it), the row a phone opened with a tap, and the row whose pane
+  // Escape closed (it opens again when another row takes focus). The Contingency pool opens from the header.
+  const [focusedKey, setFocusedKey] = useState<PaneKey | null>(null);
+  const [openedKey, setOpenedKey] = useState<PaneKey | null>(null);
+  const [dismissedKey, setDismissedKey] = useState<PaneKey | null>(null);
+  const [poolOpen, setPoolOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // `stale`: a stale revision. `refresh`: the screen's own check refused a change, and its copy may be out of date.
   const [reloadOffer, setReloadOffer] = useState<'stale' | 'refresh' | null>(null);
@@ -206,6 +226,8 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [unfinished, setUnfinished] = useState<UnfinishedIssue | null>(null);
   const [confirmReopen, setConfirmReopen] = useState(false);
+  // One more each time the header's Issue Draw is pressed: the issue box under the sheet opens its confirm step.
+  const [issueAsked, setIssueAsked] = useState(0);
   /** Bill file bytes kept by SHA-256 when the screen runs standalone (the synthetic bill store). */
   const documents = useRef(new Map<string, { bytes: Uint8Array; document: BillDocument }>());
   const stateRef = useRef(state);
@@ -272,6 +294,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     const formState = contingencyFormPending(ownValue(contingencyForms, formKey(jobId, draw.drawId)));
     if (formState) draftPending[draftKey('contingency', draw.drawId)] = formState;
   }
+  const issueReady = draw != null && !locked && issueGate(issueBlockers(book, draw.drawId), draftPending).canIssue;
 
   function show(next: ScreenState) {
     stateRef.current = next;
@@ -314,6 +337,32 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     [jobId],
   );
   const contingencyFormFor = useCallback((id: string) => ownValue(formsRef.current, formKey(jobId, id)), [jobId]);
+
+  /** Add the typed Contingency charge to this Draw. */
+  async function addContingency(addDrawId: string) {
+    const current = contingencyFormFor(addDrawId) ?? emptyContingencyForm();
+    let cents: number | null;
+    try {
+      cents = parseMoney(current.amount);
+    } catch (caught) {
+      setContingencyForm(addDrawId, (latest) => ({ ...latest, error: errorMessage(caught) }));
+      return;
+    }
+    if (cents == null) {
+      setContingencyForm(addDrawId, (latest) => ({ ...latest, error: messageForCode('money_required') }));
+      return;
+    }
+    const content = { description: current.description, amountCents: cents, attributedLineId: current.lineId || null, costCode: current.costCode || null };
+    // Same request and row id for the same charge until it is known to be saved, so a retry can never charge twice.
+    const identity = identityForSubmit(current.identity, JSON.stringify(content));
+    setContingencyForm(addDrawId, (latest) => ({ ...latest, identity }));
+    const outcome = await run({ type: 'add_contingency_row', drawId: addDrawId, row: { rowId: identity.rowId, ...content } }, { requestId: identity.requestId });
+    const after = identityAfterOutcome(identity, outcome);
+    // Anything typed while the add was out is kept; only the content that was sent is cleared or marked refused.
+    const sent = { description: current.description, amount: current.amount, lineId: current.lineId, costCode: current.costCode };
+    const refusal = outcome.ok ? null : (outcome.error ?? messageForCode(outcome.code ?? 'command_invalid'));
+    setContingencyForm(addDrawId, (latest) => contingencyFormAfterAdd(latest, sent, after, refusal));
+  }
 
   async function newDraft() {
     const preferred = `draft-${book.draws.length + 1}`;
@@ -386,79 +435,133 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     }
   }
 
+  // The pane follows the focused row on a wide screen; on a phone it opens when a row is tapped. The pool opens
+  // from the header and stays until it is closed or a row takes focus.
+  const rowPane = narrow ? openedKey : focusedKey;
+  const paneKey: PaneKey | null = poolOpen ? POOL : rowPane && rowPane !== dismissedKey && view === 'sheet' && draw ? rowPane : null;
+  const paneLine = paneKey ? rows.find((row) => lineKey(row.lineId) === paneKey) ?? null : null;
+  const paneCharge = paneKey && draw ? draw.contingencyRows.find((row) => contingencyKey(row.rowId) === paneKey) ?? null : null;
+  const paneAdd = paneKey === ADD && draw && !locked;
+  const paneTitle = paneKey === POOL ? ledger.label : paneLine ? paneLine.label : paneCharge ? paneCharge.description : paneAdd ? `New ${ledger.label} charge` : '';
+  const paneOpen = paneKey === POOL || paneLine != null || paneCharge != null || Boolean(paneAdd);
+
+  function openRow(key: PaneKey) {
+    setPoolOpen(false);
+    setFocusedKey(key);
+    setOpenedKey(key);
+    setDismissedKey(null);
+  }
+
+  function closePane() {
+    const closing = paneKey;
+    setPoolOpen(false);
+    setDismissedKey(closing === POOL ? null : closing);
+    setOpenedKey(null);
+    // Back to the line's This Draw, so the keyboard carries on down the column.
+    if (!narrow && closing && closing !== POOL) {
+      const box = document.querySelector<HTMLInputElement>(`.cell-slot[data-row="${closing}"] [data-cell-input]`);
+      if (box?.isConnected) box.focus();
+    }
+  }
+
+  const form = draw ? ownValue(contingencyForms, formKey(jobId, draw.drawId)) ?? emptyFormView : emptyFormView;
+  const editForm = (patch: Partial<ContingencyForm>) => {
+    // Typing clears a refusal message; the identity is kept so a retry still cannot charge twice.
+    if (draw) setContingencyForm(draw.drawId, (current) => ({ ...current, ...patch, error: null }));
+  };
+
+  const sheet = draw ? drawSheetRows(book, rows, draw.contingencyRows, !locked) : [];
+  const sheetRows: SheetRow[] = draw
+    ? sheet.flatMap((row) =>
+        sheetRowsFor(row, {
+          book,
+          draw,
+          locked,
+          busy,
+          drafts,
+          form,
+          apply,
+          open: openRow,
+          editForm,
+          add: () => void addContingency(draw.drawId),
+          discard: () => setContingencyForm(draw.drawId, null),
+        }),
+      )
+    : [];
+
+  const drawPicker = (
+    <select
+      className="view-select"
+      aria-label="Draw"
+      value={drawId ?? ''}
+      onChange={(event) => {
+        setDrawId(event.target.value || null);
+        setConfirmDelete(false);
+        setConfirmReopen(false);
+      }}
+    >
+      {book.draws.length === 0 ? <option value="">No Draws yet</option> : null}
+      {book.draws.map((item) => (
+        <option key={item.drawId} value={item.drawId}>
+          {drawName(item, invoices)}
+        </option>
+      ))}
+    </select>
+  );
+
   return (
     <DraftContext.Provider value={draftStore}>
-      <section className="draws-screen" aria-labelledby="draws-title" aria-busy={busy || undefined}>
-        <header className="draws-header">
-          <div className="draws-title">
-            <p className="draws-eyebrow">Draws</p>
-            <h1 id="draws-title">{book.jobLabel}</h1>
-            <p className="draws-meta">{book.customerLabel}</p>
-          </div>
-          <ContingencyBalance ledger={ledger} apply={apply} />
-        </header>
-
-        <nav className="draws-toolbar" aria-label="Draws">
-          <label className="draws-field is-inline">
-            <span>Draw</span>
-            <select
-              value={drawId ?? ''}
-              onChange={(event) => {
-                setDrawId(event.target.value || null);
-                setConfirmDelete(false);
-                setConfirmReopen(false);
-              }}
+      <ViewHead
+        title="Draws"
+        meta={
+          <>
+            <span>{jobId}</span>
+            {drawPicker}
+          </>
+        }
+        actions={
+          <>
+            <button
+              type="button"
+              className="button button-plain head-figure"
+              aria-expanded={poolOpen}
+              data-remaining-cents={ledger.remainingCents ?? 'unfunded'}
+              onClick={() => setPoolOpen((open) => !open)}
             >
-              {book.draws.length === 0 ? <option value="">No Draws yet</option> : null}
-              {book.draws.map((item) => (
-                <option key={item.drawId} value={item.drawId}>
-                  {drawName(item, invoices)}
-                </option>
-              ))}
-            </select>
-          </label>
-          <button type="button" className="draws-button" disabled={busy} onClick={() => void newDraft()}>
-            New draft Draw
-          </button>
-          {draw && !locked ? (
-            confirmDelete ? (
-              <span className="confirm-inline" role="group" aria-label="Delete draft">
-                <span>
-                  Delete {drawLabel}
-                  {draw.contingencyRows.length > 0 ? ` and release its ${formatMoney(draw.contingencyRows.reduce((sum, row) => sum + row.amountCents, 0))} Contingency hold` : ''}?
-                </span>
-                <button type="button" className="draws-button is-danger" disabled={busy} onClick={() => void deleteDraft()}>
-                  Delete draft
-                </button>
-                <button type="button" className="draws-button is-quiet" onClick={() => setConfirmDelete(false)}>
-                  Keep it
-                </button>
-              </span>
-            ) : (
-              <button type="button" className="draws-button is-quiet" disabled={busy} onClick={() => setConfirmDelete(true)}>
-                Delete draft…
+              {ledger.label} <span className="money">{ledger.fundedCents == null ? 'not funded' : `${sheetMoney(ledger.remainingCents ?? 0)} left`}</span>
+            </button>
+            <button type="button" className="button" disabled={busy} onClick={() => void newDraft()}>
+              New draft
+            </button>
+            {draw ? (
+              <button type="button" className="button" aria-pressed={view === 'packet'} onClick={() => setView(view === 'packet' ? 'sheet' : 'packet')}>
+                {locked ? 'Invoice' : 'Packet'}
               </button>
-            )
-          ) : null}
-          {draw ? (
-            <div className="draws-tabs" role="tablist" aria-label="Draw view">
-              <button type="button" role="tab" aria-selected={view === 'sheet'} className="draws-tab" onClick={() => setView('sheet')}>
-                Sheet
+            ) : null}
+            {draw && !locked ? (
+              <button
+                type="button"
+                className="button button-main"
+                disabled={busy || !issueReady}
+                onClick={() => {
+                  setView('sheet');
+                  setIssueAsked((count) => count + 1);
+                }}
+              >
+                Issue Draw…
               </button>
-              <button type="button" role="tab" aria-selected={view === 'packet'} className="draws-tab" onClick={() => setView('packet')}>
-                {locked ? 'Invoice' : 'Packet preview'}
-              </button>
-            </div>
-          ) : null}
-        </nav>
-
+            ) : null}
+          </>
+        }
+      />
+      <section className="draws-screen" aria-label="Draws" aria-busy={busy || undefined}>
         {error ? (
           <p className="draws-error is-banner" role="alert">
             {error}
             {reloadOffer && onReload && serverMode ? (
               <>
                 {' '}
-                <button type="button" className="draws-button" disabled={busy} onClick={() => void reloadNow()}>
+                <button type="button" className="button" disabled={busy} onClick={() => void reloadNow()}>
                   {reloadOffer === 'stale' ? 'Reload' : 'Refresh from server'}
                 </button>
               </>
@@ -470,7 +573,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
             <span>
               Draw {unfinished.drawNumber ?? ''} is issued. Its invoice is not finished: {unfinished.message}
             </span>
-            <button type="button" className="draws-button is-primary" disabled={busy} onClick={() => void finishInvoice()}>
+            <button type="button" className="button button-main" disabled={busy} onClick={() => void finishInvoice()}>
               Finish the invoice
             </button>
           </div>
@@ -486,10 +589,10 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
                 <span>
                   Reopen Draw {draw.issue?.drawNumber} as a draft? Its amounts stay for editing, and invoice {invoiceFact.number} stays on record as void.
                 </span>
-                <button type="button" className="draws-button is-primary" disabled={busy} onClick={() => void reopenDraw()}>
+                <button type="button" className="button button-main" disabled={busy} onClick={() => void reopenDraw()}>
                   Reopen Draw
                 </button>
-                <button type="button" className="draws-button is-quiet" onClick={() => setConfirmReopen(false)}>
+                <button type="button" className="button button-plain" onClick={() => setConfirmReopen(false)}>
                   Cancel
                 </button>
               </>
@@ -498,7 +601,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
                 <span>
                   Invoice <a href={invoiceHref(invoiceFact.invoiceId)}>{invoiceFact.number}</a> is void. Reopen Draw {draw.issue?.drawNumber} to fix it and invoice it again.
                 </span>
-                <button type="button" className="draws-button is-primary" disabled={busy || !serverMode} onClick={() => setConfirmReopen(true)}>
+                <button type="button" className="button button-main" disabled={busy || !serverMode} onClick={() => setConfirmReopen(true)}>
                   Reopen Draw…
                 </button>
               </>
@@ -512,12 +615,12 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         ) : null}
         {draw && !locked && view === 'packet' && Object.keys(draftPending).length > 0 ? (
           <p className="draws-pending is-banner" role="status">
-            This preview shows saved values only. Edits that were not applied or were refused are still waiting on the Sheet.
+            Edits not yet applied are not in this preview.
           </p>
         ) : null}
 
         {!draw ? (
-          <p className="draws-empty">Start a draft Draw to bill fixed-price lines and Contingency.</p>
+          <p className="draws-empty">No Draws yet.</p>
         ) : view === 'packet' ? (
           locked && billing && draw.issue?.invoiceId ? (
             <InvoiceTab key={draw.issue.invoiceId} invoiceId={draw.issue.invoiceId} status={invoiceFact?.status ?? null} readInvoice={billing.readInvoice} />
@@ -526,60 +629,61 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
           )
         ) : (
           <>
-            <div className="draws-workspace">
-              <div className="draws-main">
-                <DrawSheet
-                  key={draw.drawId}
-                  book={book}
-                  draw={draw}
-                  label={drawLabel}
-                  rows={rows}
-                  locked={locked}
-                  busy={busy}
-                  selectedLineId={selectedLineId}
-                  onSelect={setSelectedLineId}
-                  apply={apply}
-                />
-                <ContingencySection
-                  key={`c-${draw.drawId}`}
-                  book={book}
-                  draw={draw}
-                  locked={locked}
-                  busy={busy}
-                  remainingCents={ledger.remainingCents}
-                  form={ownValue(contingencyForms, formKey(jobId, draw.drawId)) ?? emptyFormView}
-                  formOf={contingencyFormFor}
-                  setForm={setContingencyForm}
-                  run={run}
-                  apply={apply}
-                />
-                <DrawSummary
-                  key={`s-${draw.drawId}`}
-                  book={book}
-                  draw={draw}
-                  locked={locked}
-                  busy={busy}
-                  pending={draftPending}
-                  apply={apply}
-                  run={run}
-                  readBillTo={billing?.readBillTo}
-                  onIssue={(outcome, request) => afterIssue(outcome, request, draw.drawId)}
-                />
-              </div>
-              <DrawHelperPanel
-                key={`h-${draw.drawId}`}
-                rows={rows}
-                selectedLineId={selectedLineId}
-                locked={locked}
-                busy={busy}
-                taxRateBps={draw.taxRateBps}
-                onSelect={setSelectedLineId}
-                onUseSuggestion={(lineId, cents) => apply({ type: 'set_line_amount', drawId: draw.drawId, lineId, currentCents: cents })}
-                onOverride={(lineId, cents) => apply({ type: 'set_cost_override', lineId, overrideCostCents: cents })}
-                onManualCost={(lineId, cents) => apply({ type: 'set_manual_cost', lineId, manualCostCents: cents })}
-                onMarkup={(lineId, bps) => apply({ type: 'set_markup', lineId, markupBps: bps })}
-              />
-            </div>
+            <SheetGrid
+              key={draw.drawId}
+              table="draws"
+              label={`Lines on ${drawLabel}`}
+              columns={drawColumns}
+              narrow={drawNarrow}
+              rows={sheetRows}
+              rowNoun="lines"
+              empty="This Draw has no lines."
+              onFocusRow={(key) => {
+                if (key === null) {
+                  setFocusedKey(null);
+                  setOpenedKey(null);
+                  return;
+                }
+                if (!lineIdOfKey(key) && !key.startsWith('contingency')) return;
+                if (key !== focusedKey) setDismissedKey(null);
+                setPoolOpen(false);
+                setFocusedKey(key);
+              }}
+              onEscape={(key) => setDismissedKey(key)}
+            />
+            <DrawSummary
+              key={`s-${draw.drawId}`}
+              book={book}
+              draw={draw}
+              locked={locked}
+              busy={busy}
+              pending={draftPending}
+              apply={apply}
+              run={run}
+              readBillTo={billing?.readBillTo}
+              issueAsked={issueAsked}
+              onIssue={(outcome, request) => afterIssue(outcome, request, draw.drawId)}
+              deleteControl={
+                locked ? null : confirmDelete ? (
+                  <span className="confirm-inline" role="group" aria-label="Delete draft">
+                    <span>
+                      Delete {drawLabel}
+                      {draw.contingencyRows.length > 0 ? ` and release its ${formatMoney(draw.contingencyRows.reduce((sum, row) => sum + row.amountCents, 0))} Contingency hold` : ''}?
+                    </span>
+                    <button type="button" className="button draws-danger" disabled={busy} onClick={() => void deleteDraft()}>
+                      Delete draft
+                    </button>
+                    <button type="button" className="button button-plain" onClick={() => setConfirmDelete(false)}>
+                      Keep it
+                    </button>
+                  </span>
+                ) : (
+                  <button type="button" className="button button-plain" disabled={busy} onClick={() => setConfirmDelete(true)}>
+                    Delete draft…
+                  </button>
+                )
+              }
+            />
           </>
         )}
         {/* Vendor bills can be added, looked up and matched at any time, even before the first draft Draw. */}
@@ -587,135 +691,239 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
           <VendorBillPanel book={book} apply={apply} busy={busy} documents={documents.current} standalone={!onCommand} readDocument={onReadBillDocument} />
         ) : null}
       </section>
+      <HelperPane open={paneOpen} title={paneTitle} onClose={closePane}>
+        {paneKey === POOL ? (
+          <PoolPane ledger={ledger} apply={apply} />
+        ) : paneLine && draw ? (
+          <DrawHelperPanel
+            key={paneLine.lineId}
+            row={paneLine}
+            locked={locked}
+            busy={busy}
+            lineFields={narrow ? <LineFields row={paneLine} drawId={draw.drawId} locked={locked} busy={busy} apply={apply} /> : null}
+            onUseSuggestion={(lineId, cents) => apply({ type: 'set_line_amount', drawId: draw.drawId, lineId, currentCents: cents })}
+            onOverride={(lineId, cents) => apply({ type: 'set_cost_override', lineId, overrideCostCents: cents })}
+            onManualCost={(lineId, cents) => apply({ type: 'set_manual_cost', lineId, manualCostCents: cents })}
+            onMarkup={(lineId, bps) => apply({ type: 'set_markup', lineId, markupBps: bps })}
+          />
+        ) : paneCharge && draw ? (
+          <ChargePane book={book} row={paneCharge} locked={locked} busy={busy} onRemove={() => void apply({ type: 'remove_contingency_row', drawId: draw.drawId, rowId: paneCharge.rowId })} />
+        ) : paneAdd && draw ? (
+          <AddChargePane book={book} form={form} busy={busy} remainingCents={ledger.remainingCents} edit={editForm} add={() => void addContingency(draw.drawId)} discard={() => setContingencyForm(draw.drawId, null)} />
+        ) : null}
+      </HelperPane>
     </DraftContext.Provider>
   );
 }
 
-function ContingencyBalance({ ledger, apply }: { ledger: ReturnType<typeof contingencyLedger>; apply: Apply }) {
-  return (
-    <section className="contingency-balance" aria-label={`${ledger.label} balance`}>
-      <p className="draws-eyebrow">{ledger.label}</p>
-      <p className="contingency-remaining" data-remaining-cents={ledger.remainingCents ?? 'unfunded'}>
-        {ledger.fundedCents == null ? 'Not funded' : `${formatMoney(ledger.remainingCents)} left`}
-      </p>
-      <dl className="contingency-figures">
-        <div>
-          <dt>Funded</dt>
-          <dd>{formatMoney(ledger.fundedCents)}</dd>
-        </div>
-        <div>
-          <dt>Issued</dt>
-          <dd>{formatMoney(ledger.issuedCents)}</dd>
-        </div>
-        <div>
-          <dt>Held by drafts</dt>
-          <dd>{formatMoney(ledger.reservedDraftCents)}</dd>
-        </div>
-      </dl>
-      {/* Scope `*`: the pool is on every Draw's packet, so an unapplied or refused amount blocks every issue. */}
-      <MoneyField
-        draftKey={draftKey('fund', '*')}
-        label={`Approved ${ledger.label}`}
-        hint="The approved pool. It cannot go below what is issued or held by drafts."
-        value={ledger.fundedCents}
-        current={ledger.fundedCents}
-        onCommit={(cents) => apply({ type: 'fund_contingency', fundedCents: cents })}
-      />
-    </section>
-  );
-}
-
-function DrawSheet({
-  book,
-  draw,
-  label,
-  rows,
-  locked,
-  busy,
-  selectedLineId,
-  onSelect,
-  apply,
-}: {
+type RowContext = {
   book: DrawBook;
   draw: Draw;
-  label: string;
-  rows: DrawHelperRow[];
   locked: boolean;
   busy: boolean;
-  selectedLineId: string | null;
-  onSelect: (lineId: string) => void;
+  drafts: DraftTable;
+  form: ContingencyForm;
   apply: Apply;
-}) {
-  const groups = groupLinesForPacket(book, rows);
-  return (
-    <div className="draws-table-wrap">
-      <table className="draws-table">
-        <caption>Fixed-price lines on {label}</caption>
-        <thead>
-          <tr>
-            <th scope="col" className="col-item">Item</th>
-            <th scope="col" className="draws-num">Approved</th>
-            <th scope="col" className="draws-num">Prior</th>
-            <th scope="col" className="draws-num col-entry">This Draw</th>
-            <th scope="col" className="draws-num col-pct">% complete</th>
-            <th scope="col" className="draws-num">Remaining</th>
-            <th scope="col" className="col-done">Finished</th>
-          </tr>
-        </thead>
-        {groups.map((group) => (
-          <tbody key={group.categoryId}>
-            <tr className="draws-category-row">
-              <th scope="colgroup" colSpan={7}>
-                {group.heading}
-              </th>
-            </tr>
-            {group.lines.map((row) => (
-              <SheetRow
-                key={row.lineId}
-                row={row}
-                drawId={draw.drawId}
-                locked={locked}
-                busy={busy}
-                selected={row.lineId === selectedLineId}
-                onSelect={onSelect}
-                apply={apply}
-              />
-            ))}
-          </tbody>
-        ))}
-      </table>
-    </div>
-  );
+  open: (key: PaneKey) => void;
+  editForm: (patch: Partial<ContingencyForm>) => void;
+  add: () => void;
+  discard: () => void;
+};
+
+/**
+ * A sheet row for the grid (what each cell shows, and the cells you can type in), and under a line or the add row
+ * that holds a refused or unapplied value, a row of its own for the message and its Revert. The message runs across
+ * that row's empty cells, so it never covers a neighbouring cell.
+ */
+function sheetRowsFor(row: DrawSheetRow, context: RowContext): SheetRow[] {
+  const one = sheetRowFor(row, context);
+  const message = messageRowFor(row, context);
+  return message ? [one, message] : [one];
 }
 
-const centsText = (cents: number) => (cents / 100).toFixed(2);
-const pctText = (bps: number | null) => (bps == null ? '' : String(bps / 100));
+function messageRowFor(row: DrawSheetRow, context: RowContext): SheetRow | null {
+  const { draw, locked } = context;
+  if (row.kind === 'add') {
+    const { form } = context;
+    const message = form.error ?? (contingencyFormPending(form) != null ? 'Not added yet' : null);
+    if (!message) return null;
+    return {
+      key: `${row.key}:message`,
+      className: `row-message${form.error ? ' is-refused' : ''}`,
+      values: {},
+      cells: { item: <div className="cell cell-main"><CellMessage onRevert={context.discard}>{message}</CellMessage></div> },
+      fallback: null,
+    };
+  }
+  if (row.kind !== 'line' || locked) return null;
+  const line = row.line;
+  const amountDraft = liveDraft(context.drafts, draftKey('amount', draw.drawId, line.lineId), centsText(line.actualDrawCents));
+  const percentDraft = liveDraft(context.drafts, draftKey('percent', draw.drawId, line.lineId), pctText(line.percentCompleteBps));
+  const kinds = `${amountDraft?.error ? ' msg-amount' : ''}${percentDraft?.error ? ' msg-percent' : !percentDraft?.state && line.percentCompleteStale ? ' msg-stale' : ''}`;
+  if (!kinds) return null;
+  return {
+    key: `${row.key}:message`,
+    className: `row-message${kinds}`,
+    values: {},
+    cells: { item: <LineMessageCell row={line} drawId={draw.drawId} busy={context.busy} apply={context.apply} /> },
+    fallback: null,
+  };
+}
 
-function SheetRow({
-  row,
-  drawId,
-  locked,
-  busy,
-  selected,
-  onSelect,
-  apply,
-}: {
-  row: DrawHelperRow;
-  drawId: string;
-  locked: boolean;
-  busy: boolean;
-  selected: boolean;
-  onSelect: (lineId: string) => void;
-  apply: Apply;
-}) {
-  // Typed text lives in the screen's draft table, so it outlasts this row (packet preview, Draw switch).
+/** One sheet row for the grid: what each cell shows, and the cells you can type in. */
+function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
+  const { draw, locked } = context;
+  if (row.kind === 'band') {
+    return { key: row.key, className: row.className, values: {}, cells: { item: <div className="cell band-title">{row.name}</div> }, fallback: <strong>{row.name}</strong> };
+  }
+  if (row.kind === 'total') {
+    const { totals } = row;
+    return {
+      key: row.key,
+      className: row.className,
+      values: {},
+      cells: {
+        item: (
+          <div className="cell cell-main" data-lines-total={totals.thisDrawCents}>
+            <span className="row-title">{row.label}</span>
+            <span className="row-narrow">Left {sheetMoney(totals.leftCents)}</span>
+          </div>
+        ),
+        approved: <div className="cell cell-money"><Money cents={totals.approvedCents} /></div>,
+        prior: <div className="cell cell-money"><Money cents={totals.priorCents} /></div>,
+        thisDraw: <div className="cell cell-money cell-side"><Money cents={totals.thisDrawCents} /></div>,
+        left: <div className="cell cell-money"><Money cents={totals.leftCents} /></div>,
+      },
+      fallback: <><strong>{row.label}</strong><span className="money">{sheetMoney(totals.thisDrawCents)}</span></>,
+    };
+  }
+  if (row.kind === 'contingency') {
+    const charge = row.row;
+    const meta = [row.lineLabel ? `For ${row.lineLabel}` : null, charge.costCode ? `Cost code ${charge.costCode}` : null].filter(Boolean).join(' · ');
+    return {
+      key: row.key,
+      className: row.className,
+      values: {},
+      cells: {
+        item: (
+          <div className="cell cell-main" data-row-id={charge.rowId} title={meta || undefined}>
+            <button type="button" className="row-title row-open" onClick={() => context.open(row.key)}>{charge.description}</button>
+            {meta ? <span className="row-narrow">{meta}</span> : null}
+          </div>
+        ),
+        thisDraw: <div className="cell cell-money cell-side"><Money cents={charge.amountCents} /></div>,
+        done: locked ? null : (
+          <div className="cell">
+            <button
+              type="button"
+              className="button button-plain draws-cell-button"
+              aria-label={`Remove ${charge.description}`}
+              disabled={context.busy}
+              onClick={() => void context.apply({ type: 'remove_contingency_row', drawId: draw.drawId, rowId: charge.rowId })}
+            >
+              <Icon name="close" />
+            </button>
+          </div>
+        ),
+      },
+      fallback: <><span>{charge.description}</span><span className="money">{sheetMoney(charge.amountCents)}</span></>,
+    };
+  }
+  if (row.kind === 'add') {
+    const { form } = context;
+    const typed = contingencyFormPending(form) != null;
+    const state = form.error ? 'refused' : typed ? 'pending' : 'saved';
+    const onEnter = (event: KeyboardEvent<HTMLInputElement>) => {
+      if (event.key !== 'Enter') return;
+      event.preventDefault();
+      context.add();
+    };
+    return {
+      key: row.key,
+      className: row.className,
+      values: {},
+      cells: {
+        item: (
+          <div className="cell cell-main">
+            <span className="cell-edit" data-cell-state={state}>
+              <input aria-label="New Contingency charge" placeholder="New charge" value={form.description} onChange={(event) => context.editForm({ description: event.target.value })} onKeyDown={onEnter} />
+            </span>
+            <span className="row-narrow">
+              <button type="button" className="row-open" onClick={() => context.open(row.key)}>Line and cost code</button>
+            </span>
+          </div>
+        ),
+        thisDraw: (
+          <div className="cell cell-money cell-side">
+            <span className="cell-edit" data-cell-state={state}>
+              <input aria-label="New Contingency charge amount" inputMode="decimal" placeholder="Amount" value={form.amount} aria-invalid={form.error ? true : undefined} onChange={(event) => context.editForm({ amount: event.target.value })} onKeyDown={onEnter} />
+            </span>
+          </div>
+        ),
+        done: (
+          <div className="cell">
+            <button type="button" className="button button-plain draws-cell-button" disabled={context.busy} onClick={context.add}>Add</button>
+          </div>
+        ),
+      },
+      fallback: null,
+    };
+  }
+  const line = row.line;
+  return {
+    key: row.key,
+    className: row.className,
+    values: {},
+    editable: locked ? [] : ['thisDraw', 'percent'],
+    cells: {
+      item: <LineItemCell row={line} rowKey={row.key} drawId={draw.drawId} locked={locked} apply={context.apply} open={context.open} />,
+      approved: <div className="cell cell-money"><Money cents={line.approvedCents} /></div>,
+      prior: <div className="cell cell-money"><Money cents={line.priorBilledCents} /></div>,
+      thisDraw: (
+        <div className="cell cell-money cell-side">
+          {locked ? <Money cents={line.actualDrawCents} /> : <AmountCell row={line} rowKey={row.key} drawId={draw.drawId} apply={context.apply} />}
+        </div>
+      ),
+      percent: (
+        <div className="cell cell-money">
+          {locked ? (line.percentCompleteBps == null ? <span className="money-missing">—</span> : formatRate(line.percentCompleteBps)) : <PercentCell row={line} rowKey={row.key} drawId={draw.drawId} apply={context.apply} />}
+        </div>
+      ),
+      left: <div className="cell cell-money"><Money cents={line.unusedAllowanceCents} /></div>,
+      done: (
+        <div className="cell draws-done">
+          <input
+            type="checkbox"
+            aria-label={`${line.label} done`}
+            checked={line.done}
+            disabled={locked || context.busy}
+            onChange={(event) => void context.apply({ type: 'mark_line_done', lineId: line.lineId, done: event.target.checked })}
+          />
+        </div>
+      ),
+      suggested: <div className="cell cell-money">{line.done ? <span className="money-missing">Closed</span> : <Money cents={line.suggestedBillCents} />}</div>,
+      status: <div className="cell cell-text"><StatusWord row={line} /></div>,
+    },
+    fallback: (
+      <>
+        <span>{line.label}</span>
+        <StatusWord row={line} />
+        <span className="money">{sheetMoney(line.actualDrawCents)}</span>
+      </>
+    ),
+  };
+}
+
+type LineCellProps = { row: DrawHelperRow; rowKey: string; drawId: string; apply: Apply };
+
+/** A line's This Draw and percent fields. Typed text lives in the screen's draft table, so it outlasts the row. */
+function useLineFields({ row, drawId, apply }: Omit<LineCellProps, 'rowKey'>) {
   const amount = useDraftField(draftKey('amount', drawId, row.lineId), centsText(row.actualDrawCents), (text) =>
     textState(text, row.actualDrawCents, (typed) => parseMoney(typed) ?? 0),
   );
   const percent = useDraftField(draftKey('percent', drawId, row.lineId), pctText(row.percentCompleteBps), (text) =>
     text.trim() === '' ? null : textState(text, row.percentCompleteBps, (typed) => parsePercent(typed)),
   );
-
   // A refused amount stays in the box with its reason and blocks issue; it is never swapped for the old
   // value, and anything typed while a write is out stays pending.
   const commitAmount = () =>
@@ -734,226 +942,237 @@ function SheetRow({
       force,
       send: (bps) => apply({ type: 'apply_percent_complete', drawId, lineId: row.lineId, percentCompleteBps: bps ?? 0 }),
     });
-  const amountState = locked ? null : amount.state;
-  const percentState = locked ? null : percent.state;
-  const invalidAmount = amountState != null;
-  const invalidPercent = percentState != null || row.percentCompleteStale;
+  return { amount, percent, commitAmount, commitPercent };
+}
+
+function cellState(field: { error: string | null; state: PendingState | null }, flagged = false): 'saved' | 'pending' | 'refused' {
+  return field.error ? 'refused' : field.state != null || flagged ? 'pending' : 'saved';
+}
+
+function AmountCell({ row, rowKey, drawId, apply }: LineCellProps) {
+  const { amount, commitAmount } = useLineFields({ row, drawId, apply });
   return (
-    <tr
-      className={`draws-line-row${selected ? ' is-selected' : ''}${invalidAmount || invalidPercent ? ' has-pending' : ''}`}
-      data-line-id={row.lineId}
-      onFocus={() => onSelect(row.lineId)}
-      onClick={() => onSelect(row.lineId)}
-    >
-      <th scope="row" className="col-item" data-label="Item">
-        <span className="draws-item-cell">
-          <span className="draws-line-label">{row.label}</span>
-          <span className={`status-badge tone-${row.status.tone}`}>{row.status.label}</span>
-          {row.done ? <span className="closed-badge" title="Finished: closed to billing until reopened">Closed</span> : null}
+    <CellInput
+      row={rowKey}
+      column="thisDraw"
+      label={`This Draw for ${row.label}`}
+      inputMode="decimal"
+      text={amount.text}
+      saved={centsText(row.actualDrawCents)}
+      state={cellState(amount)}
+      onText={amount.type}
+      onCommit={() => void commitAmount()}
+      onRevert={amount.discard}
+    />
+  );
+}
+
+function PercentCell({ row, rowKey, drawId, apply }: LineCellProps) {
+  const { percent, commitPercent } = useLineFields({ row, drawId, apply });
+  return (
+    <CellInput
+      row={rowKey}
+      column="percent"
+      label={`Percent complete for ${row.label}`}
+      inputMode="decimal"
+      text={percent.text}
+      saved={pctText(row.percentCompleteBps)}
+      state={cellState(percent, row.percentCompleteStale)}
+      onText={percent.type}
+      onCommit={() => void commitPercent()}
+      onRevert={percent.discard}
+    />
+  );
+}
+
+/** The Item cell: the name (a tap opens the line in the pane), and on a phone the status word with any mark. */
+function LineItemCell({ row, rowKey, drawId, locked, apply, open }: LineCellProps & { locked: boolean; open: (key: PaneKey) => void }) {
+  const { amount, percent } = useLineFields({ row, drawId, apply });
+  const amountState = locked ? null : amount.state;
+  const flag = locked ? 'saved' : amount.error || percent.error ? 'refused' : amountState != null || percent.state != null || row.percentCompleteStale ? 'pending' : 'saved';
+  return (
+    <div className="cell cell-main" data-line-id={row.lineId}>
+      <button type="button" className="row-title row-open" onClick={() => open(rowKey)}>{row.label}</button>
+      <span className="row-narrow">
+        {flag === 'saved' ? <StatusWord row={row} /> : <span className="cell-flag" data-cell-state={flag}><StatusWord row={row} /></span>}
+        {row.done ? ' · Closed' : ''}
+      </span>
+    </div>
+  );
+}
+
+/** A line's refused amount or percent, or its out-of-date percent, with Revert or Recalculate, on its own row. */
+function LineMessageCell({ row, drawId, busy, apply }: { row: DrawHelperRow; drawId: string; busy: boolean; apply: Apply }) {
+  const { amount, percent, commitPercent } = useLineFields({ row, drawId, apply });
+  return (
+    <div className="cell cell-main" data-message-for={row.lineId}>
+      {amount.error ? <CellMessage onRevert={amount.discard}>{amount.error}</CellMessage> : null}
+      {percent.error ? <CellMessage onRevert={percent.discard}>{percent.error}</CellMessage> : null}
+      {!percent.error && percent.state == null && row.percentCompleteStale ? (
+        <span className="cell-message" role="alert">
+          <span className="cell-message-text">Out of date after a later Draw.</span>
+          <button type="button" className="cell-message-revert" disabled={busy} onClick={() => void commitPercent(true)}>
+            Recalculate {formatRate(row.percentCompleteBps)}
+          </button>
         </span>
-      </th>
-      <td className="draws-num" data-label="Approved">{formatMoney(row.approvedCents)}</td>
-      <td className="draws-num" data-label="Prior">{formatMoney(row.priorBilledCents)}</td>
-      <td className="draws-num col-entry" data-label="This Draw">
-        {locked ? (
-          formatMoney(row.actualDrawCents)
-        ) : (
-          <>
+      ) : null}
+    </div>
+  );
+}
+
+/** On a phone the pane carries the rest of the line: Approved, Prior, percent complete, Left and Done. */
+function LineFields({ row, drawId, locked, busy, apply }: { row: DrawHelperRow; drawId: string; locked: boolean; busy: boolean; apply: Apply }) {
+  const { percent, commitPercent } = useLineFields({ row, drawId, apply });
+  return (
+    <>
+      <h3>Line</h3>
+      <dl className="helper-rows">
+        <div>
+          <dt>Approved</dt>
+          <dd><Money cents={row.approvedCents} /></dd>
+        </div>
+        <div>
+          <dt>Prior</dt>
+          <dd><Money cents={row.priorBilledCents} /></dd>
+        </div>
+        <div>
+          <dt>Left</dt>
+          <dd><Money cents={row.unusedAllowanceCents} /></dd>
+        </div>
+      </dl>
+      <div className="helper-fields">
+        {locked ? null : (
+          <label className="helper-field">
+            % complete
             <input
-              aria-label={`This Draw for ${row.label}`}
               inputMode="decimal"
-              value={amount.text}
-              aria-invalid={amount.error ? true : undefined}
-              onChange={(event) => amount.type(event.target.value)}
-              onBlur={() => void commitAmount()}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') void commitAmount();
-              }}
-            />
-            <FieldNote field={amount} />
-            {row.done && !amount.error ? <small className="draws-meta">Finished. Reopen to bill more.</small> : null}
-          </>
-        )}
-      </td>
-      <td className="draws-num col-pct" data-label="% complete">
-        {locked ? (
-          row.percentCompleteBps == null ? '—' : formatRate(row.percentCompleteBps)
-        ) : (
-          <>
-            <input
-              aria-label={`Percent complete for ${row.label}`}
-              inputMode="decimal"
-              placeholder="—"
               value={percent.text}
-              aria-invalid={percent.error || row.percentCompleteStale ? true : undefined}
+              aria-invalid={percent.error ? true : undefined}
               onChange={(event) => percent.type(event.target.value)}
               onBlur={() => void commitPercent()}
               onKeyDown={(event) => {
                 if (event.key === 'Enter') void commitPercent();
               }}
             />
-            {percent.error || percent.state === 'dirty' ? (
-              <FieldNote field={percent} />
-            ) : row.percentCompleteStale ? (
-              <small className="draws-error">
-                Out of date after a later Draw.{' '}
-                <button type="button" className="draws-link" disabled={busy} onClick={() => void commitPercent(true)}>
-                  Recalculate {formatRate(row.percentCompleteBps)}
-                </button>
-              </small>
-            ) : null}
-          </>
+            <FieldNote field={percent} />
+          </label>
         )}
-      </td>
-      <td className="draws-num" data-label="Remaining">{formatMoney(row.unusedAllowanceCents)}</td>
-      <td className="col-done" data-label="Finished">
-        <label className="done-toggle">
-          <input
-            type="checkbox"
-            checked={row.done}
-            disabled={locked || busy}
-            onChange={(event) => void apply({ type: 'mark_line_done', lineId: row.lineId, done: event.target.checked })}
-          />
-          <span>{row.done ? 'Finished' : 'Open'}</span>
+        <label className="helper-check">
+          <input type="checkbox" checked={row.done} disabled={locked || busy} onChange={(event) => void apply({ type: 'mark_line_done', lineId: row.lineId, done: event.target.checked })} />
+          Done
         </label>
-      </td>
-    </tr>
+      </div>
+    </>
   );
 }
 
-function ContingencySection({
-  book,
-  draw,
-  locked,
-  busy,
-  remainingCents,
-  form,
-  formOf,
-  setForm,
-  run,
-  apply,
-}: {
+/** The Contingency pool: what is funded, issued, held by drafts and left, and the approved amount. */
+function PoolPane({ ledger, apply }: { ledger: ReturnType<typeof contingencyLedger>; apply: Apply }) {
+  return (
+    <div className="draws-pool-detail" data-remaining-cents={ledger.remainingCents ?? 'unfunded'}>
+      <dl className="helper-rows">
+        <div>
+          <dt>Funded</dt>
+          <dd><Money cents={ledger.fundedCents} missing="Not funded" /></dd>
+        </div>
+        <div>
+          <dt>Issued</dt>
+          <dd><Money cents={ledger.issuedCents} /></dd>
+        </div>
+        <div>
+          <dt>Held by drafts</dt>
+          <dd><Money cents={ledger.reservedDraftCents} /></dd>
+        </div>
+        <div>
+          <dt>Left</dt>
+          <dd><Money cents={ledger.remainingCents} missing="Not funded" /></dd>
+        </div>
+      </dl>
+      {/* Scope `*`: the pool is on every Draw's packet, so an unapplied or refused amount blocks every issue. */}
+      <div className="helper-fields">
+        <MoneyField draftKey={draftKey('fund', '*')} label={`Approved ${ledger.label}`} value={ledger.fundedCents} onCommit={(cents) => apply({ type: 'fund_contingency', fundedCents: cents })} />
+      </div>
+    </div>
+  );
+}
+
+/** A Contingency charge on this Draw: its amount, the line it is for, its cost code, and Remove. */
+function ChargePane({ book, row, locked, busy, onRemove }: { book: DrawBook; row: ContingencyRow; locked: boolean; busy: boolean; onRemove: () => void }) {
+  const line = book.lines.find((item) => item.lineId === row.attributedLineId);
+  return (
+    <div data-row-id={row.rowId}>
+      <dl className="helper-rows">
+        <div>
+          <dt>This Draw</dt>
+          <dd><Money cents={row.amountCents} /></dd>
+        </div>
+        <div>
+          <dt>For</dt>
+          <dd>{line ? line.label : '—'}</dd>
+        </div>
+        <div>
+          <dt>Cost code</dt>
+          <dd>{row.costCode ?? '—'}</dd>
+        </div>
+      </dl>
+      {locked ? null : (
+        <div className="helper-actions">
+          <button type="button" className="button" disabled={busy} onClick={onRemove}>Remove</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** The add row's charge in full: description, amount, the line it is for and its cost code. */
+function AddChargePane({ book, form, busy, remainingCents, edit, add, discard }: {
   book: DrawBook;
-  draw: Draw;
-  locked: boolean;
+  form: ContingencyForm;
   busy: boolean;
   remainingCents: number | null;
-  form: ContingencyForm;
-  formOf: (drawId: string) => ContingencyForm | undefined;
-  setForm: (drawId: string, update: ((form: ContingencyForm) => ContingencyForm) | null) => void;
-  run: Run;
-  apply: Apply;
+  edit: (patch: Partial<ContingencyForm>) => void;
+  add: () => void;
+  discard: () => void;
 }) {
-  const drawId = draw.drawId;
-  // Typing clears a refusal message; the identity is kept so a retry still cannot charge twice.
-  const edit = (patch: Partial<ContingencyForm>) => setForm(drawId, (current) => ({ ...current, ...patch, error: null }));
-
-  async function add() {
-    const current = formOf(drawId) ?? emptyContingencyForm();
-    let cents: number | null;
-    try {
-      cents = parseMoney(current.amount);
-    } catch (caught) {
-      setForm(drawId, (latest) => ({ ...latest, error: errorMessage(caught) }));
-      return;
-    }
-    if (cents == null) {
-      setForm(drawId, (latest) => ({ ...latest, error: messageForCode('money_required') }));
-      return;
-    }
-    const content = { description: current.description, amountCents: cents, attributedLineId: current.lineId || null, costCode: current.costCode || null };
-    // Same request and row id for the same charge until it is known to be saved, so a retry can never charge twice.
-    const identity = identityForSubmit(current.identity, JSON.stringify(content));
-    setForm(drawId, (latest) => ({ ...latest, identity }));
-    const outcome = await run({ type: 'add_contingency_row', drawId, row: { rowId: identity.rowId, ...content } }, { requestId: identity.requestId });
-    const after = identityAfterOutcome(identity, outcome);
-    // Anything typed while the add was out is kept; only the content that was sent is cleared or marked refused.
-    const sent = { description: current.description, amount: current.amount, lineId: current.lineId, costCode: current.costCode };
-    const refusal = outcome.ok ? null : (outcome.error ?? messageForCode(outcome.code ?? 'command_invalid'));
-    setForm(drawId, (latest) => contingencyFormAfterAdd(latest, sent, after, refusal));
-  }
   const typed = contingencyFormPending(form) != null;
   return (
-    <section className="contingency-section" aria-labelledby={`cont-${drawId}`}>
-      <h2 id={`cont-${drawId}`}>{book.contingency.label} rows</h2>
-      <p className="draws-meta">Overages and new costs charge the pool. The fixed-price line they relate to keeps its approved amount and allowance.</p>
-      {draw.contingencyRows.length === 0 ? <p className="draws-meta">No Contingency charges on this Draw.</p> : null}
-      <ul className="contingency-rows">
-        {draw.contingencyRows.map((row) => {
-          const line = book.lines.find((item) => item.lineId === row.attributedLineId);
-          return (
-            <li key={row.rowId} data-row-id={row.rowId}>
-              <span className="contingency-desc">{row.description}</span>
-              <span className="draws-meta">
-                {line ? `For ${line.label}` : 'No line reference'}
-                {row.costCode ? ` · Cost code ${row.costCode}` : ''}
-              </span>
-              <span className="draws-num">{formatMoney(row.amountCents)}</span>
-              {!locked ? (
-                <button type="button" className="draws-button is-quiet" disabled={busy} onClick={() => void apply({ type: 'remove_contingency_row', drawId, rowId: row.rowId })}>
-                  Remove
-                </button>
-              ) : null}
-            </li>
-          );
-        })}
-      </ul>
-      {!locked ? (
-        <form
-          className="contingency-form"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void add();
-          }}
-        >
-          <label className="draws-field is-wide">
-            <span>Description</span>
-            <input value={form.description} onChange={(event) => edit({ description: event.target.value })} placeholder="What the charge is for" />
-          </label>
-          <label className="draws-field">
-            <span>Amount</span>
-            <input
-              inputMode="decimal"
-              value={form.amount}
-              aria-invalid={form.error ? true : undefined}
-              onChange={(event) => edit({ amount: event.target.value })}
-              placeholder={remainingCents == null ? 'Fund Contingency first' : `Up to ${formatMoney(remainingCents)}`}
-            />
-          </label>
-          <label className="draws-field">
-            <span>Related line (optional)</span>
-            <select value={form.lineId} onChange={(event) => edit({ lineId: event.target.value })}>
-              <option value="">None</option>
-              {book.lines.map((line) => (
-                <option key={line.lineId} value={line.lineId}>
-                  {line.label}
-                  {line.costCode ? ` (${line.costCode})` : ''}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="draws-field">
-            <span>Cost code (optional)</span>
-            <input value={form.costCode} maxLength={maxCostCodeLength} onChange={(event) => edit({ costCode: event.target.value })} />
-          </label>
-          <button type="submit" className="draws-button" disabled={busy}>
-            Add Contingency row
-          </button>
-          {typed ? (
-            <button type="button" className="draws-button is-quiet" disabled={busy} onClick={() => setForm(drawId, null)}>
-              Discard
-            </button>
-          ) : null}
-          {form.error ? (
-            <p className="draws-error" role="alert">
-              {form.error}
-            </p>
-          ) : typed ? (
-            <p className="draws-pending">This charge is not on the Draw yet. Add it, or discard it, before issuing.</p>
-          ) : null}
-        </form>
-      ) : null}
-    </section>
+    <form
+      className="helper-fields"
+      onSubmit={(event) => {
+        event.preventDefault();
+        add();
+      }}
+    >
+      <label className="helper-field">
+        Description
+        <input value={form.description} onChange={(event) => edit({ description: event.target.value })} />
+      </label>
+      <label className="helper-field">
+        Amount
+        <input inputMode="decimal" value={form.amount} aria-invalid={form.error ? true : undefined} placeholder={remainingCents == null ? 'Not funded' : `Up to ${sheetMoney(remainingCents)}`} onChange={(event) => edit({ amount: event.target.value })} />
+      </label>
+      <label className="helper-field">
+        For line
+        <select value={form.lineId} onChange={(event) => edit({ lineId: event.target.value })}>
+          <option value="">None</option>
+          {book.lines.map((line) => (
+            <option key={line.lineId} value={line.lineId}>
+              {line.label}
+              {line.costCode ? ` (${line.costCode})` : ''}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label className="helper-field">
+        Cost code
+        <input value={form.costCode} maxLength={maxCostCodeLength} onChange={(event) => edit({ costCode: event.target.value })} />
+      </label>
+      {form.error ? <p className="field-error" role="alert">{form.error}</p> : null}
+      <div className="helper-actions">
+        <button type="submit" className="button" disabled={busy}>Add charge</button>
+        {typed ? <button type="button" className="button button-plain" disabled={busy} onClick={discard}>Discard</button> : null}
+      </div>
+    </form>
   );
 }
 
@@ -968,7 +1187,9 @@ function DrawSummary({
   apply,
   run,
   readBillTo,
+  issueAsked,
   onIssue,
+  deleteControl,
 }: {
   book: DrawBook;
   draw: Draw;
@@ -979,7 +1200,10 @@ function DrawSummary({
   run: Run;
   /** Billing's customers and the job's previous Bill to. Standalone screens have none and issue without a Bill to. */
   readBillTo?: DrawsBillingReads['readBillTo'];
+  /** Counts presses of the header's Issue Draw; each one opens the confirm step here. */
+  issueAsked: number;
   onIssue: (outcome: CommandOutcome, request: CommandRequest) => void;
+  deleteControl: ReactNode;
 }) {
   const totals = drawTotals(book, draw.drawId);
   const blockers = issueBlockers(book, draw.drawId);
@@ -989,8 +1213,16 @@ function DrawSummary({
   const [billTo, setBillTo] = useState<BillToRead>({ status: 'idle' });
   /** The chosen Bill to customer ID; '' bills the job's customer label with no address. */
   const [billToId, setBillToId] = useState<string>('');
+  const boxRef = useRef<HTMLElement>(null);
   const gate = issueGate(blockers, pending);
   if (confirming && (!gate.canIssue || locked)) setConfirming(false);
+  const asked = useRef(issueAsked);
+  useEffect(() => {
+    if (issueAsked === asked.current) return;
+    asked.current = issueAsked;
+    openConfirm();
+    window.setTimeout(() => boxRef.current?.scrollIntoView({ block: 'end' }), 0);
+  });
 
   async function loadBillTo() {
     if (!readBillTo) return;
@@ -1042,7 +1274,7 @@ function DrawSummary({
 
   const nextNumber = issuedDraws(book).length + 1;
   return (
-    <section className="draw-summary" aria-label="Draw totals">
+    <section className="draw-summary" aria-label="Draw totals" ref={boxRef}>
       <dl className="draw-totals">
         <div>
           <dt>Fixed-price lines</dt>
@@ -1063,17 +1295,19 @@ function DrawSummary({
             ) : (
               <label className="tax-field">
                 Tax rate %
-                <input
-                  inputMode="decimal"
-                  value={tax.text}
-                  placeholder="Not chosen"
-                  aria-invalid={tax.error ? true : undefined}
-                  onChange={(event) => tax.type(event.target.value)}
-                  onBlur={() => void commitTax()}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter') void commitTax();
-                  }}
-                />
+                <span className="cell-edit" data-cell-state={tax.error ? 'refused' : tax.state ? 'pending' : 'saved'}>
+                  <input
+                    inputMode="decimal"
+                    value={tax.text}
+                    placeholder="—"
+                    aria-invalid={tax.error ? true : undefined}
+                    onChange={(event) => tax.type(event.target.value)}
+                    onBlur={() => void commitTax()}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') void commitTax();
+                    }}
+                  />
+                </span>
               </label>
             )}
           </dt>
@@ -1097,14 +1331,11 @@ function DrawSummary({
                 <li key={code}>{reasonText(code)}</li>
               ))}
             </ul>
-          ) : (
-            <p className="draws-meta">Ready to issue. Check the packet preview first: issuing freezes the packet and invoices it under the next number.</p>
-          )}
+          ) : null}
           {confirming ? (
             <div className="issue-confirm" role="group" aria-label="Confirm issue">
               <p>
                 Issue this as Draw {nextNumber} and invoice it for {formatMoney(totals.customerChargeCents)} ({formatMoney(totals.subtotalCents)} before tax, tax {formatRate(draw.taxRateBps)})?
-                The invoice takes the next number and cannot be edited after; a wrong one is voided.
               </p>
               {readBillTo ? (
                 <label className="draws-field bill-to-field">
@@ -1121,7 +1352,7 @@ function DrawSummary({
                   ) : billTo.status === 'failed' ? (
                     <span className="draws-error" role="alert">
                       {billTo.message}{' '}
-                      <button type="button" className="draws-button" onClick={() => void loadBillTo()}>
+                      <button type="button" className="button" onClick={() => void loadBillTo()}>
                         Retry
                       </button>
                     </span>
@@ -1130,23 +1361,20 @@ function DrawSummary({
                   )}
                 </label>
               ) : null}
-              <button type="button" className="draws-button is-primary" disabled={busy || !gate.canIssue || !billToReady} onClick={() => void issue()}>
+              <button type="button" className="button button-main" disabled={busy || !gate.canIssue || !billToReady} onClick={() => void issue()}>
                 Confirm issue
               </button>
-              <button type="button" className="draws-button is-quiet" onClick={() => setConfirming(false)}>
+              <button type="button" className="button button-plain" onClick={() => setConfirming(false)}>
                 Cancel
               </button>
             </div>
-          ) : (
-            <button type="button" className="draws-button is-primary" disabled={busy || !gate.canIssue} onClick={openConfirm}>
-              Issue Draw…
-            </button>
-          )}
+          ) : null}
           {issueError ? (
             <p className="draws-error" role="alert">
               {issueError}
             </p>
           ) : null}
+          {deleteControl}
         </div>
       )}
     </section>
@@ -1297,12 +1525,12 @@ function VendorBillPanel({
                           {suggestion.label} <small className="draws-meta">({suggestion.reasons.join('; ')})</small>
                         </span>
                         <span className="suggestion-actions">
-                          <button type="button" className="draws-button" disabled={busy} onClick={() => void apply({ type: 'attach_bill', billId: bill.billId, lineId: suggestion.lineId })}>
+                          <button type="button" className="button" disabled={busy} onClick={() => void apply({ type: 'attach_bill', billId: bill.billId, lineId: suggestion.lineId })}>
                             Accept
                           </button>
                           <button
                             type="button"
-                            className="draws-button is-quiet"
+                            className="button button-plain"
                             disabled={busy}
                             onClick={() => void apply({ type: 'reject_bill_match', billId: bill.billId, lineId: suggestion.lineId })}
                           >
@@ -1340,7 +1568,7 @@ function VendorBillPanel({
                     {bill.source === 'manual_upload' ? 'Uploaded by hand' : 'From bill feed'} · {line ? `Counted on ${line.label}` : 'Unresolved'}
                   </p>
                   {line ? (
-                    <button type="button" className="draws-button is-quiet" disabled={busy} onClick={() => void apply({ type: 'detach_bill', billId: bill.billId })}>
+                    <button type="button" className="button button-plain" disabled={busy} onClick={() => void apply({ type: 'detach_bill', billId: bill.billId })}>
                       Return to unresolved
                     </button>
                   ) : (
@@ -1391,7 +1619,7 @@ function VendorBillPanel({
                   Already in the invoice lookup as {possibleDuplicate.vendorLabel} · {possibleDuplicate.billNumber} ({formatMoney(possibleDuplicate.amountCents)}). Attach that copy instead.
                 </p>
               ) : null}
-              <button type="submit" className="draws-button" disabled={busy || uploading}>
+              <button type="submit" className="button" disabled={busy || uploading}>
                 Add to invoice lookup
               </button>
             </fieldset>
@@ -1536,7 +1764,7 @@ function BillTools({
         <span className="suggestion-actions">
           <button
             type="button"
-            className="draws-button is-quiet"
+            className="button button-plain"
             disabled={busy}
             onClick={() => {
               setFields(fromBill());
@@ -1546,7 +1774,7 @@ function BillTools({
           >
             Edit
           </button>
-          <button type="button" className="draws-button is-quiet" disabled={busy} onClick={() => setMode('remove')}>
+          <button type="button" className="button button-plain" disabled={busy} onClick={() => setMode('remove')}>
             Remove…
           </button>
         </span>
@@ -1556,7 +1784,7 @@ function BillTools({
           <span>Remove {bill.vendorLabel} · {bill.billNumber} from the invoice lookup?</span>
           <button
             type="button"
-            className="draws-button is-danger"
+            className="button draws-danger"
             disabled={busy}
             onClick={() =>
               void apply({ type: 'remove_bill', billId: bill.billId }).then((refused) => {
@@ -1567,7 +1795,7 @@ function BillTools({
           >
             Remove bill
           </button>
-          <button type="button" className="draws-button is-quiet" onClick={() => setMode('none')}>
+          <button type="button" className="button button-plain" onClick={() => setMode('none')}>
             Keep it
           </button>
         </span>
@@ -1597,10 +1825,10 @@ function BillTools({
                 <input value={fields[key]} inputMode={key === 'amount' ? 'decimal' : undefined} onChange={(event) => setFields({ ...fields, [key]: event.target.value })} />
               </label>
             ))}
-            <button type="submit" className="draws-button" disabled={busy || saving}>
+            <button type="submit" className="button" disabled={busy || saving}>
               Save bill
             </button>
-            <button type="button" className="draws-button is-quiet" onClick={() => setMode('none')}>
+            <button type="button" className="button button-plain" onClick={() => setMode('none')}>
               Cancel
             </button>
           </fieldset>
@@ -1664,7 +1892,7 @@ function InvoiceTab({ invoiceId, status, readInvoice }: { invoiceId: string; sta
     return (
       <p className="draws-error is-banner" role="alert">
         {read.message}{' '}
-        <button type="button" className="draws-button" onClick={() => setReads((count) => count + 1)}>
+        <button type="button" className="button" onClick={() => setReads((count) => count + 1)}>
           Retry
         </button>
       </p>
@@ -1674,10 +1902,10 @@ function InvoiceTab({ invoiceId, status, readInvoice }: { invoiceId: string; sta
   return (
     <div className="draws-invoice">
       <div className="draws-invoice-tools no-print">
-        <button type="button" className="draws-button" onClick={() => window.print()}>
+        <button type="button" className="button" onClick={() => window.print()}>
           Print
         </button>
-        <a className="draws-button is-quiet" href={invoiceHref(reprint.invoiceId)}>
+        <a className="button button-plain" href={invoiceHref(reprint.invoiceId)}>
           Open {reprint.number} in Billing
         </a>
       </div>

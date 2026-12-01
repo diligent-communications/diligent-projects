@@ -526,8 +526,8 @@ test('the Draw Helper suggests a before-tax amount, its tax and the customer cha
   assert.equal(row.suggestedTaxCents, 9_900);
   assert.equal(row.suggestedCustomerChargeCents, 129_900);
   const panel = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'DrawHelperPanel.tsx'), 'utf8');
-  const tile = panel.slice(panel.indexOf('<dl className="draws-helper-figures">'), panel.indexOf('{overridden ?'));
-  assert.ok(tile.includes('suggestedCustomerChargeCents') && tile.includes('suggestedTaxCents'), 'the tile shows suggested tax and charge without expanding');
+  const figures = panel.slice(panel.indexOf('data-helper-figures="draw"'), panel.indexOf('data-helper-figures="profit"'));
+  assert.ok(figures.includes('suggestedCustomerChargeCents') && figures.includes('suggestedTaxCents'), 'the pane shows suggested tax and charge for the open line without expanding');
 });
 
 test('money values never break mid-number, at any width', () => {
@@ -543,7 +543,7 @@ test('money values never break mid-number, at any width', () => {
 test('printed packets hide live data and keep the desktop table', () => {
   const css = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'draws.css'), 'utf8');
   const print = css.slice(css.indexOf('@media print'));
-  assert.match(print, /\.draws-header[^{]*\{ display: none !important; \}/);
+  assert.match(print, /\.draws-screen \.sheet-grid[^{]*\{ display: none !important; \}/, 'the live sheet, totals box and messages are hidden');
   assert.match(print, /\.draws-table \{ display: table; width: 100%; \}/);
   for (const match of css.matchAll(/@media ([^{]+)\{/g)) {
     const query = match[1] ?? '';

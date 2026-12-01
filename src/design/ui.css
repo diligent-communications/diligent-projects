@@ -337,6 +337,32 @@ a.job-tab:hover {
   margin-left: auto;
 }
 
+/* A picker in the header line's facts (such as the Draw), and a compact figure that opens its detail. */
+.view-select {
+  box-sizing: border-box;
+  max-width: 14rem;
+  min-height: var(--base-size-44);
+  padding: 0 var(--base-size-8);
+  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border-radius: var(--borderRadius-medium);
+  background: var(--control-bgColor-rest);
+  color: var(--fgColor-default);
+  font: inherit;
+  font-size: var(--base-text-size-sm);
+}
+
+.head-figure .money {
+  color: var(--fgColor-default);
+  font-weight: var(--base-text-weight-semibold);
+}
+
+@media (min-width: 601px) and (pointer: fine) {
+  .view-select {
+    min-height: var(--control-small-size);
+    font-size: var(--base-text-size-xs);
+  }
+}
+
 .view-head .back {
   display: inline-flex;
   align-items: center;
@@ -419,6 +445,13 @@ a.job-tab:hover {
 
 .button:active {
   background: var(--control-bgColor-active);
+}
+
+/* A toggle that is on, such as the header's Packet while the packet shows. */
+.button[aria-pressed="true"] {
+  border-color: var(--borderColor-accent-emphasis);
+  background: var(--bgColor-accent-muted);
+  color: var(--fgColor-accent);
 }
 
 .button:disabled {
@@ -673,6 +706,60 @@ a.job-tab:hover {
   font-variant-numeric: tabular-nums;
   text-align: right;
   white-space: nowrap;
+}
+
+/* A pane's status line, its stack of fields, a check box with its label, and a field's Revert. */
+.helper-status {
+  margin: var(--base-size-4) 0 0;
+}
+
+.helper-fields {
+  display: grid;
+  gap: var(--base-size-12);
+  margin-top: var(--base-size-16);
+}
+
+.helper-field select {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: var(--base-size-44);
+  padding: 0 var(--base-size-8);
+  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border-radius: var(--borderRadius-medium);
+  background: var(--bgColor-default);
+  color: var(--fgColor-default);
+  font: inherit;
+  font-size: var(--base-text-size-sm);
+  font-weight: var(--base-text-weight-normal);
+}
+
+.helper-check {
+  display: flex;
+  align-items: center;
+  gap: var(--base-size-8);
+  min-height: var(--base-size-44);
+}
+
+.helper-check input {
+  width: var(--base-size-20);
+  height: var(--base-size-20);
+  margin: 0;
+}
+
+.field-revert {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--fgColor-accent);
+  font: inherit;
+  font-weight: var(--base-text-weight-semibold);
+  cursor: pointer;
+}
+
+@media (min-width: 601px) and (pointer: fine) {
+  .helper-field select {
+    min-height: var(--control-medium-size);
+  }
 }
 
 @media (min-width: 1200px) {

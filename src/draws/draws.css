@@ -1,36 +1,32 @@
 /*
- * Draws module. Shares the Estimate palette and type through its tokens. Every rule is scoped under
- * .draws-screen (and class names carry a draws- prefix where another screen uses the same word), so
- * nothing here reaches the Estimate screen and no Estimate rule reaches the Draws screen.
+ * Draws. The sheet is the shared grid (src/design/sheet.css), the header is the shell's one line and the Draw
+ * Helper is the shell's helper pane (src/design/ui.css). What is left here: the sheet's few Draws rules, the alert
+ * strips under the header, the issue box under the sheet, vendor bills and the Draw packet. Every rule is scoped
+ * under .draws-screen, so nothing here reaches another screen.
  */
 
 .draws-screen,
 .draws-screen .draw-packet {
-  --d-ink: var(--ink);
-  --d-muted: var(--muted);
-  --d-paper: var(--paper);
-  --d-surface: var(--surface);
-  --d-line: var(--line);
-  --d-band: var(--band);
-  --d-select: var(--select);
-  --d-green: var(--fgColor-success);
-  --d-green-bg: var(--bgColor-success-muted);
+  --d-ink: var(--fgColor-default);
+  --d-muted: var(--fgColor-muted);
+  --d-paper: var(--bgColor-default);
+  --d-surface: var(--bgColor-default);
+  --d-line: var(--borderColor-default);
+  --d-band: var(--bgColor-muted);
+  --d-red: var(--fgColor-danger);
+  --d-red-bg: var(--bgColor-danger-muted);
   --d-yellow: var(--fgColor-attention);
   --d-yellow-bg: var(--bgColor-attention-muted);
-  --d-red: var(--override);
-  --d-red-bg: var(--override-surface);
-  --d-gray: var(--fgColor-muted);
-  --d-gray-bg: var(--bgColor-muted);
 }
 
 .draws-screen {
-  max-width: 1280px;
-  margin: 0 auto;
-  padding: 16px;
-  color: var(--d-ink);
-  background: var(--d-paper);
-  font-family: "Segoe UI", sans-serif;
+  display: grid;
+  gap: var(--base-size-16);
   min-width: 0;
+  padding: var(--base-size-8) 0 0;
+  color: var(--d-ink);
+  font-family: var(--fontStack-system);
+  font-size: var(--base-text-size-sm);
   overflow-wrap: anywhere;
 }
 
@@ -38,18 +34,16 @@
 .draws-screen *::before,
 .draws-screen *::after { box-sizing: border-box; }
 
-.draws-screen h1 { margin: 0; font-size: 1.35rem; }
-.draws-screen h2 { margin: 0 0 6px; font-size: 1rem; }
-.draws-screen h3 { margin: 0 0 6px; font-size: 0.95rem; }
+.draws-screen h2 { margin: 0 0 var(--base-size-8); font-size: var(--base-text-size-sm); font-weight: var(--base-text-weight-semibold); }
 
 .draws-screen .draws-eyebrow,
 .draws-screen .draws-meta {
   margin: 0;
   color: var(--d-muted);
-  font-size: 0.85rem;
+  font-size: var(--base-text-size-xs);
 }
 
-.draws-screen .draws-eyebrow { font-weight: 650; text-transform: uppercase; letter-spacing: 0.04em; font-size: 0.75rem; }
+.draws-screen .draws-eyebrow { font-weight: var(--base-text-weight-semibold); text-transform: uppercase; letter-spacing: 0.04em; }
 
 /*
  * Money never breaks mid-number, at any width. The screen allows long words to wrap anywhere, so every money
@@ -62,166 +56,249 @@
 /* Notes under an amount field are sentences, not money: they wrap as usual. */
 .draws-screen .draws-num small { white-space: normal; overflow-wrap: anywhere; }
 
-/* ---------------------------------------------------------------- header */
+/* ----------------------------------------------------------------- sheet */
 
-.draws-screen .draws-header {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 12px 24px;
+/* Nine columns beside the helper pane at 1280 px: this sheet's cells keep 4 px a side (draws-sheet.ts). */
+.draws-screen .sheet-grid [data-grid-host] .tabulator-row .tabulator-cell,
+.draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-header .tabulator-col .tabulator-col-content {
+  padding-left: var(--base-size-4);
+  padding-right: var(--base-size-4);
 }
 
-.draws-screen .draws-title { min-width: 0; }
+/* The helper's columns, Suggested and Status, stand apart behind a heavier rule. */
+.draws-screen .sheet-grid [data-grid-host] .tabulator-row:not(.row-band-category):not(.row-message) .tabulator-cell.dg-col-suggested,
+.draws-screen .sheet-grid [data-grid-host] .tabulator-col.dg-col-suggested {
+  border-left: var(--base-size-2) solid var(--borderColor-default);
+}
 
-.draws-screen .contingency-balance {
+.draws-screen .sheet-grid .draws-done { justify-content: center; }
+.draws-screen .sheet-grid .draws-done input { width: var(--base-size-16); height: var(--base-size-16); margin: 0; }
+
+.draws-screen .sheet-grid .draws-cell-button {
   min-width: 0;
-  max-width: 100%;
-  padding: 10px 14px;
-  background: var(--d-surface);
-  border: 1px solid var(--d-line);
-  border-left: 4px solid var(--d-ink);
+  min-height: var(--control-small-size);
+  padding: 0 var(--base-size-4);
 }
 
-.draws-screen .contingency-remaining {
-  margin: 2px 0 6px;
-  font-size: 1.25rem;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
+/* A refused or unapplied value's message has a row of its own under its line: the words run across the row's empty
+   cells, so they never cover a neighbouring cell. On a phone they wrap inside the wide main cell. */
+.draws-screen .sheet-grid [data-grid-host] .tabulator-row.row-message .tabulator-cell { border-right-color: transparent; }
+
+.draws-screen .sheet-grid [data-grid-host] .tabulator-row.row-message .tabulator-cell:first-child,
+.draws-screen .sheet-grid [data-grid-host] .tabulator-row.row-message .tabulator-cell:first-child .dg-cell {
+  z-index: 2;
+  overflow: visible;
 }
 
-.draws-screen .contingency-figures {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 16px;
-  margin: 0;
-  font-size: 0.82rem;
+.draws-screen .sheet-grid [data-grid-host] .tabulator-row.row-message .tabulator-cell:first-child:not(.tabulator-frozen) { position: relative; }
+.draws-screen .sheet-grid .row-message .cell-message { flex-wrap: nowrap; white-space: nowrap; }
+
+@media screen and (max-width: 600px) {
+  .draws-screen .sheet-grid .row-message .cell-message { flex-wrap: wrap; white-space: normal; }
 }
 
-.draws-screen .contingency-figures div { display: flex; gap: 6px; }
-.draws-screen .contingency-figures dt { color: var(--d-muted); }
-.draws-screen .contingency-figures dd { margin: 0; font-variant-numeric: tabular-nums; }
+/* The add row's two boxes take the shared cell look; they are not in the keyboard model, so Enter adds. */
+.draws-screen .sheet-grid .draws-contingency-add .cell-edit input::placeholder { color: var(--d-muted); }
+.draws-screen .sheet-grid .draws-contingency-add .row-open { color: var(--fgColor-accent); }
 
-/* --------------------------------------------------------------- toolbar */
-
-.draws-screen .draws-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  gap: 8px 12px;
-  margin: 14px 0 10px;
-}
-
-.draws-screen .draws-tabs { display: flex; gap: 0; margin-left: auto; }
-
-.draws-screen .draws-tab {
-  min-height: 36px;
-  padding: 6px 12px;
-  border: 1px solid var(--d-line);
-  background: var(--d-surface);
-  color: var(--d-ink);
-  font: inherit;
-  cursor: pointer;
-}
-
-.draws-screen .draws-tab + .draws-tab { border-left: 0; }
-.draws-screen .draws-tab[aria-selected="true"] { background: var(--d-ink); color: var(--d-surface); border-color: var(--d-ink); }
-
-.draws-screen .draws-button {
-  min-height: 36px;
-  padding: 6px 12px;
-  border: 1px solid var(--d-ink);
-  background: var(--d-surface);
-  color: var(--d-ink);
-  font: inherit;
-  font-size: 0.9rem;
-  cursor: pointer;
-}
-
-.draws-screen .draws-button:hover { background: var(--d-band); }
-.draws-screen .draws-button.is-primary { background: var(--d-ink); color: var(--d-surface); font-weight: 650; }
-.draws-screen .draws-button.is-primary:disabled { background: var(--d-select); border-color: var(--d-line); color: var(--d-muted); cursor: not-allowed; }
-.draws-screen .draws-button.is-quiet { border-color: var(--d-line); color: var(--d-muted); }
-.draws-screen .draws-button:focus-visible,
-.draws-screen .draws-tab:focus-visible,
-.draws-screen input:focus-visible,
-.draws-screen select:focus-visible,
-.draws-screen .draws-helper-tile-head:focus-visible { outline: 2px solid var(--d-ink); outline-offset: 2px; }
-
-.draws-screen .draws-field {
-  display: grid;
-  gap: 3px;
-  min-width: 0;
-  font-size: 0.82rem;
-  color: var(--d-muted);
-}
-
-.draws-screen .draws-field.is-inline { grid-auto-flow: column; align-items: center; gap: 8px; justify-content: start; }
-.draws-screen .draws-field small { font-size: 0.75rem; }
-
-.draws-screen input,
-.draws-screen select {
-  min-width: 0;
-  max-width: 100%;
-  min-height: 36px;
-  padding: 4px 8px;
-  border: 1px solid var(--d-line);
-  background: var(--d-surface);
-  color: var(--d-ink);
-  font: inherit;
-  font-size: 0.92rem;
-}
-
-.draws-screen input[aria-invalid="true"] { border-color: var(--d-red); }
+/* ------------------------------------------------------- alert strips */
 
 .draws-screen .draws-error {
-  margin: 4px 0 0;
+  margin: 0;
   color: var(--d-red);
-  font-size: 0.85rem;
-  font-weight: 600;
+  font-size: var(--base-text-size-sm);
+  font-weight: var(--base-text-weight-semibold);
 }
 
-.draws-screen .draws-error.is-banner {
-  margin: 0 0 10px;
-  padding: 8px 12px;
-  background: var(--d-red-bg);
-  border: 1px solid var(--d-red);
-}
-
-.draws-screen .draws-invoice-banner.is-banner {
+.draws-screen .draws-error.is-banner,
+.draws-screen .draws-pending.is-banner {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px 12px;
-  margin: 0 0 10px;
-  padding: 8px 12px;
-  border: 1px solid currentColor;
+  gap: var(--base-size-8) var(--base-size-12);
+  margin: 0;
+  padding: var(--base-size-8) var(--base-size-12);
+  border: var(--borderWidth-thin) solid var(--borderColor-danger-emphasis);
+  border-radius: var(--borderRadius-medium);
+  background: var(--d-red-bg);
 }
+
+.draws-screen .draws-pending {
+  color: var(--d-yellow);
+  font-size: var(--base-text-size-xs);
+  font-weight: var(--base-text-weight-semibold);
+}
+
+.draws-screen .draws-pending.is-banner {
+  border-color: var(--borderColor-attention-emphasis);
+  background: var(--d-yellow-bg);
+  color: var(--d-ink);
+  font-size: var(--base-text-size-sm);
+  font-weight: var(--base-text-weight-normal);
+}
+
 .draws-screen .draws-invoice-banner > span { flex: 1 1 16rem; min-width: 0; }
-.draws-screen .draws-pending.draws-invoice-banner { background: var(--d-yellow-bg); font-size: 0.85rem; }
-.draws-screen .draws-invoice-tools { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 10px; }
-.draws-screen .bill-to-field { flex: 1 1 14rem; min-width: 0; }
-.draws-screen .bill-to-field select { max-width: 100%; }
+.draws-screen .draws-invoice-banner a,
+.draws-screen .draws-invoice-tools a { color: var(--fgColor-accent); }
+.draws-screen .draws-invoice-tools { display: flex; flex-wrap: wrap; gap: var(--base-size-8); margin: 0 0 var(--base-size-8); }
 
-.draws-screen .draws-empty { padding: 24px; background: var(--d-surface); border: 1px dashed var(--d-line); }
+.draws-screen .draws-empty { margin: 0; color: var(--d-muted); }
 
-/* ------------------------------------------------------------- workspace */
+.draws-screen .draws-danger { border-color: var(--borderColor-danger-emphasis); color: var(--fgColor-danger); }
 
-.draws-screen .draws-workspace {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(260px, 330px);
-  gap: 16px;
-  align-items: start;
-  min-width: 0;
+.draws-screen .draws-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--fgColor-accent);
+  font: inherit;
+  cursor: pointer;
 }
 
-.draws-screen .draws-main { display: grid; gap: 16px; min-width: 0; }
+.draws-screen .confirm-inline,
+.draws-screen .issue-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--base-size-8);
+  padding: var(--base-size-8) var(--base-size-12);
+  border: var(--borderWidth-thin) solid var(--borderColor-attention-emphasis);
+  border-radius: var(--borderRadius-medium);
+  background: var(--d-yellow-bg);
+}
 
-.draws-screen .draws-table-wrap {
+.draws-screen .issue-confirm p { flex: 1 1 20rem; margin: 0; }
+
+/* ------------------------------------------------ the issue box under the sheet */
+
+.draws-screen .draw-summary,
+.draws-screen .vendor-panel {
   min-width: 0;
+  max-width: 40rem;
+  border-top: var(--borderWidth-thin) solid var(--d-line);
+  padding-top: var(--base-size-12);
+}
+
+.draws-screen .draw-totals { display: grid; margin: 0; font-variant-numeric: tabular-nums; }
+
+.draws-screen .draw-totals div {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--base-size-12);
+  min-height: calc(var(--base-size-32) + var(--base-size-4));
+  border-bottom: var(--borderWidth-thin) solid var(--borderColor-muted);
+}
+
+.draws-screen .draw-totals dt { min-width: 0; color: var(--d-muted); }
+.draws-screen .draw-totals dd { margin: 0; text-align: right; white-space: nowrap; }
+.draws-screen .draw-totals .is-total { border-top: var(--base-size-2) solid var(--d-ink); border-bottom: 0; font-weight: var(--base-text-weight-semibold); }
+.draws-screen .draw-totals .is-total dt { color: var(--d-ink); }
+
+.draws-screen .tax-field { display: inline-flex; align-items: center; gap: var(--base-size-8); }
+.draws-screen .tax-field .cell-edit { position: relative; display: block; width: 6rem; }
+
+.draws-screen .tax-field input {
+  box-sizing: border-box;
+  width: 100%;
+  height: var(--control-small-size);
+  padding: 0 var(--base-size-6);
+  border: var(--borderWidth-thin) solid var(--d-line);
+  border-radius: var(--borderRadius-medium);
   background: var(--d-surface);
-  border: 1px solid var(--d-line);
+  color: var(--d-ink);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
 }
+
+.draws-screen .issue-row { display: grid; gap: var(--base-size-8); margin-top: var(--base-size-12); justify-items: start; }
+.draws-screen .issue-blockers { margin: 0; padding-left: var(--base-size-16); color: var(--d-red); }
+
+.draws-screen .draws-field {
+  display: grid;
+  gap: var(--base-size-4);
+  min-width: 0;
+  color: var(--d-muted);
+  font-size: var(--base-text-size-xs);
+  font-weight: var(--base-text-weight-semibold);
+}
+
+.draws-screen .draws-field.is-inline { grid-auto-flow: column; align-items: center; justify-content: start; gap: var(--base-size-8); }
+.draws-screen .bill-to-field { flex: 1 1 14rem; }
+
+.draws-screen .draws-field input,
+.draws-screen .draws-field select {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  min-height: var(--base-size-44);
+  padding: 0 var(--base-size-8);
+  border: var(--borderWidth-thin) solid var(--d-line);
+  border-radius: var(--borderRadius-medium);
+  background: var(--d-surface);
+  color: var(--d-ink);
+  font: inherit;
+  font-size: var(--base-text-size-sm);
+  font-weight: var(--base-text-weight-normal);
+}
+
+.draws-screen .draws-field input[type="file"] { padding: var(--base-size-8); }
+
+@media screen and (min-width: 601px) and (pointer: fine) {
+  .draws-screen .draws-field input,
+  .draws-screen .draws-field select { min-height: var(--control-medium-size); }
+}
+
+/* --------------------------------------------------------- vendor bills */
+
+.draws-screen .vendor-panel { max-width: none; }
+.draws-screen .vendor-panel summary { display: flex; align-items: center; min-height: var(--base-size-44); font-weight: var(--base-text-weight-semibold); cursor: pointer; }
+.draws-screen .vendor-body { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--base-size-24); margin-top: var(--base-size-8); }
+
+.draws-screen .bill-list { display: grid; margin: 0; padding: 0; list-style: none; }
+
+.draws-screen .bill-card {
+  display: grid;
+  gap: var(--base-size-6);
+  min-width: 0;
+  padding: var(--base-size-8) 0;
+  border-bottom: var(--borderWidth-thin) solid var(--borderColor-muted);
+}
+
+.draws-screen .bill-head { display: flex; justify-content: space-between; gap: var(--base-size-8); margin: 0; font-weight: var(--base-text-weight-semibold); }
+
+.draws-screen .suggestions { display: grid; gap: var(--base-size-4); margin: 0; padding: 0; list-style: none; }
+.draws-screen .suggestions li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--base-size-4); }
+.draws-screen .suggestion-actions { display: flex; flex-wrap: wrap; gap: var(--base-size-4); }
+
+.draws-screen .bill-tools { display: grid; gap: var(--base-size-6); }
+
+.draws-screen .upload-form { display: grid; gap: var(--base-size-8); }
+
+/* A form locked while its own save is out keeps its grid: the fieldset adds no box of its own. */
+.draws-screen .draws-fieldset { display: contents; border: 0; margin: 0; padding: 0; min-width: 0; }
+
+/* ----------------------------------------------------------------- packet */
+
+.draws-screen .draw-packet {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  max-width: 900px;
+  padding: 12px;
+  border: 1px solid var(--d-line);
+  background: var(--d-paper);
+}
+
+.draws-screen .draw-packet-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; }
+.draws-screen .draw-packet h1 { margin: 0; font-size: 1.35rem; }
+.draws-screen .draw-packet h2 { margin: 0 0 6px; font-size: 1rem; }
+.draws-screen .draw-packet h3 { margin: 0 0 6px; font-size: 0.95rem; }
+.draws-screen .draw-packet .draws-meta { font-size: 0.85rem; }
+.draws-screen .packet-digest { margin: 0; color: var(--d-muted); font-size: 0.72rem; font-family: Consolas, monospace; }
+
+.draws-screen .draws-table-wrap { min-width: 0; border: 1px solid var(--d-line); }
 
 .draws-screen .draws-table {
   width: 100%;
@@ -229,14 +306,6 @@
   border-collapse: collapse;
   font-size: 0.9rem;
   font-variant-numeric: tabular-nums;
-}
-
-.draws-screen .draws-table caption {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
 }
 
 .draws-screen .draws-table th,
@@ -247,147 +316,18 @@
   vertical-align: middle;
 }
 
-.draws-screen .draws-table thead th {
-  background: var(--d-band);
-  color: var(--d-muted);
-  font-size: 0.78rem;
-  font-weight: 650;
-}
-
+.draws-screen .draws-table thead th { background: var(--d-band); color: var(--d-muted); font-size: 0.78rem; font-weight: 650; }
 .draws-screen .draws-table thead th.draws-num { text-align: right; }
-.draws-screen .draws-table .col-item { width: 30%; }
-.draws-screen .draws-table .col-entry { width: 15%; }
-.draws-screen .draws-table .col-pct { width: 11%; }
-.draws-screen .draws-table .col-done { width: 10%; }
-.draws-screen .draws-table td.draws-num input { width: 100%; text-align: right; }
+.draws-screen .draws-table .draws-category-row th { background: var(--d-band); font-size: 0.82rem; font-weight: 700; }
+.draws-screen .packet-lines .col-item { width: 36%; }
+.draws-screen .packet-lines tfoot th,
+.draws-screen .packet-lines tfoot td { font-weight: 700; border-top: 2px solid var(--d-ink); }
 
-.draws-screen .draws-category-row th {
-  background: var(--d-band);
-  font-size: 0.82rem;
-  font-weight: 700;
-}
+.draws-screen .draw-packet .draw-totals div { min-height: 0; padding: 3px 0; border-bottom: 0; }
+.draws-screen .draw-packet .draw-totals dd { font-weight: 600; }
+.draws-screen .draw-packet .draw-totals .is-total { border-top: 2px solid var(--d-ink); padding-top: 6px; font-size: 1.05rem; }
 
-.draws-screen .draws-line-row.is-selected { background: var(--d-select); }
-.draws-screen .draws-line-row th { font-weight: 500; }
-
-.draws-screen .draws-line-label { display: block; }
-.draws-screen .draws-item-cell { display: block; min-width: 0; }
-.draws-screen .done-toggle span { white-space: nowrap; }
-.draws-screen .closed-badge {
-  display: inline-block;
-  margin: 2px 0 0 4px;
-  padding: 1px 6px;
-  border: 1px dashed var(--d-muted);
-  border-radius: 999px;
-  color: var(--d-muted);
-  font-size: 0.72rem;
-  font-weight: 650;
-  white-space: nowrap;
-}
-.draws-screen .draws-helper-closed { padding: 0 10px; }
-
-.draws-screen .status-badge {
-  display: inline-block;
-  margin-top: 2px;
-  padding: 1px 6px;
-  border: 1px solid currentColor;
-  border-radius: 999px;
-  font-size: 0.72rem;
-  font-weight: 650;
-  white-space: nowrap;
-}
-
-.draws-screen .tone-green .status-badge, .draws-screen .status-badge.tone-green { color: var(--d-green); background: var(--d-green-bg); }
-.draws-screen .tone-yellow .status-badge, .draws-screen .status-badge.tone-yellow { color: var(--d-yellow); background: var(--d-yellow-bg); }
-.draws-screen .tone-red .status-badge, .draws-screen .status-badge.tone-red { color: var(--d-red); background: var(--d-red-bg); }
-.draws-screen .tone-gray .status-badge, .draws-screen .status-badge.tone-gray { color: var(--d-gray); background: var(--d-gray-bg); }
-
-.draws-screen .done-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 0.85rem; }
-.draws-screen .done-toggle input { width: 20px; height: 20px; min-height: 0; }
-
-/* ----------------------------------------------------------- Draw Helper */
-
-.draws-screen .draw-helper {
-  min-width: 0;
-  background: var(--d-surface);
-  border: 1px solid var(--d-line);
-  padding: 10px;
-  position: sticky;
-  top: 8px;
-  max-height: calc(100vh - 16px);
-  overflow-y: auto;
-}
-
-.draws-screen .draw-helper-head { margin-bottom: 8px; }
-
-.draws-screen .draw-helper-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
-
-.draws-screen .draws-helper-tile {
-  border: 1px solid var(--d-line);
-  border-left-width: 4px;
-  padding: 6px 8px;
-  min-width: 0;
-}
-
-.draws-screen .draws-helper-tile.tone-green { border-left-color: var(--borderColor-success-emphasis); }
-.draws-screen .draws-helper-tile.tone-yellow { border-left-color: var(--borderColor-attention-emphasis); }
-.draws-screen .draws-helper-tile.tone-red { border-left-color: var(--borderColor-danger-emphasis); }
-.draws-screen .draws-helper-tile.tone-gray { border-left-color: var(--borderColor-default); }
-.draws-screen .draws-helper-tile.is-selected { background: var(--d-band); }
-
-.draws-screen .draws-helper-tile-head {
-  display: flex;
-  width: 100%;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: inherit;
-  font: inherit;
-  font-weight: 650;
-  text-align: left;
-  cursor: pointer;
-  min-height: 32px;
-}
-
-.draws-screen .draws-helper-line-label { min-width: 0; }
-
-.draws-screen .draws-helper-figures {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 4px 10px;
-  margin: 6px 0 0;
-  font-size: 0.8rem;
-}
-
-.draws-screen .draws-helper-figures dt { color: var(--d-muted); }
-.draws-screen .draws-helper-figures dd { margin: 0; font-variant-numeric: tabular-nums; font-weight: 600; }
-
-.draws-screen .draws-helper-note { margin: 6px 0 0; font-size: 0.78rem; color: var(--d-muted); }
-.draws-screen .draws-helper-note.is-override { color: var(--d-red); }
-
-.draws-screen .draws-helper-detail { display: grid; gap: 8px; margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--d-line); }
-.draws-screen .draws-helper-figures .is-chosen dd { font-weight: 700; }
-
-/* A form locked while its own save is out keeps its grid: the fieldset adds no box of its own. */
-.draws-screen .draws-fieldset { display: contents; border: 0; margin: 0; padding: 0; min-width: 0; }
-
-/* ------------------------------------------------------------ Contingency */
-
-.draws-screen .contingency-section,
-.draws-screen .draw-summary,
-.draws-screen .vendor-panel,
-.draws-screen .draw-packet,
-.draws-screen .packet-draft {
-  min-width: 0;
-  background: var(--d-surface);
-  border: 1px solid var(--d-line);
-  padding: 12px;
-}
-
-.draws-screen .contingency-rows { list-style: none; margin: 8px 0; padding: 0; display: grid; gap: 4px; }
+.draws-screen .contingency-rows { display: grid; gap: 4px; margin: 8px 0; padding: 0; list-style: none; }
 
 .draws-screen .contingency-rows li {
   display: grid;
@@ -400,87 +340,6 @@
 
 .draws-screen .contingency-desc { font-weight: 600; }
 
-.draws-screen .contingency-form,
-.draws-screen .upload-form {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 8px;
-  align-items: end;
-}
-
-.draws-screen .contingency-form .is-wide { grid-column: span 2; }
-
-/* ---------------------------------------------------------------- totals */
-
-.draws-screen .draw-totals {
-  display: grid;
-  gap: 4px;
-  margin: 0;
-  font-variant-numeric: tabular-nums;
-}
-
-.draws-screen .draw-totals div { display: flex; justify-content: space-between; gap: 12px; align-items: center; padding: 3px 0; }
-.draws-screen .draw-totals dt { color: var(--d-muted); min-width: 0; }
-.draws-screen .draw-totals dd { margin: 0; font-weight: 600; text-align: right; }
-.draws-screen .draw-totals .is-total { border-top: 2px solid var(--d-ink); padding-top: 6px; font-size: 1.05rem; }
-.draws-screen .draw-totals .is-total dt { color: var(--d-ink); font-weight: 700; }
-
-.draws-screen .tax-field { display: inline-flex; align-items: center; gap: 6px; }
-.draws-screen .tax-field input { width: 6.5rem; }
-
-.draws-screen .issue-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 16px; margin-top: 10px; }
-.draws-screen .issue-blockers { margin: 0; padding-left: 18px; color: var(--d-red); font-size: 0.85rem; }
-
-/* ------------------------------------------------------------ vendor bills */
-
-.draws-screen .vendor-panel { margin-top: 16px; }
-.draws-screen .vendor-panel summary { cursor: pointer; font-weight: 650; min-height: 32px; display: flex; align-items: center; }
-.draws-screen .vendor-body { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-top: 10px; }
-
-.draws-screen .bill-list { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 8px; }
-.draws-screen .bill-card { border: 1px solid var(--d-line); padding: 8px; display: grid; gap: 6px; min-width: 0; }
-.draws-screen .bill-head { margin: 0; display: flex; justify-content: space-between; gap: 8px; font-weight: 650; }
-
-.draws-screen .suggestions { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
-.draws-screen .suggestions li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; }
-.draws-screen .suggestion-actions { display: flex; gap: 6px; }
-
-/* ----------------------------------------------------------------- packet */
-
-.draws-screen .draw-packet { display: grid; gap: 12px; max-width: 900px; }
-.draws-screen .draw-packet-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; }
-.draws-screen .packet-lines .col-item { width: 36%; }
-.draws-screen .packet-digest { margin: 0; color: var(--d-muted); font-size: 0.72rem; font-family: Consolas, monospace; }
-
-/* ------------------------------------------------------- pending and confirm */
-
-.draws-screen .draws-pending { display: block; color: var(--d-yellow); font-size: 0.78rem; font-weight: 600; }
-.draws-screen .draws-line-row.has-pending { background: var(--d-yellow-bg); }
-.draws-screen .draws-link {
-  border: 0;
-  padding: 0;
-  background: none;
-  color: inherit;
-  font: inherit;
-  text-decoration: underline;
-  cursor: pointer;
-}
-.draws-screen .draws-button.is-danger { border-color: var(--d-red); color: var(--d-red); font-weight: 650; }
-.draws-screen .draws-button:disabled { cursor: not-allowed; opacity: 0.7; }
-.draws-screen .confirm-inline,
-.draws-screen .issue-confirm {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 10px;
-  border: 1px solid var(--d-red);
-  background: var(--d-red-bg);
-}
-.draws-screen .issue-confirm p { margin: 0; flex: 1 1 20rem; }
-
-/* ------------------------------------------------------------- packet parts */
-
 .draws-screen .packet-preview-badge {
   margin: 0;
   padding: 6px 10px;
@@ -489,20 +348,16 @@
   color: var(--d-yellow);
   font-weight: 700;
 }
+
 .draws-screen .draw-packet.is-preview { border-style: dashed; }
-.draws-screen .packet-lines tfoot th,
-.draws-screen .packet-lines tfoot td { font-weight: 700; border-top: 2px solid var(--d-ink); }
 
 /* ------------------------------------------------------------- responsive */
 
 @media screen and (max-width: 1100px) {
-  .draws-screen .draws-workspace { grid-template-columns: minmax(0, 1fr); }
-  .draws-screen .draw-helper { position: static; max-height: none; }
-  .draws-screen .draw-helper-list { grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); }
   .draws-screen .vendor-body { grid-template-columns: minmax(0, 1fr); }
 }
 
-/* Stacked phone and tablet layout is for screens only; printed packets keep the desktop table. */
+/* The packet's stacked phone and tablet layout is for screens only; a printed packet keeps the desktop table. */
 @media screen and (max-width: 900px) {
   .draws-screen .draws-table thead { display: none; }
   .draws-screen .draws-table,
@@ -510,10 +365,7 @@
   .draws-screen .draws-table tr,
   .draws-screen .draws-table th,
   .draws-screen .draws-table td { display: block; width: 100%; }
-  .draws-screen .draws-table .col-item,
-  .draws-screen .draws-table .col-entry,
-  .draws-screen .draws-table .col-pct,
-  .draws-screen .draws-table .col-done { width: 100%; }
+  .draws-screen .draws-table .col-item { width: 100%; }
   .draws-screen .draws-line-row { padding: 4px 0; border-bottom: 2px solid var(--d-line); }
   .draws-screen .draws-line-row th,
   .draws-screen .draws-line-row td {
@@ -533,7 +385,6 @@
     font-weight: 650;
   }
   .draws-screen .draws-table .draws-line-row td.draws-num { text-align: left; }
-  .draws-screen .draws-table td.draws-num input { text-align: left; min-height: 44px; }
 }
 
 @media screen and (min-width: 701px) and (max-width: 900px) {
@@ -542,23 +393,14 @@
 }
 
 @media screen and (max-width: 700px) {
-  .draws-screen { padding: 10px; }
-  .draws-screen .draws-tabs { margin-left: 0; }
-  .draws-screen input,
-  .draws-screen select { min-height: 44px; }
-  .draws-screen .done-toggle input { width: 24px; height: 24px; min-height: 0; }
   .draws-screen .contingency-rows li { grid-template-columns: minmax(0, 1fr) auto; }
-  .draws-screen .contingency-form .is-wide { grid-column: auto; }
-  .draws-screen .draws-helper-figures { grid-template-columns: minmax(0, 1fr); }
-  .draws-screen .draw-helper-list { grid-template-columns: minmax(0, 1fr); }
-  .draws-screen .draws-field.is-inline { grid-auto-flow: row; }
 }
 
 @media print {
   @page { size: letter; margin: 0.75in; }
-  /* A reprint shows only the frozen packet: no live Contingency balance, draft holds, tools or messages. */
-  .draws-screen .draws-header, .draws-screen .draws-toolbar, .draws-screen .draws-error.is-banner, .draws-screen .draws-invoice-banner, .draws-screen .draw-helper, .draws-screen .vendor-panel, .draws-screen .contingency-form, .draws-screen .issue-row { display: none !important; }
-  .draws-screen { padding: 0; max-width: none; background: none; }
+  /* A reprint shows only the frozen packet: no live sheet, totals box, vendor bills, tools or messages. */
+  .draws-screen .sheet-grid, .draws-screen .draw-summary, .draws-screen .draws-error.is-banner, .draws-screen .draws-pending.is-banner, .draws-screen .draws-invoice-tools, .draws-screen .vendor-panel { display: none !important; }
+  .draws-screen { padding: 0; }
   .draws-screen .draw-packet { border: 0; padding: 0; max-width: none; }
   .draws-screen .draws-table { display: table; width: 100%; }
   .draws-screen .draws-table thead { display: table-header-group; }

@@ -203,6 +203,14 @@
   background: var(--bgColor-neutral-muted);
 }
 
+/* The status word as a Status column shows it on a tinted row: the word alone, in its tone. Gray is muted. */
+.status-text {
+  color: var(--tone-fg, var(--fgColor-muted));
+  font-size: var(--base-text-size-xs);
+  font-weight: var(--base-text-weight-semibold);
+  white-space: nowrap;
+}
+
 /* -------------------------------------------------- bands and the totals row */
 
 /* A band is a row of its own: its words run across the row. Category bands are dark in both themes, subsection
