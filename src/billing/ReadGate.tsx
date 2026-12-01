@@ -1,11 +1,21 @@
 /**
  * Every Billing read has three distinct states: loading, failed with Retry, and empty. A failed read never shows
  * the empty message, and a read that is refreshing keeps what it already showed.
+ *
+ * A failed read sits where the content would be, with Retry, as the other areas show a sheet that could not start.
  */
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { ReadOutcome } from './http-transport.ts';
 
-export type ReadState<T> = { status: 'loading' } | { status: 'failed'; message: string } | { status: 'ready'; value: T };
+export type ReadState<T> = { status: 'loading' } | { status: 'failed'; message: string; code?: string } | { status: 'ready'; value: T };
+
+/**
+ * What a failed read says. When the local API did not answer it names what could not be read, since a write's
+ * "Nothing was confirmed as saved" does not fit a read. Any other failure keeps the server's own message.
+ */
+export function failedReadText(state: { message: string; code?: string }, what: string): string {
+  return state.code === 'server_unreachable' ? `The local API did not answer, so ${what} could not be read.` : state.message;
+}
 
 export function useBillingRead<T>(load: () => Promise<ReadOutcome<T>>, deps: readonly unknown[]) {
   const [state, setState] = useState<ReadState<T>>({ status: 'loading' });
@@ -15,7 +25,7 @@ export function useBillingRead<T>(load: () => Promise<ReadOutcome<T>>, deps: rea
     setState((current) => (current.status === 'ready' ? current : { status: 'loading' }));
     void load().then((outcome) => {
       if (mine !== serial.current) return;
-      setState(outcome.ok ? { status: 'ready', value: outcome.value } : { status: 'failed', message: outcome.message });
+      setState(outcome.ok ? { status: 'ready', value: outcome.value } : { status: 'failed', message: outcome.message, code: outcome.code });
     });
   }, deps);
   useEffect(() => {
@@ -33,6 +43,7 @@ export function ReadGate<T>({
   state,
   onRetry,
   loading,
+  what = 'this',
   empty,
   isEmpty,
   children,
@@ -40,6 +51,8 @@ export function ReadGate<T>({
   state: ReadState<T>;
   onRetry: () => void;
   loading: string;
+  /** What is read, for the failed state: "the invoices", "this invoice". */
+  what?: string;
   empty?: ReactNode;
   isEmpty?: (value: T) => boolean;
   children: (value: T) => ReactNode;
@@ -49,9 +62,9 @@ export function ReadGate<T>({
   }
   if (state.status === 'failed') {
     return (
-      <div className="billing-state is-failed" role="alert" data-read-state="failed">
-        <p>{state.message}</p>
-        <button type="button" className="billing-button" onClick={onRetry}>Retry</button>
+      <div className="sheet-alert billing-read-failed" role="alert" data-read-state="failed">
+        <span>{failedReadText(state, what)}</span>
+        <button type="button" className="button" onClick={onRetry}>Retry</button>
       </div>
     );
   }

@@ -1,6 +1,6 @@
 /*
- * Billing screens and the invoice face. Colours come from the tokens (src/design) through the older names.
- * Rules are scoped under .billing-screen or .invoice-face, so nothing here reaches the other screens.
+ * Billing screens and the invoice face. Every colour comes from a token (src/design). Screen rules are scoped under
+ * .billing-screen, or under the form they style when it is drawn in the helper pane; the invoice face keeps its own.
  */
 
 /* ------------------------------------------------------------------- screen */
@@ -18,8 +18,11 @@
 .billing-screen *::before,
 .billing-screen *::after { box-sizing: border-box; }
 
-.billing-page { display: grid; gap: 12px; min-width: 0; }
-.billing-muted { color: var(--muted); font-size: 0.85rem; }
+/* Billing takes the full width beside the sidebar, as the sheets do. */
+.estimate-app.billing-shell { max-width: none; }
+
+.billing-page { display: grid; gap: var(--base-size-12); min-width: 0; font-size: var(--base-text-size-sm); }
+.billing-muted { color: var(--fgColor-muted); font-size: var(--base-text-size-xs); }
 
 .billing-sr {
   position: absolute;
@@ -35,188 +38,257 @@
 
 /* ----------------------------------------------------------------- controls */
 
-.billing-button,
-.billing-tab,
-.billing-chip {
-  min-height: 36px;
-  padding: 6px 12px;
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  background: var(--surface);
-  color: var(--ink);
-  font: inherit;
-  font-size: 0.9rem;
-  cursor: pointer;
-  white-space: nowrap;
+/* Buttons are the shared .button parts (src/design/ui.css). A step that cannot be undone takes the danger colour. */
+.billing-screen .button-danger {
+  border-color: var(--borderColor-danger-emphasis);
+  color: var(--fgColor-danger);
+  font-weight: var(--base-text-weight-semibold);
 }
 
-.billing-button { border-color: var(--ink); }
-.billing-button:hover:not(:disabled) { background: var(--band); }
-.billing-button.is-primary { background: var(--ink); color: var(--surface); font-weight: 650; }
-.billing-button.is-primary:hover:not(:disabled) { background: var(--fgColor-muted); }
-.billing-button.is-quiet { border-color: var(--line); color: var(--muted); }
-.billing-button.is-danger { border-color: var(--b-red); color: var(--b-red); font-weight: 650; }
-.billing-button:disabled { cursor: not-allowed; opacity: 0.55; }
+.billing-screen .button-danger:hover { background: var(--bgColor-danger-muted); }
 
+/* A link inside Billing: the app's accent, underlined on hover. */
+.billing-link-text {
+  color: var(--fgColor-accent);
+  text-decoration: none;
+}
+
+.billing-link-text:hover { text-decoration: underline; }
+
+/* An action inside a message, such as Reload. */
 .billing-link {
-  margin-left: 8px;
+  margin-left: var(--base-size-8);
   padding: 0;
   border: 0;
   background: none;
-  color: inherit;
+  color: var(--fgColor-accent);
   font: inherit;
-  font-weight: 650;
-  text-decoration: underline;
+  font-weight: var(--base-text-weight-semibold);
   cursor: pointer;
 }
 
+.billing-link:hover { text-decoration: underline; }
+
+/* Edit and Preview: two joined buttons in the header line; the open one carries the accent quietly. */
 .billing-tabs { display: flex; }
-.billing-tab { border-radius: 0; }
-.billing-tab:first-child { border-radius: 4px 0 0 4px; }
-.billing-tab:last-child { border-radius: 0 4px 4px 0; }
+
+.billing-tab {
+  min-height: var(--base-size-44);
+  padding: 0 var(--base-size-12);
+  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border-radius: 0;
+  background: var(--control-bgColor-rest);
+  color: var(--fgColor-muted);
+  font: inherit;
+  font-size: var(--base-text-size-sm);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.billing-tab:first-child { border-radius: var(--borderRadius-medium) 0 0 var(--borderRadius-medium); }
+.billing-tab:last-child { border-radius: 0 var(--borderRadius-medium) var(--borderRadius-medium) 0; }
 .billing-tab + .billing-tab { border-left: 0; }
-.billing-tab[aria-selected="true"] { background: var(--ink); color: var(--surface); border-color: var(--ink); }
+.billing-tab:hover { background: var(--control-bgColor-hover); }
+.billing-tab[aria-selected="true"] { background: var(--bgColor-accent-muted); color: var(--fgColor-accent); font-weight: var(--base-text-weight-semibold); }
 
-.billing-chips { display: flex; flex-wrap: wrap; gap: 6px; }
-.billing-chip { min-height: 32px; padding: 4px 12px; border-radius: 999px; font-size: 0.85rem; }
-.billing-chip[aria-pressed="true"] { background: var(--ink); color: var(--surface); border-color: var(--ink); font-weight: 650; }
+@media (min-width: 601px) and (pointer: fine) {
+  .billing-tab { min-height: var(--control-small-size); padding: 0 var(--base-size-8); font-size: var(--base-text-size-xs); }
+}
 
-.billing-screen input,
+/* The register's status chips, drawn from the tokens. */
+.billing-chips { display: flex; flex-wrap: wrap; gap: var(--base-size-6); }
+
+.billing-chip {
+  min-height: var(--base-size-32);
+  padding: var(--base-size-4) var(--base-size-12);
+  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border-radius: var(--borderRadius-full);
+  background: var(--control-bgColor-rest);
+  color: var(--fgColor-default);
+  font: inherit;
+  font-size: var(--base-text-size-xs);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.billing-chip[aria-pressed="true"] { border-color: transparent; background: var(--bgColor-accent-muted); color: var(--fgColor-accent); font-weight: var(--base-text-weight-semibold); }
+
+.billing-screen input:not([data-cell-input]),
 .billing-screen select,
 .billing-screen textarea {
   min-width: 0;
   max-width: 100%;
-  min-height: 36px;
-  padding: 5px 8px;
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  background: var(--surface);
-  color: var(--ink);
+  min-height: var(--base-size-44);
+  padding: 0 var(--base-size-8);
+  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border-radius: var(--borderRadius-medium);
+  background: var(--bgColor-default);
+  color: var(--fgColor-default);
   font: inherit;
-  font-size: 0.92rem;
+  font-size: var(--base-text-size-sm);
+  font-weight: var(--base-text-weight-normal);
 }
 
-.billing-screen textarea { resize: vertical; }
-.billing-screen [aria-invalid="true"] { border-color: var(--b-red); }
+.billing-screen textarea { padding: var(--base-size-6) var(--base-size-8); resize: vertical; }
+
+@media (min-width: 601px) and (pointer: fine) {
+  .billing-screen input:not([data-cell-input]),
+  .billing-screen select { min-height: var(--control-medium-size); }
+}
+
+.billing-screen [aria-invalid="true"],
+.helper-pane .customer-form [aria-invalid="true"] { border-color: var(--borderColor-danger-emphasis); }
 
 .billing-screen button:focus-visible,
-.billing-screen input:focus-visible,
+.billing-screen input:not([data-cell-input]):focus-visible,
 .billing-screen select:focus-visible,
 .billing-screen textarea:focus-visible,
-.billing-screen a:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.billing-screen a:focus-visible { outline: 2px solid var(--borderColor-accent-emphasis); outline-offset: 1px; }
 
 .billing-field {
   display: grid;
-  gap: 4px;
+  gap: var(--base-size-4);
   align-content: start;
   min-width: 0;
-  color: var(--muted);
-  font-size: 0.82rem;
-  font-weight: 600;
+  color: var(--fgColor-muted);
+  font-size: var(--base-text-size-xs);
+  font-weight: var(--base-text-weight-semibold);
 }
 
 .billing-field input,
 .billing-field select,
-.billing-field textarea { width: 100%; font-weight: 400; }
+.billing-field textarea { width: 100%; }
 
-.billing-field-note { margin: 0; color: var(--muted); font-size: 0.85rem; align-self: end; padding-bottom: 8px; }
-.billing-field-note strong { color: var(--ink); white-space: nowrap; }
-
-.billing-error {
+/* A refusal next to its control: the danger colour, small, with no box. */
+.billing-error,
+.customer-form .field-error,
+.settings-form .field-error {
   display: block;
-  margin: 2px 0 0;
-  color: var(--b-red);
-  font-size: 0.82rem;
-  font-weight: 600;
+  margin: var(--base-size-2) 0 0;
+  padding: 0;
+  background: none;
+  color: var(--fgColor-danger);
+  font-size: var(--base-text-size-xs);
+  font-weight: var(--base-text-weight-semibold);
 }
 
-.billing-banner {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 12px;
-  padding: 8px 12px;
-  background: var(--b-red-bg);
-  border: 1px solid var(--b-red);
-  color: var(--b-red);
-  font-weight: 600;
-  font-size: 0.9rem;
-}
-
+/* A choice the person must make, in the page under the header line: one strip with its buttons. */
+.billing-banner,
 .billing-confirm {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  padding: 8px 10px;
-  border: 1px solid var(--ink);
-  background: var(--band);
+  gap: var(--base-size-8) var(--base-size-12);
+  padding: var(--base-size-8) var(--base-size-12);
+  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border-radius: var(--borderRadius-medium);
+  background: var(--bgColor-muted);
 }
 
-.billing-confirm p { margin: 0; flex: 1 1 18rem; }
-.billing-confirm.is-void { border-color: var(--b-red); background: var(--b-red-bg); }
+.billing-banner { border-color: var(--borderColor-danger-emphasis); background: var(--bgColor-danger-muted); color: var(--fgColor-danger); font-weight: var(--base-text-weight-semibold); }
+.billing-banner span,
+.billing-confirm p { flex: 1 1 18rem; margin: 0; }
+.billing-confirm.is-void { border-color: var(--borderColor-danger-emphasis); background: var(--bgColor-danger-muted); }
 .billing-confirm .billing-field { flex: 1 1 18rem; }
-
-.billing-panel {
-  padding: 12px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-}
-
-.billing-form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; grid-column: 1 / -1; }
 
 /* ------------------------------------------------------------- read states */
 
+/* Loading and empty: a quiet line where the content goes. A failed read is the shared .sheet-alert with Retry. */
 .billing-state {
   margin: 0;
-  padding: 20px;
-  background: var(--surface);
-  border: 1px dashed var(--line);
-  color: var(--muted);
+  padding: var(--base-size-8) 0;
+  color: var(--fgColor-muted);
 }
 
 .billing-state p { margin: 0; }
-.billing-state.is-failed { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; border: 1px solid var(--b-red); background: var(--b-red-bg); color: var(--b-red); font-weight: 600; }
-.billing-state.is-failed p { flex: 1 1 16rem; }
 
-/* ------------------------------------------------------------------ status */
+/* ------------------------------------------------------------- the register */
 
-.billing-status {
-  display: inline-block;
-  padding: 1px 8px;
-  border: 1px solid currentColor;
-  border-radius: 999px;
-  font-size: 0.75rem;
-  font-weight: 700;
-  white-space: nowrap;
-}
-
-.billing-status.is-draft { color: var(--muted); background: var(--band); border-style: dashed; }
-.billing-status.is-issued { color: var(--b-green); background: var(--b-green-bg); }
-.billing-status.is-void { color: var(--b-red); background: var(--b-red-bg); letter-spacing: 0.04em; }
-.billing-replaced { display: block; margin-top: 2px; color: var(--muted); font-size: 0.78rem; }
-
-/* ------------------------------------------------------------------ tables */
-
-.billing-toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px 12px; }
+.billing-toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--base-size-8) var(--base-size-12); }
 .billing-search { flex: 0 1 18rem; width: 18rem; }
 
-.billing-table-wrap { min-width: 0; background: var(--surface); border: 1px solid var(--line); }
+/* ---------------------------------------------- the customer form, in the pane */
+
+.customer-form { display: grid; gap: var(--base-size-8); }
+
+.helper-field textarea {
+  box-sizing: border-box;
+  width: 100%;
+  padding: var(--base-size-6) var(--base-size-8);
+  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border-radius: var(--borderRadius-medium);
+  background: var(--bgColor-default);
+  color: var(--fgColor-default);
+  font: inherit;
+  font-size: var(--base-text-size-sm);
+  font-weight: var(--base-text-weight-normal);
+  resize: vertical;
+}
+
+.customer-form .helper-actions { margin-top: var(--base-size-4); }
+
+/* ---------------------------------------------------------------- settings */
+
+/* Rows of label and control under two small headings. No boxes. */
+.settings-form { display: grid; max-width: 44rem; }
+
+.settings-head {
+  margin: var(--base-size-16) 0 var(--base-size-4);
+  color: var(--fgColor-muted);
+  font-size: var(--base-text-size-xs);
+  font-weight: var(--base-text-weight-semibold);
+}
+
+.settings-head:first-child { margin-top: 0; }
+
+.settings-row {
+  display: grid;
+  grid-template-columns: minmax(8rem, 12rem) minmax(0, 1fr);
+  align-items: center;
+  gap: var(--base-size-2) var(--base-size-16);
+  min-height: var(--base-size-44);
+  padding: var(--base-size-4) 0;
+  border-bottom: var(--borderWidth-thin) solid var(--borderColor-muted);
+}
+
+.settings-label { color: var(--fgColor-default); }
+.billing-screen .settings-control input,
+.billing-screen .settings-control textarea { width: 100%; max-width: 24rem; }
+.settings-value { font-weight: var(--base-text-weight-semibold); white-space: nowrap; }
+.settings-row .settings-error { grid-column: 2; }
+
+.settings-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--base-size-8); padding-top: var(--base-size-12); }
+
+/* -------------------------------------------------------------- draft editor */
+
+.draft-editor { display: grid; gap: var(--base-size-12); min-width: 0; }
+
+.draft-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+  gap: var(--base-size-8) var(--base-size-12);
+  max-width: 44rem;
+}
+
+.draft-fields.is-stacked { grid-template-columns: minmax(0, 1fr); max-width: none; }
+.billing-field.is-tax input { width: 7rem; }
+
+/* The lines: a plain small table of flat inputs (the shared cells) with the add row at its foot. */
+.billing-table-wrap { min-width: 0; border: var(--borderWidth-thin) solid var(--borderColor-default); border-radius: var(--borderRadius-medium); }
 
 .billing-table {
   width: 100%;
   table-layout: fixed;
   border-collapse: collapse;
-  font-size: 0.9rem;
 }
 
 .billing-table caption { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 
 .billing-table th,
 .billing-table td {
-  padding: 6px 8px;
-  border-bottom: 1px solid var(--line);
+  height: calc(var(--base-size-32) + var(--base-size-4));
+  padding: var(--base-size-4) var(--base-size-8);
+  border-bottom: var(--borderWidth-thin) solid var(--borderColor-muted);
   text-align: left;
   vertical-align: middle;
   overflow-wrap: anywhere;
@@ -225,66 +297,21 @@
 .billing-table td.billing-num,
 .billing-table th.billing-num { text-align: right; overflow-wrap: normal; }
 
-.billing-table thead th { background: var(--band); color: var(--muted); font-size: 0.78rem; font-weight: 650; }
+.billing-table thead th { background: var(--bgColor-muted); color: var(--fgColor-muted); font-size: var(--base-text-size-xs); font-weight: var(--base-text-weight-semibold); }
 .billing-table tbody tr:last-child > * { border-bottom: 0; }
-
-.invoice-register .col-number { width: 8.5rem; }
-.invoice-register .col-date { width: 7rem; }
-.invoice-register .col-for { width: 9rem; }
-.invoice-register .col-total { width: 8.5rem; }
-.invoice-register .col-status { width: 9.5rem; }
-.invoice-register .col-number a { color: var(--ink); font-weight: 650; }
-.invoice-register tr.is-void .col-number a,
-.invoice-register tr.is-void .col-total { color: var(--muted); text-decoration-line: line-through; }
-.invoice-register tr.is-void .col-number a { text-decoration-line: underline line-through; }
-.invoice-register tr.is-draft .col-number a { color: var(--muted); font-weight: 500; }
-
-.customer-table .col-name { width: 30%; }
-.customer-table .col-phone { width: 9.5rem; }
-.customer-table .col-edit { width: 5rem; text-align: right; }
-.customer-table .billing-sub { display: block; color: var(--muted); font-size: 0.8rem; }
-.billing-address { white-space: pre-line; }
-.customer-table tr.is-editing td { background: var(--band); }
-
-.customer-form,
-.settings-form .billing-group {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px 12px;
-  align-items: start;
-}
-
-.customer-form .is-wide,
-.settings-form .is-wide { grid-column: 1 / -1; }
-
-.settings-form { display: grid; gap: 16px; max-width: 48rem; }
-.settings-form .billing-group { margin: 0; padding: 12px; border: 1px solid var(--line); background: var(--surface); }
-.settings-form legend { padding: 0 4px; font-weight: 650; font-size: 0.9rem; }
-
-/* -------------------------------------------------------------- draft editor */
-
-.draft-editor { display: grid; gap: 12px; min-width: 0; }
-
-.draft-fields {
-  display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
-  gap: 10px 12px;
-  max-width: 44rem;
-}
-
-.draft-fields.is-stacked { grid-template-columns: minmax(0, 1fr); max-width: none; }
-.billing-field.is-tax input { width: 7rem; }
 
 .draft-lines .col-amount { width: 9rem; }
 .draft-lines .col-remove { width: 6.5rem; text-align: right; }
-.draft-lines input { width: 100%; }
-.draft-lines .col-amount input { text-align: right; }
-.draft-lines .add-line-row td { background: var(--band); }
+.draft-lines .add-line-row td { background: var(--bgColor-muted); }
+
+/* The add row's boxes show even at rest, so the empty row reads as a place to type. */
+.draft-lines .add-line-row .cell-edit input { border-color: var(--borderColor-default); background: var(--bgColor-default); }
+.draft-lines .cell-message { margin-top: var(--base-size-2); }
 
 .draft-lower {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(16rem, 20rem);
-  gap: 16px 24px;
+  gap: var(--base-size-16) var(--base-size-24);
   align-items: start;
 }
 
@@ -292,12 +319,8 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px 12px;
-  padding-top: 12px;
-  border-top: 1px solid var(--line);
+  gap: var(--base-size-8) var(--base-size-12);
 }
-
-.draft-actions .draft-delete { margin-left: auto; }
 
 /* ------------------------------------------------------------- invoice face */
 
@@ -422,64 +445,26 @@
 
 @media screen and (max-width: 900px) {
   .draft-lower { grid-template-columns: minmax(0, 1fr); }
-  .customer-form,
-  .settings-form .billing-group { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media screen and (max-width: 600px) {
+  .settings-row { grid-template-columns: minmax(0, 1fr); }
+  .settings-row .settings-error { grid-column: 1; }
 }
 
 @media screen and (max-width: 700px) {
   .billing-search { flex: 1 1 100%; width: 100%; }
-  .billing-screen input,
-  .billing-screen select,
-  .billing-screen textarea,
-  .billing-button,
-  .billing-tab { min-height: 44px; }
-  .draft-fields,
-  .customer-form,
-  .settings-form .billing-group { grid-template-columns: minmax(0, 1fr); }
-
-  /* Invoices: each row stacks to two lines, number and status, then customer and total. */
-  .invoice-register thead { display: none; }
-  .invoice-register,
-  .invoice-register tbody { display: block; width: 100%; }
-  .invoice-register tr.register-row {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    grid-template-areas: "number status" "customer total";
-    gap: 2px 12px;
-    padding: 8px 10px;
-    border-bottom: 1px solid var(--line);
-  }
-  .invoice-register tr.register-row:last-child { border-bottom: 0; }
-  .invoice-register tr.register-row > td { display: block; width: auto; padding: 0; border: 0; }
-  .invoice-register .col-number { grid-area: number; }
-  .invoice-register .col-status { grid-area: status; text-align: right; }
-  .invoice-register .col-customer { grid-area: customer; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .invoice-register .col-total { grid-area: total; }
-  .invoice-register .col-date,
-  .invoice-register .col-for { display: none !important; }
-  .invoice-register .billing-replaced { display: inline; margin-left: 6px; }
-
-  /* Customers: name with email, then phone and address under it. */
-  .customer-table thead { display: none; }
-  .customer-table,
-  .customer-table tbody { display: block; width: 100%; }
-  .customer-table tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; padding: 8px 10px; border-bottom: 1px solid var(--line); }
-  .customer-table tr > td { display: block; width: auto !important; padding: 0; border: 0; }
-  .customer-table .col-name { grid-column: 1; }
-  .customer-table .col-edit { grid-column: 2; grid-row: 1 / span 3; align-self: start; }
-  .customer-table .col-phone,
-  .customer-table .col-address { grid-column: 1; color: var(--muted); font-size: 0.85rem; }
-  .customer-table tr.is-editing { display: block; }
+  .billing-tab { min-height: var(--base-size-44); }
+  .draft-fields { grid-template-columns: minmax(0, 1fr); }
 
   /* Draft lines: description across, then amount and Remove. */
   .draft-lines thead { display: none; }
   .draft-lines,
   .draft-lines tbody { display: block; width: 100%; }
-  .draft-lines tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 8px; padding: 8px; border-bottom: 1px solid var(--line); }
-  .draft-lines tr > td { display: block; width: auto !important; padding: 0; border: 0; }
+  .draft-lines tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--base-size-4) var(--base-size-8); padding: var(--base-size-8); border-bottom: var(--borderWidth-thin) solid var(--borderColor-muted); }
+  .draft-lines tr:last-child { border-bottom: 0; }
+  .draft-lines tr > td { display: block; width: auto !important; height: auto; padding: 0; border: 0; }
   .draft-lines .col-description { grid-column: 1 / -1; }
-
-  .draft-actions .draft-delete { margin-left: 0; }
 
   .invoice-face { min-height: 0; padding: 16px; font-size: 0.85rem; }
   .invoice-face-head { grid-template-columns: minmax(0, 1fr); }

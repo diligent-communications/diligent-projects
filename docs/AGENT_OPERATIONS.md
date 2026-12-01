@@ -195,7 +195,7 @@ Billing is Projects-wide, not per job: one invoice number series, Billing custom
 | `billing.list_customers` | read | Billing: Customers; the Customer picker on a draft; the Bill to picker in Draws | `POST /api/operations/billing.list_customers` | `projects billing.list_customers` | `billing_list_customers` |
 | `billing.get_customer` | read | Billing: Customers | `POST /api/operations/billing.get_customer` | `projects billing.get_customer` | `billing_get_customer` |
 | `billing.create_customer` | write | Billing: Customers, New customer; New customer… on a draft | `POST /api/operations/billing.create_customer` | `projects billing.create_customer` | `billing_create_customer` |
-| `billing.update_customer` | write | Billing: Customers, edit in place | `POST /api/operations/billing.update_customer` | `projects billing.update_customer` | `billing_update_customer` |
+| `billing.update_customer` | write | Billing: Customers, a row's name opens it in the helper pane, then Save | `POST /api/operations/billing.update_customer` | `projects billing.update_customer` | `billing_update_customer` |
 | `billing.list_invoices` | read | Billing: Invoices (`#/billing`); the Bill to default in Draws | `POST /api/operations/billing.list_invoices` | `projects billing.list_invoices` | `billing_list_invoices` |
 | `billing.get_invoice` | read | Billing: Invoice (`#/billing/invoice/<id>`) | `POST /api/operations/billing.get_invoice` | `projects billing.get_invoice` | `billing_get_invoice` |
 | `billing.create_invoice` | write | Billing: New invoice; a void standalone invoice: Create corrected invoice | `POST /api/operations/billing.create_invoice` | `projects billing.create_invoice` | `billing_create_invoice` |

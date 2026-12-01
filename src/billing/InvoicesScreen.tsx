@@ -61,6 +61,7 @@ export function InvoicesScreen({ send }: { send: BillingWriter }) {
       <ReadGate
         state={state}
         onRetry={reload}
+        what="the invoices"
         loading="Loading invoices…"
         isEmpty={(value) => value.invoices.length === 0}
         empty={<p>No invoices yet.</p>}
