@@ -1,3 +1,4 @@
+import { contractOpensBilling, type ContractAcceptance } from './contract.ts';
 import {
   applyBps,
   checkedAdd,
@@ -300,11 +301,23 @@ export function drawTotals(book: DrawBook, drawId: string): DrawTotals {
   };
 }
 
+/** An unlock leaves the latest acceptance in force for billing. Older books may have no recorded revision. */
+export function recordedContractAcceptance(book: DrawBook): ContractAcceptance {
+  const accepted = book.estimateHistory?.slice().reverse().find((event) => event.kind === 'accepted');
+  const acceptedRevision = accepted?.estimateRevision ?? null;
+  return {
+    acceptedRevision,
+    packetDigest: book.acceptedPackets?.slice().reverse().find((entry) => entry.estimateRevision === acceptedRevision)?.packet.digest ?? null,
+    locked: book.estimateHistory?.at(-1)?.kind === 'accepted',
+  };
+}
+
 /** Everything that stops a draft from being issued right now. Empty means it can be issued. */
 export function issueBlockers(book: DrawBook, drawId: string): string[] {
   const draw = findDraw(book, drawId);
   if (draw.status === 'issued') return ['draw_already_issued'];
   const blockers: string[] = [];
+  if (!contractOpensBilling(book, recordedContractAcceptance(book))) blockers.push('contract_not_signed');
   if (draw.taxRateBps == null) blockers.push('tax_rate_missing');
   if (drawTotals(book, drawId).subtotalCents === 0) blockers.push('draw_empty');
   const billedEntries = draw.entries.filter((entry) => entry.currentCents > 0);

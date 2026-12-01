@@ -192,6 +192,16 @@ export type DrawBook = {
   /** Books written before the change-order register can omit it. */
   changeOrders?: ChangeOrder[];
   estimateHistory?: EstimateLockEvent[];
+  acceptedPackets?: {
+    estimateRevision: number;
+    acceptedAt: string;
+    packet: Omit<import('../jobs/packet.ts').Packet, 'contract'> & {
+      digest: string;
+      contract: Omit<NonNullable<import('../jobs/packet.ts').Packet['contract']>, 'terms'> & {
+        terms: { pricing: DrawPricing; costPlusLines: { lineId: string; label: string; markupBps: number | null }[]; contingencyCents: number | null };
+      };
+    };
+  }[];
   contract?: { signings: ContractSigning[] };
 };
 
@@ -455,7 +465,7 @@ const messages: Record<string, string> = {
   approval_name_required: 'Enter the name of the customer who approved the change order.',
   approval_date_invalid: 'Enter a real approval date that is today or earlier.',
   contract_already_signed: 'This accepted contract is already recorded as signed.',
-  contract_not_signed: 'This accepted contract has no live signing.',
+  contract_not_signed: 'Record the contract as signed before issuing this Draw.',
   contract_document_exists: 'This signing already has a copy attached.',
   estimate_unlocked: 'Accept and lock the estimate before recording the signing.',
   signer_name_required: 'Enter the name of the customer who signed, up to 200 characters.',

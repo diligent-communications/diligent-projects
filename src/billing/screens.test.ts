@@ -307,6 +307,7 @@ for (const { change, unsent } of invoiceRefreshCases) {
     const started = call('estimate.start', { jobId, baseRevision: 1, requestId: 'start' });
     const priced = call('estimate.set_quantity', { jobId, baseRevision: started.revision, requestId: 'price', lineId: 'exterior-doors', quantity: 3 });
     let { revision } = call('estimate.accept', { jobId, estimateRevision: priced.revision, requestId: 'accept' });
+    ({ revision } = call('contract.record_signed', { jobId, baseRevision: revision, requestId: 'sign', signedBy: 'Synthetic Customer', signedOn: '2020-01-01' }));
     function write(name: string, requestId: string, fields: Record<string, unknown>) {
       ({ revision } = call(name, { jobId, baseRevision: revision, requestId, ...fields }));
     }

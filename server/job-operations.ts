@@ -1,3 +1,5 @@
+import { liveContractSigning } from '../src/draws/contract.ts';
+import { recordedContractAcceptance } from '../src/draws/engine.ts';
 import type { JobListEntry } from '../src/jobs/list.ts';
 import type { Workflow } from './catalog.ts';
 import { drawsStoreFor } from './draws-store.ts';
@@ -9,7 +11,7 @@ export const jobWorkflow: Workflow = {
     name: 'job.list',
     tool: 'job_list',
     title: 'List jobs',
-    description: 'List every saved job with its customer, site and stage. An estimate with a Draw book is accepted.',
+    description: 'List every saved job with its customer, site and stage: Prospect, Accepted or Signed.',
     access: 'read',
     revisioned: false,
     idempotent: true,
@@ -19,11 +21,14 @@ export const jobWorkflow: Workflow = {
     appRoutes: [],
     input: { properties: {}, required: [] },
     run({ store }) {
-      const accepted = new Set(drawsStoreFor(store).jobIds());
-      const jobs: JobListEntry[] = store.listJobs().map((job) => ({
-        ...job,
-        stage: accepted.has(job.jobId) ? 'accepted' : 'prospect',
-      }));
+      const draws = drawsStoreFor(store);
+      const accepted = new Set(draws.jobIds());
+      const jobs = store.listJobs().map((job): JobListEntry => {
+        if (!accepted.has(job.jobId)) return { ...job, stage: 'prospect' };
+        const book = draws.read(job.jobId)?.book;
+        const signed = book && liveContractSigning(book, recordedContractAcceptance(book));
+        return { ...job, stage: signed ? 'signed' : 'accepted' };
+      });
       return { jobs };
     },
   }],

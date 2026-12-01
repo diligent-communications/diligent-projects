@@ -316,7 +316,8 @@ test('the full run: standalone and Draw invoices across the app transport, the r
     if (standing.kind !== 'accepted') assert.fail('the app found no Draw book');
     const line = standing.state.book.lines.find((item) => item.approvedCents >= 200_000);
     assert.ok(line, 'a line with an amount to bill');
-    let drawsRevision = ok(await mcp('draws.create_draft', { jobId, baseRevision: standing.state.revision, requestId: 'run-draft-1', drawId: 'draw-1' })).revision;
+    let drawsRevision = ok(await cli('contract.record_signed', { jobId, baseRevision: standing.state.revision, requestId: 'run-sign', signedBy: 'Synthetic Customer', signedOn: '2020-01-01' })).revision;
+    drawsRevision = ok(await mcp('draws.create_draft', { jobId, baseRevision: drawsRevision, requestId: 'run-draft-1', drawId: 'draw-1' })).revision;
     drawsRevision = ok(await cli('draws.set_line_amount', { jobId, baseRevision: drawsRevision, requestId: 'run-amount', drawId: 'draw-1', lineId: line.lineId, currentCents: 100_000 })).revision;
     drawsRevision = ok(await mcp('draws.add_contingency_row', { jobId, baseRevision: drawsRevision, requestId: 'run-overage', drawId: 'draw-1', row: { rowId: 'c1', description: 'Synthetic overage', amountCents: 20_000, attributedLineId: line.lineId, costCode: null } })).revision;
     drawsRevision = ok(await cli('draws.set_tax_rate', { jobId, baseRevision: drawsRevision, requestId: 'run-draw-tax', drawId: 'draw-1', taxRateBps: 825 })).revision;

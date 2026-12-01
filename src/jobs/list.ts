@@ -4,7 +4,7 @@ export type JobListEntry = {
   jobId: string;
   customerName: string | null;
   siteLabel: string | null;
-  stage: 'prospect' | 'accepted' | null;
+  stage: 'prospect' | 'accepted' | 'signed' | null;
 };
 
 /** The Jobs grid and the agent tools read the same catalog operation. Null leaves the last good list in place. */

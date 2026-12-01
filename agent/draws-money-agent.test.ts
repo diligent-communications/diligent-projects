@@ -100,7 +100,9 @@ test('the mixed money run issues both waivers and reissues the Final Draw under 
       ['materials', 22_000, 'cost_plus'], ['carpet', 0, 'fixed_price'], ['exterior-doors', 495_000, 'fixed_price'],
     ]);
     assert.equal(accepted.book.contingency.fundedCents, 50_000);
-    let revision = accepted.revision;
+    let revision = ok<Write>(await cli('contract.record_signed', {
+      jobId, baseRevision: accepted.revision, requestId: 'sign', signedBy: 'Synthetic Customer', signedOn: '2020-01-01',
+    })).revision;
     const request = (requestId: string, fields: Record<string, unknown>) => ({ jobId, baseRevision: revision, requestId, ...fields });
     const write = async <T extends Write = Write>(call: Call, name: string, requestId: string, fields: Record<string, unknown>) => {
       const answer = ok<T>(await call(`draws.${name}`, request(requestId, fields)));
