@@ -18,12 +18,12 @@ import { trailingRequestId } from './mcp-stdio.ts';
 import { createJobStore } from '../server/job-store.ts';
 import { handleApi } from '../server/local-api.ts';
 import { estimateOperations, operations, type OperationAnswer } from '../server/operations.ts';
-import { deriveDraft, type EstimateTemplate } from '../src/estimate/model.ts';
+import { deriveDraft, setQuantity, type EstimateTemplate } from '../src/estimate/model.ts';
 import { putProposalRow, setProposalPlans } from '../src/estimate/proposal.ts';
 import { readJobs } from '../src/jobs/list.ts';
 import { createMemoryStore } from '../src/jobs/memory-store.ts';
 import { pinSavedRevision } from '../src/jobs/packet.ts';
-import { saveStatusText, withLocalSnapshot, type Actor, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
+import { keepBrowserCopy, keepTabCopy, saveStatusText, useOtherCopy, useOtherTab, withLocalSnapshot, type Actor, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
 import { flushJob, persistRecord, refreshFromApi, removeSavedDocument, resetSyncForTests, useJobStorage } from '../src/jobs/sync.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -507,6 +507,57 @@ test('the app\'s saved copy picks up an agent\'s writes, and its saved-revision 
     assert.equal(conflicted?.conflict?.serverRevision, 5);
     assert.equal(conflicted?.conflict?.serverSnapshot.customerName, 'Agent Customer');
     assert.equal(conflicted?.snapshot.customerPhone, '555-0199');
+  } finally {
+    app.restore();
+    await api.close();
+  }
+});
+
+test('keeping estimate edits after a browser or tab conflict also saves the proposal from the other copy', async () => {
+  const api = await startApi();
+  const app = appAgainst(api.api);
+  try {
+    for (const mode of ['browser', 'tab'] as const) {
+      const jobId = `SYN-PROPOSAL-KEEP-${mode}`;
+      const agentCall = (operation: string, input: Record<string, unknown>) =>
+        callOperation(api.api, operation, { jobId, ...input }, { kind: 'agent' });
+      await app.memory.store.saveRecord(newAppRecord(jobId), 'sync');
+      await flushJob(jobId);
+      const started = await appEdit(app.memory, jobId, (snapshot) => ({ ...snapshot, draft: deriveDraft(template, jobId) }));
+      assert.ok(started?.snapshot.draft);
+      const edited = withLocalSnapshot(started, {
+        ...started.snapshot,
+        draft: setQuantity(started.snapshot.draft, 'exterior-doors', 4),
+      });
+      assert.equal(edited.snapshot.draft?.proposal, undefined);
+
+      const documentId = 'doc-proposal-plan';
+      ok(await agentCall('document.attach', { baseRevision: 2, requestId: 'attach', documentId, name: 'synthetic-plan.txt', bytesBase64: planBytes.toString('base64') }));
+      ok(await agentCall('proposal.put_row', { baseRevision: 3, requestId: 'permit', list: 'owner_paid', rowId: 'permit', text: 'Building permit', costCents: 50000 }));
+      const saved = ok(await agentCall('proposal.set_plans', { baseRevision: 4, requestId: 'select-plan', plans: { documentIds: [documentId] } })).snapshot as JobSnapshot;
+
+      if (mode === 'tab') assert.equal((await refreshFromApi(jobId)).status, 'refreshed');
+      const attempted = await persistRecord(edited);
+      const conflicted = mode === 'tab' ? attempted : await flushJob(jobId);
+      assert.ok(mode === 'tab' ? conflicted?.tabNotice : conflicted?.conflict);
+      assert.ok(conflicted);
+      const other = mode === 'tab' ? useOtherTab(conflicted, await app.memory.store.loadRecord(jobId)) : useOtherCopy(conflicted);
+      assert.deepEqual(other.snapshot, saved);
+
+      const keep = mode === 'tab' ? keepTabCopy : keepBrowserCopy;
+      const ownProposal = putProposalRow(edited.snapshot.draft!, 'specifications', 'finish', 'Keep this finish.');
+      assert.deepEqual(keep({ ...conflicted, snapshot: { ...conflicted.snapshot, draft: ownProposal } }).snapshot.draft?.proposal, ownProposal.proposal);
+
+      assert.equal((await persistRecord(keep(conflicted), 'resolution')).stored, true);
+      const synced = await flushJob(jobId);
+      const job = api.store.readJob(jobId);
+      assert.equal(synced?.saveState, 'synced');
+      assert.equal(synced?.pending, null);
+      assert.equal(job?.revision, 6);
+      assert.deepEqual(job?.snapshot.draft?.lines, edited.snapshot.draft?.lines);
+      assert.deepEqual(job?.snapshot.draft?.proposal, saved.draft?.proposal);
+      assert.deepEqual(job?.snapshot.documents, saved.documents);
+    }
   } finally {
     app.restore();
     await api.close();

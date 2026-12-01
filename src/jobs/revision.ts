@@ -228,6 +228,24 @@ export function adoptOrConflict(local: LocalRecord, server: { revision: number; 
   };
 }
 
+/** A kept snapshot must carry any saved estimate or proposal that this device never had. */
+function keepEstimateContent(snapshot: JobSnapshot, compared?: JobSnapshot): JobSnapshot {
+  const { draft } = snapshot;
+  if (!compared?.draft || draft?.proposal) return snapshot;
+  const { proposal } = compared.draft;
+  if (draft && !proposal) return snapshot;
+
+  // A carried proposal must still be able to reference each of its plans.
+  const planIds = new Set(proposal?.planDocumentIds);
+  const missingPlans = compared.documents.filter((document) =>
+    planIds.has(document.id) && !snapshot.documents.some((local) => local.id === document.id));
+  return {
+    ...snapshot,
+    draft: draft && proposal ? { ...draft, proposal: structuredClone(proposal) } : structuredClone(compared.draft),
+    documents: missingPlans.length ? [...snapshot.documents, ...missingPlans] : snapshot.documents,
+  };
+}
+
 export function keepTabCopy(record: LocalRecord): LocalRecord {
   if (!record.tabNotice) return keepBrowserCopy(record);
   const compared = record.tabNotice.localRevision;
@@ -235,12 +253,7 @@ export function keepTabCopy(record: LocalRecord): LocalRecord {
   // A later API revision still conflicts when this copy is sent.
   const comparedBase = record.tabNotice.baseRevision ?? null;
   const baseRevision = comparedBase != null && comparedBase > (record.baseRevision ?? -1) ? comparedBase : record.baseRevision;
-  // As with keepBrowserCopy: a saved estimate cannot be removed by a sync, so a tab copy that never started one keeps
-  // the estimate the compared copy already has, alongside this tab's details and documents.
-  const comparedDraft = record.tabNotice.snapshot.draft;
-  const snapshot = record.snapshot.draft === null && comparedDraft !== null
-    ? { ...record.snapshot, draft: structuredClone(comparedDraft) }
-    : record.snapshot;
+  const snapshot = keepEstimateContent(record.snapshot, record.tabNotice.snapshot);
   return {
     ...record,
     snapshot,
@@ -263,12 +276,7 @@ export function keepBrowserCopy(record: LocalRecord): LocalRecord {
   if (!record.conflict && !record.tabNotice) return record;
   const baseRevision = record.conflict?.serverRevision ?? record.baseRevision;
   const submitted = record.pending?.submitted === true;
-  // A saved estimate cannot be removed by a sync, so a browser copy that never started one keeps the estimate
-  // the API copy already has, alongside this browser's details and documents.
-  const serverDraft = record.conflict?.serverSnapshot.draft ?? null;
-  const snapshot = record.snapshot.draft === null && serverDraft !== null
-    ? { ...record.snapshot, draft: structuredClone(serverDraft) }
-    : record.snapshot;
+  const snapshot = keepEstimateContent(record.snapshot, record.conflict?.serverSnapshot);
   return {
     ...record,
     snapshot,
