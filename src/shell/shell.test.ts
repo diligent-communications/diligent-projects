@@ -10,7 +10,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
 import { jobTabs, navModel } from './nav.ts';
-import { billingViewFromParts, routeFromHash, type Route } from './routes.ts';
+import { billingViewFromParts, jobHref, routeFromHash, type Route } from './routes.ts';
 import { drawsStatus, estimateStatus, invoiceDraftStatus, removeStatusItem, scheduleStatus, setStatusItem, setTabCount, statusItems, subscribeStatus, tabCounts } from './status.ts';
 import type { LocalRecord } from '../jobs/revision.ts';
 import type { LocalSchedule } from '../schedule/offline-draft.ts';
@@ -39,19 +39,22 @@ async function load<T>(path: string): Promise<T> {
 }
 
 test('every route keeps its address', () => {
-  assert.deepEqual(routeFromHash('', jobId), { name: 'home' });
-  assert.deepEqual(routeFromHash('#/', jobId), { name: 'home' });
-  assert.deepEqual(routeFromHash('#/job/SYN-JOB-1', jobId), { name: 'job' });
-  assert.deepEqual(routeFromHash('#/job/SYN-JOB-1/estimate', jobId), { name: 'estimate' });
-  assert.deepEqual(routeFromHash('#/job/SYN-JOB-1/preview', jobId), { name: 'preview' });
-  assert.deepEqual(routeFromHash('#/job/SYN-JOB-1/schedule', jobId), { name: 'schedule' });
-  assert.deepEqual(routeFromHash('#/job/SYN-JOB-1/draws', jobId), { name: 'draws', drawId: null });
-  assert.deepEqual(routeFromHash('#/job/SYN-JOB-1/draws/d%202', jobId), { name: 'draws', drawId: 'd 2' });
-  assert.deepEqual(routeFromHash('#/job/OTHER/estimate', jobId), { name: 'home' }, 'another job is not open here');
-  assert.deepEqual(routeFromHash('#/billing', jobId), { name: 'billing', view: { name: 'invoices' } });
-  assert.deepEqual(routeFromHash('#/billing/invoice/inv%2F1', jobId), { name: 'billing', view: { name: 'invoice', invoiceId: 'inv/1' } });
-  assert.deepEqual(routeFromHash('#/billing/customers', jobId), { name: 'billing', view: { name: 'customers' } });
-  assert.deepEqual(routeFromHash('#/billing/settings', jobId), { name: 'billing', view: { name: 'settings' } });
+  assert.deepEqual(routeFromHash(''), { name: 'home' });
+  assert.deepEqual(routeFromHash('#/'), { name: 'home' });
+  assert.deepEqual(routeFromHash('#/job/SYN-JOB-1'), { name: 'job', jobId });
+  assert.deepEqual(routeFromHash('#/job/SYN-JOB-1/estimate'), { name: 'estimate', jobId });
+  assert.deepEqual(routeFromHash('#/job/SYN-JOB-1/preview'), { name: 'preview', jobId });
+  assert.deepEqual(routeFromHash('#/job/SYN-JOB-1/schedule'), { name: 'schedule', jobId });
+  assert.deepEqual(routeFromHash('#/job/SYN-JOB-1/draws'), { name: 'draws', jobId, drawId: null });
+  assert.deepEqual(routeFromHash('#/job/SYN-JOB-1/draws/d%202'), { name: 'draws', jobId, drawId: 'd 2' });
+  assert.deepEqual(routeFromHash(jobHref('SYN-JOB-2', 'estimate')), { name: 'estimate', jobId: 'SYN-JOB-2' });
+  assert.deepEqual(routeFromHash('#/job/SYN-JOB-2/draws/draw-1'), { name: 'draws', jobId: 'SYN-JOB-2', drawId: 'draw-1' });
+  assert.deepEqual(routeFromHash('#/unknown'), { name: 'home' });
+  assert.deepEqual(routeFromHash('#/job'), { name: 'home' });
+  assert.deepEqual(routeFromHash('#/billing'), { name: 'billing', view: { name: 'invoices' } });
+  assert.deepEqual(routeFromHash('#/billing/invoice/inv%2F1'), { name: 'billing', view: { name: 'invoice', invoiceId: 'inv/1' } });
+  assert.deepEqual(routeFromHash('#/billing/customers'), { name: 'billing', view: { name: 'customers' } });
+  assert.deepEqual(routeFromHash('#/billing/settings'), { name: 'billing', view: { name: 'settings' } });
   assert.equal(billingViewFromParts(['job']), null);
 });
 
@@ -60,7 +63,7 @@ const current = (entries: { key: string; current: boolean }[]) => entries.filter
 
 test('the sidebar holds Jobs, then Invoices and Customers under Billing, and Settings at the foot', () => {
   const prospect = { hasEstimate: false, accepted: false };
-  for (const route of [{ name: 'home' }, { name: 'estimate' }, { name: 'billing', view: { name: 'customers' } }] as Route[]) {
+  for (const route of [{ name: 'home' }, { name: 'estimate', jobId }, { name: 'billing', view: { name: 'customers' } }] as Route[]) {
     const nav = navModel(route, jobId, prospect, 1);
     assert.deepEqual(nav.sections.map((section) => section.heading), [null, 'Billing']);
     assert.deepEqual(nav.sections.map((section) => keys(section.entries)), [['jobs'], ['invoices', 'customers']]);
@@ -69,24 +72,24 @@ test('the sidebar holds Jobs, then Invoices and Customers under Billing, and Set
   assert.equal(navModel({ name: 'home' }, jobId, prospect, 1).sections[0]?.entries[0]?.count, 1, 'Jobs carries its count');
   assert.deepEqual(current(navModel({ name: 'billing', view: { name: 'invoice', invoiceId: 'i' } }, jobId, prospect, 1).sections[1]!.entries), ['invoices'], 'an invoice is under Invoices');
   assert.deepEqual(current(navModel({ name: 'billing', view: { name: 'settings' } }, jobId, prospect, 1).foot), ['settings']);
-  assert.deepEqual(current(navModel({ name: 'schedule' }, jobId, prospect, 1).sections[0]!.entries), ['jobs'], 'inside a job, Jobs is where you are');
+  assert.deepEqual(current(navModel({ name: 'schedule', jobId }, jobId, prospect, 1).sections[0]!.entries), ['jobs'], 'inside a job, Jobs is where you are');
 });
 
 test("a job's parts are tabs; one that cannot open yet is muted, and Schedule carries its count", () => {
   assert.equal(navModel({ name: 'home' }, jobId, { hasEstimate: true, accepted: true }, 1).jobTabs, null, 'no tabs outside a job');
   assert.equal(navModel({ name: 'billing', view: { name: 'invoices' } }, jobId, { hasEstimate: true, accepted: true }, 1).jobTabs, null);
 
-  const fresh = jobTabs({ name: 'job' }, jobId, { hasEstimate: false, accepted: false });
+  const fresh = jobTabs({ name: 'job', jobId }, jobId, { hasEstimate: false, accepted: false });
   assert.deepEqual(keys(fresh), ['job', 'estimate', 'preview', 'schedule', 'draws']);
   assert.deepEqual(fresh.map((tab) => tab.href), ['#/job/SYN-JOB-1', null, null, '#/job/SYN-JOB-1/schedule', null]);
   assert.deepEqual(current(fresh), ['job']);
   assert.equal(fresh.find((tab) => tab.key === 'schedule')?.count, undefined, 'no count before the schedule is read');
 
-  const estimating = jobTabs({ name: 'estimate' }, jobId, { hasEstimate: true, accepted: false, toConfirm: 3 });
+  const estimating = jobTabs({ name: 'estimate', jobId }, jobId, { hasEstimate: true, accepted: false, toConfirm: 3 });
   assert.deepEqual(estimating.map((tab) => tab.href), ['#/job/SYN-JOB-1', '#/job/SYN-JOB-1/estimate', '#/job/SYN-JOB-1/preview', '#/job/SYN-JOB-1/schedule', null]);
   assert.equal(estimating.find((tab) => tab.key === 'schedule')?.count, 3);
 
-  const accepted = jobTabs({ name: 'draws', drawId: 'd1' }, jobId, { hasEstimate: true, accepted: true, toConfirm: 0 });
+  const accepted = jobTabs({ name: 'draws', jobId, drawId: 'd1' }, jobId, { hasEstimate: true, accepted: true, toConfirm: 0 });
   assert.equal(accepted.find((tab) => tab.key === 'draws')?.href, '#/job/SYN-JOB-1/draws');
   assert.deepEqual(current(accepted), ['draws']);
   assert.equal(accepted.find((tab) => tab.key === 'schedule')?.count, 0);
@@ -181,17 +184,24 @@ test('the shell draws the navigation, one header line, the job tabs, the helper 
   const { AppShell } = await load<ShellModule>('/src/shell/AppShell.tsx');
   const status = await load<StatusModule>('/src/shell/status.ts');
   status.setStatusItem({ key: 'estimate', name: 'Estimate', short: 'Waiting to send', detail: 'The local API is unreachable.', tone: 'attention', state: 'offline' });
-  const html = renderToStaticMarkup(createElement(AppShell, {
-    route: { name: 'estimate' },
-    jobId,
-    stage: { hasEstimate: true, accepted: false, toConfirm: 2 },
-    jobCount: 1,
-    title: jobId,
+  const otherJob = 'SYN-JOB-2';
+  status.setTabCount(`schedule:${jobId}`, 2);
+  status.setTabCount(`schedule:${otherJob}`, 5);
+  const render = (id: string) => renderToStaticMarkup(createElement(AppShell, {
+    route: { name: 'estimate', jobId: id },
+    jobId: id,
+    stage: { hasEstimate: true, accepted: false },
+    jobCount: 2,
+    title: id,
     meta: 'Sample Customer',
     actions: createElement('button', { type: 'button', className: 'button' }, 'Preview this saved revision'),
     children: createElement('p', null, 'sheet'),
   }));
+  const html = render(jobId);
+  const other = render(otherJob);
   status.removeStatusItem('estimate');
+  status.setTabCount(`schedule:${jobId}`, null);
+  status.setTabCount(`schedule:${otherJob}`, null);
   assert.equal((html.match(/<header class="view-head">/g) ?? []).length, 1, 'one header line');
   assert.match(html, /<nav class="nav" aria-label="Main">/);
   assert.match(html, /<a class="back" href="#\/">/, 'a way back to Jobs');
@@ -201,6 +211,7 @@ test('the shell draws the navigation, one header line, the job tabs, the helper 
   assert.match(html, /<a class="job-tab" href="#\/job\/SYN-JOB-1\/estimate" aria-current="page" data-nav="estimate">/);
   assert.match(html, /<span class="job-tab is-muted" aria-disabled="true" data-nav="draws">/, 'Draws is muted before acceptance');
   assert.match(html, /data-nav="schedule">[\s\S]*?<span class="count">2<\/span>/);
+  assert.match(other, /href="#\/job\/SYN-JOB-2\/schedule"[^>]*data-nav="schedule">[\s\S]*?<span class="count">5<\/span>/);
   assert.match(html, /<aside class="helper-pane" aria-label="Helper" hidden=""><\/aside>/, 'the helper pane slot is there, empty');
   assert.match(html, /<footer class="status-bar" aria-label="Status">/);
   assert.match(html, /class="status-item status-attention"[^>]*data-status-item="estimate" data-save-state="offline"/);

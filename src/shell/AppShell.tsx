@@ -31,7 +31,7 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
   children: ReactNode;
 }) {
   const counts = useTabCounts();
-  const nav = navModel(route, jobId, { ...stage, toConfirm: stage.toConfirm ?? counts.schedule ?? null }, jobCount);
+  const nav = navModel(route, jobId, { ...stage, toConfirm: stage.toConfirm ?? counts[`schedule:${jobId}`] ?? null }, jobCount);
   const [slot, setSlot] = useState<HTMLElement | null>(null);
   const [pane, setPane] = useState<HTMLElement | null>(null);
   const [paneOpen, setPaneOpen] = useState(false);

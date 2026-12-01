@@ -1,13 +1,14 @@
-import { useEffect, useRef, useState, type ChangeEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type ReactNode } from 'react';
 import templateData from '../estimate/template.json';
 import { deriveDraft, freezeTemplate, type EstimateDraft, type EstimateTemplate } from '../estimate/model';
 import { noPendingEstimateEdits, pendingEditsBlockPreview, prunePendingEdits, type PendingEstimateEdits } from '../estimate/quantity-input';
-import { listJobIds, loadFile, loadRecord, saveFile } from '../jobs/browser-store';
+import { listJobRecords, loadFile, loadRecord, saveFile } from '../jobs/browser-store';
+import { readJobs, visibleJobs, type JobListEntry } from '../jobs/list';
 import { documentSizeError, isMediaType, maxDetailLength } from '../jobs/limits';
 import { reconcileSyncResult, recordAfterApiRefresh, recordAfterOnline, recordAfterOpenSave, recordAfterTabBroadcast, recordForOpenJob } from '../jobs/reconcile';
-import { adoptLatestApiCopy, documentRemovalResult, fetchServerDocument, flushJob, persistRecord, recordNeedsSync, refreshFromApi, removeSavedDocument, sha256Bytes } from '../jobs/sync';
+import { adoptLatestApiCopy, broadcastStored, documentRemovalResult, fetchServerDocument, flushJob, jobBroadcastName, loadApiJob, persistRecord, recordNeedsSync, refreshFromApi, removeSavedDocument, sha256Bytes } from '../jobs/sync';
 import { canPinPreview, detailsReady, pinSavedRevision, previewStatusText } from '../jobs/packet';
-import { draftStatusText, keepBrowserCopy, keepTabCopy, recoveryPanel, screenStatusText, shouldLoadBroadcast, showLocalApiRetry, snapshotDifferences, tabNoticeFor, useOtherTab, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
+import { keepBrowserCopy, keepTabCopy, recoveryPanel, shouldLoadBroadcast, snapshotDifferences, tabNoticeFor, useOtherTab, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
 import { canonicalJson } from '../jobs/revision';
 import { EstimateScreen } from './EstimateScreen';
 import { ScheduleRoute } from '../schedule/ScheduleRoute';
@@ -22,24 +23,23 @@ import { BillingRoute } from '../billing/BillingRoute';
 import { useDocumentTitle } from './document-title';
 import { AppShell } from '../shell/AppShell';
 import { areaTitle } from '../shell/nav';
-import { routeFromHash, type Route } from '../shell/routes';
+import { jobHref, routeFromHash, type JobRoute, type Route } from '../shell/routes';
 import { estimateStatus, removeStatusItem, setStatusItem } from '../shell/status';
 
 
 const template = freezeTemplate(templateData as EstimateTemplate);
-const jobId = 'SYN-JOB-1';
 
 const routeTitles: Record<Route['name'], string> = {
   home: 'Jobs',
-  job: `Job ${jobId}`,
-  estimate: `Estimate ${jobId}`,
-  preview: `Estimate ${jobId}`,
-  schedule: `Schedule ${jobId}`,
-  draws: `Draws ${jobId}`,
+  job: 'Job',
+  estimate: 'Estimate',
+  preview: 'Estimate',
+  schedule: 'Schedule',
+  draws: 'Draws',
   billing: 'Billing',
 };
 
-function emptyRecord(): LocalRecord {
+function emptyRecord(jobId: string, writerId: string): LocalRecord {
   return {
     snapshot: {
       jobId,
@@ -61,6 +61,7 @@ function emptyRecord(): LocalRecord {
     localRevision: 0,
     stored: false,
     browserSaveError: false,
+    writerId,
   };
 }
 
@@ -81,23 +82,157 @@ function documentPlace(record: LocalRecord, documentId: string) {
 }
 
 export function JobApp() {
-  const [route, setRoute] = useState<Route>(() => routeFromHash(window.location.hash, jobId));
+  const [route, setRoute] = useState(() => routeFromHash(window.location.hash));
+  const activeJob = 'jobId' in route ? route.jobId : null;
+  const [writerId] = useState(() => `tab-${crypto.randomUUID()}`);
+  const [sessions, setSessions] = useState(() => new Map<string, LocalRecord | null>(activeJob ? [[activeJob, null]] : []));
+  const [savedJobs, setSavedJobs] = useState<JobListEntry[] | null>(null);
+  const [listChecked, setListChecked] = useState(false);
+  const [deviceRecords, setDeviceRecords] = useState<LocalRecord[]>([]);
+  const [openRecords, setOpenRecords] = useState(new Map<string, LocalRecord>());
+  const reportRecord = useCallback((record: LocalRecord) => {
+    setOpenRecords((current) => new Map(current).set(record.snapshot.jobId, record));
+  }, []);
+
   // The tab title (and the default Save as PDF name) names the screen; a screen showing a document names it more exactly.
-  useDocumentTitle(routeTitles[route.name], 0);
+  useDocumentTitle(activeJob ? `${routeTitles[route.name]} ${activeJob}` : routeTitles[route.name], 0);
+
+  useEffect(() => {
+    const onHash = () => {
+      const next = routeFromHash(window.location.hash);
+      if ('jobId' in next) {
+        setSessions((current) => current.has(next.jobId) ? current : new Map(current).set(next.jobId, null));
+      }
+      setRoute(next);
+    };
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
+
+  useEffect(() => {
+    let live = true;
+    let reading = false;
+    const refresh = () => {
+      if (reading || document.visibilityState === 'hidden') return;
+      reading = true;
+      void Promise.allSettled([readJobs().then((jobs) => {
+        if (!live) return;
+        if (jobs) setSavedJobs(jobs);
+        setListChecked(true);
+      }), listJobRecords().then((records) => {
+        if (!live) return;
+        setDeviceRecords(records);
+        const pending = records.filter((record) => recordNeedsSync(recordAfterOnline(record)));
+        setSessions((current) => {
+          const newSessions = pending.filter(({ snapshot }) => !current.has(snapshot.jobId));
+          if (!newSessions.length) return current;
+          return new Map([...current, ...newSessions.map(({ snapshot }) => [snapshot.jobId, null] as const)]);
+        });
+      })]).finally(() => { reading = false; });
+    };
+    refresh();
+    // Agents can create a job while Jobs is open. Refresh the visible list without a browser action.
+    const timer = route.name === 'home' ? window.setInterval(refresh, 3000) : undefined;
+    window.addEventListener('focus', refresh);
+    window.addEventListener('online', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      live = false;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', refresh);
+      window.removeEventListener('online', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [route.name]);
+
+  async function newJob() {
+    const jobId = `JOB-${crypto.randomUUID().replaceAll('-', '').slice(0, 16)}`;
+    const blank = emptyRecord(jobId, writerId);
+    const record = recordAfterOpenSave(blank, await persistRecord(blank));
+    broadcastStored(record);
+    reportRecord(record);
+    setSessions((current) => new Map(current).set(jobId, record));
+    window.location.hash = jobHref(jobId);
+  }
+
+  const local = new Map(deviceRecords.map((record) => [record.snapshot.jobId, record]));
+  for (const [jobId, record] of openRecords) local.set(jobId, record);
+  const jobs = visibleJobs(savedJobs ?? [], local.values());
+  const allJobs = jobs.length;
+  const rootStage = { hasEstimate: false, accepted: false };
+
+  return (
+    <>
+      {[...sessions].map(([jobId, initialRecord]) => (
+        <JobWorkspace
+          key={jobId}
+          jobId={jobId}
+          route={'jobId' in route && route.jobId === jobId ? route : null}
+          jobCount={allJobs}
+          initialRecord={initialRecord}
+          writerId={writerId}
+          reportRecord={reportRecord}
+        />
+      ))}
+      {route.name === 'billing' ? (
+        <AppShell route={route} jobId="" stage={rootStage} jobCount={allJobs} title={null}>
+          <div className="estimate-app billing-shell">
+            <BillingRoute view={route.view} jobIds={(savedJobs ?? []).map((job) => job.jobId)} />
+          </div>
+        </AppShell>
+      ) : null}
+      {route.name === 'home' ? (
+        <AppShell route={route} jobId="" stage={rootStage} jobCount={allJobs} title={areaTitle(route)}
+          actions={<button type="button" className="button button-main" onClick={() => void newJob()}>New job</button>}>
+          <div className="estimate-app jobs-shell">
+            {jobs.length > 0 ? (
+              <SheetGrid table="jobs" label="Jobs" columns={jobColumns} narrow={jobNarrow} rows={jobRows(jobs)} rowNoun="jobs" empty="No jobs yet." />
+            ) : (
+              <p className="page-state">{savedJobs ? 'No jobs yet.' : listChecked ? 'Jobs unavailable.' : 'Loading jobs…'}</p>
+            )}
+            {[...local.values()].filter((record) => record.baseRevision === null).map((record) => (
+              <UnsentJobStatus key={record.snapshot.jobId} record={record} />
+            ))}
+          </div>
+        </AppShell>
+      ) : null}
+    </>
+  );
+}
+
+function UnsentJobStatus({ record }: { record: LocalRecord }) {
+  const key = `job-list:${record.snapshot.jobId}`;
+  useEffect(() => {
+    setStatusItem({ ...estimateStatus(record, false, false), key, name: record.snapshot.jobId });
+  }, [key, record]);
+  useEffect(() => () => removeStatusItem(key), [key]);
+  return null;
+}
+
+/** Keep a visited job's draft and recovery state in its own workspace when another job or area is on screen. */
+function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportRecord }: {
+  jobId: string;
+  route: JobRoute | null;
+  jobCount: number;
+  initialRecord: LocalRecord | null;
+  writerId: string;
+  reportRecord: (record: LocalRecord) => void;
+}) {
   // Whether the estimate is accepted (the job has a Draw book), read from the local API on each screen change. The
   // navigation opens Draws only then.
   const [drawsStanding, setDrawsStanding] = useState<DrawsStanding | null>(null);
   const [drawsReads, setDrawsReads] = useState(0);
+  const screen = route?.name;
   useEffect(() => {
+    if (!screen) return;
     let live = true;
     void readDrawsStanding(jobId).then((standing) => live && setDrawsStanding(standing));
     return () => {
       live = false;
     };
-  }, [route.name, drawsReads]);
+  }, [jobId, screen, drawsReads]);
   const reloadDraws = () => setDrawsReads((count) => count + 1);
-  const [record, setRecord] = useState<LocalRecord | null>(null);
-  const [knownJob, setKnownJob] = useState(false);
+  const [record, setRecord] = useState(initialRecord);
   const [preview, setPreview] = useState<{ name: string; text?: string; url?: string; mediaType?: string; missing?: boolean } | null>(null);
   const [fileError, setFileError] = useState('');
   const [storeError, setStoreError] = useState('');
@@ -106,7 +241,7 @@ export function JobApp() {
   const [recoveryError, setRecoveryError] = useState('');
   const [packetView, setPacketView] = useState<PacketView>('proposal');
   // The page reads the local API once when it loads; Preview pins only after that read has settled.
-  const [loadRefreshSettled, setLoadRefreshSettled] = useState(false);
+  const [loadRefreshSettled, setLoadRefreshSettled] = useState(Boolean(initialRecord));
   const [checkingApi, setCheckingApi] = useState(false);
   const checkingApiRef = useRef(false);
   const recordRef = useRef<LocalRecord | null>(null);
@@ -114,8 +249,10 @@ export function JobApp() {
   const unsavedEditRef = useRef(false);
   unsavedEditRef.current = unsavedEdit;
   const commitSerial = useRef(0);
-  const tabWriterId = useRef(`tab-${crypto.randomUUID()}`);
   recordRef.current = record;
+  useEffect(() => {
+    if (record) reportRecord(record);
+  }, [record, reportRecord]);
 
   // Pending text belongs to one job's estimate: a different job, or a job without an estimate, starts empty.
   const pendingJobKey = record?.snapshot.draft ? record.snapshot.jobId : null;
@@ -134,12 +271,6 @@ export function JobApp() {
     if (!record?.conflict && !record?.tabNotice) setRecoveryError('');
   }, [record?.conflict, record?.tabNotice]);
 
-  useEffect(() => {
-    const onHash = () => setRoute(routeFromHash(window.location.hash, jobId));
-    window.addEventListener('hashchange', onHash);
-    return () => window.removeEventListener('hashchange', onHash);
-  }, []);
-
   /**
    * Load a newer saved revision from the local API, such as one an agent wrote, into a copy with nothing waiting to
    * sync. A copy with unsaved edits keeps them; its next sync shows the newer revision as a conflict.
@@ -150,7 +281,7 @@ export function JobApp() {
       onSettled?.();
       return;
     }
-    void refreshFromApi(jobId, { writerId: tabWriterId.current, hold: () => unsavedEditRef.current }).then((refresh) => {
+    void refreshFromApi(jobId, { writerId, hold: () => unsavedEditRef.current }).then((refresh) => {
       setRecord((current) => {
         if (!current) return current;
         const visible = recordAfterApiRefresh(current, refresh, unsavedEditRef.current);
@@ -162,33 +293,60 @@ export function JobApp() {
   }
 
   useEffect(() => {
-    void listJobIds().then((ids) => setKnownJob(ids.includes(jobId)));
-    void loadRecord(jobId).then((loaded) => {
-      if (!loaded) {
+    let live = true;
+    let opening = false;
+    async function openCopy() {
+      if (opening || recordRef.current) return;
+      opening = true;
+      try {
+        const stored = await loadRecord(jobId);
+        if (!live) return;
+        const loaded = stored ?? await loadApiJob(jobId, writerId);
+        if (!live) return;
+        const chosen = recordForOpenJob(recordRef.current, loaded);
+        if (chosen) {
+          const opened = chosen.saveState === 'offline' ? { ...chosen, saveState: 'local' as const } : chosen;
+          const visible = { ...opened, writerId };
+          recordRef.current = visible;
+          setRecord(visible);
+          if (stored) {
+            refreshSavedCopy(() => live && setLoadRefreshSettled(true));
+            return;
+          }
+        }
+        setStoreError('');
         setLoadRefreshSettled(true);
-        return;
+      } catch {
+        if (live) {
+          setLoadRefreshSettled(true);
+          setStoreError('This browser store could not be read. Nothing was replaced.');
+        }
+      } finally {
+        opening = false;
       }
-      const opened = loaded.saveState === 'offline' ? { ...loaded, saveState: 'local' as const } : loaded;
-      const visible = { ...opened, writerId: tabWriterId.current };
-      recordRef.current = visible;
-      setRecord(visible);
-      refreshSavedCopy(() => setLoadRefreshSettled(true));
-    }).catch(() => {
-      setLoadRefreshSettled(true);
-      setStoreError('This browser store could not be read. Nothing was replaced.');
-    });
+    }
+    if (!recordRef.current) void openCopy();
     // Returning to the tab checks the local API again.
     const onFocus = () => {
-      if (document.visibilityState === 'hidden' || !recordRef.current) return;
-      refreshSavedCopy();
+      if (document.visibilityState === 'hidden') return;
+      if (recordRef.current) refreshSavedCopy();
+      else void openCopy();
     };
     window.addEventListener('focus', onFocus);
+    window.addEventListener('online', onFocus);
     document.addEventListener('visibilitychange', onFocus);
     return () => {
+      live = false;
       window.removeEventListener('focus', onFocus);
+      window.removeEventListener('online', onFocus);
       document.removeEventListener('visibilitychange', onFocus);
     };
-  }, []);
+  }, [jobId, writerId]);
+
+  const active = route !== null;
+  useEffect(() => {
+    if (active && recordRef.current) refreshSavedCopy();
+  }, [active]);
 
   useEffect(() => {
     const onUnload = (event: BeforeUnloadEvent) => {
@@ -214,7 +372,7 @@ export function JobApp() {
     void loadRecord(jobId).then((stored) => {
       const live = recordRef.current;
       if (!stored || !live) return;
-      if (stored.writerId && stored.writerId === tabWriterId.current) return;
+      if (stored.writerId && stored.writerId === writerId) return;
       // Text typed while the browser store was being read holds the copy too, so it is never pruned.
       const next = recordAfterTabBroadcast(live, stored, unsavedEditRef.current);
       if (unsavedEditRef.current) heldBroadcast.current = true;
@@ -227,18 +385,18 @@ export function JobApp() {
   }
 
   useEffect(() => {
-    const channel = new BroadcastChannel('projects-estimate-SYN-JOB-1');
+    const channel = new BroadcastChannel(jobBroadcastName(jobId));
     channel.onmessage = (event: MessageEvent<{ localRevision?: number; baseRevision?: number | null; writerId?: string }>) => {
       const revision = event.data?.localRevision;
-      const writerId = event.data?.writerId;
+      const sender = event.data?.writerId;
       const current = recordRef.current;
       if (!current || typeof revision !== 'number') return;
-      if (writerId && writerId === tabWriterId.current) return;
+      if (sender && sender === writerId) return;
       if (!shouldLoadBroadcast(current, revision, event.data?.baseRevision)) return;
       loadAnnouncedCopy();
     };
     return () => channel.close();
-  }, []);
+  }, [jobId, writerId]);
 
   useEffect(() => {
     if (!unsavedEdit && heldBroadcast.current) loadAnnouncedCopy();
@@ -253,7 +411,6 @@ export function JobApp() {
         recordRef.current = visible;
         return visible;
       });
-      setKnownJob(true);
     };
     const timer = window.setTimeout(() => {
       void flushJob(jobId, applyFlush).then((next) => {
@@ -262,7 +419,7 @@ export function JobApp() {
       });
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [record]);
+  }, [jobId, record]);
 
   useEffect(() => {
     const retry = () => {
@@ -277,16 +434,9 @@ export function JobApp() {
     return () => window.removeEventListener('online', retry);
   }, []);
 
-  function publish(saved: LocalRecord) {
-    if (!saved.stored || saved.browserSaveError) return;
-    const channel = new BroadcastChannel('projects-estimate-SYN-JOB-1');
-    channel.postMessage({ localRevision: saved.localRevision });
-    channel.close();
-  }
-
   async function commit(next: LocalRecord, purpose: 'edit' | 'resolution' = 'edit') {
     const serial = ++commitSerial.current;
-    const stamped = { ...next, writerId: tabWriterId.current };
+    const stamped = { ...next, writerId };
     recordRef.current = stamped;
     setRecord(stamped);
     const saved = await persistRecord(stamped, purpose);
@@ -294,25 +444,8 @@ export function JobApp() {
     const visible = saved.browserSaveError ? { ...stamped, stored: false, browserSaveError: true } : saved;
     recordRef.current = visible;
     setRecord(visible);
-    publish(visible);
+    broadcastStored(visible);
     return visible;
-  }
-
-  async function openJob() {
-    try {
-      const stored = await loadRecord(jobId);
-      const chosen = recordForOpenJob(recordRef.current, stored) ?? emptyRecord();
-      const stamped = { ...chosen, writerId: tabWriterId.current, ...(stored ? {} : { stored: false }) };
-      const saved = await persistRecord(stamped);
-      const visible = recordAfterOpenSave(stamped, saved);
-      recordRef.current = visible;
-      setRecord(visible);
-      setKnownJob(true);
-      setStoreError('');
-      window.location.hash = `#/job/${jobId}`;
-    } catch {
-      setStoreError('This browser store could not be read. Nothing was replaced.');
-    }
   }
 
   function updateSnapshot(recipe: (snapshot: JobSnapshot) => JobSnapshot) {
@@ -376,7 +509,7 @@ export function JobApp() {
     const current = recordRef.current;
     if (!current) return;
     if (!window.confirm(`Remove ${document.name} from this job?`)) return;
-    const saved = await removeSavedDocument({ ...current, writerId: tabWriterId.current }, document.id);
+    const saved = await removeSavedDocument({ ...current, writerId }, document.id);
     const removal = documentRemovalResult(saved, document.id);
     if (removal === 'other_tab') {
       // Show the other tab's copy for comparison; this tab's removal is still on screen until the user chooses.
@@ -391,7 +524,7 @@ export function JobApp() {
     }
     recordRef.current = saved;
     setRecord(saved);
-    publish(saved);
+    broadcastStored(saved);
     if (preview?.url) URL.revokeObjectURL(preview.url);
     setPreview(null);
     setFileError('');
@@ -409,7 +542,7 @@ export function JobApp() {
           if (current) {
             const next = {
               ...current,
-              writerId: tabWriterId.current,
+              writerId,
               documentLocal: { ...current.documentLocal, [document.id]: true as const },
               documentSync: {
                 ...current.documentSync,
@@ -452,7 +585,6 @@ export function JobApp() {
         recordRef.current = visible;
         return visible;
       });
-      setKnownJob(true);
     }).then((flushed) => {
       if (!flushed) return;
       setRecord((live) => {
@@ -469,7 +601,7 @@ export function JobApp() {
     if (!current || !canPinPreview(current, unsavedEdit)) return;
     const next = pinSavedRevision(current, template);
     void commit(next);
-    window.location.hash = `#/job/${jobId}/preview`;
+    window.location.hash = jobHref(jobId, 'preview');
   }
 
   // Opening Preview shows the saved revision's packet: once the page's load-time API read has settled, the first time
@@ -477,7 +609,7 @@ export function JobApp() {
   // While the tab stays open, later edits do not change it.
   const previewVisit = useRef<'waiting' | 'pinned'>('waiting');
   useEffect(() => {
-    if (route.name !== 'preview') {
+    if (route?.name !== 'preview') {
       previewVisit.current = 'waiting';
       return;
     }
@@ -524,7 +656,7 @@ export function JobApp() {
       setCheckingApi(true);
       let result: Awaited<ReturnType<typeof adoptLatestApiCopy>>;
       try {
-        result = await adoptLatestApiCopy({ ...current, writerId: tabWriterId.current });
+        result = await adoptLatestApiCopy({ ...current, writerId });
       } finally {
         checkingApiRef.current = false;
         setCheckingApi(false);
@@ -548,7 +680,7 @@ export function JobApp() {
       const visible = result.record;
       recordRef.current = visible;
       setRecord(visible);
-      publish(visible);
+      broadcastStored(visible);
       if (result.status === 'refreshed' && visible.conflict) {
         setRecoveryError(`The local API has moved to revision ${visible.conflict.serverRevision} since these copies were compared. Compare the current API copy below before you choose.`);
       }
@@ -556,7 +688,7 @@ export function JobApp() {
     }
     const next = useOtherTab(current, stored);
     if (current.tabNotice) {
-      const adopted = { ...next, writerId: tabWriterId.current };
+      const adopted = { ...next, writerId };
       recordRef.current = adopted;
       setRecord(adopted);
       return;
@@ -571,64 +703,37 @@ export function JobApp() {
     if (!current.snapshot.draft) {
       updateSnapshot((snapshot) => ({ ...snapshot, draft: deriveDraft(template, jobId) }));
     }
-    window.location.hash = `#/job/${jobId}/estimate`;
+    window.location.hash = jobHref(jobId, 'estimate');
   }
 
   // The job record's save state goes to the status footer, on every screen; it is no longer a line at the top.
-  const onEstimateScreen = route.name === 'estimate';
+  const onEstimateScreen = screen === 'estimate';
+  const jobPage = screen === 'job';
   // The job record's item shows on the screens that show that record: the Job page, Estimate and Preview.
-  const jobRecordOpen = route.name === 'job' || route.name === 'estimate' || route.name === 'preview';
+  const jobRecordOpen = screen === 'job' || screen === 'estimate' || screen === 'preview';
   useEffect(() => {
-    if (!record || !jobRecordOpen) {
-      removeStatusItem('estimate');
-      return;
-    }
-    const jobPage = route.name === 'job';
-    setStatusItem(estimateStatus(record, !jobPage && unsavedEdit, onEstimateScreen, retrySync, jobPage));
+    if (record && jobRecordOpen) setStatusItem(estimateStatus(record, !jobPage && unsavedEdit, onEstimateScreen, retrySync, jobPage));
   });
+  useEffect(() => {
+    if (jobRecordOpen) return () => removeStatusItem('estimate');
+  }, [jobRecordOpen]);
 
+  if (!route) return null;
   const stage = { hasEstimate: Boolean(record?.snapshot.draft), accepted: drawsStanding?.kind === 'accepted' };
   // Inside a job the header line names the job, with its customer beside it; its parts are the tabs under it.
-  const inJob = route.name !== 'home' && route.name !== 'billing';
-  const customer = inJob ? record?.snapshot.customerName || null : null;
-  const shell = (children: ReactNode, actions?: ReactNode, title: string | null = inJob ? 'Job' : areaTitle(route), meta?: ReactNode) => (
-    <AppShell route={route} jobId={jobId} customer={customer} stage={stage} jobCount={knownJob ? 1 : 0} title={title} meta={meta} actions={actions}>
+  const customer = record?.snapshot.customerName || null;
+  const shell = (children: ReactNode, actions?: ReactNode, title: string | null = 'Job', meta?: ReactNode) => (
+    <AppShell route={route} jobId={jobId} customer={customer} stage={stage} jobCount={jobCount} title={title} meta={meta} actions={actions}>
       {children}
     </AppShell>
   );
 
-  if (route.name === 'billing') {
-    // Billing is not part of a job: it reads and writes the local API's Billing records directly. Its screens name
-    // themselves in the header line.
+  if (!record) {
     return shell(
-      <div className="estimate-app billing-shell">
-        <BillingRoute view={route.view} jobIds={[jobId]} />
-      </div>,
-      undefined,
-      null,
-    );
-  }
-
-  if (route.name === 'home' || !record) {
-    // Jobs: the grid of jobs, one row today. New job is the header's action while the job does not exist yet.
-    const jobs = knownJob || record ? [{
-      jobId,
-      customerName: record?.snapshot.customerName ?? null,
-      siteLabel: record?.snapshot.siteLabel ?? null,
-      stage: drawsStanding?.kind === 'accepted' ? 'accepted' as const : drawsStanding?.kind === 'prospect' ? 'prospect' as const : null,
-    }] : [];
-    return shell(
-      <div className="estimate-app jobs-shell">
+      <div className="estimate-app">
         {storeError ? <p className="field-error" role="alert">{storeError}</p> : null}
-        {jobs.length > 0 ? (
-          <SheetGrid table="jobs" label="Jobs" columns={jobColumns} narrow={jobNarrow} rows={jobRows(jobs, () => void openJob())} rowNoun="jobs" empty="No jobs yet." />
-        ) : (
-          <p className="page-state">No jobs yet.</p>
-        )}
+        {!storeError ? <p className="page-state">{loadRefreshSettled ? 'Job unavailable.' : 'Loading job…'}</p> : null}
       </div>,
-      jobs.length === 0 ? <button type="button" className="button button-main" onClick={() => void openJob()}>New job</button> : undefined,
-      'Jobs',
-      null,
     );
   }
 
@@ -664,7 +769,8 @@ export function JobApp() {
           blocked={canPinPreview(record, unsavedEdit) ? null : 'Accept uses the estimate saved on the local API. Finish your edits and let it save first.'}
           onAccepted={() => {
             reloadDraws();
-            window.location.hash = `#/job/${jobId}/draws`;
+            const current = routeFromHash(window.location.hash);
+            if (current.name === 'estimate' && current.jobId === jobId) window.location.hash = jobHref(jobId, 'draws');
           }}
         />
       ) : null}

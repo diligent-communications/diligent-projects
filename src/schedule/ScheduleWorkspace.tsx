@@ -267,7 +267,7 @@ export function ScheduleWorkspace({
   useEffect(() => {
     if (record && saveText) setStatusItem(scheduleStatus(record, saveText, checkNow, cellRefusal));
     else removeStatusItem('schedule');
-    setTabCount('schedule', record ? needsConfirmation(record.document).length : null);
+    setTabCount(`schedule:${jobId}`, record ? needsConfirmation(record.document).length : null);
   });
   // Leaving Schedule takes its item away: the footer shows only the records on the screen.
   useEffect(() => () => removeStatusItem('schedule'), []);
