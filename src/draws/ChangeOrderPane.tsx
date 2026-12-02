@@ -10,7 +10,7 @@ import { drawAmountCells, ReadOnlyDrawAmount } from './DrawsSheet.tsx';
 import { errorMessage, formatMoney, localBusinessDate, maxCostCodeLength, messageForCode, parseMoney, type ChangeOrder, type DrawLine } from './model.ts';
 import { billFileAccept, readBillDocumentView } from './vendor-bills.ts';
 import { ApproveChangeOrderDialog } from './ApproveChangeOrderDialog.tsx';
-import { changeOrderDraftDirty, type PinnedChangeOrder } from './approve-change-order.ts';
+import { pendingChangeOrderDraft, type ChangeOrderDraftFields, type PinnedChangeOrder } from './approve-change-order.ts';
 
 type Apply = (command: DrawCommand, options?: { documentBytes?: Uint8Array; requestId?: string }) => Promise<string | null>;
 const addKey = 'change-orders-add';
@@ -103,16 +103,15 @@ export function changeOrderSheetRows(row: DrawSheetRow, controls: Controls, busy
   }];
 }
 
-export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documents, readDocument, queueBlocked = false }: {
+export function ChangeOrderPane({ order, bookRevision, lines, canVoid, busy, controls, documents, readDocument }: {
   order: ChangeOrder;
+  bookRevision: number | null;
   lines: readonly DrawLine[];
   canVoid: boolean;
   busy: boolean;
   controls: Controls;
   documents: DocumentStore;
   readDocument?: (changeOrderId: string, expectedSha256: string) => Promise<BillDocumentBytes | null>;
-  /** True while this device still has Draws edits that have not been sent. */
-  queueBlocked?: boolean;
 }) {
   const { changeOrderId } = order;
   const key = lineKey(changeOrderId);
@@ -124,33 +123,40 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
   const [pin, setPin] = useState<{ requestId: string; order: PinnedChangeOrder } | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const approveButton = useRef<HTMLButtonElement>(null);
-  const [fields, setFields] = useState(() => ({
-    description: order.description, amount: formatMoney(order.amountCents),
+  const [draftFields, setDraftFields] = useState<ChangeOrderDraftFields | null>(null);
+  const savedAmount = formatMoney(order.amountCents);
+  const savedFields = {
+    description: order.description, amount: savedAmount,
     attributedLineId: order.attributedLineId ?? '', costCode: order.costCode ?? '',
-  }));
+  };
+  const pendingFields = pendingChangeOrderDraft(draftFields, order);
+  if (pendingFields !== draftFields) setDraftFields(pendingFields);
+  const fields = pendingFields ?? savedFields;
+  const edited = pendingFields !== null;
   const draft = order.status === 'draft';
   const voidable = order.status === 'approved' && canVoid;
   const active = activeChangeOrderConfirmation(confirmation, order, canVoid);
   const problem = ownValue(controls.errors, key);
   const report = (message: string | null) => controls.setProblem(key, message);
   const lineLabel = lines.find((line) => line.lineId === order.attributedLineId)?.label ?? '—';
-  const edit = (field: keyof typeof fields, value: string) => setFields((current) => ({ ...current, [field]: value }));
+  const edit = (field: keyof ChangeOrderDraftFields, value: string) => setDraftFields((current) => (
+    pendingChangeOrderDraft({ ...(current ?? savedFields), [field]: value }, order)
+  ));
   const cancel = () => { setMode(null); setConfirmation(null); };
-  const savedAmount = formatMoney(order.amountCents);
-  const edited = changeOrderDraftDirty(fields, order);
   const today = localBusinessDate(new Date());
+  const shownOrder: PinnedChangeOrder = {
+    changeOrderId, description: order.description, amountCents: order.amountCents, attributedLineId: order.attributedLineId, lineLabel,
+  };
   const live = {
-    changeOrderId: order.changeOrderId, description: order.description, amountCents: order.amountCents,
-    lineLabel, status: order.status, approvedBy: order.approval?.approvedBy ?? null, approvedOn: order.approval?.approvedOn ?? null,
+    ...shownOrder,
+    status: order.status, approvedBy: order.approval?.approvedBy ?? null, approvedOn: order.approval?.approvedOn ?? null,
   };
 
   function openApproval() {
     if (busy || edited || pin || order.status !== 'draft') return;
     setPin({
       requestId: newRequestId('approve-co'),
-      order: {
-        changeOrderId: order.changeOrderId, description: order.description, amountCents: order.amountCents, lineLabel,
-      },
+      order: shownOrder,
     });
   }
 
@@ -169,7 +175,7 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
         changes: { description, amountCents: cents, attributedLineId: attributedLineId || null, costCode: costCode || null },
       });
       report(refusal);
-      if (!refusal) setFields({ ...fields, description: description.trim(), amount: formatMoney(cents), costCode: costCode.trim() });
+      if (!refusal) setDraftFields((current) => current === fields ? null : current);
     } catch (caught) {
       report(errorMessage(caught));
     }
@@ -270,7 +276,7 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
         initialFields={held}
         today={today}
         live={live}
-        queueBlocked={queueBlocked}
+        bookRevision={bookRevision}
         onFields={setHeld}
         onApply={(command, requestId) => controls.apply(command, { requestId })}
         onClose={closeApproval}

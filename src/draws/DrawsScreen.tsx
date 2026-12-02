@@ -907,13 +907,13 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
               <ChangeOrderPane
                 key={JSON.stringify([draw.drawId, paneOrder.changeOrderId])}
                 order={paneOrder}
+                bookRevision={state.revision}
                 lines={book.lines}
                 canVoid={!book.draws.some((item) => item.entries.some((entry) => entry.lineId === paneOrder.changeOrderId && entry.currentCents > 0))}
                 busy={busy}
                 controls={changeOrders}
                 documents={documents.current}
                 readDocument={onReadChangeOrderDocument}
-                queueBlocked={Boolean(issueDisabledReason)}
               />
             ) : null}
             {paneLine ? (

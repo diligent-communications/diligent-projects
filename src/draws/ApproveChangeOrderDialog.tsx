@@ -1,21 +1,21 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { FormDialog } from '../shell/FormDialog.tsx';
 import { formatMoney, messageForCode } from './model.ts';
 import {
   approvalActions, approvalCommand, approvalConfirmation, approvalDialogState, approvalTransition, closeAgainLine, openedDraftHeld,
-  type ApprovalDialogState, type ApprovalEvent, type ApprovalFields, type LiveChangeOrder, type PinnedChangeOrder,
+  type ApprovalCheck, type ApprovalDialogState, type ApprovalEvent, type ApprovalFields, type LiveChangeOrder, type PinnedChangeOrder,
 } from './approve-change-order.ts';
 import './approve-change-order.css';
 
 export function ApproveChangeOrderDialog({
-  pin, requestId, initialFields, today, live, queueBlocked, onApply, onFields, onClose,
+  pin, requestId, initialFields, today, live, bookRevision, onApply, onFields, onClose,
 }: {
   pin: PinnedChangeOrder;
   requestId: string;
   initialFields: ApprovalFields;
   today: string;
   live: LiveChangeOrder;
-  queueBlocked: boolean;
+  bookRevision: number | null;
   onApply: (command: ReturnType<typeof approvalCommand>, requestId: string) => Promise<string | null>;
   onFields: (fields: ApprovalFields) => void;
   onClose: () => void;
@@ -30,8 +30,6 @@ export function ApproveChangeOrderDialog({
   stateRef.current = state;
   const liveRef = useRef(live);
   liveRef.current = live;
-  const queueBlockedRef = useRef(queueBlocked);
-  queueBlockedRef.current = queueBlocked;
 
   async function deliver(current: ApprovalDialogState) {
     if (sending.current || !current.payload) return;
@@ -64,33 +62,31 @@ export function ApproveChangeOrderDialog({
   const applyRef = useRef(apply);
   applyRef.current = apply;
 
+  function checkCurrentOrder(): ApprovalCheck {
+    const current = liveRef.current;
+    const approved = current.changeOrderId === pin.changeOrderId && current.status === 'approved'
+      ? { approvedBy: current.approvedBy, approvedOn: current.approvedOn }
+      : null;
+    return { matches: openedDraftHeld(pin, current), bookRevision, approved };
+  }
+
   function submitEvent(): ApprovalEvent | null {
     const current = stateRef.current;
-    const matches = openedDraftHeld(pin, liveRef.current);
-    const queueEmpty = !queueBlockedRef.current;
-    const approved = liveRef.current.status === 'approved'
-      ? { approvedBy: liveRef.current.approvedBy, approvedOn: liveRef.current.approvedOn }
-      : null;
     if (current.step === 'entry') return { type: 'continue', today };
-    if (current.step === 'confirm') return { type: 'approve', today, matches, queueEmpty };
-    if (current.step === 'unanswered') return { type: 'retry', matches, queueEmpty, approved };
+    if (current.step === 'confirm') return { type: 'approve', today, ...checkCurrentOrder() };
+    if (current.step === 'unanswered') return { type: 'retry', ...checkCurrentOrder() };
     if (current.step === 'stopped') return { type: 'dismiss' };
     return null;
   }
 
   const liveKey = JSON.stringify([
-    live.changeOrderId, live.status, live.description, live.amountCents, live.lineLabel, live.approvedBy, live.approvedOn,
+    live.changeOrderId, live.status, live.description, live.amountCents, live.attributedLineId, live.lineLabel, live.approvedBy, live.approvedOn,
   ]);
-  const step = state.step;
-  useEffect(() => {
+  const { step, pending } = state;
+  useLayoutEffect(() => {
     if (stateRef.current.step !== 'unanswered') return;
-    const current = liveRef.current;
-    applyRef.current({
-      type: 'settled',
-      matches: openedDraftHeld(pin, current),
-      approved: current.status === 'approved' ? { approvedBy: current.approvedBy, approvedOn: current.approvedOn } : null,
-    });
-  }, [liveKey, pin, step]);
+    applyRef.current({ type: 'settled', ...checkCurrentOrder() });
+  }, [liveKey, pin, step, pending, bookRevision]);
 
   const onFieldsRef = useRef(onFields);
   onFieldsRef.current = onFields;
