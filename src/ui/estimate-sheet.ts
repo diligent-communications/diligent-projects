@@ -12,7 +12,7 @@ export const estimateColumns: SheetColumn[] = [
   { key: 'unit', title: 'Unit', type: 'text', width: 80, minWidth: 56, shrink: 1, sortable: false },
   { key: 'unitCost', title: 'Unit cost', type: 'cents', width: 108, minWidth: 108, sortable: false },
   { key: 'cost', title: 'My cost', type: 'cents', width: 108, minWidth: 108, sortable: false },
-  { key: 'markup', title: 'Markup', type: 'text', width: 88, sortable: false },
+  { key: 'markup', title: 'Markup', type: 'text', width: 88, minWidth: 88, sortable: false },
   { key: 'tax', title: 'Tax', type: 'text', width: 44, sortable: false },
   { key: 'charge', title: 'Total', type: 'cents', width: 108, minWidth: 108, sortable: false },
   { key: 'helper', title: 'Helper', type: 'text', width: 96, minWidth: 80, shrink: 3, sortable: false },

@@ -446,6 +446,10 @@
     text-align: right;
   }
 
+  .estimate-screen .sheet-grid [data-grid-host] .tabulator-cell.dg-col-markup {
+    padding-inline-start: var(--base-size-2);
+  }
+
   .estimate-screen .sheet-grid :is(.dg-col-markup, .dg-col-unitCost) .cell-edit input {
     padding-inline-end: 0;
   }

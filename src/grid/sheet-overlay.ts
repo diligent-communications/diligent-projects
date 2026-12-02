@@ -29,6 +29,19 @@ export function watchSheetOverlay(frame: HTMLElement, pane: HTMLElement, rowKey:
     }
   };
 
+  const showFigure = (cell: HTMLElement) => {
+    const pinned = '.tabulator-frozen:not(.tabulator-frozen-right)';
+    if (cell.matches(pinned)) return;
+    const row = cell.closest('.tabulator-row');
+    const sheet = holder.getBoundingClientRect();
+    const left = [...(row?.querySelectorAll(pinned) ?? [])].reduce((edge, column) =>
+      Math.max(edge, column.getBoundingClientRect().right), sheet.left);
+    const right = Math.min(sheet.right, pane.getBoundingClientRect().left);
+    const figure = cell.getBoundingClientRect();
+    if (figure.left < left) holder.scrollLeft -= left - figure.left;
+    else if (figure.right > right && right - left >= figure.width) holder.scrollLeft += Math.ceil(figure.right - right);
+  };
+
   const reveal = () => {
     markAmount();
     if (!overlay()) return;
@@ -41,14 +54,13 @@ export function watchSheetOverlay(frame: HTMLElement, pane: HTMLElement, rowKey:
     if (rowBounds.top < top) page.scrollTop += rowBounds.top - top;
     else if (rowBounds.bottom > pageBounds.bottom) page.scrollTop += rowBounds.bottom - pageBounds.bottom;
 
-    const pinned = '.tabulator-frozen:not(.tabulator-frozen-right)';
-    if (cell.matches(pinned)) return;
-    const left = [...row.querySelectorAll(pinned)].reduce((edge, column) =>
-      Math.max(edge, column.getBoundingClientRect().right), holder.getBoundingClientRect().left);
-    const right = Math.min(holder.getBoundingClientRect().right, pane.getBoundingClientRect().left);
-    const figure = cell.getBoundingClientRect();
-    if (figure.left < left) holder.scrollLeft -= left - figure.left;
-    else if (figure.right > right && right - left >= figure.width) holder.scrollLeft += Math.ceil(figure.right - right);
+    const focused = frame.ownerDocument.activeElement?.closest<HTMLElement>('.tabulator-cell:not(.tabulator-frozen)');
+    showFigure(focused && row.contains(focused) ? focused : cell);
+  };
+  const followFocus = (event: FocusEvent) => {
+    if (!overlay() || !(event.target instanceof Element)) return;
+    const cell = event.target.closest<HTMLElement>('.tabulator-cell');
+    if (cell) showFigure(cell);
   };
   const placement = new MutationObserver(reveal);
   placement.observe(frame, { attributes: true, attributeFilter: ['data-helper-placement'] });
@@ -62,12 +74,14 @@ export function watchSheetOverlay(frame: HTMLElement, pane: HTMLElement, rowKey:
   size.observe(pane);
   size.observe(holder);
   holder.addEventListener('scroll', markAmount);
+  holder.addEventListener('focusin', followFocus);
   reveal();
   return () => {
     placement.disconnect();
     rows.disconnect();
     size.disconnect();
     holder.removeEventListener('scroll', markAmount);
+    holder.removeEventListener('focusin', followFocus);
     clear();
   };
 }
