@@ -4,7 +4,7 @@ import { applyDrawCommand, type CommandContext, type DrawCommand } from './comma
 import { createLayoutVisit, grownColumns } from '../grid/layout.ts';
 import { columnsAtWidth, drawColumns, drawLineTotals, drawNarrow, drawSheetRows, editableDrawLineColumns, lineIdOfKey, lineKey, statusWord } from './draws-sheet.ts';
 import { drawColumnAmounts, drawJobSummary, lineFinish, lineLimitCell, sheetDraws } from './sheet-figures.ts';
-import { createDraft, drawHelperRows, drawTotals } from './engine.ts';
+import { createDraft, contingencyLedger, drawHelperRows, drawTotals } from './engine.ts';
 import { syntheticDrawBook } from './fixtures.ts';
 import type { DrawBook } from './model.ts';
 import { buildDraftPacketPreview, groupLinesForPacket, reprintPacket } from './packet.ts';
@@ -61,10 +61,10 @@ test('item bands gather split lines at the first line, with code labels and plai
   book.lines.splice(2, 0, otherSiteLine);
   book.lines.push(layoutOnly);
   const { sheet } = sheetFor(book);
-  assert.deepEqual(sheet.slice(0, 13).map((row) => row.kind === 'band' ? [row.className, row.name] : row.key), [
+  assert.deepEqual(sheet.slice(0, 14).map((row) => row.kind === 'band' ? [row.className, row.name] : row.key), [
     ['row-band-category', '0300 — Site work'],
     ['row-band-sub', '0310 — Site prep'],
-    'line:ln-foundation', 'line:ln-grading', 'line:ln-survey',
+    'line:ln-foundation', 'contingency:c1', 'line:ln-grading', 'line:ln-survey',
     ['row-band-category', 'Framing'],
     ['row-band-sub', `0320 — ${walls!.label}`],
     'line:ln-walls',
@@ -174,6 +174,7 @@ test('Draws sheet: tinted category rows, lines total, Change orders controls and
   assert.deepEqual(sheet.map((row) => [row.key, row.className]), [
     ['band:cat-site', 'row-band-category'],
     ['line:ln-foundation', 'draws-line tone-green'],
+    ['contingency:c1', 'draws-contingency-row'],
     ['line:ln-grading', 'draws-line tone-red'],
     ['band:cat-frame', 'row-band-category'],
     ['line:ln-walls', 'draws-line tone-yellow'],
@@ -185,7 +186,6 @@ test('Draws sheet: tinted category rows, lines total, Change orders controls and
     ['change-orders-add', 'draws-contingency-add'],
     ['change-orders-total', 'row-total'],
     ['band:contingency', 'row-band-category'],
-    ['contingency:c1', 'draws-contingency-row'],
     ['contingency-add', 'draws-contingency-add'],
     ['whole-job', 'row-total'],
   ]);
@@ -221,7 +221,9 @@ test('Draws sheet: a finished line is closed, and an issued Draw has no add row'
   const { sheet } = sheetFor(closed);
   assert.equal(sheet.find((row) => row.key === 'line:ln-paint-b')?.className, 'draws-line is-closed');
   const locked = sheetFor(closed, false).sheet;
-  assert.equal(locked.at(-2)?.kind, 'contingency', 'the Contingency charge is followed directly by the whole-job total');
+  assert.equal(locked.at(-2)?.key, 'band:contingency', 'the Contingency footer band stays when the charge is shown above');
+  assert.equal(locked[locked.findIndex((row) => row.key === 'line:ln-foundation') + 1]?.key, 'contingency:c1');
+  assert.equal(locked.at(-1)?.key, 'whole-job');
   assert.ok(locked.every((row) => row.kind !== 'add' && row.kind !== 'change-order-add'), 'no add row once the Draw cannot change');
 });
 
@@ -260,7 +262,7 @@ test('Cost-Plus uses the accepted estimate, recorded ceiling and remaining capac
   assert.equal(jobTotal.totals.leftCents, null, 'a missing ceiling is not a zero contribution to the job total');
 });
 
-test('approved and draft change orders sit between bid lines and Contingency with their own totals', () => {
+test('an attributed approved order sits under its line and an unlinked draft stays in the Change orders band', () => {
   const book = run(
     fourTones(),
     { type: 'add_change_order', changeOrder: { changeOrderId: 'co-draft', description: 'Extra panel', amountCents: 2_000 } },
@@ -273,9 +275,12 @@ test('approved and draft change orders sit between bid lines and Contingency wit
     { type: 'set_line_amount', drawId: 'd1', lineId: 'co-approved', currentCents: 2_000 },
   );
   const { sheet } = sheetFor(book);
-  assert.deepEqual(sheet.slice(8).map((row) => row.key), [
-    'total', 'band:change-orders', 'line:co-approved', 'line:co-draft', 'change-orders-add',
-    'change-orders-total', 'band:contingency', 'contingency:c1', 'contingency-add', 'whole-job',
+  assert.deepEqual(sheet.slice(0, 5).map((row) => row.key), [
+    'band:cat-site', 'line:ln-foundation', 'line:co-approved', 'contingency:c1', 'line:ln-grading',
+  ]);
+  assert.deepEqual(sheet.slice(10).map((row) => row.key), [
+    'total', 'band:change-orders', 'line:co-draft', 'change-orders-add',
+    'change-orders-total', 'band:contingency', 'contingency-add', 'whole-job',
   ]);
   const approved = sheet.find((row) => row.key === 'line:co-approved');
   assert.ok(approved?.kind === 'line');
@@ -286,6 +291,7 @@ test('approved and draft change orders sit between bid lines and Contingency wit
   assert.equal(draft.className, 'draws-line');
   const ordersTotal = sheet.find((row) => row.key === 'change-orders-total');
   assert.ok(ordersTotal?.kind === 'total');
+  assert.equal(ordersTotal.label, 'Change orders total (1 shown under their lines)');
   assert.deepEqual(ordersTotal.totals, { approvedCents: 10_000, priorCents: 3_000, amounts: { earlier: 3_000, d1: 2_000 }, leftCents: 5_000, finalCents: 10_000, differenceCents: 0 });
   const linesTotal = sheet.find((row) => row.key === 'total');
   assert.ok(linesTotal?.kind === 'total');
@@ -295,6 +301,95 @@ test('approved and draft change orders sit between bid lines and Contingency wit
     { kind: 'change-orders', amountCents: 2_000 },
     { kind: 'contingency', amountCents: 20_000 },
   ]);
+});
+
+test('attributed rows follow the visible parent in order and leave each Draw total identical to an unlinked book', () => {
+  const base = fourTones();
+  Object.assign(base.lines[0]!, { itemId: 'footing', itemCode: '0310', itemName: 'Footing' });
+  const addOrder = (changeOrderId: string, attributedLineId?: string): DrawCommand => ({
+    type: 'add_change_order', changeOrder: { changeOrderId, description: changeOrderId, amountCents: 10_001, attributedLineId },
+  });
+  const approve = (changeOrderId: string): DrawCommand => ({
+    type: 'approve_change_order', changeOrderId, approvedBy: 'Synthetic Customer', approvedOn: '2026-11-30',
+  });
+  const book = run(base,
+    addOrder('co-second', 'ln-foundation'), addOrder('co-first', 'ln-foundation'),
+    approve('co-first'), approve('co-second'),
+    addOrder('co-draft-z', 'ln-foundation'), addOrder('co-draft-a', 'ln-foundation'),
+    addOrder('co-void', 'ln-foundation'), approve('co-void'),
+    { type: 'void_change_order', changeOrderId: 'co-void', reason: 'Scope removed' },
+    addOrder('co-unlinked'), approve('co-unlinked'),
+    { type: 'create_draft', drawId: 'd2' },
+    { type: 'set_line_amount', drawId: 'd1', lineId: 'co-first', currentCents: 1234 },
+    { type: 'set_line_amount', drawId: 'd2', lineId: 'co-second', currentCents: 4321 },
+    { type: 'add_contingency_row', drawId: 'd2', row: { rowId: 'c2', description: 'Extra fasteners', amountCents: 2543, attributedLineId: 'ln-foundation', costCode: null } },
+    { type: 'add_contingency_row', drawId: 'd2', row: { rowId: 'nested', description: 'Hardware freight', amountCents: 378, attributedLineId: 'co-second', costCode: null } },
+    { type: 'add_contingency_row', drawId: 'd2', row: { rowId: 'unlinked', description: 'Disposal', amountCents: 819, attributedLineId: null, costCode: '0900' } },
+  );
+  const { sheet, lines, amounts } = sheetFor(book);
+  const keys = sheet.map(({ key }) => key);
+  assert.deepEqual(keys.slice(1, 11), [
+    'item-band:cat-site:footing', 'line:ln-foundation', 'line:co-first', 'line:co-second', 'contingency:nested',
+    'line:co-draft-z', 'line:co-draft-a', 'contingency:c1', 'contingency:c2', 'line:ln-grading',
+  ]);
+  assert.ok(sheet.slice(3, 10).every((row) => 'indented' in row && row.indented));
+  assert.ok(!keys.includes('line:co-void'));
+  assert.deepEqual(keys.slice(keys.indexOf('band:change-orders')), [
+    'band:change-orders', 'line:co-unlinked', 'change-orders-add', 'change-orders-total',
+    'band:contingency', 'contingency:unlinked', 'contingency-add', 'whole-job',
+  ]);
+  assert.equal(new Set(keys).size, keys.length);
+
+  const unlinked = structuredClone(book);
+  for (const order of unlinked.changeOrders!) order.attributedLineId = null;
+  for (const draw of unlinked.draws) for (const charge of draw.contingencyRows) charge.attributedLineId = null;
+  const flat = sheetFor(unlinked);
+  assert.ok(flat.sheet.every((row) => !('indented' in row) || !row.indented));
+  const figures = (rows: typeof sheet) => rows.filter((row) => row.kind === 'total').map(({ key, totals }) => [key, totals]);
+  assert.deepEqual(figures(sheet), figures(flat.sheet));
+  assert.deepEqual(amounts, flat.amounts);
+  assert.deepEqual(contingencyLedger(book), contingencyLedger(unlinked));
+  const foundation = (rows: typeof lines) => rows.find((row) => row.lineId === 'ln-foundation')!;
+  assert.deepEqual(foundation(lines), foundation(flat.lines));
+  assert.deepEqual(lineFinish(foundation(lines)), lineFinish(foundation(flat.lines)));
+
+  const visible = lines.filter((line) => line.lineId !== 'ln-foundation');
+  const rendered = (source: DrawBook) => drawSheetRows(source, visible, sheetDraws(source), amounts, true).map(({ key }) => key);
+  const filtered = rendered(book);
+  const removed = rendered({ ...book, lines: book.lines.filter((line) => line.lineId !== 'ln-foundation') });
+  assert.deepEqual(filtered, removed);
+  assert.deepEqual(filtered.slice(filtered.indexOf('band:change-orders')), [
+    'band:change-orders', 'line:co-first', 'line:co-second', 'contingency:nested', 'line:co-unlinked', 'line:co-draft-z',
+    'line:co-draft-a', 'change-orders-add', 'change-orders-total', 'band:contingency', 'contingency:c1', 'contingency:c2',
+    'contingency:unlinked', 'contingency-add', 'whole-job',
+  ]);
+
+  // The renderer follows saved links to a CO row even though the existing CO editor cannot create that link.
+  const nestedOrder = structuredClone(book);
+  nestedOrder.changeOrders!.find((order) => order.changeOrderId === 'co-draft-z')!.attributedLineId = 'co-second';
+  const nestedKeys = sheetFor(nestedOrder).sheet.map(({ key }) => key);
+  assert.deepEqual(nestedKeys.slice(4, 7), ['line:co-second', 'line:co-draft-z', 'contingency:nested']);
+});
+
+test('the subtotal counts two placed orders and stays plain for two unlinked orders', () => {
+  const base = run(fourTones(),
+    { type: 'add_change_order', changeOrder: { changeOrderId: 'co-a', description: 'Trim', amountCents: 1111 } },
+    { type: 'add_change_order', changeOrder: { changeOrderId: 'co-b', description: 'Panel', amountCents: 2222 } },
+  );
+  const total = (book: DrawBook) => sheetFor(book, false).sheet.find((row) => row.kind === 'total' && row.key === 'change-orders-total');
+  const book = run(base, ...['co-a', 'co-b'].map((changeOrderId): DrawCommand => ({
+    type: 'approve_change_order', changeOrderId, approvedBy: 'Synthetic Customer', approvedOn: '2026-11-30',
+  })));
+  const flat = sheetFor(book, false).sheet;
+  assert.deepEqual(flat.slice(flat.findIndex((row) => row.key === 'band:change-orders') + 1).slice(0, 2).map((row) => row.key), ['line:co-a', 'line:co-b']);
+  const plain = total(book);
+  assert.ok(plain?.kind === 'total');
+  assert.equal(plain.label, 'Change orders total');
+  for (const order of book.changeOrders!) order.attributedLineId = 'ln-foundation';
+  const placed = total(book);
+  assert.ok(placed?.kind === 'total');
+  assert.equal(placed.label, 'Change orders total (2 shown under their lines)');
+  assert.deepEqual(placed.totals, plain.totals);
 });
 
 test('every Draw column agrees with its packet and the whole-job row includes attributed charges once', () => {
