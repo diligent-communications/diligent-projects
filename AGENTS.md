@@ -8,4 +8,5 @@ The app is still being assembled. In this phase a review finding holds a merge w
 
 - Hardening notes: https://github.com/diligent-communications/diligent-projects/issues/24
 - Agent operations (CLI and MCP): [docs/AGENT_OPERATIONS.md](docs/AGENT_OPERATIONS.md)
+- CI checks `main` after each merge. Fix a red `main` before merging another pull request.
 - Synthetic data only. No real customer, vendor or job records, private paths, credentials or internal IDs in this repository.
