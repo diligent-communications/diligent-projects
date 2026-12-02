@@ -6,6 +6,7 @@
  * hands the cell `text`, `onText`, `onCommit` and `onRevert`. The cell only decides when to save and where to go.
  */
 import { createContext, useContext, useRef, type ComponentProps, type FocusEvent, type MouseEvent, type PointerEvent, type ReactNode } from 'react';
+import { usePendingSheetEdit } from '../shell/status.ts';
 import { keyAction, type CellMove } from './keys.ts';
 
 /**
@@ -13,6 +14,7 @@ import { keyAction, type CellMove } from './keys.ts';
  * and whether the sheet is redrawing (moving or remaking its rows) right now.
  */
 export type SheetKeys = {
+  statusKey?: string;
   move(row: string, column: string, move: CellMove): boolean;
   idleEscape(row: string): void;
   redrawing(): boolean;
@@ -117,6 +119,7 @@ export function CellInput({
   onRevert: () => void;
 }) {
   const keys = useContext(SheetKeysContext);
+  usePendingSheetEdit(keys?.statusKey, text !== saved || state !== 'saved');
   // The text last handed to onCommit. A key saves and moves; the blur that follows must not save the same text again.
   const committed = useRef<{ value: string; answer: CommitAnswer } | null>(null);
   const selection = useCellSelection(keys?.redrawing);
