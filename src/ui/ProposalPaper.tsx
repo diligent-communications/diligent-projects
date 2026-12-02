@@ -1,6 +1,49 @@
 import { formatCents, formatMarkup } from '../estimate/model';
 import { contractorChargeLabel, packetAmountLabels, type Packet } from '../jobs/packet';
 
+const scheduleDate = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeZone: 'UTC' });
+const scheduleStatus = { done: 'Done', confirmed: 'Confirmed', tentative: 'Tentative' } as const;
+
+function ScheduleDate({ date }: { date: string }) {
+  return <time dateTime={date}>{scheduleDate.format(new Date(date))}</time>;
+}
+
+function DatedSchedule({ phases }: { phases: NonNullable<Packet['datedSchedule']> }) {
+  return (
+    <section>
+      <h2>Schedule</h2>
+      <table className="packet-table" data-schedule="dated" aria-label="Schedule">
+        <thead>
+          <tr><th scope="col">Status</th><th scope="col">Task</th><th scope="col">Start</th><th scope="col">Finish</th></tr>
+        </thead>
+        {phases.map(({ phaseId, name, tasks }) => {
+          const first = tasks[0]!;
+          const range = tasks.reduce((span, task) => ({
+            start: task.start < span.start ? task.start : span.start,
+            finish: task.finish > span.finish ? task.finish : span.finish,
+          }), { start: first.start, finish: first.finish });
+          return (
+            <tbody key={phaseId}>
+              <tr className="packet-schedule-phase">
+                <th scope="rowgroup" colSpan={2}>{name}</th>
+                <td colSpan={2}><ScheduleDate date={range.start} /> – <ScheduleDate date={range.finish} /></td>
+              </tr>
+              {tasks.map((task) => (
+                <tr key={task.taskId}>
+                  <td data-label="Status">{task.status === 'done' ? <strong>{scheduleStatus.done}</strong> : scheduleStatus[task.status]}</td>
+                  <td data-label="Task">{task.name}</td>
+                  <td data-label="Start"><ScheduleDate date={task.start} /></td>
+                  <td data-label="Finish"><ScheduleDate date={task.finish} /></td>
+                </tr>
+              ))}
+            </tbody>
+          );
+        })}
+      </table>
+    </section>
+  );
+}
+
 export function PacketBusiness({ business }: { business: Packet['business'] }) {
   if (!business) return null;
   return (
@@ -19,6 +62,7 @@ export function ProposalPaper({ packet }: { packet: Packet }) {
   const historicalTax = packet.schema === 'estimate-packet/v1' ? packet.tax : undefined;
   const historicalRate = packet.taxRateBps;
   const partial = historicalTax?.partial ? ' (partial)' : '';
+  const datedSchedule = content?.datedSchedule?.filter(({ tasks }) => tasks.length > 0);
   const schedule = content?.schedule;
   const predecessorNames = new Map(schedule?.phases.flatMap((phase) => phase.tasks.map((task) => [task.taskId, task.name] as const)));
   const itemSpecifications = content?.categories?.flatMap(({ categoryId, name, items }) => {
@@ -115,7 +159,7 @@ export function ProposalPaper({ packet }: { packet: Packet }) {
           </div>
         </section>
       )}
-      {schedule && schedule.phases.some((phase) => phase.tasks.length > 0) && (
+      {datedSchedule?.length ? <DatedSchedule phases={datedSchedule} /> : schedule && schedule.phases.some((phase) => phase.tasks.length > 0) && (
         <section>
           <h2>Schedule template</h2>
           <p>{schedule.name}</p>

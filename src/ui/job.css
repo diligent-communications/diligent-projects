@@ -307,6 +307,30 @@
   font-weight: 400;
 }
 
+[data-schedule="dated"] th,
+[data-schedule="dated"] td {
+  padding: 4px 8px;
+}
+
+.packet-table[data-schedule="dated"] thead th,
+.packet-table[data-schedule="dated"] .packet-schedule-phase > * {
+  background: var(--band);
+  color: var(--ink);
+  font-weight: 700;
+}
+
+[data-schedule="dated"] thead th {
+  font-size: inherit;
+  letter-spacing: normal;
+  text-transform: none;
+}
+
+[data-schedule="dated"] thead th:first-child { width: 6.25em; }
+[data-schedule="dated"] thead th:nth-child(n+3) { width: 9em; }
+[data-schedule="dated"] time { white-space: nowrap; }
+[data-schedule="dated"] .packet-schedule-phase th { width: auto; }
+[data-schedule="dated"] .packet-schedule-phase td { text-align: right; }
+
 /* Money in the pricing table sits at the right and never wraps. */
 [data-packet="proposal"] .packet-table:not([data-schedule]) th:last-child,
 [data-packet="proposal"] .packet-table:not([data-schedule]) td:last-child {
@@ -425,6 +449,9 @@
   .packet-sheet h2 { break-after: avoid; page-break-after: avoid; }
   .packet-section,
   .packet-table tr { break-inside: avoid; page-break-inside: avoid; }
+  [data-schedule="dated"] .packet-schedule-phase { break-after: avoid; }
+  [data-schedule="dated"] thead,
+  [data-schedule="dated"] .packet-schedule-phase { print-color-adjust: exact; }
 }
 
 /* ------------------------------------------------ Estimate on the grid */

@@ -237,6 +237,13 @@ test('all retained colours resolve to the before values, even with the opposite 
   before[jobFacts + '.job-confirm-count | color'] = [['#59636e', '#9198a1']];
   before[jobFacts + '@media (max-width: 600px) | .job-fact + .job-fact | border-top'] = [['0.0625rem solid #d1d9e0b3', '0.0625rem solid #3d444db3']];
 
+  const datedBand = 'ui/job.css | .packet-table[data-schedule="dated"] thead th, .packet-table[data-schedule="dated"] .packet-schedule-phase > * | ';
+  before[datedBand + 'background'] = [['#f5f5f4', '#f5f5f4']];
+  before[datedBand + 'color'] = [['#1c1917', '#1c1917']];
+  const narrowPaper = 'design/paper.css | @media screen and (max-width: 700px) | .packet-sheet ';
+  before[narrowPaper + '[data-packet="proposal"] [data-schedule="dated"] td:nth-child(n+3)::before | color'] = [['#57534e', '#57534e']];
+  before[narrowPaper + '[data-schedule="dated"] .packet-schedule-phase td | color'] = [['#1c1917', '#1c1917']];
+
   const sheetBar = 'design/sheet.css | ';
   before[sheetBar + '.sheet-choice | border'] = [['0.0625rem solid #d1d9e0', '0.0625rem solid #3d444d']];
   before[sheetBar + '.sheet-choice | background'] = [['#ffffff', '#0d1117']];
