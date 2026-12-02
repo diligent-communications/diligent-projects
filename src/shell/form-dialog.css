@@ -1,0 +1,25 @@
+/* Form dialogs: 480 px, Cancel then the main action at the right, no corner close.
+   At 600 px and narrower the same dialog is a sheet from the foot, above the status bar. */
+
+.accept-dialog.form-dialog {
+  width: min(480px, calc(100vw - var(--base-size-32)));
+  max-width: min(480px, calc(100vw - var(--base-size-32)));
+  max-height: calc(100dvh - var(--base-size-32));
+  overflow: auto;
+}
+
+.accept-dialog.form-dialog .dialog-actions {
+  justify-content: flex-end;
+}
+
+@media (max-width: 600px) {
+  .accept-dialog.form-dialog {
+    width: 100%;
+    max-width: 100%;
+    max-height: 75dvh;
+    margin-block: auto calc(var(--status-room) + var(--borderWidth-thin) + env(safe-area-inset-bottom));
+    margin-inline: 0;
+    border-end-start-radius: 0;
+    border-end-end-radius: 0;
+  }
+}

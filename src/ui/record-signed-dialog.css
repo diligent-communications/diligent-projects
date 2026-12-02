@@ -1,0 +1,53 @@
+/* The body scrolls. The footer and the actions stay on screen. */
+
+.accept-dialog.record-signed-dialog {
+  max-height: calc(100dvh - var(--base-size-32));
+  overflow: hidden;
+}
+
+.record-signed-dialog form {
+  min-height: 0;
+  max-height: calc(100dvh - var(--base-size-32) - (2 * var(--base-size-16)));
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+
+.record-signed-body {
+  display: grid;
+  align-content: start;
+  gap: var(--base-size-12);
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+
+.record-signed-acceptance,
+.record-signed-file,
+.record-signed-dialog .dialog-footer {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.record-signed-dialog .dialog-actions {
+  display: grid;
+  gap: var(--base-size-8);
+  min-width: 0;
+}
+
+.record-signed-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--base-size-8);
+}
+
+.record-signed-dialog .helper-field,
+.record-signed-dialog .helper-field input {
+  min-width: 0;
+  max-width: 100%;
+}
+
+@media (max-width: 600px) {
+  .record-signed-dialog form {
+    max-height: calc(75dvh - (2 * var(--base-size-16)));
+  }
+}
