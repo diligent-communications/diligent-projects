@@ -5,7 +5,7 @@
  * A cell keeps no value of its own. The area owns the text (its draft or pending-text rules stay as they are) and
  * hands the cell `text`, `onText`, `onCommit` and `onRevert`. The cell only decides when to save and where to go.
  */
-import { createContext, useContext, useRef, type FocusEvent, type MouseEvent, type PointerEvent, type ReactNode } from 'react';
+import { createContext, useContext, useRef, type ComponentProps, type FocusEvent, type MouseEvent, type PointerEvent, type ReactNode } from 'react';
 import { keyAction, type CellMove } from './keys.ts';
 
 /**
@@ -37,6 +37,7 @@ export function cellBlurHandler(keys: Pick<SheetKeys, 'redrawing'> | null, commi
 }
 
 export const SheetKeysContext = createContext<SheetKeys | null>(null);
+export const rowEndColumn = '\u0000row-end';
 
 type CommitAnswer = void | boolean | Promise<boolean>;
 
@@ -46,6 +47,26 @@ export function enterAfterCommit(answer: CommitAnswer, move: () => void) {
   } else if (answer !== false) {
     move();
   }
+}
+
+/** Consume the key when a refusal or an asynchronous commit must prevent the browser moving first. */
+export function moveAfterCommit(answer: CommitAnswer, move: () => boolean): boolean {
+  if (answer instanceof Promise) {
+    enterAfterCommit(answer, move);
+    return true;
+  }
+  return answer === false || move();
+}
+
+/** A screen puts this button in its last visible cell and names that column on the row. */
+export function RowEndButton({ row, ...button }: ComponentProps<'button'> & { row: string }) {
+  const keys = useContext(SheetKeysContext);
+  return <button {...button} type="button" data-sheet-row-end="" onKeyDown={(event) => {
+    button.onKeyDown?.(event);
+    if (event.defaultPrevented || event.key !== 'Tab') return;
+    const move = keyAction(event);
+    if ((move === 'next' || move === 'prev') && keys?.move(row, rowEndColumn, move)) event.preventDefault();
+  }} />;
 }
 
 export function selectOnEntry(box: Pick<HTMLInputElement, 'select'>, entering: boolean) {
@@ -148,10 +169,12 @@ export function CellInput({
             });
             return;
           }
-          commit(box.value);
-          const moved = keys?.move(row, column, action) ?? false;
+          const answer = state === 'refused' ? false : commit(box.value);
+          const submitted = committed.current;
+          const handled = moveAfterCommit(answer, () => committed.current === submitted
+            && box.ownerDocument.activeElement === box && (keys?.move(row, column, action) ?? false));
           // Tab with nowhere to go in the sheet leaves it, as the browser does; every other key stays in the cell.
-          if (moved || action !== 'next' && action !== 'prev') event.preventDefault();
+          if (handled || action !== 'next' && action !== 'prev') event.preventDefault();
         }}
       />
     </span>

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { deriveDraft, freezeTemplate, setManualCost, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
+import { deriveDraft, freezeTemplate, readEstimateDraft, renameEstimateCategory, renameEstimateItem, renameEstimateLine, setManualCost, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
 import { readFileSync } from 'node:fs';
 import {
   adoptOrConflict,
@@ -43,6 +43,20 @@ function snapshot(jobId: string, quantity: number): JobSnapshot {
     documents: [],
   };
 }
+
+test('estimate conflict text names an item change, a category rename and a line rename', () => {
+  const before = snapshot('SYN-RECOVERY', 10);
+  const draft = readEstimateDraft(before.draft!);
+  const item = draft.items.find(({ itemId }) => itemId === 'framing')!;
+  const category = draft.categories.find(({ categoryId }) => categoryId === item.categoryId)!;
+  const line = draft.lines.find(({ itemId }) => itemId === item.itemId)!;
+  assert.deepEqual(snapshotDifferences(before, { ...before, draft: renameEstimateItem(draft, item.itemId, 'Revised item') }),
+    [`Item: this tab has "${item.code} — ${item.name}", the other copy has "${item.code} — Revised item".`]);
+  assert.deepEqual(snapshotDifferences(before, { ...before, draft: renameEstimateCategory(draft, category.categoryId, 'Revised category') }),
+    [`Category: this tab has "${category.code} — ${category.name}", the other copy has "${category.code} — Revised category".`]);
+  assert.deepEqual(snapshotDifferences(before, { ...before, draft: renameEstimateLine(draft, line.lineId, 'Revised line') }),
+    [`Line: this tab has "${item.code} — ${line.name}", the other copy has "${item.code} — Revised line".`]);
+});
 
 test('one accepted edit replays the same revision and a stale write keeps the local draft', () => {
   const first = snapshot('SYN-JOB-1', 10);
