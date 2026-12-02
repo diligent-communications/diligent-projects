@@ -1486,6 +1486,8 @@ export const estimateOperations: readonly OperationDefinition[] = [
         jobId,
         revision,
         accepted,
+        // The selected revision can have acceptance history while the Draw book is unlocked.
+        currentAcceptance: lock.locked && lock.acceptedRevision === revision,
         views: ['proposal', 'contract'],
         signed: signing.status,
         packet,

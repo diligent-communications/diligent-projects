@@ -6,8 +6,7 @@
  */
 import { readEstimateSnapshot, sameJobSnapshot, type LocalRecord } from '../jobs/revision.ts';
 import { canPinPreview, pinFetchedRevision, type Packet } from '../jobs/packet.ts';
-import { callDrawsOperation } from '../draws/http-transport.ts';
-import { readPreviewPacket, readPreviewSnapshot } from './preview-read.ts';
+import { readPreviewSelection, readPreviewSnapshot } from './preview-read.ts';
 
 /** wait: not yet. pin: pin the current saved revision. shown: the pin already holds it. */
 export type PreviewPinStep = 'wait' | 'pin' | 'shown';
@@ -35,15 +34,7 @@ export function previewPinStep(record: LocalRecord, unsavedEdit: boolean, refres
   return 'pin';
 }
 
-async function readWorkingPacket(jobId: string, revision: number, fetcher?: typeof fetch): Promise<Packet | null> {
-  // With no revision the catalog returns the current working packet even if this revision was previously accepted.
-  const answer = await callDrawsOperation('preview.read', { jobId }, fetcher);
-  const result = answer.ok ? answer.result as { jobId: string; revision: number; packet: Packet } | null : null;
-  if (result?.jobId !== jobId || result.revision !== revision || result.packet?.jobId !== jobId || result.packet.revision !== revision) return null;
-  return result.packet;
-}
-
-type FetchedPin = { kind: 'ready'; record: LocalRecord } | { kind: 'moved' } | { kind: 'unavailable' };
+type FetchedPin = { kind: 'ready'; record: LocalRecord; currentAcceptance: boolean } | { kind: 'moved' } | { kind: 'unavailable' };
 
 export async function fetchPreviewPin(
   record: LocalRecord,
@@ -53,11 +44,11 @@ export async function fetchPreviewPin(
   working = false,
 ): Promise<FetchedPin> {
   const jobId = record.snapshot.jobId;
-  const [packet, snapshot] = await Promise.all([
-    working ? readWorkingPacket(jobId, revision, fetcher) : readPreviewPacket(jobId, revision, fetcher),
+  const [read, snapshot] = await Promise.all([
+    readPreviewSelection(jobId, revision, fetcher, working),
     revision === record.baseRevision ? record.snapshot : readPreviewSnapshot(jobId, revision, fetcher),
   ]);
   if (!isCurrent()) return { kind: 'moved' };
-  if (!packet || !snapshot) return { kind: 'unavailable' };
-  return { kind: 'ready', record: pinFetchedRevision(record, readEstimateSnapshot(snapshot), packet) };
+  if (!read || !snapshot) return { kind: 'unavailable' };
+  return { kind: 'ready', record: pinFetchedRevision(record, readEstimateSnapshot(snapshot), read.packet), currentAcceptance: read.currentAcceptance };
 }
