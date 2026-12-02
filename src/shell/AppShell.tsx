@@ -13,7 +13,7 @@ import { Icon } from './icons.tsx';
 import { navModel, type JobStage, type NavEntry } from './nav.ts';
 import { HELPER_MIN, SIDEBAR_MAX, SIDEBAR_RAIL, dragPanel, helperMax, helperWidth, loadShellLayout, movePanel, resetPanel, resizeArrow, saveShellLayout, sidebarWidth, writePanelWidths, type ShellLayout } from './resize.ts';
 import type { Route } from './routes.ts';
-import { useStatusItems, useTabCounts, type StatusItem } from './status.ts';
+import { phoneFooterItems, useStatusItems, useTabCounts, type StatusItem } from './status.ts';
 
 const HeadSlot = createContext<HTMLElement | null>(null);
 /** Inside a job, the job's own facts that open every screen's header line: its ID and its customer. */
@@ -201,7 +201,7 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
           </aside>
           {paneOpen ? resizeHandle('helper') : null}
         </div>
-        <StatusBar />
+        <StatusBar phone={viewport > 0 && viewport <= 600} />
       </HelperSlotContext.Provider>
      </JobFacts.Provider>
     </HeadSlot.Provider>
@@ -273,56 +273,30 @@ function HeadLine({ title, facts, meta, actions }: { title: ReactNode; facts: Re
   );
 }
 
-/** Fit a prefix of the attention-first status list, reserving space for its disclosure when needed. */
-export function fitStatusRow(widths: readonly number[], attention: number, room: number, gap: number, moreWidth: number, attentionWidth: number) {
-  let used = widths.reduce((sum, width) => sum + width + gap, -gap);
-  if (used <= room) return { visible: widths.length, hiddenAttention: 0 };
-
-  used += moreWidth + gap;
-  let visible = widths.length;
-  while (visible > attention && used > room) {
-    visible--;
-    used -= widths[visible]! + gap;
-  }
-  if (used <= room) return { visible, hiddenAttention: 0 };
-
-  // Preserve the first whole status when it fits beside the attention count.
-  visible = widths[0]! + gap + attentionWidth <= room ? 1 : 0;
-  return { visible, hiddenAttention: attention - visible };
-}
-
 /** The status footer: one item for each record open in this session. A click opens its full line and action. */
-export function StatusBar() {
+export function StatusBar({ phone }: { phone: boolean }) {
   const items = useStatusItems();
   const [open, setOpen] = useState<string | null>(null);
   const [openState, setOpenState] = useState<string | null>(null);
   const [moreOpen, setMoreOpen] = useState(false);
-  const [fit, setFit] = useState<ReturnType<typeof fitStatusRow> | null>(null);
-  const attention = items.filter((item) => item.tone !== 'ok').length;
-  const row = useRef<HTMLDivElement>(null);
-  const measure = useRef<HTMLDivElement>(null);
+  const footer = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
-    if (!row.current || !measure.current) return;
-    const available = row.current;
-    const sizing = measure.current;
-    const update = () => {
-      const widths = Array.from(sizing.children, (child) => child.getBoundingClientRect().width);
-      const attentionWidth = widths.pop() ?? 0;
-      const moreWidth = widths.pop() ?? 0;
-      const gap = Number.parseFloat(getComputedStyle(sizing).columnGap);
-      const room = available.getBoundingClientRect().width;
-      const next = fitStatusRow(widths, attention, room, gap, moreWidth, attentionWidth);
-      setFit((previous) => previous?.visible === next.visible && previous.hiddenAttention === next.hiddenAttention ? previous : next);
+    const bar = footer.current;
+    if (!phone || !bar) return;
+    const rootStyle = bar.ownerDocument.documentElement.style;
+    // Reserve the height CSS actually laid out so a taller footer cannot cover the sheet.
+    const reserve = () => rootStyle.setProperty('--phone-status-room', `${bar.getBoundingClientRect().height}px`);
+    const observer = new ResizeObserver(reserve);
+    reserve();
+    observer.observe(bar);
+    return () => {
+      observer.disconnect();
+      rootStyle.removeProperty('--phone-status-room');
     };
-    update();
-    const observer = new ResizeObserver(update);
-    observer.observe(available);
-    observer.observe(sizing);
-    return () => observer.disconnect();
-  }, [items, attention]);
-  const visible = items.slice(0, fit?.visible ?? items.length);
-  const overflow = items.slice(fit?.visible ?? items.length);
-  const hiddenAttention = fit?.hiddenAttention ?? 0;
+  }, [phone]);
+  const { visible, overflow, hiddenAttention } = phone
+    ? phoneFooterItems(items)
+    : { visible: items, overflow: [], hiddenAttention: 0 };
   const shown = items.find((item) => item.key === open) ?? null;
   const revertedDraw = shown?.key === 'draws' && openState === 'failed' && shown.state === 'saved';
   useEffect(() => {
@@ -359,10 +333,10 @@ export function StatusBar() {
     </button>
   );
   return (
-    <footer className="status-bar" aria-label="Status">
+    <footer className="status-bar" aria-label="Status" ref={footer}>
       {shown && !revertedDraw ? <StatusDetail item={shown} onClose={() => setOpen(null)} /> : null}
-      <div className="status-items" ref={row}>
-        {visible.map(renderItem)}
+      <div className="status-items">
+        {phone ? <div className="status-primary">{visible.map(renderItem)}</div> : visible.map(renderItem)}
         {overflow.length > 0 ? (
           <button
             type="button"
@@ -383,13 +357,6 @@ export function StatusBar() {
           {overflow.map(renderItem)}
         </div>
       ) : null}
-      <div className="status-measure" aria-hidden="true">
-        <div className="status-items" ref={measure}>
-          {items.map((item) => <span key={item.key} className="status-item"><StatusLabel item={item} /></span>)}
-          <span className="status-item status-more">More</span>
-          <span className="status-item status-more">Attention ({attention})</span>
-        </div>
-      </div>
     </footer>
   );
 }

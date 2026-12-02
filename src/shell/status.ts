@@ -45,8 +45,7 @@ function visibleStatus(item: StatusItem): StatusItem {
 }
 
 function publish() {
-  snapshot = [...items.values()].map(visibleStatus).sort((a, b) =>
-    Number(a.tone === 'ok') - Number(b.tone === 'ok') || rank(a.key) - rank(b.key) || a.key.localeCompare(b.key));
+  snapshot = [...items.values()].map(visibleStatus).sort((a, b) => rank(a.key) - rank(b.key) || a.key.localeCompare(b.key));
   for (const listener of listeners) listener();
 }
 
@@ -83,6 +82,19 @@ export function subscribeStatus(listener: () => void): () => void {
 
 export function useStatusItems(): StatusItem[] {
   return useSyncExternalStore(subscribeStatus, statusItems, statusItems);
+}
+
+/** On a phone, saved statuses give their space to attention statuses. */
+export function phoneFooterItems(items: readonly StatusItem[]) {
+  const attention = items.filter((item) => item.tone !== 'ok');
+  const saved = items.filter((item) => item.tone === 'ok');
+  const shown = attention.slice(0, 2);
+  const remaining = attention.slice(2);
+  return {
+    visible: attention.length ? shown : saved.slice(0, 1),
+    overflow: [...remaining, ...saved.slice(attention.length ? 0 : 1)],
+    hiddenAttention: remaining.length,
+  };
 }
 
 /** Publish pending text against the sheet's existing footer item until the editor settles or closes. */
