@@ -2,6 +2,7 @@ import { removeProposalPlan } from '../estimate/proposal.ts';
 import { deleteFile as deleteStoredFile, loadFile as loadStoredFile, loadRecord as loadStoredRecord, saveFile as saveStoredFile, saveRecord as saveStoredRecord } from './browser-store.ts';
 import { nonFiniteNumberPath } from './limits.ts';
 import { type SavePurpose } from './record-save.ts';
+import { restoresMissingItemSpecifications } from './reconcile.ts';
 import type { JobStorage } from './memory-store.ts';
 import {
   adoptOwnCreate,
@@ -610,7 +611,8 @@ export type RefreshOptions = {
 };
 
 /**
- * Load the API's newer revision into a synced copy, such as one an agent wrote. Only a copy with nothing waiting to
+ * Load the API's newer revision into a synced copy, or restore specifications omitted by a legacy acknowledgment.
+ * Only a copy with nothing waiting to
  * sync is replaced. A copy with unsaved edits keeps them; its next sync meets the newer revision as a conflict.
  * Typed input not yet in the draft also holds the refresh, so the text is never dropped behind the person's back.
  * Runs in the job's flush queue, so it never races a sync write.
@@ -637,7 +639,9 @@ async function refreshBody(jobId: string, options: RefreshOptions): Promise<ApiR
   if (!current || !refreshable(current) || held()) return { status: 'skipped', record: current };
   const server = await readServerJob(jobId);
   if (typeof server === 'string') return { status: 'unavailable', record: current };
-  if (server.revision <= (current.baseRevision ?? 0)) return { status: 'current', record: current };
+  const baseRevision = current.baseRevision!;
+  if (server.revision < baseRevision || (server.revision === baseRevision
+    && !restoresMissingItemSpecifications(current, server.snapshot))) return { status: 'current', record: current };
   const latest = await loadRecord(jobId);
   // An edit landed, or input was typed, while the API was read: keep it; its sync meets the newer revision.
   if (!latest || latest.localRevision !== current.localRevision || !refreshable(latest) || held()) return { status: 'skipped', record: latest };

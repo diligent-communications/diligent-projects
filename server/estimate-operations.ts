@@ -45,8 +45,10 @@ import {
 } from '../src/estimate/model.ts';
 import { estimateTemplate, starterTemplate } from '../src/estimate/templates.ts';
 import {
+  maxProposalDetailLength,
   maxProposalTextLength,
   proposalContent,
+  proposalDetailProblem,
   ProposalInputError,
   proposalListFields,
   proposalRowIdPattern,
@@ -54,6 +56,7 @@ import {
   putProposalRow,
   removeProposalPlan,
   removeProposalRow,
+  setProposalOverview,
   setProposalPlans,
   setProposalScheduleTemplate,
   type ProposalList,
@@ -206,7 +209,7 @@ function estimateListsProblem(draft: Record<string, unknown>, lines: unknown[]):
     ['item', draft.items, 500],
   ] as const) {
     const key = kind === 'category' ? 'categoryId' : 'itemId';
-    const allowed = kind === 'category' ? ['categoryId', 'code', 'name'] : ['itemId', 'categoryId', 'code', 'name', 'grouped'];
+    const allowed = kind === 'category' ? ['categoryId', 'code', 'name'] : ['itemId', 'categoryId', 'code', 'name', 'grouped', 'specification'];
     for (const [index, entry] of entries.entries()) {
       const id: unknown = isRecord(entry) ? entry[key] : undefined;
       if (!isRecord(entry) || !validId(id)) return `${kind} at entry ${index + 1} needs a valid ${key}`;
@@ -221,6 +224,10 @@ function estimateListsProblem(draft: Record<string, unknown>, lines: unknown[]):
         categoryIds.add(id);
       } else {
         if (Object.hasOwn(entry, 'grouped') && typeof entry.grouped !== 'boolean') return `item ${id} grouped must be a boolean`;
+        if (Object.hasOwn(entry, 'specification') && entry.specification !== null) {
+          const problem = proposalDetailProblem(entry.specification);
+          if (problem) return `item ${id} specification: ${problem}`;
+        }
         if (itemCategories.has(id)) return `item ${id} is listed twice`;
         if (typeof entry.categoryId !== 'string' || !categoryIds.has(entry.categoryId)) return `item ${id} needs a saved category`;
         itemCategories.set(id, entry.categoryId);
@@ -420,6 +427,14 @@ export function checkSnapshotTransition(
     const priorNames = new Map(readEstimateDraft(previous.draft).items.map(({ itemId, name }) => [itemId, name]));
     const items = next.draft.items.map((item) => ({ ...item, name: priorNames.get(item.itemId) ?? item.name }));
     next = { ...next, draft: { ...next.draft, items } };
+  }
+  if (next.draft && previousDraft?.items) {
+    // Older clients rebuild edited items without the specification field. An explicit null clears it.
+    const priorDetails = new Map(previousDraft.items.map(({ itemId, specification }) => [itemId, specification]));
+    next = { ...next, draft: { ...next.draft, items: next.draft.items.map((item) => {
+      const specification = priorDetails.get(item.itemId);
+      return item.specification === undefined && specification !== undefined ? { ...item, specification } : item;
+    }) } };
   }
   if (previous) {
     checkEstimateLock(store, previous, next);
@@ -876,10 +891,11 @@ const estimateEdits: OperationDefinition[] = [
   }),
   estimateEdit({
     name: 'put_item', title: 'Add or edit an estimate item',
-    description: 'Add an item, or edit its code, name or Grouped choice. A new item needs a category and name. Grouped items are billed as one row on fixed-price jobs.',
-    app: 'Estimate sheet: New item and item Code; Helper: Code and Grouped',
+    description: 'Add an item, or edit its code, name, specification or Grouped choice. A new item needs a category and name. Grouped items are billed as one row on fixed-price jobs.',
+    app: 'Estimate sheet: New item and item Code; Helper: Code, Specification and Grouped',
     fields: { itemId: itemIdField, categoryId: categoryIdField, code: costCodeField, name: entryNameField,
-      grouped: { type: 'boolean', description: 'Bill as one item row. Defaults to false for new items. Omit to preserve the current choice.' } },
+      grouped: { type: 'boolean', description: 'Bill as one item row. Defaults to false for new items. Omit to preserve the current choice.' },
+      specification: { type: 'string', maxLength: maxProposalDetailLength, nullable: true, description: 'Customer-facing item specification. Omit to preserve, or send null to clear.' } },
     required: ['itemId'],
     change: (draft, input) => putItem(draft, input as Parameters<typeof putItem>[1]),
   }),
@@ -1362,6 +1378,18 @@ export const estimateOperations: readonly OperationDefinition[] = [
       }));
     },
   },
+  proposalWrite({
+    name: 'proposal.set_overview',
+    tool: 'proposal_set_overview',
+    title: 'Edit the proposal overview',
+    description: 'Save customer-facing project overview text on the estimate. Send null to clear.',
+    app: 'Estimate Proposal: Project overview',
+    fields: {
+      overview: { type: 'string', maxLength: maxProposalDetailLength, nullable: true, description: 'Customer-facing project overview, or null to clear.' },
+    },
+    required: ['overview'],
+    change: (_current, draft, input) => setProposalOverview(draft, input.overview as string | null),
+  }),
   proposalWrite({
     name: 'proposal.put_row',
     tool: 'proposal_put_row',

@@ -23,6 +23,7 @@ import { deriveDraft, readEstimateDraft, setQuantity, type EstimateTemplate } fr
 import { putProposalRow, setProposalPlans } from '../src/estimate/proposal.ts';
 import { readJobs } from '../src/jobs/list.ts';
 import { createMemoryStore } from '../src/jobs/memory-store.ts';
+import { recordAfterApiRefresh, recordForOpenJob } from '../src/jobs/reconcile.ts';
 import { keepBrowserCopy, keepTabCopy, saveStatusText, useOtherCopy, useOtherTab, withLocalSnapshot, type Actor, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
 import { flushJob, persistRecord, refreshFromApi, removeSavedDocument, resetSyncForTests, useJobStorage } from '../src/jobs/sync.ts';
 import { fetchPreviewPin } from '../src/ui/preview-pin.ts';
@@ -239,6 +240,8 @@ async function syntheticProposal(call: Call, api: string, jobId: string, used: S
     baseRevision++;
   }
 
+  await edit('proposal.set_overview', { overview: 'Synthetic renovation overview.' });
+  await edit('estimate.put_item', { itemId: 'framing', specification: 'Fit the synthetic frame.' });
   await edit('proposal.put_row', { list: 'specifications', rowId: 'finish', text: 'Use the listed finish.' });
   await edit('proposal.put_row', { list: 'owner_paid', rowId: 'permit', text: 'Building permit', costCents: 50000 });
   await edit('proposal.put_row', { list: 'owner_paid', rowId: 'other-permit', text: 'Street use permit' });
@@ -252,6 +255,7 @@ async function syntheticProposal(call: Call, api: string, jobId: string, used: S
 
   const estimate = ok(await call('estimate.read', { jobId }));
   assert.deepEqual(estimate.proposal, {
+    overview: 'Synthetic renovation overview.',
     specifications: [{ id: 'finish', text: 'Use the listed finish.' }],
     ownerPaid: [
       { id: 'permit', text: 'Building permit', costCents: 50000 },
@@ -273,6 +277,8 @@ async function syntheticProposal(call: Call, api: string, jobId: string, used: S
   const preview = ok(await call('preview.read', { jobId, revision: baseRevision }));
   assert.deepEqual(preview.packet, saved.packet);
   assert.equal(saved.packet?.schema, 'estimate-packet/v2');
+  assert.equal(saved.packet?.overview, 'Synthetic renovation overview.');
+  assert.equal(saved.packet?.categories?.flatMap(({ items }) => items).find(({ itemId }) => itemId === 'framing')?.specification, 'Fit the synthetic frame.');
   assert.equal(saved.packet?.contractorChargeCents, 132000);
   assert.equal(saved.packet?.ownerPaidKnownCents, 50000);
   assert.equal(saved.packet?.ownerPaidUnknownCount, 1);
@@ -622,6 +628,82 @@ test('the app\'s saved copy picks up an agent\'s writes, and its saved-revision 
     assert.equal(conflicted?.conflict?.serverRevision, 5);
     assert.equal(conflicted?.conflict?.serverSnapshot.customerName, 'Agent Customer');
     assert.equal(conflicted?.snapshot.customerPhone, '555-0199');
+  } finally {
+    app.restore();
+    await api.close();
+  }
+});
+
+test('reopening a legacy acknowledged estimate restores only its missing item specification', async () => {
+  const api = await startApi();
+  const app = appAgainst(api.api);
+  const jobId = 'SYN-PROPOSAL-LEGACY-REOPEN';
+  const savedText = 'Keep the saved synthetic specification.';
+  const spec = (snapshot: JobSnapshot) => snapshot.draft?.items?.find(({ itemId }) => itemId === 'framing')?.specification;
+  try {
+    await app.memory.store.saveRecord(newAppRecord(jobId), 'sync');
+    assert.equal((await flushJob(jobId))?.baseRevision, 1);
+    assert.equal((await appEdit(app.memory, jobId, (snapshot) => ({ ...snapshot, draft: deriveDraft(template, jobId) })))?.baseRevision, 2);
+    ok(await callOperation(api.api, 'estimate.put_item', {
+      jobId, baseRevision: 2, requestId: 'specification', itemId: 'framing', specification: savedText,
+    }, { kind: 'agent' }));
+    assert.equal((await refreshFromApi(jobId)).status, 'refreshed');
+    const acknowledged = await appEdit(app.memory, jobId, (snapshot) => {
+      const draft = readEstimateDraft(snapshot.draft!);
+      // A baseline item rename reconstructs the item without fields it does not know about.
+      const items = draft.items.map((item) => {
+        if (item.itemId !== 'framing') return item;
+        const { specification: _specification, ...legacy } = item;
+        return { ...legacy, name: 'Renamed synthetic framing' };
+      });
+      return { ...snapshot, draft: { ...draft, items } };
+    });
+    assert.equal(acknowledged?.baseRevision, 4);
+    assert.equal(acknowledged?.saveState, 'synced');
+    assert.equal(spec(acknowledged!.snapshot), undefined);
+    assert.equal(spec(api.store.readJob(jobId)!.snapshot), savedText);
+
+    const shown = recordForOpenJob(null, await app.memory.store.loadRecord(jobId))!;
+    const held = await refreshFromApi(jobId, { hold: () => true });
+    assert.equal(held.status, 'skipped');
+    assert.equal(spec((await app.memory.store.loadRecord(jobId))!.snapshot), undefined);
+    const edited = withLocalSnapshot(shown, { ...shown.snapshot, customerPhone: '555-0199' });
+    await persistRecord(edited);
+    assert.equal((await refreshFromApi(jobId)).status, 'skipped');
+    assert.equal((await app.memory.store.loadRecord(jobId))!.snapshot.customerPhone, '555-0199');
+    assert.equal((await app.memory.store.loadRecord(jobId))!.pending?.snapshot.customerPhone, '555-0199');
+
+    // Reopen the original acknowledged browser copy, independent of the pending-edit scenario.
+    const reopened = createMemoryStore();
+    useJobStorage(reopened.store);
+    await reopened.store.saveRecord(shown, 'sync');
+    const displayed = recordForOpenJob(null, await reopened.store.loadRecord(jobId))!;
+    let holdChecks = 0;
+    assert.equal((await refreshFromApi(jobId, { hold: () => ++holdChecks > 1 })).status, 'skipped');
+    assert.equal(spec((await reopened.store.loadRecord(jobId))!.snapshot), undefined);
+    const refreshed = await refreshFromApi(jobId);
+    assert.equal(refreshed.status, 'refreshed');
+    assert.equal(recordAfterApiRefresh(displayed, refreshed, true), displayed);
+    const after = recordAfterApiRefresh(displayed, refreshed);
+    assert.equal(after.baseRevision, 4);
+    assert.equal(spec(after.snapshot), savedText);
+    assert.equal(after.snapshot.draft?.items?.find(({ itemId }) => itemId === 'framing')?.name, 'Renamed synthetic framing');
+    assert.equal(spec((await reopened.store.loadRecord(jobId))!.snapshot), savedText);
+    const alreadyCurrent = await refreshFromApi(jobId);
+    assert.equal(alreadyCurrent.status, 'current');
+    assert.equal(spec(recordAfterApiRefresh(displayed, alreadyCurrent).snapshot), savedText);
+    assert.equal(recordAfterApiRefresh(edited, alreadyCurrent), edited);
+    const different = { ...displayed, snapshot: { ...displayed.snapshot, customerName: 'Different synthetic customer' } };
+    assert.equal(recordAfterApiRefresh(different, alreadyCurrent), different);
+    const cleared = structuredClone(displayed);
+    cleared.snapshot.draft!.items!.find(({ itemId }) => itemId === 'framing')!.specification = null;
+    assert.equal(recordAfterApiRefresh(cleared, alreadyCurrent), cleared);
+
+    const pin = await fetchPreviewPin(after, 4, () => true);
+    assert.equal(pin.kind, 'ready');
+    const packet = pin.record.pinnedPreview?.packet;
+    assert.equal(packet?.categories?.flatMap(({ items }) => items).find(({ itemId }) => itemId === 'framing')?.specification, savedText);
+    assert.equal(api.store.readJob(jobId)?.revision, 4);
   } finally {
     app.restore();
     await api.close();

@@ -21,6 +21,10 @@ export function ProposalPaper({ packet }: { packet: Packet }) {
   const partial = historicalTax?.partial ? ' (partial)' : '';
   const schedule = content?.schedule;
   const predecessorNames = new Map(schedule?.phases.flatMap((phase) => phase.tasks.map((task) => [task.taskId, task.name] as const)));
+  const itemSpecifications = content?.categories?.flatMap(({ categoryId, name, items }) => {
+    const specified = items.filter((item) => item.specification);
+    return specified.length ? [{ categoryId, name, items: specified }] : [];
+  }) ?? [];
   return (
     <div data-packet="proposal">
       <h1>Proposal</h1>
@@ -30,10 +34,21 @@ export function ProposalPaper({ packet }: { packet: Packet }) {
         <div><dt>Site</dt><dd>{packet.siteLabel}</dd></div>
         <div><dt>Estimate revision</dt><dd>{packet.revision}</dd></div>
       </dl>
-      {content && content.specifications.length > 0 && (
+      {content?.overview ? <section>
+        <h2>Overview</h2>
+        <p className="proposal-detail-text">{content.overview}</p>
+      </section> : null}
+      {content && (content.specifications.length > 0 || itemSpecifications.length > 0) && (
         <section>
           <h2>Specifications</h2>
           {content.specifications.map((row) => <p key={row.id}>{row.text}</p>)}
+          {itemSpecifications.map(({ categoryId, name, items }) => <div key={categoryId} className="proposal-item-specifications">
+            <h3>{name}</h3>
+            {items.map(({ itemId, name: itemName, specification }) => <div key={itemId}>
+              <h4>{itemName}</h4>
+              <p className="proposal-detail-text">{specification}</p>
+            </div>)}
+          </div>)}
         </section>
       )}
       <section>
