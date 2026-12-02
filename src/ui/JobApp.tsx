@@ -1,15 +1,18 @@
-import { useCallback, useEffect, useRef, useState, type ChangeEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import templateData from '../estimate/template.json';
-import { deriveDraft, formatCents, freezeTemplate, readEstimateDraft, type EstimateDraft, type EstimateTemplate } from '../estimate/model';
+import { deriveDraft, freezeTemplate, readEstimateDraft, type EstimateDraft, type EstimateTemplate } from '../estimate/model';
 import { noPendingEstimateEdits, pendingEditsBlockPreview, prunePendingEdits, type PendingEstimateEdits } from '../estimate/quantity-input';
 import { listJobRecords, loadFile, loadRecord, saveFile } from '../jobs/browser-store';
 import { readJobs, visibleJobs, type JobListEntry } from '../jobs/list';
-import { documentSizeError, isMediaType, maxDetailLength } from '../jobs/limits';
+import { documentSizeError, isMediaType } from '../jobs/limits';
 import { reconcileSyncResult, recordAfterApiRefresh, recordAfterOnline, recordAfterOpenSave, recordAfterTabBroadcast, recordForOpenJob } from '../jobs/reconcile';
 import { adoptLatestApiCopy, broadcastStored, documentRemovalResult, fetchServerDocument, flushJob, jobBroadcastName, loadApiJob, persistRecord, recordNeedsSync, refreshFromApi, removeSavedDocument, sha256Bytes } from '../jobs/sync';
 import { canPinPreview, detailsReady } from '../jobs/packet';
 import { keepBrowserCopy, keepTabCopy, recoveryPanel, shouldLoadBroadcast, snapshotDifferences, tabNoticeFor, useOtherTab, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
 import { EstimateHeaderFacts, EstimateScreen } from './EstimateScreen';
+import { httpScheduleTransport } from '../schedule/http-transport';
+import { jobSchedule, type JobScheduleFacts } from './job-facts';
+import { JobPage, inlinePreview, type DocumentPreview } from './JobPage';
 import { ScheduleRoute } from '../schedule/ScheduleRoute';
 import { DrawsRoute } from '../draws/DrawsRoute';
 import { AcceptEstimateAction } from './AcceptEstimateDialog';
@@ -68,22 +71,6 @@ function emptyRecord(jobId: string, writerId: string): LocalRecord {
     browserSaveError: false,
     writerId,
   };
-}
-
-function inlinePreview(mediaType: string): 'text' | 'image' | 'download' {
-  if (mediaType === 'image/svg+xml' || mediaType === 'text/html' || mediaType === 'application/xhtml+xml' || mediaType === 'text/xml' || mediaType === 'application/xml') return 'download';
-  if (mediaType.startsWith('image/')) return 'image';
-  if (mediaType === 'text/plain' || mediaType === 'application/json') return 'text';
-  return 'download';
-}
-
-function documentPlace(record: LocalRecord, documentId: string) {
-  const local = record.documentLocal?.[documentId] === true;
-  const state = record.documentSync[documentId];
-  if (local && state === 'server') return 'In this browser and the local API';
-  if (state === 'server') return 'On the local API';
-  if (state === 'missing') return 'Not in this browser';
-  return 'In this browser';
 }
 
 export function JobApp() {
@@ -212,6 +199,7 @@ export function JobApp() {
             jobId={jobId}
             route={'jobId' in route && route.jobId === jobId ? route : null}
             jobCount={allJobs}
+            jobStage={jobs.find((job) => job.jobId === jobId)?.stage ?? null}
             initialRecord={initialRecord}
             writerId={writerId}
             reportRecord={reportRecord}
@@ -266,10 +254,11 @@ function UnsentJobStatus({ record }: { record: LocalRecord }) {
 }
 
 /** Keep a visited job's draft and recovery state in its own workspace when another job or area is on screen. */
-function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportRecord }: {
+function JobWorkspace({ jobId, route, jobCount, jobStage, initialRecord, writerId, reportRecord }: {
   jobId: string;
   route: JobRoute | null;
   jobCount: number;
+  jobStage: JobListEntry['stage'];
   initialRecord: LocalRecord | null;
   writerId: string;
   reportRecord: (record: LocalRecord) => void;
@@ -287,11 +276,22 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
       live = false;
     };
   }, [jobId, screen, drawsReads]);
+  const [schedule, setSchedule] = useState<JobScheduleFacts>('loading');
+  useEffect(() => {
+    if (screen !== 'job') return;
+    let live = true;
+    setSchedule('loading');
+    void httpScheduleTransport().read(jobId).then(
+      (saved) => { if (live) setSchedule(saved ? jobSchedule(saved.document) : null); },
+      () => { if (live) setSchedule('unavailable'); },
+    );
+    return () => { live = false; };
+  }, [jobId, screen]);
   const reloadDraws = () => setDrawsReads((count) => count + 1);
   const [record, setRecord] = useState(initialRecord);
   const estimateLock = useEstimateLock(jobId, screen === 'preview' ? undefined : screen, record, drawsReads);
   const hasEstimate = Boolean(record?.snapshot.draft);
-  const [preview, setPreview] = useState<{ name: string; text?: string; url?: string; mediaType?: string; missing?: boolean } | null>(null);
+  const [preview, setPreview] = useState<DocumentPreview | null>(null);
   const [fileError, setFileError] = useState('');
   const [storeError, setStoreError] = useState('');
   // Typed estimate input not yet in the draft lives here, not in the Estimate screen, so switching screens keeps it and its preview block.
@@ -763,7 +763,11 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
   }, [jobRecordOpen]);
 
   if (!route) return null;
-  const stage = { hasEstimate: Boolean(record?.snapshot.draft), accepted: drawsStanding?.kind === 'accepted' };
+  const stage = {
+    hasEstimate: Boolean(record?.snapshot.draft),
+    accepted: drawsStanding?.kind === 'accepted',
+    toConfirm: jobPage && typeof schedule === 'object' ? schedule?.toConfirm : null,
+  };
   // Inside a job the header line names the job, with its customer beside it; its parts are the tabs under it.
   const customer = record?.snapshot.customerName || null;
   const shell = (children: ReactNode, actions?: ReactNode, title: string | null = 'Job', meta?: ReactNode) => (
@@ -841,17 +845,10 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
     </>
   ) : null;
   const onPreview = route.name === 'preview';
-  const acceptedPacket = estimateLock?.packet;
-  const contractAmount = route.name === 'job' && acceptedPacket?.digest ? acceptedPacket.contractorChargeCents : null;
   // The Job page's one action: start the estimate once the customer's name and site are in.
-  const jobActions = route.name === 'job' && !record.snapshot.draft ? (
+  const jobActions = (route.name === 'job' || route.name === 'estimate') && !record.snapshot.draft ? (
     <button type="button" className="button button-main" onClick={startEstimate} disabled={!ready}>Start estimate</button>
   ) : null;
-
-  const updateDetail = (field: 'customerName' | 'customerPhone' | 'siteLabel') => (event: ChangeEvent<HTMLInputElement>) => {
-    const value = event.target.value;
-    updateSnapshot((snapshot) => ({ ...snapshot, [field]: value }));
-  };
 
   return shell(
     <>
@@ -877,62 +874,16 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
           screenDraft ? <EstimateScreen draft={screenDraft} amountLocked={amountLocked} drawBook={drawsStanding?.kind === 'accepted' ? drawsStanding.state.book : undefined} onChange={updateDraft} pending={pendingEdits} onPendingChange={setPendingEdits} documents={record.snapshot.documents} />
             : <p className="page-state">The accepted estimate is unavailable.</p>
         ) : (
-          <div className="form-page job-page">
-            <section aria-labelledby="job-customer">
-              <h2 id="job-customer" className="section-head">Customer</h2>
-              <div className="form-rows">
-                <label className="form-row">
-                  <span className="form-label">Name</span>
-                  <input className="form-input" aria-label="Customer name" maxLength={maxDetailLength} value={record.snapshot.customerName} onChange={updateDetail('customerName')} />
-                </label>
-                <label className="form-row">
-                  <span className="form-label">Phone</span>
-                  <input className="form-input" aria-label="Customer phone" type="tel" maxLength={maxDetailLength} value={record.snapshot.customerPhone} onChange={updateDetail('customerPhone')} />
-                </label>
-                <label className="form-row">
-                  <span className="form-label">Site address</span>
-                  <input className="form-input" aria-label="Site address" maxLength={maxDetailLength} value={record.snapshot.siteLabel} onChange={updateDetail('siteLabel')} />
-                </label>
-              </div>
-            </section>
-            <section aria-labelledby="job-documents">
-              <h2 id="job-documents" className="section-head">Plans and documents</h2>
-              <ul className="form-rows document-list">
-                {record.snapshot.documents.map((document) => (
-                  <li key={document.id} className="form-row document-row">
-                    <span className="job-file-name">{document.name}</span>
-                    <span className="job-file-place">{documentPlace(record, document.id)}</span>
-                    <span className="job-row-actions">
-                      <button type="button" className="button" aria-label={`Open ${document.name}`} onClick={() => void reopenDocument(document)}>Open</button>
-                      <button type="button" className="button button-plain" aria-label={`Remove ${document.name}`} onClick={() => void removeDocument(document)}>Remove</button>
-                    </span>
-                  </li>
-                ))}
-                <li className="form-row document-add">
-                  <label className="button" aria-disabled={!ready || undefined}>
-                    Add a file
-                    <input className="visually-hidden" aria-label="Add a file" type="file" disabled={!ready} onChange={(event) => {
-                      const file = event.target.files?.[0];
-                      if (file) void attachFile(file);
-                      event.target.value = '';
-                    }} />
-                  </label>
-                </li>
-              </ul>
-              {fileError ? <p className="field-error" role="alert">{fileError}</p> : null}
-              {preview?.missing ? <p className="field-error" role="alert">{preview.name} is not in this browser.</p> : null}
-              {preview?.text != null ? <pre className="document-preview" data-document-preview="">{preview.text}</pre> : null}
-              {preview?.url && inlinePreview(preview.mediaType ?? '') === 'image' ? <img className="document-preview-image" src={preview.url} alt={preview.name} /> : null}
-              {preview?.url && inlinePreview(preview.mediaType ?? '') === 'download' ? <a href={preview.url} download={preview.name}>Download {preview.name}</a> : null}
-            </section>
-          </div>
+          <JobPage record={record} standing={drawsStanding} stage={jobStage} schedule={schedule}
+            onStart={startEstimate}
+            onDetail={(field, value) => updateSnapshot((snapshot) => ({ ...snapshot, [field]: value }))}
+            onOpen={reopenDocument} onRemove={removeDocument} onAttach={attachFile} preview={preview} fileError={fileError} />
         )}
       </div>}
     </>,
     onEstimate ? estimateActions : jobActions,
     onPreview ? null : onEstimate ? 'Estimate' : 'Job',
     onEstimate && screenDraft ? <EstimateHeaderFacts draft={screenDraft} locked={amountLocked} onChange={updateDraft} />
-      : contractAmount !== null ? <span className="head-figure">Contract <strong className="money">{formatCents(contractAmount)}</strong></span>
-        : undefined,
+      : undefined,
   );
 }

@@ -8,7 +8,8 @@ import { syntheticDrawBook } from '../src/draws/fixtures.ts';
 import { localBusinessDate, type Draw } from '../src/draws/model.ts';
 import { estimatePacketDigest, type Packet } from '../src/jobs/packet.ts';
 import { setQuantity } from '../src/estimate/model.ts';
-import type { JobSnapshot } from '../src/jobs/revision.ts';
+import { snapshotDifferences, type JobSnapshot } from '../src/jobs/revision.ts';
+import { jobMoney } from '../src/ui/job-facts.ts';
 import { drawsStoreFor } from './draws-store.ts';
 import { createJobStore, type JobStore } from './job-store.ts';
 import { httpStatus, runOperation, type OperationAnswer } from './operations.ts';
@@ -359,4 +360,52 @@ test('a pre-freeze acceptance and signing still read by estimate revision withou
   call('estimate.unlock', { baseRevision: 2, requestId: 'unlock', reason: 'Verify old signing' });
   call('estimate.accept', { requestId: 'new-accept' });
   assert.equal(call('preview.read').signed, 'signed_copy_pending');
+}));
+test('private job notes stay out of proposals, contracts, frozen acceptance, Draw packets and invoices', () => withEstimate((store, call) => {
+  const notes = 'SYNTHETIC PRIVATE NOTE 4186';
+  const before = store.readJob(jobId)!;
+  const old = call('job.read').snapshot as JobSnapshot;
+  assert.equal(old.customerEmail, '');
+  assert.equal(old.notes, '');
+  assert.deepEqual(store.readJob(jobId), before);
+  const refusal = runOperation(store, 'job.update_details', {
+    jobId, baseRevision: 3, requestId: 'oversize', notes: 'x'.repeat(10_001),
+  }, actor);
+  assert.equal(refusal.ok, false);
+  if (!refusal.ok) assert.match(refusal.error.message, /notes.*at most 10000 characters/);
+
+  call('job.update_details', { baseRevision: 3, requestId: 'add-notes', customerEmail: 'customer@example.test', notes });
+  const withNotes = store.readJob(jobId)!.snapshot;
+  assert.ok(snapshotDifferences(withNotes, before.snapshot).includes('Email differs.'));
+  assert.ok(snapshotDifferences(withNotes, before.snapshot).includes('Private notes differ.'));
+  assert.equal(withNotes.notes, notes);
+  call('documents.load_wording', { baseRevision: 1, requestId: 'terms',
+    pack: { schema: 'wording-pack/v1', source: 'Synthetic', papers: { 'contract.terms': { body: 'Terms for {customer}.' } } },
+  });
+  const working = call('preview.read') as unknown as Preview;
+  assert.ok(working.packet.contract);
+  assert.doesNotMatch(JSON.stringify(working.packet.contract), /SYNTHETIC PRIVATE NOTE 4186/);
+  const { contract: _contract, ...proposal } = working.packet;
+  assert.doesNotMatch(JSON.stringify(proposal), /SYNTHETIC PRIVATE NOTE 4186/);
+
+  call('estimate.accept', { requestId: 'accept' });
+  const accepted = call('preview.read') as unknown as Preview;
+  assert.ok(accepted.accepted);
+  assert.doesNotMatch(JSON.stringify(accepted.packet), /SYNTHETIC PRIVATE NOTE 4186/);
+  assert.doesNotMatch(JSON.stringify(drawsStoreFor(store).read(jobId)!.book.acceptedPackets), /SYNTHETIC PRIVATE NOTE 4186/);
+
+  const drawId = 'draw-one';
+  call('draws.create_draft', { baseRevision: 1, requestId: 'draft', drawId });
+  call('draws.set_line_amount', { baseRevision: 2, requestId: 'amount', drawId, lineId: 'materials', currentCents: 11_000 });
+  call('contract.record_signed', { baseRevision: 3, requestId: 'signed', signedBy: 'Synthetic Customer', signedOn: '2026-12-01' });
+  const { invoiceId } = call('draws.issue_draw', { baseRevision: 4, requestId: 'issue', drawId }).invoice as { invoiceId: string };
+  assert.doesNotMatch(JSON.stringify(call('draws.reprint_packet', { drawId })), /SYNTHETIC PRIVATE NOTE 4186/);
+  assert.doesNotMatch(JSON.stringify(call('billing.reprint_invoice', { invoiceId })), /SYNTHETIC PRIVATE NOTE 4186/);
+
+  const { data } = call('draws.get_book') as { data?: unknown };
+  const { summary } = data as { summary: unknown };
+  const { book, revision } = drawsStoreFor(store).read(jobId)!;
+  const money = jobMoney(withNotes, { kind: 'accepted', source: 'server', state: { book, revision, invoices: {} } }, 'signed');
+  assert.equal(money.kind, 'contract');
+  if (money.kind === 'contract') assert.deepEqual(money.summary, summary);
 }));

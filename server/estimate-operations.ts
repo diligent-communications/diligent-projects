@@ -63,6 +63,7 @@ import {
   isDocumentName,
   isMediaType,
   maxDetailLength,
+  maxJobNotesLength,
   maxDocumentBytes,
   maxDocumentNameLength,
   maxDocumentsPerJob,
@@ -171,7 +172,7 @@ function wholeNonNegative(value: unknown) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
-const snapshotKeys = ['jobId', 'customerName', 'customerPhone', 'siteLabel', 'templateId', 'draft', 'documents'];
+const snapshotKeys = ['jobId', 'customerName', 'customerEmail', 'customerPhone', 'siteLabel', 'notes', 'templateId', 'draft', 'documents'];
 const documentKeys = ['id', 'name', 'mediaType', 'byteLength', 'sha256'];
 const draftKeys = ['jobId', 'templateId', 'templateName', 'taxApplied', 'taxRateBps', 'categories', 'items', 'lines', 'proposal', 'defaultMarkupBps'];
 const lineFields = ['lineId', 'categoryId', 'itemId', 'name', 'unit', 'note', 'unitCostCents', 'markupBps', 'manualCostCents', 'link', 'taxable'];
@@ -250,6 +251,12 @@ export function snapshotProblem(jobId: string, value: unknown): string | null {
   }
   for (const key of ['customerName', 'customerPhone', 'siteLabel'] as const) {
     if ((value[key] as string).length > maxDetailLength) return `snapshot.${key} must be at most ${maxDetailLength} characters`;
+  }
+  for (const [key, limit] of [['customerEmail', maxDetailLength], ['notes', maxJobNotesLength]] as const) {
+    if (!Object.hasOwn(value, key)) continue;
+    const text = value[key];
+    if (typeof text !== 'string') return `snapshot.${key} must be a string`;
+    if (text.length > limit) return `snapshot.${key} must be at most ${limit} characters`;
   }
   if (!Array.isArray(value.documents)) return 'snapshot.documents must be a list';
   if (value.documents.length > maxDocumentsPerJob) return `a job may list at most ${maxDocumentsPerJob} documents`;
@@ -1045,7 +1052,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
       return {
         jobId: input.jobId,
         revision: job.revision,
-        snapshot: readEstimateSnapshot(job.snapshot),
+        snapshot: { ...readEstimateSnapshot(job.snapshot), customerEmail: job.snapshot.customerEmail ?? '', notes: job.snapshot.notes ?? '' },
         createdBy: job.createdBy ?? null,
         createdAt: job.createdAt ?? null,
         history: job.history.map((entry) => historyView(entry)),
@@ -1079,28 +1086,35 @@ export const estimateOperations: readonly OperationDefinition[] = [
   {
     name: 'job.update_details',
     tool: 'job_update_details',
-    title: 'Update job customer details',
-    description: 'Change the customer name, phone or site address. Fields left out keep their saved value.',
+    title: 'Update job details',
+    description: 'Change customer details or private notes. Fields left out keep their saved value.',
     access: 'write',
     revisioned: true,
     idempotent: true,
     destructive: false,
     subject: 'job',
-    app: 'Job page: Customer rows (Name, Phone, Site address)',
+    app: 'Job page: Customer rows (Name, Email, Phone, Site address) and Private notes',
     appRoutes: ['POST /api/jobs/:jobId/draft'],
     input: {
-      properties: writeFields(detailFields((name) => `${name}.`)),
+      properties: writeFields({
+        ...detailFields((name) => `${name}.`),
+        customerEmail: { type: 'string', maxLength: maxDetailLength, description: 'Customer email.' },
+        notes: { type: 'string', maxLength: maxJobNotesLength, description: 'Private job notes.' },
+      }),
       required: ['jobId', 'baseRevision', 'requestId'],
     },
     run(context, input) {
-      if (input.customerName === undefined && input.customerPhone === undefined && input.siteLabel === undefined) {
-        invalid('input', 'give at least one of customerName, customerPhone or siteLabel');
+      if (input.customerName === undefined && input.customerEmail === undefined && input.customerPhone === undefined
+          && input.siteLabel === undefined && input.notes === undefined) {
+        invalid('input', 'give at least one of customerName, customerEmail, customerPhone, siteLabel or notes');
       }
       return revisionedWrite(context, 'job.update_details', input, (current) => ({
         ...current,
         customerName: (input.customerName as string | undefined) ?? current.customerName,
         customerPhone: (input.customerPhone as string | undefined) ?? current.customerPhone,
         siteLabel: (input.siteLabel as string | undefined) ?? current.siteLabel,
+        ...(typeof input.customerEmail === 'string' ? { customerEmail: input.customerEmail } : {}),
+        ...(typeof input.notes === 'string' ? { notes: input.notes } : {}),
       }));
     },
   },

@@ -1,8 +1,9 @@
 export const maxDocumentBytes = 8 * 1024 * 1024;
 export const documentRequestLimit = 12_000_000;
 
-/** Longest customer name, phone or site address, in characters. The app's fields and every write share it. */
+/** Longest customer name, email, phone or site address, in characters. */
 export const maxDetailLength = 500;
+export const maxJobNotesLength = 10_000;
 /** Longest document name or media type, in characters. */
 export const maxDocumentNameLength = 255;
 

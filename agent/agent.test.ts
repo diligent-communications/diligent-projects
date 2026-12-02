@@ -130,8 +130,14 @@ async function syntheticJob(call: Call, jobId: string, label: string, attach: (i
 
   // 1. Create the job and update customer details.
   assert.equal(ok(await run('job.create', { jobId, customerName: 'Synthetic Customer', customerPhone: '555-0100', siteLabel: '100 Synthetic Street' })).revision, 1);
-  const details = ok(await run('job.update_details', { jobId, baseRevision: 1, requestId: `${jobId}-details`, customerPhone: '555-0199' }));
+  const details = ok(await run('job.update_details', {
+    jobId, baseRevision: 1, requestId: `${jobId}-details`, customerPhone: '555-0199',
+    customerEmail: 'customer@example.test', notes: 'Synthetic note for the project team',
+  }));
   assert.equal(details.revision, 2);
+  const detailsRead = ok(await call('job.read', { jobId })).snapshot as JobSnapshot;
+  assert.equal(detailsRead.customerEmail, 'customer@example.test');
+  assert.equal(detailsRead.notes, 'Synthetic note for the project team');
 
   // 2. Attach the synthetic plan and read it back byte for byte.
   used.add('document.attach');

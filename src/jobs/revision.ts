@@ -13,8 +13,10 @@ export type JobDocument = {
 export type JobSnapshot = {
   jobId: string;
   customerName: string;
+  customerEmail?: string;
   customerPhone: string;
   siteLabel: string;
+  notes?: string;
   templateId: string;
   draft: EstimateDraft | null;
   documents: JobDocument[];
@@ -148,8 +150,10 @@ export function documentFlagsForSnapshot(snapshot: JobSnapshot, ...sources: Arra
 
 export function isBlankSnapshot(snapshot: JobSnapshot) {
   return snapshot.customerName.trim() === ''
+    && (snapshot.customerEmail ?? '').trim() === ''
     && snapshot.customerPhone.trim() === ''
     && snapshot.siteLabel.trim() === ''
+    && (snapshot.notes ?? '').trim() === ''
     && snapshot.draft == null
     && snapshot.documents.length === 0;
 }
@@ -498,6 +502,8 @@ export function snapshotDifferences(local: JobSnapshot, other: JobSnapshot): str
   const lines: string[] = [];
   if (local.customerName !== other.customerName) lines.push(`Customer name: this tab has "${local.customerName}", the other copy has "${other.customerName}".`);
   if (local.customerPhone !== other.customerPhone) lines.push(`Phone: this tab has "${local.customerPhone}", the other copy has "${other.customerPhone}".`);
+  if ((local.customerEmail ?? '') !== (other.customerEmail ?? '')) lines.push('Email differs.');
+  if ((local.notes ?? '') !== (other.notes ?? '')) lines.push('Private notes differ.');
   if (local.siteLabel !== other.siteLabel) lines.push(`Site: this tab has "${local.siteLabel}", the other copy has "${other.siteLabel}".`);
   local = readEstimateSnapshot(local);
   other = readEstimateSnapshot(other);
