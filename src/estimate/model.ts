@@ -593,9 +593,10 @@ export function groupedEstimateAmounts(draft: StructuredEstimate, lines: readonl
   for (const line of lines) {
     const projection = projectLine(line, draft.defaultMarkupBps, draft.taxRateBps);
     if (projection.usedCostCents === null) continue;
-    const price = line.link === 'overridden'
-      ? BigInt(line.manualCostCents!) * priceScale
-      : BigInt(line.quantityThousandths!) * BigInt(line.unitCostCents!) * (basis + BigInt(effectiveMarkup(line, draft.defaultMarkupBps)));
+    const exactCostThousandths = line.link === 'overridden'
+      ? BigInt(projection.usedCostCents) * 1000n
+      : BigInt(line.quantityThousandths!) * BigInt(line.unitCostCents!);
+    const price = exactCostThousandths * (basis + BigInt(effectiveMarkup(line, draft.defaultMarkupBps)));
     exactPrice += price;
     if (line.taxable !== false) exactTaxablePrice += price;
     costCents = (costCents ?? 0) + projection.usedCostCents;

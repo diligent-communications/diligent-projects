@@ -181,7 +181,7 @@ test('an unbilled item can change its choice, while existing Cost-Plus terms ref
   assert.equal(store.readJob(jobId)?.revision, ungrouped.revision);
 });
 
-test('grouping uses exact fractional costs and manual amounts, leaves missing prices partial and splits whole-tax groups normally', (t) => {
+test('grouping uses exact fractional costs and marked-up manual costs, leaves missing prices partial and splits whole-tax groups normally', (t) => {
   const { draft, ordinary } = fixture(t);
   const itemId = draft.items[0]!.itemId;
   const fractional = putItem({ ...draft, lines: draft.lines.map((line, index) => ({ ...line,
@@ -190,10 +190,10 @@ test('grouping uses exact fractional costs and manual amounts, leaves missing pr
     ...(index === 2 ? { unitCostCents: null } : {}),
   })) }, { itemId, grouped: true });
   const amounts = groupedEstimateAmounts(fractional, fractional.lines);
-  assert.deepEqual([amounts.afterMarkupCents, amounts.totalCents, amounts.taxCents, amounts.taxableGrossCents], [12, 13, 1, 13]);
+  assert.deepEqual([amounts.afterMarkupCents, amounts.totalCents, amounts.taxCents, amounts.taxableGrossCents], [14, 15, 1, 15]);
   const packet = buildPacket({ ...ordinary, draft: fractional }, 3, starterTemplate);
   assert.deepEqual(packet.incomplete.map(({ name }) => name), ['Synthetic package']);
-  assert.equal(packet.lines[0]?.totalCents, 13);
+  assert.equal(packet.lines[0]?.totalCents, 15);
 
   const taxablePart = (grossCents: number, approvedCents: number, taxableGrossCents: number) => groupedTaxablePart(
     { approvedCents, group: { taxableGrossCents, children: [] } } satisfies Pick<DrawLine, 'approvedCents' | 'group'>, 0, grossCents)!;
@@ -204,4 +204,30 @@ test('grouping uses exact fractional costs and manual amounts, leaves missing pr
   assert.equal(taxablePart(40_000, 100_000, 100_000), 40_000);
   assert.equal(taxablePart(40_000, 100_000, 0), 0);
   assert.equal(taxablePart(0, 0, 0), 0);
+});
+
+test('grouping changes only price rounding for calculated, manual-cost and default-markup children', (t) => {
+  const { draft, ordinary } = fixture(t);
+  const itemId = draft.items[0]!.itemId;
+  const [calculated, manual, usesDefault] = draft.lines;
+  assert.ok(calculated && manual && usesDefault);
+  for (const { costs: [calculatedCost, manualCost, defaultCost], ordinaryPrices, groupedPrice, wholePrices } of [
+    { costs: [1004, 10_002, 1005], ordinaryPrices: [1130, 12_002, 1307], groupedPrice: 14_438, wholePrices: false },
+    { costs: [1000, 10_000, 1000], ordinaryPrices: [1125, 12_000, 1300], groupedPrice: 14_425, wholePrices: true },
+  ] as const) {
+    const priced: StructuredEstimate = { ...draft, defaultMarkupBps: 3000, lines: [
+      { ...calculated, unitCostCents: calculatedCost, markupBps: 1250 },
+      { ...manual, quantityThousandths: null, manualCostCents: manualCost, markupBps: 2000, link: 'overridden' },
+      { ...usesDefault, unitCostCents: defaultCost, markupBps: null },
+    ] };
+    const ungrouped = buildPacket({ ...ordinary, draft: priced }, 3, starterTemplate);
+    const grouped = buildPacket({ ...ordinary, draft: putItem(priced, { itemId, grouped: true }) }, 4, starterTemplate);
+    const childPrices = ungrouped.lines.map((line) => line.chargeCents);
+    const itemPrice = grouped.lines[0]?.chargeCents;
+    assert.deepEqual(childPrices, ordinaryPrices);
+    assert.equal(itemPrice, groupedPrice);
+    const ungroupedTotal = childPrices.reduce((sum, price) => sum + price, 0);
+    assert.ok(Math.abs(itemPrice - ungroupedTotal) < childPrices.length);
+    if (wholePrices) assert.equal(itemPrice, ungroupedTotal);
+  }
 });
