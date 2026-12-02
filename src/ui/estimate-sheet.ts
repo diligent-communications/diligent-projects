@@ -3,19 +3,19 @@ import { proposalContent, proposalListFields, putProposalRow, removeProposalRow,
 import { quantityEditUnresolved, type QuantityField } from '../estimate/quantity-input.ts';
 import type { SheetColumn } from '../grid/layout.ts';
 
-/** The 856 px wide layout follows estimate order. Item takes any spare room. */
+/** Item takes spare room. Unit, Lines and Helper give way first, in that order. */
 export const estimateColumns: SheetColumn[] = [
   { key: 'code', title: 'Code', type: 'text', width: 48, sortable: false, pin: 'left' },
-  { key: 'item', title: 'Item', type: 'text', width: 76, sortable: false, pin: 'left', grow: true },
-  { key: 'lines', title: 'Lines', type: 'number', width: 48, sortable: false },
+  { key: 'item', title: 'Item', type: 'text', width: 280, minWidth: 280, sortable: false, pin: 'left', grow: true },
+  { key: 'lines', title: 'Lines', type: 'number', width: 48, minWidth: 44, shrink: 2, sortable: false },
   { key: 'quantity', title: 'Qty', type: 'number', width: 72, sortable: false },
-  { key: 'unit', title: 'Unit', type: 'text', width: 80, sortable: false },
-  { key: 'unitCost', title: 'Unit cost', type: 'cents', width: 88, sortable: false },
-  { key: 'cost', title: 'My cost', type: 'cents', width: 108, sortable: false },
+  { key: 'unit', title: 'Unit', type: 'text', width: 80, minWidth: 56, shrink: 1, sortable: false },
+  { key: 'unitCost', title: 'Unit cost', type: 'cents', width: 108, minWidth: 108, sortable: false },
+  { key: 'cost', title: 'My cost', type: 'cents', width: 108, minWidth: 108, sortable: false },
   { key: 'markup', title: 'Markup', type: 'text', width: 88, sortable: false },
   { key: 'tax', title: 'Tax', type: 'text', width: 44, sortable: false },
-  { key: 'charge', title: 'Total', type: 'cents', width: 108, sortable: false },
-  { key: 'helper', title: 'Helper', type: 'text', width: 96, sortable: false },
+  { key: 'charge', title: 'Total', type: 'cents', width: 108, minWidth: 108, sortable: false },
+  { key: 'helper', title: 'Helper', type: 'text', width: 96, minWidth: 80, shrink: 3, sortable: false },
 ];
 
 /** New desktop columns are part of the existing main cell on a phone, even in a kept layout. */

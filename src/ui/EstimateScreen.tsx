@@ -984,6 +984,8 @@ export function EstimateScreen({
       />
       <HelperPane
         open={Boolean(paneLine || paneItem || paneCategory || paneProposal)}
+        rowKey={paneLine?.key ?? paneItem?.key}
+        firstFigure={paneLine ? 'unitCost' : 'cost'}
         title={paneLine?.line.name ?? paneItem?.name ?? paneCategory?.name ?? (paneProposal?.kind === 'proposal-row' ? paneProposal.row.text : 'Plans')}
         onClose={() => {
           setDismissedId(paneId);

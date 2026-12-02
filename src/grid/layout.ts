@@ -1,6 +1,8 @@
 /**
  * A sheet's visit layout lives in memory. Only an explicit Save view keeps a wide layout on the device.
  */
+import { grownColumns } from './column-widths.ts';
+export { grownColumns } from './column-widths.ts';
 
 export type SheetColumnType = 'text' | 'cents' | 'number' | 'date' | 'action';
 
@@ -16,39 +18,16 @@ export type SheetColumn = {
   pin?: 'left' | 'right';
   /** Takes a share of the room the columns leave, so its words are not cut on a wide window or with the pane closed. */
   grow?: boolean;
+  minWidth?: number;
+  maxWidth?: number;
+  /** Automatic columns give way in ascending order, as far as their minimum. */
+  shrink?: number;
+  /** Fit the displayed text before giving any spare width to growing columns. */
+  fitText?: boolean;
 };
 
-/**
- * Each visible automatic column takes a share of the room inside the sheet's
- * scroll holder that the current layout leaves, with its declaration as a floor.
- */
-export function grownColumns(
-  columns: readonly SheetColumn[],
-  room: number,
-  layout: readonly KeptColumn[] = [],
-  viewport = 1000,
-): readonly SheetColumn[] {
-  // Keep the compact layout's existing gutter and 16 px increments.
-  const compact = viewport < 1000;
-  const kept = new Map(layout.map((column) => [column.key, column]));
-  const visible = compact ? columns : columns.filter((column) => {
-    const previous = kept.get(column.key);
-    return !(previous ? previous.hidden : column.hidden);
-  });
-  const growing = visible.filter((column) => column.grow && (compact || !kept.get(column.key)?.width));
-  if (growing.length === 0) return columns;
-  const used = visible.reduce((sum, column) => sum + ((compact ? undefined : kept.get(column.key)?.width) ?? column.width), 0);
-  const spare = Math.max(0, Math.floor(room) - used - (compact ? 16 : 0));
-  const step = compact ? 16 : 1;
-  const share = Math.floor(spare / growing.length / step) * step;
-  let remainder = compact ? 0 : spare % growing.length;
-  if (!share && !remainder) return columns;
-  return columns.map((column) => {
-    if (!growing.includes(column)) return column;
-    const extra = remainder > 0 ? 1 : 0;
-    remainder -= extra;
-    return { ...column, width: column.width + share + extra };
-  });
+export function automaticWidth(column: SheetColumn) {
+  return column.grow || column.shrink !== undefined || column.fitText;
 }
 
 export type LayoutMode = 'wide' | 'narrow';
@@ -60,7 +39,9 @@ export type KeptColumn = { key: string; width?: number; hidden?: true; pin?: 'le
 export type KeptLayout = { columns: KeptColumn[]; sort: { key: string; dir: 'asc' | 'desc' }[]; group: ''; filters: [] };
 
 /** The layout a sheet opens with. Wide: every column at its width. Narrow: the main cell and the side value. */
-export function defaultView(mode: LayoutMode, room: number, columns: readonly SheetColumn[], narrow: NarrowShape) {
+export function defaultView(mode: LayoutMode, room: number, columns: readonly SheetColumn[], narrow: NarrowShape): {
+  columns: KeptColumn[]; sort: KeptLayout['sort']; group: '';
+} {
   if (mode === 'narrow') {
     const phoneColumns: KeptColumn[] = [
       { key: narrow.main, width: Math.max(160, Math.floor(room) - narrow.sideWidth - 2) },
@@ -71,8 +52,9 @@ export function defaultView(mode: LayoutMode, room: number, columns: readonly Sh
     }
     return { columns: phoneColumns, sort: [], group: '' };
   }
-  return { columns: columns.map(({ key, width, pin, hidden, grow }) => ({
-    key, ...(grow ? {} : { width }), ...(pin ? { pin } : {}), ...(hidden ? { hidden } : {}),
+  return { columns: columns.map((column) => ({
+    key: column.key, ...(automaticWidth(column) ? {} : { width: column.width }),
+    ...(column.pin ? { pin: column.pin } : {}), ...(column.hidden ? { hidden: true } : {}),
   })), sort: [], group: '' };
 }
 
@@ -233,14 +215,22 @@ export function createLayoutVisit(storage: () => KeyValueStore | null) {
         else if (current) phone.set(view, { layout: current, side: narrow.side });
         else phone.delete(view);
       },
-      autoWidths(room: number, viewport: number) {
+      autoWidths(room: number, viewport: number, textWidths?: ReadonlyMap<string, number>) {
         const layout = current?.columns ?? standard.columns;
         const fixed = new Map(layout.map(({ key, width }) => [key, width]));
         automatic.clear();
-        for (const column of grownColumns(declared, room, layout, viewport)) {
-          if (column.grow && fixed.get(column.key) === undefined) automatic.set(column.key, column.width);
+        const widths = new Map<string, number>();
+        for (const column of grownColumns(declared, room, layout, viewport, textWidths)) {
+          const width = fixed.get(column.key);
+          if (automaticWidth(column) && width === undefined) {
+            automatic.set(column.key, column.width);
+            widths.set(column.key, column.width);
+          } else if (width !== undefined && ((column.minWidth !== undefined && width < column.minWidth)
+            || (column.maxWidth !== undefined && width > column.maxWidth))) {
+            widths.set(column.key, column.width);
+          }
         }
-        return automatic;
+        return widths;
       },
       changed,
       saveView() {

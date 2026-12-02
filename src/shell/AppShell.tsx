@@ -53,6 +53,7 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
   }, []);
   const helper = useMemo(() => ({ node: pane, setOpen: setPaneOpen, visible: paneOpen }), [pane, paneOpen, setPaneOpen]);
   const frame = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLDivElement>(null);
   const activeDrag = useRef<(() => void) | null>(null);
   const [layout, setLayout] = useState(() => loadShellLayout(shellStorage));
   const [viewport, setViewport] = useState(() => typeof window === 'undefined' ? 0 : window.innerWidth);
@@ -62,7 +63,15 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
   }, []);
   const toggleSidebar = useCallback(() => applyLayout({ ...layout, collapsed: !layout.collapsed }), [applyLayout, layout]);
   useLayoutEffect(() => {
-    if (frame.current && !activeDrag.current) writePanelWidths(frame.current, layout, viewport);
+    const resize = () => {
+      if (frame.current && !activeDrag.current) writePanelWidths(frame.current, layout, viewport, content.current);
+    };
+    resize();
+    const body = content.current;
+    if (!body || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(resize);
+    observer.observe(body);
+    return () => observer.disconnect();
   }, [layout, viewport]);
   useEffect(() => {
     const resize = () => setViewport(window.innerWidth);
@@ -105,11 +114,11 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
           event.preventDefault();
           focusResizeHandle(event.currentTarget);
           activeDrag.current = dragPanel(event.nativeEvent, event.currentTarget,
-            (delta) => writePanelWidths(element, movePanel(layout, panel, delta, window.innerWidth, false), window.innerWidth),
+            (delta) => writePanelWidths(element, movePanel(layout, panel, delta, window.innerWidth, false), window.innerWidth, content.current),
             (delta) => {
               activeDrag.current = null;
               const next = movePanel(layout, panel, delta, window.innerWidth);
-              writePanelWidths(element, next, window.innerWidth);
+              writePanelWidths(element, next, window.innerWidth, content.current);
               if (next !== layout) applyLayout(next);
             });
         }}
@@ -194,7 +203,7 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
                 {nav.jobTabs.map((entry) => <NavLink key={entry.key} entry={entry} className="job-tab" />)}
               </nav>
             ) : null}
-            <div className="app-content">{children}</div>
+            <div className="app-content" ref={content}>{children}</div>
           </main>
           <aside className="helper-pane" id="projects-helper-pane" aria-label="Helper" hidden={!paneOpen} ref={setPane}>
             {paneOpen && !paneRequested ? <HelperContents title="Helper" onClose={() => setPaneOverride(false)} visible /> : null}

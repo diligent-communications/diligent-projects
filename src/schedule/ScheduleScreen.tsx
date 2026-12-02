@@ -901,7 +901,8 @@ export function ScheduleScreen({
       ) : (
         <ScheduleCalendar schedule={schedule} today={today} />
       )}
-      <HelperPane open={jobPane || paneTask !== null} title={jobPane ? 'Job start' : paneTask?.name ?? ''} onClose={closePane}>
+      <HelperPane open={jobPane || paneTask !== null} title={jobPane ? 'Job start' : paneTask?.name ?? ''} onClose={closePane}
+        rowKey={paneTask ? taskKey(paneTask.taskId) : undefined} firstFigure="start">
         <FieldRefusal.Provider value={reportFieldRefusal}>
           {jobPane ? (
             <div className="schedule-pane"><JobStart schedule={schedule} tryEdit={tryEdit} /></div>

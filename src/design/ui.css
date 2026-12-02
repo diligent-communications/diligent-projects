@@ -615,16 +615,16 @@ body:has(.shell-resize-overlay) { user-select: none; }
 }
 
 @media (min-width: 1200px) and (max-width: 1439px) {
-  .app-shell[data-helper="open"] .view-head,
-  .app-shell[data-helper="open"] .view-meta {
+  .app-shell[data-helper="open"][data-helper-placement="beside"] .view-head,
+  .app-shell[data-helper="open"][data-helper-placement="beside"] .view-meta {
     gap: var(--base-size-4) var(--base-size-8);
   }
 
-  .app-shell[data-helper="open"] .view-actions {
+  .app-shell[data-helper="open"][data-helper-placement="beside"] .view-actions {
     gap: var(--base-size-6);
   }
 
-  .app-shell[data-helper="open"] .view-job-customer {
+  .app-shell[data-helper="open"][data-helper-placement="beside"] .view-job-customer {
     display: none;
   }
 }
@@ -1269,8 +1269,8 @@ body:has(.shell-resize-overlay) { user-select: none; }
 /* ----------------------------------------------------------- the helper pane */
 
 /* The slot on the right that the open area fills for the line in hand (src/shell/HelperPane.tsx). It takes no room
-   while it is closed. From 1200 px it is a column beside the sheet; from 601 to 1199 px it opens over the sheet from
-   the right edge; on a phone it is a sheet from the foot of the screen. A rule on its left, its own header line the
+   while it is closed. On a desktop it docks when the sheet still fits, otherwise it opens from the right edge.
+   On a phone it is a sheet from the foot of the screen. A rule on its left, its own header line the
    height of the page's, then ruled rows. No card. */
 .helper-pane {
   box-sizing: border-box;
@@ -1435,11 +1435,11 @@ body:has(.shell-resize-overlay) { user-select: none; }
 }
 
 @media (min-width: 1200px) {
-  .app-shell[data-helper="open"] {
+  .app-shell[data-helper="open"][data-helper-placement="beside"] {
     grid-template-columns: var(--sidebar-panel-width, var(--sidebar-width)) minmax(0, 1fr) var(--helper-panel-width, var(--helper-width));
   }
 
-  .app-shell[data-helper="open"] .helper-pane {
+  .app-shell[data-helper-placement="beside"] .helper-pane {
     grid-area: 1 / 3;
     width: var(--helper-panel-width, var(--helper-width));
     position: sticky;
@@ -1447,7 +1447,7 @@ body:has(.shell-resize-overlay) { user-select: none; }
     height: var(--page-room);
   }
 
-  .shell-resize-helper {
+  .app-shell[data-helper-placement="beside"] .shell-resize-helper {
     position: sticky;
     display: block;
     grid-area: 1 / 3;
@@ -1456,9 +1456,26 @@ body:has(.shell-resize-overlay) { user-select: none; }
     margin-left: -4px;
     z-index: 2;
   }
+
+  .app-shell[data-helper-placement="over"] .shell-resize-helper {
+    position: fixed;
+    display: block;
+    top: var(--shell-header-room);
+    right: calc(var(--helper-panel-width, var(--helper-width)) - 4px);
+    bottom: var(--status-room);
+    z-index: 31;
+  }
+
+  .app-shell[data-helper-placement="over"] .helper-pane {
+    position: fixed;
+    top: var(--shell-header-room);
+    right: 0;
+    bottom: var(--status-room);
+    z-index: 30;
+  }
 }
 
-@media (min-width: 1000px) and (max-width: 1199px) {
+@media (min-width: 1000px) {
   .helper-pane { width: var(--helper-panel-width, var(--helper-width)); }
 }
 
