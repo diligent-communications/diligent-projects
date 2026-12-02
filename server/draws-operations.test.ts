@@ -959,7 +959,7 @@ function voidInvoice(store: DrawsStore, invoiceId: string, requestId: string) {
   return billing(store, 'billing.void_invoice', { invoiceId, baseRevision: invoiceRevision(store, invoiceId), requestId, reason: 'Synthetic correction' });
 }
 
-test('enabled final wording refuses issue before either store writes; a switched-off progress Draw can issue without wording', () => {
+test('unconditional-only wording allows progress issue without a waiver; conditional wording enables the requirement', () => {
   const store = seeded();
   const billingStore = billingStoreFor(jobStoreOf(store));
   for (const drawId of ['progress', 'final']) {
@@ -967,6 +967,11 @@ test('enabled final wording refuses issue before either store writes; a switched
     ok(write(store, 'draws.set_tax_rate', { drawId, taxRateBps: 0 }));
     ok(write(store, 'draws.set_line_amount', { drawId, lineId: 'ln-foundation', currentCents: 100 }));
   }
+  const unconditional = ok(billing(store, 'documents.load_wording', { baseRevision: 1, requestId: 'unconditional-only',
+    pack: { schema: 'wording-pack/v1', source: 'Synthetic', papers: { 'waiver.unconditional_progress': { body: 'Synthetic unconditional.' } } },
+  })) as unknown as { data: { waiverEnabled: boolean; waiverOnEveryDraw: boolean } };
+  assert.equal(unconditional.data.waiverEnabled, false);
+  assert.equal(unconditional.data.waiverOnEveryDraw, false);
   const progress = invoiceOf(write(store, 'draws.issue_draw', { drawId: 'progress' }));
   assert.equal(progress.number, 'INV-0001');
   assert.equal('waiver' in reprint(store, progress.invoiceId).face, false);
@@ -974,16 +979,18 @@ test('enabled final wording refuses issue before either store writes; a switched
   failure(write(store, 'draws.mark_draw_final', { drawId: 'final', final: 'true' }), 400, 'invalid_input');
   assert.equal(store.read('job-synthetic-1')?.revision, beforeMark);
   ok(write(store, 'draws.mark_draw_final', { drawId: 'final', final: true }));
-  ok(billing(store, 'documents.load_wording', { baseRevision: 1, requestId: 'progress-only',
+  const conditional = ok(billing(store, 'documents.load_wording', { baseRevision: 2, requestId: 'progress-only',
     pack: { schema: 'wording-pack/v1', source: 'Synthetic', papers: { 'waiver.conditional_progress': { body: 'Synthetic progress.' } } },
-  }));
+  })) as unknown as typeof unconditional;
+  assert.equal(conditional.data.waiverEnabled, true);
+  assert.equal(conditional.data.waiverOnEveryDraw, true);
   const beforeDraws = store.read('job-synthetic-1');
   const beforeBilling = billingStore.read();
   const issue = { drawId: 'final', requestId: 'final-once' };
   failure(write(store, 'draws.issue_draw', issue), 422, 'wording_not_loaded');
   assert.deepEqual(store.read('job-synthetic-1'), beforeDraws);
   assert.deepEqual(billingStore.read(), beforeBilling);
-  ok(billing(store, 'documents.load_wording', { baseRevision: 2, requestId: 'final-text',
+  ok(billing(store, 'documents.load_wording', { baseRevision: 3, requestId: 'final-text',
     pack: { schema: 'wording-pack/v1', source: 'Synthetic', papers: { 'waiver.conditional_final': { body: 'Synthetic final for {amount}.' } } },
   }));
   assert.equal(invoiceOf(write(store, 'draws.issue_draw', issue)).number, 'INV-0002');

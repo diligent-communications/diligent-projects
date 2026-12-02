@@ -137,8 +137,8 @@ test('proposal to signed contract to Draw through the real CLI, MCP and app tran
   refuses(await mcp('documents.load_wording', { baseRevision: 1, requestId: 'invalid-wording', pack: contractPack('{amout}') }), 'contract_text_invalid');
   ok(await cli('documents.load_wording', { baseRevision: 1, requestId: 'initial-wording', pack: contractPack('Contract amount is {contractAmount}.') }));
   const settings = ok(await cli('billing.update_settings', {
-    baseRevision: 1, requestId: 'settings', business: { name: 'Synthetic Builder', address: '100 Synthetic Way' },
-    contract: { signerName: 'Synthetic Signer', signerTitle: 'Manager' },
+    baseRevision: 1, requestId: 'settings',
+    business: { name: 'Synthetic Builder', address: '100 Synthetic Way', signerName: 'Synthetic Signer', signerTitle: 'Manager' },
   }));
   ok(await mcp('job.create', { jobId }));
   await edit(cli, 'job.update_details', 'details', { customerName: signer.signedBy, siteLabel: 'Synthetic Job Site' });

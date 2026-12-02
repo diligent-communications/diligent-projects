@@ -56,7 +56,7 @@ export function wordingStatus(database: Database): WordingStatus {
   };
 }
 
-export function createWordingStore(directory: string, legacySettings: () => BillingSettings) {
+export function createWordingStore(directory: string, legacySettings: () => Pick<BillingSettings, 'waivers' | 'contract'>) {
   const path = join(directory, 'wording.json');
   function save(database: Database) {
     const temp = `${path}.tmp`;

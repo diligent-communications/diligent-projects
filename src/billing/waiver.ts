@@ -1,5 +1,5 @@
 import { formatMoney } from '../draws/model.ts';
-import type { InvoiceFace } from './model.ts';
+import type { BusinessSigner, InvoiceFace } from './model.ts';
 import { sampleWordingNotice, unknownWordingField, wordingField } from './wording-fields.ts';
 
 export type WaiverKind = 'conditional_progress' | 'conditional_final';
@@ -30,19 +30,18 @@ export type InvoiceWaiver = {
 
 export const defaultWaivers: WaiverSettings = { progressText: '', finalText: '', signerName: '', signerTitle: '' };
 export const waiverTextLimit = 8000;
-export const waiverSignerLimit = 200;
 export const waiverFields = ['business', 'customer', 'jobSite', 'invoiceNumber', 'drawNumber', 'amount', 'throughDate'] as const;
 
 export function unknownWaiverField(text: string): string | undefined {
   return unknownWordingField(text, waiverFields, 'waiver_text_invalid')?.field;
 }
 
-export function buildDrawWaiver(face: InvoiceFace, settings: WaiverSettings): InvoiceWaiver | undefined {
+export function buildDrawWaiver(face: InvoiceFace, settings: WaiverSettings, signer: BusinessSigner): InvoiceWaiver | undefined {
   const isFinal = face.packet?.final === true;
   const kind = isFinal ? 'conditional_final' : 'conditional_progress';
   const text = isFinal ? settings.finalText : settings.progressText;
   const paper = isFinal ? settings.final : settings.progress;
-  if (!text.trim() || (settings.enabled === false && !paper?.sample)) return undefined;
+  if (settings.enabled === false || !text.trim()) return undefined;
 
   const fields: Record<(typeof waiverFields)[number], string> = {
     business: face.seller.name,
@@ -64,7 +63,7 @@ export function buildDrawWaiver(face: InvoiceFace, settings: WaiverSettings): In
     claimant: fields.business,
     customer: fields.customer,
     jobSite: fields.jobSite,
-    signerName: settings.signerName,
-    signerTitle: settings.signerTitle,
+    signerName: signer.signerName,
+    signerTitle: signer.signerTitle,
   };
 }

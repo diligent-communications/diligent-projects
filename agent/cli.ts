@@ -10,9 +10,11 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { basename } from 'node:path';
+import { logoMediaType } from '../server/billing-logo.ts';
 import { catalogView, findOperation, type FieldSchema, type OperationAnswer, type OperationDefinition } from '../server/operations.ts';
 import { maxDocumentBytes, oversizeDocumentMessage, refusedJsonNumber, refusedJsonNumberMessage } from '../src/jobs/limits.ts';
 import { wordingFileLimit } from '../src/documents/wording.ts';
+import { maxLogoBytes } from '../src/billing/model.ts';
 import { agentActor, apiAddress, callOperation } from './client.ts';
 
 export type CliResult = { code: number; stdout: string; stderr: string };
@@ -21,6 +23,7 @@ const globalFlags = ['api', 'actor-label', 'input', 'file'];
 /** Operations that take file bytes, which --file reads from disk. */
 const fileOperationsWithMetadata = new Set([
   'draws.attach_bill_document', 'draws.attach_change_order_document', 'contract.record_signed', 'contract.attach_signed_copy',
+  'billing.set_logo',
 ]);
 const fileOperations = new Set(['document.attach', 'draws.register_bill', 'draws.preflight_bill', ...fileOperationsWithMetadata]);
 const wordingFileOperation = 'documents.load_wording';
@@ -189,6 +192,12 @@ export async function runCli(argv: string[], env: Record<string, string | undefi
     }
     // Refused here, before the file is read or sent: a large body would otherwise be cut off by the API and look like
     // an unreachable API rather than the size refusal it is.
+    const isLogo = definition.name === 'billing.set_logo';
+    if (isLogo && (size < 1 || size > maxLogoBytes)) {
+      const message = 'The logo must be from 1 byte to 1 MB.';
+      const answer = { ok: false, operation: definition.name, error: { code: 'logo_invalid', message, details: { reason: message } } };
+      return { code: 1, stdout: `${JSON.stringify(answer, null, 2)}\n`, stderr: `logo_invalid: ${message}\n` };
+    }
     if (size > maxDocumentBytes) {
       const answer = { ok: false, operation: definition.name, error: { code: 'document_too_large', message: oversizeDocumentMessage } };
       return { code: 1, stdout: `${JSON.stringify(answer, null, 2)}
@@ -207,7 +216,7 @@ export async function runCli(argv: string[], env: Record<string, string | undefi
     } else {
       input.documentBase64 = bytes.toString('base64');
       if (fileOperationsWithMetadata.has(definition.name) && input.document === undefined) {
-        input.document = { fileName: basename(file), mediaType: 'application/octet-stream' };
+        input.document = { fileName: basename(file), mediaType: (isLogo && logoMediaType(bytes)) || 'application/octet-stream' };
       }
     }
   }

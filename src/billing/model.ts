@@ -29,13 +29,33 @@ export const limits = {
   email: 200,
   businessName: 200,
   businessAddress: 500,
+  businessWebsite: 200,
+  businessSigner: 200,
   lineDescription: 300,
   lines: 200,
   memo: 1000,
   voidReason: 300,
 } as const;
 
-export type Business = { name: string; address: string; phone: string; email: string };
+/** The printed fields. Older issued faces and accepted packets have no website field. */
+export type BusinessLetterhead = { name: string; address: string; phone: string; email: string; website?: string };
+export type BusinessSigner = { signerName: string; signerTitle: string };
+export type Business = BusinessLetterhead & BusinessSigner & { website: string };
+
+export const maxLogoBytes = 1024 * 1024;
+export type LogoMediaType = 'image/png' | 'image/jpeg';
+export type BusinessLogo = {
+  sha256: string;
+  fileName: string;
+  mediaType: LogoMediaType;
+  byteLength: number;
+  width: number;
+  height: number;
+};
+
+export function businessLetterhead({ name, address, phone, email, website }: BusinessLetterhead): BusinessLetterhead {
+  return { name, address, phone, email, ...(website?.trim() ? { website } : {}) };
+}
 
 export type BillingSettings = {
   revision: number;
@@ -43,6 +63,7 @@ export type BillingSettings = {
   /** The sequence the next issued invoice takes. It only goes up. */
   nextNumber: number;
   business: Business;
+  logo: BusinessLogo | null;
   waivers: WaiverSettings;
   /** Projects-wide contract wording. Empty text means none has been entered. */
   contract: ContractWording;
@@ -85,7 +106,7 @@ export type InvoiceFace = {
   number: string;
   kind: InvoiceKind;
   issueDate: string;
-  seller: Business;
+  seller: BusinessLetterhead;
   /** A Draw invoice issued with no Billing customer bills the Draw book's customer label: customerId null, no address. */
   billTo: { customerId: string | null; name: string; billingAddress: string };
   job: { jobId: string; siteLabel: string } | null;
@@ -162,6 +183,7 @@ const messages: Record<string, string> = {
   amount_out_of_range: 'That amount is outside the range an invoice can hold.',
   prefix_invalid: 'The prefix is 0 to 12 letters, digits or "-".',
   next_number_too_low: 'The next number can only be raised; numbers are never reused.',
+  signer_must_be_person: 'Enter the name of the person who signs for the business.',
 };
 
 export function billingMessage(code: string): string {

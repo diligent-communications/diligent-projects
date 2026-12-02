@@ -1,5 +1,5 @@
 import type { ContractWording } from '../billing/contract-wording.ts';
-import type { Business } from '../billing/model.ts';
+import { businessLetterhead, type BusinessLetterhead } from '../billing/model.ts';
 import { wordingField } from '../billing/wording-fields.ts';
 import { sha256Hex } from '../draws/packet.ts';
 import { formatCents, projectLine, type EstimateTemplate } from '../estimate/model.ts';
@@ -40,7 +40,7 @@ export type Packet = {
   plans: Pick<JobDocument, 'id' | 'name' | 'sha256'>[];
   exclusions: ProposalCostRow[];
   ownerObligations: ProposalRow[];
-  business: Business | null;
+  business: BusinessLetterhead | null;
   contract: { wording: string; signerName: string; signerTitle: string; terms: null } | null;
 };
 
@@ -49,7 +49,7 @@ export function estimatePacketDigest({ digest: _digest, ...content }: Pick<Packe
 }
 
 type PacketContext = {
-  business: Business;
+  business: BusinessLetterhead;
   contract: ContractWording;
 };
 
@@ -95,7 +95,8 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
     const document = documents.get(documentId);
     return document ? [{ id: document.id, name: document.name, sha256: document.sha256 }] : [];
   });
-  const business = context?.business && Object.values(context.business).some((value) => value.trim()) ? { ...context.business } : null;
+  const letterhead = context && businessLetterhead(context.business);
+  const business = letterhead && Object.values(letterhead).some((value) => value.trim()) ? letterhead : null;
   const wording = context?.contract;
   const fields: Record<string, string | undefined> = {
     business: business?.name,

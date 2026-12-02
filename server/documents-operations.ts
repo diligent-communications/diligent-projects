@@ -58,7 +58,7 @@ const read = operation('read_wording', 'read', 'Read a paper or list', 'Read wor
   return { ...paperStatus(entry), ...entry, paper: id };
 });
 
-const load = write('load_wording', 'Load a wording pack', 'Load or replace the papers and lists named in a wording-pack/v1 pack. Non-sample waiver wording enables waivers on every Draw.',
+const load = write('load_wording', 'Load a wording pack', 'Load or replace the papers and lists named in a wording-pack/v1 pack. Non-sample conditional waiver wording enables waivers on every Draw.',
   'Documents: Load or Save', { pack: { type: 'object', description: 'Wording pack with schema, source, optional sample, and at least one paper or list.' } },
   (input, actor, at) => (database) => {
     let pack;
@@ -76,7 +76,7 @@ const load = write('load_wording', 'Load a wording pack', 'Load or replace the p
       const earlier = database.papers[id];
       if (earlier) previous[id] = earlier;
       database.papers[id] = loadEntry({ slots }, pack.source, sample, at, actor);
-      if (id !== 'contract.terms' && !sample) database.waiverOnEveryDraw = true;
+      if ((id === 'waiver.conditional_progress' || id === 'waiver.conditional_final') && !sample) database.waiverOnEveryDraw = true;
     }
     const rows = pack.lists?.[exclusionsId];
     if (rows) {
