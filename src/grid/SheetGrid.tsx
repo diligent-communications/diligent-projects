@@ -23,6 +23,7 @@ import { moveTarget, type CellAt, type CellMove } from './keys.ts';
 import { createLayoutVisit, defaultView, deviceStorage, type LayoutMode, type NarrowShape, type SheetColumn } from './layout.ts';
 import { SheetBar } from './SheetBar.tsx';
 import { watchSheetPresentation } from './sheet-presentation.ts';
+import { holdSheetFocus } from './sheet-focus.ts';
 import { removeStatusItem, setStatusItem } from '../shell/status.ts';
 
 export type { SheetColumn } from './layout.ts';
@@ -251,8 +252,9 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
   // Up while the wrapper redraws or remakes the grid: a box blurred by that is not the person leaving it, so it saves
   // nothing (cells.tsx). Down once the rows are drawn again and focus is back.
   const redrawing = useRef(false);
-  // The box that had focus when a remake took the old grid down, and its caret, for the new grid's first draw.
-  const remadeFocus = useRef<{ box: HTMLElement; caret: readonly [number | null, number | null] | null } | null>(null);
+  const heldFocus = useRef<ReturnType<typeof holdSheetFocus> | null>(null);
+  const renderCount = useRef(0);
+  useEffect(() => () => heldFocus.current?.cancel(), []);
   const hooks = useRef({ onFocusRow, onEscape });
   hooks.current = { onFocusRow, onEscape };
 
@@ -353,14 +355,14 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
     };
     const onFocusOut = (event: FocusEvent) => {
       const lost = event.target;
-      if (event.relatedTarget || !(lost instanceof HTMLInputElement) || !lost.matches('[data-cell-input]') || Date.now() - pointedAt < 500) return;
-      const caret = [lost.selectionStart, lost.selectionEnd] as const;
+      if (redrawing.current || event.relatedTarget || !(lost instanceof HTMLInputElement) || !lost.matches('[data-cell-input]') || Date.now() - pointedAt < 500) return;
+      heldFocus.current?.cancel();
+      const focus = holdSheetFocus(root, lost);
+      heldFocus.current = focus;
       window.requestAnimationFrame(() => {
-        if (!lost.isConnected || !root.contains(lost) || document.activeElement === lost) return;
-        const now = document.activeElement;
-        if (now && now !== document.body && !(now.classList.contains('tabulator-cell') && now.contains(lost))) return;
-        lost.focus({ preventScroll: true });
-        if (caret[0] !== null && caret[1] !== null) lost.setSelectionRange(caret[0], caret[1]);
+        if (heldFocus.current !== focus || redrawing.current) return;
+        heldFocus.current = null;
+        focus.restore();
       });
     };
     root.addEventListener('focusin', onFocusIn);
@@ -456,6 +458,8 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
         }
         made = null;
         redrawing.current = false;
+        heldFocus.current?.cancel();
+        heldFocus.current = null;
         setState('failed');
         return;
       }
@@ -471,8 +475,9 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
       // A remake (the 600 px crossing) takes every box out of the page; the next draw puts them back, with focus.
       redrawing.current = true;
       const active = document.activeElement;
-      if (active instanceof HTMLElement && rootRef.current?.contains(active)) {
-        remadeFocus.current = { box: active, caret: active instanceof HTMLInputElement ? [active.selectionStart, active.selectionEnd] : null };
+      const root = rootRef.current;
+      if (!heldFocus.current?.box && active instanceof HTMLElement && root?.contains(active)) {
+        heldFocus.current = holdSheetFocus(root, active);
       }
       try {
         made?.destroy();
@@ -505,17 +510,11 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
       const scrollTop = page?.scrollTop;
       // A redraw puts the cell nodes into new places, which drops focus. Put it, and the caret, back afterwards.
       const active = document.activeElement;
-      const remade = remadeFocus.current;
-      remadeFocus.current = null;
-      const held = active instanceof HTMLElement && rootRef.current?.contains(active) ? active : remade?.box ?? null;
-      const caret = held === remade?.box ? remade.caret : held instanceof HTMLInputElement ? [held.selectionStart, held.selectionEnd] as const : null;
-      const restore = () => {
-        if (!held || !held.isConnected || document.activeElement === held) return;
-        const now = document.activeElement;
-        if (now && now !== document.body && !rootRef.current?.contains(now)) return;
-        held.focus({ preventScroll: true });
-        if (caret && held instanceof HTMLInputElement && caret[0] !== null && caret[1] !== null) held.setSelectionRange(caret[0], caret[1]);
-      };
+      const root = rootRef.current;
+      if (!heldFocus.current?.box && active instanceof HTMLElement && root?.contains(active)) {
+        heldFocus.current = holdSheetFocus(root, active);
+      }
+      const drawing = ++renderCount.current;
       redrawing.current = true;
       const gridRows: GridRow[] = rows.map((row) => ({
         key: row.key,
@@ -525,9 +524,12 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
         className: row.className ?? '',
         nodes: Object.fromEntries(columns.map((column) => [column.key, [container(row.key, column.key)]])),
       }));
-      void within(grid.render({ [SECTION]: gridRows }, { kind: gridRows.length ? 'loaded' : 'loaded-empty' }), GRID_START_LIMIT).then((drawn) => {
-        if (gridRef.current !== grid) return;
-        restore();
+      const finish = (drawn: boolean | 'late') => {
+        if (gridRef.current !== grid || drawing !== renderCount.current) return;
+        const focus = heldFocus.current;
+        heldFocus.current = null;
+        if (drawn === true) focus?.restore();
+        else focus?.cancel();
         if (page && scrollTop !== undefined && page.scrollTop !== scrollTop) page.scrollTop = scrollTop;
         redrawing.current = false;
         if (drawn !== true) {
@@ -539,7 +541,9 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
           }
           setState('failed');
         }
-      });
+      };
+      void within(grid.render({ [SECTION]: gridRows }, { kind: gridRows.length ? 'loaded' : 'loaded-empty' }), GRID_START_LIMIT)
+        .then(finish, () => finish(false));
     }
   }, [state, signature, made]);
 
