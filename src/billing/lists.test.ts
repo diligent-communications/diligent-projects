@@ -89,17 +89,14 @@ test('Settings shows a Contract heading with wording, signer name and signer tit
       contract: { ...defaultContract, text: 'Synthetic terms for {contractAmount}.', signerName: 'Sample Signer', signerTitle: 'Sample Role' },
     },
     send: async () => ({ ok: false as const, kind: 'refused' as const, code: 'x', message: 'x', details: {} }),
-    justSaved: false,
-    onSaved: () => undefined,
-    onReload: () => undefined,
   }));
   assert.match(html, /<h2 class="section-head">Contract<\/h2>/);
-  assert.match(html, /for="setting-contract-wording">Contract wording<\/label>/);
-  assert.match(html, /<textarea id="setting-contract-wording"[^>]*>Synthetic terms for \{contractAmount\}.<\/textarea>/);
+  assert.match(html, /aria-label="Edit Contract wording"[^>]*>Edit<\/button>/);
+  assert.match(html, /class="settings-wording-line">Synthetic terms for \{contractAmount\}.<\/span>/);
   assert.match(html, /id="setting-contract-signer-name"[^>]*value="Sample Signer"/);
-  assert.match(html, /for="setting-contract-signer-name">Signer name<\/label>/);
+  assert.match(html, /for="setting-contract-signer-name">Contract signer name<\/label>/);
   assert.match(html, /id="setting-contract-signer-title"[^>]*value="Sample Role"/);
-  assert.match(html, /for="setting-contract-signer-title">Signer title<\/label>/);
+  assert.match(html, /for="setting-contract-signer-title">Contract signer title<\/label>/);
   assert.match(html, /id="setting-signer-name"[^>]*value="Waiver Signer"/, 'the waiver signer row stays');
 });
 
@@ -111,4 +108,52 @@ test('the next invoice previews as it will print, and shows a dash while the pre
   assert.equal(nextInvoiceText('SYN-', '0', false), '—');
   assert.equal(nextInvoiceText('SYN-', 'abc', false), '—');
   assert.equal(nextInvoiceText('bad prefix!', '105', false), '—');
+});
+
+test('each settings write contains only the edited field and keeps numbers numeric', async () => {
+  const { rowPatch } = await load<SettingsModule>('/src/billing/SettingsScreen.tsx');
+  assert.deepEqual(rowPatch(['business', 'phone'], '555-0100'), { input: { business: { phone: '555-0100' } } });
+  assert.deepEqual(rowPatch(['business', 'address'], '1 Example Way\nSampletown'), { input: { business: { address: '1 Example Way\nSampletown' } } });
+  assert.deepEqual(rowPatch(['waivers', 'progressText'], ''), { input: { waivers: { progressText: '' } } });
+  assert.deepEqual(rowPatch(['contract', 'signerTitle'], 'Sample Role'), { input: { contract: { signerTitle: 'Sample Role' } } });
+  assert.deepEqual(rowPatch(['prefix'], 'SYN-'), { input: { prefix: 'SYN-' } });
+  assert.deepEqual(rowPatch(['nextNumber'], ' 123 '), { input: { nextNumber: 123 } });
+  assert.match(rowPatch(['nextNumber'], '9007199254740992').error ?? '', /whole number/);
+  assert.match(rowPatch(['prefix'], 'BAD PREFIX').error ?? '', /letters, digits/);
+});
+
+test('the wording dialog shows full text, allowed fields and a named refusal with Save and Cancel', async () => {
+  const { WordingDialog } = await load<typeof import('./WordingDialog.tsx')>('/src/billing/WordingDialog.tsx');
+  const html = renderToStaticMarkup(createElement(WordingDialog, {
+    title: 'Contract wording',
+    value: 'First line.\nSecond line.',
+    fields: ['contractAmount', 'customer'],
+    maxLength: 8000,
+    pending: false,
+    error: 'Unknown contract field {typo}.',
+    onClose: () => undefined,
+    onSave: () => undefined,
+  }));
+  assert.match(html, /<dialog [^>]*aria-labelledby/);
+  assert.match(html, /<textarea [^>]*aria-invalid="true"[^>]*>First line\.\nSecond line\.<\/textarea>/);
+  assert.match(html, /<code>\{contractAmount\}<\/code>.*<code>\{customer\}<\/code>/);
+  assert.match(html, /role="alert">Unknown contract field \{typo\}\.<\/p>/);
+  assert.match(html, /type="button"[^>]*>Cancel<\/button>/);
+  assert.match(html, /type="submit"[^>]*>Save<\/button>/);
+});
+
+test('a settings refusal and Revert belong to the affected row only', async () => {
+  const { SettingsRow } = await load<typeof import('../shell/SettingsRow.tsx')>('/src/shell/SettingsRow.tsx');
+  const html = renderToStaticMarkup(createElement(Fragment, null,
+    createElement(SettingsRow, {
+      id: 'prefix', title: 'Invoice prefix', description: 'Goes in front of every invoice number.', children: 'BAD PREFIX',
+      refusal: { message: 'Use up to 12 letters, digits or "-".', revert: () => undefined },
+    }),
+    createElement(SettingsRow, {
+      id: 'nextNumber', title: 'Next number', description: 'The next invoice takes this number. It only moves up.', children: '1',
+    }),
+  ));
+  const [refusedRow, otherRow] = html.split('data-setting="nextNumber"');
+  assert.match(refusedRow!, /data-setting="prefix".*id="setting-prefix-error" role="alert".*>Revert<\/button>/);
+  assert.doesNotMatch(otherRow!, /role="alert"|Revert/);
 });

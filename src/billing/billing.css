@@ -116,9 +116,50 @@
 
 /* ---------------------------------------------------------------- settings */
 
-.settings-control input,
-.settings-control textarea { width: 100%; }
-.settings-value { font-weight: var(--base-text-weight-semibold); white-space: nowrap; }
+.settings-row {
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  min-height: var(--control-medium-size);
+}
+
+.settings-label, .settings-wording-summary { display: grid; min-width: 0; }
+.settings-label > :first-child { font-weight: var(--base-text-weight-semibold); }
+.settings-description, .settings-wording-line, .settings-feedback {
+  color: var(--fgColor-muted);
+  font-size: var(--base-text-size-xs);
+}
+.settings-wording-line { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.settings-entry, .settings-refusal { display: flex; align-items: center; gap: var(--base-size-8); min-width: 0; }
+.settings-entry { justify-content: space-between; }
+.settings-row .form-input { min-width: 0; }
+.settings-row textarea { padding-block: var(--base-size-4); resize: vertical; }
+.settings-refusal { flex-wrap: wrap; margin-top: var(--base-size-4); }
+.settings-value { font-weight: var(--base-text-weight-semibold); overflow-wrap: anywhere; }
+.settings-wording-editor { padding-block: var(--base-size-8); resize: vertical; }
+.settings-wording-fields ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--base-size-4) var(--base-size-8);
+  margin: var(--base-size-4) 0 0;
+  padding: 0;
+  list-style: none;
+}
+.settings-unlock .inline-confirm { flex-wrap: wrap; }
+.settings-unlock .inline-confirm .form-input { flex-basis: 100%; }
+.settings-history { padding: var(--base-size-8) 0; border-bottom: var(--borderWidth-thin) solid var(--borderColor-muted); }
+
+@media (max-width: 600px) {
+  .settings-row { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (min-width: 601px) and (pointer: fine) {
+  .settings-row {
+    box-sizing: border-box;
+    min-height: 36px;
+    padding-block: 1px;
+  }
+  .settings-label, .settings-wording-summary { line-height: var(--base-size-16); }
+  .settings-row textarea { height: var(--control-medium-size); }
+}
 
 /* -------------------------------------------------------------- draft editor */
 

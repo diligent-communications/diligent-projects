@@ -1,17 +1,35 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { newRequestId } from '../draws/client.ts';
 import { callDrawsOperation, type EstimateLockStatus } from '../draws/http-transport.ts';
 import { maxUnlockReasonLength } from '../estimate/model.ts';
+
+import { SettingsRow } from '../shell/SettingsRow.tsx';
+import { removeStatusItem, setStatusItem } from '../shell/status.ts';
 
 export function EstimateUnlockSettings({ jobId, lock, onChange }: {
   jobId: string;
   lock: EstimateLockStatus;
   onChange: () => void;
 }) {
+  const [confirm, setConfirm] = useState(false);
+  const [saved, setSaved] = useState(false);
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const attempt = useRef<{ reason: string; baseRevision: number; requestId: string } | null>(null);
+
+  useEffect(() => {
+    if (!busy && !saved && !error) return removeStatusItem('estimate-unlock');
+    setStatusItem({
+      key: 'estimate-unlock',
+      name: 'Estimate',
+      short: busy ? 'Saving' : error ? 'Not saved' : 'Saved',
+      detail: error || (busy ? 'Saving the estimate unlock.' : 'Estimate unlock saved.'),
+      tone: busy ? 'busy' : error ? 'attention' : 'ok',
+      state: busy ? 'saving' : error ? 'refused' : 'saved',
+    });
+  }, [busy, error, saved]);
+  useEffect(() => () => removeStatusItem('estimate-unlock'), []);
 
   async function unlock() {
     const trimmed = reason.trim();
@@ -27,6 +45,8 @@ export function EstimateUnlockSettings({ jobId, lock, onChange }: {
     if (answer.ok) {
       attempt.current = null;
       setReason('');
+      setConfirm(false);
+      setSaved(true);
       onChange();
       return;
     }
@@ -39,20 +59,24 @@ export function EstimateUnlockSettings({ jobId, lock, onChange }: {
     <section aria-labelledby="estimate-settings" className="form-page">
       <h2 className="section-head" id="estimate-settings">Estimate · {jobId}</h2>
       <div className="form-rows">
-        <div className="form-row"><span className="form-label">Status</span><span>{lock.locked ? 'Accepted estimate' : 'Unlocked working copy'}</span></div>
-        {lock.locked ? (
-          <form onSubmit={(event) => { event.preventDefault(); void unlock(); }}>
-            <div className="form-row">
-              <label className="form-label" htmlFor="estimate-unlock-reason">Reason</label>
-              <div className="settings-control">
-                <input className="form-input" id="estimate-unlock-reason" value={reason} required maxLength={maxUnlockReasonLength} onChange={(event) => setReason(event.target.value)} disabled={busy} />
+        <SettingsRow id="unlock" title="Unlock estimate" description="Lets an accepted estimate be changed. The reason is kept on record.">
+          {!lock.locked ? <span>Unlocked working copy</span> : confirm ? (
+            <form className="settings-unlock" onSubmit={(event) => { event.preventDefault(); void unlock(); }}>
+              <div className="inline-confirm" role="group" aria-label="Unlock estimate?">
+                <input className="form-input" id="estimate-unlock-reason" aria-label="Reason" placeholder="Reason"
+                  value={reason} required maxLength={maxUnlockReasonLength} onChange={(event) => setReason(event.target.value)} disabled={busy} />
+                <button type="button" className="button" disabled={busy} onClick={() => {
+                  setConfirm(false);
+                  setReason('');
+                  setError('');
+                }}>Cancel</button>
                 <button type="submit" className="button" disabled={busy || !reason.trim()}>{busy ? 'Unlocking…' : 'Unlock estimate'}</button>
               </div>
-              {error ? <span role="alert" className="field-error">{error}</span> : null}
-            </div>
-          </form>
-        ) : null}
-        <details className="form-row">
+            </form>
+          ) : <button type="button" className="button" aria-describedby="setting-unlock-description" onClick={() => setConfirm(true)}>Unlock estimate</button>}
+          {error ? <span role="alert" className="field-error">{error}</span> : null}
+        </SettingsRow>
+        <details className="settings-history">
           <summary>Estimate history</summary>
           <ul>
             {[...lock.history].reverse().map((event, index) => (

@@ -228,7 +228,9 @@ test('an agent sets the series and issues, reprints, voids and reissues a standa
 
 type EstimateRow = { kind: string; lineId: string; projection: { quantityStatus: string; chargeBeforeTaxCents: number | null } };
 
-test('the full run: standalone and Draw invoices across the app transport, the real CLI and the MCP server', async () => {
+test('the full run: standalone and Draw invoices across the app transport, the real CLI and the MCP server', async (t) => {
+  // Match the API clock to the synthetic Draw issue date asserted by this run.
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-30T12:00:00Z') });
   const api = await startApi();
   const transport = new StdioClientTransport({
     command: process.execPath,
