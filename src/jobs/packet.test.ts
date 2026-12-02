@@ -152,6 +152,24 @@ test('scope totals keep unknown tax pending and retain known prices through zero
   ]);
 });
 
+test('without a tax rate a fractional zero charge is known only at the ungrouped rounding boundary', () => {
+  const { snapshot } = savedRecord();
+  let draft = readEstimateDraft(snapshot.draft!);
+  draft = putItem(draft, { itemId: 'synthetic-fraction-group', categoryId: 'rough-carpentry', name: 'Synthetic group', grouped: true });
+  const fractional = { quantityThousandths: 1, unitCostCents: 475, markupBps: 0, taxable: true };
+  draft = putLine(draft, { ...fractional, lineId: 'materials' });
+  draft = putLine(draft, { ...fractional, lineId: 'synthetic-fraction', itemId: 'synthetic-fraction-group', name: 'Synthetic fraction' });
+  const packet = buildPacket({ ...snapshot, draft }, 4, template);
+  const scope = packet.categories[0]!;
+  assert.equal(packet.lines.find(({ id }) => id === 'materials')?.chargeCents, 0);
+  assert.equal(scope.pricedTotalCents, 0);
+  assert.equal(scope.incomplete, true);
+  assert.deepEqual(scope.items.map(({ itemId, pricedTotalCents, incomplete }) => [itemId, pricedTotalCents, incomplete]), [
+    ['framing', 0, false],
+    ['synthetic-fraction-group', null, true],
+  ]);
+});
+
 test('a ready manual charge stays in the packet when quantity is unknown', () => {
   const snapshot = savedRecord().snapshot;
   const draft = setManualCost(snapshot.draft!, 'exterior-doors', 45000);

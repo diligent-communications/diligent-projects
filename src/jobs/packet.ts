@@ -102,14 +102,22 @@ function packetScopePrice(rows: LineTableRow[], taxPending: boolean): PacketScop
   return { pricedTotalCents: cents, incomplete: taxPending || incompleteCount > 0 };
 }
 
-function packetCategories(draft: StructuredEstimate, rows: EstimateTableRow[]): PacketCategory[] {
+function packetCategories(
+  draft: StructuredEstimate,
+  rows: EstimateTableRow[],
+  byLineId: ReadonlyMap<string, ProjectedLine>,
+  groups: ReturnType<typeof groupedEstimateEntries>,
+): PacketCategory[] {
   const itemsWithPendingTax = new Set<string>();
   if (draft.taxRateBps === null) {
     const scopeLines = draft.lines.filter((line) => {
+      if (!line.taxable) return true;
       // Grouped prices use the unrounded basis, so a rounded line zero can still carry taxable cost.
-      const hasTaxablePrice = line.taxable && (line.link === 'overridden'
-        ? line.manualCostCents !== null && line.manualCostCents > 0
-        : Number(line.quantityThousandths) > 0 && line.unitCostCents !== null && line.unitCostCents > 0);
+      const hasTaxablePrice = groups.has(line.itemId)
+        ? (line.link === 'overridden'
+          ? line.manualCostCents !== null && line.manualCostCents > 0
+          : Number(line.quantityThousandths) > 0 && line.unitCostCents !== null && line.unitCostCents > 0)
+        : (byLineId.get(line.lineId)?.chargeBeforeTaxCents ?? 0) > 0;
       if (hasTaxablePrice) itemsWithPendingTax.add(line.itemId);
       return !hasTaxablePrice;
     });
@@ -233,7 +241,7 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
     taxRateBps: draft.taxRateBps,
     amounts,
     contractorChargeCents,
-    categories: packetCategories(draft, rows),
+    categories: packetCategories(draft, rows, byLineId, groups),
     lines,
     incomplete,
     specifications: proposal.specifications.map((row) => ({ ...row })),
