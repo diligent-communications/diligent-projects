@@ -33,6 +33,7 @@ type Props = {
   /** On a phone the pane also carries the line's other columns (Approved, Prior, %, Left, Done). */
   lineFields?: ReactNode;
   lineNote?: ReactNode;
+  changeOrder?: boolean;
   onUseSuggestion: (lineId: string) => unknown;
   onOverride: (lineId: string, cents: number | null) => Promise<string | null> | void;
   onManualCost: (lineId: string, cents: number | null) => Promise<string | null> | void;
@@ -44,13 +45,16 @@ type Props = {
  * cost and profit to date against the target, and the three fields that change the figures. A finished line is
  * closed: no suggestion is offered, and it cannot be billed until it is reopened.
  */
-export function DrawHelperPanel({ row, locked, busy = false, lineFields, lineNote, onUseSuggestion, onOverride, onManualCost, onMarkup }: Props) {
+export function DrawHelperPanel({ row, locked, busy = false, lineFields, lineNote, changeOrder = false, onUseSuggestion, onOverride, onManualCost, onMarkup }: Props) {
   const overridden = row.overrideCostCents != null;
   const costPlus = row.pricing === 'cost_plus';
   const suggestion = row.done ? null : row.suggestedBillCents;
+  const hasCost = row.recordedCostCents != null || row.toDateCents !== 0 || row.profitToDateCents != null ||
+    row.recordedTargetBeforeTaxCents != null || (costPlus && row.ceilingCents != null) || overridden;
   return (
     <div className="draw-helper" data-helper-for={row.lineId} data-status={row.status.label}>
       <p className="helper-status">
+        {changeOrder ? 'Profit status: ' : null}
         <StatusWord row={row} />
         {row.done ? <span className="status-text tone-gray"> · Closed</span> : null}
       </p>
@@ -65,7 +69,7 @@ export function DrawHelperPanel({ row, locked, busy = false, lineFields, lineNot
           <dt>Tax</dt>
           <dd>{row.taxable == null ? 'Not chosen' : row.taxable ? 'Taxable' : 'Not taxable'}</dd>
         </div>
-        {row.done ? null : (
+        {row.done || (changeOrder && suggestion == null) ? null : (
           <>
             <div>
               <dt>Suggested</dt>
@@ -88,20 +92,21 @@ export function DrawHelperPanel({ row, locked, busy = false, lineFields, lineNot
           </button>
         </div>
       ) : null}
-      <h3>{costPlus ? 'Cost-Plus' : 'Cost and profit to date'}</h3>
-      <dl className="helper-rows" data-helper-figures="profit">
-        <div>
+      {!changeOrder || hasCost ? <>
+        <h3>{costPlus ? 'Cost-Plus' : 'Cost and profit to date'}</h3>
+        <dl className="helper-rows" data-helper-figures="profit">
+        {!changeOrder || row.recordedCostCents != null ? <div>
           <dt>Cost to date</dt>
           <dd><Money cents={row.recordedCostCents} /></dd>
-        </div>
+        </div> : null}
         <div>
           <dt>Billed through this Draw</dt>
           <dd><Money cents={row.toDateCents} /></dd>
         </div>
-        <div>
+        {!changeOrder || row.profitToDateCents != null ? <div>
           <dt>Profit to date</dt>
           <dd><Money cents={row.profitToDateCents} /></dd>
-        </div>
+        </div> : null}
         {costPlus ? (
           <>
             <div>
@@ -117,25 +122,26 @@ export function DrawHelperPanel({ row, locked, busy = false, lineFields, lineNot
               <dd>{row.markupBps == null ? <span className="money-missing">—</span> : formatRate(row.markupBps)}</dd>
             </div>
           </>
-        ) : (
+        ) : !changeOrder || row.recordedTargetBeforeTaxCents != null ? (
           <div>
             <dt>Target</dt>
             <dd><Money cents={row.recordedTargetBeforeTaxCents} /></dd>
           </div>
-        )}
+        ) : null}
         {overridden ? (
           <>
-            <div>
+            {!changeOrder || row.targetBeforeTaxCents != null ? <div>
               <dt>Target from cost to figure from</dt>
               <dd><Money cents={row.targetBeforeTaxCents} /></dd>
-            </div>
-            <div>
+            </div> : null}
+            {!changeOrder || row.basisProfitToDateCents != null ? <div>
               <dt>Profit on that cost</dt>
               <dd><Money cents={row.basisProfitToDateCents} /></dd>
-            </div>
+            </div> : null}
           </>
         ) : null}
-      </dl>
+        </dl>
+      </> : null}
       {/* Cost and markup belong to the line, not to one Draw, so they stay editable while an issued Draw is shown. */}
       <div className="helper-fields">
         <MoneyField

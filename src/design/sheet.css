@@ -29,7 +29,7 @@
 
 @media (min-width: 1200px) {
   /* Space to pan columns out from under the overlay, without taking width from the sheet. */
-  .app-shell[data-helper="open"][data-helper-placement="over"] .sheet-grid:is([data-sheet="estimate"], [data-sheet="schedule"])
+  .app-shell[data-helper="open"][data-helper-placement="over"] .sheet-grid:is([data-sheet="estimate"], [data-sheet="schedule"], [data-sheet="draws"])
     :is(.tabulator-table, .tabulator-headers)::after {
     position: absolute;
     inset: 0 calc(-1 * var(--helper-panel-width)) 0 100%;
@@ -39,6 +39,17 @@
 
   .sheet-grid [data-overlay-amount] .cell-money:not(:focus-within) {
     opacity: 0;
+  }
+}
+
+.sheet-grid [data-money-edge] .cell-money:not(:focus-within) {
+  opacity: 0;
+}
+
+@media (min-width: 601px) and (pointer: fine) {
+  .sheet-grid[data-sheet="draws"] [data-grid-host] .tabulator-row .tabulator-cell {
+    min-height: calc(var(--dg-row-min-height) - var(--borderWidth-thin));
+    padding-bottom: calc(var(--dg-cell-block-padding) - var(--borderWidth-thin));
   }
 }
 
@@ -446,6 +457,7 @@
 }
 
 .sheet-grid .band-title {
+  font-size: var(--base-text-size-xs);
   white-space: nowrap;
 }
 

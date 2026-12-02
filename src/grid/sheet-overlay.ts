@@ -85,3 +85,32 @@ export function watchSheetOverlay(frame: HTMLElement, pane: HTMLElement, rowKey:
     clear();
   };
 }
+/** A partially exposed money column is blank until scrolled fully into view. */
+export function watchMoneyEdges(holder: HTMLElement, header: Element, frame: HTMLElement | null, fields: ReadonlySet<string>) {
+  let marked: Element[] = [];
+  const clear = () => {
+    for (const cell of marked) cell.removeAttribute('data-money-edge');
+    marked = [];
+  };
+  const measure = () => {
+    const bounds = holder.getBoundingClientRect();
+    const pane = frame?.dataset.helper === 'open' && frame.dataset.helperPlacement === 'over' && window.innerWidth >= 1200
+      ? frame.querySelector('.helper-pane:not([hidden])') : null;
+    const right = Math.min(bounds.left + holder.clientWidth, pane?.getBoundingClientRect().left ?? Infinity);
+    const columns = [...header.querySelectorAll('.tabulator-col[tabulator-field]')];
+    const left = columns.reduce((edge, column) => column.matches('.tabulator-frozen:not(.tabulator-frozen-right)')
+      ? Math.max(edge, column.getBoundingClientRect().right) : edge, bounds.left);
+    clear();
+    for (const column of columns) {
+      const field = column.getAttribute('tabulator-field')!;
+      if (!fields.has(field)) continue;
+      const cell = column.getBoundingClientRect();
+      if ((cell.left < left - 0.5 && cell.right > left) || (cell.left < right && cell.right > right + 0.5)) {
+        marked.push(...holder.querySelectorAll(`.tabulator-cell[tabulator-field="${CSS.escape(field)}"]`));
+      }
+    }
+    for (const cell of marked) cell.setAttribute('data-money-edge', '');
+  };
+  holder.addEventListener('scroll', measure, { passive: true });
+  return { measure, stop: () => { holder.removeEventListener('scroll', measure); clear(); } };
+}

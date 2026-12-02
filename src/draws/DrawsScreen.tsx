@@ -32,7 +32,7 @@ import {
 import type { DrawCommand } from './commands.ts';
 import { DrawHelperPanel, sheetMoney } from './DrawHelperPanel.tsx';
 import { ChangeOrderPane, changeOrderMessageRow, changeOrderSheetRows, useChangeOrderControls } from './ChangeOrderPane.tsx';
-import { columnsForGrowth, drawColumns, drawKindLabel, drawNarrow, drawSheetRows, ITEM_GROWS_FROM, lineIdOfKey, lineKey } from './draws-sheet.ts';
+import { drawColumnKey, drawColumns, drawKindLabel, drawNarrow, drawNumbers, drawPickerLabel, drawSheetRows, lineIdOfKey, lineKey } from './draws-sheet.ts';
 import { drawColumnAmounts, drawJobSummary, sheetDraws } from './sheet-figures.ts';
 import type { BillToChoice, DrawsBillingReads, drawsScreenHooks } from './http-transport.ts';
 import { invoiceHref } from '../billing/BillingChrome.tsx';
@@ -91,21 +91,6 @@ type Props = {
 };
 
 type Run = (command: DrawCommand, options?: ApplyOptions) => Promise<CommandOutcome>;
-
-/**
- * "Draw 2 · INV-0007" for an issued Draw (its invoice number read from Billing; a Draw issued before Draw invoices
- * carries its old preview number), "Draft, reopened Draw 2" for a reopened draft, otherwise "Draft <id>".
- */
-export function drawName(draw: Draw, invoices?: Record<string, DrawInvoiceFact>): string {
-  if (!draw.issue) {
-    if (draw.final) return 'Draft (Final)';
-    const reopened = draw.priorIssues?.at(-1);
-    return reopened ? `Draft, reopened Draw ${reopened.drawNumber}` : `Draft ${draw.drawId}`;
-  }
-  const number = ownValue(invoices, draw.drawId)?.number ?? draw.issue.invoiceNumber;
-  const label = `${drawKindLabel(draw)} ${draw.issue.drawNumber}`;
-  return number ? `${label} · ${number}` : label;
-}
 
 /** A write failure for the saved invoice identity, before or after a reload. */
 type UnfinishedIssue = { drawId: string; drawNumber: number | null; invoiceId: string; message: string };
@@ -183,21 +168,6 @@ export function DrawsScreen(props: Props) {
   return <DrawsScreenForJob key={startBook.jobId} {...props} />;
 }
 
-/** True from this window width up. The grid grows a flagged column on every screen wider than 600 px, so Draws withholds the flag until {@link ITEM_GROWS_FROM}. */
-function useMinWidth(px: number): boolean {
-  const query = `(min-width: ${px}px)`;
-  const [matches, setMatches] = useState(() => typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia(query).matches);
-  useEffect(() => {
-    if (typeof window.matchMedia !== 'function') return undefined;
-    const media = window.matchMedia(query);
-    const follow = () => setMatches(media.matches);
-    follow();
-    media.addEventListener('change', follow);
-    return () => media.removeEventListener('change', follow);
-  }, [query]);
-  return matches;
-}
-
 function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = null, actor = { kind: 'person' }, onCommand, onReload, onFinishInvoice, onReadBillDocument, onReadChangeOrderDocument, invoices: controlledInvoices, billing, initialDrawId = null, device, issueDisabledReason }: Props) {
   const startBook = controlledBook ?? initialBook;
   if (!startBook) throw new Error('DrawsScreen needs a book or an initialBook.');
@@ -223,7 +193,6 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   }
   const drawId = resolveDrawId(book, chosenDrawId);
   const narrow = useNarrowScreen();
-  const itemGrows = useMinWidth(ITEM_GROWS_FROM);
   // The row with focus (a wide screen's pane follows it), the row a phone opened with a tap, and the row whose pane
   // Escape closed (it opens again when another row takes focus). The Contingency pool opens from the header.
   const [focusedKey, setFocusedKey] = useState<PaneKey | null>(null);
@@ -298,10 +267,11 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
 
   const draw = book.draws.find((item) => item.drawId === drawId) ?? null;
   const orderedDraws = useMemo(() => sheetDraws(book), [book]);
+  const numbers = useMemo(() => drawNumbers(orderedDraws), [orderedDraws]);
   const costPlusJob = book.pricing === 'cost_plus';
   const columns = useMemo(
-    () => columnsForGrowth(drawColumns(orderedDraws, draw, costPlusJob, invoices, narrow), itemGrows),
-    [orderedDraws, draw, costPlusJob, invoices, narrow, itemGrows],
+    () => drawColumns(orderedDraws, draw, costPlusJob, invoices, narrow),
+    [orderedDraws, draw, costPlusJob, invoices, narrow],
   );
   const locked = draw?.status === 'issued';
   // Unsubmitted add rows and their refusals belong to this editable Draw visit.
@@ -320,7 +290,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   const issueFailure = draw && unfinished?.drawId === draw.drawId && (!invoiceFact || invoiceFact.invoiceId === unfinished.invoiceId)
     ? unfinished : null;
   const missingInvoiceId = invoiceFact?.status === 'missing' ? invoiceFact.invoiceId : !invoiceFact ? issueFailure?.invoiceId : undefined;
-  const drawLabel = draw ? drawName(draw, invoices) : '';
+  const drawLabel = draw ? `Draw ${numbers.get(draw.drawId)}` : '';
   useDocumentTitle(`Draws · ${book.jobLabel}`, 1);
   // Sheet and Draw Helper share one order: categories grouped in Draw-screen order, keyed by stable line id.
   const computed = useMemo(() => {
@@ -661,7 +631,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
       {book.draws.length === 0 ? <option value="">No Draws yet</option> : null}
       {book.draws.map((item) => (
         <option key={item.drawId} value={item.drawId}>
-          {drawName(item, invoices)}
+          {drawPickerLabel(item, numbers.get(item.drawId)!, ownValue(invoices, item.drawId))}
         </option>
       ))}
     </select>
@@ -675,32 +645,34 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     void apply({ type: 'mark_draw_final', drawId: target.drawId, final });
   }
 
+  const lineHelp = paneLine && draw ? (
+    <DrawHelperPanel
+      key={paneLine.lineId}
+      row={paneLine}
+      locked={locked}
+      busy={busy}
+      lineFields={narrow ? <LineFields row={paneLine} drawId={draw.drawId} locked={locked} busy={busy} apply={apply} costPlusJob={costPlusJob} /> : null}
+      lineNote={<PanelNote {...drawNoteProps(draw, paneLine.lineId, locked, apply)} />}
+      changeOrder={Boolean(paneOrder)}
+      onUseSuggestion={(lineId) => apply({ type: 'apply_suggestion', drawId: draw.drawId, lineId })}
+      onOverride={(lineId, cents) => apply({ type: 'set_cost_override', lineId, overrideCostCents: cents })}
+      onManualCost={(lineId, cents) => apply({ type: 'set_manual_cost', lineId, manualCostCents: cents })}
+      onMarkup={(lineId, bps) => apply({ type: 'set_markup', lineId, markupBps: bps })}
+    />
+  ) : null;
+
   return (
     <DraftContext.Provider value={draftStore}>
       <ViewHead
         title="Draws"
         meta={
           <>
-            <span className="draws-head-facts head-figure">
-              <span>{costPlusJob ? 'Estimate' : 'Contract'} <strong className="money">{sheetMoney(summary.contractCents)}</strong></span>
-              <span>Billed <strong className="money">{sheetMoney(summary.billedCents)}</strong>{billedPercent === null ? '' : ` (${billedPercent}%)`}</span>
-              <span>Left <strong className="money">{sheetMoney(summary.leftCents)}</strong></span>
-            </span>
             {drawPicker}
             {costPlusJob ? <span className="status-word" data-draws-pricing="">Cost-Plus</span> : null}
           </>
         }
         actions={
           <>
-            <button
-              type="button"
-              className="button button-plain head-figure"
-              aria-expanded={poolOpen}
-              data-remaining-cents={ledger.remainingCents ?? 'unfunded'}
-              onClick={() => setPoolOpen((open) => !open)}
-            >
-              {ledger.label} <span className="money">{ledger.fundedCents == null ? 'not funded' : `${sheetMoney(ledger.remainingCents ?? 0)} left`}</span>
-            </button>
             <button type="button" className={!draw ? 'button button-main' : 'button'} disabled={busy} onClick={chooseNewDraft}>
               New draft
             </button>
@@ -826,6 +798,20 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
           </p>
         ) : null}
 
+        <div className="draws-job-summary no-print" role="group" aria-label="Draws job summary">
+          <span>{costPlusJob ? 'Estimate' : 'Contract'} <strong className="money">{sheetMoney(summary.contractCents)}</strong></span>
+          <span>Billed <strong className="money">{sheetMoney(summary.billedCents)}</strong>{billedPercent === null ? '' : ` (${billedPercent}%)`}</span>
+          <span>Left <strong className="money">{sheetMoney(summary.leftCents)}</strong></span>
+          <button
+            type="button"
+            className="button button-plain"
+            aria-expanded={poolOpen}
+            data-remaining-cents={ledger.remainingCents ?? 'unfunded'}
+            onClick={() => setPoolOpen((open) => !open)}
+          >
+            {ledger.label} <span className="money">{ledger.fundedCents == null ? 'not funded' : `${sheetMoney(ledger.remainingCents ?? 0)} left`}</span>
+          </button>
+        </div>
         {!draw ? (
           <p className="draws-empty">No Draws yet.</p>
         ) : view === 'packet' ? (
@@ -905,41 +891,26 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
           <VendorBillPanel book={book} apply={apply} busy={busy} documents={documents.current} standalone={!onCommand} readDocument={onReadBillDocument} />
         ) : null}
       </section>
-      <HelperPane open={paneOpen} title={paneTitle} onClose={closePane}>
+      <HelperPane open={paneOpen} title={paneTitle} onClose={closePane} rowKey={paneKey ?? undefined} firstFigure={draw ? drawColumnKey(draw.drawId) : undefined}>
         {paneKey === POOL ? (
           <PoolPane ledger={ledger} apply={apply} />
-        ) : (paneLine || paneOrder) && draw ? (
-          <>
-            {paneOrder ? (
-              <ChangeOrderPane
-                key={JSON.stringify([draw.drawId, paneOrder.changeOrderId])}
-                order={paneOrder}
-                lines={book.lines}
-                canVoid={!book.draws.some((item) => item.entries.some((entry) => entry.lineId === paneOrder.changeOrderId && entry.currentCents > 0))}
-                busy={busy}
-                controls={changeOrders}
-                documents={documents.current}
-                readDocument={onReadChangeOrderDocument}
-              />
-            ) : null}
-            {narrow && paneOrder?.status === 'draft' ? (
+        ) : paneOrder && draw ? (
+          <ChangeOrderPane
+            key={JSON.stringify([draw.drawId, paneOrder.changeOrderId])}
+            order={paneOrder}
+            lines={book.lines}
+            canVoid={!book.draws.some((item) => item.entries.some((entry) => entry.lineId === paneOrder.changeOrderId && entry.currentCents > 0))}
+            busy={busy}
+            controls={changeOrders}
+            documents={documents.current}
+            readDocument={onReadChangeOrderDocument}
+          >
+            {paneOrder.status === 'draft' ? (
               <div className="helper-fields"><PanelNote {...drawNoteProps(draw, paneOrder.changeOrderId, locked, apply)} /></div>
-            ) : null}
-            {paneLine ? (
-                <DrawHelperPanel
-                  key={paneLine.lineId}
-                  row={paneLine}
-                  locked={locked}
-                  busy={busy}
-                  lineFields={narrow ? <LineFields row={paneLine} drawId={draw.drawId} locked={locked} busy={busy} apply={apply} costPlusJob={book.pricing === 'cost_plus'} /> : null}
-                  lineNote={narrow ? <PanelNote {...drawNoteProps(draw, paneLine.lineId, locked, apply)} /> : null}
-                  onUseSuggestion={(lineId) => apply({ type: 'apply_suggestion', drawId: draw.drawId, lineId })}
-                  onOverride={(lineId, cents) => apply({ type: 'set_cost_override', lineId, overrideCostCents: cents })}
-                  onManualCost={(lineId, cents) => apply({ type: 'set_manual_cost', lineId, manualCostCents: cents })}
-                  onMarkup={(lineId, bps) => apply({ type: 'set_markup', lineId, markupBps: bps })}
-                />
-            ) : null}
-          </>
+            ) : lineHelp}
+          </ChangeOrderPane>
+        ) : lineHelp ? (
+          lineHelp
         ) : paneCharge && draw ? (
           <ChargePane book={book} row={paneCharge.row} locked={locked || paneCharge.drawId !== draw.drawId} busy={busy}
             onRemove={() => void apply({ type: 'remove_contingency_row', drawId: paneCharge.drawId, rowId: paneCharge.row.rowId })}

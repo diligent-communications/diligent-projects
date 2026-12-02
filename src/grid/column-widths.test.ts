@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { estimateColumns } from '../ui/estimate-sheet.ts';
-import { grownColumns } from './column-widths.ts';
+import { fitColumns, grownColumns } from './column-widths.ts';
 import { createLayoutVisit, type SheetColumn } from './layout.ts';
 
 test('Estimate fills the available room, then gives Unit, Lines and Helper before scrolling at the floors', () => {
@@ -39,4 +39,35 @@ test('resizing a sheet recomputes automatic widths without adding them to a save
   assert.equal(visit.load()?.columns.find(({ key }) => key === 'unit')?.width, undefined);
   assert.equal(visit.autoWidths(1199, 1440).get('unit'), 80);
   assert.equal(visit.autoWidths(1199, 1440).get('item'), 399);
+});
+
+test('optional columns give way before money, and automatic visibility does not save a view', () => {
+  const columns: SheetColumn[] = [
+    { key: 'name', title: 'Name', type: 'text', width: 280, minWidth: 280, grow: true },
+    { key: 'amount', title: 'Amount', type: 'cents', width: 100, fitText: true },
+    { key: 'note', title: 'Note', type: 'text', width: 160, drop: 1 },
+    { key: 'status', title: 'Status', type: 'text', width: 100, coveredByHelper: true },
+  ];
+  const text = new Map([['amount', 132]]);
+  assert.deepEqual([...fitColumns(columns, 500, [], 1440, text).hidden], ['note']);
+  const beside = fitColumns(columns, 580, [{ key: 'amount', width: 101 }], 1440, text, true);
+  assert.deepEqual([...beside.hidden], ['status']);
+  assert.equal(beside.columns.find(({ key }) => key === 'amount')?.width, 132);
+
+  const storage = new Map<string, string>();
+  const open = () => createLayoutVisit(() => ({
+    getItem: (key) => storage.get(key) ?? null,
+    setItem: (key, value) => void storage.set(key, value),
+    removeItem: (key) => void storage.delete(key),
+  }))('draws', 'wide', columns, 580, { main: 'name', side: 'amount', sideWidth: 112 });
+  const visit = open();
+  assert.equal(visit.autoSizing(400, 1440, text).visibility.get('note'), false);
+  assert.equal(visit.changed(), false);
+  assert.equal(visit.saveView(), false);
+  const order = columns.map(({ key }) => ({ key }));
+  visit.save({ columns: order.map((column) => column.key === 'note' ? { ...column, hidden: true } : column) });
+  assert.equal(visit.autoSizing(700, 1920, text).visibility.get('note'), false);
+  visit.save({ columns: order });
+  assert.equal(visit.saveView(), true);
+  assert.equal(open().autoSizing(400, 1440, text).visibility.get('note'), true);
 });

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { applyDrawCommand, type CommandContext, type DrawCommand } from './commands.ts';
-import { createLayoutVisit, grownColumns } from '../grid/layout.ts';
-import { columnsAtWidth, drawColumns, drawLineTotals, drawNarrow, drawSheetRows, editableDrawLineColumns, lineIdOfKey, lineKey, statusWord } from './draws-sheet.ts';
+import { createLayoutVisit } from '../grid/layout.ts';
+import { fitColumns } from '../grid/column-widths.ts';
+import { drawColumns, drawLineTotals, drawNarrow, drawNumbers, drawPickerLabel, drawSheetRows, editableDrawLineColumns, lineIdOfKey, lineKey, statusWord } from './draws-sheet.ts';
 import { drawColumnAmounts, drawJobSummary, lineFinish, lineLimitCell, sheetDraws } from './sheet-figures.ts';
 import { createDraft, contingencyLedger, drawHelperRows, drawTotals } from './engine.ts';
 import { syntheticDrawBook } from './fixtures.ts';
@@ -77,7 +78,7 @@ test('item bands gather split lines at the first line, with code labels and plai
 
 test('Draws sheet: Draw columns before the helper, no sorting, and the selected Draw on the right on a phone', () => {
   assert.deepEqual(fixedColumns.map((column) => column.key), ['item', 'approved', 'draw:d1', 'draw:d2', 'prior', 'percent', 'note', 'left', 'final', 'difference', 'done', 'suggested', 'status']);
-  assert.deepEqual(fixedColumns.map((column) => column.title), ['Estimate line', 'Approved', 'Draft', 'Draft', 'Prior', '%', 'Note', 'Left', 'Final', 'Difference', 'Done', 'Suggested', 'Status']);
+  assert.deepEqual(fixedColumns.map((column) => column.title), ['Estimate line', 'Approved', 'Draw 1', 'Draw 2', 'Prior', '%', 'Note', 'Left', 'Final', 'Difference', 'Done', 'Suggested', 'Status']);
   assert.ok(fixedColumns.every((column) => column.sortable === false), 'a banded sheet keeps the document order');
   assert.deepEqual(drawNarrow('d1'), { main: 'item', side: 'draw:d1', sideWidth: 112 });
   assert.deepEqual(drawNarrow('d2'), { main: 'item', side: 'draw:d2', sideWidth: 112 });
@@ -88,66 +89,64 @@ test('Draws sheet: Draw columns before the helper, no sorting, and the selected 
   assert.equal(fixedColumns[0]?.pin, 'left');
   assert.equal(fixedColumns.find((column) => column.key === 'prior')?.hidden, true);
   assert.equal(fixedColumns.find((column) => column.key === 'suggested')?.className, 'col-rule-before');
-  assert.equal(fixedColumns.filter((column) => !column.hidden).reduce((sum, column) => sum + column.width, 0), 1200);
+  assert.equal(fixedColumns.filter((column) => !column.hidden).reduce((sum, column) => sum + column.width, 0), 1348);
   assert.equal(fixedColumns.find((column) => column.key === 'note')?.width, 160);
   assert.deepEqual(plusColumns.slice(2, 5).map((column) => column.key), ['draw:d1', 'draw:d2', 'note']);
-  for (const key of ['approved', 'prior', 'draw:d1', 'draw:d2', 'left', 'final', 'difference']) assert.equal(fixedColumns.find((column) => column.key === key)?.width, 98, key);
+  for (const key of ['approved', 'prior', 'draw:d1', 'draw:d2', 'left', 'final', 'difference']) assert.equal(fixedColumns.find((column) => column.key === key)?.width, key === 'draw:d1' ? 112 : 100, key);
 });
 
-test('Item grows only at 1000 px and wider', () => {
-  const itemWidth = (columns: readonly { key: string; width: number }[]) => columns.find((column) => column.key === 'item')?.width;
-  for (const width of [360, 600, 999]) {
-    const fixed = columnsAtWidth(fixedColumns, width);
-    const plus = columnsAtWidth(plusColumns, width);
-    assert.equal(fixed.find((column) => column.key === 'item')?.grow, false, `${width} px fixed-price does not grow`);
-    assert.equal(plus.find((column) => column.key === 'item')?.grow, false, `${width} px Cost-Plus does not grow`);
-    assert.equal(itemWidth(grownColumns(fixed, 1360)), 200, `${width} px fixed-price Item stays declared`);
-    assert.equal(itemWidth(grownColumns(plus, 1360)), 200, `${width} px Cost-Plus Item stays declared`);
-  }
-  for (const width of [1000, 1280, 1920]) {
-    assert.equal(columnsAtWidth(fixedColumns, width).find((column) => column.key === 'item')?.grow, true, `${width} px Item grows`);
-    assert.equal(itemWidth(grownColumns(columnsAtWidth(fixedColumns, width), 1360)), 360, `${width} px fixed-price Item grows`);
-    assert.equal(itemWidth(grownColumns(columnsAtWidth(plusColumns, width), 1360)), 408, `${width} px Cost-Plus Item grows`);
-  }
+test('the picker uses the same display numbers as the sheet without showing storage IDs', () => {
+  const book = run(fourTones(), { type: 'issue_draw', drawId: 'd1' }, { type: 'create_draft', drawId: 'd2' });
+  const numbers = drawNumbers(book.draws);
+  assert.deepEqual(book.draws.map((draw) => drawPickerLabel(draw, numbers.get(draw.drawId)!)), ['Draw 1, issued', 'Draw 2, draft']);
+  assert.deepEqual(drawColumns(book.draws, book.draws[1]!, false).slice(2, 4).map(({ title, subtitle }) => [title, subtitle]),
+    [['Draw 1', 'Issued'], ['Draw 2', 'Draft']]);
 });
 
-test('Draws columns grow Item and only Item', () => {
-  const widthOf = (columns: readonly { key: string; width: number }[]) => Object.fromEntries(columns.map((column) => [column.key, column.width]));
-  const fixed = widthOf(fixedColumns);
-  const plus = widthOf(plusColumns);
-  assert.equal(fixedColumns.find((column) => column.key === 'item')?.grow, true);
-  assert.equal(plusColumns.find((column) => column.key === 'item')?.grow, true);
-  assert.deepEqual(fixedColumns.filter((column) => column.grow).map((column) => column.key), ['item']);
-  assert.deepEqual(plusColumns.filter((column) => column.grow).map((column) => column.key), ['item']);
-  const rooms = [
-    [748, 200, 200],
-    [752, 200, 200],
-    [880, 200, 200],
-    [1040, 200, 200],
-    [1044, 200, 200],
-    [1160, 200, 208],
-    [1172, 200, 220],
-    [1200, 200, 248],
-    [1204, 204, 252],
-    [1360, 360, 408],
+test('Draws sizing keeps the name floor and all required columns with one or six issued Draws', () => {
+  let one = run(fourTones(), { type: 'issue_draw', drawId: 'd1' });
+  const few = run(one, { type: 'create_draft', drawId: 'd2' });
+  for (let number = 2; number <= 6; number++) {
+    const drawId = `d${number}`;
+    one = run(one, { type: 'create_draft', drawId }, { type: 'set_line_amount', drawId, lineId: 'ln-foundation', currentCents: 1 },
+      { type: 'issue_draw', drawId });
+  }
+
+  const cases = [
+    [1681, false, [613, true, 0], [385, false, 0]],
+    [1681, true, [817, true, 0], [429, true, 0]],
+    [1361, false, [293, true, 0], [280, false, 215]],
+    [1361, true, [497, true, 0], [280, false, 11]],
+    [1201, false, [293, false, 0], [280, false, 375]],
+    [1201, true, [337, true, 0], [280, false, 171]],
+    [881, false, [280, false, 307], [280, false, 695]],
+    [881, true, [280, false, 103], [280, false, 491]],
   ] as const;
-  for (const [room, item, plusItem] of rooms) {
-    const grown = grownColumns(fixedColumns, room);
-    const grownPlus = grownColumns(plusColumns, room);
-    assert.equal(grown.find((column) => column.key === 'item')?.width, item, `fixed-price Item at ${room}`);
-    assert.equal(grownPlus.find((column) => column.key === 'item')?.width, plusItem, `Cost-Plus Item at ${room}`);
-    for (const column of grown) {
-      if (column.key === 'item') continue;
-      assert.equal(column.width, fixed[column.key], `${column.key} at ${room}`);
+  for (const [room, beside, expectedFew, expectedSix] of cases) {
+    for (const [book, expected] of [[few, expectedFew], [one, expectedSix]] as const) {
+      for (const costPlus of [false, true]) {
+        const columns = drawColumns(book.draws, book.draws.at(-1)!, costPlus);
+        const plan = fitColumns(columns, room, [], 1440, new Map(), beside);
+        const visible = plan.columns.filter(({ key }) => !plan.hidden.has(key));
+        const [, note] = expected;
+        assert.equal(visible[0]?.pin, 'left');
+        assert.ok(visible[0]!.width >= 280);
+        assert.deepEqual(visible.filter(({ key }) => key !== 'item').map(({ key, width }) => [key, width]),
+          columns.filter(({ key }) => key !== 'item' && key !== 'prior' && (key !== 'note' || (costPlus ? !plan.hidden.has(key) : note)) &&
+            (!beside || (key !== 'suggested' && key !== 'status'))).map(({ key, width }) => [key, width]));
+        if (!costPlus) assert.deepEqual([visible[0]?.width, !plan.hidden.has('note'),
+          Math.max(0, visible.reduce((sum, { width }) => sum + width, 0) - room)], expected, `${book.draws.length} Draws at ${room}, beside=${beside}`);
+      }
     }
-    for (const column of grownPlus) {
-      if (column.key === 'item') continue;
-      assert.equal(column.width, plus[column.key], `Cost-Plus ${column.key} at ${room}`);
-    }
+  }
+  for (const draw of few.draws) {
+    const phone = drawColumns(few.draws, draw, false, undefined, true);
+    assert.equal(phone[0]?.grow, undefined, 'the phone still uses the two-column layout');
+    assert.equal(phone[0]?.minWidth, undefined, 'the desktop floor does not squeeze the phone amount');
   }
 });
 
-test('a saved view places a new draft after the existing Draw columns at 98 px', () => {
+test('a saved view places a new draft after the existing Draw columns at its fitted width', () => {
   const storage = new Map<string, string>();
   const visit = () => createLayoutVisit(() => ({
     getItem: (key) => storage.get(key) ?? null,
@@ -159,10 +158,12 @@ test('a saved view places a new draft after the existing Draw columns at 98 px',
   assert.equal(original.saveView(), true);
   const book = createDraft({ ...syntheticDrawBook(), draws: twoDrafts }, 'd3');
   const nextColumns = drawColumns(book.draws, book.draws[2]!, false);
-  const next = visit()('draws:test-job', 'wide', nextColumns, 1040, drawNarrow('d3')).load();
+  const reopened = visit()('draws:test-job', 'wide', nextColumns, 1040, drawNarrow('d3'));
+  const next = reopened.load();
   assert.deepEqual(next?.columns.slice(2, 5), [
-    { key: 'draw:d1', width: 98 }, { key: 'draw:d2', width: 112 }, { key: 'draw:d3', width: 98 },
+    { key: 'draw:d1', width: 112 }, { key: 'draw:d2', width: 112 }, { key: 'draw:d3' },
   ]);
+  assert.equal(reopened.autoWidths(1040, 1440).get('draw:d3'), 112);
   const percent = next!.columns.findIndex((column) => column.key === 'percent');
   assert.deepEqual(next?.columns[percent + 1], { key: 'note', width: 160 });
   const phone = visit()('draws:test-job', 'narrow', nextColumns, 360, drawNarrow('d3'));
@@ -244,7 +245,7 @@ test('Cost-Plus uses the accepted estimate, recorded ceiling and remaining capac
   assert.equal(mixedTotal.label, 'Fixed-price total', 'Cost-Plus lines sit above this row and are not in its sum');
   assert.deepEqual(mixedTotal.totals, drawLineTotals(lines.filter((line) => line.pricing !== 'cost_plus'), amounts));
   assert.deepEqual(row.status, { label: 'At target', tone: 'gray' });
-  assert.deepEqual(plusColumns.map((column) => column.title), ['Estimate line', 'Estimate', 'Draft', 'Draft', 'Note', 'Prior', 'Billable', 'Final', 'Difference', 'Done', 'Suggested', 'Status']);
+  assert.deepEqual(plusColumns.map((column) => column.title), ['Estimate line', 'Estimate', 'Draw 1', 'Draw 2', 'Note', 'Prior', 'Billable', 'Final', 'Difference', 'Done', 'Suggested', 'Status']);
 
   mixed.pricing = 'cost_plus';
   for (const item of mixed.lines) item.pricing = 'cost_plus';
@@ -451,7 +452,7 @@ test('every Draw column agrees with its packet and the whole-job row includes at
   const invoices = { second: { number: 'INV-0002', status: 'void' as const, invoiceId: 'synthetic', replacedByNumber: null } };
   const columns = drawColumns(sheetDraws(booked), earlier!, false, invoices);
   assert.deepEqual(columns.filter((column) => column.key.startsWith('draw:')).map(({ key, title, subtitle }) => [key, title, subtitle]), [
-    ['draw:earlier', 'Draw 1', 'Issued'], ['draw:second', 'Draw 2', 'Void · INV-0002'], ['draw:d1', 'Draft', 'Final · Draft'],
+    ['draw:earlier', 'Draw 1', 'Issued'], ['draw:second', 'Draw 2', 'Void · INV-0002'], ['draw:d1', 'Draw 3', 'Final · Draft'],
   ]);
   assert.match(columns.find((column) => column.key === 'draw:earlier')!.className!, /is-selected-draw/);
   assert.match(columns.find((column) => column.key === 'draw:second')!.className!, /is-later-draw/);
