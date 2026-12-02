@@ -97,13 +97,13 @@ test('the mixed money run issues both waivers and reissues the Final Draw under 
     ok(await cli('job.create', { jobId, customerName: 'Synthetic Customer A', siteLabel: 'Sample job site' }));
     const estimate = ok(await mcp('estimate.start', { jobId, baseRevision: 1, requestId: 'start-estimate' }));
     const priced = ok(await cli('estimate.set_quantity', { jobId, baseRevision: estimate.revision, requestId: 'price-doors', lineId: 'exterior-doors', quantity: 10 }));
-    const rated = ok(await cli('estimate.set_tax_rate', { jobId, baseRevision: priced.revision, requestId: 'estimate-tax', taxRateBps: 0 }));
+    const rated = ok(await cli('estimate.set_tax_rate', { jobId, baseRevision: priced.revision, requestId: 'estimate-tax', taxRateBps: 825 }));
     const accepted = ok<Write & { book: DrawBook }>(await mcp('estimate.accept', {
       jobId, requestId: 'accept', estimateRevision: rated.revision, contingencyCents: 50_000,
       pricing: 'fixed_price', costPlus: { lineIds: ['materials'] },
     }));
     assert.deepEqual(accepted.book.lines.map(({ lineId, approvedCents, pricing }) => [lineId, approvedCents, pricing]), [
-      ['materials', 22_000, 'cost_plus'], ['carpet', 0, 'fixed_price'], ['exterior-doors', 495_000, 'fixed_price'],
+      ['materials', 23_815, 'cost_plus'], ['carpet', 0, 'fixed_price'], ['exterior-doors', 535_838, 'fixed_price'],
     ]);
     assert.equal(accepted.book.contingency.fundedCents, 50_000);
     let revision = ok<Write>(await cli('contract.record_signed', {
@@ -129,7 +129,6 @@ test('the mixed money run issues both waivers and reissues the Final Draw under 
     const readPacket = async (drawId: string) => ok<{ data: DrawPacketSnapshot }>(await callDrawsOperation('draws.reprint_packet', { jobId, drawId }, appFetch)).data;
     const createDraw = async (drawId: string) => {
       await write(cli, 'create_draft', `create-${drawId}`, { drawId });
-      await write(mcp, 'set_tax_rate', `tax-${drawId}`, { drawId, taxRateBps: 825 });
     };
     const amount = (call: Call, drawId: string, lineId: string, currentCents: number, id = `bill-${drawId}-${lineId}`) =>
       write(call, 'set_line_amount', id, { drawId, lineId, currentCents });
@@ -137,7 +136,7 @@ test('the mixed money run issues both waivers and reissues the Final Draw under 
       await write(mcp, 'register_bill', `register-${billId}`, { source: 'synthetic_feed', bill: { billId, vendorLabel: 'Synthetic Supply', billNumber: billId, description: 'Materials', amountCents } });
       await write(cli, 'attach_bill', `attach-${billId}`, { billId, lineId: 'materials' });
     };
-    const order = (changeOrderId: string, description: string, amountCents: number) => ({ changeOrder: { changeOrderId, description, amountCents } });
+    const order = (changeOrderId: string, description: string, amountCents: number) => ({ changeOrder: { taxable: true, changeOrderId, description, amountCents } });
     const approve = (changeOrderId: string) => ({ changeOrderId, approvedBy: 'Synthetic Customer A', approvedOn: '2020-01-01' });
 
     refuses(await cli('draws.add_change_order', request('empty-order', order('co-1', 'Add a side door', 0))), 'change_order_amount_zero');
@@ -150,22 +149,22 @@ test('the mixed money run issues both waivers and reissues the Final Draw under 
     const first = 'progress';
     await createDraw(first);
     await write(cli, 'apply_percent_complete', 'doors-half', { drawId: first, lineId: 'exterior-doors', percentCompleteBps: 5000 });
-    refuses(await mcp('draws.set_line_amount', request('cost-plus-first-over', { drawId: first, lineId: 'materials', currentCents: 16_501 })), 'line_ceiling_exceeded');
-    await amount(cli, first, 'materials', 16_500);
+    refuses(await mcp('draws.set_line_amount', request('cost-plus-first-over', { drawId: first, lineId: 'materials', currentCents: 17_862 })), 'line_ceiling_exceeded');
+    await amount(cli, first, 'materials', 17_861);
     await amount(mcp, first, 'co-1', 60_000);
-    await write(cli, 'add_contingency_row', 'contingency', { drawId: first, row: { rowId: 'overage', description: 'Synthetic extra work', amountCents: 12_000, attributedLineId: 'exterior-doors', costCode: null } });
-    assert.equal((await readDraft(first)).totals.contractCents, 645_000);
+    await write(cli, 'add_contingency_row', 'contingency', { drawId: first, row: { taxable: true, rowId: 'overage', description: 'Synthetic extra work', amountCents: 12_000, attributedLineId: 'exterior-doors', costCode: null } });
+    assert.equal((await readDraft(first)).totals.contractCents, 685_838);
     const progressInput = request('issue-progress', { drawId: first });
     const progressIssue = await write<Issue>(mcp, 'issue_draw', 'issue-progress', { drawId: first });
     const progress = await readInvoice(progressIssue.invoice.invoiceId);
-    assert.deepEqual([progress.face.subtotalCents, progress.face.taxCents, progress.face.totalCents], [336_000, 27_720, 363_720]);
+    assert.deepEqual([progress.face.subtotalCents, progress.face.taxCents, progress.face.totalCents], [330_512, 27_268, 357_780]);
     assert.deepEqual(progress.face.lines.map((line) => [line.lineId, line.amountCents]), [
-      ['fixed-price', 247_500], ['cost-plus', 16_500], ['change-orders', 60_000], ['contingency', 12_000],
+      ['fixed-price', 247_500], ['cost-plus', 16_500], ['change-orders', 55_427], ['contingency', 11_085],
     ]);
     assert.equal(progress.face.lines.reduce((total, line) => total + line.amountCents, 0), progress.face.subtotalCents);
     assert.equal(progress.face.waiver?.kind, 'conditional_progress');
     assert.equal(progress.face.waiver.amountCents, progress.face.totalCents);
-    assert.equal(progress.face.waiver.body, 'Progress for INV-0001: $3,637.20.');
+    assert.equal(progress.face.waiver.body, 'Progress for INV-0001: $3,577.80.');
     assert.deepEqual(progress.face.packet, progressIssue.data.snapshot);
     const replay = ok<Issue>(await mcp('draws.issue_draw', progressInput));
     assert.equal(replay.replayed, true);
@@ -187,13 +186,13 @@ test('the mixed money run issues both waivers and reissues the Final Draw under 
     const final = 'closeout';
     await createDraw(final);
     const nextDraft = await readDraft(final);
-    assert.equal(nextDraft.totals.contractCents, 695_000);
+    assert.equal(nextDraft.totals.contractCents, 735_838);
     assert.equal(nextDraft.schema, 'draw-packet/v2');
     assert.deepEqual(nextDraft.changeOrders.map(({ number, remainingCents }) => [number, remainingCents]), [[1, 40_000], [2, 50_000]]);
-    refuses(await cli('draws.set_line_amount', request('fixed-over', { drawId: final, lineId: 'exterior-doors', currentCents: 247_501 })), 'line_ceiling_exceeded');
-    await amount(mcp, final, 'exterior-doors', 247_500);
-    refuses(await mcp('draws.set_line_amount', request('cost-plus-final-over', { drawId: final, lineId: 'materials', currentCents: 6_601 })), 'line_ceiling_exceeded');
-    await amount(cli, final, 'materials', 6_600);
+    refuses(await cli('draws.set_line_amount', request('fixed-over', { drawId: final, lineId: 'exterior-doors', currentCents: 267_920 })), 'line_ceiling_exceeded');
+    await amount(mcp, final, 'exterior-doors', 267_919);
+    refuses(await mcp('draws.set_line_amount', request('cost-plus-final-over', { drawId: final, lineId: 'materials', currentCents: 7_146 })), 'line_ceiling_exceeded');
+    await amount(cli, final, 'materials', 7_145);
     refuses(await cli('draws.set_line_amount', request('change-order-over', { drawId: final, lineId: 'co-1', currentCents: 40_001 })), 'line_ceiling_exceeded');
     await amount(mcp, final, 'co-1', 40_000);
     await amount(cli, final, 'co-2', 45_000);
@@ -215,21 +214,21 @@ test('the mixed money run issues both waivers and reissues the Final Draw under 
     const packet = await readPacket(final);
     assert.ok(packet.final && verifyPacket(packet));
     assert.deepEqual(closeout.face.packet, packet);
-    assert.deepEqual([packet.totals.subtotalCents, packet.totals.taxCents, closeout.face.totalCents], [339_100, 27_976, 367_076]);
+    assert.deepEqual([packet.totals.subtotalCents, packet.totals.taxCents, closeout.face.totalCents], [332_622, 27_442, 360_064]);
     assert.equal(closeout.face.waiver?.kind, 'conditional_final');
     assert.equal(closeout.face.waiver.amountCents, closeout.face.totalCents);
-    assert.equal(closeout.face.waiver.body, 'Revised final for INV-0002: $3,670.76.');
+    assert.equal(closeout.face.waiver.body, 'Revised final for INV-0002: $3,600.64.');
     assert.deepEqual(packet.totals.final, finalPreview.totals.final);
     assert.deepEqual(packet.totals.final, {
-      'fixed-price': { approvedCents: 495_000, billedCents: 495_000, varianceCents: 0 },
-      'cost-plus': { approvedCents: 22_000, billedCents: 23_100, varianceCents: 1_100 },
+      'fixed-price': { approvedCents: 535_838, billedCents: 535_838, varianceCents: 0 },
+      'cost-plus': { approvedCents: 23_815, billedCents: 25_006, varianceCents: 1_191 },
       'change-orders': { approvedCents: 150_000, billedCents: 145_000, varianceCents: -5_000 },
       contingency: { approvedCents: 50_000, billedCents: 12_000, varianceCents: -38_000 },
-      contract: { approvedCents: 695_000, billedCents: 652_000, varianceCents: -43_000 },
-      overall: { approvedCents: 717_000, billedCents: 675_100, varianceCents: -41_900 },
+      contract: { approvedCents: 735_838, billedCents: 692_838, varianceCents: -43_000 },
+      overall: { approvedCents: 759_653, billedCents: 717_844, varianceCents: -41_809 },
     });
-    assert.equal(formatVariance(packet.totals.final!.overall.varianceCents), '−$419.00');
-    assert.equal(formatVariance(packet.totals.final!['cost-plus'].varianceCents), '+$11.00');
+    assert.equal(formatVariance(packet.totals.final!.overall.varianceCents), '−$418.09');
+    assert.equal(formatVariance(packet.totals.final!['cost-plus'].varianceCents), '+$11.91');
     refuses(await mcp('draws.create_draft', request('after-final', { drawId: 'after' })), 'final_draw_issued');
     refuses(await cli('draws.void_change_order', request('void-billed', { changeOrderId: 'co-2', reason: 'Synthetic correction' })), 'change_order_billed');
 
@@ -242,8 +241,8 @@ test('the mixed money run issues both waivers and reissues the Final Draw under 
     const replacementIssue = await write<Issue>(cli, 'issue_draw', 'reissue-final', { drawId: final });
     const replacement = await readInvoice(replacementIssue.invoice.invoiceId);
     assert.deepEqual([replacement.face.drawNumber, replacement.number, replacement.face.replacesNumber], [2, 'INV-0003', 'INV-0002']);
-    assert.deepEqual([replacement.face.packet?.final, replacement.face.waiver?.kind, replacement.face.totalCents], [true, 'conditional_final', 361_663]);
-    assert.equal(replacement.face.waiver?.body, 'Revised final for INV-0003: $3,616.63.');
+    assert.deepEqual([replacement.face.packet?.final, replacement.face.waiver?.kind, replacement.face.totalCents], [true, 'conditional_final', 355_064]);
+    assert.equal(replacement.face.waiver?.body, 'Revised final for INV-0003: $3,550.64.');
     const voided = await readInvoice(closeout.invoiceId);
     assert.deepEqual([voided.status, voided.replacedByNumber, voided.face, voided.digest], ['void', 'INV-0003', closeout.face, closeout.digest]);
     assert.deepEqual(await readInvoice(progress.invoiceId), progress);

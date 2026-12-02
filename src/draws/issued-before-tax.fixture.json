@@ -1,0 +1,180 @@
+{
+  "face": {
+    "schema": "invoice-face/v1",
+    "number": "SYN-0102",
+    "kind": "draw",
+    "issueDate": "2026-11-30",
+    "seller": {
+      "name": "Synthetic Builders LLC",
+      "address": "1 Example Way\nSampletown, ST 00000",
+      "phone": "555-0100",
+      "email": ""
+    },
+    "billTo": {
+      "customerId": "cus-synthetic-a",
+      "name": "Synthetic Customer A",
+      "billingAddress": "200 Placeholder Road\nSampletown, ST 00000"
+    },
+    "job": {
+      "jobId": "job-synthetic-1",
+      "siteLabel": "100 Synthetic Street"
+    },
+    "lines": [
+      {
+        "lineId": "fixed-price",
+        "description": "Fixed-price work, Draw 1",
+        "amountCents": 1080000
+      },
+      {
+        "lineId": "contingency",
+        "description": "Contingency, Draw 1",
+        "amountCents": 125000
+      }
+    ],
+    "memo": "",
+    "subtotalCents": 1205000,
+    "taxRateBps": 825,
+    "taxCents": 99413,
+    "totalCents": 1304413,
+    "replacesNumber": null,
+    "drawNumber": 1,
+    "packet": {
+      "schema": "draw-packet/v2",
+      "jobId": "job-synthetic-1",
+      "customerLabel": "Sample Customer",
+      "jobLabel": "100 Synthetic Street",
+      "drawId": "draw-fixture-1",
+      "drawNumber": 1,
+      "chargeId": "charge-fixture-1",
+      "issuedAt": "2026-11-30T17:00:00.000Z",
+      "issueDate": "2026-11-30",
+      "taxRateBps": 825,
+      "groups": [
+        {
+          "categoryId": "cat-site",
+          "heading": "Site work",
+          "lines": [
+            {
+              "lineId": "ln-foundation",
+              "label": "Foundation",
+              "approvedCents": 1000000,
+              "priorCents": 0,
+              "currentCents": 600000,
+              "pricing": "fixed_price",
+              "done": false,
+              "remainingCents": 400000
+            },
+            {
+              "lineId": "ln-grading",
+              "label": "Grading",
+              "approvedCents": 300000,
+              "priorCents": 0,
+              "currentCents": 0,
+              "pricing": "fixed_price",
+              "done": false,
+              "remainingCents": 300000
+            }
+          ]
+        },
+        {
+          "categoryId": "cat-frame",
+          "heading": "Framing",
+          "lines": [
+            {
+              "lineId": "ln-walls",
+              "label": "Wall framing",
+              "approvedCents": 2400000,
+              "priorCents": 0,
+              "currentCents": 480000,
+              "pricing": "fixed_price",
+              "done": false,
+              "remainingCents": 1920000
+            }
+          ]
+        },
+        {
+          "categoryId": "cat-finish",
+          "heading": "Finishes",
+          "lines": [
+            {
+              "lineId": "ln-paint-a",
+              "label": "Paint",
+              "approvedCents": 450000,
+              "priorCents": 0,
+              "currentCents": 0,
+              "pricing": "fixed_price",
+              "done": false,
+              "remainingCents": 450000
+            },
+            {
+              "lineId": "ln-paint-b",
+              "label": "Paint",
+              "approvedCents": 150000,
+              "priorCents": 0,
+              "currentCents": 0,
+              "pricing": "fixed_price",
+              "done": false,
+              "remainingCents": 150000
+            }
+          ]
+        }
+      ],
+      "changeOrders": [],
+      "pricing": "fixed_price",
+      "costPlus": [],
+      "costs": [],
+      "charges": [
+        {
+          "kind": "fixed-price",
+          "amountCents": 1080000
+        },
+        {
+          "kind": "contingency",
+          "amountCents": 125000
+        }
+      ],
+      "poolFunded": true,
+      "contingency": {
+        "label": "Contingency",
+        "fundedCents": 500000,
+        "priorIssuedCents": 0,
+        "currentCents": 125000,
+        "remainingAfterCents": 375000,
+        "rows": [
+          {
+            "rowId": "row-fixture-1",
+            "description": "Extra footing depth",
+            "amountCents": 125000,
+            "attributedLineId": "ln-foundation",
+            "attributedLabel": "Foundation",
+            "costCode": null
+          }
+        ]
+      },
+      "totals": {
+        "fixedPrice": {
+          "approvedCents": 4300000,
+          "priorCents": 0,
+          "currentCents": 1080000,
+          "remainingCents": 3220000
+        },
+        "costPlus": {
+          "estimateCents": 0,
+          "priorCents": 0,
+          "currentCents": 0
+        },
+        "contractCents": 4800000,
+        "priorBilledBeforeTaxCents": 0,
+        "fixedPriceCurrentCents": 1080000,
+        "contingencyCurrentCents": 125000,
+        "subtotalCents": 1205000,
+        "taxCents": 99413,
+        "customerChargeCents": 1304413,
+        "billedToDateBeforeTaxCents": 1205000,
+        "balanceBeforeTaxCents": 3595000
+      },
+      "digest": "9b42bbb339cf26cb633ebf033c2ba4bada2e77ed29e57bff7716c9d5f4014618"
+    }
+  },
+  "digest": "1605bc914b5e2ed15d3edc19a654ae278fdf51aec543e10688bcb24464369469"
+}

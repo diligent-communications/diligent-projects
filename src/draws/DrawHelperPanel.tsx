@@ -58,26 +58,18 @@ export function DrawHelperPanel({ row, locked, busy = false, lineFields, lineNot
       <h3>This Draw</h3>
       <dl className="helper-rows" data-helper-figures="draw">
         <div>
-          <dt>Before tax</dt>
+          <dt>Amount</dt>
           <dd data-actual-draw-cents={row.actualDrawCents}><Money cents={row.actualDrawCents} /></dd>
         </div>
         <div>
-          <dt>With tax</dt>
-          <dd data-actual-charge-cents={row.actualCustomerChargeCents ?? undefined}>
-            {row.actualCustomerChargeCents == null ? 'Choose tax rate' : <><Money cents={row.actualCustomerChargeCents} /> (tax <Money cents={row.actualTaxCents} />)</>}
-          </dd>
+          <dt>Tax</dt>
+          <dd>{row.taxable == null ? 'Not chosen' : row.taxable ? 'Taxable' : 'Not taxable'}</dd>
         </div>
         {row.done ? null : (
           <>
             <div>
               <dt>Suggested</dt>
               <dd data-suggested-cents={suggestion ?? undefined}><Money cents={suggestion} /></dd>
-            </div>
-            <div>
-              <dt>Suggested with tax</dt>
-              <dd data-suggested-charge-cents={row.suggestedCustomerChargeCents ?? undefined}>
-                {suggestion == null ? <Money cents={null} /> : row.suggestedCustomerChargeCents == null ? 'Choose tax rate' : <><Money cents={row.suggestedCustomerChargeCents} /> (tax <Money cents={row.suggestedTaxCents} />)</>}
-              </dd>
             </div>
             {row.differenceFromSuggestedCents != null && row.differenceFromSuggestedCents !== 0 ? (
               <div>
@@ -114,7 +106,7 @@ export function DrawHelperPanel({ row, locked, busy = false, lineFields, lineNot
           <>
             <div>
               <dt>Markup</dt>
-              <dd><Money cents={row.ceilingCents == null || row.recordedCostCents == null ? null : row.ceilingCents - row.recordedCostCents} /></dd>
+              <dd><Money cents={row.recordedTargetBeforeTaxCents == null || row.recordedCostCents == null ? null : row.recordedTargetBeforeTaxCents - row.recordedCostCents} /></dd>
             </div>
             <div>
               <dt>Billable to date</dt>

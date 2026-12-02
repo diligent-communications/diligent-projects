@@ -6,8 +6,9 @@ import type { DrawCommand } from './commands.ts';
 import { readChosenFile, showDocument, type DocumentStore } from './draws-documents.ts';
 import { drawColumnKey, lineKey, type DrawSheetRow } from './draws-sheet.ts';
 import { Money } from './DrawHelperPanel.tsx';
+import { TaxChoice } from './DrawsPanes.tsx';
 import { drawAmountCells, drawNoteProps, NoteCell, NoteMessage, ReadOnlyDrawAmount, type RowContext } from './DrawsSheet.tsx';
-import { errorMessage, formatMoney, localBusinessDate, maxCostCodeLength, messageForCode, parseMoney, type ChangeOrder, type DrawLine } from './model.ts';
+import { errorMessage, formatMoney, localBusinessDate, maxCostCodeLength, messageForCode, parseMoney, taxChoiceText, type ChangeOrder, type DrawLine } from './model.ts';
 import { billFileAccept, readBillDocumentView } from './vendor-bills.ts';
 import { ApproveChangeOrderDialog } from './ApproveChangeOrderDialog.tsx';
 import { pendingChangeOrderDraft, type ChangeOrderDraftFields, type PinnedChangeOrder } from './approve-change-order.ts';
@@ -156,7 +157,7 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
   const cancel = () => { setMode(null); setConfirmation(null); };
   const today = localBusinessDate(new Date());
   const shownOrder: PinnedChangeOrder = {
-    changeOrderId, description: order.description, amountCents: order.amountCents, attributedLineId: order.attributedLineId, lineLabel,
+    changeOrderId, description: order.description, amountCents: order.amountCents, taxable: order.taxable, attributedLineId: order.attributedLineId, lineLabel,
   };
   const live = {
     ...shownOrder,
@@ -164,7 +165,7 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
   };
 
   function openApproval() {
-    if (busy || edited || pin || order.status !== 'draft') return;
+    if (busy || edited || pin || order.status !== 'draft' || order.taxable === undefined) return;
     setPin({
       requestId: newRequestId('approve-co'),
       order: shownOrder,
@@ -190,6 +191,13 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
     } catch (caught) {
       report(errorMessage(caught));
     }
+  }
+
+  async function chooseTax(taxable: boolean) {
+    const refusal = await controls.apply(draft
+      ? { type: 'update_change_order', changeOrderId, changes: { taxable } }
+      : { type: 'choose_change_order_tax', changeOrderId, taxable });
+    report(refusal);
   }
 
   async function fileAction(chosen?: File) {
@@ -225,6 +233,7 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
       <div><dt>Number</dt><dd>{order.number == null ? '—' : `CO ${order.number}`}</dd></div>
       <div><dt>Status</dt><dd>{draft ? 'Draft' : 'Approved'}</dd></div>
       <div><dt>Amount</dt><dd><Money cents={order.amountCents} /></dd></div>
+      {!draft && <div><dt>Tax</dt><dd>{taxChoiceText(order.taxable)}</dd></div>}
       <div><dt>Approved by</dt><dd>{order.approval?.approvedBy ?? '—'}</dd></div>
       <div><dt>Date</dt><dd>{order.approval?.approvedOn ?? '—'}</dd></div>
       <div><dt>For</dt><dd>{lineLabel}</dd></div>
@@ -232,6 +241,7 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
       <div><dt>Signed copy</dt><dd>{order.document?.fileName ?? '—'}</dd></div>
     </dl>
     <div className="helper-fields">
+      {order.status === 'approved' && order.taxable === undefined && <TaxChoice value={null} disabled={busy} onChange={(taxable) => void chooseTax(taxable)} />}
       {order.document ? (
         <button type="button" className="button" disabled={opening} onClick={() => void fileAction()}>Open</button>
       ) : (
@@ -254,9 +264,10 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
           </select>
         </label>
         <label className="helper-field">Cost code<input value={fields.costCode} maxLength={maxCostCodeLength} disabled={busy} onChange={(event) => edit('costCode', event.target.value)} /></label>
+        <TaxChoice value={order.taxable} disabled={busy || Boolean(pin)} onChange={(taxable) => void chooseTax(taxable)} />
         <div className="helper-actions">
           {edited ? <button type="button" className="button" disabled={busy} onClick={() => void save()}>Save</button> : null}
-          <button type="button" className="button" ref={approveButton} disabled={busy || edited} onClick={openApproval}>Approve…</button>
+          <button type="button" className="button" ref={approveButton} disabled={busy || edited || order.taxable === undefined} onClick={openApproval}>Approve…</button>
           <button type="button" className="button button-plain" disabled={busy} onClick={() => setConfirmation({ type: 'remove_change_order', changeOrderId })}>Remove…</button>
         </div>
       </> : null}
