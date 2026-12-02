@@ -227,6 +227,9 @@ test('all retained colours resolve to the before values, even with the opposite 
   const jobScreen = 'design/ui.css | @media (min-width: 601px) | .view-job-screen | ';
   before[jobScreen + 'border-inline-start'] = [['0.0625rem solid #d1d9e0', '0.0625rem solid #3d444d']];
   before[jobScreen + 'color'] = [['#59636e', '#9198a1']];
+  const inactiveAmount = 'billing/billing.css | .draft-lines .draft-amount:has(.draft-amount-text):not(:focus-within) .cell-edit input | color';
+  before[inactiveAmount] = [['transparent', 'transparent']];
+
 
   const retired = Object.keys(before).filter((key) => !(key in after));
   assert.equal(retired.length, 85);
