@@ -25,9 +25,13 @@ export const estimateNarrow = { main: 'item', side: 'quantity', sideWidth: 112 }
 type SheetAmounts = { costCents: number | null; markupCents: number | null; chargeCents: number | null };
 export type EstimateSheetRow =
   | { kind: 'band'; key: string; className: 'row-band-category' | 'row-band-sub'; name: string; chargeCents?: number | null }
-  | ({ kind: 'item'; key: string; className: string; itemId: string; code: string; name: string; lineCount: number;
+  | { kind: 'category'; key: string; className: 'row-band-category'; categoryId: string; code: string; name: string;
+    chargeCents: number | null; empty: boolean }
+  | { kind: 'add'; key: string; className: 'estimate-add'; entry: 'category' | 'item' | 'line'; parentId?: string }
+  | ({ kind: 'item'; key: string; className: string; itemId: string; categoryId: string; code: string; name: string; lineCount: number;
     expanded: boolean; pricePending: boolean; helperLabel: string; manualCount: number } & SheetAmounts)
-  | { kind: 'line'; key: string; className: string; line: LineTableRow; overridden: boolean }
+  | { kind: 'line'; key: string; className: string; line: LineTableRow; itemId: string; overridden: boolean;
+    lineMarkupBps: number | null; defaultMarkupBps: number }
   | ({ kind: 'total'; key: 'total'; className: 'row-total'; label: string; complete: boolean } & SheetAmounts)
   | ProposalSheetRow;
 
@@ -59,6 +63,8 @@ export function editProposalRow(draft: EstimateDraft, locked: boolean, edit: Pro
 }
 
 export const lineKey = (lineId: string) => `line:${lineId}`;
+export const estimateAddKey = (entry: 'category' | 'item' | 'line', parentId?: string) =>
+  parentId ? `add:${entry}:${parentId}` : `add:${entry}`;
 
 export function lineIdOfKey(key: string): string | null {
   return key.startsWith('line:') ? key.slice('line:'.length) : null;
@@ -91,7 +97,7 @@ export function keepPendingItems(draft: StructuredEstimate, open: ReadonlySet<st
 
 /** The phone uses the same right-hand column for the per-row value or control. */
 export function estimatePhoneValue(row: EstimateSheetRow): 'charge' | 'quantity' | undefined {
-  if (row.kind === 'item' || row.kind === 'total' || (row.kind === 'band' && row.chargeCents !== undefined)) return 'charge';
+  if (row.kind === 'item' || row.kind === 'total' || row.kind === 'category' || (row.kind === 'band' && row.chargeCents !== undefined)) return 'charge';
   if (row.kind === 'line') return 'quantity';
 }
 
@@ -105,7 +111,7 @@ export function estimateSheetRows(rows: readonly EstimateTableRow[], draft: Stru
   { open, locked = false }: { open?: ReadonlySet<string>; locked?: boolean } = {},
 ): EstimateSheetRow[] {
   const sheet: EstimateSheetRow[] = [];
-  const itemForLine = new Map(draft.lines.map(({ lineId, itemId }) => [lineId, itemId]));
+  const draftLine = new Map(draft.lines.map((line) => [line.lineId, line]));
   const itemLines = new Map<string, LineTableRow[]>();
   const categoryLines = new Map<string, LineTableRow[]>();
   const categoryItems = new Map<string, StructuredEstimate['items']>();
@@ -116,7 +122,7 @@ export function estimateSheetRows(rows: readonly EstimateTableRow[], draft: Stru
   }
   for (const line of rows) {
     if (line.kind !== 'line') continue;
-    const itemId = itemForLine.get(line.lineId)!;
+    const { itemId } = draftLine.get(line.lineId)!;
     const details = itemLines.get(itemId) ?? [];
     const category = categoryLines.get(line.categoryId) ?? [];
     details.push(line);
@@ -125,13 +131,13 @@ export function estimateSheetRows(rows: readonly EstimateTableRow[], draft: Stru
     categoryLines.set(line.categoryId, category);
   }
   for (const { categoryId, name, code } of draft.categories) {
-    const label = code ? `${code} — ${name}` : name;
-    sheet.push({ kind: 'band', key: `band:${categoryId}`, className: 'row-band-category', name: label,
+    const items = categoryItems.get(categoryId) ?? [];
+    sheet.push({ kind: 'category', key: `band:${categoryId}`, className: 'row-band-category', categoryId, code, name, empty: items.length === 0,
       chargeCents: estimateTotalLabel(categoryLines.get(categoryId) ?? []).cents });
-    for (const item of categoryItems.get(categoryId) ?? []) {
+    for (const item of items) {
       const details = itemLines.get(item.itemId) ?? [];
       const total = estimateTotalLabel(details);
-      const pricePending = total.incompleteCount > 0;
+      const pricePending = details.length === 0 || total.incompleteCount > 0;
       const manualCount = details.filter((line) => line.projection.link === 'overridden').length;
       const needsQuantity = details.some((line) => line.projection.chargeStatus === 'missing' && line.projection.quantityStatus === 'missing');
       const needsUnitCost = details.some((line) => line.projection.chargeStatus === 'missing' && line.unitCostCents === null);
@@ -143,10 +149,14 @@ export function estimateSheetRows(rows: readonly EstimateTableRow[], draft: Stru
       if (!expanded) continue;
       for (const line of details) {
         const overridden = line.projection.link === 'overridden';
-        sheet.push({ kind: 'line', key: lineKey(line.lineId), className: overridden ? 'estimate-line tone-red' : 'estimate-line', line, overridden });
+        sheet.push({ kind: 'line', key: lineKey(line.lineId), className: overridden ? 'estimate-line tone-red' : 'estimate-line', line,
+          itemId: item.itemId, overridden, lineMarkupBps: draftLine.get(line.lineId)!.markupBps, defaultMarkupBps: draft.defaultMarkupBps });
       }
+      if (!locked) sheet.push({ kind: 'add', key: estimateAddKey('line', item.itemId), className: 'estimate-add', entry: 'line', parentId: item.itemId });
     }
+    if (!locked) sheet.push({ kind: 'add', key: estimateAddKey('item', categoryId), className: 'estimate-add', entry: 'item', parentId: categoryId });
   }
+  if (!locked) sheet.push({ kind: 'add', key: estimateAddKey('category'), className: 'estimate-add', entry: 'category' });
   const total = estimateTotalLabel([...rows]);
   sheet.push({ kind: 'total', key: 'total', className: 'row-total', label: total.label, ...sheetAmounts(rows, total.cents), complete: total.incompleteCount === 0 });
   const proposal = proposalContent(draft);

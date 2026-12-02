@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type ReactNode } from 'react';
 import templateData from '../estimate/template.json';
-import { deriveDraft, freezeTemplate, type EstimateDraft, type EstimateTemplate } from '../estimate/model';
+import { deriveDraft, freezeTemplate, readEstimateDraft, type EstimateDraft, type EstimateTemplate } from '../estimate/model';
 import { noPendingEstimateEdits, pendingEditsBlockPreview, prunePendingEdits, type PendingEstimateEdits } from '../estimate/quantity-input';
 import { listJobRecords, loadFile, loadRecord, saveFile } from '../jobs/browser-store';
 import { readJobs, visibleJobs, type JobListEntry } from '../jobs/list';
@@ -9,7 +9,7 @@ import { reconcileSyncResult, recordAfterApiRefresh, recordAfterOnline, recordAf
 import { adoptLatestApiCopy, broadcastStored, documentRemovalResult, fetchServerDocument, flushJob, jobBroadcastName, loadApiJob, persistRecord, recordNeedsSync, refreshFromApi, removeSavedDocument, sha256Bytes } from '../jobs/sync';
 import { canPinPreview, detailsReady } from '../jobs/packet';
 import { keepBrowserCopy, keepTabCopy, recoveryPanel, shouldLoadBroadcast, snapshotDifferences, tabNoticeFor, useOtherTab, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
-import { EstimateScreen } from './EstimateScreen';
+import { EstimateHeaderFacts, EstimateScreen } from './EstimateScreen';
 import { ScheduleRoute } from '../schedule/ScheduleRoute';
 import { DrawsRoute } from '../draws/DrawsRoute';
 import { AcceptEstimateAction } from './AcceptEstimateDialog';
@@ -749,8 +749,8 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
   const stage = { hasEstimate: Boolean(record?.snapshot.draft), accepted: drawsStanding?.kind === 'accepted' };
   // Inside a job the header line names the job, with its customer beside it; its parts are the tabs under it.
   const customer = record?.snapshot.customerName || null;
-  const shell = (children: ReactNode, actions?: ReactNode, title: string | null = 'Job') => (
-    <AppShell route={route} jobId={jobId} customer={customer} stage={stage} jobCount={jobCount} title={title} actions={actions}>
+  const shell = (children: ReactNode, actions?: ReactNode, title: string | null = 'Job', meta?: ReactNode) => (
+    <AppShell route={route} jobId={jobId} customer={customer} stage={stage} jobCount={jobCount} title={title} actions={actions} meta={meta}>
       {children}
     </AppShell>
   );
@@ -789,11 +789,16 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
   const onEstimate = route.name === 'estimate' && record.snapshot.draft !== null;
   const lockStatus = <span className="status-word">{lockLabel}</span>;
   const workingDraft = record.snapshot.draft;
-  const acceptedDraft = estimateLock?.acceptedDraft;
-  const currentNames = new Map(workingDraft?.lines.map((line) => [line.lineId, line.name]));
+  const workingNames = workingDraft && readEstimateDraft(workingDraft);
+  const acceptedDraft = estimateLock?.acceptedDraft && readEstimateDraft(estimateLock.acceptedDraft);
+  const categoryNames = new Map(workingNames?.categories.map(({ categoryId, name }) => [categoryId, name]));
+  const itemNames = new Map(workingNames?.items.map(({ itemId, name }) => [itemId, name]));
+  const lineNames = new Map(workingNames?.lines.map(({ lineId, name }) => [lineId, name]));
   const screenDraft = amountLocked ? (acceptedDraft ? {
     ...acceptedDraft,
-    lines: acceptedDraft.lines.map((line) => ({ ...line, name: currentNames.get(line.lineId) ?? line.name })),
+    categories: acceptedDraft.categories.map((category) => ({ ...category, name: categoryNames.get(category.categoryId) ?? category.name })),
+    items: acceptedDraft.items.map((item) => ({ ...item, name: itemNames.get(item.itemId) ?? item.name })),
+    lines: acceptedDraft.lines.map((line) => ({ ...line, name: lineNames.get(line.lineId) ?? line.name })),
   } : null) : workingDraft;
   const estimateActions = onEstimate ? (
     <>
@@ -905,5 +910,6 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
     </>,
     onEstimate ? estimateActions : jobActions,
     onPreview ? null : onEstimate ? 'Estimate' : 'Job',
+    onEstimate && screenDraft ? <EstimateHeaderFacts draft={screenDraft} locked={amountLocked} onChange={updateDraft} /> : undefined,
   );
 }

@@ -6,7 +6,10 @@ import test from 'node:test';
 import { legacyEstimateForTest } from '../estimate/compatibility-fixture.ts';
 import { createJobStore } from '../../server/job-store.ts';
 import { runOperation } from '../../server/operations.ts';
+import { saveAppSnapshot } from '../../server/estimate-operations.ts';
 import { proposalContent } from '../estimate/proposal.ts';
+import { applyEstimateEdit, parseEstimatePercent, parseEstimateUnitCost, siblingPosition, type EstimateEdit } from '../estimate/estimate-input.ts';
+import { canonicalJson } from '../jobs/revision.ts';
 import { deriveDraft, estimateRows, estimateTotalLabel, freezeTemplate, readEstimateDraft, setManualCost, setQuantity, type EstimateDraft, type EstimateTableRow, type EstimateTemplate } from '../estimate/model.ts';
 import { commitQuantityText, quantityFieldAfterTyping } from '../estimate/quantity-input.ts';
 import { grownColumns } from '../grid/layout.ts';
@@ -34,7 +37,7 @@ test('Estimate sheet: a dark band per category, its items and the open items’ 
   const rows = estimateRows(template, draft);
   assert.ok(estimateSheetRows(rows, draft).every((row) => row.kind !== 'line'), 'each item starts closed');
   const sheet = estimateSheetRows(rows, draft, { open: new Set(['flooring-and-doors']) });
-  assert.deepEqual(sheet.slice(0, sheet.findIndex((row) => row.key === 'proposal')).map((row) => [row.key, row.className]), [
+  assert.deepEqual(sheet.slice(0, sheet.findIndex((row) => row.key === 'proposal')).filter((row) => row.kind !== 'add').map((row) => [row.key, row.className]), [
     ['band:rough-carpentry', 'row-band-category'],
     ['item:framing', 'row-item'],
     ['band:flooring', 'row-band-category'],
@@ -46,7 +49,7 @@ test('Estimate sheet: a dark band per category, its items and the open items’ 
   assert.equal(lineIdOfKey(lineKey('carpet')), 'carpet');
   assert.equal(lineIdOfKey('band:flooring'), null);
   assert.equal(lineIdOfKey('total'), null);
-  assert.deepEqual(sheet.flatMap((row) => row.kind === 'band' && row.chargeCents !== undefined ? [[row.name, row.chargeCents]] : []),
+  assert.deepEqual(sheet.flatMap((row) => row.kind === 'category' ? [[`${row.code} — ${row.name}`, row.chargeCents]] : []),
     [['0600 — Rough carpentry', 22_000], ['0900 — Flooring', 0]]);
   assert.equal(estimatePhoneValue(sheet.find((row) => row.kind === 'item')!), 'charge');
   assert.equal(estimatePhoneValue(sheet.find((row) => row.kind === 'line')!), 'quantity');
@@ -143,7 +146,7 @@ test('Estimate items require a price, and count a deliberate zero or manual cost
 
   const unpriced = setQuantity(draft, 'carpet', null);
   const band = estimateSheetRows(estimateRows(template, unpriced), unpriced).find((row) => row.key === 'band:flooring');
-  assert.ok(band?.kind === 'band');
+  assert.ok(band?.kind === 'category');
   assert.equal(band.chargeCents, null);
 });
 
@@ -155,6 +158,143 @@ test('Close all leaves only items with pending or refused quantity text open', (
     assert.deepEqual([...open], ['flooring-and-doors']);
     assert.deepEqual(estimateSheetRows(rows, draft, { open }).flatMap((row) => row.kind === 'line' ? [row.line.lineId] : []),
       ['carpet', 'exterior-doors']);
+  }
+});
+
+test('inline add rows follow their parents, including empty parents, and disappear when accepted', () => {
+  let draft: EstimateDraft = deriveDraft(template, 'SYN-ADDS');
+  draft = applyEstimateEdit(draft, { kind: 'putCategory', entry: { categoryId: 'empty', name: 'Empty' } });
+  draft = applyEstimateEdit(draft, { kind: 'putItem', entry: { itemId: 'no-lines', categoryId: 'rough-carpentry', name: 'No lines' } });
+  const rows = estimateRows(template, draft);
+  const open = new Set(['framing', 'no-lines']);
+  assert.deepEqual(estimateSheetRows(rows, draft, { open }).filter((row) => row.kind === 'add').map((row) => row.key), [
+    'add:line:framing', 'add:line:no-lines', 'add:item:rough-carpentry', 'add:item:flooring', 'add:item:empty', 'add:category',
+  ]);
+  assert.ok(estimateSheetRows(rows, draft, { locked: true, open }).every((row) => row.kind !== 'add'));
+  const empty = estimateSheetRows(rows, draft, { open }).find((row) => row.key === 'item:no-lines');
+  assert.ok(empty?.kind === 'item' && empty.pricePending);
+});
+
+test('sheet typing preserves refused text, accepts decimal quantity and distinguishes no cost from zero', () => {
+  for (const [text, value] of [['12.5', 12500], ['0.125', 125], ['3', 3000], ['', null]] as const) {
+    const field = commitQuantityText(1000, text);
+    assert.equal(field.accepted, true);
+    assert.equal(field.quantity, value);
+  }
+  for (const text of ['1.2345', '1,5', 'letters']) {
+    const field = commitQuantityText(1000, text);
+    assert.equal(field.accepted, false);
+    assert.equal(field.text, text);
+  }
+  assert.equal(parseEstimateUnitCost(''), null);
+  assert.equal(parseEstimateUnitCost('0'), 0);
+  assert.equal(parseEstimateUnitCost('$1,234.12'), 123412);
+  assert.throws(() => parseEstimateUnitCost('1.001'));
+  assert.equal(parseEstimatePercent(''), null);
+  assert.equal(parseEstimatePercent('10.05'), 1005);
+  assert.throws(() => parseEstimatePercent('10.051'));
+
+  const original = setQuantity(deriveDraft(template, 'SYN-PENDING'), 'exterior-doors', 3);
+  const change = (unitCostCents: number | null) => {
+    const draft = applyEstimateEdit(original, { kind: 'putLine', entry: { lineId: 'exterior-doors', unitCostCents, markupBps: null } });
+    const rows = estimateSheetRows(estimateRows(template, draft), draft, { open: new Set(['flooring-and-doors']) });
+    const line = rows.find((row) => row.key === 'line:exterior-doors');
+    const item = rows.find((row) => row.key === 'item:flooring-and-doors');
+    assert.ok(line?.kind === 'line' && item?.kind === 'item');
+    assert.equal(line.lineMarkupBps, null);
+    assert.equal(line.defaultMarkupBps, 1000);
+    return [line.line.projection.chargeBeforeTaxCents, item.pricePending];
+  };
+  assert.deepEqual(change(null), [null, true]);
+  assert.deepEqual(change(0), [0, false]);
+});
+
+test('Alt+Up and Alt+Down stop at the edges and choose the adjacent sibling position', () => {
+  const siblings = ['first', 'middle', 'last'];
+  assert.equal(siblingPosition(siblings, 'first', -1), undefined);
+  assert.equal(siblingPosition(siblings, 'last', 1), undefined);
+  assert.equal(siblingPosition(siblings, 'middle', -1), 'first');
+  assert.equal(siblingPosition(siblings, 'first', 1), 'last');
+  assert.equal(siblingPosition(siblings, 'middle', 1), null);
+});
+
+test('catalog mutations and the Estimate sheet result save the same draft and totals at each revision', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-estimate-edit-'));
+  try {
+    const store = createJobStore(directory);
+    const appStore = createJobStore(join(directory, 'app'));
+    const jobId = 'SYN-ESTIMATE-PARITY';
+    let draft: EstimateDraft = deriveDraft(template, jobId);
+    const initial = { jobId, templateId: draft.templateId, draft, documents: [],
+      customerName: 'Synthetic customer', customerPhone: '', siteLabel: 'Synthetic site' };
+    store.createJob(jobId, initial);
+    appStore.createJob(jobId, initial);
+    const edits: Array<[EstimateEdit, string, Record<string, unknown>]> = [
+      [{ kind: 'putCategory', entry: { categoryId: 'test', name: 'Test', code: '001' } }, 'put_category', { categoryId: 'test', name: 'Test', code: '001' }],
+      [{ kind: 'putCategory', entry: { categoryId: 'test', code: '002' } }, 'put_category', { categoryId: 'test', code: '002' }],
+      [{ kind: 'renameCategory', id: 'test', name: 'Revised' }, 'rename_category', { categoryId: 'test', name: 'Revised' }],
+      [{ kind: 'moveCategory', id: 'test', before: 'flooring' }, 'move_category', { categoryId: 'test', beforeCategoryId: 'flooring' }],
+      [{ kind: 'putItem', entry: { itemId: 'test-item', categoryId: 'test', name: 'Item' } }, 'put_item', { itemId: 'test-item', categoryId: 'test', name: 'Item' }],
+      [{ kind: 'putItem', entry: { itemId: 'test-item', code: '100' } }, 'put_item', { itemId: 'test-item', code: '100' }],
+      [{ kind: 'renameItem', id: 'test-item', name: 'Revised item' }, 'rename_item', { itemId: 'test-item', name: 'Revised item' }],
+      [{ kind: 'moveItem', id: 'test-item', parent: 'flooring', before: 'flooring-and-doors' }, 'move_item', { itemId: 'test-item', categoryId: 'flooring', beforeItemId: 'flooring-and-doors' }],
+      [{ kind: 'putLine', entry: { lineId: 'test-line', itemId: 'test-item', name: 'Charge' } }, 'put_line', { lineId: 'test-line', itemId: 'test-item', name: 'Charge' }],
+      [{ kind: 'quantity', id: 'test-line', value: 125 }, 'set_quantity', { lineId: 'test-line', quantityThousandths: 125 }],
+      [{ kind: 'putLine', entry: { lineId: 'test-line', unit: 'lf', unitCostCents: 99, markupBps: 1250 } }, 'put_line', { lineId: 'test-line', unit: 'lf', unitCostCents: 99, markupBps: 1250 }],
+      [{ kind: 'renameLine', id: 'test-line', name: 'Revised charge' }, 'rename_line', { lineId: 'test-line', name: 'Revised charge' }],
+      [{ kind: 'defaultMarkup', value: 875 }, 'set_default_markup', { markupBps: 875 }],
+      [{ kind: 'manual', id: 'test-line', value: 0 }, 'set_manual_cost', { lineId: 'test-line', manualCostCents: 0 }],
+      [{ kind: 'putLine', entry: { lineId: 'test-line', markupBps: null } }, 'put_line', { lineId: 'test-line', markupBps: null }],
+      [{ kind: 'reconnect', id: 'test-line' }, 'reconnect', { lineId: 'test-line' }],
+      [{ kind: 'moveLine', id: 'test-line', parent: 'framing', before: 'materials' }, 'move_line', { lineId: 'test-line', itemId: 'framing', beforeLineId: 'materials' }],
+      [{ kind: 'removeLine', id: 'test-line' }, 'remove_line', { lineId: 'test-line' }],
+      [{ kind: 'removeItem', id: 'test-item' }, 'remove_item', { itemId: 'test-item' }],
+      [{ kind: 'removeCategory', id: 'test' }, 'remove_category', { categoryId: 'test' }],
+    ];
+    let baseRevision = 1;
+    for (const [edit, name, input] of edits) {
+      draft = applyEstimateEdit(draft, edit);
+      const result = runOperation(store, `estimate.${name}`, { jobId, baseRevision, requestId: `req-${baseRevision}`, ...input }, { kind: 'agent' });
+      assert.ok(result.ok, JSON.stringify(result));
+      const appResult = saveAppSnapshot(appStore, jobId, { baseRevision, opId: `sheet-${baseRevision}`, snapshot: { ...initial, draft } }, { kind: 'person' });
+      assert.equal(appResult.status, 'accepted');
+      const saved = store.readJob(jobId)!;
+      assert.equal(saved.revision, ++baseRevision);
+      assert.equal(canonicalJson(saved.snapshot), canonicalJson(appStore.readJob(jobId)!.snapshot), name);
+      const read = runOperation(store, 'estimate.read', { jobId, revision: baseRevision }, { kind: 'agent' });
+      assert.ok(read.ok);
+      const rows = estimateSheetRows(estimateRows(template, draft), draft);
+      const items = rows.filter((row) => row.kind === 'item');
+      const figures = (entries: typeof items) => Object.fromEntries(entries.map(({ itemId, costCents, markupCents, chargeCents }) =>
+        [itemId, [costCents, markupCents, chargeCents]]));
+      assert.deepEqual(figures(items), figures((read.result as { items: typeof items }).items));
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('a confirmed three-line item removal writes one revision and removes exactly four entries', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-estimate-remove-'));
+  try {
+    const store = createJobStore(directory);
+    const jobId = 'SYN-REMOVE-ITEM';
+    let draft = readEstimateDraft(deriveDraft(template, jobId));
+    for (const id of ['second', 'third']) {
+      draft = readEstimateDraft(applyEstimateEdit(draft, { kind: 'putLine', entry: { lineId: id, itemId: 'framing', name: id } }));
+    }
+    const before = { jobId, templateId: draft.templateId, draft, documents: [],
+      customerName: 'Synthetic customer', customerPhone: '', siteLabel: 'Synthetic site' };
+    store.createJob(jobId, before);
+    const after = readEstimateDraft(applyEstimateEdit(draft, { kind: 'removeItem', id: 'framing' }));
+    assert.equal(saveAppSnapshot(store, jobId, { opId: 'confirm-remove', baseRevision: 1, snapshot: { ...before, draft: after } }, { kind: 'person' }).status, 'accepted');
+    assert.equal(store.readJob(jobId)!.revision, 2);
+    assert.deepEqual(after.items, draft.items.filter(({ itemId }) => itemId !== 'framing'));
+    assert.equal(draft.lines.length - after.lines.length, 3);
+    assert.deepEqual(after.lines, draft.lines.filter(({ itemId }) => itemId !== 'framing'));
+    assert.deepEqual(store.readRevision(jobId, 1)?.snapshot, before);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
   }
 });
 

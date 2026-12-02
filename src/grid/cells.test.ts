@@ -92,3 +92,39 @@ test('Enter only moves after acceptance, including an asynchronously refused Dra
   await accepted;
   assert.equal(moves, 2);
 });
+
+test('Tab and Up/Down consume a refusal and only traverse after the commit settles', async () => {
+  const { moveAfterCommit } = await vite.ssrLoadModule('/src/grid/cells.tsx') as CellsModule;
+  const targets: string[] = [];
+  for (const direction of ['Tab', 'Up', 'Down']) {
+    const move = () => { targets.push(direction); return true; };
+    assert.equal(moveAfterCommit(false, move), true);
+    const refused = Promise.resolve(false);
+    assert.equal(moveAfterCommit(refused, move), true);
+    await refused;
+  }
+  assert.equal(targets.length, 0);
+  assert.equal(moveAfterCommit(undefined, () => { targets.push('Tab'); return true; }), true);
+  const accepted = Promise.resolve(true);
+  assert.equal(moveAfterCommit(accepted, () => { targets.push('Down'); return true; }), true);
+  assert.deepEqual(targets, ['Tab']);
+  await accepted;
+  assert.deepEqual(targets, ['Tab', 'Down']);
+  assert.equal(moveAfterCommit(true, () => false), false, 'native Tab can leave the end of a synchronous sheet');
+});
+
+test('a marked row-end button is between that row’s last editable cell and the next row for Tab only', async () => {
+  const { rowEndColumn, RowEndButton } = await vite.ssrLoadModule('/src/grid/cells.tsx') as CellsModule;
+  const { sheetMoveTarget } = await vite.ssrLoadModule('/src/grid/SheetGrid.tsx') as GridModule;
+  const rows = [{ key: 'a', editable: ['item', 'cost'], rowEnd: 'helper' }, { key: 'b', editable: ['item', 'cost'] }];
+  const columns = ['item', 'cost', 'helper'];
+  const target = (row: string, column: string, direction: 'next' | 'prev' | 'down', menuVisible = true) =>
+    sheetMoveTarget(rows, columns, (_row, field) => field !== rowEndColumn || menuVisible, { row, column }, direction);
+  assert.deepEqual(target('a', 'cost', 'next'), { row: 'a', column: rowEndColumn });
+  assert.deepEqual(target('a', rowEndColumn, 'next'), { row: 'b', column: 'item' });
+  assert.deepEqual(target('b', 'item', 'prev'), { row: 'a', column: rowEndColumn });
+  assert.deepEqual(target('a', rowEndColumn, 'prev'), { row: 'a', column: 'cost' });
+  assert.deepEqual(target('a', 'cost', 'down'), { row: 'b', column: 'cost' });
+  assert.deepEqual(target('a', 'cost', 'next', false), { row: 'b', column: 'item' });
+  assert.match(renderToStaticMarkup(createElement(RowEndButton, { row: 'a', children: 'Menu' })), /data-sheet-row-end=""/);
+});

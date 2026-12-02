@@ -792,6 +792,7 @@ const estimateEdits: OperationDefinition[] = [
   estimateEdit({
     name: 'set_default_markup', title: 'Set the estimate default markup',
     description: 'Set markup in basis points for lines that follow the estimate default.',
+    app: 'Estimate header: Markup',
     fields: { markupBps: { type: 'integer', minimum: 0, maximum: maxEstimateMarkupBps, description: 'Default markup in basis points.' } },
     required: ['markupBps'],
     change: (draft, input) => setDefaultMarkup(draft, input.markupBps as number),
@@ -799,6 +800,7 @@ const estimateEdits: OperationDefinition[] = [
   estimateEdit({
     name: 'put_category', title: 'Add or edit an estimate category',
     description: 'Add a category at the end, or edit its code and name. A new category needs a name.',
+    app: 'Estimate sheet: New category and category code',
     fields: { categoryId: categoryIdField, code: costCodeField, name: categoryNameField },
     required: ['categoryId'],
     change: (draft, input) => putCategory(draft, input as Parameters<typeof putCategory>[1]),
@@ -806,6 +808,7 @@ const estimateEdits: OperationDefinition[] = [
   estimateEdit({
     name: 'move_category', title: 'Move an estimate category',
     description: 'Move the category with its items and lines before another category, or to the end.',
+    app: 'Estimate sheet and Helper: category row menu, Move up, Move down or Move to',
     fields: { categoryId: categoryIdField, beforeCategoryId: { ...categoryIdField, nullable: true, description: 'Place before this category, or null for the end.' } },
     required: ['categoryId', 'beforeCategoryId'],
     change: (draft, input) => moveCategory(draft, input.categoryId as string, input.beforeCategoryId as string | null),
@@ -813,12 +816,14 @@ const estimateEdits: OperationDefinition[] = [
   estimateEdit({
     name: 'remove_category', title: 'Remove an empty estimate category',
     description: 'Remove a category after all its items have been moved or removed.',
+    app: 'Estimate sheet and Helper: empty category row menu, Remove',
     fields: { categoryId: categoryIdField }, required: ['categoryId'], destructive: true,
     change: (draft, input) => removeCategory(draft, input.categoryId as string),
   }),
   estimateEdit({
     name: 'put_item', title: 'Add or edit an estimate item',
     description: 'Add an item at the end of its category, or edit its code and name. A new item needs a category and name.',
+    app: 'Estimate sheet: New item and item Code; Helper: Code',
     fields: { itemId: itemIdField, categoryId: categoryIdField, code: costCodeField, name: entryNameField },
     required: ['itemId'],
     change: (draft, input) => putItem(draft, input as Parameters<typeof putItem>[1]),
@@ -826,6 +831,7 @@ const estimateEdits: OperationDefinition[] = [
   estimateEdit({
     name: 'move_item', title: 'Move an estimate item',
     description: 'Move an item and its lines within the same category, or into a different category.',
+    app: 'Estimate sheet: Alt+Up, Alt+Down or item row menu; Helper: Move',
     fields: { itemId: itemIdField, categoryId: categoryIdField, beforeItemId: { ...itemIdField, nullable: true, description: 'Place before this item in the destination, or null for the end.' } },
     required: ['itemId', 'beforeItemId'],
     change: (draft, input) => moveItem(draft, input.itemId as string, input.categoryId as string | undefined, input.beforeItemId as string | null),
@@ -833,12 +839,14 @@ const estimateEdits: OperationDefinition[] = [
   estimateEdit({
     name: 'remove_item', title: 'Remove an estimate item',
     description: 'Remove the item and all its lines. Earlier revisions keep them.',
+    app: 'Estimate sheet and Helper: item row menu, Remove item and its lines',
     fields: { itemId: itemIdField }, required: ['itemId'], destructive: true,
     change: (draft, input) => removeItem(draft, input.itemId as string),
   }),
   estimateEdit({
     name: 'put_line', title: 'Add or edit an estimate line',
     description: 'Add a line at the end of its item, or edit the supplied fields. A new line needs an item and name.',
+    app: 'Estimate sheet: New line, Unit, Unit cost and Markup; Helper: Unit, Unit cost, Markup and Follow the default',
     fields: {
       lineId: lineIdField, itemId: itemIdField, name: entryNameField, quantityThousandths: quantityThousandthsField,
       unit: { type: 'string', maxLength: 40, description: 'Unit of measure.' },
@@ -852,6 +860,7 @@ const estimateEdits: OperationDefinition[] = [
   estimateEdit({
     name: 'move_line', title: 'Move an estimate line',
     description: 'Move a line within its item or into a different item.',
+    app: 'Estimate sheet: Alt+Up, Alt+Down or line row menu; Helper: Move',
     fields: { lineId: lineIdField, itemId: itemIdField, beforeLineId: { ...lineIdField, nullable: true, description: 'Place before this line in the destination, or null for the end.' } },
     required: ['lineId', 'beforeLineId'],
     change: (draft, input) => moveLine(draft, input.lineId as string, input.itemId as string | undefined, input.beforeLineId as string | null),
@@ -859,25 +868,28 @@ const estimateEdits: OperationDefinition[] = [
   estimateEdit({
     name: 'remove_line', title: 'Remove an estimate line',
     description: 'Remove the line. Its item remains even if it is empty.',
+    app: 'Estimate sheet and Helper: line row menu, Remove',
     fields: { lineId: lineIdField }, required: ['lineId'], destructive: true,
     change: (draft, input) => removeLine(draft, input.lineId as string),
   }),
   estimateEdit({
     name: 'rename_item', title: 'Rename an estimate item',
     description: 'Change only the item name, including on an accepted estimate.',
+    app: 'Estimate sheet: Item name; Helper: Item name',
     fields: { itemId: itemIdField, name: entryNameField }, required: ['itemId', 'name'], rename: true,
     change: (draft, input) => renameEstimateItem(draft, input.itemId as string, input.name as string),
   }),
   estimateEdit({
     name: 'rename_category', title: 'Rename an estimate category',
     description: 'Change only the category name, including on an accepted estimate.',
+    app: 'Estimate sheet: category band name; Helper: Category name',
     fields: { categoryId: categoryIdField, name: categoryNameField }, required: ['categoryId', 'name'], rename: true,
     change: (draft, input) => renameEstimateCategory(draft, input.categoryId as string, input.name as string),
   }),
   estimateEdit({
     name: 'set_quantity', title: 'Set a line quantity',
     description: 'Set a quantity in whole thousandths, or supply whole units through quantity. Null marks it unknown and zero is kept. Manual cost stays applied.',
-    app: 'Estimate sheet: Quantity (Enter, Tab or leaving the cell)',
+    app: 'Estimate sheet and Helper: Qty',
     fields: {
       lineId: lineIdField, quantityThousandths: quantityThousandthsField,
       quantity: { type: 'integer', minimum: 0, nullable: true, description: 'Legacy whole-unit quantity, or null when unknown.' },
@@ -1223,7 +1235,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     idempotent: true,
     destructive: false,
     subject: 'job',
-    app: 'Estimate Helper pane: Line name',
+    app: 'Estimate sheet: line name; Helper: Line name',
     appRoutes: ['POST /api/jobs/:jobId/draft'],
     input: {
       properties: writeFields({

@@ -501,12 +501,55 @@ export function snapshotDifferences(local: JobSnapshot, other: JobSnapshot): str
   if (local.siteLabel !== other.siteLabel) lines.push(`Site: this tab has "${local.siteLabel}", the other copy has "${other.siteLabel}".`);
   local = readEstimateSnapshot(local);
   other = readEstimateSnapshot(other);
+  const leftDraft = readEstimateSnapshot(local).draft;
+  const rightDraft = readEstimateSnapshot(other).draft;
+  const label = ({ code, name }: { code: string; name: string }) => code ? `${code} — ${name}` : name;
+  const describesChange = (kind: string, left?: string, right?: string) =>
+    `${kind}: this tab has ${left ? `"${left}"` : 'no entry'}, the other copy has ${right ? `"${right}"` : 'no entry'}.`;
+  const leftCategories = new Map(leftDraft?.categories.map((entry) => [entry.categoryId, entry]));
+  const rightCategories = new Map(rightDraft?.categories.map((entry) => [entry.categoryId, entry]));
+  const leftItems = new Map(leftDraft?.items.map((entry) => [entry.itemId, entry]));
+  const rightItems = new Map(rightDraft?.items.map((entry) => [entry.itemId, entry]));
+  for (const id of new Set([...leftCategories.keys(), ...rightCategories.keys()])) {
+    const left = leftCategories.get(id);
+    const right = rightCategories.get(id);
+    if (left?.name !== right?.name || left?.code !== right?.code) {
+      lines.push(describesChange('Category', left && label(left), right && label(right)));
+    }
+  }
+  for (const id of new Set([...leftItems.keys(), ...rightItems.keys()])) {
+    const left = leftItems.get(id);
+    const right = rightItems.get(id);
+    if (left?.name !== right?.name || left?.code !== right?.code) {
+      lines.push(describesChange('Item', left && label(left), right && label(right)));
+    }
+    if (left && right && left.categoryId !== right.categoryId) {
+      lines.push(describesChange(`${label(left)} category`, leftCategories.get(left.categoryId)?.name, rightCategories.get(right.categoryId)?.name));
+    }
+  }
   const ids = new Set([...(local.draft?.lines ?? []), ...(other.draft?.lines ?? [])].map((line) => line.lineId));
   for (const id of ids) {
-    const left = local.draft?.lines.find((line) => line.lineId === id);
-    const right = other.draft?.lines.find((line) => line.lineId === id);
-    if (left?.quantityThousandths !== right?.quantityThousandths) lines.push(`${left?.name ?? right?.name ?? id} quantity: this tab has ${formatQuantity(left?.quantityThousandths ?? null) || 'unknown'}, the other copy has ${formatQuantity(right?.quantityThousandths ?? null) || 'unknown'}.`);
-    const name = left?.name ?? right?.name ?? id;
+    const left = leftDraft?.lines.find((line) => line.lineId === id);
+    const right = rightDraft?.lines.find((line) => line.lineId === id);
+    const leftItem = left ? leftItems.get(left.itemId) : undefined;
+    const rightItem = right ? rightItems.get(right.itemId) : undefined;
+    const leftName = left && label({ code: leftItem?.code ?? '', name: left.name });
+    const rightName = right && label({ code: rightItem?.code ?? '', name: right.name });
+    const name = leftName ?? rightName ?? id;
+    if (left?.name !== right?.name) lines.push(describesChange('Line', leftName, rightName));
+    if (left && right && left.itemId !== right.itemId) {
+      lines.push(describesChange(`${name} item`, leftItem && label(leftItem), rightItem && label(rightItem)));
+    }
+    if (left?.quantityThousandths !== right?.quantityThousandths) lines.push(`${name} quantity: this tab has ${formatQuantity(left?.quantityThousandths ?? null) || 'unknown'}, the other copy has ${formatQuantity(right?.quantityThousandths ?? null) || 'unknown'}.`);
+    if (left && right && left.unit !== right.unit) lines.push(describesChange(`${name} unit`, left.unit, right.unit));
+    if (left && right && left.unitCostCents !== right.unitCostCents) {
+      lines.push(describesChange(`${name} unit cost`, left.unitCostCents === null ? 'unknown' : formatCents(left.unitCostCents),
+        right.unitCostCents === null ? 'unknown' : formatCents(right.unitCostCents)));
+    }
+    if (left && right && left.markupBps !== right.markupBps) {
+      lines.push(describesChange(`${name} markup`, left.markupBps === null ? 'follows the default' : `${left.markupBps / 100}%`,
+        right.markupBps === null ? 'follows the default' : `${right.markupBps / 100}%`));
+    }
     if (left?.manualCostCents !== right?.manualCostCents) {
       lines.push(`${name} manual cost: this tab has ${moneyLabel(left?.manualCostCents)}, the other copy has ${moneyLabel(right?.manualCostCents)}.`);
     }
