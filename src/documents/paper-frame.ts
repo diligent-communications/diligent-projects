@@ -24,6 +24,20 @@ const widths = {
   bold: [28,33,47,55,55,89,72,24,33,33,39,58,28,33,28,33,55,55,55,55,55,55,55,55,55,55,33,33,58,58,58,61,97,72,72,72,72,66,61,78,72,28,55,72,61,83,72,78,66,78,72,66,61,72,66,94,66,66,61,33,28,33,58,55,33,55,61,55,61,55,33,61,61,28,28,55,28,89,61,61,61,61,39,55,33,61,55,78,55,55,50,39,28,39,58],
 };
 
+// The waiver positions adjacent plain and bold runs independently. Use full Helvetica
+// advances there so rounding over a line of prose does not consume an inter-word space.
+const waiverWidths = {
+  plain: [278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,278,278,584,584,584,556,1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,667,778,722,667,611,722,667,944,667,667,611,278,278,278,469,556,333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,556,556,333,500,278,556,500,722,500,500,500,334,260,334,584],
+  bold: [278,333,474,556,556,889,722,238,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,333,333,584,584,584,611,975,722,722,722,722,667,611,778,722,278,556,722,611,833,722,778,667,778,722,667,611,722,667,944,667,667,611,333,278,333,584,556,333,556,611,556,611,556,333,611,611,278,278,556,278,889,611,611,611,611,389,556,333,611,556,778,556,556,500,389,280,389,584],
+};
+
+function measureWaiver(value: string, size: number, face: Exclude<Face, 'script'>) {
+  const advances = waiverWidths[face === 'bold' ? 'bold' : 'plain'];
+  let units = 0;
+  for (const char of value) units += advances[char.normalize('NFD').charCodeAt(0) - 32] ?? 1000;
+  return units * size / 1000;
+}
+
 function measure(value: string, size: number, face: Face) {
   if (face === 'script') return [...value].length * size;
   let units = 0;
@@ -55,7 +69,7 @@ function paragraphRuns(parts: readonly ParagraphPart[]): Run[] {
   });
 }
 
-function wrap(runs: readonly Run[], maxWidth: number, size: number): RunPosition[][] {
+function wrap(runs: readonly Run[], maxWidth: number, size: number, measureRun = measure): RunPosition[][] {
   const lines: RunPosition[][] = [[]];
   let x = 0;
   let gap = 0;
@@ -89,20 +103,20 @@ function wrap(runs: readonly Run[], maxWidth: number, size: number): RunPosition
       if (token.includes('\n')) {
         nextLine();
       } else if (token.trim() === '') {
-        if (x > 0) gap = measure(' ', size, face);
-      } else if (measure(token, size, face) <= maxWidth) {
-        add({ value: token, face }, measure(token, size, face));
+        if (x > 0) gap = measureRun(' ', size, face);
+      } else if (measureRun(token, size, face) <= maxWidth) {
+        add({ value: token, face }, measureRun(token, size, face));
       } else {
         let piece = '';
         for (const char of token) {
-          if (piece && measure(piece + char, size, face) > maxWidth) {
-            add({ value: piece, face }, measure(piece, size, face));
+          if (piece && measureRun(piece + char, size, face) > maxWidth) {
+            add({ value: piece, face }, measureRun(piece, size, face));
             nextLine();
             piece = '';
           }
           piece += char;
         }
-        if (piece) add({ value: piece, face }, measure(piece, size, face));
+        if (piece) add({ value: piece, face }, measureRun(piece, size, face));
       }
     }
   }
@@ -284,15 +298,15 @@ function waiverCommands(block: Extract<PaperPageBlock, { kind: 'waiver' }>, widt
   let size = 9.5;
   const noteLines = block.note ? wrappedText(block.note.replace(/\s+/g, ' '), span, 7) : [];
   const noteEnd = end - 20;
-  let lines = copy.map((paragraph) => wrap(paragraph, span, size));
+  let lines = copy.map((paragraph) => wrap(paragraph, span, size, measureWaiver));
   const contentHeight = () => lines.reduce((height, paragraph) => height + (paragraph.length * 14 + 6) * size / 9.5, 0);
   if (contentHeight() > noteEnd - start - 264 - noteLines.length * 9 && copy.length > 20) {
     copy.splice(0, copy.length, copy.flatMap((paragraph, index) => index ? [{ value: ' ', face: 'plain' }, ...paragraph] : paragraph));
-    lines = copy.map((paragraph) => wrap(paragraph, span, size));
+    lines = copy.map((paragraph) => wrap(paragraph, span, size, measureWaiver));
   }
   while (contentHeight() > Math.max(12, noteEnd - start - 264 - noteLines.length * 9)) {
     size *= 0.95;
-    lines = copy.map((paragraph) => wrap(paragraph, span, size));
+    lines = copy.map((paragraph) => wrap(paragraph, span, size, measureWaiver));
   }
   let y = start + 42;
   for (const paragraph of lines) {
