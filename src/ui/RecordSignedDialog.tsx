@@ -14,7 +14,12 @@ type FieldName = 'signedBy' | 'signedOn' | 'file';
 
 export type RecordDraft = { signedBy: string; signedOn: string; file?: File };
 
+/** The accepted revision and packet digest of the contract paper on screen. Null when that paper is not showing. */
+export type ShownPaper = { acceptedRevision: number | null; packetDigest: string | null };
+
 export type RecordAttempt = RecordDraft & { requestId: string; standing: ContractStanding };
+
+export const acceptanceChangedCopy = 'The accepted estimate changed. The contract below was refreshed.';
 
 type FieldError = { name: FieldName; message: string };
 
@@ -24,6 +29,7 @@ export type RecordSaveResult =
   | { kind: 'unreachable'; footer: string }
   | { kind: 'unconfirmed'; attempt: RecordAttempt; footer: string }
   | { kind: 'review'; standing: ContractStanding; amountCents: number | null | undefined; footer: string }
+  | { kind: 'refresh_unconfirmed'; refusal: string; footer: string }
   | { kind: 'refused'; footer: string; field?: FieldError };
 
 export type RecordDialogState = {
@@ -32,8 +38,10 @@ export type RecordDialogState = {
   requestId: string;
   amountCents: number | null | undefined;
   pending: boolean;
-  retry: 'none' | 'reread' | 'resend';
+  retry: 'none' | 'reread' | 'resend' | 'refresh';
   attempt: RecordAttempt | null;
+  /** The write's own refusal, kept when the re-read of a stale write does not answer. */
+  refusal: string | null;
   footer: string;
   field: FieldError | null;
 };
@@ -44,9 +52,17 @@ export function acceptanceLine(revision: number | null, amountCents: number | nu
   return `${revisionText} · ${contractorChargeLabel(amountCents)}`;
 }
 
-export function recordSignedSaveAllowed(pending: boolean, signedBy: string, signedOn: string, retry: RecordDialogState['retry']) {
+export function recordSignedPaperMatches(standing: ContractStanding, paper: ShownPaper | null) {
+  if (!paper) return false;
+  return paper.acceptedRevision === standing.data.acceptedRevision && paper.packetDigest === standing.data.packetDigest;
+}
+
+export function recordSignedSaveAllowed(
+  pending: boolean, signedBy: string, signedOn: string, retry: RecordDialogState['retry'], paperMatches = true,
+) {
   if (pending) return false;
-  if (retry === 'resend') return true;
+  if (retry === 'resend' || retry === 'refresh') return true;
+  if (!paperMatches) return false;
   return signedBy.trim() !== '' && signedOn !== '';
 }
 
@@ -94,12 +110,27 @@ export function applyRecordSave(state: RecordDialogState, result: RecordSaveResu
       return { ...pending, retry: 'resend', attempt: result.attempt, footer: result.footer, field: null };
     case 'review':
       return {
-        ...pending, retry: 'none', attempt: null, shown: result.standing, amountCents: result.amountCents,
+        ...pending, retry: 'none', attempt: null, refusal: null, shown: result.standing, amountCents: result.amountCents,
         footer: result.footer, field: null,
+      };
+    case 'refresh_unconfirmed':
+      return {
+        ...pending, retry: 'refresh', attempt: null, shown: state.shown, amountCents: state.amountCents,
+        refusal: result.refusal, footer: `${result.refusal} ${result.footer}`.trim(), field: null,
       };
     case 'refused':
       return { ...pending, retry: 'none', attempt: null, footer: result.footer, field: result.field ?? null };
   }
+}
+
+export function editRecordSignedDraft(state: RecordDialogState, patch: Partial<RecordDraft>): RecordDialogState {
+  if (state.pending || state.retry === 'resend') return state;
+  const edited = 'signedBy' in patch ? 'signedBy' : 'signedOn' in patch ? 'signedOn' : 'file' in patch ? 'file' : null;
+  return {
+    ...state,
+    draft: { ...state.draft, ...patch },
+    field: edited && state.field?.name === edited ? null : state.field,
+  };
 }
 
 async function finishWrite(attempt: RecordAttempt, fetcher?: typeof fetch): Promise<RecordSaveResult> {
@@ -110,9 +141,14 @@ async function finishWrite(attempt: RecordAttempt, fetcher?: typeof fetch): Prom
   if (result.code === 'server_unreachable') return { kind: 'unconfirmed', attempt, footer: result.message };
   if (reviewCodes.has(result.code)) {
     const again = await readContractStanding(attempt.standing.jobId, fetcher);
-    const standing = again.ok ? again.value : attempt.standing;
-    const amountCents = again.ok ? await readAcceptanceAmount(standing.jobId, standing.data.acceptedRevision, fetcher) : undefined;
-    return { kind: 'review', standing, amountCents, footer: result.message };
+    if (!again.ok) {
+      return again.code === 'server_unreachable'
+        ? { kind: 'refresh_unconfirmed', refusal: result.message, footer: again.message }
+        : { kind: 'refused', footer: again.message };
+    }
+    const amountCents = await readAcceptanceAmount(again.value.jobId, again.value.data.acceptedRevision, fetcher);
+    const footer = canRecord(again.value) ? acceptanceChangedCopy : result.message;
+    return { kind: 'review', standing: again.value, amountCents, footer };
   }
   const name = fieldFor(result.code);
   return { kind: 'refused', footer: name ? '' : result.message, field: name ? { name, message: result.message } : undefined };
@@ -124,10 +160,12 @@ export async function submitRecordSigned(options: {
   draft: RecordDraft;
   requestId: string;
   retry?: RecordAttempt | null;
+  paper?: ShownPaper | null;
   fetcher?: typeof fetch;
 }): Promise<RecordSaveResult> {
   const { shown, draft, requestId, retry, fetcher } = options;
   if (retry) return finishWrite(retry, fetcher);
+  if ('paper' in options && !recordSignedPaperMatches(shown, options.paper ?? null)) return { kind: 'ignored' };
   if (!draft.signedBy.trim() || !draft.signedOn) return { kind: 'ignored' };
   const fresh = await readContractStanding(shown.jobId, fetcher);
   if (!fresh.ok) {
@@ -137,21 +175,45 @@ export async function submitRecordSigned(options: {
   }
   if (acceptanceMoved(shown, fresh.value) || !canRecord(fresh.value)) {
     const amountCents = await readAcceptanceAmount(fresh.value.jobId, fresh.value.data.acceptedRevision, fetcher);
-    const footer = canRecord(fresh.value) ? 'The acceptance changed.' : messageForCode('contract_already_signed');
+    const footer = canRecord(fresh.value) ? acceptanceChangedCopy : messageForCode('contract_already_signed');
     return { kind: 'review', standing: fresh.value, amountCents, footer };
   }
   return finishWrite({ ...draft, requestId, standing: fresh.value }, fetcher);
 }
 
+/** Re-read the acceptance after a stale write. This never calls `contract.record_signed`. */
+export async function refreshRecordAcceptance(shown: ContractStanding, refusal: string, fetcher?: typeof fetch): Promise<RecordSaveResult> {
+  const again = await readContractStanding(shown.jobId, fetcher);
+  if (!again.ok) {
+    return again.code === 'server_unreachable'
+      ? { kind: 'refresh_unconfirmed', refusal, footer: again.message }
+      : { kind: 'refused', footer: again.message };
+  }
+  const amountCents = await readAcceptanceAmount(shown.jobId, again.value.data.acceptedRevision, fetcher);
+  const footer = canRecord(again.value) ? acceptanceChangedCopy : messageForCode('contract_already_signed');
+  return { kind: 'review', standing: again.value, amountCents, footer };
+}
+
+/** What the dialog's Record signed and Retry buttons run. */
+export async function recordSignedSave(state: RecordDialogState, paper: ShownPaper | null, fetcher?: typeof fetch): Promise<RecordSaveResult> {
+  const matches = recordSignedPaperMatches(state.shown, paper) && canRecord(state.shown);
+  if (!recordSignedSaveAllowed(state.pending, state.draft.signedBy, state.draft.signedOn, state.retry, matches)) return { kind: 'ignored' };
+  if (state.retry === 'refresh') return refreshRecordAcceptance(state.shown, state.refusal ?? '', fetcher);
+  return submitRecordSigned({
+    shown: state.shown, draft: state.draft, requestId: state.requestId,
+    retry: state.retry === 'resend' ? state.attempt : null, paper, fetcher,
+  });
+}
+
 function openState(standing: ContractStanding): RecordDialogState {
   return {
     shown: standing, draft: { signedBy: '', signedOn: '' }, requestId: crypto.randomUUID(),
-    amountCents: undefined, pending: false, retry: 'none', attempt: null, footer: '', field: null,
+    amountCents: undefined, pending: false, retry: 'none', attempt: null, refusal: null, footer: '', field: null,
   };
 }
 
 export function RecordSignedForm({
-  shown, amountCents, draft, pending, retry, footer, field, onDraft, onClose, onSubmit,
+  shown, amountCents, draft, pending, retry, footer, field, paperMatches = true, onDraft, onClose, onSubmit,
 }: {
   shown: ContractStanding;
   amountCents: number | null | undefined;
@@ -160,6 +222,7 @@ export function RecordSignedForm({
   retry: RecordDialogState['retry'];
   footer: string;
   field: FieldError | null;
+  paperMatches?: boolean;
   onDraft: (patch: Partial<RecordDraft>) => void;
   onClose: () => void;
   onSubmit: () => void;
@@ -169,7 +232,7 @@ export function RecordSignedForm({
   const fileId = useId();
   const frozen = pending || retry === 'resend';
   const retrying = retry !== 'none';
-  const submitDisabled = pending || (retry !== 'resend' && (!draft.signedBy.trim() || !draft.signedOn));
+  const submitDisabled = !recordSignedSaveAllowed(pending, draft.signedBy, draft.signedOn, retry, paperMatches);
   const error = (name: FieldName, id: string) => field?.name === name
     ? <span className="field-error" id={id} role="alert">{field.message}</span> : null;
   return (
@@ -202,8 +265,8 @@ export function RecordSignedForm({
         </label>
         <label className="helper-field">
           Signed copy
-          <input className="input" type="file" disabled={frozen} aria-invalid={field?.name === 'file' || undefined}
-            aria-describedby={field?.name === 'file' ? fileId : undefined}
+          <input key={draft.file ? `${draft.file.name}:${draft.file.size}` : 'none'} className="input" type="file" disabled={frozen}
+            aria-invalid={field?.name === 'file' || undefined} aria-describedby={field?.name === 'file' ? fileId : undefined}
             onChange={(event) => {
               const chosen = event.target.files?.[0];
               if (chosen) onDraft({ file: chosen });
@@ -211,13 +274,17 @@ export function RecordSignedForm({
           {draft.file ? <span className="record-signed-file">{draft.file.name}</span> : null}
           {error('file', fileId)}
         </label>
+        {draft.file ? <button type="button" className="button record-signed-clear" disabled={frozen}
+          onClick={() => onDraft({ file: undefined })}>Clear signed copy</button> : null}
       </div>
     </FormDialog>
   );
 }
 
-export function RecordSignedDialog({ standing, onClose, onSaved, returnFocusRef }: {
+export function RecordSignedDialog({ standing, paper, onRefreshPaper, onClose, onSaved, returnFocusRef }: {
   standing: ContractStanding;
+  paper: ShownPaper | null;
+  onRefreshPaper: () => void;
   onClose: () => void;
   onSaved: () => void;
   returnFocusRef: RefObject<HTMLButtonElement | null>;
@@ -251,41 +318,31 @@ export function RecordSignedDialog({ standing, onClose, onSaved, returnFocusRef 
   }
 
   async function save() {
-    if (!recordSignedSaveAllowed(working.current || state.pending, state.draft.signedBy, state.draft.signedOn, state.retry)) return;
+    const matches = recordSignedPaperMatches(state.shown, paper) && canRecord(state.shown);
+    if (!recordSignedSaveAllowed(working.current || state.pending, state.draft.signedBy, state.draft.signedOn, state.retry, matches)) return;
     const snapshot = state;
     working.current = true;
     setState((current) => ({ ...current, pending: true, footer: 'Saving…' }));
     try {
-      const outcome = await submitRecordSigned({
-        shown: snapshot.shown,
-        draft: snapshot.draft,
-        requestId: snapshot.requestId,
-        retry: snapshot.retry === 'resend' ? snapshot.attempt : null,
-      });
+      const outcome = await recordSignedSave(snapshot, paper);
       if (!alive.current) return;
       if (outcome.kind === 'saved') {
         leave(true);
         return;
       }
+      if (outcome.kind === 'review') onRefreshPaper();
       setState((current) => applyRecordSave(current, outcome));
     } finally {
       working.current = false;
     }
   }
 
+  const paperMatches = recordSignedPaperMatches(state.shown, paper) && canRecord(state.shown);
   return (
-    <RecordSignedForm {...state} onClose={dismiss} onSubmit={() => { void save(); }}
+    <RecordSignedForm {...state} paperMatches={paperMatches} onClose={dismiss} onSubmit={() => { void save(); }}
       onDraft={(patch) => {
         if (working.current) return;
-        setState((current) => {
-          if (current.pending || current.retry === 'resend') return current;
-          const edited = patch.signedBy !== undefined ? 'signedBy' : patch.signedOn !== undefined ? 'signedOn' : patch.file !== undefined ? 'file' : null;
-          return {
-            ...current,
-            draft: { ...current.draft, ...patch },
-            field: edited && current.field?.name === edited ? null : current.field,
-          };
-        });
+        setState((current) => editRecordSignedDraft(current, patch));
       }} />
   );
 }

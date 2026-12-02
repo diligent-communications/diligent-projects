@@ -40,6 +40,10 @@
   gap: var(--base-size-8);
 }
 
+.record-signed-clear {
+  justify-self: start;
+}
+
 .record-signed-dialog .helper-field,
 .record-signed-dialog .helper-field input {
   min-width: 0;

@@ -3,7 +3,7 @@ import { showDocument } from '../draws/draws-documents';
 import { readBillDocumentView } from '../draws/vendor-bills';
 import { removeStatusItem, setStatusItem } from '../shell/status';
 import { changeContract, readContractStanding, readSignedCopy, type ContractStanding } from './contract-transport';
-import { RecordSignedDialog } from './RecordSignedDialog';
+import { RecordSignedDialog, type ShownPaper } from './RecordSignedDialog';
 
 export function contractBarState(standing: ContractStanding) {
   const { status, signings, acceptedRevision, packetDigest } = standing.data;
@@ -41,8 +41,9 @@ export function activeContractConfirmation(confirm: Confirmation | null, current
   return (confirm.kind === 'record' ? state.action === 'record' : Boolean(state.signing)) ? confirm : null;
 }
 
-export function ContractBar({ jobId, refreshKey, locked, acceptedRevision }: {
+export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, paper, onRefreshPaper }: {
   jobId: string; refreshKey: number; locked: boolean | null; acceptedRevision: number | null;
+  paper: ShownPaper | null; onRefreshPaper: () => void;
 }) {
   const [read, setRead] = useState<{ key: number; standing: ContractStanding | null } | null>(null);
   const [reload, setReload] = useState(0);
@@ -158,7 +159,7 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision }: {
           <button type="button" className="button" disabled={busy} onClick={() => setConfirm(null)}>Cancel</button>
         </div>
       )}
-      {recording && <RecordSignedDialog standing={recording} returnFocusRef={opener} onClose={() => setRecording(null)} onSaved={() => {
+      {recording && <RecordSignedDialog standing={recording} paper={paper} onRefreshPaper={onRefreshPaper} returnFocusRef={opener} onClose={() => setRecording(null)} onSaved={() => {
         setRecording(null);
         setRead(null);
         setReload((count) => count + 1);
