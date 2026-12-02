@@ -133,10 +133,12 @@ test('proposal to signed contract to Draw through the real CLI, MCP and app tran
     assert.deepEqual(fromApi.data.blockers, expected);
   };
 
-  refuses(await mcp('billing.update_settings', { baseRevision: 1, requestId: 'invalid-wording', contract: { text: '{amout}' } }), 'contract_text_invalid');
+  const contractPack = (body: string) => ({ schema: 'wording-pack/v1', source: 'Synthetic', papers: { 'contract.terms': { body } } });
+  refuses(await mcp('documents.load_wording', { baseRevision: 1, requestId: 'invalid-wording', pack: contractPack('{amout}') }), 'contract_text_invalid');
+  ok(await cli('documents.load_wording', { baseRevision: 1, requestId: 'initial-wording', pack: contractPack('Contract amount is {contractAmount}.') }));
   const settings = ok(await cli('billing.update_settings', {
     baseRevision: 1, requestId: 'settings', business: { name: 'Synthetic Builder', address: '100 Synthetic Way' },
-    contract: { text: 'Contract amount is {contractAmount}.', signerName: 'Synthetic Signer', signerTitle: 'Manager' },
+    contract: { signerName: 'Synthetic Signer', signerTitle: 'Manager' },
   }));
   ok(await mcp('job.create', { jobId }));
   await edit(cli, 'job.update_details', 'details', { customerName: signer.signedBy, siteLabel: 'Synthetic Job Site' });
@@ -230,8 +232,9 @@ test('proposal to signed contract to Draw through the real CLI, MCP and app tran
   await stage('signed');
   assert.deepEqual(await readPreviewPacket(jobId, originalRevision, appFetch), first);
 
+  ok(await mcp('documents.load_wording', { baseRevision: 2, requestId: 'changed-wording', pack: contractPack('New amount {contractAmount}.') }));
   ok(await mcp('billing.update_settings', { baseRevision: settings.revision, requestId: 'change-settings',
-    business: { name: 'Renamed Synthetic Builder' }, contract: { text: 'New amount {contractAmount}.' },
+    business: { name: 'Renamed Synthetic Builder' },
   }));
   await edit(cli, 'estimate.rename_line', 'rename', { lineId: 'materials', name: 'Renamed Materials' });
   assert.deepEqual(await readPreviewPacket(jobId, originalRevision, appFetch), first);

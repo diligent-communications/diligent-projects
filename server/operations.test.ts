@@ -73,7 +73,10 @@ test('the catalog lists every operation once, with its CLI command, MCP tool, HT
     const required = (entry.inputSchema as { required: string[] }).required;
     // A job-scoped revisioned write leads with jobId, baseRevision and requestId. Billing records are not per job:
     // each Billing write leads with its own record ID (none for settings), then baseRevision and requestId.
-    if (entry.revisioned && entry.name.startsWith('billing.')) {
+    if (entry.revisioned && entry.name.startsWith('documents.')) {
+      assert.deepEqual(required.slice(0, 2), ['baseRevision', 'requestId'], entry.name);
+      assert.ok(!required.includes('jobId'), entry.name);
+    } else if (entry.revisioned && entry.name.startsWith('billing.')) {
       const leading = required.slice(0, required.indexOf('requestId') + 1);
       assert.deepEqual(leading.slice(-2), ['baseRevision', 'requestId'], entry.name);
       assert.ok(leading.length <= 3 && !required.includes('jobId'), entry.name);
@@ -271,9 +274,12 @@ test('the preview of a saved revision is the app\'s pinned preview of that revis
   assert.equal(latest.revision, 4);
   assert.equal((latest.labels as { contractorCharge: string }).contractorCharge, '$1,265.00');
   const business = { name: 'Synthetic Builder', address: '101 Synthetic Street', phone: '555-0100', email: '' };
+  ok(call('documents.load_wording', { baseRevision: 1, requestId: 'preview-wording',
+    pack: { schema: 'wording-pack/v1', source: 'Synthetic', papers: { 'contract.terms': { body: 'Proposed charge {contractAmount} for {customer}.' } } },
+  }));
   ok(call('billing.update_settings', {
     baseRevision: 1, requestId: 'preview-settings', business,
-    contract: { text: 'Proposed charge {contractAmount} for {customer}.', signerName: 'Synthetic Signer', signerTitle: 'Manager' },
+    contract: { signerName: 'Synthetic Signer', signerTitle: 'Manager' },
   }));
   const packet = ok(call('preview.read', { jobId, revision: 3 })).packet as Packet;
   assert.equal(packet.schema, 'estimate-packet/v1');

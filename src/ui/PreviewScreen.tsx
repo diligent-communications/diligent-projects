@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { sampleWordingNotice } from '../billing/wording-fields.ts';
 import { readEstimateLock, type EstimateLockStatus } from '../draws/http-transport';
 import { previewStatusText } from '../jobs/packet';
 import { canonicalJson, type LocalRecord } from '../jobs/revision';
@@ -54,7 +55,8 @@ export function PreviewScreen({
   useEffect(() => {
     if (!currentVisit || checked || revision === null) return;
     const step = previewPinStep(record, unsavedEdit, true, revision, expectedDigest);
-    if (step !== 'pin') return;
+    // Working wording can change without a new estimate revision. Refresh it on each online visit.
+    if (step !== 'pin' && !(working && step === 'shown')) return;
     let live = true;
     const stillCurrent = () => live && isCurrent(record);
     void fetchPreviewPin(record, revision, stillCurrent, undefined, working).then((result) => {
@@ -73,6 +75,7 @@ export function PreviewScreen({
     : lock ? lock.acceptedRevision === null ? 'Not accepted' : 'Unlocked working copy' : 'Acceptance status unavailable';
   const laterEdits = !lock?.locked && pinned && canonicalJson(record.snapshot) !== canonicalJson(pinned.snapshot);
   const digest = previewPacketDigest(packet);
+  const sampleContract = view === 'contract' && !digest && packet?.contract?.wording.startsWith(`${sampleWordingNotice}\n`);
   const paperStatus = view === 'contract' && digest ? `Accepted estimate · ${digest}`
     : view === 'contract' && lock?.locked === false ? 'Not accepted' : lockLabel;
   const emptyState = readFailed || (currentVisit && !lock && baseRevision !== null) ? 'Preview needs the local API.'
@@ -97,7 +100,7 @@ export function PreviewScreen({
             <button type="button" className="button" aria-pressed={view === 'proposal'} onClick={() => onViewChange('proposal')}>Proposal</button>
             <button type="button" className="button" aria-pressed={view === 'contract'} onClick={() => onViewChange('contract')}>Contract</button>
           </span>
-          <button type="button" className="button" disabled={!packet} onClick={() => window.print()}>Print</button>
+          <button type="button" className="button" disabled={!packet || sampleContract} onClick={() => window.print()}>Print</button>
         </>
       )} />
       {view === 'contract' && <ContractBar key={jobId} jobId={jobId} refreshKey={currentVisit?.key ?? 0}

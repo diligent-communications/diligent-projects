@@ -1,14 +1,18 @@
 import { formatMoney } from '../draws/model.ts';
 import type { InvoiceFace } from './model.ts';
-import { unknownWordingField, wordingField } from './wording-fields.ts';
+import { sampleWordingNotice, unknownWordingField, wordingField } from './wording-fields.ts';
 
 export type WaiverKind = 'conditional_progress' | 'conditional_final';
+type WaiverPreview = { title?: string; sample: boolean };
 
 export type WaiverSettings = {
   progressText: string;
   finalText: string;
   signerName: string;
   signerTitle: string;
+  enabled?: boolean;
+  progress?: WaiverPreview;
+  final?: WaiverPreview;
 };
 
 export type InvoiceWaiver = {
@@ -37,7 +41,8 @@ export function buildDrawWaiver(face: InvoiceFace, settings: WaiverSettings): In
   const isFinal = face.packet?.final === true;
   const kind = isFinal ? 'conditional_final' : 'conditional_progress';
   const text = isFinal ? settings.finalText : settings.progressText;
-  if (!text.trim()) return undefined;
+  const paper = isFinal ? settings.final : settings.progress;
+  if (!text.trim() || (settings.enabled === false && !paper?.sample)) return undefined;
 
   const fields: Record<(typeof waiverFields)[number], string> = {
     business: face.seller.name,
@@ -48,10 +53,12 @@ export function buildDrawWaiver(face: InvoiceFace, settings: WaiverSettings): In
     amount: formatMoney(face.totalCents),
     throughDate: face.issueDate,
   };
+  const fill = (wording: string) => wording.replace(wordingField, (token, field: keyof typeof fields) => Object.hasOwn(fields, field) ? fields[field] : token);
+  const title = paper?.title?.trim() ? fill(paper.title) : isFinal ? 'Conditional Final Waiver' : 'Conditional Progress Waiver';
   return {
     kind,
-    title: isFinal ? 'Conditional Final Waiver' : 'Conditional Progress Waiver',
-    body: text.replace(wordingField, (token, field: keyof typeof fields) => Object.hasOwn(fields, field) ? fields[field] : token),
+    title: paper?.sample ? `${sampleWordingNotice}\n${title}` : title,
+    body: fill(text),
     amountCents: face.totalCents,
     throughDate: face.issueDate,
     claimant: fields.business,
