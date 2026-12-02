@@ -55,7 +55,7 @@ python src/documents/fonts/prepare-text-fallback.py <pinned-input-directory> <ou
 | ProjectsLatin-Regular.ttf | 47,556 | 22,408 | `ea92dd131a5df9fac5da81c598c9acd83c477555db0bada8e6aa011e08821904` |
 | ProjectsLatin-Bold.ttf | 47,536 | 22,494 | `2b560737ce0361722aa8b44d478ff34e6161a46360582dc2c8852a0227261e77` |
 | ProjectsHanCore-Regular.ttf | 2,919,524 | 1,841,942 | `36e4539a93648f4a355543cb71fa0801c280da69b3be34f4dbe0c827495dfd0e` |
-| ProjectsHanCore-Bold.ttf | 2,915,636 | 1,866,286 | `ad5b21469900b9a37aaed81b80e8d1a3e8b9984ee5929c1fe568a617c8eb82be` |
+| ProjectsHanCore-Bold.ttf | 2,915,636 | 1,866,286 | `747779e6a4792bcd39da047ebb0d7b74ed51d0cf06dbb5a0826f049a2cf69f3d` |
 | fallback-metrics.ts | 16,235 | 6,221 | `35470f2ba6581c60d38828af6ec4235cc78f4cf8b5870085faf583c43444a335` |
 | [ProjectsLatin-OFL.txt](../public/licenses/ProjectsLatin-OFL.txt) | 4,357 | 1,946 | `3a579abd469a5b75b779f244e4cebcb74451e32154503fce2c8e004d15bc7e98` |
 | [ProjectsHanCore-OFL.txt](../public/licenses/ProjectsHanCore-OFL.txt) | 4,388 | 1,958 | `1c05c68c34f9708415aada51f17e1b0092d2cea709bf4a94cd38114f9e73d7d9` |

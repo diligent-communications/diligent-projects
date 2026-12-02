@@ -227,7 +227,11 @@ function tableRows(columns: readonly TableColumn[], rows: readonly TableRow[], w
 function signature(block: Extract<PaperBlock, { kind: 'signature' }>, y: number, measureRun: MeasureText): PaperCommand[] {
   const width = 225;
   const signer = block.line === 'other' ? undefined : block.signer;
-  if (measureRun === measurePaperText && signer) checkPaperSignatureText(signer.signerName);
+  if (measureRun === measurePaperText && signer) {
+    checkPaperSignatureText(signer.signerName);
+    checkPaperWrapWhitespace(signer.signerTitle);
+    measurePaperText(signer.signerTitle.trim(), 9, 'plain');
+  }
   const name = signer?.signerName.trim();
   const printed = name ? [name, signer?.signerTitle.trim()].filter(Boolean).join(' · ') : '';
   return [

@@ -100,3 +100,32 @@ test('unsupported scalars are refused explicitly even when the wrapper would tri
   assert.throws(() => framePaper(signature, textMode), { name: 'UnsupportedPaperText', codePoint: 0x738B });
   assert.throws(() => framePaper({ ...paper, sections: [] }, textMode), /block papers only/);
 });
+
+test('opted-in signer captions refuse no-break spaces before trimming', () => {
+  for (const [line, signerName, signerTitle] of [
+    ['contractor', 'Avery Example', 'Owner\u00A0'],
+    ['claimant', 'Avery Example', '\u00A0'],
+    ['contractor', '', '\u00A0'],
+    ['claimant', 'Avery Example\u00A0', 'Owner'],
+  ] as const) {
+    const signed = { ...paper, blocks: [{ kind: 'signature', line, role: 'Signer',
+      signer: { signerName, signerTitle } }] } satisfies PaperDescription;
+    const expected = { name: 'UnsupportedPaperText', codePoint: 0x00A0 };
+    assert.throws(() => framePaper(signed, textMode), expected);
+    assert.throws(() => renderPaper(jsPDF, signed, identity, script, {
+      textMode, readFallbackFont: () => { assert.fail('Font loading preceded signer validation'); },
+    }), expected);
+
+    const trimmed = { ...signed, blocks: [{ ...signed.blocks[0]!,
+      signer: { signerName: signerName.trim(), signerTitle: signerTitle.trim() } }] };
+    assert.deepEqual(framePaper(signed), framePaper(trimmed));
+    assert.deepEqual(renderPaper(jsPDF, signed, identity, script), renderPaper(jsPDF, trimmed, identity, script));
+  }
+});
+
+test('opted-in signer captions retain permitted surrounding whitespace handling', () => {
+  const signed = { ...paper, blocks: [{ kind: 'signature', line: 'contractor', role: 'Signer',
+    signer: { signerName: ' Avery Example ', signerTitle: ' \tOwner\r\n' } }] } satisfies PaperDescription;
+  const commands = framePaper(signed, textMode).pages.flat();
+  assert.ok(commands.some((command) => command.kind === 'text' && command.value === 'Avery Example · Owner'));
+});

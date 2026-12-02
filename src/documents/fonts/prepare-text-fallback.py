@@ -61,10 +61,22 @@ def save_derivative(font, key, style, codepoints, target):
     for entry in list(font["name"].names):
         if entry.nameID in names:
             font["name"].setName(names[entry.nameID], entry.nameID, entry.platformID, entry.platEncID, entry.langID)
+    is_bold = style == "Bold"
+    italic, bold, regular = 1 << 0, 1 << 5, 1 << 6  # OS/2 fsSelection
+    mac_bold, mac_italic = 1 << 0, 1 << 1  # head macStyle
+    if key == "HanCore" and is_bold:
+        # The variable source keeps its Regular style flags when instantiated at 700.
+        font["OS/2"].fsSelection = (font["OS/2"].fsSelection & ~regular) | bold
+        font["head"].macStyle |= mac_bold
     path = target / f"{postscript}.ttf"
     font.save(path)
     with TTFont(path) as saved:
         assert saved["head"].unitsPerEm == 1000
+        assert saved["OS/2"].usWeightClass == (700 if is_bold else 400)
+        assert saved["OS/2"].fsSelection & (italic | bold | regular) == (bold if is_bold else regular)
+        assert saved["head"].macStyle & (mac_bold | mac_italic) == (mac_bold if is_bold else 0)
+        assert all(entry.toUnicode() == names[entry.nameID] for entry in saved["name"].names if entry.nameID in names)
+        assert all(saved["name"].getDebugName(name_id) == names[name_id] for name_id in (1, 2, 4, 6))
         return {cp: saved["hmtx"][glyph][0] for cp, glyph in saved.getBestCmap().items()}
 
 
