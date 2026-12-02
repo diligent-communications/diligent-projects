@@ -783,7 +783,7 @@
   overflow-wrap: anywhere;
 }
 
-.proposal-schedule-phase th {
+.packet-sheet .proposal-schedule-phase th {
   background: var(--line);
   overflow-wrap: anywhere;
 }
