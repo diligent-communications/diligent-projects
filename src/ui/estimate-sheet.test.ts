@@ -8,6 +8,7 @@ import { runOperation } from '../../server/operations.ts';
 import { proposalContent } from '../estimate/proposal.ts';
 import { deriveDraft, estimateRows, estimateTotalLabel, freezeTemplate, readEstimateDraft, setManualCost, setQuantity, type EstimateDraft, type EstimateTableRow, type EstimateTemplate } from '../estimate/model.ts';
 import { commitQuantityText, quantityFieldAfterTyping } from '../estimate/quantity-input.ts';
+import { grownColumns, roomForGrowth } from '../grid/layout.ts';
 import { editProposalRow, estimateColumns, estimateCostTotal, estimateNarrow, estimatePhoneColumns, estimatePhoneValue, estimateSheetRows as buildSheet, keepPendingItems, lineIdOfKey, lineKey } from './estimate-sheet.ts';
 
 const template = freezeTemplate(JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate);
@@ -102,6 +103,20 @@ test('Estimate sheet: the ten columns fit at 1280 px without the helper and at 1
   // Measured in the browser at 14 px with 8 px cell padding and a 1 px rule: $9,999,999.99 semibold is 88 px.
   assert.ok(width('cost') >= 88 + 17 && width('charge') >= 88 + 17, 'Cost and Charge hold seven figures without wrapping or cutting');
   assert.ok(width('quantity') >= 52 + 17, 'the Quantity box takes a five-digit number');
+});
+
+test('Estimate reserves the desktop scroll gutter so rendering rows cannot change Item growth', () => {
+  const css = readFileSync(new URL('./job.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  assert.match(css, /@media screen and \(min-width: 1000px\) and \(pointer: fine\)\s*\{\s*\.app-content:has\(\.estimate-screen\)\s*\{\s*scrollbar-gutter: stable;/,
+    'the desktop scroll container reserves room for the scrollbar before and after rows render');
+
+  for (const [viewport, helper, itemWidth] of [[1280, 288, 120], [1440, 320, 120], [1920, 320, 600]]) {
+    const sheet = viewport - 192 - 32 - 15;
+    const closed = grownColumns(estimateColumns, roomForGrowth(sheet, viewport, false, helper));
+    const open = grownColumns(estimateColumns, roomForGrowth(sheet - helper, viewport, true, helper));
+    assert.deepEqual(closed, open, `${viewport} px: opening the helper preserves every column width`);
+    assert.equal(closed.find((column) => column.key === 'item')?.width, itemWidth);
+  }
 });
 
 test('Estimate items require a price, and count a deliberate zero or manual cost without quantity', () => {

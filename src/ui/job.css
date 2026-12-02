@@ -362,6 +362,13 @@
   max-width: none;
 }
 
+@media screen and (min-width: 1000px) and (pointer: fine) {
+  /* A grid remake briefly removes the rows. Keep its measured width steady throughout. */
+  .app-content:has(.estimate-screen) {
+    scrollbar-gutter: stable;
+  }
+}
+
 .estimate-screen {
   min-width: 0;
   display: grid;
