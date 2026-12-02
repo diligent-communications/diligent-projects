@@ -26,6 +26,9 @@ import { exclusionsId, wordingFileLimit, type WordingStatus } from '../src/docum
 import { drawsBillingReads, drawsScreenHooks, readDrawsStanding } from '../src/draws/http-transport.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
+const logoBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a/mQAAAAASUVORK5CYII=', 'base64');
+const logoDocument = { fileName: 'synthetic.png', mediaType: 'image/png' };
+const logoUpload = { document: logoDocument, documentBase64: logoBytes.toString('base64') };
 
 async function startApi() {
   const directory = mkdtempSync(join(tmpdir(), 'projects-billing-agent-'));
@@ -160,9 +163,21 @@ async function agentBillsAStandaloneInvoice(tracked: Call, label: string) {
   // 1. The series and the business printed on invoices.
   const settings = ok(await call('billing.get_settings', {}));
   assert.equal(settings.nextNumberText, 'INV-0001');
-  const series = ok(await call('billing.update_settings', { baseRevision: settings.revision, requestId: 'series', prefix: 'SYN-', nextNumber: 101, business: { name: 'Sample Builder Co', address: '9 Sample Road' } }));
+  const series = ok(await call('billing.update_settings', { baseRevision: settings.revision, requestId: 'series', prefix: 'SYN-', nextNumber: 101, business: {
+    name: 'Sample Builder Co', address: '9 Sample Road', signerName: 'Synthetic Signer', signerTitle: 'Synthetic Manager',
+  } }));
   assert.equal(series.data.nextNumberText, 'SYN-0101');
   assert.deepEqual(series.history.actor, { kind: 'agent', label });
+  const profile = ok(await call('billing.get_settings', {}));
+  assert.equal(profile.business.signerName, 'Synthetic Signer');
+  assert.equal(profile.business.signerTitle, 'Synthetic Manager');
+  const logo = ok(await call('billing.set_logo', { baseRevision: series.revision, requestId: 'add-logo', ...logoUpload }));
+  const logoRead = ok(await call('billing.read_logo', {}));
+  assert.deepEqual(Buffer.from(logoRead.bytesBase64, 'base64'), logoBytes);
+  assert.deepEqual(logoRead.document, logo.data.logo);
+  const cleared = ok(await call('billing.remove_logo', { baseRevision: logo.revision, requestId: 'clear-logo' }));
+  assert.equal(cleared.data.logo, null);
+  refusedWith(await call('billing.read_logo', {}), 'logo_not_set');
 
   // 2. A customer.
   const customer = ok(await call('billing.create_customer', { requestId: 'customer-a', customerId: 'cus-syn-a', name: 'Synthetic Customer A', billingAddress: '2 Sample Avenue' })).data.customer;
@@ -234,8 +249,13 @@ test('an agent sets the series and issues, reprints, voids and reissues a standa
   const api = await startApi();
   try {
     const env = { PROJECTS_API: api.api, PROJECTS_ACTOR_LABEL: 'Synthetic CLI agent' };
+    const file = join(api.directory, logoDocument.fileName);
+    writeFileSync(file, logoBytes);
     const call: Call = async (operation, input) => {
-      const result = await runProjects([operation, '--input', JSON.stringify(input)], env);
+      const args = operation === 'billing.set_logo'
+        ? ['--baseRevision', String(input.baseRevision), '--requestId', String(input.requestId), '--file', file]
+        : ['--input', JSON.stringify(input)];
+      const result = await runProjects([operation, ...args], env);
       const answer = JSON.parse(result.stdout) as OperationAnswer;
       assert.equal(result.code, answer.ok ? 0 : 1, result.stderr);
       return answer;
@@ -339,8 +359,8 @@ test('the full run: standalone and Draw invoices across the app transport, the r
       'waiver.conditional_progress': { body: 'Synthetic example: {business}; {customer}; {jobSite}; {invoiceNumber}; Draw {drawNumber}; {amount}; {throughDate}.' },
       'waiver.conditional_final': { body: 'Synthetic final {amount}.' },
     } } }));
-    ok(await cli('billing.update_settings', { baseRevision: settings.revision, requestId: 'run-series', prefix: 'SYN-', nextNumber: 101, business: { name: 'Sample Builder Co', address: '9 Sample Road' }, waivers: {
-      signerName: 'Sample Signer', signerTitle: 'Sample Role',
+    ok(await cli('billing.update_settings', { baseRevision: settings.revision, requestId: 'run-series', prefix: 'SYN-', nextNumber: 101, business: {
+      name: 'Sample Builder Co', address: '9 Sample Road', signerName: 'Sample Signer', signerTitle: 'Sample Role',
     } }));
     const customer = ok(await mcp('billing.create_customer', { requestId: 'run-customer', customerId: 'cus-run-a', name: 'Synthetic Customer A', billingAddress: '2 Sample Avenue' })).data.customer;
     assert.equal((ok(await mcp('billing.list_customers', {})).customers as Result[]).length, 1);
@@ -448,6 +468,12 @@ test('the full run: standalone and Draw invoices across the app transport, the r
     assert.equal(appSettings.value.waivers.progressText, revised);
     assert.deepEqual(appSettings.value.waivers, ok(await mcp('billing.get_settings', {})).waivers);
     assert.equal(appSettings.value.waivers.signerName, 'Sample Signer');
+    const editProfile = ok(await mcp('billing.update_settings', { baseRevision: appSettings.value.revision, requestId: 'run-new-profile', business: {
+      website: 'builder.example.test', signerName: 'Another Synthetic Signer', signerTitle: 'Another Synthetic Role',
+    } }));
+    const uploaded = ok(await mcp('billing.set_logo', { baseRevision: editProfile.revision, requestId: 'run-logo', ...logoUpload }));
+    assert.equal(ok(await cli('billing.read_logo', {})).bytesBase64, logoUpload.documentBase64);
+    ok(await cli('billing.remove_logo', { baseRevision: uploaded.revision, requestId: 'run-clear-logo' }));
     const appDrawFace = await billingReads.readInvoice(drawInvoiceId);
     assert.ok(appDrawFace.ok);
     assert.deepEqual([appDrawFace.value.face, appDrawFace.value.digest], [drawFace.face, drawFace.digest]);
@@ -477,6 +503,9 @@ test('the full run: standalone and Draw invoices across the app transport, the r
     assert.equal(newFace.face.replacesNumber, 'SYN-0102');
     assert.equal(newFace.face.waiver.body, 'Revised synthetic SYN-0103: $1,190.75.');
     assert.equal(newFace.face.waiver.amountCents, newFace.face.totalCents);
+    assert.equal(newFace.face.waiver.signerName, 'Another Synthetic Signer');
+    assert.equal(newFace.face.waiver.signerTitle, 'Another Synthetic Role');
+    assert.equal(newFace.face.seller.website, 'builder.example.test');
     assert.notEqual(newFace.face.waiver.amountCents, drawFace.face.waiver.amountCents);
     const oldFace = ok(await mcp('billing.reprint_invoice', { invoiceId: drawInvoiceId }));
     assert.deepEqual([oldFace.status, oldFace.replacedByNumber], ['void', 'SYN-0103']);
@@ -572,7 +601,7 @@ test('contract wording saves and reads back through the CLI, the MCP server and 
     const text = 'Synthetic terms for {business}, {customer}, {jobSite}, {contractAmount}, {contingency}, {estimateRevision} and {acceptedDate}.';
     ok(await cli('documents.load_wording', { baseRevision: 1, requestId: 'contract-wording', pack: contractPack(text) }));
     const saved = ok(await cli('billing.update_settings', {
-      baseRevision: before.revision, requestId: 'contract-cli', contract: { signerName: 'Sample Signer', signerTitle: 'Sample Role' },
+      baseRevision: before.revision, requestId: 'contract-cli', business: { signerName: 'Sample Signer', signerTitle: 'Sample Role' },
     }));
     assert.deepEqual(saved.data.contract, { text, signerName: 'Sample Signer', signerTitle: 'Sample Role' });
     assert.deepEqual(ok(await mcp('billing.get_settings', {})).contract, saved.data.contract);
@@ -581,7 +610,7 @@ test('contract wording saves and reads back through the CLI, the MCP server and 
     assert.deepEqual(appSettings.value.contract, saved.data.contract);
 
     const appSaved = await appWrite<Result>('update_settings', {
-      baseRevision: saved.revision, contract: { signerTitle: 'Sample Officer' },
+      baseRevision: saved.revision, business: { signerTitle: 'Sample Officer' },
     });
     assert.equal(appSaved.ok, true);
     if (appSaved.ok) assert.deepEqual(appSaved.data.contract, { text, signerName: 'Sample Signer', signerTitle: 'Sample Officer' });

@@ -3,18 +3,22 @@
  * freeze and void rules for standalone invoices. Synthetic data only.
  */
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { invoiceTotals } from '../src/billing/engine.ts';
-import type { InvoiceFace } from '../src/billing/model.ts';
+import { maxLogoBytes, type InvoiceFace } from '../src/billing/model.ts';
 import type { Actor } from '../src/jobs/revision.ts';
 import { createJobStore, type JobStore } from './job-store.ts';
+import { requestHash } from './catalog.ts';
 import { billingOperations, catalogView, httpStatus, runOperation, type OperationAnswer } from './operations.ts';
 
 const agent: Actor = { kind: 'agent', label: 'Synthetic agent' };
 const person: Actor = { kind: 'person' };
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a/mQAAAAASUVORK5CYII=', 'base64');
+const logoInput = { document: { fileName: 'synthetic.png', mediaType: 'image/png' }, documentBase64: png.toString('base64') };
 const directories: string[] = [];
 after(() => {
   for (const directory of directories) rmSync(directory, { recursive: true, force: true });
@@ -55,11 +59,11 @@ test('the catalog lists every Billing operation with the right access and destru
   const names = billingOperations.map((operation) => operation.name).sort();
   assert.deepEqual(names, [
     'billing.create_customer', 'billing.create_invoice', 'billing.get_customer', 'billing.get_invoice', 'billing.get_settings', 'billing.history',
-    'billing.issue_invoice', 'billing.list_customers', 'billing.list_invoices', 'billing.put_invoice_line', 'billing.remove_invoice',
-    'billing.remove_invoice_line', 'billing.reprint_invoice', 'billing.update_customer', 'billing.update_invoice', 'billing.update_settings', 'billing.void_invoice',
+    'billing.issue_invoice', 'billing.list_customers', 'billing.list_invoices', 'billing.put_invoice_line', 'billing.read_logo', 'billing.remove_invoice',
+    'billing.remove_invoice_line', 'billing.remove_logo', 'billing.reprint_invoice', 'billing.set_logo', 'billing.update_customer', 'billing.update_invoice', 'billing.update_settings', 'billing.void_invoice',
   ]);
   const destructive = catalogView().filter((entry) => entry.name.startsWith('billing.') && entry.destructive).map((entry) => entry.name).sort();
-  assert.deepEqual(destructive, ['billing.remove_invoice', 'billing.remove_invoice_line', 'billing.void_invoice']);
+  assert.deepEqual(destructive, ['billing.remove_invoice', 'billing.remove_invoice_line', 'billing.remove_logo', 'billing.void_invoice']);
 });
 
 test('Documents refuse unknown fields in either waiver wording and Billing refuses typed wording without saving', () => {
@@ -178,11 +182,18 @@ test('the frozen face is unchanged after customer, settings and job edits, and a
   const before = ok(call('billing.reprint_invoice', { invoiceId: 'inv-f' }));
 
   ok(call('billing.update_customer', { customerId: 'cus-a', baseRevision: 1, requestId: 'cu', changes: { name: 'Renamed Customer', billingAddress: '' } }));
-  ok(call('billing.update_settings', { baseRevision: 2, requestId: 's2', prefix: 'NEW-', business: { name: 'Renamed Builder' } }));
+  assert.equal(Object.hasOwn(before.face.seller, 'website'), false, 'the old face has the original letterhead shape');
+  ok(call('billing.update_settings', { baseRevision: 2, requestId: 's2', prefix: 'NEW-', business: {
+    name: 'Renamed Builder', website: 'builder.example.test', signerName: 'Synthetic Signer', signerTitle: 'Synthetic Role',
+  } }));
+  ok(call('billing.set_logo', { baseRevision: 3, requestId: 'later-logo', ...logoInput }));
   ok(call('job.update_details', { jobId: 'SYN-JOB-B1', baseRevision: 1, requestId: 'jd', siteLabel: '5 Other Street' }));
   const afterEdits = ok(call('billing.reprint_invoice', { invoiceId: 'inv-f' }));
   assert.deepEqual(afterEdits.face, before.face);
   assert.equal(afterEdits.digest, before.digest);
+  const next = readyDraft(call, 'inv-new');
+  const issuedAfter = ok(call('billing.issue_invoice', { invoiceId: 'inv-new', baseRevision: next, requestId: 'new-issue' }));
+  assert.equal(issuedAfter.data.invoice.issue.face.seller.website, 'builder.example.test');
   assert.deepEqual(ok(call('billing.list_invoices', { jobId: 'SYN-JOB-B1' })).invoices.map((row: Result) => row.invoiceId), ['inv-f']);
 
   // Tamper with the stored face: the reprint is refused, never returned.
@@ -287,14 +298,14 @@ test('contract wording saves and reads back, and a misspelt field is refused by 
 
   ok(load(1, 'contract-wording', 'contract.terms', wording));
   const saved = ok(call('billing.update_settings', {
-    baseRevision: before.revision, requestId: 'contract-save', contract: { signerName: 'Sample Signer', signerTitle: 'Sample Role' },
+    baseRevision: before.revision, requestId: 'contract-save', business: { signerName: 'Sample Signer', signerTitle: 'Sample Role' },
   }));
   assert.deepEqual(saved.data.contract, { text: wording, signerName: 'Sample Signer', signerTitle: 'Sample Role' });
   assert.equal(saved.data.contract.text.includes('{contractAmount}'), true, 'the wording is stored as entered');
   assert.deepEqual(ok(call('billing.get_settings', {})).contract, saved.data.contract);
 
   const titleOnly = ok(call('billing.update_settings', {
-    baseRevision: saved.revision, requestId: 'contract-title', contract: { signerTitle: 'Sample Officer' },
+    baseRevision: saved.revision, requestId: 'contract-title', business: { signerTitle: 'Sample Officer' },
   }));
   assert.deepEqual(titleOnly.data.contract, { text: wording, signerName: 'Sample Signer', signerTitle: 'Sample Officer' });
 
@@ -307,7 +318,7 @@ test('contract wording saves and reads back, and a misspelt field is refused by 
   ok(load(3, 'contract-limit', 'contract.terms', 'y'.repeat(20_000)));
   assert.equal(ok(call('billing.get_settings', {})).contract.text.length, 20_000);
   refused(call('billing.update_settings', {
-    baseRevision: titleOnly.revision, requestId: 'contract-signer-long', contract: { signerName: 'n'.repeat(201) },
+    baseRevision: titleOnly.revision, requestId: 'contract-signer-long', business: { signerName: 'n'.repeat(201) },
   }), 'invalid_input');
   assert.equal(ok(call('billing.get_settings', {})).contract.signerName, 'Sample Signer');
 });
@@ -331,7 +342,7 @@ test('an older settings record with no contract block still reads', () => {
   };
   writeFileSync(path, `${JSON.stringify(stored)}\n`);
   const settings = ok(caller(jobs)('billing.get_settings', {}));
-  assert.deepEqual(settings.contract, emptyContract);
+  assert.deepEqual(settings.contract, { ...emptyContract, signerName: 'Sample Signer' });
   assert.equal(settings.revision, 4);
   assert.equal(settings.prefix, 'SYN-');
   assert.equal(settings.nextNumber, 7);
@@ -339,4 +350,152 @@ test('an older settings record with no contract block still reads', () => {
   assert.equal(settings.waivers.signerName, 'Sample Signer');
   const onDisk = JSON.parse(readFileSync(path, 'utf8')) as { settings: Record<string, unknown> };
   assert.equal(Object.hasOwn(onDisk.settings, 'contract'), false, 'reading does not rewrite the file');
+});
+
+test('business name and signer cannot match, and only business accepts signer writes', () => {
+  const call = caller(freshJobs());
+  const save = { baseRevision: 1, requestId: 'profile', business: {
+    name: 'Sample Builder Co', website: 'builder.example.test', signerName: 'Sample Signer', signerTitle: 'Sample Role',
+  } };
+  const saved = ok(call('billing.update_settings', save));
+  assert.equal(ok(call('billing.update_settings', save)).replayed, true);
+  const current = ok(call('billing.get_settings', {}));
+  assert.deepEqual(current.business, { address: '', phone: '', email: '', ...save.business });
+  for (const group of ['waivers', 'contract']) {
+    assert.equal(current[group].signerName, save.business.signerName);
+    assert.equal(current[group].signerTitle, save.business.signerTitle);
+    for (const field of ['signerName', 'signerTitle']) {
+      const answer = refused(call('billing.update_settings', { baseRevision: 2, requestId: 'old-field', [group]: { [field]: 'Synthetic' } }), 'signer_moved');
+      assert.equal(httpStatus(answer), 422);
+      if (!answer.ok) assert.match(answer.error.message, /business\.signerName/);
+    }
+  }
+  for (const business of [{ signerName: '   SAMPLE BUILDER co ' }, { name: '  sample signer ' }]) {
+    const answer = refused(call('billing.update_settings', { baseRevision: 2, requestId: 'same-name', business }), 'signer_must_be_person');
+    assert.equal(httpStatus(answer), 422);
+  }
+  for (const field of ['website', 'signerName', 'signerTitle']) {
+    const tooLong = refused(call('billing.update_settings', { baseRevision: 2, requestId: 'long', business: { [field]: 'x'.repeat(201) } }), 'invalid_input');
+    assert.equal(httpStatus(tooLong), 400);
+  }
+  assert.deepEqual(ok(call('billing.get_settings', {})), current);
+  const cleared = ok(call('billing.update_settings', { baseRevision: saved.revision, requestId: 'clear', business: { website: '', signerName: '', signerTitle: '' } }));
+  assert.deepEqual(cleared.data.business, { name: save.business.name, address: '', phone: '', email: '', website: '', signerName: '', signerTitle: '' });
+});
+
+test('the legacy waiver signer wins, the contract title fills a blank, and the displaced pair is kept on the next write', () => {
+  const jobs = freshJobs();
+  const call = caller(jobs);
+  const path = join(jobs.directory, 'billing.json');
+  const contract = { signerName: 'Other Synthetic Signer', signerTitle: 'Synthetic Manager', text: '' };
+  const earlier = {
+    schema: 'billing-store/v1',
+    settings: {
+      revision: 6, prefix: 'INV-', nextNumber: 2,
+      business: { name: 'Sample Builder', address: '', phone: '', email: '' },
+      waivers: { signerName: 'First Synthetic Signer', signerTitle: '', progressText: '', finalText: '' }, contract,
+    },
+    customers: {}, invoices: {}, requests: {}, history: [],
+  };
+  const original = JSON.stringify(earlier, null, 2);
+  writeFileSync(path, original);
+  const saved = ok(call('billing.get_settings', {}));
+  assert.equal(saved.business.signerName, earlier.settings.waivers.signerName);
+  assert.equal(saved.business.signerTitle, contract.signerTitle);
+  assert.equal(readFileSync(path, 'utf8'), original);
+  ok(call('billing.update_settings', { baseRevision: 6, requestId: 'first-write', business: { website: 'builder.example.test' } }));
+  const disk = JSON.parse(readFileSync(path, 'utf8'));
+  assert.equal(Object.hasOwn(disk.settings, 'contract'), false);
+  assert.equal(Object.hasOwn(disk.settings, 'waivers'), false);
+  assert.deepEqual(ok(call('billing.history', {})).history[0].note, {
+    kind: 'legacy_contract_signer', signerName: contract.signerName, signerTitle: contract.signerTitle,
+  });
+  ok(call('billing.update_settings', { baseRevision: 7, requestId: 'clear-migrated', business: { signerName: '', signerTitle: '' } }));
+  assert.equal(ok(call('billing.get_settings', {})).business.signerName, '');
+  assert.equal(ok(call('billing.get_settings', {})).business.signerTitle, '');
+  assert.equal(ok(call('billing.history', {})).history.filter((item: Result) => item.note).length, 1);
+});
+
+test('settings journals omit loaded wording and both old and new replays read the current wording store', () => {
+  const jobs = freshJobs();
+  const call = caller(jobs);
+  const path = join(jobs.directory, 'billing.json');
+  const load = (baseRevision: number, body: string) => ok(call('documents.load_wording', {
+    baseRevision, requestId: `wording-${baseRevision}`,
+    pack: { schema: 'wording-pack/v1', source: 'Synthetic', papers: { 'contract.terms': { body } } },
+  }));
+  const firstWording = 'Synthetic paragraph at the first save.';
+  const currentWording = 'Synthetic replacement wording.';
+  load(1, firstWording);
+  const request = { baseRevision: 1, requestId: 'signer-save', business: { signerName: 'Synthetic Signer' } };
+  const first = ok(call('billing.update_settings', request));
+  assert.equal(first.data.contract.text, firstWording);
+  assert.equal(readFileSync(path, 'utf8').includes(firstWording), false);
+  load(2, currentWording);
+  const replay = ok(call('billing.update_settings', request));
+  assert.equal(replay.replayed, true);
+  assert.equal(replay.revision, first.revision);
+  assert.equal(replay.data.contract.text, currentWording);
+  assert.equal(readFileSync(path, 'utf8').includes(currentWording), false);
+
+  const database = JSON.parse(readFileSync(path, 'utf8'));
+  database.requests[request.requestId] = {
+    operation: 'billing.update_settings', payloadHash: requestHash('billing.update_settings', request, agent), subject: 'settings',
+    revision: first.revision, data: { ...first.data, contract: { ...first.data.contract, text: 'Synthetic stale journal wording.' } },
+  };
+  const legacy = JSON.stringify(database, null, 2);
+  writeFileSync(path, legacy);
+  assert.equal(ok(call('billing.update_settings', request)).data.contract.text, currentWording);
+  assert.equal(readFileSync(path, 'utf8'), legacy);
+});
+
+test('logo bytes are validated, read by digest, replaced and retained after removal', () => {
+  const jobs = freshJobs();
+  const call = caller(jobs);
+  assert.equal(ok(call('billing.get_settings', {})).logo, null);
+  assert.equal(httpStatus(refused(call('billing.read_logo', {}), 'logo_not_set')), 404);
+  const input = { baseRevision: 1, requestId: 'upload', ...logoInput };
+  for (const invalid of [
+    { document: { ...input.document, mediaType: 'image/jpeg' } },
+    { document: { ...input.document, mediaType: 'image/svg+xml' } },
+    { document: { fileName: '../synthetic.png', mediaType: 'image/png' } },
+    { documentBase64: '' },
+    { documentBase64: 'broken*' },
+    { documentBase64: png.subarray(0, 33).toString('base64') },
+    { documentBase64: Buffer.alloc(maxLogoBytes + 1).toString('base64') },
+  ]) {
+    const answer = refused(call('billing.set_logo', { ...input, ...invalid }), 'logo_invalid');
+    assert.equal(httpStatus(answer), 422);
+    if (!answer.ok) assert.equal(answer.error.details?.reason, answer.error.message);
+  }
+  const saved = ok(call('billing.set_logo', input));
+  const sha256 = createHash('sha256').update(png).digest('hex');
+  const facts = { ...input.document, sha256, byteLength: png.length, width: 1, height: 1 };
+  assert.deepEqual(saved.data.logo, facts);
+  const replay = ok(call('billing.set_logo', input));
+  assert.equal(replay.replayed, true);
+  assert.deepEqual(replay.data.logo, facts);
+  assert.equal(httpStatus(refused(call('billing.set_logo', { ...input, document: { ...input.document, fileName: 'other.png' } }), 'request_id_reused')), 409);
+  assert.equal(httpStatus(refused(call('billing.set_logo', { ...input, requestId: 'stale-upload' }), 'stale_base_revision')), 409);
+  assert.equal(httpStatus(refused(call('billing.remove_logo', { baseRevision: 1, requestId: 'stale' }), 'stale_base_revision')), 409);
+  assert.deepEqual(ok(call('billing.get_settings', {})).logo, facts);
+  assert.deepEqual(ok(call('billing.read_logo', {})), { document: facts, bytesBase64: input.documentBase64 });
+  const jpeg = Buffer.from('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAACAAMBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AH//Z', 'base64');
+  const jpegSha = createHash('sha256').update(jpeg).digest('hex');
+  const jpegDocument = { fileName: 'synthetic.jpg', mediaType: 'image/jpeg' };
+  const replaced = ok(call('billing.set_logo', { document: jpegDocument, documentBase64: jpeg.toString('base64'), baseRevision: 2, requestId: 'replace' }));
+  assert.deepEqual(replaced.data.logo, { ...jpegDocument, sha256: jpegSha, byteLength: jpeg.length, width: 3, height: 2 });
+  assert.deepEqual(ok(call('billing.read_logo', {})), { document: replaced.data.logo, bytesBase64: jpeg.toString('base64') });
+  const firstBlob = join(jobs.directory, 'billing-logos', sha256);
+  const blob = join(jobs.directory, 'billing-logos', jpegSha);
+  assert.deepEqual(readFileSync(firstBlob), png);
+  assert.deepEqual(readFileSync(blob), jpeg);
+  writeFileSync(blob, Buffer.alloc(jpeg.length));
+  assert.equal(httpStatus(refused(call('billing.read_logo', {}), 'logo_digest_mismatch')), 503);
+  writeFileSync(blob, jpeg);
+  const removal = { baseRevision: 3, requestId: 'remove-logo' };
+  assert.equal(ok(call('billing.remove_logo', removal)).data.logo, null);
+  assert.equal(ok(call('billing.remove_logo', removal)).replayed, true);
+  assert.equal(httpStatus(refused(call('billing.read_logo', {}), 'logo_not_set')), 404);
+  assert.deepEqual(readFileSync(blob), jpeg);
 });

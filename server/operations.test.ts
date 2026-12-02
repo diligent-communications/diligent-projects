@@ -315,8 +315,8 @@ test('the preview of a saved revision is the app\'s pinned preview of that revis
     pack: { schema: 'wording-pack/v1', source: 'Synthetic', papers: { 'contract.terms': { body: 'Proposed charge {contractAmount} for {customer}.' } } },
   }));
   ok(call('billing.update_settings', {
-    baseRevision: 1, requestId: 'preview-settings', business,
-    contract: { signerName: 'Synthetic Signer', signerTitle: 'Manager' },
+    baseRevision: 1, requestId: 'preview-settings',
+    business: { ...business, signerName: 'Synthetic Signer', signerTitle: 'Manager' },
   }));
   const packet = ok(call('preview.read', { jobId, revision: 3 })).packet as Packet;
   assert.equal(packet.schema, 'estimate-packet/v1');

@@ -8,7 +8,8 @@ import { canonicalJson, sha256Hex, verifyPacket } from '../draws/packet.ts';
 import {
   BillingError,
   limits,
-  type Business,
+  businessLetterhead,
+  type BusinessLetterhead,
   type Customer,
   type Invoice,
   type InvoiceDraft,
@@ -78,7 +79,7 @@ export function checkInvoiceIssueDate(issueDate: string, issuedAt: string): stri
 export type FaceInput = {
   number: string;
   issueDate: string;
-  seller: Business;
+  seller: BusinessLetterhead;
   customer: Customer;
   job: { jobId: string; siteLabel: string } | null;
   draft: InvoiceDraft;
@@ -95,7 +96,7 @@ export function buildStandaloneFace(input: FaceInput): InvoiceFace {
     number: input.number,
     kind: 'standalone',
     issueDate: input.issueDate,
-    seller: { ...input.seller },
+    seller: businessLetterhead(input.seller),
     billTo: { customerId: input.customer.customerId, name: input.customer.name, billingAddress: input.customer.billingAddress },
     job: input.job ? { ...input.job } : null,
     lines: input.draft.lines.map((line) => ({ ...line })),
@@ -110,7 +111,7 @@ export function buildStandaloneFace(input: FaceInput): InvoiceFace {
 
 export type DrawFaceInput = {
   number: string;
-  seller: Business;
+  seller: BusinessLetterhead;
   billTo: { customerId: string | null; name: string; billingAddress: string };
   packet: DrawPacketSnapshot;
   replacesNumber: string | null;
@@ -139,7 +140,7 @@ export function buildDrawFace(input: DrawFaceInput): InvoiceFace {
     number: input.number,
     kind: 'draw',
     issueDate: packet.issueDate,
-    seller: { ...input.seller },
+    seller: businessLetterhead(input.seller),
     billTo: { ...input.billTo },
     job: { jobId: packet.jobId, siteLabel: packet.jobLabel },
     lines,

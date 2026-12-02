@@ -9,7 +9,7 @@
  * - `refused`: a rule said no; the screen shows the server's message next to the control.
  * - `unconfirmed`: no answer came back; nothing is known to be saved, and a retry reuses the same request ID.
  */
-import type { BillingSettings, Customer, Invoice, InvoiceFace, InvoiceKind, InvoiceStatus, InvoiceTotals, VoidRecord } from './model.ts';
+import type { BillingSettings, BusinessLogo, Customer, Invoice, InvoiceFace, InvoiceKind, InvoiceStatus, InvoiceTotals, VoidRecord } from './model.ts';
 
 const requestTimeoutMs = 60_000;
 
@@ -85,6 +85,7 @@ export type Reprint = {
 };
 
 export type SettingsView = BillingSettings & { nextNumberText: string };
+export type LogoRead = { document: BusinessLogo; bytesBase64: string };
 
 // ---------------------------------------------------------------------------------------------------------------
 // Reads

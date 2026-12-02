@@ -7,6 +7,8 @@ import test, { type TestContext } from 'node:test';
 import { exclusionsId, paperIds, type WordingPack, type WordingStatus } from '../src/documents/wording.ts';
 import { canonicalJson } from '../src/jobs/revision.ts';
 import { defaultSettings } from './billing-store.ts';
+import { defaultContract } from '../src/billing/contract-wording.ts';
+import { defaultWaivers } from '../src/billing/waiver.ts';
 import { createJobStore } from './job-store.ts';
 import { httpStatus, runOperation, type OperationAnswer } from './operations.ts';
 
@@ -58,7 +60,8 @@ test('Documents operations retain wording and replay each write at its original 
   refusal(call('documents.load_wording', { ...load, baseRevision: undefined }), 428, 'base_revision_required');
   const loaded = ok<Saved>(call('documents.load_wording', load));
   assert.equal(loaded.revision, 2);
-  assert.equal(loaded.data.waiverEnabled, true);
+  assert.equal(loaded.data.waiverEnabled, false);
+  assert.equal(loaded.data.waiverOnEveryDraw, false);
   assert.deepEqual(loaded.history.actor, actor);
   const summary = status().papers[unconditional];
   const sha256 = createHash('sha256').update(canonicalJson(slots)).digest('hex');
@@ -134,9 +137,11 @@ test('the standard exclusions list loads, replaces and removes intact, with row-
 
 test('first open carries over legacy wording once and never rewrites Billing', (t) => {
   const { call, directory } = fixture(t);
-  const settings = defaultSettings();
-  settings.waivers.finalText = 'Synthetic legacy final.';
-  settings.contract.text = 'Synthetic legacy terms.';
+  const settings = {
+    ...defaultSettings(),
+    waivers: { ...defaultWaivers, finalText: 'Synthetic legacy final.' },
+    contract: { ...defaultContract, text: 'Synthetic legacy terms.' },
+  };
   const path = join(directory, 'billing.json');
   const original = JSON.stringify({ schema: 'billing-store/v1', customers: {}, invoices: {}, requests: {}, history: [], settings }, null, 2);
   writeFileSync(path, original);

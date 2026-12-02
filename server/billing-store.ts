@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { defaultContract } from '../src/billing/contract-wording.ts';
-import { BillingError, defaultNextNumber, defaultPrefix, invoiceNumberText, type Actor, type BillingSettings, type Customer, type Invoice } from '../src/billing/model.ts';
+import { BillingError, defaultNextNumber, defaultPrefix, invoiceNumberText, type Actor, type BillingSettings, type Business, type BusinessSigner, type Customer, type Invoice } from '../src/billing/model.ts';
 import { defaultWaivers } from '../src/billing/waiver.ts';
 import { sampleWordingNotice, type PaperEntry } from '../src/documents/wording.ts';
 import { createWordingStore, type WordingStore } from './documents-store.ts';
@@ -18,13 +18,24 @@ import type { JobStore } from './job-store.ts';
  * as `server/draws-store.ts`: the change may throw to refuse the write, and nothing is saved then.
  */
 
-export type BillingHistoryEntry = { requestId: string; operation: string; actor: Actor; at: string; subject: string; revision: number };
+export type BillingHistoryEntry = {
+  requestId: string; operation: string; actor: Actor; at: string; subject: string; revision: number;
+  note?: { kind: 'legacy_contract_signer'; signerName: string; signerTitle: string };
+};
+
+type StoredSettings = Omit<BillingSettings, 'waivers' | 'contract'>;
+type LegacySettings = Omit<StoredSettings, 'business' | 'logo'> & {
+  business: Partial<Business>;
+  logo?: StoredSettings['logo'];
+  waivers?: Partial<BillingSettings['waivers']>;
+  contract?: Partial<BillingSettings['contract']>;
+};
 
 export type BillingJournalEntry = { operation: string; payloadHash: string; subject: string; revision: number; data: unknown };
 
 export type BillingDatabase = {
   schema: 'billing-store/v1';
-  settings: BillingSettings;
+  settings: StoredSettings;
   customers: Record<string, Customer>;
   invoices: Record<string, Invoice>;
   requests: Record<string, BillingJournalEntry>;
@@ -44,32 +55,52 @@ export type BillingStore = {
   directory: string;
   wording: WordingStore;
   /** A private copy of the whole database. */
-  read: () => BillingDatabase;
+  read: () => BillingDatabase & { settings: BillingSettings };
   /** Replay check, then `change` on a private copy of the database, which it edits in place; saved only if it returns. */
   write: (request: BillingWriteRequest, change: (database: BillingDatabase) => BillingChange) => BillingApplyResult;
 };
 
 /** Wording comes from the install's document store. Keep the three old Billing read fields for existing readers. */
-export function settingsWithWording(settings: BillingSettings, wording: ReturnType<WordingStore['read']>): BillingSettings {
+export function settingsWithWording(settings: StoredSettings, wording: ReturnType<WordingStore['read']>): BillingSettings {
   const progress = wording.papers['waiver.conditional_progress'];
   const final = wording.papers['waiver.conditional_final'];
   const terms = wording.papers['contract.terms'];
   const preview = (entry?: PaperEntry) => entry ? { title: entry.slots.title, sample: entry.sample } : undefined;
+  const { signerName, signerTitle } = settings.business;
   return {
     ...settings,
     waivers: {
-      ...settings.waivers, progressText: progress?.slots.body ?? '', finalText: final?.slots.body ?? '',
+      signerName, signerTitle, progressText: progress?.slots.body ?? '', finalText: final?.slots.body ?? '',
       progress: preview(progress), final: preview(final), enabled: wording.waiverOnEveryDraw,
     },
     contract: {
-      ...settings.contract,
+      signerName, signerTitle,
       text: terms?.sample ? `${sampleWordingNotice}\n\n${terms.slots.body}` : terms?.slots.body ?? '',
     },
   };
 }
 
-export function defaultSettings(): BillingSettings {
-  return { revision: 1, prefix: defaultPrefix, nextNumber: defaultNextNumber, business: { name: '', address: '', phone: '', email: '' }, waivers: { ...defaultWaivers }, contract: { ...defaultContract } };
+const emptyBusiness: Business = { name: '', address: '', phone: '', email: '', website: '', signerName: '', signerTitle: '' };
+
+export function defaultSettings(): StoredSettings {
+  return { revision: 1, prefix: defaultPrefix, nextNumber: defaultNextNumber, business: { ...emptyBusiness }, logo: null };
+}
+
+function legacySignerValue(waivers: Partial<BusinessSigner> | undefined, contract: Partial<BusinessSigner> | undefined, key: keyof BusinessSigner): string {
+  const waiverValue = waivers?.[key];
+  return waiverValue?.trim() ? waiverValue : contract?.[key] ?? '';
+}
+
+/** Select stored settings fields explicitly so old aliases never carry their wording into a new journal entry. */
+export function storedSettings({ revision, prefix, nextNumber, business, logo, waivers, contract }: LegacySettings): StoredSettings {
+  return {
+    revision, prefix, nextNumber, logo: logo ?? null,
+    business: {
+      ...emptyBusiness, ...business,
+      signerName: business.signerName ?? legacySignerValue(waivers, contract, 'signerName'),
+      signerTitle: business.signerTitle ?? legacySignerValue(waivers, contract, 'signerTitle'),
+    },
+  };
 }
 
 function emptyDatabase(): BillingDatabase {
@@ -105,8 +136,8 @@ export function createBillingStore(directory: string): BillingStore {
   mkdirSync(directory, { recursive: true });
   const databasePath = join(directory, 'billing.json');
 
-  function load(): BillingDatabase {
-    if (!existsSync(databasePath)) return emptyDatabase();
+  function load(): { database: BillingDatabase; legacy?: LegacySettings } {
+    if (!existsSync(databasePath)) return { database: emptyDatabase() };
     let parsed: unknown;
     try {
       parsed = JSON.parse(readFileSync(databasePath, 'utf8'));
@@ -116,19 +147,17 @@ export function createBillingStore(directory: string): BillingStore {
     if (!isRecord(parsed) || parsed.schema !== 'billing-store/v1' || !isRecord(parsed.settings) || !isRecord(parsed.customers) || !isRecord(parsed.invoices) || !isRecord(parsed.requests) || !Array.isArray(parsed.history)) {
       throw new Error('store_damaged');
     }
-    const database = parsed as unknown as BillingDatabase;
+    const database = parsed as unknown as Omit<BillingDatabase, 'settings'> & { settings: LegacySettings };
     return {
-      schema: 'billing-store/v1',
-      settings: {
-        ...database.settings,
-        waivers: { ...defaultWaivers, ...database.settings.waivers },
-        // An older record has no contract block. Reading fills the empty default and does not rewrite the file.
-        contract: { ...defaultContract, ...database.settings.contract },
+      legacy: database.settings,
+      database: {
+        schema: 'billing-store/v1',
+        settings: storedSettings(database.settings),
+        customers: ownTable(database.customers),
+        invoices: ownTable(database.invoices),
+        requests: ownTable(database.requests),
+        history: database.history,
       },
-      customers: ownTable(database.customers),
-      invoices: ownTable(database.invoices),
-      requests: ownTable(database.requests),
-      history: database.history,
     };
   }
 
@@ -138,17 +167,22 @@ export function createBillingStore(directory: string): BillingStore {
     renameSync(tempPath, databasePath);
   }
 
-  const wording = createWordingStore(directory, () => load().settings);
+  const wording = createWordingStore(directory, () => {
+    const { legacy } = load();
+    return {
+      waivers: { ...defaultWaivers, ...legacy?.waivers },
+      contract: { ...defaultContract, ...legacy?.contract },
+    };
+  });
   return {
     directory,
     wording,
     read() {
-      const database = load();
-      database.settings = settingsWithWording(database.settings, wording.read(new Date().toISOString()));
-      return database;
+      const { database } = load();
+      return { ...database, settings: settingsWithWording(database.settings, wording.read(new Date().toISOString())) };
     },
     write(request, change) {
-      const database = load();
+      const { database, legacy } = load();
       const earlier = ownValue(database.requests, request.requestId);
       if (earlier) {
         if (earlier.payloadHash !== request.contentHash || earlier.operation !== request.meta.operation) return { status: 'rejected', reason: 'request_id_reused' };
@@ -164,6 +198,16 @@ export function createBillingStore(directory: string): BillingStore {
       }
       const result = change(database);
       const entry: BillingHistoryEntry = { requestId: request.requestId, operation: request.meta.operation, actor: request.meta.actor, at: request.meta.at, subject: result.subject, revision: result.revision };
+      if (legacy?.business.signerName === undefined && legacy?.business.signerTitle === undefined && legacy?.contract) {
+        const { signerName = '', signerTitle = '' } = legacy.contract;
+        const waiver = legacy.waivers;
+        if ((waiver?.signerName?.trim() && signerName.trim() && waiver.signerName !== signerName) ||
+            (waiver?.signerTitle?.trim() && signerTitle.trim() && waiver.signerTitle !== signerTitle)) {
+          entry.note = { kind: 'legacy_contract_signer', signerName, signerTitle };
+        }
+      }
+      // Import directly typed legacy settings before the first write drops the old settings fields.
+      if (legacy?.waivers?.progressText || legacy?.waivers?.finalText || legacy?.contract?.text) wording.read(request.meta.at);
       database.requests[request.requestId] = { operation: request.meta.operation, payloadHash: request.contentHash, subject: result.subject, revision: result.revision, data: result.data };
       database.history.push(entry);
       save(database);
