@@ -1,3 +1,4 @@
+import { wholeUnits } from '../src/estimate/compatibility-fixture.ts';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
@@ -18,7 +19,7 @@ import { trailingRequestId } from './mcp-stdio.ts';
 import { createJobStore } from '../server/job-store.ts';
 import { handleApi } from '../server/local-api.ts';
 import { estimateOperations, operations, type OperationAnswer } from '../server/operations.ts';
-import { deriveDraft, setQuantity, type EstimateTemplate } from '../src/estimate/model.ts';
+import { deriveDraft, readEstimateDraft, setQuantity, type EstimateTemplate } from '../src/estimate/model.ts';
 import { putProposalRow, setProposalPlans } from '../src/estimate/proposal.ts';
 import { readJobs } from '../src/jobs/list.ts';
 import { createMemoryStore } from '../src/jobs/memory-store.ts';
@@ -273,6 +274,58 @@ async function syntheticProposal(call: Call, api: string, jobId: string, used: S
   assert.deepEqual(saved.packet?.plans, [{ id: documentId, name: 'synthetic-plan.txt', sha256: createHash('sha256').update(planBytes).digest('hex') }]);
 }
 
+async function syntheticEstimateEdits(call: Call, api: string, jobId: string, label: string, used: Set<string>) {
+  let baseRevision = Number(ok(await call('job.read', { jobId })).revision);
+  async function edit(name: string, fields: Record<string, unknown>) {
+    const operation = `estimate.${name}`;
+    const input = { jobId, baseRevision, requestId: `edit-${baseRevision}`, ...fields };
+    const result = ok(await call(operation, input));
+    assert.equal(result.revision, baseRevision + 1);
+    assert.deepEqual((result.history as { actor: Actor }).actor, { kind: 'agent', label });
+    baseRevision += 1;
+    used.add(operation);
+    return input;
+  }
+
+  const category = await edit('put_category', { categoryId: 'sample', code: '1200', name: 'Sample scope' });
+  assert.equal(ok(await call('estimate.put_category', category)).replayed, true);
+  refusedWith(await call('estimate.put_category', { ...category, name: 'Changed request' }), 'request_id_reused');
+  refusedWith(await call('estimate.rename_category', { jobId, baseRevision: category.baseRevision, requestId: 'stale-rename', categoryId: 'sample', name: 'Stale' }), 'stale_base_revision');
+  await edit('put_item', { itemId: 'sample', categoryId: 'sample', code: '1210', name: 'First item' });
+  await edit('put_item', { itemId: 'second', categoryId: 'sample', name: 'Second item' });
+  await edit('put_line', { lineId: 'sample', itemId: 'sample', name: 'Decimal sample', unit: 'ft', unitCostCents: 800 });
+  await edit('put_line', { lineId: 'second', itemId: 'second', name: 'Disposable line', unitCostCents: 1, quantityThousandths: 2500, markupBps: 0 });
+  await edit('put_line', { lineId: 'third', itemId: 'second', name: 'Disposable with item' });
+  await edit('set_quantity', { lineId: 'sample', quantityThousandths: 12500 });
+  await edit('set_default_markup', { markupBps: 1500 });
+  await edit('rename_category', { categoryId: 'sample', name: 'Renamed scope' });
+  await edit('rename_item', { itemId: 'sample', name: 'Renamed item' });
+  await edit('move_category', { categoryId: 'sample', beforeCategoryId: 'rough-carpentry' });
+  await edit('move_item', { itemId: 'sample', categoryId: 'flooring', beforeItemId: 'flooring-and-doors' });
+  let estimate = ok(await call('estimate.read', { jobId }));
+  assert.equal((estimate.categories as Array<{ categoryId: string }>)[0]?.categoryId, 'sample');
+  assert.equal((estimate.items as Array<{ itemId: string; categoryId: string }>).find(({ itemId }) => itemId === 'sample')?.categoryId, 'flooring');
+  const moved = (estimate.rows as Array<Record<string, unknown>>).find(({ lineId }) => lineId === 'sample');
+  assert.deepEqual([moved?.categoryId, moved?.quantityThousandths, moved?.markupBps, moved?.markupSource], ['flooring', 12500, 1500, 'default']);
+  assert.equal(Object.hasOwn(moved!, 'quantity'), false);
+  assert.equal(lineRow(estimate, 'sample').projection.chargeBeforeTaxCents, 11500);
+  assert.match(lineRow(estimate, 'sample').calculation, /^12\.5 × \$8\.00 = \$100\.00/);
+
+  await edit('move_line', { lineId: 'sample', itemId: 'framing', beforeLineId: 'materials' });
+  await edit('remove_line', { lineId: 'second' });
+  await edit('remove_item', { itemId: 'second' });
+  await edit('remove_category', { categoryId: 'sample' });
+  estimate = ok(await call('estimate.read', { jobId }));
+  assert.deepEqual((estimate.items as Array<{ itemId: string; lineIds: string[] }>).find(({ itemId }) => itemId === 'framing')?.lineIds, ['sample', 'materials']);
+  assert.ok(!(estimate.categories as Array<{ categoryId: string }>).some(({ categoryId }) => categoryId === 'sample'));
+  assert.ok(!(estimate.rows as Array<{ lineId?: string }>).some(({ lineId }) => lineId === 'second' || lineId === 'third'));
+  const app = await appPreview(api, jobId);
+  assert.equal(app.job.revision, baseRevision);
+  assert.equal(app.job.snapshot.draft?.defaultMarkupBps, 1500);
+  assert.deepEqual(app.job.snapshot.draft?.lines.find(({ lineId }) => lineId === 'sample')?.itemId, 'framing');
+  assert.equal(app.packet?.lines.find(({ id }) => id === 'sample')?.quantity, 12.5);
+}
+
 test('an agent runs the synthetic Estimate job through the CLI, and its preview is the app\'s', async () => {
   const api = await startApi();
   try {
@@ -364,6 +417,7 @@ test('an agent runs the synthetic Estimate job through the CLI, and its preview 
     const catalog = JSON.parse((await runProjects(['catalog'], env)).stdout) as { operations: Array<{ name: string }> };
     assert.equal(catalog.operations.length, operations.length);
     await syntheticProposal(call, api.api, 'SYN-JOB-CLI', used);
+    await syntheticEstimateEdits(call, api.api, 'SYN-JOB-CLI', 'Synthetic CLI agent', used);
     assert.deepEqual([...used].sort(), estimateOperations.map((operation) => operation.name).sort());
   } finally {
     await api.close();
@@ -422,6 +476,7 @@ test('an agent runs the synthetic Estimate job through the MCP server, and its p
     const unknown = await client.callTool({ name: 'no_such_tool', arguments: {} });
     assert.equal(unknown.isError, true);
     await syntheticProposal(call, api.api, 'SYN-JOB-MCP', used);
+    await syntheticEstimateEdits(call, api.api, 'SYN-JOB-MCP', 'Synthetic MCP agent', used);
     assert.deepEqual([...used].sort(), estimateOperations.map((operation) => operation.name).sort());
   } finally {
     await client.close();
@@ -519,7 +574,7 @@ test('the app\'s saved copy picks up an agent\'s writes, and its saved-revision 
     assert.equal(refreshed.status, 'refreshed');
     assert.equal(refreshed.record?.baseRevision, 4);
     assert.equal(saveStatusText(refreshed.record!), 'Synced to the local API, revision 4.');
-    assert.equal(refreshed.record?.snapshot.draft?.lines.find((line) => line.lineId === 'exterior-doors')?.quantity, 2);
+    assert.equal(refreshed.record?.snapshot.draft?.lines.find((line) => line.lineId === 'exterior-doors')?.quantityThousandths, 2000);
     // The agent's plan is fetched into the browser by the next sync, without a new revision.
     const synced = await flushJob(jobId);
     assert.equal(synced?.baseRevision, 4);
@@ -610,10 +665,11 @@ test('a sync write the API refuses is not resent forever: the next edit replaces
     await appEdit(app.memory, jobId, (snapshot) => ({ ...snapshot, draft: deriveDraft(template, jobId) }));
     const synced = await app.memory.store.loadRecord(jobId);
     assert.equal(synced?.baseRevision, 2);
+    const syncedDraft = readEstimateDraft(synced!.snapshot.draft!);
     // A copy the API refuses: a line whose calculated charge is outside the stored range, already frozen as sent.
     const outOfRange: JobSnapshot = {
       ...synced!.snapshot,
-      draft: { ...synced!.snapshot.draft!, lines: synced!.snapshot.draft!.lines.map((line) => line.lineId === 'exterior-doors' ? { ...line, quantity: 20_000_000 } : line) },
+      draft: { ...syncedDraft, lines: syncedDraft.lines.map((line) => line.lineId === 'exterior-doors' ? { ...line, quantityThousandths: 20_000_000_000 } : line) },
     };
     await app.memory.store.saveRecord({
       ...synced!,
@@ -631,12 +687,11 @@ test('a sync write the API refuses is not resent forever: the next edit replaces
 
     // The person fixes the quantity; that edit replaces the refused copy and syncs.
     const fixed = await appEdit(app.memory, jobId, (snapshot) => ({
-      ...snapshot,
-      draft: { ...snapshot.draft!, lines: snapshot.draft!.lines.map((line) => line.lineId === 'exterior-doors' ? { ...line, quantity: 2 } : line) },
+      ...snapshot, draft: setQuantity(snapshot.draft!, 'exterior-doors', 2),
     }));
     assert.equal(fixed?.saveState, 'synced');
     assert.equal(fixed?.baseRevision, 3);
-    assert.equal(api.store.readJob(jobId)?.snapshot.draft?.lines.find((line) => line.lineId === 'exterior-doors')?.quantity, 2);
+    assert.equal(api.store.readJob(jobId)?.snapshot.draft?.lines.find((line) => line.lineId === 'exterior-doors')?.quantityThousandths, 2000);
   } finally {
     app.restore();
     await api.close();
@@ -892,7 +947,7 @@ test('a number that is not a plain whole number is refused through CLI flags, CL
   const env = { PROJECTS_API: api.api, PROJECTS_ACTOR_LABEL: 'Synthetic CLI agent' };
   const jobId = 'SYN-JOB-HUGE-NUMBER';
   const answerOf = (result: { stdout: string }) => JSON.parse(result.stdout) as OperationAnswer;
-  const savedQuantity = () => api.store.readJob(jobId)!.snapshot.draft!.lines.find((line) => line.lineId === 'materials')!.quantity;
+  const savedQuantity = () => wholeUnits(api.store.readJob(jobId)!.snapshot.draft!.lines.find((line) => line.lineId === 'materials')!.quantityThousandths);
   const nines = '9'.repeat(400);
   const mcp = spawn(process.execPath, ['--experimental-strip-types', '--no-warnings', 'agent/mcp-server.ts', '--api', api.api, '--actor-label', 'Synthetic MCP agent'], { cwd: root, stdio: ['pipe', 'pipe', 'ignore'] });
   try {

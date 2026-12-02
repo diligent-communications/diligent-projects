@@ -2,7 +2,7 @@ import type { ContractWording } from '../billing/contract-wording.ts';
 import { businessLetterhead, type BusinessLetterhead } from '../billing/model.ts';
 import { wordingField } from '../billing/wording-fields.ts';
 import { sha256Hex } from '../draws/packet.ts';
-import { formatCents, projectLine, type EstimateTemplate } from '../estimate/model.ts';
+import { formatCents, formatQuantity, projectLine, readEstimateDraft, type EstimateTemplate } from '../estimate/model.ts';
 import { proposalContent, type ProposalCostRow, type ProposalRow } from '../estimate/proposal.ts';
 import { findScheduleTemplate, type ScheduleTemplate } from '../schedule/templates.ts';
 import { canonicalJson, type JobDocument, type JobSnapshot, type LocalRecord } from './revision.ts';
@@ -55,15 +55,18 @@ type PacketContext = {
 
 export function buildPacket(snapshot: JobSnapshot, revision: number, template: EstimateTemplate, context?: PacketContext): Packet {
   if (!snapshot.draft) throw new Error('preview_needs_estimate');
+  const draft = readEstimateDraft(snapshot.draft);
   const categoryName = new Map(template.categories.map((category) => [category.id, category.name]));
   const lines: PacketLine[] = [];
   const incomplete: Packet['incomplete'] = [];
-  for (const line of snapshot.draft.lines) {
-    const projection = projectLine(line);
+  for (const line of draft.lines) {
+    const projection = projectLine(line, draft.defaultMarkupBps);
     if (projection.chargeStatus !== 'ready' || projection.usedCostCents == null || projection.chargeBeforeTaxCents == null) {
       const reason = projection.chargeStatus === 'out_of_range'
         ? 'The amount is outside the range this estimate can store. This line is not in the contractor total.'
-        : 'Quantity is missing. This line is not in the contractor total.';
+        : projection.quantityStatus === 'missing'
+          ? 'Quantity is missing. This line is not in the contractor total.'
+          : 'Unit cost is missing. This line is not in the contractor total.';
       incomplete.push({ id: line.lineId, name: line.name, reason });
       continue;
     }
@@ -72,7 +75,7 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
       name: line.name,
       category: categoryName.get(line.categoryId) ?? line.categoryId,
       unit: line.unit,
-      quantity: line.quantity,
+      quantity: line.quantityThousandths === null ? null : Number(formatQuantity(line.quantityThousandths)),
       costCents: projection.usedCostCents,
       chargeCents: projection.chargeBeforeTaxCents,
       explanation: projection.chargeBeforeTaxCents === 0 ? line.note : null,

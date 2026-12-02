@@ -76,7 +76,7 @@ test('a saved revision previews the starter charge and leaves later edits outsid
     saveState: 'local' as const,
   };
   assert.equal(edited.pinnedPreview?.packet.lines.find((line) => line.id === 'materials')?.quantity, 10);
-  assert.equal(edited.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 12);
+  assert.equal(edited.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantityThousandths, 12000);
   assert.equal(templateOnDisk, readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8'));
   assert.throws(() => pinSavedRevision(edited, template), /saved_revision_required/);
 });
