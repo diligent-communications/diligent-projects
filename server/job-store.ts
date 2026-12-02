@@ -46,12 +46,12 @@ export type JobStore = {
    * and may throw to refuse the write; nothing is written then.
    */
   apply: (jobId: string, request: ApplyRequest, next: (current: JobSnapshot) => JobSnapshot) => ApplyResult;
-  /** A whole-snapshot write. `check` runs after the replay and revision checks and may throw to refuse it unwritten. */
+  /** A whole-snapshot write. `prepare` can upgrade the copy after replay and revision checks or throw to refuse it. */
   submit: (
     jobId: string,
     request: { opId: string; baseRevision: number; snapshot: JobSnapshot },
     meta?: WriteMeta,
-    check?: (current: JobSnapshot) => void,
+    prepare?: (current: JobSnapshot) => JobSnapshot,
   ) => SubmitResult;
   /** The saved snapshots of a job's revisions, newest first, from one read. Revisions saved before snapshots were kept are left out. */
   readSnapshots: (jobId: string) => Array<{ revision: number; snapshot: JobSnapshot }>;
@@ -274,15 +274,13 @@ export function createJobStore(directory: string): JobStore {
       return found;
     },
     apply,
-    submit(jobId, request, meta, check) {
+    submit(jobId, request, meta, prepare) {
       // Keyed like a catalog write: the same op ID with any difference in snapshot, base revision or actor is refused.
       const contentHash = createHash('sha256')
         .update(canonicalJson({ snapshot: request.snapshot, baseRevision: request.baseRevision, actor: meta?.actor ?? null }))
         .digest('hex');
-      const result = apply(jobId, { opId: request.opId, baseRevision: request.baseRevision, contentHash, meta }, (current) => {
-        check?.(current);
-        return request.snapshot;
-      });
+      const result = apply(jobId, { opId: request.opId, baseRevision: request.baseRevision, contentHash, meta },
+        (current) => prepare ? prepare(current) : request.snapshot);
       if (result.status === 'rejected') return { status: 'rejected', reason: result.reason, opId: request.opId };
       if (result.status === 'conflict') {
         return {

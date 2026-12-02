@@ -4,10 +4,10 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { deriveDraft, setQuantity, type EstimateTemplate } from '../src/estimate/model.ts';
+import { deriveDraft, projectLine, setQuantity, type EstimateTemplate } from '../src/estimate/model.ts';
 import { proposalContent, putProposalRow, removeProposalRow, setProposalPlans, setProposalScheduleTemplate } from '../src/estimate/proposal.ts';
 import { pinSavedRevision, type Packet } from '../src/jobs/packet.ts';
-import { snapshotDifferences, type Actor, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
+import { readEstimateSnapshot, snapshotDifferences, type Actor, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
 import { createJobStore, type JobStore } from './job-store.ts';
 import { catalogView, checkAppCreate, estimateOperations, httpStatus, operations, OperationFailure, runOperation, saveAppSnapshot, type OperationAnswer } from './operations.ts';
 
@@ -50,6 +50,35 @@ function line(result: Record<string, unknown>, lineId: string) {
   if (!row) assert.fail(`missing line ${lineId}`);
   return row as { projection: Record<string, unknown>; helper: string; calculation: string };
 }
+
+test('a manually priced line with no quantity has the same charge in estimate summaries and acceptance', () => withStore((store) => {
+  const jobId = 'SYN-MANUAL-PRICE';
+  const call = (name: string, input: Record<string, unknown> = {}) => caller(store)(name, { jobId, ...input });
+  ok(call('job.create', { customerName: 'Synthetic Customer', siteLabel: 'Synthetic Site' }));
+  ok(call('estimate.start', { baseRevision: 1, requestId: 'start' }));
+  refused(call('estimate.accept', { estimateRevision: 2, requestId: 'accept-unpriced' }), 'estimate_incomplete');
+
+  ok(call('estimate.set_manual_cost', { baseRevision: 2, requestId: 'override', lineId: 'exterior-doors', manualCostCents: 12345 }));
+  const estimate = ok(call('estimate.read'));
+  const { quantity, proposedCostCents, usedCostCents, chargeBeforeTaxCents } = line(estimate, 'exterior-doors').projection;
+  assert.deepEqual([quantity, proposedCostCents, usedCostCents, chargeBeforeTaxCents], [null, null, 12345, 13580]);
+  const item = (estimate.items as Array<{ itemId: string }>).find(({ itemId }) => itemId === 'flooring-and-doors');
+  assert.deepEqual(item, {
+    itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors',
+    lineIds: ['carpet', 'exterior-doors'], costCents: 12345, markupCents: 1235, chargeCents: 13580,
+    incompleteCount: 0, overriddenCount: 1,
+  });
+  const category = (estimate.categories as Array<{ categoryId: string }>).find(({ categoryId }) => categoryId === 'flooring');
+  assert.deepEqual(category, {
+    categoryId: 'flooring', code: '0900', name: 'Flooring', itemIds: ['flooring-and-doors'],
+    costCents: 12345, markupCents: 1235, chargeCents: 13580,
+  });
+  assert.equal((estimate.total as { incompleteCount: number }).incompleteCount, 0);
+
+  const accepted = ok(call('estimate.accept', { estimateRevision: 3, requestId: 'accept-priced' }));
+  const approved = (accepted.book as { lines: Array<{ lineId: string; approvedCents: number }> }).lines;
+  assert.equal(approved.find(({ lineId }) => lineId === 'exterior-doors')?.approvedCents, chargeBeforeTaxCents);
+}));
 
 test('the catalog lists every operation once, with its CLI command, MCP tool, HTTP route and a strict input schema except for estimate.accept', () => {
   const names = operations.map((operation) => operation.name);
@@ -179,6 +208,14 @@ test('an agent runs the whole Estimate workflow through the shared layer with th
   assert.equal(line(helper, 'exterior-doors').projection.chargeStatus, 'missing');
   assert.equal(line(helper, 'exterior-doors').projection.chargeBeforeTaxCents, null);
   assert.match((helper.total as { label: string }).label, /Partial estimate total \(1 incomplete line\)/);
+  assert.deepEqual(helper.categories, [
+    { categoryId: 'rough-carpentry', code: '0600', name: 'Rough carpentry', itemIds: ['framing'], costCents: 20000, markupCents: 2000, chargeCents: 22000 },
+    { categoryId: 'flooring', code: '0900', name: 'Flooring', itemIds: ['flooring-and-doors'], costCents: 0, markupCents: 0, chargeCents: 0 },
+  ]);
+  assert.deepEqual(helper.items, [
+    { itemId: 'framing', categoryId: 'rough-carpentry', code: '0610', name: 'Framing', lineIds: ['materials'], costCents: 20000, markupCents: 2000, chargeCents: 22000, incompleteCount: 0, overriddenCount: 0 },
+    { itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors', lineIds: ['carpet', 'exterior-doors'], costCents: null, markupCents: null, chargeCents: null, incompleteCount: 1, overriddenCount: 0 },
+  ]);
   const doors = ok(call('estimate.set_quantity', { jobId, baseRevision: 5, requestId: 'req-doors', lineId: 'exterior-doors', quantity: 2 }));
   assert.equal(doors.revision, 6);
   helper = ok(call('estimate.read', { jobId }));
@@ -637,13 +674,15 @@ test('an estimate started from an older template still syncs from the app after 
   const started = ok(call('job.read', { jobId })).snapshot as JobSnapshot;
   // An estimate copied from an earlier template: a different price, note and markup on its first line, and one line
   // fewer than today's template.json.
-  const first = started.draft!.lines[0]!;
+  const { categories, items, ...original } = started.draft!;
+  const flat = { ...original, lines: original.lines.map(({ itemId, ...line }) => line) };
+  const first = flat.lines[0]!;
   const olderFor = (id: string) => ({
-    ...structuredClone(started.draft!),
+    ...structuredClone(flat),
     jobId: id,
     lines: [
       { ...first, unitCostCents: first.unitCostCents + 1234, note: 'Older template note', markupBps: first.markupBps + 100, quantity: 3 },
-      ...started.draft!.lines.slice(1, -1),
+      ...flat.lines.slice(1, -1),
     ],
   });
   assert.notEqual(olderFor(jobId).lines.length, started.draft!.lines.length);
@@ -653,8 +692,9 @@ test('an estimate started from an older template still syncs from the app after 
   store.createJob(oldJob, { ...structuredClone(started), jobId: oldJob, draft: olderFor(oldJob) });
   const saved = store.readJob(oldJob)!.snapshot;
   assert.equal(appSave(store, oldJob, 'op-phone', 1, { ...saved, customerPhone: '555-0100' }).status, 'accepted');
-  const withQuantity = saved.draft!.lines.map((item, index) => index === 0 ? { ...item, quantity: 5 } : item);
-  assert.equal(appSave(store, oldJob, 'op-qty', 2, { ...saved, customerPhone: '555-0100', draft: { ...saved.draft!, lines: withQuantity } }).status, 'accepted');
+  const structured = store.readJob(oldJob)!.snapshot;
+  const withQuantity = setQuantity(structured.draft!, first.lineId, 5);
+  assert.equal(appSave(store, oldJob, 'op-qty', 2, { ...structured, draft: withQuantity }).status, 'accepted');
   assert.equal(store.readJob(oldJob)!.snapshot.draft!.lines[0]!.quantity, 5);
 
   // Started offline, or in a tab running an older bundle, on a job the API already has without an estimate: the first
@@ -664,7 +704,7 @@ test('an estimate started from an older template still syncs from the app after 
   const blank = ok(call('job.read', { jobId: draftless })).snapshot as JobSnapshot;
   const offline = olderFor(draftless);
   assert.equal(appSave(store, draftless, 'op-offline', 1, { ...blank, draft: offline }).status, 'accepted');
-  assert.deepEqual(store.readJob(draftless)!.snapshot.draft, offline);
+  assert.deepEqual(store.readJob(draftless)!.snapshot.draft, readEstimateSnapshot({ ...blank, draft: offline }).draft);
   // A newly started estimate still needs the customer name and site address.
   const noSite = 'SYN-JOB-OLD-TEMPLATE-4';
   ok(call('job.create', { jobId: noSite, customerName: 'Synthetic Customer', siteLabel: '' }));
@@ -678,7 +718,7 @@ test('an estimate started from an older template still syncs from the app after 
   ok(call('job.create', { jobId: kept, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
   ok(call('estimate.start', { jobId: kept, baseRevision: 1, requestId: 'req-start-new' }));
   const newer = ok(call('job.read', { jobId: kept })).snapshot as JobSnapshot;
-  const browser = olderFor(kept);
+  const browser = readEstimateSnapshot({ ...newer, draft: olderFor(kept) }).draft;
   assert.equal(appSave(store, kept, 'op-keep-browser', 2, { ...newer, draft: browser }).status, 'accepted');
   assert.deepEqual(store.readJob(kept)!.snapshot.draft, browser);
   assert.equal(store.readJob(kept)!.snapshot.draft!.lines[0]!.quantity, 3);
@@ -732,12 +772,13 @@ test('IDs named like object prototype members are ordinary IDs', () => withStore
 
 /** A saved estimate copied from an earlier template: one line fewer than today's template.json, other fixed values, and a retired category. */
 function olderTemplateSnapshot(started: JobSnapshot, jobId: string): JobSnapshot {
-  const lines = started.draft!.lines.slice(0, -1).map((item, index) => ({
-    ...item,
-    quantity: item.quantity ?? 1,
-    ...(index === 0 ? { unitCostCents: item.unitCostCents + 1234, markupBps: item.markupBps + 100, note: 'Older template note', categoryId: 'retired-category' } : {}),
+  const { categories, items, ...draft } = started.draft!;
+  const lines = draft.lines.slice(0, -1).map(({ itemId, ...line }, index) => ({
+    ...line,
+    quantity: line.quantity ?? 1,
+    ...(index === 0 ? { unitCostCents: line.unitCostCents + 1234, markupBps: line.markupBps + 100, note: 'Older template note', categoryId: 'retired-category' } : {}),
   }));
-  return { ...structuredClone(started), jobId, draft: { ...structuredClone(started.draft!), jobId, templateName: 'Older template name', lines } };
+  return { ...structuredClone(started), jobId, draft: { ...draft, jobId, templateName: 'Older template name', lines } };
 }
 
 test('estimate.read shows a saved estimate\'s own lines, never a line the template gained later, and agrees with preview.read', () => withStore((store) => {
@@ -767,6 +808,102 @@ test('estimate.read shows a saved estimate\'s own lines, never a line the templa
   assert.equal(packet.lines.find((item) => item.id === older.draft!.lines[0]!.lineId)?.category, 'retired-category');
 }));
 
+test('a flat estimate reads without changing the jobs file, then accepts, signs, bills and upgrades only at its first job edit', () => withStore((store) => {
+  const jobId = 'SYN-LEGACY-DISK';
+  const starter: JobSnapshot = {
+    jobId, customerName: 'Synthetic Customer', customerPhone: '', siteLabel: '100 Synthetic Street',
+    templateId: templateOnDisk.id, draft: deriveDraft(templateOnDisk, jobId), documents: [],
+  };
+  const flat = olderTemplateSnapshot(starter, jobId);
+  store.createJob(jobId, flat);
+  const file = join(store.directory, 'jobs.json');
+  const bytes = readFileSync(file);
+  const call = (name: string, input: Record<string, unknown> = {}) => ok(caller(store)(name, { jobId, ...input }));
+  const before = call('estimate.read');
+  const originalLines = flat.draft!.lines.map(projectLine);
+  const charge = originalLines.reduce((sum, line) => sum + line.chargeBeforeTaxCents!, 0);
+  assert.deepEqual(call('job.read').snapshot, readEstimateSnapshot(flat));
+  assert.deepEqual(call('revision.read', { revision: 1 }).snapshot, flat);
+  assert.deepEqual((before.rows as Array<{ kind: string; projection: unknown }>).filter(({ kind }) => kind === 'line').map(({ projection }) => projection), originalLines);
+  assert.deepEqual(before.total, { cents: charge, incompleteCount: 0, label: 'Estimate total', formatted: '$358.97' });
+  assert.equal((call('preview.read').packet as Packet).contractorChargeCents, charge);
+  assert.deepEqual(readFileSync(file), bytes);
+
+  let revision = call('estimate.accept', { requestId: 'accept', estimateRevision: 1 }).revision as number;
+  const packet = call('preview.read', { revision: 1 }).packet as Packet & { digest: string };
+  assert.match(packet.digest, /^[a-f0-9]{64}$/);
+  revision = call('contract.record_signed', { requestId: 'sign', baseRevision: revision, signedBy: 'Synthetic Customer', signedOn: '2020-01-01' }).revision as number;
+  const signing = call('contract.read').data;
+  const drawId = 'draw-1';
+  for (const [name, fields] of [
+    ['create_draft', {}],
+    ['set_tax_rate', { taxRateBps: 0 }],
+    ['set_line_amount', { lineId: 'materials', currentCents: 100 }],
+    ['issue_draw', {}],
+  ] as const) {
+    revision = call(`draws.${name}`, { drawId, baseRevision: revision, requestId: name, ...fields }).revision as number;
+  }
+  const issued = call('draws.reprint_packet', { drawId }).data;
+  const frozenFiles = readdirSync(store.directory).filter((name) => name.endsWith('.json') && name !== 'jobs.json');
+  const frozen = frozenFiles.map((name) => readFileSync(join(store.directory, name)));
+  assert.ok(frozenFiles.length >= 2, 'Draw and billing files were written');
+  assert.deepEqual(readFileSync(file), bytes, 'acceptance and Draw writes leave the job file untouched');
+
+  const rename = call('estimate.rename_line', { baseRevision: 1, requestId: 'name', lineId: 'materials', name: 'Renamed materials' });
+  assert.equal(rename.revision, 2);
+  assert.equal(store.readJob(jobId)?.snapshot.draft?.lines[0]?.itemId, 'materials');
+  assert.equal(store.readJob(jobId)?.snapshot.draft?.items?.[0]?.name, 'Materials');
+  assert.deepEqual(call('estimate.read').total, before.total);
+  assert.deepEqual(call('estimate.read', { revision: 1 }), before);
+  assert.deepEqual(call('revision.read', { revision: 1 }).snapshot, flat);
+  assert.notDeepEqual(readFileSync(file), bytes);
+  assert.deepEqual(call('preview.read', { revision: 1 }).packet, packet);
+  assert.deepEqual(call('contract.read').data, signing);
+  assert.deepEqual(call('draws.reprint_packet', { drawId }).data, issued);
+  assert.deepEqual(frozenFiles.map((name) => readFileSync(join(store.directory, name))), frozen);
+}));
+
+test('each catalog line edit can be the first write to a flat estimate', () => withStore((store) => {
+  const call = caller(store);
+  const edits = [
+    ['set_quantity', { quantity: 4 }],
+    ['set_manual_cost', { manualCostCents: 12345 }],
+    ['reconnect', {}],
+    ['rename_line', { name: 'Renamed materials' }],
+  ] as const;
+  for (const [edit, fields] of edits) {
+    const jobId = `SYN-LEGACY-${edit}`;
+    const flat = olderTemplateSnapshot({
+      jobId, customerName: 'Synthetic Customer', customerPhone: '', siteLabel: '100 Synthetic Street',
+      templateId: templateOnDisk.id, draft: deriveDraft(templateOnDisk, jobId), documents: [],
+    }, jobId);
+    store.createJob(jobId, flat);
+    const input = { jobId, baseRevision: 1, requestId: 'edit', lineId: 'materials', ...fields };
+    const saved = ok(call(`estimate.${edit}`, input));
+    assert.equal(saved.revision, 2);
+    assert.deepEqual((saved.snapshot as JobSnapshot).draft?.items, readEstimateSnapshot(flat).draft?.items);
+    assert.deepEqual(ok(call('revision.read', { jobId, revision: 1 })).snapshot, flat);
+    assert.equal(ok(call(`estimate.${edit}`, input)).replayed, true);
+  }
+}));
+
+test('locked flat estimates accept an unchanged app sync or a line rename as their first structured job write', () => withStore((store) => {
+  for (const name of ['Materials', 'Renamed materials']) {
+    const jobId = name === 'Materials' ? 'SYN-LOCK-UNCHANGED' : 'SYN-LOCK-RENAME';
+    const flat = olderTemplateSnapshot({
+      jobId, customerName: 'Synthetic Customer', customerPhone: '', siteLabel: '100 Synthetic Street',
+      templateId: templateOnDisk.id, draft: deriveDraft(templateOnDisk, jobId), documents: [],
+    }, jobId);
+    store.createJob(jobId, flat);
+    ok(caller(store)('estimate.accept', { jobId, requestId: 'accept' }));
+    const copy = { ...flat, draft: { ...flat.draft!, lines: flat.draft!.lines.map((line) => line.lineId === 'materials' ? { ...line, name } : line) } };
+    assert.equal(appSave(store, jobId, 'save-locked', 1, copy).status, 'accepted');
+    assert.equal(store.readJob(jobId)?.snapshot.draft?.items?.[0]?.name, name);
+    assert.equal(store.readJob(jobId)?.snapshot.draft?.lines[0]?.name, name);
+    assert.deepEqual(store.readRevision(jobId, 1)?.snapshot, flat);
+  }
+}));
+
 test('the app\'s create keeps an estimate started from an older template, as after the API\'s data was lost', () => withStore((store) => {
   const call = caller(store);
   ok(call('job.create', { jobId: 'SYN-JOB-CREATE-NEW', customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
@@ -774,7 +911,7 @@ test('the app\'s create keeps an estimate started from an older template, as aft
   const started = ok(call('job.read', { jobId: 'SYN-JOB-CREATE-NEW' })).snapshot as JobSnapshot;
   const jobId = 'SYN-JOB-CREATE-OLD';
   const older = olderTemplateSnapshot(started, jobId);
-  assert.deepEqual(checkAppCreate(store, jobId, older), older);
+  assert.deepEqual(checkAppCreate(store, jobId, older), readEstimateSnapshot(older));
 
   // The draft is still checked as a saved estimate of its own.
   const twice = { ...older, draft: { ...older.draft!, lines: [...older.draft!.lines, older.draft!.lines[0]!] } };
@@ -788,7 +925,7 @@ test('the app\'s create keeps an estimate started from an older template, as aft
   // A carried estimate is not newly started: the app starts one only once the customer name and site address are
   // filled in, and either may be cleared later, as job.update_details and the sync write allow. Create keeps it as is.
   const cleared = { ...older, customerName: '', siteLabel: '' };
-  assert.deepEqual(checkAppCreate(store, jobId, cleared), cleared);
+  assert.deepEqual(checkAppCreate(store, jobId, cleared), readEstimateSnapshot(cleared));
 }));
 
 test('media types must be legal Content-Type values, and document.remove takes the same 76-character document ID', () => withStore((store) => {

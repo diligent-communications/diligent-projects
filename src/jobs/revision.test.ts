@@ -101,7 +101,7 @@ test('one accepted edit replays the same revision and a stale write keeps the lo
   assert.match(saveStatusText({ ...local, baseRevision: null, pending: local.pending, saveState: 'offline', conflict: null }), /unreachable/);
   const changed = withLocalSnapshot({ ...local, pending: null, saveState: 'synced' }, snapshot('SYN-JOB-1', 15));
   assert.equal(changed.pending?.snapshot.draft?.lines[0]?.quantity, 15);
-  assert.equal(template.categories[0]?.lines[0]?.quantity, 10);
+  assert.equal(template.categories[0]?.items[0]?.lines[0]?.quantity, 10);
 });
 
 test('a blank browser adopts the server job and independent work becomes a conflict', () => {

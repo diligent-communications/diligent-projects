@@ -12,10 +12,18 @@ export type TemplateLine = {
   note: string;
 };
 
-export type TemplateCategory = {
+export type TemplateItem = {
   id: string;
+  code: string;
   name: string;
   lines: TemplateLine[];
+};
+
+export type TemplateCategory = {
+  id: string;
+  code: string;
+  name: string;
+  items: TemplateItem[];
 };
 
 export type EstimateTemplate = {
@@ -27,6 +35,7 @@ export type EstimateTemplate = {
 export type DraftLine = {
   lineId: string;
   categoryId: string;
+  itemId?: string;
   name: string;
   unit: string;
   note: string;
@@ -37,13 +46,24 @@ export type DraftLine = {
   link: LineLink;
 };
 
+export type EstimateCategory = { categoryId: string; code: string; name: string };
+export type EstimateItem = { itemId: string; categoryId: string; code: string; name: string };
+
 export type EstimateDraft = {
   jobId: string;
   templateId: string;
   templateName: string;
   taxApplied: false;
+  categories?: EstimateCategory[];
+  items?: EstimateItem[];
   lines: DraftLine[];
   proposal?: EstimateProposal;
+};
+
+export type StructuredEstimate = EstimateDraft & {
+  categories: EstimateCategory[];
+  items: EstimateItem[];
+  lines: (DraftLine & { itemId: string })[];
 };
 
 export type ChargeStatus = 'ready' | 'missing' | 'out_of_range';
@@ -103,22 +123,51 @@ export function freezeTemplate(template: EstimateTemplate): EstimateTemplate {
   return freeze(structuredClone(template));
 }
 
+export function hasEstimateItems(draft: EstimateDraft): draft is StructuredEstimate {
+  return draft.categories !== undefined && draft.items !== undefined;
+}
+
+/** Read a saved estimate. A flat line always becomes its own item, in saved order. */
+export function readEstimateDraft(draft: EstimateDraft, template?: EstimateTemplate): StructuredEstimate {
+  if (hasEstimateItems(draft)) return draft;
+  const templateCategories = new Map(template?.categories.map((category) => [category.id, category]));
+  const categories = new Map<string, EstimateCategory>();
+  const items: EstimateItem[] = [];
+  const lines = draft.lines.map((line) => {
+    const { categoryId, lineId, name } = line;
+    if (!categories.has(categoryId)) {
+      const category = templateCategories.get(categoryId);
+      categories.set(categoryId, { categoryId, code: category?.code ?? '', name: category?.name ?? categoryId });
+    }
+    items.push({ itemId: lineId, categoryId, code: '', name });
+    return { ...line, itemId: lineId };
+  });
+  return { ...draft, categories: [...categories.values()], items, lines };
+}
+
 export function deriveDraft(template: EstimateTemplate, jobId: string): EstimateDraft {
-  const lines: DraftLine[] = [];
+  const categories: EstimateCategory[] = [];
+  const items: EstimateItem[] = [];
+  const lines: StructuredEstimate['lines'] = [];
   for (const category of template.categories) {
-    for (const line of category.lines) {
-      lines.push({
-        lineId: line.id,
-        categoryId: category.id,
-        name: line.name,
-        unit: line.unit,
-        note: line.note,
-        quantity: line.quantity,
-        unitCostCents: line.unitCostCents,
-        markupBps: line.markupBps,
-        manualCostCents: null,
-        link: 'calculated',
-      });
+    categories.push({ categoryId: category.id, code: category.code, name: category.name });
+    for (const item of category.items) {
+      items.push({ itemId: item.id, categoryId: category.id, code: item.code, name: item.name });
+      for (const line of item.lines) {
+        lines.push({
+          lineId: line.id,
+          categoryId: category.id,
+          itemId: item.id,
+          name: line.name,
+          unit: line.unit,
+          note: line.note,
+          quantity: line.quantity,
+          unitCostCents: line.unitCostCents,
+          markupBps: line.markupBps,
+          manualCostCents: null,
+          link: 'calculated',
+        });
+      }
     }
   }
   return {
@@ -126,6 +175,8 @@ export function deriveDraft(template: EstimateTemplate, jobId: string): Estimate
     templateId: template.id,
     templateName: template.name,
     taxApplied: false,
+    categories,
+    items,
     lines,
   };
 }
@@ -259,20 +310,21 @@ function lineRow(line: DraftLine): LineTableRow {
 
 /**
  * The table rows of a saved estimate. A started estimate is an independent copy of its template, so the rows are the
- * draft's own lines, grouped by their own category. Today's template only supplies category names (a category it no
- * longer has is shown by its ID); a line added to the template later never appears in an estimate started earlier.
+ * draft's own lines, grouped by saved category. The template supplies category labels for flat estimates.
  */
 export function estimateRows(template: EstimateTemplate, draft: EstimateDraft): EstimateTableRow[] {
-  const categoryName = new Map(template.categories.map((category) => [category.id, category.name]));
+  const estimate = readEstimateDraft(draft, template);
   const groups = new Map<string, DraftLine[]>();
-  for (const line of draft.lines) {
+  for (const line of estimate.lines) {
     const group = groups.get(line.categoryId);
     if (group) group.push(line);
     else groups.set(line.categoryId, [line]);
   }
   const rows: EstimateTableRow[] = [];
-  for (const [categoryId, lines] of groups) {
-    rows.push({ kind: 'category', categoryId, name: categoryName.get(categoryId) ?? categoryId });
+  for (const { categoryId, name } of estimate.categories) {
+    const lines = groups.get(categoryId);
+    if (!lines) continue;
+    rows.push({ kind: 'category', categoryId, name });
     for (const line of lines) rows.push(lineRow(line));
   }
   return rows;

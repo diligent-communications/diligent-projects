@@ -1,4 +1,4 @@
-import { canonicalJson, documentFlagsForSnapshot, isBlankSnapshot, withLocalSnapshot, type DocumentCopy, type JobSnapshot, type LocalRecord } from './revision.ts';
+import { canonicalJson, documentFlagsForSnapshot, isBlankSnapshot, sameJobSnapshot, withLocalSnapshot, type DocumentCopy, type JobSnapshot, type LocalRecord } from './revision.ts';
 
 /**
  * `refresh` is a strict compare-and-set for loading the API's newer revision: it is stored only when the stored
@@ -57,7 +57,7 @@ function resolveRefreshSave(stored: LocalRecord, incoming: LocalRecord): SaveOut
 function resolveSyncSave(stored: LocalRecord, incoming: LocalRecord): SaveOutcome {
   const newer = stored.localRevision > incoming.localRevision;
   const sameRevision = stored.localRevision === incoming.localRevision
-    && canonicalJson(stored.snapshot) !== canonicalJson(incoming.snapshot)
+    && !sameJobSnapshot(stored.snapshot, incoming.snapshot)
     && !isBlankSnapshot(stored.snapshot);
   if (newer || sameRevision) return { status: 'stale', stored: asStored(stored, null) };
   return {
@@ -74,7 +74,7 @@ function acceptsServerCopy(stored: LocalRecord, incoming: LocalRecord) {
     && !incoming.conflict
     && incoming.pending == null
     && incoming.saveState === 'synced'
-    && canonicalJson(incoming.snapshot) === canonicalJson(stored.conflict?.serverSnapshot);
+    && sameJobSnapshot(incoming.snapshot, stored.conflict?.serverSnapshot);
 }
 
 function sameWriter(stored: LocalRecord, incoming: LocalRecord) {
@@ -110,11 +110,11 @@ function rejectsStaleEdit(stored: LocalRecord, incoming: LocalRecord): boolean {
   }
   if (stored.localRevision > incoming.localRevision) return true;
   const baseIsAhead = (stored.baseRevision ?? -1) > (incoming.baseRevision ?? -1);
-  if (baseIsAhead && canonicalJson(stored.snapshot) !== canonicalJson(incoming.snapshot)) {
+  if (baseIsAhead && !sameJobSnapshot(stored.snapshot, incoming.snapshot)) {
     if (!flushAdvance || otherTabMoved(stored, incoming)) return true;
   }
   const sameRevision = stored.localRevision === incoming.localRevision
-    && canonicalJson(stored.snapshot) !== canonicalJson(incoming.snapshot)
+    && !sameJobSnapshot(stored.snapshot, incoming.snapshot)
     && !isBlankSnapshot(stored.snapshot);
   return sameRevision;
 }
