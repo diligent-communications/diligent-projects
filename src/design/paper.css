@@ -41,6 +41,26 @@
   font-family: "Paper Alex Brush", cursive;
 }
 
+.draws-paper {
+  width: 100%;
+  max-width: 818px;
+  margin-inline: auto;
+}
+
+.draws-paper-tools {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--base-size-8);
+  padding-block-end: var(--base-size-12);
+}
+
+.draws-paper .paper-preview svg {
+  border: 1px solid var(--theme-border);
+  white-space: pre;
+}
+
 .packet-business {
   margin: 0 0 12px;
   white-space: pre-line;

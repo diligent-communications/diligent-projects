@@ -13,6 +13,35 @@ export type PaperBlock =
   | { kind: 'box'; parts: readonly ParagraphPart[] }
   | { kind: 'signature'; role: string; line: 'contractor' | 'claimant' | 'other'; signer?: BusinessSigner };
 
+export type PaperText = { text: string; face: 'plain' | 'bold' | 'italic' };
+export type PaperHeading = { title: string; label?: string; detail?: PaperText };
+export type PaperFooter = { left: string; center: string; right?: string };
+export type PaperPageBlock =
+  | { kind: 'facing-values'; left: { label: string; value: string; detail: string }; right: { label: string; value: string; detail: string } }
+  | { kind: 'metric-boxes'; entries: readonly { label: string; value: string }[] }
+  | { kind: 'progress'; portion: number | null; detail: string }
+  | { kind: 'work-list'; heading: string; entries: readonly { name: string; amount: string; detail?: PaperText }[]; note?: string }
+  | { kind: 'authorization'; heading: string; body?: string; lines: readonly { label: string; name?: string; date?: string }[] };
+
+export type FixedTableColumn = { heading: string; width: number; kind: 'text' | 'money'; bold?: boolean };
+export type FixedTableRow = {
+  cells: readonly (string | number | null)[];
+  detail?: readonly PaperText[];
+  size?: number;
+  shaded?: boolean;
+};
+
+export type PaperSection = { header: PaperHeading; footer: PaperFooter } & (
+  | { kind: 'page'; blocks: readonly PaperPageBlock[] }
+  | {
+      kind: 'table-pages';
+      intro?: { heading: string; body: string };
+      columns: readonly FixedTableColumn[];
+      groups: readonly { band: string; rows: readonly FixedTableRow[] }[];
+      totals: FixedTableRow;
+    }
+);
+
 export type PaperDescription = {
   layout: PaperLayout;
   page: { size: 'letter'; direction: 'upright' | 'wide' };
@@ -23,6 +52,7 @@ export type PaperDescription = {
   number?: string;
   mark?: 'DRAFT' | 'VOID' | 'SAMPLE';
   blocks: readonly PaperBlock[];
+  sections?: readonly PaperSection[];
 };
 
 export type PaperIdentity = { creationDate: string; id: string };

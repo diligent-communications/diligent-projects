@@ -11,9 +11,9 @@ export function wordingDate(at: string) {
   return displayDate(at);
 }
 
-export function wordingSummary(status: PaperStatus | ListStatus) {
+export function wordingSummary(status: PaperStatus | ListStatus, optional = false) {
   const list = 'rowCount' in status;
-  if (!status.loaded || !status.loadedAt) return list ? 'Not loaded.' : 'Not loaded. This document cannot be printed yet.';
+  if (!status.loaded || !status.loadedAt) return list || optional ? 'Not loaded.' : 'Not loaded. This document cannot be printed yet.';
   const loaded = `Loaded ${wordingDate(status.loadedAt)}.`;
   if (!list) return status.sample ? 'Sample wording. Cannot be issued.' : loaded;
   return `${status.sample ? 'Sample wording.' : loaded} ${status.rowCount} ${status.rowCount === 1 ? 'row' : 'rows'}.`;
@@ -84,7 +84,7 @@ export function DocumentsRows({ initial, reload, render }: { initial: WordingSta
     { id: exclusionsId, title: exclusionTitle, status: status.lists[exclusionsId] }] as const;
   const switchId = 'waiver-on-every-draw';
   const rows: DocumentSettingsRows = Object.fromEntries(entries.map((entry) => [
-    entry.id, <SettingsRow key={entry.id} id={entry.id} title={entry.title} description={wordingSummary(entry.status)}>
+    entry.id, <SettingsRow key={entry.id} id={entry.id} title={entry.title} description={wordingSummary(entry.status, entry.id === 'draw.authorization')}>
       <button type="button" className="button" aria-label={`View ${entry.title}`} onClick={() => setPaper(entry.id)}>View</button>
     </SettingsRow>,
   ]));
