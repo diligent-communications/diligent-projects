@@ -1,22 +1,24 @@
-import { keyAction } from './keys.ts';
+import { heldEditorKey, replayEditorKey, type EditorKey } from './editor-key.ts';
 
-/** Keep the focused editor and its Enter while the grid moves its DOM nodes. */
+/** Keep the focused editor and its keys while the grid moves its DOM nodes. */
 export function holdSheetFocus(root: HTMLElement, box: HTMLElement) {
   const doc = root.ownerDocument;
   const view = doc.defaultView;
   const input = view && box instanceof view.HTMLInputElement ? box : null;
   const start = input?.selectionStart;
   const end = input?.selectionEnd;
+  const direction = input?.selectionDirection;
   let held = true;
-  let enter: { shiftKey: boolean } | undefined;
+  const keys: EditorKey[] = [];
 
   const isFocusGap = (target: Element | null) => !target || target === doc.body
     || (target.classList.contains('tabulator-cell') && target.contains(box));
   const onKeyDown = (event: KeyboardEvent) => {
     const target = doc.activeElement;
-    if (!input?.matches('[data-cell-input]') || target === box || !isFocusGap(target) || event.target !== target
-      || event.key !== 'Enter' || event.defaultPrevented || event.isComposing || event.repeat || !keyAction(event)) return;
-    enter ??= { shiftKey: event.shiftKey };
+    if (!input?.matches('[data-cell-input]') || target === box || !isFocusGap(target) || event.target !== target) return;
+    const key = heldEditorKey(event);
+    if (!key) return;
+    keys.push(key);
     event.preventDefault();
     event.stopPropagation();
   };
@@ -25,6 +27,7 @@ export function holdSheetFocus(root: HTMLElement, box: HTMLElement) {
   };
   function cancel() {
     held = false;
+    keys.length = 0;
     doc.removeEventListener('keydown', onKeyDown, true);
     doc.removeEventListener('focusin', onFocusIn, true);
     doc.removeEventListener('pointerdown', cancel, true);
@@ -38,14 +41,18 @@ export function holdSheetFocus(root: HTMLElement, box: HTMLElement) {
     cancel,
     restore() {
       if (!held) return;
+      const replay = keys.splice(0);
       cancel();
-      if (!box.isConnected || !root.contains(box)) return;
+      if (!box.isConnected || !root.contains(box) || doc.querySelector('dialog[open]')) return;
       if (doc.activeElement !== box && isFocusGap(doc.activeElement)) {
         box.focus({ preventScroll: true });
-        if (input && start != null && end != null) input.setSelectionRange(start, end);
+        if (input && start != null && end != null) input.setSelectionRange(start, end, direction ?? undefined);
       }
-      if (enter && view && doc.activeElement === box) {
-        box.dispatchEvent(new view.KeyboardEvent('keydown', { key: 'Enter', ...enter, bubbles: true, cancelable: true }));
+      if (view && input) {
+        for (const key of replay) {
+          if (doc.activeElement !== input || !root.contains(input)) break;
+          replayEditorKey(input, view, key);
+        }
       }
     },
   };

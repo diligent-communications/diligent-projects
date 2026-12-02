@@ -528,9 +528,9 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
         if (gridRef.current !== grid || drawing !== renderCount.current) return;
         const focus = heldFocus.current;
         heldFocus.current = null;
+        if (page && scrollTop !== undefined && page.scrollTop !== scrollTop) page.scrollTop = scrollTop;
         if (drawn === true) focus?.restore();
         else focus?.cancel();
-        if (page && scrollTop !== undefined && page.scrollTop !== scrollTop) page.scrollTop = scrollTop;
         redrawing.current = false;
         if (drawn !== true) {
           gridRef.current = null;
