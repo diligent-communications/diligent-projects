@@ -1,4 +1,5 @@
 import { exclusionsId, paperIds } from '../documents/wording.ts';
+import { themePresets } from '../theme/presets.js';
 
 export type SettingsSectionId = 'business' | 'invoices' | 'documents' | 'estimates' | 'appearance';
 
@@ -29,8 +30,11 @@ const sections = [
   },
   {
     id: 'appearance', label: 'Appearance', icon: 'appearance',
-    description: 'Light or dark.',
-    groups: [{ id: 'mode', title: 'Mode', rows: ['theme-mode'] }],
+    description: 'Light or dark, and the colours.',
+    groups: [
+      { id: 'mode', title: 'Mode', rows: ['theme-mode'] },
+      { id: 'theme', title: 'Theme', rows: themePresets.map(({ id }) => `theme-${id}` as const) },
+    ],
   },
 ] as const;
 

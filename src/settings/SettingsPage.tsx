@@ -42,7 +42,7 @@ export function SettingsPage({ route, backHref, jobCount, estimateSettings }: {
         </header>
         <BillingSettings send={send} section={section.id === 'estimates' || section.id === 'appearance' ? null : section} />
         {section.id === 'estimates' ? <SettingsGroup group={group}>{estimateSettings}</SettingsGroup> : null}
-        {section.id === 'appearance' ? <SettingsGroup group={group}><AppearanceSection /></SettingsGroup> : null}
+        {section.id === 'appearance' ? <AppearanceSection groups={section.groups} /> : null}
       </section>
     </AppShell>
   );

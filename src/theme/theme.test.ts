@@ -89,7 +89,7 @@ test('theme schema 1 has the 60 ordered names and groups in both palettes', () =
   assert.deepEqual(palette(forcedDark), valuesCss(dark));
   assert.deepEqual(cssDeclarations(themeCss).filter(({ property }) => property.startsWith(themePrefix)).map(({ property }) => property),
     [...expectedProperties, ...expectedProperties, ...expectedProperties]);
-  for (const file of ['theme/theme.css', 'theme/values.js', 'theme/theme.js', '../public/theme/theme-boot.js']) {
+  for (const file of ['theme/theme.css', 'theme/values.js', 'theme/theme.js', 'theme/presets.js', '../public/theme/theme-boot.js']) {
     assert.doesNotMatch(read(file), /\bimport\b|\burl\s*\(/i);
   }
   assert.doesNotMatch(read('theme/values.js'), /#[0-9a-f]{3,8}\b|\b(?:rgb|hsl|color-mix)a?\(/i);
@@ -122,7 +122,7 @@ test('the browser-ready shared files match their recorded LF byte counts and has
   const record = read('theme/SHARED.md');
   assert.match(record, /Theme schema: 1/);
   const files = [...record.matchAll(/^\| `([^\x60]+)` \| (\d+) \| `([0-9a-f]{64})` \|$/gm)];
-  assert.deepEqual(files.map(([, file]) => file), ['theme.css', 'values.js', 'theme.js', 'theme-boot.js']);
+  assert.deepEqual(files.map(([, file]) => file), ['theme.css', 'values.js', 'theme.js', 'theme-boot.js', 'presets.js', 'LICENSE-THEMES']);
   for (const [, file, bytes, sha] of files) {
     const value = read(file === 'theme-boot.js' ? `../public/theme/${file}` : `theme/${file}`);
     assert.equal(Buffer.byteLength(value), Number(bytes), file);

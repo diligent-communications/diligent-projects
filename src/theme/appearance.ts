@@ -1,19 +1,41 @@
-import { applyMode, applyValues, defaultChoice, deviceScheme, readTheme, themeForm, themeKey, watchDevice, writeTheme,
+import { themePresets } from './presets.js';
+import { applyMode, applyValues, defaultChoice, deviceScheme, readTheme, resolvePalette, themeForm, themeKey, watchDevice, writeTheme,
   type ThemeChoice, type ThemeMode } from './theme.js';
 
 type InstalledChoice = { revision: number; choice: ThemeChoice };
 type ThemeAnswer = { ok: true; result: InstalledChoice } | { ok: false; error: { message: string } };
-type AppearanceState = {
+type SaveTarget = { row: 'mode' } | { row: 'theme'; id: string };
+export type AppearanceState = {
   choice: ThemeChoice;
   canChoose: boolean;
   feedback: 'idle' | 'saving' | 'saved';
+  target?: SaveTarget;
   error?: string;
 };
+
+const palettes = new Map(themePresets.map((preset) => [preset.id, preset]));
+
+function supportedCopy(choice: ThemeChoice | null): ThemeChoice {
+  if (!choice) return defaultChoice;
+  if (!palettes.has(choice.theme) || choice.theme === defaultChoice.theme) {
+    return { mode: choice.mode, theme: defaultChoice.theme };
+  }
+  return choice;
+}
+
+function resolveChoice(choice: ThemeChoice): ThemeChoice {
+  const normalized = supportedCopy(choice);
+  const { mode, theme } = normalized;
+  const preset = palettes.get(theme);
+  if (!preset || theme === defaultChoice.theme) return normalized;
+  return { mode, theme, light: resolvePalette(preset.light, 'light'), dark: resolvePalette(preset.dark, 'dark') };
+}
 
 export function createAppearance(browser: Window, storage: Storage | null) {
   const device = browser.matchMedia(deviceScheme);
   let recovering = new URLSearchParams(browser.location.search).get('theme') === 'default';
-  let confirmed: ThemeChoice = (recovering ? null : readTheme(storage)) ?? defaultChoice;
+  const cached = recovering ? null : readTheme(storage);
+  let confirmed = supportedCopy(cached);
   let installed: InstalledChoice | undefined;
   let readNumber = 0;
   let state: AppearanceState = { choice: confirmed, canChoose: false, feedback: 'idle' };
@@ -57,28 +79,35 @@ export function createAppearance(browser: Window, storage: Storage | null) {
     }
     installed = answer.result;
     if (!recovering) {
-      confirmed = installed.choice;
+      confirmed = resolveChoice(installed.choice);
       writeTheme(storage, confirmed);
     }
     show({ ...state, choice: confirmed, canChoose: true, error: clearError ? undefined : state.error });
   }
 
-  async function choose(mode: ThemeMode) {
-    if (!installed || state.feedback === 'saving' || (state.choice.mode === mode && !recovering)) return;
+  async function choose(mode: ThemeMode, theme?: string) {
+    const themeId = theme ?? confirmed.theme;
+    if (!installed || state.feedback === 'saving' ||
+      (!recovering && confirmed.mode === mode && confirmed.theme === themeId)) return;
+    const target: SaveTarget = theme === undefined ? { row: 'mode' } : { row: 'theme', id: theme };
     readNumber++;
-    show({ choice: { ...confirmed, mode }, canChoose: false, feedback: 'saving' });
-    const answer = await call('choose', { mode, baseRevision: installed.revision, requestId: browser.crypto.randomUUID() });
+    show({ choice: resolveChoice({ theme: themeId, mode }), canChoose: false, feedback: 'saving', target });
+    const answer = await call('choose', { mode, theme, baseRevision: installed.revision, requestId: browser.crypto.randomUUID() });
     if (!answer.ok) {
-      show({ choice: confirmed, canChoose: true, feedback: 'idle', error: answer.error.message });
+      show({ choice: confirmed, canChoose: true, feedback: 'idle', target, error: answer.error.message });
       return;
     }
     installed = answer.result;
-    confirmed = installed.choice;
+    confirmed = resolveChoice(installed.choice);
     recovering = false;
     writeTheme(storage, confirmed);
-    show({ choice: confirmed, canChoose: true, feedback: 'saved' });
+    show({ choice: confirmed, canChoose: true, feedback: 'saved', target });
   }
 
+  if (cached && cached.theme !== confirmed.theme) {
+    paint(confirmed);
+    writeTheme(storage, confirmed);
+  }
   watchDevice(device, () => paint(state.choice));
   browser.addEventListener('focus', () => void refresh());
   browser.document.addEventListener('visibilitychange', () => {
@@ -88,8 +117,8 @@ export function createAppearance(browser: Window, storage: Storage | null) {
     if (recovering || event.key !== themeKey || !event.newValue || state.feedback === 'saving') return;
     const copy = readTheme(storage);
     if (!copy) return;
-    confirmed = copy;
-    show({ ...state, choice: copy, feedback: 'idle' });
+    confirmed = supportedCopy(copy);
+    show({ choice: confirmed, canChoose: state.canChoose, feedback: 'idle' });
     void refresh();
   });
   void refresh();

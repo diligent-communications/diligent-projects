@@ -9,6 +9,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { themePresets } from '../src/theme/presets.js';
 import { createJobStore } from '../server/job-store.ts';
 import { handleApi } from '../server/local-api.ts';
 
@@ -39,6 +40,9 @@ test('the CLI and MCP list and choose on the same installed theme store', async 
     const dark = await cli('theme.choose', '--baseRevision', String(before.result.revision), '--mode', 'dark');
     assert.equal(dark.ok, true);
     assert.deepEqual(dark.result.choice, { mode: 'dark', theme: 'github' });
+    const cliTokyo = await cli('theme.choose', '--baseRevision', String(dark.result.revision), '--mode', 'dark', '--theme', 'tokyo-night');
+    assert.equal(cliTokyo.ok, true);
+    assert.deepEqual((await cli('theme.list')).result.choice, { mode: 'dark', theme: 'tokyo-night' });
 
     await client.connect(new StdioClientTransport({
       command: process.execPath, args: ['--experimental-strip-types', 'agent/mcp-server.ts', '--api', api],
@@ -47,15 +51,28 @@ test('the CLI and MCP list and choose on the same installed theme store', async 
     const listed = await client.callTool({ name: 'theme_list', arguments: {} });
     assert.equal(listed.isError, false);
     assert.deepEqual((listed.structuredContent as { result: unknown }).result, {
-      revision: dark.result.revision, choice: dark.result.choice, themes: [{ id: 'github', name: 'GitHub' }],
+      revision: cliTokyo.result.revision, choice: cliTokyo.result.choice,
+      themes: themePresets.map(({ id, name, source }) => ({ id, name, source })),
     });
     const system = await client.callTool({
-      name: 'theme_choose', arguments: { baseRevision: dark.result.revision, requestId: 'synthetic-theme-mcp', mode: 'system' },
+      name: 'theme_choose', arguments: { baseRevision: cliTokyo.result.revision, requestId: 'synthetic-theme-mcp', mode: 'system', theme: 'github' },
     });
     assert.equal(system.isError, false);
     const { result } = system.structuredContent as { result: { choice: unknown; revision: number } };
     assert.deepEqual(result.choice, { mode: 'system', theme: 'github' });
-    assert.equal(result.revision, dark.result.revision + 1);
+    assert.equal(result.revision, cliTokyo.result.revision + 1);
+    const mcpTokyo = await client.callTool({
+      name: 'theme_choose', arguments: { baseRevision: result.revision, requestId: 'synthetic-tokyo-mcp', mode: 'system', theme: 'tokyo-night' },
+    });
+    assert.equal(mcpTokyo.isError, false);
+    const afterTokyo = await client.callTool({ name: 'theme_list', arguments: {} });
+    assert.equal(afterTokyo.isError, false);
+    const tokyo = (afterTokyo.structuredContent as { result: typeof result }).result;
+    assert.deepEqual(tokyo.choice, { mode: 'system', theme: 'tokyo-night' });
+    assert.equal(tokyo.revision, result.revision + 1);
+    const cliGithub = await cli('theme.choose', '--baseRevision', String(tokyo.revision), '--mode', 'system', '--theme', 'github');
+    assert.equal(cliGithub.ok, true);
+    assert.deepEqual(cliGithub.result.choice, { mode: 'system', theme: 'github' });
   } finally {
     await client.close();
     await new Promise<void>((resolve) => server.close(() => resolve()));
