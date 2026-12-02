@@ -1,6 +1,6 @@
 import { exclusionsId, paperIds } from '../documents/wording.ts';
 
-export type SettingsSectionId = 'business' | 'invoices' | 'documents' | 'estimates' | 'appearance';
+export type SettingsSectionId = 'business' | 'invoices' | 'documents' | 'estimates' | 'appearance' | 'backup';
 
 const sections = [
   {
@@ -31,6 +31,11 @@ const sections = [
     id: 'appearance', label: 'Appearance', icon: 'appearance',
     description: 'Light or dark.',
     groups: [{ id: 'mode', title: 'Mode', rows: ['theme-mode'] }],
+  },
+  {
+    id: 'backup', label: 'Backup', icon: 'preview',
+    description: '',
+    groups: [{ id: 'backup', title: 'Backup', rows: ['download-backup'] }],
   },
 ] as const;
 

@@ -1,0 +1,297 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, renameSync, writeFileSync } from 'node:fs';
+import { createServer, get, type IncomingMessage } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { faceDigest } from '../src/billing/engine.ts';
+import type { InvoiceFace } from '../src/billing/model.ts';
+import type { DrawPacketSnapshot } from '../src/draws/model.ts';
+import { packetDigest } from '../src/draws/packet.ts';
+import { estimatePacketDigest } from '../src/jobs/packet.ts';
+import type { JobSnapshot } from '../src/jobs/revision.ts';
+import { backupRangeLimit, backupZip, type BackupManifest } from './backup.ts';
+import { createJobStore } from './job-store.ts';
+import { handleApi } from './local-api.ts';
+import { runOperation, type OperationAnswer } from './operations.ts';
+import { crc32, planZip } from './zip.ts';
+
+const actor = { kind: 'agent', label: 'Synthetic backup test' } as const;
+const at = '2026-12-01T20:00:00.000Z';
+const jobId = 'SYN-BACKUP-1';
+const jobIds = [jobId, 'SYN-BACKUP-2'];
+const drawId = 'draw-1';
+const customerId = 'customer-1';
+const documentId = 'doc-plan';
+const billId = 'bill-1';
+const voidId = 'invoice-void';
+const file = (name: string) => Buffer.from(name).toString('base64');
+const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+
+function ok<T = { revision: number }>(answer: OperationAnswer): T {
+  if (!answer.ok) assert.fail(answer.operation + ' refused ' + answer.error.code + ': ' + answer.error.message);
+  return answer.result as T;
+}
+
+async function start(t: TestContext, directory: string) {
+  const store = createJobStore(directory);
+  const server = createServer((request, response) => {
+    void handleApi(store, request, response).catch((error) => {
+      response.writeHead(500);
+      response.end(String(error));
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const url = 'http://127.0.0.1:' + address.port;
+  return {
+    store, url,
+    call: (name: string, input: Record<string, unknown> = {}) => runOperation(store, name, input, actor, () => at),
+    async post(name: string, input: Record<string, unknown> = {}) {
+      const response = await fetch(url + '/api/operations/' + name, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ actor, input }),
+      });
+      return { status: response.status, answer: await response.json() as OperationAnswer };
+    },
+  };
+}
+
+function housing(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), 'projects-backup-test-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return { root, original: join(root, 'original'), restored: join(root, 'restored') };
+}
+
+function usedInstall({ call }: Awaited<ReturnType<typeof start>>) {
+  ok(call('theme.choose', { baseRevision: 1, requestId: 'theme', mode: 'dark' }));
+  ok(call('documents.load_wording', {
+    baseRevision: 1, requestId: 'wording',
+    pack: { schema: 'wording-pack/v1', source: 'Synthetic', papers: {
+      'waiver.conditional_progress': { body: 'Synthetic progress wording used only in tests.' },
+    } },
+  }));
+  const logo = readFileSync(new URL('../checks/pdf-proof/logo.png', import.meta.url));
+  ok(call('billing.set_logo', {
+    baseRevision: 1, requestId: 'logo', documentBase64: logo.toString('base64'),
+    document: { fileName: 'synthetic-logo.png', mediaType: 'image/png' },
+  }));
+  ok(call('billing.create_customer', { customerId, requestId: 'customer', name: 'Synthetic Customer' }));
+  const invoice = (operation: string, input: Record<string, unknown>) => ok(call('billing.' + operation, { invoiceId: voidId, ...input }));
+  let rev = invoice('create_invoice', { customerId, requestId: 'invoice' }).revision;
+  rev = invoice('put_invoice_line', {
+    baseRevision: rev, requestId: 'invoice-line',
+    line: { lineId: 'line-1', description: 'Synthetic material', amountCents: 10101 },
+  }).revision;
+  rev = invoice('update_invoice', { baseRevision: rev, requestId: 'invoice-tax', changes: { taxRateBps: 825 } }).revision;
+  rev = invoice('issue_invoice', { baseRevision: rev, requestId: 'invoice-issue' }).revision;
+  invoice('void_invoice', { baseRevision: rev, requestId: 'invoice-void', reason: 'Synthetic void' });
+
+  for (const id of jobIds) {
+    ok(call('job.create', { jobId: id, customerName: 'Synthetic Job', siteLabel: id }));
+    ok(call('document.attach', {
+      jobId: id, baseRevision: 1, requestId: 'attach-' + id, documentId,
+      name: 'plan.txt', mediaType: 'text/plain', bytesBase64: file('Synthetic plan for ' + id),
+    }));
+  }
+  ok(call('schedule.start', { jobId, requestId: 'schedule', anchorDate: '2026-12-01' }));
+  rev = ok(call('estimate.start', { jobId, baseRevision: 2, requestId: 'estimate' })).revision;
+  const { rows } = ok<{ rows: Array<{ kind: string; lineId: string; projection: { quantityStatus: string } }> }>(call('estimate.read', { jobId }));
+  for (const row of rows) {
+    if (row.kind === 'line' && row.projection.quantityStatus === 'missing') {
+      rev = ok(call('estimate.set_quantity', { jobId, baseRevision: rev, requestId: 'quantity-' + row.lineId, lineId: row.lineId, quantity: 10 })).revision;
+    }
+  }
+  const accepted = ok<{ book: { lines: Array<{ lineId: string; approvedCents: number }> } }>(
+    call('estimate.accept', { jobId, requestId: 'accept', contingencyCents: 500_000 }),
+  );
+  const line = accepted.book.lines.find((row) => row.approvedCents >= 2000);
+  assert.ok(line);
+  rev = 1;
+  const draw = (operation: string, input: Record<string, unknown>) => {
+    rev = ok(call(operation, { jobId, baseRevision: rev, requestId: operation, ...input })).revision;
+  };
+  draw('contract.record_signed', {
+    signedBy: 'Synthetic Signer', signedOn: '2020-01-01', documentBase64: file('Synthetic signed copy'),
+    document: { fileName: 'signed.txt', mediaType: 'text/plain' },
+  });
+  draw('draws.register_bill', {
+    source: 'manual_upload', bill: { billId, vendorLabel: 'Synthetic Vendor', billNumber: 'SYN-001', description: 'Synthetic materials', amountCents: 333 },
+  });
+  draw('draws.attach_bill_document', {
+    billId, documentBase64: file('Synthetic vendor bill'), document: { fileName: 'bill.txt', mediaType: 'text/plain' },
+  });
+  draw('draws.create_draft', { drawId });
+  draw('draws.set_line_amount', { drawId, lineId: line.lineId, currentCents: 1234 });
+  draw('draws.set_tax_rate', { drawId, taxRateBps: 825 });
+  return { jobId, drawId, baseRevision: rev, requestId: 'issue-draw', billToCustomerId: customerId };
+}
+
+function files(directory: string) {
+  return new Map(readdirSync(directory, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => {
+      const disk = join(entry.parentPath, entry.name);
+      return [disk.slice(directory.length + 1).replaceAll('\\', '/'), readFileSync(disk)];
+    }));
+}
+
+function extract(bytes: Buffer, root: string, directory: string) {
+  const path = join(root, 'synthetic.zip');
+  writeFileSync(path, bytes);
+  mkdirSync(directory);
+  if (process.platform === 'win32') execFileSync('tar.exe', ['-xf', path, '-C', directory]);
+  else execFileSync('unzip', ['-q', path, '-d', directory]);
+  const manifest = JSON.parse(readFileSync(join(directory, 'backup.json'), 'utf8')) as BackupManifest;
+  renameSync(join(directory, 'backup.json'), join(root, 'backup.json'));
+  return manifest;
+}
+
+test('a used install archives and restores every store and issued fingerprint without changing originals', async (t) => {
+  const { root, original, restored } = housing(t);
+  const api = await start(t, original);
+  const { invoice } = ok<{ invoice: { invoiceId: string } }>(api.call('draws.issue_draw', usedInstall(api)));
+  const excluded = ['device-edits.json', 'jobs.json.tmp', 'documents/' + jobId + '/.staging-tmp', 'documents/' + jobId + '/.meta-tmp'].sort();
+  for (const path of excluded) writeFileSync(join(original, path), 'Synthetic unsaved');
+  const before = files(original);
+  const { answer } = await api.post('backup.export');
+  const manifest = ok<BackupManifest>(answer);
+  assert.equal(manifest.schema, 'projects-backup/v1');
+  assert.deepEqual(manifest.leftOut, excluded);
+  assert.deepEqual(manifest.counts, { jobs: 2, schedules: 1, drawBooks: 1, invoices: 2, customers: 1, files: 7 });
+  const expected = [...before].filter(([path]) => !excluded.includes(path)).sort(([a], [b]) => a < b ? -1 : 1);
+  assert.deepEqual(manifest.entries, expected.map(([path, bytes]) => ({ path, byteLength: bytes.length, sha256: digest(bytes) })));
+  assert.equal(manifest.totalBytes, expected.reduce((sum, [, bytes]) => sum + bytes.length, 0));
+  const response = await fetch(api.url + '/api/backup');
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-disposition') ?? '', /^attachment; filename="projects-backup-\d{8}-\d{6}\.zip"$/);
+  const archive = Buffer.from(await response.arrayBuffer());
+  assert.equal(archive.length, Number(response.headers.get('content-length')));
+  assert.deepEqual({ ...extract(archive, root, restored), madeAt: manifest.madeAt }, manifest);
+  assert.deepEqual(files(restored), new Map(expected));
+  assert.deepEqual(files(original), before);
+
+  const recovery = await start(t, restored);
+  const reads: Array<[string, Record<string, unknown>?]> = [
+    ['job.list'], ['schedule.read', { jobId }], ['draws.get_book', { jobId }], ['draws.reprint_packet', { jobId, drawId }],
+    ['billing.get_settings'], ['billing.list_customers'], ['billing.list_invoices'], ['billing.reprint_invoice', { invoiceId: voidId }],
+    ['billing.reprint_invoice', { invoiceId: invoice.invoiceId }], ['billing.read_logo'], ['theme.list'], ['documents.wording_status'],
+    ['documents.read_wording', { paper: 'waiver.conditional_progress' }], ['draws.read_bill_document', { jobId, billId }],
+    ['contract.read_signed_copy', { jobId }], ['preview.read', { jobId }],
+  ];
+  for (const id of jobIds) {
+    reads.push(['job.read', { jobId: id }], ['document.read', { jobId: id, documentId }]);
+    const { revision } = ok<{ revision: number; snapshot: JobSnapshot }>(api.call('job.read', { jobId: id }));
+    for (let number = 1; number <= revision; number += 1) reads.push(['revision.read', { jobId: id, revision: number }]);
+  }
+  for (const [operation, input] of reads) {
+    const initial = await api.post(operation, input);
+    assert.equal(initial.status, 200, operation);
+    assert.deepEqual(await recovery.post(operation, input), initial, operation);
+  }
+  // Verify the frozen records independently of the round-trip comparison.
+  const packet = ok<{ data: DrawPacketSnapshot }>((await recovery.post('draws.reprint_packet', { jobId, drawId })).answer).data;
+  assert.equal(packetDigest(packet), packet.digest);
+  const issued = ok<{ face: InvoiceFace; digest: string }>((await recovery.post('billing.reprint_invoice', { invoiceId: invoice.invoiceId })).answer);
+  const voided = ok<{ face: InvoiceFace; digest: string }>((await recovery.post('billing.reprint_invoice', { invoiceId: voidId })).answer);
+  assert.equal(faceDigest(issued.face), issued.digest);
+  assert.equal(faceDigest(voided.face), voided.digest);
+  assert.equal(issued.face.totalCents, 1336);
+  assert.equal(voided.face.totalCents, 10934);
+  const preview = ok<{ packet: Parameters<typeof estimatePacketDigest>[0] }>((await recovery.post('preview.read', { jobId })).answer);
+  assert.equal(estimatePacketDigest(preview.packet), preview.packet.digest);
+});
+
+test('a backpressured ZIP queues a write to both Draws and Billing and has a consistent restore point', async (t) => {
+  const { root, original, restored } = housing(t);
+  const api = await start(t, original);
+  const issue = usedInstall(api);
+  const largePath = 'documents/' + jobId + '/doc-large';
+  const large = Buffer.alloc(20 * 1024 * 1024, 0x5c);
+  writeFileSync(join(original, largePath), large);
+  const before = files(original);
+  const manifest = ok<BackupManifest>((await api.post('backup.export')).answer);
+  const earlier = manifest.entries.find((entry) => entry.path === 'draws.json')!;
+  const largeEntry = manifest.entries.find((entry) => entry.path === largePath)!;
+  const chunks = [];
+  for (let offset = 0; offset < large.length; offset += backupRangeLimit) {
+    const { bytesBase64, byteLength, sha256 } = ok<{ bytesBase64: string; byteLength: number; sha256: string }>(
+      (await api.post('backup.read_entry', { path: largePath, sha256: largeEntry.sha256, offset })).answer,
+    );
+    assert.equal(byteLength, large.length);
+    assert.equal(sha256, digest(large));
+    chunks.push(Buffer.from(bytesBase64, 'base64'));
+  }
+  assert.deepEqual(Buffer.concat(chunks), large);
+
+  const paused = await new Promise<IncomingMessage>((resolve, reject) => {
+    get(api.url + '/api/backup', (response) => { response.pause(); resolve(response); }).on('error', reject);
+  });
+  assert.equal(paused.statusCode, 200);
+  const write = api.post('draws.issue_draw', issue);
+  try {
+    assert.equal(await Promise.race([write.then(() => 'written'), new Promise((resolve) => setTimeout(() => resolve('paused'), 100))]), 'paused');
+    assert.deepEqual(files(original), before);
+    const output: Buffer[] = [];
+    for await (const bytes of paused) output.push(bytes as Buffer);
+    assert.equal((await write).status, 200);
+    extract(Buffer.concat(output), root, restored);
+  } finally {
+    paused.destroy();
+    await write;
+  }
+  assert.deepEqual(files(restored), before);
+  const after = files(original);
+  const changed = [...after.keys()].filter((path) => !after.get(path)?.equals(before.get(path)!)).sort();
+  assert.deepEqual(changed, ['billing.json', 'draws.json']);
+  const recovery = await start(t, restored);
+  for (const [name, input] of [['draws.reprint_packet', { jobId, drawId }], ['billing.list_invoices', { jobId }]] as const) {
+    assert.notDeepEqual(await api.post(name, input), await recovery.post(name, input));
+  }
+  const stale = await api.post('backup.read_entry', { path: earlier.path, sha256: earlier.sha256 });
+  assert.equal(stale.status, 409);
+  assert.equal(!stale.answer.ok && stale.answer.error.code, 'backup_changed');
+});
+
+test('inventory refuses unclaimed files and reports a missing listed path by name', async (t) => {
+  const { original } = housing(t);
+  const api = await start(t, original);
+  writeFileSync(join(original, 'stray'), 'Synthetic stray');
+  const unclaimed = await api.post('backup.export');
+  assert.equal(unclaimed.status, 503);
+  assert.equal(!unclaimed.answer.ok && unclaimed.answer.error.details?.path, 'stray');
+  rmSync(join(original, 'stray'));
+  writeFileSync(join(original, 'device-edits.json'), 'Synthetic live edit');
+  writeFileSync(join(original, 'jobs.json.tmp'), 'Synthetic temp');
+  assert.deepEqual(ok<BackupManifest>((await api.post('backup.export')).answer).entries, []);
+  for (const [path, extra, status] of [
+    ['../jobs.json', {}, 400], ['/jobs.json', {}, 400], ['C:\\jobs.json', {}, 400],
+    ['jobs.json', { length: backupRangeLimit + 1 }, 400], ['jobs.json', { offset: -1 }, 400], ['unknown.txt', {}, 404],
+  ] as const) {
+    const reply = await api.post('backup.read_entry', { path, sha256: '0'.repeat(64), ...extra });
+    assert.equal(reply.status, status, path);
+    assert.equal(!reply.answer.ok && reply.answer.error.code, status === 404 ? 'backup_entry_unknown' : 'invalid_input');
+  }
+  const foreign = await fetch(api.url + '/api/backup', { headers: { origin: 'https://synthetic.invalid' } });
+  assert.equal(foreign.status, 403);
+  ok(api.call('job.create', { jobId, customerName: 'Synthetic Job', siteLabel: 'Synthetic Site' }));
+  const listed = backupZip(original, new Date(at));
+  rmSync(join(original, 'jobs.json'));
+  assert.throws(() => Buffer.concat([...listed.chunks()]), /Could not read jobs\.json/);
+});
+
+test('classic ZIP bytes and dates are stable and an oversized entry is refused by name', () => {
+  const bytes = Buffer.from('abc');
+  const zip = planZip([{ path: 'x.txt', byteLength: bytes.length, crc: crc32(bytes) }]);
+  assert.equal(Buffer.concat([zip.local[0]!.header, bytes, ...zip.tail]).toString('hex'),
+    '504b030414000008000000002100c2412435030000000300000005000000782e747874616263504b0102140014000008000000002100c24124350300000003000000050000000000000000000000000000000000782e747874504b0506000000000100010033000000260000000000');
+  assert.throws(() => planZip([{ path: 'huge.dat', byteLength: 0x1_0000_0000, crc: 0 }]), /huge\.dat/);
+});

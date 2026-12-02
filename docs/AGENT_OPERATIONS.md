@@ -328,6 +328,19 @@ Appearance is shared by the install. Read `theme.list` for the current choice, a
 | Shell layout (not an action on saved data) | device only | Resize, reset or collapse the sidebar, and resize, reset or toggle the helper | none | none | none |
 | Sheet view (not an action on saved data) | device only | Save view and Reset layout | none | none | none |
 
+## Parity checklist: Backup
+
+| Operation | Access | App | HTTP | CLI | MCP tool |
+| --- | --- | --- | --- | --- | --- |
+| `backup.export` | read | Settings / Backup: Download backup | `POST /api/operations/backup.export` (manifest), `GET /api/backup` (ZIP) | `projects backup.export` | `backup_export` |
+| `backup.read_entry` | read | Settings / Backup: entries inside the download | `POST /api/operations/backup.read_entry` | `projects backup.read_entry` | `backup_read_entry` |
+
+See [Backup](BACKUP.md) for the ZIP, MCP ranges and hand restore. Use the CLI's `--out <path>` on a read that returns
+top-level `bytesBase64`, `byteLength` and `sha256`. It verifies the length and digest and prints the saved file's
+absolute path, byte length and SHA-256 in the normal result envelope. `backup.export --out` instead streams and verifies
+the ZIP and adds counts to the receipt. Pick a path in an existing folder. An existing file is refused unless
+`--overwrite true` is supplied. Without `--out` the original result is printed.
+
 ## Adding a workflow
 
 Two patterns are in use. Schedule syncs whole records through `<workflow>.save`, and every write ends in a whole-record check. Draws sends each change as its own revisioned catalog operation, checked by `drawsCommandChange`. A separate operation creates the record (`estimate.accept`, through `createDrawBook`). Billing also writes per command, with one revision sequence per ledger record. Steps 1 to 3 and 6 apply to both patterns. Steps 4 and 5 describe the Schedule pattern, and the note after them describes the Draws pattern.

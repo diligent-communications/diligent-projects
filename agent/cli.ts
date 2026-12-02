@@ -11,7 +11,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { basename } from 'node:path';
 import { logoMediaType } from '../server/billing-logo.ts';
-import { catalogView, findOperation, type FieldSchema, type OperationAnswer, type OperationDefinition } from '../server/operations.ts';
+import { catalogView, findOperation, OperationFailure, validateInput, type FieldSchema, type OperationAnswer, type OperationDefinition } from '../server/operations.ts';
 import { maxDocumentBytes, oversizeDocumentMessage, refusedJsonNumber, refusedJsonNumberMessage } from '../src/jobs/limits.ts';
 import { wordingFileLimit } from '../src/documents/wording.ts';
 import { maxLogoBytes } from '../src/billing/model.ts';
@@ -19,7 +19,7 @@ import { agentActor, apiAddress, callOperation } from './client.ts';
 
 export type CliResult = { code: number; stdout: string; stderr: string };
 
-const globalFlags = ['api', 'actor-label', 'input', 'file'];
+const globalFlags = ['api', 'actor-label', 'input', 'file', 'out', 'overwrite'];
 /** Operations that take file bytes, which --file reads from disk. */
 const fileOperationsWithMetadata = new Set([
   'draws.attach_bill_document', 'draws.attach_change_order_document', 'contract.record_signed', 'contract.attach_signed_copy',
@@ -42,6 +42,8 @@ function usage(): string {
     '  --api <url>            Local API address (default http://127.0.0.1:5199, or PROJECTS_API).',
     '  --actor-label <text>   Name recorded in job history (or PROJECTS_ACTOR_LABEL). Changes are always recorded as an agent.',
     '  --input <json>         Give inputs as one JSON object; flags override its fields.',
+    '  --out <path>           Save a verified file returned by a read. For backup.export, download the ZIP.',
+    '  --overwrite true      Replace an existing --out file after verification. The default is false.',
     `  --file <path>          Read file bytes for ${[...fileOperations].join(', ')}`,
     '                         (bytesBase64 or documentBase64, and a default name) from a file.',
     `  --file <path>          Read a wording pack JSON file (up to 256 KB) for ${wordingFileOperation}.`,
@@ -137,6 +139,12 @@ export async function runCli(argv: string[], env: Record<string, string | undefi
 
   const { flags, error } = readFlags(rest);
   if (error) return usageError(error, definition.name);
+  const out = flags.get('out');
+  const overwrite = flags.get('overwrite');
+  if (out !== undefined && (!out.trim() || definition.access !== 'read')) return usageError('--out needs a path and a read operation.', definition.name);
+  if (overwrite !== undefined && (out === undefined || !['true', 'false'].includes(overwrite))) {
+    return usageError('--overwrite takes true or false and requires --out.', definition.name);
+  }
   const api = apiAddress(flags.get('api') ?? env.PROJECTS_API);
   if (!api) return usageError('--api must be this PC\'s local API address, such as http://127.0.0.1:5199.', definition.name);
   // Always an agent: there is no option to record a write as a person.
@@ -222,7 +230,30 @@ export async function runCli(argv: string[], env: Record<string, string | undefi
   }
   if (Object.hasOwn(definition.input.properties, 'requestId') && input.requestId === undefined) input.requestId = `req-${randomUUID()}`;
 
-  const answer: OperationAnswer = await callOperation(api, definition.name, input, actor);
+  let answer: OperationAnswer;
+  if (out === undefined) {
+    answer = await callOperation(api, definition.name, input, actor);
+  } else {
+    try {
+      validateInput(definition, input);
+      const { saveFileOutput } = await import('./file-output.ts');
+      const receipt = await saveFileOutput(out, overwrite === 'true', async () => {
+        const fileAnswer = await callOperation(api, definition.name, input, actor);
+        if (!fileAnswer.ok) throw new OperationFailure(fileAnswer.error.code, fileAnswer.error.message, fileAnswer.error.details);
+        return fileAnswer.result;
+      }, definition.name === 'backup.export' ? async () => {
+        try {
+          return await fetch(api + '/api/backup', { cache: 'no-store', redirect: 'error' });
+        } catch {
+          throw new OperationFailure('api_unreachable', 'The Projects local API did not answer at ' + api + '.');
+        }
+      } : undefined);
+      answer = { ok: true, operation: definition.name, result: receipt };
+    } catch (error) {
+      if (!(error instanceof OperationFailure)) throw error;
+      answer = { ok: false, operation: definition.name, error: { code: error.code, message: error.message, ...(error.details ? { details: error.details } : {}) } };
+    }
+  }
   const stdout = `${JSON.stringify(answer, null, 2)}\n`;
   if (answer.ok) return { code: 0, stdout, stderr: '' };
   return { code: 1, stdout, stderr: `${answer.error.code}: ${answer.error.message}\n` };
