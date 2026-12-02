@@ -282,7 +282,7 @@ a.job-tab:hover {
 @media (min-width: 1000px) {
   .app-shell {
     display: grid;
-    grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
+    grid-template-columns: var(--sidebar-panel-width, var(--sidebar-width)) minmax(0, 1fr);
     align-items: start;
   }
 
@@ -361,6 +361,116 @@ a.job-tab:hover {
     margin-top: auto;
   }
 }
+
+/* The two panel edges and the collapsed sidebar take no space of their own in the sheet column. */
+.sidebar-brand { display: contents; }
+.sidebar-brand .sidebar-toggle,
+.sidebar-tooltip,
+.shell-resize-handle { display: none; }
+
+@media (min-width: 1000px) {
+  .sidebar-brand {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+  }
+
+  .sidebar-brand .sidebar-toggle {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    min-height: 28px;
+    padding: 0;
+    border-radius: 6px;
+  }
+
+  .app-shell[data-sidebar="rail"] .bar {
+    padding-inline: 0;
+    align-items: center;
+  }
+
+  .app-shell[data-sidebar="rail"] .sidebar-brand { margin-bottom: var(--base-size-8); }
+  .app-shell[data-sidebar="rail"] .home,
+  .app-shell[data-sidebar="rail"] .nav-head,
+  .app-shell[data-sidebar="rail"] .nav-link .count { display: none; }
+
+  .app-shell[data-sidebar="rail"] .sidebar-toggle .icon { rotate: 180deg; }
+
+  .app-shell[data-sidebar="rail"] .nav-link {
+    width: 28px;
+    min-height: 28px;
+    justify-content: center;
+    padding: 0;
+    border-radius: 6px;
+  }
+
+  .app-shell[data-sidebar="rail"] .nav-link .nav-name {
+    position: absolute;
+    clip-path: inset(50%);
+  }
+
+  .app-shell[data-sidebar="rail"] .nav-link[aria-current="page"]::before { left: -6px; }
+
+  .app-shell[data-sidebar="rail"] :is(.nav-link, .sidebar-toggle):is(:hover, :focus-visible) > .sidebar-tooltip {
+    position: absolute;
+    z-index: 2;
+    left: calc(100% + var(--base-size-8));
+    top: 50%;
+    translate: 0 -50%;
+    display: block;
+    padding: var(--base-size-4) var(--base-size-8);
+    border: var(--borderWidth-thin) solid var(--borderColor-default);
+    border-radius: var(--borderRadius-medium);
+    background: var(--bgColor-default);
+    color: var(--fgColor-default);
+    box-shadow: var(--shadow-floating-small);
+    font-weight: var(--base-text-weight-normal);
+    white-space: nowrap;
+    pointer-events: none;
+  }
+
+  .shell-resize-sidebar {
+    position: absolute;
+    display: block;
+    inset: 0 -5px 0 auto;
+    z-index: 1;
+  }
+}
+
+.shell-resize-handle {
+  width: 9px;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.shell-resize-handle::before {
+  position: absolute;
+  inset: 0 4px;
+  content: "";
+  pointer-events: none;
+}
+
+.shell-resize-handle:hover::before {
+  background: color-mix(in srgb, var(--borderColor-accent-emphasis) 50%, transparent);
+  transition: background-color 0s 200ms;
+}
+
+.shell-resize-handle:is(:focus-visible, [data-dragging])::before {
+  background: var(--borderColor-accent-emphasis);
+  transition: none;
+}
+
+.shell-resize-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483647;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+body:has(.shell-resize-overlay) { user-select: none; }
 
 /* ---------------------------------------------------------- the header line */
 
@@ -1241,15 +1351,31 @@ a.job-tab:hover {
 
 @media (min-width: 1200px) {
   .app-shell[data-helper="open"] {
-    grid-template-columns: var(--sidebar-width) minmax(0, 1fr) var(--helper-width);
+    grid-template-columns: var(--sidebar-panel-width, var(--sidebar-width)) minmax(0, 1fr) var(--helper-panel-width, var(--helper-width));
   }
 
   .app-shell[data-helper="open"] .helper-pane {
+    grid-area: 1 / 3;
+    width: var(--helper-panel-width, var(--helper-width));
     position: sticky;
     top: 0;
     height: var(--page-room);
     overflow-y: auto;
   }
+
+  .shell-resize-helper {
+    position: sticky;
+    display: block;
+    grid-area: 1 / 3;
+    top: 0;
+    height: var(--page-room);
+    margin-left: -4px;
+    z-index: 2;
+  }
+}
+
+@media (min-width: 1000px) and (max-width: 1199px) {
+  .helper-pane { width: var(--helper-panel-width, var(--helper-width)); }
 }
 
 @media (min-width: 601px) and (max-width: 1199px) {

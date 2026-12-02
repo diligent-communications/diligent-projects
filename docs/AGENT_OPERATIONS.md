@@ -270,6 +270,12 @@ Use `contract.record_signed` to record the customer's name and signing date. The
 
 Contract wording and the business signer are managed through `billing.get_settings` and `billing.update_settings`. A signing identifies the frozen packet by digest or, for an acceptance saved before packets were frozen, by estimate revision. Unlocking leaves the latest accepted packet in force for billing. An unchanged reacceptance keeps its signing. A changed accepted packet or a voided signing requires a new signing before issue. The copy can be attached after billing starts.
 
+## Parity checklist: Shell
+
+| Catalog name | Access | App action | HTTP route | CLI | MCP tool |
+| --- | --- | --- | --- | --- | --- |
+| Shell layout (not an action on saved data) | device only | Resize, reset or collapse the sidebar, and resize, reset or toggle the helper | none | none | none |
+
 ## Adding a workflow
 
 Two patterns are in use. Schedule syncs whole records through `<workflow>.save`, and every write ends in a whole-record check. Draws sends each change as its own revisioned catalog operation, checked by `drawsCommandChange`. A separate operation creates the record (`estimate.accept`, through `createDrawBook`). Billing also writes per command, with one revision sequence per ledger record. Steps 1 to 3 and 6 apply to both patterns. Steps 4 and 5 describe the Schedule pattern, and the note after them describes the Draws pattern.
