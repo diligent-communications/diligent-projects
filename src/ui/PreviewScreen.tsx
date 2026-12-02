@@ -119,8 +119,9 @@ export function PreviewScreen({
       )} />
       {view === 'contract' && <ContractBar key={jobId} jobId={jobId} refreshKey={visit?.key ?? 0}
         locked={lock?.locked ?? null} acceptedRevision={lock?.acceptedRevision ?? null}
-        paper={read?.kind !== 'ready' || !packet ? 'unverified'
-          : lock?.locked ? { acceptedRevision: packet.revision, packetDigest: digest } : null}
+        paper={read?.kind === 'changed' ? null
+          : read?.kind !== 'ready' || !packet ? 'unverified'
+            : lock?.locked ? { acceptedRevision: packet.revision, packetDigest: digest } : null}
         draft={recordDraft} setDraft={setRecordDraft} />}
       <div className="estimate-app preview-shell">
         {packet ? (

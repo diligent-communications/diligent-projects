@@ -570,6 +570,32 @@ test('close, Proposal, Contract and reopen use the same held values with a fresh
     assertHeld(renderForm(resumed));
     assert.equal(printButton()?.disabled, false);
 
+    const mismatch = nextPreviewRead = deferred<Response>();
+    window.dispatchEvent(new Event('focus'));
+    await settlePreview();
+    // The lock read still reports the original acceptance. The default paper read sees the
+    // same estimate revision after unlock, before an unchanged reacceptance restores it.
+    mismatch.resolve(Response.json({ ok: true, result: {
+      jobId: acceptance.jobId, revision: paper.acceptedRevision, accepted: false,
+      packet: buildPacket(props.record.snapshot, paper.acceptedRevision, estimateTemplate),
+    } }));
+    await setImmediate();
+    function assertOldDialogCannotWrite() {
+      first.renderDialog();
+      const old = first.renderDialog();
+      assert.equal(old.state.requestId, form.state.requestId);
+      assertStopped(renderForm(old.state));
+      old.onWrite({ type: 'submit' });
+      old.onWrite({ type: 'retry' });
+      assert.equal(api.calls.some(({ url }) => url === '/api/operations/contract.record_signed'), false);
+    }
+    assert.equal(printButton()?.disabled, true);
+    assertOldDialogCannotWrite();
+    window.dispatchEvent(new Event('focus'));
+    await settlePreview();
+    assert.equal(printButton()?.disabled, false, 'the original accepted paper is readable again');
+    assertOldDialogCannotWrite();
+
     current = { ...paper, packetDigest: 'new-digest-at-the-same-revision' };
     window.dispatchEvent(new Event('focus'));
     await settlePreview();
