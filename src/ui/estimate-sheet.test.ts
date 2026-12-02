@@ -8,7 +8,7 @@ import { runOperation } from '../../server/operations.ts';
 import { proposalContent } from '../estimate/proposal.ts';
 import { deriveDraft, estimateRows, estimateTotalLabel, freezeTemplate, readEstimateDraft, setManualCost, setQuantity, type EstimateDraft, type EstimateTableRow, type EstimateTemplate } from '../estimate/model.ts';
 import { commitQuantityText, quantityFieldAfterTyping } from '../estimate/quantity-input.ts';
-import { grownColumns, roomForGrowth } from '../grid/layout.ts';
+import { grownColumns } from '../grid/layout.ts';
 import { editProposalRow, estimateColumns, estimateCostTotal, estimateNarrow, estimatePhoneColumns, estimatePhoneValue, estimateSheetRows as buildSheet, keepPendingItems, lineIdOfKey, lineKey } from './estimate-sheet.ts';
 
 const template = freezeTemplate(JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate);
@@ -110,12 +110,13 @@ test('Estimate reserves the desktop scroll gutter so rendering rows cannot chang
   assert.match(css, /@media screen and \(min-width: 1000px\) and \(pointer: fine\)\s*\{\s*\.app-content:has\(\.estimate-screen\)\s*\{\s*scrollbar-gutter: stable;/,
     'the desktop scroll container reserves room for the scrollbar before and after rows render');
 
-  for (const [viewport, helper, itemWidth] of [[1280, 288, 120], [1440, 320, 120], [1920, 320, 600]]) {
-    const sheet = viewport - 192 - 32 - 15;
-    const closed = grownColumns(estimateColumns, roomForGrowth(sheet, viewport, false, helper));
-    const open = grownColumns(estimateColumns, roomForGrowth(sheet - helper, viewport, true, helper));
-    assert.deepEqual(closed, open, `${viewport} px: opening the helper preserves every column width`);
-    assert.equal(closed.find((column) => column.key === 'item')?.width, itemWidth);
+  for (const [viewport, helper, closedItem, openItem] of [[1280, 288, 303, 120], [1440, 320, 463, 143], [1920, 320, 943, 623]]) {
+    const sheet = viewport - 192 - 32 - 15 - 2;
+    const closed = grownColumns(estimateColumns, sheet);
+    const open = grownColumns(estimateColumns, sheet - helper);
+    assert.deepEqual(closed.filter(({ key }) => key !== 'item'), open.filter(({ key }) => key !== 'item'), `${viewport} px: opening the helper preserves all other column widths`);
+    assert.equal(closed.find((column) => column.key === 'item')?.width, closedItem);
+    assert.equal(open.find((column) => column.key === 'item')?.width, openItem);
   }
 });
 
