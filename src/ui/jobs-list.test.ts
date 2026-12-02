@@ -160,6 +160,14 @@ test('the proposal prints its saved sections and the contract prints frozen word
   assert.match(proposal, /Street use permit.*>Not known yet<.*>Owner<.*>\$0\.00</);
   assert.match(proposal, /Owner-paid costs, known \(1 not known yet\)<\/strong><span>\$500\.00/);
   assert.match(proposal, /Site and foundation.*Excavation.*>2<.*Site layout and stakes/);
+  const withDates: Packet = { ...packet, datedSchedule: [{
+    phaseId: 'site', name: 'Site and foundation',
+    tasks: [{ taskId: 'site-layout', name: 'Synthetic layout', status: 'done', start: '2040-06-04', finish: '2040-06-05' }],
+  }] };
+  const dated = renderToStaticMarkup(createElement(PacketPreview, { packet: withDates, view: 'proposal' }));
+  assert.match(dated, /<h2>Schedule<\/h2>.*data-schedule="dated".*<th scope="col">Status<\/th><th scope="col">Task<\/th><th scope="col">Start<\/th><th scope="col">Finish<\/th>/);
+  assert.match(dated, /scope="rowgroup" colSpan="4">Site and foundation.*>Done<.*>Synthetic layout<.*<time dateTime="2040-06-04">6\/4\/2040<\/time>.*<time dateTime="2040-06-05">6\/5\/2040<\/time>/);
+  assert.doesNotMatch(dated, /Schedule template|Workdays|Follows/);
   assert.match(proposal, /<h2>Marked-up plans<\/h2><p>synthetic-plan\.txt<\/p>/);
   assert.match(proposal, /Gutter guards · Known cost \$150\.00, not a contractor charge.*>Landscaping<\/p>/);
   assert.doesNotMatch(proposal, /<svg|sample|Wording held|\d{4}-\d{2}-\d{2}/i);

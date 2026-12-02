@@ -711,12 +711,12 @@ export function readAcceptedEstimatePacket(book: AcceptedPacketBook | null, revi
 }
 
 /** Copy only the customer-facing facts in the saved planner order. The Schedule already calculated the dates. */
-function readDatedProposalSchedule(store: JobStore, jobId: string): Packet['datedSchedule'] {
+export function readDatedProposalSchedule(store: JobStore, jobId: string): Packet['datedSchedule'] {
   const saved = scheduleStoreFor(store).read(jobId);
   if (!saved) return undefined;
   const { document } = saved;
   if (documentProblem(jobId, document)) {
-    throw new OperationFailure('store_damaged', 'The saved Schedule could not be read. The estimate was not accepted.', { jobId });
+    throw new OperationFailure('store_damaged', 'The saved Schedule could not be read.', { jobId });
   }
   const datedTasks = document.tasks.filter((task): task is ScheduleTask & { start: IsoDate; finish: IsoDate } =>
     task.start !== null && task.finish !== null);

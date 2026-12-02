@@ -92,7 +92,7 @@ function lineRow(estimate: Record<string, unknown>, lineId: string) {
 }
 
 /** What the app shows on Preview for a saved revision: its own GET of the job, a synced record, and its own pin. */
-async function appPreview(api: string, jobId: string) {
+async function appPreview(api: string, jobId: string, expected?: { accepted: boolean; digest: string | null }) {
   const response = await fetch(`${api}/api/jobs/${jobId}`);
   const job = await response.json() as { revision: number; snapshot: JobSnapshot };
   const record: LocalRecord = {
@@ -109,7 +109,7 @@ async function appPreview(api: string, jobId: string) {
     stored: true,
     browserSaveError: false,
   };
-  const pin = await fetchPreviewPin(record, job.revision, () => true, (path, init) => fetch(new URL(String(path), api), init));
+  const pin = await fetchPreviewPin(record, job.revision, () => true, (path, init) => fetch(new URL(String(path), api), init), expected);
   assert.equal(pin.kind, 'ready');
   return { job, packet: pin.record.pinnedPreview?.packet };
 }
@@ -354,8 +354,12 @@ async function syntheticEstimateEdits(call: Call, api: string, jobId: string, la
   assert.equal((estimate.total as { incompleteCount: number }).incompleteCount, 0);
 
   ok(await call('schedule.start', { jobId, requestId: 'start-schedule', anchorDate: '2040-06-04' }));
+  const appFetch: typeof fetch = (path, init) => fetch(new URL(String(path), api), init);
+  const current = await appPreview(api, jobId, { accepted: false, digest: null });
+  assert.equal(current.packet?.datedSchedule?.[0]?.tasks[0]?.start, '2040-06-04');
+  assert.deepEqual(ok(await call('preview.read', { jobId })).packet, current.packet);
   ok(await call('estimate.accept', { jobId, requestId: 'accept-dated', estimateRevision: baseRevision }));
-  const accepted = await readPreviewPacket(jobId, baseRevision, (path, init) => fetch(new URL(String(path), api), init));
+  const accepted = await readPreviewPacket(jobId, baseRevision, appFetch);
   assert.ok(accepted?.digest);
   assert.equal(accepted.datedSchedule?.[0]?.tasks[0]?.start, '2040-06-04');
   assert.deepEqual(accepted.amounts, app.packet?.amounts);

@@ -475,7 +475,11 @@ test('acceptance records the saved Schedule dates in its packet and keeps them o
   call('schedule.task.confirmation', { baseRevision: 3, requestId: 'confirm', taskId: 'excavation', status: 'confirmed' });
   const saved = call('schedule.read').schedule as ScheduleDocument;
   call('schedule.save', { baseRevision: 4, requestId: 'reorder', schedule: { ...saved, tasks: [...saved.tasks].reverse() } });
-  assert.deepEqual(call('preview.read'), workingBeforeSchedule, 'the default working read still uses its selected template');
+  const working = call('preview.read') as unknown as Preview;
+  assert.equal(working.accepted, false);
+  assert.equal(working.packet.schedule?.id, 'house-build-starter');
+  assert.equal(Object.hasOwn((workingBeforeSchedule.packet as Packet), 'datedSchedule'), false);
+  assert.equal(Object.hasOwn((call('preview.read', { revision: 4 }).packet as Packet), 'datedSchedule'), false);
 
   const input = { requestId: 'accept-dated', estimateRevision: 4 };
   call('estimate.accept', input);
@@ -483,6 +487,7 @@ test('acceptance records the saved Schedule dates in its packet and keeps them o
   assert.equal(accepted.schedule?.id, 'house-build-starter', 'the older paper still has its selected template');
   const dated = accepted.datedSchedule;
   assert.ok(dated);
+  assert.deepEqual(working.packet.datedSchedule, dated);
   assert.deepEqual(dated.map(({ phaseId, name }) => ({ phaseId, name })), saved.phases);
   for (const { phaseId, tasks } of dated) {
     assert.deepEqual(tasks.map(({ taskId, name, start, finish }) => ({ taskId, name, start, finish })),
@@ -503,7 +508,10 @@ test('acceptance records the saved Schedule dates in its packet and keeps them o
   assert.equal(call('estimate.accept', input).replayed, true);
   assert.deepEqual(call('preview.read').packet, accepted);
   call('estimate.unlock', { baseRevision: 2, requestId: 'unlock', reason: 'Review synthetic proposal' });
-  assert.deepEqual(call('preview.read'), workingBeforeSchedule);
+  const unlocked = call('preview.read') as unknown as Preview;
+  assert.equal(unlocked.accepted, false);
+  assert.equal(unlocked.packet.digest, undefined);
+  assert.equal(unlocked.packet.datedSchedule?.[0]?.tasks.at(-1)?.name, 'Updated synthetic task');
   assert.deepEqual(call('preview.read', { revision: 4 }).packet, accepted);
   call('estimate.accept', { requestId: 'reaccept' });
   assert.deepEqual(call('preview.read').packet, accepted);
@@ -541,6 +549,9 @@ for (const selectedTemplate of [null, 'house-build-starter']) {
   test(`an undated saved Schedule keeps the accepted ${selectedTemplate ? 'template' : 'empty schedule'} fallback`, () => withEstimate((_store, call) => {
     if (selectedTemplate) call('proposal.set_schedule_template', { baseRevision: 3, requestId: 'template', scheduleTemplateId: selectedTemplate });
     call('schedule.start', { requestId: 'undated' });
+    const working = (call('preview.read') as unknown as Preview).packet;
+    assert.equal(working.schedule?.id ?? null, selectedTemplate);
+    assert.equal(Object.hasOwn(working, 'datedSchedule'), false);
     call('estimate.accept', { requestId: 'accept' });
     const frozen = (call('preview.read') as unknown as Preview).packet;
     assert.equal(frozen.schedule?.id ?? null, selectedTemplate);
@@ -599,6 +610,12 @@ test('same-revision pre-freeze acceptance keeps its historical template and revi
 
   call('schedule.start', { requestId: 'dates-after-signing', anchorDate: '2040-06-04' });
   call('estimate.unlock', { baseRevision: 2, requestId: 'unlock-old', reason: 'Review synthetic estimate' });
+  const working = call('preview.read') as unknown as Preview;
+  assert.equal(working.accepted, false);
+  assert.equal(working.signed, 'not_accepted');
+  assert.equal(working.packet.datedSchedule?.[0]?.tasks[0]?.start, '2040-06-04');
+  assert.equal(working.packet.revision, original.packet.revision);
+  assert.deepEqual(call('preview.read', { revision: 4 }), original);
   call('estimate.accept', { requestId: 'repeat-old', estimateRevision: 4 });
   assert.deepEqual(call('preview.read'), original);
   assert.equal(original.signed, 'signed_copy_pending');

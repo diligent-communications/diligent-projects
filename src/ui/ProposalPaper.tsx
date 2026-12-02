@@ -1,5 +1,8 @@
 import { formatCents, formatMarkup } from '../estimate/model';
 import { contractorChargeLabel, packetAmountLabels, type Packet } from '../jobs/packet';
+import { displayDate } from './display-date';
+
+const scheduleStatus = { done: 'Done', confirmed: 'Confirmed', tentative: 'Tentative' } as const;
 
 export function PacketBusiness({ business }: { business: Packet['business'] }) {
   if (!business) return null;
@@ -115,7 +118,27 @@ export function ProposalPaper({ packet }: { packet: Packet }) {
           </div>
         </section>
       )}
-      {schedule && schedule.phases.some((phase) => phase.tasks.length > 0) && (
+      {content?.datedSchedule?.length ? (
+        <section>
+          <h2>Schedule</h2>
+          <table className="packet-table" data-schedule="dated">
+            <thead>
+              <tr><th scope="col">Status</th><th scope="col">Task</th><th scope="col">Start</th><th scope="col">Finish</th></tr>
+            </thead>
+            {content.datedSchedule.map(({ phaseId, name, tasks }) => <tbody key={phaseId}>
+              <tr className="proposal-schedule-phase"><th scope="rowgroup" colSpan={4}>{name}</th></tr>
+              {tasks.map(({ taskId, name, status, start, finish }) => (
+                <tr key={taskId}>
+                  <td data-label="Status">{scheduleStatus[status]}</td>
+                  <td data-label="Task">{name}</td>
+                  <td data-label="Start"><time dateTime={start}>{displayDate(start)}</time></td>
+                  <td data-label="Finish"><time dateTime={finish}>{displayDate(finish)}</time></td>
+                </tr>
+              ))}
+            </tbody>)}
+          </table>
+        </section>
+      ) : schedule && schedule.phases.some((phase) => phase.tasks.length > 0) && (
         <section>
           <h2>Schedule template</h2>
           <p>{schedule.name}</p>

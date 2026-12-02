@@ -307,6 +307,11 @@
   font-weight: 400;
 }
 
+.packet-sheet .proposal-schedule-phase th {
+  background: var(--line);
+  font-weight: 650;
+}
+
 /* Money in the pricing table sits at the right and never wraps. */
 [data-packet="proposal"] .packet-table:not([data-schedule]) th:last-child,
 [data-packet="proposal"] .packet-table:not([data-schedule]) td:last-child {
@@ -388,6 +393,9 @@
     font-weight: 650;
   }
   .packet-table tbody th { display: none; }
+  .packet-sheet [data-schedule="dated"] tbody .proposal-schedule-phase th { display: block; }
+  .packet-sheet [data-schedule="dated"] :is(td[data-label="Start"], td[data-label="Finish"])::before { content: attr(data-label) " "; }
+  .packet-sheet [data-schedule="dated"] td[data-label="Start"]::after { content: none; }
 }
 
 @media print {

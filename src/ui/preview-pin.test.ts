@@ -11,9 +11,9 @@ import { normalizeRecord } from '../jobs/browser-store.ts';
 import { createMemoryStore } from '../jobs/memory-store.ts';
 import { buildPacket, pinSavedRevision, previewStatusText, type Packet } from '../jobs/packet.ts';
 import { recordAfterApiRefresh } from '../jobs/reconcile.ts';
-import { adoptOrConflict, readEstimateSnapshot, snapshotDifferences, type JobSnapshot, type LocalRecord } from '../jobs/revision.ts';
+import { adoptOrConflict, readEstimateSnapshot, sameJobSnapshot, snapshotDifferences, type JobSnapshot, type LocalRecord } from '../jobs/revision.ts';
 import { refreshFromApi, resetSyncForTests, useJobStorage } from '../jobs/sync.ts';
-import { fetchPreviewPin, previewPinStep } from './preview-pin.ts';
+import { canFetchPreviewPin, fetchPreviewPin, previewPaperPin } from './preview-pin.ts';
 
 const template = freezeTemplate(JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate);
 const jobId = 'SYN-PREVIEW-LOAD';
@@ -39,7 +39,7 @@ function saved(revision: number, quantity: number): LocalRecord {
   };
 }
 
-function packetAnswer(packet: Packet, result = { jobId: packet.jobId, revision: packet.revision }) {
+function packetAnswer(packet: Packet, result = { jobId: packet.jobId, revision: packet.revision, accepted: false }) {
   return Response.json({ ok: true, operation: 'preview.read', result: { ...result, packet } });
 }
 
@@ -56,14 +56,15 @@ test('loading on Preview after an agent write waits for the load refresh, then p
 
   // The page shows the stored copy and starts its load refresh. Preview must not settle on the stored pin yet.
   let shown = stored;
-  assert.equal(previewPinStep(shown, false, false), 'wait', 'before the load refresh settles the visit neither pins nor accepts the stored pin');
+  assert.equal(canFetchPreviewPin(shown, false, false), false, 'the visit waits for the load refresh');
+  assert.equal(previewPaperPin(shown, undefined, false), null, 'the stored pin stays hidden until mode is known');
 
   const refresh = await refreshFromApi(jobId);
   assert.equal(refresh.status, 'refreshed', 'nothing written by Preview displaced the load refresh');
   shown = recordAfterApiRefresh(shown, refresh);
   assert.equal(shown.baseRevision, 5);
 
-  assert.equal(previewPinStep(shown, false, true), 'pin', 'once settled, the newer saved revision is pinned');
+  assert.equal(canFetchPreviewPin(shown, false, true), true, 'the visit can read the newer saved revision');
   const apiPacket = { ...buildPacket(priced(50), 5, template), contract: {
     wording: 'Synthetic wording returned by the local API.', signerName: '', signerTitle: '', terms: null,
   } };
@@ -79,14 +80,14 @@ test('loading on Preview after an agent write waits for the load refresh, then p
   assert.equal(materials(pinned), 50, 'the packet shows the agent quantity');
   assert.deepEqual(pinned.pinnedPreview?.packet, apiPacket, 'the pin carries the API packet, including its wording and amounts');
   assert.deepEqual(pinned.pinnedPreview?.snapshot, shown.snapshot);
-  assert.equal(previewPinStep(pinned, false, true), 'shown');
+  assert.equal(previewPaperPin(shown, result, false)?.packet, pinned.pinnedPreview?.packet);
 });
 
-test('a load refresh that finds nothing newer leaves the stored pin as it is', () => {
+test('a stored paper can be refreshed once the saved copy settles without pending edits', () => {
   const synced = saved(4, 10);
-  assert.equal(previewPinStep(synced, false, true), 'pin', 'no pin yet: pin the saved revision');
-  assert.equal(previewPinStep(pinSavedRevision(synced, template), false, true), 'shown');
-  assert.equal(previewPinStep(synced, true, true), 'wait', 'typed input not yet in the draft holds the pin');
+  assert.equal(canFetchPreviewPin(synced, false, true), true);
+  assert.equal(canFetchPreviewPin(pinSavedRevision(synced, template), false, true), true);
+  assert.equal(canFetchPreviewPin(synced, true, true), false, 'typed input not yet in the draft holds the pin');
 });
 
 test('browser recovery and pinned preview treat flat and structured copies of one saved estimate as equal', () => {
@@ -95,7 +96,7 @@ test('browser recovery and pinned preview treat flat and structured copies of on
   const original = pinSavedRevision({ ...now, snapshot: flat }, template);
   const structured = readEstimateSnapshot(flat);
   const open = { ...original, snapshot: structured };
-  assert.equal(previewPinStep(open, false, true), 'shown');
+  assert.equal(sameJobSnapshot(open.snapshot, open.pinnedPreview!.snapshot), true);
   assert.deepEqual(snapshotDifferences(flat, structured), []);
   assert.equal(adoptOrConflict(original, { revision: 4, snapshot: structured }).conflict, null);
 
@@ -114,23 +115,56 @@ test('a same-revision pin follows the frozen digest on acceptance and the workin
   const working = draft.pinnedPreview!.packet;
   const digest = 'a'.repeat(64);
   const frozen = { ...working, digest };
-  assert.equal(previewPinStep(draft, false, true, revision, digest), 'pin', 'a draft pin cannot stand in for the accepted packet');
+  assert.equal(previewPaperPin(draft, undefined, false), null, 'a draft pin cannot stand in for an online read');
+  const answer = () => packetAnswer(frozen, { jobId, revision, accepted: true });
+  const matchingLock = { accepted: true, digest };
   const result = await fetchPreviewPin(draft, revision, () => true, async (_url, init) => {
-    assert.deepEqual(JSON.parse(String(init?.body)).input, { jobId, revision });
-    return packetAnswer(frozen);
-  });
+    assert.deepEqual(JSON.parse(String(init?.body)).input, { jobId });
+    return answer();
+  }, matchingLock);
   assert.equal(result.kind, 'ready');
-  assert.equal(previewPinStep(result.record, false, true, revision, digest), 'shown');
-  assert.equal(previewPinStep(result.record, false, true, revision, 'b'.repeat(64)), 'pin', 'a different digest must be replaced');
-  assert.equal(previewPinStep(result.record, false, true, revision, null), 'pin', 'unlocking at the same revision needs working paper');
-  assert.equal(previewPinStep(draft, false, true, revision), 'shown', 'without a lock read the last pin remains available');
+  assert.equal(previewPaperPin(draft, result, false)?.packet.digest, digest);
+  assert.deepEqual(await fetchPreviewPin(draft, revision, () => true, async () => answer(),
+    { accepted: true, digest: 'b'.repeat(64) }), { kind: 'changed' });
+  assert.equal(previewPaperPin(result.record, undefined, false), null, 'unlock requires a fresh working response');
+  assert.equal(previewPaperPin(draft, undefined, true), draft.pinnedPreview, 'an unavailable lock read can show the last pin');
 
   const unlocked = await fetchPreviewPin(result.record, revision, () => true, async (_url, init) => {
     assert.deepEqual(JSON.parse(String(init?.body)).input, { jobId }, 'explicitly asking for this revision would return its historical accepted packet');
     return packetAnswer(working);
-  }, true);
+  }, { accepted: false, digest: null });
   assert.equal(unlocked.kind, 'ready');
-  assert.equal(previewPinStep(unlocked.record, false, true, revision, null), 'shown');
+  assert.equal(previewPaperPin(result.record, unlocked, false)?.accepted, false);
+});
+
+test('digestless same-revision relock and unlock races cannot replace or display the last paper', async () => {
+  const record = pinSavedRevision(saved(4, 10), template);
+  const historical = record.pinnedPreview!.packet;
+  const dated: Packet = { ...historical, datedSchedule: [{ phaseId: 'site', name: 'Synthetic phase',
+    tasks: [{ taskId: 'site-layout', name: 'Synthetic layout', status: 'tentative', start: '2040-06-04', finish: '2040-06-04' }],
+  }] };
+  for (const expected of [{ accepted: false, digest: null }, { accepted: true, digest: null }]) {
+    let reply!: (response: Response) => void;
+    const waiting = new Promise<Response>((resolve) => { reply = resolve; });
+    const pending = fetchPreviewPin(record, 4, () => true, async (_url, init) => {
+      assert.deepEqual(JSON.parse(String(init?.body)).input, { jobId });
+      return waiting;
+    }, expected);
+    assert.equal(previewPaperPin(record, undefined, false), null, 'pending online read hides even an older unclassified pin');
+    reply(packetAnswer(expected.accepted ? dated : historical, { jobId, revision: 4, accepted: !expected.accepted }));
+    const changed = await pending;
+    assert.deepEqual(changed, { kind: 'changed' });
+    assert.equal(previewPaperPin(record, changed, false), null);
+    assert.equal(record.pinnedPreview?.accepted, undefined);
+    assert.deepEqual(record.pinnedPreview?.packet, historical);
+    const failed = await fetchPreviewPin(record, 4, () => true, async () => new Response('{}', { status: 503 }), expected);
+    assert.equal(previewPaperPin(record, failed, false), null);
+    const recovered = await fetchPreviewPin(record, 4, () => true, async () =>
+      packetAnswer(expected.accepted ? historical : dated, { jobId, revision: 4, accepted: expected.accepted }), expected);
+    assert.equal(recovered.kind, 'ready');
+    assert.equal(previewPaperPin(record, recovered, false)?.accepted, expected.accepted);
+    assert.equal(previewPaperPin(record, recovered, false)?.packet.datedSchedule !== undefined, !expected.accepted);
+  }
 });
 
 test('a pin from before the packet was versioned refreshes online and remains available offline', async () => {
@@ -139,17 +173,17 @@ test('a pin from before the packet was versioned refreshes online and remains av
   const { schema: _schema, ...oldPacket } = pin.packet;
   const old = { ...current, pinnedPreview: { ...pin, packet: oldPacket as Packet } };
 
-  assert.equal(previewPinStep(old, false, false), 'wait');
-  assert.equal(previewPinStep(old, true, true), 'wait');
-  assert.equal(previewPinStep(old, false, true), 'pin');
+  assert.equal(canFetchPreviewPin(old, false, false), false);
+  assert.equal(canFetchPreviewPin(old, true, true), false);
+  assert.equal(canFetchPreviewPin(old, false, true), true);
   assert.deepEqual(await fetchPreviewPin(old, 4, () => true, async () => { throw new TypeError('transport unavailable'); }), { kind: 'unavailable' });
   assert.deepEqual(old.pinnedPreview.packet, oldPacket);
   assert.equal(materials(old), 10);
 
   const result = await fetchPreviewPin(old, 4, () => true, async () => packetAnswer(pin.packet));
   assert.equal(result.kind, 'ready');
-  assert.deepEqual(result.record.pinnedPreview, pin);
-  assert.equal(previewPinStep(result.record, false, true), 'shown');
+  assert.deepEqual(result.record.pinnedPreview, { ...pin, accepted: false });
+  assert.equal(previewPaperPin(old, result, false)?.packet.schema, 'estimate-packet/v2');
 });
 
 test('a fetched packet is dropped if the record moves before its read completes', async () => {
@@ -165,7 +199,7 @@ test('a fetched packet is dropped if the record moves before its read completes'
   assert.deepEqual(await result, { kind: 'moved' });
   assert.equal(current.pinnedPreview?.revision, 4);
   assert.equal(materials(current), 10);
-  assert.equal(previewPinStep(current, false, true), 'pin', 'an eligible newer record can start its own read');
+  assert.equal(canFetchPreviewPin(current, false, true), true, 'an eligible newer record can start its own read');
 });
 
 test('without the API the last pin survives and a saved record without a pin stays empty', async () => {
@@ -187,11 +221,11 @@ test('an accepted revision behind the current job pins its own saved snapshot an
   const packet = buildPacket(accepted, 4, template);
   const called: unknown[] = [];
 
-  assert.equal(previewPinStep(working, false, true, 4), 'pin');
+  assert.equal(canFetchPreviewPin(working, false, true, 4), true);
   const result = await fetchPreviewPin(working, 4, () => true, async (url, init) => {
     called.push([url, JSON.parse(String(init?.body)).input]);
     return url === '/api/operations/preview.read'
-      ? packetAnswer(packet)
+      ? packetAnswer(packet, { jobId, revision: 4, accepted: true })
       : Response.json({ ok: true, operation: 'revision.read', result: { jobId, revision: 4, snapshot: accepted } });
   });
   assert.deepEqual(called, [
@@ -201,16 +235,16 @@ test('an accepted revision behind the current job pins its own saved snapshot an
   assert.equal(result.kind, 'ready');
   assert.equal(result.record.baseRevision, 5, 'pinning an older accepted packet does not replace the working revision');
   assert.deepEqual(result.record.snapshot, working.snapshot);
-  assert.deepEqual(result.record.pinnedPreview, { revision: 4, packet, snapshot: accepted });
-  assert.equal(previewPinStep(result.record, false, true, 4), 'shown');
-  assert.equal(previewPinStep(result.record, false, true), 'pin', 'unlock can pin the working revision again');
+  assert.deepEqual(result.record.pinnedPreview, { revision: 4, packet, snapshot: accepted, accepted: true });
+  assert.equal(previewPaperPin(working, result, false)?.revision, 4);
+  assert.equal(canFetchPreviewPin(result.record, false, true), true, 'unlock can pin the working revision again');
 });
 
 test('the API packet must identify the requested job and saved revision', async () => {
   const current = saved(5, 50);
   const packet = buildPacket(current.snapshot, 5, template);
   for (const wrong of [{ ...packet, jobId: 'SYN-WRONG-JOB' }, { ...packet, revision: 6 }]) {
-    const result = await fetchPreviewPin(current, 5, () => true, async () => packetAnswer(wrong, { jobId, revision: 5 }));
+    const result = await fetchPreviewPin(current, 5, () => true, async () => packetAnswer(wrong, { jobId, revision: 5, accepted: false }));
     assert.deepEqual(result, { kind: 'unavailable' });
   }
 });

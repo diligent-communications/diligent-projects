@@ -96,7 +96,7 @@ import {
 } from './catalog.ts';
 import { hashBytes, isDocumentId, isStorageId, maxDocumentIdLength, type ApplyResult, type JobStore, type StagedDocument } from './job-store.ts';
 import { checkEstimateGrouping, checkEstimateLock, estimateLockState, requireEstimateUnlocked } from './estimate-lock.ts';
-import { readAcceptedEstimatePacket } from './draws-operations.ts';
+import { readAcceptedEstimatePacket, readDatedProposalSchedule } from './draws-operations.ts';
 import { drawsStoreFor } from './draws-store.ts';
 import { billingStoreFor } from './billing-store.ts';
 
@@ -1470,7 +1470,8 @@ export const estimateOperations: readonly OperationDefinition[] = [
       const revision = (input.revision as number | undefined) ?? (lock.locked ? lock.acceptedRevision! : job.revision);
       const frozen = readAcceptedEstimatePacket(book, revision);
       const working = input.revision === undefined && !lock.locked;
-      const accepted = frozen ? !working : lock.history.some((event) => event.kind === 'accepted' && event.estimateRevision === revision);
+      const accepted = !working && (frozen !== null
+        || lock.history.some((event) => event.kind === 'accepted' && event.estimateRevision === revision));
       let packet;
       if (frozen && accepted) {
         packet = frozen.packet;
@@ -1479,7 +1480,9 @@ export const estimateOperations: readonly OperationDefinition[] = [
         requireDetails(found.snapshot, 'preview the proposal');
         const draft = requireDraft(found.snapshot);
         const { business, contract } = billingStoreFor(context.store).read().settings;
-        packet = buildPacket(found.snapshot, revision, findTemplate(draft.templateId), { business, contract });
+        const saved = buildPacket(found.snapshot, revision, findTemplate(draft.templateId), { business, contract });
+        const datedSchedule = working ? readDatedProposalSchedule(context.store, jobId) : undefined;
+        packet = datedSchedule === undefined ? saved : { ...saved, datedSchedule };
       }
       const signing = readContract(book, { acceptedRevision: accepted ? revision : null, packetDigest: packet.digest ?? null, locked: lock.locked });
       return {

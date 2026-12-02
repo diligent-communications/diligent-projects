@@ -298,11 +298,11 @@ export function pinSavedRevision(record: LocalRecord, template: EstimateTemplate
 }
 
 /** Store the local API's packet alongside the exact saved snapshot it describes. */
-export function pinFetchedRevision(record: LocalRecord, snapshot: JobSnapshot, packet: Packet): LocalRecord {
+export function pinFetchedRevision(record: LocalRecord, snapshot: JobSnapshot, packet: Packet, accepted: boolean): LocalRecord {
   return {
     ...record,
     localRevision: record.localRevision + 1,
-    pinnedPreview: structuredClone({ revision: packet.revision, snapshot, packet }),
+    pinnedPreview: structuredClone({ revision: packet.revision, snapshot, packet, accepted }),
   };
 }
 

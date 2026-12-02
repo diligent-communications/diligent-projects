@@ -230,6 +230,7 @@ test('all retained colours resolve to the before values, even with the opposite 
   const inactiveAmount = 'billing/billing.css | .draft-lines .draft-amount:has(.draft-amount-text):not(:focus-within) .cell-edit input | color';
   before[inactiveAmount] = [['transparent', 'transparent']];
   const jobFacts = 'ui/job.css | ';
+  before[jobFacts + '.packet-sheet .proposal-schedule-phase th | background'] = [['#d6d3d1', '#d6d3d1']];
   before[jobFacts + '.job-facts | background'] = [['#f6f8fa', '#151b23']];
   before[jobFacts + '.job-facts | border-block'] = [['0.0625rem solid #d1d9e0', '0.0625rem solid #3d444d']];
   before[jobFacts + '.job-fact | color'] = [['#59636e', '#9198a1']];

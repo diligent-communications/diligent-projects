@@ -107,6 +107,8 @@ export type PinnedPreview = {
   revision: number;
   snapshot: JobSnapshot;
   packet: Packet;
+  /** Older browser pins were saved without the operation's acceptance status. */
+  accepted?: boolean;
 };
 
 export type LocalRecord = {
