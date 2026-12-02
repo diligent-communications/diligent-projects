@@ -81,7 +81,7 @@ export function drawColumns(draws: readonly Draw[], selected: Draw | null, costP
 }
 
 /** On a phone: the line and its status on the left, and only the selected Draw's amount on the right. */
-export const drawNarrow = (drawId: string) => ({ main: 'item', side: drawColumnKey(drawId), sideWidth: 144 });
+export const drawNarrow = (drawId: string) => ({ main: 'item', side: drawColumnKey(drawId), sideWidth: 156 });
 
 export function editableDrawLineColumns(draw: Draw, costPlus: boolean): string[] {
   if (draw.status === 'issued') return [];

@@ -681,7 +681,6 @@ body:has(.shell-resize-overlay) { user-select: none; }
   .view-job-identity {
     display: flex;
     gap: var(--base-size-4);
-    color: var(--theme-text-muted);
     font-size: var(--base-text-size-xs);
     font-weight: var(--base-text-weight-normal);
   }
