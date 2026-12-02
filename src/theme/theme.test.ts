@@ -190,10 +190,6 @@ test('shell, paper and area colours resolve to the before values, even with the 
     // The transparent surfaces inherited these exact backgrounds before the fallback rules.
     before[key] = [['#ffffff', '#0d1117']];
   }
-  // The legacy Estimate sheet's heading and code colors were added after the recorded baseline.
-  before['ui/job.css | .estimate-screen .estimate-code | color'] = [['#0969da', '#4493f8']];
-  before['ui/job.css | .estimate-screen .estimate-band-total | color'] = [['#ffffff', '#ffffff']];
-  before['ui/job.css | .estimate-screen .row-band-category .band-title | color'] = [['#ffffff', '#ffffff']];
   // Draws now uses the shared column rule and intentionally adds a tint to the selected column.
   const grid = 'draws/draws.css | .draws-screen .sheet-grid [data-grid-host]';
   delete before[`${grid} .tabulator-row:not(.row-band-category):not(.row-message) .tabulator-cell.dg-col-suggested, .draws-screen .sheet-grid [data-grid-host] .tabulator-col.dg-col-suggested | border-left`];
