@@ -17,7 +17,7 @@ import {
 import { groupedTaxablePart, splitBilledGrossCents } from './line-tax.ts';
 import {
   checkedAdd, checkedSum, checkIssueDate, drawItemFields, DrawsError, formatMoney, localBusinessDate,
-  type Actor, type DrawBook, type DrawInvoiceLine, type DrawPacketSnapshot, type DrawPacketVersion, type PacketChangeOrder, type PacketCost,
+  type Actor, type DrawBook, type DrawInvoiceLine, type DrawItemFields, type DrawPacketSnapshot, type DrawPacketVersion, type PacketChangeOrder, type PacketCost,
   type DrawAuthorization, type FinalBilling, type PacketCostPlusLine, type PacketGroup, type ScheduleValueRow,
 } from './model.ts';
 import { freezeDrawPaper, scheduleScope, scheduleValues } from './packet-values.ts';
@@ -194,6 +194,12 @@ export function packetChangeOrderLabel(order: Pick<PacketChangeOrder, 'number' |
   return `CO ${order.number} · ${order.description}`;
 }
 
+function invoiceDescription(line: DrawItemFields & { label: string }, grouped = false): string {
+  if (!line.itemName) return line.label;
+  const item = [line.itemCode, line.itemName].filter(Boolean).join(' - ');
+  return `${item} — ${grouped ? line.itemName : line.label}`;
+}
+
 function invoiceLinesForPacket(packet: Pick<DrawPacketView, 'groups' | 'contingency' | 'taxRateBps'> &
     Pick<PacketVersion2, 'costPlus' | 'changeOrders'>, book: DrawBook): DrawInvoiceLine[] {
   const { groups, costPlus, changeOrders, contingency, taxRateBps } = packet;
@@ -201,10 +207,10 @@ function invoiceLinesForPacket(packet: Pick<DrawPacketView, 'groups' | 'continge
   const rows = [
     ...groups.flatMap((group) => group.lines.map((line) => {
       const source = groupedRows.get(line.lineId);
-      return { ...line, description: line.label, taxableGross: source ? groupedTaxablePart(source, line.priorCents, line.currentCents) : undefined };
+      return { ...line, description: invoiceDescription(line, !!source), taxableGross: source ? groupedTaxablePart(source, line.priorCents, line.currentCents) : undefined };
     })),
-    ...(costPlus ?? []).map((line) => ({ ...line, description: line.label })),
-    ...changeOrders.map((order) => ({ ...order, lineId: order.changeOrderId, description: packetChangeOrderLabel(order) })),
+    ...(costPlus ?? []).map((line) => ({ ...line, description: invoiceDescription(line) })),
+    ...changeOrders.map((order) => ({ ...order, lineId: order.changeOrderId })),
     ...contingency.rows.map((row) => ({ ...row, lineId: `contingency:${row.rowId}`, currentCents: row.amountCents })),
   ];
   return rows.filter((row) => row.currentCents > 0).map((row) => {

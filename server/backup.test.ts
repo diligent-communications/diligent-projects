@@ -173,7 +173,7 @@ test('a used install archives and restores every store and issued fingerprint wi
   const manifest = ok<BackupManifest>(answer);
   assert.equal(manifest.schema, 'projects-backup/v1');
   assert.deepEqual(manifest.leftOut, excluded);
-  assert.deepEqual(manifest.counts, { jobs: 2, schedules: 1, drawBooks: 1, invoices: 2, customers: 1, files: 9 });
+  assert.deepEqual(manifest.counts, { jobs: 2, schedules: 1, drawBooks: 1, invoices: 2, customers: 1, files: 13 });
   const expected = [...before].filter(([path]) => !excluded.includes(path)).sort(([a], [b]) => a < b ? -1 : 1);
   assert.deepEqual(manifest.entries, expected.map(([path, bytes]) => ({ path, byteLength: bytes.length, sha256: digest(bytes) })));
   assert.equal(manifest.totalBytes, expected.reduce((sum, [, bytes]) => sum + bytes.length, 0));
@@ -192,7 +192,8 @@ test('a used install archives and restores every store and issued fingerprint wi
   const reads: Array<[string, Record<string, unknown>?]> = [
     ['job.list'], ['schedule.read', { jobId }], ['draws.get_book', { jobId }], ['draws.reprint_packet', { jobId, drawId }], ['paper.draw', { jobId, drawId, preview: true }],
     ['billing.get_settings'], ['billing.list_customers'], ['billing.list_invoices'], ['billing.reprint_invoice', { invoiceId: voidId }],
-    ['billing.reprint_invoice', { invoiceId: invoice.invoiceId }], ['billing.read_logo'], ['theme.list'], ['documents.wording_status'],
+    ['billing.reprint_invoice', { invoiceId: invoice.invoiceId }], ['paper.invoice', { invoiceId: voidId, preview: true }],
+    ['billing.read_logo'], ['theme.list'], ['documents.wording_status'],
     ['documents.read_wording', { paper: 'waiver.conditional_progress' }], ['draws.read_bill_document', { jobId, billId }],
     ['contract.read_signed_copy', { jobId }], ['preview.read', { jobId }], ['theme.get', { id: theme.id }],
   ];

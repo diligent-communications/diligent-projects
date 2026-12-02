@@ -2,7 +2,10 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import type { jsPDF } from 'jspdf';
+import { invoiceTotals, verifyFace } from '../src/billing/engine.ts';
+import { billingIdPattern } from '../src/billing/model.ts';
 import { drawPaper, drawPaperFileName, drawPaperIdentity } from '../src/documents/draw-paper.ts';
+import { invoicePaper, invoicePaperFileName, invoicePaperIdentity } from '../src/documents/invoice-paper.ts';
 import { letterheadCheck, letterheadFileName, letterheadIdentity } from '../src/documents/paper-layouts.ts';
 import type { DrawPaperFile, KeptDrawPaper, PaperDescription, PaperFile, PaperIdentity } from '../src/documents/paper.ts';
 import { messageForCode } from '../src/draws/model.ts';
@@ -27,8 +30,16 @@ export function paperProfile(store: JobStore) {
 
 /** Publish and read the file and its preview before a Draw or a void can refer to them. */
 export function keepDrawPaper(directory: string, preview: PaperDescription, invoiceId: string, fileName: string, at: string): KeptDrawPaper {
+  return keepPaper(directory, preview, invoiceId, fileName, at, drawPaperIdentity(preview), 'Draw packet');
+}
+
+export function keepInvoicePaper(directory: string, preview: PaperDescription, invoiceId: string, number: string, at: string): KeptDrawPaper {
+  return keepPaper(directory, preview, invoiceId, invoicePaperFileName(number), at, invoicePaperIdentity(preview), 'invoice');
+}
+
+function keepPaper(directory: string, preview: PaperDescription, invoiceId: string, fileName: string, at: string,
+  identity: PaperIdentity, label: string): KeptDrawPaper {
   try {
-    const identity = drawPaperIdentity(preview);
     identity.id = createHash('sha256').update(`${invoiceId}:${identity.id}`).digest('hex').slice(0, 32).toUpperCase();
     const rendered = renderFile(preview, fileName, identity);
     const files = paperStore(directory);
@@ -38,7 +49,7 @@ export function keepDrawPaper(directory: string, preview: PaperDescription, invo
     return reference;
   } catch (error) {
     const reason = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : 'paper_write_failed';
-    throw new OperationFailure('paper_not_saved', 'The Draw packet PDF could not be saved and verified. Nothing was issued or voided.', { reason });
+    throw new OperationFailure('paper_not_saved', `The ${label} PDF could not be saved and verified. Nothing was issued or voided.`, { reason });
   }
 }
 
@@ -74,6 +85,49 @@ export const paperWorkflow: Workflow = {
       const { business, logo } = paperProfile(store);
       const paper = letterheadCheck(business, logo);
       return renderFile(paper, letterheadFileName, letterheadIdentity(paper));
+    },
+  }, {
+    name: 'paper.invoice', tool: 'paper_invoice', title: 'Read an invoice PDF',
+    description: 'Return a saved standalone invoice PDF or a current invoice preview. Earlier issued invoices without a kept or preview layout return paper_not_kept.',
+    access: 'read', revisioned: false, idempotent: true, destructive: false,
+    subject: 'Invoice', app: 'Invoices → Preview → Download PDF', appRoutes: [],
+    input: { properties: {
+      invoiceId: { type: 'string', pattern: billingIdPattern.source, description: 'Invoice ID from the Billing register.' },
+      preview: { type: 'boolean', description: 'Include the layout source for the app preview.' },
+    }, required: ['invoiceId'], additionalProperties: false },
+    run({ store }, input): DrawPaperFile {
+      const { invoiceId, preview } = input as { invoiceId: string; preview?: boolean };
+      const database = billingStoreFor(store).read();
+      const invoice = ownValue(database.invoices, invoiceId);
+      if (!invoice) throw new OperationFailure('unknown_invoice', 'This invoice could not be found.', { invoiceId });
+      let paper: PaperDescription;
+      if (invoice.issue) {
+        const { face, digest } = invoice.issue;
+        if (!verifyFace(face, digest)) throw new OperationFailure('invoice_face_mismatch', 'The stored invoice face does not match its digest.', { invoiceId });
+        if (invoice.issue.paper) {
+          const reference = invoice.status === 'void' ? invoice.void?.paper : invoice.issue.paper;
+          if (!reference) throw new OperationFailure('paper_file_damaged', 'The kept void invoice PDF is missing.', { invoiceId });
+          const files = paperStore(store.directory);
+          const file = files.read(reference.sha256);
+          return preview ? { ...file, preview: files.readPreview(reference) } : file;
+        }
+        if (invoice.kind !== 'draw' || invoice.issue.invoiceLayout !== 1) {
+          throw new OperationFailure('paper_not_kept', 'This issued invoice has no kept PDF.', { invoiceId });
+        }
+        paper = invoicePaper(face, invoice.status === 'void');
+      } else {
+        const { draft } = invoice;
+        const customer = draft.customerId ? ownValue(database.customers, draft.customerId) : null;
+        const job = draft.jobId ? store.readJob(draft.jobId)?.snapshot : null;
+        const replaced = invoice.replacesInvoiceId ? ownValue(database.invoices, invoice.replacesInvoiceId) : null;
+        paper = invoicePaper({
+          kind: invoice.kind, number: null, issueDate: null, billTo: customer ?? null, seller: database.settings.business,
+          job: draft.jobId ? { jobId: draft.jobId, siteLabel: job?.siteLabel ?? '' } : null,
+          lines: draft.lines, memo: draft.memo, ...invoiceTotals(draft), replacesNumber: replaced?.number ?? null,
+        });
+      }
+      const file = renderFile(paper, invoicePaperFileName(invoice.number), invoicePaperIdentity(paper));
+      return preview ? { ...file, preview: paper } : file;
     },
   }, {
     name: 'paper.draw', tool: 'paper_draw', title: 'Read a Draw packet PDF',

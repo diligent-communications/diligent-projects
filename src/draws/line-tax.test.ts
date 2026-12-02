@@ -253,7 +253,7 @@ test('invoice uses four billed packet rows in Schedule of Values order with uniq
   assert.deepEqual(face.lines, [
     { lineId: 'ln-grading', description: 'Grading', amountCents: 20_000, taxable: true },
     { lineId: 'ln-walls', description: 'Wall framing', amountCents: 10_000, taxable: true },
-    { lineId: 'test-co', description: 'CO 1 · Extra work', amountCents: 10_825 },
+    { lineId: 'test-co', description: 'Extra work', amountCents: 10_825 },
     { lineId: 'contingency:ln-grading', description: 'Extra parts', amountCents: 5_000, taxable: true },
   ]);
   assert.equal(face.subtotalCents, packet.invoiceCharges?.reduce((sum, row) => sum + row.amountCents, 0));

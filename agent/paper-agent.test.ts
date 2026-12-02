@@ -21,6 +21,8 @@ import type { DrawPaperFile, PaperFile } from '../src/documents/paper.ts';
 import { backupManifest } from '../server/backup.ts';
 import { framePaper } from '../src/documents/paper-frame.ts';
 import { verifyPacket } from '../src/draws/packet.ts';
+import { billingStoreFor } from '../server/billing-store.ts';
+import { verifyFace } from '../src/billing/engine.ts';
 
 const run = promisify(execFile);
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -86,6 +88,91 @@ test('paper.letterhead is an input-free read with byte-identical CLI and MCP dow
   await assert.rejects(run(process.execPath, [...args, '--out', path], { cwd: root }), /refuses to overwrite/);
   assert.deepEqual(await readFile(path), bytes);
   assert.deepEqual((await readdir(directory)).filter((item) => item !== 'sample.pdf'), before);
+});
+
+test('standalone invoice issue keeps a verified PDF, with CLI, MCP, VOID and legacy reads', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'projects-invoice-paper-'));
+  const store = createJobStore(directory);
+  const actor = { kind: 'agent' } as const;
+  const now = () => '2041-04-07T12:00:00.000Z';
+  const call = (name: string, input: Record<string, unknown>) => runOperation(store, name, input, actor, now);
+  const server = createServer((request, response) => {
+    void handleApi(store, request, response).catch((error: Error) => response.writeHead(500).end(error.message));
+  });
+  const client = new Client({ name: 'invoice-paper-test', version: '0.0.0' });
+  t.after(async () => {
+    await client.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(directory, { recursive: true, force: true });
+  });
+  result(call('billing.update_settings', { baseRevision: 1, requestId: 'seller', business: sampleBusiness }));
+  result(call('billing.create_customer', { requestId: 'customer', customerId: 'buyer', name: 'Training Buyer', billingAddress: '1 Initial Example Road' }));
+  const input = { invoiceId: 'synthetic-sale' };
+  result(call('billing.create_invoice', { ...input, requestId: 'draft', customerId: 'buyer' }));
+  result(call('billing.put_invoice_line', { ...input, baseRevision: 1, requestId: 'line-a', line: { lineId: 'a', description: 'Training panel', amountCents: 60_000 } }));
+  result(call('billing.put_invoice_line', { ...input, baseRevision: 2, requestId: 'line-b', line: { lineId: 'b', description: 'Training layout', amountCents: 40_000 } }));
+  const draft = result<DrawPaperFile>(call('paper.invoice', { ...input, preview: true }));
+  assert.equal(draft.preview?.invoice?.totals.total, 'Withheld until the tax rate is entered');
+  assert.ok(!(await readdir(directory)).includes('paper'));
+  result(call('billing.update_invoice', { ...input, baseRevision: 3, requestId: 'rate', changes: { taxRateBps: 825 } }));
+  const issuance = { ...input, baseRevision: 4, requestId: 'issue', issueDate: '2041-04-07' };
+  const obstruction = join(directory, 'paper');
+  await writeFile(obstruction, 'Synthetic obstruction');
+  const failed = call('billing.issue_invoice', issuance);
+  assert.equal(httpStatus(failed), 503);
+  assert.ok(!failed.ok && failed.error.code === 'paper_not_saved');
+  const billing = billingStoreFor(store);
+  assert.deepEqual([billing.read().invoices[input.invoiceId]?.status, billing.read().settings.nextNumber], ['draft', 1]);
+  await rm(obstruction);
+  result(call('billing.issue_invoice', issuance));
+  const kept = result<PaperFile>(call('paper.invoice', input));
+  const issued = billing.read().invoices[input.invoiceId]!.issue!;
+  assert.equal(kept.sha256, issued.paper?.sha256);
+  assert.ok(verifyFace(issued.face, issued.digest));
+  assert.equal(issued.face.totalCents, 108_250);
+  assert.notEqual(kept.sha256, draft.sha256);
+  result(call('billing.update_settings', { baseRevision: 2, requestId: 'new-seller', business: { ...sampleBusiness, name: 'Later Training Shop' } }));
+  result(call('billing.update_customer', { customerId: 'buyer', baseRevision: 1, requestId: 'new-address', changes: { billingAddress: '2 Later Example Road' } }));
+  assert.deepEqual(result(call('paper.invoice', input)), kept);
+
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const api = `http://127.0.0.1:${address.port}`;
+  const path = join(directory, 'standalone.pdf');
+  const cli = await run(process.execPath, ['--experimental-strip-types', 'agent/projects.ts', 'paper.invoice', '--api', api,
+    '--invoiceId', input.invoiceId, '--out', path], { cwd: root });
+  assert.equal(result<PaperFile>(JSON.parse(cli.stdout)).sha256, kept.sha256);
+  assert.equal(hash(await readFile(path)), kept.sha256);
+  await client.connect(new StdioClientTransport({ command: process.execPath, cwd: root, stderr: 'pipe',
+    args: ['--experimental-strip-types', 'agent/mcp-server.ts', '--api', api] }));
+  const mcp = await client.callTool({ name: 'paper_invoice', arguments: input });
+  assert.deepEqual(result(mcp.structuredContent as OperationAnswer), kept);
+
+  result(call('billing.void_invoice', { ...input, baseRevision: 5, requestId: 'void', reason: 'Synthetic correction' }));
+  const voided = result<DrawPaperFile>(call('paper.invoice', { ...input, preview: true }));
+  assert.notEqual(voided.sha256, kept.sha256);
+  assert.equal(voided.preview?.mark, 'VOID');
+  assert.equal(result<PaperFile>(call('paper.invoice', input)).sha256, voided.sha256);
+  for (const file of [kept, voided]) {
+    assert.ok(backupManifest(directory, now()).entries.some(({ path, sha256 }) => path === `paper/${file.sha256}/file.pdf` && sha256 === file.sha256));
+  }
+
+  billing.write({ requestId: 'seed-legacy', contentHash: 'seed-legacy', meta: { actor, at: now(), operation: 'seed' } }, (database) => {
+    const legacy = structuredClone(database.invoices[input.invoiceId]!);
+    legacy.invoiceId = 'legacy';
+    legacy.status = 'issued';
+    legacy.void = null;
+    delete legacy.issue!.paper;
+    database.invoices.legacy = legacy;
+    return { subject: 'invoice:legacy', revision: legacy.revision, data: null };
+  });
+  const legacy = call('paper.invoice', { invoiceId: 'legacy' });
+  assert.ok(!legacy.ok && legacy.error.code === 'paper_not_kept');
+  const oldFace = result<{ face: typeof issued.face; digest: string }>(call('billing.reprint_invoice', { invoiceId: 'legacy' }));
+  assert.deepEqual(oldFace.face, issued.face);
+  assert.ok(verifyFace(oldFace.face, oldFace.digest));
 });
 
 test('paper.draw exports previews and kept Draw PDFs through HTTP, CLI and MCP, and refuses a legacy issue', async (t) => {

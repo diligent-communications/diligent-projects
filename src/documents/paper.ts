@@ -57,6 +57,20 @@ export type PaperDescription = {
   mark?: 'DRAFT' | 'VOID' | 'SAMPLE';
   blocks: readonly PaperBlock[];
   sections?: readonly PaperSection[];
+  invoice?: PaperInvoice;
+};
+
+export type PaperInvoice = {
+  number: string | null;
+  date: string;
+  sellerLines: readonly string[];
+  customer?: { name: string; details: readonly string[] };
+  project?: { name: string; details: readonly string[] };
+  rows: readonly { description: string; amount: string; taxable: boolean }[];
+  totals: { subtotal: string; taxLabel: string; tax: string; total: string };
+  taxable: boolean;
+  memo: string;
+  replaces?: string;
 };
 
 export type PaperIdentity = { creationDate: string; id: string };

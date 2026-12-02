@@ -608,10 +608,124 @@ function frameSections(paper: PaperDescription, width: number, height: number) {
   return pages;
 }
 
+function frameInvoice(paper: PaperDescription, width: number, height: number) {
+  const invoice = paper.invoice!;
+  const left = 48;
+  const right = width - left;
+  const amount = right - 20;
+  const bottom = height - 47;
+  const span = right - left;
+  const heading = invoice.number ? 'INVOICE' : 'DRAFT INVOICE';
+  const name = paper.letterhead.name;
+  const pages: PaperCommand[][] = [];
+  let page: PaperCommand[] = [];
+  let y = 0;
+
+  function band() {
+    page.push({ kind: 'fill', x: left, y, width: span, height: 20, ink: 'band' },
+      text('Description', left + 6, y + 14, 8.5, 'bold', 'muted'), text('Amount', amount, y + 14, 8.5, 'bold', 'muted', true));
+    y += 26;
+  }
+
+  function nextPage(withRows: boolean) {
+    page = [];
+    pages.push(page);
+    if (paper.mark) {
+      const markWidth = measure(paper.mark, 110, 'bold');
+      page.push(text(paper.mark, (width - markWidth * 0.866) / 2, (height + markWidth * 0.5) / 2, 110, 'bold', 'mark', false, 30));
+    }
+    if (pages.length > 1) {
+      const continued = `${heading}${invoice.number ? ` ${invoice.number}` : ''} (continued)`;
+      page.push(text(name, left, 62, fit(name, span * 0.44, 12, 'bold'), 'bold'),
+        text(continued, right, 62, fit(continued, span * 0.54, 12, 'bold'), 'bold', 'dark', true));
+      y = 82;
+    } else {
+      page.push(text(name, left, 62, fit(name, span * 0.59, 16, 'bold'), 'bold'), text(heading, right, 66, 22, 'bold', 'dark', true));
+      const seller = invoice.sellerLines.flatMap((line) => wrappedText(line, span * 0.56, 9));
+      seller.forEach((line, i) => page.push(text(line, left, 78 + i * 12, 9, 'plain', 'muted')));
+      for (const [i, [label, value]] of [['Invoice no.', invoice.number ?? 'Assigned when issued'], ['Issue date', invoice.date]].entries()) {
+        page.push(text(label!, right - 112, 86 + i * 13, 9, 'plain', 'muted', true),
+          text(value!, right, 86 + i * 13, fit(value!, 109, 9.5, 'bold'), 'bold', 'dark', true));
+      }
+      const ruleY = Math.max(128, 90 + Math.max(0, seller.length - 1) * 12);
+      const top = ruleY + (invoice.number ? 0 : 18);
+      if (!invoice.number) page.push(text('DRAFT - not issued. This is not a request for payment.', left, ruleY, 10, 'bold'));
+      page.push({ ...rule(left, top, span), weight: 0.75, ink: 'rule' });
+      let last = top + 32;
+      for (const [label, party, x] of [['BILL TO', invoice.customer, left], ['PROJECT', invoice.project, 330]] as const) {
+        if (!party && label === 'PROJECT') continue;
+        const max = label === 'PROJECT' ? right - x : 258;
+        page.push(text(label, x, top + 18, 8, 'bold', 'muted'));
+        if (!party) continue;
+        page.push(text(party.name, x, top + 32, fit(party.name, max, 9.5, 'bold'), 'bold'));
+        const details = party.details.flatMap((line) => wrappedText(line, max, 9.5));
+        details.forEach((line, i) => page.push(text(line, x, top + 44.5 + i * 12.5, 9.5)));
+        last = Math.max(last, top + 32 + details.length * 12.5);
+      }
+      y = last + 14.5;
+    }
+    if (withRows) band();
+  }
+
+  nextPage(true);
+  for (const row of invoice.rows) {
+    const description = wrappedText(row.description, span - 126, 9.5);
+    let start = 0;
+    while (start < description.length) {
+      const room = Math.floor((bottom - y - 27.5) / 12.5) + 1;
+      if (room < 1) { nextPage(true); continue; }
+      const chunk = description.slice(start, start + room);
+      chunk.forEach((line, i) => page.push(text(line, left + 6, y + 12 + i * 12.5, 9.5)));
+      if (start === 0) {
+        page.push(text(row.amount, amount, y + 12, fit(row.amount, 102, 9.5, 'plain'), 'plain', 'dark', true));
+        if (row.taxable) page.push(text('T', right - 13, y + 12, 9.5));
+      }
+      start += chunk.length;
+      y += 27.5 + (chunk.length - 1) * 12.5;
+      page.push({ ...rule(left, y, span), ink: 'rule' });
+      if (start < description.length) nextPage(true);
+    }
+  }
+
+  if (y + (invoice.taxable ? 72 : 57) > bottom) nextPage(false);
+  const { totals } = invoice;
+  function totalRow(label: string, value: string, baseline: number, size: number, face: 'plain' | 'bold') {
+    const labelRight = Math.min(amount - 54, amount - measure(value, size, face) - 14);
+    page.push(text(label, labelRight, baseline, size, face, face === 'bold' ? 'dark' : 'muted', true),
+      text(value, amount, baseline, size, face, 'dark', true));
+  }
+  totalRow('Subtotal', totals.subtotal, y + 18, 9.5, 'plain');
+  totalRow(totals.taxLabel, totals.tax, y + 32.5, 9.5, 'plain');
+  page.push({ ...rule(264, y + 43, right - 264), weight: 0.75, ink: 'rule' });
+  totalRow('This invoice', totals.total, y + 55, 12, 'bold');
+  if (invoice.taxable) page.push(text('T = taxable line. Line amounts are before tax.', left, y + 72, 8, 'plain', 'muted'));
+  y += invoice.taxable ? 72 : 55;
+
+  if (invoice.memo.trim()) {
+    if (y + 36 > bottom) nextPage(false);
+    y += 23;
+    page.push(text('NOTES', left, y, 8, 'bold', 'muted'));
+    for (const line of wrappedText(invoice.memo.trim(), span, 9.5)) {
+      if (y + 12.5 > bottom) nextPage(false);
+      y += 12.5;
+      page.push(text(line, left, y, 9.5));
+    }
+  }
+  if (invoice.replaces) {
+    if (y + 20 > bottom) nextPage(false);
+    page.push(text(invoice.replaces, left, y + 20, 8, 'plain', 'muted'));
+  }
+  for (const [index, current] of pages.entries()) {
+    current.push(text(`${paper.title} · Page ${index + 1} of ${pages.length}`, right - 4, height - 26, 8, 'plain', 'muted', true));
+  }
+  return pages;
+}
+
 /** Lay out the fixed pages once. The visual preview and the writer consume the same positioned words and rules. */
 export function framePaper(paper: PaperDescription) {
   const wide = paper.page.direction === 'wide';
   const [width, height] = wide ? [792, 612] : [612, 792];
+  if (paper.invoice) return { width, height, pages: frameInvoice(paper, width, height) };
   if (paper.sections) return { width, height, pages: frameSections(paper, width, height) };
   const contentWidth = width - margin * 2;
   const header = makeLetterhead(paper, width);

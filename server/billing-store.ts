@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { defaultContract } from '../src/billing/contract-wording.ts';
 import { BillingError, defaultNextNumber, defaultPrefix, invoiceNumberText, type Actor, type BillingSettings, type Business, type BusinessSigner, type Customer, type Invoice } from '../src/billing/model.ts';
 import { defaultWaivers } from '../src/billing/waiver.ts';
+import type { KeptDrawPaper } from '../src/documents/paper.ts';
 import { sampleWordingNotice, type PaperEntry } from '../src/documents/wording.ts';
 import { createWordingStore, type WordingStore } from './documents-store.ts';
 import { ownTable, ownValue } from './draws-store.ts';
@@ -36,11 +37,16 @@ type LegacySettings = Omit<StoredSettings, 'business' | 'logo'> & {
 
 export type BillingJournalEntry = { operation: string; payloadHash: string; subject: string; revision: number; data: unknown };
 
+export type StoredInvoice = Invoice & {
+  issue: (NonNullable<Invoice['issue']> & { paper?: KeptDrawPaper; invoiceLayout?: 1 }) | null;
+  void: (NonNullable<Invoice['void']> & { paper?: KeptDrawPaper }) | null;
+};
+
 export type BillingDatabase = {
   schema: 'billing-store/v1';
   settings: StoredSettings;
   customers: Record<string, Customer>;
-  invoices: Record<string, Invoice>;
+  invoices: Record<string, StoredInvoice>;
   requests: Record<string, BillingJournalEntry>;
   history: BillingHistoryEntry[];
 };
