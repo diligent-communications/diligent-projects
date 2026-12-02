@@ -316,6 +316,7 @@ Load a `wording-pack/v1` pack with a source and at least one named paper or list
 | Catalog name | Access | App action | HTTP route | CLI | MCP tool |
 | --- | --- | --- | --- | --- | --- |
 | Shell layout (not an action on saved data) | device only | Resize, reset or collapse the sidebar, and resize, reset or toggle the helper | none | none | none |
+| Sheet view (not an action on saved data) | device only | Save view and Reset layout | none | none | none |
 
 ## Adding a workflow
 

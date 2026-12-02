@@ -44,12 +44,12 @@ function stylesheets(dir = new URL('../', import.meta.url), prefix = ''): string
   });
 }
 
-test('no raw colour outside the two token files: every other rule names a token', () => {
+test('no raw colour outside the token and theme files: every other rule names a token', () => {
   const files = stylesheets();
   assert.ok(files.includes('ui/job.css') && files.includes('schedule/schedule.css') && files.includes('draws/draws.css') && files.includes('billing/billing.css'), 'the four area stylesheets are read');
   const raw = /#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch)\(|:\s*(?:[^;{}]*\s)?(?:white|black)\s*(?:;|\}|!)/;
   for (const file of files) {
-    if (file === 'design/tokens.css' || file === 'design/projects.css') continue;
+    if (file === 'design/tokens.css' || file === 'design/projects.css' || file === 'theme/theme.css') continue;
     const css = withoutComments(unix(readFileSync(new URL(`../${file}`, import.meta.url), 'utf8')));
     const hit = css.split('\n').find((line) => raw.test(line));
     assert.equal(hit, undefined, `${file} holds a raw colour: ${hit?.trim()}`);
@@ -128,7 +128,7 @@ test('each tone: its status word on its tint reads at 4.5 to 1 or better, in lig
     assert.ok(disabledRatio >= 4.5, `${theme} disabled button: ${disabledRatio.toFixed(2)} to 1`);
   }
   const ui = withoutComments(read('ui.css'));
-  assert.match(ui, /\.button:disabled \{[^}]*background: var\(--bgColor-muted\);[^}]*color: var\(--fgColor-muted\);[^}]*\}/);
+  assert.match(ui, /\.button:disabled \{[^}]*background: var\(--theme-fill-muted\);[^}]*color: var\(--theme-text-muted\);[^}]*\}/);
   assert.doesNotMatch(ui, /\.button:disabled \{[^}]*opacity:/);
 });
 
