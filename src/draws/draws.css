@@ -2,8 +2,8 @@
  * Draws. The sheet is the shared grid (src/design/sheet.css), the header is the shell's one line and the Draw
  * Helper is the shell's helper pane (src/design/ui.css). What is left here: the page width, the sheet's few Draws
  * rules, the alert strips under the header, the issue box under the sheet, vendor bills and the Draw packet.
- * Screen rules are scoped under .draws-screen, so nothing here reaches another screen. The one rule outside it
- * lifts this page's width cap.
+ * Screen rules are scoped under .draws-screen. The page width and Draws header facts use their own hooks in
+ * the shared shell.
  */
 
 /* The page's full width beside the sidebar, with the shell's 16 px gutter, as Estimate. */
@@ -75,7 +75,8 @@
   padding-right: var(--base-size-4);
 }
 
-.draws-screen .sheet-grid [data-grid-host] .tabulator-row:is(.row-band-category, .row-message) .col-rule-before {
+.draws-screen .sheet-grid [data-grid-host] .row-band-category .col-rule-before,
+.draws-screen .sheet-grid [data-grid-host] .row-message .col-rule-before {
   border-left-color: transparent;
 }
 
@@ -86,10 +87,8 @@
   white-space: nowrap;
 }
 
-.draws-head-facts strong { color: var(--theme-text); }
-
 @media (min-width: 601px) {
-  .view-meta:has(> .draws-head-facts) > span:first-child,
+  .view-meta:has(> .draws-head-facts) > span:first-child:not(.draws-head-facts),
   .view-meta:has(> .draws-head-facts) > .view-select {
     flex: 0 1 auto;
     min-width: 0;
@@ -97,7 +96,7 @@
     text-overflow: ellipsis;
   }
 
-  .view-meta:has(> .draws-head-facts) > span:first-child { flex-shrink: 3; }
+  .view-meta:has(> .draws-head-facts) > span:first-child:not(.draws-head-facts) { flex-shrink: 3; }
 }
 
 .draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-header .draw-amount-column .tabulator-col-title {
@@ -110,12 +109,12 @@
   color: var(--fgColor-accent);
 }
 
-.draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-row:not(.row-band-category, .row-message) .is-selected-draw {
-  background: linear-gradient(var(--bgColor-accent-muted), var(--bgColor-accent-muted)),
-    linear-gradient(var(--tone-fill, transparent), var(--tone-fill, transparent)), var(--bgColor-default);
+.draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-row:not(.row-band-category):not(.row-message) .is-selected-draw {
+  --draw-selection-tint: color-mix(in srgb, var(--fgColor-accent) 11%, transparent);
+  background: linear-gradient(var(--draw-selection-tint), var(--draw-selection-tint)), linear-gradient(var(--tone-fill, transparent), var(--tone-fill, transparent)), var(--bgColor-default);
 }
 
-.draws-screen .sheet-grid [data-grid-host] :is(.tabulator-col, .tabulator-cell).is-later-draw,
+.draws-screen .sheet-grid [data-grid-host] .is-later-draw,
 .draws-screen .sheet-grid .draw-zero {
   color: var(--fgColor-muted);
 }

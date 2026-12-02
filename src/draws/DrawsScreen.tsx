@@ -673,7 +673,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         title="Draws"
         meta={
           <>
-            <span className="draws-head-facts">
+            <span className="draws-head-facts head-figure">
               <span>{costPlusJob ? 'Estimate' : 'Contract'} <strong className="money">{sheetMoney(summary.contractCents)}</strong></span>
               <span>Billed <strong className="money">{sheetMoney(summary.billedCents)}</strong>{billedPercent === null ? '' : ` (${billedPercent}%)`}</span>
               <span>Left <strong className="money">{sheetMoney(summary.leftCents)}</strong></span>
