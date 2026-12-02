@@ -180,6 +180,25 @@ test('Documents rows show unloaded, loaded and sample summaries without wording 
   assert.doesNotMatch(html, /<textarea/);
 });
 
+test('the shared settings row exposes its optional control kind and keeps its label and description', async () => {
+  const { SettingsRow } = await load<typeof import('../shell/SettingsRow.tsx')>('/src/shell/SettingsRow.tsx');
+  for (const kind of [undefined, 'number', 'short-text', 'long-text', 'select', 'switch'] as const) {
+    const html = renderToStaticMarkup(createElement(SettingsRow, {
+      id: 'sample', title: 'Sample setting', description: 'Sample description.',
+      inputId: 'sample-control', kind,
+      children: kind === 'select'
+        ? createElement('select', { id: 'sample-control' },
+          createElement('option', null, 'Short'), createElement('option', null, 'A longer option'))
+        : createElement('input', { id: 'sample-control' }),
+    }));
+    assert.match(html, /<label for="sample-control">Sample setting<\/label>/);
+    assert.match(html, /id="setting-sample-description">Sample description\.<\/span>/);
+    assert.match(html, /id="sample-control"/);
+    if (kind) assert.ok(html.includes(`data-control-kind="${kind}"`));
+    else assert.doesNotMatch(html, /data-control-kind/);
+  }
+});
+
 test('a settings refusal and Revert belong to the affected row only', async () => {
   const { SettingsRow } = await load<typeof import('../shell/SettingsRow.tsx')>('/src/shell/SettingsRow.tsx');
   const html = renderToStaticMarkup(createElement(Fragment, null,
@@ -193,5 +212,6 @@ test('a settings refusal and Revert belong to the affected row only', async () =
   ));
   const [refusedRow, otherRow] = html.split('data-setting="nextNumber"');
   assert.match(refusedRow!, /data-setting="prefix".*id="setting-prefix-error" role="alert".*>Revert<\/button>/);
+  assert.match(refusedRow!, /class="settings-control">BAD PREFIX<\/div><div class="settings-refusal">/);
   assert.doesNotMatch(otherRow!, /role="alert"|Revert/);
 });
