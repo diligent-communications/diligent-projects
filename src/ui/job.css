@@ -882,7 +882,7 @@
 }
 
 .estimate-helper-name:not(:focus-within) input {
-  color: transparent;
+  opacity: 0;
 }
 
 .estimate-helper-name .cell-edit {

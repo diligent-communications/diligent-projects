@@ -347,7 +347,7 @@ test('the Draw heading carries the invoice number and the picker carries the Dra
   const numbers = drawNumbers([issued, reopened, draft]);
   assert.equal(drawPickerLabel(issued, numbers.get('d1')!, invoices.d1), 'Draw 1, issued');
   assert.equal(drawPickerLabel(reopened, numbers.get('d2')!), 'Draw 2, draft');
-  assert.equal(drawPickerLabel(draft, numbers.get('draft-storage-id')!), 'Draw 3, draft');
+  assert.equal(drawPickerLabel(draft, numbers.get('draft-storage-id'), undefined, 2), 'Draft after Draw 2');
 });
 
 const invoiceRefreshCases = [
