@@ -244,6 +244,7 @@ export function ScheduleWorkspace({
     const button = startButtonRef.current;
     startButtonRef.current = null;
     setStartButton(null);
+    if (stopped) setKnownEmpty(false);
     requestAnimationFrame(() => {
       button?.focus();
       if (stopped) void checkMissing.current?.();
