@@ -51,20 +51,7 @@
 
 /* ---------------------------------------------------------------- the frame */
 
-/*
- * The older colour names the areas still use, each pointing at a token. Light and dark follow the system setting.
- * On paper (.invoice-face, .packet-sheet, .draw-packet) projects.css gives them their light values.
- */
 :root {
-  --ink: var(--theme-text);
-  --muted: var(--theme-text-muted);
-  --paper: var(--theme-sheet);
-  --surface: var(--theme-content);
-  --line: var(--theme-border);
-  --band: var(--theme-sheet-header);
-  --select: var(--theme-row-selected);
-  --override: var(--theme-danger-text);
-  --override-surface: var(--theme-danger-tint);
   font-family: var(--fontStack-system);
   font-size: 16px;
 }

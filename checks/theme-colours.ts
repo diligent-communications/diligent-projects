@@ -58,6 +58,13 @@ export function cssDeclarations(css: string): Declaration[] {
 type Entry = Declaration & { file: string };
 const systemDark = ':root:where(:not([data-mode="light"]))';
 const forcedDark = ':root:where([data-mode="dark"])';
+const paperFence = '.paper, .invoice-face, .packet-sheet, .draw-packet';
+const paperSelector = /^(?:\.(?:paper|draw-packet|contract-signature-line)\b|\.packet-(?:sheet|table|running-head|item-note|parties|tax)\b|\.invoice-(?:face|ident|party|lines|packet|waiver)\b)/;
+const drawsPaperSelector = /^\.draws-screen \.(?:draw-packet|draws-table(?:-wrap)?|draws-line-row|packet-(?:digest|lines|preview-badge)|contingency-rows)\b/;
+
+export function isPaperSelector(selector: string): boolean {
+  return selector.split(', ').every((part) => paperSelector.test(part) || drawsPaperSelector.test(part));
+}
 
 function rootValues(files: Map<string, Entry[]>, dark: boolean, print: boolean, forced: boolean): Map<string, string> {
   const root = new Map<string, string>();
@@ -108,6 +115,10 @@ export function colourSnapshot(forced = false) {
   const declarations = [...files.values()].flat();
   const screenRoots = [rootValues(files, false, false, forced), rootValues(files, true, false, forced)];
   const printRoots = [rootValues(files, false, true, forced), rootValues(files, true, true, forced)];
+  const paper = declarations.filter(({ file, selector, property }) =>
+    file === 'design/projects.css' && selector === paperFence && property.startsWith('--'));
+  const drawsAliases = declarations.filter(({ file, selector, property }) =>
+    file === 'draws/draws.css' && selector === '.draws-screen, .draws-screen .draw-packet' && property.startsWith('--d-'));
   const colourNames = new Set(declarations.filter(({ value }) => colour.test(value)).map(({ property }) => property));
   // Recognize indirect uses of selector-local aliases, even though those aliases have no value on :root.
   let previousSize = 0;
@@ -122,8 +133,19 @@ export function colourSnapshot(forced = false) {
     if (shared.has(file) || property.startsWith('--theme-') ||
       ((file === 'design/projects.css') && ['--shadow-small', '--shadow-large'].includes(property))) continue;
     const roots = context.includes('@media print') ? printRoots : screenRoots;
-    const light = resolvedColours(resolve(value, roots[0]!));
-    const dark = resolvedColours(resolve(value, roots[1]!));
+    const resolveInScope = (root: Map<string, string>) => {
+      // The pinned declarations are overridden by the screen bridge. Compare the value the grid actually reads.
+      if (file === 'design/grid-vars.css' && root.has(property)) return resolve(root.get(property)!, root);
+      const onPaper = isPaperSelector(selector);
+      const aliases = file === 'draws/draws.css' && selector.startsWith('.draws-screen');
+      if (!onPaper && !aliases) return resolve(value, root);
+      const scope = new Map(root);
+      for (const entry of onPaper ? paper : []) scope.set(entry.property, entry.value);
+      for (const entry of aliases ? drawsAliases : []) scope.set(entry.property, entry.value);
+      return resolve(value, scope);
+    };
+    const light = resolvedColours(resolveInScope(roots[0]!));
+    const dark = resolvedColours(resolveInScope(roots[1]!));
     if (!colour.test(light) && !colour.test(dark) &&
       ![...value.matchAll(variable)].some(([, name]) => colourNames.has(name!))) continue;
     const key = [file, ...context, selector, property].join(' | ');

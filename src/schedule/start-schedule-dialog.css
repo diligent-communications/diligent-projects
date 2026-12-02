@@ -18,13 +18,13 @@
   min-width: 0;
   min-height: var(--base-size-32);
   padding: var(--base-size-4) var(--base-size-8);
-  color: var(--fgColor-default);
-  background: var(--bgColor-default);
-  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  color: var(--theme-text);
+  background: var(--theme-input);
+  border: var(--borderWidth-thin) solid var(--theme-border);
   border-radius: var(--borderRadius-medium);
   font: inherit;
 }
 
 .schedule-start-fields [aria-invalid="true"] {
-  border-color: var(--borderColor-danger-emphasis);
+  border-color: var(--theme-danger-edge);
 }

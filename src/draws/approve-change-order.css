@@ -35,5 +35,5 @@ dialog.accept-dialog:has(.approve-change-order) .dialog-actions {
   bottom: 0;
   flex-wrap: wrap;
   max-width: 100%;
-  background: var(--bgColor-default);
+  background: var(--theme-dialog);
 }

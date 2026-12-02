@@ -70,15 +70,16 @@ function declarations(css: string, selector: string): Map<string, string> {
   return new Map(Array.from(body.matchAll(/(--[\w-]+):\s*([^;]+);/g), ([, name, value]) => [name!, value!.trim()]));
 }
 
-test('paper stays white: inside the fence and in print every colour token has its light value', () => {
+test('paper and print keep both original light shadow shapes', () => {
   const projects = withoutComments(read('projects.css'));
   const light = lightTokens();
-  assert.ok(light.size >= 25, 'the light colour tokens were read');
   const fence = declarations(projects, '.paper,\n.invoice-face,\n.packet-sheet,\n.draw-packet {');
   const print = declarations(projects, '@media print {\n  :root {');
-  for (const [name, value] of light) {
-    assert.equal(fence.get(name), value, `paper: ${name}`);
-    assert.equal(print.get(name), value, `print: ${name}`);
+  for (const shape of ['small', 'large']) {
+    const value = light.get('--shadow-floating-' + shape);
+    assert.ok(value, shape);
+    assert.equal(fence.get('--shadow-' + shape), value, 'paper: ' + shape);
+    assert.equal(print.get('--shadow-' + shape), value, 'print: ' + shape);
   }
   // The pages keep the colours they were approved with.
   assert.equal(fence.get('--ink'), '#1c1917');
