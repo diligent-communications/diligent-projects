@@ -229,6 +229,13 @@ test('all retained colours resolve to the before values, even with the opposite 
   before[jobScreen + 'color'] = [['#59636e', '#9198a1']];
   const inactiveAmount = 'billing/billing.css | .draft-lines .draft-amount:has(.draft-amount-text):not(:focus-within) .cell-edit input | color';
   before[inactiveAmount] = [['transparent', 'transparent']];
+  const jobFacts = 'ui/job.css | ';
+  before[jobFacts + '.job-facts | background'] = [['#f6f8fa', '#151b23']];
+  before[jobFacts + '.job-facts | border-block'] = [['0.0625rem solid #d1d9e0', '0.0625rem solid #3d444d']];
+  before[jobFacts + '.job-fact | color'] = [['#59636e', '#9198a1']];
+  before[jobFacts + '.job-fact strong | color'] = [['#1f2328', '#f0f6fc']];
+  before[jobFacts + '.job-confirm-count | color'] = [['#59636e', '#9198a1']];
+  before[jobFacts + '@media (max-width: 600px) | .job-fact + .job-fact | border-top'] = [['0.0625rem solid #d1d9e0b3', '0.0625rem solid #3d444db3']];
 
 
   const retired = Object.keys(before).filter((key) => !(key in after));

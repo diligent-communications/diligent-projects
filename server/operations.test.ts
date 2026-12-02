@@ -876,7 +876,7 @@ test('a flat estimate reads without changing the jobs file, then accepts, signs,
   const migrated = readEstimateDraft(flat.draft!);
   const originalLines = migrated.lines.map((line) => projectLine(line, migrated.defaultMarkupBps));
   const charge = originalLines.reduce((sum, line) => sum + line.chargeBeforeTaxCents!, 0);
-  assert.deepEqual(call('job.read').snapshot, readEstimateSnapshot(flat));
+  assert.deepEqual(call('job.read').snapshot, { ...readEstimateSnapshot(flat), customerEmail: '', notes: '' });
   assert.deepEqual(call('revision.read', { revision: 1 }).snapshot, flat);
   assert.deepEqual((before.rows as Array<{ kind: string; projection: unknown }>).filter(({ kind }) => kind === 'line').map(({ projection }) => projection), originalLines);
   assert.deepEqual(before.total, { cents: charge, incompleteCount: 0, label: 'Estimate total', formatted: '$358.97' });
@@ -969,7 +969,7 @@ test('flat legacy estimate reads and line renames match across the app and catal
   store.createJob(app.jobId, app);
   store.createJob(catalog.jobId, catalog);
   const appRead = readEstimateSnapshot(app);
-  assert.equal(canonicalJson(ok(call('job.read', { jobId: app.jobId })).snapshot), canonicalJson(appRead));
+  assert.equal(canonicalJson(ok(call('job.read', { jobId: app.jobId })).snapshot), canonicalJson({ ...appRead, customerEmail: '', notes: '' }));
   const estimate = ok(call('estimate.read', { jobId: app.jobId }));
   const estimateCategories = (estimate.categories as Array<Record<string, unknown>>).map(({ categoryId, code, name }) => ({ categoryId, code, name }));
   assert.equal(canonicalJson(estimateCategories), canonicalJson(appRead.draft?.categories));
