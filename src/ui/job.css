@@ -833,3 +833,58 @@
   justify-content: flex-end;
   gap: var(--base-size-8);
 }
+
+@media (min-width: 601px) {
+  .view-head:has(.estimate-head-figures) .view-job-heading {
+    flex: 0 1 auto;
+  }
+
+  .view-head:has(.estimate-head-figures) .view-job-identity > :first-child {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .view-head:has(.estimate-head-figures) .view-meta {
+    flex: 0 0 auto;
+  }
+}
+
+.helper-head h2:has(.estimate-helper-title) {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.estimate-helper-name {
+  display: grid;
+}
+
+.estimate-helper-name > * {
+  grid-area: 1 / 1;
+}
+
+.estimate-helper-name-text {
+  visibility: hidden;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  margin: var(--base-size-4) var(--base-size-8);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.estimate-helper-name:not(:focus-within) .estimate-helper-name-text {
+  visibility: visible;
+}
+
+.estimate-helper-name:not(:focus-within) input {
+  opacity: 0;
+}
+
+.estimate-helper-name .cell-edit {
+  height: auto;
+}

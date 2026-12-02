@@ -135,7 +135,7 @@ test('item bands gather split lines at the first line, with code labels and plai
 
 test('Draws sheet: Draw columns before the helper, no sorting, and the selected Draw on the right on a phone', () => {
   assert.deepEqual(fixedColumns.map((column) => column.key), ['item', 'approved', 'draw:d1', 'draw:d2', 'prior', 'percent', 'note', 'left', 'final', 'difference', 'done', 'suggested', 'status']);
-  assert.deepEqual(fixedColumns.map((column) => column.title), ['Estimate line', 'Approved', 'Draw 1', 'Draw 2', 'Prior', '%', 'Note', 'Left', 'Final', 'Difference', 'Done', 'Suggested', 'Status']);
+  assert.deepEqual(fixedColumns.map((column) => column.title), ['Estimate line', 'Approved', 'Draw 1', 'Draft', 'Prior', '%', 'Note', 'Left', 'Final', 'Difference', 'Done', 'Suggested', 'Status']);
   assert.ok(fixedColumns.every((column) => column.sortable === false), 'a banded sheet keeps the document order');
   assert.deepEqual(drawNarrow('d1'), { main: 'item', side: 'draw:d1', sideWidth: 112 });
   assert.deepEqual(drawNarrow('d2'), { main: 'item', side: 'draw:d2', sideWidth: 112 });
@@ -302,7 +302,7 @@ test('Cost-Plus uses the accepted estimate, recorded ceiling and remaining capac
   assert.equal(mixedTotal.label, 'Fixed-price total', 'Cost-Plus lines sit above this row and are not in its sum');
   assert.deepEqual(mixedTotal.totals, drawLineTotals(lines.filter((line) => line.pricing !== 'cost_plus'), amounts));
   assert.deepEqual(row.status, { label: 'At target', tone: 'gray' });
-  assert.deepEqual(plusColumns.map((column) => column.title), ['Estimate line', 'Estimate', 'Draw 1', 'Draw 2', 'Note', 'Prior', 'Billable', 'Final', 'Difference', 'Done', 'Suggested', 'Status']);
+  assert.deepEqual(plusColumns.map((column) => column.title), ['Estimate line', 'Estimate', 'Draw 1', 'Draft', 'Note', 'Prior', 'Billable', 'Final', 'Difference', 'Done', 'Suggested', 'Status']);
 
   mixed.pricing = 'cost_plus';
   for (const item of mixed.lines) item.pricing = 'cost_plus';
@@ -521,4 +521,38 @@ test('every Draw column agrees with its packet and the whole-job row includes at
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 101_000 });
   assert.deepEqual(sheetFor(edited).amounts.get('earlier'), amounts.get('earlier'));
   assert.deepEqual(reprintPacket(edited, 'earlier'), reprintPacket(booked, 'earlier'));
+});
+
+test('picker marks a Final draft and retains the frozen Final mark after issue', () => {
+  assert.equal(drawPickerLabel({ status: 'draft', final: true } as Parameters<typeof drawPickerLabel>[0], 3), 'Draw 3, draft, Final');
+  assert.equal(drawPickerLabel({
+    status: 'issued', final: false, issue: { snapshot: { final: true } },
+  } as Parameters<typeof drawPickerLabel>[0], 3), 'Draw 3, issued, Final');
+});
+
+test('only the earliest draft gets the next displayed number and another draft can take it on issue', () => {
+  const issued = run(fourTones(),
+    { type: 'issue_draw', drawId: 'd1' },
+    { type: 'create_draft', drawId: 'd2' },
+    { type: 'set_line_amount', drawId: 'd2', lineId: 'ln-foundation', currentCents: 1 },
+    { type: 'issue_draw', drawId: 'd2' },
+    { type: 'create_draft', drawId: 'early' },
+  );
+  assert.equal(drawNumbers(sheetDraws(issued)).get('early'), 3);
+  const book = run(issued,
+    { type: 'create_draft', drawId: 'late' },
+    { type: 'set_line_amount', drawId: 'late', lineId: 'ln-foundation', currentCents: 1 },
+  );
+  const draws = sheetDraws(book);
+  const numbers = drawNumbers(draws);
+  assert.equal(numbers.get('early'), 3);
+  assert.equal(numbers.get('late'), undefined);
+  assert.equal(drawPickerLabel(draws[3], numbers.get('late'), undefined, 3), 'Draft after Draw 3');
+  const headings = drawColumns(draws, draws[3], false).filter((column) => column.key.startsWith('draw:'));
+  assert.deepEqual(headings.map((column) => column.title), ['Draw 1', 'Draw 2', 'Draw 3', 'Draft']);
+  assert.equal(headings[3].subtitle, 'after Draw 3');
+  assert.equal(buildDraftPacketPreview(book, 'late').drawNumber, 3);
+  const after = run(book, { type: 'issue_draw', drawId: 'late' });
+  assert.equal(after.draws.find(({ drawId }) => drawId === 'late')?.issue?.drawNumber, 3);
+  assert.equal(drawNumbers(sheetDraws(after)).get('early'), 4);
 });

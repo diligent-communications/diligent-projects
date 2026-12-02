@@ -42,13 +42,14 @@ function money(cents: number | null, status?: string) {
 }
 
 /** The Helper column's one word, and the pane's: Calculated, or Manual cost in the red tone. */
-function HelperWord({ overridden, manualLabel = 'Manual cost' }: { overridden: boolean; manualLabel?: string }) {
-  return overridden ? <span className="status-word tone-red">{manualLabel}</span> : <span className="helper-word">Calculated</span>;
+function HelperWord({ overridden, manualLabel = 'Manual cost', quiet = false }: { overridden: boolean; manualLabel?: string; quiet?: boolean }) {
+  return overridden ? <span className="status-word tone-red">{manualLabel}</span> : <span className={quiet ? "visually-hidden" : "helper-word"}>Calculated</span>;
 }
 
-export function EstimateHeaderFacts({ draft, locked, onChange }: {
+export function EstimateHeaderFacts({ draft, locked, previouslyAccepted = false, onChange }: {
   draft: EstimateDraft;
   locked: boolean;
+  previouslyAccepted?: boolean;
   onChange: (recipe: (draft: EstimateDraft) => EstimateDraft) => void;
 }) {
   const { defaultMarkupBps, taxRateBps, items } = readEstimateDraft(draft);
@@ -68,6 +69,8 @@ export function EstimateHeaderFacts({ draft, locked, onChange }: {
     <EstimatePercentFact label={taxRateBps === null ? 'Tax rate not set' : `Tax ${formatMarkup(taxRateBps)}`}
       inputLabel="Tax rate" bps={taxRateBps} locked={locked}
       saveValue={(value) => onChange((current) => applyEstimateEdit(current, { kind: 'taxRate', value }))} />
+    {locked ? <a href="#/settings/estimates">Accepted, locked</a>
+      : previouslyAccepted ? <span>Unlocked</span> : null}
     <span className="estimate-item-count">{items.length} {items.length === 1 ? 'item' : 'items'}</span>
     <span className="estimate-head-figures head-figure" role="group" aria-label={incompleteCount ? 'Partial estimate amounts' : 'Estimate amounts'}>
       {figures.map(([label, cents]) => <span key={label}>{label} <strong className="money">{formatCents(cents)}</strong></span>)}
@@ -128,6 +131,7 @@ function EstimateTaxTick({ row, label, checked, locked, toggle, item = false }: 
   const tick = <input type="checkbox" className="estimate-tax-tick" aria-label={label} data-cell-input={row ? '' : undefined}
     ref={(box) => { if (box) box.indeterminate = checked === 'mixed'; }}
     checked={checked === true} disabled={locked} onChange={toggle} onKeyDown={onKeyDown} />;
+  if (locked) return <span aria-label={label}>{checked === 'mixed' ? 'Mixed' : checked ? 'Yes' : 'No'}</span>;
   return item ? <span className="estimate-tax-item">
     {tick}
     <span aria-hidden="true">{checked === 'mixed' ? 'Some' : checked ? '✓' : ''}</span>
@@ -406,11 +410,12 @@ export function EstimateScreen({
     return error ? <CellMessage key={key} onRevert={() => setField(key)}>{error}</CellMessage> : null;
   }
 
-  function editField(row: EditableRow, column: EditColumn, label: string, saved: string, fallback?: string) {
+  function editField(row: EditableRow, column: EditColumn, label: string, saved: string, fallback?: string, wrapName = false) {
     const key = fieldKey(row.key, column);
     const field = pending.sheetFields?.[key];
     const decimal = column === 'unitCost' || column === 'markup';
-    return <span className="estimate-edit-field">
+    return <span className={`estimate-edit-field${wrapName ? ' estimate-helper-name' : ''}`}>
+      {wrapName ? <span className="estimate-helper-name-text" aria-hidden="true">{field?.text ?? saved}</span> : null}
       <CellInput row={row.key} column={column} label={label} text={field?.text ?? saved} saved={saved}
         inputMode={decimal ? 'decimal' : 'text'} state={field?.error ? 'refused' : field ? 'pending' : 'saved'}
         onText={(text) => setField(key, text === saved ? undefined : { text })}
@@ -865,7 +870,7 @@ export function EstimateScreen({
       const code = row.code && <span className="estimate-code">{row.code}</span>;
       const total = row.pricePending && row.totalCents === null ? <span className="status-text tone-yellow">Price pending</span> : money(row.totalCents);
       const partial = row.pricePending && row.totalCents !== null;
-      const status = <span className={row.manualCount ? 'status-text tone-red' : 'helper-word'}>{partial ? 'Partial' : row.helperLabel}</span>;
+      const status = <span className={row.manualCount ? 'status-text tone-red' : !partial && row.helperLabel === 'Calculated' ? 'visually-hidden' : 'helper-word'}>{partial ? 'Partial' : row.helperLabel}</span>;
       const nameField = editField(row, 'item', `${row.name} name`, row.name);
       const messages = [fieldMessage(row.key, 'code'), fieldMessage(row.key, 'item'), fieldMessage(row.key, 'tax'), rowActions(row, 'sheet')];
       return {
@@ -972,8 +977,8 @@ export function EstimateScreen({
         helper: (
           <div className="cell estimate-menu-cell">
             {manualMessage
-              ? <span className="cell-flag" data-cell-state={manualError ? 'refused' : 'pending'}><HelperWord overridden={row.overridden} manualLabel="Manual" /></span>
-              : <HelperWord overridden={row.overridden} manualLabel="Manual" />}
+              ? <span className="cell-flag" data-cell-state={manualError ? 'refused' : 'pending'}><HelperWord overridden={row.overridden} manualLabel="Manual" quiet /></span>
+              : <HelperWord overridden={row.overridden} manualLabel="Manual" quiet />}
             {menuButton(row, 'sheet')}
           </div>
         ),
@@ -1002,7 +1007,7 @@ export function EstimateScreen({
 
   function paneField(row: EditableRow, column: EditColumn, label: string, saved: string, fallback?: string) {
     return <div>
-      <label className="helper-field">{label}{editField(row, column, `${rowName(row)} ${label.toLowerCase()}`, saved, fallback)}</label>
+      <label className="helper-field">{label}{editField(row, column, `${rowName(row)} ${label.toLowerCase()}`, saved, fallback, column === 'item')}</label>
       {fieldMessage(row.key, column)}
     </div>;
   }
@@ -1055,7 +1060,7 @@ export function EstimateScreen({
         open={Boolean(paneLine || paneItem || paneCategory || paneProposal)}
         rowKey={paneLine?.key ?? paneItem?.key}
         firstFigure={paneLine ? 'unitCost' : 'cost'}
-        title={paneLine?.line.name ?? paneItem?.name ?? paneCategory?.name ?? (paneProposal?.kind === 'proposal-row' ? paneProposal.row.text : 'Plans')}
+        title={<span className="estimate-helper-title">{paneLine ? 'Line' : paneItem ? 'Item' : paneCategory ? 'Category' : paneProposal?.kind === 'proposal-row' ? paneProposal.row.text : 'Plans'}</span>}
         onClose={() => {
           setDismissedId(paneId);
           setOpenedId(null);
