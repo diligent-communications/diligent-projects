@@ -1,4 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { backupZip } from './backup.ts';
 import { appRequestLimit, documentRequestLimit, isDocumentName, isMediaType, refusedJsonNumber, refusedJsonNumberMessage } from '../src/jobs/limits.ts';
 import { readEstimateSnapshot, sameJobSnapshot, type Actor, type JobDocument } from '../src/jobs/revision.ts';
 import { isDocumentId, isStorageId, type JobStore } from './job-store.ts';
@@ -134,15 +137,65 @@ function appDocument(value: unknown): JobDocument | null {
   };
 }
 
+// Store work is synchronous once the request body has been read. Older
+// installs can also migrate wording on a catalog read. Hold these requests
+// at the body boundary while a ZIP streams, including on Windows where
+// replacing a file held open for reading fails.
+const activeBackups = new WeakMap<JobStore, { count: number; done: Promise<void>; release: () => void }>();
+
+async function downloadBackup(store: JobStore, response: ServerResponse) {
+  let active = activeBackups.get(store);
+  if (!active) {
+    let release!: () => void;
+    const done = new Promise<void>((resolve) => { release = resolve; });
+    active = { count: 0, done, release };
+    activeBackups.set(store, active);
+  }
+  active.count += 1;
+  try {
+    const zip = backupZip(store.directory, new Date());
+    const { counts } = zip.manifest;
+    response.writeHead(200, {
+      'content-type': 'application/zip',
+      'content-length': String(zip.byteLength),
+      'content-disposition': 'attachment; filename="' + zip.fileName + '"',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'x-projects-backup-jobs': String(counts.jobs),
+      'x-projects-backup-files': String(counts.files),
+    });
+    await pipeline(Readable.from(zip.chunks(), { objectMode: false }), response);
+  } catch (error) {
+    if (!response.headersSent && !response.destroyed) throw error;
+    // A disconnected client or a disk error after preflight gets no complete ZIP.
+    response.destroy();
+  } finally {
+    active.count -= 1;
+    if (active.count === 0) {
+      activeBackups.delete(store);
+      active.release();
+    }
+  }
+}
+
 export async function handleApi(store: JobStore, request: IncomingMessage, response: ServerResponse) {
   const guard = loopbackRejection(request.method, request.headers);
   if (guard) return rejectGuard(response, guard);
   const url = new URL(request.url || '/', 'http://127.0.0.1');
   const parts = url.pathname.split('/').filter(Boolean);
   const operationRoute = request.method === 'POST' && parts[0] === 'api' && parts[1] === 'operations' && parts[2] && parts.length === 3;
+  const readRequest = async (limit: number) => {
+    const body = await readJson(request, limit);
+    let active;
+    while ((active = activeBackups.get(store))) await active.done;
+    return body;
+  };
   let operationName = '';
   try {
     operationName = operationRoute ? decodeURIComponent(parts[2]!) : '';
+    if (request.method === 'GET' && url.pathname === '/api/backup') {
+      return await downloadBackup(store, response);
+    }
     if (request.method === 'GET' && url.pathname === '/api/operations') {
       return sendJson(response, 200, { operations: catalogView() });
     }
@@ -156,10 +209,10 @@ export async function handleApi(store: JobStore, request: IncomingMessage, respo
       if (!['exchange', 'close', 'claim', 'applied', 'finish'].includes(route)) {
         return sendJson(response, 404, { error: 'unknown_route' });
       }
-      return sendJson(response, 200, handleDevicePage(store, route, await readJson(request, appRequestLimit)));
+      return sendJson(response, 200, handleDevicePage(store, route, await readRequest(appRequestLimit)));
     }
     if (operationRoute) {
-      const body = await readJson(request, documentRequestLimit);
+      const body = await readRequest(documentRequestLimit);
       const actor = validActor(body.actor);
       if (!actor) {
         return sendJson(response, 400, {
@@ -172,7 +225,7 @@ export async function handleApi(store: JobStore, request: IncomingMessage, respo
       return sendJson(response, httpStatus(answer), answer);
     }
     if (request.method === 'POST' && url.pathname === '/api/jobs') {
-      const body = await readJson(request, appRequestLimit);
+      const body = await readRequest(appRequestLimit);
       const jobId = body.jobId;
       if (typeof jobId !== 'string' || !isStorageId(jobId) || !body.snapshot || typeof body.snapshot !== 'object') {
         return sendJson(response, 400, { error: 'invalid_id' });
@@ -198,7 +251,7 @@ export async function handleApi(store: JobStore, request: IncomingMessage, respo
     }
     if (parts[0] === 'api' && parts[1] === 'jobs' && parts[2] && parts[3] === 'draft' && parts.length === 4 && request.method === 'POST') {
       const jobId = decodeURIComponent(parts[2]);
-      const body = await readJson(request, appRequestLimit);
+      const body = await readRequest(appRequestLimit);
       if (!isStorageId(jobId) || typeof body.opId !== 'string' || !isStorageId(body.opId) || body.snapshot == null) {
         return sendJson(response, 400, { error: 'invalid_id' });
       }
@@ -216,7 +269,7 @@ export async function handleApi(store: JobStore, request: IncomingMessage, respo
     }
     if (parts[0] === 'api' && parts[1] === 'jobs' && parts[2] && parts[3] === 'documents' && parts.length === 4 && request.method === 'POST') {
       const jobId = decodeURIComponent(parts[2]);
-      const body = await readJson(request, documentRequestLimit);
+      const body = await readRequest(documentRequestLimit);
       const document = appDocument(body.document);
       if (!isStorageId(jobId) || !document || typeof body.bytesBase64 !== 'string') {
         return sendJson(response, 400, { error: 'invalid_id' });
