@@ -45,7 +45,8 @@ function visibleStatus(item: StatusItem): StatusItem {
 }
 
 function publish() {
-  snapshot = [...items.values()].map(visibleStatus).sort((a, b) => rank(a.key) - rank(b.key) || a.key.localeCompare(b.key));
+  snapshot = [...items.values()].map(visibleStatus).sort((a, b) =>
+    Number(a.tone === 'ok') - Number(b.tone === 'ok') || rank(a.key) - rank(b.key) || a.key.localeCompare(b.key));
   for (const listener of listeners) listener();
 }
 

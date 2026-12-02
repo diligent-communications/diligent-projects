@@ -1183,8 +1183,20 @@ body:has(.shell-resize-overlay) { user-select: none; }
   display: flex;
   align-items: stretch;
   gap: var(--base-size-2);
+  width: 100%;
   min-width: 0;
-  overflow-x: auto;
+}
+
+.status-measure {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.status-measure .status-items {
+  width: max-content;
 }
 
 .status-item {
@@ -1202,6 +1214,24 @@ body:has(.shell-resize-overlay) { user-select: none; }
   font: inherit;
   white-space: nowrap;
   cursor: pointer;
+}
+
+.status-items > .status-item:is(.status-attention, .status-busy) {
+  flex-shrink: 1;
+  white-space: normal;
+  text-align: start;
+}
+
+.status-more {
+  margin-inline-start: auto;
+}
+
+.status-overflow .status-item {
+  display: flex;
+  width: 100%;
+  padding-block: var(--base-size-8);
+  white-space: normal;
+  text-align: start;
 }
 
 .status-item:hover,

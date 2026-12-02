@@ -196,7 +196,7 @@ test("the schedule's save state is a footer item, with Check now while a save is
   assert.deepEqual(words('refused'), ['Refused', 'attention', null]);
 });
 
-test('the footer store keeps one item per record, in a fixed order, and wakes its readers only on a change', () => {
+test('the footer store keeps one item per record, preserves order among saved items, and wakes its readers only on a change', () => {
   let wakes = 0;
   const stop = subscribeStatus(() => wakes++);
   const item = (key: string, short: string) => ({ key, name: key, short, detail: short, tone: 'ok' as const, state: 'synced' });
@@ -216,6 +216,26 @@ test('the footer store keeps one item per record, in a fixed order, and wakes it
   assert.equal(tabCounts().schedule, 4);
   setTabCount('schedule', null);
   assert.equal(tabCounts().schedule, undefined);
+});
+
+test('the footer puts attention and in-flight items before saved items while keeping their relative order', () => {
+  const keys = () => statusItems().map((item) => item.key);
+  const put = (key: string, tone: 'ok' | 'attention' | 'busy', short: string) =>
+    setStatusItem({ key, name: key, short, detail: short, tone, state: short });
+  try {
+    put('proposal', 'ok', 'Saved');
+    put('schedule', 'ok', 'Saved');
+    put('estimate', 'ok', 'Saved');
+    assert.deepEqual(keys(), ['estimate', 'schedule', 'proposal']);
+
+    put('proposal', 'attention', 'Not saved');
+    assert.deepEqual(keys(), ['proposal', 'estimate', 'schedule']);
+
+    put('schedule', 'busy', 'Not sent');
+    assert.deepEqual(keys(), ['schedule', 'proposal', 'estimate']);
+  } finally {
+    for (const key of ['estimate', 'schedule', 'proposal']) removeStatusItem(key);
+  }
 });
 
 type ShellModule = typeof import('./AppShell.tsx');
@@ -338,7 +358,7 @@ test('Draws and an open invoice draft have their own footer items: saving, saved
   setStatusItem(invoiceDraftStatus({ sending: 0, problem: null, unsaved: [] }));
   setStatusItem(drawsStatus({ sending: 0, error: null }));
   setStatusItem({ key: 'estimate', name: 'Estimate', short: 'Saved', detail: 'Saved', tone: 'ok', state: 'synced' });
-  assert.deepEqual(statusItems().map((one) => one.key), ['estimate', 'draws', 'invoice'], 'the footer keeps one fixed order');
+  assert.deepEqual(statusItems().map((one) => one.key), ['estimate', 'draws', 'invoice'], 'saved items keep their established order');
   for (const key of ['estimate', 'draws', 'invoice']) removeStatusItem(key);
 });
 

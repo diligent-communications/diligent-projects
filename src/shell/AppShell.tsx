@@ -278,6 +278,38 @@ export function StatusBar() {
   const items = useStatusItems();
   const [open, setOpen] = useState<string | null>(null);
   const [openState, setOpenState] = useState<string | null>(null);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [fit, setFit] = useState<number | null>(null);
+  const row = useRef<HTMLDivElement>(null);
+  const measure = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!row.current || !measure.current) return;
+    const available = row.current;
+    const sizing = measure.current;
+    const update = () => {
+      const widths = Array.from(sizing.children, (child) => child.getBoundingClientRect().width);
+      const moreWidth = widths.pop() ?? 0;
+      const gap = Number.parseFloat(getComputedStyle(sizing).columnGap);
+      const room = available.getBoundingClientRect().width;
+      let used = widths.reduce((sum, width) => sum + width + gap, -gap);
+      let count = items.length;
+      if (used > room) {
+        used += moreWidth + gap;
+        while (count > 0 && items[count - 1]?.tone === 'ok' && used > room) {
+          count--;
+          used -= widths[count]! + gap;
+        }
+      }
+      setFit(count);
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(available);
+    observer.observe(sizing);
+    return () => observer.disconnect();
+  }, [items]);
+  const visible = items.slice(0, fit ?? items.length);
+  const overflow = items.slice(fit ?? items.length);
   const shown = items.find((item) => item.key === open) ?? null;
   const revertedDraw = shown?.key === 'draws' && openState === 'failed' && shown.state === 'saved';
   useEffect(() => {
@@ -285,38 +317,76 @@ export function StatusBar() {
     else if (shown?.key === 'draws' && shown.state === 'failed') setOpenState('failed');
   }, [revertedDraw, shown?.key, shown?.state]);
   useEffect(() => {
-    if (!shown) return undefined;
+    if (!shown && !moreOpen) return undefined;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(null);
+      if (event.key === 'Escape') {
+        setOpen(null);
+        setMoreOpen(false);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [shown]);
+  }, [shown, moreOpen]);
+  const renderItem = (item: StatusItem) => (
+    <button
+      key={item.key}
+      type="button"
+      className={`status-item status-${item.tone}`}
+      aria-expanded={open === item.key && !revertedDraw}
+      title={item.detail}
+      data-status-item={item.key}
+      data-save-state={item.state}
+      onClick={() => {
+        setMoreOpen(false);
+        setOpen(open === item.key ? null : item.key);
+        setOpenState(item.state);
+      }}
+    >
+      <StatusLabel item={item} />
+    </button>
+  );
   return (
     <footer className="status-bar" aria-label="Status">
       {shown && !revertedDraw ? <StatusDetail item={shown} onClose={() => setOpen(null)} /> : null}
-      <div className="status-items">
-        {items.map((item) => (
+      <div className="status-items" ref={row}>
+        {visible.map(renderItem)}
+        {overflow.length > 0 ? (
           <button
-            key={item.key}
             type="button"
-            className={`status-item status-${item.tone}`}
-            aria-expanded={open === item.key && !revertedDraw}
-            title={item.detail}
-            data-status-item={item.key}
-            data-save-state={item.state}
+            className="status-item status-more"
+            aria-label="More status"
+            aria-expanded={moreOpen}
             onClick={() => {
-              setOpen(open === item.key ? null : item.key);
-              setOpenState(item.state);
+              setOpen(null);
+              setMoreOpen(!moreOpen);
             }}
           >
-            <span className="status-dot" aria-hidden="true" />
-            <span className="status-name">{item.name}</span>
-            <span className="status-short">{item.short}</span>
+            More
           </button>
-        ))}
+        ) : null}
+      </div>
+      {moreOpen && overflow.length > 0 ? (
+        <div className="status-detail status-overflow" aria-label="More status">
+          {overflow.map(renderItem)}
+        </div>
+      ) : null}
+      <div className="status-measure" aria-hidden="true">
+        <div className="status-items" ref={measure}>
+          {items.map((item) => <span key={item.key} className="status-item"><StatusLabel item={item} /></span>)}
+          <span className="status-item status-more">More</span>
+        </div>
       </div>
     </footer>
+  );
+}
+
+function StatusLabel({ item }: { item: StatusItem }) {
+  return (
+    <>
+      <span className="status-dot" aria-hidden="true" />
+      <span className="status-name">{item.name}</span>
+      <span className="status-short">{item.short}</span>
+    </>
   );
 }
 
