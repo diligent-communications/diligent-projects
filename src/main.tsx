@@ -17,6 +17,7 @@ import { startAppearance } from './theme/appearance.ts';
 import './ui/job.css';
 import './billing/billing.css';
 import './design/settings.css';
+import './theme/appearance.css';
 
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
   void navigator.serviceWorker.register('/sw.js');

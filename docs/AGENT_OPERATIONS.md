@@ -337,12 +337,12 @@ Future issued papers save the returned kept-file reference alongside the frozen 
 
 ## Parity checklist: Theme
 
-Appearance is shared by the install. Read `theme.list` for the current choice, available themes and the revision. Give that revision and a request ID to `theme.choose`. An omitted theme keeps the current theme. The app reads the installed choice again on load and when brought to the front.
+Appearance is shared by the install. Read `theme.list` for the current choice, revision, and the eight starters' IDs, names and sources in picker order. Give that revision, a request ID and the mode to `theme.choose`. Omit the theme to keep the current starter, or send the mode you read when changing only the starter. The app reads the installed choice again on load and when brought to the front.
 
 | Catalog name | Access | App action | HTTP route | CLI | MCP tool |
 | --- | --- | --- | --- | --- | --- |
 | `theme.list` | read | Settings: Appearance | `POST /api/operations/theme.list` | `projects theme.list` | `theme_list` |
-| `theme.choose` | write | Settings: Appearance, Light or dark | `POST /api/operations/theme.choose` | `projects theme.choose` | `theme_choose` |
+| `theme.choose` | write | Settings: Appearance, Mode or Theme | `POST /api/operations/theme.choose` | `projects theme.choose` | `theme_choose` |
 
 ## Parity checklist: Shell
 

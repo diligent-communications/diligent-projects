@@ -10,5 +10,7 @@ The boot script is served from `public/theme/` and runs as a classic script imme
 | --- | ---: | --- |
 | `theme.css` | 7090 | `dd7af4279a39961abf5c5834938b28bbfe7e582cd81330074f509507924535f1` |
 | `values.js` | 7181 | `ddedb325d8e67b061da977ee345f1ce3d157c92d6254a833c7fc94ff64743ed9` |
-| `theme.js` | 2101 | `01e907e84902fad17b6ae4b4768f60d733d4441585386e6551b09b99563dc375` |
+| `theme.js` | 8797 | `292bd9b62f3d57230d7b029a3f7cb20db3da213284a6addc8b323979827c9e8e` |
 | `theme-boot.js` | 1060 | `0659a575a8755de8c25d7bfecb5eeec407e341082d7f2a463cfa18fedde9cce9` |
+| `presets.js` | 10034 | `7334de2d980f36e5ebeed5ee366971b6622ef8086a0f7918e7794ccac5cb7a54` |
+| `LICENSE-THEMES` | 2949 | `8d4198993d49f43bdc42014a644f06397618ed35c7380a7a4a171981fdc933f9` |
