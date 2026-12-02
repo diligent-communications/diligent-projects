@@ -25,6 +25,7 @@ import { drawJobSummary, lineFinish, wholeJobFigures } from '../src/draws/sheet-
 import { lookupBills, preflightBill, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
 import { effectiveMarkup, formatCents, groupedEstimateAmounts, maxUnlockReasonLength, projectLine, readEstimateDraft } from '../src/estimate/model.ts';
 import { buildPacket, estimatePacketDigest, groupedEstimateEntries, type Packet } from '../src/jobs/packet.ts';
+import { documentProblem } from '../src/schedule/model.ts';
 import {
   OperationFailure,
   historyView,
@@ -46,6 +47,7 @@ import { billingStoreFor, type BillingStore } from './billing-store.ts';
 import { checkDrawIssue, drawInvoiceFacts, drawInvoiceFactsFor, drawInvoiceId, finishPendingDrawInvoices, issueDrawInvoice, prepareDrawInvoice, requireVoidDrawInvoice } from './draw-invoices.ts';
 import { keepDrawPaper, paperProfile } from './paper-operations.ts';
 import { drawPaper, drawPaperFileName } from '../src/documents/draw-paper.ts';
+import { scheduleStoreFor } from './schedule-operations.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
 // Store
@@ -708,7 +710,28 @@ export function readAcceptedEstimatePacket(book: AcceptedPacketBook | null, revi
   return accepted;
 }
 
-function freezeAcceptedEstimatePacket(job: StoredJob, book: DrawBook, settings: ReturnType<BillingStore['read']>['settings'], acceptedAt: string): FrozenEstimatePacket {
+/** Copy only the customer-facing facts in the saved planner order. The Schedule already calculated the dates. */
+function readDatedProposalSchedule(store: JobStore, jobId: string): Packet['datedSchedule'] {
+  const saved = scheduleStoreFor(store).read(jobId);
+  if (!saved) return undefined;
+  const { document } = saved;
+  if (documentProblem(jobId, document)) {
+    throw new OperationFailure('store_damaged', 'The saved Schedule could not be read. The estimate was not accepted.', { jobId });
+  }
+  const phases: NonNullable<Packet['datedSchedule']> = document.phases.map(({ phaseId, name }) => ({ phaseId, name, tasks: [] }));
+  const byId = new Map(phases.map((phase) => [phase.phaseId, phase]));
+  for (const { phaseId, taskId, name, start, finish, complete, confirmed } of document.tasks) {
+    if (start === null || finish === null) continue;
+    byId.get(phaseId)!.tasks.push({ taskId, name, start, finish, status: complete ? 'done' : confirmed ? 'confirmed' : 'tentative' });
+  }
+  const dated = phases.filter(({ tasks }) => tasks.length > 0);
+  return dated.length ? dated : undefined;
+}
+
+function freezeAcceptedEstimatePacket(
+  job: StoredJob, book: DrawBook, settings: ReturnType<BillingStore['read']>['settings'],
+  acceptedAt: string, datedSchedule?: Packet['datedSchedule'],
+): FrozenEstimatePacket {
   const templateId = job.snapshot.draft!.templateId;
   const template = templates.find((item) => item.id === templateId) ?? { id: templateId, name: '', categories: [], defaultMarkupBps: 0 };
   const contingencyCents = book.contingency.fundedCents;
@@ -726,6 +749,7 @@ function freezeAcceptedEstimatePacket(job: StoredJob, book: DrawBook, settings: 
   });
   const content = {
     ...packet,
+    ...(datedSchedule === undefined ? {} : { datedSchedule }),
     contract: {
       wording: packet.contract?.wording ?? '', signerName: settings.contract.signerName, signerTitle: settings.contract.signerTitle,
       terms: { pricing: book.pricing ?? 'fixed_price', costPlusLines, contingencyCents },
@@ -925,7 +949,7 @@ const acceptEstimate: OperationDefinition = {
   tool: 'estimate_accept',
   title: 'Accept the estimate',
   description:
-    'Accept and lock a saved estimate, freeze its proposal and contract, and carry its tax-inclusive line totals, items and cost codes into the Draw book. Taxable prices require a chosen rate, including 0%. Set pricing for the job and optionally name Cost-Plus lines on a fixed-price job. Reacceptance refreshes terms for future cost entries and keeps existing prices, pricing modes, the Contingency pool and billed amounts.',
+    'Accept and lock a saved estimate, freeze its proposal (including saved dated Schedule tasks) and contract, and carry its tax-inclusive line totals, items and cost codes into the Draw book. Taxable prices require a chosen rate, including 0%. Set pricing for the job and optionally name Cost-Plus lines on a fixed-price job. Reacceptance refreshes terms for future cost entries and keeps existing prices, pricing modes, the Contingency pool and billed amounts.',
   access: 'write',
   revisioned: false,
   idempotent: true,
@@ -982,9 +1006,13 @@ const acceptEstimate: OperationDefinition = {
       }
       const settings = billing.read().settings;
       // A same-revision reacceptance can upgrade the live Draw book and keep its original signed paper.
-      let unchanged = previousPacket?.packet.schema === 'estimate-packet/v1';
+      // An older acceptance without a packet has only its saved revision as the signing identity.
+      let unchanged = previousPacket === null
+        ? lock.acceptedRevision === job.revision
+        : previousPacket.packet.schema === 'estimate-packet/v1';
       if (previousPacket?.packet.schema === 'estimate-packet/v2') {
-        const rebuilt = freezeAcceptedEstimatePacket(job, book, settings, previousPacket.acceptedAt);
+        // Schedule has its own revisions. Compare against the facts kept with this estimate acceptance.
+        const rebuilt = freezeAcceptedEstimatePacket(job, book, settings, previousPacket.acceptedAt, previousPacket.packet.datedSchedule);
         // Compare only the facts that were covered by a verified pre-category packet.
         const { categories: _categories, ...preCategoryContent } = rebuilt;
         const comparisonDigest = previousPacket.packet.categories === undefined
@@ -992,11 +1020,12 @@ const acceptEstimate: OperationDefinition = {
           : rebuilt.digest;
         unchanged = comparisonDigest === previousPacket.packet.digest;
       }
+      const datedSchedule = unchanged ? undefined : readDatedProposalSchedule(operationContext.store, jobId);
       const next: AcceptedPacketBook = {
         ...book,
         estimateHistory: [...lock.history, acceptance],
         acceptedPackets: unchanged ? acceptedPackets : [
-          ...acceptedPackets, { estimateRevision: job.revision, acceptedAt, packet: freezeAcceptedEstimatePacket(job, book, settings, acceptedAt) },
+          ...acceptedPackets, { estimateRevision: job.revision, acceptedAt, packet: freezeAcceptedEstimatePacket(job, book, settings, acceptedAt, datedSchedule) },
         ],
       };
       assertBookComputable(next);

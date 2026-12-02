@@ -5,6 +5,7 @@ import { sha256Hex } from '../draws/packet.ts';
 import { estimateRows, estimateTotalLabel, formatCents, formatQuantity, groupedEstimateAmounts, projectLine, readEstimateDraft, type EstimateAmounts, type EstimateCategory, type EstimateItem, type EstimateTemplate, type EstimateTableRow, type LineTableRow, type ProjectedLine, type StructuredEstimate } from '../estimate/model.ts';
 import { proposalContent, type ProposalCostRow, type ProposalRow } from '../estimate/proposal.ts';
 import { findScheduleTemplate, type ScheduleTemplate } from '../schedule/templates.ts';
+import type { IsoDate } from '../schedule/model.ts';
 import { canonicalJson, type JobDocument, type JobSnapshot, type LocalRecord } from './revision.ts';
 
 export type PacketLine = {
@@ -35,6 +36,18 @@ type PacketCategory = EstimateCategory & PacketScopePrice & {
   items: (Pick<EstimateItem, 'itemId' | 'code' | 'name'> & PacketScopePrice & { specification?: string })[];
 };
 
+type DatedSchedulePhase = {
+  phaseId: string;
+  name: string;
+  tasks: {
+    taskId: string;
+    name: string;
+    status: 'done' | 'confirmed' | 'tentative';
+    start: IsoDate;
+    finish: IsoDate;
+  }[];
+};
+
 export type Packet = {
   schema: 'estimate-packet/v1' | 'estimate-packet/v2';
   digest?: string;
@@ -56,6 +69,8 @@ export type Packet = {
   ownerPaidKnownCents: number | null;
   ownerPaidUnknownCount: number;
   schedule: ScheduleTemplate | null;
+  /** When present, the saved dated tasks take precedence over the selected template. */
+  datedSchedule?: DatedSchedulePhase[];
   plans: Pick<JobDocument, 'id' | 'name' | 'sha256'>[];
   exclusions: ProposalCostRow[];
   ownerObligations: ProposalRow[];
