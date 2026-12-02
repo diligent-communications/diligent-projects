@@ -67,7 +67,7 @@ test('a manually priced line with no quantity has the same charge in estimate su
   assert.deepEqual(item, {
     itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors',
     lineIds: ['carpet', 'exterior-doors'], costCents: 12345, markupCents: 1235, chargeCents: 13580,
-    incompleteCount: 0, overriddenCount: 1,
+    incompleteCount: 0, overriddenCount: 1, taxableLineCount: 2,
   });
   const category = (estimate.categories as Array<{ categoryId: string }>).find(({ categoryId }) => categoryId === 'flooring');
   assert.deepEqual(category, {
@@ -93,7 +93,8 @@ test('the catalog lists every operation once, with its CLI command, MCP tool, HT
     'document.attach', 'document.read', 'document.remove', 'estimate.move_category', 'estimate.move_item', 'estimate.move_line',
     'estimate.put_category', 'estimate.put_item', 'estimate.put_line', 'estimate.read', 'estimate.reconnect', 'estimate.remove_category',
     'estimate.remove_item', 'estimate.remove_line', 'estimate.rename_category', 'estimate.rename_item', 'estimate.rename_line',
-    'estimate.set_default_markup', 'estimate.set_manual_cost', 'estimate.set_quantity', 'estimate.start', 'job.create', 'job.read', 'job.update_details',
+    'estimate.set_default_markup', 'estimate.set_manual_cost', 'estimate.set_quantity', 'estimate.set_tax_rate', 'estimate.set_taxable',
+    'estimate.start', 'job.create', 'job.read', 'job.update_details',
     'preview.read', 'proposal.put_row', 'proposal.remove_row', 'proposal.set_plans', 'proposal.set_schedule_template',
     'revision.read', 'template.read',
   ]);
@@ -219,8 +220,8 @@ test('an agent runs the whole Estimate workflow through the shared layer with th
     { categoryId: 'flooring', code: '0900', name: 'Flooring', itemIds: ['flooring-and-doors'], costCents: 0, markupCents: 0, chargeCents: 0 },
   ]);
   assert.deepEqual(helper.items, [
-    { itemId: 'framing', categoryId: 'rough-carpentry', code: '0610', name: 'Framing', lineIds: ['materials'], costCents: 20000, markupCents: 2000, chargeCents: 22000, incompleteCount: 0, overriddenCount: 0 },
-    { itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors', lineIds: ['carpet', 'exterior-doors'], costCents: null, markupCents: null, chargeCents: null, incompleteCount: 1, overriddenCount: 0 },
+    { itemId: 'framing', categoryId: 'rough-carpentry', code: '0610', name: 'Framing', lineIds: ['materials'], costCents: 20000, markupCents: 2000, chargeCents: 22000, incompleteCount: 0, overriddenCount: 0, taxableLineCount: 1 },
+    { itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors', lineIds: ['carpet', 'exterior-doors'], costCents: null, markupCents: null, chargeCents: null, incompleteCount: 1, overriddenCount: 0, taxableLineCount: 2 },
   ]);
   const doors = ok(call('estimate.set_quantity', { jobId, baseRevision: 5, requestId: 'req-doors', lineId: 'exterior-doors', quantity: 2 }));
   assert.equal(doors.revision, 6);
@@ -345,6 +346,46 @@ function appRefusal(run: () => unknown, code: string, reason?: RegExp) {
   }
   assert.fail(`expected ${code}`);
 }
+
+test('a pre-tax estimate normalizes on read and saves tax fields only on the next revision', () => withStore((store) => {
+  const { snapshot } = JSON.parse(readFileSync(new URL('../checks/fixtures/estimate-before-tax.json', import.meta.url), 'utf8')) as { snapshot: JobSnapshot };
+  const { jobId } = snapshot;
+  store.createJob(jobId, snapshot);
+  const path = join(store.directory, 'jobs.json');
+  const before = readFileSync(path);
+  const call = (name: string, input: Record<string, unknown> = {}) => caller(store)(name, { jobId, ...input });
+  const original = ok(call('estimate.read'));
+  assert.deepEqual(original.total, { cents: 121000, incompleteCount: 0, label: 'Estimate total', formatted: '$1,210.00' });
+  assert.equal(original.taxApplied, false);
+  assert.equal(original.taxRateBps, null);
+  assert.deepEqual(original.tax, { taxableCents: 121000, taxCents: null, totalWithTaxCents: null, partial: false });
+  assert.ok((original.rows as Array<{ kind: string; taxable?: boolean }>).filter(({ kind }) => kind === 'line').every(({ taxable }) => taxable));
+  assert.deepEqual(ok(call('revision.read', { revision: 1 })).snapshot, snapshot);
+  assert.deepEqual(readFileSync(path), before);
+
+  const draft = readEstimateDraft(snapshot.draft!);
+  const update = { ...snapshot, draft: { ...draft, taxRateBps: 0, lines: draft.lines.map((line) => ({
+    ...line, taxable: line.lineId !== 'materials',
+  })) } };
+  assert.equal(appSave(store, jobId, 'person-tax', 1, update).status, 'accepted');
+  assert.deepEqual(store.readJob(jobId)?.snapshot, update);
+  const zero = ok(call('estimate.read'));
+  assert.deepEqual(zero.total, original.total);
+  assert.deepEqual(zero.tax, { taxableCents: 99000, taxCents: 0, totalWithTaxCents: 121000, partial: false });
+  assert.deepEqual(ok(call('revision.read', { revision: 1 })).snapshot, snapshot);
+  assert.match(snapshotDifferences(update, snapshot).join(' '), /Tax rate.*0%.*not set.*Tax.*unticked.*ticked/);
+
+  const saved = readFileSync(path);
+  for (const [attempt, reason] of [
+    [snapshot, /this estimate has newer fields; reload the app/],
+    [{ ...update, draft: { ...update.draft, taxRateBps: 10001 } }, /taxRateBps/],
+    [{ ...update, draft: { ...update.draft, lines: update.draft.lines.map((line) => ({ ...line, taxable: 'true' })) } }, /taxable/],
+  ] as const) appRefusal(() => appSave(store, jobId, 'invalid-tax', 2, attempt), 'invalid_input', reason);
+  assert.deepEqual(readFileSync(path), saved);
+  const cleared = ok(call('estimate.set_tax_rate', { baseRevision: 2, requestId: 'clear-tax', taxRateBps: null }));
+  assert.equal(cleared.revision, 3);
+  assert.equal((ok(call('estimate.read')).tax as { taxCents: number | null }).taxCents, null);
+}));
 
 test('proposal sync keeps its optional block and unknown costs, and acceptance protects every edit', () => withStore((store) => {
   const call = caller(store);
@@ -1002,26 +1043,41 @@ test('all estimate edit refusals preserve the revision and accepted edits allow 
     ['put_line', { lineId: 'materials', unit: 'x'.repeat(41) }, 'invalid_input', 400],
     ['put_line', { lineId: 'materials', unitCostCents: Number.MAX_SAFE_INTEGER }, 'amount_out_of_range', 400],
     ['set_default_markup', { markupBps: 1000001 }, 'invalid_input', 400],
+    ['set_tax_rate', { taxRateBps: -1 }, 'tax_rate_out_of_range', 422],
+    ['set_tax_rate', { taxRateBps: 10001 }, 'tax_rate_out_of_range', 422],
+    ['set_taxable', { lineIds: [], taxable: false }, 'invalid_input', 400],
+    ['set_taxable', { lineIds: Array(501).fill('materials'), taxable: false }, 'invalid_input', 400],
+    ['set_taxable', { lineIds: ['materials', 'missing-1', 'missing-2'], taxable: false }, 'unknown_line', 404],
+    ['put_line', { lineId: 'materials', taxable: 0 }, 'invalid_input', 400],
     ['set_quantity', { lineId: 'materials', quantity: 1, quantityThousandths: null }, 'invalid_input', 400],
     ['set_quantity', { lineId: 'materials', quantityThousandths: 0.5 }, 'invalid_input', 400],
     ['set_quantity', { lineId: 'materials', quantityThousandths: 1, baseRevision: undefined }, 'base_revision_required', 428],
   ] as const) {
     const result = refuses(name, fields, code, status);
     if (code.startsWith('unknown_') && !result.ok) assert.match(result.error.message, /missing/);
+    if (name === 'set_taxable' && code === 'unknown_line' && !result.ok) assert.deepEqual(result.error.details, { lineId: 'missing-1' });
   }
   assert.equal(store.readJob(jobId)?.revision, 2);
   ok(call('estimate.set_quantity', { baseRevision: 2, requestId: 'price', lineId: 'exterior-doors', quantity: 0 }));
   ok(call('estimate.accept', { requestId: 'accept' }));
   const frozen = ok(call('preview.read')).packet;
+  const snapshot = store.readJob(jobId)!.snapshot;
+  const draft = readEstimateDraft(snapshot.draft!);
+  for (const edited of [
+    { ...draft, taxRateBps: 840 },
+    { ...draft, lines: draft.lines.map((line) => ({ ...line, taxable: !line.taxable })) },
+  ]) appRefusal(() => appSave(store, jobId, 'locked-tax', 3, { ...snapshot, draft: edited }), 'estimate_locked');
   for (const [name, fields] of [
     ['set_default_markup', { markupBps: 1000 }],
+    ['set_tax_rate', { taxRateBps: 840 }],
+    ['set_taxable', { lineIds: ['materials'], taxable: false }],
     ['put_category', { categoryId: 'flooring', name: 'Same amounts' }],
     ['move_category', { categoryId: 'flooring', beforeCategoryId: null }],
     ['remove_category', { categoryId: 'flooring' }],
     ['put_item', { itemId: 'framing', name: 'Same amounts' }],
     ['move_item', { itemId: 'framing', beforeItemId: null }],
     ['remove_item', { itemId: 'framing' }],
-    ['put_line', { lineId: 'materials', name: 'Same amounts' }],
+    ['put_line', { lineId: 'materials', name: 'Same amounts', taxable: false }],
     ['move_line', { lineId: 'materials', beforeLineId: null }],
     ['remove_line', { lineId: 'materials' }],
     ['set_quantity', { lineId: 'materials', quantityThousandths: 10000 }],
