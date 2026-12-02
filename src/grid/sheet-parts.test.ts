@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { createServer } from 'vite';
 import { defaultView, layoutKey, layoutStore, type SheetColumn } from './layout.ts';
 import { openRowsStore } from './open-rows.ts';
 import { rowToggleKey } from './row-toggle-keys.ts';
@@ -89,4 +91,39 @@ test('toggle keys work the same open and closed except for the directional open 
   const keys = ['Enter', ' ', 'ArrowRight', 'ArrowLeft', 'ArrowUp', 'ArrowDown', 'Tab'];
   assert.deepEqual(keys.map((key) => rowToggleKey(key, false)), ['click', 'click', 'open', 'stay', 'previous', 'next', null]);
   assert.deepEqual(keys.map((key) => rowToggleKey(key, true)), ['click', 'click', 'stay', 'close', 'previous', 'next', null]);
+});
+
+test('Up and Down focus the nearest item across open cost lines and a category band', async () => {
+  const vite = await createServer({ root: fileURLToPath(new URL('../..', import.meta.url)), configFile: false,
+    logLevel: 'silent', appType: 'custom', server: { middlewareMode: true, hmr: false, ws: false },
+    optimizeDeps: { noDiscovery: true, include: [] } });
+  try {
+    const { RowToggle } = await vite.ssrLoadModule('/src/grid/RowToggle.tsx') as typeof import('./RowToggle.tsx');
+    const rows = ['first item', 'materials line', 'labour line', 'category band', 'second item'];
+    let focused = '';
+    const siblings = rows.map((name) => ({
+      previousElementSibling: null as object | null,
+      nextElementSibling: null as object | null,
+      querySelector: (selector: string) => selector === '.row-toggle' && name.endsWith('item')
+        ? { focus: () => { focused = name; } } : null,
+    }));
+    for (const [index, row] of siblings.entries()) {
+      row.previousElementSibling = siblings[index - 1] ?? null;
+      row.nextElementSibling = siblings[index + 1] ?? null;
+    }
+    function press(key: string, index: number) {
+      focused = rows[index]!;
+      const toggle = RowToggle({ name: focused, expanded: index === 0, onToggle: () => assert.fail('arrows should only move focus') });
+      toggle.props.onKeyDown({ key, stopPropagation() {}, preventDefault() {}, currentTarget: {
+        closest: (selector: string) => selector === '.tabulator-row' ? siblings[index] : null,
+      } });
+      return focused;
+    }
+    assert.equal(press('ArrowUp', 0), 'first item');
+    assert.equal(press('ArrowDown', 0), 'second item');
+    assert.equal(press('ArrowUp', 4), 'first item');
+    assert.equal(press('ArrowDown', 4), 'second item');
+  } finally {
+    await vite.close();
+  }
 });

@@ -364,6 +364,104 @@
 
 .estimate-screen {
   min-width: 0;
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  column-gap: var(--base-size-8);
+}
+
+.estimate-screen > .sheet-bar {
+  grid-area: 1 / 1;
+  z-index: 1;
+}
+
+.estimate-screen > .sheet-grid {
+  display: grid;
+  grid-area: 1 / 1 / 3 / -1;
+  grid-template-columns: subgrid;
+  grid-template-rows: subgrid;
+}
+
+.estimate-screen .sheet-tools {
+  grid-area: 1 / 2;
+  align-self: center;
+}
+
+:root[data-dilli-grid="on"] .estimate-screen .sheet-tools {
+  margin: 0;
+}
+
+.estimate-screen [data-grid-host] {
+  grid-area: 2 / 1 / 3 / -1;
+}
+
+.estimate-screen .sheet-grid > :is(.sheet-alert, .sheet-fallback) {
+  grid-column: 1 / -1;
+}
+
+.estimate-screen .sheet-grid > .sheet-alert {
+  grid-row: 1;
+  justify-self: end;
+}
+
+.estimate-screen .estimate-code {
+  flex: none;
+  color: var(--fgColor-accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.estimate-screen .estimate-item-label {
+  display: flex;
+  align-items: center;
+  gap: var(--base-size-4);
+  max-width: 100%;
+}
+
+.estimate-screen .estimate-band-total {
+  color: var(--fgColor-onEmphasis);
+}
+
+.estimate-screen .row-band-category .estimate-band-total .money-missing {
+  color: inherit;
+}
+
+.estimate-screen .row-band-category .band-title {
+  color: var(--fgColor-onEmphasis);
+}
+
+@media (min-width: 601px) {
+  .estimate-screen .sheet-grid [data-grid-host] .row-item .tabulator-cell:has(.estimate-code),
+  .estimate-screen .sheet-grid [data-grid-host] .row-item .tabulator-cell[tabulator-field="_b_helper"] {
+    padding-inline: var(--base-size-4);
+    white-space: nowrap;
+  }
+
+  .estimate-screen .sheet-grid [data-grid-host] .tabulator-row.row-total .tabulator-cell:has(.estimate-total-label) {
+    z-index: 12;
+    overflow: visible;
+  }
+
+  .estimate-screen .row-total .dg-cell:has(.estimate-total-label) {
+    overflow: visible;
+  }
+
+  .estimate-screen .estimate-total-label {
+    width: max-content;
+  }
+}
+
+@media (max-width: 600px) {
+  /* Reserve the shell’s scrollbar before the phone grid measures its two columns. */
+  .app-shell:has(.estimate-screen) {
+    scrollbar-gutter: stable;
+  }
+
+  .estimate-screen .sheet-bar button,
+  .estimate-screen .sheet-grid .row-toggle,
+  .estimate-screen .sheet-grid .estimate-line .row-open,
+  .estimate-screen .sheet-grid .estimate-line .cell-message-revert {
+    min-width: var(--base-size-44);
+    min-height: var(--base-size-44);
+  }
 }
 
 .estimate-screen .helper-word {
