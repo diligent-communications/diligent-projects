@@ -26,6 +26,7 @@ export type RecordSignedState = {
   draft: RecordDraft;
   requestId: string;
   phase: Phase;
+  checkingPaper: boolean;
   closed: boolean;
 };
 
@@ -33,6 +34,7 @@ export type RecordSignedEvent =
   | { type: 'field'; name: 'signedBy' | 'signedOn'; value: string }
   | { type: 'file'; file?: File }
   | { type: 'paper'; paper: ShownPaper | null }
+  | { type: 'checking-paper' }
   | { type: 'submit' }
   | { type: 'dispatched' }
   | { type: 'preparation-refused'; refusal: WriteRefusal }
@@ -63,8 +65,12 @@ export function openRecordSigned(
   acceptance: RecordAcceptance, paper: ShownPaper | null, requestId: string, draft?: RecordDraft | null,
 ): RecordSignedState {
   return transitionRecordSigned({
-    acceptance, draft: draft ?? { signedBy: '', signedOn: '' }, requestId, phase: { kind: 'editing' }, closed: false,
+    acceptance, draft: draft ?? { signedBy: '', signedOn: '' }, requestId, phase: { kind: 'editing' }, checkingPaper: false, closed: false,
   }, { type: 'paper', paper });
+}
+
+export function sameShownPaper(first: ShownPaper, second: ShownPaper | null) {
+  return second !== null && first.acceptedRevision === second.acceptedRevision && first.packetDigest === second.packetDigest;
 }
 
 function validDraft(draft: RecordDraft) {
@@ -93,21 +99,24 @@ export function transitionRecordSigned(state: RecordSignedState, event: RecordSi
         phase: phase.field?.name === name ? { ...phase, field: undefined } : phase,
       };
     }
+    case 'checking-paper':
+      if (state.checkingPaper) return state;
+      // Preparation can be interrupted without any write. Keep processing an answer to a POST already sent.
+      return { ...state, checkingPaper: true, phase: phase.kind === 'submitting' && !phase.sent ? { kind: 'editing' } : phase };
     case 'paper': {
-      const { acceptedRevision, packetDigest } = state.acceptance;
-      if (event.paper?.acceptedRevision === acceptedRevision && event.paper.packetDigest === packetDigest) return state;
+      if (sameShownPaper(state.acceptance, event.paper)) return state.checkingPaper ? { ...state, checkingPaper: false } : state;
       const mayHaveLanded = phase.kind === 'unconfirmed' || (phase.kind === 'submitting' && phase.sent);
       return { ...state, phase: { kind: 'stopped', mayHaveLanded } };
     }
     case 'submit':
-      return phase.kind === 'editing' && validDraft(state.draft)
+      return !state.checkingPaper && phase.kind === 'editing' && validDraft(state.draft)
         ? { ...state, phase: { kind: 'submitting', sent: false } } : state;
     case 'dispatched':
       return phase.kind === 'submitting' && !phase.sent ? { ...state, phase: { ...phase, sent: true } } : state;
     case 'preparation-refused':
       return phase.kind === 'submitting' && !phase.sent ? { ...state, phase: afterRefusal(event.refusal) } : state;
     case 'retry':
-      return phase.kind === 'unconfirmed' && !phase.retrying ? { ...state, phase: { ...phase, retrying: true } } : state;
+      return !state.checkingPaper && phase.kind === 'unconfirmed' && !phase.retrying ? { ...state, phase: { ...phase, retrying: true } } : state;
     case 'answer': {
       if (!(phase.kind === 'submitting' && phase.sent) && !(phase.kind === 'unconfirmed' && phase.retrying)) return state;
       const { answer, request } = event;
@@ -132,13 +141,16 @@ export function requestedRecordWrite(state: RecordSignedState) {
 export const recordSignedStoppedCopy = 'The accepted estimate changed. Close this and open Record signed again.';
 export const recordSignedMayHaveLandedCopy = 'The earlier attempt may have been recorded. The contract bar will show it.';
 
-export function recordSignedView({ phase, draft, closed }: RecordSignedState) {
+export function recordSignedView({ phase, draft, checkingPaper, closed }: RecordSignedState) {
   const pending = phase.kind === 'submitting' || (phase.kind === 'unconfirmed' && phase.retrying);
   const stopped = phase.kind === 'stopped';
   const lines = 'notice' in phase && phase.notice ? [phase.notice] : [];
   if (stopped) {
     lines.push(recordSignedStoppedCopy);
     if (phase.mayHaveLanded) lines.push(recordSignedMayHaveLandedCopy);
+  }
+  if (checkingPaper && !pending && (phase.kind === 'editing' || phase.kind === 'unconfirmed')) {
+    lines.push('Waiting to verify the accepted paper.');
   }
   return {
     pending, stopped, frozen: closed || phase.kind !== 'editing',
@@ -147,7 +159,7 @@ export function recordSignedView({ phase, draft, closed }: RecordSignedState) {
     dismiss: closed || phase.kind === 'done' ? null : stopped || phase.kind === 'unconfirmed' ? 'Close' : 'Cancel',
     submit: closed ? null : phase.kind === 'unconfirmed' ? 'Retry'
       : phase.kind === 'editing' || phase.kind === 'submitting' ? 'Record signed' : null,
-    canSubmit: !closed && (phase.kind === 'editing' ? validDraft(draft) : phase.kind === 'unconfirmed' && !pending),
+    canSubmit: !closed && !checkingPaper && (phase.kind === 'editing' ? validDraft(draft) : phase.kind === 'unconfirmed' && !pending),
     canClear: !closed && phase.kind === 'editing' && Boolean(draft.file),
   };
 }

@@ -24,7 +24,9 @@ export function PreviewScreen({
   record, unsavedEdit, loadRefreshSettled, refreshSavedCopy, isCurrent, onPin, view, onViewChange,
 }: PreviewProps) {
   const jobId = record.snapshot.jobId;
-  const [visit, setVisit] = useState<{ jobId: string; lock: EstimateLockStatus | null; key: number } | null>(null);
+  const [visit, setVisit] = useState<{
+    jobId: string; lock: EstimateLockStatus | null; key: number; focus: number; snapshot: LocalRecord['snapshot']; baseRevision: number | null;
+  } | null>(null);
   const [attempt, setAttempt] = useState<{ key: number; revision: number; failed: boolean } | null>(null);
   const [focus, setFocus] = useState(0);
   const [recordDraft, setRecordDraft] = useState<RecordDraft | null>(null);
@@ -43,13 +45,15 @@ export function PreviewScreen({
     let live = true;
     // Refresh the saved copy and lock together before choosing a revision.
     void Promise.all([refreshSavedCopy(), readEstimateLock(jobId)]).then(([, lock]) => {
-      if (live) setVisit((previous) => ({ jobId, lock, key: (previous?.key ?? 0) + 1 }));
+      if (live) setVisit((previous) => ({ jobId, lock, key: (previous?.key ?? 0) + 1, focus, snapshot, baseRevision }));
     });
     return () => { live = false; };
   }, [jobId, baseRevision, snapshot, focus, loadRefreshSettled, refreshSavedCopy]);
 
   const currentVisit = visit?.jobId === jobId ? visit : null;
   const lock = currentVisit?.lock;
+  const signingLock = loadRefreshSettled && currentVisit?.focus === focus && currentVisit.snapshot === snapshot &&
+    currentVisit.baseRevision === baseRevision ? lock ?? null : null;
   const revision = lock?.locked ? lock.acceptedRevision : baseRevision;
   const pinned = record.pinnedPreview;
   const working = lock?.locked === false;
@@ -109,6 +113,7 @@ export function PreviewScreen({
       )} />
       {view === 'contract' && <ContractBar key={jobId} jobId={jobId} refreshKey={currentVisit?.key ?? 0}
         locked={lock?.locked ?? null} acceptedRevision={lock?.acceptedRevision ?? null}
+        signingLock={signingLock}
         paper={packet && !working ? { acceptedRevision: packet.revision, packetDigest: digest } : null}
         draft={recordDraft} setDraft={setRecordDraft} />}
       <div className="estimate-app preview-shell">
