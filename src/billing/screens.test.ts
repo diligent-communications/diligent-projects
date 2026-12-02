@@ -175,30 +175,31 @@ test('a void face carries VOID across it and is otherwise unchanged', async () =
   assert.match(text(html), /This invoice \$1,353\.13/);
 });
 
+const draftInvoiceView = {
+  invoice: {
+    invoiceId: 'inv-draft',
+    kind: 'standalone' as const,
+    revision: 3,
+    status: 'draft' as const,
+    draft: { customerId: 'cus-a', jobId: 'SYN-JOB-1', lines: [{ lineId: 'ln-1', description: 'Synthetic service call', amountCents: 50_000 }], taxRateBps: null, memo: '' },
+    number: null,
+    sequence: null,
+    issue: null,
+    void: null,
+    replacesInvoiceId: null,
+    replacedByInvoiceId: null,
+  },
+  numberText: 'Assigned when issued',
+  totals: { subtotalCents: 50_000, taxRateBps: null, taxCents: null, totalCents: null },
+  blockers: ['tax_rate_missing'],
+  replacesNumber: null,
+  replacedByNumber: null,
+};
+
 test('a draft preview shows "Assigned when issued" and withholds the total until a tax rate is chosen', async () => {
   const { InvoiceFace, draftPreviewFace } = await load<FaceModule>('/src/billing/InvoiceFace.tsx');
-  const view = {
-    invoice: {
-      invoiceId: 'inv-draft',
-      kind: 'standalone' as const,
-      revision: 3,
-      status: 'draft' as const,
-      draft: { customerId: 'cus-a', jobId: 'SYN-JOB-1', lines: [{ lineId: 'ln-1', description: 'Synthetic service call', amountCents: 50_000 }], taxRateBps: null, memo: '' },
-      number: null,
-      sequence: null,
-      issue: null,
-      void: null,
-      replacesInvoiceId: null,
-      replacedByInvoiceId: null,
-    },
-    numberText: 'Assigned when issued',
-    totals: { subtotalCents: 50_000, taxRateBps: null, taxCents: null, totalCents: null },
-    blockers: ['tax_rate_missing'],
-    replacesNumber: null,
-    replacedByNumber: null,
-  };
   const customer = { customerId: 'cus-a', revision: 1, name: 'Synthetic Customer A', billingAddress: '', phone: '', email: '' };
-  const html = renderToStaticMarkup(createElement(InvoiceFace, { face: draftPreviewFace(view, { ...seller, website: 'builder.example.test' }, customer) }));
+  const html = renderToStaticMarkup(createElement(InvoiceFace, { face: draftPreviewFace(draftInvoiceView, { ...seller, website: 'builder.example.test' }, customer) }));
   const body = text(html);
   assert.match(html, /class="invoice-face is-preview"/);
   assert.match(body, /Number Assigned when issued/);
@@ -564,4 +565,37 @@ test('the draft editor keeps tax feedback in the totals and shows dollar amounts
   assert.match(draft, /saved=\{taxRateInputText\(draft.taxRateBps\)\}/);
   assert.doesNotMatch(draft, /placeholder="8\.25"/);
   assert.match(source.slice(source.indexOf('function LinesTable')), /className="draft-amount-text"[^>]*>\{`\$\$\{text\}`\}/);
+});
+
+test('the draft shows the current non-tax blocker beside Issue and leaves missing tax in the totals', async () => {
+  const { DraftEditor } = await load<InvoiceScreenModule>('/src/billing/InvoiceScreen.tsx');
+  const render = (customerId: string | null, hasLines: boolean, blockers: string[]) =>
+    renderToStaticMarkup(createElement(DraftEditor, {
+      view: {
+        ...draftInvoiceView, blockers,
+        invoice: {
+          ...draftInvoiceView.invoice,
+          draft: { ...draftInvoiceView.invoice.draft, customerId, lines: hasLines ? draftInvoiceView.invoice.draft.lines : [] },
+        },
+      },
+      send: async () => { throw new Error('unexpected invoice write'); },
+      jobIds: [], onView: () => undefined, onReload: () => undefined,
+    }));
+
+  for (const [html, message] of [
+    [render(null, false, ['customer_required', 'invoice_empty', 'tax_rate_missing']), 'Choose a customer before issuing the invoice.'],
+    [render('cus-a', false, ['invoice_empty', 'tax_rate_missing']), 'Add at least one line before issuing the invoice.'],
+  ] as const) {
+    const actions = html.slice(html.indexOf('class="draft-actions'), html.indexOf('class="draft-editor"'));
+    assert.ok(actions.includes(message), 'the guidance is visible text above the draft editor');
+    const issue = /<button[^>]*\bdisabled=""[^>]*aria-describedby="([^"]+)"[^>]*>Issue invoice[^<]*<\/button>/.exec(html);
+    assert.ok(issue, 'the disabled Issue button refers to the visible guidance');
+    assert.ok(actions.includes(`id="${issue[1]}"`));
+    assert.match(html, /data-total-row="tax"><dt>Tax rate needed<\/dt>/);
+    assert.doesNotMatch(html, /Choose a tax rate before issuing/);
+  }
+
+  const taxOnly = render('cus-a', true, ['tax_rate_missing']);
+  assert.doesNotMatch(taxOnly, /class="draft-actions"|Choose a tax rate before issuing/);
+  assert.match(taxOnly, /data-total-row="tax"><dt>Tax rate needed<\/dt>/);
 });

@@ -7,7 +7,7 @@ import { displayDate } from '../ui/display-date.ts';
  *
  * Draft edits save as each field is left. They run one at a time, each on the revision the last one returned.
  */
-import { useEffect, useMemo, useRef, useState, type InputHTMLAttributes, type ReactNode, type TextareaHTMLAttributes } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type InputHTMLAttributes, type ReactNode, type TextareaHTMLAttributes } from 'react';
 import { DrawsError, parseMoney, parsePercent } from '../draws/model.ts';
 import { BillingHeader, invoiceHref } from './BillingChrome.tsx';
 import { NewCustomerDialog } from './NewCustomerDialog.tsx';
@@ -113,7 +113,7 @@ function CommitField({
 
 type Problem = { control: string; message: string; kind: 'stale' | 'refused' | 'unconfirmed' | 'local' };
 
-function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceView; send: BillingWriter; jobIds: readonly string[]; onView: (view: InvoiceView) => void; onReload: () => void }) {
+export function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceView; send: BillingWriter; jobIds: readonly string[]; onView: (view: InvoiceView) => void; onReload: () => void }) {
   const customers = useBillingRead(() => readBilling<{ customers: Customer[] }>('list_customers'), []);
   const settings = useBillingRead(() => readBilling<SettingsView>('get_settings'), []);
   const [tab, setTab] = useState<'edit' | 'preview'>('edit');
@@ -227,6 +227,8 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
   const failedEdit = problem !== null && problem.control !== 'issue' && problem.control !== 'delete';
   const unsavedText = unsavedDraftText(Object.values(unsaved), failedEdit && Object.keys(unsaved).length === 0);
   const issueBlocker = blockers.find((code) => code !== 'tax_rate_missing');
+  const issueGuidance = unsavedText ?? (issueBlocker ? billingMessage(issueBlocker) : null);
+  const issueGuidanceId = useId();
   const canIssue = blockers.length === 0 && unsavedText === null && !failedEdit;
   if (confirm === 'issue' && !canIssue && !busy) setConfirm(null);
 
@@ -260,7 +262,7 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
             </span>
             {confirm === null ? (
               <>
-                <button type="button" className="button button-main" disabled={!canIssue} title={issueBlocker ? billingMessage(issueBlocker) : undefined} onClick={() => setConfirm('issue')}>Issue invoice…</button>
+                <button type="button" className="button button-main" disabled={!canIssue} aria-describedby={issueGuidance ? issueGuidanceId : undefined} onClick={() => setConfirm('issue')}>Issue invoice…</button>
                 <button type="button" className="button button-plain" onClick={() => setConfirm('delete')}>Delete draft…</button>
               </>
             ) : null}
@@ -287,10 +289,10 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
           <button type="button" className="button button-plain" onClick={() => setConfirm(null)} disabled={busy}>Cancel</button>
         </div>
       ) : null}
-      {unsavedText || problemAt('issue') || problemAt('delete') ? (
+      {issueGuidance || problemAt('issue') || problemAt('delete') ? (
         <div className="draft-actions no-print">
-          {unsavedText ? (
-            <span className="billing-muted" data-issue-blocker="" data-unsaved="">{unsavedText}</span>
+          {issueGuidance ? (
+            <span id={issueGuidanceId} className="billing-muted" data-issue-blocker="" data-unsaved={unsavedText ? '' : undefined}>{issueGuidance}</span>
           ) : null}
           {problemAt('issue')}
           {problemAt('delete')}
