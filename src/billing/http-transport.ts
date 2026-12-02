@@ -146,12 +146,16 @@ export function createDocumentsWriter(fetcher?: Fetcher) {
 
 function createWriter(workflow: 'billing' | 'documents', fetcher: Fetcher = (...args) => fetch(...args)) {
   const unconfirmed = new Map<string, string>();
-  return async function send<T>(name: string, input: Record<string, unknown>): Promise<WriteOutcome<T>> {
+  return async function send<T>(name: string, input: Record<string, unknown>, preparedRequestId?: string): Promise<WriteOutcome<T>> {
     const key = `${name}:${JSON.stringify(input)}`;
-    const requestId = unconfirmed.get(key) ?? newRequestId(name.replace(/_/g, '-'));
+    const requestId = preparedRequestId ?? unconfirmed.get(key) ?? newRequestId(name.replace(/_/g, '-'));
     const outcome = writeOutcome<T>(await callOperation(`${workflow}.${name}`, { ...input, requestId }, fetcher));
-    if (!outcome.ok && outcome.kind === 'unconfirmed') unconfirmed.set(key, requestId);
-    else unconfirmed.delete(key);
+    if (preparedRequestId === undefined) {
+      const packetBusy = !outcome.ok && outcome.code === 'store_busy' && outcome.details.stage === 'keep_draw_paper'
+        && workflow === 'billing' && name === 'void_invoice';
+      if (!outcome.ok && (outcome.kind === 'unconfirmed' || packetBusy)) unconfirmed.set(key, requestId);
+      else unconfirmed.delete(key);
+    }
     return outcome;
   };
 }

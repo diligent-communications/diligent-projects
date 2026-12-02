@@ -37,6 +37,9 @@ export function keepDrawPaper(directory: string, preview: PaperDescription, invo
     files.readPreview(reference); // Also reads the PDF and checks its SHA-256 and byte count.
     return reference;
   } catch (error) {
+    if (error instanceof OperationFailure && error.code === 'store_busy') {
+      throw new OperationFailure(error.code, error.message, { stage: 'keep_draw_paper' });
+    }
     const reason = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : 'paper_write_failed';
     throw new OperationFailure('paper_not_saved', 'The Draw packet PDF could not be saved and verified. Nothing was issued or voided.', { reason });
   }

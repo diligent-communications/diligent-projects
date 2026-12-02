@@ -30,10 +30,19 @@ const flushListeners = new Map<string, (record: LocalRecord) => void>();
 const requestTimeoutMs = 8000;
 
 class ApiRejected extends Error {
-  constructor(message: string) {
+  readonly saveMessage?: string;
+
+  constructor(message: string, saveMessage?: string) {
     super(message);
     this.name = 'ApiRejected';
+    this.saveMessage = saveMessage;
   }
+}
+
+function saveRefusal(body: Record<string, unknown>, fallback: string): ApiRejected {
+  const code = typeof body.code === 'string' ? body.code : body.error;
+  const named = code === 'store_busy' || code === 'document_attach_not_saved';
+  return new ApiRejected(fallback, named && typeof body.reason === 'string' ? body.reason : undefined);
 }
 
 /** The local API no longer has this job, such as after its data folder was wiped. The browser copy re-creates it. */
@@ -254,7 +263,7 @@ async function uploadDocuments(record: LocalRecord): Promise<LocalRecord> {
     });
     const body = await readApi(response);
     if (response.status === 404 && body.error === 'unknown_job') throw new LostJob();
-    if (!response.ok) throw new ApiRejected('document_failed');
+    if (!response.ok) throw saveRefusal(body, 'document_failed');
     const stored = body.document as JobDocument;
     const after = await loadRecord(latest.snapshot.jobId) ?? latest;
     current = await rememberSync({
@@ -546,7 +555,9 @@ async function flushBody(jobId: string): Promise<LocalRecord | null> {
     const next = {
       ...latest,
       saveState: damaged ? 'damaged' as const : 'offline' as const,
-      syncError: damaged ? undefined : error instanceof ApiRejected ? 'rejected' as const : 'unreachable' as const,
+      syncError: damaged ? undefined : error instanceof ApiRejected
+        ? (error.saveMessage ? { message: error.saveMessage } : 'rejected' as const)
+        : 'unreachable' as const,
     };
     try {
       return await rememberSync(next);
@@ -597,7 +608,7 @@ async function submitPending(current: LocalRecord): Promise<LocalRecord> {
       syncError: 'rejected',
     });
   }
-  throw new ApiRejected(reason);
+  throw saveRefusal(result, reason);
 }
 
 export type ApiRefresh = { status: 'refreshed' | 'current' | 'skipped' | 'unavailable'; record: LocalRecord | null };

@@ -13,10 +13,12 @@ export const billFields = [
 type Field = typeof billFields[number][0];
 type FieldError = { field: Field | 'file'; message: string };
 type Draft = { fields: Record<Field, string>; file: ChosenFile | null };
-export type HeldVendorBill = Draft & { billId: string };
+type BillRequest = { requestId: string; baseRevision?: number | null };
+export type HeldVendorBill = Draft & { billId: string; request?: BillRequest };
 export type VendorBillState = Draft & {
   step: 'entry' | 'sending' | 'stopped';
   billId: string | null;
+  request: BillRequest | null;
   recovering: boolean;
   lostAnswer: boolean;
   readingFile: boolean;
@@ -29,8 +31,8 @@ export type VendorBillEvent =
   | { type: 'reading-file' }
   | { type: 'file-read'; result: ChosenFile | string | null }
   | { type: 'create'; book: DrawBook }
-  | { type: 'sending'; billId: string }
-  | { type: 'answered'; message: string | null }
+  | { type: 'sending'; billId: string; request?: BillRequest }
+  | { type: 'answered'; message: string | null; code?: string | null; baseRevision?: number | null }
   | { type: 'cancel' | 'close' };
 
 export const billUnanswered = 'The local API did not answer. The vendor bills list will show whether the bill was added.';
@@ -42,9 +44,14 @@ export function heldBillAfterReadback(held: HeldVendorBill | null, book: DrawBoo
 export function vendorBillState(held: HeldVendorBill | null): VendorBillState {
   return {
     step: 'entry', recovering: held !== null, lostAnswer: false, readingFile: false, fieldError: null, message: null,
-    billId: held?.billId ?? null, file: held?.file ?? null,
+    billId: held?.billId ?? null, file: held?.file ?? null, request: held?.request ?? null,
     fields: held?.fields ?? { vendorLabel: '', billNumber: '', amount: '', description: '', costCode: '' },
   };
+}
+
+export function holdVendorBill(state: VendorBillState): HeldVendorBill | null {
+  const { billId, fields, file, request, lostAnswer } = state;
+  return billId && (request || lostAnswer) ? { billId, fields, file, ...(request ? { request } : {}) } : null;
 }
 
 export function vendorBillCommand(draft: Draft, billId: string, amountCents: number) {
@@ -102,14 +109,14 @@ export function vendorBillTransition(state: VendorBillState, event: VendorBillEv
   switch (event.type) {
     case 'edit':
       return { state: {
-        ...state, fields: { ...state.fields, [event.field]: event.value }, message: null,
+        ...state, fields: { ...state.fields, [event.field]: event.value }, request: null, message: null,
         fieldError: state.fieldError?.field === event.field ? null : state.fieldError,
       } };
     case 'reading-file':
       return { state: { ...state, readingFile: true, message: null } };
     case 'file-read':
       return { state: {
-        ...state, readingFile: false, file: typeof event.result === 'string' ? null : event.result,
+        ...state, readingFile: false, file: typeof event.result === 'string' ? null : event.result, request: null,
         fieldError: typeof event.result === 'string' ? { field: 'file', message: event.result }
           : state.fieldError?.field === 'file' ? null : state.fieldError,
       } };
@@ -120,22 +127,26 @@ export function vendorBillTransition(state: VendorBillState, event: VendorBillEv
       return { state: { ...state, step: 'sending', message: null, fieldError: null }, send: result.amountCents };
     }
     case 'sending':
-      return state.step === 'sending' ? { state: { ...state, billId: event.billId } } : { state };
+      return state.step === 'sending' ? { state: { ...state, billId: event.billId, request: event.request ?? null } } : { state };
     case 'answered': {
       if (state.step !== 'sending') return { state };
       const { message } = event;
       if (message === null) return { state, close: 'saved' };
       const lostAnswer = message === messageForCode('server_unreachable')
         || message === 'The local API did not answer. Nothing was confirmed as saved.';
-      if (lostAnswer || message === messageForCode('store_busy') || message === messageForCode('stale_base_revision') || message.startsWith('These Draws are at saved revision')
+      const storeBusy = event.code === 'store_busy' || message === messageForCode('store_busy');
+      if (lostAnswer || storeBusy || message === messageForCode('stale_base_revision') || message.startsWith('These Draws are at saved revision')
         || (state.recovering && message === messageForCode('duplicate_bill'))) {
-        return { state: { ...state, step: 'stopped', lostAnswer, message: lostAnswer ? billUnanswered : message } };
+        const request = storeBusy && state.request
+          ? { ...state.request, baseRevision: event.baseRevision === undefined ? state.request.baseRevision : event.baseRevision }
+          : null;
+        return { state: { ...state, step: 'stopped', lostAnswer, request, message: lostAnswer ? billUnanswered : message } };
       }
       const code = ['amount_out_of_range', 'money_not_whole_cents', 'document_digest_mismatch', 'document_digest_invalid',
         'document_invalid', 'document_empty', 'document_too_large', 'document_write_unverified']
         .find((candidate) => message === messageForCode(candidate));
       const field = code ? refusalField(code) : message === 'The file size does not match the bytes sent.' ? 'file' : undefined;
-      return { state: { ...state, step: 'entry', fieldError: field ? { field, message } : null, message: field ? null : message } };
+      return { state: { ...state, step: 'entry', request: null, fieldError: field ? { field, message } : null, message: field ? null : message } };
     }
     case 'cancel':
       return { state, close: 'cancel' };

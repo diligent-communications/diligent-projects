@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { nextNumberPreview } from './display.ts';
-import { readBilling, type BillingWriter, type LogoRead, type SettingsView } from './http-transport.ts';
+import { newRequestId, readBilling, type BillingWriter, type LogoRead, type SettingsView } from './http-transport.ts';
 import { limits, maxLogoBytes, prefixPattern, type BusinessLogo } from './model.ts';
 import { bytesToBase64 } from '../draws/client.ts';
 import { ReadGate, useBillingRead } from './ReadGate.tsx';
@@ -89,7 +89,8 @@ export function rowPatch([group, key]: Field, text: string) {
   return { input: { [group]: { [key!]: text } } };
 }
 
-type Edit = { text?: string; state?: 'saving' | 'saved' | 'refused'; error?: string; stale?: boolean };
+type SettingsRequest = { requestId: string; input: Record<string, unknown> };
+type Edit = { text?: string; state?: 'saving' | 'saved' | 'refused'; error?: string; stale?: boolean; retry?: SettingsRequest };
 
 const logoId = 'business-logo';
 
@@ -185,8 +186,9 @@ export function SettingsForm({ settings, send, section }: { settings: SettingsVi
 
   function save(row: Row, text: string) {
     if (pending.current.has(row.id) || edits[row.id]?.stale) return;
+    const retry = edits[row.id]?.text === text ? edits[row.id]?.retry : undefined;
     const previous = rowValue(latest.current, row.field);
-    if (text === previous || (row.field[0] === 'nextNumber' && invoiceNumber(text) === latest.current.nextNumber)) {
+    if (!retry && (text === previous || (row.field[0] === 'nextNumber' && invoiceNumber(text) === latest.current.nextNumber))) {
       if (edits[row.id]?.text !== undefined) change(row.id, {});
       return;
     }
@@ -199,19 +201,23 @@ export function SettingsForm({ settings, send, section }: { settings: SettingsVi
     change(row.id, { text, state: 'saving' });
     // Local commits take turns. External changes fail the server's revision check.
     queue.current = queue.current.then(async () => {
-      if (previous !== rowValue(latest.current, row.field)) {
+      if (!retry && previous !== rowValue(latest.current, row.field)) {
         pending.current.delete(row.id);
         change(row.id, { text, state: 'refused', error: 'This setting changed elsewhere. Revert to use the saved value.', stale: true });
         return;
       }
-      const result = await send<SettingsView>('update_settings', { baseRevision: latest.current.revision, ...patch.input });
+      const request = retry ?? { requestId: newRequestId('update-settings'), input: { baseRevision: latest.current.revision, ...patch.input } };
+      const result = await send<SettingsView>('update_settings', request.input, request.requestId);
       pending.current.delete(row.id);
       if (!result.ok) {
-        change(row.id, { text, state: 'refused', error: result.message, stale: result.kind === 'stale' });
+        change(row.id, { text, state: 'refused', error: result.message, stale: result.kind === 'stale',
+          retry: result.code === 'store_busy' || result.kind === 'unconfirmed' ? request : undefined });
         return;
       }
-      latest.current = result.data;
-      setSaved(result.data);
+      if (result.data.revision >= latest.current.revision) {
+        latest.current = result.data;
+        setSaved(result.data);
+      }
       change(row.id, { state: 'saved' });
     });
   }

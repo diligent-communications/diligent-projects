@@ -1428,6 +1428,43 @@ test('only revision conflicts stay on the conflict path; other 409 refusals are 
   assert.equal(isContentRefusal(503, { error: 'store_damaged' }), false);
 });
 
+for (const route of ['draft', 'documents'] as const) {
+  test(`a busy job ${route} write keeps the server message and the original pending save`, async (t) => {
+    resetSyncForTests();
+    const memory = createMemoryStore();
+    useJobStorage(memory.store);
+    const jobId = `SYN-BUSY-${route}`;
+    const document = { id: 'synthetic-plan', name: 'plan.txt', mediaType: 'text/plain', byteLength: 1, sha256: 'a'.repeat(64) };
+    const snapshot = { ...priced(jobId, 10), documents: route === 'documents' ? [document] : [] };
+    await memory.store.saveRecord(record(snapshot, {
+      pending: { opId: 'op-busy', snapshot, submitted: false },
+      documentSync: route === 'documents' ? { [document.id]: 'browser' } : {},
+    }), 'sync');
+    if (route === 'documents') await memory.store.saveFile(jobId, document.id, new Uint8Array([65]).buffer);
+    const message = 'The saved file is busy. Try saving again.';
+    const sent: string[] = [];
+    t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+      if (url.endsWith(`/${route}`)) {
+        sent.push(String(init.body));
+        if (sent.length === 1) return jsonResponse(423, { code: 'store_busy', error: 'store_busy', reason: message });
+      }
+      if (url.endsWith('/documents')) return jsonResponse(200, { document });
+      assert.ok(url.endsWith('/draft'));
+      assert.equal(JSON.parse(String(init.body)).opId, 'op-busy');
+      return jsonResponse(200, { status: 'accepted', opId: 'op-busy', revision: 5 });
+    });
+    const refused = await flushJob(jobId);
+    assert.equal(refused?.pending?.opId, 'op-busy');
+    assert.equal(saveStatusText(refused!), `Saved in this browser. ${message}`);
+    assert.equal(refused?.baseRevision, 4);
+    const saved = await flushJob(jobId);
+    assert.equal(sent[1], sent[0]);
+    assert.equal(saved?.saveState, 'synced');
+    assert.equal(saved?.baseRevision, 5);
+    assert.equal(saved?.pending, null);
+  });
+}
+
 /** Collects every message sent on a BroadcastChannel, as the other tabs would hear them. */
 function captureBroadcasts() {
   const heard: Array<{ name: string; data: { localRevision?: number; baseRevision?: number | null; writerId?: string } }> = [];

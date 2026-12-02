@@ -132,7 +132,7 @@ export type LocalRecord = {
    */
   createOrigin?: JobSnapshot | JobSnapshot[] | null;
   /** Set when a flush stops. A rejection is an API response; unreachable means the request never completed. */
-  syncError?: 'unreachable' | 'rejected';
+  syncError?: 'unreachable' | 'rejected' | { message: string };
 };
 
 export function documentFlagsForSnapshot(snapshot: JobSnapshot, ...sources: Array<Record<string, true> | undefined>): Record<string, true> {
@@ -775,14 +775,16 @@ export function saveStatusText(record: LocalRecord): string {
   if (record.saveState === 'damaged') return 'The local API store could not be read. It was not replaced.';
   if (record.tabNotice) return `Another tab has a newer copy of this job. Your edit is still on this tab. ${memoryLossWarning}`;
   if (!record.stored) return 'Saving in this browser.';
+  const refusal = typeof record.syncError === 'object' ? record.syncError.message : null;
   if (record.conflict) {
     const offlineNote = record.saveState !== 'offline'
       ? ''
-      : record.syncError === 'rejected'
+      : refusal ? ` ${refusal}` : record.syncError === 'rejected'
         ? ' The local API rejected the save.'
         : ' The local API is unreachable.';
     return `Your edit is still on this browser. The local API has revision ${record.conflict.serverRevision} and was not changed.${offlineNote}`;
   }
+  if (record.saveState === 'offline' && refusal) return `Saved in this browser. ${refusal}`;
   if (record.saveState === 'offline' && record.syncError === 'rejected') return 'Saved in this browser. The local API rejected the save.';
   if (record.saveState === 'offline') return 'Saved in this browser. The local API is unreachable.';
   if (record.saveState === 'synced' && record.baseRevision != null && !record.pending && !record.conflict && !record.tabNotice) {

@@ -228,14 +228,14 @@ export function DrawsWorkspace({ jobId, base, source, initialDrawId }: { jobId: 
       if (!canRunOnline(recordRef.current)) return { ok: false, code: 'draws_edits_unsent', message: waitForEdits };
     }
     if (controller.current !== sync) return { ok: false, code: 'job_left' };
-    const onlineRequest = canRunOnline(current) ? request : { ...request, baseRevision: recordRef.current.base.revision };
+    const onlineRequest = request.retry || canRunOnline(current) ? request : { ...request, baseRevision: recordRef.current.base.revision };
     const answer = await hooks.onCommand(onlineRequest, preview);
     const latest = recordRef.current;
     const revision = answer.revision ?? (answer.ok ? null : answer.serverRevision);
     if (controller.current === sync && answer.book && revision != null) {
       setRecord(adoptNewerServer(latest, { book: answer.book, revision, invoices: latest.base.invoices }));
     }
-    return answer;
+    return { ...answer, baseRevision: onlineRequest.baseRevision };
   };
 
   const onReload = async (): Promise<DrawsBase | null> => {

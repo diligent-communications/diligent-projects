@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { createJobStore } from '../../server/job-store.ts';
 import { runOperation } from '../../server/operations.ts';
+import { createDrawsDeviceActions } from '../offline/draws-device-edits.ts';
 import { operationRequestFor, type CommandResult } from './client.ts';
 import type { DrawCommand } from './commands.ts';
 import { drawsDraftTransport, syncDrawsOnce } from './draft-sync.ts';
@@ -53,7 +54,7 @@ async function setup(t: TestContext, ...draftIds: string[]) {
   for (const id of draftIds) editServer(create(id));
 
   const sent: { name: string; input: Record<string, unknown>; actor: Actor }[] = [];
-  const fault: { write?: 'offline' | 'lose' | 'damaged'; read?: 'offline' } = {};
+  const fault: { write?: 'offline' | 'lose' | 'damaged' | 'busy'; read?: 'offline' } = {};
   const transport = drawsDraftTransport(async (url, init) => {
     const name = String(url).split('/').at(-1)!;
     const { input, actor } = JSON.parse(String(init?.body)) as { input: Record<string, unknown>; actor: Actor };
@@ -63,6 +64,7 @@ async function setup(t: TestContext, ...draftIds: string[]) {
       sent.push({ name, input, actor });
       if (fault.write === 'offline') throw new Error('the write connection dropped');
       if (fault.write === 'damaged') return Response.json({ ok: false, operation: name, error: { code: 'store_damaged', message: 'Read failed.' } }, { status: 503 });
+      if (fault.write === 'busy') return Response.json({ ok: false, operation: name, error: { code: 'store_busy', message: 'The saved file is busy.' } }, { status: 423 });
     }
     const answer = runOperation(store, name, input, actor);
     if (name !== 'draws.get_book' && fault.write === 'lose') throw new Error('the write reply was lost');
@@ -84,6 +86,34 @@ async function setup(t: TestContext, ...draftIds: string[]) {
   return { access, add, checkLocalRefusal, transport, sent, fault, editServer, newId, getResult,
     step: () => syncDrawsOnce(access, transport, options), saved: () => transport.read(jobId) };
 }
+
+test('Draws Check now sends the busy queued edit unchanged and saves one revision', async (t) => {
+  const { access, add, transport, sent, fault, saved, step, getResult } = await setup(t, '1');
+  const base = access.get().base.revision;
+  add(amount('1', 1234));
+  fault.write = 'busy';
+  await step();
+  const refused = access.get();
+  assert.equal(refused.refusal?.code, 'store_busy');
+  assert.equal((await saved()).revision, base);
+  const choices = createDrawsDeviceActions({
+    jobId, ...access, peek: access.get, durable: () => true, transport,
+    lock: (_subject, work) => work(),
+    controller: () => ({ checkNow: async () => { await step(); } }),
+  });
+  fault.write = undefined;
+  await choices.chooseHuman(refused, 'check_now', () => true);
+  assert.equal(access.get().saveState, 'local');
+  await step(); // The workspace kicks its normal drain after the human choice replaces the record.
+  assert.equal(sent.length, 2);
+  assert.deepEqual(sent[1], sent[0]);
+  assert.deepEqual([sent[1]?.input.baseRevision, sent[1]?.input.currentCents], [base, 1234]);
+  assert.equal(sent[1]?.input.requestId, refused.queue[0]?.requestId);
+  const final = getResult<{ revision: number; data: { book: DrawBook } }>('draws.get_book');
+  assert.equal(final.revision, base + 1);
+  assert.equal(cents(final.data.book, '1'), 1234);
+  assert.equal(access.get().saveState, 'synced');
+});
 
 test('four offline edits survive serialization, sync in order and replay without another revision', async (t) => {
   const { access, add, transport, sent, fault, step, saved } = await setup(t, '1');

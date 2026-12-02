@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import fs, { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
+import { createBillingWriter } from '../src/billing/http-transport.ts';
 import {
   billDocumentFromReadAnswer,
   createCommandQueue,
@@ -1259,6 +1260,64 @@ function withCustomer(taxRateBps = 0): DrawsStore {
   ok(billing(store, 'billing.create_customer', { requestId: 'cus-a', customerId: 'cus-a', name: 'Synthetic Customer A', billingAddress: '1 Sample Road' }));
   return store;
 }
+
+test('busy kept-paper renames leave issue and void unchanged and accept the same requests after unlock', async (t) => {
+  const store = withCustomer();
+  const jobId = 'job-synthetic-1';
+  const drawId = 'd1';
+  readyDraw(store, drawId, 10_000);
+  const baseRevision = store.read(jobId)!.revision;
+  const issue = { requestId: 'busy-paper-issue', baseRevision, drawId, issueDate: '2026-11-30' };
+  const paper = join(store.directory, 'paper');
+  const rename = fs.renameSync;
+  let busy = true;
+  t.mock.method(fs, 'renameSync', (source: fs.PathLike, target: fs.PathLike) => {
+    if (busy && dirname(String(target)) === paper) throw Object.assign(new Error('busy kept paper'), { code: 'EPERM' });
+    return rename(source, target);
+  });
+  t.mock.method(Atomics, 'wait', () => 'timed-out');
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+
+  const beforeIssue = readFileSync(join(store.directory, 'billing.json'));
+  failure(call(store, 'draws.issue_draw', issue), 423, 'store_busy');
+  assert.equal(store.read(jobId)?.revision, baseRevision);
+  assert.equal(store.read(jobId)?.book.draws[0]?.status, 'draft');
+  assert.deepEqual(readFileSync(join(store.directory, 'billing.json')), beforeIssue);
+  assert.deepEqual(readdirSync(paper), []);
+  busy = false;
+  const issued = invoiceOf(call(store, 'draws.issue_draw', issue));
+  assert.equal(issued.number, 'INV-0001');
+  assert.deepEqual(invoiceOf(call(store, 'draws.issue_draw', issue)), issued);
+  assert.equal(store.read(jobId)?.revision, baseRevision + 1);
+  assert.equal(readdirSync(paper).length, 1);
+
+  const sent: string[] = [];
+  const update = createBillingWriter(async (url, init) => {
+    const body = String(init?.body);
+    sent.push(body);
+    const operation = String(url).split('/').at(-1)!;
+    const answer = billing(store, operation, JSON.parse(body).input);
+    return Response.json(answer, { status: httpStatus(answer) });
+  });
+  const voidInput = { invoiceId: issued.invoiceId, baseRevision: invoiceRevision(store, issued.invoiceId), reason: 'Synthetic correction' };
+  busy = true;
+  const beforeVoid = readFileSync(join(store.directory, 'billing.json'));
+  const refused = await update('void_invoice', voidInput);
+  assert.ok(!refused.ok && refused.code === 'store_busy');
+  assert.deepEqual(readFileSync(join(store.directory, 'billing.json')), beforeVoid);
+  assert.equal(reprint(store, issued.invoiceId).status, 'issued');
+  assert.equal(readdirSync(paper).length, 1);
+  busy = false;
+  assert.equal((await update('void_invoice', voidInput)).ok, true);
+  assert.equal(sent[1], sent[0]);
+  const replay = billing(store, 'billing.void_invoice', JSON.parse(sent[0]!).input);
+  assert.equal(replay.ok && (replay.result as { replayed: boolean }).replayed, true);
+  assert.equal(invoiceRevision(store, issued.invoiceId), voidInput.baseRevision + 1);
+  assert.equal(reprint(store, issued.invoiceId).status, 'void');
+  assert.equal(store.read(jobId)?.revision, baseRevision + 1);
+  assert.equal(readdirSync(paper).length, 2);
+});
 
 test('issuing a Draw issues one numbered invoice with its packet; a replay gives the same number; one series with standalone invoices', () => {
   const store = withCustomer(825);

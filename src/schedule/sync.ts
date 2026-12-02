@@ -115,6 +115,10 @@ async function syncQueuedStart(
     if (answer.kind === 'refused' && answer.code === 'schedule_exists' && !saved) throw new Error('The saved schedule could not be read.');
     const latest: ScheduleDraft | null = access.get();
     if (latest?.startRequestId !== requestId || latest.pending?.requestId !== requestId) return 'sent';
+    if (answer.kind === 'refused' && answer.code === 'store_busy') {
+      access.set(applySaveRefused(latest, requestId, answer));
+      return 'sent';
+    }
     const { startRequestId: _, ...record } = latest;
     if (answer.kind === 'accepted') access.set(applySaveAccepted(record, answer, options.newId));
     else if (saved) access.set(applySaveConflict(record, requestId, { serverRevision: saved.revision, serverDocument: saved.document }));

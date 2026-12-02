@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import fs, { mkdtempSync, rmSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -13,7 +14,7 @@ import { maxBillDocumentBytes, messageForCode, type Actor } from './model.ts';
 import { canRunOnline, enqueue, localFromServer, worksOffline } from './offline-draft.ts';
 import { preflightBill, unresolvedBills } from './vendor-bills.ts';
 import {
-  billUnanswered, heldBillAfterReadback, vendorBillActions, vendorBillCommand, vendorBillState, vendorBillTransition as step,
+  billUnanswered, heldBillAfterReadback, holdVendorBill, vendorBillActions, vendorBillCommand, vendorBillState, vendorBillTransition as step,
   type HeldVendorBill, type VendorBillEvent,
 } from './vendor-bill-dialog.ts';
 
@@ -102,7 +103,7 @@ function fixture(t: TestContext) {
     const { name, input } = operationRequestFor(jobId, request);
     return resultFromOperationAnswer(run(name, input));
   };
-  return { run, saved, send };
+  return { directory, run, saved, send };
 }
 
 async function syntheticFile() {
@@ -175,11 +176,6 @@ for (const landed of [true, false]) {
     const stopped = step(pending, { type: 'answered', message: lost.error }).state;
     assert.equal(stopped.message, billUnanswered);
     assert.equal(step(stopped, { type: 'close' }).close, 'closed');
-  const busyMessage = messageForCode('store_busy');
-  const busy = step(pending, { type: 'answered', message: busyMessage }).state;
-  assert.equal(busy.message, busyMessage);
-  assert.equal(busy.lostAnswer, false);
-  assert.deepEqual(vendorBillActions(busy), ['Close']);
     const held: HeldVendorBill = { billId: stopped.billId!, fields: stopped.fields, file: stopped.file };
     assert.equal(heldBillAfterReadback(held, initial.book), held);
     const reopened = vendorBillState(heldBillAfterReadback(held, initial.book));
@@ -218,6 +214,57 @@ for (const landed of [true, false]) {
     assert.deepEqual(vendorBillState(heldBillAfterReadback(held, saved().book)), vendorBillState(null));
   });
 }
+
+test('closing a busy vendor bill keeps the exact request and selected file for Create on reopen', async (t) => {
+  const { directory, saved, send, run } = fixture(t);
+  const initial = saved();
+  const file = await syntheticFile();
+  const rename = fs.renameSync;
+  let busy = true;
+  t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (busy && to === join(directory, 'draws.json')) throw Object.assign(new Error('busy Draws'), { code: 'EPERM' });
+    return rename(from, to);
+  });
+  t.mock.method(Atomics, 'wait', () => 'timed-out');
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const wire: Array<ReturnType<typeof operationRequestFor>> = [];
+  const onCommand = (request: CommandRequest) => {
+    wire.push(operationRequestFor(book.jobId, request));
+    return send(request);
+  };
+
+  const requestId = 'register-bill-busy';
+  const billId = 'bill-busy';
+  const first = step({ ...entered, file }, create);
+  const pending = step(first.state, { type: 'sending', billId, request: { requestId } }).state;
+  const refused = await runScreenCommand(initial, vendorBillCommand(pending, billId, first.send!), { actor, requestId, documentBytes: file.bytes, onCommand });
+  assert.equal(refused.code, 'store_busy');
+  assert.equal(saved().revision, initial.revision);
+  assert.equal(saved().book.bills.length, 0);
+  const stopped = step(pending, { type: 'answered', code: refused.code, message: refused.error, baseRevision: refused.baseRevision }).state;
+  assert.deepEqual(vendorBillActions(stopped), ['Close']);
+  const closed = step(stopped, { type: 'close' });
+  assert.equal(closed.close, 'closed');
+  const held = holdVendorBill(closed.state);
+  assert.deepEqual(held, { fields, file, billId, request: { requestId, baseRevision: initial.revision } });
+  const reopened = vendorBillState(heldBillAfterReadback(held, initial.book));
+  const edited = step(reopened, { type: 'edit', field: 'amount', value: '124.00' });
+  assert.equal(edited.state.request, null);
+  assert.equal(edited.state.file, file);
+
+  busy = false;
+  const retry = step(reopened, create);
+  const result = await runScreenCommand(initial, vendorBillCommand(retry.state, retry.state.billId!, retry.send!), {
+    actor, requestId: retry.state.request?.requestId, retryBaseRevision: retry.state.request?.baseRevision,
+    documentBytes: retry.state.file?.bytes, onCommand,
+  });
+  assert.deepEqual(wire[1], wire[0]);
+  assert.equal(result.ok, true);
+  assert.equal(saved().revision, initial.revision + 1);
+  assert.deepEqual(saved().book.bills.map((bill) => bill.billId), [billId]);
+  assert.equal(run('draws.read_bill_document', { billId }).ok, true);
+});
 
 test('a vendor bill uses the workspace online guard and cannot enter the Draws device queue', () => {
   const clean = localFromServer(book.jobId, { book, revision: 1, invoices: {} });

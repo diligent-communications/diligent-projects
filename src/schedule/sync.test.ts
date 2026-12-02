@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { applyScheduleEdit } from './engine.ts';
+import { httpScheduleTransport } from './http-transport.ts';
 import { taskById, type ScheduleDocument } from './model.ts';
 import {
   adoptNewerServer,
@@ -8,6 +9,7 @@ import {
   editLocal,
   localFromServer,
   markSending,
+  retryAfterRefusal,
   type LocalSchedule,
   type ServerSchedule,
 } from './offline-draft.ts';
@@ -95,6 +97,40 @@ function uncertainRecord() {
   const edited = editLocal(localFromServer('SYN-JOB-1', { revision: 1, document: base }), { kind: 'setDuration', taskId: 'slab', durationDays: 2 }, newId);
   return { ...markSending(edited, 0), saveState: 'uncertain' as const, retryScheduled: false };
 }
+
+test('Schedule Send again resends the busy request before saving edits made in flight', async () => {
+  const newId = ids();
+  const server = fakeServer({ revision: 4, document: base });
+  const initial = editLocal(localFromServer(base.jobId, server.state), { kind: 'setDuration', taskId: 'slab', durationDays: 2 }, newId);
+  const { access, box } = holder(initial);
+  const sent: string[] = [];
+  const transport = httpScheduleTransport(async (_url, init) => {
+    sent.push(String(init?.body));
+    if (sent.length === 1) {
+      access.set(editLocal(box.record!, { kind: 'setDuration', taskId: 'slab', durationDays: 3 }, newId));
+      return Response.json({ ok: false, operation: 'schedule.save', error: { code: 'store_busy', message: 'The saved file is busy.' } }, { status: 423 });
+    }
+    const saved = await server.transport.save(JSON.parse(sent.at(-1)!).input);
+    assert.equal(saved.kind, 'accepted');
+    return Response.json({ ok: true, operation: 'schedule.save', result: saved });
+  });
+  const sync = () => syncScheduleOnce({ get: () => box.record!, set: access.set }, transport, { retryScheduled: false, newId });
+  await sync();
+  assert.equal(box.record?.saveState, 'refused');
+  assert.deepEqual(box.record?.refusal, { code: 'store_busy', message: 'The saved file is busy.' });
+  assert.equal(server.state.revision, 4);
+  const editedAfterRefusal = editLocal(box.record!, { kind: 'setDuration', taskId: 'slab', durationDays: 4 }, newId);
+  assert.notEqual(editedAfterRefusal.pending?.requestId, initial.pending?.requestId);
+  access.set(retryAfterRefusal(box.record!, newId));
+  await sync();
+  assert.equal(sent[1], sent[0]);
+  assert.equal(taskById(server.state.document, 'slab').durationDays, 2);
+  await sync();
+  assert.notEqual(JSON.parse(sent[2]!).input.requestId, initial.pending?.requestId);
+  assert.equal(taskById(server.state.document, 'slab').durationDays, 3);
+  assert.equal(box.record?.saveState, 'synced');
+  assert.deepEqual(server.state.history.map(({ revision }) => revision), [5, 6]);
+});
 
 test('regression: a failed read does not spin; it backs off 2s, 4s, 8s, then every 15s', async () => {
   const clock = manualTimers();

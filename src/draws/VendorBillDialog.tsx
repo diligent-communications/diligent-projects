@@ -1,21 +1,20 @@
 import { useId, useRef, useState } from 'react';
 import { FormDialog } from '../shell/FormDialog.tsx';
-import { newRequestId } from './client.ts';
+import { newRequestId, type JobWriter } from './client.ts';
 import { readChosenFile, type ChosenFile } from './draws-documents.ts';
-import type { Apply } from './draws-screen-shared.ts';
 import { formatMoney, messageForCode, type DrawBook } from './model.ts';
 import { billFileAccept, preflightBill } from './vendor-bills.ts';
 import {
-  billFields, vendorBillActions, vendorBillCommand, vendorBillState, vendorBillTransition,
+  billFields, holdVendorBill, vendorBillActions, vendorBillCommand, vendorBillState, vendorBillTransition,
   type HeldVendorBill, type VendorBillEvent,
 } from './vendor-bill-dialog.ts';
 import './vendor-bill-dialog.css';
 
-export function VendorBillDialog({ book, busy, held, apply, onSaved, onClose }: {
+export function VendorBillDialog({ book, busy, held, run, onSaved, onClose }: {
   book: DrawBook;
   busy: boolean;
   held: HeldVendorBill | null;
-  apply: Apply;
+  run: JobWriter['run'];
   onSaved: (file: ChosenFile | null) => void;
   onClose: (result: 'cancel' | 'closed' | 'saved', draft: HeldVendorBill | null) => void;
 }) {
@@ -29,27 +28,26 @@ export function VendorBillDialog({ book, busy, held, apply, onSaved, onClose }: 
     current.current = next.state;
     setState(next.state);
     if (next.send !== undefined) void deliver(next.send);
-    if (next.close) {
-      const { billId, fields, file, lostAnswer } = next.state;
-      onClose(next.close, lostAnswer && billId ? { billId, fields, file } : null);
-    }
+    if (next.close) onClose(next.close, next.close === 'closed' ? holdVendorBill(next.state) : null);
   }
 
   async function deliver(amountCents: number) {
     const sent = current.current;
     const billId = sent.billId ?? newRequestId('bill');
-    dispatch({ type: 'sending', billId });
-    let message: string | null;
+    const request = sent.request ?? { requestId: newRequestId('register-bill') };
+    dispatch({ type: 'sending', billId, request });
     try {
-      message = await apply(vendorBillCommand(sent, billId, amountCents), {
-        requestId: newRequestId('register-bill'),
+      const outcome = await run(vendorBillCommand(sent, billId, amountCents), {
+        requestId: request.requestId,
+        retryBaseRevision: request.baseRevision,
         documentBytes: sent.file?.bytes,
       });
+      if (outcome.ok) onSaved(sent.file);
+      dispatch({ type: 'answered', code: outcome.code, baseRevision: outcome.baseRevision,
+        message: outcome.ok ? null : outcome.error ?? messageForCode(outcome.code ?? 'command_invalid') });
     } catch {
-      message = messageForCode('server_unreachable');
+      dispatch({ type: 'answered', message: messageForCode('server_unreachable') });
     }
-    if (message === null) onSaved(sent.file);
-    dispatch({ type: 'answered', message });
   }
 
   async function chooseFile(file: File | undefined) {

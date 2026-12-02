@@ -1187,11 +1187,13 @@ export const estimateOperations: readonly OperationDefinition[] = [
           return next;
         });
       } catch (error) {
-        if (documentStored && error instanceof OperationFailure && error.code === 'store_busy') {
+        const metadataBusy = error instanceof OperationFailure && error.code === 'document_attach_not_saved';
+        if (metadataBusy || (documentStored && error instanceof OperationFailure && error.code === 'store_busy')) {
+          const unfinished = metadataBusy ? 'its file record' : 'the job';
           throw new OperationFailure(
             'document_attach_not_saved',
-            `Document ${documentId} is stored, but the job could not be saved. Send the same request again (same requestId) to finish attaching it.`,
-            { documentStored, documentId, requestId: input.requestId },
+            `Document ${documentId} is stored, but ${unfinished} could not be saved. Send the same request again (same requestId) to finish attaching it.`,
+            { documentStored: true, documentId, requestId: input.requestId },
           );
         }
         throw error;

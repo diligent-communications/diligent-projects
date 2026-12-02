@@ -15,11 +15,13 @@ export type CommandRequest = {
   requestId: string;
   /** Revision the change is based on; null when the screen is standalone. */
   baseRevision: number | null;
+  /** A retry uses the original base even if the screen has advanced. */
+  retry?: true;
   /** Bytes of a bill file chosen in the manual upload form, for `register_bill`. */
   documentBytes?: Uint8Array;
 };
 
-export type CommandResult =
+export type CommandResult = (
   | {
       ok: true;
       book: DrawBook;
@@ -42,7 +44,8 @@ export type CommandResult =
       requestId?: string;
       /** The refusal's details from the server (for example `drawIssued: true` when the Draw was saved but its invoice was not). */
       details?: Record<string, unknown>;
-    };
+    }
+) & { baseRevision?: number | null };
 
 /** Gets each change. `localPreview` is the screen's own check of the change and is never shown as saved. */
 export type CommandHandler = (request: CommandRequest, localPreview: DrawBook) => CommandResult | Promise<CommandResult>;
@@ -103,6 +106,7 @@ export type RunOptions = {
   requestId?: string;
   now?: () => string;
   documentBytes?: Uint8Array;
+  retryBaseRevision?: number | null;
 };
 
 function refused(state: ScreenState, code: string, requestId: string, message?: string, confirmed = false, details?: Record<string, unknown>): CommandOutcome {
@@ -112,6 +116,9 @@ function refused(state: ScreenState, code: string, requestId: string, message?: 
 /** Check a change locally, then apply it (standalone) or send it and keep only the server's answer. */
 export async function runScreenCommand(state: ScreenState, command: DrawCommand, options: RunOptions): Promise<CommandOutcome> {
   const requestId = options.requestId ?? newRequestId();
+  const { retryBaseRevision } = options;
+  const retry = retryBaseRevision !== undefined;
+  const baseRevision = retry ? retryBaseRevision : state.revision;
   const now = options.now?.() ?? new Date().toISOString();
   let preview: DrawBook;
   try {
@@ -138,17 +145,18 @@ export async function runScreenCommand(state: ScreenState, command: DrawCommand,
   }
   let result: CommandResult;
   try {
-    result = await options.onCommand({ command, requestId, baseRevision: state.revision, documentBytes: options.documentBytes }, preview);
+    result = await options.onCommand({ command, requestId, baseRevision, documentBytes: options.documentBytes, ...(retry ? { retry: true } : {}) }, preview);
   } catch {
     return refused(state, 'server_unreachable', requestId);
   }
   if (!result || typeof result !== 'object') return refused(state, 'server_unreachable', requestId);
   if (!result.ok) {
+    const sentBase = result.baseRevision === undefined ? baseRevision : result.baseRevision;
     // Reload the server's book when it sent one (for example after a stale revision); never keep the local preview.
     if (result.book) {
-      return refused({ book: result.book, revision: result.revision ?? result.serverRevision ?? state.revision }, result.code, result.requestId ?? requestId, result.message ?? messageForCode(result.code), true, result.details);
+      return { ...refused({ book: result.book, revision: result.revision ?? result.serverRevision ?? state.revision }, result.code, result.requestId ?? requestId, result.message ?? messageForCode(result.code), true, result.details), baseRevision: sentBase };
     }
-    return refused(state, result.code, result.requestId ?? requestId, result.message ?? messageForCode(result.code), false, result.details);
+    return { ...refused(state, result.code, result.requestId ?? requestId, result.message ?? messageForCode(result.code), false, result.details), baseRevision: sentBase };
   }
   const revision = result.revision ?? state.revision;
   if (command.type === 'issue_draw') {
@@ -280,7 +288,7 @@ export type JobWriterConfig = {
 };
 
 export type JobWriter = {
-  run: (command: DrawCommand, extra?: { documentBytes?: Uint8Array; requestId?: string; fieldKey?: string }) => Promise<CommandOutcome>;
+  run: (command: DrawCommand, extra?: Pick<RunOptions, 'documentBytes' | 'requestId' | 'retryBaseRevision'> & { fieldKey?: string }) => Promise<CommandOutcome>;
   /** Read the book again; an answer for another job, or one after `close`, is ignored. */
   reload: (load: () => Promise<ScreenState | null> | ScreenState | null) => Promise<'loaded' | 'failed' | 'ignored'>;
   inFlight: () => number;
@@ -311,7 +319,9 @@ export function createJobWriter(config: JobWriterConfig): JobWriter {
         const start = config.getState();
         const requestId = extra.requestId ?? newRequestId();
         if (!isCurrent(start)) return droppedOutcome(start, requestId);
-        const outcome: CommandOutcome = { ...(await runScreenCommand(start, command, { ...config.options(), requestId, documentBytes: extra.documentBytes })), baseRevision: start.revision };
+        const result = await runScreenCommand(start, command, { ...config.options(), ...extra, requestId });
+        const outcome = { ...result, baseRevision: result.baseRevision === undefined
+          ? (extra.retryBaseRevision === undefined ? start.revision : extra.retryBaseRevision) : result.baseRevision };
         if (queue.closed() || (outcome.confirmed && outcome.state.book.jobId !== config.jobId)) return droppedOutcome(start, outcome.requestId);
         config.show(nextScreenState(config.getState(), outcome));
         config.onOutcome?.(outcome, extra.fieldKey);

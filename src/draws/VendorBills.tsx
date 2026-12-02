@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { billBytesMatch, type BillDocumentBytes } from './client.ts';
+import { billBytesMatch, type BillDocumentBytes, type JobWriter } from './client.ts';
 import { readChosenFile, showDocument, type DocumentStore } from './draws-documents.ts';
 import { errorMessage, formatMoney, messageForCode, parseMoney, type DrawBook, type VendorBill } from './model.ts';
 import { sha256HexBytes } from './packet.ts';
@@ -11,6 +11,9 @@ import { heldBillAfterReadback, type HeldVendorBill } from './vendor-bill-dialog
 export function VendorBillPanel({
   book,
   apply,
+  run,
+  heldBill,
+  setHeldBill,
   busy,
   documents,
   standalone,
@@ -18,6 +21,9 @@ export function VendorBillPanel({
 }: {
   book: DrawBook;
   apply: Apply;
+  run: JobWriter['run'];
+  heldBill: HeldVendorBill | null;
+  setHeldBill: (held: HeldVendorBill | null) => void;
   busy: boolean;
   documents: DocumentStore;
   standalone: boolean;
@@ -26,12 +32,11 @@ export function VendorBillPanel({
   const unresolved = unresolvedBills(book);
   const [query, setQuery] = useState('');
   const [dialogOpen, setDialogOpen] = useState(false);
-  const [heldBill, setHeldBill] = useState<HeldVendorBill | null>(null);
   const addButton = useRef<HTMLButtonElement>(null);
   const held = heldBillAfterReadback(heldBill, book);
   useEffect(() => {
     if (heldBill && !held) setHeldBill(null);
-  }, [heldBill, held]);
+  }, [heldBill, held, setHeldBill]);
   const found = query.trim() ? lookupBills(book, query) : [];
   return (
     <details className="vendor-panel" open={unresolved.bills.length > 0}>
@@ -123,7 +128,7 @@ export function VendorBillPanel({
           </button>
         </div>
         {dialogOpen ? <VendorBillDialog
-          book={book} busy={busy} held={held} apply={apply}
+          book={book} busy={busy} held={held} run={run}
           onSaved={(file) => {
             if (file && standalone) documents.set(file.document.sha256, { bytes: file.bytes, document: file.document });
           }}

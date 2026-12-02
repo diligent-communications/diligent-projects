@@ -52,7 +52,8 @@ import { PoolPane, ChargePane, AddChargePane, TaxChoice } from './DrawsPanes.tsx
 import { DrawsRefusal, DrawSummary } from './DrawSummary.tsx';
 import { VendorBillPanel } from './VendorBills.tsx';
 import { InvoiceTab, PacketView } from './PacketView.tsx';
-import { type ApplyOptions, type Apply, localId, type PaneKey, DraftContext, type DraftStore } from './draws-screen-shared.ts';
+import { type Apply, localId, type PaneKey, DraftContext, type DraftStore } from './draws-screen-shared.ts';
+import type { HeldVendorBill } from './vendor-bill-dialog.ts';
 import { useDrawsDeviceChoice } from './useDraft.ts';
 import './draws.css';
 
@@ -93,7 +94,7 @@ type Props = {
   issueDisabledReason?: string;
 };
 
-type Run = (command: DrawCommand, options?: ApplyOptions) => Promise<CommandOutcome>;
+type IssueCommand = Extract<DrawCommand, { type: 'issue_draw' }>;
 
 /** A write failure for the saved invoice identity, before or after a reload. */
 type UnfinishedIssue = { drawId: string; drawNumber: number | null; invoiceId: string; message: string };
@@ -107,6 +108,7 @@ export type IssueConfirm = {
   billTo: BillToRead;
   /** The chosen Bill to customer ID; '' bills the job's customer label with no address. */
   billToId: string;
+  retry?: { command: IssueCommand; requestId: string; baseRevision?: number | null };
 };
 
 export function openIssueConfirmState(drawId: string, openId: number, hasReadBillTo: boolean): IssueConfirm {
@@ -140,14 +142,14 @@ export function issueConfirmWithBillToRead(
 }
 
 export function issueConfirmWithBillToId(confirm: IssueConfirm | null, drawId: string, billToId: string): IssueConfirm | null {
-  if (!confirm || confirm.drawId !== drawId) return confirm;
-  return { ...confirm, billToId };
+  if (!confirm || confirm.drawId !== drawId || confirm.billToId === billToId) return confirm;
+  return { ...confirm, billToId, retry: undefined };
 }
 
 export function issueCommandForConfirm(
   confirm: IssueConfirm | null,
-  base: Extract<DrawCommand, { type: 'issue_draw' }>,
-): DrawCommand | null {
+  base: IssueCommand,
+): IssueCommand | null {
   if (!confirm || confirm.drawId !== base.drawId) return null;
   return confirm.billToId ? { ...base, billToCustomerId: confirm.billToId } : base;
 }
@@ -217,6 +219,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   const [issueConfirm, setIssueConfirm] = useState<IssueConfirm | null>(null);
   const issueConfirmSeq = useRef(0);
   const [issueError, setIssueError] = useState<{ drawId: string; message: string } | null>(null);
+  const [heldBill, setHeldBill] = useState<HeldVendorBill | null>(null);
   /** Bill file bytes kept by SHA-256 when the screen runs standalone (the synthetic bill store). */
   const documents = useRef(new Map<string, { bytes: Uint8Array; document: BillDocument }>());
   const stateRef = useRef(state);
@@ -358,11 +361,16 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     }
     // The packet prints the issuer's own calendar day, frozen with it, never the UTC day of the issue time.
     const base = { type: 'issue_draw', drawId: draw.drawId, issueDate: localBusinessDate(new Date()) } as const;
-    const command = issueCommandForConfirm(confirm, base);
+    const command = confirm.retry?.command ?? issueCommandForConfirm(confirm, base);
     if (!command) return;
-    const requestId = newRequestId('issue');
-    const outcome = await run(command, { requestId });
-    setIssueConfirm((current) => (current?.openId === confirm.openId ? null : current));
+    const requestId = confirm.retry?.requestId ?? newRequestId('issue');
+    const outcome = await run(command, { requestId, retryBaseRevision: confirm.retry?.baseRevision });
+    setIssueConfirm((current) => {
+      if (current?.openId !== confirm.openId) return current;
+      return outcome.code === 'store_busy' && !drawIssuedWithoutInvoice(outcome)
+        ? { ...current, retry: { command, requestId, baseRevision: outcome.baseRevision } }
+        : null;
+    });
     setIssueError(
       outcome.ok || drawIssuedWithoutInvoice(outcome)
         ? null
@@ -373,7 +381,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
 
   const refusedField = Object.keys(draftPending).find((key) => drafts[key]?.error);
   const fieldBanner = fieldReload && draftPending[fieldReload.key] === 'invalid' ? drafts[fieldReload.key]?.error : null;
-  const bannerError = commandError ?? fieldBanner;
+  const bannerError = activeConfirm?.retry && commandError === activeIssueError ? fieldBanner : commandError ?? fieldBanner;
   const reloadOffer = commandError ? commandReloadOffer : fieldBanner ? fieldReload?.offer : null;
   const addRefusals = pendingAdds.flatMap(({ key, row }) => row.error ? [{ key, message: row.error, offer: row.offer }] : []);
   const refusalDetail = [
@@ -426,7 +434,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
    * a write still running is not sent again, an answer never puts back an older book, and nothing is
    * sent or shown once this job's screen is gone.
    */
-  const run: Run = (command, options = {}) => {
+  const run: JobWriter['run'] = (command, options = {}) => {
     const writer = writerRef.current;
     if (!writer) return Promise.resolve({ state: stateRef.current, ok: false, code: 'job_left', error: null, requestId: '', confirmed: false, needsReload: false });
     return writer.run(command, options);
@@ -721,6 +729,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
                 {activeConfirm.billTo.status === 'ready' ? (
                   <select
                     value={activeConfirm.billToId}
+                    disabled={busy}
                     onChange={(event) => setIssueConfirm((current) => issueConfirmWithBillToId(current, activeConfirm.drawId, event.target.value))}
                   >
                     <option value="">{book.customerLabel || 'Job customer'} (job customer, no address)</option>
@@ -907,7 +916,8 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         )}
         {/* Vendor bills can be added, looked up and matched at any time, even before the first draft Draw. */}
         {!draw || view === 'sheet' ? (
-          <VendorBillPanel book={book} apply={apply} busy={busy} documents={documents.current} standalone={!onCommand} readDocument={onReadBillDocument} />
+          <VendorBillPanel book={book} apply={apply} run={run} heldBill={heldBill} setHeldBill={setHeldBill}
+            busy={busy} documents={documents.current} standalone={!onCommand} readDocument={onReadBillDocument} />
         ) : null}
       </section>
       <HelperPane open={paneOpen} title={paneTitle} onClose={closePane} rowKey={paneKey ?? undefined} firstFigure={draw ? drawColumnKey(draw.drawId) : undefined}>

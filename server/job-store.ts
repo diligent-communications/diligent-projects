@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
+import { OperationFailure } from './catalog.ts';
 import { cleanStoreStages, discardStoreStage, renameStorePath, replaceStoreFile } from './store-write.ts';
 import { maxDocumentBytes } from '../src/jobs/limits.ts';
 import {
@@ -173,7 +174,18 @@ export function createJobStore(directory: string): JobStore {
     requireId(metaName);
     const metaPath = confinedPath(directory, ['documents', jobId, metaName]);
     const stored: JobDocument = { ...document, byteLength: staged.byteLength, sha256: staged.sha256 };
-    const writeMeta = () => replaceStoreFile(metaPath, `${JSON.stringify(stored)}\n`);
+    const writeMeta = () => {
+      try {
+        replaceStoreFile(metaPath, `${JSON.stringify(stored)}\n`);
+      } catch (error) {
+        if (error instanceof OperationFailure && error.code === 'store_busy') {
+          throw new OperationFailure('document_attach_not_saved',
+            `Document ${document.id} has been stored, but its file record could not be saved. Try saving the same file again.`,
+            { documentStored: true, documentId: document.id });
+        }
+        throw error;
+      }
+    };
     // A document ID names one file forever. Earlier revisions may still list it after it is removed from the job,
     // so stored bytes are never replaced: the same bytes are accepted as a repeat, different bytes are refused.
     if (existsSync(bytesPath) || existsSync(metaPath)) {

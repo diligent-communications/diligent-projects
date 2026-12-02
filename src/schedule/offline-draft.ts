@@ -9,7 +9,7 @@
  *   the same base revision. Anything else becomes a conflict, never an overwrite.
  * - Edits made while a save is in flight or unresolved are coalesced on the device and sent as one later save.
  * - A requestId is bound to exactly one body. Once a body has been sent, any different body gets a new requestId.
- * - A refused save never dead-ends the device: the next edit (or Send again) starts a fresh save.
+ * - An edit after a refusal starts a fresh save. Send again reuses the original request when the store was busy.
  * - Status text says "will retry" only when a retry is actually scheduled.
  * - A brand-new schedule started on the device has baseRevision 0 and is created by its first save.
  */
@@ -140,10 +140,13 @@ export function localFromNewSchedule(jobId: string, document: ScheduleDocument, 
   };
 }
 
-/** After a refusal, send the device copy again as a new save (new requestId) without making another edit first. */
+/** Retry a busy save as sent, or start a new save of the device copy after another refusal. */
 export function retryAfterRefusal(record: LocalSchedule, newId: IdSource = defaultId): LocalSchedule {
   if (record.saveState !== 'refused') return record;
-  return { ...record, pending: freshPending(record.baseRevision, record.document, newId), saveState: 'local', retryScheduled: false, refusal: null };
+  const pending = record.refusal?.code === 'store_busy' && record.pending
+    ? { ...record.pending, submitted: false }
+    : freshPending(record.baseRevision, record.document, newId);
+  return { ...record, pending, saveState: 'local', retryScheduled: false, refusal: null };
 }
 
 /**

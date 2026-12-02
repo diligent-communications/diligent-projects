@@ -151,7 +151,7 @@ test('blocked staging cleanup preserves the busy refusal and a later save clears
   assert.deepEqual(readdirSync(directory), ['theme.json']);
 });
 
-test('a busy job save after document publication reports the partial attach and replays the original ID', (t) => {
+test('busy document publication, sidecar and job writes report what was saved and retry the original attach', (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'projects-partial-attach-'));
   const store = createJobStore(directory);
   const actor = { kind: 'agent' } as const;
@@ -160,13 +160,15 @@ test('a busy job save after document publication reports the partial attach and 
   const call = (operation: string, input: Record<string, unknown>) => runOperation(store, operation, { jobId, ...input }, actor);
   assert.equal(call('job.create', { customerName: 'Synthetic Customer', siteLabel: 'Synthetic Site' }).ok, true);
   const jobsPath = join(directory, 'jobs.json');
+  const bytesPath = join(directory, 'documents', jobId, documentId);
+  const metaPath = `${bytesPath}.json`;
   const original = readFileSync(jobsPath);
   const rename = fs.renameSync;
-  let blocked = true;
+  let blocked: string | undefined = bytesPath;
   let documentPublications = 0;
   t.mock.method(fs, 'renameSync', (source: fs.PathLike, target: fs.PathLike) => {
-    if (blocked && target === jobsPath) throw Object.assign(new Error('busy jobs file'), { code: 'EACCES' });
-    if (target === join(directory, 'documents', jobId, documentId)) documentPublications++;
+    if (target === blocked) throw Object.assign(new Error('busy destination'), { code: 'EACCES' });
+    if (target === bytesPath) documentPublications++;
     return rename(source, target);
   });
   t.mock.method(Atomics, 'wait', () => 'timed-out');
@@ -178,6 +180,25 @@ test('a busy job save after document publication reports the partial attach and 
   });
 
   const request = { baseRevision: 1, requestId: 'attach-sample', documentId, name: 'sample.txt', bytesBase64: 'c2FtcGxl' };
+  const unpublished = call('document.attach', request);
+  assert.equal(httpStatus(unpublished), 423);
+  assert.ok(!unpublished.ok && unpublished.error.code === 'store_busy');
+  assert.equal(fs.existsSync(bytesPath), false);
+  assert.deepEqual(readFileSync(jobsPath), original);
+
+  blocked = metaPath;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const sidecar = call('document.attach', request);
+    assert.equal(httpStatus(sidecar), 503);
+    assert.ok(!sidecar.ok && sidecar.error.code === 'document_attach_not_saved');
+    assert.match(sidecar.error.message, /file record.*same request/);
+    assert.deepEqual(sidecar.error.details, { documentStored: true, documentId, requestId: request.requestId });
+    assert.equal(readFileSync(bytesPath, 'utf8'), 'sample');
+    assert.equal(fs.existsSync(metaPath), false);
+    assert.deepEqual(readFileSync(jobsPath), original);
+  }
+
+  blocked = jobsPath;
   const partial = call('document.attach', request);
   assert.equal(httpStatus(partial), 503);
   assert.deepEqual(partial, { ok: false, operation: 'document.attach', error: {
@@ -189,7 +210,7 @@ test('a busy job save after document publication reports the partial attach and 
   assert.deepEqual(store.readJob(jobId)?.snapshot.documents, []);
   assert.equal(store.readDocument(jobId, documentId)?.bytes.toString(), 'sample');
 
-  blocked = false;
+  blocked = undefined;
   assert.equal(call('document.attach', request).ok, true);
   const replay = call('document.attach', request);
   assert.equal(replay.ok && (replay.result as { replayed: boolean }).replayed, true);
