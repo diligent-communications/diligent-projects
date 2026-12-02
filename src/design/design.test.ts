@@ -22,14 +22,14 @@ function pinned(): Map<string, { bytes: number; sha256: string }> {
   return new Map(Array.from(record.matchAll(/^\| `([^`]+)` \| [^|]+ \| (\d+) \| `([0-9a-f]{64})` \|$/gm), ([, file, bytes, sha]) => [file!, { bytes: Number(bytes), sha256: sha! }]));
 }
 
-test('the copied token and grid-variable blocks match their recorded hashes', () => {
+test('the copied token and grid-variable blocks and shared shell values match their recorded hashes', () => {
   const record = pinned();
-  assert.deepEqual([...record.keys()].sort(), ['grid-vars.css', 'tokens.css']);
+  assert.deepEqual([...record.keys()].sort(), ['grid-vars.css', 'shell.css', 'tokens.css']);
   // The values recorded when the copy was taken from Diligent Communications at ef01c51.
   assert.equal(record.get('tokens.css')?.sha256, '51b6777093389c0f5006ded684bc86e34f85ddc474149b34f2f6b2859260673b');
   assert.equal(record.get('grid-vars.css')?.sha256, 'a4870d2373fb09ca665df19e72111e3e9b0049c8f7596b0c27f86729875e8f84');
   for (const [file, want] of record) {
-    const block = Buffer.from(copiedBlock(file), 'utf8');
+    const block = Buffer.from(file === 'shell.css' ? read(file).split('\n').slice(1).join('\n') : copiedBlock(file), 'utf8');
     assert.equal(block.length, want.bytes, `${file}: the copied block has the recorded size`);
     assert.equal(createHash('sha256').update(block).digest('hex'), want.sha256, `${file}: the copied block has the recorded SHA-256`);
   }
@@ -196,14 +196,17 @@ test("Schedule's sheet is the grid at every desktop width: its columns fit besid
   // fixed column widths, at every desktop width, and there is no card layout: below 600 px the grid's own two-line
   // rows take over (sheet.css). At a 1280 px window the room beside the sidebar and the open helper pane, inside the
   // shell's gutters and the grid's 1 px borders, is 766 px, or 751 px when the page's scroll bar shows.
+  const { DEFAULT_SHELL_LAYOUT, helperWidth, sidebarWidth } = await import('../shell/resize.ts');
   const tokens = copiedBlock('tokens.css');
   const size32 = Number(/--base-size-32: ([\d.]+)rem;/.exec(tokens)?.[1]) * 16;
   const sidebar = Number(/--sidebar-width: calc\(var\(--base-size-32\) \* (\d+)\);/.exec(tokens)?.[1]) * size32;
   assert.equal(sidebar, 192);
+  assert.equal(sidebarWidth(DEFAULT_SHELL_LAYOUT), sidebar);
   const ui = withoutComments(read('ui.css'));
-  assert.match(ui, /@media \(min-width: 1000px\) \{\s*\.app-shell \{\s*display: grid;\s*grid-template-columns: var\(--sidebar-width\)/);
+  assert.match(ui, /@media \(min-width: 1000px\) \{\s*\.app-shell \{\s*display: grid;\s*grid-template-columns: var\(--sidebar-panel-width, var\(--sidebar-width\)\)/);
   const helper = Number(/--helper-width: calc\(var\(--base-size-32\) \* (\d+)\);/.exec(ui)?.[1]) * size32;
   assert.equal(helper, 288, 'the pane at 1280 px');
+  assert.equal(helperWidth(DEFAULT_SHELL_LAYOUT, 1280), helper);
   const gutter = Number(/\.estimate-app \{\s*max-width: \d+px;\s*margin: 0 auto;\s*padding: (\d+)px;/.exec(ui)?.[1]);
   assert.equal(gutter, 16);
 
@@ -239,6 +242,7 @@ test('the phone header never hides a dialog its actions open: an open modal that
 
 test('a sheet grows a column only on an uncapped page, so the helper pane opening or closing never changes its widths', async () => {
   const { roomForGrowth, helperWidthFor } = await import('../grid/layout.ts');
+  const { DEFAULT_SHELL_LAYOUT, helperWidth, sidebarWidth } = await import('../shell/resize.ts');
   const app = read('../ui/JobApp.tsx');
   const css = ['../ui/job.css', '../schedule/schedule.css', '../billing/billing.css', '../draws/draws.css', 'ui.css'].map((file) => withoutComments(read(file))).join('\n');
   const uncapped = (shell: string) => new RegExp(`\.estimate-app\.${shell} \{[^}]*max-width: none;`).test(css);
@@ -261,12 +265,16 @@ test('a sheet grows a column only on an uncapped page, so the helper pane openin
 
   // Why a capped page may not grow: the pane takes less than its own width from the sheet there, so the room counted
   // with the pane open and with it closed differ, and the grid would be made again on every toggle.
-  const sheetWidth = (window: number, paneOpen: boolean, cap: number | null) => {
-    const main = window - 192 - (paneOpen ? helperWidthFor(window) : 0);
+  const sheetWidth = (window: number, paneOpen: boolean, cap: number | null, layout = DEFAULT_SHELL_LAYOUT) => {
+    const main = window - sidebarWidth(layout) - (paneOpen ? helperWidth(layout, window) : 0);
     return (cap === null ? main : Math.min(cap, main)) - 32;
   };
   for (const window of [1280, 1366, 1440, 1536, 1600, 1920]) {
+    assert.equal(helperWidth(DEFAULT_SHELL_LAYOUT, window), helperWidthFor(window), `${window} px, the shell and the sheet agree on the default width`);
     assert.equal(roomForGrowth(sheetWidth(window, false, null), window, false), roomForGrowth(sheetWidth(window, true, null), window, true), `${window} px, uncapped: the same room`);
+    const resized = { sidebarWidth: 230, collapsed: false, helperWidth: 444 };
+    const pane = helperWidth(resized, window);
+    assert.equal(roomForGrowth(sheetWidth(window, false, null, resized), window, false, pane), roomForGrowth(sheetWidth(window, true, null, resized), window, true, pane), `${window} px, resized: the same room`);
   }
   assert.notEqual(roomForGrowth(sheetWidth(1440, false, 1120), 1440, false), roomForGrowth(sheetWidth(1440, true, 1120), 1440, true), '1440 px, capped: the room differs');
 });

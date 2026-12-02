@@ -5,17 +5,19 @@
  * A screen that names itself (Billing) fills the header line through `ViewHead`; inside a job the header line is a
  * way back to Jobs and the job's name, with the screen's actions at the right.
  */
-import { createContext, useContext, useEffect, useMemo, useState, type MouseEvent, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { HelperSlotContext } from './HelperPane.tsx';
+import { HelperContents, HelperSlotContext } from './HelperPane.tsx';
 import { Icon } from './icons.tsx';
 import { navModel, type JobStage, type NavEntry } from './nav.ts';
+import { HELPER_MIN, SIDEBAR_MAX, SIDEBAR_RAIL, dragPanel, helperMax, helperWidth, loadShellLayout, movePanel, resetPanel, resizeArrow, saveShellLayout, sidebarWidth, writePanelWidths, type ShellLayout } from './resize.ts';
 import type { Route } from './routes.ts';
 import { useStatusItems, useTabCounts, type StatusItem } from './status.ts';
 
 const HeadSlot = createContext<HTMLElement | null>(null);
 /** Inside a job, the job's own facts that open every screen's header line: its ID and its customer. */
 const JobFacts = createContext<ReactNode>(null);
+const shellStorage = () => window.localStorage;
 
 export function AppShell({ route, jobId, customer, stage, jobCount, title, meta, actions, children }: {
   route: Route;
@@ -34,8 +36,85 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
   const nav = navModel(route, jobId, { ...stage, toConfirm: stage.toConfirm ?? counts[`schedule:${jobId}`] ?? null }, jobCount);
   const [slot, setSlot] = useState<HTMLElement | null>(null);
   const [pane, setPane] = useState<HTMLElement | null>(null);
-  const [paneOpen, setPaneOpen] = useState(false);
-  const helper = useMemo(() => ({ node: pane, setOpen: setPaneOpen }), [pane]);
+  const [paneRequested, requestPane] = useState(false);
+  const [paneOverride, setPaneOverride] = useState<boolean | null>(null);
+  const paneOpen = paneOverride ?? paneRequested;
+  const setPaneOpen = useCallback((open: boolean) => {
+    requestPane(open);
+    setPaneOverride(null);
+  }, []);
+  const helper = useMemo(() => ({ node: pane, setOpen: setPaneOpen, visible: paneOpen }), [pane, paneOpen, setPaneOpen]);
+  const frame = useRef<HTMLDivElement>(null);
+  const activeDrag = useRef<(() => void) | null>(null);
+  const [layout, setLayout] = useState(() => loadShellLayout(shellStorage));
+  const [viewport, setViewport] = useState(() => typeof window === 'undefined' ? 0 : window.innerWidth);
+  const applyLayout = useCallback((next: ShellLayout) => {
+    setLayout(next);
+    saveShellLayout(shellStorage, next);
+  }, []);
+  const toggleSidebar = useCallback(() => applyLayout({ ...layout, collapsed: !layout.collapsed }), [applyLayout, layout]);
+  useLayoutEffect(() => {
+    if (frame.current && !activeDrag.current) writePanelWidths(frame.current, layout, viewport);
+  }, [layout, viewport]);
+  useEffect(() => {
+    const resize = () => setViewport(window.innerWidth);
+    window.addEventListener('resize', resize);
+    return () => {
+      window.removeEventListener('resize', resize);
+      activeDrag.current?.();
+    };
+  }, []);
+  useEffect(() => setPaneOverride(null), [route, jobId]);
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.repeat || event.isComposing || !event.ctrlKey || event.metaKey || event.shiftKey || event.code !== 'KeyB') return;
+      if (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable], [role="textbox"], dialog')) return;
+      if (!event.altKey && window.innerWidth < 1000) return;
+      event.preventDefault();
+      if (event.altKey) setPaneOverride(!paneOpen);
+      else toggleSidebar();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [paneOpen, toggleSidebar]);
+
+  function resizeHandle(panel: 'sidebar' | 'helper') {
+    const sidebar = panel === 'sidebar';
+    return (
+      <div
+        className={`shell-resize-handle shell-resize-${panel}`}
+        role="separator"
+        aria-label={sidebar ? 'Resize sidebar' : 'Resize helper panel'}
+        aria-controls={sidebar ? 'projects-main-navigation' : 'projects-helper-pane'}
+        aria-orientation="vertical"
+        aria-valuemin={sidebar ? SIDEBAR_RAIL : HELPER_MIN}
+        aria-valuemax={sidebar ? SIDEBAR_MAX : helperMax(viewport, sidebarWidth(layout))}
+        aria-valuenow={sidebar ? sidebarWidth(layout) : helperWidth(layout, viewport)}
+        tabIndex={0}
+        onPointerDown={(event) => {
+          const element = frame.current;
+          if (!element || activeDrag.current || !event.isPrimary || event.button !== 0) return;
+          event.preventDefault();
+          event.currentTarget.focus({ preventScroll: true });
+          activeDrag.current = dragPanel(event.nativeEvent, event.currentTarget,
+            (delta) => writePanelWidths(element, movePanel(layout, panel, delta, window.innerWidth, false), window.innerWidth),
+            (delta) => {
+              activeDrag.current = null;
+              const next = movePanel(layout, panel, delta, window.innerWidth);
+              writePanelWidths(element, next, window.innerWidth);
+              if (next !== layout) applyLayout(next);
+            });
+        }}
+        onDoubleClick={() => applyLayout(resetPanel(layout, panel))}
+        onKeyDown={(event) => {
+          const delta = resizeArrow(event.key);
+          if (!delta || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || activeDrag.current) return;
+          event.preventDefault();
+          applyLayout(movePanel(layout, panel, delta, viewport));
+        }}
+      />
+    );
+  }
   const back = nav.jobTabs ? (
     <a className="back" href="#/"><Icon name="back" /><span>Jobs</span></a>
   ) : route.name === 'billing' && route.view.name === 'invoice' ? (
@@ -51,10 +130,16 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
     <HeadSlot.Provider value={slot}>
      <JobFacts.Provider value={jobFacts}>
       <HelperSlotContext.Provider value={helper}>
-        <div className="app-shell" data-route={route.name} data-helper={paneOpen ? 'open' : undefined}>
+        <div className="app-shell" ref={frame} data-route={route.name} data-helper={paneOpen ? 'open' : undefined} data-sidebar={layout.collapsed ? 'rail' : undefined}>
           <header className="bar">
-            <a className="home" href="#/"><span className="home-mark" aria-hidden="true">P</span>Projects</a>
-            <nav className="nav" aria-label="Main">
+            <div className="sidebar-brand">
+              <a className="home" href="#/"><span className="home-mark" aria-hidden="true">P</span>Projects</a>
+              <button type="button" className="button button-plain sidebar-toggle" aria-controls="projects-main-navigation" aria-expanded={!layout.collapsed} aria-label={layout.collapsed ? 'Expand sidebar' : 'Collapse sidebar'} onClick={toggleSidebar}>
+                <Icon name="back" />
+                <span className="sidebar-tooltip" aria-hidden="true">{layout.collapsed ? 'Expand sidebar' : 'Collapse sidebar'}</span>
+              </button>
+            </div>
+            <nav className="nav" aria-label="Main" id="projects-main-navigation">
               {nav.sections.map((section) => (
                 <div className="nav-section" key={section.heading ?? 'top'}>
                   {section.heading ? <p className="nav-head" aria-hidden="true">{section.heading}</p> : null}
@@ -65,6 +150,7 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
                 {nav.foot.map((entry) => <NavLink key={entry.key} entry={entry} className="nav-link" />)}
               </div>
             </nav>
+            {resizeHandle('sidebar')}
           </header>
           <main className="app-main">
             {title === null ? (
@@ -83,9 +169,12 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
                 {nav.jobTabs.map((entry) => <NavLink key={entry.key} entry={entry} className="job-tab" />)}
               </nav>
             ) : null}
-            {children}
+            <div className="app-content">{children}</div>
           </main>
-          <aside className="helper-pane" aria-label="Helper" hidden={!paneOpen} ref={setPane} />
+          <aside className="helper-pane" id="projects-helper-pane" aria-label="Helper" hidden={!paneOpen} ref={setPane}>
+            {paneOpen && !paneRequested ? <HelperContents title="Helper" onClose={() => setPaneOverride(false)} visible /> : null}
+          </aside>
+          {paneOpen ? resizeHandle('helper') : null}
         </div>
         <StatusBar />
       </HelperSlotContext.Provider>
@@ -100,6 +189,7 @@ function NavLink({ entry, className }: { entry: NavEntry; className: string }) {
       <Icon name={entry.icon} />
       <span className="nav-name">{entry.label}</span>
       {entry.count != null ? <span className="count">{entry.count}</span> : null}
+      {className === 'nav-link' ? <span className="sidebar-tooltip" aria-hidden="true">{entry.label}</span> : null}
     </>
   );
   if (entry.href === null) {

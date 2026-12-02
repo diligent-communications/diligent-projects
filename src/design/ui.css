@@ -7,10 +7,14 @@
  * their own.
  */
 
+@import './shell.css';
+
 :root {
+  --shell-header-room: calc(var(--base-size-44) + var(--base-size-4));
+  --shell-tabs-room: var(--base-size-44);
   /* The status footer's height, and the room the page has above it. */
-  --status-room: var(--base-size-44);
-  --page-room: calc(100dvh - var(--status-room) - var(--borderWidth-thin) - env(safe-area-inset-bottom));
+  --status-room: calc(var(--base-size-44) + var(--borderWidth-thin) + env(safe-area-inset-bottom));
+  --page-room: calc(100dvh - var(--status-room));
   /* The helper pane, beside the sheet from 1200 px: 288 px, 320 px from 1440 px. */
   --helper-width: calc(var(--base-size-32) * 9);
 }
@@ -23,7 +27,9 @@
 
 @media (min-width: 601px) and (pointer: fine) {
   :root {
-    --status-room: var(--base-size-24);
+    --status-room: calc(var(--base-size-24) + env(safe-area-inset-bottom));
+    --shell-header-room: var(--shell-strip-height);
+    --shell-tabs-room: var(--shell-tab-height);
   }
 }
 
@@ -114,21 +120,62 @@ html:has(.app-shell) body {
 }
 
 .app-shell {
-  box-sizing: border-box;
   height: var(--page-room);
   overflow-y: auto;
   background: var(--bgColor-default);
   color: var(--fgColor-default);
 }
 
-@media (max-width: 600px) {
-  /* Draws measures its two-column grid before the populated sheet makes the shell scroll. */
-  .app-shell:has(.draws-screen) { scrollbar-gutter: stable; }
-}
-
 .app-main {
   min-width: 0;
   padding-bottom: var(--base-size-32);
+}
+
+@media screen and (min-width: 1000px) and (pointer: fine) {
+  .app-shell {
+    overflow: clip;
+  }
+
+  .app-main {
+    display: flex;
+    flex-direction: column;
+    align-self: stretch;
+    min-height: 0;
+    padding-bottom: 0;
+  }
+
+  .app-main > :is(.view-head, .job-tabs) {
+    flex: none;
+  }
+
+  .app-content {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    padding-bottom: var(--base-size-32);
+  }
+
+  /* Clip the grid's rounded edges without creating a scroll container above its column header. */
+  :root[data-dilli-grid="on"] .app-content .sheet-grid [data-grid-host],
+  .app-content .sheet-grid [data-grid-host] .tabulator {
+    overflow: clip;
+  }
+
+  .app-content .sheet-grid .tabulator .tabulator-header {
+    position: sticky;
+    top: 0;
+    /* Tabulator puts frozen body cells at 11. Keep them behind the header as they scroll under it. */
+    z-index: 12;
+  }
+
+  .app-content .sheet-grid [data-grid-host] .tabulator {
+    isolation: isolate;
+  }
+}
+
+@media screen and (max-width: 600px) {
+  /* Draws measures its two-column grid before the populated sheet makes the shell scroll. */
+  .app-shell:has(.draws-screen) { scrollbar-gutter: stable; }
 }
 
 /* -------------------------------------------------------------- navigation */
@@ -185,13 +232,13 @@ html:has(.app-shell) body {
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: var(--base-size-6);
+  gap: var(--base-size-8);
   box-sizing: border-box;
   min-height: var(--base-size-44);
   padding: 0 var(--base-size-8);
   color: var(--fgColor-muted);
   font-family: var(--fontStack-system);
-  font-size: var(--base-text-size-sm);
+  font-size: var(--shell-text);
   text-decoration: none;
   white-space: nowrap;
 }
@@ -282,25 +329,25 @@ a.job-tab:hover {
 @media (min-width: 1000px) {
   .app-shell {
     display: grid;
-    grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
+    grid-template-columns: var(--sidebar-panel-width, var(--sidebar-width)) minmax(0, 1fr);
     align-items: start;
   }
 
   .bar {
     flex-direction: column;
     align-items: stretch;
-    gap: var(--base-size-2);
+    gap: 0;
     height: var(--page-room);
-    padding: var(--base-size-8);
+    padding: 0;
     box-sizing: border-box;
     border-bottom: 0;
     border-right: var(--borderWidth-thin) solid var(--borderColor-default);
   }
 
   .home {
-    padding: 0 var(--base-size-8);
-    line-height: var(--base-size-32);
-    margin-bottom: var(--base-size-8);
+    flex: none;
+    padding: 0 var(--base-size-16);
+    line-height: var(--base-text-lineHeight-normal);
   }
 
   .nav {
@@ -308,6 +355,7 @@ a.job-tab:hover {
     flex-direction: column;
     gap: var(--base-size-2);
     margin-left: 0;
+    padding: var(--base-size-8);
   }
 
   .nav-section {
@@ -362,6 +410,129 @@ a.job-tab:hover {
   }
 }
 
+@media screen and (min-width: 1000px) and (pointer: fine) {
+  .app-shell:not([data-sidebar="rail"]) .bar .nav {
+    overflow: auto;
+  }
+}
+
+/* The two panel edges and the collapsed sidebar take no space of their own in the sheet column. */
+.sidebar-brand { display: contents; }
+.sidebar-brand .sidebar-toggle,
+.sidebar-tooltip,
+.shell-resize-handle { display: none; }
+
+@media (min-width: 1000px) {
+  .sidebar-brand {
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: space-between;
+    height: var(--shell-header-room);
+    border-bottom: var(--borderWidth-thin) solid var(--borderColor-default);
+  }
+
+  .sidebar-brand .sidebar-toggle {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    min-height: 28px;
+    padding: 0;
+    border-radius: 6px;
+  }
+
+  .app-shell[data-sidebar="rail"] .bar {
+    padding-inline: 0;
+    align-items: center;
+  }
+
+  .app-shell[data-sidebar="rail"] .sidebar-brand {
+    align-self: stretch;
+    justify-content: center;
+    margin-bottom: var(--base-size-8);
+  }
+  .app-shell[data-sidebar="rail"] .home,
+  .app-shell[data-sidebar="rail"] .nav-head,
+  .app-shell[data-sidebar="rail"] .nav-link .count { display: none; }
+
+  .app-shell[data-sidebar="rail"] .sidebar-toggle .icon { rotate: 180deg; }
+
+  .app-shell[data-sidebar="rail"] .nav-link {
+    width: 28px;
+    min-height: 28px;
+    justify-content: center;
+    padding: 0;
+    border-radius: 6px;
+  }
+
+  .app-shell[data-sidebar="rail"] .nav-link .nav-name {
+    position: absolute;
+    clip-path: inset(50%);
+  }
+
+  .app-shell[data-sidebar="rail"] .nav-link[aria-current="page"]::before { left: -6px; }
+
+  .app-shell[data-sidebar="rail"] :is(.nav-link, .sidebar-toggle):is(:hover, :focus-visible) > .sidebar-tooltip {
+    position: absolute;
+    z-index: 2;
+    left: calc(100% + var(--base-size-8));
+    top: 50%;
+    translate: 0 -50%;
+    display: block;
+    padding: var(--base-size-4) var(--base-size-8);
+    border: var(--borderWidth-thin) solid var(--borderColor-default);
+    border-radius: var(--borderRadius-medium);
+    background: var(--bgColor-default);
+    color: var(--fgColor-default);
+    box-shadow: var(--shadow-floating-small);
+    font-weight: var(--base-text-weight-normal);
+    white-space: nowrap;
+    pointer-events: none;
+  }
+
+  .shell-resize-sidebar {
+    position: absolute;
+    display: block;
+    inset: 0 -5px 0 auto;
+    z-index: 1;
+  }
+}
+
+.shell-resize-handle {
+  width: 9px;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.shell-resize-handle::before {
+  position: absolute;
+  inset: 0 4px;
+  content: "";
+  pointer-events: none;
+}
+
+.shell-resize-handle:hover::before {
+  background: color-mix(in srgb, var(--borderColor-accent-emphasis) 50%, transparent);
+  transition: background-color 0s 200ms;
+}
+
+.shell-resize-handle:is(:focus-visible, [data-dragging])::before {
+  background: var(--borderColor-accent-emphasis);
+  transition: none;
+}
+
+.shell-resize-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483647;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+body:has(.shell-resize-overlay) { user-select: none; }
+
 /* ---------------------------------------------------------- the header line */
 
 /* Every screen opens with one quiet line: its name, what belongs beside it, and its actions at the right. */
@@ -371,11 +542,11 @@ a.job-tab:hover {
   align-items: center;
   gap: var(--base-size-4) var(--base-size-12);
   box-sizing: border-box;
-  min-height: calc(var(--base-size-44) + var(--base-size-4));
-  padding: var(--base-size-4) var(--base-size-16);
+  min-height: var(--shell-header-room);
+  padding: 0 var(--base-size-16);
   border-bottom: var(--borderWidth-thin) solid var(--borderColor-default);
   font-family: var(--fontStack-system);
-  font-size: var(--base-text-size-sm);
+  font-size: var(--shell-text);
   line-height: var(--base-text-lineHeight-normal);
 }
 
@@ -525,7 +696,7 @@ a.job-tab:hover {
   .view-tail[data-open] {
     position: fixed;
     right: 0;
-    bottom: calc(var(--status-room) + var(--borderWidth-thin) + env(safe-area-inset-bottom));
+    bottom: var(--status-room);
     left: 0;
     z-index: 35;
     display: flex;
@@ -587,6 +758,7 @@ a.job-tab:hover {
   align-items: center;
   gap: var(--base-size-4);
   min-height: var(--base-size-44);
+  min-width: var(--base-size-44);
   color: var(--fgColor-muted);
   text-decoration: none;
 }
@@ -605,7 +777,8 @@ a.job-tab:hover {
 }
 
 .job-tab {
-  min-height: calc(var(--base-size-32) + var(--base-size-4));
+  min-height: var(--shell-tabs-room);
+  min-width: var(--base-size-44);
   margin-bottom: calc(var(--borderWidth-thin) * -1);
   padding: 0 var(--base-size-12);
   border-bottom: var(--base-size-2) solid transparent;
@@ -786,10 +959,7 @@ a.job-tab:hover {
 
   .view-head .back {
     min-height: var(--control-small-size);
-  }
-
-  .view-head {
-    min-height: calc(var(--base-size-44) + var(--base-size-4));
+    min-width: 0;
   }
 
   .button {
@@ -990,7 +1160,6 @@ a.job-tab:hover {
   z-index: 4;
   display: flex;
   align-items: stretch;
-  box-sizing: content-box;
   height: var(--status-room);
   padding: 0 var(--base-size-4) env(safe-area-inset-bottom);
   border-top: var(--borderWidth-thin) solid var(--borderColor-default);
@@ -998,6 +1167,12 @@ a.job-tab:hover {
   color: var(--fgColor-muted);
   font-family: var(--fontStack-system);
   font-size: var(--base-text-size-xs);
+}
+
+@media (min-width: 601px) and (pointer: fine) {
+  .status-bar {
+    padding-inline: var(--base-size-12);
+  }
 }
 
 .status-items {
@@ -1015,7 +1190,6 @@ a.job-tab:hover {
   gap: var(--base-size-6);
   box-sizing: border-box;
   min-width: var(--base-size-44);
-  height: var(--status-room);
   padding: 0 var(--base-size-8);
   border: 0;
   border-radius: 0;
@@ -1065,7 +1239,7 @@ a.job-tab:hover {
 /* What an item said in full, over the bar. */
 .status-detail {
   position: fixed;
-  bottom: calc(var(--status-room) + var(--borderWidth-thin) + env(safe-area-inset-bottom) + var(--base-size-8));
+  bottom: calc(var(--status-room) + var(--base-size-8));
   left: var(--base-size-8);
   box-sizing: border-box;
   width: min(36rem, calc(100vw - var(--base-size-16)));
@@ -1097,6 +1271,7 @@ a.job-tab:hover {
 .helper-pane {
   box-sizing: border-box;
   width: var(--helper-width);
+  overflow-y: auto;
   padding: 0 0 var(--base-size-32);
   background: var(--bgColor-default);
   color: var(--fgColor-default);
@@ -1110,13 +1285,29 @@ a.job-tab:hover {
   display: none;
 }
 
+@media screen and (min-width: 1000px) and (pointer: fine) {
+  .helper-pane:not([hidden]) {
+    display: flex;
+    flex-direction: column;
+    overflow: visible;
+    padding-bottom: 0;
+  }
+
+  .helper-body {
+    min-height: 0;
+    overflow: auto;
+    padding-bottom: var(--base-size-32);
+  }
+}
+
 .helper-head {
   display: flex;
+  flex: none;
   align-items: center;
   gap: var(--base-size-8);
   box-sizing: border-box;
-  min-height: calc(var(--base-size-44) + var(--base-size-4));
-  padding: var(--base-size-4) var(--base-size-8) var(--base-size-4) var(--base-size-16);
+  min-height: var(--shell-header-room);
+  padding: 0 var(--base-size-8) 0 var(--base-size-16);
   border-bottom: var(--borderWidth-thin) solid var(--borderColor-default);
 }
 
@@ -1241,26 +1432,40 @@ a.job-tab:hover {
 
 @media (min-width: 1200px) {
   .app-shell[data-helper="open"] {
-    grid-template-columns: var(--sidebar-width) minmax(0, 1fr) var(--helper-width);
+    grid-template-columns: var(--sidebar-panel-width, var(--sidebar-width)) minmax(0, 1fr) var(--helper-panel-width, var(--helper-width));
   }
 
   .app-shell[data-helper="open"] .helper-pane {
+    grid-area: 1 / 3;
+    width: var(--helper-panel-width, var(--helper-width));
     position: sticky;
     top: 0;
     height: var(--page-room);
-    overflow-y: auto;
   }
+
+  .shell-resize-helper {
+    position: sticky;
+    display: block;
+    grid-area: 1 / 3;
+    top: 0;
+    height: var(--page-room);
+    margin-left: -4px;
+    z-index: 2;
+  }
+}
+
+@media (min-width: 1000px) and (max-width: 1199px) {
+  .helper-pane { width: var(--helper-panel-width, var(--helper-width)); }
 }
 
 @media (min-width: 601px) and (max-width: 1199px) {
   /* Under the header line, so the screen's actions stay in reach. */
   .helper-pane {
     position: fixed;
-    top: calc(var(--base-size-44) + var(--base-size-4));
+    top: var(--shell-header-room);
     right: 0;
-    bottom: calc(var(--status-room) + var(--borderWidth-thin) + env(safe-area-inset-bottom));
+    bottom: var(--status-room);
     z-index: 30;
-    overflow-y: auto;
     box-shadow: var(--shadow-floating-small);
   }
 }
@@ -1269,12 +1474,11 @@ a.job-tab:hover {
   .helper-pane {
     position: fixed;
     right: 0;
-    bottom: calc(var(--status-room) + var(--borderWidth-thin) + env(safe-area-inset-bottom));
+    bottom: var(--status-room);
     left: 0;
     z-index: 30;
     width: auto;
     max-height: 75dvh;
-    overflow-y: auto;
     border-top: var(--borderWidth-thin) solid var(--borderColor-default);
     border-left: 0;
     border-radius: var(--borderRadius-large) var(--borderRadius-large) 0 0;

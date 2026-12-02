@@ -203,7 +203,7 @@ test('the shell draws the navigation, one header line, the job tabs, the helper 
   status.setTabCount(`schedule:${jobId}`, null);
   status.setTabCount(`schedule:${otherJob}`, null);
   assert.equal((html.match(/<header class="view-head">/g) ?? []).length, 1, 'one header line');
-  assert.match(html, /<nav class="nav" aria-label="Main">/);
+  assert.match(html, /<nav class="nav" aria-label="Main" id="projects-main-navigation">/);
   assert.match(html, /<a class="back" href="#\/">/, 'a way back to Jobs');
   // The name, then (muted, after More for a phone) the job's ID and the screen's own facts, then the actions.
   assert.match(html, /<h1>SYN-JOB-1<\/h1><button type="button" class="button button-plain view-more"[^>]*>[\s\S]*?<\/button><div class="view-tail"><div class="view-meta"><span>SYN-JOB-1<\/span>Sample Customer<\/div><div class="view-actions">/);
@@ -212,7 +212,7 @@ test('the shell draws the navigation, one header line, the job tabs, the helper 
   assert.match(html, /<span class="job-tab is-muted" aria-disabled="true" data-nav="draws">/, 'Draws is muted before acceptance');
   assert.match(html, /data-nav="schedule">[\s\S]*?<span class="count">2<\/span>/);
   assert.match(other, /href="#\/job\/SYN-JOB-2\/schedule"[^>]*data-nav="schedule">[\s\S]*?<span class="count">5<\/span>/);
-  assert.match(html, /<aside class="helper-pane" aria-label="Helper" hidden=""><\/aside>/, 'the helper pane slot is there, empty');
+  assert.match(html, /<aside class="helper-pane" id="projects-helper-pane" aria-label="Helper" hidden=""><\/aside>/, 'the helper pane slot is there, empty');
   assert.match(html, /<footer class="status-bar" aria-label="Status">/);
   assert.match(html, /class="status-item status-attention"[^>]*data-status-item="estimate" data-save-state="offline"/);
   assert.match(html, /Waiting to send/);
