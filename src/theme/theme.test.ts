@@ -241,7 +241,7 @@ test('all retained colours resolve to the before values, even with the opposite 
   before[datedBand + 'background'] = [['#f5f5f4', '#f5f5f4']];
   before[datedBand + 'color'] = [['#1c1917', '#1c1917']];
   const narrowPaper = 'design/paper.css | @media screen and (max-width: 700px) | .packet-sheet ';
-  before[narrowPaper + '[data-packet="proposal"] [data-schedule="dated"] td:nth-child(n+3)::before | color'] = [['#57534e', '#57534e']];
+  before[narrowPaper + '.packet-schedule-date-label | color'] = [['#57534e', '#57534e']];
   before[narrowPaper + '[data-schedule="dated"] .packet-schedule-phase td | color'] = [['#1c1917', '#1c1917']];
 
   const sheetBar = 'design/sheet.css | ';

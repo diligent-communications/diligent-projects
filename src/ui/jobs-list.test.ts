@@ -210,8 +210,16 @@ test('proposal paper uses the selected packet’s dated schedule before its temp
   const section = (markup: string) => /<h2>Schedule<\/h2>(.*?)<\/section>/.exec(markup)?.[1] ?? '';
   const html = section(render(frozen));
   assert.equal(html, section(render(working)), 'the paper renders the same dated facts for the current and frozen packets');
-  assert.match(html, /<thead><tr><th scope="col">Status<\/th><th scope="col">Task<\/th><th scope="col">Start<\/th><th scope="col">Finish<\/th><\/tr><\/thead>/);
-  assert.match(html, /<th scope="rowgroup" colSpan="2">Mock setup<\/th><td colSpan="2"><time dateTime="2040-06-28">Jun 28, 2040<\/time> – <time dateTime="2040-07-03">Jul 3, 2040<\/time>/);
+  const columns = [...html.matchAll(/<th role="columnheader" scope="col" id="([^"]+)">([^<]+)<\/th>/g)];
+  assert.deepEqual(columns.map(([, , label]) => label), ['Status', 'Task', 'Start', 'Finish']);
+  assert.match(html, /<th role="rowheader" scope="rowgroup" colSpan="2" id="([^"]+)">Mock setup<\/th><td role="cell" colSpan="2" headers="\1"><time dateTime="2040-06-28">Jun 28, 2040<\/time> – <time dateTime="2040-07-03">Jul 3, 2040<\/time>/);
+  for (const label of ['Start', 'Finish']) {
+    const headerId = columns.find(([, , name]) => name === label)?.[1];
+    assert.ok(headerId);
+    const cells = [...html.matchAll(new RegExp(`<td role="cell" data-label="${label}" headers="([^"]+)">`, 'g'))];
+    assert.equal(cells.length, 3);
+    assert.ok(cells.every(([, headers]) => headers!.split(' ').includes(headerId)));
+  }
   assert.match(html, /<strong>Done<\/strong>.*Inspect sample.*<time dateTime="2040-07-01">Jul 1, 2040<\/time>.*Confirmed.*Gather sample.*Tentative.*Prepare sample/);
   assert.doesNotMatch(html, /Empty phase|Workdays|Follows/);
   assert.doesNotMatch(render(frozen), /Schedule template|House build starter/);

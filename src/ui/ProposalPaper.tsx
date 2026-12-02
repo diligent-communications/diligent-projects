@@ -1,3 +1,4 @@
+import { useId } from 'react';
 import { formatCents, formatMarkup } from '../estimate/model';
 import { contractorChargeLabel, packetAmountLabels, type Packet } from '../jobs/packet';
 
@@ -9,31 +10,48 @@ function ScheduleDate({ date }: { date: string }) {
 }
 
 function DatedSchedule({ phases }: { phases: NonNullable<Packet['datedSchedule']> }) {
+  const scheduleId = useId();
+  const statusId = `${scheduleId}-status`;
+  const taskId = `${scheduleId}-task`;
+  const startId = `${scheduleId}-start`;
+  const finishId = `${scheduleId}-finish`;
   return (
     <section>
       <h2>Schedule</h2>
-      <table className="packet-table" data-schedule="dated" aria-label="Schedule">
-        <thead>
-          <tr><th scope="col">Status</th><th scope="col">Task</th><th scope="col">Start</th><th scope="col">Finish</th></tr>
+      <table className="packet-table" data-schedule="dated" role="table" aria-label="Schedule">
+        <thead role="rowgroup">
+          <tr role="row">
+            <th role="columnheader" scope="col" id={statusId}>Status</th>
+            <th role="columnheader" scope="col" id={taskId}>Task</th>
+            <th role="columnheader" scope="col" id={startId}>Start</th>
+            <th role="columnheader" scope="col" id={finishId}>Finish</th>
+          </tr>
         </thead>
         {phases.map(({ phaseId, name, tasks }) => {
+          const phaseHeaderId = `${scheduleId}-phase-${phaseId}`;
           const first = tasks[0]!;
           const range = tasks.reduce((span, task) => ({
             start: task.start < span.start ? task.start : span.start,
             finish: task.finish > span.finish ? task.finish : span.finish,
           }), { start: first.start, finish: first.finish });
           return (
-            <tbody key={phaseId}>
-              <tr className="packet-schedule-phase">
-                <th scope="rowgroup" colSpan={2}>{name}</th>
-                <td colSpan={2}><ScheduleDate date={range.start} /> – <ScheduleDate date={range.finish} /></td>
+            <tbody key={phaseId} role="rowgroup">
+              <tr className="packet-schedule-phase" role="row">
+                <th role="rowheader" scope="rowgroup" colSpan={2} id={phaseHeaderId}>{name}</th>
+                <td role="cell" colSpan={2} headers={phaseHeaderId}><ScheduleDate date={range.start} /> – <ScheduleDate date={range.finish} /></td>
               </tr>
               {tasks.map((task) => (
-                <tr key={task.taskId}>
-                  <td data-label="Status">{task.status === 'done' ? <strong>{scheduleStatus.done}</strong> : scheduleStatus[task.status]}</td>
-                  <td data-label="Task">{task.name}</td>
-                  <td data-label="Start"><ScheduleDate date={task.start} /></td>
-                  <td data-label="Finish"><ScheduleDate date={task.finish} /></td>
+                <tr key={task.taskId} role="row">
+                  <td role="cell" data-label="Status" headers={`${phaseHeaderId} ${statusId}`}>
+                    {task.status === 'done' ? <strong>{scheduleStatus.done}</strong> : scheduleStatus[task.status]}
+                  </td>
+                  <td role="cell" data-label="Task" headers={`${phaseHeaderId} ${taskId}`}>{task.name}</td>
+                  <td role="cell" data-label="Start" headers={`${phaseHeaderId} ${startId}`}>
+                    <span className="packet-schedule-date-label" aria-hidden="true">Start </span><ScheduleDate date={task.start} />
+                  </td>
+                  <td role="cell" data-label="Finish" headers={`${phaseHeaderId} ${finishId}`}>
+                    <span className="packet-schedule-date-label" aria-hidden="true">Finish </span><ScheduleDate date={task.finish} />
+                  </td>
                 </tr>
               ))}
             </tbody>

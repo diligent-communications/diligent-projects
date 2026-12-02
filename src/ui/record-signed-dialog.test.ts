@@ -692,6 +692,118 @@ function previewReply(shown: ShownPaper, accepted = true) {
   } };
 }
 
+test('working proposal Print waits for this visit and uses the saved Schedule at the same Estimate revision', async () => {
+  const { PreviewScreen } = await vite.ssrLoadModule('/src/ui/PreviewScreen.tsx?wiring') as Preview;
+  const { PacketPreview } = await vite.ssrLoadModule('/src/ui/PacketPreview.tsx') as typeof import('./PacketPreview.tsx');
+  const directory = mkdtempSync(join(tmpdir(), 'projects-proposal-print-'));
+  const frame = hookFrame();
+  const browser = new EventTarget();
+  const originalFetch = globalThis.fetch;
+  const originalWindow = globalThis.window;
+  try {
+    const store = createJobStore(directory);
+    const jobId = 'synthetic-print';
+    const operate = (name: string, input: Record<string, unknown> = {}) => {
+      const answer = runOperation(store, name, { jobId, ...input }, { kind: 'person' });
+      if (!answer.ok) assert.fail(`${answer.error.code}: ${answer.error.message}`);
+      return answer;
+    };
+    operate('job.create', { customerName: 'Synthetic Customer', siteLabel: 'Synthetic Site' });
+    operate('estimate.start', { baseRevision: 1, requestId: 'start' });
+    operate('schedule.start', { templateId: 'house-build-starter', anchorDate: '2040-06-04', requestId: 'schedule' });
+    const { snapshot, revision } = store.readJob(jobId)!;
+    const props: Parameters<Preview['PreviewScreen']>[0] = {
+      record: { snapshot, baseRevision: revision, pending: null, conflict: null, tabNotice: null, saveState: 'synced',
+        documentSync: {}, documentLocal: {}, pinnedPreview: null, localRevision: 1, stored: true,
+        browserSaveError: false, writerId: 'synthetic-tab' },
+      unsavedEdit: false, loadRefreshSettled: true, refreshSavedCopy: async () => {},
+      isCurrent: (record) => props.record === record, onPin: (record) => { props.record = record; },
+      view: 'proposal', onViewChange: () => {},
+    };
+    let nextRead: Promise<Response> | undefined;
+    let reads = 0;
+    globalThis.fetch = async (url, init) => {
+      const operation = String(url).replace('/api/operations/', '');
+      const { input } = JSON.parse(String(init?.body));
+      if (operation === 'preview.read') {
+        assert.deepEqual(input, { jobId });
+        reads += 1;
+        if (nextRead) return nextRead;
+      }
+      return Response.json(operate(operation, input));
+    };
+    const render = () => elements(frame.render(() => PreviewScreen(props)));
+    const prints: string[] = [];
+    Object.assign(globalThis, { window: Object.assign(browser, { print: () => {
+      const paper = render().find((node) => node.type === PacketPreview);
+      assert.ok(paper);
+      prints.push(renderToStaticMarkup(paper));
+    } }) });
+    function attemptPrint(disabled: boolean, state: string) {
+      const actions = render().find((node) => node.props.actions)?.props.actions as ReactNode;
+      const button = elements(actions).find((node) => node.type === 'button' && node.props.children === 'Print');
+      assert.ok(button);
+      const previous = prints.length;
+      (button.props.onClick as () => void)();
+      assert.equal(button.props.disabled, disabled, state);
+      assert.equal(prints.length, previous + (disabled ? 0 : 1), `${state}: Print handler`);
+    }
+    async function openVisit() {
+      render();
+      await setImmediate();
+      render();
+      await setImmediate();
+    }
+    function refocus() { browser.dispatchEvent(new Event('focus')); }
+
+    await openVisit();
+    attemptPrint(false, 'initial working packet');
+    assert.match(prints[0]!, /dateTime="2040-06-04"/i);
+    operate('schedule.anchor.set', { baseRevision: 1, requestId: 'edit-date', anchorDate: '2040-06-11' });
+    assert.equal(store.readJob(jobId)!.revision, revision);
+
+    const late = deferred<Response>();
+    nextRead = late.promise;
+    refocus();
+    attemptPrint(true, 'saved-copy and lock refresh pending');
+    await openVisit();
+    assert.equal(reads, 2);
+    attemptPrint(true, 'working packet pending');
+
+    const failed = deferred<Response>();
+    nextRead = failed.promise;
+    refocus();
+    await openVisit();
+    assert.equal(reads, 3);
+    late.resolve(Response.json(operate('preview.read')));
+    await setImmediate();
+    attemptPrint(true, 'superseded response completed during the newer read');
+    failed.resolve(refused('server_unreachable'));
+    await setImmediate();
+    attemptPrint(true, 'working read failed');
+
+    const working = operate('preview.read');
+    nextRead = Promise.resolve(Response.json({ ...working, result: {
+      ...working.result as object, accepted: true, currentAcceptance: true,
+    } }));
+    refocus();
+    await openVisit();
+    attemptPrint(true, 'acceptance raced the working read, even without a digest');
+
+    nextRead = undefined;
+    refocus();
+    await openVisit();
+    attemptPrint(false, 'verified working packet');
+    assert.match(prints[1]!, /dateTime="2040-06-11"/i);
+    assert.doesNotMatch(prints[1]!, /dateTime="2040-06-04"/i);
+  } finally {
+    frame.unmount();
+    globalThis.fetch = originalFetch;
+    Object.assign(globalThis, { window: originalWindow });
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 function previewResponse(shown: ShownPaper, accepted = true) {
   return Response.json({ ok: true, result: previewReply(shown, accepted) });
 }

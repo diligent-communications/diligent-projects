@@ -24,6 +24,7 @@ export async function readPreviewSelection(jobId: string, revision: number, fetc
   if (!answer.ok) return null;
   const result = answer.result as { jobId: string; revision: number; currentAcceptance?: boolean; packet: Packet } | null;
   if (result?.jobId !== jobId || result.revision !== revision || result.packet?.jobId !== jobId || result.packet.revision !== revision) return null;
+  if (working && result.currentAcceptance !== false) return null;
   return { packet: result.packet, currentAcceptance: result.currentAcceptance === true };
 }
 

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { sampleWordingNotice } from '../billing/wording-fields.ts';
 import { readEstimateLock, type EstimateLockStatus } from '../draws/http-transport';
-import { previewStatusText } from '../jobs/packet';
+import { previewStatusText, type Packet } from '../jobs/packet';
 import { sameJobSnapshot, type LocalRecord } from '../jobs/revision';
 import { ViewHead } from '../shell/AppShell';
 import { ContractBar } from './ContractBar';
@@ -27,7 +27,9 @@ export function PreviewScreen({
   const [visit, setVisit] = useState<{
     jobId: string; lock: EstimateLockStatus | null; key: number; focus: number; snapshot: LocalRecord['snapshot']; baseRevision: number | null;
   } | null>(null);
-  const [attempt, setAttempt] = useState<{ key: number; revision: number; failed: boolean; verifiedPaper: ShownPaper | null } | null>(null);
+  const [attempt, setAttempt] = useState<{
+    key: number; revision: number; failed: boolean; verifiedPaper: ShownPaper | null; workingPacket: Packet | null;
+  } | null>(null);
   const [focus, setFocus] = useState(0);
   const [recordDraft, setRecordDraft] = useState<RecordDraft | null>(null);
   const { baseRevision, snapshot } = record;
@@ -52,16 +54,18 @@ export function PreviewScreen({
 
   const currentVisit = visit?.jobId === jobId ? visit : null;
   const lock = currentVisit?.lock;
-  const signingLock = loadRefreshSettled && currentVisit?.focus === focus && currentVisit.snapshot === snapshot &&
-    currentVisit.baseRevision === baseRevision ? lock ?? null : null;
+  const visitSettled = loadRefreshSettled && currentVisit?.focus === focus && currentVisit.snapshot === snapshot &&
+    currentVisit.baseRevision === baseRevision;
+  const signingLock = visitSettled ? lock ?? null : null;
   const revision = lock?.locked ? lock.acceptedRevision : baseRevision;
   const pinned = record.pinnedPreview;
   const working = lock?.locked === false;
+  const workingVisitReady = !working || visitSettled;
   const expectedDigest = working ? null : previewPacketDigest(lock?.packet) ?? undefined;
   const wrongPacket = (!!lock?.locked && pinned?.revision !== revision) || !previewPacketMatches(pinned?.packet, expectedDigest);
   const checked = attempt?.key === currentVisit?.key && attempt?.revision === revision;
   useEffect(() => {
-    if (!currentVisit || checked || revision === null) return;
+    if (!currentVisit || checked || revision === null || !workingVisitReady) return;
     const step = previewPinStep(record, unsavedEdit, true, revision, expectedDigest);
     // Working wording can change without a new estimate revision. Refresh it on each online visit.
     if (step !== 'pin' && !(working && step === 'shown')) return;
@@ -74,11 +78,11 @@ export function PreviewScreen({
       const packetDigest = previewPacketDigest(packet);
       const verifiedPaper = !failed && result.kind === 'ready' && result.currentAcceptance && lock?.locked &&
         packetDigest === previewPacketDigest(lock.packet) ? { acceptedRevision: revision, packetDigest } : null;
-      setAttempt({ key: currentVisit.key, revision, failed, verifiedPaper });
+      setAttempt({ key: currentVisit.key, revision, failed, verifiedPaper, workingPacket: working && !failed ? packet : null });
       if (!failed && result.kind === 'ready') onPin(result.record);
     });
     return () => { live = false; };
-  }, [record, unsavedEdit, currentVisit, revision, checked, expectedDigest, working, lock, isCurrent, onPin]);
+  }, [record, unsavedEdit, currentVisit, revision, checked, expectedDigest, working, workingVisitReady, lock, isCurrent, onPin]);
 
   const readFailed = checked && attempt?.failed;
   const packet = wrongPacket || (readFailed && pinned?.revision !== revision) ? null : pinned?.packet;
@@ -87,6 +91,9 @@ export function PreviewScreen({
   const laterEdits = !lock?.locked && pinned && !sameJobSnapshot(record.snapshot, pinned.snapshot);
   const digest = previewPacketDigest(packet);
   const sampleContract = view === 'contract' && !digest && packet?.contract?.wording.startsWith(`${sampleWordingNotice}\n`);
+  const workingProposal = view === 'proposal' && (working || (!lock?.locked && !digest));
+  const verifiedWorkingPacket = working && visitSettled && checked && attempt.workingPacket === packet && !unsavedEdit;
+  const canPrint = !!packet && !sampleContract && (!workingProposal || verifiedWorkingPacket);
   const paperStatus = view === 'contract' && digest ? `Accepted estimate · ${digest}`
     : view === 'contract' && lock?.locked === false ? 'Not accepted' : lockLabel;
   const emptyState = readFailed || (currentVisit && !lock && baseRevision !== null) ? 'Preview needs the local API.'
@@ -102,6 +109,7 @@ export function PreviewScreen({
           {packet ? (
             <span data-preview-status="" title={previewStatusText(record)}>
               Saved revision {packet.revision}{laterEdits ? ' · later edits not shown' : ''}
+              {workingProposal && !verifiedWorkingPacket ? ' · last verified display' : ''}
             </span>
           ) : null}
         </>
@@ -111,7 +119,9 @@ export function PreviewScreen({
             <button type="button" className="button" aria-pressed={view === 'proposal'} onClick={() => onViewChange('proposal')}>Proposal</button>
             <button type="button" className="button" aria-pressed={view === 'contract'} onClick={() => onViewChange('contract')}>Contract</button>
           </span>
-          <button type="button" className="button" disabled={!packet || sampleContract} onClick={() => window.print()}>Print</button>
+          <button type="button" className="button" disabled={!canPrint} onClick={() => {
+            if (canPrint && (!workingProposal || isCurrent(record))) window.print();
+          }}>Print</button>
         </>
       )} />
       {view === 'contract' && <ContractBar key={jobId} jobId={jobId} refreshKey={currentVisit?.key ?? 0}

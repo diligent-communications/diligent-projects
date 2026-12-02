@@ -122,6 +122,8 @@
   }
 }
 
+.packet-schedule-date-label { display: none; }
+
 @media screen and (max-width: 700px) {
   .packet-sheet [data-packet="proposal"] .packet-table tbody tr {
     display: grid;
@@ -168,8 +170,18 @@
   .packet-sheet [data-schedule=""] td:nth-child(3)::after { content: " workdays"; }
   .packet-sheet [data-schedule=""] td:nth-child(4)::before { content: "Follows "; }
 
-  .packet-sheet [data-packet="proposal"] [data-schedule="dated"] td:nth-child(n+3)::before {
-    content: attr(data-label) " ";
+  .packet-sheet [data-schedule="dated"] thead {
+    display: table-header-group;
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .packet-sheet .packet-schedule-date-label {
+    display: inline;
     color: var(--muted);
     font-weight: 650;
   }
