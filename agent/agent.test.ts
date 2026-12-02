@@ -379,6 +379,10 @@ test('an agent runs the synthetic Estimate job through the MCP server, and its p
         assert.equal(tool.annotations?.destructiveHint, tool.name === 'contract_void_signing', tool.name);
         assert.equal(tool.annotations?.idempotentHint, true, tool.name);
       }
+      if (tool.name.startsWith('device_edits_')) {
+        assert.equal(tool.annotations?.destructiveHint, tool.name === 'device_edits_act', tool.name);
+        assert.equal(tool.annotations?.idempotentHint, true, tool.name);
+      }
       assert.equal((tool.inputSchema as { additionalProperties?: boolean }).additionalProperties, operation?.name === 'estimate.accept', tool.name);
     }
     const call: Call = async (operation, input) => {
