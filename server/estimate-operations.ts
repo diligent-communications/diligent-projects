@@ -95,7 +95,7 @@ import {
   type Workflow,
 } from './catalog.ts';
 import { AttachmentPublicationBusy } from './attachment-stage.ts';
-import { hashBytes, isDocumentId, isStorageId, maxDocumentIdLength, type ApplyResult, type JobStore, type StagedDocument } from './job-store.ts';
+import { hashBytes, isDocumentId, isStorageId, maxDocumentIdLength, withStagedDocument, type ApplyResult, type JobStore, type StagedDocument } from './job-store.ts';
 import { checkEstimateGrouping, checkEstimateLock, estimateLockState, requireEstimateUnlocked } from './estimate-lock.ts';
 import { readAcceptedEstimatePacket, readDatedProposalSchedule } from './draws-operations.ts';
 import { drawsStoreFor } from './draws-store.ts';
@@ -1179,8 +1179,8 @@ export const estimateOperations: readonly OperationDefinition[] = [
       } catch (error) {
         throw documentStoreFailure(error, documentId);
       }
-      try {
-        return revisionedWrite(context, 'document.attach', input, (current) => {
+      return withStagedDocument(staged, () =>
+        revisionedWrite(context, 'document.attach', input, (current) => {
           requireDetails(current, 'attach documents');
           if (current.documents.some((document) => document.id === documentId)) {
             throw new OperationFailure('document_exists', `Document ${documentId} is already on this job.`);
@@ -1206,10 +1206,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
             throw new OperationFailure('document_write_unverified', 'The stored file did not read back with the same bytes. It was not attached.');
           }
           return next;
-        });
-      } finally {
-        staged.discard();
-      }
+        }));
     },
   },
   {

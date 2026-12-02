@@ -1316,7 +1316,12 @@ test('document attach preserves a saved payload occupying another attachment’s
   assert.throws(() => call('document.attach', attach), (error) => error === failed);
   blockFirstPublication = false;
 
-  const otherBytes = Buffer.from('second synthetic payload\n');
+  // The second attachment is legitimate JSON even though its payload looks exactly like
+  // the missing metadata for the first attachment.
+  const otherBytes = Buffer.from(`${JSON.stringify({
+    id: attach.documentId, name: attach.name, mediaType: attach.mediaType,
+    byteLength: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'),
+  })}\n`);
   const other = {
     ...attach, requestId: 'attach-second',
     documentId: `${attach.documentId}.json`, name: 'other.txt', bytesBase64: otherBytes.toString('base64'),

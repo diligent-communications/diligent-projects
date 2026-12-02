@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import fs, {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, symlinkSync, writeFileSync,
+  existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
@@ -9,7 +9,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { recoverAttachmentStages } from './attachment-stage.ts';
-import { createJobStore, hashBytes } from './job-store.ts';
+import { createJobStore, hashBytes, type JobStore } from './job-store.ts';
+import { startLocalApi } from './listen.ts';
 import { handleApi } from './local-api.ts';
 import { runOperation, storeDocument } from './operations.ts';
 
@@ -41,6 +42,30 @@ function fixture(t: TestContext) {
   const destination = join(directory, 'documents', jobId, document.id);
   const jobPath = join(directory, 'jobs.json');
   return { directory, store, call, destination, jobPath, stageRoot };
+}
+
+async function upload(t: TestContext, route: string, store: JobStore, input = request,
+  onError: (error: unknown) => void = () => {}) {
+  const server = createServer((req, res) => {
+    handleApi(store, req, res).catch((error: unknown) => {
+      onError(error);
+      res.writeHead(500);
+      res.end(String(error));
+    });
+  });
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const path = route === 'app' ? `/api/jobs/${jobId}/documents` : '/api/operations/document.attach';
+  const body = JSON.stringify(route === 'app' ? {
+    document: { ...document, id: input.documentId, name: input.name, mediaType: input.mediaType },
+    bytesBase64: input.bytesBase64,
+  } : { input, actor: { kind: 'agent' } });
+  return () => fetch(`http://127.0.0.1:${address.port}${path}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body, signal: AbortSignal.timeout(8000),
+  });
 }
 
 for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
@@ -96,23 +121,7 @@ for (const route of ['app', 'catalog']) {
       remove(path, options);
     });
     syncBuiltinESMExports();
-    const server = createServer((req, res) => {
-      handleApi(f.store, req, res).catch((error: unknown) => {
-        res.writeHead(500);
-        res.end(String(error));
-      });
-    });
-    t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
-    server.listen(0, '127.0.0.1');
-    await once(server, 'listening');
-    const address = server.address();
-    assert.ok(address && typeof address !== 'string');
-    const path = route === 'app' ? `/api/jobs/${jobId}/documents` : '/api/operations/document.attach';
-    const body = JSON.stringify(route === 'app' ? { document, bytesBase64: request.bytesBase64 }
-      : { input: request, actor: { kind: 'agent' } });
-    const send = () => fetch(`http://127.0.0.1:${address.port}${path}`, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body, signal: AbortSignal.timeout(8000),
-    });
+    const send = await upload(t, route, f.store);
     const refused = await send();
     assert.equal(refused.status, 423);
     const response = await refused.json();
@@ -160,15 +169,19 @@ for (const route of ['app', 'catalog']) {
   });
 }
 
-test('a failed ownership write prevents publication and surfaces the original error', (t) => {
+test('an interrupted first receipt write prevents publication and reports unverified custody', (t) => {
   const f = fixture(t);
   const recording = Object.assign(new Error('ownership file unavailable'), { code: 'EIO' });
   const cleanup = Object.assign(new Error('cannot discard'), { code: 'EPERM' });
   const write = fs.writeFileSync;
   const remove = fs.rmSync;
+  const warning = t.mock.method(process, 'emitWarning', (_message: string, _options: { code?: string }) => {});
   t.mock.method(fs, 'writeFileSync', (...args: Parameters<typeof writeFileSync>) => {
-    const [path] = args;
-    if (typeof path === 'string' && dirname(path) === f.stageRoot) throw recording;
+    const [path, data, options] = args;
+    if (typeof path === 'number' && typeof data === 'string' && data.includes('job-attachment-stage/v2')) {
+      write(path, data.slice(0, 16), options);
+      throw recording;
+    }
     write(...args);
   });
   t.mock.method(fs, 'rmSync', (path: fs.PathLike, options?: fs.RmOptions) => {
@@ -179,11 +192,50 @@ test('a failed ownership write prevents publication and surfaces the original er
   assert.throws(() => f.call(), (error) => error === recording);
   assert.equal(existsSync(f.destination), false);
   assert.equal(f.store.readJob(jobId)?.revision, 1);
-  const [unproven] = readdirSync(f.stageRoot);
-  assert.match(unproven, /\.bytes$/);
-  assert.equal(readFileSync(join(f.stageRoot, unproven)).length, 0);
+  const unproven = readdirSync(f.stageRoot);
+  assert.equal(unproven.length, 2);
+  assert.equal(readFileSync(join(f.stageRoot, unproven.find((name) => name.endsWith('.bytes'))!)).length, 0);
+  assert.equal(warning.mock.callCount(), 1);
+  assert.equal(warning.mock.calls[0]?.arguments[1]?.code, 'ATTACHMENT_STAGE_CUSTODY_UNVERIFIED');
+  t.mock.restoreAll();
+  syncBuiltinESMExports();
   recoverAttachmentStages(f.directory);
-  assert.deepEqual(readdirSync(f.stageRoot), [unproven]);
+  assert.deepEqual(readdirSync(f.stageRoot), unproven);
+});
+
+test('a caught partial write can be sealed and cleaned by another listener after unlock', async (t) => {
+  const f = fixture(t);
+  const failed = Object.assign(new Error('short attachment write'), { code: 'EIO' });
+  const prefix = bytes.subarray(0, 5);
+  const write = fs.writeFileSync;
+  const remove = fs.rmSync;
+  const stub = t.mock.method(fs, 'writeFileSync', (...args: Parameters<typeof writeFileSync>) => {
+    const [fd, data, options] = args;
+    if (typeof fd === 'number' && Buffer.isBuffer(data) && data.equals(bytes)) {
+      write(fd, prefix, options);
+      throw failed;
+    }
+    write(...args);
+  });
+  const lock = t.mock.method(fs, 'rmSync', (path: fs.PathLike, options?: fs.RmOptions) => {
+    if (typeof path === 'string' && dirname(path) === f.stageRoot && path.endsWith('.bytes')) throw new Error('held');
+    remove(path, options);
+  });
+  syncBuiltinESMExports();
+  assert.throws(f.call, (error) => error === failed);
+  assert.equal(existsSync(f.destination), false);
+  assert.equal(f.store.readJob(jobId)?.revision, 1);
+  const [stage, record] = readdirSync(f.stageRoot);
+  assert.match(stage, /\.bytes$/);
+  assert.match(record, /\.json$/);
+  assert.deepEqual(readFileSync(join(f.stageRoot, stage)), prefix);
+  stub.mock.restore();
+  lock.mock.restore();
+  syncBuiltinESMExports();
+  const server = startLocalApi(f.directory, 0);
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  await once(server, 'listening');
+  assert.deepEqual(readdirSync(f.stageRoot), []);
 });
 
 test('an exhausted byte rename keeps its terminal cause even if the ownership record cannot be removed', (t) => {
@@ -213,7 +265,7 @@ test('an exhausted byte rename keeps its terminal cause even if the ownership re
   assert.deepEqual(readdirSync(f.stageRoot), []);
 });
 
-test('attachment cleanup preserves an active stage, a reused path and a changed stage', (t) => {
+test('attachment cleanup preserves active, replaced and changed stages, and a changed receipt', (t) => {
   const f = fixture(t);
   const active = f.store.stageDocument(jobId, 'active', bytes, hashBytes(bytes));
   const activeEntries = readdirSync(f.stageRoot);
@@ -230,15 +282,27 @@ test('attachment cleanup preserves an active stage, a reused path and a changed 
   assert.throws(() => active.discard(), /stage held/);
   const second = f.store.stageDocument(jobId, 'second', bytes, hashBytes(bytes));
   assert.throws(() => second.discard(), /stage held/);
+  const pendingThird = readdirSync(f.stageRoot);
+  const third = f.store.stageDocument(jobId, 'third', bytes, hashBytes(bytes));
+  assert.throws(() => third.discard(), /stage held/);
+  const pendingFourth = readdirSync(f.stageRoot);
+  const fourth = f.store.stageDocument(jobId, 'fourth', bytes, hashBytes(bytes));
+  assert.throws(() => fourth.discard(), /stage held/);
   blocked.mock.restore();
   syncBuiltinESMExports();
   const reused = join(f.stageRoot, activeEntries.find((name) => name.endsWith('.bytes'))!);
-  const changed = join(f.stageRoot, readdirSync(f.stageRoot).find((name) => name.endsWith('.bytes') && !activeEntries.includes(name))!);
+  const changed = join(f.stageRoot, pendingThird.find((name) => name.endsWith('.bytes') && !activeEntries.includes(name))!);
+  const touched = join(f.stageRoot, pendingFourth.find((name) => name.endsWith('.bytes') && !pendingThird.includes(name))!);
+  const receipt = join(f.stageRoot, readdirSync(f.stageRoot).find((name) => name.endsWith('.json') && !pendingFourth.includes(name))!);
   const unrelated = join(f.stageRoot, 'e9cfd972-cd44-4fea-855f-3d29ee5d6593.bytes');
   writeFileSync(unrelated, bytes);
   renameSync(reused, reused + '.moved');
   writeFileSync(reused, bytes);
   writeFileSync(changed, Buffer.alloc(bytes.length, 65));
+  const time = new Date(946684800000);
+  utimesSync(touched, time, time);
+  const editedReceipt = readFileSync(receipt, 'utf8').replace('"documentId":"fourth"', '"documentId":"different"');
+  writeFileSync(receipt, editedReceipt);
   const before = readdirSync(f.stageRoot);
   recoverAttachmentStages(f.directory);
   assert.deepEqual(readdirSync(f.stageRoot), before);
@@ -246,6 +310,44 @@ test('attachment cleanup preserves an active stage, a reused path and a changed 
   assert.deepEqual(readFileSync(reused), bytes);
   assert.deepEqual(readFileSync(reused + '.moved'), bytes);
   assert.deepEqual(readFileSync(changed), Buffer.alloc(bytes.length, 65));
+  assert.deepEqual(readFileSync(touched), bytes);
+  assert.equal(readFileSync(receipt, 'utf8'), editedReceipt);
+});
+
+test('a running listener cleans a stage on its idle interval, and a failed bind never recovers it', async (t) => {
+  const f = fixture(t);
+  const staged = f.store.stageDocument(jobId, document.id, bytes, hashBytes(bytes));
+  const entries = readdirSync(f.stageRoot);
+  const stage = join(f.stageRoot, entries.find((name) => name.endsWith('.bytes'))!);
+  const remove = fs.rmSync;
+  let locked = true;
+  const guard = t.mock.method(fs, 'rmSync', (path: fs.PathLike, options?: fs.RmOptions) => {
+    if (path === stage && locked) throw new Error('stage held');
+    remove(path, options);
+  });
+  syncBuiltinESMExports();
+  assert.throws(staged.discard, /stage held/);
+
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const incumbent = startLocalApi(f.directory, 0);
+  t.after(() => new Promise<void>((resolve) => incumbent.close(() => resolve())));
+  await once(incumbent, 'listening');
+  assert.deepEqual(readdirSync(f.stageRoot), entries);
+  const address = incumbent.address();
+  assert.ok(address && typeof address !== 'string');
+  const guardedRemovals = () => guard.mock.calls.filter(({ arguments: args }) => args[0] === stage).length;
+  const startupAttempts = guardedRemovals();
+  locked = false;
+  const duplicate = startLocalApi(f.directory, address.port);
+  const [error] = await once(duplicate, 'error');
+  assert.equal(error.code, 'EADDRINUSE');
+  assert.equal(guardedRemovals(), startupAttempts);
+  assert.deepEqual(readdirSync(f.stageRoot), entries);
+
+  t.mock.timers.tick(30_000);
+  assert.deepEqual(readdirSync(f.stageRoot), []);
+  assert.equal(f.store.readJob(jobId)?.revision, 1);
+  assert.equal(existsSync(f.destination), false);
 });
 
 test('a linked stage root cannot redirect attachment recovery or staging', (t) => {
@@ -263,7 +365,7 @@ test('a linked stage root cannot redirect attachment recovery or staging', (t) =
   assert.equal(existsSync(f.destination), false);
 });
 
-test('destination inspection errors and metadata aliases leave saved attachment files intact', (t) => {
+test('metadata aliases leave saved attachment files intact', (t) => {
   const f = fixture(t);
   const sidecar = join(dirname(f.destination), 'old.json');
   const saved = readFileSync(sidecar);
@@ -271,19 +373,92 @@ test('destination inspection errors and metadata aliases leave saved attachment 
     { code: 'document_id_exists' });
   assert.deepEqual(readFileSync(sidecar), saved);
   assert.equal(existsSync(sidecar + '.json'), false);
-
-  const inspect = fs.lstatSync;
-  const refused = Object.assign(new Error('destination could not be inspected'), { code: 'EACCES' });
-  const guard = t.mock.method(fs, 'lstatSync', (path: fs.PathLike, options?: fs.StatOptions) => {
-    if (path === f.destination) throw refused;
-    return inspect(path, options);
-  });
-  syncBuiltinESMExports();
-  assert.throws(() => f.call(), (error) => error === refused);
-  guard.mock.restore();
-  syncBuiltinESMExports();
-  assert.deepEqual(readFileSync(sidecar), saved);
-  assert.deepEqual(f.store.readDocument(jobId, 'old')?.bytes, older);
-  assert.equal(existsSync(f.destination), false);
-  assert.equal(f.store.readJob(jobId)?.revision, 1);
 });
+
+for (const route of ['app', 'catalog']) {
+  test(`${route} keeps the exact destination inspection error when its discard also fails`, async (t) => {
+    const f = fixture(t);
+    const inspect = fs.lstatSync;
+    const remove = fs.rmSync;
+    const original = Object.assign(new Error('destination could not be inspected'), { code: 'EIO' });
+    const cleanup = Object.assign(new Error('stage is still held'), { code: 'EPERM' });
+    let caught: unknown;
+    const send = await upload(t, route, f.store, request, (error) => { caught = error; });
+    const inspectGuard = t.mock.method(fs, 'lstatSync', (path: fs.PathLike, options?: fs.StatOptions) => {
+      if (path === f.destination) throw original;
+      return inspect(path, options);
+    });
+    const removeGuard = t.mock.method(fs, 'rmSync', (path: fs.PathLike, options?: fs.RmOptions) => {
+      if (typeof path === 'string' && dirname(path) === f.stageRoot && path.endsWith('.bytes')) throw cleanup;
+      remove(path, options);
+    });
+    syncBuiltinESMExports();
+    assert.equal((await send()).status, 500);
+    assert.equal(caught, original);
+    assert.equal(removeGuard.mock.callCount(), 1);
+    assert.deepEqual(readdirSync(f.stageRoot).map((name) => name.slice(36)), ['.bytes', '.json']);
+    assert.deepEqual(f.store.readDocument(jobId, 'old')?.bytes, older);
+    assert.equal(existsSync(f.destination), false);
+    assert.equal(f.store.readJob(jobId)?.revision, 1);
+    inspectGuard.mock.restore();
+    removeGuard.mock.restore();
+    syncBuiltinESMExports();
+    recoverAttachmentStages(f.directory);
+    assert.deepEqual(readdirSync(f.stageRoot), []);
+  });
+
+  for (const payloadKind of ['id-only', 'complete schema', 'replaced id-only'] as const) {
+    test(`${route} checks ${payloadKind} JSON after its own metadata rename fails`, async (t) => {
+      const f = fixture(t);
+      const id = 'proof.json';
+      const old = JSON.stringify({ id: 'proof' });
+      const full = JSON.stringify({ ...document, id: 'proof', byteLength: older.length, sha256: hashBytes(older) });
+      const payload = Buffer.from(payloadKind === 'complete schema' ? full : old);
+      const path = join(dirname(f.destination), id);
+      const sidecar = path + '.json';
+      const input = { ...request, documentId: id, name: id, mediaType: 'application/json', bytesBase64: payload.toString('base64') };
+      const original = Object.assign(new Error('metadata rename failed'), { code: 'EBUSY' });
+      const rename = fs.renameSync;
+      let blocked = true;
+      let caught: unknown;
+      const guard = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+        if (blocked && to === sidecar) throw original;
+        rename(from, to);
+      });
+      syncBuiltinESMExports();
+      const send = await upload(t, route, f.store, input, (error) => { caught = error; });
+      assert.equal((await send()).status, 500);
+      assert.equal(caught, original);
+      assert.equal(guard.mock.calls.filter(({ arguments: args }) => args[1] === path).length, 1);
+      assert.deepEqual(readFileSync(path), payload);
+      assert.equal(existsSync(sidecar), false);
+      assert.equal(f.store.readJob(jobId)?.revision, 1);
+
+      blocked = false;
+      const reopened = createJobStore(f.directory);
+      if (payloadKind === 'replaced id-only') {
+        renameSync(path, path + '.moved');
+        writeFileSync(path, payload);
+      }
+      recoverAttachmentStages(reopened.directory);
+      const replay = await upload(t, route, reopened, input);
+      const result = await replay();
+      if (payloadKind === 'replaced id-only') {
+        assert.equal(result.status, 409, await result.text());
+        assert.deepEqual(readFileSync(path), payload);
+        assert.deepEqual(readFileSync(path + '.moved'), payload);
+        assert.equal(existsSync(sidecar), false);
+        assert.equal(reopened.readJob(jobId)?.revision, 1);
+        assert.equal(readdirSync(f.stageRoot).length, 1);
+        return;
+      }
+      assert.equal(result.status, 200, await result.text());
+      assert.equal((await replay()).status, 200);
+      assert.equal(guard.mock.calls.filter(({ arguments: args }) => args[1] === path).length, 1);
+      assert.deepEqual(reopened.readDocument(jobId, id)?.bytes, payload);
+      assert.deepEqual(reopened.readDocument(jobId, 'old')?.bytes, older);
+      assert.deepEqual(readdirSync(f.stageRoot), []);
+      assert.equal(reopened.readJob(jobId)?.revision, route === 'app' ? 1 : 2);
+    });
+  }
+}
