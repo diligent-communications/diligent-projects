@@ -177,11 +177,18 @@ export function createJobStore(directory: string): JobStore {
     const writeMeta = () => {
       const metaTemp = join(confinedPath(directory, ['documents', jobId]), `.meta-${randomUUID()}`);
       writeFileSync(metaTemp, `${JSON.stringify(stored)}\n`);
-      renameSync(metaTemp, metaPath);
+      renameStoreFile(metaTemp, metaPath);
     };
+    let metadata: string | undefined;
+    try {
+      metadata = readFileSync(metaPath, 'utf8');
+    } catch (error) {
+      // A failed read can hide the name and media type of an already-owned ID.
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
     // A document ID names one file forever. Earlier revisions may still list it after it is removed from the job,
     // so stored bytes are never replaced: the same bytes are accepted as a repeat, different bytes are refused.
-    if (existsSync(bytesPath) || existsSync(metaPath)) {
+    if (existsSync(bytesPath) || metadata !== undefined) {
       let existing: Buffer | null = null;
       try {
         existing = readFileSync(bytesPath);
@@ -190,11 +197,12 @@ export function createJobStore(directory: string): JobStore {
       }
       if (!existing || existing.length !== staged.byteLength || hashBytes(existing) !== staged.sha256) throw new Error('document_id_exists');
       let kept: JobDocument | null = null;
-      if (existsSync(metaPath)) {
+      if (metadata !== undefined) {
         try {
-          kept = JSON.parse(readFileSync(metaPath, 'utf8')) as JobDocument;
-        } catch {
-          // The sidecar is unreadable; rewrite it from the verified bytes below.
+          kept = JSON.parse(metadata) as JobDocument;
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          // The read succeeded but the JSON is malformed. Repair it from the verified bytes below.
         }
       }
       // The same ID also keeps its name and media type, so the job, document.read and the app's download never disagree.
