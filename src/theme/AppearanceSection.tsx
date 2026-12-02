@@ -27,7 +27,7 @@ function Feedback({ state }: { state: AppearanceState['feedback'] }) {
   return <span className="settings-feedback" role="status">{state === 'saving' ? 'Saving…' : 'Saved'}</span>;
 }
 
-export function AppearanceRows({ groups: [modeGroup, themeGroup], state, appearance }: {
+export function AppearanceRows({ groups: [modeGroup, themeGroup, customGroup], state, appearance }: {
   groups: Groups;
   state: AppearanceState;
   appearance: Pick<ReturnType<typeof appAppearance>, 'choose' | 'revert'>;
@@ -35,6 +35,30 @@ export function AppearanceRows({ groups: [modeGroup, themeGroup], state, appeara
   const refusal = state.error ? { message: state.error, revert: () => void appearance.revert() } : undefined;
   const modeFeedback = state.target?.row === 'mode';
   const themeTarget = state.target?.row === 'theme' ? state.target.id : undefined;
+
+  function option({ id: themeId, name, description, light, dark }: {
+    id: string; name: string; description: string; light: ThemeSeeds; dark: ThemeSeeds;
+  }) {
+    const id = `theme-${themeId}`;
+    const checked = state.choice.theme === themeId;
+    const choose = () => {
+      if (state.canChoose) void appearance.choose(state.choice.mode, themeId);
+    };
+    return (
+      <div key={themeId} className="theme-option">
+        <SettingsRow id={id} title={name} description={description} refusal={themeTarget === themeId ? refusal : undefined}>
+          <input type="radio" className="theme-radio" name="appearance-theme" value={themeId} checked={checked}
+            aria-label={name} aria-describedby={description ? `setting-${id}-description` : undefined}
+            aria-disabled={!state.canChoose} onChange={choose} onClick={checked ? choose : undefined} />
+          <span className="theme-swatches-pair">
+            <Swatches seeds={light} form="light" />
+            <Swatches seeds={dark} form="dark" />
+          </span>
+          {themeTarget === themeId ? <Feedback state={state.feedback} /> : null}
+        </SettingsRow>
+      </div>
+    );
+  }
 
   return (
     <>
@@ -50,32 +74,20 @@ export function AppearanceRows({ groups: [modeGroup, themeGroup], state, appeara
           {modeFeedback ? <Feedback state={state.feedback} /> : null}
         </SettingsRow>
       </SettingsGroup>
-      <SettingsGroup group={themeGroup}>
-        <div role="radiogroup" aria-label="Theme">
-          {themePresets.map((preset) => {
-            const id = `theme-${preset.id}`;
-            const checked = state.choice.theme === preset.id;
-            const choose = () => {
-              if (state.canChoose) void appearance.choose(state.choice.mode, preset.id);
-            };
-            return (
-              <div key={preset.id} className="theme-option">
-                <SettingsRow id={id} title={preset.name} description={preset.source}
-                  refusal={themeTarget === preset.id ? refusal : undefined}>
-                  <input type="radio" className="theme-radio" name="starter-theme" value={preset.id} checked={checked}
-                    aria-label={preset.name} aria-describedby={`setting-${id}-description`}
-                    aria-disabled={!state.canChoose} onChange={choose} onClick={checked ? choose : undefined} />
-                  <span className="theme-swatches-pair">
-                    <Swatches seeds={preset.light.seeds} form="light" />
-                    <Swatches seeds={preset.dark.seeds} form="dark" />
-                  </span>
-                  {themeTarget === preset.id ? <Feedback state={state.feedback} /> : null}
-                </SettingsRow>
-              </div>
-            );
-          })}
-        </div>
-      </SettingsGroup>
+      <div className="theme-groups" role="radiogroup" aria-label="Theme">
+        <SettingsGroup group={themeGroup}>
+          {themePresets.map(({ id, name, source, light, dark }) =>
+            option({ id, name, description: source, light: light.seeds, dark: dark.seeds }))}
+        </SettingsGroup>
+        {state.customThemes.length > 0 && (
+          <SettingsGroup group={customGroup}>
+            {state.customThemes.map(({ id, name, startedFrom, seeds }) => {
+              const starter = themePresets.find((preset) => preset.id === startedFrom);
+              return option({ id, name, description: starter ? `Started from ${starter.name}` : '', ...seeds });
+            })}
+          </SettingsGroup>
+        )}
+      </div>
     </>
   );
 }

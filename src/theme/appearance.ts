@@ -1,12 +1,15 @@
 import { themePresets } from './presets.js';
-import { applyMode, applyValues, defaultChoice, deviceScheme, readTheme, resolvePalette, themeForm, themeKey, watchDevice, writeTheme,
-  type ThemeChoice, type ThemeMode } from './theme.js';
+import { applyMode, applyValues, customThemeId, defaultChoice, deviceScheme, readTheme, resolvePalette, themeForm, themeKey, watchDevice, writeTheme,
+  type SavedTheme, type ThemeChoice, type ThemeList, type ThemeMode } from './theme.js';
 
-type InstalledChoice = { revision: number; choice: ThemeChoice };
-type ThemeAnswer = { ok: true; result: InstalledChoice } | { ok: false; error: { message: string } };
+type InstalledChoice = Pick<ThemeList, 'revision' | 'choice' | 'chosenTheme'>;
+type ThemeResults = { list: ThemeList; choose: InstalledChoice };
+type ThemeAnswer<T> = { ok: true; result: T } | { ok: false; error: { message: string } };
 type SaveTarget = { row: 'mode' } | { row: 'theme'; id: string };
+type CustomThemeOption = Extract<ThemeList['themes'][number], { kind: 'custom' }>;
 export type AppearanceState = {
   choice: ThemeChoice;
+  customThemes: CustomThemeOption[];
   canChoose: boolean;
   feedback: 'idle' | 'saving' | 'saved';
   target?: SaveTarget;
@@ -17,18 +20,15 @@ const palettes = new Map(themePresets.map((preset) => [preset.id, preset]));
 
 function supportedCopy(choice: ThemeChoice | null): ThemeChoice {
   if (!choice) return defaultChoice;
-  if (!palettes.has(choice.theme) || choice.theme === defaultChoice.theme) {
-    return { mode: choice.mode, theme: defaultChoice.theme };
-  }
-  return choice;
+  if (choice.theme !== defaultChoice.theme &&
+      (palettes.has(choice.theme) || (customThemeId.test(choice.theme) && choice.light && choice.dark))) return choice;
+  return { mode: choice.mode, theme: defaultChoice.theme };
 }
 
-function resolveChoice(choice: ThemeChoice): ThemeChoice {
-  const normalized = supportedCopy(choice);
-  const { mode, theme } = normalized;
-  const preset = palettes.get(theme);
-  if (!preset || theme === defaultChoice.theme) return normalized;
-  return { mode, theme, light: resolvePalette(preset.light, 'light'), dark: resolvePalette(preset.dark, 'dark') };
+function resolveChoice({ mode, theme }: InstalledChoice['choice'], chosenTheme?: SavedTheme): ThemeChoice {
+  const palette = chosenTheme?.id === theme ? chosenTheme : palettes.get(theme);
+  if (!palette || theme === defaultChoice.theme) return { mode, theme: defaultChoice.theme };
+  return { mode, theme, light: resolvePalette(palette.light, 'light'), dark: resolvePalette(palette.dark, 'dark') };
 }
 
 export function createAppearance(browser: Window, storage: Storage | null) {
@@ -38,7 +38,7 @@ export function createAppearance(browser: Window, storage: Storage | null) {
   let confirmed = supportedCopy(cached);
   let installed: InstalledChoice | undefined;
   let readNumber = 0;
-  let state: AppearanceState = { choice: confirmed, canChoose: false, feedback: 'idle' };
+  let state: AppearanceState = { choice: confirmed, customThemes: [], canChoose: false, feedback: 'idle' };
   const listeners = new Set<() => void>();
 
   function paint(choice: ThemeChoice) {
@@ -52,7 +52,7 @@ export function createAppearance(browser: Window, storage: Storage | null) {
     for (const listener of listeners) listener();
   }
 
-  async function call(name: 'list' | 'choose', input: Record<string, unknown>): Promise<ThemeAnswer> {
+  async function call<Name extends keyof ThemeResults>(name: Name, input: Record<string, unknown>): Promise<ThemeAnswer<ThemeResults[Name]>> {
     try {
       const response = await browser.fetch(`/api/operations/theme.${name}`, {
         method: 'POST',
@@ -60,7 +60,7 @@ export function createAppearance(browser: Window, storage: Storage | null) {
         body: JSON.stringify({ input, actor: { kind: 'person' } }),
         signal: AbortSignal.timeout(10_000),
       });
-      const answer = await response.json() as ThemeAnswer;
+      const answer = await response.json() as ThemeAnswer<ThemeResults[Name]>;
       if (answer?.ok === true || answer?.ok === false) return answer;
     } catch {
       // Offline or the API did not confirm this request.
@@ -79,10 +79,11 @@ export function createAppearance(browser: Window, storage: Storage | null) {
     }
     installed = answer.result;
     if (!recovering) {
-      confirmed = resolveChoice(installed.choice);
+      confirmed = resolveChoice(installed.choice, installed.chosenTheme);
       writeTheme(storage, confirmed);
     }
-    show({ ...state, choice: confirmed, canChoose: true, error: clearError ? undefined : state.error });
+    const customThemes = answer.result.themes?.filter((theme) => theme.kind === 'custom') ?? [];
+    show({ ...state, choice: confirmed, customThemes, canChoose: true, error: clearError ? undefined : state.error });
   }
 
   async function choose(mode: ThemeMode, theme?: string) {
@@ -91,17 +92,20 @@ export function createAppearance(browser: Window, storage: Storage | null) {
       (!recovering && confirmed.mode === mode && confirmed.theme === themeId)) return;
     const target: SaveTarget = theme === undefined ? { row: 'mode' } : { row: 'theme', id: theme };
     readNumber++;
-    show({ choice: resolveChoice({ theme: themeId, mode }), canChoose: false, feedback: 'saving', target });
+    const choice = customThemeId.test(themeId)
+      ? { ...confirmed, theme: themeId, mode }
+      : resolveChoice({ theme: themeId, mode });
+    show({ ...state, choice, canChoose: false, feedback: 'saving', target, error: undefined });
     const answer = await call('choose', { mode, theme, baseRevision: installed.revision, requestId: browser.crypto.randomUUID() });
     if (!answer.ok) {
-      show({ choice: confirmed, canChoose: true, feedback: 'idle', target, error: answer.error.message });
+      show({ ...state, choice: confirmed, canChoose: true, feedback: 'idle', target, error: answer.error.message });
       return;
     }
     installed = answer.result;
-    confirmed = resolveChoice(installed.choice);
+    confirmed = resolveChoice(installed.choice, installed.chosenTheme);
     recovering = false;
     writeTheme(storage, confirmed);
-    show({ choice: confirmed, canChoose: true, feedback: 'saved', target });
+    show({ ...state, choice: confirmed, canChoose: true, feedback: 'saved', target });
   }
 
   if (cached && cached.theme !== confirmed.theme) {
@@ -118,7 +122,7 @@ export function createAppearance(browser: Window, storage: Storage | null) {
     const copy = readTheme(storage);
     if (!copy) return;
     confirmed = supportedCopy(copy);
-    show({ choice: confirmed, canChoose: state.canChoose, feedback: 'idle' });
+    show({ ...state, choice: confirmed, feedback: 'idle', target: undefined, error: undefined });
     void refresh();
   });
   void refresh();
