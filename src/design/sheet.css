@@ -27,7 +27,7 @@
   padding: var(--base-size-6) var(--base-size-8);
 }
 
-.sheet-grid .tabulator-header:has(.sheet-column-subtitle) .tabulator-col-content {
+.sheet-grid .tabulator-header:has(.sheet-column-subtitle) :is(.tabulator-col, .tabulator-col-content) {
   min-height: var(--base-size-44);
 }
 
