@@ -27,6 +27,25 @@
   padding: var(--base-size-6) var(--base-size-8);
 }
 
+.sheet-grid .tabulator-header:has(.sheet-column-subtitle) .tabulator-col-content {
+  min-height: var(--base-size-44);
+}
+
+.sheet-grid .sheet-column-subtitle {
+  display: block;
+  overflow: hidden;
+  color: var(--fgColor-muted);
+  font-size: 11px;
+  font-weight: var(--base-text-weight-normal);
+  line-height: var(--base-text-lineHeight-tight);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sheet-grid [data-grid-host] :is(.tabulator-cell, .tabulator-col).col-rule-before {
+  border-left: var(--base-size-2) solid var(--fgColor-default);
+}
+
 /* The grid's own controls: Columns and Reset layout. A thumb keeps 44 by 44 px; a mouse on a screen wider than
    600 px gets the small control. */
 .sheet-grid [data-grid-toolbar] .dg-toolbar select,
@@ -413,6 +432,136 @@
 
 .sheet-grid .band-title {
   white-space: nowrap;
+}
+
+.sheet-grid [data-grid-host] .tabulator-row:is(.row-band-category, .row-band-sub) .tabulator-frozen:first-child:has(+ .tabulator-frozen:not(.tabulator-frozen-right)):has(.band-title) {
+  z-index: 12;
+}
+
+.sheet-grid .band-title[data-band-width] {
+  display: block;
+  width: var(--sheet-band-width);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sheet-grid [data-grid-host] .tabulator-row.row-item {
+  min-height: calc(var(--base-size-32) + var(--base-size-4));
+  font-weight: var(--base-text-weight-semibold);
+}
+
+.sheet-grid [data-grid-host] .tabulator-row.row-item .tabulator-cell {
+  min-height: calc(var(--base-size-32) + var(--base-size-4) - var(--borderWidth-thin));
+}
+
+.sheet-grid [data-grid-host] .tabulator-row .tabulator-cell:has(.cell-indent) {
+  padding-left: var(--base-size-32);
+}
+
+@media (max-width: 600px) {
+  .sheet-grid [data-grid-host] .tabulator-row .tabulator-cell:has(.cell-indent) {
+    padding-left: var(--base-size-16);
+  }
+}
+
+.sheet-grid .row-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--base-size-8);
+  max-width: 100%;
+  padding: 0 var(--base-size-2);
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sheet-grid .row-toggle-chevron {
+  flex: none;
+  width: var(--base-size-6);
+  height: var(--base-size-6);
+  margin-inline: var(--base-size-2);
+  border: solid currentColor;
+  border-width: var(--base-size-2) var(--base-size-2) 0 0;
+  rotate: 45deg;
+}
+
+.sheet-grid .row-toggle[aria-expanded="true"] .row-toggle-chevron {
+  rotate: 135deg;
+}
+
+.sheet-grid .row-toggle-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The optional bar uses the same compact controls as the rest of the sheet. */
+.sheet-bar,
+.sheet-bar-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--base-size-8);
+  min-width: 0;
+}
+
+.sheet-bar {
+  padding-block: var(--base-size-8);
+}
+
+.sheet-bar-right {
+  margin-inline-start: auto;
+}
+
+.sheet-filter {
+  position: relative;
+  width: 220px;
+  max-width: 100%;
+}
+
+.sheet-filter input {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: var(--control-small-size);
+  padding: 0 var(--base-size-8);
+  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border-radius: var(--borderRadius-medium);
+  background: var(--bgColor-default);
+  color: var(--fgColor-default);
+  font: inherit;
+  font-size: var(--base-text-size-sm);
+}
+
+.sheet-filter:has(.sheet-filter-clear) input {
+  padding-inline-end: var(--base-size-44);
+}
+
+.sheet-filter-clear {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: 0;
+  width: var(--control-small-size);
+  padding: 0;
+  border: 0;
+  border-radius: var(--borderRadius-medium);
+  background: transparent;
+  color: var(--fgColor-muted);
+  font: inherit;
+  cursor: pointer;
+}
+
+@media (max-width: 600px), (pointer: coarse) {
+  .sheet-bar :is(button, input:not([type="hidden"]), select, textarea, a, summary, [role="button"]) {
+    box-sizing: border-box;
+    min-height: var(--base-size-44);
+  }
+
+  .sheet-filter-clear {
+    width: var(--base-size-44);
+  }
 }
 
 /* A row's name as the control that opens it in the helper pane. */
