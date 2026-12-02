@@ -25,13 +25,14 @@ import { CellInput, CellMessage, RowEndButton, SheetKeysContext } from '../grid/
 import { keyAction } from '../grid/keys';
 import { openRowsStore } from '../grid/open-rows';
 import { RowToggle } from '../grid/RowToggle';
+import { SheetChoice, SheetChoices, SheetCount, SheetFilter } from '../grid/SheetBar';
 import { SheetGrid, useNarrowScreen, type SheetRow } from '../grid/SheetGrid';
 import { HelperPane } from '../shell/HelperPane';
 import { removeStatusItem, setStatusItem } from '../shell/status';
 import { maxProposalTextLength, proposalContent, ProposalInputError, setProposalPlans, setProposalScheduleTemplate } from '../estimate/proposal';
 import { findScheduleTemplate, scheduleTemplates } from '../schedule/templates';
 import type { JobDocument } from '../jobs/revision';
-import { editProposalRow, estimateAddKey, estimateColumns, estimateNarrow, estimatePhoneColumns, estimatePhoneValue, estimateSheetRows, keepPendingItems, lineIdOfKey, lineKey, type EstimateSheetRow, type ProposalField, type ProposalSheetRow } from './estimate-sheet';
+import { editProposalRow, estimateAddKey, estimateColumns, estimateNarrow, estimatePhoneColumns, estimatePhoneValue, estimateSheetRows, estimateShowOptions, estimateSortOptions, keepPendingItems, lineIdOfKey, lineKey, type EstimateSheetRow, type EstimateShow, type EstimateSort, type ProposalField, type ProposalSheetRow } from './estimate-sheet';
 import { ProposalPane, ProposalPlans } from './ProposalPane';
 
 function money(cents: number | null, status?: string) {
@@ -161,7 +162,14 @@ export function EstimateScreen({
   const [openedId, setOpenedId] = useState<string | null>(null);
   // Escape closed the pane on this line; it opens again when another line takes focus.
   const [dismissedId, setDismissedId] = useState<string | null>(null);
+  const [filter, setFilter] = useState('');
+  const [sort, setSort] = useState<EstimateSort>('Contract order');
+  const [show, setShow] = useState<EstimateShow>('All');
+  const narrowed = Boolean(filter.trim()) || show !== 'All';
+  const sorted = sort !== 'Contract order';
   const [addPicker, setAddPicker] = useState(false);
+  const [activeAdd, setActiveAdd] = useState<string | null>(null);
+  const addButton = useRef<HTMLButtonElement>(null);
   const [categoryEditor, setCategoryEditor] = useState<string | null>(null);
   const [menu, setMenu] = useState<{ key: string; place: 'sheet' | 'pane'; step: 'actions' | 'destination' | 'remove'; error?: string } | null>(null);
   const [focusRequest, setFocusRequest] = useState<{ key: string; column?: string; scroll?: boolean; pane?: boolean } | null>(null);
@@ -330,7 +338,9 @@ export function EstimateScreen({
   }
 
   const proposal = proposalContent(draft);
-  const sheet = useMemo(() => estimateSheetRows(rows, structured, { open: expandedItems, locked: amountLocked }), [rows, structured, expandedItems, amountLocked]);
+  const sheet = useMemo(() => estimateSheetRows(rows, structured, { open: expandedItems, locked: amountLocked, filter, sort, show, activeAdd }),
+    [rows, structured, expandedItems, amountLocked, filter, sort, show, activeAdd]);
+  const shownItems = sheet.filter((row) => row.kind === 'item').length;
 
   function saveEdit(edit: EstimateEdit) {
     onChange((current) => applyEstimateEdit(current, edit));
@@ -442,6 +452,13 @@ export function EstimateScreen({
       }
       setField(nameKey);
       setField(codeKey);
+      if (row.key === activeAdd) {
+        setActiveAdd(null);
+        if (narrowed) {
+          setFocusRequest(null);
+          addButton.current?.focus();
+        }
+      }
     } catch (error) {
       setField(nameKey, { text: name, error: estimateEditMessage(error) });
     }
@@ -458,7 +475,16 @@ export function EstimateScreen({
         onChange={(event) => setField(key, event.target.value ? { text: event.target.value } : undefined)}
         onKeyDown={(event) => {
           if (event.key === 'Enter' && !event.repeat) { event.preventDefault(); addEntry(row); }
-          if (event.key === 'Escape') { event.preventDefault(); setField(key); }
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            setField(key);
+            if (row.key === activeAdd) {
+              event.stopPropagation();
+              setActiveAdd(null);
+              setFocusRequest(null);
+              addButton.current?.focus();
+            }
+          }
         }} />;
     }
     return {
@@ -500,6 +526,7 @@ export function EstimateScreen({
   }
 
   function moveRow(row: EditableRow, before: string | null, parent?: string) {
+    if (row.kind === 'item' && sorted) return;
     const id = rowId(row);
     try {
       if (row.kind === 'category') saveEdit({ kind: 'moveCategory', id, before });
@@ -552,6 +579,7 @@ export function EstimateScreen({
     if (amountLocked || menu?.key !== row.key || menu.place !== place) return null;
     const up = relativePosition(row, -1);
     const down = relativePosition(row, 1);
+    const moveBlocked = row.kind === 'item' && sorted;
     const removable = row.kind !== 'category' || row.empty;
     const destinations = row.kind === 'category' ? structured.categories
       .filter(({ categoryId }) => categoryId !== row.categoryId)
@@ -575,14 +603,14 @@ export function EstimateScreen({
         {button('Remove', () => removeRow(row))}
         {button('Cancel', () => setMenu({ ...menu, step: 'actions' }))}
       </> : menu.step === 'destination' ? <>
-        {destinations.map(({ id, name }) => <button key={id} type="button" className="button" onClick={() =>
+        {destinations.map(({ id, name }) => <button key={id} type="button" className="button" disabled={moveBlocked} onClick={() =>
           row.kind === 'category' ? moveRow(row, id) : moveRow(row, null, id)}>{name}</button>)}
         {row.kind === 'category' ? button('End', () => moveRow(row, null), down === undefined) : null}
         {button('Back', () => setMenu({ ...menu, step: 'actions' }))}
       </> : <>
-        {button('Move up', () => { if (up !== undefined) moveRow(row, up); }, up === undefined)}
-        {button('Move down', () => { if (down !== undefined) moveRow(row, down); }, down === undefined)}
-        {button('Move to…', () => setMenu({ ...menu, step: 'destination' }), !destinations.length)}
+        {button('Move up', () => { if (up !== undefined) moveRow(row, up); }, moveBlocked || up === undefined)}
+        {button('Move down', () => { if (down !== undefined) moveRow(row, down); }, moveBlocked || down === undefined)}
+        {button('Move to…', () => setMenu({ ...menu, step: 'destination' }), moveBlocked || !destinations.length)}
         {removable ? button('Remove…', () => setMenu({ ...menu, step: 'remove' })) : null}
       </>}
       {menu.error ? <span className="field-error" role="alert">{menu.error}</span> : null}
@@ -614,13 +642,17 @@ export function EstimateScreen({
   function addLineFor(itemId: string) {
     openItem(itemId, true);
     if (narrow) setOpenedId(null);
-    setFocusRequest({ key: estimateAddKey('line', itemId), column: 'item', scroll: true });
+    const key = estimateAddKey('line', itemId);
+    if (narrowed) setActiveAdd(key);
+    setFocusRequest({ key, column: 'item', scroll: true });
   }
 
   function addItemIn(categoryId: string) {
     setAddPicker(false);
     if (narrow) setOpenedId(null);
-    setFocusRequest({ key: estimateAddKey('item', categoryId), column: 'item', scroll: true });
+    const key = estimateAddKey('item', categoryId);
+    if (narrowed) setActiveAdd(key);
+    setFocusRequest({ key, column: 'item', scroll: true });
   }
 
   function moveByKey(event: KeyboardEvent<HTMLElement>) {
@@ -823,7 +855,7 @@ export function EstimateScreen({
           code: <div className="cell cell-text estimate-code">{amountLocked ? code : editField(row, 'code', `${row.name} code`, row.code)}</div>,
           item: <div className="cell cell-main">
             <div className="estimate-item-label">
-              <RowToggle name={row.name} expanded={row.expanded} onToggle={(expanded) => openItem(itemId, expanded)} />
+              <RowToggle name={row.name} expanded={row.expanded} fixedOpen={row.forcedOpen} onToggle={(expanded) => openItem(itemId, expanded)} />
               {narrow ? <button type="button" className="row-title row-open" data-estimate-row-focus="" onClick={() => openPane(row)}>{row.name}</button>
                 : nameField}
               {row.grouped ? <span className="helper-word estimate-grouped-word">Grouped</span> : null}
@@ -965,17 +997,24 @@ export function EstimateScreen({
         rowNoun="lines"
         empty="This estimate has no lines."
         toolbarActions={<>
+          <SheetFilter label="Filter items" value={filter} onChange={setFilter} />
+          <SheetChoices narrow={narrow}>
+            <SheetChoice label="Sort" value={sort} options={estimateSortOptions} onChange={setSort} />
+            <SheetChoice label="Show" value={show} options={estimateShowOptions} onChange={setShow} />
+          </SheetChoices>
+          <SheetCount shown={shownItems} total={structured.items.length} noun="items" />
           <button type="button" className="button" onClick={() => setExpandedItems(itemIds)}>Open all</button>
           <button type="button" className="button" onClick={() => setExpandedItems(new Set())}>Close all</button>
           {!amountLocked ? <div className="estimate-add-picker" onKeyDown={(event) => {
             if (event.key === 'Escape') { event.preventDefault(); setAddPicker(false); }
           }}>
-            <button type="button" className="button" aria-expanded={addPicker} disabled={!structured.categories.length}
+            <button ref={addButton} type="button" className="button" aria-expanded={addPicker} disabled={!structured.categories.length}
               onClick={() => setAddPicker(!addPicker)}>Add item</button>
             {addPicker ? <div className="estimate-category-picker" role="group" aria-label="Choose a category">
               {structured.categories.map(({ categoryId, name }) => <button key={categoryId} className="button" type="button" onClick={() => addItemIn(categoryId)}>{name}</button>)}
             </div> : null}
           </div> : null}
+          {sorted ? <span className="sheet-bar-status" role="status">Sorted by {sort}. Choose Contract order to move items.</span> : null}
         </>}
         onFocusRow={(key) => {
           const id = key ? lineIdOfKey(key) ?? key : null;

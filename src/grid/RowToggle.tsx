@@ -1,24 +1,26 @@
 import { rowToggleKey } from './row-toggle-keys.ts';
 
 /** The host supplies the expanded state and the rows it reveals. */
-export function RowToggle({ name, expanded, onToggle }: {
+export function RowToggle({ name, expanded, onToggle, fixedOpen }: {
   name: string;
   expanded: boolean;
   onToggle: (expanded: boolean) => void;
+  fixedOpen?: boolean;
 }) {
   return (
     <button
       type="button"
       className="row-toggle"
       aria-expanded={expanded}
-      onClick={() => onToggle(!expanded)}
+      aria-disabled={fixedOpen || undefined}
+      onClick={() => { if (!fixedOpen) onToggle(!expanded); }}
       onKeyDown={(event) => {
         const action = rowToggleKey(event.key, expanded);
         if (!action) return;
         event.stopPropagation();
         if (action === 'click') return;
         event.preventDefault();
-        if (action === 'open' || action === 'close') onToggle(action === 'open');
+        if (!fixedOpen && (action === 'open' || action === 'close')) onToggle(action === 'open');
         if (action === 'previous' || action === 'next') {
           const row = event.currentTarget.closest('.tabulator-row');
           const sibling = action === 'previous' ? 'previousElementSibling' : 'nextElementSibling';

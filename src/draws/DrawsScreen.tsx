@@ -32,11 +32,12 @@ import {
 import type { DrawCommand } from './commands.ts';
 import { DrawHelperPanel, sheetMoney } from './DrawHelperPanel.tsx';
 import { ChangeOrderPane, changeOrderMessageRow, changeOrderSheetRows, useChangeOrderControls } from './ChangeOrderPane.tsx';
-import { drawColumnKey, drawColumns, drawKindLabel, drawNarrow, drawNumbers, drawPickerLabel, drawSheetRows, lineIdOfKey, lineKey } from './draws-sheet.ts';
+import { drawColumnKey, drawColumns, drawKindLabel, drawNarrow, drawNumbers, drawPickerLabel, drawSheetRows, drawSheetView, drawShowOptions, lineIdOfKey, lineKey, type DrawShow } from './draws-sheet.ts';
 import { drawColumnAmounts, drawJobSummary, sheetDraws } from './sheet-figures.ts';
 import type { BillToChoice, DrawsBillingReads, drawsScreenHooks } from './http-transport.ts';
 import { invoiceHref } from '../billing/BillingChrome.tsx';
 import { SheetGrid, useNarrowScreen, type SheetRow } from '../grid/SheetGrid.tsx';
+import { SheetChoice, SheetChoices, SheetCount, SheetFilter } from '../grid/SheetBar.tsx';
 import { ViewHead } from '../shell/AppShell.tsx';
 import { HelperPane } from '../shell/HelperPane.tsx';
 import { useDocumentTitle } from '../ui/document-title.ts';
@@ -302,7 +303,11 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
       return { rows: [] as DrawHelperRow[], amounts: new Map(), sheet: [], problem: errorMessage(caught) };
     }
   }, [book, draw, orderedDraws, locked]);
-  const { rows, amounts, sheet } = computed;
+  const { rows, amounts } = computed;
+  const [sheetFilter, setSheetFilter] = useState('');
+  const [sheetShow, setSheetShow] = useState<DrawShow>('All');
+  const { sheet, shown, total } = useMemo(() => drawSheetView(computed.sheet, book, draw?.drawId ?? '', amounts, sheetFilter, sheetShow),
+    [computed, book, draw, amounts, sheetFilter, sheetShow]);
   const summary = useMemo(() => drawJobSummary(book), [book]);
   const billedPercent = summary.contractCents > 0
     ? Math.round(summary.billedCents / summary.contractCents * 100)
@@ -830,6 +835,13 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
               rows={sheetRows}
               rowNoun="lines"
               empty="This Draw has no lines."
+              toolbarActions={<>
+                <SheetFilter label="Filter lines" value={sheetFilter} onChange={setSheetFilter} />
+                <SheetChoices narrow={narrow}>
+                  <SheetChoice label="Show" value={sheetShow} options={drawShowOptions} onChange={setSheetShow} />
+                </SheetChoices>
+                <SheetCount shown={shown} total={total} noun="lines" />
+              </>}
               onPressHeading={(key) => {
                 if (key.startsWith('draw:')) selectDraw(key.slice('draw:'.length));
               }}
