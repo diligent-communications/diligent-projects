@@ -11,7 +11,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
 import { jobTabs, navModel } from './nav.ts';
-import { billingViewFromParts, jobHref, routeFromHash, type Route } from './routes.ts';
+import { billingViewFromParts, jobHref, routeFromHash, themeEditorHref, type Route } from './routes.ts';
 import { drawsStatus, estimateStatus, invoiceDraftStatus, phoneFooterItems, removeStatusItem, scheduleStatus, setStatusItem, setTabCount, statusItems, subscribeStatus, tabCounts, type StatusItem } from './status.ts';
 import type { LocalRecord } from '../jobs/revision.ts';
 import type { LocalSchedule } from '../schedule/offline-draft.ts';
@@ -58,6 +58,10 @@ test('every route keeps its address', () => {
   assert.deepEqual(routeFromHash('#/billing/settings'), { name: 'settings', section: null });
   assert.deepEqual(routeFromHash('#/settings'), { name: 'settings', section: null });
   assert.deepEqual(routeFromHash('#/settings/documents'), { name: 'settings', section: 'documents' });
+  assert.deepEqual(routeFromHash(themeEditorHref('theme_a0123456789b')),
+    { name: 'settings', section: 'appearance', themeId: 'theme_a0123456789b' });
+  assert.deepEqual(routeFromHash('#/settings/appearance/theme/%'), { name: 'settings', section: 'appearance' });
+  assert.deepEqual(routeFromHash('#/settings/appearance'), { name: 'settings', section: 'appearance' });
   assert.deepEqual(routeFromHash('#/settings/unknown'), { name: 'settings', section: 'unknown' });
   assert.equal(billingViewFromParts(['job']), null);
   assert.equal(billingViewFromParts(['billing', 'settings']), null);
@@ -86,6 +90,7 @@ test('Settings places replace the app places and carry the selected section and 
   const backHref = '#/billing/invoice/synthetic%2Fone';
   for (const [address, selected] of [
     ['#/settings', 'business'], ['#/settings/documents', 'documents'], ['#/settings/appearance', 'appearance'],
+    [themeEditorHref('theme_a0123456789b'), 'appearance'],
     ['#/settings/backup', 'backup'], ['#/settings/unknown', 'business'], ['#/billing/settings', 'business'],
   ] as const) {
     const nav = navModel(routeFromHash(address), '', stage, 1, { backHref, estimates: true });
@@ -101,7 +106,7 @@ test('Settings places replace the app places and carry the selected section and 
 test('Settings has a desktop path and same-shell rail labels, plus the mobile index and its way back', async () => {
   const { SettingsPage } = await load<typeof import('../settings/SettingsPage.tsx')>('/src/settings/SettingsPage.tsx');
   const screen = (section: string | null) => renderToStaticMarkup(createElement(SettingsPage, {
-    route: { name: 'settings', section }, backHref: '#/billing/customers', jobCount: 0,
+    route: { name: 'settings', section }, backHref: '#/billing/customers', jobCount: 0, themeNavigationGuard: { current: null },
   }));
   const index = screen(null);
   assert.match(index, /data-route="settings" data-settings-index="true"/);

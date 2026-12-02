@@ -1,11 +1,16 @@
 import { themePresets } from './presets.js';
 import { readThemeFile, themeFileError } from './theme-file.ts';
 import { applyMode, applyValues, customThemeId, defaultChoice, deviceScheme, readTheme, resolvePalette, themeForm, themeKey, watchDevice, writeTheme,
-  type SavedTheme, type ThemeChoice, type ThemeList, type ThemeMode, type ThemeNotice } from './theme.js';
+  type SavedTheme, type ThemeChoice, type ThemeFile, type ThemeInspection, type ThemeList, type ThemeMode, type ThemeNotice, type ThemeForm, type ThemeValues } from './theme.js';
 
 type InstalledChoice = Pick<ThemeList, 'revision' | 'choice' | 'chosenTheme'>;
-type ThemeResults = { list: ThemeList; choose: InstalledChoice; get: { theme: SavedTheme };
-  save: { revision: number; theme: SavedTheme; warnings: ThemeNotice[] } };
+type ThemeResults = {
+  list: ThemeList;
+  choose: InstalledChoice;
+  get: { revision: number; kind: 'starter' | 'custom'; theme: SavedTheme } & ThemeInspection;
+  save: { revision: number; theme: SavedTheme } & ThemeInspection;
+  remove: Pick<InstalledChoice, 'revision' | 'choice'>;
+};
 type ThemeAnswer<T> = { ok: true; result: T } | { ok: false; error: Parameters<typeof themeFileError>[1] };
 type SaveTarget = { row: 'mode' } | { row: 'theme'; id: string };
 type CustomThemeOption = Extract<ThemeList['themes'][number], { kind: 'custom' }>;
@@ -41,12 +46,18 @@ export function createAppearance(browser: Window, storage: Pick<Storage, 'getIte
   let confirmed = supportedCopy(cached);
   let installed: InstalledChoice | undefined;
   let readNumber = 0;
+  let preview: { form: ThemeForm; values: ThemeValues } | undefined;
   let state: AppearanceState = { choice: confirmed, customThemes: [], canChoose: false, feedback: 'idle' };
   const listeners = new Set<() => void>();
 
   function paint(choice: ThemeChoice) {
-    applyMode(browser.document, choice.mode);
-    applyValues(browser.document, choice[themeForm(choice.mode, device)]);
+    applyMode(browser.document, preview?.form ?? choice.mode);
+    applyValues(browser.document, preview?.values ?? choice[themeForm(choice.mode, device)]);
+  }
+
+  function paintPreview(next?: typeof preview) {
+    preview = next;
+    paint(state.choice);
   }
 
   function show(next: AppearanceState) {
@@ -72,7 +83,7 @@ export function createAppearance(browser: Window, storage: Pick<Storage, 'getIte
   }
 
   async function refresh(clearError = false) {
-    if (state.feedback === 'saving' || state.importStatus?.kind === 'saving') return;
+    if (installed && !state.canChoose) return;
     const read = ++readNumber;
     const answer = await call('list', {});
     if (read !== readNumber) return;
@@ -82,8 +93,9 @@ export function createAppearance(browser: Window, storage: Pick<Storage, 'getIte
     }
     installed = answer.result;
     if (!recovering) {
-      confirmed = resolveChoice(installed.choice, installed.chosenTheme);
-      writeTheme(storage, confirmed);
+      const choice = resolveChoice(installed.choice, installed.chosenTheme);
+      if (JSON.stringify(choice) !== JSON.stringify(confirmed) || !cached && read === 1) writeTheme(storage, choice);
+      confirmed = choice;
     }
     const customThemes = answer.result.themes?.filter((theme) => theme.kind === 'custom') ?? [];
     show({ ...state, choice: confirmed, customThemes, canChoose: true, error: clearError ? undefined : state.error });
@@ -133,6 +145,42 @@ export function createAppearance(browser: Window, storage: Pick<Storage, 'getIte
     show({ ...state, customThemes: [...state.customThemes, option], canChoose: true, importStatus: { kind: 'saved', warnings } });
   }
 
+  async function editTheme<Name extends 'save' | 'remove'>(name: Name, input: Record<string, unknown>, baseRevision?: number):
+    Promise<ThemeAnswer<ThemeResults[Name]>> {
+    if (!installed || !state.canChoose) {
+      return { ok: false, error: { message: 'Appearance is busy or unavailable. Try again.' } } as const;
+    }
+    readNumber++;
+    show({ ...state, canChoose: false });
+    const answer = await call(name, { ...input, baseRevision: baseRevision ?? installed.revision, requestId: browser.crypto.randomUUID() });
+    if (answer.ok) {
+      const result = answer.result;
+      let customThemes = state.customThemes;
+      if ('theme' in result) {
+        const { id, name, startedFrom, light, dark } = result.theme;
+        const option: CustomThemeOption = { id, name, kind: 'custom', startedFrom, seeds: { light: light.seeds, dark: dark.seeds } };
+        customThemes = customThemes.some((theme) => theme.id === id)
+          ? customThemes.map((theme) => theme.id === id ? option : theme)
+          : [...customThemes, option];
+        installed = { ...installed, revision: result.revision,
+          chosenTheme: installed.choice.theme === id ? result.theme : installed.chosenTheme };
+      } else {
+        customThemes = customThemes.filter((theme) => theme.id !== input.id);
+        installed = { ...result, chosenTheme: installed.choice.theme === result.choice.theme ? installed.chosenTheme : undefined };
+      }
+      if (!recovering) {
+        const choice = resolveChoice(installed.choice, installed.chosenTheme);
+        if (JSON.stringify(choice) !== JSON.stringify(confirmed)) writeTheme(storage, choice);
+        confirmed = choice;
+      }
+      show({ ...state, choice: confirmed, customThemes, canChoose: true });
+    } else {
+      show({ ...state, canChoose: true });
+      void refresh();
+    }
+    return answer;
+  }
+
   if (cached && cached.theme !== confirmed.theme) {
     paint(confirmed);
     writeTheme(storage, confirmed);
@@ -160,7 +208,11 @@ export function createAppearance(browser: Window, storage: Pick<Storage, 'getIte
     },
     choose,
     importTheme,
+    paintPreview,
+    currentForm: () => themeForm(state.choice.mode, device),
     getTheme: (id: string) => call('get', { id }),
+    saveTheme: (theme: ThemeFile, baseRevision?: number) => editTheme('save', { theme }, baseRevision),
+    removeTheme: (id: string) => editTheme('remove', { id }),
     revert: () => refresh(true),
   };
 }
