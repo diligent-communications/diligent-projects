@@ -32,7 +32,7 @@ type PacketScopePrice = {
 };
 
 type PacketCategory = EstimateCategory & PacketScopePrice & {
-  items: (Pick<EstimateItem, 'itemId' | 'code' | 'name' | 'specification'> & PacketScopePrice)[];
+  items: (Pick<EstimateItem, 'itemId' | 'code' | 'name'> & PacketScopePrice & { specification?: string })[];
 };
 
 export type Packet = {
@@ -148,7 +148,7 @@ function packetCategories(
         items.some(({ itemId }) => itemsWithPendingTax.has(itemId)),
       ),
       items: items.map(({ itemId, code, name, specification }) => ({
-        itemId, code, name, ...(specification === undefined ? {} : { specification }),
+        itemId, code, name, ...(specification == null ? {} : { specification }),
         ...packetScopePrice(rowsByItem.get(itemId) ?? [], itemsWithPendingTax.has(itemId)),
       })),
     };

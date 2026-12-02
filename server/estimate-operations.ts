@@ -224,7 +224,7 @@ function estimateListsProblem(draft: Record<string, unknown>, lines: unknown[]):
         categoryIds.add(id);
       } else {
         if (Object.hasOwn(entry, 'grouped') && typeof entry.grouped !== 'boolean') return `item ${id} grouped must be a boolean`;
-        if (Object.hasOwn(entry, 'specification')) {
+        if (Object.hasOwn(entry, 'specification') && entry.specification !== null) {
           const problem = proposalDetailProblem(entry.specification);
           if (problem) return `item ${id} specification: ${problem}`;
         }
@@ -427,6 +427,14 @@ export function checkSnapshotTransition(
     const priorNames = new Map(readEstimateDraft(previous.draft).items.map(({ itemId, name }) => [itemId, name]));
     const items = next.draft.items.map((item) => ({ ...item, name: priorNames.get(item.itemId) ?? item.name }));
     next = { ...next, draft: { ...next.draft, items } };
+  }
+  if (next.draft && previousDraft?.items) {
+    // Older clients rebuild edited items without the specification field. An explicit null clears it.
+    const priorDetails = new Map(previousDraft.items.map(({ itemId, specification }) => [itemId, specification]));
+    next = { ...next, draft: { ...next.draft, items: next.draft.items.map((item) => {
+      const specification = priorDetails.get(item.itemId);
+      return item.specification === undefined && specification !== undefined ? { ...item, specification } : item;
+    }) } };
   }
   if (previous) {
     checkEstimateLock(store, previous, next);

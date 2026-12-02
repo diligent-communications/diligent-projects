@@ -1013,7 +1013,7 @@ export function EstimateScreen({
   const paneProposal = paneId !== dismissedId ? sheet.find((row) => row.key === paneId
     && (row.kind === 'proposal-row' || row.kind === 'proposal-plans' || row.kind === 'proposal-overview')) : undefined;
 
-  function proposalDetailField(key: string, label: string, saved: string | undefined, apply: (text: string | null) => void) {
+  function proposalDetailField(key: string, label: string, saved: string | null | undefined, apply: (text: string | null) => void) {
     const field = pending.sheetFields?.[key];
     const text = field?.text ?? saved ?? '';
     return <div>

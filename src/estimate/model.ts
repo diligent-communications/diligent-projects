@@ -68,7 +68,7 @@ export type DraftLine = LineFields & {
 type TaxableDraftLine = DraftLine & { taxable: boolean };
 
 export type EstimateCategory = { categoryId: string; code: string; name: string };
-export type EstimateItem = { itemId: string; categoryId: string; code: string; name: string; grouped?: boolean; specification?: string };
+export type EstimateItem = { itemId: string; categoryId: string; code: string; name: string; grouped?: boolean; specification?: string | null };
 
 type DraftFields = {
   jobId: string;
@@ -341,12 +341,12 @@ export function putItem(draft: StructuredEstimate, { itemId, categoryId, code, n
   entry(draft.categories, 'categoryId', parentId, 'category');
   checkText('code', code, 20);
   const next: EstimateItem = { itemId, categoryId: parentId, code: code ?? current?.code ?? '', name: nameFor(name, current?.name, 500) };
-  const detail = specification === undefined ? current?.specification : specification?.trim();
+  const detail = specification === undefined ? current?.specification : specification?.trim() || null;
   if (detail) {
     const problem = proposalDetailProblem(detail);
     if (problem) throw new EstimateInputError(`invalid_input:${problem}`);
-    next.specification = detail;
   }
+  if (detail !== undefined) next.specification = detail;
   if (grouped !== undefined || current?.grouped !== undefined) next.grouped = grouped ?? current?.grouped;
   const updated = { ...draft, items: put(draft.items, current, next) };
   return grouped === undefined ? updated : assertEstimateAmounts(updated);
