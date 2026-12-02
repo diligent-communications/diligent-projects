@@ -101,19 +101,33 @@
   text-overflow: ellipsis;
 }
 
-.draws-screen .draw-order-total-detail {
-  display: flex;
+.draws-screen .cell.draw-order-total {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: baseline;
-  gap: var(--base-size-4);
-  max-width: 100%;
+  column-gap: var(--base-size-4);
+}
+
+.draws-screen .draw-order-total-title {
+  grid-area: 1 / 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.draws-screen .draw-order-total-detail {
+  grid-area: 2 / 1 / 3 / -1;
   font-size: var(--base-text-size-xs);
   line-height: 1;
   white-space: nowrap;
 }
 
+.draws-screen .draw-order-total > .row-narrow { grid-area: 1 / 2; }
+
 @media screen and (max-width: 600px), screen and (pointer: coarse) {
   .draws-screen .draw-amount-editor .draw-amount-menu-button { min-width: var(--base-size-24); min-height: var(--base-size-44); }
   .draws-screen .draw-amount-menu > button { min-height: var(--base-size-44); }
+  .draws-screen .draw-order-total-title { font-size: var(--base-text-size-xs); }
 }
 
 /* The Draw columns leave room for the amount within their 98 px width. */
