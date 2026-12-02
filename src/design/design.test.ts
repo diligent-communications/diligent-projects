@@ -109,22 +109,21 @@ function contrast(text: string, tint: string, page: string): number {
 }
 
 test('each tone: its status word on its tint reads at 4.5 to 1 or better, in light and in dark', () => {
-  const tokens = withoutComments(copiedBlock('tokens.css'));
-  const projects = withoutComments(read('projects.css'));
+  const palette = read('src/theme/theme.css', repo);
   const themes = {
-    light: new Map([...declarations(tokens, ':root {'), ...declarations(projects, ':root {')]),
-    dark: new Map([...declarations(tokens, '@media (prefers-color-scheme: dark) {\n  :root {'), ...declarations(projects, '@media (prefers-color-scheme: dark) {\n  :root {')]),
+    light: new Map(declarations(palette, ':root {')),
+    dark: new Map(declarations(palette, ':root:where([data-mode="dark"]) {')),
   };
   const sheet = withoutComments(read('sheet.css'));
-  const tones = Array.from(sheet.matchAll(/^\.tone-(\w+) \{ --tone-fg: var\((--[\w-]+)\); --tone-fill: (?:var\((--[\w-]+)\)|transparent);/gm), ([, tone, fg, fill]) => ({ tone: tone!, fg: fg!, fill: fill ?? '--bgColor-neutral-muted' }));
+  const tones = Array.from(sheet.matchAll(/^\.tone-(\w+) \{ --tone-fg: var\((--[\w-]+)\); --tone-fill: (?:var\((--[\w-]+)\)|transparent);/gm), ([, tone, fg, fill]) => ({ tone: tone!, fg: fg!, fill: fill ?? '--theme-neutral-tint' }));
   assert.deepEqual(tones.map((one) => one.tone), ['green', 'yellow', 'red', 'gray']);
   for (const [theme, values] of Object.entries(themes)) {
     for (const tone of tones) {
-      const ratio = contrast(values.get(tone.fg)!, values.get(tone.fill)!, values.get('--bgColor-default')!);
+      const ratio = contrast(values.get(tone.fg)!, values.get(tone.fill)!, values.get('--theme-sheet')!);
       assert.ok(ratio >= 4.5, `${theme} ${tone.tone}: ${ratio.toFixed(2)} to 1`);
     }
     // Disabled buttons (such as Save settings) use muted tokens instead of lowering opacity, so they stay readable.
-    const disabledRatio = contrast(values.get('--fgColor-muted')!, values.get('--bgColor-muted')!, values.get('--bgColor-default')!);
+    const disabledRatio = contrast(values.get('--theme-text-muted')!, values.get('--theme-fill-muted')!, values.get('--theme-sheet')!);
     assert.ok(disabledRatio >= 4.5, `${theme} disabled button: ${disabledRatio.toFixed(2)} to 1`);
   }
   const ui = withoutComments(read('ui.css'));
