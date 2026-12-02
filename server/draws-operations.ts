@@ -20,8 +20,8 @@ import { applyDrawCommand, drawCommandTypes, parseDrawCommand, type DrawCommand,
 import { findChangeOrder, readChangeOrders } from '../src/draws/change-orders.ts';
 import { contingencyLedger, drawHelperRows, drawTotals, entryCents, findDraw, issueBlockers, parseNewBook } from '../src/draws/engine.ts';
 import { changeOrdersCategoryId, DrawsError, drawsIdPattern, formatMoney, isDrawsId, localBusinessDate, maxBillDocumentBytes, messageForCode, type Actor, type BillDocument, type DrawBook, type DrawPricing } from '../src/draws/model.ts';
-import { reprintPacket, sha256Hex } from '../src/draws/packet.ts';
-import { lookupBills, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
+import { reprintPacket, sha256Hex, sha256HexBytes } from '../src/draws/packet.ts';
+import { lookupBills, preflightBill, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
 import { formatCents, maxUnlockReasonLength, projectLine } from '../src/estimate/model.ts';
 import { buildPacket, estimatePacketDigest, type Packet } from '../src/jobs/packet.ts';
 import {
@@ -99,6 +99,7 @@ const drawsRefusals: Record<string, number> = {
   later_draw_issued: 409,
   reopened_draw_later_open: 409,
   draw_invoice_exists: 409,
+  draw_invoice_changed: 409,
   invoice_number_taken: 409,
   document_too_large: 413,
   document_write_unverified: 503,
@@ -301,6 +302,7 @@ function readOperation(
   app: string,
   properties: Record<string, FieldSchema>,
   read: (record: DrawsRecord, input: Record<string, unknown>, context: DrawsContext) => unknown,
+  required = Object.keys(properties).filter((key) => key !== 'query'),
 ): OperationDefinition {
   return {
     name,
@@ -314,7 +316,7 @@ function readOperation(
     subject: 'Draw book',
     app,
     appRoutes: [],
-    input: { properties: { jobId: jobIdField, ...properties }, required: ['jobId', ...Object.keys(properties).filter((key) => key !== 'query')] },
+    input: { properties: { jobId: jobIdField, ...properties }, required: ['jobId', ...required] },
     run(operationContext, input) {
       const context = drawsContext(operationContext);
       const record = readRecord(operationContext.store, context.store, input.jobId as string);
@@ -366,6 +368,7 @@ const commandInputs: Record<DrawCommandType, { properties: Record<string, FieldS
   remove_draft: { properties: { drawId: drawIdField } },
   mark_draw_final: { properties: { drawId: drawIdField, final: { type: 'boolean', description: 'True marks this draft Final; false unmarks it.' } } },
   set_tax_rate: { properties: { drawId: drawIdField, taxRateBps: bps('Tax rate in basis points (825 = 8.25%). 0 is a deliberate no-tax choice; null means not chosen and blocks issue.', 10000, true) } },
+  apply_suggestion: { properties: { drawId: drawIdField, lineId: lineIdField } },
   set_line_amount: { properties: { drawId: drawIdField, lineId: lineIdField, currentCents: cents('Amount billed on this line in this Draw, in cents. 0 leaves it unbilled.') } },
   apply_percent_complete: {
     properties: { drawId: drawIdField, lineId: lineIdField, percentCompleteBps: bps('Percent complete in basis points (5000 = 50%). Bills approved × percent − prior billing.', 10000) },
@@ -474,6 +477,7 @@ const commandText: Record<DrawCommandType, { title: string; description: string;
   remove_draft: { title: 'Delete a draft Draw', description: 'Delete an unissued draft Draw and release its Contingency reservation.', app: 'Draws: Delete draft… under the totals, then confirm' },
   mark_draw_final: { title: 'Mark or unmark a Final Draw', description: 'Set or clear the Final mark on a draft. Only one draft per job may be Final.', app: 'Agents only until the Final Draws screen controls are added' },
   set_tax_rate: { title: 'Choose the Draw tax rate', description: 'Choose the Draw tax rate in basis points (0 is a deliberate no-tax choice; null means not chosen).', app: 'Draws totals: Tax rate %' },
+  apply_suggestion: { title: 'Bill the suggested amount', description: 'Apply the Draw Helper suggestion calculated on the saved revision. Refused on a closed line or when no amount is suggested.', app: 'Draw Helper pane: Bill suggested' },
   set_line_amount: { title: 'Set a line amount', description: 'Set the amount billed on a line in a draft (0 leaves it unbilled). Cost-Plus limits use recorded cost plus accepted markup, with no cap at the estimate.', app: 'Draws sheet: This Draw' },
   apply_percent_complete: { title: 'Bill by percent complete', description: 'Bill a fixed-price line by percent complete: approved × percent − prior billing. Cost-Plus lines take an amount.', app: 'Draws sheet: %' },
   mark_line_done: { title: 'Mark a line finished', description: 'Mark a line finished (closed: no more billing on it, refused with line_finished) or reopen it; its approved amount, prior billing and unused allowance are kept, and issued Draws never change.', app: 'Draws sheet: Done' },
@@ -1002,30 +1006,67 @@ function issueDrawWithInvoice(operationContext: OperationContext, context: Draws
   checkDrawIssue(billing, context.store, { jobId, drawId, requestId, billToCustomerId: input.billToCustomerId as string | undefined });
   const issuing: DrawsContext = { ...context, invoiceId: drawInvoiceId(jobId, drawId, requestId) };
   const answer = revisionedWrite(operationContext.store, issuing, 'draws.issue_draw', input, (book) => drawsCommandChange('issue_draw', book, input, issuing));
-  let invoice;
+  const invoice = finishDrawInvoice(billing, answer.book, drawId, context.now());
+  return { ...answer, invoice: invoice ? { invoiceId: invoice.invoiceId, number: invoice.number, status: invoice.status } : null };
+}
+
+/** Return the same write result and partial-issue refusal from normal issue and explicit recovery. */
+function finishDrawInvoice(billing: BillingStore, book: DrawBook, drawId: string, at: string) {
   try {
-    invoice = issueDrawInvoice(billing, answer.book, drawId, context.now());
+    return issueDrawInvoice(billing, book, drawId, at);
   } catch (error) {
-    const drawNumber = findDraw(answer.book, drawId).issue?.drawNumber;
+    const issue = findDraw(book, drawId).issue;
+    const drawNumber = issue?.drawNumber;
     const reason = error instanceof OperationFailure ? error.message : 'The Billing store could not be written.';
     throw new DrawsRefusal(
       error instanceof OperationFailure ? error.code : 'draw_invoice_not_saved',
       `Draw ${drawNumber} is issued, but its invoice was not saved: ${reason} Send the same request again (same requestId) to finish it.`,
-      { drawIssued: true, drawId, drawNumber, ...(error instanceof OperationFailure ? error.details : {}) },
+      { drawIssued: true, drawId, drawNumber, invoiceId: issue?.invoiceId, ...(error instanceof OperationFailure ? error.details : {}) },
     );
   }
-  return { ...answer, invoice: invoice ? { invoiceId: invoice.invoiceId, number: invoice.number, status: invoice.status } : null };
 }
+
+const finishInvoice: OperationDefinition = {
+  name: 'draws.finish_invoice',
+  tool: 'draws_finish_invoice',
+  title: 'Finish a Draw invoice',
+  description: 'Finish an issued Draw whose invoice status is missing in draws.get_book or draws.get_draw. Use that invoiceId to target the saved issue. Retrying returns the same invoice and number.',
+  subject: 'Draw invoice',
+  app: 'Draws: Finish the invoice',
+  appRoutes: [],
+  access: 'write',
+  revisioned: false,
+  idempotent: true,
+  destructive: false,
+  input: {
+    properties: { jobId: jobIdField, drawId: drawIdField, invoiceId: id('Invoice ID set on the saved Draw issue.') },
+    required: ['jobId', 'drawId', 'invoiceId'],
+  },
+  run(operationContext, input) {
+    const context = drawsContext(operationContext);
+    const { book, revision } = readRecord(operationContext.store, context.store, input.jobId as string);
+    const drawId = input.drawId as string;
+    try {
+      const draw = findDraw(book, drawId);
+      if (draw.status !== 'issued') throw new DrawsRefusal('draw_not_issued');
+      if (draw.issue?.invoiceId !== input.invoiceId) throw new DrawsRefusal('draw_invoice_changed');
+      return { jobId: book.jobId, revision, invoice: finishDrawInvoice(context.billing as BillingStore, book, drawId, context.now()) };
+    } catch (error) {
+      return drawsFailure(error);
+    }
+  },
+};
 
 export const drawsOperations: readonly OperationDefinition[] = [
   acceptEstimate,
   unlockEstimate,
   readEstimateLock,
   ...commandOperations,
+  finishInvoice,
   readOperation(
     'draws.get_book',
     'Read the Draw book',
-    'Read the Draw book, its revision, the Contingency balance, each change order with billedCents and leftToBillCents, and the invoice of each issued Draw. An invoice status of missing means a retry or restart finishes the invoice write. A job whose estimate is not accepted is refused with estimate_not_accepted.',
+    'Read the Draw book, its revision, the Contingency balance, each change order with billedCents and leftToBillCents, and the invoice of each issued Draw. An invoice status of missing can be finished with draws.finish_invoice. A job whose estimate is not accepted is refused with estimate_not_accepted.',
     "Draws (with each issued Draw's invoice number and status); Billing: Reopen Draw N reads its revision",
     {},
     (record, _input, context) => ({
@@ -1073,6 +1114,22 @@ export const drawsOperations: readonly OperationDefinition[] = [
   }),
   readOperation('draws.suggest_bill_matches', 'Suggest bill matches', 'Suggest Draw Helper lines for a vendor bill.', 'Vendor bills: Review matches', { billId: billIdField }, (record, input) =>
     suggestMatches(record.book, input.billId as string),
+  ),
+  readOperation(
+    'draws.preflight_bill',
+    'Check a new vendor bill',
+    'Return the file SHA-256 and the possible duplicate by file or vendor and bill number, without storing anything. Omit bytes to check vendor and number alone.',
+    'Vendor bills: Possible duplicate warning',
+    {
+      vendorLabel: { type: 'string', maxLength: 200, description: 'Vendor on the new bill.' },
+      billNumber: { type: 'string', maxLength: 200, description: 'Number on the new bill.' },
+      documentBase64: { type: 'string', maxLength: maxBase64Length, description: 'Optional bill bytes, base64 encoded (1 byte to 8 MB).' },
+    },
+    (record, input) => {
+      const sha256 = typeof input.documentBase64 === 'string' ? sha256HexBytes(decodeBillDocument(input.documentBase64)) : null;
+      return preflightBill(record.book, input.vendorLabel as string, input.billNumber as string, sha256);
+    },
+    ['vendorLabel', 'billNumber'],
   ),
   readOperation(
     'draws.lookup_bills',

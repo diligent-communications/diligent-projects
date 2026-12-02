@@ -24,7 +24,6 @@ import {
   type BillDocumentBytes,
   type CommandHandler,
   type CommandOutcome,
-  type CommandRequest,
   type ContingencyForm,
   type DrawInvoiceFact,
   type JobWriter,
@@ -39,7 +38,7 @@ import { ChangeOrderPane, changeOrderMessageRow, changeOrderSheetRows, useChange
 import { readChosenFile, showDocument, type ChosenFile, type DocumentStore } from './draws-documents.ts';
 import { DrawPacket } from './DrawPacket.tsx';
 import { contingencyKey, costPlusDrawColumns, drawColumns, drawKindLabel, drawNarrow, drawSheetRows, lineIdOfKey, lineKey, lineLimitCell, type DrawSheetRow } from './draws-sheet.ts';
-import type { BillToChoice, DrawsBillingReads } from './http-transport.ts';
+import type { BillToChoice, DrawsBillingReads, drawsScreenHooks } from './http-transport.ts';
 import { draftNumberText, InvoiceFace, printableFromFrozen } from '../billing/InvoiceFace.tsx';
 import { invoiceHref } from '../billing/BillingChrome.tsx';
 import { buildDrawFace } from '../billing/engine.ts';
@@ -79,7 +78,7 @@ import {
   type DrawPacketView,
 } from './packet.ts';
 import { DraftContext, useDraftField, type DraftStore } from './useDraft.ts';
-import { billDocumentBlobType, billDocumentOpenMode, billFileAccept, duplicateOf, lookupBills, readBillDocumentView, suggestMatches, unresolvedBills } from './vendor-bills.ts';
+import { billDocumentBlobType, billDocumentOpenMode, billFileAccept, lookupBills, preflightBill, readBillDocumentView, suggestMatches, unresolvedBills } from './vendor-bills.ts';
 import { drawsStatus, removeStatusItem, setStatusItem, type StatusItem } from '../shell/status.ts';
 import './draws.css';
 
@@ -96,6 +95,7 @@ type Props = {
    * shows the book its host returns; a refusal leaves it unchanged and is shown in words.
    */
   onCommand?: CommandHandler;
+  onFinishInvoice?: ReturnType<typeof drawsScreenHooks>['onFinishInvoice'];
   /**
    * Reads the current book and revision again (for example with `draws.get_book`). Used by "Reload"
    * after a stale revision, and after a replayed answer when the server has moved on.
@@ -156,8 +156,8 @@ export function drawName(draw: Draw, invoices?: Record<string, DrawInvoiceFact>)
   return number ? `${label} · ${number}` : label;
 }
 
-/** An issue whose Draw was saved but whose invoice was not: the exact request to send again to finish it. */
-type UnfinishedIssue = { drawId: string; drawNumber: number | null; request: CommandRequest; message: string };
+/** A write failure for the saved invoice identity, before or after a reload. */
+type UnfinishedIssue = { drawId: string; drawNumber: number | null; invoiceId: string; message: string };
 
 export type BillToRead = { status: 'idle' | 'loading' } | { status: 'failed'; message: string } | { status: 'ready'; value: BillToChoice };
 
@@ -247,7 +247,7 @@ export function DrawsScreen(props: Props) {
   return <DrawsScreenForJob key={startBook.jobId} {...props} />;
 }
 
-function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = null, actor = { kind: 'person' }, onCommand, onReload, onReadBillDocument, onReadChangeOrderDocument, invoices: controlledInvoices, billing, initialDrawId = null, device, issueDisabledReason }: Props) {
+function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = null, actor = { kind: 'person' }, onCommand, onReload, onFinishInvoice, onReadBillDocument, onReadChangeOrderDocument, invoices: controlledInvoices, billing, initialDrawId = null, device, issueDisabledReason }: Props) {
   const startBook = controlledBook ?? initialBook;
   if (!startBook) throw new Error('DrawsScreen needs a book or an initialBook.');
   const [state, setState] = useState<ScreenState>({ book: startBook, revision: controlledBook ? baseRevision : null, invoices: controlledInvoices });
@@ -359,6 +359,9 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     return row && pending ? [{ key, row, pending }] : [];
   });
   const invoiceFact = draw ? ownValue(invoices, draw.drawId) : undefined;
+  const issueFailure = draw && unfinished?.drawId === draw.drawId && (!invoiceFact || invoiceFact.invoiceId === unfinished.invoiceId)
+    ? unfinished : null;
+  const missingInvoiceId = invoiceFact?.status === 'missing' ? invoiceFact.invoiceId : !invoiceFact ? issueFailure?.invoiceId : undefined;
   const drawLabel = draw ? drawName(draw, invoices) : '';
   useDocumentTitle(`Draws · ${book.jobLabel}`, 1);
   // Sheet and Draw Helper share one order: categories grouped in Draw-screen order, keyed by stable line id.
@@ -422,8 +425,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         ? null
         : { drawId: confirm.drawId, message: outcome.error ?? messageForCode(outcome.code ?? 'command_invalid') },
     );
-    // A retry must send exactly this request: the same command, request ID and base revision.
-    afterIssue(outcome, { command, requestId: outcome.requestId || requestId, baseRevision: outcome.baseRevision ?? null }, confirm.drawId);
+    afterIssue(outcome, confirm.drawId);
   }
 
   const refusedField = Object.keys(draftPending).find((key) => drafts[key]?.error);
@@ -560,8 +562,8 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     }
   }
 
-  /** After Issue: an issued Draw whose invoice was not saved is reloaded and offered a retry of the same request. */
-  function afterIssue(outcome: CommandOutcome, request: CommandRequest, issuingDrawId: string) {
+  /** Reload the invoice fact after issuing, including when only the Draw was saved. */
+  function afterIssue(outcome: CommandOutcome, issuingDrawId: string) {
     if (outcome.ok) {
       setUnfinished(null);
       setView('packet');
@@ -571,32 +573,25 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     }
     if (drawIssuedWithoutInvoice(outcome)) {
       const drawNumber = typeof outcome.details?.drawNumber === 'number' ? outcome.details.drawNumber : null;
-      setUnfinished({ drawId: issuingDrawId, drawNumber, request, message: outcome.error ?? '' });
+      const invoiceId = outcome.details?.invoiceId;
+      if (typeof invoiceId === 'string') setUnfinished({ drawId: issuingDrawId, drawNumber, invoiceId, message: outcome.error ?? '' });
       void reloadNow();
     }
   }
 
-  /** Finish an unfinished Draw invoice: the same command, request ID and base revision, so the same invoice is finished. */
   async function finishInvoice() {
-    if (!unfinished) return;
-    const handler = runOptions.current.onCommand;
-    if (!handler) return;
+    if (!draw || !onFinishInvoice || !missingInvoiceId) return;
+    const { drawId } = draw;
     setInFlight((count) => count + 1);
-    let result: Awaited<ReturnType<CommandHandler>> | null;
-    try {
-      result = await handler(unfinished.request, stateRef.current.book);
-    } catch {
-      result = null;
-    }
+    const result = await onFinishInvoice(drawId, missingInvoiceId);
     setInFlight((count) => count - 1);
-    if (result && result.ok) {
-      setUnfinished(null);
+    if (result.ok) {
       setView('packet');
-      void reloadNow();
-      return;
+      await reloadNow();
+      setUnfinished(null);
+    } else {
+      setUnfinished({ drawId, drawNumber: draw.issue?.drawNumber ?? issueFailure?.drawNumber ?? null, invoiceId: missingInvoiceId, message: result.error.message });
     }
-    const message = result && !result.ok ? (result.message ?? messageForCode(result.code)) : messageForCode('server_unreachable');
-    setUnfinished((current) => (current ? { ...current, message } : current));
   }
 
   async function reopenDraw() {
@@ -796,19 +791,18 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
           <DrawsRefusal key={key} message={message} offer={offer} reload={onReload && serverMode ? reloadNow : undefined} busy={busy} />
         ))}
 
-        {unfinished && unfinished.drawId === draw?.drawId ? (
+        {missingInvoiceId ? (
           <div className="draws-error is-banner alert-strip is-danger draws-invoice-banner" role="alert" data-invoice-unfinished="">
             <span>
-              Draw {unfinished.drawNumber ?? ''} is issued. Its invoice is not finished: {unfinished.message}
+              Draw {draw?.issue?.drawNumber ?? issueFailure?.drawNumber ?? ''} is issued. Its invoice is not finished.
+              {issueFailure?.message ? ` ${issueFailure.message}` : null}
             </span>
-            <button type="button" className="button button-main" disabled={busy} onClick={() => void finishInvoice()}>
-              Finish the invoice
-            </button>
+            {onFinishInvoice ? (
+              <button type="button" className="button button-main" disabled={busy} onClick={() => void finishInvoice()}>
+                Finish the invoice
+              </button>
+            ) : null}
           </div>
-        ) : draw && locked && invoiceFact?.status === 'missing' ? (
-          <p className="draws-error is-banner alert-strip is-danger" role="alert" data-invoice-unfinished="">
-            {drawLabel} is issued. Its invoice is not finished. The local API finishes it when it next starts.
-          </p>
         ) : null}
         {draw && locked && invoiceFact?.status === 'void' ? (
           <div className="draws-pending is-banner alert-strip is-attention draws-invoice-banner" role="status" data-invoice-void="">
@@ -949,7 +943,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
                   locked={locked}
                   busy={busy}
                   lineFields={narrow ? <LineFields row={paneLine} drawId={draw.drawId} locked={locked} busy={busy} apply={apply} costPlusJob={book.pricing === 'cost_plus'} /> : null}
-                  onUseSuggestion={(lineId, cents) => apply({ type: 'set_line_amount', drawId: draw.drawId, lineId, currentCents: cents })}
+                  onUseSuggestion={(lineId) => apply({ type: 'apply_suggestion', drawId: draw.drawId, lineId })}
                   onOverride={(lineId, cents) => apply({ type: 'set_cost_override', lineId, overrideCostCents: cents })}
                   onManualCost={(lineId, cents) => apply({ type: 'set_manual_cost', lineId, manualCostCents: cents })}
                   onMarkup={(lineId, bps) => apply({ type: 'set_markup', lineId, markupBps: bps })}
@@ -1591,10 +1585,7 @@ function VendorBillPanel({
   // While its own add is out the form is locked, so nothing typed meanwhile can be cleared by the answer.
   const [uploading, setUploading] = useState(false);
   const found = query.trim() ? lookupBills(book, query) : [];
-  const possibleDuplicate =
-    upload.vendorLabel.trim() && upload.billNumber.trim()
-      ? duplicateOf(book, { billId: '', vendorLabel: upload.vendorLabel, billNumber: upload.billNumber, documentSha256: file?.document.sha256 ?? null })
-      : null;
+  const { duplicate: possibleDuplicate } = preflightBill(book, upload.vendorLabel, upload.billNumber, file?.document.sha256 ?? null);
 
   async function chooseFile(chosen: File | undefined) {
     setFile(null);

@@ -21,7 +21,7 @@ const globalFlags = ['api', 'actor-label', 'input', 'file'];
 const fileOperationsWithMetadata = new Set([
   'draws.attach_bill_document', 'draws.attach_change_order_document', 'contract.record_signed', 'contract.attach_signed_copy',
 ]);
-const fileOperations = new Set(['document.attach', 'draws.register_bill', ...fileOperationsWithMetadata]);
+const fileOperations = new Set(['document.attach', 'draws.register_bill', 'draws.preflight_bill', ...fileOperationsWithMetadata]);
 
 function usage(): string {
   const lines = [

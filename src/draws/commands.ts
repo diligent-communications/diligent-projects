@@ -1,5 +1,6 @@
 import {
   addContingencyRow,
+  applySuggestion,
   applyPercentComplete,
   assertBookComputable,
   createDraft,
@@ -50,6 +51,7 @@ export type DrawCommand =
   | { type: 'remove_draft'; drawId: string }
   | { type: 'mark_draw_final'; drawId: string; final: boolean }
   | { type: 'set_tax_rate'; drawId: string; taxRateBps: number | null }
+  | { type: 'apply_suggestion'; drawId: string; lineId: string }
   | { type: 'set_line_amount'; drawId: string; lineId: string; currentCents: number }
   | { type: 'apply_percent_complete'; drawId: string; lineId: string; percentCompleteBps: number }
   | { type: 'mark_line_done'; lineId: string; done: boolean }
@@ -90,6 +92,7 @@ export const drawCommandTypes: readonly DrawCommandType[] = [
   'mark_draw_final',
   'set_tax_rate',
   'set_line_amount',
+  'apply_suggestion',
   'apply_percent_complete',
   'mark_line_done',
   'set_manual_cost',
@@ -147,6 +150,8 @@ function applyUnchecked(book: DrawBook, command: DrawCommand, context: CommandCo
       return markDrawFinal(book, command.drawId, command.final);
     case 'set_tax_rate':
       return setTaxRate(book, command.drawId, command.taxRateBps);
+    case 'apply_suggestion':
+      return applySuggestion(book, command.drawId, command.lineId);
     case 'set_line_amount':
       return setLineAmount(book, command.drawId, command.lineId, command.currentCents);
     case 'apply_percent_complete':
@@ -225,6 +230,7 @@ export function parseDrawCommand(value: unknown): DrawCommand {
     mark_draw_final: ['drawId'],
     set_tax_rate: ['drawId'],
     set_line_amount: ['drawId', 'lineId'],
+    apply_suggestion: ['drawId', 'lineId'],
     apply_percent_complete: ['drawId', 'lineId'],
     mark_line_done: ['lineId'],
     set_manual_cost: ['lineId'],

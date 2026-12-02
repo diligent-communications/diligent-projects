@@ -117,7 +117,9 @@ export function drawsScreenHooks(jobId: string, fetcher?: typeof fetch) {
     const request = readChangeOrderDocumentRequestFor(jobId, changeOrderId);
     return billDocumentFromReadAnswer(await callDrawsOperation(request.name, request.input, fetcher), sha256HexBytes, expectedSha256);
   };
-  return { onCommand, onReload, onReadBillDocument, onReadChangeOrderDocument };
+  const onFinishInvoice = (drawId: string, invoiceId: string) =>
+    callDrawsOperation('draws.finish_invoice', { jobId, drawId, invoiceId }, fetcher);
+  return { onCommand, onReload, onReadBillDocument, onReadChangeOrderDocument, onFinishInvoice };
 }
 
 /** The Bill to choice at issue: Billing's customers, and the customer on the job's previous Draw invoice (the default). */

@@ -32,7 +32,7 @@ type Props = {
   busy?: boolean;
   /** On a phone the pane also carries the line's other columns (Approved, Prior, %, Left, Done). */
   lineFields?: ReactNode;
-  onUseSuggestion: (lineId: string, cents: number) => unknown;
+  onUseSuggestion: (lineId: string) => unknown;
   onOverride: (lineId: string, cents: number | null) => Promise<string | null> | void;
   onManualCost: (lineId: string, cents: number | null) => Promise<string | null> | void;
   onMarkup: (lineId: string, bps: number | null) => Promise<string | null> | void;
@@ -89,7 +89,7 @@ export function DrawHelperPanel({ row, locked, busy = false, lineFields, onUseSu
       </dl>
       {!locked && suggestion != null ? (
         <div className="helper-actions">
-          <button type="button" className="button" disabled={busy} onClick={() => onUseSuggestion(row.lineId, suggestion)}>
+          <button type="button" className="button" disabled={busy} onClick={() => onUseSuggestion(row.lineId)}>
             Bill suggested {sheetMoney(suggestion)}
           </button>
         </div>

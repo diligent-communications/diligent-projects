@@ -11,6 +11,7 @@
  * draft never uses one, and `nextNumber` only goes up, so a number is never reused. An issued invoice is frozen;
  * a wrong one is voided and a corrected one issued under a new number that points back to it.
  */
+import { matchesInvoiceQuery } from '../src/billing/invoice-search.ts';
 import { createHash } from 'node:crypto';
 import { contractFields, contractSignerLimit, contractTextLimit, unknownContractField, type ContractWording } from '../src/billing/contract-wording.ts';
 import { unknownWaiverField, waiverFields, waiverSignerLimit, waiverTextLimit, type WaiverSettings } from '../src/billing/waiver.ts';
@@ -707,6 +708,7 @@ const listInvoices = readOperation(
       kind: { type: 'string', enum: ['standalone', 'draw'], description: 'Only invoices of this kind.' },
       customerId: customerIdField,
       jobId: id('Only invoices for this job reference.'),
+      query: { type: 'string', description: 'Case-insensitive substring of the invoice number or displayed customer name.' },
     },
     required: [],
   },
@@ -740,7 +742,8 @@ const listInvoices = readOperation(
           replacedByNumber: view.replacedByNumber,
         };
       });
-    return { invoices: rows };
+    const query = typeof input.query === 'string' ? input.query : '';
+    return { invoices: rows.filter((row) => matchesInvoiceQuery(row, query)) };
   },
 );
 

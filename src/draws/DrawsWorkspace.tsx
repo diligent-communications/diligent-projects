@@ -23,6 +23,7 @@ function editLabel(command: OfflineDrawCommand, base: DrawsBase) {
     case 'remove_draft': edit = 'Delete draft'; break;
     case 'mark_draw_final': edit = command.final ? 'Mark as Final Draw' : 'Unmark Final Draw'; break;
     case 'set_tax_rate': edit = `Tax rate ${formatRate(command.taxRateBps)}`; break;
+    case 'apply_suggestion': edit = 'Bill suggested'; break;
     case 'set_line_amount': edit = `This Draw ${formatMoney(command.currentCents)}`; break;
     case 'apply_percent_complete': edit = `Percent complete ${formatRate(command.percentCompleteBps)}`; break;
     case 'add_contingency_row': edit = `Contingency charge · ${command.row.description} ${formatMoney(command.row.amountCents)}`; break;
@@ -233,6 +234,7 @@ export function DrawsWorkspace({ jobId, base, source, initialDrawId }: { jobId: 
     initialDrawId={initialDrawId}
     onCommand={onCommand}
     onReload={onReload}
+    onFinishInvoice={hooks.onFinishInvoice}
     onReadBillDocument={hooks.onReadBillDocument}
     onReadChangeOrderDocument={hooks.onReadChangeOrderDocument}
     issueDisabledReason={canRunOnline(record) ? undefined : waitForEdits}
