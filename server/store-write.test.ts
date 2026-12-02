@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import fs, { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import fs, { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -20,8 +20,8 @@ function jobFixture(directory: string) {
     templateId: 'rough-bid-starter', draft: null, documents: [],
   });
   return {
-    write: () => store.apply(jobId, { opId: requestId, baseRevision: 1, contentHash: 'synthetic-customer-edit' },
-      (current) => ({ ...current, customerName: editedLabel })),
+    write: (baseRevision = 1, opId = requestId, label = editedLabel) => store.apply(jobId,
+      { opId, baseRevision, contentHash: label }, (current) => ({ ...current, customerName: label })),
     saved: () => {
       const job = store.readJob(jobId)!;
       return { revision: job.revision, label: job.snapshot.customerName, edits: job.history.filter((entry) => entry.opId === requestId).length };
@@ -36,8 +36,9 @@ function drawsFixture(directory: string) {
   store.create(book.jobId, { requestId: 'synthetic-book', contentHash: 'synthetic-book', meta: { ...meta, operation: 'draws.create_book' } },
     () => ({ book, data: null }));
   return {
-    write: () => store.apply(book.jobId, { requestId, baseRevision: 1, contentHash: 'synthetic-book-edit', meta: { ...meta, operation: 'draws.save' } },
-      (current) => ({ book: { ...current, jobLabel: editedLabel }, data: null })),
+    write: (baseRevision = 1, opId = requestId, label = editedLabel) => store.apply(book.jobId,
+      { requestId: opId, baseRevision, contentHash: label, meta: { ...meta, operation: 'draws.save' } },
+      (current) => ({ book: { ...current, jobLabel: label }, data: null })),
     saved: () => {
       const record = store.read(book.jobId)!;
       return { revision: record.revision, label: record.book.jobLabel, edits: record.history.filter((entry) => entry.requestId === requestId).length };
@@ -59,16 +60,18 @@ function setup(t: TestContext, file: string, create: typeof jobFixture | typeof 
   const sources: string[] = [];
   const waits: number[] = [];
   const rename = fs.renameSync;
+  let published = original;
   let left = failures;
   t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
     assert.equal(to, destination);
     const source = String(from);
     assert.equal(dirname(source), directory);
     assert.match(basename(source), /\.tmp$/);
-    assert.deepEqual(readFileSync(destination), original, 'the old file is still readable before publication');
+    assert.deepEqual(readFileSync(destination), published, 'the old file is still readable before publication');
     sources.push(source);
     if (left-- > 0) throw failure;
-    return rename(from, to);
+    rename(from, to);
+    published = readFileSync(destination);
   });
   t.mock.method(Atomics, 'wait', (_target: Int32Array, _index: number, _value: number, timeout: number) => {
     waits.push(timeout);
@@ -115,36 +118,48 @@ for (const [file, create] of [['jobs.json', jobFixture], ['draws.json', drawsFix
       assert.deepEqual(readdirSync(store.directory), [file]);
     });
   }
+
+  test(`${file} reclaims its failed stage after unlock while preserving other files`, (t) => {
+    const store = setup(t, file, create, 'EBUSY', Infinity);
+    const otherStage = `${store.destination}.01234567-89ab-4def-8123-456789abcdef.tmp`;
+    const otherBytes = 'Synthetic stage owned by another writer';
+    writeFileSync(otherStage, otherBytes);
+    const remove = fs.rmSync;
+    const open = fs.openSync;
+    let locked = true;
+    const cleanup: string[] = [];
+    function assertUnlocked(path: fs.PathLike) {
+      if (locked && path === store.sources[0]) throw Object.assign(new Error('Synthetic stage lock'), { code: 'EACCES' });
+    }
+    t.mock.method(fs, 'rmSync', (path: fs.PathLike, options?: fs.RmOptions) => {
+      cleanup.push(String(path));
+      assertUnlocked(path);
+      return remove(path, options);
+    });
+    t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+      assertUnlocked(args[0]);
+      return open(...args);
+    });
+    syncBuiltinESMExports();
+
+    assert.throws(store.write, (error) => error === store.failure);
+    const held = store.sources[0]!;
+    assert.ok(existsSync(held));
+    assert.deepEqual(readFileSync(store.destination), store.original);
+    assert.deepEqual(store.saved(), { revision: 1, label: originalLabel, edits: 0 });
+
+    store.release();
+    assert.equal(store.write().status, 'accepted');
+    assert.notEqual(store.sources.at(-1), held);
+    assert.ok(existsSync(held), 'the stage is still locked while another save succeeds');
+    assert.deepEqual(store.saved(), { revision: 2, label: editedLabel, edits: 1 });
+
+    locked = false;
+    const label = 'Synthetic later revision';
+    assert.equal(store.write(2, 'synthetic-store-edit-2', label).status, 'accepted');
+    assert.equal(existsSync(held), false);
+    assert.deepEqual(cleanup, [held, held, held]);
+    assert.equal(readFileSync(otherStage, 'utf8'), otherBytes);
+    assert.deepEqual(store.saved(), { revision: 3, label, edits: 1 });
+  });
 }
-
-test('a locked stage keeps the original error and does not block the next job save', (t) => {
-  const store = setup(t, 'jobs.json', jobFixture, 'EBUSY', Infinity);
-  const remove = fs.rmSync;
-  const write = fs.writeFileSync;
-  const open = fs.openSync;
-  function assertUnlocked(path: fs.PathLike | number) {
-    if (path === store.sources[0]) throw Object.assign(new Error('Synthetic stage lock'), { code: 'EACCES' });
-  }
-  t.mock.method(fs, 'rmSync', (path: fs.PathLike, options?: fs.RmOptions) => {
-    assertUnlocked(path);
-    return remove(path, options);
-  });
-  t.mock.method(fs, 'writeFileSync', (...args: Parameters<typeof fs.writeFileSync>) => {
-    assertUnlocked(args[0]);
-    return write(...args);
-  });
-  t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
-    assertUnlocked(args[0]);
-    return open(...args);
-  });
-  syncBuiltinESMExports();
-
-  assert.throws(store.write, (error) => error === store.failure);
-  const held = store.sources[0]!;
-  assert.ok(existsSync(held));
-  assert.deepEqual(store.saved(), { revision: 1, label: originalLabel, edits: 0 });
-  store.release();
-  assert.equal(store.write().status, 'accepted');
-  assert.notEqual(store.sources.at(-1), held);
-  assert.deepEqual(store.saved(), { revision: 2, label: editedLabel, edits: 1 });
-});
