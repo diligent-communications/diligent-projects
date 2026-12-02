@@ -345,6 +345,49 @@ test('an unchanged reacceptance carries its live signing, a changed packet needs
   assert.deepEqual(recorded(), before);
 }));
 
+for (const changesWording of [false, true]) {
+  test(`signed historical v2 packet on same-revision reacceptance with ${changesWording ? 'changed' : 'unchanged'} covered wording`, () => withEstimate((store, call) => {
+    call('estimate.accept', { requestId: 'first-acceptance' });
+    const first = call('preview.read') as unknown as Preview;
+    assert.equal(first.packet.schema, 'estimate-packet/v2');
+    assert.ok(first.packet.categories?.length);
+    const { categories: _categories, ...preCategoryPacket } = first.packet;
+    const legacyPacket = { ...preCategoryPacket, digest: estimatePacketDigest(preCategoryPacket) };
+    const path = join(store.directory, 'draws.json');
+    const database = JSON.parse(readFileSync(path, 'utf8'));
+    database.jobs[jobId].book.acceptedPackets[0].packet = legacyPacket;
+    writeFileSync(path, JSON.stringify(database));
+    assert.deepEqual(call('preview.read').packet, legacyPacket);
+    const signed = call('contract.record_signed', {
+      baseRevision: 1, requestId: 'sign-old', signedBy: 'Synthetic Customer', signedOn: '2026-12-01',
+    }).data as { signing: { packetDigest: string } };
+    assert.equal(signed.signing.packetDigest, legacyPacket.digest);
+    call('estimate.unlock', { baseRevision: 2, requestId: 'unlock-old', reason: 'Review scope' });
+    if (changesWording) {
+      call('documents.load_wording', { baseRevision: 1, requestId: 'change-terms',
+        pack: { schema: 'wording-pack/v1', source: 'Synthetic', papers: { 'contract.terms': { body: 'Changed synthetic terms.' } } },
+      });
+    }
+    call('estimate.accept', { estimateRevision: legacyPacket.revision, requestId: 'reaccept-old' });
+    const reaccepted = call('preview.read') as unknown as Preview;
+    const packets = drawsStoreFor(store).read(jobId)!.book.acceptedPackets!;
+    assert.equal(reaccepted.packet.revision, legacyPacket.revision);
+    assert.equal(estimatePacketDigest(reaccepted.packet), reaccepted.packet.digest);
+    assert.deepEqual(packets[0]!.packet, legacyPacket);
+    if (changesWording) {
+      assert.equal(packets.length, 2);
+      assert.equal(reaccepted.packet.contract?.wording, 'Changed synthetic terms.');
+      assert.ok(reaccepted.packet.categories?.length);
+      assert.notEqual(reaccepted.packet.digest, legacyPacket.digest);
+      assert.equal(reaccepted.signed, 'needs_signature');
+    } else {
+      assert.equal(packets.length, 1, 'an unchanged historical packet must not append a new signed version');
+      assert.deepEqual(reaccepted.packet, legacyPacket);
+      assert.equal(reaccepted.signed, 'signed_copy_pending');
+    }
+  }));
+}
+
 test('a pre-freeze acceptance and signing still read by estimate revision without rewriting the book', () => withEstimate((store, call) => {
   call('estimate.accept', { requestId: 'accept' });
   const path = join(store.directory, 'draws.json');

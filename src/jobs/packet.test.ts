@@ -117,6 +117,41 @@ test('packet scope keeps saved order and codes, exact grouped prices, and pendin
   assert.notEqual(estimatePacketDigest(changed), digest);
 });
 
+test('scope totals keep unknown tax pending and retain known prices through zero and nonzero rates', () => {
+  const { snapshot } = savedRecord();
+  let draft = readEstimateDraft(snapshot.draft!);
+  draft = putItem(draft, { itemId: 'framing', grouped: true });
+  draft = putItem(draft, { itemId: 'synthetic-labor', categoryId: 'rough-carpentry', name: 'Synthetic labor' });
+  draft = putLine(draft, { lineId: 'synthetic-group-labor', itemId: 'framing', name: 'Synthetic group labor',
+    quantityThousandths: 500, unitCostCents: 201, markupBps: 0, taxable: false });
+  draft = putLine(draft, { lineId: 'synthetic-labor-line', itemId: 'synthetic-labor', name: 'Synthetic labor line',
+    quantityThousandths: 1000, unitCostCents: 200, markupBps: 0, taxable: false });
+  draft = putLine(draft, { lineId: 'exterior-doors', quantityThousandths: 1000 });
+  draft = putItem(draft, { itemId: 'synthetic-zero', categoryId: 'flooring', name: 'Synthetic zero' });
+  draft = putLine(draft, { lineId: 'synthetic-zero-line', itemId: 'synthetic-zero', name: 'Synthetic zero line',
+    quantityThousandths: 1000, unitCostCents: 0, markupBps: 0 });
+  draft = putItem(draft, { itemId: 'synthetic-supply', categoryId: 'flooring', name: 'Synthetic supply' });
+  draft = putLine(draft, { lineId: 'synthetic-supply-line', itemId: 'synthetic-supply', name: 'Synthetic supply line',
+    quantityThousandths: 1000, unitCostCents: 1000, markupBps: 0 });
+
+  const prices = (taxRateBps: number | null) => buildPacket({ ...snapshot, draft: { ...draft, taxRateBps } }, 4, template)
+    .categories.map((category) => [category.categoryId, category.pricedTotalCents, category.incomplete, category.items
+      .map(({ itemId, pricedTotalCents, incomplete }) => [itemId, pricedTotalCents, incomplete])]);
+
+  assert.deepEqual(prices(null), [
+    ['rough-carpentry', 301, true, [['framing', 101, true], ['synthetic-labor', 200, false]]],
+    ['flooring', 0, true, [['flooring-and-doors', 0, true], ['synthetic-zero', 0, false], ['synthetic-supply', null, true]]],
+  ]);
+  assert.deepEqual(prices(0), [
+    ['rough-carpentry', 22301, false, [['framing', 22101, false], ['synthetic-labor', 200, false]]],
+    ['flooring', 50500, false, [['flooring-and-doors', 49500, false], ['synthetic-zero', 0, false], ['synthetic-supply', 1000, false]]],
+  ]);
+  assert.deepEqual(prices(825), [
+    ['rough-carpentry', 24116, false, [['framing', 23916, false], ['synthetic-labor', 200, false]]],
+    ['flooring', 54667, false, [['flooring-and-doors', 53584, false], ['synthetic-zero', 0, false], ['synthetic-supply', 1083, false]]],
+  ]);
+});
+
 test('a ready manual charge stays in the packet when quantity is unknown', () => {
   const snapshot = savedRecord().snapshot;
   const draft = setManualCost(snapshot.draft!, 'exterior-doors', 45000);

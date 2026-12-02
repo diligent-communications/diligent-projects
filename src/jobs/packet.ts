@@ -97,12 +97,24 @@ function missingPriceReason(projection: ProjectedLine) {
   return projection.quantityStatus === 'missing' ? 'Quantity is missing.' : 'Unit cost is missing.';
 }
 
-function packetScopePrice(rows: LineTableRow[]): PacketScopePrice {
+function packetScopePrice(rows: LineTableRow[], taxPending: boolean): PacketScopePrice {
   const { cents, incompleteCount } = estimateTotalLabel(rows);
-  return { pricedTotalCents: cents, incomplete: incompleteCount > 0 };
+  return { pricedTotalCents: cents, incomplete: taxPending || incompleteCount > 0 };
 }
 
 function packetCategories(draft: StructuredEstimate, rows: EstimateTableRow[]): PacketCategory[] {
+  const itemsWithPendingTax = new Set<string>();
+  if (draft.taxRateBps === null) {
+    const scopeLines = draft.lines.filter((line) => {
+      // Grouped prices use the unrounded basis, so a rounded line zero can still carry taxable cost.
+      const hasTaxablePrice = line.taxable && (line.link === 'overridden'
+        ? line.manualCostCents !== null && line.manualCostCents > 0
+        : Number(line.quantityThousandths) > 0 && line.unitCostCents !== null && line.unitCostCents > 0);
+      if (hasTaxablePrice) itemsWithPendingTax.add(line.itemId);
+      return !hasTaxablePrice;
+    });
+    if (itemsWithPendingTax.size > 0) rows = estimateRows(null, { ...draft, lines: scopeLines });
+  }
   const itemIdByLine = new Map(draft.lines.map(({ lineId, itemId }) => [lineId, itemId]));
   const rowsByItem = new Map<string, LineTableRow[]>();
   for (const row of rows) {
@@ -122,9 +134,12 @@ function packetCategories(draft: StructuredEstimate, rows: EstimateTableRow[]): 
     const items = itemsByCategory.get(categoryId) ?? [];
     return {
       categoryId, code, name,
-      ...packetScopePrice(items.flatMap(({ itemId }) => rowsByItem.get(itemId) ?? [])),
+      ...packetScopePrice(
+        items.flatMap(({ itemId }) => rowsByItem.get(itemId) ?? []),
+        items.some(({ itemId }) => itemsWithPendingTax.has(itemId)),
+      ),
       items: items.map(({ itemId, code, name }) => ({
-        itemId, code, name, ...packetScopePrice(rowsByItem.get(itemId) ?? []),
+        itemId, code, name, ...packetScopePrice(rowsByItem.get(itemId) ?? [], itemsWithPendingTax.has(itemId)),
       })),
     };
   });
