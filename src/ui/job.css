@@ -477,6 +477,83 @@
   font-size: var(--base-text-size-xs);
 }
 
+.estimate-markup-fact,
+.estimate-markup-fact form {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--base-size-4);
+}
+
+.estimate-markup-fact .button { min-height: 0; padding-block: 0; }
+.estimate-markup-fact input { width: 7ch; padding-inline: var(--base-size-4); }
+.estimate-markup-fact .cell-message { white-space: normal; }
+
+.estimate-screen .estimate-item-label .row-toggle { flex: 0 0 auto; width: auto; padding-inline: 0; }
+.estimate-screen .estimate-item-label .row-toggle-name {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.estimate-screen .estimate-category-title .button { color: inherit; font-weight: inherit; padding-inline: 0; }
+.estimate-screen .estimate-category-code .cell-edit input { padding-inline: var(--base-size-2); }
+.estimate-screen .estimate-menu-cell { white-space: nowrap; }
+.estimate-screen .estimate-row-menu { flex: 0 0 auto; margin-inline-start: auto; min-width: 20px; padding-inline: 0; }
+.estimate-screen .row-band-category .estimate-row-menu { color: inherit; }
+
+.estimate-screen .estimate-add-fields { justify-content: center; }
+.estimate-screen .estimate-add .form-input { width: 100%; min-width: 0; }
+.estimate-screen .estimate-add .form-input::placeholder { color: var(--fgColor-muted); }
+.estimate-screen .estimate-add-picker { position: relative; }
+.estimate-screen .estimate-category-picker {
+  display: grid;
+  position: absolute;
+  z-index: 20;
+  inset-block-start: 100%;
+  inset-inline-start: 0;
+  min-inline-size: max-content;
+  gap: var(--base-size-4);
+  padding: var(--base-size-4);
+  background: var(--bgColor-default);
+  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border-radius: var(--borderRadius-medium);
+}
+.estimate-screen .estimate-category-picker button { text-align: start; }
+
+.estimate-edit-field { display: block; position: relative; width: 100%; min-width: 0; }
+.estimate-muted-value {
+  position: absolute;
+  pointer-events: none;
+  inset-inline-end: var(--base-size-4);
+  inset-block-start: 50%;
+  transform: translateY(-50%);
+  color: var(--fgColor-muted);
+}
+.estimate-edit-field:focus-within .estimate-muted-value { visibility: hidden; }
+.estimate-row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--base-size-4); }
+.estimate-row-actions button { flex: 0 0 auto; }
+.estimate-helper .estimate-edit-field input,
+.estimate-helper [data-estimate-pane-quantity] input { width: 100%; }
+
+@media (max-width: 600px) {
+  .estimate-markup-fact .button, .estimate-screen .estimate-category-title .button,
+  .estimate-screen .estimate-add button { min-width: var(--base-size-44); min-height: var(--base-size-44); }
+  .estimate-screen .estimate-category-title:has(> .button:nth-child(2)) { display: flex; gap: var(--base-size-4); }
+  .estimate-screen .estimate-category-title > button:first-child {
+    min-width: 0;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    overflow: hidden;
+  }
+  .estimate-screen .estimate-category-title > button:nth-child(2) { flex: 0 0 auto; padding-inline: var(--base-size-4); }
+  .estimate-screen .estimate-item-label .row-toggle { width: var(--base-size-44); min-width: var(--base-size-44); justify-content: center; }
+  .estimate-screen .estimate-item-label .row-open { width: 100%; min-height: var(--base-size-44); text-align: start; }
+  .estimate-screen .estimate-add-fields:has(input:nth-of-type(2)) { display: grid; grid-template-columns: 5ch minmax(0, 1fr); }
+}
+
 /* The Estimate Helper, in the helper pane for the line that is open. */
 .helper-detail {
   min-width: 0;

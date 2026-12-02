@@ -18,8 +18,8 @@
  */
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { SheetKeysContext, type SheetKeys } from './cells.tsx';
-import { moveTarget } from './keys.ts';
+import { rowEndColumn, SheetKeysContext, type SheetKeys } from './cells.tsx';
+import { moveTarget, type CellAt, type CellMove } from './keys.ts';
 import { createLayoutVisit, defaultView, deviceStorage, type LayoutMode, type NarrowShape, type SheetColumn } from './layout.ts';
 import { SheetBar } from './SheetBar.tsx';
 import { watchSheetPresentation } from './sheet-presentation.ts';
@@ -83,7 +83,25 @@ export type SheetRow = {
   fallback: ReactNode;
   /** The columns whose cell in this row you can change: where Enter, Tab and the arrows may go. */
   editable?: readonly string[];
+  /** The cell containing this row's optional RowEndButton. Tab visits it after all editable cells. */
+  rowEnd?: string;
 };
+
+export function sheetMoveTarget(
+  rows: readonly Pick<SheetRow, 'key' | 'editable' | 'rowEnd'>[],
+  columns: readonly string[],
+  hasControl: (row: string, column: string) => boolean,
+  from: CellAt,
+  move: CellMove,
+) {
+  const byKey = new Map(rows.map((row) => [row.key, row]));
+  const tab = move === 'next' || move === 'prev';
+  return moveTarget(rows.map((row) => row.key), tab ? [...columns, rowEndColumn] : columns,
+    (key, column) => {
+      const row = byKey.get(key);
+      return Boolean((column === rowEndColumn ? row?.rowEnd : row?.editable?.includes(column)) && hasControl(key, column));
+    }, from, move);
+}
 
 type GridRow = { key: string; kind: 'row'; id: string; values: Record<string, string | number | null>; nodes: Record<string, HTMLElement[]>; className: string };
 
@@ -257,26 +275,27 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
   // The keyboard model for the cells drawn here: the target is the next cell you can change whose box is on screen
   // (a column hidden by the layout, or by a phone's two columns, has none).
   const keys = useMemo<SheetKeys>(() => {
-    const box = (row: string, column: string) => {
-      const node = containers.current.get(`${row}\u0000${column}`);
-      const input = node?.querySelector<HTMLInputElement>('[data-cell-input]');
-      return input && input.isConnected && !input.disabled ? input : null;
-    };
     return {
       move(row, column, move) {
         const current = rowsRef.current;
-        const editable = new Map(current.map((one) => [one.key, one.editable ?? []]));
-        const target = moveTarget(
-          current.map((one) => one.key),
+        const getControl = (key: string, field: string) => {
+          const end = field === rowEndColumn;
+          const host = end ? current.find((one) => one.key === key)?.rowEnd : field;
+          const node = containers.current.get(`${key}\u0000${host}`);
+          const control = node?.querySelector<HTMLInputElement | HTMLButtonElement>(end ? '[data-sheet-row-end]' : '[data-cell-input]');
+          return control?.isConnected && !control.disabled ? control : null;
+        };
+        const target = sheetMoveTarget(
+          current,
           columnsRef.current.map((one) => one.key),
-          (rowKey, columnKey) => (editable.get(rowKey) ?? []).includes(columnKey) && box(rowKey, columnKey) !== null,
+          (key, field) => getControl(key, field) !== null,
           { row, column },
           move,
         );
-        const input = target ? box(target.row, target.column) : null;
-        if (!input) return false;
-        input.focus();
-        input.select();
+        const control = target ? getControl(target.row, target.column) : null;
+        if (!control) return false;
+        control.focus();
+        if (control instanceof HTMLInputElement) control.select();
         return true;
       },
       idleEscape(row) {
