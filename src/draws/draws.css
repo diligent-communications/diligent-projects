@@ -451,6 +451,7 @@
     font-size: 0.78rem;
     font-weight: 650;
   }
+  .draws-screen .packet-line-note { grid-column: 2; }
   .draws-screen .draws-table .draws-line-row td.draws-num { text-align: right; white-space: nowrap; }
   .draws-screen .draws-table .draws-line-row td.draws-num::before { text-align: left; }
 }
