@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import fs, { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import type { JobSnapshot } from '../src/jobs/revision.ts';
 import { maxDocumentBytes } from '../src/jobs/limits.ts';
-import { confinedPath, createJobStore, isStorageId } from './job-store.ts';
+import { confinedPath, createJobStore, hashBytes, isStorageId } from './job-store.ts';
 
 function snapshot(customerName: string): JobSnapshot {
   return {
@@ -92,6 +92,32 @@ function seededJob(t: TestContext) {
   const destination = join(directory, 'jobs.json');
   return { store, previous, destination };
 }
+
+test('discard still surfaces a cleanup failure when there was no failed byte publication', (t) => {
+  const { store, previous } = seededJob(t);
+  const bytes = Buffer.from('synthetic attachment bytes');
+  const staged = store.stageDocument(previous.jobId, 'test-plan', bytes, hashBytes(bytes));
+  const folder = join(store.directory, 'documents', previous.jobId);
+  const [stage] = readdirSync(folder);
+  assert.ok(stage);
+  const temporary = join(folder, stage);
+  const cleanup = Object.assign(new Error('stage discard blocked'), { code: 'EPERM' });
+  const discard = fs.rmSync;
+  const discardMock = t.mock.method(fs, 'rmSync', (target: fs.PathLike, options?: fs.RmOptions) => {
+    if (target === temporary) throw cleanup;
+    discard(target, options);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => staged.discard(), (error) => error === cleanup);
+    assert.deepEqual(readFileSync(temporary), bytes);
+  } finally {
+    discardMock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  staged.discard();
+  assert.equal(existsSync(temporary), false);
+});
 
 function renameAttempts(t: TestContext, destination: string, beforeRename: () => void) {
   const rename = fs.renameSync;
