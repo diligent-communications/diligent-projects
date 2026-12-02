@@ -109,8 +109,12 @@
 /* The Draw columns leave room for the amount within their 98 px width. */
 .draws-screen .sheet-grid [data-grid-host] .tabulator-row .tabulator-cell,
 .draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-header .tabulator-col .tabulator-col-content {
-  padding-left: var(--base-size-4);
   padding-right: var(--base-size-4);
+}
+
+.draws-screen .sheet-grid [data-grid-host] .tabulator-row .tabulator-cell:not(:where(:has(.cell-indent))),
+.draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-header .tabulator-col .tabulator-col-content {
+  padding-left: var(--base-size-4);
 }
 
 .draws-screen .sheet-grid [data-grid-host] .row-band-category .col-rule-before,
