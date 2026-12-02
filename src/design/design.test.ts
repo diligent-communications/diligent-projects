@@ -281,3 +281,17 @@ test('a sheet grows a column only on an uncapped page, so the helper pane openin
   }
   assert.notEqual(roomForGrowth(sheetWidth(1440, false, 1120), 1440, false), roomForGrowth(sheetWidth(1440, true, 1120), 1440, true), '1440 px, capped: the room differs');
 });
+
+test('settings rows size controls independently and stack the label at phone widths', () => {
+  const css = withoutComments(read('settings.css'));
+  assert.match(css, /\.settings-row\s*\{[^}]*gap:[^;]+ 16px;[^}]*min-height: 44px;[^}]*padding-block: 9px;/);
+  assert.match(css, /\.settings-label\s*\{[^}]*flex: 1 1 200px;/);
+  assert.match(css, /\.settings-control\s*\{\s*flex: none;/);
+  const fieldWidths = Object.fromEntries(Array.from(
+    css.matchAll(/\[data-control-kind="([\w-]+)"\] \.form-input \{\s*width: ([^;]+);/g),
+    ([, kind, width]) => [kind, width],
+  ));
+  assert.deepEqual(fieldWidths, { number: '96px', 'short-text': '240px', 'long-text': '352px', select: 'auto' });
+  assert.match(css, /\.documents-switch\s*\{[^}]*width: 36px;[^}]*height: 20px;/);
+  assert.match(css, /@media \(max-width: 600px\)\s*\{\s*\.settings-label\s*\{\s*flex-basis: 100%;/);
+});

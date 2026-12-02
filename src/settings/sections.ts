@@ -1,7 +1,7 @@
 import { exclusionsId, paperIds } from '../documents/wording.ts';
 import { themePresets } from '../theme/presets.js';
 
-export type SettingsSectionId = 'business' | 'invoices' | 'documents' | 'estimates' | 'appearance';
+export type SettingsSectionId = 'business' | 'invoices' | 'documents' | 'estimates' | 'appearance' | 'backup';
 
 const sections = [
   {
@@ -35,6 +35,11 @@ const sections = [
       { id: 'mode', title: 'Mode', rows: ['theme-mode'] },
       { id: 'theme', title: 'Theme', rows: themePresets.map(({ id }) => `theme-${id}` as const) },
     ],
+  },
+  {
+    id: 'backup', label: 'Backup', icon: 'preview',
+    description: '',
+    groups: [{ id: 'backup', title: 'Backup', rows: ['download-backup'] }],
   },
 ] as const;
 

@@ -11,6 +11,7 @@ import { documentProblem, isScheduleId, type ScheduleDocument } from './model.ts
 import { recoverAfterReload, type LocalSchedule, type ScheduleSaveState } from './offline-draft.ts';
 
 export type { KeyValueStorage };
+export type ScheduleDraft = LocalSchedule & { startRequestId?: string };
 export type LoadedSchedule = LoadedDeviceDraft<LocalSchedule>;
 export type ScheduleDraftStorage = DeviceDraftStorage<LocalSchedule> & {
   /** Read the current shared value without recovering a send or moving broken data. */
@@ -33,7 +34,7 @@ function revisionNumber(value: unknown): value is number {
 }
 
 /** A stored draft checked field by field, or null when any part of it is not a valid draft for this job. */
-export function parseStoredSchedule(jobId: string, value: unknown): LocalSchedule | null {
+export function parseStoredSchedule(jobId: string, value: unknown): ScheduleDraft | null {
   if (!isRecord(value) || value.version !== 1 || !isRecord(value.record)) return null;
   const record = value.record;
   if (record.jobId !== jobId) return null;
@@ -47,6 +48,9 @@ export function parseStoredSchedule(jobId: string, value: unknown): LocalSchedul
     if (typeof pending.submitted !== 'boolean' || typeof pending.sentOnce !== 'boolean') return null;
     if (documentProblem(jobId, pending.document) !== null) return null;
   }
+  const startRequestId = record.startRequestId;
+  if (startRequestId !== undefined && (!isScheduleId(startRequestId) || !isRecord(pending)
+    || pending.requestId !== startRequestId || pending.baseRevision !== 0 || !pending.submitted || record.baseRevision !== 0)) return null;
   const conflict = record.conflict;
   if (conflict !== null) {
     if (!isRecord(conflict) || !revisionNumber(conflict.serverRevision)) return null;
@@ -67,6 +71,7 @@ export function parseStoredSchedule(jobId: string, value: unknown): LocalSchedul
     saveState: record.saveState as ScheduleSaveState,
     retryScheduled: record.retryScheduled,
     refusal: refusal as LocalSchedule['refusal'],
+    ...(typeof startRequestId === 'string' ? { startRequestId } : {}),
     ...(typeof sendingAt === 'number' ? { sendingAt } : {}),
   };
 }
