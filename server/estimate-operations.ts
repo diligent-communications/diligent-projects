@@ -96,7 +96,7 @@ import {
 } from './catalog.ts';
 import { hashBytes, isDocumentId, isStorageId, maxDocumentIdLength, type ApplyResult, type JobStore, type StagedDocument } from './job-store.ts';
 import { checkEstimateGrouping, checkEstimateLock, estimateLockState, requireEstimateUnlocked } from './estimate-lock.ts';
-import { readAcceptedEstimatePacket } from './draws-operations.ts';
+import { readAcceptedEstimatePacket, readDatedProposalSchedule } from './draws-operations.ts';
 import { drawsStoreFor } from './draws-store.ts';
 import { billingStoreFor } from './billing-store.ts';
 
@@ -1449,7 +1449,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     name: 'preview.read',
     tool: 'preview_read',
     title: 'Read the proposal and contract preview',
-    description: 'Read the frozen proposal and contract for an accepted revision, or build the working preview from the saved estimate and current Settings. Defaults to the accepted revision while locked and the latest working revision while unlocked.',
+    description: 'Read the frozen proposal and contract for an accepted revision, or build the preview from a saved estimate revision and current Settings. A default unlocked read uses the latest saved estimate and includes saved dated Schedule facts.',
     access: 'read',
     revisioned: false,
     idempotent: true,
@@ -1479,7 +1479,11 @@ export const estimateOperations: readonly OperationDefinition[] = [
         requireDetails(found.snapshot, 'preview the proposal');
         const draft = requireDraft(found.snapshot);
         const { business, contract } = billingStoreFor(context.store).read().settings;
-        packet = buildPacket(found.snapshot, revision, findTemplate(draft.templateId), { business, contract });
+        const savedPacket = buildPacket(found.snapshot, revision, findTemplate(draft.templateId), { business, contract });
+        const datedSchedule = working
+          ? readDatedProposalSchedule(context.store, jobId, 'The saved Schedule could not be read for the working Preview.')
+          : undefined;
+        packet = datedSchedule === undefined ? savedPacket : { ...savedPacket, datedSchedule };
       }
       const signing = readContract(book, { acceptedRevision: accepted ? revision : null, packetDigest: packet.digest ?? null, locked: lock.locked });
       return {
