@@ -54,6 +54,7 @@ Both the CLI and the MCP server go through the local API rather than opening `da
 | `document.remove` | write | Job page: Remove on a document's row | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/document.remove` | `projects document.remove` | `document_remove` |
 | `estimate.start` | write | Job page: Start estimate in the header line | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.start` | `projects estimate.start` | `estimate_start` |
 | `estimate.read` | read | Estimate: the sheet and the Estimate Helper pane. The response includes saved categories and items with cost codes, member IDs and totals. | `POST /api/operations/estimate.read` | `projects estimate.read` | `estimate_read` |
+| Open or close estimate items | Device view | Estimate: item toggle, Open all and Close all. Each job’s open items are remembered on this device. This is not an action on saved data. | — | — | — |
 | `estimate.rename_line` | write | Estimate Helper pane: Line name | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.rename_line` | `projects estimate.rename_line` | `estimate_rename_line` |
 | `estimate.set_quantity` | write | Estimate sheet: Quantity (Enter, Tab or leaving the cell) | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.set_quantity` | `projects estimate.set_quantity` | `estimate_set_quantity` |
 | `estimate.set_manual_cost` | write | Estimate Helper pane: Manual cost (Enter or Use manual cost) | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.set_manual_cost` | `projects estimate.set_manual_cost` | `estimate_set_manual_cost` |
@@ -320,6 +321,15 @@ Load a `wording-pack/v1` pack with a source and at least one named paper or list
 The letterhead check uses the current business profile and makes a SAMPLE PDF without saving anything to the install. The answer includes `fileName`, `mediaType`, `byteLength`, `sha256`, `bytesBase64` and `layout { name, version }`. With `--out <path>` the CLI checks the bytes, creates the file without overwriting, and prints a receipt without base64.
 
 Future issued papers save the returned kept-file reference alongside the frozen record, outside its existing fingerprint. Each SHA-256 has one copy in the data folder. A read verifies the kept file and responds with the same file shape. A missing or damaged kept file is refused with `paper_file_damaged` (500) and is never rebuilt. Existing papers keep their present routes.
+
+## Parity checklist: Theme
+
+Appearance is shared by the install. Read `theme.list` for the current choice, available themes and the revision. Give that revision and a request ID to `theme.choose`. An omitted theme keeps the current theme. The app reads the installed choice again on load and when brought to the front.
+
+| Catalog name | Access | App action | HTTP route | CLI | MCP tool |
+| --- | --- | --- | --- | --- | --- |
+| `theme.list` | read | Settings: Appearance | `POST /api/operations/theme.list` | `projects theme.list` | `theme_list` |
+| `theme.choose` | write | Settings: Appearance, Light or dark | `POST /api/operations/theme.choose` | `projects theme.choose` | `theme_choose` |
 
 ## Parity checklist: Shell
 

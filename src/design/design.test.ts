@@ -158,6 +158,8 @@ test("the page's rules: _headers is as written, the preview server sends it, and
   assert.doesNotMatch(config.slice(config.indexOf('server: {'), config.indexOf('preview: {')), /headers/, 'the dev server does not');
 
   const page = read('index.html', repo);
+  assert.match(page, /<head>\s*<meta charset="UTF-8"\s*\/?>\s*<script src="\/theme\/theme-boot\.js"><\/script>/,
+    'the parser-blocking classic boot script is first after the charset');
   assert.doesNotMatch(page, /<style/i);
   assert.doesNotMatch(page, /\sstyle=/i);
   assert.doesNotMatch(page, /\son[a-z]+=/i);
@@ -173,10 +175,10 @@ test("the page's rules: _headers is as written, the preview server sends it, and
   assert.match(page, /<script defer src="\/grid\/dilli-grid\.browser\.js"><\/script>/);
 });
 
-test('the service worker caches the grid files, under a new cache name', () => {
+test('the service worker caches the grid and theme files, under a new cache name', () => {
   const worker = read('public/sw.js', repo);
-  assert.match(worker, /const CACHE = 'estimate-shell-v6';/);
-  assert.match(worker, /path\.startsWith\('\/assets\/'\) \|\| path\.startsWith\('\/grid\/'\)/);
+  assert.match(worker, /const CACHE = 'estimate-shell-v7';/);
+  assert.match(worker, /path\.startsWith\('\/assets\/'\) \|\| path\.startsWith\('\/grid\/'\) \|\| path\.startsWith\('\/theme\/'\)/);
 });
 
 test('paper text is dark on a white page in both themes: the fence sets the text and page colour itself', () => {
