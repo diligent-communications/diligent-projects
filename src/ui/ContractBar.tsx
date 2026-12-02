@@ -44,9 +44,10 @@ export function activeContractConfirmation(confirm: Confirmation | null, current
   return (confirm.kind === 'record' ? state.action === 'record' : Boolean(state.signing)) ? confirm : null;
 }
 
-export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signingLock, paper, draft, setDraft }: {
+export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signingLock, paper, verifiedPaper, draft, setDraft }: {
   jobId: string; refreshKey: number; locked: boolean | null; acceptedRevision: number | null;
   paper: ShownPaper | null;
+  verifiedPaper: ShownPaper | null;
   signingLock: EstimateLockStatus | null;
   draft: RecordDraft | null;
   setDraft: Dispatch<SetStateAction<RecordDraft | null>>;
@@ -182,7 +183,7 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
           <button type="button" className="button" disabled={busy} onClick={() => setConfirm(null)}>Cancel</button>
         </div>
       )}
-      {recording && <RecordSignedDialog acceptance={recording} lock={signingLock} paper={paper} initialDraft={draft} returnFocusRef={opener} onDraftChange={setDraft} onClose={(attempt) => {
+      {recording && <RecordSignedDialog acceptance={recording} lock={signingLock} paper={paper} verifiedPaper={verifiedPaper} initialDraft={draft} returnFocusRef={opener} onDraftChange={setDraft} onClose={(attempt) => {
         if (attempt) unconfirmed.current = attempt;
         setRecording(null);
         refreshStanding();

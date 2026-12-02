@@ -111,10 +111,11 @@ export function RecordSignedForm({ state, dispatch, onClose, onWrite }: {
 
 export type UnconfirmedSigning = { requestId: string; draft: RecordDraft };
 
-export function RecordSignedDialog({ acceptance, lock, paper, initialDraft, onDraftChange, onClose, onRecorded, returnFocusRef }: {
+export function RecordSignedDialog({ acceptance, lock, paper, verifiedPaper, initialDraft, onDraftChange, onClose, onRecorded, returnFocusRef }: {
   acceptance: RecordAcceptance;
   lock: EstimateLockStatus | null;
   paper: ShownPaper | null;
+  verifiedPaper: ShownPaper | null;
   initialDraft: RecordDraft | null;
   onDraftChange: (draft: RecordDraft) => void;
   onClose: (attempt?: UnconfirmedSigning) => void;
@@ -158,7 +159,9 @@ export function RecordSignedDialog({ acceptance, lock, paper, initialDraft, onDr
   }, [lock, acceptance]);
 
   useLayoutEffect(() => {
-    if (lock && verified?.lock === lock && sameShownPaper(verified.paper, paper)) {
+    if (verifiedPaper && !sameShownPaper(acceptance, verifiedPaper)) {
+      dispatch({ type: 'paper', paper: verifiedPaper });
+    } else if (lock && verified?.lock === lock && sameShownPaper(verified.paper, paper)) {
       dispatch({ type: 'paper', paper });
     } else {
       dispatch({ type: 'checking-paper' });

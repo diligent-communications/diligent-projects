@@ -65,7 +65,7 @@ test('contract packet identity keeps a live signing across revisions when the di
 });
 
 const jobId = 'synthetic-accepted-packet';
-type Preview = { accepted: boolean; signed: string; packet: Packet & { digest: string } };
+type Preview = { accepted: boolean; currentAcceptance: boolean; signed: string; packet: Packet & { digest: string } };
 
 function withEstimate(check: (store: JobStore, call: (name: string, input?: Record<string, unknown>) => Record<string, unknown>) => void) {
   const directory = mkdtempSync(join(tmpdir(), 'projects-accepted-packet-'));
@@ -241,13 +241,16 @@ test('acceptance freezes the proposal and contract, including Settings, schedule
   } });
   call('estimate.rename_line', { baseRevision: 8, requestId: 'rename', lineId: 'exterior-doors', name: 'Renamed exterior doors' });
   assert.deepEqual(call('preview.read'), first);
+  assert.equal(first.currentAcceptance, true);
+  const historical = { ...first, currentAcceptance: false };
   call('estimate.unlock', { baseRevision: 1, requestId: 'unlock', reason: 'Update synthetic proposal' });
   call('proposal.set_schedule_template', { baseRevision: 9, requestId: 'clear-template', scheduleTemplateId: null });
   call('document.remove', { baseRevision: 10, requestId: 'remove-plan', documentId: 'plan' });
   assert.deepEqual(call('estimate.lock_status').packet, first.packet);
-  assert.deepEqual(call('preview.read', { revision: 8 }), first);
+  assert.deepEqual(call('preview.read', { revision: 8 }), historical);
   const working = call('preview.read') as unknown as Preview;
   assert.equal(working.accepted, false);
+  assert.equal(working.currentAcceptance, false);
   assert.equal(working.packet.digest, undefined);
   assert.equal(working.packet.schedule, null);
   assert.deepEqual(working.packet.plans, []);
@@ -256,10 +259,10 @@ test('acceptance freezes the proposal and contract, including Settings, schedule
   assert.notEqual(second.packet.digest, first.packet.digest);
   assert.equal(second.packet.contract?.wording, 'Changed wording for $1,705.00.');
   assert.equal(second.packet.business?.website, 'renamed.example.test');
-  assert.deepEqual(call('preview.read', { revision: 8 }), first);
+  assert.deepEqual(call('preview.read', { revision: 8 }), historical);
   assert.deepEqual(call('preview.read', { revision: 11 }), second);
   call('documents.remove_wording', { baseRevision: 3, requestId: 'removed-terms', paper: 'contract.terms' });
-  for (const accepted of [first, second]) {
+  for (const accepted of [historical, second]) {
     const reprint = call('preview.read', { revision: accepted.packet.revision }) as unknown as Preview;
     assert.deepEqual(reprint, accepted);
     assert.equal(estimatePacketDigest(reprint.packet), reprint.packet.digest);
@@ -279,7 +282,7 @@ test('acceptance freezes the proposal and contract, including Settings, schedule
     assert.equal(httpStatus(answer), 422);
   }
   assert.equal(drawsStoreFor(store).read(jobId)?.revision, 3);
-  assert.deepEqual(call('preview.read', { revision: 8 }), first);
+  assert.deepEqual(call('preview.read', { revision: 8 }), historical);
 }));
 
 test('an unchanged reacceptance carries its live signing, a changed packet needs a new one, and issued documents stay frozen', () => withEstimate((store, call) => {
@@ -593,6 +596,7 @@ test('same-revision pre-freeze acceptance keeps its historical template and revi
   const signing = call('contract.record_signed', { baseRevision: 1, requestId: 'sign-old', signedBy: 'Synthetic Customer', signedOn: '2026-12-01' });
   assert.equal((signing.data as { signing: { packetDigest: string | null } }).signing.packetDigest, null);
   const original = call('preview.read', { revision: 4 }) as unknown as Preview;
+  assert.equal(original.currentAcceptance, true);
   assert.equal(original.packet.digest, undefined);
   assert.equal(original.packet.schedule?.id, 'house-build-starter');
   assert.equal(Object.hasOwn(original.packet, 'datedSchedule'), false);
@@ -616,7 +620,7 @@ test('same-revision pre-freeze acceptance keeps its historical template and revi
   const current = call('preview.read', { revision: 5 }) as unknown as Preview;
   assert.equal(current.packet.datedSchedule?.[0]?.tasks[0]?.start, '2040-06-04');
   assert.equal(current.signed, 'needs_signature');
-  assert.deepEqual(call('preview.read', { revision: 4 }), original);
+  assert.deepEqual(call('preview.read', { revision: 4 }), { ...original, currentAcceptance: false });
   assert.deepEqual(blockers(), ['contract_not_signed']);
   const refused = runOperation(store, 'draws.issue_draw', { jobId, baseRevision: 8, requestId: 'issue-refused', drawId }, actor);
   assert.ok(!refused.ok);

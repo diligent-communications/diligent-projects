@@ -7,24 +7,29 @@ import type { ShownPaper } from './record-signed-state.ts';
 export async function readCurrentSigningPaper(jobId: string): Promise<{ kind: 'working' } | { kind: 'accepted'; paper: ShownPaper } | null> {
   const answer = await callDrawsOperation('preview.read', { jobId });
   if (!answer.ok) return null;
-  const result = answer.result as { jobId: string; revision: number; accepted: boolean; packet: Packet } | null;
+  const result = answer.result as { jobId: string; revision: number; currentAcceptance?: boolean; packet: Packet } | null;
   if (result?.jobId !== jobId || !Number.isSafeInteger(result.revision) || result.revision < 1) return null;
   const { packet, revision } = result;
   if (packet?.jobId !== jobId || packet.revision !== revision ||
       (packet.schema !== 'estimate-packet/v1' && packet.schema !== 'estimate-packet/v2') ||
       (packet.digest !== undefined && typeof packet.digest !== 'string')) return null;
-  if (result.accepted === false) return { kind: 'working' };
-  if (result.accepted !== true) return null;
+  if (result.currentAcceptance === false) return { kind: 'working' };
+  if (result.currentAcceptance !== true) return null;
   return { kind: 'accepted', paper: { acceptedRevision: revision, packetDigest: packet.digest ?? null } };
 }
 
-/** Read the same saved packet the CLI and MCP tool see. */
-export async function readPreviewPacket(jobId: string, revision: number, fetcher?: typeof fetch): Promise<Packet | null> {
-  const answer = await callDrawsOperation('preview.read', { jobId, revision }, fetcher);
+/** Keep the packet's current acceptance signal with the response that supplied it. */
+export async function readPreviewSelection(jobId: string, revision: number, fetcher?: typeof fetch, working = false) {
+  const answer = await callDrawsOperation('preview.read', working ? { jobId } : { jobId, revision }, fetcher);
   if (!answer.ok) return null;
-  const result = answer.result as { jobId: string; revision: number; packet: Packet } | null;
+  const result = answer.result as { jobId: string; revision: number; currentAcceptance?: boolean; packet: Packet } | null;
   if (result?.jobId !== jobId || result.revision !== revision || result.packet?.jobId !== jobId || result.packet.revision !== revision) return null;
-  return result.packet;
+  return { packet: result.packet, currentAcceptance: result.currentAcceptance === true };
+}
+
+/** Read the saved packet the CLI and MCP tool see, including historical selections. */
+export async function readPreviewPacket(jobId: string, revision: number, fetcher?: typeof fetch): Promise<Packet | null> {
+  return (await readPreviewSelection(jobId, revision, fetcher))?.packet ?? null;
 }
 
 /** A locked estimate can refer to an older snapshot than the job currently has open. */
