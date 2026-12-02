@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import fs, { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -53,7 +54,7 @@ function memory(): KeyValueStorage {
   };
 }
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, observeDeviceResponse?: (url: string, status: number) => void) {
   const directory = mkdtempSync(join(tmpdir(), 'projects-device-agent-'));
   const store = createJobStore(directory);
   const server = createServer((req, res) => {
@@ -105,11 +106,15 @@ async function fixture(t: TestContext) {
   const lock = async <T>(_subject: string, run: () => Promise<T>) => run();
   const bridge = (origin = api) => createDeviceBridgeClient({
     origin, storage: backing, adapters, lock,
-    fetcher: (url, init) => fetch(`${api}${url}`, { ...init, headers: { ...init?.headers, origin, 'sec-fetch-site': 'same-origin' } }),
+    fetcher: async (url, init) => {
+      const response = await fetch(`${api}${url}`, { ...init, headers: { ...init?.headers, origin, 'sec-fetch-site': 'same-origin' } });
+      observeDeviceResponse?.(String(url), response.status);
+      return response;
+    },
   });
   const page = bridge();
   assert.ok(page);
-  return { cli, mcp, backing, adapters, appTransport, page, bridge, api };
+  return { cli, mcp, backing, adapters, appTransport, page, bridge, api, directory };
 }
 
 function mount(t: TestContext, fx: Awaited<ReturnType<typeof fixture>>, initial: LocalSchedule, transport = fx.appTransport) {
@@ -242,6 +247,65 @@ test('the device mailbox settles real Schedule conflicts via CLI and MCP once, w
     await fx.page.tick();
     assert.equal(fx.page.settled(), null);
   }
+});
+
+test('failure to publish a final mailbox receipt never confirms or repeats a saved Schedule mutation', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  const finishResponses: number[] = [];
+  const fx = await fixture(t, (url, status) => {
+    if (url === '/api/device-page/finish') finishResponses.push(status);
+  });
+  const jobId = 'SYN-DEVICE-RECEIPT';
+  const local = await seed(fx.cli, fx.appTransport, jobId);
+  const held = mount(t, fx, rename(local, 'Device excavation'));
+  ok(await fx.cli('schedule.task.rename', { jobId, taskId: 'excavation', name: 'Saved excavation', baseRevision: 1 }));
+  await syncScheduleOnce({ get: () => held.get()!, set: held.set }, fx.appTransport, { retryScheduled: false });
+  const read = await readDraft(fx, fx.mcp, jobId);
+  const input = inputFor(read, 'keep_device_copy', 'device-receipt-save');
+  const accepted = ok(await fx.cli('device_edits.act', input));
+
+  const path = join(fx.directory, 'device-edits.json');
+  const renameFile = fs.renameSync;
+  const priorReceipts: Buffer[] = [];
+  const blocked = t.mock.method(fs, 'renameSync', (stage: fs.PathLike, destination: fs.PathLike) => {
+    if (destination === path) {
+      const next = JSON.parse(readFileSync(stage, 'utf8')) as { receipts: { command: { requestId: string }; outcome?: { status: string } }[] };
+      if (next.receipts.some((receipt) => receipt.command.requestId === input.requestId && receipt.outcome?.status === 'saved')) {
+        priorReceipts.push(readFileSync(path));
+        throw Object.assign(new Error('synthetic final receipt lock'), { code: 'EBUSY' });
+      }
+    }
+    renameFile(stage, destination);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    blocked.mock.restore();
+    syncBuiltinESMExports();
+  });
+
+  await fx.page.tick();
+  await fx.page.settled();
+  assert.deepEqual(finishResponses, [500]);
+  assert.equal(priorReceipts.length, 5);
+  for (const prior of priorReceipts) assert.deepEqual(readFileSync(path), prior);
+  const saved = await fx.appTransport.read(jobId);
+  assert.ok(saved);
+  assert.deepEqual(saved.history.map(({ revision }) => revision), [1, 2, 3]);
+  assert.equal(excavation(saved.document), 'Device excavation');
+  const resultInput = { receiptId: input.requestId };
+  assert.equal(ok(await fx.mcp('device_edits.result', resultInput)).status, 'applied_on_device');
+  const mirror = ok<DraftRead>(await fx.mcp('device_edits.read', { subject: input.subject }));
+  assert.equal(mirror.availability, 'last_seen');
+  assert.deepEqual(mirror.actions, []);
+  assert.deepEqual(ok(await fx.cli('device_edits.act', input)), accepted);
+  await fx.page.tick();
+  assert.equal(fx.page.settled(), null);
+  assert.deepEqual(finishResponses, [500]);
+  t.mock.timers.tick(90_001);
+  assert.deepEqual(ok(await fx.mcp('device_edits.result', resultInput)), {
+    requestId: input.requestId, requestedBy, status: 'outcome_unknown', appliedOnDevice: true,
+  });
+  assert.equal((await fx.appTransport.read(jobId))?.revision, 3);
 });
 
 test('a changed store or saved comparison refuses the claim and expired or closed sessions cannot replay it', async (t) => {
