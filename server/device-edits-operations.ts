@@ -43,10 +43,10 @@ const operations: OperationDefinition[] = [
       },
       required: ['subject', 'requestId', 'version', 'action', 'token'],
     },
-    run: ({ store }, input) => deviceMailboxFor(store).accept({
+    run: ({ store, actor }, input) => deviceMailboxFor(store).accept({
       requestId: input.requestId as string, subject: input.subject as string,
       version: input.version as string, action: input.action as string, token: input.token as string,
-    }),
+    }, actor),
   },
   {
     ...read, appRoutes: [],

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { Actor } from '../src/jobs/revision.ts';
 import type { DeviceCommand, DeviceOutcome, DeviceScan, DeviceSession, DeviceSnapshot } from '../src/offline/device-edits.ts';
 import { OperationFailure, invalid } from './catalog.ts';
 import { isStorageId, type JobStore } from './job-store.ts';
@@ -18,6 +19,7 @@ type Session = { profileId: string; until: number; scan: DeviceScan['status']; s
 type Receipt = {
   command: DeviceCommand;
   owner: DeviceSession;
+  actor: Actor;
   claimedAt?: number;
   appliedOnDevice?: boolean;
   outcome?: DeviceOutcome;
@@ -107,12 +109,13 @@ function openMailbox(store: JobStore) {
       const entry = bySubject(readMail(path), now).get(subject);
       return entry ? { ...view(entry, now), value: entry.value } : { subject, availability: 'unknown', actions: [] };
     },
-    accept(input: Omit<DeviceCommand, 'expiresAt'>) {
+    accept(input: Omit<DeviceCommand, 'expiresAt'>, actor: Actor) {
       const now = Date.now();
       const mail = readMail(path);
       const existing = mail.receipts.find((receipt) => receipt.command.requestId === input.requestId);
       if (existing) {
-        if ((['subject', 'version', 'action', 'token'] as const).some((field) => existing.command[field] !== input[field])) {
+        if (existing.actor?.kind !== actor.kind || existing.actor?.label !== actor.label
+          || (['subject', 'version', 'action', 'token'] as const).some((field) => existing.command[field] !== input[field])) {
           throw new OperationFailure('request_id_reused', 'This request ID already identifies a different choice.');
         }
         return { requestId: input.requestId, status: 'accepted', expiresAt: existing.command.expiresAt };
@@ -129,14 +132,14 @@ function openMailbox(store: JobStore) {
         && (receipt.claimedAt === undefined ? now < receipt.command.expiresAt : now < receipt.claimedAt + resultWindowMs));
       if (busy) throw new OperationFailure('action_unavailable', 'This device draft already has a choice in progress.');
       const command = { ...input, expiresAt: now + claimWindowMs };
-      mail.receipts.push({ command, owner: entry.owner });
+      mail.receipts.push({ command, owner: entry.owner, actor });
       persist(mail);
       return { requestId: input.requestId, status: 'accepted', expiresAt: command.expiresAt };
     },
     result(requestId: string) {
       const receipt = readMail(path).receipts.find((entry) => entry.command.requestId === requestId);
       if (!receipt) throw new OperationFailure('unknown_device_request', 'No device choice has this request ID.');
-      return { requestId, ...result(receipt, Date.now()) };
+      return { requestId, requestedBy: receipt.actor, ...result(receipt, Date.now()) };
     },
     exchange(owner: DeviceSession, scan: DeviceScan) {
       const now = Date.now();

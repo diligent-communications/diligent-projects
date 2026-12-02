@@ -23,6 +23,7 @@ import { findScheduleTemplate, startFromTemplate } from '../src/schedule/templat
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const label = 'Synthetic Device Agent';
+const requestedBy = { kind: 'agent', label };
 type Call = (operation: string, input?: Record<string, unknown>) => Promise<OperationAnswer>;
 type DraftRead = {
   subject: string; version: string; availability: string;
@@ -218,13 +219,18 @@ test('the device mailbox settles real Schedule conflicts via CLI and MCP once, w
     assert.equal(ok(await other('device_edits.result', { receiptId: input.requestId })).status, 'waiting');
     assert.deepEqual(ok(await other('device_edits.act', input)), accepted);
     refusal(await other('device_edits.act', { ...input, action: 'other' }), 'request_id_reused');
+    const actorReplay = await fetch(`${fx.api}/api/operations/device_edits.act`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ input, actor: { kind: 'agent', label: 'Another Synthetic Agent' } }),
+    });
+    refusal(await actorReplay.json() as OperationAnswer, 'request_id_reused');
     refusal(await other('device_edits.act', { ...input, requestId: `${jobId}-second` }), 'action_unavailable');
     await fx.page.tick();
     await fx.page.settled();
     const result = ok(await other('device_edits.result', { receiptId: input.requestId }));
     assert.deepEqual(result, keep
-      ? { requestId: input.requestId, status: 'saved', revision: 3 }
-      : { requestId: input.requestId, status: 'applied_on_device' });
+      ? { requestId: input.requestId, requestedBy, status: 'saved', revision: 3 }
+      : { requestId: input.requestId, requestedBy, status: 'applied_on_device' });
     const saved = await fx.appTransport.read(jobId);
     assert.ok(saved);
     assert.deepEqual(saved.history.map(({ revision }) => revision), keep ? [1, 2, 3] : [1, 2]);
@@ -325,7 +331,7 @@ test('Schedule reports its original refusal, retries once with a fresh ID, drops
   await fx.page.tick();
   await fx.page.settled();
   assert.deepEqual(ok(await fx.cli('device_edits.result', { receiptId: input.requestId })), {
-    requestId: 'check-lost-reply', status: 'saved', revision: 3,
+    requestId: 'check-lost-reply', requestedBy, status: 'saved', revision: 3,
   });
   assert.equal((await fx.appTransport.read(jobId))?.history.length, 3);
 
@@ -342,7 +348,7 @@ test('Schedule reports its original refusal, retries once with a fresh ID, drops
   await fx.page.tick();
   await fx.page.settled();
   assert.deepEqual(ok(await fx.mcp('device_edits.result', { receiptId: input.requestId })), {
-    requestId: 'refused-again', status: 'refused', cause: { code: refused.code, message: refused.message },
+    requestId: 'refused-again', requestedBy, status: 'refused', cause: { code: refused.code, message: refused.message },
   });
 
   read = await readDraft(fx, fx.mcp, emptyId);
