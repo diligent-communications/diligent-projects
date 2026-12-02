@@ -1,0 +1,20 @@
+.new-job-fields {
+  display: grid;
+  gap: var(--base-size-12);
+  min-width: 0;
+  max-height: max(6rem, calc(100dvh - 9rem));
+  overflow-y: auto;
+}
+
+.new-job-field {
+  display: grid;
+  gap: var(--base-size-4);
+  min-width: 0;
+}
+
+.new-job-field .form-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+}

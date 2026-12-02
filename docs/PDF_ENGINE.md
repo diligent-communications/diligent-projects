@@ -1,5 +1,7 @@
 # PDF engine decision
 
+The document kit uses jsPDF 4.2.1 with standard Helvetica and [Alex Brush](https://github.com/google/fonts/tree/3f9fd6d69e4159a8aa05055539ed1acc1b3986a3/ofl/alexbrush) under the [SIL Open Font License](../src/documents/fonts/AlexBrush-OFL.txt). It converts logos to grayscale with the locked fast-png package and the [jpeg-js 0.4.4 decoder](https://www.npmjs.com/package/jpeg-js/v/0.4.4), vendored with its [license](../src/documents/vendor/jpeg-js-LICENSE.txt).
+
 Adopt **jsPDF 4.2.1** for the synthetic proof. It accepts the caller's file ID through a public API, produced identical Node and browser bytes, and requested 129,396 gzipped bytes of JavaScript on demand in the proof. PDFKit was faster in the BrowserOS Neo comparison, but needed a private field for the exact file ID and requested 235,724 gzipped bytes of JavaScript. The pick is for lead confirmation before a document kit is built.
 
 | Acceptance | jsPDF 4.2.1 | PDFKit 0.21.0 | pdf-lib 1.17.1 | pdfmake 0.3.15 |

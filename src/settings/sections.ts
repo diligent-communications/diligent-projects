@@ -7,7 +7,7 @@ const sections = [
   {
     id: 'business', label: 'Business', icon: 'business',
     description: 'What prints at the top of your documents.',
-    groups: [{ id: 'printed', title: 'Printed on documents', rows: ['business-name', 'business-address', 'business-phone', 'business-email', 'business-website', 'business-logo'] }],
+    groups: [{ id: 'printed', title: 'Printed on documents', rows: ['business-name', 'business-address', 'business-phone', 'business-email', 'business-website', 'business-logo', 'letterhead'] }],
   },
   {
     id: 'invoices', label: 'Invoices', icon: 'invoices',
