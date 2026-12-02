@@ -89,7 +89,7 @@ test('theme schema 1 has the 60 ordered names and groups in both palettes', () =
   assert.deepEqual(palette(forcedDark), valuesCss(dark));
   assert.deepEqual(cssDeclarations(themeCss).filter(({ property }) => property.startsWith(themePrefix)).map(({ property }) => property),
     [...expectedProperties, ...expectedProperties, ...expectedProperties]);
-  for (const file of ['theme/theme.css', 'theme/values.js', 'theme/theme.js', '../public/theme/theme-boot.js']) {
+  for (const file of ['theme/theme.css', 'theme/values.js', 'theme/theme.js', 'theme/presets.js', '../public/theme/theme-boot.js']) {
     assert.doesNotMatch(read(file), /\bimport\b|\burl\s*\(/i);
   }
   assert.doesNotMatch(read('theme/values.js'), /#[0-9a-f]{3,8}\b|\b(?:rgb|hsl|color-mix)a?\(/i);
@@ -122,7 +122,7 @@ test('the browser-ready shared files match their recorded LF byte counts and has
   const record = read('theme/SHARED.md');
   assert.match(record, /Theme schema: 1/);
   const files = [...record.matchAll(/^\| `([^\x60]+)` \| (\d+) \| `([0-9a-f]{64})` \|$/gm)];
-  assert.deepEqual(files.map(([, file]) => file), ['theme.css', 'values.js', 'theme.js', 'theme-boot.js']);
+  assert.deepEqual(files.map(([, file]) => file), ['theme.css', 'values.js', 'theme.js', 'theme-boot.js', 'presets.js', 'LICENSE-THEMES']);
   for (const [, file, bytes, sha] of files) {
     const value = read(file === 'theme-boot.js' ? `../public/theme/${file}` : `theme/${file}`);
     assert.equal(Buffer.byteLength(value), Number(bytes), file);
@@ -172,6 +172,13 @@ test('paper and print use all 60 light values and paper keeps its nine approved 
   })) assert.equal(fixed.get(name), value, name);
 });
 
+test('screen category bands use the band text value without changing the control alias', () => {
+  const picker = declarations(read('theme/appearance.css'), '.sheet-grid .row-band-category', 'screen');
+  assert.deepEqual(picker, [['--fgColor-onEmphasis', 'var(--theme-band-category-text)']]);
+  const bridge = new Map(declarations(read('design/theme-bridge.css'), ':root', 'screen'));
+  assert.equal(bridge.get('--fgColor-onEmphasis'), 'var(--theme-text-on-accent)');
+});
+
 test('shell, paper and area colours resolve to the before values, even with the opposite device scheme', () => {
   const areas = ['design/sheet.css', 'ui/job.css', 'draws/draws.css', 'billing/billing.css', 'design/settings.css'];
   const files = ['design/ui.css', 'design/projects.css', 'design/paper.css', 'design/grid-vars.css', 'schedule/schedule.css', ...areas];
@@ -190,6 +197,18 @@ test('shell, paper and area colours resolve to the before values, even with the 
     // The transparent surfaces inherited these exact backgrounds before the fallback rules.
     before[key] = [['#ffffff', '#0d1117']];
   }
+  // Draws now uses the shared column rule and intentionally adds a tint to the selected column.
+  const grid = 'draws/draws.css | .draws-screen .sheet-grid [data-grid-host]';
+  delete before[`${grid} .tabulator-row:not(.row-band-category):not(.row-message) .tabulator-cell.dg-col-suggested, .draws-screen .sheet-grid [data-grid-host] .tabulator-col.dg-col-suggested | border-left`];
+  before[`${grid} .row-band-category .col-rule-before, .draws-screen .sheet-grid [data-grid-host] .row-message .col-rule-before | border-left-color`] = [['transparent', 'transparent']];
+  const selectedHeader = `${grid} .tabulator .tabulator-header .is-selected-draw`;
+  before[`${selectedHeader} | background`] = [['#ddf4ff', '#388bfd1a']];
+  before[`${selectedHeader} | color`] = [['#0969da', '#4493f8']];
+  const selectedCell = `${grid} .tabulator .tabulator-row:not(.row-band-category):not(.row-message) .is-selected-draw`;
+  before[`${selectedCell} | --draw-selection-tint`] = [['color-mix(in srgb, #0969da 11%, transparent)', 'color-mix(in srgb, #4493f8 11%, transparent)']];
+  const cellBackground = 'linear-gradient(var(--draw-selection-tint), var(--draw-selection-tint)), linear-gradient(var(--tone-fill, transparent), var(--tone-fill, transparent))';
+  before[`${selectedCell} | background`] = [[`${cellBackground}, #ffffff`, `${cellBackground}, #0d1117`]];
+  before[`${grid} .is-later-draw, .draws-screen .sheet-grid .draw-zero | color`] = [['#59636e', '#9198a1']];
   assert.deepEqual(after, before);
   assert.deepEqual(forced, after);
 });

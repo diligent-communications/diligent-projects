@@ -346,11 +346,16 @@ test('an unfunded Contingency pool reads "Not funded" on the draft packet, not "
 
 /* ------------------------------------------------------------------ styles stay on the Draws screen */
 
-test('every Draws style is scoped under .draws-screen and no class collides with the Estimate Bid Helper', () => {
+test('Draws styles stay in the screen or its shell hooks and do not collide with the Estimate Bid Helper', () => {
   const css = readFileSync(new URL('./draws.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
   const headers = [...css.matchAll(/([^{};]+)\{/g)].map((match) => (match[1] ?? '').trim()).filter((header) => !header.startsWith('@'));
   assert.ok(headers.length > 50, 'rules were found');
   const pageCap = '.estimate-app.draws-shell';
+  const headerScopes = new Set([
+    '.draws-head-facts',
+    '.view-meta:has(> .draws-head-facts) > span:first-child:not(.draws-head-facts)',
+    '.view-meta:has(> .draws-head-facts) > .view-select',
+  ]);
   let pageCapRules = 0;
   for (const header of headers) {
     for (const selector of header.split(',')) {
@@ -359,10 +364,12 @@ test('every Draws style is scoped under .draws-screen and no class collides with
         pageCapRules += 1;
         continue;
       }
+      if (headerScopes.has(trimmed)) continue;
       assert.match(trimmed, /^\.draws-screen(?![\w-])/, `scoped: ${trimmed}`);
     }
   }
-  assert.equal(pageCapRules, 1, 'the page-width rule is the one Draws selector outside the screen');
+  assert.equal(pageCapRules, 1, 'one page-width rule');
+  for (const selector of headerScopes) assert.ok(headers.some((header) => header.split(',').map((part) => part.trim()).includes(selector)), selector);
   assert.doesNotMatch(css, /(?<![\w-])\.helper-detail/, 'the Estimate Bid Helper class is not styled here');
   assert.doesNotMatch(css, /\.num(?![\w-])/, 'no generic .num rule');
   // Markup uses only the Draws names, so job.css `.helper-detail:not([open]) > :not(summary)` can never hide the expanded Draw Helper.

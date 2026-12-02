@@ -21,6 +21,7 @@ import { findChangeOrder, readChangeOrders } from '../src/draws/change-orders.ts
 import { contingencyLedger, drawHelperRows, drawTotals, entryCents, findDraw, issueBlockers, parseNewBook } from '../src/draws/engine.ts';
 import { changeOrdersCategoryId, DrawsError, drawsIdPattern, formatMoney, isDrawsId, localBusinessDate, maxBillDocumentBytes, messageForCode, type Actor, type BillDocument, type DrawBook, type DrawPricing } from '../src/draws/model.ts';
 import { reprintPacket, sha256Hex, sha256HexBytes } from '../src/draws/packet.ts';
+import { drawJobSummary, lineFinish, wholeJobFigures } from '../src/draws/sheet-figures.ts';
 import { lookupBills, preflightBill, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
 import { effectiveMarkup, formatCents, maxUnlockReasonLength, projectLine, readEstimateDraft } from '../src/estimate/model.ts';
 import { buildPacket, estimatePacketDigest, type Packet } from '../src/jobs/packet.ts';
@@ -1070,11 +1071,12 @@ export const drawsOperations: readonly OperationDefinition[] = [
   readOperation(
     'draws.get_book',
     'Read the Draw book',
-    'Read the Draw book, its revision, the Contingency balance, each change order with billedCents and leftToBillCents, and the invoice of each issued Draw. An invoice status of missing can be finished with draws.finish_invoice. A job whose estimate is not accepted is refused with estimate_not_accepted.',
+    'Read the Draw book, its revision, the job summary (contractCents, billedCents and leftCents), the Contingency balance, each change order with billedCents and leftToBillCents, and the invoice of each issued Draw. An invoice status of missing can be finished with draws.finish_invoice. A job whose estimate is not accepted is refused with estimate_not_accepted.',
     "Draws (with each issued Draw's invoice number and status); Billing: Reopen Draw N reads its revision",
     {},
     (record, _input, context) => ({
       book: bookWithPricing(record.book),
+      summary: drawJobSummary(record.book),
       changeOrders: readChangeOrders(record.book),
       contingency: contingencyLedger(record.book),
       unresolved: unresolvedBills(record.book),
@@ -1084,16 +1086,18 @@ export const drawsOperations: readonly OperationDefinition[] = [
   readOperation(
     'draws.get_draw',
     'Read one Draw',
-    'Read one Draw with Draw Helper rows, totals, anything blocking issue, its invoice (invoiceId, number, status, replacedByNumber) and the invoices of earlier issues voided before a reopen.',
+    'Read one Draw with Final and Difference on each Draw Helper row, whole-job Approved, Final, Difference and Left, the Draw totals, anything blocking issue, its invoice (invoiceId, number, status, replacedByNumber) and the invoices of earlier issues voided before a reopen.',
     'Draws sheet and the Draw Helper pane',
     { drawId: drawIdField },
     (record, input, context) => {
       const drawId = input.drawId as string;
       const draw = findDraw(record.book, drawId);
+      const rows = drawHelperRows(record.book, drawId);
       return {
         draw,
         ...drawInvoiceFactsFor(context.billing as BillingStore, draw),
-        helperRows: drawHelperRows(record.book, drawId),
+        helperRows: rows.map((row) => ({ ...row, ...lineFinish(row) })),
+        wholeJob: wholeJobFigures(record.book, rows),
         totals: drawTotals(record.book, drawId),
         blockers: issueBlockers(record.book, drawId),
         contingency: contingencyLedger(record.book),

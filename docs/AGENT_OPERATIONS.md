@@ -218,8 +218,8 @@ A job whose Draws have been opened can reopen from its device copy while the loc
 | `draws.finish_invoice` | write | Draws: Finish the invoice after an incomplete issue | `POST /api/operations/draws.finish_invoice` (the app) | `projects draws.finish_invoice` | `draws_finish_invoice` |
 | `draws.issue_draw` | write | Draws: Issue Draw… in the header line, then Bill to and Issue Draw in the inline confirmation. A Final confirmation names the final waiver. | `POST /api/operations/draws.issue_draw` (the app) | `projects draws.issue_draw` | `draws_issue_draw` |
 | `draws.reopen_draw` | write | Draws: void invoice banner, Reopen Draw…, then Reopen Draw; a void Draw invoice in Billing: Reopen Draw N | `POST /api/operations/draws.reopen_draw` | `projects draws.reopen_draw` | `draws_reopen_draw` |
-| `draws.get_book` | read | Draws (with each issued Draw's invoice number and status); Billing: Reopen Draw N reads its revision | `POST /api/operations/draws.get_book` (the app) | `projects draws.get_book` | `draws_get_book` |
-| `draws.get_draw` | read | Draws sheet and the Draw Helper pane | `POST /api/operations/draws.get_draw` | `projects draws.get_draw` | `draws_get_draw` |
+| `draws.get_book` | read | Draws and its header figures, `summary { contractCents, billedCents, leftCents }`; Billing: Reopen Draw N reads its revision | `POST /api/operations/draws.get_book` (the app) | `projects draws.get_book` | `draws_get_book` |
+| `draws.get_draw` | read | Draws sheet and Draw Helper; `finalCents` and `differenceCents` per helper row, and `wholeJob { approvedCents, finalCents, differenceCents, leftCents }` | `POST /api/operations/draws.get_draw` | `projects draws.get_draw` | `draws_get_draw` |
 | `draws.reprint_packet` | read | Draws: an issued Draw's Invoice in the header line (its packet under the face) | `POST /api/operations/draws.reprint_packet` | `projects draws.reprint_packet` | `draws_reprint_packet` |
 | `draws.suggest_bill_matches` | read | Vendor bills: Review matches | `POST /api/operations/draws.suggest_bill_matches` | `projects draws.suggest_bill_matches` | `draws_suggest_bill_matches` |
 | `draws.lookup_bills` | read | Vendor bills: Invoice lookup | `POST /api/operations/draws.lookup_bills` | `projects draws.lookup_bills` | `draws_lookup_bills` |
@@ -300,7 +300,7 @@ In the app, Billing is reached from the navigation on every screen (the sidebar 
 | Catalog name | Access | App action | HTTP route | CLI | MCP tool |
 | --- | --- | --- | --- | --- | --- |
 | `contract.read` | read | Preview, Contract: signing status | `POST /api/operations/contract.read` | `projects contract.read` | `contract_read` |
-| `contract.record_signed` | write | Preview, Contract: Record signed… and confirm | `POST /api/operations/contract.record_signed` | `projects contract.record_signed` | `contract_record_signed` |
+| `contract.record_signed` | write | Preview, Contract: Record signed opens one dialog for the signer, the date and an optional copy, and submits only while the paper shows that acceptance | `POST /api/operations/contract.record_signed` | `projects contract.record_signed` | `contract_record_signed` |
 | `contract.attach_signed_copy` | write | Preview, Contract: Attach signed copy | `POST /api/operations/contract.attach_signed_copy` | `projects contract.attach_signed_copy --file <path>` | `contract_attach_signed_copy` |
 | `contract.read_signed_copy` | read | Preview, Contract: Open | `POST /api/operations/contract.read_signed_copy` | `projects contract.read_signed_copy` | `contract_read_signed_copy` |
 | `contract.void_signing` | write, destructive | Preview, Contract: Void signing… and confirm with a reason | `POST /api/operations/contract.void_signing` | `projects contract.void_signing` | `contract_void_signing` |
@@ -337,12 +337,12 @@ Future issued papers save the returned kept-file reference alongside the frozen 
 
 ## Parity checklist: Theme
 
-Appearance is shared by the install. Read `theme.list` for the current choice, available themes and the revision. Give that revision and a request ID to `theme.choose`. An omitted theme keeps the current theme. The app reads the installed choice again on load and when brought to the front.
+Appearance is shared by the install. Read `theme.list` for the current choice, revision, and the eight starters' IDs, names and sources in picker order. Give that revision, a request ID and the mode to `theme.choose`. Omit the theme to keep the current starter, or send the mode you read when changing only the starter. The app reads the installed choice again on load and when brought to the front.
 
 | Catalog name | Access | App action | HTTP route | CLI | MCP tool |
 | --- | --- | --- | --- | --- | --- |
 | `theme.list` | read | Settings: Appearance | `POST /api/operations/theme.list` | `projects theme.list` | `theme_list` |
-| `theme.choose` | write | Settings: Appearance, Light or dark | `POST /api/operations/theme.choose` | `projects theme.choose` | `theme_choose` |
+| `theme.choose` | write | Settings: Appearance, Mode or Theme | `POST /api/operations/theme.choose` | `projects theme.choose` | `theme_choose` |
 
 ## Parity checklist: Shell
 

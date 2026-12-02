@@ -1,9 +1,10 @@
+import { themePresets } from '../src/theme/presets.js';
 import { themeModes, type ThemeMode } from '../src/theme/theme.js';
 import { baseRevisionField, OperationFailure, requestHash, requestIdField, type Workflow } from './catalog.ts';
 import { createThemeStore } from './theme-store.ts';
 
-const themes = [{ id: 'github', name: 'GitHub' }];
-const app = 'Settings → Appearance → Light or dark';
+const themes = themePresets.map(({ id, name, source }) => ({ id, name, source }));
+const app = 'Settings → Appearance';
 
 export const themeWorkflow: Workflow = {
   name: 'theme',
@@ -21,7 +22,7 @@ export const themeWorkflow: Workflow = {
     },
     {
       name: 'theme.choose', tool: 'theme_choose', title: 'Choose appearance',
-      description: 'Set the installed appearance to follow the device, always use light or always use dark.',
+      description: 'Choose an installed starter and set its mode to System, Light or Dark.',
       access: 'write', revisioned: true, idempotent: true, destructive: false, subject: 'appearance',
       app, appRoutes: [],
       input: {

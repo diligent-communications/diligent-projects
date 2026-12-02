@@ -4,8 +4,9 @@ import type { SheetRow } from '../grid/SheetGrid.tsx';
 import { activeChangeOrderConfirmation, contingencyFormPending, newRequestId, ownValue, withOwnValue, type ContingencyForm, type BillDocumentBytes, type ChangeOrderConfirmation } from './client.ts';
 import type { DrawCommand } from './commands.ts';
 import { readChosenFile, showDocument, type DocumentStore } from './draws-documents.ts';
-import { lineKey, type DrawSheetRow } from './draws-sheet.ts';
+import { drawColumnKey, lineKey, type DrawSheetRow } from './draws-sheet.ts';
 import { Money } from './DrawHelperPanel.tsx';
+import { drawAmountCells, ReadOnlyDrawAmount } from './DrawsSheet.tsx';
 import { errorMessage, formatMoney, localBusinessDate, maxCostCodeLength, messageForCode, parseMoney, type ChangeOrder, type DrawLine } from './model.ts';
 import { billFileAccept, readBillDocumentView } from './vendor-bills.ts';
 import { ApproveChangeOrderDialog } from './ApproveChangeOrderDialog.tsx';
@@ -48,7 +49,7 @@ export function changeOrderMessageRow(key: string, controls: Pick<Controls, 'err
   }] : [];
 }
 
-export function changeOrderSheetRows(row: DrawSheetRow, controls: Controls, busy: boolean, open: (key: string) => void): SheetRow[] | null {
+export function changeOrderSheetRows(row: DrawSheetRow, controls: Controls, busy: boolean, open: (key: string) => void, drawId: string, drawIds: Iterable<string>): SheetRow[] | null {
   if (row.kind === 'change-order-draft') return [{
     key: row.key,
     className: row.className,
@@ -59,6 +60,9 @@ export function changeOrderSheetRows(row: DrawSheetRow, controls: Controls, busy
         <span className="row-narrow">Draft</span>
       </div>,
       approved: <div className="cell cell-money"><Money cents={row.order.amountCents} /></div>,
+      ...drawAmountCells(drawIds, () => <ReadOnlyDrawAmount cents={0} />),
+      final: <div className="cell cell-money"><Money cents={null} /></div>,
+      difference: <div className="cell cell-money"><Money cents={null} /></div>,
       status: <div className="cell cell-text">Draft</div>,
     },
     fallback: <><span>{row.order.description}</span><span>Draft</span></>,
@@ -87,7 +91,7 @@ export function changeOrderSheetRows(row: DrawSheetRow, controls: Controls, busy
         </span>
         <span className="row-narrow">{button}</span>
       </div>,
-      thisDraw: <div className="cell cell-money cell-side">
+      [drawColumnKey(drawId)]: <div className="cell cell-money cell-side">
         <span className="cell-edit" data-cell-state={inputState}>
           <input aria-label="New change order amount" placeholder="Amount" inputMode="decimal" value={form.amount} disabled={disabled}
             onChange={(event) => edit('amount', event.target.value)} onKeyDown={onKeyDown} />

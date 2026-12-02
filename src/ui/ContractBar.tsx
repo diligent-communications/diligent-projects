@@ -1,8 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { showDocument } from '../draws/draws-documents';
 import { readBillDocumentView } from '../draws/vendor-bills';
 import { removeStatusItem, setStatusItem } from '../shell/status';
-import { changeContract, readContractStanding, readSignedCopy, type ContractStanding } from './contract-transport';
+import { changeContract, readContractStanding, readRecordAcceptance, readSignedCopy, type ContractStanding, type RecordAcceptance } from './contract-transport';
+import { RecordSignedDialog, type UnconfirmedSigning } from './RecordSignedDialog';
+import type { RecordDraft, ShownPaper } from './record-signed-state';
 
 export function contractBarState(standing: ContractStanding) {
   const { status, signings, acceptedRevision, packetDigest } = standing.data;
@@ -40,18 +42,21 @@ export function activeContractConfirmation(confirm: Confirmation | null, current
   return (confirm.kind === 'record' ? state.action === 'record' : Boolean(state.signing)) ? confirm : null;
 }
 
-export function ContractBar({ jobId, refreshKey, locked, acceptedRevision }: {
+export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, paper, draft, setDraft }: {
   jobId: string; refreshKey: number; locked: boolean | null; acceptedRevision: number | null;
+  paper: ShownPaper | null;
+  draft: RecordDraft | null;
+  setDraft: Dispatch<SetStateAction<RecordDraft | null>>;
 }) {
   const [read, setRead] = useState<{ key: number; standing: ContractStanding | null } | null>(null);
   const [reload, setReload] = useState(0);
   const [confirm, setConfirm] = useState<Confirmation | null>(null);
-  const [signedBy, setSignedBy] = useState('');
-  const [signedOn, setSignedOn] = useState('');
-  const [file, setFile] = useState<File>();
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState('');
+  const [recording, setRecording] = useState<RecordAcceptance | null>(null);
+  const unconfirmed = useRef<UnconfirmedSigning | undefined>(undefined);
+  const opener = useRef<HTMLButtonElement>(null);
   const alive = useRef(false);
   const working = useRef(false);
 
@@ -67,9 +72,14 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision }: {
       const standing = result.ok ? result.value : null;
       setRead({ key: refreshKey, standing });
       setConfirm((opened) => activeContractConfirmation(opened, standing));
+      const attempt = unconfirmed.current;
+      if (attempt && standing?.data.signings.some((signing) => signing.requestId === attempt.requestId)) {
+        unconfirmed.current = undefined;
+        setDraft((held) => held === attempt.draft ? null : held);
+      }
     });
     return () => { live = false; };
-  }, [jobId, refreshKey, reload]);
+  }, [jobId, refreshKey, reload, setDraft]);
 
   useEffect(() => {
     if (problem) {
@@ -83,16 +93,30 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision }: {
   const current = locked && saved?.jobId === jobId && saved.data.acceptedRevision === acceptedRevision ? saved : null;
   const state = current ? contractBarState(current) : null;
   const form = activeContractConfirmation(confirm, current);
-  const confirmLabel = form?.kind === 'void' ? 'Void signing' : 'Record signed';
 
-  function openConfirm(kind: Confirmation['kind']) {
+  function openVoid() {
     if (!current) return;
-    setSignedBy('');
-    setSignedOn('');
-    setFile(undefined);
     setReason('');
     setProblem('');
-    setConfirm({ kind, standing: current });
+    setConfirm({ kind: 'void', standing: current });
+  }
+
+  async function openRecord() {
+    if (state?.action !== 'record' || recording || working.current) return;
+    working.current = true;
+    setBusy(true);
+    setProblem('');
+    const result = await readRecordAcceptance(jobId);
+    if (!alive.current) return;
+    working.current = false;
+    setBusy(false);
+    if (result.ok) setRecording(result.value);
+    else setProblem(result.message);
+  }
+
+  function refreshStanding() {
+    setRead(null);
+    setReload((count) => count + 1);
   }
 
   async function save(change: Parameters<typeof changeContract>[1], target: ContractStanding | undefined) {
@@ -106,8 +130,7 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision }: {
     setBusy(false);
     setConfirm(null);
     if (!result.ok) setProblem(result.message);
-    setRead(null);
-    setReload((count) => count + 1);
+    refreshStanding();
   }
 
   async function openCopy() {
@@ -134,7 +157,7 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision }: {
       <div className="contract-bar-row">
         <span className="status-word" role="status">{label}</span>
         <div className="contract-bar-actions">
-          {state?.action === 'record' && <button type="button" className="button" disabled={busy || !!form} onClick={() => openConfirm('record')}>Record signed…</button>}
+          {state?.action === 'record' && <button ref={opener} type="button" className="button" disabled={busy || !!form} onClick={() => void openRecord()}>Record signed</button>}
           {state?.action === 'attach' && <label className="button contract-file-action">
             Attach signed copy
             <input type="file" aria-label="Attach signed copy" disabled={busy || !!form} onChange={(event) => {
@@ -144,23 +167,26 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision }: {
             }} />
           </label>}
           {state?.action === 'open' && <button type="button" className="button" disabled={busy || !!form} onClick={() => void openCopy()}>Open</button>}
-          {state?.signing && <button type="button" className="button" disabled={busy || !!form} onClick={() => openConfirm('void')}>Void signing…</button>}
+          {state?.signing && <button type="button" className="button" disabled={busy || !!form} onClick={openVoid}>Void signing…</button>}
         </div>
       </div>
-      {form && (
-        <div className="confirm-panel" role="group" aria-label={confirmLabel}>
-          {form.kind === 'record' ? <>
-            <label>Signed by<input className="input" value={signedBy} maxLength={200} onChange={(event) => setSignedBy(event.target.value)} /></label>
-            <label>Signed on<input className="input" type="date" value={signedOn} onChange={(event) => setSignedOn(event.target.value)} /></label>
-            <label>Signed copy (optional)<input className="input" type="file" onChange={(event) => setFile(event.target.files?.[0])} /></label>
-          </> : <label>Reason<input className="input" value={reason} maxLength={300} onChange={(event) => setReason(event.target.value)} /></label>}
-          <button type="button" className="button" disabled={busy || (form.kind === 'record' ? !signedBy.trim() || !signedOn : !reason.trim())}
-            onClick={() => void save(form.kind === 'record' ? { kind: 'record', signedBy, signedOn, file } : { kind: 'void', reason }, form.standing)}>
-            {confirmLabel}
+      {form?.kind === 'void' && (
+        <div className="confirm-panel" role="group" aria-label="Void signing">
+          <label>Reason<input className="input" value={reason} maxLength={300} onChange={(event) => setReason(event.target.value)} /></label>
+          <button type="button" className="button" disabled={busy || !reason.trim()} onClick={() => void save({ kind: 'void', reason }, form.standing)}>
+            Void signing
           </button>
           <button type="button" className="button" disabled={busy} onClick={() => setConfirm(null)}>Cancel</button>
         </div>
       )}
+      {recording && <RecordSignedDialog acceptance={recording} paper={paper} initialDraft={draft} returnFocusRef={opener} onDraftChange={setDraft} onClose={(attempt) => {
+        if (attempt) unconfirmed.current = attempt;
+        setRecording(null);
+        refreshStanding();
+      }} onRecorded={(signed, closed) => {
+        setDraft((held) => held === signed ? null : held);
+        if (closed && alive.current) refreshStanding();
+      }} />}
     </section>
   );
 }
