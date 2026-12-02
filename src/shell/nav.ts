@@ -6,9 +6,10 @@
  * - An open job shows a way back to Jobs and its name in the header line, then its parts as tabs under it: Job,
  *   Estimate, Preview, Schedule (with its count still to confirm) and Draws. A tab that cannot open yet is muted.
  */
+import { settingsHref, settingsModel, type SettingsAvailability } from '../settings/sections.ts';
 import { jobHref, type Route } from './routes.ts';
 
-export type NavIcon = 'jobs' | 'job' | 'estimate' | 'preview' | 'schedule' | 'draws' | 'invoices' | 'customers' | 'settings' | 'back' | 'close' | 'more';
+export type NavIcon = 'jobs' | 'job' | 'estimate' | 'preview' | 'schedule' | 'draws' | 'invoices' | 'customers' | 'settings' | 'back' | 'close' | 'more' | 'business' | 'appearance' | 'forward';
 
 export type NavEntry = {
   key: string;
@@ -32,9 +33,9 @@ export type JobStage = {
 };
 
 export type NavModel = {
-  /** The four places: the sidebar from 1000 px wide, the bar along the top below that. */
   sections: NavSection[];
   foot: NavEntry[];
+  back: NavEntry | null;
   /** The open job's tabs, or null outside a job. */
   jobTabs: NavEntry[] | null;
 };
@@ -57,7 +58,18 @@ export function jobTabs(route: Route, jobId: string, stage: JobStage): NavEntry[
   ];
 }
 
-export function navModel(route: Route, jobId: string, stage: JobStage, jobCount: number): NavModel {
+export function navModel(route: Route, jobId: string, stage: JobStage, jobCount: number,
+  settings?: SettingsAvailability & { backHref?: string }): NavModel {
+  const foot: NavEntry[] = [{ key: 'settings', label: 'Settings', icon: 'settings', href: settingsHref(), current: route.name === 'settings' }];
+  if (route.name === 'settings') {
+    const model = settingsModel(route.section, settings);
+    return {
+      sections: [{ heading: null, entries: model.sections.map(({ id, label, icon, href, current }) => ({ key: id, label, icon, href, current })) }],
+      foot,
+      back: { key: 'back-to-app', label: 'Back to app', icon: 'back', href: settings?.backHref ?? '#/', current: false },
+      jobTabs: null,
+    };
+  }
   const billing = route.name === 'billing' ? route.view.name : null;
   const inJob = jobPart(route) !== null;
   return {
@@ -71,7 +83,8 @@ export function navModel(route: Route, jobId: string, stage: JobStage, jobCount:
         ],
       },
     ],
-    foot: [{ key: 'settings', label: 'Settings', icon: 'settings', href: '#/billing/settings', current: billing === 'settings' }],
+    foot,
+    back: null,
     jobTabs: inJob ? jobTabs(route, jobId, stage) : null,
   };
 }
@@ -81,6 +94,7 @@ export function areaTitle(route: Route): string {
   switch (route.name) {
     case 'home': return 'Jobs';
     case 'billing': return 'Billing';
+    case 'settings': return 'Settings';
     default: return 'Job';
   }
 }

@@ -21,6 +21,7 @@ import { PreviewScreen } from './PreviewScreen';
 import { jobColumns, jobNarrow, jobRows } from './jobs-list';
 import { SheetGrid } from '../grid/SheetGrid';
 import { BillingRoute } from '../billing/BillingRoute';
+import { SettingsPage } from '../settings/SettingsPage';
 import { useDocumentTitle } from './document-title';
 import { AppShell } from '../shell/AppShell';
 import { areaTitle } from '../shell/nav';
@@ -38,6 +39,7 @@ const routeTitles: Record<Route['name'], string> = {
   schedule: 'Schedule',
   draws: 'Draws',
   billing: 'Billing',
+  settings: 'Settings',
 };
 
 function emptyRecord(jobId: string, writerId: string): LocalRecord {
@@ -85,8 +87,9 @@ function documentPlace(record: LocalRecord, documentId: string) {
 export function JobApp() {
   const [route, setRoute] = useState(() => routeFromHash(window.location.hash));
   const activeJob = 'jobId' in route ? route.jobId : null;
-  // Billing lives outside the job routes. Settings uses the job the person came from.
+  // Settings uses the job the person came from, and returns to the exact screen.
   const [settingsJobId, setSettingsJobId] = useState(activeJob);
+  const settingsBackHref = useRef<string>(window.history.state?.projectsSettingsBack ?? '#/');
   const [settingsLockReads, setSettingsLockReads] = useState(0);
   const [writerId] = useState(() => `tab-${crypto.randomUUID()}`);
   const [sessions, setSessions] = useState(() => new Map<string, LocalRecord | null>(activeJob ? [[activeJob, null]] : []));
@@ -102,8 +105,15 @@ export function JobApp() {
   useDocumentTitle(activeJob ? `${routeTitles[route.name]} ${activeJob}` : routeTitles[route.name], 0);
 
   useEffect(() => {
-    const onHash = () => {
+    const onHash = (event: HashChangeEvent) => {
       const next = routeFromHash(window.location.hash);
+      if (next.name === 'settings') {
+        const previousHref = new URL(event.oldURL).hash || '#/';
+        const backHref = window.history.state?.projectsSettingsBack
+          ?? (routeFromHash(previousHref).name === 'settings' ? settingsBackHref.current : previousHref);
+        settingsBackHref.current = backHref;
+        window.history.replaceState({ ...window.history.state, projectsSettingsBack: backHref }, '');
+      }
       if ('jobId' in next) {
         setSessions((current) => current.has(next.jobId) ? current : new Map(current).set(next.jobId, null));
         setSettingsJobId(next.jobId);
@@ -167,7 +177,7 @@ export function JobApp() {
   const jobs = visibleJobs(savedJobs ?? [], local.values());
   const allJobs = jobs.length;
   const rootStage = { hasEstimate: false, accepted: false };
-  const settingsOpen = route.name === 'billing' && route.view.name === 'settings';
+  const settingsOpen = route.name === 'settings';
   const settingsJob = settingsJobId ? local.get(settingsJobId) : undefined;
   const settingsLock = useEstimateLock(settingsJobId, settingsOpen ? 'settings' : undefined, settingsJob, settingsLockReads);
 
@@ -187,13 +197,16 @@ export function JobApp() {
       {route.name === 'billing' ? (
         <AppShell route={route} jobId="" stage={rootStage} jobCount={allJobs} title={null}>
           <div className="estimate-app billing-shell">
-            <BillingRoute view={route.view} jobIds={(savedJobs ?? []).map((job) => job.jobId)} jobSettings={
-              settingsJobId && settingsLock && settingsLock.history.length > 0 ? (
-                <EstimateUnlockSettings key={settingsJobId} jobId={settingsJobId} lock={settingsLock} onChange={() => setSettingsLockReads((count) => count + 1)} />
-              ) : undefined
-            } />
+            <BillingRoute view={route.view} jobIds={(savedJobs ?? []).map((job) => job.jobId)} />
           </div>
         </AppShell>
+      ) : null}
+      {route.name === 'settings' ? (
+        <SettingsPage route={route} backHref={settingsBackHref.current} jobCount={allJobs} estimateSettings={
+          settingsJobId && settingsLock && settingsLock.history.length > 0 ? (
+            <EstimateUnlockSettings key={settingsJobId} jobId={settingsJobId} lock={settingsLock} onChange={() => setSettingsLockReads((count) => count + 1)} />
+          ) : undefined
+        } />
       ) : null}
       {route.name === 'home' ? (
         <AppShell route={route} jobId="" stage={rootStage} jobCount={allJobs} title={areaTitle(route)}

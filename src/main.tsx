@@ -12,6 +12,7 @@ import { JobApp } from './ui/JobApp';
 import { startDeviceEdits } from './offline/device-edits-bridge';
 import './ui/job.css';
 import './billing/billing.css';
+import './design/settings.css';
 
 if (import.meta.env.PROD && 'serviceWorker' in navigator) {
   void navigator.serviceWorker.register('/sw.js');

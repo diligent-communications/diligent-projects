@@ -1,16 +1,17 @@
 /**
- * The app's routes. Every address stays as it was: `#/`, `#/job/<jobId>` and its parts, and `#/billing/...`.
+ * The app's routes: Jobs and its parts, Billing, and Settings (including its old Billing address).
  * Pure, so the shell's navigation can be tested without a browser.
  */
 
-export type BillingView = { name: 'invoices' } | { name: 'invoice'; invoiceId: string } | { name: 'customers' } | { name: 'settings' };
+export type BillingView = { name: 'invoices' } | { name: 'invoice'; invoiceId: string } | { name: 'customers' };
+export type SettingsRoute = { name: 'settings'; section: string | null };
 
 export type JobRoute = { jobId: string } & (
   | { name: 'job' | 'estimate' | 'preview' | 'schedule' }
   | { name: 'draws'; drawId: string | null }
 );
 
-export type Route = JobRoute | { name: 'home' } | { name: 'billing'; view: BillingView };
+export type Route = JobRoute | SettingsRoute | { name: 'home' } | { name: 'billing'; view: BillingView };
 
 function decodePart(part: string | undefined) {
   if (!part) return null;
@@ -23,17 +24,18 @@ function decodePart(part: string | undefined) {
 
 /** The Billing view for hash parts after "billing", or null when the hash is not a Billing route. */
 export function billingViewFromParts(parts: readonly string[]): BillingView | null {
-  if (parts[0] !== 'billing') return null;
+  if (parts[0] !== 'billing' || parts[1] === 'settings') return null;
   const invoiceId = parts[1] === 'invoice' ? decodePart(parts[2]) : null;
   if (invoiceId) return { name: 'invoice', invoiceId };
   if (parts[1] === 'customers') return { name: 'customers' };
-  if (parts[1] === 'settings') return { name: 'settings' };
   return { name: 'invoices' };
 }
 
 /** The hash identifies the job on every job screen. */
 export function routeFromHash(hash: string): Route {
   const parts = hash.replace(/^#/, '').split('/').filter(Boolean);
+  if (parts[0] === 'settings') return { name: 'settings', section: parts[1] ? decodePart(parts[1]) ?? parts[1] : null };
+  if (parts[0] === 'billing' && parts[1] === 'settings') return { name: 'settings', section: null };
   const billing = billingViewFromParts(parts);
   if (billing) return { name: 'billing', view: billing };
   const jobId = parts[0] === 'job' ? decodePart(parts[1]) : null;

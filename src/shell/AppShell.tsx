@@ -7,6 +7,7 @@
  */
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { settingsHref, type SettingsAvailability } from '../settings/sections.ts';
 import { HelperContents, HelperSlotContext } from './HelperPane.tsx';
 import { Icon } from './icons.tsx';
 import { navModel, type JobStage, type NavEntry } from './nav.ts';
@@ -19,7 +20,7 @@ const HeadSlot = createContext<HTMLElement | null>(null);
 const JobFacts = createContext<ReactNode>(null);
 const shellStorage = () => window.localStorage;
 
-export function AppShell({ route, jobId, customer, stage, jobCount, title, meta, actions, children }: {
+export function AppShell({ route, jobId, customer, stage, jobCount, title, meta, actions, children, settings }: {
   route: Route;
   jobId: string;
   /** The open job's customer, shown beside its ID in the header line. */
@@ -31,9 +32,10 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
   meta?: ReactNode;
   actions?: ReactNode;
   children: ReactNode;
+  settings?: SettingsAvailability & { backHref?: string };
 }) {
   const counts = useTabCounts();
-  const nav = navModel(route, jobId, { ...stage, toConfirm: stage.toConfirm ?? counts[`schedule:${jobId}`] ?? null }, jobCount);
+  const nav = navModel(route, jobId, { ...stage, toConfirm: stage.toConfirm ?? counts[`schedule:${jobId}`] ?? null }, jobCount, settings);
   const [slot, setSlot] = useState<HTMLElement | null>(null);
   const [pane, setPane] = useState<HTMLElement | null>(null);
   const [paneRequested, requestPane] = useState(false);
@@ -126,34 +128,51 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
       {customer ? <span className="view-job-customer">{customer}</span> : null}
     </>
   ) : null;
+  const settingsIndex = route.name === 'settings' && route.section === null;
+  const toggle = (
+    <button type="button" className="button button-plain sidebar-toggle" aria-controls="projects-main-navigation" aria-expanded={!layout.collapsed} aria-label={layout.collapsed ? 'Expand sidebar' : 'Collapse sidebar'} onClick={toggleSidebar}>
+      <Icon name="back" />
+      <span className="sidebar-tooltip" aria-hidden="true">{layout.collapsed ? 'Expand sidebar' : 'Collapse sidebar'}</span>
+    </button>
+  );
   return (
     <HeadSlot.Provider value={slot}>
      <JobFacts.Provider value={jobFacts}>
       <HelperSlotContext.Provider value={helper}>
-        <div className="app-shell" ref={frame} data-route={route.name} data-helper={paneOpen ? 'open' : undefined} data-sidebar={layout.collapsed ? 'rail' : undefined}>
+        <div className="app-shell" ref={frame} data-route={route.name} data-helper={paneOpen ? 'open' : undefined} data-sidebar={layout.collapsed ? 'rail' : undefined}
+          data-settings-index={settingsIndex || undefined}>
           <header className="bar">
             <div className="sidebar-brand">
-              <a className="home" href="#/"><span className="home-mark" aria-hidden="true">P</span>Projects</a>
-              <button type="button" className="button button-plain sidebar-toggle" aria-controls="projects-main-navigation" aria-expanded={!layout.collapsed} aria-label={layout.collapsed ? 'Expand sidebar' : 'Collapse sidebar'} onClick={toggleSidebar}>
-                <Icon name="back" />
-                <span className="sidebar-tooltip" aria-hidden="true">{layout.collapsed ? 'Expand sidebar' : 'Collapse sidebar'}</span>
-              </button>
+              {nav.back ? <NavLink entry={nav.back} className="nav-link settings-back" />
+                : <a className="home" href="#/"><span className="home-mark" aria-hidden="true">P</span>Projects</a>}
+              {nav.back && layout.collapsed ? null : toggle}
             </div>
-            <nav className="nav" aria-label="Main" id="projects-main-navigation">
+            <nav className="nav" aria-label={nav.back ? 'Settings sections' : 'Main'} id="projects-main-navigation">
               {nav.sections.map((section) => (
                 <div className="nav-section" key={section.heading ?? 'top'}>
                   {section.heading ? <p className="nav-head" aria-hidden="true">{section.heading}</p> : null}
                   {section.entries.map((entry) => <NavLink key={entry.key} entry={entry} className="nav-link" />)}
                 </div>
               ))}
-              <div className="nav-section nav-foot">
-                {nav.foot.map((entry) => <NavLink key={entry.key} entry={entry} className="nav-link" />)}
-              </div>
+              {nav.back ? layout.collapsed && <div className="nav-section nav-foot">{toggle}</div>
+                : <div className="nav-section nav-foot">
+                  {nav.foot.map((entry) => <NavLink key={entry.key} entry={entry} className="nav-link" />)}
+                </div>}
             </nav>
             {resizeHandle('sidebar')}
           </header>
           <main className="app-main">
-            {title === null ? (
+            {nav.back ? (
+              <header className="view-head settings-head">
+                <span className="settings-path" aria-hidden="true">Settings <span>/</span></span>
+                <a className="settings-mobile-back" href={settingsIndex ? nav.back.href ?? '#/' : settingsHref()}
+                  aria-label={settingsIndex ? nav.back.label : undefined}>
+                  <Icon name="back" />
+                  {settingsIndex ? null : 'Settings'}
+                </a>
+                <h1><span className="settings-index-title">Settings</span><span className="settings-path-title">{title}</span></h1>
+              </header>
+            ) : title === null ? (
               <header className="view-head">
                 {back}
                 <div className="view-head-slot" ref={setSlot} />
@@ -189,7 +208,7 @@ function NavLink({ entry, className }: { entry: NavEntry; className: string }) {
       <Icon name={entry.icon} />
       <span className="nav-name">{entry.label}</span>
       {entry.count != null ? <span className="count">{entry.count}</span> : null}
-      {className === 'nav-link' ? <span className="sidebar-tooltip" aria-hidden="true">{entry.label}</span> : null}
+      {className.startsWith('nav-link') ? <span className="sidebar-tooltip" aria-hidden="true">{entry.label}</span> : null}
     </>
   );
   if (entry.href === null) {

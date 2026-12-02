@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { BillingHeader } from './BillingChrome.tsx';
 import { nextNumberPreview } from './display.ts';
 import { readBilling, type BillingWriter, type SettingsView } from './http-transport.ts';
 import { contractSignerLimit } from './contract-wording.ts';
@@ -7,21 +6,28 @@ import { limits, prefixPattern } from './model.ts';
 import { waiverSignerLimit } from './waiver.ts';
 import { ReadGate, useBillingRead } from './ReadGate.tsx';
 import { DocumentsSettings } from './DocumentsSettings.tsx';
-import { useDocumentTitle } from '../ui/document-title.ts';
+import type { SettingsRowId, SettingsSection } from '../settings/sections.ts';
 import { removeStatusItem, setStatusItem } from '../shell/status.ts';
 import { SettingsRow } from '../shell/SettingsRow.tsx';
 
-export function SettingsScreen({ send, children }: { send: BillingWriter; children?: ReactNode }) {
-  const title = children ? 'Settings' : 'Billing settings';
-  useDocumentTitle(title, 1);
+export function BillingSettings({ send, section }: { send: BillingWriter; section: BillingSection | null }) {
   const { state, reload } = useBillingRead(() => readBilling<SettingsView>('get_settings'), []);
   return (
-    <section className="billing-page" aria-label={title}>
-      <BillingHeader title={title} current="settings" />
-      {children}
+    <div className="settings-form" hidden={section === null}>
       <ReadGate state={state} onRetry={reload} what="the settings" loading="Loading settings…">
-        {(settings) => <SettingsForm settings={settings} send={send} />}
+        {(settings) => <SettingsForm settings={settings} send={send} section={section} />}
       </ReadGate>
+    </div>
+  );
+}
+
+type BillingSection = Extract<SettingsSection, { id: 'business' | 'invoices' | 'documents' }>;
+
+export function SettingsGroup({ group, children }: { group: SettingsSection['groups'][number]; children: ReactNode }) {
+  return (
+    <section className="settings-group" data-settings-group={group.id} aria-label={group.title}>
+      <h3>{group.title}</h3>
+      <div className="settings-block">{children}</div>
     </section>
   );
 }
@@ -52,26 +58,18 @@ type Row = {
   inputMode?: 'numeric' | 'tel' | 'email';
 };
 
-const sections: { title: string; rows: Row[] }[] = [
-  { title: 'Invoice numbers', rows: [
+const fieldRows: Partial<Record<BillingSection['groups'][number]['rows'][number], Row>> = Object.fromEntries(([
     { id: 'prefix', title: 'Invoice prefix', description: 'Goes in front of every invoice number.', field: ['prefix'], maxLength: 12 },
     { id: 'nextNumber', title: 'Next number', description: 'The next invoice takes this number. It only moves up.', field: ['nextNumber'], inputMode: 'numeric' },
-  ] },
-  { title: 'Printed on invoices', rows: [
     { id: 'business-name', title: 'Business name', description: 'Printed at the top of invoices, proposals and contracts.', field: ['business', 'name'], maxLength: limits.businessName },
     { id: 'business-address', title: 'Address', description: 'Printed under the business name.', field: ['business', 'address'], maxLength: limits.businessAddress },
     { id: 'business-phone', title: 'Phone', description: 'Printed with the address.', field: ['business', 'phone'], maxLength: limits.phone, inputMode: 'tel' },
     { id: 'business-email', title: 'Email', description: 'Printed with the address.', field: ['business', 'email'], maxLength: limits.email, inputMode: 'email' },
-  ] },
-  { title: 'Lien waivers', rows: [
     { id: 'signer-name', title: 'Waiver signer name', description: 'Printed on the signature line of every waiver.', field: ['waivers', 'signerName'], maxLength: waiverSignerLimit },
     { id: 'signer-title', title: 'Waiver signer title', description: "Printed under the waiver signer's name.", field: ['waivers', 'signerTitle'], maxLength: waiverSignerLimit },
-  ] },
-  { title: 'Contract', rows: [
     { id: 'contract-signer-name', title: 'Contract signer name', description: "Printed on the contractor's signature line.", field: ['contract', 'signerName'], maxLength: contractSignerLimit },
     { id: 'contract-signer-title', title: 'Contract signer title', description: "Printed under the contract signer's name.", field: ['contract', 'signerTitle'], maxLength: contractSignerLimit },
-  ] },
-];
+] satisfies Row[]).map((row) => [row.id, row]));
 
 function rowValue(settings: SettingsView, field: Field): string {
   switch (field[0]) {
@@ -96,7 +94,7 @@ export function rowPatch([group, key]: Field, text: string) {
 
 type Edit = { text?: string; state?: 'saving' | 'saved' | 'refused'; error?: string; stale?: boolean };
 
-export function SettingsForm({ settings, send }: { settings: SettingsView; send: BillingWriter }) {
+export function SettingsForm({ settings, send, section }: { settings: SettingsView; send: BillingWriter; section: BillingSection | null }) {
   const latest = useRef(settings);
   const queue = useRef(Promise.resolve());
   const pending = useRef(new Set<string>());
@@ -215,23 +213,26 @@ export function SettingsForm({ settings, send }: { settings: SettingsView; send:
     );
   }
 
-  const refusedNumber = Boolean(edits.prefix?.error || edits.nextNumber?.error);
-  return (
-    <div className="form-page settings-form">
-      {sections.map(({ title, rows }, index) => (
-        <section key={title} aria-label={title}>
-          <h2 className="section-head">{title}</h2>
-          {rows.map(renderRow)}
-          {index === 0 ? (
-            <SettingsRow id="next-invoice" title="Next invoice" description="What the next invoice will be numbered.">
+  const groups = section?.groups;
+
+  function renderGroups(documents: Partial<Record<SettingsRowId, ReactNode>> = {}) {
+    return groups?.map((group) => (
+      <SettingsGroup key={group.id} group={group}>
+        {group.rows.map((id) => {
+          const field = fieldRows[id];
+          if (field) return renderRow(field);
+          if (id !== 'next-invoice') return documents[id];
+          return (
+            <SettingsRow key={id} id={id} title="Next invoice" description="What the next invoice will be numbered.">
               <span className="settings-value" data-next-invoice="">
-                {nextInvoiceText(edits.prefix?.text ?? saved.prefix, edits.nextNumber?.text ?? String(saved.nextNumber), refusedNumber)}
+                {nextInvoiceText(edits.prefix?.text ?? saved.prefix, edits.nextNumber?.text ?? String(saved.nextNumber), Boolean(edits.prefix?.error || edits.nextNumber?.error))}
               </span>
             </SettingsRow>
-          ) : null}
-        </section>
-      ))}
-      <DocumentsSettings />
-    </div>
-  );
+          );
+        })}
+      </SettingsGroup>
+    ));
+  }
+
+  return section?.id === 'documents' ? <DocumentsSettings render={renderGroups} /> : renderGroups();
 }
