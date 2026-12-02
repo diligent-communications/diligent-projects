@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { invoiceTotals } from '../src/billing/engine.ts';
+import { customerWrite, sendCustomerRequest, transitionCustomer, type CustomerState } from '../src/billing/new-customer-state.ts';
 import { maxLogoBytes, type InvoiceFace } from '../src/billing/model.ts';
 import type { Actor } from '../src/jobs/revision.ts';
 import { createJobStore, type JobStore } from './job-store.ts';
@@ -58,7 +59,7 @@ function readyDraft(call: ReturnType<typeof caller>, invoiceId: string, customer
 test('the catalog lists every Billing operation with the right access and destructive flags', () => {
   const names = billingOperations.map((operation) => operation.name).sort();
   assert.deepEqual(names, [
-    'billing.create_customer', 'billing.create_invoice', 'billing.get_customer', 'billing.get_invoice', 'billing.get_settings', 'billing.history',
+    'billing.create_customer', 'billing.create_invoice', 'billing.create_invoice_customer', 'billing.get_customer', 'billing.get_invoice', 'billing.get_settings', 'billing.history',
     'billing.issue_invoice', 'billing.list_customers', 'billing.list_invoices', 'billing.put_invoice_line', 'billing.read_logo', 'billing.remove_invoice',
     'billing.remove_invoice_line', 'billing.remove_logo', 'billing.reprint_invoice', 'billing.set_logo', 'billing.update_customer', 'billing.update_invoice', 'billing.update_settings', 'billing.void_invoice',
   ]);
@@ -498,4 +499,71 @@ test('logo bytes are validated, read by digest, replaced and retained after remo
   assert.equal(ok(call('billing.remove_logo', removal)).replayed, true);
   assert.equal(httpStatus(refused(call('billing.read_logo', {}), 'logo_not_set')), 404);
   assert.deepEqual(readFileSync(blob), jpeg);
+});
+
+
+test('create invoice customer saves both records once after a lost answer, including every optional field', async () => {
+  const call = caller(freshJobs(), person);
+  const invoiceId = 'inv-compound';
+  ok(call('billing.create_invoice', { invoiceId, requestId: 'new-compound' }));
+  const fields = { name: 'Synthetic Customer', phone: '555-0102', email: 'customer@example.invalid', billingAddress: '2 Sample Ave' };
+  const opening: CustomerState = { target: { invoiceId, baseRevision: 1 }, draft: fields, phase: { kind: 'editing' } };
+  const sending = transitionCustomer(opening, { type: 'submit', requestId: 'compound' });
+  const request = customerWrite(opening, sending)!;
+  const readInvoice = () => ok(call('billing.get_invoice', { invoiceId })).invoice;
+  let firstAnswer: unknown;
+  let attempts = 0;
+  const fetcher: typeof fetch = async (url, init) => {
+    assert.equal(url, '/api/operations/billing.create_invoice_customer');
+    const answer = call('billing.create_invoice_customer', JSON.parse(String(init?.body)).input);
+    if (++attempts === 1) {
+      firstAnswer = ok(answer).data;
+      throw new TypeError('Lost response after commit');
+    }
+    return Response.json(answer);
+  };
+  const lost = transitionCustomer(sending, { type: 'answer', answer: await sendCustomerRequest(request, fetcher) });
+  assert.equal(lost.phase.kind, 'unconfirmed');
+  const retry = customerWrite(lost, transitionCustomer(lost, { type: 'retry' }))!;
+  const replay = await sendCustomerRequest(retry, fetcher);
+  assert.ok(replay.ok);
+  assert.equal(replay.replayed, true);
+  assert.equal(replay.revision, 2);
+  assert.deepEqual(replay.data, firstAnswer);
+  const { customer } = replay.data;
+  assert.deepEqual(customer, { customerId: customer.customerId, revision: 1, ...fields });
+  assert.equal(readInvoice().draft.customerId, customer.customerId);
+  assert.equal(readInvoice().revision, 2);
+  assert.deepEqual(ok(call('billing.list_customers', {})).customers, [customer]);
+  const entries = ok(call('billing.history', {})).history.filter((entry: Result) => entry.requestId === 'compound');
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].subject, `invoice:${invoiceId}`);
+  assert.equal(entries[0].relatedSubject, `customer:${customer.customerId}`);
+  refused(call('billing.create_invoice_customer', { ...JSON.parse(request.body).input, phone: '555-0103' }), 'request_id_reused');
+  assert.equal(readInvoice().revision, 2);
+});
+
+test('blank names, stale drafts, issued invoices and void invoices leave the Billing file identical', () => {
+  const jobs = freshJobs();
+  const call = caller(jobs);
+  const invoiceId = 'inv-refused';
+  const baseRevision = readyDraft(call, invoiceId);
+  const file = () => readFileSync(join(jobs.directory, 'billing.json'));
+  function unchanged(name: string, input: Record<string, unknown>, code: string) {
+    const before = file();
+    const result = refused(call(name, input), code);
+    assert.deepEqual(file(), before);
+    return result;
+  }
+  for (const [op, target] of [['billing.create_customer', {}], ['billing.create_invoice_customer', { invoiceId, baseRevision }]] as const) {
+    const result = unchanged(op, { ...target, requestId: 'blank', name: '   ' }, 'invalid_input');
+    assert.ok(!result.ok);
+    assert.equal(result.error.details?.field, 'name');
+  }
+  const create = { invoiceId, baseRevision: baseRevision - 1, requestId: 'refused', name: 'Synthetic Unassigned' };
+  unchanged('billing.create_invoice_customer', create, 'stale_base_revision');
+  const issued = ok(call('billing.issue_invoice', { invoiceId, baseRevision, requestId: 'issue', issueDate: '2026-11-30' }));
+  unchanged('billing.create_invoice_customer', { ...create, baseRevision: issued.revision }, 'invoice_not_draft');
+  const voided = ok(call('billing.void_invoice', { invoiceId, baseRevision: issued.revision, requestId: 'void', reason: 'Synthetic correction' }));
+  unchanged('billing.create_invoice_customer', { ...create, baseRevision: voided.revision }, 'invoice_not_draft');
 });

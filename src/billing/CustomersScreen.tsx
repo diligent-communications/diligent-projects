@@ -1,8 +1,8 @@
 /**
  * Customers: Name, Phone and Billing address on the grid, with the email on a phone's second line. A row's name opens
- * the customer in the helper pane to edit; New customer (the header's action) opens the same pane empty.
+ * the customer in the helper pane to edit; New customer (the header's action) opens the shared create dialog.
  */
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { BillingHeader } from './BillingChrome.tsx';
 import { readBilling, type BillingWriter, type WriteOutcome } from './http-transport.ts';
 import { limits, type Customer } from './model.ts';
@@ -11,9 +11,8 @@ import { useDocumentTitle } from '../ui/document-title.ts';
 import { SheetGrid, type SheetColumn, type SheetRow } from '../grid/SheetGrid.tsx';
 import { HelperPane } from '../shell/HelperPane.tsx';
 
-export type CustomerFields = Pick<Customer, 'name' | 'billingAddress' | 'phone' | 'email'>;
-
-const blank: CustomerFields = { name: '', billingAddress: '', phone: '', email: '' };
+import { NewCustomerDialog } from './NewCustomerDialog.tsx';
+import type { CustomerFields } from './new-customer-state.ts';
 
 type FieldKey = keyof CustomerFields;
 const fieldKeys: readonly FieldKey[] = ['name', 'phone', 'email', 'billingAddress'];
@@ -33,14 +32,14 @@ export function customerProblem(outcome: Extract<WriteOutcome<unknown>, { ok: fa
  * The customer fields as label-and-control rows, for the helper pane. `onSave` returns the write's outcome: a refusal
  * shows next to the field it names, anything else under the buttons, and a stale record offers a reload.
  */
-export function CustomerForm({
-  initial = blank,
+function CustomerForm({
+  initial,
   saveLabel,
   onSave,
   onCancel,
   onReload,
 }: {
-  initial?: CustomerFields;
+  initial: CustomerFields;
   saveLabel: string;
   onSave: (fields: CustomerFields) => Promise<WriteOutcome<unknown>>;
   onCancel: () => void;
@@ -154,20 +153,12 @@ export function customerRows(customers: readonly Customer[], open: (customerId: 
 export function CustomersScreen({ send }: { send: BillingWriter }) {
   useDocumentTitle('Customers', 1);
   const { state, reload } = useBillingRead(() => readBilling<{ customers: Customer[] }>('list_customers'), []);
-  /** The customer open in the pane: its ID, 'new', or nothing. */
   const [editing, setEditing] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  const launcher = useRef<HTMLButtonElement>(null);
   const customers = state.status === 'ready' ? state.value.customers : [];
-  const open = editing && editing !== 'new' ? customers.find((one) => one.customerId === editing) ?? null : null;
+  const open = editing ? customers.find((one) => one.customerId === editing) ?? null : null;
   const rows = useMemo(() => customerRows(customers, setEditing), [customers]);
-
-  async function create(fields: CustomerFields) {
-    const outcome = await send<{ customer: Customer }>('create_customer', { ...fields });
-    if (outcome.ok) {
-      setEditing(null);
-      reload();
-    }
-    return outcome;
-  }
 
   async function update(customer: Customer, fields: CustomerFields) {
     const outcome = await send<{ customer: Customer }>('update_customer', { customerId: customer.customerId, baseRevision: customer.revision, changes: fields });
@@ -188,7 +179,7 @@ export function CustomersScreen({ send }: { send: BillingWriter }) {
       <BillingHeader
         title="Customers"
         current="customers"
-        actions={<button type="button" className="button button-main" onClick={() => setEditing('new')} disabled={editing === 'new'}>New customer</button>}
+        actions={<button ref={launcher} type="button" className="button button-main" onClick={() => setCreating(true)}>New customer</button>}
       />
       <ReadGate
         state={state}
@@ -200,8 +191,9 @@ export function CustomersScreen({ send }: { send: BillingWriter }) {
       >
         {() => <SheetGrid table="customers" label="Customers" columns={customerColumns} narrow={customerNarrow} rows={rows} rowNoun="customers" empty="No customers yet." />}
       </ReadGate>
-      <HelperPane open={editing === 'new' || open !== null} title={open ? open.name : 'New customer'} onClose={() => setEditing(null)}>
-        {editing === 'new' ? <CustomerForm key="new" saveLabel="Add customer" onSave={create} onCancel={() => setEditing(null)} /> : null}
+      {creating && <NewCustomerDialog target={null} launcher={launcher} onClose={() => setCreating(false)}
+        onCreated={({ customer }) => { setEditing(customer.customerId); reload(); }} />}
+      <HelperPane open={open !== null} title={open?.name ?? ''} onClose={() => setEditing(null)}>
         {open ? <CustomerForm key={`${open.customerId}:${open.revision}`} initial={open} saveLabel="Save" onSave={(fields) => update(open, fields)} onCancel={() => setEditing(null)} onReload={reloadForm} /> : null}
       </HelperPane>
     </section>

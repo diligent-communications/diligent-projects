@@ -1,0 +1,30 @@
+.new-customer-fields {
+  display: grid;
+  gap: var(--base-size-12);
+}
+
+.new-customer-fields textarea {
+  resize: vertical;
+}
+
+.accept-dialog.form-dialog.new-customer-dialog .dialog-actions {
+  display: grid;
+  justify-content: stretch;
+}
+
+.new-customer-dialog .dialog-actions p {
+  margin: 0;
+}
+
+.new-customer-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--base-size-8);
+}
+
+.invoice-customer-label {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: var(--base-size-8);
+}
