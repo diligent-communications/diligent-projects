@@ -7,14 +7,14 @@ import test, { type TestContext } from 'node:test';
 import { createDrawBook, drawsStoreFor } from '../../server/draws-operations.ts';
 import { createJobStore } from '../../server/job-store.ts';
 import { runOperation } from '../../server/operations.ts';
-import { resultFromOperationAnswer, runScreenCommand, type ScreenState } from './client.ts';
+import { runScreenCommand, type ScreenState } from './client.ts';
 import { syntheticDrawBook } from './fixtures.ts';
 import { localBusinessDate, messageForCode, type Actor, type DrawBook } from './model.ts';
 import { canRunOnline, enqueue, localFromServer, worksOffline } from './offline-draft.ts';
 import {
   approvalActions, approvalCommand, approvalConfirmation, approvalDialogState, approvalFieldErrors,
   approvedBySomeoneElseMessage, openedDraftHeld, orderChangedMessage,
-  approvalTransition, changeOrderDraftDirty, classifyApprovalRefusal, closeAgainLine, pendingChangeOrderDraft, revisionMovedMessage,
+  approvalTransition, changeOrderDraftDirty, classifyApprovalRefusal, closeAgainLine, pendingChangeOrderDraft, unconfirmedMessage,
   type ApprovalDialogState, type ApprovalEvent,
 } from './approve-change-order.ts';
 
@@ -29,8 +29,7 @@ function step(state: ApprovalDialogState, event: ApprovalEvent) {
   return approvalTransition(state, event);
 }
 
-const matchingApprove = { type: 'approve' as const, today, matches: true, bookRevision: 7 };
-const matchingRetry = { type: 'retry' as const, matches: true, bookRevision: 7, approved: null };
+const matchingApprove = { type: 'approve' as const, today, matches: true };
 const pin = {
   changeOrderId: 'co-1', description: 'Add a side door', amountCents: 100_000,
   attributedLineId: 'ln-foundation', lineLabel: 'Foundation',
@@ -57,7 +56,6 @@ test('approval dialog states keep typed values and write nothing from a stopped 
         const sending = step(again.state, matchingApprove);
         assert.equal(sending.send, true);
         assert.equal(sending.state.pending, true);
-        assert.equal(sending.state.submittedRevision, 7);
         assert.deepEqual(sending.state.payload, { approvedBy: name, approvedOn: today });
         assert.deepEqual(approvalActions(sending.state), []);
         const held = step(sending.state, { type: 'dismiss' });
@@ -100,11 +98,11 @@ test('approval dialog states keep typed values and write nothing from a stopped 
           let writes = ready.send ? 1 : 0;
           for (const event of [
             matchingApprove,
-            matchingRetry,
             { type: 'continue', today },
             { type: 'edit', field: 'approvedBy', value: 'Someone else' },
             { type: 'answered', message: null },
             { type: 'answered', message: messageForCode('server_unreachable') },
+            { type: 'settled', approved: fields },
           ] as const) {
             const later = step(stopped.state, event);
             if (later.send) writes += 1;
@@ -120,58 +118,36 @@ test('approval dialog states keep typed values and write nothing from a stopped 
       },
     },
     {
-      name: 'no answer, Retry, Close and reopen',
+      name: 'unconfirmed offers only Close, then reopen keeps fields with a new request ID',
       run(start) {
         const ready = step(step(start, { type: 'continue', today }).state, matchingApprove);
         const lost = step(ready.state, { type: 'answered', message: messageForCode('server_unreachable') });
         assert.equal(lost.state.step, 'unanswered');
         assert.equal(lost.state.payload?.approvedBy, name);
-        assert.deepEqual(approvalActions(lost.state), ['Cancel', 'Retry']);
-        const retry = step(lost.state, matchingRetry);
-        assert.equal(retry.send, true);
-        assert.equal(retry.state.requestId, start.requestId);
-        assert.deepEqual(retry.state.payload, ready.state.payload);
-        assert.equal(retry.state.submittedRevision, ready.state.submittedRevision);
-        assert.deepEqual(approvalActions(retry.state), []);
+        assert.equal(lost.state.message, unconfirmedMessage);
+        assert.deepEqual(approvalActions(lost.state), ['Close']);
+        for (const event of [
+          { type: 'edit', field: 'approvedBy', value: 'Someone else' },
+          { type: 'continue', today },
+          { type: 'back' },
+          matchingApprove,
+          { type: 'answered', message: null },
+        ] as const) {
+          assert.deepEqual(step(lost.state, event), { state: lost.state, send: false, close: false });
+        }
         const dismiss = step(lost.state, { type: 'dismiss' });
         assert.equal(dismiss.close, true);
         assert.equal(dismiss.send, false);
-        const reopened = approvalDialogState(lost.state.fields, 'approve-co-again');
+        const reopened = approvalDialogState(dismiss.state.fields, 'approve-co-again');
         assert.notEqual(reopened.requestId, start.requestId);
         assert.deepEqual(reopened.fields, lost.state.fields);
         assert.equal(reopened.step, 'entry');
         assert.equal(reopened.payload, null);
         assert.deepEqual(approvalActions(reopened), ['Cancel', 'Continue']);
-      },
-    },
-    {
-      name: 'an unrelated revision after an unconfirmed submission leaves only Close',
-      run(start) {
-        const ready = step(step(start, { type: 'continue', today }).state, matchingApprove);
-        const lost = step(ready.state, { type: 'answered', message: messageForCode('server_unreachable') });
-        const revisionMoved = { ...matchingRetry, bookRevision: 8 };
-        for (const type of ['settled', 'retry'] as const) {
-          const stopped = step(lost.state, { ...revisionMoved, type });
-          assert.equal(stopped.state.step, 'stopped');
-          assert.equal(stopped.state.message, revisionMovedMessage);
-          assert.deepEqual(approvalActions(stopped.state), ['Close']);
-          assert.deepEqual(stopped.state.fields, fields);
-          assert.equal(stopped.send, false);
-          assert.equal(stopped.close, false);
-          assert.equal(step(stopped.state, matchingRetry).send, false);
-        }
-      },
-    },
-    {
-      name: 'order unchanged submits even when the rest of the book moved',
-      run(start) {
-        const confirm = step(start, { type: 'continue', today });
-        const sending = step(confirm.state, { ...matchingApprove, bookRevision: 8 });
+        const sending = step(step(reopened, { type: 'continue', today }).state, matchingApprove);
         assert.equal(sending.send, true);
-        assert.equal(sending.close, false);
-        assert.equal(sending.state.pending, true);
-        assert.equal(sending.state.submittedRevision, 8);
-        assert.deepEqual(approvalActions(sending.state), []);
+        assert.equal(sending.state.requestId, 'approve-co-again');
+        assert.deepEqual(sending.state.payload, ready.state.payload);
       },
     },
     {
@@ -185,7 +161,7 @@ test('approval dialog states keep typed values and write nothing from a stopped 
         assert.equal(stopped.state.message, orderChangedMessage);
         assert.equal(stopped.state.fields.approvedBy, name);
         assert.deepEqual(approvalActions(stopped.state), ['Close']);
-        assert.equal(step(stopped.state, { ...matchingRetry, matches: false }).send, false);
+        assert.equal(step(stopped.state, matchingApprove).send, false);
       },
     },
     {
@@ -228,10 +204,9 @@ test('approval dialog states keep typed values and write nothing from a stopped 
       run(start) {
         const ready = step(step(start, { type: 'continue', today }).state, matchingApprove);
         const lost = step(ready.state, { type: 'answered', message: messageForCode('server_unreachable') });
-        const closed = step(lost.state, { type: 'settled', bookRevision: 8, matches: false, approved: { approvedBy: name, approvedOn: today } });
+        const closed = step(lost.state, { type: 'settled', approved: fields });
         assert.equal(closed.close, true);
         assert.equal(closed.send, false);
-        assert.equal(step(lost.state, { ...matchingRetry, matches: false, approved: { approvedBy: name, approvedOn: today } }).send, false);
       },
     },
     {
@@ -239,17 +214,15 @@ test('approval dialog states keep typed values and write nothing from a stopped 
       run(start) {
         const ready = step(step(start, { type: 'continue', today }).state, matchingApprove);
         const lost = step(ready.state, { type: 'answered', message: messageForCode('server_unreachable') });
-        const stopped = step(lost.state, { type: 'settled', bookRevision: 8, matches: false, approved: { approvedBy: 'Someone else', approvedOn: today } });
-        assert.equal(stopped.send, false);
-        assert.equal(stopped.close, false);
-        assert.equal(stopped.state.step, 'stopped');
-        assert.equal(stopped.state.message, approvedBySomeoneElseMessage);
-        assert.deepEqual(approvalActions(stopped.state), ['Close']);
-        assert.equal(step(stopped.state, matchingRetry).send, false);
-        const changed = step(lost.state, { ...matchingRetry, type: 'settled', matches: false });
-        assert.equal(changed.send, false);
-        assert.equal(changed.state.step, 'stopped');
-        assert.deepEqual(approvalActions(changed.state), ['Close']);
+        for (const approved of [{ ...fields, approvedBy: 'Someone else' }, { ...fields, approvedOn: '2026-11-30' }]) {
+          const stopped = step(lost.state, { type: 'settled', approved });
+          assert.equal(stopped.send, false);
+          assert.equal(stopped.close, false);
+          assert.equal(stopped.state.step, 'stopped');
+          assert.equal(stopped.state.message, approvedBySomeoneElseMessage);
+          assert.deepEqual(approvalActions(stopped.state), ['Close']);
+          assert.equal(step(stopped.state, matchingApprove).send, false);
+        }
       },
     },
   ];
@@ -295,7 +268,7 @@ test('submit compares the opened order, not the rest of the book', () => {
   assert.match(dialog, /approvalActions\(state\)\.map/);
   assert.match(dialog, /\{label\}/);
   assert.doesNotMatch(dialog, />Continue</);
-  assert.doesNotMatch(dialog, />Retry</);
+  assert.doesNotMatch(dialog, /\bRetry\b/);
   assert.doesNotMatch(dialog, />Close</);
   assert.equal(closeAgainLine, 'Close this and open it again.');
   assert.equal(approvalConfirmation(pin.description, pin.amountCents), 'Approve Add a side door for $1,000.00?');
@@ -337,7 +310,7 @@ function ordersOf(book: DrawBook) {
   return book.changeOrders ?? [];
 }
 
-test('a lost answer and Retry give one approval, one number, one billable line, and keep the attachment', async (t) => {
+test('a recorded approval with a lost answer keeps its number, billable line and attachment', async (t) => {
   const { run, record } = freshBook(t);
   const added = run('draws.add_change_order', {
     baseRevision: record().revision, requestId: 'add-co',
@@ -351,52 +324,64 @@ test('a lost answer and Retry give one approval, one number, one billable line, 
   });
   assert.equal(attached.ok, true);
   const opened = record();
-  let screen: ScreenState = { book: opened.book, revision: opened.revision };
-  const dialog = step(step(approvalDialogState(fields, 'approve-co-1'), { type: 'continue', today }).state, {
-    ...matchingApprove, bookRevision: opened.revision,
-  });
+  const screen: ScreenState = { book: opened.book, revision: opened.revision };
+  const dialog = step(step(approvalDialogState(fields, 'approve-co-1'), { type: 'continue', today }).state, matchingApprove);
   assert.equal(dialog.send, true);
   const command = approvalCommand('co-1', dialog.state.payload!);
-  let lose = true;
-  const sent: unknown[] = [];
-  const send = (state: ApprovalDialogState) => {
-    const outgoing = approvalCommand('co-1', state.payload!);
-    return runScreenCommand(screen, outgoing, {
-      actor, requestId: state.requestId, now: clock,
-      onCommand: async (request) => {
-        sent.push(request);
-        const answer = run('draws.approve_change_order', {
-          baseRevision: request.baseRevision, requestId: request.requestId,
-          changeOrderId: outgoing.changeOrderId, approvedBy: outgoing.approvedBy, approvedOn: outgoing.approvedOn,
-        });
-        if (lose) throw new Error('lost answer');
-        return resultFromOperationAnswer(answer);
-      },
-    });
-  };
-  const lost = await send(dialog.state);
+  let sent = 0;
+  let saved = false;
+  const lost = await runScreenCommand(screen, command, {
+    actor, requestId: dialog.state.requestId, now: clock,
+    onCommand: async (request) => {
+      sent += 1;
+      saved = run('draws.approve_change_order', {
+        baseRevision: request.baseRevision, requestId: request.requestId,
+        changeOrderId: command.changeOrderId, approvedBy: command.approvedBy, approvedOn: command.approvedOn,
+      }).ok;
+      throw new Error('lost answer');
+    },
+  });
+  assert.equal(sent, 1);
+  assert.equal(saved, true);
   assert.equal(lost.ok, false);
   assert.equal(lost.code, 'server_unreachable');
   assert.equal(screen.revision, opened.revision);
   const unanswered = step(dialog.state, { type: 'answered', message: messageForCode('server_unreachable') });
-  const retry = step(unanswered.state, { ...matchingRetry, bookRevision: opened.revision });
-  assert.equal(retry.send, true);
-  assert.equal(retry.state.requestId, 'approve-co-1');
-  assert.deepEqual(retry.state.payload, dialog.state.payload);
-  const savedRevision = record().revision;
-  lose = false;
-  const answered = await send(retry.state);
-  assert.equal(answered.ok, true);
-  assert.equal(sent.length, 2);
-  assert.deepEqual(sent[1], sent[0]);
-  assert.equal(record().revision, savedRevision);
-  const order = ordersOf(answered.state.book)[0];
-  const lines = answered.state.book.lines.filter((line) => line.changeOrderId === 'co-1');
+  assert.deepEqual(approvalActions(unanswered.state), ['Close']);
+  const refreshed = record();
+  const savedRevision = refreshed.revision;
+  assert.equal(savedRevision, opened.revision + 1);
+  const order = ordersOf(refreshed.book)[0];
+  const lines = refreshed.book.lines.filter((line) => line.changeOrderId === 'co-1');
+  assert.ok(order?.approval);
+  assert.equal(order.approval.requestId, dialog.state.requestId);
+  const settled = step(unanswered.state, { type: 'settled', approved: order.approval });
+  assert.equal(settled.close, true);
+  assert.equal(settled.send, false);
   assert.equal(order?.number, 1);
   assert.equal(order?.document?.fileName, 'signed-synthetic.txt');
   assert.equal(lines.length, 1);
   assert.equal(lines[0]?.approvedCents, 100_000);
   assert.equal(ordersOf(record().book).length, 1);
+
+  const dismissed = step(unanswered.state, { type: 'dismiss' });
+  assert.equal(dismissed.close, true);
+  assert.equal(dismissed.send, false);
+  const reopened = approvalDialogState(dismissed.state.fields, 'approve-co-2');
+  const fromConfirm = step(step(reopened, { type: 'continue', today }).state, matchingApprove);
+  assert.equal(fromConfirm.send, true);
+  assert.notEqual(fromConfirm.state.requestId, dialog.state.requestId);
+  const alreadyApproved = run('draws.approve_change_order', {
+    baseRevision: savedRevision, requestId: fromConfirm.state.requestId, changeOrderId: 'co-1', ...fromConfirm.state.payload!,
+  });
+  assert.equal(alreadyApproved.ok, false);
+  if (alreadyApproved.ok) assert.fail('A second approval was accepted.');
+  assert.equal(alreadyApproved.error.code, 'change_order_not_draft');
+  const stopped = step(fromConfirm.state, { type: 'answered', message: alreadyApproved.error.message });
+  assert.equal(stopped.state.step, 'stopped');
+  assert.equal(stopped.state.message, alreadyApproved.error.message);
+  assert.deepEqual(approvalActions(stopped.state), ['Close']);
+  assert.equal(step(stopped.state, matchingApprove).send, false);
 
   const stale = run('draws.approve_change_order', {
     baseRevision: opened.revision, requestId: 'approve-co-stale',
@@ -406,9 +391,8 @@ test('a lost answer and Retry give one approval, one number, one billable line, 
   if (!stale.ok) assert.equal(classifyApprovalRefusal(messageForCode(stale.error.code)).kind, 'stopped');
   assert.equal(record().revision, savedRevision);
 
-  screen = { book: record().book, revision: record().revision };
   let serverCalls = 0;
-  const second = await runScreenCommand(screen, command, {
+  const second = await runScreenCommand(refreshed, command, {
     actor, requestId: 'approve-co-2', now: clock,
     onCommand: async () => {
       serverCalls += 1;
@@ -418,13 +402,8 @@ test('a lost answer and Retry give one approval, one number, one billable line, 
   assert.equal(serverCalls, 0);
   assert.equal(second.ok, false);
   assert.equal(second.code, 'change_order_not_draft');
-  const stopped = step(approvalDialogState(fields, 'approve-co-2'), { type: 'answered', message: second.error ?? '' });
-  assert.equal(stopped.state.step, 'entry');
-  const fromConfirm = step(step(step(approvalDialogState(fields, 'approve-co-2'), { type: 'continue', today }).state, matchingApprove).state, {
-    type: 'answered', message: messageForCode('change_order_not_draft'),
-  });
-  assert.equal(fromConfirm.state.step, 'stopped');
-  assert.equal(step(fromConfirm.state, matchingApprove).send, false);
+  const unsolicited = step(reopened, { type: 'answered', message: second.error ?? '' });
+  assert.equal(unsolicited.state.step, 'entry');
   assert.equal(ordersOf(record().book).filter((item) => item.number != null).length, 1);
   assert.equal(record().book.lines.filter((line) => line.changeOrderId).length, 1);
 });

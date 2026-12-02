@@ -103,9 +103,8 @@ export function changeOrderSheetRows(row: DrawSheetRow, controls: Controls, busy
   }];
 }
 
-export function ChangeOrderPane({ order, bookRevision, lines, canVoid, busy, controls, documents, readDocument }: {
+export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documents, readDocument }: {
   order: ChangeOrder;
-  bookRevision: number | null;
   lines: readonly DrawLine[];
   canVoid: boolean;
   busy: boolean;
@@ -276,7 +275,6 @@ export function ChangeOrderPane({ order, bookRevision, lines, canVoid, busy, con
         initialFields={held}
         today={today}
         live={live}
-        bookRevision={bookRevision}
         onFields={setHeld}
         onApply={(command, requestId) => controls.apply(command, { requestId })}
         onClose={closeApproval}

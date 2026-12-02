@@ -3,19 +3,18 @@ import { FormDialog } from '../shell/FormDialog.tsx';
 import { formatMoney, messageForCode } from './model.ts';
 import {
   approvalActions, approvalCommand, approvalConfirmation, approvalDialogState, approvalTransition, closeAgainLine, openedDraftHeld,
-  type ApprovalCheck, type ApprovalDialogState, type ApprovalEvent, type ApprovalFields, type LiveChangeOrder, type PinnedChangeOrder,
+  type ApprovalDialogState, type ApprovalEvent, type ApprovalFields, type LiveChangeOrder, type PinnedChangeOrder,
 } from './approve-change-order.ts';
 import './approve-change-order.css';
 
 export function ApproveChangeOrderDialog({
-  pin, requestId, initialFields, today, live, bookRevision, onApply, onFields, onClose,
+  pin, requestId, initialFields, today, live, onApply, onFields, onClose,
 }: {
   pin: PinnedChangeOrder;
   requestId: string;
   initialFields: ApprovalFields;
   today: string;
   live: LiveChangeOrder;
-  bookRevision: number | null;
   onApply: (command: ReturnType<typeof approvalCommand>, requestId: string) => Promise<string | null>;
   onFields: (fields: ApprovalFields) => void;
   onClose: () => void;
@@ -28,8 +27,6 @@ export function ApproveChangeOrderDialog({
   const nameErrorId = useId();
   const dayErrorId = useId();
   stateRef.current = state;
-  const liveRef = useRef(live);
-  liveRef.current = live;
 
   async function deliver(current: ApprovalDialogState) {
     if (sending.current || !current.payload) return;
@@ -62,53 +59,33 @@ export function ApproveChangeOrderDialog({
   const applyRef = useRef(apply);
   applyRef.current = apply;
 
-  function checkCurrentOrder(): ApprovalCheck {
-    const current = liveRef.current;
-    const approved = current.changeOrderId === pin.changeOrderId && current.status === 'approved'
-      ? { approvedBy: current.approvedBy, approvedOn: current.approvedOn }
-      : null;
-    return { matches: openedDraftHeld(pin, current), bookRevision, approved };
-  }
-
-  function submitEvent(): ApprovalEvent | null {
-    const current = stateRef.current;
-    if (current.step === 'entry') return { type: 'continue', today };
-    if (current.step === 'confirm') return { type: 'approve', today, ...checkCurrentOrder() };
-    if (current.step === 'unanswered') return { type: 'retry', ...checkCurrentOrder() };
-    if (current.step === 'stopped') return { type: 'dismiss' };
-    return null;
-  }
-
-  const liveKey = JSON.stringify([
-    live.changeOrderId, live.status, live.description, live.amountCents, live.attributedLineId, live.lineLabel, live.approvedBy, live.approvedOn,
-  ]);
-  const { step, pending } = state;
+  const orderApproved = live.changeOrderId === pin.changeOrderId && live.status === 'approved';
+  const { approvedBy, approvedOn } = live;
   useLayoutEffect(() => {
-    if (stateRef.current.step !== 'unanswered') return;
-    applyRef.current({ type: 'settled', ...checkCurrentOrder() });
-  }, [liveKey, pin, step, pending, bookRevision]);
+    if (state.step === 'unanswered' && orderApproved) {
+      applyRef.current({ type: 'settled', approved: { approvedBy, approvedOn } });
+    }
+  }, [state.step, orderApproved, approvedBy, approvedOn]);
 
   const onFieldsRef = useRef(onFields);
   onFieldsRef.current = onFields;
   useEffect(() => () => onFieldsRef.current(stateRef.current.fields), []);
 
   function submit() {
-    if (stateRef.current.pending) return;
-    const event = submitEvent();
-    if (event && event.type !== 'dismiss') apply(event);
+    const current = stateRef.current;
+    if (current.pending) return;
+    if (current.step === 'entry') apply({ type: 'continue', today });
+    if (current.step === 'confirm') apply({ type: 'approve', today, matches: openedDraftHeld(pin, live) });
   }
 
   function onAction(label: string) {
     if (label === 'Cancel' || label === 'Close') apply({ type: 'dismiss' });
     else if (label === 'Back') apply({ type: 'back' });
-    else {
-      const event = submitEvent();
-      if (event && event.type !== 'dismiss') apply(event);
-    }
+    else submit();
   }
 
   const actions = approvalActions(state).map((label) => {
-    const main = label === 'Continue' || label === 'Approve change order' || label === 'Retry';
+    const main = label === 'Continue' || label === 'Approve change order';
     const plain = label === 'Cancel' || label === 'Back';
     return (
       <button key={label} type="button" className={main ? 'button button-main' : plain ? 'button button-plain' : 'button'} onClick={() => onAction(label)}>

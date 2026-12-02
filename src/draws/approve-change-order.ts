@@ -1,9 +1,8 @@
 /**
  * Approve change order: one dialog, two steps, one request for its life.
  * Opening, typing, Back, Escape and Cancel do not write. Submit compares the
- * order the dialog opened on with the order the workspace holds now. A lost
- * answer is retried only while that draft and the submitted revision still hold. When the
- * workspace then shows it approved, the dialog closes or stops and sends nothing more.
+ * order the dialog opened on with the order the workspace holds now. After a lost
+ * answer, the dialog offers Close and can settle from the workspace's approved order.
  */
 import { validateChangeOrderApproval } from './change-orders.ts';
 import { DrawsError, formatMoney, messageForCode } from './model.ts';
@@ -11,7 +10,7 @@ import { DrawsError, formatMoney, messageForCode } from './model.ts';
 export const closeAgainLine = 'Close this and open it again.';
 export const orderChangedMessage = 'This change order is no longer the draft this dialog opened on.';
 export const approvedBySomeoneElseMessage = 'This change order was approved by someone else.';
-export const revisionMovedMessage = "The saved Draws revision changed. The earlier attempt may or may not have been recorded. The change order's row will show it.";
+export const unconfirmedMessage = "The local API did not answer, and the change order's row will show whether the approval was recorded.";
 
 export type ApprovalFields = { approvedBy: string; approvedOn: string };
 export type ApprovalPayload = { approvedBy: string; approvedOn: string };
@@ -25,22 +24,15 @@ export type ApprovalDialogState = {
   requestId: string;
   pending: boolean;
   payload: ApprovalPayload | null;
-  submittedRevision: number | null;
-};
-
-export type ApprovalCheck = {
-  bookRevision: number | null;
-  matches: boolean;
-  approved: { approvedBy: string | null; approvedOn: string | null } | null;
 };
 
 export type ApprovalEvent =
   | { type: 'edit'; field: keyof ApprovalFields; value: string }
   | { type: 'continue'; today: string }
   | { type: 'back' }
-  | { type: 'approve'; today: string; matches: boolean; bookRevision: number | null }
+  | { type: 'approve'; today: string; matches: boolean }
   | { type: 'answered'; message: string | null }
-  | ({ type: 'retry' | 'settled' } & ApprovalCheck)
+  | { type: 'settled'; approved: { approvedBy: string | null; approvedOn: string | null } }
   | { type: 'dismiss' };
 
 export type ApprovalTransition = { state: ApprovalDialogState; send: boolean; close: boolean };
@@ -75,7 +67,7 @@ const unansweredMessages = new Set([
 ]);
 
 export function approvalDialogState(fields: ApprovalFields, requestId: string): ApprovalDialogState {
-  return { step: 'entry', fields, fieldErrors: {}, message: null, requestId, pending: false, payload: null, submittedRevision: null };
+  return { step: 'entry', fields, fieldErrors: {}, message: null, requestId, pending: false, payload: null };
 }
 
 /** True when the workspace still holds the draft this dialog opened on. */
@@ -133,7 +125,7 @@ export function approvalActions(state: ApprovalDialogState): readonly string[] {
   switch (state.step) {
     case 'entry': return ['Cancel', 'Continue'];
     case 'confirm': return ['Cancel', 'Back', 'Approve change order'];
-    case 'unanswered': return ['Cancel', 'Retry'];
+    case 'unanswered':
     case 'stopped': return ['Close'];
   }
 }
@@ -176,14 +168,6 @@ function stop(state: ApprovalDialogState, message: string): ApprovalTransition {
   return { state: { ...state, step: 'stopped', message, fieldErrors: {}, pending: false }, send: false, close: false };
 }
 
-function recordedOrStopped(state: ApprovalDialogState, approved: ApprovalCheck['approved']): ApprovalTransition | null {
-  if (!approved || !state.payload) return null;
-  if (approved.approvedBy === state.payload.approvedBy && approved.approvedOn === state.payload.approvedOn) {
-    return { state: { ...state, pending: false, message: null }, send: false, close: true };
-  }
-  return stop(state, approvedBySomeoneElseMessage);
-}
-
 export function approvalTransition(state: ApprovalDialogState, event: ApprovalEvent): ApprovalTransition {
   if (state.step === 'stopped' && event.type !== 'dismiss') return hold(state);
   switch (event.type) {
@@ -221,7 +205,7 @@ export function approvalTransition(state: ApprovalDialogState, event: ApprovalEv
       if (!event.matches) return stop(state, orderChangedMessage);
       const payload = { approvedBy: state.fields.approvedBy.trim(), approvedOn: state.fields.approvedOn };
       return {
-        state: { ...state, pending: true, payload, submittedRevision: event.bookRevision, message: null, fieldErrors: {} },
+        state: { ...state, pending: true, payload, message: null, fieldErrors: {} },
         send: true,
         close: false,
       };
@@ -239,20 +223,17 @@ export function approvalTransition(state: ApprovalDialogState, event: ApprovalEv
       }
       if (refusal.kind === 'stopped') return stop(state, refusal.message);
       if (refusal.kind === 'unanswered') {
-        return { state: { ...state, pending: false, step: 'unanswered', message: refusal.message, fieldErrors: {} }, send: false, close: false };
+        return { state: { ...state, pending: false, step: 'unanswered', message: unconfirmedMessage, fieldErrors: {} }, send: false, close: false };
       }
       return { state: { ...state, pending: false, step: 'confirm', message: refusal.message, fieldErrors: {} }, send: false, close: false };
     }
-    case 'retry':
     case 'settled': {
       if (state.pending || state.step !== 'unanswered' || !state.payload) return hold(state);
-      const recorded = recordedOrStopped(state, event.approved);
-      if (recorded) return recorded;
-      if (event.bookRevision !== state.submittedRevision) return stop(state, revisionMovedMessage);
-      if (!event.matches) return stop(state, orderChangedMessage);
-      return event.type === 'retry'
-        ? { state: { ...state, pending: true, message: null }, send: true, close: false }
-        : hold(state);
+      const { approvedBy, approvedOn } = event.approved;
+      if (approvedBy === state.payload.approvedBy && approvedOn === state.payload.approvedOn) {
+        return { state: { ...state, message: null }, send: false, close: true };
+      }
+      return stop(state, approvedBySomeoneElseMessage);
     }
     case 'dismiss': {
       if (state.pending) return hold(state);
