@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
+import { replaceStoreFile } from './store-write.ts';
 import { maxDocumentBytes } from '../src/jobs/limits.ts';
 import {
   canonicalJson,
@@ -127,9 +128,7 @@ export function createJobStore(directory: string): JobStore {
   }
 
   function write(database: Database) {
-    const tempPath = `${databasePath}.tmp`;
-    writeFileSync(tempPath, `${JSON.stringify(database)}\n`);
-    renameSync(tempPath, databasePath);
+    replaceStoreFile(databasePath, `${JSON.stringify(database)}\n`);
   }
 
   /** Staged files this store wrote: where each one is, and how to mark it moved into place. */

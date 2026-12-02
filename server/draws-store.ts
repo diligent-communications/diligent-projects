@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { freezeCostPlusPrices } from '../src/draws/engine.ts';
 import { isDrawsId, type Actor, type DrawBook } from '../src/draws/model.ts';
 import type { JobStore } from './job-store.ts';
+import { replaceStoreFile } from './store-write.ts';
 
 /**
  * File-backed Draws store. One JSON file holds every job's Draw book with its revision,
@@ -138,9 +139,7 @@ export function createDrawsStore(directory: string): DrawsStore {
   }
 
   function save(database: Database) {
-    const tempPath = `${databasePath}.tmp`;
-    writeFileSync(tempPath, `${JSON.stringify(database)}\n`);
-    renameSync(tempPath, databasePath);
+    replaceStoreFile(databasePath, `${JSON.stringify(database)}\n`);
   }
 
   function requireId(jobId: string) {
