@@ -16,10 +16,11 @@ import { runOperation } from '../../server/operations.ts';
 import { resolveDrawId } from '../draws/client.ts';
 import { applyDrawCommand } from '../draws/commands.ts';
 import { issueBlockers } from '../draws/engine.ts';
-import { syntheticDrawBook } from '../draws/fixtures.ts';
+import { syntheticDrawBook, syntheticMixedTaxBook } from '../draws/fixtures.ts';
 import { createDrawsDraftStorage } from '../draws/draft-storage.ts';
 import { readDrawsStanding } from '../draws/http-transport.ts';
 import { adoptNewerServer, enqueue, shownBook } from '../draws/offline-draft.ts';
+import { reprintPacket } from '../draws/packet.ts';
 import { buildDrawFace } from './engine.ts';
 import { buildDrawWaiver, defaultWaivers } from './waiver.ts';
 
@@ -189,6 +190,30 @@ test('the Draw kind of the face has a job site block and the supporting packet (
   assert.match(body, /Tax 8\.25% \$994\.13 This Draw \$13,044\.13 Packet fingerprint/, 'the last packet row reads This Draw');
   assert.equal(face.totalCents, face.subtotalCents + face.taxCents);
   assert.deepEqual(face.lines.map((line) => line.lineId), ['fixed-price', 'contingency']);
+  assert.doesNotMatch(html, /invoice-tax-mark|invoice-tax-note|Sales tax/);
+});
+
+test('only the invoice splits mixed taxable rows and prints the tax legend', async () => {
+  const { InvoiceFace, printableFromFrozen } = await load<FaceModule>('/src/billing/InvoiceFace.tsx');
+  const ctx = { actor: { kind: 'person' as const }, now: '2026-12-02T19:00:00.000Z', requestId: 'mixed-tax-print' };
+  const drawId = 'mixed-tax';
+  let book = applyDrawCommand(syntheticMixedTaxBook(), { type: 'create_draft', drawId }, ctx);
+  for (const lineId of ['ln-foundation', 'ln-walls']) {
+    book = applyDrawCommand(book, { type: 'apply_percent_complete', drawId, lineId, percentCompleteBps: 5000 }, ctx);
+  }
+  book = applyDrawCommand(book, { type: 'issue_draw', drawId }, ctx);
+  const face = buildDrawFace({
+    packet: reprintPacket(book, drawId), number: 'SYN-0102', seller,
+    billTo: { customerId: null, name: 'Synthetic Customer', billingAddress: '' }, replacesNumber: null,
+  });
+  const html = renderToStaticMarkup(createElement(InvoiceFace, { face: printableFromFrozen(face) }));
+  const [invoice, packet] = text(html).split('Progress Draw 1, supporting packet');
+  assert.match(invoice!, /Fixed-price work, Draw 1 T \$600\.00 Fixed-price work, Draw 1 \$300\.00/);
+  assert.match(invoice!, /Subtotal \$900\.00 Sales tax 8\.25% on \$600\.00 \$49\.50 This invoice \$949\.50/);
+  assert.match(invoice!, /T = taxable line\. Line amounts are before tax\./);
+  assert.doesNotMatch(invoice!, /due|paid|balance/i);
+  assert.match(packet!, /\$1,299\.00 \$0\.00 \$649\.50 \$649\.50/);
+  assert.doesNotMatch(packet!, /tax/i);
 });
 
 test('a frozen waiver follows the supporting packet and carries VOID on a void reprint', async () => {

@@ -10,7 +10,7 @@ import issuedBeforeLineTax from './issued-before-tax.fixture.json' with { type: 
 import { splitGrossCents } from './line-tax.ts';
 import { reprintPacket, verifyPacket } from './packet.ts';
 import { drawColumnAmounts } from './sheet-figures.ts';
-import type { DrawBook } from './model.ts';
+import { drawTaxLabel, type DrawBook } from './model.ts';
 
 const context = {
   actor: { kind: 'person' as const }, now: '2026-12-02T19:00:00.000Z', requestId: 'line-tax', chargeId: 'charge-tax', invoiceId: 'invoice-tax',
@@ -40,12 +40,14 @@ test('issue #147: Draws and the packet use gross even when the invoice splits a 
     [94_950, 90_000, 60_000, 4_950, 94_950]);
   assert.equal(drawHelperRow(read(), drawId, 'ln-foundation').unusedAllowanceCents, 64_950);
   assert.equal(drawHelperRow(read(), drawId, 'ln-walls').unusedAllowanceCents, 30_000);
+  assert.equal(drawHelperRow(read(), drawId, 'ln-walls').actualTaxCents, 0);
   assert.equal(drawColumnAmounts(read(), read().draws).get(drawId)?.subtotalCents, 94_950);
   send({ type: 'issue_draw', drawId });
   const packet = reprintPacket(read(), drawId);
   assert.deepEqual(packet.groups.flatMap((g) => g.lines).map((l) => [l.approvedCents, l.priorCents, l.currentCents, l.remainingCents, l.taxable]),
     [[129_900, 0, 64_950, 64_950, true], [60_000, 0, 30_000, 30_000, false]]);
   assert.deepEqual([packet.totals.contractCents, packet.totals.priorBilledCents, packet.totals.balanceCents], [189_900, 0, 94_950]);
+  assert.deepEqual([packet.totals.taxableCents, packet.totals.taxCents], [60_000, 4_950]);
   assert.equal(verifyPacket(packet), true);
   const face = faceFor(packet);
   assert.deepEqual(face.lines.map((line) => [line.description, line.amountCents, line.taxable ?? false]),
@@ -96,7 +98,10 @@ test('taxable changes and Contingency keep their typed gross, and Cost-Plus can 
   send({ type: 'issue_draw', drawId });
   const packet = reprintPacket(read(), drawId);
   assert.equal(packet.schema === 'draw-packet/v2' && packet.changeOrders[0]?.currentCents, 10_825);
+  assert.equal(packet.schema === 'draw-packet/v2' && packet.changeOrders[0]?.taxable, true);
+  assert.equal(packet.schema === 'draw-packet/v2' && packet.costPlus?.[0]?.taxable, true);
   assert.equal(packet.contingency.rows[0]?.amountCents, 5_413);
+  assert.equal(packet.contingency.rows[0]?.taxable, true);
   assert.deepEqual(packet.invoiceCharges, [
     { kind: 'cost-plus', amountCents: 12_000, taxable: true },
     { kind: 'change-orders', amountCents: 10_000, taxable: true },
@@ -132,7 +137,10 @@ test('unknown choices and an affected missing rate block issue, while an untaxed
   assert.deepEqual(issueBlockers(read(), drawId), ['tax_rate_missing']);
   send({ type: 'set_line_amount', drawId, lineId: 'ln-foundation', currentCents: 0 });
   send({ type: 'issue_draw', drawId });
-  const face = faceFor(reprintPacket(read(), drawId));
+  const packet = reprintPacket(read(), drawId);
+  assert.equal(packet.schema === 'draw-packet/v2' && packet.changeOrders[0]?.taxable, false);
+  assert.equal(packet.contingency.rows[0]?.taxable, false);
+  const face = faceFor(packet);
   assert.deepEqual([face.taxRateBps, face.subtotalCents, face.taxCents, face.totalCents], [null, 300, 0, 300]);
   assert.equal(face.lines.some((line) => line.taxable), false);
 });
@@ -143,6 +151,8 @@ test('a book without the inclusive acceptance marker cannot issue, but earlier r
   assert.equal(verifyFace(face, issuedBeforeLineTax.digest), true);
   assert.equal(verifyPacket(face.packet), true);
   assert.equal(face.packet.totals.taxableCents, undefined);
+  assert.equal(drawTaxLabel(face.packet.taxRateBps, face.packet.totals.taxableCents), 'Tax 8.25%');
+  assert.equal(face.taxCents, 99_413);
   const book = syntheticDrawBook(825);
   delete book.amountsIncludeTax;
   const { read, send } = ledger(book);
