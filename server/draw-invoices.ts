@@ -113,7 +113,7 @@ export function issueDrawInvoice(billing: BillingStore, book: DrawBook, drawId: 
   return fact(billing.read(), invoiceId);
 }
 
-export function prepareDrawInvoice(database: BillingDatabase, jobId: string, draw: Draw, wording: ReturnType<WordingStore['read']>, siteLabel?: string): PreparedDrawInvoice & { invoiceLayout?: 1 } {
+export function prepareDrawInvoice(database: BillingDatabase, jobId: string, draw: Draw, wording: ReturnType<WordingStore['read']>, siteLabel?: string): PreparedDrawInvoice {
   const issue = draw.issue!;
   const waivers = settingsWithWording(database.settings, wording).waivers;
   requireWaiver(waivers, issue.snapshot.final);
@@ -136,7 +136,7 @@ export function prepareDrawInvoice(database: BillingDatabase, jobId: string, dra
   const slots = siteLabel === undefined ? undefined : wording.papers[issue.snapshot.final ? 'waiver.conditional_final' : 'waiver.conditional_progress']?.slots;
   const waiver = buildDrawWaiver({ ...face, packet: issue.snapshot }, waivers, database.settings.business, slots);
   if (waiver) face.waiver = waiver;
-  return { sequence, face, replacesInvoiceId: replaced?.invoiceId ?? null, ...(siteLabel !== undefined ? { invoiceLayout: 1 as const } : {}) };
+  return { sequence, face, replacesInvoiceId: replaced?.invoiceId ?? null, ...(siteLabel !== undefined ? { invoiceLayout: 2 as const } : {}) };
 }
 
 function writeDrawInvoice(database: BillingDatabase, jobId: string, draw: Draw, at: string, wording: ReturnType<WordingStore['read']>) {
@@ -162,7 +162,7 @@ function writeDrawInvoice(database: BillingDatabase, jobId: string, draw: Draw, 
     number,
     sequence,
     issue: { issuedAt: issue.preparedInvoice ? issue.issuedAt : at, issueDate: face.issueDate, actor: issue.actor, requestId: issue.requestId, face, digest: faceDigest(face),
-      ...('invoiceLayout' in prepared && prepared.invoiceLayout === 1 ? { invoiceLayout: 1 as const } : {}) },
+      ...(prepared.invoiceLayout ? { invoiceLayout: prepared.invoiceLayout } : {}) },
     void: null,
     replacesInvoiceId,
     replacedByInvoiceId: null,

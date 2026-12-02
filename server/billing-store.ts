@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { defaultContract } from '../src/billing/contract-wording.ts';
-import { BillingError, defaultNextNumber, defaultPrefix, invoiceNumberText, type Actor, type BillingSettings, type Business, type BusinessSigner, type Customer, type Invoice } from '../src/billing/model.ts';
+import { BillingError, defaultNextNumber, defaultPrefix, invoiceNumberText, type Actor, type BillingSettings, type Business, type BusinessSigner, type Customer, type Invoice, type InvoiceLayoutVersion } from '../src/billing/model.ts';
 import { defaultWaivers } from '../src/billing/waiver.ts';
 import type { KeptDrawPaper } from '../src/documents/paper.ts';
 import { sampleWordingNotice, type PaperEntry } from '../src/documents/wording.ts';
@@ -38,7 +38,7 @@ type LegacySettings = Omit<StoredSettings, 'business' | 'logo'> & {
 export type BillingJournalEntry = { operation: string; payloadHash: string; subject: string; revision: number; data: unknown };
 
 export type StoredInvoice = Invoice & {
-  issue: (NonNullable<Invoice['issue']> & { paper?: KeptDrawPaper; paperStaged?: true; invoiceLayout?: 1 }) | null;
+  issue: (NonNullable<Invoice['issue']> & { paper?: KeptDrawPaper; paperStaged?: true; invoiceLayout?: InvoiceLayoutVersion }) | null;
   void: (NonNullable<Invoice['void']> & { paper?: KeptDrawPaper; paperStaged?: true }) | null;
 };
 
@@ -200,7 +200,7 @@ export function createBillingStore(directory: string): BillingStore {
     attachInvoicePaper(invoiceId, reference) {
       const { database } = load();
       const invoice = ownValue(database.invoices, invoiceId);
-      if (invoice?.kind !== 'standalone' || invoice.issue?.invoiceLayout !== 1) throw new Error('invoice_layout_missing');
+      if (invoice?.kind !== 'standalone' || !invoice.issue?.invoiceLayout) throw new Error('invoice_layout_missing');
       if (invoice.issue.paper) return invoice.issue.paper;
       invoice.issue.paper = reference;
       invoice.issue.paperStaged = true;

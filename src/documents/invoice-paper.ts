@@ -1,4 +1,4 @@
-import type { InvoiceFace } from '../billing/model.ts';
+import type { InvoiceFace, InvoiceLayoutVersion } from '../billing/model.ts';
 import { drawTaxLabel, formatMoney } from '../draws/model.ts';
 import { sha256Hex } from '../draws/packet.ts';
 import type { PaperDescription, PaperFlowBlock, PaperIdentity, PaperText } from './paper.ts';
@@ -15,7 +15,7 @@ export type InvoicePaperFace = Pick<InvoiceFace,
 const dateFormat = new Intl.DateTimeFormat('en-US', { dateStyle: 'long', timeZone: 'UTC' });
 const linesOf = (value: string) => value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
 
-export function invoicePaper(face: InvoicePaperFace, voided = false): PaperDescription {
+export function invoicePaper(face: InvoicePaperFace, voided = false, version: InvoiceLayoutVersion = 2): PaperDescription {
   const { number, seller, job, billTo, kind, drawNumber, packet, taxRateBps, subtotalCents, taxCents, totalCents } = face;
   const rows = face.lines.map(({ description, amountCents, taxable }) => ({
     description, amount: formatMoney(amountCents), taxable: kind === 'standalone' ? taxRateBps !== 0 : taxable === true,
@@ -55,7 +55,7 @@ export function invoicePaper(face: InvoicePaperFace, voided = false): PaperDescr
   if (face.memo.trim()) blocks.push({ kind: 'flow-copy', heading: 'NOTES', text: face.memo.trim() });
   if (face.replacesNumber) blocks.push({ kind: 'flow-copy', text: `Replaces ${face.replacesNumber} (void)` });
   return {
-    layout: { name: 'invoice', version: 1 }, page: { size: 'letter', direction: 'upright' },
+    layout: { name: 'invoice', version }, page: { size: 'letter', direction: 'upright' },
     letterhead: seller, title, shortName: title, subject: billTo?.name ?? '', blocks: [],
     ...(voided ? { mark: 'VOID' } : {}),
     sections: [{ kind: 'flow', continuation: { left: seller.name, right: `${heading}${number ? ` ${number}` : ''} (continued)` },

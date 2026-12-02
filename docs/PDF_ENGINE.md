@@ -1,5 +1,20 @@
 # PDF engine decision
 
+## Invoice text coverage
+
+Invoice layout version 2 uses Helvetica for printable WinAnsi Latin and punctuation, with two selectable Han characters in a local TrueType subset. The subset covers 李 (U+674E) and 門 (U+9580) in regular and bold. Preview and PDF use the same line lengths and positioned runs. Other Han characters, kana, Hangul, Greek, Cyrillic, right-to-left or shaping-dependent scripts, combining sequences and emoji are outside this coverage. New invoice PDF requests identify the first unsupported code point. The source remains saved and an issue refusal leaves the draft and numbering intact. Earlier paper layouts and kept PDFs retain their original rendering.
+
+The subset comes from [Noto Sans SC 2.004-H2 at Google Fonts commit 2894aab](https://github.com/google/fonts/tree/2894aab31764f10f29c421bdfd2340d3b382d384/ofl/notosanssc). It was made with FontTools 4.68.0 by instantiating the 400 and 700 weights, keeping only the two Unicode mappings and their outlines, dropping layout features, and naming the derivative Projects Han. Both glyphs advance exactly 1,000 units per 1,000-unit em. The original [SIL OFL 1.1 and copyright notice](../public/licenses/ProjectsHan-OFL.txt) ship with the app.
+
+| File | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Upstream `NotoSansSC[wght].ttf` | 17,772,300 | `a3041811a78c361b1de50f953c805e0244951c21c5bd412f7232ef0d899af0da` |
+| `ProjectsHan-Regular.ttf` | 2,364 | `567ad83891beb98db16c2188ca7f40c351690e261cbf111aef5d60f9152086e1` |
+| `ProjectsHan-Bold.ttf` | 2,340 | `8b807d41613b8ab48b03205e9162de279ace96be5b28424dfa7059195a3d37bc` |
+| `ProjectsHan-OFL.txt` | 4,388 | `1c05c68c34f9708415aada51f17e1b0092d2cea709bf4a94cd38114f9e73d7d9` |
+
+## Renderer comparison
+
 The document kit uses jsPDF 4.2.1 with standard Helvetica and [Alex Brush](https://github.com/google/fonts/tree/3f9fd6d69e4159a8aa05055539ed1acc1b3986a3/ofl/alexbrush) under the [SIL Open Font License](../src/documents/fonts/AlexBrush-OFL.txt). It converts logos to grayscale with the locked fast-png package and the [jpeg-js 0.4.4 decoder](https://www.npmjs.com/package/jpeg-js/v/0.4.4), vendored with its [license](../src/documents/vendor/jpeg-js-LICENSE.txt).
 
 Adopt **jsPDF 4.2.1** for the synthetic proof. It accepts the caller's file ID through a public API, produced identical Node and browser bytes, and requested 129,396 gzipped bytes of JavaScript on demand in the proof. PDFKit was faster in the BrowserOS Neo comparison, but needed a private field for the exact file ID and requested 235,724 gzipped bytes of JavaScript. The pick is for lead confirmation before a document kit is built.

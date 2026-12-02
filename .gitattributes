@@ -3,3 +3,4 @@ public/grid/** -text
 src/design/tokens.css -text
 src/design/grid-vars.css -text
 src/design/LICENSE-PRIMER -text
+public/licenses/ProjectsHan-OFL.txt -text whitespace=-blank-at-eol

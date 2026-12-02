@@ -110,10 +110,12 @@ test('standalone invoice issue keeps a verified PDF, with CLI, MCP, VOID and leg
     await rm(directory, { recursive: true, force: true });
   });
   result(call('billing.update_settings', { baseRevision: 1, requestId: 'seller', business: sampleBusiness }));
-  result(call('billing.create_customer', { requestId: 'customer', customerId: 'buyer', name: 'Training Buyer', billingAddress: '1 Initial Example Road' }));
+  const customerName = 'Training Café 李門';
+  const description = 'Café李門 panel — €50';
+  result(call('billing.create_customer', { requestId: 'customer', customerId: 'buyer', name: customerName, billingAddress: '1 Initial Example Road' }));
   const input = { invoiceId: 'synthetic-sale' };
   result(call('billing.create_invoice', { ...input, requestId: 'draft', customerId: 'buyer' }));
-  result(call('billing.put_invoice_line', { ...input, baseRevision: 1, requestId: 'line-a', line: { lineId: 'a', description: 'Training panel', amountCents: 60_000 } }));
+  result(call('billing.put_invoice_line', { ...input, baseRevision: 1, requestId: 'line-a', line: { lineId: 'a', description, amountCents: 60_000 } }));
   result(call('billing.put_invoice_line', { ...input, baseRevision: 2, requestId: 'line-b', line: { lineId: 'b', description: 'Training layout', amountCents: 40_000 } }));
   const draft = result<DrawPaperFile>(call('paper.invoice', { ...input, preview: true }));
   assert.ok(draft.preview);
@@ -135,6 +137,15 @@ test('standalone invoice issue keeps a verified PDF, with CLI, MCP, VOID and leg
   const issued = billing.read().invoices[input.invoiceId]!.issue!;
   assert.equal(kept.sha256, issued.paper?.sha256);
   assert.ok(verifyFace(issued.face, issued.digest));
+  assert.equal(issued.face.billTo.name, customerName);
+  assert.equal(issued.face.lines[0]?.description, description);
+  const bytes = Buffer.from(kept.bytesBase64, 'base64').toString('latin1');
+  assert.match(bytes, /\/BaseFont \/Helvetica-Bold/);
+  for (const style of ['Regular', 'Bold']) {
+    assert.equal(bytes.split(`/BaseFont /ProjectsHan-${style}\n`).length - 1, 2);
+  }
+  assert.equal([...bytes.matchAll(/<\d{4}><674e>/gi)].length, 2);
+  assert.equal([...bytes.matchAll(/<\d{4}><9580>/gi)].length, 2);
   assert.equal(issued.face.totalCents, 108_250);
   assert.notEqual(kept.sha256, draft.sha256);
   result(call('billing.update_settings', { baseRevision: 2, requestId: 'new-seller', business: { ...sampleBusiness, name: 'Later Training Shop' } }));
@@ -211,7 +222,7 @@ test('invoice publication follows the committed ledger and recovers from frozen 
   assert.match(result<PaperFile>(call('paper.invoice', input)).fileName, /^draft-/);
   await rmdir(ledgerTemp);
   result(call('billing.put_invoice_line', { ...input, baseRevision: 3, requestId: 'edited', line: {
-    lineId: 'training', description: 'After draft edit', amountCents: 200,
+    lineId: 'training', description: 'After draft edit 李門', amountCents: 200,
   } }));
   const retry = { ...issue, baseRevision: 4, requestId: 'committed' };
   const renameSync = fs.renameSync;
@@ -234,7 +245,7 @@ test('invoice publication follows the committed ledger and recovers from frozen 
   const recovered = result<DrawPaperFile>(call('paper.invoice', { ...input, preview: true }));
   assert.equal(recovered.sha256, staged.sha256);
   const rendered = framePaper(recovered.preview!).pages.flat().flatMap((command) => command.kind === 'text' ? [command.value] : []);
-  assert.ok(rendered.includes('After draft edit'));
+  assert.ok(rendered.includes('After draft edit 李門'));
   assert.ok(!rendered.includes('Before failed commit'));
   assert.equal(billing.read().settings.nextNumber, 2);
   result(call('billing.issue_invoice', retry));
@@ -271,6 +282,35 @@ test('invoice publication follows the committed ledger and recovers from frozen 
   catchUpStandalonePapers(billing, (_id, error) => { throw error; });
   assert.equal(billing.read().invoices[input.invoiceId]?.issue?.paper?.sha256, recovered.sha256);
   assert.deepEqual(result(call('paper.invoice', { ...input, preview: true })), recovered);
+});
+
+test('unsupported invoice characters stay in the saved draft and cannot be issued with corrupt text', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'projects-invoice-unsupported-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const store = createJobStore(directory);
+  const actor = { kind: 'person' } as const;
+  const now = () => '2041-04-07T12:00:00.000Z';
+  const call = (name: string, input: Record<string, unknown>) => runOperation(store, name, input, actor, now);
+  const input = { invoiceId: 'unsupported-draft' };
+  const description = 'Synthetic timing \u{1F552}';
+  result(call('billing.update_settings', { baseRevision: 1, requestId: 'seller', business: sampleBusiness }));
+  result(call('billing.create_customer', { requestId: 'buyer', customerId: 'buyer', name: 'Training Buyer' }));
+  result(call('billing.create_invoice', { ...input, requestId: 'draft', customerId: 'buyer' }));
+  result(call('billing.put_invoice_line', { ...input, baseRevision: 1, requestId: 'line', line: { lineId: 'line', description, amountCents: 100 } }));
+  result(call('billing.update_invoice', { ...input, baseRevision: 2, requestId: 'rate', changes: { taxRateBps: 0 } }));
+  const billing = billingStoreFor(store);
+  const before = billing.read();
+  for (const refusal of [
+    call('paper.invoice', { ...input, preview: true }),
+    call('billing.issue_invoice', { ...input, baseRevision: 3, requestId: 'issue', issueDate: '2041-04-07' }),
+  ]) {
+    assert.equal(httpStatus(refusal), 422);
+    assert.ok(!refusal.ok && refusal.error.code === 'invoice_text_unsupported');
+    assert.match(refusal.error.message, /U\+1F552/);
+  }
+  assert.deepEqual(billing.read(), before);
+  assert.equal(before.invoices[input.invoiceId]?.draft.lines[0]?.description, description);
+  assert.ok(!(await readdir(directory)).includes('paper'));
 });
 
 test('paper.draw exports previews and kept Draw PDFs through HTTP, CLI and MCP, and refuses a legacy issue', async (t) => {
@@ -362,6 +402,7 @@ test('paper.draw exports previews and kept Draw PDFs through HTTP, CLI and MCP, 
   const invoicePreview = result<DrawPaperFile>(call('paper.invoice', { ...billingInvoice, preview: true }));
   assert.ok(invoicePreview.preview);
   assert.equal(invoicePreview.layout.name, 'invoice');
+  assert.equal(invoicePreview.layout.version, 2);
   const invoiceFrame = framePaper(invoicePreview.preview);
   assert.equal(invoiceFrame.pages.length, 1);
   assert.match(invoiceFrame.pages.flat().flatMap((command) => command.kind === 'text' ? [command.value] : []).join('\n'),

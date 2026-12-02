@@ -72,6 +72,7 @@ const billingRefusals: Record<string, number> = {
   draw_invoice_not_saved: 503,
   paper_file_damaged: 503,
   paper_not_saved: 503,
+  invoice_text_unsupported: 422,
   logo_not_set: 404,
   logo_digest_mismatch: 503,
 };
@@ -176,8 +177,8 @@ function invoiceView(database: BillingDatabase, invoice: StoredInvoice) {
     blockers: invoice.status === 'draft' ? issueBlockers(invoice.draft) : [],
     replacesNumber: replaces?.number ?? null,
     replacedByNumber: replacedBy?.number ?? null,
-    ...(invoice.issue?.paper || (invoice.kind === 'standalone' && invoice.issue?.invoiceLayout === 1)
-      ? { paperView: 'kept' as const } : invoice.issue?.invoiceLayout === 1 ? { paperView: 'preview' as const } : {}),
+    ...(invoice.issue?.paper || (invoice.kind === 'standalone' && invoice.issue?.invoiceLayout)
+      ? { paperView: 'kept' as const } : invoice.issue?.invoiceLayout ? { paperView: 'preview' as const } : {}),
   };
 }
 
@@ -710,7 +711,7 @@ const issueInvoice = writeOperation(
     invoice.status = 'issued';
     invoice.number = number;
     invoice.sequence = sequence;
-    invoice.issue = { issuedAt, issueDate, actor: context.actor, requestId: input.requestId as string, face, digest: faceDigest(face), invoiceLayout: 1, paper, paperStaged: true };
+    invoice.issue = { issuedAt, issueDate, actor: context.actor, requestId: input.requestId as string, face, digest: faceDigest(face), invoiceLayout: 2, paper, paperStaged: true };
     invoice.revision += 1;
     if (replaced) {
       replaced.replacedByInvoiceId = invoice.invoiceId;

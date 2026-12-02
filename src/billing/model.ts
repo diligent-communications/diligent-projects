@@ -134,7 +134,11 @@ export type InvoiceStatus = 'draft' | 'issued' | 'void';
 export type IssueRecord = { issuedAt: string; issueDate: string; actor: Actor; requestId: string; face: InvoiceFace; digest: string };
 export type VoidRecord = { voidedAt: string; actor: Actor; requestId: string; reason: string; packetPaper?: KeptDrawPaper };
 
-export type PreparedDrawInvoice = { sequence: number; face: Omit<InvoiceFace, 'packet'>; replacesInvoiceId: string | null };
+export type InvoiceLayoutVersion = 1 | 2;
+export type PreparedDrawInvoice = {
+  sequence: number; face: Omit<InvoiceFace, 'packet'>; replacesInvoiceId: string | null;
+  invoiceLayout?: InvoiceLayoutVersion;
+};
 
 export type Invoice = {
   invoiceId: string;

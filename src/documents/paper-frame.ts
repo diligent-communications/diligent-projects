@@ -1,3 +1,4 @@
+import { helveticaAscii, invoiceTextRuns, measureInvoiceText, type InvoiceTextRun } from './invoice-text.ts';
 import { formatMoney } from '../draws/model.ts';
 import type { FixedTableRow, PaperBlock, PaperDescription, PaperFlowBlock, PaperFlowSection, PaperLogo, PaperPageBlock, PaperSection, ParagraphPart, TableColumn, TableRow } from './paper.ts';
 
@@ -6,7 +7,7 @@ export const gray = { dark: 28, muted: 105, band: 235, mark: 239, light: 242, ru
 type Ink = keyof typeof gray;
 
 export type PaperCommand =
-  | { kind: 'text'; value: string; x: number; y: number; size: number; face: Face; ink: Ink; right?: boolean; center?: boolean; angle?: number }
+  | { kind: 'text'; value: string; x: number; y: number; size: number; face: Face; ink: Ink; right?: boolean; center?: boolean; angle?: number; runs?: InvoiceTextRun[] }
   | { kind: 'rule'; x: number; y: number; width: number; ink?: Ink; weight?: number }
   | { kind: 'fill' | 'box'; x: number; y: number; width: number; height: number; ink?: Ink }
   | { kind: 'logo'; x: number; y: number; width: number; height: number; logo: PaperLogo };
@@ -26,13 +27,8 @@ const widths = {
 
 // The waiver positions adjacent plain and bold runs independently. Use full Helvetica
 // advances there so rounding over a line of prose does not consume an inter-word space.
-const waiverWidths = {
-  plain: [278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,278,278,584,584,584,556,1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,667,778,722,667,611,722,667,944,667,667,611,278,278,278,469,556,333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,556,556,333,500,278,556,500,722,500,500,500,334,260,334,584],
-  bold: [278,333,474,556,556,889,722,238,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,333,333,584,584,584,611,975,722,722,722,722,667,611,778,722,278,556,722,611,833,722,778,667,778,722,667,611,722,667,944,667,667,611,333,278,333,584,556,333,556,611,556,611,556,333,611,611,278,278,556,278,889,611,611,611,611,389,556,333,611,556,778,556,556,500,389,280,389,584],
-};
-
 function measureWaiver(value: string, size: number, face: Exclude<Face, 'script'>) {
-  const advances = waiverWidths[face === 'bold' ? 'bold' : 'plain'];
+  const advances = helveticaAscii[face === 'bold' ? 'bold' : 'plain'];
   let units = 0;
   for (const char of value) units += advances[char.normalize('NFD').charCodeAt(0) - 32] ?? 1000;
   return units * size / 1000;
@@ -123,13 +119,14 @@ function wrap(runs: readonly Run[], maxWidth: number, size: number, measureRun: 
   return lines;
 }
 
-function wrappedText(value: string, available: number, size: number, face: Exclude<Face, 'script'> = 'plain') {
-  return wrap([{ value, face }], available, size).map((line) =>
+function wrappedText(value: string, available: number, size: number, face: Exclude<Face, 'script'> = 'plain', measureRun: typeof measureWaiver = measure) {
+  return wrap([{ value, face }], available, size, measureRun).map((line) =>
     line.map(({ run }) => 'value' in run ? run.value : '').join(''));
 }
 
-function fit(value: string, width: number, size: number, face: Face) {
-  return Math.min(size, width * size / (measure(value, size, face) || 1));
+function fit<F extends Face>(value: string, width: number, size: number, face: F,
+  measureRun: (value: string, size: number, face: F) => number = measure) {
+  return Math.min(size, width * size / (measureRun(value, size, face) || 1));
 }
 
 function makeLetterhead(paper: PaperDescription, width: number) {
@@ -583,7 +580,12 @@ function frameFixedTable(section: Extract<PaperSection, { kind: 'table-pages' }>
   return pages;
 }
 
-function frameFlow(section: PaperFlowSection, mark: PaperDescription['mark'], width: number, height: number) {
+function frameFlow(section: PaperFlowSection, mark: PaperDescription['mark'], width: number, height: number, invoiceUnicode: boolean) {
+  const measureRun = invoiceUnicode ? measureInvoiceText : measure;
+  const wrapText = (value: string, available: number, size: number, face: Exclude<Face, 'script'> = 'plain') =>
+    wrappedText(value, available, size, face, measureRun);
+  const fitText = (value: string, available: number, size: number, face: Exclude<Face, 'script'>) =>
+    fit(value, available, size, face, measureRun);
   const left = 48;
   const right = width - left;
   const valueX = right - 20;
@@ -601,9 +603,10 @@ function frameFlow(section: PaperFlowSection, mark: PaperDescription['mark'], wi
       page.push(text(mark, (width - markWidth * 0.866) / 2, (height + markWidth * 0.5) / 2, 110, 'bold', 'mark', false, 30));
     }
     if (pages.length > 1) {
-      const { left: name, right: title } = section.continuation;
-      page.push(text(name, left, 62, fit(name, span * 0.44, 12, 'bold'), 'bold'),
-        text(title, right, 62, fit(title, span * 0.54, 12, 'bold'), 'bold', 'dark', true));
+      const { left: seller, right: title } = section.continuation;
+      const name = invoiceUnicode ? seller.replace(/\s+/g, ' ').trim() : seller;
+      page.push(text(name, left, 62, fitText(name, span * 0.44, 12, 'bold'), 'bold'),
+        text(title, right, 62, fitText(title, span * 0.54, 12, 'bold'), 'bold', 'dark', true));
       y = 82;
     }
   }
@@ -614,19 +617,19 @@ function frameFlow(section: PaperFlowSection, mark: PaperDescription['mark'], wi
 
   function heading(block: Extract<PaperFlowBlock, { kind: 'document-heading' }>) {
     const { name, title, fields, notice } = block;
-    page.push(text(title, right, 66, fit(title, span * 0.40, 22, 'bold'), 'bold', 'dark', true));
+    page.push(text(title, right, 66, fitText(title, span * 0.40, 22, 'bold'), 'bold', 'dark', true));
     for (const [index, field] of fields.entries()) {
       const baseline = 86 + index * 13;
       page.push(text(field.label, right - 112, baseline, 9, 'plain', 'muted', true),
-        text(field.text, right, baseline, fit(field.text, 109, 9.5, 'bold'), 'bold', 'dark', true));
+        text(field.text, right, baseline, fitText(field.text, 109, 9.5, 'bold'), 'bold', 'dark', true));
     }
     y = 62;
-    for (const line of name.split(/\r?\n/).flatMap((part) => wrappedText(part, span * 0.56, 16, 'bold'))) {
+    for (const line of name.split(/\r?\n/).flatMap((part) => wrapText(part, span * 0.56, 16, 'bold'))) {
       reserve(4);
       page.push(text(line, left, y, 16, 'bold'));
       y += 16;
     }
-    const details = block.details.flatMap((line) => wrappedText(line, span * 0.56, 9));
+    const details = block.details.flatMap((line) => wrapText(line, span * 0.56, 9));
     for (const line of details) {
       reserve(4);
       page.push(text(line, left, y, 9, 'plain', 'muted'));
@@ -635,7 +638,7 @@ function frameFlow(section: PaperFlowSection, mark: PaperDescription['mark'], wi
     y = Math.max(pages.length === 1 ? Math.max(128, 102 + fields.length * 13) : 0, y);
     reserve(notice ? 18 : 0);
     if (notice) {
-      page.push(text(notice, left, y, fit(notice, span, 10, 'bold'), 'bold'));
+      page.push(text(notice, left, y, fitText(notice, span, 10, 'bold'), 'bold'));
       y += 18;
     }
     page.push({ ...rule(left, y, span), weight: 0.75, ink: 'rule' });
@@ -647,7 +650,7 @@ function frameFlow(section: PaperFlowSection, mark: PaperDescription['mark'], wi
     const columns = block.columns.map(({ label, lines }, index) => ({
       label, x: block.columns.length === 1 ? left : left + index * (columnWidth + gap),
       lines: lines.flatMap(({ text: value, face }) => value.split(/\r?\n/).flatMap((part) =>
-        wrappedText(part, columnWidth, 9.5, face).map((line) => ({ value: line, face })))),
+        wrapText(part, columnWidth, 9.5, face).map((line) => ({ value: line, face })))),
     }));
     const depth = Math.max(1, ...columns.map(({ lines }) => lines.length));
     for (let start = 0; start < depth;) {
@@ -677,7 +680,7 @@ function frameFlow(section: PaperFlowSection, mark: PaperDescription['mark'], wi
     reserve(26 + (block.rows.length ? 27.5 : 0));
     band();
     for (const row of block.rows) {
-      const description = wrappedText(row.text, span - 126, 9.5);
+      const description = wrapText(row.text, span - 126, 9.5);
       for (let start = 0; start < description.length;) {
         if (y + 27.5 > bottom) {
           nextPage();
@@ -687,8 +690,8 @@ function frameFlow(section: PaperFlowSection, mark: PaperDescription['mark'], wi
         const chunk = description.slice(start, start + room);
         chunk.forEach((line, index) => page.push(text(line, left + 6, y + 12 + index * 12.5, 9.5)));
         if (start === 0) {
-          page.push(text(row.value, valueX, y + 12, fit(row.value, 102, 9.5, 'plain'), 'plain', 'dark', true));
-          if (row.suffix) page.push(text(row.suffix, right - 13, y + 12, fit(row.suffix, 13, 9.5, 'plain')));
+          page.push(text(row.value, valueX, y + 12, fitText(row.value, 102, 9.5, 'plain'), 'plain', 'dark', true));
+          if (row.suffix) page.push(text(row.suffix, right - 13, y + 12, fitText(row.suffix, 13, 9.5, 'plain')));
         }
         start += chunk.length;
         y += 27.5 + (chunk.length - 1) * 12.5;
@@ -703,7 +706,7 @@ function frameFlow(section: PaperFlowSection, mark: PaperDescription['mark'], wi
     reserve(depth);
     const ruleX = left + span * (216 / 516);
     function row(label: string, value: string, baseline: number, size: number, face: 'plain' | 'bold') {
-      const labelRight = Math.min(valueX - 54, valueX - measure(value, size, face) - 14);
+      const labelRight = Math.min(valueX - 54, valueX - measureRun(value, size, face) - 14);
       page.push(text(label, labelRight, baseline, size, face, face === 'bold' ? 'dark' : 'muted', true),
         text(value, valueX, baseline, size, face, 'dark', true));
     }
@@ -727,7 +730,7 @@ function frameFlow(section: PaperFlowSection, mark: PaperDescription['mark'], wi
           y += 23;
           page.push(text(block.heading, left, y, 8, 'bold', 'muted'));
         }
-        for (const line of wrappedText(block.text, span, block.heading ? 9.5 : 8)) {
+        for (const line of wrapText(block.text, span, block.heading ? 9.5 : 8)) {
           const advance = block.heading ? 12.5 : 20;
           reserve(advance);
           y += advance;
@@ -740,6 +743,17 @@ function frameFlow(section: PaperFlowSection, mark: PaperDescription['mark'], wi
   for (const [index, current] of pages.entries()) {
     current.push(text(`${title} · ${pagination.prefix}${index + 1}${pagination.separator}${pages.length}`, right - 4, height - 26, 8, 'plain', 'muted', true));
   }
+  if (invoiceUnicode) {
+    for (const commands of pages) {
+      for (const command of commands) {
+        if (command.kind !== 'text' || command.face === 'script') continue;
+        const mixed = invoiceTextRuns(command.value, command.size, command.face);
+        if (!mixed) continue;
+        const start = command.x - (command.right ? mixed.width : command.center ? mixed.width / 2 : 0);
+        command.runs = mixed.runs.map((run) => ({ ...run, x: start + run.x }));
+      }
+    }
+  }
   return pages;
 }
 
@@ -749,7 +763,7 @@ function frameSections(paper: PaperDescription, width: number, height: number) {
   const footerY = height - 24;
   for (const section of paper.sections!) {
     if (section.kind === 'flow') {
-      pages.push(...frameFlow(section, paper.mark, width, height));
+      pages.push(...frameFlow(section, paper.mark, width, height, paper.layout.name === 'invoice' && paper.layout.version === 2));
       continue;
     }
     const { bottom } = sectionHeader(paper, section, width);

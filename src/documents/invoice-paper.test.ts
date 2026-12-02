@@ -107,3 +107,29 @@ test('invoice page breaks keep one complete totals block and never repeat a spli
   assert.equal(split.flatMap(words).filter((word) => word.value === '$246.82').length, 1);
   assert.equal(split.flatMap(words).filter((word) => word.value === 'T').length, 1);
 });
+
+test('mixed-script invoice runs retain the source characters and fit the existing description column', () => {
+  const fragment = 'Café李門 Œuvre — €50. ';
+  const description = fragment.repeat(15).trim();
+  const lines = Array.from({ length: 8 }, (_, index) => ({
+    lineId: `mixed-${index}`, description, amountCents: 100,
+  }));
+  const paper = invoicePaper({ ...face, lines, billTo: { name: 'Training 李門', billingAddress: '' } });
+  const { pages, height } = framePaper(paper);
+  const commands = pages.flatMap(words);
+  const rows = commands.filter((command) => command.x === 54 && command.value !== 'Description');
+  assert.ok(pages.length > 1);
+  assert.ok(rows.map(({ value }) => value).join(' ') === Array(lines.length).fill(description).join(' '));
+  for (const { runs, x, y, size } of rows.filter((command) => command.runs)) {
+    assert.ok(y < height - 47);
+    let next = x;
+    for (const run of runs!) {
+      assert.ok(Math.abs(run.x - next) < 0.000001);
+      if (run.han) assert.ok(Math.abs(run.width - [...run.value].length * size) < 0.000001);
+      next += run.width;
+    }
+    assert.ok(next <= x + 390 + 0.000001);
+  }
+  assert.equal(commands.filter(({ value }) => value === '$1.00').length, lines.length);
+  assert.equal(commands.filter(({ value }) => value === 'This invoice').length, 1);
+});
