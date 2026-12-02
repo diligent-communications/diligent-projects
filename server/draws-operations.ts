@@ -19,7 +19,7 @@ import { wordingField } from '../src/billing/wording-fields.ts';
 import { applyDrawCommand, drawCommandTypes, parseDrawCommand, type DrawCommand, type DrawCommandType } from '../src/draws/commands.ts';
 import { findChangeOrder, readChangeOrders } from '../src/draws/change-orders.ts';
 import { acceptedDrawTaxRate, assertBookComputable, bookLineTaxChoices, contingencyLedger, costPlusEntries, drawHelperRows, drawTotals, entryCents, findDraw, issueBlockers, parseNewBook } from '../src/draws/engine.ts';
-import { changeOrdersCategoryId, drawItemFields, DrawsError, drawsIdPattern, formatMoney, isDrawsId, localBusinessDate, maxBillDocumentBytes, maxLineNoteLength, messageForCode, type Actor, type BillDocument, type DrawBook, type DrawGroup, type DrawPricing } from '../src/draws/model.ts';
+import { changeOrdersCategoryId, drawItemFields, DrawsError, drawsIdPattern, formatMoney, isDrawsId, localBusinessDate, maxBillDocumentBytes, maxChangeOrderScopeLength, maxLineNoteLength, messageForCode, type Actor, type BillDocument, type DrawAuthorization, type DrawBook, type DrawGroup, type DrawPricing } from '../src/draws/model.ts';
 import { buildDraftPacketPreview, reprintPacket, sha256Hex, sha256HexBytes } from '../src/draws/packet.ts';
 import { drawJobSummary, lineFinish, wholeJobFigures } from '../src/draws/sheet-figures.ts';
 import { lookupBills, preflightBill, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
@@ -43,7 +43,9 @@ import { estimateLockState } from './estimate-lock.ts';
 import type { JobStore, StoredJob } from './job-store.ts';
 import { drawsStoreFor, sha256Bytes, type DrawsApplyResult, type DrawsChange, type DrawsRecord, type DrawsStore } from './draws-store.ts';
 import { billingStoreFor, type BillingStore } from './billing-store.ts';
-import { checkDrawIssue, drawInvoiceFacts, drawInvoiceFactsFor, drawInvoiceId, issueDrawInvoice, requireVoidDrawInvoice } from './draw-invoices.ts';
+import { checkDrawIssue, drawInvoiceFacts, drawInvoiceFactsFor, drawInvoiceId, finishPendingDrawInvoices, issueDrawInvoice, prepareDrawInvoice, requireVoidDrawInvoice } from './draw-invoices.ts';
+import { keepDrawPaper, paperProfile } from './paper-operations.ts';
+import { drawPaper, drawPaperFileName } from '../src/documents/draw-paper.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
 // Store
@@ -106,6 +108,7 @@ const drawsRefusals: Record<string, number> = {
   document_too_large: 413,
   document_write_unverified: 503,
   draw_invoice_not_saved: 503,
+  paper_not_saved: 503,
 };
 
 /** Turn a Draws engine refusal into an operation refusal; anything else is thrown as it is. */
@@ -167,7 +170,7 @@ const rowFields = ['rowId', 'description', 'amountCents', 'attributedLineId', 'c
 const billFields = ['billId', 'vendorLabel', 'billNumber', 'description', 'amountCents', 'costCode', 'documentSha256', 'document'] as const;
 const documentFields = ['fileName', 'mediaType', 'byteLength', 'sha256'] as const;
 const billChangeFields = ['vendorLabel', 'billNumber', 'description', 'amountCents', 'costCode'] as const;
-const changeOrderChangeFields = ['description', 'amountCents', 'attributedLineId', 'costCode', 'taxable'] as const;
+const changeOrderChangeFields = ['description', 'amountCents', 'attributedLineId', 'costCode', 'taxable', 'scheduleImpactDays', 'scope'] as const;
 
 function checkNewBookShape(value: unknown) {
   const book = strictObject(value, 'book', bookFields);
@@ -199,7 +202,10 @@ function checkTaxable(value: Record<string, unknown>, field: string, required: b
  * What the Draws rule path can reach: the Draws store, the writer and the clock; the Billing store, read to check that
  * a Draw's invoice is void before it is reopened; and, for an issue, the invoice ID the server derived for it.
  */
-export type DrawsContext = { store: DrawsStore; actor: Actor; now: () => string; billing?: BillingStore; invoiceId?: string; authorization?: import('../src/draws/model.ts').DrawAuthorization };
+export type DrawsContext = {
+  store: DrawsStore; actor: Actor; now: () => string; billing?: BillingStore; invoiceId?: string;
+  authorization?: DrawAuthorization; changeOrderAuthorization?: DrawAuthorization;
+};
 
 function drawsContext(context: OperationContext): DrawsContext {
   return { store: drawsStoreFor(context.store), actor: context.actor, now: context.now, billing: billingStoreFor(context.store) };
@@ -404,13 +410,13 @@ const commandInputs: Record<DrawCommandType, { properties: Record<string, FieldS
   remove_contingency_row: { properties: { drawId: drawIdField, rowId: id('Contingency row ID.') } },
   add_change_order: {
     properties: {
-      changeOrder: { type: 'object', description: 'Draft change order: { changeOrderId, description, amountCents, taxable (required boolean), pricing? (fixed_price), attributedLineId?, costCode? }.' },
+      changeOrder: { type: 'object', description: 'Draft change order: { changeOrderId, description, amountCents, taxable (required boolean), pricing? (fixed_price), attributedLineId?, costCode?, scheduleImpactDays? (whole days or null), scope? (text or null) }.' },
     },
   },
   update_change_order: {
     properties: {
       changeOrderId: changeOrderIdField,
-      changes: { type: 'object', description: 'Draft changes: { description?, amountCents?, taxable? (boolean), attributedLineId?, costCode? }. Omitted fields are kept and null clears an attribution or code.' },
+      changes: { type: 'object', description: 'Draft changes: { description?, amountCents?, taxable? (boolean), attributedLineId?, costCode?, scheduleImpactDays? (whole days or null), scope? (text or null) }. Omitted fields are kept. Null clears attribution, code, days or scope.' },
     },
   },
   choose_change_order_tax: { properties: { changeOrderId: changeOrderIdField, taxable: taxChoiceField } },
@@ -420,7 +426,10 @@ const commandInputs: Record<DrawCommandType, { properties: Record<string, FieldS
       changeOrderId: changeOrderIdField,
       approvedBy: { type: 'string', minLength: 1, maxLength: 200, description: 'Name of the customer who approved this outside Projects.' },
       approvedOn: { type: 'string', description: 'Approval day in YYYY-MM-DD, today or earlier.' },
+      scheduleImpactDays: { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER, nullable: true, description: 'Optional schedule impact in whole days. Null clears it.' },
+      scope: { type: 'string', maxLength: maxChangeOrderScopeLength, nullable: true, description: 'Optional longer scope for the printed order. Null clears it.' },
     },
+    required: ['changeOrderId', 'approvedBy', 'approvedOn'],
   },
   void_change_order: {
     properties: {
@@ -513,10 +522,10 @@ const commandText: Record<DrawCommandType, { title: string; description: string;
   choose_contingency_tax: { title: 'Choose tax for a saved Contingency charge', description: 'Supply the missing tax choice for a draft Contingency charge saved before line tax.', app: 'Draws: Contingency charge pane, Tax' },
   remove_contingency_row: { title: 'Remove a Contingency charge', description: 'Remove a Contingency charge from a draft.', app: 'Draws sheet: Remove on a Contingency charge, or Remove in its pane' },
   add_change_order: { title: 'Draft a change order', description: 'Add a positive, fixed-price draft change order to this job’s register.', app: 'Draws sheet: Change orders band, New change order, Amount, Add. The row appears under its named line when visible, otherwise in the band.' },
-  update_change_order: { title: 'Edit a change order', description: 'Edit a draft change order’s description, amount, attribution or tax choice.', app: 'Draws: Change order pane, draft fields. The row moves under its named line when visible, otherwise to the Change orders band.' },
+  update_change_order: { title: 'Edit a change order', description: 'Edit a draft change order’s description, amount, attribution, tax choice, schedule impact or scope.', app: 'Draws: Change order pane, draft fields. The row moves under its named line when visible, otherwise to the Change orders band.' },
   choose_change_order_tax: { title: 'Choose tax for a saved approved change order', description: 'Supply the missing tax choice for an approved change order saved before line tax.', app: 'Draws: approved Change order pane, Tax' },
   remove_change_order: { title: 'Remove a draft change order', description: 'Remove a draft from the change order register.', app: 'Draws: Change order pane, Remove' },
-  approve_change_order: { title: 'Record a change order approval', description: 'Record the customer’s approval, assign the next change order number and create its billable row.', app: 'Draws: Change order pane, Approve…' },
+  approve_change_order: { title: 'Record a change order approval', description: 'Record the approval and lock the schedule impact and scope with the new numbered order.', app: 'Draws: Change order pane, Approve…' },
   void_change_order: { title: 'Void an approved change order', description: 'Remove an approved change order’s billable row if it has no billing or costs. Keep its paperwork and number.', app: 'Draws: Change order pane, Void…' },
   attach_change_order_document: { title: 'Attach a signed change order', description: 'Store the signed copy once, with a verified SHA-256 and length.', app: 'Draws: Change order pane, Attach' },
   register_bill: {
@@ -622,7 +631,10 @@ function attachDocumentWithBytes(
 }
 
 function commandContext(context: DrawsContext, requestId: string, chargeId = '') {
-  return { actor: context.actor, requestId, now: context.now(), chargeId, invoiceId: context.invoiceId, authorization: context.authorization };
+  return {
+    actor: context.actor, requestId, now: context.now(), chargeId, invoiceId: context.invoiceId,
+    authorization: context.authorization, changeOrderAuthorization: context.changeOrderAuthorization,
+  };
 }
 
 /**
@@ -1104,12 +1116,27 @@ function issueDrawWithInvoice(operationContext: OperationContext, context: Draws
   const drawId = input.drawId as string;
   const requestId = input.requestId as string;
   checkDrawIssue(billing, context.store, { jobId, drawId, requestId, billToCustomerId: input.billToCustomerId as string | undefined });
-  const wording = billing.wording.read(context.now()).papers['draw.authorization'];
+  const wordings = billing.wording.read(context.now()).papers;
+  const wording = wordings['draw.authorization'];
+  const orderWording = wordings['change_order.authorization'];
   const issuing: DrawsContext = {
     ...context, invoiceId: drawInvoiceId(jobId, drawId, requestId),
     authorization: wording && { body: wording.slots.body, sample: wording.sample },
+    changeOrderAuthorization: orderWording && { body: orderWording.slots.body, sample: orderWording.sample },
   };
-  const answer = revisionedWrite(operationContext.store, issuing, 'draws.issue_draw', input, (book) => drawsCommandChange('issue_draw', book, input, issuing));
+  const answer = revisionedWrite(operationContext.store, issuing, 'draws.issue_draw', input, (book) => {
+    const change = drawsCommandChange('issue_draw', book, input, issuing);
+    const draw = findDraw(change.book, drawId);
+    const issue = draw.issue!;
+    finishPendingDrawInvoices(billing, context.store, issue.issuedAt);
+    const site = operationContext.store.readJob(jobId)?.snapshot.siteLabel ?? book.jobLabel;
+    const prepared = prepareDrawInvoice(billing.read(), jobId, draw, billing.wording.read(issue.issuedAt), site);
+    const { business, logo } = paperProfile(operationContext.store);
+    const preview = drawPaper(issue.snapshot, business, logo, prepared.face.waiver);
+    issue.paper = keepDrawPaper(billing.directory, preview, issue.invoiceId!, drawPaperFileName(issue.drawNumber), issue.issuedAt);
+    issue.preparedInvoice = prepared;
+    return change;
+  });
   const invoice = finishDrawInvoice(billing, answer.book, drawId, context.now());
   return { ...answer, invoice: invoice ? { invoiceId: invoice.invoiceId, number: invoice.number, status: invoice.status } : null };
 }

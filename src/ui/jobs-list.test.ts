@@ -34,7 +34,7 @@ type PacketModule = typeof import('./PacketPreview.tsx');
 test('Jobs is a grid of job, customer, site and stage; a phone shows the job on two lines and its stage', async () => {
   const { jobRows, jobColumns, jobNarrow } = await vite.ssrLoadModule('/src/ui/jobs-list.tsx') as ListModule;
   assert.deepEqual(jobColumns.map((column) => [column.key, column.title]), [['job', 'Job'], ['customer', 'Customer'], ['site', 'Site'], ['stage', 'Stage']]);
-  assert.deepEqual(jobNarrow, { main: 'job', side: 'stage', sideWidth: 112 });
+  assert.deepEqual(jobNarrow, { main: 'job', side: 'stage', sideWidth: 76 });
   // Beside the 192 px sidebar at a 1280 px window, with the page's 16 px gutters, every column fits.
   assert.ok(jobColumns.reduce((sum, column) => sum + column.width, 0) <= 1280 - 192 - 32);
   for (const [room, site] of [[1681, 1027], [1201, 547]] as const) {
@@ -51,7 +51,7 @@ test('Jobs is a grid of job, customer, site and stage; a phone shows the job on 
   assert.deepEqual(rows[1]!.values, { job: 'SYN-JOB-2', customer: null, site: null, stage: null });
 
   const cells = (index: number, key: string) => renderToStaticMarkup(createElement(Fragment, null, rows[index]!.cells[key]));
-  assert.match(cells(0, 'job'), /<a class="row-title" href="#\/job\/SYN-JOB-1">SYN-JOB-1<span class="row-narrow-inline"> · Sample Customer<\/span><\/a><span class="row-narrow">12 Test Lane<\/span>/);
+  assert.match(cells(0, 'job'), /<a class="row-title" href="#\/job\/SYN-JOB-1">SYN-JOB-1<span class="row-narrow job-row-detail"><span>Sample Customer<\/span><span class="job-row-site" aria-hidden="true">12 Test Lane<\/span><\/span><\/a>/);
   assert.match(cells(0, 'stage'), /<div class="cell cell-text cell-side"><span>Prospect<\/span><\/div>/);
   assert.match(cells(1, 'customer'), /<span class="money-missing">—<\/span>/, 'a missing customer is a dash');
   assert.match(cells(1, 'stage'), /<span class="money-missing">—<\/span>/, 'an unknown stage is a dash');

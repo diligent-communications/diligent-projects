@@ -656,8 +656,7 @@ body:has(.shell-resize-overlay) { user-select: none; }
   display: none;
 }
 
-/* On a phone the header line stays one line: the way back, the name, the main action and More. The facts and the
-   other actions open from the foot of the screen under More. */
+/* The phone header keeps one block with job identity beneath the screen name. More holds the other actions. */
 @media (max-width: 600px) {
   .view-head {
     flex-wrap: nowrap;
@@ -674,6 +673,30 @@ body:has(.shell-resize-overlay) { user-select: none; }
     white-space: nowrap;
   }
 
+  .view-head .view-job-heading {
+    display: flex;
+    flex-direction: column-reverse;
+  }
+
+  .view-job-identity {
+    display: flex;
+    gap: var(--base-size-4);
+    font-size: var(--base-text-size-xs);
+    font-weight: var(--base-text-weight-normal);
+  }
+
+  .view-job-identity > :first-child { flex: none; }
+
+  .view-job-screen,
+  .view-job-customer {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .view-job-customer:not(:only-child) {
+    min-width: 0;
+  }
+
   .view-head .back span {
     position: absolute;
     width: 1px;
@@ -685,6 +708,7 @@ body:has(.shell-resize-overlay) { user-select: none; }
 
   .view-head:has(.view-meta > :not(.status-word, [data-void-detail]), .view-actions > :not(.button-main, dialog)) .view-more {
     display: inline-flex;
+    min-width: var(--base-size-44);
     order: 2;
     flex: none;
   }
@@ -1484,6 +1508,13 @@ body:has(.shell-resize-overlay) { user-select: none; }
   width: var(--base-size-20);
   height: var(--base-size-20);
   margin: 0;
+}
+
+@media (max-width: 600px), (pointer: coarse) {
+  .helper-pane .draw-helper .helper-check input {
+    width: var(--base-size-44);
+    height: var(--base-size-44);
+  }
 }
 
 @media (min-width: 601px) and (pointer: fine) {

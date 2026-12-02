@@ -14,14 +14,18 @@ export type PaperBlock =
   | { kind: 'signature'; role: string; line: 'contractor' | 'claimant' | 'other'; signer?: BusinessSigner };
 
 export type PaperText = { text: string; face: 'plain' | 'bold' | 'italic' };
-export type PaperHeading = { title: string; label?: string; detail?: PaperText };
+export type PaperHeading = { title: string; label?: string; detail?: PaperText; compactRule?: boolean };
 export type PaperFooter = { left: string; center: string; right?: string };
 export type PaperPageBlock =
-  | { kind: 'facing-values'; left: { label: string; value: string; detail: string }; right: { label: string; value: string; detail: string } }
-  | { kind: 'metric-boxes'; entries: readonly { label: string; value: string }[] }
+  | { kind: 'waiver'; title: string; citation?: string; copy: readonly PaperText[]; note?: string;
+      left: readonly { label: string; value: string }[]; right: readonly { label: string; value: string }[];
+      date: string; signer: string; company: string }
+  | { kind: 'facing-values'; left: { label: string; value: string; detail?: string }; right: { label: string; value: string; detail: string }; rightSize?: number; advance?: number }
+  | { kind: 'metric-boxes'; entries: readonly { label: string; value: string; size?: number }[]; height?: number; advance?: number }
   | { kind: 'progress'; portion: number | null; detail: string }
-  | { kind: 'work-list'; heading: string; entries: readonly { name: string; amount: string; detail?: PaperText }[]; note?: string }
-  | { kind: 'authorization'; heading: string; body?: string; lines: readonly { label: string; name?: string; date?: string }[] };
+  | { kind: 'work-list'; heading: string; entries: readonly { name: string; amount: string; detail?: PaperText }[]; note?: string; attachment?: string }
+  | { kind: 'titled-copy'; heading: string; title: string; subheading: string; body: string; status: { label: string; value: string } }
+  | { kind: 'authorization'; heading: string; body?: string; signatureGap?: number; lines: readonly { label: string; name?: string; date?: string }[] };
 
 export type FixedTableColumn = { heading: string; width: number; kind: 'text' | 'money'; bold?: boolean };
 export type FixedTableRow = {
@@ -65,3 +69,6 @@ export type PaperFile = {
   bytesBase64: string;
   layout: PaperLayout;
 };
+
+export type KeptDrawPaper = { sha256: string; previewSha256: string };
+export type DrawPaperFile = PaperFile & { preview?: PaperDescription };

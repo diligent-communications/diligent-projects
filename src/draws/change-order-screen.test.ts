@@ -170,7 +170,7 @@ test('Draws puts the same job figures above the sheet and keeps the picker in th
   const summary = html.slice(html.indexOf('class="draws-job-summary'), html.indexOf('class="sheet-grid'));
   assert.match(header, /Draw 1, issued.*Draw 2, draft/);
   assert.doesNotMatch(header, /Contract|Billed|Contingency/);
-  assert.match(summary, /Contract <strong[^>]*>\$43,000\.00<\/strong>.*Billed <strong[^>]*>\$5,000\.00<\/strong> \(12%\).*Left <strong[^>]*>\$38,000\.00<\/strong>.*Contingency.*\$5,000\.00 left/);
+  assert.match(summary, /Contract <strong[^>]*>\$48,000\.00<\/strong>.*Billed <strong[^>]*>\$5,000\.00<\/strong> \(10%\).*Left <strong[^>]*>\$43,000\.00<\/strong>.*Contingency.*\$5,000\.00 left/);
 });
 
 test('the change order helper styles its attribution and Void and omits missing cost figures', async () => {

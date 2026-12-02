@@ -3,7 +3,7 @@ import test from 'node:test';
 import { grownColumns } from '../grid/column-widths.ts';
 import { applyScheduleEdit, needsConfirmation } from './engine.ts';
 import { taskById } from './model.ts';
-import { afterText, cellCommit, parseSheetDate, reselectAfterEdit, savedCellText, scheduleColumns, scheduleNarrow, scheduleSheetRows, sheetDateText, taskIdOfKey, taskKey, typedOver, type TypedCell } from './schedule-sheet.ts';
+import { afterText, cellCommit, parseSheetDate, reselectAfterEdit, savedCellText, scheduleColumns, scheduleNarrow, schedulePhoneDetails, scheduleSheetRows, sheetDateText, taskIdOfKey, taskKey, typedOver, type TypedCell } from './schedule-sheet.ts';
 import { defaultScheduleTemplateId, findScheduleTemplate, startFromTemplate } from './templates.ts';
 
 const fresh = () => startFromTemplate(findScheduleTemplate(defaultScheduleTemplateId)!, 'SYN-JOB-1', '2027-03-01');
@@ -21,6 +21,19 @@ test('the eight columns keep their order and fit at 1280 px when the helper over
   assert.ok(scheduleColumns.every((column) => column.sortable === false), 'a banded sheet keeps the document order');
   assert.equal(scheduleColumns[0]!.key, 'confirm', 'Confirmed stays the first column');
   assert.deepEqual([scheduleNarrow.main, scheduleNarrow.side], ['task', 'confirm'], 'on a phone the confirm toggle is on the right');
+});
+
+test('phone schedule gives the contractor first claim on the second line in every state', () => {
+  assert.deepEqual(scheduleNarrow, { main: 'task', side: 'confirm', sideWidth: 64 });
+  const contractor = 'ABCDEFGHIJKLMNOPQRSTUVWX';
+  const task = { ...fresh().tasks[0]!, assignedContact: contractor, start: '2027-03-01' as const };
+  for (const [confirmed, complete, label] of [
+    [false, false, 'Tentative'],
+    [true, false, 'Confirmed'],
+    [true, true, 'Done'],
+  ] as const) {
+    assert.deepEqual(schedulePhoneDetails({ ...task, confirmed, complete }), [contractor, '3/1/2027', label]);
+  }
 });
 
 test('rows: a dark band per phase, then its tasks in order; a finished task reads as done; no row is tinted', () => {

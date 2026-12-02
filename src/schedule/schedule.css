@@ -672,8 +672,8 @@
   }
 
   .done-check {
-    width: var(--base-size-24);
-    height: var(--base-size-24);
+    width: var(--base-size-44);
+    height: var(--base-size-44);
   }
 
   .add-task input,
@@ -691,6 +691,32 @@
 }
 
 @media (max-width: 600px) {
+  .sheet-grid .cell-confirm .confirm-toggle {
+    width: var(--base-size-44);
+    padding: 0;
+    border: 0;
+  }
+
+  .sheet-grid .cell-confirm .confirm-text {
+    display: none;
+  }
+
+  /* Later details wrap out of the visible line as complete spans. The first gets the full line if necessary. */
+  .sheet-grid .schedule-row-detail {
+    display: flex;
+    flex-wrap: wrap;
+    column-gap: var(--base-size-4);
+    line-height: 1.4;
+    max-height: 1.4em;
+  }
+
+  .schedule-row-detail > span {
+    flex: none;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   .add-task {
     grid-template-columns: minmax(0, 1fr);
   }

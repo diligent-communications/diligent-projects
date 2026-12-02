@@ -5,6 +5,9 @@
  * `null` always means "not entered"; it is never treated as zero.
  */
 
+import type { KeptDrawPaper } from '../documents/paper.ts';
+import type { PreparedDrawInvoice } from '../billing/model.ts';
+
 /** Who made a change. Same shape as the shared operation catalog: a kind and an optional display label. */
 export type Actor = { kind: 'person' | 'agent'; label?: string };
 
@@ -95,6 +98,10 @@ export type IssueRecord = {
   actor: Actor;
   requestId: string;
   snapshot: DrawPacketSnapshot;
+  /** Published and verified before this issue is committed, outside the packet digest. */
+  paper?: KeptDrawPaper;
+  /** The invoice write can be completed after a process stop using its already reserved fields. */
+  preparedInvoice?: PreparedDrawInvoice;
 };
 
 /** An earlier issue of a Draw that was voided and reopened. Kept so the voided invoice stays linked to its Draw. */
@@ -127,7 +134,14 @@ export type ChangeOrderApproval = {
   requestId: string;
 };
 
-export type ChangeOrder = {
+export const maxChangeOrderScopeLength = 4000;
+
+export type ChangeOrderDetails = {
+  scheduleImpactDays?: number | null;
+  scope?: string | null;
+};
+
+export type ChangeOrder = ChangeOrderDetails & {
   changeOrderId: string;
   taxable?: boolean;
   description: string;
@@ -297,6 +311,7 @@ export type DrawPaperFacts = {
   sections: { band: string; rows: ScheduleValueRow[] }[];
   totals: ScheduleValues;
   authorization?: DrawAuthorization;
+  changeOrderAuthorization?: DrawAuthorization;
   overview?: string;
 };
 
@@ -316,7 +331,7 @@ export const drawChargeLabels: Record<DrawCharge['kind'], string> = {
   contingency: 'Contingency',
 };
 
-export type PacketChangeOrder = {
+export type PacketChangeOrder = ChangeOrderDetails & {
   changeOrderId: string;
   taxable?: boolean | null;
   number: number;
@@ -572,6 +587,8 @@ const messages: Record<string, string> = {
   unknown_change_order: 'That change order does not exist.',
   change_order_exists: 'That change order ID is already in use.',
   change_order_amount_zero: 'A change order amount must be more than $0.00.',
+  change_order_schedule_impact_invalid: 'Enter zero or more whole days, or leave Schedule impact blank.',
+  change_order_scope_invalid: 'Scope of the change must be at most 4,000 characters.',
   change_order_not_draft: 'Only a draft change order can be changed, approved or removed.',
   change_order_not_approved: 'Only an approved change order can be voided.',
   change_order_billed: 'This change order has billing and cannot be voided.',

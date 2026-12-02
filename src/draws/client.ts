@@ -615,12 +615,15 @@ export function identityAfterOutcome(identity: AddIdentity, outcome: { ok: boole
   return { identity: identity.uncertain ? identity : freshAddIdentity(), reset: false };
 }
 
-export type ContingencyForm = { description: string; amount: string; lineId: string; costCode: string; taxable: boolean | null; error: string | null; identity: AddIdentity };
+export type ContingencyForm = import('./change-orders.ts').ChangeOrderFormDetails & {
+  description: string; amount: string; lineId: string; costCode: string; taxable: boolean | null; error: string | null; identity: AddIdentity;
+};
 
-export type ContingencyFields = Pick<ContingencyForm, 'description' | 'amount' | 'lineId' | 'costCode' | 'taxable'>;
+export type ContingencyFields = Pick<ContingencyForm, 'description' | 'amount' | 'lineId' | 'costCode' | 'taxable' | 'scheduleImpactDays' | 'scope'>;
 
 function sameContingencyFields(a: ContingencyFields, b: ContingencyFields): boolean {
-  return a.description === b.description && a.amount === b.amount && a.lineId === b.lineId && a.costCode === b.costCode && a.taxable === b.taxable;
+  return a.description === b.description && a.amount === b.amount && a.lineId === b.lineId && a.costCode === b.costCode && a.taxable === b.taxable
+    && (a.scheduleImpactDays ?? '') === (b.scheduleImpactDays ?? '') && (a.scope ?? '') === (b.scope ?? '');
 }
 
 /**
@@ -648,7 +651,8 @@ export function emptyContingencyForm(): ContingencyForm {
 export function contingencyFormPending(form: ContingencyForm | undefined): PendingState | null {
   if (!form) return null;
   if (form.error) return 'invalid';
-  return form.description.trim() || form.amount.trim() || form.costCode.trim() || form.lineId || form.taxable !== null ? 'dirty' : null;
+  return form.description.trim() || form.amount.trim() || form.costCode.trim() || form.lineId || form.taxable !== null
+    || form.scheduleImpactDays?.trim() || form.scope?.trim() ? 'dirty' : null;
 }
 
 export type IssueGate = { canIssue: boolean; reasons: string[] };

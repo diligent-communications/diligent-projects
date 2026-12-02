@@ -10,6 +10,7 @@ export const papers = {
   'waiver.unconditional_progress': { title: 'Unconditional progress waiver', limits: waiverSlots, fields: waiverFields },
   'contract.terms': { title: 'Contract terms', limits: { body: contractTextLimit }, fields: contractFields },
   'draw.authorization': { title: 'Draw authorization', limits: { body: 400 }, fields: [] },
+  'change_order.authorization': { title: 'Change order authorization', limits: { body: 400 }, fields: [] },
 } as const;
 
 export type PaperId = keyof typeof papers;
@@ -90,7 +91,9 @@ export function readWordingPack(value: unknown): WordingPack {
       const limit = Object.hasOwn(limits, key) ? limits[key as Slot]! : undefined;
       if (limit === undefined) invalid(path, 'is not a slot for this paper');
       if (typeof text !== 'string' || text.length > limit) invalid(path, `must be text at most ${limit} characters long`);
-      if (id === 'draw.authorization' && text.search(wordingField) !== -1) invalid(path, 'cannot contain {field} marks');
+      if ((id === 'draw.authorization' || id === 'change_order.authorization') && text.search(wordingField) !== -1) {
+        invalid(path, 'cannot contain {field} marks');
+      }
       const code = id === 'contract.terms' ? 'contract_text_invalid' : 'waiver_text_invalid';
       const problem = unknownWordingField(text, papers[id].fields, code);
       if (problem) throw new WordingPackError(code, `${path} does not allow {${problem.field}}.`, { paper: id, slot: key, field: problem.field });

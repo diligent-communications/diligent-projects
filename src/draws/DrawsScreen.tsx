@@ -32,6 +32,8 @@ import {
 import type { DrawCommand } from './commands.ts';
 import { DrawHelperPanel, sheetMoney } from './DrawHelperPanel.tsx';
 import { ChangeOrderPane, changeOrderMessageRow, changeOrderSheetRows, useChangeOrderControls } from './ChangeOrderPane.tsx';
+import { ChangeOrderDetailsFields } from './ChangeOrderDetailsFields.tsx';
+import { parseChangeOrderDetails } from './change-orders.ts';
 import { drawColumnKey, drawColumns, drawKindLabel, drawNarrow, drawNumbers, drawPickerLabel, pendingDrawNumber, drawSheetRows, drawSheetView, drawShowOptions, lineIdOfKey, lineKey, type DrawShow } from './draws-sheet.ts';
 import { drawColumnAmounts, drawJobSummary, sheetDraws } from './sheet-figures.ts';
 import type { BillToChoice, DrawsBillingReads, drawsScreenHooks } from './http-transport.ts';
@@ -311,7 +313,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   const { sheet, shown, total } = useMemo(() => drawSheetView(computed.sheet, book, draw?.drawId ?? '', amounts, sheetFilter, sheetShow),
     [computed, book, draw, amounts, sheetFilter, sheetShow]);
   const summary = useMemo(() => drawJobSummary(book), [book]);
-  const billedPercent = summary.contractCents > 0
+  const billedPercent = summary.contractCents != null && summary.contractCents > 0
     ? Math.round(summary.billedCents / summary.contractCents * 100)
     : null;
   const ledger = contingencyLedger(book);
@@ -459,15 +461,17 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
       return;
     }
     let cents: number;
+    let details: ReturnType<typeof parseChangeOrderDetails> = {};
     try {
       const parsed = parseMoney(current.amount);
       if (parsed == null) throw new Error(messageForCode('money_required'));
       cents = parsed;
+      if (key === CHANGE_ORDER_ADD) details = parseChangeOrderDetails(current);
     } catch (caught) {
       updateAddRow(key, () => ({ ...current, error: errorMessage(caught), offer: null }));
       return;
     }
-    const content = { description: current.description, amountCents: cents, taxable: current.taxable };
+    const content = { description: current.description, amountCents: cents, taxable: current.taxable, ...details };
     const charge = { ...content, attributedLineId: current.lineId || null, costCode: current.costCode || null };
     const identity = identityForSubmit(current.identity, JSON.stringify(key === ADD ? charge : content));
     updateAddRow(key, () => ({ ...current, identity }));
@@ -685,7 +689,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
             </button>
             {draw ? (
               <button type="button" className="button" aria-pressed={view === 'packet'} onClick={() => setView(view === 'packet' ? 'sheet' : 'packet')}>
-                {locked ? 'Invoice' : 'Packet'}
+                {locked && !draw.issue?.paper ? 'Invoice' : 'Packet'}
               </button>
             ) : null}
             {draw && !locked && !activeConfirm ? (
@@ -807,9 +811,9 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         ) : null}
 
         <div className="draws-job-summary no-print" role="group" aria-label="Draws job summary">
-          <span>{costPlusJob ? 'Estimate' : 'Contract'} <strong className="money">{sheetMoney(summary.contractCents)}</strong></span>
+          <span>Contract <strong className="money">{summary.contractCents == null ? '—' : sheetMoney(summary.contractCents)}</strong></span>
           <span>Billed <strong className="money">{sheetMoney(summary.billedCents)}</strong>{billedPercent === null ? '' : ` (${billedPercent}%)`}</span>
-          <span>Left <strong className="money">{sheetMoney(summary.leftCents)}</strong></span>
+          <span>Left <strong className="money">{summary.leftCents == null ? '—' : sheetMoney(summary.leftCents)}</strong></span>
           <button
             type="button"
             className="button button-plain"
@@ -823,10 +827,10 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         {!draw ? (
           <p className="draws-empty">No Draws yet.</p>
         ) : view === 'packet' ? (
-          locked && billing && draw.issue?.invoiceId ? (
+          locked && billing && draw.issue?.invoiceId && !draw.issue.paper ? (
             <InvoiceTab key={draw.issue.invoiceId} invoiceId={draw.issue.invoiceId} status={invoiceFact?.status ?? null} readInvoice={billing.readInvoice} />
           ) : (
-            <PacketView book={book} draw={draw} />
+            <PacketView book={book} draw={draw} invoiceStatus={invoiceFact?.status} />
           )
         ) : (
           <>
@@ -936,6 +940,8 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         ) : paneAddOrder ? (
           <div className="helper-fields">
             <TaxChoice value={changeOrderForm.taxable} disabled={busy} onChange={(taxable) => editAddRow(CHANGE_ORDER_ADD, { taxable })} />
+            <ChangeOrderDetailsFields fields={changeOrderForm} disabled={busy}
+              onChange={(field, value) => editAddRow(CHANGE_ORDER_ADD, { [field]: value })} />
             {changeOrderForm.error && <p className="field-error" role="alert">{changeOrderForm.error}</p>}
             <button type="button" className="button" disabled={busy || changeOrderForm.taxable == null} onClick={() => void addRow(CHANGE_ORDER_ADD)}>Add change order</button>
           </div>

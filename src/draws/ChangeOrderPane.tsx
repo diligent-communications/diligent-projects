@@ -12,7 +12,9 @@ import { drawAmountCells, drawNoteProps, NoteCell, NoteMessage, ReadOnlyDrawAmou
 import { errorMessage, formatMoney, localBusinessDate, maxCostCodeLength, messageForCode, parseMoney, taxChoiceText, type ChangeOrder, type DrawLine } from './model.ts';
 import { billFileAccept, readBillDocumentView } from './vendor-bills.ts';
 import { ApproveChangeOrderDialog } from './ApproveChangeOrderDialog.tsx';
-import { pendingChangeOrderDraft, type ChangeOrderDraftFields, type PinnedChangeOrder } from './approve-change-order.ts';
+import { pendingChangeOrderDraft, type ApprovalFields, type ChangeOrderDraftFields, type PinnedChangeOrder } from './approve-change-order.ts';
+import { ChangeOrderDetailsFields } from './ChangeOrderDetailsFields.tsx';
+import { parseChangeOrderDetails, scheduleImpactText } from './change-orders.ts';
 
 type Apply = (command: DrawCommand, options?: { documentBytes?: Uint8Array; requestId?: string }) => Promise<string | null>;
 const addKey = 'change-orders-add';
@@ -133,7 +135,7 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
   const [confirmation, setConfirmation] = useState<ChangeOrderConfirmation | null>(null);
   const [reason, setReason] = useState('');
   const [opening, setOpening] = useState(false);
-  const [held, setHeld] = useState(() => ({ approvedBy: '', approvedOn: localBusinessDate(new Date()) }));
+  const [held, setHeld] = useState<ApprovalFields>(() => ({ approvedBy: '', approvedOn: localBusinessDate(new Date()) }));
   const [pin, setPin] = useState<{ requestId: string; order: PinnedChangeOrder } | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const approveButton = useRef<HTMLButtonElement>(null);
@@ -142,6 +144,7 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
   const savedFields = {
     description: order.description, amount: savedAmount,
     attributedLineId: order.attributedLineId ?? '', costCode: order.costCode ?? '',
+    scheduleImpactDays: String(order.scheduleImpactDays ?? ''), scope: order.scope ?? '',
   };
   const pendingFields = pendingChangeOrderDraft(draftFields, order);
   if (pendingFields !== draftFields) setDraftFields(pendingFields);
@@ -160,6 +163,7 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
   const today = localBusinessDate(new Date());
   const shownOrder: PinnedChangeOrder = {
     changeOrderId, description: order.description, amountCents: order.amountCents, taxable: order.taxable, attributedLineId: order.attributedLineId, lineLabel,
+    scheduleImpactDays: order.scheduleImpactDays, scope: order.scope,
   };
   const live = {
     ...shownOrder,
@@ -168,6 +172,7 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
 
   function openApproval() {
     if (busy || edited || pin || order.status !== 'draft' || order.taxable === undefined) return;
+    setHeld((current) => ({ ...current, scheduleImpactDays: savedFields.scheduleImpactDays, scope: savedFields.scope }));
     setPin({
       requestId: newRequestId('approve-co'),
       order: shownOrder,
@@ -186,7 +191,10 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
       const cents = amountCents(amount);
       const refusal = await controls.apply({
         type: 'update_change_order', changeOrderId,
-        changes: { description, amountCents: cents, attributedLineId: attributedLineId || null, costCode: costCode || null },
+        changes: {
+          description, amountCents: cents, attributedLineId: attributedLineId || null, costCode: costCode || null,
+          ...parseChangeOrderDetails(fields),
+        },
       });
       report(refusal);
       if (!refusal) setDraftFields((current) => current === fields ? null : current);
@@ -236,6 +244,8 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
       <div><dt>Status</dt><dd>{draft ? 'Draft' : 'Approved'}</dd></div>
       <div><dt>Amount</dt><dd><Money cents={order.amountCents} /></dd></div>
       {!draft && <div><dt>Tax</dt><dd>{taxChoiceText(order.taxable)}</dd></div>}
+      {!draft && <div><dt>Schedule impact</dt><dd>{scheduleImpactText(order.scheduleImpactDays)}</dd></div>}
+      {!draft && order.scope ? <div><dt>Scope of the change</dt><dd>{order.scope}</dd></div> : null}
       <div><dt>Approved by</dt><dd>{order.approval?.approvedBy ?? '—'}</dd></div>
       <div><dt>Date</dt><dd>{displayDate(order.approval?.approvedOn) || '—'}</dd></div>
       <div><dt>For</dt><dd className="draw-order-for">{lineLabel}</dd></div>
@@ -266,6 +276,7 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
           </select>
         </label>
         <label className="helper-field">Cost code<input value={fields.costCode} maxLength={maxCostCodeLength} disabled={busy} onChange={(event) => edit('costCode', event.target.value)} /></label>
+        <ChangeOrderDetailsFields fields={fields} disabled={busy} onChange={edit} />
         <TaxChoice value={order.taxable} disabled={busy || Boolean(pin)} onChange={(taxable) => void chooseTax(taxable)} />
         <div className="helper-actions">
           {edited ? <button type="button" className="button" disabled={busy} onClick={() => void save()}>Save</button> : null}

@@ -2,16 +2,16 @@
  * Draw invoices: the one place that reads both the Draws store and the Billing store.
  *
  * Issuing a Draw issues one numbered invoice with the frozen Draw packet behind it, in one operation
- * (`draws.issue_draw`), as two store writes in a fixed order: the Draw is saved first (it is the origin), then the
- * invoice is issued from that frozen Draw under an ID derived from the job, Draw and issue request. A retry of the
- * same request derives the same ID and finds the invoice; the start-up catch-up finishes any issue whose invoice
- * write was lost. The Draws and Billing operation modules import this module and not each other; every function
+ * (`draws.issue_draw`). The numbered invoice and its paper are prepared before the Draw is saved. Billing then
+ * publishes that invoice under an ID derived from the job, Draw and issue request. A retry finds the same invoice;
+ * the start-up catch-up publishes an invoice whose write was lost. The Draws and Billing operation modules import
+ * this module and not each other; every function
  * here takes the stores it reads as arguments.
  */
 import { createHash } from 'node:crypto';
 import { buildDrawFace, drawInvoiceLines, faceDigest } from '../src/billing/engine.ts';
 import { buildDrawWaiver, type WaiverSettings } from '../src/billing/waiver.ts';
-import { BillingError, billingMessage, type Invoice, type InvoiceLine, type InvoiceStatus } from '../src/billing/model.ts';
+import { BillingError, billingMessage, type Invoice, type InvoiceLine, type InvoiceStatus, type PreparedDrawInvoice } from '../src/billing/model.ts';
 import { findDraw, latestIssuedDraw } from '../src/draws/engine.ts';
 import type { Draw, DrawBook } from '../src/draws/model.ts';
 import { OperationFailure } from './catalog.ts';
@@ -84,6 +84,12 @@ export function checkDrawIssue(billing: BillingStore, draws: DrawsStore, input: 
   }
 }
 
+/** A saved Draw's chosen number must be published before either workflow takes a new number. */
+export function finishPendingDrawInvoices(billing: BillingStore, draws: DrawsStore, at: string) {
+  const pending = catchUpDrawInvoices(billing, draws, at, true).failed[0];
+  if (pending) throw new OperationFailure('draw_invoice_not_saved', 'Finish the saved Draw invoice before issuing another invoice.', pending);
+}
+
 /**
  * Issue the invoice of an issued Draw from its frozen packet: one Billing store write that takes the next number and
  * freezes the face with the packet embedded. Keyed by the invoice ID on the Draw's issue record, so if the invoice
@@ -107,9 +113,8 @@ export function issueDrawInvoice(billing: BillingStore, book: DrawBook, drawId: 
   return fact(billing.read(), invoiceId);
 }
 
-function writeDrawInvoice(database: BillingDatabase, jobId: string, draw: Draw, at: string, wording: ReturnType<WordingStore['read']>) {
+export function prepareDrawInvoice(database: BillingDatabase, jobId: string, draw: Draw, wording: ReturnType<WordingStore['read']>, siteLabel?: string): PreparedDrawInvoice {
   const issue = draw.issue!;
-  const invoiceId = issue.invoiceId!;
   const waivers = settingsWithWording(database.settings, wording).waivers;
   requireWaiver(waivers, issue.snapshot.final);
   const live = liveDrawInvoice(database, jobId, draw.drawId);
@@ -126,24 +131,45 @@ function writeDrawInvoice(database: BillingDatabase, jobId: string, draw: Draw, 
   const priorId = draw.priorIssues?.[draw.priorIssues.length - 1]?.invoiceId ?? null;
   const replaced = priorId ? ownValue(database.invoices, priorId) ?? null : null;
   const { sequence, number } = allocateInvoiceNumber(database);
-  const face = buildDrawFace({ number, seller: database.settings.business, billTo, packet: issue.snapshot, replacesNumber: replaced?.number ?? null });
-  const waiver = buildDrawWaiver(face, waivers, database.settings.business);
+  const { packet: _packet, ...face } = buildDrawFace({ number, seller: database.settings.business, billTo, packet: issue.snapshot, replacesNumber: replaced?.number ?? null });
+  if (siteLabel !== undefined && face.job) face.job.siteLabel = siteLabel;
+  const slots = siteLabel === undefined ? undefined : wording.papers[issue.snapshot.final ? 'waiver.conditional_final' : 'waiver.conditional_progress']?.slots;
+  const waiver = buildDrawWaiver({ ...face, packet: issue.snapshot }, waivers, database.settings.business, slots);
   if (waiver) face.waiver = waiver;
+  return { sequence, face, replacesInvoiceId: replaced?.invoiceId ?? null };
+}
+
+function writeDrawInvoice(database: BillingDatabase, jobId: string, draw: Draw, at: string, wording: ReturnType<WordingStore['read']>) {
+  const issue = draw.issue!;
+  const invoiceId = issue.invoiceId!;
+  const prepared = issue.preparedInvoice ?? prepareDrawInvoice(database, jobId, draw, wording);
+  const { sequence, replacesInvoiceId } = prepared;
+  const face = { ...prepared.face, packet: issue.snapshot };
+  const { number } = face;
+  if (issue.preparedInvoice) {
+    const live = liveDrawInvoice(database, jobId, draw.drawId);
+    if (live) throw new BillingError('draw_invoice_exists', { invoiceId: live.invoiceId, number: live.number });
+    const holder = Object.values(database.invoices).find((invoice) => invoice.sequence === sequence || invoice.number === number);
+    if (holder) throw new BillingError('invoice_number_taken', { number, invoiceId: holder.invoiceId });
+    database.settings.nextNumber = Math.max(database.settings.nextNumber, sequence + 1);
+  }
   const invoice: Invoice = {
     invoiceId,
     kind: 'draw',
     revision: 1,
     status: 'issued',
-    draft: { customerId: billTo.customerId, jobId, lines: face.lines, taxRateBps: face.taxRateBps, memo: '' },
+    draft: { customerId: face.billTo.customerId, jobId, lines: face.lines, taxRateBps: face.taxRateBps, memo: '' },
     number,
     sequence,
-    issue: { issuedAt: at, issueDate: face.issueDate, actor: issue.actor, requestId: issue.requestId, face, digest: faceDigest(face) },
+    issue: { issuedAt: issue.preparedInvoice ? issue.issuedAt : at, issueDate: face.issueDate, actor: issue.actor, requestId: issue.requestId, face, digest: faceDigest(face) },
     void: null,
-    replacesInvoiceId: replaced?.invoiceId ?? null,
+    replacesInvoiceId,
     replacedByInvoiceId: null,
     source: { jobId, drawId: draw.drawId, drawNumber: issue.drawNumber },
+    ...(issue.paper ? { packetPaper: issue.paper } : {}),
   };
   database.invoices[invoiceId] = invoice;
+  const replaced = replacesInvoiceId ? ownValue(database.invoices, replacesInvoiceId) : undefined;
   if (replaced) {
     replaced.replacedByInvoiceId = invoiceId;
     replaced.revision += 1;
@@ -156,15 +182,16 @@ function writeDrawInvoice(database: BillingDatabase, jobId: string, draw: Draw, 
  * between the Draw write and the invoice write). Draws issued before Draw invoices are left alone. One Draw's
  * failure is reported and does not stop the rest.
  */
-export function catchUpDrawInvoices(billing: BillingStore, draws: DrawsStore, at: string) {
+export function catchUpDrawInvoices(billing: BillingStore, draws: DrawsStore, at: string, preparedOnly = false) {
   const issued: { jobId: string; drawId: string; invoiceId: string; number: string | null }[] = [];
   const failed: { jobId: string; drawId: string; invoiceId: string; code: string }[] = [];
+  const existing = billing.read().invoices;
   for (const jobId of draws.jobIds()) {
     const book = draws.read(jobId)?.book;
     if (!book) continue;
     for (const draw of book.draws) {
       const invoiceId = draw.status === 'issued' ? draw.issue?.invoiceId : undefined;
-      if (!invoiceId || ownValue(billing.read().invoices, invoiceId)) continue;
+      if (!invoiceId || ownValue(existing, invoiceId) || (preparedOnly && !draw.issue?.preparedInvoice)) continue;
       try {
         const made = issueDrawInvoice(billing, book, draw.drawId, at);
         issued.push({ jobId, drawId: draw.drawId, invoiceId, number: made?.number ?? null });

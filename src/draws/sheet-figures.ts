@@ -1,23 +1,35 @@
-import { contingencyCents, drawTotals, issuedTaxCredits, priorBilledCents, type DrawHelperRow } from './engine.ts';
+import { contingencyCents, drawTotals, issuedDraws, issuedTaxCredits, lineCeilingCents, lineContractCents, priorBilledCents, recordedCostCents, type DrawHelperRow } from './engine.ts';
 import { legacyTaxCredits } from './line-tax.ts';
 import { checkedSum, type Draw, type DrawBook } from './model.ts';
 
-/** The header reports the contract and issued line billing outside the Contingency pool. */
+/** The contract and billed amounts cover the same work as the Schedule of Values. */
 export function drawJobSummary(book: DrawBook) {
-  const contractCents = checkedSum(book.lines.map((line) => line.approvedCents));
-  const billedCents = checkedSum(book.lines.map((line) => priorBilledCents(book, line.lineId)));
-  return { contractCents, billedCents, leftCents: Math.max(0, contractCents - billedCents) };
+  const lineAmounts = book.lines.map((line) => line.pricing === 'cost_plus'
+    ? lineContractCents(line, recordedCostCents(book, line.lineId), lineCeilingCents(book, line)) : line.approvedCents);
+  const contractCents = sumKnown([book.contingency.fundedCents ?? 0, ...lineAmounts]);
+  const billedCents = checkedSum([
+    ...book.lines.map((line) => priorBilledCents(book, line.lineId)),
+    ...issuedDraws(book).map((draw) => contingencyCents(book, draw)),
+  ]);
+  return { contractCents, billedCents, leftCents: contractCents == null ? null : Math.max(0, contractCents - billedCents) };
 }
 
 export function lineFinish({ approvedCents, toDateCents }: DrawHelperRow) {
+  if (approvedCents == null) return { finalCents: null, differenceCents: null };
   const finalCents = Math.max(approvedCents, toDateCents);
   return { finalCents, differenceCents: finalCents - approvedCents };
 }
 
-/** A Cost-Plus job's limit column shows the billable ceiling; other jobs show capacity left. */
+/** Cost-Plus rows show the signed balance on their current contract basis. */
 export function lineLimitCell(line: DrawHelperRow, costPlusJob: boolean): number | null {
+  if (line.pricing === 'cost_plus') return line.approvedCents == null ? null : line.approvedCents - line.toDateCents;
   if (line.ceilingCents === null) return null;
   return costPlusJob ? line.ceilingCents : line.unusedAllowanceCents;
+}
+
+/** A subtotal is unknown if one of its components is still unpriced. */
+export function sumKnown(values: readonly (number | null)[]): number | null {
+  return values.every((value): value is number => value !== null) ? checkedSum(values) : null;
 }
 
 /** A reopened draft retains its former number and position. Unnumbered drafts stay in book order. */
@@ -42,14 +54,13 @@ export function sheetContingencyCharges(draws: readonly Draw[]) {
 }
 
 export function wholeJobFigures(book: DrawBook, lines: readonly DrawHelperRow[]) {
-  const approvedCents = checkedSum(lines.map((line) => line.approvedCents));
+  const funded = book.contingency.fundedCents ?? 0;
+  const approvedCents = sumKnown([funded, ...lines.map((line) => line.approvedCents)]);
   const limits = lines.map((line) => lineLimitCell(line, book.pricing === 'cost_plus'));
   const contingencyTotal = checkedSum(book.draws.map((draw) => contingencyCents(book, draw)));
-  const finalCents = checkedSum([contingencyTotal, ...lines.map((line) => lineFinish(line).finalCents)]);
-  const leftCents = limits.some((limit) => limit === null)
-    ? null
-    : checkedSum(limits.flatMap((limit) => limit === null ? [] : [limit]));
-  return { approvedCents, finalCents, differenceCents: finalCents - approvedCents, leftCents };
+  const finalCents = sumKnown([Math.max(funded, contingencyTotal), ...lines.map((line) => lineFinish(line).finalCents)]);
+  const leftCents = sumKnown([funded - contingencyTotal, ...limits]);
+  return { approvedCents, finalCents, differenceCents: finalCents == null || approvedCents == null ? null : finalCents - approvedCents, leftCents };
 }
 
 export type WholeJobFigures = ReturnType<typeof wholeJobFigures>;

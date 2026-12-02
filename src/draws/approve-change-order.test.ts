@@ -36,6 +36,23 @@ const pin = {
 };
 const draft = { ...pin, status: 'draft' as const, approvedBy: null, approvedOn: null };
 
+test('approval saves optional days and scope in one request and checks them when settling a lost answer', () => {
+  const start = approvalDialogState({ ...fields, scheduleImpactDays: '1.5', scope: ' Add a bracket. ' }, 'test-details');
+  assert.ok(step(start, { type: 'continue', today }).state.fieldErrors.scheduleImpactDays);
+  const edit = step(start, { type: 'edit', field: 'scheduleImpactDays', value: '2' });
+  const ready = step(edit.state, { type: 'continue', today });
+  const recorded = step(ready.state, matchingApprove);
+  assert.ok(recorded.send);
+  assert.deepEqual(approvalCommand('co-1', recorded.state.payload!), {
+    type: 'approve_change_order', changeOrderId: 'co-1', ...fields, scheduleImpactDays: 2, scope: 'Add a bracket.',
+  });
+  assert.equal(openedDraftHeld({ ...pin, scheduleImpactDays: 2 }, { ...draft, scheduleImpactDays: 1 }), false);
+  const unanswered = step(recorded.state, { type: 'answered', message: messageForCode('server_unreachable') });
+  assert.equal(step(unanswered.state, { type: 'settled', approved: { ...fields, scheduleImpactDays: 2, scope: 'Add a bracket.' } }).close, true);
+  assert.equal(step(unanswered.state, { type: 'settled', approved: { ...fields, scheduleImpactDays: 1, scope: 'Add a bracket.' } }).state.message,
+    approvedBySomeoneElseMessage);
+});
+
 test('approval dialog states keep typed values and write nothing from a stopped dialog', () => {
   const table: { name: string; run: (start: ApprovalDialogState) => void }[] = [
     {

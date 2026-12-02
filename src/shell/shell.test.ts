@@ -333,9 +333,10 @@ test('the shell draws the navigation, one header line, the job tabs, the helper 
   const otherJob = 'SYN-JOB-2';
   status.setTabCount(`schedule:${jobId}`, 2);
   status.setTabCount(`schedule:${otherJob}`, 5);
-  const render = (id: string) => renderToStaticMarkup(createElement(AppShell, {
+  const render = (id: string, customer?: string) => renderToStaticMarkup(createElement(AppShell, {
     route: { name: 'estimate', jobId: id },
     jobId: id,
+    customer,
     stage: { hasEstimate: true, accepted: false },
     jobCount: 2,
     title: id,
@@ -344,16 +345,17 @@ test('the shell draws the navigation, one header line, the job tabs, the helper 
     children: createElement('p', null, 'sheet'),
   }));
   const html = render(jobId);
-  const other = render(otherJob);
+  const other = render(otherJob, 'ABCDEFGHIJKLMNOPQRSTUVWX');
   status.removeStatusItem('estimate');
   status.setTabCount(`schedule:${jobId}`, null);
   status.setTabCount(`schedule:${otherJob}`, null);
   assert.equal((html.match(/<header class="view-head">/g) ?? []).length, 1, 'one header line');
   assert.match(html, /<nav class="nav" aria-label="Main" id="projects-main-navigation">/);
   assert.match(html, /<a class="back" href="#\/">/, 'a way back to Jobs');
-  // Desktop leads with the job identity. The phone can still open the job facts under More.
+  // The same heading supplies the job's identity at both widths.
   assert.match(html, /<h1 class="view-job-heading"><span class="view-job-identity"><span>SYN-JOB-1<\/span><\/span><span class="view-job-screen">SYN-JOB-1<\/span><\/h1>/);
   assert.match(html, /<button type="button" class="button button-plain view-more"[^>]*>[\s\S]*?<\/button><div class="view-tail"><div class="view-meta"><span class="view-job-mobile"><span>SYN-JOB-1<\/span><\/span>Sample Customer<\/div><div class="view-actions">/);
+  assert.match(other, /<span class="view-job-identity"><span>SYN-JOB-2<\/span><span class="view-job-customer">ABCDEFGHIJKLMNOPQRSTUVWX<\/span><\/span>/);
   assert.match(html, /<nav class="job-tabs" aria-label="Job">/);
   assert.match(html, /<a class="job-tab" href="#\/job\/SYN-JOB-1\/estimate" aria-current="page" data-nav="estimate">/);
   assert.match(html, /<span class="job-tab is-muted" aria-disabled="true" data-nav="draws">/, 'Draws is muted before acceptance');

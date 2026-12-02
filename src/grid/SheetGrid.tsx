@@ -239,6 +239,15 @@ function within<T>(promise: Promise<T>, limit: number): Promise<T | 'late'> {
   return Promise.race([promise, late]).finally(() => window.clearTimeout(timer));
 }
 
+const phoneRowSheets = new Set(['jobs', 'invoices', 'customers', 'schedule', 'draws']);
+
+export function phoneRowAction(target: Element, sheet: HTMLElement): HTMLElement | null {
+  if (target.closest('a, button, input, select, textarea, label, summary, [contenteditable], [role="button"], [role="switch"], [role="menu"], [data-cell-input]')) return null;
+  const row = target.closest('.tabulator-row');
+  if (row?.closest('.sheet-grid') !== sheet) return null;
+  return row.querySelector<HTMLElement>('.cell-main > :is(a.row-title, button.row-open)');
+}
+
 export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, empty, toolbarActions, onFocusRow, onEscape, onPressHeading }: {
   table: string;
   /** The view's name, independent of the pinned grid's table. */
@@ -447,7 +456,8 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
             // The grid floors a column at 80 px unless it is told otherwise; a narrower column keeps its own width.
             columns: config.declared.map((column) => ({
               key: column.key, title: column.title, type: column.type, width: column.width,
-              minWidth: (mode === 'wide' ? column.minWidth : undefined) ?? Math.min(80, column.width),
+              minWidth: (mode === 'wide' ? column.minWidth : undefined)
+                ?? Math.min(80, mode === 'narrow' && column.key === config.narrow.side ? config.narrow.sideWidth : column.width),
               ...(column.sortable === false ? { sortable: false } : {}),
             })),
             // The pinned grid disables the visibility control for its tree column, even in this flat mode.
@@ -601,12 +611,13 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
 
   const gridTools = state === 'failed' ? null : <div className="sheet-tools" data-grid-toolbar="" />;
   return (
-    <div className="sheet-grid" ref={rootRef} data-sheet={table} data-sheet-state={state} onClick={onPressHeading ? (event) => {
-      if (event.detail === 0 || !(event.target instanceof Element)) return;
+    <div className="sheet-grid" ref={rootRef} data-sheet={table} data-sheet-state={state} onClick={(event) => {
+      if (event.defaultPrevented || event.detail === 0 || !(event.target instanceof Element)) return;
       const heading = event.target.closest('.tabulator-col-content')?.closest('.tabulator-col[tabulator-field]');
       const field = heading?.getAttribute('tabulator-field');
-      if (field?.startsWith('_b_')) onPressHeading(field.slice(3));
-    } : undefined}>
+      if (field?.startsWith('_b_')) onPressHeading?.(field.slice(3));
+      if (mode === 'narrow' && phoneRowSheets.has(table)) phoneRowAction(event.target, event.currentTarget)?.click();
+    }}>
       {toolbarActions ? <SheetBar>{toolbarActions}{gridTools}</SheetBar> : gridTools}
       {state === 'failed' ? (
         <>

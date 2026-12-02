@@ -9,6 +9,8 @@ import { createDraft, contingencyLedger, drawHelperRows, drawTotals } from './en
 import { syntheticDrawBook } from './fixtures.ts';
 import type { DrawBook } from './model.ts';
 import { buildDraftPacketPreview, groupLinesForPacket, reprintPacket } from './packet.ts';
+import { paperCommands, workedDrawPaper } from '../../checks/draw-paper-fixture.ts';
+import { jobMoney } from '../ui/job-facts.ts';
 
 let sequence = 0;
 function context(): CommandContext {
@@ -137,8 +139,8 @@ test('Draws sheet: Draw columns before the helper, no sorting, and the selected 
   assert.deepEqual(fixedColumns.map((column) => column.key), ['item', 'approved', 'draw:d1', 'draw:d2', 'prior', 'percent', 'note', 'left', 'final', 'difference', 'done', 'suggested', 'status']);
   assert.deepEqual(fixedColumns.map((column) => column.title), ['Estimate line', 'Approved', 'Draw 1', 'Draft', 'Prior', '%', 'Note', 'Left', 'Final', 'Difference', 'Done', 'Suggested', 'Status']);
   assert.ok(fixedColumns.every((column) => column.sortable === false), 'a banded sheet keeps the document order');
-  assert.deepEqual(drawNarrow('d1'), { main: 'item', side: 'draw:d1', sideWidth: 112 });
-  assert.deepEqual(drawNarrow('d2'), { main: 'item', side: 'draw:d2', sideWidth: 112 });
+  assert.deepEqual(drawNarrow('d1'), { main: 'item', side: 'draw:d1', sideWidth: 156 });
+  assert.deepEqual(drawNarrow('d2'), { main: 'item', side: 'draw:d2', sideWidth: 156 });
   for (const draw of twoDrafts) {
     const phone = drawColumns(twoDrafts, draw, false, undefined, true);
     assert.deepEqual(phone.map((column) => column.key), [drawNarrow(draw.drawId).main, drawNarrow(draw.drawId).side], 'the phone menu has no other Draw to reveal');
@@ -285,7 +287,7 @@ test('Draws sheet: a finished line is closed, and an issued Draw has no add row'
   assert.ok(locked.every((row) => row.kind !== 'add' && row.kind !== 'change-order-add'), 'no add row once the Draw cannot change');
 });
 
-test('Cost-Plus uses the accepted estimate, recorded ceiling and remaining capacity separately', () => {
+test('Cost-Plus sheet figures use the recorded basis after pricing and the estimate before pricing', () => {
   const book = syntheticDrawBook();
   const foundation = book.lines[0]!;
   Object.assign(foundation, { pricing: 'cost_plus', markupBps: 1000, manualCostCents: 5 });
@@ -293,31 +295,32 @@ test('Cost-Plus uses the accepted estimate, recorded ceiling and remaining capac
     { type: 'set_line_amount', drawId: 'd1', lineId: foundation.lineId, currentCents: 6 });
   const { lines, amounts, sheet } = sheetFor(mixed);
   const row = lines.find((line) => line.lineId === foundation.lineId)!;
-  assert.equal(row.approvedCents, foundation.approvedCents);
+  assert.equal(row.acceptedCents, foundation.approvedCents);
+  assert.equal(row.approvedCents, 6);
   assert.equal(lineLimitCell(row, false), 0);
-  assert.equal(lineLimitCell(row, true), 6);
+  assert.equal(lineLimitCell(row, true), 0);
   assert.equal(sheet[sheet.findIndex((item) => item.key === 'band:cat-site') + 1]?.key, lineKey(foundation.lineId));
   const mixedTotal = sheet.find((item) => item.key === 'total');
   assert.ok(mixedTotal?.kind === 'total');
   assert.equal(mixedTotal.label, 'Fixed-price total', 'Cost-Plus lines sit above this row and are not in its sum');
   assert.deepEqual(mixedTotal.totals, drawLineTotals(lines.filter((line) => line.pricing !== 'cost_plus'), amounts));
   assert.deepEqual(row.status, { label: 'At target', tone: 'gray' });
-  assert.deepEqual(plusColumns.map((column) => column.title), ['Estimate line', 'Estimate', 'Draw 1', 'Draft', 'Note', 'Prior', 'Billable', 'Final', 'Difference', 'Done', 'Suggested', 'Status']);
+  assert.deepEqual(plusColumns.map((column) => column.title), ['Estimate line', 'Approved', 'Draw 1', 'Draft', 'Note', 'Prior', 'Left', 'Final', 'Difference', 'Done', 'Suggested', 'Status']);
 
   mixed.pricing = 'cost_plus';
   for (const item of mixed.lines) item.pricing = 'cost_plus';
   const whole = sheetFor(mixed);
   const missing = whole.lines.find((line) => line.lineId === 'ln-paint-b')!;
   assert.equal(missing.unusedAllowanceCents, 0);
-  assert.equal(lineLimitCell(missing, false), null);
-  assert.equal(lineLimitCell(missing, true), null);
+  assert.equal(lineLimitCell(missing, false), missing.acceptedCents);
+  assert.equal(lineLimitCell(missing, true), missing.acceptedCents);
   const wholeTotal = whole.sheet.find((item) => item.key === 'total');
   assert.ok(wholeTotal?.kind === 'total');
   assert.equal(wholeTotal.label, 'Lines total', 'a job whose every line is Cost-Plus keeps Lines total');
-  assert.equal(wholeTotal.totals.billableCents, null);
+  assert.equal(wholeTotal.totals.billableCents, 3_300_000);
   const jobTotal = whole.sheet.at(-1);
   assert.ok(jobTotal?.kind === 'total' && jobTotal.key === 'whole-job');
-  assert.equal(jobTotal.totals.leftCents, null, 'a missing ceiling is not a zero contribution to the job total');
+  assert.equal(jobTotal.totals.leftCents, 3_800_000, 'the estimate and funded Contingency contribute before costs are recorded');
 });
 
 test('an attributed approved order sits under its line and an unlinked draft stays in the Change orders band', () => {
@@ -476,14 +479,14 @@ test('every Draw column agrees with its packet and the whole-job row includes at
   const { amounts, lines, sheet } = sheetFor(booked);
   const total = sheet.at(-1);
   assert.ok(total?.kind === 'total' && total.key === 'whole-job');
-  assert.deepEqual(drawJobSummary(booked), { contractCents: 4_310_000, billedCents: 1_283_000, leftCents: 3_027_000 });
+  assert.deepEqual(drawJobSummary(booked), { contractCents: 5_610_000, billedCents: 1_303_000, leftCents: 4_307_000 });
   const { amounts: columnTotals, ...jobFigures } = total.totals;
   assert.deepEqual(jobFigures, {
-    approvedCents: 4_310_000, finalCents: 4_538_000, differenceCents: 228_000, leftCents: 3_708_000,
+    approvedCents: 5_610_000, finalCents: 5_610_000, differenceCents: 0, leftCents: 4_180_000,
   });
   const foundation = lines.find((line) => line.lineId === 'ln-foundation')!;
   assert.equal(foundation.ceilingCents, 1_800_000, 'the cost retained its counted 0% tax price');
-  assert.deepEqual(lineFinish(foundation), { finalCents: 1_200_000, differenceCents: 200_000 });
+  assert.deepEqual(lineFinish(foundation), { finalCents: 1_800_000, differenceCents: 0 });
   assert.deepEqual(lineFinish(lines.find((line) => line.lineId === 'co-1')!), { finalCents: 10_000, differenceCents: 0 });
   assert.deepEqual(lineFinish(lines.find((line) => line.lineId === 'ln-walls')!), { finalCents: 2_400_000, differenceCents: 0 });
   const charges = sheet.filter((row) => row.kind === 'contingency');
@@ -521,6 +524,25 @@ test('every Draw column agrees with its packet and the whole-job row includes at
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 101_000 });
   assert.deepEqual(sheetFor(edited).amounts.get('earlier'), amounts.get('earlier'));
   assert.deepEqual(reprintPacket(edited, 'earlier'), reprintPacket(booked, 'earlier'));
+});
+
+test('the two headers, whole-job row and packet cover have one Contract before and after Cost-Plus pricing', () => {
+  const { beforeCosts } = workedDrawPaper();
+  const draft = paperCommands(beforeCosts, [{ type: 'create_draft', drawId: 'd1' }]);
+  for (const [book, expected] of [[draft, 27_800], [paperCommands(draft, [
+    { type: 'set_manual_cost', lineId: 'cost-entry', manualCostCents: 1002 },
+  ]), 24_296]] as const) {
+    const total = sheetFor(book).sheet.at(-1);
+    const job = jobMoney({ jobId: book.jobId, siteLabel: book.jobLabel, customerName: book.customerLabel,
+      customerPhone: '', draft: null, templateId: 'test', documents: [] },
+    { kind: 'accepted', source: 'server', state: { book, revision: 1, invoices: {} } }, null);
+    const packet = buildDraftPacketPreview(book, 'd1');
+    assert.ok(total?.kind === 'total' && total.key === 'whole-job' && job.kind === 'contract');
+    assert.equal(drawJobSummary(book).contractCents, expected);
+    assert.equal(total.totals.approvedCents, expected);
+    assert.equal(job.summary?.contractCents, expected);
+    assert.equal(packet.paper?.cover.approvedCents, expected);
+  }
 });
 
 test('picker marks a Final draft and retains the frozen Final mark after issue', () => {

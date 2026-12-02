@@ -7,7 +7,7 @@ import { attributedDrawLine, type DrawHelperRow, type ProfitStatus } from './eng
 import { ownValue, type DrawInvoiceFact } from './client.ts';
 import { checkedSum, type ChangeOrder, type ContingencyRow, type Draw, type DrawBook } from './model.ts';
 import { groupLinesForPacket } from './packet.ts';
-import { lineFinish, sheetContingencyCharges, sheetDrawNumber, wholeJobFigures, type DrawColumnAmounts, type WholeJobFigures } from './sheet-figures.ts';
+import { lineFinish, lineLimitCell, sheetContingencyCharges, sheetDrawNumber, sumKnown, wholeJobFigures, type DrawColumnAmounts, type WholeJobFigures } from './sheet-figures.ts';
 
 export const drawColumnKey = (drawId: string) => `draw:${drawId}`;
 
@@ -66,12 +66,12 @@ export function drawColumns(draws: readonly Draw[], selected: Draw | null, costP
   if (narrow) return [item, ...dynamic];
   return [
     item,
-    moneyColumn('approved', costPlusJob ? 'Estimate' : 'Approved'),
+    moneyColumn('approved', 'Approved'),
     ...dynamic,
     ...(costPlusJob ? [note] : []),
     { ...moneyColumn('prior', 'Prior'), hidden: true },
     ...(costPlusJob ? [] : [{ key: 'percent', title: '%', type: 'number' as const, width: 48, sortable: false }, note]),
-    moneyColumn('left', costPlusJob ? 'Billable' : 'Left'),
+    moneyColumn('left', 'Left'),
     moneyColumn('final', 'Final'),
     moneyColumn('difference', 'Difference'),
     { key: 'done', title: 'Done', type: 'text', width: 48, sortable: false },
@@ -81,7 +81,7 @@ export function drawColumns(draws: readonly Draw[], selected: Draw | null, costP
 }
 
 /** On a phone: the line and its status on the left, and only the selected Draw's amount on the right. */
-export const drawNarrow = (drawId: string) => ({ main: 'item', side: drawColumnKey(drawId), sideWidth: 112 });
+export const drawNarrow = (drawId: string) => ({ main: 'item', side: drawColumnKey(drawId), sideWidth: 156 });
 
 export function editableDrawLineColumns(draw: Draw, costPlus: boolean): string[] {
   if (draw.status === 'issued') return [];
@@ -124,11 +124,11 @@ export function lineIdOfKey(key: string): string | null {
 /** A subtotal keeps its existing line membership across all Draw columns. */
 export function drawLineTotals(lines: readonly DrawHelperRow[], columns: DrawColumnAmounts): DrawTotalsRow {
   return {
-    approvedCents: checkedSum(lines.map((line) => line.approvedCents)),
+    approvedCents: sumKnown(lines.map((line) => line.approvedCents)),
     priorCents: checkedSum(lines.map((line) => line.priorBilledCents)),
-    leftCents: checkedSum(lines.map((line) => line.unusedAllowanceCents)),
-    finalCents: checkedSum(lines.map((line) => lineFinish(line).finalCents)),
-    differenceCents: checkedSum(lines.map((line) => lineFinish(line).differenceCents)),
+    leftCents: sumKnown(lines.map((line) => lineLimitCell(line, false))),
+    finalCents: sumKnown(lines.map((line) => lineFinish(line).finalCents)),
+    differenceCents: sumKnown(lines.map((line) => lineFinish(line).differenceCents)),
     amounts: Object.fromEntries([...columns].map(([drawId, { lines: entries }]) =>
       [drawId, checkedSum(lines.map((line) => entries.get(line.lineId) ?? 0))])),
   };
@@ -218,9 +218,7 @@ export function drawSheetRows(book: DrawBook, lines: readonly DrawHelperRow[], d
   const totaledLines = bidLines.filter((line) => (line.pricing === 'cost_plus') === costPlusJob);
   const totals = drawLineTotals(totaledLines, columns);
   if (costPlusJob) {
-    totals.billableCents = totaledLines.some((line) => line.ceilingCents === null)
-      ? null
-      : checkedSum(totaledLines.map((line) => line.ceilingCents ?? 0));
+    totals.billableCents = totals.leftCents;
   }
   // Cost-Plus lines stay in the bands above this row and are not in its sum. Name it as the packet does.
   // A Fixed-Price-only job, and a job whose every line is Cost-Plus, keeps "Lines total".

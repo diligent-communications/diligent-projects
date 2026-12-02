@@ -280,8 +280,46 @@
 
 /* At 600 px and under a sheet is two columns: a main cell holding two lines, and the one value on the right. */
 @media (max-width: 600px) {
+  .sheet-grid {
+    --dg-row-min-height: var(--base-size-44);
+  }
+
+  :root[data-dilli-grid="on"] .sheet-grid [data-grid-toolbar] {
+    display: none;
+  }
+
+  .sheet-grid:is([data-sheet="jobs"], [data-sheet="invoices"], [data-sheet="customers"], [data-sheet="schedule"], [data-sheet="draws"])
+    .tabulator-row:has(.cell-main > :is(a.row-title, button.row-open)) {
+    cursor: pointer;
+  }
+
   .sheet-grid .row-narrow {
     display: block;
+  }
+
+  .sheet-grid .job-row-detail {
+    display: flex;
+    gap: var(--base-size-4);
+    font-weight: var(--base-text-weight-normal);
+  }
+
+  .sheet-grid .job-row-detail > span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .sheet-grid .job-row-site {
+    flex: 0 1 auto;
+  }
+
+  .sheet-grid .job-row-detail > span:not(.job-row-site) {
+    flex-shrink: 0;
+    max-width: 100%;
+  }
+
+  .sheet-grid .job-row-detail > span + .job-row-site::before {
+    content: "· ";
   }
 
   .sheet-grid .cell-side {
@@ -651,6 +689,11 @@
 }
 
 @media (max-width: 600px), (pointer: coarse) {
+  .sheet-grid [data-grid-host] :is(.cell-edit input, .row-toggle, .after-open, .cell-message-revert) {
+    min-width: var(--base-size-44);
+    min-height: var(--base-size-44);
+  }
+
   .sheet-bar :is(button, input:not([type="hidden"]), select, textarea, a, summary, [role="button"]) {
     box-sizing: border-box;
     min-height: var(--base-size-44);

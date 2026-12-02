@@ -73,7 +73,7 @@ export type DrawCommand =
   | { type: 'update_change_order'; changeOrderId: string; changes: ChangeOrderChanges }
   | { type: 'choose_change_order_tax'; changeOrderId: string; taxable: boolean }
   | { type: 'remove_change_order'; changeOrderId: string }
-  | { type: 'approve_change_order'; changeOrderId: string; approvedBy: string; approvedOn: string }
+  | ({ type: 'approve_change_order'; changeOrderId: string; approvedBy: string; approvedOn: string } & import('./model.ts').ChangeOrderDetails)
   | { type: 'void_change_order'; changeOrderId: string; reason: string }
   | { type: 'attach_change_order_document'; changeOrderId: string; document: BillDocument }
   | { type: 'register_bill'; bill: BillInput; source: 'synthetic_feed' | 'manual_upload' }
@@ -141,6 +141,7 @@ export type CommandContext = {
   /** The Billing invoice ID the server derives for an issue. The browser's local preview has none. */
   invoiceId?: string;
   authorization?: import('./model.ts').DrawAuthorization;
+  changeOrderAuthorization?: import('./model.ts').DrawAuthorization;
 };
 
 /**
@@ -204,7 +205,7 @@ function applyUnchecked(book: DrawBook, command: DrawCommand, context: CommandCo
     case 'remove_change_order':
       return removeChangeOrder(book, command.changeOrderId);
     case 'approve_change_order':
-      return approveChangeOrder(book, command.changeOrderId, command.approvedBy, command.approvedOn, context);
+      return approveChangeOrder(book, command.changeOrderId, command.approvedBy, command.approvedOn, context, command);
     case 'void_change_order':
       return voidChangeOrder(book, command.changeOrderId, command.reason, context);
     case 'attach_change_order_document':
@@ -235,6 +236,7 @@ function applyUnchecked(book: DrawBook, command: DrawCommand, context: CommandCo
         actor: context.actor,
         invoiceId: context.invoiceId,
         authorization: context.authorization,
+        changeOrderAuthorization: context.changeOrderAuthorization,
         billToCustomerId: command.billToCustomerId ?? null,
       });
     case 'reopen_draw':

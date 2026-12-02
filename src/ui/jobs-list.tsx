@@ -13,7 +13,8 @@ export const jobColumns: SheetColumn[] = [
   { key: 'stage', title: 'Stage', type: 'text', width: 128 },
 ];
 
-export const jobNarrow = { main: 'job', side: 'stage', sideWidth: 112 };
+// "Accepted", the longest stage, plus the cell's horizontal padding.
+export const jobNarrow = { main: 'job', side: 'stage', sideWidth: 76 };
 
 const stageWords = { prospect: 'Prospect', accepted: 'Accepted', signed: 'Signed' } as const;
 
@@ -35,8 +36,13 @@ export function jobRows(jobs: readonly JobListEntry[]): SheetRow[] {
       cells: {
         job: (
           <div className="cell cell-main">
-            <a className="row-title" href={jobHref(job.jobId)}>{job.jobId}{customer ? <span className="row-narrow-inline"> · {customer}</span> : null}</a>
-            {site ? <span className="row-narrow">{site}</span> : null}
+            <a className="row-title" href={jobHref(job.jobId)}>
+              {job.jobId}
+              {customer || site ? <span className="row-narrow job-row-detail">
+                {customer && <span>{customer}</span>}
+                {site && <span className="job-row-site" aria-hidden={customer ? true : undefined}>{site}</span>}
+              </span> : null}
+            </a>
           </div>
         ),
         customer: <div className="cell cell-text">{customer ? <span>{customer}</span> : dash}</div>,

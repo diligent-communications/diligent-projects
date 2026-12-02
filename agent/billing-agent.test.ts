@@ -453,6 +453,16 @@ test('the full run: standalone and Draw invoices across the app transport, the r
       body: 'Synthetic example: Renamed Builder Co; Renamed Synthetic Customer; 100 Synthetic Street; SYN-0102; Draw 1; $1,200.00; 2026-11-30.',
       amountCents: drawFace.face.totalCents, throughDate: '2026-11-30', claimant: 'Renamed Builder Co',
       customer: 'Renamed Synthetic Customer', jobSite: '100 Synthetic Street', signerName: 'Sample Signer', signerTitle: 'Sample Role',
+      paper: { copy: [
+        { text: 'Synthetic example: ', face: 'plain' },
+        { text: 'Renamed Builder Co', face: 'bold' }, { text: '; ', face: 'plain' },
+        { text: 'Renamed Synthetic Customer', face: 'bold' }, { text: '; ', face: 'plain' },
+        { text: '100 Synthetic Street', face: 'bold' }, { text: '; ', face: 'plain' },
+        { text: 'SYN-0102', face: 'bold' }, { text: '; Draw ', face: 'plain' },
+        { text: '1', face: 'bold' }, { text: '; ', face: 'plain' },
+        { text: '$1,200.00', face: 'bold' }, { text: '; ', face: 'plain' },
+        { text: 'November 30, 2026', face: 'bold' }, { text: '.', face: 'plain' },
+      ] },
     });
     const afterDefault = await billingReads.readBillTo();
     assert.ok(afterDefault.ok);

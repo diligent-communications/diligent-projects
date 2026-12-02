@@ -140,10 +140,15 @@ test('the mixed money run issues both waivers and reissues the Final Draw under 
     const approve = (changeOrderId: string) => ({ changeOrderId, approvedBy: 'Synthetic Customer A', approvedOn: '2020-01-01' });
 
     refuses(await cli('draws.add_change_order', request('empty-order', order('co-1', 'Add a side door', 0))), 'change_order_amount_zero');
-    await write(mcp, 'add_change_order', 'add-first-order', order('co-1', 'Add a side door', 100_000));
-    const approval = request('approve-first-order', approve('co-1'));
-    await write(cli, 'approve_change_order', 'approve-first-order', approve('co-1'));
+    const firstOrder = order('co-1', 'Add a side door', 100_000);
+    await write(mcp, 'add_change_order', 'add-first-order', {
+      changeOrder: { ...firstOrder.changeOrder, scheduleImpactDays: 0, scope: 'Training draft scope.' },
+    });
+    const firstApproval = { ...approve('co-1'), scheduleImpactDays: 1, scope: 'Fasten the synthetic jamb.' };
+    const approval = request('approve-first-order', firstApproval);
+    await write(cli, 'approve_change_order', 'approve-first-order', firstApproval);
     assert.equal(ok(await cli('draws.approve_change_order', approval)).replayed, true);
+    refuses(await mcp('draws.update_change_order', request('locked-order-scope', { changeOrderId: 'co-1', changes: { scope: 'Try to alter it.' } })), 'change_order_not_draft');
     await attachCost('materials-one', 15_000);
 
     const first = 'progress';
@@ -171,7 +176,8 @@ test('the mixed money run issues both waivers and reissues the Final Draw under 
     assert.deepEqual(replay.invoice, progressIssue.invoice);
 
     await write(cli, 'add_change_order', 'add-second-order', order('co-2', 'Add a window', 50_000));
-    await write(mcp, 'approve_change_order', 'approve-second-order', approve('co-2'));
+    await write(cli, 'update_change_order', 'edit-second-order', { changeOrderId: 'co-2', changes: { scope: 'Frame the training opening.' } });
+    await write(mcp, 'approve_change_order', 'approve-second-order', { ...approve('co-2'), scheduleImpactDays: 2 });
     assert.deepEqual(await readPacket(first), progressIssue.data.snapshot);
     const changedSettings = await billing.readSettings();
     assert.ok(changedSettings.ok);
@@ -189,6 +195,9 @@ test('the mixed money run issues both waivers and reissues the Final Draw under 
     assert.equal(nextDraft.totals.contractCents, 735_838);
     assert.equal(nextDraft.schema, 'draw-packet/v2');
     assert.deepEqual(nextDraft.changeOrders.map(({ number, remainingCents }) => [number, remainingCents]), [[1, 40_000], [2, 50_000]]);
+    assert.deepEqual(nextDraft.changeOrders.map(({ scheduleImpactDays, scope }) => [scheduleImpactDays, scope]), [
+      [1, 'Fasten the synthetic jamb.'], [2, 'Frame the training opening.'],
+    ]);
     refuses(await cli('draws.set_line_amount', request('fixed-over', { drawId: final, lineId: 'exterior-doors', currentCents: 267_920 })), 'line_ceiling_exceeded');
     await amount(mcp, final, 'exterior-doors', 267_919);
     refuses(await mcp('draws.set_line_amount', request('cost-plus-final-over', { drawId: final, lineId: 'materials', currentCents: 7_146 })), 'line_ceiling_exceeded');
