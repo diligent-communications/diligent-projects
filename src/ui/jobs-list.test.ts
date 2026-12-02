@@ -12,7 +12,8 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
 import { deriveDraft, freezeTemplate, setEstimateTaxRate, setEstimateTaxable, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
 import { proposalContent } from '../estimate/proposal.ts';
-import { buildPacket, type Packet } from '../jobs/packet.ts';
+import { buildPacket, estimatePacketDigest, type Packet } from '../jobs/packet.ts';
+import { findScheduleTemplate } from '../schedule/templates.ts';
 import { routeFromHash } from '../shell/routes.ts';
 
 const templateData: unknown = JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8'));
@@ -185,4 +186,47 @@ test('the proposal prints its saved sections and the contract prints frozen word
   assert.match(frozen, /Fixed-Price.*8\.25% markup.*Contingency approved.*\$500\.00/);
   assert.doesNotMatch(frozen, /Tax not applied/);
   assert.match(frozen, /<h2>Terms<\/h2>.*Wording held for the contract\..*<h2>Signatures<\/h2>.*Synthetic Signer · Builder/);
+});
+
+test('proposal paper uses the selected packet’s dated schedule before its template', async () => {
+  const { PacketPreview } = await vite.ssrLoadModule('/src/ui/PacketPreview.tsx') as PacketModule;
+  const template = freezeTemplate(templateData as EstimateTemplate);
+  const jobId = 'SYN-DATED-PAPER';
+  const snapshot = { jobId, customerName: 'Synthetic Customer', customerPhone: '', siteLabel: 'Test Yard', templateId: template.id,
+    draft: deriveDraft(template, jobId), documents: [] };
+  const selected = { ...buildPacket(snapshot, 3, template), schedule: findScheduleTemplate('house-build-starter')! };
+  const datedSchedule: NonNullable<Packet['datedSchedule']> = [
+    { phaseId: 'empty', name: 'Empty phase', tasks: [] },
+    { phaseId: 'mock', name: 'Mock setup', tasks: [
+      { taskId: 'done', name: 'Inspect sample', status: 'done', start: '2040-07-01', finish: '2040-07-02' },
+      { taskId: 'confirmed', name: 'Gather sample', status: 'confirmed', start: '2040-06-28', finish: '2040-07-03' },
+      { taskId: 'tentative', name: 'Prepare sample', status: 'tentative', start: '2040-06-30', finish: '2040-07-01' },
+    ] },
+  ];
+  const working = { ...selected, datedSchedule };
+  const frozen = { ...working, digest: estimatePacketDigest(working) };
+  const render = (packet: Packet, view: 'proposal' | 'contract' = 'proposal') =>
+    renderToStaticMarkup(createElement(PacketPreview, { packet, view }));
+  const section = (markup: string) => /<h2>Schedule<\/h2>(.*?)<\/section>/.exec(markup)?.[1] ?? '';
+  const html = section(render(frozen));
+  assert.equal(html, section(render(working)), 'the paper renders the same dated facts for the current and frozen packets');
+  const columns = [...html.matchAll(/<th role="columnheader" scope="col" id="([^"]+)">([^<]+)<\/th>/g)];
+  assert.deepEqual(columns.map(([, , label]) => label), ['Status', 'Task', 'Start', 'Finish']);
+  assert.match(html, /<th role="rowheader" scope="rowgroup" colSpan="2" id="([^"]+)">Mock setup<\/th><td role="cell" colSpan="2" headers="\1"><time dateTime="2040-06-28">Jun 28, 2040<\/time> – <time dateTime="2040-07-03">Jul 3, 2040<\/time>/);
+  for (const label of ['Start', 'Finish']) {
+    const headerId = columns.find(([, , name]) => name === label)?.[1];
+    assert.ok(headerId);
+    const cells = [...html.matchAll(new RegExp(`<td role="cell" data-label="${label}" headers="([^"]+)">`, 'g'))];
+    assert.equal(cells.length, 3);
+    assert.ok(cells.every(([, headers]) => headers!.split(' ').includes(headerId)));
+  }
+  assert.match(html, /<strong>Done<\/strong>.*Inspect sample.*<time dateTime="2040-07-01">Jul 1, 2040<\/time>.*Confirmed.*Gather sample.*Tentative.*Prepare sample/);
+  assert.doesNotMatch(html, /Empty phase|Workdays|Follows/);
+  assert.doesNotMatch(render(frozen), /Schedule template|House build starter/);
+  assert.doesNotMatch(render(frozen, 'contract'), /Inspect sample|data-schedule/);
+  assert.equal(estimatePacketDigest(frozen), frozen.digest);
+
+  assert.match(render(selected), /<h2>Schedule template<\/h2><p>House build starter<\/p>/);
+  assert.equal(render({ ...selected, datedSchedule: datedSchedule.slice(0, 1) }), render(selected));
+  assert.doesNotMatch(render({ ...selected, datedSchedule: [], schedule: null }), /data-schedule|<h2>Schedule/);
 });

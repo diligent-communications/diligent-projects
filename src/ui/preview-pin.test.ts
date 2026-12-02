@@ -39,7 +39,8 @@ function saved(revision: number, quantity: number): LocalRecord {
   };
 }
 
-function packetAnswer(packet: Packet, result = { jobId: packet.jobId, revision: packet.revision }) {
+function packetAnswer(packet: Packet, result: { jobId: string; revision: number; currentAcceptance?: boolean } =
+  { jobId: packet.jobId, revision: packet.revision }) {
   return Response.json({ ok: true, operation: 'preview.read', result: { ...result, packet } });
 }
 
@@ -117,7 +118,7 @@ test('a same-revision pin follows the frozen digest on acceptance and the workin
   assert.equal(previewPinStep(draft, false, true, revision, digest), 'pin', 'a draft pin cannot stand in for the accepted packet');
   const result = await fetchPreviewPin(draft, revision, () => true, async (_url, init) => {
     assert.deepEqual(JSON.parse(String(init?.body)).input, { jobId, revision });
-    return packetAnswer(frozen);
+    return packetAnswer(frozen, { jobId, revision, currentAcceptance: true });
   });
   assert.equal(result.kind, 'ready');
   assert.equal(previewPinStep(result.record, false, true, revision, digest), 'shown');
@@ -127,7 +128,7 @@ test('a same-revision pin follows the frozen digest on acceptance and the workin
 
   const unlocked = await fetchPreviewPin(result.record, revision, () => true, async (_url, init) => {
     assert.deepEqual(JSON.parse(String(init?.body)).input, { jobId }, 'explicitly asking for this revision would return its historical accepted packet');
-    return packetAnswer(working);
+    return packetAnswer(working, { jobId, revision, currentAcceptance: false });
   }, true);
   assert.equal(unlocked.kind, 'ready');
   assert.equal(previewPinStep(unlocked.record, false, true, revision, null), 'shown');
