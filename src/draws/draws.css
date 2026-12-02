@@ -13,16 +13,15 @@
 
 .draws-screen,
 .draws-screen .draw-packet {
-  --d-ink: var(--fgColor-default);
-  --d-muted: var(--fgColor-muted);
-  --d-paper: var(--bgColor-default);
-  --d-surface: var(--bgColor-default);
-  --d-line: var(--borderColor-default);
-  --d-band: var(--bgColor-muted);
-  --d-red: var(--fgColor-danger);
-  --d-red-bg: var(--bgColor-danger-muted);
-  --d-yellow: var(--fgColor-attention);
-  --d-yellow-bg: var(--bgColor-attention-muted);
+  --d-ink: var(--theme-text);
+  --d-muted: var(--theme-text-muted);
+  --d-paper: var(--theme-content);
+  --d-surface: var(--theme-input);
+  --d-line: var(--theme-border);
+  --d-red: var(--theme-danger-text);
+  --d-red-bg: var(--theme-danger-tint);
+  --d-yellow: var(--theme-attention-text);
+  --d-yellow-bg: var(--theme-attention-tint);
 }
 
 .draws-screen {
@@ -86,10 +85,10 @@
   inset: auto;
   margin: 0;
   padding: var(--base-size-4);
-  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border: var(--borderWidth-thin) solid var(--theme-border);
   border-radius: var(--borderRadius-medium);
-  background: var(--bgColor-default);
-  color: var(--fgColor-default);
+  background: var(--theme-menu);
+  color: var(--theme-text);
 }
 
 .draws-screen .draw-amount-menu:popover-open { display: grid; }
@@ -172,18 +171,18 @@
 }
 
 .draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-header .is-selected-draw {
-  background: var(--bgColor-accent-muted);
-  color: var(--fgColor-accent);
+  background: var(--theme-accent-tint);
+  color: var(--theme-accent-text);
 }
 
 .draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-row:not(.row-band-category):not(.row-band-sub):not(.row-message) .is-selected-draw {
-  --draw-selection-tint: color-mix(in srgb, var(--fgColor-accent) 11%, transparent);
-  background: linear-gradient(var(--draw-selection-tint), var(--draw-selection-tint)), linear-gradient(var(--tone-fill, transparent), var(--tone-fill, transparent)), var(--bgColor-default);
+  --draw-selection-tint: color-mix(in srgb, var(--theme-accent-text) 11%, transparent);
+  background: linear-gradient(var(--draw-selection-tint), var(--draw-selection-tint)), linear-gradient(var(--tone-fill, transparent), var(--tone-fill, transparent)), var(--theme-sheet);
 }
 
 .draws-screen .sheet-grid [data-grid-host] .is-later-draw,
 .draws-screen .sheet-grid .draw-zero {
-  color: var(--fgColor-muted);
+  color: var(--theme-text-muted);
 }
 
 .draws-screen .sheet-grid .draws-done { justify-content: center; }
@@ -219,7 +218,7 @@
   .draws-screen .sheet-grid .draws-contingency-add input[aria-label="New change order"] { padding-inline: 1px; }
   .draws-screen .sheet-grid .draws-contingency-add input[aria-label="New change order"]::placeholder { font-size: 11px; }
 }
-.draws-screen .sheet-grid .draws-contingency-add .row-open { color: var(--fgColor-accent); }
+.draws-screen .sheet-grid .draws-contingency-add .row-open { color: var(--theme-accent-text); }
 
 /* ------------------------------------------------------- alert strips */
 
@@ -237,12 +236,12 @@
 }
 
 .draws-screen .draws-invoice-banner a,
-.draws-screen .draws-invoice-tools a { color: var(--fgColor-accent); }
+.draws-screen .draws-invoice-tools a { color: var(--theme-accent-text); }
 .draws-screen .draws-invoice-tools { display: flex; flex-wrap: wrap; gap: var(--base-size-8); margin: 0 0 var(--base-size-8); }
 
 .draws-screen .draws-empty { margin: 0; color: var(--d-muted); }
 
-.draws-screen .draws-danger { border-color: var(--borderColor-danger-emphasis); color: var(--fgColor-danger); }
+.draws-screen .draws-danger { border-color: var(--theme-danger-edge); color: var(--theme-danger-text); }
 
 .draws-screen .confirm-inline {
   display: flex;
@@ -250,7 +249,7 @@
   align-items: center;
   gap: var(--base-size-8);
   padding: var(--base-size-8) var(--base-size-12);
-  border: var(--borderWidth-thin) solid var(--borderColor-attention-emphasis);
+  border: var(--borderWidth-thin) solid var(--theme-attention-edge);
   border-radius: var(--borderRadius-medium);
   background: var(--d-yellow-bg);
 }
@@ -274,7 +273,7 @@
   align-items: center;
   gap: var(--base-size-12);
   min-height: calc(var(--base-size-32) + var(--base-size-4));
-  border-bottom: var(--borderWidth-thin) solid var(--borderColor-muted);
+  border-bottom: var(--borderWidth-thin) solid var(--theme-border-muted);
 }
 
 .draws-screen .draw-totals dt { min-width: 0; color: var(--d-muted); }
@@ -353,7 +352,7 @@
   gap: var(--base-size-6);
   min-width: 0;
   padding: var(--base-size-8) 0;
-  border-bottom: var(--borderWidth-thin) solid var(--borderColor-muted);
+  border-bottom: var(--borderWidth-thin) solid var(--theme-border-muted);
 }
 
 .draws-screen .bill-head { display: flex; justify-content: space-between; gap: var(--base-size-8); margin: 0; font-weight: var(--base-text-weight-semibold); }
@@ -406,11 +405,11 @@
   vertical-align: middle;
 }
 
-.draws-screen .draws-table thead th { background: var(--d-band); color: var(--d-muted); font-size: 0.78rem; font-weight: 650; }
+.draws-screen .draws-table thead th { background: var(--theme-sheet-header); color: var(--d-muted); font-size: 0.78rem; font-weight: 650; }
 /* The table aligns every cell left, which beats .draws-num. Money cells use the same right edge as their headings and stay on one line. */
 .draws-screen .draws-table thead th.draws-num,
 .draws-screen .packet-lines td.draws-num { text-align: right; white-space: nowrap; }
-.draws-screen .draws-table .draws-category-row th { background: var(--d-band); font-size: 0.82rem; font-weight: 700; }
+.draws-screen .draws-table .draws-category-row th { background: var(--theme-band-sub); font-size: 0.82rem; font-weight: 700; }
 .draws-screen .packet-lines .col-item { width: 36%; }
 .draws-screen .packet-line-note { font-weight: normal; overflow-wrap: anywhere; }
 .draws-screen .packet-lines tfoot th,
@@ -514,8 +513,8 @@
   .draws-screen .draws-table tr { break-inside: avoid; }
 }
 .draws-screen .draws-sync.is-refused {
-  border-color: var(--borderColor-danger-emphasis);
-  background: var(--bgColor-danger-muted);
+  border-color: var(--theme-danger-edge);
+  background: var(--theme-danger-tint);
 }
 
 @media screen and (max-width: 600px) {
