@@ -79,6 +79,33 @@
   color: var(--fgColor-danger);
 }
 
+/* At 1000 px and wider the Job page uses the working column: Customer beside Plans and documents. */
+@media (min-width: 1000px) {
+  .estimate-app:has(> .job-page) {
+    max-width: none;
+  }
+
+  .form-page.job-page {
+    max-width: none;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    column-gap: 32px;
+    align-items: start;
+  }
+
+  .form-page.job-page > section {
+    min-width: 0;
+  }
+
+  .form-page.job-page > section + section {
+    margin-top: 0;
+  }
+
+  .form-page.job-page .form-input {
+    width: calc(100% - 1rem);
+    max-width: 28rem;
+  }
+}
+
 /* A phone: a file's name over where it is kept, Open and Remove on the right. */
 @media (max-width: 600px) {
   .document-row { grid-template-columns: minmax(0, 1fr) auto; }
