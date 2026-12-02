@@ -101,6 +101,12 @@ test('paper.draw exports the saved draft through HTTP, CLI and MCP and refuses t
   const refused = call('paper.draw', { ...inputs, drawId: 'first' });
   assert.equal(httpStatus(refused), 404);
   assert.ok(!refused.ok && refused.error.code === 'paper_not_kept');
+  const oldJob = 'synthetic-old-draft';
+  draws.create(oldJob, { requestId: 'seed-old', contentHash: 'seed-old', meta: { actor, operation: 'seed', at: now() } },
+    () => ({ book: { ...progress, jobId: oldJob, amountsIncludeTax: undefined }, data: null }));
+  const legacyDraft = call('paper.draw', { ...inputs, jobId: oldJob });
+  assert.equal(httpStatus(legacyDraft), 422);
+  assert.ok(!legacyDraft.ok && legacyDraft.error.code === 'estimate_tax_inclusive_required');
   const pack = (sample: boolean) => ({
     schema: 'wording-pack/v1', source: 'Synthetic selection', sample,
     papers: { 'draw.authorization': { body: authorization.body } },

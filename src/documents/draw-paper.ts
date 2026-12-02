@@ -1,5 +1,5 @@
 import type { Business } from '../billing/model.ts';
-import { formatMoney } from '../draws/model.ts';
+import { DrawsError, formatMoney } from '../draws/model.ts';
 import { sha256Hex, type DrawPacketView } from '../draws/packet.ts';
 import type { FixedTableColumn, PaperDescription, PaperIdentity, PaperLogo, PaperText } from './paper.ts';
 
@@ -13,7 +13,10 @@ const columns: FixedTableColumn[] = [
 const dateFormat = new Intl.DateTimeFormat('en-US', { dateStyle: 'long', timeZone: 'UTC' });
 
 export function drawPaper(packet: DrawPacketView, business: Business, logo?: PaperLogo): PaperDescription {
-  if (packet.schema !== 'draw-packet/v2' || !packet.paper) throw new Error('This Draw has no PDF layout.');
+  if (packet.schema !== 'draw-packet/v2' || !packet.paper) {
+    if (!packet.issueDate) throw new DrawsError('estimate_tax_inclusive_required');
+    throw new Error('This Draw has no PDF layout.');
+  }
   const { cover, sections, totals, authorization } = packet.paper;
   const draft = !packet.issueDate;
   const drawName = `${draft ? 'DRAFT ' : ''}${packet.final ? 'Final ' : ''}Draw ${packet.drawNumber}`;

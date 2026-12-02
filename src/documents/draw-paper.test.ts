@@ -158,3 +158,10 @@ test('only a job with current or earlier Contingency funding prints the band', (
   for (const schedule of schedules.slice(1)) assert.match(schedule!, /\nContingency\nUnallocated Contingency\n/);
   assert.deepEqual(packets[2]!.paper!.totals, packets[0]!.paper!.totals);
 });
+
+test('a draft from before tax-inclusive estimate acceptance cannot render a PDF', () => {
+  const { progress } = workedDrawPaper();
+  const legacyDraft = buildDraftPacketPreview({ ...progress, amountsIncludeTax: undefined }, 'second');
+  assert.equal(legacyDraft.paper, undefined);
+  assert.throws(() => drawPaper(legacyDraft, sampleBusiness), { code: 'estimate_tax_inclusive_required' });
+});

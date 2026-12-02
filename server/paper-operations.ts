@@ -5,6 +5,7 @@ import type { jsPDF } from 'jspdf';
 import { drawPaper, drawPaperFileName, drawPaperIdentity } from '../src/documents/draw-paper.ts';
 import { letterheadCheck, letterheadFileName, letterheadIdentity } from '../src/documents/paper-layouts.ts';
 import type { PaperDescription, PaperFile, PaperIdentity } from '../src/documents/paper.ts';
+import { messageForCode } from '../src/draws/model.ts';
 import { buildDraftPacketPreview } from '../src/draws/packet.ts';
 import { readBusinessLogo } from './billing-logo.ts';
 import { billingStoreFor } from './billing-store.ts';
@@ -43,7 +44,7 @@ export const paperWorkflow: Workflow = {
   name: 'paper',
   refusals: {
     paper_file_damaged: 500, logo_digest_mismatch: 500, paper_render_failed: 500,
-    paper_not_kept: 404, unknown_draw: 404, estimate_not_accepted: 409,
+    paper_not_kept: 404, unknown_draw: 404, estimate_not_accepted: 409, estimate_tax_inclusive_required: 422,
   },
   operations: [{
     name: 'paper.letterhead', tool: 'paper_letterhead', title: 'Make a letterhead check PDF',
@@ -75,6 +76,10 @@ export const paperWorkflow: Workflow = {
       const draw = record.book.draws.find((item) => item.drawId === drawId);
       if (!draw) throw new OperationFailure('unknown_draw', 'This Draw could not be found.', { jobId, drawId });
       if (draw.status === 'issued') throw new OperationFailure('paper_not_kept', 'This issued Draw has no kept PDF.', { jobId, drawId });
+      if (!record.book.amountsIncludeTax) {
+        const code = 'estimate_tax_inclusive_required';
+        throw new OperationFailure(code, messageForCode(code), { jobId, drawId });
+      }
       const { business, logo } = paperProfile(store);
       const wording = billingStoreFor(store).wording.read(now()).papers['draw.authorization'];
       const packet = buildDraftPacketPreview(record.book, drawId, wording && { body: wording.slots.body, sample: wording.sample });

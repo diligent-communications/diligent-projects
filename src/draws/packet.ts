@@ -387,7 +387,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
     pricing: book.pricing ?? 'fixed_price',
     costPlus,
     costs,
-    paper: freezeDrawPaper(sections, meta.authorization),
+    ...(book.amountsIncludeTax ? { paper: freezeDrawPaper(sections, meta.authorization) } : {}),
     charges: totals.charges,
     poolFunded: ledger.fundedCents != null,
     contingency: {
