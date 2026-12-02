@@ -1,4 +1,5 @@
-import { createContext, useContext, useEffect, useRef } from 'react';
+import { createContext, useContext, useEffect, useLayoutEffect, useRef } from 'react';
+import type { createDrawsDeviceActions, DrawsScreenChoice } from '../offline/draws-device-edits.ts';
 import {
   commitDraftField,
   draftAfterType,
@@ -27,6 +28,17 @@ export type DraftStore = {
 };
 
 export const DraftContext = createContext<DraftStore | null>(null);
+
+export const DrawsDeviceChoices = createContext<Pick<ReturnType<typeof createDrawsDeviceActions>, 'register' | 'chooseScreen'> | null>(null);
+
+/** Only mounted, enabled controls can publish a choice. The page and the button share its callback. */
+export function useDrawsDeviceChoice(choice: DrawsScreenChoice | null) {
+  const controls = useContext(DrawsDeviceChoices);
+  useLayoutEffect(() => choice && controls ? controls.register(choice) : undefined, [controls, choice]);
+  return () => {
+    if (choice) void (controls ? controls.chooseScreen(choice) : choice.run());
+  };
+}
 
 export type DraftField = {
   text: string;

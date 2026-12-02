@@ -50,6 +50,7 @@ import { DrawsRefusal, DrawSummary } from './DrawSummary.tsx';
 import { VendorBillPanel } from './VendorBills.tsx';
 import { InvoiceTab, PacketView } from './PacketView.tsx';
 import { type ApplyOptions, type Apply, localId, type PaneKey, DraftContext, type DraftStore } from './draws-screen-shared.ts';
+import { useDrawsDeviceChoice } from './useDraft.ts';
 import './draws.css';
 
 type Props = {
@@ -529,6 +530,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
       setView('sheet');
     }
   }
+  const chooseNewDraft = useDrawsDeviceChoice(busy ? null : { kind: 'new_draw_draft', label: 'New draft', run: newDraft });
 
   /** Reload the invoice fact after issuing, including when only the Draw was saved. */
   function afterIssue(outcome: CommandOutcome, issuingDrawId: string) {
@@ -699,7 +701,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
             >
               {ledger.label} <span className="money">{ledger.fundedCents == null ? 'not funded' : `${sheetMoney(ledger.remainingCents ?? 0)} left`}</span>
             </button>
-            <button type="button" className={!draw ? 'button button-main' : 'button'} disabled={busy} onClick={() => void newDraft()}>
+            <button type="button" className={!draw ? 'button button-main' : 'button'} disabled={busy} onClick={chooseNewDraft}>
               New draft
             </button>
             {draw ? (

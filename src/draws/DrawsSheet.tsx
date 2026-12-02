@@ -9,6 +9,7 @@ import { Icon } from '../shell/icons.tsx';
 import type { DrawHelperRow } from './engine.ts';
 import { formatMoney, formatRate, maxLineNoteLength, parseDrawAmount, parsePercent, type Draw, type DrawAmountInput, type DrawBook } from './model.ts';
 import { type Apply, pctText, type PaneKey, useDraftField } from './draws-screen-shared.ts';
+import { useDrawsDeviceChoice } from './useDraft.ts';
 
 export type RowContext = {
   book: DrawBook;
@@ -283,14 +284,14 @@ function useLineFields({ row, drawId, apply }: Omit<LineCellProps, 'rowKey'>) {
         }
       },
     });
-  const commitPercent = (force = false) =>
+  const commitPercent = (force = false, send = apply) =>
     percent.commit({
       parse: (typed) => parsePercent(typed),
       saved: row.percentCompleteBps,
       toText: pctText,
       skip: (bps) => bps == null,
       force,
-      send: (bps) => apply({ type: 'apply_percent_complete', drawId, lineId: row.lineId, percentCompleteBps: bps ?? 0 }, { fieldKey: percentKey }),
+      send: (bps) => send({ type: 'apply_percent_complete', drawId, lineId: row.lineId, percentCompleteBps: bps ?? 0 }, { fieldKey: percentKey }),
     });
   return { amount, percent, commitAmount, commitPercent };
 }
@@ -497,16 +498,35 @@ function LineItemCell({ row, rowKey, drawId, locked, indented, apply, open }: Li
 /** A line's refused amount or percent, or its out-of-date percent, with Revert or Recalculate, on its own row. */
 function LineMessageCell({ row, drawId, busy, apply }: { row: DrawHelperRow; drawId: string; busy: boolean; apply: Apply }) {
   const { amount, percent, commitPercent } = useLineFields({ row, drawId, apply });
+  const stale = !percent.error && percent.state == null && row.percentCompleteStale;
+  const recalculateLabel = `Recalculate ${formatRate(row.percentCompleteBps)}`;
+  const staleMessage = 'Out of date after a later Draw.';
+  const target = {
+    drawId, lineId: row.lineId, text: percent.text, percentCompleteBps: row.percentCompleteBps,
+    ceilingCents: row.ceilingCents, priorBilledCents: row.priorBilledCents, message: percent.error ?? staleMessage,
+  };
+  const recalculate = async () => {
+    let refusal: string | null = null;
+    const accepted = await commitPercent(true, async (...args) => {
+      refusal = await apply(...args);
+      return refusal;
+    });
+    return refusal ?? accepted;
+  };
+  const choosePercent = useDrawsDeviceChoice(percent.error
+    ? { kind: 'revert_percent', label: 'Revert', target, run: percent.discard }
+    : stale && !busy ? { kind: 'recalculate_percent', label: recalculateLabel, target, run: recalculate }
+      : null);
   return (
     <div className="cell cell-main" data-message-for={row.lineId}>
       {amount.error ? <CellMessage onRevert={amount.discard}>{amount.error}</CellMessage> : null}
-      {percent.error ? <CellMessage onRevert={percent.discard}>{percent.error}</CellMessage> : null}
+      {percent.error ? <CellMessage onRevert={choosePercent}>{percent.error}</CellMessage> : null}
       <NoteMessage drawId={drawId} lineId={row.lineId} saved={row.note ?? ''} locked={false} apply={apply} />
-      {!percent.error && percent.state == null && row.percentCompleteStale ? (
+      {stale ? (
         <span className="cell-message" role="alert">
-          <span className="cell-message-text">Out of date after a later Draw.</span>
-          <button type="button" className="cell-message-revert" disabled={busy} onClick={() => void commitPercent(true)}>
-            Recalculate {formatRate(row.percentCompleteBps)}
+          <span className="cell-message-text">{staleMessage}</span>
+          <button type="button" className="cell-message-revert" disabled={busy} onClick={choosePercent}>
+            {recalculateLabel}
           </button>
         </span>
       ) : null}

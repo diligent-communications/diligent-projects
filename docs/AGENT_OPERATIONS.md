@@ -154,7 +154,7 @@ A Schedule task marked complete stays where it is: changing the job start, its p
 
 ## Device edits
 
-The page on the local API computer publishes the Schedule currently mounted on its literal loopback origin. The browser keeps its draft and owns each transition. Phones and other origins do not participate. Closed Schedule screens have no live actions. The mailbox is under the local API data folder, separate from business revision history.
+The page on the local API computer publishes the Schedule or Draws currently mounted on its literal loopback origin. The browser keeps its draft and owns each transition. Phones and other origins do not participate. A closed workspace has no live actions. The mailbox is under the local API data folder, separate from business revision history.
 
 | Operation | Access | In the app | HTTP API | CLI | MCP tool |
 | --- | --- | --- | --- | --- | --- |
@@ -165,7 +165,18 @@ The page on the local API computer publishes the Schedule currently mounted on i
 
 A `fresh` mirror can be inspected and its offered choices can be requested. Read its exact subject, version, action and token. `last_seen` gives the last published values when the workspace closes or stops responding. `unknown` means the scan could not establish what the device currently holds. Both states omit action tokens. A list with `status: "unknown"` may still show previously observed subjects. If the API stops, CLI and MCP return `api_unreachable`; the page continues its ordinary offline behavior.
 
-An act takes a request ID. The same actor, ID and content return the same acceptance receipt. Changed content or actor is refused. Pass that request ID as `receiptId` to read the result and the requesting actor. `waiting` is queued, `claimed` means the named page reserved the request, and `applied_on_device` confirms the page ran the choice. `saved` includes the confirmed Schedule revision. `refused` gives the cause, including the original message if Schedule refused a save. `expired` means the request was unclaimed at its deadline. `outcome_unknown` means the mailbox could not confirm the final outcome. Read the draft and Schedule before trying another choice. Keep can undo changes in the latest saved revision. Use saved discards unsent edits on this device.
+An act takes a request ID. The same actor, ID and content return the same acceptance receipt. Changed content or actor is refused. Pass that request ID as `receiptId` to read the result and the requesting actor. `waiting` is queued, `claimed` means the named page reserved the request, and `applied_on_device` confirms the page ran the choice. `saved` includes the confirmed workflow revision. `refused` gives the cause, including the original message if a save was refused. `expired` means the request was unclaimed at its deadline. `outcome_unknown` means the mailbox could not confirm the final outcome. Read the device draft and saved record before trying another choice. Keep can undo changes in the latest saved revision. Use saved discards unsent edits on this device.
+
+A fresh Draws subject is named `<profile>/draws/<jobId>`. Its read includes the saved base, the book shown on this device, the ordered queue and request IDs, the competing saved revision and differences when known, and the refused head with its original cause and number of later edits. Visible percent choices have a matching entry in `value.cells` with the Draw and line IDs, field text, ceiling in cents and prior billed cents. Use the advertised action and token from the same version.
+
+| Draws device parity | App choice | Agent route through CLI and MCP | Coverage |
+| --- | --- | --- | --- |
+| P13 | New draft | `device_edits.act` with `new_draw_draft` | Partly. With the workspace mounted and bridge reachable, the device read shows the queued Draw ID. `draws.get_draw` reads it after sync. Staging with the entire local API stopped is unavailable to agents. |
+| P16 | Recalculate stale percent or Revert a refused percent | `device_edits.act` with the advertised `recalculate_percent_…` or `revert_percent_…` action | Same for the visible percent choice on mounted desktop Draws. The agent supplies neither a value nor a book. |
+| P19 | Check now | `device_edits.act` with `check_now` | Same on mounted desktop Draws when Check now is offered. |
+| P20 | Send my edits | `device_edits.act` with `send_my_edits` | Same on mounted desktop Draws. The queue uses fresh request IDs on the compared saved book. |
+| A21 | Drop this edit | `device_edits.act` with `drop_edit` | Same on mounted desktop Draws. A refused new draft also drops that draft's dependent edits. |
+| A22 | Use saved copy | `device_edits.act` with `use_saved_copy` | Same on mounted desktop Draws. |
 
 ## Parity checklist: Draws
 
