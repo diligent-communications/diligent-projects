@@ -390,37 +390,67 @@ const readLogo = readOperation(
   },
 );
 
+const customerProperties = {
+  name: text('Customer name, 1 to 200 characters.', limits.customerName, 1),
+  billingAddress: text('Billing address, free text up to 500 characters. Empty prints nothing.', limits.billingAddress),
+  phone: text('Phone, up to 50 characters.', limits.phone),
+  email: text('Email, up to 200 characters.', limits.email),
+};
+
+function addCustomer(database: BillingDatabase, input: Record<string, unknown>): Customer {
+  const customerId = (input.customerId as string | undefined) ?? derivedId('cus', input.requestId as string);
+  if (ownValue(database.customers, customerId)) throw new BillingRefusal('customer_exists', `A customer with the ID ${customerId} already exists.`, { customerId });
+  const customer: Customer = {
+    customerId,
+    revision: 1,
+    name: requiredName(input.name, 'name'),
+    billingAddress: (input.billingAddress as string | undefined) ?? '',
+    phone: (input.phone as string | undefined) ?? '',
+    email: (input.email as string | undefined) ?? '',
+  };
+  database.customers[customerId] = customer;
+  return customer;
+}
+
 const createCustomer = writeOperation(
   {
     name: 'billing.create_customer',
     title: 'Add a customer',
     description: 'Add a Billing customer: name (required), billing address, phone and email. Left out, the customer ID is derived from the requestId.',
-    app: 'Customers: New customer in the header line; New customer… on a draft',
+    app: 'Customers: New customer in the header line',
     subject: 'customer',
     revisioned: false,
-    properties: {
-      requestId: requestIdField,
-      customerId: customerIdField,
-      name: text('Customer name, 1 to 200 characters.', limits.customerName, 1),
-      billingAddress: text('Billing address, free text up to 500 characters. Empty prints nothing.', limits.billingAddress),
-      phone: text('Phone, up to 50 characters.', limits.phone),
-      email: text('Email, up to 200 characters.', limits.email),
-    },
+    properties: { requestId: requestIdField, customerId: customerIdField, ...customerProperties },
     required: ['requestId', 'name'],
   },
   (database, input) => {
-    const customerId = (input.customerId as string | undefined) ?? derivedId('cus', input.requestId as string);
-    if (ownValue(database.customers, customerId)) throw new BillingRefusal('customer_exists', `A customer with the ID ${customerId} already exists.`, { customerId });
-    const customer: Customer = {
-      customerId,
-      revision: 1,
-      name: requiredName(input.name, 'name'),
-      billingAddress: (input.billingAddress as string | undefined) ?? '',
-      phone: (input.phone as string | undefined) ?? '',
-      email: (input.email as string | undefined) ?? '',
+    const customer = addCustomer(database, input);
+    return { subject: `customer:${customer.customerId}`, revision: 1, data: { customer } };
+  },
+);
+
+const createInvoiceCustomer = writeOperation(
+  {
+    name: 'billing.create_invoice_customer',
+    title: 'Create and assign a draft invoice customer',
+    description: 'Create a customer and assign it to the saved draft in one write. Replaying the same request returns both original records.',
+    app: 'Invoice draft: New customer',
+    subject: 'invoice',
+    revisioned: true,
+    properties: { invoiceId: invoiceIdField, baseRevision: invoiceRevisionField, requestId: requestIdField, ...customerProperties },
+    required: ['invoiceId', 'baseRevision', 'requestId', 'name'],
+  },
+  (database, input) => {
+    const invoice = findInvoice(database, input.invoiceId as string);
+    requireDraft(invoice);
+    checkBase('invoice', invoice.revision, input.baseRevision);
+    const customer = addCustomer(database, input);
+    invoice.draft.customerId = customer.customerId;
+    invoice.revision += 1;
+    return {
+      subject: `invoice:${invoice.invoiceId}`, relatedSubject: `customer:${customer.customerId}`,
+      revision: invoice.revision, data: { ...invoiceView(database, invoice), customer },
     };
-    database.customers[customerId] = customer;
-    return { subject: `customer:${customerId}`, revision: 1, data: { customer } };
   },
 );
 
@@ -855,6 +885,7 @@ export const billingOperations: readonly OperationDefinition[] = [
   listCustomers,
   getCustomer,
   createCustomer,
+  createInvoiceCustomer,
   updateCustomer,
   listInvoices,
   getInvoice,
