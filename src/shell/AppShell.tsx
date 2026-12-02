@@ -26,11 +26,12 @@ export function focusResizeHandle(handle: HTMLElement) {
   handle.focus({ preventScroll: true });
 }
 
-export function AppShell({ route, jobId, customer, stage, jobCount, title, meta, actions, children, settings }: {
+export function AppShell({ route, jobId, customer, stage, jobCount, title, meta, actions, children, settings, showJobTabs = true }: {
   route: Route;
   jobId: string;
   /** The open job's customer, shown beside its ID in the header line. */
   customer?: string | null;
+  showJobTabs?: boolean;
   stage: JobStage;
   jobCount: number;
   /** The header line's name. Null when the screen fills the header line itself through ViewHead. */
@@ -132,12 +133,13 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
       />
     );
   }
-  const back = nav.jobTabs ? (
+  const jobTabs = showJobTabs ? nav.jobTabs : null;
+  const back = jobTabs ? (
     <a className="back" href="#/"><Icon name="back" /><span>Jobs</span></a>
   ) : route.name === 'billing' && route.view.name === 'invoice' ? (
     <a className="back" href="#/billing"><Icon name="back" /><span>Invoices</span></a>
   ) : null;
-  const jobFacts = nav.jobTabs ? (
+  const jobFacts = jobTabs ? (
     <>
       <span>{jobId}</span>
       {customer ? <span className="view-job-customer">{customer}</span> : null}
@@ -200,9 +202,9 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
                 <HeadLine title={title} facts={jobFacts} meta={meta} actions={actions} />
               </header>
             )}
-            {nav.jobTabs ? (
+            {jobTabs ? (
               <nav className="job-tabs" aria-label="Job">
-                {nav.jobTabs.map((entry) => <NavLink key={entry.key} entry={entry} className="job-tab" />)}
+                {jobTabs.map((entry) => <NavLink key={entry.key} entry={entry} className="job-tab" />)}
               </nav>
             ) : null}
             <div className="app-content" ref={content}>{children}</div>
@@ -247,7 +249,7 @@ export function ViewHead({ title, meta, actions }: { title: ReactNode; meta?: Re
 }
 
 /**
- * The one header line every screen draws: its name; then, muted, the job's facts inside a job and the screen's own;
+ * The one header line every screen draws: the job's identity where present, followed by the screen name and facts,
  * then its actions at the right. On a phone it stays one line: the name and the screen's main action, with the facts
  * and the other actions under More, which opens them from the foot of the screen.
  */
@@ -268,14 +270,17 @@ function HeadLine({ title, facts, meta, actions }: { title: ReactNode; facts: Re
   const hasTail = Boolean(facts || meta || actions);
   return (
     <>
-      <h1>{title}</h1>
+      <h1 className={facts ? 'view-job-heading' : undefined}>
+        {facts ? <span className="view-job-identity">{facts}</span> : null}
+        {facts ? <span className="view-job-screen">{title}</span> : title}
+      </h1>
       {hasTail ? (
         <>
           <button type="button" className="button button-plain view-more" aria-expanded={more} aria-label="More" onClick={() => setMore((open) => !open)}>
             <Icon name="more" />
           </button>
           <div className="view-tail" data-open={more || undefined} onClick={closeAfterAction}>
-            {facts || meta ? <div className="view-meta">{facts}{meta}</div> : null}
+            {facts || meta ? <div className="view-meta">{facts ? <span className="view-job-mobile">{facts}</span> : null}{meta}</div> : null}
             {actions ? <div className="view-actions">{actions}</div> : null}
           </div>
         </>

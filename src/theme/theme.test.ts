@@ -218,6 +218,16 @@ test('all retained colours resolve to the before values, even with the opposite 
       'var(--theme-' + surface + ', var(--theme-' + fallback + '))', selector);
   }
 
+  for (const key of ['schedule/schedule.css | .cal-grid td.is-weekend | background',
+    'schedule/schedule.css | .cal-count | color']) {
+    assert.ok(before[key], key);
+    assert.equal(after[key], undefined, key);
+    delete before[key];
+  }
+  const jobScreen = 'design/ui.css | @media (min-width: 601px) | .view-job-screen | ';
+  before[jobScreen + 'border-inline-start'] = [['0.0625rem solid #d1d9e0', '0.0625rem solid #3d444d']];
+  before[jobScreen + 'color'] = [['#59636e', '#9198a1']];
+
   const retired = Object.keys(before).filter((key) => !(key in after));
   assert.equal(retired.length, 85);
   for (const key of retired) {

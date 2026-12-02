@@ -394,13 +394,14 @@ export function liveRecordAfterApiCheck(
   };
 }
 
-async function readServerJob(jobId: string): Promise<{ revision: number; snapshot: JobSnapshot } | 'unreachable' | 'rejected'> {
+async function readServerJob(jobId: string): Promise<{ revision: number; snapshot: JobSnapshot } | 'unreachable' | 'rejected' | 'missing'> {
   let response: Response;
   try {
     response = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, { signal: AbortSignal.timeout(requestTimeoutMs) });
   } catch {
     return 'unreachable';
   }
+  if (response.status === 404) return 'missing';
   if (!response.ok) return 'rejected';
   try {
     const body = await response.json() as Record<string, unknown>;
@@ -413,9 +414,10 @@ async function readServerJob(jobId: string): Promise<{ revision: number; snapsho
 }
 
 /** Open an API-only job as a synced browser copy, without replacing another tab's record if it just opened the job. */
-export async function loadApiJob(jobId: string, writerId: string): Promise<LocalRecord | null> {
+export async function loadApiJob(jobId: string, writerId: string): Promise<LocalRecord | null | 'unreachable' | 'rejected'> {
   const server = await readServerJob(jobId);
-  if (server === 'unreachable' || server === 'rejected') return null;
+  if (server === 'missing') return null;
+  if (typeof server === 'string') return server;
   const record: LocalRecord = {
     snapshot: server.snapshot,
     baseRevision: server.revision,
@@ -460,7 +462,7 @@ export async function adoptLatestApiCopy(current: LocalRecord): Promise<ApiCopyR
 
 async function checkApiCopy(current: LocalRecord, conflict: NonNullable<LocalRecord['conflict']>): Promise<ApiCopyResult> {
   const server = await readServerJob(current.snapshot.jobId);
-  if (server === 'unreachable' || server === 'rejected') return { status: 'unavailable', reason: server, record: current };
+  if (typeof server === 'string') return { status: 'unavailable', reason: server === 'missing' ? 'rejected' : server, record: current };
   const live = liveRecordAfterApiCheck(current, await loadRecord(current.snapshot.jobId).catch(() => null), server);
   if (live) return { status: 'edited', record: live };
   const compared = current.expectedStoredRevision ?? current.localRevision;
@@ -634,7 +636,7 @@ async function refreshBody(jobId: string, options: RefreshOptions): Promise<ApiR
   const current = await loadRecord(jobId);
   if (!current || !refreshable(current) || held()) return { status: 'skipped', record: current };
   const server = await readServerJob(jobId);
-  if (server === 'unreachable' || server === 'rejected') return { status: 'unavailable', record: current };
+  if (typeof server === 'string') return { status: 'unavailable', record: current };
   if (server.revision <= (current.baseRevision ?? 0)) return { status: 'current', record: current };
   const latest = await loadRecord(jobId);
   // An edit landed, or input was typed, while the API was read: keep it; its sync meets the newer revision.

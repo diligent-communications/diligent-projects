@@ -358,6 +358,11 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
         if (!live) return;
         const loaded = stored ?? await loadApiJob(jobId, writerId);
         if (!live) return;
+        if (typeof loaded === 'string') {
+          setStoreError(loaded === 'unreachable' ? 'Could not reach the server to check for this job.' : 'The server could not load this job.');
+          setLoadRefreshSettled(true);
+          return;
+        }
         const chosen = recordForOpenJob(recordRef.current, loaded);
         if (chosen) {
           const opened = chosen.saveState === 'offline' ? { ...chosen, saveState: 'local' as const } : chosen;
@@ -762,7 +767,7 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
   // Inside a job the header line names the job, with its customer beside it; its parts are the tabs under it.
   const customer = record?.snapshot.customerName || null;
   const shell = (children: ReactNode, actions?: ReactNode, title: string | null = 'Job', meta?: ReactNode) => (
-    <AppShell route={route} jobId={jobId} customer={customer} stage={stage} jobCount={jobCount} title={title} actions={actions} meta={meta}>
+    <AppShell route={route} jobId={jobId} customer={customer} stage={stage} jobCount={jobCount} title={title} actions={actions} meta={meta} showJobTabs={record !== null}>
       {children}
     </AppShell>
   );
@@ -771,7 +776,8 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
     return shell(
       <div className="estimate-app">
         {storeError ? <p className="field-error" role="alert">{storeError}</p> : null}
-        {!storeError ? <p className="page-state">{loadRefreshSettled ? 'Job unavailable.' : 'Loading job…'}</p> : null}
+        {!storeError && <p className="page-state">{loadRefreshSettled ? 'This job was not found on this device or the server.' : 'Loading job…'}</p>}
+        {loadRefreshSettled && <a className="button" href="#/">Back to Jobs</a>}
       </div>,
     );
   }

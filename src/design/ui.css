@@ -594,12 +594,7 @@ body:has(.shell-resize-overlay) { user-select: none; }
     flex: none;
   }
 
-  .view-meta > .view-job-customer {
-    flex: 0 1 auto;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
+
 }
 
 @media (min-width: 1200px) and (max-width: 1439px) {
@@ -612,9 +607,38 @@ body:has(.shell-resize-overlay) { user-select: none; }
     gap: var(--base-size-6);
   }
 
-  .app-shell[data-helper="open"][data-helper-placement="beside"] .view-job-customer {
-    display: none;
+}
+
+/* Desktop keeps job identity and the screen name together. The phone's facts stay in More. */
+.view-job-identity { display: none; }
+.view-job-mobile > span + span { margin-inline-start: var(--base-size-8); }
+
+@media (min-width: 601px) {
+  .view-head .view-job-heading,
+  .view-job-identity {
+    display: inline-flex;
+    align-items: baseline;
+    gap: var(--base-size-8);
+    min-width: 0;
   }
+
+  .view-job-identity > :first-child { flex: none; }
+  .view-job-identity > .view-job-customer {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .view-job-screen {
+    flex: none;
+    border-inline-start: var(--borderWidth-thin) solid var(--theme-border);
+    padding-inline-start: var(--base-size-8);
+    color: var(--theme-text-muted);
+    font-size: var(--base-text-size-sm);
+  }
+
+  .view-meta > .view-job-mobile { display: none; }
+  .view-meta:has(> .view-job-mobile:only-child) { display: none; }
 }
 
 /* The slot a screen draws its own header line into, and the facts and actions after the name: both lay out as part
