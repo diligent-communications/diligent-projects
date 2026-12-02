@@ -174,9 +174,13 @@ test('every existing shell, Schedule and paper colour resolves to the before val
     Object.fromEntries(Object.entries(snapshot).filter(([key]) => files.includes(key.split(' | ')[0]!)));
   const before = fromScope(readColourBaseline());
   const after = fromScope(colourSnapshot());
-  for (const selector of ['.app-main', '.view-head', '.job-tabs']) {
+  for (const [selector, surface] of [
+    ['.app-main', 'content'], ['.view-head', 'header'], ['.job-tabs', 'tabs'],
+  ]) {
     const key = `design/ui.css | ${selector} | background`;
-    assert.deepEqual(after[key], [['#ffffff', '#0d1117']], selector);
+    const defaults = ['#ffffff', '#0d1117'].map((value) =>
+      `if(style(--theme-${surface}: ${value}): transparent; else: ${value})`);
+    assert.deepEqual(after[key], [defaults], selector);
     delete after[key];
   }
   assert.deepEqual(after, before);
