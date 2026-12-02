@@ -25,6 +25,8 @@ function editLabel(command: OfflineDrawCommand, base: DrawsBase) {
     case 'set_tax_rate': edit = `Tax rate ${formatRate(command.taxRateBps)}`; break;
     case 'apply_suggestion': edit = 'Bill suggested'; break;
     case 'set_line_amount': edit = `This Draw ${formatMoney(command.currentCents)}`; break;
+    case 'bill_remainder': edit = 'Bill remainder'; break;
+    case 'set_line_note': edit = command.note ? `Note: ${command.note}` : 'Clear note'; break;
     case 'apply_percent_complete': edit = `Percent complete ${formatRate(command.percentCompleteBps)}`; break;
     case 'add_contingency_row': edit = `Contingency charge · ${command.row.description} ${formatMoney(command.row.amountCents)}`; break;
     case 'remove_contingency_row': edit = 'Remove Contingency charge'; break;

@@ -68,6 +68,44 @@
 
 /* ----------------------------------------------------------------- sheet */
 
+.draws-screen .draw-amount-editor {
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+.draws-screen .draw-amount-editor .draw-amount-menu-button {
+  min-width: var(--base-size-16);
+  min-height: var(--control-small-size);
+  padding: 0;
+  flex: 0 0 auto;
+}
+
+.draws-screen .draw-amount-menu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: var(--base-size-4);
+  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border-radius: var(--borderRadius-medium);
+  background: var(--bgColor-default);
+  color: var(--fgColor-default);
+}
+
+.draws-screen .draw-amount-menu:popover-open { display: grid; }
+.draws-screen .draw-amount-menu > button { justify-content: flex-start; white-space: nowrap; }
+
+.draws-screen .draw-line-note > span:not(.cell-edit) {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media screen and (max-width: 600px), screen and (pointer: coarse) {
+  .draws-screen .draw-amount-editor .draw-amount-menu-button { min-width: var(--base-size-24); min-height: var(--base-size-44); }
+  .draws-screen .draw-amount-menu > button { min-height: var(--base-size-44); }
+}
+
 /* The Draw columns leave room for the amount within their 98 px width. */
 .draws-screen .sheet-grid [data-grid-host] .tabulator-row .tabulator-cell,
 .draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-header .tabulator-col .tabulator-col-content {
@@ -346,6 +384,7 @@
 .draws-screen .packet-lines td.draws-num { text-align: right; white-space: nowrap; }
 .draws-screen .draws-table .draws-category-row th { background: var(--d-band); font-size: 0.82rem; font-weight: 700; }
 .draws-screen .packet-lines .col-item { width: 36%; }
+.draws-screen .packet-line-note { font-weight: normal; overflow-wrap: anywhere; }
 .draws-screen .packet-lines tfoot th,
 .draws-screen .packet-lines tfoot td { font-weight: 700; border-top: 2px solid var(--d-ink); }
 
@@ -412,6 +451,7 @@
     font-size: 0.78rem;
     font-weight: 650;
   }
+  .draws-screen .packet-line-note { grid-column: 2; }
   .draws-screen .draws-table .draws-line-row td.draws-num { text-align: right; white-space: nowrap; }
   .draws-screen .draws-table .draws-line-row td.draws-num::before { text-align: left; }
 }

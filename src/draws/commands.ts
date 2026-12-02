@@ -3,6 +3,7 @@ import {
   applySuggestion,
   applyPercentComplete,
   assertBookComputable,
+  billRemainder,
   createDraft,
   fundContingency,
   markLineDone,
@@ -13,6 +14,7 @@ import {
   reopenDraw,
   setCostOverride,
   setLineAmount,
+  setLineNote,
   setManualCost,
   setMarkup,
   setTaxRate,
@@ -53,6 +55,8 @@ export type DrawCommand =
   | { type: 'set_tax_rate'; drawId: string; taxRateBps: number | null }
   | { type: 'apply_suggestion'; drawId: string; lineId: string }
   | { type: 'set_line_amount'; drawId: string; lineId: string; currentCents: number }
+  | { type: 'bill_remainder'; drawId: string; lineId: string }
+  | { type: 'set_line_note'; drawId: string; lineId: string; note: string }
   | { type: 'apply_percent_complete'; drawId: string; lineId: string; percentCompleteBps: number }
   | { type: 'mark_line_done'; lineId: string; done: boolean }
   | { type: 'set_manual_cost'; lineId: string; manualCostCents: number | null }
@@ -92,6 +96,8 @@ export const drawCommandTypes: readonly DrawCommandType[] = [
   'mark_draw_final',
   'set_tax_rate',
   'set_line_amount',
+  'bill_remainder',
+  'set_line_note',
   'apply_suggestion',
   'apply_percent_complete',
   'mark_line_done',
@@ -154,6 +160,10 @@ function applyUnchecked(book: DrawBook, command: DrawCommand, context: CommandCo
       return applySuggestion(book, command.drawId, command.lineId);
     case 'set_line_amount':
       return setLineAmount(book, command.drawId, command.lineId, command.currentCents);
+    case 'bill_remainder':
+      return billRemainder(book, command.drawId, command.lineId);
+    case 'set_line_note':
+      return setLineNote(book, command.drawId, command.lineId, command.note);
     case 'apply_percent_complete':
       return applyPercentComplete(book, command.drawId, command.lineId, command.percentCompleteBps);
     case 'mark_line_done':
@@ -230,6 +240,8 @@ export function parseDrawCommand(value: unknown): DrawCommand {
     mark_draw_final: ['drawId'],
     set_tax_rate: ['drawId'],
     set_line_amount: ['drawId', 'lineId'],
+    bill_remainder: ['drawId', 'lineId'],
+    set_line_note: ['drawId', 'lineId', 'note'],
     apply_suggestion: ['drawId', 'lineId'],
     apply_percent_complete: ['drawId', 'lineId'],
     mark_line_done: ['lineId'],

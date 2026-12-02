@@ -1,7 +1,6 @@
 import {
   contingencyLedger,
   drawTotals,
-  entryCents,
   findDraw,
   issueBlockers,
   issuedDraws,
@@ -190,16 +189,20 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
   const lines = [];
   const costPlus: PacketCostPlusLine[] = [];
   const costs: PacketCost[] = [];
+  const entries = new Map(draw.entries.map((entry) => [entry.lineId, entry]));
   for (const line of book.lines) {
     const { lineId, label, approvedCents } = line;
     const priorCents = priorBilledCents(book, lineId, meta.drawNumber);
-    const currentCents = entryCents(draw, lineId);
+    const entry = entries.get(lineId);
+    const currentCents = entry?.currentCents ?? 0;
+    const note = currentCents > 0 && entry?.note ? { note: entry.note } : {};
     const ceiling = lineCeilingCents(book, line);
     if (line.pricing === 'cost_plus') {
       costPlus.push({
         lineId, label, pricing: 'cost_plus', estimateCents: approvedCents, priorCents, currentCents,
         costToDateCents: recordedCostCents(book, lineId), markupBps: line.markupBps, billableToDateCents: ceiling,
         ...drawItemFields(line),
+        ...note,
       });
       if (line.manualCostCents != null) {
         costs.push({ lineId, source: 'manual', description: 'Hand-entered cost', amountCents: line.manualCostCents });
@@ -215,6 +218,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
         categoryId: line.categoryId, changeOrderId: line.changeOrderId, done: line.done,
         remainingCents: (ceiling ?? approvedCents) - checkedAdd(priorCents, currentCents),
         ...drawItemFields(line),
+        ...note,
       });
     }
   }
@@ -235,6 +239,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
       approvedBy, approvedOn, document: order.document ? { fileName: order.document.fileName, sha256: order.document.sha256 } : null,
       attributedLineId: order.attributedLineId, costCode: order.costCode,
       approvedCents, priorCents, currentCents, remainingCents,
+      ...(line.note ? { note: line.note } : {}),
     });
   }
   changeOrders.sort((a, b) => a.number - b.number);

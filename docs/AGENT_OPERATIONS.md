@@ -190,6 +190,8 @@ A job whose Draws have been opened can reopen from its device copy while the loc
 | `draws.set_tax_rate` | write | Draws totals: Tax rate % | `POST /api/operations/draws.set_tax_rate` (the app) | `projects draws.set_tax_rate` | `draws_set_tax_rate` |
 | `draws.apply_suggestion` | write | Draw Helper: Bill suggested | `POST /api/operations/draws.apply_suggestion` (the app when online) | `projects draws.apply_suggestion` | `draws_apply_suggestion` |
 | `draws.set_line_amount` | write | Draws sheet: This Draw | `POST /api/operations/draws.set_line_amount` (the app) | `projects draws.set_line_amount` | `draws_set_line_amount` |
+| `draws.bill_remainder` | write | Draws sheet: This Draw menu, Remainder | `POST /api/operations/draws.bill_remainder` (the app) | `projects draws.bill_remainder` | `draws_bill_remainder` |
+| `draws.set_line_note` | write | Draws sheet: Note, or the line panel on a phone | `POST /api/operations/draws.set_line_note` (the app) | `projects draws.set_line_note` | `draws_set_line_note` |
 | `draws.apply_percent_complete` | write | Draws sheet: % | `POST /api/operations/draws.apply_percent_complete` (the app) | `projects draws.apply_percent_complete` | `draws_apply_percent_complete` |
 | `draws.mark_line_done` | write | Draws sheet: Done | `POST /api/operations/draws.mark_line_done` (the app) | `projects draws.mark_line_done` | `draws_mark_line_done` |
 | `draws.set_manual_cost` | write | Draw Helper pane: Cost entered by hand | `POST /api/operations/draws.set_manual_cost` (the app) | `projects draws.set_manual_cost` | `draws_set_manual_cost` |

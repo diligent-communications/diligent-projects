@@ -6,6 +6,7 @@ const offlineKinds = [
   'create_draft', 'remove_draft', 'mark_draw_final', 'set_tax_rate', 'set_line_amount', 'apply_suggestion',
   'apply_percent_complete', 'add_contingency_row', 'remove_contingency_row', 'mark_line_done',
   'set_manual_cost', 'set_cost_override', 'set_markup',
+  'bill_remainder', 'set_line_note',
 ] as const;
 
 export type OfflineDrawCommand = Extract<DrawCommand, { type: typeof offlineKinds[number] }>;
@@ -61,6 +62,7 @@ function cellKey(command: OfflineDrawCommand): string | null {
   switch (command.type) {
     case 'set_line_amount':
     case 'apply_percent_complete':
+    case 'set_line_note':
       return JSON.stringify([command.type, command.drawId, command.lineId]);
     case 'mark_draw_final':
     case 'set_tax_rate':
@@ -228,6 +230,9 @@ export function drawsDifferences(device: DrawBook, saved: DrawBook): string[] {
     compare(`${label}:`, left.done ? 'Done' : 'Open', right.done ? 'Done' : 'Open');
   }
   const lines = new Map([...device.lines, ...saved.lines].map((line) => [line.lineId, line.label]));
+  for (const order of [...device.changeOrders ?? [], ...saved.changeOrders ?? []]) {
+    if (!lines.has(order.changeOrderId)) lines.set(order.changeOrderId, order.description);
+  }
   for (const [left, right] of paired(device.draws, saved.draws, (draw) => draw.drawId)) {
     const label = `Draft ${(right ?? left!).drawId}`;
     if (!left || !right) {
@@ -242,6 +247,7 @@ export function drawsDifferences(device: DrawBook, saved: DrawBook): string[] {
       const name = `${label} · ${lines.get(line) ?? line}:`;
       compare(`${name} This Draw`, formatMoney(localEntry?.currentCents ?? null), formatMoney(savedEntry?.currentCents ?? null));
       compare(`${name} Percent complete`, formatRate(localEntry?.percentCompleteBps ?? null), formatRate(savedEntry?.percentCompleteBps ?? null));
+      compare(`${name} Note`, localEntry?.note ? JSON.stringify(localEntry.note) : '—', savedEntry?.note ? JSON.stringify(savedEntry.note) : '—');
     }
     for (const [localRow, savedRow] of paired(left.contingencyRows, right.contingencyRows, (row) => row.rowId)) {
       const name = `${label} · Contingency · ${(savedRow ?? localRow!).description}`;

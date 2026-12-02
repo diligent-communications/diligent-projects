@@ -44,7 +44,7 @@ import { contingencyLedger, drawHelperRows, drawTotals, issueBlockers, issuedDra
 import { errorMessage, formatMoney, formatRate, localBusinessDate, messageForCode, parseMoney, type Actor, type BillDocument, type Draw, type DrawBook } from './model.ts';
 import { groupLinesForPacket } from './packet.ts';
 import { drawsStatus, removeStatusItem, setStatusItem, type StatusItem } from '../shell/status.ts';
-import { sheetRowsFor, LineFields } from './DrawsSheet.tsx';
+import { drawNoteProps, LineFields, PanelNote, sheetRowsFor } from './DrawsSheet.tsx';
 import { PoolPane, ChargePane, AddChargePane } from './DrawsPanes.tsx';
 import { DrawsRefusal, DrawSummary } from './DrawSummary.tsx';
 import { VendorBillPanel } from './VendorBills.tsx';
@@ -616,7 +616,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
 
   const sheetRows: SheetRow[] = draw
     ? sheet.flatMap((row) => [
-        ...(changeOrderSheetRows(row, changeOrders, busy, openRow, draw.drawId, amounts.keys()) ?? sheetRowsFor(row, {
+        ...(changeOrderSheetRows(row, changeOrders, { busy, open: openRow, draw, amounts, locked, apply, drafts }) ?? sheetRowsFor(row, {
           book,
           draw,
           amounts,
@@ -915,6 +915,9 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
                 readDocument={onReadChangeOrderDocument}
               />
             ) : null}
+            {narrow && paneOrder?.status === 'draft' ? (
+              <div className="helper-fields"><PanelNote {...drawNoteProps(draw, paneOrder.changeOrderId, locked, apply)} /></div>
+            ) : null}
             {paneLine ? (
                 <DrawHelperPanel
                   key={paneLine.lineId}
@@ -922,6 +925,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
                   locked={locked}
                   busy={busy}
                   lineFields={narrow ? <LineFields row={paneLine} drawId={draw.drawId} locked={locked} busy={busy} apply={apply} costPlusJob={book.pricing === 'cost_plus'} /> : null}
+                  lineNote={narrow ? <PanelNote {...drawNoteProps(draw, paneLine.lineId, locked, apply)} /> : null}
                   onUseSuggestion={(lineId) => apply({ type: 'apply_suggestion', drawId: draw.drawId, lineId })}
                   onOverride={(lineId, cents) => apply({ type: 'set_cost_override', lineId, overrideCostCents: cents })}
                   onManualCost={(lineId, cents) => apply({ type: 'set_manual_cost', lineId, manualCostCents: cents })}

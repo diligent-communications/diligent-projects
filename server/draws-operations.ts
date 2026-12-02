@@ -19,7 +19,7 @@ import { wordingField } from '../src/billing/wording-fields.ts';
 import { applyDrawCommand, drawCommandTypes, parseDrawCommand, type DrawCommand, type DrawCommandType } from '../src/draws/commands.ts';
 import { findChangeOrder, readChangeOrders } from '../src/draws/change-orders.ts';
 import { contingencyLedger, drawHelperRows, drawTotals, entryCents, findDraw, issueBlockers, parseNewBook } from '../src/draws/engine.ts';
-import { changeOrdersCategoryId, drawItemFields, DrawsError, drawsIdPattern, formatMoney, isDrawsId, localBusinessDate, maxBillDocumentBytes, messageForCode, type Actor, type BillDocument, type DrawBook, type DrawPricing } from '../src/draws/model.ts';
+import { changeOrdersCategoryId, drawItemFields, DrawsError, drawsIdPattern, formatMoney, isDrawsId, localBusinessDate, maxBillDocumentBytes, maxLineNoteLength, messageForCode, type Actor, type BillDocument, type DrawBook, type DrawPricing } from '../src/draws/model.ts';
 import { reprintPacket, sha256Hex, sha256HexBytes } from '../src/draws/packet.ts';
 import { drawJobSummary, lineFinish, wholeJobFigures } from '../src/draws/sheet-figures.ts';
 import { lookupBills, preflightBill, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
@@ -371,6 +371,8 @@ const commandInputs: Record<DrawCommandType, { properties: Record<string, FieldS
   set_tax_rate: { properties: { drawId: drawIdField, taxRateBps: bps('Tax rate in basis points (825 = 8.25%). 0 is a deliberate no-tax choice; null means not chosen and blocks issue.', 10000, true) } },
   apply_suggestion: { properties: { drawId: drawIdField, lineId: lineIdField } },
   set_line_amount: { properties: { drawId: drawIdField, lineId: lineIdField, currentCents: cents('Amount billed on this line in this Draw, in cents. 0 leaves it unbilled.') } },
+  bill_remainder: { properties: { drawId: drawIdField, lineId: lineIdField } },
+  set_line_note: { properties: { drawId: drawIdField, lineId: lineIdField, note: { type: 'string', maxLength: maxLineNoteLength, description: 'Note for this line on this Draw. An empty string clears it.' } } },
   apply_percent_complete: {
     properties: { drawId: drawIdField, lineId: lineIdField, percentCompleteBps: bps('Percent complete in basis points (5000 = 50%). Bills approved × percent − prior billing.', 10000) },
   },
@@ -480,6 +482,8 @@ const commandText: Record<DrawCommandType, { title: string; description: string;
   set_tax_rate: { title: 'Choose the Draw tax rate', description: 'Choose the Draw tax rate in basis points (0 is a deliberate no-tax choice; null means not chosen).', app: 'Draws totals: Tax rate %' },
   apply_suggestion: { title: 'Bill the suggested amount', description: 'Apply the Draw Helper suggestion calculated on the saved revision. Refused on a closed line or when no amount is suggested.', app: 'Draw Helper pane: Bill suggested' },
   set_line_amount: { title: 'Set a line amount', description: 'Set the amount billed on a line in a draft (0 leaves it unbilled). Cost-Plus limits use recorded cost plus accepted markup, with no cap at the estimate.', app: 'Draws sheet: This Draw' },
+  bill_remainder: { title: 'Bill the remainder', description: 'Set this draft’s amount to the line’s billing limit less prior billing. On a fixed-price line this sets 100% complete.', app: 'Draws sheet: This Draw menu, Remainder' },
+  set_line_note: { title: 'Set a Draw line note', description: 'Set or clear the note on one line of a draft Draw. Charged lines carry the note into the issued packet.', app: 'Draws sheet: Note, or the line panel on a phone' },
   apply_percent_complete: { title: 'Bill by percent complete', description: 'Bill a fixed-price line by percent complete: approved × percent − prior billing. Cost-Plus lines take an amount.', app: 'Draws sheet: %' },
   mark_line_done: { title: 'Mark a line finished', description: 'Mark a line finished (closed: no more billing on it, refused with line_finished) or reopen it; its approved amount, prior billing and unused allowance are kept, and issued Draws never change.', app: 'Draws sheet: Done' },
   set_manual_cost: { title: 'Record hand-entered cost', description: 'Record hand-entered cost to date on a line (null clears it). Refused if Draws could not compute its target.', app: 'Draw Helper pane: Cost entered by hand' },
@@ -1103,7 +1107,7 @@ export const drawsOperations: readonly OperationDefinition[] = [
   readOperation(
     'draws.get_draw',
     'Read one Draw',
-    'Read one Draw with accepted item details when saved, Final and Difference on each Draw Helper row, whole-job Approved, Final, Difference and Left, the Draw totals, anything blocking issue, its invoice (invoiceId, number, status, replacedByNumber) and the invoices of earlier issues voided before a reopen.',
+    'Read one Draw with accepted item details when saved, Note, Final and Difference on each Draw Helper row, whole-job Approved, Final, Difference and Left, the Draw totals, anything blocking issue, its invoice (invoiceId, number, status, replacedByNumber) and the invoices of earlier issues voided before a reopen.',
     'Draws sheet and the Draw Helper pane',
     { drawId: drawIdField },
     (record, input, context) => {
