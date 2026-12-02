@@ -24,6 +24,17 @@ import {
   type PendingEstimateEdits,
 } from './quantity-input.ts';
 
+test('an untouched oversized legacy quantity stays displayed and does not block preview', () => {
+  const quantity = '9000000000000001000';
+  const field = quantityFieldFromCommitted(quantity);
+  assert.equal(field.text, '9000000000000001');
+  assert.equal(quantityEditsBlockPreview([field]), false);
+  assert.deepEqual(pendingQuantityCommits({ carpet: field }), []);
+  assert.equal(commitQuantityText(quantity, field.text).accepted, true);
+  assert.equal(commitQuantityText(quantity, '9000000000000002').accepted, false);
+  assert.equal(commitQuantityText(quantity, '12.5').quantity, 12500);
+});
+
 test('typing 12.5001 over 10 keeps the committed quantity and blocks a preview', () => {
   const steps = ['1', '12', '12..', '12.5001'];
   const seen = steps.map((raw) => quantityFieldAfterTyping(10000, raw));

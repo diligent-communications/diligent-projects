@@ -1,7 +1,7 @@
-import { readEstimateDraft, type EstimateDraft, type LegacyEstimate } from './model.ts';
+import { formatQuantity, readEstimateDraft, type EstimateDraft, type LegacyEstimate, type StoredQuantity } from './model.ts';
 
-export function wholeUnits(thousandths: number | null | undefined): number | null | undefined {
-  return thousandths == null ? thousandths : thousandths / 1000;
+export function wholeUnits(thousandths: StoredQuantity | undefined): number | null | undefined {
+  return thousandths == null ? thousandths : Number(formatQuantity(thousandths));
 }
 
 /** Synthetic pre-items storage fixture built from a whole-unit starter draft. */
@@ -10,7 +10,7 @@ export function legacyEstimateForTest(draft: EstimateDraft): LegacyEstimate {
   return {
     ...rest,
     lines: lines.map(({ itemId, quantityThousandths, markupBps, unitCostCents, ...line }) => {
-      const quantity = quantityThousandths === null ? null : quantityThousandths / 1000;
+      const quantity = quantityThousandths === null ? null : Number(formatQuantity(quantityThousandths));
       if (markupBps === null || unitCostCents === null || (quantity !== null && !Number.isSafeInteger(quantity))) {
         throw new Error('Legacy fixtures require explicit markup, unit cost and whole units');
       }

@@ -6,7 +6,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { deriveDraft, setManualCost, setQuantity, type EstimateTemplate, type StructuredEstimate } from '../src/estimate/model.ts';
+import { deriveDraft, formatQuantity, setManualCost, setQuantity, type EstimateTemplate, type StructuredEstimate } from '../src/estimate/model.ts';
 import { keepTabCopy, readEstimateSnapshot, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
 import { createJobStore } from './job-store.ts';
 import { handleApi, loopbackRejection } from './local-api.ts';
@@ -94,7 +94,7 @@ test('structured shape refusals name the entry through each app save route and c
   assert.equal(store.readJob(jobId)?.revision, 1);
 });
 
-test('a structured app save upgrades a flat job and a flat tab cannot overwrite the saved items', async (t) => {
+test('an older flat tab cannot overwrite items in either stored estimate shape', async (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'projects-estimate-upgrade-'));
   const store = createJobStore(directory);
   const server = createServer((request, response) => void handleApi(store, request, response));
@@ -111,7 +111,7 @@ test('a structured app save upgrades a flat job and a flat tab cannot overwrite 
   const flat = { ...current, draft: legacyEstimateForTest(draft) };
   store.createJob(current.jobId, flat);
   const save = (opId: string, baseRevision: number, snapshot: JobSnapshot) =>
-    fetch(`http://127.0.0.1:${address.port}/api/jobs/${current.jobId}/draft`, {
+    fetch(`http://127.0.0.1:${address.port}/api/jobs/${snapshot.jobId}/draft`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ opId, baseRevision, snapshot }),
     });
   const item = { itemId: `materials${'x'.repeat(72)}`, categoryId: 'rough-carpentry', name: 'Empty item', code: '' };
@@ -123,6 +123,111 @@ test('a structured app save upgrades a flat job and a flat tab cannot overwrite 
   assert.equal((await refused.json() as { reason: string }).reason, 'this estimate has newer fields; reload the app');
   assert.deepEqual(store.readJob(current.jobId)?.snapshot, next);
   assert.deepEqual(store.readRevision(current.jobId, 1)?.snapshot, flat);
+
+  const legacyJobId = 'SYN-LEGACY-ITEMS';
+  const legacyFlat = { ...flat, jobId: legacyJobId, draft: { ...flat.draft, jobId: legacyJobId } };
+  const legacyWithItems = {
+    ...legacyFlat,
+    draft: {
+      ...legacyFlat.draft,
+      categories: draft.categories,
+      items: draft.items,
+      lines: legacyFlat.draft.lines.map((line, index) => ({ ...line, itemId: draft.lines[index]!.itemId })),
+    },
+  };
+  store.createJob(legacyJobId, legacyWithItems);
+  const missingItems = await save('flat-over-items', 1, legacyFlat);
+  assert.equal(missingItems.status, 400);
+  assert.deepEqual(await missingItems.json(), {
+    error: 'invalid_snapshot', code: 'invalid_input', reason: 'this estimate has items; reload the app',
+  });
+  assert.equal(store.readJob(legacyJobId)?.revision, 1);
+  assert.deepEqual(store.readJob(legacyJobId)?.snapshot, legacyWithItems);
+});
+
+test('an oversized legacy quantity survives reads and edits to another line', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-legacy-quantity-'));
+  const store = createJobStore(directory);
+  const server = createServer((request, response) => void handleApi(store, request, response));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const base = `http://127.0.0.1:${address.port}`;
+  const post = (path: string, body: unknown) => fetch(base + path, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const job = snapshot('Synthetic Customer');
+  const jobId = job.jobId;
+  const wholeQuantity = 9_000_000_000_000_001;
+  const exactThousandths = BigInt(wholeQuantity) * 1000n;
+  const legacy = legacyEstimateForTest(structuredDraft(jobId));
+  const original = { ...job, draft: { ...legacy, lines: legacy.lines.map((line) =>
+    line.lineId === 'carpet' ? { ...line, quantity: wholeQuantity } : line) } };
+  store.createJob(jobId, original);
+  const file = join(directory, 'jobs.json');
+  const read = async () => {
+    const result = await fetch(`${base}/api/jobs/${jobId}`);
+    assert.equal(result.status, 200);
+    return (await result.json() as { snapshot: JobSnapshot }).snapshot;
+  };
+  const lineQuantity = (saved: JobSnapshot, lineId: string) => saved.draft?.lines.find((line) => line.lineId === lineId)?.quantityThousandths;
+  const save = (baseRevision: number, snapshot: JobSnapshot, opId: string) =>
+    post(`/api/jobs/${jobId}/draft`, { opId, baseRevision, snapshot });
+  const edit = (baseRevision: number, lineId: string, quantity: number) =>
+    post('/api/operations/estimate.set_quantity', {
+      actor: { kind: 'agent' }, input: { jobId, baseRevision, lineId, quantity, requestId: `quantity-${baseRevision}-${lineId}` },
+    });
+
+  const before = readFileSync(file);
+  const shown = await read();
+  await t.test('reading preserves the exact quantity and the original file', () => {
+    assert.deepEqual(readFileSync(file), before);
+    const value = lineQuantity(shown, 'carpet');
+    assert.ok(value != null);
+    assert.equal(BigInt(value), exactThousandths);
+    assert.equal(formatQuantity(value), String(wholeQuantity));
+  });
+
+  await t.test('a catalog write to another line upgrades and retains the untouched quantity', async () => {
+    const changed = await edit(1, 'materials', 11);
+    assert.equal(changed.status, 200, await changed.text());
+    const saved = await read();
+    assert.equal(lineQuantity(saved, 'materials'), 11000);
+    assert.equal(BigInt(lineQuantity(saved, 'carpet')!), exactThousandths);
+    assert.deepEqual(store.readRevision(jobId, 1)?.snapshot, original);
+  });
+
+  await t.test('a whole-copy edit saves another line and refuses new oversized quantities', async () => {
+    const current = await read();
+    const revision = store.readJob(jobId)!.revision;
+    const saved = await save(revision, { ...current, draft: setQuantity(current.draft!, 'materials', 12) }, 'unrelated-line');
+    assert.equal(saved.status, 200, await saved.text());
+    const after = await read();
+    assert.equal(lineQuantity(after, 'materials'), 12000);
+    assert.equal(BigInt(lineQuantity(after, 'carpet')!), exactThousandths);
+    const afterDraft = readEstimateSnapshot(after).draft!;
+    const badDraft = {
+      ...afterDraft, lines: afterDraft.lines.map((line) => line.lineId === 'carpet' ?
+        { ...line, quantityThousandths: String(exactThousandths + 1000n) } : line),
+    };
+    const badSync = await save(revision + 1, { ...after, draft: badDraft }, 'changed-legacy-quantity');
+    const refusal = await badSync.json() as { code: string };
+    assert.equal(badSync.status, 400, JSON.stringify(refusal));
+    assert.equal(refusal.code, 'amount_out_of_range');
+    const badEdit = await edit(revision + 1, 'materials', wholeQuantity);
+    assert.equal(badEdit.status, 400);
+    assert.equal((await badEdit.json() as { error: { code: string } }).error.code, 'amount_out_of_range');
+    assert.equal(store.readJob(jobId)?.revision, revision + 1);
+
+    const replacement = await edit(revision + 1, 'carpet', 2);
+    assert.equal(replacement.status, 200, await replacement.text());
+    assert.equal(lineQuantity(await read(), 'carpet'), 2000);
+  });
 });
 
 function snapshot(customerName: string): JobSnapshot {

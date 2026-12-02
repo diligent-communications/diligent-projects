@@ -1,9 +1,9 @@
-import { EstimateInputError, estimateRows, formatQuantity, readEstimateDraft, manualCostBaseline, manualCostTextUnapplied, setQuantityThousandths, type EstimateDraft, type EstimateTemplate } from './model.ts';
+import { EstimateInputError, estimateRows, formatQuantity, readEstimateDraft, manualCostBaseline, manualCostTextUnapplied, setQuantityThousandths, type EstimateDraft, type EstimateTemplate, type StoredQuantity } from './model.ts';
 
 export const decimalQuantityMessage = 'Enter a quantity with up to three decimal places';
 export const quantityOutOfRangeMessage = 'That quantity is outside the range this estimate can store. The draft was not changed.';
 
-export function pendingQuantityMessage(committed: number | null): string {
+export function pendingQuantityMessage(committed: StoredQuantity): string {
   const used = committed == null ? 'no quantity' : formatQuantity(committed);
   return `${decimalQuantityMessage} (estimate still uses ${used})`;
 }
@@ -16,18 +16,22 @@ function parseQuantityThousandths(raw: string): number | null {
   return Number.isSafeInteger(quantity) ? quantity : null;
 }
 
+function matchesLegacyQuantity(text: string, committed: StoredQuantity): boolean {
+  return typeof committed === 'string' && text.trim() === formatQuantity(committed);
+}
+
 export type QuantityInput = {
   text: string;
   error: string;
-  quantity: number | null;
+  quantity: StoredQuantity;
 };
 
 /** Display text bound to the committed draft quantity it was typed against. */
 export type QuantityField = QuantityInput & {
-  committed: number | null;
+  committed: StoredQuantity;
 };
 
-export function quantityFromCommitted(quantity: number | null): QuantityInput {
+export function quantityFromCommitted(quantity: StoredQuantity): QuantityInput {
   return {
     text: quantity == null ? '' : formatQuantity(quantity),
     error: '',
@@ -35,23 +39,26 @@ export function quantityFromCommitted(quantity: number | null): QuantityInput {
   };
 }
 
-export function quantityFieldFromCommitted(quantity: number | null): QuantityField {
+export function quantityFieldFromCommitted(quantity: StoredQuantity): QuantityField {
   return { ...quantityFromCommitted(quantity), committed: quantity };
 }
 
 /** Keep invalid in-progress text while its committed quantity is unchanged. An outside replacement resyncs the box. */
-export function reconcileQuantityField(field: QuantityField | undefined, committed: number | null): QuantityField {
+export function reconcileQuantityField(field: QuantityField | undefined, committed: StoredQuantity): QuantityField {
   if (!field || field.committed !== committed) return quantityFieldFromCommitted(committed);
   return field;
 }
 
 /** Keep the characters the user typed. Nothing here changes the committed quantity. */
-export function quantityFieldAfterTyping(committed: number | null, raw: string): QuantityField {
+export function quantityFieldAfterTyping(committed: StoredQuantity, raw: string): QuantityField {
   return { ...applyQuantityText(quantityFromCommitted(committed), raw), committed };
 }
 
 /** Keep the characters the user typed. An invalid value stays on screen and does not change the stored quantity. */
 export function applyQuantityText(current: QuantityInput, raw: string): QuantityInput {
+  if (matchesLegacyQuantity(raw, current.quantity)) {
+    return { text: raw, error: '', quantity: current.quantity };
+  }
   if (parseQuantityThousandths(raw) == null && raw.trim() !== '') {
     return { text: raw, error: pendingQuantityMessage(current.quantity), quantity: current.quantity };
   }
@@ -59,9 +66,12 @@ export function applyQuantityText(current: QuantityInput, raw: string): Quantity
 }
 
 /** Accept a quantity, or an empty box, only when the user leaves the field or presses Enter. */
-export function commitQuantityText(committed: number | null, raw: string): QuantityField & { accepted: boolean } {
+export function commitQuantityText(committed: StoredQuantity, raw: string): QuantityField & { accepted: boolean } {
   const trimmed = raw.trim();
   if (trimmed === '') return { ...quantityFieldFromCommitted(null), accepted: true };
+  if (matchesLegacyQuantity(trimmed, committed)) {
+    return { ...quantityFieldFromCommitted(committed), accepted: true };
+  }
   const quantity = parseQuantityThousandths(raw);
   if (quantity == null) {
     return {
@@ -78,6 +88,7 @@ export function commitQuantityText(committed: number | null, raw: string): Quant
 /** An error, or typed text that is not the committed quantity yet, must not be pinned into a proposal. */
 export function quantityEditUnresolved(field: QuantityField): boolean {
   if (field.error) return true;
+  if (typeof field.committed === 'string') return !matchesLegacyQuantity(field.text, field.committed);
   return field.text.trim() === '' ? field.committed !== null : parseQuantityThousandths(field.text) !== field.committed;
 }
 
@@ -88,7 +99,7 @@ export function quantityEditsBlockPreview(fields: Iterable<QuantityField>): bool
   return false;
 }
 
-export type QuantityCommit = { lineId: string; committed: number | null; quantity: number | null };
+export type QuantityCommit = { lineId: string; committed: StoredQuantity; quantity: number | null };
 
 /**
  * Typed quantities that are safe to save when the user leaves without pressing Enter or leaving the field:
@@ -99,14 +110,14 @@ export function pendingQuantityCommits(fields: Record<string, QuantityField>): Q
   for (const [lineId, field] of Object.entries(fields)) {
     if (!quantityEditUnresolved(field)) continue;
     const next = commitQuantityText(field.committed, field.text);
-    if (!next.accepted || next.quantity === field.committed) continue;
+    if (!next.accepted || typeof next.quantity === 'string' || next.quantity === field.committed) continue;
     commits.push({ lineId, committed: field.committed, quantity: next.quantity });
   }
   return commits;
 }
 
 /** The field shown for a typed quantity the draft refused: the text stays, with why it was not saved. */
-export function refusedQuantityField(committed: number | null, raw: string, error: unknown): QuantityField {
+export function refusedQuantityField(committed: StoredQuantity, raw: string, error: unknown): QuantityField {
   return {
     text: raw,
     quantity: committed,
@@ -198,7 +209,7 @@ export function pendingEditsBlockPreview(edits: PendingEstimateEdits, template: 
  * Text typed against the current draft value stays. Returns the same object when nothing is dropped.
  */
 export function prunePendingEdits(edits: PendingEstimateEdits, template: EstimateTemplate, draft: EstimateDraft): PendingEstimateEdits {
-  const quantities = new Map<string, number | null>();
+  const quantities = new Map<string, StoredQuantity>();
   const baselines = new Map<string, number | null>();
   for (const row of estimateRows(template, draft)) {
     if (row.kind !== 'line') continue;

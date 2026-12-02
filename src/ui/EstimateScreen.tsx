@@ -161,12 +161,13 @@ export function EstimateScreen({
       setQuantityFields((fields) => ({ ...fields, [lineId]: next }));
       return false;
     }
-    if (next.quantity === currentQuantity) {
+    if (typeof next.quantity === 'string' || next.quantity === currentQuantity) {
       setQuantityFields((fields) => withoutPendingLines(fields, [lineId]));
       return;
     }
+    const quantity = next.quantity;
     try {
-      onChange((current) => setQuantityThousandths(current, lineId, next.quantity));
+      onChange((current) => setQuantityThousandths(current, lineId, quantity));
       setQuantityFields((fields) => withoutPendingLines(fields, [lineId]));
     } catch (error) {
       setQuantityFields((fields) => ({ ...fields, [lineId]: refusedQuantityField(currentQuantity, raw, error) }));

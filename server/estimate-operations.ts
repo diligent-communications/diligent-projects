@@ -14,6 +14,7 @@ import {
   estimateTotalLabel,
   formatCents,
   hasEstimateItems,
+  isOversizedLegacyQuantity,
   maxEstimateLineNameLength,
   maxEstimateMarkupBps,
   moveCategory,
@@ -286,7 +287,10 @@ export function snapshotProblem(jobId: string, value: unknown): string | null {
     for (const key of ['categoryId', 'name', 'unit', 'note'] as const) {
       if (typeof line[key] !== 'string') return `line ${line.lineId} ${key} must be a string`;
     }
-    if (line[quantityField] !== null && !wholeNonNegative(line[quantityField])) return `line ${line.lineId} ${quantityField} must be a whole number or null`;
+    const quantity = line[quantityField];
+    if (quantity !== null && !wholeNonNegative(quantity) && !(newer && isOversizedLegacyQuantity(quantity))) {
+      return `line ${line.lineId} ${quantityField} must be a whole number or null`;
+    }
     if (!(newer && line.unitCostCents === null) && !wholeNonNegative(line.unitCostCents)) return `line ${line.lineId} unitCostCents must be whole cents`;
     if (!(newer && line.markupBps === null) && !wholeNonNegative(line.markupBps)) return `line ${line.lineId} markupBps must be whole basis points`;
     if (newer && (String(line.name).trim() === '' || String(line.name).length > maxEstimateLineNameLength)) {
@@ -386,7 +390,7 @@ export function checkSnapshotTransition(
       badSnapshot(`document ${document.id} name and mediaType must match the stored file`);
     }
   }
-  let next = upgradeForSave(snapshot);
+  let next = upgradeForSave(snapshot, previous);
   // An older tab can still rename a line in a flat estimate. Keep the names of the items that the saved lines implied.
   if (next.draft && draft && !hasEstimateItems(draft) && previous?.draft && !hasEstimateItems(previous.draft)) {
     const priorNames = new Map(readEstimateDraft(previous.draft).items.map(({ itemId, name }) => [itemId, name]));
@@ -548,14 +552,19 @@ function requireDraft(snapshot: JobSnapshot) {
   return readEstimateDraft(snapshot.draft);
 }
 
-function upgradeForSave(snapshot: JobSnapshot) {
+function upgradeForSave(snapshot: JobSnapshot, previous: JobSnapshot | null) {
   const next = readEstimateSnapshot(snapshot);
   if (next.draft) {
     const problem = estimateListsProblem(next.draft, next.draft.lines);
     if (problem) badSnapshot(problem);
-    for (const line of next.draft.lines) {
-      if (line.quantityThousandths !== null && !wholeNonNegative(line.quantityThousandths)) {
-        throw new OperationFailure('amount_out_of_range', `line ${line.lineId} quantity is outside the range this estimate can store`);
+    const oversized = next.draft.lines.filter(({ quantityThousandths }) => quantityThousandths !== null && !wholeNonNegative(quantityThousandths));
+    if (oversized.length > 0) {
+      const stored = previous?.draft ? readEstimateDraft(previous.draft) : null;
+      const priorQuantities = new Map(stored?.lines.map(({ lineId, quantityThousandths }) => [lineId, quantityThousandths]));
+      const changed = oversized.find(({ lineId, quantityThousandths }) =>
+        !isOversizedLegacyQuantity(quantityThousandths) || priorQuantities.get(lineId) !== quantityThousandths);
+      if (changed) {
+        throw new OperationFailure('amount_out_of_range', `line ${changed.lineId} quantity is outside the range this estimate can store`);
       }
     }
   }
@@ -643,7 +652,7 @@ function revisionedWrite(
         return estimateError(error);
       }
       checkEstimateLock(context.store, current, next);
-      const upgraded = upgradeForSave(next);
+      const upgraded = upgradeForSave(next, current);
       checkSnapshotSize(upgraded);
       return upgraded;
     },

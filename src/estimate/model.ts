@@ -53,10 +53,13 @@ export type LegacyDraftLine = LineFields & {
   markupBps: number;
 };
 
+/** A digit string carries an older whole quantity whose thousandths cannot fit in a safe integer. */
+export type StoredQuantity = number | string | null;
+
 export type DraftLine = LineFields & {
   itemId: string;
   quantity?: never;
-  quantityThousandths: number | null;
+  quantityThousandths: StoredQuantity;
   unitCostCents: number | null;
   markupBps: number | null;
 };
@@ -97,7 +100,7 @@ export type ChargeStatus = 'ready' | 'missing' | 'out_of_range';
 
 export type ProjectedLine = {
   lineId: string;
-  quantityThousandths: number | null;
+  quantityThousandths: StoredQuantity;
   quantityStatus: 'missing' | 'present';
   link: LineLink;
   manualCostCents: number | null;
@@ -143,6 +146,18 @@ export function hasEstimateItems(draft: EstimateDraft): boolean {
   return draft.categories !== undefined && draft.items !== undefined;
 }
 
+function readWholeQuantity(quantity: number | null): StoredQuantity {
+  if (quantity === null) return null;
+  const thousandths = quantity * 1000;
+  return Number.isSafeInteger(thousandths) ? thousandths : `${quantity}000`;
+}
+
+export function isOversizedLegacyQuantity(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^[1-9]\d{12,15}000$/.test(value)) return false;
+  const units = Number(value.slice(0, -3));
+  return Number.isSafeInteger(units) && !Number.isSafeInteger(units * 1000);
+}
+
 /** Read a saved estimate without persisting it. A flat line becomes its own item, in saved order. */
 export function readEstimateDraft(draft: EstimateDraft): StructuredEstimate {
   if (draft.defaultMarkupBps !== undefined) return draft as StructuredEstimate;
@@ -151,7 +166,7 @@ export function readEstimateDraft(draft: EstimateDraft): StructuredEstimate {
   const defaultMarkupBps = template?.defaultMarkupBps ?? 0;
   if (draft.categories && draft.items) {
     const lines = legacy.lines.map(({ quantity, ...line }) => ({
-      ...line, itemId: line.itemId!, quantityThousandths: quantity === null ? null : quantity * 1000,
+      ...line, itemId: line.itemId!, quantityThousandths: readWholeQuantity(quantity),
     }));
     return { ...draft, defaultMarkupBps, categories: draft.categories, items: draft.items, lines };
   }
@@ -165,7 +180,7 @@ export function readEstimateDraft(draft: EstimateDraft): StructuredEstimate {
       categories.set(categoryId, { categoryId, code: category?.code ?? '', name: category?.name ?? categoryId });
     }
     items.push({ itemId: lineId, categoryId, code: '', name });
-    return { ...line, itemId: lineId, quantityThousandths: quantity === null ? null : quantity * 1000 };
+    return { ...line, itemId: lineId, quantityThousandths: readWholeQuantity(quantity) };
   });
   return { ...draft, defaultMarkupBps, categories: [...categories.values()], items, lines };
 }
@@ -405,7 +420,7 @@ export function effectiveMarkup(line: DraftLine, defaultMarkupBps: number): numb
   return line.markupBps ?? defaultMarkupBps;
 }
 
-export function formatQuantity(thousandths: number | null): string {
+export function formatQuantity(thousandths: StoredQuantity): string {
   if (thousandths === null) return '';
   const digits = String(thousandths).padStart(4, '0');
   const fraction = digits.slice(-3).replace(/0+$/, '');
