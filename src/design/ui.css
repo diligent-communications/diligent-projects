@@ -1510,6 +1510,13 @@ body:has(.shell-resize-overlay) { user-select: none; }
   margin: 0;
 }
 
+@media (max-width: 600px), (pointer: coarse) {
+  .helper-pane .draw-helper .helper-check input {
+    width: var(--base-size-44);
+    height: var(--base-size-44);
+  }
+}
+
 @media (min-width: 601px) and (pointer: fine) {
   .helper-field input,
   .helper-field select {

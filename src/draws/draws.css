@@ -204,8 +204,7 @@
 .draws-screen .sheet-grid .draws-done input { width: var(--base-size-16); height: var(--base-size-16); margin: 0; }
 
 @media screen and (max-width: 600px), screen and (pointer: coarse) {
-  .draws-screen .sheet-grid .draws-done input[type="checkbox"],
-  .draws-screen .draw-helper .helper-check input[type="checkbox"] {
+  .draws-screen .sheet-grid .draws-done input[type="checkbox"] {
     width: var(--base-size-44);
     height: var(--base-size-44);
   }
