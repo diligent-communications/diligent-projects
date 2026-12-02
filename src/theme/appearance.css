@@ -148,6 +148,8 @@
 .theme-colour-notes { padding-block-end: var(--base-size-8); }
 .theme-advice { margin: 0; color: var(--theme-attention-text); font-size: 12px; }
 .theme-advice + .theme-advice { margin-block-start: var(--base-size-4); }
+.theme-warning-more { margin-block-start: var(--base-size-4); }
+.theme-warning-more > summary { width: fit-content; margin-block-end: var(--base-size-4); cursor: pointer; }
 .theme-group-warning { margin-inline-start: var(--base-size-8); }
 
 .theme-value-group > summary {

@@ -14,15 +14,20 @@ type Refusal = { message: string; recovery?: 'reload' | 'new' };
 type Question = { title: string; accept: string; cancel?: string; confirm: () => void; stay?: () => void };
 type Frame = (title: string, actions: ReactNode, content: ReactNode) => ReactNode;
 
-function ColourRow({ id, label, description, colour, alpha, overridden, warnings, disabled, set }: {
+function ColourRow({ id, label, description, colour, alpha, overridden, warnings, collapseWarnings = false, disabled, set }: {
   id: string; label: string; description: string; colour: string; alpha: boolean; overridden: boolean;
-  warnings?: ThemeNotice[]; disabled: boolean; set: (colour?: string) => string | undefined;
+  warnings?: ThemeNotice[]; collapseWarnings?: boolean; disabled: boolean; set: (colour?: string) => string | undefined;
 }) {
   const [partial, setPartial] = useState<string>();
   const [error, setError] = useState<string>();
   const inputId = `theme-${id}-hex`;
   const notesId = `${inputId}-notes`;
   const descriptions = `setting-${id}-description${warnings?.length || error ? ` ${notesId}` : ''}`;
+  const remainingWarnings = collapseWarnings ? warnings?.slice(3) : undefined;
+  const firstWarnings = remainingWarnings?.length ? warnings?.slice(0, 3) : warnings;
+  const renderWarning = ({ pair, least, check, message }: ThemeNotice) => <p key={pair} className="theme-advice" role="status">
+    {check === 'contrast' ? `${message.split('. A ratio')[0]}. ${least} or more is easy to read.` : message}
+  </p>;
   function apply(hex?: string) {
     setPartial(undefined);
     setError(set(hex));
@@ -46,9 +51,11 @@ function ColourRow({ id, label, description, colour, alpha, overridden, warnings
     </SettingsRow>
     {(warnings?.length || error) && <div className="theme-colour-notes" id={notesId}>
       {error && <p className="field-error" role="alert">{error}</p>}
-      {warnings?.map(({ pair, least, check, message }) => <p key={pair} className="theme-advice" role="status">
-        {check === 'contrast' ? `${message.split('. A ratio')[0]}. ${least} or more is easy to read.` : message}
-      </p>)}
+      {firstWarnings?.map(renderWarning)}
+      {remainingWarnings && remainingWarnings.length > 0 && <details className="theme-warning-more">
+        <summary className="theme-advice">and {remainingWarnings.length} more</summary>
+        {remainingWarnings.map(renderWarning)}
+      </details>}
     </div>}
   </div>;
 }
@@ -61,6 +68,7 @@ export function ThemeEditorRows({ draft, form, rowVersion, change, notices, disa
   const palette = draft[form];
   const values = resolvePalette(palette, form);
   const warnings = warningsByRow(draft, form, notices);
+  const warningCount = [...warnings.values()].reduce((total, row) => total + row.length, 0);
   const firstWarning = warnings.keys().next().value;
   function showWarning() {
     const input = document.getElementById(`theme-${firstWarning}-hex`);
@@ -70,15 +78,15 @@ export function ThemeEditorRows({ draft, form, rowVersion, change, notices, disa
   }
   return <>
     <div className="theme-warning-summary" aria-live="polite">
-      {firstWarning && <button type="button" className="button" onClick={showWarning}>{warnings.size}{' '}
-        {warnings.size === 1 ? 'colour' : 'colours'} may be hard to read</button>}
+      {firstWarning && <button type="button" className="button" onClick={showWarning}>{warningCount}{' '}
+        colour {warningCount === 1 ? 'warning' : 'warnings'}</button>}
     </div>
     <div className="theme-colour-groups" key={`${form}-${rowVersion}`}>
       <section className="settings-group" aria-labelledby="theme-basic-colours">
         <h3 id="theme-basic-colours">Basic colours</h3>
         <div className="settings-block">
           {basicColours.map(({ name, label, description }) => <ColourRow key={name} id={`seed-${name}`} label={label}
-            description={description} colour={palette.seeds[name]} alpha={false} overridden={false} disabled={disabled} warnings={warnings.get(`seed-${name}`)}
+            description={description} colour={palette.seeds[name]} alpha={false} overridden={false} disabled={disabled} warnings={warnings.get(`seed-${name}`)} collapseWarnings
             set={(colour) => change({ seed: name }, colour)} />)}
         </div>
       </section>

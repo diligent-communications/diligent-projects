@@ -78,12 +78,34 @@ test('rendered editor uses shared rows, closed value groups, accessible warnings
   const html = renderToStaticMarkup(createElement(ThemeEditorRows, { draft, form: 'light', rowVersion: 0, change: () => undefined }));
   assert.equal((html.match(/data-setting="seed-/g) ?? []).length, basicColours.length);
   assert.equal((html.match(/data-setting="value-/g) ?? []).length, 60);
-  assert.equal((html.match(/<details\b/g) ?? []).length, valueGroups.size);
+  assert.equal((html.match(/<details class="settings-block theme-value-group"/g) ?? []).length, valueGroups.size);
   assert.doesNotMatch(html, /<details[^>]*\bopen=|\sstyle=|<script\b/);
   assert.match(html, /The frame <span[^>]*>· 1 set<\/span>/);
   assert.match(html, /<label[^>]*>Status bar<\/label><span[^>]*>The status bar\.<\/span>/);
   assert.match(html, /aria-label="Reset Header"[^>]*>Reset<\/button>/);
-  assert.match(html, /\d+ colours? may be hard to read/);
+  assert.match(html, /\d+ colour warnings?/);
   assert.match(html, /aria-describedby="setting-seed-muted-description theme-seed-muted-hex-notes"/);
   assert.match(html, /role="status">Muted text on Sidebar reads at 1 to 1\. 4\.5 or more is easy to read\./);
+});
+
+test('a basic colour shows three warnings and discloses the remainder while the summary counts all', async (t) => {
+  const vite = await createServer({ root: fileURLToPath(new URL('../..', import.meta.url)), configFile: false, logLevel: 'silent',
+    appType: 'custom', server: { middlewareMode: true, hmr: false, ws: false }, optimizeDeps: { noDiscovery: true, include: [] } });
+  t.after(() => vite.close());
+  const { ThemeEditorRows } = await vite.ssrLoadModule('/src/theme/ThemeEditor.tsx') as typeof import('./ThemeEditor.tsx');
+  const draft = changeColour(workshop, 'light', { seed: 'muted' }, workshop.light.seeds.sidebar).theme;
+  const notices = warningsByRow(draft, 'light').get('seed-muted')!;
+  assert.equal(notices.length, 14);
+  const render = (subset: typeof notices) => renderToStaticMarkup(createElement(ThemeEditorRows, {
+    draft, form: 'light', rowVersion: 0, change: () => undefined, notices: subset,
+  }));
+  const html = render(notices);
+  const notes = /id="theme-seed-muted-hex-notes">(.*?)<\/div>/.exec(html)![1]!;
+  const [visible, remaining] = notes.split('<details class="theme-warning-more">');
+  assert.match(html, />14 colour warnings<\/button>/);
+  assert.equal((visible!.match(/role="status"/g) ?? []).length, 3);
+  assert.match(visible!, /Muted text on Content[\s\S]+Muted text on Sheet[\s\S]+Muted text on Sidebar/);
+  assert.match(remaining!, /^<summary[^>]*>and 11 more<\/summary>/);
+  assert.equal((remaining!.match(/role="status"/g) ?? []).length, 11);
+  assert.doesNotMatch(render(notices.slice(0, 3)), /theme-warning-more/);
 });
