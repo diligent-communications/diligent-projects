@@ -783,6 +783,28 @@
   overflow-wrap: anywhere;
 }
 
+.proposal-schedule-phase th {
+  background: var(--line);
+  overflow-wrap: anywhere;
+}
+
+@media screen and (max-width: 700px) {
+  .packet-sheet [data-packet="proposal"] [data-schedule="dated"] tbody .proposal-schedule-phase th {
+    display: block;
+    box-sizing: border-box;
+    grid-column: 1 / -1;
+    width: 100%;
+  }
+
+  .packet-sheet [data-packet="proposal"] [data-schedule="dated"] :is(td[data-label="Start"], td[data-label="Finish"])::before {
+    content: attr(data-label) " ";
+  }
+
+  .packet-sheet [data-packet="proposal"] [data-schedule="dated"] td[data-label="Start"]::after {
+    content: none;
+  }
+}
+
 /* Accept estimate: a small dialog over the page. */
 .accept-dialog {
   box-sizing: border-box;

@@ -285,6 +285,11 @@ async function syntheticProposal(call: Call, api: string, jobId: string, used: S
   assert.deepEqual(saved.packet?.exclusions, (estimate.proposal as { exclusions: unknown }).exclusions);
   assert.equal(saved.packet?.schedule?.phases.length, 4);
   assert.deepEqual(saved.packet?.plans, [{ id: documentId, name: 'synthetic-plan.txt', sha256: createHash('sha256').update(planBytes).digest('hex') }]);
+  ok(await call('schedule.start', { jobId, requestId: 'proposal-dated-schedule', anchorDate: '2040-06-04' }));
+  const dated = await appPreview(api, jobId);
+  assert.equal(dated.job.revision, baseRevision);
+  assert.equal(dated.packet?.datedSchedule?.[0]?.tasks[0]?.start, '2040-06-04');
+  assert.deepEqual(ok(await call('preview.read', { jobId })).packet, dated.packet);
 }
 
 async function syntheticEstimateEdits(call: Call, api: string, jobId: string, label: string, used: Set<string>) {
@@ -351,6 +356,11 @@ async function syntheticEstimateEdits(call: Call, api: string, jobId: string, la
   const doors = app.packet?.lines.find(({ id }) => id === 'exterior-doors');
   assert.deepEqual([doors?.chargeCents, doors?.taxCents, doors?.totalCents], [99_000, 8_316, 107_316]);
   assert.equal((estimate.total as { incompleteCount: number }).incompleteCount, 0);
+  ok(await call('estimate.accept', { jobId, requestId: 'accept-dated-proposal' }));
+  const accepted = await appPreview(api, jobId);
+  assert.ok(accepted.packet?.digest);
+  assert.deepEqual(accepted.packet?.datedSchedule, app.packet?.datedSchedule);
+  assert.deepEqual(ok(await call('preview.read', { jobId })).packet, accepted.packet);
 }
 
 test('an agent runs the synthetic Estimate job through the CLI, and its preview is the app\'s', async () => {

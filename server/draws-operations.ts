@@ -24,7 +24,8 @@ import { buildDraftPacketPreview, reprintPacket, sha256Hex, sha256HexBytes } fro
 import { drawJobSummary, lineFinish, wholeJobFigures } from '../src/draws/sheet-figures.ts';
 import { lookupBills, preflightBill, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
 import { effectiveMarkup, formatCents, groupedEstimateAmounts, maxUnlockReasonLength, projectLine, readEstimateDraft } from '../src/estimate/model.ts';
-import { buildPacket, estimatePacketDigest, groupedEstimateEntries, type Packet } from '../src/jobs/packet.ts';
+import { buildPacket, datedProposalSchedule, estimatePacketDigest, groupedEstimateEntries, type Packet } from '../src/jobs/packet.ts';
+import { scheduleStoreFor } from './schedule-operations.ts';
 import {
   OperationFailure,
   historyView,
@@ -708,7 +709,10 @@ export function readAcceptedEstimatePacket(book: AcceptedPacketBook | null, revi
   return accepted;
 }
 
-function freezeAcceptedEstimatePacket(job: StoredJob, book: DrawBook, settings: ReturnType<BillingStore['read']>['settings'], acceptedAt: string): FrozenEstimatePacket {
+function freezeAcceptedEstimatePacket(
+  job: StoredJob, book: DrawBook, settings: ReturnType<BillingStore['read']>['settings'],
+  acceptedAt: string, datedSchedule: Packet['datedSchedule'],
+): FrozenEstimatePacket {
   const templateId = job.snapshot.draft!.templateId;
   const template = templates.find((item) => item.id === templateId) ?? { id: templateId, name: '', categories: [], defaultMarkupBps: 0 };
   const contingencyCents = book.contingency.fundedCents;
@@ -718,7 +722,7 @@ function freezeAcceptedEstimatePacket(job: StoredJob, book: DrawBook, settings: 
     if (field === 'contingency') return contingencyCents === null ? 'Not funded' : formatCents(contingencyCents);
     return token;
   });
-  const packet = buildPacket(job.snapshot, job.revision, template, { business: settings.business, contract: { ...settings.contract, text: wording } });
+  const packet = buildPacket(job.snapshot, job.revision, template, { business: settings.business, contract: { ...settings.contract, text: wording }, datedSchedule });
   const lines = new Map(book.lines.map((line) => [line.lineId, line]));
   const costPlusLines = packet.lines.flatMap(({ id, name }) => {
     const line = lines.get(id);
@@ -984,7 +988,8 @@ const acceptEstimate: OperationDefinition = {
       // A same-revision reacceptance can upgrade the live Draw book and keep its original signed paper.
       let unchanged = previousPacket?.packet.schema === 'estimate-packet/v1';
       if (previousPacket?.packet.schema === 'estimate-packet/v2') {
-        const rebuilt = freezeAcceptedEstimatePacket(job, book, settings, previousPacket.acceptedAt);
+        // Live Schedule changes have their own revisions. Compare the same saved schedule for this acceptance.
+        const rebuilt = freezeAcceptedEstimatePacket(job, book, settings, previousPacket.acceptedAt, previousPacket.packet.datedSchedule);
         // Compare only the facts that were covered by a verified pre-category packet.
         const { categories: _categories, ...preCategoryContent } = rebuilt;
         const comparisonDigest = previousPacket.packet.categories === undefined
@@ -992,11 +997,12 @@ const acceptEstimate: OperationDefinition = {
           : rebuilt.digest;
         unchanged = comparisonDigest === previousPacket.packet.digest;
       }
+      const datedSchedule = unchanged ? undefined : datedProposalSchedule(scheduleStoreFor(operationContext.store).read(jobId)?.document);
       const next: AcceptedPacketBook = {
         ...book,
         estimateHistory: [...lock.history, acceptance],
         acceptedPackets: unchanged ? acceptedPackets : [
-          ...acceptedPackets, { estimateRevision: job.revision, acceptedAt, packet: freezeAcceptedEstimatePacket(job, book, settings, acceptedAt) },
+          ...acceptedPackets, { estimateRevision: job.revision, acceptedAt, packet: freezeAcceptedEstimatePacket(job, book, settings, acceptedAt, datedSchedule) },
         ],
       };
       assertBookComputable(next);

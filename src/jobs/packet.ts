@@ -5,6 +5,7 @@ import { sha256Hex } from '../draws/packet.ts';
 import { estimateRows, estimateTotalLabel, formatCents, formatQuantity, groupedEstimateAmounts, projectLine, readEstimateDraft, type EstimateAmounts, type EstimateCategory, type EstimateItem, type EstimateTemplate, type EstimateTableRow, type LineTableRow, type ProjectedLine, type StructuredEstimate } from '../estimate/model.ts';
 import { proposalContent, type ProposalCostRow, type ProposalRow } from '../estimate/proposal.ts';
 import { findScheduleTemplate, type ScheduleTemplate } from '../schedule/templates.ts';
+import type { IsoDate, ScheduleDocument } from '../schedule/model.ts';
 import { canonicalJson, type JobDocument, type JobSnapshot, type LocalRecord } from './revision.ts';
 
 export type PacketLine = {
@@ -35,6 +36,18 @@ type PacketCategory = EstimateCategory & PacketScopePrice & {
   items: (Pick<EstimateItem, 'itemId' | 'code' | 'name'> & PacketScopePrice & { specification?: string })[];
 };
 
+type DatedSchedulePhase = {
+  phaseId: string;
+  name: string;
+  tasks: {
+    taskId: string;
+    name: string;
+    status: 'done' | 'confirmed' | 'tentative';
+    start: IsoDate;
+    finish: IsoDate;
+  }[];
+};
+
 export type Packet = {
   schema: 'estimate-packet/v1' | 'estimate-packet/v2';
   digest?: string;
@@ -56,6 +69,7 @@ export type Packet = {
   ownerPaidKnownCents: number | null;
   ownerPaidUnknownCount: number;
   schedule: ScheduleTemplate | null;
+  datedSchedule?: DatedSchedulePhase[];
   plans: Pick<JobDocument, 'id' | 'name' | 'sha256'>[];
   exclusions: ProposalCostRow[];
   ownerObligations: ProposalRow[];
@@ -78,7 +92,21 @@ export function estimatePacketDigest({ digest: _digest, ...content }: Pick<Packe
 type PacketContext = {
   business: BusinessLetterhead;
   contract: ContractWording;
+  datedSchedule?: Packet['datedSchedule'];
 };
+
+/** Project customer-facing dates in the saved phase and task order, without recalculating the plan. */
+export function datedProposalSchedule(schedule: ScheduleDocument | undefined): Packet['datedSchedule'] {
+  if (!schedule) return undefined;
+  const phases = schedule.phases.map(({ phaseId, name }): DatedSchedulePhase => ({ phaseId, name, tasks: [] }));
+  const byId = new Map(phases.map((phase) => [phase.phaseId, phase]));
+  for (const { phaseId, taskId, name, start, finish, complete, confirmed } of schedule.tasks) {
+    if (start === null || finish === null) continue;
+    byId.get(phaseId)?.tasks.push({ taskId, name, start, finish, status: complete ? 'done' : confirmed ? 'confirmed' : 'tentative' });
+  }
+  const dated = phases.filter(({ tasks }) => tasks.length > 0);
+  return dated.length ? dated : undefined;
+}
 
 /** A Draw group has its own identity, even when an older estimate reused an item ID as a child's ID. */
 export function groupedEstimateRowId(itemId: string) {
@@ -252,6 +280,7 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
     ownerPaidKnownCents: Number.isSafeInteger(ownerPaidKnownCents) ? ownerPaidKnownCents : null,
     ownerPaidUnknownCount,
     schedule: structuredClone(schedule),
+    ...(context?.datedSchedule === undefined ? {} : { datedSchedule: context.datedSchedule }),
     plans,
     exclusions: proposal.exclusions.map((row) => ({ ...row })),
     ownerObligations: proposal.ownerObligations.map((row) => ({ ...row })),

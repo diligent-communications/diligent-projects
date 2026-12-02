@@ -75,7 +75,7 @@ import {
   mediaTypePattern,
 } from '../src/jobs/limits.ts';
 import { readContract } from '../src/draws/contract.ts';
-import { buildPacket, contractorChargeLabel, detailsReady, packetAmountLabels } from '../src/jobs/packet.ts';
+import { buildPacket, contractorChargeLabel, datedProposalSchedule, detailsReady, packetAmountLabels } from '../src/jobs/packet.ts';
 import { canonicalJson, readEstimateSnapshot, type Actor, type JobDocument, type JobSnapshot, type SubmitResult } from '../src/jobs/revision.ts';
 import { findScheduleTemplate } from '../src/schedule/templates.ts';
 import {
@@ -97,6 +97,7 @@ import {
 import { hashBytes, isDocumentId, isStorageId, maxDocumentIdLength, type ApplyResult, type JobStore, type StagedDocument } from './job-store.ts';
 import { checkEstimateGrouping, checkEstimateLock, estimateLockState, requireEstimateUnlocked } from './estimate-lock.ts';
 import { readAcceptedEstimatePacket } from './draws-operations.ts';
+import { scheduleStoreFor } from './schedule-operations.ts';
 import { drawsStoreFor } from './draws-store.ts';
 import { billingStoreFor } from './billing-store.ts';
 
@@ -1479,7 +1480,9 @@ export const estimateOperations: readonly OperationDefinition[] = [
         requireDetails(found.snapshot, 'preview the proposal');
         const draft = requireDraft(found.snapshot);
         const { business, contract } = billingStoreFor(context.store).read().settings;
-        packet = buildPacket(found.snapshot, revision, findTemplate(draft.templateId), { business, contract });
+        const datedSchedule = !accepted && revision === job.revision
+          ? datedProposalSchedule(scheduleStoreFor(context.store).read(jobId)?.document) : undefined;
+        packet = buildPacket(found.snapshot, revision, findTemplate(draft.templateId), { business, contract, datedSchedule });
       }
       const signing = readContract(book, { acceptedRevision: accepted ? revision : null, packetDigest: packet.digest ?? null, locked: lock.locked });
       return {
