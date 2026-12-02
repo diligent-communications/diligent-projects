@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { colourSnapshot, cssDeclarations, readColourBaseline } from '../../checks/theme-colours.ts';
+import { colourSnapshot, cssDeclarations, isPaperSelector, readColourBaseline } from '../../checks/theme-colours.ts';
 import { themePrefix, themeSchema, themeValues } from './values.js';
 
 const src = new URL('../', import.meta.url);
@@ -102,10 +103,16 @@ test('explicit modes hold against the device scheme and set the browser scheme',
 });
 
 test('both theme palettes retain the Primer defaults and the two reserved row colours', () => {
+  const additionalPrimer = {
+    '--bgColor-danger-muted': ['#ffebe9', '#f851491a'],
+    '--borderColor-success-emphasis': ['#1a7f37', '#238636'],
+    '--borderColor-attention-emphasis': ['#9a6700', '#9e6a03'],
+    '--borderColor-danger-emphasis': ['#cf222e', '#da3633'],
+  };
   for (const media of [undefined, dark]) {
     const originals = new Map([
       ...declarations(read('design/tokens.css'), ':root', media),
-      ...declarations(read('design/projects.css'), ':root', media),
+      ...Object.entries(additionalPrimer).map(([name, values]): [string, string] => [name, values[media ? 1 : 0]!]),
     ]);
     const palette = new Map(valuesCss(media));
     for (const [original, names] of Object.entries(primerEquivalents)) {
@@ -130,53 +137,46 @@ test('the browser-ready shared files match their recorded LF byte counts and has
   }
 });
 
-const areas = ['design/sheet.css', 'ui/job.css', 'draws/draws.css', 'billing/billing.css', 'design/settings.css'];
-const areaExceptions = new Set(['draws/draws.css']);
-const migratedAreas = areas.filter((file) => !areaExceptions.has(file));
+const stylesheets = readdirSync(src, { recursive: true, withFileTypes: true })
+  .filter((file) => file.isFile() && file.name.endsWith('.css'))
+  .map((file) => relative(fileURLToPath(src), join(file.parentPath, file.name)).split(sep).join('/'));
+const pinned = new Set(['design/tokens.css', 'design/grid-vars.css']);
+const pageColours = ['--paper', '--ink', '--muted', '--surface', '--line', '--band', '--select', '--override', '--override-surface'];
 
-test('migrated area stylesheets name no Primer colours', () => {
-  for (const file of migratedAreas) {
+test('only the pinned copies name Primer colours', () => {
+  for (const file of stylesheets) {
+    if (pinned.has(file)) continue;
     assert.doesNotMatch(read(file).replace(/\/\*[\s\S]*?\*\//g, ''), primer, file);
   }
 });
 
-test('legacy colour reads in migrated areas belong to fixed document pages', () => {
-  const legacy = /var\(--(?:ink|muted|surface|line|band|select|override|override-surface)(?=[\s,)])/;
-  const pageSelector = /^(?:\.(?:paper|draw-packet)\b|\.packet-(?:sheet|table|running-head|item-note)\b|\.contract-signature-line\b|\.invoice-(?:face|ident|party|lines|packet|waiver)\b)/;
-  for (const file of migratedAreas) {
-    for (const { selector, value } of cssDeclarations(read(file))) {
-      if (!legacy.test(value)) continue;
-      for (const item of selector.split(', ')) {
-        assert.ok(pageSelector.test(item), item + ' in ' + file);
-      }
+test('legacy colour reads belong to fixed papers and only the grid defines paper and ink outside them', () => {
+  const legacy = /var\(\s*--(?:paper|ink|muted|surface|line|band|select|override|override-surface)(?=[\s,)])/;
+  for (const file of stylesheets) {
+    for (const { selector, property, value } of cssDeclarations(read(file))) {
+      if (isPaperSelector(selector)) continue;
+      assert.doesNotMatch(value, legacy, selector + ' in ' + file);
+      if (!pageColours.includes(property)) continue;
+      const grid = file === 'design/grid-vars.css' || file === 'design/theme-bridge.css';
+      assert.ok(grid && ['--paper', '--ink'].includes(property), property + ' in ' + file);
     }
   }
 });
 
-test('the shell names theme surfaces and the screen bridge covers remaining Primer consumers', () => {
-  for (const file of ['design/ui.css', 'schedule/schedule.css', 'design/paper.css']) {
-    assert.doesNotMatch(read(file), primer, file);
-  }
-  const bridge = declarations(read('design/theme-bridge.css'), ':root', 'screen');
-  const aliases = new Map(bridge);
-  for (const file of readdirSync(src, { recursive: true, withFileTypes: true })) {
-    if (!file.isFile() || !file.name.endsWith('.css')) continue;
-    const path = join(file.parentPath, file.name);
-    for (const { value } of cssDeclarations(readFileSync(path, 'utf8'))) {
-      for (const name of value.match(primer) ?? []) assert.ok(aliases.has(name), `${name} in ${file.name}`);
-    }
-  }
-  for (const [name, value] of bridge) {
-    const target = /^var\((--[\w-]+)\)$/.exec(value)?.[1];
-    assert.ok(target && [...expectedProperties, '--shadow-small', '--shadow-large'].includes(target), name);
-    assert.ok(!name.startsWith('--rs-'), name);
-  }
+test('the screen bridge contains exactly the eleven pinned grid aliases', () => {
+  const bridge = cssDeclarations(read('design/theme-bridge.css'));
   const grid = {
     '--paper': 'sheet', '--dg-row-alt': 'sheet', '--ink': 'text', '--ink-mid': 'text-muted',
     '--border': 'border', '--accent': 'accent-text', '--on-accent': 'text-on-accent', '--late': 'attention-text',
     '--dg-header-bg': 'sheet-header', '--dg-row-rule-color': 'sheet-rule', '--dg-column-rule-color': 'sheet-rule',
   };
-  for (const [name, theme] of Object.entries(grid)) assert.equal(aliases.get(name), `var(--theme-${theme})`, name);
+  assert.equal(bridge.length, Object.keys(grid).length);
+  for (const { selector, context } of bridge) {
+    assert.equal(selector, ':root');
+    assert.deepEqual(context, ['@media screen']);
+  }
+  assert.deepEqual(Object.fromEntries(bridge.map(({ property, value }) => [property, value])),
+    Object.fromEntries(Object.entries(grid).map(([name, theme]) => [name, 'var(--theme-' + theme + ')'])));
   assert.match(read('main.tsx'), /import '\.\/design\/tokens\.css';\nimport '\.\/theme\/theme\.css';\nimport '\.\/design\/grid-vars\.css';[\s\S]*import '\.\/design\/theme-bridge\.css';/);
 });
 
@@ -184,6 +184,8 @@ test('paper and print use all 60 light values and paper keeps its nine approved 
   const css = read('design/projects.css');
   const page = declarations(css, '.paper,\n.invoice-face,\n.packet-sheet,\n.draw-packet');
   const print = declarations(css, ':root', 'print');
+  assert.equal(new Map(page).get('color-scheme'), 'light');
+  assert.equal(new Map(print).get('color-scheme'), 'light');
   assert.deepEqual(page.filter(([name]) => name.startsWith(themePrefix)), valuesCss());
   assert.deepEqual(print.filter(([name]) => name.startsWith(themePrefix)), valuesCss());
   assert.equal([...css.slice(css.indexOf('@media print')).matchAll(/--theme-[a-z-]+: #[0-9a-f]+ !important;/g)].length, 60);
@@ -195,39 +197,40 @@ test('paper and print use all 60 light values and paper keeps its nine approved 
   })) assert.equal(fixed.get(name), value, name);
 });
 
-test('screen category bands use the band text value without changing the control alias', () => {
-  const picker = declarations(read('theme/appearance.css'), '.sheet-grid .row-band-category', 'screen');
-  assert.deepEqual(picker, [['--fgColor-onEmphasis', 'var(--theme-band-category-text)']]);
-  const bridge = new Map(declarations(read('design/theme-bridge.css'), ':root', 'screen'));
-  assert.equal(bridge.get('--fgColor-onEmphasis'), 'var(--theme-text-on-accent)');
+test('category bands use their own text colour and accent controls keep theirs', () => {
+  const band = '.sheet-grid [data-grid-host] .tabulator-row.row-band-category .tabulator-cell';
+  assert.equal(new Map(declarations(read('design/sheet.css'), band)).get('color'), 'var(--theme-band-category-text)');
+  const thumb = '.documents-switch[aria-checked="true"]::before';
+  assert.equal(new Map(declarations(read('design/settings.css'), thumb)).get('background'), 'var(--theme-text-on-accent)');
 });
 
-test('shell, paper and area colours resolve to the before values, even with the opposite device scheme', () => {
-  const files = ['design/ui.css', 'design/projects.css', 'design/paper.css', 'design/grid-vars.css', 'schedule/schedule.css', ...areas];
-  const fromScope = (snapshot: ReturnType<typeof colourSnapshot>) =>
-    Object.fromEntries(Object.entries(snapshot).filter(([key]) => files.includes(key.split(' | ')[0]!)));
-  const before = fromScope(readColourBaseline());
-  const forced = fromScope(colourSnapshot(true));
-  const after = fromScope(colourSnapshot());
-  for (const file of areas) assert.ok(Object.keys(before).some((key) => key.startsWith(`${file} | `)), file);
+test('all retained colours resolve to the before values, even with the opposite device scheme', () => {
+  const before = readColourBaseline();
+  const after = colourSnapshot();
+  const forced = colourSnapshot(true);
+  for (const file of ['design/sheet.css', 'ui/job.css', 'draws/draws.css', 'billing/billing.css', 'design/settings.css']) {
+    assert.ok(Object.keys(before).some((key) => key.startsWith(file + ' | ')), file);
+  }
   for (const [selector, surface, fallback] of [
     ['.app-main', 'content', 'window'], ['.view-head', 'header', 'content'], ['.job-tabs', 'tabs', 'content'],
   ]) {
-    assert.ok(declarations(read('design/ui.css'), selector).some(([property, value]) =>
-      property === 'background' && value === `var(--theme-${surface}, var(--theme-${fallback}))`), selector);
+    assert.equal(new Map(declarations(read('design/ui.css'), selector)).get('background'),
+      'var(--theme-' + surface + ', var(--theme-' + fallback + '))', selector);
   }
 
-  // These totals shared selectors before the draft and the fixed invoice face received separate colour rules.
-  for (const [part, property] of [
-    ['dt', 'color'], ['.is-total', 'border-top'], ['.is-total dt', 'color'], ['.is-missing dd', 'color'],
-  ]) {
-    const original = `billing/billing.css | .invoice-totals ${part} | ${property}`;
-    const values = before[original];
-    assert.ok(values, original);
-    delete before[original];
-    for (const selector of ['.invoice-face .invoice-totals', '.invoice-totals.is-draft']) {
-      before[`billing/billing.css | ${selector} ${part} | ${property}`] = values;
-    }
+  const retired = Object.keys(before).filter((key) => !(key in after));
+  assert.equal(retired.length, 85);
+  for (const key of retired) {
+    const [file, ...parts] = key.split(' | ');
+    const property = parts.pop()!;
+    const selector = parts.join(' | ');
+    const removed =
+      (file === 'design/projects.css' && !!property.match(primer)) ||
+      (file === 'design/ui.css' && selector === ':root' && pageColours.includes(property)) ||
+      (file === 'draws/draws.css' && selector === '.draws-screen, .draws-screen .draw-packet' && property === '--d-band') ||
+      (file === 'theme/appearance.css' && selector === '@media screen | .sheet-grid .row-band-category' && property === '--fgColor-onEmphasis');
+    assert.ok(removed, key);
+    delete before[key];
   }
   assert.deepEqual(after, before);
   assert.deepEqual(forced, after);

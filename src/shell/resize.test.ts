@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { DEFAULT_SHELL_LAYOUT, SHELL_LAYOUT_KEY, helperMax, helperWidth, loadShellLayout, movePanel, resetPanel, resizeArrow, saveShellLayout, sidebarWidth } from './resize.ts';
+import { DEFAULT_SHELL_LAYOUT, SHELL_LAYOUT_KEY, helperBeside, helperMax, helperWidth, loadShellLayout, movePanel, resetPanel, resizeArrow, saveShellLayout, sidebarWidth } from './resize.ts';
 
 test('sidebar follows the drag within its limits, snaps only on release, and restores its last width', () => {
   const start = DEFAULT_SHELL_LAYOUT;
@@ -49,6 +49,16 @@ test('separator keys move the edge 16 pixels in the indicated direction', () => 
   assert.equal(sidebarWidth(movePanel(start, 'sidebar', right, 1440)), 208);
   assert.equal(helperWidth(movePanel(start, 'helper', left, 1440), 1440), 336);
   assert.equal(helperWidth(movePanel(start, 'helper', right, 1440), 1440), 304);
+});
+
+test('the helper needs 1,100 px of sheet, including its gutters, and follows the sidebar and handle', () => {
+  assert.equal(helperBeside(1661, 1661, 192, 320, 15), true);
+  assert.equal(helperBeside(1661, 1660, 192, 320, 15), false);
+  assert.equal(helperBeside(1199, 2000, 40, 240, 0), false);
+  assert.equal(helperBeside(1520, 1520, 192, 320, 15), false);
+  assert.equal(helperBeside(1520, 1520, 40, 320, 15), true);
+  assert.equal(helperBeside(1440, 1440, 40, 320, 15), false);
+  assert.equal(helperBeside(1440, 1440, 40, 240, 15), true);
 });
 
 test('one device key remembers the rail and clamps invalid widths without depending on storage access', () => {

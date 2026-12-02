@@ -724,6 +724,12 @@
   }
 }
 
+@media (min-width: 601px) {
+  .sheet-grid[data-sheet="schedule"] :is(.dg-col-task, .dg-col-contact) .cell-edit input {
+    padding-inline-start: 0;
+  }
+}
+
 /* Start and Finish hold 12/31/2027 whole in their 90 px: a narrower gutter for the date cells and their box. */
 .sheet-grid[data-sheet="schedule"] [data-grid-host] .tabulator-row .tabulator-cell:has(.cell-date) {
   padding-right: var(--base-size-4);

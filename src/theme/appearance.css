@@ -87,10 +87,3 @@
   height: 12px;
   border: 1px solid var(--theme-border);
 }
-
-/* The sheet uses Primer's emphasis alias for bands as well as accent controls. */
-@media screen {
-  .sheet-grid .row-band-category {
-    --fgColor-onEmphasis: var(--theme-band-category-text);
-  }
-}
