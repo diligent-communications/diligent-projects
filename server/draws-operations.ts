@@ -986,7 +986,10 @@ const acceptEstimate: OperationDefinition = {
       }
       const settings = billing.read().settings;
       // A same-revision reacceptance can upgrade the live Draw book and keep its original signed paper.
-      let unchanged = previousPacket?.packet.schema === 'estimate-packet/v1';
+      // A pre-freeze acceptance is identified by its saved estimate revision. Do not give that signing a new digest.
+      let unchanged = previousPacket === null
+        ? lock.acceptedRevision === job.revision
+        : previousPacket.packet.schema === 'estimate-packet/v1';
       if (previousPacket?.packet.schema === 'estimate-packet/v2') {
         // Live Schedule changes have their own revisions. Compare the same saved schedule for this acceptance.
         const rebuilt = freezeAcceptedEstimatePacket(job, book, settings, previousPacket.acceptedAt, previousPacket.packet.datedSchedule);

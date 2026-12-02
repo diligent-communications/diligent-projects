@@ -82,6 +82,26 @@ test('loading on Preview after an agent write waits for the load refresh, then p
   assert.equal(previewPinStep(pinned, false, true), 'shown');
 });
 
+test('a dated working Preview pin cannot stand in for a pre-freeze acceptance at the same revision', async () => {
+  const synced = saved(4, 10);
+  const historical = buildPacket(synced.snapshot, 4, template);
+  const dated = { ...historical, datedSchedule: [{
+    phaseId: 'site', name: 'Synthetic phase', tasks: [{
+      taskId: 'layout', name: 'Synthetic layout', status: 'tentative' as const, start: '2040-06-04', finish: '2040-06-04',
+    }],
+  }] };
+  const cached = await fetchPreviewPin(synced, 4, () => true, async () => packetAnswer(dated), true);
+  assert.equal(cached.kind, 'ready');
+  assert.equal(previewPinStep(cached.record, false, true, 4, undefined, true), 'pin');
+  const frozen = await fetchPreviewPin(cached.record, 4, () => true, async (_url, init) => {
+    assert.deepEqual(JSON.parse(String(init?.body)).input, { jobId, revision: 4 });
+    return packetAnswer(historical);
+  });
+  assert.equal(frozen.kind, 'ready');
+  assert.equal(previewPinStep(frozen.record, false, true, 4, undefined, true), 'shown');
+  assert.equal(previewPinStep(cached.record, false, true, 4), 'shown', 'offline keeps the existing pin');
+});
+
 test('a load refresh that finds nothing newer leaves the stored pin as it is', () => {
   const synced = saved(4, 10);
   assert.equal(previewPinStep(synced, false, true), 'pin', 'no pin yet: pin the saved revision');

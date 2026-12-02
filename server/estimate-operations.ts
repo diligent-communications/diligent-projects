@@ -1471,7 +1471,8 @@ export const estimateOperations: readonly OperationDefinition[] = [
       const revision = (input.revision as number | undefined) ?? (lock.locked ? lock.acceptedRevision! : job.revision);
       const frozen = readAcceptedEstimatePacket(book, revision);
       const working = input.revision === undefined && !lock.locked;
-      const accepted = frozen ? !working : lock.history.some((event) => event.kind === 'accepted' && event.estimateRevision === revision);
+      const accepted = !working && (frozen !== null
+        || lock.history.some((event) => event.kind === 'accepted' && event.estimateRevision === revision));
       let packet;
       if (frozen && accepted) {
         packet = frozen.packet;

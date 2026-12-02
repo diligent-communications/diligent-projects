@@ -17,12 +17,16 @@ export function previewPacketDigest(packet: Packet | null | undefined) {
 }
 
 /** Undefined leaves the digest unknown offline or for legacy acceptances. Null requires a working packet. */
-export function previewPacketMatches(packet: Packet | null | undefined, digest: string | null | undefined) {
+export function previewPacketMatches(packet: Packet | null | undefined, digest: string | null | undefined, legacyAccepted = false) {
+  if (legacyAccepted && packet?.datedSchedule !== undefined) return false;
   if (digest === null) return packet?.schema === 'estimate-packet/v2' && previewPacketDigest(packet) === null;
   return digest === undefined || previewPacketDigest(packet) === digest;
 }
 
-export function previewPinStep(record: LocalRecord, unsavedEdit: boolean, refreshSettled: boolean, revision = record.baseRevision, digest?: string | null): PreviewPinStep {
+export function previewPinStep(
+  record: LocalRecord, unsavedEdit: boolean, refreshSettled: boolean, revision = record.baseRevision,
+  digest?: string | null, legacyAccepted = false,
+): PreviewPinStep {
   if (!refreshSettled || revision === null) return 'wait';
   const isWorkingRevision = revision === record.baseRevision;
   // The accepted revision can still be read if the saved working copy has since cleared a job detail.
@@ -30,7 +34,7 @@ export function previewPinStep(record: LocalRecord, unsavedEdit: boolean, refres
     unsavedEdit || !record.stored || record.browserSaveError || record.saveState !== 'synced') return 'wait';
   const pinned = record.pinnedPreview;
   if ((pinned?.packet.schema === 'estimate-packet/v1' || pinned?.packet.schema === 'estimate-packet/v2')
-    && pinned.revision === revision && previewPacketMatches(pinned.packet, digest)
+    && pinned.revision === revision && previewPacketMatches(pinned.packet, digest, legacyAccepted)
     && (!isWorkingRevision || sameJobSnapshot(pinned.snapshot, record.snapshot))) return 'shown';
   return 'pin';
 }

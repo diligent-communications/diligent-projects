@@ -512,24 +512,81 @@ test('an unreadable schedule leaves a new acceptance unwritten', () => withEstim
   assert.equal(call('estimate.lock_status').locked, false);
 }));
 
-test('a pre-freeze acceptance and signing still read by estimate revision without rewriting the book', () => withEstimate((store, call) => {
-  call('estimate.accept', { requestId: 'accept' });
-  const path = join(store.directory, 'draws.json');
-  const oldRecord = JSON.parse(readFileSync(path, 'utf8'));
-  delete oldRecord.jobs[jobId].book.acceptedPackets;
-  delete oldRecord.jobs[jobId].snapshots['1'].acceptedPackets;
-  writeFileSync(path, JSON.stringify(oldRecord));
-  const before = readFileSync(path, 'utf8');
-  assert.equal(call('estimate.lock_status').locked, true);
-  assert.equal((call('preview.read') as unknown as Preview).packet.digest, undefined);
-  assert.equal(call('preview.read').signed, 'not_signed');
-  assert.equal(readFileSync(path, 'utf8'), before);
-  const signing = call('contract.record_signed', { baseRevision: 1, requestId: 'signed', signedBy: 'Synthetic Customer', signedOn: '2026-12-01' });
-  assert.equal((signing.data as { signing: { packetDigest: string | null } }).signing.packetDigest, null);
-  assert.equal(call('preview.read').signed, 'signed_copy_pending');
-  call('estimate.unlock', { baseRevision: 2, requestId: 'unlock', reason: 'Verify old signing' });
-  call('estimate.accept', { requestId: 'new-accept' });
-  assert.equal(call('preview.read').signed, 'signed_copy_pending');
+function withSignedPreFreezeEstimate(check: Parameters<typeof withEstimate>[0]) {
+  withEstimate((store, call) => {
+    call('proposal.set_schedule_template', { baseRevision: 3, requestId: 'legacy-template', scheduleTemplateId: 'house-build-starter' });
+    call('estimate.accept', { requestId: 'accept' });
+    const path = join(store.directory, 'draws.json');
+    const oldRecord = JSON.parse(readFileSync(path, 'utf8'));
+    delete oldRecord.jobs[jobId].book.acceptedPackets;
+    delete oldRecord.jobs[jobId].snapshots['1'].acceptedPackets;
+    writeFileSync(path, JSON.stringify(oldRecord));
+    const before = readFileSync(path, 'utf8');
+    assert.equal(call('estimate.lock_status').locked, true);
+    assert.equal((call('preview.read') as unknown as Preview).packet.digest, undefined);
+    assert.equal(call('preview.read').signed, 'not_signed');
+    assert.equal(readFileSync(path, 'utf8'), before);
+    const signing = call('contract.record_signed', { baseRevision: 1, requestId: 'signed', signedBy: 'Synthetic Customer', signedOn: '2026-12-01' });
+    assert.equal((signing.data as { signing: { packetDigest: string | null } }).signing.packetDigest, null);
+    assert.equal(call('preview.read').signed, 'signed_copy_pending');
+    call('schedule.start', { requestId: 'schedule-after-signing', anchorDate: '2040-06-04' });
+    call('estimate.unlock', { baseRevision: 2, requestId: 'unlock', reason: 'Verify old signing' });
+    check(store, call);
+  });
+}
+
+test('an unlocked pre-freeze estimate previews its saved dates only on the working route', () => withSignedPreFreezeEstimate((_store, call) => {
+  const working = call('preview.read') as unknown as Preview;
+  const historical = call('preview.read', { revision: 4 }) as unknown as Preview;
+  assert.equal(working.accepted, false);
+  assert.equal(working.signed, 'not_accepted');
+  assert.equal(working.packet.revision, historical.packet.revision);
+  assert.equal(working.packet.datedSchedule?.[0]?.tasks[0]?.start, '2040-06-04');
+  assert.equal(working.packet.schedule?.id, 'house-build-starter');
+  assert.equal(historical.accepted, true);
+  assert.equal(historical.signed, 'signed_copy_pending');
+  assert.equal(historical.packet.schedule?.id, 'house-build-starter');
+  assert.equal(Object.hasOwn(historical.packet, 'datedSchedule'), false);
+}));
+
+test('unchanged pre-freeze reacceptance keeps revision-only signing eligible for Draw issue', () => withSignedPreFreezeEstimate((store, call) => {
+  const sameAcceptance = { requestId: 'reaccept-legacy', estimateRevision: 4 };
+  call('estimate.accept', sameAcceptance);
+  assert.equal(call('estimate.accept', sameAcceptance).replayed, true);
+  const locked = call('preview.read') as unknown as Preview;
+  assert.equal(locked.accepted, true);
+  assert.equal(locked.signed, 'signed_copy_pending');
+  assert.equal(locked.packet.digest, undefined);
+  assert.equal(locked.packet.schedule?.id, 'house-build-starter');
+  assert.equal(Object.hasOwn(locked.packet, 'datedSchedule'), false);
+  assert.equal(drawsStoreFor(store).read(jobId)!.book.acceptedPackets?.length ?? 0, 0);
+  assert.equal((call('contract.read').data as { packetDigest: string | null }).packetDigest, null);
+
+  const drawId = 'legacy-draw';
+  call('draws.create_draft', { baseRevision: 4, requestId: 'draw', drawId });
+  call('draws.set_line_amount', { baseRevision: 5, requestId: 'amount', drawId, lineId: 'materials', currentCents: 1000 });
+  const blockers = () => (call('draws.get_draw', { drawId }).data as { blockers: string[] }).blockers;
+  assert.deepEqual(blockers(), []);
+
+  call('estimate.unlock', { baseRevision: 6, requestId: 'unlock-for-new', reason: 'Revise project overview' });
+  call('proposal.set_overview', { baseRevision: 4, requestId: 'new-overview', overview: 'New synthetic scope.' });
+  call('estimate.accept', { requestId: 'accept-revised', estimateRevision: 5 });
+  const current = call('preview.read') as unknown as Preview;
+  assert.equal(current.signed, 'needs_signature');
+  assert.equal(current.packet.datedSchedule?.[0]?.tasks[0]?.start, '2040-06-04');
+  assert.equal(current.packet.digest, estimatePacketDigest(current.packet));
+  const prior = call('preview.read', { revision: 4 }) as unknown as Preview;
+  assert.deepEqual(prior.packet, locked.packet);
+  assert.equal(prior.signed, 'signed_copy_pending');
+  assert.deepEqual(blockers(), ['contract_not_signed']);
+  const refused = runOperation(store, 'draws.issue_draw', { jobId, baseRevision: 8, requestId: 'issue-refused', drawId }, actor);
+  assert.ok(!refused.ok);
+  assert.equal(refused.error.code, 'contract_not_signed');
+  const signed = call('contract.record_signed', {
+    baseRevision: 8, requestId: 'sign-revised', estimateRevision: 5, signedBy: 'Synthetic Customer', signedOn: '2026-12-01',
+  }).data as { signing: { packetDigest: string } };
+  assert.equal(signed.signing.packetDigest, current.packet.digest);
+  assert.deepEqual(blockers(), []);
 }));
 test('private job notes stay out of proposals, contracts, frozen acceptance, Draw packets and invoices', () => withEstimate((store, call) => {
   const notes = 'SYNTHETIC PRIVATE NOTE 4186';

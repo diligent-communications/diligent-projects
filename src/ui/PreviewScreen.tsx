@@ -54,11 +54,12 @@ export function PreviewScreen({
   const pinned = record.pinnedPreview;
   const working = lock?.locked === false;
   const expectedDigest = working ? null : previewPacketDigest(lock?.packet) ?? undefined;
-  const wrongPacket = (!!lock?.locked && pinned?.revision !== revision) || !previewPacketMatches(pinned?.packet, expectedDigest);
+  const legacyAccepted = lock?.locked === true && !!lock.packet && expectedDigest === undefined;
+  const wrongPacket = (!!lock?.locked && pinned?.revision !== revision) || !previewPacketMatches(pinned?.packet, expectedDigest, legacyAccepted);
   const checked = attempt?.key === currentVisit?.key && attempt?.revision === revision;
   useEffect(() => {
     if (!currentVisit || checked || revision === null) return;
-    const step = previewPinStep(record, unsavedEdit, true, revision, expectedDigest);
+    const step = previewPinStep(record, unsavedEdit, true, revision, expectedDigest, legacyAccepted);
     // Working wording can change without a new estimate revision. Refresh it on each online visit.
     if (step !== 'pin' && !(working && step === 'shown')) return;
     let live = true;
@@ -66,12 +67,12 @@ export function PreviewScreen({
     void fetchPreviewPin(record, revision, stillCurrent, undefined, working).then((result) => {
       if (!stillCurrent() || result.kind === 'moved') return;
       const packet = result.kind === 'ready' ? result.record.pinnedPreview?.packet : null;
-      const failed = !packet || !previewPacketMatches(packet, expectedDigest);
+      const failed = !packet || !previewPacketMatches(packet, expectedDigest, legacyAccepted);
       setAttempt({ key: currentVisit.key, revision, failed });
       if (!failed && result.kind === 'ready') onPin(result.record);
     });
     return () => { live = false; };
-  }, [record, unsavedEdit, currentVisit, revision, checked, expectedDigest, working, isCurrent, onPin]);
+  }, [record, unsavedEdit, currentVisit, revision, checked, expectedDigest, legacyAccepted, working, isCurrent, onPin]);
 
   const readFailed = checked && attempt?.failed;
   const packet = wrongPacket || (readFailed && pinned?.revision !== revision) ? null : pinned?.packet;
