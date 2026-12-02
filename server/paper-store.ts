@@ -1,0 +1,69 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { PaperFile, PaperLayout } from '../src/documents/paper.ts';
+import { OperationFailure } from './catalog.ts';
+
+/** Save this reference beside a frozen record, outside the record's existing fingerprint. */
+export type KeptPaper = Omit<PaperFile, 'bytesBase64'> & { madeAt: string };
+
+const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+
+export function paperStore(directory: string) {
+  const folder = join(directory, 'paper');
+
+  function damaged(file: string): never {
+    throw new OperationFailure('paper_file_damaged', `Kept paper ${file} is missing or damaged.`, { sha256: file });
+  }
+
+  function readEntry(sha256: string) {
+    if (!/^[0-9a-f]{64}$/.test(sha256)) damaged(sha256);
+    try {
+      const root = join(folder, sha256);
+      const metadata = JSON.parse(readFileSync(join(root, 'file.json'), 'utf8')) as KeptPaper;
+      const bytes = readFileSync(join(root, 'file.pdf'));
+      if (metadata.sha256 !== sha256 || metadata.byteLength !== bytes.length || digest(bytes) !== sha256) damaged(sha256);
+      return { metadata, bytes };
+    } catch {
+      return damaged(sha256);
+    }
+  }
+
+  return {
+    keep(bytes: Uint8Array, { fileName, layout, madeAt }: { fileName: string; layout: PaperLayout; madeAt: string }): KeptPaper {
+      const sha256 = digest(bytes);
+      const destination = join(folder, sha256);
+      const reference: KeptPaper = { sha256, fileName, layout, madeAt, mediaType: 'application/pdf', byteLength: bytes.length };
+      if (existsSync(destination)) return readEntry(sha256).metadata;
+      // Publish one complete directory. A concurrent writer can only win with the same digest.
+      mkdirSync(folder, { recursive: true });
+      const staged = join(folder, `.${sha256}.${randomUUID()}`);
+      mkdirSync(staged);
+      const pdfPath = join(staged, 'file.pdf');
+      const metaPath = join(staged, 'file.json');
+      try {
+        writeFileSync(pdfPath, bytes);
+        writeFileSync(metaPath, JSON.stringify(reference) + '\n');
+        try {
+          renameSync(staged, destination);
+          return reference;
+        } catch (error) {
+          if (!existsSync(destination)) throw error;
+          return readEntry(sha256).metadata;
+        }
+      } finally {
+        if (existsSync(staged)) {
+          if (existsSync(pdfPath)) unlinkSync(pdfPath);
+          if (existsSync(metaPath)) unlinkSync(metaPath);
+          // Use the non-recursive operation: the staging directory only ever holds these two files.
+          rmdirSync(staged);
+        }
+      }
+    },
+    read(sha256: string): PaperFile {
+      const { metadata, bytes } = readEntry(sha256);
+      const { fileName, mediaType, byteLength, layout } = metadata;
+      return { fileName, mediaType, byteLength, sha256, layout, bytesBase64: bytes.toString('base64') };
+    },
+  };
+}

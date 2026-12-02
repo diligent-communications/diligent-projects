@@ -9,6 +9,39 @@
   overflow-wrap: anywhere;
 }
 
+.accept-dialog:has(.paper-check) {
+  width: min(42rem, calc(100% - var(--base-size-16)));
+  max-height: calc(100dvh - var(--base-size-16));
+}
+
+.accept-dialog:has(.paper-check) form {
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  max-height: calc(100dvh - var(--base-size-48));
+}
+
+.paper-check {
+  overflow: auto;
+  min-height: 0;
+}
+
+.paper-preview {
+  display: grid;
+  gap: var(--base-size-12);
+}
+
+.paper-preview svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  font-family: Helvetica, Arial, sans-serif;
+  font-kerning: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.paper-preview .paper-script {
+  font-family: "Paper Alex Brush", cursive;
+}
+
 .packet-business {
   margin: 0 0 12px;
   white-space: pre-line;

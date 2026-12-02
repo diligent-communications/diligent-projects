@@ -28,6 +28,7 @@ import { billingWorkflow } from './billing-operations.ts';
 import { contractWorkflow } from './contract-operations.ts';
 import { documentsWorkflow } from './documents-operations.ts';
 import { deviceEditsWorkflow } from './device-edits-operations.ts';
+import { paperWorkflow } from './paper-operations.ts';
 
 export * from './catalog.ts';
 export {
@@ -49,7 +50,7 @@ export { billingOperations, billingStoreFor } from './billing-operations.ts';
 export { catchUpDrawInvoices } from './draw-invoices.ts';
 
 /** Every workflow, in catalog order. The registration point for a new workflow. */
-export const workflows: readonly Workflow[] = [jobWorkflow, estimateWorkflow, scheduleWorkflow, drawsWorkflow, billingWorkflow, contractWorkflow, deviceEditsWorkflow, documentsWorkflow];
+export const workflows: readonly Workflow[] = [jobWorkflow, estimateWorkflow, scheduleWorkflow, drawsWorkflow, billingWorkflow, contractWorkflow, deviceEditsWorkflow, documentsWorkflow, paperWorkflow];
 
 export const operations: readonly OperationDefinition[] = workflows.flatMap((workflow) => workflow.operations);
 
