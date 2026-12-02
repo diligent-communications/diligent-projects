@@ -76,7 +76,7 @@ export function InvoicesScreen({ send }: { send: BillingWriter }) {
 export const registerColumns: SheetColumn[] = [
   { key: 'number', title: 'Number', type: 'text', width: 130 },
   { key: 'date', title: 'Date', type: 'text', width: 112 },
-  { key: 'customer', title: 'Customer', type: 'text', width: 280, minWidth: 280, maxWidth: 420, shrink: 1, fitText: true, pin: 'left' },
+  { key: 'customer', title: 'Customer', type: 'text', width: 280, minWidth: 280, maxWidth: 420, shrink: 1, fitText: true },
   { key: 'for', title: 'For', type: 'text', width: 100, grow: true },
   { key: 'total', title: 'Total', type: 'cents', width: 128, minWidth: 128 },
   { key: 'status', title: 'Status', type: 'text', width: 224 },

@@ -10,7 +10,7 @@ import { saveAppSnapshot } from '../../server/estimate-operations.ts';
 import { proposalContent } from '../estimate/proposal.ts';
 import { applyEstimateEdit, parseEstimatePercent, parseEstimateUnitCost, siblingPosition, type EstimateEdit } from '../estimate/estimate-input.ts';
 import { canonicalJson } from '../jobs/revision.ts';
-import { deriveDraft, estimateRows, estimateTotalLabel, freezeTemplate, readEstimateDraft, setManualCost, setQuantity, type EstimateDraft, type EstimateTableRow, type EstimateTemplate } from '../estimate/model.ts';
+import { deriveDraft, estimateRows, estimateTotalLabel, formatCents, freezeTemplate, readEstimateDraft, setManualCost, setQuantity, type EstimateDraft, type EstimateTableRow, type EstimateTemplate } from '../estimate/model.ts';
 import { commitQuantityText, quantityFieldAfterTyping } from '../estimate/quantity-input.ts';
 import { createLayoutVisit, defaultView, grownColumns, viewStore } from '../grid/layout.ts';
 import { helperBeside, helperWidth, sidebarWidth, DEFAULT_SHELL_LAYOUT } from '../shell/resize.ts';
@@ -153,6 +153,29 @@ test('Estimate sheet: all columns fit at 1280 and 1440 px with the overlay and a
   assert.ok(width('cost') >= 88 + 17 && width('charge') >= 88 + 17, 'Cost and Charge hold seven figures without wrapping or cutting');
   assert.equal(width('unitCost'), width('cost'), 'Unit cost has room for the full six-figure amount and editor inset');
   assert.ok(width('quantity') >= 52 + 17, 'the Quantity box takes a five-digit number');
+});
+
+test('the six-figure Unit cost fits its 108 px column with room for the cell and editor insets', () => {
+  const amount = formatCents(14_865_000);
+  assert.equal(amount, '$148,650.00');
+  const readCss = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
+  const tokens = readCss('../design/tokens.css');
+  assert.match(readCss('../design/grid-vars.css'), /--dg-cell-inline-padding: var\(--base-size-8\)/);
+  assert.match(readCss('../design/sheet.css'), /\.sheet-grid \.cell-edit input \{[^}]*padding: 0 var\(--base-size-6\);[^}]*border: var\(--borderWidth-thin\)/);
+  const px = (token: string) => {
+    const value = new RegExp(`--${token}: ([\\d.]+)rem;`).exec(tokens)?.[1];
+    assert.ok(value, token);
+    return Number(value) * 16;
+  };
+  assert.equal(px('base-text-size-sm'), 14);
+  // BrowserOS measured the sample at 74 px in the 14 px desktop editor.
+  const sampleWidth = 74;
+  const chrome = 2 * px('base-size-8') + 2 * px('base-size-6') + 3 * px('borderWidth-thin');
+  for (const room of [881, 1039, 1201, 1361, 1681]) {
+    const unitCost = grownColumns(estimateColumns, room).find(({ key }) => key === 'unitCost')!;
+    assert.equal(unitCost.width, 108);
+    assert.ok(unitCost.width - chrome >= sampleWidth, `${amount} fits at a sheet width of ${room} px`);
+  }
 });
 
 test('Estimate reserves the desktop scroll gutter so rendering rows cannot change Item growth', () => {

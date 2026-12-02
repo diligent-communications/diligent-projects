@@ -8,7 +8,7 @@ import type { JobListEntry } from '../jobs/list.ts';
 /** Job, customer, site, stage. On a phone it is two columns: the job on two lines, and its stage. */
 export const jobColumns: SheetColumn[] = [
   { key: 'job', title: 'Job', type: 'text', width: 160 },
-  { key: 'customer', title: 'Customer', type: 'text', width: 280, minWidth: 280, maxWidth: 420, shrink: 1, fitText: true, pin: 'left' },
+  { key: 'customer', title: 'Customer', type: 'text', width: 280, minWidth: 280, maxWidth: 420, shrink: 1, fitText: true },
   { key: 'site', title: 'Site', type: 'text', width: 100, grow: true },
   { key: 'stage', title: 'Stage', type: 'text', width: 128 },
 ];
