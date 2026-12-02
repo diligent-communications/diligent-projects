@@ -72,6 +72,9 @@ test('paper.letterhead is an input-free read with byte-identical CLI and MCP dow
   assert.equal(receipt.path, path);
   assert.equal(receipt.sha256, catalog.sha256);
   assert.equal(receipt.byteLength, catalog.byteLength);
+  assert.equal(receipt.fileName, catalog.fileName);
+  assert.equal(receipt.mediaType, catalog.mediaType);
+  assert.deepEqual(receipt.layout, catalog.layout);
   assert.equal(Object.hasOwn(receipt, 'bytesBase64'), false);
   const bytes = await readFile(path);
   assert.equal(hash(bytes), catalog.sha256);

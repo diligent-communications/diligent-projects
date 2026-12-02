@@ -90,10 +90,10 @@ export function DocumentsRows({ initial, reload, render }: { initial: WordingSta
     </SettingsRow>,
   ]));
   rows[switchId] = (
-    <SettingsRow key={switchId} id={switchId} title="Lien waiver on every Draw" inputId={`setting-${switchId}`} refusal={rowRefusal(switchId)}
+    <SettingsRow key={switchId} id={switchId} kind="switch" title="Lien waiver on every Draw" inputId={`setting-${switchId}`} refusal={rowRefusal(switchId)}
       description="Each Draw's invoice carries its waiver. A Draw cannot be issued until that wording is loaded.">
       <button id={`setting-${switchId}`} className="documents-switch" role="switch" type="button"
-        aria-checked={status.waiverOnEveryDraw} aria-describedby={`setting-${switchId}-description`} disabled={saving !== null}
+        aria-checked={status.waiverOnEveryDraw} aria-describedby={`setting-${switchId}-description${rowRefusal(switchId) ? ` setting-${switchId}-error` : ""}`} disabled={saving !== null}
         onClick={() => { void write(switchId, 'update_settings', { waiverOnEveryDraw: !status.waiverOnEveryDraw }); }} />
       {saving === switchId && <span className="settings-feedback" role="status">Saving…</span>}
     </SettingsRow>

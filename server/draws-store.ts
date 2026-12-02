@@ -99,6 +99,7 @@ export function revisionBook(record: DrawsRecord, revision: number): DrawBook | 
 }
 
 type Database = { schema: 'draws-store/v1'; jobs: Record<string, DrawsRecord> };
+export const drawsBackupFiles = { record: 'draws.json', files: /^bill-documents\/[^/]+\/[a-f0-9]{64}$/ };
 
 export function sha256Bytes(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
@@ -114,7 +115,7 @@ function restoreRecord(record: DrawsRecord): DrawsRecord {
 
 export function createDrawsStore(directory: string): DrawsStore {
   mkdirSync(directory, { recursive: true });
-  const databasePath = join(directory, 'draws.json');
+  const databasePath = join(directory, drawsBackupFiles.record);
 
   function load(): Database {
     if (!existsSync(databasePath)) return { schema: 'draws-store/v1', jobs: {} };
