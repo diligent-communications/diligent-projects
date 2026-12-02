@@ -11,7 +11,7 @@ import { createContext, useContext, useEffect, useRef, type ReactNode } from 're
 import { createPortal } from 'react-dom';
 import { Icon } from './icons.tsx';
 
-export type HelperSlot = { node: HTMLElement | null; setOpen: (open: boolean) => void };
+export type HelperSlot = { node: HTMLElement | null; setOpen: (open: boolean) => void; visible: boolean };
 
 export const HelperSlotContext = createContext<HelperSlot | null>(null);
 
@@ -23,16 +23,21 @@ export function HelperPane({ open, title, onClose, children }: {
   children: ReactNode;
 }) {
   const slot = useContext(HelperSlotContext);
-  const closeRef = useRef(onClose);
-  closeRef.current = onClose;
   const setOpen = slot?.setOpen;
   useEffect(() => {
     setOpen?.(open);
   }, [open, setOpen]);
   useEffect(() => () => setOpen?.(false), [setOpen]);
   const node = slot?.node ?? null;
+  if (!open || !node) return null;
+  return createPortal(<HelperContents title={title} onClose={onClose} visible={slot?.visible ?? false}>{children}</HelperContents>, node);
+}
+
+export function HelperContents({ title, onClose, children, visible }: { title: ReactNode; onClose: () => void; children?: ReactNode; visible: boolean }) {
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
   useEffect(() => {
-    if (!node || !open) return undefined;
+    if (!visible) return undefined;
     // Escape anywhere closes it, unless something else used the key first (a cell putting its value back) or a
     // dialog over the page has it.
     const onKey = (event: KeyboardEvent) => {
@@ -43,16 +48,14 @@ export function HelperPane({ open, title, onClose, children }: {
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [node, open]);
-  if (!open || !node) return null;
-  return createPortal(
+  }, [visible]);
+  return (
     <>
       <header className="helper-head">
         <h2>{title}</h2>
         <button type="button" className="button button-plain helper-close" aria-label="Close" onClick={onClose}><Icon name="close" /></button>
       </header>
-      <div className="helper-body">{children}</div>
-    </>,
-    node,
+      {children == null ? null : <div className="helper-body">{children}</div>}
+    </>
   );
 }

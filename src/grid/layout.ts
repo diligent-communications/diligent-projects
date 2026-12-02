@@ -50,8 +50,8 @@ export function helperWidthFor(windowWidth: number): number {
  * open or not. Opening or closing the pane therefore never changes a column's width, so it never remakes the grid or
  * moves the sheet under a press. Below 1200 px the pane opens over the sheet and takes nothing from it.
  */
-export function roomForGrowth(sheetWidth: number, windowWidth: number, paneOpen: boolean): number {
-  const pane = windowWidth >= PANE_BESIDE_FROM && !paneOpen ? helperWidthFor(windowWidth) : 0;
+export function roomForGrowth(sheetWidth: number, windowWidth: number, paneOpen: boolean, helperWidth = helperWidthFor(windowWidth)): number {
+  const pane = windowWidth >= PANE_BESIDE_FROM && !paneOpen ? helperWidth : 0;
   return Math.max(0, Math.floor(sheetWidth) - pane - SCROLL_BAR_ROOM);
 }
 
