@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { applyDrawCommand, type CommandContext, type DrawCommand } from './commands.ts';
-import { grownColumns } from '../grid/layout.ts';
-import { columnsAtWidth, costPlusDrawColumns, drawColumns, drawLineTotals, drawNarrow, drawSheetRows, lineIdOfKey, lineKey, lineLimitCell, statusWord } from './draws-sheet.ts';
-import { drawHelperRows, drawTotals } from './engine.ts';
+import { createLayoutVisit, grownColumns } from '../grid/layout.ts';
+import { columnsAtWidth, drawColumns, drawLineTotals, drawNarrow, drawSheetRows, editableDrawLineColumns, lineIdOfKey, lineKey, statusWord } from './draws-sheet.ts';
+import { drawColumnAmounts, drawJobSummary, lineFinish, lineLimitCell, sheetDraws } from './sheet-figures.ts';
+import { createDraft, drawHelperRows, drawTotals } from './engine.ts';
 import { syntheticDrawBook } from './fixtures.ts';
 import type { DrawBook } from './model.ts';
-import { groupLinesForPacket } from './packet.ts';
+import { buildDraftPacketPreview, groupLinesForPacket, reprintPacket } from './packet.ts';
 
 let sequence = 0;
 function context(): CommandContext {
@@ -36,55 +37,71 @@ function fourTones(): DrawBook {
 }
 
 function sheetFor(book: DrawBook, editable = true) {
-  const draw = book.draws.find((item) => item.drawId === 'd1')!;
   const lines = groupLinesForPacket(book, drawHelperRows(book, 'd1')).flatMap((group) => group.lines);
-  return { lines, sheet: drawSheetRows(book, lines, draw.contingencyRows, editable) };
+  const draws = sheetDraws(book);
+  const amounts = drawColumnAmounts(book, draws);
+  return { lines, amounts, sheet: drawSheetRows(book, lines, draws, amounts, editable) };
 }
 
-test('Draws sheet: nine columns, the helper columns last, nothing sorts, This Draw on the right on a phone', () => {
-  assert.deepEqual(drawColumns.map((column) => column.title), ['Item', 'Approved', 'Prior', 'This Draw', '%', 'Left', 'Done', 'Suggested', 'Status']);
-  assert.ok(drawColumns.every((column) => column.sortable === false), 'a banded sheet keeps the document order');
-  assert.deepEqual([drawNarrow.main, drawNarrow.side], ['item', 'thisDraw']);
-  // All nine fit beside the helper pane at a 1280 px window: 751 px of room with the page's scroll bar showing.
-  assert.ok(drawColumns.reduce((sum, column) => sum + column.width, 0) <= 751);
-  // With 4 px of padding a side, the totals' $9,999,999.99 in semibold (89 px) fits Approved, Prior, This Draw and Left.
-  for (const key of ['approved', 'prior', 'thisDraw', 'left']) assert.ok(drawColumns.find((column) => column.key === key)!.width >= 89 + 9, key);
+const twoDrafts = run(fourTones(), { type: 'create_draft', drawId: 'd2' }).draws;
+const fixedColumns = drawColumns(twoDrafts, twoDrafts[0]!, false);
+const plusColumns = drawColumns(twoDrafts, twoDrafts[0]!, true);
+
+test('Draws sheet: Draw columns before the helper, no sorting, and the selected Draw on the right on a phone', () => {
+  assert.deepEqual(fixedColumns.map((column) => column.key), ['item', 'approved', 'draw:d1', 'draw:d2', 'prior', 'percent', 'left', 'final', 'difference', 'done', 'suggested', 'status']);
+  assert.deepEqual(fixedColumns.map((column) => column.title), ['Estimate line', 'Approved', 'Draft', 'Draft', 'Prior', '%', 'Left', 'Final', 'Difference', 'Done', 'Suggested', 'Status']);
+  assert.ok(fixedColumns.every((column) => column.sortable === false), 'a banded sheet keeps the document order');
+  assert.deepEqual(drawNarrow('d1'), { main: 'item', side: 'draw:d1', sideWidth: 112 });
+  assert.deepEqual(drawNarrow('d2'), { main: 'item', side: 'draw:d2', sideWidth: 112 });
+  for (const draw of twoDrafts) {
+    const phone = drawColumns(twoDrafts, draw, false, undefined, true);
+    assert.deepEqual(phone.map((column) => column.key), [drawNarrow(draw.drawId).main, drawNarrow(draw.drawId).side], 'the phone menu has no other Draw to reveal');
+  }
+  assert.equal(fixedColumns[0]?.pin, 'left');
+  assert.equal(fixedColumns.find((column) => column.key === 'prior')?.hidden, true);
+  assert.equal(fixedColumns.find((column) => column.key === 'suggested')?.className, 'col-rule-before');
+  assert.equal(fixedColumns.filter((column) => !column.hidden).reduce((sum, column) => sum + column.width, 0), 1040);
+  for (const key of ['approved', 'prior', 'draw:d1', 'draw:d2', 'left', 'final', 'difference']) assert.equal(fixedColumns.find((column) => column.key === key)?.width, 98, key);
 });
 
 test('Item grows only at 1000 px and wider', () => {
   const itemWidth = (columns: readonly { key: string; width: number }[]) => columns.find((column) => column.key === 'item')?.width;
   for (const width of [360, 600, 999]) {
-    const fixed = columnsAtWidth(drawColumns, width);
-    const plus = columnsAtWidth(costPlusDrawColumns, width);
+    const fixed = columnsAtWidth(fixedColumns, width);
+    const plus = columnsAtWidth(plusColumns, width);
     assert.equal(fixed.find((column) => column.key === 'item')?.grow, false, `${width} px fixed-price does not grow`);
     assert.equal(plus.find((column) => column.key === 'item')?.grow, false, `${width} px Cost-Plus does not grow`);
-    assert.equal(itemWidth(grownColumns(fixed, 1360)), 104, `${width} px fixed-price Item stays declared`);
-    assert.equal(itemWidth(grownColumns(plus, 1360)), 152, `${width} px Cost-Plus Item stays declared`);
+    assert.equal(itemWidth(grownColumns(fixed, 1360)), 200, `${width} px fixed-price Item stays declared`);
+    assert.equal(itemWidth(grownColumns(plus, 1360)), 200, `${width} px Cost-Plus Item stays declared`);
   }
   for (const width of [1000, 1280, 1920]) {
-    assert.equal(columnsAtWidth(drawColumns, width).find((column) => column.key === 'item')?.grow, true, `${width} px Item grows`);
-    assert.equal(itemWidth(grownColumns(columnsAtWidth(drawColumns, width), 1360)), 716, `${width} px fixed-price Item grows`);
-    assert.equal(itemWidth(grownColumns(columnsAtWidth(costPlusDrawColumns, width), 1360)), 764, `${width} px Cost-Plus Item grows`);
+    assert.equal(columnsAtWidth(fixedColumns, width).find((column) => column.key === 'item')?.grow, true, `${width} px Item grows`);
+    assert.equal(itemWidth(grownColumns(columnsAtWidth(fixedColumns, width), 1360)), 520, `${width} px fixed-price Item grows`);
+    assert.equal(itemWidth(grownColumns(columnsAtWidth(plusColumns, width), 1360)), 568, `${width} px Cost-Plus Item grows`);
   }
 });
 
 test('Draws columns grow Item and only Item', () => {
   const widthOf = (columns: readonly { key: string; width: number }[]) => Object.fromEntries(columns.map((column) => [column.key, column.width]));
-  const fixed = widthOf(drawColumns);
-  const plus = widthOf(costPlusDrawColumns);
-  assert.equal(drawColumns.find((column) => column.key === 'item')?.grow, true);
-  assert.equal(costPlusDrawColumns.find((column) => column.key === 'item')?.grow, true);
-  assert.deepEqual(drawColumns.filter((column) => column.grow).map((column) => column.key), ['item']);
-  assert.deepEqual(costPlusDrawColumns.filter((column) => column.grow).map((column) => column.key), ['item']);
+  const fixed = widthOf(fixedColumns);
+  const plus = widthOf(plusColumns);
+  assert.equal(fixedColumns.find((column) => column.key === 'item')?.grow, true);
+  assert.equal(plusColumns.find((column) => column.key === 'item')?.grow, true);
+  assert.deepEqual(fixedColumns.filter((column) => column.grow).map((column) => column.key), ['item']);
+  assert.deepEqual(plusColumns.filter((column) => column.grow).map((column) => column.key), ['item']);
   const rooms = [
-    [748, 104, 152],
-    [752, 108, 156],
-    [880, 236, 284],
-    [1360, 716, 764],
+    [748, 200, 200],
+    [752, 200, 200],
+    [880, 200, 200],
+    [1040, 200, 248],
+    [1044, 204, 252],
+    [1160, 320, 368],
+    [1172, 332, 380],
+    [1360, 520, 568],
   ] as const;
   for (const [room, item, plusItem] of rooms) {
-    const grown = grownColumns(drawColumns, room);
-    const grownPlus = grownColumns(costPlusDrawColumns, room);
+    const grown = grownColumns(fixedColumns, room);
+    const grownPlus = grownColumns(plusColumns, room);
     assert.equal(grown.find((column) => column.key === 'item')?.width, item, `fixed-price Item at ${room}`);
     assert.equal(grownPlus.find((column) => column.key === 'item')?.width, plusItem, `Cost-Plus Item at ${room}`);
     for (const column of grown) {
@@ -96,6 +113,26 @@ test('Draws columns grow Item and only Item', () => {
       assert.equal(column.width, plus[column.key], `Cost-Plus ${column.key} at ${room}`);
     }
   }
+});
+
+test('a saved view places a new draft after the existing Draw columns at 98 px', () => {
+  const storage = new Map<string, string>();
+  const visit = () => createLayoutVisit(() => ({
+    getItem: (key) => storage.get(key) ?? null,
+    setItem: (key, value) => void storage.set(key, value),
+    removeItem: (key) => void storage.delete(key),
+  }));
+  const original = visit()('draws:test-job', 'wide', fixedColumns, 1040, drawNarrow('d2'));
+  original.save({ columns: fixedColumns.map((column) => column.key === 'draw:d2' ? { ...column, width: 112 } : column) });
+  assert.equal(original.saveView(), true);
+  const book = createDraft({ ...syntheticDrawBook(), draws: twoDrafts }, 'd3');
+  const nextColumns = drawColumns(book.draws, book.draws[2]!, false);
+  const next = visit()('draws:test-job', 'wide', nextColumns, 1040, drawNarrow('d3')).load();
+  assert.deepEqual(next?.columns.slice(2, 5), [
+    { key: 'draw:d1', width: 98 }, { key: 'draw:d2', width: 112 }, { key: 'draw:d3', width: 98 },
+  ]);
+  const phone = visit()('draws:test-job', 'narrow', nextColumns, 360, drawNarrow('d3'));
+  assert.equal(phone.load(), null);
 });
 
 test('Draws sheet: tinted category rows, lines total, Change orders controls and the Contingency rows', () => {
@@ -116,6 +153,7 @@ test('Draws sheet: tinted category rows, lines total, Change orders controls and
     ['band:contingency', 'row-band-category'],
     ['contingency:c1', 'draws-contingency-row'],
     ['contingency-add', 'draws-contingency-add'],
+    ['whole-job', 'row-total'],
   ]);
   const words = sheet.flatMap((row) => (row.kind === 'line' ? [[row.line.lineId, statusWord(row.line.status)]] : []));
   assert.deepEqual(words, [
@@ -133,15 +171,15 @@ test('Draws sheet: tinted category rows, lines total, Change orders controls and
 
 test('Draws sheet: the lines total sums approved, prior, this Draw and left, and this Draw matches the engine', () => {
   const book = fourTones();
-  const { lines, sheet } = sheetFor(book);
+  const { lines, amounts, sheet } = sheetFor(book);
   const total = sheet.find((row) => row.key === 'total');
   assert.ok(total && total.kind === 'total');
   assert.equal(total.label, 'Lines total', 'a Fixed-Price-only job keeps Lines total');
-  assert.deepEqual(total.totals, drawLineTotals(lines));
-  assert.equal(total.totals.thisDrawCents, drawTotals(book, 'd1').fixedPriceCents);
-  assert.equal(total.totals.thisDrawCents, 150_000 + 1_100_000 + 100_000 + 125_000);
+  assert.deepEqual(total.totals, drawLineTotals(lines, amounts));
+  assert.equal(total.totals.amounts.d1, drawTotals(book, 'd1').fixedPriceCents);
+  assert.equal(total.totals.amounts.d1, 150_000 + 1_100_000 + 100_000 + 125_000);
   assert.equal(total.totals.approvedCents, 1_000_000 + 2_400_000 + 300_000 + 450_000 + 150_000);
-  assert.equal(total.totals.leftCents, total.totals.approvedCents - total.totals.priorCents - total.totals.thisDrawCents);
+  assert.equal(total.totals.leftCents, total.totals.approvedCents - total.totals.priorCents! - total.totals.amounts.d1!);
 });
 
 test('Draws sheet: a finished line is closed, and an issued Draw has no add row', () => {
@@ -149,7 +187,8 @@ test('Draws sheet: a finished line is closed, and an issued Draw has no add row'
   const { sheet } = sheetFor(closed);
   assert.equal(sheet.find((row) => row.key === 'line:ln-paint-b')?.className, 'draws-line is-closed');
   const locked = sheetFor(closed, false).sheet;
-  assert.equal(locked.at(-1)?.kind, 'contingency', 'no add row once the Draw cannot change');
+  assert.equal(locked.at(-2)?.kind, 'contingency', 'the Contingency charge is followed directly by the whole-job total');
+  assert.ok(locked.every((row) => row.kind !== 'add' && row.kind !== 'change-order-add'), 'no add row once the Draw cannot change');
 });
 
 test('Cost-Plus uses the accepted estimate, recorded ceiling and remaining capacity separately', () => {
@@ -158,7 +197,7 @@ test('Cost-Plus uses the accepted estimate, recorded ceiling and remaining capac
   Object.assign(foundation, { pricing: 'cost_plus', markupBps: 1000, manualCostCents: 5 });
   const mixed = run(book, { type: 'create_draft', drawId: 'd1' },
     { type: 'set_line_amount', drawId: 'd1', lineId: foundation.lineId, currentCents: 6 });
-  const { lines, sheet } = sheetFor(mixed);
+  const { lines, amounts, sheet } = sheetFor(mixed);
   const row = lines.find((line) => line.lineId === foundation.lineId)!;
   assert.equal(row.approvedCents, foundation.approvedCents);
   assert.equal(lineLimitCell(row, false), 0);
@@ -167,9 +206,9 @@ test('Cost-Plus uses the accepted estimate, recorded ceiling and remaining capac
   const mixedTotal = sheet.find((item) => item.key === 'total');
   assert.ok(mixedTotal?.kind === 'total');
   assert.equal(mixedTotal.label, 'Fixed-price total', 'Cost-Plus lines sit above this row and are not in its sum');
-  assert.deepEqual(mixedTotal.totals, drawLineTotals(lines.filter((line) => line.pricing !== 'cost_plus')));
+  assert.deepEqual(mixedTotal.totals, drawLineTotals(lines.filter((line) => line.pricing !== 'cost_plus'), amounts));
   assert.deepEqual(row.status, { label: 'At target', tone: 'gray' });
-  assert.deepEqual(costPlusDrawColumns.map((column) => column.title), ['Item', 'Estimate', 'Prior', 'This Draw', 'Billable', 'Done', 'Suggested', 'Status']);
+  assert.deepEqual(plusColumns.map((column) => column.title), ['Estimate line', 'Estimate', 'Draft', 'Draft', 'Prior', 'Billable', 'Final', 'Difference', 'Done', 'Suggested', 'Status']);
 
   mixed.pricing = 'cost_plus';
   for (const item of mixed.lines) item.pricing = 'cost_plus';
@@ -182,6 +221,9 @@ test('Cost-Plus uses the accepted estimate, recorded ceiling and remaining capac
   assert.ok(wholeTotal?.kind === 'total');
   assert.equal(wholeTotal.label, 'Lines total', 'a job whose every line is Cost-Plus keeps Lines total');
   assert.equal(wholeTotal.totals.billableCents, null);
+  const jobTotal = whole.sheet.at(-1);
+  assert.ok(jobTotal?.kind === 'total' && jobTotal.key === 'whole-job');
+  assert.equal(jobTotal.totals.leftCents, null, 'a missing ceiling is not a zero contribution to the job total');
 });
 
 test('approved and draft change orders sit between bid lines and Contingency with their own totals', () => {
@@ -199,7 +241,7 @@ test('approved and draft change orders sit between bid lines and Contingency wit
   const { sheet } = sheetFor(book);
   assert.deepEqual(sheet.slice(8).map((row) => row.key), [
     'total', 'band:change-orders', 'line:co-approved', 'line:co-draft', 'change-orders-add',
-    'change-orders-total', 'band:contingency', 'contingency:c1', 'contingency-add',
+    'change-orders-total', 'band:contingency', 'contingency:c1', 'contingency-add', 'whole-job',
   ]);
   const approved = sheet.find((row) => row.key === 'line:co-approved');
   assert.ok(approved?.kind === 'line');
@@ -210,13 +252,85 @@ test('approved and draft change orders sit between bid lines and Contingency wit
   assert.equal(draft.className, 'draws-line');
   const ordersTotal = sheet.find((row) => row.key === 'change-orders-total');
   assert.ok(ordersTotal?.kind === 'total');
-  assert.deepEqual(ordersTotal.totals, { approvedCents: 10_000, priorCents: 3_000, thisDrawCents: 2_000, leftCents: 5_000 });
+  assert.deepEqual(ordersTotal.totals, { approvedCents: 10_000, priorCents: 3_000, amounts: { earlier: 3_000, d1: 2_000 }, leftCents: 5_000, finalCents: 10_000, differenceCents: 0 });
   const linesTotal = sheet.find((row) => row.key === 'total');
   assert.ok(linesTotal?.kind === 'total');
-  assert.deepEqual(linesTotal.totals, { approvedCents: 4_300_000, priorCents: 0, thisDrawCents: 1_475_000, leftCents: 2_825_000 });
+  assert.deepEqual(linesTotal.totals, { approvedCents: 4_300_000, priorCents: 0, amounts: { earlier: 0, d1: 1_475_000 }, leftCents: 2_825_000, finalCents: 4_300_000, differenceCents: 0 });
   assert.deepEqual(drawTotals(book, 'd1').charges, [
     { kind: 'fixed-price', amountCents: 1_475_000 },
     { kind: 'change-orders', amountCents: 2_000 },
     { kind: 'contingency', amountCents: 20_000 },
   ]);
+});
+
+test('every Draw column agrees with its packet and the whole-job row includes attributed charges once', () => {
+  const base = syntheticDrawBook();
+  Object.assign(base.lines[0]!, { pricing: 'cost_plus', manualCostCents: 1_500_000 });
+  const booked = run(
+    base,
+    { type: 'add_change_order', changeOrder: { changeOrderId: 'co-1', description: 'Synthetic added scope', amountCents: 10_000, attributedLineId: 'ln-foundation' } },
+    { type: 'approve_change_order', changeOrderId: 'co-1', approvedBy: 'Synthetic Customer', approvedOn: '2026-11-30' },
+    { type: 'create_draft', drawId: 'earlier' },
+    { type: 'set_tax_rate', drawId: 'earlier', taxRateBps: 800 },
+    { type: 'set_line_amount', drawId: 'earlier', lineId: 'ln-foundation', currentCents: 1_200_000 },
+    { type: 'set_line_amount', drawId: 'earlier', lineId: 'co-1', currentCents: 2_000 },
+    { type: 'add_contingency_row', drawId: 'earlier', row: { rowId: 'c1', description: 'Extra footing', amountCents: 20_000, attributedLineId: 'ln-foundation', costCode: null } },
+    { type: 'issue_draw', drawId: 'earlier' },
+    { type: 'create_draft', drawId: 'second' },
+    { type: 'set_tax_rate', drawId: 'second', taxRateBps: 800 },
+    { type: 'set_line_amount', drawId: 'second', lineId: 'ln-walls', currentCents: 81_000 },
+    { type: 'issue_draw', drawId: 'second' },
+    { type: 'create_draft', drawId: 'd1' },
+    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 800 },
+    { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 119_000 },
+    { type: 'add_contingency_row', drawId: 'd1', row: { rowId: 'c2', description: 'Other footing', amountCents: 8_000, attributedLineId: 'ln-foundation', costCode: null } },
+    { type: 'mark_draw_final', drawId: 'd1', final: true },
+  );
+  const { amounts, lines, sheet } = sheetFor(booked);
+  const total = sheet.at(-1);
+  assert.ok(total?.kind === 'total' && total.key === 'whole-job');
+  assert.deepEqual(drawJobSummary(booked), { contractCents: 4_310_000, billedCents: 1_283_000, leftCents: 3_027_000 });
+  const { amounts: columnTotals, ...jobFigures } = total.totals;
+  assert.deepEqual(jobFigures, {
+    approvedCents: 4_310_000, finalCents: 4_538_000, differenceCents: 228_000, leftCents: 3_708_000,
+  });
+  const foundation = lines.find((line) => line.lineId === 'ln-foundation')!;
+  assert.deepEqual(lineFinish(foundation), { finalCents: 1_200_000, differenceCents: 200_000 });
+  assert.deepEqual(lineFinish(lines.find((line) => line.lineId === 'co-1')!), { finalCents: 10_000, differenceCents: 0 });
+  assert.deepEqual(lineFinish(lines.find((line) => line.lineId === 'ln-walls')!), { finalCents: 2_400_000, differenceCents: 0 });
+  const charges = sheet.filter((row) => row.kind === 'contingency');
+  assert.deepEqual(charges.map(({ drawId, key, row }) => [drawId, key, row.amountCents]), [['earlier', 'contingency:c1', 20_000], ['d1', 'contingency:c2', 8_000]]);
+
+  for (const draw of booked.draws) {
+    const packet = draw.status === 'issued' ? reprintPacket(booked, draw.drawId) : buildDraftPacketPreview(booked, draw.drawId);
+    assert.equal(columnTotals[draw.drawId], drawTotals(booked, draw.drawId).subtotalCents);
+    assert.equal(columnTotals[draw.drawId], packet.totals.subtotalCents);
+    const column = amounts.get(draw.drawId)!;
+    for (const line of packet.groups.flatMap((group) => group.lines)) assert.equal(column.lines.get(line.lineId) ?? 0, line.currentCents);
+    if (packet.schema === 'draw-packet/v2') {
+      for (const line of packet.costPlus ?? []) assert.equal(column.lines.get(line.lineId) ?? 0, line.currentCents);
+      for (const order of packet.changeOrders) assert.equal(column.lines.get(order.changeOrderId) ?? 0, order.currentCents);
+    }
+    assert.deepEqual(charges.filter(({ drawId }) => drawId === draw.drawId).map(({ row }) => row.amountCents), packet.contingency.rows.map((row) => row.amountCents));
+  }
+  assert.deepEqual(columnTotals, { earlier: 1_222_000, second: 81_000, d1: 127_000 });
+
+  const [earlier, second, draft] = booked.draws;
+  assert.deepEqual(editableDrawLineColumns(earlier!, false), []);
+  assert.deepEqual(editableDrawLineColumns(draft!, false), ['draw:d1', 'percent']);
+  assert.deepEqual(editableDrawLineColumns(draft!, true), ['draw:d1']);
+  const invoices = { second: { number: 'INV-0002', status: 'void' as const, invoiceId: 'synthetic', replacedByNumber: null } };
+  const columns = drawColumns(sheetDraws(booked), earlier!, false, invoices);
+  assert.deepEqual(columns.filter((column) => column.key.startsWith('draw:')).map(({ key, title, subtitle }) => [key, title, subtitle]), [
+    ['draw:earlier', 'Draw 1', 'Issued'], ['draw:second', 'Draw 2', 'Void · INV-0002'], ['draw:d1', 'Draft', 'Final · Draft'],
+  ]);
+  assert.match(columns.find((column) => column.key === 'draw:earlier')!.className!, /is-selected-draw/);
+  assert.match(columns.find((column) => column.key === 'draw:second')!.className!, /is-later-draw/);
+  const reopened = { ...second!, issue: null, status: 'draft' as const, priorIssues: [{ invoiceId: 'synthetic', drawNumber: 2, issueDate: '2026-11-30', requestId: 'synthetic' }] };
+  assert.deepEqual(sheetDraws({ ...booked, draws: [draft!, reopened, earlier!] }).map((draw) => draw.drawId), ['earlier', 'second', 'd1']);
+
+  const edited = run(booked, { type: 'rename_line', lineId: 'ln-foundation', label: 'Synthetic renamed line' },
+    { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 101_000 });
+  assert.deepEqual(sheetFor(edited).amounts.get('earlier'), amounts.get('earlier'));
+  assert.deepEqual(reprintPacket(edited, 'earlier'), reprintPacket(booked, 'earlier'));
 });

@@ -2,8 +2,8 @@
  * Draws. The sheet is the shared grid (src/design/sheet.css), the header is the shell's one line and the Draw
  * Helper is the shell's helper pane (src/design/ui.css). What is left here: the page width, the sheet's few Draws
  * rules, the alert strips under the header, the issue box under the sheet, vendor bills and the Draw packet.
- * Screen rules are scoped under .draws-screen, so nothing here reaches another screen. The one rule outside it
- * lifts this page's width cap.
+ * Screen rules are scoped under .draws-screen. The page width and Draws header facts use their own hooks in
+ * the shared shell.
  */
 
 /* The page's full width beside the sidebar, with the shell's 16 px gutter, as Estimate. */
@@ -68,17 +68,55 @@
 
 /* ----------------------------------------------------------------- sheet */
 
-/* Nine columns beside the helper pane at 1280 px: this sheet's cells keep 4 px a side (draws-sheet.ts). */
+/* The Draw columns leave room for the amount within their 98 px width. */
 .draws-screen .sheet-grid [data-grid-host] .tabulator-row .tabulator-cell,
 .draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-header .tabulator-col .tabulator-col-content {
   padding-left: var(--base-size-4);
   padding-right: var(--base-size-4);
 }
 
-/* The helper's columns, Suggested and Status, stand apart behind a heavier rule. */
-.draws-screen .sheet-grid [data-grid-host] .tabulator-row:not(.row-band-category):not(.row-message) .tabulator-cell.dg-col-suggested,
-.draws-screen .sheet-grid [data-grid-host] .tabulator-col.dg-col-suggested {
-  border-left: var(--base-size-2) solid var(--borderColor-default);
+.draws-screen .sheet-grid [data-grid-host] .row-band-category .col-rule-before,
+.draws-screen .sheet-grid [data-grid-host] .row-message .col-rule-before {
+  border-left-color: transparent;
+}
+
+.draws-head-facts {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--base-size-4) var(--base-size-8);
+  white-space: nowrap;
+}
+
+@media (min-width: 601px) {
+  .view-meta:has(> .draws-head-facts) > span:first-child:not(.draws-head-facts),
+  .view-meta:has(> .draws-head-facts) > .view-select {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .view-meta:has(> .draws-head-facts) > span:first-child:not(.draws-head-facts) { flex-shrink: 3; }
+}
+
+.draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-header .draw-amount-column .tabulator-col-title {
+  cursor: pointer;
+  text-align: right;
+}
+
+.draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-header .is-selected-draw {
+  background: var(--bgColor-accent-muted);
+  color: var(--fgColor-accent);
+}
+
+.draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-row:not(.row-band-category):not(.row-message) .is-selected-draw {
+  --draw-selection-tint: color-mix(in srgb, var(--fgColor-accent) 11%, transparent);
+  background: linear-gradient(var(--draw-selection-tint), var(--draw-selection-tint)), linear-gradient(var(--tone-fill, transparent), var(--tone-fill, transparent)), var(--bgColor-default);
+}
+
+.draws-screen .sheet-grid [data-grid-host] .is-later-draw,
+.draws-screen .sheet-grid .draw-zero {
+  color: var(--fgColor-muted);
 }
 
 .draws-screen .sheet-grid .draws-done { justify-content: center; }

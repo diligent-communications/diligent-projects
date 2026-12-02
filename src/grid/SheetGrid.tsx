@@ -195,12 +195,14 @@ function within<T>(promise: Promise<T>, limit: number): Promise<T | 'late'> {
   return Promise.race([promise, late]).finally(() => window.clearTimeout(timer));
 }
 
-export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, empty, toolbarActions, onFocusRow, onEscape }: {
+export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, empty, toolbarActions, onFocusRow, onEscape, onPressHeading }: {
   table: string;
   /** The view's name, independent of the pinned grid's table. */
   view?: string;
   label: string;
   columns: readonly SheetColumn[];
+  /** Pointer presses on a column heading, using its declared key. */
+  onPressHeading?: (columnKey: string) => void;
   narrow: NarrowShape;
   rows: readonly SheetRow[];
   rowNoun: string;
@@ -523,7 +525,12 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
 
   const gridTools = state === 'failed' ? null : <div className="sheet-tools" data-grid-toolbar="" />;
   return (
-    <div className="sheet-grid" ref={rootRef} data-sheet={table} data-sheet-state={state}>
+    <div className="sheet-grid" ref={rootRef} data-sheet={table} data-sheet-state={state} onClick={onPressHeading ? (event) => {
+      if (event.detail === 0 || !(event.target instanceof Element)) return;
+      const heading = event.target.closest('.tabulator-col-content')?.closest('.tabulator-col[tabulator-field]');
+      const field = heading?.getAttribute('tabulator-field');
+      if (field?.startsWith('_b_')) onPressHeading(field.slice(3));
+    } : undefined}>
       {toolbarActions ? <SheetBar>{toolbarActions}{gridTools}</SheetBar> : gridTools}
       {state === 'failed' ? (
         <>
