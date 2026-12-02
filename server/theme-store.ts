@@ -5,6 +5,7 @@ import type { WriteMeta } from '../src/jobs/revision.ts';
 import { themePresets } from '../src/theme/presets.js';
 import { defaultChoice, inspectTheme, themeModes, validateTheme,
   type SavedTheme, type ThemeInspection, type ThemeList, type ThemeMode } from '../src/theme/theme.js';
+import { themeValues } from '../src/theme/values.js';
 import { OperationFailure } from './catalog.ts';
 
 type Choice = { mode: ThemeMode; theme: string };
@@ -106,11 +107,11 @@ export function createThemeStore(directory: string) {
       if (starter) {
         const { name, light, dark } = starter;
         const theme = { kind: 'diligent.theme', schema: 1, id, name, startedFrom: id, light, dark } as const;
-        return { revision, kind: 'starter', theme, ...inspectTheme(theme) };
+        return { revision, kind: 'starter', theme, ...inspectTheme(theme, themeValues) };
       }
       const theme = customThemes.find((entry) => entry.id === id);
       if (!theme) unknownTheme();
-      return { revision, kind: 'custom', theme, ...inspectTheme(theme) };
+      return { revision, kind: 'custom', theme, ...inspectTheme(theme, themeValues) };
     },
     choose(change: Write & { mode: ThemeMode; theme?: string }, meta: WriteMeta) {
       return write(change, meta, (data) => {
@@ -124,7 +125,7 @@ export function createThemeStore(directory: string) {
       return write(change, meta, (data) => {
         const suppliedId = change.theme.id;
         const index = typeof suppliedId === 'string' ? editableIndex(data, suppliedId) : undefined;
-        const validated = validateTheme(change.theme);
+        const validated = validateTheme(change.theme, { values: themeValues, presets: themePresets });
         if (!validated.ok) throw new OperationFailure(validated.code, validated.message, validated.details);
         const { theme, colours, warnings } = validated;
         let id = theme.id;

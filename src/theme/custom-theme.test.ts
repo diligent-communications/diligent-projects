@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { themePresets } from './presets.js';
 import { themeFileLimit, validateTheme, type ThemeFile } from './theme.js';
+import { themeValues } from './values.js';
 
 const gruvbox = themePresets.find(({ id }) => id === 'gruvbox')!;
 const workshop = { kind: 'diligent.theme', schema: 1, name: 'Workshop', startedFrom: 'gruvbox',
   light: gruvbox.light, dark: gruvbox.dark,
 } satisfies ThemeFile;
+const validate = (file: unknown) => validateTheme(file, { values: themeValues, presets: themePresets });
 
 test('the shared theme validator gives the rule and path for each invalid part', () => {
   for (const [file, rule, path] of [
@@ -32,13 +34,13 @@ test('the shared theme validator gives the rule and path for each invalid part',
     [{ ...workshop, light: { ...workshop.light, set: { 'status-visible': '#ffffff' } } }, 'unknown_value', '$.light.set.status-visible'],
     [{ ...workshop, light: { ...workshop.light, set: { text: 'red' } } }, 'set_colour', '$.light.set.text'],
   ] as const) {
-    const result = validateTheme(file);
+    const result = validate(file);
     assert.ok(!result.ok, path);
     assert.equal(result.code, 'invalid_theme', path);
     assert.deepEqual(result.details, { rule, path });
   }
 
-  const result = validateTheme({ ...workshop, name: '  Workshop  ', id: 'An ID the store must check',
+  const result = validate({ ...workshop, name: '  Workshop  ', id: 'An ID the store must check',
     light: { seeds: { ...workshop.light.seeds, window: '#FBF1C7' }, set: { sidebar: '#EFE0B0', shadow: '#ABABAB00' } },
     dark: { seeds: workshop.dark.seeds },
   });
@@ -56,12 +58,12 @@ test('money families check each resolved text, tint and edge, and hue distances 
     ['money-yellow-tint', '#ff440080', 16, [30, 65]],
     ['money-red-edge', '#888888', null, [340, 15]],
   ] as const) {
-    const result = validateTheme({ ...workshop, dark: { ...workshop.dark, set: { [value]: colour } } });
+    const result = validate({ ...workshop, dark: { ...workshop.dark, set: { [value]: colour } } });
     assert.ok(!result.ok);
     assert.equal(result.code, 'money_colour_outside_family');
     assert.deepEqual(result.details, { value, form: 'dark', hue, range });
   }
-  const result = validateTheme({ ...workshop, light: { ...workshop.light, set: {
+  const result = validate({ ...workshop, light: { ...workshop.light, set: {
     'money-green-text': '#487600', 'money-yellow-text': '#996100', 'money-red-text': '#992600',
   } } });
   assert.ok(result.ok);
@@ -70,7 +72,7 @@ test('money families check each resolved text, tint and edge, and hue distances 
   assert.deepEqual(distances.map(({ form, pair, least }) => [form, pair, least]), [
     ['light', 'yellow and red money hues', 25],
   ]);
-  const nearby = validateTheme({ ...workshop, light: { ...workshop.light, set: {
+  const nearby = validate({ ...workshop, light: { ...workshop.light, set: {
     'money-green-text': '#487600', 'money-yellow-text': '#998100',
   } } });
   assert.ok(nearby.ok);

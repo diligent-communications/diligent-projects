@@ -1,6 +1,3 @@
-import { themePresets } from './presets.js';
-import { themeSchema, themeValues } from './values.js';
-
 export const themeKey = 'diligent.theme.v1';
 export const themeFileLimit = 64 * 1024;
 export const customThemeId = /^theme_[0-9a-f]{12}$/;
@@ -214,14 +211,14 @@ export function checkPalette(values) {
 }
 
 const seedNames = ['window', 'sidebar', 'raised', 'border', 'text', 'muted', 'accent', 'green', 'yellow', 'red'];
-const labels = new Map(themeValues.map(({ name, label }) => [name, label]));
 const forms = ['light', 'dark'];
 const sixDigits = /^#[0-9a-f]{6}$/i;
 const sixOrEightDigits = /^#[0-9a-f]{6}(?:[0-9a-f]{2})?$/i;
 const round = (value) => Math.round(value * 100) / 100;
 
 /** Return the final colours and all advisory checks in the saved-theme response format. */
-export function inspectTheme(theme) {
+export function inspectTheme(theme, valuesRegistry) {
+  const labels = new Map(valuesRegistry.map(({ name, label }) => [name, label]));
   const colours = {};
   const warnings = [];
   for (const form of forms) {
@@ -255,7 +252,7 @@ function unexpected(object, names, path) {
 }
 
 /** Validate and normalize an untrusted theme file. ID ownership is decided by the caller. */
-export function validateTheme(file) {
+export function validateTheme(file, { values, presets }) {
   if (!isObject(file)) return invalid('object', '$', 'A theme must be a JSON object.');
   if (new TextEncoder().encode(JSON.stringify(file)).length > themeFileLimit) {
     return invalid('size', '$', 'A theme must be at most 64 KB as JSON.');
@@ -263,7 +260,7 @@ export function validateTheme(file) {
   const extra = unexpected(file, ['kind', 'schema', 'id', 'name', 'startedFrom', ...forms], '$');
   if (extra) return extra;
   if (file.kind !== 'diligent.theme') return invalid('kind', '$.kind', 'The kind must be diligent.theme.');
-  if (file.schema !== themeSchema) return invalid('schema', '$.schema', 'This app does not know this theme schema.');
+  if (file.schema !== 1) return invalid('schema', '$.schema', 'This app does not know this theme schema.');
   const name = typeof file.name === 'string' ? file.name.trim() : '';
   if (!name || [...name].length > 64 || /[\r\n\u0085\u2028\u2029]/.test(name)) {
     return invalid('name', '$.name', 'Use a name of 1 to 64 characters on one line.');
@@ -271,7 +268,7 @@ export function validateTheme(file) {
   if (Object.hasOwn(file, 'id') && typeof file.id !== 'string') {
     return invalid('id', '$.id', 'The theme ID must be text.');
   }
-  if (Object.hasOwn(file, 'startedFrom') && !themePresets.some(({ id }) => id === file.startedFrom)) {
+  if (Object.hasOwn(file, 'startedFrom') && !presets.some(({ id }) => id === file.startedFrom)) {
     return invalid('started_from', '$.startedFrom', 'The starting theme must be one of the eight starters.');
   }
   const theme = { kind: file.kind, schema: file.schema, name,
@@ -298,7 +295,7 @@ export function validateTheme(file) {
     if (Object.hasOwn(palette, 'set')) {
       if (!isObject(palette.set)) return invalid('set', path + '.set', 'Set must be an object of theme colours.');
       for (const [key, value] of Object.entries(palette.set)) {
-        if (!labels.has(key)) return invalid('unknown_value', path + '.set.' + key, 'This is not a theme value.');
+        if (!values.some(({ name }) => name === key)) return invalid('unknown_value', path + '.set.' + key, 'This is not a theme value.');
         if (typeof value !== 'string' || !sixOrEightDigits.test(value)) {
           return invalid('set_colour', path + '.set.' + key, 'A theme value must be a six- or eight-digit hex colour.');
         }
@@ -307,7 +304,7 @@ export function validateTheme(file) {
     }
     theme[form] = { seeds, ...(Object.hasOwn(palette, 'set') ? { set } : {}) };
   }
-  const inspected = inspectTheme(theme);
+  const inspected = inspectTheme(theme, values);
   for (const form of forms) {
     for (const [family, range] of Object.entries(moneyRanges)) {
       for (const role of ['text', 'tint', 'edge']) {
@@ -315,7 +312,7 @@ export function validateTheme(file) {
         const { hue, saturation } = hsl(inspected.colours[form][value]);
         if (!saturation || !hueInRange(hue, range)) {
           return { ok: false, code: 'money_colour_outside_family', details: { value, form, hue: saturation ? round(hue) : null, range },
-            message: `${labels.get(value)} in the ${form} form must stay in the ${family} colour family.` };
+            message: `${values.find(({ name }) => name === value)?.label ?? value} in the ${form} form must stay in the ${family} colour family.` };
         }
       }
     }

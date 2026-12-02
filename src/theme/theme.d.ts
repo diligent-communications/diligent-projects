@@ -13,6 +13,7 @@ export type ThemeFile = { kind: 'diligent.theme'; schema: 1; id?: string; name: 
 export type SavedTheme = ThemeFile & { id: string };
 export type ThemeNotice = { form: ThemeForm; check: 'contrast' | 'hue_distance'; pair: string; ratio: number; least: number; message: string };
 export type ThemeInspection = { colours: Record<ThemeForm, ThemeValues>; warnings: ThemeNotice[] };
+type ValuesRegistry = readonly { name: string; label: string }[];
 export type ThemeList = {
   revision: number;
   choice: Pick<ThemeChoice, 'mode' | 'theme'>;
@@ -38,8 +39,8 @@ export function writeTheme(storage: ThemeStorage, choice: ThemeChoice): void;
 export function themeForm(mode: ThemeMode, device: Pick<MediaQueryList, 'matches'>): ThemeForm;
 export function resolvePalette(palette: ThemePalette, form: ThemeForm): ThemeValues;
 export function checkPalette(values: ThemeValues): ThemeWarning[];
-export function inspectTheme(theme: Pick<ThemeFile, ThemeForm>): ThemeInspection;
-export function validateTheme(file: unknown): ThemeValidation;
+export function inspectTheme(theme: Pick<ThemeFile, ThemeForm>, values: ValuesRegistry): ThemeInspection;
+export function validateTheme(file: unknown, registry: { values: ValuesRegistry; presets: readonly { id: string }[] }): ThemeValidation;
 export function applyMode(document: Pick<Document, 'documentElement'>, mode: ThemeMode): void;
 export function applyValues(document: Pick<Document, 'documentElement'>, values?: ThemeValues): void;
 export function watchDevice(device: Pick<MediaQueryList, 'addEventListener' | 'removeEventListener'>, update: () => void): () => void;

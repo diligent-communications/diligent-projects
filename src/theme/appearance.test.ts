@@ -12,6 +12,7 @@ import { createAppearance, type AppearanceState } from './appearance.ts';
 import { themePresets } from './presets.js';
 import { applyMode, applyValues, readTheme, resolvePalette, themeForm, themeKey, themeModes, validateTheme, writeTheme,
   type SavedTheme, type ThemeChoice, type ThemeList } from './theme.js';
+import { themeValues } from './values.js';
 
 function page(raw: string | null = null, dark = false, search = '', blocked = false) {
   const values = new Map<string, string>();
@@ -371,7 +372,7 @@ test('Draws renders the status word with transparent money tints in a valid cust
   const { StatusWord } = await vite.ssrLoadModule('/src/draws/DrawHelperPanel.tsx') as typeof import('../draws/DrawHelperPanel.tsx');
   const clearTints = { 'money-green-tint': '#407b5800', 'money-yellow-tint': '#a5761400', 'money-red-tint': '#9d000600' };
   const valid = validateTheme({ ...workshop, light: { ...workshop.light, set: { ...workshop.light.set, ...clearTints } },
-    dark: { ...workshop.dark, set: { ...workshop.dark.set, ...clearTints } } });
+    dark: { ...workshop.dark, set: { ...workshop.dark.set, ...clearTints } } }, { values: themeValues, presets: themePresets });
   assert.ok(valid.ok);
   const fake = page(copy('light', { theme: workshop.id, ...valid.colours }));
   bootIn(fake);

@@ -105,7 +105,7 @@ test('the catalog lists every operation once, with its CLI command, MCP tool, HT
     const required = (entry.inputSchema as { required: string[] }).required;
     // A job-scoped revisioned write leads with jobId, baseRevision and requestId. Billing records are not per job:
     // each Billing write leads with its own record ID (none for settings), then baseRevision and requestId.
-    if (entry.revisioned && (entry.name.startsWith('documents.') || entry.name === 'theme.choose')) {
+    if (entry.revisioned && (entry.name.startsWith('documents.') || entry.name.startsWith('theme.'))) {
       assert.deepEqual(required.slice(0, 2), ['baseRevision', 'requestId'], entry.name);
       assert.ok(!required.includes('jobId'), entry.name);
     } else if (entry.revisioned && entry.name.startsWith('billing.')) {
