@@ -3,6 +3,7 @@ import { starterTemplate as template } from '../estimate/templates';
 import {
   calculationText,
   estimateRows,
+  estimateTotalLabel,
   EstimateInputError,
   formatCents,
   formatMarkup,
@@ -49,16 +50,26 @@ export function EstimateHeaderFacts({ draft, locked, onChange }: {
   onChange: (recipe: (draft: EstimateDraft) => EstimateDraft) => void;
 }) {
   const { defaultMarkupBps, taxRateBps, items } = readEstimateDraft(draft);
+  const { amounts, incompleteCount } = estimateTotalLabel(estimateRows(template, draft));
+  const figures = [
+    ['Cost', amounts.costCents],
+    ['After markup', amounts.afterMarkupCents],
+    ['Tax', amounts.taxCents],
+    ['Total', amounts.totalCents],
+  ] as const;
   const markupLabel = `Markup ${new Intl.NumberFormat('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 2 }).format(defaultMarkupBps / 100)}%`;
   return <>
     <EstimatePercentFact label={markupLabel} inputLabel="Default markup" bps={defaultMarkupBps} locked={locked} saveValue={(value) => {
       if (value === null) throw new EstimateInputError('Enter a default markup, including 0.');
       onChange((current) => applyEstimateEdit(current, { kind: 'defaultMarkup', value }));
     }} />
-    <EstimatePercentFact label={taxRateBps === null ? 'Tax not set' : `Tax ${formatMarkup(taxRateBps)}`}
+    <EstimatePercentFact label={taxRateBps === null ? 'Tax rate not set' : `Tax ${formatMarkup(taxRateBps)}`}
       inputLabel="Tax rate" bps={taxRateBps} locked={locked}
       saveValue={(value) => onChange((current) => applyEstimateEdit(current, { kind: 'taxRate', value }))} />
-    <span>{items.length} {items.length === 1 ? 'item' : 'items'}</span>
+    <span className="estimate-item-count">{items.length} {items.length === 1 ? 'item' : 'items'}</span>
+    <span className="estimate-head-figures head-figure" role="group" aria-label={incompleteCount ? 'Partial estimate amounts' : 'Estimate amounts'}>
+      {figures.map(([label, cents]) => <span key={label}>{label} <strong className="money">{formatCents(cents)}</strong></span>)}
+    </span>
   </>;
 }
 
@@ -764,7 +775,7 @@ export function EstimateScreen({
                   if (narrow) { openPane(row); return; }
                   setCategoryEditor(row.key);
                   setFocusRequest({ key: row.key, column: amountLocked ? 'item' : 'code' });
-                }}>{title}</button>
+                }}>{title}{row.partial && row.totalCents !== null ? ' (partial)' : ''}</button>
               {narrow && !amountLocked ? <button type="button" className="button" onClick={() => addItemIn(row.categoryId)}>Add item</button> : null}
             </div>,
           ...(!narrow ? { item: editing || errors || menuOpen ? <div className="cell cell-main estimate-category-editor"
@@ -774,7 +785,7 @@ export function EstimateScreen({
             {editing ? editField(row, 'item', `${row.name} name`, row.name) : null}
             {fieldMessage(row.key, 'code')}{fieldMessage(row.key, 'item')}{rowActions(row, 'sheet')}
           </div> : undefined } : {}),
-          [totalColumn]: <div className="cell cell-money estimate-band-total">{money(row.chargeCents)}</div>,
+          [totalColumn]: <div className="cell cell-money estimate-band-total">{money(row.totalCents)}</div>,
           helper: !narrow ? <div className="cell estimate-menu-cell">{menuButton(row, 'sheet')}</div> : undefined,
         },
         fallback: <strong>{title}</strong>,
@@ -796,8 +807,9 @@ export function EstimateScreen({
       const { itemId } = row;
       const lineLabel = `${row.lineCount} ${row.lineCount === 1 ? 'line' : 'lines'}`;
       const code = row.code && <span className="estimate-code">{row.code}</span>;
-      const total = row.pricePending ? <span className="status-text tone-yellow">Price pending</span> : money(row.chargeCents);
-      const status = <span className={row.manualCount ? 'status-text tone-red' : 'helper-word'}>{row.helperLabel}</span>;
+      const total = row.pricePending && row.totalCents === null ? <span className="status-text tone-yellow">Price pending</span> : money(row.totalCents);
+      const partial = row.pricePending && row.totalCents !== null;
+      const status = <span className={row.manualCount ? 'status-text tone-red' : 'helper-word'}>{partial ? 'Partial' : row.helperLabel}</span>;
       const nameField = editField(row, 'item', `${row.name} name`, row.name);
       const messages = [fieldMessage(row.key, 'code'), fieldMessage(row.key, 'item'), fieldMessage(row.key, 'tax'), rowActions(row, 'sheet')];
       return {
@@ -812,7 +824,7 @@ export function EstimateScreen({
               {narrow ? <button type="button" className="row-title row-open" data-estimate-row-focus="" onClick={() => openPane(row)}>{row.name}</button>
                 : nameField}
             </div>
-            <span className="row-narrow">{narrow && code ? <>{code} · </> : null}{lineLabel}{row.manualCount > 0 && <> · {status}</>}</span>
+            <span className="row-narrow">{narrow && code ? <>{code} · </> : null}{lineLabel}{(partial || row.manualCount > 0) && <> · {status}</>}</span>
             {messages}
           </div>,
           lines: <div className="cell cell-money">{row.lineCount}</div>,
@@ -826,19 +838,7 @@ export function EstimateScreen({
           [totalColumn]: <div className="cell cell-money cell-side">{total}</div>,
           helper: <div className="cell estimate-menu-cell">{status}{menuButton(row, 'sheet')}</div>,
         },
-        fallback: <><strong>{row.code ? `${row.code} · ` : ''}{row.name}</strong><span>{lineLabel} · {row.helperLabel}</span>{total}</>,
-      };
-    }
-    if (row.kind === 'tax') {
-      return {
-        key: row.key, className: row.className, values: {},
-        cells: {
-          [titleColumn]: <div className="cell cell-main estimate-total-label estimate-tax-label" data-estimate-tax={row.key}>
-            <span className="row-title">{row.label}</span>
-          </div>,
-          [totalColumn]: <div className="cell cell-money cell-side">{money(row.chargeCents)}</div>,
-        },
-        fallback: <><strong>{row.label}</strong>{money(row.chargeCents)}</>,
+        fallback: <><strong>{row.code ? `${row.code} · ` : ''}{row.name}</strong><span>{lineLabel} · {status}</span>{total}</>,
       };
     }
     if (row.kind === 'total') {
@@ -848,16 +848,16 @@ export function EstimateScreen({
         values: {},
         cells: {
           [titleColumn]: (
-            <div className="cell cell-main estimate-total-label" data-estimate-total={row.chargeCents ?? 'unknown'} data-estimate-total-label={row.label}>
+            <div className="cell cell-main estimate-total-label" data-estimate-total={row.totalCents ?? 'unknown'} data-estimate-total-label={row.label}>
               <span className="row-title" title={row.label}>{row.label}</span>
               <span className="row-narrow">Cost {row.costCents == null ? '—' : formatCents(row.costCents)}</span>
             </div>
           ),
           cost: <div className="cell cell-money" data-estimate-cost-total={row.costCents ?? 'unknown'}>{money(row.costCents)}</div>,
           markup: <div className="cell cell-money">{money(row.markupCents)}</div>,
-          [totalColumn]: <div className="cell cell-money cell-side">{money(row.chargeCents)}</div>,
+          [totalColumn]: <div className="cell cell-money cell-side">{money(row.totalCents)}</div>,
         },
-        fallback: <><strong>{row.label}</strong><span className="money">{row.chargeCents == null ? '—' : formatCents(row.chargeCents)}</span></>,
+        fallback: <><strong>{row.label}</strong><span className="money">{formatCents(row.totalCents)}</span></>,
       };
     }
     if (row.kind !== 'line') return proposalGridRow(row);
@@ -892,7 +892,7 @@ export function EstimateScreen({
               : nameField}
             <span className="row-narrow">{manualMessage
               ? <span className="cell-flag" data-cell-state={manualError ? 'refused' : 'pending'}><HelperWord overridden={row.overridden} manualLabel="Manual" /></span>
-              : <HelperWord overridden={row.overridden} manualLabel="Manual" />} · {line.unit} · {money(line.projection.chargeBeforeTaxCents, line.projection.chargeStatus)}</span>
+              : <HelperWord overridden={row.overridden} manualLabel="Manual" />} · {line.unit} · {money(line.projection.totalCents, line.projection.chargeStatus)}</span>
             {field.error ? <CellMessage onRevert={() => revertQuantity(line.lineId)}>{field.error}</CellMessage> : null}
             {manualMessage ? <CellMessage onRevert={() => revertManual(line)}>{manualMessage}</CellMessage> : null}
             {editMessages}{actions}
@@ -911,7 +911,7 @@ export function EstimateScreen({
           : editField(row, 'markup', `${line.name} markup`, markup, effectiveMarkup)}</div>,
         tax: <div className="cell estimate-tax-cell"><EstimateTaxTick row={row.key} label={`${line.name} Tax`} checked={line.taxable}
           locked={amountLocked} toggle={() => saveTaxTick(row.key, [line.lineId], !line.taxable)} /></div>,
-        charge: <div className="cell cell-money">{money(line.projection.chargeBeforeTaxCents, line.projection.chargeStatus)}</div>,
+        charge: <div className="cell cell-money">{money(line.projection.totalCents, line.projection.chargeStatus)}</div>,
         helper: (
           <div className="cell estimate-menu-cell">
             {manualMessage
@@ -925,7 +925,7 @@ export function EstimateScreen({
         <>
           <span>{line.name}</span>
           <span className="money">{field.text || '—'} {line.unit}</span>
-          <span className="money">{line.projection.chargeBeforeTaxCents == null ? '—' : formatCents(line.projection.chargeBeforeTaxCents)}</span>
+          <span className="money">{formatCents(line.projection.totalCents)}</span>
         </>
       ),
     };
@@ -1039,7 +1039,10 @@ export function EstimateScreen({
               <div><dt>Lines</dt><dd>{paneItem.lineCount}</dd></div>
               <div><dt>My cost</dt><dd>{money(paneItem.costCents)}</dd></div>
               <div><dt>Markup</dt><dd>{money(paneItem.markupCents)}</dd></div>
-              <div><dt>Total</dt><dd>{paneItem.pricePending ? 'Price pending' : money(paneItem.chargeCents)}</dd></div>
+              <div><dt>Price</dt><dd>{money(paneItem.afterMarkupCents)}</dd></div>
+              <div><dt>Tax</dt><dd>{money(paneItem.taxCents)}</dd></div>
+              <div><dt>{paneItem.pricePending && paneItem.totalCents !== null ? 'Partial total' : 'Total'}</dt>
+                <dd>{paneItem.pricePending && paneItem.totalCents === null ? 'Price pending' : money(paneItem.totalCents)}</dd></div>
             </dl>
             {!amountLocked ? <div className="helper-actions">
               <button type="button" className="button" onClick={() => addLineFor(paneItem.itemId)}>Add line</button>
@@ -1147,9 +1150,11 @@ function EstimateHelper({
           <dd>{formatCents(row.projection.usedCostCents)}</dd>
         </div>
         <div>
-          <dt>Charge before tax</dt>
+          <dt>Price</dt>
           <dd>{row.projection.chargeStatus === 'out_of_range' ? 'Out of range' : formatCents(row.projection.chargeBeforeTaxCents)}</dd>
         </div>
+        <div><dt>Tax</dt><dd>{formatCents(row.projection.taxCents)}</dd></div>
+        <div><dt>Total</dt><dd>{money(row.projection.totalCents, row.projection.chargeStatus)}</dd></div>
       </dl>
       <details className="helper-detail">
         <summary>Detail</summary>

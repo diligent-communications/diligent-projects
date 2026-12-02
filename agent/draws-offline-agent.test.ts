@@ -90,7 +90,8 @@ test('Draws offline run persists, replays as a person and resolves competing CLI
   await cli('job.create', { customerName: 'Synthetic Customer', siteLabel: 'Synthetic Job Site' });
   const started = await cli('estimate.start', { baseRevision: 1, requestId: requestId() });
   const priced = await cli('estimate.set_quantity', { baseRevision: started.revision, requestId: requestId(), lineId: doors, quantity: 3 });
-  const accepted = await cli('estimate.accept', { requestId: requestId(), estimateRevision: priced.revision, contingencyCents: 50_000 });
+  const rated = await cli('estimate.set_tax_rate', { baseRevision: priced.revision, requestId: requestId(), taxRateBps: 0 });
+  const accepted = await cli('estimate.accept', { requestId: requestId(), estimateRevision: rated.revision, contingencyCents: 50_000 });
   await cli('contract.record_signed', { baseRevision: accepted.revision, requestId: requestId(), signedBy: 'Synthetic Customer', signedOn: '2020-01-01' });
   const standing = await readDrawsStanding(jobId, appFetch, storage);
   assert.equal(standing.kind, 'accepted');

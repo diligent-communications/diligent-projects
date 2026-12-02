@@ -116,6 +116,7 @@ async function fixture(t: TestContext) {
     seed('estimate.start', { baseRevision: 1 });
     seed('estimate.set_manual_cost', { baseRevision: 2, lineId, manualCostCents: 20_000 });
     seed('estimate.set_quantity', { baseRevision: 3, lineId: 'exterior-doors', quantity: 1 });
+    seed('estimate.set_tax_rate', { baseRevision: 4, taxRateBps: 0 });
     seed('estimate.accept', { contingencyCents: 100_000 });
   }
   const values = new Map<string, string>();

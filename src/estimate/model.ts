@@ -112,6 +112,8 @@ export type ProjectedLine = {
   proposedCostCents: number | null;
   usedCostCents: number | null;
   chargeBeforeTaxCents: number | null;
+  taxCents: number | null;
+  totalCents: number | null;
   chargeStatus: ChargeStatus;
   taxApplied: false;
 };
@@ -465,7 +467,12 @@ export function formatQuantity(thousandths: StoredQuantity): string {
   return fraction ? digits.slice(0, -3) + '.' + fraction : digits.slice(0, -3);
 }
 
-export function projectLine(line: DraftLine, defaultMarkupBps: number): ProjectedLine {
+export function roundEstimateTaxCents(priceCents: number, taxRateBps: number): number {
+  const product = BigInt(priceCents) * BigInt(taxRateBps);
+  return Number((product + (product < 0n ? -5000n : 5000n)) / 10000n);
+}
+
+export function projectLine(line: DraftLine, defaultMarkupBps: number, taxRateBps: number | null = null): ProjectedLine {
   const { quantityThousandths, unitCostCents, manualCostCents, lineId, link } = line;
   const cost = quantityThousandths === null || unitCostCents === null
     ? null : (BigInt(quantityThousandths) * BigInt(unitCostCents) + 500n) / 1000n;
@@ -474,7 +481,7 @@ export function projectLine(line: DraftLine, defaultMarkupBps: number): Projecte
   const projection: ProjectedLine = {
     lineId, quantityThousandths, link, manualCostCents, proposedCostCents,
     quantityStatus: quantityThousandths === null ? 'missing' : 'present',
-    usedCostCents: null, chargeBeforeTaxCents: null,
+    usedCostCents: null, chargeBeforeTaxCents: null, taxCents: line.taxable === false ? 0 : null, totalCents: null,
     chargeStatus: outOfRange ? 'out_of_range' : 'missing', taxApplied: false,
   };
   if (outOfRange) return projection;
@@ -482,8 +489,9 @@ export function projectLine(line: DraftLine, defaultMarkupBps: number): Projecte
   if (link === 'overridden' && usedCostCents === null) throw new EstimateInputError('overridden_without_manual_cost');
   if (usedCostCents === null) return projection;
   try {
-    const charge = chargeBeforeTaxCents(usedCostCents, effectiveMarkup(line, defaultMarkupBps));
-    return { ...projection, usedCostCents, chargeBeforeTaxCents: charge, chargeStatus: 'ready' };
+    const price = chargeBeforeTaxCents(usedCostCents, effectiveMarkup(line, defaultMarkupBps));
+    const tax = line.taxable === false || taxRateBps === null ? 0 : roundEstimateTaxCents(price, taxRateBps);
+    return { ...projection, usedCostCents, chargeBeforeTaxCents: price, taxCents: tax, totalCents: price + tax, chargeStatus: 'ready' };
   } catch (error) {
     if (error instanceof EstimateInputError && error.code === 'amount_out_of_range') {
       return { ...projection, chargeStatus: 'out_of_range' };
@@ -494,25 +502,20 @@ export function projectLine(line: DraftLine, defaultMarkupBps: number): Projecte
 
 export function assertEstimateAmounts(draft: StructuredEstimate): StructuredEstimate {
   let total = 0;
-  let taxableCents = 0;
   for (const line of draft.lines) {
-    const projection = projectLine(line, draft.defaultMarkupBps);
+    const projection = projectLine(line, draft.defaultMarkupBps, draft.taxRateBps);
     if (projection.chargeStatus === 'out_of_range') {
       throw new EstimateInputError('amount_out_of_range', `line ${line.lineId} amount is outside the range this estimate can store`);
     }
-    total += projection.chargeBeforeTaxCents ?? 0;
-    if (line.taxable) taxableCents += projection.chargeBeforeTaxCents ?? 0;
+    total += projection.totalCents ?? 0;
     if (!Number.isSafeInteger(total)) {
-      throw new EstimateInputError('amount_out_of_range', 'estimate total is outside the range this estimate can store');
+      throw new EstimateInputError('amount_out_of_range', 'estimate total with tax is outside the range this estimate can store');
     }
-  }
-  if (draft.taxRateBps !== null && !Number.isSafeInteger(total + roundEstimateTaxCents(taxableCents, draft.taxRateBps))) {
-    throw new EstimateInputError('amount_out_of_range', 'estimate total with tax is outside the range this estimate can store');
   }
   return draft;
 }
 
-function lineRow(line: TaxableDraftLine, defaultMarkupBps: number): LineTableRow {
+function lineRow(line: TaxableDraftLine, defaultMarkupBps: number, taxRateBps: number | null): LineTableRow {
   return {
     kind: 'line',
     lineId: line.lineId,
@@ -524,7 +527,7 @@ function lineRow(line: TaxableDraftLine, defaultMarkupBps: number): LineTableRow
     markupBps: effectiveMarkup(line, defaultMarkupBps),
     markupSource: line.markupBps === null ? 'default' : 'line',
     taxable: line.taxable,
-    projection: projectLine(line, defaultMarkupBps),
+    projection: projectLine(line, defaultMarkupBps, taxRateBps),
   };
 }
 
@@ -553,27 +556,44 @@ export function estimateRows(_template: EstimateTemplate, draft: EstimateDraft):
     const lines = linesByCategory.get(categoryId);
     if (!lines) continue;
     rows.push({ kind: 'category', categoryId, name });
-    for (const line of lines) rows.push(lineRow(line, estimate.defaultMarkupBps));
+    for (const line of lines) rows.push(lineRow(line, estimate.defaultMarkupBps, estimate.taxRateBps));
   }
   return rows;
 }
 
-export function estimateTotalLabel(rows: EstimateTableRow[]): { cents: number | null; incompleteCount: number; label: string } {
-  let total = 0;
-  let ready = false;
+export type EstimateAmounts = {
+  costCents: number | null;
+  afterMarkupCents: number | null;
+  taxCents: number | null;
+  totalCents: number | null;
+};
+
+export function summarizeEstimate(lines: Iterable<ProjectedLine>) {
+  let amounts: EstimateAmounts = { costCents: null, afterMarkupCents: null, taxCents: null, totalCents: null };
   let incompleteCount = 0;
-  for (const row of rows) {
-    if (row.kind !== 'line') continue;
-    if (row.projection.chargeStatus === 'ready' && row.projection.chargeBeforeTaxCents != null) {
-      total += row.projection.chargeBeforeTaxCents;
-      ready = true;
-    } else {
+  for (const line of lines) {
+    const { usedCostCents, chargeBeforeTaxCents, taxCents, totalCents } = line;
+    if (usedCostCents === null || chargeBeforeTaxCents === null || taxCents === null || totalCents === null) {
       incompleteCount += 1;
+      continue;
     }
+    amounts = {
+      costCents: (amounts.costCents ?? 0) + usedCostCents,
+      afterMarkupCents: (amounts.afterMarkupCents ?? 0) + chargeBeforeTaxCents,
+      taxCents: (amounts.taxCents ?? 0) + taxCents,
+      totalCents: (amounts.totalCents ?? 0) + totalCents,
+    };
   }
+  if (amounts.totalCents !== null && !Number.isSafeInteger(amounts.totalCents)) amounts.totalCents = null;
+  return { amounts, incompleteCount };
+}
+
+export function estimateTotalLabel(rows: readonly EstimateTableRow[]) {
+  const { amounts, incompleteCount } = summarizeEstimate(rows.flatMap((row) => row.kind === 'line' ? [row.projection] : []));
   const noun = incompleteCount === 1 ? 'line' : 'lines';
   return {
-    cents: ready ? total : null,
+    cents: amounts.totalCents,
+    amounts,
     incompleteCount,
     label: incompleteCount === 0 ? 'Estimate total' : `Partial estimate total (${incompleteCount} incomplete ${noun})`,
   };
@@ -581,43 +601,6 @@ export function estimateTotalLabel(rows: EstimateTableRow[]): { cents: number | 
 
 export function estimateTotalCents(rows: EstimateTableRow[]): number | null {
   return estimateTotalLabel(rows).cents;
-}
-
-export type EstimateTax = { taxableCents: number; taxCents: number | null; totalWithTaxCents: number | null; partial: boolean };
-type TaxableCharge = { taxable: boolean; chargeCents: number | null };
-
-function roundEstimateTaxCents(taxableCents: number, taxRateBps: number): number {
-  return Number((BigInt(taxableCents) * BigInt(taxRateBps) + 5000n) / 10000n);
-}
-
-export function estimateTax(taxRateBps: number | null, lines: Iterable<TaxableCharge>): EstimateTax {
-  let taxableCents = 0;
-  let total: number | null = null;
-  let partial = false;
-  for (const { taxable, chargeCents } of lines) {
-    if (chargeCents === null) {
-      partial = true;
-      continue;
-    }
-    total = (total ?? 0) + chargeCents;
-    if (taxable) taxableCents += chargeCents;
-  }
-  const taxCents = taxRateBps === null ? null : roundEstimateTaxCents(taxableCents, taxRateBps);
-  return { taxableCents, taxCents, totalWithTaxCents: taxCents === null || total === null ? null : total + taxCents, partial };
-}
-
-export function estimateTaxFromRows(taxRateBps: number | null, rows: readonly EstimateTableRow[]): EstimateTax {
-  return estimateTax(taxRateBps, rows.flatMap((row) => row.kind === 'line'
-    ? [{ taxable: row.taxable, chargeCents: row.projection.chargeBeforeTaxCents }] : []));
-}
-
-export function estimateTaxRows(taxRateBps: number | null, tax: EstimateTax) {
-  if (taxRateBps === null) return [];
-  const partial = tax.partial ? ' (partial)' : '';
-  return [
-    { key: 'tax', label: `Tax ${formatMarkup(taxRateBps)} on ${formatCents(tax.taxableCents)}${partial}`, cents: tax.taxCents },
-    { key: 'total-with-tax', label: `Total with tax${partial}`, cents: tax.totalWithTaxCents },
-  ];
 }
 
 export function lineById(rows: EstimateTableRow[], lineId: string): LineTableRow | null {

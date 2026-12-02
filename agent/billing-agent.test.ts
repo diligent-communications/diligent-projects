@@ -416,6 +416,7 @@ test('the full run: standalone and Draw invoices across the app transport, the r
       if (row.kind !== 'line' || row.projection.quantityStatus !== 'missing') continue;
       jobRevision = ok(await mcp('estimate.set_quantity', { jobId, baseRevision: jobRevision, requestId: `run-q-${row.lineId}`, lineId: row.lineId, quantity: 10 })).revision;
     }
+    jobRevision = ok(await mcp('estimate.set_tax_rate', { jobId, baseRevision: jobRevision, requestId: 'run-estimate-tax', taxRateBps: 0 })).revision;
     ok(await cli('estimate.accept', { jobId, requestId: 'run-accept', contingencyCents: 500_000 }));
     const hooks = drawsScreenHooks(jobId, appFetch);
     const billingReads = drawsBillingReads(jobId, appFetch);
@@ -686,6 +687,7 @@ test('CLI and MCP share the app’s Draw suggestion, bill preflight, invoice sea
     };
     await write('estimate.start', 'start', {});
     await write('estimate.set_quantity', 'doors', { lineId: 'exterior-doors', quantity: 1 });
+    await write('estimate.set_tax_rate', 'estimate-tax', { taxRateBps: 0 });
     revision = ok(await personRead('estimate.accept', {
       jobId, requestId: 'accept', estimateRevision: revision, contingencyCents: 0, pricing: route === 'mcp' ? 'cost_plus' : 'fixed_price',
     })).revision;

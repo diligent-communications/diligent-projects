@@ -97,8 +97,9 @@ test('the mixed money run issues both waivers and reissues the Final Draw under 
     ok(await cli('job.create', { jobId, customerName: 'Synthetic Customer A', siteLabel: 'Sample job site' }));
     const estimate = ok(await mcp('estimate.start', { jobId, baseRevision: 1, requestId: 'start-estimate' }));
     const priced = ok(await cli('estimate.set_quantity', { jobId, baseRevision: estimate.revision, requestId: 'price-doors', lineId: 'exterior-doors', quantity: 10 }));
+    const rated = ok(await cli('estimate.set_tax_rate', { jobId, baseRevision: priced.revision, requestId: 'estimate-tax', taxRateBps: 0 }));
     const accepted = ok<Write & { book: DrawBook }>(await mcp('estimate.accept', {
-      jobId, requestId: 'accept', estimateRevision: priced.revision, contingencyCents: 50_000,
+      jobId, requestId: 'accept', estimateRevision: rated.revision, contingencyCents: 50_000,
       pricing: 'fixed_price', costPlus: { lineIds: ['materials'] },
     }));
     assert.deepEqual(accepted.book.lines.map(({ lineId, approvedCents, pricing }) => [lineId, approvedCents, pricing]), [
