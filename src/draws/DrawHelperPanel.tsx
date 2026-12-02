@@ -87,7 +87,7 @@ export function DrawHelperPanel({ row, locked, busy = false, lineFields, lineNot
       </dl>
       {row.group ? <>
         <h3>Estimate breakdown</h3>
-        <dl className="helper-rows draw-estimate-breakdown">
+        <dl className="helper-rows">
           {row.group.children.map((child) => <div key={child.lineId}><dt>{child.name}</dt><dd><Money cents={child.costCents} /></dd></div>)}
         </dl>
       </> : null}
