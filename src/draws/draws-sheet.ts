@@ -25,7 +25,7 @@ export function drawNumbers(draws: readonly Draw[]) {
 
 export function drawPickerLabel(draw: Draw, number: number, invoice?: DrawInvoiceFact): string {
   const status = draw.status === 'draft' ? 'draft' : invoice?.status === 'void' ? 'void' : 'issued';
-  return `Draw ${number}, ${status}`;
+  return `Draw ${number}, ${status}${drawKindLabel(draw) === 'Final Draw' ? ', Final' : ''}`;
 }
 
 const moneyColumn = (key: string, title: string, width = 100): SheetColumn =>

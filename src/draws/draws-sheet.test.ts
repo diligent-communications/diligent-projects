@@ -522,3 +522,10 @@ test('every Draw column agrees with its packet and the whole-job row includes at
   assert.deepEqual(sheetFor(edited).amounts.get('earlier'), amounts.get('earlier'));
   assert.deepEqual(reprintPacket(edited, 'earlier'), reprintPacket(booked, 'earlier'));
 });
+
+test('picker marks a Final draft and retains the frozen Final mark after issue', () => {
+  assert.equal(drawPickerLabel({ status: 'draft', final: true } as Parameters<typeof drawPickerLabel>[0], 3), 'Draw 3, draft, Final');
+  assert.equal(drawPickerLabel({
+    status: 'issued', final: false, issue: { snapshot: { final: true } },
+  } as Parameters<typeof drawPickerLabel>[0], 3), 'Draw 3, issued, Final');
+});
