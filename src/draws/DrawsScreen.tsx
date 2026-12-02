@@ -184,7 +184,7 @@ export function DrawsScreen(props: Props) {
 /** True from this window width up. The grid grows a flagged column on every screen wider than 600 px, so Draws withholds the flag below 1000 px. */
 function useMinWidth(px: number): boolean {
   const query = `(min-width: ${px}px)`;
-  const [matches, setMatches] = useState(() => typeof window.matchMedia === 'function' && window.matchMedia(query).matches);
+  const [matches, setMatches] = useState(() => typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia(query).matches);
   useEffect(() => {
     if (typeof window.matchMedia !== 'function') return undefined;
     const media = window.matchMedia(query);
