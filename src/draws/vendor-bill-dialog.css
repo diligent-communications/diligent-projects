@@ -1,0 +1,26 @@
+.vendor-bill-fields {
+  display: grid;
+  gap: var(--base-size-12);
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.vendor-bill-fields input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.vendor-bill-dialog .draws-error,
+.vendor-bill-file {
+  overflow-wrap: anywhere;
+}
+
+.vendor-bill-file {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--base-size-8);
+}
