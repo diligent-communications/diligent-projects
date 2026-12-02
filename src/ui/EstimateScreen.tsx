@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import templateData from '../estimate/template.json';
+import { starterTemplate as template } from '../estimate/templates';
 import {
   calculationText,
   estimateRows,
   EstimateInputError,
   formatCents,
   formatMarkup,
-  freezeTemplate,
+  formatQuantity,
   maxEstimateLineNameLength,
   manualCostBaseline,
   manualCostTextUnapplied,
@@ -15,9 +15,8 @@ import {
   reconnect,
   renameEstimateLine,
   setManualCost,
-  setQuantity,
+  setQuantityThousandths,
   type EstimateDraft,
-  type EstimateTemplate,
   type LineTableRow,
 } from '../estimate/model';
 import { commitQuantityText, pendingQuantityCommits, quantityEditUnresolved, quantityFieldAfterTyping, reconcileManualCostField, reconcileQuantityField, refusedQuantityField, savePendingQuantities, visiblePendingEdits, withoutPendingLines, type PendingQuantitySave, type ManualCostField, type PendingEstimateEdits, type QuantityField } from '../estimate/quantity-input';
@@ -32,8 +31,6 @@ import { findScheduleTemplate, scheduleTemplates } from '../schedule/templates';
 import type { JobDocument } from '../jobs/revision';
 import { editProposalRow, estimateColumns, estimateNarrow, estimatePhoneColumns, estimatePhoneValue, estimateSheetRows, keepPendingItems, lineIdOfKey, lineKey, type ProposalField, type ProposalSheetRow } from './estimate-sheet';
 import { ProposalPane, ProposalPlans } from './ProposalPane';
-
-const template = freezeTemplate(templateData as EstimateTemplate);
 
 function money(cents: number | null, status?: string) {
   if (status === 'out_of_range') return <span>Out of range</span>;
@@ -76,7 +73,7 @@ export function EstimateScreen({
     onPendingChange((current) => ({ ...current, quantityFields: recipe(current.quantityFields) }));
   };
   const rows = useMemo(() => estimateRows(template, draft), [draft]);
-  const structured = useMemo(() => readEstimateDraft(draft, template), [draft]);
+  const structured = useMemo(() => readEstimateDraft(draft), [draft]);
   const openStore = useMemo(() => openRowsStore(`estimate:${draft.jobId}`), [draft.jobId]);
   const [openItems, setOpenItems] = useState(() => openStore.load());
   const itemIds = useMemo(() => new Set(structured.items.map(({ itemId }) => itemId)), [structured]);
@@ -150,7 +147,7 @@ export function EstimateScreen({
 
   function lineQuantity(lineId: string) {
     const committed = rows.find((row) => row.kind === 'line' && row.lineId === lineId);
-    return committed && committed.kind === 'line' ? committed.projection.quantity : null;
+    return committed && committed.kind === 'line' ? committed.projection.quantityThousandths : null;
   }
 
   function changeQuantity(lineId: string, raw: string) {
@@ -169,7 +166,7 @@ export function EstimateScreen({
       return;
     }
     try {
-      onChange((current) => setQuantity(current, lineId, next.quantity));
+      onChange((current) => setQuantityThousandths(current, lineId, next.quantity));
       setQuantityFields((fields) => withoutPendingLines(fields, [lineId]));
     } catch (error) {
       setQuantityFields((fields) => ({ ...fields, [lineId]: refusedQuantityField(currentQuantity, raw, error) }));
@@ -392,8 +389,8 @@ export function EstimateScreen({
     }
     if (row.kind !== 'line') return proposalGridRow(row);
     const line = row.line;
-    const field = visibleQuantities[line.lineId] ?? reconcileQuantityField(undefined, line.projection.quantity);
-    const saved = line.projection.quantity == null ? '' : String(line.projection.quantity);
+    const field = visibleQuantities[line.lineId] ?? reconcileQuantityField(undefined, line.projection.quantityThousandths);
+    const saved = formatQuantity(line.projection.quantityThousandths);
     const state = field.error ? 'refused' : quantityEditUnresolved(field) ? 'pending' : 'saved';
     // A manual cost typed in the pane and not applied, or refused, shows on its own row too, whichever line the pane
     // is on: the mark on the Helper cell, and the message with Revert under the item name.
@@ -430,7 +427,7 @@ export function EstimateScreen({
               row={row.key}
               column="quantity"
               label={`${line.name} quantity`}
-              inputMode="numeric"
+              inputMode="decimal"
               text={field.text}
               saved={saved}
               state={state}

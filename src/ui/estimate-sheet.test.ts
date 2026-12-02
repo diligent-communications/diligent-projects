@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { legacyEstimateForTest } from '../estimate/compatibility-fixture.ts';
 import { createJobStore } from '../../server/job-store.ts';
 import { runOperation } from '../../server/operations.ts';
 import { proposalContent } from '../estimate/proposal.ts';
@@ -14,7 +15,7 @@ import { editProposalRow, estimateColumns, estimateCostTotal, estimateNarrow, es
 const template = freezeTemplate(JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate);
 
 const estimateSheetRows = (rows: readonly EstimateTableRow[], draft: EstimateDraft, options?: Parameters<typeof buildSheet>[2]) =>
-  buildSheet(rows, readEstimateDraft(draft, template), options);
+  buildSheet(rows, readEstimateDraft(draft), options);
 
 test('Estimate sheet: Code to Helper, nothing sorts, and Quantity is the two-column phone layout’s right slot', () => {
   assert.deepEqual(estimateColumns.map((column) => [column.key, column.title, column.width]), [
@@ -146,10 +147,10 @@ test('Estimate items require a price, and count a deliberate zero or manual cost
 });
 
 test('Close all leaves only items with pending or refused quantity text open', () => {
-  const draft = readEstimateDraft(deriveDraft(template, 'SYN-JOB-1'), template);
+  const draft = deriveDraft(template, 'SYN-JOB-1');
   const rows = estimateRows(template, draft);
-  for (const field of [quantityFieldAfterTyping(1, '2'), commitQuantityText(1, '2.5')]) {
-    const open = keepPendingItems(draft, new Set(), { carpet: field, materials: quantityFieldAfterTyping(10, '10') });
+  for (const field of [quantityFieldAfterTyping(1000, '2'), commitQuantityText(1000, '2.5001')]) {
+    const open = keepPendingItems(draft, new Set(), { carpet: field, materials: quantityFieldAfterTyping(10000, '10') });
     assert.deepEqual([...open], ['flooring-and-doors']);
     assert.deepEqual(estimateSheetRows(rows, draft, { open }).flatMap((row) => row.kind === 'line' ? [row.line.lineId] : []),
       ['carpet', 'exterior-doors']);
@@ -161,8 +162,7 @@ test('The sheet and estimate.read agree on saved item figures, including a flat 
   try {
     const store = createJobStore(directory);
     const structured = setManualCost(deriveDraft(template, 'SYN-STRUCTURED'), 'exterior-doors', 0);
-    const { categories, items, ...old } = setManualCost(deriveDraft(template, 'SYN-FLAT'), 'materials', 15_000);
-    const flat = { ...old, lines: old.lines.map(({ itemId, ...line }) => line) };
+    const flat = legacyEstimateForTest(setManualCost(deriveDraft(template, 'SYN-FLAT'), 'materials', 15_000));
     for (const draft of [structured, flat]) {
       const { jobId, templateId } = draft;
       store.createJob(jobId, { jobId, templateId, draft, documents: [],
@@ -214,7 +214,7 @@ test('Proposal follows the total in five subsections, with an add row in each ty
 
 test('Proposal adds, edits and removes by list and ID, keeps exact cents and never changes the contractor charge', () => {
   const draft = setQuantity(deriveDraft(template, 'SYN-JOB-1'), 'exterior-doors', 3);
-  const put = (current: typeof draft, list: 'owner_paid' | 'exclusions', id: string, text: string, amount: string) =>
+  const put = (current: EstimateDraft, list: 'owner_paid' | 'exclusions', id: string, text: string, amount: string) =>
     editProposalRow(current, false, { kind: 'put', list, id, field: { text, amount } });
   const permit = put(draft, 'owner_paid', 'permit', 'Building permit', '500');
   const sameText = put(permit, 'exclusions', 'permit', 'Building permit', '');

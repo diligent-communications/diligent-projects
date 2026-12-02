@@ -1,3 +1,4 @@
+import { legacyEstimateForTest, wholeUnits } from '../src/estimate/compatibility-fixture.ts';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -5,7 +6,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { deriveDraft, setManualCost, setQuantity, type EstimateDraft, type EstimateTemplate, type StructuredEstimate } from '../src/estimate/model.ts';
+import { deriveDraft, setManualCost, setQuantity, type EstimateTemplate, type StructuredEstimate } from '../src/estimate/model.ts';
 import { keepTabCopy, readEstimateSnapshot, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
 import { createJobStore } from './job-store.ts';
 import { handleApi, loopbackRejection } from './local-api.ts';
@@ -14,11 +15,6 @@ const templateOnDisk = JSON.parse(readFileSync(new URL('../src/estimate/template
 
 function structuredDraft(jobId: string): StructuredEstimate {
   return readEstimateSnapshot({ ...snapshot('Synthetic Customer'), jobId, draft: deriveDraft(templateOnDisk, jobId) }).draft!;
-}
-
-function flatDraft(draft: EstimateDraft) {
-  const { categories, items, lines, ...rest } = draft;
-  return { ...rest, lines: lines.map(({ itemId, ...line }) => line) };
 }
 
 test('structured shape refusals name the entry through each app save route and catalog estimate reads', async (t) => {
@@ -42,16 +38,20 @@ test('structured shape refusals name the entry through each app save route and c
   const [materials] = draft.lines;
   const [framing] = draft.items;
   const [rough] = draft.categories;
+  const legacy = legacyEstimateForTest(draft);
   store.createJob(jobId, current);
-  const invalid: [EstimateDraft, RegExp][] = [
-    [{ ...draft, lines: [flatDraft(draft).lines[0]!, ...draft.lines.slice(1)] }, /line materials needs a saved item/],
+  const invalid: [Record<string, unknown>, RegExp][] = [
+    [{ ...draft, lines: [{ ...materials!, itemId: undefined }, ...draft.lines.slice(1)] }, /line materials needs a saved item/],
     [{ ...draft, items: [{ ...framing!, categoryId: 'missing-category' }, ...draft.items.slice(1)] }, /item framing needs a saved category/],
     [{ ...draft, lines: [{ ...materials!, categoryId: 'flooring' }, ...draft.lines.slice(1)] }, /line materials category must match item framing/],
     [{ ...draft, categories: [...draft.categories, rough!] }, /category rough-carpentry is listed twice/],
     [{ ...draft, items: [...draft.items, framing!] }, /item framing is listed twice/],
     [{ ...draft, lines: [...draft.lines, materials!] }, /line materials is listed twice/],
     [{ ...draft, items: undefined }, /requires both categories and items/],
-    [{ ...flatDraft(draft), lines: draft.lines }, /line materials has an itemId without categories and items/],
+    [{ ...legacy, lines: legacy.lines.map((line) => ({ ...line, itemId: 'framing' })) }, /line materials has an itemId without categories and items/],
+    [{ ...draft, lines: [{ ...materials!, quantity: 10 }, ...draft.lines.slice(1)] }, /line materials quantity is not a line field/],
+    [{ ...draft, lines: [{ ...materials!, quantityThousandths: undefined }, ...draft.lines.slice(1)] }, /line materials quantityThousandths must be a whole number or null/],
+    [{ ...legacy, lines: [{ ...legacy.lines[0]!, quantityThousandths: 10000 }, ...legacy.lines.slice(1)] }, /line materials quantityThousandths is not a line field/],
     [{ ...draft, items: [...draft.items, { ...framing!, itemId: '.bad' }] }, /item at entry 3 needs a valid itemId/],
     [{ ...draft, categories: [...draft.categories, { ...rough!, categoryId: 'a'.repeat(82) }] }, /category at entry 3 needs a valid categoryId/],
     [{ ...draft, lines: [{ ...materials!, lineId: 'a?bad' }, ...draft.lines.slice(1)] }, /line at entry 1 needs a valid lineId/],
@@ -108,7 +108,7 @@ test('a structured app save upgrades a flat job and a flat tab cannot overwrite 
   assert.ok(address && typeof address === 'object');
   const current = snapshot('Synthetic Customer');
   const draft = structuredDraft(current.jobId);
-  const flat = { ...current, draft: flatDraft(draft) };
+  const flat = { ...current, draft: legacyEstimateForTest(draft) };
   store.createJob(current.jobId, flat);
   const save = (opId: string, baseRevision: number, snapshot: JobSnapshot) =>
     fetch(`http://127.0.0.1:${address.port}/api/jobs/${current.jobId}/draft`, {
@@ -120,7 +120,7 @@ test('a structured app save upgrades a flat job and a flat tab cannot overwrite 
   assert.equal((await save('structured', 1, next)).status, 200);
   const refused = await save('old-tab', 2, flat);
   assert.equal(refused.status, 400);
-  assert.equal((await refused.json() as { reason: string }).reason, 'this estimate has items; reload the app');
+  assert.equal((await refused.json() as { reason: string }).reason, 'this estimate has newer fields; reload the app');
   assert.deepEqual(store.readJob(current.jobId)?.snapshot, next);
   assert.deepEqual(store.readRevision(current.jobId, 1)?.snapshot, flat);
 });
@@ -171,7 +171,7 @@ test('the app sync route locks estimate prices and line identity, while a rename
       setQuantity(draft, 'exterior-doors', 3),
       setManualCost(draft, 'materials', 500),
       { ...draft, lines: draft.lines.slice(1) },
-      { ...draft, lines: draft.lines.map((line) => ({ ...line, unitCostCents: line.unitCostCents + 1 })) },
+      { ...draft, lines: draft.lines.map((line) => ({ ...line, unitCostCents: line.unitCostCents! + 1 })) },
       { ...draft, categories: categories.map((category) => ({ ...category, code: '' })) },
       { ...draft, categories: [...categories].reverse() },
       { ...draft, items: items.map((item) => ({ ...item, code: '' })) },
@@ -527,7 +527,8 @@ test('document media types are legal headers on upload, a stored illegal one is 
     assert.equal(Buffer.from(await download.arrayBuffer()).toString(), 'plan');
 
     // A job re-created after the API lost its data keeps the estimate it carries, even one from an older template.
-    const lines = deriveDraft(templateOnDisk, 'SYN-JOB-LOST').lines.slice(0, -1).map(({ itemId, ...line }, index) => ({
+    const legacy = legacyEstimateForTest(deriveDraft(templateOnDisk, 'SYN-JOB-LOST'));
+    const lines = legacy.lines.slice(0, -1).map((line, index) => ({
       ...line,
       quantity: line.quantity ?? 1,
       ...(index === 0 ? { unitCostCents: line.unitCostCents + 99, markupBps: line.markupBps + 50, note: 'Older template note' } : {}),
@@ -676,7 +677,7 @@ test("keeping this tab's copy without an estimate syncs on the real draft route 
     assert.equal(saved.revision, 3);
     assert.equal(saved.snapshot.customerName, 'This Tab Customer');
     const lines = saved.snapshot.draft?.lines ?? [];
-    assert.equal(lines.find((line) => line.lineId === 'materials')?.quantity, 12);
+    assert.equal(lines.find((line) => line.lineId === 'materials')?.quantityThousandths, 12000);
     const doors = lines.find((line) => line.lineId === 'exterior-doors');
     assert.equal(doors?.manualCostCents, 4321);
     assert.equal(doors?.link, 'overridden');
@@ -714,7 +715,7 @@ test('every JSON route refuses a number that is not a plain whole number before 
   };
   const setQuantityText = (requestId: string, quantity: string) =>
     `{"input":{"jobId":"SYN-JOB-1","baseRevision":3,"requestId":"${requestId}","lineId":"materials","quantity":${quantity}},"actor":{"kind":"agent"}}`;
-  const savedQuantity = () => store.readJob('SYN-JOB-1')!.snapshot.draft!.lines.find((line) => line.lineId === 'materials')!.quantity;
+  const savedQuantity = () => wholeUnits(store.readJob('SYN-JOB-1')!.snapshot.draft!.lines.find((line) => line.lineId === 'materials')!.quantityThousandths);
   const message = /must be a whole number from -9007199254740991 to 9007199254740991 written as plain digits/;
   try {
     assert.equal((await postText('/api/jobs', JSON.stringify({ jobId: 'SYN-JOB-1', snapshot: snapshot('Synthetic Customer') }))).status, 200);
@@ -724,7 +725,7 @@ test('every JSON route refuses a number that is not a plain whole number before 
     assert.equal(savedQuantity(), 7);
     assert.equal(store.readJob('SYN-JOB-1')!.revision, 3);
     const savedText = JSON.stringify(store.readJob('SYN-JOB-1')!.snapshot);
-    assert.equal(savedText.split('"quantity":7').length, 2, 'the saved snapshot has one quantity of 7');
+    assert.equal(savedText.split('"quantityThousandths":7000').length, 2, 'the saved snapshot has one quantity of 7');
 
     // Underflow, fractions that round to a whole number, fractions over the safe range, and 1.0 / 1e3 as the flags refuse them.
     const refused = ['1e-400', '2.0000000000000001', '0.99999999999999999999', '9007199254740991.4', '1.0', '1e3', '7.0', '1e400'];
@@ -737,13 +738,13 @@ test('every JSON route refuses a number that is not a plain whole number before 
       assert.match((operation.body.error as { message: string }).message, message);
 
       // POST /api/jobs/:jobId/draft: the saved snapshot with the quantity of 7 spelled another way.
-      const sync = await postText('/api/jobs/SYN-JOB-1/draft', `{"opId":"op-raw","baseRevision":3,"snapshot":${savedText.replace('"quantity":7', `"quantity":${literal}`)}}`);
+      const sync = await postText('/api/jobs/SYN-JOB-1/draft', `{"opId":"op-raw","baseRevision":3,"snapshot":${savedText.replace('"quantityThousandths":7000', `"quantityThousandths":${literal}`)}}`);
       assert.equal(sync.status, 400, literal);
       assert.equal(sync.body.error, 'invalid_input');
       assert.match(sync.body.reason as string, message);
 
       // POST /api/jobs: a first sync carrying the same estimate.
-      const createText = savedText.replace('"quantity":7', `"quantity":${literal}`).replaceAll('SYN-JOB-1', 'SYN-JOB-2');
+      const createText = savedText.replace('"quantityThousandths":7000', `"quantityThousandths":${literal}`).replaceAll('SYN-JOB-1', 'SYN-JOB-2');
       const create = await postText('/api/jobs', `{"jobId":"SYN-JOB-2","snapshot":${createText}}`);
       assert.equal(create.status, 400, literal);
       assert.equal(create.body.error, 'invalid_input');

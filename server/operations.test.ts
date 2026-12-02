@@ -1,13 +1,14 @@
+import { legacyEstimateForTest } from '../src/estimate/compatibility-fixture.ts';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { deriveDraft, projectLine, setQuantity, type EstimateTemplate } from '../src/estimate/model.ts';
+import { deriveDraft, projectLine, readEstimateDraft, renameEstimateLine, setQuantity, type EstimateTemplate } from '../src/estimate/model.ts';
 import { proposalContent, putProposalRow, removeProposalRow, setProposalPlans, setProposalScheduleTemplate } from '../src/estimate/proposal.ts';
 import { pinSavedRevision, type Packet } from '../src/jobs/packet.ts';
-import { readEstimateSnapshot, snapshotDifferences, type Actor, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
+import { canonicalJson, readEstimateSnapshot, snapshotDifferences, type Actor, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
 import { createJobStore, type JobStore } from './job-store.ts';
 import { catalogView, checkAppCreate, estimateOperations, httpStatus, operations, OperationFailure, runOperation, saveAppSnapshot, type OperationAnswer } from './operations.ts';
 
@@ -60,8 +61,8 @@ test('a manually priced line with no quantity has the same charge in estimate su
 
   ok(call('estimate.set_manual_cost', { baseRevision: 2, requestId: 'override', lineId: 'exterior-doors', manualCostCents: 12345 }));
   const estimate = ok(call('estimate.read'));
-  const { quantity, proposedCostCents, usedCostCents, chargeBeforeTaxCents } = line(estimate, 'exterior-doors').projection;
-  assert.deepEqual([quantity, proposedCostCents, usedCostCents, chargeBeforeTaxCents], [null, null, 12345, 13580]);
+  const { quantityThousandths, proposedCostCents, usedCostCents, chargeBeforeTaxCents } = line(estimate, 'exterior-doors').projection;
+  assert.deepEqual([quantityThousandths, proposedCostCents, usedCostCents, chargeBeforeTaxCents], [null, null, 12345, 13580]);
   const item = (estimate.items as Array<{ itemId: string }>).find(({ itemId }) => itemId === 'flooring-and-doors');
   assert.deepEqual(item, {
     itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors',
@@ -89,8 +90,10 @@ test('the catalog lists every operation once, with its CLI command, MCP tool, HT
   assert.equal(new Set(names).size, names.length);
   assert.equal(new Set(tools).size, tools.length);
   assert.deepEqual(estimateOperations.map((operation) => operation.name).sort(), [
-    'document.attach', 'document.read', 'document.remove', 'estimate.read', 'estimate.reconnect', 'estimate.rename_line', 'estimate.set_manual_cost',
-    'estimate.set_quantity', 'estimate.start', 'job.create', 'job.read', 'job.update_details',
+    'document.attach', 'document.read', 'document.remove', 'estimate.move_category', 'estimate.move_item', 'estimate.move_line',
+    'estimate.put_category', 'estimate.put_item', 'estimate.put_line', 'estimate.read', 'estimate.reconnect', 'estimate.remove_category',
+    'estimate.remove_item', 'estimate.remove_line', 'estimate.rename_category', 'estimate.rename_item', 'estimate.rename_line',
+    'estimate.set_default_markup', 'estimate.set_manual_cost', 'estimate.set_quantity', 'estimate.start', 'job.create', 'job.read', 'job.update_details',
     'preview.read', 'proposal.put_row', 'proposal.remove_row', 'proposal.set_plans', 'proposal.set_schedule_template',
     'revision.read', 'template.read',
   ]);
@@ -206,7 +209,7 @@ test('an agent runs the whole Estimate workflow through the shared layer with th
   refused(call('estimate.set_quantity', { jobId, baseRevision: 4, requestId: 'req-q-big', lineId: 'materials', quantity: Number.MAX_SAFE_INTEGER }), 'amount_out_of_range');
   assert.equal(ok(call('job.read', { jobId })).revision, 4);
   const zero = ok(call('estimate.set_quantity', { jobId, baseRevision: 4, requestId: 'req-q-zero', lineId: 'carpet', quantity: 0 }));
-  assert.equal((zero.snapshot as JobSnapshot).draft?.lines.find((item) => item.lineId === 'carpet')?.quantity, 0);
+  assert.equal((zero.snapshot as JobSnapshot).draft?.lines.find((item) => item.lineId === 'carpet')?.quantityThousandths, 0);
   let helper = ok(call('estimate.read', { jobId }));
   assert.equal(line(helper, 'exterior-doors').projection.chargeStatus, 'missing');
   assert.equal(line(helper, 'exterior-doors').projection.chargeBeforeTaxCents, null);
@@ -461,15 +464,15 @@ test('the app\'s sync write is held to the same rules as each single edit, after
   const changeLine = (patch: Record<string, unknown>) => ({ ...current, draft: { ...draft, lines: [{ ...draft.lines[0]!, ...patch }, ...draft.lines.slice(1)] } });
   appRefusal(() => appSave(store, jobId, 'op-1', 3, { ...current, templateId: 'no-such-template' }), 'invalid_input', /not a known template/);
   appRefusal(() => appSave(store, jobId, 'op-1', 3, { ...current, draft: { ...draft, templateId: 'other-template' } }), 'invalid_input', /must use the job template/);
-  appRefusal(() => appSave(store, jobId, 'op-1', 3, { ...current, draft: { ...draft, lines: [] } }), 'invalid_input', /at least one line/);
+  appRefusal(() => checkAppCreate(store, jobId, { ...current, draft: { ...legacyEstimateForTest(draft), lines: [] } }), 'invalid_input', /at least one line/);
   appRefusal(() => appSave(store, jobId, 'op-1', 3, { ...current, draft: { ...draft, lines: [draft.lines[0]!, ...draft.lines] } }), 'invalid_input', /listed twice/);
   appRefusal(() => appSave(store, jobId, 'op-1', 3, changeLine({ categoryId: '' })), 'invalid_input', /needs a categoryId/);
   appRefusal(() => appSave(store, jobId, 'op-1', 3, { ...current, draft: null }), 'invalid_input', /cannot remove the saved estimate/);
   const doors = (quantity: number, link: 'calculated' | 'overridden') => ({
     ...current,
-    draft: { ...draft, lines: draft.lines.map((item) => item.lineId === 'exterior-doors' ? { ...item, quantity, manualCostCents: 100, link } : item) },
+    draft: { ...draft, lines: draft.lines.map((item) => item.lineId === 'exterior-doors' ? { ...item, quantityThousandths: quantity * 1000, manualCostCents: 100, link } : item) },
   });
-  appRefusal(() => appSave(store, jobId, 'op-1', 3, doors(20_000_000, 'calculated')), 'invalid_input', /outside the range/);
+  appRefusal(() => appSave(store, jobId, 'op-1', 3, doors(20_000_000, 'calculated')), 'amount_out_of_range', /outside the range/);
   const unstored = { id: 'doc-unstored', name: 'plan.txt', mediaType: 'text/plain', byteLength: 4, sha256: 'a'.repeat(64) };
   appRefusal(() => appSave(store, jobId, 'op-1', 3, { ...current, documents: [unstored] }), 'invalid_input', /already stored on the local API/);
   assert.equal(ok(call('job.read', { jobId })).revision, 3);
@@ -680,8 +683,7 @@ test('an estimate started from an older template still syncs from the app after 
   const started = ok(call('job.read', { jobId })).snapshot as JobSnapshot;
   // An estimate copied from an earlier template: a different price, note and markup on its first line, and one line
   // fewer than today's template.json.
-  const { categories, items, ...original } = started.draft!;
-  const flat = { ...original, lines: original.lines.map(({ itemId, ...line }) => line) };
+  const flat = legacyEstimateForTest(started.draft!);
   const first = flat.lines[0]!;
   const olderFor = (id: string) => ({
     ...structuredClone(flat),
@@ -701,7 +703,7 @@ test('an estimate started from an older template still syncs from the app after 
   const structured = store.readJob(oldJob)!.snapshot;
   const withQuantity = setQuantity(structured.draft!, first.lineId, 5);
   assert.equal(appSave(store, oldJob, 'op-qty', 2, { ...structured, draft: withQuantity }).status, 'accepted');
-  assert.equal(store.readJob(oldJob)!.snapshot.draft!.lines[0]!.quantity, 5);
+  assert.equal(store.readJob(oldJob)!.snapshot.draft!.lines[0]!.quantityThousandths, 5000);
 
   // Started offline, or in a tab running an older bundle, on a job the API already has without an estimate: the first
   // sync of that estimate is accepted as it is, not refused against today's template.
@@ -727,7 +729,7 @@ test('an estimate started from an older template still syncs from the app after 
   const browser = readEstimateSnapshot({ ...newer, draft: olderFor(kept) }).draft;
   assert.equal(appSave(store, kept, 'op-keep-browser', 2, { ...newer, draft: browser }).status, 'accepted');
   assert.deepEqual(store.readJob(kept)!.snapshot.draft, browser);
-  assert.equal(store.readJob(kept)!.snapshot.draft!.lines[0]!.quantity, 3);
+  assert.equal(store.readJob(kept)!.snapshot.draft!.lines[0]!.quantityThousandths, 3000);
 }));
 
 test('document IDs fit the store: the schema stops at 76 characters and a long requestId gets a hashed default ID', () => withStore((store) => {
@@ -778,8 +780,8 @@ test('IDs named like object prototype members are ordinary IDs', () => withStore
 
 /** A saved estimate copied from an earlier template: one line fewer than today's template.json, other fixed values, and a retired category. */
 function olderTemplateSnapshot(started: JobSnapshot, jobId: string): JobSnapshot {
-  const { categories, items, ...draft } = started.draft!;
-  const lines = draft.lines.slice(0, -1).map(({ itemId, ...line }, index) => ({
+  const draft = legacyEstimateForTest(started.draft!);
+  const lines = draft.lines.slice(0, -1).map((line, index) => ({
     ...line,
     quantity: line.quantity ?? 1,
     ...(index === 0 ? { unitCostCents: line.unitCostCents + 1234, markupBps: line.markupBps + 100, note: 'Older template note', categoryId: 'retired-category' } : {}),
@@ -826,7 +828,8 @@ test('a flat estimate reads without changing the jobs file, then accepts, signs,
   const bytes = readFileSync(file);
   const call = (name: string, input: Record<string, unknown> = {}) => ok(caller(store)(name, { jobId, ...input }));
   const before = call('estimate.read');
-  const originalLines = flat.draft!.lines.map(projectLine);
+  const migrated = readEstimateDraft(flat.draft!);
+  const originalLines = migrated.lines.map((line) => projectLine(line, migrated.defaultMarkupBps));
   const charge = originalLines.reduce((sum, line) => sum + line.chargeBeforeTaxCents!, 0);
   assert.deepEqual(call('job.read').snapshot, readEstimateSnapshot(flat));
   assert.deepEqual(call('revision.read', { revision: 1 }).snapshot, flat);
@@ -904,10 +907,130 @@ test('locked flat estimates accept an unchanged app sync or a line rename as the
     ok(caller(store)('estimate.accept', { jobId, requestId: 'accept' }));
     const copy = { ...flat, draft: { ...flat.draft!, lines: flat.draft!.lines.map((line) => line.lineId === 'materials' ? { ...line, name } : line) } };
     assert.equal(appSave(store, jobId, 'save-locked', 1, copy).status, 'accepted');
-    assert.equal(store.readJob(jobId)?.snapshot.draft?.items?.[0]?.name, name);
+    assert.equal(store.readJob(jobId)?.snapshot.draft?.items?.[0]?.name, 'Materials');
     assert.equal(store.readJob(jobId)?.snapshot.draft?.lines[0]?.name, name);
     assert.deepEqual(store.readRevision(jobId, 1)?.snapshot, flat);
   }
+}));
+
+test('flat legacy estimate reads and line renames match across the app and catalog', () => withStore((store) => {
+  const call = caller(store);
+  const legacyJob = (jobId: string) => olderTemplateSnapshot({
+    jobId, customerName: 'Sample Customer', customerPhone: '', siteLabel: 'Sample Site',
+    templateId: templateOnDisk.id, draft: deriveDraft(templateOnDisk, jobId), documents: [],
+  }, jobId);
+  const app = legacyJob('SYN-APP-RENAME');
+  const catalog = legacyJob('SYN-CATALOG-RENAME');
+  store.createJob(app.jobId, app);
+  store.createJob(catalog.jobId, catalog);
+  const appRead = readEstimateSnapshot(app);
+  assert.equal(canonicalJson(ok(call('job.read', { jobId: app.jobId })).snapshot), canonicalJson(appRead));
+  const estimate = ok(call('estimate.read', { jobId: app.jobId }));
+  const estimateCategories = (estimate.categories as Array<Record<string, unknown>>).map(({ categoryId, code, name }) => ({ categoryId, code, name }));
+  assert.equal(canonicalJson(estimateCategories), canonicalJson(appRead.draft?.categories));
+  const estimateItems = (estimate.items as Array<Record<string, unknown>>).map(({ itemId, categoryId, code, name }) => ({ itemId, categoryId, code, name }));
+  assert.equal(canonicalJson(estimateItems), canonicalJson(appRead.draft?.items));
+
+  const lineId = 'materials';
+  const name = 'Renamed materials';
+  const edited = renameEstimateLine(appRead.draft!, lineId, name);
+  assert.equal(appSave(store, app.jobId, 'app-rename', 1, { ...app, draft: edited }).status, 'accepted');
+  const result = ok(call('estimate.rename_line', { jobId: catalog.jobId, baseRevision: 1, requestId: 'op-rename', lineId, name }));
+  const saved = (result.snapshot as JobSnapshot).draft!;
+  assert.equal(canonicalJson({ ...saved, jobId: app.jobId }), canonicalJson(store.readJob(app.jobId)?.snapshot.draft));
+  assert.equal(saved.items?.find(({ itemId }) => itemId === lineId)?.name, 'Materials');
+  assert.equal(saved.lines.find((line) => line.lineId === lineId)?.name, name);
+  assert.deepEqual(store.readRevision(catalog.jobId, 1)?.snapshot, catalog);
+}));
+
+test('pricing distinguishes a pending unit cost, manual price, deliberate zero and resolved default markup at acceptance', () => withStore((store) => {
+  const jobId = 'SYN-DECIMAL-PRICE';
+  const call = (name: string, input: Record<string, unknown> = {}) => caller(store)(name, { jobId, ...input });
+  ok(call('job.create', { customerName: 'Sample Customer', siteLabel: 'Sample Site' }));
+  ok(call('estimate.start', { baseRevision: 1, requestId: 'start' }));
+  let revision = 2;
+  const edit = (name: string, fields: Record<string, unknown>) => {
+    const result = ok(call(`estimate.${name}`, { baseRevision: revision, requestId: `pricing-${revision}`, ...fields }));
+    revision = Number(result.revision);
+  };
+  const lineId = 'exterior-doors';
+  edit('put_line', { lineId, quantityThousandths: 12500, unitCostCents: null, markupBps: null });
+  let view = ok(call('estimate.read'));
+  assert.equal(line(view, lineId).projection.chargeBeforeTaxCents, null);
+  const pending = (view.items as Array<{ itemId: string; chargeCents: number | null; incompleteCount: number }>).find(({ itemId }) => itemId === 'flooring-and-doors');
+  assert.equal(pending?.chargeCents, null);
+  assert.equal(pending?.incompleteCount, 1);
+  assert.equal((view.total as { incompleteCount: number }).incompleteCount, 1);
+  refused(call('estimate.accept', { requestId: 'pending' }), 'estimate_incomplete');
+  edit('set_manual_cost', { lineId, manualCostCents: 100 });
+  assert.equal(line(ok(call('estimate.read')), lineId).projection.chargeBeforeTaxCents, 110);
+  edit('reconnect', { lineId });
+  assert.equal(line(ok(call('estimate.read')), lineId).projection.chargeBeforeTaxCents, null);
+  edit('put_line', { lineId, unitCostCents: 0 });
+  assert.equal(line(ok(call('estimate.read')), lineId).projection.chargeBeforeTaxCents, 0);
+  edit('set_default_markup', { markupBps: 2000 });
+  edit('put_line', { lineId, unitCostCents: 800 });
+  view = ok(call('estimate.read'));
+  assert.equal(line(view, lineId).projection.chargeBeforeTaxCents, 12000);
+  assert.equal(line(view, 'materials').projection.chargeBeforeTaxCents, 22000);
+  const accepted = ok(call('estimate.accept', { requestId: 'accept' }));
+  const approved = (accepted.book as { lines: Array<{ lineId: string; markupBps: number }> }).lines;
+  assert.equal(approved.find((line) => line.lineId === lineId)?.markupBps, 2000);
+  assert.equal(approved.find((line) => line.lineId === 'materials')?.markupBps, 1000);
+  assert.equal((ok(call('preview.read')).packet as Packet).lines.find(({ id }) => id === lineId)?.quantity, 12.5);
+}));
+
+test('all estimate edit refusals preserve the revision and accepted edits allow only the three renames', () => withStore((store) => {
+  const jobId = 'SYN-EDIT-REFUSALS';
+  const call = (name: string, input: Record<string, unknown> = {}) => caller(store)(name, { jobId, ...input });
+  ok(call('job.create', { customerName: 'Sample Customer', siteLabel: 'Sample Site' }));
+  ok(call('estimate.start', { baseRevision: 1, requestId: 'start' }));
+  const refuses = (name: string, fields: Record<string, unknown>, code: string, status: number, baseRevision = 2) => {
+    const answer = refused(call(`estimate.${name}`, { baseRevision, requestId: `refuse-${name}`, ...fields }), code);
+    assert.equal(httpStatus(answer), status);
+    return answer;
+  };
+  for (const [name, fields, code, status] of [
+    ['move_category', { categoryId: 'rough-carpentry', beforeCategoryId: 'missing' }, 'unknown_category', 404],
+    ['remove_item', { itemId: 'missing' }, 'unknown_item', 404],
+    ['remove_line', { lineId: 'missing' }, 'unknown_line', 404],
+    ['remove_category', { categoryId: 'flooring' }, 'category_not_empty', 409],
+    ['put_category', { categoryId: 'new' }, 'invalid_input', 400],
+    ['put_category', { categoryId: 'flooring', code: 'x'.repeat(21) }, 'invalid_input', 400],
+    ['put_item', { itemId: 'framing', categoryId: 'flooring' }, 'invalid_input', 400],
+    ['put_line', { lineId: 'materials', itemId: 'flooring-and-doors' }, 'invalid_input', 400],
+    ['put_line', { lineId: 'materials', unit: 'x'.repeat(41) }, 'invalid_input', 400],
+    ['put_line', { lineId: 'materials', unitCostCents: Number.MAX_SAFE_INTEGER }, 'amount_out_of_range', 400],
+    ['set_default_markup', { markupBps: 1000001 }, 'invalid_input', 400],
+    ['set_quantity', { lineId: 'materials', quantity: 1, quantityThousandths: null }, 'invalid_input', 400],
+    ['set_quantity', { lineId: 'materials', quantityThousandths: 0.5 }, 'invalid_input', 400],
+    ['set_quantity', { lineId: 'materials', quantityThousandths: 1, baseRevision: undefined }, 'base_revision_required', 428],
+  ] as const) {
+    const result = refuses(name, fields, code, status);
+    if (code.startsWith('unknown_') && !result.ok) assert.match(result.error.message, /missing/);
+  }
+  assert.equal(store.readJob(jobId)?.revision, 2);
+  ok(call('estimate.set_quantity', { baseRevision: 2, requestId: 'price', lineId: 'exterior-doors', quantity: 0 }));
+  ok(call('estimate.accept', { requestId: 'accept' }));
+  const frozen = ok(call('preview.read')).packet;
+  for (const [name, fields] of [
+    ['set_default_markup', { markupBps: 1000 }],
+    ['put_category', { categoryId: 'flooring', name: 'Same amounts' }],
+    ['move_category', { categoryId: 'flooring', beforeCategoryId: null }],
+    ['remove_category', { categoryId: 'flooring' }],
+    ['put_item', { itemId: 'framing', name: 'Same amounts' }],
+    ['move_item', { itemId: 'framing', beforeItemId: null }],
+    ['remove_item', { itemId: 'framing' }],
+    ['put_line', { lineId: 'materials', name: 'Same amounts' }],
+    ['move_line', { lineId: 'materials', beforeLineId: null }],
+    ['remove_line', { lineId: 'materials' }],
+    ['set_quantity', { lineId: 'materials', quantityThousandths: 10000 }],
+  ] as const) refuses(name, fields, 'estimate_locked', 409, 3);
+  ok(call('estimate.rename_category', { baseRevision: 3, requestId: 'category', categoryId: 'flooring', name: 'Renamed category' }));
+  ok(call('estimate.rename_item', { baseRevision: 4, requestId: 'item', itemId: 'framing', name: 'Renamed item' }));
+  ok(call('estimate.rename_line', { baseRevision: 5, requestId: 'line', lineId: 'materials', name: 'Renamed line' }));
+  assert.equal(store.readJob(jobId)?.revision, 6);
+  assert.deepEqual(ok(call('preview.read')).packet, frozen);
 }));
 
 test('the app\'s create keeps an estimate started from an older template, as after the API\'s data was lost', () => withStore((store) => {
