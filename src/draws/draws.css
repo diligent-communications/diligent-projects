@@ -101,6 +101,16 @@
   text-overflow: ellipsis;
 }
 
+.draws-screen .draw-order-total-detail {
+  display: flex;
+  align-items: baseline;
+  gap: var(--base-size-4);
+  max-width: 100%;
+  font-size: var(--base-text-size-xs);
+  line-height: 1;
+  white-space: nowrap;
+}
+
 @media screen and (max-width: 600px), screen and (pointer: coarse) {
   .draws-screen .draw-amount-editor .draw-amount-menu-button { min-width: var(--base-size-24); min-height: var(--base-size-44); }
   .draws-screen .draw-amount-menu > button { min-height: var(--base-size-44); }

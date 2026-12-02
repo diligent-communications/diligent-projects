@@ -89,6 +89,8 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
     const { totals } = row;
     const limit = costPlusJob && row.key !== 'whole-job' ? totals.billableCents ?? null : totals.leftCents;
     const selectedAmount = totals.amounts[draw.drawId] ?? 0;
+    const detailAt = row.key === 'change-orders-total' ? row.label.indexOf(' (') : -1;
+    const narrowLimit = <span className="row-narrow">{costPlusJob ? 'Billable' : 'Left'} <Money cents={limit} /></span>;
     return {
       key: row.key,
       className: row.className,
@@ -96,8 +98,13 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
       cells: {
         item: (
           <div className="cell cell-main" data-lines-total={row.key === 'total' ? selectedAmount : undefined}>
-            <span className="row-title">{row.label}</span>
-            <span className="row-narrow">{costPlusJob ? 'Billable' : 'Left'} <Money cents={limit} /></span>
+            {detailAt < 0 ? <><span className="row-title">{row.label}</span>{narrowLimit}</> : <>
+              <span className="row-title">{row.label.slice(0, detailAt)}</span>
+              <span className="draw-order-total-detail">
+                <span>{row.label.slice(detailAt + 1)}</span>
+                {narrowLimit}
+              </span>
+            </>}
           </div>
         ),
         approved: <div className="cell cell-money"><Money cents={totals.approvedCents} /></div>,
