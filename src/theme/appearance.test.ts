@@ -401,7 +401,8 @@ test('the rendered picker has accessible controls, two swatch strips per row and
     assert.equal([...row.matchAll(/class="theme-swatch"/g)].length, 20, id);
     assert.match(row, /data-form="light"[\s\S]*data-form="dark"/);
     assert.ok(row.includes(`aria-label="Export ${preset.name}"`));
-    assert.match(row, /popover="auto"[^>]*><button[^>]*>Duplicate<\/button><\/div>/);
+    assert.doesNotMatch(row.split('popover="auto"')[0]!, />Export<\/button>/);
+    assert.match(row, /popover="auto"[^>]*><button[^>]*>Duplicate<\/button><button[^>]*>Export<\/button><\/div>/);
   }
   const target = { row: 'theme', id: 'tokyo-night' } as const;
   assert.match(render({ target, feedback: 'saving' }).split('data-setting="theme-tokyo-night"')[1]!, /role="status">Saving…/);
@@ -422,7 +423,7 @@ test('the rendered picker has accessible controls, two swatch strips per row and
   assert.match(customRow, /<h3>Your themes<\/h3>/);
   assert.match(customRow, /Started from Gruvbox/);
   assert.match(customRow, /aria-label="Export Workshop"/);
-  assert.match(customRow, /<a href="#\/settings\/appearance\/theme\/theme_a0123456789b">Edit<\/a><button[^>]*>Duplicate<\/button><button[^>]*>Delete<\/button>/);
+  assert.match(customRow, /<a href="#\/settings\/appearance\/theme\/theme_a0123456789b">Edit<\/a><button[^>]*>Duplicate<\/button><button[^>]*>Export<\/button><button[^>]*>Delete<\/button>/);
   assert.match(customRow, /<input(?=[^>]*\bvalue="theme_a0123456789b")(?=[^>]*\schecked="")[^>]*>/);
   assert.equal([...customRow.matchAll(/class="theme-swatch"/g)].length, 20);
   assert.match(render({ importStatus: { kind: 'saving' } }), /role="status">Saving…/);

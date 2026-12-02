@@ -47,7 +47,7 @@ test('each invoice is a grid row that sorts by its own values, with money in cen
   assert.deepEqual(rows[2]!.values, { number: '', date: '', customer: '', for: '', total: null, status: 'Draft' });
 
   const cells = (index: number, key: string) => renderToStaticMarkup(createElement(Fragment, null, rows[index]!.cells[key]));
-  assert.match(cells(0, 'number'), /<a class="row-title" href="#\/billing\/invoice\/inv-1">SYN-0101<span class="row-narrow-inline"> · Sample Customer<\/span><\/a><span class="row-narrow">2026-11-30 · SYN-JOB-1<\/span>/, 'a phone shows the invoice on two lines');
+  assert.match(cells(0, 'number'), /<a class="row-title" href="#\/billing\/invoice\/inv-1">SYN-0101<span class="row-narrow-inline"> · Sample Customer<\/span><\/a><span class="row-narrow">11\/30\/2026 · SYN-JOB-1<\/span>/, 'a phone shows the invoice on two lines');
   assert.match(cells(0, 'total'), /<div class="cell cell-money cell-side"><span>\$12,345\.67<\/span><span class="row-narrow"><span class="status-word tone-green">Issued<\/span><\/span><\/div>/, 'total and status on the right');
   assert.match(cells(1, 'status'), /<span class="status-word tone-red">Void<\/span><span class="muted">replaced by SYN-0103<\/span>/);
   assert.ok(registerColumns.find((column) => column.key === 'status')!.width >= 220, 'Status holds "Void replaced by INV-…" without cutting it');

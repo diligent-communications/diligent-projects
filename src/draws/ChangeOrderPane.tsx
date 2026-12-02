@@ -1,3 +1,4 @@
+import { displayDate } from '../ui/display-date.ts';
 import { useRef, useState, type ReactNode } from 'react';
 import { CellMessage } from '../grid/cells.tsx';
 import type { SheetRow } from '../grid/SheetGrid.tsx';
@@ -236,7 +237,7 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
       <div><dt>Amount</dt><dd><Money cents={order.amountCents} /></dd></div>
       {!draft && <div><dt>Tax</dt><dd>{taxChoiceText(order.taxable)}</dd></div>}
       <div><dt>Approved by</dt><dd>{order.approval?.approvedBy ?? '—'}</dd></div>
-      <div><dt>Date</dt><dd>{order.approval?.approvedOn ?? '—'}</dd></div>
+      <div><dt>Date</dt><dd>{displayDate(order.approval?.approvedOn) || '—'}</dd></div>
       <div><dt>For</dt><dd className="draw-order-for">{lineLabel}</dd></div>
       <div><dt>Cost code</dt><dd>{order.costCode ?? '—'}</dd></div>
       <div><dt>Signed copy</dt><dd>{order.document?.fileName ?? '—'}</dd></div>

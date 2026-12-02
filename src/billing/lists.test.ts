@@ -166,10 +166,10 @@ test('Documents rows show unloaded, loaded and sample summaries without wording 
   const plate = { ...facts, filledSlots: [] };
   const loaded = { ...plate, loaded: true, loadedAt: '2026-11-30T16:00:00Z', sample: false };
   assert.equal(wordingSummary(plate), 'Not loaded. This document cannot be printed yet.');
-  assert.equal(wordingSummary(loaded), 'Loaded 30 Nov 2026.');
+  assert.equal(wordingSummary(loaded), 'Loaded 11/30/2026.');
   assert.equal(wordingSummary({ ...loaded, sample: true }), 'Sample wording. Cannot be issued.');
   assert.equal(wordingSummary({ ...facts, rowCount: 0 }), 'Not loaded.');
-  assert.equal(wordingSummary({ ...loaded, rowCount: 12 }), 'Loaded 30 Nov 2026. 12 rows.');
+  assert.equal(wordingSummary({ ...loaded, rowCount: 12 }), 'Loaded 11/30/2026. 12 rows.');
   assert.equal(wordingSummary({ ...loaded, sample: true, rowCount: 1 }), 'Sample wording. 1 row.');
   const html = renderToStaticMarkup(createElement(DocumentsRows, { initial: {
     revision: 1, waiverOnEveryDraw: true, papers: {

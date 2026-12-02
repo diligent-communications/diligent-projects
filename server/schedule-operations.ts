@@ -358,7 +358,7 @@ export const scheduleOperations: readonly OperationDefinition[] = [
     idempotent: true,
     destructive: false,
     subject: 'schedule',
-    app: 'Schedule: Starts in the header line, then Job start date or Clear job start',
+    app: 'Schedule: Start in the header line, then Job start date or Clear job start',
     appRoutes: [],
     input: {
       properties: writeFields({

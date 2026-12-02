@@ -38,8 +38,8 @@ const sections = [
     ],
   },
   {
-    id: 'backup', label: 'Backup', icon: 'preview',
-    description: '',
+    id: 'backup', label: 'Backup', icon: 'backup',
+    description: 'Download a copy of your Projects data.',
     groups: [{ id: 'backup', title: 'Backup', rows: ['download-backup'] }],
   },
 ] as const;

@@ -9,8 +9,9 @@
  *   as a cleared date.
  * - Typing the start a task already has changes nothing: a moved Start pins the task, so the same date must not.
  */
+import { displayDate } from '../ui/display-date.ts';
 import { dependencyText, type ScheduleEdit } from './engine.ts';
-import { shortDateLabel, type IsoDate, type ScheduleDocument, type ScheduleTask } from './model.ts';
+import { type IsoDate, type ScheduleDocument, type ScheduleTask } from './model.ts';
 import { parseDuration, parseTaskName, pickedDate, type Parsed } from './sheet-input.ts';
 import type { SheetColumn } from '../grid/layout.ts';
 
@@ -50,7 +51,7 @@ export function taskIdOfKey(key: string): string | null {
 
 /** What After shows in the row: the task it follows and its lag, or the firm date it is pinned to. */
 export function afterText(schedule: ScheduleDocument, task: ScheduleTask): string {
-  return task.scheduleMode === 'pinned' ? `Pinned ${shortDateLabel(task.pinnedStart)}` : dependencyText(schedule, task);
+  return task.scheduleMode === 'pinned' ? `Pinned ${displayDate(task.pinnedStart)}` : dependencyText(schedule, task);
 }
 
 /**
@@ -72,9 +73,7 @@ export function scheduleSheetRows(schedule: ScheduleDocument, show: (task: Sched
 
 /** A date as the sheet's box shows it: 12/7/2026. Blank for no date. */
 export function sheetDateText(date: IsoDate | null): string {
-  if (!date) return '';
-  const [year, month, day] = date.split('-');
-  return `${Number(month)}/${Number(day)}/${year}`;
+  return displayDate(date);
 }
 
 /** A typed date: month/day/4-digit year, or year-month-day. Anything else, blank or half-typed, is refused. */

@@ -9,7 +9,7 @@
 import { settingsHref, settingsModel, type SettingsAvailability } from '../settings/sections.ts';
 import { jobHref, type Route } from './routes.ts';
 
-export type NavIcon = 'jobs' | 'job' | 'estimate' | 'preview' | 'schedule' | 'draws' | 'invoices' | 'customers' | 'settings' | 'back' | 'close' | 'more' | 'business' | 'appearance' | 'forward';
+export type NavIcon = 'jobs' | 'job' | 'estimate' | 'preview' | 'schedule' | 'draws' | 'invoices' | 'customers' | 'settings' | 'back' | 'close' | 'more' | 'business' | 'appearance' | 'forward' | 'backup';
 
 export type NavEntry = {
   key: string;

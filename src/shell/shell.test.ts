@@ -351,8 +351,9 @@ test('the shell draws the navigation, one header line, the job tabs, the helper 
   assert.equal((html.match(/<header class="view-head">/g) ?? []).length, 1, 'one header line');
   assert.match(html, /<nav class="nav" aria-label="Main" id="projects-main-navigation">/);
   assert.match(html, /<a class="back" href="#\/">/, 'a way back to Jobs');
-  // The name, then (muted, after More for a phone) the job's ID and the screen's own facts, then the actions.
-  assert.match(html, /<h1>SYN-JOB-1<\/h1><button type="button" class="button button-plain view-more"[^>]*>[\s\S]*?<\/button><div class="view-tail"><div class="view-meta"><span>SYN-JOB-1<\/span>Sample Customer<\/div><div class="view-actions">/);
+  // Desktop leads with the job identity. The phone can still open the job facts under More.
+  assert.match(html, /<h1 class="view-job-heading"><span class="view-job-identity"><span>SYN-JOB-1<\/span><\/span><span class="view-job-screen">SYN-JOB-1<\/span><\/h1>/);
+  assert.match(html, /<button type="button" class="button button-plain view-more"[^>]*>[\s\S]*?<\/button><div class="view-tail"><div class="view-meta"><span class="view-job-mobile"><span>SYN-JOB-1<\/span><\/span>Sample Customer<\/div><div class="view-actions">/);
   assert.match(html, /<nav class="job-tabs" aria-label="Job">/);
   assert.match(html, /<a class="job-tab" href="#\/job\/SYN-JOB-1\/estimate" aria-current="page" data-nav="estimate">/);
   assert.match(html, /<span class="job-tab is-muted" aria-disabled="true" data-nav="draws">/, 'Draws is muted before acceptance');
@@ -447,4 +448,18 @@ test('Draws add rows take the footer until submitted or discarded, then the devi
 
   const refused = { ...device, state: 'refused', short: 'Refused', detail: 'The server refused this edit.', action: undefined };
   assert.equal(drawsStatus({ ...options, device: refused }), refused);
+});
+
+test('a missing job has a return link and the shell withholds its job navigation', async () => {
+  const source = readFileSync(new URL('../ui/JobApp.tsx', import.meta.url), 'utf8');
+  assert.match(source, /loadRefreshSettled \? 'This job was not found on this device or the server\.'/);
+  assert.match(source, /loadRefreshSettled && <a className="button" href="#\/">Back to Jobs<\/a>/);
+  assert.match(source, /showJobTabs=\{record !== null\}/);
+  const { AppShell } = await load<typeof import('./AppShell.tsx')>('/src/shell/AppShell.tsx');
+  const html = renderToStaticMarkup(createElement(AppShell, {
+    route: { name: 'job', jobId: 'SYN-MISSING' },
+    jobId: 'SYN-MISSING', stage: { hasEstimate: false, accepted: false },
+    jobCount: 0, showJobTabs: false, title: 'Job', children: null,
+  }));
+  assert.doesNotMatch(html, /class="job-tabs"|view-job-identity/);
 });

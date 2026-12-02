@@ -1,3 +1,4 @@
+import { displayDate } from '../ui/display-date.ts';
 import { useEffect, useState } from 'react';
 import { exclusionsId, papers, sampleWordingNotice, type PaperId, type Slot, type Slots, type WordingId, type WordingPack, type WordingRead } from '../documents/wording.ts';
 import { FormDialog } from '../shell/FormDialog.tsx';
@@ -85,7 +86,7 @@ export function WordingDialog({ paper, title, pending, onClose, onSave, onRemove
       {record?.sample && <p className="settings-sample-notice">{sampleWordingNotice}</p>}
       {removing && <p>Remove this wording?</p>}
       {ready && !removing && <>
-        {record ? <p className="settings-wording-source">{record.source} · {new Date(record.loadedAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}</p> : <p>Not loaded.</p>}
+        {record ? <p className="settings-wording-source">{record.source} · {displayDate(record.loadedAt)}</p> : <p>Not loaded.</p>}
         {record && 'slots' in record && slots.map((slot) => record.slots[slot] ? (
           <div className="helper-field" key={slot}><strong>{slotTitles[slot]}</strong><p className="settings-wording-text">{record.slots[slot]}</p></div>
         ) : null)}

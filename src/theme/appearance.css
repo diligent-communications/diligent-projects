@@ -49,7 +49,7 @@
 
 .theme-radio[aria-disabled="true"] { cursor: default; }
 
-.theme-option :is(.theme-export, .theme-more) { position: relative; }
+.theme-option .theme-more { position: relative; }
 
 .theme-menu {
   inset: auto;
@@ -108,8 +108,8 @@
 
 .theme-swatches-pair {
   display: flex;
-  flex-wrap: wrap;
-  gap: 4px 8px;
+  flex-direction: column;
+  gap: var(--base-size-2);
 }
 
 .theme-swatches {
@@ -118,8 +118,8 @@
 
 .theme-swatch {
   box-sizing: border-box;
-  width: 12px;
-  height: 12px;
+  width: var(--base-size-16);
+  height: var(--base-size-16);
   border: 1px solid var(--theme-border);
 }
 
@@ -172,7 +172,7 @@
 @media (width < 1000px) {
   .settings-head[data-settings-detail] .settings-mobile-back { flex: none; padding: 0; }
   .theme-editor-actions .button, .theme-option .theme-more, .theme-menu :is(a, button),
-  .theme-form-dialog :is(button, .form-input), .theme-editor .settings-control :is(button, input),
+  .theme-form-dialog button, .theme-editor .settings-control :is(button, input),
   .theme-colour-picker { min-width: 44px; min-height: 44px; }
   .theme-colour-picker > span { width: 32px; height: 32px; }
 }

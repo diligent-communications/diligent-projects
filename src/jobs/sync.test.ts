@@ -1507,8 +1507,9 @@ test('a fresh browser opens only the requested API job and leaves an existing de
   const realFetch = globalThis.fetch;
   globalThis.fetch = async () => jsonResponse(200, { revision: 5, snapshot });
   try {
-    assert.equal(await loadApiJob('SYN-DIFFERENT', 'tab-A'), null, 'a different job response cannot populate this address');
+    assert.equal(await loadApiJob('SYN-DIFFERENT', 'tab-A'), 'rejected', 'a different job response cannot populate this address');
     const opened = await loadApiJob(jobId, 'tab-A');
+    assert.ok(opened && typeof opened !== 'string');
     assert.deepEqual(opened?.snapshot, snapshot);
     assert.equal(opened?.baseRevision, 5);
     assert.deepEqual(opened?.documentSync, { 'doc-plan': 'server' });

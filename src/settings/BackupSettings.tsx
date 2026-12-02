@@ -1,23 +1,14 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { SettingsRow } from '../shell/SettingsRow.tsx';
-import { removeStatusItem, setStatusItem, type StatusItem } from '../shell/status.ts';
-import './backup.css';
-
-const statusKey = 'backup';
-
 function countText(count: string, name: string) {
   return count + ' ' + name + (count === '1' ? '' : 's');
 }
 
 export function BackupSettings() {
-  const [status, setStatus] = useState<Pick<StatusItem, 'detail' | 'tone' | 'state'> | null>(null);
-  useEffect(() => {
-    if (status) setStatusItem({ ...status, key: statusKey, name: status.detail, short: '' });
-  }, [status]);
-  useEffect(() => () => removeStatusItem(statusKey), []);
+  const [status, setStatus] = useState<{ detail: string; state: 'making' | 'saved' | 'failed' } | null>(null);
 
   async function download() {
-    setStatus({ detail: 'Making the backup…', tone: 'busy', state: 'making' });
+    setStatus({ detail: 'Making the backup…', state: 'making' });
     try {
       const response = await fetch('/api/backup', { cache: 'no-store' });
       if (!response.ok) {
@@ -36,10 +27,10 @@ export function BackupSettings() {
       const jobs = countText(response.headers.get('x-projects-backup-jobs') ?? '0', 'job');
       const files = countText(response.headers.get('x-projects-backup-files') ?? '0', 'file');
       const size = (blob.size / 1_000_000).toFixed(1) + ' MB';
-      setStatus({ detail: 'Backup saved: ' + jobs + ', ' + files + ', ' + size, tone: 'ok', state: 'saved' });
+      setStatus({ detail: 'Backup saved: ' + jobs + ', ' + files + ', ' + size, state: 'saved' });
     } catch (error) {
       const detail = error instanceof Error ? error.message : 'The local API did not answer.';
-      setStatus({ detail: 'Backup failed: ' + detail, tone: 'attention', state: 'failed' });
+      setStatus({ detail: 'Backup failed: ' + detail, state: 'failed' });
     }
   }
 
@@ -49,6 +40,8 @@ export function BackupSettings() {
         description="One file with every job, schedule, Draw, invoice, document and setting.">
         <button type="button" className="button" aria-describedby="setting-download-backup-description"
           disabled={status?.state === 'making'} onClick={() => void download()}>Download backup</button>
+        {status && <span className={status.state === 'failed' ? 'field-error' : 'settings-feedback'}
+          role={status.state === 'failed' ? 'alert' : 'status'}>{status.detail}</span>}
       </SettingsRow>
     </div>
   );
