@@ -707,7 +707,7 @@ export function EstimateScreen({
       const menuOpen = menu?.key === row.key && menu.place === 'sheet';
       return {
         key: row.key, values: {}, rowEnd: !amountLocked && !narrow ? 'helper' : undefined,
-        className: `${row.className}${errors || menuOpen ? ' has-cell-message' : ''}`,
+        className: `${row.className} estimate-category${errors || menuOpen ? ' has-cell-message' : ''}`,
         editable: editing ? amountLocked ? ['item'] : ['code', 'item'] : [],
         cells: {
           [titleColumn]: editing ? <div className="cell estimate-category-code">{amountLocked ? row.code : editField(row, 'code', `${row.name} code`, row.code)}</div>

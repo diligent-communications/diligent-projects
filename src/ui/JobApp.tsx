@@ -787,6 +787,7 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
   const differences = recovery ? snapshotDifferences(record.snapshot, recovery.other) : [];
   // Estimate's one header line: its name and the job, with Preview and Accept estimate at the right.
   const onEstimate = route.name === 'estimate' && record.snapshot.draft !== null;
+  const lockStatus = <span className="status-word">{lockLabel}</span>;
   const workingDraft = record.snapshot.draft;
   const workingNames = workingDraft && readEstimateDraft(workingDraft);
   const acceptedDraft = estimateLock?.acceptedDraft && readEstimateDraft(estimateLock.acceptedDraft);

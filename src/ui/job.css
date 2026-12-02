@@ -499,8 +499,9 @@
 }
 
 .estimate-screen .estimate-category-title .button { color: inherit; font-weight: inherit; padding-inline: 0; }
-.estimate-screen .estimate-category-code .cell-edit input { padding-inline: var(--base-size-2); }
+.estimate-screen :is(.estimate-category-code, .estimate-code) .cell-edit input { padding-inline: var(--base-size-2); }
 .estimate-screen .estimate-menu-cell { white-space: nowrap; }
+.estimate-screen .estimate-menu-cell > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .estimate-screen .estimate-row-menu { flex: 0 0 auto; margin-inline-start: auto; min-width: 20px; padding-inline: 0; }
 .estimate-screen .row-band-category .estimate-row-menu { color: inherit; }
 
@@ -537,6 +538,15 @@
 .estimate-row-actions button { flex: 0 0 auto; }
 .estimate-helper .estimate-edit-field input,
 .estimate-helper [data-estimate-pane-quantity] input { width: 100%; }
+
+@media (min-width: 601px) and (pointer: fine) {
+  .estimate-screen .sheet-grid [data-grid-host] .tabulator-row:is(.estimate-category, .row-item, .estimate-line, .estimate-add):not(.has-cell-message) .tabulator-cell {
+    min-height: calc(var(--dg-row-min-height) - var(--borderWidth-thin));
+    padding-block: calc(var(--base-size-4) - var(--borderWidth-thin));
+  }
+  .estimate-screen .estimate-add .form-input { min-height: var(--control-small-size); }
+  .estimate-screen .estimate-add [data-column="code"] .form-input { padding-inline: var(--base-size-2); }
+}
 
 @media (max-width: 600px) {
   .estimate-markup-fact .button, .estimate-screen .estimate-category-title .button,
