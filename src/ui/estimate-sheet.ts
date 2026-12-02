@@ -3,10 +3,10 @@ import { proposalContent, proposalListFields, putProposalRow, removeProposalRow,
 import { quantityEditUnresolved, type QuantityField } from '../estimate/quantity-input.ts';
 import type { SheetColumn } from '../grid/layout.ts';
 
-/** The 900 px wide layout follows estimate order. Item takes any spare room. */
+/** The 856 px wide layout follows estimate order. Item takes any spare room. */
 export const estimateColumns: SheetColumn[] = [
   { key: 'code', title: 'Code', type: 'text', width: 48, sortable: false, pin: 'left' },
-  { key: 'item', title: 'Item', type: 'text', width: 120, sortable: false, pin: 'left', grow: true },
+  { key: 'item', title: 'Item', type: 'text', width: 76, sortable: false, pin: 'left', grow: true },
   { key: 'lines', title: 'Lines', type: 'number', width: 48, sortable: false },
   { key: 'quantity', title: 'Qty', type: 'number', width: 72, sortable: false },
   { key: 'unit', title: 'Unit', type: 'text', width: 80, sortable: false },

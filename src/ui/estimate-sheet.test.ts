@@ -22,7 +22,7 @@ const estimateSheetRows = (rows: readonly EstimateTableRow[], draft: EstimateDra
 
 test('Estimate sheet: Code to Helper, nothing sorts, and Quantity is the two-column phone layout’s right slot', () => {
   assert.deepEqual(estimateColumns.map((column) => [column.key, column.title, column.width]), [
-    ['code', 'Code', 48], ['item', 'Item', 120], ['lines', 'Lines', 48], ['quantity', 'Qty', 72], ['unit', 'Unit', 80],
+    ['code', 'Code', 48], ['item', 'Item', 76], ['lines', 'Lines', 48], ['quantity', 'Qty', 72], ['unit', 'Unit', 80],
     ['unitCost', 'Unit cost', 88], ['cost', 'My cost', 108], ['markup', 'Markup', 88], ['tax', 'Tax', 44], ['charge', 'Total', 108], ['helper', 'Helper', 96],
   ]);
   assert.ok(estimateColumns.every((column) => column.sortable === false), 'a banded sheet keeps the document order');
@@ -134,12 +134,12 @@ test('Estimate sheet: the manual line and its item are tinted red, and the manua
   if (total.kind === 'total') assert.deepEqual([total.costCents, total.chargeCents], [15_000, 16_500]);
 });
 
-test('Estimate sheet: the columns fit at 1280 px without the helper and at 1920 px beside it', () => {
+test('Estimate sheet: the columns fit at 1280 px without the helper and at 1440 and 1920 px beside it', () => {
   const total = estimateColumns.reduce((sum, column) => sum + column.width, 0);
   const fit = (viewport: number, pane: number) => viewport - 192 - pane - 2 * 16 - 2 - 15;
-  assert.equal(total, 900);
-  assert.ok(total <= fit(1280, 0) && total <= fit(1440, 0) && total <= fit(1920, 320));
-  assert.ok(total > fit(1280, 288) && total > fit(1440, 320));
+  assert.equal(total, 856);
+  assert.ok(total <= fit(1280, 0) && total <= fit(1440, 320) && total <= fit(1920, 320));
+  assert.ok(total > fit(1280, 288));
   const width = (key: string) => estimateColumns.find((column) => column.key === key)!.width;
   // Measured in the browser at 14 px with 8 px cell padding and a 1 px rule: $9,999,999.99 semibold is 88 px.
   assert.ok(width('cost') >= 88 + 17 && width('charge') >= 88 + 17, 'Cost and Charge hold seven figures without wrapping or cutting');
@@ -151,7 +151,7 @@ test('Estimate reserves the desktop scroll gutter so rendering rows cannot chang
   assert.match(css, /@media screen and \(min-width: 1000px\) and \(pointer: fine\)\s*\{\s*\.app-content:has\(\.estimate-screen\)\s*\{\s*scrollbar-gutter: stable;/,
     'the desktop scroll container reserves room for the scrollbar before and after rows render');
 
-  for (const [viewport, helper, closedItem, openItem] of [[1280, 288, 259, 120], [1440, 320, 419, 120], [1920, 320, 899, 579]]) {
+  for (const [viewport, helper, closedItem, openItem] of [[1280, 288, 259, 76], [1440, 320, 419, 99], [1920, 320, 899, 579]]) {
     const sheet = viewport - 192 - 32 - 15 - 2;
     const closed = grownColumns(estimateColumns, sheet);
     const open = grownColumns(estimateColumns, sheet - helper);
