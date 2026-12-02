@@ -1,0 +1,372 @@
+import type { KeyboardEvent } from 'react';
+import { contingencyFormPending, draftKey, liveDraft, textState, type ContingencyForm, type DraftTable, type PendingState } from './client.ts';
+import { FieldNote, Money, sheetMoney, StatusWord } from './DrawHelperPanel.tsx';
+import { lineLimitCell, type DrawSheetRow } from './draws-sheet.ts';
+import { CellInput, CellMessage } from '../grid/cells.tsx';
+import type { SheetRow } from '../grid/SheetGrid.tsx';
+import { Icon } from '../shell/icons.tsx';
+import type { DrawHelperRow } from './engine.ts';
+import { formatMoney, formatRate, parseMoney, parsePercent, type Draw, type DrawBook } from './model.ts';
+import { type Apply, pctText, type PaneKey, useDraftField } from './draws-screen-shared.ts';
+
+export type RowContext = {
+  book: DrawBook;
+  draw: Draw;
+  locked: boolean;
+  busy: boolean;
+  drafts: DraftTable;
+  form: ContingencyForm;
+  apply: Apply;
+  open: (key: PaneKey) => void;
+  editForm: (patch: Partial<ContingencyForm>) => void;
+  add: () => void;
+  discard: () => void;
+};
+
+/**
+ * A sheet row for the grid (what each cell shows, and the cells you can type in), and under a line or the add row
+ * that holds a refused or unapplied value, a row of its own for the message and its Revert. The message runs across
+ * that row's empty cells, so it never covers a neighbouring cell.
+ */
+export function sheetRowsFor(row: DrawSheetRow, context: RowContext): SheetRow[] {
+  const one = sheetRowFor(row, context);
+  const message = messageRowFor(row, context);
+  return message ? [one, message] : [one];
+}
+
+function messageRowFor(row: DrawSheetRow, context: RowContext): SheetRow | null {
+  const { draw, locked } = context;
+  if (row.kind === 'add') {
+    const { form } = context;
+    const message = form.error ?? (contingencyFormPending(form) != null ? 'Not added yet' : null);
+    if (!message) return null;
+    return {
+      key: `${row.key}:message`,
+      className: `row-message${form.error ? ' is-refused' : ''}`,
+      values: {},
+      cells: { item: <div className="cell cell-main"><CellMessage onRevert={context.discard}>{message}</CellMessage></div> },
+      fallback: null,
+    };
+  }
+  if (row.kind !== 'line' || locked) return null;
+  const line = row.line;
+  const amountDraft = liveDraft(context.drafts, draftKey('amount', draw.drawId, line.lineId), formatMoney(line.actualDrawCents));
+  const percentDraft = liveDraft(context.drafts, draftKey('percent', draw.drawId, line.lineId), pctText(line.percentCompleteBps));
+  const kinds = `${amountDraft?.error ? ' msg-amount' : ''}${percentDraft?.error ? ' msg-percent' : !percentDraft?.state && line.percentCompleteStale ? ' msg-stale' : ''}`;
+  if (!kinds) return null;
+  return {
+    key: `${row.key}:message`,
+    className: `row-message${kinds}`,
+    values: {},
+    cells: { item: <LineMessageCell row={line} drawId={draw.drawId} busy={context.busy} apply={context.apply} /> },
+    fallback: null,
+  };
+}
+
+/** One sheet row for the grid: what each cell shows, and the cells you can type in. */
+function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
+  const { draw, locked } = context;
+  const costPlusJob = context.book.pricing === 'cost_plus';
+  if (row.kind === 'band') {
+    return { key: row.key, className: row.className, values: {}, cells: { item: <div className="cell band-title">{row.name}</div> }, fallback: <strong>{row.name}</strong> };
+  }
+  if (row.kind === 'total') {
+    const { totals } = row;
+    const limit = costPlusJob ? totals.billableCents ?? null : totals.leftCents;
+    return {
+      key: row.key,
+      className: row.className,
+      values: {},
+      cells: {
+        item: (
+          <div className="cell cell-main" data-lines-total={row.key === 'total' ? totals.thisDrawCents : undefined}>
+            <span className="row-title">{row.label}</span>
+            <span className="row-narrow">{costPlusJob ? 'Billable' : 'Left'} <Money cents={limit} /></span>
+          </div>
+        ),
+        approved: <div className="cell cell-money"><Money cents={totals.approvedCents} /></div>,
+        prior: <div className="cell cell-money"><Money cents={totals.priorCents} /></div>,
+        thisDraw: <div className="cell cell-money cell-side"><Money cents={totals.thisDrawCents} /></div>,
+        left: <div className="cell cell-money"><Money cents={limit} /></div>,
+      },
+      fallback: <><strong>{row.label}</strong><span className="money">{sheetMoney(totals.thisDrawCents)}</span></>,
+    };
+  }
+  if (row.kind === 'contingency') {
+    const charge = row.row;
+    const meta = [row.lineLabel ? `For ${row.lineLabel}` : null, charge.costCode ? `Cost code ${charge.costCode}` : null].filter(Boolean).join(' · ');
+    return {
+      key: row.key,
+      className: row.className,
+      values: {},
+      cells: {
+        item: (
+          <div className="cell cell-main" data-row-id={charge.rowId} title={meta || undefined}>
+            <button type="button" className="row-title row-open" onClick={() => context.open(row.key)}>{charge.description}</button>
+            {meta ? <span className="row-narrow">{meta}</span> : null}
+          </div>
+        ),
+        thisDraw: <div className="cell cell-money cell-side"><Money cents={charge.amountCents} /></div>,
+        done: locked ? null : (
+          <div className="cell">
+            <button
+              type="button"
+              className="button button-plain draws-cell-button"
+              aria-label={`Remove ${charge.description}`}
+              disabled={context.busy}
+              onClick={() => void context.apply({ type: 'remove_contingency_row', drawId: draw.drawId, rowId: charge.rowId })}
+            >
+              <Icon name="close" />
+            </button>
+          </div>
+        ),
+      },
+      fallback: <><span>{charge.description}</span><span className="money">{sheetMoney(charge.amountCents)}</span></>,
+    };
+  }
+  if (row.kind === 'add') {
+    const { form } = context;
+    const typed = contingencyFormPending(form) != null;
+    const state = form.error ? 'refused' : typed ? 'pending' : 'saved';
+    const onEnter = (event: KeyboardEvent<HTMLInputElement>) => {
+      if (event.key !== 'Enter' && event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key === 'Escape') context.discard();
+      else if (!context.busy) context.add();
+    };
+    // Add sits in the item cell's second line, as on the Change orders row, so a phone can tap it.
+    // The wide sheet still shows it in Done. Two elements, so the phone copy is not the wide one.
+    const addButton = (place: string) => (
+      <button key={place} type="button" className="button button-plain draws-cell-button" disabled={context.busy} onClick={context.add}>Add</button>
+    );
+    return {
+      key: row.key,
+      className: row.className,
+      values: {},
+      cells: {
+        item: (
+          <div className="cell cell-main">
+            <span className="cell-edit" data-cell-state={state}>
+              <input aria-label="New Contingency charge" placeholder="New charge" value={form.description} onChange={(event) => context.editForm({ description: event.target.value })} onKeyDown={onEnter} />
+            </span>
+            <span className="row-narrow">
+              {addButton('phone')}
+              <button type="button" className="row-open" onClick={() => context.open(row.key)}>Line and cost code</button>
+            </span>
+          </div>
+        ),
+        thisDraw: (
+          <div className="cell cell-money cell-side">
+            <span className="cell-edit" data-cell-state={state}>
+              <input aria-label="New Contingency charge amount" inputMode="decimal" placeholder="Amount" value={form.amount} aria-invalid={form.error ? true : undefined} onChange={(event) => context.editForm({ amount: event.target.value })} onKeyDown={onEnter} />
+            </span>
+          </div>
+        ),
+        done: <div className="cell">{addButton('wide')}</div>,
+      },
+      fallback: null,
+    };
+  }
+  if (row.kind !== 'line') throw new Error('Expected a Draw line');
+  const line = row.line;
+  const costPlusLine = line.pricing === 'cost_plus';
+  return {
+    key: row.key,
+    className: row.className,
+    values: {},
+    editable: locked ? [] : costPlusLine || costPlusJob ? ['thisDraw'] : ['thisDraw', 'percent'],
+    cells: {
+      item: <LineItemCell row={line} rowKey={row.key} drawId={draw.drawId} locked={locked} apply={context.apply} open={context.open} />,
+      approved: <div className="cell cell-money"><Money cents={line.approvedCents} /></div>,
+      prior: <div className="cell cell-money"><Money cents={line.priorBilledCents} /></div>,
+      thisDraw: (
+        <div className="cell cell-money cell-side">
+          {locked ? <Money cents={line.actualDrawCents} /> : <AmountCell row={line} rowKey={row.key} drawId={draw.drawId} apply={context.apply} />}
+        </div>
+      ),
+      percent: (
+        <div className="cell cell-money">
+          {costPlusLine ? 'Cost+' : locked ? (line.percentCompleteBps == null ? <span className="money-missing">—</span> : formatRate(line.percentCompleteBps)) : <PercentCell row={line} rowKey={row.key} drawId={draw.drawId} apply={context.apply} />}
+        </div>
+      ),
+      left: <div className="cell cell-money"><Money cents={lineLimitCell(line, costPlusJob)} /></div>,
+      done: (
+        <div className="cell draws-done">
+          <input
+            type="checkbox"
+            aria-label={`${line.label} done`}
+            checked={line.done}
+            disabled={locked || context.busy}
+            onChange={(event) => void context.apply({ type: 'mark_line_done', lineId: line.lineId, done: event.target.checked })}
+          />
+        </div>
+      ),
+      suggested: <div className="cell cell-money">{line.done ? <span className="money-missing">Closed</span> : <Money cents={line.suggestedBillCents} />}</div>,
+      status: <div className="cell cell-text"><StatusWord row={line} /></div>,
+    },
+    fallback: (
+      <>
+        <span>{line.label}</span>
+        <StatusWord row={line} />
+        <span className="money">{sheetMoney(line.actualDrawCents)}</span>
+      </>
+    ),
+  };
+}
+
+type LineCellProps = { row: DrawHelperRow; rowKey: string; drawId: string; apply: Apply };
+
+/** A line's This Draw and percent fields. Typed text lives in the screen's draft table, so it outlasts the row. */
+function useLineFields({ row, drawId, apply }: Omit<LineCellProps, 'rowKey'>) {
+  const amountKey = draftKey('amount', drawId, row.lineId);
+  const percentKey = draftKey('percent', drawId, row.lineId);
+  const amount = useDraftField(amountKey, formatMoney(row.actualDrawCents), (text) =>
+    textState(text, row.actualDrawCents, (typed) => parseMoney(typed) ?? 0),
+  );
+  const percent = useDraftField(percentKey, pctText(row.percentCompleteBps), (text) =>
+    text.trim() === '' ? null : textState(text, row.percentCompleteBps, (typed) => parsePercent(typed)),
+  );
+  // A refused amount stays in the box with its reason and blocks issue; it is never swapped for the old
+  // value, and anything typed while a write is out stays pending.
+  const commitAmount = () =>
+    amount.commit({
+      parse: (typed) => parseMoney(typed) ?? 0,
+      saved: row.actualDrawCents,
+      toText: formatMoney,
+      normalize: true,
+      send: (cents) => apply({ type: 'set_line_amount', drawId, lineId: row.lineId, currentCents: cents }, { fieldKey: amountKey }),
+    });
+  const commitPercent = (force = false) =>
+    percent.commit({
+      parse: (typed) => parsePercent(typed),
+      saved: row.percentCompleteBps,
+      toText: pctText,
+      skip: (bps) => bps == null,
+      force,
+      send: (bps) => apply({ type: 'apply_percent_complete', drawId, lineId: row.lineId, percentCompleteBps: bps ?? 0 }, { fieldKey: percentKey }),
+    });
+  return { amount, percent, commitAmount, commitPercent };
+}
+
+function cellState(field: { error: string | null; state: PendingState | null }, flagged = false): 'saved' | 'pending' | 'refused' {
+  return field.error ? 'refused' : field.state != null || flagged ? 'pending' : 'saved';
+}
+
+function AmountCell({ row, rowKey, drawId, apply }: LineCellProps) {
+  const { amount, commitAmount } = useLineFields({ row, drawId, apply });
+  return (
+    <CellInput
+      row={rowKey}
+      column="thisDraw"
+      label={`This Draw for ${row.label}`}
+      inputMode="decimal"
+      text={amount.text}
+      saved={formatMoney(row.actualDrawCents)}
+      state={cellState(amount)}
+      onText={amount.type}
+      onCommit={commitAmount}
+      onRevert={amount.discard}
+    />
+  );
+}
+
+function PercentCell({ row, rowKey, drawId, apply }: LineCellProps) {
+  const { percent, commitPercent } = useLineFields({ row, drawId, apply });
+  return (
+    <CellInput
+      row={rowKey}
+      column="percent"
+      label={`Percent complete for ${row.label}`}
+      inputMode="decimal"
+      text={percent.text}
+      saved={pctText(row.percentCompleteBps)}
+      state={cellState(percent, row.percentCompleteStale)}
+      onText={percent.type}
+      onCommit={() => commitPercent()}
+      onRevert={percent.discard}
+    />
+  );
+}
+
+/** The Item cell: the name (a tap opens the line in the pane), and on a phone the status word with any mark. */
+function LineItemCell({ row, rowKey, drawId, locked, apply, open }: LineCellProps & { locked: boolean; open: (key: PaneKey) => void }) {
+  const { amount, percent } = useLineFields({ row, drawId, apply });
+  const amountState = locked ? null : amount.state;
+  const flag = locked ? 'saved' : amount.error || percent.error ? 'refused' : amountState != null || percent.state != null || row.percentCompleteStale ? 'pending' : 'saved';
+  return (
+    <div className="cell cell-main" data-line-id={row.lineId}>
+      <button type="button" className="row-title row-open" onClick={() => open(rowKey)}>{row.label}</button>
+      <span className="row-narrow">
+        {flag === 'saved' ? <StatusWord row={row} /> : <span className="cell-flag" data-cell-state={flag}><StatusWord row={row} /></span>}
+        {row.done ? ' · Closed' : ''}
+      </span>
+    </div>
+  );
+}
+
+/** A line's refused amount or percent, or its out-of-date percent, with Revert or Recalculate, on its own row. */
+function LineMessageCell({ row, drawId, busy, apply }: { row: DrawHelperRow; drawId: string; busy: boolean; apply: Apply }) {
+  const { amount, percent, commitPercent } = useLineFields({ row, drawId, apply });
+  return (
+    <div className="cell cell-main" data-message-for={row.lineId}>
+      {amount.error ? <CellMessage onRevert={amount.discard}>{amount.error}</CellMessage> : null}
+      {percent.error ? <CellMessage onRevert={percent.discard}>{percent.error}</CellMessage> : null}
+      {!percent.error && percent.state == null && row.percentCompleteStale ? (
+        <span className="cell-message" role="alert">
+          <span className="cell-message-text">Out of date after a later Draw.</span>
+          <button type="button" className="cell-message-revert" disabled={busy} onClick={() => void commitPercent(true)}>
+            Recalculate {formatRate(row.percentCompleteBps)}
+          </button>
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+/** On a phone the pane carries the rest of the line: Approved, Prior, percent complete, Left and Done. */
+export function LineFields({ row, drawId, locked, busy, apply, costPlusJob }: { row: DrawHelperRow; drawId: string; locked: boolean; busy: boolean; apply: Apply; costPlusJob: boolean }) {
+  const { percent, commitPercent } = useLineFields({ row, drawId, apply });
+  return (
+    <>
+      <h3>Line</h3>
+      <dl className="helper-rows">
+        <div>
+          <dt>{costPlusJob ? 'Estimate' : 'Approved'}</dt>
+          <dd><Money cents={row.approvedCents} /></dd>
+        </div>
+        <div>
+          <dt>Prior</dt>
+          <dd><Money cents={row.priorBilledCents} /></dd>
+        </div>
+        <div>
+          <dt>{costPlusJob ? 'Billable' : 'Left'}</dt>
+          <dd><Money cents={lineLimitCell(row, costPlusJob)} /></dd>
+        </div>
+        {!costPlusJob && row.pricing === 'cost_plus' ? <div><dt>%</dt><dd>Cost+</dd></div> : null}
+      </dl>
+      <div className="helper-fields">
+        {locked || costPlusJob || row.pricing === 'cost_plus' ? null : (
+          <label className="helper-field">
+            % complete
+            <input
+              inputMode="decimal"
+              value={percent.text}
+              aria-invalid={percent.error ? true : undefined}
+              onChange={(event) => percent.type(event.target.value)}
+              onBlur={() => void commitPercent()}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') void commitPercent();
+              }}
+            />
+            <FieldNote field={percent} />
+          </label>
+        )}
+        <label className="helper-check">
+          <input type="checkbox" checked={row.done} disabled={locked || busy} onChange={(event) => void apply({ type: 'mark_line_done', lineId: row.lineId, done: event.target.checked })} />
+          Done
+        </label>
+      </div>
+    </>
+  );
+}
