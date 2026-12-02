@@ -276,6 +276,7 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
   // (a column hidden by the layout, or by a phone's two columns, has none).
   const keys = useMemo<SheetKeys>(() => {
     return {
+      statusKey: table,
       move(row, column, move) {
         const current = rowsRef.current;
         const getControl = (key: string, field: string) => {
@@ -305,7 +306,7 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
         return redrawing.current;
       },
     };
-  }, []);
+  }, [table]);
 
   // The focused row stays in the helper while the sheet, helper or panel controls have focus.
   useEffect(() => {
