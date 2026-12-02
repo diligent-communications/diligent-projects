@@ -32,7 +32,7 @@ const third = '3';
 const amount = (drawId: string, currentCents: number): DrawCommand => ({ type: 'set_line_amount', drawId, lineId: doors, currentCents });
 const charge = (drawId: string, amountCents: number): DrawCommand => ({
   type: 'add_contingency_row', drawId,
-  row: { rowId: `charge-${drawId}`, description: 'Synthetic charge', amountCents, attributedLineId: doors, costCode: null },
+  row: { taxable: true, rowId: `charge-${drawId}`, description: 'Synthetic charge', amountCents, attributedLineId: doors, costCode: null },
 });
 const billed = (book: DrawBook, drawId: string) => entryCents(findDraw(book, drawId), doors);
 const runFile = promisify(execFile);
@@ -90,7 +90,8 @@ test('Draws offline run persists, replays as a person and resolves competing CLI
   await cli('job.create', { customerName: 'Synthetic Customer', siteLabel: 'Synthetic Job Site' });
   const started = await cli('estimate.start', { baseRevision: 1, requestId: requestId() });
   const priced = await cli('estimate.set_quantity', { baseRevision: started.revision, requestId: requestId(), lineId: doors, quantity: 3 });
-  const accepted = await cli('estimate.accept', { requestId: requestId(), estimateRevision: priced.revision, contingencyCents: 50_000 });
+  const taxed = await cli('estimate.set_tax_rate', { baseRevision: priced.revision, requestId: requestId(), taxRateBps: 825 });
+  const accepted = await cli('estimate.accept', { requestId: requestId(), estimateRevision: taxed.revision, contingencyCents: 50_000 });
   await cli('contract.record_signed', { baseRevision: accepted.revision, requestId: requestId(), signedBy: 'Synthetic Customer', signedOn: '2020-01-01' });
   const standing = await readDrawsStanding(jobId, appFetch, storage);
   assert.equal(standing.kind, 'accepted');
@@ -128,7 +129,7 @@ test('Draws offline run persists, replays as a person and resolves competing CLI
   connected = false;
   enqueueEdit({ type: 'apply_percent_complete', drawId: first, lineId: 'materials', percentCompleteBps: 5000 });
   enqueueEdit(amount(first, 74_250));
-  enqueueEdit({ type: 'set_tax_rate', drawId: first, taxRateBps: 825 });
+  enqueueEdit({ type: 'set_line_note', drawId: first, lineId: doors, note: 'Synthetic first note' });
   addCharge(first, 12_000);
   const totals = drawTotals(shownBook(local), first);
   assert.equal(entryCents(findDraw(shownBook(local), first), 'materials'), 11_000);
@@ -158,7 +159,7 @@ test('Draws offline run persists, replays as a person and resolves competing CLI
   const history = await cli<{ data: { operation: string; actor: Actor }[] }>('draws.history');
   assert.deepEqual(history.data.slice(-4).map(({ operation, actor }) => [operation, actor.kind]), [
     ['draws.apply_percent_complete', 'person'], ['draws.set_line_amount', 'person'],
-    ['draws.set_tax_rate', 'person'], ['draws.add_contingency_row', 'person'],
+    ['draws.set_line_note', 'person'], ['draws.add_contingency_row', 'person'],
   ]);
   for (const request of requests) {
     const replay = await transport.send(request);
@@ -223,12 +224,12 @@ test('Draws offline run persists, replays as a person and resolves competing CLI
   assert.equal(await step(), 'sent');
   assert.equal(local.refusal?.code, 'contingency_overdraw');
   assert.ok(local.refusal);
-  enqueueEdit({ type: 'set_tax_rate', drawId: second, taxRateBps: 825 });
+  enqueueEdit({ type: 'set_line_note', drawId: second, lineId: doors, note: 'After refused charge' });
   assert.equal(await step(), 'idle');
   assert.match(drawsDeviceStatus(local, () => {}, false).detail, /2 edits are waiting/);
-  assert.equal(findDraw(shownBook(local), second).taxRateBps, null, 'the refused head hides the later edit until resolved');
+  assert.equal(findDraw(shownBook(local), second).entries.find((entry) => entry.lineId === doors)?.note, undefined, 'the refused head hides the later edit until resolved');
   access.set(dropEdit(local, local.refusal.requestId));
-  assert.equal(findDraw(shownBook(local), second).taxRateBps, 825);
+  assert.equal(findDraw(shownBook(local), second).entries.find((entry) => entry.lineId === doors)?.note, 'After refused charge');
   assert.equal(await step(), 'sent');
   refusedLocally(charge(second, 8_001), 'contingency_overdraw');
   addCharge(second, 8_000);

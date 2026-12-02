@@ -224,10 +224,9 @@ test('a Final Draw invoice prints the close-out columns and conditional final wa
   costPlus.approvedCents = 1000;
   const drawId = 'final';
   const requests = [
-    { type: 'add_change_order', changeOrder: { changeOrderId: 'co-test', description: 'Synthetic addition', amountCents: 1000 } },
+    { type: 'add_change_order', changeOrder: { taxable: true, changeOrderId: 'co-test', description: 'Synthetic addition', amountCents: 1000 } },
     { type: 'approve_change_order', changeOrderId: 'co-test', approvedBy: 'Synthetic Customer', approvedOn: '2026-11-30' },
     { type: 'create_draft', drawId },
-    { type: 'set_tax_rate', drawId, taxRateBps: 0 },
     { type: 'set_line_amount', drawId, lineId: 'ln-foundation', currentCents: 995_000 },
     { type: 'set_manual_cost', lineId: costPlus.lineId, manualCostCents: 1000 },
     { type: 'set_line_amount', drawId, lineId: costPlus.lineId, currentCents: 1100 },
@@ -320,7 +319,8 @@ for (const { change, unsent } of invoiceRefreshCases) {
     call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: 'Synthetic Site' });
     const started = call('estimate.start', { jobId, baseRevision: 1, requestId: 'start' });
     const priced = call('estimate.set_quantity', { jobId, baseRevision: started.revision, requestId: 'price', lineId: 'exterior-doors', quantity: 3 });
-    let { revision } = call('estimate.accept', { jobId, estimateRevision: priced.revision, requestId: 'accept' });
+    const taxed = call('estimate.set_tax_rate', { jobId, baseRevision: priced.revision, requestId: 'tax', taxRateBps: 0 });
+    let { revision } = call('estimate.accept', { jobId, estimateRevision: taxed.revision, requestId: 'accept' });
     ({ revision } = call('contract.record_signed', { jobId, baseRevision: revision, requestId: 'sign', signedBy: 'Synthetic Customer', signedOn: '2020-01-01' }));
     function write(name: string, requestId: string, fields: Record<string, unknown>) {
       ({ revision } = call(name, { jobId, baseRevision: revision, requestId, ...fields }));
@@ -328,7 +328,6 @@ for (const { change, unsent } of invoiceRefreshCases) {
     write('draws.create_draft', 'create', { drawId: 'issued' });
     write('draws.create_draft', 'other-create', { drawId: 'other' });
     write('draws.set_line_amount', 'amount', { drawId: 'issued', lineId: 'materials', currentCents: 10_000 });
-    write('draws.set_tax_rate', 'tax', { drawId: 'issued', taxRateBps: 0 });
 
     const issue = { jobId, baseRevision: revision, requestId: 'issue', drawId: 'issued' };
     if (change === 'finished') {
@@ -347,7 +346,7 @@ for (const { change, unsent } of invoiceRefreshCases) {
     assert.equal(record.base.invoices.issued?.status, issued ? 'issued' : 'missing');
     if (!issued) assert.match(render(record), /data-invoice-unfinished/);
     if (unsent) {
-      const edit = enqueue(record, { type: 'set_tax_rate', drawId: 'other', taxRateBps: 825 }, () => 'offline-tax');
+      const edit = enqueue(record, { type: 'set_line_note', drawId: 'other', lineId: 'materials', note: 'Synthetic note' }, () => 'offline-note');
       assert.ok(edit.ok);
       record = edit.record;
       storage.save(record);
@@ -362,7 +361,7 @@ for (const { change, unsent } of invoiceRefreshCases) {
       if (unsent) {
         assert.equal(next.base.book, record.base.book);
         assert.equal(next.saveState, 'local');
-        assert.equal(shownBook(next).draws.find((draw) => draw.drawId === 'other')?.taxRateBps, 825);
+        assert.equal(shownBook(next).draws.find((draw) => draw.drawId === 'other')?.entries.find((entry) => entry.lineId === 'materials')?.note, 'Synthetic note');
         storage.save(next);
       }
       record = next;
@@ -421,11 +420,9 @@ test('regression: Issue Draw confirmation and Bill to choice are bound to the Dr
 
   // Prepare two issuable drafts (d1 and d2).
   const meta = { actor: { kind: 'person' as const }, requestId: 'r', now: '2026-12-01T00:00:00.000Z', chargeId: 'chg-test' };
-  let book = applyDrawCommand(syntheticDrawBook(), { type: 'create_draft', drawId: 'd1' }, meta);
-  book = applyDrawCommand(book, { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 825 }, meta);
+  let book = applyDrawCommand(syntheticDrawBook(825), { type: 'create_draft', drawId: 'd1' }, meta);
   book = applyDrawCommand(book, { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 100_000 }, meta);
   book = applyDrawCommand(book, { type: 'create_draft', drawId: 'd2' }, meta);
-  book = applyDrawCommand(book, { type: 'set_tax_rate', drawId: 'd2', taxRateBps: 825 }, meta);
   book = applyDrawCommand(book, { type: 'set_line_amount', drawId: 'd2', lineId: 'ln-walls', currentCents: 50_000 }, meta);
   assert.deepEqual(issueBlockers(book, 'd1'), []);
   assert.deepEqual(issueBlockers(book, 'd2'), []);

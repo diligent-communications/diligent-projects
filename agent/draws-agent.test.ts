@@ -84,6 +84,7 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
     revision = ok(await call('estimate.set_quantity', { jobId, baseRevision: revision, requestId: `${jobId}-q-${row.lineId}`, lineId: row.lineId, quantity: 10 })).revision;
   }
   const priced = (ok(await call('estimate.read', { jobId })).rows as EstimateRow[]).filter((row) => row.kind === 'line');
+  revision = ok(await call('estimate.set_tax_rate', { jobId, baseRevision: revision, requestId: `${jobId}-rate`, taxRateBps: 0 })).revision;
   const acceptedEstimateRevision = revision;
   assert.ok(priced.every((row) => row.projection.chargeBeforeTaxCents !== null), 'every line is priced');
 
@@ -135,7 +136,6 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
 
   // A partial fixed-price Draw: half the line by percent complete, never past its approved amount.
   revision = ok(await call('draws.create_draft', { jobId, baseRevision: revision, requestId: `${jobId}-draft`, drawId: 'draw-1' })).revision;
-  revision = ok(await call('draws.set_tax_rate', { jobId, baseRevision: revision, requestId: `${jobId}-tax`, drawId: 'draw-1', taxRateBps: 0 })).revision;
   const noteInput = { jobId, baseRevision: revision, requestId: `${jobId}-note`, drawId: 'draw-1', lineId: line.lineId, note: 'Materials delivered' };
   for (const [changes, code] of [
     [{ note: 'x'.repeat(301) }, 'invalid_input'], [{ lineId: 'unused-line' }, 'unknown_line'], [{ drawId: 'unused-draw' }, 'unknown_draw'],
@@ -154,7 +154,7 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
   revision = ok(await call('draws.apply_percent_complete', { jobId, baseRevision: revision, requestId: `${jobId}-half`, drawId: 'draw-1', lineId: line.lineId, percentCompleteBps: 5000 })).revision;
 
   // An overage billed against Contingency: the pool pays, the line's approved amount stays as it was.
-  const overage = { rowId: 'overage-1', description: 'Extra blocking beyond the bid', amountCents: 120_000, attributedLineId: line.lineId, costCode: null };
+  const overage = { taxable: true, rowId: 'overage-1', description: 'Extra blocking beyond the bid', amountCents: 120_000, attributedLineId: line.lineId, costCode: null };
   revision = ok(await call('draws.add_contingency_row', { jobId, baseRevision: revision, requestId: `${jobId}-overage`, drawId: 'draw-1', row: overage })).revision;
   revision = ok(await call('contract.record_signed', { jobId, baseRevision: revision, requestId: `${jobId}-sign`, signedBy: 'Synthetic Customer', signedOn: '2020-01-01' })).revision;
   const contractCents = book.lines.reduce((sum, item) => sum + item.approvedCents, 0);
@@ -321,7 +321,7 @@ async function agentBillsChangeOrders(call: Call, jobId: string, appFetch: typeo
     return result;
   };
   const add = (changeOrderId: string, amountCents: number) =>
-    send('draws.add_change_order', `add-${changeOrderId}`, { changeOrder: { changeOrderId, amountCents, description: 'Add a side door' } });
+    send('draws.add_change_order', `add-${changeOrderId}`, { changeOrder: { taxable: true, changeOrderId, amountCents, description: 'Add a side door' } });
   const approve = (changeOrderId: string) =>
     send('draws.approve_change_order', `approve-${changeOrderId}`, { changeOrderId, approvedBy: 'Synthetic Customer', approvedOn: '2020-01-01' });
   await add('co-draft', 2000);
@@ -348,7 +348,6 @@ async function agentBillsChangeOrders(call: Call, jobId: string, appFetch: typeo
 
   for (const [drawId, currentCents] of [['co-draw-1', 6000], ['co-draw-2', 4000]] as const) {
     await send('draws.create_draft', `draft-${drawId}`, { drawId });
-    await send('draws.set_tax_rate', `tax-${drawId}`, { drawId, taxRateBps: 0 });
     await send('draws.set_line_amount', `amount-${drawId}`, { drawId, lineId: 'co-1', currentCents });
     const issued = await send('draws.issue_draw', `issue-${drawId}`, { drawId });
     const packet = (issued.data as { snapshot: DrawPacketSnapshot }).snapshot;
@@ -367,6 +366,7 @@ async function agentBillsCostPlus(call: Call, jobId: string, appFetch: typeof fe
   ok(await call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '10 Synthetic Way' }));
   const started = ok(await call('estimate.start', { jobId, baseRevision: 1, requestId: 'start' }));
   ok(await call('estimate.set_quantity', { jobId, baseRevision: started.revision, requestId: 'quantity', lineId: 'exterior-doors', quantity: 10 }));
+  ok(await call('estimate.set_tax_rate', { jobId, baseRevision: started.revision + 1, requestId: 'rate', taxRateBps: 0 }));
   const terms = wholeJob ? { pricing: 'cost_plus' } : { costPlus: { lineIds: ['materials'] } };
   const accepted = ok(await call('estimate.accept', { jobId, requestId: 'accept', contingencyCents: 500, ...terms }));
   const book = accepted.book as DrawBook;
@@ -389,7 +389,6 @@ async function agentBillsCostPlus(call: Call, jobId: string, appFetch: typeof fe
   await send('draws.attach_bill', 'attach', { billId: 'cost', lineId });
   for (const drawId of ['draw-1', 'draw-2']) {
     await send('draws.create_draft', `draft-${drawId}`, { drawId });
-    await send('draws.set_tax_rate', `tax-${drawId}`, { drawId, taxRateBps: 0 });
   }
   const drawId = 'draw-1';
   const breach = await command('draws.set_line_amount', 'over', { drawId, lineId, currentCents: 7 });
@@ -421,7 +420,7 @@ async function agentBillsCostPlus(call: Call, jobId: string, appFetch: typeof fe
   refusedWith(await command('draws.bill_remainder', 'remainder-missing-cost', { drawId: 'draw-2', lineId }), 'cost_plus_cost_missing');
   refusedWith(await command('draws.issue_draw', 'issue-2-missing', { drawId: 'draw-2' }), 'cost_plus_cost_missing');
   await send('draws.set_line_amount', 'clear', { drawId: 'draw-2', lineId, currentCents: 0 });
-  await send('draws.add_contingency_row', 'contingency', { drawId: 'draw-2', row: { rowId: 'extra', description: 'Synthetic work', amountCents: 10 } });
+  await send('draws.add_contingency_row', 'contingency', { drawId: 'draw-2', row: { taxable: true, rowId: 'extra', description: 'Synthetic work', amountCents: 10 } });
   await send('draws.issue_draw', 'issue-2', { drawId: 'draw-2' });
 
   assert.deepEqual(ok(await call('draws.reprint_packet', { jobId, drawId })).data, snapshot);
@@ -574,6 +573,7 @@ test('CLI and MCP close out a mixed job, freeze both waivers, and reopen the Fin
     ok(await app('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '10 Synthetic Way' }));
     ok(await app('estimate.start', { jobId, baseRevision: 1, requestId: 'start' }));
     ok(await app('estimate.set_quantity', { jobId, baseRevision: 2, requestId: 'quantity', lineId: 'exterior-doors', quantity: 10 }));
+    ok(await app('estimate.set_tax_rate', { jobId, baseRevision: 3, requestId: 'rate', taxRateBps: 825 }));
     let revision = ok(await cli('estimate.accept', { jobId, requestId: 'accept', contingencyCents: 50_000, costPlus: { lineIds: ['materials'] } })).revision;
     revision = ok(await mcp('contract.record_signed', { jobId, baseRevision: revision, requestId: 'sign', signedBy: 'Synthetic Customer', signedOn: '2020-01-01' })).revision;
     const settings = await app('billing.get_settings', {});
@@ -594,7 +594,7 @@ test('CLI and MCP close out a mixed job, freeze both waivers, and reopen the Fin
       return answer;
     };
     const addOrder = async (changeOrderId: string, amountCents: number) => {
-      await send(mcp, 'add_change_order', `add-${changeOrderId}`, { changeOrder: { changeOrderId, description: 'Add a side door', amountCents } });
+      await send(mcp, 'add_change_order', `add-${changeOrderId}`, { changeOrder: { taxable: true, changeOrderId, description: 'Add a side door', amountCents } });
       await send(mcp, 'approve_change_order', `approve-${changeOrderId}`, { changeOrderId, approvedBy: 'Synthetic Customer', approvedOn: '2020-01-01' });
     };
     const attachCost = async (billId: string, amountCents: number) => {
@@ -603,7 +603,6 @@ test('CLI and MCP close out a mixed job, freeze both waivers, and reopen the Fin
     };
     const startDraw = async (drawId: string) => {
       await send(app, 'create_draft', `draft-${drawId}`, { drawId });
-      await send(app, 'set_tax_rate', `tax-${drawId}`, { drawId, taxRateBps: 825 });
     };
     const bill = (drawId: string, lineId: string, currentCents: number) =>
       send(app, 'set_line_amount', `bill-${drawId}-${lineId}`, { drawId, lineId, currentCents });
@@ -619,7 +618,7 @@ test('CLI and MCP close out a mixed job, freeze both waivers, and reopen the Fin
     await send(app, 'apply_percent_complete', 'doors-half', { drawId: 'progress', lineId: 'exterior-doors', percentCompleteBps: 5000 });
     await bill('progress', 'materials', 16_500);
     await bill('progress', 'co-1', 60_000);
-    await send(app, 'add_contingency_row', 'extra', { drawId: 'progress', row: { rowId: 'c1', description: 'Extra work', amountCents: 12_000, attributedLineId: 'exterior-doors', costCode: null } });
+    await send(app, 'add_contingency_row', 'extra', { drawId: 'progress', row: { taxable: true, rowId: 'c1', description: 'Extra work', amountCents: 12_000, attributedLineId: 'exterior-doors', costCode: null } });
     const progress = await readInvoice(await send(cli, 'issue_draw', 'progress-issue', { drawId: 'progress' }));
     assert.equal(progress.face.waiver?.kind, 'conditional_progress');
     assert.equal(progress.face.waiver.amountCents, 363_720);

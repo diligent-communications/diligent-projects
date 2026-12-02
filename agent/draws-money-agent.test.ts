@@ -97,8 +97,9 @@ test('the mixed money run issues both waivers and reissues the Final Draw under 
     ok(await cli('job.create', { jobId, customerName: 'Synthetic Customer A', siteLabel: 'Sample job site' }));
     const estimate = ok(await mcp('estimate.start', { jobId, baseRevision: 1, requestId: 'start-estimate' }));
     const priced = ok(await cli('estimate.set_quantity', { jobId, baseRevision: estimate.revision, requestId: 'price-doors', lineId: 'exterior-doors', quantity: 10 }));
+    const taxed = ok(await cli('estimate.set_tax_rate', { jobId, baseRevision: priced.revision, requestId: 'rate', taxRateBps: 825 }));
     const accepted = ok<Write & { book: DrawBook }>(await mcp('estimate.accept', {
-      jobId, requestId: 'accept', estimateRevision: priced.revision, contingencyCents: 50_000,
+      jobId, requestId: 'accept', estimateRevision: taxed.revision, contingencyCents: 50_000,
       pricing: 'fixed_price', costPlus: { lineIds: ['materials'] },
     }));
     assert.deepEqual(accepted.book.lines.map(({ lineId, approvedCents, pricing }) => [lineId, approvedCents, pricing]), [
@@ -128,7 +129,6 @@ test('the mixed money run issues both waivers and reissues the Final Draw under 
     const readPacket = async (drawId: string) => ok<{ data: DrawPacketSnapshot }>(await callDrawsOperation('draws.reprint_packet', { jobId, drawId }, appFetch)).data;
     const createDraw = async (drawId: string) => {
       await write(cli, 'create_draft', `create-${drawId}`, { drawId });
-      await write(mcp, 'set_tax_rate', `tax-${drawId}`, { drawId, taxRateBps: 825 });
     };
     const amount = (call: Call, drawId: string, lineId: string, currentCents: number, id = `bill-${drawId}-${lineId}`) =>
       write(call, 'set_line_amount', id, { drawId, lineId, currentCents });
@@ -136,7 +136,7 @@ test('the mixed money run issues both waivers and reissues the Final Draw under 
       await write(mcp, 'register_bill', `register-${billId}`, { source: 'synthetic_feed', bill: { billId, vendorLabel: 'Synthetic Supply', billNumber: billId, description: 'Materials', amountCents } });
       await write(cli, 'attach_bill', `attach-${billId}`, { billId, lineId: 'materials' });
     };
-    const order = (changeOrderId: string, description: string, amountCents: number) => ({ changeOrder: { changeOrderId, description, amountCents } });
+    const order = (changeOrderId: string, description: string, amountCents: number) => ({ changeOrder: { taxable: true, changeOrderId, description, amountCents } });
     const approve = (changeOrderId: string) => ({ changeOrderId, approvedBy: 'Synthetic Customer A', approvedOn: '2020-01-01' });
 
     refuses(await cli('draws.add_change_order', request('empty-order', order('co-1', 'Add a side door', 0))), 'change_order_amount_zero');
@@ -152,7 +152,7 @@ test('the mixed money run issues both waivers and reissues the Final Draw under 
     refuses(await mcp('draws.set_line_amount', request('cost-plus-first-over', { drawId: first, lineId: 'materials', currentCents: 16_501 })), 'line_ceiling_exceeded');
     await amount(cli, first, 'materials', 16_500);
     await amount(mcp, first, 'co-1', 60_000);
-    await write(cli, 'add_contingency_row', 'contingency', { drawId: first, row: { rowId: 'overage', description: 'Synthetic extra work', amountCents: 12_000, attributedLineId: 'exterior-doors', costCode: null } });
+    await write(cli, 'add_contingency_row', 'contingency', { drawId: first, row: { taxable: true, rowId: 'overage', description: 'Synthetic extra work', amountCents: 12_000, attributedLineId: 'exterior-doors', costCode: null } });
     assert.equal((await readDraft(first)).totals.contractCents, 645_000);
     const progressInput = request('issue-progress', { drawId: first });
     const progressIssue = await write<Issue>(mcp, 'issue_draw', 'issue-progress', { drawId: first });

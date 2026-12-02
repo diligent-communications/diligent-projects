@@ -238,6 +238,7 @@ test('an unchanged reacceptance carries its live signing, a changed packet needs
   call('documents.load_wording', { baseRevision: 1, requestId: 'dated-terms',
     pack: { schema: 'wording-pack/v1', source: 'Synthetic', papers: { 'contract.terms': { body: 'Accepted on {acceptedDate}.' } } },
   });
+  call('estimate.set_tax_rate', { baseRevision: 3, requestId: 'tax', taxRateBps: 825 });
   call('estimate.accept', { requestId: 'accept' });
   let drawRevision = 1;
   const write = (name: string, requestId: string, input: Record<string, unknown>) => {
@@ -247,13 +248,12 @@ test('an unchanged reacceptance carries its live signing, a changed packet needs
   };
   const drawId = 'draw-one';
   write('draws.create_draft', 'draft', { drawId });
-  write('draws.set_tax_rate', 'tax', { drawId, taxRateBps: 825 });
   write('draws.set_line_amount', 'line', { drawId, lineId: 'materials', currentCents: 11_000 });
   const first = call('preview.read') as unknown as Preview;
   const signingInput = { signedBy: 'Synthetic Customer', signedOn: '2026-12-01' };
   const firstSigningBase = drawRevision;
   const signed = write('contract.record_signed', 'signed-first', signingInput).data as { signing: { estimateRevision: number; packetDigest: string } };
-  assert.equal(signed.signing.estimateRevision, 3);
+  assert.equal(signed.signing.estimateRevision, 4);
   assert.equal(signed.signing.packetDigest, first.packet.digest);
   assert.equal(call('preview.read').signed, 'signed_copy_pending');
   const { invoiceId } = write('draws.issue_draw', 'issue', { drawId }).invoice as { invoiceId: string };
@@ -276,19 +276,19 @@ test('an unchanged reacceptance carries its live signing, a changed packet needs
   write('estimate.unlock', 'unlock-unchanged', { reason: 'Review synthetic scope' });
   assert.equal((call('contract.read').data as { status: string }).status, 'signed_copy_attached');
   assert.equal(call('preview.read').signed, 'not_accepted');
-  assert.equal(call('preview.read', { revision: 3 }).signed, 'signed_copy_attached');
+  assert.equal(call('preview.read', { revision: 4 }).signed, 'signed_copy_attached');
   const later = result(runOperation(store, 'estimate.accept', { jobId, requestId: 'reaccept-unchanged' }, actor, () => '2026-12-02T19:00:00.000Z')) as { revision: number };
   drawRevision = later.revision;
   assert.deepEqual(call('preview.read').packet, first.packet);
   assert.equal(call('preview.read').signed, 'signed_copy_attached');
   write('estimate.unlock', 'unlock-changed', { reason: 'Change synthetic scope' });
-  call('estimate.set_quantity', { baseRevision: 3, requestId: 'more-doors', lineId: 'exterior-doors', quantity: 4 });
+  call('estimate.set_quantity', { baseRevision: 4, requestId: 'more-doors', lineId: 'exterior-doors', quantity: 4 });
   drawRevision = call('estimate.accept', { requestId: 'reaccept-changed' }).revision as number;
   const second = call('preview.read') as unknown as Preview;
   assert.equal(second.packet.contractorChargeCents, 220_000);
   assert.notEqual(second.packet.digest, first.packet.digest);
   assert.equal(second.signed, 'needs_signature');
-  assert.equal(call('preview.read', { revision: 3 }).signed, 'signed_copy_attached');
+  assert.equal(call('preview.read', { revision: 4 }).signed, 'signed_copy_attached');
   write('contract.record_signed', 'signed-second', signingInput);
   const contract = call('contract.read').data as { packetDigest: string; signings: { packetDigest: string }[] };
   assert.equal(contract.packetDigest, second.packet.digest);

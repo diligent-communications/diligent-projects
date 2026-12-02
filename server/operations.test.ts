@@ -864,6 +864,7 @@ test('a flat estimate reads without changing the jobs file, then accepts, signs,
     templateId: templateOnDisk.id, draft: deriveDraft(templateOnDisk, jobId), documents: [],
   };
   const flat = olderTemplateSnapshot(starter, jobId);
+  if (flat.draft) flat.draft.taxRateBps = 0;
   store.createJob(jobId, flat);
   const file = join(store.directory, 'jobs.json');
   const bytes = readFileSync(file);
@@ -887,7 +888,6 @@ test('a flat estimate reads without changing the jobs file, then accepts, signs,
   const drawId = 'draw-1';
   for (const [name, fields] of [
     ['create_draft', {}],
-    ['set_tax_rate', { taxRateBps: 0 }],
     ['set_line_amount', { lineId: 'materials', currentCents: 100 }],
     ['issue_draw', {}],
   ] as const) {

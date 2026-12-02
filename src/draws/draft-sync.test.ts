@@ -21,9 +21,9 @@ const doors = 'exterior-doors';
 const agent = { kind: 'agent', label: 'Synthetic writer' } as const;
 const create = (drawId: string): DrawCommand => ({ type: 'create_draft', drawId });
 const amount = (drawId: string, currentCents: number): DrawCommand => ({ type: 'set_line_amount', drawId, lineId: doors, currentCents });
-const tax = (drawId: string, taxRateBps: number): DrawCommand => ({ type: 'set_tax_rate', drawId, taxRateBps });
+const note = (drawId: string, value: number): DrawCommand => ({ type: 'set_line_note', drawId, lineId: doors, note: String(value) });
 const charge = (drawId: string, amountCents: number): DrawCommand => ({
-  type: 'add_contingency_row', drawId, row: { rowId: `charge-${drawId}`, description: 'Synthetic charge', amountCents, attributedLineId: doors, costCode: null },
+  type: 'add_contingency_row', drawId, row: { taxable: true, rowId: `charge-${drawId}`, description: 'Synthetic charge', amountCents, attributedLineId: doors, costCode: null },
 });
 const cents = (book: DrawBook, drawId: string) => entryCents(findDraw(book, drawId), doors);
 
@@ -40,7 +40,8 @@ async function setup(t: TestContext, ...draftIds: string[]) {
   }
   getResult('job.create', { customerName: 'Sample Customer', siteLabel: '100 Synthetic Street' });
   const started = getResult<{ revision: number }>('estimate.start', { baseRevision: 1, requestId: newId() });
-  getResult('estimate.set_quantity', { baseRevision: started.revision, requestId: newId(), lineId: doors, quantity: 3 });
+  const priced = getResult<{ revision: number }>('estimate.set_quantity', { baseRevision: started.revision, requestId: newId(), lineId: doors, quantity: 3 });
+  getResult('estimate.set_tax_rate', { baseRevision: priced.revision, requestId: newId(), taxRateBps: 825 });
   const accepted = getResult<{ revision: number }>('estimate.accept', { requestId: newId(), contingencyCents: 50_000 });
   getResult('contract.record_signed', { baseRevision: accepted.revision, requestId: newId(), signedBy: 'Synthetic Customer', signedOn: '2020-01-01' });
 
@@ -89,7 +90,7 @@ test('four offline edits survive serialization, sync in order and replay without
   const base = access.get().base.revision;
   add({ type: 'apply_percent_complete', drawId: '1', lineId: 'materials', percentCompleteBps: 5000 });
   add(amount('1', 74_250));
-  add(tax('1', 825));
+  add(note('1', 825));
   add(charge('1', 12_000));
   const totals = drawTotals(shownBook(access.get()), '1');
   assert.deepEqual([totals.subtotalCents, totals.taxCents, totals.customerChargeCents], [97_250, 8_023, 105_273]);
@@ -113,7 +114,7 @@ test('four offline edits survive serialization, sync in order and replay without
   }
   assert.deepEqual(sent[0], sent[1]);
   assert.deepEqual(sent.slice(1).map(({ name }) => name), [
-    'draws.apply_percent_complete', 'draws.set_line_amount', 'draws.set_tax_rate', 'draws.add_contingency_row',
+    'draws.apply_percent_complete', 'draws.set_line_amount', 'draws.set_line_note', 'draws.add_contingency_row',
   ]);
   assert.ok(sent.every(({ actor }) => actor.kind === 'person'));
   assert.equal(await step(), 'idle');
@@ -129,13 +130,13 @@ test('four offline edits survive serialization, sync in order and replay without
 
 test('a lost answer is resolved by exact replay before pausing for the competing revision', async (t) => {
   const { access, add, sent, fault, step, saved, editServer, newId } = await setup(t, '1');
-  add(tax('1', 825));
+  add(note('1', 825));
   add(amount('1', 80_000));
   fault.write = 'damaged';
   assert.equal(await step(), 'unknown');
   fault.write = 'lose';
   assert.equal(await step(), 'unknown');
-  const taxRevision = (await saved()).revision;
+  const noteRevision = (await saved()).revision;
   editServer({ type: 'register_bill', source: 'synthetic_feed', bill: {
     billId: 'bill-1', vendorLabel: 'Sample Supply', billNumber: 'S-1', description: 'Synthetic material', amountCents: 10_000,
   } });
@@ -143,7 +144,7 @@ test('a lost answer is resolved by exact replay before pausing for the competing
   fault.write = undefined;
   fault.read = 'offline';
   assert.equal(await step(), 'unreachable');
-  assert.equal(access.get().base.revision, taxRevision);
+  assert.equal(access.get().base.revision, noteRevision);
   assert.equal(access.get().queue.length, 1);
   assert.equal(access.get().saveState, 'conflict');
   assert.deepEqual(sent[0], sent[1]);
@@ -154,7 +155,7 @@ test('a lost answer is resolved by exact replay before pausing for the competing
   assert.equal(await step(), 'checked');
   const local = access.get();
   assert.equal(local.conflict?.serverRevision, competitor);
-  assert.equal((await saved()).revision, competitor, 'replaying the tax adds no revision');
+  assert.equal((await saved()).revision, competitor, 'replaying the note adds no revision');
   assert.equal(cents(shownBook(local), '1'), 80_000);
   assert.deepEqual(drawsDifferences(shownBook(local), local.conflict!.serverBook), [
     'Draft 1 · Exterior doors: This Draw $800.00 on this device, $1,000.00 saved',
@@ -176,9 +177,9 @@ test('stale create keeps the queue, then dropping the refused create cannot edit
   const { access, add, sent, step, saved, editServer, newId } = await setup(t);
   add(create('same'));
   add(amount('same', 77_000));
-  add(tax('same', 825));
+  add(note('same', 825));
   add(create('different'));
-  add(tax('different', 0));
+  add(note('different', 0));
   editServer(create('same'));
   const competingRevision = editServer(amount('same', 10_000)).revision;
   assert.equal(await step(), 'checked');
@@ -198,20 +199,20 @@ test('stale create keeps the queue, then dropping the refused create cannot edit
   assert.equal(await step(), 'idle');
   assert.equal(canRunOnline(access.get()), false);
   access.set(dropEdit(access.get(), access.get().refusal!.requestId));
-  assert.deepEqual(access.get().queue.map(({ command }) => command), [create('different'), tax('different', 0)]);
+  assert.deepEqual(access.get().queue.map(({ command }) => command), [create('different'), note('different', 0)]);
   assert.equal(await step(), 'sent');
   assert.equal(await step(), 'sent');
   const final = await saved();
   assert.equal(cents(final.book, 'same'), 10_000);
-  assert.equal(findDraw(final.book, 'same').taxRateBps, null);
-  assert.equal(findDraw(final.book, 'different').taxRateBps, 0);
+  assert.equal(findDraw(final.book, 'same').entries.find((entry) => entry.lineId === doors)?.note, undefined);
+  assert.equal(findDraw(final.book, 'different').entries.find((entry) => entry.lineId === doors)?.note, '0');
 });
 
 test('line and pool limits hold offline and at sync to the cent, including another draft reservation', async (t) => {
   const { access, add, checkLocalRefusal, step, saved, editServer, newId } = await setup(t, '1', '2', '3');
   // Start with an unissued first draw, so both of these edits are valid on the device.
   editServer(amount('1', 80_000));
-  editServer(tax('1', 0));
+  editServer(note('1', 0));
   editServer(charge('1', 12_000));
   access.set(localFromServer(jobId, await saved()));
   checkLocalRefusal(amount('2', 148_501), 'line_ceiling_exceeded');
@@ -245,11 +246,11 @@ test('line and pool limits hold offline and at sync to the cent, including anoth
 test('replayed percent uses the newly issued amount and queued edits to issued or deleted drafts are refused', async (t) => {
   const { access, add, step, saved, editServer, newId } = await setup(t, '1', '2', '3');
   editServer(amount('1', 80_000));
-  editServer(tax('1', 0));
+  editServer(note('1', 0));
   access.set(localFromServer(jobId, await saved()));
   add({ type: 'apply_percent_complete', drawId: '2', lineId: doors, percentCompleteBps: 10000 });
   add(amount('1', 100));
-  add(tax('3', 0));
+  add(note('3', 0));
   assert.equal(cents(shownBook(access.get()), '2'), 148_500);
   editServer({ type: 'issue_draw', drawId: '1' });
   editServer({ type: 'remove_draft', drawId: '3' });

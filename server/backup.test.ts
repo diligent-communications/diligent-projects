@@ -112,6 +112,7 @@ function usedInstall({ call }: Awaited<ReturnType<typeof start>>) {
       rev = ok(call('estimate.set_quantity', { jobId, baseRevision: rev, requestId: 'quantity-' + row.lineId, lineId: row.lineId, quantity: 10 })).revision;
     }
   }
+  rev = ok(call('estimate.set_tax_rate', { jobId, baseRevision: rev, requestId: 'rate', taxRateBps: 825 })).revision;
   const accepted = ok<{ book: { lines: Array<{ lineId: string; approvedCents: number }> } }>(
     call('estimate.accept', { jobId, requestId: 'accept', contingencyCents: 500_000 }),
   );
@@ -133,7 +134,6 @@ function usedInstall({ call }: Awaited<ReturnType<typeof start>>) {
   });
   draw('draws.create_draft', { drawId });
   draw('draws.set_line_amount', { drawId, lineId: line.lineId, currentCents: 1234 });
-  draw('draws.set_tax_rate', { drawId, taxRateBps: 825 });
   return { jobId, drawId, baseRevision: rev, requestId: 'issue-draw', billToCustomerId: customerId };
 }
 

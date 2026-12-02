@@ -4,9 +4,10 @@ import type { DrawBook } from './model.ts';
  * Synthetic Draws job for tests and the module preview. Every name here is invented;
  * nothing comes from a real customer, vendor or job.
  */
-export function syntheticDrawBook(): DrawBook {
+export function syntheticDrawBook(taxRateBps: number | null = 0): DrawBook {
   return {
     jobId: 'job-synthetic-1',
+    taxRateBps,
     customerLabel: 'Sample Customer',
     jobLabel: '100 Synthetic Street',
     categories: [
@@ -17,6 +18,7 @@ export function syntheticDrawBook(): DrawBook {
     lines: [
       {
         lineId: 'ln-foundation',
+        taxable: true,
         categoryId: 'cat-site',
         label: 'Foundation',
         approvedCents: 1_000_000,
@@ -28,6 +30,7 @@ export function syntheticDrawBook(): DrawBook {
       },
       {
         lineId: 'ln-walls',
+        taxable: true,
         categoryId: 'cat-frame',
         label: 'Wall framing',
         approvedCents: 2_400_000,
@@ -39,6 +42,7 @@ export function syntheticDrawBook(): DrawBook {
       },
       {
         lineId: 'ln-grading',
+        taxable: true,
         categoryId: 'cat-site',
         label: 'Grading',
         approvedCents: 300_000,
@@ -50,6 +54,7 @@ export function syntheticDrawBook(): DrawBook {
       },
       {
         lineId: 'ln-paint-a',
+        taxable: true,
         categoryId: 'cat-finish',
         label: 'Paint',
         approvedCents: 450_000,
@@ -61,6 +66,7 @@ export function syntheticDrawBook(): DrawBook {
       },
       {
         lineId: 'ln-paint-b',
+        taxable: true,
         categoryId: 'cat-finish',
         label: 'Paint',
         approvedCents: 150_000,

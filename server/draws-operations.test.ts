@@ -112,25 +112,24 @@ function failure(answer: DrawsOperationAnswer, status: number, code: string) {
   return failed.error;
 }
 
-function seeded(): DrawsStore {
+function seeded(taxRateBps: number | null = 0): DrawsStore {
   const store = freshStore();
-  ok(call(store, 'draws.create_book', { requestId: 'create-1', book: syntheticDrawBook() }));
+  ok(call(store, 'draws.create_book', { requestId: 'create-1', book: syntheticDrawBook(taxRateBps) }));
   return store;
 }
 
 test('change orders bill from their own limits and freeze their paperwork across issue, reopen and reissue', () => {
-  const store = seeded();
+  const store = seeded(825);
   const send = (name: string, input: Record<string, unknown>) => ok(write(store, `draws.${name}`, input));
   const refuse = (name: string, input: Record<string, unknown>, status: number, code: string) =>
     failure(write(store, `draws.${name}`, input), status, code);
   const add = (changeOrderId: string, amountCents: number) => ({
-    changeOrder: { changeOrderId, description: 'Add a side door', amountCents, attributedLineId: 'ln-foundation', costCode: 'SYN-DOOR' },
+    changeOrder: { taxable: true, changeOrderId, description: 'Add a side door', amountCents, attributedLineId: 'ln-foundation', costCode: 'SYN-DOOR' },
   });
   const approval = (changeOrderId: string) => ({ changeOrderId, approvedBy: 'Synthetic Customer', approvedOn: '2026-11-29' });
   const bill = (drawId: string, lineId: string, currentCents: number) => ({ drawId, lineId, currentCents });
   const newDraw = (drawId: string) => {
     send('create_draft', { drawId });
-    send('set_tax_rate', { drawId, taxRateBps: 825 });
   };
   const readDraw = (drawId: string) => ok(call(store, 'draws.get_draw', { drawId })).data as { helperRows: DrawHelperRow[]; totals: DrawTotals };
   const register = () => (ok(call(store, 'draws.get_book', {})).data as {
@@ -171,7 +170,7 @@ test('change orders bill from their own limits and freeze their paperwork across
   send('set_line_amount', bill('d1', 'ln-foundation', 20_000));
   send('set_line_amount', bill('d1', 'co-1', 60_000));
   refuse('void_change_order', { changeOrderId: 'co-1', reason: 'Synthetic correction' }, 409, 'change_order_billed');
-  send('add_contingency_row', { drawId: 'd1', row: { rowId: 'pool-1', description: 'Add drain', amountCents: 12_000, attributedLineId: 'ln-foundation' } });
+  send('add_contingency_row', { drawId: 'd1', row: { taxable: true, rowId: 'pool-1', description: 'Add drain', amountCents: 12_000, attributedLineId: 'ln-foundation' } });
   const d1 = send('issue_draw', { drawId: 'd1' });
   const d1Invoice = (d1 as WriteResult & { invoice: { invoiceId: string } }).invoice.invoiceId;
   const first = packet('d1');
@@ -337,7 +336,7 @@ test('writes need a base revision, refuse a stale one with the server revision, 
 test('the full acceptance flow through operations, with person and agent attribution', () => {
   const store = seeded();
   ok(write(store, 'draws.create_draft', { drawId: 'd1' }));
-  ok(write(store, 'draws.set_tax_rate', { drawId: 'd1', taxRateBps: 0 }, agent));
+  ok(write(store, 'draws.set_line_note', { drawId: 'd1', lineId: 'ln-walls', note: 'Synthetic note' }, agent));
   ok(write(store, 'draws.set_line_amount', { drawId: 'd1', lineId: 'ln-foundation', currentCents: 800_000 }));
   const firstIssue = ok(write(store, 'draws.issue_draw', { drawId: 'd1' }, agent));
   const firstSnapshot = (firstIssue.data as { snapshot: DrawPacketSnapshot }).snapshot;
@@ -345,15 +344,14 @@ test('the full acceptance flow through operations, with person and agent attribu
   assert.deepEqual(firstIssue.history?.actor, agent);
 
   ok(write(store, 'draws.create_draft', { drawId: 'd2' }));
-  ok(write(store, 'draws.set_tax_rate', { drawId: 'd2', taxRateBps: 0 }));
   failure(write(store, 'draws.set_line_amount', { drawId: 'd2', lineId: 'ln-foundation', currentCents: 200_001 }), 422, 'line_ceiling_exceeded');
   ok(write(store, 'draws.set_line_amount', { drawId: 'd2', lineId: 'ln-foundation', currentCents: 200_000 }));
   failure(
-    write(store, 'draws.add_contingency_row', { drawId: 'd2', row: { rowId: 'c0', description: 'Too much', amountCents: 500_001, attributedLineId: null, costCode: null } }),
+    write(store, 'draws.add_contingency_row', { drawId: 'd2', row: { taxable: true, rowId: 'c0', description: 'Too much', amountCents: 500_001, attributedLineId: null, costCode: null } }),
     422,
     'contingency_overdraw',
   );
-  ok(write(store, 'draws.add_contingency_row', { drawId: 'd2', row: { rowId: 'c1', description: 'Extra footing depth', amountCents: 120_000, attributedLineId: 'ln-foundation', costCode: '03-100' } }));
+  ok(write(store, 'draws.add_contingency_row', { drawId: 'd2', row: { taxable: true, rowId: 'c1', description: 'Extra footing depth', amountCents: 120_000, attributedLineId: 'ln-foundation', costCode: '03-100' } }));
   const view = ok(call(store, 'draws.get_draw', { drawId: 'd2' })).data as { blockers: string[]; contingency: { remainingCents: number } };
   assert.deepEqual(view.blockers, []);
   assert.equal(view.contingency.remainingCents, 380_000);
@@ -369,15 +367,14 @@ test('the full acceptance flow through operations, with person and agent attribu
 
   const history = ok(call(store, 'draws.history', {})).data as { operation: string; actor: Actor }[];
   assert.deepEqual(history.find((entry) => entry.operation === 'draws.issue_draw')?.actor, agent);
-  assert.deepEqual(history.find((entry) => entry.operation === 'draws.set_tax_rate')?.actor, agent);
+  assert.deepEqual(history.find((entry) => entry.operation === 'draws.set_line_note')?.actor, agent);
   assert.deepEqual(history.find((entry) => entry.operation === 'draws.create_draft')?.actor, person);
 });
 
 test('a replayed or concurrent issue deducts Contingency once and keeps one charge id', () => {
-  const store = seeded();
+  const store = seeded(825);
   ok(write(store, 'draws.create_draft', { drawId: 'd1' }));
-  ok(write(store, 'draws.set_tax_rate', { drawId: 'd1', taxRateBps: 825 }));
-  ok(write(store, 'draws.add_contingency_row', { drawId: 'd1', row: { rowId: 'c1', description: 'Synthetic overage', amountCents: 120_000, attributedLineId: null, costCode: null } }));
+  ok(write(store, 'draws.add_contingency_row', { drawId: 'd1', row: { taxable: true, rowId: 'c1', description: 'Synthetic overage', amountCents: 120_000, attributedLineId: null, costCode: null } }));
   const base = store.read('job-synthetic-1')?.revision;
 
   const first = ok(call(store, 'draws.issue_draw', { requestId: 'issue-1', baseRevision: base, drawId: 'd1' }));
@@ -402,14 +399,39 @@ test('a replayed or concurrent issue deducts Contingency once and keeps one char
 });
 
 test('tax: a Draw with no tax choice cannot be issued through operations', () => {
-  const store = seeded();
+  const store = seeded(null);
   ok(write(store, 'draws.create_draft', { drawId: 'd1' }));
   ok(write(store, 'draws.set_line_amount', { drawId: 'd1', lineId: 'ln-walls', currentCents: 10_000 }));
   failure(write(store, 'draws.issue_draw', { drawId: 'd1' }), 422, 'tax_rate_missing');
   failure(write(store, 'draws.set_tax_rate', { drawId: 'd1', taxRateBps: 82_500 }), 400, 'invalid_input');
-  ok(write(store, 'draws.set_tax_rate', { drawId: 'd1', taxRateBps: 0 }));
-  ok(write(store, 'draws.issue_draw', { drawId: 'd1' }));
+  failure(write(store, 'draws.set_tax_rate', { drawId: 'd1', taxRateBps: 0 }), 422, 'tax_rate_from_estimate');
+  failure(write(store, 'draws.issue_draw', { drawId: 'd1' }), 422, 'tax_rate_missing');
+  const zero = seeded(0);
+  ok(write(zero, 'draws.create_draft', { drawId: 'd1' }));
+  ok(write(zero, 'draws.set_line_amount', { drawId: 'd1', lineId: 'ln-walls', currentCents: 10_000 }));
+  ok(write(zero, 'draws.issue_draw', { drawId: 'd1' }));
   failure(call(store, 'draws.reprint_packet', { drawId: 'missing' }), 404, 'unknown_draw');
+});
+
+test('the shared operation catalog requires boolean tax choices and saves nothing when refused', () => {
+  const store = seeded(825);
+  const first = ok(write(store, 'draws.create_draft', { drawId: 'd1' }));
+  const changeOrder = { changeOrderId: 'co-1', description: 'Synthetic work', amountCents: 100 };
+  const row = { rowId: 'c1', description: 'Synthetic work', amountCents: 100 };
+  for (const taxable of [undefined, null, 'true', 1]) {
+    const orderError = failure(write(store, 'draws.add_change_order', { changeOrder: { ...changeOrder, taxable } }), 400, 'invalid_input');
+    assert.equal(orderError.details?.field, 'changeOrder.taxable');
+    const chargeError = failure(write(store, 'draws.add_contingency_row', { drawId: 'd1', row: { ...row, taxable } }), 400, 'invalid_input');
+    assert.equal(chargeError.details?.field, 'row.taxable');
+  }
+  assert.equal(store.read('job-synthetic-1')?.revision, first.revision);
+  ok(write(store, 'draws.add_change_order', { changeOrder: { ...changeOrder, taxable: false } }, agent));
+  const updateError = failure(write(store, 'draws.update_change_order', { changeOrderId: 'co-1', changes: { taxable: 'yes' } }), 400, 'invalid_input');
+  assert.equal(updateError.details?.field, 'changes.taxable');
+  const changed = ok(write(store, 'draws.update_change_order', { changeOrderId: 'co-1', changes: { taxable: true } }, agent));
+  assert.equal(changed.book.changeOrders?.[0]?.taxable, true);
+  const added = ok(write(store, 'draws.add_contingency_row', { drawId: 'd1', row: { ...row, taxable: false } }, agent));
+  assert.equal(added.book.draws[0]?.contingencyRows[0]?.taxable, false);
 });
 
 test('a huge cost typo is refused at write time and every Draw stays readable', () => {
@@ -492,7 +514,6 @@ function serverHandler(store: DrawsStore, actor: Actor): CommandHandler {
 test('the Draws screen in server mode keeps the request id and base revision, and a stale issue is never shown as issued', async () => {
   const store = seeded();
   ok(write(store, 'draws.create_draft', { drawId: 'd1' }));
-  ok(write(store, 'draws.set_tax_rate', { drawId: 'd1', taxRateBps: 0 }));
   ok(write(store, 'draws.set_line_amount', { drawId: 'd1', lineId: 'ln-walls', currentCents: 100_000 }));
   const loaded = store.read('job-synthetic-1');
   assert.ok(loaded);
@@ -566,8 +587,8 @@ test('review 3: overlapping screen writes run in order against the newest revisi
   const results = await Promise.all([
     // A different line from the one billed below: a finished line refuses billing (line_finished).
     send({ type: 'mark_line_done', lineId: 'ln-paint-a', done: true }),
-    send({ type: 'set_tax_rate', drawId: 'd1', taxRateBps: 825 }),
-    send({ type: 'set_tax_rate', drawId: 'd1', taxRateBps: 825 }), // Enter followed by blur
+    send({ type: 'set_line_note', drawId: 'd1', lineId: 'ln-foundation', note: 'Synthetic note' }),
+    send({ type: 'set_line_note', drawId: 'd1', lineId: 'ln-foundation', note: 'Synthetic note' }), // Enter followed by blur
     send({ type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 50_000 }),
   ]);
   assert.deepEqual(results.map((result) => result.code), [null, null, null, null]);
@@ -600,7 +621,7 @@ test('review 4: a Contingency add whose answer was lost is retried with the same
     throw new Error('connection reset');
   };
   const state = readState(store);
-  const content = { description: 'Extra footing', amountCents: 120_000, attributedLineId: 'ln-foundation', costCode: null };
+  const content = { taxable: true, description: 'Extra footing', amountCents: 120_000, attributedLineId: 'ln-foundation', costCode: null };
   let identity = identityForSubmit(freshAddIdentity(), JSON.stringify(content));
   const command = (rowId: string) => ({ type: 'add_contingency_row' as const, drawId: 'd1', row: { rowId, ...content } });
   const lost = await runScreenCommand(state, command(identity.rowId), { actor: person, onCommand: losing, requestId: identity.requestId });
@@ -628,9 +649,9 @@ test('review 5: every nested ID is checked with the same rule at write time', ()
   ok(write(store, 'draws.create_draft', { drawId: 'd1' }));
   ok(write(store, 'draws.fund_contingency', { fundedCents: 500_000 }));
   failure(write(store, 'draws.register_bill', { source: 'synthetic_feed', bill: { billId: 'SL 1001', vendorLabel: 'V', billNumber: 'N', description: '', amountCents: 1 } }), 422, 'invalid_id');
-  failure(write(store, 'draws.add_contingency_row', { drawId: 'd1', row: { rowId: 'row:1', description: 'x', amountCents: 1, attributedLineId: null, costCode: null } }), 422, 'invalid_id');
+  failure(write(store, 'draws.add_contingency_row', { drawId: 'd1', row: { taxable: true, rowId: 'row:1', description: 'x', amountCents: 1, attributedLineId: null, costCode: null } }), 422, 'invalid_id');
   // A row id is trimmed before it is checked and stored, so it can be removed later.
-  ok(write(store, 'draws.add_contingency_row', { drawId: 'd1', row: { rowId: '  row-1 ', description: 'x', amountCents: 1, attributedLineId: null, costCode: null } }));
+  ok(write(store, 'draws.add_contingency_row', { drawId: 'd1', row: { taxable: true, rowId: '  row-1 ', description: 'x', amountCents: 1, attributedLineId: null, costCode: null } }));
   assert.equal(store.read('job-synthetic-1')?.book.draws[0]?.contingencyRows[0]?.rowId, 'row-1');
   ok(write(store, 'draws.remove_contingency_row', { drawId: 'd1', rowId: 'row-1' }));
 
@@ -699,11 +720,11 @@ test('review 9: a replay returns the book its original write saved, and the scre
   const store = seeded();
   ok(write(store, 'draws.create_draft', { drawId: 'd1' }));
   const base = store.read('job-synthetic-1')?.revision ?? 0;
-  const taxInput = { requestId: 'tax-1', baseRevision: base, drawId: 'd1', taxRateBps: 825 };
-  const first = ok(call(store, 'draws.set_tax_rate', taxInput));
+  const noteInput = { requestId: 'note-1', baseRevision: base, drawId: 'd1', lineId: 'ln-foundation', note: 'Synthetic note' };
+  const first = ok(call(store, 'draws.set_line_note', noteInput));
   // Another write lands before the retry.
   ok(write(store, 'draws.mark_line_done', { lineId: 'ln-walls', done: true }, agent));
-  const replay = ok(call(store, 'draws.set_tax_rate', taxInput)) as WriteResult & { bookRevision: number };
+  const replay = ok(call(store, 'draws.set_line_note', noteInput)) as WriteResult & { bookRevision: number };
   assert.equal(replay.replayed, true);
   assert.equal(replay.revision, first.revision);
   assert.equal(replay.bookRevision, first.revision);
@@ -712,12 +733,12 @@ test('review 9: a replay returns the book its original write saved, and the scre
   assert.equal(replay.book.lines.find((line) => line.lineId === 'ln-walls')?.done, false);
 
   // The adapter pairs the book with its own revision and flags that the server is ahead.
-  const result = resultFromOperationAnswer(call(store, 'draws.set_tax_rate', taxInput));
+  const result = resultFromOperationAnswer(call(store, 'draws.set_line_note', noteInput));
   assert.equal(result.ok && result.revision, first.revision);
   assert.equal(result.ok && result.latestRevision, first.revision + 1);
-  const outcome = await runScreenCommand({ book: first.book, revision: base }, { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 825 }, {
+  const outcome = await runScreenCommand({ book: first.book, revision: base }, { type: 'set_line_note', drawId: 'd1', lineId: 'ln-foundation', note: 'Synthetic note' }, {
     actor: person,
-    requestId: 'tax-1',
+    requestId: 'note-1',
     onCommand: serverHandler(store, person),
   });
   assert.equal(outcome.ok, true);
@@ -734,7 +755,7 @@ test('nested book, row and bill inputs refuse unknown fields instead of dropping
   const store = seeded();
   ok(write(store, 'draws.create_draft', { drawId: 'd1' }));
   ok(write(store, 'draws.fund_contingency', { fundedCents: 500_000 }));
-  const row = failure(write(store, 'draws.add_contingency_row', { drawId: 'd1', row: { rowId: 'r1', description: 'x', amountCents: 1, attributedLine: 'ln-walls', costCode: null } }), 400, 'invalid_input');
+  const row = failure(write(store, 'draws.add_contingency_row', { drawId: 'd1', row: { taxable: true, rowId: 'r1', description: 'x', amountCents: 1, attributedLine: 'ln-walls', costCode: null } }), 400, 'invalid_input');
   assert.match(row.message, /row\.attributedLine/);
   failure(write(store, 'draws.register_bill', { source: 'synthetic_feed', bill: { billId: 'b1', vendorLabel: 'V', billNumber: 'N', description: '', amountCent: 1 } }), 400, 'invalid_input');
   failure(write(store, 'draws.update_bill', { billId: 'b1', changes: { amount: 1 } }), 400, 'invalid_input');
@@ -768,10 +789,9 @@ test('issue takes the business issue date and freezes it in the packet; Continge
   const store = seeded();
   ok(write(store, 'draws.create_draft', { drawId: 'd1' }));
   ok(write(store, 'draws.fund_contingency', { fundedCents: 500_000 }));
-  const row = (rowId: string, costCode: string) => ({ rowId, description: 'Extra blocking', amountCents: 1_000, attributedLineId: null, costCode });
+  const row = (rowId: string, costCode: string) => ({ rowId, taxable: true, description: 'Extra blocking', amountCents: 1_000, attributedLineId: null, costCode });
   failure(write(store, 'draws.add_contingency_row', { drawId: 'd1', row: row('c1', 'X'.repeat(81)) }), 422, 'cost_code_invalid');
   ok(write(store, 'draws.add_contingency_row', { drawId: 'd1', row: row('c1', 'X'.repeat(80)) }));
-  ok(write(store, 'draws.set_tax_rate', { drawId: 'd1', taxRateBps: 0 }));
   failure(write(store, 'draws.issue_draw', { drawId: 'd1', issueDate: '30-11-2026' }), 400, 'invalid_input');
   failure(write(store, 'draws.issue_draw', { drawId: 'd1', issueDate: '2026-12-09' }), 422, 'issue_date_invalid');
   // The server's clock reads 12:00 UTC on November 30; a person west of UTC may still be on the 29th.
@@ -897,6 +917,7 @@ test('estimate reacceptance adds and refreshes item facts by line ID while keepi
   estimate('put_category', { categoryId: 'rough-carpentry', code: '0300', name: 'Structure' });
   estimate('put_item', { itemId: 'framing', code: '0310', name: 'Framing scope' });
   estimate('put_item', { itemId: 'flooring-and-doors', code: '' });
+  estimate('set_tax_rate', { taxRateBps: 0 });
   const accepted = run('estimate.accept', { requestId: 'first-accept', contingencyCents: 5000 });
   assert.deepEqual(accepted.book.categories[0], { categoryId: 'rough-carpentry', name: 'Structure', code: '0300' });
   assert.deepEqual(accepted.book.lines.map(({ lineId, itemId, itemCode, itemName, costCode }) => [lineId, itemId, itemCode, itemName, costCode]), [
@@ -920,10 +941,9 @@ test('estimate reacceptance adds and refreshes item facts by line ID while keepi
   ]);
   assert.equal(store.read(jobId)?.book.bills[0]?.attachedLineId, null);
   write('draws.attach_bill', { billId, lineId: 'materials' });
-  write('draws.add_change_order', { changeOrder: { changeOrderId: 'co-1', description: 'Sample change', amountCents: 500 } });
+  write('draws.add_change_order', { changeOrder: { taxable: true, changeOrderId: 'co-1', description: 'Sample change', amountCents: 500 } });
   write('draws.approve_change_order', { changeOrderId: 'co-1', approvedBy: 'Synthetic Customer', approvedOn: '2026-11-30' });
   write('draws.create_draft', { drawId });
-  write('draws.set_tax_rate', { drawId, taxRateBps: 0 });
   write('draws.set_line_amount', { drawId, lineId: 'materials', currentCents: 100 });
   write('contract.record_signed', { signedBy: 'Synthetic Customer', signedOn: '2026-11-30' });
 
@@ -948,6 +968,8 @@ test('estimate reacceptance adds and refreshes item facts by line ID while keepi
   write('estimate.unlock', { reason: 'Synthetic label revision' });
   estimate('put_category', { categoryId: 'rough-carpentry', code: '0400', name: 'Structure revised' });
   estimate('put_item', { itemId: 'framing', code: '0410', name: 'Framing revised' });
+  estimate('set_tax_rate', { taxRateBps: 825 });
+  estimate('set_taxable', { lineIds: ['materials'], taxable: false });
   const amended = run('estimate.accept', { requestId: 'reaccept', estimateRevision });
   assert.deepEqual(amended.book.categories[0], { categoryId: 'rough-carpentry', name: 'Structure revised', code: '0400' });
   assert.deepEqual(amended.book.lines.map(({ lineId, itemId, itemCode, itemName, costCode }) => [lineId, itemId, itemCode, itemName, costCode]), [
@@ -956,8 +978,9 @@ test('estimate reacceptance adds and refreshes item facts by line ID while keepi
     ['exterior-doors', 'flooring-and-doors', '', 'Flooring and doors', null],
     ['co-1', undefined, undefined, undefined, null],
   ]);
+  assert.equal(amended.book.taxRateBps, 825);
   assert.deepEqual(amended.book.lines.map(({ itemId, itemCode, itemName, costCode, ...line }) => line),
-    issued.lines.map(({ costCode, ...line }) => line));
+    issued.lines.map(({ costCode, ...line }) => line.lineId === 'materials' ? { ...line, taxable: false } : line));
   for (const key of ['draws', 'bills', 'contingency', 'changeOrders'] as const) {
     assert.equal(JSON.stringify(amended.book[key]), JSON.stringify(issued[key]), key);
   }
@@ -1046,7 +1069,6 @@ test('unconditional-only wording allows progress issue without a waiver; conditi
   const billingStore = billingStoreFor(jobStoreOf(store));
   for (const drawId of ['progress', 'final']) {
     ok(write(store, 'draws.create_draft', { drawId }));
-    ok(write(store, 'draws.set_tax_rate', { drawId, taxRateBps: 0 }));
     ok(write(store, 'draws.set_line_amount', { drawId, lineId: 'ln-foundation', currentCents: 100 }));
   }
   const unconditional = ok(billing(store, 'documents.load_wording', { baseRevision: 1, requestId: 'unconditional-only',
@@ -1083,7 +1105,6 @@ test('enabled progress wording refuses missing and sample papers without assigni
   const billingStore = billingStoreFor(jobStoreOf(store));
   const drawId = 'wording-progress';
   ok(write(store, 'draws.create_draft', { drawId }));
-  ok(write(store, 'draws.set_tax_rate', { drawId, taxRateBps: 0 }));
   ok(write(store, 'draws.set_line_amount', { drawId, lineId: 'ln-foundation', currentCents: 100 }));
   ok(billing(store, 'documents.update_settings', { baseRevision: 1, requestId: 'switch-on', waiverOnEveryDraw: true }));
   const saved = store.read('job-synthetic-1');
@@ -1131,7 +1152,7 @@ test('reaccept protects a billed line after its invoice is voided and its reopen
   const lineId = 'materials';
   jobs.createJob(jobId, {
     jobId, customerName: 'Synthetic Customer', customerPhone: '', siteLabel: '1 Synthetic Way', templateId: template.id,
-    draft: setQuantity(deriveDraft(template, jobId), 'exterior-doors', 3), documents: [],
+    draft: { ...setQuantity(deriveDraft(template, jobId), 'exterior-doors', 3), taxRateBps: 0 }, documents: [],
   });
   const run = (name: string, input: Record<string, unknown>) =>
     runOperation(jobs, name, { jobId, ...input }, agent, now, () => '2026-11-30');
@@ -1146,7 +1167,6 @@ test('reaccept protects a billed line after its invoice is voided and its reopen
     return answer;
   };
   writeDraw('create_draft');
-  writeDraw('set_tax_rate', { taxRateBps: 0 });
   writeDraw('set_line_amount', { lineId, currentCents: 100 });
   const { invoiceId } = invoiceOf(writeDraw('issue_draw'));
   const issued = reprint(store, invoiceId);
@@ -1172,7 +1192,6 @@ test('reaccept protects a billed line after its invoice is voided and its reopen
 /** A draft Draw ready to issue: tax 0%, and `cents` billed on the foundation line. */
 function readyDraw(store: DrawsStore, drawId: string, cents: number) {
   ok(write(store, 'draws.create_draft', { drawId }));
-  ok(write(store, 'draws.set_tax_rate', { drawId, taxRateBps: 0 }));
   ok(write(store, 'draws.set_line_amount', { drawId, lineId: 'ln-foundation', currentCents: cents }));
 }
 
@@ -1183,19 +1202,18 @@ function standalone(store: DrawsStore, invoiceId: string) {
   return billing(store, 'billing.issue_invoice', { invoiceId, baseRevision: 3, requestId: `issue-${invoiceId}` });
 }
 
-function withCustomer(): DrawsStore {
-  const store = seeded();
+function withCustomer(taxRateBps = 0): DrawsStore {
+  const store = seeded(taxRateBps);
   ok(billing(store, 'billing.create_customer', { requestId: 'cus-a', customerId: 'cus-a', name: 'Synthetic Customer A', billingAddress: '1 Sample Road' }));
   return store;
 }
 
 test('issuing a Draw issues one numbered invoice with its packet; a replay gives the same number; one series with standalone invoices', () => {
-  const store = withCustomer();
+  const store = withCustomer(825);
   assert.equal((ok(standalone(store, 'inv-s1')).data as { invoice: { number: string } }).invoice.number, 'INV-0001');
   ok(write(store, 'draws.create_draft', { drawId: 'd1' }));
-  ok(write(store, 'draws.set_tax_rate', { drawId: 'd1', taxRateBps: 825 }));
   ok(write(store, 'draws.set_line_amount', { drawId: 'd1', lineId: 'ln-foundation', currentCents: 800_000 }));
-  ok(write(store, 'draws.add_contingency_row', { drawId: 'd1', row: { rowId: 'c1', description: 'Synthetic overage', amountCents: 120_000, attributedLineId: null, costCode: null } }));
+  ok(write(store, 'draws.add_contingency_row', { drawId: 'd1', row: { taxable: true, rowId: 'c1', description: 'Synthetic overage', amountCents: 120_000, attributedLineId: null, costCode: null } }));
   const base = store.read('job-synthetic-1')?.revision;
 
   // A Bill To customer that does not exist is refused before anything is written.
@@ -1309,7 +1327,7 @@ test('void then reopen, fix and reissue: same Draw number, new invoice number, l
 
   // Voiding changes only the invoice: Draw 2 can still be issued, and then Draw 1 can no longer be reopened.
   readyDraw(store, 'd2', 100_000);
-  ok(write(store, 'draws.add_contingency_row', { drawId: 'd2', row: { rowId: 'c1', description: 'Synthetic overage', amountCents: 10_000, attributedLineId: null, costCode: null } }));
+  ok(write(store, 'draws.add_contingency_row', { drawId: 'd2', row: { taxable: true, rowId: 'c1', description: 'Synthetic overage', amountCents: 10_000, attributedLineId: null, costCode: null } }));
   const second = invoiceOf(write(store, 'draws.issue_draw', { drawId: 'd2', billToCustomerId: 'cus-a' }));
   assert.equal(second.number, 'INV-0002');
   const later = failure(write(store, 'draws.reopen_draw', { drawId: 'd1' }), 409, 'later_draw_issued');
@@ -1331,7 +1349,7 @@ test('void then reopen, fix and reissue: same Draw number, new invoice number, l
   const reopened = ok(write(store, 'draws.reopen_draw', { drawId: 'd2' }));
   const draft = reopened.book.draws.find((draw) => draw.drawId === 'd2')!;
   assert.equal(draft.status, 'draft');
-  assert.equal(draft.taxRateBps, 0, 'the tax rate is kept');
+  assert.equal(reopened.book.taxRateBps, 0, 'the accepted tax rate is kept');
   assert.equal(draft.entries.find((entry) => entry.lineId === 'ln-foundation')?.currentCents, 100_000, 'amounts are kept');
   assert.equal(draft.contingencyRows.length, 1, 'Contingency rows are kept');
   assert.deepEqual(draft.priorIssues?.map((prior) => [prior.invoiceId, prior.drawNumber]), [[second.invoiceId, 2]]);

@@ -9,6 +9,7 @@
 import { DrawPacket } from '../draws/DrawPacket.tsx';
 import type { DrawPacketView } from '../draws/packet.ts';
 import { fingerprintText, formatMoney, totalsRows } from './display.ts';
+import { drawTaxLabel } from '../draws/model.ts';
 import type { BusinessLetterhead, Customer, InvoiceFace as FrozenFace, InvoiceLine } from './model.ts';
 import type { InvoiceView } from './http-transport.ts';
 
@@ -68,6 +69,7 @@ function Lines({ text }: { text: string }) {
 export function InvoiceFace({ face, voided = false, digest = null }: { face: PrintableFace; voided?: boolean; digest?: string | null }) {
   const preview = face.number === null;
   const rows = totalsRows(face);
+  const taxableCents = face.kind === 'draw' ? face.packet?.totals.taxableCents : undefined;
   const drawNumber = face.kind === 'draw' ? face.drawNumber ?? null : null;
   const drawLabel = face.packet?.final ? 'Final Draw' : 'Progress Draw';
   return (
@@ -140,7 +142,7 @@ export function InvoiceFace({ face, voided = false, digest = null }: { face: Pri
       <dl className="invoice-totals">
         {rows.map((row) => (
           <div key={row.key} className={`${row.key === 'total' ? 'is-total' : ''}${row.missing ? ' is-missing' : ''}`.trim() || undefined} data-total-row={row.key}>
-            <dt>{row.label}</dt>
+            <dt>{row.key === 'tax' && taxableCents != null ? drawTaxLabel(face.taxRateBps, taxableCents) : row.label}</dt>
             <dd className="billing-num">{row.value}</dd>
           </div>
         ))}

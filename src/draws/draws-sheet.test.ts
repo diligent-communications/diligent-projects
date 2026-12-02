@@ -15,8 +15,8 @@ function context(): CommandContext {
   return { actor: { kind: 'person', label: 'Synthetic person' }, requestId: `req-${sequence}`, now: '2026-11-30T12:00:00.000Z', chargeId: `chg-${sequence}` };
 }
 
-function run(book: DrawBook, ...commands: DrawCommand[]): DrawBook {
-  return commands.reduce((current, command) => applyDrawCommand(current, command, context()), book);
+function run(book: DrawBook, ...commands: (DrawCommand | { acceptedTaxRate: number })[]): DrawBook {
+  return commands.reduce((current, command) => 'acceptedTaxRate' in command ? { ...current, taxRateBps: command.acceptedTaxRate } : applyDrawCommand(current, command, context()), book);
 }
 
 /** One Draw with each of the owner's four meanings. Markup is 20% on the site and framing lines, 25% on paint. */
@@ -32,7 +32,7 @@ function fourTones(): DrawBook {
     ...costAndBill('ln-walls', 1_000_000, 1_100_000), // target $12,000: below it, not a loss
     ...costAndBill('ln-grading', 200_000, 100_000), // billed under cost: a loss
     ...costAndBill('ln-paint-a', 100_000, 125_000), // exactly the target (25% markup on this line)
-    { type: 'add_contingency_row', drawId: 'd1', row: { rowId: 'c1', description: 'Extra footing', amountCents: 20_000, attributedLineId: 'ln-foundation', costCode: null } },
+    { type: 'add_contingency_row', drawId: 'd1', row: { taxable: true, rowId: 'c1', description: 'Extra footing', amountCents: 20_000, attributedLineId: 'ln-foundation', costCode: null } },
   );
 }
 
@@ -265,12 +265,12 @@ test('Cost-Plus uses the accepted estimate, recorded ceiling and remaining capac
 test('an attributed approved order sits under its line and an unlinked draft stays in the Change orders band', () => {
   const book = run(
     fourTones(),
-    { type: 'add_change_order', changeOrder: { changeOrderId: 'co-draft', description: 'Extra panel', amountCents: 2_000 } },
-    { type: 'add_change_order', changeOrder: { changeOrderId: 'co-approved', description: 'Add a side door', amountCents: 10_000, attributedLineId: 'ln-foundation' } },
+    { type: 'add_change_order', changeOrder: { taxable: true, changeOrderId: 'co-draft', description: 'Extra panel', amountCents: 2_000 } },
+    { type: 'add_change_order', changeOrder: { taxable: true, changeOrderId: 'co-approved', description: 'Add a side door', amountCents: 10_000, attributedLineId: 'ln-foundation' } },
     { type: 'approve_change_order', changeOrderId: 'co-approved', approvedBy: 'Synthetic Customer', approvedOn: '2026-11-30' },
     { type: 'create_draft', drawId: 'earlier' },
     { type: 'set_line_amount', drawId: 'earlier', lineId: 'co-approved', currentCents: 3_000 },
-    { type: 'set_tax_rate', drawId: 'earlier', taxRateBps: 0 },
+    { acceptedTaxRate: 0 },
     { type: 'issue_draw', drawId: 'earlier' },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'co-approved', currentCents: 2_000 },
   );
@@ -307,7 +307,7 @@ test('attributed rows follow the visible parent in order and leave each Draw tot
   const base = fourTones();
   Object.assign(base.lines[0]!, { itemId: 'footing', itemCode: '0310', itemName: 'Footing' });
   const addOrder = (changeOrderId: string, attributedLineId?: string): DrawCommand => ({
-    type: 'add_change_order', changeOrder: { changeOrderId, description: changeOrderId, amountCents: 10_001, attributedLineId },
+    type: 'add_change_order', changeOrder: { taxable: true, changeOrderId, description: changeOrderId, amountCents: 10_001, attributedLineId },
   });
   const approve = (changeOrderId: string): DrawCommand => ({
     type: 'approve_change_order', changeOrderId, approvedBy: 'Synthetic Customer', approvedOn: '2026-11-30',
@@ -322,9 +322,9 @@ test('attributed rows follow the visible parent in order and leave each Draw tot
     { type: 'create_draft', drawId: 'd2' },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'co-first', currentCents: 1234 },
     { type: 'set_line_amount', drawId: 'd2', lineId: 'co-second', currentCents: 4321 },
-    { type: 'add_contingency_row', drawId: 'd2', row: { rowId: 'c2', description: 'Extra fasteners', amountCents: 2543, attributedLineId: 'ln-foundation', costCode: null } },
-    { type: 'add_contingency_row', drawId: 'd2', row: { rowId: 'nested', description: 'Hardware freight', amountCents: 378, attributedLineId: 'co-second', costCode: null } },
-    { type: 'add_contingency_row', drawId: 'd2', row: { rowId: 'unlinked', description: 'Disposal', amountCents: 819, attributedLineId: null, costCode: '0900' } },
+    { type: 'add_contingency_row', drawId: 'd2', row: { taxable: true, rowId: 'c2', description: 'Extra fasteners', amountCents: 2543, attributedLineId: 'ln-foundation', costCode: null } },
+    { type: 'add_contingency_row', drawId: 'd2', row: { taxable: true, rowId: 'nested', description: 'Hardware freight', amountCents: 378, attributedLineId: 'co-second', costCode: null } },
+    { type: 'add_contingency_row', drawId: 'd2', row: { taxable: true, rowId: 'unlinked', description: 'Disposal', amountCents: 819, attributedLineId: null, costCode: '0900' } },
   );
   const { sheet, lines, amounts } = sheetFor(book);
   const keys = sheet.map(({ key }) => key);
@@ -373,8 +373,8 @@ test('attributed rows follow the visible parent in order and leave each Draw tot
 
 test('the subtotal counts two placed orders and stays plain for two unlinked orders', () => {
   const base = run(fourTones(),
-    { type: 'add_change_order', changeOrder: { changeOrderId: 'co-a', description: 'Trim', amountCents: 1111 } },
-    { type: 'add_change_order', changeOrder: { changeOrderId: 'co-b', description: 'Panel', amountCents: 2222 } },
+    { type: 'add_change_order', changeOrder: { taxable: true, changeOrderId: 'co-a', description: 'Trim', amountCents: 1111 } },
+    { type: 'add_change_order', changeOrder: { taxable: true, changeOrderId: 'co-b', description: 'Panel', amountCents: 2222 } },
   );
   const total = (book: DrawBook) => sheetFor(book, false).sheet.find((row) => row.kind === 'total' && row.key === 'change-orders-total');
   const book = run(base, ...['co-a', 'co-b'].map((changeOrderId): DrawCommand => ({
@@ -397,22 +397,22 @@ test('every Draw column agrees with its packet and the whole-job row includes at
   Object.assign(base.lines[0]!, { pricing: 'cost_plus', manualCostCents: 1_500_000 });
   const booked = run(
     base,
-    { type: 'add_change_order', changeOrder: { changeOrderId: 'co-1', description: 'Synthetic added scope', amountCents: 10_000, attributedLineId: 'ln-foundation' } },
+    { type: 'add_change_order', changeOrder: { taxable: true, changeOrderId: 'co-1', description: 'Synthetic added scope', amountCents: 10_000, attributedLineId: 'ln-foundation' } },
     { type: 'approve_change_order', changeOrderId: 'co-1', approvedBy: 'Synthetic Customer', approvedOn: '2026-11-30' },
     { type: 'create_draft', drawId: 'earlier' },
-    { type: 'set_tax_rate', drawId: 'earlier', taxRateBps: 800 },
+    { acceptedTaxRate: 800 },
     { type: 'set_line_amount', drawId: 'earlier', lineId: 'ln-foundation', currentCents: 1_200_000 },
     { type: 'set_line_amount', drawId: 'earlier', lineId: 'co-1', currentCents: 2_000 },
-    { type: 'add_contingency_row', drawId: 'earlier', row: { rowId: 'c1', description: 'Extra footing', amountCents: 20_000, attributedLineId: 'ln-foundation', costCode: null } },
+    { type: 'add_contingency_row', drawId: 'earlier', row: { taxable: true, rowId: 'c1', description: 'Extra footing', amountCents: 20_000, attributedLineId: 'ln-foundation', costCode: null } },
     { type: 'issue_draw', drawId: 'earlier' },
     { type: 'create_draft', drawId: 'second' },
-    { type: 'set_tax_rate', drawId: 'second', taxRateBps: 800 },
+    { acceptedTaxRate: 800 },
     { type: 'set_line_amount', drawId: 'second', lineId: 'ln-walls', currentCents: 81_000 },
     { type: 'issue_draw', drawId: 'second' },
     { type: 'create_draft', drawId: 'd1' },
-    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 800 },
+    { acceptedTaxRate: 800 },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 119_000 },
-    { type: 'add_contingency_row', drawId: 'd1', row: { rowId: 'c2', description: 'Other footing', amountCents: 8_000, attributedLineId: 'ln-foundation', costCode: null } },
+    { type: 'add_contingency_row', drawId: 'd1', row: { taxable: true, rowId: 'c2', description: 'Other footing', amountCents: 8_000, attributedLineId: 'ln-foundation', costCode: null } },
     { type: 'mark_draw_final', drawId: 'd1', final: true },
   );
   const { amounts, lines, sheet } = sheetFor(booked);

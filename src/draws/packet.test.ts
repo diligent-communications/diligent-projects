@@ -28,13 +28,14 @@ function legacyPacketContent(packet: DrawPacketSnapshot) {
   assert.equal(packet.schema, 'draw-packet/v2');
   const { digest: _digest, changeOrders: _changeOrders, charges: _charges, schema: _schema,
     pricing: _pricing, costPlus: _costPlus, costs: _costs, totals, groups, ...content } = packet;
-  const { costPlus: _costPlusTotals, ...legacyTotals } = totals;
-  const legacyGroups = groups.map((group) => ({ ...group, lines: group.lines.map(({ pricing: _pricing, ...line }) => line) }));
+  const { costPlus: _costPlusTotals, taxableCents: _taxableCents, ...legacyTotals } = totals;
+  const legacyGroups = groups.map((group) => ({ ...group, lines: group.lines.map(({ pricing: _pricing, taxable: _taxable, ...line }) => line) }));
   return { schema: 'draw-packet/v1' as const, ...content, totals: legacyTotals, groups: legacyGroups };
 }
 
-function run(book: DrawBook, ...commands: DrawCommand[]): DrawBook {
+function run(book: DrawBook, ...commands: (DrawCommand | { acceptedTaxRate: number })[]): DrawBook {
   return commands.reduce((current, command) => {
+    if ('acceptedTaxRate' in command) return { ...current, taxRateBps: command.acceptedTaxRate };
     sequence += 1;
     return applyDrawCommand(current, command, {
       actor: { kind: 'agent', label: 'Synthetic agent' },
@@ -85,7 +86,7 @@ test('v2 fingerprints cover item facts and category codes; the stored pre-item v
   Object.assign(book.lines[1]!, costPlusItem, { pricing: 'cost_plus' });
   const issued = run(book,
     { type: 'create_draft', drawId: 'd1' },
-    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 },
+    { acceptedTaxRate: 0 },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-foundation', currentCents: 100 },
     { type: 'issue_draw', drawId: 'd1' },
   );
@@ -113,8 +114,8 @@ test('a line note follows its Draw and only charged notes are printed into the f
   const note = (lineId: string, text: string): DrawCommand => ({ type: 'set_line_note', drawId: 'd1', lineId, note: text });
   const amount = (lineId: string, currentCents: number): DrawCommand => ({ type: 'set_line_amount', drawId: 'd1', lineId, currentCents });
   const draft = run(book,
-    { type: 'create_draft', drawId: 'd1' }, { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 },
-    { type: 'add_change_order', changeOrder: { changeOrderId: 'co-note', description: 'Extra blocking', amountCents: 1000 } },
+    { type: 'create_draft', drawId: 'd1' }, { acceptedTaxRate: 0 },
+    { type: 'add_change_order', changeOrder: { taxable: true, changeOrderId: 'co-note', description: 'Extra blocking', amountCents: 1000 } },
     note('co-note', 'Extra work completed'),
     { type: 'approve_change_order', changeOrderId: 'co-note', approvedBy: 'Sample Customer', approvedOn: '2026-11-29' },
     note('ln-foundation', 'Forms stripped'), note('ln-grading', 'Uncharged note'), note('ln-walls', 'Recorded cost'),
@@ -151,7 +152,7 @@ test('an issued Draw reprints unchanged after later charges, row renames and edi
   let book = run(
     syntheticDrawBook(),
     { type: 'create_draft', drawId: 'd1' },
-    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 825 },
+    { acceptedTaxRate: 825 },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-foundation', currentCents: 800_000 },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-paint-b', currentCents: 50_000 },
     { type: 'issue_draw', drawId: 'd1' },
@@ -174,9 +175,9 @@ test('an issued Draw reprints unchanged after later charges, row renames and edi
     { type: 'set_manual_cost', lineId: 'ln-foundation', manualCostCents: 700_000 },
     { type: 'mark_line_done', lineId: 'ln-paint-b', done: true },
     { type: 'create_draft', drawId: 'd2' },
-    { type: 'set_tax_rate', drawId: 'd2', taxRateBps: 0 },
+    { acceptedTaxRate: 0 },
     { type: 'set_line_amount', drawId: 'd2', lineId: 'ln-foundation', currentCents: 200_000 },
-    { type: 'add_contingency_row', drawId: 'd2', row: { rowId: 'c1', description: 'Added drain line', amountCents: 120_000, attributedLineId: 'ln-foundation', costCode: null } },
+    { type: 'add_contingency_row', drawId: 'd2', row: { taxable: true, rowId: 'c1', description: 'Added drain line', amountCents: 120_000, attributedLineId: 'ln-foundation', costCode: null } },
     { type: 'issue_draw', drawId: 'd2' },
   );
   assert.equal(JSON.stringify(reprintPacket(book, 'd1')), frozenJson, 'the first Draw reprints byte-for-byte');
@@ -207,7 +208,7 @@ test('cover balance shows $0.00 when fully billed and $0.01 with one cent left; 
   const allBut = run(
     book,
     { type: 'create_draft', drawId: 'd1' },
-    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 },
+    { acceptedTaxRate: 0 },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-foundation', currentCents: 999_999 },
     { type: 'issue_draw', drawId: 'd1' },
   );
@@ -218,7 +219,7 @@ test('cover balance shows $0.00 when fully billed and $0.01 with one cent left; 
   const full = run(
     allBut,
     { type: 'create_draft', drawId: 'd2' },
-    { type: 'set_tax_rate', drawId: 'd2', taxRateBps: 0 },
+    { acceptedTaxRate: 0 },
     { type: 'set_line_amount', drawId: 'd2', lineId: 'ln-foundation', currentCents: 1 },
     { type: 'issue_draw', drawId: 'd2' },
   );
@@ -239,7 +240,7 @@ test('issue records the server-derived invoice ID and Bill To, never an invoice 
   const book = run(
     syntheticDrawBook(),
     { type: 'create_draft', drawId: 'd1' },
-    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 },
+    { acceptedTaxRate: 0 },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 1 },
   );
   const issued = applyDrawCommand(book, { type: 'issue_draw', drawId: 'd1' }, {
@@ -307,7 +308,7 @@ test('every issued packet reconciles, including Contingency when this Draw has n
   const first = run(
     syntheticDrawBook(),
     { type: 'create_draft', drawId: 'd1' },
-    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 },
+    { acceptedTaxRate: 0 },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-foundation', currentCents: 800_000 },
     { type: 'issue_draw', drawId: 'd1' },
   );
@@ -323,13 +324,13 @@ test('every issued packet reconciles, including Contingency when this Draw has n
   const later = run(
     first,
     { type: 'create_draft', drawId: 'd2' },
-    { type: 'set_tax_rate', drawId: 'd2', taxRateBps: 825 },
-    { type: 'add_contingency_row', drawId: 'd2', row: { rowId: 'c1', description: 'Rock removal', amountCents: 120_000, attributedLineId: 'ln-foundation', costCode: null } },
+    { acceptedTaxRate: 825 },
+    { type: 'add_contingency_row', drawId: 'd2', row: { taxable: true, rowId: 'c1', description: 'Rock removal', amountCents: 120_000, attributedLineId: 'ln-foundation', costCode: null } },
     { type: 'issue_draw', drawId: 'd2' },
     // A different draft holds Contingency; it never appears on an issued packet.
     { type: 'create_draft', drawId: 'd3' },
-    { type: 'add_contingency_row', drawId: 'd3', row: { rowId: 'c2', description: 'Held', amountCents: 50_000, attributedLineId: null, costCode: null } },
-    { type: 'set_tax_rate', drawId: 'd3', taxRateBps: 0 },
+    { type: 'add_contingency_row', drawId: 'd3', row: { taxable: true, rowId: 'c2', description: 'Held', amountCents: 50_000, attributedLineId: null, costCode: null } },
+    { acceptedTaxRate: 0 },
     { type: 'set_line_amount', drawId: 'd3', lineId: 'ln-walls', currentCents: 10_000 },
     { type: 'issue_draw', drawId: 'd3' },
   );
@@ -394,7 +395,7 @@ test('a packet issued by the previous build still verifies and yields the origin
 test('a v2 packet issued before Cost-Plus keeps its original digest and fields', () => {
   const book = run(syntheticDrawBook(),
     { type: 'create_draft', drawId: 'd1' },
-    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 },
+    { acceptedTaxRate: 0 },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-foundation', currentCents: 500 },
     { type: 'issue_draw', drawId: 'd1' },
   );
@@ -415,17 +416,17 @@ test('packets reconcile fixed-price, Cost-Plus, change orders and Contingency ac
   line.pricing = 'cost_plus';
   line.markupBps = 1000;
   const first = run(fixture,
-    { type: 'add_change_order', changeOrder: { changeOrderId: 'co-1', description: 'Add a side door', amountCents: 100_000 } },
+    { type: 'add_change_order', changeOrder: { taxable: true, changeOrderId: 'co-1', description: 'Add a side door', amountCents: 100_000 } },
     { type: 'approve_change_order', changeOrderId: 'co-1', approvedBy: 'Synthetic Customer', approvedOn: '2026-11-29' },
     { type: 'register_bill', source: 'synthetic_feed', bill: { billId: 'materials-1', vendorLabel: 'Synthetic Vendor', billNumber: '01', description: 'Materials', amountCents: 14_000 } },
     { type: 'attach_bill', billId: 'materials-1', lineId: line.lineId },
     { type: 'set_manual_cost', lineId: line.lineId, manualCostCents: 1000 },
     { type: 'create_draft', drawId: 'd1' },
-    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 825 },
+    { acceptedTaxRate: 825 },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-foundation', currentCents: 247_500 },
     { type: 'set_line_amount', drawId: 'd1', lineId: line.lineId, currentCents: 16_500 },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'co-1', currentCents: 60_000 },
-    { type: 'add_contingency_row', drawId: 'd1', row: { rowId: 'c1', description: 'Extra work', amountCents: 12_000, attributedLineId: null, costCode: null } },
+    { type: 'add_contingency_row', drawId: 'd1', row: { taxable: true, rowId: 'c1', description: 'Extra work', amountCents: 12_000, attributedLineId: null, costCode: null } },
     { type: 'issue_draw', drawId: 'd1' },
   );
   const one = reprintPacket(first, 'd1');
@@ -440,7 +441,7 @@ test('packets reconcile fixed-price, Cost-Plus, change orders and Contingency ac
   const later = run(first,
     { type: 'set_manual_cost', lineId: line.lineId, manualCostCents: 1100 },
     { type: 'create_draft', drawId: 'd2' },
-    { type: 'set_tax_rate', drawId: 'd2', taxRateBps: 0 },
+    { acceptedTaxRate: 0 },
     { type: 'set_line_amount', drawId: 'd2', lineId: line.lineId, currentCents: 110 },
     { type: 'set_line_amount', drawId: 'd2', lineId: 'co-1', currentCents: 40_000 },
     { type: 'issue_draw', drawId: 'd2' },
@@ -454,10 +455,10 @@ test('packets reconcile fixed-price, Cost-Plus, change orders and Contingency ac
 
 test('the draft preview is the same line-by-line packet, clearly not issued', () => {
   const book = run(
-    syntheticDrawBook(),
+    syntheticDrawBook(null),
     { type: 'create_draft', drawId: 'd1' },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 300_000 },
-    { type: 'add_contingency_row', drawId: 'd1', row: { rowId: 'c1', description: 'Extra blocking', amountCents: 20_000, attributedLineId: 'ln-walls', costCode: '06-100' } },
+    { type: 'add_contingency_row', drawId: 'd1', row: { taxable: true, rowId: 'c1', description: 'Extra blocking', amountCents: 20_000, attributedLineId: 'ln-walls', costCode: '06-100' } },
   );
   const preview = buildDraftPacketPreview(book, 'd1');
   reconciles(preview);
@@ -471,7 +472,7 @@ test('the draft preview is the same line-by-line packet, clearly not issued', ()
   assert.equal(preview.contingency.rows[0]?.attributedLabel, 'Wall framing');
 
   // Once a tax rate is chosen, the preview shows exactly what issue freezes.
-  const taxed = run(book, { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 825 });
+  const taxed = run(book, { acceptedTaxRate: 825 });
   const before = buildDraftPacketPreview(taxed, 'd1');
   const issued = run(taxed, { type: 'issue_draw', drawId: 'd1' });
   const frozen = reprintPacket(issued, 'd1');
@@ -501,7 +502,7 @@ test('an issued Draw on an unfunded pool keeps "Not funded" in its frozen, diges
     unfunded,
     { type: 'create_draft', drawId: 'd1' },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 300_000 },
-    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 825 },
+    { acceptedTaxRate: 825 },
   );
   const preview = buildDraftPacketPreview(book, 'd1');
   assert.equal(preview.poolFunded, false);
@@ -537,7 +538,7 @@ test('an issued packet freezes the local business issue date, so a US-evening Dr
     syntheticDrawBook(),
     { type: 'create_draft', drawId: 'd1' },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 300_000 },
-    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 825 },
+    { acceptedTaxRate: 825 },
   );
   // 9:30 pm on November 30 in Chicago is already December 1 in UTC.
   const lateEvening = '2026-12-01T03:30:00.000Z';

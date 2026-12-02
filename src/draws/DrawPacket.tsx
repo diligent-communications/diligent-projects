@@ -6,7 +6,7 @@
  * `supporting` prints it under a Draw invoice: one heading ("Progress Draw N, supporting packet") and no wording that
  * implies a payment balance, because the invoice above it carries the charge.
  */
-import { checkedAdd, checkedSum, drawChargeLabels, formatMoney, formatRate, type FinalBilling } from './model.ts';
+import { checkedAdd, checkedSum, drawChargeLabels, drawTaxLabel, formatMoney, formatRate, type FinalBilling } from './model.ts';
 import { approvedContingencyText, formatVariance, packetIssueDateText, remainingContingencyText, type DrawPacketView } from './packet.ts';
 
 function BillingHeadings({ final }: { final: boolean }) {
@@ -351,8 +351,8 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
           <dd>{formatMoney(totals.subtotalCents)}</dd>
         </div>
         <div>
-          <dt>Tax {formatRate(packet.taxRateBps)}</dt>
-          <dd>{totals.taxCents == null ? 'Choose tax rate' : formatMoney(totals.taxCents)}</dd>
+          <dt>{drawTaxLabel(packet.taxRateBps, totals.taxableCents)}</dt>
+          <dd>{totals.taxCents == null ? 'Not chosen' : formatMoney(totals.taxCents)}</dd>
         </div>
         <div className="is-total">
           <dt>{supporting || packet.schema === 'draw-packet/v2' ? 'This Draw' : 'Amount due this Draw'}</dt>

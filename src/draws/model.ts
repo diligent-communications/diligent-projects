@@ -27,6 +27,7 @@ export type DrawPricing = 'fixed_price' | 'cost_plus';
 /** A billable row from the accepted estimate or from an approved change order. */
 export type DrawLine = DrawItemFields & {
   lineId: string;
+  taxable?: boolean;
   changeOrderId?: string;
   /** Absent on older books, which use fixed-price terms. */
   pricing?: DrawPricing;
@@ -46,6 +47,7 @@ export type DrawLine = DrawItemFields & {
 
 export type ContingencyRow = {
   rowId: string;
+  taxable?: boolean;
   description: string;
   amountCents: number;
   attributedLineId: string | null;
@@ -54,6 +56,8 @@ export type ContingencyRow = {
 
 export type DrawLineEntry = {
   lineId: string;
+  /** Restored from a voided Draw's packet when reopened. */
+  taxable?: boolean;
   currentCents: number;
   /** Percent complete used to suggest this amount, if the user chose one. */
   percentCompleteBps: number | null;
@@ -88,8 +92,8 @@ export type Draw = {
   status: 'draft' | 'issued';
   /** Older Draws omit this mark and are progress Draws. */
   final?: boolean;
-  /** Tax rate for the customer charge. `null` blocks issue; `0` is a deliberate no-tax choice. */
-  taxRateBps: number | null;
+  /** Old drafts stored their own rate. The accepted estimate now supplies it. */
+  taxRateBps?: number | null;
   entries: DrawLineEntry[];
   contingencyRows: ContingencyRow[];
   issue: IssueRecord | null;
@@ -112,6 +116,7 @@ export type ChangeOrderApproval = {
 
 export type ChangeOrder = {
   changeOrderId: string;
+  taxable?: boolean;
   description: string;
   amountCents: number;
   pricing: 'fixed_price';
@@ -193,6 +198,8 @@ export type ContractSigning = {
 
 export type DrawBook = {
   jobId: string;
+  /** Accepted estimate rate. Zero is a deliberate no-tax choice. */
+  taxRateBps?: number | null;
   /** Absent on older books, which use fixed-price terms. */
   pricing?: DrawPricing;
   customerLabel: string;
@@ -221,6 +228,7 @@ export type DrawBook = {
 
 export type PacketLine = DrawItemFields & {
   lineId: string;
+  taxable?: boolean | null;
   pricing?: 'fixed_price';
   label: string;
   approvedCents: number;
@@ -235,6 +243,7 @@ export type PacketGroup = { categoryId: string; heading: string; code?: string; 
 
 export type PacketContingencyRow = {
   rowId: string;
+  taxable?: boolean;
   description: string;
   amountCents: number;
   attributedLineId: string | null;
@@ -256,6 +265,7 @@ export const drawChargeLabels: Record<DrawCharge['kind'], string> = {
 
 export type PacketChangeOrder = {
   changeOrderId: string;
+  taxable?: boolean | null;
   number: number;
   description: string;
   pricing: ChangeOrder['pricing'];
@@ -273,6 +283,7 @@ export type PacketChangeOrder = {
 
 export type PacketCostPlusLine = DrawItemFields & {
   lineId: string;
+  taxable?: boolean | null;
   pricing: 'cost_plus';
   label: string;
   estimateCents: number;
@@ -356,6 +367,8 @@ export type DrawPacketSnapshot = DrawPacketVersion & {
     fixedPriceCurrentCents: number;
     contingencyCurrentCents: number;
     subtotalCents: number;
+    /** Absent on issued packets predating line tax. */
+    taxableCents?: number;
     taxCents: number;
     customerChargeCents: number;
     billedToDateBeforeTaxCents: number;
@@ -433,6 +446,16 @@ export function formatRate(bps: number | null): string {
   return fraction === 0 ? `${whole}%` : `${whole}.${String(fraction).padStart(2, '0').replace(/0$/, '')}%`;
 }
 
+export function drawTaxLabel(rateBps: number | null, taxableCents?: number | null): string {
+  if (rateBps === null) return 'Tax';
+  const rate = `Tax ${formatRate(rateBps)}`;
+  return taxableCents == null ? rate : `${rate} on ${formatMoney(taxableCents)}`;
+}
+
+export function taxChoiceText(taxable: boolean | null | undefined): string {
+  return taxable == null ? 'Not chosen' : taxable ? 'Taxable' : 'Not taxable';
+}
+
 /** Parse typed dollars (`1,234.5`) into whole cents. Empty text is `null`, never zero. */
 export function parseMoney(text: string): number | null {
   const trimmed = text.trim().replace(/^\$/, '').replace(/,/g, '');
@@ -500,7 +523,11 @@ const messages: Record<string, string> = {
   signer_name_required: 'Enter the name of the customer who signed, up to 200 characters.',
   signed_date_invalid: 'Enter a real signing date that is today or earlier.',
   void_reason_required: 'Enter a reason for voiding the signing, up to 300 characters.',
-  tax_rate_missing: 'Choose a tax rate (0% is allowed) before issuing this Draw.',
+  tax_rate_missing: 'Choose a tax rate on the estimate and accept it before issuing this Draw.',
+  tax_rate_from_estimate: 'Draws use the accepted estimate’s tax rate. Change the rate on the estimate and accept it again.',
+  taxable_required: 'Choose Taxable or Not taxable.',
+  billed_taxable_missing: 'Choose Taxable or Not taxable for each billed line or Contingency charge marked Not chosen.',
+  taxable_already_chosen: 'The tax choice is already saved.',
   tax_rate_out_of_range: 'Enter a tax rate from 0 to 100 percent, with up to two decimals.',
   draw_issued_locked: 'This Draw is issued and cannot be changed.',
   draw_already_issued: 'This Draw was already issued.',
