@@ -32,7 +32,7 @@ type PacketScopePrice = {
 };
 
 type PacketCategory = EstimateCategory & PacketScopePrice & {
-  items: (Pick<EstimateItem, 'itemId' | 'code' | 'name'> & PacketScopePrice)[];
+  items: (Pick<EstimateItem, 'itemId' | 'code' | 'name' | 'specification'> & PacketScopePrice)[];
 };
 
 export type Packet = {
@@ -48,6 +48,7 @@ export type Packet = {
   amounts?: EstimateAmounts;
   contractorChargeCents: number | null;
   categories?: PacketCategory[];
+  overview?: string;
   lines: PacketLine[];
   incomplete: { id: string; name: string; reason: string; taxable?: boolean }[];
   specifications: ProposalRow[];
@@ -146,8 +147,9 @@ function packetCategories(
         items.flatMap(({ itemId }) => rowsByItem.get(itemId) ?? []),
         items.some(({ itemId }) => itemsWithPendingTax.has(itemId)),
       ),
-      items: items.map(({ itemId, code, name }) => ({
-        itemId, code, name, ...packetScopePrice(rowsByItem.get(itemId) ?? [], itemsWithPendingTax.has(itemId)),
+      items: items.map(({ itemId, code, name, specification }) => ({
+        itemId, code, name, ...(specification === undefined ? {} : { specification }),
+        ...packetScopePrice(rowsByItem.get(itemId) ?? [], itemsWithPendingTax.has(itemId)),
       })),
     };
   });
@@ -242,6 +244,7 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
     amounts,
     contractorChargeCents,
     categories: packetCategories(draft, rows, byLineId, groups),
+    ...(proposal.overview === undefined ? {} : { overview: proposal.overview }),
     lines,
     incomplete,
     specifications: proposal.specifications.map((row) => ({ ...row })),

@@ -45,7 +45,7 @@ export type EstimateSheetRow =
     totalCents: number | null; partial: boolean; empty: boolean }
   | { kind: 'add'; key: string; className: 'estimate-add'; entry: 'category' | 'item' | 'line'; parentId?: string }
   | ({ kind: 'item'; key: string; className: string; itemId: string; categoryId: string; code: string; name: string; lineCount: number;
-    grouped?: boolean; expanded: boolean; forcedOpen?: boolean; pricePending: boolean; helperLabel: string; manualCount: number; taxableLineCount: number; lineIds: string[] } & SheetAmounts)
+    grouped?: boolean; specification?: string; expanded: boolean; forcedOpen?: boolean; pricePending: boolean; helperLabel: string; manualCount: number; taxableLineCount: number; lineIds: string[] } & SheetAmounts)
   | { kind: 'line'; key: string; className: string; line: LineTableRow; itemId: string; overridden: boolean;
     lineMarkupBps: number | null; defaultMarkupBps: number }
   | ({ kind: 'total'; key: 'total'; className: 'row-total'; label: string; complete: boolean } & SheetAmounts)
@@ -55,7 +55,7 @@ type ProposalEntry = { list: ProposalList; label: string; hasCost: boolean };
 export type ProposalSheetRow =
   | ({ kind: 'proposal-add'; key: string; className: 'proposal-add' } & ProposalEntry)
   | ({ kind: 'proposal-row'; key: string; className: 'proposal-row'; row: ProposalRow | ProposalCostRow } & ProposalEntry)
-  | { kind: 'proposal-schedule' | 'proposal-plans'; key: string; className: 'proposal-row'; label: string };
+  | { kind: 'proposal-overview' | 'proposal-schedule' | 'proposal-plans'; key: string; className: 'proposal-row'; label: string };
 
 const proposalSections = [
   { list: 'specifications', name: 'Specifications', label: 'Specification', hasCost: false },
@@ -214,6 +214,7 @@ export function estimateSheetRows(rows: readonly EstimateTableRow[], draft: Stru
   sheet.push({ kind: 'total', key: 'total', className: 'row-total', label: total.label, ...sheetAmounts(total.amounts), complete: total.incompleteCount === 0 });
   const proposal = proposalContent(draft);
   sheet.push({ kind: 'band', key: 'proposal', className: 'row-band-category', name: 'Proposal' });
+  sheet.push({ kind: 'proposal-overview', key: 'proposal:overview', className: 'proposal-row', label: 'Project overview' });
   for (const { name, ...entry } of proposalSections) {
     sheet.push({ kind: 'band', key: `proposal:band:${entry.list}`, className: 'row-band-sub', name });
     for (const row of proposal[proposalListFields[entry.list]]) {

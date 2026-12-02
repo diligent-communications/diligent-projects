@@ -29,7 +29,7 @@ import { SheetChoice, SheetChoices, SheetCount, SheetFilter } from '../grid/Shee
 import { SheetGrid, useNarrowScreen, type SheetRow } from '../grid/SheetGrid';
 import { HelperPane } from '../shell/HelperPane';
 import { removeStatusItem, setStatusItem } from '../shell/status';
-import { maxProposalTextLength, proposalContent, ProposalInputError, setProposalPlans, setProposalScheduleTemplate } from '../estimate/proposal';
+import { maxProposalDetailLength, maxProposalTextLength, proposalContent, ProposalInputError, setProposalOverview, setProposalPlans, setProposalScheduleTemplate } from '../estimate/proposal';
 import { findScheduleTemplate, scheduleTemplates } from '../schedule/templates';
 import type { JobDocument } from '../jobs/revision';
 import { chooseEstimateSort, contractOrder, editProposalRow, estimateAddKey, estimateColumns, estimateNarrow, estimatePhoneColumns, estimatePhoneValue, estimateSheetRows, estimateShowOptions, estimateSortOptions, keepPendingItems, lineIdOfKey, lineKey, type EstimateSheetRow, type EstimateShow, type EstimateSort, type ProposalField, type ProposalSheetRow } from './estimate-sheet';
@@ -700,7 +700,13 @@ export function EstimateScreen({
   const proposalPending = !amountLocked && Object.keys(proposalFields).length > 0;
   useEffect(() => {
     if (amountLocked) setProposalFields({});
-  }, [amountLocked]);
+    onPendingChange((current) => {
+      const fields = current.sheetFields ?? {};
+      const obsolete = Object.keys(fields).filter((key) => key === 'proposal:overview' ? amountLocked
+        : key.startsWith('specification:') && (amountLocked || !itemIds.has(key.slice('specification:'.length))));
+      return obsolete.length ? { ...current, sheetFields: withoutPendingLines(fields, obsolete) } : current;
+    });
+  }, [amountLocked, itemIds, onPendingChange]);
   useEffect(() => {
     if (!proposalPending) return;
     setStatusItem({ key: 'proposal', name: 'Proposal', short: 'Not saved', detail: 'Apply or clear the unfinished proposal rows.', tone: 'attention', state: 'unsaved' });
@@ -790,6 +796,7 @@ export function EstimateScreen({
       };
     }
     const plans = row.kind === 'proposal-plans';
+    const field = proposalFields[key] ?? pending.sheetFields?.[key];
     const title = row.kind === 'proposal-row' ? row.row.text : label;
     const detail = plans ? `${proposal.planDocumentIds.length} of ${documents.length}`
       : row.kind === 'proposal-row' && 'costCents' in row.row ? formatCents(row.row.costCents) : null;
@@ -803,11 +810,11 @@ export function EstimateScreen({
             setDismissedId(null);
           }}>{title}</button>
           <span className="row-narrow">{detail ?? label}
-            {proposalFields[key] && !amountLocked ? ' · Not saved' : ''}</span>
+            {field && !amountLocked ? ' · Not saved' : ''}</span>
         </div>,
         cost: detail ? <div className={plans ? 'cell' : 'cell cell-money'}>{detail}</div> : undefined,
-        helper: proposalFields[key] && !amountLocked ? (
-          <div className="cell"><span className="cell-flag" data-cell-state={proposalFields[key].error ? 'refused' : 'pending'}>Not saved</span></div>
+        helper: field && !amountLocked ? (
+          <div className="cell"><span className="cell-flag" data-cell-state={field.error ? 'refused' : 'pending'}>Not saved</span></div>
         ) : undefined,
       },
       fallback: <>{title}{detail ? ` · ${detail}` : ''}</>,
@@ -1003,7 +1010,35 @@ export function EstimateScreen({
   const paneItemBilled = paneItem && drawBook?.draws.some((draw) => draw.entries.some((entry) => entry.currentCents > 0
     && (paneItem.lineIds.includes(entry.lineId) || paneDrawLines.some((line) => line.lineId === entry.lineId))));
   const paneCategory = narrow && paneId !== dismissedId ? sheet.find((row): row is Extract<EditableRow, { kind: 'category' }> => row.kind === 'category' && row.key === paneId) : undefined;
-  const paneProposal = paneId !== dismissedId ? sheet.find((row) => row.key === paneId && (row.kind === 'proposal-row' || row.kind === 'proposal-plans')) : undefined;
+  const paneProposal = paneId !== dismissedId ? sheet.find((row) => row.key === paneId
+    && (row.kind === 'proposal-row' || row.kind === 'proposal-plans' || row.kind === 'proposal-overview')) : undefined;
+
+  function proposalDetailField(key: string, label: string, saved: string | undefined, apply: (text: string | null) => void) {
+    const field = pending.sheetFields?.[key];
+    const text = field?.text ?? saved ?? '';
+    return <div>
+      <label className="helper-field">{label}
+        <textarea rows={3} maxLength={maxProposalDetailLength} value={amountLocked ? saved ?? '' : text}
+          readOnly={amountLocked} aria-invalid={Boolean(field?.error)}
+          onChange={(event) => {
+            const next = event.target.value;
+            setField(key, next === (saved ?? '') ? undefined : { text: next });
+          }} />
+      </label>
+      {!amountLocked && field ? <div className="helper-actions">
+        <button type="button" className="button" onClick={() => {
+          try {
+            apply(text.trim() || null);
+            setField(key);
+          } catch (error) {
+            setField(key, { ...field, error: error instanceof ProposalInputError ? error.message : estimateEditMessage(error) });
+          }
+        }}>Save</button>
+        <button type="button" className="button" onClick={() => setField(key)}>Revert</button>
+      </div> : null}
+      {field?.error && !amountLocked ? <p className="field-error" role="alert">{field.error}</p> : null}
+    </div>;
+  }
 
   function paneField(row: EditableRow, column: EditColumn, label: string, saved: string, fallback?: string) {
     return <div>
@@ -1060,7 +1095,9 @@ export function EstimateScreen({
         open={Boolean(paneLine || paneItem || paneCategory || paneProposal)}
         rowKey={paneLine?.key ?? paneItem?.key}
         firstFigure={paneLine ? 'unitCost' : 'cost'}
-        title={<span className="estimate-helper-title">{paneLine ? 'Line' : paneItem ? 'Item' : paneCategory ? 'Category' : paneProposal?.kind === 'proposal-row' ? paneProposal.row.text : 'Plans'}</span>}
+        title={<span className="estimate-helper-title">{paneLine ? 'Line' : paneItem ? 'Item' : paneCategory ? 'Category'
+          : paneProposal?.kind === 'proposal-row' ? paneProposal.row.text
+          : paneProposal?.kind === 'proposal-overview' ? 'Project overview' : 'Plans'}</span>}
         onClose={() => {
           setDismissedId(paneId);
           setOpenedId(null);
@@ -1111,6 +1148,8 @@ export function EstimateScreen({
             {amountLocked ? <dl className="helper-rows"><div><dt>Code</dt><dd>{paneItem.code || '—'}</dd></div></dl>
               : paneField(paneItem, 'code', 'Code', paneItem.code)}
             {paneField(paneItem, 'item', 'Item name', paneItem.name)}
+            {proposalDetailField(`specification:${paneItem.itemId}`, 'Item specification', paneItem.specification,
+              (specification) => saveEdit({ kind: 'putItem', entry: { itemId: paneItem.itemId, specification } }))}
             {showGrouping ? <label className="helper-check" title={paneItemBilled ? `${paneItem.name} already has Draw billing.` : undefined}>
               <input type="checkbox" checked={paneItem.grouped ?? false} disabled={amountLocked || paneItemBilled}
                 onChange={(event) => {
@@ -1150,6 +1189,9 @@ export function EstimateScreen({
             </div> : null}
             {rowActions(paneCategory, 'pane')}
           </div>
+        ) : paneProposal?.kind === 'proposal-overview' ? (
+          <div className="estimate-helper">{proposalDetailField(paneProposal.key, paneProposal.label, proposal.overview,
+            (overview) => onChange((current) => setProposalOverview(current, overview)))}</div>
         ) : paneProposal?.kind === 'proposal-row' ? (
           <ProposalPane key={paneProposal.key} row={paneProposal} locked={amountLocked}
             field={proposalFields[paneProposal.key]} onField={(field) => setProposalField(paneProposal.key, field)}

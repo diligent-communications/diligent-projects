@@ -239,6 +239,8 @@ async function syntheticProposal(call: Call, api: string, jobId: string, used: S
     baseRevision++;
   }
 
+  await edit('proposal.set_overview', { overview: 'Synthetic renovation overview.' });
+  await edit('estimate.put_item', { itemId: 'framing', specification: 'Fit the synthetic frame.' });
   await edit('proposal.put_row', { list: 'specifications', rowId: 'finish', text: 'Use the listed finish.' });
   await edit('proposal.put_row', { list: 'owner_paid', rowId: 'permit', text: 'Building permit', costCents: 50000 });
   await edit('proposal.put_row', { list: 'owner_paid', rowId: 'other-permit', text: 'Street use permit' });
@@ -252,6 +254,7 @@ async function syntheticProposal(call: Call, api: string, jobId: string, used: S
 
   const estimate = ok(await call('estimate.read', { jobId }));
   assert.deepEqual(estimate.proposal, {
+    overview: 'Synthetic renovation overview.',
     specifications: [{ id: 'finish', text: 'Use the listed finish.' }],
     ownerPaid: [
       { id: 'permit', text: 'Building permit', costCents: 50000 },
@@ -273,6 +276,8 @@ async function syntheticProposal(call: Call, api: string, jobId: string, used: S
   const preview = ok(await call('preview.read', { jobId, revision: baseRevision }));
   assert.deepEqual(preview.packet, saved.packet);
   assert.equal(saved.packet?.schema, 'estimate-packet/v2');
+  assert.equal(saved.packet?.overview, 'Synthetic renovation overview.');
+  assert.equal(saved.packet?.categories?.flatMap(({ items }) => items).find(({ itemId }) => itemId === 'framing')?.specification, 'Fit the synthetic frame.');
   assert.equal(saved.packet?.contractorChargeCents, 132000);
   assert.equal(saved.packet?.ownerPaidKnownCents, 50000);
   assert.equal(saved.packet?.ownerPaidUnknownCount, 1);

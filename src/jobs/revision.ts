@@ -536,6 +536,9 @@ export function snapshotDifferences(local: JobSnapshot, other: JobSnapshot): str
     if (left && right && left.categoryId !== right.categoryId) {
       lines.push(describesChange(`${label(left)} category`, leftCategories.get(left.categoryId)?.name, rightCategories.get(right.categoryId)?.name));
     }
+    if (left?.specification !== right?.specification) {
+      lines.push(describesChange(`${label((left ?? right)!)} specification`, left?.specification, right?.specification));
+    }
   }
   const ids = new Set([...(local.draft?.lines ?? []), ...(other.draft?.lines ?? [])].map((line) => line.lineId));
   for (const id of ids) {
@@ -581,6 +584,9 @@ export function snapshotDifferences(local: JobSnapshot, other: JobSnapshot): str
   } satisfies Partial<Record<keyof EstimateProposal, string>>;
   const leftProposal = local.draft?.proposal;
   const rightProposal = other.draft?.proposal;
+  if (leftProposal?.overview !== rightProposal?.overview) {
+    lines.push(describesChange('Project overview', leftProposal?.overview, rightProposal?.overview));
+  }
   for (const [field, label] of Object.entries(proposalLists) as Array<[keyof typeof proposalLists, string]>) {
     const left = leftProposal?.[field] ?? [];
     const right = rightProposal?.[field] ?? [];

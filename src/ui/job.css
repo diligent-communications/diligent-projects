@@ -772,6 +772,17 @@
   font: inherit;
 }
 
+.proposal-detail-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.proposal-item-specifications :is(h3, h4) {
+  font-size: inherit;
+  margin: var(--base-size-8) 0 var(--base-size-4);
+  overflow-wrap: anywhere;
+}
+
 /* Accept estimate: a small dialog over the page. */
 .accept-dialog {
   box-sizing: border-box;

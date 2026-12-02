@@ -1,4 +1,4 @@
-import type { EstimateProposal } from './proposal.ts';
+import { proposalDetailProblem, type EstimateProposal } from './proposal.ts';
 import { estimateTemplate } from './templates.ts';
 export { freezeTemplate } from './templates.ts';
 
@@ -68,7 +68,7 @@ export type DraftLine = LineFields & {
 type TaxableDraftLine = DraftLine & { taxable: boolean };
 
 export type EstimateCategory = { categoryId: string; code: string; name: string };
-export type EstimateItem = { itemId: string; categoryId: string; code: string; name: string; grouped?: boolean };
+export type EstimateItem = { itemId: string; categoryId: string; code: string; name: string; grouped?: boolean; specification?: string };
 
 type DraftFields = {
   jobId: string;
@@ -331,8 +331,8 @@ export function removeCategory(draft: StructuredEstimate, categoryId: string): S
   return { ...draft, categories: draft.categories.filter((category) => category !== current) };
 }
 
-export function putItem(draft: StructuredEstimate, { itemId, categoryId, code, name, grouped }: {
-  itemId: string; categoryId?: string; code?: string; name?: string; grouped?: boolean;
+export function putItem(draft: StructuredEstimate, { itemId, categoryId, code, name, grouped, specification }: {
+  itemId: string; categoryId?: string; code?: string; name?: string; grouped?: boolean; specification?: string | null;
 }): StructuredEstimate {
   const current = draft.items.find((item) => item.itemId === itemId);
   const parentId = categoryId ?? current?.categoryId;
@@ -341,6 +341,12 @@ export function putItem(draft: StructuredEstimate, { itemId, categoryId, code, n
   entry(draft.categories, 'categoryId', parentId, 'category');
   checkText('code', code, 20);
   const next: EstimateItem = { itemId, categoryId: parentId, code: code ?? current?.code ?? '', name: nameFor(name, current?.name, 500) };
+  const detail = specification === undefined ? current?.specification : specification?.trim();
+  if (detail) {
+    const problem = proposalDetailProblem(detail);
+    if (problem) throw new EstimateInputError(`invalid_input:${problem}`);
+    next.specification = detail;
+  }
   if (grouped !== undefined || current?.grouped !== undefined) next.grouped = grouped ?? current?.grouped;
   const updated = { ...draft, items: put(draft.items, current, next) };
   return grouped === undefined ? updated : assertEstimateAmounts(updated);
