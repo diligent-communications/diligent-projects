@@ -84,10 +84,11 @@ test('Settings places replace the app places and carry the selected section and 
   const stage = { hasEstimate: false, accepted: false };
   const backHref = '#/billing/invoice/synthetic%2Fone';
   for (const [address, selected] of [
-    ['#/settings', 'business'], ['#/settings/documents', 'documents'], ['#/settings/unknown', 'business'], ['#/billing/settings', 'business'],
+    ['#/settings', 'business'], ['#/settings/documents', 'documents'], ['#/settings/appearance', 'appearance'],
+    ['#/settings/unknown', 'business'], ['#/billing/settings', 'business'],
   ] as const) {
     const nav = navModel(routeFromHash(address), '', stage, 1, { backHref, estimates: true });
-    assert.deepEqual(keys(nav.sections[0]!.entries), ['business', 'invoices', 'documents', 'estimates']);
+    assert.deepEqual(keys(nav.sections[0]!.entries), ['business', 'invoices', 'documents', 'estimates', 'appearance']);
     assert.deepEqual(current(nav.sections[0]!.entries), [selected]);
     assert.deepEqual(current(nav.foot), ['settings']);
     assert.deepEqual(nav.back, { key: 'back-to-app', label: 'Back to app', icon: 'back', href: backHref, current: false });

@@ -128,7 +128,7 @@ html:has(.app-shell) body {
 
 .app-main {
   /* Avoid a second paint layer when adjoining surfaces share a colour. */
-  background: if(style(--theme-content: var(--theme-window)): transparent; else: var(--theme-content));
+  background: var(--theme-content, var(--theme-window));
   min-width: 0;
   padding-bottom: var(--base-size-32);
 }
@@ -539,7 +539,7 @@ body:has(.shell-resize-overlay) { user-select: none; }
 
 /* Every screen opens with one quiet line: its name, what belongs beside it, and its actions at the right. */
 .view-head {
-  background: if(style(--theme-header: var(--theme-content)): transparent; else: var(--theme-header));
+  background: var(--theme-header, var(--theme-content));
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -772,7 +772,7 @@ body:has(.shell-resize-overlay) { user-select: none; }
 
 /* An open job's parts, as tabs under its name. */
 .job-tabs {
-  background: if(style(--theme-tabs: var(--theme-content)): transparent; else: var(--theme-tabs));
+  background: var(--theme-tabs, var(--theme-content));
   display: flex;
   padding: 0 var(--base-size-8);
   border-bottom: var(--borderWidth-thin) solid var(--theme-border);

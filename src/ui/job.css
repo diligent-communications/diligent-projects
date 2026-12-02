@@ -362,8 +362,87 @@
   max-width: none;
 }
 
+@media screen and (min-width: 1000px) and (pointer: fine) {
+  /* A grid remake briefly removes the rows. Keep its measured width steady throughout. */
+  .app-content:has(.estimate-screen) {
+    scrollbar-gutter: stable;
+  }
+}
+
 .estimate-screen {
   min-width: 0;
+}
+
+:root[data-dilli-grid="on"] .estimate-screen .sheet-tools {
+  margin: 0;
+}
+
+.estimate-screen .estimate-code {
+  flex: none;
+  color: var(--fgColor-accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.estimate-screen .estimate-item-label {
+  display: flex;
+  align-items: center;
+  gap: var(--base-size-4);
+  max-width: 100%;
+}
+
+.estimate-screen .estimate-band-total {
+  color: var(--fgColor-onEmphasis);
+}
+
+.estimate-screen .row-band-category .estimate-band-total .money-missing {
+  color: inherit;
+}
+
+.estimate-screen .row-band-category .band-title {
+  color: var(--fgColor-onEmphasis);
+}
+
+@media (min-width: 601px) {
+  .estimate-screen .sheet-grid [data-grid-host] .row-item .tabulator-cell:has(.estimate-code) {
+    padding-inline: var(--base-size-4);
+  }
+
+  .estimate-screen .sheet-grid [data-grid-host] .row-item .tabulator-cell[tabulator-field="_b_helper"] {
+    padding-inline: var(--base-size-2);
+    white-space: nowrap;
+  }
+
+  .estimate-screen .row-item .helper-word {
+    font-weight: var(--base-text-weight-normal);
+  }
+
+  .estimate-screen .sheet-grid [data-grid-host] .tabulator-row.row-total .tabulator-cell:has(.estimate-total-label) {
+    z-index: 12;
+    overflow: visible;
+  }
+
+  .estimate-screen .row-total .dg-cell:has(.estimate-total-label) {
+    overflow: visible;
+  }
+
+  .estimate-screen .estimate-total-label {
+    width: max-content;
+  }
+}
+
+@media (max-width: 600px) {
+  /* Reserve the shell’s scrollbar before the phone grid measures its two columns. */
+  .app-shell:has(.estimate-screen) {
+    scrollbar-gutter: stable;
+  }
+
+  .estimate-screen .sheet-bar button,
+  .estimate-screen .sheet-grid .row-toggle,
+  .estimate-screen .sheet-grid .estimate-line .row-open,
+  .estimate-screen .sheet-grid .estimate-line .cell-message-revert {
+    min-width: var(--base-size-44);
+    min-height: var(--base-size-44);
+  }
 }
 
 .estimate-screen .helper-word {

@@ -4,6 +4,7 @@ import { createBillingWriter } from '../billing/http-transport.ts';
 import { AppShell } from '../shell/AppShell.tsx';
 import { Icon } from '../shell/icons.tsx';
 import type { SettingsRoute } from '../shell/routes.ts';
+import { AppearanceSection } from '../theme/AppearanceSection.tsx';
 import { useDocumentTitle } from '../ui/document-title.ts';
 import { settingsModel } from './sections.ts';
 
@@ -41,6 +42,7 @@ export function SettingsPage({ route, backHref, jobCount, estimateSettings }: {
         </header>
         <BillingSettings send={send} section={section.id === 'estimates' || section.id === 'appearance' ? null : section} />
         {section.id === 'estimates' ? <SettingsGroup group={group}>{estimateSettings}</SettingsGroup> : null}
+        {section.id === 'appearance' ? <SettingsGroup group={group}><AppearanceSection /></SettingsGroup> : null}
       </section>
     </AppShell>
   );

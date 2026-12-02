@@ -22,6 +22,7 @@ import { createPortal } from 'react-dom';
 import { SheetKeysContext, type SheetKeys } from './cells.tsx';
 import { moveTarget } from './keys.ts';
 import { createLayoutVisit, defaultView, deviceStorage, grownColumns, roomForGrowth, type LayoutMode, type NarrowShape, type SheetColumn } from './layout.ts';
+import { SheetBar } from './SheetBar.tsx';
 import { watchSheetPresentation } from './sheet-presentation.ts';
 import { removeStatusItem, setStatusItem } from '../shell/status.ts';
 
@@ -150,7 +151,7 @@ function within<T>(promise: Promise<T>, limit: number): Promise<T | 'late'> {
   return Promise.race([promise, late]).finally(() => window.clearTimeout(timer));
 }
 
-export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, empty, onFocusRow, onEscape }: {
+export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, empty, toolbarActions, onFocusRow, onEscape }: {
   table: string;
   /** The view's name, independent of the pinned grid's table. */
   view?: string;
@@ -160,6 +161,8 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
   rows: readonly SheetRow[];
   rowNoun: string;
   empty: string;
+  /** Screen actions before the column and view controls in the same bar. */
+  toolbarActions?: ReactNode;
   /** The row that has focus, or null once focus or a pointer goes outside both the sheet and the helper pane. */
   onFocusRow?: (row: string | null) => void;
   /** Escape in a cell with nothing to put back. */
@@ -494,8 +497,10 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
     }
   }, [state, signature, made]);
 
+  const gridTools = state === 'failed' ? null : <div className="sheet-tools" data-grid-toolbar="" />;
   return (
     <div className="sheet-grid" ref={rootRef} data-sheet={table} data-sheet-state={state}>
+      {toolbarActions ? <SheetBar>{toolbarActions}{gridTools}</SheetBar> : gridTools}
       {state === 'failed' ? (
         <>
           <p className="sheet-alert" role="alert">
@@ -508,7 +513,6 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
         </>
       ) : (
         <>
-          <div className="sheet-tools" data-grid-toolbar="" />
           <div data-grid-host={SECTION} aria-label={label} />
           <SheetKeysContext.Provider value={keys}>
             {typeof document === 'undefined' ? null : rows.flatMap((row) => columns.map((column) => createPortal(row.cells[column.key] ?? null, container(row.key, column.key), `${row.key}\u0000${column.key}`)))}
