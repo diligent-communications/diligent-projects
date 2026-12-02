@@ -1,0 +1,98 @@
+{
+  "schema": "draw-packet/v2",
+  "jobId": "SYN-DR2-OLD",
+  "customerLabel": "Synthetic Customer",
+  "jobLabel": "Archive House",
+  "drawId": "draw1",
+  "drawNumber": 1,
+  "chargeId": "chg-8fd8435a40cfff61eb03ceea",
+  "issuedAt": "2026-12-01T12:00:00.000Z",
+  "issueDate": "2026-12-01",
+  "taxRateBps": 0,
+  "groups": [
+    {
+      "categoryId": "rough-carpentry",
+      "heading": "Rough carpentry",
+      "lines": [
+        {
+          "lineId": "materials",
+          "label": "Materials",
+          "approvedCents": 22000,
+          "priorCents": 0,
+          "currentCents": 100,
+          "pricing": "fixed_price",
+          "done": false,
+          "remainingCents": 21900
+        }
+      ]
+    },
+    {
+      "categoryId": "flooring",
+      "heading": "Flooring",
+      "lines": [
+        {
+          "lineId": "carpet",
+          "label": "Carpet",
+          "approvedCents": 0,
+          "priorCents": 0,
+          "currentCents": 0,
+          "pricing": "fixed_price",
+          "done": false,
+          "remainingCents": 0
+        },
+        {
+          "lineId": "exterior-doors",
+          "label": "Exterior doors",
+          "approvedCents": 148500,
+          "priorCents": 0,
+          "currentCents": 0,
+          "pricing": "fixed_price",
+          "done": false,
+          "remainingCents": 148500
+        }
+      ]
+    }
+  ],
+  "changeOrders": [],
+  "pricing": "fixed_price",
+  "costPlus": [],
+  "costs": [],
+  "charges": [
+    {
+      "kind": "fixed-price",
+      "amountCents": 100
+    }
+  ],
+  "poolFunded": true,
+  "contingency": {
+    "label": "Contingency",
+    "fundedCents": 500000,
+    "priorIssuedCents": 0,
+    "currentCents": 0,
+    "remainingAfterCents": 500000,
+    "rows": []
+  },
+  "totals": {
+    "fixedPrice": {
+      "approvedCents": 170500,
+      "priorCents": 0,
+      "currentCents": 100,
+      "remainingCents": 170400
+    },
+    "costPlus": {
+      "estimateCents": 0,
+      "priorCents": 0,
+      "currentCents": 0
+    },
+    "contractCents": 670500,
+    "priorBilledBeforeTaxCents": 0,
+    "fixedPriceCurrentCents": 100,
+    "contingencyCurrentCents": 0,
+    "subtotalCents": 100,
+    "taxCents": 0,
+    "customerChargeCents": 100,
+    "billedToDateBeforeTaxCents": 100,
+    "balanceBeforeTaxCents": 670400
+  },
+  "digest": "0afffadeb9941c4e927624ee6315eca427e7121512b58792b26c16d51a236f60"
+}

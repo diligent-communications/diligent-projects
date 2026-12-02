@@ -11,7 +11,7 @@ import {
   recordedCostCents,
 } from './engine.ts';
 import {
-  checkedAdd, checkedSum, checkIssueDate, DrawsError, formatMoney, localBusinessDate,
+  checkedAdd, checkedSum, checkIssueDate, drawItemFields, DrawsError, formatMoney, localBusinessDate,
   type Actor, type DrawBook, type DrawPacketSnapshot, type DrawPacketVersion, type PacketChangeOrder, type PacketCost,
   type FinalBilling, type PacketCostPlusLine, type PacketGroup,
 } from './model.ts';
@@ -113,16 +113,19 @@ export function verifyPacket(snapshot: DrawPacketSnapshot): boolean {
  * first line appears, and its split parts follow in screen order. Lines stay keyed by stable id,
  * so two lines with the same label remain two rows.
  */
+type CategoryGroup<T> = Omit<PacketGroup, 'lines'> & { lines: T[] };
+
 export function groupLinesForPacket<T extends { lineId: string; categoryId: string }>(
   book: Pick<DrawBook, 'categories'>,
   lines: T[],
-): { categoryId: string; heading: string; lines: T[] }[] {
-  const groups = new Map<string, { categoryId: string; heading: string; lines: T[] }>();
+): CategoryGroup<T>[] {
+  const groups = new Map<string, CategoryGroup<T>>();
   for (const line of lines) {
     let group = groups.get(line.categoryId);
     if (!group) {
-      const heading = book.categories.find((category) => category.categoryId === line.categoryId)?.name ?? 'Other';
-      group = { categoryId: line.categoryId, heading, lines: [] };
+      const category = book.categories.find((item) => item.categoryId === line.categoryId);
+      group = { categoryId: line.categoryId, heading: category?.name ?? 'Other', lines: [] };
+      if (category?.code !== undefined) group.code = category.code;
       groups.set(line.categoryId, group);
     }
     group.lines.push(line);
@@ -196,6 +199,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
       costPlus.push({
         lineId, label, pricing: 'cost_plus', estimateCents: approvedCents, priorCents, currentCents,
         costToDateCents: recordedCostCents(book, lineId), markupBps: line.markupBps, billableToDateCents: ceiling,
+        ...drawItemFields(line),
       });
       if (line.manualCostCents != null) {
         costs.push({ lineId, source: 'manual', description: 'Hand-entered cost', amountCents: line.manualCostCents });
@@ -210,14 +214,14 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
         lineId, label, approvedCents, priorCents, currentCents, pricing: 'fixed_price' as const,
         categoryId: line.categoryId, changeOrderId: line.changeOrderId, done: line.done,
         remainingCents: (ceiling ?? approvedCents) - checkedAdd(priorCents, currentCents),
+        ...drawItemFields(line),
       });
     }
   }
   const estimateLines = lines.filter((line) => !line.changeOrderId);
-  const groups: PacketGroup[] = groupLinesForPacket(book, estimateLines).map((group) => ({
-    categoryId: group.categoryId,
-    heading: group.heading,
-    lines: group.lines.map(({ categoryId: _category, changeOrderId: _order, ...line }) => line),
+  const groups: PacketGroup[] = groupLinesForPacket(book, estimateLines).map(({ lines: groupedLines, ...group }) => ({
+    ...group,
+    lines: groupedLines.map(({ categoryId: _category, changeOrderId: _order, ...line }) => line),
   }));
   const changeOrders: PacketChangeOrder[] = [];
   for (const order of book.changeOrders ?? []) {
