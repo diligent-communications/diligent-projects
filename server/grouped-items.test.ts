@@ -126,7 +126,7 @@ test('grouping changes the billable unit, with one frozen paper and cumulative i
     assert.ok(verifyPacket(paper));
     assert.ok(verifyFace(face, digest));
     assert.deepEqual(face.lines, view.invoiceLines);
-    assert.deepEqual(face.lines, [{ lineId, description: 'Synthetic package', amountCents: expected[3], taxable: true }]);
+    assert.deepEqual(face.lines, [{ lineId, description: '0310 - Synthetic package — Synthetic package', amountCents: expected[3], taxable: true }]);
     assert.deepEqual([face.taxCents, face.totalCents], [expected[4], expected[0]]);
     assert.deepEqual(paper.groups.flatMap(({ lines }) => lines.map(({ label, approvedCents }) => [label, approvedCents])), [['Synthetic package', 3582]]);
     return { face, paper };
