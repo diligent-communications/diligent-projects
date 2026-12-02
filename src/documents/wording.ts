@@ -10,7 +10,7 @@ export const papers = {
   'waiver.conditional_final': { title: 'Final lien waiver', limits: waiverSlots, fields: waiverFields },
   'waiver.unconditional_progress': { title: 'Unconditional progress waiver', limits: waiverSlots, fields: waiverFields },
   'contract.terms': { title: 'Contract terms', limits: { body: contractTextLimit }, fields: contractFields },
-  'contract.defect_notice': { title: 'Construction defect notice', limits: defectNoticeSlots, fields: contractFields },
+  'contract.defect_notice': { title: 'Construction defect notice', limits: defectNoticeSlots, fields: [] },
   'contract.customer_notice': { title: 'Notice to Customer', limits: waiverSlots, fields: contractFields },
   'draw.authorization': { title: 'Draw authorization', limits: { body: 400 }, fields: [] },
   'change_order.authorization': { title: 'Change order authorization', limits: { body: 400 }, fields: [] },

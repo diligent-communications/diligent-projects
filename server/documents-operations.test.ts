@@ -177,13 +177,20 @@ test('Washington contract notices support loaded, absent and sample states, slot
     baseRevision: 1, requestId: 'bad-defect-slot',
     pack: pack({ papers: { [defectNotice]: { body: 'Synthetic defect notice.', note: 'Not allowed here.' } } }),
   }), 400, 'invalid_input');
-  for (const noticeId of [defectNotice, customerNotice] as const) {
+  for (const [noticeId, field] of [
+    [defectNotice, 'contractAmount'],
+    [defectNotice, 'contingency'],
+    [defectNotice, 'business'],
+    [customerNotice, 'unknownField'],
+  ] as const) {
     const error = refusal(call('documents.load_wording', {
-      baseRevision: 1, requestId: `bad-field-${noticeId}`,
-      pack: pack({ papers: { [noticeId]: { body: 'Synthetic {unknownField} notice.' } } }),
+      baseRevision: 1, requestId: `bad-field-${noticeId}-${field}`,
+      pack: pack({ papers: { [noticeId]: { body: `Synthetic {${field}} notice.` } } }),
     }), 422, 'contract_text_invalid');
-    assert.deepEqual(error.details, { paper: noticeId, slot: 'body', field: 'unknownField' });
+    assert.deepEqual(error.details, { paper: noticeId, slot: 'body', field });
   }
+  assert.equal(ok<WordingStatus>(call('documents.wording_status')).revision, 1);
+  refusal(call('documents.read_wording', { paper: defectNotice }), 404, 'wording_not_loaded');
 
   // Older wording pack without the new notice IDs still imports and leaves notices unloaded
   const olderPack = ok<Saved>(call('documents.load_wording', {
@@ -195,7 +202,7 @@ test('Washington contract notices support loaded, absent and sample states, slot
   assert.equal(olderPack.data.papers[customerNotice].loaded, false);
 
   // Sample state
-  const sampleDefectSlots = { title: 'Synthetic Defect Title', citation: 'Synthetic Citation A', body: 'Synthetic defect body for {business}.' };
+  const sampleDefectSlots = { title: 'Synthetic Defect Title', citation: 'Synthetic Citation A', body: 'Synthetic defect body.' };
   const sampleCustomerSlots = {
     title: 'Synthetic Customer Notice Title', citation: 'Synthetic Citation B',
     body: 'Synthetic customer notice body.', note: 'Synthetic receipt acknowledgment.',
