@@ -79,31 +79,76 @@
   color: var(--theme-danger-text);
 }
 
-/* At 1000 px and wider the Job page uses the working column: Customer beside Plans and documents. */
-@media (min-width: 1000px) {
-  .estimate-app:has(> .job-page) {
-    max-width: none;
-  }
+.estimate-app:has(> .job-page), .form-page.job-page {
+  max-width: none;
+}
 
-  .form-page.job-page {
-    max-width: none;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    column-gap: 32px;
-    align-items: start;
-  }
+.form-page.job-page {
+  align-items: start;
+  gap: var(--base-size-24) var(--base-size-32);
+}
 
-  .form-page.job-page > section {
-    min-width: 0;
-  }
+.form-page.job-page > section { min-width: 0; }
+.form-page.job-page > section + section { margin-top: 0; }
+.job-page .form-input { max-width: 560px; }
 
-  .form-page.job-page > section + section {
-    margin-top: 0;
-  }
+.job-facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  border-block: var(--borderWidth-thin) solid var(--theme-border);
+  background: var(--theme-fill-muted);
+}
 
-  .form-page.job-page .form-input {
-    width: calc(100% - 1rem);
-    max-width: 28rem;
+.job-fact {
+  display: flex;
+  align-items: baseline;
+  gap: var(--base-size-8);
+  padding: var(--base-size-8) var(--base-size-12);
+  min-width: 0;
+  color: var(--theme-text-muted);
+  text-decoration: none;
+}
+
+.job-fact strong {
+  color: var(--theme-text);
+  font-weight: var(--base-text-weight-semibold);
+  overflow-wrap: anywhere;
+}
+
+.job-fact:hover:not([aria-disabled]) strong { text-decoration: underline; }
+.job-fact:focus-visible { outline-offset: -2px; }
+.job-fact[aria-disabled] { cursor: default; }
+.job-fact:last-child { flex: 1 1 24rem; }
+.job-confirm-count { color: var(--theme-text-muted); white-space: nowrap; }
+
+.job-private-notes textarea {
+  display: block;
+  field-sizing: content;
+  min-height: calc(2lh + 2 * (var(--base-size-8) + var(--borderWidth-thin)));
+  max-height: calc(10lh + 2 * (var(--base-size-8) + var(--borderWidth-thin)));
+  margin-top: var(--base-size-8);
+  padding-block: var(--base-size-8);
+  line-height: 1.5;
+  resize: none;
+  overflow-y: auto;
+}
+
+@media (min-width: 900px) {
+  .form-page.job-page { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .job-facts, .job-documents { grid-column: 1 / -1; }
+}
+
+@media (max-width: 600px) {
+  .job-facts { display: grid; }
+  .job-fact {
+    box-sizing: border-box;
+    display: grid;
+    grid-template-columns: 6rem minmax(0, 1fr);
+    align-items: center;
+    min-height: var(--base-size-44);
   }
+  .job-fact + .job-fact { border-top: var(--borderWidth-thin) solid var(--theme-border-muted); }
 }
 
 /* A phone: a file's name over where it is kept, Open and Remove on the right. */
