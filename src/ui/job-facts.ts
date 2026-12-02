@@ -17,7 +17,7 @@ export function jobMoney(snapshot: JobSnapshot, standing: DrawsStanding | null, 
   }
   if (!snapshot.draft) return { kind: 'no-estimate' as const };
   const { amounts, incompleteCount } = estimateTotalLabel(estimateRows(null, snapshot.draft));
-  return { kind: 'estimate' as const, cents: amounts.afterMarkupCents, partial: incompleteCount > 0 };
+  return { kind: 'estimate' as const, cents: amounts.totalCents, partial: incompleteCount > 0 };
 }
 
 export function jobSchedule(schedule: ScheduleDocument) {

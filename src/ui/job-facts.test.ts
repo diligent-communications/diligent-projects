@@ -16,9 +16,13 @@ const job: JobSnapshot = {
 test('Job money distinguishes a new estimate, partial prices and an unreadable Draw book', () => {
   assert.deepEqual(jobMoney(job, { kind: 'prospect' }, 'prospect'), { kind: 'no-estimate' });
   const draft = readEstimateDraft(setQuantity(deriveDraft(template, job.jobId), 'exterior-doors', 1));
-  draft.lines = draft.lines.map((line) => line.lineId === 'materials' ? { ...line, unitCostCents: null } : line);
+  draft.taxRateBps = 825;
+  draft.lines = draft.lines.map((line) => {
+    if (line.lineId === 'materials') return { ...line, unitCostCents: null };
+    return line.lineId === 'exterior-doors' ? { ...line, taxable: true } : line;
+  });
   assert.deepEqual(jobMoney({ ...job, draft }, { kind: 'prospect' }, 'prospect'), {
-    kind: 'estimate', cents: 49500, partial: true,
+    kind: 'estimate', cents: 53_584, partial: true,
   });
   assert.deepEqual(jobMoney(job, { kind: 'unknown', message: 'synthetic refusal' }, 'accepted'), {
     kind: 'contract', summary: null,

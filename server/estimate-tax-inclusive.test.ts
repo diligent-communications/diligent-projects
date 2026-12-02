@@ -12,7 +12,9 @@ import { verifyPacket } from '../src/draws/packet.ts';
 import { buildPacket, estimatePacketDigest } from '../src/jobs/packet.ts';
 import type { JobSnapshot } from '../src/jobs/revision.ts';
 import { starterTemplate } from '../src/estimate/templates.ts';
-import { readEstimateDraft } from '../src/estimate/model.ts';
+import { estimateRows, readEstimateDraft } from '../src/estimate/model.ts';
+import { estimateSheetRows } from '../src/ui/estimate-sheet.ts';
+import { jobMoney } from '../src/ui/job-facts.ts';
 import { billingStoreFor } from './billing-store.ts';
 import { drawsStoreFor } from './draws-store.ts';
 import { createJobStore } from './job-store.ts';
@@ -34,10 +36,11 @@ test('the worked taxable estimate carries $1,899.00 into Draws and issues a $949
     ok('estimate.start', { baseRevision: 1, requestId: 'start' });
     const saved = store.readJob(jobId)!;
     const draft = readEstimateDraft(saved.snapshot.draft!);
-    const snapshot: JobSnapshot = { ...saved.snapshot, draft: { ...draft, defaultMarkupBps: 2000, taxRateBps: 825,
+    const workingDraft = { ...draft, defaultMarkupBps: 2000, taxRateBps: 825,
       lines: draft.lines.slice(0, 2).map((line, index) => ({ ...line, quantityThousandths: 1000,
         unitCostCents: index === 0 ? 100_000 : 50_000, markupBps: null, taxable: index === 0 })),
-    } };
+    };
+    const snapshot: JobSnapshot = { ...saved.snapshot, draft: workingDraft };
     store.apply(jobId, { baseRevision: 2, opId: 'example', contentHash: 'worked-example' }, () => snapshot);
     const working = buildPacket(snapshot, 3, starterTemplate);
     assert.deepEqual(working.lines.map(({ id, chargeCents, taxCents, totalCents }) => [id, chargeCents, taxCents, totalCents]), [
@@ -48,7 +51,13 @@ test('the worked taxable estimate carries $1,899.00 into Draws and issues a $949
     assert.equal(working.contractorChargeCents, 189_900);
     const read = ok('estimate.read') as { amounts: unknown };
     assert.deepEqual(read.amounts, amounts);
+    const sheetTotal = estimateSheetRows(estimateRows(starterTemplate, workingDraft), workingDraft).find((row) => row.kind === 'total');
+    assert.equal(sheetTotal?.totalCents, 189_900);
+    const jobEstimate = jobMoney(snapshot, { kind: 'prospect' }, 'prospect');
+    assert.deepEqual(jobEstimate, { kind: 'estimate', cents: sheetTotal.totalCents, partial: false });
     const { book, revision } = ok('estimate.accept', { estimateRevision: 3, requestId: 'accept' }) as { book: DrawBook; revision: number };
+    const jobContract = jobMoney(snapshot, { kind: 'accepted', state: { book, revision, invoices: {} }, source: 'server' }, 'accepted');
+    assert.equal(jobContract.kind === 'contract' && jobContract.summary?.contractCents, sheetTotal.totalCents);
     assert.equal(book.amountsIncludeTax, true);
     assert.equal(book.taxRateBps, 825);
     assert.deepEqual(book.lines.map(({ lineId, approvedCents }) => [lineId, approvedCents]), [['materials', 129_900], ['carpet', 60_000]]);
