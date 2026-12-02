@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { renameStorePath } from './store-write.ts';
 import type { PaperFile, PaperLayout } from '../src/documents/paper.ts';
 import { OperationFailure } from './catalog.ts';
 
@@ -47,7 +48,7 @@ export function paperStore(directory: string) {
         writeFileSync(pdfPath, bytes);
         writeFileSync(metaPath, JSON.stringify(reference) + '\n');
         try {
-          renameSync(staged, destination);
+          renameStorePath(staged, destination);
           return reference;
         } catch (error) {
           if (!existsSync(destination)) throw error;

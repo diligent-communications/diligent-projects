@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
+import { replaceStoreFile } from './store-write.ts';
 import { maxDocumentBytes } from '../src/jobs/limits.ts';
 import {
   canonicalJson,
@@ -128,8 +129,7 @@ export function createJobStore(directory: string): JobStore {
 
   function write(database: Database) {
     const tempPath = `${databasePath}.tmp`;
-    writeFileSync(tempPath, `${JSON.stringify(database)}\n`);
-    renameSync(tempPath, databasePath);
+    replaceStoreFile(tempPath, databasePath, `${JSON.stringify(database)}\n`);
   }
 
   /** Staged files this store wrote: where each one is, and how to mark it moved into place. */
@@ -175,8 +175,7 @@ export function createJobStore(directory: string): JobStore {
     const stored: JobDocument = { ...document, byteLength: staged.byteLength, sha256: staged.sha256 };
     const writeMeta = () => {
       const metaTemp = join(confinedPath(directory, ['documents', jobId]), `.meta-${randomUUID()}`);
-      writeFileSync(metaTemp, `${JSON.stringify(stored)}\n`);
-      renameSync(metaTemp, metaPath);
+      replaceStoreFile(metaTemp, metaPath, `${JSON.stringify(stored)}\n`);
     };
     // A document ID names one file forever. Earlier revisions may still list it after it is removed from the job,
     // so stored bytes are never replaced: the same bytes are accepted as a repeat, different bytes are refused.
@@ -204,7 +203,7 @@ export function createJobStore(directory: string): JobStore {
       return stored;
     }
     // The bytes were verified when staged; one rename puts them in place whole, or not at all.
-    renameSync(file.tempPath, bytesPath);
+    replaceStoreFile(file.tempPath, bytesPath);
     file.committed();
     stagedFiles.delete(staged);
     writeMeta();

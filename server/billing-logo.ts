@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { replaceStoreFile } from './store-write.ts';
 import { maxLogoBytes, type BusinessLogo, type LogoMediaType } from '../src/billing/model.ts';
 import { OperationFailure } from './catalog.ts';
 
@@ -76,8 +77,7 @@ export function storeBusinessLogo(directory: string, encoded: string, metadata: 
   const path = join(folder, sha256);
   if (!existsSync(path)) {
     mkdirSync(folder, { recursive: true });
-    writeFileSync(`${path}.tmp`, bytes);
-    renameSync(`${path}.tmp`, path);
+    replaceStoreFile(`${path}.tmp`, path, bytes);
   }
   return { sha256, fileName, mediaType, byteLength: bytes.length, ...dimensions };
 }

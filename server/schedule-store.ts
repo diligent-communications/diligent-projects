@@ -5,8 +5,9 @@
  * the same content returns the original result without writing again; with different content it is refused.
  * Each saved revision keeps who made it (person or agent), which operation, and when.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { replaceStoreFile } from './store-write.ts';
 import type { ScheduleDocument } from '../src/schedule/model.ts';
 
 export type ScheduleActor = { kind: 'person' | 'agent'; label?: string };
@@ -105,8 +106,7 @@ export function createScheduleStore(directory: string): ScheduleStore {
 
   function save(database: Database) {
     const tempPath = `${databasePath}.tmp`;
-    writeFileSync(tempPath, `${JSON.stringify(database)}\n`);
-    renameSync(tempPath, databasePath);
+    replaceStoreFile(tempPath, databasePath, `${JSON.stringify(database)}\n`);
   }
 
   function replay(stored: StoredSchedule, requestId: string, contentHash: string): ScheduleApplyResult | null {

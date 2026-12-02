@@ -24,6 +24,7 @@ export type FrameworkErrorCode =
   | 'job_too_large'
   /** The request body is over the local API's limit. */
   | 'payload_too_large'
+  | 'store_busy'
   | 'store_damaged'
   /** Reported by the CLI and MCP server when the local API does not answer. */
   | 'api_unreachable';
@@ -60,6 +61,7 @@ export const frameworkRefusals: Record<string, number> = {
   request_id_reused: 409,
   job_too_large: 413,
   payload_too_large: 413,
+  store_busy: 423,
   store_damaged: 503,
   api_unreachable: 503,
 };

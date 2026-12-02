@@ -92,6 +92,7 @@ function ResolutionStrip({ record, check, choose }: {
           </span>
         ) : (
           <>
+            {refusal?.code === 'store_busy' && <button type="button" className="button" onClick={check}>Check now</button>}
             <button type="button" className="button button-main" onClick={() => setConfirm(conflict ? 'send' : 'drop')}>{conflict ? 'Send my edits' : 'Drop this edit'}</button>
             <button type="button" className="button" onClick={() => setConfirm('saved')}>Use saved copy</button>
           </>

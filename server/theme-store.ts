@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { replaceStoreFile } from './store-write.ts';
 import type { WriteMeta } from '../src/jobs/revision.ts';
 import { themePresets } from '../src/theme/presets.js';
 import { defaultChoice, inspectTheme, themeModes, validateTheme,
@@ -85,8 +86,7 @@ export function createThemeStore(directory: string) {
     data.history.push({ ...meta, requestId, revision: result.revision });
     mkdirSync(directory, { recursive: true });
     const temp = `${path}.tmp`;
-    writeFileSync(temp, `${JSON.stringify(data)}\n`);
-    renameSync(temp, path);
+    replaceStoreFile(temp, path, `${JSON.stringify(data)}\n`);
     return { ...result, requestId, replayed: false };
   }
   return {

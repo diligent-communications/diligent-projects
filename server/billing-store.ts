@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { replaceStoreFile } from './store-write.ts';
 import { defaultContract } from '../src/billing/contract-wording.ts';
 import { BillingError, defaultNextNumber, defaultPrefix, invoiceNumberText, type Actor, type BillingSettings, type Business, type BusinessSigner, type Customer, type Invoice } from '../src/billing/model.ts';
 import { defaultWaivers } from '../src/billing/waiver.ts';
@@ -167,8 +168,7 @@ export function createBillingStore(directory: string): BillingStore {
 
   function save(database: BillingDatabase) {
     const tempPath = `${databasePath}.tmp`;
-    writeFileSync(tempPath, `${JSON.stringify(database)}\n`);
-    renameSync(tempPath, databasePath);
+    replaceStoreFile(tempPath, databasePath, `${JSON.stringify(database)}\n`);
   }
 
   const wording = createWordingStore(directory, () => {

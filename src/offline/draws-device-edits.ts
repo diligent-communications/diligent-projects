@@ -31,6 +31,7 @@ function queueChoices(record: LocalDraws): { action: DrawsQueueChoice; label: st
     { action: 'use_saved_copy', label: 'Use saved copy' },
   ];
   if (record.refusal) return [
+    ...(record.refusal.code === 'store_busy' ? [{ action: 'check_now' as const, label: 'Check now' }] : []),
     { action: 'drop_edit', label: 'Drop this edit' },
     { action: 'use_saved_copy', label: 'Use saved copy' },
   ];
@@ -126,7 +127,9 @@ export function createDrawsDeviceActions(options: {
 
     const controller = options.controller();
     if (!controller) return unavailable();
-    const pending = action === 'send_my_edits' ? keepDeviceEdits(record) : record;
+    const pending: LocalDraws = action === 'send_my_edits' ? keepDeviceEdits(record)
+      : record.refusal?.code === 'store_busy' ? { ...record, saveState: 'local', refusal: null }
+      : record;
     if (pending !== record) {
       options.set(pending);
       if (applied && !matchesDevice(pending)) {

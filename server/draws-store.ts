@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { replaceStoreFile } from './store-write.ts';
 import { freezeCostPlusPrices } from '../src/draws/engine.ts';
 import { isDrawsId, type Actor, type DrawBook } from '../src/draws/model.ts';
 import type { JobStore } from './job-store.ts';
@@ -133,8 +134,7 @@ export function createDrawsStore(directory: string): DrawsStore {
 
   function save(database: Database) {
     const tempPath = `${databasePath}.tmp`;
-    writeFileSync(tempPath, `${JSON.stringify(database)}\n`);
-    renameSync(tempPath, databasePath);
+    replaceStoreFile(tempPath, databasePath, `${JSON.stringify(database)}\n`);
   }
 
   function requireId(jobId: string) {
@@ -219,8 +219,7 @@ export function createDrawsStore(directory: string): DrawsStore {
       const path = documentPath(jobId, sha256);
       mkdirSync(join(directory, 'bill-documents', jobId), { recursive: true });
       if (!existsSync(path)) {
-        writeFileSync(`${path}.tmp`, bytes);
-        renameSync(`${path}.tmp`, path);
+        replaceStoreFile(`${path}.tmp`, path, bytes);
       }
       const back = readFileSync(path);
       if (back.length !== bytes.length || sha256Bytes(back) !== sha256) throw new Error('document_write_unverified');

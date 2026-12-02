@@ -605,7 +605,7 @@ export function identityForSubmit(identity: AddIdentity, payloadKey: string): Ad
 /** No answer, or an answer that may hide a save: the add may have been saved. */
 const uncertainCodes = new Set(['server_unreachable', 'store_damaged']);
 /** Refusals that say nothing about this content, or say the row or request already exists. */
-const keepIdentityCodes = new Set(['stale_base_revision', 'request_id_reused', 'contingency_row_exists', 'pending_edits']);
+const keepIdentityCodes = new Set(['stale_base_revision', 'request_id_reused', 'contingency_row_exists', 'pending_edits', 'store_busy']);
 
 export function identityAfterOutcome(identity: AddIdentity, outcome: { ok: boolean; code: string | null }): { identity: AddIdentity; reset: boolean } {
   if (outcome.ok) return { identity: freshAddIdentity(), reset: true };
