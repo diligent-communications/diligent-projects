@@ -98,16 +98,24 @@ export function removeChangeOrder(book: DrawBook, changeOrderId: string): DrawBo
   return { ...book, changeOrders: book.changeOrders?.filter((order) => order.changeOrderId !== changeOrderId) };
 }
 
-/** Record the customer's approval given outside Projects. */
-function recordApproval(approvedBy: string, approvedOn: string, context: RecordContext): ChangeOrderApproval {
+/**
+ * The name and day an approval will accept. The raw name is checked before trimming, so a
+ * 201-character value with spaces is refused even when the trimmed name would fit.
+ */
+export function validateChangeOrderApproval(approvedBy: string, approvedOn: string, today: string): void {
   if (typeof approvedBy !== 'string' || !approvedBy.trim() || approvedBy.length > 200) throw new DrawsError('approval_name_required');
   const date = new Date(`${approvedOn}T00:00:00.000Z`);
   if (
     !/^\d{4}-\d{2}-\d{2}$/.test(approvedOn) ||
     !Number.isFinite(date.valueOf()) ||
     date.toISOString().slice(0, 10) !== approvedOn ||
-    approvedOn > localBusinessDate(context.now)
+    approvedOn > today
   ) throw new DrawsError('approval_date_invalid', { approvedOn });
+}
+
+/** Record the customer's approval given outside Projects. */
+function recordApproval(approvedBy: string, approvedOn: string, context: RecordContext): ChangeOrderApproval {
+  validateChangeOrderApproval(approvedBy, approvedOn, localBusinessDate(context.now));
   return { approvedBy: approvedBy.trim(), approvedOn, recordedAt: context.now, actor: context.actor, requestId: context.requestId };
 }
 
