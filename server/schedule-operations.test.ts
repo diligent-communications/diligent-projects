@@ -454,7 +454,7 @@ test('every app control named in the catalog exists on the Schedule screen', () 
     'Schedule sheet: + Add task': ['+ Add task'],
     'Schedule sheet: Task; task pane: Task': ['name`'],
     'Task pane: Remove': ['aria-label={`Remove '],
-    'Schedule: Starts in the header line, then Job start date or Clear job start': ['`Start ${', '<span>Finish {', 'Job start date', 'Clear job start'],
+    'Schedule: Start in the header line, then Job start date or Clear job start': ['`Start ${', '<span>Finish {', 'Job start date', 'Clear job start'],
     'Task pane: Follows and Lag in workdays': ['<span>Follows</span>', '<span>Lag in workdays</span>'],
   };
   // Every key above is a catalog entry's app text, so a renamed control cannot pass by matching nothing.
@@ -463,6 +463,13 @@ test('every app control named in the catalog exists on the Schedule screen', () 
     for (const needle of controls[operation.app] ?? []) assert.ok(screen.includes(needle), `${operation.name}: ${needle}`);
   }
   assert.ok(workspace.includes('Keep my copy') && workspace.includes('Use saved copy'));
+});
+
+test('the Schedule Start catalog wording matches the documented app entry point', () => {
+  const operation = scheduleOperations.find(({ name }) => name === 'schedule.anchor.set');
+  assert.ok(operation);
+  const parity = readFileSync(new URL('../docs/AGENT_OPERATIONS.md', import.meta.url), 'utf8');
+  assert.ok(parity.includes(`| \`schedule.anchor.set\` | write | ${operation.app} |`));
 });
 
 test('regression: schedule.save makes a confirmed task tentative when its contractor is changed or cleared without a new confirmation', () => {
