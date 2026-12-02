@@ -1,6 +1,5 @@
 /** Schedule device format and reload policy. Storage mechanics are shared. */
 import {
-  browserDeviceStorage,
   createDeviceStorage,
   selectDeviceStorage,
   type DeviceDraftStorage,
@@ -13,7 +12,10 @@ import { recoverAfterReload, type LocalSchedule, type ScheduleSaveState } from '
 
 export type { KeyValueStorage };
 export type LoadedSchedule = LoadedDeviceDraft<LocalSchedule>;
-export type ScheduleDraftStorage = DeviceDraftStorage<LocalSchedule>;
+export type ScheduleDraftStorage = DeviceDraftStorage<LocalSchedule> & {
+  /** Read the current shared value without recovering a send or moving broken data. */
+  peek: (jobId: string) => LocalSchedule | null | 'unknown';
+};
 
 const prefix = 'diligent.schedule.draft.v1:';
 const saveStates: readonly ScheduleSaveState[] = ['synced', 'local', 'sending', 'uncertain', 'conflict', 'refused'];
@@ -86,16 +88,38 @@ export function createScheduleDraftStorage(
   backing: KeyValueStorage | null,
   options: DeviceStorageOptions & { readOnly?: boolean } = {},
 ): ScheduleDraftStorage {
-  return createDeviceStorage(deviceDraft, backing, options);
+  return withPeek(createDeviceStorage(deviceDraft, backing, options), backing);
 }
 
 export function deviceScheduleDraftStorage(
   candidate: KeyValueStorage | null,
   options: DeviceStorageOptions = {},
 ): ScheduleDraftStorage {
-  return selectDeviceStorage(deviceDraft, candidate, options);
+  return withPeek(selectDeviceStorage(deviceDraft, candidate, options), candidate);
 }
 
 export function browserScheduleDraftStorage(): ScheduleDraftStorage {
-  return browserDeviceStorage(deviceDraft);
+  let candidate: KeyValueStorage | null = null;
+  try {
+    candidate = globalThis.localStorage ?? null;
+  } catch {
+    // A browser may deny access to device storage.
+  }
+  const events = typeof window === 'undefined' ? undefined : window as unknown as NonNullable<DeviceStorageOptions['events']>;
+  return deviceScheduleDraftStorage(candidate, { events });
+}
+
+function withPeek(storage: DeviceDraftStorage<LocalSchedule>, backing: KeyValueStorage | null): ScheduleDraftStorage {
+  return {
+    ...storage,
+    peek(jobId) {
+      if (!storage.durable || !backing) return 'unknown';
+      try {
+        const text = backing.getItem(scheduleDraftKey(jobId));
+        return text === null ? null : parseStoredSchedule(jobId, JSON.parse(text)) ?? 'unknown';
+      } catch {
+        return 'unknown';
+      }
+    },
+  };
 }

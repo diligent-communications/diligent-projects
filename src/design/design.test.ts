@@ -22,14 +22,14 @@ function pinned(): Map<string, { bytes: number; sha256: string }> {
   return new Map(Array.from(record.matchAll(/^\| `([^`]+)` \| [^|]+ \| (\d+) \| `([0-9a-f]{64})` \|$/gm), ([, file, bytes, sha]) => [file!, { bytes: Number(bytes), sha256: sha! }]));
 }
 
-test('the copied token and grid-variable blocks match their recorded hashes', () => {
+test('the copied token and grid-variable blocks and shared shell values match their recorded hashes', () => {
   const record = pinned();
-  assert.deepEqual([...record.keys()].sort(), ['grid-vars.css', 'tokens.css']);
+  assert.deepEqual([...record.keys()].sort(), ['grid-vars.css', 'shell.css', 'tokens.css']);
   // The values recorded when the copy was taken from Diligent Communications at ef01c51.
   assert.equal(record.get('tokens.css')?.sha256, '51b6777093389c0f5006ded684bc86e34f85ddc474149b34f2f6b2859260673b');
   assert.equal(record.get('grid-vars.css')?.sha256, 'a4870d2373fb09ca665df19e72111e3e9b0049c8f7596b0c27f86729875e8f84');
   for (const [file, want] of record) {
-    const block = Buffer.from(copiedBlock(file), 'utf8');
+    const block = Buffer.from(file === 'shell.css' ? read(file).split('\n').slice(1).join('\n') : copiedBlock(file), 'utf8');
     assert.equal(block.length, want.bytes, `${file}: the copied block has the recorded size`);
     assert.equal(createHash('sha256').update(block).digest('hex'), want.sha256, `${file}: the copied block has the recorded SHA-256`);
   }
