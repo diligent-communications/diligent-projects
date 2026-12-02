@@ -346,11 +346,20 @@ Appearance is shared by the install and included in its backup. `theme.list` ret
 
 To copy a starter, read it with `theme.get`, drop the theme's ID, and give it a name. Save it with `theme.save`, using `--file <path>` in the CLI or a `theme` object over HTTP or MCP. The answer includes both colour maps and all contrast and hue-distance warnings. A custom money colour must stay in its status colour family. Up to 50 custom themes can be saved. Removing the selected theme switches to GitHub and keeps the current mode.
 
+To copy a theme between installs, give each command its local API address and use the destination appearance revision from `theme.list`. Export writes only `result.theme` and refuses to overwrite a file unless `--overwrite true` is given. Import as a new theme by omitting the source ID. The import command below uses `jq` in a POSIX shell. You can also remove `id` from a copy of the file and pass it with `theme.save --file`.
+
+```sh
+projects theme.get --api "$SOURCE" --id "$THEME_ID" --out workshop-dusk.theme.json
+projects theme.save --api "$DESTINATION" --baseRevision "$REVISION" --input "$(jq -c '{theme: del(.id)}' workshop-dusk.theme.json)"
+```
+
+Over MCP, call `theme_get`, write `result.theme` as the JSON file, then pass that object without `id` to `theme_save` on the destination. Settings → Appearance imports a fresh copy, adds a number if the name is in use, and keeps the current choice.
+
 | Catalog name | Access | App action | HTTP route | CLI | MCP tool |
 | --- | --- | --- | --- | --- | --- |
 | `theme.list` | read | Settings: Appearance | `POST /api/operations/theme.list` | `projects theme.list` | `theme_list` |
-| `theme.get` | read | Settings: the chosen theme is applied on load. The full theme record is available to agents. | `POST /api/operations/theme.get` | `projects theme.get` | `theme_get` |
-| `theme.save` | write | Theme editor (planned) | `POST /api/operations/theme.save` | `projects theme.save --file <path>` | `theme_save` |
+| `theme.get` | read | Settings: Appearance, Export on starter and custom theme rows | `POST /api/operations/theme.get` | `projects theme.get --out <path>` | `theme_get` |
+| `theme.save` | write | Settings: Appearance, Import under Your themes | `POST /api/operations/theme.save` | `projects theme.save --file <path>` | `theme_save` |
 | `theme.remove` | write | Theme editor (planned) | `POST /api/operations/theme.remove` | `projects theme.remove` | `theme_remove` |
 | `theme.choose` | write | Settings: Appearance, Mode or Theme | `POST /api/operations/theme.choose` | `projects theme.choose` | `theme_choose` |
 
