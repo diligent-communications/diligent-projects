@@ -16,7 +16,7 @@ import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffe
 import { dependencyText, needsConfirmation, predecessorOptionLabel, scheduleSummary, type ScheduleEdit } from './engine';
 import { ScheduleError, type IsoDate, type ScheduleDocument, type ScheduleTask } from './model';
 import { ScheduleCalendar } from './ScheduleCalendar';
-import { cellCommit, reselectAfterEdit, savedCellText, scheduleColumns, scheduleNarrow, scheduleSheetRows, taskIdOfKey, taskKey, typedColumns, typedOver, type TypedCell, type TypedColumn } from './schedule-sheet';
+import { cellCommit, reselectAfterEdit, savedCellText, scheduleColumns, scheduleNarrow, schedulePhoneDetails, scheduleSheetRows, taskIdOfKey, taskKey, typedColumns, typedOver, type TypedCell, type TypedColumn } from './schedule-sheet';
 import { CellInput, CellMessage, useCellSelection } from '../grid/cells';
 import { SheetGrid, useNarrowScreen, type SheetRow } from '../grid/SheetGrid';
 import { ViewHead } from '../shell/AppShell';
@@ -782,7 +782,7 @@ export function ScheduleScreen({
       .filter((one) => one.error !== '');
     const rowError = rowErrors[task.taskId] ?? '';
     const hasMessage = messages.length > 0 || rowError !== '';
-    const lineTwo = [task.complete ? 'Done' : null, displayDate(task.start), task.assignedContact || null].filter(Boolean).join(' · ');
+    const phoneDetails = schedulePhoneDetails(task);
     return {
       key: row.key,
       // A row showing a refused value's line is taller; the class makes the grid lay the row out again.
@@ -796,7 +796,9 @@ export function ScheduleScreen({
             {narrow ? (
               <>
                 <button type="button" className="row-title row-open" onClick={() => openTask(task.taskId)}>{task.name}</button>
-                <span className="row-narrow">{lineTwo}</span>
+                <span className="row-narrow schedule-row-detail">
+                  {phoneDetails.map((part, index) => <span key={index}>{index > 0 && <span aria-hidden="true">· </span>}{part}</span>)}
+                </span>
               </>
             ) : cell(row.key, task, 'task')}
             {messages.map((one) => (
@@ -831,7 +833,7 @@ export function ScheduleScreen({
       fallback: (
         <>
           <span>{task.name}</span>
-          <span>{task.confirmed ? 'Confirmed' : 'Tentative'} · {lineTwo}</span>
+          <span>{phoneDetails.join(' · ')}</span>
         </>
       ),
     };
