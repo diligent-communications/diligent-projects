@@ -361,6 +361,7 @@ Load a `wording-pack/v1` pack with a source and at least one named paper or list
 | --- | --- | --- | --- | --- | --- |
 | `paper.letterhead` | read | Settings → Business → Letterhead: Preview… and PDF | `POST /api/operations/paper.letterhead` | `projects paper.letterhead --out <path>` | `paper_letterhead` |
 | `paper.draw` | read | Draws → Packet → Download PDF, Billing → Download Draw packet | `POST /api/operations/paper.draw` | `projects paper.draw --jobId <id> --drawId <id> --out <path>` | `paper_draw` |
+| `paper.invoice` | read | Billing invoice → Preview or issued invoice → Download PDF | `POST /api/operations/paper.invoice` | `projects paper.invoice --invoiceId <id> --out <path>` | `paper_invoice` |
 
 `paper.draw` renders a draft's payment application, Schedule of Values and billed change orders. An issued Draw returns its kept bytes and SHA-256. Pass `invoiceId` to reprint a particular issue, including the VOID PDF of an earlier invoice, or `preview: true` to include the frozen preview source. An older issued Draw without a kept file returns `paper_not_kept` and keeps its web reprint. A damaged kept file returns `paper_file_damaged`. `draws.reprint_packet` still returns the frozen Draw data.
 
@@ -369,6 +370,8 @@ The numbered invoice is prepared before the PDF is kept. Issue saves the Draw on
 A draft based on an estimate accepted before tax-inclusive amounts returns `estimate_tax_inclusive_required`. The optional `draw.authorization` and `change_order.authorization` wordings use the `body` slot. Sample wording marks the draft PDF and refuses issue when that paper would use it. The conditional waiver prints last on positive issued Draws with waivers enabled. It uses the issued invoice's waiver and the loaded wording. Draft PDFs have no waiver.
 
 The letterhead check uses the current business profile and makes a SAMPLE PDF without saving anything to the install. The answer includes `fileName`, `mediaType`, `byteLength`, `sha256`, `bytesBase64` and `layout { name, version }`. With `--out <path>` the CLI checks the bytes, creates the file without overwriting, and prints a receipt without base64.
+
+`paper.invoice` renders a draft or a new Draw invoice preview. For a standalone invoice issued with this layout it returns the kept PDF, or its kept VOID copy after void. Pass `preview: true` to include the layout source used by the invoice screen. Earlier issued invoices stay on the web layout and return `paper_not_kept`. Issuing or voiding a standalone invoice verifies the file before saving the record. `paper_not_saved` leaves the record and numbering as they were. The kept file and its preview travel with backups. `billing.reprint_invoice` is still the frozen face read.
 
 Future issued papers save the returned kept-file reference alongside the frozen record, outside its existing fingerprint. Each SHA-256 has one copy in the data folder. A read verifies the kept file and responds with the same file shape. A missing or damaged kept file is refused with `paper_file_damaged` (500) and is never rebuilt. Existing papers keep their present routes.
 

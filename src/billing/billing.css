@@ -202,6 +202,11 @@
 
 .invoice-sheet { min-width: 0; }
 
+.invoice-paper-pane {
+  max-width: 8.5in;
+  margin-inline: auto;
+}
+
 .invoice-face {
   position: relative;
   width: 8.5in;

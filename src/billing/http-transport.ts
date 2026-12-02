@@ -10,6 +10,7 @@
  * - `unconfirmed`: no answer came back; nothing is known to be saved, and a retry reuses the same request ID.
  */
 import type { BillingSettings, BusinessLogo, Customer, Invoice, InvoiceFace, InvoiceKind, InvoiceStatus, InvoiceTotals, VoidRecord } from './model.ts';
+import type { DrawPaperFile } from '../documents/paper.ts';
 
 const requestTimeoutMs = 60_000;
 
@@ -51,6 +52,7 @@ export type InvoiceView = {
   blockers: string[];
   replacesNumber: string | null;
   replacedByNumber: string | null;
+  paperView?: 'kept' | 'preview';
 };
 
 export type InvoiceRow = {
@@ -104,6 +106,10 @@ export async function readBilling<T>(name: string, input: Record<string, unknown
 
 export async function readDocuments<T>(name: string, input: Record<string, unknown> = {}, fetcher: Fetcher = (...args) => fetch(...args)): Promise<ReadOutcome<T>> {
   return readOutcome<T>(await callOperation(`documents.${name}`, input, fetcher));
+}
+
+export async function readInvoicePaper(invoiceId: string, fetcher: Fetcher = (...args) => fetch(...args)): Promise<ReadOutcome<DrawPaperFile>> {
+  return readOutcome<DrawPaperFile>(await callOperation('paper.invoice', { invoiceId, preview: true }, fetcher));
 }
 
 // ---------------------------------------------------------------------------------------------------------------

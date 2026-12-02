@@ -17,7 +17,7 @@ export type PaperText = { text: string; face: 'plain' | 'bold' | 'italic' };
 export type PaperHeading = { title: string; label?: string; detail?: PaperText; compactRule?: boolean };
 export type PaperFooter = { left: string; center: string; right?: string };
 export type PaperPageBlock =
-  | { kind: 'waiver'; title: string; citation?: string; copy: readonly PaperText[]; note?: string;
+  | { kind: 'waiver'; title: string; citation?: string; copy: readonly PaperText[]; note?: string; justify?: boolean;
       left: readonly { label: string; value: string }[]; right: readonly { label: string; value: string }[];
       date: string; signer: string; company: string }
   | { kind: 'facing-values'; left: { label: string; value: string; detail?: string }; right: { label: string; value: string; detail: string }; rightSize?: number; advance?: number }
@@ -35,7 +35,17 @@ export type FixedTableRow = {
   shaded?: boolean;
 };
 
-export type PaperSection = { header: PaperHeading; footer: PaperFooter } & (
+export type PaperFlowBlock =
+  | { kind: 'document-heading'; name: string; title: string; details: readonly string[];
+      fields: readonly { label: string; text: string }[]; notice?: string }
+  | { kind: 'paired-details'; columns: readonly { label: string; lines: readonly PaperText[] }[] }
+  | { kind: 'headed-rows'; textHeading: string; valueHeading: string;
+      rows: readonly { text: string; value: string; suffix?: string }[] }
+  | { kind: 'aligned-totals'; rows: readonly { label: string; value: string }[];
+      total: { label: string; value: string }; note?: string }
+  | { kind: 'flow-copy'; heading?: string; text: string };
+
+export type PaperSection = PaperFlowSection | ({ header: PaperHeading; footer: PaperFooter } & (
   | { kind: 'page'; blocks: readonly PaperPageBlock[] }
   | {
       kind: 'table-pages';
@@ -44,7 +54,14 @@ export type PaperSection = { header: PaperHeading; footer: PaperFooter } & (
       groups: readonly { band: string; rows: readonly FixedTableRow[] }[];
       totals: FixedTableRow;
     }
-);
+));
+
+export type PaperFlowSection = {
+  kind: 'flow';
+  continuation: { left: string; right: string };
+  footer: { title: string; pagination: { prefix: string; separator: string } };
+  blocks: readonly PaperFlowBlock[];
+};
 
 export type PaperDescription = {
   layout: PaperLayout;
@@ -57,6 +74,21 @@ export type PaperDescription = {
   mark?: 'DRAFT' | 'VOID' | 'SAMPLE';
   blocks: readonly PaperBlock[];
   sections?: readonly PaperSection[];
+  // Stored preview descriptions written before the composable section layout.
+  invoice?: LegacyPaperInvoice;
+};
+
+type LegacyPaperInvoice = {
+  number: string | null;
+  date: string;
+  sellerLines: readonly string[];
+  customer?: { name: string; details: readonly string[] };
+  project?: { name: string; details: readonly string[] };
+  rows: readonly { description: string; amount: string; taxable: boolean }[];
+  totals: { subtotal: string; taxLabel: string; tax: string; total: string };
+  taxable: boolean;
+  memo: string;
+  replaces?: string;
 };
 
 export type PaperIdentity = { creationDate: string; id: string };

@@ -15,7 +15,7 @@ import { BillingError, billingMessage, type Invoice, type InvoiceLine, type Invo
 import { findDraw, latestIssuedDraw } from '../src/draws/engine.ts';
 import type { Draw, DrawBook } from '../src/draws/model.ts';
 import { OperationFailure } from './catalog.ts';
-import { allocateInvoiceNumber, nextNumberHolder, settingsWithWording, type BillingDatabase, type BillingStore } from './billing-store.ts';
+import { allocateInvoiceNumber, nextNumberHolder, settingsWithWording, type BillingDatabase, type BillingStore, type StoredInvoice } from './billing-store.ts';
 import type { WordingStore } from './documents-store.ts';
 import { ownValue, type DrawsStore } from './draws-store.ts';
 
@@ -136,7 +136,7 @@ export function prepareDrawInvoice(database: BillingDatabase, jobId: string, dra
   const slots = siteLabel === undefined ? undefined : wording.papers[issue.snapshot.final ? 'waiver.conditional_final' : 'waiver.conditional_progress']?.slots;
   const waiver = buildDrawWaiver({ ...face, packet: issue.snapshot }, waivers, database.settings.business, slots);
   if (waiver) face.waiver = waiver;
-  return { sequence, face, replacesInvoiceId: replaced?.invoiceId ?? null };
+  return { sequence, face, replacesInvoiceId: replaced?.invoiceId ?? null, ...(siteLabel !== undefined ? { invoiceLayout: 2 as const } : {}) };
 }
 
 function writeDrawInvoice(database: BillingDatabase, jobId: string, draw: Draw, at: string, wording: ReturnType<WordingStore['read']>) {
@@ -153,7 +153,7 @@ function writeDrawInvoice(database: BillingDatabase, jobId: string, draw: Draw, 
     if (holder) throw new BillingError('invoice_number_taken', { number, invoiceId: holder.invoiceId });
     database.settings.nextNumber = Math.max(database.settings.nextNumber, sequence + 1);
   }
-  const invoice: Invoice = {
+  const invoice: StoredInvoice = {
     invoiceId,
     kind: 'draw',
     revision: 1,
@@ -161,7 +161,8 @@ function writeDrawInvoice(database: BillingDatabase, jobId: string, draw: Draw, 
     draft: { customerId: face.billTo.customerId, jobId, lines: face.lines, taxRateBps: face.taxRateBps, memo: '' },
     number,
     sequence,
-    issue: { issuedAt: issue.preparedInvoice ? issue.issuedAt : at, issueDate: face.issueDate, actor: issue.actor, requestId: issue.requestId, face, digest: faceDigest(face) },
+    issue: { issuedAt: issue.preparedInvoice ? issue.issuedAt : at, issueDate: face.issueDate, actor: issue.actor, requestId: issue.requestId, face, digest: faceDigest(face),
+      ...(prepared.invoiceLayout ? { invoiceLayout: prepared.invoiceLayout } : {}) },
     void: null,
     replacesInvoiceId,
     replacedByInvoiceId: null,

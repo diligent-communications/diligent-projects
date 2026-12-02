@@ -45,8 +45,9 @@ import type { JobStore, StoredJob } from './job-store.ts';
 import { drawsStoreFor, sha256Bytes, type DrawsApplyResult, type DrawsChange, type DrawsRecord, type DrawsStore } from './draws-store.ts';
 import { billingStoreFor, type BillingStore } from './billing-store.ts';
 import { checkDrawIssue, drawInvoiceFacts, drawInvoiceFactsFor, drawInvoiceId, finishPendingDrawInvoices, issueDrawInvoice, prepareDrawInvoice, requireVoidDrawInvoice } from './draw-invoices.ts';
-import { keepDrawPaper, paperProfile } from './paper-operations.ts';
+import { checkInvoicePaperText, keepDrawPaper, paperProfile } from './paper-operations.ts';
 import { drawPaper, drawPaperFileName } from '../src/documents/draw-paper.ts';
+import { invoicePaper } from '../src/documents/invoice-paper.ts';
 import { scheduleStoreFor } from './schedule-operations.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1172,6 +1173,7 @@ function issueDrawWithInvoice(operationContext: OperationContext, context: Draws
     finishPendingDrawInvoices(billing, context.store, issue.issuedAt);
     const site = operationContext.store.readJob(jobId)?.snapshot.siteLabel ?? book.jobLabel;
     const prepared = prepareDrawInvoice(billing.read(), jobId, draw, billing.wording.read(issue.issuedAt), site);
+    checkInvoicePaperText(invoicePaper({ ...prepared.face, packet: issue.snapshot }));
     const { business, logo } = paperProfile(operationContext.store);
     const preview = drawPaper(issue.snapshot, business, logo, prepared.face.waiver);
     issue.paper = keepDrawPaper(billing.directory, preview, issue.invoiceId!, drawPaperFileName(issue.drawNumber), issue.issuedAt);

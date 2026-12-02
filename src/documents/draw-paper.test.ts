@@ -226,3 +226,90 @@ test('a final waiver is the last page with its frozen recap and loaded slots, an
     assert.doesNotMatch(framePaper(paper).pages.map(printed).join('\n'), /LIEN WAIVER & RELEASE/);
   }
 });
+
+test('the issued waiver fills nonfinal lines and keeps the natural final lines and bold fact', () => {
+  const { final } = workedDrawPaper();
+  const packet = reprintWorked(paperCommands(final, [{ type: 'issue_draw', drawId: 'third' }]), 'third');
+  const waiver: InvoiceWaiver = {
+    kind: 'conditional_final', title: 'Training final release', body: 'Training body',
+    throughDate: packet.issueDate, amountCents: packet.totals.customerChargeCents, claimant: sampleBusiness.name,
+    customer: 'Training Owner', jobSite: 'Training Lane', signerName: sampleBusiness.signerName, signerTitle: 'Owner',
+    paper: { copy: [
+      { text: 'sample copy '.repeat(6), face: 'plain' },
+      { text: 'Draw Three', face: 'bold' },
+      { text: `${' sample copy'.repeat(7)}\n${'sample copy '.repeat(12).trimEnd()}`, face: 'plain' },
+    ] },
+  };
+  const paper = drawPaper(packet, sampleBusiness, undefined, waiver);
+  const section = paper.sections?.at(-1);
+  assert.ok(section?.kind === 'page');
+  const block = section.blocks[0];
+  assert.ok(block?.kind === 'waiver');
+  const natural = framePaper({ ...paper, sections: [{ ...section, blocks: [{ ...block, justify: undefined }] }] });
+  const framed = framePaper(paper);
+  const copyLines = (page: PaperCommand[]) => {
+    const title = page.findIndex((command) => command.kind === 'text' && command.value === block.title);
+    assert.ok(title >= 0);
+    const recap = page.findIndex((command, index) => index > title && command.kind === 'rule');
+    assert.ok(recap > title);
+    const body = words(page.slice(title + 1, recap));
+    const baselines = new Set(body.map(({ y }) => y));
+    return [...baselines].map((y) => body.filter((command) => command.y === y));
+  };
+  const naturalLines = copyLines(natural.pages[0]!);
+  const lines = copyLines(framed.pages.at(-1)!);
+  const copies = (count: number) => 'sample copy '.repeat(count).trimEnd();
+  assert.deepEqual(naturalLines.map((line) => line.map(({ value, x, y, face, size }) =>
+    [value, Number(x.toFixed(3)), y, face, size])), [
+    [
+      [copies(6), 28, 151, 'plain', 9.5],
+      ['Draw Three', 363.787, 151, 'bold', 9.5],
+      [copies(3), 418.165, 151, 'plain', 9.5],
+    ],
+    [[copies(4), 28, 165, 'plain', 9.5]],
+    [[`${copies(9)} sample`, 28, 185, 'plain', 9.5]],
+    [['copy sample copy sample copy', 28, 199, 'plain', 9.5]],
+  ], 'omitting justification preserves the original runs and positions');
+  assert.equal(lines.length, 4);
+  assert.deepEqual(lines[1], naturalLines[1], 'the first paragraph ends with natural spacing');
+  assert.deepEqual(lines[3], naturalLines[3], 'the second paragraph ends with natural spacing');
+
+  // Standard Helvetica advances in ems for the fixture words, with no kerning.
+  const advances = new Map([['sample', 3.223], ['copy', 2.112], ['Draw', 2.445], ['Three', 2.723]]);
+  const rightEdge = ({ value, x, size }: ReturnType<typeof words>[number]) => {
+    const tokens = value.split(' ');
+    const width = tokens.reduce((total, token) => total + advances.get(token)!, (tokens.length - 1) * 0.278);
+    return x + width * size;
+  };
+  for (const index of [0, 2]) {
+    const line = lines[index]!;
+    const original = naturalLines[index]!;
+    assert.equal(line[0]!.x, 28);
+    assert.equal(line[0]!.y, original[0]!.y);
+    assert.ok(Math.abs(rightEdge(line.at(-1)!) - (framed.width - 28)) < 0.01,
+      `paragraph ${index / 2 + 1} nonfinal line reaches the right margin`);
+    assert.deepEqual(line.map(({ value, face }) => [value, face]),
+      original.flatMap(({ value, face }) => value.split(' ').map((word) => [word, face])));
+    for (const [wordIndex, word] of line.slice(0, -1).entries()) {
+      assert.ok(rightEdge(word) < line[wordIndex + 1]!.x, `a gap follows word ${wordIndex + 1}`);
+    }
+  }
+});
+
+test('a nearly full-width waiver token wraps without stretching a two-word line', () => {
+  const { final } = workedDrawPaper();
+  const packet = reprintWorked(paperCommands(final, [{ type: 'issue_draw', drawId: 'third' }]), 'third');
+  const token = 'W'.repeat(61);
+  const waiver: InvoiceWaiver = {
+    kind: 'conditional_final', title: 'Training final release', body: '',
+    throughDate: packet.issueDate, amountCents: packet.totals.customerChargeCents, claimant: sampleBusiness.name,
+    customer: 'Training Owner', jobSite: 'Training Lane', signerName: sampleBusiness.signerName, signerTitle: 'Owner',
+    paper: { copy: [{ text: `Training wording ${token}`, face: 'plain' }] },
+  };
+  const page = words(framePaper(drawPaper(packet, sampleBusiness, undefined, waiver)).pages.at(-1)!);
+  const prefix = page.find(({ value }) => value === 'Training wording');
+  const wrapped = page.find(({ value }) => value === token);
+  assert.ok(prefix && wrapped, 'the short line keeps its natural run and the token stays whole');
+  assert.equal(prefix.x, wrapped.x);
+  assert.ok(wrapped.y > prefix.y);
+});

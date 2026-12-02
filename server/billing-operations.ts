@@ -12,6 +12,7 @@
  * a wrong one is voided and a corrected one issued under a new number that points back to it.
  */
 import { matchesInvoiceQuery } from '../src/billing/invoice-search.ts';
+import { invoicePaper } from '../src/documents/invoice-paper.ts';
 import { createHash } from 'node:crypto';
 import { buildStandaloneFace, checkInvoiceIssueDate, emptyDraft, faceDigest, invoiceTotals, issueBlockers, putLine, removeLine, requireDraft, verifyFace } from '../src/billing/engine.ts';
 import {
@@ -28,12 +29,12 @@ import {
   type InvoiceDraft,
 } from '../src/billing/model.ts';
 import { OperationFailure, invalid, requestHash, requestIdField, type FieldSchema, type OperationContext, type OperationDefinition, type Workflow } from './catalog.ts';
-import { allocateInvoiceNumber, billingStoreFor, settingsWithWording, storedSettings, type BillingChange, type BillingDatabase, type BillingStore } from './billing-store.ts';
+import { allocateInvoiceNumber, billingStoreFor, settingsWithWording, storedSettings, type BillingChange, type BillingDatabase, type BillingStore, type StoredInvoice } from './billing-store.ts';
 import { readBusinessLogo, storeBusinessLogo } from './billing-logo.ts';
 import type { JobStore } from './job-store.ts';
 import { drawsStoreFor, ownValue } from './draws-store.ts';
 import { checkDrawInvoiceVoidable, finishPendingDrawInvoices } from './draw-invoices.ts';
-import { keepDrawPaper } from './paper-operations.ts';
+import { finishStandaloneInvoicePaper, keepDrawPaper, stageInvoicePaper } from './paper-operations.ts';
 import { paperStore } from './paper-store.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -71,6 +72,7 @@ const billingRefusals: Record<string, number> = {
   draw_invoice_not_saved: 503,
   paper_file_damaged: 503,
   paper_not_saved: 503,
+  invoice_text_unsupported: 422,
   logo_not_set: 404,
   logo_digest_mismatch: 503,
 };
@@ -136,7 +138,7 @@ function derivedId(prefix: string, requestId: string) {
   return `${prefix}-${createHash('sha256').update(requestId).digest('hex').slice(0, 16)}`;
 }
 
-function findInvoice(database: BillingDatabase, invoiceId: string): Invoice {
+function findInvoice(database: BillingDatabase, invoiceId: string): StoredInvoice {
   const invoice = ownValue(database.invoices, invoiceId);
   if (!invoice) throw new BillingRefusal('unknown_invoice', `No invoice has the ID ${invoiceId}.`, { invoiceId });
   return invoice;
@@ -165,7 +167,7 @@ function checkBase(subject: string, current: number, base: unknown) {
 }
 
 /** An invoice with its totals, issue blockers (drafts) and the numbers of the invoices it links to. */
-function invoiceView(database: BillingDatabase, invoice: Invoice) {
+function invoiceView(database: BillingDatabase, invoice: StoredInvoice) {
   const replaces = invoice.replacesInvoiceId ? ownValue(database.invoices, invoice.replacesInvoiceId) : undefined;
   const replacedBy = invoice.replacedByInvoiceId ? ownValue(database.invoices, invoice.replacedByInvoiceId) : undefined;
   return {
@@ -175,6 +177,8 @@ function invoiceView(database: BillingDatabase, invoice: Invoice) {
     blockers: invoice.status === 'draft' ? issueBlockers(invoice.draft) : [],
     replacesNumber: replaces?.number ?? null,
     replacedByNumber: replacedBy?.number ?? null,
+    ...(invoice.issue?.paper || (invoice.kind === 'standalone' && invoice.issue?.invoiceLayout)
+      ? { paperView: 'kept' as const } : invoice.issue?.invoiceLayout ? { paperView: 'preview' as const } : {}),
   };
 }
 
@@ -198,8 +202,21 @@ function write(context: OperationContext, name: string, input: Record<string, un
   if (name === 'billing.issue_invoice' && !ownValue(store.read().requests, request.requestId)) {
     finishPendingDrawInvoices(store, drawsStoreFor(context.store), request.meta.at);
   }
+  if (name === 'billing.void_invoice') {
+    const invoice = ownValue(store.read().invoices, input.invoiceId as string);
+    if (invoice?.status === 'issued') finishStandaloneInvoicePaper(store, invoice);
+  }
   const applied = store.write(request, (database) => guarded(() => change(database, input, context)));
   if (applied.status === 'rejected') throw new BillingRefusal('request_id_reused', 'This requestId was already used for a different request. Nothing was saved.', { requestId: input.requestId });
+  if (name === 'billing.issue_invoice' || name === 'billing.void_invoice') {
+    // A committed issue owns its number even if publication must resume on a later read or startup.
+    try {
+      const invoice = ownValue(store.read().invoices, input.invoiceId as string);
+      if (invoice) finishStandaloneInvoicePaper(store, invoice);
+    } catch {
+      // The committed reference and staged bytes are the recovery record.
+    }
+  }
   const entry = applied.entry;
   return {
     status: 'accepted',
@@ -690,10 +707,11 @@ const issueInvoice = writeOperation(
     // A refusal after this point saves nothing, so the number taken here is used only if the issue is saved.
     const { sequence, number } = allocateInvoiceNumber(database);
     const face = buildStandaloneFace({ number, issueDate, seller: database.settings.business, customer, job, draft, replacesNumber: replaced?.number ?? null });
+    const paper = stageInvoicePaper(context.store.directory, invoicePaper(face), invoice.invoiceId, number, issuedAt);
     invoice.status = 'issued';
     invoice.number = number;
     invoice.sequence = sequence;
-    invoice.issue = { issuedAt, issueDate, actor: context.actor, requestId: input.requestId as string, face, digest: faceDigest(face) };
+    invoice.issue = { issuedAt, issueDate, actor: context.actor, requestId: input.requestId as string, face, digest: faceDigest(face), invoiceLayout: 2, paper, paperStaged: true };
     invoice.revision += 1;
     if (replaced) {
       replaced.replacedByInvoiceId = invoice.invoiceId;
@@ -737,8 +755,12 @@ const voidInvoice = writeOperation(
       const file = files.read(invoice.packetPaper.sha256);
       return keepDrawPaper(context.store.directory, { ...paper, mark: 'VOID' }, invoice.invoiceId, file.fileName, voidedAt);
     })();
+    const paper = invoice.issue?.paper && stageInvoicePaper(context.store.directory,
+      { ...paperStore(context.store.directory).readPreview(invoice.issue.paper), mark: 'VOID' },
+      invoice.invoiceId, invoice.number!, voidedAt);
     invoice.status = 'void';
-    invoice.void = { voidedAt, actor: context.actor, requestId: input.requestId as string, reason, ...(packetPaper ? { packetPaper } : {}) };
+    invoice.void = { voidedAt, actor: context.actor, requestId: input.requestId as string, reason,
+      ...(packetPaper ? { packetPaper } : {}), ...(paper ? { paper, paperStaged: true as const } : {}) };
     invoice.revision += 1;
     return { subject: `invoice:${invoice.invoiceId}`, revision: invoice.revision, data: invoiceView(database, invoice) };
   },

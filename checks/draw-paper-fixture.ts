@@ -21,7 +21,7 @@ export function paperCommands(book: DrawBook, commands: DrawCommand[], wording?:
   }), book);
 }
 
-export function workedDrawPaper(orderDetails: Partial<Record<number, ChangeOrderDetails>> = {}, orderWording?: DrawAuthorization) {
+export function workedDrawPaper(orderDetails: Partial<Record<number, ChangeOrderDetails>> = {}, orderWording?: DrawAuthorization, mixedInvoiceTax = false) {
   const book = syntheticDrawBook(825);
   book.jobLabel = 'Training Workshop';
   book.categories[0]!.code = '1100';
@@ -34,7 +34,8 @@ export function workedDrawPaper(orderDetails: Partial<Record<number, ChangeOrder
     { ...book.lines[1]!, lineId: 'cost-entry', label: 'Finish supplies', approvedCents: 4806,
       pricing: 'cost_plus', itemId: 'supplies', itemCode: '2101', itemName: 'Finishing' },
   ];
-  book.lines[4]!.group = { taxableGrossCents: 3582, children: [{ lineId: 'cabinet-child', costCents: 3000, name: 'Cabinet component' }] };
+  if (mixedInvoiceTax) book.lines[2]!.taxable = false;
+  book.lines[4]!.group = { taxableGrossCents: mixedInvoiceTax ? 2596 : 3582, children: [{ lineId: 'cabinet-child', costCents: 3000, name: 'Cabinet component' }] };
   const commands: DrawCommand[] = [];
   for (const [number, amountCents, description] of [[1, 4531, 'Add window stops'], [2, 1839, 'Fit vent grille']] as const) {
     const changeOrderId = `order-${number}`;
