@@ -19,6 +19,7 @@ import { useEstimateLock } from './estimate-lock-read';
 import type { PacketView } from './PacketPreview';
 import { PreviewScreen } from './PreviewScreen';
 import { jobColumns, jobNarrow, jobRows } from './jobs-list';
+import { NewJobDialog, emptyJobDetails, type JobCreateInput } from './NewJobDialog';
 import { SheetGrid, SheetJobContext } from '../grid/SheetGrid';
 import { BillingRoute } from '../billing/BillingRoute';
 import { SettingsPage } from '../settings/SettingsPage';
@@ -162,14 +163,24 @@ export function JobApp() {
     };
   }, [route.name]);
 
-  async function newJob() {
-    const jobId = `JOB-${crypto.randomUUID().replaceAll('-', '').slice(0, 16)}`;
-    const blank = emptyRecord(jobId, writerId);
-    const record = recordAfterOpenSave(blank, await persistRecord(blank));
+  const [newJobOpen, setNewJobOpen] = useState(false);
+  const newJobButton = useRef<HTMLButtonElement>(null);
+  const reopenDetails = useRef(emptyJobDetails);
+
+  async function newJob({ jobId, ...details }: JobCreateInput, revision: 1 | null) {
+    const initial = emptyRecord(jobId, writerId);
+    initial.snapshot = { ...initial.snapshot, ...details };
+    initial.baseRevision = revision;
+    initial.saveState = revision === null ? 'local' : 'synced';
+    const record = recordAfterOpenSave(initial, await persistRecord(initial));
+    if (revision === null && (!record.stored || record.browserSaveError || record.tabNotice)) return false;
     broadcastStored(record);
     reportRecord(record);
     setSessions((current) => new Map(current).set(jobId, record));
+    reopenDetails.current = emptyJobDetails;
+    setNewJobOpen(false);
     window.location.hash = jobHref(jobId);
+    return true;
   }
 
   const local = new Map(deviceRecords.map((record) => [record.snapshot.jobId, record]));
@@ -211,7 +222,12 @@ export function JobApp() {
       ) : null}
       {route.name === 'home' ? (
         <AppShell route={route} jobId="" stage={rootStage} jobCount={allJobs} title={areaTitle(route)}
-          actions={<button type="button" className="button button-main" onClick={() => void newJob()}>New job</button>}>
+          actions={<button ref={newJobButton} type="button" className="button button-main" onClick={() => setNewJobOpen(true)}>New job</button>}>
+          {newJobOpen ? <NewJobDialog initialDetails={reopenDetails.current} onCreate={newJob} onClose={(details) => {
+            reopenDetails.current = details ?? emptyJobDetails;
+            setNewJobOpen(false);
+            requestAnimationFrame(() => newJobButton.current?.focus());
+          }} /> : null}
           <div className="estimate-app jobs-shell">
             {jobs.length > 0 ? (
               <SheetGrid table="jobs" label="Jobs" columns={jobColumns} narrow={jobNarrow} rows={jobRows(jobs)} rowNoun="jobs" empty="No jobs yet." />
