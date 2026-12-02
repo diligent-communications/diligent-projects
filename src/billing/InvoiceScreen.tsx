@@ -9,7 +9,8 @@
 import { useEffect, useMemo, useRef, useState, type InputHTMLAttributes, type ReactNode, type TextareaHTMLAttributes } from 'react';
 import { DrawsError, parseMoney, parsePercent } from '../draws/model.ts';
 import { BillingHeader, invoiceHref } from './BillingChrome.tsx';
-import { CustomerForm } from './CustomersScreen.tsx';
+import { NewCustomerDialog } from './NewCustomerDialog.tsx';
+import type { CustomerFields, CustomerResult, CustomerTarget } from './new-customer-state.ts';
 import { amountInputText, dayOf, formatMoney, statusText, taxRateInputText, totalsRows } from './display.ts';
 import { newRequestId, readBilling, type BillingWriter, type InvoiceView, type Reprint, type SettingsView, type WriteOutcome } from './http-transport.ts';
 import { draftPreviewFace, InvoiceFace, printableFromFrozen } from './InvoiceFace.tsx';
@@ -20,7 +21,6 @@ import { newRequestId as newDrawsRequestId } from '../draws/client.ts';
 import { useDocumentTitle } from '../ui/document-title.ts';
 import { CellInput, CellMessage, SheetKeysContext, type SheetKeys } from '../grid/cells.tsx';
 import { moveTarget } from '../grid/keys.ts';
-import { HelperPane } from '../shell/HelperPane.tsx';
 import { invoiceDraftStatus, removeStatusItem, setStatusItem } from '../shell/status.ts';
 
 /** The Draws screen with one Draw open: where a Draw invoice links back to. */
@@ -112,14 +112,15 @@ function CommitField({
 
 type Problem = { control: string; message: string; kind: 'stale' | 'refused' | 'unconfirmed' | 'local' };
 
-const newCustomerOption = '__new__';
-
 function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceView; send: BillingWriter; jobIds: readonly string[]; onView: (view: InvoiceView) => void; onReload: () => void }) {
   const customers = useBillingRead(() => readBilling<{ customers: Customer[] }>('list_customers'), []);
   const settings = useBillingRead(() => readBilling<SettingsView>('get_settings'), []);
   const [tab, setTab] = useState<'edit' | 'preview'>('edit');
   const [problem, setProblem] = useState<Problem | null>(null);
-  const [addingCustomer, setAddingCustomer] = useState(false);
+  const [addingCustomer, setAddingCustomer] = useState<CustomerTarget>(null);
+  const [openingCustomer, setOpeningCustomer] = useState(false);
+  const customerLauncher = useRef<HTMLButtonElement>(null);
+  const customerReopen = useRef<CustomerFields | undefined>(undefined);
   const [confirm, setConfirm] = useState<'issue' | 'delete' | null>(null);
   const [busy, setBusy] = useState(false);
   const [sending, setSending] = useState(0);
@@ -169,14 +170,34 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
   const customerList = customers.state.status === 'ready' ? customers.state.value.customers : [];
   const customer = customerList.find((item) => item.customerId === draft.customerId) ?? null;
 
-  async function addCustomer(fields: Pick<Customer, 'name' | 'billingAddress' | 'phone' | 'email'>) {
-    const outcome = await send<{ customer: Customer }>('create_customer', { ...fields });
-    if (!outcome.ok) return outcome;
-    const created = outcome.data.customer;
-    customers.set({ customers: [...customerList, created].sort((a, b) => a.name.localeCompare(b.name)) });
-    setAddingCustomer(false);
-    await edit('customer', 'update_invoice', { changes: { customerId: created.customerId } });
-    return outcome;
+  async function openNewCustomer() {
+    setOpeningCustomer(true);
+    await queue.current;
+    let current = viewRef.current;
+    if (customerReopen.current) {
+      const latest = await readBilling<InvoiceView>('get_invoice', { invoiceId: current.invoice.invoiceId });
+      if (!latest.ok) {
+        setProblem({ control: 'customer', message: latest.message, kind: 'refused' });
+        setOpeningCustomer(false);
+        return;
+      }
+      current = latest.value;
+      onView(current);
+    }
+    setOpeningCustomer(false);
+    if (current.invoice.status === 'draft') {
+      setAddingCustomer({ invoiceId: current.invoice.invoiceId, baseRevision: current.invoice.revision });
+    }
+  }
+
+  function customerCreated(result: CustomerResult) {
+    if (!('invoice' in result)) return;
+    const { customer: created, ...nextView } = result;
+    customers.set({ customers: [...customerList.filter((item) => item.customerId !== created.customerId), created]
+      .sort((a, b) => a.name.localeCompare(b.name)) });
+    viewRef.current = nextView;
+    onView(nextView);
+    setProblem((current) => current?.control === 'customer' ? null : current);
   }
 
   async function issue() {
@@ -288,22 +309,23 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
         <div className="draft-editor" style={tab === 'edit' ? undefined : { display: 'none' }} data-tab-hidden={tab === 'edit' ? undefined : ''}>
           <div className="draft-fields">
             <div className="billing-field">
-              <label htmlFor="draft-customer">Customer</label>
+              <div className="invoice-customer-label">
+                <label htmlFor="draft-customer">Customer</label>
+                <button ref={customerLauncher} type="button" className="link-button" disabled={openingCustomer}
+                  onClick={() => void openNewCustomer()}>New customer</button>
+              </div>
               <ReadGate state={customers.state} onRetry={customers.reload} what="the customers" loading="Loading customers…">
                 {() => (
                   <select
                     id="draft-customer"
-                    value={addingCustomer ? newCustomerOption : draft.customerId ?? ''}
+                    value={draft.customerId ?? ''}
                     onChange={(event) => {
                       const value = event.target.value;
-                      if (value === newCustomerOption) return setAddingCustomer(true);
-                      setAddingCustomer(false);
                       void edit('customer', 'update_invoice', { changes: { customerId: value || null } });
                     }}
                   >
                     <option value="">Choose customer</option>
                     {customerList.map((item) => <option key={item.customerId} value={item.customerId}>{item.name}</option>)}
-                    <option value={newCustomerOption}>New customer…</option>
                   </select>
                 )}
               </ReadGate>
@@ -369,9 +391,11 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
         </div>
       )}
 
-      <HelperPane open={addingCustomer} title="New customer" onClose={() => setAddingCustomer(false)}>
-        {addingCustomer ? <CustomerForm saveLabel="Add customer" onSave={addCustomer} onCancel={() => setAddingCustomer(false)} /> : null}
-      </HelperPane>
+      {addingCustomer && <NewCustomerDialog target={addingCustomer} initial={customerReopen.current} launcher={customerLauncher}
+        onCreated={customerCreated} onClose={(reopen) => {
+          customerReopen.current = reopen;
+          setAddingCustomer(null);
+        }} />}
     </>
   );
 }
