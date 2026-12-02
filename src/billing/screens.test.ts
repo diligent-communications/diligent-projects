@@ -160,13 +160,14 @@ test('a draft preview shows "Assigned when issued" and withholds the total until
     replacedByNumber: null,
   };
   const customer = { customerId: 'cus-a', revision: 1, name: 'Synthetic Customer A', billingAddress: '', phone: '', email: '' };
-  const html = renderToStaticMarkup(createElement(InvoiceFace, { face: draftPreviewFace(view, seller, customer) }));
+  const html = renderToStaticMarkup(createElement(InvoiceFace, { face: draftPreviewFace(view, { ...seller, website: 'builder.example.test' }, customer) }));
   const body = text(html);
   assert.match(html, /class="invoice-face is-preview"/);
   assert.match(body, /Number Assigned when issued/);
   assert.match(body, /Subtotal \$500\.00 Tax Choose tax rate This invoice —/);
   assert.doesNotMatch(body, /\$0\.00/, 'a missing tax rate never shows as zero');
   assert.match(body, /Job SYN-JOB-1/);
+  assert.match(html, /invoice-face-line">[^<]*@[^<]+<\/span><span class="invoice-face-line">builder\.example\.test<\/span>/);
 });
 
 test('the Draw kind of the face has a job site block and the supporting packet (fixture face)', async () => {
@@ -195,10 +196,23 @@ test('a frozen waiver follows the supporting packet and carries VOID on a void r
   const { fixtureDrawFace } = await load<FixtureModule>('/src/billing/face-fixture.ts');
   const { buildDrawWaiver, defaultWaivers } = await load<typeof import('./waiver.ts')>('/src/billing/waiver.ts');
   const face = fixtureDrawFace();
-  face.waiver = buildDrawWaiver(face, { ...defaultWaivers, progressText: 'Synthetic wording for {invoiceNumber}.', signerName: 'Sample Signer' });
+  face.waiver = buildDrawWaiver(face, { ...defaultWaivers, progressText: 'Synthetic wording for {invoiceNumber}.' }, { signerName: 'Sample Signer', signerTitle: '' });
   const html = renderToStaticMarkup(createElement(InvoiceFace, { face: printableFromFrozen(face), voided: true }));
   assert.match(html, /class="invoice-packet".*class="invoice-waiver".*data-waiver-void-mark="">VOID/s);
   assert.match(text(html), /Amount \$13,044\.13 Through date .* Sample Signer Signature Date/);
+});
+
+test('a draft Draw with sample wording shows a marked waiver only while the waiver switch is on', async () => {
+  const { fixtureDrawFace } = await load<FixtureModule>('/src/billing/face-fixture.ts');
+  const face = { ...fixtureDrawFace(), number: 'Assigned when issued' };
+  const settings = { ...defaultWaivers, progressText: 'Synthetic sample for {amount}.', progress: { sample: true } };
+  const signer = { signerName: 'Sample Signer', signerTitle: 'Sample Role' };
+  assert.equal(buildDrawWaiver(face, { ...settings, enabled: false }, signer), undefined);
+  const preview = buildDrawWaiver(face, { ...settings, enabled: true }, signer);
+  assert.equal(preview?.title, 'SAMPLE WORDING. NOT FOR USE.\nConditional Progress Waiver');
+  assert.equal(preview?.body, 'Synthetic sample for $13,044.13.');
+  assert.equal(preview?.signerName, signer.signerName);
+  assert.equal(preview?.signerTitle, signer.signerTitle);
 });
 
 test('a Final Draw invoice prints the close-out columns and conditional final waiver', async () => {
@@ -227,7 +241,7 @@ test('a Final Draw invoice prints the close-out columns and conditional final wa
     number: 'SYN-0103', seller, billTo: { customerId: null, name: 'Synthetic Customer', billingAddress: '' },
     packet: book.draws[0]!.issue!.snapshot, replacesNumber: null,
   });
-  face.waiver = buildDrawWaiver(face, { ...defaultWaivers, finalText: 'Synthetic final wording for {amount}.' });
+  face.waiver = buildDrawWaiver(face, { ...defaultWaivers, finalText: 'Synthetic final wording for {amount}.' }, defaultWaivers);
   const html = renderToStaticMarkup(createElement(InvoiceFace, { face: printableFromFrozen(face) }));
   const body = text(html);
   assert.match(body, /Job site 100 Synthetic Street job-synthetic-1 Final Draw 1/);

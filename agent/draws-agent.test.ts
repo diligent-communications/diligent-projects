@@ -541,7 +541,7 @@ test('CLI and MCP close out a mixed job, freeze both waivers, and reopen the Fin
     }));
     ok(await mcp('billing.update_settings', {
       baseRevision: ok(settings).revision, requestId: 'waivers',
-      waivers: { signerName: 'Synthetic Signer' },
+      business: { signerName: 'Synthetic Signer' },
     }));
     const send = async (call: Call, name: string, requestId: string, fields: Record<string, unknown>) => {
       const answer = ok(await call(`draws.${name}`, { jobId, baseRevision: revision, requestId, ...fields }));

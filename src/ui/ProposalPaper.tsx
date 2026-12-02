@@ -8,6 +8,7 @@ export function PacketBusiness({ business }: { business: Packet['business'] }) {
       {business.name && <strong>{business.name}</strong>}
       {business.address && <div>{business.address}</div>}
       {(business.phone || business.email) && <div>{[business.phone, business.email].filter(Boolean).join(' · ')}</div>}
+      {business.website?.trim() ? <div>{business.website}</div> : null}
     </div>
   );
 }

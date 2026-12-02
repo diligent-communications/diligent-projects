@@ -9,7 +9,7 @@
 import { DrawPacket } from '../draws/DrawPacket.tsx';
 import type { DrawPacketView } from '../draws/packet.ts';
 import { fingerprintText, formatMoney, totalsRows } from './display.ts';
-import type { Business, Customer, InvoiceFace as FrozenFace, InvoiceLine } from './model.ts';
+import type { BusinessLetterhead, Customer, InvoiceFace as FrozenFace, InvoiceLine } from './model.ts';
 import type { InvoiceView } from './http-transport.ts';
 
 /** What the face prints. An issued face has every field; a draft preview may lack the number and the tax. */
@@ -17,7 +17,7 @@ export type PrintableFace = {
   number: string | null;
   kind: FrozenFace['kind'];
   issueDate: string | null;
-  seller: Business;
+  seller: BusinessLetterhead;
   billTo: { name: string; billingAddress: string } | null;
   job: { jobId: string; siteLabel: string } | null;
   lines: InvoiceLine[];
@@ -41,7 +41,7 @@ export function printableFromFrozen(face: FrozenFace): PrintableFace {
 }
 
 /** The draft preview: the draft as it would print now, from the current customer and settings. */
-export function draftPreviewFace(view: InvoiceView, seller: Business, customer: Customer | null): PrintableFace {
+export function draftPreviewFace(view: InvoiceView, seller: BusinessLetterhead, customer: Customer | null): PrintableFace {
   const { draft } = view.invoice;
   return {
     number: null,
@@ -79,6 +79,7 @@ export function InvoiceFace({ face, voided = false, digest = null }: { face: Pri
           <Lines text={face.seller.address} />
           {face.seller.phone ? <span className="invoice-face-line">{face.seller.phone}</span> : null}
           {face.seller.email ? <span className="invoice-face-line">{face.seller.email}</span> : null}
+          {face.seller.website?.trim() ? <span className="invoice-face-line">{face.seller.website}</span> : null}
         </div>
         <div className="invoice-ident">
           <h2>INVOICE</h2>

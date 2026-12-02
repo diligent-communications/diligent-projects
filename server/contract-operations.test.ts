@@ -108,8 +108,8 @@ test('acceptance freezes the proposal and contract, including Settings, schedule
       body: '{business} agrees to {contractAmount} with {contingency} on {acceptedDate} for revision {estimateRevision}.',
     } } },
   });
-  call('billing.update_settings', { baseRevision: 1, requestId: 'terms', business, contract: {
-    signerName: 'Synthetic Signer', signerTitle: 'Manager',
+  call('billing.update_settings', { baseRevision: 1, requestId: 'terms', business: {
+    ...business, signerName: 'Synthetic Signer', signerTitle: 'Manager',
   } });
   const acceptance = { requestId: 'accept', estimateRevision: 8, contingencyCents: 50_000, costPlus: { lineIds: ['exterior-doors'] } };
   call('estimate.accept', acceptance);
@@ -134,8 +134,8 @@ test('acceptance freezes the proposal and contract, including Settings, schedule
   call('documents.load_wording', { baseRevision: 2, requestId: 'new-wording',
     pack: { schema: 'wording-pack/v1', source: 'Synthetic', papers: { 'contract.terms': { body: 'Changed wording for {contractAmount}.' } } },
   });
-  call('billing.update_settings', { baseRevision: 2, requestId: 'new-terms', business: { name: 'Renamed Synthetic Builder' }, contract: {
-    signerName: '', signerTitle: '',
+  call('billing.update_settings', { baseRevision: 2, requestId: 'new-terms', business: {
+    name: 'Renamed Synthetic Builder', website: 'renamed.example.test', signerName: '', signerTitle: '',
   } });
   call('estimate.rename_line', { baseRevision: 8, requestId: 'rename', lineId: 'exterior-doors', name: 'Renamed exterior doors' });
   assert.deepEqual(call('preview.read'), first);
@@ -153,6 +153,7 @@ test('acceptance freezes the proposal and contract, including Settings, schedule
   const second = call('preview.read') as unknown as Preview;
   assert.notEqual(second.packet.digest, first.packet.digest);
   assert.equal(second.packet.contract?.wording, 'Changed wording for $1,705.00.');
+  assert.equal(second.packet.business?.website, 'renamed.example.test');
   assert.deepEqual(call('preview.read', { revision: 8 }), first);
   assert.deepEqual(call('preview.read', { revision: 11 }), second);
   call('documents.remove_wording', { baseRevision: 3, requestId: 'removed-terms', paper: 'contract.terms' });
