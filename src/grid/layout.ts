@@ -1,7 +1,5 @@
 /**
- * A sheet's layout on this device: which columns, their order, widths and pins, and the sort. One layout for a wide
- * screen and one for a narrow one, kept in this browser's storage only. It is device memory, not a job record.
- * Pure helpers, so they are tested without a browser.
+ * A sheet's visit layout lives in memory. Only an explicit Save view keeps a wide layout on the device.
  */
 
 export type SheetColumnType = 'text' | 'cents' | 'number' | 'date' | 'action';
@@ -130,7 +128,7 @@ export function keptLayout(layout: unknown, columns: readonly SheetColumn[]): Ke
 
 export type KeyValueStore = { getItem(key: string): string | null; setItem(key: string, value: string): void; removeItem(key: string): void };
 
-export function deviceStorage(): KeyValueStore | null {
+export function deviceStorage(): Storage | null {
   try {
     return window.localStorage;
   } catch {
@@ -138,7 +136,19 @@ export function deviceStorage(): KeyValueStore | null {
   }
 }
 
-export const layoutKey = (table: string, mode: LayoutMode) => `projects.sheet-layout.v1:${table}:${mode}`;
+export const viewKey = (view: string) => `projects.sheet-view.v1:${view}`;
+
+export function discardOldLayouts(storage: Pick<Storage, 'length' | 'key' | 'removeItem'> | null) {
+  try {
+    if (!storage) return;
+    for (let index = storage.length - 1; index >= 0; index--) {
+      const key = storage.key(index);
+      if (key?.startsWith('projects.sheet-layout.v1:')) storage.removeItem(key);
+    }
+  } catch {
+    // An inaccessible browser store still opens the standard sheet.
+  }
+}
 
 /** Preserve the kept order. Insert each run of new columns after its nearest kept predecessor in declaration order. */
 function mergeLayoutColumns(kept: readonly KeptColumn[], defaults: readonly KeptColumn[], columns: readonly SheetColumn[]): KeptColumn[] {
@@ -158,31 +168,85 @@ function mergeLayoutColumns(kept: readonly KeptColumn[], defaults: readonly Kept
   return [...leading, ...kept.flatMap((column) => [column, ...(following.get(column.key) ?? [])])];
 }
 
-/**
- * The grid's `savedLayout` hook for one sheet and one screen width. A layout that cannot be read or kept is the
- * sheet's first layout; a failed write leaves the grid working. Saving null (the first layout again) forgets it.
- */
-export function layoutStore(storage: KeyValueStore | null, table: string, mode: LayoutMode, columns: readonly SheetColumn[], grown: readonly SheetColumn[] = columns, defaults?: readonly KeptColumn[]) {
-  const key = layoutKey(table, mode);
+export function viewStore(storage: KeyValueStore | null, view: string, columns: readonly SheetColumn[]) {
+  const key = viewKey(view);
   return {
     load(): KeptLayout | null {
       try {
         const raw = storage?.getItem(key) ?? null;
-        const kept = raw === null ? null : keptLayout(JSON.parse(raw), columns);
-        if (!kept || !defaults) return kept;
-        return { ...kept, columns: mergeLayoutColumns(kept.columns, defaults, columns) };
+        return raw === null ? null : keptLayout(JSON.parse(raw), columns);
       } catch {
         return null;
       }
     },
-    save(layout: unknown) {
+    save(layout: KeptLayout | null): boolean {
       try {
-        const kept = keptLayout(layout, columns);
-        if (kept === null) storage?.removeItem(key);
-        else storage?.setItem(key, JSON.stringify(withoutGrownWidths(kept, columns, grown)));
+        if (!storage) return false;
+        if (layout === null) storage.removeItem(key);
+        else storage.setItem(key, JSON.stringify(layout));
+        return true;
       } catch {
-        // Not kept on this device. The grid still works.
+        return false;
       }
     },
+  };
+}
+
+/** One instance per open app, shared by sheets that can unmount on navigation. */
+export function createLayoutVisit(storage: () => KeyValueStore | null) {
+  const wide = new Map<string, KeptLayout | null>();
+  const phone = new Map<string, { layout: KeptLayout; side: string }>();
+
+  return (view: string, mode: LayoutMode, declared: readonly SheetColumn[], rendered: readonly SheetColumn[], room: number, narrow: NarrowShape) => {
+    const standard = keptLayout(defaultView(mode, room, rendered, narrow), declared)!;
+    const defaults = defaultView(mode, room, declared, narrow).columns;
+    const store = mode === 'wide' ? viewStore(storage(), view, declared) : null;
+    const reconcileWide = (layout: KeptLayout | null) => {
+      const kept = keptLayout(layout, declared);
+      return kept && { ...kept, columns: mergeLayoutColumns(kept.columns, defaults, declared) };
+    };
+    let saved = reconcileWide(store?.load() ?? null);
+    let current: KeptLayout | null = wide.has(view) ? reconcileWide(wide.get(view) ?? null) : saved;
+    if (mode === 'narrow') {
+      const previous = phone.get(view);
+      current = previous && keptLayout(previous.layout, declared) || null;
+      if (current && previous?.side !== narrow.side) {
+        const side = standard.columns.find(({ key }) => key === narrow.side)!;
+        const replaced = current.columns.filter(({ key }) => key !== narrow.side);
+        const index = replaced.findIndex(({ key }) => key === previous?.side);
+        replaced.splice(index === -1 ? 1 : index, index === -1 ? 0 : 1, side);
+        current.columns = replaced;
+      }
+    }
+
+    const comparable = (layout: KeptLayout | null) => {
+      const effective = layout ?? standard;
+      return JSON.stringify({
+        columns: effective.columns.map(({ key, width, hidden, pin }) => [key, width ?? rendered.find((column) => column.key === key)?.width, hidden, pin]),
+        sort: effective.sort,
+      });
+    };
+    const changed = () => mode === 'wide' && comparable(current) !== comparable(saved);
+    return {
+      // The pinned grid calls this pair when it opens and after every presentation change.
+      load: () => current && mode === 'wide' ? {
+        ...current,
+        columns: current.columns.map((column) => ({ ...column, width: column.width ?? rendered.find(({ key }) => key === column.key)?.width })),
+      } : current,
+      save(layout: unknown) {
+        const kept = keptLayout(layout, declared);
+        current = mode === 'wide' && kept ? withoutGrownWidths(kept, declared, rendered) : kept;
+        if (mode === 'wide') wide.set(view, current);
+        else if (current) phone.set(view, { layout: current, side: narrow.side });
+        else phone.delete(view);
+      },
+      changed,
+      saveView() {
+        const toSave = comparable(current) === comparable(null) ? null : current;
+        if (!changed() || !store?.save(toSave)) return false;
+        saved = toSave;
+        return true;
+      },
+    };
   };
 }
