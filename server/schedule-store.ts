@@ -31,6 +31,7 @@ type StoredSchedule = {
 };
 
 type Database = { schedules: Record<string, StoredSchedule> };
+export const scheduleBackupFiles = { record: 'schedules.json' };
 
 export type ScheduleWriteMeta = { actor: ScheduleActor; operation: string; at: string };
 
@@ -87,7 +88,7 @@ function setOwn<T>(map: Record<string, T>, key: string, value: T) {
 
 export function createScheduleStore(directory: string): ScheduleStore {
   mkdirSync(directory, { recursive: true });
-  const databasePath = join(directory, 'schedules.json');
+  const databasePath = join(directory, scheduleBackupFiles.record);
 
   function load(): Database {
     if (!existsSync(databasePath)) return { schedules: emptyMap() };
