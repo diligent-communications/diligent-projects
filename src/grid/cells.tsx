@@ -42,6 +42,12 @@ export const SheetKeysContext = createContext<SheetKeys | null>(null);
 export const rowEndColumn = '\u0000row-end';
 
 type CommitAnswer = void | boolean | Promise<boolean>;
+type CellState = 'saved' | 'pending' | 'refused';
+
+/** The screen classifies the value using its own parser and save state. */
+export function cellHasPendingEdit(state: CellState): boolean {
+  return state !== 'saved';
+}
 
 export function enterAfterCommit(answer: CommitAnswer, move: () => void) {
   if (answer instanceof Promise) {
@@ -111,7 +117,7 @@ export function CellInput({
   text: string;
   saved: string;
   /** Refused: the value was not taken. Pending: typed and not in the record yet. Either shows a corner mark. */
-  state?: 'saved' | 'pending' | 'refused';
+  state?: CellState;
   inputMode?: 'text' | 'numeric' | 'decimal';
   onText: (text: string) => void;
   /** Save what was typed. Called on leaving the cell by a key, or by blur. */
@@ -119,7 +125,7 @@ export function CellInput({
   onRevert: () => void;
 }) {
   const keys = useContext(SheetKeysContext);
-  usePendingSheetEdit(keys?.statusKey, text !== saved || state !== 'saved');
+  usePendingSheetEdit(keys?.statusKey, cellHasPendingEdit(state));
   // The text last handed to onCommit. A key saves and moves; the blur that follows must not save the same text again.
   const committed = useRef<{ value: string; answer: CommitAnswer } | null>(null);
   const selection = useCellSelection(keys?.redrawing);
