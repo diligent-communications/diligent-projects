@@ -15,13 +15,9 @@ import type { IsoDate, ScheduleDocument } from './model';
 import {
   adoptNewerServer,
   editLocal,
-  keepDeviceCopy,
   localFromNewSchedule,
-  retryAfterRefusal,
   scheduleDifferences,
   scheduleSaveText,
-  useServerAfterRefusal,
-  useServerCopy,
   type LocalSchedule,
 } from './offline-draft';
 import { ScheduleScreen } from './ScheduleScreen';
@@ -38,6 +34,8 @@ import {
   type ServerReadState,
 } from './sync';
 import { findScheduleTemplate, startFromTemplate } from './templates';
+import { registerDeviceAdapter, withDeviceSubjectLock } from '../offline/device-edits-bridge';
+import { createScheduleDeviceActions } from '../offline/schedule-device-edits';
 
 type Notice = ScheduleNotice;
 
@@ -128,15 +126,19 @@ export function ScheduleWorkspace({
   const [record, setRecordState] = useState<LocalSchedule | null>(initial.record);
   const recordRef = useRef(record);
   const [persistFailed, setPersistFailed] = useState(!initial.persisted);
+  const persistFailedRef = useRef(persistFailed);
   // Whether the job is known to have no schedule. Until then Start schedule is not offered.
   const [knownEmpty, setKnownEmpty] = useState(initial.knownEmpty);
+  const knownEmptyRef = useRef(knownEmpty);
+  knownEmptyRef.current = knownEmpty;
   const [checking, setChecking] = useState(false);
 
   const setRecord = useCallback(
     (next: LocalSchedule) => {
       recordRef.current = next;
       setRecordState(next);
-      setPersistFailed(!storage.save(next));
+      persistFailedRef.current = !storage.save(next);
+      setPersistFailed(persistFailedRef.current);
     },
     [storage],
   );
@@ -157,9 +159,13 @@ export function ScheduleWorkspace({
   useEffect(
     () =>
       storage.subscribe(jobId, (loaded) => {
-        if (loaded.status !== 'loaded') return;
-        recordRef.current = loaded.record;
-        setRecordState(loaded.record);
+        const current = storage.peek(jobId);
+        if (current === 'unknown') return;
+        recordRef.current = current;
+        setRecordState(current);
+        if (loaded.status === 'none' && !current) setKnownEmpty(true);
+        persistFailedRef.current = false;
+        setPersistFailed(false);
         setNotice({ tone: 'info', text: 'Updated from another tab.' });
       }),
     [storage, jobId],
@@ -228,28 +234,33 @@ export function ScheduleWorkspace({
     setRecord(localFromNewSchedule(jobId, startFromTemplate(template, jobId, anchorDate)));
   };
 
-  const useSavedAfterRefusal = async () => {
-    if (!transport || !recordRef.current) return;
-    let saved;
-    try {
-      saved = await transport.read(jobId);
-    } catch {
-      setNotice({ tone: 'warning', text: 'The saved copy could not be read. Nothing was changed. Try again when connected.' });
-      return;
-    }
-    const current = recordRef.current;
-    if (!current) return;
-    const next = useServerAfterRefusal(current, saved);
-    if (next === current) return;
-    if (next) setRecord(next);
-    else {
-      // The refused save would have created the schedule: there is nothing saved, so the job has no schedule.
+  const choices = useMemo(() => createScheduleDeviceActions({
+    jobId, storage, transport,
+    get: () => recordRef.current,
+    set: setRecord,
+    clear: () => {
+      // Refused initial create with no saved Schedule: only this job's draft is dropped.
       storage.remove(jobId);
       recordRef.current = null;
       setRecordState(null);
       setKnownEmpty(true);
-    }
-    setNotice({ tone: 'info', text: next ? `Showing saved revision ${next.baseRevision}. This device's edits were dropped.` : 'Nothing is saved for this job yet. This device\'s schedule was dropped.' });
+    },
+    emptyKnown: () => knownEmptyRef.current,
+    volatile: () => persistFailedRef.current,
+    controller: () => controller.current,
+    notice: (tone, text) => setNotice({ tone, text }),
+  }), [jobId, storage, transport, setRecord]);
+  const active = useRef(false);
+  useEffect(() => {
+    active.current = true;
+    const unregister = registerDeviceAdapter(choices.adapter);
+    return () => {
+      active.current = false;
+      unregister();
+    };
+  }, [choices]);
+  const choose = (action: Parameters<typeof choices.choose>[1]) => {
+    void withDeviceSubjectLock(choices.adapter.subject, () => choices.choose(record, action, () => active.current));
   };
 
   const saveText = record
@@ -262,7 +273,7 @@ export function ScheduleWorkspace({
 
   // The save state is the status footer's Schedule item, not a line on the page. It stays after the screen closes,
   // with no action: sync runs only while this screen is open.
-  const checkNow = transport ? () => void controller.current?.checkNow({ takeOverSending: true }) : undefined;
+  const checkNow = transport ? () => choose('check_now') : undefined;
   const [cellRefusal, setCellRefusal] = useState('');
   useEffect(() => {
     if (record && saveText) setStatusItem(scheduleStatus(record, saveText, checkNow, cellRefusal));
@@ -277,14 +288,14 @@ export function ScheduleWorkspace({
       {notice && <p className={`sync-notice alert-strip${notice.tone === 'warning' ? ' is-attention' : ''}`} role="status">{notice.text}</p>}
       {persistFailed && <p className="sync-notice alert-strip is-attention" role="alert">This device could not keep a copy of the latest edit (storage is full or blocked). Keep this page open until it is sent.</p>}
       {record?.conflict && (
-        <ConflictPanel record={record} onKeep={() => setRecord(keepDeviceCopy(recordRef.current!))} onUseServer={() => setRecord(useServerCopy(recordRef.current!))} />
+        <ConflictPanel record={record} onKeep={() => choose('keep_device_copy')} onUseServer={() => choose('use_saved_copy')} />
       )}
       {record?.saveState === 'refused' && (
-        <RefusedPanel onSendAgain={() => setRecord(retryAfterRefusal(recordRef.current!))} onUseSaved={transport ? () => void useSavedAfterRefusal() : undefined} />
+        <RefusedPanel onSendAgain={() => choose('send_again')} onUseSaved={transport ? () => choose('use_saved_after_refusal') : undefined} />
       )}
       {(record?.saveState === 'uncertain' || record?.saveState === 'sending') && transport && (
         <div className="sync-actions">
-          <button type="button" className="button" onClick={() => void controller.current?.checkNow({ takeOverSending: true })}>Check now</button>
+          <button type="button" className="button" onClick={checkNow}>Check now</button>
         </div>
       )}
     </>

@@ -129,6 +129,28 @@ A Schedule task marked complete stays where it is: changing the job start, its p
 
 `agent/schedule-agent.test.ts` builds a synthetic schedule from the template, moves a confirmed date and confirms it again through the real CLI and through the MCP server over stdio, and reads back the same saved revision with the app's own transport. It also runs the app's sync against agent edits on the same local API: an app save lands as a person, a stale app save becomes a conflict with the agent's copy, and a phase change or a loop is refused on both routes.
 
+| Schedule device parity | App choice | Agent route | Coverage |
+| --- | --- | --- | --- |
+| P09 | Keep my copy after a competing save | `device_edits.act` with `keep_device_copy` | Same on the mounted desktop Schedule |
+| A10 | Use saved copy after conflict or refusal | `device_edits.act` with `use_saved_copy` or `use_saved_after_refusal` | Same on the mounted desktop Schedule |
+| P11 | Send again after a definite refusal | `device_edits.act` with `send_again` | Same on the mounted desktop Schedule |
+| P12 | Check now after an unconfirmed save | `device_edits.act` with `check_now` | Same on the mounted desktop Schedule |
+
+## Device edits
+
+The page on the local API computer publishes the Schedule currently mounted on its literal loopback origin. The browser keeps its draft and owns each transition. Phones and other origins do not participate. Closed Schedule screens have no live actions. The mailbox is under the local API data folder, separate from business revision history.
+
+| Operation | Access | In the app | HTTP API | CLI | MCP tool |
+| --- | --- | --- | --- | --- | --- |
+| `device_edits.list` | read | Open workspace and its device status | `POST /api/operations/device_edits.list` | `projects device_edits.list` | `device_edits_list` |
+| `device_edits.read` | read | Draft, conflict panel and status footer | `POST /api/operations/device_edits.read` | `projects device_edits.read` | `device_edits_read` |
+| `device_edits.act` | write, destructive | Keep my copy, Use saved copy, Send again, Check now | `POST /api/operations/device_edits.act` | `projects device_edits.act` | `device_edits_act` |
+| `device_edits.result` | read | Device action and status footer | `POST /api/operations/device_edits.result` | `projects device_edits.result` | `device_edits_result` |
+
+A `fresh` mirror can be inspected and its offered choices can be requested. Read its exact subject, version, action and token. `last_seen` gives the last published values when the workspace closes or stops responding. `unknown` means the scan could not establish what the device currently holds. Both states omit action tokens. A list with `status: "unknown"` may still show previously observed subjects. If the API stops, CLI and MCP return `api_unreachable`; the page continues its ordinary offline behavior.
+
+An act takes a request ID. The same actor, ID and content return the same acceptance receipt. Changed content or actor is refused. Pass that request ID as `receiptId` to read the result and the requesting actor. `waiting` is queued, `claimed` means the named page reserved the request, and `applied_on_device` confirms the page ran the choice. `saved` includes the confirmed Schedule revision. `refused` gives the cause, including the original message if Schedule refused a save. `expired` means the request was unclaimed at its deadline. `outcome_unknown` means the mailbox could not confirm the final outcome. Read the draft and Schedule before trying another choice. Keep can undo changes in the latest saved revision. Use saved discards unsent edits on this device.
+
 ## Parity checklist: Draws
 
 Draws open when the estimate is first accepted. Until then a job is a **Prospect**, with no Draws link, and Draws operations return `estimate_not_accepted` (409). **Accept estimate** has a Pricing step for Fixed-Price or Cost-Plus, a Cost-Plus lines checklist for a Fixed-Price job, a Contingency step and a confirmation. Acceptance saves the estimate revision, actor and time on the Draw book and locks pricing and line identity on the server. Line renames remain available and are recorded in job revisions. A missing line amount or missing customer name or site returns `estimate_incomplete` (409). The estimate line and category ID `change-orders` is reserved.
