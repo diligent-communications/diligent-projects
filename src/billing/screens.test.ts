@@ -195,7 +195,10 @@ test('the Draw kind of the face has a job site block and the supporting packet (
 
 test('only the invoice splits mixed taxable rows and prints the tax legend', async () => {
   const { InvoiceFace, printableFromFrozen } = await load<FaceModule>('/src/billing/InvoiceFace.tsx');
-  const ctx = { actor: { kind: 'person' as const }, now: '2026-12-02T19:00:00.000Z', requestId: 'mixed-tax-print' };
+  const ctx = {
+    actor: { kind: 'person' as const }, now: '2026-12-02T19:00:00.000Z',
+    requestId: 'mixed-tax-print', chargeId: 'mixed-tax-print-charge',
+  };
   const drawId = 'mixed-tax';
   let book = applyDrawCommand(syntheticMixedTaxBook(), { type: 'create_draft', drawId }, ctx);
   for (const lineId of ['ln-foundation', 'ln-walls']) {
