@@ -1,5 +1,5 @@
 import { mergeDocumentSync } from './record-save.ts';
-import { adoptTabRecord, canonicalJson, documentFlagsForSnapshot, tabNoticeFor, withLocalSnapshot, type LocalRecord } from './revision.ts';
+import { adoptTabRecord, documentFlagsForSnapshot, sameJobSnapshot, tabNoticeFor, withLocalSnapshot, type LocalRecord } from './revision.ts';
 
 function sameTabProgress(current: LocalRecord, next: LocalRecord) {
   return Boolean(current.writerId)
@@ -84,7 +84,7 @@ export function reconcileSyncResult(current: LocalRecord, next: LocalRecord): Lo
   }
   const conflictArrived = next.conflict != null && current.conflict == null;
   const newerLocalEdit = current.localRevision > next.localRevision
-    && canonicalJson(current.snapshot) !== canonicalJson(next.snapshot);
+    && !sameJobSnapshot(current.snapshot, next.snapshot);
   if (conflictArrived && newerLocalEdit) {
     return {
       ...next,

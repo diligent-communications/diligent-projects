@@ -5,12 +5,125 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { deriveDraft, setManualCost, setQuantity, type EstimateTemplate } from '../src/estimate/model.ts';
-import { keepTabCopy, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
+import { deriveDraft, setManualCost, setQuantity, type EstimateDraft, type EstimateTemplate, type StructuredEstimate } from '../src/estimate/model.ts';
+import { keepTabCopy, readEstimateSnapshot, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
 import { createJobStore } from './job-store.ts';
 import { handleApi, loopbackRejection } from './local-api.ts';
 
 const templateOnDisk = JSON.parse(readFileSync(new URL('../src/estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate;
+
+function structuredDraft(jobId: string): StructuredEstimate {
+  return readEstimateSnapshot({ ...snapshot('Synthetic Customer'), jobId, draft: deriveDraft(templateOnDisk, jobId) }).draft!;
+}
+
+function flatDraft(draft: EstimateDraft) {
+  const { categories, items, lines, ...rest } = draft;
+  return { ...rest, lines: lines.map(({ itemId, ...line }) => line) };
+}
+
+test('structured shape refusals name the entry through each app save route and catalog estimate reads', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-estimate-structure-'));
+  const store = createJobStore(directory);
+  const server = createServer((request, response) => void handleApi(store, request, response));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const post = (path: string, body: unknown) => fetch(`http://127.0.0.1:${address.port}${path}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const current = snapshot('Synthetic Customer');
+  const jobId = current.jobId;
+  const draft = structuredDraft(jobId);
+  const [materials] = draft.lines;
+  const [framing] = draft.items;
+  const [rough] = draft.categories;
+  store.createJob(jobId, current);
+  const invalid: [EstimateDraft, RegExp][] = [
+    [{ ...draft, lines: [flatDraft(draft).lines[0]!, ...draft.lines.slice(1)] }, /line materials needs a saved item/],
+    [{ ...draft, items: [{ ...framing!, categoryId: 'missing-category' }, ...draft.items.slice(1)] }, /item framing needs a saved category/],
+    [{ ...draft, lines: [{ ...materials!, categoryId: 'flooring' }, ...draft.lines.slice(1)] }, /line materials category must match item framing/],
+    [{ ...draft, categories: [...draft.categories, rough!] }, /category rough-carpentry is listed twice/],
+    [{ ...draft, items: [...draft.items, framing!] }, /item framing is listed twice/],
+    [{ ...draft, lines: [...draft.lines, materials!] }, /line materials is listed twice/],
+    [{ ...draft, items: undefined }, /requires both categories and items/],
+    [{ ...flatDraft(draft), lines: draft.lines }, /line materials has an itemId without categories and items/],
+    [{ ...draft, items: [...draft.items, { ...framing!, itemId: '.bad' }] }, /item at entry 3 needs a valid itemId/],
+    [{ ...draft, categories: [...draft.categories, { ...rough!, categoryId: 'a'.repeat(82) }] }, /category at entry 3 needs a valid categoryId/],
+    [{ ...draft, lines: [{ ...materials!, lineId: 'a?bad' }, ...draft.lines.slice(1)] }, /line at entry 1 needs a valid lineId/],
+    [{ ...draft, categories: [{ ...rough!, name: '' }, ...draft.categories.slice(1)] }, /category rough-carpentry name/],
+    [{ ...draft, items: [{ ...framing!, name: 'a'.repeat(501) }, ...draft.items.slice(1)] }, /item framing name/],
+    [{ ...draft, items: [{ ...framing!, code: '0'.repeat(21) }, ...draft.items.slice(1)] }, /item framing code/],
+  ];
+  for (const [index, [invalidDraft, reason]] of invalid.entries()) {
+    const invalidId = `SYN-INVALID-${index}`;
+    const incoming = { ...current, draft: invalidDraft };
+    const separate = { ...incoming, jobId: invalidId, draft: { ...invalidDraft, jobId: invalidId } };
+    const create = await post('/api/jobs', { jobId: invalidId, snapshot: separate });
+    const save = await post(`/api/jobs/${jobId}/draft`, { opId: `bad-${index}`, baseRevision: 1, snapshot: incoming });
+    for (const result of [create, save]) {
+      assert.equal(result.status, 400);
+      const body = await result.json() as { error: string; reason: string };
+      assert.equal(body.error, 'invalid_snapshot');
+      assert.match(body.reason, reason);
+    }
+    assert.equal(store.readJob(invalidId), null);
+    store.createJob(invalidId, JSON.parse(JSON.stringify(separate)) as JobSnapshot);
+    for (const [operation, extra] of [
+      ['estimate.read', {}],
+      ['estimate.set_quantity', { baseRevision: 1, requestId: 'bad-edit', lineId: 'materials', quantity: 1 }],
+    ] as const) {
+      const result = await post(`/api/operations/${operation}`, { input: { jobId: invalidId, ...extra }, actor: { kind: 'agent' } });
+      assert.equal(result.status, 400);
+      const body = await result.json() as { error: { message: string } };
+      assert.match(body.error.message, reason);
+    }
+    assert.equal(store.readJob(invalidId)?.revision, 1);
+  }
+  assert.deepEqual(store.readJob(jobId)?.snapshot, current);
+
+  const large = { ...draft, items: [...draft.items, ...Array.from({ length: 950 }, (_, index) => ({
+    itemId: `extra-${index}`, categoryId: rough!.categoryId, name: 'a'.repeat(500), code: '0'.repeat(20),
+  }))] };
+  const oversized = await post(`/api/jobs/${jobId}/draft`, { opId: 'too-big', baseRevision: 1, snapshot: { ...current, draft: large } });
+  assert.equal((await oversized.json() as { error: string }).error, 'job_too_large');
+  assert.equal(store.readJob(jobId)?.revision, 1);
+});
+
+test('a structured app save upgrades a flat job and a flat tab cannot overwrite the saved items', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-estimate-upgrade-'));
+  const store = createJobStore(directory);
+  const server = createServer((request, response) => void handleApi(store, request, response));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const current = snapshot('Synthetic Customer');
+  const draft = structuredDraft(current.jobId);
+  const flat = { ...current, draft: flatDraft(draft) };
+  store.createJob(current.jobId, flat);
+  const save = (opId: string, baseRevision: number, snapshot: JobSnapshot) =>
+    fetch(`http://127.0.0.1:${address.port}/api/jobs/${current.jobId}/draft`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ opId, baseRevision, snapshot }),
+    });
+  const item = { itemId: `materials${'x'.repeat(72)}`, categoryId: 'rough-carpentry', name: 'Empty item', code: '' };
+  const next = { ...current, draft: { ...draft, items: [...draft.items, item] } };
+  assert.equal(item.itemId.length, 81);
+  assert.equal((await save('structured', 1, next)).status, 200);
+  const refused = await save('old-tab', 2, flat);
+  assert.equal(refused.status, 400);
+  assert.equal((await refused.json() as { reason: string }).reason, 'this estimate has items; reload the app');
+  assert.deepEqual(store.readJob(current.jobId)?.snapshot, next);
+  assert.deepEqual(store.readRevision(current.jobId, 1)?.snapshot, flat);
+});
 
 function snapshot(customerName: string): JobSnapshot {
   return {
@@ -47,6 +160,7 @@ test('the app sync route locks estimate prices and line identity, while a rename
   const { jobId } = original;
   const draft = setQuantity(deriveDraft(templateOnDisk, jobId), 'exterior-doors', 2);
   original.draft = draft;
+  const { categories, items } = readEstimateSnapshot(original).draft!;
   const sync = (opId: string, updated: typeof draft, baseRevision = 1) =>
     post(`/api/jobs/${jobId}/draft`, { opId, baseRevision, snapshot: { ...original, draft: updated } });
   try {
@@ -58,21 +172,54 @@ test('the app sync route locks estimate prices and line identity, while a rename
       setManualCost(draft, 'materials', 500),
       { ...draft, lines: draft.lines.slice(1) },
       { ...draft, lines: draft.lines.map((line) => ({ ...line, unitCostCents: line.unitCostCents + 1 })) },
+      { ...draft, categories: categories.map((category) => ({ ...category, code: '' })) },
+      { ...draft, categories: [...categories].reverse() },
+      { ...draft, items: items.map((item) => ({ ...item, code: '' })) },
+      { ...draft, items: [...items].reverse() },
+      { ...draft, items: [...items, { ...items[0]!, itemId: 'alternate' }], lines: draft.lines.map((line, index) => index === 0 ? { ...line, itemId: 'alternate' } : line) },
+      {
+        ...draft,
+        categories: categories.map((category) => category.categoryId === 'rough-carpentry' ? { ...category, categoryId: 'rough' } : category),
+        items: items.map((item) => item.categoryId === 'rough-carpentry' ? { ...item, categoryId: 'rough' } : item),
+        lines: draft.lines.map((line) => line.categoryId === 'rough-carpentry' ? { ...line, categoryId: 'rough' } : line),
+      },
+      {
+        ...draft,
+        items: items.map((item) => item.itemId === 'framing' ? { ...item, itemId: 'framing-2' } : item),
+        lines: draft.lines.map((line) => line.itemId === 'framing' ? { ...line, itemId: 'framing-2' } : line),
+      },
+      {
+        ...draft,
+        items: items.map((item) => item.itemId === 'framing' ? { ...item, categoryId: 'flooring' } : item),
+        lines: draft.lines.map((line) => line.itemId === 'framing' ? { ...line, categoryId: 'flooring' } : line),
+      },
     ]) {
       const response = await sync('locked-edit', updated);
       assert.equal(response.status, 409);
       assert.equal((await response.json()).code, 'estimate_locked');
     }
     assert.equal(store.readJob(jobId)?.revision, 1);
-    const renamed = { ...draft, lines: draft.lines.map((line) => line.lineId === 'materials' ? { ...line, name: 'Framing materials' } : line) };
+    const renamed = {
+      ...draft,
+      categories: categories.map((category) => category.categoryId === 'rough-carpentry' ? { ...category, name: 'Carpentry' } : category),
+      items: items.map((item) => item.itemId === 'framing' ? { ...item, name: 'Frame' } : item),
+      lines: draft.lines.map((line) => line.lineId === 'materials' ? { ...line, name: 'Framing materials' } : line),
+    };
     assert.equal((await sync('rename-app', renamed)).status, 200);
     assert.equal(store.readRevision(jobId, 1)?.snapshot.draft?.lines[0]?.name, 'Materials');
     assert.equal(store.readRevision(jobId, 2)?.snapshot.draft?.lines[0]?.name, 'Framing materials');
+    assert.equal(store.readRevision(jobId, 2)?.snapshot.draft?.categories?.[0]?.name, 'Carpentry');
+    assert.equal(store.readRevision(jobId, 2)?.snapshot.draft?.items?.[0]?.name, 'Frame');
     assert.equal(store.readRevision(jobId, 2)?.entry?.actor?.kind, 'person');
     assert.equal((await operation('estimate.unlock', { requestId: 'unlock-app', baseRevision: 1, reason: 'Synthetic edit' })).status, 200);
     assert.equal((await sync('edit-app', setQuantity(renamed, 'exterior-doors', 3), 2)).status, 200);
     for (const field of ['lineId', 'categoryId'] as const) {
-      const updated = { ...renamed, lines: renamed.lines.map((line, index) => index === 0 ? { ...line, [field]: 'change-orders' } : line) };
+      const updated = {
+        ...renamed,
+        categories: field === 'categoryId' ? renamed.categories.map((category, index) => index === 0 ? { ...category, categoryId: 'change-orders' } : category) : renamed.categories,
+        items: field === 'categoryId' ? renamed.items.map((item, index) => index === 0 ? { ...item, categoryId: 'change-orders' } : item) : renamed.items,
+        lines: renamed.lines.map((line, index) => index === 0 ? { ...line, [field]: 'change-orders' } : line),
+      };
       assert.equal((await sync(`reserve-${field}`, updated, store.readJob(jobId)!.revision)).status, 200);
       const refused = await operation('estimate.accept', { requestId: 'reject-reserved' });
       assert.equal(refused.status, 422);
@@ -380,7 +527,7 @@ test('document media types are legal headers on upload, a stored illegal one is 
     assert.equal(Buffer.from(await download.arrayBuffer()).toString(), 'plan');
 
     // A job re-created after the API lost its data keeps the estimate it carries, even one from an older template.
-    const lines = deriveDraft(templateOnDisk, 'SYN-JOB-LOST').lines.slice(0, -1).map((line, index) => ({
+    const lines = deriveDraft(templateOnDisk, 'SYN-JOB-LOST').lines.slice(0, -1).map(({ itemId, ...line }, index) => ({
       ...line,
       quantity: line.quantity ?? 1,
       ...(index === 0 ? { unitCostCents: line.unitCostCents + 99, markupBps: line.markupBps + 50, note: 'Older template note' } : {}),
@@ -392,9 +539,10 @@ test('document media types are legal headers on upload, a stored illegal one is 
     };
     const recreated = await post('/api/jobs', { jobId: 'SYN-JOB-LOST', snapshot: lost });
     assert.equal(recreated.status, 200, JSON.stringify(recreated.body));
-    assert.deepEqual(store.readJob('SYN-JOB-LOST')?.snapshot.draft, lost.draft);
+    const upgraded = readEstimateSnapshot(lost);
+    assert.deepEqual(store.readJob('SYN-JOB-LOST')?.snapshot.draft, upgraded.draft);
     // Its next sync is checked against that saved estimate.
-    const synced = await post('/api/jobs/SYN-JOB-LOST/draft', { opId: 'op-phone', baseRevision: 1, snapshot: { ...lost, customerPhone: '555-0100' } });
+    const synced = await post('/api/jobs/SYN-JOB-LOST/draft', { opId: 'op-phone', baseRevision: 1, snapshot: { ...upgraded, customerPhone: '555-0100' } });
     assert.equal(synced.status, 200);
 
     // A sync cannot remove a saved estimate: draft null over a saved draft is refused and nothing changes.
@@ -403,14 +551,14 @@ test('document media types are legal headers on upload, a stored illegal one is 
     assert.equal(removed.body.error, 'invalid_snapshot');
     assert.match(String(removed.body.reason), /cannot remove the saved estimate/);
     assert.equal(store.readJob('SYN-JOB-LOST')?.revision, 2);
-    assert.deepEqual(store.readJob('SYN-JOB-LOST')?.snapshot.draft, lost.draft);
+    assert.deepEqual(store.readJob('SYN-JOB-LOST')?.snapshot.draft, upgraded.draft);
 
     // The customer name and site address may be cleared after the estimate is started (job.update_details and the
     // sync write allow it), so re-creating such a job carries its estimate rather than answering details_required.
     const cleared: JobSnapshot = { ...lost, jobId: 'SYN-JOB-LOST-CLEARED', customerName: '', siteLabel: '', draft: { ...lost.draft!, jobId: 'SYN-JOB-LOST-CLEARED' } };
     const recreatedCleared = await post('/api/jobs', { jobId: 'SYN-JOB-LOST-CLEARED', snapshot: cleared });
     assert.equal(recreatedCleared.status, 200, JSON.stringify(recreatedCleared.body));
-    assert.deepEqual(store.readJob('SYN-JOB-LOST-CLEARED')?.snapshot, cleared);
+    assert.deepEqual(store.readJob('SYN-JOB-LOST-CLEARED')?.snapshot, readEstimateSnapshot(cleared));
   } finally {
     server.close();
     rmSync(directory, { recursive: true, force: true });

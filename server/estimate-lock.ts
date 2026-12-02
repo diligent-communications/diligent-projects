@@ -1,6 +1,6 @@
 import type { EstimateLockEvent } from '../src/draws/model.ts';
-import { projectLine, type EstimateDraft } from '../src/estimate/model.ts';
-import { canonicalJson, type JobSnapshot } from '../src/jobs/revision.ts';
+import { projectLine, type StructuredEstimate } from '../src/estimate/model.ts';
+import { canonicalJson, readEstimateSnapshot, type JobSnapshot } from '../src/jobs/revision.ts';
 import { OperationFailure } from './catalog.ts';
 import { drawsStoreFor, revisionBook, type DrawsRecord } from './draws-store.ts';
 import type { JobStore, StoredJob } from './job-store.ts';
@@ -43,24 +43,33 @@ function isEstimateLocked(store: JobStore, jobId: string) {
 }
 
 function estimateLocked(): never {
-  throw new OperationFailure('estimate_locked', 'This estimate is accepted. Unlock it in Settings before changing amounts or proposal content.');
+  throw new OperationFailure('estimate_locked', 'This estimate is accepted. Unlock it in Settings before changing amounts, structure or proposal content.');
 }
 
 export function requireEstimateUnlocked(store: JobStore, jobId: string) {
   if (isEstimateLocked(store, jobId)) estimateLocked();
 }
 
-/** A name-only line edit can be saved while locked. Pricing inputs, line identities and proposal content are protected. */
+/** Names can change while locked. Structure, pricing inputs and proposal content are protected. */
 export function checkEstimateLock(store: JobStore, before: JobSnapshot, after: JobSnapshot) {
   const { draft } = before;
   if (!draft || draft === after.draft || !isEstimateLocked(store, before.jobId)) return;
-  if (!after.draft || canonicalJson(pricing(draft)) !== canonicalJson(pricing(after.draft))) {
+  const original = readEstimateSnapshot(before).draft!;
+  const updated = readEstimateSnapshot(after).draft;
+  if (!updated || canonicalJson(lockedFields(original)) !== canonicalJson(lockedFields(updated))) {
     estimateLocked();
   }
 }
 
-function pricing(draft: EstimateDraft) {
-  return [draft.templateId, draft.taxApplied, draft.proposal ?? null, draft.lines.map((line) => [
-    line.lineId, line.categoryId, line.unit, line.quantity, line.unitCostCents, line.markupBps, line.manualCostCents, line.link,
-  ])];
+function lockedFields(draft: StructuredEstimate) {
+  return [
+    draft.templateId,
+    draft.taxApplied,
+    draft.proposal ?? null,
+    draft.categories.map(({ categoryId, code }) => [categoryId, code]),
+    draft.items.map(({ itemId, categoryId, code }) => [itemId, categoryId, code]),
+    draft.lines.map((line) => [
+      line.lineId, line.categoryId, line.itemId, line.unit, line.quantity, line.unitCostCents, line.markupBps, line.manualCostCents, line.link,
+    ]),
+  ];
 }

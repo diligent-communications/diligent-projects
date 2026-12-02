@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { readEstimateLock, type EstimateLockStatus } from '../draws/http-transport';
 import { previewStatusText } from '../jobs/packet';
-import { canonicalJson, type LocalRecord } from '../jobs/revision';
+import { sameJobSnapshot, type LocalRecord } from '../jobs/revision';
 import { ViewHead } from '../shell/AppShell';
 import { ContractBar } from './ContractBar';
 import { PacketPreview, type PacketView } from './PacketPreview';
@@ -71,7 +71,7 @@ export function PreviewScreen({
   const packet = wrongPacket || (readFailed && pinned?.revision !== revision) ? null : pinned?.packet;
   const lockLabel = lock?.locked ? 'Accepted estimate'
     : lock ? lock.acceptedRevision === null ? 'Not accepted' : 'Unlocked working copy' : 'Acceptance status unavailable';
-  const laterEdits = !lock?.locked && pinned && canonicalJson(record.snapshot) !== canonicalJson(pinned.snapshot);
+  const laterEdits = !lock?.locked && pinned && !sameJobSnapshot(record.snapshot, pinned.snapshot);
   const digest = previewPacketDigest(packet);
   const paperStatus = view === 'contract' && digest ? `Accepted estimate · ${digest}`
     : view === 'contract' && lock?.locked === false ? 'Not accepted' : lockLabel;
