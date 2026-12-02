@@ -8,7 +8,7 @@ import { newRequestId } from '../draws/client.ts';
 import { acceptEstimate } from '../draws/http-transport.ts';
 import { formatMoney, parseMoney, type DrawBook, type DrawPricing } from '../draws/model.ts';
 
-type EstimateLineChoice = { lineId: string; name: string };
+type EstimateLineChoice = { lineId: string; name: string; itemId?: string };
 
 /** The Contingency text as cents, null for empty, or 'invalid'. */
 export function contingencyCents(text: string): number | null | 'invalid' {
@@ -23,11 +23,12 @@ export function contingencyCents(text: string): number | null | 'invalid' {
  * The header's Accept estimate button and its dialog. `blocked` says why the estimate cannot be accepted yet (unsaved
  * edits must reach the local API first); the button is off then, with the reason as its title.
  */
-export function AcceptEstimateAction({ jobId, blocked, estimateRevision, lines, existingBook, onAccepted }: {
+export function AcceptEstimateAction({ jobId, blocked, estimateRevision, lines, groupedItems = [], existingBook, onAccepted }: {
   jobId: string;
   blocked: string | null;
   estimateRevision: number | null;
   lines: readonly EstimateLineChoice[];
+  groupedItems?: readonly { itemId: string }[];
   existingBook?: DrawBook;
   onAccepted: () => void;
 }) {
@@ -50,12 +51,14 @@ export function AcceptEstimateAction({ jobId, blocked, estimateRevision, lines, 
   }, [open]);
 
   const cents = existingBook ? existingBook.contingency.fundedCents : contingencyCents(contingency);
-  const acceptedPricing = existingBook ? existingBook.pricing ?? 'fixed_price' : pricing;
+  const groupedIds = new Set(groupedItems.map((item) => item.itemId));
+  const eligibleLines = lines.filter((line) => line.itemId === undefined || !groupedIds.has(line.itemId));
+  const acceptedPricing = existingBook?.pricing ?? (existingBook || groupedIds.size ? 'fixed_price' : pricing);
   const pricingLabel = acceptedPricing === 'cost_plus' ? 'Cost-Plus' : 'Fixed-Price';
   const selectedLines = acceptedPricing === 'fixed_price'
     ? existingBook
       ? existingBook.lines.filter((line) => !line.changeOrderId && line.pricing === 'cost_plus').map((line) => ({ lineId: line.lineId, name: line.label }))
-      : lines.filter((line) => selected.includes(line.lineId))
+      : eligibleLines.filter((line) => selected.includes(line.lineId))
     : [];
   const costPlusLineIds = selectedLines.map((line) => line.lineId);
 
@@ -72,7 +75,7 @@ export function AcceptEstimateAction({ jobId, blocked, estimateRevision, lines, 
     if (busy || blocked !== null || cents === 'invalid' || estimateRevision === null) return;
     setBusy(true);
     setError(null);
-    const outcome = await acceptEstimate(jobId, requestId, cents, estimateRevision, existingBook ? undefined : { pricing, costPlusLineIds });
+    const outcome = await acceptEstimate(jobId, requestId, cents, estimateRevision, existingBook ? undefined : { pricing: acceptedPricing, costPlusLineIds });
     setBusy(false);
     if (outcome.ok) {
       setOpen(false);
@@ -107,12 +110,12 @@ export function AcceptEstimateAction({ jobId, blocked, estimateRevision, lines, 
               {existingBook ? <p>Pricing · {pricingLabel}</p> : (
                 <label className="helper-field">
                   Pricing
-                  <select value={pricing} onChange={(event) => {
+                  <select value={acceptedPricing} onChange={(event) => {
                     setPricing(event.target.value === 'cost_plus' ? 'cost_plus' : 'fixed_price');
                     setRequestId(newRequestId('accept'));
                   }}>
                     <option value="fixed_price">Fixed-Price</option>
-                    <option value="cost_plus">Cost-Plus</option>
+                    <option value="cost_plus" disabled={groupedIds.size > 0}>Cost-Plus</option>
                   </select>
                 </label>
               )}
@@ -125,10 +128,10 @@ export function AcceptEstimateAction({ jobId, blocked, estimateRevision, lines, 
                   }} placeholder="0.00" />
                 </label>
               )}
-              {acceptedPricing === 'fixed_price' && (!existingBook || selectedLines.length > 0) ? (
+              {acceptedPricing === 'fixed_price' && (existingBook ? selectedLines.length > 0 : eligibleLines.length > 0) ? (
                 <fieldset className="accept-line-choices">
                   <legend>Cost-Plus lines</legend>
-                  {(existingBook ? selectedLines : lines).map((line) => existingBook ? (
+                  {(existingBook ? selectedLines : eligibleLines).map((line) => existingBook ? (
                     <p key={line.lineId}>{line.name}</p>
                   ) : (
                     <label key={line.lineId} className="helper-check">

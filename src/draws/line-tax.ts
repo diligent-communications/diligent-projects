@@ -1,4 +1,4 @@
-import { DrawsError, checkedAdd, checkedSum, type DrawCharge, type DrawPacketSnapshot, type InvoiceCharge } from './model.ts';
+import { DrawsError, checkedAdd, checkedSum, type DrawCharge, type DrawLine, type DrawPacketSnapshot, type InvoiceCharge } from './model.ts';
 
 /** Round an exact ratio to a whole cent, with halves away from zero. */
 function roundRatio(numerator: bigint, denominator: bigint): number {
@@ -19,6 +19,21 @@ export function splitGrossCents(grossCents: number, rateBps: number) {
   return { netCents, taxCents: grossCents - netCents };
 }
 
+/** The taxable portion of this charge is the change in the cumulative allocation. */
+export function groupedTaxablePart(line: Pick<DrawLine, 'approvedCents' | 'group'>, priorCents: number, currentCents: number): number | undefined {
+  if (!line.group) return undefined;
+  const { taxableGrossCents } = line.group;
+  if (taxableGrossCents === 0) return 0;
+  if (taxableGrossCents === line.approvedCents) return currentCents;
+  const taxableAt = (gross: number) => roundRatio(BigInt(gross) * BigInt(taxableGrossCents), BigInt(line.approvedCents));
+  return taxableAt(checkedAdd(priorCents, currentCents)) - taxableAt(priorCents);
+}
+
+export function splitBilledGrossCents(grossCents: number, rateBps: number, taxableGrossCents: number) {
+  const { netCents: taxableNetCents, taxCents } = splitGrossCents(taxableGrossCents, rateBps);
+  return { netCents: grossCents - taxCents, taxableNetCents, taxCents };
+}
+
 /** Calculate a gross target from cost plus markup. A taxable target requires a chosen rate. */
 export function grossFromNetCents(netCents: number, taxable: boolean | null, rateBps: number | null): number | null {
   if (taxable === false || netCents === 0) return netCents;
@@ -26,7 +41,7 @@ export function grossFromNetCents(netCents: number, taxable: boolean | null, rat
   return checkedAdd(netCents, roundRatio(BigInt(netCents) * BigInt(rateBps), 10000n));
 }
 
-export type BilledRow = { kind: DrawCharge['kind']; grossCents: number; taxable: boolean | null };
+export type BilledRow = { kind: DrawCharge['kind']; grossCents: number; taxable: boolean | null; taxableGrossCents?: number };
 
 /** Split each billed row before grouping it into its existing invoice charge label. */
 export function splitDrawBilling(rows: readonly BilledRow[], rateBps: number | null) {
@@ -35,19 +50,22 @@ export function splitDrawBilling(rows: readonly BilledRow[], rateBps: number | n
   if (missingChoice || missingRate) return { missingChoice, missingRate, totals: null };
   const charges = new Map<string, InvoiceCharge>();
   let taxCents = 0;
+  let taxableCents = 0;
   for (const row of rows) {
     const taxable = row.taxable === true;
-    const split = taxable ? splitGrossCents(row.grossCents, rateBps!) : { netCents: row.grossCents, taxCents: 0 };
+    const split = taxable ? splitBilledGrossCents(row.grossCents, rateBps!, row.taxableGrossCents ?? row.grossCents)
+      : { netCents: row.grossCents, taxableNetCents: 0, taxCents: 0 };
     const key = `${row.kind}/${taxable}`;
     const saved = charges.get(key);
     charges.set(key, { kind: row.kind, taxable, amountCents: checkedAdd(saved?.amountCents ?? 0, split.netCents) });
     taxCents = checkedAdd(taxCents, split.taxCents);
+    taxableCents = checkedAdd(taxableCents, split.taxableNetCents);
   }
   const lines = [...charges.values()];
   return { missingChoice, missingRate, totals: {
     lines,
     subtotalCents: checkedSum(lines.map((line) => line.amountCents)),
-    taxableCents: checkedSum(lines.filter((line) => line.taxable).map((line) => line.amountCents)),
+    taxableCents,
     taxCents,
   } };
 }

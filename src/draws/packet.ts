@@ -1,4 +1,5 @@
 import {
+  attributedDrawLine,
   contingencyCents,
   contingencyLedger,
   drawTotals,
@@ -11,7 +12,7 @@ import {
   priorBilledCents,
   recordedCostCents,
 } from './engine.ts';
-import { splitGrossCents } from './line-tax.ts';
+import { groupedTaxablePart, splitBilledGrossCents } from './line-tax.ts';
 import {
   checkedAdd, checkedSum, checkIssueDate, drawItemFields, DrawsError, formatMoney, localBusinessDate,
   type Actor, type DrawBook, type DrawInvoiceLine, type DrawPacketSnapshot, type DrawPacketVersion, type PacketChangeOrder, type PacketCost,
@@ -189,17 +190,24 @@ export function packetChangeOrderLabel(order: Pick<PacketChangeOrder, 'number' |
 }
 
 function invoiceLinesForPacket(packet: Pick<DrawPacketView, 'groups' | 'contingency' | 'taxRateBps'> &
-    Pick<PacketVersion2, 'costPlus' | 'changeOrders'>): DrawInvoiceLine[] {
+    Pick<PacketVersion2, 'costPlus' | 'changeOrders'>, book: DrawBook): DrawInvoiceLine[] {
   const { groups, costPlus, changeOrders, contingency, taxRateBps } = packet;
+  const groupedRows = new Map(book.lines.filter((line) => line.group).map((line) => [line.lineId, line]));
   const rows = [
-    ...groups.flatMap((group) => group.lines.map((line) => ({ ...line, description: line.label }))),
+    ...groups.flatMap((group) => group.lines.map((line) => {
+      const source = groupedRows.get(line.lineId);
+      return { ...line, description: line.label, taxableGross: source ? groupedTaxablePart(source, line.priorCents, line.currentCents) : undefined };
+    })),
     ...(costPlus ?? []).map((line) => ({ ...line, description: line.label })),
     ...changeOrders.map((order) => ({ ...order, lineId: order.changeOrderId, description: packetChangeOrderLabel(order) })),
     ...contingency.rows.map((row) => ({ ...row, lineId: `contingency:${row.rowId}`, currentCents: row.amountCents })),
   ];
-  return rows.filter((row) => row.currentCents > 0).map(({ lineId, description, currentCents, taxable }) => taxable
-    ? { lineId, description, amountCents: splitGrossCents(currentCents, taxRateBps!).netCents, taxable: true }
-    : { lineId, description, amountCents: currentCents });
+  return rows.filter((row) => row.currentCents > 0).map((row) => {
+    const { lineId, description, currentCents, taxable } = row;
+    if (!taxable) return { lineId, description, amountCents: currentCents };
+    const taxableGross = 'taxableGross' in row ? row.taxableGross ?? currentCents : currentCents;
+    return { lineId, description, amountCents: splitBilledGrossCents(currentCents, taxRateBps!, taxableGross).netCents, taxable: true };
+  });
 }
 
 function finalBilling(approvedCents: number, billedCents: number): FinalBilling {
@@ -339,7 +347,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
         description: row.description,
         amountCents: row.amountCents,
         attributedLineId: row.attributedLineId,
-        attributedLabel: row.attributedLineId ? (book.lines.find((line) => line.lineId === row.attributedLineId)?.label ?? null) : null,
+        attributedLabel: row.attributedLineId ? attributedDrawLine(book, row.attributedLineId)?.label ?? null : null,
         costCode: row.costCode,
       })),
     },
@@ -359,7 +367,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
       balanceCents: contractCents - contractBilledCents,
     },
   };
-  if (totals.invoiceCharges) packet.invoiceLines = invoiceLinesForPacket(packet);
+  if (totals.invoiceCharges) packet.invoiceLines = invoiceLinesForPacket(packet, book);
   return packet;
 }
 

@@ -1,4 +1,4 @@
-import { entryCents, findLine, lineCeilingCents, priorBilledCents, requireId } from './engine.ts';
+import { attributedDrawLine, entryCents, findLine, lineCeilingCents, priorBilledCents, requireId } from './engine.ts';
 import {
   changeOrdersCategoryId,
   checkedAdd,
@@ -55,8 +55,8 @@ function editDraft(book: DrawBook, changes: ChangeOrderChanges, draft?: ChangeOr
   const attribution = changes.attributedLineId === undefined ? draft?.attributedLineId ?? null : changes.attributedLineId;
   const attributedLineId = attribution === null ? null : requireId(attribution);
   if (attributedLineId !== null && changes.attributedLineId !== undefined) {
-    const line = findLine(book, attributedLineId);
-    if (line.changeOrderId) throw new DrawsError('unknown_line', { lineId: attributedLineId });
+    const line = attributedDrawLine(book, attributedLineId);
+    if (!line || line.changeOrderId) throw new DrawsError('unknown_line', { lineId: attributedLineId });
   }
   const costCode = changes.costCode === undefined ? draft?.costCode ?? null : changes.costCode;
   if (costCode !== null && (typeof costCode !== 'string' || costCode.length > maxCostCodeLength)) throw new DrawsError('cost_code_invalid');

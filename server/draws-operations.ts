@@ -19,12 +19,12 @@ import { wordingField } from '../src/billing/wording-fields.ts';
 import { applyDrawCommand, drawCommandTypes, parseDrawCommand, type DrawCommand, type DrawCommandType } from '../src/draws/commands.ts';
 import { findChangeOrder, readChangeOrders } from '../src/draws/change-orders.ts';
 import { acceptedDrawTaxRate, assertBookComputable, bookLineTaxChoices, contingencyLedger, costPlusEntries, drawHelperRows, drawTotals, entryCents, findDraw, issueBlockers, parseNewBook } from '../src/draws/engine.ts';
-import { changeOrdersCategoryId, drawItemFields, DrawsError, drawsIdPattern, formatMoney, isDrawsId, localBusinessDate, maxBillDocumentBytes, maxLineNoteLength, messageForCode, type Actor, type BillDocument, type DrawBook, type DrawPricing } from '../src/draws/model.ts';
+import { changeOrdersCategoryId, drawItemFields, DrawsError, drawsIdPattern, formatMoney, isDrawsId, localBusinessDate, maxBillDocumentBytes, maxLineNoteLength, messageForCode, type Actor, type BillDocument, type DrawBook, type DrawGroup, type DrawPricing } from '../src/draws/model.ts';
 import { buildDraftPacketPreview, reprintPacket, sha256Hex, sha256HexBytes } from '../src/draws/packet.ts';
 import { drawJobSummary, lineFinish, wholeJobFigures } from '../src/draws/sheet-figures.ts';
 import { lookupBills, preflightBill, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
-import { effectiveMarkup, formatCents, maxUnlockReasonLength, projectLine, readEstimateDraft } from '../src/estimate/model.ts';
-import { buildPacket, estimatePacketDigest, type Packet } from '../src/jobs/packet.ts';
+import { effectiveMarkup, formatCents, groupedEstimateAmounts, maxUnlockReasonLength, projectLine, readEstimateDraft } from '../src/estimate/model.ts';
+import { buildPacket, estimatePacketDigest, groupedEstimateEntries, type Packet } from '../src/jobs/packet.ts';
 import {
   OperationFailure,
   historyView,
@@ -95,6 +95,7 @@ const drawsRefusals: Record<string, number> = {
   estimate_line_billed: 409,
   estimate_line_in_use: 409,
   estimate_pricing_fixed: 409,
+  grouped_item_cost_plus: 409,
   unknown_customer: 404,
   invoice_not_void: 409,
   later_draw_issued: 409,
@@ -722,8 +723,8 @@ function freezeAcceptedEstimatePacket(job: StoredJob, book: DrawBook, settings: 
 }
 
 /**
- * Build the Draw book from a job's estimate: one Draw line per estimate line, in estimate order, with the line's
- * total as its approved amount and the estimate markup as its starting Draw markup. Cost to date
+ * Build the Draw book in estimate order, with one row per billable line or grouped item.
+ * The estimate total for that row is its approved amount. Cost to date
  * starts empty: estimate cost is a price basis, not a recorded cost.
  * Every line must have a calculated charge; a missing quantity is refused, never billed as $0.
  */
@@ -750,6 +751,9 @@ function bookFromEstimate(job: StoredJob, contingencyCents: number | null, prici
   const estimateCategories = new Map(draft.categories.map((category) => [category.categoryId, category]));
   const estimateItems = new Map(draft.items.map((item) => [item.itemId, item]));
   const itemsByLine = new Map(draft.lines.map((line) => [line.lineId, estimateItems.get(line.itemId)]));
+  const groups = groupedEstimateEntries(draft);
+  const groupFields = new Map<string, DrawGroup>();
+  const prices = new Map<string, number>();
   const categoryIds = [...new Set(draft.lines.map((line) => line.categoryId))];
   if (categoryIds.includes(changeOrdersCategoryId) || draft.lines.some((line) => line.lineId === changeOrdersCategoryId)) {
     throw new DrawsRefusal('estimate_reserved_id');
@@ -758,6 +762,40 @@ function bookFromEstimate(job: StoredJob, contingencyCents: number | null, prici
   for (const lineId of costPlusIds) {
     if (!estimateIds.has(lineId)) throw new DrawsRefusal('unknown_line', undefined, { lineId });
   }
+  for (const { item, id, children } of groups.values()) {
+    if (pricing === 'cost_plus' || children.some((child) => costPlusIds.has(child.lineId))) {
+      throw new DrawsRefusal('grouped_item_cost_plus', `${item.name} cannot be grouped on Cost-Plus terms.`, { itemId: item.itemId });
+    }
+    if (estimateIds.has(id)) throw new DrawsRefusal('estimate_reserved_id', `${item.name} has an ID reserved for its grouped Draw row.`, { itemId: item.itemId });
+  }
+  const billableRows = projected.flatMap(({ line, amounts }) => {
+    const { categoryId } = line;
+    const common = { categoryId, manualCostCents: null, overrideCostCents: null, done: false };
+    const group = groups.get(line.itemId);
+    if (group) {
+      const { id, item, children } = group;
+      if (prices.has(id)) return [];
+      const groupAmounts = groupedEstimateAmounts(draft, children);
+      prices.set(id, groupAmounts.afterMarkupCents!);
+      itemsByLine.set(id, item);
+      groupFields.set(id, {
+        taxableGrossCents: groupAmounts.taxableGrossCents!,
+        children: children.map((child) => ({
+          lineId: child.lineId, name: child.name, costCents: projectLine(child, draft.defaultMarkupBps).usedCostCents!,
+        })),
+      });
+      return [{
+        ...common, lineId: id, label: item.name, pricing: 'fixed_price' as DrawPricing, costCode: item.code || null,
+        taxable: groupAmounts.taxableGrossCents! > 0, approvedCents: groupAmounts.totalCents!, markupBps: draft.defaultMarkupBps,
+      }];
+    }
+    prices.set(line.lineId, amounts.chargeBeforeTaxCents!);
+    return [{
+      ...common, lineId: line.lineId, label: line.name, pricing: costPlusIds.has(line.lineId) ? 'cost_plus' as const : pricing,
+      costCode: itemsByLine.get(line.lineId)?.code || null, taxable: line.taxable, approvedCents: amounts.totalCents!,
+      markupBps: effectiveMarkup(line, draft.defaultMarkupBps),
+    }];
+  });
   const book = parseNewBook({
     jobId,
     pricing,
@@ -766,19 +804,7 @@ function bookFromEstimate(job: StoredJob, contingencyCents: number | null, prici
     customerLabel,
     jobLabel,
     categories: categoryIds.map((categoryId) => ({ categoryId, name: estimateCategories.get(categoryId)?.name ?? categoryId })),
-    lines: projected.map(({ line, amounts }) => ({
-      lineId: line.lineId,
-      taxable: line.taxable,
-      pricing: costPlusIds.has(line.lineId) ? 'cost_plus' : pricing,
-      categoryId: line.categoryId,
-      label: line.name,
-      approvedCents: amounts.totalCents as number,
-      markupBps: effectiveMarkup(line, draft.defaultMarkupBps),
-      manualCostCents: null,
-      overrideCostCents: null,
-      done: false,
-      costCode: itemsByLine.get(line.lineId)?.code || null,
-    })),
+    lines: billableRows,
     contingency: { label: 'Contingency', fundedCents: contingencyCents },
     draws: [],
     bills: [],
@@ -792,9 +818,10 @@ function bookFromEstimate(job: StoredJob, contingencyCents: number | null, prici
     }),
     lines: book.lines.map((line) => {
       const item = itemsByLine.get(line.lineId);
-      return item ? { ...line, itemId: item.itemId, itemCode: item.code, itemName: item.name } : line;
+      const group = groupFields.get(line.lineId);
+      return item ? { ...line, itemId: item.itemId, itemCode: item.code, itemName: item.name, ...(group ? { group } : {}) } : line;
     }),
-    prices: new Map(projected.map(({ line, amounts }) => [line.lineId, amounts.chargeBeforeTaxCents as number])),
+    prices,
   };
 }
 
@@ -823,6 +850,7 @@ function mergeAcceptedBook(
 ): DrawBook {
   const current = existing.book;
   const incoming = new Map(accepted.lines.map((line) => [line.lineId, line]));
+  const groupedChildren = new Set(accepted.lines.flatMap((line) => line.group?.children.map((child) => child.lineId) ?? []));
   for (const order of current.changeOrders ?? []) {
     if (incoming.has(order.changeOrderId)) {
       throw new DrawsRefusal('estimate_line_in_use', 'An estimate line uses a change order ID. Give the estimate line a different ID.', { lineId: order.changeOrderId });
@@ -845,19 +873,25 @@ function mergeAcceptedBook(
     }
     const oldPrice = priorPrices.get(line.lineId) ?? (current.amountsIncludeTax ? null : line.approvedCents);
     const samePrice = Boolean(accepted.amountsIncludeTax && next && oldPrice === prices.get(line.lineId));
+    if (billed.has(line.lineId) && line.group && (next?.approvedCents !== line.approvedCents
+        || next.group?.taxableGrossCents !== line.group.taxableGrossCents
+        || (line.group.taxableGrossCents > 0 && accepted.taxRateBps !== current.taxRateBps))) {
+      throw new DrawsRefusal('estimate_line_billed', `${line.label} already has billing. Keep its accepted total and tax terms before accepting again.`, { lineId: line.lineId });
+    }
     if (billed.has(line.lineId) && next?.approvedCents !== line.approvedCents && !samePrice) {
       throw new DrawsRefusal('estimate_line_billed', `${line.label} already has billing. Keep its approved amount at ${formatMoney(line.approvedCents)} before accepting again.`, { lineId: line.lineId, approvedCents: line.approvedCents });
     }
     if (!next && (
       current.bills.some((bill) => bill.attachedLineId === line.lineId) ||
-      current.draws.some((draw) => draw.entries.some((entry) => entry.lineId === line.lineId) || draw.contingencyRows.some((row) => row.attributedLineId === line.lineId))
+      current.draws.some((draw) => draw.entries.some((entry) => entry.lineId === line.lineId) ||
+        (!groupedChildren.has(line.lineId) && draw.contingencyRows.some((row) => row.attributedLineId === line.lineId)))
     )) {
       throw new DrawsRefusal('estimate_line_in_use', `${line.label} is used in the Draw book. Keep it on the estimate before accepting again.`, { lineId: line.lineId });
     }
     if (!next) return [];
     const label = next.label === previousNames.get(line.lineId) ? line.label : next.label;
     const markupBps = line.pricing === 'cost_plus' ? next.markupBps : line.markupBps;
-    return [{ ...line, ...drawItemFields(next), label, categoryId: next.categoryId, approvedCents: next.approvedCents, costCode: next.costCode, taxable: next.taxable, markupBps }];
+    return [{ ...line, ...drawItemFields(next), ...(next.group ? { group: next.group } : {}), label, categoryId: next.categoryId, approvedCents: next.approvedCents, costCode: next.costCode, taxable: next.taxable, markupBps }];
   });
   const knownCategories = new Set(current.categories.map((category) => category.categoryId));
   const acceptedCategories = new Map(accepted.categories.map((category) => [category.categoryId, category]));
@@ -922,6 +956,10 @@ const acceptEstimate: OperationDefinition = {
       const priorPrices = new Map(previousDraft?.lines.map((line) => [
         line.lineId, projectLine(line, previousDraft.defaultMarkupBps).chargeBeforeTaxCents,
       ]));
+      if (previousDraft) for (const { id, item, children } of groupedEstimateEntries(previousDraft).values()) {
+        previousNames.set(id, item.name);
+        priorPrices.set(id, groupedEstimateAmounts(previousDraft, children).afterMarkupCents);
+      }
       const book = existing && current ? mergeAcceptedBook({ ...existing, book: current }, proposed, previousNames, prices, priorPrices) : proposed;
       const acceptedAt = request.meta.at;
       const acceptance = { kind: 'accepted' as const, estimateRevision: job.revision, actor: context.actor, at: acceptedAt };
@@ -1144,7 +1182,7 @@ export const drawsOperations: readonly OperationDefinition[] = [
   readOperation(
     'draws.get_draw',
     'Read one Draw',
-    'Read one Draw with accepted item details when saved, Note, Final and Difference on each Draw Helper row, whole-job Approved, Final, Difference and Left, the Draw totals, counted Cost-Plus costs and prices, anything blocking issue, its invoice lines (including the draft preview when tax facts are complete), invoice status and the invoices of earlier issues voided before a reopen.',
+    'Read one Draw with accepted item details, including grouped rows with approved cents and taxable gross cents, Note, Final and Difference on each Draw Helper row, whole-job figures, Draw totals, Cost-Plus costs and prices, issue blockers, invoice lines and status, and invoices voided before a reopen.',
     'Draws sheet and the Draw Helper pane',
     { drawId: drawIdField },
     (record, input, context) => {
