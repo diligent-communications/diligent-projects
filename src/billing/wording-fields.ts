@@ -1,5 +1,6 @@
 /** `{name}` in wording. The name may be empty. A newline or a nested brace is not a token. */
 export const wordingField = /\{([^{}\r\n]*)\}/g;
+export const sampleWordingNotice = 'SAMPLE WORDING. NOT FOR USE.';
 
 export type WordingFieldRefusal = { code: string; field: string };
 

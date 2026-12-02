@@ -22,7 +22,10 @@ export type Fetcher = typeof fetch;
 const unreachable = 'The local API did not answer. Nothing was confirmed as saved.';
 
 export async function callBillingOperation(name: string, input: Record<string, unknown>, fetcher: Fetcher = (...args) => fetch(...args)): Promise<BillingAnswer> {
-  const operation = `billing.${name}`;
+  return callOperation(`billing.${name}`, input, fetcher);
+}
+
+async function callOperation(operation: string, input: Record<string, unknown>, fetcher: Fetcher): Promise<BillingAnswer> {
   try {
     const response = await fetcher(`/api/operations/${operation}`, {
       method: 'POST',
@@ -97,6 +100,10 @@ export async function readBilling<T>(name: string, input: Record<string, unknown
   return readOutcome<T>(await callBillingOperation(name, input, fetcher));
 }
 
+export async function readDocuments<T>(name: string, input: Record<string, unknown> = {}, fetcher: Fetcher = (...args) => fetch(...args)): Promise<ReadOutcome<T>> {
+  return readOutcome<T>(await callOperation(`documents.${name}`, input, fetcher));
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Writes
 
@@ -128,11 +135,19 @@ export function newRequestId(prefix = 'app'): string {
  * the first one instead of applying it twice (an issue gets the same number). Any definite answer forgets it.
  */
 export function createBillingWriter(fetcher?: Fetcher) {
+  return createWriter('billing', fetcher);
+}
+
+export function createDocumentsWriter(fetcher?: Fetcher) {
+  return createWriter('documents', fetcher);
+}
+
+function createWriter(workflow: 'billing' | 'documents', fetcher: Fetcher = (...args) => fetch(...args)) {
   const unconfirmed = new Map<string, string>();
   return async function send<T>(name: string, input: Record<string, unknown>): Promise<WriteOutcome<T>> {
     const key = `${name}:${JSON.stringify(input)}`;
     const requestId = unconfirmed.get(key) ?? newRequestId(name.replace(/_/g, '-'));
-    const outcome = writeOutcome<T>(await callBillingOperation(name, { ...input, requestId }, fetcher));
+    const outcome = writeOutcome<T>(await callOperation(`${workflow}.${name}`, { ...input, requestId }, fetcher));
     if (!outcome.ok && outcome.kind === 'unconfirmed') unconfirmed.set(key, requestId);
     else unconfirmed.delete(key);
     return outcome;

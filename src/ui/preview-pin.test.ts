@@ -6,10 +6,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { deriveDraft, freezeTemplate, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
+import { normalizeRecord } from '../jobs/browser-store.ts';
 import { createMemoryStore } from '../jobs/memory-store.ts';
-import { buildPacket, pinSavedRevision, type Packet } from '../jobs/packet.ts';
+import { buildPacket, pinSavedRevision, previewStatusText, type Packet } from '../jobs/packet.ts';
 import { recordAfterApiRefresh } from '../jobs/reconcile.ts';
-import type { JobSnapshot, LocalRecord } from '../jobs/revision.ts';
+import { adoptOrConflict, readEstimateSnapshot, snapshotDifferences, type JobSnapshot, type LocalRecord } from '../jobs/revision.ts';
 import { refreshFromApi, resetSyncForTests, useJobStorage } from '../jobs/sync.ts';
 import { fetchPreviewPin, previewPinStep } from './preview-pin.ts';
 
@@ -85,6 +86,26 @@ test('a load refresh that finds nothing newer leaves the stored pin as it is', (
   assert.equal(previewPinStep(synced, false, true), 'pin', 'no pin yet: pin the saved revision');
   assert.equal(previewPinStep(pinSavedRevision(synced, template), false, true), 'shown');
   assert.equal(previewPinStep(synced, true, true), 'wait', 'typed input not yet in the draft holds the pin');
+});
+
+test('browser recovery and pinned preview treat flat and structured copies of one saved estimate as equal', () => {
+  const now = saved(4, 10);
+  const { categories, items, ...draft } = now.snapshot.draft!;
+  const flat = { ...now.snapshot, draft: { ...draft, lines: draft.lines.map(({ itemId, ...line }) => line) } };
+  const original = pinSavedRevision({ ...now, snapshot: flat }, template);
+  const structured = readEstimateSnapshot(flat);
+  const open = { ...original, snapshot: structured };
+  assert.equal(previewPinStep(open, false, true), 'shown');
+  assert.deepEqual(snapshotDifferences(flat, structured), []);
+  assert.equal(adoptOrConflict(original, { revision: 4, snapshot: structured }).conflict, null);
+
+  const pending = { submitted: true, opId: 'op-retry-flat', snapshot: flat };
+  const read = normalizeRecord({ ...original, pending });
+  assert.deepEqual(read.snapshot, structured);
+  assert.deepEqual(read.pending, pending, 'the submitted request payload stays byte-compatible on retry');
+  assert.deepEqual(read.pinnedPreview?.packet, original.pinnedPreview?.packet);
+  assert.equal(previewStatusText(read), 'Preview of saved revision 4.');
+  assert.equal(original.snapshot, flat);
 });
 
 test('a same-revision pin follows the frozen digest on acceptance and the working packet on unlock', async () => {

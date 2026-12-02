@@ -3,6 +3,8 @@ import { join } from 'node:path';
 import { defaultContract } from '../src/billing/contract-wording.ts';
 import { BillingError, defaultNextNumber, defaultPrefix, invoiceNumberText, type Actor, type BillingSettings, type Customer, type Invoice } from '../src/billing/model.ts';
 import { defaultWaivers } from '../src/billing/waiver.ts';
+import { sampleWordingNotice, type PaperEntry } from '../src/documents/wording.ts';
+import { createWordingStore, type WordingStore } from './documents-store.ts';
 import { ownTable, ownValue } from './draws-store.ts';
 import type { JobStore } from './job-store.ts';
 
@@ -40,11 +42,31 @@ export type BillingApplyResult =
 
 export type BillingStore = {
   directory: string;
+  wording: WordingStore;
   /** A private copy of the whole database. */
   read: () => BillingDatabase;
   /** Replay check, then `change` on a private copy of the database, which it edits in place; saved only if it returns. */
   write: (request: BillingWriteRequest, change: (database: BillingDatabase) => BillingChange) => BillingApplyResult;
 };
+
+/** Wording comes from the install's document store. Keep the three old Billing read fields for existing readers. */
+export function settingsWithWording(settings: BillingSettings, wording: ReturnType<WordingStore['read']>): BillingSettings {
+  const progress = wording.papers['waiver.conditional_progress'];
+  const final = wording.papers['waiver.conditional_final'];
+  const terms = wording.papers['contract.terms'];
+  const preview = (entry?: PaperEntry) => entry ? { title: entry.slots.title, sample: entry.sample } : undefined;
+  return {
+    ...settings,
+    waivers: {
+      ...settings.waivers, progressText: progress?.slots.body ?? '', finalText: final?.slots.body ?? '',
+      progress: preview(progress), final: preview(final), enabled: wording.waiverOnEveryDraw,
+    },
+    contract: {
+      ...settings.contract,
+      text: terms?.sample ? `${sampleWordingNotice}\n\n${terms.slots.body}` : terms?.slots.body ?? '',
+    },
+  };
+}
 
 export function defaultSettings(): BillingSettings {
   return { revision: 1, prefix: defaultPrefix, nextNumber: defaultNextNumber, business: { name: '', address: '', phone: '', email: '' }, waivers: { ...defaultWaivers }, contract: { ...defaultContract } };
@@ -116,9 +138,15 @@ export function createBillingStore(directory: string): BillingStore {
     renameSync(tempPath, databasePath);
   }
 
+  const wording = createWordingStore(directory, () => load().settings);
   return {
     directory,
-    read: () => load(),
+    wording,
+    read() {
+      const database = load();
+      database.settings = settingsWithWording(database.settings, wording.read(new Date().toISOString()));
+      return database;
+    },
     write(request, change) {
       const database = load();
       const earlier = ownValue(database.requests, request.requestId);

@@ -13,6 +13,7 @@ import {
   lineById,
   parseManualCostCents,
   projectLine,
+  readEstimateDraft,
   reconnect,
   setManualCost,
   setQuantity,
@@ -33,7 +34,7 @@ test('proved estimate cases stay exact and the template is unchanged', () => {
   const template = loaded.template;
   assert.equal(template.id, 'rough-bid-starter');
   assert.throws(() => {
-    template.categories[0]!.lines[0]!.quantity = 99;
+    template.categories[0]!.items[0]!.lines[0]!.quantity = 99;
   }, TypeError);
 
   let draft = deriveDraft(template, 'SYN-EST-1');
@@ -70,7 +71,7 @@ test('proved estimate cases stay exact and the template is unchanged', () => {
 
   const hashAfter = createHash('sha256').update(readFileSync(templateUrl)).digest('hex');
   assert.equal(hashAfter, hashBefore);
-  assert.equal(template.categories[0]!.lines[0]!.quantity, 10);
+  assert.equal(template.categories[0]!.items[0]!.lines[0]!.quantity, 10);
 
   const zero = projectLine(setManualCost(deriveDraft(template, 'SYN-EST-1'), 'materials', 0).lines[0]!);
   assert.equal(zero.link, 'overridden');
@@ -116,7 +117,7 @@ test('template additions and reordering do not reject a saved draft', () => {
     ...template,
     categories: [...template.categories].reverse().map((category) => ({
       ...category,
-      lines: [...category.lines].reverse(),
+      items: [...category.items].reverse().map((item) => ({ ...item, lines: [...item.lines].reverse() })),
     })),
   });
   assert.doesNotThrow(() => estimateRows(reordered, draft));
@@ -125,15 +126,18 @@ test('template additions and reordering do not reject a saved draft', () => {
     categories: template.categories.map((category, index) => index === 0
       ? {
         ...category,
-        lines: [...category.lines, {
-          id: 'sample-added',
-          name: 'Sample added line',
-          unit: 'each',
-          quantity: 1,
-          unitCostCents: 100,
-          markupBps: 1000,
-          note: 'Added after the draft was saved.',
-        }],
+        items: category.items.map((item) => ({
+          ...item,
+          lines: [...item.lines, {
+            id: 'sample-added',
+            name: 'Sample added line',
+            unit: 'each',
+            quantity: 1,
+            unitCostCents: 100,
+            markupBps: 1000,
+            note: 'Added after the draft was saved.',
+          }],
+        })),
       }
       : category),
   });
@@ -142,11 +146,34 @@ test('template additions and reordering do not reject a saved draft', () => {
   assert.equal(lineById(rows, 'sample-added'), null);
   assert.deepEqual(rows.filter((row) => row.kind === 'line').map((row) => row.kind === 'line' && row.lineId), draft.lines.map((line) => line.lineId));
   assert.deepEqual(estimateTotalLabel(rows), estimateTotalLabel(estimateRows(template, draft)));
-  // A category the template no longer has is named by the saved draft's own category ID.
+  // A structured estimate keeps its own names even when its template drops that category.
   const renamed = freezeTemplate({ ...template, categories: template.categories.slice(1) });
   const firstCategory = draft.lines[0]!.categoryId;
   const header = estimateRows(renamed, draft).find((row) => row.kind === 'category' && row.categoryId === firstCategory);
-  assert.equal(header?.kind === 'category' ? header.name : null, firstCategory);
+  assert.equal(header?.kind === 'category' ? header.name : null, template.categories[0]!.name);
+});
+
+test('a flat estimate reads in saved order with one item per line and every figure intact', () => {
+  const { template } = loadTemplate();
+  const { categories, items, ...started } = setManualCost(deriveDraft(template, 'SYN-OLD'), 'materials', 23005);
+  const flatLines = started.lines.map(({ itemId, ...line }) => line);
+  const [materials, carpet, doors] = flatLines;
+  const lines = [carpet!, { ...materials!, categoryId: 'retired' }, doors!];
+  const flat = { ...started, lines };
+  const before = structuredClone(flat);
+  const read = readEstimateDraft(flat, template);
+  assert.deepEqual(read.categories, [
+    { categoryId: 'flooring', code: '0900', name: 'Flooring' },
+    { categoryId: 'retired', code: '', name: 'retired' },
+  ]);
+  assert.deepEqual(read.items, lines.map(({ lineId, categoryId, name }) => ({ itemId: lineId, categoryId, name, code: '' })));
+  assert.deepEqual(read.lines, lines.map((line) => ({ ...line, itemId: line.lineId })));
+  assert.deepEqual(read.lines.map(projectLine), lines.map(projectLine));
+  assert.deepEqual(estimateTotalLabel(estimateRows(template, read)), {
+    cents: 25306, incompleteCount: 1, label: 'Partial estimate total (1 incomplete line)',
+  });
+  assert.deepEqual(flat, before);
+  assert.equal(readEstimateDraft(read, template), read);
 });
 
 test('explicit zero stays distinct from an unknown quantity in the table rows', () => {

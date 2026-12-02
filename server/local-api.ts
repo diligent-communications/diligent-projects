@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { appRequestLimit, documentRequestLimit, isDocumentName, isMediaType, refusedJsonNumber, refusedJsonNumberMessage } from '../src/jobs/limits.ts';
-import { canonicalJson, type Actor, type JobDocument } from '../src/jobs/revision.ts';
+import { readEstimateSnapshot, sameJobSnapshot, type Actor, type JobDocument } from '../src/jobs/revision.ts';
 import { isDocumentId, isStorageId, type JobStore } from './job-store.ts';
 import { handleDevicePage } from './device-edits-mailbox.ts';
 import { isDevicePageOrigin } from '../src/offline/device-edits.ts';
@@ -184,7 +184,7 @@ export async function handleApi(store: JobStore, request: IncomingMessage, respo
         // As job.create: the same create again returns the job; a different create for an existing job is job_exists.
         // Both answers carry the saved job, which the app compares with its own copy.
         const first = store.readRevision(jobId, 1);
-        const replay = first != null && canonicalJson(first.snapshot) === canonicalJson(snapshot);
+        const replay = first != null && sameJobSnapshot(first.snapshot, snapshot);
         return sendJson(response, replay ? 200 : 409, replay ? created : { ...created, error: 'job_exists' });
       }
       return sendJson(response, 200, created);
@@ -194,7 +194,7 @@ export async function handleApi(store: JobStore, request: IncomingMessage, respo
       if (!isStorageId(jobId)) return sendJson(response, 400, { error: 'invalid_id' });
       const job = store.readJob(jobId);
       if (!job) return sendJson(response, 404, { error: 'unknown_job' });
-      return sendJson(response, 200, job);
+      return sendJson(response, 200, { ...job, snapshot: readEstimateSnapshot(job.snapshot) });
     }
     if (parts[0] === 'api' && parts[1] === 'jobs' && parts[2] && parts[3] === 'draft' && parts.length === 4 && request.method === 'POST') {
       const jobId = decodeURIComponent(parts[2]);

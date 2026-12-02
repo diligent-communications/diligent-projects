@@ -1,4 +1,5 @@
-import { formatCents, type EstimateDraft, type LineLink } from '../estimate/model.ts';
+import { formatCents, readEstimateDraft, type EstimateDraft, type LineLink, type StructuredEstimate } from '../estimate/model.ts';
+import starterTemplate from '../estimate/template.json' with { type: 'json' };
 import type { EstimateProposal, ProposalCostRow, ProposalRow } from '../estimate/proposal.ts';
 import type { Packet } from './packet.ts';
 
@@ -178,13 +179,12 @@ export function adoptOwnCreate(
   sentSnapshot: JobSnapshot,
   server: { revision: number; snapshot: JobSnapshot },
 ): LocalRecord {
-  const serverJson = canonicalJson(server.snapshot);
   // A create only produces revision 1; a later revision is another write, even if its content equals an earlier attempt.
   if (server.revision !== 1) return adoptOrConflict(latest, server);
-  const matchesSent = serverJson === canonicalJson(sentSnapshot);
-  const matchesOrigin = createAttempts(latest).some((attempt) => serverJson === canonicalJson(attempt));
+  const matchesSent = sameJobSnapshot(server.snapshot, sentSnapshot);
+  const matchesOrigin = createAttempts(latest).some((attempt) => sameJobSnapshot(server.snapshot, attempt));
   if (!matchesSent && !matchesOrigin) return adoptOrConflict(latest, server);
-  if (serverJson === canonicalJson(latest.snapshot)) {
+  if (sameJobSnapshot(server.snapshot, latest.snapshot)) {
     return {
       ...latest,
       snapshot: structuredClone(server.snapshot),
@@ -210,7 +210,7 @@ export function adoptOwnCreate(
 }
 
 export function adoptOrConflict(local: LocalRecord, server: { revision: number; snapshot: JobSnapshot }): LocalRecord {
-  const same = canonicalJson(local.snapshot) === canonicalJson(server.snapshot);
+  const same = sameJobSnapshot(local.snapshot, server.snapshot);
   if (same || (isBlankSnapshot(local.snapshot) && local.pending == null)) {
     return {
       ...local,
@@ -313,7 +313,7 @@ export function useOtherCopy(record: LocalRecord): LocalRecord {
       localRevision,
     };
   }
-  const pending = record.pending && canonicalJson(record.pending.snapshot) === canonicalJson(snapshot)
+  const pending = record.pending && sameJobSnapshot(record.pending.snapshot, snapshot)
     ? { ...record.pending, submitted: false }
     : null;
   return {
@@ -428,7 +428,7 @@ export function mergeSyncWrite(stored: LocalRecord, attempted: LocalRecord): Loc
 }
 
 function mergeSyncWriteFields(stored: LocalRecord, attempted: LocalRecord): LocalRecord {
-  const userMoved = canonicalJson(stored.snapshot) !== canonicalJson(attempted.snapshot);
+  const userMoved = !sameJobSnapshot(stored.snapshot, attempted.snapshot);
   const localRevision = Math.max(stored.localRevision, attempted.localRevision);
   const documentSync = { ...stored.documentSync, ...attempted.documentSync };
   const documentLocal = { ...stored.documentLocal, ...attempted.documentLocal };
@@ -446,7 +446,7 @@ function mergeSyncWriteFields(stored: LocalRecord, attempted: LocalRecord): Loca
     return withLocalSnapshot(base, stored.snapshot);
   }
   if (attempted.conflict) {
-    const choseServer = !stored.conflict && canonicalJson(stored.snapshot) === canonicalJson(attempted.conflict.serverSnapshot);
+    const choseServer = !stored.conflict && sameJobSnapshot(stored.snapshot, attempted.conflict.serverSnapshot);
     const newerChoice = stored.localRevision > attempted.localRevision && !stored.conflict;
     if (choseServer || newerChoice) return { ...stored, documentSync, documentLocal, localRevision };
     return { ...stored, conflict: attempted.conflict, saveState: 'conflict', documentSync, documentLocal, localRevision };
@@ -495,6 +495,7 @@ export function retireMismatchedOp(record: LocalRecord): LocalRecord {
 }
 
 export function snapshotDifferences(local: JobSnapshot, other: JobSnapshot): string[] {
+  if (sameJobSnapshot(local, other)) return [];
   const lines: string[] = [];
   if (local.customerName !== other.customerName) lines.push(`Customer name: this tab has "${local.customerName}", the other copy has "${other.customerName}".`);
   if (local.customerPhone !== other.customerPhone) lines.push(`Phone: this tab has "${local.customerPhone}", the other copy has "${other.customerPhone}".`);
@@ -564,6 +565,18 @@ function linkLabel(link: LineLink | undefined) {
   if (link === 'overridden') return 'a manual cost';
   if (link === 'calculated') return 'the calculated cost';
   return 'no estimate line';
+}
+
+export function readEstimateSnapshot(snapshot: JobSnapshot): JobSnapshot & { draft: StructuredEstimate | null } {
+  const saved = snapshot.draft;
+  const draft = saved && readEstimateDraft(saved, saved.templateId === starterTemplate.id ? starterTemplate : undefined);
+  return draft === saved ? snapshot as JobSnapshot & { draft: StructuredEstimate | null } : { ...snapshot, draft };
+}
+
+/** Compare working copies without changing the saved revisions, packets or replay payloads. */
+export function sameJobSnapshot(left: JobSnapshot | undefined, right: JobSnapshot | undefined): boolean {
+  if (!left || !right) return left === right;
+  return canonicalJson(readEstimateSnapshot(left)) === canonicalJson(readEstimateSnapshot(right));
 }
 
 export function canonicalJson(value: unknown): string {
@@ -650,6 +663,7 @@ export function submitSnapshot(
 }
 
 export function withLocalSnapshot(record: LocalRecord, snapshot: JobSnapshot): LocalRecord {
+  snapshot = readEstimateSnapshot(snapshot);
   const localRevision = record.localRevision + 1;
   const expectedStoredRevision = record.expectedStoredRevision ?? record.localRevision;
   if (record.pending?.submitted) {
@@ -724,10 +738,10 @@ export function applyAck(record: LocalRecord, ack: AcceptedAck, sentSnapshot?: J
   const sent = sentSnapshot ?? (record.pending?.opId === ack.opId ? record.pending.snapshot : undefined);
   if (!sent) return record;
   if (!sentSnapshot && record.pending?.opId !== ack.opId) return record;
-  if (canonicalJson(record.snapshot) === canonicalJson(sent)) {
+  if (sameJobSnapshot(record.snapshot, sent)) {
     return {
       ...record,
-      snapshot: structuredClone(sent),
+      snapshot: structuredClone(readEstimateSnapshot(sent)),
       baseRevision: ack.revision,
       pending: null,
       conflict: null,
@@ -747,6 +761,9 @@ export function applyAck(record: LocalRecord, ack: AcceptedAck, sentSnapshot?: J
 }
 
 export function applyConflict(record: LocalRecord, conflict: ConflictResult): LocalRecord {
+  if (sameJobSnapshot(record.snapshot, conflict.prior)) {
+    return adoptOrConflict(record, { revision: conflict.serverRevision, snapshot: readEstimateSnapshot(conflict.prior) });
+  }
   return {
     ...record,
     conflict: { serverRevision: conflict.serverRevision, serverSnapshot: conflict.prior },

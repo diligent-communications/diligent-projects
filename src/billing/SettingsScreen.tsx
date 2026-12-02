@@ -2,11 +2,11 @@ import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 
 import { BillingHeader } from './BillingChrome.tsx';
 import { nextNumberPreview } from './display.ts';
 import { readBilling, type BillingWriter, type SettingsView } from './http-transport.ts';
-import { contractFields, contractSignerLimit, contractTextLimit } from './contract-wording.ts';
+import { contractSignerLimit } from './contract-wording.ts';
 import { limits, prefixPattern } from './model.ts';
-import { waiverFields, waiverSignerLimit, waiverTextLimit } from './waiver.ts';
+import { waiverSignerLimit } from './waiver.ts';
 import { ReadGate, useBillingRead } from './ReadGate.tsx';
-import { WordingDialog } from './WordingDialog.tsx';
+import { DocumentsSettings } from './DocumentsSettings.tsx';
 import { useDocumentTitle } from '../ui/document-title.ts';
 import { removeStatusItem, setStatusItem } from '../shell/status.ts';
 import { SettingsRow } from '../shell/SettingsRow.tsx';
@@ -40,7 +40,7 @@ export function nextInvoiceText(prefix: string, nextNumber: string, refused: boo
 type Field =
   | readonly ['prefix' | 'nextNumber']
   | readonly ['business', keyof SettingsView['business']]
-  | readonly ['waivers', keyof SettingsView['waivers']]
+  | readonly ['waivers', 'signerName' | 'signerTitle']
   | readonly ['contract', keyof SettingsView['contract']];
 
 type Row = {
@@ -50,7 +50,6 @@ type Row = {
   field: Field;
   maxLength?: number;
   inputMode?: 'numeric' | 'tel' | 'email';
-  fields?: readonly string[];
 };
 
 const sections: { title: string; rows: Row[] }[] = [
@@ -65,13 +64,10 @@ const sections: { title: string; rows: Row[] }[] = [
     { id: 'business-email', title: 'Email', description: 'Printed with the address.', field: ['business', 'email'], maxLength: limits.email, inputMode: 'email' },
   ] },
   { title: 'Lien waivers', rows: [
-    { id: 'progress-waiver', title: 'Progress waiver wording', description: 'Printed with every Draw invoice that is not the Final Draw.', field: ['waivers', 'progressText'], fields: waiverFields, maxLength: waiverTextLimit },
-    { id: 'final-waiver', title: 'Final waiver wording', description: "Printed with the Final Draw's invoice. A Final Draw cannot be issued without it.", field: ['waivers', 'finalText'], fields: waiverFields, maxLength: waiverTextLimit },
     { id: 'signer-name', title: 'Waiver signer name', description: 'Printed on the signature line of every waiver.', field: ['waivers', 'signerName'], maxLength: waiverSignerLimit },
     { id: 'signer-title', title: 'Waiver signer title', description: "Printed under the waiver signer's name.", field: ['waivers', 'signerTitle'], maxLength: waiverSignerLimit },
   ] },
   { title: 'Contract', rows: [
-    { id: 'contract-wording', title: 'Contract wording', description: 'Printed as the terms of every contract.', field: ['contract', 'text'], fields: contractFields, maxLength: contractTextLimit },
     { id: 'contract-signer-name', title: 'Contract signer name', description: "Printed on the contractor's signature line.", field: ['contract', 'signerName'], maxLength: contractSignerLimit },
     { id: 'contract-signer-title', title: 'Contract signer title', description: "Printed under the contract signer's name.", field: ['contract', 'signerTitle'], maxLength: contractSignerLimit },
   ] },
@@ -106,7 +102,6 @@ export function SettingsForm({ settings, send }: { settings: SettingsView; send:
   const pending = useRef(new Set<string>());
   const [saved, setSaved] = useState(settings);
   const [edits, setEdits] = useState<Record<string, Edit>>({});
-  const [dialog, setDialog] = useState<Row | null>(null);
 
   const statuses = Object.values(edits);
   const saving = statuses.some((edit) => edit.state === 'saving');
@@ -133,8 +128,7 @@ export function SettingsForm({ settings, send }: { settings: SettingsView; send:
     if (pending.current.has(row.id) || edits[row.id]?.stale) return;
     const previous = rowValue(latest.current, row.field);
     if (text === previous || (row.field[0] === 'nextNumber' && invoiceNumber(text) === latest.current.nextNumber)) {
-      if (row.fields) setDialog(null);
-      else if (edits[row.id]?.text !== undefined) change(row.id, {});
+      if (edits[row.id]?.text !== undefined) change(row.id, {});
       return;
     }
     const patch = rowPatch(row.field, text);
@@ -160,7 +154,6 @@ export function SettingsForm({ settings, send }: { settings: SettingsView; send:
       latest.current = result.data;
       setSaved(result.data);
       change(row.id, { state: 'saved' });
-      if (row.fields) setDialog(null);
     });
   }
 
@@ -186,7 +179,7 @@ export function SettingsForm({ settings, send }: { settings: SettingsView; send:
   }
 
   function renderRow(row: Row) {
-    const { id, fields } = row;
+    const { id } = row;
     const value = rowValue(saved, row.field);
     const edit = edits[id] ?? {};
     const inputId = `setting-${id}`;
@@ -211,17 +204,10 @@ export function SettingsForm({ settings, send }: { settings: SettingsView; send:
       },
     };
     return (
-      <SettingsRow key={id} id={id} title={row.title} description={row.description} inputId={fields ? undefined : inputId}
-        refusal={edit.error && (!fields || dialog?.id !== id) ? { message: edit.error, revert: () => revert(id) } : undefined}>
+      <SettingsRow key={id} id={id} title={row.title} description={row.description} inputId={inputId}
+        refusal={edit.error ? { message: edit.error, revert: () => revert(id) } : undefined}>
         <div className="settings-entry">
-          {fields ? <>
-            <span className="settings-wording-summary">
-              <span>{value ? 'Set' : 'Not set'}</span>
-              {value ? <span className="settings-wording-line">{value.split(/\r?\n/, 1)[0]}</span> : null}
-            </span>
-            <button className="button" type="button" aria-label={`Edit ${row.title}`}
-              aria-describedby={describedBy} onClick={() => setDialog(row)}>Edit</button>
-          </> : id === 'business-address' ? <textarea {...shortField} rows={1} /> : <input {...shortField} inputMode={row.inputMode} />}
+          {id === 'business-address' ? <textarea {...shortField} rows={1} /> : <input {...shortField} inputMode={row.inputMode} />}
           {edit.state === 'saved' ? <span className="settings-feedback" role="status">Saved</span> : null}
           {edit.state === 'saving' ? <span className="settings-feedback" role="status">Saving…</span> : null}
         </div>
@@ -245,15 +231,7 @@ export function SettingsForm({ settings, send }: { settings: SettingsView; send:
           ) : null}
         </section>
       ))}
-      {dialog?.fields && dialog.maxLength !== undefined ? (
-        <WordingDialog title={dialog.title} value={rowValue(saved, dialog.field)} fields={dialog.fields} maxLength={dialog.maxLength}
-          pending={edits[dialog.id]?.state === 'saving'} error={edits[dialog.id]?.error}
-          onClose={() => {
-            if (!edits[dialog.id]?.stale) change(dialog.id, {});
-            setDialog(null);
-          }}
-          onSave={(text) => save(dialog, text)} />
-      ) : null}
+      <DocumentsSettings />
     </div>
   );
 }

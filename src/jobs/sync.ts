@@ -9,6 +9,7 @@ import {
   applyConflict,
   mergeSyncWrite,
   canonicalJson,
+  sameJobSnapshot,
   documentFlagsForSnapshot,
   retireMismatchedOp,
   tabNoticeFor,
@@ -463,7 +464,7 @@ async function checkApiCopy(current: LocalRecord, conflict: NonNullable<LocalRec
   const live = liveRecordAfterApiCheck(current, await loadRecord(current.snapshot.jobId).catch(() => null), server);
   if (live) return { status: 'edited', record: live };
   const compared = current.expectedStoredRevision ?? current.localRevision;
-  if (server.revision !== conflict.serverRevision || canonicalJson(server.snapshot) !== canonicalJson(conflict.serverSnapshot)) {
+  if (server.revision !== conflict.serverRevision || !sameJobSnapshot(server.snapshot, conflict.serverSnapshot)) {
     const refreshed: LocalRecord = {
       ...current,
       conflict: { serverRevision: server.revision, serverSnapshot: structuredClone(server.snapshot) },
