@@ -549,7 +549,8 @@ test('a Contingency add that answers after more typing keeps the new charge; the
   assert.match(screen, /if \(latest\?\.identity !== identity\) return latest;/);
   assert.match(screen, /contingencyFormAfterAdd\(latest, current, after, refusal\)/);
   // The bill upload and bill correction forms are locked while their own save is out.
-  assert.match(screen, /<fieldset className="draws-fieldset" disabled=\{uploading\}>/);
+  const billDialog = readFileSync(new URL('./VendorBillDialog.tsx', import.meta.url), 'utf8');
+  assert.match(billDialog, /<fieldset className="vendor-bill-fields" disabled=\{pending\}>/);
   assert.match(screen, /<fieldset className="draws-fieldset" disabled=\{saving\}>/);
 });
 

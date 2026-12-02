@@ -1,10 +1,12 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { billBytesMatch, type BillDocumentBytes } from './client.ts';
-import { readChosenFile, showDocument, type ChosenFile, type DocumentStore } from './draws-documents.ts';
+import { readChosenFile, showDocument, type DocumentStore } from './draws-documents.ts';
 import { errorMessage, formatMoney, messageForCode, parseMoney, type DrawBook, type VendorBill } from './model.ts';
 import { sha256HexBytes } from './packet.ts';
-import { billDocumentBlobType, billDocumentOpenMode, billFileAccept, lookupBills, preflightBill, readBillDocumentView, suggestMatches, unresolvedBills } from './vendor-bills.ts';
-import { type Apply, type ReadBillDocument, localId } from './draws-screen-shared.ts';
+import { billDocumentBlobType, billDocumentOpenMode, billFileAccept, lookupBills, readBillDocumentView, suggestMatches, unresolvedBills } from './vendor-bills.ts';
+import { type Apply, type ReadBillDocument } from './draws-screen-shared.ts';
+import { VendorBillDialog } from './VendorBillDialog.tsx';
+import { heldBillAfterReadback, type HeldVendorBill } from './vendor-bill-dialog.ts';
 
 export function VendorBillPanel({
   book,
@@ -23,68 +25,14 @@ export function VendorBillPanel({
 }) {
   const unresolved = unresolvedBills(book);
   const [query, setQuery] = useState('');
-  const emptyUpload = { vendorLabel: '', billNumber: '', description: '', amount: '', costCode: '' };
-  const [upload, setUpload] = useState(emptyUpload);
-  const [file, setFile] = useState<ChosenFile | null>(null);
-  const [fileKey, setFileKey] = useState(0);
-  const [uploadError, setUploadError] = useState<string | null>(null);
-  // While its own add is out the form is locked, so nothing typed meanwhile can be cleared by the answer.
-  const [uploading, setUploading] = useState(false);
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [heldBill, setHeldBill] = useState<HeldVendorBill | null>(null);
+  const addButton = useRef<HTMLButtonElement>(null);
+  const held = heldBillAfterReadback(heldBill, book);
+  useEffect(() => {
+    if (heldBill && !held) setHeldBill(null);
+  }, [heldBill, held]);
   const found = query.trim() ? lookupBills(book, query) : [];
-  const { duplicate: possibleDuplicate } = preflightBill(book, upload.vendorLabel, upload.billNumber, file?.document.sha256 ?? null);
-
-  async function chooseFile(chosen: File | undefined) {
-    setFile(null);
-    setUploadError(null);
-    const read = await readChosenFile(chosen);
-    if (typeof read === 'string') setUploadError(read);
-    else setFile(read);
-  }
-
-  async function registerUpload() {
-    let cents: number | null;
-    try {
-      cents = parseMoney(upload.amount);
-    } catch (caught) {
-      setUploadError(errorMessage(caught));
-      return;
-    }
-    if (cents == null) {
-      setUploadError(messageForCode('bill_field_required'));
-      return;
-    }
-    setUploading(true);
-    let problem: string | null;
-    try {
-      problem = await apply(
-        {
-          type: 'register_bill',
-          source: 'manual_upload',
-          bill: {
-            billId: localId('bill'),
-            vendorLabel: upload.vendorLabel,
-            billNumber: upload.billNumber,
-            description: upload.description,
-            amountCents: cents,
-            costCode: upload.costCode || null,
-            documentSha256: file?.document.sha256 ?? null,
-            document: file?.document ?? null,
-          },
-        },
-        { documentBytes: file?.bytes },
-      );
-    } finally {
-      setUploading(false);
-    }
-    setUploadError(problem);
-    if (problem == null) {
-      if (file && standalone) documents.set(file.document.sha256, { bytes: file.bytes, document: file.document });
-      setUpload(emptyUpload);
-      setFile(null);
-      setFileKey((key) => key + 1);
-    }
-  }
-
   return (
     <details className="vendor-panel" open={unresolved.bills.length > 0}>
       <summary>
@@ -169,56 +117,21 @@ export function VendorBillPanel({
             })}
           </ul>
         </section>
-        <section aria-label="Add a vendor bill">
-          <h2 className="section-head">Add a bill by hand</h2>
-          <form
-            className="upload-form"
-            aria-busy={uploading || undefined}
-            onSubmit={(event) => {
-              event.preventDefault();
-              void registerUpload();
-            }}
-          >
-            <fieldset className="draws-fieldset" disabled={uploading}>
-              <label className="draws-field">
-                <span>Bill file (PDF, PNG, JPEG or WebP, up to 8 MB)</span>
-                <input key={fileKey} type="file" accept={billFileAccept} onChange={(event) => void chooseFile(event.target.files?.[0])} />
-                {file ? (
-                  <small>
-                    {file.document.fileName} · {Math.max(1, Math.round(file.document.byteLength / 1024))} KB · fingerprint {file.document.sha256.slice(0, 12)}
-                  </small>
-                ) : null}
-              </label>
-              {(
-                [
-                  ['vendorLabel', 'Vendor'],
-                  ['billNumber', 'Bill number'],
-                  ['description', 'Description'],
-                  ['amount', 'Amount'],
-                  ['costCode', 'Cost code (optional)'],
-                ] as const
-              ).map(([key, label]) => (
-                <label key={key} className="draws-field">
-                  <span>{label}</span>
-                  <input value={upload[key]} inputMode={key === 'amount' ? 'decimal' : undefined} onChange={(event) => setUpload({ ...upload, [key]: event.target.value })} />
-                </label>
-              ))}
-              {possibleDuplicate ? (
-                <p className="draws-error" role="status">
-                  Already in the invoice lookup as {possibleDuplicate.vendorLabel} · {possibleDuplicate.billNumber} ({formatMoney(possibleDuplicate.amountCents)}). Attach that copy instead.
-                </p>
-              ) : null}
-              <button type="submit" className="button" disabled={busy || uploading}>
-                Add to invoice lookup
-              </button>
-            </fieldset>
-            {uploadError ? (
-              <p className="draws-error" role="alert">
-                {uploadError}
-              </p>
-            ) : null}
-          </form>
-        </section>
+        <button ref={addButton} type="button" className="button" onClick={() => setDialogOpen(true)}>
+          Add a bill by hand
+        </button>
+        {dialogOpen ? <VendorBillDialog
+          book={book} busy={busy} held={held} apply={apply}
+          onSaved={(file) => {
+            if (file && standalone) documents.set(file.document.sha256, { bytes: file.bytes, document: file.document });
+          }}
+          onClose={(result, draft) => {
+            if (result === 'saved') setHeldBill(null);
+            else if (draft) setHeldBill(heldBillAfterReadback(draft, book));
+            setDialogOpen(false);
+            requestAnimationFrame(() => addButton.current?.focus());
+          }}
+        /> : null}
       </div>
     </details>
   );
