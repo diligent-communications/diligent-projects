@@ -1,4 +1,7 @@
 {
+  "draws/draws.css | .draws-screen .draw-amount-menu | border": [["0.0625rem solid #d1d9e0","0.0625rem solid #3d444d"]],
+  "draws/draws.css | .draws-screen .draw-amount-menu | background": [["#ffffff","#0d1117"]],
+  "draws/draws.css | .draws-screen .draw-amount-menu | color": [["#1f2328","#f0f6fc"]],
   "billing/billing.css | .billing-screen | --b-red": [["#d1242f","#f85149"]],
   "billing/billing.css | .billing-screen | --b-red-bg": [["#ffebe9","#f851491a"]],
   "billing/billing.css | .billing-screen | --b-green": [["#1a7f37","#3fb950"]],

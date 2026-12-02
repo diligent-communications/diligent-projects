@@ -1055,3 +1055,59 @@ test('a number that is not a plain whole number is refused through CLI flags, CL
     await api.close();
   }
 });
+
+test('New customer returns identical records through the app HTTP, CLI and MCP routes', async () => {
+  const app = await startApi();
+  const cli = await startApi();
+  const mcp = await startApi();
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ['--experimental-strip-types', 'agent/mcp-server.ts', '--api', mcp.api, '--actor-label', 'Synthetic MCP'],
+    cwd: root, stderr: 'pipe',
+  });
+  const client = new Client({ name: 'synthetic-customer-test', version: '0.0.0' });
+  try {
+    await client.connect(transport);
+    const http = async (api: string, name: string, input: Record<string, unknown>): Promise<OperationAnswer> => {
+      const response = await fetch(`${api}/api/operations/${name}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ input, actor: { kind: 'person' } }),
+      });
+      return await response.json() as OperationAnswer;
+    };
+    const cliCall = async (name: string, input: Record<string, unknown>): Promise<OperationAnswer> => {
+      const result = await runProjects([name, ...Object.entries(input).flatMap(([key, value]) => [`--${key}`, String(value)])], {
+        PROJECTS_API: cli.api,
+      });
+      assert.equal(result.code, 0, result.stderr || result.stdout);
+      return JSON.parse(result.stdout) as OperationAnswer;
+    };
+    const mcpCall = async (name: string, input: Record<string, unknown>): Promise<OperationAnswer> => {
+      const result = await client.callTool({ name: name.replace('.', '_'), arguments: input });
+      assert.equal(Boolean(result.isError), false, JSON.stringify(result.content));
+      return result.structuredContent as OperationAnswer;
+    };
+    const invoiceId = 'inv-parity';
+    for (const { api } of [app, cli, mcp]) {
+      ok(await http(api, 'billing.create_invoice', { invoiceId, requestId: 'draft-parity' }));
+    }
+    const fields = { name: 'Synthetic Parity', billingAddress: '10 Sample Ave', phone: '555-0104', email: 'parity@example.invalid' };
+    for (const [name, input] of [
+      ['billing.create_customer', { ...fields, requestId: 'direct-parity' }],
+      ['billing.create_invoice_customer', { ...fields, invoiceId, baseRevision: 1, requestId: 'compound-parity' }],
+    ] as const) {
+      const expected = ok(await http(app.api, name, input)).data;
+      assert.deepEqual(ok(await cliCall(name, input)).data, expected);
+      assert.deepEqual(ok(await mcpCall(name, input)).data, expected);
+    }
+    const customers = ok(await http(app.api, 'billing.list_customers', {}));
+    assert.deepEqual(ok(await cliCall('billing.list_customers', {})), customers);
+    assert.deepEqual(ok(await mcpCall('billing.list_customers', {})), customers);
+    const invoice = ok(await http(app.api, 'billing.get_invoice', { invoiceId }));
+    assert.deepEqual(ok(await cliCall('billing.get_invoice', { invoiceId })), invoice);
+    assert.deepEqual(ok(await mcpCall('billing.get_invoice', { invoiceId })), invoice);
+  } finally {
+    await client.close();
+    await Promise.all([app.close(), cli.close(), mcp.close()]);
+  }
+});

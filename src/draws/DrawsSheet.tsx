@@ -1,4 +1,4 @@
-import type { KeyboardEvent, ReactNode } from 'react';
+import { useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { contingencyFormPending, draftKey, liveDraft, textState, type ContingencyForm, type DraftTable, type PendingState } from './client.ts';
 import { FieldNote, Money, sheetMoney, StatusWord } from './DrawHelperPanel.tsx';
 import { drawColumnKey, editableDrawLineColumns, type DrawSheetRow } from './draws-sheet.ts';
@@ -7,7 +7,7 @@ import { CellInput, CellMessage } from '../grid/cells.tsx';
 import type { SheetRow } from '../grid/SheetGrid.tsx';
 import { Icon } from '../shell/icons.tsx';
 import type { DrawHelperRow } from './engine.ts';
-import { formatMoney, formatRate, parseMoney, parsePercent, type Draw, type DrawBook } from './model.ts';
+import { formatMoney, formatRate, maxLineNoteLength, parseDrawAmount, parsePercent, type Draw, type DrawAmountInput, type DrawBook } from './model.ts';
 import { type Apply, pctText, type PaneKey, useDraftField } from './draws-screen-shared.ts';
 
 export type RowContext = {
@@ -65,7 +65,8 @@ function messageRowFor(row: DrawSheetRow, context: RowContext): SheetRow | null 
   const line = row.line;
   const amountDraft = liveDraft(context.drafts, draftKey('amount', draw.drawId, line.lineId), formatMoney(line.actualDrawCents));
   const percentDraft = liveDraft(context.drafts, draftKey('percent', draw.drawId, line.lineId), pctText(line.percentCompleteBps));
-  const kinds = `${amountDraft?.error ? ' msg-amount' : ''}${percentDraft?.error ? ' msg-percent' : !percentDraft?.state && line.percentCompleteStale ? ' msg-stale' : ''}`;
+  const noteDraft = liveDraft(context.drafts, draftKey('note', draw.drawId, line.lineId), line.note ?? '');
+  const kinds = `${amountDraft?.error ? ' msg-amount' : ''}${percentDraft?.error ? ' msg-percent' : !percentDraft?.state && line.percentCompleteStale ? ' msg-stale' : ''}${noteDraft?.error ? ' msg-note' : ''}`;
   if (!kinds) return null;
   return {
     key: `${row.key}:message`,
@@ -211,6 +212,7 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
           {costPlusLine ? 'Cost+' : locked ? (line.percentCompleteBps == null ? <span className="money-missing">—</span> : formatRate(line.percentCompleteBps)) : <PercentCell row={line} rowKey={row.key} drawId={draw.drawId} apply={context.apply} />}
         </div>
       ),
+      note: <NoteCell rowKey={row.key} lineId={line.lineId} label={line.label} drawId={draw.drawId} saved={line.note ?? ''} locked={locked} apply={context.apply} />,
       left: <div className="cell cell-money"><Money cents={lineLimitCell(line, costPlusJob)} /></div>,
       final: <div className="cell cell-money"><Money cents={finalCents} /></div>,
       difference: <div className="cell cell-money"><Money cents={differenceCents} /></div>,
@@ -240,25 +242,43 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
 
 type LineCellProps = { row: DrawHelperRow; rowKey: string; drawId: string; apply: Apply };
 
+type AmountChoice = DrawAmountInput | { kind: 'remainder' } | { kind: 'finish' };
+const percentChoices = [50, 60, 70, 80, 100];
+
+function amountText(amount: AmountChoice) {
+  if (amount.kind === 'amount') return formatMoney(amount.cents);
+  if (amount.kind === 'percent') return formatRate(amount.bps);
+  return amount.kind;
+}
+
 /** A line's This Draw and percent fields. Typed text lives in the screen's draft table, so it outlasts the row. */
 function useLineFields({ row, drawId, apply }: Omit<LineCellProps, 'rowKey'>) {
   const amountKey = draftKey('amount', drawId, row.lineId);
   const percentKey = draftKey('percent', drawId, row.lineId);
   const amount = useDraftField(amountKey, formatMoney(row.actualDrawCents), (text) =>
-    textState(text, row.actualDrawCents, (typed) => parseMoney(typed) ?? 0),
+    textState(text, formatMoney(row.actualDrawCents), (typed) => amountText(parseDrawAmount(typed))),
   );
   const percent = useDraftField(percentKey, pctText(row.percentCompleteBps), (text) =>
     text.trim() === '' ? null : textState(text, row.percentCompleteBps, (typed) => parsePercent(typed)),
   );
   // A refused amount stays in the box with its reason and blocks issue; it is never swapped for the old
   // value, and anything typed while a write is out stays pending.
-  const commitAmount = () =>
-    amount.commit({
-      parse: (typed) => parseMoney(typed) ?? 0,
-      saved: row.actualDrawCents,
-      toText: formatMoney,
+  const commitAmount = (choice?: AmountChoice) =>
+    amount.commit<AmountChoice>({
+      parse: (typed) => choice ?? parseDrawAmount(typed),
+      saved: { kind: 'amount', cents: row.actualDrawCents },
+      toText: amountText,
       normalize: true,
-      send: (cents) => apply({ type: 'set_line_amount', drawId, lineId: row.lineId, currentCents: cents }, { fieldKey: amountKey }),
+      send: (value) => {
+        const lineId = row.lineId;
+        const options = { fieldKey: amountKey };
+        switch (value.kind) {
+          case 'amount': return apply({ type: 'set_line_amount', drawId, lineId, currentCents: value.cents }, options);
+          case 'percent': return apply({ type: 'apply_percent_complete', drawId, lineId, percentCompleteBps: value.bps }, options);
+          case 'remainder': return apply({ type: 'bill_remainder', drawId, lineId }, options);
+          case 'finish': return apply({ type: 'mark_line_done', lineId, done: true }, options);
+        }
+      },
     });
   const commitPercent = (force = false) =>
     percent.commit({
@@ -278,19 +298,96 @@ function cellState(field: { error: string | null; state: PendingState | null }, 
 
 function AmountCell({ row, rowKey, drawId, apply }: LineCellProps) {
   const { amount, commitAmount } = useLineFields({ row, drawId, apply });
+  const root = useRef<HTMLDivElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  const menuId = useId();
+  const [expanded, setExpanded] = useState(false);
+
+  function openMenu() {
+    const popup = menu.current;
+    if (!popup || popup.matches(':popover-open') || !root.current) return;
+    const box = root.current.getBoundingClientRect();
+    popup.showPopover();
+    const left = Math.max(4, Math.min(box.right - popup.offsetWidth, window.innerWidth - popup.offsetWidth - 4));
+    const top = box.bottom + popup.offsetHeight + 4 <= window.innerHeight ? box.bottom : Math.max(4, box.top - popup.offsetHeight);
+    popup.style.left = `${left}px`;
+    popup.style.top = `${top}px`;
+    popup.querySelector('button')?.focus({ preventScroll: true });
+  }
+
+  function closeMenu() {
+    const popup = menu.current;
+    root.current?.querySelector('input')?.focus({ preventScroll: true });
+    if (popup?.matches(':popover-open')) popup.hidePopover();
+  }
+
+  function choose(choice: AmountChoice) {
+    closeMenu();
+    void commitAmount(choice);
+  }
+
+  function menuKeys(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeMenu();
+      return;
+    }
+    const items = [...event.currentTarget.querySelectorAll('button')];
+    const index = items.findIndex((item) => item === event.target);
+    const next = event.key === 'ArrowDown' ? (index + 1) % items.length
+      : event.key === 'ArrowUp' ? (index + items.length - 1) % items.length
+        : event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : null;
+    if (next !== null) {
+      event.preventDefault();
+      event.stopPropagation();
+      items[next]?.focus({ preventScroll: true });
+    }
+  }
+
   return (
-    <CellInput
-      row={rowKey}
-      column={drawColumnKey(drawId)}
-      label={`This Draw for ${row.label}`}
-      inputMode="decimal"
-      text={amount.text}
-      saved={formatMoney(row.actualDrawCents)}
-      state={cellState(amount)}
-      onText={amount.type}
-      onCommit={commitAmount}
-      onRevert={amount.discard}
-    />
+    <div
+      className="draw-amount-editor"
+      ref={root}
+      onBlurCapture={(event) => {
+        if (event.target instanceof HTMLInputElement && root.current?.contains(event.relatedTarget)) event.stopPropagation();
+      }}
+      onKeyDownCapture={(event) => {
+        if (!row.done && event.altKey && event.key === 'ArrowDown') {
+          event.preventDefault();
+          event.stopPropagation();
+          openMenu();
+        }
+      }}
+    >
+      <CellInput
+        row={rowKey}
+        column={drawColumnKey(drawId)}
+        label={`This Draw for ${row.label}`}
+        text={amount.text}
+        saved={formatMoney(row.actualDrawCents)}
+        state={cellState(amount)}
+        onText={amount.type}
+        onCommit={() => commitAmount()}
+        onRevert={amount.discard}
+      />
+      {row.done ? null : <>
+        <button type="button" className="button button-plain draw-amount-menu-button" aria-label={`Amount choices for ${row.label}`}
+          aria-haspopup="menu" aria-controls={menuId} aria-expanded={expanded} tabIndex={-1}
+          onClick={() => menu.current?.matches(':popover-open') ? closeMenu() : openMenu()}>
+          <span aria-hidden="true">▾</span>
+        </button>
+        <div id={menuId} role="menu" aria-label={`Amount choices for ${row.label}`} className="draw-amount-menu" ref={menu}
+          popover="auto" onToggle={(event) => setExpanded(event.newState === 'open')} onKeyDown={menuKeys}>
+          <button type="button" role="menuitem" className="button button-plain" onClick={() => choose({ kind: 'remainder' })}>Remainder</button>
+          {row.pricing === 'cost_plus' ? null : percentChoices.map((percent) => (
+            <button type="button" role="menuitem" className="button button-plain" key={percent}
+              onClick={() => choose({ kind: 'percent', bps: percent * 100 })}>{percent}%</button>
+          ))}
+          <button type="button" role="menuitem" className="button button-plain" onClick={() => choose({ kind: 'finish' })}>Line finished</button>
+        </div>
+      </>}
+    </div>
   );
 }
 
@@ -312,11 +409,67 @@ function PercentCell({ row, rowKey, drawId, apply }: LineCellProps) {
   );
 }
 
+export type NoteProps = { drawId: string; lineId: string; saved: string; locked: boolean; apply: Apply };
+
+export function drawNoteProps(draw: Draw, lineId: string, locked: boolean, apply: Apply): NoteProps {
+  return { drawId: draw.drawId, lineId, locked, apply, saved: draw.entries.find((entry) => entry.lineId === lineId)?.note ?? '' };
+}
+
+function useNoteField({ drawId, lineId, saved, apply }: Omit<NoteProps, 'locked'>) {
+  const key = draftKey('note', drawId, lineId);
+  const note = useDraftField(key, saved, (text) => text === saved ? null : 'dirty');
+  const commit = () => note.commit({
+    parse: (text) => text,
+    saved,
+    toText: (text) => text,
+    send: (text) => apply({ type: 'set_line_note', drawId, lineId, note: text }, { fieldKey: key }),
+  });
+  return { note, commit };
+}
+
+export function NoteCell(props: NoteProps & { rowKey: string; label: string }) {
+  const { note, commit } = useNoteField(props);
+  return (
+    <div className="cell cell-text draw-line-note">
+      {props.locked ? <span title={props.saved}>{props.saved}</span> : (
+        <CellInput row={props.rowKey} column="note" label={`Note for ${props.label}`}
+          text={note.text} saved={props.saved} state={cellState(note)}
+          onText={(text) => note.type(text.slice(0, maxLineNoteLength))} onCommit={commit} onRevert={note.discard} />
+      )}
+    </div>
+  );
+}
+
+export function PanelNote(props: NoteProps) {
+  const { note, commit } = useNoteField(props);
+  return (
+    <label className="helper-field">
+      Note
+      <input maxLength={maxLineNoteLength} value={props.locked ? props.saved : note.text} readOnly={props.locked}
+        aria-invalid={!props.locked && note.error ? true : undefined}
+        onChange={(event) => note.type(event.target.value)} onBlur={() => { if (!props.locked) void commit(); }}
+        onKeyDown={(event) => {
+          if (props.locked) return;
+          if (event.key === 'Enter') { event.preventDefault(); void commit(); }
+          if (event.key === 'Escape' && note.state) { event.stopPropagation(); note.discard(); }
+        }} />
+      {props.locked ? null : <FieldNote field={note} />}
+    </label>
+  );
+}
+
+export function NoteMessage(props: NoteProps) {
+  const { note } = useNoteField(props);
+  return note.error ? <CellMessage onRevert={note.discard}>{note.error}</CellMessage> : null;
+}
+
 /** The Item cell: the name (a tap opens the line in the pane), and on a phone the status word with any mark. */
 function LineItemCell({ row, rowKey, drawId, locked, apply, open }: LineCellProps & { locked: boolean; open: (key: PaneKey) => void }) {
   const { amount, percent } = useLineFields({ row, drawId, apply });
+  const { note } = useNoteField({ drawId, lineId: row.lineId, saved: row.note ?? '', apply });
   const amountState = locked ? null : amount.state;
-  const flag = locked ? 'saved' : amount.error || percent.error ? 'refused' : amountState != null || percent.state != null || row.percentCompleteStale ? 'pending' : 'saved';
+  const flag = locked ? 'saved' : amount.error || percent.error || note.error ? 'refused'
+    : amountState != null || percent.state != null || note.state != null || row.percentCompleteStale ? 'pending' : 'saved';
   return (
     <div className="cell cell-main" data-line-id={row.lineId}>
       <button type="button" className="row-title row-open" onClick={() => open(rowKey)}>{row.label}</button>
@@ -335,6 +488,7 @@ function LineMessageCell({ row, drawId, busy, apply }: { row: DrawHelperRow; dra
     <div className="cell cell-main" data-message-for={row.lineId}>
       {amount.error ? <CellMessage onRevert={amount.discard}>{amount.error}</CellMessage> : null}
       {percent.error ? <CellMessage onRevert={percent.discard}>{percent.error}</CellMessage> : null}
+      <NoteMessage drawId={drawId} lineId={row.lineId} saved={row.note ?? ''} locked={false} apply={apply} />
       {!percent.error && percent.state == null && row.percentCompleteStale ? (
         <span className="cell-message" role="alert">
           <span className="cell-message-text">Out of date after a later Draw.</span>

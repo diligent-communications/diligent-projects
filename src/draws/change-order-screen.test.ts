@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { after, before, test } from 'node:test';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
 import { activeChangeOrderConfirmation, emptyContingencyForm, operationRequestFor, type ChangeOrderConfirmation } from './client.ts';
 import { drawsScreenHooks } from './http-transport.ts';
-import { sha256HexBytes } from './packet.ts';
+import { buildDraftPacketPreview, sha256HexBytes, verifyPacket } from './packet.ts';
 import { drawSheetRows } from './draws-sheet.ts';
-import { createDraft, drawHelperRows } from './engine.ts';
+import { createDraft, drawHelperRows, setLineAmount, setLineNote } from './engine.ts';
+import type { DrawPacketSnapshot } from './model.ts';
 import { syntheticDrawBook } from './fixtures.ts';
 import { drawColumnAmounts } from './sheet-figures.ts';
 
@@ -66,12 +69,32 @@ test('both add rows and editable amount cells use only the selected draft column
   const rows = drawSheetRows(book, drawHelperRows(book, draw.drawId), book.draws, amounts, true);
   const line = rows.find((row) => row.kind === 'line')!;
   const [editable] = sheetRowsFor(line, context);
-  assert.deepEqual(editable?.editable, ['draw:selected', 'percent']);
+  assert.deepEqual(editable?.editable, ['draw:selected', 'percent', 'note']);
   const [contingency] = sheetRowsFor(rows.find((row) => row.kind === 'add')!, context);
   const [order] = changeOrderSheetRows(rows.find((row) => row.kind === 'change-order-add')!, {
     apply: context.apply, errors: {}, setProblem: noop, addRow: { form, edit: noop, discard: noop, add: noop },
-  }, false, noop, draw.drawId, amounts.keys())!;
+  }, context)!;
   for (const row of [contingency, order]) assert.deepEqual(Object.keys(row!.cells).filter((key) => key.startsWith('draw:')), ['draw:selected']);
+  const [issued] = sheetRowsFor(line, { ...context, locked: true, draw: { ...draw, status: 'issued' } });
+  assert.deepEqual(issued?.editable, []);
+  assert.doesNotMatch(renderToStaticMarkup(issued?.cells['draw:selected']), /Amount choices|<input/);
+});
+
+test('the printed packet places a charged note beneath its line and renders the earlier packet without notes', async () => {
+  const { DrawPacket } = await vite.ssrLoadModule('/src/draws/DrawPacket.tsx') as typeof import('./DrawPacket.tsx');
+  const older: DrawPacketSnapshot = JSON.parse(readFileSync(new URL('../../checks/fixtures/draw-packet-before-items.json', import.meta.url), 'utf8'));
+  assert.ok(verifyPacket(older));
+  const oldHtml = renderToStaticMarkup(createElement(DrawPacket, { packet: older }));
+  assert.match(oldHtml, /<th[^>]*>Materials<\/th>/);
+  assert.doesNotMatch(oldHtml, /packet-line-note/);
+
+  let book = createDraft(syntheticDrawBook(), 'd1');
+  book = setLineNote(book, 'd1', 'ln-foundation', 'Forms stripped');
+  book = setLineNote(book, 'd1', 'ln-grading', 'Uncharged note');
+  book = setLineAmount(book, 'd1', 'ln-foundation', 100);
+  const html = renderToStaticMarkup(createElement(DrawPacket, { packet: buildDraftPacketPreview(book, 'd1') }));
+  assert.match(html, /Foundation<div class="draws-meta packet-line-note">Forms stripped<\/div><\/th>/);
+  assert.doesNotMatch(html, /Uncharged note/);
 });
 
 test('signed copies go through the catalog and open only if the read matches the saved fingerprint', async () => {

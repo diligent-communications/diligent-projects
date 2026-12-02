@@ -18,7 +18,7 @@ import {
   profitStatus,
 } from './engine.ts';
 import { syntheticDrawBook } from './fixtures.ts';
-import { checkedSum, DrawsError, errorMessage, formatMoney, formatRate, hasMessage, parseMoney, parsePercent, type DrawBook } from './model.ts';
+import { checkedSum, DrawsError, errorMessage, formatMoney, formatRate, hasMessage, parseDrawAmount, parseMoney, parsePercent, type DrawBook } from './model.ts';
 
 let sequence = 0;
 function context(): CommandContext {
@@ -38,6 +38,56 @@ function run(book: DrawBook, ...commands: DrawCommand[]): DrawBook {
 function rejects(fn: () => unknown, code: string) {
   assert.throws(fn, (error: unknown) => error instanceof DrawsError && error.code === code);
 }
+
+test('the amount box distinguishes cents from a percent with an adjacent suffix', () => {
+  assert.deepEqual(parseDrawAmount('70%'), { kind: 'percent', bps: 7000 });
+  assert.deepEqual(parseDrawAmount('62.5%'), { kind: 'percent', bps: 6250 });
+  assert.deepEqual(parseDrawAmount('70'), { kind: 'amount', cents: 7000 });
+  assert.deepEqual(parseDrawAmount(''), { kind: 'amount', cents: 0 });
+  for (const text of ['70 %', '%']) rejects(() => parseDrawAmount(text), 'percent_not_whole_bps');
+});
+
+test('fixed-price remainder replaces the draft amount and goes stale when earlier billing changes', () => {
+  const lineId = 'ln-foundation';
+  const remainder = { type: 'bill_remainder', drawId: 'later', lineId } as const;
+  let book = run(syntheticDrawBook(),
+    { type: 'create_draft', drawId: 'earlier' }, { type: 'create_draft', drawId: 'later' },
+    { type: 'set_tax_rate', drawId: 'earlier', taxRateBps: 0 }, { type: 'set_tax_rate', drawId: 'later', taxRateBps: 0 },
+    { type: 'apply_percent_complete', drawId: 'earlier', lineId, percentCompleteBps: 5000 },
+    remainder, { type: 'issue_draw', drawId: 'earlier' },
+  );
+  rejects(() => run(book, { type: 'issue_draw', drawId: 'later' }), 'percent_complete_stale');
+  book = run(book, { type: 'apply_percent_complete', drawId: 'later', lineId, percentCompleteBps: 7000 });
+  assert.equal(drawHelperRow(book, 'later', lineId).actualDrawCents, 200_000);
+  const leftBefore = drawHelperRow(book, 'later', lineId).unusedAllowanceCents;
+  book = run(book, remainder);
+  const row = drawHelperRow(book, 'later', lineId);
+  assert.deepEqual([row.actualDrawCents, row.percentCompleteBps, row.unusedAllowanceCents], [200_000 + leftBefore, 10000, 0]);
+  rejects(() => run(book, { type: 'set_line_amount', drawId: 'later', lineId, currentCents: 500_001 }), 'line_ceiling_exceeded');
+  book = run(book, { type: 'mark_line_done', lineId, done: true });
+  rejects(() => run(book, remainder), 'line_finished');
+  assert.equal(drawHelperRow(book, 'later', lineId).actualDrawCents, 500_000);
+});
+
+test('Cost-Plus remainder uses recorded cost and accepted markup less earlier billing', () => {
+  const fixture = syntheticDrawBook();
+  const line = fixture.lines[0]!;
+  const lineId = line.lineId;
+  Object.assign(line, { pricing: 'cost_plus', markupBps: null });
+  const remainder = { type: 'bill_remainder', drawId: 'later', lineId } as const;
+  const blank = run(fixture, { type: 'create_draft', drawId: 'later' });
+  rejects(() => run(blank, remainder), 'cost_plus_cost_missing');
+  const costed = run(blank, { type: 'set_manual_cost', lineId, manualCostCents: 100_000 });
+  rejects(() => run(costed, remainder), 'cost_plus_markup_missing');
+  costed.lines[0]!.markupBps = 2000;
+  const book = run(costed,
+    { type: 'create_draft', drawId: 'earlier' }, { type: 'set_tax_rate', drawId: 'earlier', taxRateBps: 0 },
+    { type: 'set_line_amount', drawId: 'earlier', lineId, currentCents: 70_000 }, { type: 'issue_draw', drawId: 'earlier' }, remainder,
+  );
+  const row = drawHelperRow(book, 'later', lineId);
+  assert.deepEqual([row.actualDrawCents, row.percentCompleteBps, row.unusedAllowanceCents], [50_000, null, 0]);
+  rejects(() => run(book, { type: 'set_line_amount', drawId: 'later', lineId, currentCents: 50_001 }), 'line_ceiling_exceeded');
+});
 
 test('Cost-Plus needs recorded cost and accepted markup, and a zero markup can bill past the estimate', () => {
   const fixture = syntheticDrawBook();

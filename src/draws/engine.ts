@@ -8,6 +8,7 @@ import {
   isDrawsId,
   isWholeCents,
   maxCostCodeLength,
+  maxLineNoteLength,
   type ContingencyRow,
   type Draw,
   type DrawBook,
@@ -170,6 +171,7 @@ export type DrawHelperRow = {
   /** No amount is available to bill when a Cost-Plus ceiling is unknown. */
   unusedAllowanceCents: number;
   percentCompleteBps: number | null;
+  note: string | null;
   /** The percent-complete amount was figured before a later Draw was issued; issue is blocked until it is entered again. */
   percentCompleteStale: boolean;
   /** Hand-entered part of the recorded cost; attached vendor bills make up the rest. */
@@ -208,7 +210,8 @@ export function drawHelperRow(book: DrawBook, drawId: string, lineId: string): D
   const prior = draw.status === 'issued' && draw.issue
     ? priorBilledCents(book, lineId, draw.issue.drawNumber)
     : priorBilledCents(book, lineId);
-  const actual = entryCents(draw, lineId);
+  const entry = draw.entries.find((item) => item.lineId === lineId);
+  const actual = entry?.currentCents ?? 0;
   const toDate = checkedAdd(prior, actual);
   const recorded = recordedCostCents(book, lineId);
   const basis = line.overrideCostCents ?? recorded;
@@ -231,7 +234,8 @@ export function drawHelperRow(book: DrawBook, drawId: string, lineId: string): D
     actualDrawCents: actual,
     toDateCents: toDate,
     unusedAllowanceCents: ceiling == null ? 0 : ceiling - toDate,
-    percentCompleteBps: draw.entries.find((entry) => entry.lineId === lineId)?.percentCompleteBps ?? null,
+    percentCompleteBps: entry?.percentCompleteBps ?? null,
+    note: entry?.note ?? null,
     percentCompleteStale: percentCompleteIsStale(book, drawId, lineId),
     manualCostCents: line.manualCostCents,
     recordedCostCents: recorded,
@@ -321,11 +325,11 @@ export function issueBlockers(book: DrawBook, drawId: string): string[] {
   if (draw.taxRateBps == null) blockers.push('tax_rate_missing');
   if (drawTotals(book, drawId).subtotalCents === 0) blockers.push('draw_empty');
   const billedEntries = draw.entries.filter((entry) => entry.currentCents > 0);
+  if (billedEntries.some((entry) => percentCompleteIsStale(book, drawId, entry.lineId))) blockers.push('percent_complete_stale');
   for (const entry of billedEntries) {
     const refusal = lineAmountRefusal(book, entry.lineId, entry.currentCents);
     if (refusal && !blockers.includes(refusal.code)) blockers.push(refusal.code);
   }
-  if (billedEntries.some((entry) => percentCompleteIsStale(book, drawId, entry.lineId))) blockers.push('percent_complete_stale');
   if (draw.final && otherDraftIds(book, drawId).length > 0) blockers.push('final_other_drafts_open');
   if (reopenedDraftAhead(book, draw)) blockers.push('reopened_draw_open');
   const ledger = contingencyLedger(book);
@@ -384,7 +388,10 @@ export function reopenDraw(book: DrawBook, drawId: string): DrawBook {
   ];
   target.status = 'draft';
   target.issue = null;
-  const lineIds = new Set(book.lines.map((line) => line.lineId));
+  const lineIds = new Set([
+    ...book.lines.map((line) => line.lineId),
+    ...(book.changeOrders ?? []).filter((order) => order.status === 'draft').map((order) => order.changeOrderId),
+  ]);
   target.entries = target.entries.filter((entry) => entry.currentCents > 0 || lineIds.has(entry.lineId));
   return next;
 }
@@ -459,10 +466,7 @@ function lineAmountRefusal(book: DrawBook, lineId: string, currentCents: number)
     markupBps: line.markupBps,
     ceilingCents: ceiling,
   } : {};
-  if (ceiling === null) {
-    const code = terms.recordedCostCents == null ? 'cost_plus_cost_missing' : 'cost_plus_markup_missing';
-    return new DrawsError(code, { lineId, ...terms });
-  }
+  if (ceiling === null) return missingCostPlusTerms(book, line);
   if (currentCents > ceiling - prior) {
     return new DrawsError('line_ceiling_exceeded', {
       lineId,
@@ -474,6 +478,12 @@ function lineAmountRefusal(book: DrawBook, lineId: string, currentCents: number)
     });
   }
   return null;
+}
+
+function missingCostPlusTerms(book: DrawBook, line: DrawLine): DrawsError {
+  const recorded = recordedCostCents(book, line.lineId);
+  const code = recorded == null ? 'cost_plus_cost_missing' : 'cost_plus_markup_missing';
+  return new DrawsError(code, { lineId: line.lineId, recordedCostCents: recorded, markupBps: line.markupBps, ceilingCents: null });
 }
 
 /**
@@ -525,6 +535,34 @@ export function applyPercentComplete(book: DrawBook, drawId: string, lineId: str
   if (line.pricing === 'cost_plus') throw new DrawsError('percent_not_for_cost_plus', { lineId });
   const cents = percentCompleteSuggestionCents(line.approvedCents, percentCompleteBps, priorBilledCents(book, lineId));
   return putEntry(book, drawId, lineId, cents, percentCompleteBps);
+}
+
+/** Replace this draft's amount with the ceiling less earlier billing. Fixed-price uses the percent path. */
+export function billRemainder(book: DrawBook, drawId: string, lineId: string): DrawBook {
+  findDraft(book, drawId);
+  const line = findLine(book, lineId);
+  if (line.done) throw new DrawsError('line_finished', { lineId });
+  if (line.pricing !== 'cost_plus') return applyPercentComplete(book, drawId, lineId, 10000);
+  const ceiling = lineCeilingCents(book, line);
+  if (ceiling === null) throw missingCostPlusTerms(book, line);
+  return setLineAmount(book, drawId, lineId, Math.max(0, ceiling - priorBilledCents(book, lineId)));
+}
+
+/** A pending change order may carry a note before approval gives it a billable line with the same ID. */
+export function setLineNote(book: DrawBook, drawId: string, lineId: string, note: string): DrawBook {
+  findDraft(book, drawId);
+  const pendingOrder = book.changeOrders?.some((order) => order.status === 'draft' && order.changeOrderId === lineId);
+  if (!pendingOrder) findLine(book, lineId);
+  if (typeof note !== 'string' || note.length > maxLineNoteLength) {
+    throw new DrawsError('invalid_input', { field: 'note' });
+  }
+  const next = cloneBook(book);
+  const entries = findDraw(next, drawId).entries;
+  const entry = entries.find((item) => item.lineId === lineId);
+  if (note && entry) entry.note = note;
+  else if (note) entries.push({ lineId, currentCents: 0, percentCompleteBps: null, note });
+  else if (entry) delete entry.note;
+  return next;
 }
 
 /**

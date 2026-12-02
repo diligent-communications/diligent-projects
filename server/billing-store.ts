@@ -22,6 +22,7 @@ export const billingBackupFiles = { record: 'billing.json', files: /^billing-log
 
 export type BillingHistoryEntry = {
   requestId: string; operation: string; actor: Actor; at: string; subject: string; revision: number;
+  relatedSubject?: string;
   note?: { kind: 'legacy_contract_signer'; signerName: string; signerTitle: string };
 };
 
@@ -47,7 +48,7 @@ export type BillingDatabase = {
 export type BillingWriteRequest = { requestId: string; contentHash: string; meta: { actor: Actor; operation: string; at: string } };
 
 /** What a change returns: the record it wrote (as `subject`, such as `invoice:inv-1`), that record's new revision, and the answer a replay returns. */
-export type BillingChange = { subject: string; revision: number; data: unknown };
+export type BillingChange = { subject: string; relatedSubject?: string; revision: number; data: unknown };
 
 export type BillingApplyResult =
   | { status: 'accepted'; replayed: boolean; requestId: string; subject: string; revision: number; entry: BillingHistoryEntry | null; data: unknown }
@@ -205,6 +206,7 @@ export function createBillingStore(directory: string): BillingStore {
       }
       const result = change(database);
       const entry: BillingHistoryEntry = { requestId: request.requestId, operation: request.meta.operation, actor: request.meta.actor, at: request.meta.at, subject: result.subject, revision: result.revision };
+      if (result.relatedSubject) entry.relatedSubject = result.relatedSubject;
       if (legacy?.business.signerName === undefined && legacy?.business.signerTitle === undefined && legacy?.contract) {
         const { signerName = '', signerTitle = '' } = legacy.contract;
         const waiver = legacy.waivers;

@@ -192,6 +192,8 @@ A job whose Draws have been opened can reopen from its device copy while the loc
 | `draws.set_tax_rate` | write | Draws totals: Tax rate % | `POST /api/operations/draws.set_tax_rate` (the app) | `projects draws.set_tax_rate` | `draws_set_tax_rate` |
 | `draws.apply_suggestion` | write | Draw Helper: Bill suggested | `POST /api/operations/draws.apply_suggestion` (the app when online) | `projects draws.apply_suggestion` | `draws_apply_suggestion` |
 | `draws.set_line_amount` | write | Draws sheet: This Draw | `POST /api/operations/draws.set_line_amount` (the app) | `projects draws.set_line_amount` | `draws_set_line_amount` |
+| `draws.bill_remainder` | write | Draws sheet: This Draw menu, Remainder | `POST /api/operations/draws.bill_remainder` (the app) | `projects draws.bill_remainder` | `draws_bill_remainder` |
+| `draws.set_line_note` | write | Draws sheet: Note, or the line panel on a phone | `POST /api/operations/draws.set_line_note` (the app) | `projects draws.set_line_note` | `draws_set_line_note` |
 | `draws.apply_percent_complete` | write | Draws sheet: % | `POST /api/operations/draws.apply_percent_complete` (the app) | `projects draws.apply_percent_complete` | `draws_apply_percent_complete` |
 | `draws.mark_line_done` | write | Draws sheet: Done | `POST /api/operations/draws.mark_line_done` (the app) | `projects draws.mark_line_done` | `draws_mark_line_done` |
 | `draws.set_manual_cost` | write | Draw Helper pane: Cost entered by hand | `POST /api/operations/draws.set_manual_cost` (the app) | `projects draws.set_manual_cost` | `draws_set_manual_cost` |
@@ -279,7 +281,8 @@ Billing is Projects-wide, not per job: one invoice number series, Billing custom
 | `billing.read_logo` | read | Business: thumbnail | `POST /api/operations/billing.read_logo` | `projects billing.read_logo` | `billing_read_logo` |
 | `billing.list_customers` | read | Customers; the Customer picker on a draft; the Bill to picker in Draws | `POST /api/operations/billing.list_customers` | `projects billing.list_customers` | `billing_list_customers` |
 | `billing.get_customer` | read | Customers: a customer's pane | `POST /api/operations/billing.get_customer` | `projects billing.get_customer` | `billing_get_customer` |
-| `billing.create_customer` | write | Customers: New customer in the header line; New customer… on a draft | `POST /api/operations/billing.create_customer` | `projects billing.create_customer` | `billing_create_customer` |
+| `billing.create_customer` | write | Customers: New customer dialog | `POST /api/operations/billing.create_customer` | `projects billing.create_customer` | `billing_create_customer` |
+| `billing.create_invoice_customer` | write | Draft invoice: New customer dialog | `POST /api/operations/billing.create_invoice_customer` | `projects billing.create_invoice_customer` | `billing_create_invoice_customer` |
 | `billing.update_customer` | write | Customers: a customer's name opens it in the pane; Save customer | `POST /api/operations/billing.update_customer` | `projects billing.update_customer` | `billing_update_customer` |
 | `billing.list_invoices` | read | Invoices, including `query` for a case-insensitive substring of number or displayed customer name; the Bill to default in Draws | `POST /api/operations/billing.list_invoices` | `projects billing.list_invoices` | `billing_list_invoices` |
 | `billing.get_invoice` | read | An invoice: Edit and Preview of a draft, the face of an issued or void invoice with its waiver when present | `POST /api/operations/billing.get_invoice` | `projects billing.get_invoice` | `billing_get_invoice` |
