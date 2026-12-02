@@ -101,6 +101,7 @@ function DraftWaiver({ book, draw, drawNumber, billing, billToId }: { book: Draw
     </p>
   );
   const { settings, billTo } = read;
+  if (!settings.waivers.enabled) return null;
   if (!(draw.final ? settings.waivers.finalText : settings.waivers.progressText).trim()) {
     return draw.final ? <p className="draws-error" role="status">{messageForCode('waiver_text_missing')}</p> : null;
   }
@@ -111,7 +112,7 @@ function DraftWaiver({ book, draw, drawNumber, billing, billToId }: { book: Draw
     packet, number: draftNumberText, seller: settings.business, replacesNumber: null,
     billTo: { customerId: customer?.customerId ?? null, name: customer?.name ?? book.customerLabel, billingAddress: customer?.billingAddress ?? '' },
   });
-  const waiver = buildDrawWaiver(face, settings.waivers);
+  const waiver = buildDrawWaiver(face, settings.waivers, settings.business);
   if (!waiver) return null;
   return (
     <section className="draw-packet invoice-waiver draws-draft-waiver" aria-label={waiver.title}>

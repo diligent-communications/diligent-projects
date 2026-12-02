@@ -127,7 +127,7 @@ function writeDrawInvoice(database: BillingDatabase, jobId: string, draw: Draw, 
   const replaced = priorId ? ownValue(database.invoices, priorId) ?? null : null;
   const { sequence, number } = allocateInvoiceNumber(database);
   const face = buildDrawFace({ number, seller: database.settings.business, billTo, packet: issue.snapshot, replacesNumber: replaced?.number ?? null });
-  const waiver = waivers.enabled ? buildDrawWaiver(face, waivers) : undefined;
+  const waiver = buildDrawWaiver(face, waivers, database.settings.business);
   if (waiver) face.waiver = waiver;
   const invoice: Invoice = {
     invoiceId,

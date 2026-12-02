@@ -75,35 +75,40 @@ test('a failed read where the local API did not answer says what could not be re
   assert.match(html, /<button type="button" class="button">Retry<\/button>/);
 });
 
-test('Settings keeps signer names and titles and puts wording in the Documents section', async () => {
+test('Settings shows one signer in Documents and the website and logo in Business', async () => {
   const { SettingsForm } = await load<SettingsModule>('/src/billing/SettingsScreen.tsx');
   const { defaultContract } = await load<typeof import('./contract-wording.ts')>('/src/billing/contract-wording.ts');
   const { defaultWaivers } = await load<typeof import('./waiver.ts')>('/src/billing/waiver.ts');
   const section = settingsModel('documents').current;
   assert.equal(section.id, 'documents');
-  const html = renderToStaticMarkup(createElement(SettingsForm, {
-    section,
-    settings: {
+  const settings = {
       revision: 1,
       prefix: 'INV-',
       nextNumber: 1,
       nextNumberText: 'INV-0001',
-      business: { name: '', address: '', phone: '', email: '' },
-      waivers: { ...defaultWaivers, signerName: 'Waiver Signer' },
+      logo: null,
+      business: { name: '', address: '', phone: '', email: '', website: 'builder.example.test', signerName: 'Sample Signer', signerTitle: 'Sample Role' },
+      waivers: { ...defaultWaivers, signerName: 'Sample Signer', signerTitle: 'Sample Role' },
       contract: { ...defaultContract, text: 'Synthetic terms for {contractAmount}.', signerName: 'Sample Signer', signerTitle: 'Sample Role' },
-    },
-    send: async () => ({ ok: false as const, kind: 'refused' as const, code: 'x', message: 'x', details: {} }),
-  }));
-  assert.match(html, /aria-label="Contract"><h3>Contract<\/h3><div class="settings-block">/);
+  };
+  const send = async () => ({ ok: false as const, kind: 'refused' as const, code: 'x', message: 'x', details: {} });
+  const html = renderToStaticMarkup(createElement(SettingsForm, { section, settings, send }));
+  assert.match(html, /aria-label="Business signer"><h3>Business signer<\/h3><div class="settings-block">/);
   assert.match(html, /aria-label="Wording"><h3>Wording<\/h3><div class="settings-block">/);
   assert.match(html, /aria-label="Lien waivers"><h3>Lien waivers<\/h3><div class="settings-block">/);
   assert.doesNotMatch(html, /Business name|Invoice prefix|Unlock estimate/);
   assert.doesNotMatch(html, /Synthetic terms for \{contractAmount\}/);
-  assert.match(html, /id="setting-contract-signer-name"[^>]*value="Sample Signer"/);
-  assert.match(html, /for="setting-contract-signer-name">Contract signer name<\/label>/);
-  assert.match(html, /id="setting-contract-signer-title"[^>]*value="Sample Role"/);
-  assert.match(html, /for="setting-contract-signer-title">Contract signer title<\/label>/);
-  assert.match(html, /id="setting-signer-name"[^>]*value="Waiver Signer"/, 'the waiver signer row stays');
+  assert.match(html, /id="setting-signer-name"[^>]*value="Sample Signer"/);
+  assert.match(html, /for="setting-signer-name">Signer<\/label>/);
+  assert.match(html, /id="setting-signer-title"[^>]*value="Sample Role"/);
+  assert.match(html, /for="setting-signer-title">Signer&#x27;s title<\/label>/);
+  assert.doesNotMatch(html, /Waiver signer|Contract signer/);
+  const businessSection = settingsModel('business').current;
+  assert.equal(businessSection.id, 'business');
+  const business = renderToStaticMarkup(createElement(SettingsForm, { section: businessSection, settings, send }));
+  assert.match(business, /id="setting-business-website"[^>]*value="builder\.example\.test"/);
+  assert.match(business, /No logo\. The business name prints in its place\./);
+  assert.doesNotMatch(business, /id="setting-signer-name"/);
 });
 
 test('the next invoice previews as it will print, and shows a dash while the prefix or number would be refused', async () => {
@@ -120,8 +125,9 @@ test('each settings write contains only the edited field and keeps numbers numer
   const { rowPatch } = await load<SettingsModule>('/src/billing/SettingsScreen.tsx');
   assert.deepEqual(rowPatch(['business', 'phone'], '555-0100'), { input: { business: { phone: '555-0100' } } });
   assert.deepEqual(rowPatch(['business', 'address'], '1 Example Way\nSampletown'), { input: { business: { address: '1 Example Way\nSampletown' } } });
-  assert.deepEqual(rowPatch(['waivers', 'signerName'], ''), { input: { waivers: { signerName: '' } } });
-  assert.deepEqual(rowPatch(['contract', 'signerTitle'], 'Sample Role'), { input: { contract: { signerTitle: 'Sample Role' } } });
+  assert.deepEqual(rowPatch(['business', 'signerName'], ''), { input: { business: { signerName: '' } } });
+  assert.deepEqual(rowPatch(['business', 'signerTitle'], 'Sample Role'), { input: { business: { signerTitle: 'Sample Role' } } });
+  assert.deepEqual(rowPatch(['business', 'website'], 'builder.example.test'), { input: { business: { website: 'builder.example.test' } } });
   assert.deepEqual(rowPatch(['prefix'], 'SYN-'), { input: { prefix: 'SYN-' } });
   assert.deepEqual(rowPatch(['nextNumber'], ' 123 '), { input: { nextNumber: 123 } });
   assert.match(rowPatch(['nextNumber'], '9007199254740992').error ?? '', /whole number/);

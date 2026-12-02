@@ -6,7 +6,7 @@ const sections = [
   {
     id: 'business', label: 'Business', icon: 'business',
     description: 'What prints at the top of your documents.',
-    groups: [{ id: 'printed', title: 'Printed on documents', rows: ['business-name', 'business-address', 'business-phone', 'business-email'] }],
+    groups: [{ id: 'printed', title: 'Printed on documents', rows: ['business-name', 'business-address', 'business-phone', 'business-email', 'business-website', 'business-logo'] }],
   },
   {
     id: 'invoices', label: 'Invoices', icon: 'invoices',
@@ -15,11 +15,11 @@ const sections = [
   },
   {
     id: 'documents', label: 'Documents', icon: 'preview',
-    description: 'The wording and the names printed on waivers and contracts.',
+    description: 'The wording and signer for your documents.',
     groups: [
       { id: 'wording', title: 'Wording', rows: [...paperIds, exclusionsId, 'load-wording'] },
-      { id: 'waivers', title: 'Lien waivers', rows: ['waiver-on-every-draw', 'signer-name', 'signer-title'] },
-      { id: 'contract', title: 'Contract', rows: ['contract-signer-name', 'contract-signer-title'] },
+      { id: 'waivers', title: 'Lien waivers', rows: ['waiver-on-every-draw'] },
+      { id: 'signer', title: 'Business signer', rows: ['signer-name', 'signer-title'] },
     ],
   },
   {

@@ -111,13 +111,14 @@ test('the proposal prints its saved sections and the contract prints frozen word
     jobId: 'SYN-PAPER', customerName: 'Synthetic Customer', customerPhone: '', siteLabel: '12 Test Lane',
     templateId: template.id, draft, documents: [{ id: 'plan-a', name: 'synthetic-plan.txt', sha256: 'abc', mediaType: 'text/plain', byteLength: 3 }],
   };
-  const business = { name: 'Synthetic Builder', address: '100 Test Lane', phone: '555-0100', email: '' };
+  const business = { name: 'Synthetic Builder', address: '100 Test Lane', phone: '555-0100', email: 'builder@example.test', website: 'builder.example.test' };
   const packet = buildPacket(snapshot, 3, template, { business, contract: { text: 'Wording held for the contract.', signerName: '', signerTitle: '' } });
   const proposal = renderToStaticMarkup(createElement(PacketPreview, { packet, view: 'proposal' }));
   assert.deepEqual(Array.from(proposal.matchAll(/<h[12]>([^<>]+)<\/h[12]>/g), (match) => match[1]), [
     'Proposal', 'Specifications', 'Pricing', 'Costs paid directly by the owner', 'Schedule template', 'Marked-up plans', 'Exclusions', 'Owner obligations',
   ]);
   assert.match(proposal, /<h1>Proposal<\/h1>.*Synthetic Builder.*Synthetic Customer.*12 Test Lane/);
+  assert.match(proposal, /builder@example\.test<\/div><div>builder\.example\.test<\/div>/);
   assert.match(proposal, /Contractor proposed charge.*data-contractor-charge="170500">\$1,705\.00/);
   assert.match(proposal, /Building permit.*\$500\.00.*>Owner<.*>\$0\.00</);
   assert.match(proposal, /Street use permit.*>Not known yet<.*>Owner<.*>\$0\.00</);
@@ -127,6 +128,7 @@ test('the proposal prints its saved sections and the contract prints frozen word
   assert.match(proposal, /Gutter guards · Known cost \$150\.00, not a contractor charge.*>Landscaping<\/p>/);
   assert.doesNotMatch(proposal, /<svg|sample|Wording held|\d{4}-\d{2}-\d{2}/i);
   const contract = renderToStaticMarkup(createElement(PacketPreview, { packet, view: 'contract' }));
+  assert.match(contract, /builder@example\.test<\/div><div>builder\.example\.test<\/div>/);
   assert.match(contract, /Synthetic Builder.*Building permit.*\$500\.00.*Street use permit.*Not known yet.*Gutter guards.*Landscaping/);
   assert.match(contract, /<section class="no-print"><h2>Terms<\/h2><p class="contract-wording">Wording held for the contract\.<\/p><\/section>/);
   assert.doesNotMatch(contract, /sample/i);

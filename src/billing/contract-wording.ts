@@ -9,7 +9,6 @@ export type ContractWording = {
 
 export const defaultContract: ContractWording = { text: '', signerName: '', signerTitle: '' };
 export const contractTextLimit = 20_000;
-export const contractSignerLimit = 200;
 export const contractFields = ['business', 'customer', 'jobSite', 'contractAmount', 'contingency', 'estimateRevision', 'acceptedDate'] as const;
 
 /** The first `{name}` that is not a contract field, or undefined when every field is allowed. */

@@ -91,8 +91,7 @@ test('the mixed money run issues both waivers and reissues the Final Draw under 
       pack: waiverPack('Progress for {invoiceNumber}: {amount}.', 'Final for {invoiceNumber}: {amount}.'),
     }));
     ok(await mcp('billing.update_settings', {
-      ...settingsWrite, business: { name: 'Synthetic Building Company' },
-      waivers: { signerName: 'Synthetic Signer', signerTitle: 'Sample Role' },
+      ...settingsWrite, business: { name: 'Synthetic Building Company', signerName: 'Synthetic Signer', signerTitle: 'Sample Role' },
     }));
 
     ok(await cli('job.create', { jobId, customerName: 'Synthetic Customer A', siteLabel: 'Sample job site' }));

@@ -1,9 +1,8 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { nextNumberPreview } from './display.ts';
-import { readBilling, type BillingWriter, type SettingsView } from './http-transport.ts';
-import { contractSignerLimit } from './contract-wording.ts';
-import { limits, prefixPattern } from './model.ts';
-import { waiverSignerLimit } from './waiver.ts';
+import { readBilling, type BillingWriter, type LogoRead, type SettingsView } from './http-transport.ts';
+import { limits, maxLogoBytes, prefixPattern, type BusinessLogo } from './model.ts';
+import { bytesToBase64 } from '../draws/client.ts';
 import { ReadGate, useBillingRead } from './ReadGate.tsx';
 import { DocumentsSettings } from './DocumentsSettings.tsx';
 import type { SettingsRowId, SettingsSection } from '../settings/sections.ts';
@@ -45,9 +44,7 @@ export function nextInvoiceText(prefix: string, nextNumber: string, refused: boo
 
 type Field =
   | readonly ['prefix' | 'nextNumber']
-  | readonly ['business', keyof SettingsView['business']]
-  | readonly ['waivers', 'signerName' | 'signerTitle']
-  | readonly ['contract', keyof SettingsView['contract']];
+  | readonly ['business', keyof SettingsView['business']];
 
 type Row = {
   id: string;
@@ -65,10 +62,9 @@ const fieldRows: Partial<Record<BillingSection['groups'][number]['rows'][number]
     { id: 'business-address', title: 'Address', description: 'Printed under the business name.', field: ['business', 'address'], maxLength: limits.businessAddress },
     { id: 'business-phone', title: 'Phone', description: 'Printed with the address.', field: ['business', 'phone'], maxLength: limits.phone, inputMode: 'tel' },
     { id: 'business-email', title: 'Email', description: 'Printed with the address.', field: ['business', 'email'], maxLength: limits.email, inputMode: 'email' },
-    { id: 'signer-name', title: 'Waiver signer name', description: 'Printed on the signature line of every waiver.', field: ['waivers', 'signerName'], maxLength: waiverSignerLimit },
-    { id: 'signer-title', title: 'Waiver signer title', description: "Printed under the waiver signer's name.", field: ['waivers', 'signerTitle'], maxLength: waiverSignerLimit },
-    { id: 'contract-signer-name', title: 'Contract signer name', description: "Printed on the contractor's signature line.", field: ['contract', 'signerName'], maxLength: contractSignerLimit },
-    { id: 'contract-signer-title', title: 'Contract signer title', description: "Printed under the contract signer's name.", field: ['contract', 'signerTitle'], maxLength: contractSignerLimit },
+    { id: 'business-website', title: 'Website', description: 'Printed with the address.', field: ['business', 'website'], maxLength: limits.businessWebsite },
+    { id: 'signer-name', title: 'Signer', description: 'The person who signs for the business on every document.', field: ['business', 'signerName'], maxLength: limits.businessSigner },
+    { id: 'signer-title', title: "Signer's title", description: "Printed under the signer's name.", field: ['business', 'signerTitle'], maxLength: limits.businessSigner },
 ] satisfies Row[]).map((row) => [row.id, row]));
 
 function rowValue(settings: SettingsView, field: Field): string {
@@ -76,8 +72,6 @@ function rowValue(settings: SettingsView, field: Field): string {
     case 'prefix':
     case 'nextNumber': return String(settings[field[0]]);
     case 'business': return settings.business[field[1]];
-    case 'waivers': return settings.waivers[field[1]];
-    case 'contract': return settings.contract[field[1]];
   }
 }
 
@@ -93,6 +87,69 @@ export function rowPatch([group, key]: Field, text: string) {
 }
 
 type Edit = { text?: string; state?: 'saving' | 'saved' | 'refused'; error?: string; stale?: boolean };
+
+const logoId = 'business-logo';
+
+function LogoThumbnail({ sha256 }: { sha256: string }) {
+  const [url, setUrl] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [attempt, retry] = useState(0);
+  useEffect(() => {
+    let live = true;
+    let objectUrl: string | undefined;
+    void readBilling<LogoRead>('read_logo').then((result) => {
+      if (!live) return;
+      if (!result.ok || result.value.document.sha256 !== sha256) {
+        setError(result.ok ? 'The logo changed. Reload Settings.' : result.message);
+        return;
+      }
+      const bytes = Uint8Array.from(atob(result.value.bytesBase64), (byte) => byte.charCodeAt(0));
+      objectUrl = URL.createObjectURL(new Blob([bytes], { type: result.value.document.mediaType }));
+      setUrl(objectUrl);
+    });
+    return () => {
+      live = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [sha256, attempt]);
+  if (error) return <div className="settings-refusal">
+    <span className="field-error" role="alert">{error}</span>
+    <button type="button" className="button" onClick={() => { setError(null); retry((count) => count + 1); }}>Retry</button>
+  </div>;
+  return url ? <img className="settings-logo-thumbnail" src={url} alt="Business logo" /> : null;
+}
+
+function LogoRow({ logo, edit, save, revert }: {
+  logo: BusinessLogo | null; edit: Edit; save: (file: File | null) => void; revert: () => void;
+}) {
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [confirm, setConfirm] = useState(false);
+  const disabled = edit.state === 'saving' || edit.stale;
+  return (
+    <SettingsRow id={logoId} title="Logo"
+      description={logo ? 'Printed at the top of every document.' : 'No logo. The business name prints in its place.'}
+      refusal={edit.error ? { message: edit.error, revert } : undefined}>
+      <input ref={fileInput} type="file" hidden accept="image/png,image/jpeg" aria-label="Choose logo file"
+        onChange={(event) => {
+          const file = event.currentTarget.files?.[0];
+          event.currentTarget.value = '';
+          if (file) save(file);
+        }} />
+      <div className="settings-entry settings-logo">
+        {logo && <LogoThumbnail key={logo.sha256} sha256={logo.sha256} />}
+        {confirm ? <>
+          <button type="button" className="button is-danger" onClick={() => { setConfirm(false); save(null); }}>Remove logo</button>
+          <button type="button" className="button" onClick={() => setConfirm(false)}>Cancel</button>
+        </> : <>
+          <button type="button" className="button" disabled={disabled} onClick={() => fileInput.current?.click()}>{logo ? 'Replace…' : 'Add…'}</button>
+          {logo && <button type="button" className="button" disabled={disabled} onClick={() => setConfirm(true)}>Remove…</button>}
+        </>}
+        {edit.state === 'saved' ? <span className="settings-feedback" role="status">Saved</span> : null}
+        {edit.state === 'saving' ? <span className="settings-feedback" role="status">Saving…</span> : null}
+      </div>
+    </SettingsRow>
+  );
+}
 
 export function SettingsForm({ settings, send, section }: { settings: SettingsView; send: BillingWriter; section: BillingSection | null }) {
   const latest = useRef(settings);
@@ -152,6 +209,44 @@ export function SettingsForm({ settings, send, section }: { settings: SettingsVi
       latest.current = result.data;
       setSaved(result.data);
       change(row.id, { state: 'saved' });
+    });
+  }
+
+  function saveLogo(file: File | null) {
+    if (pending.current.has(logoId)) return;
+    const previous = latest.current.logo?.sha256;
+    pending.current.add(logoId);
+    change(logoId, { state: 'saving' });
+    queue.current = queue.current.then(async () => {
+      try {
+        if (latest.current.logo?.sha256 !== previous) {
+          change(logoId, { state: 'refused', error: 'The logo changed elsewhere. Revert to use the saved logo.', stale: true });
+          return;
+        }
+        let upload = {};
+        if (file) {
+          if (file.size < 1 || file.size > maxLogoBytes) {
+            change(logoId, { state: 'refused', error: 'The logo must be from 1 byte to 1 MB.' });
+            return;
+          }
+          upload = {
+            document: { fileName: file.name, mediaType: file.type },
+            documentBase64: bytesToBase64(new Uint8Array(await file.arrayBuffer())),
+          };
+        }
+        const result = await send<{ logo: BusinessLogo | null }>(file ? 'set_logo' : 'remove_logo', { baseRevision: latest.current.revision, ...upload });
+        if (!result.ok) {
+          change(logoId, { state: 'refused', error: result.message, stale: result.kind === 'stale' });
+          return;
+        }
+        latest.current = { ...latest.current, logo: result.data.logo, revision: result.revision };
+        setSaved(latest.current);
+        change(logoId, { state: 'saved' });
+      } catch {
+        change(logoId, { state: 'refused', error: 'The logo file could not be read.' });
+      } finally {
+        pending.current.delete(logoId);
+      }
     });
   }
 
@@ -221,6 +316,7 @@ export function SettingsForm({ settings, send, section }: { settings: SettingsVi
         {group.rows.map((id) => {
           const field = fieldRows[id];
           if (field) return renderRow(field);
+          if (id === logoId) return <LogoRow key={id} logo={saved.logo} edit={edits[id] ?? {}} save={saveLogo} revert={() => revert(id)} />;
           if (id !== 'next-invoice') return documents[id];
           return (
             <SettingsRow key={id} id={id} title="Next invoice" description="What the next invoice will be numbered.">
