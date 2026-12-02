@@ -69,7 +69,7 @@ function paragraphRuns(parts: readonly ParagraphPart[]): Run[] {
   });
 }
 
-function wrap(runs: readonly Run[], maxWidth: number, size: number, measureRun = measure): RunPosition[][] {
+function wrap(runs: readonly Run[], maxWidth: number, size: number, measureRun: typeof measureWaiver = measure): RunPosition[][] {
   const lines: RunPosition[][] = [[]];
   let x = 0;
   let gap = 0;
