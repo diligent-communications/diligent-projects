@@ -152,10 +152,13 @@ test('notice field edits send one explicit clear or an exact date or cents value
   assert.deepEqual(rowPatch(date, ''), { input: { business: { contractorRegistrationExpirationDate: null } } });
   assert.match(rowPatch(date, '2027-02-29').error ?? '', /real date/);
   const amount = ['business', 'contractorBondOrDepositCents'] as const;
-  for (const [text, cents] of [['', null], ['0', 0], ['$12,345.67', 1234567], ['$90,071,992,547,409.91', Number.MAX_SAFE_INTEGER]] as const) {
+  for (const [text, cents] of [['', null], ['0', 0], ['0.01', 1], ['1,234.5', 123450],
+    ['$12,345.67', 1234567], ['$90,071,992,547,409.91', Number.MAX_SAFE_INTEGER]] as const) {
     assert.deepEqual(rowPatch(amount, text), { input: { business: { contractorBondOrDepositCents: cents } } });
   }
-  for (const text of ['$', '-1', '1.001', '1e2', '90071992547409.92']) assert.ok(rowPatch(amount, text).error, text);
+  for (const text of ['$', '-1', '1.001', '1e2', '90071992547409.92', '0,01', '12,34.56', '1,,234', '1,234.5,6']) {
+    assert.ok(rowPatch(amount, text).error, text);
+  }
 });
 
 test('the wording dialog shows full text, allowed fields and a named refusal with Save and Cancel', async () => {

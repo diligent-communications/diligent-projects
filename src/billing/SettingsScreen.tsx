@@ -105,21 +105,29 @@ export function rowPatch([group, key]: Field, text: string) {
         : { input: { business: { [key]: trimmed || null } } };
     case 'contractorBondOrDepositCents': {
       if (!trimmed) return { input: { business: { [key]: null } } };
+      // Validate the notice amount before the shared parser removes grouping commas.
+      if (!/^\$?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?$/.test(trimmed)) {
+        return { error: 'Enter dollars and cents, like 1250.00 or 1,250.00.' };
+      }
       try {
-        const cents = parseMoney(trimmed);
-        if (cents !== null) return { input: { business: { [key]: cents } } };
+        return { input: { business: { [key]: parseMoney(trimmed) } } };
       } catch (error) {
         if (!(error instanceof DrawsError)) throw error;
         return { error: error.message };
       }
-      return { error: 'Enter dollars and cents, like 1250.00.' };
     }
     default:
       return { input: { business: { [key!]: text } } };
   }
 }
 
-type Edit = { text?: string; state?: 'saving' | 'saved' | 'refused'; error?: string; stale?: boolean };
+type Edit = {
+  text?: string;
+  originalValue?: string;
+  state?: 'saving' | 'saved' | 'refused';
+  error?: string;
+  stale?: boolean;
+};
 
 const logoId = 'business-logo';
 
@@ -215,29 +223,30 @@ export function SettingsForm({ settings, send, section }: { settings: SettingsVi
 
   function save(row: Row, text: string) {
     if (pending.current.has(row.id) || edits[row.id]?.stale) return;
-    const previous = rowValue(latest.current, row.field);
+    const draft = { text, originalValue: edits[row.id]?.originalValue };
+    const previous = draft.originalValue ?? rowValue(latest.current, row.field);
     if (text === previous || (row.field[0] === 'nextNumber' && invoiceNumber(text) === latest.current.nextNumber)) {
       if (edits[row.id]?.text !== undefined) change(row.id, {});
       return;
     }
     const patch = rowPatch(row.field, text);
     if (patch.error !== undefined) {
-      change(row.id, { text, state: 'refused', error: patch.error });
+      change(row.id, { ...draft, state: 'refused', error: patch.error });
       return;
     }
     pending.current.add(row.id);
-    change(row.id, { text, state: 'saving' });
+    change(row.id, { ...draft, state: 'saving' });
     // Local commits take turns. External changes fail the server's revision check.
     queue.current = queue.current.then(async () => {
       if (previous !== rowValue(latest.current, row.field)) {
         pending.current.delete(row.id);
-        change(row.id, { text, state: 'refused', error: 'This setting changed elsewhere. Revert to use the saved value.', stale: true });
+        change(row.id, { ...draft, state: 'refused', error: 'This setting changed elsewhere. Revert to use the saved value.', stale: true });
         return;
       }
       const result = await send<SettingsView>('update_settings', { baseRevision: latest.current.revision, ...patch.input });
       pending.current.delete(row.id);
       if (!result.ok) {
-        change(row.id, { text, state: 'refused', error: result.message, stale: result.kind === 'stale' });
+        change(row.id, { ...draft, state: 'refused', error: result.message, stale: result.kind === 'stale' });
         return;
       }
       latest.current = result.data;
@@ -324,8 +333,13 @@ export function SettingsForm({ settings, send, section }: { settings: SettingsVi
       'aria-describedby': describedBy,
       onChange: (event: { target: { value: string } }) => {
         const text = event.target.value;
-        change(id, row.explicitSave && text === value && !edit.stale
-          ? {} : { text, stale: edit.stale, error: edit.stale ? edit.error : undefined });
+        change(id, row.explicitSave && text === value && !edit.stale ? {} : {
+          text,
+          // An explicit draft keeps the value the user saw when typing began, even if another row refreshes Settings.
+          originalValue: row.explicitSave ? edit.originalValue ?? value : undefined,
+          stale: edit.stale,
+          error: edit.stale ? edit.error : undefined,
+        });
       },
       onBlur: (event: { currentTarget: { value: string } }) => {
         if (!row.explicitSave && !edit.error) save(row, event.currentTarget.value);
