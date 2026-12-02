@@ -27,7 +27,7 @@ import {
   type Invoice,
   type InvoiceDraft,
 } from '../src/billing/model.ts';
-import { OperationFailure, invalid, requestHash, requestIdField, type FieldSchema, type OperationContext, type OperationDefinition, type Workflow } from './catalog.ts';
+import { OperationFailure, invalid, isCalendarDate, requestHash, requestIdField, type FieldSchema, type OperationContext, type OperationDefinition, type Workflow } from './catalog.ts';
 import { allocateInvoiceNumber, billingStoreFor, settingsWithWording, storedSettings, type BillingChange, type BillingDatabase, type BillingStore } from './billing-store.ts';
 import { readBusinessLogo, storeBusinessLogo } from './billing-logo.ts';
 import type { JobStore } from './job-store.ts';
@@ -272,14 +272,18 @@ function draftEdit(edit: (draft: InvoiceDraft, input: Record<string, unknown>, d
   };
 }
 
-const businessFields = ['name', 'address', 'phone', 'email', 'website', 'signerName', 'signerTitle'] as const;
+const businessFields = [
+  'name', 'address', 'phone', 'email', 'website', 'signerName', 'signerTitle',
+  'contractorRegistrationNumber', 'contractorRegistrationExpirationDate', 'contractorBondOrDepositCents',
+] as const;
 const customerFields = ['name', 'billingAddress', 'phone', 'email'] as const;
 const invoiceChangeFields = ['customerId', 'jobId', 'taxRateBps', 'memo'] as const;
 const lineFields = ['lineId', 'description', 'amountCents'] as const;
 
 function readBusiness(value: unknown, current: Business): Business {
   const record = strictObject(value, 'business', businessFields);
-  const business = {
+  const business: Business = {
+    ...current,
     name: optionalText(record, 'business', 'name', limits.businessName) ?? current.name,
     address: optionalText(record, 'business', 'address', limits.businessAddress) ?? current.address,
     phone: optionalText(record, 'business', 'phone', limits.phone) ?? current.phone,
@@ -288,6 +292,31 @@ function readBusiness(value: unknown, current: Business): Business {
     signerName: optionalText(record, 'business', 'signerName', limits.businessSigner) ?? current.signerName,
     signerTitle: optionalText(record, 'business', 'signerTitle', limits.businessSigner) ?? current.signerTitle,
   };
+  if (record.contractorRegistrationNumber === null) {
+    business.contractorRegistrationNumber = null;
+  } else {
+    const number = optionalText(record, 'business', 'contractorRegistrationNumber', limits.contractorRegistrationNumber);
+    if (number !== undefined) {
+      if (!number.trim() || /[\u0000-\u001f\u007f]/.test(number)) {
+        invalid('business.contractorRegistrationNumber', 'enter a registration number on one line, or use null to clear it');
+      }
+      business.contractorRegistrationNumber = number.trim();
+    }
+  }
+  const expirationDate = record.contractorRegistrationExpirationDate;
+  if (expirationDate !== undefined) {
+    if (expirationDate !== null && (typeof expirationDate !== 'string' || !isCalendarDate(expirationDate))) {
+      invalid('business.contractorRegistrationExpirationDate', 'enter a real date as YYYY-MM-DD, or use null to clear it');
+    }
+    business.contractorRegistrationExpirationDate = expirationDate;
+  }
+  const bondOrDepositCents = record.contractorBondOrDepositCents;
+  if (bondOrDepositCents !== undefined) {
+    if (bondOrDepositCents !== null && (typeof bondOrDepositCents !== 'number' || !Number.isSafeInteger(bondOrDepositCents) || bondOrDepositCents < 0)) {
+      invalid('business.contractorBondOrDepositCents', 'enter a nonnegative whole amount in cents, or use null to clear it');
+    }
+    business.contractorBondOrDepositCents = bondOrDepositCents;
+  }
   const signer = business.signerName.trim().toLowerCase();
   if ((Object.hasOwn(record, 'name') || Object.hasOwn(record, 'signerName')) && signer && signer === business.name.trim().toLowerCase()) {
     throw new BillingError('signer_must_be_person', { field: 'business.signerName' });
@@ -316,7 +345,7 @@ const updateSettings = writeOperation(
     name: 'billing.update_settings',
     title: 'Change Billing settings',
     description:
-      'Change the invoice number prefix and next number, or the business profile and its signer. Use documents.load_wording for document text. Issued invoices keep what they printed.',
+      'Change the invoice number prefix and next number, the business profile and signer, or the Washington Notice to Customer details. Use documents.load_wording for document text. Issued invoices keep what they printed.',
     app: 'Settings: Save settings',
     subject: 'Billing settings',
     revisioned: true,
@@ -325,7 +354,10 @@ const updateSettings = writeOperation(
       requestId: requestIdField,
       prefix: { type: 'string', maxLength: 12, description: 'Invoice number prefix, such as INV-. Letters, digits and "-", up to 12 characters; may be empty.' },
       nextNumber: { type: 'integer', minimum: 1, description: 'The sequence the next issued invoice takes. It can only be raised, never lowered.' },
-      business: { type: 'object', description: 'Business profile: { name?, address?, phone?, email?, website?, signerName?, signerTitle? }. Omitted fields keep their value.' },
+      business: {
+        type: 'object',
+        description: 'Business profile fields: name, address, phone, email, website, signerName, signerTitle. Washington notice fields: contractorRegistrationNumber (text), contractorRegistrationExpirationDate (YYYY-MM-DD), contractorBondOrDepositCents (nonnegative whole cents). Omitted fields keep their value. Send null to clear a notice field.',
+      },
       waivers: { type: 'object', description: 'Legacy settings. Use business.signerName and business.signerTitle, or documents.load_wording for text.' },
       contract: { type: 'object', description: 'Legacy settings. Use business.signerName and business.signerTitle, or documents.load_wording for text.' },
     },
@@ -751,7 +783,7 @@ const getSettings = readOperation(
   {
     name: 'billing.get_settings',
     title: 'Read Billing settings',
-    description: 'Read the invoice number settings, business profile and logo facts, document wording and signer, and settings revision.',
+    description: 'Read the invoice number settings, business profile and logo facts, Washington Notice to Customer details, document wording and signer, and settings revision.',
     app: 'Settings',
     subject: 'Billing settings',
     properties: {},

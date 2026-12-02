@@ -3,6 +3,8 @@ import { nextNumberPreview } from './display.ts';
 import { readBilling, type BillingWriter, type LogoRead, type SettingsView } from './http-transport.ts';
 import { limits, maxLogoBytes, prefixPattern, type BusinessLogo } from './model.ts';
 import { bytesToBase64 } from '../draws/client.ts';
+import { DrawsError, formatMoney, parseMoney } from '../draws/model.ts';
+import { isIsoDate } from '../schedule/model.ts';
 import { ReadGate, useBillingRead } from './ReadGate.tsx';
 import { DocumentsSettings } from './DocumentsSettings.tsx';
 import type { SettingsRowId, SettingsSection } from '../settings/sections.ts';
@@ -55,7 +57,8 @@ type Row = {
   field: Field;
   maxLength?: number;
   kind: SettingsControlKind;
-  inputMode?: 'numeric' | 'tel' | 'email';
+  inputMode?: 'numeric' | 'decimal' | 'tel' | 'email';
+  explicitSave?: boolean;
 };
 
 const fieldRows: Partial<Record<BillingSection['groups'][number]['rows'][number], Row>> = Object.fromEntries(([
@@ -68,13 +71,19 @@ const fieldRows: Partial<Record<BillingSection['groups'][number]['rows'][number]
     { id: 'business-website', kind: 'long-text', title: 'Website', description: 'Printed with the address.', field: ['business', 'website'], maxLength: limits.businessWebsite },
     { id: 'signer-name', kind: 'short-text', title: 'Signer', description: 'The person who signs for the business on every document.', field: ['business', 'signerName'], maxLength: limits.businessSigner },
     { id: 'signer-title', kind: 'short-text', title: "Signer's title", description: "Printed under the signer's name.", field: ['business', 'signerTitle'], maxLength: limits.businessSigner },
+    { id: 'contractor-registration-number', kind: 'short-text', title: 'Contractor registration number', description: 'Optional. Enter the number from your Washington registration.', field: ['business', 'contractorRegistrationNumber'], maxLength: limits.contractorRegistrationNumber, explicitSave: true },
+    { id: 'contractor-registration-expiration', kind: 'short-text', title: 'Registration expiration date', description: 'Optional. Use YYYY-MM-DD.', field: ['business', 'contractorRegistrationExpirationDate'], explicitSave: true },
+    { id: 'contractor-bond-or-deposit', kind: 'short-text', title: 'Bond or deposit amount', description: 'Optional. Enter dollars and cents.', field: ['business', 'contractorBondOrDepositCents'], inputMode: 'decimal', explicitSave: true },
 ] satisfies Row[]).map((row) => [row.id, row]));
 
 function rowValue(settings: SettingsView, field: Field): string {
   switch (field[0]) {
     case 'prefix':
     case 'nextNumber': return String(settings[field[0]]);
-    case 'business': return settings.business[field[1]];
+    case 'business': {
+      const value = settings.business[field[1]];
+      return typeof value === 'number' ? formatMoney(value) : value ?? '';
+    }
   }
 }
 
@@ -86,7 +95,28 @@ export function rowPatch([group, key]: Field, text: string) {
     const number = invoiceNumber(text);
     return number === null ? { error: 'Enter a whole number, 1 or more.' } : { input: { nextNumber: number } };
   }
-  return { input: { [group]: { [key!]: text } } };
+  const trimmed = text.trim();
+  switch (key) {
+    case 'contractorRegistrationNumber':
+      return { input: { business: { [key]: trimmed || null } } };
+    case 'contractorRegistrationExpirationDate':
+      return trimmed && !isIsoDate(trimmed)
+        ? { error: 'Enter a real date in YYYY-MM-DD format.' }
+        : { input: { business: { [key]: trimmed || null } } };
+    case 'contractorBondOrDepositCents': {
+      if (!trimmed) return { input: { business: { [key]: null } } };
+      try {
+        const cents = parseMoney(trimmed);
+        if (cents !== null) return { input: { business: { [key]: cents } } };
+      } catch (error) {
+        if (!(error instanceof DrawsError)) throw error;
+        return { error: error.message };
+      }
+      return { error: 'Enter dollars and cents, like 1250.00.' };
+    }
+    default:
+      return { input: { business: { [key!]: text } } };
+  }
 }
 
 type Edit = { text?: string; state?: 'saving' | 'saved' | 'refused'; error?: string; stale?: boolean };
@@ -279,6 +309,7 @@ export function SettingsForm({ settings, send, section }: { settings: SettingsVi
     const { id } = row;
     const value = rowValue(saved, row.field);
     const edit = edits[id] ?? {};
+    const action = value && edit.text?.trim() === '' ? 'Clear' : 'Save';
     const inputId = `setting-${id}`;
     const errorId = `${inputId}-error`;
     const describedBy = `${inputId}-description${edit.error ? ` ${errorId}` : ''}`;
@@ -287,27 +318,53 @@ export function SettingsForm({ settings, send, section }: { settings: SettingsVi
       className: 'form-input',
       value: edit.text ?? value,
       maxLength: row.maxLength,
+      autoComplete: row.explicitSave ? 'off' : undefined,
       readOnly: edit.state === 'saving',
       'aria-invalid': Boolean(edit.error) || undefined,
       'aria-describedby': describedBy,
-      onChange: (event: { target: { value: string } }) => change(id, { text: event.target.value, stale: edit.stale, error: edit.stale ? edit.error : undefined }),
+      onChange: (event: { target: { value: string } }) => {
+        const text = event.target.value;
+        change(id, row.explicitSave && text === value && !edit.stale
+          ? {} : { text, stale: edit.stale, error: edit.stale ? edit.error : undefined });
+      },
       onBlur: (event: { currentTarget: { value: string } }) => {
-        if (!edit.error) save(row, event.currentTarget.value);
+        if (!row.explicitSave && !edit.error) save(row, event.currentTarget.value);
       },
       onKeyDown: (event: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
-        if (event.key !== 'Enter' || event.nativeEvent.isComposing || (id === 'business-address' && event.shiftKey)) return;
+        if (row.explicitSave || event.key !== 'Enter' || event.nativeEvent.isComposing || (id === 'business-address' && event.shiftKey)) return;
         event.preventDefault();
         save(row, event.currentTarget.value);
       },
     };
+    const entry = (
+      <div className="settings-entry">
+        {id === 'business-address' ? <textarea {...shortField} rows={1} /> : <input {...shortField} inputMode={row.inputMode} />}
+        {edit.state === 'saved' ? <span className="settings-feedback" role="status">Saved</span> : null}
+        {edit.state === 'saving' ? <span className="settings-feedback" role="status">Saving…</span> : null}
+      </div>
+    );
     return (
       <SettingsRow key={id} id={id} title={row.title} description={row.description} inputId={inputId} kind={row.kind}
         refusal={edit.error ? { message: edit.error, revert: () => revert(id) } : undefined}>
-        <div className="settings-entry">
-          {id === 'business-address' ? <textarea {...shortField} rows={1} /> : <input {...shortField} inputMode={row.inputMode} />}
-          {edit.state === 'saved' ? <span className="settings-feedback" role="status">Saved</span> : null}
-          {edit.state === 'saving' ? <span className="settings-feedback" role="status">Saving…</span> : null}
-        </div>
+        {row.explicitSave ? (
+          <form className="settings-notice-entry" onSubmit={(event) => {
+            event.preventDefault();
+            const input = event.currentTarget.querySelector('input');
+            input?.focus();
+            if (edit.text !== undefined) save(row, edit.text);
+          }}>
+            {entry}
+            {edit.text !== undefined && !edit.stale ? (
+              <div className="settings-entry">
+                <button type="submit" className="button" aria-label={`${action} ${row.title.toLowerCase()}`} disabled={edit.state === 'saving'}>{action}</button>
+                {!edit.error ? <button type="button" className="button" aria-label={`Cancel editing ${row.title.toLowerCase()}`} disabled={edit.state === 'saving'} onClick={(event) => {
+                  event.currentTarget.form?.querySelector('input')?.focus();
+                  revert(id);
+                }}>Cancel</button> : null}
+              </div>
+            ) : null}
+          </form>
+        ) : entry}
       </SettingsRow>
     );
   }

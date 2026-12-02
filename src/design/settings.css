@@ -179,6 +179,7 @@
 .settings-control { flex: none; }
 .settings-control .settings-feedback { order: -1; }
 .settings-entry { justify-content: flex-end; }
+.settings-notice-entry { display: grid; gap: var(--base-size-8); min-width: 0; }
 .settings-row .form-input { min-width: 0; max-width: 100%; }
 
 .settings-control[data-control-kind="number"] .form-input {

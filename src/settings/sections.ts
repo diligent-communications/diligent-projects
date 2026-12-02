@@ -6,8 +6,11 @@ export type SettingsSectionId = 'business' | 'invoices' | 'documents' | 'estimat
 const sections = [
   {
     id: 'business', label: 'Business', icon: 'business',
-    description: 'What prints at the top of your documents.',
-    groups: [{ id: 'printed', title: 'Printed on documents', rows: ['business-name', 'business-address', 'business-phone', 'business-email', 'business-website', 'business-logo', 'letterhead'] }],
+    description: 'Your letterhead and contractor registration details.',
+    groups: [
+      { id: 'printed', title: 'Printed on documents', rows: ['business-name', 'business-address', 'business-phone', 'business-email', 'business-website', 'business-logo', 'letterhead'] },
+      { id: 'customer-notice', title: 'Washington Notice to Customer', rows: ['contractor-registration-number', 'contractor-registration-expiration', 'contractor-bond-or-deposit'] },
+    ],
   },
   {
     id: 'invoices', label: 'Invoices', icon: 'invoices',
