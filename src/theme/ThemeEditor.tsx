@@ -191,7 +191,9 @@ function LoadedEditor({ initial, guard, frame, appearance }: {
       const readBack = await appearance.getTheme(draft.id);
       recovery = !readBack.ok && readBack.error.code === 'unknown_theme' ? 'new' : 'reload';
     } else if (answer.error.code === 'unknown_theme') recovery = 'new';
-    setRefusal({ message: recovery === 'new' ? 'This theme was deleted elsewhere.' : answer.error.message, recovery });
+    const message = recovery === 'new' ? 'This theme was deleted elsewhere.' :
+      recovery === 'reload' ? 'Appearance changed elsewhere.' : answer.error.message;
+    setRefusal({ message, recovery });
     setPending(false);
   }
 
