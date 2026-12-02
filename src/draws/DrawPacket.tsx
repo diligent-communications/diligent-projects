@@ -7,7 +7,7 @@
  * implies a payment balance, because the invoice above it carries the charge.
  */
 import { checkedAdd, checkedSum, drawChargeLabels, drawTaxLabel, formatMoney, formatRate, type FinalBilling } from './model.ts';
-import { approvedContingencyText, formatVariance, packetIssueDateText, remainingContingencyText, type DrawPacketView } from './packet.ts';
+import { approvedContingencyText, formatVariance, packetChangeOrderLabel, packetIssueDateText, remainingContingencyText, type DrawPacketView } from './packet.ts';
 
 function BillingHeadings({ final }: { final: boolean }) {
   return final ? <>
@@ -265,7 +265,7 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
               {packet.changeOrders.map((order) => (
                 <tr key={order.changeOrderId} className="draws-line-row" data-line-id={order.changeOrderId}>
                   <th scope="row" className="col-item" data-label="Item">
-                    CO {order.number} · {order.description}
+                    {packetChangeOrderLabel(order)}
                     {order.note ? <div className="draws-meta packet-line-note">{order.note}</div> : null}
                     {order.note ? null : <br />}
                     <span className="draws-meta">{order.approvedBy} · {order.approvedOn}</span>

@@ -117,20 +117,16 @@ export type DrawFaceInput = {
   replacesNumber: string | null;
 };
 
-/**
- * Freeze the printed invoice with the issued packet's charge lines, totals, job site and the full supporting
- * packet. Earlier packets have two charge amounts and omit either line when its amount is zero.
- */
-export function buildDrawFace(input: DrawFaceInput): InvoiceFace {
-  const { packet } = input;
-  if (!verifyPacket(packet)) throw new BillingError('packet_digest_mismatch', { drawId: packet.drawId });
+/** Read the net lines frozen by this packet's version, including the older grouped invoice layout. */
+export function drawInvoiceLines(packet: DrawPacketSnapshot): InvoiceLine[] {
+  if (packet.invoiceLines) return packet.invoiceLines.map((line) => ({ ...line }));
   const legacyCharges: DrawCharge[] = [
     { kind: 'fixed-price', amountCents: packet.totals.fixedPriceCurrentCents },
     { kind: 'contingency', amountCents: packet.totals.contingencyCurrentCents },
   ];
   const charges = packet.schema === 'draw-packet/v2' ? packet.charges : legacyCharges.filter((charge) => charge.amountCents > 0);
   const invoiceCharges = packet.invoiceCharges;
-  const lines: InvoiceLine[] = (invoiceCharges ?? charges).map((charge) => {
+  return (invoiceCharges ?? charges).map((charge) => {
     const taxable = 'taxable' in charge && charge.taxable === true;
     const mixed = invoiceCharges?.some((other) => other.kind === charge.kind && other.taxable !== taxable);
     return {
@@ -140,10 +136,18 @@ export function buildDrawFace(input: DrawFaceInput): InvoiceFace {
       ...(taxable ? { taxable: true as const } : {}),
     };
   });
+}
+
+/** Freeze the printed invoice with the issued packet's lines, totals, job site and supporting packet. */
+export function buildDrawFace(input: DrawFaceInput): InvoiceFace {
+  const { packet } = input;
+  if (!verifyPacket(packet)) throw new BillingError('packet_digest_mismatch', { drawId: packet.drawId });
+  const lines = drawInvoiceLines(packet);
   // The face prints the packet's own figures; the lines must add up to them exactly.
   const subtotalCents = money(() => checkedSum(lines.map((line) => line.amountCents)));
   if (subtotalCents !== packet.totals.subtotalCents) throw new BillingError('amount_out_of_range', { subtotalCents, packetSubtotalCents: packet.totals.subtotalCents });
-  if (packet.amountsIncludeTax && (!invoiceCharges || money(() => checkedAdd(subtotalCents, packet.totals.taxCents)) !== packet.totals.customerChargeCents)) {
+  if (packet.amountsIncludeTax && (!(packet.invoiceLines ?? packet.invoiceCharges) ||
+      money(() => checkedAdd(subtotalCents, packet.totals.taxCents)) !== packet.totals.customerChargeCents)) {
     throw new BillingError('amount_out_of_range', { drawId: packet.drawId });
   }
   return {

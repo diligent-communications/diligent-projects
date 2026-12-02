@@ -8,6 +8,11 @@ function roundRatio(numerator: bigint, denominator: bigint): number {
   return rounded;
 }
 
+/** Round the exact product of cost, markup and applicable tax once, when a cost is counted. */
+export function priceCostPlusGrossCents(costCents: number, markupBps: number, appliedRateBps: number): number {
+  return roundRatio(BigInt(costCents) * (10000n + BigInt(markupBps)) * (10000n + BigInt(appliedRateBps)), 100000000n);
+}
+
 /** Strip tax per billed row. The rounded net leaves the tax as the remainder of the original gross. */
 export function splitGrossCents(grossCents: number, rateBps: number) {
   const netCents = roundRatio(BigInt(grossCents) * 10000n, 10000n + BigInt(rateBps));

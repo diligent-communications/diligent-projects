@@ -18,9 +18,9 @@
 import { wordingField } from '../src/billing/wording-fields.ts';
 import { applyDrawCommand, drawCommandTypes, parseDrawCommand, type DrawCommand, type DrawCommandType } from '../src/draws/commands.ts';
 import { findChangeOrder, readChangeOrders } from '../src/draws/change-orders.ts';
-import { acceptedDrawTaxRate, bookLineTaxChoices, contingencyLedger, drawHelperRows, drawTotals, entryCents, findDraw, issueBlockers, parseNewBook } from '../src/draws/engine.ts';
+import { acceptedDrawTaxRate, assertBookComputable, bookLineTaxChoices, contingencyLedger, costPlusEntries, drawHelperRows, drawTotals, entryCents, findDraw, issueBlockers, parseNewBook } from '../src/draws/engine.ts';
 import { changeOrdersCategoryId, drawItemFields, DrawsError, drawsIdPattern, formatMoney, isDrawsId, localBusinessDate, maxBillDocumentBytes, maxLineNoteLength, messageForCode, type Actor, type BillDocument, type DrawBook, type DrawPricing } from '../src/draws/model.ts';
-import { reprintPacket, sha256Hex, sha256HexBytes } from '../src/draws/packet.ts';
+import { buildDraftPacketPreview, reprintPacket, sha256Hex, sha256HexBytes } from '../src/draws/packet.ts';
 import { drawJobSummary, lineFinish, wholeJobFigures } from '../src/draws/sheet-figures.ts';
 import { lookupBills, preflightBill, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
 import { effectiveMarkup, formatCents, maxUnlockReasonLength, projectLine, readEstimateDraft } from '../src/estimate/model.ts';
@@ -494,7 +494,7 @@ const commandText: Record<DrawCommandType, { title: string; description: string;
   mark_draw_final: { title: 'Mark or unmark a Final Draw', description: 'Set or clear the Final mark on a draft. Only one draft per job may be Final.', app: 'Agents only until the Final Draws screen controls are added' },
   set_tax_rate: { title: 'Obsolete Draw tax rate edit', description: 'Refuses with tax_rate_from_estimate. Change the rate on the estimate and accept it again.', app: 'Draws totals: accepted tax rate (read-only)' },
   apply_suggestion: { title: 'Bill the suggested amount', description: 'Apply the Draw Helper suggestion calculated on the saved revision. Refused on a closed line or when no amount is suggested.', app: 'Draw Helper pane: Bill suggested' },
-  set_line_amount: { title: 'Set a line amount', description: 'Set the amount billed on a line in a draft (0 leaves it unbilled). Cost-Plus limits use recorded cost plus accepted markup, with no cap at the estimate.', app: 'Draws sheet: This Draw' },
+  set_line_amount: { title: 'Set a line amount', description: 'Set the amount billed on a line in a draft (0 leaves it unbilled). Cost-Plus limits sum the counted entries’ gross prices, with no cap at the estimate.', app: 'Draws sheet: This Draw' },
   bill_remainder: { title: 'Bill the remainder', description: 'Set this draft’s amount to the line’s billing limit less prior billing. On a fixed-price line this sets 100% complete.', app: 'Draws sheet: This Draw menu, Remainder' },
   set_line_note: { title: 'Set a Draw line note', description: 'Set or clear the note on one line of a draft Draw. Charged lines carry the note into the issued packet.', app: 'Draws sheet: Note, or the line panel on a phone' },
   apply_percent_complete: { title: 'Bill by percent complete', description: 'Bill a fixed-price line by percent complete: approved × percent − prior billing. Cost-Plus lines take an amount.', app: 'Draws sheet: %' },
@@ -856,7 +856,8 @@ function mergeAcceptedBook(
     }
     if (!next) return [];
     const label = next.label === previousNames.get(line.lineId) ? line.label : next.label;
-    return [{ ...line, ...drawItemFields(next), label, categoryId: next.categoryId, approvedCents: next.approvedCents, costCode: next.costCode, taxable: next.taxable }];
+    const markupBps = line.pricing === 'cost_plus' ? next.markupBps : line.markupBps;
+    return [{ ...line, ...drawItemFields(next), label, categoryId: next.categoryId, approvedCents: next.approvedCents, costCode: next.costCode, taxable: next.taxable, markupBps }];
   });
   const knownCategories = new Set(current.categories.map((category) => category.categoryId));
   const acceptedCategories = new Map(accepted.categories.map((category) => [category.categoryId, category]));
@@ -878,7 +879,7 @@ const acceptEstimate: OperationDefinition = {
   tool: 'estimate_accept',
   title: 'Accept the estimate',
   description:
-    'Accept and lock a saved estimate, freeze its proposal and contract, and carry its tax-inclusive line totals, items and cost codes into the Draw book. Taxable prices require a chosen rate, including 0%. Set pricing for the job and optionally name Cost-Plus lines on a fixed-price job. After unlock, reacceptance refreshes item and category details while keeping the existing pricing terms, Contingency pool and billed amounts.',
+    'Accept and lock a saved estimate, freeze its proposal and contract, and carry its tax-inclusive line totals, items and cost codes into the Draw book. Taxable prices require a chosen rate, including 0%. Set pricing for the job and optionally name Cost-Plus lines on a fixed-price job. Reacceptance refreshes terms for future cost entries and keeps existing prices, pricing modes, the Contingency pool and billed amounts.',
   access: 'write',
   revisioned: false,
   idempotent: true,
@@ -894,7 +895,7 @@ const acceptEstimate: OperationDefinition = {
       estimateRevision: { type: 'integer', minimum: 1, description: 'Estimate revision being accepted. If omitted, accept the latest saved revision.' },
       contingencyCents: cents('Approved Contingency pool in cents, entered by hand (often about 5% of the contract). Null or left out: not funded yet.', true),
       pricing: { type: 'string', enum: ['fixed_price', 'cost_plus'], description: 'Job pricing. New jobs default to fixed_price; later acceptances keep the job’s accepted pricing.' },
-      costPlus: { type: 'object', description: 'Cost-Plus lines on a fixed-price job: { lineIds: [estimate line ID, ...] }. Existing line pricing and accepted Cost-Plus markup are fixed.' },
+      costPlus: { type: 'object', description: 'Cost-Plus lines on a fixed-price job: { lineIds: [estimate line ID, ...] }. Existing pricing modes are fixed. Reacceptance updates the terms for future cost entries.' },
     },
     required: ['jobId', 'requestId'],
   },
@@ -903,7 +904,7 @@ const acceptEstimate: OperationDefinition = {
     const jobId = input.jobId as string;
     const existing = context.store.read(jobId);
     const request = writeRequest(context, 'estimate.accept', input);
-    const accept = (): DrawsChange => guarded(() => {
+    const accept = (current?: DrawBook): DrawsChange => guarded(() => {
       const job = readJobOrThrow(operationContext.store, jobId);
       const lock = estimateLockState(operationContext.store, existing, job);
       if (lock.locked) throw new DrawsRefusal('book_exists', 'This estimate is already accepted. Unlock it in Settings before accepting again.');
@@ -921,7 +922,7 @@ const acceptEstimate: OperationDefinition = {
       const priorPrices = new Map(previousDraft?.lines.map((line) => [
         line.lineId, projectLine(line, previousDraft.defaultMarkupBps).chargeBeforeTaxCents,
       ]));
-      const book = existing ? mergeAcceptedBook(existing, proposed, previousNames, prices, priorPrices) : proposed;
+      const book = existing && current ? mergeAcceptedBook({ ...existing, book: current }, proposed, previousNames, prices, priorPrices) : proposed;
       const acceptedAt = request.meta.at;
       const acceptance = { kind: 'accepted' as const, estimateRevision: job.revision, actor: context.actor, at: acceptedAt };
       const acceptedPackets = previousBook?.acceptedPackets ?? [];
@@ -940,6 +941,7 @@ const acceptEstimate: OperationDefinition = {
           ...acceptedPackets, { estimateRevision: job.revision, acceptedAt, packet: freezeAcceptedEstimatePacket(job, book, settings, acceptedAt) },
         ],
       };
+      assertBookComputable(next);
       return { book: next, data: null };
     });
     const applied = existing
@@ -1126,11 +1128,12 @@ export const drawsOperations: readonly OperationDefinition[] = [
   readOperation(
     'draws.get_book',
     'Read the Draw book',
-    'Read the Draw book, including accepted line items and category codes when saved, its revision, the job summary (contractCents, billedCents and leftCents), the Contingency balance, each change order with billedCents and leftToBillCents, and the invoice of each issued Draw. An invoice status of missing can be finished with draws.finish_invoice. A job whose estimate is not accepted is refused with estimate_not_accepted.',
+    'Read the Draw book, including each Cost-Plus cost entry and its counted gross, markup, Tax choice and rate when priced, accepted line items and category codes when saved, its revision, the job summary (contractCents, billedCents and leftCents), the Contingency balance, each change order with billedCents and leftToBillCents, and the invoice of each issued Draw. An invoice status of missing can be finished with draws.finish_invoice. A job whose estimate is not accepted is refused with estimate_not_accepted.',
     "Draws (with each issued Draw's invoice number and status); Billing: Reopen Draw N reads its revision",
     {},
     (record, _input, context) => ({
       book: bookView(record.book),
+      costEntries: costPlusEntries(record.book),
       summary: drawJobSummary(record.book),
       changeOrders: readChangeOrders(record.book),
       contingency: contingencyLedger(record.book),
@@ -1141,7 +1144,7 @@ export const drawsOperations: readonly OperationDefinition[] = [
   readOperation(
     'draws.get_draw',
     'Read one Draw',
-    'Read one Draw with accepted item details when saved, Note, Final and Difference on each Draw Helper row, whole-job Approved, Final, Difference and Left, the Draw totals, anything blocking issue, its invoice (invoiceId, number, status, replacedByNumber) and the invoices of earlier issues voided before a reopen.',
+    'Read one Draw with accepted item details when saved, Note, Final and Difference on each Draw Helper row, whole-job Approved, Final, Difference and Left, the Draw totals, counted Cost-Plus costs and prices, anything blocking issue, its invoice lines (including the draft preview when tax facts are complete), invoice status and the invoices of earlier issues voided before a reopen.',
     'Draws sheet and the Draw Helper pane',
     { drawId: drawIdField },
     (record, input, context) => {
@@ -1149,9 +1152,12 @@ export const drawsOperations: readonly OperationDefinition[] = [
       const draw = findDraw(record.book, drawId);
       const rows = drawHelperRows(record.book, drawId);
       const lines = new Map(record.book.lines.map((line) => [line.lineId, line]));
+      const invoice = drawInvoiceFactsFor(context.billing as BillingStore, draw);
       return {
         draw,
-        ...drawInvoiceFactsFor(context.billing as BillingStore, draw),
+        ...invoice,
+        invoiceLines: draw.status === 'draft' ? buildDraftPacketPreview(record.book, drawId).invoiceLines ?? null : invoice.invoiceLines,
+        costEntries: costPlusEntries(record.book),
         helperRows: rows.map((row) => ({ ...row, ...lineFinish(row), ...drawItemFields(lines.get(row.lineId) ?? {}) })),
         wholeJob: wholeJobFigures(record.book, rows),
         totals: drawTotals(record.book, drawId),

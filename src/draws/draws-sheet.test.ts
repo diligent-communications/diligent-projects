@@ -421,9 +421,10 @@ test('every Draw column agrees with its packet and the whole-job row includes at
   assert.deepEqual(drawJobSummary(booked), { contractCents: 4_310_000, billedCents: 1_283_000, leftCents: 3_027_000 });
   const { amounts: columnTotals, ...jobFigures } = total.totals;
   assert.deepEqual(jobFigures, {
-    approvedCents: 4_310_000, finalCents: 4_538_000, differenceCents: 228_000, leftCents: 3_852_000,
+    approvedCents: 4_310_000, finalCents: 4_538_000, differenceCents: 228_000, leftCents: 3_708_000,
   });
   const foundation = lines.find((line) => line.lineId === 'ln-foundation')!;
+  assert.equal(foundation.ceilingCents, 1_800_000, 'the cost retained its counted 0% tax price');
   assert.deepEqual(lineFinish(foundation), { finalCents: 1_200_000, differenceCents: 200_000 });
   assert.deepEqual(lineFinish(lines.find((line) => line.lineId === 'co-1')!), { finalCents: 10_000, differenceCents: 0 });
   assert.deepEqual(lineFinish(lines.find((line) => line.lineId === 'ln-walls')!), { finalCents: 2_400_000, differenceCents: 0 });

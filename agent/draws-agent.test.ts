@@ -463,7 +463,7 @@ async function agentBillsCostPlus(call: Call, jobId: string, appFetch: typeof fe
   }]);
   const savedInvoice = ok(await call('billing.reprint_invoice', { invoiceId }));
   const face = savedInvoice.face as { lines: { lineId: string; amountCents: number }[] };
-  assert.deepEqual(face.lines.map(({ lineId, amountCents }) => [lineId, amountCents]), [['cost-plus', 6]]);
+  assert.deepEqual(face.lines.map(({ lineId, amountCents }) => [lineId, amountCents]), [['materials', 6]]);
   refusedWith(await command('draws.issue_draw', 'issue-2-over', { drawId: 'draw-2' }), 'line_ceiling_exceeded');
 
   await send('draws.detach_bill', 'detach', { billId: 'cost' });
