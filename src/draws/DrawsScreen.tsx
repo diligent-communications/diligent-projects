@@ -818,7 +818,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
           locked && billing && draw.issue?.invoiceId ? (
             <InvoiceTab key={draw.issue.invoiceId} invoiceId={draw.issue.invoiceId} status={invoiceFact?.status ?? null} readInvoice={billing.readInvoice} />
           ) : (
-            <PacketView book={book} draw={draw} billing={billing} billToId={activeConfirm?.billTo.status === 'ready' ? activeConfirm.billToId : undefined} />
+            <PacketView book={book} draw={draw} />
           )
         ) : (
           <>

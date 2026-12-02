@@ -268,6 +268,38 @@ export type PacketContingencyRow = {
   costCode: string | null;
 };
 
+export type DrawAuthorization = { body: string; sample: boolean };
+
+export type ScheduleValues = [
+  contract: number | null, previous: number, current: number,
+  remaining: number | null, projected: number | null, variance: number | null,
+];
+
+export type ScheduleValueRow = {
+  name: string;
+  scope: string;
+  values: ScheduleValues;
+  coverDetail?: { text: string; face: 'plain' | 'italic' | 'bold' };
+  note?: string;
+  orderLabel?: string;
+};
+
+export type DrawPaperFacts = {
+  cover: {
+    approvedCents: number | null;
+    previousCents: number;
+    currentCents: number;
+    balanceCents: number | null;
+    billedCents: number;
+    billedTenths: number | null;
+    rowCount: number;
+  };
+  sections: { band: string; rows: ScheduleValueRow[] }[];
+  totals: ScheduleValues;
+  authorization?: DrawAuthorization;
+  overview?: string;
+};
+
 export type DrawCharge = {
   kind: 'fixed-price' | 'cost-plus' | 'change-orders' | 'contingency';
   amountCents: number;
@@ -337,6 +369,8 @@ export type DrawPacketVersion =
       pricing?: DrawPricing;
       costPlus?: PacketCostPlusLine[];
       costs?: PacketCost[];
+      /** Absent from packets frozen before the PDF layout was introduced. */
+      paper?: DrawPaperFacts;
     };
 
 export type DrawPacketSnapshot = DrawPacketVersion & {
@@ -380,6 +414,7 @@ export type DrawPacketSnapshot = DrawPacketVersion & {
     currentCents: number;
     remainingAfterCents: number;
     rows: PacketContingencyRow[];
+    priorRows?: { description: string; amountCents: number; costCode: string | null; drawNumber: number }[];
   };
   totals: {
     final?: FinalDrawTotals;

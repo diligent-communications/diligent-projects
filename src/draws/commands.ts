@@ -140,6 +140,7 @@ export type CommandContext = {
   chargeId: string;
   /** The Billing invoice ID the server derives for an issue. The browser's local preview has none. */
   invoiceId?: string;
+  authorization?: import('./model.ts').DrawAuthorization;
 };
 
 /**
@@ -230,6 +231,7 @@ function applyUnchecked(book: DrawBook, command: DrawCommand, context: CommandCo
         issueDate: command.issueDate,
         actor: context.actor,
         invoiceId: context.invoiceId,
+        authorization: context.authorization,
         billToCustomerId: command.billToCustomerId ?? null,
       });
     case 'reopen_draw':

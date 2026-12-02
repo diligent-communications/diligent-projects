@@ -1,0 +1,145 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { authorization, overflowDrawPaper, paperCommands, reprintWorked, workedDrawPaper } from '../../checks/draw-paper-fixture.ts';
+import { make, sampleBusiness } from '../../checks/paper-fixture.ts';
+import { buildDraftPacketPreview, reprintPacket, verifyPacket } from '../draws/packet.ts';
+import { syntheticDrawBook } from '../draws/fixtures.ts';
+import { drawPaper } from './draw-paper.ts';
+import { framePaper, type PaperCommand } from './paper-frame.ts';
+
+const words = (page: PaperCommand[]) => page.filter((command) => command.kind === 'text');
+const text = (page: PaperCommand[]) => words(page).map(({ value }) => value).join('\n');
+const details = (packet: ReturnType<typeof workedDrawPaper>['first']) => packet.paper!.sections.flatMap(({ rows }) => rows);
+
+test('the three worked Draws freeze whole-job cents, cost-entry pricing, tax-inclusive order and pool lines', () => {
+  const { first, draft, second, third, final } = workedDrawPaper();
+  assert.deepEqual(first.paper!.cover, {
+    approvedCents: 27800, previousCents: 0, currentCents: 3061, balanceCents: 24739, billedCents: 3061, billedTenths: 110, rowCount: 3,
+  });
+  assert.deepEqual(draft.paper!.cover, {
+    approvedCents: 24296, previousCents: 3061, currentCents: 8782, balanceCents: 12453, billedCents: 11843, billedTenths: 487, rowCount: 7,
+  });
+  const rows = details(second);
+  const check = (name: string, expected: readonly number[]) => assert.deepEqual(rows.find((row) => row.name === name)?.values, expected, name);
+  check('Face panel', [217, 109, 54, 54, 217, 0]);
+  check('Finish supplies', [1302, 0, 1302, 0, 1302, 0]);
+  check('Add window stops', [4531, 0, 1985, 2546, 4531, 0]);
+  check('Fit vent grille', [1839, 0, 0, 1839, 1839, 0]);
+  check('Extra threshold', [1589, 0, 1589, 0, 1589, 0]);
+  check('Unallocated Contingency', [1188, 0, 0, 1188, 1188, 0]);
+  assert.equal(rows.find((row) => row.name === 'Add window stops')?.orderLabel, 'Change Order 1');
+  assert.equal(rows.find((row) => row.name === 'Fit vent grille')?.orderLabel, undefined);
+  assert.deepEqual(second.paper!.totals, [24296, 3061, 8782, 12453, 24296, 0]);
+  assert.deepEqual(third.paper!.cover, {
+    approvedCents: 27801, previousCents: 11843, currentCents: 15958, balanceCents: 0, billedCents: 27801, billedTenths: 1000, rowCount: 9,
+  });
+  assert.deepEqual(third.paper!.totals, [27801, 11843, 15958, 0, 27801, 0]);
+  assert.deepEqual(third.paper!.sections.flatMap(({ rows }) => rows).find((row) => row.name === 'Finish supplies')?.values, [4807, 1302, 3505, 0, 4807, 0]);
+  assert.deepEqual(third.contingency.priorRows, [{ description: 'Extra threshold', amountCents: 1589, costCode: '1113', drawNumber: 2 }]);
+  assert.deepEqual(third.paper!.sections.at(-1)?.rows.at(-1)?.values, [0, 0, 0, 0, 0, 0]);
+  const withoutCost = structuredClone(final);
+  withoutCost.lines = withoutCost.lines.filter((row) => row.lineId !== 'cost-entry');
+  withoutCost.draws.forEach((draw) => { draw.entries = draw.entries.filter((row) => row.lineId !== 'cost-entry'); });
+  assert.equal(buildDraftPacketPreview(withoutCost, 'third').paper!.cover.approvedCents, 22994);
+  for (const packet of [first, second]) {
+    assert.ok(verifyPacket(packet));
+    assert.deepEqual(packet.paper?.authorization, authorization);
+    assert.equal(verifyPacket({ ...packet, paper: { ...packet.paper!, authorization: undefined } }), false);
+  }
+  const issuedThird = reprintPacket(paperCommands(final, [{ type: 'issue_draw', drawId: 'third' }]), 'third');
+  assert.ok(verifyPacket(issuedThird));
+  assert.equal(verifyPacket({ ...issuedThird, contingency: { ...issuedThird.contingency, priorRows: [] } }), false);
+});
+
+test('draft and issued renderings use the same facts, note styling and separate cover and Schedule of Values', () => {
+  const { draft, second, third } = workedDrawPaper();
+  const draftPaper = drawPaper(draft, sampleBusiness);
+  const [draftCover, draftSchedule] = framePaper(draftPaper).pages.map(text);
+  assert.match(draftCover!, /DRAFT Draw 2\nDRAFT NOT FOR SIGNATURE/);
+  assert.match(draftCover!, /Not issued\nThis Draw\n\$87\.82\n7 billed line items/);
+  assert.match(draftCover!, /48\.7% billed through DRAFT Draw 2  •  \$118\.43 total billed/);
+  assert.doesNotMatch(draftCover!, /SAMPLE|Authorization|Customer signs by hand|attached to this packet/);
+  assert.match(draftSchedule!, /DRAFT Draw 2.*Not issued\nPage 1 of 1/);
+  assert.match(draftSchedule!, /1100 - Site work/);
+  assert.match(draftSchedule!, /1111 - Joinery 1  Face panel/);
+  assert.equal(draftSchedule!.match(/Cabinet set/g)?.length, 1);
+  assert.match(draftSchedule!, /SCOPE OF WORK\nCONTRACT\nPREVIOUS\nTHIS DRAW\nREMAINING\nPROJECTED\nVARIANCE/);
+  assert.doesNotMatch(draftCover! + draftSchedule!, /\b(tax|due|paid|fingerprint|waiver)\b|Contract allowances|Cabinet component|synthetic unbilled note/i);
+  for (const page of framePaper(draftPaper).pages) {
+    assert.equal(words(page).find(({ value }) => value === 'Finish checked during the mock inspection.')?.face, 'italic');
+  }
+  assert.match(Buffer.from(make(draftPaper)).toString('latin1'), /\/BaseFont \/Helvetica-Oblique/);
+  const issued = drawPaper(second, sampleBusiness);
+  const progress = framePaper(issued).pages[0]!;
+  assert.match(text(progress), /Submitted April 7, 2041/);
+  assert.match(text(progress), /Authorization\nSynthetic review sentence one\.\nSynthetic review sentence two\./);
+  assert.match(text(progress), /Customer signs by hand/);
+  assert.deepEqual(words(progress).filter(({ face }) => face === 'script').map(({ value }) => value), ['Avery Example']);
+  const futureDraft = framePaper(drawPaper(third, sampleBusiness)).pages.map(text);
+  assert.match(futureDraft[0]!, /DRAFT Final Draw 3.+\n|DRAFT Final Draw 3\n/);
+  assert.match(futureDraft[0]!, /\+1 additional billed line shown in the Schedule of Values/);
+  assert.match(futureDraft[1]!, /Unallocated Contingency(?:\n\$0\.00){6}/);
+  assert.match(futureDraft[1]!, /SCOPE OF WORK\nCONTRACT\nPREVIOUS\nTHIS DRAW\nREMAINING\nPROJECTED\nVARIANCE/);
+  const unsigned = { ...sampleBusiness, signerName: '' };
+  const noWording = { ...second, paper: { ...second.paper!, authorization: undefined } };
+  const blank = framePaper(drawPaper(noWording, unsigned)).pages[0]!;
+  assert.match(text(blank), /Authorization\nCustomer signature \/ printed name\nDate\nContractor signature \/ printed name\nDate/);
+  assert.doesNotMatch(text(blank), /Synthetic review sentence/);
+  assert.ok(words(blank).every(({ face }) => face !== 'script'));
+});
+
+test('the cover lists eight of 38 and Schedule pages repeat the table and carried band with totals once', () => {
+  const packet = reprintWorked(overflowDrawPaper(), 'overflow');
+  const paper = drawPaper({ ...packet, paper: { ...packet.paper!, overview: 'A synthetic overview for this expansion.' } }, sampleBusiness);
+  const [cover, pageOne, pageTwo] = framePaper(paper).pages.map(text);
+  assert.equal(framePaper(paper).pages.length, 3);
+  assert.match(cover!, /38 billed line items/);
+  assert.match(cover!, /Training task 08/);
+  assert.doesNotMatch(cover!, /Training task 09/);
+  assert.match(cover!, /\+30 additional billed lines shown in the Schedule of Values/);
+  assert.match(pageOne!, /Page 1 of 2\nProject overview\nA synthetic overview/);
+  assert.match(pageOne!, /Training task 33/);
+  assert.doesNotMatch(pageOne!, /continued|Contract totals|Training task 34/);
+  assert.match(pageTwo!, /Page 2 of 2\nSCOPE OF WORK/);
+  assert.match(pageTwo!, /Site work \(continued\)\n.*Training task 34/);
+  assert.match(pageTwo!, /Training task 38/);
+  assert.match(pageTwo!, /Contract totals/);
+  assert.doesNotMatch(pageTwo!, /Project overview/);
+  assert.equal(Buffer.from(make(paper)).toString('latin1').match(/\/MediaBox \[0 0 612\. 792\.\]/g)?.length, 3);
+});
+
+test('money fits at 7.5 points, scope wraps, and each new band stays with its first row', () => {
+  const base = drawPaper(workedDrawPaper().draft, sampleBusiness);
+  const section = base.sections![1]!;
+  assert.equal(section.kind, 'table-pages');
+  assert.deepEqual(section.columns.map(({ width }) => width), [226, 55, 55, 55, 55, 55, 55]);
+  const numbers = Array(6).fill(999_999_999) as number[];
+  const { pages } = framePaper({
+    ...base,
+    sections: [{ ...section, groups: [
+      { band: 'Training group', rows: Array.from({ length: 35 }, (_, index) => ({ cells: [`Lesson ${index}`, ...numbers] })) },
+      { band: 'Next group', rows: [{ cells: ['Unusually long scope '.repeat(8) + 'tail', ...numbers] }] },
+    ] }],
+  });
+  const values = words(pages[0]!).filter(({ value }) => value === '$9,999,999.99');
+  assert.equal(values.length, 35 * 6);
+  assert.ok(values.every(({ size, right }) => size === 7.5 && right));
+  assert.doesNotMatch(text(pages[0]!), /Next group/);
+  assert.match(text(pages[1]!), /Next group\nUnusually long scope[^\n]*\n.*(?:\n.*)*tail/);
+});
+
+test('zero contract and unloaded or sample wording are visible without adding a draft signature', () => {
+  const book = syntheticDrawBook();
+  book.lines = [];
+  book.contingency.fundedCents = null;
+  const draft = paperCommands(book, [{ type: 'create_draft', drawId: 'empty' }]);
+  const blank = buildDraftPacketPreview(draft, 'empty');
+  assert.equal(blank.paper!.cover.billedTenths, 0);
+  assert.equal(blank.paper!.cover.rowCount, 0);
+  const sample = drawPaper(buildDraftPacketPreview(draft, 'empty', { ...authorization, sample: true }), sampleBusiness);
+  const pages = framePaper(sample).pages.map(text);
+  assert.match(pages[0]!, /^SAMPLE\n/);
+  assert.match(pages[0]!, /0\.0% billed through DRAFT Draw 1.*\$0\.00 total billed/);
+  assert.match(pages[0]!, /No line-item charges entered/);
+  assert.doesNotMatch(pages.join('\n'), /Authorization|waiver|Synthetic review sentence/);
+});

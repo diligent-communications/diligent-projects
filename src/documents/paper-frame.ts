@@ -1,14 +1,14 @@
 import { formatMoney } from '../draws/model.ts';
-import type { PaperBlock, PaperDescription, PaperLogo, ParagraphPart, TableColumn, TableRow } from './paper.ts';
+import type { FixedTableRow, PaperBlock, PaperDescription, PaperLogo, PaperPageBlock, PaperSection, ParagraphPart, TableColumn, TableRow } from './paper.ts';
 
-type Face = 'plain' | 'bold' | 'script';
-type Ink = 'dark' | 'muted' | 'band' | 'mark';
-export const gray = { dark: 28, muted: 105, band: 235, mark: 239 } as const;
+type Face = 'plain' | 'bold' | 'italic' | 'script';
+export const gray = { dark: 28, muted: 105, band: 235, mark: 239, light: 242, rule: 205, white: 255 } as const;
+type Ink = keyof typeof gray;
 
 export type PaperCommand =
-  | { kind: 'text'; value: string; x: number; y: number; size: number; face: Face; ink: Ink; right?: boolean; angle?: number }
-  | { kind: 'rule'; x: number; y: number; width: number }
-  | { kind: 'fill' | 'box'; x: number; y: number; width: number; height: number }
+  | { kind: 'text'; value: string; x: number; y: number; size: number; face: Face; ink: Ink; right?: boolean; center?: boolean; angle?: number }
+  | { kind: 'rule'; x: number; y: number; width: number; ink?: Ink; weight?: number }
+  | { kind: 'fill' | 'box'; x: number; y: number; width: number; height: number; ink?: Ink }
   | { kind: 'logo'; x: number; y: number; width: number; height: number; logo: PaperLogo };
 
 const margin = 28;
@@ -29,7 +29,7 @@ function measure(value: string, size: number, face: Face) {
   let units = 0;
   for (const char of value) {
     const base = char.normalize('NFD')[0]!;
-    units += widths[face][base.charCodeAt(0) - 32] ?? 100;
+    units += widths[face === 'italic' ? 'plain' : face][base.charCodeAt(0) - 32] ?? 100;
   }
   return units * size / 100;
 }
@@ -37,15 +37,15 @@ function measure(value: string, size: number, face: Face) {
 function text(
   value: string, x: number, y: number, size = bodySize, face: Face = 'plain', ink: Ink = 'dark',
   right = false, angle = 0,
-): PaperCommand {
+): Extract<PaperCommand, { kind: 'text' }> {
   return { kind: 'text', value, x, y, size, face, ink, right, angle };
 }
 
-function rule(x: number, y: number, width: number): PaperCommand {
+function rule(x: number, y: number, width: number): Extract<PaperCommand, { kind: 'rule' }> {
   return { kind: 'rule', x, y, width };
 }
 
-type Run = { value: string; face: 'bold' | 'plain' } | { blank: number };
+type Run = { value: string; face: Exclude<Face, 'script'> } | { blank: number };
 type RunPosition = { run: Run; x: number };
 
 function paragraphRuns(parts: readonly ParagraphPart[]): Run[] {
@@ -109,7 +109,7 @@ function wrap(runs: readonly Run[], maxWidth: number, size: number): RunPosition
   return lines;
 }
 
-function wrappedText(value: string, available: number, size: number, face: 'plain' | 'bold' = 'plain') {
+function wrappedText(value: string, available: number, size: number, face: Exclude<Face, 'script'> = 'plain') {
   return wrap([{ value, face }], available, size).map((line) =>
     line.map(({ run }) => 'value' in run ? run.value : '').join(''));
 }
@@ -223,10 +223,255 @@ function signature(block: Extract<PaperBlock, { kind: 'signature' }>, y: number)
   ];
 }
 
+function sectionHeader(
+  paper: PaperDescription, section: PaperSection, width: number, pageNumber?: string,
+) {
+  const right = width - margin;
+  const span = width - margin * 2;
+  const narrow = section.kind === 'table-pages';
+  const logoHeight = narrow ? 25 : 34;
+  const { name, address, website, email, logo } = paper.letterhead;
+  const addressLines = address ? wrappedText(address.trim().replace(/\r?\n\s*/g, ', '), span * 0.54, 8) : [];
+  const addressDepth = Math.max(0, addressLines.length - 1) * 9;
+  const bottom = (narrow ? 81 : 95) + addressDepth;
+  const commands: PaperCommand[] = [];
+  if (logo) {
+    const scale = Math.min(146 / logo.width, logoHeight / logo.height);
+    commands.push({ kind: 'logo', logo, x: margin, y: narrow ? 21 : 23, width: logo.width * scale, height: logo.height * scale });
+  } else {
+    commands.push(text(name, margin, narrow ? 41 : 47, fit(name, span * 0.52, 16, 'bold'), 'bold'));
+  }
+  for (const [i, line] of addressLines.entries()) {
+    commands.push(text(line, margin, (narrow ? 57 : 69) + 9 * i, 8, 'plain', 'muted'));
+  }
+  const contact = [website, email].filter(Boolean).join('  •  ');
+  if (contact) {
+    commands.push(text(contact, margin, (narrow ? 68 : 80) + addressDepth, fit(contact, span * 0.56, 8, 'plain'), 'plain', 'muted'));
+  }
+  const { title, label, detail } = section.header;
+  if (label) commands.push(text(label, right, 30, 8, 'bold', 'muted', true));
+  commands.push(text(title, right, narrow ? 30 : 52, fit(title, span * 0.48, 16, 'bold'), 'bold', 'dark', true));
+  if (detail) commands.push(text(detail.text, right, narrow ? 44 : 66,
+    fit(detail.text, narrow ? span * 0.63 : span * 0.46, 8, detail.face),
+    detail.face, detail.face === 'bold' ? 'dark' : 'muted', true));
+  if (pageNumber) commands.push(text(pageNumber, right, 55, 8, 'bold', 'muted', true));
+  commands.push({ ...rule(margin, bottom, span), weight: narrow ? 1 : 1.4 });
+  return { commands, bottom };
+}
+
+function framePageBlocks(blocks: readonly PaperPageBlock[], width: number, start: number) {
+  const right = width - margin;
+  const span = width - margin * 2;
+  const commands: PaperCommand[] = [];
+  let y = start;
+  for (const block of blocks) {
+    switch (block.kind) {
+      case 'facing-values': {
+        for (const side of ['left', 'right'] as const) {
+          const { label, value, detail } = block[side];
+          const end = side === 'right';
+          const x = end ? right : margin;
+          const available = span * (end ? 0.33 : 0.65);
+          commands.push(text(label, x, y + 14, 8, 'bold', 'muted', end),
+            text(value, x, y + (end ? 36 : 34), fit(value, available, 18, 'bold'), 'bold', 'dark', end),
+            text(detail, x, y + 50, fit(detail, available, end ? 9 : 10, 'plain'), 'plain', 'muted', end));
+        }
+        y += 72;
+        break;
+      }
+      case 'metric-boxes': {
+        const boxWidth = span / block.entries.length;
+        for (const [{ label, value }, i] of block.entries.map((entry, index) => [entry, index] as const)) {
+          const x = margin + i * boxWidth;
+          commands.push({ kind: 'box', x, y, width: boxWidth, height: 42, ink: 'rule' },
+            text(label, x + 10, y + 14, fit(label, boxWidth - 20, 7, 'bold'), 'bold', 'muted'),
+            text(value, x + 10, y + 32, fit(value, boxWidth - 20, 12, 'bold'), 'bold'));
+        }
+        y += 64;
+        break;
+      }
+      case 'progress':
+        commands.push({ kind: 'fill', x: margin, y, width: span, height: 6, ink: 'light' });
+        if (block.portion) commands.push({ kind: 'fill', x: margin, y, width: span * block.portion, height: 6, ink: 'dark' });
+        commands.push(text(block.detail, margin, y + 20, fit(block.detail, span, 8, 'plain'), 'plain', 'muted'));
+        y += 29;
+        break;
+      case 'work-list':
+        commands.push(text(block.heading, margin, y + 13, 12, 'bold'));
+        y += 21;
+        for (const entry of block.entries) {
+          const amountWidth = Math.max(70, measure(entry.amount, 9, 'bold'));
+          commands.push(text(entry.name, margin, y + 10, fit(entry.name, span - amountWidth - 10, 9, 'bold'), 'bold'),
+            text(entry.amount, right, y + 10, 9, 'bold', 'dark', true));
+          if (entry.detail) {
+            const { text: detail, face } = entry.detail;
+            const line = detail.replace(/\s+/g, ' ');
+            commands.push(text(line, margin, y + 19, fit(line, span - amountWidth - 10, 7, face), face, face === 'bold' ? 'dark' : 'muted'));
+          }
+          commands.push({ ...rule(margin, y + 21, span), ink: 'rule' });
+          y += 25;
+        }
+        if (block.note) {
+          commands.push(text(block.note, margin, y + 10, fit(block.note, span, 8, 'plain'), 'plain', 'muted'));
+          y += 15;
+        }
+        break;
+      case 'authorization': {
+        y += 17;
+        const top = y;
+        const x = margin + 12;
+        const lineWidth = Math.min(348, span - 24);
+        commands.push(text(block.heading, x, y + 16, 11, 'bold'));
+        y += 24;
+        if (block.body) {
+          const [first, ...rest] = block.body.trim().split(/\r?\n/);
+          for (const paragraph of [first, rest.join(' ')].filter(Boolean)) {
+            for (const line of wrappedText(paragraph!, span - 24, 8)) {
+              commands.push(text(line, x, y + 8, 8, 'plain', 'muted'));
+              y += 10;
+            }
+          }
+        }
+        for (const line of block.lines) {
+          y += 20;
+          if (line.name) commands.push(text(line.name, x + 2, y - 8, fit(line.name, lineWidth - 75, 18, 'script'), 'script'));
+          if (line.date) commands.push(text(line.date, x + lineWidth - 5, y - 8, 9, 'plain', 'dark', true));
+          commands.push({ ...rule(x, y, lineWidth), weight: 0.7 },
+            text(line.label, x, y + 12, 7, 'plain', 'muted'), text('Date', x + lineWidth - 70, y + 12, 7, 'plain', 'muted'));
+          y += 26;
+        }
+        commands.push({ kind: 'box', x: margin, y: top, width: span, height: y - top, ink: 'rule' });
+        break;
+      }
+    }
+  }
+  return commands;
+}
+
+function frameFixedTable(section: Extract<PaperSection, { kind: 'table-pages' }>, top: number, end: number) {
+  const { columns, groups, intro, totals } = section;
+  const width = columns.reduce((sum, column) => sum + column.width, 0);
+  const headerHeight = 16;
+  const bandHeight = 14;
+  const continuationTop = top + 4;
+  const pages: PaperCommand[][] = [];
+  let commands: PaperCommand[] = [];
+  let y = top;
+
+  function drawRow(row: FixedTableRow, style: 'header' | 'body' | 'total' = 'body') {
+    const size = row.size ?? 7.5;
+    const face = style === 'body' ? 'plain' : 'bold';
+    const scope = String(row.cells[0] ?? '');
+    const scopeWidth = columns[0]!.width - 10;
+    const lines = measure(scope, size, face) <= scopeWidth && !scope.includes('\n')
+      ? [scope] : wrappedText(scope, scopeWidth, size, face);
+    const details = (row.detail ?? []).flatMap(({ text: value, face: detailFace }) =>
+      wrappedText(value.replace(/\s+/g, ' '), scopeWidth - 4, 6, detailFace).map((value) => ({ value, face: detailFace })));
+    const height = style === 'header' ? headerHeight : style === 'total' ? 19 : 15 + (lines.length - 1) * 9 + details.length * 9;
+    return { height, draw() {
+      if (style === 'header' || row.shaded) {
+        commands.push({ kind: 'fill', x: margin, y, width, height, ink: style === 'header' ? 'dark' : 'light' });
+      }
+      if (style === 'total') commands.push({ ...rule(margin, y + 1, width), weight: 1 });
+      const ink = style === 'header' ? 'white' : 'dark';
+      const base = y + (style === 'total' ? 15 : 11);
+      for (const [index, value] of lines.entries()) {
+        const alignRight = style === 'total';
+        commands.push(text(value, margin + (alignRight ? columns[0]!.width - 5 : 5), base + index * 9, size, face, ink, alignRight));
+      }
+      for (const [index, detail] of details.entries()) {
+        commands.push(text(detail.value, margin + 9, base + lines.length * 9 + index * 9,
+          6, detail.face, detail.face === 'italic' ? 'muted' : 'dark'));
+      }
+      let x = margin + columns[0]!.width;
+      for (const [i, column] of columns.entries()) {
+        if (i === 0) continue;
+        const value = style === 'header' ? column.heading : cellValue({ ...column, weight: 1 }, row.cells[i]);
+        const cellFace = style === 'body' && column.bold ? 'bold' : face;
+        const fontSize = fit(value, column.width - 7, size, cellFace);
+        commands.push(text(value, x + column.width - 5, base, fontSize, cellFace, ink, true));
+        x += column.width;
+      }
+      if (style === 'body') commands.push({ ...rule(margin, y + height, width), ink: 'rule', weight: 0.25 });
+      y += height;
+    } };
+  }
+
+  function nextPage() {
+    commands = [];
+    pages.push(commands);
+    y = continuationTop;
+    if (pages.length === 1 && intro) {
+      commands.push(text(intro.heading, margin, y + 13, 11, 'bold'));
+      y += 18;
+      for (const line of wrappedText(intro.body, width, 9)) {
+        commands.push(text(line, margin, y + 10, 9));
+        y += 11;
+      }
+      y += 15;
+    }
+    drawRow({ cells: columns.map(({ heading }) => heading), size: 7 }, 'header').draw();
+  }
+
+  function drawBand(value: string) {
+    commands.push({ kind: 'fill', x: margin, y, width, height: bandHeight, ink: 'band' },
+      text(value, margin + 5, y + 10, fit(value, width - 10, 8, 'bold'), 'bold'));
+    y += bandHeight;
+  }
+
+  nextPage();
+  const total = drawRow(totals, 'total');
+  for (const [groupIndex, group] of groups.entries()) {
+    if (!group.rows.length) continue;
+    for (const [rowIndex, value] of group.rows.entries()) {
+      const row = drawRow(value);
+      const isLast = groupIndex === groups.length - 1 && rowIndex === group.rows.length - 1;
+      const needed = row.height + (rowIndex === 0 ? bandHeight : 0) + (isLast ? total.height : 0);
+      if (y + needed > end) {
+        nextPage();
+        drawBand(rowIndex === 0 ? group.band : `${group.band} (continued)`);
+      } else if (rowIndex === 0) {
+        drawBand(group.band);
+      }
+      row.draw();
+    }
+  }
+  total.draw();
+  return pages;
+}
+
+function frameSections(paper: PaperDescription, width: number, height: number) {
+  const pages: PaperCommand[][] = [];
+  const span = width - margin * 2;
+  const footerY = height - 24;
+  for (const section of paper.sections!) {
+    const { bottom } = sectionHeader(paper, section, width);
+    const contents = section.kind === 'table-pages' ? frameFixedTable(section, bottom, height - 137)
+      : [framePageBlocks(section.blocks, width, bottom + 16)];
+    for (const [index, commands] of contents.entries()) {
+      const { left, center, right } = section.footer;
+      const full: PaperCommand[] = [];
+      if (paper.mark) {
+        const markWidth = measure(paper.mark, 110, 'bold');
+        full.push(text(paper.mark, (width - markWidth * 0.866) / 2, (height + markWidth * 0.5) / 2, 110, 'bold', 'mark', false, 30));
+      }
+      full.push(...sectionHeader(paper, section, width, section.kind === 'table-pages' ? `Page ${index + 1} of ${contents.length}` : undefined).commands,
+        ...commands,
+        { ...rule(margin, footerY, span), ink: 'rule' },
+        text(left, margin, footerY + 12, fit(left, span * 0.23, 7, 'plain'), 'plain', 'muted'),
+        { ...text(center, width / 2, footerY + 12, fit(center, span * 0.50, 7, 'plain'), 'plain', 'muted'), center: true });
+      if (right) full.push(text(right, width - margin - 5, footerY + 12, 7, 'plain', 'muted', true));
+      pages.push(full);
+    }
+  }
+  return pages;
+}
+
 /** Lay out the fixed pages once. The visual preview and the writer consume the same positioned words and rules. */
 export function framePaper(paper: PaperDescription) {
   const wide = paper.page.direction === 'wide';
   const [width, height] = wide ? [792, 612] : [612, 792];
+  if (paper.sections) return { width, height, pages: frameSections(paper, width, height) };
   const contentWidth = width - margin * 2;
   const header = makeLetterhead(paper, width);
   const start = header.bottom + 16;
