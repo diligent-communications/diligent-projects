@@ -1,0 +1,39 @@
+/* Form layout for Approve change order. The dialog shell is FormDialog, unchanged. */
+
+.approve-change-order {
+  display: grid;
+  gap: var(--base-size-12);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.approve-change-order .helper-rows dd {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.approve-change-order .helper-field input {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.approve-change-order .field-error {
+  overflow-wrap: anywhere;
+}
+
+dialog.accept-dialog:has(.approve-change-order) form {
+  min-width: 0;
+  max-width: 100%;
+  max-height: calc(100dvh - 2rem);
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+dialog.accept-dialog:has(.approve-change-order) .dialog-actions {
+  position: sticky;
+  bottom: 0;
+  flex-wrap: wrap;
+  max-width: 100%;
+  background: var(--bgColor-default);
+}
