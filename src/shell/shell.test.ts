@@ -54,8 +54,12 @@ test('every route keeps its address', () => {
   assert.deepEqual(routeFromHash('#/billing'), { name: 'billing', view: { name: 'invoices' } });
   assert.deepEqual(routeFromHash('#/billing/invoice/inv%2F1'), { name: 'billing', view: { name: 'invoice', invoiceId: 'inv/1' } });
   assert.deepEqual(routeFromHash('#/billing/customers'), { name: 'billing', view: { name: 'customers' } });
-  assert.deepEqual(routeFromHash('#/billing/settings'), { name: 'billing', view: { name: 'settings' } });
+  assert.deepEqual(routeFromHash('#/billing/settings'), { name: 'settings', section: null });
+  assert.deepEqual(routeFromHash('#/settings'), { name: 'settings', section: null });
+  assert.deepEqual(routeFromHash('#/settings/documents'), { name: 'settings', section: 'documents' });
+  assert.deepEqual(routeFromHash('#/settings/unknown'), { name: 'settings', section: 'unknown' });
   assert.equal(billingViewFromParts(['job']), null);
+  assert.equal(billingViewFromParts(['billing', 'settings']), null);
 });
 
 const keys = (entries: { key: string }[]) => entries.map((entry) => entry.key);
@@ -68,11 +72,47 @@ test('the sidebar holds Jobs, then Invoices and Customers under Billing, and Set
     assert.deepEqual(nav.sections.map((section) => section.heading), [null, 'Billing']);
     assert.deepEqual(nav.sections.map((section) => keys(section.entries)), [['jobs'], ['invoices', 'customers']]);
     assert.deepEqual(keys(nav.foot), ['settings']);
+    assert.equal(nav.foot[0]?.href, '#/settings');
+    assert.equal(nav.back, null);
   }
   assert.equal(navModel({ name: 'home' }, jobId, prospect, 1).sections[0]?.entries[0]?.count, 1, 'Jobs carries its count');
   assert.deepEqual(current(navModel({ name: 'billing', view: { name: 'invoice', invoiceId: 'i' } }, jobId, prospect, 1).sections[1]!.entries), ['invoices'], 'an invoice is under Invoices');
-  assert.deepEqual(current(navModel({ name: 'billing', view: { name: 'settings' } }, jobId, prospect, 1).foot), ['settings']);
   assert.deepEqual(current(navModel({ name: 'schedule', jobId }, jobId, prospect, 1).sections[0]!.entries), ['jobs'], 'inside a job, Jobs is where you are');
+});
+
+test('Settings places replace the app places and carry the selected section and exact return href', () => {
+  const stage = { hasEstimate: false, accepted: false };
+  const backHref = '#/billing/invoice/synthetic%2Fone';
+  for (const [address, selected] of [
+    ['#/settings', 'business'], ['#/settings/documents', 'documents'], ['#/settings/unknown', 'business'], ['#/billing/settings', 'business'],
+  ] as const) {
+    const nav = navModel(routeFromHash(address), '', stage, 1, { backHref, estimates: true });
+    assert.deepEqual(keys(nav.sections[0]!.entries), ['business', 'invoices', 'documents', 'estimates']);
+    assert.deepEqual(current(nav.sections[0]!.entries), [selected]);
+    assert.deepEqual(current(nav.foot), ['settings']);
+    assert.deepEqual(nav.back, { key: 'back-to-app', label: 'Back to app', icon: 'back', href: backHref, current: false });
+    assert.equal(nav.jobTabs, null);
+  }
+  assert.equal(navModel(routeFromHash('#/settings'), '', stage, 1).back?.href, '#/');
+});
+
+test('Settings has a desktop path and same-shell rail labels, plus the mobile index and its way back', async () => {
+  const { SettingsPage } = await load<typeof import('../settings/SettingsPage.tsx')>('/src/settings/SettingsPage.tsx');
+  const screen = (section: string | null) => renderToStaticMarkup(createElement(SettingsPage, {
+    route: { name: 'settings', section }, backHref: '#/billing/customers', jobCount: 0,
+  }));
+  const index = screen(null);
+  assert.match(index, /data-route="settings" data-settings-index="true"/);
+  assert.match(index, /class="settings-mobile-back" href="#\/billing\/customers" aria-label="Back to app"/);
+  assert.match(index, /<nav class="settings-mobile-list" aria-label="Settings sections"><a href="#\/settings\/business">/);
+  assert.doesNotMatch(index, /data-nav="jobs"|data-nav="customers"/);
+  const section = screen('documents');
+  assert.equal((section.match(/class="view-head settings-head"/g) ?? []).length, 1);
+  assert.match(section, /class="settings-path"[^>]*>Settings <span>\/<\/span><\/span>/);
+  assert.match(section, /class="settings-path-title">Documents<\/span>/);
+  assert.match(section, /class="settings-mobile-back" href="#\/settings">[\s\S]*?<\/svg>Settings<\/a>/);
+  assert.match(section, /aria-current="page" data-nav="documents"><svg[\s\S]*?<span class="nav-name">Documents<\/span><span class="sidebar-tooltip" aria-hidden="true">Documents<\/span>/);
+  assert.doesNotMatch(section, /settings-mobile-list|view-actions|view-more|data-nav="jobs"/);
 });
 
 test("a job's parts are tabs; one that cannot open yet is muted, and Schedule carries its count", () => {

@@ -1,8 +1,7 @@
 /**
- * Billing chrome shared by the screens: the Billing route parser and the Billing screens' header line. Invoices,
- * Customers and Settings are reached from the app's navigation.
+ * Billing chrome shared by the screens: the Billing route parser and the Billing screens' header line.
  *
- * Routes: #/billing (invoices), #/billing/invoice/<invoiceId>, #/billing/customers, #/billing/settings.
+ * Routes: #/billing (invoices), #/billing/invoice/<invoiceId>, #/billing/customers.
  */
 import type { ReactNode } from 'react';
 import { ViewHead } from '../shell/AppShell.tsx';
