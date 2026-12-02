@@ -62,16 +62,21 @@ test('the catalog lists every Billing operation with the right access and destru
   assert.deepEqual(destructive, ['billing.remove_invoice', 'billing.remove_invoice_line', 'billing.void_invoice']);
 });
 
-test('settings refuse unknown fields in either waiver wording and retain the saved revision', () => {
+test('Documents refuse unknown fields in either waiver wording and Billing refuses typed wording without saving', () => {
   const call = caller(freshJobs());
   const before = ok(call('billing.get_settings', {}));
-  assert.deepEqual(before.waivers, { progressText: '', finalText: '', signerName: '', signerTitle: '' });
-  for (const setting of ['progressText', 'finalText']) {
+  assert.deepEqual(before.waivers, { progressText: '', finalText: '', signerName: '', signerTitle: '', enabled: false, progress: undefined, final: undefined });
+  for (const [setting, paper] of [['progressText', 'waiver.conditional_progress'], ['finalText', 'waiver.conditional_final']] as const) {
     const answer = refused(call('billing.update_settings', {
       baseRevision: before.revision, requestId: `invalid-${setting}`, waivers: { [setting]: 'Synthetic {amout}.' },
-    }), 'waiver_text_invalid');
-    if (!answer.ok) assert.match(answer.error.message, /\{amout\}/);
+    }), 'wording_moved');
+    if (!answer.ok) assert.match(answer.error.message, /documents\.load_wording/);
     assert.equal(httpStatus(answer), 422);
+    const typo = refused(call('documents.load_wording', { baseRevision: 1, requestId: `typo-${setting}`,
+      pack: { schema: 'wording-pack/v1', source: 'Synthetic', papers: { [paper]: { body: 'Synthetic {amout}.' } } },
+    }), 'waiver_text_invalid');
+    if (!typo.ok) assert.match(typo.error.message, /\{amout\}/);
+    assert.equal(httpStatus(typo), 422);
   }
   assert.deepEqual(ok(call('billing.get_settings', {})), before);
 });
@@ -264,9 +269,15 @@ test('contract wording saves and reads back, and a misspelt field is refused by 
   assert.deepEqual(before.contract, emptyContract);
 
   const wording = 'Synthetic terms for {business}, {customer}, {jobSite}, {contractAmount}, {contingency}, {estimateRevision} and {acceptedDate}.';
-  const typo = refused(call('billing.update_settings', {
-    baseRevision: before.revision, requestId: 'contract-typo', contract: { text: 'Synthetic {amout}.' },
-  }), 'contract_text_invalid');
+  const load = (baseRevision: number, requestId: string, paper: string, body: string) => call('documents.load_wording', {
+    baseRevision, requestId, pack: { schema: 'wording-pack/v1', source: 'Synthetic', papers: { [paper]: { body } } },
+  });
+  const moved = refused(call('billing.update_settings', {
+    baseRevision: before.revision, requestId: 'contract-text-moved', contract: { text: wording },
+  }), 'wording_moved');
+  if (!moved.ok) assert.match(moved.error.message, /documents\.load_wording/);
+  assert.equal(httpStatus(moved), 422);
+  const typo = refused(load(1, 'contract-typo', 'contract.terms', 'Synthetic {amout}.'), 'contract_text_invalid');
   assert.equal(httpStatus(typo), 422);
   if (!typo.ok) {
     assert.match(typo.error.message, /\{amout\}/);
@@ -274,8 +285,9 @@ test('contract wording saves and reads back, and a misspelt field is refused by 
   }
   assert.deepEqual(ok(call('billing.get_settings', {})).contract, emptyContract, 'a refusal writes nothing');
 
+  ok(load(1, 'contract-wording', 'contract.terms', wording));
   const saved = ok(call('billing.update_settings', {
-    baseRevision: before.revision, requestId: 'contract-save', contract: { text: wording, signerName: 'Sample Signer', signerTitle: 'Sample Role' },
+    baseRevision: before.revision, requestId: 'contract-save', contract: { signerName: 'Sample Signer', signerTitle: 'Sample Role' },
   }));
   assert.deepEqual(saved.data.contract, { text: wording, signerName: 'Sample Signer', signerTitle: 'Sample Role' });
   assert.equal(saved.data.contract.text.includes('{contractAmount}'), true, 'the wording is stored as entered');
@@ -286,21 +298,16 @@ test('contract wording saves and reads back, and a misspelt field is refused by 
   }));
   assert.deepEqual(titleOnly.data.contract, { text: wording, signerName: 'Sample Signer', signerTitle: 'Sample Officer' });
 
-  const waiverOnly = ok(call('billing.update_settings', {
-    baseRevision: titleOnly.revision, requestId: 'waiver-keeps-contract', waivers: { progressText: 'Synthetic progress.' },
-  }));
-  assert.equal(waiverOnly.data.contract.text, wording, 'a waiver edit leaves the contract wording');
-  assert.equal(waiverOnly.data.waivers.progressText, 'Synthetic progress.');
+  ok(load(2, 'waiver-keeps-contract', 'waiver.conditional_progress', 'Synthetic progress.'));
+  const waiverOnly = ok(call('billing.get_settings', {}));
+  assert.equal(waiverOnly.contract.text, wording, 'a waiver edit leaves the contract wording');
+  assert.equal(waiverOnly.waivers.progressText, 'Synthetic progress.');
 
+  refused(load(3, 'contract-long', 'contract.terms', 'x'.repeat(20_001)), 'invalid_input');
+  ok(load(3, 'contract-limit', 'contract.terms', 'y'.repeat(20_000)));
+  assert.equal(ok(call('billing.get_settings', {})).contract.text.length, 20_000);
   refused(call('billing.update_settings', {
-    baseRevision: waiverOnly.revision, requestId: 'contract-long', contract: { text: 'x'.repeat(20_001) },
-  }), 'invalid_input');
-  const atLimit = ok(call('billing.update_settings', {
-    baseRevision: waiverOnly.revision, requestId: 'contract-limit', contract: { text: 'y'.repeat(20_000) },
-  }));
-  assert.equal(atLimit.data.contract.text.length, 20_000);
-  refused(call('billing.update_settings', {
-    baseRevision: atLimit.revision, requestId: 'contract-signer-long', contract: { signerName: 'n'.repeat(201) },
+    baseRevision: titleOnly.revision, requestId: 'contract-signer-long', contract: { signerName: 'n'.repeat(201) },
   }), 'invalid_input');
   assert.equal(ok(call('billing.get_settings', {})).contract.signerName, 'Sample Signer');
 });

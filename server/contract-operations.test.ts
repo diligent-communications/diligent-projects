@@ -64,7 +64,7 @@ function withEstimate(check: (store: JobStore, call: (name: string, input?: Reco
   try {
     const store = createJobStore(directory);
     const call = (name: string, input: Record<string, unknown> = {}) =>
-      result(runOperation(store, name, name.startsWith('billing.') ? input : { jobId, ...input }, actor, () => now, () => '2026-12-01')) as Record<string, unknown>;
+      result(runOperation(store, name, /^(billing|documents)\./.test(name) ? input : { jobId, ...input }, actor, () => now, () => '2026-12-01')) as Record<string, unknown>;
     call('job.create', { customerName: 'Synthetic Customer', siteLabel: 'Synthetic Site' });
     call('estimate.start', { baseRevision: 1, requestId: 'start' });
     call('estimate.set_quantity', { baseRevision: 2, requestId: 'price', lineId: 'exterior-doors', quantity: 3 });
@@ -74,6 +74,28 @@ function withEstimate(check: (store: JobStore, call: (name: string, input?: Reco
   }
 }
 
+test('sample terms are marked in the working contract and cannot lock the estimate', () => withEstimate((store, call) => {
+  call('documents.load_wording', { baseRevision: 1, requestId: 'sample-terms',
+    pack: { schema: 'wording-pack/v1', source: 'Synthetic', sample: true, papers: { 'contract.terms': { body: 'Synthetic terms for {customer}.' } } },
+  });
+  const working = call('preview.read') as unknown as Preview;
+  assert.equal(working.packet.contract?.wording, 'SAMPLE WORDING. NOT FOR USE.\n\nSynthetic terms for Synthetic Customer.');
+  const saved = store.readJob(jobId);
+  const refused = runOperation(store, 'estimate.accept', { jobId, requestId: 'accept' }, actor);
+  assert.equal(httpStatus(refused), 422);
+  assert.ok(!refused.ok);
+  assert.equal(refused.error.code, 'wording_is_sample');
+  assert.deepEqual(refused.error.details, { paper: 'contract.terms' });
+  assert.deepEqual(store.readJob(jobId), saved);
+  assert.equal(drawsStoreFor(store).read(jobId), null);
+  call('documents.remove_wording', { baseRevision: 2, requestId: 'remove-sample', paper: 'contract.terms' });
+  call('estimate.accept', { requestId: 'accept' });
+  const accepted = call('preview.read') as unknown as Preview;
+  assert.equal(accepted.accepted, true);
+  assert.equal(accepted.packet.contract?.wording, '');
+  assert.equal(estimatePacketDigest(accepted.packet), accepted.packet.digest);
+}));
+
 test('acceptance freezes the proposal and contract, including Settings, schedule, renamed lines and removed plans', () => withEstimate((store, call) => {
   call('document.attach', { baseRevision: 3, requestId: 'plan', documentId: 'plan', name: 'synthetic-plan.txt', bytesBase64: 'eA==' });
   call('proposal.set_plans', { baseRevision: 4, requestId: 'select-plan', plans: { documentIds: ['plan'] } });
@@ -81,8 +103,12 @@ test('acceptance freezes the proposal and contract, including Settings, schedule
   call('proposal.put_row', { baseRevision: 6, requestId: 'permit', list: 'owner_paid', rowId: 'permit', text: 'Building permit', costCents: 50_000 });
   call('proposal.put_row', { baseRevision: 7, requestId: 'guards', list: 'exclusions', rowId: 'guards', text: 'Gutter guards', costCents: 15_000 });
   const business = { name: 'Synthetic Builder', address: '', phone: '', email: '' };
+  call('documents.load_wording', { baseRevision: 1, requestId: 'wording',
+    pack: { schema: 'wording-pack/v1', source: 'Synthetic', papers: { 'contract.terms': {
+      body: '{business} agrees to {contractAmount} with {contingency} on {acceptedDate} for revision {estimateRevision}.',
+    } } },
+  });
   call('billing.update_settings', { baseRevision: 1, requestId: 'terms', business, contract: {
-    text: '{business} agrees to {contractAmount} with {contingency} on {acceptedDate} for revision {estimateRevision}.',
     signerName: 'Synthetic Signer', signerTitle: 'Manager',
   } });
   const acceptance = { requestId: 'accept', estimateRevision: 8, contingencyCents: 50_000, costPlus: { lineIds: ['exterior-doors'] } };
@@ -105,8 +131,11 @@ test('acceptance freezes the proposal and contract, including Settings, schedule
   assert.equal(call('estimate.accept', acceptance).replayed, true);
   assert.deepEqual(call('estimate.lock_status').packet, first.packet);
 
+  call('documents.load_wording', { baseRevision: 2, requestId: 'new-wording',
+    pack: { schema: 'wording-pack/v1', source: 'Synthetic', papers: { 'contract.terms': { body: 'Changed wording for {contractAmount}.' } } },
+  });
   call('billing.update_settings', { baseRevision: 2, requestId: 'new-terms', business: { name: 'Renamed Synthetic Builder' }, contract: {
-    text: 'Changed wording for {contractAmount}.', signerName: '', signerTitle: '',
+    signerName: '', signerTitle: '',
   } });
   call('estimate.rename_line', { baseRevision: 8, requestId: 'rename', lineId: 'exterior-doors', name: 'Renamed exterior doors' });
   assert.deepEqual(call('preview.read'), first);
@@ -126,6 +155,12 @@ test('acceptance freezes the proposal and contract, including Settings, schedule
   assert.equal(second.packet.contract?.wording, 'Changed wording for $1,705.00.');
   assert.deepEqual(call('preview.read', { revision: 8 }), first);
   assert.deepEqual(call('preview.read', { revision: 11 }), second);
+  call('documents.remove_wording', { baseRevision: 3, requestId: 'removed-terms', paper: 'contract.terms' });
+  for (const accepted of [first, second]) {
+    const reprint = call('preview.read', { revision: accepted.packet.revision }) as unknown as Preview;
+    assert.deepEqual(reprint, accepted);
+    assert.equal(estimatePacketDigest(reprint.packet), reprint.packet.digest);
+  }
 
   const path = join(store.directory, 'draws.json');
   const database = JSON.parse(readFileSync(path, 'utf8'));
@@ -145,7 +180,9 @@ test('acceptance freezes the proposal and contract, including Settings, schedule
 }));
 
 test('an unchanged reacceptance carries its live signing, a changed packet needs a new one, and issued documents stay frozen', () => withEstimate((store, call) => {
-  call('billing.update_settings', { baseRevision: 1, requestId: 'dated-terms', contract: { text: 'Accepted on {acceptedDate}.', signerName: '', signerTitle: '' } });
+  call('documents.load_wording', { baseRevision: 1, requestId: 'dated-terms',
+    pack: { schema: 'wording-pack/v1', source: 'Synthetic', papers: { 'contract.terms': { body: 'Accepted on {acceptedDate}.' } } },
+  });
   call('estimate.accept', { requestId: 'accept' });
   let drawRevision = 1;
   const write = (name: string, requestId: string, input: Record<string, unknown>) => {

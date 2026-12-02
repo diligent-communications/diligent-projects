@@ -128,7 +128,11 @@ test('the proposal prints its saved sections and the contract prints frozen word
   assert.doesNotMatch(proposal, /<svg|sample|Wording held|\d{4}-\d{2}-\d{2}/i);
   const contract = renderToStaticMarkup(createElement(PacketPreview, { packet, view: 'contract' }));
   assert.match(contract, /Synthetic Builder.*Building permit.*\$500\.00.*Street use permit.*Not known yet.*Gutter guards.*Landscaping/);
-  assert.doesNotMatch(contract, /Wording held|sample/i);
+  assert.match(contract, /<section class="no-print"><h2>Terms<\/h2><p class="contract-wording">Wording held for the contract\.<\/p><\/section>/);
+  assert.doesNotMatch(contract, /sample/i);
+  const samplePacket = { ...packet, contract: { ...packet.contract!, wording: 'SAMPLE WORDING. NOT FOR USE.\n\nSynthetic terms.' } };
+  const sample = renderToStaticMarkup(createElement(PacketPreview, { packet: samplePacket, view: 'contract' }));
+  assert.match(sample, /data-sample-contract="".*<section class="no-print"><h2>Terms<\/h2>.*SAMPLE WORDING\. NOT FOR USE\.[\s\S]*Synthetic terms\./);
   assert.match(contract, /<h2>Signatures<\/h2>.*Synthetic Customer.*Signature.*Date/);
   const digest = 'a'.repeat(64);
   const accepted = { ...packet, digest, contract: {

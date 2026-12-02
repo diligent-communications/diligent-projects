@@ -74,7 +74,7 @@ test('a failed read where the local API did not answer says what could not be re
   assert.match(html, /<button type="button" class="button">Retry<\/button>/);
 });
 
-test('Settings shows a Contract heading with wording, signer name and signer title', async () => {
+test('Settings keeps signer names and titles and puts wording in the Documents section', async () => {
   const { SettingsForm } = await load<SettingsModule>('/src/billing/SettingsScreen.tsx');
   const { defaultContract } = await load<typeof import('./contract-wording.ts')>('/src/billing/contract-wording.ts');
   const { defaultWaivers } = await load<typeof import('./waiver.ts')>('/src/billing/waiver.ts');
@@ -91,8 +91,8 @@ test('Settings shows a Contract heading with wording, signer name and signer tit
     send: async () => ({ ok: false as const, kind: 'refused' as const, code: 'x', message: 'x', details: {} }),
   }));
   assert.match(html, /<h2 class="section-head">Contract<\/h2>/);
-  assert.match(html, /aria-label="Edit Contract wording"[^>]*>Edit<\/button>/);
-  assert.match(html, /class="settings-wording-line">Synthetic terms for \{contractAmount\}.<\/span>/);
+  assert.match(html, /aria-label="Documents"><h2 class="section-head">Documents<\/h2>/);
+  assert.doesNotMatch(html, /Synthetic terms for \{contractAmount\}/);
   assert.match(html, /id="setting-contract-signer-name"[^>]*value="Sample Signer"/);
   assert.match(html, /for="setting-contract-signer-name">Contract signer name<\/label>/);
   assert.match(html, /id="setting-contract-signer-title"[^>]*value="Sample Role"/);
@@ -114,7 +114,7 @@ test('each settings write contains only the edited field and keeps numbers numer
   const { rowPatch } = await load<SettingsModule>('/src/billing/SettingsScreen.tsx');
   assert.deepEqual(rowPatch(['business', 'phone'], '555-0100'), { input: { business: { phone: '555-0100' } } });
   assert.deepEqual(rowPatch(['business', 'address'], '1 Example Way\nSampletown'), { input: { business: { address: '1 Example Way\nSampletown' } } });
-  assert.deepEqual(rowPatch(['waivers', 'progressText'], ''), { input: { waivers: { progressText: '' } } });
+  assert.deepEqual(rowPatch(['waivers', 'signerName'], ''), { input: { waivers: { signerName: '' } } });
   assert.deepEqual(rowPatch(['contract', 'signerTitle'], 'Sample Role'), { input: { contract: { signerTitle: 'Sample Role' } } });
   assert.deepEqual(rowPatch(['prefix'], 'SYN-'), { input: { prefix: 'SYN-' } });
   assert.deepEqual(rowPatch(['nextNumber'], ' 123 '), { input: { nextNumber: 123 } });
@@ -123,23 +123,49 @@ test('each settings write contains only the edited field and keeps numbers numer
 });
 
 test('the wording dialog shows full text, allowed fields and a named refusal with Save and Cancel', async () => {
-  const { WordingDialog } = await load<typeof import('./WordingDialog.tsx')>('/src/billing/WordingDialog.tsx');
-  const html = renderToStaticMarkup(createElement(WordingDialog, {
+  const { WordingEditor } = await load<typeof import('./WordingDialog.tsx')>('/src/billing/WordingDialog.tsx');
+  const html = renderToStaticMarkup(createElement(WordingEditor, {
     title: 'Contract wording',
-    value: 'First line.\nSecond line.',
-    fields: ['contractAmount', 'customer'],
-    maxLength: 8000,
+    paper: 'contract.terms',
+    draft: { slots: { body: 'First line.\nSecond line.' } },
+    sample: true,
     pending: false,
-    error: 'Unknown contract field {typo}.',
+    error: 'contract.terms.body does not allow {typo}.',
+    onChange: () => undefined,
     onClose: () => undefined,
-    onSave: () => undefined,
+    onSubmit: () => undefined,
   }));
   assert.match(html, /<dialog [^>]*aria-labelledby/);
   assert.match(html, /<textarea [^>]*aria-invalid="true"[^>]*>First line\.\nSecond line\.<\/textarea>/);
-  assert.match(html, /<code>\{contractAmount\}<\/code>.*<code>\{customer\}<\/code>/);
-  assert.match(html, /role="alert">Unknown contract field \{typo\}\.<\/p>/);
+  assert.match(html, /<code>\{customer\}<\/code>.*<code>\{contractAmount\}<\/code>/);
+  assert.match(html, /role="alert">contract\.terms\.body does not allow \{typo\}\.<\/p>/);
+  assert.match(html, /SAMPLE WORDING\. NOT FOR USE\./);
   assert.match(html, /type="button"[^>]*>Cancel<\/button>/);
   assert.match(html, /type="submit"[^>]*>Save<\/button>/);
+});
+
+test('Documents rows show unloaded, loaded and sample summaries without wording text', async () => {
+  const { DocumentsRows, wordingSummary } = await load<typeof import('./DocumentsSettings.tsx')>('/src/billing/DocumentsSettings.tsx');
+  const facts = { loaded: false, sample: null, source: null, loadedAt: null, loadedBy: null, sha256: null };
+  const plate = { ...facts, filledSlots: [] };
+  const loaded = { ...plate, loaded: true, loadedAt: '2026-11-30T16:00:00Z', sample: false };
+  assert.equal(wordingSummary(plate), 'Not loaded. This document cannot be printed yet.');
+  assert.equal(wordingSummary(loaded), 'Loaded 30 Nov 2026.');
+  assert.equal(wordingSummary({ ...loaded, sample: true }), 'Sample wording. Cannot be issued.');
+  assert.equal(wordingSummary({ ...facts, rowCount: 0 }), 'Not loaded.');
+  assert.equal(wordingSummary({ ...loaded, rowCount: 12 }), 'Loaded 30 Nov 2026. 12 rows.');
+  assert.equal(wordingSummary({ ...loaded, sample: true, rowCount: 1 }), 'Sample wording. 1 row.');
+  const html = renderToStaticMarkup(createElement(DocumentsRows, { initial: {
+    revision: 1, waiverOnEveryDraw: true, papers: {
+      'waiver.conditional_progress': loaded, 'waiver.conditional_final': plate,
+      'waiver.unconditional_progress': { ...loaded, sample: true }, 'contract.terms': plate,
+    }, lists: { 'proposal.exclusions': { ...facts, rowCount: 0 } },
+  }, reload: () => undefined }));
+  assert.match(html, /aria-label="View Contract terms"[^>]*>View<\/button>/);
+  assert.match(html, /aria-label="View Standard exclusions"[^>]*>View<\/button>/);
+  assert.match(html, /role="switch"[^>]*checked/);
+  assert.match(html, />Load…<\/button>/);
+  assert.doesNotMatch(html, /<textarea/);
 });
 
 test('a settings refusal and Revert belong to the affected row only', async () => {
