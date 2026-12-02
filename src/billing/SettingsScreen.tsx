@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { nextNumberPreview } from './display.ts';
 import { readBilling, type BillingWriter, type LogoRead, type SettingsView } from './http-transport.ts';
 import { limits, maxLogoBytes, prefixPattern, type BusinessLogo } from './model.ts';
@@ -8,6 +8,8 @@ import { DocumentsSettings } from './DocumentsSettings.tsx';
 import type { SettingsRowId, SettingsSection } from '../settings/sections.ts';
 import { removeStatusItem, setStatusItem } from '../shell/status.ts';
 import { SettingsRow, type SettingsControlKind } from '../shell/SettingsRow.tsx';
+
+const LetterheadPreview = lazy(() => import('../documents/LetterheadPreview.tsx'));
 
 export function BillingSettings({ send, section }: { send: BillingWriter; section: BillingSection | null }) {
   const { state, reload } = useBillingRead(() => readBilling<SettingsView>('get_settings'), []);
@@ -158,6 +160,7 @@ export function SettingsForm({ settings, send, section }: { settings: SettingsVi
   const pending = useRef(new Set<string>());
   const [saved, setSaved] = useState(settings);
   const [edits, setEdits] = useState<Record<string, Edit>>({});
+  const [letterheadOpen, setLetterheadOpen] = useState(false);
 
   const statuses = Object.values(edits);
   const saving = statuses.some((edit) => edit.state === 'saving');
@@ -318,6 +321,12 @@ export function SettingsForm({ settings, send, section }: { settings: SettingsVi
           const field = fieldRows[id];
           if (field) return renderRow(field);
           if (id === logoId) return <LogoRow key={id} logo={saved.logo} edit={edits[id] ?? {}} save={saveLogo} revert={() => revert(id)} />;
+          if (id === 'letterhead') return (
+            <SettingsRow key={id} id={id} title="Letterhead" description="How the top and foot of every document will print.">
+              <button type="button" className="button" disabled={saving} onClick={() => setLetterheadOpen(true)}>Preview…</button>
+              {letterheadOpen ? <Suspense fallback={null}><LetterheadPreview onClose={() => setLetterheadOpen(false)} /></Suspense> : null}
+            </SettingsRow>
+          );
           if (id !== 'next-invoice') return documents[id];
           return (
             <SettingsRow key={id} id={id} title="Next invoice" description="What the next invoice will be numbered.">

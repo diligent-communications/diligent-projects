@@ -16,10 +16,11 @@ import { maxDocumentBytes, oversizeDocumentMessage, refusedJsonNumber, refusedJs
 import { wordingFileLimit } from '../src/documents/wording.ts';
 import { maxLogoBytes } from '../src/billing/model.ts';
 import { agentActor, apiAddress, callOperation } from './client.ts';
+import { writeOutput } from './file-output.ts';
 
 export type CliResult = { code: number; stdout: string; stderr: string };
 
-const globalFlags = ['api', 'actor-label', 'input', 'file'];
+const globalFlags = ['api', 'actor-label', 'input', 'file', 'out'];
 /** Operations that take file bytes, which --file reads from disk. */
 const fileOperationsWithMetadata = new Set([
   'draws.attach_bill_document', 'draws.attach_change_order_document', 'contract.record_signed', 'contract.attach_signed_copy',
@@ -45,6 +46,7 @@ function usage(): string {
     `  --file <path>          Read file bytes for ${[...fileOperations].join(', ')}`,
     '                         (bytesBase64 or documentBase64, and a default name) from a file.',
     `  --file <path>          Read a wording pack JSON file (up to 256 KB) for ${wordingFileOperation}.`,
+    '  --out <path>           Save a returned file after verifying its length and SHA-256. Refuses to overwrite.',
     '',
     'A write needs --baseRevision (from job.read, schedule.read, draws.get_book, contract.read, or for Billing the record\'s own',
     'billing.get_settings, billing.get_customer, billing.get_invoice, or documents.wording_status) and takes --requestId; one is made up',
@@ -137,6 +139,10 @@ export async function runCli(argv: string[], env: Record<string, string | undefi
 
   const { flags, error } = readFlags(rest);
   if (error) return usageError(error, definition.name);
+  const out = flags.get('out');
+  if (out !== undefined && (definition.access !== 'read' || !out.trim())) {
+    return usageError('--out needs a path and can only be used when reading a file.', definition.name);
+  }
   const api = apiAddress(flags.get('api') ?? env.PROJECTS_API);
   if (!api) return usageError('--api must be this PC\'s local API address, such as http://127.0.0.1:5199.', definition.name);
   // Always an agent: there is no option to record a write as a person.
@@ -223,6 +229,19 @@ export async function runCli(argv: string[], env: Record<string, string | undefi
   if (Object.hasOwn(definition.input.properties, 'requestId') && input.requestId === undefined) input.requestId = `req-${randomUUID()}`;
 
   const answer: OperationAnswer = await callOperation(api, definition.name, input, actor);
+  if (answer.ok && out !== undefined) {
+    const file = answer.result as { bytesBase64?: unknown; byteLength?: unknown; sha256?: unknown } | null;
+    if (typeof file?.bytesBase64 !== 'string' || typeof file.byteLength !== 'number' || typeof file.sha256 !== 'string') {
+      return usageError('This operation did not return a file with a length and SHA-256.', definition.name);
+    }
+    try {
+      const { bytesBase64, ...metadata } = file;
+      const receipt = writeOutput(out, Buffer.from(bytesBase64, 'base64'), file.byteLength, file.sha256);
+      return { code: 0, stdout: `${JSON.stringify({ ...answer, result: { ...metadata, ...receipt } }, null, 2)}\n`, stderr: '' };
+    } catch (error) {
+      return usageError((error as Error).message, definition.name);
+    }
+  }
   const stdout = `${JSON.stringify(answer, null, 2)}\n`;
   if (answer.ok) return { code: 0, stdout, stderr: '' };
   return { code: 1, stdout, stderr: `${answer.error.code}: ${answer.error.message}\n` };
