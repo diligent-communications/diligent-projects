@@ -7,6 +7,7 @@ import { ViewHead } from '../shell/AppShell';
 import { ContractBar } from './ContractBar';
 import { PacketPreview, type PacketView } from './PacketPreview';
 import { fetchPreviewPin, previewPacketDigest, previewPacketMatches, previewPinStep } from './preview-pin';
+import type { RecordDraft } from './record-signed-state';
 
 type PreviewProps = {
   record: LocalRecord;
@@ -26,7 +27,10 @@ export function PreviewScreen({
   const [visit, setVisit] = useState<{ jobId: string; lock: EstimateLockStatus | null; key: number } | null>(null);
   const [attempt, setAttempt] = useState<{ key: number; revision: number; failed: boolean } | null>(null);
   const [focus, setFocus] = useState(0);
+  const [recordDraft, setRecordDraft] = useState<RecordDraft | null>(null);
   const { baseRevision, snapshot } = record;
+
+  useEffect(() => { setRecordDraft(null); }, [jobId]);
 
   useEffect(() => {
     const onFocus = () => setFocus((count) => count + 1);
@@ -104,7 +108,9 @@ export function PreviewScreen({
         </>
       )} />
       {view === 'contract' && <ContractBar key={jobId} jobId={jobId} refreshKey={currentVisit?.key ?? 0}
-        locked={lock?.locked ?? null} acceptedRevision={lock?.acceptedRevision ?? null} />}
+        locked={lock?.locked ?? null} acceptedRevision={lock?.acceptedRevision ?? null}
+        paper={packet && !working ? { acceptedRevision: packet.revision, packetDigest: digest } : null}
+        draft={recordDraft} setDraft={setRecordDraft} />}
       <div className="estimate-app preview-shell">
         {packet ? (
           <PacketPreview packet={packet} view={view} estimateStatus={paperStatus} />

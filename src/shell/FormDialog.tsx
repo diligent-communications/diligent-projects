@@ -1,12 +1,17 @@
 import { useEffect, useId, useRef, type ReactNode } from 'react';
+import './form-dialog.css';
 
 /** Native modal with the same shell and actions as Accept estimate. */
-export function FormDialog({ title, children, actions, onClose, onSubmit }: {
+export function FormDialog({ title, children, actions, onClose, onSubmit, className, pending = false }: {
   title: string;
   children: ReactNode;
   actions: ReactNode;
   onClose: () => void;
   onSubmit: () => void;
+  /** Extra class for one create's layout. The shell class stays. */
+  className?: string;
+  /** While a write is in flight, Escape and Enter must not dismiss or send it again. */
+  pending?: boolean;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const titleId = useId();
@@ -16,9 +21,10 @@ export function FormDialog({ title, children, actions, onClose, onSubmit }: {
     return () => node.close();
   }, []);
   return (
-    <dialog ref={dialog} className="accept-dialog no-print" aria-labelledby={titleId}
-      onCancel={(event) => { event.preventDefault(); onClose(); }}>
-      <form method="dialog" onSubmit={(event) => { event.preventDefault(); onSubmit(); }}>
+    <dialog ref={dialog} className={className ? `accept-dialog form-dialog no-print ${className}` : 'accept-dialog form-dialog no-print'}
+      aria-labelledby={titleId} aria-busy={pending ? true : undefined}
+      onCancel={(event) => { event.preventDefault(); if (!pending) onClose(); }}>
+      <form method="dialog" onSubmit={(event) => { event.preventDefault(); if (!pending) onSubmit(); }}>
         <h2 id={titleId}>{title}</h2>
         {children}
         <div className="dialog-actions">{actions}</div>
