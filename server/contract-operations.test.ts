@@ -10,6 +10,7 @@ import { estimatePacketDigest, type Packet } from '../src/jobs/packet.ts';
 import { putItem, readEstimateDraft, setQuantity } from '../src/estimate/model.ts';
 import { setProposalOverview } from '../src/estimate/proposal.ts';
 import { snapshotDifferences, type JobSnapshot } from '../src/jobs/revision.ts';
+import type { ScheduleDocument } from '../src/schedule/model.ts';
 import { jobMoney } from '../src/ui/job-facts.ts';
 import { drawsStoreFor } from './draws-store.ts';
 import { createJobStore, type JobStore } from './job-store.ts';
@@ -465,6 +466,168 @@ test('a pre-freeze acceptance and signing still read by estimate revision withou
   call('estimate.accept', { requestId: 'new-accept' });
   assert.equal(call('preview.read').signed, 'signed_copy_pending');
 }));
+test('acceptance records the saved Schedule dates in its packet and keeps them on reacceptance', () => withEstimate((store, call) => {
+  call('proposal.set_schedule_template', { baseRevision: 3, requestId: 'template', scheduleTemplateId: 'house-build-starter' });
+  const workingBeforeSchedule = call('preview.read');
+  call('schedule.start', { requestId: 'dated-schedule', anchorDate: '2040-06-04' });
+  call('schedule.task.completion', { baseRevision: 1, requestId: 'done', taskId: 'site-layout', status: 'complete' });
+  call('schedule.task.assign', { baseRevision: 2, requestId: 'assign', taskId: 'excavation', assignedContact: 'Synthetic contractor' });
+  call('schedule.task.confirmation', { baseRevision: 3, requestId: 'confirm', taskId: 'excavation', status: 'confirmed' });
+  const saved = call('schedule.read').schedule as ScheduleDocument;
+  call('schedule.save', { baseRevision: 4, requestId: 'reorder', schedule: { ...saved, tasks: [...saved.tasks].reverse() } });
+  assert.deepEqual(call('preview.read'), workingBeforeSchedule, 'the default working read still uses its selected template');
+
+  const input = { requestId: 'accept-dated', estimateRevision: 4 };
+  call('estimate.accept', input);
+  const accepted = (call('preview.read', { revision: 4 }) as unknown as Preview).packet;
+  assert.equal(accepted.schedule?.id, 'house-build-starter', 'the older paper still has its selected template');
+  const dated = accepted.datedSchedule;
+  assert.ok(dated);
+  assert.deepEqual(dated.map(({ phaseId, name }) => ({ phaseId, name })), saved.phases);
+  for (const { phaseId, tasks } of dated) {
+    assert.deepEqual(tasks.map(({ taskId, name, start, finish }) => ({ taskId, name, start, finish })),
+      saved.tasks.filter((task) => task.phaseId === phaseId).reverse().map(({ taskId, name, start, finish }) => ({ taskId, name, start, finish })));
+  }
+  assert.deepEqual(dated[0]?.tasks.at(-1), {
+    taskId: 'site-layout', name: 'Site layout and stakes', start: '2040-06-04', finish: '2040-06-04', status: 'done',
+  });
+  assert.equal(dated[0]?.tasks.find(({ taskId }) => taskId === 'excavation')?.status, 'confirmed');
+  assert.equal(dated[0]?.tasks[0]?.status, 'tentative');
+  assert.equal(estimatePacketDigest(accepted), accepted.digest);
+  const { datedSchedule: _dated, ...withoutDates } = accepted;
+  assert.notEqual(estimatePacketDigest(withoutDates), accepted.digest, 'the digest covers the dated facts');
+  const signing = call('contract.record_signed', { baseRevision: 1, requestId: 'sign', signedBy: 'Synthetic Customer', signedOn: '2026-12-01' });
+  assert.equal((signing.data as { signing: { packetDigest: string } }).signing.packetDigest, accepted.digest);
+
+  call('schedule.task.rename', { baseRevision: 5, requestId: 'rename', taskId: 'site-layout', name: 'Updated synthetic task' });
+  assert.equal(call('estimate.accept', input).replayed, true);
+  assert.deepEqual(call('preview.read').packet, accepted);
+  call('estimate.unlock', { baseRevision: 2, requestId: 'unlock', reason: 'Review synthetic proposal' });
+  assert.deepEqual(call('preview.read'), workingBeforeSchedule);
+  assert.deepEqual(call('preview.read', { revision: 4 }).packet, accepted);
+  call('estimate.accept', { requestId: 'reaccept' });
+  assert.deepEqual(call('preview.read').packet, accepted);
+  assert.equal(call('preview.read').signed, 'signed_copy_pending');
+  assert.equal(drawsStoreFor(store).read(jobId)!.book.acceptedPackets?.length, 1);
+
+  call('estimate.unlock', { baseRevision: 4, requestId: 'unlock-for-change', reason: 'Revise project overview' });
+  call('proposal.set_overview', { baseRevision: 4, requestId: 'overview', overview: 'Updated synthetic scope.' });
+  call('estimate.accept', { requestId: 'accept-revised', estimateRevision: 5 });
+  const latest = call('preview.read', { revision: 5 }) as unknown as Preview;
+  assert.equal(latest.packet.datedSchedule?.[0]?.tasks.at(-1)?.name, 'Updated synthetic task');
+  assert.equal(estimatePacketDigest(latest.packet), latest.packet.digest);
+  assert.notEqual(latest.packet.digest, accepted.digest);
+  assert.equal(latest.signed, 'needs_signature');
+  assert.deepEqual(call('preview.read', { revision: 4 }).packet, accepted);
+}));
+
+test('accepted Schedule keeps only dated tasks and omits phases left empty', () => withEstimate((_store, call) => {
+  call('schedule.start', { requestId: 'undated' });
+  call('schedule.task.start', { baseRevision: 1, requestId: 'pin-flooring', taskId: 'flooring', start: '2040-06-04' });
+  call('schedule.task.assign', { baseRevision: 2, requestId: 'assign', taskId: 'flooring', assignedContact: 'Synthetic contractor' });
+  call('schedule.task.confirmation', { baseRevision: 3, requestId: 'confirm', taskId: 'flooring', status: 'confirmed' });
+  call('schedule.task.completion', { baseRevision: 4, requestId: 'done', taskId: 'flooring', status: 'complete' });
+  call('estimate.accept', { requestId: 'accept' });
+  const frozen = (call('preview.read', { revision: 3 }) as unknown as Preview).packet;
+  assert.deepEqual(frozen.datedSchedule, [{
+    phaseId: 'finish',
+    name: 'Interior and finish',
+    tasks: [{ taskId: 'flooring', name: 'Flooring', start: '2040-06-04', finish: '2040-06-06', status: 'done' }],
+  }]);
+  assert.equal(estimatePacketDigest(frozen), frozen.digest);
+}));
+
+for (const selectedTemplate of [null, 'house-build-starter']) {
+  test(`an undated saved Schedule keeps the accepted ${selectedTemplate ? 'template' : 'empty schedule'} fallback`, () => withEstimate((_store, call) => {
+    if (selectedTemplate) call('proposal.set_schedule_template', { baseRevision: 3, requestId: 'template', scheduleTemplateId: selectedTemplate });
+    call('schedule.start', { requestId: 'undated' });
+    call('estimate.accept', { requestId: 'accept' });
+    const frozen = (call('preview.read') as unknown as Preview).packet;
+    assert.equal(frozen.schedule?.id ?? null, selectedTemplate);
+    assert.equal(Object.hasOwn(frozen, 'datedSchedule'), false);
+    assert.equal(estimatePacketDigest(frozen), frozen.digest);
+    call('schedule.anchor.set', { baseRevision: 1, requestId: 'date-schedule', anchorDate: '2040-06-04' });
+    call('estimate.unlock', { baseRevision: 1, requestId: 'unlock', reason: 'Review synthetic scope' });
+    call('estimate.accept', { requestId: 'reaccept' });
+    assert.deepEqual(call('preview.read').packet, frozen);
+  }));
+}
+
+test('an unreadable required Schedule leaves both a first and a later acceptance unwritten', () => withEstimate((store, call) => {
+  call('schedule.start', { requestId: 'dated', anchorDate: '2040-06-04' });
+  const path = join(store.directory, 'schedules.json');
+  const savedSchedule = readFileSync(path);
+  writeFileSync(path, '{');
+  const first = runOperation(store, 'estimate.accept', { jobId, requestId: 'accept' }, actor);
+  assert.ok(!first.ok);
+  assert.equal(first.error.code, 'store_damaged');
+  assert.equal(drawsStoreFor(store).read(jobId), null);
+  assert.equal(call('estimate.lock_status').locked, false);
+
+  writeFileSync(path, savedSchedule);
+  call('estimate.accept', { requestId: 'accept' });
+  call('estimate.unlock', { baseRevision: 1, requestId: 'unlock', reason: 'Revise synthetic scope' });
+  call('proposal.set_overview', { baseRevision: 3, requestId: 'overview', overview: 'Updated synthetic scope.' });
+  const before = readFileSync(join(store.directory, 'draws.json'));
+  const damaged = JSON.parse(savedSchedule.toString());
+  delete damaged.schedules[jobId].document.tasks;
+  writeFileSync(path, JSON.stringify(damaged));
+  const revised = runOperation(store, 'estimate.accept', { jobId, requestId: 'accept-revised' }, actor);
+  assert.ok(!revised.ok);
+  assert.equal(revised.error.code, 'store_damaged');
+  assert.equal(call('estimate.lock_status').locked, false);
+  assert.deepEqual(readFileSync(join(store.directory, 'draws.json')), before);
+  writeFileSync(path, savedSchedule);
+  call('estimate.accept', { requestId: 'accept-revised' });
+  assert.equal(call('estimate.lock_status').locked, true);
+}));
+
+test('same-revision pre-freeze acceptance keeps its historical template and revision-only signing', () => withEstimate((store, call) => {
+  call('proposal.set_schedule_template', { baseRevision: 3, requestId: 'template', scheduleTemplateId: 'house-build-starter' });
+  call('estimate.accept', { requestId: 'accept-old' });
+  const path = join(store.directory, 'draws.json');
+  const oldRecord = JSON.parse(readFileSync(path, 'utf8'));
+  delete oldRecord.jobs[jobId].book.acceptedPackets;
+  delete oldRecord.jobs[jobId].snapshots['1'].acceptedPackets;
+  writeFileSync(path, JSON.stringify(oldRecord));
+  const signing = call('contract.record_signed', { baseRevision: 1, requestId: 'sign-old', signedBy: 'Synthetic Customer', signedOn: '2026-12-01' });
+  assert.equal((signing.data as { signing: { packetDigest: string | null } }).signing.packetDigest, null);
+  const original = call('preview.read', { revision: 4 }) as unknown as Preview;
+  assert.equal(original.packet.digest, undefined);
+  assert.equal(original.packet.schedule?.id, 'house-build-starter');
+  assert.equal(Object.hasOwn(original.packet, 'datedSchedule'), false);
+
+  call('schedule.start', { requestId: 'dates-after-signing', anchorDate: '2040-06-04' });
+  call('estimate.unlock', { baseRevision: 2, requestId: 'unlock-old', reason: 'Review synthetic estimate' });
+  call('estimate.accept', { requestId: 'repeat-old', estimateRevision: 4 });
+  assert.deepEqual(call('preview.read'), original);
+  assert.equal(original.signed, 'signed_copy_pending');
+  assert.equal(drawsStoreFor(store).read(jobId)!.book.acceptedPackets?.length ?? 0, 0);
+
+  const drawId = 'legacy-draw';
+  call('draws.create_draft', { baseRevision: 4, requestId: 'draw', drawId });
+  call('draws.set_line_amount', { baseRevision: 5, requestId: 'amount', drawId, lineId: 'materials', currentCents: 1000 });
+  const blockers = () => (call('draws.get_draw', { drawId }).data as { blockers: string[] }).blockers;
+  assert.deepEqual(blockers(), []);
+
+  call('estimate.unlock', { baseRevision: 6, requestId: 'unlock-for-revision', reason: 'Revise project overview' });
+  call('proposal.set_overview', { baseRevision: 4, requestId: 'overview', overview: 'Updated synthetic scope.' });
+  call('estimate.accept', { requestId: 'accept-new', estimateRevision: 5 });
+  const current = call('preview.read', { revision: 5 }) as unknown as Preview;
+  assert.equal(current.packet.datedSchedule?.[0]?.tasks[0]?.start, '2040-06-04');
+  assert.equal(current.signed, 'needs_signature');
+  assert.deepEqual(call('preview.read', { revision: 4 }), original);
+  assert.deepEqual(blockers(), ['contract_not_signed']);
+  const refused = runOperation(store, 'draws.issue_draw', { jobId, baseRevision: 8, requestId: 'issue-refused', drawId }, actor);
+  assert.ok(!refused.ok);
+  assert.equal(refused.error.code, 'contract_not_signed');
+  const signed = call('contract.record_signed', {
+    baseRevision: 8, requestId: 'sign-new', estimateRevision: 5, signedBy: 'Synthetic Customer', signedOn: '2026-12-01',
+  }).data as { signing: { packetDigest: string } };
+  assert.equal(signed.signing.packetDigest, current.packet.digest);
+  assert.deepEqual(blockers(), []);
+}));
+
 test('private job notes stay out of proposals, contracts, frozen acceptance, Draw packets and invoices', () => withEstimate((store, call) => {
   const notes = 'SYNTHETIC PRIVATE NOTE 4186';
   const before = store.readJob(jobId)!;

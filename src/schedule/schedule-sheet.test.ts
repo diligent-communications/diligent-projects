@@ -64,6 +64,16 @@ test('the Needs confirmation filter drops tasks and the bands left empty', () =>
   }
 });
 
+test('the planner keeps phase order and saved task order after filtering', () => {
+  const schedule = fresh();
+  schedule.tasks.reverse();
+  const included = new Set(['site-layout', 'excavation', 'flooring']);
+  const rows = scheduleSheetRows(schedule, (task) => included.has(task.taskId));
+  assert.deepEqual(rows.map(({ key }) => key), [
+    'band:site', 'task:excavation', 'task:site-layout', 'band:finish', 'task:flooring',
+  ]);
+});
+
 test('After shows words: the task it follows with its lag, the job start, or the date it is pinned to', () => {
   let schedule = fresh();
   const [a, b] = schedule.tasks;
