@@ -25,8 +25,18 @@ export const estimateNarrow = { main: 'item', side: 'quantity', sideWidth: 112 }
 
 export const estimateSortOptions = ['Contract order', 'Code', 'Item', 'Lines', 'My cost', 'Total'] as const;
 export const estimateShowOptions = ['All', 'Needs a price', 'Manual'] as const;
-export type EstimateSort = typeof estimateSortOptions[number];
+type EstimateSortField = typeof estimateSortOptions[number];
+export type EstimateSort = { by: 'Contract order' } | {
+  by: Exclude<EstimateSortField, 'Contract order'>; direction: 'ascending' | 'descending';
+};
 export type EstimateShow = typeof estimateShowOptions[number];
+
+export const contractOrder: EstimateSort = { by: 'Contract order' };
+
+export function chooseEstimateSort(current: EstimateSort, by: EstimateSortField): EstimateSort {
+  if (by === 'Contract order') return contractOrder;
+  return { by, direction: current.by === by && current.direction === 'ascending' ? 'descending' : 'ascending' };
+}
 
 type SheetAmounts = EstimateAmounts & { markupCents: number | null };
 export type EstimateSheetRow =
@@ -108,21 +118,22 @@ function sheetAmounts(amounts: EstimateAmounts): SheetAmounts {
 
 type ItemSheetRow = Extract<EstimateSheetRow, { kind: 'item' }>;
 
-function compareItems(sort: EstimateSort, a: ItemSheetRow, b: ItemSheetRow): number {
-  if (sort === 'Code' || sort === 'Item') {
-    const key = sort === 'Code' ? 'code' : 'name';
-    return a[key].localeCompare(b[key], undefined, { sensitivity: 'base' });
+function compareItems({ by, direction }: Exclude<EstimateSort, { by: 'Contract order' }>, a: ItemSheetRow, b: ItemSheetRow): number {
+  const sign = direction === 'ascending' ? 1 : -1;
+  if (by === 'Code' || by === 'Item') {
+    const key = by === 'Code' ? 'code' : 'name';
+    return sign * a[key].localeCompare(b[key], undefined, { sensitivity: 'base' });
   }
-  const key = sort === 'Lines' ? 'lineCount' : sort === 'My cost' ? 'costCents' : 'totalCents';
+  const key = by === 'Lines' ? 'lineCount' : by === 'My cost' ? 'costCents' : 'totalCents';
   const first = a[key];
   const second = b[key];
   if (first === null) return second === null ? 0 : 1;
   if (second === null) return -1;
-  return second - first;
+  return sign * (first - second);
 }
 
 export function estimateSheetRows(rows: readonly EstimateTableRow[], draft: StructuredEstimate,
-  { open, locked = false, filter = '', sort = 'Contract order', show = 'All', activeAdd }: {
+  { open, locked = false, filter = '', sort = contractOrder, show = 'All', activeAdd }: {
     open?: ReadonlySet<string>; locked?: boolean; filter?: string; sort?: EstimateSort; show?: EstimateShow; activeAdd?: string | null;
   } = {},
 ): EstimateSheetRow[] {
@@ -185,7 +196,7 @@ export function estimateSheetRows(rows: readonly EstimateTableRow[], draft: Stru
       sheet.push({ kind: 'category', key: `band:${categoryId}`, className: 'row-band-category', categoryId, code, name, empty: items.length === 0,
         totalCents: category.amounts.totalCents, partial: category.incompleteCount > 0 });
     }
-    if (sort !== 'Contract order') visibleItems.sort((a, b) => compareItems(sort, a.row, b.row));
+    if (sort.by !== 'Contract order') visibleItems.sort((a, b) => compareItems(sort, a.row, b.row));
     for (const { row, lines } of visibleItems) {
       sheet.push(row);
       if (!row.expanded) continue;

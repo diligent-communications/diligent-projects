@@ -14,7 +14,7 @@ import { deriveDraft, estimateRows, estimateTotalLabel, formatCents, freezeTempl
 import { commitQuantityText, quantityFieldAfterTyping } from '../estimate/quantity-input.ts';
 import { createLayoutVisit, defaultView, grownColumns, viewStore } from '../grid/layout.ts';
 import { helperBeside, helperWidth, sidebarWidth, DEFAULT_SHELL_LAYOUT } from '../shell/resize.ts';
-import { editProposalRow, estimateColumns, estimateCostTotal, estimateNarrow, estimatePhoneColumns, estimatePhoneValue, estimateSheetRows as buildSheet, keepPendingItems, lineIdOfKey, lineKey } from './estimate-sheet.ts';
+import { chooseEstimateSort, contractOrder, editProposalRow, estimateColumns, estimateCostTotal, estimateNarrow, estimatePhoneColumns, estimatePhoneValue, estimateSheetRows as buildSheet, estimateSortOptions, keepPendingItems, lineIdOfKey, lineKey } from './estimate-sheet.ts';
 
 const template = freezeTemplate(JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate);
 
@@ -109,6 +109,19 @@ test('Estimate filter and Show preserve the whole figures, stable line keys, and
   assert.deepEqual(view({ filter: 'no match', activeAdd: 'add:item:frame' }).filter((row) => row.kind === 'add').map(({ key }) => key), ['add:item:frame']);
 });
 
+test('Each Estimate sort starts ascending, flips on repeat, and Contract order drops direction', () => {
+  for (const by of estimateSortOptions.slice(1)) {
+    const first = chooseEstimateSort(contractOrder, by);
+    const repeat = chooseEstimateSort(first, by);
+    assert.deepEqual(first, { by, direction: 'ascending' });
+    assert.deepEqual(repeat, { by, direction: 'descending' });
+    assert.deepEqual(chooseEstimateSort(repeat, by), first);
+    assert.deepEqual(chooseEstimateSort(repeat, 'Contract order'), { by: 'Contract order' });
+    const another = by === 'Code' ? 'Item' : 'Code';
+    assert.deepEqual(chooseEstimateSort(chooseEstimateSort(repeat, another), by), first);
+  }
+});
+
 test('Estimate view sort stays inside category bands and leaves saved order, proposal and contract bytes intact', () => {
   const directory = mkdtempSync(join(tmpdir(), 'projects-estimate-sort-'));
   try {
@@ -128,14 +141,23 @@ test('Estimate view sort stays inside category bands and leaves saved order, pro
       return canonicalJson(response.result);
     };
     const packetBefore = packet();
-    assert.deepEqual(items({ sort: 'Total' }), ['grade', 'survey', 'walls', 'truss', 'steel', 'paint', 'trim', 'door']);
-    assert.deepEqual(items({ sort: 'My cost' }).slice(2, 5), ['walls', 'truss', 'steel']);
-    assert.deepEqual(items({ sort: 'Code' }).slice(2, 5), ['steel', 'walls', 'truss']);
-    assert.deepEqual(items({ sort: 'Item' }).slice(2, 5), ['steel', 'truss', 'walls']);
-    assert.deepEqual(items({ sort: 'Lines' }).slice(2, 5), ['truss', 'walls', 'steel']);
-    assert.deepEqual(items({ sort: 'Contract order' }), unpriced.items.map(({ itemId }) => itemId));
-    assert.deepEqual(items({ sort: 'Total', filter: 'walls' }), ['walls', 'paint']);
-    const sortedLines = estimateSheetRows(estimateRows(template, unpriced), unpriced, { sort: 'Total', open: new Set(['truss']) });
+    const sort = (by: Parameters<typeof chooseEstimateSort>[1], descending = false) => {
+      const first = chooseEstimateSort(contractOrder, by);
+      return descending ? chooseEstimateSort(first, by) : first;
+    };
+    assert.deepEqual(items({ sort: sort('Total') }), ['survey', 'grade', 'truss', 'walls', 'steel', 'door', 'paint', 'trim']);
+    assert.deepEqual(items({ sort: sort('Total', true) }), ['grade', 'survey', 'walls', 'truss', 'steel', 'paint', 'trim', 'door']);
+    assert.deepEqual(items({ sort: sort('My cost') }).slice(2, 5), ['truss', 'walls', 'steel']);
+    assert.deepEqual(items({ sort: sort('My cost', true) }).slice(2, 5), ['walls', 'truss', 'steel']);
+    assert.deepEqual(items({ sort: sort('Code') }).slice(2, 5), ['steel', 'walls', 'truss']);
+    assert.deepEqual(items({ sort: sort('Code', true) }).slice(2, 5), ['truss', 'walls', 'steel']);
+    assert.deepEqual(items({ sort: sort('Item') }).slice(2, 5), ['steel', 'truss', 'walls']);
+    assert.deepEqual(items({ sort: sort('Item', true) }).slice(2, 5), ['walls', 'truss', 'steel']);
+    assert.deepEqual(items({ sort: sort('Lines') }).slice(2, 5), ['walls', 'steel', 'truss']);
+    assert.deepEqual(items({ sort: sort('Lines', true) }).slice(2, 5), ['truss', 'walls', 'steel']);
+    assert.deepEqual(items({ sort: contractOrder }), unpriced.items.map(({ itemId }) => itemId));
+    assert.deepEqual(items({ sort: sort('Total'), filter: 'walls' }), ['walls', 'paint']);
+    const sortedLines = estimateSheetRows(estimateRows(template, unpriced), unpriced, { sort: sort('Total'), open: new Set(['truss']) });
     assert.deepEqual(sortedLines.filter((row) => row.kind === 'line').map(({ key }) => key), ['line:truss-line', 'line:hanger-line']);
     assert.deepEqual(items({ filter: 'truss', show: 'Manual' }), ['truss']);
     assert.deepEqual(readFileSync(jobsFile), before);

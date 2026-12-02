@@ -628,6 +628,23 @@
 
 .sheet-choices-menu .sheet-choice select { flex: 1; }
 
+.sheet-sort-menu > .button { justify-content: start; }
+.sheet-sort-menu > .button[aria-pressed="true"] { font-weight: var(--base-text-weight-semibold); }
+
+@media (min-width: 601px) {
+  .sheet-sort-menu {
+    inset: auto;
+    position-area: block-end span-inline-end;
+    position-try-fallbacks: flip-block;
+    width: max-content;
+    min-width: 11rem;
+    margin-block-start: var(--base-size-4);
+    padding: var(--base-size-4);
+    border-radius: var(--borderRadius-large);
+  }
+  .sheet-sort-menu:popover-open { gap: 0; }
+}
+
 @media (max-width: 600px) {
   .sheet-bar-group:has(> .sheet-filter) { width: 100%; }
   .sheet-bar-group > .sheet-filter { width: 100%; }

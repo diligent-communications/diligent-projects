@@ -1,4 +1,4 @@
-import { useContext, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useContext, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import type { DrawBook } from '../draws/model.ts';
 import { starterTemplate as template } from '../estimate/templates';
 import {
@@ -32,7 +32,7 @@ import { removeStatusItem, setStatusItem } from '../shell/status';
 import { maxProposalTextLength, proposalContent, ProposalInputError, setProposalPlans, setProposalScheduleTemplate } from '../estimate/proposal';
 import { findScheduleTemplate, scheduleTemplates } from '../schedule/templates';
 import type { JobDocument } from '../jobs/revision';
-import { editProposalRow, estimateAddKey, estimateColumns, estimateNarrow, estimatePhoneColumns, estimatePhoneValue, estimateSheetRows, estimateShowOptions, estimateSortOptions, keepPendingItems, lineIdOfKey, lineKey, type EstimateSheetRow, type EstimateShow, type EstimateSort, type ProposalField, type ProposalSheetRow } from './estimate-sheet';
+import { chooseEstimateSort, contractOrder, editProposalRow, estimateAddKey, estimateColumns, estimateNarrow, estimatePhoneColumns, estimatePhoneValue, estimateSheetRows, estimateShowOptions, estimateSortOptions, keepPendingItems, lineIdOfKey, lineKey, type EstimateSheetRow, type EstimateShow, type EstimateSort, type ProposalField, type ProposalSheetRow } from './estimate-sheet';
 import { ProposalPane, ProposalPlans } from './ProposalPane';
 
 function money(cents: number | null, status?: string) {
@@ -138,6 +138,27 @@ type EditableRow = Extract<EstimateSheetRow, { kind: 'category' | 'item' | 'line
 type EditColumn = 'code' | 'item' | 'unit' | 'unitCost' | 'markup';
 type AddRow = Extract<EstimateSheetRow, { kind: 'add' }>;
 
+function EstimateSortMenu({ sort, onChange }: { sort: EstimateSort; onChange: (sort: EstimateSort) => void }) {
+  const id = useId();
+  const menu = useRef<HTMLDivElement>(null);
+  return <>
+    <button type="button" className="button sheet-sort" popoverTarget={id}>
+      Sort: {sort.by}
+      {sort.by !== 'Contract order' ? <>
+        <span aria-hidden="true">{sort.direction === 'ascending' ? '↑' : '↓'}</span>
+        <span className="visually-hidden">, {sort.direction}</span>
+      </> : null}
+    </button>
+    <div id={id} ref={menu} popover="auto" className="sheet-choices-menu sheet-sort-menu" role="group" aria-label="Sort estimate items">
+      {estimateSortOptions.map((by) => <button key={by} type="button" className="button button-plain"
+        aria-pressed={sort.by === by} onClick={() => {
+          onChange(chooseEstimateSort(sort, by));
+          menu.current?.hidePopover();
+        }}>{by}</button>)}
+    </div>
+  </>;
+}
+
 export function EstimateScreen({
   draft,
   amountLocked = false,
@@ -163,10 +184,10 @@ export function EstimateScreen({
   // Escape closed the pane on this line; it opens again when another line takes focus.
   const [dismissedId, setDismissedId] = useState<string | null>(null);
   const [filter, setFilter] = useState('');
-  const [sort, setSort] = useState<EstimateSort>('Contract order');
+  const [sort, setSort] = useState<EstimateSort>(contractOrder);
   const [show, setShow] = useState<EstimateShow>('All');
   const narrowed = Boolean(filter.trim()) || show !== 'All';
-  const sorted = sort !== 'Contract order';
+  const sorted = sort.by !== 'Contract order';
   const [addPicker, setAddPicker] = useState(false);
   const [activeAdd, setActiveAdd] = useState<string | null>(null);
   const addButton = useRef<HTMLButtonElement>(null);
@@ -999,7 +1020,7 @@ export function EstimateScreen({
         toolbarActions={<>
           <SheetFilter label="Filter items" value={filter} onChange={setFilter} />
           <SheetChoices narrow={narrow}>
-            <SheetChoice label="Sort" value={sort} options={estimateSortOptions} onChange={setSort} />
+            <EstimateSortMenu sort={sort} onChange={setSort} />
             <SheetChoice label="Show" value={show} options={estimateShowOptions} onChange={setShow} />
           </SheetChoices>
           <SheetCount shown={shownItems} total={structured.items.length} noun="items" />
@@ -1014,7 +1035,7 @@ export function EstimateScreen({
               {structured.categories.map(({ categoryId, name }) => <button key={categoryId} className="button" type="button" onClick={() => addItemIn(categoryId)}>{name}</button>)}
             </div> : null}
           </div> : null}
-          {sorted ? <span className="sheet-bar-status" role="status">Sorted by {sort}. Choose Contract order to move items.</span> : null}
+          {sorted ? <span className="sheet-bar-status" role="status">Sorted by {sort.by}. Choose Contract order to move items.</span> : null}
         </>}
         onFocusRow={(key) => {
           const id = key ? lineIdOfKey(key) ?? key : null;
