@@ -4,7 +4,7 @@
  * when the screen closes. The footer reads them. A choice the person must make stays in the page; the item only
  * points at it.
  */
-import { useSyncExternalStore } from 'react';
+import { useLayoutEffect, useSyncExternalStore } from 'react';
 import { draftStatusText, screenStatusText, showLocalApiRetry, type LocalRecord } from '../jobs/revision.ts';
 import type { LocalSchedule } from '../schedule/offline-draft.ts';
 import { drawsSaveText, type LocalDraws } from '../draws/offline-draft.ts';
@@ -28,11 +28,24 @@ export type StatusItem = {
 
 const order = ['estimate', 'schedule', 'draws', 'invoice', 'billing-settings'];
 const items = new Map<string, StatusItem>();
+const pendingSheetEdits = new Map<string, number>();
 let snapshot: StatusItem[] = [];
 const listeners = new Set<() => void>();
 
+function visibleStatus(item: StatusItem): StatusItem {
+  if (!pendingSheetEdits.has(item.key) || item.short.endsWith('Not saved')) return item;
+  const detail = 'A sheet edit has not been committed yet.';
+  return {
+    ...item,
+    short: 'Not saved',
+    detail: item.tone === 'ok' ? detail : `${detail} ${item.detail}`,
+    state: 'unsaved',
+    tone: 'attention',
+  };
+}
+
 function publish() {
-  snapshot = [...items.values()].sort((a, b) => rank(a.key) - rank(b.key) || a.key.localeCompare(b.key));
+  snapshot = [...items.values()].map(visibleStatus).sort((a, b) => rank(a.key) - rank(b.key) || a.key.localeCompare(b.key));
   for (const listener of listeners) listener();
 }
 
@@ -46,7 +59,7 @@ export function setStatusItem(item: StatusItem) {
   if (before && before.short === item.short && before.detail === item.detail && before.tone === item.tone && before.state === item.state && before.action?.label === item.action?.label && before.name === item.name) {
     // Same words: keep the new action's closure without waking the footer.
     items.set(item.key, item);
-    snapshot = snapshot.map((one) => (one.key === item.key ? item : one));
+    snapshot = snapshot.map((one) => (one.key === item.key ? visibleStatus(item) : one));
     return;
   }
   items.set(item.key, item);
@@ -69,6 +82,28 @@ export function subscribeStatus(listener: () => void): () => void {
 
 export function useStatusItems(): StatusItem[] {
   return useSyncExternalStore(subscribeStatus, statusItems, statusItems);
+}
+
+/** Publish pending text against the sheet's existing footer item until the editor settles or closes. */
+export function trackPendingSheetEdit(key: string): () => void {
+  const count = pendingSheetEdits.get(key) ?? 0;
+  pendingSheetEdits.set(key, count + 1);
+  if (count === 0 && items.has(key)) publish();
+  return () => {
+    const remaining = (pendingSheetEdits.get(key) ?? 1) - 1;
+    if (remaining > 0) {
+      pendingSheetEdits.set(key, remaining);
+    } else {
+      pendingSheetEdits.delete(key);
+      if (items.has(key)) publish();
+    }
+  };
+}
+
+export function usePendingSheetEdit(key: string | undefined, pending: boolean) {
+  useLayoutEffect(() => {
+    if (key && pending) return trackPendingSheetEdit(key);
+  }, [key, pending]);
 }
 
 /** The job record's item: its estimate, or the job's details before there is one. */

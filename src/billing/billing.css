@@ -6,10 +6,10 @@
 /* ------------------------------------------------------------------- screen */
 
 .billing-screen {
-  --b-red: var(--override);
-  --b-red-bg: var(--override-surface);
-  --b-green: var(--fgColor-success);
-  --b-green-bg: var(--bgColor-success-muted);
+  --b-red: var(--theme-danger-text);
+  --b-red-bg: var(--theme-danger-tint);
+  --b-green: var(--theme-success-text);
+  --b-green-bg: var(--theme-success-tint);
   min-width: 0;
   font-variant-numeric: tabular-nums;
 }
@@ -22,7 +22,7 @@
 .estimate-app.billing-shell { max-width: none; }
 
 .billing-page { display: grid; gap: var(--base-size-12); min-width: 0; font-size: var(--base-text-size-sm); }
-.billing-muted { color: var(--fgColor-muted); font-size: var(--base-text-size-xs); }
+.billing-muted { color: var(--theme-text-muted); font-size: var(--base-text-size-xs); }
 
 .billing-sr {
   position: absolute;
@@ -51,10 +51,10 @@
   max-width: 100%;
   min-height: var(--base-size-44);
   padding: 0 var(--base-size-8);
-  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border: var(--borderWidth-thin) solid var(--theme-border);
   border-radius: var(--borderRadius-medium);
-  background: var(--bgColor-default);
-  color: var(--fgColor-default);
+  background: var(--theme-input);
+  color: var(--theme-text);
   font: inherit;
   font-size: var(--base-text-size-sm);
   font-weight: var(--base-text-weight-normal);
@@ -68,20 +68,20 @@
 }
 
 .billing-screen [aria-invalid="true"],
-.helper-pane .customer-form [aria-invalid="true"] { border-color: var(--borderColor-danger-emphasis); }
+.helper-pane .customer-form [aria-invalid="true"] { border-color: var(--theme-danger-edge); }
 
 .billing-screen button:focus-visible,
 .billing-screen input:not([data-cell-input]):focus-visible,
 .billing-screen select:focus-visible,
 .billing-screen textarea:focus-visible,
-.billing-screen a:focus-visible { outline: 2px solid var(--borderColor-accent-emphasis); outline-offset: 1px; }
+.billing-screen a:focus-visible { outline: 2px solid var(--theme-focus); outline-offset: 1px; }
 
 .billing-field {
   display: grid;
   gap: var(--base-size-4);
   align-content: start;
   min-width: 0;
-  color: var(--fgColor-muted);
+  color: var(--theme-text-muted);
   font-size: var(--base-text-size-xs);
   font-weight: var(--base-text-weight-semibold);
 }
@@ -97,7 +97,7 @@
   margin: var(--base-size-2) 0 0;
   padding: 0;
   background: none;
-  color: var(--fgColor-danger);
+  color: var(--theme-danger-text);
   font-size: var(--base-text-size-xs);
   font-weight: var(--base-text-weight-semibold);
 }
@@ -135,7 +135,7 @@
 .billing-field.is-tax input { width: 7rem; }
 
 /* The lines: a plain small table of flat inputs (the shared cells) with the add row at its foot. */
-.billing-table-wrap { min-width: 0; border: var(--borderWidth-thin) solid var(--borderColor-default); border-radius: var(--borderRadius-medium); }
+.billing-table-wrap { min-width: 0; border: var(--borderWidth-thin) solid var(--theme-border); border-radius: var(--borderRadius-medium); }
 
 .billing-table {
   width: 100%;
@@ -149,7 +149,7 @@
 .billing-table td {
   height: calc(var(--base-size-32) + var(--base-size-4));
   padding: var(--base-size-4) var(--base-size-8);
-  border-bottom: var(--borderWidth-thin) solid var(--borderColor-muted);
+  border-bottom: var(--borderWidth-thin) solid var(--theme-sheet-rule);
   text-align: left;
   vertical-align: middle;
   overflow-wrap: anywhere;
@@ -158,16 +158,16 @@
 .billing-table td.billing-num,
 .billing-table th.billing-num { text-align: right; overflow-wrap: normal; }
 
-.billing-table thead th { background: var(--bgColor-muted); color: var(--fgColor-muted); font-size: var(--base-text-size-xs); font-weight: var(--base-text-weight-semibold); }
+.billing-table thead th { background: var(--theme-sheet-header); color: var(--theme-text-muted); font-size: var(--base-text-size-xs); font-weight: var(--base-text-weight-semibold); }
 .billing-table tbody tr:last-child > * { border-bottom: 0; }
 
 .draft-lines .col-amount { width: 9rem; }
 .draft-lines .col-remove { width: 6.5rem; text-align: right; }
 .draft-lines .draft-line-label { display: none; }
-.draft-lines .add-line-row td { background: var(--bgColor-muted); }
+.draft-lines .add-line-row td { background: var(--theme-fill-muted); }
 
 /* The add row's boxes show even at rest, so the empty row reads as a place to type. */
-.draft-lines .add-line-row .cell-edit input { border-color: var(--borderColor-default); background: var(--bgColor-default); }
+.draft-lines .add-line-row .cell-edit input { border-color: var(--theme-border); background: var(--theme-input); }
 .draft-lines .cell-message { margin-top: var(--base-size-2); }
 
 .draft-lower {
@@ -261,14 +261,21 @@
 }
 
 .invoice-totals div { display: flex; justify-content: space-between; gap: 16px; padding: 3px 0; }
-.invoice-totals dt { color: var(--muted); }
+.invoice-face .invoice-totals dt { color: var(--muted); }
+.invoice-totals.is-draft dt { color: var(--theme-text-muted); }
 .invoice-totals dd { margin: 0; font-weight: 600; }
-.invoice-totals .is-total { margin-top: 4px; padding-top: 6px; border-top: 2px solid var(--ink); font-size: 1.05rem; }
-.invoice-totals .is-total dt { color: var(--ink); font-weight: 700; }
+.invoice-totals .is-total { margin-top: 4px; padding-top: 6px; font-size: 1.05rem; }
+.invoice-face .invoice-totals .is-total { border-top: 2px solid var(--ink); }
+.invoice-totals.is-draft .is-total { border-top: 2px solid var(--theme-text); }
+.invoice-totals .is-total dt { font-weight: 700; }
+.invoice-face .invoice-totals .is-total dt { color: var(--ink); }
+.invoice-totals.is-draft .is-total dt { color: var(--theme-text); }
 .invoice-totals .is-total dd { font-weight: 700; }
-.invoice-totals .is-missing dd { color: var(--muted); font-weight: 500; font-style: italic; }
+.invoice-totals .is-missing dd { font-weight: 500; font-style: italic; }
+.invoice-face .invoice-totals .is-missing dd { color: var(--muted); }
+.invoice-totals.is-draft .is-missing dd { color: var(--theme-text-muted); }
 
-.invoice-totals.is-draft { width: 100%; margin: 0; padding: 10px 12px; background: var(--surface); border: 1px solid var(--line); }
+.invoice-totals.is-draft { width: 100%; margin: 0; padding: 10px 12px; background: var(--theme-content); border: 1px solid var(--theme-border); }
 
 .invoice-face-foot {
   display: flex;
@@ -345,19 +352,19 @@
     grid-template-columns: minmax(0, 1fr) 7.5rem;
     gap: var(--base-size-2) 0;
     padding: var(--base-size-6) 0;
-    border-bottom: var(--borderWidth-thin) solid var(--borderColor-muted);
+    border-bottom: var(--borderWidth-thin) solid var(--theme-sheet-rule);
   }
-  .draft-lines tr.add-line-row { background: var(--bgColor-muted); }
+  .draft-lines tr.add-line-row { background: var(--theme-fill-muted); }
   .draft-lines tr:last-child { border-bottom: 0; }
   .draft-lines tr > td { display: block; width: auto !important; height: auto; padding: 0 var(--base-size-8); border: 0; }
   .draft-lines .col-description { grid-column: 1; }
-  .draft-lines .col-amount { grid-column: 2; border-left: var(--borderWidth-thin) solid var(--borderColor-muted); }
+  .draft-lines .col-amount { grid-column: 2; border-left: var(--borderWidth-thin) solid var(--theme-sheet-rule); }
   .draft-lines .col-remove { grid-column: 1 / -1; text-align: left; }
   .draft-lines .col-remove .button-plain { padding-left: var(--base-size-6); }
   .draft-lines .draft-line-label {
     display: block;
     padding: 0 var(--base-size-6);
-    color: var(--fgColor-muted);
+    color: var(--theme-text-muted);
     font-size: var(--base-text-size-xs);
     font-weight: var(--base-text-weight-semibold);
     line-height: var(--base-text-lineHeight-tight);
@@ -379,7 +386,7 @@
   .invoice-void-summary {
     display: block;
     margin: 0;
-    color: var(--fgColor-muted);
+    color: var(--theme-text-muted);
     font-size: var(--base-text-size-xs);
     overflow-wrap: anywhere;
   }
@@ -392,7 +399,7 @@
   .draws-screen .draws-draft-waiver[aria-label^="SAMPLE WORDING. NOT FOR USE."] { display: none !important; }
   html:has(.billing-screen),
   html:has(.billing-screen) body,
-  html:has(.billing-screen) #root { background: var(--bgColor-default); }
+  html:has(.billing-screen) #root { background: var(--theme-window); }
   .billing-screen .no-print,
   .billing-screen .billing-banner,
   .billing-screen .confirm-panel,

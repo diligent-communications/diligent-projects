@@ -90,14 +90,17 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
     const { totals } = row;
     const limit = costPlusJob && row.key !== 'whole-job' ? totals.billableCents ?? null : totals.leftCents;
     const selectedAmount = totals.amounts[draw.drawId] ?? 0;
+    const detailAt = row.key === 'change-orders-total' ? row.label.indexOf(' (') : -1;
+    const hasDetail = detailAt >= 0;
     return {
       key: row.key,
       className: row.className,
       values: {},
       cells: {
         item: (
-          <div className="cell cell-main" data-lines-total={row.key === 'total' ? selectedAmount : undefined}>
-            <span className="row-title">{row.label}</span>
+          <div className={`cell cell-main${hasDetail ? ' draw-order-total' : ''}`} data-lines-total={row.key === 'total' ? selectedAmount : undefined}>
+            <span className={hasDetail ? 'draw-order-total-title' : 'row-title'}>{hasDetail ? row.label.slice(0, detailAt) : row.label}</span>
+            {hasDetail ? <span className="draw-order-total-detail">{row.label.slice(detailAt + 1)}</span> : null}
             <span className="row-narrow">{costPlusJob ? 'Billable' : 'Left'} <Money cents={limit} /></span>
           </div>
         ),
@@ -113,6 +116,7 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
   }
   if (row.kind === 'contingency') {
     const charge = row.row;
+    const label = `Contingency · ${charge.description}`;
     const meta = [row.lineLabel ? `For ${row.lineLabel}` : null, charge.costCode ? `Cost code ${charge.costCode}` : null].filter(Boolean).join(' · ');
     return {
       key: row.key,
@@ -120,8 +124,8 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
       values: {},
       cells: {
         item: (
-          <div className="cell cell-main" data-row-id={charge.rowId} title={meta || undefined}>
-            <button type="button" className="row-title row-open" onClick={() => context.open(row.key)}>{charge.description}</button>
+          <div className={`cell cell-main${row.indented ? ' cell-indent' : ''}`} data-row-id={charge.rowId} title={meta || undefined}>
+            <button type="button" className="row-title row-open" onClick={() => context.open(row.key)}>{label}</button>
             {meta ? <span className="row-narrow">{meta}</span> : null}
           </div>
         ),
@@ -144,7 +148,7 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
           </div>
         ),
       },
-      fallback: <><span>{charge.description}</span><Money cents={row.drawId === draw.drawId ? charge.amountCents : null} /></>,
+      fallback: <><span>{label}</span><Money cents={row.drawId === draw.drawId ? charge.amountCents : null} /></>,
     };
   }
   if (row.kind === 'add') {
@@ -202,7 +206,7 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
     values: {},
     editable: editableDrawLineColumns(draw, costPlusLine || costPlusJob),
     cells: {
-      item: <LineItemCell row={line} rowKey={row.key} drawId={draw.drawId} locked={locked} apply={context.apply} open={context.open} />,
+      item: <LineItemCell row={line} rowKey={row.key} drawId={draw.drawId} locked={locked} indented={row.indented} apply={context.apply} open={context.open} />,
       approved: <div className="cell cell-money"><Money cents={line.approvedCents} /></div>,
       prior: <div className="cell cell-money"><Money cents={line.priorBilledCents} /></div>,
       ...drawAmountCells(amounts.keys(), (drawId) => !locked && drawId === draw.drawId
@@ -243,7 +247,7 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
 
 type LineCellProps = { row: DrawHelperRow; rowKey: string; drawId: string; apply: Apply };
 
-type AmountChoice = DrawAmountInput | { kind: 'remainder' } | { kind: 'finish' };
+type AmountChoice = DrawAmountInput | { kind: 'remainder' };
 const percentChoices = [50, 60, 70, 80, 100];
 
 function amountText(amount: AmountChoice) {
@@ -277,7 +281,6 @@ function useLineFields({ row, drawId, apply }: Omit<LineCellProps, 'rowKey'>) {
           case 'amount': return apply({ type: 'set_line_amount', drawId, lineId, currentCents: value.cents }, options);
           case 'percent': return apply({ type: 'apply_percent_complete', drawId, lineId, percentCompleteBps: value.bps }, options);
           case 'remainder': return apply({ type: 'bill_remainder', drawId, lineId }, options);
-          case 'finish': return apply({ type: 'mark_line_done', lineId, done: true }, options);
         }
       },
     });
@@ -291,6 +294,11 @@ function useLineFields({ row, drawId, apply }: Omit<LineCellProps, 'rowKey'>) {
       send: (bps) => send({ type: 'apply_percent_complete', drawId, lineId: row.lineId, percentCompleteBps: bps ?? 0 }, { fieldKey: percentKey }),
     });
   return { amount, percent, commitAmount, commitPercent };
+}
+
+/** Close a line only after its current amount has been accepted. */
+export async function finishDrawLine(commitAmount: () => Promise<boolean>, lineId: string, apply: Apply) {
+  if (await commitAmount()) await apply({ type: 'mark_line_done', lineId, done: true });
 }
 
 function cellState(field: { error: string | null; state: PendingState | null }, flagged = false): 'saved' | 'pending' | 'refused' {
@@ -325,6 +333,11 @@ function AmountCell({ row, rowKey, drawId, apply }: LineCellProps) {
   function choose(choice: AmountChoice) {
     closeMenu();
     void commitAmount(choice);
+  }
+
+  function finish() {
+    closeMenu();
+    void finishDrawLine(commitAmount, row.lineId, apply);
   }
 
   function menuKeys(event: KeyboardEvent<HTMLDivElement>) {
@@ -385,7 +398,7 @@ function AmountCell({ row, rowKey, drawId, apply }: LineCellProps) {
             <button type="button" role="menuitem" className="button button-plain" key={percent}
               onClick={() => choose({ kind: 'percent', bps: percent * 100 })}>{percent}%</button>
           ))}
-          <button type="button" role="menuitem" className="button button-plain" onClick={() => choose({ kind: 'finish' })}>Line finished</button>
+          <button type="button" role="menuitem" className="button button-plain" onClick={finish}>Line finished</button>
         </div>
       </>}
     </div>
@@ -465,14 +478,14 @@ export function NoteMessage(props: NoteProps) {
 }
 
 /** The Item cell: the name (a tap opens the line in the pane), and on a phone the status word with any mark. */
-function LineItemCell({ row, rowKey, drawId, locked, apply, open }: LineCellProps & { locked: boolean; open: (key: PaneKey) => void }) {
+function LineItemCell({ row, rowKey, drawId, locked, indented, apply, open }: LineCellProps & { locked: boolean; indented?: boolean; open: (key: PaneKey) => void }) {
   const { amount, percent } = useLineFields({ row, drawId, apply });
   const { note } = useNoteField({ drawId, lineId: row.lineId, saved: row.note ?? '', apply });
   const amountState = locked ? null : amount.state;
   const flag = locked ? 'saved' : amount.error || percent.error || note.error ? 'refused'
     : amountState != null || percent.state != null || note.state != null || row.percentCompleteStale ? 'pending' : 'saved';
   return (
-    <div className="cell cell-main" data-line-id={row.lineId}>
+    <div className={`cell cell-main${indented ? ' cell-indent' : ''}`} data-line-id={row.lineId}>
       <button type="button" className="row-title row-open" onClick={() => open(rowKey)}>{row.label}</button>
       <span className="row-narrow">
         {flag === 'saved' ? <StatusWord row={row} /> : <span className="cell-flag" data-cell-state={flag}><StatusWord row={row} /></span>}

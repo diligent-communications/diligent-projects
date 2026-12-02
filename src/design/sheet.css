@@ -19,7 +19,7 @@
 }
 
 .sheet-grid .tabulator .tabulator-header {
-  color: var(--fgColor-muted);
+  color: var(--theme-text-muted);
   font-size: var(--base-text-size-xs);
 }
 
@@ -34,7 +34,7 @@
 .sheet-grid .sheet-column-subtitle {
   display: block;
   overflow: hidden;
-  color: var(--fgColor-muted);
+  color: var(--theme-text-muted);
   font-size: 11px;
   font-weight: var(--base-text-weight-normal);
   line-height: var(--base-text-lineHeight-tight);
@@ -43,7 +43,7 @@
 }
 
 .sheet-grid [data-grid-host] :is(.tabulator-cell, .tabulator-col).col-rule-before {
-  border-left: var(--base-size-2) solid var(--fgColor-default);
+  border-left: var(--base-size-2) solid var(--theme-text);
 }
 
 /* The sheet tools: Columns, Reset layout and Save view. A thumb keeps 44 by 44 px; a mouse on a screen wider than
@@ -56,10 +56,10 @@
   box-sizing: border-box;
   min-width: var(--base-size-44);
   min-height: var(--base-size-44);
-  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border: var(--borderWidth-thin) solid var(--theme-border);
   border-radius: var(--borderRadius-medium);
-  background: var(--control-bgColor-rest);
-  color: var(--fgColor-default);
+  background: var(--theme-control);
+  color: var(--theme-text);
   font: inherit;
   font-size: var(--base-text-size-sm);
 }
@@ -130,7 +130,7 @@
   gap: var(--base-size-4);
   min-width: 0;
   width: 100%;
-  color: var(--fgColor-default);
+  color: var(--theme-text);
   font-size: var(--base-text-size-sm);
 }
 
@@ -149,12 +149,12 @@
 }
 
 .sheet-grid .row-title {
-  color: var(--fgColor-default);
+  color: var(--theme-text);
   font-weight: var(--base-text-weight-semibold);
 }
 
 .sheet-grid a.row-title {
-  color: var(--fgColor-accent);
+  color: var(--theme-accent-text);
   text-decoration: none;
 }
 
@@ -166,7 +166,7 @@
   display: none;
   max-width: 100%;
   overflow: hidden;
-  color: var(--fgColor-muted);
+  color: var(--theme-text-muted);
   font-size: var(--base-text-size-xs);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -183,26 +183,26 @@
 }
 
 .money-missing {
-  color: var(--fgColor-muted);
+  color: var(--theme-text-muted);
 }
 
 .muted {
-  color: var(--fgColor-muted);
+  color: var(--theme-text-muted);
 }
 
 /* ------------------------------------------------------------ row tones */
 
 /* One set of tones for every area, always with the status word too. A tone tints the whole row; the tint is laid
    over the page colour, so a pinned cell stays opaque. */
-.tone-green { --tone-fg: var(--fgColor-success); --tone-fill: var(--bgColor-success-muted); --tone-edge: var(--borderColor-success-emphasis); }
-.tone-yellow { --tone-fg: var(--fgColor-attention); --tone-fill: var(--bgColor-attention-muted); --tone-edge: var(--borderColor-attention-emphasis); }
-.tone-red { --tone-fg: var(--fgColor-danger); --tone-fill: var(--bgColor-danger-muted); --tone-edge: var(--borderColor-danger-emphasis); }
-.tone-gray { --tone-fg: var(--fgColor-muted); --tone-fill: transparent; --tone-edge: transparent; }
+.tone-green { --tone-fg: var(--theme-money-green-text); --tone-fill: var(--theme-money-green-tint); --tone-edge: var(--theme-money-green-edge); }
+.tone-yellow { --tone-fg: var(--theme-money-yellow-text); --tone-fill: var(--theme-money-yellow-tint); --tone-edge: var(--theme-money-yellow-edge); }
+.tone-red { --tone-fg: var(--theme-money-red-text); --tone-fill: var(--theme-money-red-tint); --tone-edge: var(--theme-money-red-edge); }
+.tone-gray { --tone-fg: var(--theme-money-gray-text); --tone-fill: transparent; --tone-edge: transparent; }
 
 .sheet-grid [data-grid-host] .tabulator-row.tone-green .tabulator-cell,
 .sheet-grid [data-grid-host] .tabulator-row.tone-yellow .tabulator-cell,
 .sheet-grid [data-grid-host] .tabulator-row.tone-red .tabulator-cell {
-  background: linear-gradient(var(--tone-fill), var(--tone-fill)), var(--bgColor-default);
+  background: linear-gradient(var(--tone-fill), var(--tone-fill)), var(--theme-sheet);
 }
 
 /* The status word on its tint, as a chip. */
@@ -210,8 +210,8 @@
   display: inline-block;
   padding: 0 var(--base-size-6);
   border-radius: var(--borderRadius-full);
-  background: var(--tone-fill, var(--bgColor-neutral-muted));
-  color: var(--tone-fg, var(--fgColor-default));
+  background: var(--tone-fill, var(--theme-neutral-tint));
+  color: var(--tone-fg, var(--theme-text));
   font-size: var(--base-text-size-xs);
   font-weight: var(--base-text-weight-semibold);
   line-height: var(--base-size-20);
@@ -221,12 +221,12 @@
 }
 
 .status-word.tone-gray {
-  background: var(--bgColor-neutral-muted);
+  background: var(--theme-neutral-tint);
 }
 
 /* The status word as a Status column shows it on a tinted row: the word alone, in its tone. Gray is muted. */
 .status-text {
-  color: var(--tone-fg, var(--fgColor-muted));
+  color: var(--tone-fg, var(--theme-text-muted));
   font-size: var(--base-text-size-xs);
   font-weight: var(--base-text-weight-semibold);
   white-space: nowrap;
@@ -237,23 +237,23 @@
 /* A band is a row of its own: its words run across the row. Category bands are dark in both themes, subsection
    bands pale. The totals row is the last row: a strong rule above, a muted fill, semibold. */
 .sheet-grid [data-grid-host] .tabulator-row.row-band-category .tabulator-cell {
-  background: var(--bgColor-emphasis);
-  color: var(--fgColor-onEmphasis);
+  background: var(--theme-band-category);
+  color: var(--theme-band-category-text);
   font-weight: var(--base-text-weight-semibold);
 }
 
 .sheet-grid [data-grid-host] .tabulator-row.row-band-sub .tabulator-cell {
-  background: var(--bgColor-muted);
+  background: var(--theme-band-sub);
   font-size: var(--base-text-size-xs);
   font-weight: var(--base-text-weight-semibold);
 }
 
 .sheet-grid [data-grid-host] .tabulator-row.row-total {
-  border-top: var(--base-size-2) solid var(--fgColor-default);
+  border-top: var(--base-size-2) solid var(--theme-text);
 }
 
 .sheet-grid [data-grid-host] .tabulator-row.row-total .tabulator-cell {
-  background: var(--bgColor-muted);
+  background: var(--theme-total);
   font-weight: var(--base-text-weight-semibold);
 }
 
@@ -278,7 +278,7 @@
 .sheet-fallback {
   margin: 0;
   padding: 0;
-  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border: var(--borderWidth-thin) solid var(--theme-border);
   border-radius: var(--borderRadius-medium);
   list-style: none;
 }
@@ -298,7 +298,7 @@
 }
 
 .sheet-fallback-row + .sheet-fallback-row {
-  border-top: var(--borderWidth-thin) solid var(--borderColor-muted);
+  border-top: var(--borderWidth-thin) solid var(--theme-sheet-rule);
 }
 
 .sheet-alert {
@@ -307,7 +307,7 @@
   align-items: center;
   gap: var(--base-size-8);
   margin: 0 0 var(--base-size-8);
-  color: var(--fgColor-attention);
+  color: var(--theme-attention-text);
   font-size: var(--base-text-size-sm);
   font-weight: var(--base-text-weight-semibold);
 }
@@ -329,7 +329,7 @@
 @media (max-width: 600px) {
   .sheet-grid .row-narrow-inline {
     display: inline;
-    color: var(--fgColor-default);
+    color: var(--theme-text);
     font-weight: var(--base-text-weight-normal);
   }
 }
@@ -365,15 +365,15 @@
 }
 
 .sheet-grid .cell-edit input:hover {
-  border-color: var(--borderColor-default);
-  background: var(--bgColor-default);
+  border-color: var(--theme-border);
+  background: var(--theme-sheet);
 }
 
 .sheet-grid .cell-edit input:focus {
   outline: none;
-  border-color: var(--borderColor-accent-emphasis);
-  background: var(--bgColor-default);
-  box-shadow: inset 0 0 0 var(--borderWidth-thin) var(--borderColor-accent-emphasis);
+  border-color: var(--theme-focus);
+  background: var(--theme-sheet);
+  box-shadow: inset 0 0 0 var(--borderWidth-thin) var(--theme-focus);
 }
 
 @media (max-width: 600px), (pointer: coarse) {
@@ -391,13 +391,13 @@
   right: 0;
   border-style: solid;
   border-width: 0 var(--base-size-8) var(--base-size-8) 0;
-  border-color: transparent var(--borderColor-danger-emphasis) transparent transparent;
+  border-color: transparent var(--theme-danger-edge) transparent transparent;
   border-top-right-radius: var(--borderRadius-medium);
   pointer-events: none;
 }
 
 .sheet-grid .cell-edit[data-cell-state="pending"]:not(:focus-within)::after {
-  border-right-color: var(--borderColor-attention-emphasis);
+  border-right-color: var(--theme-attention-edge);
 }
 
 /* Its message and Revert: a second line under the item name, never under a narrow money cell. */
@@ -407,7 +407,7 @@
   align-items: baseline;
   gap: 0 var(--base-size-8);
   max-width: 100%;
-  color: var(--fgColor-danger);
+  color: var(--theme-danger-text);
   font-size: var(--base-text-size-xs);
   line-height: var(--base-text-lineHeight-normal);
   white-space: normal;
@@ -531,10 +531,10 @@
   width: 100%;
   min-height: var(--control-small-size);
   padding: 0 var(--base-size-8);
-  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border: var(--borderWidth-thin) solid var(--theme-border);
   border-radius: var(--borderRadius-medium);
-  background: var(--bgColor-default);
-  color: var(--fgColor-default);
+  background: var(--theme-input);
+  color: var(--theme-text);
   font: inherit;
   font-size: var(--base-text-size-sm);
 }
@@ -552,7 +552,7 @@
   border: 0;
   border-radius: var(--borderRadius-medium);
   background: transparent;
-  color: var(--fgColor-muted);
+  color: var(--theme-text-muted);
   font: inherit;
   cursor: pointer;
 }
@@ -640,10 +640,10 @@
   right: calc(var(--base-size-4) * -1);
   border-style: solid;
   border-width: 0 var(--base-size-8) var(--base-size-8) 0;
-  border-color: transparent var(--borderColor-danger-emphasis) transparent transparent;
+  border-color: transparent var(--theme-danger-edge) transparent transparent;
   pointer-events: none;
 }
 
 .sheet-grid .cell-flag[data-cell-state="pending"]::after {
-  border-right-color: var(--borderColor-attention-emphasis);
+  border-right-color: var(--theme-attention-edge);
 }

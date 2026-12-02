@@ -5,7 +5,7 @@
 
 .draft-meta, .line-note {
   margin: 0;
-  color: var(--muted);
+  color: var(--theme-text-muted);
   font-size: 0.85rem;
 }
 
@@ -21,8 +21,8 @@
   max-width: 100%;
   margin: var(--base-size-12) 0 0;
   padding: var(--base-size-8);
-  border: var(--borderWidth-thin) solid var(--borderColor-default);
-  background: var(--bgColor-muted);
+  border: var(--borderWidth-thin) solid var(--theme-border);
+  background: var(--theme-fill-muted);
 }
 
 .document-preview-image {
@@ -49,7 +49,7 @@
 }
 
 .job-file-place {
-  color: var(--fgColor-muted);
+  color: var(--theme-text-muted);
   font-size: var(--base-text-size-xs);
   white-space: nowrap;
 }
@@ -65,7 +65,7 @@
 }
 
 .document-add .button:focus-within {
-  outline: calc(var(--borderWidth-thin) * 2) solid var(--borderColor-accent-emphasis);
+  outline: calc(var(--borderWidth-thin) * 2) solid var(--theme-focus);
   outline-offset: calc(var(--borderWidth-thin) * 2);
 }
 
@@ -76,7 +76,7 @@
 
 .job-page .field-error {
   margin-top: var(--base-size-8);
-  color: var(--fgColor-danger);
+  color: var(--theme-danger-text);
 }
 
 /* At 1000 px and wider the Job page uses the working column: Customer beside Plans and documents. */
@@ -118,9 +118,9 @@
   display: grid;
   gap: var(--base-size-8);
   padding: var(--base-size-8) var(--base-size-16);
-  border-bottom: var(--borderWidth-thin) solid var(--borderColor-attention-emphasis);
-  background: var(--bgColor-attention-muted);
-  color: var(--fgColor-default);
+  border-bottom: var(--borderWidth-thin) solid var(--theme-attention-edge);
+  background: var(--theme-attention-tint);
+  color: var(--theme-text);
   font-family: var(--fontStack-system);
   font-size: var(--base-text-size-sm);
 }
@@ -133,7 +133,7 @@
 
 .recovery-error {
   margin: 0;
-  color: var(--fgColor-danger);
+  color: var(--theme-danger-text);
   overflow-wrap: anywhere;
 }
 
@@ -168,7 +168,7 @@
 .contract-bar-row {
   min-height: 36px;
   justify-content: space-between;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--theme-border);
   overflow-wrap: anywhere;
 }
 
@@ -179,7 +179,7 @@
 
 .contract-file-action { position: relative; cursor: pointer; }
 .contract-file-action input { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: inherit; }
-.contract-file-action:focus-within { outline: 2px solid var(--borderColor-accent-emphasis); outline-offset: 2px; }
+.contract-file-action:focus-within { outline: 2px solid var(--theme-focus); outline-offset: 2px; }
 .contract-file-action:has(input:disabled) { opacity: 0.65; cursor: default; }
 
 .contract-wording { white-space: pre-wrap; }
@@ -406,7 +406,7 @@
 
 .estimate-screen .estimate-code {
   flex: none;
-  color: var(--fgColor-accent);
+  color: var(--theme-accent-text);
   font-variant-numeric: tabular-nums;
 }
 
@@ -418,7 +418,7 @@
 }
 
 .estimate-screen .estimate-band-total {
-  color: var(--fgColor-onEmphasis);
+  color: var(--theme-band-category-text);
 }
 
 .estimate-screen .row-band-category .estimate-band-total .money-missing {
@@ -426,7 +426,7 @@
 }
 
 .estimate-screen .row-band-category .band-title {
-  color: var(--fgColor-onEmphasis);
+  color: var(--theme-band-category-text);
 }
 
 @media (min-width: 601px) {
@@ -473,7 +473,7 @@
 }
 
 .estimate-screen .helper-word {
-  color: var(--fgColor-muted);
+  color: var(--theme-text-muted);
   font-size: var(--base-text-size-xs);
 }
 
@@ -523,7 +523,7 @@
 
 .estimate-screen .estimate-add-fields { justify-content: center; }
 .estimate-screen .estimate-add .form-input { width: 100%; min-width: 0; }
-.estimate-screen .estimate-add .form-input::placeholder { color: var(--fgColor-muted); }
+.estimate-screen .estimate-add .form-input::placeholder { color: var(--theme-text-muted); }
 .estimate-screen .estimate-add-picker { position: relative; }
 .estimate-screen .estimate-category-picker {
   display: grid;
@@ -534,8 +534,8 @@
   min-inline-size: max-content;
   gap: var(--base-size-4);
   padding: var(--base-size-4);
-  background: var(--bgColor-default);
-  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  background: var(--theme-menu);
+  border: var(--borderWidth-thin) solid var(--theme-border);
   border-radius: var(--borderRadius-medium);
 }
 .estimate-screen .estimate-category-picker button { text-align: start; }
@@ -547,7 +547,7 @@
   inset-inline-end: var(--base-size-4);
   inset-block-start: 50%;
   transform: translateY(-50%);
-  color: var(--fgColor-muted);
+  color: var(--theme-text-muted);
 }
 .estimate-edit-field:focus-within .estimate-muted-value { visibility: hidden; }
 .estimate-row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--base-size-4); }
@@ -624,10 +624,10 @@
   min-width: 0;
   height: var(--base-size-24);
   padding-inline: var(--base-size-4);
-  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border: var(--borderWidth-thin) solid var(--theme-border);
   border-radius: var(--borderRadius-medium);
-  background: var(--bgColor-default);
-  color: var(--fgColor-default);
+  background: var(--theme-input);
+  color: var(--theme-text);
   font: inherit;
 }
 
@@ -641,7 +641,7 @@
   .estimate-screen .sheet-grid .proposal-item,
   .estimate-screen .sheet-grid .proposal-schedule-picker {
     position: relative;
-    background: var(--bgColor-default);
+    background: var(--theme-sheet);
   }
 
   .estimate-screen .sheet-grid .proposal-item {
@@ -671,17 +671,17 @@
   box-sizing: border-box;
   width: min(24rem, calc(100vw - var(--base-size-32)));
   padding: var(--base-size-16);
-  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border: var(--borderWidth-thin) solid var(--theme-border);
   border-radius: var(--borderRadius-large);
-  background: var(--bgColor-default);
-  color: var(--fgColor-default);
-  box-shadow: var(--shadow-floating-large);
+  background: var(--theme-dialog);
+  color: var(--theme-text);
+  box-shadow: var(--shadow-large);
   font-family: var(--fontStack-system);
   font-size: var(--base-text-size-sm);
 }
 
 .accept-dialog::backdrop {
-  background: var(--overlay-backdrop-bgColor);
+  background: var(--theme-backdrop);
 }
 
 .accept-dialog form {
@@ -706,7 +706,7 @@
   min-width: 0;
   margin: 0;
   padding: var(--base-size-8);
-  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border: var(--borderWidth-thin) solid var(--theme-border);
 }
 
 /* With the Draw Helper open, the job reference yields room to the picker and pricing. */

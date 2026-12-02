@@ -100,6 +100,12 @@ function elements(node: ReactNode): ReactElement<Record<string, unknown>>[] {
   return [node, ...elements(node.props.children)];
 }
 
+function nodesOf(node: ReactNode): ReactElement<Record<string, unknown>>[] {
+  if (Array.isArray(node)) return node.flatMap(nodesOf);
+  if (!isValidElement<Record<string, unknown>>(node)) return [];
+  return [node, ...Object.values(node.props).flatMap((value) => nodesOf(value as ReactNode))];
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => { resolve = done; });
@@ -183,10 +189,53 @@ test('Cancel and Escape write nothing, and Enter does not submit a half-filled f
   assert.deepEqual(calls, []);
   const html = blank.markup();
   assert.match(html, /<button type="button" class="button">Cancel<\/button>/);
-  assert.match(html, /<button type="submit"[^>]*disabled[^>]*>Record signed<\/button>/);
+  assert.match(html, /<button type="button" class="button button-main" disabled[^>]*>Record signed<\/button>/);
   assert.match(html, /class="accept-dialog form-dialog no-print record-signed-dialog"/);
   assert.match(html, /autofocus/);
   assert.equal(html.indexOf('autofocus') < html.indexOf('type="date"'), true);
+});
+
+test('Enter in a valid name, date or file field records nothing; the Record signed button records once', async () => {
+  const { calls, fetcher } = writes();
+  const session = opened(fileDraft);
+  let pending: Promise<unknown> = Promise.resolve();
+  const onWrite = (event: { type: 'submit' | 'retry' }) => {
+    pending = session.write(fetcher, event.type);
+  };
+  let form!: ReactElement<Record<string, unknown>>;
+  function Probe() {
+    form = dialog.RecordSignedForm({
+      state: session.state,
+      dispatch: (event) => session.dispatch(event),
+      onClose: () => {},
+      onWrite,
+    }) as ReactElement<Record<string, unknown>>;
+    return form;
+  }
+  renderToStaticMarkup(createElement(Probe));
+  const nodes = nodesOf(form);
+  const inputs = nodes.filter((node) => node.type === 'input');
+  assert.deepEqual(inputs.map((input) => input.props.type ?? 'text'), ['text', 'date', 'file']);
+  const onSubmit = form.props.onSubmit as () => void;
+  const before = session.state;
+  for (const input of inputs) {
+    let prevented = false;
+    const onKeyDown = input.props.onKeyDown as ((event: { key: string; nativeEvent: { isComposing: boolean }; preventDefault: () => void }) => void) | undefined;
+    onKeyDown?.({ key: 'Enter', nativeEvent: { isComposing: false }, preventDefault() { prevented = true; } });
+    if (!prevented) onSubmit();
+    await pending;
+    assert.equal(session.state, before, `Enter in the ${String(input.props.type ?? 'name')} field changed the dialog`);
+    assert.deepEqual(calls, [], `Enter in the ${String(input.props.type ?? 'name')} field recorded a signing`);
+  }
+  const button = nodes.find((node) => node.type === 'button' && node.props.children === 'Record signed');
+  assert.ok(button);
+  assert.equal(button.props.disabled, false);
+  if (button.props.type === 'submit' || button.props.type == null) onSubmit();
+  else (button.props.onClick as () => void)();
+  await pending;
+  assert.equal(calls.length, 1);
+  assert.equal(session.state.phase.kind, 'done');
+  assert.equal(session.state.draft, fileDraft);
 });
 
 test('the record signed dialog save path submits one contract.record_signed, with and without a file', async () => {

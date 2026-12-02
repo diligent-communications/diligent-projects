@@ -4,12 +4,14 @@ import { after, before, test } from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
-import { activeChangeOrderConfirmation, emptyContingencyForm, operationRequestFor, type ChangeOrderConfirmation } from './client.ts';
+import { activeChangeOrderConfirmation, commitDraftField, draftKey, emptyContingencyForm, operationRequestFor, typedDraft, type ChangeOrderConfirmation, type DraftAccess } from './client.ts';
 import { drawsScreenHooks } from './http-transport.ts';
 import { buildDraftPacketPreview, sha256HexBytes, verifyPacket } from './packet.ts';
-import { drawSheetRows } from './draws-sheet.ts';
-import { createDraft, drawHelperRows, setLineAmount, setLineNote } from './engine.ts';
-import type { DrawPacketSnapshot } from './model.ts';
+import { drawSheetRows, lineKey } from './draws-sheet.ts';
+import { addContingencyRow, createDraft, drawHelperRows, findLine, findDraw, setLineAmount, setLineNote } from './engine.ts';
+import { addChangeOrder, updateChangeOrder } from './change-orders.ts';
+import { applyDrawCommand, type DrawCommand } from './commands.ts';
+import { errorMessage, formatMoney, parseMoney, type DrawPacketSnapshot } from './model.ts';
 import { syntheticDrawBook } from './fixtures.ts';
 import { drawColumnAmounts } from './sheet-figures.ts';
 
@@ -79,6 +81,106 @@ test('both add rows and editable amount cells use only the selected draft column
   assert.deepEqual(issued?.editable, []);
   assert.doesNotMatch(renderToStaticMarkup(issued?.cells['draw:selected']), /Amount choices|<input/);
 });
+
+test('adding a draft order attribution preserves its sheet key, pending note text and editable cell', async () => {
+  const { changeOrderSheetRows } = await vite.ssrLoadModule('/src/draws/ChangeOrderPane.tsx') as typeof import('./ChangeOrderPane.tsx');
+  const { DraftContext } = await vite.ssrLoadModule('/src/draws/useDraft.ts') as typeof import('./useDraft.ts');
+  const order = { changeOrderId: 'co-a', description: 'Extra panel', amountCents: 1234 };
+  const original = addChangeOrder(createDraft(syntheticDrawBook(), 'd1'), order);
+  const moved = updateChangeOrder(original, order.changeOrderId, { attributedLineId: 'ln-foundation' });
+  const form = emptyContingencyForm();
+  const noop = () => {};
+  const apply = async () => null;
+  const pending = typedDraft('Panel deta', '', 'dirty')!;
+  const drafts = { [draftKey('note', 'd1', order.changeOrderId)]: pending };
+  const controls = { apply, errors: {}, setProblem: noop, addRow: { form, edit: noop, discard: noop, add: noop } };
+  function renderDraft(book: typeof original) {
+    const draw = book.draws[0]!;
+    const amounts = drawColumnAmounts(book, book.draws);
+    const sheet = drawSheetRows(book, drawHelperRows(book, draw.drawId), book.draws, amounts, true);
+    const position = sheet.findIndex((row) => row.key === lineKey(order.changeOrderId));
+    const [row] = changeOrderSheetRows(sheet[position]!, controls, { busy: false, locked: false, draw, amounts, apply, drafts, open: noop })!;
+    const note = renderToStaticMarkup(createElement(DraftContext.Provider, {
+      value: { drafts, setDraft: noop, updateDraft: noop },
+    }, row!.cells.note));
+    return { anchor: sheet[position - 1]?.key, row: row!, item: renderToStaticMarkup(row!.cells.item), note };
+  }
+  const before = renderDraft(original);
+  const after = renderDraft(moved);
+  assert.equal(before.anchor, 'band:change-orders');
+  assert.equal(after.anchor, 'line:ln-foundation');
+  assert.equal(before.row.key, after.row.key);
+  assert.deepEqual(after.row.editable, ['note']);
+  assert.doesNotMatch(before.item, /cell-indent/);
+  assert.match(after.item, /cell-indent.*CO draft · Extra panel/);
+  assert.match(after.note, /value="Panel deta"/);
+  assert.equal(before.note, after.note);
+});
+
+test('an attributed Contingency charge keeps its second-line reference and its own amount', async () => {
+  const { sheetRowsFor } = await vite.ssrLoadModule('/src/draws/DrawsSheet.tsx') as typeof import('./DrawsSheet.tsx');
+  const book = addContingencyRow(createDraft(syntheticDrawBook(), 'd1'), 'd1', {
+    rowId: 'synthetic-charge', description: 'Extra fasteners', amountCents: 1234, attributedLineId: 'ln-foundation', costCode: '0310',
+  });
+  const draw = book.draws[0]!;
+  const amounts = drawColumnAmounts(book, book.draws);
+  const row = drawSheetRows(book, drawHelperRows(book, draw.drawId), book.draws, amounts, true).find((row) => row.kind === 'contingency');
+  assert.ok(row);
+  const noop = () => {};
+  const [rendered] = sheetRowsFor(row, {
+    book, draw, amounts, locked: false, busy: false, drafts: {}, form: emptyContingencyForm(),
+    apply: async () => null, open: noop, editForm: noop, add: noop, discard: noop,
+  });
+  assert.match(renderToStaticMarkup(rendered?.cells.item), /cell-indent.*Contingency · Extra fasteners.*row-narrow">For Foundation · Cost code 0310/);
+  assert.match(renderToStaticMarkup(rendered?.cells['draw:d1']), /\$12\.34/);
+});
+
+for (const { name, typed, closes, amountCents } of [
+  { name: 'saves the typed amount first', typed: '23.45', closes: true, amountCents: 2345 },
+  { name: 'keeps the refused text and leaves the line open', typed: '10000.01', closes: false, amountCents: 0 },
+]) {
+  test(`Line finished ${name}`, async () => {
+    const { finishDrawLine } = await vite.ssrLoadModule('/src/draws/DrawsSheet.tsx') as typeof import('./DrawsSheet.tsx');
+    const lineId = 'ln-foundation';
+    const drawId = 'd1';
+    let book = createDraft(syntheticDrawBook(), drawId);
+    const entry = () => findDraw(book, drawId).entries.find((line) => line.lineId === lineId);
+    const calls: DrawCommand['type'][] = [];
+    let draft = typedDraft(typed, formatMoney(0), 'dirty');
+    const access: DraftAccess = {
+      read: () => draft,
+      savedText: () => formatMoney(entry()?.currentCents ?? 0),
+      update: (change) => { draft = change(draft); },
+    };
+    const apply = async (command: DrawCommand) => {
+      calls.push(command.type);
+      try {
+        book = applyDrawCommand(book, command, {
+          actor: { kind: 'person', label: 'Synthetic person' }, requestId: 'test', now: '2026-11-30T12:00:00.000Z', chargeId: 'test',
+        });
+        return null;
+      } catch (error) {
+        return errorMessage(error);
+      }
+    };
+    const commitAmount = () => commitDraftField(access, {
+      parse: parseMoney, saved: 0, toText: formatMoney, normalize: true,
+      send: (currentCents) => {
+        assert.ok(currentCents !== null, 'the input is a number of cents');
+        return apply({ type: 'set_line_amount', drawId, lineId, currentCents });
+      },
+    });
+    await finishDrawLine(commitAmount, lineId, apply);
+    assert.deepEqual(calls, closes ? ['set_line_amount', 'mark_line_done'] : ['set_line_amount']);
+    assert.equal(findLine(book, lineId).done, closes);
+    assert.equal(entry()?.currentCents ?? 0, amountCents);
+    if (closes) assert.equal(draft?.error ?? null, null);
+    else {
+      assert.equal(draft?.text, typed);
+      assert.match(draft?.error ?? '', /limit|allowance|approved/i);
+    }
+  });
+}
 
 test('the printed packet places a charged note beneath its line and renders the earlier packet without notes', async () => {
   const { DrawPacket } = await vite.ssrLoadModule('/src/draws/DrawPacket.tsx') as typeof import('./DrawPacket.tsx');
