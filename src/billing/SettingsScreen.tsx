@@ -7,7 +7,7 @@ import { ReadGate, useBillingRead } from './ReadGate.tsx';
 import { DocumentsSettings } from './DocumentsSettings.tsx';
 import type { SettingsRowId, SettingsSection } from '../settings/sections.ts';
 import { removeStatusItem, setStatusItem } from '../shell/status.ts';
-import { SettingsRow } from '../shell/SettingsRow.tsx';
+import { SettingsRow, type SettingsControlKind } from '../shell/SettingsRow.tsx';
 
 export function BillingSettings({ send, section }: { send: BillingWriter; section: BillingSection | null }) {
   const { state, reload } = useBillingRead(() => readBilling<SettingsView>('get_settings'), []);
@@ -52,19 +52,20 @@ type Row = {
   description: string;
   field: Field;
   maxLength?: number;
+  kind: SettingsControlKind;
   inputMode?: 'numeric' | 'tel' | 'email';
 };
 
 const fieldRows: Partial<Record<BillingSection['groups'][number]['rows'][number], Row>> = Object.fromEntries(([
-    { id: 'prefix', title: 'Invoice prefix', description: 'Goes in front of every invoice number.', field: ['prefix'], maxLength: 12 },
-    { id: 'nextNumber', title: 'Next number', description: 'The next invoice takes this number. It only moves up.', field: ['nextNumber'], inputMode: 'numeric' },
-    { id: 'business-name', title: 'Business name', description: 'Printed at the top of invoices, proposals and contracts.', field: ['business', 'name'], maxLength: limits.businessName },
-    { id: 'business-address', title: 'Address', description: 'Printed under the business name.', field: ['business', 'address'], maxLength: limits.businessAddress },
-    { id: 'business-phone', title: 'Phone', description: 'Printed with the address.', field: ['business', 'phone'], maxLength: limits.phone, inputMode: 'tel' },
-    { id: 'business-email', title: 'Email', description: 'Printed with the address.', field: ['business', 'email'], maxLength: limits.email, inputMode: 'email' },
-    { id: 'business-website', title: 'Website', description: 'Printed with the address.', field: ['business', 'website'], maxLength: limits.businessWebsite },
-    { id: 'signer-name', title: 'Signer', description: 'The person who signs for the business on every document.', field: ['business', 'signerName'], maxLength: limits.businessSigner },
-    { id: 'signer-title', title: "Signer's title", description: "Printed under the signer's name.", field: ['business', 'signerTitle'], maxLength: limits.businessSigner },
+    { id: 'prefix', kind: 'short-text', title: 'Invoice prefix', description: 'Goes in front of every invoice number.', field: ['prefix'], maxLength: 12 },
+    { id: 'nextNumber', kind: 'number', title: 'Next number', description: 'The next invoice takes this number. It only moves up.', field: ['nextNumber'], inputMode: 'numeric' },
+    { id: 'business-name', kind: 'long-text', title: 'Business name', description: 'Printed at the top of invoices, proposals and contracts.', field: ['business', 'name'], maxLength: limits.businessName },
+    { id: 'business-address', kind: 'long-text', title: 'Address', description: 'Printed under the business name.', field: ['business', 'address'], maxLength: limits.businessAddress },
+    { id: 'business-phone', kind: 'short-text', title: 'Phone', description: 'Printed with the address.', field: ['business', 'phone'], maxLength: limits.phone, inputMode: 'tel' },
+    { id: 'business-email', kind: 'long-text', title: 'Email', description: 'Printed with the address.', field: ['business', 'email'], maxLength: limits.email, inputMode: 'email' },
+    { id: 'business-website', kind: 'long-text', title: 'Website', description: 'Printed with the address.', field: ['business', 'website'], maxLength: limits.businessWebsite },
+    { id: 'signer-name', kind: 'short-text', title: 'Signer', description: 'The person who signs for the business on every document.', field: ['business', 'signerName'], maxLength: limits.businessSigner },
+    { id: 'signer-title', kind: 'short-text', title: "Signer's title", description: "Printed under the signer's name.", field: ['business', 'signerTitle'], maxLength: limits.businessSigner },
 ] satisfies Row[]).map((row) => [row.id, row]));
 
 function rowValue(settings: SettingsView, field: Field): string {
@@ -297,7 +298,7 @@ export function SettingsForm({ settings, send, section }: { settings: SettingsVi
       },
     };
     return (
-      <SettingsRow key={id} id={id} title={row.title} description={row.description} inputId={inputId}
+      <SettingsRow key={id} id={id} title={row.title} description={row.description} inputId={inputId} kind={row.kind}
         refusal={edit.error ? { message: edit.error, revert: () => revert(id) } : undefined}>
         <div className="settings-entry">
           {id === 'business-address' ? <textarea {...shortField} rows={1} /> : <input {...shortField} inputMode={row.inputMode} />}
