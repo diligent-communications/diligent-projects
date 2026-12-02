@@ -53,6 +53,10 @@ test('Draws sheet: Draw columns before the helper, no sorting, and the selected 
   assert.ok(fixedColumns.every((column) => column.sortable === false), 'a banded sheet keeps the document order');
   assert.deepEqual(drawNarrow('d1'), { main: 'item', side: 'draw:d1', sideWidth: 112 });
   assert.deepEqual(drawNarrow('d2'), { main: 'item', side: 'draw:d2', sideWidth: 112 });
+  for (const draw of twoDrafts) {
+    const phone = drawColumns(twoDrafts, draw, false, undefined, true);
+    assert.deepEqual(phone.map((column) => column.key), [drawNarrow(draw.drawId).main, drawNarrow(draw.drawId).side], 'the phone menu has no other Draw to reveal');
+  }
   assert.equal(fixedColumns[0]?.pin, 'left');
   assert.equal(fixedColumns.find((column) => column.key === 'prior')?.hidden, true);
   assert.equal(fixedColumns.find((column) => column.key === 'suggested')?.className, 'col-rule-before');

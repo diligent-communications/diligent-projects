@@ -29,9 +29,10 @@ export function columnsAtWidth<T extends SheetColumn>(columns: readonly T[], win
 export const drawColumnKey = (drawId: string) => `draw:${drawId}`;
 
 /** Two Draws leave 1,040 px of visible columns at their declared widths. Prior is off by default. */
-export function drawColumns(draws: readonly Draw[], selected: Draw | null, costPlusJob: boolean, invoices?: Record<string, DrawInvoiceFact>): SheetColumn[] {
+export function drawColumns(draws: readonly Draw[], selected: Draw | null, costPlusJob: boolean, invoices?: Record<string, DrawInvoiceFact>, narrow = false): SheetColumn[] {
   const selectedNumber = selected?.issue?.drawNumber;
-  const dynamic = draws.map((draw): SheetColumn => {
+  const available = narrow ? draws.filter((draw) => draw.drawId === selected?.drawId) : draws;
+  const dynamic = available.map((draw): SheetColumn => {
     const number = sheetDrawNumber(draw);
     const invoice = ownValue(invoices, draw.drawId);
     const invoiceNumber = invoice?.number ?? draw.issue?.invoiceNumber;
@@ -53,8 +54,11 @@ export function drawColumns(draws: readonly Draw[], selected: Draw | null, costP
       sortable: false,
     };
   });
+  const item: SheetColumn = { key: 'item', title: 'Estimate line', type: 'text', width: 200, sortable: false, pin: 'left', grow: true };
+  // The grid's Columns menu can reveal any declared column. A phone only declares its two columns.
+  if (narrow) return [item, ...dynamic];
   return [
-    { key: 'item', title: 'Estimate line', type: 'text', width: 200, sortable: false, pin: 'left', grow: true },
+    item,
     { key: 'approved', title: costPlusJob ? 'Estimate' : 'Approved', type: 'cents', width: 98, sortable: false },
     ...dynamic,
     { key: 'prior', title: 'Prior', type: 'cents', width: 98, sortable: false, hidden: true },

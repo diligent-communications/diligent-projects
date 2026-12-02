@@ -299,8 +299,8 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   const orderedDraws = useMemo(() => sheetDraws(book), [book]);
   const costPlusJob = book.pricing === 'cost_plus';
   const columns = useMemo(
-    () => columnsForGrowth(drawColumns(orderedDraws, draw, costPlusJob, invoices), itemGrows),
-    [orderedDraws, draw, costPlusJob, invoices, itemGrows],
+    () => columnsForGrowth(drawColumns(orderedDraws, draw, costPlusJob, invoices, narrow), itemGrows),
+    [orderedDraws, draw, costPlusJob, invoices, narrow, itemGrows],
   );
   const locked = draw?.status === 'issued';
   // Unsubmitted add rows and their refusals belong to this editable Draw visit.
