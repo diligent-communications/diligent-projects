@@ -12,7 +12,7 @@ const dark = '(prefers-color-scheme: dark)';
 const systemDark = ':root:where(:not([data-mode="light"]))';
 const forcedLight = ':root:where([data-mode="light"])';
 const forcedDark = ':root:where([data-mode="dark"])';
-const primer = /--(?:(?:fg|bg|border)Color-|control-(?:transparent-)?bgColor-|overlay-backdrop-bgColor|shadow-floating-)[\w-]*/g;
+const primer = /--(?:(?:fg|bg|border)Color-|control-(?:transparent-)?bgColor-|overlay-|shadow-floating-)[\w-]*/g;
 
 // Frozen schema 1 as specified in issue #95.
 const schema = [
@@ -130,6 +130,29 @@ test('the browser-ready shared files match their recorded LF byte counts and has
   }
 });
 
+const areas = ['design/sheet.css', 'ui/job.css', 'draws/draws.css', 'billing/billing.css', 'design/settings.css'];
+const areaExceptions = new Set(['draws/draws.css']);
+const migratedAreas = areas.filter((file) => !areaExceptions.has(file));
+
+test('migrated area stylesheets name no Primer colours', () => {
+  for (const file of migratedAreas) {
+    assert.doesNotMatch(read(file).replace(/\/\*[\s\S]*?\*\//g, ''), primer, file);
+  }
+});
+
+test('legacy colour reads in migrated areas belong to fixed document pages', () => {
+  const legacy = /var\(--(?:ink|muted|surface|line|band|select|override|override-surface)(?=[\s,)])/;
+  const pageSelector = /^(?:\.(?:paper|draw-packet)\b|\.packet-(?:sheet|table|running-head|item-note)\b|\.contract-signature-line\b|\.invoice-(?:face|ident|party|lines|packet|waiver)\b)/;
+  for (const file of migratedAreas) {
+    for (const { selector, value } of cssDeclarations(read(file))) {
+      if (!legacy.test(value)) continue;
+      for (const item of selector.split(', ')) {
+        assert.ok(pageSelector.test(item), item + ' in ' + file);
+      }
+    }
+  }
+});
+
 test('the shell names theme surfaces and the screen bridge covers remaining Primer consumers', () => {
   for (const file of ['design/ui.css', 'schedule/schedule.css', 'design/paper.css']) {
     assert.doesNotMatch(read(file), primer, file);
@@ -180,7 +203,6 @@ test('screen category bands use the band text value without changing the control
 });
 
 test('shell, paper and area colours resolve to the before values, even with the opposite device scheme', () => {
-  const areas = ['design/sheet.css', 'ui/job.css', 'draws/draws.css', 'billing/billing.css', 'design/settings.css'];
   const files = ['design/ui.css', 'design/projects.css', 'design/paper.css', 'design/grid-vars.css', 'schedule/schedule.css', ...areas];
   const fromScope = (snapshot: ReturnType<typeof colourSnapshot>) =>
     Object.fromEntries(Object.entries(snapshot).filter(([key]) => files.includes(key.split(' | ')[0]!)));
@@ -191,27 +213,22 @@ test('shell, paper and area colours resolve to the before values, even with the 
   for (const [selector, surface, fallback] of [
     ['.app-main', 'content', 'window'], ['.view-head', 'header', 'content'], ['.job-tabs', 'tabs', 'content'],
   ]) {
-    const key = `design/ui.css | ${selector} | background`;
     assert.ok(declarations(read('design/ui.css'), selector).some(([property, value]) =>
       property === 'background' && value === `var(--theme-${surface}, var(--theme-${fallback}))`), selector);
-    // The transparent surfaces inherited these exact backgrounds before the fallback rules.
-    before[key] = [['#ffffff', '#0d1117']];
   }
-  // Draws now uses the shared column rule and intentionally adds a tint to the selected column.
-  const gridSelector = '.draws-screen .sheet-grid [data-grid-host]';
-  const grid = `draws/draws.css | ${gridSelector}`;
-  delete before[`${grid} .tabulator-row:not(.row-band-category):not(.row-message) .tabulator-cell.dg-col-suggested, .draws-screen .sheet-grid [data-grid-host] .tabulator-col.dg-col-suggested | border-left`];
-  const ruleBefore = ['.row-band-category', '.row-band-sub', '.row-message'].map((row) =>
-    `${gridSelector} ${row} .col-rule-before`).join(', ');
-  before[`draws/draws.css | ${ruleBefore} | border-left-color`] = [['transparent', 'transparent']];
-  const selectedHeader = `${grid} .tabulator .tabulator-header .is-selected-draw`;
-  before[`${selectedHeader} | background`] = [['#ddf4ff', '#388bfd1a']];
-  before[`${selectedHeader} | color`] = [['#0969da', '#4493f8']];
-  const selectedCell = `${grid} .tabulator .tabulator-row:not(.row-band-category):not(.row-band-sub):not(.row-message) .is-selected-draw`;
-  before[`${selectedCell} | --draw-selection-tint`] = [['color-mix(in srgb, #0969da 11%, transparent)', 'color-mix(in srgb, #4493f8 11%, transparent)']];
-  const cellBackground = 'linear-gradient(var(--draw-selection-tint), var(--draw-selection-tint)), linear-gradient(var(--tone-fill, transparent), var(--tone-fill, transparent))';
-  before[`${selectedCell} | background`] = [[`${cellBackground}, #ffffff`, `${cellBackground}, #0d1117`]];
-  before[`${grid} .is-later-draw, .draws-screen .sheet-grid .draw-zero | color`] = [['#59636e', '#9198a1']];
+
+  // These totals shared selectors before the draft and the fixed invoice face received separate colour rules.
+  for (const [part, property] of [
+    ['dt', 'color'], ['.is-total', 'border-top'], ['.is-total dt', 'color'], ['.is-missing dd', 'color'],
+  ]) {
+    const original = `billing/billing.css | .invoice-totals ${part} | ${property}`;
+    const values = before[original];
+    assert.ok(values, original);
+    delete before[original];
+    for (const selector of ['.invoice-face .invoice-totals', '.invoice-totals.is-draft']) {
+      before[`billing/billing.css | ${selector} ${part} | ${property}`] = values;
+    }
+  }
   assert.deepEqual(after, before);
   assert.deepEqual(forced, after);
 });
