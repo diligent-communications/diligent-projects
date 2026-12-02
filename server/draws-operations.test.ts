@@ -864,10 +864,10 @@ test('estimate.accept builds the Draw book from the estimate; a Prospect job has
   const rows = (ok(run('estimate.read', { jobId })) as unknown as { rows: Array<{ kind: string; lineId: string; projection: { quantityStatus: string; chargeBeforeTaxCents: number | null } }> }).rows;
   const missing = rows.filter((row) => row.kind === 'line' && row.projection.quantityStatus === 'missing');
   assert.ok(missing.length > 0, 'the template leaves quantities to enter');
+  let revision = ok(run('estimate.set_tax_rate', { jobId, baseRevision: 2, requestId: 'estimate-tax', taxRateBps: 0 })).revision;
   // A missing quantity is never billed as $0: the estimate is refused until every line has an amount.
   const incomplete = failure(run('estimate.accept', { jobId, requestId: 'a1' }), 409, 'estimate_incomplete');
   assert.deepEqual(incomplete.details?.lineIds, missing.map((row) => row.lineId));
-  let revision = 2;
   for (const row of missing) revision = ok(run('estimate.set_quantity', { jobId, baseRevision: revision, requestId: `q-${row.lineId}`, lineId: row.lineId, quantity: 3 })).revision;
   const priced = (ok(run('estimate.read', { jobId })) as unknown as { rows: typeof rows }).rows.filter((row) => row.kind === 'line');
   failure(run('estimate.accept', { jobId, requestId: 'a2', contingencyCents: -1 }), 400, 'invalid_input');
@@ -979,8 +979,12 @@ test('estimate reacceptance adds and refreshes item facts by line ID while keepi
     ['co-1', undefined, undefined, undefined, null],
   ]);
   assert.equal(amended.book.taxRateBps, 825);
-  assert.deepEqual(amended.book.lines.map(({ itemId, itemCode, itemName, costCode, ...line }) => line),
-    issued.lines.map(({ costCode, ...line }) => line.lineId === 'materials' ? { ...line, taxable: false } : line));
+  const expected = issued.lines.map(({ costCode, ...line }) => {
+    if (line.lineId === 'materials') return { ...line, taxable: false };
+    if (line.lineId === 'exterior-doors') return { ...line, approvedCents: 160_751 };
+    return line;
+  });
+  assert.deepEqual(amended.book.lines.map(({ itemId, itemCode, itemName, costCode, ...line }) => line), expected);
   for (const key of ['draws', 'bills', 'contingency', 'changeOrders'] as const) {
     assert.equal(JSON.stringify(amended.book[key]), JSON.stringify(issued[key]), key);
   }
@@ -992,7 +996,7 @@ test('Cost-Plus job and row pricing are fixed when an estimate is reaccepted', (
   const jobs = jobStoreOf(store);
   const jobId = 'job-synthetic-1';
   const template = templates[0]!;
-  const draft = setQuantity(deriveDraft(template, jobId), 'exterior-doors', 3);
+  const draft = { ...setQuantity(deriveDraft(template, jobId), 'exterior-doors', 3), taxRateBps: 0 };
   const snapshot = {
     jobId, customerName: 'Synthetic Customer', customerPhone: '', siteLabel: '1 Synthetic Way', templateId: template.id,
     draft, documents: [],

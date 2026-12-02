@@ -19,7 +19,6 @@ import { wordingField } from '../src/billing/wording-fields.ts';
 import { applyDrawCommand, drawCommandTypes, parseDrawCommand, type DrawCommand, type DrawCommandType } from '../src/draws/commands.ts';
 import { findChangeOrder, readChangeOrders } from '../src/draws/change-orders.ts';
 import { acceptedDrawTaxRate, bookLineTaxChoices, contingencyLedger, drawHelperRows, drawTotals, entryCents, findDraw, issueBlockers, parseNewBook } from '../src/draws/engine.ts';
-import { grossFromNetCents } from '../src/draws/line-tax.ts';
 import { changeOrdersCategoryId, drawItemFields, DrawsError, drawsIdPattern, formatMoney, isDrawsId, localBusinessDate, maxBillDocumentBytes, maxLineNoteLength, messageForCode, type Actor, type BillDocument, type DrawBook, type DrawPricing } from '../src/draws/model.ts';
 import { reprintPacket, sha256Hex, sha256HexBytes } from '../src/draws/packet.ts';
 import { drawJobSummary, lineFinish, wholeJobFigures } from '../src/draws/sheet-figures.ts';
@@ -724,7 +723,7 @@ function freezeAcceptedEstimatePacket(job: StoredJob, book: DrawBook, settings: 
 
 /**
  * Build the Draw book from a job's estimate: one Draw line per estimate line, in estimate order, with the line's
- * charge before tax as its approved amount and the estimate markup as its starting Draw markup. Cost to date
+ * total as its approved amount and the estimate markup as its starting Draw markup. Cost to date
  * starts empty: estimate cost is a price basis, not a recorded cost.
  * Every line must have a calculated charge; a missing quantity is refused, never billed as $0.
  */
@@ -740,8 +739,11 @@ function bookFromEstimate(job: StoredJob, contingencyCents: number | null, prici
   if (!customerLabel || !jobLabel) {
     throw new DrawsRefusal('estimate_incomplete', 'Enter the customer name and site before accepting the estimate; the Draw packets print them.', { jobId });
   }
-  const projected = new Map(draft.lines.map((line) => [line.lineId, projectLine(line, draft.defaultMarkupBps)]));
-  const notReady = draft.lines.filter((line) => projected.get(line.lineId)?.chargeStatus !== 'ready').map((line) => line.lineId);
+  const projected = draft.lines.map((line) => ({ line, amounts: projectLine(line, draft.defaultMarkupBps, draft.taxRateBps) }));
+  if (draft.taxRateBps === null && projected.some(({ line, amounts }) => line.taxable && amounts.chargeStatus === 'ready')) {
+    throw new DrawsRefusal('tax_rate_missing', 'Choose a tax rate, including 0%, before accepting an estimate with taxable prices.');
+  }
+  const notReady = projected.filter(({ amounts }) => amounts.chargeStatus !== 'ready').map(({ line }) => line.lineId);
   if (notReady.length > 0) {
     throw new DrawsRefusal('estimate_incomplete', `Every estimate line needs a calculated amount before the estimate is accepted. Missing: ${notReady.join(', ')}.`, { lineIds: notReady });
   }
@@ -759,17 +761,18 @@ function bookFromEstimate(job: StoredJob, contingencyCents: number | null, prici
   const book = parseNewBook({
     jobId,
     pricing,
+    amountsIncludeTax: true,
     taxRateBps: draft.taxRateBps,
     customerLabel,
     jobLabel,
     categories: categoryIds.map((categoryId) => ({ categoryId, name: estimateCategories.get(categoryId)?.name ?? categoryId })),
-    lines: draft.lines.map((line) => ({
+    lines: projected.map(({ line, amounts }) => ({
       lineId: line.lineId,
       taxable: line.taxable,
       pricing: costPlusIds.has(line.lineId) ? 'cost_plus' : pricing,
       categoryId: line.categoryId,
       label: line.name,
-      approvedCents: projectLine(line, draft.defaultMarkupBps).chargeBeforeTaxCents as number,
+      approvedCents: amounts.totalCents as number,
       markupBps: effectiveMarkup(line, draft.defaultMarkupBps),
       manualCostCents: null,
       overrideCostCents: null,
@@ -781,14 +784,8 @@ function bookFromEstimate(job: StoredJob, contingencyCents: number | null, prici
     bills: [],
     changeOrders: [],
   });
-  const prices = new Map([...projected].map(([lineId, line]) => [lineId, line.chargeBeforeTaxCents as number]));
-  // An older estimate projection supplies price alone. Mark the book only once its copied amounts
-  // match the gross totals. #168 supplies those totals at the approvedCents source above.
-  const amountsIncludeTax = book.lines.every((line) =>
-    line.approvedCents === grossFromNetCents(prices.get(line.lineId)!, line.taxable ?? null, draft.taxRateBps));
   return {
     ...book,
-    ...(amountsIncludeTax ? { amountsIncludeTax: true as const } : {}),
     categories: book.categories.map((category) => {
       const source = estimateCategories.get(category.categoryId);
       return source ? { ...category, code: source.code } : category;
@@ -797,7 +794,7 @@ function bookFromEstimate(job: StoredJob, contingencyCents: number | null, prici
       const item = itemsByLine.get(line.lineId);
       return item ? { ...line, itemId: item.itemId, itemCode: item.code, itemName: item.name } : line;
     }),
-    prices,
+    prices: new Map(projected.map(({ line, amounts }) => [line.lineId, amounts.chargeBeforeTaxCents as number])),
   };
 }
 
@@ -881,7 +878,7 @@ const acceptEstimate: OperationDefinition = {
   tool: 'estimate_accept',
   title: 'Accept the estimate',
   description:
-    'Accept and lock a saved estimate, freeze its proposal and contract, and carry its items and cost codes into the Draw book. Set pricing for the job and optionally name Cost-Plus lines on a fixed-price job. After unlock, reacceptance refreshes item and category details while keeping the existing pricing terms, Contingency pool and billed amounts.',
+    'Accept and lock a saved estimate, freeze its proposal and contract, and carry its tax-inclusive line totals, items and cost codes into the Draw book. Taxable prices require a chosen rate, including 0%. Set pricing for the job and optionally name Cost-Plus lines on a fixed-price job. After unlock, reacceptance refreshes item and category details while keeping the existing pricing terms, Contingency pool and billed amounts.',
   access: 'write',
   revisioned: false,
   idempotent: true,
@@ -914,6 +911,8 @@ const acceptEstimate: OperationDefinition = {
         throw new DrawsRefusal('estimate_revision_changed', undefined, { serverRevision: job.revision });
       }
       const { pricing, costPlusIds } = acceptancePricing(input, existing?.book);
+      const previousBook: AcceptedPacketBook | null = existing?.book ?? null;
+      const previousPacket = readAcceptedEstimatePacket(previousBook, job.revision);
       const { prices, ...proposed } = bookFromEstimate(job, (input.contingencyCents as number | null | undefined) ?? null, pricing, costPlusIds);
       const previous = lock.acceptedRevision === null ? null : operationContext.store.readRevision(jobId, lock.acceptedRevision);
       const previousNames = new Map(previous?.snapshot.draft?.lines.map((line) => [line.lineId, line.name]) ??
@@ -925,16 +924,15 @@ const acceptEstimate: OperationDefinition = {
       const book = existing ? mergeAcceptedBook(existing, proposed, previousNames, prices, priorPrices) : proposed;
       const acceptedAt = request.meta.at;
       const acceptance = { kind: 'accepted' as const, estimateRevision: job.revision, actor: context.actor, at: acceptedAt };
-      const previousBook: AcceptedPacketBook | null = existing?.book ?? null;
-      const previousPacket = readAcceptedEstimatePacket(previousBook, job.revision);
       const acceptedPackets = previousBook?.acceptedPackets ?? [];
       const billing = billingStoreFor(operationContext.store);
       if (billing.wording.read(acceptedAt).papers['contract.terms']?.sample) {
         throw new DrawsRefusal('wording_is_sample', 'Wording for contract.terms is sample wording and cannot be accepted.', { paper: 'contract.terms' });
       }
       const settings = billing.read().settings;
-      // An audit-only reacceptance keeps the original paper, including the date printed in its wording.
-      const unchanged = previousPacket && freezeAcceptedEstimatePacket(job, book, settings, previousPacket.acceptedAt).digest === previousPacket.packet.digest;
+      // A same-revision reacceptance can upgrade the live Draw book and keep its original signed paper.
+      const unchanged = previousPacket?.packet.schema === 'estimate-packet/v1' ||
+        (previousPacket && freezeAcceptedEstimatePacket(job, book, settings, previousPacket.acceptedAt).digest === previousPacket.packet.digest);
       const next: AcceptedPacketBook = {
         ...book,
         estimateHistory: [...lock.history, acceptance],

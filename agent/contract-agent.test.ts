@@ -103,10 +103,10 @@ test('the CLI and MCP share contract standing, signing identity, copies and void
     refuses(await mcp('contract.record_signed', { jobId, baseRevision: 1, requestId: 'too-early', signedBy, signedOn }), 'estimate_not_accepted');
     const started = ok(await mcp('estimate.start', { jobId, baseRevision: 1, requestId: 'start' }));
     const quantity = ok(await cli('estimate.set_quantity', { jobId, baseRevision: started.revision, requestId: 'price', lineId: 'exterior-doors', quantity: 3 }));
-    const priced = ok(await cli('estimate.set_tax_rate', { jobId, baseRevision: quantity.revision, requestId: 'rate', taxRateBps: 0 }));
     const accept = async (estimateRevision: number, requestId: string) => {
       revision = ok(await mcp('estimate.accept', { jobId, requestId, estimateRevision })).revision;
     };
+    const priced = ok(await cli('estimate.set_tax_rate', { jobId, baseRevision: quantity.revision, requestId: 'rate', taxRateBps: 825 }));
     await accept(priced.revision, 'accept');
     const accepted = await read(mcp, 'not_signed');
     assert.equal(accepted.acceptedRevision, priced.revision);
@@ -132,6 +132,7 @@ test('the CLI and MCP share contract standing, signing identity, copies and void
       const face = await billing.readInvoice(invoice.invoiceId);
       assert.ok(face.ok);
       assert.equal(face.value.face.totalCents, 11000);
+      assert.deepEqual([face.value.face.subtotalCents, face.value.face.taxCents], [10_162, 838]);
       const packet = ok<{ data: DrawPacketSnapshot }>(await callDrawsOperation('draws.reprint_packet', { jobId, drawId }, appFetch));
       return [createHash('sha256').update(JSON.stringify(draw)).digest('hex'), face.value.digest, packet.data.digest];
     };

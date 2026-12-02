@@ -1,4 +1,4 @@
-import { estimateTaxRows, formatCents } from '../estimate/model';
+import { formatCents, formatMarkup } from '../estimate/model';
 import { contractorChargeLabel, packetAmountLabels, type Packet } from '../jobs/packet';
 
 export function PacketBusiness({ business }: { business: Packet['business'] }) {
@@ -15,7 +15,10 @@ export function PacketBusiness({ business }: { business: Packet['business'] }) {
 
 export function ProposalPaper({ packet }: { packet: Packet }) {
   // Earlier pins can still be opened offline. Their pricing and incomplete lines are usable.
-  const content = packet.schema === 'estimate-packet/v1' ? packet : null;
+  const content = packet.schema === 'estimate-packet/v1' || packet.schema === 'estimate-packet/v2' ? packet : null;
+  const historicalTax = packet.schema === 'estimate-packet/v1' ? packet.tax : undefined;
+  const historicalRate = packet.taxRateBps;
+  const partial = historicalTax?.partial ? ' (partial)' : '';
   const schedule = content?.schedule;
   const predecessorNames = new Map(schedule?.phases.flatMap((phase) => phase.tasks.map((task) => [task.taskId, task.name] as const)));
   return (
@@ -51,7 +54,7 @@ export function ProposalPaper({ packet }: { packet: Packet }) {
                   </td>
                   <td data-label="Quantity" data-quantity={line.quantity ?? 'unknown'}>{line.quantity == null ? 'Unknown' : `${line.quantity} ${line.unit}`}</td>
                   <td data-label="Responsibility">{line.responsibility ?? 'Contractor'}</td>
-                  <td data-label="Amount">{formatCents(line.chargeCents)}</td>
+                  <td data-label="Amount">{formatCents(line.totalCents ?? line.chargeCents)}</td>
                 </tr>
               ))}
             </tbody>
@@ -61,12 +64,16 @@ export function ProposalPaper({ packet }: { packet: Packet }) {
           <strong>{packetAmountLabels(packet).charge}</strong>
           <strong data-contractor-charge={packet.contractorChargeCents ?? 'unknown'}>{contractorChargeLabel(packet.contractorChargeCents)}</strong>
         </div>
-        {packet.tax && estimateTaxRows(packet.taxRateBps ?? null, packet.tax).map(({ key, label, cents }) => (
-          <div className="packet-total" key={key} data-proposal-tax={key}>
-            <strong>{label}</strong><strong>{formatCents(cents)}</strong>
+        {historicalTax && historicalRate != null && <>
+          <div className="packet-total" data-proposal-tax="tax">
+            <strong>Tax {formatMarkup(historicalRate)} on {formatCents(historicalTax.taxableCents)}{partial}</strong>
+            <strong>{formatCents(historicalTax.taxCents)}</strong>
           </div>
-        ))}
-        {packet.digest && !packet.tax && <p className="packet-tax">Tax not applied</p>}
+          <div className="packet-total" data-proposal-tax="total-with-tax">
+            <strong>Total with tax{partial}</strong><strong>{formatCents(historicalTax.totalWithTaxCents)}</strong>
+          </div>
+        </>}
+        {packet.schema !== 'estimate-packet/v2' && packet.digest && !historicalTax && <p className="packet-tax">Tax not applied</p>}
       </section>
       {content && content.ownerPaid.length > 0 && (
         <section>

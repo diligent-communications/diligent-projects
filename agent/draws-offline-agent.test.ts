@@ -90,13 +90,13 @@ test('Draws offline run persists, replays as a person and resolves competing CLI
   await cli('job.create', { customerName: 'Synthetic Customer', siteLabel: 'Synthetic Job Site' });
   const started = await cli('estimate.start', { baseRevision: 1, requestId: requestId() });
   const priced = await cli('estimate.set_quantity', { baseRevision: started.revision, requestId: requestId(), lineId: doors, quantity: 3 });
-  const taxed = await cli('estimate.set_tax_rate', { baseRevision: priced.revision, requestId: requestId(), taxRateBps: 0 });
-  const accepted = await cli('estimate.accept', { requestId: requestId(), estimateRevision: taxed.revision, contingencyCents: 50_000 });
+  const rated = await cli('estimate.set_tax_rate', { baseRevision: priced.revision, requestId: requestId(), taxRateBps: 825 });
+  const accepted = await cli('estimate.accept', { requestId: requestId(), estimateRevision: rated.revision, contingencyCents: 50_000 });
   await cli('contract.record_signed', { baseRevision: accepted.revision, requestId: requestId(), signedBy: 'Synthetic Customer', signedOn: '2020-01-01' });
   const standing = await readDrawsStanding(jobId, appFetch, storage);
   assert.equal(standing.kind, 'accepted');
   assert.equal(standing.source, 'server');
-  assert.deepEqual(standing.state.book.lines.map(({ approvedCents }) => approvedCents), [22_000, 0, 148_500]);
+  assert.deepEqual(standing.state.book.lines.map(({ approvedCents }) => approvedCents), [23_815, 0, 160_751]);
   assert.equal(standing.state.book.contingency.fundedCents, 50_000);
 
   const load = () => {
@@ -132,8 +132,8 @@ test('Draws offline run persists, replays as a person and resolves competing CLI
   enqueueEdit({ type: 'set_line_note', drawId: first, lineId: doors, note: 'Synthetic first note' });
   addCharge(first, 12_000);
   const totals = drawTotals(shownBook(local), first);
-  assert.equal(entryCents(findDraw(shownBook(local), first), 'materials'), 11_000);
-  assert.deepEqual([totals.subtotalCents, totals.taxCents, totals.customerChargeCents], [97_250, 0, 97_250]);
+  assert.equal(entryCents(findDraw(shownBook(local), first), 'materials'), 11_908);
+  assert.deepEqual([totals.subtotalCents, totals.taxCents, totals.customerChargeCents], [90_676, 7_482, 98_158]);
   assert.equal((await readDraft(first)).data.totals.subtotalCents, 0);
   storage = createDrawsDraftStorage(backing);
   const reopened = await readDrawsStanding(jobId, appFetch, storage);
@@ -195,7 +195,7 @@ test('Draws offline run persists, replays as a person and resolves competing CLI
   enqueueEdit({ type: 'create_draft', drawId: second });
   assert.equal(await step(), 'sent');
   connected = false;
-  enqueueEdit(amount(second, 80_000));
+  enqueueEdit(amount(second, 90_000));
   await write('issue_draw', { drawId: first });
   connected = true;
   assert.equal(await step(), 'checked');
@@ -206,10 +206,10 @@ test('Draws offline run persists, replays as a person and resolves competing CLI
   assert.equal(billed((await saved()).book, first), 80_000);
   assert.ok(local.refusal);
   access.set(dropEdit(local, local.refusal.requestId));
-  refusedLocally(amount(second, 68_501), 'line_ceiling_exceeded');
-  enqueueEdit(amount(second, 68_500));
+  refusedLocally(amount(second, 80_752), 'line_ceiling_exceeded');
+  enqueueEdit(amount(second, 80_751));
   assert.equal(await step(), 'sent');
-  assert.equal(billed((await saved()).book, second), 68_500);
+  assert.equal(billed((await saved()).book, second), 80_751);
 
   enqueueEdit({ type: 'create_draft', drawId: third });
   assert.equal(await step(), 'sent');
@@ -254,7 +254,7 @@ test('Draws offline run persists, replays as a person and resolves competing CLI
   enqueueEdit(note);
   enqueueEdit({ type: 'bill_remainder', drawId: second, lineId: doors });
   const visible = drawHelperRow(shownBook(local), second, doors);
-  assert.deepEqual([visible.note, visible.actualDrawCents, visible.percentCompleteBps], ['Device note', 68_500, 10000]);
+  assert.deepEqual([visible.note, visible.actualDrawCents, visible.percentCompleteBps], ['Device note', 80_751, 10000]);
   assert.equal(await step(), 'unknown');
   connected = true;
   const noteSend = nextSend(local)!;

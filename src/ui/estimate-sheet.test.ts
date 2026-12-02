@@ -49,13 +49,13 @@ test('Estimate sheet: a dark band per category, its items and the open items’ 
   assert.equal(lineIdOfKey(lineKey('carpet')), 'carpet');
   assert.equal(lineIdOfKey('band:flooring'), null);
   assert.equal(lineIdOfKey('total'), null);
-  assert.deepEqual(sheet.flatMap((row) => row.kind === 'category' ? [[`${row.code} — ${row.name}`, row.chargeCents]] : []),
+  assert.deepEqual(sheet.flatMap((row) => row.kind === 'category' ? [[`${row.code} — ${row.name}`, row.totalCents]] : []),
     [['0600 — Rough carpentry', 22_000], ['0900 — Flooring', 0]]);
   assert.equal(estimatePhoneValue(sheet.find((row) => row.kind === 'item')!), 'charge');
   assert.equal(estimatePhoneValue(sheet.find((row) => row.kind === 'line')!), 'quantity');
 });
 
-test('tax rows and item ticks are derived from the same draft as estimate.read', () => {
+test('inclusive totals and item ticks are derived from the same draft as estimate.read', () => {
   const starter = deriveDraft(template, 'SYN-TAX-SHEET');
   const priced = applyEstimateEdit(starter, { kind: 'taxRate', value: 840 });
   const open = new Set(['flooring-and-doors']);
@@ -72,14 +72,22 @@ test('tax rows and item ticks are derived from the same draft as estimate.read',
   ]);
   const unticked = applyEstimateEdit(mixed, { kind: 'taxable', ids: ['carpet', 'exterior-doors'], value: false });
   assert.equal(ticks(unticked), 0);
-  assert.deepEqual(sheet(mixed).filter((row) => row.kind === 'total' || row.kind === 'tax').map(({ key, label, chargeCents }) => [key, label, chargeCents]), [
-    ['total', 'Partial estimate total (1 incomplete line)', 22_000],
-    ['tax', 'Tax 8.4% on $220.00 (partial)', 1848],
-    ['total-with-tax', 'Total with tax (partial)', 23_848],
-  ]);
+  const total = (draft: EstimateDraft) => {
+    const result = sheet(draft).filter((row) => row.className === 'row-total');
+    assert.deepEqual(result.map((row) => row.key), ['total']);
+    const row = result[0]!;
+    assert.equal(row.kind, 'total');
+    if (row.kind !== 'total') throw new Error('missing total');
+    assert.equal(estimatePhoneValue(row), 'charge');
+    return row;
+  };
+  const mixedTotal = total(mixed);
+  assert.deepEqual([mixedTotal.label, mixedTotal.afterMarkupCents, mixedTotal.taxCents, mixedTotal.totalCents],
+    ['Partial estimate total (1 incomplete line)', 22_000, 1848, 23_848]);
   const zero = applyEstimateEdit(mixed, { kind: 'taxRate', value: 0 });
-  assert.deepEqual(sheet(zero).filter((row) => row.kind === 'tax').map((row) => [estimatePhoneValue(row), row.chargeCents]), [['charge', 0], ['charge', 22_000]]);
-  assert.ok(!sheet(applyEstimateEdit(zero, { kind: 'taxRate', value: null })).some((row) => row.kind === 'tax'));
+  assert.deepEqual([total(zero).taxCents, total(zero).totalCents], [0, 22_000]);
+  const unset = total(applyEstimateEdit(zero, { kind: 'taxRate', value: null }));
+  assert.deepEqual([unset.taxCents, unset.totalCents], [0, 22_000]);
 });
 
 test('the Tax column joins a kept view directly after Markup', () => {
@@ -98,7 +106,7 @@ test('Estimate sheet: the totals row is the model total; cost sums the lines tha
   const partial = estimateSheetRows(estimateRows(template, draft), draft).find((row) => row.key === 'total')!;
   assert.equal(partial.kind, 'total');
   if (partial.kind !== 'total') return;
-  assert.equal(partial.chargeCents, 22_000);
+  assert.equal(partial.totalCents, 22_000);
   assert.equal(partial.costCents, 20_000);
   assert.equal(partial.markupCents, 2_000);
   assert.equal(partial.complete, false);
@@ -110,8 +118,8 @@ test('Estimate sheet: the totals row is the model total; cost sums the lines tha
   assert.ok(total.kind === 'total');
   if (total.kind !== 'total') return;
   // Doors 2 × $450.00 = $900.00 cost, plus 10% = $990.00 charge.
-  assert.deepEqual([total.costCents, total.chargeCents, total.complete, total.label], [110_000, 121_000, true, 'Estimate total']);
-  assert.equal(total.chargeCents, estimateTotalLabel(rows).cents, 'the same figure estimate.read gives agents');
+  assert.deepEqual([total.costCents, total.totalCents, total.complete, total.label], [110_000, 121_000, true, 'Estimate total']);
+  assert.equal(total.totalCents, estimateTotalLabel(rows).amounts.totalCents, 'the same figure estimate.read gives agents');
 
   const none = setQuantity(setQuantity(setQuantity(draft, 'materials', null), 'carpet', null), 'exterior-doors', null);
   assert.equal(estimateCostTotal(estimateRows(template, none)), null);
@@ -131,7 +139,7 @@ test('Estimate sheet: the manual line and its item are tinted red, and the manua
   assert.deepEqual(sheet.filter((row) => row.className.includes('tone-')).map((row) => row.key), ['item:framing', 'line:materials']);
   const total = sheet.find((row) => row.key === 'total')!;
   assert.ok(total.kind === 'total');
-  if (total.kind === 'total') assert.deepEqual([total.costCents, total.chargeCents], [15_000, 16_500]);
+  if (total.kind === 'total') assert.deepEqual([total.costCents, total.totalCents], [15_000, 16_500]);
 });
 
 test('Estimate sheet: the columns fit at 1280 px without the helper and at 1440 and 1920 px beside it', () => {
@@ -171,20 +179,20 @@ test('Estimate items require a price, and count a deliberate zero or manual cost
   const pending = flooring(draft);
   assert.equal(pending.pricePending, true);
   assert.equal(pending.helperLabel, 'Needs a quantity');
-  assert.deepEqual([pending.costCents, pending.markupCents, pending.chargeCents], [null, null, null]);
+  assert.deepEqual([pending.costCents, pending.markupCents, pending.totalCents], [null, null, 0]);
 
   const manual = flooring(setManualCost(draft, 'exterior-doors', 35_005));
   assert.equal(manual.pricePending, false);
   assert.equal(manual.helperLabel, '1 manual');
-  assert.deepEqual([manual.lineCount, manual.costCents, manual.markupCents, manual.chargeCents], [2, 35_005, 3_501, 38_506]);
+  assert.deepEqual([manual.lineCount, manual.costCents, manual.markupCents, manual.totalCents], [2, 35_005, 3_501, 38_506]);
   const zero = flooring(setManualCost(draft, 'exterior-doors', 0));
   assert.equal(zero.pricePending, false);
-  assert.deepEqual([zero.costCents, zero.markupCents, zero.chargeCents], [0, 0, 0]);
+  assert.deepEqual([zero.costCents, zero.markupCents, zero.totalCents], [0, 0, 0]);
 
   const unpriced = setQuantity(draft, 'carpet', null);
   const band = estimateSheetRows(estimateRows(template, unpriced), unpriced).find((row) => row.key === 'band:flooring');
   assert.ok(band?.kind === 'category');
-  assert.equal(band.chargeCents, null);
+  assert.equal(band.totalCents, null);
 });
 
 test('Close all leaves only items with pending or refused quantity text open', () => {
@@ -302,9 +310,10 @@ test('catalog mutations and the Estimate sheet result save the same draft and to
       assert.ok(read.ok);
       const rows = estimateSheetRows(estimateRows(template, draft), draft);
       const items = rows.filter((row) => row.kind === 'item');
-      const figures = (entries: typeof items) => Object.fromEntries(entries.map(({ itemId, costCents, markupCents, chargeCents }) =>
-        [itemId, [costCents, markupCents, chargeCents]]));
-      assert.deepEqual(figures(items), figures((read.result as { items: typeof items }).items));
+      const figures = (entries: typeof items) => Object.fromEntries(entries.map(({ itemId, costCents, markupCents, totalCents }) =>
+        [itemId, [costCents, markupCents, totalCents]]));
+      const fromRead = (read.result as { items: (Omit<(typeof items)[number], 'totalCents'> & { amounts: { totalCents: number | null } })[] }).items;
+      assert.deepEqual(figures(items), figures(fromRead.map((item) => ({ ...item, totalCents: item.amounts.totalCents }))));
     }
   } finally {
     rmSync(directory, { recursive: true, force: true });
@@ -353,15 +362,16 @@ test('The sheet and estimate.read agree on saved item figures, including a flat 
       const rows = estimateRows(template, savedDraft);
       const sheet = estimateSheetRows(rows, savedDraft);
       const items = sheet.filter((row) => row.kind === 'item');
-      const figures = ({ itemId, code, name, costCents, markupCents, chargeCents }: {
-        itemId: string; code: string; name: string; costCents: number | null; markupCents: number | null; chargeCents: number | null;
-      }) => ({ itemId, code, name, costCents, markupCents, chargeCents });
-      assert.deepEqual(items.map(figures), (read.result as { items: (typeof items)[number][] }).items.map(figures));
-      assert.equal(sheet.find((row) => row.kind === 'total')?.chargeCents, estimateTotalLabel(rows).cents);
+      const figures = ({ itemId, code, name, costCents, markupCents, totalCents }: {
+        itemId: string; code: string; name: string; costCents: number | null; markupCents: number | null; totalCents: number | null;
+      }) => ({ itemId, code, name, costCents, markupCents, totalCents });
+      const fromRead = (read.result as { items: (Omit<(typeof items)[number], 'totalCents'> & { amounts: { totalCents: number | null } })[] }).items;
+      assert.deepEqual(items.map(figures), fromRead.map((item) => figures({ ...item, totalCents: item.amounts.totalCents })));
+      assert.equal(sheet.find((row) => row.kind === 'total')?.totalCents, estimateTotalLabel(rows).amounts.totalCents);
       if (jobId === flat.jobId) {
         assert.deepEqual(items.map(({ itemId, code, lineCount }) => [itemId, code, lineCount]),
           [['materials', '', 1], ['carpet', '', 1], ['exterior-doors', '', 1]]);
-        assert.deepEqual(items.map(({ chargeCents }) => chargeCents), [16_500, 0, null]);
+        assert.deepEqual(items.map(({ totalCents }) => totalCents), [16_500, 0, null]);
       }
       assert.deepEqual(readFileSync(jobsFile), before);
     }
@@ -405,7 +415,7 @@ test('Proposal adds, edits and removes by list and ID, keeps exact cents and nev
   assert.deepEqual(sheet.filter((row) => row.kind === 'proposal-row').map((row) => row.key),
     ['proposal:row:owner_paid:permit', 'proposal:row:exclusions:permit', 'proposal:row:exclusions:landscaping']);
   const total = sheet.find((row) => row.kind === 'total');
-  assert.equal(total?.chargeCents, 170_500);
+  assert.equal(total?.totalCents, 170_500);
   const removal = { kind: 'remove', list: 'exclusions', id: 'permit' } as const;
   assert.equal(editProposalRow(final, true, removal), final);
   assert.equal(editProposalRow(final, true, { kind: 'put', list: 'exclusions', id: 'permit', field: { text: 'Change', amount: '0' } }), final);

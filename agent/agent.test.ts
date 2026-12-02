@@ -155,7 +155,7 @@ async function syntheticJob(call: Call, jobId: string, label: string, attach: (i
   const incomplete = ok(await run('estimate.read', { jobId }));
   assert.deepEqual((incomplete.items as Array<{ itemId: string }>).find((item) => item.itemId === 'flooring-and-doors'), {
     itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors',
-    lineIds: ['carpet', 'exterior-doors'], costCents: null, markupCents: null, chargeCents: null, incompleteCount: 1, overriddenCount: 0, taxableLineCount: 2,
+    lineIds: ['carpet', 'exterior-doors'], costCents: null, markupCents: null, chargeCents: null, incompleteCount: 1, overriddenCount: 0, taxableLineCount: 2, amounts: { afterMarkupCents: 0, taxCents: 0, totalCents: 0 },
   });
   assert.equal((incomplete.categories as Array<{ categoryId: string; chargeCents: number }>).find((category) => category.categoryId === 'flooring')?.chargeCents, 0);
   ok(await run('estimate.set_quantity', { jobId, baseRevision: 4, requestId: `${jobId}-doors`, lineId: 'exterior-doors', quantity: 2 }));
@@ -165,6 +165,7 @@ async function syntheticJob(call: Call, jobId: string, label: string, attach: (i
   assert.deepEqual((estimate.items as Array<{ itemId: string }>).find((item) => item.itemId === 'flooring-and-doors'), {
     itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors',
     lineIds: ['carpet', 'exterior-doors'], costCents: 90000, markupCents: 9000, chargeCents: 99000, incompleteCount: 0, overriddenCount: 0, taxableLineCount: 2,
+    amounts: { afterMarkupCents: 99000, taxCents: 0, totalCents: 99000 },
   });
   assert.equal((estimate.categories as Array<{ categoryId: string; chargeCents: number }>).find((category) => category.categoryId === 'flooring')?.chargeCents, 99000);
   ok(await run('estimate.set_manual_cost', { jobId, baseRevision: 5, requestId: `${jobId}-manual`, lineId: 'materials', manualCostCents: 25000 }));
@@ -265,7 +266,7 @@ async function syntheticProposal(call: Call, api: string, jobId: string, used: S
   assert.equal(saved.packet?.contractorChargeCents, initial.packet?.contractorChargeCents);
   const preview = ok(await call('preview.read', { jobId, revision: baseRevision }));
   assert.deepEqual(preview.packet, saved.packet);
-  assert.equal(saved.packet?.schema, 'estimate-packet/v1');
+  assert.equal(saved.packet?.schema, 'estimate-packet/v2');
   assert.equal(saved.packet?.contractorChargeCents, 132000);
   assert.equal(saved.packet?.ownerPaidKnownCents, 50000);
   assert.equal(saved.packet?.ownerPaidUnknownCount, 1);
@@ -333,8 +334,11 @@ async function syntheticEstimateEdits(call: Call, api: string, jobId: string, la
   assert.equal(app.packet?.lines.find(({ id }) => id === 'sample')?.taxable, false, 'put_line preserves an explicitly unticked line');
   assert.equal(app.packet?.lines.find(({ id }) => id === 'materials')?.taxable, false);
   assert.equal(app.packet?.taxRateBps, 840);
-  assert.deepEqual(app.packet?.tax, { taxableCents: 99_000, taxCents: 8_316, totalWithTaxCents: 151_816, partial: false });
-  assert.deepEqual(app.packet?.tax, estimate.tax);
+  assert.deepEqual(app.packet?.amounts, { costCents: 130_000, afterMarkupCents: 143_500, taxCents: 8_316, totalCents: 151_816 });
+  assert.deepEqual(app.packet?.amounts, estimate.amounts);
+  const doors = app.packet?.lines.find(({ id }) => id === 'exterior-doors');
+  assert.deepEqual([doors?.chargeCents, doors?.taxCents, doors?.totalCents], [99_000, 8_316, 107_316]);
+  assert.equal((estimate.total as { incompleteCount: number }).incompleteCount, 0);
 }
 
 test('an agent runs the synthetic Estimate job through the CLI, and its preview is the app\'s', async () => {

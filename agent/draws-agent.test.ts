@@ -118,7 +118,7 @@ function refusedWith(answer: OperationAnswer, code: string) {
   if (!answer.ok) assert.equal(answer.error.code, code);
 }
 
-type EstimateRow = { kind: string; lineId: string; projection: { quantityStatus: string; chargeBeforeTaxCents: number | null } };
+type EstimateRow = { kind: string; lineId: string; projection: { quantityStatus: string; chargeBeforeTaxCents: number | null; totalCents: number | null } };
 
 /** The scenario both agent routes run. Returns the issued packet as the agent reads it back. */
 async function agentBillsADraw(call: Call, jobId: string, label: string) {
@@ -131,8 +131,8 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
     if (row.kind !== 'line' || row.projection.quantityStatus !== 'missing') continue;
     revision = ok(await call('estimate.set_quantity', { jobId, baseRevision: revision, requestId: `${jobId}-q-${row.lineId}`, lineId: row.lineId, quantity: 10 })).revision;
   }
+  revision = ok(await call('estimate.set_tax_rate', { jobId, baseRevision: revision, requestId: `${jobId}-tax-rate`, taxRateBps: 825 })).revision;
   const priced = (ok(await call('estimate.read', { jobId })).rows as EstimateRow[]).filter((row) => row.kind === 'line');
-  revision = ok(await call('estimate.set_tax_rate', { jobId, baseRevision: revision, requestId: `${jobId}-rate`, taxRateBps: 0 })).revision;
   const acceptedEstimateRevision = revision;
   assert.ok(priced.every((row) => row.projection.chargeBeforeTaxCents !== null), 'every line is priced');
 
@@ -145,7 +145,8 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
   assert.equal(accepted.revision, 1);
   assert.deepEqual((accepted.history as { actor: unknown }).actor, { kind: 'agent', label });
   const book = accepted.book as DrawBook;
-  assert.deepEqual(book.lines.map((line) => [line.lineId, line.approvedCents]), priced.map((row) => [row.lineId, row.projection.chargeBeforeTaxCents]));
+  assert.equal(book.amountsIncludeTax, true);
+  assert.deepEqual(book.lines.map((line) => [line.lineId, line.approvedCents]), priced.map((row) => [row.lineId, row.projection.totalCents]));
   const readBook = (ok(await call('draws.get_book', { jobId })).data as { book: DrawBook }).book;
   assert.deepEqual(readBook.categories[0], { categoryId: 'rough-carpentry', name: 'Rough carpentry', code: '0600' });
   assert.deepEqual(readBook.lines.map(({ lineId, itemId, itemCode, itemName, costCode }) => [lineId, itemId, itemCode, itemName, costCode]), [
@@ -407,14 +408,15 @@ async function agentBillsChangeOrders(call: Call, jobId: string, appFetch: typeo
   const app = await readDrawsStanding(jobId, appFetch);
   assert.equal(app.kind, 'accepted');
   assert.deepEqual(app.state.book.changeOrders?.map((order) => [order.number, order.status]), [[1, 'approved'], [2, 'void']]);
-  assert.equal(app.state.book.draws.find((draw) => draw.drawId === 'co-draw-2')?.issue?.snapshot.totals.subtotalCents, 4000);
+  const totals = app.state.book.draws.find((draw) => draw.drawId === 'co-draw-2')?.issue?.snapshot.totals;
+  assert.deepEqual([totals?.subtotalCents, totals?.taxCents, totals?.customerChargeCents], [3695, 305, 4000]);
 }
 
 async function agentBillsCostPlus(call: Call, jobId: string, appFetch: typeof fetch, wholeJob: boolean) {
   ok(await call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '10 Synthetic Way' }));
   const started = ok(await call('estimate.start', { jobId, baseRevision: 1, requestId: 'start' }));
-  ok(await call('estimate.set_quantity', { jobId, baseRevision: started.revision, requestId: 'quantity', lineId: 'exterior-doors', quantity: 10 }));
-  ok(await call('estimate.set_tax_rate', { jobId, baseRevision: started.revision + 1, requestId: 'rate', taxRateBps: 0 }));
+  const priced = ok(await call('estimate.set_quantity', { jobId, baseRevision: started.revision, requestId: 'quantity', lineId: 'exterior-doors', quantity: 10 }));
+  ok(await call('estimate.set_tax_rate', { jobId, baseRevision: priced.revision, requestId: 'estimate-tax', taxRateBps: 0 }));
   const terms = wholeJob ? { pricing: 'cost_plus' } : { costPlus: { lineIds: ['materials'] } };
   const accepted = ok(await call('estimate.accept', { jobId, requestId: 'accept', contingencyCents: 500, ...terms }));
   const book = accepted.book as DrawBook;
@@ -577,6 +579,7 @@ test('the local API takes an 8 MB vendor bill file on the operations route', asy
     for (const row of ok(await call('estimate.read', { jobId })).rows as EstimateRow[]) {
       if (row.kind === 'line' && row.projection.quantityStatus === 'missing') revision = ok(await call('estimate.set_quantity', { jobId, baseRevision: revision, requestId: `q-${row.lineId}`, lineId: row.lineId, quantity: 1 })).revision;
     }
+    ok(await call('estimate.set_tax_rate', { jobId, baseRevision: revision, requestId: 'estimate-tax', taxRateBps: 0 }));
     ok(await call('estimate.accept', { jobId, requestId: 'accept' }));
     const bytes = Buffer.alloc(8 * 1024 * 1024, 7);
     const stored = ok(await call('draws.register_bill', {
@@ -621,7 +624,7 @@ test('CLI and MCP close out a mixed job, freeze both waivers, and reopen the Fin
     ok(await app('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '10 Synthetic Way' }));
     ok(await app('estimate.start', { jobId, baseRevision: 1, requestId: 'start' }));
     ok(await app('estimate.set_quantity', { jobId, baseRevision: 2, requestId: 'quantity', lineId: 'exterior-doors', quantity: 10 }));
-    ok(await app('estimate.set_tax_rate', { jobId, baseRevision: 3, requestId: 'rate', taxRateBps: 0 }));
+    ok(await app('estimate.set_tax_rate', { jobId, baseRevision: 3, requestId: 'estimate-tax', taxRateBps: 0 }));
     let revision = ok(await cli('estimate.accept', { jobId, requestId: 'accept', contingencyCents: 50_000, costPlus: { lineIds: ['materials'] } })).revision;
     revision = ok(await mcp('contract.record_signed', { jobId, baseRevision: revision, requestId: 'sign', signedBy: 'Synthetic Customer', signedOn: '2020-01-01' })).revision;
     const settings = await app('billing.get_settings', {});

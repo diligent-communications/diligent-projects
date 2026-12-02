@@ -416,7 +416,7 @@ test('the full run: standalone and Draw invoices across the app transport, the r
       if (row.kind !== 'line' || row.projection.quantityStatus !== 'missing') continue;
       jobRevision = ok(await mcp('estimate.set_quantity', { jobId, baseRevision: jobRevision, requestId: `run-q-${row.lineId}`, lineId: row.lineId, quantity: 10 })).revision;
     }
-    ok(await cli('estimate.set_tax_rate', { jobId, baseRevision: jobRevision, requestId: 'run-rate', taxRateBps: 0 }));
+    jobRevision = ok(await mcp('estimate.set_tax_rate', { jobId, baseRevision: jobRevision, requestId: 'run-estimate-tax', taxRateBps: 825 })).revision;
     ok(await cli('estimate.accept', { jobId, requestId: 'run-accept', contingencyCents: 500_000 }));
     const hooks = drawsScreenHooks(jobId, appFetch);
     const billingReads = drawsBillingReads(jobId, appFetch);
@@ -444,6 +444,7 @@ test('the full run: standalone and Draw invoices across the app transport, the r
     const packet = afterIssue.state.book.draws.find((item) => item.drawId === 'draw-1')!.issue!.snapshot;
     assert.deepEqual(drawFace.face.packet, packet, 'the frozen packet is embedded');
     assert.deepEqual([drawFace.face.subtotalCents, drawFace.face.taxCents, drawFace.face.totalCents], [packet.totals.subtotalCents, packet.totals.taxCents, packet.totals.customerChargeCents]);
+    assert.deepEqual([drawFace.face.subtotalCents, drawFace.face.taxCents, drawFace.face.totalCents], [110_855, 9_145, 120_000]);
     assert.equal(drawFace.face.billTo.name, 'Renamed Synthetic Customer');
     assert.equal(drawFace.face.drawNumber, 1);
     assert.deepEqual(drawFace.face.waiver, {
@@ -685,7 +686,7 @@ test('CLI and MCP share the app’s Draw suggestion, bill preflight, invoice sea
     };
     await write('estimate.start', 'start', {});
     await write('estimate.set_quantity', 'doors', { lineId: 'exterior-doors', quantity: 1 });
-    await write('estimate.set_tax_rate', 'tax', { taxRateBps: 0 });
+    await write('estimate.set_tax_rate', 'estimate-tax', { taxRateBps: 0 });
     revision = ok(await personRead('estimate.accept', {
       jobId, requestId: 'accept', estimateRevision: revision, contingencyCents: 0, pricing: route === 'mcp' ? 'cost_plus' : 'fixed_price',
     })).revision;

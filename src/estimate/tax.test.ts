@@ -1,19 +1,33 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { deriveDraft, estimateRows, estimateTax, estimateTaxFromRows, putLine, setEstimateTaxRate, setEstimateTaxable } from './model.ts';
+import { deriveDraft, estimateRows, estimateTotalLabel, projectLine, putLine, roundEstimateTaxCents, setEstimateTaxRate, setEstimateTaxable } from './model.ts';
 import { starterTemplate } from './templates.ts';
 
-const taxable = (chargeCents: number | null) => ({ taxable: true, chargeCents });
-
-test('estimate tax rounds half up once on the sum of taxable charges, in whole cents', () => {
-  assert.deepEqual(estimateTax(840, [taxable(552_152)]), { taxableCents: 552_152, taxCents: 46_381, totalWithTaxCents: 598_533, partial: false });
-  assert.deepEqual(estimateTax(825, [taxable(1010), taxable(1010)]), { taxableCents: 2020, taxCents: 167, totalWithTaxCents: 2187, partial: false });
-  assert.deepEqual(estimateTax(200, [taxable(25)]), { taxableCents: 25, taxCents: 1, totalWithTaxCents: 26, partial: false });
-  assert.deepEqual(estimateTax(10_000, [{ taxable: false, chargeCents: 25 }]), { taxableCents: 0, taxCents: 0, totalWithTaxCents: 25, partial: false });
-  assert.deepEqual(estimateTax(0, [taxable(25)]), { taxableCents: 25, taxCents: 0, totalWithTaxCents: 25, partial: false });
-  assert.deepEqual(estimateTax(null, [taxable(25)]), { taxableCents: 25, taxCents: null, totalWithTaxCents: null, partial: false });
-  assert.deepEqual(estimateTax(200, [taxable(25), taxable(null)]), { taxableCents: 25, taxCents: 1, totalWithTaxCents: 26, partial: true });
-  assert.deepEqual(estimateTax(200, [taxable(null)]), { taxableCents: 0, taxCents: 0, totalWithTaxCents: null, partial: true });
+test('estimate tax rounds halves away from zero on each line in whole cents', () => {
+  const draft = deriveDraft(starterTemplate, 'SYN-ROUND-TAX');
+  const base = { ...draft.lines[0]!, quantityThousandths: 1000, markupBps: 0 };
+  const first = { ...base, unitCostCents: 1010 };
+  const second = { ...first, lineId: 'second' };
+  const sum = (rate: number | null, lines: typeof draft.lines) =>
+    estimateTotalLabel(estimateRows(starterTemplate, { ...draft, taxRateBps: rate, lines }));
+  const mixed = sum(825, [first, second]);
+  assert.equal(projectLine(first, 0, 825).taxCents, 83);
+  assert.equal(projectLine(second, 0, 825).taxCents, 83);
+  assert.deepEqual(mixed.amounts, { costCents: 2020, afterMarkupCents: 2020, taxCents: 166, totalCents: 2186 });
+  assert.equal(roundEstimateTaxCents(552_152, 840), 46_381);
+  assert.equal(roundEstimateTaxCents(25, 200), 1);
+  assert.equal(roundEstimateTaxCents(-25, 200), -1);
+  assert.equal(roundEstimateTaxCents(-24, 200), 0);
+  assert.equal(projectLine({ ...first, taxable: false }, 0, 10_000).taxCents, 0);
+  assert.equal(projectLine(first, 0, 0).totalCents, 1010);
+  assert.equal(projectLine(first, 0, null).totalCents, 1010);
+  const missing = { ...second, quantityThousandths: null };
+  const partial = sum(825, [first, missing]);
+  assert.equal(partial.incompleteCount, 1);
+  assert.deepEqual(partial.amounts, { costCents: 1010, afterMarkupCents: 1010, taxCents: 83, totalCents: 1093 });
+  const absent = sum(825, [missing]);
+  assert.equal(absent.incompleteCount, 1);
+  assert.deepEqual(absent.amounts, { costCents: null, afterMarkupCents: null, taxCents: null, totalCents: null });
 });
 
 test('taxable defaults to true and preserves an explicit false while all line charges stay before tax', () => {
@@ -27,7 +41,9 @@ test('taxable defaults to true and preserves an explicit false while all line ch
   const priced = setEstimateTaxRate(draft, 840);
   const rows = estimateRows(starterTemplate, priced);
   const changed = estimateRows(starterTemplate, setEstimateTaxable(priced, ['materials'], false));
-  assert.deepEqual(changed.map((row) => row.kind === 'line' ? row.projection : row), rows.map((row) => row.kind === 'line' ? row.projection : row));
-  assert.deepEqual(estimateTaxFromRows(840, rows), { taxableCents: 22_000, taxCents: 1848, totalWithTaxCents: 23_848, partial: true });
-  assert.deepEqual(estimateTaxFromRows(840, changed), { taxableCents: 0, taxCents: 0, totalWithTaxCents: 22_000, partial: true });
+  const priceFacts = (estimate: typeof rows) => estimate.map((row) => row.kind === 'line'
+    ? [row.projection.chargeStatus, row.projection.usedCostCents, row.projection.chargeBeforeTaxCents] : row);
+  assert.deepEqual(priceFacts(changed), priceFacts(rows));
+  assert.deepEqual(estimateTotalLabel(rows).amounts, { costCents: 20_000, afterMarkupCents: 22_000, taxCents: 1848, totalCents: 23_848 });
+  assert.deepEqual(estimateTotalLabel(changed).amounts, { costCents: 20_000, afterMarkupCents: 22_000, taxCents: 0, totalCents: 22_000 });
 });

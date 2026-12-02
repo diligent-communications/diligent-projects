@@ -144,7 +144,7 @@ test('proposal to signed contract to Draw through the real CLI, MCP and app tran
   await edit(mcp, 'document.attach', 'plan', { documentId: 'plan', name: 'synthetic-plan.txt', bytesBase64: plan.toString('base64') });
   await edit(cli, 'estimate.start', 'start', {});
   await edit(mcp, 'estimate.set_quantity', 'doors', { lineId: 'exterior-doors', quantity: 3 });
-  await edit(cli, 'estimate.set_tax_rate', 'tax-rate', { taxRateBps: 0 });
+  await edit(cli, 'estimate.set_tax_rate', 'estimate-tax', { taxRateBps: 825 });
   await stage('prospect');
   await edit(cli, 'proposal.put_row', 'specification', { list: 'specifications', rowId: 'spec', text: 'Use the listed finish.' });
   await edit(mcp, 'proposal.put_row', 'permit', { list: 'owner_paid', rowId: 'permit', text: 'Building permit', costCents: 50_000 });
@@ -159,7 +159,7 @@ test('proposal to signed contract to Draw through the real CLI, MCP and app tran
 
   const { packet: proposal } = ok<{ packet: Packet }>(await cli('preview.read', { jobId }));
   assert.deepEqual(await readPreviewPacket(jobId, jobRevision, appFetch), proposal);
-  assert.equal(proposal.contractorChargeCents, 170_500);
+  assert.equal(proposal.contractorChargeCents, 184_566);
   assert.equal(proposal.lines.reduce((sum, line) => sum + line.chargeCents, 0), 170_500);
   assert.deepEqual(proposal.ownerPaid.map(({ text, costCents, contractorChargeCents }) => [text, costCents, contractorChargeCents]), [
     ['Building permit', 50_000, 0], ['Street use permit', null, 0],
@@ -180,7 +180,7 @@ test('proposal to signed contract to Draw through the real CLI, MCP and app tran
   const { packet: first } = ok<{ packet: FrozenPacket }>(await mcp('preview.read', { jobId }));
   assert.match(first.digest, /^[a-f0-9]{64}$/);
   assert.deepEqual(first.contract.terms, { pricing: 'fixed_price', contingencyCents: 50_000, costPlusLines: [] });
-  assert.equal(first.contract.wording, 'Contract amount is $1,705.00.');
+  assert.equal(first.contract.wording, 'Contract amount is $1,845.66.');
   assert.deepEqual(await readPreviewPacket(jobId, originalRevision, appFetch), first);
   await prepareDraw('first');
   await blockers('first', ['contract_not_signed']);
@@ -225,6 +225,7 @@ test('proposal to signed contract to Draw through the real CLI, MCP and app tran
   const invoice = await reprint();
   assert.ok(invoice.ok);
   assert.equal(invoice.value.face.totalCents, 5_500);
+  assert.deepEqual([invoice.value.face.subtotalCents, invoice.value.face.taxCents], [5_081, 419]);
 
   await write(mcp, 'estimate.unlock', 'unlock-unchanged', { reason: 'Review synthetic estimate' });
   await accept(cli, 'accept-unchanged');
@@ -251,10 +252,10 @@ test('proposal to signed contract to Draw through the real CLI, MCP and app tran
   await edit(cli, 'estimate.set_quantity', 'four-doors', { lineId: 'exterior-doors', quantity: 4 });
   await accept(mcp, 'accept-change');
   const second = await readPreviewPacket(jobId, jobRevision, appFetch);
-  assert.equal(second?.contractorChargeCents, 220_000);
+  assert.equal(second?.contractorChargeCents, 238_150);
   assert.match(second?.digest ?? '', /^[a-f0-9]{64}$/);
   assert.notEqual(second?.digest, first.digest);
-  assert.equal(second?.contract?.wording, 'New amount $2,200.00.');
+  assert.equal(second?.contract?.wording, 'New amount $2,381.50.');
   assert.equal((await standing('needs_signature')).packetDigest, second?.digest);
   await stage('accepted');
   await prepareDraw('changed');
