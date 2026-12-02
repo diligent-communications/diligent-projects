@@ -16,11 +16,14 @@ import { runOperation } from '../../server/operations.ts';
 import { resolveDrawId } from '../draws/client.ts';
 import { applyDrawCommand } from '../draws/commands.ts';
 import { issueBlockers } from '../draws/engine.ts';
-import { syntheticDrawBook } from '../draws/fixtures.ts';
+import { syntheticDrawBook, syntheticMixedTaxBook } from '../draws/fixtures.ts';
 import { createDrawsDraftStorage } from '../draws/draft-storage.ts';
 import { readDrawsStanding } from '../draws/http-transport.ts';
 import { adoptNewerServer, enqueue, shownBook } from '../draws/offline-draft.ts';
-import { buildDrawFace } from './engine.ts';
+import { reprintPacket, verifyPacket } from '../draws/packet.ts';
+import { buildDrawFace, verifyFace } from './engine.ts';
+import type { InvoiceFace as FrozenFace } from './model.ts';
+import issuedBeforeRowLines from './issued-before-row-lines.fixture.json' with { type: 'json' };
 import { buildDrawWaiver, defaultWaivers } from './waiver.ts';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
@@ -52,6 +55,41 @@ type FixtureModule = typeof import('./face-fixture.ts');
 function text(html: string): string {
   return html.replace(/<[^>]+>/g, ' ').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
 }
+
+test('the original tax-inclusive invoice fingerprint and printed grouped lines survive the row upgrade', async () => {
+  const { InvoiceFace, printableFromFrozen } = await load<FaceModule>('/src/billing/InvoiceFace.tsx');
+  const { digest } = issuedBeforeRowLines;
+  const face = issuedBeforeRowLines.face as FrozenFace;
+  assert.equal(verifyFace(face, digest), true);
+  assert.equal(verifyPacket(face.packet!), true);
+  assert.equal(face.packet?.invoiceLines, undefined);
+  assert.deepEqual(buildDrawFace({ packet: face.packet!, number: face.number, seller: face.seller,
+    billTo: face.billTo, replacesNumber: face.replacesNumber }), face);
+  const html = renderToStaticMarkup(createElement(InvoiceFace, { face: printableFromFrozen(face), digest }));
+  const printed = text(html.slice(0, html.indexOf('class="invoice-packet"')));
+  assert.match(printed, /Fixed-price work, Draw 1 T \$600\.00 Fixed-price work, Draw 1 \$300\.00/);
+  assert.match(printed, /Subtotal \$900\.00 Sales tax 8\.25% on \$600\.00 \$49\.50 This invoice \$949\.50/);
+});
+
+test('the invoice face includes all 40 billed rows in order before the total and packet', async () => {
+  const { InvoiceFace, printableFromFrozen } = await load<FaceModule>('/src/billing/InvoiceFace.tsx');
+  let book = syntheticDrawBook(825);
+  book.lines = Array.from({ length: 40 }, (_, index) => ({ ...book.lines[0]!,
+    lineId: `synthetic-${index + 1}`, label: `Synthetic work row ${index + 1}`, approvedCents: 10825 }));
+  const drawId = 'long';
+  const context = { actor: { kind: 'person' as const }, requestId: 'synthetic-long-issue', chargeId: 'synthetic-long-charge', now: '2026-12-02T12:00:00Z' };
+  book = applyDrawCommand(book, { type: 'create_draft', drawId }, context);
+  for (const { lineId } of book.lines) book = applyDrawCommand(book, { type: 'bill_remainder', drawId, lineId }, context);
+  book = applyDrawCommand(book, { type: 'issue_draw', drawId }, context);
+  const face = buildDrawFace({ packet: reprintPacket(book, drawId), number: 'SYN-0040',
+    seller: { name: 'Synthetic Builder', address: '', phone: '', email: '' },
+    billTo: { customerId: null, name: 'Synthetic Customer', billingAddress: '' }, replacesNumber: null });
+  const html = renderToStaticMarkup(createElement(InvoiceFace, { face: printableFromFrozen(face) }));
+  const printed = text(html.slice(0, html.indexOf('class="invoice-packet"')));
+  assert.deepEqual([...printed.matchAll(/Synthetic work row (\d+) T \$100\.00/g)].map((match) => Number(match[1])),
+    Array.from({ length: 40 }, (_, index) => index + 1));
+  assert.match(printed, /Synthetic work row 40 T \$100\.00 Subtotal \$4,000\.00 Sales tax 8\.25% on \$4,000\.00 \$330\.00 This invoice \$4,330\.00/);
+});
 
 test('a Billing read shows loading, failed with Retry, or empty: three distinct states', async () => {
   const { ReadGate } = await load<ReadGateModule>('/src/billing/ReadGate.tsx');
@@ -137,30 +175,31 @@ test('a void face carries VOID across it and is otherwise unchanged', async () =
   assert.match(text(html), /This invoice \$1,353\.13/);
 });
 
+const draftInvoiceView = {
+  invoice: {
+    invoiceId: 'inv-draft',
+    kind: 'standalone' as const,
+    revision: 3,
+    status: 'draft' as const,
+    draft: { customerId: 'cus-a', jobId: 'SYN-JOB-1', lines: [{ lineId: 'ln-1', description: 'Synthetic service call', amountCents: 50_000 }], taxRateBps: null, memo: '' },
+    number: null,
+    sequence: null,
+    issue: null,
+    void: null,
+    replacesInvoiceId: null,
+    replacedByInvoiceId: null,
+  },
+  numberText: 'Assigned when issued',
+  totals: { subtotalCents: 50_000, taxRateBps: null, taxCents: null, totalCents: null },
+  blockers: ['tax_rate_missing'],
+  replacesNumber: null,
+  replacedByNumber: null,
+};
+
 test('a draft preview shows "Assigned when issued" and withholds the total until a tax rate is chosen', async () => {
   const { InvoiceFace, draftPreviewFace } = await load<FaceModule>('/src/billing/InvoiceFace.tsx');
-  const view = {
-    invoice: {
-      invoiceId: 'inv-draft',
-      kind: 'standalone' as const,
-      revision: 3,
-      status: 'draft' as const,
-      draft: { customerId: 'cus-a', jobId: 'SYN-JOB-1', lines: [{ lineId: 'ln-1', description: 'Synthetic service call', amountCents: 50_000 }], taxRateBps: null, memo: '' },
-      number: null,
-      sequence: null,
-      issue: null,
-      void: null,
-      replacesInvoiceId: null,
-      replacedByInvoiceId: null,
-    },
-    numberText: 'Assigned when issued',
-    totals: { subtotalCents: 50_000, taxRateBps: null, taxCents: null, totalCents: null },
-    blockers: ['tax_rate_missing'],
-    replacesNumber: null,
-    replacedByNumber: null,
-  };
   const customer = { customerId: 'cus-a', revision: 1, name: 'Synthetic Customer A', billingAddress: '', phone: '', email: '' };
-  const html = renderToStaticMarkup(createElement(InvoiceFace, { face: draftPreviewFace(view, { ...seller, website: 'builder.example.test' }, customer) }));
+  const html = renderToStaticMarkup(createElement(InvoiceFace, { face: draftPreviewFace(draftInvoiceView, { ...seller, website: 'builder.example.test' }, customer) }));
   const body = text(html);
   assert.match(html, /class="invoice-face is-preview"/);
   assert.match(body, /Number Assigned when issued/);
@@ -189,6 +228,33 @@ test('the Draw kind of the face has a job site block and the supporting packet (
   assert.match(body, /Tax 8\.25% \$994\.13 This Draw \$13,044\.13 Packet fingerprint/, 'the last packet row reads This Draw');
   assert.equal(face.totalCents, face.subtotalCents + face.taxCents);
   assert.deepEqual(face.lines.map((line) => line.lineId), ['fixed-price', 'contingency']);
+  assert.doesNotMatch(html, /invoice-tax-mark|invoice-tax-note|Sales tax/);
+});
+
+test('only the invoice splits mixed taxable rows and prints the tax legend', async () => {
+  const { InvoiceFace, printableFromFrozen } = await load<FaceModule>('/src/billing/InvoiceFace.tsx');
+  const ctx = {
+    actor: { kind: 'person' as const }, now: '2026-12-02T19:00:00.000Z',
+    requestId: 'mixed-tax-print', chargeId: 'mixed-tax-print-charge',
+  };
+  const drawId = 'mixed-tax';
+  let book = applyDrawCommand(syntheticMixedTaxBook(), { type: 'create_draft', drawId }, ctx);
+  for (const lineId of ['ln-foundation', 'ln-walls']) {
+    book = applyDrawCommand(book, { type: 'apply_percent_complete', drawId, lineId, percentCompleteBps: 5000 }, ctx);
+  }
+  book = applyDrawCommand(book, { type: 'issue_draw', drawId }, ctx);
+  const face = buildDrawFace({
+    packet: reprintPacket(book, drawId), number: 'SYN-0102', seller,
+    billTo: { customerId: null, name: 'Synthetic Customer', billingAddress: '' }, replacesNumber: null,
+  });
+  const html = renderToStaticMarkup(createElement(InvoiceFace, { face: printableFromFrozen(face) }));
+  const [invoice, packet] = text(html).split('Progress Draw 1, supporting packet');
+  assert.match(invoice!, /Materials T \$600\.00 Installation \$300\.00/);
+  assert.match(invoice!, /Subtotal \$900\.00 Sales tax 8\.25% on \$600\.00 \$49\.50 This invoice \$949\.50/);
+  assert.match(invoice!, /T = taxable line\. Line amounts are before tax\./);
+  assert.doesNotMatch(invoice!, /due|paid|balance/i);
+  assert.match(packet!, /\$1,299\.00 \$0\.00 \$649\.50 \$649\.50/);
+  assert.doesNotMatch(packet!, /tax/i);
 });
 
 test('a frozen waiver follows the supporting packet and carries VOID on a void reprint', async () => {
@@ -224,10 +290,9 @@ test('a Final Draw invoice prints the close-out columns and conditional final wa
   costPlus.approvedCents = 1000;
   const drawId = 'final';
   const requests = [
-    { type: 'add_change_order', changeOrder: { changeOrderId: 'co-test', description: 'Synthetic addition', amountCents: 1000 } },
+    { type: 'add_change_order', changeOrder: { taxable: true, changeOrderId: 'co-test', description: 'Synthetic addition', amountCents: 1000 } },
     { type: 'approve_change_order', changeOrderId: 'co-test', approvedBy: 'Synthetic Customer', approvedOn: '2026-11-30' },
     { type: 'create_draft', drawId },
-    { type: 'set_tax_rate', drawId, taxRateBps: 0 },
     { type: 'set_line_amount', drawId, lineId: 'ln-foundation', currentCents: 995_000 },
     { type: 'set_manual_cost', lineId: costPlus.lineId, manualCostCents: 1000 },
     { type: 'set_line_amount', drawId, lineId: costPlus.lineId, currentCents: 1100 },
@@ -260,6 +325,7 @@ test('a Final Draw invoice prints the close-out columns and conditional final wa
 type DisplayModule = typeof import('./display.ts');
 type InvoiceScreenModule = typeof import('./InvoiceScreen.tsx');
 type DrawsScreenModule = typeof import('../draws/DrawsScreen.tsx');
+type DrawsSheetModule = typeof import('../draws/draws-sheet.ts');
 type TitleModule = typeof import('../ui/document-title.ts');
 
 test('the register names a Draw invoice by its Draw and job', async () => {
@@ -269,14 +335,19 @@ test('the register names a Draw invoice by its Draw and job', async () => {
   assert.equal(forText({ kind: 'standalone', jobId: null, drawNumber: null }), '');
 });
 
-test('a Draw is named by its number and invoice, and a reopened draft by the Draw it was', async () => {
-  const { drawName } = await load<DrawsScreenModule>('/src/draws/DrawsScreen.tsx');
-  const issue = { drawNumber: 2, invoiceId: 'inv-2' } as never;
-  const issued = { drawId: 'd2', status: 'issued', issue } as never;
-  assert.equal(drawName(issued, { d2: { invoiceId: 'inv-2', number: 'SYN-0107', status: 'issued', replacedByNumber: null } }), 'Draw 2 · SYN-0107');
-  assert.equal(drawName(issued), 'Draw 2', 'no invoice facts read yet');
-  assert.equal(drawName({ drawId: 'd2', status: 'draft', issue: null, priorIssues: [{ invoiceId: 'inv-2', drawNumber: 2, issueDate: '2026-11-30', requestId: 'r' }] } as never), 'Draft, reopened Draw 2');
-  assert.equal(drawName({ drawId: 'draft-3', status: 'draft', issue: null } as never), 'Draft draft-3');
+test('the Draw heading carries the invoice number and the picker carries the Draw number and status', async () => {
+  const { drawColumns, drawNumbers, drawPickerLabel } = await load<DrawsSheetModule>('/src/draws/draws-sheet.ts');
+  const issued = { drawId: 'd1', status: 'issued', issue: { drawNumber: 1, invoiceId: 'inv-1' } } as never;
+  const invoices = { d1: { invoiceId: 'inv-1', number: 'SYN-0107', status: 'issued' as const, replacedByNumber: null } };
+  const heading = drawColumns([issued], issued, false, invoices).find(({ key }) => key === 'draw:d1');
+  assert.deepEqual([heading?.title, heading?.subtitle], ['Draw 1', 'Issued · SYN-0107']);
+  assert.equal(drawColumns([issued], issued, false).find(({ key }) => key === 'draw:d1')?.subtitle, 'Issued', 'no invoice facts read yet');
+  const reopened = { drawId: 'd2', status: 'draft', issue: null, priorIssues: [{ invoiceId: 'inv-2', drawNumber: 2, issueDate: '2026-11-30', requestId: 'r' }] } as never;
+  const draft = { drawId: 'draft-storage-id', status: 'draft', issue: null } as never;
+  const numbers = drawNumbers([issued, reopened, draft]);
+  assert.equal(drawPickerLabel(issued, numbers.get('d1')!, invoices.d1), 'Draw 1, issued');
+  assert.equal(drawPickerLabel(reopened, numbers.get('d2')!), 'Draw 2, draft');
+  assert.equal(drawPickerLabel(draft, numbers.get('draft-storage-id')!), 'Draw 3, draft');
 });
 
 const invoiceRefreshCases = [
@@ -329,7 +400,6 @@ for (const { change, unsent } of invoiceRefreshCases) {
     write('draws.create_draft', 'create', { drawId: 'issued' });
     write('draws.create_draft', 'other-create', { drawId: 'other' });
     write('draws.set_line_amount', 'amount', { drawId: 'issued', lineId: 'materials', currentCents: 10_000 });
-    write('draws.set_tax_rate', 'tax', { drawId: 'issued', taxRateBps: 0 });
 
     const issue = { jobId, baseRevision: revision, requestId: 'issue', drawId: 'issued' };
     if (change === 'finished') {
@@ -348,7 +418,7 @@ for (const { change, unsent } of invoiceRefreshCases) {
     assert.equal(record.base.invoices.issued?.status, issued ? 'issued' : 'missing');
     if (!issued) assert.match(render(record), /data-invoice-unfinished/);
     if (unsent) {
-      const edit = enqueue(record, { type: 'set_tax_rate', drawId: 'other', taxRateBps: 825 }, () => 'offline-tax');
+      const edit = enqueue(record, { type: 'set_line_note', drawId: 'other', lineId: 'materials', note: 'Synthetic note' }, () => 'offline-note');
       assert.ok(edit.ok);
       record = edit.record;
       storage.save(record);
@@ -363,7 +433,7 @@ for (const { change, unsent } of invoiceRefreshCases) {
       if (unsent) {
         assert.equal(next.base.book, record.base.book);
         assert.equal(next.saveState, 'local');
-        assert.equal(shownBook(next).draws.find((draw) => draw.drawId === 'other')?.taxRateBps, 825);
+        assert.equal(shownBook(next).draws.find((draw) => draw.drawId === 'other')?.entries.find((entry) => entry.lineId === 'materials')?.note, 'Synthetic note');
         storage.save(next);
       }
       record = next;
@@ -422,11 +492,9 @@ test('regression: Issue Draw confirmation and Bill to choice are bound to the Dr
 
   // Prepare two issuable drafts (d1 and d2).
   const meta = { actor: { kind: 'person' as const }, requestId: 'r', now: '2026-12-01T00:00:00.000Z', chargeId: 'chg-test' };
-  let book = applyDrawCommand(syntheticDrawBook(), { type: 'create_draft', drawId: 'd1' }, meta);
-  book = applyDrawCommand(book, { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 825 }, meta);
+  let book = applyDrawCommand(syntheticDrawBook(825), { type: 'create_draft', drawId: 'd1' }, meta);
   book = applyDrawCommand(book, { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 100_000 }, meta);
   book = applyDrawCommand(book, { type: 'create_draft', drawId: 'd2' }, meta);
-  book = applyDrawCommand(book, { type: 'set_tax_rate', drawId: 'd2', taxRateBps: 825 }, meta);
   book = applyDrawCommand(book, { type: 'set_line_amount', drawId: 'd2', lineId: 'ln-walls', currentCents: 50_000 }, meta);
   assert.deepEqual(issueBlockers(book, 'd1'), []);
   assert.deepEqual(issueBlockers(book, 'd2'), []);
@@ -484,4 +552,50 @@ test('regression: pressing Enter in the void Reason field does not submit the ir
   assert.doesNotMatch(block, /type="submit"/, 'Void invoice is not a submit button');
   assert.match(block, /<button[^>]*type="button"[^>]*onClick=\{\(\) => void voidInvoice\(\)\}[^>]*>Void invoice<\/button>/, 'Void invoice triggers only via its button click');
   assert.doesNotMatch(block, /onKey(?:Down|Up|Press)\s*=/, 'Reason input does not submit on keyboard Enter');
+});
+
+test('the draft editor keeps tax feedback in the totals and shows dollar amounts without changing edit text', () => {
+  const source = readFileSync(new URL('./InvoiceScreen.tsx', import.meta.url), 'utf8');
+  const start = source.indexOf('<div className="draft-editor"');
+  assert.ok(start > 0);
+  assert.doesNotMatch(source.slice(0, start), /billingMessage\(blockers\[0\]|Choose a tax rate before issuing/);
+  assert.match(source, /code !== 'tax_rate_missing'/);
+  const draft = source.slice(start, source.indexOf('function LinesTable', start));
+  assert.match(draft, /row.key === 'tax' && row.missing \? <dt>Tax rate needed<\/dt>/);
+  assert.match(draft, /saved=\{taxRateInputText\(draft.taxRateBps\)\}/);
+  assert.doesNotMatch(draft, /placeholder="8\.25"/);
+  assert.match(source.slice(source.indexOf('function LinesTable')), /className="draft-amount-text"[^>]*>\{`\$\$\{text\}`\}/);
+});
+
+test('the draft shows the current non-tax blocker beside Issue and leaves missing tax in the totals', async () => {
+  const { DraftEditor } = await load<InvoiceScreenModule>('/src/billing/InvoiceScreen.tsx');
+  const render = (customerId: string | null, hasLines: boolean, blockers: string[]) =>
+    renderToStaticMarkup(createElement(DraftEditor, {
+      view: {
+        ...draftInvoiceView, blockers,
+        invoice: {
+          ...draftInvoiceView.invoice,
+          draft: { ...draftInvoiceView.invoice.draft, customerId, lines: hasLines ? draftInvoiceView.invoice.draft.lines : [] },
+        },
+      },
+      send: async () => { throw new Error('unexpected invoice write'); },
+      jobIds: [], onView: () => undefined, onReload: () => undefined,
+    }));
+
+  for (const [html, message] of [
+    [render(null, false, ['customer_required', 'invoice_empty', 'tax_rate_missing']), 'Choose a customer before issuing the invoice.'],
+    [render('cus-a', false, ['invoice_empty', 'tax_rate_missing']), 'Add at least one line before issuing the invoice.'],
+  ] as const) {
+    const actions = html.slice(html.indexOf('class="draft-actions'), html.indexOf('class="draft-editor"'));
+    assert.ok(actions.includes(message), 'the guidance is visible text above the draft editor');
+    const issue = /<button[^>]*\bdisabled=""[^>]*aria-describedby="([^"]+)"[^>]*>Issue invoice[^<]*<\/button>/.exec(html);
+    assert.ok(issue, 'the disabled Issue button refers to the visible guidance');
+    assert.ok(actions.includes(`id="${issue[1]}"`));
+    assert.match(html, /data-total-row="tax"><dt>Tax rate needed<\/dt>/);
+    assert.doesNotMatch(html, /Choose a tax rate before issuing/);
+  }
+
+  const taxOnly = render('cus-a', true, ['tax_rate_missing']);
+  assert.doesNotMatch(taxOnly, /class="draft-actions"|Choose a tax rate before issuing/);
+  assert.match(taxOnly, /data-total-row="tax"><dt>Tax rate needed<\/dt>/);
 });

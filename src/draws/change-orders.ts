@@ -1,4 +1,4 @@
-import { entryCents, findLine, lineCeilingCents, priorBilledCents, requireId } from './engine.ts';
+import { attributedDrawLine, entryCents, findLine, lineCeilingCents, priorBilledCents, requireId } from './engine.ts';
 import {
   changeOrdersCategoryId,
   checkedAdd,
@@ -15,6 +15,7 @@ import {
 } from './model.ts';
 
 export type ChangeOrderChanges = {
+  taxable?: boolean;
   description?: string;
   amountCents?: number;
   attributedLineId?: string | null;
@@ -54,12 +55,14 @@ function editDraft(book: DrawBook, changes: ChangeOrderChanges, draft?: ChangeOr
   const attribution = changes.attributedLineId === undefined ? draft?.attributedLineId ?? null : changes.attributedLineId;
   const attributedLineId = attribution === null ? null : requireId(attribution);
   if (attributedLineId !== null && changes.attributedLineId !== undefined) {
-    const line = findLine(book, attributedLineId);
-    if (line.changeOrderId) throw new DrawsError('unknown_line', { lineId: attributedLineId });
+    const line = attributedDrawLine(book, attributedLineId);
+    if (!line || line.changeOrderId) throw new DrawsError('unknown_line', { lineId: attributedLineId });
   }
   const costCode = changes.costCode === undefined ? draft?.costCode ?? null : changes.costCode;
   if (costCode !== null && (typeof costCode !== 'string' || costCode.length > maxCostCodeLength)) throw new DrawsError('cost_code_invalid');
-  return { description: description.trim(), amountCents, attributedLineId, costCode: costCode?.trim() || null };
+  const taxable = changes.taxable === undefined ? draft?.taxable : changes.taxable;
+  if (taxable !== undefined && typeof taxable !== 'boolean') throw new DrawsError('taxable_required', { field: 'taxable' });
+  return { description: description.trim(), amountCents, attributedLineId, costCode: costCode?.trim() || null, taxable };
 }
 
 function replaceOrder(book: DrawBook, order: ChangeOrder): DrawBook {
@@ -75,6 +78,7 @@ export function addChangeOrder(book: DrawBook, input: ChangeOrderInput): DrawBoo
     book.lines.some((line) => line.lineId === changeOrderId)
   ) throw new DrawsError('change_order_exists', { changeOrderId });
   if (input.pricing !== undefined && input.pricing !== 'fixed_price') throw new DrawsError('command_field_invalid', { field: 'pricing' });
+  if (typeof input.taxable !== 'boolean') throw new DrawsError('taxable_required', { field: 'changeOrder.taxable' });
   const order: ChangeOrder = {
     ...editDraft(book, input), changeOrderId, pricing: 'fixed_price',
     status: 'draft', number: null, approval: null, document: null, void: null,
@@ -91,6 +95,18 @@ function findDraftOrder(book: DrawBook, changeOrderId: string) {
 export function updateChangeOrder(book: DrawBook, changeOrderId: string, changes: ChangeOrderChanges): DrawBook {
   const draft = findDraftOrder(book, changeOrderId);
   return replaceOrder(book, { ...draft, ...editDraft(book, changes, draft) });
+}
+
+/** Fill the one fact an approved order could omit before Draws collected tax choices. */
+export function chooseChangeOrderTax(book: DrawBook, changeOrderId: string, taxable: boolean): DrawBook {
+  const order = findChangeOrder(book, changeOrderId);
+  if (order.status !== 'approved') throw new DrawsError('change_order_not_approved', { changeOrderId });
+  if (order.taxable !== undefined) throw new DrawsError('taxable_already_chosen', { changeOrderId });
+  if (typeof taxable !== 'boolean') throw new DrawsError('taxable_required', { field: 'taxable' });
+  return {
+    ...replaceOrder(book, { ...order, taxable }),
+    lines: book.lines.map((line) => line.changeOrderId === changeOrderId ? { ...line, taxable } : line),
+  };
 }
 
 export function removeChangeOrder(book: DrawBook, changeOrderId: string): DrawBook {
@@ -127,6 +143,7 @@ function recordApproval(approvedBy: string, approvedOn: string, context: RecordC
 
 export function approveChangeOrder(book: DrawBook, changeOrderId: string, approvedBy: string, approvedOn: string, context: RecordContext): DrawBook {
   const draft = findDraftOrder(book, changeOrderId);
+  if (draft.taxable === undefined) throw new DrawsError('taxable_required', { changeOrderId, field: 'taxable' });
   const approval = recordApproval(approvedBy, approvedOn, context);
   const highestNumber = (book.changeOrders ?? []).reduce((highest, order) => Math.max(highest, order.number ?? 0), 0);
   const number = checkedAdd(highestNumber, 1);
@@ -139,6 +156,7 @@ export function approveChangeOrder(book: DrawBook, changeOrderId: string, approv
     categories,
     lines: [...book.lines, {
       lineId: changeOrderId, changeOrderId, pricing: draft.pricing, categoryId: changeOrdersCategoryId,
+      taxable: draft.taxable,
       label: `CO ${number} · ${draft.description}`, approvedCents: draft.amountCents,
       markupBps: null, manualCostCents: null, overrideCostCents: null, done: false, costCode: draft.costCode,
     }],

@@ -1,3 +1,4 @@
+import { displayDate } from '../ui/display-date.ts';
 /**
  * The Schedule screen: its header line, the sheet on the grid (or the calendar) and the task pane.
  *
@@ -13,7 +14,7 @@
  */
 import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { dependencyText, needsConfirmation, predecessorOptionLabel, scheduleSummary, type ScheduleEdit } from './engine';
-import { ScheduleError, shortDateLabel, type IsoDate, type ScheduleDocument, type ScheduleTask } from './model';
+import { ScheduleError, type IsoDate, type ScheduleDocument, type ScheduleTask } from './model';
 import { ScheduleCalendar } from './ScheduleCalendar';
 import { cellCommit, reselectAfterEdit, savedCellText, scheduleColumns, scheduleNarrow, scheduleSheetRows, taskIdOfKey, taskKey, typedColumns, typedOver, type TypedCell, type TypedColumn } from './schedule-sheet';
 import { CellInput, CellMessage, useCellSelection } from '../grid/cells';
@@ -175,7 +176,7 @@ function CommitField<T>({
   );
 }
 
-const dateLabel = (value: string) => (value ? shortDateLabel(value) : 'no date');
+const dateLabel = (value: string) => (value ? displayDate(value) : 'no date');
 
 /** The row's primary control: a large switch whose colour and word carry the tone (green confirmed, yellow tentative). */
 function ConfirmToggle({ task, onEdit }: { task: ScheduleTask; onEdit: (edit: ScheduleEdit) => void }) {
@@ -187,7 +188,7 @@ function ConfirmToggle({ task, onEdit }: { task: ScheduleTask; onEdit: (edit: Sc
       role="switch"
       aria-checked={task.confirmed}
       aria-label={`${task.name}: ${task.confirmed ? 'confirmed' : 'tentative'}`}
-      title={undated ? 'Give the task a date before confirming it' : task.confirmed ? 'Mark tentative' : `Mark confirmed for ${shortDateLabel(task.start)}`}
+      title={undated ? 'Give the task a date before confirming it' : task.confirmed ? 'Mark tentative' : `Mark confirmed for ${displayDate(task.start)}`}
       disabled={undated}
       className={`confirm-toggle ${tone}${task.confirmed ? ' is-on' : ''}`}
       onClick={() => onEdit({ kind: 'setConfirmed', taskId: task.taskId, confirmed: !task.confirmed })}
@@ -205,7 +206,7 @@ function PinControl({ schedule, task, onEdit }: { schedule: ScheduleDocument; ta
     const release = () => onEdit({ kind: 'setScheduleMode', taskId: task.taskId, scheduleMode: 'dependency' });
     return (
       <span className="pin-control">
-        <span className="pin-state">Pinned to {shortDateLabel(task.pinnedStart)}</span>
+        <span className="pin-state">Pinned to {displayDate(task.pinnedStart)}</span>
         {asking ? (
           <span className="inline-confirm" role="group" aria-label={`Unpin ${task.name}?`}>
             <span>{asking}</span>
@@ -237,7 +238,7 @@ function PinControl({ schedule, task, onEdit }: { schedule: ScheduleDocument; ta
         className="button"
         disabled={task.start === null}
         title={task.start === null ? 'Give the task a date before pinning it' : undefined}
-        aria-label={`Pin ${task.name} to ${shortDateLabel(task.start)}`}
+        aria-label={`Pin ${task.name} to ${displayDate(task.start)}`}
         onClick={() => onEdit({ kind: 'setScheduleMode', taskId: task.taskId, scheduleMode: 'pinned' })}
       >
         Pin
@@ -781,7 +782,7 @@ export function ScheduleScreen({
       .filter((one) => one.error !== '');
     const rowError = rowErrors[task.taskId] ?? '';
     const hasMessage = messages.length > 0 || rowError !== '';
-    const lineTwo = [task.complete ? 'Done' : null, shortDateLabel(task.start), task.assignedContact || null].filter(Boolean).join(' · ');
+    const lineTwo = [task.complete ? 'Done' : null, displayDate(task.start), task.assignedContact || null].filter(Boolean).join(' · ');
     return {
       key: row.key,
       // A row showing a refused value's line is taller; the class makes the grid lay the row out again.
@@ -852,10 +853,10 @@ export function ScheduleScreen({
     <div className="schedule-app">
       {head(
         <>
-          <button type="button" className="button button-plain head-start" aria-label={`Job start: ${schedule.anchorDate ? shortDateLabel(schedule.anchorDate) : 'no date'}. Change`} onClick={() => setJobPane(true)}>
-            {schedule.anchorDate ? `Starts ${shortDateLabel(schedule.anchorDate)}` : 'No start date'}
+          <button type="button" className="button button-plain head-start" aria-label={`Job start: ${schedule.anchorDate ? displayDate(schedule.anchorDate, 'header') : 'no date'}. Change`} onClick={() => setJobPane(true)}>
+            {schedule.anchorDate ? `Start ${displayDate(schedule.anchorDate, 'header')}` : 'No start date'}
           </button>
-          {summary.projectedFinish ? <span>Finish {shortDateLabel(summary.projectedFinish)}</span> : null}
+          {summary.projectedFinish ? <span>Finish {displayDate(summary.projectedFinish, 'header')}</span> : null}
         </>,
         <>
           <span className="segmented" role="group" aria-label="View">
@@ -901,7 +902,8 @@ export function ScheduleScreen({
       ) : (
         <ScheduleCalendar schedule={schedule} today={today} />
       )}
-      <HelperPane open={jobPane || paneTask !== null} title={jobPane ? 'Job start' : paneTask?.name ?? ''} onClose={closePane}>
+      <HelperPane open={jobPane || paneTask !== null} title={jobPane ? 'Job start' : paneTask?.name ?? ''} onClose={closePane}
+        rowKey={paneTask ? taskKey(paneTask.taskId) : undefined} firstFigure="start">
         <FieldRefusal.Provider value={reportFieldRefusal}>
           {jobPane ? (
             <div className="schedule-pane"><JobStart schedule={schedule} tryEdit={tryEdit} /></div>

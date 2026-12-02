@@ -1,7 +1,8 @@
-import { drawTotals, priorBilledCents, type DrawHelperRow } from './engine.ts';
+import { contingencyCents, drawTotals, issuedTaxCredits, priorBilledCents, type DrawHelperRow } from './engine.ts';
+import { legacyTaxCredits } from './line-tax.ts';
 import { checkedSum, type Draw, type DrawBook } from './model.ts';
 
-/** The header reports the contract and issued billing, before tax and outside the Contingency pool. */
+/** The header reports the contract and issued line billing outside the Contingency pool. */
 export function drawJobSummary(book: DrawBook) {
   const contractCents = checkedSum(book.lines.map((line) => line.approvedCents));
   const billedCents = checkedSum(book.lines.map((line) => priorBilledCents(book, line.lineId)));
@@ -30,15 +31,21 @@ export function sheetDraws(book: DrawBook): Draw[] {
 }
 
 export function sheetContingencyCharges(draws: readonly Draw[]) {
-  return draws.flatMap((draw) =>
-    (draw.issue?.snapshot?.contingency.rows ?? draw.contingencyRows).map((row) => ({ drawId: draw.drawId, row })));
+  return draws.flatMap((draw) => {
+    const snapshot = draw.issue?.snapshot;
+    const credits = snapshot ? legacyTaxCredits(snapshot).contingency : null;
+    return (snapshot?.contingency.rows ?? draw.contingencyRows).map((row) => ({
+      drawId: draw.drawId,
+      row: credits ? { ...row, amountCents: row.amountCents + (credits.get(row.rowId) ?? 0) } : row,
+    }));
+  });
 }
 
 export function wholeJobFigures(book: DrawBook, lines: readonly DrawHelperRow[]) {
   const approvedCents = checkedSum(lines.map((line) => line.approvedCents));
   const limits = lines.map((line) => lineLimitCell(line, book.pricing === 'cost_plus'));
-  const contingencyCents = checkedSum(sheetContingencyCharges(book.draws).map(({ row }) => row.amountCents));
-  const finalCents = checkedSum([contingencyCents, ...lines.map((line) => lineFinish(line).finalCents)]);
+  const contingencyTotal = checkedSum(book.draws.map((draw) => contingencyCents(book, draw)));
+  const finalCents = checkedSum([contingencyTotal, ...lines.map((line) => lineFinish(line).finalCents)]);
   const leftCents = limits.some((limit) => limit === null)
     ? null
     : checkedSum(limits.flatMap((limit) => limit === null ? [] : [limit]));
@@ -58,12 +65,16 @@ export function drawColumnAmounts(book: DrawBook, draws: readonly Draw[]) {
         for (const line of snapshot.costPlus ?? []) lines.set(line.lineId, line.currentCents);
         for (const order of snapshot.changeOrders) lines.set(order.changeOrderId, order.currentCents);
       }
+      for (const [lineId, tax] of issuedTaxCredits(book, draw)?.lines ?? []) {
+        lines.set(lineId, (lines.get(lineId) ?? 0) + tax);
+      }
     } else {
       for (const entry of draw.entries) lines.set(entry.lineId, entry.currentCents);
     }
     return [draw.drawId, {
       lines,
-      subtotalCents: snapshot?.totals.subtotalCents ?? drawTotals(book, draw.drawId).subtotalCents,
+      subtotalCents: snapshot ? book.amountsIncludeTax || snapshot.amountsIncludeTax ? snapshot.totals.customerChargeCents : snapshot.totals.subtotalCents
+        : drawTotals(book, draw.drawId).grossCents,
     }] as const;
   }));
 }

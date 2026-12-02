@@ -128,12 +128,47 @@ export function calendarMonth(document: ScheduleDocument, month: string, today: 
   };
 }
 
+/** The screen folds Saturday into Friday and Sunday into Monday. The agent's seven-day view stays intact. */
+export function calendarWeekday(date: IsoDate): IsoDate {
+  const weekday = dayOfWeek(date);
+  return weekday === 6 ? addDays(date, -1) : weekday === 0 ? addDays(date, 1) : date;
+}
+
+export function weekdayEntries(document: ScheduleDocument, date: IsoDate) {
+  const weekday = dayOfWeek(date);
+  const weekend = weekday === 1 ? addDays(date, -1) : weekday === 5 ? addDays(date, 1) : null;
+  // Sunday comes first so a task that continues into Monday keeps its actual start date in the cell.
+  const visible = new Set<string>();
+  const entries = (weekend && weekday === 1 ? [weekend, date] : weekend ? [date, weekend] : [date])
+    .flatMap((actualDate) => entriesOn(document, actualDate).map((entry) => ({ ...entry, actualDate })));
+  return entries.filter(({ taskId }) => {
+    if (visible.has(taskId)) return false;
+    visible.add(taskId);
+    return true;
+  });
+}
+
+export function weekdayCalendarMonth(document: ScheduleDocument, month: string, today: IsoDate) {
+  const view = calendarMonth(document, month, calendarWeekday(today));
+  const lastSunday = view.weeks.at(-1)![6]!;
+  const extraWeek = lastSunday.inMonth
+    ? calendarMonth(document, view.nextMonth, calendarWeekday(today)).weeks.slice(0, 1)
+    : [];
+  return {
+    ...view,
+    weeks: [...view.weeks, ...extraWeek].map((week) => week.slice(0, 5).map((day) => ({
+      ...day,
+      entries: weekdayEntries(document, day.date),
+    }))),
+  };
+}
+
 /**
  * The markers a calendar day cell has room for. Tentative work is never hidden: when the first `limit` entries are
  * all confirmed and the day has tentative work, the last slot shows the first tentative entry instead. `hidden` is
  * the count behind "+N", and `tentative` the day's tentative count, for the cell's label.
  */
-export function dayPreview(entries: readonly CalendarEntry[], limit = 3): { shown: CalendarEntry[]; hidden: number; tentative: number } {
+export function dayPreview<Entry extends CalendarEntry>(entries: readonly Entry[], limit = 3): { shown: Entry[]; hidden: number; tentative: number } {
   const tentative = entries.filter((entry) => entry.marker === 'tentative').length;
   let shown = entries.slice(0, Math.max(0, limit));
   if (tentative > 0 && shown.length > 0 && !shown.some((entry) => entry.marker === 'tentative')) {

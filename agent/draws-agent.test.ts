@@ -15,6 +15,8 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { createJobStore } from '../server/job-store.ts';
+import { createDrawBook, drawsStoreFor } from '../server/draws-operations.ts';
+import { syntheticMixedTaxBook } from '../src/draws/fixtures.ts';
 import { handleApi } from '../server/local-api.ts';
 import { drawsOperations, type OperationAnswer } from '../server/operations.ts';
 import { readDrawsStanding, drawsScreenHooks, callDrawsOperation } from '../src/draws/http-transport.ts';
@@ -38,6 +40,7 @@ async function startApi() {
   const api = `http://127.0.0.1:${address && typeof address === 'object' ? address.port : 0}`;
   return {
     api,
+    store,
     /** The browser's fetch behind the dev server's /api proxy. */
     appFetch: ((url: string | URL | Request, init?: RequestInit) => fetch(`${api}${String(url)}`, init)) as typeof fetch,
     async close() {
@@ -47,6 +50,51 @@ async function startApi() {
     },
   };
 }
+
+test('CLI, MCP and the app share the gross Draw and the split of its taxable invoice rows', async () => {
+  const api = await startApi();
+  const client = new Client({ name: 'synthetic-line-tax', version: '1' });
+  const jobId = 'SYN-DRAW-TAX';
+  try {
+    const book = { ...syntheticMixedTaxBook(), jobId };
+    createDrawBook({
+      store: drawsStoreFor(api.store), actor: { kind: 'person' }, now: () => '2026-12-02T19:00:00.000Z',
+    }, 'fixture', { jobId, requestId: 'fixture' }, book);
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, args: ['--experimental-strip-types', 'agent/mcp-server.ts', '--api', api.api], cwd: root, stderr: 'pipe',
+    }));
+    const cli = async (operation: string, input: Record<string, unknown>) => {
+      const answer = await runProjects([operation, '--input', JSON.stringify(operation.startsWith('draws.') ? { jobId, ...input } : input)], { PROJECTS_API: api.api });
+      assert.equal(answer.code, 0, answer.stderr);
+      return ok(JSON.parse(answer.stdout));
+    };
+    const mcp = async (operation: string, input: Record<string, unknown>) => {
+      const answer = await client.callTool({ name: operation.replace('.', '_'), arguments: { jobId, ...input } });
+      assert.equal(answer.isError === true, false, JSON.stringify(answer.content));
+      return ok(answer.structuredContent as OperationAnswer);
+    };
+    const drawId = 'draft-1';
+    await cli('draws.create_draft', { drawId, baseRevision: 1, requestId: 'draft' });
+    await mcp('draws.apply_percent_complete', { drawId, baseRevision: 2, requestId: 'materials', lineId: 'ln-foundation', percentCompleteBps: 5000 });
+    await cli('draws.apply_percent_complete', { drawId, baseRevision: 3, requestId: 'installation', lineId: 'ln-walls', percentCompleteBps: 5000 });
+    const { totals } = (await cli('draws.get_draw', { drawId })).data as {
+      totals: { grossCents: number; subtotalCents: number; taxableCents: number; taxCents: number; customerChargeCents: number };
+    };
+    assert.deepEqual((await mcp('draws.get_draw', { drawId })).data, (await cli('draws.get_draw', { drawId })).data);
+    assert.deepEqual([totals.grossCents, totals.subtotalCents, totals.taxableCents, totals.taxCents, totals.customerChargeCents],
+      [94_950, 90_000, 60_000, 4_950, 94_950]);
+    const issued = await mcp('draws.issue_draw', { drawId, baseRevision: 4, requestId: 'issue' });
+    const { invoiceId } = issued.invoice as { invoiceId: string };
+    const invoice = await readFirstIssuedPacket(api.appFetch, invoiceId);
+    assert.deepEqual(invoice, (await cli('draws.reprint_packet', { drawId })).data);
+    const face = (await cli('billing.reprint_invoice', { invoiceId })).face as InvoiceFace;
+    assert.deepEqual(face.lines.map((line) => [line.amountCents, line.taxable ?? false]), [[60_000, true], [30_000, false]]);
+    assert.equal(face.totalCents, totals.grossCents);
+  } finally {
+    await client.close();
+    await api.close();
+  }
+});
 
 function runProjects(args: string[], env: Record<string, string>): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
@@ -70,7 +118,7 @@ function refusedWith(answer: OperationAnswer, code: string) {
   if (!answer.ok) assert.equal(answer.error.code, code);
 }
 
-type EstimateRow = { kind: string; lineId: string; projection: { quantityStatus: string; chargeBeforeTaxCents: number | null } };
+type EstimateRow = { kind: string; lineId: string; projection: { quantityStatus: string; chargeBeforeTaxCents: number | null; totalCents: number | null } };
 
 /** The scenario both agent routes run. Returns the issued packet as the agent reads it back. */
 async function agentBillsADraw(call: Call, jobId: string, label: string) {
@@ -83,7 +131,7 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
     if (row.kind !== 'line' || row.projection.quantityStatus !== 'missing') continue;
     revision = ok(await call('estimate.set_quantity', { jobId, baseRevision: revision, requestId: `${jobId}-q-${row.lineId}`, lineId: row.lineId, quantity: 10 })).revision;
   }
-  revision = ok(await call('estimate.set_tax_rate', { jobId, baseRevision: revision, requestId: `${jobId}-tax-rate`, taxRateBps: 0 })).revision;
+  revision = ok(await call('estimate.set_tax_rate', { jobId, baseRevision: revision, requestId: `${jobId}-tax-rate`, taxRateBps: 825 })).revision;
   const priced = (ok(await call('estimate.read', { jobId })).rows as EstimateRow[]).filter((row) => row.kind === 'line');
   const acceptedEstimateRevision = revision;
   assert.ok(priced.every((row) => row.projection.chargeBeforeTaxCents !== null), 'every line is priced');
@@ -97,7 +145,8 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
   assert.equal(accepted.revision, 1);
   assert.deepEqual((accepted.history as { actor: unknown }).actor, { kind: 'agent', label });
   const book = accepted.book as DrawBook;
-  assert.deepEqual(book.lines.map((line) => [line.lineId, line.approvedCents]), priced.map((row) => [row.lineId, row.projection.chargeBeforeTaxCents]));
+  assert.equal(book.amountsIncludeTax, true);
+  assert.deepEqual(book.lines.map((line) => [line.lineId, line.approvedCents]), priced.map((row) => [row.lineId, row.projection.totalCents]));
   const readBook = (ok(await call('draws.get_book', { jobId })).data as { book: DrawBook }).book;
   assert.deepEqual(readBook.categories[0], { categoryId: 'rough-carpentry', name: 'Rough carpentry', code: '0600' });
   assert.deepEqual(readBook.lines.map(({ lineId, itemId, itemCode, itemName, costCode }) => [lineId, itemId, itemCode, itemName, costCode]), [
@@ -136,7 +185,6 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
 
   // A partial fixed-price Draw: half the line by percent complete, never past its approved amount.
   revision = ok(await call('draws.create_draft', { jobId, baseRevision: revision, requestId: `${jobId}-draft`, drawId: 'draw-1' })).revision;
-  revision = ok(await call('draws.set_tax_rate', { jobId, baseRevision: revision, requestId: `${jobId}-tax`, drawId: 'draw-1', taxRateBps: 0 })).revision;
   const noteInput = { jobId, baseRevision: revision, requestId: `${jobId}-note`, drawId: 'draw-1', lineId: line.lineId, note: 'Materials delivered' };
   for (const [changes, code] of [
     [{ note: 'x'.repeat(301) }, 'invalid_input'], [{ lineId: 'unused-line' }, 'unknown_line'], [{ drawId: 'unused-draw' }, 'unknown_draw'],
@@ -155,7 +203,7 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
   revision = ok(await call('draws.apply_percent_complete', { jobId, baseRevision: revision, requestId: `${jobId}-half`, drawId: 'draw-1', lineId: line.lineId, percentCompleteBps: 5000 })).revision;
 
   // An overage billed against Contingency: the pool pays, the line's approved amount stays as it was.
-  const overage = { rowId: 'overage-1', description: 'Extra blocking beyond the bid', amountCents: 120_000, attributedLineId: line.lineId, costCode: null };
+  const overage = { taxable: true, rowId: 'overage-1', description: 'Extra blocking beyond the bid', amountCents: 120_000, attributedLineId: line.lineId, costCode: null };
   revision = ok(await call('draws.add_contingency_row', { jobId, baseRevision: revision, requestId: `${jobId}-overage`, drawId: 'draw-1', row: overage })).revision;
   revision = ok(await call('contract.record_signed', { jobId, baseRevision: revision, requestId: `${jobId}-sign`, signedBy: 'Synthetic Customer', signedOn: '2020-01-01' })).revision;
   const contractCents = book.lines.reduce((sum, item) => sum + item.approvedCents, 0);
@@ -322,7 +370,7 @@ async function agentBillsChangeOrders(call: Call, jobId: string, appFetch: typeo
     return result;
   };
   const add = (changeOrderId: string, amountCents: number) =>
-    send('draws.add_change_order', `add-${changeOrderId}`, { changeOrder: { changeOrderId, amountCents, description: 'Add a side door' } });
+    send('draws.add_change_order', `add-${changeOrderId}`, { changeOrder: { taxable: true, changeOrderId, amountCents, description: 'Add a side door' } });
   const approve = (changeOrderId: string) =>
     send('draws.approve_change_order', `approve-${changeOrderId}`, { changeOrderId, approvedBy: 'Synthetic Customer', approvedOn: '2020-01-01' });
   await add('co-draft', 2000);
@@ -349,7 +397,6 @@ async function agentBillsChangeOrders(call: Call, jobId: string, appFetch: typeo
 
   for (const [drawId, currentCents] of [['co-draw-1', 6000], ['co-draw-2', 4000]] as const) {
     await send('draws.create_draft', `draft-${drawId}`, { drawId });
-    await send('draws.set_tax_rate', `tax-${drawId}`, { drawId, taxRateBps: 0 });
     await send('draws.set_line_amount', `amount-${drawId}`, { drawId, lineId: 'co-1', currentCents });
     const issued = await send('draws.issue_draw', `issue-${drawId}`, { drawId });
     const packet = (issued.data as { snapshot: DrawPacketSnapshot }).snapshot;
@@ -361,7 +408,8 @@ async function agentBillsChangeOrders(call: Call, jobId: string, appFetch: typeo
   const app = await readDrawsStanding(jobId, appFetch);
   assert.equal(app.kind, 'accepted');
   assert.deepEqual(app.state.book.changeOrders?.map((order) => [order.number, order.status]), [[1, 'approved'], [2, 'void']]);
-  assert.equal(app.state.book.draws.find((draw) => draw.drawId === 'co-draw-2')?.issue?.snapshot.totals.subtotalCents, 4000);
+  const totals = app.state.book.draws.find((draw) => draw.drawId === 'co-draw-2')?.issue?.snapshot.totals;
+  assert.deepEqual([totals?.subtotalCents, totals?.taxCents, totals?.customerChargeCents], [3695, 305, 4000]);
 }
 
 async function agentBillsCostPlus(call: Call, jobId: string, appFetch: typeof fetch, wholeJob: boolean) {
@@ -391,7 +439,6 @@ async function agentBillsCostPlus(call: Call, jobId: string, appFetch: typeof fe
   await send('draws.attach_bill', 'attach', { billId: 'cost', lineId });
   for (const drawId of ['draw-1', 'draw-2']) {
     await send('draws.create_draft', `draft-${drawId}`, { drawId });
-    await send('draws.set_tax_rate', `tax-${drawId}`, { drawId, taxRateBps: 0 });
   }
   const drawId = 'draw-1';
   const breach = await command('draws.set_line_amount', 'over', { drawId, lineId, currentCents: 7 });
@@ -416,14 +463,14 @@ async function agentBillsCostPlus(call: Call, jobId: string, appFetch: typeof fe
   }]);
   const savedInvoice = ok(await call('billing.reprint_invoice', { invoiceId }));
   const face = savedInvoice.face as { lines: { lineId: string; amountCents: number }[] };
-  assert.deepEqual(face.lines.map(({ lineId, amountCents }) => [lineId, amountCents]), [['cost-plus', 6]]);
+  assert.deepEqual(face.lines.map(({ lineId, amountCents }) => [lineId, amountCents]), [['materials', 6]]);
   refusedWith(await command('draws.issue_draw', 'issue-2-over', { drawId: 'draw-2' }), 'line_ceiling_exceeded');
 
   await send('draws.detach_bill', 'detach', { billId: 'cost' });
   refusedWith(await command('draws.bill_remainder', 'remainder-missing-cost', { drawId: 'draw-2', lineId }), 'cost_plus_cost_missing');
   refusedWith(await command('draws.issue_draw', 'issue-2-missing', { drawId: 'draw-2' }), 'cost_plus_cost_missing');
   await send('draws.set_line_amount', 'clear', { drawId: 'draw-2', lineId, currentCents: 0 });
-  await send('draws.add_contingency_row', 'contingency', { drawId: 'draw-2', row: { rowId: 'extra', description: 'Synthetic work', amountCents: 10 } });
+  await send('draws.add_contingency_row', 'contingency', { drawId: 'draw-2', row: { taxable: true, rowId: 'extra', description: 'Synthetic work', amountCents: 10 } });
   await send('draws.issue_draw', 'issue-2', { drawId: 'draw-2' });
 
   assert.deepEqual(ok(await call('draws.reprint_packet', { jobId, drawId })).data, snapshot);
@@ -598,7 +645,7 @@ test('CLI and MCP close out a mixed job, freeze both waivers, and reopen the Fin
       return answer;
     };
     const addOrder = async (changeOrderId: string, amountCents: number) => {
-      await send(mcp, 'add_change_order', `add-${changeOrderId}`, { changeOrder: { changeOrderId, description: 'Add a side door', amountCents } });
+      await send(mcp, 'add_change_order', `add-${changeOrderId}`, { changeOrder: { taxable: true, changeOrderId, description: 'Add a side door', amountCents } });
       await send(mcp, 'approve_change_order', `approve-${changeOrderId}`, { changeOrderId, approvedBy: 'Synthetic Customer', approvedOn: '2020-01-01' });
     };
     const attachCost = async (billId: string, amountCents: number) => {
@@ -607,7 +654,6 @@ test('CLI and MCP close out a mixed job, freeze both waivers, and reopen the Fin
     };
     const startDraw = async (drawId: string) => {
       await send(app, 'create_draft', `draft-${drawId}`, { drawId });
-      await send(app, 'set_tax_rate', `tax-${drawId}`, { drawId, taxRateBps: 825 });
     };
     const bill = (drawId: string, lineId: string, currentCents: number) =>
       send(app, 'set_line_amount', `bill-${drawId}-${lineId}`, { drawId, lineId, currentCents });
@@ -623,10 +669,10 @@ test('CLI and MCP close out a mixed job, freeze both waivers, and reopen the Fin
     await send(app, 'apply_percent_complete', 'doors-half', { drawId: 'progress', lineId: 'exterior-doors', percentCompleteBps: 5000 });
     await bill('progress', 'materials', 16_500);
     await bill('progress', 'co-1', 60_000);
-    await send(app, 'add_contingency_row', 'extra', { drawId: 'progress', row: { rowId: 'c1', description: 'Extra work', amountCents: 12_000, attributedLineId: 'exterior-doors', costCode: null } });
+    await send(app, 'add_contingency_row', 'extra', { drawId: 'progress', row: { taxable: true, rowId: 'c1', description: 'Extra work', amountCents: 12_000, attributedLineId: 'exterior-doors', costCode: null } });
     const progress = await readInvoice(await send(cli, 'issue_draw', 'progress-issue', { drawId: 'progress' }));
     assert.equal(progress.face.waiver?.kind, 'conditional_progress');
-    assert.equal(progress.face.waiver.amountCents, 363_720);
+    assert.equal(progress.face.waiver.amountCents, 336_000);
     assert.equal(progress.face.waiver.amountCents, progress.face.totalCents);
 
     await addOrder('co-2', 50_000);
@@ -663,7 +709,7 @@ test('CLI and MCP close out a mixed job, freeze both waivers, and reopen the Fin
     const final = await readInvoice(issued);
     const savedPacket = final.face.packet;
     assert.ok(savedPacket?.final);
-    assert.deepEqual([savedPacket.totals.subtotalCents, savedPacket.totals.taxCents, final.face.totalCents], [339_100, 27_976, 367_076]);
+    assert.deepEqual([savedPacket.totals.subtotalCents, savedPacket.totals.taxCents, final.face.totalCents], [339_100, 0, 339_100]);
     assert.deepEqual(savedPacket.totals.final, {
       'fixed-price': { approvedCents: 495_000, billedCents: 495_000, varianceCents: 0 },
       'cost-plus': { approvedCents: 22_000, billedCents: 23_100, varianceCents: 1100 },
@@ -674,7 +720,7 @@ test('CLI and MCP close out a mixed job, freeze both waivers, and reopen the Fin
     });
     assert.equal(final.face.waiver?.kind, 'conditional_final');
     assert.equal(final.face.waiver.amountCents, final.face.totalCents);
-    assert.match(final.face.waiver.body, /Synthetic final wording for INV-0002, \$3,670\.76/);
+    assert.match(final.face.waiver.body, /Synthetic final wording for INV-0002, \$3,391\.00/);
     const retry = ok(await mcp('draws.issue_draw', issue));
     assert.equal(retry.replayed, true);
     assert.deepEqual(retry.invoice, issued.invoice);

@@ -122,7 +122,21 @@
 
 /* -------------------------------------------------------------- draft editor */
 
-.draft-editor { display: grid; gap: var(--base-size-12); min-width: 0; }
+.draft-editor { display: grid; gap: var(--base-size-12); min-width: 0; width: min(100%, 960px); }
+
+.draft-amount { position: relative; }
+.draft-lines .draft-amount:has(.draft-amount-text):not(:focus-within) .cell-edit input { color: transparent; }
+.draft-amount-text {
+  position: absolute;
+  inset-inline: calc(var(--base-size-6) + var(--borderWidth-thin));
+  top: 50%;
+  translate: 0 -50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.draft-amount:focus-within .draft-amount-text { display: none; }
 
 .draft-fields {
   display: grid;
@@ -273,6 +287,8 @@
 .invoice-totals .is-total dd { font-weight: 700; }
 .invoice-totals .is-missing dd { font-weight: 500; font-style: italic; }
 .invoice-face .invoice-totals .is-missing dd { color: var(--muted); }
+.invoice-tax-mark { text-decoration: none; font-weight: 600; }
+.invoice-tax-note { width: min(100%, 20rem); margin: var(--base-size-8) 0 0 auto; font-size: 0.875rem; }
 .invoice-totals.is-draft .is-missing dd { color: var(--theme-text-muted); }
 
 .invoice-totals.is-draft { width: 100%; margin: 0; padding: 10px 12px; background: var(--theme-content); border: 1px solid var(--theme-border); }

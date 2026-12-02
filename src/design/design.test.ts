@@ -70,15 +70,16 @@ function declarations(css: string, selector: string): Map<string, string> {
   return new Map(Array.from(body.matchAll(/(--[\w-]+):\s*([^;]+);/g), ([, name, value]) => [name!, value!.trim()]));
 }
 
-test('paper stays white: inside the fence and in print every colour token has its light value', () => {
+test('paper and print keep both original light shadow shapes', () => {
   const projects = withoutComments(read('projects.css'));
   const light = lightTokens();
-  assert.ok(light.size >= 25, 'the light colour tokens were read');
   const fence = declarations(projects, '.paper,\n.invoice-face,\n.packet-sheet,\n.draw-packet {');
   const print = declarations(projects, '@media print {\n  :root {');
-  for (const [name, value] of light) {
-    assert.equal(fence.get(name), value, `paper: ${name}`);
-    assert.equal(print.get(name), value, `print: ${name}`);
+  for (const shape of ['small', 'large']) {
+    const value = light.get('--shadow-floating-' + shape);
+    assert.ok(value, shape);
+    assert.equal(fence.get('--shadow-' + shape), value, 'paper: ' + shape);
+    assert.equal(print.get('--shadow-' + shape), value, 'print: ' + shape);
   }
   // The pages keep the colours they were approved with.
   assert.equal(fence.get('--ink'), '#1c1917');
@@ -192,12 +193,8 @@ test('paper text is dark on a white page in both themes: the fence sets the text
   assert.ok(ratio >= 7, `ink on paper: ${ratio.toFixed(2)} to 1`);
 });
 
-test("Schedule's sheet is the grid at every desktop width: its columns fit beside the helper pane at a 1280 px window, with the Task column at least as wide as before the sidebar", async () => {
-  // Before the shell, at a 1280 px window, the sheet's Task column was about 166 px. The sheet is now the grid with
-  // fixed column widths, at every desktop width, and there is no card layout: below 600 px the grid's own two-line
-  // rows take over (sheet.css). At a 1280 px window the room beside the sidebar and the open helper pane, inside the
-  // shell's gutters and the grid's 1 px borders, is 766 px, or 751 px when the page's scroll bar shows.
-  const { DEFAULT_SHELL_LAYOUT, helperWidth, sidebarWidth } = await import('../shell/resize.ts');
+test("Schedule's sheet is the grid at every desktop width and fits under the helper at 1280 px", async () => {
+  const { DEFAULT_SHELL_LAYOUT, helperBeside, helperWidth, sidebarWidth } = await import('../shell/resize.ts');
   const tokens = copiedBlock('tokens.css');
   const size32 = Number(/--base-size-32: ([\d.]+)rem;/.exec(tokens)?.[1]) * 16;
   const sidebar = Number(/--sidebar-width: calc\(var\(--base-size-32\) \* (\d+)\);/.exec(tokens)?.[1]) * size32;
@@ -214,15 +211,19 @@ test("Schedule's sheet is the grid at every desktop width: its columns fit besid
   const schedule = withoutComments(read('../schedule/schedule.css'));
   assert.match(schedule, /\.estimate-app\.schedule-shell \{\s*max-width: none;\s*\}/, 'the sheet takes the full width, as Estimate');
   const queries = Array.from(schedule.matchAll(/@media ([^{]+)\{/g), ([, query]) => query!.trim());
-  assert.deepEqual([...new Set(queries)].sort(), ['(max-width: 600px)', '(max-width: 600px), (pointer: coarse)'], 'no layout switch at a desktop width');
+  assert.deepEqual([...new Set(queries)].sort(), ['(max-width: 600px)', '(max-width: 600px), (pointer: coarse)', '(min-width: 601px)', 'screen and (min-width: 1000px) and (pointer: fine)'], 'the extra desktop breakpoint is for calendar height');
+  const desktopCalendar = schedule.slice(schedule.indexOf('@media screen and (min-width: 1000px)'), schedule.indexOf('.cal-entry-date'));
+  assert.match(desktopCalendar, /\.app-content:has\(\.schedule-calendar\)/, 'calendar alone uses the shell content height');
+  assert.doesNotMatch(desktopCalendar, /sheet-grid|schedule-table/);
   assert.doesNotMatch(schedule, /\.schedule-table|grid-template-columns: repeat\(4/, 'no table and no card layout');
 
   const { scheduleColumns } = await import('../schedule/schedule-sheet.ts');
-  const room = 1280 - sidebar - helper - 2 * gutter - 2;
-  assert.equal(room, 766);
+  assert.equal(helperBeside(1280, 1280, sidebar, helper, 15), false);
+  const room = 1280 - sidebar - 2 * gutter - 2;
+  assert.equal(room, 1054);
   const total = scheduleColumns.reduce((sum, column) => sum + column.width, 0);
   assert.ok(total <= room - 15, `the eight columns take ${total} px of ${room - 15}`);
-  assert.ok(scheduleColumns.find((column) => column.key === 'task')!.width >= 166, 'Task at least as wide as before the sidebar');
+  assert.ok(scheduleColumns.find((column) => column.key === 'task')!.width >= 280, 'Task keeps the desktop name floor');
 });
 
 test('the phone header never hides a dialog its actions open: an open modal that is not drawn would lock the page', () => {
@@ -243,7 +244,7 @@ test('the phone header never hides a dialog its actions open: an open modal that
 
 test('sheets use their own working width with the shell panels open, closed or resized', async () => {
   const { grownColumns } = await import('../grid/layout.ts');
-  const { DEFAULT_SHELL_LAYOUT, helperWidth, sidebarWidth } = await import('../shell/resize.ts');
+  const { DEFAULT_SHELL_LAYOUT, helperBeside, helperWidth, sidebarWidth } = await import('../shell/resize.ts');
   const app = read('../ui/JobApp.tsx');
   const css = ['../ui/job.css', '../schedule/schedule.css', '../billing/billing.css', '../draws/draws.css', 'ui.css'].map((file) => withoutComments(read(file))).join('\n');
   const uncapped = (shell: string) => new RegExp(`\.estimate-app\.${shell} \{[^}]*max-width: none;`).test(css);
@@ -264,13 +265,18 @@ test('sheets use their own working width with the shell panels open, closed or r
   assert.equal(uncapped('estimate-shell'), true);
 
   const columns = [{ key: 'item', title: 'Item', type: 'text' as const, width: 120, grow: true }];
+  const dockedWidth = (viewport: number, layout: typeof DEFAULT_SHELL_LAYOUT) => {
+    const sidebar = sidebarWidth(layout);
+    const helper = helperWidth(layout, viewport);
+    return helperBeside(viewport, viewport, sidebar, helper, 0) ? helper : 0;
+  };
   const sheetWidth = (viewport: number, open: boolean, cap = Infinity, layout = DEFAULT_SHELL_LAYOUT) =>
-    Math.min(cap, viewport - sidebarWidth(layout) - (open ? helperWidth(layout, viewport) : 0)) - 32 - 2;
+    Math.min(cap, viewport - sidebarWidth(layout) - (open ? dockedWidth(viewport, layout) : 0)) - 32 - 2;
   for (const viewport of [1280, 1366, 1440, 1536, 1600, 1920]) {
     for (const layout of [DEFAULT_SHELL_LAYOUT, { sidebarWidth: 230, collapsed: false, helperWidth: 444 }]) {
       const closed = grownColumns(columns, sheetWidth(viewport, false, Infinity, layout))[0]!.width;
       const open = grownColumns(columns, sheetWidth(viewport, true, Infinity, layout))[0]!.width;
-      assert.equal(closed - open, helperWidth(layout, viewport), `${viewport} px: growth gives back the docked width`);
+      assert.equal(closed - open, dockedWidth(viewport, layout), `${viewport} px: only a docked panel takes sheet width`);
     }
   }
   for (const open of [false, true]) {

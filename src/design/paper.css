@@ -9,14 +9,13 @@
   overflow-wrap: anywhere;
 }
 
-.accept-dialog:has(.paper-check) {
-  width: min(42rem, calc(100% - var(--base-size-16)));
-  max-height: calc(100dvh - var(--base-size-16));
-}
-
 .accept-dialog:has(.paper-check) form {
   grid-template-rows: auto minmax(0, 1fr) auto;
-  max-height: calc(100dvh - var(--base-size-48));
+  max-height: calc(100dvh - var(--base-size-32) - (2 * var(--dialog-padding)));
+}
+
+@media (max-width: 600px) {
+  .accept-dialog:has(.paper-check) form { max-height: calc(75dvh - (2 * var(--dialog-padding))); }
 }
 
 .paper-check {
@@ -79,9 +78,9 @@
   font-size: 1.35rem;
 }
 
-/* Contract pricing and owner-paid use the proposal's column widths. Quantity, responsibility and money stay whole. */
-[data-packet="contract"] .packet-table:not([data-schedule]) th:last-child,
-[data-packet="contract"] .packet-table:not([data-schedule]) td:last-child {
+/* Contract pricing uses the proposal's column widths. Quantity, responsibility and money stay whole. */
+[data-packet="contract"] [data-pricing] th:last-child,
+[data-packet="contract"] [data-pricing] td:last-child {
   width: 9rem;
   padding-right: 0;
   text-align: right;
@@ -89,8 +88,8 @@
   overflow-wrap: normal;
 }
 
-[data-packet="contract"] .packet-table:not([data-schedule]) th:nth-child(2),
-[data-packet="contract"] .packet-table:not([data-schedule]) td[data-quantity] {
+[data-packet="contract"] [data-pricing] th:nth-child(2),
+[data-packet="contract"] [data-pricing] td[data-quantity] {
   width: 7rem;
   white-space: nowrap;
   overflow-wrap: normal;
@@ -125,7 +124,7 @@
   }
 
   .packet-sheet [data-packet="proposal"] .packet-table td::before,
-  .packet-sheet [data-packet="contract"] .packet-table td::before {
+  .packet-sheet [data-packet="contract"] [data-pricing] td::before {
     content: none;
   }
 
@@ -149,7 +148,7 @@
   .packet-sheet [data-schedule] td:nth-child(3)::after { content: " workdays"; }
   .packet-sheet [data-schedule] td:nth-child(4)::before { content: "Follows "; }
 
-  .packet-sheet [data-packet="contract"] .packet-table tbody tr {
+  .packet-sheet [data-packet="contract"] [data-pricing] tbody tr {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     grid-template-areas: "item amount" "info other";
@@ -159,7 +158,7 @@
     gap: 0 12px;
   }
 
-  .packet-sheet [data-packet="contract"] .packet-table tbody tr > td[data-label] {
+  .packet-sheet [data-packet="contract"] [data-pricing] tbody tr > td[data-label] {
     display: block;
     border: 0;
     padding: 0;
@@ -169,8 +168,7 @@
     overflow-wrap: anywhere;
   }
 
-  .packet-sheet [data-packet="contract"] .packet-table:not([data-schedule]) tbody tr > td:last-child,
-  .packet-sheet [data-packet="contract"] .packet-table[data-owner-paid] tbody tr > td:nth-child(2) {
+  .packet-sheet [data-packet="contract"] [data-pricing] tbody tr > td:last-child {
     white-space: nowrap;
     overflow-wrap: normal;
   }

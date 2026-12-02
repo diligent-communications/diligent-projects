@@ -38,10 +38,12 @@ function same(left: Map<string, string>, right: Map<string, string>, properties:
   for (const property of properties) assert.equal(right.get(property), left.get(property), property);
 }
 
+const tableSelector = (paper: 'proposal' | 'contract') =>
+  paper === 'proposal' ? '.packet-table:not([data-schedule])' : '[data-pricing]';
 const amountSelector = (paper: 'proposal' | 'contract') =>
-  `[data-packet="${paper}"] .packet-table:not([data-schedule]) th:last-child, [data-packet="${paper}"] .packet-table:not([data-schedule]) td:last-child`;
+  `[data-packet="${paper}"] ${tableSelector(paper)} th:last-child, [data-packet="${paper}"] ${tableSelector(paper)} td:last-child`;
 const quantitySelector = (paper: 'proposal' | 'contract') =>
-  `[data-packet="${paper}"] .packet-table:not([data-schedule]) th:nth-child(2), [data-packet="${paper}"] .packet-table:not([data-schedule]) td[data-quantity]`;
+  `[data-packet="${paper}"] ${tableSelector(paper)} th:nth-child(2), [data-packet="${paper}"] ${tableSelector(paper)} td[data-quantity]`;
 
 test('the contract pricing columns match the proposal, and money does not wrap', () => {
   const proposal = read('./job.css');
@@ -62,12 +64,12 @@ test('the contract pricing columns match the proposal, and money does not wrap',
   assert.equal(responsibility.get('white-space'), 'nowrap');
 
   const proposalRow = '.packet-sheet [data-packet="proposal"] .packet-table tbody tr';
-  const contractRow = '.packet-sheet [data-packet="contract"] .packet-table tbody tr';
+  const contractRow = '.packet-sheet [data-packet="contract"] [data-pricing] tbody tr';
   same(declarations(paper, proposalRow, phone), declarations(paper, contractRow, phone),
     ['display', 'grid-template-columns', 'grid-template-areas', 'min-height']);
 
   const money = declarations(paper,
-    '.packet-sheet [data-packet="contract"] .packet-table:not([data-schedule]) tbody tr > td:last-child, .packet-sheet [data-packet="contract"] .packet-table[data-owner-paid] tbody tr > td:nth-child(2)',
+    '.packet-sheet [data-packet="contract"] [data-pricing] tbody tr > td:last-child',
     phone);
   assert.equal(money.get('white-space'), 'nowrap');
   assert.equal(money.get('overflow-wrap'), 'normal');

@@ -47,6 +47,7 @@ export type PinnedChangeOrder = {
   changeOrderId: string;
   description: string;
   amountCents: number;
+  taxable?: boolean;
   attributedLineId: string | null;
   lineLabel: string;
 };
@@ -76,6 +77,7 @@ export function openedDraftHeld(pin: PinnedChangeOrder, live: LiveChangeOrder): 
     && live.status === 'draft'
     && live.description === pin.description
     && live.amountCents === pin.amountCents
+    && live.taxable === pin.taxable
     && live.attributedLineId === pin.attributedLineId
     && live.lineLabel === pin.lineLabel;
 }

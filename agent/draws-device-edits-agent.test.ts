@@ -186,7 +186,6 @@ async function fixture(t: TestContext) {
     const customerId = 'synthetic-bill-to';
     ok(await call('billing.create_customer', { requestId: 'synthetic-bill-to-request', customerId, name: 'Sample Customer' }));
     ok(await write(call, 'contract.record_signed', { signedBy: 'Sample Customer', signedOn: '2026-11-30' }));
-    ok(await write(call, 'draws.set_tax_rate', { drawId, taxRateBps: 0 }));
     ok(await write(call, 'draws.set_line_amount', { drawId, lineId, currentCents }));
     return ok(await write(call, 'draws.issue_draw', { drawId, billToCustomerId: customerId }));
   };

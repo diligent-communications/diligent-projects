@@ -1,3 +1,4 @@
+import { displayDate } from './display-date.ts';
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { showDocument } from '../draws/draws-documents';
 import { readBillDocumentView } from '../draws/vendor-bills';
@@ -23,7 +24,7 @@ export function contractBarState(standing: ContractStanding) {
       if (!signing) return { label: 'Signing unavailable', action: null };
       const attached = status === 'signed_copy_attached';
       return {
-        label: `Signed by ${signing.signedBy} · ${signing.signedOn} · ${attached ? 'signed copy attached' : 'copy pending'}`,
+        label: `Signed by ${signing.signedBy} · ${displayDate(signing.signedOn)} · ${attached ? 'signed copy attached' : 'copy pending'}`,
         action: attached ? 'open' as const : 'attach' as const,
         signing,
       };

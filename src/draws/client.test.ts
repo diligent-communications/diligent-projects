@@ -60,14 +60,15 @@ import { billDocumentBlobType, billDocumentOpenMode, billFileAccept, readBillDoc
 
 const person = { kind: 'person' as const };
 
-function run(book: DrawBook, command: DrawCommand): DrawBook {
+function run(book: DrawBook, command: DrawCommand | { acceptedTaxRate: number }): DrawBook {
+  if ('acceptedTaxRate' in command) return { ...book, taxRateBps: command.acceptedTaxRate };
   return applyDrawCommand(book, command, { actor: person, requestId: 'r', now: '2026-11-30T00:00:00.000Z', chargeId: 'chg-test' });
 }
 
 function draftBook(): DrawBook {
   let book = run(syntheticDrawBook(), { type: 'create_draft', drawId: 'd1' });
   book = run(book, { type: 'create_draft', drawId: 'd2' });
-  book = run(book, { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 825 });
+  book = run(book, { acceptedTaxRate: 825 });
   return run(book, { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 100_000 });
 }
 
@@ -125,9 +126,10 @@ test('review 1: the screen keeps drafts in its own table, not in field cleanup',
   const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8') + readFileSync(new URL('./DrawsSheet.tsx', import.meta.url), 'utf8') + readFileSync(new URL('./DrawsPanes.tsx', import.meta.url), 'utf8') + readFileSync(new URL('./DrawSummary.tsx', import.meta.url), 'utf8');
   const panel = readFileSync(new URL('./DrawHelperPanel.tsx', import.meta.url), 'utf8');
   assert.doesNotMatch(screen, /usePendingReport|reportPending/, 'no unmount cleanup clears a pending edit');
-  for (const field of ["draftKey('amount', drawId", "draftKey('percent', drawId", "draftKey('tax', draw.drawId)", "draftKey('fund', '*')"]) {
+  for (const field of ["draftKey('amount', drawId", "draftKey('percent', drawId", "draftKey('fund', '*')"]) {
     assert.ok(screen.includes(field), field);
   }
+  assert.doesNotMatch(screen, /draftKey\('tax'/, 'the accepted rate has no local edit');
   assert.match(screen, /pendingForDraw\(drafts, draw\.drawId\)/);
   assert.match(screen, /const pending = contingencyFormPending\(row\)/);
   assert.match(screen, /for \(const \{ key, pending \} of pendingAdds\) draftPending\[draftKey\(key, draw.drawId\)\] = pending/);
@@ -351,11 +353,6 @@ test('Draws styles stay in the screen or its shell hooks and do not collide with
   const headers = [...css.matchAll(/([^{};]+)\{/g)].map((match) => (match[1] ?? '').trim()).filter((header) => !header.startsWith('@'));
   assert.ok(headers.length > 50, 'rules were found');
   const pageCap = '.estimate-app.draws-shell';
-  const headerScopes = new Set([
-    '.draws-head-facts',
-    '.view-meta:has(> .draws-head-facts) > span:first-child:not(.draws-head-facts)',
-    '.view-meta:has(> .draws-head-facts) > .view-select',
-  ]);
   let pageCapRules = 0;
   for (const header of headers) {
     for (const selector of header.split(',')) {
@@ -364,12 +361,10 @@ test('Draws styles stay in the screen or its shell hooks and do not collide with
         pageCapRules += 1;
         continue;
       }
-      if (headerScopes.has(trimmed)) continue;
-      assert.match(trimmed, /^\.draws-screen(?![\w-])/, `scoped: ${trimmed}`);
+      assert.match(trimmed, /^\.(?:draws-screen|draw-change-order)(?![\w-])/, `scoped: ${trimmed}`);
     }
   }
   assert.equal(pageCapRules, 1, 'one page-width rule');
-  for (const selector of headerScopes) assert.ok(headers.some((header) => header.split(',').map((part) => part.trim()).includes(selector)), selector);
   assert.doesNotMatch(css, /(?<![\w-])\.helper-detail/, 'the Estimate Bid Helper class is not styled here');
   assert.doesNotMatch(css, /\.num(?![\w-])/, 'no generic .num rule');
   // Markup uses only the Draws names, so job.css `.helper-detail:not([open]) > :not(summary)` can never hide the expanded Draw Helper.
@@ -526,7 +521,7 @@ test('0, then 500, then 0 again before the 500 answers sends the final 0', async
 
 test('a Contingency add that answers after more typing keeps the new charge; the form clears only what was sent', () => {
   const identity = freshAddIdentity();
-  const sent = { description: 'Extra blocking', amount: '200', lineId: '', costCode: '' };
+  const sent = { description: 'Extra blocking', amount: '200', lineId: '', costCode: '', taxable: false };
   const latestSame: ContingencyForm = { ...emptyContingencyForm(), ...sent, identity };
   const saved = identityAfterOutcome(identity, { ok: true, code: null });
   const cleared = contingencyFormAfterAdd(latestSame, sent, saved, null);
@@ -688,21 +683,21 @@ test('a book for another job never replaces the one shown (the screen remounts p
   assert.match(screen, /if \(addRows.drawId !== editableDrawId\) setAddRows\(\{ drawId: editableDrawId, forms: \{\} \}\);/);
 });
 
-test('the Draw Helper shows the chosen This Draw amount and its charge with tax, and Vendor bills open before any Draw', () => {
-  let book = run(syntheticDrawBook(), { type: 'create_draft', drawId: 'd1' });
+test('the Draw Helper shows the chosen amount and its tax choice, and Vendor bills open before any Draw', () => {
+  let book = run(syntheticDrawBook(null), { type: 'create_draft', drawId: 'd1' });
   book = run(book, { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 100_000 });
   const untaxed = drawHelperRow(book, 'd1', 'ln-walls');
   assert.equal(untaxed.actualDrawCents, 100_000);
   assert.equal(untaxed.actualTaxCents, null, 'no tax rate yet: missing, not $0');
-  assert.equal(untaxed.actualCustomerChargeCents, null);
-  const taxed = drawHelperRow(run(book, { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 825 }), 'd1', 'ln-walls');
-  assert.equal(taxed.actualTaxCents, 8_250);
-  assert.equal(taxed.actualCustomerChargeCents, 108_250);
-  assert.equal(drawHelperRow(run(book, { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 }), 'd1', 'ln-walls').actualCustomerChargeCents, 100_000);
+  assert.equal(untaxed.actualCustomerChargeCents, 100_000);
+  const taxed = drawHelperRow(run(book, { acceptedTaxRate: 825 }), 'd1', 'ln-walls');
+  assert.equal(taxed.actualTaxCents, 7_621);
+  assert.equal(taxed.actualCustomerChargeCents, 100_000);
+  assert.equal(drawHelperRow(run(book, { acceptedTaxRate: 0 }), 'd1', 'ln-walls').actualCustomerChargeCents, 100_000);
 
   const panel = readFileSync(new URL('./DrawHelperPanel.tsx', import.meta.url), 'utf8');
   const figures = panel.slice(panel.indexOf('data-helper-figures="draw"'), panel.indexOf('data-helper-figures="profit"'));
-  assert.ok(figures.includes('row.actualDrawCents') && figures.includes('row.actualCustomerChargeCents') && figures.includes('row.actualTaxCents'), 'shown for every open line, not only when it differs from a suggestion');
+  assert.ok(figures.includes('row.actualDrawCents') && figures.includes('row.taxable') && !figures.includes('row.actualTaxCents'), 'every line shows its amount and choice without a per-line tax figure');
   const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
   assert.match(screen, /\{!draw \|\| view === 'sheet' \? \(\s*<VendorBillPanel/);
   const conditional = screen.slice(screen.indexOf('{!draw ? ('), screen.indexOf('{!draw || view'));
@@ -895,7 +890,7 @@ test('against the server, a refusal by the screen’s own check offers to read t
   let calls = 0;
   const outcome = await runScreenCommand(
     { book: unfunded, revision: 3 },
-    { type: 'add_contingency_row', drawId: 'd1', row: { rowId: 'c1', description: 'Extra', amountCents: 5_000, attributedLineId: null, costCode: null } },
+    { type: 'add_contingency_row', drawId: 'd1', row: { taxable: true, rowId: 'c1', description: 'Extra', amountCents: 5_000, attributedLineId: null, costCode: null } },
     {
       actor: person,
       onCommand: () => {

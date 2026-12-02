@@ -1,5 +1,59 @@
 import type { SheetColumn } from './layout.ts';
 
+/** Measure the actual cell font, including both cell insets and the column rule. */
+export function sheetTextWidths(
+  root: HTMLElement,
+  columns: readonly SheetColumn[],
+  rows: readonly { values: Record<string, string | number | null> }[],
+) {
+  const widths = new Map<string, number>();
+  const canvas = root.ownerDocument.createElement('canvas').getContext('2d');
+  if (!canvas) return widths;
+  for (const { key, fitText, type } of columns) {
+    if (!fitText) continue;
+    const selector = `.tabulator-cell[tabulator-field="_b_${CSS.escape(key)}"]`;
+    const cell = root.querySelector<HTMLElement>(selector);
+    if (cell && type === 'cents') {
+      widths.set(key, moneyWidth(root, selector, cell, canvas));
+      continue;
+    }
+    const text = cell?.querySelector<HTMLElement>('.row-title, .cell-text > span');
+    if (!cell || !text) continue;
+    const style = getComputedStyle(cell);
+    const font = getComputedStyle(text);
+    canvas.font = `${font.fontWeight} ${font.fontSize} ${font.fontFamily}`;
+    const insets = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight) + parseFloat(style.borderRightWidth);
+    const longest = rows.reduce((width, row) => {
+      const name = row.values[key];
+      return typeof name === 'string' ? Math.max(width, canvas.measureText(name).width) : width;
+    }, 0);
+    widths.set(key, Math.ceil(longest + insets));
+  }
+  return widths;
+}
+
+function horizontalInsets(style: CSSStyleDeclaration) {
+  return parseFloat(style.paddingLeft) + parseFloat(style.paddingRight) +
+    parseFloat(style.borderLeftWidth) + parseFloat(style.borderRightWidth);
+}
+
+function moneyWidth(root: HTMLElement, selector: string, cell: HTMLElement, canvas: CanvasRenderingContext2D) {
+  const measure = (selector: string, text: (element: HTMLElement) => string, extra: (element: HTMLElement) => number) => {
+    const elements = [...root.querySelectorAll<HTMLElement>(selector)];
+    if (!elements.length) return 0;
+    const font = getComputedStyle(elements[0]!);
+    canvas.font = `${font.fontWeight} ${font.fontSize} ${font.fontFamily}`;
+    return elements.reduce((longest, element) => Math.max(longest, canvas.measureText(text(element)).width + extra(element)), 0);
+  };
+  const amount = measure(`${selector} .money`, (element) => element.textContent ?? '', () => 0);
+  const input = root.querySelector<HTMLInputElement>(`${selector} .cell-money input[data-cell-input]`);
+  const inputInsets = input ? horizontalInsets(getComputedStyle(input)) : 0;
+  const editable = measure(`${selector} .cell-money input[data-cell-input]`,
+    (element) => (element as HTMLInputElement).value,
+    (element) => inputInsets + ((element.closest('.cell-edit')?.nextElementSibling as HTMLElement | null)?.offsetWidth ?? 0));
+  return Math.ceil(Math.max(amount, editable) + horizontalInsets(getComputedStyle(cell)) + 2);
+}
+
 const BAND_TITLE = ':is(.row-band-category, .row-band-sub) .band-title';
 
 /** Decorate the DOM the pinned grid owns. Its own layout controls can replace the headers and rows. */

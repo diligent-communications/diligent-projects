@@ -1,3 +1,4 @@
+import { displayDate } from '../ui/display-date.ts';
 /** Invoices: the register on the grid, with status chips, one search box and New invoice above it. */
 import { useMemo, useState } from 'react';
 import { BillingHeader, invoiceHref } from './BillingChrome.tsx';
@@ -76,9 +77,9 @@ export function InvoicesScreen({ send }: { send: BillingWriter }) {
 export const registerColumns: SheetColumn[] = [
   { key: 'number', title: 'Number', type: 'text', width: 130 },
   { key: 'date', title: 'Date', type: 'text', width: 112 },
-  { key: 'customer', title: 'Customer', type: 'text', width: 220 },
-  { key: 'for', title: 'For', type: 'text', width: 156, grow: true },
-  { key: 'total', title: 'Total', type: 'cents', width: 128 },
+  { key: 'customer', title: 'Customer', type: 'text', width: 280, minWidth: 280, maxWidth: 420, shrink: 1, fitText: true },
+  { key: 'for', title: 'For', type: 'text', width: 100, grow: true },
+  { key: 'total', title: 'Total', type: 'cents', width: 128, minWidth: 128 },
   { key: 'status', title: 'Status', type: 'text', width: 224 },
 ];
 
@@ -93,7 +94,7 @@ export function registerRows(rows: readonly InvoiceRow[]): SheetRow[] {
     const customer = row.customerName ?? 'No customer';
     const total = row.totalCents === null ? null : formatMoney(row.totalCents);
     const status = <span className={`status-word ${tone[row.status]}`}>{statusText(row.status)}</span>;
-    const second = [row.issueDate ?? '', forText(row)].filter(Boolean).join(' · ');
+    const second = [displayDate(row.issueDate), forText(row)].filter(Boolean).join(' · ');
     return {
       key: row.invoiceId,
       className: `register-row is-${row.status}`,
@@ -105,7 +106,7 @@ export function registerRows(rows: readonly InvoiceRow[]): SheetRow[] {
             {second ? <span className="row-narrow">{second}</span> : null}
           </div>
         ),
-        date: <div className="cell cell-text"><span>{row.issueDate ?? ''}</span></div>,
+        date: <div className="cell cell-text"><span>{displayDate(row.issueDate)}</span></div>,
         customer: <div className="cell cell-text"><span className={row.customerName ? undefined : 'muted'}>{customer}</span></div>,
         for: <div className="cell cell-text"><span>{forText(row)}</span></div>,
         total: (

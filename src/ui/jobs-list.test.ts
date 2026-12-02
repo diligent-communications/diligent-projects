@@ -3,6 +3,7 @@
  * Billing screen tests are.
  */
 import assert from 'node:assert/strict';
+import { grownColumns } from '../grid/column-widths.ts';
 import { readFileSync } from 'node:fs';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -36,6 +37,9 @@ test('Jobs is a grid of job, customer, site and stage; a phone shows the job on 
   assert.deepEqual(jobNarrow, { main: 'job', side: 'stage', sideWidth: 112 });
   // Beside the 192 px sidebar at a 1280 px window, with the page's 16 px gutters, every column fits.
   assert.ok(jobColumns.reduce((sum, column) => sum + column.width, 0) <= 1280 - 192 - 32);
+  for (const [room, site] of [[1681, 1027], [1201, 547]] as const) {
+    assert.deepEqual(grownColumns(jobColumns, room, [], room, new Map([['customer', 366]])).map(({ width }) => width), [160, 366, site, 128]);
+  }
 
   const rows = jobRows([
     { jobId: 'SYN-JOB-1', customerName: 'Sample Customer', siteLabel: '12 Test Lane', stage: 'prospect' },

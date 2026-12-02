@@ -379,7 +379,10 @@ test('the rendered picker has accessible controls, two swatch strips per row and
   assert.equal(section.id, 'appearance');
   const state: AppearanceState = { choice: { mode: 'dark', theme: 'tokyo-night' }, customThemes: [], canChoose: true, feedback: 'idle' };
   const appearance = { choose: async () => {}, revert: async () => {}, importTheme: async () => {},
-    getTheme: async () => ({ ok: true as const, result: { theme: workshop } }) };
+    getTheme: async () => ({ ok: true as const, result: { kind: 'custom' as const, revision: 1, theme: workshop,
+      colours: { light: {}, dark: {} }, warnings: [] } }),
+    saveTheme: async () => ({ ok: false as const, error: { message: 'Unavailable' } }),
+    removeTheme: async () => ({ ok: false as const, error: { message: 'Unavailable' } }) };
   const render = (updates: Partial<AppearanceState> = {}) =>
     renderToStaticMarkup(createElement(AppearanceRows, { appearance, groups: section.groups, state: { ...state, ...updates } }));
   const markup = render();
@@ -398,6 +401,8 @@ test('the rendered picker has accessible controls, two swatch strips per row and
     assert.equal([...row.matchAll(/class="theme-swatch"/g)].length, 20, id);
     assert.match(row, /data-form="light"[\s\S]*data-form="dark"/);
     assert.ok(row.includes(`aria-label="Export ${preset.name}"`));
+    assert.doesNotMatch(row.split('popover="auto"')[0]!, />Export<\/button>/);
+    assert.match(row, /popover="auto"[^>]*><button[^>]*>Duplicate<\/button><button[^>]*>Export<\/button><\/div>/);
   }
   const target = { row: 'theme', id: 'tokyo-night' } as const;
   assert.match(render({ target, feedback: 'saving' }).split('data-setting="theme-tokyo-night"')[1]!, /role="status">Saving…/);
@@ -406,7 +411,8 @@ test('the rendered picker has accessible controls, two swatch strips per row and
     /role="alert">Appearance changed elsewhere.<\/span><button[^>]*>Revert<\/button>/);
 
   const empty = markup.split('data-settings-group="your-themes"')[1]!;
-  assert.match(empty, /<h3>Your themes<\/h3><button[^>]*>Import<\/button>/);
+  assert.match(empty, /<h3>Your themes<\/h3><div class="theme-group-actions"><button[^>]*>Import<\/button><button[^>]*>New theme<\/button>/);
+  assert.match(empty, /No themes of your own yet\./);
   assert.match(empty, /hidden="" type="file" accept="\.json"/);
   assert.doesNotMatch(empty, /type="radio"/);
   const custom = render({ choice: { mode: 'dark', theme: workshop.id }, customThemes: [customOption] });
@@ -417,6 +423,7 @@ test('the rendered picker has accessible controls, two swatch strips per row and
   assert.match(customRow, /<h3>Your themes<\/h3>/);
   assert.match(customRow, /Started from Gruvbox/);
   assert.match(customRow, /aria-label="Export Workshop"/);
+  assert.match(customRow, /<a href="#\/settings\/appearance\/theme\/theme_a0123456789b">Edit<\/a><button[^>]*>Duplicate<\/button><button[^>]*>Export<\/button><button[^>]*>Delete<\/button>/);
   assert.match(customRow, /<input(?=[^>]*\bvalue="theme_a0123456789b")(?=[^>]*\schecked="")[^>]*>/);
   assert.equal([...customRow.matchAll(/class="theme-swatch"/g)].length, 20);
   assert.match(render({ importStatus: { kind: 'saving' } }), /role="status">Saving…/);
@@ -427,6 +434,81 @@ test('the rendered picker has accessible controls, two swatch strips per row and
   const saved = render({ importStatus: { kind: 'saved', warnings } });
   assert.match(saved, /Saved with 4 warnings<div>Warning a\.<\/div><div>Warning b\.<\/div><div>Warning c\.<\/div>/);
   assert.doesNotMatch(saved, /Warning d\./);
+});
+
+test('an editor preview paints only this tab, restoring the installed choice and publishing only a confirmed save', async () => {
+  const first = page();
+  const second = page();
+  let writeCount = 0;
+  const storage = { ...first.storage, setItem(key: string, value: string) { writeCount++; first.storage.setItem(key, value); } };
+  const writes: { name: string; input: Record<string, unknown> }[] = [];
+  let chosen = workshop;
+  let revision = 4;
+  let choice = { mode: 'dark', theme: workshop.id };
+  const fetchTheme: typeof fetch = async (url, options) => {
+    const name = String(url).split('.').at(-1)!;
+    const { input, actor } = JSON.parse(options!.body as string);
+    assert.deepEqual(actor, { kind: 'person' });
+    if (name === 'list') return Response.json({ ok: true, result: { revision, choice, chosenTheme: chosen, themes: [customOption] } });
+    writes.push({ name, input });
+    if (input.baseRevision !== revision) return Response.json({ ok: false, error: { code: 'stale_base_revision', message: 'Changed elsewhere.' } });
+    revision++;
+    if (name === 'remove') {
+      choice = { ...choice, theme: 'github' };
+      return Response.json({ ok: true, result: { revision, choice } });
+    }
+    assert.equal(name, 'save');
+    chosen = input.theme;
+    return Response.json({ ok: true, result: { revision, theme: chosen, colours: { light: {}, dark: {} }, warnings: [
+      { form: 'dark', pair: 'text-muted on sidebar', message: 'Advisory check.' },
+    ] } });
+  };
+  first.browser.fetch = fetchTheme;
+  second.browser.fetch = fetchTheme;
+  const tab = createAppearance(first.browser as unknown as Window, storage);
+  const observer = createAppearance(second.browser as unknown as Window, storage);
+  await setImmediate();
+  const before = first.storage.getItem(themeKey);
+  writeCount = 0;
+
+  const draft = { ...workshop, dark: { ...workshop.dark, set: { ...workshop.dark.set, window: '#242424' } } };
+  tab.paintPreview({ form: 'light', values: { ...resolvePalette(draft.light, 'light'), window: '#dedede' } });
+  assert.equal(first.attributes.get('data-mode'), 'light');
+  assert.equal(first.values.get('--theme-window'), '#dedede');
+  assert.equal(second.attributes.get('data-mode'), 'dark');
+  assert.equal(second.values.get('--theme-window'), resolvePalette(workshop.dark, 'dark').window);
+  first.browser.dispatchEvent(new Event('focus'));
+  second.browser.dispatchEvent(new Event('focus'));
+  await setImmediate();
+  assert.equal(first.values.get('--theme-window'), '#dedede');
+  assert.equal(first.storage.getItem(themeKey), before);
+  assert.equal(writeCount, 0);
+  assert.equal(writes.length, 0);
+  tab.paintPreview();
+  assert.equal(first.attributes.get('data-mode'), 'dark');
+  assert.equal(first.values.get('--theme-window'), resolvePalette(workshop.dark, 'dark').window);
+
+  const stale = await tab.saveTheme(draft, 3);
+  assert.equal(stale.ok ? null : stale.error.code, 'stale_base_revision');
+  assert.equal(writeCount, 0);
+  const saved = await tab.saveTheme(draft, 4);
+  assert.ok(saved.ok);
+  assert.equal(saved.result.warnings[0]?.form, 'dark');
+  assert.deepEqual(writes[1]?.input.theme, draft);
+  assert.equal(writes[1]?.input.baseRevision, 4);
+  assert.equal(typeof writes[1]?.input.requestId, 'string');
+  assert.equal(writeCount, 1);
+  assert.equal(readTheme(storage)?.dark?.window, '#242424');
+  second.browser.dispatchEvent(Object.assign(new Event('storage'), { key: themeKey, newValue: first.storage.getItem(themeKey) }));
+  assert.equal(second.values.get('--theme-window'), '#242424');
+  assert.equal(observer.read().choice.theme, workshop.id);
+  const reload = page(first.storage.getItem(themeKey));
+  bootIn(reload);
+  assert.equal(reload.values.get('--theme-window'), '#242424');
+
+  assert.ok((await tab.removeTheme(workshop.id)).ok);
+  assert.equal(first.values.size, 0);
+  assert.deepEqual(readTheme(storage), { schema: 1, mode: 'dark', theme: 'github' });
 });
 
 test('Draws renders the status word with transparent money tints in a valid custom theme', async (t) => {

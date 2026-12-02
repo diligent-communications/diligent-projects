@@ -615,12 +615,12 @@ export function identityAfterOutcome(identity: AddIdentity, outcome: { ok: boole
   return { identity: identity.uncertain ? identity : freshAddIdentity(), reset: false };
 }
 
-export type ContingencyForm = { description: string; amount: string; lineId: string; costCode: string; error: string | null; identity: AddIdentity };
+export type ContingencyForm = { description: string; amount: string; lineId: string; costCode: string; taxable: boolean | null; error: string | null; identity: AddIdentity };
 
-export type ContingencyFields = Pick<ContingencyForm, 'description' | 'amount' | 'lineId' | 'costCode'>;
+export type ContingencyFields = Pick<ContingencyForm, 'description' | 'amount' | 'lineId' | 'costCode' | 'taxable'>;
 
 function sameContingencyFields(a: ContingencyFields, b: ContingencyFields): boolean {
-  return a.description === b.description && a.amount === b.amount && a.lineId === b.lineId && a.costCode === b.costCode;
+  return a.description === b.description && a.amount === b.amount && a.lineId === b.lineId && a.costCode === b.costCode && a.taxable === b.taxable;
 }
 
 /**
@@ -641,14 +641,14 @@ export function contingencyFormAfterAdd(
 }
 
 export function emptyContingencyForm(): ContingencyForm {
-  return { description: '', amount: '', lineId: '', costCode: '', error: null, identity: freshAddIdentity() };
+  return { description: '', amount: '', lineId: '', costCode: '', taxable: null, error: null, identity: freshAddIdentity() };
 }
 
 /** A typed Contingency charge that was not added blocks issue; a refused one is invalid. */
 export function contingencyFormPending(form: ContingencyForm | undefined): PendingState | null {
   if (!form) return null;
   if (form.error) return 'invalid';
-  return form.description.trim() || form.amount.trim() || form.costCode.trim() || form.lineId ? 'dirty' : null;
+  return form.description.trim() || form.amount.trim() || form.costCode.trim() || form.lineId || form.taxable !== null ? 'dirty' : null;
 }
 
 export type IssueGate = { canIssue: boolean; reasons: string[] };

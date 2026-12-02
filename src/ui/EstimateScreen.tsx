@@ -1,4 +1,5 @@
 import { useContext, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import type { DrawBook } from '../draws/model.ts';
 import { starterTemplate as template } from '../estimate/templates';
 import {
   calculationText,
@@ -139,6 +140,7 @@ type AddRow = Extract<EstimateSheetRow, { kind: 'add' }>;
 export function EstimateScreen({
   draft,
   amountLocked = false,
+  drawBook,
   onChange,
   pending,
   onPendingChange,
@@ -146,6 +148,7 @@ export function EstimateScreen({
 }: {
   draft: EstimateDraft;
   amountLocked?: boolean;
+  drawBook?: DrawBook;
   onChange: (recipe: (draft: EstimateDraft) => EstimateDraft) => void;
   /** Typed quantity and manual cost text not yet in the draft. The job screen holds it so it survives switching screens. */
   pending: PendingEstimateEdits;
@@ -823,6 +826,7 @@ export function EstimateScreen({
               <RowToggle name={row.name} expanded={row.expanded} onToggle={(expanded) => openItem(itemId, expanded)} />
               {narrow ? <button type="button" className="row-title row-open" data-estimate-row-focus="" onClick={() => openPane(row)}>{row.name}</button>
                 : nameField}
+              {row.grouped ? <span className="helper-word estimate-grouped-word">Grouped</span> : null}
             </div>
             <span className="row-narrow">{narrow && code ? <>{code} · </> : null}{lineLabel}{(partial || row.manualCount > 0) && <> · {status}</>}</span>
             {messages}
@@ -935,6 +939,11 @@ export function EstimateScreen({
   const paneId = narrow ? openedId : focusedId;
   const paneLine = paneId && paneId !== dismissedId ? sheet.find((row): row is Extract<EditableRow, { kind: 'line' }> => row.kind === 'line' && row.line.lineId === paneId) : undefined;
   const paneItem = paneId !== dismissedId ? sheet.find((row): row is Extract<EditableRow, { kind: 'item' }> => row.kind === 'item' && row.key === paneId) : undefined;
+  const paneDrawLines = paneItem && drawBook ? drawBook.lines.filter((line) =>
+    line.itemId === paneItem.itemId || paneItem.lineIds.includes(line.lineId)) : [];
+  const showGrouping = drawBook?.pricing !== 'cost_plus' && !paneDrawLines.some((line) => line.pricing === 'cost_plus');
+  const paneItemBilled = paneItem && drawBook?.draws.some((draw) => draw.entries.some((entry) => entry.currentCents > 0
+    && (paneItem.lineIds.includes(entry.lineId) || paneDrawLines.some((line) => line.lineId === entry.lineId))));
   const paneCategory = narrow && paneId !== dismissedId ? sheet.find((row): row is Extract<EditableRow, { kind: 'category' }> => row.kind === 'category' && row.key === paneId) : undefined;
   const paneProposal = paneId !== dismissedId ? sheet.find((row) => row.key === paneId && (row.kind === 'proposal-row' || row.kind === 'proposal-plans')) : undefined;
 
@@ -984,6 +993,8 @@ export function EstimateScreen({
       />
       <HelperPane
         open={Boolean(paneLine || paneItem || paneCategory || paneProposal)}
+        rowKey={paneLine?.key ?? paneItem?.key}
+        firstFigure={paneLine ? 'unitCost' : 'cost'}
         title={paneLine?.line.name ?? paneItem?.name ?? paneCategory?.name ?? (paneProposal?.kind === 'proposal-row' ? paneProposal.row.text : 'Plans')}
         onClose={() => {
           setDismissedId(paneId);
@@ -1035,6 +1046,20 @@ export function EstimateScreen({
             {amountLocked ? <dl className="helper-rows"><div><dt>Code</dt><dd>{paneItem.code || '—'}</dd></div></dl>
               : paneField(paneItem, 'code', 'Code', paneItem.code)}
             {paneField(paneItem, 'item', 'Item name', paneItem.name)}
+            {showGrouping ? <label className="helper-check" title={paneItemBilled ? `${paneItem.name} already has Draw billing.` : undefined}>
+              <input type="checkbox" checked={paneItem.grouped ?? false} disabled={amountLocked || paneItemBilled}
+                onChange={(event) => {
+                  const key = fieldKey(paneItem.key, 'grouped');
+                  try {
+                    saveEdit({ kind: 'putItem', entry: { itemId: paneItem.itemId, grouped: event.target.checked } });
+                    if (pending.sheetFields?.[key]) setField(key);
+                  } catch (error) {
+                    setField(key, { text: '', error: estimateEditMessage(error) });
+                  }
+                }} />
+              Grouped
+            </label> : null}
+            {fieldMessage(paneItem.key, 'grouped')}
             <dl className="helper-rows">
               <div><dt>Lines</dt><dd>{paneItem.lineCount}</dd></div>
               <div><dt>My cost</dt><dd>{money(paneItem.costCents)}</dd></div>

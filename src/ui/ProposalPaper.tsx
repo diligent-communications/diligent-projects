@@ -52,7 +52,7 @@ export function ProposalPaper({ packet }: { packet: Packet }) {
                       {line.explanation && <span className="packet-item-note">{line.explanation}</span>}
                     </div>
                   </td>
-                  <td data-label="Quantity" data-quantity={line.quantity ?? 'unknown'}>{line.quantity == null ? 'Unknown' : `${line.quantity} ${line.unit}`}</td>
+                  <td data-label="Quantity" data-quantity={line.quantity ?? 'unknown'}>{line.group ? '—' : line.quantity == null ? 'Unknown' : `${line.quantity} ${line.unit}`}</td>
                   <td data-label="Responsibility">{line.responsibility ?? 'Contractor'}</td>
                   <td data-label="Amount">{formatCents(line.totalCents ?? line.chargeCents)}</td>
                 </tr>

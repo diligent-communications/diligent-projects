@@ -23,6 +23,7 @@ import { NewJobDialog, emptyJobDetails, type JobCreateInput } from './NewJobDial
 import { SheetGrid, SheetJobContext } from '../grid/SheetGrid';
 import { BillingRoute } from '../billing/BillingRoute';
 import { SettingsPage } from '../settings/SettingsPage';
+import type { ThemeNavigationGuard } from '../shell/routes.ts';
 import { useDocumentTitle } from './document-title';
 import { AppShell } from '../shell/AppShell';
 import { areaTitle } from '../shell/nav';
@@ -91,6 +92,7 @@ export function JobApp() {
   // Settings uses the job the person came from, and returns to the exact screen.
   const [settingsJobId, setSettingsJobId] = useState(activeJob);
   const settingsBackHref = useRef<string>(window.history.state?.projectsSettingsBack ?? '#/');
+  const themeNavigationGuard = useRef<ThemeNavigationGuard | null>(null);
   const [settingsLockReads, setSettingsLockReads] = useState(0);
   const [writerId] = useState(() => `tab-${crypto.randomUUID()}`);
   const [sessions, setSessions] = useState(() => new Map<string, LocalRecord | null>(activeJob ? [[activeJob, null]] : []));
@@ -106,10 +108,8 @@ export function JobApp() {
   useDocumentTitle(activeJob ? `${routeTitles[route.name]} ${activeJob}` : routeTitles[route.name], 0);
 
   useEffect(() => {
-    const onHash = (event: HashChangeEvent) => {
-      const next = routeFromHash(window.location.hash);
+    function showRoute(next: Route, previousHref: string) {
       if (next.name === 'settings') {
-        const previousHref = new URL(event.oldURL).hash || '#/';
         const backHref = window.history.state?.projectsSettingsBack
           ?? (routeFromHash(previousHref).name === 'settings' ? settingsBackHref.current : previousHref);
         settingsBackHref.current = backHref;
@@ -122,6 +122,18 @@ export function JobApp() {
         setSettingsJobId(null);
       }
       setRoute(next);
+    }
+    let shownHref = window.location.hash || '#/';
+    const onHash = () => {
+      const nextHref = window.location.hash || '#/';
+      if (nextHref === shownHref) return;
+      const leave = () => {
+        showRoute(routeFromHash(nextHref), shownHref);
+        shownHref = nextHref;
+      };
+      const stay = () => window.history.replaceState(window.history.state, '', shownHref);
+      if (themeNavigationGuard.current) themeNavigationGuard.current(leave, stay);
+      else leave();
     };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
@@ -214,7 +226,7 @@ export function JobApp() {
         </AppShell>
       ) : null}
       {route.name === 'settings' ? (
-        <SettingsPage route={route} backHref={settingsBackHref.current} jobCount={allJobs} estimateSettings={
+        <SettingsPage route={route} backHref={settingsBackHref.current} jobCount={allJobs} themeNavigationGuard={themeNavigationGuard} estimateSettings={
           settingsJobId && settingsLock && settingsLock.history.length > 0 ? (
             <EstimateUnlockSettings key={settingsJobId} jobId={settingsJobId} lock={settingsLock} onChange={() => setSettingsLockReads((count) => count + 1)} />
           ) : undefined
@@ -346,6 +358,11 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
         if (!live) return;
         const loaded = stored ?? await loadApiJob(jobId, writerId);
         if (!live) return;
+        if (typeof loaded === 'string') {
+          setStoreError(loaded === 'unreachable' ? 'Could not reach the server to check for this job.' : 'The server could not load this job.');
+          setLoadRefreshSettled(true);
+          return;
+        }
         const chosen = recordForOpenJob(recordRef.current, loaded);
         if (chosen) {
           const opened = chosen.saveState === 'offline' ? { ...chosen, saveState: 'local' as const } : chosen;
@@ -750,7 +767,7 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
   // Inside a job the header line names the job, with its customer beside it; its parts are the tabs under it.
   const customer = record?.snapshot.customerName || null;
   const shell = (children: ReactNode, actions?: ReactNode, title: string | null = 'Job', meta?: ReactNode) => (
-    <AppShell route={route} jobId={jobId} customer={customer} stage={stage} jobCount={jobCount} title={title} actions={actions} meta={meta}>
+    <AppShell route={route} jobId={jobId} customer={customer} stage={stage} jobCount={jobCount} title={title} actions={actions} meta={meta} showJobTabs={record !== null}>
       {children}
     </AppShell>
   );
@@ -759,7 +776,8 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
     return shell(
       <div className="estimate-app">
         {storeError ? <p className="field-error" role="alert">{storeError}</p> : null}
-        {!storeError ? <p className="page-state">{loadRefreshSettled ? 'Job unavailable.' : 'Loading job…'}</p> : null}
+        {!storeError && <p className="page-state">{loadRefreshSettled ? 'This job was not found on this device or the server.' : 'Loading job…'}</p>}
+        {loadRefreshSettled && <a className="button" href="#/">Back to Jobs</a>}
       </div>,
     );
   }
@@ -808,6 +826,7 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
           jobId={jobId}
           estimateRevision={record.baseRevision}
           lines={workingDraft?.lines ?? []}
+          groupedItems={workingNames?.items.filter((item) => item.grouped)}
           existingBook={drawsStanding?.kind === 'accepted' ? drawsStanding.state.book : undefined}
           blocked={estimateLock.drawRevision !== null && drawsStanding?.kind !== 'accepted'
             ? 'The saved Draw book is unavailable.'
@@ -855,7 +874,7 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
           view={packetView} onViewChange={setPacketView} />
       ) : <div className={onEstimate ? 'estimate-app estimate-shell' : 'estimate-app'}>
         {onEstimate ? (
-          screenDraft ? <EstimateScreen draft={screenDraft} amountLocked={amountLocked} onChange={updateDraft} pending={pendingEdits} onPendingChange={setPendingEdits} documents={record.snapshot.documents} />
+          screenDraft ? <EstimateScreen draft={screenDraft} amountLocked={amountLocked} drawBook={drawsStanding?.kind === 'accepted' ? drawsStanding.state.book : undefined} onChange={updateDraft} pending={pendingEdits} onPendingChange={setPendingEdits} documents={record.snapshot.documents} />
             : <p className="page-state">The accepted estimate is unavailable.</p>
         ) : (
           <div className="form-page job-page">

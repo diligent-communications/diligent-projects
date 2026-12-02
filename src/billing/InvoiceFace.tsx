@@ -9,6 +9,7 @@
 import { DrawPacket } from '../draws/DrawPacket.tsx';
 import type { DrawPacketView } from '../draws/packet.ts';
 import { fingerprintText, formatMoney, totalsRows } from './display.ts';
+import { drawTaxLabel } from '../draws/model.ts';
 import type { BusinessLetterhead, Customer, InvoiceFace as FrozenFace, InvoiceLine } from './model.ts';
 import type { InvoiceView } from './http-transport.ts';
 
@@ -67,7 +68,10 @@ function Lines({ text }: { text: string }) {
 
 export function InvoiceFace({ face, voided = false, digest = null }: { face: PrintableFace; voided?: boolean; digest?: string | null }) {
   const preview = face.number === null;
-  const rows = totalsRows(face);
+  const inclusive = face.kind === 'draw' && face.packet?.amountsIncludeTax === true;
+  const hasTaxableLine = face.lines.some((line) => line.taxable);
+  const rows = totalsRows(inclusive && !hasTaxableLine ? { ...face, taxRateBps: 0 } : face);
+  const taxableCents = face.kind === 'draw' ? face.packet?.totals.taxableCents : undefined;
   const drawNumber = face.kind === 'draw' ? face.drawNumber ?? null : null;
   const drawLabel = face.packet?.final ? 'Final Draw' : 'Progress Draw';
   return (
@@ -128,7 +132,7 @@ export function InvoiceFace({ face, voided = false, digest = null }: { face: Pri
             <tr><td colSpan={2} className="is-pending">No lines yet</td></tr>
           ) : face.lines.map((line) => (
             <tr key={line.lineId}>
-              <td>{line.description}</td>
+              <td>{line.description}{inclusive && line.taxable ? <> <abbr className="invoice-tax-mark" title="Taxable">T</abbr></> : null}</td>
               <td className="billing-num">{formatMoney(line.amountCents)}</td>
             </tr>
           ))}
@@ -138,13 +142,16 @@ export function InvoiceFace({ face, voided = false, digest = null }: { face: Pri
       {face.memo.trim() ? <p className="invoice-memo">{face.memo}</p> : null}
 
       <dl className="invoice-totals">
-        {rows.map((row) => (
+        {rows.filter((row) => !inclusive || row.key !== 'tax' || hasTaxableLine).map((row) => (
           <div key={row.key} className={`${row.key === 'total' ? 'is-total' : ''}${row.missing ? ' is-missing' : ''}`.trim() || undefined} data-total-row={row.key}>
-            <dt>{row.label}</dt>
+            <dt>{row.key === 'tax' && taxableCents != null
+              ? drawTaxLabel(face.taxRateBps, taxableCents, inclusive ? 'Sales tax' : 'Tax')
+              : row.label}</dt>
             <dd className="billing-num">{row.value}</dd>
           </div>
         ))}
       </dl>
+      {inclusive && <p className="invoice-tax-note">T = taxable line. Line amounts are before tax.</p>}
 
       {face.replacesNumber || digest ? (
         <footer className="invoice-face-foot">

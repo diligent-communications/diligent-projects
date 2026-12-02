@@ -31,8 +31,8 @@ function context(): CommandContext {
   };
 }
 
-function run(book: DrawBook, ...commands: DrawCommand[]): DrawBook {
-  return commands.reduce((current, command) => applyDrawCommand(current, command, context()), book);
+function run(book: DrawBook, ...commands: (DrawCommand | { acceptedTaxRate: number })[]): DrawBook {
+  return commands.reduce((current, command) => 'acceptedTaxRate' in command ? { ...current, taxRateBps: command.acceptedTaxRate } : applyDrawCommand(current, command, context()), book);
 }
 
 function rejects(fn: () => unknown, code: string) {
@@ -52,7 +52,7 @@ test('fixed-price remainder replaces the draft amount and goes stale when earlie
   const remainder = { type: 'bill_remainder', drawId: 'later', lineId } as const;
   let book = run(syntheticDrawBook(),
     { type: 'create_draft', drawId: 'earlier' }, { type: 'create_draft', drawId: 'later' },
-    { type: 'set_tax_rate', drawId: 'earlier', taxRateBps: 0 }, { type: 'set_tax_rate', drawId: 'later', taxRateBps: 0 },
+    { acceptedTaxRate: 0 }, { acceptedTaxRate: 0 },
     { type: 'apply_percent_complete', drawId: 'earlier', lineId, percentCompleteBps: 5000 },
     remainder, { type: 'issue_draw', drawId: 'earlier' },
   );
@@ -81,7 +81,7 @@ test('Cost-Plus remainder uses recorded cost and accepted markup less earlier bi
   rejects(() => run(costed, remainder), 'cost_plus_markup_missing');
   costed.lines[0]!.markupBps = 2000;
   const book = run(costed,
-    { type: 'create_draft', drawId: 'earlier' }, { type: 'set_tax_rate', drawId: 'earlier', taxRateBps: 0 },
+    { type: 'create_draft', drawId: 'earlier' }, { acceptedTaxRate: 0 },
     { type: 'set_line_amount', drawId: 'earlier', lineId, currentCents: 70_000 }, { type: 'issue_draw', drawId: 'earlier' }, remainder,
   );
   const row = drawHelperRow(book, 'later', lineId);
@@ -96,7 +96,7 @@ test('Cost-Plus needs recorded cost and accepted markup, and a zero markup can b
   Object.assign(missingMarkup, { pricing: 'cost_plus', markupBps: null });
   Object.assign(noMarkup, { pricing: 'cost_plus', markupBps: 0, approvedCents: 0 });
   const setAmount = (lineId: string, currentCents: number) => ({ type: 'set_line_amount' as const, drawId: 'd1', lineId, currentCents });
-  const book = run(fixture, { type: 'create_draft', drawId: 'd1' }, { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 });
+  const book = run(fixture, { type: 'create_draft', drawId: 'd1' }, { acceptedTaxRate: 0 });
   rejects(() => run(book, setAmount(noMarkup.lineId, 1)), 'cost_plus_cost_missing');
   const recorded = run(book,
     { type: 'set_manual_cost', lineId: missingMarkup.lineId, manualCostCents: 5 },
@@ -117,7 +117,7 @@ test('$10,000 fixed-price line billed $8,000 then $2,000 reaches its ceiling exa
   let book = run(
     syntheticDrawBook(),
     { type: 'create_draft', drawId: 'd1' },
-    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 },
+    { acceptedTaxRate: 0 },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-foundation', currentCents: 800_000 },
     { type: 'issue_draw', drawId: 'd1' },
   );
@@ -125,7 +125,7 @@ test('$10,000 fixed-price line billed $8,000 then $2,000 reaches its ceiling exa
   book = run(
     book,
     { type: 'create_draft', drawId: 'd2' },
-    { type: 'set_tax_rate', drawId: 'd2', taxRateBps: 0 },
+    { acceptedTaxRate: 0 },
     { type: 'set_line_amount', drawId: 'd2', lineId: 'ln-foundation', currentCents: 200_000 },
   );
   const row = drawHelperRow(book, 'd2', 'ln-foundation');
@@ -141,7 +141,7 @@ test('a 1-cent breach of a fixed-price line is refused in the draft and at issue
   const book = run(
     syntheticDrawBook(),
     { type: 'create_draft', drawId: 'd1' },
-    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 },
+    { acceptedTaxRate: 0 },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-foundation', currentCents: 800_000 },
     { type: 'issue_draw', drawId: 'd1' },
     { type: 'create_draft', drawId: 'd2' },
@@ -153,9 +153,9 @@ test('a 1-cent breach of a fixed-price line is refused in the draft and at issue
   let racing = run(
     book,
     { type: 'set_line_amount', drawId: 'd2', lineId: 'ln-foundation', currentCents: 200_000 },
-    { type: 'set_tax_rate', drawId: 'd2', taxRateBps: 0 },
+    { acceptedTaxRate: 0 },
     { type: 'create_draft', drawId: 'd3' },
-    { type: 'set_tax_rate', drawId: 'd3', taxRateBps: 0 },
+    { acceptedTaxRate: 0 },
     { type: 'set_line_amount', drawId: 'd3', lineId: 'ln-foundation', currentCents: 1 },
   );
   racing = run(racing, { type: 'issue_draw', drawId: 'd2' });
@@ -191,7 +191,7 @@ test('a line marked done keeps its approved amount, prior billing and unused all
   let book = run(
     syntheticDrawBook(),
     { type: 'create_draft', drawId: 'd1' },
-    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 },
+    { acceptedTaxRate: 0 },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-grading', currentCents: 250_000 },
     { type: 'issue_draw', drawId: 'd1' },
     { type: 'mark_line_done', lineId: 'ln-grading', done: true },
@@ -211,12 +211,12 @@ test('a finished line refuses new billing with its own code until it is reopened
   let book = run(
     syntheticDrawBook(),
     { type: 'create_draft', drawId: 'd1' },
-    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 },
+    { acceptedTaxRate: 0 },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-grading', currentCents: 250_000 },
     { type: 'issue_draw', drawId: 'd1' },
     { type: 'mark_line_done', lineId: 'ln-grading', done: true },
     { type: 'create_draft', drawId: 'd2' },
-    { type: 'set_tax_rate', drawId: 'd2', taxRateBps: 0 },
+    { acceptedTaxRate: 0 },
   );
   rejects(() => run(book, { type: 'set_line_amount', drawId: 'd2', lineId: 'ln-grading', currentCents: 1 }), 'line_finished');
   rejects(() => run(book, { type: 'apply_percent_complete', drawId: 'd2', lineId: 'ln-grading', percentCompleteBps: 10_000 }), 'line_finished');
@@ -241,7 +241,7 @@ test('a draft amount already on a line when it is finished stands, and can be lo
   let book = run(
     syntheticDrawBook(),
     { type: 'create_draft', drawId: 'd1' },
-    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 },
+    { acceptedTaxRate: 0 },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-grading', currentCents: 100_000 },
     { type: 'mark_line_done', lineId: 'ln-grading', done: true },
   );
@@ -259,7 +259,7 @@ test('finishing or reopening a line never changes an issued Draw', () => {
   let book = run(
     syntheticDrawBook(),
     { type: 'create_draft', drawId: 'd1' },
-    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 },
+    { acceptedTaxRate: 0 },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-grading', currentCents: 250_000 },
     { type: 'issue_draw', drawId: 'd1' },
   );
@@ -278,16 +278,16 @@ test('$1,200 Contingency overage against a $5,000 pool leaves $3,800 and preserv
   let book = run(
     syntheticDrawBook(),
     { type: 'create_draft', drawId: 'd1' },
-    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 },
+    { acceptedTaxRate: 0 },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-foundation', currentCents: 800_000 },
     { type: 'issue_draw', drawId: 'd1' },
     { type: 'create_draft', drawId: 'd2' },
-    { type: 'set_tax_rate', drawId: 'd2', taxRateBps: 0 },
+    { acceptedTaxRate: 0 },
     { type: 'set_line_amount', drawId: 'd2', lineId: 'ln-foundation', currentCents: 200_000 },
     {
       type: 'add_contingency_row',
       drawId: 'd2',
-      row: { rowId: 'c1', description: 'Extra footing depth', amountCents: 120_000, attributedLineId: 'ln-foundation', costCode: '03-100' },
+      row: { taxable: true, rowId: 'c1', description: 'Extra footing depth', amountCents: 120_000, attributedLineId: 'ln-foundation', costCode: '03-100' },
     },
   );
   assert.equal(contingencyLedger(book).remainingCents, 380_000, 'a draft row reserves pool money right away');
@@ -303,7 +303,7 @@ test('$1,200 Contingency overage against a $5,000 pool leaves $3,800 and preserv
 });
 
 test('the Contingency pool refuses a 1-cent overdraw, counting unissued draft reservations', () => {
-  const row = (rowId: string, amountCents: number) => ({ rowId, description: `Synthetic change ${rowId}`, amountCents, attributedLineId: null, costCode: null });
+  const row = (rowId: string, amountCents: number) => ({ taxable: true, rowId, description: `Synthetic change ${rowId}`, amountCents, attributedLineId: null, costCode: null });
   const book = run(
     syntheticDrawBook(),
     { type: 'create_draft', drawId: 'a' },
@@ -335,7 +335,7 @@ test('profit to date: Green, Yellow, Red, Gray "At target", and Gray "Not calcul
   // $80 prior + $45 current against $100 cost / $120 target is Green while the current Draw bills $45.
   const base = syntheticDrawBook();
   base.lines.push({
-    lineId: 'ln-small',
+    lineId: 'ln-small', taxable: false,
     categoryId: 'cat-finish',
     label: 'Trim',
     approvedCents: 20_000,
@@ -348,11 +348,11 @@ test('profit to date: Green, Yellow, Red, Gray "At target", and Gray "Not calcul
   let book = run(
     base,
     { type: 'create_draft', drawId: 'd1' },
-    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 825 },
+    { acceptedTaxRate: 825 },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-small', currentCents: 8_000 },
     { type: 'issue_draw', drawId: 'd1' },
     { type: 'create_draft', drawId: 'd2' },
-    { type: 'set_tax_rate', drawId: 'd2', taxRateBps: 825 },
+    { acceptedTaxRate: 825 },
     { type: 'set_line_amount', drawId: 'd2', lineId: 'ln-small', currentCents: 4_500 },
   );
   let row = drawHelperRow(book, 'd2', 'ln-small');
@@ -362,8 +362,8 @@ test('profit to date: Green, Yellow, Red, Gray "At target", and Gray "Not calcul
   assert.equal(row.recordedCostCents, 10_000);
   assert.equal(row.targetBeforeTaxCents, 12_000);
   assert.equal(row.suggestedBillCents, 4_000);
-  assert.equal(row.suggestedTaxCents, 330, 'tax is shown separately: 8.25% of $40.00');
-  assert.equal(row.suggestedCustomerChargeCents, 4_330);
+  assert.equal(row.suggestedTaxCents, 0, 'the line is not taxable');
+  assert.equal(row.suggestedCustomerChargeCents, 4_000);
   assert.equal(row.differenceFromSuggestedCents, 500);
   assert.deepEqual(row.status, { tone: 'green', label: 'Above target' });
 
@@ -397,22 +397,22 @@ test('profit to date: Green, Yellow, Red, Gray "At target", and Gray "Not calcul
 
 test('a missing tax rate blocks issue; an explicit 0% is allowed', () => {
   const book = run(
-    syntheticDrawBook(),
+    syntheticDrawBook(null),
     { type: 'create_draft', drawId: 'd1' },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 100_000 },
   );
   assert.deepEqual(issueBlockers(book, 'd1'), ['tax_rate_missing']);
   assert.equal(drawTotals(book, 'd1').taxCents, null);
-  assert.equal(drawTotals(book, 'd1').customerChargeCents, null);
+  assert.equal(drawTotals(book, 'd1').customerChargeCents, 100_000);
   rejects(() => run(book, { type: 'issue_draw', drawId: 'd1' }), 'tax_rate_missing');
-  const zero = run(book, { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 });
+  const zero = run(book, { acceptedTaxRate: 0 });
   assert.deepEqual(issueBlockers(zero, 'd1'), []);
   assert.equal(drawTotals(zero, 'd1').taxCents, 0);
   const issued = run(zero, { type: 'issue_draw', drawId: 'd1' });
   assert.equal(issued.draws[0]?.issue?.snapshot.taxRateBps, 0);
   rejects(() => run(issued, { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 1 }), 'draw_issued_locked');
   rejects(() => run(issued, { type: 'issue_draw', drawId: 'd1' }), 'draw_already_issued');
-  rejects(() => run(syntheticDrawBook(), { type: 'create_draft', drawId: 'e' }, { type: 'set_tax_rate', drawId: 'e', taxRateBps: 0 }, { type: 'issue_draw', drawId: 'e' }), 'draw_empty');
+  rejects(() => run(syntheticDrawBook(), { type: 'create_draft', drawId: 'e' }, { type: 'issue_draw', drawId: 'e' }), 'draw_empty');
 });
 
 test('money and percent text: missing is not zero, and signs are kept', () => {
@@ -479,8 +479,8 @@ test('a percent-complete amount goes stale when another Draw is issued first, an
     syntheticDrawBook(),
     { type: 'create_draft', drawId: 'd1' },
     { type: 'create_draft', drawId: 'd2' },
-    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 },
-    { type: 'set_tax_rate', drawId: 'd2', taxRateBps: 0 },
+    { acceptedTaxRate: 0 },
+    { acceptedTaxRate: 0 },
     // $10,000 line at 50% in both drafts: each figures $5,000 from $0 prior.
     { type: 'apply_percent_complete', drawId: 'd1', lineId: 'ln-foundation', percentCompleteBps: 5000 },
     { type: 'apply_percent_complete', drawId: 'd2', lineId: 'ln-foundation', percentCompleteBps: 5000 },
@@ -549,7 +549,7 @@ test('every error code Draws can raise has a plain-language message', () => {
     for (const match of source.matchAll(/blockers\.push\('([a-z_]+)'\)/g)) codes.add(match[1] ?? '');
     for (const match of source.matchAll(/refused\([^,]+, '([a-z_]+)'/g)) codes.add(match[1] ?? '');
   }
-  for (const code of ['bill_field_required', 'contingency_amount_zero', 'tax_rate_out_of_range', 'packet_digest_mismatch', 'stale_base_revision', 'request_id_reused', 'base_revision_required', 'invalid_input']) {
+  for (const code of ['bill_field_required', 'contingency_amount_zero', 'tax_rate_from_estimate', 'packet_digest_mismatch', 'stale_base_revision', 'request_id_reused', 'base_revision_required', 'invalid_input']) {
     assert.ok(codes.has(code), `scan found ${code}`);
   }
   assert.ok(codes.size > 30, `found ${codes.size} codes`);
@@ -577,8 +577,8 @@ test('standalone screen commands apply locally; refused ones change nothing', as
   const state = { book: run(syntheticDrawBook(), { type: 'create_draft', drawId: 'd1' }), revision: null };
   const refused = await runScreenCommand(state, { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 82_500 }, { actor: { kind: 'person' } });
   assert.equal(refused.ok, false);
-  assert.equal(refused.code, 'tax_rate_out_of_range');
-  assert.equal(refused.error, 'Enter a tax rate from 0 to 100 percent, with up to two decimals.');
+  assert.equal(refused.code, 'tax_rate_from_estimate');
+  assert.equal(refused.error, 'Draws use the accepted estimate’s tax rate. Change the rate on the estimate and accept it again.');
   assert.equal(refused.state, state);
   const applied = await runScreenCommand(state, { type: 'fund_contingency', fundedCents: 600_000 }, { actor: { kind: 'person' } });
   assert.equal(applied.ok, true);
@@ -589,20 +589,20 @@ test('standalone screen commands apply locally; refused ones change nothing', as
   assert.equal(removed.state.book.draws.length, 0);
 });
 
-test('the Draw Helper suggests a before-tax amount, its tax and the customer charge separately', () => {
+test('the Draw Helper uses a gross customer charge for its suggestion', () => {
   const book = run(
     syntheticDrawBook(),
     { type: 'create_draft', drawId: 'd1' },
     { type: 'set_manual_cost', lineId: 'ln-walls', manualCostCents: 100_000 },
-    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 825 },
+    { acceptedTaxRate: 825 },
   );
   const row = drawHelperRow(book, 'd1', 'ln-walls');
-  assert.equal(row.suggestedBillCents, 120_000);
+  assert.equal(row.suggestedBillCents, 129_900);
   assert.equal(row.suggestedTaxCents, 9_900);
   assert.equal(row.suggestedCustomerChargeCents, 129_900);
   const panel = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'DrawHelperPanel.tsx'), 'utf8');
   const figures = panel.slice(panel.indexOf('data-helper-figures="draw"'), panel.indexOf('data-helper-figures="profit"'));
-  assert.ok(figures.includes('suggestedCustomerChargeCents') && figures.includes('suggestedTaxCents'), 'the pane shows suggested tax and charge for the open line without expanding');
+  assert.ok(figures.includes('data-suggested-cents') && !figures.includes('suggestedTaxCents'), 'the pane shows one suggestion including tax');
 });
 
 test('money values never break mid-number, at any width', () => {

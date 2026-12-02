@@ -2,8 +2,7 @@
  * Draws. The sheet is the shared grid (src/design/sheet.css), the header is the shell's one line and the Draw
  * Helper is the shell's helper pane (src/design/ui.css). What is left here: the page width, the sheet's few Draws
  * rules, the alert strips under the header, the issue box under the sheet, vendor bills and the Draw packet.
- * Screen rules are scoped under .draws-screen. The page width and Draws header facts use their own hooks in
- * the shared shell.
+ * Screen rules are scoped under .draws-screen. The change order uses its own hook in the shell's helper.
  */
 
 /* The page's full width beside the sidebar, with the shell's 16 px gutter, as Estimate. */
@@ -13,16 +12,15 @@
 
 .draws-screen,
 .draws-screen .draw-packet {
-  --d-ink: var(--fgColor-default);
-  --d-muted: var(--fgColor-muted);
-  --d-paper: var(--bgColor-default);
-  --d-surface: var(--bgColor-default);
-  --d-line: var(--borderColor-default);
-  --d-band: var(--bgColor-muted);
-  --d-red: var(--fgColor-danger);
-  --d-red-bg: var(--bgColor-danger-muted);
-  --d-yellow: var(--fgColor-attention);
-  --d-yellow-bg: var(--bgColor-attention-muted);
+  --d-ink: var(--theme-text);
+  --d-muted: var(--theme-text-muted);
+  --d-paper: var(--theme-content);
+  --d-surface: var(--theme-input);
+  --d-line: var(--theme-border);
+  --d-red: var(--theme-danger-text);
+  --d-red-bg: var(--theme-danger-tint);
+  --d-yellow: var(--theme-attention-text);
+  --d-yellow-bg: var(--theme-attention-tint);
 }
 
 .draws-screen {
@@ -81,15 +79,29 @@
   flex: 0 0 auto;
 }
 
+.draws-screen .draw-amount-cell { position: relative; }
+
+.draws-screen .draw-note-mark {
+  display: none;
+  position: absolute;
+  inset: var(--base-size-4) auto auto 0;
+  width: var(--base-size-6);
+  height: var(--base-size-6);
+  border-radius: 50%;
+  background: var(--theme-accent-text);
+}
+
+.draws-screen .sheet-grid[data-fit-hidden~="note"] .draw-note-mark { display: inline-block; }
+
 .draws-screen .draw-amount-menu {
   position: fixed;
   inset: auto;
   margin: 0;
   padding: var(--base-size-4);
-  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border: var(--borderWidth-thin) solid var(--theme-border);
   border-radius: var(--borderRadius-medium);
-  background: var(--bgColor-default);
-  color: var(--fgColor-default);
+  background: var(--theme-menu);
+  color: var(--theme-text);
 }
 
 .draws-screen .draw-amount-menu:popover-open { display: grid; }
@@ -130,40 +142,42 @@
   .draws-screen .draw-order-total-title { font-size: var(--base-text-size-xs); }
 }
 
-/* The Draw columns leave room for the amount within their 98 px width. */
-.draws-screen .sheet-grid [data-grid-host] .tabulator-row .tabulator-cell,
-.draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-header .tabulator-col .tabulator-col-content {
-  padding-right: var(--base-size-4);
-}
-
-.draws-screen .sheet-grid [data-grid-host] .tabulator-row .tabulator-cell:not(:where(:has(.cell-indent))),
-.draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-header .tabulator-col .tabulator-col-content {
-  padding-left: var(--base-size-4);
-}
-
 .draws-screen .sheet-grid [data-grid-host] .row-band-category .col-rule-before,
 .draws-screen .sheet-grid [data-grid-host] .row-band-sub .col-rule-before,
 .draws-screen .sheet-grid [data-grid-host] .row-message .col-rule-before {
   border-left-color: transparent;
 }
 
-.draws-head-facts {
-  display: inline-flex;
+.draws-screen .draws-job-summary {
+  display: flex;
+  align-items: center;
   flex-wrap: wrap;
-  gap: var(--base-size-4) var(--base-size-8);
+  gap: 0 var(--base-size-24);
+  padding: 0 var(--base-size-8);
+  margin-bottom: calc(-1 * var(--base-size-8));
+  border-bottom: var(--borderWidth-thin) solid var(--theme-border-muted);
+  color: var(--d-muted);
+  font-size: var(--base-text-size-xs);
   white-space: nowrap;
 }
 
-@media (min-width: 601px) {
-  .view-meta:has(> .draws-head-facts) > span:first-child:not(.draws-head-facts),
-  .view-meta:has(> .draws-head-facts) > .view-select {
-    flex: 0 1 auto;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
+.draws-screen .draws-job-summary > span { padding-block: var(--base-size-6); }
+.draws-screen .draws-job-summary .money { color: var(--theme-text); }
+.draws-screen .draws-job-summary .button { font-size: inherit; }
 
-  .view-meta:has(> .draws-head-facts) > span:first-child:not(.draws-head-facts) { flex-shrink: 3; }
+.draw-change-order {
+  min-width: 0;
+}
+
+.draw-change-order .helper-rows .draw-order-for {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.draw-change-order input,
+.draw-change-order select {
+  min-width: 0;
 }
 
 .draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-header .draw-amount-column .tabulator-col-title {
@@ -172,18 +186,18 @@
 }
 
 .draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-header .is-selected-draw {
-  background: var(--bgColor-accent-muted);
-  color: var(--fgColor-accent);
+  background: var(--theme-accent-tint);
+  color: var(--theme-accent-text);
 }
 
 .draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-row:not(.row-band-category):not(.row-band-sub):not(.row-message) .is-selected-draw {
-  --draw-selection-tint: color-mix(in srgb, var(--fgColor-accent) 11%, transparent);
-  background: linear-gradient(var(--draw-selection-tint), var(--draw-selection-tint)), linear-gradient(var(--tone-fill, transparent), var(--tone-fill, transparent)), var(--bgColor-default);
+  --draw-selection-tint: color-mix(in srgb, var(--theme-accent-text) 11%, transparent);
+  background: linear-gradient(var(--draw-selection-tint), var(--draw-selection-tint)), linear-gradient(var(--tone-fill, transparent), var(--tone-fill, transparent)), var(--theme-sheet);
 }
 
 .draws-screen .sheet-grid [data-grid-host] .is-later-draw,
 .draws-screen .sheet-grid .draw-zero {
-  color: var(--fgColor-muted);
+  color: var(--theme-text-muted);
 }
 
 .draws-screen .sheet-grid .draws-done { justify-content: center; }
@@ -219,7 +233,7 @@
   .draws-screen .sheet-grid .draws-contingency-add input[aria-label="New change order"] { padding-inline: 1px; }
   .draws-screen .sheet-grid .draws-contingency-add input[aria-label="New change order"]::placeholder { font-size: 11px; }
 }
-.draws-screen .sheet-grid .draws-contingency-add .row-open { color: var(--fgColor-accent); }
+.draws-screen .sheet-grid .draws-contingency-add .row-open { color: var(--theme-accent-text); }
 
 /* ------------------------------------------------------- alert strips */
 
@@ -237,12 +251,12 @@
 }
 
 .draws-screen .draws-invoice-banner a,
-.draws-screen .draws-invoice-tools a { color: var(--fgColor-accent); }
+.draws-screen .draws-invoice-tools a { color: var(--theme-accent-text); }
 .draws-screen .draws-invoice-tools { display: flex; flex-wrap: wrap; gap: var(--base-size-8); margin: 0 0 var(--base-size-8); }
 
 .draws-screen .draws-empty { margin: 0; color: var(--d-muted); }
 
-.draws-screen .draws-danger { border-color: var(--borderColor-danger-emphasis); color: var(--fgColor-danger); }
+.draws-screen .draws-danger { border-color: var(--theme-danger-edge); color: var(--theme-danger-text); }
 
 .draws-screen .confirm-inline {
   display: flex;
@@ -250,7 +264,7 @@
   align-items: center;
   gap: var(--base-size-8);
   padding: var(--base-size-8) var(--base-size-12);
-  border: var(--borderWidth-thin) solid var(--borderColor-attention-emphasis);
+  border: var(--borderWidth-thin) solid var(--theme-attention-edge);
   border-radius: var(--borderRadius-medium);
   background: var(--d-yellow-bg);
 }
@@ -274,7 +288,7 @@
   align-items: center;
   gap: var(--base-size-12);
   min-height: calc(var(--base-size-32) + var(--base-size-4));
-  border-bottom: var(--borderWidth-thin) solid var(--borderColor-muted);
+  border-bottom: var(--borderWidth-thin) solid var(--theme-border-muted);
 }
 
 .draws-screen .draw-totals dt { min-width: 0; color: var(--d-muted); }
@@ -353,7 +367,7 @@
   gap: var(--base-size-6);
   min-width: 0;
   padding: var(--base-size-8) 0;
-  border-bottom: var(--borderWidth-thin) solid var(--borderColor-muted);
+  border-bottom: var(--borderWidth-thin) solid var(--theme-border-muted);
 }
 
 .draws-screen .bill-head { display: flex; justify-content: space-between; gap: var(--base-size-8); margin: 0; font-weight: var(--base-text-weight-semibold); }
@@ -406,11 +420,11 @@
   vertical-align: middle;
 }
 
-.draws-screen .draws-table thead th { background: var(--d-band); color: var(--d-muted); font-size: 0.78rem; font-weight: 650; }
+.draws-screen .draws-table thead th { background: var(--theme-sheet-header); color: var(--d-muted); font-size: 0.78rem; font-weight: 650; }
 /* The table aligns every cell left, which beats .draws-num. Money cells use the same right edge as their headings and stay on one line. */
 .draws-screen .draws-table thead th.draws-num,
 .draws-screen .packet-lines td.draws-num { text-align: right; white-space: nowrap; }
-.draws-screen .draws-table .draws-category-row th { background: var(--d-band); font-size: 0.82rem; font-weight: 700; }
+.draws-screen .draws-table .draws-category-row th { background: var(--theme-band-sub); font-size: 0.82rem; font-weight: 700; }
 .draws-screen .packet-lines .col-item { width: 36%; }
 .draws-screen .packet-line-note { font-weight: normal; overflow-wrap: anywhere; }
 .draws-screen .packet-lines tfoot th,
@@ -514,8 +528,8 @@
   .draws-screen .draws-table tr { break-inside: avoid; }
 }
 .draws-screen .draws-sync.is-refused {
-  border-color: var(--borderColor-danger-emphasis);
-  background: var(--bgColor-danger-muted);
+  border-color: var(--theme-danger-edge);
+  background: var(--theme-danger-tint);
 }
 
 @media screen and (max-width: 600px) {

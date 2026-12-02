@@ -411,6 +411,30 @@
   margin-top: var(--base-size-8);
 }
 
+@media screen and (min-width: 1000px) and (pointer: fine) {
+  .app-content:has(.schedule-calendar) {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .schedule-shell:has(.schedule-calendar),
+  .schedule-app:has(.schedule-calendar),
+  .schedule-calendar {
+    display: flex;
+    flex: 1 0 auto;
+    flex-direction: column;
+  }
+
+  .cal-grid {
+    flex: 1 0 auto;
+  }
+}
+
+.cal-entry-date {
+  flex: none;
+  font-size: var(--base-text-size-xs);
+}
+
 .cal-toolbar {
   display: flex;
   align-items: center;
@@ -468,10 +492,6 @@
   vertical-align: top;
 }
 
-.cal-grid td.is-weekend {
-  background: var(--theme-fill-muted);
-}
-
 .cal-day {
   position: relative;
   display: flex;
@@ -479,6 +499,7 @@
   align-items: stretch;
   gap: 3px;
   width: 100%;
+  height: 100%;
   min-width: 0;
   min-height: 96px;
   padding: var(--base-size-4) 5px;
@@ -517,15 +538,6 @@
   border-radius: 50%;
   background: var(--theme-accent);
   color: var(--theme-text-on-accent);
-}
-
-.cal-count {
-  position: absolute;
-  top: 5px;
-  right: var(--base-size-6);
-  color: var(--theme-text-muted);
-  font-size: 0.72rem;
-  font-variant-numeric: tabular-nums;
 }
 
 .cal-entries {
@@ -708,11 +720,6 @@
     text-align: center;
   }
 
-  .cal-count {
-    position: static;
-    font-size: 0.68rem;
-  }
-
   .cal-grid th {
     padding: var(--base-size-4) 0;
     font-size: 0.7rem;
@@ -721,6 +728,12 @@
 
   .cal-legend {
     flex-wrap: wrap;
+  }
+}
+
+@media (min-width: 601px) {
+  .sheet-grid[data-sheet="schedule"] :is(.dg-col-task, .dg-col-contact) .cell-edit input {
+    padding-inline-start: 0;
   }
 }
 

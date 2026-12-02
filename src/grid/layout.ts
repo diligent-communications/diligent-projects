@@ -1,6 +1,8 @@
 /**
  * A sheet's visit layout lives in memory. Only an explicit Save view keeps a wide layout on the device.
  */
+import { fitColumns } from './column-widths.ts';
+export { grownColumns } from './column-widths.ts';
 
 export type SheetColumnType = 'text' | 'cents' | 'number' | 'date' | 'action';
 
@@ -16,39 +18,20 @@ export type SheetColumn = {
   pin?: 'left' | 'right';
   /** Takes a share of the room the columns leave, so its words are not cut on a wide window or with the pane closed. */
   grow?: boolean;
+  minWidth?: number;
+  maxWidth?: number;
+  /** Automatic columns give way in ascending order, as far as their minimum. */
+  shrink?: number;
+  /** Fit the displayed text before giving any spare width to growing columns. */
+  fitText?: boolean;
+  /** Give up the column, in ascending order, if the other columns need its room. */
+  drop?: number;
+  /** The beside helper displays this column's information. An overlay keeps the underlying columns. */
+  coveredByHelper?: boolean;
 };
 
-/**
- * Each visible automatic column takes a share of the room inside the sheet's
- * scroll holder that the current layout leaves, with its declaration as a floor.
- */
-export function grownColumns(
-  columns: readonly SheetColumn[],
-  room: number,
-  layout: readonly KeptColumn[] = [],
-  viewport = 1000,
-): readonly SheetColumn[] {
-  // Keep the compact layout's existing gutter and 16 px increments.
-  const compact = viewport < 1000;
-  const kept = new Map(layout.map((column) => [column.key, column]));
-  const visible = compact ? columns : columns.filter((column) => {
-    const previous = kept.get(column.key);
-    return !(previous ? previous.hidden : column.hidden);
-  });
-  const growing = visible.filter((column) => column.grow && (compact || !kept.get(column.key)?.width));
-  if (growing.length === 0) return columns;
-  const used = visible.reduce((sum, column) => sum + ((compact ? undefined : kept.get(column.key)?.width) ?? column.width), 0);
-  const spare = Math.max(0, Math.floor(room) - used - (compact ? 16 : 0));
-  const step = compact ? 16 : 1;
-  const share = Math.floor(spare / growing.length / step) * step;
-  let remainder = compact ? 0 : spare % growing.length;
-  if (!share && !remainder) return columns;
-  return columns.map((column) => {
-    if (!growing.includes(column)) return column;
-    const extra = remainder > 0 ? 1 : 0;
-    remainder -= extra;
-    return { ...column, width: column.width + share + extra };
-  });
+export function automaticWidth(column: SheetColumn) {
+  return column.grow || column.shrink !== undefined || column.fitText;
 }
 
 export type LayoutMode = 'wide' | 'narrow';
@@ -56,11 +39,13 @@ export type LayoutMode = 'wide' | 'narrow';
 /** The two columns of a phone's two-line rows: the main cell, and the one value on the right. */
 export type NarrowShape = { main: string; side: string; sideWidth: number };
 
-export type KeptColumn = { key: string; width?: number; hidden?: true; pin?: 'left' | 'right' };
+export type KeptColumn = { key: string; width?: number; hidden?: true; shown?: true; pin?: 'left' | 'right' };
 export type KeptLayout = { columns: KeptColumn[]; sort: { key: string; dir: 'asc' | 'desc' }[]; group: ''; filters: [] };
 
 /** The layout a sheet opens with. Wide: every column at its width. Narrow: the main cell and the side value. */
-export function defaultView(mode: LayoutMode, room: number, columns: readonly SheetColumn[], narrow: NarrowShape) {
+export function defaultView(mode: LayoutMode, room: number, columns: readonly SheetColumn[], narrow: NarrowShape): {
+  columns: KeptColumn[]; sort: KeptLayout['sort']; group: '';
+} {
   if (mode === 'narrow') {
     const phoneColumns: KeptColumn[] = [
       { key: narrow.main, width: Math.max(160, Math.floor(room) - narrow.sideWidth - 2) },
@@ -71,8 +56,9 @@ export function defaultView(mode: LayoutMode, room: number, columns: readonly Sh
     }
     return { columns: phoneColumns, sort: [], group: '' };
   }
-  return { columns: columns.map(({ key, width, pin, hidden, grow }) => ({
-    key, ...(grow ? {} : { width }), ...(pin ? { pin } : {}), ...(hidden ? { hidden } : {}),
+  return { columns: columns.map((column) => ({
+    key: column.key, ...(automaticWidth(column) ? {} : { width: column.width }),
+    ...(column.pin ? { pin: column.pin } : {}), ...(column.hidden ? { hidden: true } : {}),
   })), sort: [], group: '' };
 }
 
@@ -87,12 +73,13 @@ export function keptLayout(layout: unknown, columns: readonly SheetColumn[]): Ke
   const kept: KeptColumn[] = [];
   for (const column of (layout as { columns: unknown[] }).columns) {
     if (column === null || typeof column !== 'object') continue;
-    const { key, width, hidden, pin } = column as Record<string, unknown>;
+    const { key, width, hidden, shown, pin } = column as Record<string, unknown>;
     if (typeof key !== 'string' || !known.has(key) || seen.has(key)) continue;
     seen.add(key);
     const one: KeptColumn = { key: known.get(key)!.key };
     if (Number.isInteger(width) && (width as number) >= 40 && (width as number) <= 1200) one.width = width as number;
     if (hidden === true) one.hidden = true;
+    if (shown === true && !one.hidden && (known.get(key)!.drop !== undefined || known.get(key)!.coveredByHelper)) one.shown = true;
     if (pin === 'left' || pin === 'right') one.pin = pin;
     kept.push(one);
   }
@@ -201,26 +188,48 @@ export function createLayoutVisit(storage: () => KeyValueStore | null) {
     const comparable = (layout: KeptLayout | null) => {
       const effective = layout ?? standard;
       return JSON.stringify({
-        columns: effective.columns.map(({ key, width, hidden, pin }) => [key, width, hidden, pin]),
+        columns: effective.columns.map(({ key, width, hidden, shown, pin }) => [key, width, hidden, shown, pin]),
         sort: effective.sort,
       });
     };
     const changed = () => mode === 'wide' && comparable(current) !== comparable(saved);
     const automatic = new Map<string, number>();
     let lastReported: KeptLayout | null = null;
+    const responsive = new Set(declared.filter((column) => column.drop !== undefined || column.coveredByHelper).map((column) => column.key));
+    const autoSizing = (room: number, viewport: number, textWidths?: ReadonlyMap<string, number>, helperBeside = false) => {
+      const layout = current?.columns ?? standard.columns;
+      const fixed = new Map(layout.map(({ key, width }) => [key, width]));
+      const plan = fitColumns(declared, room, layout, viewport, textWidths, helperBeside);
+      automatic.clear();
+      const widths = new Map<string, number>();
+      for (const column of plan.columns) {
+        const width = fixed.get(column.key);
+        if (automaticWidth(column) && width === undefined) {
+          automatic.set(column.key, column.width);
+          widths.set(column.key, column.width);
+        } else if (width !== undefined && ((column.minWidth !== undefined && width < column.minWidth)
+          || (column.maxWidth !== undefined && width > column.maxWidth)
+          || (column.type === 'cents' && column.fitText && width < (textWidths?.get(column.key) ?? 0)))) {
+          widths.set(column.key, column.width);
+        }
+      }
+      return { widths, visibility: new Map([...responsive].map((key) => [key, !plan.hidden.has(key)])) };
+    };
     return {
       // The pinned grid calls this pair when it opens and after every presentation change.
       load: () => current,
       save(layout: unknown) {
         const kept = keptLayout(layout, declared);
         if (mode === 'wide' && kept) {
-          const widths = new Map(current?.columns.map(({ key, width }) => [key, width]));
+          const prior = new Map((current?.columns ?? standard.columns).map((column) => [column.key, column]));
           const previous = new Map(lastReported?.columns.map(({ key, width }) => [key, width]));
           lastReported = { ...kept, columns: kept.columns.map((column) => ({ ...column })) };
           // A move or resize reports every width; a later sort can report the same snapshot again.
           for (const column of kept.columns) {
+            const before = prior.get(column.key);
+            if (responsive.has(column.key) && !column.hidden && (before?.hidden || before?.shown)) column.shown = true;
             const autoWidth = automatic.get(column.key);
-            if (widths.get(column.key) === undefined && autoWidth !== undefined
+            if (before?.width === undefined && autoWidth !== undefined
               && (column.width === Math.min(1200, autoWidth) || column.width === previous.get(column.key))) {
               delete column.width;
             }
@@ -233,15 +242,8 @@ export function createLayoutVisit(storage: () => KeyValueStore | null) {
         else if (current) phone.set(view, { layout: current, side: narrow.side });
         else phone.delete(view);
       },
-      autoWidths(room: number, viewport: number) {
-        const layout = current?.columns ?? standard.columns;
-        const fixed = new Map(layout.map(({ key, width }) => [key, width]));
-        automatic.clear();
-        for (const column of grownColumns(declared, room, layout, viewport)) {
-          if (column.grow && fixed.get(column.key) === undefined) automatic.set(column.key, column.width);
-        }
-        return automatic;
-      },
+      autoSizing,
+      autoWidths: (room: number, viewport: number, textWidths?: ReadonlyMap<string, number>) => autoSizing(room, viewport, textWidths).widths,
       changed,
       saveView() {
         const toSave = comparable(current) === comparable(null) ? null : current;

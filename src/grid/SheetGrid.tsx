@@ -20,9 +20,10 @@ import { createContext, useContext, useEffect, useMemo, useRef, useState, type R
 import { createPortal } from 'react-dom';
 import { rowEndColumn, SheetKeysContext, type SheetKeys } from './cells.tsx';
 import { moveTarget, type CellAt, type CellMove } from './keys.ts';
-import { createLayoutVisit, defaultView, deviceStorage, type LayoutMode, type NarrowShape, type SheetColumn } from './layout.ts';
+import { automaticWidth, createLayoutVisit, defaultView, deviceStorage, type LayoutMode, type NarrowShape, type SheetColumn } from './layout.ts';
 import { SheetBar } from './SheetBar.tsx';
-import { watchSheetPresentation } from './sheet-presentation.ts';
+import { sheetTextWidths, watchSheetPresentation } from './sheet-presentation.ts';
+import { watchMoneyEdges } from './sheet-overlay.ts';
 import { holdSheetFocus } from './sheet-focus.ts';
 import { removeStatusItem, setStatusItem } from '../shell/status.ts';
 
@@ -118,6 +119,8 @@ type GridTable = {
     getWidth(): number;
     isVisible(): boolean;
     setWidth(width: number): void;
+    show(): void;
+    hide(): void;
   }[];
   on(event: 'columnResized', callback: () => void): void;
   off(event: 'columnResized', callback: () => void): void;
@@ -130,21 +133,35 @@ declare global {
   }
 }
 
-function followSheetWidth(root: HTMLElement, view: ReturnType<typeof layoutVisit>) {
+function followSheetWidth(
+  root: HTMLElement, view: ReturnType<typeof layoutVisit>, textWidths: () => ReadonlyMap<string, number>, columns: readonly SheetColumn[],
+) {
   const element = root.querySelector<HTMLElement>('.tabulator');
   const holder = element?.querySelector<HTMLElement>('.tabulator-tableholder');
   const header = element?.querySelector('.tabulator-header');
   const tables = element && window.Tabulator?.findTable(element);
   const table = tables && tables[0];
   if (!holder || !header || !table) return;
+  const frame = root.closest<HTMLElement>('.app-shell');
+  const moneyFields = new Set(columns.filter((column) => column.type === 'cents' && column.fitText).map(({ key }) => `_b_${key}`));
+  const edges = moneyFields.size ? watchMoneyEdges(holder, header, frame, moneyFields) : undefined;
 
   const measure = () => {
     if (!holder.clientWidth) return;
-    const widths = view.autoWidths(holder.clientWidth, window.innerWidth);
+    const beside = frame?.dataset.helper === 'open' && frame.dataset.helperPlacement === 'beside';
+    const { widths, visibility } = view.autoSizing(holder.clientWidth, window.innerWidth, textWidths(), beside);
     for (const column of table.getColumns()) {
-      const width = widths.get(column.getField().slice('_b_'.length));
+      const key = column.getField().slice('_b_'.length);
+      const visible = visibility.get(key);
+      if (visible !== undefined && visible !== column.isVisible()) {
+        if (visible) column.show();
+        else column.hide();
+      }
+      const width = widths.get(key);
       if (width !== undefined && column.isVisible() && width !== column.getWidth()) column.setWidth(width);
     }
+    if (visibility.size) root.dataset.fitHidden = [...visibility].filter(([, visible]) => !visible).map(([key]) => key).join(' ');
+    edges?.measure();
   };
   // Reset layout and the column menu can replace the grid's columns. Observe the
   // header to reapply sizing to those columns as well as to the initial ones.
@@ -152,15 +169,23 @@ function followSheetWidth(root: HTMLElement, view: ReturnType<typeof layoutVisit
   headerChanges.observe(header, { childList: true, subtree: true });
   const widthChanges = new ResizeObserver(measure);
   widthChanges.observe(holder);
+  const placement = new MutationObserver(measure);
+  if (frame && (edges || columns.some((column) => column.coveredByHelper))) {
+    placement.observe(frame, { attributes: true, attributeFilter: ['data-helper', 'data-helper-placement', 'style'] });
+  }
   table.on('columnResized', measure);
   window.addEventListener('resize', measure);
   measure();
-  return () => {
+  const stop = () => {
     window.removeEventListener('resize', measure);
     table.off('columnResized', measure);
     widthChanges.disconnect();
     headerChanges.disconnect();
+    placement.disconnect();
+    edges?.stop();
+    delete root.dataset.fitHidden;
   };
+  return { measure, stop };
 }
 
 /** How long the grid has to load and mount, in milliseconds. */
@@ -381,8 +406,12 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
 
   const sizing = useRef({ declared: columns, narrow });
   sizing.current = { declared: columns, narrow };
+  const remeasure = useRef<(() => void) | undefined>(undefined);
+  const textWidths = useRef<ReadonlyMap<string, number>>(new Map());
+  const protectMoney = columns.some((column) => column.type === 'cents' && column.fitText);
   const shape = JSON.stringify([narrow.main, narrow.side, narrow.sideWidth, columns.map((column) => [
     column.key, column.title, column.type, column.width, column.sortable, column.pin, column.hidden, column.grow, column.subtitle, column.className,
+    column.minWidth, column.maxWidth, column.shrink, column.fitText, column.drop, column.coveredByHelper,
   ])]);
   const hasBands = rows.some((row) => /(?:^|\s)row-band-(?:category|sub)(?:\s|$)/.test(row.className ?? ''));
 
@@ -416,7 +445,11 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
             root: rootRef.current,
             sections: [{ name: SECTION, placeholder: empty }],
             // The grid floors a column at 80 px unless it is told otherwise; a narrower column keeps its own width.
-            columns: config.declared.map((column) => ({ key: column.key, title: column.title, type: column.type, width: column.width, minWidth: Math.min(80, column.width), ...(column.sortable === false ? { sortable: false } : {}) })),
+            columns: config.declared.map((column) => ({
+              key: column.key, title: column.title, type: column.type, width: column.width,
+              minWidth: (mode === 'wide' ? column.minWidth : undefined) ?? Math.min(80, column.width),
+              ...(column.sortable === false ? { sortable: false } : {}),
+            })),
             // The pinned grid disables the visibility control for its tree column, even in this flat mode.
             treeColumn: config.declared.find((column) => !column.hidden)?.key ?? '\u0000',
             groups: [],
@@ -429,19 +462,24 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
           if (mounted && !ended && mode === 'wide') {
             const root = rootRef.current;
             stopViewControl = watchViewControl(root, visit, statusKey);
-            if (typeof ResizeObserver !== 'undefined' && config.declared.some((column) => column.grow)) {
+            if (typeof ResizeObserver !== 'undefined' && config.declared.some((column) => automaticWidth(column) || column.minWidth !== undefined)) {
               // The pinned wrapper can finish mounting before Tabulator builds its table.
-              let unfollow: (() => void) | undefined;
+              let follower: ReturnType<typeof followSheetWidth>;
               const start = () => {
-                unfollow = followSheetWidth(root, visit);
-                if (unfollow) pendingTable.disconnect();
+                follower = followSheetWidth(root, visit, () => textWidths.current, config.declared);
+                if (follower) {
+                  remeasure.current = follower.measure;
+                  pendingTable.disconnect();
+                }
               };
               const pendingTable = new MutationObserver(start);
               pendingTable.observe(root, { childList: true, subtree: true });
               start();
               stopSizing = () => {
                 pendingTable.disconnect();
-                unfollow?.();
+                follower?.stop();
+                remeasure.current = undefined;
+                textWidths.current = new Map();
               };
             }
           }
@@ -531,6 +569,10 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
         if (page && scrollTop !== undefined && page.scrollTop !== scrollTop) page.scrollTop = scrollTop;
         if (drawn === true) focus?.restore();
         else focus?.cancel();
+        if (drawn === true && root && mode === 'wide' && columns.some((column) => column.fitText)) {
+          textWidths.current = sheetTextWidths(root, columns, rows);
+          remeasure.current?.();
+        }
         redrawing.current = false;
         if (drawn !== true) {
           gridRef.current = null;
@@ -546,6 +588,16 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
         .then(finish, () => finish(false));
     }
   }, [state, signature, made]);
+
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root || !protectMoney || state !== 'ready' || mode !== 'wide') return;
+    const frame = requestAnimationFrame(() => {
+      textWidths.current = sheetTextWidths(root, columns, rows);
+      remeasure.current?.();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [columns, mode, protectMoney, rows, state]);
 
   const gridTools = state === 'failed' ? null : <div className="sheet-tools" data-grid-toolbar="" />;
   return (

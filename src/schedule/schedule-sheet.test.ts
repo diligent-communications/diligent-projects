@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { grownColumns } from '../grid/column-widths.ts';
 import { applyScheduleEdit, needsConfirmation } from './engine.ts';
 import { taskById } from './model.ts';
 import { afterText, cellCommit, parseSheetDate, reselectAfterEdit, savedCellText, scheduleColumns, scheduleNarrow, scheduleSheetRows, sheetDateText, taskIdOfKey, taskKey, typedOver, type TypedCell } from './schedule-sheet.ts';
@@ -7,14 +8,16 @@ import { defaultScheduleTemplateId, findScheduleTemplate, startFromTemplate } fr
 
 const fresh = () => startFromTemplate(findScheduleTemplate(defaultScheduleTemplateId)!, 'SYN-JOB-1', '2027-03-01');
 
-test('the eight columns, in order, fit beside the helper pane at a 1280 px window, with Task no narrower than before', () => {
+test('the eight columns keep their order and fit at 1280 px when the helper overlays the sheet', () => {
   assert.deepEqual(scheduleColumns.map((column) => column.title), ['Confirmed', 'Task', 'Contractor', 'Start', 'Days', 'Finish', 'After', 'Done']);
   const total = scheduleColumns.reduce((sum, column) => sum + column.width, 0);
-  // Room beside the pane at 1280 px is 766 px, 751 px when the page's scroll bar shows (measured for Estimate).
-  assert.ok(total <= 751, `columns take ${total} px`);
-  assert.ok(scheduleColumns.find((column) => column.key === 'task')!.width >= 166, 'Task keeps the 166 px it had before the sidebar');
+  assert.ok(total <= 1039, `columns take ${total} px`);
+  assert.ok(scheduleColumns.find((column) => column.key === 'task')!.width >= 280, 'Task has the desktop name floor');
   assert.equal(scheduleColumns.find((column) => column.key === 'task')!.grow, true, 'Task takes spare room');
-  assert.notEqual(scheduleColumns.find((column) => column.key === 'contact')!.grow, true, 'empty Contractor does not take spare room before Task');
+  for (const [room, task, contact, after] of [[1681, 556, 495, 240], [1201, 354, 294, 163]] as const) {
+    const widths = new Map(grownColumns(scheduleColumns, room).map(({ key, width }) => [key, width]));
+    assert.deepEqual([widths.get('task'), widths.get('contact'), widths.get('after')], [task, contact, after]);
+  }
   assert.ok(scheduleColumns.every((column) => column.sortable === false), 'a banded sheet keeps the document order');
   assert.equal(scheduleColumns[0]!.key, 'confirm', 'Confirmed stays the first column');
   assert.deepEqual([scheduleNarrow.main, scheduleNarrow.side], ['task', 'confirm'], 'on a phone the confirm toggle is on the right');
@@ -55,7 +58,7 @@ test('After shows words: the task it follows with its lag, the job start, or the
   schedule = applyScheduleEdit(schedule, { kind: 'link', taskId: b!.taskId, predecessorId: a!.taskId, lagDays: 2, scheduleMode: 'dependency' });
   assert.equal(afterText(schedule, taskById(schedule, b!.taskId)), `After ${a!.name} +2d`);
   schedule = applyScheduleEdit(schedule, { kind: 'moveStart', taskId: b!.taskId, start: '2027-04-05' });
-  assert.equal(afterText(schedule, taskById(schedule, b!.taskId)), 'Pinned Mon Apr 5');
+  assert.equal(afterText(schedule, taskById(schedule, b!.taskId)), 'Pinned 4/5/2027');
 });
 
 test('dates are typed as month/day/4-digit year or year-month-day; blank and half-typed dates are refused', () => {

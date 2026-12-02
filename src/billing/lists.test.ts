@@ -10,6 +10,7 @@ import { createElement, Fragment } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
 import { settingsModel } from '../settings/sections.ts';
+import { grownColumns } from '../grid/column-widths.ts';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 let vite: ViteDevServer;
@@ -33,7 +34,10 @@ const customer = { customerId: 'cus-1', revision: 2, name: 'Sample Customer', ph
 test('Customers on the grid: Name, Phone and Billing address, the email on a phone\'s second line, the phone on its right', async () => {
   const { customerColumns, customerNarrow, customerRows } = await load<CustomersModule>('/src/billing/CustomersScreen.tsx');
   assert.deepEqual(customerColumns.map((column) => column.title), ['Name', 'Phone', 'Billing address']);
-  assert.ok(customerColumns.reduce((sum, column) => sum + column.width, 0) <= 751, 'the three columns fit beside the helper pane at a 1280 px window');
+  assert.ok(customerColumns.reduce((sum, column) => sum + column.width, 0) <= 1039, 'the three columns fit under the helper pane at a 1280 px window');
+  for (const [room, address] of [[1681, 1121], [1201, 641]] as const) {
+    assert.deepEqual(grownColumns(customerColumns, room, [], room, new Map([['name', 491]])).map(({ width }) => width), [420, 140, address]);
+  }
   assert.deepEqual(customerNarrow, { main: 'name', side: 'phone', sideWidth: 120 });
 
   const opened: string[] = [];
@@ -162,10 +166,10 @@ test('Documents rows show unloaded, loaded and sample summaries without wording 
   const plate = { ...facts, filledSlots: [] };
   const loaded = { ...plate, loaded: true, loadedAt: '2026-11-30T16:00:00Z', sample: false };
   assert.equal(wordingSummary(plate), 'Not loaded. This document cannot be printed yet.');
-  assert.equal(wordingSummary(loaded), 'Loaded 30 Nov 2026.');
+  assert.equal(wordingSummary(loaded), 'Loaded 11/30/2026.');
   assert.equal(wordingSummary({ ...loaded, sample: true }), 'Sample wording. Cannot be issued.');
   assert.equal(wordingSummary({ ...facts, rowCount: 0 }), 'Not loaded.');
-  assert.equal(wordingSummary({ ...loaded, rowCount: 12 }), 'Loaded 30 Nov 2026. 12 rows.');
+  assert.equal(wordingSummary({ ...loaded, rowCount: 12 }), 'Loaded 11/30/2026. 12 rows.');
   assert.equal(wordingSummary({ ...loaded, sample: true, rowCount: 1 }), 'Sample wording. 1 row.');
   const html = renderToStaticMarkup(createElement(DocumentsRows, { initial: {
     revision: 1, waiverOnEveryDraw: true, papers: {

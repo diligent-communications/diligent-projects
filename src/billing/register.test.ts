@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { createElement, Fragment } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
+import { grownColumns } from '../grid/column-widths.ts';
 import type { InvoiceRow } from './http-transport.ts';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
@@ -32,6 +33,9 @@ const row = (overrides: Partial<InvoiceRow>): InvoiceRow => ({
 test('each invoice is a grid row that sorts by its own values, with money in cents and missing as null', async () => {
   const { registerRows, registerColumns } = await vite.ssrLoadModule('/src/billing/InvoicesScreen.tsx') as ScreenModule;
   assert.deepEqual(registerColumns.map((column) => [column.key, column.type]), [['number', 'text'], ['date', 'text'], ['customer', 'text'], ['for', 'text'], ['total', 'cents'], ['status', 'text']]);
+  for (const [room, work] of [[1681, 721], [1201, 241]] as const) {
+    assert.deepEqual(grownColumns(registerColumns, room, [], room, new Map([['customer', 366]])).map(({ width }) => width), [130, 112, 366, work, 128, 224]);
+  }
   const rows = registerRows([
     row({}),
     row({ invoiceId: 'inv-2', kind: 'draw', drawNumber: 2, status: 'void', number: 'SYN-0102', replacedByNumber: 'SYN-0103', totalCents: 50_000 }),
@@ -43,7 +47,7 @@ test('each invoice is a grid row that sorts by its own values, with money in cen
   assert.deepEqual(rows[2]!.values, { number: '', date: '', customer: '', for: '', total: null, status: 'Draft' });
 
   const cells = (index: number, key: string) => renderToStaticMarkup(createElement(Fragment, null, rows[index]!.cells[key]));
-  assert.match(cells(0, 'number'), /<a class="row-title" href="#\/billing\/invoice\/inv-1">SYN-0101<span class="row-narrow-inline"> · Sample Customer<\/span><\/a><span class="row-narrow">2026-11-30 · SYN-JOB-1<\/span>/, 'a phone shows the invoice on two lines');
+  assert.match(cells(0, 'number'), /<a class="row-title" href="#\/billing\/invoice\/inv-1">SYN-0101<span class="row-narrow-inline"> · Sample Customer<\/span><\/a><span class="row-narrow">11\/30\/2026 · SYN-JOB-1<\/span>/, 'a phone shows the invoice on two lines');
   assert.match(cells(0, 'total'), /<div class="cell cell-money cell-side"><span>\$12,345\.67<\/span><span class="row-narrow"><span class="status-word tone-green">Issued<\/span><\/span><\/div>/, 'total and status on the right');
   assert.match(cells(1, 'status'), /<span class="status-word tone-red">Void<\/span><span class="muted">replaced by SYN-0103<\/span>/);
   assert.ok(registerColumns.find((column) => column.key === 'status')!.width >= 220, 'Status holds "Void replaced by INV-…" without cutting it');

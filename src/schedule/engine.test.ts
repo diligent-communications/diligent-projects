@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { calendarMonth, dayPreview, entriesOn, initialCalendarMonth, sameDayInMonth, shiftMonth, type CalendarEntry } from './calendar.ts';
+import { calendarMonth, dayPreview, entriesOn, initialCalendarMonth, sameDayInMonth, shiftMonth, weekdayCalendarMonth, type CalendarEntry } from './calendar.ts';
 import {
   applyScheduleEdit,
   dependencyText,
@@ -520,4 +520,38 @@ test('regression: recalculate keeps a confirmation only for the contractor who c
   // Unconfirming clears both records.
   const off = taskById(applyScheduleEdit(schedule, { kind: 'setConfirmed', taskId: 'excavation', confirmed: false }), 'excavation');
   assert.deepEqual([off.confirmedForStart, off.confirmedForContact], [null, null]);
+});
+
+test('weekday calendar keeps Saturday starts and their real dates in a month beginning on Saturday', () => {
+  const schedule = applyScheduleEdit(fresh(), { kind: 'moveStart', taskId: 'slab', start: '2027-05-01' });
+  const view = weekdayCalendarMonth(schedule, '2027-05', '2027-05-01');
+  assert.ok(view.weeks.every((week) => week.length === 5 && dayOfWeek(week[0]!.date) === 1 && dayOfWeek(week[4]!.date) === 5));
+  const friday = view.weeks[0]![4]!;
+  assert.equal(friday.date, '2027-04-30');
+  assert.ok(friday.isToday);
+  assert.deepEqual(friday.entries.filter(({ taskId }) => taskId === 'slab').map(({ actualDate, starts }) => [actualDate, starts]),
+    [['2027-05-01', true]]);
+  assert.equal(taskById(schedule, 'slab').start, '2027-05-01');
+});
+
+test('weekday calendar shows a Sunday start once on Monday, labelled with its real date', () => {
+  const pinned = applyScheduleEdit(fresh(), { kind: 'moveStart', taskId: 'slab', start: '2027-10-31' });
+  const schedule = applyScheduleEdit(pinned, { kind: 'setDuration', taskId: 'slab', durationDays: 3 });
+  const [monday, tuesday] = weekdayCalendarMonth(schedule, '2027-10', '2027-10-31').weeks.at(-1)!;
+  assert.equal(monday!.date, '2027-11-01');
+  assert.deepEqual(monday!.entries.filter(({ taskId }) => taskId === 'slab').map(({ actualDate, starts }) => [actualDate, starts]),
+    [['2027-10-31', true]]);
+  assert.ok(tuesday!.entries.some(({ taskId, actualDate, starts }) => taskId === 'slab' && actualDate === '2027-11-02' && !starts));
+});
+
+test('weekday calendar preserves both working days of a task spanning a weekend', () => {
+  const pinned = applyScheduleEdit(fresh(), { kind: 'moveStart', taskId: 'slab', start: '2027-11-05' });
+  const schedule = applyScheduleEdit(pinned, { kind: 'setDuration', taskId: 'slab', durationDays: 2 });
+  const days = weekdayCalendarMonth(schedule, '2027-11', '2027-11-05').weeks.flat();
+  const appearances = days.flatMap(({ date, entries }) =>
+    entries.filter(({ taskId }) => taskId === 'slab').map(({ actualDate, starts }) => [date, actualDate, starts]));
+  assert.deepEqual(appearances, [
+    ['2027-11-05', '2027-11-05', true],
+    ['2027-11-08', '2027-11-08', false],
+  ]);
 });

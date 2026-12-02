@@ -35,13 +35,8 @@ function ContractScope({ packet }: { packet: Packet }) {
           </thead>
           <tbody>{packet.lines.map((line) => (
             <tr key={line.id}>
-              <td data-label="Item">
-                <div className="packet-item">
-                  {line.name}
-                  {line.explanation && <span className="packet-item-note">{line.explanation}</span>}
-                </div>
-              </td>
-              <td data-label="Quantity" data-quantity={line.quantity ?? 'unknown'}>{line.quantity == null ? 'Unknown' : `${line.quantity} ${line.unit}`}</td>
+              <td data-label="Item">{line.name}{line.explanation && <span className="packet-item-note">{line.explanation}</span>}</td>
+              <td data-label="Quantity" data-quantity={line.group || line.quantity == null ? 'unknown' : line.quantity}>{line.group ? '—' : line.quantity == null ? 'Unknown' : `${line.quantity} ${line.unit}`}</td>
               <td data-label="Responsibility">{line.responsibility ?? 'Contractor'}</td>
               <td data-label="Amount">{formatCents(line.totalCents ?? line.chargeCents)}</td>
             </tr>
@@ -50,8 +45,8 @@ function ContractScope({ packet }: { packet: Packet }) {
       </section>}
       {!!content?.ownerPaid.length && <section>
         <h3>Costs paid directly by the owner</h3>
-        <table className="packet-table" data-owner-paid="">
-          <thead><tr><th scope="col">Item</th><th scope="col">Known cost</th><th scope="col">Responsibility</th><th scope="col">Contractor charge</th></tr></thead>
+        <table className="packet-table">
+          <thead><tr><th>Item</th><th>Known cost</th><th>Responsibility</th><th>Contractor charge</th></tr></thead>
           <tbody>{content.ownerPaid.map((row) => (
             <tr key={row.id}>
               <td data-label="Item">{row.text}</td>
@@ -70,8 +65,8 @@ function ContractScope({ packet }: { packet: Packet }) {
       {schedule && tasks.length > 0 && <section>
         <h3>Schedule template</h3>
         <p>{schedule.name}</p>
-        <table className="packet-table" data-schedule="">
-          <thead><tr><th scope="col">Phase</th><th scope="col">Task</th><th scope="col">Workdays</th><th scope="col">Follows</th></tr></thead>
+        <table className="packet-table">
+          <thead><tr><th>Phase</th><th>Task</th><th>Workdays</th><th>Follows</th></tr></thead>
           <tbody>{tasks.map((task) => (
             <tr key={task.taskId}>
               <td data-label="Phase">{task.phase}</td>
