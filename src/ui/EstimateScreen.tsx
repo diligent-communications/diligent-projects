@@ -1096,8 +1096,8 @@ export function EstimateScreen({
         rowKey={paneLine?.key ?? paneItem?.key}
         firstFigure={paneLine ? 'unitCost' : 'cost'}
         title={<span className="estimate-helper-title">{paneLine ? 'Line' : paneItem ? 'Item' : paneCategory ? 'Category'
-          : paneProposal?.kind === 'proposal-row' ? paneProposal.row.text
-          : paneProposal?.kind === 'proposal-overview' ? 'Project overview' : 'Plans'}</span>}
+          : paneProposal?.kind === 'proposal-overview' ? 'Project overview'
+          : paneProposal?.kind === 'proposal-row' ? paneProposal.row.text : 'Plans'}</span>}
         onClose={() => {
           setDismissedId(paneId);
           setOpenedId(null);
