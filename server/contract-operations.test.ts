@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -471,14 +471,23 @@ test('a pre-freeze acceptance and signing still read by estimate revision withou
 }));
 test('acceptance records the saved Schedule dates in its packet and keeps them on reacceptance', () => withEstimate((store, call) => {
   call('proposal.set_schedule_template', { baseRevision: 3, requestId: 'template', scheduleTemplateId: 'house-build-starter' });
-  const workingBeforeSchedule = call('preview.read');
+  const workingBeforeSchedule = call('preview.read') as unknown as Preview;
+  assert.equal(workingBeforeSchedule.packet.schedule?.id, 'house-build-starter');
+  assert.equal(Object.hasOwn(workingBeforeSchedule.packet, 'datedSchedule'), false);
   call('schedule.start', { requestId: 'dated-schedule', anchorDate: '2040-06-04' });
   call('schedule.task.completion', { baseRevision: 1, requestId: 'done', taskId: 'site-layout', status: 'complete' });
   call('schedule.task.assign', { baseRevision: 2, requestId: 'assign', taskId: 'excavation', assignedContact: 'Synthetic contractor' });
   call('schedule.task.confirmation', { baseRevision: 3, requestId: 'confirm', taskId: 'excavation', status: 'confirmed' });
   const saved = call('schedule.read').schedule as ScheduleDocument;
   call('schedule.save', { baseRevision: 4, requestId: 'reorder', schedule: { ...saved, tasks: [...saved.tasks].reverse() } });
-  assert.deepEqual(call('preview.read'), workingBeforeSchedule, 'the default working read still uses its selected template');
+  const savedFiles = () => readdirSync(store.directory, { withFileTypes: true }).filter((file) => file.isFile())
+    .map(({ name }) => [name, readFileSync(join(store.directory, name))]);
+  const beforeRead = savedFiles();
+  const working = call('preview.read') as unknown as Preview;
+  assert.ok(working.packet.datedSchedule?.length, 'the default working read includes the saved dates');
+  assert.deepEqual(working, { ...workingBeforeSchedule, packet: { ...workingBeforeSchedule.packet, datedSchedule: working.packet.datedSchedule } });
+  assert.deepEqual(call('preview.read', { revision: 4 }), workingBeforeSchedule, 'an explicit Estimate revision does not read live dates');
+  assert.deepEqual(savedFiles(), beforeRead, 'reading the packet does not write to any store');
 
   const input = { requestId: 'accept-dated', estimateRevision: 4 };
   call('estimate.accept', input);
@@ -486,6 +495,7 @@ test('acceptance records the saved Schedule dates in its packet and keeps them o
   assert.equal(accepted.schedule?.id, 'house-build-starter', 'the older paper still has its selected template');
   const dated = accepted.datedSchedule;
   assert.ok(dated);
+  assert.deepEqual(working.packet.datedSchedule, dated, 'working and accepted dates use the same order and status projection');
   assert.deepEqual(dated.map(({ phaseId, name }) => ({ phaseId, name })), saved.phases);
   for (const { phaseId, tasks } of dated) {
     assert.deepEqual(tasks.map(({ taskId, name, start, finish }) => ({ taskId, name, start, finish })),
@@ -506,8 +516,15 @@ test('acceptance records the saved Schedule dates in its packet and keeps them o
   assert.equal(call('estimate.accept', input).replayed, true);
   assert.deepEqual(call('preview.read').packet, accepted);
   call('estimate.unlock', { baseRevision: 2, requestId: 'unlock', reason: 'Review synthetic proposal' });
-  assert.deepEqual(call('preview.read'), workingBeforeSchedule);
-  assert.deepEqual(call('preview.read', { revision: 4 }).packet, accepted);
+  const unlocked = call('preview.read') as unknown as Preview;
+  assert.equal(unlocked.accepted, false);
+  assert.equal(unlocked.currentAcceptance, false);
+  assert.equal(unlocked.packet.datedSchedule?.[0]?.tasks.at(-1)?.name, 'Updated synthetic task');
+  assert.equal(Object.hasOwn(unlocked.packet, 'digest'), false);
+  const historical = call('preview.read', { revision: 4 }) as unknown as Preview;
+  assert.equal(historical.accepted, true);
+  assert.equal(historical.currentAcceptance, false);
+  assert.deepEqual(historical.packet, accepted);
   call('estimate.accept', { requestId: 'reaccept' });
   assert.deepEqual(call('preview.read').packet, accepted);
   assert.equal(call('preview.read').signed, 'signed_copy_pending');
@@ -521,7 +538,9 @@ test('acceptance records the saved Schedule dates in its packet and keeps them o
   assert.equal(estimatePacketDigest(latest.packet), latest.packet.digest);
   assert.notEqual(latest.packet.digest, accepted.digest);
   assert.equal(latest.signed, 'needs_signature');
+  assert.equal(latest.currentAcceptance, true);
   assert.deepEqual(call('preview.read', { revision: 4 }).packet, accepted);
+  assert.equal(call('preview.read', { revision: 4 }).currentAcceptance, false);
 }));
 
 test('accepted Schedule keeps only dated tasks and omits phases left empty', () => withEstimate((_store, call) => {
@@ -530,6 +549,7 @@ test('accepted Schedule keeps only dated tasks and omits phases left empty', () 
   call('schedule.task.assign', { baseRevision: 2, requestId: 'assign', taskId: 'flooring', assignedContact: 'Synthetic contractor' });
   call('schedule.task.confirmation', { baseRevision: 3, requestId: 'confirm', taskId: 'flooring', status: 'confirmed' });
   call('schedule.task.completion', { baseRevision: 4, requestId: 'done', taskId: 'flooring', status: 'complete' });
+  const working = (call('preview.read') as unknown as Preview).packet;
   call('estimate.accept', { requestId: 'accept' });
   const frozen = (call('preview.read', { revision: 3 }) as unknown as Preview).packet;
   assert.deepEqual(frozen.datedSchedule, [{
@@ -537,13 +557,18 @@ test('accepted Schedule keeps only dated tasks and omits phases left empty', () 
     name: 'Interior and finish',
     tasks: [{ taskId: 'flooring', name: 'Flooring', start: '2040-06-04', finish: '2040-06-06', status: 'done' }],
   }]);
+  assert.deepEqual(working.datedSchedule, frozen.datedSchedule);
   assert.equal(estimatePacketDigest(frozen), frozen.digest);
 }));
 
 for (const selectedTemplate of [null, 'house-build-starter']) {
   test(`an undated saved Schedule keeps the accepted ${selectedTemplate ? 'template' : 'empty schedule'} fallback`, () => withEstimate((_store, call) => {
     if (selectedTemplate) call('proposal.set_schedule_template', { baseRevision: 3, requestId: 'template', scheduleTemplateId: selectedTemplate });
+    const noSchedule = call('preview.read') as unknown as Preview;
+    assert.equal(noSchedule.packet.schedule?.id ?? null, selectedTemplate);
+    assert.equal(Object.hasOwn(noSchedule.packet, 'datedSchedule'), false);
     call('schedule.start', { requestId: 'undated' });
+    assert.deepEqual(call('preview.read'), noSchedule, 'undated tasks do not replace the template or add an empty section');
     call('estimate.accept', { requestId: 'accept' });
     const frozen = (call('preview.read') as unknown as Preview).packet;
     assert.equal(frozen.schedule?.id ?? null, selectedTemplate);
@@ -560,7 +585,13 @@ test('an unreadable required Schedule leaves both a first and a later acceptance
   call('schedule.start', { requestId: 'dated', anchorDate: '2040-06-04' });
   const path = join(store.directory, 'schedules.json');
   const savedSchedule = readFileSync(path);
+  const revisionOnly = call('preview.read', { revision: 3 });
   writeFileSync(path, '{');
+  const preview = runOperation(store, 'preview.read', { jobId }, actor);
+  assert.ok(!preview.ok);
+  assert.equal(preview.error.code, 'store_damaged');
+  assert.equal(httpStatus(preview), 503);
+  assert.deepEqual(call('preview.read', { revision: 3 }), revisionOnly);
   const first = runOperation(store, 'estimate.accept', { jobId, requestId: 'accept' }, actor);
   assert.ok(!first.ok);
   assert.equal(first.error.code, 'store_damaged');
@@ -569,6 +600,11 @@ test('an unreadable required Schedule leaves both a first and a later acceptance
 
   writeFileSync(path, savedSchedule);
   call('estimate.accept', { requestId: 'accept' });
+  const accepted = call('preview.read');
+  writeFileSync(path, '{');
+  assert.deepEqual(call('preview.read'), accepted);
+  assert.deepEqual(call('preview.read', { revision: 3 }), accepted);
+  writeFileSync(path, savedSchedule);
   call('estimate.unlock', { baseRevision: 1, requestId: 'unlock', reason: 'Revise synthetic scope' });
   call('proposal.set_overview', { baseRevision: 3, requestId: 'overview', overview: 'Updated synthetic scope.' });
   const before = readFileSync(join(store.directory, 'draws.json'));
@@ -603,6 +639,12 @@ test('same-revision pre-freeze acceptance keeps its historical template and revi
 
   call('schedule.start', { requestId: 'dates-after-signing', anchorDate: '2040-06-04' });
   call('estimate.unlock', { baseRevision: 2, requestId: 'unlock-old', reason: 'Review synthetic estimate' });
+  const working = call('preview.read') as unknown as Preview;
+  assert.equal(working.currentAcceptance, false);
+  assert.equal(working.accepted, true, 'the legacy acceptance-history signal is retained');
+  assert.equal(working.packet.digest, undefined);
+  assert.equal(working.packet.datedSchedule?.[0]?.tasks[0]?.start, '2040-06-04');
+  assert.deepEqual(call('preview.read', { revision: 4 }), { ...original, currentAcceptance: false });
   call('estimate.accept', { requestId: 'repeat-old', estimateRevision: 4 });
   assert.deepEqual(call('preview.read'), original);
   assert.equal(original.signed, 'signed_copy_pending');
