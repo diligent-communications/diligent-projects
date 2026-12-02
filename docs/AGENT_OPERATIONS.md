@@ -300,7 +300,7 @@ In the app, Billing is reached from the navigation on every screen (the sidebar 
 | Catalog name | Access | App action | HTTP route | CLI | MCP tool |
 | --- | --- | --- | --- | --- | --- |
 | `contract.read` | read | Preview, Contract: signing status | `POST /api/operations/contract.read` | `projects contract.read` | `contract_read` |
-| `contract.record_signed` | write | Preview, Contract: Record signed… and confirm | `POST /api/operations/contract.record_signed` | `projects contract.record_signed` | `contract_record_signed` |
+| `contract.record_signed` | write | Preview, Contract: Record signed opens one dialog for the signer, the date and an optional copy, and submits only while the paper shows that acceptance | `POST /api/operations/contract.record_signed` | `projects contract.record_signed` | `contract_record_signed` |
 | `contract.attach_signed_copy` | write | Preview, Contract: Attach signed copy | `POST /api/operations/contract.attach_signed_copy` | `projects contract.attach_signed_copy --file <path>` | `contract_attach_signed_copy` |
 | `contract.read_signed_copy` | read | Preview, Contract: Open | `POST /api/operations/contract.read_signed_copy` | `projects contract.read_signed_copy` | `contract_read_signed_copy` |
 | `contract.void_signing` | write, destructive | Preview, Contract: Void signing… and confirm with a reason | `POST /api/operations/contract.void_signing` | `projects contract.void_signing` | `contract_void_signing` |
