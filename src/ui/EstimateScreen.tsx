@@ -24,7 +24,6 @@ import { commitQuantityText, pendingQuantityCommits, quantityEditUnresolved, qua
 import { CellInput, CellMessage } from '../grid/cells';
 import { openRowsStore } from '../grid/open-rows';
 import { RowToggle } from '../grid/RowToggle';
-import { SheetBar } from '../grid/SheetBar';
 import { SheetGrid, useNarrowScreen, type SheetRow } from '../grid/SheetGrid';
 import { HelperPane } from '../shell/HelperPane';
 import { removeStatusItem, setStatusItem } from '../shell/status';
@@ -471,10 +470,6 @@ export function EstimateScreen({
 
   return (
     <section className="estimate-screen">
-      <SheetBar>
-        <button type="button" className="button" onClick={() => setExpandedItems(itemIds)}>Open all</button>
-        <button type="button" className="button" onClick={() => setExpandedItems(new Set())}>Close all</button>
-      </SheetBar>
       <SheetGrid
         table="estimate"
         label="Estimate lines"
@@ -483,6 +478,10 @@ export function EstimateScreen({
         rows={sheetRows}
         rowNoun="lines"
         empty="This estimate has no lines."
+        toolbarActions={<>
+          <button type="button" className="button" onClick={() => setExpandedItems(itemIds)}>Open all</button>
+          <button type="button" className="button" onClick={() => setExpandedItems(new Set())}>Close all</button>
+        </>}
         onFocusRow={(key) => {
           if (key?.startsWith('item:')) return;
           const id = key ? lineIdOfKey(key) ?? key : null;

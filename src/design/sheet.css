@@ -46,7 +46,7 @@
   border-left: var(--base-size-2) solid var(--fgColor-default);
 }
 
-/* The grid's own controls: Columns and Reset layout. A thumb keeps 44 by 44 px; a mouse on a screen wider than
+/* The sheet tools: Columns, Reset layout and Save view. A thumb keeps 44 by 44 px; a mouse on a screen wider than
    600 px gets the small control. */
 .sheet-grid [data-grid-toolbar] .dg-toolbar select,
 .sheet-grid [data-grid-toolbar] .dg-mini,

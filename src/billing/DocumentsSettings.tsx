@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 import { exclusionsId, paperIds, papers, wordingFileLimit, type ListStatus, type PaperStatus, type WordingId, type WordingPack, type WordingStatus } from '../documents/wording.ts';
 import { SettingsRow } from '../shell/SettingsRow.tsx';
 import { createDocumentsWriter, readDocuments } from './http-transport.ts';
@@ -20,19 +20,20 @@ export function wordingSummary(status: PaperStatus | ListStatus) {
   return `${status.sample ? 'Sample wording.' : loaded} ${status.rowCount} ${status.rowCount === 1 ? 'row' : 'rows'}.`;
 }
 
-export function DocumentsSettings() {
+export type DocumentSettingsRows = Partial<Record<WordingId | 'load-wording' | 'waiver-on-every-draw', ReactNode>>;
+type RenderDocumentGroups = (rows: DocumentSettingsRows) => ReactNode;
+
+export function DocumentsSettings({ render }: { render: RenderDocumentGroups }) {
   const { state, reload } = useBillingRead(() => readDocuments<WordingStatus>('wording_status'), []);
-  return (
-    <section className="documents-settings" aria-label="Documents">
-      <h2 className="section-head">Documents</h2>
-      <ReadGate state={state} onRetry={reload} what="document wording" loading="Loading document wording…">
-        {(status) => <DocumentsRows key={status.revision} initial={status} reload={reload} />}
-      </ReadGate>
-    </section>
-  );
+  if (state.status === 'ready') return <DocumentsRows key={state.value.revision} initial={state.value} reload={reload} render={render} />;
+  return render({
+    [paperIds[0]!]: <ReadGate key="read-wording" state={state} onRetry={reload} what="document wording" loading="Loading document wording…">
+      {() => null}
+    </ReadGate>,
+  });
 }
 
-export function DocumentsRows({ initial, reload }: { initial: WordingStatus; reload: () => void }) {
+export function DocumentsRows({ initial, reload, render }: { initial: WordingStatus; reload: () => void; render: RenderDocumentGroups }) {
   const [status, setStatus] = useState(initial);
   const [paper, setPaper] = useState<WordingId | null>(null);
   const [send] = useState(createDocumentsWriter);
@@ -83,18 +84,22 @@ export function DocumentsRows({ initial, reload }: { initial: WordingStatus; rel
   const entries = [...paperIds.map((id) => ({ id, title: papers[id].title, status: status.papers[id] })),
     { id: exclusionsId, title: exclusionTitle, status: status.lists[exclusionsId] }] as const;
   const switchId = 'waiver-on-every-draw';
-  return <>
-    {entries.map((entry) => <SettingsRow key={entry.id} id={entry.id} title={entry.title} description={wordingSummary(entry.status)}>
+  const rows: DocumentSettingsRows = Object.fromEntries(entries.map((entry) => [
+    entry.id, <SettingsRow key={entry.id} id={entry.id} title={entry.title} description={wordingSummary(entry.status)}>
       <button type="button" className="button" aria-label={`View ${entry.title}`} onClick={() => setPaper(entry.id)}>View</button>
-    </SettingsRow>)}
-    <SettingsRow id={switchId} title="Lien waiver on every Draw" inputId={`setting-${switchId}`} refusal={rowRefusal(switchId)}
+    </SettingsRow>,
+  ]));
+  rows[switchId] = (
+    <SettingsRow key={switchId} id={switchId} title="Lien waiver on every Draw" inputId={`setting-${switchId}`} refusal={rowRefusal(switchId)}
       description="Each Draw's invoice carries its waiver. A Draw cannot be issued until that wording is loaded.">
       <button id={`setting-${switchId}`} className="documents-switch" role="switch" type="button"
         aria-checked={status.waiverOnEveryDraw} aria-describedby={`setting-${switchId}-description`} disabled={saving !== null}
         onClick={() => { void write(switchId, 'update_settings', { waiverOnEveryDraw: !status.waiverOnEveryDraw }); }} />
       {saving === switchId && <span className="settings-feedback" role="status">Saving…</span>}
     </SettingsRow>
-    <SettingsRow id="load-wording" title="Load wording" description="Load a wording file made for this business." refusal={rowRefusal('load-wording')}>
+  );
+  rows['load-wording'] = (
+    <SettingsRow key="load-wording" id="load-wording" title="Load wording" description="Load a wording file made for this business." refusal={rowRefusal('load-wording')}>
       <input ref={fileInput} type="file" hidden accept=".json,application/json" onChange={(event) => {
         const file = event.currentTarget.files?.[0];
         event.currentTarget.value = '';
@@ -103,6 +108,9 @@ export function DocumentsRows({ initial, reload }: { initial: WordingStatus; rel
       <button type="button" className="button" disabled={saving !== null} onClick={() => fileInput.current?.click()}>Load…</button>
       {saving === 'load-wording' && <span className="settings-feedback" role="status">Saving…</span>}
     </SettingsRow>
+  );
+  return <>
+    {render(rows)}
     {paper && <WordingDialog key={paper} paper={paper} title={paper === exclusionsId ? exclusionTitle : papers[paper].title}
       pending={saving === 'dialog'} onClose={() => setPaper(null)}
       onSave={(pack: WordingPack) => write('dialog', 'load_wording', { pack })}
