@@ -1,0 +1,121 @@
+import { contingencyFormPending, draftKey, type ContingencyForm } from './client.ts';
+import { Money, MoneyField, sheetMoney } from './DrawHelperPanel.tsx';
+import { contingencyLedger } from './engine.ts';
+import { maxCostCodeLength, type ContingencyRow, type DrawBook } from './model.ts';
+import type { Apply } from './draws-screen-shared.ts';
+
+/** The Contingency pool: what is funded, issued, held by drafts and left, and the approved amount. */
+export function PoolPane({ ledger, apply }: { ledger: ReturnType<typeof contingencyLedger>; apply: Apply }) {
+  return (
+    <div className="draws-pool-detail" data-remaining-cents={ledger.remainingCents ?? 'unfunded'}>
+      <dl className="helper-rows">
+        <div>
+          <dt>Funded</dt>
+          <dd><Money cents={ledger.fundedCents} missing="Not funded" /></dd>
+        </div>
+        <div>
+          <dt>Issued</dt>
+          <dd><Money cents={ledger.issuedCents} /></dd>
+        </div>
+        <div>
+          <dt>Held by drafts</dt>
+          <dd><Money cents={ledger.reservedDraftCents} /></dd>
+        </div>
+        <div>
+          <dt>Left</dt>
+          <dd><Money cents={ledger.remainingCents} missing="Not funded" /></dd>
+        </div>
+      </dl>
+      {/* Scope `*`: the pool is on every Draw's packet, so an unapplied or refused amount blocks every issue. */}
+      <div className="helper-fields">
+        <MoneyField draftKey={draftKey('fund', '*')} label={`Approved ${ledger.label}`} value={ledger.fundedCents} onCommit={(cents) => apply({ type: 'fund_contingency', fundedCents: cents })} />
+      </div>
+    </div>
+  );
+}
+
+/** A Contingency charge on this Draw: its amount, the line it is for, its cost code, and Remove. */
+export function ChargePane({ book, row, locked, busy, onRemove }: { book: DrawBook; row: ContingencyRow; locked: boolean; busy: boolean; onRemove: () => void }) {
+  const line = book.lines.find((item) => item.lineId === row.attributedLineId);
+  return (
+    <div data-row-id={row.rowId}>
+      <dl className="helper-rows">
+        <div>
+          <dt>This Draw</dt>
+          <dd><Money cents={row.amountCents} /></dd>
+        </div>
+        <div>
+          <dt>For</dt>
+          <dd>{line ? line.label : '—'}</dd>
+        </div>
+        <div>
+          <dt>Cost code</dt>
+          <dd>{row.costCode ?? '—'}</dd>
+        </div>
+      </dl>
+      {locked ? null : (
+        <div className="helper-actions">
+          <button type="button" className="button" disabled={busy} onClick={onRemove}>Remove</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** The add row's charge in full: description, amount, the line it is for and its cost code. */
+export function AddChargePane({ book, form, busy, remainingCents, edit, add, discard }: {
+  book: DrawBook;
+  form: ContingencyForm;
+  busy: boolean;
+  remainingCents: number | null;
+  edit: (patch: Partial<ContingencyForm>) => void;
+  add: () => void;
+  discard: () => void;
+}) {
+  const typed = contingencyFormPending(form) != null;
+  return (
+    <form
+      className="helper-fields"
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        event.stopPropagation();
+        discard();
+      }}
+      onSubmit={(event) => {
+        event.preventDefault();
+        add();
+      }}
+    >
+      <label className="helper-field">
+        Description
+        <input value={form.description} onChange={(event) => edit({ description: event.target.value })} />
+      </label>
+      <label className="helper-field">
+        Amount
+        <input inputMode="decimal" value={form.amount} aria-invalid={form.error ? true : undefined} placeholder={remainingCents == null ? 'Not funded' : `Up to ${sheetMoney(remainingCents)}`} onChange={(event) => edit({ amount: event.target.value })} />
+      </label>
+      <label className="helper-field">
+        For line
+        <select value={form.lineId} onChange={(event) => edit({ lineId: event.target.value })}>
+          <option value="">None</option>
+          {book.lines.map((line) => (
+            <option key={line.lineId} value={line.lineId}>
+              {line.label}
+              {line.costCode ? ` (${line.costCode})` : ''}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label className="helper-field">
+        Cost code
+        <input value={form.costCode} maxLength={maxCostCodeLength} onChange={(event) => edit({ costCode: event.target.value })} />
+      </label>
+      {form.error ? <p className="field-error" role="alert">{form.error}</p> : null}
+      <div className="helper-actions">
+        <button type="submit" className="button" disabled={busy}>Add charge</button>
+        {typed ? <button type="button" className="button button-plain" disabled={busy} onClick={discard}>Discard</button> : null}
+      </div>
+    </form>
+  );
+}

@@ -169,7 +169,7 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
                 {nav.jobTabs.map((entry) => <NavLink key={entry.key} entry={entry} className="job-tab" />)}
               </nav>
             ) : null}
-            {children}
+            <div className="app-content">{children}</div>
           </main>
           <aside className="helper-pane" id="projects-helper-pane" aria-label="Helper" hidden={!paneOpen} ref={setPane}>
             {paneOpen && !paneRequested ? <HelperContents title="Helper" onClose={() => setPaneOverride(false)} visible /> : null}
