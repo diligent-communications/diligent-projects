@@ -311,6 +311,15 @@ Load a `wording-pack/v1` pack with a source and at least one named paper or list
 | `documents.remove_wording` | write | Settings: Documents, Remove | `POST /api/operations/documents.remove_wording` | `projects documents.remove_wording` | `documents_remove_wording` |
 | `documents.update_settings` | write | Settings: Lien waiver on every Draw | `POST /api/operations/documents.update_settings` | `projects documents.update_settings` | `documents_update_settings` |
 
+## Parity checklist: Theme
+
+Appearance is shared by the install. Read `theme.list` for the current choice, available themes and the revision. Give that revision and a request ID to `theme.choose`. An omitted theme keeps the current theme. The app reads the installed choice again on load and when brought to the front.
+
+| Catalog name | Access | App action | HTTP route | CLI | MCP tool |
+| --- | --- | --- | --- | --- | --- |
+| `theme.list` | read | Settings: Appearance | `POST /api/operations/theme.list` | `projects theme.list` | `theme_list` |
+| `theme.choose` | write | Settings: Appearance, Light or dark | `POST /api/operations/theme.choose` | `projects theme.choose` | `theme_choose` |
+
 ## Parity checklist: Shell
 
 | Catalog name | Access | App action | HTTP route | CLI | MCP tool |
