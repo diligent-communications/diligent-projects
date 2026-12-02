@@ -143,3 +143,18 @@ test('zero contract and unloaded or sample wording are visible without adding a 
   assert.match(pages[0]!, /No line-item charges entered/);
   assert.doesNotMatch(pages.join('\n'), /Authorization|waiver|Synthetic review sentence/);
 });
+
+test('only a job with current or earlier Contingency funding prints the band', () => {
+  const book = syntheticDrawBook();
+  book.contingency.fundedCents = null;
+  const draft = paperCommands(book, [{ type: 'create_draft', drawId: 'draft' }]);
+  const funded = paperCommands(draft, [{ type: 'fund_contingency', fundedCents: 1_200 }]);
+  const cleared = paperCommands(funded, [{ type: 'fund_contingency', fundedCents: null }]);
+  const packets = [draft, funded, cleared].map((book) => buildDraftPacketPreview(book, 'draft'));
+  const amounts = packets.map((packet) => packet.paper!.sections.find(({ band }) => band === 'Contingency')?.rows[0]?.values);
+  assert.deepEqual(amounts, [undefined, [1200, 0, 0, 1200, 1200, 0], [0, 0, 0, 0, 0, 0]]);
+  const schedules = packets.map((packet) => text(framePaper(drawPaper(packet, sampleBusiness)).pages[1]!));
+  assert.doesNotMatch(schedules[0]!, /Contingency/);
+  for (const schedule of schedules.slice(1)) assert.match(schedule!, /\nContingency\nUnallocated Contingency\n/);
+  assert.deepEqual(packets[2]!.paper!.totals, packets[0]!.paper!.totals);
+});

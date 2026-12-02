@@ -192,7 +192,7 @@ export type VendorBill = {
   rejectedLineIds: string[];
 };
 
-export type ContingencyPool = { label: string; fundedCents: number | null };
+export type ContingencyPool = { label: string; fundedCents: number | null; hadFunding?: true };
 
 export type EstimateLockEvent =
   | { kind: 'accepted'; estimateRevision: number | null; actor: Actor; at: string }

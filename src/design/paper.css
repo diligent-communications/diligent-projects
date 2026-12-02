@@ -57,7 +57,7 @@
 }
 
 .draws-paper .paper-preview svg {
-  border: 1px solid var(--line);
+  border: 1px solid var(--theme-border);
   white-space: pre;
 }
 

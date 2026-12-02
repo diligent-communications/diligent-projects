@@ -327,7 +327,11 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
       };
     }),
   });
-  if (ledger.fundedCents != null) {
+  const hadPool = ledger.fundedCents != null || book.contingency.hadFunding || earlier.some((item) => {
+    const { snapshot } = item.issue!;
+    return snapshot.poolFunded === true || snapshot.contingency.fundedCents > 0;
+  });
+  if (hadPool) {
     const charges: ScheduleValueRow[] = [...priorRows, ...draw.contingencyRows].map((row) => ({
       name: row.description, scope: [row.costCode, row.description].filter(Boolean).join('  '),
       values: scheduleValues(row.amountCents, 'drawNumber' in row ? row.amountCents : 0, 'drawNumber' in row ? 0 : row.amountCents),
