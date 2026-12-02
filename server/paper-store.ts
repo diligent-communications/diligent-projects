@@ -8,9 +8,11 @@ import { OperationFailure } from './catalog.ts';
 export type KeptPaper = Omit<PaperFile, 'bytesBase64'> & { madeAt: string };
 
 const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+const paperFolder = 'paper';
+export const paperBackupFiles = { files: new RegExp('^' + paperFolder + '/[a-f0-9]{64}/file\\.(json|pdf)$') };
 
 export function paperStore(directory: string) {
-  const folder = join(directory, 'paper');
+  const folder = join(directory, paperFolder);
 
   function damaged(file: string): never {
     throw new OperationFailure('paper_file_damaged', `Kept paper ${file} is missing or damaged.`, { sha256: file });

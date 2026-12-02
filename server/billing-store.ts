@@ -8,6 +8,8 @@ import { createWordingStore, type WordingStore } from './documents-store.ts';
 import { ownTable, ownValue } from './draws-store.ts';
 import type { JobStore } from './job-store.ts';
 
+export const billingBackupFiles = { record: 'billing.json', files: /^billing-logos\/[a-f0-9]{64}$/ };
+
 /**
  * File-backed Billing store: one `billing.json` beside the other stores, holding the number series settings, every
  * customer and every invoice, a request journal for idempotent replay, and the write history.
@@ -135,7 +137,7 @@ export function allocateInvoiceNumber(database: BillingDatabase): { sequence: nu
 
 export function createBillingStore(directory: string): BillingStore {
   mkdirSync(directory, { recursive: true });
-  const databasePath = join(directory, 'billing.json');
+  const databasePath = join(directory, billingBackupFiles.record);
 
   function load(): { database: BillingDatabase; legacy?: LegacySettings } {
     if (!existsSync(databasePath)) return { database: emptyDatabase() };

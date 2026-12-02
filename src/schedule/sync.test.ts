@@ -12,7 +12,7 @@ import {
   type ServerSchedule,
 } from './offline-draft.ts';
 import { createScheduleDraftStorage, type KeyValueStorage } from './storage.ts';
-import { createScheduleSyncController, openScheduleDraft, readWhenMissing, retryDelaysMs, type ScheduleSaveAnswer, type ScheduleTransport, type Timers } from './sync.ts';
+import { createScheduleSyncController, openScheduleDraft, queueScheduleStart, readWhenMissing, retryDelaysMs, syncScheduleOnce, type ScheduleSaveAnswer, type ScheduleStartRequest, type ScheduleTransport, type Timers } from './sync.ts';
 import { scheduleTemplates, startFromTemplate } from './templates.ts';
 
 const base = startFromTemplate(scheduleTemplates[0]!, 'SYN-JOB-1', '2027-03-01');
@@ -362,3 +362,67 @@ function mapBacking(): KeyValueStorage {
   const values = new Map<string, string>();
   return { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => void values.set(key, value), removeItem: (key) => void values.delete(key) };
 }
+
+test('an offline or unanswered start survives reload and saves later task edits against its revision', async () => {
+  const request = { jobId: base.jobId, requestId: 'start-c3', templateId: base.templateId, anchorDate: base.anchorDate! };
+  for (const alreadySaved of [false, true]) {
+    const draft = editLocal(queueScheduleStart(request), { kind: 'setComplete', taskId: 'excavation', complete: true });
+    const values = new Map<string, string>();
+    const storage = createScheduleDraftStorage({
+      getItem: (key) => values.get(key) ?? null,
+      setItem: (key, value) => { values.set(key, value); },
+      removeItem: (key) => { values.delete(key); },
+    });
+    assert.equal(storage.save(draft), true);
+    const loaded = storage.load(request.jobId);
+    assert.equal(loaded.status, 'loaded');
+    const { box, access } = holder(loaded.record);
+    const network = fakeServer({ revision: alreadySaved ? 1 : 0, document: base });
+    const sent: string[] = [];
+    const transport: ScheduleTransport = {
+      ...network.transport,
+      async save(save) {
+        sent.push('save');
+        assert.equal(save.baseRevision, 1);
+        assert.notEqual(save.requestId, request.requestId);
+        assert.equal(taskById(save.schedule, 'excavation').complete, true);
+        return network.transport.save(save);
+      },
+    };
+    const options = {
+      retryScheduled: true,
+      newId: () => 'next-task-edit',
+      start: async (input: ScheduleStartRequest) => {
+        sent.push('start');
+        assert.deepEqual(input, request);
+        if (!alreadySaved) network.state.revision = 1;
+        return { kind: 'accepted' as const, requestId: input.requestId, revision: 1, schedule: base };
+      },
+    };
+    const stepAccess = { ...access, get: () => box.record! };
+    await syncScheduleOnce(stepAccess, { ...transport, read: async () => { throw new Error('offline'); } }, options);
+    assert.deepEqual(sent, []);
+    await syncScheduleOnce(stepAccess, transport, options);
+    assert.deepEqual(sent, ['start']);
+    assert.equal(box.record?.baseRevision, 1);
+    await syncScheduleOnce(stepAccess, transport, options);
+    assert.deepEqual(sent, ['start', 'save']);
+    assert.equal(box.record?.saveState, 'synced');
+    assert.equal(box.record?.baseRevision, 2);
+    assert.equal(taskById(network.state.document, 'excavation').complete, true);
+  }
+});
+
+test('a queued create encountering an existing schedule keeps both copies', async () => {
+  const draft = queueScheduleStart({ jobId: base.jobId, templateId: base.templateId, requestId: 'start-late' });
+  const { box, access } = holder(draft);
+  const network = fakeServer({ revision: 1, document: base });
+  await syncScheduleOnce({ ...access, get: () => box.record! }, network.transport, {
+    retryScheduled: true,
+    start: async () => ({ kind: 'refused', code: 'schedule_exists', message: 'Already exists' }),
+  });
+  assert.equal(box.record?.saveState, 'conflict');
+  assert.equal(box.record?.document.anchorDate, null);
+  assert.deepEqual(box.record?.conflict?.serverDocument, base);
+  assert.equal(network.calls.saves, 0);
+});

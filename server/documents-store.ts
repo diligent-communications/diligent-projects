@@ -22,6 +22,7 @@ type Database = Contents & {
 };
 
 type Request = Omit<WriteEntry, 'revision'> & { hash: string; baseRevision: number };
+export const wordingBackupFiles = { record: 'wording.json' };
 export type WordingStore = ReturnType<typeof createWordingStore>;
 
 export function loadEntry<T extends { slots: Slots } | { rows: string[] }>(
@@ -57,7 +58,7 @@ export function wordingStatus(database: Database): WordingStatus {
 }
 
 export function createWordingStore(directory: string, legacySettings: () => Pick<BillingSettings, 'waivers' | 'contract'>) {
-  const path = join(directory, 'wording.json');
+  const path = join(directory, wordingBackupFiles.record);
   function save(database: Database) {
     const temp = `${path}.tmp`;
     writeFileSync(temp, `${JSON.stringify(database)}\n`);
