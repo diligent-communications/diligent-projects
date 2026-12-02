@@ -870,7 +870,11 @@ const acceptEstimate: OperationDefinition = {
       const previousBook: AcceptedPacketBook | null = existing?.book ?? null;
       const previousPacket = readAcceptedEstimatePacket(previousBook, job.revision);
       const acceptedPackets = previousBook?.acceptedPackets ?? [];
-      const settings = billingStoreFor(operationContext.store).read().settings;
+      const billing = billingStoreFor(operationContext.store);
+      if (billing.wording.read(acceptedAt).papers['contract.terms']?.sample) {
+        throw new DrawsRefusal('wording_is_sample', 'Wording for contract.terms is sample wording and cannot be accepted.', { paper: 'contract.terms' });
+      }
+      const settings = billing.read().settings;
       // An audit-only reacceptance keeps the original paper, including the date printed in its wording.
       const unchanged = previousPacket && freezeAcceptedEstimatePacket(job, book, settings, previousPacket.acceptedAt).digest === previousPacket.packet.digest;
       const next: AcceptedPacketBook = {

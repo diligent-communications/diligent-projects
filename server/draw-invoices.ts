@@ -10,12 +10,13 @@
  */
 import { createHash } from 'node:crypto';
 import { buildDrawFace, faceDigest } from '../src/billing/engine.ts';
-import { buildDrawWaiver } from '../src/billing/waiver.ts';
+import { buildDrawWaiver, type WaiverSettings } from '../src/billing/waiver.ts';
 import { BillingError, billingMessage, type Invoice, type InvoiceStatus } from '../src/billing/model.ts';
 import { findDraw, latestIssuedDraw } from '../src/draws/engine.ts';
-import { messageForCode, type Draw, type DrawBook } from '../src/draws/model.ts';
+import type { Draw, DrawBook } from '../src/draws/model.ts';
 import { OperationFailure } from './catalog.ts';
-import { allocateInvoiceNumber, nextNumberHolder, type BillingDatabase, type BillingStore } from './billing-store.ts';
+import { allocateInvoiceNumber, nextNumberHolder, settingsWithWording, type BillingDatabase, type BillingStore } from './billing-store.ts';
+import type { WordingStore } from './documents-store.ts';
 import { ownValue, type DrawsStore } from './draws-store.ts';
 
 /** What Draws answers show about a Draw's invoice. `missing` means the Draw is issued but its invoice write was lost. */
@@ -47,10 +48,12 @@ function fact(database: BillingDatabase, invoiceId: string): DrawInvoiceFact {
 // ---------------------------------------------------------------------------------------------------------------
 // Issue
 
-function requireFinalWaiverText(database: BillingDatabase, final: boolean | undefined) {
-  if (final && !database.settings.waivers.finalText.trim()) {
-    throw new OperationFailure('waiver_text_missing', messageForCode('waiver_text_missing'), { kind: 'conditional_final' });
-  }
+function requireWaiver(settings: WaiverSettings, final: boolean | undefined) {
+  if (!settings.enabled) return;
+  const paper = final ? 'waiver.conditional_final' : 'waiver.conditional_progress';
+  const entry = final ? settings.final : settings.progress;
+  if (!entry) throw new OperationFailure('wording_not_loaded', `Wording for ${paper} is not loaded.`, { paper });
+  if (entry.sample) throw new OperationFailure('wording_is_sample', `Wording for ${paper} is sample wording and cannot be issued.`, { paper });
 }
 
 /**
@@ -63,7 +66,7 @@ export function checkDrawIssue(billing: BillingStore, draws: DrawsStore, input: 
   const draw = record.book.draws.find((item) => item.drawId === input.drawId);
   if (!draw || draw.status !== 'draft') return;
   const database = billing.read();
-  requireFinalWaiverText(database, draw.final);
+  requireWaiver(database.settings.waivers, draw.final);
   if (input.billToCustomerId !== undefined && !ownValue(database.customers, input.billToCustomerId)) {
     throw new OperationFailure('unknown_customer', `No Billing customer has the ID ${input.billToCustomerId}. Nothing was issued.`, { customerId: input.billToCustomerId });
   }
@@ -95,7 +98,7 @@ export function issueDrawInvoice(billing: BillingStore, book: DrawBook, drawId: 
   const request = { requestId: `draw-invoice:${invoiceId}`, contentHash: invoiceId, meta: { actor: issue.actor, operation: 'draws.issue_draw', at } };
   const applied = billing.write(request, (database) => {
     try {
-      return writeDrawInvoice(database, book.jobId, draw, at);
+      return writeDrawInvoice(database, book.jobId, draw, at, billing.wording.read(at));
     } catch (error) {
       return asRefusal(error);
     }
@@ -104,10 +107,11 @@ export function issueDrawInvoice(billing: BillingStore, book: DrawBook, drawId: 
   return fact(billing.read(), invoiceId);
 }
 
-function writeDrawInvoice(database: BillingDatabase, jobId: string, draw: Draw, at: string) {
+function writeDrawInvoice(database: BillingDatabase, jobId: string, draw: Draw, at: string, wording: ReturnType<WordingStore['read']>) {
   const issue = draw.issue!;
   const invoiceId = issue.invoiceId!;
-  requireFinalWaiverText(database, issue.snapshot.final);
+  const waivers = settingsWithWording(database.settings, wording).waivers;
+  requireWaiver(waivers, issue.snapshot.final);
   const live = liveDrawInvoice(database, jobId, draw.drawId);
   if (live) throw new BillingError('draw_invoice_exists', { invoiceId: live.invoiceId, number: live.number });
   let billTo: { customerId: string | null; name: string; billingAddress: string };
@@ -123,7 +127,7 @@ function writeDrawInvoice(database: BillingDatabase, jobId: string, draw: Draw, 
   const replaced = priorId ? ownValue(database.invoices, priorId) ?? null : null;
   const { sequence, number } = allocateInvoiceNumber(database);
   const face = buildDrawFace({ number, seller: database.settings.business, billTo, packet: issue.snapshot, replacesNumber: replaced?.number ?? null });
-  const waiver = buildDrawWaiver(face, database.settings.waivers);
+  const waiver = waivers.enabled ? buildDrawWaiver(face, waivers) : undefined;
   if (waiver) face.waiver = waiver;
   const invoice: Invoice = {
     invoiceId,

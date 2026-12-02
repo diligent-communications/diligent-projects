@@ -1,6 +1,6 @@
 import { unknownWordingField } from './wording-fields.ts';
 
-/** Contract wording kept in Billing settings. The repository ships none. Nothing prints it yet. */
+/** The contract preview's wording and signer, read together through Billing settings. */
 export type ContractWording = {
   text: string;
   signerName: string;
