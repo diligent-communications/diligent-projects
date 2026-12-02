@@ -1216,14 +1216,14 @@ body:has(.shell-resize-overlay) { user-select: none; }
   cursor: pointer;
 }
 
-.status-items > .status-item:is(.status-attention, .status-busy) {
-  flex-shrink: 1;
-  white-space: normal;
-  text-align: start;
-}
-
 .status-more {
   margin-inline-start: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.status-overflow {
+  max-height: calc(100dvh - var(--status-room) - var(--base-size-16));
+  overflow-y: auto;
 }
 
 .status-overflow .status-item {
@@ -1231,6 +1231,7 @@ body:has(.shell-resize-overlay) { user-select: none; }
   width: 100%;
   padding-block: var(--base-size-8);
   white-space: normal;
+  overflow-wrap: anywhere;
   text-align: start;
 }
 

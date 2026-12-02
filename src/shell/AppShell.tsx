@@ -273,13 +273,32 @@ function HeadLine({ title, facts, meta, actions }: { title: ReactNode; facts: Re
   );
 }
 
+/** Fit a prefix of the attention-first status list, reserving space for its disclosure when needed. */
+export function fitStatusRow(widths: readonly number[], attention: number, room: number, gap: number, moreWidth: number, attentionWidth: number) {
+  let used = widths.reduce((sum, width) => sum + width + gap, -gap);
+  if (used <= room) return { visible: widths.length, hiddenAttention: 0 };
+
+  used += moreWidth + gap;
+  let visible = widths.length;
+  while (visible > attention && used > room) {
+    visible--;
+    used -= widths[visible]! + gap;
+  }
+  if (used <= room) return { visible, hiddenAttention: 0 };
+
+  // Preserve the first whole status when it fits beside the attention count.
+  visible = widths[0]! + gap + attentionWidth <= room ? 1 : 0;
+  return { visible, hiddenAttention: attention - visible };
+}
+
 /** The status footer: one item for each record open in this session. A click opens its full line and action. */
 export function StatusBar() {
   const items = useStatusItems();
   const [open, setOpen] = useState<string | null>(null);
   const [openState, setOpenState] = useState<string | null>(null);
   const [moreOpen, setMoreOpen] = useState(false);
-  const [fit, setFit] = useState<number | null>(null);
+  const [fit, setFit] = useState<ReturnType<typeof fitStatusRow> | null>(null);
+  const attention = items.filter((item) => item.tone !== 'ok').length;
   const row = useRef<HTMLDivElement>(null);
   const measure = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -288,28 +307,22 @@ export function StatusBar() {
     const sizing = measure.current;
     const update = () => {
       const widths = Array.from(sizing.children, (child) => child.getBoundingClientRect().width);
+      const attentionWidth = widths.pop() ?? 0;
       const moreWidth = widths.pop() ?? 0;
       const gap = Number.parseFloat(getComputedStyle(sizing).columnGap);
       const room = available.getBoundingClientRect().width;
-      let used = widths.reduce((sum, width) => sum + width + gap, -gap);
-      let count = items.length;
-      if (used > room) {
-        used += moreWidth + gap;
-        while (count > 0 && items[count - 1]?.tone === 'ok' && used > room) {
-          count--;
-          used -= widths[count]! + gap;
-        }
-      }
-      setFit(count);
+      const next = fitStatusRow(widths, attention, room, gap, moreWidth, attentionWidth);
+      setFit((previous) => previous?.visible === next.visible && previous.hiddenAttention === next.hiddenAttention ? previous : next);
     };
     update();
     const observer = new ResizeObserver(update);
     observer.observe(available);
     observer.observe(sizing);
     return () => observer.disconnect();
-  }, [items]);
-  const visible = items.slice(0, fit ?? items.length);
-  const overflow = items.slice(fit ?? items.length);
+  }, [items, attention]);
+  const visible = items.slice(0, fit?.visible ?? items.length);
+  const overflow = items.slice(fit?.visible ?? items.length);
+  const hiddenAttention = fit?.hiddenAttention ?? 0;
   const shown = items.find((item) => item.key === open) ?? null;
   const revertedDraw = shown?.key === 'draws' && openState === 'failed' && shown.state === 'saved';
   useEffect(() => {
@@ -353,15 +366,15 @@ export function StatusBar() {
         {overflow.length > 0 ? (
           <button
             type="button"
-            className="status-item status-more"
-            aria-label="More status"
+            className={`status-item status-more${hiddenAttention ? ' status-attention' : ''}`}
+            aria-label={hiddenAttention ? `Attention (${hiddenAttention}), more status` : 'More status'}
             aria-expanded={moreOpen}
             onClick={() => {
               setOpen(null);
               setMoreOpen(!moreOpen);
             }}
           >
-            More
+            {hiddenAttention ? `Attention (${hiddenAttention})` : 'More'}
           </button>
         ) : null}
       </div>
@@ -374,6 +387,7 @@ export function StatusBar() {
         <div className="status-items" ref={measure}>
           {items.map((item) => <span key={item.key} className="status-item"><StatusLabel item={item} /></span>)}
           <span className="status-item status-more">More</span>
+          <span className="status-item status-more">Attention ({attention})</span>
         </div>
       </div>
     </footer>

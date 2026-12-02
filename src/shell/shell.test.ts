@@ -241,6 +241,21 @@ test('the footer puts attention and in-flight items before saved items while kee
 type ShellModule = typeof import('./AppShell.tsx');
 type StatusModule = typeof import('./status.ts');
 
+for (const count of [3, 5]) {
+  test(`at 360 px all ${count} attention statuses fit whole or have a counted disclosure`, async () => {
+    const { fitStatusRow } = await load<ShellModule>('/src/shell/AppShell.tsx');
+    const room = 360 - 2 * 4; // Phone footer padding.
+    const gap = 2;
+    const attentionWidth = 96;
+    const widths = [...Array<number>(count).fill(170), 130];
+    const { visible, hiddenAttention } = fitStatusRow(widths, count, room, gap, 44, attentionWidth);
+    assert.equal(visible, 1, 'the first attention status remains in the footer');
+    assert.equal(hiddenAttention, count - visible, 'every displaced attention status is counted');
+    const used = widths.slice(0, visible).reduce((sum, width) => sum + width + gap, attentionWidth);
+    assert.ok(used <= room, 'the visible items and the indicator fit at their full widths');
+  });
+}
+
 test('pointer-down on either resize handle leaves a sheet editor focused', async () => {
   const { focusResizeHandle } = await load<ShellModule>('/src/shell/AppShell.tsx');
   const editor = { matches: (selector: string) => {
