@@ -41,7 +41,7 @@ import { ViewHead } from '../shell/AppShell.tsx';
 import { HelperPane } from '../shell/HelperPane.tsx';
 import { useDocumentTitle } from '../ui/document-title.ts';
 import { contingencyLedger, drawHelperRows, drawTotals, issueBlockers, issuedDraws, type DrawHelperRow } from './engine.ts';
-import { drawTaxLabel, errorMessage, formatMoney, localBusinessDate, messageForCode, parseMoney, type Actor, type BillDocument, type Draw, type DrawBook } from './model.ts';
+import { errorMessage, formatMoney, localBusinessDate, messageForCode, parseMoney, type Actor, type BillDocument, type Draw, type DrawBook } from './model.ts';
 import { groupLinesForPacket } from './packet.ts';
 import { drawsStatus, removeStatusItem, setStatusItem, type StatusItem } from '../shell/status.ts';
 import { drawNoteProps, LineFields, PanelNote, sheetRowsFor } from './DrawsSheet.tsx';
@@ -728,7 +728,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         {activeConfirm && draw && !locked && issueTotals ? (
           <div className="confirm-panel no-print" role="group" aria-label="Confirm issue">
             <p>
-              Issue this as {drawKindLabel(draw)} {issuedDraws(book).length + 1} and invoice it for {formatMoney(issueTotals.customerChargeCents)} ({formatMoney(issueTotals.subtotalCents)} before tax, {drawTaxLabel(issueTotals.taxRateBps, issueTotals.taxableCents)})?
+              Issue this as {drawKindLabel(draw)} {issuedDraws(book).length + 1} and invoice it for {formatMoney(issueTotals.grossCents)}?
               {finalDraft ? <span className="draw-waiver-kind">Waiver: conditional final</span> : null}
             </p>
             {readBillTo ? (

@@ -176,12 +176,12 @@ test('change orders bill from their own limits and freeze their paperwork across
   const first = packet('d1');
   assert.equal(first.schema, 'draw-packet/v2');
   assert.deepEqual(first.charges.map((charge) => [charge.kind, charge.amountCents]), [['fixed-price', 20_000], ['change-orders', 60_000], ['contingency', 12_000]]);
-  assert.equal(first.charges.reduce((total, charge) => total + charge.amountCents, 0), first.totals.subtotalCents);
-  assert.deepEqual([first.totals.fixedPrice.approvedCents, first.totals.contractCents, first.totals.taxCents], [4_300_000, 4_900_000, 7_590]);
+  assert.equal(first.charges.reduce((total, charge) => total + charge.amountCents, 0), first.totals.customerChargeCents);
+  assert.deepEqual([first.totals.fixedPrice.approvedCents, first.totals.contractCents, first.totals.taxCents], [4_300_000, 4_900_000, 7_012]);
   assert.equal(first.changeOrders[0]?.document, null);
   const frozenFace = ok(billing(store, 'billing.reprint_invoice', { invoiceId: d1Invoice }));
   const lines = (frozenFace as unknown as { face: Face }).face.lines;
-  assert.deepEqual(lines.map((line) => [line.lineId, line.amountCents]), first.charges.map((charge) => [charge.kind, charge.amountCents]));
+  assert.deepEqual(lines.map((line) => [line.lineId, line.amountCents]), first.invoiceCharges?.map((charge) => [charge.kind, charge.amountCents]));
 
   refuse('issue_draw', { drawId: 'd2' }, 422, 'line_ceiling_exceeded');
   send('set_line_amount', bill('d2', 'ln-foundation', 0));
@@ -245,8 +245,8 @@ test('change orders bill from their own limits and freeze their paperwork across
   const reopened = send('reopen_draw', { drawId: 'd2' });
   assert.equal(register()[0]?.leftToBillCents, 40_000, 'reopened amounts stop counting as prior');
   const reopenedPreview = buildDraftPacketPreview(reopened.book, 'd2');
-  assert.equal(readDraw('d2').totals.subtotalCents, 35_000);
-  assert.equal(reopenedPreview.totals.subtotalCents, 35_000);
+  assert.equal(readDraw('d2').totals.grossCents, 35_000);
+  assert.equal(reopenedPreview.totals.customerChargeCents, 35_000);
   send('set_line_amount', bill('d2', 'co-1', 30_000));
   send('issue_draw', { drawId: 'd2' });
   const reissued = packet('d2');
@@ -394,7 +394,7 @@ test('a replayed or concurrent issue deducts Contingency once and keeps one char
   assert.equal(ledger.remainingCents, 380_000);
   const snapshot = first.data as { snapshot: DrawPacketSnapshot; chargeId: string };
   assert.equal(snapshot.snapshot.chargeId, snapshot.chargeId);
-  assert.equal(snapshot.snapshot.totals.taxCents, 9_900);
+  assert.equal(snapshot.snapshot.totals.taxCents, 9_145);
   assert.equal(record?.history.filter((entry) => entry.operation === 'draws.issue_draw').length, 1);
 });
 
@@ -1235,8 +1235,8 @@ test('issuing a Draw issues one numbered invoice with its packet; a replay gives
   assert.equal(printed.face.kind, 'draw');
   assert.deepEqual(printed.face.packet, data.snapshot, 'the frozen packet is embedded');
   assert.equal(printed.face.drawNumber, 1);
-  assert.deepEqual(printed.face.lines.map((line) => [line.description, line.amountCents]), [['Fixed-price work, Draw 1', 800_000], ['Contingency, Draw 1', 120_000]]);
-  assert.deepEqual([printed.face.subtotalCents, printed.face.taxCents, printed.face.totalCents], [920_000, 75_900, 995_900]);
+  assert.deepEqual(printed.face.lines.map((line) => [line.description, line.amountCents]), [['Fixed-price work, Draw 1', 739_030], ['Contingency, Draw 1', 110_855]]);
+  assert.deepEqual([printed.face.subtotalCents, printed.face.taxCents, printed.face.totalCents], [849_885, 70_115, 920_000]);
   assert.equal(printed.face.totalCents, data.snapshot.totals.customerChargeCents);
   assert.deepEqual(printed.face.billTo, { customerId: 'cus-a', name: 'Synthetic Customer A', billingAddress: '1 Sample Road' });
 

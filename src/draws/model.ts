@@ -198,6 +198,8 @@ export type ContractSigning = {
 
 export type DrawBook = {
   jobId: string;
+  /** The accepted estimate supplied its tax-inclusive line totals. Absent on earlier books. */
+  amountsIncludeTax?: true;
   /** Accepted estimate rate. Zero is a deliberate no-tax choice. */
   taxRateBps?: number | null;
   /** Absent on older books, which use fixed-price terms. */
@@ -255,6 +257,8 @@ export type DrawCharge = {
   kind: 'fixed-price' | 'cost-plus' | 'change-orders' | 'contingency';
   amountCents: number;
 };
+
+export type InvoiceCharge = DrawCharge & { taxable: boolean };
 
 export const drawChargeLabels: Record<DrawCharge['kind'], string> = {
   'fixed-price': 'Fixed-price work',
@@ -338,7 +342,11 @@ export type DrawPacketSnapshot = DrawPacketVersion & {
    * digested with the packet. It is what the packet prints, never the UTC day of `issuedAt`.
    */
   issueDate: string;
-  taxRateBps: number;
+  taxRateBps: number | null;
+  /** Present when the Draw and Schedule of Values used tax-inclusive amounts. */
+  amountsIncludeTax?: true;
+  /** Frozen net lines for the invoice. Present on tax-inclusive issues only. */
+  invoiceCharges?: InvoiceCharge[];
   groups: PacketGroup[];
   /**
    * Whether the Contingency pool was funded when the packet was built. Frozen and digested with the
@@ -362,8 +370,14 @@ export type DrawPacketSnapshot = DrawPacketVersion & {
     costPlus?: { estimateCents: number; priorCents: number; currentCents: number };
     /** Fixed-price estimate lines and change orders plus the funded Contingency pool. */
     contractCents: number;
-    /** Billing on earlier issued Draws, before tax. */
-    priorBilledBeforeTaxCents: number;
+    /** Historical totals kept under the names and amounts they were issued with. */
+    priorBilledBeforeTaxCents?: number;
+    billedToDateBeforeTaxCents?: number;
+    balanceBeforeTaxCents?: number;
+    /** Tax-inclusive Draw ledger totals. */
+    priorBilledCents?: number;
+    billedToDateCents?: number;
+    balanceCents?: number;
     fixedPriceCurrentCents: number;
     contingencyCurrentCents: number;
     subtotalCents: number;
@@ -371,8 +385,6 @@ export type DrawPacketSnapshot = DrawPacketVersion & {
     taxableCents?: number;
     taxCents: number;
     customerChargeCents: number;
-    billedToDateBeforeTaxCents: number;
-    balanceBeforeTaxCents: number;
   };
   digest: string;
 };
@@ -446,9 +458,9 @@ export function formatRate(bps: number | null): string {
   return fraction === 0 ? `${whole}%` : `${whole}.${String(fraction).padStart(2, '0').replace(/0$/, '')}%`;
 }
 
-export function drawTaxLabel(rateBps: number | null, taxableCents?: number | null): string {
-  if (rateBps === null) return 'Tax';
-  const rate = `Tax ${formatRate(rateBps)}`;
+export function drawTaxLabel(rateBps: number | null, taxableCents?: number | null, label = 'Tax'): string {
+  if (rateBps === null) return label;
+  const rate = `${label} ${formatRate(rateBps)}`;
   return taxableCents == null ? rate : `${rate} on ${formatMoney(taxableCents)}`;
 }
 
@@ -525,6 +537,7 @@ const messages: Record<string, string> = {
   void_reason_required: 'Enter a reason for voiding the signing, up to 300 characters.',
   tax_rate_missing: 'Choose a tax rate on the estimate and accept it before issuing this Draw.',
   tax_rate_from_estimate: 'Draws use the accepted estimate’s tax rate. Change the rate on the estimate and accept it again.',
+  estimate_tax_inclusive_required: 'Unlock and accept the estimate again with tax-inclusive line totals before issuing this Draw.',
   taxable_required: 'Choose Taxable or Not taxable.',
   billed_taxable_missing: 'Choose Taxable or Not taxable for each billed line or Contingency charge marked Not chosen.',
   taxable_already_chosen: 'The tax choice is already saved.',

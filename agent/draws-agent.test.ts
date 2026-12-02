@@ -15,6 +15,8 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { createJobStore } from '../server/job-store.ts';
+import { createDrawBook, drawsStoreFor } from '../server/draws-operations.ts';
+import { syntheticMixedTaxBook } from '../src/draws/fixtures.ts';
 import { handleApi } from '../server/local-api.ts';
 import { drawsOperations, type OperationAnswer } from '../server/operations.ts';
 import { readDrawsStanding, drawsScreenHooks, callDrawsOperation } from '../src/draws/http-transport.ts';
@@ -38,6 +40,7 @@ async function startApi() {
   const api = `http://127.0.0.1:${address && typeof address === 'object' ? address.port : 0}`;
   return {
     api,
+    store,
     /** The browser's fetch behind the dev server's /api proxy. */
     appFetch: ((url: string | URL | Request, init?: RequestInit) => fetch(`${api}${String(url)}`, init)) as typeof fetch,
     async close() {
@@ -47,6 +50,51 @@ async function startApi() {
     },
   };
 }
+
+test('CLI, MCP and the app share the gross Draw and the split of its taxable invoice rows', async () => {
+  const api = await startApi();
+  const client = new Client({ name: 'synthetic-line-tax', version: '1' });
+  const jobId = 'SYN-DRAW-TAX';
+  try {
+    const book = { ...syntheticMixedTaxBook(), jobId };
+    createDrawBook({
+      store: drawsStoreFor(api.store), actor: { kind: 'person' }, now: () => '2026-12-02T19:00:00.000Z',
+    }, 'fixture', { jobId, requestId: 'fixture' }, book);
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, args: ['--experimental-strip-types', 'agent/mcp-server.ts', '--api', api.api], cwd: root, stderr: 'pipe',
+    }));
+    const cli = async (operation: string, input: Record<string, unknown>) => {
+      const answer = await runProjects([operation, '--input', JSON.stringify(operation.startsWith('draws.') ? { jobId, ...input } : input)], { PROJECTS_API: api.api });
+      assert.equal(answer.code, 0, answer.stderr);
+      return ok(JSON.parse(answer.stdout));
+    };
+    const mcp = async (operation: string, input: Record<string, unknown>) => {
+      const answer = await client.callTool({ name: operation.replace('.', '_'), arguments: { jobId, ...input } });
+      assert.equal(answer.isError === true, false, JSON.stringify(answer.content));
+      return ok(answer.structuredContent as OperationAnswer);
+    };
+    const drawId = 'draft-1';
+    await cli('draws.create_draft', { drawId, baseRevision: 1, requestId: 'draft' });
+    await mcp('draws.apply_percent_complete', { drawId, baseRevision: 2, requestId: 'materials', lineId: 'ln-foundation', percentCompleteBps: 5000 });
+    await cli('draws.apply_percent_complete', { drawId, baseRevision: 3, requestId: 'installation', lineId: 'ln-walls', percentCompleteBps: 5000 });
+    const { totals } = (await cli('draws.get_draw', { drawId })).data as {
+      totals: { grossCents: number; subtotalCents: number; taxableCents: number; taxCents: number; customerChargeCents: number };
+    };
+    assert.deepEqual((await mcp('draws.get_draw', { drawId })).data, (await cli('draws.get_draw', { drawId })).data);
+    assert.deepEqual([totals.grossCents, totals.subtotalCents, totals.taxableCents, totals.taxCents, totals.customerChargeCents],
+      [94_950, 90_000, 60_000, 4_950, 94_950]);
+    const issued = await mcp('draws.issue_draw', { drawId, baseRevision: 4, requestId: 'issue' });
+    const { invoiceId } = issued.invoice as { invoiceId: string };
+    const invoice = await readFirstIssuedPacket(api.appFetch, invoiceId);
+    assert.deepEqual(invoice, (await cli('draws.reprint_packet', { drawId })).data);
+    const face = (await cli('billing.reprint_invoice', { invoiceId })).face as InvoiceFace;
+    assert.deepEqual(face.lines.map((line) => [line.amountCents, line.taxable ?? false]), [[60_000, true], [30_000, false]]);
+    assert.equal(face.totalCents, totals.grossCents);
+  } finally {
+    await client.close();
+    await api.close();
+  }
+});
 
 function runProjects(args: string[], env: Record<string, string>): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
@@ -573,7 +621,7 @@ test('CLI and MCP close out a mixed job, freeze both waivers, and reopen the Fin
     ok(await app('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '10 Synthetic Way' }));
     ok(await app('estimate.start', { jobId, baseRevision: 1, requestId: 'start' }));
     ok(await app('estimate.set_quantity', { jobId, baseRevision: 2, requestId: 'quantity', lineId: 'exterior-doors', quantity: 10 }));
-    ok(await app('estimate.set_tax_rate', { jobId, baseRevision: 3, requestId: 'rate', taxRateBps: 825 }));
+    ok(await app('estimate.set_tax_rate', { jobId, baseRevision: 3, requestId: 'rate', taxRateBps: 0 }));
     let revision = ok(await cli('estimate.accept', { jobId, requestId: 'accept', contingencyCents: 50_000, costPlus: { lineIds: ['materials'] } })).revision;
     revision = ok(await mcp('contract.record_signed', { jobId, baseRevision: revision, requestId: 'sign', signedBy: 'Synthetic Customer', signedOn: '2020-01-01' })).revision;
     const settings = await app('billing.get_settings', {});
@@ -621,7 +669,7 @@ test('CLI and MCP close out a mixed job, freeze both waivers, and reopen the Fin
     await send(app, 'add_contingency_row', 'extra', { drawId: 'progress', row: { taxable: true, rowId: 'c1', description: 'Extra work', amountCents: 12_000, attributedLineId: 'exterior-doors', costCode: null } });
     const progress = await readInvoice(await send(cli, 'issue_draw', 'progress-issue', { drawId: 'progress' }));
     assert.equal(progress.face.waiver?.kind, 'conditional_progress');
-    assert.equal(progress.face.waiver.amountCents, 363_720);
+    assert.equal(progress.face.waiver.amountCents, 336_000);
     assert.equal(progress.face.waiver.amountCents, progress.face.totalCents);
 
     await addOrder('co-2', 50_000);
@@ -658,7 +706,7 @@ test('CLI and MCP close out a mixed job, freeze both waivers, and reopen the Fin
     const final = await readInvoice(issued);
     const savedPacket = final.face.packet;
     assert.ok(savedPacket?.final);
-    assert.deepEqual([savedPacket.totals.subtotalCents, savedPacket.totals.taxCents, final.face.totalCents], [339_100, 27_976, 367_076]);
+    assert.deepEqual([savedPacket.totals.subtotalCents, savedPacket.totals.taxCents, final.face.totalCents], [339_100, 0, 339_100]);
     assert.deepEqual(savedPacket.totals.final, {
       'fixed-price': { approvedCents: 495_000, billedCents: 495_000, varianceCents: 0 },
       'cost-plus': { approvedCents: 22_000, billedCents: 23_100, varianceCents: 1100 },
@@ -669,7 +717,7 @@ test('CLI and MCP close out a mixed job, freeze both waivers, and reopen the Fin
     });
     assert.equal(final.face.waiver?.kind, 'conditional_final');
     assert.equal(final.face.waiver.amountCents, final.face.totalCents);
-    assert.match(final.face.waiver.body, /Synthetic final wording for INV-0002, \$3,670\.76/);
+    assert.match(final.face.waiver.body, /Synthetic final wording for INV-0002, \$3,391\.00/);
     const retry = ok(await mcp('draws.issue_draw', issue));
     assert.equal(retry.replayed, true);
     assert.deepEqual(retry.invoice, issued.invoice);

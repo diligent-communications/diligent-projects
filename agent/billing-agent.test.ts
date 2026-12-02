@@ -416,7 +416,7 @@ test('the full run: standalone and Draw invoices across the app transport, the r
       if (row.kind !== 'line' || row.projection.quantityStatus !== 'missing') continue;
       jobRevision = ok(await mcp('estimate.set_quantity', { jobId, baseRevision: jobRevision, requestId: `run-q-${row.lineId}`, lineId: row.lineId, quantity: 10 })).revision;
     }
-    ok(await cli('estimate.set_tax_rate', { jobId, baseRevision: jobRevision, requestId: 'run-rate', taxRateBps: 825 }));
+    ok(await cli('estimate.set_tax_rate', { jobId, baseRevision: jobRevision, requestId: 'run-rate', taxRateBps: 0 }));
     ok(await cli('estimate.accept', { jobId, requestId: 'run-accept', contingencyCents: 500_000 }));
     const hooks = drawsScreenHooks(jobId, appFetch);
     const billingReads = drawsBillingReads(jobId, appFetch);
@@ -448,7 +448,7 @@ test('the full run: standalone and Draw invoices across the app transport, the r
     assert.equal(drawFace.face.drawNumber, 1);
     assert.deepEqual(drawFace.face.waiver, {
       kind: 'conditional_progress', title: 'Conditional Progress Waiver',
-      body: 'Synthetic example: Renamed Builder Co; Renamed Synthetic Customer; 100 Synthetic Street; SYN-0102; Draw 1; $1,299.00; 2026-11-30.',
+      body: 'Synthetic example: Renamed Builder Co; Renamed Synthetic Customer; 100 Synthetic Street; SYN-0102; Draw 1; $1,200.00; 2026-11-30.',
       amountCents: drawFace.face.totalCents, throughDate: '2026-11-30', claimant: 'Renamed Builder Co',
       customer: 'Renamed Synthetic Customer', jobSite: '100 Synthetic Street', signerName: 'Sample Signer', signerTitle: 'Sample Role',
     });
@@ -511,7 +511,7 @@ test('the full run: standalone and Draw invoices across the app transport, the r
     assert.equal(reissued.invoice.number, 'SYN-0103');
     const newFace = ok(await cli('billing.reprint_invoice', { invoiceId: reissued.invoice.invoiceId }));
     assert.equal(newFace.face.replacesNumber, 'SYN-0102');
-    assert.equal(newFace.face.waiver.body, 'Revised synthetic SYN-0103: $1,190.75.');
+    assert.equal(newFace.face.waiver.body, 'Revised synthetic SYN-0103: $1,100.00.');
     assert.equal(newFace.face.waiver.amountCents, newFace.face.totalCents);
     assert.equal(newFace.face.waiver.signerName, 'Another Synthetic Signer');
     assert.equal(newFace.face.waiver.signerTitle, 'Another Synthetic Role');
@@ -685,7 +685,7 @@ test('CLI and MCP share the app’s Draw suggestion, bill preflight, invoice sea
     };
     await write('estimate.start', 'start', {});
     await write('estimate.set_quantity', 'doors', { lineId: 'exterior-doors', quantity: 1 });
-    await write('estimate.set_tax_rate', 'tax', { taxRateBps: 825 });
+    await write('estimate.set_tax_rate', 'tax', { taxRateBps: 0 });
     revision = ok(await personRead('estimate.accept', {
       jobId, requestId: 'accept', estimateRevision: revision, contingencyCents: 0, pricing: route === 'mcp' ? 'cost_plus' : 'fixed_price',
     })).revision;

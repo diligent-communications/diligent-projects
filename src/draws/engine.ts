@@ -1,5 +1,5 @@
 import { contractOpensBilling, type ContractAcceptance } from './contract.ts';
-import { estimateTax } from '../estimate/model.ts';
+import { grossFromNetCents, legacyTaxCredits, splitDrawBilling, splitGrossCents, type BilledRow } from './line-tax.ts';
 import {
   applyBps,
   checkedAdd,
@@ -17,6 +17,7 @@ import {
   type DrawLine,
   type DrawPacketSnapshot,
   type DrawPricing,
+  type InvoiceCharge,
 } from './model.ts';
 
 /* ------------------------------------------------------------------ lookups */
@@ -28,9 +29,11 @@ export function findLine(book: DrawBook, lineId: string): DrawLine {
 }
 
 /** The total that this row can bill across all Draws. */
-export function lineCeilingCents(book: DrawBook, line: DrawLine): number | null {
+export function lineCeilingCents(book: DrawBook, line: DrawLine, taxable = line.taxable ?? null): number | null {
   if (line.pricing !== 'cost_plus') return line.approvedCents;
-  return targetBeforeTaxCents(recordedCostCents(book, line.lineId), line.markupBps);
+  const net = targetBeforeTaxCents(recordedCostCents(book, line.lineId), line.markupBps);
+  return net === null || !book.amountsIncludeTax ? net
+    : grossFromNetCents(net, taxable, acceptedDrawTaxRate(book));
 }
 
 export function findDraw(book: DrawBook, drawId: string): Draw {
@@ -86,11 +89,18 @@ export function drawLineTaxChoices(book: DrawBook, draw: Draw): Map<string, bool
 }
 
 function taxOnCharge(cents: number, rate: number): number {
-  return estimateTax(rate, [{ taxable: true, chargeCents: cents }]).taxCents!;
+  return grossFromNetCents(cents, true, rate)! - cents;
 }
 
-function contingencyCents(draw: Draw): number {
-  return checkedSum(draw.contingencyRows.map((row) => row.amountCents));
+/** Read any extra tax previously charged from the frozen paper, using it only on a gross ledger. */
+export function issuedTaxCredits(book: DrawBook, draw: Draw) {
+  const snapshot = draw.issue?.snapshot;
+  return book.amountsIncludeTax && snapshot && !snapshot.amountsIncludeTax ? legacyTaxCredits(snapshot) : undefined;
+}
+
+export function contingencyCents(book: DrawBook, draw: Draw): number {
+  const credits = issuedTaxCredits(book, draw)?.contingency;
+  return checkedSum(draw.contingencyRows.map((row) => checkedAdd(row.amountCents, credits?.get(row.rowId) ?? 0)));
 }
 
 /* ------------------------------------------------------------------ ledger */
@@ -100,9 +110,18 @@ export function priorBilledCents(book: DrawBook, lineId: string, beforeDrawNumbe
   let total = 0;
   for (const draw of issuedDraws(book)) {
     if ((draw.issue?.drawNumber ?? 0) >= beforeDrawNumber) continue;
-    total = checkedAdd(total, entryCents(draw, lineId));
+    total = checkedAdd(total, entryCents(draw, lineId), issuedTaxCredits(book, draw)?.lines.get(lineId) ?? 0);
   }
   return total;
+}
+
+function priorNetCents(book: DrawBook, lineId: string, beforeDrawNumber = Infinity): number {
+  return checkedSum(issuedDraws(book).filter((draw) => draw.issue!.drawNumber < beforeDrawNumber).map((draw) => {
+    const { snapshot } = draw.issue!;
+    const cents = entryCents(draw, lineId);
+    return cents && snapshot.amountsIncludeTax && snapshot.taxRateBps != null && packetLineTaxChoices(snapshot).get(lineId) === true
+      ? splitGrossCents(cents, snapshot.taxRateBps).netCents : cents;
+  }));
 }
 
 export type ContingencyLedger = {
@@ -122,7 +141,7 @@ export function contingencyLedger(book: DrawBook): ContingencyLedger {
   let issuedCents = 0;
   let reservedDraftCents = 0;
   for (const draw of book.draws) {
-    const cents = contingencyCents(draw);
+    const cents = contingencyCents(book, draw);
     if (draw.status === 'issued') issuedCents = checkedAdd(issuedCents, cents);
     else reservedDraftCents = checkedAdd(reservedDraftCents, cents);
   }
@@ -225,9 +244,9 @@ export type DrawHelperRow = {
   suggestedBillCents: number | null;
   suggestedTaxCents: number | null;
   suggestedCustomerChargeCents: number | null;
-  /** Tax on this line's chosen amount for this Draw; null until a tax rate is chosen. Per line, so lines may round apart from the Draw total. */
+  /** The tax allocated to this row when it is split for the invoice. */
   actualTaxCents: number | null;
-  /** This line's chosen amount for this Draw plus its tax; null until a tax rate is chosen. */
+  /** The customer-facing charge, already inclusive on new Draws. */
   actualCustomerChargeCents: number | null;
   /** Actual Draw amount minus suggested amount; null when no suggestion. */
   differenceFromSuggestedCents: number | null;
@@ -253,16 +272,24 @@ export function drawHelperRow(book: DrawBook, drawId: string, lineId: string, ch
   const recorded = recordedCostCents(book, lineId);
   const basis = line.overrideCostCents ?? recorded;
   const target = targetBeforeTaxCents(basis, line.markupBps);
-  const ceiling = lineCeilingCents(book, line);
-  const suggested = target == null || ceiling == null ? null : Math.max(0, Math.min(target, ceiling) - prior);
   const taxable = (choices ?? drawLineTaxChoices(book, draw)).get(lineId) ?? null;
-  const rate = draw.issue?.snapshot.taxRateBps ?? acceptedDrawTaxRate(book);
-  const lineTax = (cents: number) => taxable === false ? 0 : taxable === true && rate !== null ? taxOnCharge(cents, rate) : null;
-  const suggestedTax = suggested == null ? null : lineTax(suggested);
+  const ceiling = lineCeilingCents(book, line, taxable);
+  const rate = draw.issue ? draw.issue.snapshot.taxRateBps : acceptedDrawTaxRate(book);
+  const inclusive = draw.issue ? draw.issue.snapshot.amountsIncludeTax : book.amountsIncludeTax;
+  const grossTarget = target === null || !inclusive ? target : grossFromNetCents(target, taxable, rate);
+  const suggested = grossTarget == null || ceiling == null ? null : Math.max(0, Math.min(grossTarget, ceiling) - prior);
+  const lineTax = (cents: number) => {
+    if (taxable === false) return 0;
+    if (taxable !== true || rate === null) return null;
+    return inclusive ? splitGrossCents(cents, rate).taxCents : taxOnCharge(cents, rate);
+  };
+  const suggestedTax = suggested === null ? null : lineTax(suggested);
   const recordedTarget = targetBeforeTaxCents(recorded, line.markupBps);
-  const actualTax = draw.issue && draw.issue.snapshot.totals.taxableCents === undefined
-    ? applyBps(actual, draw.issue.snapshot.taxRateBps)
+  const actualTax = draw.issue && !inclusive && draw.issue.snapshot.totals.taxableCents === undefined && rate !== null
+    ? applyBps(actual, rate)
     : lineTax(actual);
+  const profitBasis = !inclusive ? toDate : actualTax == null && actual > 0 ? null
+    : checkedAdd(priorNetCents(book, lineId, draw.issue?.drawNumber), actual - (actualTax ?? 0));
   return {
     taxable,
     lineId,
@@ -289,14 +316,14 @@ export function drawHelperRow(book: DrawBook, drawId: string, lineId: string, ch
     recordedTargetBeforeTaxCents: recordedTarget,
     suggestedBillCents: suggested,
     suggestedTaxCents: suggestedTax,
-    suggestedCustomerChargeCents: suggested == null || suggestedTax == null ? null : checkedAdd(suggested, suggestedTax),
+    suggestedCustomerChargeCents: inclusive ? suggested : suggested == null || suggestedTax == null ? null : checkedAdd(suggested, suggestedTax),
     actualTaxCents: actualTax,
-    actualCustomerChargeCents: actualTax == null ? null : checkedAdd(actual, actualTax),
+    actualCustomerChargeCents: inclusive ? actual : actualTax == null ? null : checkedAdd(actual, actualTax),
     differenceFromSuggestedCents: suggested == null ? null : actual - suggested,
     overrideEffectCents: line.overrideCostCents != null && recordedTarget != null && target != null ? target - recordedTarget : null,
-    profitToDateCents: recorded == null ? null : toDate - recorded,
-    basisProfitToDateCents: line.overrideCostCents == null ? null : toDate - line.overrideCostCents,
-    status: profitStatus(toDate, recorded, recordedTarget),
+    profitToDateCents: recorded == null || profitBasis == null ? null : profitBasis - recorded,
+    basisProfitToDateCents: line.overrideCostCents == null || profitBasis == null ? null : profitBasis - line.overrideCostCents,
+    status: profitBasis == null ? { tone: 'gray', label: 'Not calculated' } : profitStatus(profitBasis, recorded, recordedTarget),
   };
 }
 
@@ -311,11 +338,15 @@ export type DrawTotals = {
   fixedPriceCents: number;
   contingencyCents: number;
   charges: DrawCharge[];
-  subtotalCents: number;
+  grossCents: number;
+  subtotalCents: number | null;
   taxableCents: number | null;
   taxRateBps: number | null;
   taxCents: number | null;
   customerChargeCents: number | null;
+  invoiceCharges?: InvoiceCharge[];
+  missingTaxChoice?: boolean;
+  missingTaxRate?: boolean;
 };
 
 export function drawTotals(book: DrawBook, drawId: string): DrawTotals {
@@ -330,48 +361,44 @@ export function drawTotals(book: DrawBook, drawId: string): DrawTotals {
     return {
       fixedPriceCents: totals.fixedPriceCurrentCents, contingencyCents: totals.contingencyCurrentCents,
       charges: charges.filter((charge) => charge.amountCents > 0), subtotalCents: totals.subtotalCents,
+      grossCents: totals.customerChargeCents,
+      ...(snapshot.invoiceCharges ? { invoiceCharges: snapshot.invoiceCharges } : {}),
       taxableCents: totals.taxableCents ?? null, taxRateBps: snapshot.taxRateBps,
       taxCents: totals.taxCents, customerChargeCents: totals.customerChargeCents,
     };
   }
   const choices = drawLineTaxChoices(book, draw);
-  const changeOrderIds = new Set(book.lines.flatMap((line) => line.changeOrderId ? [line.lineId] : []));
-  const costPlusIds = new Set(book.lines.flatMap((line) => line.pricing === 'cost_plus' ? [line.lineId] : []));
-  let fixedPriceCents = 0;
-  let costPlusCents = 0;
-  let changeOrderCents = 0;
-  for (const { lineId, currentCents } of draw.entries) {
-    if (changeOrderIds.has(lineId)) changeOrderCents = checkedAdd(changeOrderCents, currentCents);
-    else if (costPlusIds.has(lineId)) costPlusCents = checkedAdd(costPlusCents, currentCents);
-    else fixedPriceCents = checkedAdd(fixedPriceCents, currentCents);
-  }
-  const contingency = contingencyCents(draw);
-  const charges: DrawCharge[] = [
-    { kind: 'fixed-price', amountCents: fixedPriceCents },
-    { kind: 'cost-plus', amountCents: costPlusCents },
-    { kind: 'change-orders', amountCents: changeOrderCents },
-    { kind: 'contingency', amountCents: contingency },
-  ];
-  const subtotal = checkedSum(charges.map((charge) => charge.amountCents));
-  const billed = [
+  const kinds = new Map(book.lines.map((line) => [
+    line.lineId, line.changeOrderId ? 'change-orders' : line.pricing === 'cost_plus' ? 'cost-plus' : 'fixed-price',
+  ] as const));
+  const billed: BilledRow[] = [
     ...draw.entries.filter((entry) => entry.currentCents > 0).map((entry) => ({
-      cents: entry.currentCents, taxable: choices.get(entry.lineId),
+      kind: kinds.get(entry.lineId) ?? 'fixed-price', grossCents: entry.currentCents, taxable: choices.get(entry.lineId) ?? null,
     })),
-    ...draw.contingencyRows.map((row) => ({ cents: row.amountCents, taxable: row.taxable })),
+    ...draw.contingencyRows.map((row) => ({ kind: 'contingency' as const, grossCents: row.amountCents, taxable: row.taxable ?? null })),
   ];
-  const taxableCents = billed.some((row) => row.taxable == null) ? null
-    : checkedSum(billed.filter((row) => row.taxable).map((row) => row.cents));
+  const grossByKind: Record<DrawCharge['kind'], number> = { 'fixed-price': 0, 'cost-plus': 0, 'change-orders': 0, contingency: 0 };
+  for (const row of billed) {
+    grossByKind[row.kind] = checkedAdd(grossByKind[row.kind], row.grossCents);
+  }
+  const chargeKinds = Object.keys(grossByKind) as DrawCharge['kind'][];
+  const charges = chargeKinds.filter((kind) => grossByKind[kind] > 0).map((kind) => ({ kind, amountCents: grossByKind[kind] }));
+  const grossCents = checkedSum(charges.map((charge) => charge.amountCents));
   const rate = acceptedDrawTaxRate(book);
-  const tax = rate == null || taxableCents == null ? null : taxOnCharge(taxableCents, rate);
+  const invoice = splitDrawBilling(billed, rate);
   return {
-    fixedPriceCents,
-    contingencyCents: contingency,
-    charges: charges.filter((charge) => charge.amountCents > 0),
-    subtotalCents: subtotal,
-    taxableCents,
+    fixedPriceCents: grossByKind['fixed-price'],
+    contingencyCents: grossByKind.contingency,
+    charges,
+    grossCents,
+    subtotalCents: invoice.totals?.subtotalCents ?? null,
+    taxableCents: invoice.totals?.taxableCents ?? null,
     taxRateBps: rate,
-    taxCents: tax,
-    customerChargeCents: tax == null ? null : checkedAdd(subtotal, tax),
+    taxCents: invoice.totals?.taxCents ?? null,
+    customerChargeCents: grossCents,
+    ...(invoice.totals ? { invoiceCharges: chargeKinds.flatMap((kind) => invoice.totals!.lines.filter((line) => line.kind === kind)) } : {}),
+    missingTaxChoice: invoice.missingChoice,
+    missingTaxRate: invoice.missingRate,
   };
 }
 
@@ -391,21 +418,22 @@ export function issueBlockers(book: DrawBook, drawId: string): string[] {
   const draw = findDraw(book, drawId);
   if (draw.status === 'issued') return ['draw_already_issued'];
   const blockers: string[] = [];
+  if (!book.amountsIncludeTax) blockers.push('estimate_tax_inclusive_required');
   if (!contractOpensBilling(book, recordedContractAcceptance(book))) blockers.push('contract_not_signed');
   const totals = drawTotals(book, drawId);
-  if (totals.taxRateBps == null) blockers.push('tax_rate_missing');
-  if (totals.taxableCents == null) blockers.push('billed_taxable_missing');
-  if (totals.subtotalCents === 0) blockers.push('draw_empty');
+  if (totals.missingTaxRate) blockers.push('tax_rate_missing');
+  if (totals.missingTaxChoice) blockers.push('billed_taxable_missing');
+  if (totals.grossCents === 0) blockers.push('draw_empty');
   const billedEntries = draw.entries.filter((entry) => entry.currentCents > 0);
   if (billedEntries.some((entry) => percentCompleteIsStale(book, drawId, entry.lineId))) blockers.push('percent_complete_stale');
   for (const entry of billedEntries) {
-    const refusal = lineAmountRefusal(book, entry.lineId, entry.currentCents);
+    const refusal = lineAmountRefusal(book, draw, entry.lineId, entry.currentCents);
     if (refusal && !blockers.includes(refusal.code)) blockers.push(refusal.code);
   }
   if (draw.final && otherDraftIds(book, drawId).length > 0) blockers.push('final_other_drafts_open');
   if (reopenedDraftAhead(book, draw)) blockers.push('reopened_draw_open');
   const ledger = contingencyLedger(book);
-  if (contingencyCents(draw) > 0) {
+  if (contingencyCents(book, draw) > 0) {
     if (ledger.fundedCents == null) blockers.push('contingency_not_funded');
     else if (ledger.remainingCents != null && ledger.remainingCents < 0) blockers.push('contingency_overdraw');
   }
@@ -454,6 +482,7 @@ export function reopenDraw(book: DrawBook, drawId: string): DrawBook {
   const next = cloneBook(book);
   const target = findDraw(next, drawId);
   const issue = draw.issue;
+  const credits = issuedTaxCredits(book, draw);
   target.priorIssues = [
     ...(draw.priorIssues ?? []),
     { invoiceId: issue.invoiceId ?? null, drawNumber: issue.drawNumber, issueDate: issue.snapshot.issueDate, requestId: issue.requestId },
@@ -467,8 +496,12 @@ export function reopenDraw(book: DrawBook, drawId: string): DrawBook {
   const choices = packetLineTaxChoices(issue.snapshot);
   target.entries = target.entries.filter((entry) => entry.currentCents > 0 || lineIds.has(entry.lineId)).map((entry) => {
     const taxable = choices.get(entry.lineId);
-    return taxable == null ? entry : { ...entry, taxable };
+    const currentCents = checkedAdd(entry.currentCents, credits?.lines.get(entry.lineId) ?? 0);
+    return { ...entry, currentCents, ...(taxable == null ? {} : { taxable }) };
   });
+  if (credits) target.contingencyRows = target.contingencyRows.map((row) => ({
+    ...row, amountCents: checkedAdd(row.amountCents, credits.contingency.get(row.rowId) ?? 0),
+  }));
   return next;
 }
 
@@ -523,17 +556,18 @@ export function markDrawFinal(book: DrawBook, drawId: string, final: boolean): D
   return next;
 }
 
-function lineAmountRefusal(book: DrawBook, lineId: string, currentCents: number): DrawsError | null {
+function lineAmountRefusal(book: DrawBook, draw: Draw, lineId: string, currentCents: number): DrawsError | null {
   if (currentCents === 0) return null;
   const line = findLine(book, lineId);
   const prior = priorBilledCents(book, lineId);
-  const ceiling = lineCeilingCents(book, line);
+  const taxable = line.pricing === 'cost_plus' ? drawLineTaxChoices(book, draw).get(lineId) ?? null : null;
+  const ceiling = lineCeilingCents(book, line, taxable);
   const terms = line.pricing === 'cost_plus' ? {
     recordedCostCents: recordedCostCents(book, lineId),
     markupBps: line.markupBps,
     ceilingCents: ceiling,
   } : {};
-  if (ceiling === null) return missingCostPlusTerms(book, line);
+  if (ceiling === null) return missingCostPlusTerms(book, line, taxable);
   if (currentCents > ceiling - prior) {
     return new DrawsError('line_ceiling_exceeded', {
       lineId,
@@ -547,9 +581,10 @@ function lineAmountRefusal(book: DrawBook, lineId: string, currentCents: number)
   return null;
 }
 
-function missingCostPlusTerms(book: DrawBook, line: DrawLine): DrawsError {
+function missingCostPlusTerms(book: DrawBook, line: DrawLine, taxable: boolean | null): DrawsError {
   const recorded = recordedCostCents(book, line.lineId);
-  const code = recorded == null ? 'cost_plus_cost_missing' : 'cost_plus_markup_missing';
+  const code = recorded == null ? 'cost_plus_cost_missing' : line.markupBps == null ? 'cost_plus_markup_missing'
+    : acceptedDrawTaxRate(book) == null && taxable === true ? 'tax_rate_missing' : 'billed_taxable_missing';
   return new DrawsError(code, { lineId: line.lineId, recordedCostCents: recorded, markupBps: line.markupBps, ceilingCents: null });
 }
 
@@ -568,7 +603,7 @@ function putEntry(book: DrawBook, drawId: string, lineId: string, currentCents: 
   const draft = findDraft(book, drawId);
   findLine(book, lineId);
   assertLineOpenFor(book, draft, lineId, currentCents);
-  const refusal = lineAmountRefusal(book, lineId, currentCents);
+  const refusal = lineAmountRefusal(book, draft, lineId, currentCents);
   if (refusal) throw refusal;
   const next = cloneBook(book);
   const draw = findDraw(next, drawId);
@@ -606,12 +641,13 @@ export function applyPercentComplete(book: DrawBook, drawId: string, lineId: str
 
 /** Replace this draft's amount with the ceiling less earlier billing. Fixed-price uses the percent path. */
 export function billRemainder(book: DrawBook, drawId: string, lineId: string): DrawBook {
-  findDraft(book, drawId);
+  const draft = findDraft(book, drawId);
   const line = findLine(book, lineId);
   if (line.done) throw new DrawsError('line_finished', { lineId });
   if (line.pricing !== 'cost_plus') return applyPercentComplete(book, drawId, lineId, 10000);
-  const ceiling = lineCeilingCents(book, line);
-  if (ceiling === null) throw missingCostPlusTerms(book, line);
+  const taxable = drawLineTaxChoices(book, draft).get(lineId) ?? null;
+  const ceiling = lineCeilingCents(book, line, taxable);
+  if (ceiling === null) throw missingCostPlusTerms(book, line, taxable);
   return setLineAmount(book, drawId, lineId, Math.max(0, ceiling - priorBilledCents(book, lineId)));
 }
 
@@ -805,6 +841,7 @@ export function assertBookComputable(book: DrawBook): void {
 export function parseNewBook(value: unknown): DrawBook {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new DrawsError('book_invalid');
   const input = value as Partial<DrawBook>;
+  if (input.amountsIncludeTax !== undefined && input.amountsIncludeTax !== true) throw new DrawsError('book_field_invalid', { field: 'amountsIncludeTax' });
   if (input.taxRateBps != null && !isBps(input.taxRateBps, 10000)) throw new DrawsError('book_field_invalid', { field: 'taxRateBps' });
   const pricing = readPricing(input.pricing);
   const jobId = requireId(input.jobId, 'book_field_invalid');
@@ -849,6 +886,7 @@ export function parseNewBook(value: unknown): DrawBook {
   if ((input.draws?.length ?? 0) > 0 || (input.bills?.length ?? 0) > 0) throw new DrawsError('book_not_new');
   const book: DrawBook = {
     jobId,
+    ...(input.amountsIncludeTax ? { amountsIncludeTax: true } : {}),
     ...(input.taxRateBps === undefined ? {} : { taxRateBps: input.taxRateBps }),
     pricing,
     customerLabel,

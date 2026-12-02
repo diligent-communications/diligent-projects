@@ -41,7 +41,7 @@ async function setup(t: TestContext, ...draftIds: string[]) {
   getResult('job.create', { customerName: 'Sample Customer', siteLabel: '100 Synthetic Street' });
   const started = getResult<{ revision: number }>('estimate.start', { baseRevision: 1, requestId: newId() });
   const priced = getResult<{ revision: number }>('estimate.set_quantity', { baseRevision: started.revision, requestId: newId(), lineId: doors, quantity: 3 });
-  getResult('estimate.set_tax_rate', { baseRevision: priced.revision, requestId: newId(), taxRateBps: 825 });
+  getResult('estimate.set_tax_rate', { baseRevision: priced.revision, requestId: newId(), taxRateBps: 0 });
   const accepted = getResult<{ revision: number }>('estimate.accept', { requestId: newId(), contingencyCents: 50_000 });
   getResult('contract.record_signed', { baseRevision: accepted.revision, requestId: newId(), signedBy: 'Synthetic Customer', signedOn: '2020-01-01' });
 
@@ -93,7 +93,7 @@ test('four offline edits survive serialization, sync in order and replay without
   add(note('1', 825));
   add(charge('1', 12_000));
   const totals = drawTotals(shownBook(access.get()), '1');
-  assert.deepEqual([totals.subtotalCents, totals.taxCents, totals.customerChargeCents], [97_250, 8_023, 105_273]);
+  assert.deepEqual([totals.subtotalCents, totals.taxCents, totals.customerChargeCents], [97_250, 0, 97_250]);
   assert.equal(drawTotals((await saved()).book, '1').subtotalCents, 0);
   access.set(recoverAfterReload(JSON.parse(JSON.stringify(access.get())) as LocalDraws));
   assert.equal(access.get().queue.length, 4);

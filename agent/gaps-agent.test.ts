@@ -144,7 +144,7 @@ test('proposal to signed contract to Draw through the real CLI, MCP and app tran
   await edit(mcp, 'document.attach', 'plan', { documentId: 'plan', name: 'synthetic-plan.txt', bytesBase64: plan.toString('base64') });
   await edit(cli, 'estimate.start', 'start', {});
   await edit(mcp, 'estimate.set_quantity', 'doors', { lineId: 'exterior-doors', quantity: 3 });
-  await edit(cli, 'estimate.set_tax_rate', 'tax-rate', { taxRateBps: 825 });
+  await edit(cli, 'estimate.set_tax_rate', 'tax-rate', { taxRateBps: 0 });
   await stage('prospect');
   await edit(cli, 'proposal.put_row', 'specification', { list: 'specifications', rowId: 'spec', text: 'Use the listed finish.' });
   await edit(mcp, 'proposal.put_row', 'permit', { list: 'owner_paid', rowId: 'permit', text: 'Building permit', costCents: 50_000 });
@@ -224,7 +224,7 @@ test('proposal to signed contract to Draw through the real CLI, MCP and app tran
   const reprint = () => drawsBillingReads(jobId, appFetch).readInvoice(issued.invoice.invoiceId);
   const invoice = await reprint();
   assert.ok(invoice.ok);
-  assert.equal(invoice.value.face.totalCents, 5_954);
+  assert.equal(invoice.value.face.totalCents, 5_500);
 
   await write(mcp, 'estimate.unlock', 'unlock-unchanged', { reason: 'Review synthetic estimate' });
   await accept(cli, 'accept-unchanged');

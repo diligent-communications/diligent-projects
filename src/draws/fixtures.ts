@@ -7,6 +7,7 @@ import type { DrawBook } from './model.ts';
 export function syntheticDrawBook(taxRateBps: number | null = 0): DrawBook {
   return {
     jobId: 'job-synthetic-1',
+    amountsIncludeTax: true,
     taxRateBps,
     customerLabel: 'Sample Customer',
     jobLabel: '100 Synthetic Street',
@@ -81,4 +82,15 @@ export function syntheticDrawBook(taxRateBps: number | null = 0): DrawBook {
     draws: [],
     bills: [],
   };
+}
+
+/** The mixed, tax-inclusive contract from the revised Draws example. */
+export function syntheticMixedTaxBook(): DrawBook {
+  const book = syntheticDrawBook(825);
+  book.lines = [
+    { ...book.lines[0]!, label: 'Materials', approvedCents: 129_900, taxable: true },
+    { ...book.lines[1]!, label: 'Installation', approvedCents: 60_000, taxable: false },
+  ];
+  book.contingency.fundedCents = null;
+  return book;
 }

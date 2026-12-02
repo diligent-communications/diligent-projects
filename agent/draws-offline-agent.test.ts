@@ -90,7 +90,7 @@ test('Draws offline run persists, replays as a person and resolves competing CLI
   await cli('job.create', { customerName: 'Synthetic Customer', siteLabel: 'Synthetic Job Site' });
   const started = await cli('estimate.start', { baseRevision: 1, requestId: requestId() });
   const priced = await cli('estimate.set_quantity', { baseRevision: started.revision, requestId: requestId(), lineId: doors, quantity: 3 });
-  const taxed = await cli('estimate.set_tax_rate', { baseRevision: priced.revision, requestId: requestId(), taxRateBps: 825 });
+  const taxed = await cli('estimate.set_tax_rate', { baseRevision: priced.revision, requestId: requestId(), taxRateBps: 0 });
   const accepted = await cli('estimate.accept', { requestId: requestId(), estimateRevision: taxed.revision, contingencyCents: 50_000 });
   await cli('contract.record_signed', { baseRevision: accepted.revision, requestId: requestId(), signedBy: 'Synthetic Customer', signedOn: '2020-01-01' });
   const standing = await readDrawsStanding(jobId, appFetch, storage);
@@ -133,7 +133,7 @@ test('Draws offline run persists, replays as a person and resolves competing CLI
   addCharge(first, 12_000);
   const totals = drawTotals(shownBook(local), first);
   assert.equal(entryCents(findDraw(shownBook(local), first), 'materials'), 11_000);
-  assert.deepEqual([totals.subtotalCents, totals.taxCents, totals.customerChargeCents], [97_250, 8_023, 105_273]);
+  assert.deepEqual([totals.subtotalCents, totals.taxCents, totals.customerChargeCents], [97_250, 0, 97_250]);
   assert.equal((await readDraft(first)).data.totals.subtotalCents, 0);
   storage = createDrawsDraftStorage(backing);
   const reopened = await readDrawsStanding(jobId, appFetch, storage);

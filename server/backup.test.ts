@@ -112,7 +112,7 @@ function usedInstall({ call }: Awaited<ReturnType<typeof start>>) {
       rev = ok(call('estimate.set_quantity', { jobId, baseRevision: rev, requestId: 'quantity-' + row.lineId, lineId: row.lineId, quantity: 10 })).revision;
     }
   }
-  rev = ok(call('estimate.set_tax_rate', { jobId, baseRevision: rev, requestId: 'rate', taxRateBps: 825 })).revision;
+  rev = ok(call('estimate.set_tax_rate', { jobId, baseRevision: rev, requestId: 'rate', taxRateBps: 0 })).revision;
   const accepted = ok<{ book: { lines: Array<{ lineId: string; approvedCents: number }> } }>(
     call('estimate.accept', { jobId, requestId: 'accept', contingencyCents: 500_000 }),
   );
@@ -213,7 +213,7 @@ test('a used install archives and restores every store and issued fingerprint wi
   const voided = ok<{ face: InvoiceFace; digest: string }>((await recovery.post('billing.reprint_invoice', { invoiceId: voidId })).answer);
   assert.equal(faceDigest(issued.face), issued.digest);
   assert.equal(faceDigest(voided.face), voided.digest);
-  assert.equal(issued.face.totalCents, 1336);
+  assert.equal(issued.face.totalCents, 1234);
   assert.equal(voided.face.totalCents, 10934);
   const preview = ok<{ packet: Parameters<typeof estimatePacketDigest>[0] }>((await recovery.post('preview.read', { jobId })).answer);
   assert.equal(estimatePacketDigest(preview.packet), preview.packet.digest);

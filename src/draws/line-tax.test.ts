@@ -1,110 +1,163 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { buildDrawFace, verifyFace } from '../billing/engine.ts';
+import type { InvoiceFace } from '../billing/model.ts';
 import { buildDrawWaiver, defaultWaivers } from '../billing/waiver.ts';
 import { applyDrawCommand, type DrawCommand } from './commands.ts';
-import { drawHelperRow, drawTotals, findDraw, issueBlockers } from './engine.ts';
-import { syntheticDrawBook } from './fixtures.ts';
+import { drawHelperRow, drawTotals, findDraw, issueBlockers, priorBilledCents } from './engine.ts';
+import { syntheticDrawBook, syntheticMixedTaxBook } from './fixtures.ts';
 import issuedBeforeLineTax from './issued-before-tax.fixture.json' with { type: 'json' };
-import { drawTaxLabel } from './model.ts';
+import { splitGrossCents } from './line-tax.ts';
 import { reprintPacket, verifyPacket } from './packet.ts';
-import type { InvoiceFace } from '../billing/model.ts';
+import { drawColumnAmounts } from './sheet-figures.ts';
+import type { DrawBook } from './model.ts';
 
 const context = {
   actor: { kind: 'person' as const }, now: '2026-12-02T19:00:00.000Z', requestId: 'line-tax', chargeId: 'charge-tax', invoiceId: 'invoice-tax',
 };
 
-test('issue #147: only taxable billing is rounded once per Draw and passed to the invoice and waiver', () => {
-  const before = syntheticDrawBook(825);
-  const names = ['Stone', 'Lumber', 'Connectors', 'Flooring', 'Cost-Plus materials', 'Labor'];
-  before.lines = names.map((label, i) => ({
-    ...before.lines[0]!, lineId: `line-${i}`, label,
-    approvedCents: 1_000_000, taxable: i < 5,
-    pricing: i === 4 ? 'cost_plus' : 'fixed_price',
-    manualCostCents: i === 4 ? 25_000 : null,
-  }));
-  let book = before;
-  const write = (command: DrawCommand) => { book = applyDrawCommand(book, command, context); };
-  write({ type: 'add_change_order', changeOrder: { changeOrderId: 'co', description: 'Extra labor', amountCents: 37_519, taxable: false } });
-  write({ type: 'approve_change_order', changeOrderId: 'co', approvedBy: 'Sample Customer', approvedOn: '2026-12-01' });
-  const example = [
-    { lines: [30_007, 90_003], subtotal: 420_018, taxable: 120_010, tax: 9_901, change: 0, contingency: 0 },
-    { lines: [25_006, 60_009, 10_101, 50_003, 26_254], subtotal: 484_035, taxable: 171_373, tax: 14_138, change: 17_511, contingency: 12_000 },
-    { lines: [25_006, 60_009, 30_102, 100_604], subtotal: 416_537, taxable: 215_721, tax: 17_797, change: 20_008, contingency: 0 },
-  ];
-  for (const [i, draw] of example.entries()) {
-    const drawId = `draw-${i + 1}`;
-    write({ type: 'create_draft', drawId });
-    draw.lines.forEach((currentCents, j) => write({ type: 'set_line_amount', drawId, lineId: `line-${j}`, currentCents }));
-    write({ type: 'set_line_amount', drawId, lineId: 'line-5', currentCents: draw.subtotal - draw.taxable - draw.change - draw.contingency });
-    if (draw.change) write({ type: 'set_line_amount', drawId, lineId: 'co', currentCents: draw.change });
-    if (draw.contingency) write({ type: 'add_contingency_row', drawId, row: {
-      rowId: 'extra', description: 'Extra labor', amountCents: draw.contingency, attributedLineId: 'line-5', costCode: null, taxable: false,
-    } });
-    if (i === 2) write({ type: 'mark_draw_final', drawId, final: true });
-    assert.equal(drawHelperRow(book, drawId, 'line-5').actualTaxCents, 0);
-    const draft = drawTotals(book, drawId);
-    assert.deepEqual([draft.subtotalCents, draft.taxableCents, draft.taxCents], [draw.subtotal, draw.taxable, draw.tax]);
-    write({ type: 'issue_draw', drawId });
-    const packet = reprintPacket(book, drawId);
-    assert.equal(packet.totals.taxableCents, draw.taxable);
-    assert.equal(packet.totals.taxCents, draw.tax);
-    assert.equal(packet.groups.flatMap((g) => g.lines).find((line) => line.lineId === 'line-5')?.taxable, false);
-    assert.equal(packet.schema === 'draw-packet/v2' && packet.costPlus?.[0]?.taxable, true);
-    assert.equal(packet.schema === 'draw-packet/v2' && packet.changeOrders[0]?.taxable, false);
-    if (draw.contingency) assert.equal(packet.contingency.rows[0]?.taxable, false);
-    const face = buildDrawFace({
-      packet, number: `INV-000${i + 1}`, seller: { name: '', address: '', phone: '', email: '' },
-      billTo: { customerId: null, name: 'Sample Customer', billingAddress: '' }, replacesNumber: null,
-    });
-    assert.equal(face.totalCents, draw.subtotal + draw.tax);
-    const waiver = buildDrawWaiver(face, {
-      ...defaultWaivers, progressText: 'Synthetic {amount}', finalText: 'Synthetic final {amount}',
-    }, { signerName: '', signerTitle: '' });
-    assert.equal(waiver?.amountCents, face.totalCents);
-  }
+function ledger(initial: DrawBook) {
+  let book = initial;
+  return { read: () => book, send: (command: DrawCommand) => { book = applyDrawCommand(book, command, context); } };
+}
 
-  const acceptedAgain = { ...book, taxRateBps: 0, lines: book.lines.map((line) => ({ ...line, taxable: false })) };
-  assert.equal(drawTotals(acceptedAgain, 'draw-3').taxCents, 17_797);
-  book = applyDrawCommand(acceptedAgain, { type: 'reopen_draw', drawId: 'draw-3' }, context);
-  assert.equal(drawTotals(book, 'draw-3').taxableCents, 215_721);
-  assert.equal(drawTotals(book, 'draw-3').taxCents, 0);
-  assert.equal(drawHelperRow(book, 'draw-3', 'line-0').taxable, true);
-  write({ type: 'issue_draw', drawId: 'draw-3' });
-  assert.equal(reprintPacket(book, 'draw-3').totals.taxableCents, 215_721);
+function faceFor(packet: NonNullable<InvoiceFace['packet']>) {
+  return buildDrawFace({
+    packet, number: 'INV-0001', seller: { name: '', address: '', phone: '', email: '' },
+    billTo: { customerId: null, name: 'Sample Customer', billingAddress: '' }, replacesNumber: null,
+  });
+}
+
+test('issue #147: Draws and the packet use gross even when the invoice splits a mixed charge', () => {
+  const { read, send } = ledger(syntheticMixedTaxBook());
+  const drawId = 'draw-1';
+  send({ type: 'create_draft', drawId });
+  for (const lineId of ['ln-foundation', 'ln-walls']) {
+    send({ type: 'apply_percent_complete', drawId, lineId, percentCompleteBps: 5000 });
+  }
+  const draft = drawTotals(read(), drawId);
+  assert.deepEqual([draft.grossCents, draft.subtotalCents, draft.taxableCents, draft.taxCents, draft.customerChargeCents],
+    [94_950, 90_000, 60_000, 4_950, 94_950]);
+  assert.equal(drawHelperRow(read(), drawId, 'ln-foundation').unusedAllowanceCents, 64_950);
+  assert.equal(drawHelperRow(read(), drawId, 'ln-walls').unusedAllowanceCents, 30_000);
+  assert.equal(drawColumnAmounts(read(), read().draws).get(drawId)?.subtotalCents, 94_950);
+  send({ type: 'issue_draw', drawId });
+  const packet = reprintPacket(read(), drawId);
+  assert.deepEqual(packet.groups.flatMap((g) => g.lines).map((l) => [l.approvedCents, l.priorCents, l.currentCents, l.remainingCents, l.taxable]),
+    [[129_900, 0, 64_950, 64_950, true], [60_000, 0, 30_000, 30_000, false]]);
+  assert.deepEqual([packet.totals.contractCents, packet.totals.priorBilledCents, packet.totals.balanceCents], [189_900, 0, 94_950]);
+  assert.equal(verifyPacket(packet), true);
+  const face = faceFor(packet);
+  assert.deepEqual(face.lines.map((line) => [line.description, line.amountCents, line.taxable ?? false]),
+    [['Fixed-price work, Draw 1', 60_000, true], ['Fixed-price work, Draw 1', 30_000, false]]);
+  assert.deepEqual([face.subtotalCents, face.taxCents, face.totalCents], [90_000, 4_950, 94_950]);
+  const waiver = buildDrawWaiver(face, { ...defaultWaivers, progressText: 'Synthetic {amount}' }, { signerName: '', signerTitle: '' });
+  assert.equal(waiver?.amountCents, face.totalCents);
+
+  const reaccepted = { ...read(), taxRateBps: 0, lines: read().lines.map((line) => ({ ...line, taxable: false })) };
+  assert.equal(drawTotals(reaccepted, drawId).taxCents, 4_950);
+  assert.deepEqual(reprintPacket(reaccepted, drawId), packet);
+  const reopened = ledger(applyDrawCommand(reaccepted, { type: 'reopen_draw', drawId }, context));
+  assert.equal(drawHelperRow(reopened.read(), drawId, 'ln-foundation').taxable, true);
+  assert.equal(drawTotals(reopened.read(), drawId).grossCents, 94_950);
+  reopened.send({ type: 'issue_draw', drawId });
+  assert.equal(reprintPacket(reopened.read(), drawId).totals.taxCents, 0);
 });
 
-test('saved charges with no choice block issue and each can be filled once without changing the amount', () => {
-  let book = syntheticDrawBook(825);
-  const write = (command: DrawCommand) => { book = applyDrawCommand(book, command, context); };
-  write({ type: 'create_draft', drawId: 'first' });
-  write({ type: 'add_change_order', changeOrder: { changeOrderId: 'co', description: 'Extra labor', amountCents: 100, taxable: false } });
-  write({ type: 'approve_change_order', changeOrderId: 'co', approvedBy: 'Sample Customer', approvedOn: '2026-12-01' });
-  write({ type: 'set_line_amount', drawId: 'first', lineId: 'co', currentCents: 100 });
-  write({ type: 'add_contingency_row', drawId: 'first', row: {
+test('inverse rounding assigns the remainder to tax and happens per billed row before adding lines', () => {
+  assert.deepEqual(splitGrossCents(10_000, 825), { netCents: 9_238, taxCents: 762 });
+  assert.deepEqual(splitGrossCents(1, 10_000), { netCents: 1, taxCents: 0 });
+  assert.deepEqual(splitGrossCents(-1, 10_000), { netCents: -1, taxCents: 0 });
+  const book = syntheticDrawBook(10_000);
+  const { read, send } = ledger(book);
+  const drawId = 'round';
+  send({ type: 'create_draft', drawId });
+  for (const lineId of ['ln-foundation', 'ln-walls']) send({ type: 'set_line_amount', drawId, lineId, currentCents: 1 });
+  const totals = drawTotals(read(), drawId);
+  assert.deepEqual([totals.subtotalCents, totals.taxCents, totals.grossCents], [2, 0, 2]);
+  assert.deepEqual(totals.invoiceCharges, [{ kind: 'fixed-price', amountCents: 2, taxable: true }]);
+});
+
+test('taxable changes and Contingency keep their typed gross, and Cost-Plus can bill its gross markup target', () => {
+  const seed = syntheticDrawBook(825);
+  seed.lines[0] = { ...seed.lines[0]!, pricing: 'cost_plus', manualCostCents: 10_000 };
+  const { read, send } = ledger(seed);
+  const drawId = 'additions';
+  send({ type: 'add_change_order', changeOrder: { changeOrderId: 'co', description: 'Extra work', amountCents: 10_825, taxable: true } });
+  send({ type: 'approve_change_order', changeOrderId: 'co', approvedBy: 'Sample Customer', approvedOn: '2026-12-01' });
+  send({ type: 'create_draft', drawId });
+  send({ type: 'bill_remainder', drawId, lineId: 'co' });
+  send({ type: 'add_contingency_row', drawId, row: {
+    rowId: 'extra', description: 'Extra parts', amountCents: 5_413, attributedLineId: null, costCode: null, taxable: true,
+  } });
+  assert.equal(drawHelperRow(read(), drawId, 'ln-foundation').ceilingCents, 12_990);
+  assert.equal(drawHelperRow(read(), drawId, 'ln-foundation').suggestedBillCents, 12_990);
+  send({ type: 'apply_suggestion', drawId, lineId: 'ln-foundation' });
+  send({ type: 'issue_draw', drawId });
+  const packet = reprintPacket(read(), drawId);
+  assert.equal(packet.schema === 'draw-packet/v2' && packet.changeOrders[0]?.currentCents, 10_825);
+  assert.equal(packet.contingency.rows[0]?.amountCents, 5_413);
+  assert.deepEqual(packet.invoiceCharges, [
+    { kind: 'cost-plus', amountCents: 12_000, taxable: true },
+    { kind: 'change-orders', amountCents: 10_000, taxable: true },
+    { kind: 'contingency', amountCents: 5_000, taxable: true },
+  ]);
+  assert.equal(packet.totals.taxCents, 990 + 825 + 413);
+  assert.equal(packet.totals.customerChargeCents, 29_228);
+});
+
+test('unknown choices and an affected missing rate block issue, while an untaxed Draw uses its gross with no rate', () => {
+  const seed = syntheticDrawBook(null);
+  const { read, send } = ledger(seed);
+  const drawId = 'first';
+  send({ type: 'create_draft', drawId });
+  send({ type: 'add_change_order', changeOrder: { changeOrderId: 'co', description: 'Extra labor', amountCents: 100, taxable: false } });
+  send({ type: 'approve_change_order', changeOrderId: 'co', approvedBy: 'Sample Customer', approvedOn: '2026-12-01' });
+  send({ type: 'set_line_amount', drawId, lineId: 'co', currentCents: 100 });
+  send({ type: 'add_contingency_row', drawId, row: {
     rowId: 'extra', description: 'Extra parts', amountCents: 200, attributedLineId: null, costCode: null, taxable: true,
   } });
-  delete book.lines.find((line) => line.lineId === 'co')!.taxable;
-  delete book.changeOrders![0]!.taxable;
-  delete findDraw(book, 'first').contingencyRows[0]!.taxable;
-  assert.deepEqual(issueBlockers(book, 'first'), ['billed_taxable_missing']);
-  assert.equal(drawTotals(book, 'first').taxableCents, null);
-  assert.throws(() => write({ type: 'issue_draw', drawId: 'first' }), { code: 'billed_taxable_missing' });
-  write({ type: 'choose_change_order_tax', changeOrderId: 'co', taxable: false });
-  assert.deepEqual(issueBlockers(book, 'first'), ['billed_taxable_missing']);
-  write({ type: 'choose_contingency_tax', drawId: 'first', rowId: 'extra', taxable: true });
-  assert.throws(() => write({ type: 'choose_contingency_tax', drawId: 'first', rowId: 'extra', taxable: false }), { code: 'taxable_already_chosen' });
-  assert.throws(() => write({ type: 'update_change_order', changeOrderId: 'co', changes: { taxable: true } }), { code: 'change_order_not_draft' });
-  write({ type: 'issue_draw', drawId: 'first' });
-  assert.deepEqual([drawTotals(book, 'first').subtotalCents, drawTotals(book, 'first').taxCents], [300, 17]);
+  delete read().lines.find((line) => line.lineId === 'co')!.taxable;
+  delete read().changeOrders![0]!.taxable;
+  delete findDraw(read(), drawId).contingencyRows[0]!.taxable;
+  assert.deepEqual(issueBlockers(read(), drawId), ['billed_taxable_missing']);
+  assert.equal(drawTotals(read(), drawId).taxableCents, null);
+  assert.throws(() => send({ type: 'issue_draw', drawId }), { code: 'billed_taxable_missing' });
+  send({ type: 'choose_change_order_tax', changeOrderId: 'co', taxable: false });
+  assert.deepEqual(issueBlockers(read(), drawId), ['billed_taxable_missing']);
+  send({ type: 'choose_contingency_tax', drawId, rowId: 'extra', taxable: false });
+  assert.throws(() => send({ type: 'choose_contingency_tax', drawId, rowId: 'extra', taxable: true }), { code: 'taxable_already_chosen' });
+  assert.throws(() => send({ type: 'update_change_order', changeOrderId: 'co', changes: { taxable: true } }), { code: 'change_order_not_draft' });
+  send({ type: 'set_line_amount', drawId, lineId: 'ln-foundation', currentCents: 100 });
+  assert.deepEqual(issueBlockers(read(), drawId), ['tax_rate_missing']);
+  send({ type: 'set_line_amount', drawId, lineId: 'ln-foundation', currentCents: 0 });
+  send({ type: 'issue_draw', drawId });
+  const face = faceFor(reprintPacket(read(), drawId));
+  assert.deepEqual([face.taxRateBps, face.subtotalCents, face.taxCents, face.totalCents], [null, 300, 0, 300]);
+  assert.equal(face.lines.some((line) => line.taxable), false);
 });
 
-test('packets and invoice faces issued before line tax verify against their original digests', () => {
+test('a book without the inclusive acceptance marker cannot issue, but earlier records retain the original digests', () => {
   const face = issuedBeforeLineTax.face as InvoiceFace;
   assert.ok(face.packet);
   assert.equal(verifyFace(face, issuedBeforeLineTax.digest), true);
   assert.equal(verifyPacket(face.packet), true);
   assert.equal(face.packet.totals.taxableCents, undefined);
-  assert.equal(drawTaxLabel(face.packet.taxRateBps, face.packet.totals.taxableCents), 'Tax 8.25%');
-  assert.equal(face.taxCents, 99_413);
+  const book = syntheticDrawBook(825);
+  delete book.amountsIncludeTax;
+  const { read, send } = ledger(book);
+  send({ type: 'create_draft', drawId: 'next' });
+  send({ type: 'set_line_amount', drawId: 'next', lineId: 'ln-foundation', currentCents: 100 });
+  assert.deepEqual(issueBlockers(read(), 'next'), ['estimate_tax_inclusive_required']);
+  assert.throws(() => send({ type: 'issue_draw', drawId: 'next' }), { code: 'estimate_tax_inclusive_required' });
+
+  const archived = { ...read(), amountsIncludeTax: true as const };
+  archived.draws.push({
+    drawId: face.packet.drawId, status: 'issued', entries: face.packet.groups.flatMap((g) => g.lines.map((line) => ({
+      lineId: line.lineId, currentCents: line.currentCents, percentCompleteBps: null,
+    }))), contingencyRows: face.packet.contingency.rows,
+    issue: { snapshot: face.packet, ...context, drawNumber: 1, issuedAt: context.now },
+  });
+  assert.equal(priorBilledCents(archived, 'ln-foundation'), 649_500);
+  assert.deepEqual(reprintPacket(archived, face.packet.drawId), face.packet);
 });

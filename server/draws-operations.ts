@@ -19,6 +19,7 @@ import { wordingField } from '../src/billing/wording-fields.ts';
 import { applyDrawCommand, drawCommandTypes, parseDrawCommand, type DrawCommand, type DrawCommandType } from '../src/draws/commands.ts';
 import { findChangeOrder, readChangeOrders } from '../src/draws/change-orders.ts';
 import { acceptedDrawTaxRate, bookLineTaxChoices, contingencyLedger, drawHelperRows, drawTotals, entryCents, findDraw, issueBlockers, parseNewBook } from '../src/draws/engine.ts';
+import { grossFromNetCents } from '../src/draws/line-tax.ts';
 import { changeOrdersCategoryId, drawItemFields, DrawsError, drawsIdPattern, formatMoney, isDrawsId, localBusinessDate, maxBillDocumentBytes, maxLineNoteLength, messageForCode, type Actor, type BillDocument, type DrawBook, type DrawPricing } from '../src/draws/model.ts';
 import { reprintPacket, sha256Hex, sha256HexBytes } from '../src/draws/packet.ts';
 import { drawJobSummary, lineFinish, wholeJobFigures } from '../src/draws/sheet-figures.ts';
@@ -158,7 +159,7 @@ function strictList(value: unknown, field: string, allowed: readonly string[]) {
   value.forEach((item, index) => strictObject(item, `${field}[${index}]`, allowed));
 }
 
-const bookFields = ['jobId', 'pricing', 'customerLabel', 'jobLabel', 'categories', 'lines', 'contingency', 'draws', 'bills', 'taxRateBps'] as const;
+const bookFields = ['jobId', 'pricing', 'customerLabel', 'jobLabel', 'categories', 'lines', 'contingency', 'draws', 'bills', 'taxRateBps', 'amountsIncludeTax'] as const;
 const categoryFields = ['categoryId', 'name'] as const;
 const lineFields = ['lineId', 'pricing', 'categoryId', 'label', 'approvedCents', 'markupBps', 'manualCostCents', 'overrideCostCents', 'done', 'costCode', 'taxable'] as const;
 const contingencyFields = ['label', 'fundedCents'] as const;
@@ -727,7 +728,7 @@ function freezeAcceptedEstimatePacket(job: StoredJob, book: DrawBook, settings: 
  * starts empty: estimate cost is a price basis, not a recorded cost.
  * Every line must have a calculated charge; a missing quantity is refused, never billed as $0.
  */
-function bookFromEstimate(job: StoredJob, contingencyCents: number | null, pricing: DrawPricing, costPlusIds: ReadonlySet<string>): DrawBook {
+function bookFromEstimate(job: StoredJob, contingencyCents: number | null, pricing: DrawPricing, costPlusIds: ReadonlySet<string>) {
   const { snapshot } = job;
   const { jobId } = snapshot;
   const draft = snapshot.draft && readEstimateDraft(snapshot.draft);
@@ -739,7 +740,8 @@ function bookFromEstimate(job: StoredJob, contingencyCents: number | null, prici
   if (!customerLabel || !jobLabel) {
     throw new DrawsRefusal('estimate_incomplete', 'Enter the customer name and site before accepting the estimate; the Draw packets print them.', { jobId });
   }
-  const notReady = draft.lines.filter((line) => projectLine(line, draft.defaultMarkupBps).chargeStatus !== 'ready').map((line) => line.lineId);
+  const projected = new Map(draft.lines.map((line) => [line.lineId, projectLine(line, draft.defaultMarkupBps)]));
+  const notReady = draft.lines.filter((line) => projected.get(line.lineId)?.chargeStatus !== 'ready').map((line) => line.lineId);
   if (notReady.length > 0) {
     throw new DrawsRefusal('estimate_incomplete', `Every estimate line needs a calculated amount before the estimate is accepted. Missing: ${notReady.join(', ')}.`, { lineIds: notReady });
   }
@@ -779,9 +781,14 @@ function bookFromEstimate(job: StoredJob, contingencyCents: number | null, prici
     bills: [],
     changeOrders: [],
   });
-  // The new-book validator checks the billing fields. The accepted estimate supplies the display facts.
+  const prices = new Map([...projected].map(([lineId, line]) => [lineId, line.chargeBeforeTaxCents as number]));
+  // An older estimate projection supplies price alone. Mark the book only once its copied amounts
+  // match the gross totals. #168 supplies those totals at the approvedCents source above.
+  const amountsIncludeTax = book.lines.every((line) =>
+    line.approvedCents === grossFromNetCents(prices.get(line.lineId)!, line.taxable ?? null, draft.taxRateBps));
   return {
     ...book,
+    ...(amountsIncludeTax ? { amountsIncludeTax: true as const } : {}),
     categories: book.categories.map((category) => {
       const source = estimateCategories.get(category.categoryId);
       return source ? { ...category, code: source.code } : category;
@@ -790,6 +797,7 @@ function bookFromEstimate(job: StoredJob, contingencyCents: number | null, prici
       const item = itemsByLine.get(line.lineId);
       return item ? { ...line, itemId: item.itemId, itemCode: item.code, itemName: item.name } : line;
     }),
+    prices,
   };
 }
 
@@ -812,7 +820,10 @@ function acceptancePricing(input: Record<string, unknown>, existing: DrawBook | 
   return { pricing, costPlusIds };
 }
 
-function mergeAcceptedBook(existing: DrawsRecord, accepted: DrawBook, previousNames: ReadonlyMap<string, string>): DrawBook {
+function mergeAcceptedBook(
+  existing: DrawsRecord, accepted: DrawBook, previousNames: ReadonlyMap<string, string>,
+  prices: ReadonlyMap<string, number>, priorPrices: ReadonlyMap<string, number | null>,
+): DrawBook {
   const current = existing.book;
   const incoming = new Map(accepted.lines.map((line) => [line.lineId, line]));
   for (const order of current.changeOrders ?? []) {
@@ -835,7 +846,9 @@ function mergeAcceptedBook(existing: DrawsRecord, accepted: DrawBook, previousNa
     if (!previousNames.has(line.lineId)) {
       throw new DrawsRefusal('estimate_line_in_use', `${line.label} uses an ID already on the Draw book. Give the estimate line a different ID.`, { lineId: line.lineId });
     }
-    if (billed.has(line.lineId) && next?.approvedCents !== line.approvedCents) {
+    const oldPrice = priorPrices.get(line.lineId) ?? (current.amountsIncludeTax ? null : line.approvedCents);
+    const samePrice = Boolean(accepted.amountsIncludeTax && next && oldPrice === prices.get(line.lineId));
+    if (billed.has(line.lineId) && next?.approvedCents !== line.approvedCents && !samePrice) {
       throw new DrawsRefusal('estimate_line_billed', `${line.label} already has billing. Keep its approved amount at ${formatMoney(line.approvedCents)} before accepting again.`, { lineId: line.lineId, approvedCents: line.approvedCents });
     }
     if (!next && (
@@ -854,6 +867,7 @@ function mergeAcceptedBook(existing: DrawsRecord, accepted: DrawBook, previousNa
     ...current,
     pricing: current.pricing ?? 'fixed_price',
     taxRateBps: accepted.taxRateBps,
+    amountsIncludeTax: accepted.amountsIncludeTax,
     categories: [
       ...current.categories.map((category) => acceptedCategories.get(category.categoryId) ?? category),
       ...accepted.categories.filter((category) => !knownCategories.has(category.categoryId)),
@@ -900,11 +914,15 @@ const acceptEstimate: OperationDefinition = {
         throw new DrawsRefusal('estimate_revision_changed', undefined, { serverRevision: job.revision });
       }
       const { pricing, costPlusIds } = acceptancePricing(input, existing?.book);
-      const proposed = bookFromEstimate(job, (input.contingencyCents as number | null | undefined) ?? null, pricing, costPlusIds);
+      const { prices, ...proposed } = bookFromEstimate(job, (input.contingencyCents as number | null | undefined) ?? null, pricing, costPlusIds);
       const previous = lock.acceptedRevision === null ? null : operationContext.store.readRevision(jobId, lock.acceptedRevision);
       const previousNames = new Map(previous?.snapshot.draft?.lines.map((line) => [line.lineId, line.name]) ??
         existing?.book.lines.map((line) => [line.lineId, line.label]));
-      const book = existing ? mergeAcceptedBook(existing, proposed, previousNames) : proposed;
+      const previousDraft = previous?.snapshot.draft && readEstimateDraft(previous.snapshot.draft);
+      const priorPrices = new Map(previousDraft?.lines.map((line) => [
+        line.lineId, projectLine(line, previousDraft.defaultMarkupBps).chargeBeforeTaxCents,
+      ]));
+      const book = existing ? mergeAcceptedBook(existing, proposed, previousNames, prices, priorPrices) : proposed;
       const acceptedAt = request.meta.at;
       const acceptance = { kind: 'accepted' as const, estimateRevision: job.revision, actor: context.actor, at: acceptedAt };
       const previousBook: AcceptedPacketBook | null = existing?.book ?? null;

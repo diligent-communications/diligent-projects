@@ -1,4 +1,5 @@
 import {
+  contingencyCents,
   contingencyLedger,
   drawTotals,
   findDraw,
@@ -145,12 +146,12 @@ export type PacketMeta = {
 };
 
 /**
- * What a packet shows. An issued packet always has a tax rate, totals and a digest; a draft preview
- * may not have a tax rate yet, so its tax and customer charge can be missing (never shown as $0).
+ * A draft always has its gross Draw amounts. The invoice figures will be unavailable until the billed tax facts are complete.
  */
 type PacketViewFields = Omit<DrawPacketSnapshot, 'schema' | 'taxRateBps' | 'totals' | 'digest'> & {
   taxRateBps: number | null;
-  totals: Omit<DrawPacketSnapshot['totals'], 'taxableCents' | 'taxCents' | 'customerChargeCents'> & {
+  totals: Omit<DrawPacketSnapshot['totals'], 'subtotalCents' | 'taxableCents' | 'taxCents' | 'customerChargeCents'> & {
+    subtotalCents: number | null;
     taxableCents?: number | null;
     taxCents: number | null;
     customerChargeCents: number | null;
@@ -203,7 +204,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
     const currentCents = entry?.currentCents ?? 0;
     const taxable = choices.get(lineId) ?? null;
     const note = currentCents > 0 && entry?.note ? { note: entry.note } : {};
-    const ceiling = lineCeilingCents(book, line);
+    const ceiling = lineCeilingCents(book, line, taxable);
     if (line.pricing === 'cost_plus') {
       costPlus.push({
         lineId, label, pricing: 'cost_plus', estimateCents: approvedCents, priorCents, currentCents, taxable,
@@ -255,7 +256,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
   const priorIssuedContingency = checkedSum(
     issuedDraws(book)
       .filter((item) => (item.issue?.drawNumber ?? 0) < meta.drawNumber)
-      .map((item) => checkedSum(item.contingencyRows.map((row) => row.amountCents))),
+      .map((item) => contingencyCents(book, item)),
   );
   const totals = drawTotals(book, drawId);
   const funded = ledger.fundedCents ?? 0;
@@ -275,8 +276,8 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
   const contractCents = checkedAdd(fixedPrice.approvedCents, changeOrderApprovedCents, funded);
   const contractPriorCents = checkedAdd(fixedPrice.priorCents, changeOrderPriorCents, priorIssuedContingency);
   const priorBilled = checkedAdd(contractPriorCents, costPlusTotals.priorCents);
-  const billedToDate = checkedAdd(priorBilled, totals.subtotalCents);
-  const contractBilledCents = checkedAdd(contractPriorCents, totals.subtotalCents - costPlusTotals.currentCents);
+  const billedToDate = checkedAdd(priorBilled, totals.grossCents);
+  const contractBilledCents = checkedAdd(contractPriorCents, totals.grossCents - costPlusTotals.currentCents);
   const final = draw.final ? {
     'fixed-price': finalBilling(fixedPrice.approvedCents, checkedAdd(fixedPrice.priorCents, fixedPrice.currentCents)),
     'cost-plus': finalBilling(costPlusTotals.estimateCents, checkedAdd(costPlusTotals.priorCents, costPlusTotals.currentCents)),
@@ -287,6 +288,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
   } : undefined;
   return {
     schema: 'draw-packet/v2',
+    amountsIncludeTax: true,
     jobId: book.jobId,
     customerLabel: book.customerLabel,
     jobLabel: book.jobLabel,
@@ -297,6 +299,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
     issuedAt: meta.issuedAt,
     issueDate: meta.issueDate,
     taxRateBps: totals.taxRateBps,
+    ...(totals.invoiceCharges ? { invoiceCharges: totals.invoiceCharges } : {}),
     groups,
     changeOrders,
     pricing: book.pricing ?? 'fixed_price',
@@ -325,29 +328,31 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
       fixedPrice,
       costPlus: costPlusTotals,
       contractCents,
-      priorBilledBeforeTaxCents: priorBilled,
+      priorBilledCents: priorBilled,
       fixedPriceCurrentCents: totals.fixedPriceCents,
       contingencyCurrentCents: totals.contingencyCents,
       subtotalCents: totals.subtotalCents,
       taxableCents: totals.taxableCents,
       taxCents: totals.taxCents,
       customerChargeCents: totals.customerChargeCents,
-      billedToDateBeforeTaxCents: billedToDate,
-      balanceBeforeTaxCents: contractCents - contractBilledCents,
+      billedToDateCents: billedToDate,
+      balanceCents: contractCents - contractBilledCents,
     },
   };
 }
 
 /** Build the customer-visible facts for a draft as they stand now, including its digest. */
 export function buildPacketSnapshot(book: DrawBook, drawId: string, meta: PacketMeta): DrawPacketSnapshot & PacketVersion2 {
+  if (!book.amountsIncludeTax) throw new DrawsError('estimate_tax_inclusive_required');
   const view = buildDrawPacket(book, drawId, meta);
-  if (view.taxRateBps == null) throw new DrawsError('tax_rate_missing');
-  const { taxableCents, taxCents, customerChargeCents } = view.totals;
-  if (taxableCents == null || taxCents == null || customerChargeCents == null) throw new DrawsError('billed_taxable_missing');
+  const { taxableCents, taxCents, subtotalCents, customerChargeCents } = view.totals;
+  if (!view.invoiceCharges || taxableCents == null || taxCents == null || subtotalCents == null || customerChargeCents == null) {
+    throw new DrawsError(view.taxRateBps == null ? 'tax_rate_missing' : 'billed_taxable_missing');
+  }
   const content = {
     ...view,
     taxRateBps: view.taxRateBps,
-    totals: { ...view.totals, taxableCents, taxCents, customerChargeCents },
+    totals: { ...view.totals, subtotalCents, taxableCents, taxCents, customerChargeCents },
   };
   return deepFreeze({ ...content, digest: packetDigest(content) });
 }

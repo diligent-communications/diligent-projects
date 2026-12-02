@@ -335,7 +335,7 @@ test('profit to date: Green, Yellow, Red, Gray "At target", and Gray "Not calcul
   // $80 prior + $45 current against $100 cost / $120 target is Green while the current Draw bills $45.
   const base = syntheticDrawBook();
   base.lines.push({
-    lineId: 'ln-small', taxable: true,
+    lineId: 'ln-small', taxable: false,
     categoryId: 'cat-finish',
     label: 'Trim',
     approvedCents: 20_000,
@@ -362,8 +362,8 @@ test('profit to date: Green, Yellow, Red, Gray "At target", and Gray "Not calcul
   assert.equal(row.recordedCostCents, 10_000);
   assert.equal(row.targetBeforeTaxCents, 12_000);
   assert.equal(row.suggestedBillCents, 4_000);
-  assert.equal(row.suggestedTaxCents, 330, 'tax is shown separately: 8.25% of $40.00');
-  assert.equal(row.suggestedCustomerChargeCents, 4_330);
+  assert.equal(row.suggestedTaxCents, 0, 'the line is not taxable');
+  assert.equal(row.suggestedCustomerChargeCents, 4_000);
   assert.equal(row.differenceFromSuggestedCents, 500);
   assert.deepEqual(row.status, { tone: 'green', label: 'Above target' });
 
@@ -403,7 +403,7 @@ test('a missing tax rate blocks issue; an explicit 0% is allowed', () => {
   );
   assert.deepEqual(issueBlockers(book, 'd1'), ['tax_rate_missing']);
   assert.equal(drawTotals(book, 'd1').taxCents, null);
-  assert.equal(drawTotals(book, 'd1').customerChargeCents, null);
+  assert.equal(drawTotals(book, 'd1').customerChargeCents, 100_000);
   rejects(() => run(book, { type: 'issue_draw', drawId: 'd1' }), 'tax_rate_missing');
   const zero = run(book, { acceptedTaxRate: 0 });
   assert.deepEqual(issueBlockers(zero, 'd1'), []);
@@ -589,7 +589,7 @@ test('standalone screen commands apply locally; refused ones change nothing', as
   assert.equal(removed.state.book.draws.length, 0);
 });
 
-test('the Draw Helper suggests a before-tax amount, its tax and the customer charge separately', () => {
+test('the Draw Helper uses a gross customer charge for its suggestion', () => {
   const book = run(
     syntheticDrawBook(),
     { type: 'create_draft', drawId: 'd1' },
@@ -597,12 +597,12 @@ test('the Draw Helper suggests a before-tax amount, its tax and the customer cha
     { acceptedTaxRate: 825 },
   );
   const row = drawHelperRow(book, 'd1', 'ln-walls');
-  assert.equal(row.suggestedBillCents, 120_000);
+  assert.equal(row.suggestedBillCents, 129_900);
   assert.equal(row.suggestedTaxCents, 9_900);
   assert.equal(row.suggestedCustomerChargeCents, 129_900);
   const panel = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'DrawHelperPanel.tsx'), 'utf8');
   const figures = panel.slice(panel.indexOf('data-helper-figures="draw"'), panel.indexOf('data-helper-figures="profit"'));
-  assert.ok(figures.includes('suggestedCustomerChargeCents') && !figures.includes('suggestedTaxCents'), 'the pane shows the suggested charge including tax without a separate line tax amount');
+  assert.ok(figures.includes('data-suggested-cents') && !figures.includes('suggestedTaxCents'), 'the pane shows one suggestion including tax');
 });
 
 test('money values never break mid-number, at any width', () => {

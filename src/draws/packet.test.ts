@@ -27,8 +27,9 @@ let sequence = 0;
 function legacyPacketContent(packet: DrawPacketSnapshot) {
   assert.equal(packet.schema, 'draw-packet/v2');
   const { digest: _digest, changeOrders: _changeOrders, charges: _charges, schema: _schema,
-    pricing: _pricing, costPlus: _costPlus, costs: _costs, totals, groups, ...content } = packet;
-  const { costPlus: _costPlusTotals, taxableCents: _taxableCents, ...legacyTotals } = totals;
+    pricing: _pricing, costPlus: _costPlus, costs: _costs, invoiceCharges: _invoiceCharges, amountsIncludeTax: _amountsIncludeTax, totals, groups, ...content } = packet;
+  const { costPlus: _costPlusTotals, taxableCents: _taxableCents, priorBilledCents, billedToDateCents, balanceCents, ...beforeTaxFields } = totals;
+  const legacyTotals = { ...beforeTaxFields, priorBilledBeforeTaxCents: priorBilledCents, billedToDateBeforeTaxCents: billedToDateCents, balanceBeforeTaxCents: balanceCents };
   const legacyGroups = groups.map((group) => ({ ...group, lines: group.lines.map(({ pricing: _pricing, taxable: _taxable, ...line }) => line) }));
   return { schema: 'draw-packet/v1' as const, ...content, totals: legacyTotals, groups: legacyGroups };
 }
@@ -161,9 +162,9 @@ test('an issued Draw reprints unchanged after later charges, row renames and edi
   assert.equal(first.drawNumber, 1);
   assert.equal('invoiceNumber' in first, false, 'a new packet carries no invoice number: the Billing invoice owns it');
   assert.equal(first.taxRateBps, 825);
-  assert.equal(first.totals.subtotalCents, 850_000);
-  assert.equal(first.totals.taxCents, 70_125);
-  assert.equal(first.totals.customerChargeCents, 920_125);
+  assert.equal(first.totals.subtotalCents, 785_219);
+  assert.equal(first.totals.taxCents, 64_781);
+  assert.equal(first.totals.customerChargeCents, 850_000);
   assert.equal(first.digest, packetDigest(first));
   assert.ok(Object.isFrozen(first) && Object.isFrozen(first.groups));
   const frozenJson = JSON.stringify(first);
@@ -213,8 +214,8 @@ test('cover balance shows $0.00 when fully billed and $0.01 with one cent left; 
     { type: 'issue_draw', drawId: 'd1' },
   );
   const penny = reprintPacket(allBut, 'd1');
-  assert.equal(penny.totals.balanceBeforeTaxCents, 1);
-  assert.equal(formatMoney(penny.totals.balanceBeforeTaxCents), '$0.01');
+  assert.equal(penny.totals.balanceCents, 1);
+  assert.equal(formatMoney(penny.totals.balanceCents ?? null), '$0.01');
 
   const full = run(
     allBut,
@@ -224,8 +225,8 @@ test('cover balance shows $0.00 when fully billed and $0.01 with one cent left; 
     { type: 'issue_draw', drawId: 'd2' },
   );
   const cover = reprintPacket(full, 'd2');
-  assert.equal(cover.totals.balanceBeforeTaxCents, 0);
-  assert.equal(formatMoney(cover.totals.balanceBeforeTaxCents), '$0.00');
+  assert.equal(cover.totals.balanceCents, 0);
+  assert.equal(formatMoney(cover.totals.balanceCents ?? null), '$0.00');
   assert.equal(cover.groups[0]?.lines[0]?.remainingCents, 0);
 
   // A negative balance cannot be issued: one more cent is refused, so -$0.01 never reaches a packet.
@@ -295,13 +296,13 @@ function reconciles(packet: DrawPacketView) {
   assert.equal(totals.contractCents, totals.fixedPrice.approvedCents + orderApproved + contingency.fundedCents);
   assert.equal(contingency.currentCents, contingency.rows.reduce((total, row) => total + row.amountCents, 0));
   assert.equal(contingency.remainingAfterCents, contingency.fundedCents - contingency.priorIssuedCents - contingency.currentCents);
-  assert.equal(totals.priorBilledBeforeTaxCents, totals.fixedPrice.priorCents + orderPrior + costPlusPrior + contingency.priorIssuedCents);
-  assert.equal(totals.subtotalCents, totals.fixedPrice.currentCents + orderCurrent + costPlusCurrent + contingency.currentCents);
-  if (packet.schema === 'draw-packet/v2') assert.equal(checkedSum(packet.charges.map((charge) => charge.amountCents)), totals.subtotalCents);
-  assert.equal(totals.billedToDateBeforeTaxCents, totals.priorBilledBeforeTaxCents + totals.subtotalCents);
-  assert.equal(totals.balanceBeforeTaxCents, totals.fixedPrice.remainingCents + orderRemaining + contingency.remainingAfterCents);
-  const contractBilled = totals.billedToDateBeforeTaxCents - costPlusPrior - costPlusCurrent;
-  assert.equal(totals.balanceBeforeTaxCents, totals.contractCents - contractBilled);
+  assert.equal(totals.priorBilledCents, totals.fixedPrice.priorCents + orderPrior + costPlusPrior + contingency.priorIssuedCents);
+  assert.equal(totals.customerChargeCents, totals.fixedPrice.currentCents + orderCurrent + costPlusCurrent + contingency.currentCents);
+  if (packet.schema === 'draw-packet/v2') assert.equal(checkedSum(packet.charges.map((charge) => charge.amountCents)), totals.customerChargeCents);
+  assert.equal(totals.billedToDateCents, totals.priorBilledCents! + totals.customerChargeCents!);
+  assert.equal(totals.balanceCents, totals.fixedPrice.remainingCents + orderRemaining + contingency.remainingAfterCents);
+  const contractBilled = totals.billedToDateCents! - costPlusPrior - costPlusCurrent;
+  assert.equal(totals.balanceCents, totals.contractCents - contractBilled);
 }
 
 test('every issued packet reconciles, including Contingency when this Draw has none', () => {
@@ -319,7 +320,7 @@ test('every issued packet reconciles, including Contingency when this Draw has n
   assert.equal(one.contingency.fundedCents, 500_000);
   assert.equal(one.contingency.remainingAfterCents, 500_000);
   assert.equal(one.totals.contractCents, 4_300_000 + 500_000);
-  assert.equal(one.totals.balanceBeforeTaxCents, 4_000_000);
+  assert.equal(one.totals.balanceCents, 4_000_000);
 
   const later = run(
     first,
@@ -342,12 +343,12 @@ test('every issued packet reconciles, including Contingency when this Draw has n
   reconciles(three);
   assert.equal(three.contingency.priorIssuedCents, 120_000);
   assert.equal(three.contingency.currentCents, 50_000);
-  assert.equal(three.totals.priorBilledBeforeTaxCents, 800_000 + 120_000);
+  assert.equal(three.totals.priorBilledCents, 800_000 + 120_000);
   // The screen packet always renders the Contingency section and the contract figures.
   const packetSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'DrawPacket.tsx'), 'utf8');
   const component = packetSource.slice(packetSource.indexOf('export function DrawPacket'));
   assert.ok(!component.includes('contingency.rows.length > 0 ?'), 'Contingency is never hidden');
-  for (const field of ['totals.contractCents', 'totals.priorBilledBeforeTaxCents', 'contingency.priorIssuedCents', 'remainingContingencyText(packet)', 'totals.fixedPrice.remainingCents']) {
+  for (const field of ['totals.contractCents', 'totals.priorBilledCents', 'contingency.priorIssuedCents', 'remainingContingencyText(packet)', 'totals.fixedPrice.remainingCents']) {
     assert.ok(component.includes(field), field);
   }
 });
@@ -433,7 +434,7 @@ test('packets reconcile fixed-price, Cost-Plus, change orders and Contingency ac
   reconciles(one);
   assert.equal(one.schema, 'draw-packet/v2');
   assert.equal(one.totals.contractCents, 4_300_000 - line.approvedCents + 100_000 + 500_000);
-  assert.deepEqual([one.totals.subtotalCents, one.totals.taxCents, one.totals.customerChargeCents], [336_000, 27_720, 363_720]);
+  assert.deepEqual([one.totals.subtotalCents, one.totals.taxCents, one.totals.customerChargeCents], [310_391, 25_609, 336_000]);
   assert.deepEqual(one.charges.map(({ kind, amountCents }) => [kind, amountCents]), [
     ['fixed-price', 247_500], ['cost-plus', 16_500], ['change-orders', 60_000], ['contingency', 12_000],
   ]);
@@ -448,7 +449,7 @@ test('packets reconcile fixed-price, Cost-Plus, change orders and Contingency ac
   );
   const two = reprintPacket(later, 'd2');
   reconciles(two);
-  assert.equal(two.totals.priorBilledBeforeTaxCents, 336_000);
+  assert.equal(two.totals.priorBilledCents, 336_000);
   assert.equal(two.totals.subtotalCents, 40_110);
   assert.deepEqual(reprintPacket(later, 'd1'), one);
 });
@@ -467,7 +468,7 @@ test('the draft preview is the same line-by-line packet, clearly not issued', ()
   assert.equal(preview.drawNumber, 1);
   assert.equal(preview.taxRateBps, null);
   assert.equal(preview.totals.taxCents, null, 'missing tax is shown as missing, not $0');
-  assert.equal(preview.totals.customerChargeCents, null);
+  assert.equal(preview.totals.customerChargeCents, 320_000);
   assert.deepEqual(preview.groups.map((group) => group.heading), ['Site work', 'Framing', 'Finishes']);
   assert.equal(preview.contingency.rows[0]?.attributedLabel, 'Wall framing');
 

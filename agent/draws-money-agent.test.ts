@@ -97,7 +97,7 @@ test('the mixed money run issues both waivers and reissues the Final Draw under 
     ok(await cli('job.create', { jobId, customerName: 'Synthetic Customer A', siteLabel: 'Sample job site' }));
     const estimate = ok(await mcp('estimate.start', { jobId, baseRevision: 1, requestId: 'start-estimate' }));
     const priced = ok(await cli('estimate.set_quantity', { jobId, baseRevision: estimate.revision, requestId: 'price-doors', lineId: 'exterior-doors', quantity: 10 }));
-    const taxed = ok(await cli('estimate.set_tax_rate', { jobId, baseRevision: priced.revision, requestId: 'rate', taxRateBps: 825 }));
+    const taxed = ok(await cli('estimate.set_tax_rate', { jobId, baseRevision: priced.revision, requestId: 'rate', taxRateBps: 0 }));
     const accepted = ok<Write & { book: DrawBook }>(await mcp('estimate.accept', {
       jobId, requestId: 'accept', estimateRevision: taxed.revision, contingencyCents: 50_000,
       pricing: 'fixed_price', costPlus: { lineIds: ['materials'] },
@@ -157,14 +157,14 @@ test('the mixed money run issues both waivers and reissues the Final Draw under 
     const progressInput = request('issue-progress', { drawId: first });
     const progressIssue = await write<Issue>(mcp, 'issue_draw', 'issue-progress', { drawId: first });
     const progress = await readInvoice(progressIssue.invoice.invoiceId);
-    assert.deepEqual([progress.face.subtotalCents, progress.face.taxCents, progress.face.totalCents], [336_000, 27_720, 363_720]);
+    assert.deepEqual([progress.face.subtotalCents, progress.face.taxCents, progress.face.totalCents], [336_000, 0, 336_000]);
     assert.deepEqual(progress.face.lines.map((line) => [line.lineId, line.amountCents]), [
       ['fixed-price', 247_500], ['cost-plus', 16_500], ['change-orders', 60_000], ['contingency', 12_000],
     ]);
     assert.equal(progress.face.lines.reduce((total, line) => total + line.amountCents, 0), progress.face.subtotalCents);
     assert.equal(progress.face.waiver?.kind, 'conditional_progress');
     assert.equal(progress.face.waiver.amountCents, progress.face.totalCents);
-    assert.equal(progress.face.waiver.body, 'Progress for INV-0001: $3,637.20.');
+    assert.equal(progress.face.waiver.body, 'Progress for INV-0001: $3,360.00.');
     assert.deepEqual(progress.face.packet, progressIssue.data.snapshot);
     const replay = ok<Issue>(await mcp('draws.issue_draw', progressInput));
     assert.equal(replay.replayed, true);
@@ -214,10 +214,10 @@ test('the mixed money run issues both waivers and reissues the Final Draw under 
     const packet = await readPacket(final);
     assert.ok(packet.final && verifyPacket(packet));
     assert.deepEqual(closeout.face.packet, packet);
-    assert.deepEqual([packet.totals.subtotalCents, packet.totals.taxCents, closeout.face.totalCents], [339_100, 27_976, 367_076]);
+    assert.deepEqual([packet.totals.subtotalCents, packet.totals.taxCents, closeout.face.totalCents], [339_100, 0, 339_100]);
     assert.equal(closeout.face.waiver?.kind, 'conditional_final');
     assert.equal(closeout.face.waiver.amountCents, closeout.face.totalCents);
-    assert.equal(closeout.face.waiver.body, 'Revised final for INV-0002: $3,670.76.');
+    assert.equal(closeout.face.waiver.body, 'Revised final for INV-0002: $3,391.00.');
     assert.deepEqual(packet.totals.final, finalPreview.totals.final);
     assert.deepEqual(packet.totals.final, {
       'fixed-price': { approvedCents: 495_000, billedCents: 495_000, varianceCents: 0 },
@@ -241,8 +241,8 @@ test('the mixed money run issues both waivers and reissues the Final Draw under 
     const replacementIssue = await write<Issue>(cli, 'issue_draw', 'reissue-final', { drawId: final });
     const replacement = await readInvoice(replacementIssue.invoice.invoiceId);
     assert.deepEqual([replacement.face.drawNumber, replacement.number, replacement.face.replacesNumber], [2, 'INV-0003', 'INV-0002']);
-    assert.deepEqual([replacement.face.packet?.final, replacement.face.waiver?.kind, replacement.face.totalCents], [true, 'conditional_final', 361_663]);
-    assert.equal(replacement.face.waiver?.body, 'Revised final for INV-0003: $3,616.63.');
+    assert.deepEqual([replacement.face.packet?.final, replacement.face.waiver?.kind, replacement.face.totalCents], [true, 'conditional_final', 334_100]);
+    assert.equal(replacement.face.waiver?.body, 'Revised final for INV-0003: $3,341.00.');
     const voided = await readInvoice(closeout.invoiceId);
     assert.deepEqual([voided.status, voided.replacedByNumber, voided.face, voided.digest], ['void', 'INV-0003', closeout.face, closeout.digest]);
     assert.deepEqual(await readInvoice(progress.invoiceId), progress);

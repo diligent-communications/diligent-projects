@@ -238,7 +238,7 @@ test('an unchanged reacceptance carries its live signing, a changed packet needs
   call('documents.load_wording', { baseRevision: 1, requestId: 'dated-terms',
     pack: { schema: 'wording-pack/v1', source: 'Synthetic', papers: { 'contract.terms': { body: 'Accepted on {acceptedDate}.' } } },
   });
-  call('estimate.set_tax_rate', { baseRevision: 3, requestId: 'tax', taxRateBps: 825 });
+  call('estimate.set_tax_rate', { baseRevision: 3, requestId: 'tax', taxRateBps: 0 });
   call('estimate.accept', { requestId: 'accept' });
   let drawRevision = 1;
   const write = (name: string, requestId: string, input: Record<string, unknown>) => {

@@ -696,10 +696,10 @@ test('the Draw Helper shows the chosen amount and its tax choice, and Vendor bil
   const untaxed = drawHelperRow(book, 'd1', 'ln-walls');
   assert.equal(untaxed.actualDrawCents, 100_000);
   assert.equal(untaxed.actualTaxCents, null, 'no tax rate yet: missing, not $0');
-  assert.equal(untaxed.actualCustomerChargeCents, null);
+  assert.equal(untaxed.actualCustomerChargeCents, 100_000);
   const taxed = drawHelperRow(run(book, { acceptedTaxRate: 825 }), 'd1', 'ln-walls');
-  assert.equal(taxed.actualTaxCents, 8_250);
-  assert.equal(taxed.actualCustomerChargeCents, 108_250);
+  assert.equal(taxed.actualTaxCents, 7_621);
+  assert.equal(taxed.actualCustomerChargeCents, 100_000);
   assert.equal(drawHelperRow(run(book, { acceptedTaxRate: 0 }), 'd1', 'ln-walls').actualCustomerChargeCents, 100_000);
 
   const panel = readFileSync(new URL('./DrawHelperPanel.tsx', import.meta.url), 'utf8');

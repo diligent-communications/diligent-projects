@@ -421,7 +421,7 @@ test('every Draw column agrees with its packet and the whole-job row includes at
   assert.deepEqual(drawJobSummary(booked), { contractCents: 4_310_000, billedCents: 1_283_000, leftCents: 3_027_000 });
   const { amounts: columnTotals, ...jobFigures } = total.totals;
   assert.deepEqual(jobFigures, {
-    approvedCents: 4_310_000, finalCents: 4_538_000, differenceCents: 228_000, leftCents: 3_708_000,
+    approvedCents: 4_310_000, finalCents: 4_538_000, differenceCents: 228_000, leftCents: 3_852_000,
   });
   const foundation = lines.find((line) => line.lineId === 'ln-foundation')!;
   assert.deepEqual(lineFinish(foundation), { finalCents: 1_200_000, differenceCents: 200_000 });
@@ -432,8 +432,8 @@ test('every Draw column agrees with its packet and the whole-job row includes at
 
   for (const draw of booked.draws) {
     const packet = draw.status === 'issued' ? reprintPacket(booked, draw.drawId) : buildDraftPacketPreview(booked, draw.drawId);
-    assert.equal(columnTotals[draw.drawId], drawTotals(booked, draw.drawId).subtotalCents);
-    assert.equal(columnTotals[draw.drawId], packet.totals.subtotalCents);
+    assert.equal(columnTotals[draw.drawId], drawTotals(booked, draw.drawId).grossCents);
+    assert.equal(columnTotals[draw.drawId], packet.totals.customerChargeCents);
     const column = amounts.get(draw.drawId)!;
     for (const line of packet.groups.flatMap((group) => group.lines)) assert.equal(column.lines.get(line.lineId) ?? 0, line.currentCents);
     if (packet.schema === 'draw-packet/v2') {

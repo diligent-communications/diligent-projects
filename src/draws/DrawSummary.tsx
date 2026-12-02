@@ -2,7 +2,7 @@ import type { ReactNode } from 'react';
 import { issueGate, offersReload, ownValue, type PendingState } from './client.ts';
 import { drawKindLabel } from './draws-sheet.ts';
 import { drawTotals, issueBlockers } from './engine.ts';
-import { drawChargeLabels, drawTaxLabel, formatMoney, messageForCode, type Actor, type Draw, type DrawBook } from './model.ts';
+import { drawChargeLabels, formatMoney, messageForCode, type Actor, type Draw, type DrawBook } from './model.ts';
 import { buildDraftPacketPreview, formatVariance } from './packet.ts';
 
 const blockerText: Record<string, string> = {
@@ -69,17 +69,9 @@ export function DrawSummary({
             <dd>{formatMoney(charge.amountCents)}</dd>
           </div>
         ))}
-        <div>
-          <dt>Before tax</dt>
-          <dd>{formatMoney(totals.subtotalCents)}</dd>
-        </div>
-        <div>
-          <dt>{drawTaxLabel(totals.taxRateBps, totals.taxableCents)}</dt>
-          <dd>{totals.taxCents == null ? 'Not chosen' : formatMoney(totals.taxCents)}</dd>
-        </div>
         <div className="is-total">
           <dt>Customer charge</dt>
-          <dd>{totals.customerChargeCents == null ? 'Not ready' : formatMoney(totals.customerChargeCents)}</dd>
+          <dd>{formatMoney(totals.grossCents)}</dd>
         </div>
         {closeout ? <>
           <div><dt>Billed to date</dt><dd>{formatMoney(closeout.billedCents)}</dd></div>
