@@ -454,7 +454,7 @@ test('every app control named in the catalog exists on the Schedule screen', () 
     'Schedule sheet: + Add task': ['+ Add task'],
     'Schedule sheet: Task; task pane: Task': ['name`'],
     'Task pane: Remove': ['aria-label={`Remove '],
-    'Schedule: Starts in the header line, then Job start date or Clear job start': ['Starts ', 'Job start date', 'Clear job start'],
+    'Schedule: Starts in the header line, then Job start date or Clear job start': ['`Start ${', '<span>Finish {', 'Job start date', 'Clear job start'],
     'Task pane: Follows and Lag in workdays': ['<span>Follows</span>', '<span>Lag in workdays</span>'],
   };
   // Every key above is a catalog entry's app text, so a renamed control cannot pass by matching nothing.

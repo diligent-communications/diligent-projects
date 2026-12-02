@@ -211,7 +211,10 @@ test("Schedule's sheet is the grid at every desktop width and fits under the hel
   const schedule = withoutComments(read('../schedule/schedule.css'));
   assert.match(schedule, /\.estimate-app\.schedule-shell \{\s*max-width: none;\s*\}/, 'the sheet takes the full width, as Estimate');
   const queries = Array.from(schedule.matchAll(/@media ([^{]+)\{/g), ([, query]) => query!.trim());
-  assert.deepEqual([...new Set(queries)].sort(), ['(max-width: 600px)', '(max-width: 600px), (pointer: coarse)', '(min-width: 601px)'], 'only the phone breakpoint and desktop cell alignment');
+  assert.deepEqual([...new Set(queries)].sort(), ['(max-width: 600px)', '(max-width: 600px), (pointer: coarse)', '(min-width: 601px)', 'screen and (min-width: 1000px) and (pointer: fine)'], 'the extra desktop breakpoint is for calendar height');
+  const desktopCalendar = schedule.slice(schedule.indexOf('@media screen and (min-width: 1000px)'), schedule.indexOf('.cal-entry-date'));
+  assert.match(desktopCalendar, /\.app-content:has\(\.schedule-calendar\)/, 'calendar alone uses the shell content height');
+  assert.doesNotMatch(desktopCalendar, /sheet-grid|schedule-table/);
   assert.doesNotMatch(schedule, /\.schedule-table|grid-template-columns: repeat\(4/, 'no table and no card layout');
 
   const { scheduleColumns } = await import('../schedule/schedule-sheet.ts');

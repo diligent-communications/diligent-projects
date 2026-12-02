@@ -853,7 +853,7 @@ export function ScheduleScreen({
       {head(
         <>
           <button type="button" className="button button-plain head-start" aria-label={`Job start: ${schedule.anchorDate ? shortDateLabel(schedule.anchorDate) : 'no date'}. Change`} onClick={() => setJobPane(true)}>
-            {schedule.anchorDate ? `Starts ${shortDateLabel(schedule.anchorDate)}` : 'No start date'}
+            {schedule.anchorDate ? `Start ${shortDateLabel(schedule.anchorDate)}` : 'No start date'}
           </button>
           {summary.projectedFinish ? <span>Finish {shortDateLabel(summary.projectedFinish)}</span> : null}
         </>,
