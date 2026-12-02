@@ -59,14 +59,17 @@ export function RecordSignedForm({ state, dispatch, onClose, onWrite }: {
     ? <span className="field-error" id={id} role="alert">{field.message}</span> : null;
   return (
     <FormDialog title="Record signed" className="record-signed-dialog" pending={pending} onClose={onClose}
-      onSubmit={() => { if (submit === 'Record signed' && canSubmit) onWrite({ type: 'submit' }); }}
+      onSubmit={() => {
+        // Enter submits this form. Only the Record signed button records a signing.
+      }}
       actions={<>
         {lines.map((line) => <p className="dialog-footer" role="status" key={line}>{line}</p>)}
         <div className="record-signed-actions">
           {dismiss && <button type="button" className="button" disabled={pending} onClick={onClose}>{dismiss}</button>}
           {submit === 'Retry' && <button type="button" className="button button-main" disabled={!canSubmit}
             onClick={() => onWrite({ type: 'retry' })}>Retry</button>}
-          {submit === 'Record signed' && <button type="submit" className="button button-main" disabled={!canSubmit}>Record signed</button>}
+          {submit === 'Record signed' && <button type="button" className="button button-main" disabled={!canSubmit}
+            onClick={() => { if (submit === 'Record signed' && canSubmit) onWrite({ type: 'submit' }); }}>Record signed</button>}
         </div>
       </>}>
       <div className="record-signed-body">

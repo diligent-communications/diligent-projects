@@ -61,7 +61,10 @@ export function EstimateUnlockSettings({ jobId, lock, onChange }: {
       <div className="form-rows">
         <SettingsRow id="unlock" title="Unlock estimate" description="Lets an accepted estimate be changed. The reason is kept on record.">
           {!lock.locked ? <span>Unlocked working copy</span> : confirm ? (
-            <form className="settings-unlock" onSubmit={(event) => { event.preventDefault(); void unlock(); }}>
+            <form className="settings-unlock" onSubmit={(event) => {
+              // Enter submits this form. Only the Unlock estimate button unlocks.
+              event.preventDefault();
+            }}>
               <div className="inline-confirm" role="group" aria-label="Unlock estimate?">
                 <input className="form-input" id="estimate-unlock-reason" aria-label="Reason" placeholder="Reason"
                   value={reason} required maxLength={maxUnlockReasonLength} onChange={(event) => setReason(event.target.value)} disabled={busy} />
@@ -70,7 +73,8 @@ export function EstimateUnlockSettings({ jobId, lock, onChange }: {
                   setReason('');
                   setError('');
                 }}>Cancel</button>
-                <button type="submit" className="button" disabled={busy || !reason.trim()}>{busy ? 'Unlocking…' : 'Unlock estimate'}</button>
+                <button type="button" className="button" disabled={busy || !reason.trim()}
+                  onClick={() => { void unlock(); }}>{busy ? 'Unlocking…' : 'Unlock estimate'}</button>
               </div>
             </form>
           ) : <button type="button" className="button" aria-describedby="setting-unlock-description" onClick={() => setConfirm(true)}>Unlock estimate</button>}
