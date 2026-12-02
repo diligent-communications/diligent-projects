@@ -36,13 +36,11 @@ import {
   parseTaskName,
   pickPredecessor,
   resetNativeInput,
-  startScheduleAnchor,
   syncedFieldText,
   unpinEffect,
   type LinkDraft,
   type Parsed,
 } from './sheet-input';
-import { defaultScheduleTemplateId, scheduleTemplates } from './templates';
 import './schedule.css';
 
 type View = 'sheet' | 'calendar';
@@ -602,55 +600,6 @@ function ScheduleUnavailable({ checking, onCheckAgain }: { checking: boolean; on
   );
 }
 
-/** Shown when the job has no schedule yet: choose a template and, optionally, the job start date. */
-function StartSchedule({ onStart }: { onStart?: (templateId: string, anchorDate: IsoDate | null) => void }) {
-  const [templateId, setTemplateId] = useState(defaultScheduleTemplateId);
-  const [anchor, setAnchor] = useState('');
-  const [error, setError] = useState('');
-  const anchorInput = useRef<HTMLInputElement>(null);
-  return (
-    <form
-      className="start-schedule"
-      aria-label="Start schedule"
-      onSubmit={(event) => {
-        event.preventDefault();
-        if (!onStart) return setError('Starting a schedule is not available here.');
-        // A half-typed date reads as empty; badInput tells it apart from no date, so it is never dropped silently.
-        const parsed = startScheduleAnchor(anchor, anchorInput.current?.validity.badInput === true);
-        if (!parsed.ok) {
-          anchorInput.current?.focus();
-          return setError(parsed.message);
-        }
-        setError('');
-        onStart(templateId, parsed.value);
-      }}
-    >
-      <label>
-        <span>Template</span>
-        <select value={templateId} onChange={(event) => setTemplateId(event.target.value)}>
-          {scheduleTemplates.map((candidate) => <option key={candidate.id} value={candidate.id}>{candidate.name}</option>)}
-        </select>
-      </label>
-      <label>
-        <span>Job start (optional)</span>
-        <input
-          ref={anchorInput}
-          type="date"
-          aria-label="Job start date for the new schedule"
-          aria-invalid={error ? true : undefined}
-          value={anchor}
-          onChange={(event) => {
-            setAnchor(event.target.value);
-            setError('');
-          }}
-        />
-      </label>
-      <button type="submit" className="button button-main">Start schedule</button>
-      {error && <p className="field-error" role="alert">{error}</p>}
-    </form>
-  );
-}
-
 const cellLabels: Record<TypedColumn, string> = {
   task: 'name',
   contact: 'contractor',
@@ -686,8 +635,8 @@ export function ScheduleScreen({
   onRefusal?: (error: string) => void;
   /** Apply one edit. It may throw `ScheduleError`; the screen shows the message and nothing changes. */
   onEdit: (edit: ScheduleEdit) => void;
-  /** Start a schedule from a template. */
-  onStart?: (templateId: string, anchorDate: IsoDate | null) => void;
+  /** Open the Start schedule dialog for this known-empty job. */
+  onStart?: (button: HTMLButtonElement) => void;
   today: IsoDate;
   /** Kept for hosts that still pass it; the save state is the status footer's item. */
   saveText?: string;
@@ -747,7 +696,11 @@ export function ScheduleScreen({
       <div className="schedule-app">
         {head(null)}
         {syncPanel}
-        {missing === 'unknown' ? <ScheduleUnavailable checking={checking} onCheckAgain={onCheckAgain} /> : <StartSchedule onStart={onStart} />}
+        {missing === 'unknown' ? <ScheduleUnavailable checking={checking} onCheckAgain={onCheckAgain} /> : onStart && (
+          <div className="start-schedule">
+            <button type="button" className="button button-main" onClick={(event) => onStart(event.currentTarget)}>Start schedule</button>
+          </div>
+        )}
       </div>
     );
   }

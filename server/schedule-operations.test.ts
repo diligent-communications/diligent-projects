@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { ScheduleDocument } from '../src/schedule/model.ts';
+import { sendScheduleStart } from '../src/schedule/sync.ts';
 import { createJobStore } from './job-store.ts';
 import { catalogView, httpStatus, runOperation, type OperationAnswer } from './operations.ts';
 import { scheduleOperations, scheduleStoreFor } from './schedule-operations.ts';
@@ -73,6 +74,42 @@ test('catalog descriptors are JSON-serializable and complete', () => {
   }
   const link = scheduleOperations.find((operation) => operation.name === 'schedule.task.link')!;
   assert.ok(link.input.required.includes('scheduleMode'));
+});
+
+test('the Start schedule dialog route takes the catalog inputs and receives field and identity refusals', async () => {
+  const { run, store, cleanup } = setup();
+  const start = (input: Parameters<typeof sendScheduleStart>[0]) => sendScheduleStart(input, async (url, init) => {
+    assert.equal(url, '/api/operations/schedule.start');
+    const body = JSON.parse(String(init?.body));
+    assert.deepEqual(body, { input, actor: person });
+    const answer = run('schedule.start', body.input, body.actor);
+    return Response.json(answer, { status: scheduleHttpStatus(answer) });
+  });
+  try {
+    const jobId = 'SYN-JOB-1';
+    const input = { jobId, requestId: 'dialog-start', templateId: 'house-build-starter' };
+    const template = await start({ ...input, templateId: 'unknown-template' });
+    assert.equal(template.kind, 'refused');
+    assert.deepEqual([template.code, template.field], ['unknown_template', 'templateId']);
+    const date = await start({ ...input, anchorDate: '2027-02-29' });
+    assert.equal(date.kind, 'refused');
+    assert.equal(date.field, 'anchorDate');
+    const job = await start({ ...input, jobId: 'SYN-JOB-NONE' });
+    assert.equal(job.kind, 'refused');
+    assert.equal(job.code, 'unknown_job');
+    assert.equal(store.read(jobId), null);
+    const created = await start(input);
+    assert.equal(created.kind, 'accepted');
+    assert.equal(created.schedule.anchorDate, null);
+    const implicit = ok(run('schedule.start', { jobId: 'SYN-JOB-2', requestId: 'implicit-template' }));
+    assert.deepEqual(created.schedule, { ...implicit.schedule, jobId });
+    const exists = await start({ ...input, requestId: 'different-start' });
+    assert.equal(exists.kind, 'refused');
+    assert.equal(exists.code, 'schedule_exists');
+    assert.equal(store.read(jobId)?.revision, 1);
+  } finally {
+    cleanup();
+  }
 });
 
 test('start, move a confirmed task, and see it turn tentative with its contractor kept', () => {

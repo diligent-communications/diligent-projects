@@ -15,7 +15,7 @@ import type { IsoDate, ScheduleDocument } from './model';
 import {
   adoptNewerServer,
   editLocal,
-  localFromNewSchedule,
+  localFromServer,
   scheduleDifferences,
   scheduleSaveText,
   type LocalSchedule,
@@ -27,13 +27,18 @@ import { browserScheduleDraftStorage, type ScheduleDraftStorage } from './storag
 import {
   createScheduleSyncController,
   openScheduleDraft,
+  queueScheduleStart,
   readWhenMissing,
+  sendScheduleStart,
   type ScheduleNotice,
   type ScheduleSyncController,
+  type ScheduleStartRequest,
   type ScheduleTransport,
   type ServerReadState,
 } from './sync';
-import { findScheduleTemplate, startFromTemplate } from './templates';
+import { defaultScheduleTemplateId } from './templates';
+import { StartScheduleDialog, type StartScheduleFields } from './StartScheduleDialog';
+import type { StartScheduleOutcome } from './start-schedule-form';
 import { registerDeviceAdapter, withDeviceSubjectLock } from '../offline/device-edits-bridge';
 import { createScheduleDeviceActions } from '../offline/schedule-device-edits';
 
@@ -132,12 +137,15 @@ export function ScheduleWorkspace({
   const knownEmptyRef = useRef(knownEmpty);
   knownEmptyRef.current = knownEmpty;
   const [checking, setChecking] = useState(false);
+  const [startButton, setStartButton] = useState<HTMLButtonElement | null>(null);
+  const startButtonRef = useRef<HTMLButtonElement | null>(null);
+  const [startFields, setStartFields] = useState<StartScheduleFields>({ templateId: defaultScheduleTemplateId, anchor: '' });
 
   const setRecord = useCallback(
-    (next: LocalSchedule) => {
+    (next: LocalSchedule, alreadyPersisted = false) => {
       recordRef.current = next;
       setRecordState(next);
-      persistFailedRef.current = !storage.save(next);
+      persistFailedRef.current = !alreadyPersisted && !storage.save(next);
       setPersistFailed(persistFailedRef.current);
     },
     [storage],
@@ -181,7 +189,7 @@ export function ScheduleWorkspace({
     let reading = false;
     // Nothing on this device and the server state unknown: read it, so a schedule saved elsewhere comes back.
     const missing = async (explicit = false) => {
-      if (reading || recordRef.current) return;
+      if (reading || recordRef.current || startButtonRef.current) return;
       reading = true;
       setChecking(true);
       const outcome = await readWhenMissing(
@@ -228,10 +236,50 @@ export function ScheduleWorkspace({
     setRecord(editLocal(recordRef.current, edit));
   };
 
-  const onStart = (templateId: string, anchorDate: IsoDate | null) => {
-    const template = findScheduleTemplate(templateId);
-    if (!template) return;
-    setRecord(localFromNewSchedule(jobId, startFromTemplate(template, jobId, anchorDate)));
+  const openStart = (button: HTMLButtonElement) => {
+    startButtonRef.current = button;
+    setStartButton(button);
+  };
+  const closeStart = (stopped: boolean) => {
+    const button = startButtonRef.current;
+    startButtonRef.current = null;
+    setStartButton(null);
+    requestAnimationFrame(() => {
+      button?.focus();
+      if (stopped) void checkMissing.current?.();
+    });
+  };
+  const onStart = async (request: ScheduleStartRequest): Promise<StartScheduleOutcome> => {
+    const existsHere = { kind: 'refused', code: 'schedule_exists', message: 'This job already has a schedule on this device.' } as const;
+    if (recordRef.current) return existsHere;
+    let answer;
+    try {
+      answer = await sendScheduleStart(request);
+    } catch {
+      // A reachable API can replay the exact request from the dialog. An unreachable API
+      // hands the create to the device draft so sheet edits can continue offline.
+      if (transport) {
+        try {
+          await transport.read(request.jobId);
+          return { kind: 'no_answer' };
+        } catch {
+          // No readable server copy. Use the known-empty device path below.
+        }
+      }
+      if (recordRef.current) return existsHere;
+      if (active.current && knownEmptyRef.current && storage.durable) {
+        const draft = queueScheduleStart(request);
+        if (storage.save(draft)) {
+          setRecord(draft, true);
+          return { kind: 'queued' };
+        }
+      }
+      return { kind: 'no_answer' };
+    }
+    if (answer.kind === 'accepted' && active.current && !recordRef.current) {
+      setRecord(localFromServer(request.jobId, { revision: answer.revision, document: answer.schedule }));
+    }
+    return answer;
   };
 
   const choices = useMemo(() => createScheduleDeviceActions({
@@ -301,7 +349,7 @@ export function ScheduleWorkspace({
     </>
   );
 
-  return (
+  return (<>
     <ScheduleScreen
       jobId={jobId}
       schedule={record?.document ?? null}
@@ -310,10 +358,11 @@ export function ScheduleWorkspace({
       syncPanel={panel}
       onEdit={onEdit}
       onRefusal={setCellRefusal}
-      onStart={onStart}
+      onStart={openStart}
       missing={record || knownEmpty ? 'none' : 'unknown'}
       checking={checking}
       onCheckAgain={transport ? () => void checkMissing.current?.(true) : undefined}
     />
-  );
+    {startButton && <StartScheduleDialog jobId={jobId} fields={startFields} onFields={setStartFields} start={onStart} onClose={closeStart} />}
+  </>);
 }

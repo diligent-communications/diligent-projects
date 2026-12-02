@@ -10,7 +10,7 @@
 import { createSyncController, type SyncAccess, type SyncController, type SyncControllerOptions, type SyncStep } from '../offline/sync-controller.ts';
 export { retryDelaysMs, type SyncStep, type Timers } from '../offline/sync-controller.ts';
 
-import type { ScheduleDocument } from './model.ts';
+import { documentProblem, type IsoDate, type ScheduleDocument } from './model.ts';
 import {
   adoptNewerServer,
   applySaveAccepted,
@@ -22,13 +22,51 @@ import {
   reconcileAfterUnknown,
   recoverStaleSending,
   localFromServer,
+  localFromNewSchedule,
   sendingLeaseMs,
   type LocalSchedule,
   type ServerSchedule,
 } from './offline-draft.ts';
-import type { LoadedSchedule, ScheduleDraftStorage } from './storage.ts';
+import type { LoadedSchedule, ScheduleDraft, ScheduleDraftStorage } from './storage.ts';
+import { findScheduleTemplate, startFromTemplate } from './templates.ts';
 
 export type ScheduleSaveRequest = { jobId: string; requestId: string; baseRevision: number; schedule: ScheduleDocument };
+export type ScheduleStartRequest = { jobId: string; requestId: string; templateId: string; anchorDate?: IsoDate };
+export type ScheduleStartAnswer =
+  | Extract<ScheduleSaveAnswer, { kind: 'accepted' }>
+  | (Extract<ScheduleSaveAnswer, { kind: 'refused' }> & { field?: 'templateId' | 'anchorDate' });
+
+export async function sendScheduleStart(request: ScheduleStartRequest, fetcher: typeof fetch = fetch): Promise<ScheduleStartAnswer> {
+  const response = await fetcher('/api/operations/schedule.start', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ input: request, actor: { kind: 'person' } }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  const answer = await response.json();
+  if (response.status >= 500 || answer?.operation !== 'schedule.start') throw new Error('The local API did not confirm the start.');
+  if (answer.ok === true && answer.result?.requestId === request.requestId && Number.isSafeInteger(answer.result.revision)
+    && answer.result.revision > 0 && documentProblem(request.jobId, answer.result.schedule) === null) {
+    return { kind: 'accepted', requestId: answer.result.requestId, revision: answer.result.revision, schedule: answer.result.schedule };
+  }
+  if (answer.ok === false && typeof answer.error?.code === 'string' && typeof answer.error.message === 'string') {
+    const { code, message, details } = answer.error;
+    const field = code === 'unknown_template' || details?.field === 'templateId' ? 'templateId'
+      : code === 'invalid_date' || details?.field === 'anchorDate' ? 'anchorDate' : undefined;
+    return { kind: 'refused', code, message, field };
+  }
+  throw new Error('The local API did not confirm the start.');
+}
+
+/** An unanswered start stays ahead of all sheet edits, including after reload. */
+export function queueScheduleStart(request: ScheduleStartRequest): ScheduleDraft {
+  const template = findScheduleTemplate(request.templateId);
+  if (!template) throw new Error('Unknown schedule template.');
+  const document = startFromTemplate(template, request.jobId, request.anchorDate ?? null);
+  const draft = localFromNewSchedule(request.jobId, document, () => request.requestId);
+  // Freeze the queued template copy. editLocal then keeps later edits only in the working document.
+  return { ...draft, pending: { ...draft.pending!, submitted: true, sentOnce: true }, startRequestId: request.requestId, saveState: 'uncertain' };
+}
 
 export type ScheduleSaveAnswer =
   | { kind: 'accepted'; requestId: string; revision: number; schedule: ScheduleDocument }
@@ -46,6 +84,49 @@ export type ScheduleTransport = {
 
 type Access = SyncAccess<LocalSchedule>;
 
+async function syncQueuedStart(
+  access: Access,
+  current: ScheduleDraft,
+  transport: ScheduleTransport,
+  options: { retryScheduled: boolean; newId?: () => string; now?: () => number },
+  start: typeof sendScheduleStart,
+): Promise<SyncStep> {
+  const { requestId, document } = current.pending!;
+  if (current.saveState === 'uncertain') {
+    try {
+      await transport.read(current.jobId);
+    } catch {
+      const latest = access.get();
+      if (latest?.pending?.requestId === requestId && latest.retryScheduled !== options.retryScheduled) {
+        access.set({ ...latest, retryScheduled: options.retryScheduled });
+      }
+      return 'unreachable';
+    }
+    if (access.get()?.pending?.requestId !== requestId) return 'checked';
+  }
+  access.set(markSending(access.get(), options.now?.()));
+  try {
+    // Replay the exact create. Its response identifies the start's revision even if later writes followed.
+    const answer = await start({
+      jobId: current.jobId, requestId, templateId: document.templateId,
+      ...(document.anchorDate === null ? {} : { anchorDate: document.anchorDate }),
+    });
+    const saved = answer.kind === 'refused' && answer.code === 'schedule_exists' ? await transport.read(current.jobId) : null;
+    if (answer.kind === 'refused' && answer.code === 'schedule_exists' && !saved) throw new Error('The saved schedule could not be read.');
+    const latest: ScheduleDraft | null = access.get();
+    if (latest?.startRequestId !== requestId || latest.pending?.requestId !== requestId) return 'sent';
+    const { startRequestId: _, ...record } = latest;
+    if (answer.kind === 'accepted') access.set(applySaveAccepted(record, answer, options.newId));
+    else if (saved) access.set(applySaveConflict(record, requestId, { serverRevision: saved.revision, serverDocument: saved.document }));
+    else access.set(applySaveRefused(record, requestId, answer));
+    return 'sent';
+  } catch {
+    const latest = access.get();
+    if (latest) access.set(applySaveUnknown(latest, requestId, options));
+    return 'unknown';
+  }
+}
+
 /**
  * Run one step. Every state change goes through `set` before the network is touched, so a reload at any point finds
  * the truth on the device (a record left `sending` is recovered as `uncertain`).
@@ -56,9 +137,13 @@ type Access = SyncAccess<LocalSchedule>;
 export async function syncScheduleOnce(
   access: Access,
   transport: ScheduleTransport,
-  options: { retryScheduled: boolean; newId?: () => string; now?: () => number },
+  options: { retryScheduled: boolean; newId?: () => string; now?: () => number; start?: typeof sendScheduleStart },
 ): Promise<SyncStep> {
-  const current = access.get();
+  const current: ScheduleDraft = access.get();
+  if (current.startRequestId && current.pending?.requestId === current.startRequestId
+    && (current.saveState === 'local' || current.saveState === 'uncertain')) {
+    return syncQueuedStart(access, current, transport, options, options.start ?? sendScheduleStart);
+  }
   if (current.saveState === 'uncertain') {
     let server: ServerSchedule;
     try {
