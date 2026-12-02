@@ -175,11 +175,14 @@ test('Documents rows show unloaded, loaded and sample summaries without wording 
   const html = renderToStaticMarkup(createElement(DocumentsRows, { initial: {
     revision: 1, waiverOnEveryDraw: true, papers: {
       'waiver.conditional_progress': loaded, 'waiver.conditional_final': plate,
-      'waiver.unconditional_progress': { ...loaded, sample: true }, 'contract.terms': plate, 'draw.authorization': plate,
-      'change_order.authorization': plate,
+      'waiver.unconditional_progress': { ...loaded, sample: true }, 'contract.terms': plate,
+      'contract.defect_notice': loaded, 'contract.customer_notice': { ...loaded, sample: true },
+      'draw.authorization': plate, 'change_order.authorization': plate,
     }, lists: { 'proposal.exclusions': { ...facts, rowCount: 0 } },
   }, reload: () => undefined, render: (rows) => Object.values(rows) }));
   assert.match(html, /aria-label="View Contract terms"[^>]*>View<\/button>/);
+  assert.match(html, /Construction defect notice.*Loaded 11\/30\/2026\.<\/[^>]+>.*aria-label="View Construction defect notice"/);
+  assert.match(html, /Notice to Customer.*Sample wording\. Cannot be issued\.<\/[^>]+>.*aria-label="View Notice to Customer"/);
   assert.match(html, /Draw authorization.*Not loaded\.<\/[^>]+>.*aria-label="View Draw authorization"/);
   assert.match(html, /Change order authorization.*Not loaded\.<\/[^>]+>.*aria-label="View Change order authorization"/);
   assert.match(html, /aria-label="View Standard exclusions"[^>]*>View<\/button>/);
