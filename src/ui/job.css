@@ -101,6 +101,7 @@
   }
 
   .form-page.job-page .form-input {
+    width: calc(100% - 1rem);
     max-width: 28rem;
   }
 }

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { applyDrawCommand, type CommandContext, type DrawCommand } from './commands.ts';
 import { grownColumns } from '../grid/layout.ts';
-import { costPlusDrawColumns, drawColumns, drawLineTotals, drawNarrow, drawSheetRows, lineIdOfKey, lineKey, lineLimitCell, statusWord } from './draws-sheet.ts';
+import { columnsAtWidth, costPlusDrawColumns, drawColumns, drawLineTotals, drawNarrow, drawSheetRows, lineIdOfKey, lineKey, lineLimitCell, statusWord } from './draws-sheet.ts';
 import { drawHelperRows, drawTotals } from './engine.ts';
 import { syntheticDrawBook } from './fixtures.ts';
 import type { DrawBook } from './model.ts';
@@ -49,6 +49,23 @@ test('Draws sheet: nine columns, the helper columns last, nothing sorts, This Dr
   assert.ok(drawColumns.reduce((sum, column) => sum + column.width, 0) <= 751);
   // With 4 px of padding a side, the totals' $9,999,999.99 in semibold (89 px) fits Approved, Prior, This Draw and Left.
   for (const key of ['approved', 'prior', 'thisDraw', 'left']) assert.ok(drawColumns.find((column) => column.key === key)!.width >= 89 + 9, key);
+});
+
+test('Item grows only at 1000 px and wider', () => {
+  const itemWidth = (columns: readonly { key: string; width: number }[]) => columns.find((column) => column.key === 'item')?.width;
+  for (const width of [360, 600, 999]) {
+    const fixed = columnsAtWidth(drawColumns, width);
+    const plus = columnsAtWidth(costPlusDrawColumns, width);
+    assert.equal(fixed.find((column) => column.key === 'item')?.grow, false, `${width} px fixed-price does not grow`);
+    assert.equal(plus.find((column) => column.key === 'item')?.grow, false, `${width} px Cost-Plus does not grow`);
+    assert.equal(itemWidth(grownColumns(fixed, 1360)), 104, `${width} px fixed-price Item stays declared`);
+    assert.equal(itemWidth(grownColumns(plus, 1360)), 152, `${width} px Cost-Plus Item stays declared`);
+  }
+  for (const width of [1000, 1280, 1920]) {
+    assert.equal(columnsAtWidth(drawColumns, width).find((column) => column.key === 'item')?.grow, true, `${width} px Item grows`);
+    assert.equal(itemWidth(grownColumns(columnsAtWidth(drawColumns, width), 1360)), 712, `${width} px fixed-price Item grows`);
+    assert.equal(itemWidth(grownColumns(columnsAtWidth(costPlusDrawColumns, width), 1360)), 760, `${width} px Cost-Plus Item grows`);
+  }
 });
 
 test('Draws columns grow Item and only Item', () => {

@@ -18,6 +18,18 @@ import { groupLinesForPacket } from './packet.ts';
  * target" (71 px). Item gives the most and is the one column that grows into spare room; a long name ends in an
  * ellipsis and the row's other cells stay whole.
  */
+/** Item grows into spare room from this window width. Below it the declared widths stay, including on a phone. */
+export const ITEM_GROWS_FROM = 1000;
+
+/**
+ * The columns the sheet uses at this window width. Item keeps `grow` only at {@link ITEM_GROWS_FROM} and wider;
+ * below that the flag is left off, so the grid's wide-screen growth does not change the column.
+ */
+export function columnsAtWidth<T extends SheetColumn>(columns: readonly T[], windowWidth: number): readonly T[] {
+  if (windowWidth >= ITEM_GROWS_FROM) return columns;
+  return columns.map((column) => (column.grow ? { ...column, grow: false } : column));
+}
+
 export const drawColumns: SheetColumn[] = [
   { key: 'item', title: 'Item', type: 'text', width: 104, sortable: false, pin: 'left', grow: true },
   { key: 'approved', title: 'Approved', type: 'cents', width: 98, sortable: false },

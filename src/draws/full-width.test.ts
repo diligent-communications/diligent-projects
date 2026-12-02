@@ -22,6 +22,7 @@ test('the Job page uses two columns from 1000 px and one column below that', () 
   assert.match(block, /\.form-page\.job-page \{[^}]*grid-template-columns:\s*minmax\(0, 1fr\) minmax\(0, 1fr\);/);
   assert.match(block, /\.form-page\.job-page \{[^}]*column-gap:\s*32px;/);
   assert.match(block, /\.form-page\.job-page > section \+ section \{[^}]*margin-top:\s*0;/);
+  assert.match(block, /\.form-page\.job-page \.form-input \{[^}]*width:\s*calc\(100% - 1rem\);/);
   assert.match(block, /\.form-page\.job-page \.form-input \{[^}]*max-width:\s*28rem;/);
   assert.doesNotMatch(job.slice(0, job.indexOf('@media (min-width: 1000px)')), /\.job-page \{[^}]*grid-template-columns:/, 'below 1000 px the Job page stays one column');
 });
