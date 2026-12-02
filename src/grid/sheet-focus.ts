@@ -1,4 +1,4 @@
-import { heldEditorKey, replayEditorKey, type EditorKey } from './editor-key.ts';
+import { heldEditorKey, isEditorMove, replayEditorKey, type EditorKey } from './editor-key.ts';
 
 /** Keep the focused editor and its keys while the grid moves its DOM nodes. */
 export function holdSheetFocus(root: HTMLElement, box: HTMLElement) {
@@ -9,16 +9,19 @@ export function holdSheetFocus(root: HTMLElement, box: HTMLElement) {
   const end = input?.selectionEnd;
   const direction = input?.selectionDirection;
   let held = true;
+  let moveHeld = false;
   const keys: EditorKey[] = [];
 
   const isFocusGap = (target: Element | null) => !target || target === doc.body
     || (target.classList.contains('tabulator-cell') && target.contains(box));
   const onKeyDown = (event: KeyboardEvent) => {
     const target = doc.activeElement;
-    if (!input?.matches('[data-cell-input]') || target === box || !isFocusGap(target) || event.target !== target) return;
+    if (moveHeld || !input?.matches('[data-cell-input]') || target === box || !isFocusGap(target) || event.target !== target) return;
     const key = heldEditorKey(event);
     if (!key) return;
     keys.push(key);
+    // A commit can keep focus on this editor until its response arrives. Stop collecting keys for it at the move.
+    moveHeld = isEditorMove(key.key);
     event.preventDefault();
     event.stopPropagation();
   };

@@ -4,7 +4,7 @@ export type EditorKey = Pick<KeyboardEvent, 'key' | 'code' | 'location' | 'shift
 
 const caretKeys = new Set(['ArrowLeft', 'ArrowRight', 'Home', 'End']);
 const editKeys = new Set(['Backspace', 'Delete']);
-const sheetKeys = new Set(['Enter', 'ArrowUp', 'ArrowDown']);
+export const isEditorMove = (key: string) => key === 'Enter' || key === 'ArrowUp' || key === 'ArrowDown';
 const printable = (key: string) => [...key].length === 1;
 
 /** Capture the keys the editor can use while it is displaced. Global shortcuts keep their normal targets. */
@@ -12,7 +12,7 @@ export function heldEditorKey(event: KeyboardEvent): EditorKey | null {
   const { key, code, location, shiftKey, repeat } = event;
   if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey
     || (key === 'Enter' && repeat)
-    || !(printable(key) || caretKeys.has(key) || editKeys.has(key) || sheetKeys.has(key))) return null;
+    || !(printable(key) || caretKeys.has(key) || editKeys.has(key) || isEditorMove(key))) return null;
   return { key, code, location, shiftKey, repeat };
 }
 
@@ -55,6 +55,8 @@ export function replayEditorKey(input: HTMLInputElement, view: Window & typeof g
   const data = inserting ? key : null;
   if (!input.dispatchEvent(new view.InputEvent('beforeinput', { inputType, data, bubbles: true, cancelable: true }))
     || input.ownerDocument.activeElement !== input) return;
+  // setRangeText skips the native length check. Keep the same input and change handlers as live typing.
+  if (data !== null && input.maxLength >= 0 && value.length - (end - start) + data.length > input.maxLength) return;
   // A following Enter must see the new draft in the screen as well as in the input.
   flushSync(() => {
     input.setRangeText(data ?? '', start, end, 'end');

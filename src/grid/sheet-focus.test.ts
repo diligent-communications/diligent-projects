@@ -21,6 +21,7 @@ function redrawFixture(value = '123', selection: readonly [number, number] = [1,
   class Input extends EventTarget {
     ownerDocument = doc;
     isConnected = true;
+    maxLength = -1;
     value = value;
     selectionStart = selection[0];
     selectionEnd = selection[1];
@@ -78,6 +79,60 @@ test('typing 25 across a pending render commits the whole amount on one Enter', 
   assert.deepEqual(commits, ['25']);
 });
 
+test('the first move ends replay while a draw amount commit is pending', async () => {
+  const moves = [
+    { key: 'Enter', shift: false },
+    { key: 'Enter', shift: true },
+    { key: 'ArrowUp', shift: false },
+    { key: 'ArrowDown', shift: false },
+  ];
+  for (const move of moves) {
+    const { box, body, doc, focus, pressOnBody } = redrawFixture('', [0, 0]);
+    const next = new EventTarget();
+    const amounts: number[] = [];
+    const movesReceived: typeof moves = [];
+    let moveCount = 0;
+    let draft = box.value;
+    let settle!: () => void;
+    const response = new Promise<void>((resolve) => { settle = resolve; });
+    box.addEventListener('input', () => { draft = box.value; });
+    box.addEventListener('keydown', (event) => {
+      const { key, shiftKey } = event as KeyEvent;
+      if (key !== 'Enter' && key !== 'ArrowUp' && key !== 'ArrowDown') return;
+      movesReceived.push({ key, shift: shiftKey });
+      const submitted = draft;
+      amounts.push(Number(submitted) * 100);
+      void response.then(() => {
+        if (draft !== submitted) return;
+        moveCount++;
+        doc.activeElement = next as unknown as typeof body;
+      });
+    });
+    next.addEventListener('keydown', () => assert.fail('a buffered key reached the next editor'));
+
+    doc.activeElement = body;
+    box.isConnected = false;
+    pressOnBody('3');
+    pressOnBody('0');
+    pressOnBody(move.key, move.shift);
+    pressOnBody('4');
+    pressOnBody('0');
+    pressOnBody('Enter');
+    assert.deepEqual(amounts, []);
+
+    box.isConnected = true;
+    focus.restore();
+    assert.equal(doc.activeElement, box);
+    assert.equal(draft, '30');
+    settle();
+    await response;
+    assert.deepEqual(amounts, [3000]);
+    assert.deepEqual(movesReceived, [move]);
+    assert.equal(moveCount, 1);
+    assert.equal(doc.activeElement, next);
+  }
+});
+
 test('one Enter on the body during an unfinished render reaches the restored editor', async () => {
   for (const shift of [false, true]) {
     const { box, body, doc, focus, pressOnBody } = redrawFixture();
@@ -103,6 +158,19 @@ test('one Enter on the body during an unfinished render reaches the restored edi
     assert.deepEqual([box.selectionStart, box.selectionEnd], [1, 3]);
     assert.equal(pressOnBody('Enter'), false, 'the render no longer listens for keys');
   }
+});
+
+test('replayed insertion respects the editor length limit and its input handler', () => {
+  const { box, body, doc, focus, pressOnBody } = redrawFixture('12', [1, 2]);
+  box.maxLength = 2;
+  const drafts: string[] = [];
+  box.addEventListener('input', () => { drafts.push(box.value); });
+  doc.activeElement = body;
+  pressOnBody('5');
+  pressOnBody('9');
+  focus.restore();
+  assert.equal(box.value, '15');
+  assert.deepEqual(drafts, ['15']);
 });
 
 test('a pointer action during redraw cancels delivery to the old editor', () => {
@@ -133,9 +201,10 @@ test('caret and editing keys replay in order and a move cannot send later keys t
   });
   other.addEventListener('keydown', () => assert.fail('a buffered key reached the next editor'));
   doc.activeElement = body;
-  for (const key of ['Home', 'Delete', 'End', 'Backspace', '5', 'Enter', '9']) {
+  for (const key of ['Home', 'Delete', 'End', 'Backspace', '5', 'Enter']) {
     assert.equal(pressOnBody(key), true);
   }
+  assert.equal(pressOnBody('9'), false);
   focus.restore();
   assert.equal(box.value, '25');
   assert.deepEqual(received, ['Home', 'Delete', 'End', 'Backspace', '5', 'Enter']);
