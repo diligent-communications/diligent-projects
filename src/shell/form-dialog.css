@@ -3,7 +3,7 @@
 
 .accept-dialog.form-dialog {
   --dialog-padding: var(--base-size-20);
-  --dialog-field-height: var(--base-size-28);
+  --dialog-field-height: var(--control-small-size);
   padding: var(--dialog-padding);
   width: min(480px, calc(100vw - var(--base-size-32)));
   max-width: min(480px, calc(100vw - var(--base-size-32)));
