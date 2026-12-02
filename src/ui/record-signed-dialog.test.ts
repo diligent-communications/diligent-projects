@@ -155,8 +155,9 @@ test('a changed acceptance is shown and not written, then the next decision uses
   const first = await dialog.submitRecordSigned({ shown: opened, draft, requestId: 'req-1', fetcher });
   assert.equal(first.kind, 'review');
   if (first.kind !== 'review') return;
-  // Changed assertion: the footer now says the paper was refreshed, and the write is held until the paper shows revision 9 and digest-b.
-  assert.equal(first.footer, 'The accepted estimate changed. The contract below was refreshed.');
+  // Changed assertion: a move found before the write is not described as a refreshed contract.
+  assert.equal(first.footer, '');
+  assert.equal(first.refusal, null);
   assert.equal(first.standing.revision, 10);
   assert.equal(first.standing.data.acceptedRevision, 9);
   assert.equal(first.amountCents, 250_000);
@@ -269,129 +270,162 @@ test('an empty or oversized copy is refused on the file field and the local API 
   assert.equal(calls.some((call) => call.url.endsWith('contract.record_signed')), false);
 });
 
-test('Record signed stays held while the paper and the acceptance differ, and is released when they match', async () => {
-  const dialog = await vite.ssrLoadModule('/src/ui/RecordSignedDialog.tsx') as Dialog;
-  const file = new File(['signed'], 'signed.pdf', { type: 'application/pdf' });
-  const draft = { signedBy: 'Synthetic Customer', signedOn: '2020-02-29', file };
-  const opened = standing();
-  const moved = standing(10, 9, 'not_signed', 'digest-b');
-  const oldPaper = { acceptedRevision: 8, packetDigest: 'digest-a' };
-  const newPaper = { acceptedRevision: 9, packetDigest: 'digest-b' };
-  let reads = 0;
-  let writes = 0;
-  const { calls, fetcher } = callsOf(async (input) => {
-    const url = String(input);
-    if (url.endsWith('/api/operations/contract.read')) {
-      reads += 1;
-      return Response.json({ ok: true, result: reads === 1 ? opened : moved });
-    }
-    if (url.endsWith('/api/operations/estimate.lock_status')) {
-      return Response.json({ ok: true, result: { packet: { revision: 9, contractorChargeCents: 250_000 } } });
-    }
-    if (url.endsWith('/api/operations/contract.record_signed')) {
-      writes += 1;
-      return writes === 1 ? refused('estimate_revision_changed') : saved();
-    }
-    throw new Error(`unexpected ${url}`);
+function filled(dialog: Dialog, shown: ContractStanding, file: File) {
+  return dialog.editRecordSignedDraft(dialog.openRecordSignedState(shown, 'req-1'), {
+    signedBy: 'Synthetic Customer', signedOn: '2020-02-29', file,
   });
-  const base = {
-    shown: opened, draft, requestId: 'req-1', amountCents: 125_000, pending: false, retry: 'none' as const,
-    attempt: null, refusal: null, footer: '', field: null,
-  };
-  const first = await dialog.recordSignedSave(base, oldPaper, fetcher);
-  assert.equal(first.kind, 'review');
-  if (first.kind !== 'review') return;
-  assert.equal(first.footer, dialog.acceptanceChangedCopy);
-  const kept = dialog.applyRecordSave(base, first);
-  assert.equal(kept.draft.signedBy, 'Synthetic Customer');
-  assert.equal(kept.draft.signedOn, '2020-02-29');
-  assert.equal(kept.draft.file, file);
-  assert.equal(kept.shown.data.acceptedRevision, 9);
-  assert.equal(kept.shown.data.packetDigest, 'digest-b');
-  assert.equal(dialog.recordSignedSaveAllowed(false, draft.signedBy, draft.signedOn, 'none', false), false);
-  const held = await dialog.recordSignedSave(kept, oldPaper, fetcher);
-  assert.equal(held.kind, 'ignored');
-  assert.equal(calls.filter((call) => call.url.endsWith('contract.record_signed')).length, 1);
-  const heldHtml = renderToStaticMarkup(createElement(dialog.RecordSignedForm, {
-    ...kept, paperMatches: false, onDraft: () => undefined, onClose: () => undefined, onSubmit: () => undefined,
-  }));
-  assert.match(heldHtml, /The accepted estimate changed\. The contract below was refreshed\./);
-  assert.match(heldHtml, /<button type="submit"[^>]*disabled[^>]*>Record signed<\/button>/);
-  assert.equal(dialog.recordSignedPaperMatches(kept.shown, newPaper), true);
-  assert.equal(dialog.recordSignedSaveAllowed(false, draft.signedBy, draft.signedOn, 'none', true), true);
-  const releasedHtml = renderToStaticMarkup(createElement(dialog.RecordSignedForm, {
-    ...kept, paperMatches: true, onDraft: () => undefined, onClose: () => undefined, onSubmit: () => undefined,
-  }));
-  assert.match(releasedHtml, /<button type="submit"(?![^>]*disabled)[^>]*>Record signed<\/button>/);
-  const released = await dialog.recordSignedSave(kept, newPaper, fetcher);
-  assert.equal(released.kind, 'saved');
-  const input = calls.filter((call) => call.url.endsWith('contract.record_signed')).at(-1)?.body?.input;
-  assert.equal(input?.baseRevision, 10);
-  assert.equal(input?.estimateRevision, 9);
-  assert.equal(input?.requestId, 'req-1');
-});
+}
 
-test('a failed re-read keeps the refusal and the amount, and Retry reads again without signing', async () => {
+function formHtml(dialog: Dialog, state: { shown: ContractStanding; amountCents: number | null | undefined; draft: { signedBy: string; signedOn: string; file?: File }; pending: boolean; retry: 'none' | 'reread' | 'resend'; footer: string; field: { name: 'signedBy' | 'signedOn' | 'file'; message: string } | null; refusal: string | null; apiLost?: boolean; standingUnread?: boolean }, paper: { acceptedRevision: number | null; packetDigest: string | null } | null) {
+  return renderToStaticMarkup(createElement(dialog.RecordSignedForm, {
+    ...state, paper, onDraft: () => undefined, onClose: () => undefined, onSubmit: () => undefined,
+  }));
+}
+
+test('Check again covers a moved paper before submit and a stale write whose paper never loads', async () => {
   const dialog = await vite.ssrLoadModule('/src/ui/RecordSignedDialog.tsx') as Dialog;
   const file = new File(['signed'], 'signed.pdf', { type: 'application/pdf' });
-  const draft = { signedBy: 'Synthetic Customer', signedOn: '2020-02-29', file };
   const opened = standing();
   const moved = standing(10, 9, 'not_signed', 'digest-b');
-  const paper = { acceptedRevision: 8, packetDigest: 'digest-a' };
+  const paperA = { acceptedRevision: 8, packetDigest: 'digest-a' };
+  const paperB = { acceptedRevision: 9, packetDigest: 'digest-b' };
+  const draftOf = (state: { draft: { signedBy: string; signedOn: string; file?: File } }) => {
+    assert.equal(state.draft.signedBy, 'Synthetic Customer');
+    assert.equal(state.draft.signedOn, '2020-02-29');
+    assert.equal(state.draft.file, file);
+  };
+
   let reads = 0;
-  const { calls, fetcher } = callsOf(async (input) => {
+  const beforeSubmit = callsOf(async (input) => {
     const url = String(input);
     if (url.endsWith('/api/operations/contract.read')) {
       reads += 1;
-      if (reads === 1) return Response.json({ ok: true, result: opened });
-      if (reads === 2 || reads === 3) throw new Error('lost answer');
       return Response.json({ ok: true, result: moved });
     }
     if (url.endsWith('/api/operations/estimate.lock_status')) {
       return Response.json({ ok: true, result: { packet: { revision: 9, contractorChargeCents: 250_000 } } });
     }
-    if (url.endsWith('/api/operations/contract.record_signed')) return refused('estimate_revision_changed');
+    if (url.endsWith('/api/operations/contract.record_signed')) return saved();
     throw new Error(`unexpected ${url}`);
   });
-  const base = {
-    shown: opened, draft, requestId: 'req-1', amountCents: 125_000, pending: false, retry: 'none' as const,
-    attempt: null, refusal: null, footer: '', field: null,
-  };
-  const first = await dialog.recordSignedSave(base, paper, fetcher);
-  assert.equal(first.kind, 'refresh_unconfirmed');
-  if (first.kind !== 'refresh_unconfirmed') return;
-  assert.equal(first.refusal, 'The saved estimate changed. Reload it before accepting.');
-  assert.equal(first.footer, 'The local API did not answer. Nothing was confirmed as saved.');
-  const kept = dialog.applyRecordSave(base, first);
-  assert.equal(kept.retry, 'refresh');
-  assert.equal(kept.shown, opened);
+  const focused = { ...filled(dialog, opened, file), amountCents: 125_000 };
+  assert.equal(dialog.recordSignedAction(focused, paperA).kind, 'record');
+  const waiting = dialog.recordSignedAction(focused, paperB);
+  assert.equal(waiting.kind, 'check');
+  if (waiting.kind === 'check') assert.equal(waiting.line, dialog.recordSignedWaitingCopy);
+  const waitingHtml = formHtml(dialog, focused, paperB);
+  assert.match(waitingHtml, />Check again<\/button>/);
+  assert.doesNotMatch(waitingHtml, />Record signed<\/button>/);
+  assert.doesNotMatch(waitingHtml, /refreshed/);
+  draftOf(focused);
+  const checked = await dialog.checkRecordSignedAgain(focused, async () => true, beforeSubmit.fetcher);
+  draftOf(checked);
+  assert.equal(checked.shown.data.acceptedRevision, 9);
+  assert.equal(checked.shown.data.packetDigest, 'digest-b');
+  assert.equal(checked.amountCents, 250_000);
+  assert.equal(beforeSubmit.calls.some((call) => call.url.endsWith('contract.record_signed')), false);
+  assert.equal(dialog.recordSignedAction(checked, paperA).kind, 'check');
+  assert.equal(dialog.recordSignedAction(checked, paperB).kind, 'record');
+  const releasedHtml = formHtml(dialog, checked, paperB);
+  assert.match(releasedHtml, /<button type="submit"(?![^>]*disabled)[^>]*>Record signed<\/button>/);
+  assert.doesNotMatch(releasedHtml, /Check again/);
+  const written = await dialog.recordSignedSave(checked, paperB, beforeSubmit.fetcher);
+  assert.equal(written.kind, 'saved');
+  const signed = beforeSubmit.calls.find((call) => call.url.endsWith('contract.record_signed'))?.body?.input;
+  assert.equal(signed?.estimateRevision, 9);
+  assert.equal(signed?.baseRevision, 10);
+
+  let staleReads = 0;
+  let staleWrites = 0;
+  const stale = callsOf(async (input) => {
+    const url = String(input);
+    if (url.endsWith('/api/operations/contract.read')) {
+      staleReads += 1;
+      if (staleReads === 1) return Response.json({ ok: true, result: opened });
+      if (staleReads === 2) throw new Error('lost answer');
+      if (staleReads === 3) throw new Error('lost answer');
+      return Response.json({ ok: true, result: moved });
+    }
+    if (url.endsWith('/api/operations/estimate.lock_status')) {
+      if (staleReads < 4) throw new Error('lost answer');
+      return Response.json({ ok: true, result: { packet: { revision: 9, contractorChargeCents: 250_000 } } });
+    }
+    if (url.endsWith('/api/operations/contract.record_signed')) {
+      staleWrites += 1;
+      return staleWrites === 1 ? refused('estimate_revision_changed') : saved();
+    }
+    throw new Error(`unexpected ${url}`);
+  });
+  const ready = { ...filled(dialog, opened, file), amountCents: 125_000 };
+  const lostRead = await dialog.recordSignedSave(ready, paperA, stale.fetcher);
+  assert.equal(lostRead.kind, 'review');
+  if (lostRead.kind !== 'review') return;
+  assert.equal(lostRead.refusal, 'The saved estimate changed. Reload it before accepting.');
+  assert.equal(lostRead.apiLost, true);
+  const kept = dialog.applyRecordSave(ready, lostRead);
+  draftOf(kept);
+  // Changed assertion: a failed re-read keeps the opened acceptance by value. The transport returns a parsed copy.
+  assert.deepEqual(kept.shown, opened);
   assert.equal(kept.amountCents, 125_000);
-  assert.equal(kept.draft.file, file);
   assert.equal(dialog.acceptanceLine(kept.shown.data.acceptedRevision, kept.amountCents), 'Accepted revision 8 · $1,250.00');
-  const html = renderToStaticMarkup(createElement(dialog.RecordSignedForm, {
-    ...kept, paperMatches: false, onDraft: () => undefined, onClose: () => undefined, onSubmit: () => undefined,
-  }));
-  assert.match(html, /The saved estimate changed\. Reload it before accepting\./);
-  assert.match(html, /The local API did not answer\. Nothing was confirmed as saved\./);
-  assert.match(html, />Retry<\/button>/);
-  assert.doesNotMatch(html, />Record signed<\/button>/);
-  const again = await dialog.recordSignedSave(kept, paper, fetcher);
-  assert.equal(again.kind, 'refresh_unconfirmed');
-  const still = dialog.applyRecordSave(kept, again);
-  assert.equal(still.amountCents, 125_000);
-  assert.equal(still.shown, opened);
-  assert.match(still.footer, /The saved estimate changed\. Reload it before accepting\./);
-  assert.match(still.footer, /The local API did not answer\. Nothing was confirmed as saved\./);
-  assert.equal(still.retry, 'refresh');
-  const recovered = await dialog.recordSignedSave(still, paper, fetcher);
-  assert.equal(recovered.kind, 'review');
-  if (recovered.kind !== 'review') return;
-  const refreshed = dialog.applyRecordSave(still, recovered);
-  assert.equal(refreshed.retry, 'none');
-  assert.equal(refreshed.amountCents, 250_000);
-  const blocked = await dialog.recordSignedSave(refreshed, paper, fetcher);
-  assert.equal(blocked.kind, 'ignored');
-  assert.equal(calls.filter((call) => call.url.endsWith('contract.record_signed')).length, 1);
+  const lostHtml = formHtml(dialog, kept, paperA);
+  assert.match(lostHtml, /The saved estimate changed\. Reload it before accepting\./);
+  assert.match(lostHtml, /The local API did not answer\. Nothing was confirmed as saved\./);
+  assert.match(lostHtml, />Check again<\/button>/);
+  assert.doesNotMatch(lostHtml, />Record signed<\/button>|refreshed/);
+  const stillLost = await dialog.checkRecordSignedAgain(kept, async () => false, stale.fetcher);
+  draftOf(stillLost);
+  // Changed assertion: Check again that gets no answer keeps that same opened acceptance.
+  assert.deepEqual(stillLost.shown, opened);
+  assert.equal(stillLost.amountCents, 125_000);
+  assert.equal(stillLost.apiLost, true);
+  assert.equal(stillLost.refusal, kept.refusal);
+  assert.equal(dialog.recordSignedAction(stillLost, paperA).kind, 'check');
+  const recovered = await dialog.checkRecordSignedAgain(stillLost, async () => false, stale.fetcher);
+  draftOf(recovered);
+  assert.equal(recovered.shown.data.acceptedRevision, 9);
+  assert.equal(recovered.refusal, 'The saved estimate changed. Reload it before accepting.');
+  assert.equal(recovered.apiLost, true);
+  assert.doesNotMatch(formHtml(dialog, recovered, null), /refreshed/);
+  assert.match(formHtml(dialog, recovered, null), />Check again<\/button>/);
+  const matched = { ...recovered, apiLost: false };
+  assert.equal(dialog.recordSignedAction(matched, paperB).kind, 'record');
+  assert.match(formHtml(dialog, matched, paperB), /The saved estimate changed\. Reload it before accepting\./);
+  const finished = await dialog.recordSignedSave(matched, paperB, stale.fetcher);
+  assert.equal(finished.kind, 'saved');
+  assert.equal(stale.calls.filter((call) => call.url.endsWith('contract.record_signed')).length, 2);
+});
+
+test('every mismatch offers Check again and keeps the typed name, date and file', async () => {
+  const dialog = await vite.ssrLoadModule('/src/ui/RecordSignedDialog.tsx') as Dialog;
+  const file = new File(['signed'], 'signed.pdf', { type: 'application/pdf' });
+  const opened = standing();
+  const base = { ...filled(dialog, opened, file), amountCents: 125_000, refusal: 'The saved estimate changed. Reload it before accepting.' };
+  const papers: ({ acceptedRevision: number | null; packetDigest: string | null } | null)[] = [
+    null,
+    { acceptedRevision: 8, packetDigest: 'digest-b' },
+    { acceptedRevision: 9, packetDigest: 'digest-a' },
+    { acceptedRevision: 8, packetDigest: 'digest-a' },
+  ];
+  for (const paper of papers) {
+    for (const apiLost of [false, true]) {
+      for (const standingUnread of [false, true]) {
+      const matches = paper?.acceptedRevision === 8 && paper.packetDigest === 'digest-a';
+      if (matches && !apiLost && !standingUnread) continue;
+      const state = { ...base, apiLost, standingUnread };
+      const action = dialog.recordSignedAction(state, paper);
+      assert.equal(action.kind, 'check');
+      const html = formHtml(dialog, state, paper);
+      assert.match(html, />Check again<\/button>/);
+      assert.match(html, /value="Synthetic Customer"/);
+      assert.match(html, /value="2020-02-29"/);
+      assert.match(html, /signed\.pdf/);
+      assert.match(html, /The saved estimate changed\. Reload it before accepting\./);
+      assert.doesNotMatch(html, />Record signed<\/button>|refreshed/);
+      assert.equal(state.draft.file, file);
+      }
+    }
+  }
 });
 
 test('Clear signed copy removes a refused file and keeps the name and date', async () => {

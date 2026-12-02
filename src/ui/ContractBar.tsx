@@ -43,7 +43,7 @@ export function activeContractConfirmation(confirm: Confirmation | null, current
 
 export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, paper, onRefreshPaper }: {
   jobId: string; refreshKey: number; locked: boolean | null; acceptedRevision: number | null;
-  paper: ShownPaper | null; onRefreshPaper: () => void;
+  paper: ShownPaper | null; onRefreshPaper: () => Promise<boolean>;
 }) {
   const [read, setRead] = useState<{ key: number; standing: ContractStanding | null } | null>(null);
   const [reload, setReload] = useState(0);
