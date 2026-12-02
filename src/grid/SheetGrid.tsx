@@ -21,7 +21,8 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { SheetKeysContext, type SheetKeys } from './cells.tsx';
 import { moveTarget } from './keys.ts';
-import { defaultView, grownColumns, layoutStore, roomForGrowth, type KeyValueStore, type LayoutMode, type NarrowShape, type SheetColumn } from './layout.ts';
+import { defaultView, deviceStorage, grownColumns, layoutStore, roomForGrowth, type LayoutMode, type NarrowShape, type SheetColumn } from './layout.ts';
+import { watchSheetPresentation } from './sheet-presentation.ts';
 
 export type { SheetColumn } from './layout.ts';
 
@@ -81,14 +82,6 @@ export function redrawSignature(rows: readonly Pick<SheetRow, 'key' | 'className
 
 function screenMode(): LayoutMode {
   return typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia(NARROW).matches ? 'narrow' : 'wide';
-}
-
-function deviceStorage(): KeyValueStore | null {
-  try {
-    return window.localStorage;
-  } catch {
-    return null;
-  }
 }
 
 /** The grid's script, once the deferred files have run; false when it has not appeared by the deadline. */
@@ -284,9 +277,20 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
     return () => observer.disconnect();
   }, []);
   const sized = mode === 'wide' && room > 0 ? grownColumns(columns, room) : columns;
-  const sizedRef = useRef(sized);
-  sizedRef.current = sized;
-  const shape = useMemo(() => JSON.stringify(sized.map((column) => [column.key, column.title, column.type, column.width, column.sortable ?? true])), [sized]);
+  const lastSizing = useRef<{ table: string; room: number; mode: LayoutMode; declared: readonly SheetColumn[]; sized: readonly SheetColumn[] } | null>(null);
+  const sizing = useRef({ declared: columns, sized, narrow, room });
+  sizing.current = { declared: columns, sized, narrow, room };
+  const shape = JSON.stringify([narrow.main, narrow.side, narrow.sideWidth, sized.map((column) => [
+    column.key, column.title, column.type, column.width, column.sortable, column.pin, column.hidden, column.grow, column.subtitle, column.className,
+  ])]);
+  const hasBands = rows.some((row) => /(?:^|\s)row-band-(?:category|sub)(?:\s|$)/.test(row.className ?? ''));
+
+  useEffect(() => {
+    const root = rootRef.current;
+    if (root && (hasBands || columns.some((column) => column.subtitle || column.className))) {
+      return watchSheetPresentation(root, columns);
+    }
+  }, [columns, hasBands]);
 
   // Make the grid for this screen width; take it down when the width crosses 600 px, the columns change or the
   // screen closes.
@@ -303,21 +307,38 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
       try {
         if (await gridScript(deadline) && !ended && rootRef.current) {
           const width = rootRef.current.clientWidth || document.documentElement.clientWidth;
+          const config = sizing.current;
+          const previous = lastSizing.current;
+          const kept = previous?.table === table && previous.mode === mode && previous.room === config.room ? previous : null;
+          const declaredKeys = new Set(config.declared.map((column) => column.key));
+          const changedKeys = kept && (kept.declared.length !== declaredKeys.size || kept.declared.some((column) => !declaredKeys.has(column.key)));
+          // A schema change preserves a surviving grown width. A new column starts at its declared width; real
+          // room changes still redistribute spare space, and the grid's saved layout restores user-set widths.
+          const rendered = changedKeys && mode === 'wide' ? config.declared.map((column) => {
+            const before = kept.declared.find((one) => one.key === column.key);
+            const width = before?.width === column.width && before.grow === column.grow
+              ? kept.sized.find((one) => one.key === column.key)?.width : undefined;
+            return width === undefined ? column : { ...column, width };
+          }) : config.sized;
+          const defaults = defaultView(mode, width, rendered, config.narrow);
           made = window.DilliGrid!.create(document, {
             table,
             presentation: true,
             root: rootRef.current,
             sections: [{ name: SECTION, placeholder: empty }],
             // The grid floors a column at 80 px unless it is told otherwise; a narrower column keeps its own width.
-            columns: sizedRef.current.map((column) => ({ key: column.key, title: column.title, type: column.type, width: column.width, minWidth: Math.min(80, column.width), ...(column.sortable === false ? { sortable: false } : {}) })),
+            columns: rendered.map((column) => ({ key: column.key, title: column.title, type: column.type, width: column.width, minWidth: Math.min(80, column.width), ...(column.sortable === false ? { sortable: false } : {}) })),
+            // The pinned grid disables the visibility control for its tree column, even in this flat mode.
+            treeColumn: config.declared.find((column) => !column.hidden)?.key ?? '\u0000',
             groups: [],
-            defaultView: defaultView(mode, width, sizedRef.current, narrow),
+            defaultView: defaults,
             // A grown width is never kept as the person's layout: it was only the spare room of that moment.
-            savedLayout: layoutStore(deviceStorage(), table, mode, columns, sizedRef.current),
+            savedLayout: layoutStore(deviceStorage(), table, mode, config.declared, rendered, defaultView(mode, width, config.declared, config.narrow).columns),
             rowNoun,
             maxHeight: 'none',
           });
           mounted = (await within(made.mount(Promise.resolve()), deadline - Date.now())) === true;
+          if (mounted && !ended) lastSizing.current = { table, room: config.room, mode, declared: config.declared, sized: rendered };
         }
       } catch {
         mounted = false;
@@ -375,7 +396,7 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
       const content = rootRef.current?.closest('.app-content');
       const page = content && getComputedStyle(content).overflowY === 'auto'
         ? content
-        : rootRef.current?.closest('.app-shell');
+        : rootRef.current?.closest('.app-shell') ?? document.scrollingElement;
       const scrollTop = page?.scrollTop;
       // A redraw puts the cell nodes into new places, which drops focus. Put it, and the caret, back afterwards.
       const active = document.activeElement;
