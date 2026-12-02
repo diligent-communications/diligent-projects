@@ -26,11 +26,12 @@ export function focusResizeHandle(handle: HTMLElement) {
   handle.focus({ preventScroll: true });
 }
 
-export function AppShell({ route, jobId, customer, stage, jobCount, title, meta, actions, children, settings }: {
+export function AppShell({ route, jobId, customer, stage, jobCount, title, meta, actions, children, settings, showJobTabs = true }: {
   route: Route;
   jobId: string;
   /** The open job's customer, shown beside its ID in the header line. */
   customer?: string | null;
+  showJobTabs?: boolean;
   stage: JobStage;
   jobCount: number;
   /** The header line's name. Null when the screen fills the header line itself through ViewHead. */
@@ -132,12 +133,13 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
       />
     );
   }
-  const back = nav.jobTabs ? (
+  const jobTabs = showJobTabs ? nav.jobTabs : null;
+  const back = jobTabs ? (
     <a className="back" href="#/"><Icon name="back" /><span>Jobs</span></a>
   ) : route.name === 'billing' && route.view.name === 'invoice' ? (
     <a className="back" href="#/billing"><Icon name="back" /><span>Invoices</span></a>
   ) : null;
-  const jobFacts = nav.jobTabs ? (
+  const jobFacts = jobTabs ? (
     <>
       <span>{jobId}</span>
       {customer ? <span className="view-job-customer">{customer}</span> : null}
@@ -158,7 +160,7 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
           data-settings-index={settingsIndex || undefined}>
           <header className="bar">
             <div className="sidebar-brand">
-              {nav.back ? <NavLink entry={nav.back} className="nav-link settings-back" />
+              {nav.back ? <NavLink entry={nav.back} className="nav-link settings-back" rail={layout.collapsed} />
                 : <a className="home" href="#/"><span className="home-mark" aria-hidden="true">P</span>Projects</a>}
               {nav.back && layout.collapsed ? null : toggle}
             </div>
@@ -166,12 +168,12 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
               {nav.sections.map((section) => (
                 <div className="nav-section" key={section.heading ?? 'top'}>
                   {section.heading ? <p className="nav-head" aria-hidden="true">{section.heading}</p> : null}
-                  {section.entries.map((entry) => <NavLink key={entry.key} entry={entry} className="nav-link" />)}
+                  {section.entries.map((entry) => <NavLink key={entry.key} entry={entry} className="nav-link" rail={layout.collapsed} />)}
                 </div>
               ))}
               {nav.back ? layout.collapsed && <div className="nav-section nav-foot">{toggle}</div>
                 : <div className="nav-section nav-foot">
-                  {nav.foot.map((entry) => <NavLink key={entry.key} entry={entry} className="nav-link" />)}
+                  {nav.foot.map((entry) => <NavLink key={entry.key} entry={entry} className="nav-link" rail={layout.collapsed} />)}
                 </div>}
             </nav>
             {resizeHandle('sidebar')}
@@ -200,9 +202,9 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
                 <HeadLine title={title} facts={jobFacts} meta={meta} actions={actions} />
               </header>
             )}
-            {nav.jobTabs ? (
+            {jobTabs ? (
               <nav className="job-tabs" aria-label="Job">
-                {nav.jobTabs.map((entry) => <NavLink key={entry.key} entry={entry} className="job-tab" />)}
+                {jobTabs.map((entry) => <NavLink key={entry.key} entry={entry} className="job-tab" />)}
               </nav>
             ) : null}
             <div className="app-content" ref={content}>{children}</div>
@@ -212,14 +214,14 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
           </aside>
           {paneOpen ? resizeHandle('helper') : null}
         </div>
-        <StatusBar phone={viewport > 0 && viewport <= 600} />
+        {route.name !== 'settings' && <StatusBar phone={viewport > 0 && viewport <= 600} />}
       </HelperSlotContext.Provider>
      </JobFacts.Provider>
     </HeadSlot.Provider>
   );
 }
 
-function NavLink({ entry, className }: { entry: NavEntry; className: string }) {
+function NavLink({ entry, className, rail = false }: { entry: NavEntry; className: string; rail?: boolean }) {
   const inner = (
     <>
       <Icon name={entry.icon} />
@@ -231,7 +233,7 @@ function NavLink({ entry, className }: { entry: NavEntry; className: string }) {
   if (entry.href === null) {
     return <span className={`${className} is-muted`} aria-disabled="true" data-nav={entry.key}>{inner}</span>;
   }
-  return <a className={className} href={entry.href} aria-current={entry.current ? 'page' : undefined} data-nav={entry.key}>{inner}</a>;
+  return <a className={className} href={entry.href} aria-current={entry.current ? 'page' : undefined} data-nav={entry.key} aria-label={rail ? entry.label : undefined}>{inner}</a>;
 }
 
 /**
@@ -247,7 +249,7 @@ export function ViewHead({ title, meta, actions }: { title: ReactNode; meta?: Re
 }
 
 /**
- * The one header line every screen draws: its name; then, muted, the job's facts inside a job and the screen's own;
+ * The one header line every screen draws: the job's identity where present, followed by the screen name and facts,
  * then its actions at the right. On a phone it stays one line: the name and the screen's main action, with the facts
  * and the other actions under More, which opens them from the foot of the screen.
  */
@@ -268,14 +270,17 @@ function HeadLine({ title, facts, meta, actions }: { title: ReactNode; facts: Re
   const hasTail = Boolean(facts || meta || actions);
   return (
     <>
-      <h1>{title}</h1>
+      <h1 className={facts ? 'view-job-heading' : undefined}>
+        {facts ? <span className="view-job-identity">{facts}</span> : null}
+        {facts ? <span className="view-job-screen">{title}</span> : title}
+      </h1>
       {hasTail ? (
         <>
           <button type="button" className="button button-plain view-more" aria-expanded={more} aria-label="More" onClick={() => setMore((open) => !open)}>
             <Icon name="more" />
           </button>
           <div className="view-tail" data-open={more || undefined} onClick={closeAfterAction}>
-            {facts || meta ? <div className="view-meta">{facts}{meta}</div> : null}
+            {facts || meta ? <div className="view-meta">{facts ? <span className="view-job-mobile">{facts}</span> : null}{meta}</div> : null}
             {actions ? <div className="view-actions">{actions}</div> : null}
           </div>
         </>

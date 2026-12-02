@@ -58,7 +58,7 @@ test('After shows words: the task it follows with its lag, the job start, or the
   schedule = applyScheduleEdit(schedule, { kind: 'link', taskId: b!.taskId, predecessorId: a!.taskId, lagDays: 2, scheduleMode: 'dependency' });
   assert.equal(afterText(schedule, taskById(schedule, b!.taskId)), `After ${a!.name} +2d`);
   schedule = applyScheduleEdit(schedule, { kind: 'moveStart', taskId: b!.taskId, start: '2027-04-05' });
-  assert.equal(afterText(schedule, taskById(schedule, b!.taskId)), 'Pinned Mon Apr 5');
+  assert.equal(afterText(schedule, taskById(schedule, b!.taskId)), 'Pinned 4/5/2027');
 });
 
 test('dates are typed as month/day/4-digit year or year-month-day; blank and half-typed dates are refused', () => {

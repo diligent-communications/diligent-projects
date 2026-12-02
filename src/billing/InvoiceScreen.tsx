@@ -1,3 +1,4 @@
+import { displayDate } from '../ui/display-date.ts';
 /**
  * One invoice. A draft opens in the editor (Edit and Preview tabs, Issue then Confirm, Delete draft then confirm).
  * An issued or void invoice shows its frozen face, read through `billing.reprint_invoice`, with Print, Void, and for
@@ -6,12 +7,12 @@
  *
  * Draft edits save as each field is left. They run one at a time, each on the revision the last one returned.
  */
-import { useEffect, useMemo, useRef, useState, type InputHTMLAttributes, type ReactNode, type TextareaHTMLAttributes } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type InputHTMLAttributes, type ReactNode, type TextareaHTMLAttributes } from 'react';
 import { DrawsError, parseMoney, parsePercent } from '../draws/model.ts';
 import { BillingHeader, invoiceHref } from './BillingChrome.tsx';
 import { NewCustomerDialog } from './NewCustomerDialog.tsx';
 import type { CustomerFields, CustomerResult, CustomerTarget } from './new-customer-state.ts';
-import { amountInputText, dayOf, formatMoney, statusText, taxRateInputText, totalsRows } from './display.ts';
+import { amountInputText, formatMoney, statusText, taxRateInputText, totalsRows } from './display.ts';
 import { newRequestId, readBilling, type BillingWriter, type InvoiceView, type Reprint, type SettingsView, type WriteOutcome } from './http-transport.ts';
 import { draftPreviewFace, InvoiceFace, printableFromFrozen } from './InvoiceFace.tsx';
 import { billingMessage, limits, type Customer, type InvoiceLine } from './model.ts';
@@ -112,7 +113,7 @@ function CommitField({
 
 type Problem = { control: string; message: string; kind: 'stale' | 'refused' | 'unconfirmed' | 'local' };
 
-function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceView; send: BillingWriter; jobIds: readonly string[]; onView: (view: InvoiceView) => void; onReload: () => void }) {
+export function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceView; send: BillingWriter; jobIds: readonly string[]; onView: (view: InvoiceView) => void; onReload: () => void }) {
   const customers = useBillingRead(() => readBilling<{ customers: Customer[] }>('list_customers'), []);
   const settings = useBillingRead(() => readBilling<SettingsView>('get_settings'), []);
   const [tab, setTab] = useState<'edit' | 'preview'>('edit');
@@ -225,6 +226,9 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
   // An edit that failed (refused, unconfirmed or stale) on any field also blocks issue until it is fixed or reloaded.
   const failedEdit = problem !== null && problem.control !== 'issue' && problem.control !== 'delete';
   const unsavedText = unsavedDraftText(Object.values(unsaved), failedEdit && Object.keys(unsaved).length === 0);
+  const issueBlocker = blockers.find((code) => code !== 'tax_rate_missing');
+  const issueGuidance = unsavedText ?? (issueBlocker ? billingMessage(issueBlocker) : null);
+  const issueGuidanceId = useId();
   const canIssue = blockers.length === 0 && unsavedText === null && !failedEdit;
   if (confirm === 'issue' && !canIssue && !busy) setConfirm(null);
 
@@ -258,7 +262,7 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
             </span>
             {confirm === null ? (
               <>
-                <button type="button" className="button button-main" disabled={!canIssue} onClick={() => setConfirm('issue')}>Issue invoice…</button>
+                <button type="button" className="button button-main" disabled={!canIssue} aria-describedby={issueGuidance ? issueGuidanceId : undefined} onClick={() => setConfirm('issue')}>Issue invoice…</button>
                 <button type="button" className="button button-plain" onClick={() => setConfirm('delete')}>Delete draft…</button>
               </>
             ) : null}
@@ -285,12 +289,10 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
           <button type="button" className="button button-plain" onClick={() => setConfirm(null)} disabled={busy}>Cancel</button>
         </div>
       ) : null}
-      {unsavedText || blockers.length > 0 || problemAt('issue') || problemAt('delete') ? (
+      {issueGuidance || problemAt('issue') || problemAt('delete') ? (
         <div className="draft-actions no-print">
-          {unsavedText ? (
-            <span className="billing-muted" data-issue-blocker="" data-unsaved="">{unsavedText}</span>
-          ) : blockers.length > 0 ? (
-            <span className="billing-muted" data-issue-blocker="">{billingMessage(blockers[0]!)}</span>
+          {issueGuidance ? (
+            <span id={issueGuidanceId} className="billing-muted" data-issue-blocker="" data-unsaved={unsavedText ? '' : undefined}>{issueGuidance}</span>
           ) : null}
           {problemAt('issue')}
           {problemAt('delete')}
@@ -351,7 +353,6 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
                   saved={taxRateInputText(draft.taxRateBps)}
                   onDirty={markUnsaved('tax', 'Tax rate')}
                   inputMode="decimal"
-                  placeholder="8.25"
                   onCommit={(value) => {
                     let bps: number | null;
                     try {
@@ -382,8 +383,10 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
             <dl className="invoice-totals is-draft">
               {totalsRows(totals).map((row) => (
                 <div key={row.key} className={`${row.key === 'total' ? 'is-total' : ''}${row.missing ? ' is-missing' : ''}`.trim() || undefined} data-total-row={row.key}>
-                  <dt>{row.label}</dt>
-                  <dd className="billing-num">{row.value}</dd>
+                  {row.key === 'tax' && row.missing ? <dt>Tax rate needed</dt> : <>
+                    <dt>{row.label}</dt>
+                    <dd className="billing-num">{row.value}</dd>
+                  </>}
                 </div>
               ))}
             </dl>
@@ -565,7 +568,7 @@ function LinesTable({
 
   const cell = (row: string, column: LineColumn, saved: string, label: string, onCommit: (text: string) => void, refused: boolean) => {
     const text = typedAt(row, column) ?? saved;
-    return (
+    const input = (
       <CellInput
         row={row}
         column={column}
@@ -578,6 +581,13 @@ function LinesTable({
         onCommit={onCommit}
         onRevert={() => (row === addRow ? (dropText(addRow, column), setProblem((current) => (current?.control === 'add-line' ? null : current))) : revertLine(row))}
       />
+    );
+    if (column !== 'amount') return input;
+    return (
+      <div className="draft-amount">
+        {input}
+        {text !== '' && <span className="draft-amount-text" aria-hidden="true">{`$${text}`}</span>}
+      </div>
     );
   };
 
@@ -610,7 +620,7 @@ function LinesTable({
                     {cell(line.lineId, 'amount', amountInputText(line.amountCents), 'Amount', (text) => saveLine(line, 'amount', text), refused)}
                   </td>
                   <td className="col-remove">
-                    <button type="button" className="button button-plain" aria-label={`Remove ${line.description}`} onClick={() => void edit(control, 'remove_invoice_line', { lineId: line.lineId })}>Remove</button>
+                    <button type="button" className="button" aria-label={`Remove ${line.description}`} onClick={() => void edit(control, 'remove_invoice_line', { lineId: line.lineId })}>Remove</button>
                   </td>
                 </tr>
               );
@@ -733,7 +743,7 @@ function IssuedInvoice({ view, send, onView }: { view: InvoiceView; send: Billin
         meta={
           <>
             <StatusChip status={invoice.status} />
-            {voided && invoice.void ? <span data-void-detail="">Voided {dayOf(invoice.void.voidedAt)} · {invoice.void.reason}</span> : null}
+            {voided && invoice.void ? <span data-void-detail="">Voided {displayDate(invoice.void.voidedAt)} · {invoice.void.reason}</span> : null}
             {voided && view.replacedByNumber && invoice.replacedByInvoiceId ? <span>Replaced by <a className="link-text" href={invoiceHref(invoice.replacedByInvoiceId)}>{view.replacedByNumber}</a></span> : null}
             {view.replacesNumber && invoice.replacesInvoiceId ? <span>Replaces <a className="link-text" href={invoiceHref(invoice.replacesInvoiceId)}>{view.replacesNumber}</a></span> : null}
             {source ? <span data-draw-link=""><a className="link-text" href={drawHref(source.jobId, source.drawId)}>Draw {source.drawNumber} · {source.jobId}</a></span> : null}
@@ -754,7 +764,7 @@ function IssuedInvoice({ view, send, onView }: { view: InvoiceView; send: Billin
       />
       {voided && invoice.void ? (
         <p className="invoice-void-summary no-print" data-void-summary="">
-          Voided {dayOf(invoice.void.voidedAt)} · {invoice.void.reason}
+          Voided {displayDate(invoice.void.voidedAt)} · {invoice.void.reason}
         </p>
       ) : null}
       {problemAt('correct')}

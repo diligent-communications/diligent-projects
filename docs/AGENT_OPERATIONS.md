@@ -121,7 +121,7 @@ The Schedule screen is the Schedule link in the job's navigation (`#/job/<jobId>
 | `schedule.read` | read | Schedule sheet (opening Schedule) | `POST /api/operations/schedule.read` | `projects schedule.read` | `schedule_read` |
 | `schedule.calendar` | read | Schedule: Calendar (browsing never writes) | `POST /api/operations/schedule.calendar` | `projects schedule.calendar` | `schedule_calendar` |
 | `schedule.start` | write | Schedule: Start schedule | `POST /api/operations/schedule.start` | `projects schedule.start` | `schedule_start` |
-| `schedule.anchor.set` | write | Schedule: Starts in the header line, then Job start date or Clear job start | `POST /api/operations/schedule.anchor.set` | `projects schedule.anchor.set` | `schedule_anchor_set` |
+| `schedule.anchor.set` | write | Schedule: Start in the header line, then Job start date or Clear job start | `POST /api/operations/schedule.anchor.set` | `projects schedule.anchor.set` | `schedule_anchor_set` |
 | `schedule.task.start` | write | Schedule sheet: Start; task pane: Start | `POST /api/operations/schedule.task.start` | `projects schedule.task.start` | `schedule_task_start` |
 | `schedule.task.duration` | write | Schedule sheet: Days; task pane: Days | `POST /api/operations/schedule.task.duration` | `projects schedule.task.duration` | `schedule_task_duration` |
 | `schedule.task.finish` | write | Schedule sheet: Finish; task pane: Finish | `POST /api/operations/schedule.task.finish` | `projects schedule.task.finish` | `schedule_task_finish` |

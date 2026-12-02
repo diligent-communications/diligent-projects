@@ -1,15 +1,14 @@
 import { useRef, useState, type ReactNode } from 'react';
 import { exclusionsId, paperIds, papers, wordingFileLimit, type ListStatus, type PaperStatus, type WordingId, type WordingPack, type WordingStatus } from '../documents/wording.ts';
+import { displayDate } from '../ui/display-date.ts';
 import { SettingsRow } from '../shell/SettingsRow.tsx';
 import { createDocumentsWriter, readDocuments } from './http-transport.ts';
 import { ReadGate, useBillingRead } from './ReadGate.tsx';
 import { WordingDialog } from './WordingDialog.tsx';
 
 const exclusionTitle = 'Standard exclusions';
-const dateFormat = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
-
 export function wordingDate(at: string) {
-  return dateFormat.format(new Date(at));
+  return displayDate(at);
 }
 
 export function wordingSummary(status: PaperStatus | ListStatus) {

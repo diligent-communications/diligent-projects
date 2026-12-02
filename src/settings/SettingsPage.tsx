@@ -45,12 +45,11 @@ export function SettingsPage({ route, backHref, jobCount, estimateSettings, them
           ))}
         </nav>
       ) : null}
-      <section className="settings-page" aria-label={backup ? section.label : undefined}
-        aria-labelledby={backup ? undefined : 'settings-section-name'}>
-        {!backup ? <header className="settings-section-heading">
+      <section className="settings-page" aria-labelledby="settings-section-name">
+        <header className="settings-section-heading">
           <h2 id="settings-section-name">{section.label}</h2>
           <p>{section.description}</p>
-        </header> : null}
+        </header>
         {backup ? <BackupSettings /> :
           <BillingSettings send={send} section={section.id === 'estimates' || section.id === 'appearance' ? null : section} />}
         {section.id === 'estimates' ? <SettingsGroup group={group}>{estimateSettings}</SettingsGroup> : null}

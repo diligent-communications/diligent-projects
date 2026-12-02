@@ -32,9 +32,9 @@ test('the contract bar shows five states and the matching actions, including the
     [standing('not_accepted'), 'Not accepted', null, false],
     [standing('not_signed'), 'Not signed', 'record', false],
     [standing('needs_signature', [signing]), 'Signed revision 7 · needs a new signature', 'record', false],
-    [standing('signed_copy_pending', [signing]), 'Signed by Synthetic Owner · 2026-11-01 · copy pending', 'attach', true],
+    [standing('signed_copy_pending', [signing]), 'Signed by Synthetic Owner · 11/1/2026 · copy pending', 'attach', true],
     [standing('signed_copy_attached', [{ ...signing, document: { fileName: 'signed.pdf', mediaType: 'application/pdf', sha256: 'a'.repeat(64), byteLength: 100 } }]),
-      'Signed by Synthetic Owner · 2026-11-01 · signed copy attached', 'open', true],
+      'Signed by Synthetic Owner · 11/1/2026 · signed copy attached', 'open', true],
   ] as const) {
     const state = contractBarState(value);
     assert.equal(state.label, label);

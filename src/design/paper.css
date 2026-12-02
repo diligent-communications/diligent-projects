@@ -9,14 +9,13 @@
   overflow-wrap: anywhere;
 }
 
-.accept-dialog:has(.paper-check) {
-  width: min(42rem, calc(100% - var(--base-size-16)));
-  max-height: calc(100dvh - var(--base-size-16));
-}
-
 .accept-dialog:has(.paper-check) form {
   grid-template-rows: auto minmax(0, 1fr) auto;
-  max-height: calc(100dvh - var(--base-size-48));
+  max-height: calc(100dvh - var(--base-size-32) - (2 * var(--dialog-padding)));
+}
+
+@media (max-width: 600px) {
+  .accept-dialog:has(.paper-check) form { max-height: calc(75dvh - (2 * var(--dialog-padding))); }
 }
 
 .paper-check {

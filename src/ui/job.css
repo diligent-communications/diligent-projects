@@ -730,8 +730,6 @@
 /* Accept estimate: a small dialog over the page. */
 .accept-dialog {
   box-sizing: border-box;
-  width: min(24rem, calc(100vw - var(--base-size-32)));
-  padding: var(--base-size-16);
   border: var(--borderWidth-thin) solid var(--theme-border);
   border-radius: var(--borderRadius-large);
   background: var(--theme-dialog);
