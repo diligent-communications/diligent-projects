@@ -9,8 +9,11 @@ export type SheetColumnType = 'text' | 'cents' | 'number' | 'date' | 'action';
 export type SheetColumn = {
   key: string;
   title: string;
+  subtitle?: string;
+  className?: string;
   type: SheetColumnType;
   width: number;
+  hidden?: boolean;
   sortable?: boolean;
   pin?: 'left' | 'right';
   /** Takes a share of the room the columns leave, so its words are not cut on a wide window or with the pane closed. */
@@ -50,8 +53,8 @@ export function helperWidthFor(windowWidth: number): number {
  * open or not. Opening or closing the pane therefore never changes a column's width, so it never remakes the grid or
  * moves the sheet under a press. Below 1200 px the pane opens over the sheet and takes nothing from it.
  */
-export function roomForGrowth(sheetWidth: number, windowWidth: number, paneOpen: boolean): number {
-  const pane = windowWidth >= PANE_BESIDE_FROM && !paneOpen ? helperWidthFor(windowWidth) : 0;
+export function roomForGrowth(sheetWidth: number, windowWidth: number, paneOpen: boolean, helperWidth = helperWidthFor(windowWidth)): number {
+  const pane = windowWidth >= PANE_BESIDE_FROM && !paneOpen ? helperWidth : 0;
   return Math.max(0, Math.floor(sheetWidth) - pane - SCROLL_BAR_ROOM);
 }
 
@@ -84,9 +87,16 @@ export type KeptLayout = { columns: KeptColumn[]; sort: { key: string; dir: 'asc
 /** The layout a sheet opens with. Wide: every column at its width. Narrow: the main cell and the side value. */
 export function defaultView(mode: LayoutMode, room: number, columns: readonly SheetColumn[], narrow: NarrowShape) {
   if (mode === 'narrow') {
-    return { columns: [{ key: narrow.main, width: Math.max(160, Math.floor(room) - narrow.sideWidth - 2) }, { key: narrow.side, width: narrow.sideWidth }], sort: [], group: '' };
+    const phoneColumns: KeptColumn[] = [
+      { key: narrow.main, width: Math.max(160, Math.floor(room) - narrow.sideWidth - 2) },
+      { key: narrow.side, width: narrow.sideWidth },
+    ];
+    for (const column of phoneColumns) {
+      if (columns.find((declared) => declared.key === column.key)?.hidden) column.hidden = true;
+    }
+    return { columns: phoneColumns, sort: [], group: '' };
   }
-  return { columns: columns.map((column) => ({ key: column.key, width: column.width, ...(column.pin ? { pin: column.pin } : {}) })), sort: [], group: '' };
+  return { columns: columns.map(({ key, width, pin, hidden }) => ({ key, width, ...(pin ? { pin } : {}), ...(hidden ? { hidden } : {}) })), sort: [], group: '' };
 }
 
 /**
@@ -120,19 +130,47 @@ export function keptLayout(layout: unknown, columns: readonly SheetColumn[]): Ke
 
 export type KeyValueStore = { getItem(key: string): string | null; setItem(key: string, value: string): void; removeItem(key: string): void };
 
+export function deviceStorage(): KeyValueStore | null {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
 export const layoutKey = (table: string, mode: LayoutMode) => `projects.sheet-layout.v1:${table}:${mode}`;
+
+/** Preserve the kept order. Insert each run of new columns after its nearest kept predecessor in declaration order. */
+function mergeLayoutColumns(kept: readonly KeptColumn[], defaults: readonly KeptColumn[], columns: readonly SheetColumn[]): KeptColumn[] {
+  const known = new Set(kept.map(({ key }) => key));
+  const byKey = new Map(defaults.map((column) => [column.key, column]));
+  const following = new Map<string, KeptColumn[]>();
+  const leading: KeptColumn[] = [];
+  let run = leading;
+  for (const { key, width, hidden } of columns) {
+    if (known.has(key)) {
+      run = [];
+      following.set(key, run);
+    } else {
+      run.push(byKey.get(key) ?? { key, width, ...(hidden ? { hidden: true } : {}) });
+    }
+  }
+  return [...leading, ...kept.flatMap((column) => [column, ...(following.get(column.key) ?? [])])];
+}
 
 /**
  * The grid's `savedLayout` hook for one sheet and one screen width. A layout that cannot be read or kept is the
  * sheet's first layout; a failed write leaves the grid working. Saving null (the first layout again) forgets it.
  */
-export function layoutStore(storage: KeyValueStore | null, table: string, mode: LayoutMode, columns: readonly SheetColumn[], grown: readonly SheetColumn[] = columns) {
+export function layoutStore(storage: KeyValueStore | null, table: string, mode: LayoutMode, columns: readonly SheetColumn[], grown: readonly SheetColumn[] = columns, defaults?: readonly KeptColumn[]) {
   const key = layoutKey(table, mode);
   return {
     load(): KeptLayout | null {
       try {
         const raw = storage?.getItem(key) ?? null;
-        return raw === null ? null : keptLayout(JSON.parse(raw), columns);
+        const kept = raw === null ? null : keptLayout(JSON.parse(raw), columns);
+        if (!kept || !defaults) return kept;
+        return { ...kept, columns: mergeLayoutColumns(kept.columns, defaults, columns) };
       } catch {
         return null;
       }

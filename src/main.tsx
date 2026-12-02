@@ -9,6 +9,7 @@ import './design/ui.css';
 import './design/sheet.css';
 import './design/paper.css';
 import { JobApp } from './ui/JobApp';
+import { startDeviceEdits } from './offline/device-edits-bridge';
 import './ui/job.css';
 import './billing/billing.css';
 
@@ -18,6 +19,8 @@ if (import.meta.env.PROD && 'serviceWorker' in navigator) {
 
 const root = document.getElementById('root');
 if (!root) throw new Error('missing_root');
+
+startDeviceEdits();
 
 createRoot(root).render(
   <StrictMode>

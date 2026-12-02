@@ -4,40 +4,56 @@
   "categories": [
     {
       "id": "rough-carpentry",
+      "code": "0600",
       "name": "Rough carpentry",
-      "lines": [
+      "items": [
         {
-          "id": "materials",
-          "name": "Materials",
-          "unit": "piece",
-          "quantity": 10,
-          "unitCostCents": 2000,
-          "markupBps": 1000,
-          "note": "Synthetic framing pieces at a starter unit cost."
+          "id": "framing",
+          "code": "0610",
+          "name": "Framing",
+          "lines": [
+            {
+              "id": "materials",
+              "name": "Materials",
+              "unit": "piece",
+              "quantity": 10,
+              "unitCostCents": 2000,
+              "markupBps": 1000,
+              "note": "Synthetic framing pieces at a starter unit cost."
+            }
+          ]
         }
       ]
     },
     {
       "id": "flooring",
+      "code": "0900",
       "name": "Flooring",
-      "lines": [
+      "items": [
         {
-          "id": "carpet",
-          "name": "Carpet",
-          "unit": "allowance",
-          "quantity": 1,
-          "unitCostCents": 0,
-          "markupBps": 0,
-          "note": "$0.00 lower-cost carpet substitution covered under the laminate flooring allowance. There is no added charge when carpet is substituted for laminate."
-        },
-        {
-          "id": "exterior-doors",
-          "name": "Exterior doors",
-          "unit": "each",
-          "quantity": null,
-          "unitCostCents": 45000,
-          "markupBps": 1000,
-          "note": "Opening count is unknown until the doors are measured."
+          "id": "flooring-and-doors",
+          "code": "0910",
+          "name": "Flooring and doors",
+          "lines": [
+            {
+              "id": "carpet",
+              "name": "Carpet",
+              "unit": "allowance",
+              "quantity": 1,
+              "unitCostCents": 0,
+              "markupBps": 0,
+              "note": "$0.00 lower-cost carpet substitution covered under the laminate flooring allowance. There is no added charge when carpet is substituted for laminate."
+            },
+            {
+              "id": "exterior-doors",
+              "name": "Exterior doors",
+              "unit": "each",
+              "quantity": null,
+              "unitCostCents": 45000,
+              "markupBps": 1000,
+              "note": "Opening count is unknown until the doors are measured."
+            }
+          ]
         }
       ]
     }

@@ -151,10 +151,21 @@ async function syntheticJob(call: Call, jobId: string, label: string, attach: (i
   assert.equal(readFileSync(join(root, 'src', 'estimate', 'template.json'), 'utf8'), templateText);
 
   // 4. Edit quantities, inspect the helper, override, recalculate and reconnect.
+  const incomplete = ok(await run('estimate.read', { jobId }));
+  assert.deepEqual((incomplete.items as Array<{ itemId: string }>).find((item) => item.itemId === 'flooring-and-doors'), {
+    itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors',
+    lineIds: ['carpet', 'exterior-doors'], costCents: null, markupCents: null, chargeCents: null, incompleteCount: 1, overriddenCount: 0,
+  });
+  assert.equal((incomplete.categories as Array<{ categoryId: string; chargeCents: number }>).find((category) => category.categoryId === 'flooring')?.chargeCents, 0);
   ok(await run('estimate.set_quantity', { jobId, baseRevision: 4, requestId: `${jobId}-doors`, lineId: 'exterior-doors', quantity: 2 }));
   let estimate = ok(await run('estimate.read', { jobId }));
   assert.equal(lineRow(estimate, 'exterior-doors').calculation, '2 × $450.00 = $900.00. Cost used $900.00, plus 10% markup = $990.00 charge.');
   assert.equal((estimate.total as { formatted: string }).formatted, '$1,210.00');
+  assert.deepEqual((estimate.items as Array<{ itemId: string }>).find((item) => item.itemId === 'flooring-and-doors'), {
+    itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors',
+    lineIds: ['carpet', 'exterior-doors'], costCents: 90000, markupCents: 9000, chargeCents: 99000, incompleteCount: 0, overriddenCount: 0,
+  });
+  assert.equal((estimate.categories as Array<{ categoryId: string; chargeCents: number }>).find((category) => category.categoryId === 'flooring')?.chargeCents, 99000);
   ok(await run('estimate.set_manual_cost', { jobId, baseRevision: 5, requestId: `${jobId}-manual`, lineId: 'materials', manualCostCents: 25000 }));
   ok(await run('estimate.set_quantity', { jobId, baseRevision: 6, requestId: `${jobId}-materials`, lineId: 'materials', quantity: 15 }));
   estimate = ok(await run('estimate.read', { jobId }));
@@ -377,6 +388,10 @@ test('an agent runs the synthetic Estimate job through the MCP server, and its p
       assert.equal(tool.annotations?.readOnlyHint, operation?.access === 'read');
       if (tool.name.startsWith('contract_')) {
         assert.equal(tool.annotations?.destructiveHint, tool.name === 'contract_void_signing', tool.name);
+        assert.equal(tool.annotations?.idempotentHint, true, tool.name);
+      }
+      if (tool.name.startsWith('device_edits_')) {
+        assert.equal(tool.annotations?.destructiveHint, tool.name === 'device_edits_act', tool.name);
         assert.equal(tool.annotations?.idempotentHint, true, tool.name);
       }
       assert.equal((tool.inputSchema as { additionalProperties?: boolean }).additionalProperties, operation?.name === 'estimate.accept', tool.name);

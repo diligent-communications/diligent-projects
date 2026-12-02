@@ -122,7 +122,7 @@ test('review 1: a draft typed over an older saved value no longer applies once t
 });
 
 test('review 1: the screen keeps drafts in its own table, not in field cleanup', () => {
-  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
+  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8') + readFileSync(new URL('./DrawsSheet.tsx', import.meta.url), 'utf8') + readFileSync(new URL('./DrawsPanes.tsx', import.meta.url), 'utf8') + readFileSync(new URL('./DrawSummary.tsx', import.meta.url), 'utf8');
   const panel = readFileSync(new URL('./DrawHelperPanel.tsx', import.meta.url), 'utf8');
   assert.doesNotMatch(screen, /usePendingReport|reportPending/, 'no unmount cleanup clears a pending edit');
   for (const field of ["draftKey('amount', drawId", "draftKey('percent', drawId", "draftKey('tax', draw.drawId)", "draftKey('fund', '*')"]) {
@@ -153,7 +153,7 @@ test('review 2: an unadded or refused Contingency row and a refused funding chan
 });
 
 test('a phone Contingency add row has its own Add button, and the wide sheet keeps one too', () => {
-  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
+  const screen = readFileSync(new URL('./DrawsSheet.tsx', import.meta.url), 'utf8');
   assert.match(screen, /const addButton = \(place: string\) => \(\s*<button key=\{place\} type="button" className="button button-plain draws-cell-button" disabled=\{context\.busy\} onClick=\{context\.add\}>Add<\/button>\s*\);/);
   assert.match(screen, /className="row-narrow">\s*\{addButton\('phone'\)\}/);
   assert.match(screen, /done: <div className="cell">\{addButton\('wide'\)\}<\/div>/);
@@ -305,7 +305,7 @@ test('review 7: SVG, HTML and XML bill files are download-only, never opened in 
     assert.equal(billDocumentBlobType(document), document.mediaType);
   }
   assert.doesNotMatch(billFileAccept, /image\/\*|svg|html|xml/);
-  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
+  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8') + readFileSync(new URL('./VendorBills.tsx', import.meta.url), 'utf8');
   assert.doesNotMatch(screen, /accept="application\/pdf,image\/\*"/);
   assert.doesNotMatch(screen, /type: stored\.document\.mediaType/, 'the blob never carries the stored active type');
 });
@@ -366,7 +366,7 @@ test('every Draws style is scoped under .draws-screen and no class collides with
   assert.doesNotMatch(css, /(?<![\w-])\.helper-detail/, 'the Estimate Bid Helper class is not styled here');
   assert.doesNotMatch(css, /\.num(?![\w-])/, 'no generic .num rule');
   // Markup uses only the Draws names, so job.css `.helper-detail:not([open]) > :not(summary)` can never hide the expanded Draw Helper.
-  for (const file of ['./DrawHelperPanel.tsx', './DrawsScreen.tsx', './DrawPacket.tsx']) {
+  for (const file of ['./DrawHelperPanel.tsx', './DrawsScreen.tsx', './DrawPacket.tsx', './DrawsSheet.tsx', './DrawsPanes.tsx', './DrawSummary.tsx', './VendorBills.tsx', './PacketView.tsx']) {
     const source = readFileSync(new URL(file, import.meta.url), 'utf8');
     const tokens = [...source.matchAll(/className=(?:"([^"]*)"|\{`([^`]*)`\})/g)].flatMap((match) => (match[1] ?? match[2] ?? '').split(/\s+/));
     for (const banned of ['helper-detail', 'num', 'helper-figures', 'helper-tile', 'helper-note']) assert.ok(!tokens.includes(banned), `${file} uses ${banned}`);
@@ -538,7 +538,7 @@ test('a Contingency add that answers after more typing keeps the new charge; the
   assert.equal(contingencyFormAfterAdd(latestSame, sent, refused, 'Too much.').error, 'Too much.');
   assert.equal(contingencyFormAfterAdd(typedMeanwhile, sent, refused, 'Too much.').error, null, 'a refusal is not pinned on content it never saw');
 
-  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
+  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8') + readFileSync(new URL('./VendorBills.tsx', import.meta.url), 'utf8');
   assert.match(screen, /if \(latest\?\.identity !== identity\) return latest;/);
   assert.match(screen, /contingencyFormAfterAdd\(latest, current, after, refusal\)/);
   // The bill upload and bill correction forms are locked while their own save is out.
@@ -609,7 +609,7 @@ test('a stored bill file is read back through draws.read_bill_document and shown
   assert.equal(readBillDocumentView({ fileName: 'b1.svg', mediaType: 'image/svg+xml' }, { name: 'b1.pdf', mediaType: 'application/pdf' }).mode, 'download', 'a stored active type never opens');
   assert.equal(readBillDocumentView(null, { name: 'b1.pdf', mediaType: 'application/pdf' }).mode, 'download');
 
-  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
+  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8') + readFileSync(new URL('./VendorBills.tsx', import.meta.url), 'utf8');
   assert.match(screen, /onReadBillDocument\?: \(billId: string, expectedSha256: string \| null\) => Promise<BillDocumentBytes \| null>;/);
   assert.match(screen, /read = await readDocument\(bill\.billId, bill\.documentSha256\);/);
   assert.match(screen, /if \(!read \|\| !billBytesMatch\(read, bill\.documentSha256, sha256HexBytes\)\)/);
@@ -654,7 +654,7 @@ test('Draw ids such as constructor, toString and __proto__ are plain keys, never
   assert.equal(resolveDrawId(book, 'constructor'), 'constructor');
   assert.equal(resolveDrawId(book, 'valueOf'), 'toString');
 
-  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
+  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8') + readFileSync(new URL('./DrawSummary.tsx', import.meta.url), 'utf8');
   assert.doesNotMatch(screen, /contingencyForms\[|formsRef\.current\[|blockerText\[/, 'no plain-object lookup by id');
   assert.match(screen, /ownValue\(blockerText, code\)/);
 });
@@ -904,7 +904,7 @@ test('against the server, a refusal by the screen’s own check offers to read t
   assert.equal(offersReload({ ok: false, code: 'stale_base_revision' }, true), 'stale');
   assert.equal(offersReload({ ok: false, code: 'contingency_overdraw' }, true), null, 'a server refusal already used the server book');
   assert.equal(offersReload({ ok: true, code: null }, true), null);
-  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8');
+  const screen = readFileSync(new URL('./DrawsScreen.tsx', import.meta.url), 'utf8') + readFileSync(new URL('./DrawSummary.tsx', import.meta.url), 'utf8');
   assert.match(screen, /const offer = offersReload\(outcome, runOptions\.current\.onCommand != null\);[\s\S]*setFieldReload\(outcome\.ok \? null : \{ key: fieldKey, offer \}\);[\s\S]*setReloadOffer\(offer\);/);
   assert.match(screen, /\{offer === 'stale' \? 'Reload' : 'Refresh from server'\}/);
 });

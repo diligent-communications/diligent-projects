@@ -1,5 +1,5 @@
 import { resolveRecordSave, type SaveOutcome, type SavePurpose } from './record-save.ts';
-import type { LocalRecord } from './revision.ts';
+import { readEstimateSnapshot, type LocalRecord } from './revision.ts';
 
 const databaseName = 'projects-estimate-local';
 
@@ -47,7 +47,10 @@ function committed<T>(transaction: IDBTransaction, request: IDBRequest<T>): Prom
 export function normalizeRecord(result: LocalRecord): LocalRecord {
   return {
     ...result,
-    pinnedPreview: result.pinnedPreview ?? null,
+    snapshot: readEstimateSnapshot(result.snapshot),
+    pinnedPreview: result.pinnedPreview
+      ? { ...result.pinnedPreview, snapshot: readEstimateSnapshot(result.pinnedPreview.snapshot) }
+      : null,
     tabNotice: result.tabNotice ?? null,
     documentLocal: result.documentLocal ?? {},
     localRevision: result.localRevision ?? 0,

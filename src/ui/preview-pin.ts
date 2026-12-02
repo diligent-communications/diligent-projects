@@ -4,7 +4,7 @@
  * Each visit waits until the saved-copy read has settled. The record on screen could be older than the saved
  * revision, such as after an agent's write, and pinning it would also displace the read.
  */
-import { canonicalJson, type LocalRecord } from '../jobs/revision.ts';
+import { readEstimateSnapshot, sameJobSnapshot, type LocalRecord } from '../jobs/revision.ts';
 import { canPinPreview, pinFetchedRevision, type Packet } from '../jobs/packet.ts';
 import { callDrawsOperation } from '../draws/http-transport.ts';
 import { readPreviewPacket, readPreviewSnapshot } from './preview-read.ts';
@@ -29,7 +29,7 @@ export function previewPinStep(record: LocalRecord, unsavedEdit: boolean, refres
     unsavedEdit || !record.stored || record.browserSaveError || record.saveState !== 'synced') return 'wait';
   const pinned = record.pinnedPreview;
   if (pinned?.packet.schema === 'estimate-packet/v1' && pinned.revision === revision && previewPacketMatches(pinned.packet, digest)
-    && (!isWorkingRevision || canonicalJson(pinned.snapshot) === canonicalJson(record.snapshot))) return 'shown';
+    && (!isWorkingRevision || sameJobSnapshot(pinned.snapshot, record.snapshot))) return 'shown';
   return 'pin';
 }
 
@@ -57,5 +57,5 @@ export async function fetchPreviewPin(
   ]);
   if (!isCurrent()) return { kind: 'moved' };
   if (!packet || !snapshot) return { kind: 'unavailable' };
-  return { kind: 'ready', record: pinFetchedRevision(record, snapshot, packet) };
+  return { kind: 'ready', record: pinFetchedRevision(record, readEstimateSnapshot(snapshot), packet) };
 }

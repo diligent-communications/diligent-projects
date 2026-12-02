@@ -14,8 +14,10 @@ import {
   estimateTotalLabel,
   formatCents,
   freezeTemplate,
+  hasEstimateItems,
   maxEstimateLineNameLength,
   projectLine,
+  readEstimateDraft,
   reconnect,
   renameEstimateLine,
   setManualCost,
@@ -51,7 +53,7 @@ import {
 } from '../src/jobs/limits.ts';
 import { readContract } from '../src/draws/contract.ts';
 import { buildPacket, contractorChargeLabel, detailsReady, packetAmountLabels } from '../src/jobs/packet.ts';
-import { canonicalJson, type Actor, type JobDocument, type JobSnapshot, type SubmitResult } from '../src/jobs/revision.ts';
+import { canonicalJson, readEstimateSnapshot, type Actor, type JobDocument, type JobSnapshot, type SubmitResult } from '../src/jobs/revision.ts';
 import { findScheduleTemplate } from '../src/schedule/templates.ts';
 import {
   OperationFailure,
@@ -69,7 +71,7 @@ import {
   type OperationErrorCode,
   type Workflow,
 } from './catalog.ts';
-import { hashBytes, isDocumentId, maxDocumentIdLength, type ApplyResult, type JobStore, type StagedDocument } from './job-store.ts';
+import { hashBytes, isDocumentId, isStorageId, maxDocumentIdLength, type ApplyResult, type JobStore, type StagedDocument } from './job-store.ts';
 import { checkEstimateLock, estimateLockState, requireEstimateUnlocked } from './estimate-lock.ts';
 import { readAcceptedEstimatePacket } from './draws-operations.ts';
 import { drawsStoreFor } from './draws-store.ts';
@@ -143,15 +145,69 @@ function wholeNonNegative(value: unknown) {
 
 const snapshotKeys = ['jobId', 'customerName', 'customerPhone', 'siteLabel', 'templateId', 'draft', 'documents'];
 const documentKeys = ['id', 'name', 'mediaType', 'byteLength', 'sha256'];
-const draftKeys = ['jobId', 'templateId', 'templateName', 'taxApplied', 'lines', 'proposal'];
-const lineKeys = ['lineId', 'categoryId', 'name', 'unit', 'note', 'quantity', 'unitCostCents', 'markupBps', 'manualCostCents', 'link'];
+const draftKeys = ['jobId', 'templateId', 'templateName', 'taxApplied', 'categories', 'items', 'lines', 'proposal'];
+const lineKeys = ['lineId', 'categoryId', 'itemId', 'name', 'unit', 'note', 'quantity', 'unitCostCents', 'markupBps', 'manualCostCents', 'link'];
 
 function unknownKey(value: Record<string, unknown>, allowed: string[]) {
   return Object.keys(value).find((key) => !allowed.includes(key)) ?? null;
 }
 
 function badSnapshot(reason: string): never {
-  throw new OperationFailure('invalid_input', `snapshot: ${reason}`, { field: 'snapshot', reason });
+  throw new OperationFailure('invalid_input', reason, { field: 'snapshot', reason });
+}
+
+function validId(value: unknown): value is string {
+  return typeof value === 'string' && isStorageId(value);
+}
+
+function estimateListsProblem(draft: Record<string, unknown>, lines: unknown[]): string | null {
+  const hasLists = Object.hasOwn(draft, 'categories') || Object.hasOwn(draft, 'items');
+  if (!hasLists) {
+    for (const line of lines) {
+      if (isRecord(line) && Object.hasOwn(line, 'itemId')) return `line ${String(line.lineId)} has an itemId without categories and items`;
+    }
+    return null;
+  }
+  if (!Array.isArray(draft.categories) || !Array.isArray(draft.items)) return 'snapshot.draft requires both categories and items lists';
+
+  const categoryIds = new Set<string>();
+  const itemCategories = new Map<string, string>();
+  for (const [kind, entries, maxName] of [
+    ['category', draft.categories, 200],
+    ['item', draft.items, 500],
+  ] as const) {
+    const key = kind === 'category' ? 'categoryId' : 'itemId';
+    const allowed = kind === 'category' ? ['categoryId', 'code', 'name'] : ['itemId', 'categoryId', 'code', 'name'];
+    for (const [index, entry] of entries.entries()) {
+      const id: unknown = isRecord(entry) ? entry[key] : undefined;
+      if (!isRecord(entry) || !validId(id)) return `${kind} at entry ${index + 1} needs a valid ${key}`;
+      const extra = unknownKey(entry, allowed);
+      if (extra) return `${kind} ${id} ${extra} is not a ${kind} field`;
+      if (typeof entry.code !== 'string' || entry.code.length > 20) return `${kind} ${id} code must be text of at most 20 characters`;
+      if (typeof entry.name !== 'string' || entry.name.length < 1 || entry.name.length > maxName) {
+        return `${kind} ${id} name must be 1 to ${maxName} characters`;
+      }
+      if (kind === 'category') {
+        if (categoryIds.has(id)) return `category ${id} is listed twice`;
+        categoryIds.add(id);
+      } else {
+        if (itemCategories.has(id)) return `item ${id} is listed twice`;
+        if (typeof entry.categoryId !== 'string' || !categoryIds.has(entry.categoryId)) return `item ${id} needs a saved category`;
+        itemCategories.set(id, entry.categoryId);
+      }
+    }
+  }
+  const lineIds = new Set<string>();
+  for (const [index, line] of lines.entries()) {
+    if (!isRecord(line) || !validId(line.lineId)) return `line at entry ${index + 1} needs a valid lineId`;
+    if (lineIds.has(line.lineId)) return `line ${line.lineId} is listed twice`;
+    lineIds.add(line.lineId);
+    if (line.categoryId === '') return `line ${line.lineId} needs a categoryId`;
+    const category = typeof line.itemId === 'string' ? itemCategories.get(line.itemId) : undefined;
+    if (category === undefined) return `line ${line.lineId} needs a saved item`;
+    if (line.categoryId !== category) return `line ${line.lineId} category must match item ${String(line.itemId)}`;
+  }
+  return null;
 }
 
 /** The structure of a whole snapshot, before any saved state is read. Returns why it is malformed, or null. */
@@ -210,7 +266,7 @@ export function snapshotProblem(jobId: string, value: unknown): string | null {
     if (line.link !== 'calculated' && line.link !== 'overridden') return `line ${line.lineId} link must be calculated or overridden`;
     if (line.link === 'overridden' && line.manualCostCents === null) return `line ${line.lineId} is overridden without a manual cost`;
   }
-  return null;
+  return estimateListsProblem(draft, draft.lines);
 }
 
 /** Every saved snapshot fits the app's sync request. */
@@ -250,6 +306,9 @@ export function checkSnapshotTransition(
   carriedEstimate = false,
   carriedDocuments = false,
 ) {
+  if (previous?.draft && hasEstimateItems(previous.draft) && snapshot.draft && !hasEstimateItems(snapshot.draft)) {
+    badSnapshot('this estimate has items; reload the app');
+  }
   if (previous?.draft?.proposal && !snapshot.draft?.proposal) badSnapshot('snapshot.draft.proposal cannot remove the saved proposal');
   if (previous) checkEstimateLock(store, previous, snapshot);
   const template = templates.find((item) => item.id === snapshot.templateId);
@@ -294,7 +353,9 @@ export function checkSnapshotTransition(
       badSnapshot(`document ${document.id} name and mediaType must match the stored file`);
     }
   }
-  checkSnapshotSize(snapshot);
+  const next = upgradeForSave(snapshot);
+  checkSnapshotSize(next);
+  return next;
 }
 
 function checkLineName(name: string) {
@@ -412,8 +473,7 @@ export function checkAppCreate(store: JobStore, jobId: string, value: unknown): 
   const problem = snapshotProblem(jobId, value);
   if (problem) badSnapshot(problem);
   const snapshot = value as JobSnapshot;
-  checkSnapshotTransition(store, jobId, null, snapshot, true);
-  return snapshot;
+  return checkSnapshotTransition(store, jobId, null, snapshot, true);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -435,7 +495,18 @@ function requireDetails(snapshot: JobSnapshot, action: string) {
 
 function requireDraft(snapshot: JobSnapshot) {
   if (!snapshot.draft) throw new OperationFailure('estimate_not_started', 'Start the estimate from a template first.');
-  return snapshot.draft;
+  const problem = estimateListsProblem(snapshot.draft, snapshot.draft.lines);
+  if (problem) badSnapshot(problem);
+  return readEstimateDraft(snapshot.draft, templates.find((template) => template.id === snapshot.draft?.templateId));
+}
+
+function upgradeForSave(snapshot: JobSnapshot) {
+  const next = readEstimateSnapshot(snapshot);
+  if (next.draft) {
+    const problem = estimateListsProblem(next.draft, next.draft.lines);
+    if (problem) badSnapshot(problem);
+  }
+  return next;
 }
 
 function estimateError(error: unknown): never {
@@ -508,8 +579,9 @@ function revisionedWrite(
         return estimateError(error);
       }
       checkEstimateLock(context.store, current, next);
-      checkSnapshotSize(next);
-      return next;
+      const upgraded = upgradeForSave(next);
+      checkSnapshotSize(upgraded);
+      return upgraded;
     },
   );
   return writeAnswer(context.store, jobId, applied, input);
@@ -550,12 +622,45 @@ function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revisio
   const draft = requireDraft(snapshot);
   const rows = estimateRows(template, draft);
   const total = estimateTotalLabel(rows);
+  const categories = new Map(draft.categories.map((category) => [category.categoryId, {
+    ...category, itemIds: [] as string[],
+    costCents: null as number | null, markupCents: null as number | null, chargeCents: null as number | null,
+  }]));
+  const items = new Map(draft.items.map((item) => {
+    categories.get(item.categoryId)!.itemIds.push(item.itemId);
+    return [item.itemId, {
+      ...item, lineIds: [] as string[], costCents: 0, markupCents: 0, chargeCents: 0, incompleteCount: 0, overriddenCount: 0,
+    }];
+  }));
+  const projections = new Map(rows.flatMap((row) => row.kind === 'line' ? [[row.lineId, row.projection] as const] : []));
+  for (const line of draft.lines) {
+    const category = categories.get(line.categoryId)!;
+    const item = items.get(line.itemId)!;
+    const projection = projections.get(line.lineId)!;
+    const { usedCostCents, chargeBeforeTaxCents } = projection;
+    item.lineIds.push(line.lineId);
+    if (line.link === 'overridden') item.overriddenCount += 1;
+    if (chargeBeforeTaxCents === null || usedCostCents === null) {
+      item.incompleteCount += 1;
+      continue;
+    }
+    const markupCents = chargeBeforeTaxCents - usedCostCents;
+    item.costCents += usedCostCents;
+    item.markupCents += markupCents;
+    item.chargeCents += chargeBeforeTaxCents;
+    category.costCents = (category.costCents ?? 0) + usedCostCents;
+    category.markupCents = (category.markupCents ?? 0) + markupCents;
+    category.chargeCents = (category.chargeCents ?? 0) + chargeBeforeTaxCents;
+  }
   return {
     jobId: snapshot.jobId,
     revision,
     templateId: draft.templateId,
     taxApplied: false,
     proposal: proposalContent(draft),
+    categories: [...categories.values()],
+    items: [...items.values()].map((item) => item.lineIds.length && !item.incompleteCount
+      ? item : { ...item, costCents: null, markupCents: null, chargeCents: null }),
     rows: rows.map((row) => row.kind === 'category'
       ? row
       : { ...row, helper: row.projection.link === 'overridden' ? 'disconnected' : 'connected', calculation: calculationText(row) }),
@@ -574,7 +679,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     name: 'template.read',
     tool: 'template_read',
     title: 'Read an estimate template',
-    description: 'Read a reusable estimate template with its categories, lines, unit costs and markup. Starting an estimate copies it; the template itself never changes.',
+    description: 'Read reusable estimate categories and items with cost codes, plus their lines, unit costs and markup. Starting an estimate copies the template.',
     access: 'read',
     revisioned: false,
     idempotent: true,
@@ -654,7 +759,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
       return {
         jobId: input.jobId,
         revision: job.revision,
-        snapshot: job.snapshot,
+        snapshot: readEstimateSnapshot(job.snapshot),
         createdBy: job.createdBy ?? null,
         createdAt: job.createdAt ?? null,
         history: job.history.map((entry) => historyView(entry)),
@@ -868,7 +973,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     name: 'estimate.read',
     tool: 'estimate_read',
     title: 'Read the estimate and Estimate Helper',
-    description: 'Read the estimate lines, Estimate Helper calculations and proposal content of a saved revision. Missing quantities and unknown proposal costs stay unknown.',
+    description: 'Read saved estimate categories, cost-coded items and their totals, along with the lines, Estimate Helper and proposal content. Missing amounts stay unknown.',
     access: 'read',
     revisioned: false,
     idempotent: true,

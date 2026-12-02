@@ -1,7 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { appRequestLimit, documentRequestLimit, isDocumentName, isMediaType, refusedJsonNumber, refusedJsonNumberMessage } from '../src/jobs/limits.ts';
-import { canonicalJson, type Actor, type JobDocument } from '../src/jobs/revision.ts';
+import { readEstimateSnapshot, sameJobSnapshot, type Actor, type JobDocument } from '../src/jobs/revision.ts';
 import { isDocumentId, isStorageId, type JobStore } from './job-store.ts';
+import { handleDevicePage } from './device-edits-mailbox.ts';
+import { isDevicePageOrigin } from '../src/offline/device-edits.ts';
 import {
   OperationFailure,
   catalogView,
@@ -30,7 +32,7 @@ export function loopbackRejection(method: string | undefined, headers: IncomingM
   const host = header(headers, 'host');
   if (host !== '127.0.0.1' && !/^127\.0\.0\.1:\d+$/.test(host)) return 'foreign_host';
   const origin = header(headers, 'origin');
-  if (origin && !/^http:\/\/127\.0\.0\.1:\d+$/.test(origin)) return 'foreign_origin';
+  if (origin && !isDevicePageOrigin(origin)) return 'foreign_origin';
   if ((method ?? 'GET').toUpperCase() === 'POST' && !header(headers, 'content-type').toLowerCase().startsWith('application/json')) {
     return 'unsupported_content_type';
   }
@@ -144,6 +146,18 @@ export async function handleApi(store: JobStore, request: IncomingMessage, respo
     if (request.method === 'GET' && url.pathname === '/api/operations') {
       return sendJson(response, 200, { operations: catalogView() });
     }
+    if (request.method === 'POST' && parts[0] === 'api' && parts[1] === 'device-page' && parts.length === 3) {
+      const origin = header(request.headers, 'origin');
+      // Vite rewrites the upstream Host. Fetch Metadata still describes the page's same-origin request.
+      if (!isDevicePageOrigin(origin) || header(request.headers, 'sec-fetch-site') !== 'same-origin') {
+        return rejectGuard(response, 'foreign_origin');
+      }
+      const route = parts[2]!;
+      if (!['exchange', 'close', 'claim', 'applied', 'finish'].includes(route)) {
+        return sendJson(response, 404, { error: 'unknown_route' });
+      }
+      return sendJson(response, 200, handleDevicePage(store, route, await readJson(request, appRequestLimit)));
+    }
     if (operationRoute) {
       const body = await readJson(request, documentRequestLimit);
       const actor = validActor(body.actor);
@@ -170,7 +184,7 @@ export async function handleApi(store: JobStore, request: IncomingMessage, respo
         // As job.create: the same create again returns the job; a different create for an existing job is job_exists.
         // Both answers carry the saved job, which the app compares with its own copy.
         const first = store.readRevision(jobId, 1);
-        const replay = first != null && canonicalJson(first.snapshot) === canonicalJson(snapshot);
+        const replay = first != null && sameJobSnapshot(first.snapshot, snapshot);
         return sendJson(response, replay ? 200 : 409, replay ? created : { ...created, error: 'job_exists' });
       }
       return sendJson(response, 200, created);
@@ -180,7 +194,7 @@ export async function handleApi(store: JobStore, request: IncomingMessage, respo
       if (!isStorageId(jobId)) return sendJson(response, 400, { error: 'invalid_id' });
       const job = store.readJob(jobId);
       if (!job) return sendJson(response, 404, { error: 'unknown_job' });
-      return sendJson(response, 200, job);
+      return sendJson(response, 200, { ...job, snapshot: readEstimateSnapshot(job.snapshot) });
     }
     if (parts[0] === 'api' && parts[1] === 'jobs' && parts[2] && parts[3] === 'draft' && parts.length === 4 && request.method === 'POST') {
       const jobId = decodeURIComponent(parts[2]);
