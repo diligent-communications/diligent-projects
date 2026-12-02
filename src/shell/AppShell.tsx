@@ -38,7 +38,7 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
   meta?: ReactNode;
   actions?: ReactNode;
   children: ReactNode;
-  settings?: SettingsAvailability & { backHref?: string };
+  settings?: SettingsAvailability & { backHref?: string; sectionBack?: { label: string; href: string } };
 }) {
   const counts = useTabCounts();
   const nav = navModel(route, jobId, { ...stage, toConfirm: stage.toConfirm ?? counts[`schedule:${jobId}`] ?? null }, jobCount, settings);
@@ -169,14 +169,16 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
           </header>
           <main className="app-main">
             {nav.back ? (
-              <header className="view-head settings-head">
+              <header className="view-head settings-head" data-settings-detail={settings?.sectionBack ? true : undefined}>
                 <span className="settings-path" aria-hidden="true">Settings <span>/</span></span>
-                <a className="settings-mobile-back" href={settingsIndex ? nav.back.href ?? '#/' : settingsHref()}
-                  aria-label={settingsIndex ? nav.back.label : undefined}>
+                <a className="settings-mobile-back" href={settings?.sectionBack?.href ?? (settingsIndex ? nav.back.href ?? '#/' : settingsHref())}
+                  aria-label={settings?.sectionBack?.label ?? (settingsIndex ? nav.back.label : undefined)}>
                   <Icon name="back" />
-                  {settingsIndex ? null : 'Settings'}
+                  {settingsIndex || settings?.sectionBack ? null : 'Settings'}
                 </a>
+                {settings?.sectionBack && <span className="settings-path theme-section-back"><a href={settings.sectionBack.href}>{settings.sectionBack.label}</a> <span>/</span></span>}
                 <h1><span className="settings-index-title">Settings</span><span className="settings-path-title">{title}</span></h1>
+                {actions}
               </header>
             ) : title === null ? (
               <header className="view-head">

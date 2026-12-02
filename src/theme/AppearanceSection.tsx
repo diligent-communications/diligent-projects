@@ -1,8 +1,10 @@
-import { useRef, useState, useSyncExternalStore } from 'react';
+import { useId, useRef, useState, useSyncExternalStore } from 'react';
 import { SettingsGroup } from '../billing/SettingsScreen.tsx';
 import type { SettingsSection } from '../settings/sections.ts';
 import { SettingsRow } from '../shell/SettingsRow.tsx';
+import { themeEditorHref } from '../shell/routes.ts';
 import { appAppearance, type AppearanceState } from './appearance.ts';
+import { NewThemeDialog, ThemeConfirmation } from './NewThemeDialog.tsx';
 import { themePresets } from './presets.js';
 import { themeFilename, themeFileText } from './theme-file.ts';
 import { themeModes, type ThemeForm, type ThemeSeeds } from './theme.js';
@@ -28,13 +30,33 @@ function Feedback({ state }: { state: AppearanceState['feedback'] }) {
   return <span className="settings-feedback" role="status">{state === 'saving' ? 'Saving…' : 'Saved'}</span>;
 }
 
+type ThemeOption = { id: string; name: string };
+
+function ThemeMenu({ theme, custom, disabled, duplicate, remove }: {
+  theme: ThemeOption; custom: boolean; disabled: boolean; duplicate: () => void; remove: () => void;
+}) {
+  const id = useId();
+  const menu = useRef<HTMLDivElement>(null);
+  return <>
+    <button type="button" className="button theme-more" aria-label={`More ${theme.name}`} popoverTarget={id} disabled={disabled}>More</button>
+    <div ref={menu} id={id} popover="auto" className="theme-menu" role="group" aria-label={theme.name}>
+      {custom && <a href={themeEditorHref(theme.id)} onClick={() => menu.current?.hidePopover()}>Edit</a>}
+      <button type="button" onClick={() => { menu.current?.hidePopover(); duplicate(); }}>Duplicate</button>
+      {custom && <button type="button" onClick={() => { menu.current?.hidePopover(); remove(); }}>Delete</button>}
+    </div>
+  </>;
+}
+
 export function AppearanceRows({ groups: [modeGroup, themeGroup, customGroup], state, appearance }: {
   groups: Groups;
   state: AppearanceState;
-  appearance: Pick<ReturnType<typeof appAppearance>, 'choose' | 'revert' | 'importTheme' | 'getTheme'>;
+  appearance: Pick<ReturnType<typeof appAppearance>, 'choose' | 'revert' | 'importTheme' | 'getTheme' | 'saveTheme' | 'removeTheme'>;
 }) {
   const importer = useRef<HTMLInputElement>(null);
   const [exportError, setExportError] = useState<{ id: string; message: string }>();
+  const [dialog, setDialog] = useState<{ name: 'new'; source?: ThemeOption } | { name: 'delete'; theme: ThemeOption }>();
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string>();
   const refusal = state.error ? { message: state.error, revert: () => void appearance.revert() } : undefined;
   const modeFeedback = state.target?.row === 'mode';
   const themeTarget = state.target?.row === 'theme' ? state.target.id : undefined;
@@ -56,8 +78,17 @@ export function AppearanceRows({ groups: [modeGroup, themeGroup, customGroup], s
     window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
   }
 
-  function option({ id: themeId, name, description, light, dark }: {
-    id: string; name: string; description: string; light: ThemeSeeds; dark: ThemeSeeds;
+  async function removeTheme(id: string) {
+    setDeleting(true);
+    setDeleteError(undefined);
+    const answer = await appearance.removeTheme(id);
+    setDeleting(false);
+    if (answer.ok) setDialog(undefined);
+    else setDeleteError(answer.error.message);
+  }
+
+  function option({ id: themeId, name, description, light, dark, custom = false }: {
+    id: string; name: string; description: string; light: ThemeSeeds; dark: ThemeSeeds; custom?: boolean;
   }) {
     const id = `theme-${themeId}`;
     const checked = state.choice.theme === themeId;
@@ -76,6 +107,9 @@ export function AppearanceRows({ groups: [modeGroup, themeGroup, customGroup], s
           </span>
           <button type="button" className="button theme-export" aria-label={`Export ${name}`}
             onClick={() => void exportTheme(themeId)}>Export</button>
+          <ThemeMenu theme={{ id: themeId, name }} custom={custom} disabled={!state.canChoose}
+            duplicate={() => setDialog({ name: 'new', source: { id: themeId, name } })}
+            remove={() => { setDeleteError(undefined); setDialog({ name: 'delete', theme: { id: themeId, name } }); }} />
           {themeTarget === themeId ? <Feedback state={state.feedback} /> : null}
         </SettingsRow>
         {exportError?.id === themeId && <div className="field-error settings-refusal" role="alert">{exportError.message}</div>}
@@ -104,14 +138,18 @@ export function AppearanceRows({ groups: [modeGroup, themeGroup, customGroup], s
         </SettingsGroup>
         <section className="settings-group theme-custom-group" data-settings-group={customGroup.id} aria-label={customGroup.title}>
           <h3>{customGroup.title}</h3>
-          <button type="button" className="button theme-import" disabled={!state.canChoose}
-            onClick={() => importer.current?.click()}>Import</button>
+          <div className="theme-group-actions">
+            <button type="button" className="button theme-import" disabled={!state.canChoose}
+              onClick={() => importer.current?.click()}>Import</button>
+            <button type="button" className="button button-main" disabled={!state.canChoose}
+              onClick={() => setDialog({ name: 'new' })}>New theme</button>
+          </div>
           <input ref={importer} hidden type="file" accept=".json" onChange={(event) => {
             const file = event.currentTarget.files?.[0];
             event.currentTarget.value = '';
             if (file) void appearance.importTheme(file);
           }} />
-          <div className="settings-block" hidden={!importStatus && !state.customThemes.length}>
+          <div className="settings-block">
             {importStatus && <SettingsRow id="theme-import" title="Import" description="">
               {importStatus.kind === 'refused' ? <span className="field-error" role="alert">{importStatus.message}</span> : (
                 <div className="settings-feedback theme-import-feedback" role="status">
@@ -124,13 +162,23 @@ export function AppearanceRows({ groups: [modeGroup, themeGroup, customGroup], s
                 </div>
               )}
             </SettingsRow>}
+            {!state.customThemes.length && <p className="theme-empty">No themes of your own yet.</p>}
             {state.customThemes.map(({ id, name, startedFrom, seeds }) => {
               const starter = themePresets.find((preset) => preset.id === startedFrom);
-              return option({ id, name, description: starter ? `Started from ${starter.name}` : '', ...seeds });
+              return option({ id, name, description: starter ? `Started from ${starter.name}` : '', ...seeds, custom: true });
             })}
           </div>
+          <p className="theme-recovery">Lost in a theme? Add <a href="?theme=default#/settings/appearance">?theme=default</a> to the address.</p>
         </section>
       </div>
+      {dialog?.name === 'new' && <NewThemeDialog sources={[...themePresets, ...state.customThemes]} source={dialog.source}
+        appearance={appearance} close={() => setDialog(undefined)} created={(theme) => {
+          setDialog(undefined);
+          window.location.hash = themeEditorHref(theme.id);
+        }} />}
+      {dialog?.name === 'delete' && <ThemeConfirmation title={`Delete ${dialog.theme.name}?`} accept={deleting ? 'Deleting…' : 'Delete'}
+        description="It is removed from this install. If it is in use, the app goes back to GitHub."
+        pending={deleting} error={deleteError} close={() => setDialog(undefined)} confirm={() => void removeTheme(dialog.theme.id)} />}
     </>
   );
 }

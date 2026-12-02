@@ -4,7 +4,8 @@
  */
 
 export type BillingView = { name: 'invoices' } | { name: 'invoice'; invoiceId: string } | { name: 'customers' };
-export type SettingsRoute = { name: 'settings'; section: string | null };
+export type SettingsRoute = { name: 'settings'; section: string | null; themeId?: string };
+export type ThemeNavigationGuard = (leave: () => void, stay: () => void) => void;
 
 export type JobRoute = { jobId: string } & (
   | { name: 'job' | 'estimate' | 'preview' | 'schedule' }
@@ -34,7 +35,11 @@ export function billingViewFromParts(parts: readonly string[]): BillingView | nu
 /** The hash identifies the job on every job screen. */
 export function routeFromHash(hash: string): Route {
   const parts = hash.replace(/^#/, '').split('/').filter(Boolean);
-  if (parts[0] === 'settings') return { name: 'settings', section: parts[1] ? decodePart(parts[1]) ?? parts[1] : null };
+  if (parts[0] === 'settings') {
+    const section = parts[1] ? decodePart(parts[1]) ?? parts[1] : null;
+    const themeId = section === 'appearance' && parts[2] === 'theme' && parts.length === 4 ? decodePart(parts[3]) : null;
+    return themeId ? { name: 'settings', section, themeId } : { name: 'settings', section };
+  }
   if (parts[0] === 'billing' && parts[1] === 'settings') return { name: 'settings', section: null };
   const billing = billingViewFromParts(parts);
   if (billing) return { name: 'billing', view: billing };
@@ -47,6 +52,7 @@ export function routeFromHash(hash: string): Route {
 }
 
 export const jobHref = (jobId: string, part?: 'estimate' | 'preview' | 'schedule' | 'draws') => `#/job/${encodeURIComponent(jobId)}${part ? `/${part}` : ''}`;
+export const themeEditorHref = (id: string) => `#/settings/appearance/theme/${encodeURIComponent(id)}`;
 
 export function invoiceHref(invoiceId: string) {
   return `#/billing/invoice/${encodeURIComponent(invoiceId)}`;

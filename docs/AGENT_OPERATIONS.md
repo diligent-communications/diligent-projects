@@ -369,9 +369,9 @@ Over MCP, call `theme_get`, write `result.theme` as the JSON file, then pass tha
 | Catalog name | Access | App action | HTTP route | CLI | MCP tool |
 | --- | --- | --- | --- | --- | --- |
 | `theme.list` | read | Settings: Appearance | `POST /api/operations/theme.list` | `projects theme.list` | `theme_list` |
-| `theme.get` | read | Settings: Appearance, Export on starter and custom theme rows | `POST /api/operations/theme.get` | `projects theme.get --out <path>` | `theme_get` |
-| `theme.save` | write | Settings: Appearance, Import under Your themes | `POST /api/operations/theme.save` | `projects theme.save --file <path>` | `theme_save` |
-| `theme.remove` | write | Theme editor (planned) | `POST /api/operations/theme.remove` | `projects theme.remove` | `theme_remove` |
+| `theme.get` | read | Settings: Appearance, Edit, Export and Start from | `POST /api/operations/theme.get` | `projects theme.get --out <path>` | `theme_get` |
+| `theme.save` | write | Settings: Appearance, New theme, Duplicate, Save and Import | `POST /api/operations/theme.save` | `projects theme.save --file <path>` | `theme_save` |
+| `theme.remove` | write | Settings: Appearance, Delete under Your themes | `POST /api/operations/theme.remove` | `projects theme.remove` | `theme_remove` |
 | `theme.choose` | write | Settings: Appearance, Mode or Theme | `POST /api/operations/theme.choose` | `projects theme.choose` | `theme_choose` |
 
 ## Parity checklist: Shell

@@ -23,6 +23,7 @@ import { NewJobDialog, emptyJobDetails, type JobCreateInput } from './NewJobDial
 import { SheetGrid, SheetJobContext } from '../grid/SheetGrid';
 import { BillingRoute } from '../billing/BillingRoute';
 import { SettingsPage } from '../settings/SettingsPage';
+import type { ThemeNavigationGuard } from '../shell/routes.ts';
 import { useDocumentTitle } from './document-title';
 import { AppShell } from '../shell/AppShell';
 import { areaTitle } from '../shell/nav';
@@ -91,6 +92,7 @@ export function JobApp() {
   // Settings uses the job the person came from, and returns to the exact screen.
   const [settingsJobId, setSettingsJobId] = useState(activeJob);
   const settingsBackHref = useRef<string>(window.history.state?.projectsSettingsBack ?? '#/');
+  const themeNavigationGuard = useRef<ThemeNavigationGuard | null>(null);
   const [settingsLockReads, setSettingsLockReads] = useState(0);
   const [writerId] = useState(() => `tab-${crypto.randomUUID()}`);
   const [sessions, setSessions] = useState(() => new Map<string, LocalRecord | null>(activeJob ? [[activeJob, null]] : []));
@@ -106,10 +108,8 @@ export function JobApp() {
   useDocumentTitle(activeJob ? `${routeTitles[route.name]} ${activeJob}` : routeTitles[route.name], 0);
 
   useEffect(() => {
-    const onHash = (event: HashChangeEvent) => {
-      const next = routeFromHash(window.location.hash);
+    function showRoute(next: Route, previousHref: string) {
       if (next.name === 'settings') {
-        const previousHref = new URL(event.oldURL).hash || '#/';
         const backHref = window.history.state?.projectsSettingsBack
           ?? (routeFromHash(previousHref).name === 'settings' ? settingsBackHref.current : previousHref);
         settingsBackHref.current = backHref;
@@ -122,6 +122,18 @@ export function JobApp() {
         setSettingsJobId(null);
       }
       setRoute(next);
+    }
+    let shownHref = window.location.hash || '#/';
+    const onHash = () => {
+      const nextHref = window.location.hash || '#/';
+      if (nextHref === shownHref) return;
+      const leave = () => {
+        showRoute(routeFromHash(nextHref), shownHref);
+        shownHref = nextHref;
+      };
+      const stay = () => window.history.replaceState(window.history.state, '', shownHref);
+      if (themeNavigationGuard.current) themeNavigationGuard.current(leave, stay);
+      else leave();
     };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
@@ -214,7 +226,7 @@ export function JobApp() {
         </AppShell>
       ) : null}
       {route.name === 'settings' ? (
-        <SettingsPage route={route} backHref={settingsBackHref.current} jobCount={allJobs} estimateSettings={
+        <SettingsPage route={route} backHref={settingsBackHref.current} jobCount={allJobs} themeNavigationGuard={themeNavigationGuard} estimateSettings={
           settingsJobId && settingsLock && settingsLock.history.length > 0 ? (
             <EstimateUnlockSettings key={settingsJobId} jobId={settingsJobId} lock={settingsLock} onChange={() => setSettingsLockReads((count) => count + 1)} />
           ) : undefined
