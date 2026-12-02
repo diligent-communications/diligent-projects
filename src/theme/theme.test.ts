@@ -1,0 +1,187 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { parse, type AtRule, type Rule } from 'postcss';
+import { colourSnapshot, readColourBaseline } from '../../checks/theme-colours.ts';
+import { themePrefix, themeSchema, themeValues } from './values.js';
+
+const src = new URL('../', import.meta.url);
+const read = (path: string) => readFileSync(new URL(path, src), 'utf8').replaceAll('\r\n', '\n');
+const dark = '(prefers-color-scheme: dark)';
+const primer = /--(?:(?:fg|bg|border)Color-|control-(?:transparent-)?bgColor-|overlay-backdrop-bgColor|shadow-floating-)[\w-]*/g;
+
+// Frozen schema 1 as specified in issue #95.
+const schema = [
+  ["The frame", 'window content sidebar header tabs panel statusbar menu dialog backdrop'],
+  ["Text", 'text text-muted text-on-accent'],
+  ["Lines", 'border border-muted focus'],
+  ["Accent", 'accent accent-text accent-tint'],
+  ["Controls and states", 'control control-hover control-active input hover selected neutral-tint fill-muted'],
+  ["The sheet", 'sheet sheet-header sheet-rule band-category band-category-text band-sub band-sub-text row-hover row-selected row-muted total'],
+  ["Status", 'success-text success-tint success-edge attention-text attention-tint attention-edge danger-text danger-tint danger-edge done-text done-tint'],
+  ["Money rows", 'money-green-text money-green-tint money-green-edge money-yellow-text money-yellow-tint money-yellow-edge money-red-text money-red-tint money-red-edge money-gray-text'],
+  ["Shadow", 'shadow'],
+];
+const expectedRegistry = schema.flatMap(([group, names]) => names!.split(' ').map((name) => ({ name, group })));
+const expectedProperties = expectedRegistry.map(({ name }) => `--theme-${name}`);
+const primerEquivalents = {
+  '--bgColor-default': 'window content header tabs panel menu dialog input sheet',
+  '--bgColor-inset': 'sidebar statusbar',
+  '--overlay-backdrop-bgColor': 'backdrop',
+  '--fgColor-default': 'text band-sub-text',
+  '--fgColor-muted': 'text-muted money-gray-text',
+  '--fgColor-onEmphasis': 'text-on-accent band-category-text',
+  '--borderColor-default': 'border',
+  '--borderColor-muted': 'border-muted sheet-rule',
+  '--borderColor-accent-emphasis': 'focus',
+  '--bgColor-accent-emphasis': 'accent',
+  '--fgColor-accent': 'accent-text',
+  '--bgColor-accent-muted': 'accent-tint',
+  '--control-bgColor-rest': 'control',
+  '--control-bgColor-hover': 'control-hover',
+  '--control-bgColor-active': 'control-active row-selected',
+  '--control-transparent-bgColor-hover': 'hover',
+  '--control-transparent-bgColor-selected': 'selected',
+  '--bgColor-neutral-muted': 'neutral-tint',
+  '--bgColor-muted': 'fill-muted sheet-header band-sub total',
+  '--bgColor-emphasis': 'band-category',
+  '--fgColor-success': 'success-text money-green-text',
+  '--bgColor-success-muted': 'success-tint money-green-tint',
+  '--borderColor-success-emphasis': 'success-edge money-green-edge',
+  '--fgColor-attention': 'attention-text money-yellow-text',
+  '--bgColor-attention-muted': 'attention-tint money-yellow-tint',
+  '--borderColor-attention-emphasis': 'attention-edge money-yellow-edge',
+  '--fgColor-danger': 'danger-text money-red-text',
+  '--bgColor-danger-muted': 'danger-tint money-red-tint',
+  '--borderColor-danger-emphasis': 'danger-edge money-red-edge',
+  '--fgColor-done': 'done-text',
+  '--bgColor-done-muted': 'done-tint',
+};
+
+function rule(css: string, selector: string, media?: string): Rule {
+  const root = parse(css);
+  const frame = media === undefined ? root : root.nodes.find((node): node is AtRule =>
+    node.type === 'atrule' && node.name === 'media' && node.params === media);
+  const match = frame?.nodes?.find((node): node is Rule => node.type === 'rule' && node.selector === selector);
+  assert.ok(match, `Missing ${selector} in ${media ?? 'the default palette'}`);
+  return match;
+}
+
+function declarations(rule: Rule): [property: string, value: string][] {
+  return rule.nodes.flatMap((node) => node.type === 'decl' ? [[node.prop, node.value]] : []);
+}
+
+const themeCss = read('theme/theme.css');
+const valuesCss = (media?: string) => declarations(rule(themeCss, ':root', media)).filter(([name]) => name.startsWith(themePrefix));
+
+test('theme schema 1 has the 60 ordered names and groups in both palettes', () => {
+  assert.equal(themeSchema, 1);
+  assert.equal(themePrefix, '--theme-');
+  assert.deepEqual(themeValues.map(({ name, group }) => ({ name, group })), expectedRegistry);
+  for (const { label, description } of themeValues) {
+    assert.ok(label.trim());
+    assert.ok(description.trim() && !description.includes('\n'));
+  }
+  for (const media of [undefined, dark]) {
+    const values = valuesCss(media);
+    assert.deepEqual(values.map(([name]) => name), expectedProperties);
+    for (const [, value] of values) assert.match(value, /^#[0-9a-f]{6}(?:[0-9a-f]{2})?$/);
+  }
+  const all: string[] = [];
+  parse(themeCss).walkDecls(/^--theme-/, (entry) => { all.push(entry.prop); });
+  assert.deepEqual(all, [...expectedProperties, ...expectedProperties]);
+  for (const file of ['theme/theme.css', 'theme/values.js']) {
+    assert.doesNotMatch(read(file), /\bimport\b|\burl\s*\(/i);
+  }
+  assert.doesNotMatch(read('theme/values.js'), /#[0-9a-f]{3,8}\b|\b(?:rgb|hsl|color-mix)a?\(/i);
+});
+
+test('both theme palettes retain the Primer defaults and the two reserved row colours', () => {
+  for (const media of [undefined, dark]) {
+    const originals = new Map([
+      ...declarations(rule(read('design/tokens.css'), ':root', media)),
+      ...declarations(rule(read('design/projects.css'), ':root', media)),
+    ]);
+    const palette = new Map(valuesCss(media));
+    for (const [original, names] of Object.entries(primerEquivalents)) {
+      assert.ok(originals.has(original), original);
+      for (const name of names.split(' ')) assert.equal(palette.get(themePrefix + name), originals.get(original), name);
+    }
+    assert.equal(palette.get('--theme-shadow'), originals.get('--shadow-floating-small')?.match(/-3px (#[0-9a-f]{6})[0-9a-f]{2},/)?.[1]);
+    assert.equal(palette.get('--theme-row-hover'), palette.get('--theme-text') + '0a');
+    assert.equal(palette.get('--theme-row-muted'), media ? '#14181e' : '#f8f8f9');
+  }
+});
+
+test('the browser-ready shared files match their recorded LF byte counts and hashes', () => {
+  const record = read('theme/SHARED.md');
+  assert.match(record, /Theme schema: 1/);
+  const files = [...record.matchAll(/^\| `([^\x60]+)` \| (\d+) \| `([0-9a-f]{64})` \|$/gm)];
+  assert.deepEqual(files.map(([, file]) => file), ['theme.css', 'values.js']);
+  for (const [, file, bytes, sha] of files) {
+    const value = read(`theme/${file}`);
+    assert.equal(Buffer.byteLength(value), Number(bytes), file);
+    assert.equal(createHash('sha256').update(value).digest('hex'), sha, file);
+  }
+});
+
+test('the shell names theme surfaces and the screen bridge covers remaining Primer consumers', () => {
+  for (const file of ['design/ui.css', 'schedule/schedule.css', 'design/paper.css']) {
+    assert.doesNotMatch(read(file), primer, file);
+  }
+  const bridge = declarations(rule(read('design/theme-bridge.css'), ':root', 'screen'));
+  const aliases = new Map(bridge);
+  for (const file of readdirSync(src, { recursive: true, withFileTypes: true })) {
+    if (!file.isFile() || !file.name.endsWith('.css')) continue;
+    const path = join(file.parentPath, file.name);
+    parse(readFileSync(path, 'utf8')).walkDecls(({ value }) => {
+      for (const name of value.match(primer) ?? []) assert.ok(aliases.has(name), `${name} in ${file.name}`);
+    });
+  }
+  for (const [name, value] of bridge) {
+    const target = /^var\((--[\w-]+)\)$/.exec(value)?.[1];
+    assert.ok(target && [...expectedProperties, '--shadow-small', '--shadow-large'].includes(target), name);
+    assert.ok(!name.startsWith('--rs-'), name);
+  }
+  const grid = {
+    '--paper': 'sheet', '--dg-row-alt': 'sheet', '--ink': 'text', '--ink-mid': 'text-muted',
+    '--border': 'border', '--accent': 'accent-text', '--on-accent': 'text-on-accent', '--late': 'attention-text',
+    '--dg-header-bg': 'sheet-header', '--dg-row-rule-color': 'sheet-rule', '--dg-column-rule-color': 'sheet-rule',
+  };
+  for (const [name, theme] of Object.entries(grid)) assert.equal(aliases.get(name), `var(--theme-${theme})`, name);
+  assert.match(read('main.tsx'), /import '\.\/design\/tokens\.css';\nimport '\.\/theme\/theme\.css';\nimport '\.\/design\/grid-vars\.css';[\s\S]*import '\.\/design\/theme-bridge\.css';/);
+});
+
+test('paper and print use all 60 light values and paper keeps its nine approved colours', () => {
+  const css = read('design/projects.css');
+  const page = declarations(rule(css, '.paper,\n.invoice-face,\n.packet-sheet,\n.draw-packet'));
+  const print = declarations(rule(css, ':root', 'print'));
+  assert.deepEqual(page.filter(([name]) => name.startsWith(themePrefix)), valuesCss());
+  assert.deepEqual(print.filter(([name]) => name.startsWith(themePrefix)), valuesCss());
+  const fixed = new Map(page);
+  for (const [name, value] of Object.entries({
+    '--paper': '#fafaf9', '--ink': '#1c1917', '--muted': '#57534e', '--surface': '#ffffff',
+    '--line': '#d6d3d1', '--band': '#f5f5f4', '--select': '#e7e5e4', '--override': '#9f1239',
+    '--override-surface': '#fff1f2',
+  })) assert.equal(fixed.get(name), value, name);
+});
+
+test('every existing shell, Schedule and paper colour resolves to the before value in light and dark', () => {
+  const files = ['design/ui.css', 'design/projects.css', 'design/paper.css', 'design/grid-vars.css', 'schedule/schedule.css'];
+  const fromScope = (snapshot: ReturnType<typeof colourSnapshot>) =>
+    Object.fromEntries(Object.entries(snapshot).filter(([key]) => files.includes(key.split(' | ')[0]!)));
+  const before = fromScope(readColourBaseline());
+  const after = fromScope(colourSnapshot());
+  for (const [selector, surface] of [
+    ['.app-main', 'content'], ['.view-head', 'header'], ['.job-tabs', 'tabs'],
+  ]) {
+    const key = `design/ui.css | ${selector} | background`;
+    const defaults = ['#ffffff', '#0d1117'].map((value) =>
+      `if(style(--theme-${surface}: ${value}): transparent; else: ${value})`);
+    assert.deepEqual(after[key], [defaults], selector);
+    delete after[key];
+  }
+  assert.deepEqual(after, before);
+});
