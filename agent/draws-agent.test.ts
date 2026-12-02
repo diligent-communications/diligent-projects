@@ -97,6 +97,13 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
   assert.deepEqual((accepted.history as { actor: unknown }).actor, { kind: 'agent', label });
   const book = accepted.book as DrawBook;
   assert.deepEqual(book.lines.map((line) => [line.lineId, line.approvedCents]), priced.map((row) => [row.lineId, row.projection.chargeBeforeTaxCents]));
+  const readBook = (ok(await call('draws.get_book', { jobId })).data as { book: DrawBook }).book;
+  assert.deepEqual(readBook.categories[0], { categoryId: 'rough-carpentry', name: 'Rough carpentry', code: '0600' });
+  assert.deepEqual(readBook.lines.map(({ lineId, itemId, itemCode, itemName, costCode }) => [lineId, itemId, itemCode, itemName, costCode]), [
+    ['materials', 'framing', '0610', 'Framing', '0610'],
+    ['carpet', 'flooring-and-doors', '0910', 'Flooring and doors', '0910'],
+    ['exterior-doors', 'flooring-and-doors', '0910', 'Flooring and doors', '0910'],
+  ]);
   assert.equal(book.contingency.fundedCents, 500_000);
   assert.equal(ok(await call('estimate.accept', { jobId, requestId: `${jobId}-accept`, contingencyCents: 500_000 })).replayed, true);
   refusedWith(await call('estimate.accept', { jobId, requestId: `${jobId}-accept-2` }), 'book_exists');
@@ -142,7 +149,7 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
   assert.deepEqual(header, { contractCents, billedCents: 0, leftCents: contractCents });
   const draft = ok(await call('draws.get_draw', { jobId, drawId: 'draw-1' })).data as {
     blockers: string[]; contingency: { remainingCents: number }; wholeJob: unknown;
-    helperRows: { lineId: string; finalCents: number; differenceCents: number }[];
+    helperRows: { lineId: string; finalCents: number; differenceCents: number; itemId?: string; itemCode?: string; itemName?: string }[];
   };
   assert.deepEqual(draft.blockers, []);
   assert.deepEqual(draft.wholeJob, {
@@ -150,6 +157,8 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
     finalCents: contractCents + overage.amountCents, differenceCents: overage.amountCents,
   });
   const focusRow = draft.helperRows.find((item) => item.lineId === line.lineId);
+  assert.deepEqual(draft.helperRows.map(({ lineId, itemId, itemCode, itemName }) => [lineId, itemId, itemCode, itemName]),
+    readBook.lines.map(({ lineId, itemId, itemCode, itemName }) => [lineId, itemId, itemCode, itemName]));
   assert.equal(focusRow?.finalCents, line.approvedCents);
   assert.equal(focusRow?.differenceCents, 0);
 

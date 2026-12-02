@@ -47,6 +47,34 @@ const twoDrafts = run(fourTones(), { type: 'create_draft', drawId: 'd2' }).draws
 const fixedColumns = drawColumns(twoDrafts, twoDrafts[0]!, false);
 const plusColumns = drawColumns(twoDrafts, twoDrafts[0]!, true);
 
+test('item bands gather split lines at the first line, with code labels and plain legacy lines', () => {
+  const book = fourTones();
+  book.categories[0]!.code = '0300';
+  const [foundation, walls, grading, paintA, paintB] = book.lines;
+  Object.assign(foundation!, { itemId: 'site', itemCode: '0310', itemName: 'Site prep' });
+  Object.assign(grading!, { itemId: 'site', itemCode: '0310', itemName: 'Site prep' });
+  Object.assign(walls!, { itemId: 'walls', itemCode: '0320', itemName: walls!.label });
+  Object.assign(paintA!, { itemId: 'paint', itemCode: '', itemName: paintA!.label });
+  const otherSiteLine = { ...paintB!, lineId: 'ln-survey', categoryId: foundation!.categoryId, label: 'Survey' };
+  const layoutOnly = { ...paintB!, lineId: 'ln-layout', label: 'Layout notes', itemId: 'layout', itemName: 'Layout' };
+  // The category and the item are both split. The ungrouped Survey follows both Site prep lines.
+  book.lines.splice(2, 0, otherSiteLine);
+  book.lines.push(layoutOnly);
+  const { sheet } = sheetFor(book);
+  assert.deepEqual(sheet.slice(0, 13).map((row) => row.kind === 'band' ? [row.className, row.name] : row.key), [
+    ['row-band-category', '0300 — Site work'],
+    ['row-band-sub', '0310 — Site prep'],
+    'line:ln-foundation', 'line:ln-grading', 'line:ln-survey',
+    ['row-band-category', 'Framing'],
+    ['row-band-sub', `0320 — ${walls!.label}`],
+    'line:ln-walls',
+    ['row-band-category', 'Finishes'],
+    'line:ln-paint-a', 'line:ln-paint-b',
+    ['row-band-sub', 'Layout'], 'line:ln-layout',
+  ]);
+  assert.ok(sheet.some((row) => row.key === 'contingency:c1'));
+});
+
 test('Draws sheet: Draw columns before the helper, no sorting, and the selected Draw on the right on a phone', () => {
   assert.deepEqual(fixedColumns.map((column) => column.key), ['item', 'approved', 'draw:d1', 'draw:d2', 'prior', 'percent', 'left', 'final', 'difference', 'done', 'suggested', 'status']);
   assert.deepEqual(fixedColumns.map((column) => column.title), ['Estimate line', 'Approved', 'Draft', 'Draft', 'Prior', '%', 'Left', 'Final', 'Difference', 'Done', 'Suggested', 'Status']);

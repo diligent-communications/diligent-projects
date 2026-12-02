@@ -93,7 +93,7 @@ export function statusWord(status: ProfitStatus): string {
 export type DrawTotalsRow = WholeJobFigures & { amounts: Record<string, number>; priorCents?: number; billableCents?: number | null };
 
 export type DrawSheetRow =
-  | { kind: 'band'; key: string; className: 'row-band-category'; name: string }
+  | { kind: 'band'; key: string; className: 'row-band-category' | 'row-band-sub'; name: string }
   | { kind: 'line'; key: string; className: string; line: DrawHelperRow }
   | { kind: 'total'; key: 'total' | 'change-orders-total' | 'whole-job'; className: 'row-total'; label: string; totals: DrawTotalsRow }
   | { kind: 'change-order-draft'; key: string; className: 'draws-line'; order: ChangeOrder }
@@ -121,6 +121,10 @@ export function drawLineTotals(lines: readonly DrawHelperRow[], columns: DrawCol
   };
 }
 
+function bandName(name: string, code?: string): string {
+  return code ? `${code} — ${name}` : name;
+}
+
 /**
  * The sheet, in the order the Draw screen and packet use. A line is tinted by its state (green, yellow, red); a gray
  * line stays plain. The totals row sums the fixed-price lines only, so it sits under them, before Contingency.
@@ -129,13 +133,38 @@ export function drawLineTotals(lines: readonly DrawHelperRow[], columns: DrawCol
 export function drawSheetRows(book: DrawBook, lines: readonly DrawHelperRow[], draws: readonly Draw[], columns: DrawColumnAmounts, editable: boolean): DrawSheetRow[] {
   const sheet: DrawSheetRow[] = [];
   const bidLines = lines.filter((line) => !line.changeOrderId);
+  const bookLines = new Map(book.lines.map((line) => [line.lineId, line]));
   const lineRow = (line: DrawHelperRow): DrawSheetRow => {
     const tone = line.status.tone === 'gray' ? '' : ` tone-${line.status.tone}`;
     return { kind: 'line', key: lineKey(line.lineId), className: `draws-line${tone}${line.done ? ' is-closed' : ''}`, line };
   };
   for (const group of groupLinesForPacket(book, bidLines)) {
-    sheet.push({ kind: 'band', key: `band:${group.categoryId}`, className: 'row-band-category', name: group.heading });
-    sheet.push(...group.lines.map(lineRow));
+    sheet.push({ kind: 'band', key: `band:${group.categoryId}`, className: 'row-band-category', name: bandName(group.heading, group.code) });
+    const items = new Map<string, DrawHelperRow[]>();
+    for (const line of group.lines) {
+      const itemId = bookLines.get(line.lineId)?.itemId;
+      if (!itemId) continue;
+      const siblings = items.get(itemId);
+      if (siblings) siblings.push(line);
+      else items.set(itemId, [line]);
+    }
+    for (const line of group.lines) {
+      const item = bookLines.get(line.lineId);
+      if (!item?.itemId) {
+        sheet.push(lineRow(line));
+        continue;
+      }
+      const siblings = items.get(item.itemId);
+      if (!siblings) continue;
+      items.delete(item.itemId);
+      if (item.itemName && (item.itemCode || siblings.length > 1 || item.itemName !== line.label)) {
+        sheet.push({
+          kind: 'band', key: `item-band:${group.categoryId}:${item.itemId}`, className: 'row-band-sub',
+          name: bandName(item.itemName, item.itemCode),
+        });
+      }
+      sheet.push(...siblings.map(lineRow));
+    }
   }
   const costPlusJob = book.pricing === 'cost_plus';
   const totaledLines = bidLines.filter((line) => (line.pricing === 'cost_plus') === costPlusJob);

@@ -882,6 +882,88 @@ test('estimate.accept builds the Draw book from the estimate; a Prospect job has
   failure(run('estimate.accept', { jobId: 'SYN-JOB-NONE', requestId: 'x' }), 404, 'unknown_job');
 });
 
+test('estimate reacceptance adds and refreshes item facts by line ID while keeping the old Draw, bill and limits', () => {
+  const store = freshStore();
+  const jobs = jobStoreOf(store);
+  const jobId = 'SYN-DRAW-ITEMS';
+  const run = (name: string, input: Record<string, unknown> = {}) =>
+    ok(runOperation(jobs, name, { jobId, ...input }, agent, now));
+  run('job.create', { customerName: 'Synthetic Customer', siteLabel: 'Sample House' });
+  let estimateRevision = run('estimate.start', { baseRevision: 1, requestId: 'start' }).revision;
+  const estimate = (name: string, input: Record<string, unknown>) => {
+    estimateRevision = run(`estimate.${name}`, { baseRevision: estimateRevision, requestId: `estimate-${estimateRevision}`, ...input }).revision;
+  };
+  estimate('set_quantity', { lineId: 'exterior-doors', quantity: 3 });
+  estimate('put_category', { categoryId: 'rough-carpentry', code: '0300', name: 'Structure' });
+  estimate('put_item', { itemId: 'framing', code: '0310', name: 'Framing scope' });
+  estimate('put_item', { itemId: 'flooring-and-doors', code: '' });
+  const accepted = run('estimate.accept', { requestId: 'first-accept', contingencyCents: 5000 });
+  assert.deepEqual(accepted.book.categories[0], { categoryId: 'rough-carpentry', name: 'Structure', code: '0300' });
+  assert.deepEqual(accepted.book.lines.map(({ lineId, itemId, itemCode, itemName, costCode }) => [lineId, itemId, itemCode, itemName, costCode]), [
+    ['materials', 'framing', '0310', 'Framing scope', '0310'],
+    ['carpet', 'flooring-and-doors', '', 'Flooring and doors', null],
+    ['exterior-doors', 'flooring-and-doors', '', 'Flooring and doors', null],
+  ]);
+  let revision = accepted.revision;
+  const write = (name: string, input: Record<string, unknown>) => {
+    const result = run(name, { baseRevision: revision, requestId: `draw-${revision}`, ...input });
+    revision = result.revision;
+    return result.book;
+  };
+  const billId = 'sample-bill';
+  const drawId = 'draw-1';
+  write('draws.register_bill', { source: 'synthetic_feed', bill: {
+    billId, vendorLabel: 'Sample Supply', billNumber: 'SYN-001', description: 'Invoice', amountCents: 500, costCode: '0310',
+  } });
+  assert.deepEqual(run('draws.suggest_bill_matches', { billId }).data, [
+    { lineId: 'materials', label: 'Materials', reasons: ['Cost code 0310'], score: 10 },
+  ]);
+  assert.equal(store.read(jobId)?.book.bills[0]?.attachedLineId, null);
+  write('draws.attach_bill', { billId, lineId: 'materials' });
+  write('draws.add_change_order', { changeOrder: { changeOrderId: 'co-1', description: 'Sample change', amountCents: 500 } });
+  write('draws.approve_change_order', { changeOrderId: 'co-1', approvedBy: 'Synthetic Customer', approvedOn: '2026-11-30' });
+  write('draws.create_draft', { drawId });
+  write('draws.set_tax_rate', { drawId, taxRateBps: 0 });
+  write('draws.set_line_amount', { drawId, lineId: 'materials', currentCents: 100 });
+  write('contract.record_signed', { signedBy: 'Synthetic Customer', signedOn: '2026-11-30' });
+
+  // Restore the pre-item shape before issue so the saved packet has the older fingerprint and field set.
+  const legacy = store.apply(jobId, {
+    baseRevision: revision, requestId: 'legacy-shape', contentHash: 'legacy-shape',
+    meta: { actor: agent, operation: 'fixture', at: now() },
+  }, (book) => ({ data: null, book: {
+    ...book,
+    categories: book.categories.map(({ code, ...category }) => category),
+    lines: book.lines.map(({ itemId, itemCode, itemName, ...line }) => ({ ...line, costCode: null })),
+  } }));
+  assert.equal(legacy.status, 'accepted');
+  revision += 1;
+  const issued = write('draws.issue_draw', { drawId });
+  const packet = JSON.stringify(run('draws.reprint_packet', { drawId }).data);
+  const old = (run('draws.get_book').data as { book: DrawBook }).book;
+  assert.equal(old.categories[0]?.code, undefined);
+  assert.ok(old.lines.every((line) => !('itemId' in line)));
+  assert.equal(store.read(jobId)?.revision, revision, 'reads write no Draw revision');
+
+  write('estimate.unlock', { reason: 'Synthetic label revision' });
+  estimate('put_category', { categoryId: 'rough-carpentry', code: '0400', name: 'Structure revised' });
+  estimate('put_item', { itemId: 'framing', code: '0410', name: 'Framing revised' });
+  const amended = run('estimate.accept', { requestId: 'reaccept', estimateRevision });
+  assert.deepEqual(amended.book.categories[0], { categoryId: 'rough-carpentry', name: 'Structure revised', code: '0400' });
+  assert.deepEqual(amended.book.lines.map(({ lineId, itemId, itemCode, itemName, costCode }) => [lineId, itemId, itemCode, itemName, costCode]), [
+    ['materials', 'framing', '0410', 'Framing revised', '0410'],
+    ['carpet', 'flooring-and-doors', '', 'Flooring and doors', null],
+    ['exterior-doors', 'flooring-and-doors', '', 'Flooring and doors', null],
+    ['co-1', undefined, undefined, undefined, null],
+  ]);
+  assert.deepEqual(amended.book.lines.map(({ itemId, itemCode, itemName, costCode, ...line }) => line),
+    issued.lines.map(({ costCode, ...line }) => line));
+  for (const key of ['draws', 'bills', 'contingency', 'changeOrders'] as const) {
+    assert.equal(JSON.stringify(amended.book[key]), JSON.stringify(issued[key]), key);
+  }
+  assert.equal(JSON.stringify(run('draws.reprint_packet', { drawId }).data), packet);
+});
+
 test('Cost-Plus job and row pricing are fixed when an estimate is reaccepted', () => {
   const store = freshStore();
   const jobs = jobStoreOf(store);
