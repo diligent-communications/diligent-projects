@@ -76,8 +76,8 @@ test('Item grows only at 1000 px and wider', () => {
   }
   for (const width of [1000, 1280, 1920]) {
     assert.equal(columnsAtWidth(fixedColumns, width).find((column) => column.key === 'item')?.grow, true, `${width} px Item grows`);
-    assert.equal(itemWidth(grownColumns(columnsAtWidth(fixedColumns, width), 1360)), 408, `${width} px fixed-price Item grows`);
-    assert.equal(itemWidth(grownColumns(columnsAtWidth(plusColumns, width), 1360)), 456, `${width} px Cost-Plus Item grows`);
+    assert.equal(itemWidth(grownColumns(columnsAtWidth(fixedColumns, width), 1360)), 520, `${width} px fixed-price Item grows`);
+    assert.equal(itemWidth(grownColumns(columnsAtWidth(plusColumns, width), 1360)), 568, `${width} px Cost-Plus Item grows`);
   }
 });
 
@@ -90,9 +90,14 @@ test('Draws columns grow Item and only Item', () => {
   assert.deepEqual(fixedColumns.filter((column) => column.grow).map((column) => column.key), ['item']);
   assert.deepEqual(plusColumns.filter((column) => column.grow).map((column) => column.key), ['item']);
   const rooms = [
+    [748, 200, 200],
     [752, 200, 200],
-    [1160, 216, 264],
-    [1360, 408, 456],
+    [880, 200, 200],
+    [1040, 200, 248],
+    [1044, 204, 252],
+    [1160, 320, 368],
+    [1172, 332, 380],
+    [1360, 520, 568],
   ] as const;
   for (const [room, item, plusItem] of rooms) {
     const grown = grownColumns(fixedColumns, room);

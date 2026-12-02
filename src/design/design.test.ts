@@ -242,8 +242,8 @@ test('the phone header never hides a dialog its actions open: an open modal that
   }
 });
 
-test('a sheet grows a column only on an uncapped page, so the helper pane opening or closing never changes its widths', async () => {
-  const { roomForGrowth, helperWidthFor } = await import('../grid/layout.ts');
+test('sheets use their own working width with the shell panels open, closed or resized', async () => {
+  const { grownColumns } = await import('../grid/layout.ts');
   const { DEFAULT_SHELL_LAYOUT, helperWidth, sidebarWidth } = await import('../shell/resize.ts');
   const app = read('../ui/JobApp.tsx');
   const css = ['../ui/job.css', '../schedule/schedule.css', '../billing/billing.css', '../draws/draws.css', 'ui.css'].map((file) => withoutComments(read(file))).join('\n');
@@ -261,25 +261,23 @@ test('a sheet grows a column only on an uncapped page, so the helper pane openin
     assert.ok(app.includes(`estimate-app ${sheet.shell}`), `${sheet.shell} is a page JobApp draws`);
     if (/grow: true/.test(read(sheet.file))) assert.ok(uncapped(sheet.shell), `${sheet.file} grows a column, so its page ${sheet.shell} must not be capped`);
   }
-  // Draws grows Item, so its page is uncapped, the same as Estimate. A capped page is still checked below:
-  // the open and closed pane would count different rooms, and the grid would be made again on every toggle.
   assert.equal(uncapped('draws-shell'), true, 'the Draws page is not capped');
   assert.equal(uncapped('estimate-shell'), true);
 
-  // Why a capped page may not grow: the pane takes less than its own width from the sheet there, so the room counted
-  // with the pane open and with it closed differ, and the grid would be made again on every toggle.
-  const sheetWidth = (window: number, paneOpen: boolean, cap: number | null, layout = DEFAULT_SHELL_LAYOUT) => {
-    const main = window - sidebarWidth(layout) - (paneOpen ? helperWidth(layout, window) : 0);
-    return (cap === null ? main : Math.min(cap, main)) - 32;
-  };
-  for (const window of [1280, 1366, 1440, 1536, 1600, 1920]) {
-    assert.equal(helperWidth(DEFAULT_SHELL_LAYOUT, window), helperWidthFor(window), `${window} px, the shell and the sheet agree on the default width`);
-    assert.equal(roomForGrowth(sheetWidth(window, false, null), window, false), roomForGrowth(sheetWidth(window, true, null), window, true), `${window} px, uncapped: the same room`);
-    const resized = { sidebarWidth: 230, collapsed: false, helperWidth: 444 };
-    const pane = helperWidth(resized, window);
-    assert.equal(roomForGrowth(sheetWidth(window, false, null, resized), window, false, pane), roomForGrowth(sheetWidth(window, true, null, resized), window, true, pane), `${window} px, resized: the same room`);
+  const columns = [{ key: 'item', title: 'Item', type: 'text' as const, width: 120, grow: true }];
+  const sheetWidth = (viewport: number, open: boolean, cap = Infinity, layout = DEFAULT_SHELL_LAYOUT) =>
+    Math.min(cap, viewport - sidebarWidth(layout) - (open ? helperWidth(layout, viewport) : 0)) - 32 - 2;
+  for (const viewport of [1280, 1366, 1440, 1536, 1600, 1920]) {
+    for (const layout of [DEFAULT_SHELL_LAYOUT, { sidebarWidth: 230, collapsed: false, helperWidth: 444 }]) {
+      const closed = grownColumns(columns, sheetWidth(viewport, false, Infinity, layout))[0]!.width;
+      const open = grownColumns(columns, sheetWidth(viewport, true, Infinity, layout))[0]!.width;
+      assert.equal(closed - open, helperWidth(layout, viewport), `${viewport} px: growth gives back the docked width`);
+    }
   }
-  assert.notEqual(roomForGrowth(sheetWidth(1440, false, 1120), 1440, false), roomForGrowth(sheetWidth(1440, true, 1120), 1440, true), '1440 px, capped: the room differs');
+  for (const open of [false, true]) {
+    const capped = sheetWidth(1440, open, 1120);
+    assert.equal(grownColumns(columns, capped)[0]!.width, capped, 'the cap simply changes the room measured by the grid');
+  }
 });
 
 test('settings rows size controls independently and stack the label at phone widths', () => {

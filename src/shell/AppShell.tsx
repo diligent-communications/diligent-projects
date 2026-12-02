@@ -20,6 +20,12 @@ const HeadSlot = createContext<HTMLElement | null>(null);
 const JobFacts = createContext<ReactNode>(null);
 const shellStorage = () => window.localStorage;
 
+export function focusResizeHandle(handle: HTMLElement) {
+  const current = handle.ownerDocument.activeElement;
+  if (current?.matches('.sheet-grid .cell-slot :is(input:not([type="checkbox"], [type="radio"]), textarea, select, [contenteditable="true"])')) return;
+  handle.focus({ preventScroll: true });
+}
+
 export function AppShell({ route, jobId, customer, stage, jobCount, title, meta, actions, children, settings }: {
   route: Route;
   jobId: string;
@@ -97,7 +103,7 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
           const element = frame.current;
           if (!element || activeDrag.current || !event.isPrimary || event.button !== 0) return;
           event.preventDefault();
-          event.currentTarget.focus({ preventScroll: true });
+          focusResizeHandle(event.currentTarget);
           activeDrag.current = dragPanel(event.nativeEvent, event.currentTarget,
             (delta) => writePanelWidths(element, movePanel(layout, panel, delta, window.innerWidth, false), window.innerWidth),
             (delta) => {

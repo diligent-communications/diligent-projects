@@ -31,7 +31,7 @@ test('new columns use the nearest kept predecessor, preserve the kept layout, an
     { key: 'total', width: 190 }, { key: 'retired', width: 100 }, { key: 'draw-1', width: 160 },
   ] }));
   const open = createLayoutVisit(() => storage);
-  const store = open('fixture', 'wide', columns, columns, 1200, narrow);
+  const store = open('fixture', 'wide', columns, 1200, narrow);
   const expected = [
     { key: 'label', width: 220 }, { key: 'total', width: 190 }, { key: 'draw-1', width: 160 },
     { key: 'draw-2', width: 135 }, { key: 'draw-3', width: 145, hidden: true },
@@ -43,7 +43,7 @@ test('new columns use the nearest kept predecessor, preserve the kept layout, an
   assert.deepEqual(JSON.parse(storage.getItem(key)!).columns, changed.slice(0, -1));
   const nextColumns = columns.filter(({ key }) => key !== 'draw-2').map((column) => ({ ...column }));
   nextColumns.splice(2, 0, { key: 'draw-4', title: 'Draw 4', type: 'cents', width: 130 });
-  assert.deepEqual(open('fixture', 'wide', nextColumns, nextColumns, 1200, narrow).load()?.columns, [
+  assert.deepEqual(open('fixture', 'wide', nextColumns, 1200, narrow).load()?.columns, [
     ...changed.slice(0, 3), { key: 'draw-4', width: 130 }, changed[4],
   ]);
 });
@@ -53,7 +53,7 @@ test('a column declared hidden is available in the standard view and stays hidde
   const defaults = defaultView('wide', 1200, columns, narrow).columns;
   assert.deepEqual(defaults.find(({ key }) => key === 'draw-3'), { key: 'draw-3', width: 145, hidden: true });
   storage.setItem(viewKey('fixture'), JSON.stringify({ columns: [{ key: 'label', width: 230 }] }));
-  const store = createLayoutVisit(() => storage)('fixture', 'wide', columns, columns, 1200, narrow);
+  const store = createLayoutVisit(() => storage)('fixture', 'wide', columns, 1200, narrow);
   assert.equal(store.load()?.columns.find(({ key }) => key === 'draw-3')?.hidden, true);
   store.save({ columns: defaults.map((column) => column.key === 'draw-3' ? { key: 'draw-3', width: 145 } : column) });
   assert.deepEqual(store.load()?.columns.find(({ key }) => key === 'draw-3'), { key: 'draw-3', width: 145 });
@@ -68,7 +68,7 @@ test('a phone never reads or writes layouts and only shows extra columns chosen 
     if (old) storage.setItem(oldKey, old);
     let accesses = 0;
     const visit = createLayoutVisit(() => { accesses++; return storage; });
-    const open = (shape = narrow) => visit('fixture', 'narrow', columns, columns, 360, shape);
+    const open = (shape = narrow) => visit('fixture', 'narrow', columns, 360, shape);
     assert.equal(open().load(), null);
     const store = open();
     const shown = [...defaults, { key: 'draw-1', width: 190 }];

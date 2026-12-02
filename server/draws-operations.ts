@@ -23,7 +23,7 @@ import { changeOrdersCategoryId, DrawsError, drawsIdPattern, formatMoney, isDraw
 import { reprintPacket, sha256Hex, sha256HexBytes } from '../src/draws/packet.ts';
 import { drawJobSummary, lineFinish, wholeJobFigures } from '../src/draws/sheet-figures.ts';
 import { lookupBills, preflightBill, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
-import { formatCents, maxUnlockReasonLength, projectLine } from '../src/estimate/model.ts';
+import { effectiveMarkup, formatCents, maxUnlockReasonLength, projectLine, readEstimateDraft } from '../src/estimate/model.ts';
 import { buildPacket, estimatePacketDigest, type Packet } from '../src/jobs/packet.ts';
 import {
   OperationFailure,
@@ -38,7 +38,7 @@ import {
   type OperationDefinition,
   type Workflow,
 } from './catalog.ts';
-import { templates } from './estimate-operations.ts';
+import { templates } from '../src/estimate/templates.ts';
 import { estimateLockState } from './estimate-lock.ts';
 import type { JobStore, StoredJob } from './job-store.ts';
 import { drawsStoreFor, sha256Bytes, type DrawsApplyResult, type DrawsChange, type DrawsRecord, type DrawsStore } from './draws-store.ts';
@@ -678,7 +678,7 @@ export function readAcceptedEstimatePacket(book: AcceptedPacketBook | null, revi
 
 function freezeAcceptedEstimatePacket(job: StoredJob, book: DrawBook, settings: ReturnType<BillingStore['read']>['settings'], acceptedAt: string): FrozenEstimatePacket {
   const templateId = job.snapshot.draft!.templateId;
-  const template = templates.find((item) => item.id === templateId) ?? { id: templateId, name: '', categories: [] };
+  const template = templates.find((item) => item.id === templateId) ?? { id: templateId, name: '', categories: [], defaultMarkupBps: 0 };
   const contingencyCents = book.contingency.fundedCents;
   const date = localBusinessDate(acceptedAt);
   const wording = settings.contract.text.replace(wordingField, (token, field: string) => {
@@ -711,7 +711,7 @@ function freezeAcceptedEstimatePacket(job: StoredJob, book: DrawBook, settings: 
 function bookFromEstimate(job: StoredJob, contingencyCents: number | null, pricing: DrawPricing, costPlusIds: ReadonlySet<string>): DrawBook {
   const { snapshot } = job;
   const { jobId } = snapshot;
-  const draft = snapshot.draft;
+  const draft = snapshot.draft && readEstimateDraft(snapshot.draft);
   if (!draft || draft.lines.length === 0) {
     throw new DrawsRefusal('estimate_incomplete', `Job ${jobId} has no estimate to accept yet. Start the estimate first.`, { jobId });
   }
@@ -720,7 +720,7 @@ function bookFromEstimate(job: StoredJob, contingencyCents: number | null, prici
   if (!customerLabel || !jobLabel) {
     throw new DrawsRefusal('estimate_incomplete', 'Enter the customer name and site before accepting the estimate; the Draw packets print them.', { jobId });
   }
-  const notReady = draft.lines.filter((line) => projectLine(line).chargeStatus !== 'ready').map((line) => line.lineId);
+  const notReady = draft.lines.filter((line) => projectLine(line, draft.defaultMarkupBps).chargeStatus !== 'ready').map((line) => line.lineId);
   if (notReady.length > 0) {
     throw new DrawsRefusal('estimate_incomplete', `Every estimate line needs a calculated amount before the estimate is accepted. Missing: ${notReady.join(', ')}.`, { lineIds: notReady });
   }
@@ -745,8 +745,8 @@ function bookFromEstimate(job: StoredJob, contingencyCents: number | null, prici
       pricing: costPlusIds.has(line.lineId) ? 'cost_plus' : pricing,
       categoryId: line.categoryId,
       label: line.name,
-      approvedCents: projectLine(line).chargeBeforeTaxCents as number,
-      markupBps: line.markupBps,
+      approvedCents: projectLine(line, draft.defaultMarkupBps).chargeBeforeTaxCents as number,
+      markupBps: effectiveMarkup(line, draft.defaultMarkupBps),
       manualCostCents: null,
       overrideCostCents: null,
       done: false,

@@ -55,7 +55,7 @@ test('one accepted edit replays the same revision and a stale write keeps the lo
   assert.equal(accepted.result.stable, true);
   server = accepted.job;
   assert.equal(server.history.length, 1);
-  assert.equal(server.snapshot.draft?.lines[0]?.quantity, 12);
+  assert.equal(server.snapshot.draft?.lines[0]?.quantityThousandths, 12000);
 
   const replay = submitSnapshot(server, { opId: 'op-qty-12', baseRevision: 1, snapshot: edited }, hash(edited));
   assert.deepEqual(replay.result, accepted.result);
@@ -73,7 +73,7 @@ test('one accepted edit replays the same revision and a stale write keeps the lo
   assert.equal(stale.result.status, 'conflict');
   assert.equal(stale.job.revision, serverAdvanced.job.revision);
   assert.equal(canonicalJson(stale.job.snapshot), canonicalJson(serverAdvanced.job.snapshot));
-  assert.equal(stale.job.snapshot.draft?.lines[0]?.quantity, 11);
+  assert.equal(stale.job.snapshot.draft?.lines[0]?.quantityThousandths, 11000);
 
   const local: LocalRecord = {
     snapshot: snapshot('SYN-JOB-1', 14),
@@ -96,12 +96,12 @@ test('one accepted edit replays the same revision and a stale write keeps the lo
     conflict: { serverRevision: stale.result.serverRevision, serverSnapshot: stale.result.prior },
     saveState: 'conflict' as const,
   };
-  assert.equal(kept.snapshot.draft?.lines[0]?.quantity, 14);
+  assert.equal(kept.snapshot.draft?.lines[0]?.quantityThousandths, 14000);
   assert.match(saveStatusText(kept), /still on this browser/);
   assert.match(saveStatusText({ ...local, baseRevision: null, pending: local.pending, saveState: 'offline', conflict: null }), /unreachable/);
   const changed = withLocalSnapshot({ ...local, pending: null, saveState: 'synced' }, snapshot('SYN-JOB-1', 15));
-  assert.equal(changed.pending?.snapshot.draft?.lines[0]?.quantity, 15);
-  assert.equal(template.categories[0]?.items[0]?.lines[0]?.quantity, 10);
+  assert.equal(changed.pending?.snapshot.draft?.lines[0]?.quantityThousandths, 15000);
+  assert.equal(template.categories[0]?.items[0]?.lines[0]?.quantityThousandths, 10000);
 });
 
 test('a blank browser adopts the server job and independent work becomes a conflict', () => {
@@ -144,14 +144,14 @@ test('a blank browser adopts the server job and independent work becomes a confl
   const conflicted = adoptOrConflict(independent, { revision: 4, snapshot: serverSnapshot });
   assert.equal(conflicted.saveState, 'conflict');
   assert.equal(conflicted.baseRevision, null);
-  assert.equal(conflicted.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 14);
+  assert.equal(conflicted.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantityThousandths, 14000);
   assert.equal(conflicted.conflict?.serverRevision, 4);
-  assert.equal(conflicted.conflict?.serverSnapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 10);
+  assert.equal(conflicted.conflict?.serverSnapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantityThousandths, 10000);
   const kept = keepBrowserCopy(conflicted);
   assert.equal(kept.conflict, null);
   assert.equal(kept.baseRevision, 4);
   assert.equal(kept.pending?.submitted, false);
-  assert.equal(kept.pending?.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 14);
+  assert.equal(kept.pending?.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantityThousandths, 14000);
   assert.match(snapshotDifferences(conflicted.snapshot, serverSnapshot).join('\n'), /quantity/);
 });
 
@@ -188,7 +188,7 @@ test("keeping this browser's copy without an estimate keeps the estimate the API
 
   // A browser copy that has its own estimate keeps it.
   const ownDraft = keepBrowserCopy(adoptOrConflict({ ...local, snapshot: snapshot('SYN-JOB-1', 7) }, { revision: 3, snapshot: serverSnapshot }));
-  assert.equal(ownDraft.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 7);
+  assert.equal(ownDraft.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantityThousandths, 7000);
 });
 
 test('a submitted operation keeps its content and a newer edit becomes the next operation', () => {
@@ -210,8 +210,8 @@ test('a submitted operation keeps its content and a newer edit becomes the next 
   const edited = withLocalSnapshot(record, snapshot('SYN-JOB-1', 12));
   assert.equal(edited.pending?.opId, 'op-sent');
   assert.equal(edited.pending?.submitted, true);
-  assert.equal(edited.pending?.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 10);
-  assert.equal(edited.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 12);
+  assert.equal(edited.pending?.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantityThousandths, 10000);
+  assert.equal(edited.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantityThousandths, 12000);
   assert.equal(edited.stored, false);
   assert.match(saveStatusText(edited), /Saving in this browser/);
   assert.match(saveStatusText({ ...edited, stored: true }), /Saved in this browser/);
@@ -226,11 +226,11 @@ test('a submitted operation keeps its content and a newer edit becomes the next 
   assert.equal(acked.baseRevision, 5);
   assert.notEqual(acked.pending?.opId, 'op-sent');
   assert.equal(acked.pending?.submitted, false);
-  assert.equal(acked.pending?.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 12);
+  assert.equal(acked.pending?.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantityThousandths, 12000);
   const retired = retireMismatchedOp(record);
   assert.notEqual(retired.pending?.opId, 'op-sent');
   assert.equal(retired.pending?.submitted, false);
-  assert.equal(retired.pending?.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 10);
+  assert.equal(retired.pending?.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantityThousandths, 10000);
   const accepted = submitSnapshot(
     createServerJob(sentSnapshot),
     { opId: 'op-sent', baseRevision: 1, snapshot: sentSnapshot },
@@ -338,8 +338,8 @@ test("keeping this tab's copy without an estimate keeps the estimate the other t
 
   // A tab copy that has its own estimate keeps it.
   const own = keepTabCopy({ ...record, snapshot: snapshot('SYN-TAB-KEEP', 7) });
-  assert.equal(own.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 7);
-  assert.equal(own.pending?.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 7);
+  assert.equal(own.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantityThousandths, 7000);
+  assert.equal(own.pending?.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantityThousandths, 7000);
 });
 
 test('a broadcast still reaches a stale tab whose local counter moved ahead', () => {
@@ -356,8 +356,8 @@ test('a broadcast still reaches a stale tab whose local counter moved ahead', ()
   const stored = localRecord(snapshot('SYN-BROADCAST', 13), { localRevision: 6, writerId: 'tab-a', stored: true });
   const next = adoptTabRecord(typed, stored);
   assert.equal(next.tabNotice?.localRevision, 6);
-  assert.equal(next.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 15);
-  assert.equal(next.tabNotice?.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 13);
+  assert.equal(next.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantityThousandths, 15000);
+  assert.equal(next.tabNotice?.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantityThousandths, 13000);
 });
 
 test('an idle tab takes a broadcast that only advanced the synced base revision', () => {
@@ -391,7 +391,7 @@ test('an idle tab takes a broadcast that only advanced the synced base revision'
   const refreshed = adoptTabRecord(noticed, acked);
   assert.equal(refreshed.tabNotice?.localRevision, 5);
   assert.equal(refreshed.tabNotice?.baseRevision, 5);
-  assert.equal(refreshed.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity, 33);
+  assert.equal(refreshed.snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantityThousandths, 33000);
 });
 
 test('the first write to a job saved before revisions were kept keeps its prior latest snapshot readable', () => {

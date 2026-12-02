@@ -133,11 +133,12 @@ export function estimateSheetRows(rows: readonly EstimateTableRow[], draft: Stru
       const total = estimateTotalLabel(details);
       const pricePending = total.incompleteCount > 0;
       const manualCount = details.filter((line) => line.projection.link === 'overridden').length;
-      const needsQuantity = details.some((line) => line.projection.chargeStatus === 'missing');
+      const needsQuantity = details.some((line) => line.projection.chargeStatus === 'missing' && line.projection.quantityStatus === 'missing');
+      const needsUnitCost = details.some((line) => line.projection.chargeStatus === 'missing' && line.unitCostCents === null);
       const expanded = open?.has(item.itemId) ?? false;
       sheet.push({ ...item, kind: 'item', key: `item:${item.itemId}`,
         className: manualCount ? 'row-item tone-red' : 'row-item', expanded, pricePending, manualCount,
-        helperLabel: manualCount ? `${manualCount} manual` : needsQuantity ? 'Needs a quantity' : 'Calculated',
+        helperLabel: manualCount ? `${manualCount} manual` : needsQuantity ? 'Needs a quantity' : needsUnitCost ? 'Needs a unit cost' : 'Calculated',
         lineCount: details.length, ...sheetAmounts(details, pricePending ? null : total.cents) });
       if (!expanded) continue;
       for (const line of details) {
