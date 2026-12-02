@@ -74,7 +74,7 @@ export function drawPaper(packet: DrawPacketView, business: Business, logo?: Pap
         { label: 'PAYEE OF CHECK', value: waiver.claimant },
         waiver.kind === 'conditional_final' ? { label: 'DISPUTED WORK', value: formatMoney(0) } : { label: 'THROUGH', value: date },
         { label: 'JOB / LOCATED AT', value: waiver.jobSite },
-        { label: 'JOB DESCRIPTION', value: packet.jobId },
+        { label: 'JOB DESCRIPTION', value: packet.jobLabel },
       ],
       right: [{ label: 'AMOUNT', value: formatMoney(waiver.amountCents) }, { label: 'OWNER', value: waiver.customer }],
       date, signer: waiver.signerName, company: waiver.claimant,

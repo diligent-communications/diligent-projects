@@ -183,7 +183,7 @@ test('paper.draw exports previews and kept Draw PDFs through HTTP, CLI and MCP, 
   const text = waiverPage.flatMap((command) => command.kind === 'text' ? [command.value] : []).join('\n');
   assert.match(text, /TRAINING PROGRESS RELEASE\nTraining citation/);
   assert.match(text, /MAKER OF CHECK\nSynthetic Bill To\nPAYEE OF CHECK\nExample Paper Works\nTHROUGH\nApril 7, 2041/);
-  assert.match(text, /JOB \/ LOCATED AT\n1 Training Lane\nJOB DESCRIPTION\njob-synthetic-1\nAMOUNT\n\$87\.82\nOWNER\nSynthetic Bill To/);
+  assert.match(text, /JOB \/ LOCATED AT\n1 Training Lane\nJOB DESCRIPTION\nTraining Workshop\nAMOUNT\n\$87\.82\nOWNER\nSynthetic Bill To/);
   assert.match(text, /Dated:\nApril 7, 2041\nAvery Example\nSignature of claimant \/ authorized agent\nCompany name\nExample Paper Works\nTitle\nTraining reference note\./);
   assert.ok(waiverPage.some((command) => command.kind === 'text' && command.face === 'bold' && command.value === 'Synthetic Bill To'));
 
