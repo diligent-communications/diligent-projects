@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { BillingSettings } from '../src/billing/model.ts';
 import { exclusionsId, paperIds, type ListEntry, type LoadFacts, type PaperEntry, type PaperId, type Slot, type Slots, type WordingId, type WordingStatus } from '../src/documents/wording.ts';
 import { canonicalJson, type Actor } from '../src/jobs/revision.ts';
 import { OperationFailure } from './catalog.ts';
+import { renameStoreFile } from './rename-store-file.ts';
 
 type Contents = {
   papers: Partial<Record<PaperId, PaperEntry>>;
@@ -62,7 +63,7 @@ export function createWordingStore(directory: string, legacySettings: () => Pick
   function save(database: Database) {
     const temp = `${path}.tmp`;
     writeFileSync(temp, `${JSON.stringify(database)}\n`);
-    renameSync(temp, path);
+    renameStoreFile(temp, path);
   }
 
   function read(at: string): Database {
