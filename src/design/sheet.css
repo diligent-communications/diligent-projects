@@ -434,7 +434,7 @@
   white-space: nowrap;
 }
 
-.sheet-grid [data-grid-host] .tabulator-row:is(.row-band-category, .row-band-sub) .tabulator-frozen:first-child:has(+ .tabulator-frozen:not(.tabulator-frozen-right)):has(.band-title) {
+.sheet-grid [data-grid-host] .tabulator-row:is(.row-band-category, .row-band-sub) .tabulator-frozen:first-child:has(~ .tabulator-cell.tabulator-frozen:not(.tabulator-frozen-right)):has(.band-title) {
   z-index: 12;
 }
 
@@ -452,6 +452,10 @@
 
 .sheet-grid [data-grid-host] .tabulator-row.row-item .tabulator-cell {
   min-height: calc(var(--base-size-32) + var(--base-size-4) - var(--borderWidth-thin));
+}
+
+.sheet-grid [data-grid-host] .tabulator-row.row-item .tabulator-cell:has(.cell-edit) {
+  padding-bottom: calc(var(--base-size-4) - var(--borderWidth-thin));
 }
 
 .sheet-grid [data-grid-host] .tabulator-row .tabulator-cell:has(.cell-indent) {
