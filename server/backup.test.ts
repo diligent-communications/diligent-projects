@@ -168,13 +168,18 @@ test('a used install archives and restores every store and issued fingerprint wi
   ok(api.call('theme.choose', { baseRevision: revision, requestId: 'backup-choose-custom', mode: 'dark', theme: theme.id }));
   const excluded = ['device-edits.json', 'jobs.json.tmp', 'documents/' + jobId + '/.staging-tmp', 'documents/' + jobId + '/.meta-tmp'].sort();
   for (const path of excluded) writeFileSync(join(original, path), 'Synthetic unsaved');
+  const stageFolder = '.staging-job-attachments';
+  const stageName = 'a175cefa-436d-4573-8e58-4554d16ef833';
+  writeFileSync(join(original, stageFolder, stageName + '.bytes'), 'Synthetic staged bytes');
+  writeFileSync(join(original, stageFolder, stageName + '.json'), 'Synthetic ownership record');
   const before = files(original);
   const { answer } = await api.post('backup.export');
   const manifest = ok<BackupManifest>(answer);
   assert.equal(manifest.schema, 'projects-backup/v1');
-  assert.deepEqual(manifest.leftOut, excluded);
+  assert.deepEqual(manifest.leftOut, [stageFolder, ...excluded]);
   assert.deepEqual(manifest.counts, { jobs: 2, schedules: 1, drawBooks: 1, invoices: 2, customers: 1, files: 9 });
-  const expected = [...before].filter(([path]) => !excluded.includes(path)).sort(([a], [b]) => a < b ? -1 : 1);
+  const expected = [...before].filter(([path]) => !excluded.includes(path) && !path.startsWith(stageFolder + '/'))
+    .sort(([a], [b]) => a < b ? -1 : 1);
   assert.deepEqual(manifest.entries, expected.map(([path, bytes]) => ({ path, byteLength: bytes.length, sha256: digest(bytes) })));
   assert.equal(manifest.totalBytes, expected.reduce((sum, [, bytes]) => sum + bytes.length, 0));
   const response = await fetch(api.url + '/api/backup');

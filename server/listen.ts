@@ -1,5 +1,6 @@
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
+import { recoverAttachmentStages } from './attachment-stage.ts';
 import { billingStoreFor } from './billing-store.ts';
 import { catchUpDrawInvoices } from './draw-invoices.ts';
 import { drawsStoreFor } from './draws-store.ts';
@@ -19,6 +20,8 @@ const server = createServer((request, response) => {
 server.listen(5199, '127.0.0.1', () => {
   // The listener owns the data-directory writer role. Recover synchronously before serving
   // requests or announcing readiness, so a duplicate launch that loses the bind cannot write.
+  recoverAttachmentStages(store.directory);
+  setInterval(() => recoverAttachmentStages(store.directory), 30_000).unref();
   try {
     const caughtUp = catchUpDrawInvoices(billingStoreFor(store), drawsStoreFor(store), new Date().toISOString());
     for (const item of caughtUp.issued) process.stdout.write(`issued missing invoice ${item.number} for ${item.jobId} Draw ${item.drawId}\n`);

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { maxDocumentBytes } from '../src/jobs/limits.ts';
 import {
@@ -16,6 +16,7 @@ import {
   type WriteMeta,
 } from '../src/jobs/revision.ts';
 import { renameStoreFile } from './rename-store-file.ts';
+import { stageAttachmentBytes } from './attachment-stage.ts';
 
 type Database = { jobs: Record<string, ServerJob> };
 export const jobBackupFiles = { record: 'jobs.json', files: /^documents\/[^/]+\/[^/]+$/ };
@@ -140,48 +141,15 @@ export function createJobStore(directory: string): JobStore {
     requireId(jobId);
     if (!isDocumentId(documentId)) throw new Error('invalid_id');
     if (bytes.length > maxDocumentBytes) throw new Error('document_too_large');
-    const folder = confinedPath(directory, ['documents', jobId]);
-    mkdirSync(folder, { recursive: true });
-    // A leading dot is not a storage ID, so a temporary file never shares a name with a document.
-    const tempPath = join(folder, `.staging-${randomUUID()}`);
-    let moved = false;
-    let byteRenameFailed = false;
+    const file = stageAttachmentBytes(directory, bytes, sha256);
     const staged: StagedDocument = {
       jobId,
       documentId,
       byteLength: bytes.length,
       sha256,
-      discard: () => {
-        if (moved) return;
-        try {
-          rmSync(tempPath, { force: true });
-        } catch (error) {
-          // Both attachment callers discard in finally. Keep the error from publishing the bytes.
-          if (!byteRenameFailed) throw error;
-        } finally {
-          byteRenameFailed = false;
-        }
-      },
+      discard: file.discard,
     };
-    try {
-      writeFileSync(tempPath, bytes);
-      const readBack = readFileSync(tempPath);
-      if (readBack.length !== bytes.length || hashBytes(readBack) !== sha256) throw new Error('document_write_unverified');
-    } catch (error) {
-      staged.discard();
-      throw error;
-    }
-    stagedFiles.set(staged, {
-      publish(destination) {
-        try {
-          renameSync(tempPath, destination);
-        } catch (error) {
-          byteRenameFailed = true;
-          throw error;
-        }
-        moved = true;
-      },
-    });
+    stagedFiles.set(staged, file);
     return staged;
   }
 
@@ -192,22 +160,36 @@ export function createJobStore(directory: string): JobStore {
     const metaName = `${document.id}.json`;
     requireId(metaName);
     const metaPath = confinedPath(directory, ['documents', jobId, metaName]);
+    const documents = confinedPath(directory, ['documents']);
+    const folder = confinedPath(directory, ['documents', jobId]);
+    const documentsEntry = lstatSync(documents, { throwIfNoEntry: false });
+    if (!documentsEntry) mkdirSync(documents);
+    else if (!documentsEntry.isDirectory()) throw new Error('document_id_exists');
+    const jobEntry = lstatSync(folder, { throwIfNoEntry: false });
+    if (!jobEntry) mkdirSync(folder);
+    else if (!jobEntry.isDirectory() || !readdirSync(documents).includes(jobId)) throw new Error('document_id_exists');
+
+    // Only ENOENT means an available name. lstat also sees links and aliases that existsSync or an unsuccessful
+    // read could confuse with absence. An occupied name must belong to this exact ID, including its casing.
+    const bytesEntry = lstatSync(bytesPath, { throwIfNoEntry: false });
+    const metaEntry = lstatSync(metaPath, { throwIfNoEntry: false });
+    if (bytesEntry || metaEntry) {
+      const names = readdirSync(folder);
+      if ((bytesEntry && (!bytesEntry.isFile() || !names.includes(document.id)))
+        || (metaEntry && (!metaEntry.isFile() || !names.includes(metaName)))) throw new Error('document_id_exists');
+    }
     const stored: JobDocument = { ...document, byteLength: staged.byteLength, sha256: staged.sha256 };
     const writeMeta = () => {
-      const metaTemp = join(confinedPath(directory, ['documents', jobId]), `.meta-${randomUUID()}`);
+      const metaTemp = join(folder, `.meta-${randomUUID()}`);
       writeFileSync(metaTemp, `${JSON.stringify(stored)}\n`);
       renameSync(metaTemp, metaPath);
     };
-    let metadata: string | undefined;
-    try {
-      metadata = readFileSync(metaPath, 'utf8');
-    } catch (error) {
-      // A failed read can hide the name and media type of an already-owned ID.
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
+    // If an occupied metadata path cannot be read, the caller must not repair it.
+    const metadata = metaEntry ? readFileSync(metaPath, 'utf8') : undefined;
     // A document ID names one file forever. Earlier revisions may still list it after it is removed from the job,
     // so stored bytes are never replaced: the same bytes are accepted as a repeat, different bytes are refused.
-    if (existsSync(bytesPath) || metadata !== undefined) {
+    if (bytesEntry || metaEntry) {
+      if (!bytesEntry) throw new Error('document_id_exists');
       let existing: Buffer | null = null;
       try {
         existing = readFileSync(bytesPath);
@@ -231,6 +213,20 @@ export function createJobStore(directory: string): JobStore {
         }
         staged.discard();
         return kept;
+      }
+      // A sidecar can be an occupied byte path for an ID ending in .json. Without that ID's own record,
+      // equality of bytes alone cannot establish that the existing file is its payload.
+      if (/\.json$/i.test(document.id)) {
+        const baseId = document.id.slice(0, -5);
+        if (isDocumentId(baseId) && lstatSync(confinedPath(folder, [baseId]), { throwIfNoEntry: false })) {
+          throw new Error('document_id_exists');
+        }
+        try {
+          const possibleSidecar = JSON.parse(existing.toString('utf8')) as JobDocument | null;
+          if (possibleSidecar?.id === baseId) throw new Error('document_id_exists');
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+        }
       }
       staged.discard();
       writeMeta();

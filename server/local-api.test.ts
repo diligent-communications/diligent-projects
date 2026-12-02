@@ -685,7 +685,7 @@ for (const caller of ['app upload', 'document.attach'] as const) {
     const oldMetadata = readFileSync(join(folder, 'old.json'));
     const oldJob = readFileSync(join(directory, 'jobs.json'));
     const destination = join(folder, 'new');
-    const publication = Object.assign(new Error('byte rename blocked'), { code: 'EBUSY', syscall: 'rename' });
+    const publication = Object.assign(new Error('byte rename failed'), { code: 'EIO', syscall: 'rename' });
     const cleanup = Object.assign(new Error('stage discard blocked'), { code: 'EPERM', syscall: 'rm' });
     const rename = fs.renameSync;
     const discard = fs.rmSync;
@@ -698,7 +698,7 @@ for (const caller of ['app upload', 'document.attach'] as const) {
       if (to === destination) {
         attempts += 1;
         if (blocked) {
-          assert.match(basename(String(from)), /^\.staging-/);
+          assert.match(basename(String(from)), /^[0-9a-f-]+\.bytes$/);
           stage = from;
           throw publication;
         }
@@ -776,7 +776,7 @@ for (const caller of ['app upload', 'document.attach'] as const) {
     assert.deepEqual(readFileSync(destination), newBytes);
     assert.deepEqual(readFileSync(join(folder, 'old')), oldBytes);
     assert.deepEqual(readFileSync(join(folder, 'old.json')), oldMetadata);
-    assert.ok(existsSync(stage));
+    assert.ok(!existsSync(stage));
   });
 }
 

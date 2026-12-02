@@ -97,8 +97,8 @@ test('discard still surfaces a cleanup failure when there was no failed byte pub
   const { store, previous } = seededJob(t);
   const bytes = Buffer.from('synthetic attachment bytes');
   const staged = store.stageDocument(previous.jobId, 'test-plan', bytes, hashBytes(bytes));
-  const folder = join(store.directory, 'documents', previous.jobId);
-  const [stage] = readdirSync(folder);
+  const folder = join(store.directory, '.staging-job-attachments');
+  const stage = readdirSync(folder).find((name) => name.endsWith('.bytes'));
   assert.ok(stage);
   const temporary = join(folder, stage);
   const cleanup = Object.assign(new Error('stage discard blocked'), { code: 'EPERM' });
