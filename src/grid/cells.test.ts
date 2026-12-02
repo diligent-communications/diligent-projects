@@ -71,6 +71,28 @@ test('the footer follows pending cell text over a saved or offline sheet record'
   }
 });
 
+test('equal percent, money and quantity display edits do not count as pending', async () => {
+  const { cellHasPendingEdit } = await vite.ssrLoadModule('/src/grid/cells.tsx') as CellsModule;
+  const { formatMoney, parseDrawAmount, parsePercent } = await import('../draws/model.ts');
+  const { textState } = await import('../draws/client.ts');
+  const { quantityEditUnresolved, quantityFieldAfterTyping } = await import('../estimate/quantity-input.ts');
+  const cents = (raw: string) => {
+    const amount = parseDrawAmount(raw);
+    return amount.kind === 'amount' ? amount.cents : null;
+  };
+  const cases = [
+    { saved: '50', typed: '50%', pending: textState('50%', 5000, parsePercent) !== null },
+    { saved: formatMoney(2500), typed: '25', pending: textState('25', 2500, cents) !== null },
+    { saved: '2', typed: '2.000', pending: quantityEditUnresolved(quantityFieldAfterTyping(2000, '2.000')) },
+  ];
+  for (const { saved, typed, pending } of cases) {
+    assert.notEqual(typed, saved);
+    assert.equal(cellHasPendingEdit(pending ? 'pending' : 'saved'), false, typed);
+  }
+  assert.equal(cellHasPendingEdit(textState('50.01%', 5000, parsePercent) ? 'pending' : 'saved'), true);
+  assert.equal(cellHasPendingEdit('refused'), true);
+});
+
 test('regression: a blur from a redraw the app causes never saves half-typed text; only the person leaving the cell saves', async () => {
   const { cellBlurHandler } = await vite.ssrLoadModule('/src/grid/cells.tsx') as CellsModule;
   // The saved quantity is 120. A stray "q", then Backspace: the box is empty, its row's class changes, and the grid
