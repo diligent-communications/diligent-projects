@@ -62,6 +62,7 @@
   "design/paper.css | @media screen and (max-width: 700px) | .packet-sheet [data-packet=\"proposal\"] .packet-table tbody tr | border-bottom": [["1px solid #d1d9e0","1px solid #3d444d"]],
   "design/paper.css | @media screen and (max-width: 700px) | .packet-sheet [data-pricing] td:nth-child(2), .packet-sheet [data-owner-paid] td:nth-child(3), .packet-sheet [data-schedule] td:nth-child(1) | color": [["#59636e","#9198a1"]],
   "design/paper.css | @media screen and (max-width: 700px) | .packet-sheet [data-pricing] td:nth-child(3), .packet-sheet [data-owner-paid] td:nth-child(4), .packet-sheet [data-schedule] td:nth-child(4) | color": [["#59636e","#9198a1"]],
+  "design/paper.css | @media screen and (max-width: 700px) | .packet-sheet [data-packet=\"contract\"] .packet-table tbody tr | border-bottom": [["1px solid #d1d9e0","1px solid #3d444d"]],
   "design/projects.css | :root | --bgColor-danger-muted": [["#ffebe9","#ffebe9"]],
   "design/projects.css | :root | --borderColor-success-emphasis": [["#1a7f37","#1a7f37"]],
   "design/projects.css | :root | --borderColor-attention-emphasis": [["#9a6700","#9a6700"]],
