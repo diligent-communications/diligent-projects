@@ -172,6 +172,13 @@ test('paper and print use all 60 light values and paper keeps its nine approved 
   })) assert.equal(fixed.get(name), value, name);
 });
 
+test('screen category bands use the band text value without changing the control alias', () => {
+  const picker = declarations(read('theme/appearance.css'), '.sheet-grid .row-band-category', 'screen');
+  assert.deepEqual(picker, [['--fgColor-onEmphasis', 'var(--theme-band-category-text)']]);
+  const bridge = new Map(declarations(read('design/theme-bridge.css'), ':root', 'screen'));
+  assert.equal(bridge.get('--fgColor-onEmphasis'), 'var(--theme-text-on-accent)');
+});
+
 test('shell, paper and area colours resolve to the before values, even with the opposite device scheme', () => {
   const areas = ['design/sheet.css', 'ui/job.css', 'draws/draws.css', 'billing/billing.css', 'design/settings.css'];
   const files = ['design/ui.css', 'design/projects.css', 'design/paper.css', 'design/grid-vars.css', 'schedule/schedule.css', ...areas];
