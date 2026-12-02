@@ -137,8 +137,8 @@ test('Draws sheet: Draw columns before the helper, no sorting, and the selected 
   assert.deepEqual(fixedColumns.map((column) => column.key), ['item', 'approved', 'draw:d1', 'draw:d2', 'prior', 'percent', 'note', 'left', 'final', 'difference', 'done', 'suggested', 'status']);
   assert.deepEqual(fixedColumns.map((column) => column.title), ['Estimate line', 'Approved', 'Draw 1', 'Draft', 'Prior', '%', 'Note', 'Left', 'Final', 'Difference', 'Done', 'Suggested', 'Status']);
   assert.ok(fixedColumns.every((column) => column.sortable === false), 'a banded sheet keeps the document order');
-  assert.deepEqual(drawNarrow('d1'), { main: 'item', side: 'draw:d1', sideWidth: 112 });
-  assert.deepEqual(drawNarrow('d2'), { main: 'item', side: 'draw:d2', sideWidth: 112 });
+  assert.deepEqual(drawNarrow('d1'), { main: 'item', side: 'draw:d1', sideWidth: 156 });
+  assert.deepEqual(drawNarrow('d2'), { main: 'item', side: 'draw:d2', sideWidth: 156 });
   for (const draw of twoDrafts) {
     const phone = drawColumns(twoDrafts, draw, false, undefined, true);
     assert.deepEqual(phone.map((column) => column.key), [drawNarrow(draw.drawId).main, drawNarrow(draw.drawId).side], 'the phone menu has no other Draw to reveal');

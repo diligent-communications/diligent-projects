@@ -25,9 +25,19 @@
   justify-content: flex-end;
 }
 
-@media (max-width: 600px) {
+@media (max-width: 600px), (pointer: coarse) {
   .accept-dialog.form-dialog {
     --dialog-field-height: var(--base-size-44);
+  }
+
+  .accept-dialog.form-dialog :is(button, select, textarea, input:not([type="hidden"])) {
+    min-width: var(--base-size-44);
+    min-height: var(--base-size-44);
+  }
+}
+
+@media (max-width: 600px) {
+  .accept-dialog.form-dialog {
     width: 100%;
     max-width: 100%;
     max-height: 75dvh;

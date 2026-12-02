@@ -114,6 +114,31 @@ test('toggle keys work the same open and closed except for the directional open 
   assert.deepEqual(keys.map((key) => rowToggleKey(key, true)), ['click', 'click', 'stay', 'close', 'previous', 'next', null]);
 });
 
+test('phone row taps reuse the only title action and never forward a control tap', async () => {
+  const vite = await createServer({ root: fileURLToPath(new URL('../..', import.meta.url)), configFile: false,
+    logLevel: 'silent', appType: 'custom', server: { middlewareMode: true, hmr: false, ws: false },
+    optimizeDeps: { noDiscovery: true, include: [] } });
+  try {
+    const { phoneRowAction } = await vite.ssrLoadModule('/src/grid/SheetGrid.tsx') as typeof import('./SheetGrid.tsx');
+    const sheet = {} as HTMLElement;
+    const title = {} as HTMLElement;
+    const hit = (part: string, owner = sheet, action: HTMLElement | null = title) => ({
+      closest(selector: string) {
+        if (selector === '.tabulator-row') return { closest: () => owner, querySelector: () => action };
+        return selector.split(', ').includes(part) ? this : null;
+      },
+    }) as unknown as Element;
+    assert.equal(phoneRowAction(hit('span'), sheet), title);
+    assert.equal(phoneRowAction(hit('span', {} as HTMLElement), sheet), null);
+    assert.equal(phoneRowAction(hit('span', sheet, null), sheet), null);
+    for (const control of ['a', 'button', 'input', 'label', '[role="switch"]', '[role="menu"]']) {
+      assert.equal(phoneRowAction(hit(control), sheet), null, control);
+    }
+  } finally {
+    await vite.close();
+  }
+});
+
 test('Up and Down focus the nearest item across open cost lines and a category band', async () => {
   const vite = await createServer({ root: fileURLToPath(new URL('../..', import.meta.url)), configFile: false,
     logLevel: 'silent', appType: 'custom', server: { middlewareMode: true, hmr: false, ws: false },

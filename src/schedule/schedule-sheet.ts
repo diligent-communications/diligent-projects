@@ -33,7 +33,12 @@ export const scheduleColumns: SheetColumn[] = [
 ];
 
 /** On a phone: the task on two lines (the task, then the contractor and start date), and the confirm toggle on the right. */
-export const scheduleNarrow = { main: 'task', side: 'confirm', sideWidth: 148 };
+export const scheduleNarrow = { main: 'task', side: 'confirm', sideWidth: 64 };
+
+export function schedulePhoneDetails(task: ScheduleTask) {
+  return [task.assignedContact, displayDate(task.start), task.complete ? 'Done' : task.confirmed ? 'Confirmed' : 'Tentative']
+    .filter((part): part is string => Boolean(part));
+}
 
 /** The cells typed in the row, in the order Tab takes them. */
 export const typedColumns = ['task', 'contact', 'start', 'days', 'finish'] as const;
