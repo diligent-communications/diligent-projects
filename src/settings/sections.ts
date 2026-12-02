@@ -36,13 +36,12 @@ const sections = [
 
 export type SettingsSection = typeof sections[number];
 export type SettingsRowId = SettingsSection['groups'][number]['rows'][number];
-export type SettingsAvailability = { estimates?: boolean; appearance?: boolean };
+export type SettingsAvailability = { estimates?: boolean };
 
 export const settingsHref = (section?: SettingsSectionId) => section ? `#/settings/${section}` : '#/settings';
 
 export function settingsModel(section: string | null, availability: SettingsAvailability = {}) {
-  const available = sections.filter(({ id }) =>
-    (id !== 'estimates' || availability.estimates) && (id !== 'appearance' || availability.appearance));
+  const available = sections.filter(({ id }) => id !== 'estimates' || availability.estimates);
   const current = available.find(({ id }) => id === section) ?? sections[0];
   return {
     current,
