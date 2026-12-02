@@ -30,6 +30,36 @@ The browser and Node SHA-256 values matched for each engine.
 
 The normal app's initial HTML, JavaScript and CSS including the existing grid files totaled **360,178 bytes gzipped before and after**, using Node zlib's default settings. The separate two-entry proof build measured 360,601 bytes for the app entry, a 423-byte difference from Vite's shared chunks. The PDF engine, 246.63 kB raw TTF, and 3.57 kB raw logos are fetched by the separate proof only after activation. jsPDF also emits chunks for its optional HTML renderer, DOM sanitizer and SVG conversion. The resource trace did not request them. Both candidate previews used the same `public/_headers`. Before either engine was imported, Neo injected two overlay elements with inline styles and the browser blocked those styles. Generating and offering the files added zero CSP events. Only loopback requests for the app's files were used.
 
+## Opt-in local text fallback
+
+The block paper frame has a `latin-han-core-v1` text mode. The default frame, the Draw and waiver sections, and current document callers retain their existing font and byte behavior. The opt-in is a render argument and never changes a saved paper description or stored text.
+
+- Pass `textMode="latin-han-core-v1"` to `PaperPreview` and the same mode as the third argument to `renderBrowserPaper`.
+- For the synchronous Node writer, pass `{ textMode: 'latin-han-core-v1', readFallbackFont }` after the Alex Brush bytes in `renderPaper`. Use `paperFallbackFonts[id].file` to read the requested local asset from `src/documents/fonts`. The writer calls the loader once per used face in that render. The browser fetches local hashed assets only for the weights and packs present on the paper.
+- This mode covers the Helvetica text in block papers. It uses Base 14 Helvetica for printable WinAnsi, apart from no-break space and soft hyphen. Latin and Han fallback runs use the exact advances of the installed faces for fitting, wrapping and SVG/PDF positions. Alex Brush signature runs keep their existing font and measurements. In opt-in papers, a signature scalar must be a printable character mapped by the existing Alex Brush asset, with no fallback to Latin or Han.
+- A scalar outside the repertoire throws `UnsupportedPaperText` with its numeric `codePoint`. The wrapper supports ASCII spaces and tabs and LF or CRLF for line breaks. It does not normalize, transliterate, or substitute unsupported characters. Combining sequences, emoji, supplementary Han (such as U+20BB7), kana, Hangul, shaping-dependent scripts and variation selectors are outside this mode. The Han face uses Simplified Chinese regional outline forms.
+- Local asset availability on first offline use depends on the installation and cache. This change adds assets to the Vite build and does not change the service worker or installed packages.
+
+The pinned repertoire adds 584 mappings from U+00A0–024F and U+1E00–1EFF where both static Noto Sans weights cover the scalar and Helvetica does not. Han adds 8,836 unified ideographs and 15 punctuation scalars. The exact Han set is the intersection of the Noto Sans SC cmap and the GB2312 B0–F7 and Big5 A4–C6 decoder selections in the recipe, plus U+3001/U+3002/U+3008/U+3009/U+300A/U+300B/U+300C/U+300D/U+3010/U+3011/U+FF01/U+FF0C/U+FF1A/U+FF1B/U+FF1F. U+00A0 and U+00AD are explicitly refused because their formatting behavior would need a shared rule across both renderers. The packed tables are generated from the saved regular and bold cmaps and advances. The recipe checks that each cmap entry maps to a distinct glyph ID so [jsPDF's ToUnicode map](https://github.com/parallax/jsPDF/blob/v4.2.1/src/modules/utf8.js) preserves the original scalar.
+
+### Reproduce the fallback assets
+
+Use Python 3.14 and FontTools 4.68.0. Download the two static Noto Sans TTFs and that directory's OFL as `Latin-OFL.txt`. Download `NotoSansSC[wght].ttf` and its OFL as `SC-OFL.txt` into the same input directory. All five official inputs are pinned to Google Fonts commit `2894aab31764f10f29c421bdfd2340d3b382d384` and the recipe verifies their SHA-256 values before building the renamed derivatives. [Pinned Noto Sans](https://github.com/google/fonts/tree/2894aab31764f10f29c421bdfd2340d3b382d384/ofl/notosans) · [Pinned Noto Sans SC](https://github.com/google/fonts/tree/2894aab31764f10f29c421bdfd2340d3b382d384/ofl/notosanssc)
+
+```sh
+python src/documents/fonts/prepare-text-fallback.py <pinned-input-directory> <output-project-root>
+```
+
+| File | Raw bytes | gzip-9 bytes | SHA-256 |
+| --- | ---: | ---: | --- |
+| ProjectsLatin-Regular.ttf | 47,556 | 22,408 | `ea92dd131a5df9fac5da81c598c9acd83c477555db0bada8e6aa011e08821904` |
+| ProjectsLatin-Bold.ttf | 47,536 | 22,494 | `2b560737ce0361722aa8b44d478ff34e6161a46360582dc2c8852a0227261e77` |
+| ProjectsHanCore-Regular.ttf | 2,919,524 | 1,841,942 | `36e4539a93648f4a355543cb71fa0801c280da69b3be34f4dbe0c827495dfd0e` |
+| ProjectsHanCore-Bold.ttf | 2,915,636 | 1,866,286 | `ad5b21469900b9a37aaed81b80e8d1a3e8b9984ee5929c1fe568a617c8eb82be` |
+| fallback-metrics.ts | 16,235 | 6,221 | `35470f2ba6581c60d38828af6ec4235cc78f4cf8b5870085faf583c43444a335` |
+| [ProjectsLatin-OFL.txt](../public/licenses/ProjectsLatin-OFL.txt) | 4,357 | 1,946 | `3a579abd469a5b75b779f244e4cebcb74451e32154503fce2c8e004d15bc7e98` |
+| [ProjectsHanCore-OFL.txt](../public/licenses/ProjectsHanCore-OFL.txt) | 4,388 | 1,958 | `1c05c68c34f9708415aada51f17e1b0092d2cea709bf4a94cd38114f9e73d7d9` |
+
 ## Package records
 
 Counts and advisories checked 2026-12-01. Downloads are for the week ending 2026-11-30. Installed sizes sum files for the pinned engine and its resolved dependency graph on the test machine.
