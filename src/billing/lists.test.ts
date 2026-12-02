@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { createElement, Fragment } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
+import { settingsModel } from '../settings/sections.ts';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
 let vite: ViteDevServer;
@@ -78,7 +79,10 @@ test('Settings keeps signer names and titles and puts wording in the Documents s
   const { SettingsForm } = await load<SettingsModule>('/src/billing/SettingsScreen.tsx');
   const { defaultContract } = await load<typeof import('./contract-wording.ts')>('/src/billing/contract-wording.ts');
   const { defaultWaivers } = await load<typeof import('./waiver.ts')>('/src/billing/waiver.ts');
+  const section = settingsModel('documents').current;
+  assert.equal(section.id, 'documents');
   const html = renderToStaticMarkup(createElement(SettingsForm, {
+    section,
     settings: {
       revision: 1,
       prefix: 'INV-',
@@ -90,8 +94,10 @@ test('Settings keeps signer names and titles and puts wording in the Documents s
     },
     send: async () => ({ ok: false as const, kind: 'refused' as const, code: 'x', message: 'x', details: {} }),
   }));
-  assert.match(html, /<h2 class="section-head">Contract<\/h2>/);
-  assert.match(html, /aria-label="Documents"><h2 class="section-head">Documents<\/h2>/);
+  assert.match(html, /aria-label="Contract"><h3>Contract<\/h3><div class="settings-block">/);
+  assert.match(html, /aria-label="Wording"><h3>Wording<\/h3><div class="settings-block">/);
+  assert.match(html, /aria-label="Lien waivers"><h3>Lien waivers<\/h3><div class="settings-block">/);
+  assert.doesNotMatch(html, /Business name|Invoice prefix|Unlock estimate/);
   assert.doesNotMatch(html, /Synthetic terms for \{contractAmount\}/);
   assert.match(html, /id="setting-contract-signer-name"[^>]*value="Sample Signer"/);
   assert.match(html, /for="setting-contract-signer-name">Contract signer name<\/label>/);
@@ -160,7 +166,7 @@ test('Documents rows show unloaded, loaded and sample summaries without wording 
       'waiver.conditional_progress': loaded, 'waiver.conditional_final': plate,
       'waiver.unconditional_progress': { ...loaded, sample: true }, 'contract.terms': plate,
     }, lists: { 'proposal.exclusions': { ...facts, rowCount: 0 } },
-  }, reload: () => undefined }));
+  }, reload: () => undefined, render: (rows) => Object.values(rows) }));
   assert.match(html, /aria-label="View Contract terms"[^>]*>View<\/button>/);
   assert.match(html, /aria-label="View Standard exclusions"[^>]*>View<\/button>/);
   assert.match(html, /role="switch"[^>]*checked/);

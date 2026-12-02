@@ -1,0 +1,253 @@
+/* Settings uses the shell's sidebar and header, with the working area as its scroll container. */
+.app-shell[data-route="settings"] { overflow: clip; }
+
+[data-route="settings"] .app-main {
+  display: flex;
+  flex-direction: column;
+  height: var(--page-room);
+  min-height: 0;
+  padding-bottom: 0;
+}
+
+[data-route="settings"] .app-content {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding-bottom: 0;
+}
+
+.settings-head { flex: none; }
+.settings-path { color: var(--fgColor-muted); }
+.settings-path > span { margin-inline-start: var(--base-size-4); }
+
+.settings-mobile-back,
+.settings-index-title,
+.settings-mobile-list { display: none; }
+
+.settings-page {
+  max-width: 784px;
+  margin-inline: auto;
+  padding: 24px 32px 96px;
+  font-size: var(--base-text-size-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-section-heading {
+  margin-bottom: var(--base-size-32);
+  padding-bottom: var(--base-size-16);
+  border-bottom: var(--borderWidth-thin) solid var(--borderColor-muted);
+}
+
+.settings-section-heading h2 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: var(--base-text-weight-semibold);
+  line-height: var(--base-text-lineHeight-tight);
+}
+
+.settings-section-heading p {
+  margin: var(--base-size-4) 0 0;
+  color: var(--fgColor-muted);
+  font-size: 13px;
+}
+
+.settings-group + .settings-group { margin-top: var(--base-size-32); }
+
+.settings-group > h3 {
+  margin: 0 0 var(--base-size-8);
+  font-size: 14px;
+  font-weight: var(--base-text-weight-semibold);
+}
+
+.settings-block {
+  min-width: 0;
+  padding-inline: var(--base-size-16);
+  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border-radius: 6px;
+}
+
+.settings-block > .settings-row:last-child { border-bottom: 0; }
+.settings-block .form-page { width: auto; max-width: none; }
+.settings-block .form-page > .section-head { padding-block: var(--base-size-8); }
+.settings-row:has(.documents-switch) .settings-feedback { margin-inline-start: var(--base-size-8); }
+
+@media (min-width: 1000px) {
+  [data-route="settings"] .sidebar-brand,
+  .settings-head { min-height: var(--shell-strip-height); }
+
+  [data-route="settings"] .sidebar-brand { height: var(--shell-strip-height); }
+  [data-route="settings"] .nav-link { min-height: 28px; }
+  .settings-back { margin-inline: var(--base-size-8); }
+  [data-sidebar="rail"] .settings-back { margin-inline: 0; }
+
+  [data-route="settings"][data-sidebar="rail"] .nav-foot > .sidebar-toggle {
+    position: relative;
+    display: inline-flex;
+    width: 28px;
+    min-height: 28px;
+    padding: 0;
+  }
+}
+
+@media (width < 1000px) {
+  [data-route="settings"] .bar,
+  .settings-path,
+  [data-settings-index] .settings-path-title,
+  [data-settings-index] .settings-page { display: none; }
+
+  .settings-head { min-height: 48px; }
+  .settings-index-title { display: inline; }
+  [data-route="settings"]:not([data-settings-index]) .settings-index-title { display: none; }
+
+  .settings-mobile-back {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--base-size-4);
+    min-width: var(--base-size-44);
+    min-height: var(--base-size-44);
+    padding: 0 var(--base-size-4);
+    color: var(--fgColor-muted);
+    text-decoration: none;
+  }
+
+  .settings-mobile-list { display: grid; }
+
+  .settings-section-link {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: var(--base-size-12);
+    min-height: 48px;
+    padding-inline: var(--base-size-16);
+    border-bottom: var(--borderWidth-thin) solid var(--borderColor-muted);
+    color: var(--fgColor-default);
+    font-size: var(--base-text-size-sm);
+    text-decoration: none;
+  }
+
+  .settings-section-link > .icon { color: var(--fgColor-muted); }
+  .settings-section-link:is(:hover, :focus-visible) { background: var(--control-transparent-bgColor-hover); }
+  .settings-section-link:focus-visible { outline-offset: -2px; }
+
+  .settings-page :is(button, .form-input, summary):not([hidden]) {
+    min-width: var(--base-size-44);
+    min-height: var(--base-size-44);
+  }
+
+  .settings-history summary { align-content: center; }
+}
+
+@media (width <= 700px) {
+  .settings-page { padding-inline: 10px; }
+  .settings-section-link { padding-inline: 10px; }
+}
+
+.settings-row {
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  min-height: var(--control-medium-size);
+}
+
+.settings-label { display: grid; min-width: 0; }
+.settings-label > :first-child { font-weight: var(--base-text-weight-semibold); }
+.settings-description, .settings-feedback {
+  color: var(--fgColor-muted);
+  font-size: var(--base-text-size-xs);
+}
+.settings-entry, .settings-refusal { display: flex; align-items: center; gap: var(--base-size-8); min-width: 0; }
+.settings-entry { justify-content: space-between; }
+.settings-row .form-input { min-width: 0; }
+.settings-row textarea { min-height: var(--base-size-44); padding-block: var(--base-size-4); resize: vertical; }
+.settings-refusal { flex-wrap: wrap; margin-top: var(--base-size-4); }
+.settings-page .field-error {
+  display: block;
+  margin: var(--base-size-2) 0 0;
+  color: var(--fgColor-danger);
+  font-size: var(--base-text-size-xs);
+  font-weight: var(--base-text-weight-semibold);
+}
+.settings-page [aria-invalid="true"] { border-color: var(--borderColor-danger-emphasis); }
+.settings-value { font-weight: var(--base-text-weight-semibold); overflow-wrap: anywhere; }
+.settings-wording-editor { padding-block: var(--base-size-8); resize: vertical; }
+.documents-switch {
+  display: inline-flex;
+  align-items: center;
+  width: 34px;
+  height: 20px;
+  padding: 2px;
+  border: var(--borderWidth-thin) solid var(--borderColor-default);
+  border-radius: 20px;
+  background: var(--bgColor-muted);
+  cursor: pointer;
+}
+.documents-switch::before {
+  content: '';
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--fgColor-muted);
+}
+.documents-switch[aria-checked="true"] { justify-content: flex-end; background: var(--bgColor-accent-emphasis); }
+.documents-switch[aria-checked="true"]::before { background: var(--fgColor-onEmphasis); }
+.documents-switch:disabled { opacity: .55; cursor: default; }
+
+@media (width < 1000px) {
+  /* Keep the same 34 by 20 visual switch within a thumb-sized button. */
+  .documents-switch,
+  .documents-switch[aria-checked="true"] {
+    position: relative;
+    width: var(--base-size-44);
+    height: var(--base-size-44);
+    justify-content: flex-start;
+    padding: 0;
+    border: 0;
+    background: transparent;
+  }
+  .documents-switch::before { z-index: 1; margin-inline-start: 8px; }
+  .documents-switch::after {
+    content: '';
+    position: absolute;
+    top: 12px;
+    left: 5px;
+    width: 34px;
+    height: 20px;
+    border: var(--borderWidth-thin) solid var(--borderColor-default);
+    border-radius: 20px;
+    background: var(--bgColor-muted);
+  }
+  .documents-switch[aria-checked="true"]::before { margin-inline-start: 22px; }
+  .documents-switch[aria-checked="true"]::after { background: var(--bgColor-accent-emphasis); }
+}
+.settings-wording-source { color: var(--fgColor-muted); }
+.settings-wording-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.settings-sample-notice { font-weight: var(--base-text-weight-semibold); }
+.settings-wording-fields ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--base-size-4) var(--base-size-8);
+  margin: var(--base-size-4) 0 0;
+  padding: 0;
+  list-style: none;
+}
+.settings-unlock .inline-confirm { flex-wrap: wrap; }
+.settings-unlock .inline-confirm .form-input { flex-basis: 100%; }
+.settings-history { padding: var(--base-size-8) 0; }
+
+@media (max-width: 600px) {
+  .settings-row { grid-template-columns: minmax(0, 1fr); }
+}
+
+@media (min-width: 601px) {
+  [data-settings-group="wording"] .settings-row,
+  .settings-row:has(.documents-switch) { grid-template-columns: minmax(0, 1fr) auto; }
+}
+
+@media (min-width: 601px) and (pointer: fine) {
+  .settings-row {
+    box-sizing: border-box;
+    min-height: 36px;
+    padding-block: 1px;
+  }
+  .settings-label { line-height: var(--base-size-16); }
+  .settings-row textarea { height: var(--control-medium-size); }
+}

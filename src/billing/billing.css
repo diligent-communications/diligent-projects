@@ -87,8 +87,7 @@
 
 /* A refusal next to its control: the danger colour, small, with no box. */
 .billing-error,
-.customer-form .field-error,
-.settings-form .field-error {
+.customer-form .field-error {
   display: block;
   margin: var(--base-size-2) 0 0;
   padding: 0;
@@ -114,87 +113,7 @@
 
 .customer-form .helper-actions { margin-top: var(--base-size-4); }
 
-/* ---------------------------------------------------------------- settings */
-
-.settings-row {
-  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
-  min-height: var(--control-medium-size);
-}
-
-.settings-label { display: grid; min-width: 0; }
-.settings-label > :first-child { font-weight: var(--base-text-weight-semibold); }
-.settings-description, .settings-feedback {
-  color: var(--fgColor-muted);
-  font-size: var(--base-text-size-xs);
-}
-.settings-entry, .settings-refusal { display: flex; align-items: center; gap: var(--base-size-8); min-width: 0; }
-.settings-entry { justify-content: space-between; }
-.settings-row .form-input { min-width: 0; }
-.settings-row textarea { padding-block: var(--base-size-4); resize: vertical; }
-.settings-refusal { flex-wrap: wrap; margin-top: var(--base-size-4); }
-.settings-value { font-weight: var(--base-text-weight-semibold); overflow-wrap: anywhere; }
-.settings-wording-editor { padding-block: var(--base-size-8); resize: vertical; }
-.documents-settings {
-  border: var(--borderWidth-thin) solid var(--borderColor-default);
-  border-radius: var(--borderRadius-medium);
-  padding: var(--base-size-8) var(--base-size-12);
-}
-.documents-settings > .settings-row:last-of-type { border-bottom: 0; }
-.documents-settings .settings-feedback { margin-inline-start: var(--base-size-8); }
-.documents-switch {
-  display: inline-flex;
-  align-items: center;
-  width: 34px;
-  height: 20px;
-  padding: 2px;
-  border: var(--borderWidth-thin) solid var(--borderColor-default);
-  border-radius: 20px;
-  background: var(--bgColor-muted);
-  cursor: pointer;
-}
-.documents-switch::before {
-  content: '';
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: var(--fgColor-muted);
-}
-.documents-switch[aria-checked="true"] { justify-content: flex-end; background: var(--bgColor-accent-emphasis); }
-.documents-switch[aria-checked="true"]::before { background: var(--fgColor-onEmphasis); }
-.documents-switch:disabled { opacity: .55; cursor: default; }
-.settings-wording-source { color: var(--fgColor-muted); }
-.settings-wording-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.settings-sample-notice { font-weight: var(--base-text-weight-semibold); }
 .draws-draft-waiver[aria-label^="SAMPLE WORDING. NOT FOR USE."] h2 { white-space: pre-line; }
-.settings-wording-fields ul {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--base-size-4) var(--base-size-8);
-  margin: var(--base-size-4) 0 0;
-  padding: 0;
-  list-style: none;
-}
-.settings-unlock .inline-confirm { flex-wrap: wrap; }
-.settings-unlock .inline-confirm .form-input { flex-basis: 100%; }
-.settings-history { padding: var(--base-size-8) 0; border-bottom: var(--borderWidth-thin) solid var(--borderColor-muted); }
-
-@media (max-width: 600px) {
-  .settings-row { grid-template-columns: minmax(0, 1fr); }
-}
-
-@media (min-width: 601px) {
-  .documents-settings .settings-row { grid-template-columns: minmax(0, 1fr) auto; }
-}
-
-@media (min-width: 601px) and (pointer: fine) {
-  .settings-row {
-    box-sizing: border-box;
-    min-height: 36px;
-    padding-block: 1px;
-  }
-  .settings-label { line-height: var(--base-size-16); }
-  .settings-row textarea { height: var(--control-medium-size); }
-}
 
 /* -------------------------------------------------------------- draft editor */
 
