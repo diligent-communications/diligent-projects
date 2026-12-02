@@ -1,7 +1,8 @@
-import type { KeyboardEvent } from 'react';
+import type { KeyboardEvent, ReactNode } from 'react';
 import { contingencyFormPending, draftKey, liveDraft, textState, type ContingencyForm, type DraftTable, type PendingState } from './client.ts';
 import { FieldNote, Money, sheetMoney, StatusWord } from './DrawHelperPanel.tsx';
-import { lineLimitCell, type DrawSheetRow } from './draws-sheet.ts';
+import { drawColumnKey, editableDrawLineColumns, type DrawSheetRow } from './draws-sheet.ts';
+import { lineFinish, lineLimitCell, type DrawColumnAmounts } from './sheet-figures.ts';
 import { CellInput, CellMessage } from '../grid/cells.tsx';
 import type { SheetRow } from '../grid/SheetGrid.tsx';
 import { Icon } from '../shell/icons.tsx';
@@ -12,6 +13,7 @@ import { type Apply, pctText, type PaneKey, useDraftField } from './draws-screen
 export type RowContext = {
   book: DrawBook;
   draw: Draw;
+  amounts: DrawColumnAmounts;
   locked: boolean;
   busy: boolean;
   drafts: DraftTable;
@@ -22,6 +24,17 @@ export type RowContext = {
   add: () => void;
   discard: () => void;
 };
+
+export function drawAmountCells(draws: Iterable<string>, value: (drawId: string) => ReactNode) {
+  return Object.fromEntries(Array.from(draws, (drawId) => [
+    drawColumnKey(drawId),
+    <div className="cell cell-money cell-side">{value(drawId)}</div>,
+  ]));
+}
+
+export function ReadOnlyDrawAmount({ cents }: { cents: number | null }) {
+  return cents === 0 ? <span className="draw-zero"><Money cents={0} /></span> : <Money cents={cents} />;
+}
 
 /**
  * A sheet row for the grid (what each cell shows, and the cells you can type in), and under a line or the add row
@@ -65,31 +78,35 @@ function messageRowFor(row: DrawSheetRow, context: RowContext): SheetRow | null 
 
 /** One sheet row for the grid: what each cell shows, and the cells you can type in. */
 function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
-  const { draw, locked } = context;
+  const { draw, locked, amounts } = context;
+  const selectedColumn = drawColumnKey(draw.drawId);
   const costPlusJob = context.book.pricing === 'cost_plus';
   if (row.kind === 'band') {
     return { key: row.key, className: row.className, values: {}, cells: { item: <div className="cell band-title">{row.name}</div> }, fallback: <strong>{row.name}</strong> };
   }
   if (row.kind === 'total') {
     const { totals } = row;
-    const limit = costPlusJob ? totals.billableCents ?? null : totals.leftCents;
+    const limit = costPlusJob && row.key !== 'whole-job' ? totals.billableCents ?? null : totals.leftCents;
+    const selectedAmount = totals.amounts[draw.drawId] ?? 0;
     return {
       key: row.key,
       className: row.className,
       values: {},
       cells: {
         item: (
-          <div className="cell cell-main" data-lines-total={row.key === 'total' ? totals.thisDrawCents : undefined}>
+          <div className="cell cell-main" data-lines-total={row.key === 'total' ? selectedAmount : undefined}>
             <span className="row-title">{row.label}</span>
             <span className="row-narrow">{costPlusJob ? 'Billable' : 'Left'} <Money cents={limit} /></span>
           </div>
         ),
         approved: <div className="cell cell-money"><Money cents={totals.approvedCents} /></div>,
-        prior: <div className="cell cell-money"><Money cents={totals.priorCents} /></div>,
-        thisDraw: <div className="cell cell-money cell-side"><Money cents={totals.thisDrawCents} /></div>,
+        prior: totals.priorCents === undefined ? null : <div className="cell cell-money"><Money cents={totals.priorCents} /></div>,
+        ...drawAmountCells(amounts.keys(), (drawId) => <ReadOnlyDrawAmount cents={totals.amounts[drawId] ?? 0} />),
         left: <div className="cell cell-money"><Money cents={limit} /></div>,
+        final: <div className="cell cell-money"><Money cents={totals.finalCents} /></div>,
+        difference: <div className="cell cell-money"><Money cents={totals.differenceCents} /></div>,
       },
-      fallback: <><strong>{row.label}</strong><span className="money">{sheetMoney(totals.thisDrawCents)}</span></>,
+      fallback: <><strong>{row.label}</strong><span className="money">{sheetMoney(selectedAmount)}</span></>,
     };
   }
   if (row.kind === 'contingency') {
@@ -106,8 +123,11 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
             {meta ? <span className="row-narrow">{meta}</span> : null}
           </div>
         ),
-        thisDraw: <div className="cell cell-money cell-side"><Money cents={charge.amountCents} /></div>,
-        done: locked ? null : (
+        ...drawAmountCells(amounts.keys(), (drawId) => <Money cents={drawId === row.drawId ? charge.amountCents : null} />),
+        left: <div className="cell cell-money"><Money cents={null} /></div>,
+        final: <div className="cell cell-money"><Money cents={charge.amountCents} /></div>,
+        difference: <div className="cell cell-money"><Money cents={charge.amountCents} /></div>,
+        done: locked || row.drawId !== draw.drawId ? null : (
           <div className="cell">
             <button
               type="button"
@@ -121,7 +141,7 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
           </div>
         ),
       },
-      fallback: <><span>{charge.description}</span><span className="money">{sheetMoney(charge.amountCents)}</span></>,
+      fallback: <><span>{charge.description}</span><Money cents={row.drawId === draw.drawId ? charge.amountCents : null} /></>,
     };
   }
   if (row.kind === 'add') {
@@ -156,7 +176,7 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
             </span>
           </div>
         ),
-        thisDraw: (
+        [selectedColumn]: (
           <div className="cell cell-money cell-side">
             <span className="cell-edit" data-cell-state={state}>
               <input aria-label="New Contingency charge amount" inputMode="decimal" placeholder="Amount" value={form.amount} aria-invalid={form.error ? true : undefined} onChange={(event) => context.editForm({ amount: event.target.value })} onKeyDown={onEnter} />
@@ -171,26 +191,28 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
   if (row.kind !== 'line') throw new Error('Expected a Draw line');
   const line = row.line;
   const costPlusLine = line.pricing === 'cost_plus';
+  const { finalCents, differenceCents } = lineFinish(line);
+  const selectedAmount = amounts.get(draw.drawId)?.lines.get(line.lineId) ?? 0;
   return {
     key: row.key,
     className: row.className,
     values: {},
-    editable: locked ? [] : costPlusLine || costPlusJob ? ['thisDraw'] : ['thisDraw', 'percent'],
+    editable: editableDrawLineColumns(draw, costPlusLine || costPlusJob),
     cells: {
       item: <LineItemCell row={line} rowKey={row.key} drawId={draw.drawId} locked={locked} apply={context.apply} open={context.open} />,
       approved: <div className="cell cell-money"><Money cents={line.approvedCents} /></div>,
       prior: <div className="cell cell-money"><Money cents={line.priorBilledCents} /></div>,
-      thisDraw: (
-        <div className="cell cell-money cell-side">
-          {locked ? <Money cents={line.actualDrawCents} /> : <AmountCell row={line} rowKey={row.key} drawId={draw.drawId} apply={context.apply} />}
-        </div>
-      ),
+      ...drawAmountCells(amounts.keys(), (drawId) => !locked && drawId === draw.drawId
+        ? <AmountCell key={drawId} row={line} rowKey={row.key} drawId={drawId} apply={context.apply} />
+        : <ReadOnlyDrawAmount cents={amounts.get(drawId)?.lines.get(line.lineId) ?? 0} />),
       percent: (
         <div className="cell cell-money">
           {costPlusLine ? 'Cost+' : locked ? (line.percentCompleteBps == null ? <span className="money-missing">—</span> : formatRate(line.percentCompleteBps)) : <PercentCell row={line} rowKey={row.key} drawId={draw.drawId} apply={context.apply} />}
         </div>
       ),
       left: <div className="cell cell-money"><Money cents={lineLimitCell(line, costPlusJob)} /></div>,
+      final: <div className="cell cell-money"><Money cents={finalCents} /></div>,
+      difference: <div className="cell cell-money"><Money cents={differenceCents} /></div>,
       done: (
         <div className="cell draws-done">
           <input
@@ -209,7 +231,7 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
       <>
         <span>{line.label}</span>
         <StatusWord row={line} />
-        <span className="money">{sheetMoney(line.actualDrawCents)}</span>
+        <span className="money">{sheetMoney(selectedAmount)}</span>
       </>
     ),
   };
@@ -258,7 +280,7 @@ function AmountCell({ row, rowKey, drawId, apply }: LineCellProps) {
   return (
     <CellInput
       row={rowKey}
-      column="thisDraw"
+      column={drawColumnKey(drawId)}
       label={`This Draw for ${row.label}`}
       inputMode="decimal"
       text={amount.text}

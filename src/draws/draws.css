@@ -68,17 +68,56 @@
 
 /* ----------------------------------------------------------------- sheet */
 
-/* Nine columns beside the helper pane at 1280 px: this sheet's cells keep 4 px a side (draws-sheet.ts). */
+/* The Draw columns leave room for the amount within their 98 px width. */
 .draws-screen .sheet-grid [data-grid-host] .tabulator-row .tabulator-cell,
 .draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-header .tabulator-col .tabulator-col-content {
   padding-left: var(--base-size-4);
   padding-right: var(--base-size-4);
 }
 
-/* The helper's columns, Suggested and Status, stand apart behind a heavier rule. */
-.draws-screen .sheet-grid [data-grid-host] .tabulator-row:not(.row-band-category):not(.row-message) .tabulator-cell.dg-col-suggested,
-.draws-screen .sheet-grid [data-grid-host] .tabulator-col.dg-col-suggested {
-  border-left: var(--base-size-2) solid var(--borderColor-default);
+.draws-screen .sheet-grid [data-grid-host] .tabulator-row:is(.row-band-category, .row-message) .col-rule-before {
+  border-left-color: transparent;
+}
+
+.draws-head-facts {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--base-size-4) var(--base-size-8);
+  white-space: nowrap;
+}
+
+.draws-head-facts strong { color: var(--theme-text); }
+
+@media (min-width: 601px) {
+  .view-meta:has(> .draws-head-facts) > span:first-child,
+  .view-meta:has(> .draws-head-facts) > .view-select {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .view-meta:has(> .draws-head-facts) > span:first-child { flex-shrink: 3; }
+}
+
+.draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-header .draw-amount-column .tabulator-col-title {
+  cursor: pointer;
+  text-align: right;
+}
+
+.draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-header .is-selected-draw {
+  background: var(--bgColor-accent-muted);
+  color: var(--fgColor-accent);
+}
+
+.draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-row:not(.row-band-category, .row-message) .is-selected-draw {
+  background: linear-gradient(var(--bgColor-accent-muted), var(--bgColor-accent-muted)),
+    linear-gradient(var(--tone-fill, transparent), var(--tone-fill, transparent)), var(--bgColor-default);
+}
+
+.draws-screen .sheet-grid [data-grid-host] :is(.tabulator-col, .tabulator-cell).is-later-draw,
+.draws-screen .sheet-grid .draw-zero {
+  color: var(--fgColor-muted);
 }
 
 .draws-screen .sheet-grid .draws-done { justify-content: center; }

@@ -32,7 +32,8 @@ import {
 import type { DrawCommand } from './commands.ts';
 import { DrawHelperPanel, sheetMoney } from './DrawHelperPanel.tsx';
 import { ChangeOrderPane, changeOrderMessageRow, changeOrderSheetRows, useChangeOrderControls } from './ChangeOrderPane.tsx';
-import { columnsForGrowth, contingencyKey, costPlusDrawColumns, drawColumns, drawKindLabel, drawNarrow, drawSheetRows, ITEM_GROWS_FROM, lineIdOfKey, lineKey } from './draws-sheet.ts';
+import { columnsForGrowth, drawColumns, drawKindLabel, drawNarrow, drawSheetRows, ITEM_GROWS_FROM, lineIdOfKey, lineKey } from './draws-sheet.ts';
+import { drawColumnAmounts, drawJobSummary, sheetDraws } from './sheet-figures.ts';
 import type { BillToChoice, DrawsBillingReads, drawsScreenHooks } from './http-transport.ts';
 import { invoiceHref } from '../billing/BillingChrome.tsx';
 import { SheetGrid, useNarrowScreen, type SheetRow } from '../grid/SheetGrid.tsx';
@@ -222,10 +223,6 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   const drawId = resolveDrawId(book, chosenDrawId);
   const narrow = useNarrowScreen();
   const itemGrows = useMinWidth(ITEM_GROWS_FROM);
-  const columns = useMemo(
-    () => columnsForGrowth(book.pricing === 'cost_plus' ? costPlusDrawColumns : drawColumns, itemGrows),
-    [book.pricing, itemGrows],
-  );
   // The row with focus (a wide screen's pane follows it), the row a phone opened with a tap, and the row whose pane
   // Escape closed (it opens again when another row takes focus). The Contingency pool opens from the header.
   const [focusedKey, setFocusedKey] = useState<PaneKey | null>(null);
@@ -299,6 +296,12 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   const draftStore = useMemo<DraftStore>(() => ({ drafts, setDraft, updateDraft }), [drafts, setDraft, updateDraft]);
 
   const draw = book.draws.find((item) => item.drawId === drawId) ?? null;
+  const orderedDraws = useMemo(() => sheetDraws(book), [book]);
+  const costPlusJob = book.pricing === 'cost_plus';
+  const columns = useMemo(
+    () => columnsForGrowth(drawColumns(orderedDraws, draw, costPlusJob, invoices), itemGrows),
+    [orderedDraws, draw, costPlusJob, invoices, itemGrows],
+  );
   const locked = draw?.status === 'issued';
   // Unsubmitted add rows and their refusals belong to this editable Draw visit.
   const editableDrawId = locked ? null : drawId;
@@ -321,12 +324,18 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   // Sheet and Draw Helper share one order: categories grouped in Draw-screen order, keyed by stable line id.
   const computed = useMemo(() => {
     try {
-      return { rows: draw ? groupLinesForPacket(book, drawHelperRows(book, draw.drawId)).flatMap((group) => group.lines) : [], problem: null };
+      const rows = draw ? groupLinesForPacket(book, drawHelperRows(book, draw.drawId)).flatMap((group) => group.lines) : [];
+      const amounts = drawColumnAmounts(book, orderedDraws);
+      return { rows, amounts, sheet: draw ? drawSheetRows(book, rows, orderedDraws, amounts, !locked) : [], problem: null };
     } catch (caught) {
-      return { rows: [] as DrawHelperRow[], problem: errorMessage(caught) };
+      return { rows: [] as DrawHelperRow[], amounts: new Map(), sheet: [], problem: errorMessage(caught) };
     }
-  }, [book, draw]);
-  const rows = computed.rows;
+  }, [book, draw, orderedDraws, locked]);
+  const { rows, amounts, sheet } = computed;
+  const summary = useMemo(() => drawJobSummary(book), [book]);
+  const billedPercent = summary.contractCents > 0
+    ? Math.round(summary.billedCents / summary.contractCents * 100)
+    : null;
   const ledger = contingencyLedger(book);
   // Every unapplied or refused edit for this Draw, kept by the screen whether or not its field is showing.
   const draftPending: Record<string, PendingState> = {};
@@ -578,9 +587,10 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   const paneKey: PaneKey | null = poolOpen ? POOL : rowPane && rowPane !== dismissedKey && view === 'sheet' && draw ? rowPane : null;
   const paneLine = paneKey ? rows.find((row) => lineKey(row.lineId) === paneKey) ?? null : null;
   const paneOrder = book.changeOrders?.find((order) => order.status !== 'void' && lineKey(order.changeOrderId) === paneKey) ?? null;
-  const paneCharge = paneKey && draw ? draw.contingencyRows.find((row) => contingencyKey(row.rowId) === paneKey) ?? null : null;
+  const paneRow = sheet.find((row) => row.key === paneKey);
+  const paneCharge = paneRow?.kind === 'contingency' ? paneRow : null;
   const paneAdd = paneKey === ADD && draw && !locked;
-  const paneTitle = paneKey === POOL ? ledger.label : paneLine ? paneLine.label : paneOrder ? paneOrder.description : paneCharge ? paneCharge.description : paneAdd ? `New ${ledger.label} charge` : '';
+  const paneTitle = paneKey === POOL ? ledger.label : paneLine ? paneLine.label : paneOrder ? paneOrder.description : paneCharge ? paneCharge.row.description : paneAdd ? `New ${ledger.label} charge` : '';
   const paneOpen = paneKey === POOL || paneLine != null || paneOrder != null || paneCharge != null || Boolean(paneAdd);
 
   function openRow(key: PaneKey) {
@@ -595,7 +605,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     setPoolOpen(false);
     setDismissedKey(closing === POOL ? null : closing);
     setOpenedKey(null);
-    // Back to the line's This Draw, so the keyboard carries on down the column.
+    // Back to the line's amount, so the keyboard carries on down the column.
     if (!narrow && closing && closing !== POOL) {
       const box = document.querySelector<HTMLInputElement>(`.cell-slot[data-row="${closing}"] [data-cell-input]`);
       if (box?.isConnected) box.focus();
@@ -604,12 +614,12 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
 
   const editForm = (patch: Partial<ContingencyForm>) => editAddRow(ADD, patch);
 
-  const sheet = draw ? drawSheetRows(book, rows, draw.contingencyRows, !locked) : [];
   const sheetRows: SheetRow[] = draw
     ? sheet.flatMap((row) => [
-        ...(changeOrderSheetRows(row, changeOrders, busy, openRow) ?? sheetRowsFor(row, {
+        ...(changeOrderSheetRows(row, changeOrders, busy, openRow, draw.drawId, amounts.keys()) ?? sheetRowsFor(row, {
           book,
           draw,
+          amounts,
           locked,
           busy,
           drafts,
@@ -624,18 +634,21 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
       ])
     : [];
 
+  function selectDraw(id: string | null) {
+    if (id === drawId) return;
+    setDrawId(id);
+    setConfirmDelete(false);
+    setConfirmReopen(false);
+    setIssueConfirm(null);
+    setIssueError(null);
+  }
+
   const drawPicker = (
     <select
       className="view-select"
       aria-label="Draw"
       value={drawId ?? ''}
-      onChange={(event) => {
-        setDrawId(event.target.value || null);
-        setConfirmDelete(false);
-        setConfirmReopen(false);
-        setIssueConfirm(null);
-        setIssueError(null);
-      }}
+      onChange={(event) => selectDraw(event.target.value || null)}
     >
       {book.draws.length === 0 ? <option value="">No Draws yet</option> : null}
       {book.draws.map((item) => (
@@ -658,7 +671,17 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     <DraftContext.Provider value={draftStore}>
       <ViewHead
         title="Draws"
-        meta={<>{drawPicker}{book.pricing === 'cost_plus' ? <span className="status-word" data-draws-pricing="">Cost-Plus</span> : null}</>}
+        meta={
+          <>
+            <span className="draws-head-facts">
+              <span>{costPlusJob ? 'Estimate' : 'Contract'} <strong className="money">{sheetMoney(summary.contractCents)}</strong></span>
+              <span>Billed <strong className="money">{sheetMoney(summary.billedCents)}</strong>{billedPercent === null ? '' : ` (${billedPercent}%)`}</span>
+              <span>Left <strong className="money">{sheetMoney(summary.leftCents)}</strong></span>
+            </span>
+            {drawPicker}
+            {costPlusJob ? <span className="status-word" data-draws-pricing="">Cost-Plus</span> : null}
+          </>
+        }
         actions={
           <>
             <button
@@ -806,14 +829,16 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         ) : (
           <>
             <SheetGrid
-              key={draw.drawId}
               table="draws"
               label={`Lines on ${drawLabel}`}
               columns={columns}
-              narrow={drawNarrow}
+              narrow={drawNarrow(draw.drawId)}
               rows={sheetRows}
               rowNoun="lines"
               empty="This Draw has no lines."
+              onPressHeading={(key) => {
+                if (key.startsWith('draw:')) selectDraw(key.slice('draw:'.length));
+              }}
               onFocusRow={(key) => {
                 if (key === null) {
                   setFocusedKey(null);
@@ -905,7 +930,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
             ) : null}
           </>
         ) : paneCharge && draw ? (
-          <ChargePane book={book} row={paneCharge} locked={locked} busy={busy} onRemove={() => void apply({ type: 'remove_contingency_row', drawId: draw.drawId, rowId: paneCharge.rowId })} />
+          <ChargePane book={book} row={paneCharge.row} locked={locked || paneCharge.drawId !== draw.drawId} busy={busy} onRemove={() => void apply({ type: 'remove_contingency_row', drawId: paneCharge.drawId, rowId: paneCharge.row.rowId })} />
         ) : paneAdd && draw ? (
           <AddChargePane book={book} form={form} busy={busy} remainingCents={ledger.remainingCents} edit={editForm} add={() => void addRow(ADD)} discard={() => discardAddRow(ADD)} />
         ) : null}

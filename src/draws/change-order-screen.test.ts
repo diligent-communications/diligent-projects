@@ -5,6 +5,10 @@ import { createServer, type ViteDevServer } from 'vite';
 import { activeChangeOrderConfirmation, emptyContingencyForm, operationRequestFor, type ChangeOrderConfirmation } from './client.ts';
 import { drawsScreenHooks } from './http-transport.ts';
 import { sha256HexBytes } from './packet.ts';
+import { drawSheetRows } from './draws-sheet.ts';
+import { createDraft, drawHelperRows } from './engine.ts';
+import { syntheticDrawBook } from './fixtures.ts';
+import { drawColumnAmounts } from './sheet-figures.ts';
 
 let vite: ViteDevServer;
 before(async () => {
@@ -45,6 +49,29 @@ test('change-order refusals produce a message underneath only their own sheet ro
   assert.deepEqual(changeOrderMessageRow('line:co-b', controls), []);
   assert.deepEqual(changeOrderMessageRow('line:co-a', controls).map(({ key, fallback }) => [key, fallback]), [['line:co-a:change-order-message', 'This order has already billed.']]);
   assert.deepEqual(changeOrderMessageRow('change-orders-add', controls).map(({ key, fallback }) => [key, fallback]), [['change-orders-add:change-order-message', 'Enter an amount.']]);
+});
+
+test('both add rows and editable amount cells use only the selected draft column', async () => {
+  const { changeOrderSheetRows } = await vite.ssrLoadModule('/src/draws/ChangeOrderPane.tsx') as typeof import('./ChangeOrderPane.tsx');
+  const { sheetRowsFor } = await vite.ssrLoadModule('/src/draws/DrawsSheet.tsx') as typeof import('./DrawsSheet.tsx');
+  const book = createDraft(createDraft(syntheticDrawBook(), 'older'), 'selected');
+  const draw = book.draws[1]!;
+  const amounts = drawColumnAmounts(book, book.draws);
+  const form = emptyContingencyForm();
+  const noop = () => {};
+  const context = {
+    book, draw, amounts, form, locked: false, busy: false, drafts: {}, editForm: noop, add: noop, discard: noop, open: noop,
+    apply: async () => null,
+  };
+  const rows = drawSheetRows(book, drawHelperRows(book, draw.drawId), book.draws, amounts, true);
+  const line = rows.find((row) => row.kind === 'line')!;
+  const [editable] = sheetRowsFor(line, context);
+  assert.deepEqual(editable?.editable, ['draw:selected', 'percent']);
+  const [contingency] = sheetRowsFor(rows.find((row) => row.kind === 'add')!, context);
+  const [order] = changeOrderSheetRows(rows.find((row) => row.kind === 'change-order-add')!, {
+    apply: context.apply, errors: {}, setProblem: noop, addRow: { form, edit: noop, discard: noop, add: noop },
+  }, false, noop, draw.drawId, amounts.keys())!;
+  for (const row of [contingency, order]) assert.deepEqual(Object.keys(row!.cells).filter((key) => key.startsWith('draw:')), ['draw:selected']);
 });
 
 test('signed copies go through the catalog and open only if the read matches the saved fingerprint', async () => {
