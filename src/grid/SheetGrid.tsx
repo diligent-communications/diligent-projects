@@ -195,7 +195,7 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
     };
   }, []);
 
-  // The focused row, for the helper pane. Focus or a pointer outside the sheet and the pane means none.
+  // The focused row stays in the helper while the sheet, helper or panel controls have focus.
   useEffect(() => {
     const root = rootRef.current;
     if (!root) return undefined;
@@ -204,7 +204,8 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
       const cell = target.closest('.cell-slot') ?? target.closest('.tabulator-cell')?.querySelector('.cell-slot');
       return cell instanceof HTMLElement ? cell.dataset.row ?? null : null;
     };
-    const outside = (target: EventTarget | null) => target instanceof Node && !root.contains(target) && !(target instanceof Element && target.closest('.helper-pane'));
+    const outside = (target: EventTarget | null) => target instanceof Node && !root.contains(target)
+      && !(target instanceof Element && target.closest('.helper-pane, .sidebar-toggle, .shell-resize-handle'));
     const onFocusIn = (event: FocusEvent) => {
       const row = rowOf(event.target);
       if (row) hooks.current.onFocusRow?.(row);
@@ -225,7 +226,7 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
         window.setTimeout(() => {
           pressing = false;
           const now = document.activeElement;
-          if (!now || !(root.contains(now) || now.closest('.helper-pane'))) hooks.current.onFocusRow?.(null);
+          if (!now || outside(now)) hooks.current.onFocusRow?.(null);
         }, 0);
       };
       window.addEventListener('pointerup', release, true);
@@ -272,8 +273,10 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
     // were beside the sheet, open or not, so the pane opening or closing changes nothing here.
     const measure = () => {
       if (root.clientWidth === 0) return;
-      const paneOpen = root.closest('.app-shell')?.getAttribute('data-helper') === 'open';
-      setRoom(Math.max(1, roomForGrowth(root.clientWidth, window.innerWidth, paneOpen)));
+      const frame = root.closest<HTMLElement>('.app-shell');
+      const paneOpen = frame?.dataset.helper === 'open';
+      const paneWidth = Number.parseFloat(frame?.style.getPropertyValue('--helper-panel-width') ?? '');
+      setRoom(Math.max(1, roomForGrowth(root.clientWidth, window.innerWidth, paneOpen, Number.isFinite(paneWidth) ? paneWidth : undefined)));
     };
     const observer = new ResizeObserver(measure);
     observer.observe(root);
