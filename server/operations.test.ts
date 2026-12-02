@@ -1270,8 +1270,9 @@ test('document attach and app upload leave a sidecar intact when its read fails'
   assert.deepEqual(readdirSync(join(store.directory, 'documents', jobId)).sort(), ['doc-synthetic', 'doc-synthetic.json']);
 }));
 
-test('document attach recovers missing metadata after a failed publication with the same request', (t) => withStore((store) => {
+test('document attach keeps a single publication attempt and recovers missing metadata with the same request', (t) => withStore((store) => {
   const { call, jobId, bytes, path, sidecar, attach } = attachmentFixture(store);
+  const folder = join(store.directory, 'documents', jobId);
   const locked = Object.assign(new Error('sidecar rename locked'), { code: 'EBUSY' });
   const jobBytes = readFileSync(join(store.directory, 'jobs.json'));
   let attempts = 0;
@@ -1282,10 +1283,12 @@ test('document attach recovers missing metadata after a failed publication with 
   });
 
   assert.throws(() => call('document.attach', attach), (error) => error === locked);
-  assert.equal(attempts, 5);
+  assert.equal(attempts, 1);
   assert.deepEqual(readFileSync(path), bytes);
   assert.equal(existsSync(sidecar), false);
   assert.deepEqual(readFileSync(join(store.directory, 'jobs.json')), jobBytes);
+  const stages = readdirSync(folder).filter((name) => name.startsWith('.meta-'));
+  assert.equal(stages.length, 1);
   refused(call('document.read', { documentId: attach.documentId }), 'unknown_document');
   refused(call('document.attach', { ...attach, bytesBase64: Buffer.from('changed bytes').toString('base64') }), 'document_id_exists');
 
@@ -1294,29 +1297,43 @@ test('document attach recovers missing metadata after a failed publication with 
   const replay = ok(call('document.attach', attach));
   assert.equal(replay.replayed, true);
   assert.equal(replay.revision, 2);
-  assert.equal(attempts, 6);
+  assert.equal(attempts, 2);
   assert.deepEqual(readFileSync(path), bytes);
+  assert.deepEqual(readdirSync(folder).sort(), ['doc-synthetic', 'doc-synthetic.json', ...stages].sort());
   assert.equal(store.readJob(jobId)?.revision, 2);
 }));
 
-test('document attach retries a rename only after reading malformed metadata and verifying the bytes', (t) => withStore((store) => {
-  const { call, bytes, path, sidecar, attach } = attachmentFixture(store);
-  ok(call('document.attach', attach));
-  ok(call('document.remove', { documentId: attach.documentId, baseRevision: 2, requestId: 'remove' }));
-  writeFileSync(sidecar, '{');
-  let attempts = 0;
+test('document attach preserves a saved payload occupying another attachment’s metadata path', (t) => withStore((store) => {
+  const { call, jobId, bytes, path, sidecar, attach } = attachmentFixture(store);
+  const failed = Object.assign(new Error('sidecar rename locked'), { code: 'EBUSY' });
+  let blockFirstPublication = true;
   observeMetadataRenames(t, sidecar, () => {
-    assert.equal(readFileSync(sidecar, 'utf8'), '{');
-    if (++attempts === 1) throw Object.assign(new Error('sidecar rename briefly locked'), { code: 'EPERM' });
+    if (blockFirstPublication) throw failed;
   });
+  assert.throws(() => call('document.attach', attach), (error) => error === failed);
+  blockFirstPublication = false;
 
-  const again = { ...attach, baseRevision: 3, requestId: 'repair' };
-  refused(call('document.attach', { ...again, bytesBase64: Buffer.from('changed bytes').toString('base64') }), 'document_id_exists');
-  assert.equal(attempts, 0);
-  assert.equal(revisionOf(call('document.attach', again)), 4);
-  assert.equal(ok(call('document.attach', again)).replayed, true);
-  assert.equal(attempts, 2);
+  const otherBytes = Buffer.from('second synthetic payload\n');
+  const other = {
+    ...attach, requestId: 'attach-second',
+    documentId: `${attach.documentId}.json`, name: 'other.txt', bytesBase64: otherBytes.toString('base64'),
+  };
+  assert.equal(revisionOf(call('document.attach', other)), 2);
+  assert.equal(revisionOf(call('document.remove', { baseRevision: 2, requestId: 'remove-second', documentId: other.documentId })), 3);
+  const jobBytes = readFileSync(join(store.directory, 'jobs.json'));
+  const otherSidecar = readFileSync(`${sidecar}.json`);
+  const folder = join(store.directory, 'documents', jobId);
+  const files = readdirSync(folder).sort();
+
+  refused(call('document.attach', { ...attach, baseRevision: 3 }), 'document_id_exists');
   assert.deepEqual(readFileSync(path), bytes);
-  const read = ok(call('document.read', { documentId: attach.documentId }));
-  assert.equal((read.document as { name: string }).name, attach.name);
+  assert.deepEqual(readFileSync(sidecar), otherBytes);
+  assert.deepEqual(readFileSync(`${sidecar}.json`), otherSidecar);
+  assert.deepEqual(readdirSync(folder).sort(), files);
+  const read = ok(call('document.read', { documentId: other.documentId }));
+  assert.equal(read.bytesBase64, other.bytesBase64);
+  const replay = ok(call('document.attach', other));
+  assert.equal(replay.replayed, true);
+  assert.equal(replay.revision, 2);
+  assert.deepEqual(readFileSync(join(store.directory, 'jobs.json')), jobBytes);
 }));
