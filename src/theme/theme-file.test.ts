@@ -14,7 +14,7 @@ test('a portable theme uses only the seven fields, pretty JSON, and a slug based
   assert.equal(themeFilename('  Étage!? / 42  '), 'étage-42.theme.json');
   assert.equal(themeFilename('!?'), 'theme.theme.json');
   const text = themeFileText({ ...workshop, ...{ revision: 2, choice: 'github' } });
-  assert.equal(text, fixture);
+  assert.equal(text, fixture.replaceAll('\r\n', '\n'));
   assert.deepEqual(Object.keys(JSON.parse(text)), ['kind', 'schema', 'id', 'name', 'startedFrom', 'light', 'dark']);
   assert.deepEqual(JSON.parse(text), workshop);
 });
@@ -34,7 +34,7 @@ test('untrusted files are refused using the shared rule and a filename-specific 
   const cases: [File, string][] = [
     [new File(['{'], filename), 'is not a theme file.'],
     [file([]), 'is not a theme file.'],
-    [file({ kind: 'other' }), 'is not a theme file.'],
+    [file({ kind: 'other', records: [] }), 'is not a theme file.'],
     [file({ ...workshop, schema: 2 }), 'was made by a newer version.'],
     [file({ ...workshop, root: 'unexpected' }), 'has a field this app does not know: root.'],
     [file({ ...workshop, light: { ...workshop.light, set: { 'sidebar-glow': '#112233' } } }), 'has a colour name this app does not know: sidebar-glow.'],
