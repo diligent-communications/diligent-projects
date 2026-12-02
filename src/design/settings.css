@@ -113,7 +113,7 @@
 
   .settings-mobile-list { display: grid; }
 
-  .settings-mobile-list a {
+  .settings-section-link {
     display: grid;
     grid-template-columns: auto minmax(0, 1fr) auto;
     align-items: center;
@@ -126,9 +126,9 @@
     text-decoration: none;
   }
 
-  .settings-mobile-list a > .icon { color: var(--fgColor-muted); }
-  .settings-mobile-list a:is(:hover, :focus-visible) { background: var(--control-transparent-bgColor-hover); }
-  .settings-mobile-list a:focus-visible { outline-offset: -2px; }
+  .settings-section-link > .icon { color: var(--fgColor-muted); }
+  .settings-section-link:is(:hover, :focus-visible) { background: var(--control-transparent-bgColor-hover); }
+  .settings-section-link:focus-visible { outline-offset: -2px; }
 
   .settings-page :is(button, .form-input, summary):not([hidden]) {
     min-width: var(--base-size-44);
@@ -140,7 +140,7 @@
 
 @media (width <= 700px) {
   .settings-page { padding-inline: 10px; }
-  .settings-mobile-list a { padding-inline: 10px; }
+  .settings-section-link { padding-inline: 10px; }
 }
 
 .settings-row {

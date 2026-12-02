@@ -104,7 +104,7 @@ test('Settings has a desktop path and same-shell rail labels, plus the mobile in
   const index = screen(null);
   assert.match(index, /data-route="settings" data-settings-index="true"/);
   assert.match(index, /class="settings-mobile-back" href="#\/billing\/customers" aria-label="Back to app"/);
-  assert.match(index, /<nav class="settings-mobile-list" aria-label="Settings sections"><a href="#\/settings\/business">/);
+  assert.match(index, /<nav class="settings-mobile-list" aria-label="Settings sections"><a class="settings-section-link" href="#\/settings\/business">/);
   assert.doesNotMatch(index, /data-nav="jobs"|data-nav="customers"/);
   const section = screen('documents');
   assert.equal((section.match(/class="view-head settings-head"/g) ?? []).length, 1);

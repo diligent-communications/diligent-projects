@@ -26,7 +26,7 @@ export function SettingsPage({ route, backHref, jobCount, estimateSettings }: {
       {route.section === null ? (
         <nav className="settings-mobile-list" aria-label="Settings sections">
           {model.sections.map(({ id, icon, label, href }) => (
-            <a key={id} href={href}>
+            <a key={id} className="settings-section-link" href={href}>
               <Icon name={icon} />
               <span>{label}</span>
               <Icon name="forward" />
