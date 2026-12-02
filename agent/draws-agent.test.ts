@@ -83,6 +83,7 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
     if (row.kind !== 'line' || row.projection.quantityStatus !== 'missing') continue;
     revision = ok(await call('estimate.set_quantity', { jobId, baseRevision: revision, requestId: `${jobId}-q-${row.lineId}`, lineId: row.lineId, quantity: 10 })).revision;
   }
+  revision = ok(await call('estimate.set_tax_rate', { jobId, baseRevision: revision, requestId: `${jobId}-tax-rate`, taxRateBps: 0 })).revision;
   const priced = (ok(await call('estimate.read', { jobId })).rows as EstimateRow[]).filter((row) => row.kind === 'line');
   const acceptedEstimateRevision = revision;
   assert.ok(priced.every((row) => row.projection.chargeBeforeTaxCents !== null), 'every line is priced');
@@ -366,7 +367,8 @@ async function agentBillsChangeOrders(call: Call, jobId: string, appFetch: typeo
 async function agentBillsCostPlus(call: Call, jobId: string, appFetch: typeof fetch, wholeJob: boolean) {
   ok(await call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '10 Synthetic Way' }));
   const started = ok(await call('estimate.start', { jobId, baseRevision: 1, requestId: 'start' }));
-  ok(await call('estimate.set_quantity', { jobId, baseRevision: started.revision, requestId: 'quantity', lineId: 'exterior-doors', quantity: 10 }));
+  const priced = ok(await call('estimate.set_quantity', { jobId, baseRevision: started.revision, requestId: 'quantity', lineId: 'exterior-doors', quantity: 10 }));
+  ok(await call('estimate.set_tax_rate', { jobId, baseRevision: priced.revision, requestId: 'estimate-tax', taxRateBps: 0 }));
   const terms = wholeJob ? { pricing: 'cost_plus' } : { costPlus: { lineIds: ['materials'] } };
   const accepted = ok(await call('estimate.accept', { jobId, requestId: 'accept', contingencyCents: 500, ...terms }));
   const book = accepted.book as DrawBook;
@@ -530,6 +532,7 @@ test('the local API takes an 8 MB vendor bill file on the operations route', asy
     for (const row of ok(await call('estimate.read', { jobId })).rows as EstimateRow[]) {
       if (row.kind === 'line' && row.projection.quantityStatus === 'missing') revision = ok(await call('estimate.set_quantity', { jobId, baseRevision: revision, requestId: `q-${row.lineId}`, lineId: row.lineId, quantity: 1 })).revision;
     }
+    ok(await call('estimate.set_tax_rate', { jobId, baseRevision: revision, requestId: 'estimate-tax', taxRateBps: 0 }));
     ok(await call('estimate.accept', { jobId, requestId: 'accept' }));
     const bytes = Buffer.alloc(8 * 1024 * 1024, 7);
     const stored = ok(await call('draws.register_bill', {
@@ -574,6 +577,7 @@ test('CLI and MCP close out a mixed job, freeze both waivers, and reopen the Fin
     ok(await app('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '10 Synthetic Way' }));
     ok(await app('estimate.start', { jobId, baseRevision: 1, requestId: 'start' }));
     ok(await app('estimate.set_quantity', { jobId, baseRevision: 2, requestId: 'quantity', lineId: 'exterior-doors', quantity: 10 }));
+    ok(await app('estimate.set_tax_rate', { jobId, baseRevision: 3, requestId: 'estimate-tax', taxRateBps: 0 }));
     let revision = ok(await cli('estimate.accept', { jobId, requestId: 'accept', contingencyCents: 50_000, costPlus: { lineIds: ['materials'] } })).revision;
     revision = ok(await mcp('contract.record_signed', { jobId, baseRevision: revision, requestId: 'sign', signedBy: 'Synthetic Customer', signedOn: '2020-01-01' })).revision;
     const settings = await app('billing.get_settings', {});

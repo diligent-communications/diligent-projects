@@ -41,7 +41,8 @@ test('a saved revision previews the starter charge and leaves later edits outsid
   if (!packet) throw new Error('missing_preview');
   assert.equal(packet.revision, 4);
   assert.equal(packet.contractorChargeCents, 22000);
-  assert.equal(packet.taxApplied, false);
+  assert.equal(packet.taxRateBps, null);
+  assert.equal(packet.amounts?.taxCents, 0);
   const materials = packet.lines.find((line) => line.id === 'materials');
   const carpet = packet.lines.find((line) => line.id === 'carpet');
   assert.equal(materials?.quantity, 10);
@@ -54,7 +55,7 @@ test('a saved revision previews the starter charge and leaves later edits outsid
   assert.equal(packetAmountLabels(packet).subtotal, 'Partial contractor subtotal');
   assert.equal(packet.lines.some((line) => line.id === 'exterior-doors'), false);
   assert.match(packet.incomplete.find((line) => line.id === 'exterior-doors')?.reason ?? '', /Quantity is missing/);
-  assert.equal(packet.schema, 'estimate-packet/v1');
+  assert.equal(packet.schema, 'estimate-packet/v2');
   assert.deepEqual(packet.ownerPaid, []);
   assert.equal(packet.ownerPaidKnownCents, 0);
   assert.equal(packet.ownerPaidUnknownCount, 0);
@@ -84,7 +85,7 @@ test('a saved revision previews the starter charge and leaves later edits outsid
 test('the packet charge is the sum of the ready lines', () => {
   const snapshot = savedRecord().snapshot;
   const packet = buildPacket(snapshot, 4, template);
-  assert.equal(packet.contractorChargeCents, packet.lines.reduce((sum, line) => sum + line.chargeCents, 0));
+  assert.equal(packet.contractorChargeCents, packet.lines.reduce((sum, line) => sum + line.totalCents, 0));
   assert.match(packet.lines.find((line) => line.id === 'carpet')?.explanation ?? '', /lower-cost/);
   assert.deepEqual(packet.specifications, []);
 });
@@ -151,7 +152,7 @@ test('a $230.05 line at 10% markup stays in the contractor charge', () => {
   const materials = packet.lines.find((line) => line.id === 'materials');
   assert.equal(materials?.chargeCents, 25306);
   assert.equal(packet.incomplete.some((line) => line.id === 'materials'), false);
-  assert.equal(packet.contractorChargeCents, packet.lines.reduce((sum, line) => sum + line.chargeCents, 0));
+  assert.equal(packet.contractorChargeCents, packet.lines.reduce((sum, line) => sum + line.totalCents, 0));
   assert.deepEqual(packet.exclusions, []);
   assert.deepEqual(packet.ownerPaid, []);
   assert.equal(packet.schedule, null);

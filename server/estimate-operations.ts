@@ -11,8 +11,8 @@ import {
   calculationText,
   deriveDraft,
   estimateRows,
-  estimateTaxFromRows,
   estimateTotalLabel,
+  summarizeEstimate,
   formatCents,
   hasEstimateItems,
   isEstimateTaxRate,
@@ -709,37 +709,32 @@ function proposalWrite({
 function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revision: number) {
   const draft = requireDraft(snapshot);
   const rows = estimateRows(template, draft);
-  const total = estimateTotalLabel(rows);
+  const { amounts, ...total } = estimateTotalLabel(rows);
   const categories = new Map(draft.categories.map((category) => [category.categoryId, {
     ...category, itemIds: [] as string[],
-    costCents: null as number | null, markupCents: null as number | null, chargeCents: null as number | null,
   }]));
   const items = new Map(draft.items.map((item) => {
     categories.get(item.categoryId)!.itemIds.push(item.itemId);
     return [item.itemId, {
-      ...item, lineIds: [] as string[], costCents: 0, markupCents: 0, chargeCents: 0, incompleteCount: 0, overriddenCount: 0, taxableLineCount: 0,
+      ...item, lineIds: [] as string[], overriddenCount: 0, taxableLineCount: 0,
     }];
   }));
   const projections = new Map(rows.flatMap((row) => row.kind === 'line' ? [[row.lineId, row.projection] as const] : []));
   for (const line of draft.lines) {
-    const category = categories.get(line.categoryId)!;
     const item = items.get(line.itemId)!;
-    const projection = projections.get(line.lineId)!;
-    const { usedCostCents, chargeBeforeTaxCents } = projection;
     item.lineIds.push(line.lineId);
     if (line.taxable) item.taxableLineCount += 1;
     if (line.link === 'overridden') item.overriddenCount += 1;
-    if (chargeBeforeTaxCents === null || usedCostCents === null) {
-      item.incompleteCount += 1;
-      continue;
-    }
-    const markupCents = chargeBeforeTaxCents - usedCostCents;
-    item.costCents += usedCostCents;
-    item.markupCents += markupCents;
-    item.chargeCents += chargeBeforeTaxCents;
-    category.costCents = (category.costCents ?? 0) + usedCostCents;
-    category.markupCents = (category.markupCents ?? 0) + markupCents;
-    category.chargeCents = (category.chargeCents ?? 0) + chargeBeforeTaxCents;
+  }
+  function groupAmounts(lineIds: string[], isItem: boolean) {
+    const { amounts, incompleteCount } = summarizeEstimate(lineIds.map((lineId) => projections.get(lineId)!));
+    const { afterMarkupCents, taxCents, totalCents } = amounts;
+    const costCents = isItem && incompleteCount > 0 ? null : amounts.costCents;
+    const chargeCents = costCents === null ? null : afterMarkupCents;
+    return {
+      costCents, chargeCents, markupCents: costCents === null || chargeCents === null ? null : chargeCents - costCents,
+      incompleteCount, amounts: { afterMarkupCents, taxCents, totalCents },
+    };
   }
   return {
     jobId: snapshot.jobId,
@@ -748,11 +743,12 @@ function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revisio
     defaultMarkupBps: draft.defaultMarkupBps,
     taxApplied: false,
     taxRateBps: draft.taxRateBps,
-    tax: estimateTaxFromRows(draft.taxRateBps, rows),
+    amounts,
     proposal: proposalContent(draft),
-    categories: [...categories.values()],
-    items: [...items.values()].map((item) => item.lineIds.length && !item.incompleteCount
-      ? item : { ...item, costCents: null, markupCents: null, chargeCents: null }),
+    categories: [...categories.values()].map((category) => ({
+      ...category, ...groupAmounts(category.itemIds.flatMap((itemId) => items.get(itemId)!.lineIds), false),
+    })),
+    items: [...items.values()].map((item) => ({ ...item, ...groupAmounts(item.lineIds, true) })),
     rows: rows.map((row) => row.kind === 'category'
       ? row
       : {
@@ -761,7 +757,7 @@ function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revisio
           helper: row.projection.link === 'overridden' ? 'disconnected' : 'connected',
           calculation: calculationText(row),
         }),
-    total: { ...total, formatted: formatCents(total.cents) },
+    total: { ...total, cents: amounts.afterMarkupCents, formatted: formatCents(amounts.afterMarkupCents) },
   };
 }
 
@@ -1249,7 +1245,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     name: 'estimate.read',
     tool: 'estimate_read',
     title: 'Read the estimate and Estimate Helper',
-    description: 'Read saved estimate categories, cost-coded items and their totals, along with the lines, Estimate Helper and proposal content. Missing amounts stay unknown.',
+    description: 'Read each saved line’s price (chargeBeforeTaxCents), taxCents and totalCents in its projection. Estimate amounts include costCents, afterMarkupCents, taxCents and totalCents. Category and item amounts include afterMarkupCents, taxCents and totalCents. Missing prices stay unknown.',
     access: 'read',
     revisioned: false,
     idempotent: true,

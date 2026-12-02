@@ -102,10 +102,11 @@ test('the CLI and MCP share contract standing, signing identity, copies and void
     assert.deepEqual(await read(cli, 'not_accepted'), { status: 'not_accepted', acceptedRevision: null, packetDigest: null, signings: [] });
     refuses(await mcp('contract.record_signed', { jobId, baseRevision: 1, requestId: 'too-early', signedBy, signedOn }), 'estimate_not_accepted');
     const started = ok(await mcp('estimate.start', { jobId, baseRevision: 1, requestId: 'start' }));
-    const priced = ok(await cli('estimate.set_quantity', { jobId, baseRevision: started.revision, requestId: 'price', lineId: 'exterior-doors', quantity: 3 }));
+    const quantity = ok(await cli('estimate.set_quantity', { jobId, baseRevision: started.revision, requestId: 'price', lineId: 'exterior-doors', quantity: 3 }));
     const accept = async (estimateRevision: number, requestId: string) => {
       revision = ok(await mcp('estimate.accept', { jobId, requestId, estimateRevision })).revision;
     };
+    const priced = ok(await cli('estimate.set_tax_rate', { jobId, baseRevision: quantity.revision, requestId: 'rate', taxRateBps: 0 }));
     await accept(priced.revision, 'accept');
     const accepted = await read(mcp, 'not_signed');
     assert.equal(accepted.acceptedRevision, priced.revision);

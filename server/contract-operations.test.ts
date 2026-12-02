@@ -7,6 +7,7 @@ import { contractOpensBilling, readContract, recordContractSigning } from '../sr
 import { syntheticDrawBook } from '../src/draws/fixtures.ts';
 import { localBusinessDate, type Draw } from '../src/draws/model.ts';
 import { estimatePacketDigest, type Packet } from '../src/jobs/packet.ts';
+import { setQuantity } from '../src/estimate/model.ts';
 import type { JobSnapshot } from '../src/jobs/revision.ts';
 import { drawsStoreFor } from './draws-store.ts';
 import { createJobStore, type JobStore } from './job-store.ts';
@@ -71,7 +72,9 @@ function withEstimate(check: (store: JobStore, call: (name: string, input?: Reco
       result(runOperation(store, name, /^(billing|documents)\./.test(name) ? input : { jobId, ...input }, actor, () => now, () => '2026-12-01')) as Record<string, unknown>;
     call('job.create', { customerName: 'Synthetic Customer', siteLabel: 'Synthetic Site' });
     call('estimate.start', { baseRevision: 1, requestId: 'start' });
-    call('estimate.set_quantity', { baseRevision: 2, requestId: 'price', lineId: 'exterior-doors', quantity: 3 });
+    const { snapshot } = store.readJob(jobId)!;
+    const draft = { ...setQuantity(snapshot.draft!, 'exterior-doors', 3), taxRateBps: 0 };
+    assert.equal(store.submit(jobId, { baseRevision: 2, opId: 'price', snapshot: { ...snapshot, draft } }).status, 'accepted');
     check(store, call);
   } finally {
     rmSync(directory, { recursive: true, force: true });
@@ -129,7 +132,39 @@ test('a historical frozen proposal and its recorded signing keep the original ve
   assert.deepEqual(store.readJob(jobId), job);
 }));
 
-test('acceptance freezes the rate and line ticks in the digest, with a before-tax contract amount', () => withEstimate((_store, call) => {
+test('the packet, signing and Draw book saved under issue 144 keep their original digest and prices', () => withEstimate((store) => {
+  const fixture = JSON.parse(readFileSync(new URL('../checks/fixtures/estimate-issue-144.json', import.meta.url), 'utf8')) as {
+    revision: number; snapshot: JobSnapshot; packet: Packet & { digest: string };
+    book: ReturnType<typeof syntheticDrawBook>; contract: ReturnType<typeof readContract>;
+  };
+  const { snapshot, revision, packet, book, contract } = fixture;
+  const { jobId: oldJobId } = snapshot;
+  store.createJob(oldJobId, snapshot);
+  for (let baseRevision = 1; baseRevision < revision; baseRevision += 1) {
+    assert.equal(store.submit(oldJobId, { baseRevision, opId: `synthetic-${baseRevision}`, snapshot }).status, 'accepted');
+  }
+  const path = join(store.directory, 'draws.json');
+  writeFileSync(path, JSON.stringify({
+    schema: 'draws-store/v1', jobs: { [oldJobId]: { revision: 2, book, history: [], journal: {} } },
+  }));
+  const before = readFileSync(path);
+  const oldCall = (name: string, fields = {}) => result(runOperation(store, name, { jobId: oldJobId, ...fields }, actor)) as Record<string, unknown>;
+  const read = oldCall('preview.read') as unknown as Preview;
+  assert.equal(read.accepted, true);
+  assert.deepEqual(read.packet, packet);
+  assert.equal(estimatePacketDigest(read.packet), packet.digest);
+  assert.deepEqual(oldCall('contract.read').data, contract);
+  assert.deepEqual((oldCall('draws.get_book').data as { book: typeof book }).book.lines, book.lines);
+  assert.deepEqual(readFileSync(path), before);
+
+  oldCall('estimate.unlock', { baseRevision: 2, requestId: 'review', reason: 'Review synthetic estimate' });
+  oldCall('estimate.accept', { requestId: 'same-revision', estimateRevision: revision });
+  assert.deepEqual((oldCall('preview.read') as unknown as Preview).packet, packet);
+  assert.deepEqual(oldCall('contract.read').data, contract);
+  assert.deepEqual((oldCall('draws.get_book').data as { book: typeof book }).book.lines, book.lines);
+}));
+
+test('acceptance freezes the rate, ticks and tax-inclusive amounts in the packet digest', () => withEstimate((_store, call) => {
   call('documents.load_wording', { baseRevision: 1, requestId: 'tax-terms',
     pack: { schema: 'wording-pack/v1', source: 'Synthetic', papers: { 'contract.terms': { body: 'Price: {contractAmount}.' } } },
   });
@@ -138,16 +173,18 @@ test('acceptance freezes the rate and line ticks in the digest, with a before-ta
   call('estimate.accept', { estimateRevision: 5, requestId: 'accept' });
   const { packet } = call('preview.read') as unknown as Preview;
   assert.equal(packet.taxRateBps, 840);
-  assert.deepEqual(packet.tax, { taxableCents: 22_000, taxCents: 1848, totalWithTaxCents: 172_348, partial: false });
+  assert.deepEqual(packet.amounts, { costCents: 155_000, afterMarkupCents: 170_500, taxCents: 1848, totalCents: 172_348 });
   assert.deepEqual(packet.lines.map(({ id, taxable }) => [id, taxable]), [
     ['materials', true], ['carpet', true], ['exterior-doors', false],
   ]);
-  assert.equal(packet.contractorChargeCents, 170_500);
-  assert.equal(packet.contract?.wording, 'Price: $1,705.00.');
+  assert.equal(packet.contractorChargeCents, 172_348);
+  assert.equal(packet.contract?.wording, 'Price: $1,723.48.');
   assert.equal(estimatePacketDigest(packet), packet.digest);
   assert.notEqual(estimatePacketDigest({ ...packet, ...{ taxRateBps: 0 } }), packet.digest);
   const changedTicks = packet.lines.map((line) => ({ ...line, taxable: !line.taxable }));
   assert.notEqual(estimatePacketDigest({ ...packet, ...{ lines: changedTicks } }), packet.digest);
+  const changedTax = packet.lines.map((line) => ({ ...line, taxCents: 1 }));
+  assert.notEqual(estimatePacketDigest({ ...packet, ...{ lines: changedTax } }), packet.digest);
 }));
 
 test('acceptance freezes the proposal and contract, including Settings, schedule, renamed lines and removed plans', () => withEstimate((store, call) => {
