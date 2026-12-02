@@ -337,11 +337,16 @@ Future issued papers save the returned kept-file reference alongside the frozen 
 
 ## Parity checklist: Theme
 
-Appearance is shared by the install. Read `theme.list` for the current choice, revision, and the eight starters' IDs, names and sources in picker order. Give that revision, a request ID and the mode to `theme.choose`. Omit the theme to keep the current starter, or send the mode you read when changing only the starter. The app reads the installed choice again on load and when brought to the front.
+Appearance is shared by the install and included in its backup. `theme.list` returns the choice, revision, eight starters and custom themes in creation order. It includes the full selected custom theme when there is one. Give the revision, a request ID and the mode to `theme.choose`. Omit the theme ID to keep it, or send the current mode when changing only the theme. The app reads the installed choice again on load and when brought to the front.
+
+To copy a starter, read it with `theme.get`, drop the theme's ID, and give it a name. Save it with `theme.save`, using `--file <path>` in the CLI or a `theme` object over HTTP or MCP. The answer includes both colour maps and all contrast and hue-distance warnings. A custom money colour must stay in its status colour family. Up to 50 custom themes can be saved. Removing the selected theme switches to GitHub and keeps the current mode.
 
 | Catalog name | Access | App action | HTTP route | CLI | MCP tool |
 | --- | --- | --- | --- | --- | --- |
 | `theme.list` | read | Settings: Appearance | `POST /api/operations/theme.list` | `projects theme.list` | `theme_list` |
+| `theme.get` | read | Settings: the chosen theme is applied on load. The full theme record is available to agents. | `POST /api/operations/theme.get` | `projects theme.get` | `theme_get` |
+| `theme.save` | write | Theme editor (planned) | `POST /api/operations/theme.save` | `projects theme.save --file <path>` | `theme_save` |
+| `theme.remove` | write | Theme editor (planned) | `POST /api/operations/theme.remove` | `projects theme.remove` | `theme_remove` |
 | `theme.choose` | write | Settings: Appearance, Mode or Theme | `POST /api/operations/theme.choose` | `projects theme.choose` | `theme_choose` |
 
 ## Parity checklist: Shell
