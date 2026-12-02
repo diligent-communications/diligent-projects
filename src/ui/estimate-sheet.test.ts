@@ -10,9 +10,10 @@ import { saveAppSnapshot } from '../../server/estimate-operations.ts';
 import { proposalContent } from '../estimate/proposal.ts';
 import { applyEstimateEdit, parseEstimatePercent, parseEstimateUnitCost, siblingPosition, type EstimateEdit } from '../estimate/estimate-input.ts';
 import { canonicalJson } from '../jobs/revision.ts';
-import { deriveDraft, estimateRows, estimateTotalLabel, freezeTemplate, readEstimateDraft, setManualCost, setQuantity, type EstimateDraft, type EstimateTableRow, type EstimateTemplate } from '../estimate/model.ts';
+import { deriveDraft, estimateRows, estimateTotalLabel, formatCents, freezeTemplate, readEstimateDraft, setManualCost, setQuantity, type EstimateDraft, type EstimateTableRow, type EstimateTemplate } from '../estimate/model.ts';
 import { commitQuantityText, quantityFieldAfterTyping } from '../estimate/quantity-input.ts';
 import { createLayoutVisit, defaultView, grownColumns, viewStore } from '../grid/layout.ts';
+import { helperBeside, helperWidth, sidebarWidth, DEFAULT_SHELL_LAYOUT } from '../shell/resize.ts';
 import { editProposalRow, estimateColumns, estimateCostTotal, estimateNarrow, estimatePhoneColumns, estimatePhoneValue, estimateSheetRows as buildSheet, keepPendingItems, lineIdOfKey, lineKey } from './estimate-sheet.ts';
 
 const template = freezeTemplate(JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate);
@@ -22,8 +23,8 @@ const estimateSheetRows = (rows: readonly EstimateTableRow[], draft: EstimateDra
 
 test('Estimate sheet: Code to Helper, nothing sorts, and Quantity is the two-column phone layout’s right slot', () => {
   assert.deepEqual(estimateColumns.map((column) => [column.key, column.title, column.width]), [
-    ['code', 'Code', 48], ['item', 'Item', 76], ['lines', 'Lines', 48], ['quantity', 'Qty', 72], ['unit', 'Unit', 80],
-    ['unitCost', 'Unit cost', 88], ['cost', 'My cost', 108], ['markup', 'Markup', 88], ['tax', 'Tax', 44], ['charge', 'Total', 108], ['helper', 'Helper', 96],
+    ['code', 'Code', 48], ['item', 'Item', 280], ['lines', 'Lines', 48], ['quantity', 'Qty', 72], ['unit', 'Unit', 80],
+    ['unitCost', 'Unit cost', 108], ['cost', 'My cost', 108], ['markup', 'Markup', 88], ['tax', 'Tax', 44], ['charge', 'Total', 108], ['helper', 'Helper', 96],
   ]);
   assert.ok(estimateColumns.every((column) => column.sortable === false), 'a banded sheet keeps the document order');
   assert.deepEqual(estimateColumns.filter((column) => column.type === 'cents').map((column) => column.key), ['unitCost', 'cost', 'charge']);
@@ -142,16 +143,39 @@ test('Estimate sheet: the manual line and its item are tinted red, and the manua
   if (total.kind === 'total') assert.deepEqual([total.costCents, total.totalCents], [15_000, 16_500]);
 });
 
-test('Estimate sheet: the columns fit at 1280 px without the helper and at 1440 and 1920 px beside it', () => {
-  const total = estimateColumns.reduce((sum, column) => sum + column.width, 0);
-  const fit = (viewport: number, pane: number) => viewport - 192 - pane - 2 * 16 - 2 - 15;
-  assert.equal(total, 856);
-  assert.ok(total <= fit(1280, 0) && total <= fit(1440, 320) && total <= fit(1920, 320));
-  assert.ok(total > fit(1280, 288));
+test('Estimate sheet: all columns fit at 1280 and 1440 px with the overlay and at 1920 px beside the helper', () => {
+  const total = (room: number) => grownColumns(estimateColumns, room).reduce((sum, column) => sum + column.width, 0);
+  assert.equal(estimateColumns.reduce((sum, column) => sum + column.width, 0), 1080);
+  for (const room of [1039, 1199, 1359]) assert.equal(total(room), room, `columns fit the ${room} px sheet`);
+  assert.ok(total(751) > 751, 'when the floors cannot fit, only the sheet scrolls');
   const width = (key: string) => estimateColumns.find((column) => column.key === key)!.width;
   // Measured in the browser at 14 px with 8 px cell padding and a 1 px rule: $9,999,999.99 semibold is 88 px.
   assert.ok(width('cost') >= 88 + 17 && width('charge') >= 88 + 17, 'Cost and Charge hold seven figures without wrapping or cutting');
+  assert.equal(width('unitCost'), width('cost'), 'Unit cost has room for the full six-figure amount and editor inset');
   assert.ok(width('quantity') >= 52 + 17, 'the Quantity box takes a five-digit number');
+});
+
+test('the six-figure Unit cost fits its 108 px column with room for the cell and editor insets', () => {
+  const amount = formatCents(14_865_000);
+  assert.equal(amount, '$148,650.00');
+  const readCss = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
+  const tokens = readCss('../design/tokens.css');
+  assert.match(readCss('../design/grid-vars.css'), /--dg-cell-inline-padding: var\(--base-size-8\)/);
+  assert.match(readCss('../design/sheet.css'), /\.sheet-grid \.cell-edit input \{[^}]*padding: 0 var\(--base-size-6\);[^}]*border: var\(--borderWidth-thin\)/);
+  const px = (token: string) => {
+    const value = new RegExp(`--${token}: ([\\d.]+)rem;`).exec(tokens)?.[1];
+    assert.ok(value, token);
+    return Number(value) * 16;
+  };
+  assert.equal(px('base-text-size-sm'), 14);
+  // BrowserOS measured the sample at 74 px in the 14 px desktop editor.
+  const sampleWidth = 74;
+  const chrome = 2 * px('base-size-8') + 2 * px('base-size-6') + 3 * px('borderWidth-thin');
+  for (const room of [881, 1039, 1201, 1361, 1681]) {
+    const unitCost = grownColumns(estimateColumns, room).find(({ key }) => key === 'unitCost')!;
+    assert.equal(unitCost.width, 108);
+    assert.ok(unitCost.width - chrome >= sampleWidth, `${amount} fits at a sheet width of ${room} px`);
+  }
 });
 
 test('Estimate reserves the desktop scroll gutter so rendering rows cannot change Item growth', () => {
@@ -159,10 +183,12 @@ test('Estimate reserves the desktop scroll gutter so rendering rows cannot chang
   assert.match(css, /@media screen and \(min-width: 1000px\) and \(pointer: fine\)\s*\{\s*\.app-content:has\(\.estimate-screen\)\s*\{\s*scrollbar-gutter: stable;/,
     'the desktop scroll container reserves room for the scrollbar before and after rows render');
 
-  for (const [viewport, helper, closedItem, openItem] of [[1280, 288, 259, 76], [1440, 320, 419, 99], [1920, 320, 899, 579]]) {
-    const sheet = viewport - 192 - 32 - 15 - 2;
+  for (const [viewport, closedItem, openItem] of [[1280, 280, 280], [1440, 399, 399], [1920, 879, 559]]) {
+    const sidebar = sidebarWidth(DEFAULT_SHELL_LAYOUT);
+    const helper = helperWidth(DEFAULT_SHELL_LAYOUT, viewport);
+    const sheet = viewport - sidebar - 32 - 15 - 2;
     const closed = grownColumns(estimateColumns, sheet);
-    const open = grownColumns(estimateColumns, sheet - helper);
+    const open = grownColumns(estimateColumns, sheet - (helperBeside(viewport, viewport, sidebar, helper, 15) ? helper : 0));
     assert.deepEqual(closed.filter(({ key }) => key !== 'item'), open.filter(({ key }) => key !== 'item'), `${viewport} px: opening the helper preserves all other column widths`);
     assert.equal(closed.find((column) => column.key === 'item')?.width, closedItem);
     assert.equal(open.find((column) => column.key === 'item')?.width, openItem);

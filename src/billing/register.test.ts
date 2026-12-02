@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { createElement, Fragment } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
+import { grownColumns } from '../grid/column-widths.ts';
 import type { InvoiceRow } from './http-transport.ts';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
@@ -32,6 +33,9 @@ const row = (overrides: Partial<InvoiceRow>): InvoiceRow => ({
 test('each invoice is a grid row that sorts by its own values, with money in cents and missing as null', async () => {
   const { registerRows, registerColumns } = await vite.ssrLoadModule('/src/billing/InvoicesScreen.tsx') as ScreenModule;
   assert.deepEqual(registerColumns.map((column) => [column.key, column.type]), [['number', 'text'], ['date', 'text'], ['customer', 'text'], ['for', 'text'], ['total', 'cents'], ['status', 'text']]);
+  for (const [room, work] of [[1681, 721], [1201, 241]] as const) {
+    assert.deepEqual(grownColumns(registerColumns, room, [], room, new Map([['customer', 366]])).map(({ width }) => width), [130, 112, 366, work, 128, 224]);
+  }
   const rows = registerRows([
     row({}),
     row({ invoiceId: 'inv-2', kind: 'draw', drawNumber: 2, status: 'void', number: 'SYN-0102', replacedByNumber: 'SYN-0103', totalCents: 50_000 }),

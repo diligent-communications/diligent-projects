@@ -1,26 +1,29 @@
 /**
  * The helper pane: the shell's slot on the right that the open area fills for the line or task in hand.
  *
- * - From 1200 px it is a column beside the sheet. Between 1000 and 1199 px (and on a tablet) it opens over the sheet
- *   from the right edge. On a phone it is a sheet from the foot of the screen.
+ * - On wide windows it is a column when the sheet still has 1,100 px. Otherwise it opens over the sheet from
+ *   the right edge. On a phone it is a sheet from the foot of the screen.
  * - Escape, or its Close, closes it.
  * - An area draws one `<HelperPane open title onClose>` with its content. While `open` is false the slot is empty and
  *   hidden, and the sheet has the full width. Draws and Schedule fill it the same way in their slices.
  */
 import { createContext, useContext, useEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { watchSheetOverlay } from '../grid/sheet-overlay.ts';
 import { Icon } from './icons.tsx';
 
 export type HelperSlot = { node: HTMLElement | null; setOpen: (open: boolean) => void; visible: boolean };
 
 export const HelperSlotContext = createContext<HelperSlot | null>(null);
 
-export function HelperPane({ open, title, onClose, children }: {
+export function HelperPane({ open, title, onClose, children, rowKey, firstFigure }: {
   open: boolean;
   /** The pane's header line: what it is showing, such as the line's name. */
   title: ReactNode;
   onClose: () => void;
   children: ReactNode;
+  rowKey?: string;
+  firstFigure?: string;
 }) {
   const slot = useContext(HelperSlotContext);
   const setOpen = slot?.setOpen;
@@ -29,8 +32,14 @@ export function HelperPane({ open, title, onClose, children }: {
   }, [open, setOpen]);
   useEffect(() => () => setOpen?.(false), [setOpen]);
   const node = slot?.node ?? null;
+  const visible = slot?.visible ?? false;
+  useEffect(() => {
+    const frame = node?.closest<HTMLElement>('.app-shell');
+    if (!frame || !node || !open || !visible || !rowKey || !firstFigure) return;
+    if (typeof ResizeObserver !== 'undefined') return watchSheetOverlay(frame, node, rowKey, firstFigure);
+  }, [node, open, visible, rowKey, firstFigure]);
   if (!open || !node) return null;
-  return createPortal(<HelperContents title={title} onClose={onClose} visible={slot?.visible ?? false}>{children}</HelperContents>, node);
+  return createPortal(<HelperContents title={title} onClose={onClose} visible={visible}>{children}</HelperContents>, node);
 }
 
 export function HelperContents({ title, onClose, children, visible }: { title: ReactNode; onClose: () => void; children?: ReactNode; visible: boolean }) {
