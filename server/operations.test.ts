@@ -1,16 +1,17 @@
 import { legacyEstimateForTest } from '../src/estimate/compatibility-fixture.ts';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { deriveDraft, projectLine, putItem, readEstimateDraft, renameEstimateLine, setQuantity, type EstimateTemplate } from '../src/estimate/model.ts';
 import { proposalContent, putProposalRow, removeProposalRow, setProposalPlans, setProposalScheduleTemplate } from '../src/estimate/proposal.ts';
 import { pinSavedRevision, type Packet } from '../src/jobs/packet.ts';
 import { canonicalJson, readEstimateSnapshot, snapshotDifferences, type Actor, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
 import { createJobStore, type JobStore } from './job-store.ts';
-import { catalogView, checkAppCreate, estimateOperations, httpStatus, operations, OperationFailure, runOperation, saveAppSnapshot, type OperationAnswer } from './operations.ts';
+import { catalogView, checkAppCreate, estimateOperations, httpStatus, operations, OperationFailure, runOperation, saveAppSnapshot, storeDocument, type OperationAnswer } from './operations.ts';
 
 const templateText = readFileSync(new URL('../src/estimate/template.json', import.meta.url), 'utf8');
 const templateOnDisk = JSON.parse(templateText) as EstimateTemplate;
@@ -1207,4 +1208,132 @@ test('a document ID re-attached with the same bytes keeps one name and media typ
   const listed = (ok(call('job.read', { jobId })).snapshot as JobSnapshot).documents.find((item) => item.id === 'doc-plan');
   const read = ok(call('document.read', { jobId, documentId: 'doc-plan' })).document as { name: string; mediaType: string };
   assert.deepEqual({ name: read.name, mediaType: read.mediaType }, { name: listed!.name, mediaType: listed!.mediaType });
+}));
+
+function attachmentFixture(store: JobStore) {
+  const jobId = 'SYN-JOB-METADATA';
+  const call = (operation: string, input: Record<string, unknown> = {}) => caller(store)(operation, { jobId, ...input });
+  ok(call('job.create', { customerName: 'Synthetic Customer', siteLabel: 'Synthetic Site' }));
+  const documentId = 'doc-synthetic';
+  const bytes = Buffer.from('synthetic plan\n');
+  const path = join(store.directory, 'documents', jobId, documentId);
+  const attach = { baseRevision: 1, requestId: 'attach', documentId, name: 'plan.txt', mediaType: 'text/plain', bytesBase64: bytes.toString('base64') };
+  return { call, jobId, bytes, path, sidecar: `${path}.json`, attach };
+}
+
+function observeMetadataRenames(t: TestContext, sidecar: string, beforeRename: () => void) {
+  const rename = fs.renameSync;
+  const stub = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (to === sidecar) beforeRename();
+    rename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    stub.mock.restore();
+    syncBuiltinESMExports();
+  });
+}
+
+test('document attach and app upload leave a sidecar intact when its read fails', (t) => withStore((store) => {
+  const { call, jobId, bytes, path, sidecar, attach } = attachmentFixture(store);
+  ok(call('document.attach', attach));
+  const original = store.readDocument(jobId, attach.documentId)!.document;
+  ok(call('document.remove', { documentId: attach.documentId, baseRevision: 2, requestId: 'remove' }));
+  const metadata = readFileSync(sidecar);
+  const jobBytes = readFileSync(join(store.directory, 'jobs.json'));
+  const busy = Object.assign(new Error('sidecar locked'), { code: 'EBUSY' });
+  const permanent = Object.assign(new Error('sidecar read failed'), { code: 'EIO' });
+  const read = fs.readFileSync;
+  let failure: Error | undefined = busy;
+  const reader = t.mock.method(fs, 'readFileSync', (file: Parameters<typeof read>[0], options?: Parameters<typeof read>[1]) => {
+    if (file === sidecar && failure) {
+      const error = failure;
+      failure = undefined; // A later read could succeed after the lock releases.
+      throw error;
+    }
+    return options === undefined ? read(file) : read(file, options);
+  });
+  observeMetadataRenames(t, sidecar, () => assert.fail('a failed read must not authorize a rename'));
+  t.after(() => {
+    reader.mock.restore();
+    syncBuiltinESMExports();
+  });
+
+  const conflict = { ...attach, baseRevision: 3, requestId: 'changed-name', name: 'other.txt' };
+  assert.throws(() => call('document.attach', conflict), (error) => error === busy);
+  refused(call('document.attach', conflict), 'document_id_exists');
+  failure = permanent;
+  assert.throws(() => storeDocument(store, jobId, { ...original, name: 'other.txt' }, bytes), (error) => error === permanent);
+  assert.deepEqual(readFileSync(sidecar), metadata);
+  assert.deepEqual(readFileSync(path), bytes);
+  assert.deepEqual(readFileSync(join(store.directory, 'jobs.json')), jobBytes);
+  assert.deepEqual(readdirSync(join(store.directory, 'documents', jobId)).sort(), ['doc-synthetic', 'doc-synthetic.json']);
+}));
+
+test('document attach keeps a single publication attempt and recovers missing metadata with the same request', (t) => withStore((store) => {
+  const { call, jobId, bytes, path, sidecar, attach } = attachmentFixture(store);
+  const folder = join(store.directory, 'documents', jobId);
+  const locked = Object.assign(new Error('sidecar rename locked'), { code: 'EBUSY' });
+  const jobBytes = readFileSync(join(store.directory, 'jobs.json'));
+  let attempts = 0;
+  let blocked = true;
+  observeMetadataRenames(t, sidecar, () => {
+    attempts += 1;
+    if (blocked) throw locked;
+  });
+
+  assert.throws(() => call('document.attach', attach), (error) => error === locked);
+  assert.equal(attempts, 1);
+  assert.deepEqual(readFileSync(path), bytes);
+  assert.equal(existsSync(sidecar), false);
+  assert.deepEqual(readFileSync(join(store.directory, 'jobs.json')), jobBytes);
+  const stages = readdirSync(folder).filter((name) => name.startsWith('.meta-'));
+  assert.equal(stages.length, 1);
+  refused(call('document.read', { documentId: attach.documentId }), 'unknown_document');
+  refused(call('document.attach', { ...attach, bytesBase64: Buffer.from('changed bytes').toString('base64') }), 'document_id_exists');
+
+  blocked = false;
+  assert.equal(revisionOf(call('document.attach', attach)), 2);
+  const replay = ok(call('document.attach', attach));
+  assert.equal(replay.replayed, true);
+  assert.equal(replay.revision, 2);
+  assert.equal(attempts, 2);
+  assert.deepEqual(readFileSync(path), bytes);
+  assert.deepEqual(readdirSync(folder).sort(), ['doc-synthetic', 'doc-synthetic.json', ...stages].sort());
+  assert.equal(store.readJob(jobId)?.revision, 2);
+}));
+
+test('document attach preserves a saved payload occupying another attachment’s metadata path', (t) => withStore((store) => {
+  const { call, jobId, bytes, path, sidecar, attach } = attachmentFixture(store);
+  const failed = Object.assign(new Error('sidecar rename locked'), { code: 'EBUSY' });
+  let blockFirstPublication = true;
+  observeMetadataRenames(t, sidecar, () => {
+    if (blockFirstPublication) throw failed;
+  });
+  assert.throws(() => call('document.attach', attach), (error) => error === failed);
+  blockFirstPublication = false;
+
+  const otherBytes = Buffer.from('second synthetic payload\n');
+  const other = {
+    ...attach, requestId: 'attach-second',
+    documentId: `${attach.documentId}.json`, name: 'other.txt', bytesBase64: otherBytes.toString('base64'),
+  };
+  assert.equal(revisionOf(call('document.attach', other)), 2);
+  assert.equal(revisionOf(call('document.remove', { baseRevision: 2, requestId: 'remove-second', documentId: other.documentId })), 3);
+  const jobBytes = readFileSync(join(store.directory, 'jobs.json'));
+  const otherSidecar = readFileSync(`${sidecar}.json`);
+  const folder = join(store.directory, 'documents', jobId);
+  const files = readdirSync(folder).sort();
+
+  refused(call('document.attach', { ...attach, baseRevision: 3 }), 'document_id_exists');
+  assert.deepEqual(readFileSync(path), bytes);
+  assert.deepEqual(readFileSync(sidecar), otherBytes);
+  assert.deepEqual(readFileSync(`${sidecar}.json`), otherSidecar);
+  assert.deepEqual(readdirSync(folder).sort(), files);
+  const read = ok(call('document.read', { documentId: other.documentId }));
+  assert.equal(read.bytesBase64, other.bytesBase64);
+  const replay = ok(call('document.attach', other));
+  assert.equal(replay.replayed, true);
+  assert.equal(replay.revision, 2);
+  assert.deepEqual(readFileSync(join(store.directory, 'jobs.json')), jobBytes);
 }));
