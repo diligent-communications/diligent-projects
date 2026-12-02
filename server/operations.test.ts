@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { deriveDraft, projectLine, readEstimateDraft, renameEstimateLine, setQuantity, type EstimateTemplate } from '../src/estimate/model.ts';
+import { deriveDraft, projectLine, putItem, readEstimateDraft, renameEstimateLine, setQuantity, type EstimateTemplate } from '../src/estimate/model.ts';
 import { proposalContent, putProposalRow, removeProposalRow, setProposalPlans, setProposalScheduleTemplate } from '../src/estimate/proposal.ts';
 import { pinSavedRevision, type Packet } from '../src/jobs/packet.ts';
 import { canonicalJson, readEstimateSnapshot, snapshotDifferences, type Actor, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
@@ -96,7 +96,7 @@ test('the catalog lists every operation once, with its CLI command, MCP tool, HT
     'estimate.remove_item', 'estimate.remove_line', 'estimate.rename_category', 'estimate.rename_item', 'estimate.rename_line',
     'estimate.set_default_markup', 'estimate.set_manual_cost', 'estimate.set_quantity', 'estimate.set_tax_rate', 'estimate.set_taxable',
     'estimate.start', 'job.create', 'job.read', 'job.update_details',
-    'preview.read', 'proposal.put_row', 'proposal.remove_row', 'proposal.set_plans', 'proposal.set_schedule_template',
+    'preview.read', 'proposal.put_row', 'proposal.remove_row', 'proposal.set_overview', 'proposal.set_plans', 'proposal.set_schedule_template',
     'revision.read', 'template.read',
   ]);
   for (const entry of catalogView()) {
@@ -347,6 +347,56 @@ function appRefusal(run: () => unknown, code: string, reason?: RegExp) {
   }
   assert.fail(`expected ${code}`);
 }
+
+test('app snapshot writes preserve omitted item specifications and apply explicit edits and clears', () => withStore((store) => {
+  const jobId = 'synthetic-proposal-snapshot';
+  const call = caller(store);
+  ok(call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: 'Synthetic Site' }));
+  ok(call('estimate.start', { jobId, baseRevision: 1, requestId: 'start' }));
+  ok(call('proposal.set_overview', { jobId, baseRevision: 2, requestId: 'overview', overview: 'Synthetic overview.' }));
+  ok(call('estimate.put_item', { jobId, baseRevision: 3, requestId: 'spec', itemId: 'framing', specification: 'Keep this synthetic specification.' }));
+  ok(call('estimate.put_item', { jobId, baseRevision: 4, requestId: 'other-spec', itemId: 'flooring-and-doors', specification: 'Do not transfer this text.' }));
+
+  const refreshed = store.readJob(jobId)!;
+  const draft = readEstimateDraft(refreshed.snapshot.draft!);
+  const items = draft.items.map((item) => {
+    if (item.itemId !== 'framing') return item;
+    // The baseline put_item rebuilt the item from known fields after a refresh to the current revision.
+    const { itemId, categoryId, grouped } = item;
+    return { itemId, categoryId, ...(grouped === undefined ? {} : { grouped }), code: '0615', name: 'Synthetic renamed frame' };
+  });
+  const legacy = { ...refreshed.snapshot, draft: { ...draft, items } };
+  assert.equal(appSave(store, jobId, 'old-tab', refreshed.revision, legacy).status, 'accepted');
+  const saved = () => readEstimateDraft(store.readJob(jobId)!.snapshot.draft!);
+  const framing = () => saved().items.find(({ itemId }) => itemId === 'framing')!;
+  assert.equal(framing().name, 'Synthetic renamed frame');
+  assert.equal(framing().code, '0615');
+  assert.equal(framing().specification, 'Keep this synthetic specification.');
+  assert.equal(saved().proposal?.overview, 'Synthetic overview.');
+
+  const edit = (opId: string, change: (current: ReturnType<typeof saved>) => ReturnType<typeof saved>) => {
+    const current = store.readJob(jobId)!;
+    const snapshot = { ...current.snapshot, draft: change(saved()) };
+    assert.equal(appSave(store, jobId, opId, current.revision, snapshot).status, 'accepted');
+  };
+  edit('update-spec', (current) => putItem(current, { itemId: 'framing', specification: 'An intentional revision.' }));
+  assert.equal(framing().specification, 'An intentional revision.');
+  edit('clear-spec', (current) => putItem(current, { itemId: 'framing', specification: null }));
+  assert.equal(framing().specification, null);
+  const packet = ok(call('preview.read', { jobId })).packet as Packet;
+  const item = packet.categories!.flatMap(({ items }) => items).find(({ itemId }) => itemId === 'framing')!;
+  assert.equal(Object.hasOwn(item, 'specification'), false);
+
+  edit('replace-item', (current) => ({
+    ...current,
+    items: current.items.map((item) => item.itemId === 'flooring-and-doors'
+      ? { itemId: 'replacement', code: item.code, name: item.name, categoryId: item.categoryId }
+      : item),
+    lines: current.lines.map((line) => line.itemId === 'flooring-and-doors' ? { ...line, itemId: 'replacement' } : line),
+  }));
+  assert.ok(!saved().items.some(({ itemId }) => itemId === 'flooring-and-doors'));
+  assert.equal(saved().items.find(({ itemId }) => itemId === 'replacement')?.specification, undefined);
+}));
 
 test('a pre-tax estimate normalizes on read and saves tax fields only on the next revision', () => withStore((store) => {
   const { snapshot } = JSON.parse(readFileSync(new URL('../checks/fixtures/estimate-before-tax.json', import.meta.url), 'utf8')) as { snapshot: JobSnapshot };

@@ -7,12 +7,13 @@ import { contractOpensBilling, readContract, recordContractSigning } from '../sr
 import { syntheticDrawBook } from '../src/draws/fixtures.ts';
 import { localBusinessDate, type Draw } from '../src/draws/model.ts';
 import { estimatePacketDigest, type Packet } from '../src/jobs/packet.ts';
-import { setQuantity } from '../src/estimate/model.ts';
+import { putItem, readEstimateDraft, setQuantity } from '../src/estimate/model.ts';
+import { setProposalOverview } from '../src/estimate/proposal.ts';
 import { snapshotDifferences, type JobSnapshot } from '../src/jobs/revision.ts';
 import { jobMoney } from '../src/ui/job-facts.ts';
 import { drawsStoreFor } from './draws-store.ts';
 import { createJobStore, type JobStore } from './job-store.ts';
-import { httpStatus, runOperation, type OperationAnswer } from './operations.ts';
+import { httpStatus, OperationFailure, runOperation, saveAppSnapshot, type OperationAnswer } from './operations.ts';
 
 const actor = { kind: 'agent' } as const;
 const now = '2026-12-01T19:00:00.000Z';
@@ -101,6 +102,9 @@ test('sample terms are marked in the working contract and cannot lock the estima
   const accepted = call('preview.read') as unknown as Preview;
   assert.equal(accepted.accepted, true);
   assert.equal(accepted.packet.contract?.wording, '');
+  assert.ok(working.packet.categories?.length);
+  assert.deepEqual(accepted.packet.categories, working.packet.categories);
+  assert.equal(accepted.packet.contractorChargeCents, working.packet.contractorChargeCents);
   assert.equal(estimatePacketDigest(accepted.packet), accepted.packet.digest);
 }));
 
@@ -340,6 +344,106 @@ test('an unchanged reacceptance carries its live signing, a changed packet needs
   write('contract.void_signing', 'void-second', { reason: 'Synthetic correction' });
   assert.equal(call('preview.read').signed, 'needs_signature');
   assert.deepEqual(recorded(), before);
+}));
+
+for (const changesWording of [false, true]) {
+  test(`signed historical v2 packet on same-revision reacceptance with ${changesWording ? 'changed' : 'unchanged'} covered wording`, () => withEstimate((store, call) => {
+    call('estimate.accept', { requestId: 'first-acceptance' });
+    const first = call('preview.read') as unknown as Preview;
+    assert.equal(first.packet.schema, 'estimate-packet/v2');
+    assert.ok(first.packet.categories?.length);
+    const { categories: _categories, ...preCategoryPacket } = first.packet;
+    const legacyPacket = { ...preCategoryPacket, digest: estimatePacketDigest(preCategoryPacket) };
+    const path = join(store.directory, 'draws.json');
+    const database = JSON.parse(readFileSync(path, 'utf8'));
+    database.jobs[jobId].book.acceptedPackets[0].packet = legacyPacket;
+    writeFileSync(path, JSON.stringify(database));
+    assert.deepEqual(call('preview.read').packet, legacyPacket);
+    const signed = call('contract.record_signed', {
+      baseRevision: 1, requestId: 'sign-old', signedBy: 'Synthetic Customer', signedOn: '2026-12-01',
+    }).data as { signing: { packetDigest: string } };
+    assert.equal(signed.signing.packetDigest, legacyPacket.digest);
+    call('estimate.unlock', { baseRevision: 2, requestId: 'unlock-old', reason: 'Review scope' });
+    if (changesWording) {
+      call('documents.load_wording', { baseRevision: 1, requestId: 'change-terms',
+        pack: { schema: 'wording-pack/v1', source: 'Synthetic', papers: { 'contract.terms': { body: 'Changed synthetic terms.' } } },
+      });
+    }
+    call('estimate.accept', { estimateRevision: legacyPacket.revision, requestId: 'reaccept-old' });
+    const reaccepted = call('preview.read') as unknown as Preview;
+    const packets = drawsStoreFor(store).read(jobId)!.book.acceptedPackets!;
+    assert.equal(reaccepted.packet.revision, legacyPacket.revision);
+    assert.equal(estimatePacketDigest(reaccepted.packet), reaccepted.packet.digest);
+    assert.deepEqual(packets[0]!.packet, legacyPacket);
+    if (changesWording) {
+      assert.equal(packets.length, 2);
+      assert.equal(reaccepted.packet.contract?.wording, 'Changed synthetic terms.');
+      assert.ok(reaccepted.packet.categories?.length);
+      assert.notEqual(reaccepted.packet.digest, legacyPacket.digest);
+      assert.equal(reaccepted.signed, 'needs_signature');
+    } else {
+      assert.equal(packets.length, 1, 'an unchanged historical packet must not append a new signed version');
+      assert.deepEqual(reaccepted.packet, legacyPacket);
+      assert.equal(reaccepted.signed, 'signed_copy_pending');
+    }
+  }));
+}
+
+test('optional proposal text follows revision, lock, freeze and signing rules', () => withEstimate((store, call) => {
+  call('estimate.accept', { requestId: 'accept-old-text-shape' });
+  const old = (call('preview.read') as unknown as Preview).packet;
+  const itemSpecification = (packet: Packet) => packet.categories?.flatMap(({ items }) => items)
+    .find(({ itemId }) => itemId === 'framing')?.specification;
+  assert.equal(old.overview, undefined);
+  assert.equal(itemSpecification(old), undefined);
+  call('contract.record_signed', { baseRevision: 1, requestId: 'sign-old-text-shape', signedBy: 'Synthetic Customer', signedOn: '2026-12-01' });
+  const overviewWrite = { jobId, baseRevision: 3, requestId: 'overview', overview: 'Synthetic overview\nSecond paragraph.' };
+  const specificationWrite = { jobId, baseRevision: 4, requestId: 'specification', itemId: 'framing', specification: 'Synthetic specification.' };
+  const { snapshot } = store.readJob(jobId)!;
+  const draft = readEstimateDraft(snapshot.draft!);
+  for (const [opId, update] of [
+    ['app-overview', setProposalOverview(draft, overviewWrite.overview)],
+    ['app-specification', putItem(draft, specificationWrite)],
+  ] as const) {
+    assert.throws(() => saveAppSnapshot(store, jobId, { opId, baseRevision: 3, snapshot: { ...snapshot, draft: update } },
+      { kind: 'person' }, () => now), (error: unknown) => error instanceof OperationFailure && error.code === 'estimate_locked');
+  }
+  for (const [name, input] of [['proposal.set_overview', overviewWrite],
+    ['estimate.put_item', { ...specificationWrite, baseRevision: 3 }]] as const) {
+    const answer = runOperation(store, name, input, actor);
+    assert.ok(!answer.ok);
+    assert.equal(answer.error.code, 'estimate_locked');
+  }
+  call('estimate.unlock', { baseRevision: 2, requestId: 'unlock-old-shape', reason: 'Compare old proposal' });
+  call('estimate.accept', { requestId: 'reaccept-old-text-shape' });
+  assert.deepEqual(call('preview.read').packet, old);
+  assert.equal(call('preview.read').signed, 'signed_copy_pending');
+  call('estimate.unlock', { baseRevision: 4, requestId: 'unlock-for-text', reason: 'Add proposal text' });
+  assert.equal(call('proposal.set_overview', overviewWrite).revision, 4);
+  assert.equal(call('proposal.set_overview', overviewWrite).replayed, true);
+  const stale = runOperation(store, 'estimate.put_item', { ...specificationWrite, baseRevision: 3 }, actor);
+  assert.ok(!stale.ok);
+  assert.equal(stale.error.code, 'stale_base_revision');
+  call('estimate.put_item', specificationWrite);
+  call('estimate.put_item', { baseRevision: 5, requestId: 'same-code', itemId: 'framing', code: '0610' });
+  const working = (call('preview.read') as unknown as Preview).packet;
+  assert.equal(working.overview, overviewWrite.overview);
+  assert.equal(itemSpecification(working), specificationWrite.specification);
+  assert.equal(working.contractorChargeCents, old.contractorChargeCents);
+  call('estimate.accept', { requestId: 'accept-with-text' });
+  const accepted = call('preview.read') as unknown as Preview;
+  assert.equal(accepted.signed, 'needs_signature');
+  assert.equal(accepted.packet.overview, working.overview);
+  assert.equal(itemSpecification(accepted.packet), itemSpecification(working));
+  assert.equal(accepted.packet.digest, estimatePacketDigest(accepted.packet));
+  assert.notEqual(accepted.packet.digest, estimatePacketDigest({ ...accepted.packet, ...{ overview: 'Different text' } }));
+  call('estimate.unlock', { baseRevision: 6, requestId: 'unlock-for-clear', reason: 'Clear proposal text' });
+  call('proposal.set_overview', { baseRevision: 6, requestId: 'clear-overview', overview: null });
+  call('estimate.put_item', { baseRevision: 7, requestId: 'clear-specification', itemId: 'framing', specification: null });
+  const cleared = (call('preview.read') as unknown as Preview).packet;
+  assert.equal(Object.hasOwn(cleared, 'overview'), false);
+  assert.equal(itemSpecification(cleared), undefined);
+  assert.deepEqual(call('preview.read', { revision: 6 }).packet, accepted.packet);
 }));
 
 test('a pre-freeze acceptance and signing still read by estimate revision without rewriting the book', () => withEstimate((store, call) => {

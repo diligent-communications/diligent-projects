@@ -1,5 +1,5 @@
 import { mergeDocumentSync } from './record-save.ts';
-import { adoptTabRecord, documentFlagsForSnapshot, sameJobSnapshot, tabNoticeFor, withLocalSnapshot, type LocalRecord } from './revision.ts';
+import { adoptTabRecord, documentFlagsForSnapshot, sameJobSnapshot, tabNoticeFor, withLocalSnapshot, type JobSnapshot, type LocalRecord } from './revision.ts';
 
 function sameTabProgress(current: LocalRecord, next: LocalRecord) {
   return Boolean(current.writerId)
@@ -114,6 +114,24 @@ export function reconcileSyncResult(current: LocalRecord, next: LocalRecord): Lo
   return kept;
 }
 
+/** A legacy acknowledgment could leave out item specifications that the API kept at the same revision. */
+export function restoresMissingItemSpecifications(cached: LocalRecord, saved: JobSnapshot): boolean {
+  if (!cached.stored || cached.saveState !== 'synced' || cached.browserSaveError || cached.pending || cached.conflict || cached.tabNotice) return false;
+  if (cached.snapshot.documents.some(({ id }) => cached.documentSync[id] === 'browser')) return false;
+  const { draft } = cached.snapshot;
+  if (!draft?.items || !saved.draft?.items) return false;
+  const specifications = new Map(saved.draft.items.map(({ itemId, specification }) => [itemId, specification]));
+  let restoresText = false;
+  const items = draft.items.map((item) => {
+    const specification = specifications.get(item.itemId);
+    if (Object.hasOwn(item, 'specification') || specification === undefined) return item;
+    if (typeof specification === 'string') restoresText = true;
+    return { ...item, specification };
+  });
+  // Compare the rest of the snapshot too. An equal revision is only safe to adopt for this omission.
+  return restoresText && sameJobSnapshot({ ...cached.snapshot, draft: { ...draft, items } }, saved);
+}
+
 /**
  * The screen after a refresh from the local API. A refreshed record is reconciled like a flush result. A refresh that
  * found the stored record already current may follow another tab's refresh, whose broadcast this tab may have missed:
@@ -131,6 +149,10 @@ export function recordAfterApiRefresh(
   // Typed input held on screen keeps the screen, so its text is not pruned; the stored refresh is shown once it is
   // applied or cleared, as with a refresh that finds the stored record already current.
   if (holdingTypedInput) return shown;
+  if (stored.baseRevision === shown.baseRevision) {
+    return stored.localRevision > shown.localRevision && restoresMissingItemSpecifications(shown, stored.snapshot)
+      ? adoptTabRecord(shown, stored) : shown;
+  }
   if (refresh.status === 'refreshed') {
     // A screen further ahead than the refreshed record holds edits typed while the refresh was saved, made on the
     // older base. They are never moved onto the newer revision, as a flush result's newer local edit would be: their

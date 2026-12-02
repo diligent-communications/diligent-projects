@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { deriveDraft, freezeTemplate, reconnect, setManualCost, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
+import { deriveDraft, freezeTemplate, putItem, putLine, readEstimateDraft, reconnect, setManualCost, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
 import { proposalContent } from '../estimate/proposal.ts';
-import { buildPacket, canPinPreview, contractorChargeLabel, packetAmountLabels, pinSavedRevision } from './packet.ts';
+import { buildPacket, canPinPreview, contractorChargeLabel, estimatePacketDigest, packetAmountLabels, pinSavedRevision } from './packet.ts';
 import { canonicalJson, type LocalRecord } from './revision.ts';
 
 const template = freezeTemplate(JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate);
@@ -88,6 +88,86 @@ test('the packet charge is the sum of the ready lines', () => {
   assert.equal(packet.contractorChargeCents, packet.lines.reduce((sum, line) => sum + line.totalCents, 0));
   assert.match(packet.lines.find((line) => line.id === 'carpet')?.explanation ?? '', /lower-cost/);
   assert.deepEqual(packet.specifications, []);
+});
+
+test('packet scope keeps saved order and codes, exact grouped prices, and pending plus zero prices', () => {
+  const { snapshot } = savedRecord();
+  let draft = readEstimateDraft(snapshot.draft!);
+  draft = putItem(draft, { itemId: 'framing', name: 'Synthetic revised scope', code: '0690', grouped: true });
+  draft = putItem(draft, { itemId: 'synthetic-finish', categoryId: 'rough-carpentry', name: 'Synthetic finish', code: '0695' });
+  const fractionalLine = { itemId: 'framing', quantityThousandths: 500, unitCostCents: 1, markupBps: 0 };
+  draft = putLine(draft, { ...fractionalLine, lineId: 'materials' });
+  draft = putLine(draft, { ...fractionalLine, lineId: 'synthetic-join', name: 'Synthetic join' });
+  draft = putLine(draft, { lineId: 'synthetic-pending', itemId: 'synthetic-finish', name: 'Synthetic pending' });
+  draft = { ...draft, taxRateBps: 1000, categories: [...draft.categories].reverse(), items: [...draft.items].reverse() };
+
+  const packet = buildPacket({ ...snapshot, draft }, 4, template);
+  assert.deepEqual(packet.categories, [
+    { categoryId: 'flooring', name: 'Flooring', code: '0900', pricedTotalCents: 0, incomplete: true, items: [
+      { itemId: 'flooring-and-doors', name: 'Flooring and doors', code: '0910', pricedTotalCents: 0, incomplete: true },
+    ] },
+    { categoryId: 'rough-carpentry', name: 'Rough carpentry', code: '0600', pricedTotalCents: 1, incomplete: true, items: [
+      { itemId: 'synthetic-finish', name: 'Synthetic finish', code: '0695', pricedTotalCents: null, incomplete: true },
+      { itemId: 'framing', name: 'Synthetic revised scope', code: '0690', pricedTotalCents: 1, incomplete: false },
+    ] },
+  ]);
+  assert.equal(packet.contractorChargeCents, 1);
+  const digest = estimatePacketDigest(packet);
+  const changed = { ...packet, categories: [...packet.categories].reverse() };
+  assert.notEqual(estimatePacketDigest(changed), digest);
+});
+
+test('scope totals keep unknown tax pending and retain known prices through zero and nonzero rates', () => {
+  const { snapshot } = savedRecord();
+  let draft = readEstimateDraft(snapshot.draft!);
+  draft = putItem(draft, { itemId: 'framing', grouped: true });
+  draft = putItem(draft, { itemId: 'synthetic-labor', categoryId: 'rough-carpentry', name: 'Synthetic labor' });
+  draft = putLine(draft, { lineId: 'synthetic-group-labor', itemId: 'framing', name: 'Synthetic group labor',
+    quantityThousandths: 500, unitCostCents: 201, markupBps: 0, taxable: false });
+  draft = putLine(draft, { lineId: 'synthetic-labor-line', itemId: 'synthetic-labor', name: 'Synthetic labor line',
+    quantityThousandths: 1000, unitCostCents: 200, markupBps: 0, taxable: false });
+  draft = putLine(draft, { lineId: 'exterior-doors', quantityThousandths: 1000 });
+  draft = putItem(draft, { itemId: 'synthetic-zero', categoryId: 'flooring', name: 'Synthetic zero' });
+  draft = putLine(draft, { lineId: 'synthetic-zero-line', itemId: 'synthetic-zero', name: 'Synthetic zero line',
+    quantityThousandths: 1000, unitCostCents: 0, markupBps: 0 });
+  draft = putItem(draft, { itemId: 'synthetic-supply', categoryId: 'flooring', name: 'Synthetic supply' });
+  draft = putLine(draft, { lineId: 'synthetic-supply-line', itemId: 'synthetic-supply', name: 'Synthetic supply line',
+    quantityThousandths: 1000, unitCostCents: 1000, markupBps: 0 });
+
+  const prices = (taxRateBps: number | null) => buildPacket({ ...snapshot, draft: { ...draft, taxRateBps } }, 4, template)
+    .categories.map((category) => [category.categoryId, category.pricedTotalCents, category.incomplete, category.items
+      .map(({ itemId, pricedTotalCents, incomplete }) => [itemId, pricedTotalCents, incomplete])]);
+
+  assert.deepEqual(prices(null), [
+    ['rough-carpentry', 301, true, [['framing', 101, true], ['synthetic-labor', 200, false]]],
+    ['flooring', 0, true, [['flooring-and-doors', 0, true], ['synthetic-zero', 0, false], ['synthetic-supply', null, true]]],
+  ]);
+  assert.deepEqual(prices(0), [
+    ['rough-carpentry', 22301, false, [['framing', 22101, false], ['synthetic-labor', 200, false]]],
+    ['flooring', 50500, false, [['flooring-and-doors', 49500, false], ['synthetic-zero', 0, false], ['synthetic-supply', 1000, false]]],
+  ]);
+  assert.deepEqual(prices(825), [
+    ['rough-carpentry', 24116, false, [['framing', 23916, false], ['synthetic-labor', 200, false]]],
+    ['flooring', 54667, false, [['flooring-and-doors', 53584, false], ['synthetic-zero', 0, false], ['synthetic-supply', 1083, false]]],
+  ]);
+});
+
+test('without a tax rate a fractional zero charge is known only at the ungrouped rounding boundary', () => {
+  const { snapshot } = savedRecord();
+  let draft = readEstimateDraft(snapshot.draft!);
+  draft = putItem(draft, { itemId: 'synthetic-fraction-group', categoryId: 'rough-carpentry', name: 'Synthetic group', grouped: true });
+  const fractional = { quantityThousandths: 1, unitCostCents: 475, markupBps: 0, taxable: true };
+  draft = putLine(draft, { ...fractional, lineId: 'materials' });
+  draft = putLine(draft, { ...fractional, lineId: 'synthetic-fraction', itemId: 'synthetic-fraction-group', name: 'Synthetic fraction' });
+  const packet = buildPacket({ ...snapshot, draft }, 4, template);
+  const scope = packet.categories[0]!;
+  assert.equal(packet.lines.find(({ id }) => id === 'materials')?.chargeCents, 0);
+  assert.equal(scope.pricedTotalCents, 0);
+  assert.equal(scope.incomplete, true);
+  assert.deepEqual(scope.items.map(({ itemId, pricedTotalCents, incomplete }) => [itemId, pricedTotalCents, incomplete]), [
+    ['framing', 0, false],
+    ['synthetic-fraction-group', null, true],
+  ]);
 });
 
 test('a ready manual charge stays in the packet when quantity is unknown', () => {

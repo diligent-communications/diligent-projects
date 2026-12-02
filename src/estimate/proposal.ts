@@ -4,6 +4,7 @@ export type ProposalRow = { id: string; text: string };
 export type ProposalCostRow = ProposalRow & { costCents: number | null };
 
 export type EstimateProposal = {
+  overview?: string;
   specifications: ProposalRow[];
   ownerPaid: ProposalCostRow[];
   exclusions: ProposalCostRow[];
@@ -23,6 +24,7 @@ export type ProposalList = keyof typeof proposalListFields;
 export const proposalRowIdPattern = '^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$';
 const rowIdExpression = new RegExp(proposalRowIdPattern);
 export const maxProposalTextLength = 500;
+export const maxProposalDetailLength = 2000;
 const maxProposalRows = 50;
 
 export class ProposalInputError extends Error {
@@ -44,6 +46,23 @@ export function proposalContent(draft: EstimateDraft): EstimateProposal {
     scheduleTemplateId: null,
     planDocumentIds: [],
   };
+}
+
+export function proposalDetailProblem(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() !== '' && value.length <= maxProposalDetailLength
+    ? null : `Enter text of 1 to ${maxProposalDetailLength} characters, or clear the field.`;
+}
+
+export function setProposalOverview(draft: EstimateDraft, value: string | null): EstimateDraft {
+  const overview = value?.trim();
+  if (overview) {
+    const problem = proposalDetailProblem(overview);
+    if (problem) throw new ProposalInputError('invalid_input', problem);
+    return { ...draft, proposal: { ...proposalContent(draft), overview } };
+  }
+  if (!draft.proposal?.overview) return draft;
+  const { overview: _overview, ...proposal } = draft.proposal;
+  return { ...draft, proposal };
 }
 
 function hasCost(list: ProposalList) {
@@ -123,8 +142,12 @@ export function planIdsProblem(value: unknown): string | null {
 /** Validate the stored shape, independently of the available templates and documents. */
 export function proposalShapeProblem(value: unknown): string | null {
   const lists = Object.keys(proposalListFields) as ProposalList[];
-  const fields = [...Object.values(proposalListFields), 'scheduleTemplateId', 'planDocumentIds'];
+  const fields = [...Object.values(proposalListFields), 'scheduleTemplateId', 'planDocumentIds', 'overview'];
   if (!isRecord(value) || Object.keys(value).some((field) => !fields.includes(field))) return 'Proposal must contain only proposal fields.';
+  if (Object.hasOwn(value, 'overview')) {
+    const problem = proposalDetailProblem(value.overview);
+    if (problem) return `Overview: ${problem}`;
+  }
   for (const list of lists) {
     const field = proposalListFields[list];
     const rows = value[field];
