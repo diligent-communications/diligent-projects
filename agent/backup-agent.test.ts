@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import fsSync, { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, type PathLike } from 'node:fs';
+import fs from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -52,7 +54,9 @@ test('the real CLI and MCP read the same backup through the local API', async (t
   const paths = process.platform === 'win32' ? execFileSync('tar.exe', ['-tf', dest], { encoding: 'utf8' })
     : execFileSync('unzip', ['-Z1', dest], { encoding: 'utf8' });
   assert.deepEqual(paths.trim().split(/\r?\n/), ['backup.json', 'jobs.json']);
-  await assert.rejects(cli('--out', dest), { code: 1, stderr: 'file_exists: The output file already exists: ' + dest + '\n' });
+  await assert.rejects(cli('--out', dest), {
+    code: 1, stderr: 'file_exists: The output file already exists: ' + dest + '. --out refuses to overwrite it.\n',
+  });
   assert.deepEqual(readFileSync(dest), archive);
   assert.deepEqual(readdirSync(root).sort(), ['backup.zip', 'data']);
   const manifest = JSON.parse((await cli()).stdout).result as BackupManifest;
@@ -109,4 +113,52 @@ test('file output verifies the generic file contract and only replaces on an exp
   await saveFileOutput(dest, true, async () => ({ bytesBase64: next.toString('base64'), byteLength: next.length, sha256: digest(next) }));
   assert.deepEqual(readFileSync(dest), next);
   assert.deepEqual(readdirSync(root), ['document.pdf']);
+});
+
+test('file output falls back to an exclusive copy when the filesystem refuses hard links', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'projects-file-copy-'));
+  const dest = join(root, 'document.pdf');
+  const raced = join(root, 'raced.pdf');
+  const existing = Buffer.from('Synthetic file created by another writer');
+  const attempts = t.mock.method(fs, 'link', async (_source: PathLike, target: PathLike) => {
+    if (target === raced) writeFileSync(raced, existing, { flag: 'wx' });
+    throw Object.assign(new Error('Hard links are unsupported'), { code: 'EPERM', syscall: 'link' });
+  });
+  const openRead = fsSync.createReadStream;
+  let failCopy = false;
+  const brokenCopy = t.mock.method(fsSync, 'createReadStream', (...args: Parameters<typeof openRead>) => {
+    const stream = openRead(...args);
+    if (failCopy) {
+      stream.once('data', () => stream.destroy(Object.assign(new Error('Synthetic copy failure'), { code: 'ENOSPC', syscall: 'write' })));
+    }
+    return stream;
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    attempts.mock.restore();
+    brokenCopy.mock.restore();
+    syncBuiltinESMExports();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const bytes = Buffer.from('Synthetic file bytes');
+  const getFile = async () => ({ bytesBase64: bytes.toString('base64'), byteLength: bytes.length, sha256: digest(bytes) });
+  await saveFileOutput(dest, false, getFile);
+  assert.deepEqual(readFileSync(dest), bytes);
+  await assert.rejects(saveFileOutput(dest, false, getFile), { code: 'file_exists' });
+  await assert.rejects(saveFileOutput(raced, false, getFile), { code: 'file_exists' });
+  assert.equal(attempts.mock.callCount(), 2);
+  assert.deepEqual(readFileSync(dest), bytes);
+  assert.deepEqual(readFileSync(raced), existing);
+  const unwritable = join(root, 'missing-directory', 'backup.zip');
+  await assert.rejects(saveFileOutput(unwritable, false, getFile), {
+    code: 'file_destination_unwritable', message: 'Could not write the output file to ' + unwritable + '.',
+  });
+  failCopy = true;
+  const interrupted = join(root, 'interrupted.pdf');
+  await assert.rejects(saveFileOutput(interrupted, false, getFile), {
+    code: 'file_destination_unwritable', message: 'Could not write the output file to ' + interrupted + '.',
+  });
+  assert.equal(attempts.mock.callCount(), 3);
+  assert.deepEqual(readdirSync(root).sort(), ['document.pdf', 'raced.pdf']);
 });

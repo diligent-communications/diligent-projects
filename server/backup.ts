@@ -6,6 +6,7 @@ import { invalid, OperationFailure } from './catalog.ts';
 import { wordingBackupFiles } from './documents-store.ts';
 import { drawsBackupFiles } from './draws-store.ts';
 import { jobBackupFiles } from './job-store.ts';
+import { paperBackupFiles } from './paper-store.ts';
 import { scheduleBackupFiles } from './schedule-store.ts';
 import { themeBackupFiles } from './theme-store.ts';
 import { checkZipSize, crc32, planZip } from './zip.ts';
@@ -16,14 +17,15 @@ export type BackupManifest = {
   schema: 'projects-backup/v1';
   madeAt: string;
   entries: BackupEntry[];
+  unclaimed: { sourcePath: string; path: string; byteLength: number }[];
   leftOut: string[];
   counts: BackupCounts;
   totalBytes: number;
 };
 
-type Fingerprint = BackupEntry & { crc: number };
-const stores: readonly { record: string; files?: RegExp }[] = [
-  jobBackupFiles, scheduleBackupFiles, drawsBackupFiles, billingBackupFiles, wordingBackupFiles, themeBackupFiles,
+type InventoryEntry = { sourcePath: string; path: string; unclaimed: boolean };
+const stores: readonly { record?: string; files?: RegExp }[] = [
+  jobBackupFiles, scheduleBackupFiles, drawsBackupFiles, billingBackupFiles, wordingBackupFiles, themeBackupFiles, paperBackupFiles,
 ];
 export const backupRangeLimit = 8_388_608;
 const chunkSize = 64 * 1024;
@@ -45,8 +47,14 @@ function unreadable(path: string): never {
   throw new OperationFailure('backup_unreadable', 'Could not read ' + path + ' for the backup.', { path });
 }
 
+function unclaimedPath(sourcePath: string) {
+  // Reserve percent escapes so unsafe source names cannot collide with literal escapes.
+  return 'unclaimed/' + sourcePath.replace(/[%\\:\x00-\x1f\x7f]/g,
+    (character) => '%' + character.charCodeAt(0).toString(16).padStart(2, '0'));
+}
+
 function inventory(directory: string) {
-  const entries: string[] = [];
+  const entries: InventoryEntry[] = [];
   const excluded: string[] = [];
   function visit(folder: string) {
     let items;
@@ -56,20 +64,21 @@ function inventory(directory: string) {
       unreadable(folder || 'the data folder');
     }
     for (const item of items) {
-      const path = folder ? folder + '/' + item.name : item.name;
-      if (leftOut(path)) {
-        excluded.push(path);
+      const sourcePath = folder ? folder + '/' + item.name : item.name;
+      if (leftOut(sourcePath)) {
+        excluded.push(sourcePath);
       } else if (item.isDirectory()) {
-        visit(path);
-      } else if (!item.isFile() || !safeBackupPath(path) || !owned(path)) {
-        throw new OperationFailure('backup_unclaimed', 'No store claims ' + path + '.', { path });
+        visit(sourcePath);
+      } else if (!item.isFile()) {
+        excluded.push(sourcePath);
       } else {
-        entries.push(path);
+        const unclaimed = !safeBackupPath(sourcePath) || !owned(sourcePath);
+        entries.push({ sourcePath, path: unclaimed ? unclaimedPath(sourcePath) : sourcePath, unclaimed });
       }
     }
   }
   visit('');
-  return { entries: entries.sort(), excluded: excluded.sort() };
+  return { entries: entries.sort((a, b) => a.path < b.path ? -1 : Number(a.path > b.path)), excluded: excluded.sort() };
 }
 
 /** Read one file through bounded chunks and name the entry if disk I/O fails. */
@@ -95,7 +104,7 @@ function* fileChunks(directory: string, path: string, expected?: number): Genera
   }
 }
 
-function fingerprint(directory: string, path: string, readChunk?: (bytes: Buffer, offset: number) => void): Fingerprint {
+function fingerprint(directory: string, path: string, readChunk?: (bytes: Buffer, offset: number) => void) {
   const sha256 = createHash('sha256');
   let crc = 0;
   let byteLength = 0;
@@ -105,7 +114,7 @@ function fingerprint(directory: string, path: string, readChunk?: (bytes: Buffer
     readChunk?.(bytes, byteLength);
     byteLength += bytes.length;
   }
-  return { path, byteLength, sha256: sha256.digest('hex'), crc };
+  return { byteLength, sha256: sha256.digest('hex'), crc };
 }
 
 function record(directory: string, entries: Set<string>, path: string): Record<string, object | undefined> {
@@ -123,8 +132,8 @@ function snapshot(directory: string, madeAt: string) {
   // Inventory and preflight are synchronous like the stores' writes. Every byte
   // is checked before a response can advertise the backup as a whole.
   const { entries, excluded } = inventory(directory);
-  const kept = entries.map((path) => fingerprint(directory, path));
-  const names = new Set(entries);
+  const kept = entries.map((entry) => ({ ...entry, ...fingerprint(directory, entry.sourcePath) }));
+  const names = new Set(entries.filter((entry) => !entry.unclaimed).map((entry) => entry.path));
   const jobs = record(directory, names, jobBackupFiles.record);
   const schedules = record(directory, names, scheduleBackupFiles.record);
   const draws = record(directory, names, drawsBackupFiles.record);
@@ -134,6 +143,7 @@ function snapshot(directory: string, madeAt: string) {
     schema: 'projects-backup/v1',
     madeAt,
     entries: kept.map(({ path, byteLength, sha256 }) => ({ path, byteLength, sha256 })),
+    unclaimed: kept.filter((entry) => entry.unclaimed).map(({ sourcePath, path, byteLength }) => ({ sourcePath, path, byteLength })),
     leftOut: excluded,
     counts: {
       jobs: count(jobs.jobs),
@@ -141,7 +151,7 @@ function snapshot(directory: string, madeAt: string) {
       drawBooks: count(draws.jobs),
       invoices: count(billing.invoices),
       customers: count(billing.customers),
-      files: entries.filter((path) => !stores.some((store) => store.record === path)).length,
+      files: [...names].filter((path) => !stores.some((store) => store.record === path)).length,
     },
     totalBytes: kept.reduce((total, entry) => total + entry.byteLength, 0),
   };
@@ -154,11 +164,12 @@ export function backupManifest(directory: string, madeAt: string): BackupManifes
 
 export function readBackupEntry(directory: string, path: string, sha256: string, offset: number, length: number) {
   if (!safeBackupPath(path)) invalid('path', 'must be a path relative to the data folder, using /');
-  if (!owned(path) || leftOut(path) || !inventory(directory).entries.includes(path)) {
+  const listed = inventory(directory).entries.find((entry) => entry.path === path);
+  if (!listed) {
     throw new OperationFailure('backup_entry_unknown', path + ' is not in the backup.', { path });
   }
   const range: Buffer[] = [];
-  const entry = fingerprint(directory, path, (bytes, start) => {
+  const entry = fingerprint(directory, listed.sourcePath, (bytes, start) => {
     if (start < offset + length && offset < start + bytes.length) {
       range.push(bytes.subarray(Math.max(0, offset - start), offset + length - start));
     }
@@ -183,11 +194,12 @@ export function backupZip(directory: string, now: Date) {
   const date = pad(now.getFullYear(), 4) + pad(now.getMonth() + 1) + pad(now.getDate());
   const time = pad(now.getHours()) + pad(now.getMinutes()) + pad(now.getSeconds());
   const fileName = 'projects-backup-' + date + '-' + time + '.zip';
+  const sources = new Map(kept.map((entry) => [entry.path, entry.sourcePath]));
   function* chunks() {
     for (const entry of zip.local) {
       yield entry.header;
       if (entry.path === 'backup.json') yield manifestBytes;
-      else yield* fileChunks(directory, entry.path, entry.byteLength);
+      else yield* fileChunks(directory, sources.get(entry.path)!, entry.byteLength);
     }
     yield* zip.tail;
   }

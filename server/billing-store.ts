@@ -56,6 +56,7 @@ export type BillingApplyResult =
 export type BillingStore = {
   directory: string;
   wording: WordingStore;
+  readProfile: () => Pick<StoredSettings, 'business' | 'logo'>;
   /** A private copy of the whole database. */
   read: () => BillingDatabase & { settings: BillingSettings };
   /** Replay check, then `change` on a private copy of the database, which it edits in place; saved only if it returns. */
@@ -179,6 +180,10 @@ export function createBillingStore(directory: string): BillingStore {
   return {
     directory,
     wording,
+    readProfile() {
+      const { business, logo } = load().database.settings;
+      return { business, logo };
+    },
     read() {
       const { database } = load();
       return { ...database, settings: settingsWithWording(database.settings, wording.read(new Date().toISOString())) };

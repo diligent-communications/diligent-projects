@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { createWriteStream } from 'node:fs';
+import { createReadStream, createWriteStream } from 'node:fs';
 import { link, lstat, open, rename, unlink, writeFile, type FileHandle } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -7,7 +7,7 @@ import { safeBackupPath, type BackupCounts, type BackupManifest } from '../serve
 import { crc32, planZip, type ZipEntry } from '../server/zip.ts';
 import { OperationFailure } from '../server/catalog.ts';
 
-type FileReceipt = { path: string; byteLength: number; sha256: string; counts?: BackupCounts };
+type FileReceipt = { path: string; byteLength: number; sha256: string; counts?: BackupCounts } & Record<string, unknown>;
 
 function badFile(message: string): never {
   throw new OperationFailure('file_unverified', message);
@@ -103,7 +103,26 @@ async function verifyBackup(path: string) {
 }
 
 function fileExists(path: string) {
-  return new OperationFailure('file_exists', 'The output file already exists: ' + path);
+  return new OperationFailure('file_exists', 'The output file already exists: ' + path + '. --out refuses to overwrite it.');
+}
+
+async function publishExclusive(temporary: string, path: string) {
+  try {
+    await link(temporary, path);
+    return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw error;
+  }
+  // Some USB drives and shares cannot link. Own the destination before copying
+  // so we can remove a failed copy without touching a file created by someone else.
+  const destination = await open(path, 'wx', 0o600);
+  try {
+    await pipeline(createReadStream(temporary), destination.createWriteStream());
+  } catch (error) {
+    await destination.close().catch(() => {});
+    await unlink(path);
+    throw error;
+  }
 }
 
 export async function saveFileOutput(
@@ -116,7 +135,7 @@ export async function saveFileOutput(
   const temporary = join(dirname(path), '.projects-output-' + randomUUID() + '.tmp');
   try {
     if (!overwrite && await destinationExists(path)) throw fileExists(path);
-    let verified: Omit<FileReceipt, 'path'>;
+    let verified: Pick<FileReceipt, 'byteLength' | 'sha256' | 'counts'> & Record<string, unknown>;
     if (downloadZip) {
       const response = await downloadZip();
       if (!response.ok || !response.body) {
@@ -126,25 +145,27 @@ export async function saveFileOutput(
       await pipeline(response.body, createWriteStream(temporary, { flags: 'wx', mode: 0o600 }));
       verified = await verifyBackup(temporary);
     } else {
-      const file = await getFile() as { bytesBase64?: unknown; byteLength?: unknown; sha256?: unknown } | null;
+      const file = await getFile() as Record<string, unknown> | null;
       if (typeof file?.bytesBase64 !== 'string' || typeof file.byteLength !== 'number' || typeof file.sha256 !== 'string') {
         badFile('This operation did not return bytesBase64, byteLength and sha256.');
       }
-      const bytes = Buffer.from(file.bytesBase64, 'base64');
+      const { bytesBase64, ...metadata } = file;
+      const bytes = Buffer.from(bytesBase64, 'base64');
       const sha256 = createHash('sha256').update(bytes).digest('hex');
-      if (file.bytesBase64 !== bytes.toString('base64') || bytes.length !== file.byteLength || sha256 !== file.sha256) {
+      if (bytesBase64 !== bytes.toString('base64') || bytes.length !== file.byteLength || sha256 !== file.sha256) {
         badFile('The returned file length or SHA-256 does not match.');
       }
       await writeFile(temporary, bytes, { flag: 'wx', mode: 0o600 });
-      verified = { byteLength: bytes.length, sha256 };
+      verified = { ...metadata, byteLength: bytes.length, sha256 };
     }
-    // Publish only verified bytes. An exclusive link also refuses a destination created mid-download.
     if (overwrite) await rename(temporary, path);
-    else await link(temporary, path);
-    return { path, ...verified };
+    else await publishExclusive(temporary, path);
+    return { ...verified, path };
   } catch (error) {
     if (error instanceof OperationFailure) throw error;
-    if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw fileExists(path);
+    const disk = error as NodeJS.ErrnoException;
+    if (disk.code === 'EEXIST') throw fileExists(path);
+    if (disk.syscall) throw new OperationFailure('file_destination_unwritable', 'Could not write the output file to ' + path + '.');
     throw new OperationFailure('file_output_failed', 'Could not save the file at ' + path + '.');
   } finally {
     await unlink(temporary).catch(() => {});

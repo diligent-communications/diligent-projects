@@ -17,6 +17,7 @@ import { backupRangeLimit, backupZip, type BackupManifest } from './backup.ts';
 import { createJobStore } from './job-store.ts';
 import { handleApi } from './local-api.ts';
 import { runOperation, type OperationAnswer } from './operations.ts';
+import { paperStore } from './paper-store.ts';
 import { crc32, planZip } from './zip.ts';
 
 const actor = { kind: 'agent', label: 'Synthetic backup test' } as const;
@@ -261,14 +262,9 @@ test('a backpressured ZIP queues a write to both Draws and Billing and has a con
   assert.equal(!stale.answer.ok && stale.answer.error.code, 'backup_changed');
 });
 
-test('inventory refuses unclaimed files and reports a missing listed path by name', async (t) => {
+test('inventory reports a missing listed path by name and rejects invalid or unknown paths', async (t) => {
   const { original } = housing(t);
   const api = await start(t, original);
-  writeFileSync(join(original, 'stray'), 'Synthetic stray');
-  const unclaimed = await api.post('backup.export');
-  assert.equal(unclaimed.status, 503);
-  assert.equal(!unclaimed.answer.ok && unclaimed.answer.error.details?.path, 'stray');
-  rmSync(join(original, 'stray'));
   writeFileSync(join(original, 'device-edits.json'), 'Synthetic live edit');
   writeFileSync(join(original, 'jobs.json.tmp'), 'Synthetic temp');
   assert.deepEqual(ok<BackupManifest>((await api.post('backup.export')).answer).entries, []);
@@ -286,6 +282,43 @@ test('inventory refuses unclaimed files and reports a missing listed path by nam
   const listed = backupZip(original, new Date(at));
   rmSync(join(original, 'jobs.json'));
   assert.throws(() => Buffer.concat([...listed.chunks()]), /Could not read jobs\.json/);
+});
+
+test('the archive preserves unclaimed files under unclaimed/ and kept papers at their normal paths', async (t) => {
+  const { root, original, restored } = housing(t);
+  const api = await start(t, original);
+  mkdirSync(join(original, 'misc'));
+  const leftovers = [['.DS_Store', 'Synthetic Finder file'], ['misc/Thumbs.db', 'Synthetic thumbnails']] as const;
+  for (const [path, content] of leftovers) writeFileSync(join(original, path), content);
+  const paperBytes = Buffer.from('Synthetic kept PDF');
+  const kept = paperStore(original).keep(paperBytes, {
+    fileName: 'synthetic.pdf', layout: { name: 'letterhead-check', version: 1 }, madeAt: at,
+  });
+  const before = files(original);
+
+  const backup = await fetch(api.url + '/api/backup');
+  assert.equal(backup.status, 200);
+  const manifest = extract(Buffer.from(await backup.arrayBuffer()), root, restored);
+  const exported = ok<BackupManifest>((await api.post('backup.export')).answer);
+  assert.deepEqual({ ...manifest, madeAt: exported.madeAt }, exported);
+  assert.deepEqual(manifest.leftOut, []);
+  assert.deepEqual(manifest.unclaimed, leftovers.map(([sourcePath, content]) => ({
+    sourcePath, path: 'unclaimed/' + sourcePath, byteLength: Buffer.byteLength(content),
+  })));
+  assert.equal(manifest.counts.files, 2);
+  for (const [sourcePath, content] of leftovers) {
+    const path = 'unclaimed/' + sourcePath;
+    const sha256 = digest(Buffer.from(content));
+    assert.deepEqual(manifest.entries.find((entry) => entry.path === path), { path, sha256, byteLength: Buffer.byteLength(content) });
+    assert.equal(readFileSync(join(restored, path), 'utf8'), content);
+    const range = await api.post('backup.read_entry', { path, sha256, offset: 2, length: 5 });
+    assert.equal(range.status, 200);
+    const { bytesBase64 } = ok<{ bytesBase64: string }>(range.answer);
+    assert.equal(Buffer.from(bytesBase64, 'base64').toString(), content.slice(2, 7));
+    assert.equal((await api.post('backup.read_entry', { path: sourcePath, sha256 })).status, 404);
+  }
+  assert.deepEqual(paperStore(restored).read(kept.sha256), paperStore(original).read(kept.sha256));
+  assert.deepEqual(files(original), before);
 });
 
 test('classic ZIP bytes and dates are stable and an oversized entry is refused by name', () => {

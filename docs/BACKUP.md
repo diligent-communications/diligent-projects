@@ -27,14 +27,20 @@ vendor bills, signed copies and logos. The manifest lists paths, byte lengths, S
 count covers files alongside the store records, including document metadata. The manifest's total bytes are the sum of
 the stored entries' lengths.
 
+Files that Projects stores do not claim, such as .DS_Store, desktop.ini or Thumbs.db, are included under the ZIP's
+top-level unclaimed/ folder. The manifest's unclaimed list gives each original relative path, its archive path and
+byte length. These files are also in entries, so agents can retrieve and verify them by their archive paths. Their
+bytes count toward totalBytes, and the Projects file count covers store-owned files.
+
 The manifest lists any excluded `device-edits.json`, `*.tmp`, `.staging-*` and `.meta-*` paths it finds. The live
-device edit view and edits still waiting on another device are outside the backup. The local API serves the backup
+device edit view and edits still waiting on another device are outside the backup. Links and other non-regular
+filesystem entries are listed as excluded. The local API serves the backup
 over loopback. The ZIP is stored without compression and contains business data in its original form.
 
 ## Put a backup back by hand
 
 1. Stop Projects, including its local API. Find the data folder used by that install.
 2. Move the current data folder aside and keep it intact. Create an empty data folder at the original location.
-3. Unpack the ZIP into the empty folder, preserving all relative paths. Keep the generated `backup.json` with the
-   backup ZIP. If your unzip tool extracted it, move it out of the data folder before starting Projects.
+3. Unpack the store-owned entries into the empty folder, preserving their relative paths. Keep `backup.json` and
+   any `unclaimed/` folder with the backup ZIP, outside the active data folder.
 4. Start Projects and check the restored jobs and documents.

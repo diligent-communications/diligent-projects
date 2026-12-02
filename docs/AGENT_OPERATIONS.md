@@ -312,6 +312,16 @@ Load a `wording-pack/v1` pack with a source and at least one named paper or list
 | `documents.remove_wording` | write | Settings: Documents, Remove | `POST /api/operations/documents.remove_wording` | `projects documents.remove_wording` | `documents_remove_wording` |
 | `documents.update_settings` | write | Settings: Lien waiver on every Draw | `POST /api/operations/documents.update_settings` | `projects documents.update_settings` | `documents_update_settings` |
 
+## Parity checklist: Documents as files
+
+| Operation | Access | App | HTTP | CLI | MCP |
+| --- | --- | --- | --- | --- | --- |
+| `paper.letterhead` | read | Settings → Business → Letterhead: Preview… and PDF | `POST /api/operations/paper.letterhead` | `projects paper.letterhead --out <path>` | `paper_letterhead` |
+
+The letterhead check uses the current business profile and makes a SAMPLE PDF without saving anything to the install. The answer includes `fileName`, `mediaType`, `byteLength`, `sha256`, `bytesBase64` and `layout { name, version }`. With `--out <path>` the CLI checks the bytes, creates the file without overwriting, and prints a receipt without base64.
+
+Future issued papers save the returned kept-file reference alongside the frozen record, outside its existing fingerprint. Each SHA-256 has one copy in the data folder. A read verifies the kept file and responds with the same file shape. A missing or damaged kept file is refused with `paper_file_damaged` (500) and is never rebuilt. Existing papers keep their present routes.
+
 ## Parity checklist: Theme
 
 Appearance is shared by the install. Read `theme.list` for the current choice, available themes and the revision. Give that revision and a request ID to `theme.choose`. An omitted theme keeps the current theme. The app reads the installed choice again on load and when brought to the front.
@@ -337,9 +347,10 @@ Appearance is shared by the install. Read `theme.list` for the current choice, a
 
 See [Backup](BACKUP.md) for the ZIP, MCP ranges and hand restore. Use the CLI's `--out <path>` on a read that returns
 top-level `bytesBase64`, `byteLength` and `sha256`. It verifies the length and digest and prints the saved file's
-absolute path, byte length and SHA-256 in the normal result envelope. `backup.export --out` instead streams and verifies
-the ZIP and adds counts to the receipt. Pick a path in an existing folder. An existing file is refused unless
-`--overwrite true` is supplied. Without `--out` the original result is printed.
+absolute path, byte length, SHA-256 and any file metadata in the normal result envelope. `backup.export --out` instead
+streams and verifies the ZIP and adds counts to the receipt. Pick a path in an existing folder. An existing file is
+refused unless `--overwrite true` is supplied. An unwritable destination returns `file_destination_unwritable` and
+names the output path. Without `--out` the original result is printed.
 
 ## Adding a workflow
 
