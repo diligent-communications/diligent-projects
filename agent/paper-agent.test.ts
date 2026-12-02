@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import fs from 'node:fs';
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -16,13 +18,15 @@ import { drawsStoreFor } from '../server/draws-store.ts';
 import { createJobStore } from '../server/job-store.ts';
 import { handleApi } from '../server/local-api.ts';
 import { httpStatus, runOperation, type OperationAnswer } from '../server/operations.ts';
-import { makeGolden, sampleBusiness } from '../checks/paper-fixture.ts';
-import type { DrawPaperFile, PaperFile } from '../src/documents/paper.ts';
+import { make, makeGolden, sampleBusiness } from '../checks/paper-fixture.ts';
+import type { DrawPaperFile, PaperDescription, PaperFile } from '../src/documents/paper.ts';
 import { backupManifest } from '../server/backup.ts';
 import { framePaper } from '../src/documents/paper-frame.ts';
 import { verifyPacket } from '../src/draws/packet.ts';
 import { billingStoreFor } from '../server/billing-store.ts';
 import { verifyFace } from '../src/billing/engine.ts';
+import { catchUpStandalonePapers } from '../server/paper-operations.ts';
+import { paperStore, previewDigest } from '../server/paper-store.ts';
 
 const run = promisify(execFile);
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -112,7 +116,9 @@ test('standalone invoice issue keeps a verified PDF, with CLI, MCP, VOID and leg
   result(call('billing.put_invoice_line', { ...input, baseRevision: 1, requestId: 'line-a', line: { lineId: 'a', description: 'Training panel', amountCents: 60_000 } }));
   result(call('billing.put_invoice_line', { ...input, baseRevision: 2, requestId: 'line-b', line: { lineId: 'b', description: 'Training layout', amountCents: 40_000 } }));
   const draft = result<DrawPaperFile>(call('paper.invoice', { ...input, preview: true }));
-  assert.equal(draft.preview?.invoice?.totals.total, 'Withheld until the tax rate is entered');
+  assert.ok(draft.preview);
+  assert.ok(framePaper(draft.preview).pages.flat().some((command) =>
+    command.kind === 'text' && command.value === 'Withheld until the tax rate is entered'));
   assert.ok(!(await readdir(directory)).includes('paper'));
   result(call('billing.update_invoice', { ...input, baseRevision: 3, requestId: 'rate', changes: { taxRateBps: 825 } }));
   const issuance = { ...input, baseRevision: 4, requestId: 'issue', issueDate: '2041-04-07' };
@@ -165,6 +171,7 @@ test('standalone invoice issue keeps a verified PDF, with CLI, MCP, VOID and leg
     legacy.status = 'issued';
     legacy.void = null;
     delete legacy.issue!.paper;
+    delete legacy.issue!.invoiceLayout;
     database.invoices.legacy = legacy;
     return { subject: 'invoice:legacy', revision: legacy.revision, data: null };
   });
@@ -173,6 +180,97 @@ test('standalone invoice issue keeps a verified PDF, with CLI, MCP, VOID and leg
   const oldFace = result<{ face: typeof issued.face; digest: string }>(call('billing.reprint_invoice', { invoiceId: 'legacy' }));
   assert.deepEqual(oldFace.face, issued.face);
   assert.ok(verifyFace(oldFace.face, oldFace.digest));
+});
+
+test('invoice publication follows the committed ledger and recovers from frozen source and staged bytes', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'projects-invoice-recovery-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const store = createJobStore(directory);
+  const billing = billingStoreFor(store);
+  const actor = { kind: 'agent' } as const;
+  const now = () => '2041-04-07T12:00:00.000Z';
+  const call = (name: string, input: Record<string, unknown>) => runOperation(store, name, input, actor, now);
+  const input = { invoiceId: 'recovery-invoice' };
+  result(call('billing.update_settings', { baseRevision: 1, requestId: 'seller', business: sampleBusiness }));
+  result(call('billing.create_customer', { requestId: 'buyer', customerId: 'buyer', name: 'Training Buyer' }));
+  result(call('billing.create_invoice', { ...input, requestId: 'draft', customerId: 'buyer' }));
+  result(call('billing.put_invoice_line', { ...input, baseRevision: 1, requestId: 'line', line: {
+    lineId: 'training', description: 'Before failed commit', amountCents: 100,
+  } }));
+  result(call('billing.update_invoice', { ...input, baseRevision: 2, requestId: 'rate', changes: { taxRateBps: 0 } }));
+  const issue = { ...input, baseRevision: 3, requestId: 'uncommitted', issueDate: '2041-04-07' };
+  const inventory = () => backupManifest(directory, now());
+  const keptPaths = () => inventory().entries.filter(({ path }) => path.startsWith('paper/')).map(({ path }) => path);
+  const ledgerTemp = join(directory, 'billing.json.tmp');
+  await mkdir(ledgerTemp);
+  assert.throws(() => call('billing.issue_invoice', issue), { code: 'EISDIR' });
+  assert.equal(billing.read().invoices[input.invoiceId]?.status, 'draft');
+  assert.equal(billing.read().settings.nextNumber, 1);
+  assert.ok(inventory().leftOut.some((path) => /paper\/\.staging-invoice-[a-f0-9]{64}/.test(path)));
+  assert.deepEqual(keptPaths(), []);
+  assert.match(result<PaperFile>(call('paper.invoice', input)).fileName, /^draft-/);
+  await rmdir(ledgerTemp);
+  result(call('billing.put_invoice_line', { ...input, baseRevision: 3, requestId: 'edited', line: {
+    lineId: 'training', description: 'After draft edit', amountCents: 200,
+  } }));
+  const retry = { ...issue, baseRevision: 4, requestId: 'committed' };
+  const renameSync = fs.renameSync;
+  const interrupted = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (String(from).includes('.staging-invoice-')) throw new Error('Synthetic interruption after ledger commit');
+    renameSync(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    result(call('billing.issue_invoice', retry));
+    assert.equal(billing.read().invoices[input.invoiceId]?.number, 'INV-0001');
+    assert.deepEqual(keptPaths(), []);
+  } finally {
+    interrupted.mock.restore();
+    syncBuiltinESMExports();
+  }
+  const staged = billing.read().invoices[input.invoiceId]!.issue!.paper!;
+  // An install backup taken at the interruption includes the ledger and omits staging.
+  await rename(join(directory, 'paper', `.staging-invoice-${staged.sha256}`), join(directory, '.staging-simulated-restore'));
+  const recovered = result<DrawPaperFile>(call('paper.invoice', { ...input, preview: true }));
+  assert.equal(recovered.sha256, staged.sha256);
+  const rendered = framePaper(recovered.preview!).pages.flat().flatMap((command) => command.kind === 'text' ? [command.value] : []);
+  assert.ok(rendered.includes('After draft edit'));
+  assert.ok(!rendered.includes('Before failed commit'));
+  assert.equal(billing.read().settings.nextNumber, 2);
+  result(call('billing.issue_invoice', retry));
+  assert.deepEqual(keptPaths(), [`paper/${recovered.sha256}/file.json`, `paper/${recovered.sha256}/file.pdf`]);
+
+  const legacyPreview: PaperDescription = {
+    layout: { name: 'invoice', version: 1 }, page: { size: 'letter', direction: 'upright' }, letterhead: sampleBusiness,
+    title: 'Invoice INV-TEST', shortName: 'Invoice INV-TEST', subject: 'Earlier Training Buyer', blocks: [],
+    invoice: { number: 'INV-TEST', date: 'April 7, 2041', sellerLines: ['Original Training Lane'],
+      customer: { name: 'Earlier Training Buyer', details: [] }, rows: [{ description: 'Original layout', amount: '$5.00', taxable: false }],
+      totals: { subtotal: '$5.00', taxLabel: 'Sales tax', tax: '$0.00', total: '$5.00' }, taxable: false, memo: '' },
+  };
+  const oldBytes = make(legacyPreview);
+  const files = paperStore(directory);
+  const { sha256: oldHash } = files.keep(oldBytes, { fileName: 'invoice-INV-TEST.pdf', layout: legacyPreview.layout, madeAt: now(), preview: legacyPreview });
+  billing.write({ requestId: 'seed-old', contentHash: 'seed-old', meta: { actor, at: now(), operation: 'seed' } }, (db) => {
+    const old = structuredClone(db.invoices[input.invoiceId]!);
+    old.invoiceId = 'old-layout';
+    delete old.issue!.invoiceLayout;
+    old.issue!.paper = { sha256: oldHash, previewSha256: previewDigest(legacyPreview) };
+    db.invoices[old.invoiceId] = old;
+    return { subject: 'invoice:old-layout', revision: old.revision, data: null };
+  });
+  result(call('billing.update_settings', { baseRevision: 2, requestId: 'later-seller', business: { ...sampleBusiness, name: 'Later Seller' } }));
+  const existing = result<DrawPaperFile>(call('paper.invoice', { invoiceId: 'old-layout', preview: true }));
+  assert.deepEqual(Buffer.from(existing.bytesBase64, 'base64'), Buffer.from(oldBytes));
+  assert.deepEqual(existing.preview, legacyPreview);
+
+  billing.write({ requestId: 'seed-pending', contentHash: 'seed-pending', meta: { actor, at: now(), operation: 'seed' } }, (db) => {
+    delete db.invoices[input.invoiceId]!.issue!.paper;
+    return { subject: 'invoice:recovery-invoice', revision: 5, data: null };
+  });
+  await rename(join(directory, 'paper', recovered.sha256), join(directory, '.staging-simulated-missing-file'));
+  catchUpStandalonePapers(billing, (_id, error) => { throw error; });
+  assert.equal(billing.read().invoices[input.invoiceId]?.issue?.paper?.sha256, recovered.sha256);
+  assert.deepEqual(result(call('paper.invoice', { ...input, preview: true })), recovered);
 });
 
 test('paper.draw exports previews and kept Draw PDFs through HTTP, CLI and MCP, and refuses a legacy issue', async (t) => {
@@ -258,6 +356,17 @@ test('paper.draw exports previews and kept Draw PDFs through HTTP, CLI and MCP, 
   await rm(blocker);
   const { invoice } = result<{ invoice: { invoiceId: string; number: string } }>(call('draws.issue_draw', issue));
   assert.equal(invoice.number, 'INV-0001');
+  const billingInvoice = { invoiceId: invoice.invoiceId };
+  const view = result<{ paperView?: string }>(call('billing.get_invoice', billingInvoice));
+  assert.equal(view.paperView, 'preview');
+  const invoicePreview = result<DrawPaperFile>(call('paper.invoice', { ...billingInvoice, preview: true }));
+  assert.ok(invoicePreview.preview);
+  assert.equal(invoicePreview.layout.name, 'invoice');
+  const invoiceFrame = framePaper(invoicePreview.preview);
+  assert.equal(invoiceFrame.pages.length, 1);
+  assert.match(invoiceFrame.pages.flat().flatMap((command) => command.kind === 'text' ? [command.value] : []).join('\n'),
+    /INVOICE[\s\S]*INV-0001[\s\S]*Draw: Draw 2[\s\S]*This invoice/);
+  assert.equal(billingStoreFor(store).read().invoices[invoice.invoiceId]?.issue?.paper, undefined);
   const saved = draws.read(jobId)?.book.draws.find((draw) => draw.drawId === 'second')?.issue;
   const snapshot = saved?.snapshot;
   assert.ok(snapshot?.schema === 'draw-packet/v2');

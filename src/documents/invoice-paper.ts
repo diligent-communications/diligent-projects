@@ -1,7 +1,7 @@
 import type { InvoiceFace } from '../billing/model.ts';
 import { drawTaxLabel, formatMoney } from '../draws/model.ts';
 import { sha256Hex } from '../draws/packet.ts';
-import type { PaperDescription, PaperIdentity } from './paper.ts';
+import type { PaperDescription, PaperFlowBlock, PaperIdentity, PaperText } from './paper.ts';
 
 export type InvoicePaperFace = Pick<InvoiceFace,
   'kind' | 'seller' | 'job' | 'lines' | 'memo' | 'subtotalCents' | 'taxRateBps' | 'replacesNumber' | 'drawNumber' | 'packet'> & {
@@ -24,26 +24,42 @@ export function invoicePaper(face: InvoicePaperFace, voided = false): PaperDescr
   const taxableCents = kind === 'standalone' ? subtotalCents : packet?.totals.taxableCents ??
     face.lines.reduce((cents, line) => cents + (line.taxable ? line.amountCents : 0), 0);
   const title = number ? `Invoice ${number}` : 'Draft invoice';
+  const heading = number ? 'INVOICE' : 'DRAFT INVOICE';
+  const details = (name: string, values: readonly string[]): PaperText[] => [
+    { text: name, face: 'bold' }, ...values.map((text): PaperText => ({ text, face: 'plain' })),
+  ];
+  const blocks: PaperFlowBlock[] = [
+    { kind: 'document-heading', name: seller.name, title: heading,
+      details: [...linesOf(seller.address), [seller.phone, seller.email].filter(Boolean).join(' · '), seller.website ?? ''].filter(Boolean),
+      fields: [
+        { label: 'Invoice no.', text: number ?? 'Assigned when issued' },
+        { label: 'Issue date', text: face.issueDate ? dateFormat.format(new Date(`${face.issueDate}T00:00:00Z`)) : '' },
+      ],
+      ...(!number ? { notice: 'DRAFT - not issued. This is not a request for payment.' } : {}),
+    },
+    { kind: 'paired-details', columns: [
+      { label: 'BILL TO', lines: billTo ? details(billTo.name, linesOf(billTo.billingAddress)) : [] },
+      ...(job ? [{ label: 'PROJECT', lines: details(job.jobId, [
+        ...linesOf(job.siteLabel), ...(kind === 'draw' && drawNumber != null ? [`Draw: ${packet?.final ? 'Final ' : ''}Draw ${drawNumber}`] : []),
+      ]) }] : []),
+    ] },
+    { kind: 'headed-rows', textHeading: 'Description', valueHeading: 'Amount',
+      rows: rows.map(({ description, amount, taxable }) => ({ text: description, value: amount, ...(taxable ? { suffix: 'T' } : {}) })) },
+    { kind: 'aligned-totals', rows: [
+      { label: 'Subtotal', value: formatMoney(subtotalCents) },
+      { label: taxable && taxRateBps != null ? drawTaxLabel(taxRateBps, taxableCents, 'Sales tax') : 'Sales tax',
+        value: taxCents == null ? 'Not stated: tax rate missing' : formatMoney(taxCents) },
+    ], total: { label: 'This invoice', value: totalCents == null ? 'Withheld until the tax rate is entered' : formatMoney(totalCents) },
+    ...(taxable ? { note: 'T = taxable line. Line amounts are before tax.' } : {}) },
+  ];
+  if (face.memo.trim()) blocks.push({ kind: 'flow-copy', heading: 'NOTES', text: face.memo.trim() });
+  if (face.replacesNumber) blocks.push({ kind: 'flow-copy', text: `Replaces ${face.replacesNumber} (void)` });
   return {
     layout: { name: 'invoice', version: 1 }, page: { size: 'letter', direction: 'upright' },
     letterhead: seller, title, shortName: title, subject: billTo?.name ?? '', blocks: [],
     ...(voided ? { mark: 'VOID' } : {}),
-    invoice: {
-      number, date: face.issueDate ? dateFormat.format(new Date(`${face.issueDate}T00:00:00Z`)) : '',
-      sellerLines: [...linesOf(seller.address), [seller.phone, seller.email].filter(Boolean).join(' · '), seller.website ?? ''].filter(Boolean),
-      ...(billTo ? { customer: { name: billTo.name, details: linesOf(billTo.billingAddress) } } : {}),
-      ...(job ? { project: { name: job.jobId, details: [
-        ...linesOf(job.siteLabel), ...(kind === 'draw' && drawNumber != null ? [`Draw: ${packet?.final ? 'Final ' : ''}Draw ${drawNumber}`] : []),
-      ] } } : {}),
-      rows, taxable, memo: face.memo,
-      totals: {
-        subtotal: formatMoney(subtotalCents),
-        taxLabel: taxable && taxRateBps != null ? drawTaxLabel(taxRateBps, taxableCents, 'Sales tax') : 'Sales tax',
-        tax: taxCents == null ? 'Not stated: tax rate missing' : formatMoney(taxCents),
-        total: totalCents == null ? 'Withheld until the tax rate is entered' : formatMoney(totalCents),
-      },
-      ...(face.replacesNumber ? { replaces: `Replaces ${face.replacesNumber} (void)` } : {}),
-    },
+    sections: [{ kind: 'flow', continuation: { left: seller.name, right: `${heading}${number ? ` ${number}` : ''} (continued)` },
+      footer: { title, pagination: { prefix: 'Page ', separator: ' of ' } }, blocks }],
   };
 }
 

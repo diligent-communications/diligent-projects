@@ -33,7 +33,7 @@ test('standalone paper shows its one frozen tax amount, amount-side marks, and d
   assert.match(exempt, /Sales tax\n\$0\.00\nThis invoice\n\$1,000\.00/);
   assert.doesNotMatch(exempt, /\nT\n|T = taxable line|NOTES/);
   const draft = print(framePaper(invoicePaper({ ...face, number: null, issueDate: null, taxRateBps: null, taxCents: null, totalCents: null })).pages[0]!);
-  assert.match(draft, /DRAFT INVOICE[\s\S]*Invoice no\.\nAssigned when issued\nIssue date\n\nDRAFT - not issued\. This is not a request for payment\./);
+  assert.match(draft, /DRAFT INVOICE[\s\S]*Invoice no\.\nAssigned when issued\nIssue date\n\n[\s\S]*DRAFT - not issued\. This is not a request for payment\./);
   assert.match(draft, /Sales tax\nNot stated: tax rate missing\nThis invoice\nWithheld until the tax rate is entered/);
   assert.match(draft, /Draft invoice · Page 1 of 1/);
 });
@@ -42,10 +42,14 @@ test('a Draw preview reads the seven frozen billed amounts and descriptions with
   const { second } = workedDrawPaper({}, undefined, true);
   const paper = invoicePaper(buildDrawFace({ number: 'INV-0007', seller: sampleBusiness,
     billTo: { customerId: null, name: second.customerLabel, billingAddress: '' }, packet: second, replacesNumber: null }));
-  assert.deepEqual(paper.invoice?.rows.map(({ amount, taxable }) => [amount, taxable]), [
-    ['$0.50', true], ['$18.51', true], ['$6.66', false], ['$11.17', true], ['$12.03', true], ['$18.34', true], ['$14.68', true],
+  const section = paper.sections?.[0];
+  assert.equal(section?.kind, 'flow');
+  const table = section.blocks.find((block) => block.kind === 'headed-rows');
+  assert.ok(table);
+  assert.deepEqual(table.rows.map(({ value, suffix }) => [value, suffix]), [
+    ['$0.50', 'T'], ['$18.51', 'T'], ['$6.66', undefined], ['$11.17', 'T'], ['$12.03', 'T'], ['$18.34', 'T'], ['$14.68', 'T'],
   ]);
-  assert.deepEqual(paper.invoice?.rows.map((row) => row.description), [
+  assert.deepEqual(table.rows.map((row) => row.text), [
     '1111 - Joinery 1 — Face panel', '1112 - Joinery 2 — Entry frame', '1113 - Joinery 3 — Door fitting',
     '1115 - Joinery 5 — Joinery 5', '2101 - Finishing — Finish supplies', 'Add window stops', 'Extra threshold',
   ]);
@@ -53,6 +57,33 @@ test('a Draw preview reads the seven frozen billed amounts and descriptions with
   assert.equal(pages.length, 1);
   assert.match(print(pages[0]!), /PROJECT\njob-synthetic-1\nTraining Workshop\nDraw: Draw 2/);
   assert.match(print(pages[0]!), /Subtotal\n\$81\.89\nSales tax 8\.25% on \$71\.98\n\$5\.93\nThis invoice\n\$87\.82/);
+});
+
+test('multiline seller, customer and job details fit above the footer and carry the first table band with its row', () => {
+  const address = (label: string, count: number) =>
+    Array.from({ length: count }, (_, index) => `${label} ${String(index + 1).padStart(2, '0')}`);
+  const seller = address('Seller', 52);
+  const customer = address('Unit', 52);
+  const job = address('Site', 24);
+  assert.ok(customer.join('\n').length < 500);
+  const paper = invoicePaper({ ...face,
+    seller: { ...face.seller, address: seller.join('\n') },
+    billTo: { name: 'Training Buyer', billingAddress: customer.join('\n') },
+    job: { jobId: 'job-training', siteLabel: job.join('\n') },
+  });
+  const { pages, height } = framePaper(paper);
+  const printed = pages.flatMap(words);
+  assert.ok(pages.length > 1);
+  for (const value of [...seller, ...customer, ...job]) {
+    const matching = printed.filter((word) => word.value === value);
+    assert.equal(matching.length, 1, value);
+    assert.ok(matching[0]!.y + 4 < height - 26, value);
+  }
+  const table = pages.find((page) => print(page).includes('\nDescription\nAmount\n'));
+  assert.ok(table);
+  assert.match(print(table), /Description\nAmount\nInstall the mock panel/);
+  assert.ok(table.every((command) => command.y <= height - 26));
+  assert.equal(printed.filter(({ value }) => value === 'This invoice').length, 1);
 });
 
 test('invoice page breaks keep one complete totals block and never repeat a split row amount', () => {

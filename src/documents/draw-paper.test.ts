@@ -295,3 +295,21 @@ test('the issued waiver fills nonfinal lines and keeps the natural final lines a
     }
   }
 });
+
+test('a nearly full-width waiver token wraps without stretching a two-word line', () => {
+  const { final } = workedDrawPaper();
+  const packet = reprintWorked(paperCommands(final, [{ type: 'issue_draw', drawId: 'third' }]), 'third');
+  const token = 'W'.repeat(61);
+  const waiver: InvoiceWaiver = {
+    kind: 'conditional_final', title: 'Training final release', body: '',
+    throughDate: packet.issueDate, amountCents: packet.totals.customerChargeCents, claimant: sampleBusiness.name,
+    customer: 'Training Owner', jobSite: 'Training Lane', signerName: sampleBusiness.signerName, signerTitle: 'Owner',
+    paper: { copy: [{ text: `Training wording ${token}`, face: 'plain' }] },
+  };
+  const page = words(framePaper(drawPaper(packet, sampleBusiness, undefined, waiver)).pages.at(-1)!);
+  const prefix = page.find(({ value }) => value === 'Training wording');
+  const wrapped = page.find(({ value }) => value === token);
+  assert.ok(prefix && wrapped, 'the short line keeps its natural run and the token stays whole');
+  assert.equal(prefix.x, wrapped.x);
+  assert.ok(wrapped.y > prefix.y);
+});

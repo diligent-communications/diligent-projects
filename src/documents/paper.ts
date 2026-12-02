@@ -35,7 +35,17 @@ export type FixedTableRow = {
   shaded?: boolean;
 };
 
-export type PaperSection = { header: PaperHeading; footer: PaperFooter } & (
+export type PaperFlowBlock =
+  | { kind: 'document-heading'; name: string; title: string; details: readonly string[];
+      fields: readonly { label: string; text: string }[]; notice?: string }
+  | { kind: 'paired-details'; columns: readonly { label: string; lines: readonly PaperText[] }[] }
+  | { kind: 'headed-rows'; textHeading: string; valueHeading: string;
+      rows: readonly { text: string; value: string; suffix?: string }[] }
+  | { kind: 'aligned-totals'; rows: readonly { label: string; value: string }[];
+      total: { label: string; value: string }; note?: string }
+  | { kind: 'flow-copy'; heading?: string; text: string };
+
+export type PaperSection = PaperFlowSection | ({ header: PaperHeading; footer: PaperFooter } & (
   | { kind: 'page'; blocks: readonly PaperPageBlock[] }
   | {
       kind: 'table-pages';
@@ -44,7 +54,14 @@ export type PaperSection = { header: PaperHeading; footer: PaperFooter } & (
       groups: readonly { band: string; rows: readonly FixedTableRow[] }[];
       totals: FixedTableRow;
     }
-);
+));
+
+export type PaperFlowSection = {
+  kind: 'flow';
+  continuation: { left: string; right: string };
+  footer: { title: string; pagination: { prefix: string; separator: string } };
+  blocks: readonly PaperFlowBlock[];
+};
 
 export type PaperDescription = {
   layout: PaperLayout;
@@ -57,10 +74,11 @@ export type PaperDescription = {
   mark?: 'DRAFT' | 'VOID' | 'SAMPLE';
   blocks: readonly PaperBlock[];
   sections?: readonly PaperSection[];
-  invoice?: PaperInvoice;
+  // Stored preview descriptions written before the composable section layout.
+  invoice?: LegacyPaperInvoice;
 };
 
-export type PaperInvoice = {
+type LegacyPaperInvoice = {
   number: string | null;
   date: string;
   sellerLines: readonly string[];

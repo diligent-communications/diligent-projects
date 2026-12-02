@@ -11,7 +11,7 @@ import type { DrawPaperFile, KeptDrawPaper, PaperDescription, PaperFile, PaperId
 import { messageForCode } from '../src/draws/model.ts';
 import { buildDraftPacketPreview } from '../src/draws/packet.ts';
 import { readBusinessLogo } from './billing-logo.ts';
-import { billingStoreFor } from './billing-store.ts';
+import { billingStoreFor, type BillingStore, type StoredInvoice } from './billing-store.ts';
 import { idPattern, jobIdField, OperationFailure, type Workflow } from './catalog.ts';
 import { drawsStoreFor, ownValue } from './draws-store.ts';
 import type { JobStore } from './job-store.ts';
@@ -33,23 +33,75 @@ export function keepDrawPaper(directory: string, preview: PaperDescription, invo
   return keepPaper(directory, preview, invoiceId, fileName, at, drawPaperIdentity(preview), 'Draw packet');
 }
 
-export function keepInvoicePaper(directory: string, preview: PaperDescription, invoiceId: string, number: string, at: string): KeptDrawPaper {
-  return keepPaper(directory, preview, invoiceId, invoicePaperFileName(number), at, invoicePaperIdentity(preview), 'invoice');
+export function stageInvoicePaper(directory: string, preview: PaperDescription, invoiceId: string, number: string, at: string,
+  expected?: KeptDrawPaper): KeptDrawPaper {
+  return keepPaper(directory, preview, invoiceId, invoicePaperFileName(number), at, invoicePaperIdentity(preview), 'invoice', true, expected);
 }
 
 function keepPaper(directory: string, preview: PaperDescription, invoiceId: string, fileName: string, at: string,
-  identity: PaperIdentity, label: string): KeptDrawPaper {
+  identity: PaperIdentity, label: string, stage = false, expected?: KeptDrawPaper): KeptDrawPaper {
   try {
     identity.id = createHash('sha256').update(`${invoiceId}:${identity.id}`).digest('hex').slice(0, 32).toUpperCase();
     const rendered = renderFile(preview, fileName, identity);
+    const reference = { sha256: rendered.sha256, previewSha256: previewDigest(preview) };
+    if (expected && (reference.sha256 !== expected.sha256 || reference.previewSha256 !== expected.previewSha256)) {
+      throw new OperationFailure('paper_file_damaged', 'The frozen invoice no longer renders its committed PDF bytes.', { invoiceId });
+    }
     const files = paperStore(directory);
-    const { sha256 } = files.keep(Buffer.from(rendered.bytesBase64, 'base64'), { fileName, layout: rendered.layout, madeAt: at, preview });
-    const reference = { sha256, previewSha256: previewDigest(preview) };
-    files.readPreview(reference); // Also reads the PDF and checks its SHA-256 and byte count.
+    files.keep(Buffer.from(rendered.bytesBase64, 'base64'), { fileName, layout: rendered.layout, madeAt: at, preview }, stage);
+    if (stage) files.verifyStagedInvoice(reference);
+    else files.readPreview(reference);
     return reference;
   } catch (error) {
+    if (error instanceof OperationFailure && error.code === 'paper_file_damaged' && expected) throw error;
     const reason = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : 'paper_write_failed';
     throw new OperationFailure('paper_not_saved', `The ${label} PDF could not be saved and verified. Nothing was issued or voided.`, { reason });
+  }
+}
+
+/** Complete only papers owned by a committed standalone invoice, using its frozen face for missing references. */
+export function finishStandaloneInvoicePaper(billing: BillingStore, invoice: StoredInvoice) {
+  if (invoice.kind !== 'standalone' || !invoice.issue) return;
+  const { issue, invoiceId } = invoice;
+  const files = paperStore(billing.directory);
+  let reference = issue.paper;
+  const { face, issuedAt } = issue;
+  function stage(restore: () => PaperDescription, at: string, expected?: KeptDrawPaper) {
+    if (!verifyFace(face, issue.digest)) throw new OperationFailure('invoice_face_mismatch', 'The stored invoice face does not match its digest.', { invoiceId });
+    try {
+      return stageInvoicePaper(billing.directory, restore(), invoiceId, face.number, at, expected);
+    } catch (error) {
+      if (!(error instanceof OperationFailure) || error.code !== 'paper_not_saved') throw error;
+      throw new OperationFailure('paper_not_saved', 'The invoice is recorded. Its PDF could not be finished. Try reading the invoice again.', { invoiceId });
+    }
+  }
+  if ((!reference && issue.invoiceLayout === 1) || issue.paperStaged) {
+    if (!reference || !files.hasInvoicePaper(reference)) {
+      const staged = stage(() => invoicePaper(face), issuedAt, reference);
+      reference ??= billing.attachInvoicePaper(invoiceId, staged);
+    }
+    files.publishInvoice(reference);
+    billing.markInvoicePaperPublished(invoiceId, 'issue', reference.sha256);
+  }
+  const voided = invoice.void;
+  if (reference && voided?.paper && voided.paperStaged) {
+    if (!files.hasInvoicePaper(voided.paper)) {
+      const original = files.readPreview(reference);
+      stage(() => ({ ...original, mark: 'VOID' }), voided.voidedAt, voided.paper);
+    }
+    files.publishInvoice(voided.paper);
+    billing.markInvoicePaperPublished(invoiceId, 'void', voided.paper.sha256);
+  }
+  return reference;
+}
+
+export function catchUpStandalonePapers(billing: BillingStore, onFailure: (invoiceId: string, error: unknown) => void) {
+  for (const invoice of Object.values(billing.read().invoices)) {
+    try {
+      finishStandaloneInvoicePaper(billing, invoice);
+    } catch (error) {
+      onFailure(invoice.invoiceId, error);
+    }
   }
 }
 
@@ -72,7 +124,7 @@ function renderFile(paper: PaperDescription, fileName: string, identity: PaperId
 export const paperWorkflow: Workflow = {
   name: 'paper',
   refusals: {
-    paper_file_damaged: 500, logo_digest_mismatch: 500, paper_render_failed: 500,
+    paper_file_damaged: 500, logo_digest_mismatch: 500, paper_render_failed: 500, paper_not_saved: 503,
     paper_not_kept: 404, unknown_draw: 404, unknown_invoice: 404, estimate_not_accepted: 409, estimate_tax_inclusive_required: 422,
   },
   operations: [{
@@ -97,15 +149,17 @@ export const paperWorkflow: Workflow = {
     }, required: ['invoiceId'], additionalProperties: false },
     run({ store }, input): DrawPaperFile {
       const { invoiceId, preview } = input as { invoiceId: string; preview?: boolean };
-      const database = billingStoreFor(store).read();
+      const billing = billingStoreFor(store);
+      const database = billing.read();
       const invoice = ownValue(database.invoices, invoiceId);
       if (!invoice) throw new OperationFailure('unknown_invoice', 'This invoice could not be found.', { invoiceId });
       let paper: PaperDescription;
       if (invoice.issue) {
         const { face, digest } = invoice.issue;
         if (!verifyFace(face, digest)) throw new OperationFailure('invoice_face_mismatch', 'The stored invoice face does not match its digest.', { invoiceId });
-        if (invoice.issue.paper) {
-          const reference = invoice.status === 'void' ? invoice.void?.paper : invoice.issue.paper;
+        const kept = invoice.kind === 'standalone' ? finishStandaloneInvoicePaper(billing, invoice) : invoice.issue.paper;
+        if (kept) {
+          const reference = invoice.status === 'void' ? invoice.void?.paper : kept;
           if (!reference) throw new OperationFailure('paper_file_damaged', 'The kept void invoice PDF is missing.', { invoiceId });
           const files = paperStore(store.directory);
           const file = files.read(reference.sha256);

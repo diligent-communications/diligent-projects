@@ -1,5 +1,5 @@
 import { formatMoney } from '../draws/model.ts';
-import type { FixedTableRow, PaperBlock, PaperDescription, PaperLogo, PaperPageBlock, PaperSection, ParagraphPart, TableColumn, TableRow } from './paper.ts';
+import type { FixedTableRow, PaperBlock, PaperDescription, PaperFlowBlock, PaperFlowSection, PaperLogo, PaperPageBlock, PaperSection, ParagraphPart, TableColumn, TableRow } from './paper.ts';
 
 type Face = 'plain' | 'bold' | 'italic' | 'script';
 export const gray = { dark: 28, muted: 105, band: 235, mark: 239, light: 242, rule: 205, white: 255 } as const;
@@ -238,7 +238,7 @@ function signature(block: Extract<PaperBlock, { kind: 'signature' }>, y: number)
 }
 
 function sectionHeader(
-  paper: PaperDescription, section: PaperSection, width: number, pageNumber?: string,
+  paper: PaperDescription, section: Exclude<PaperSection, PaperFlowSection>, width: number, pageNumber?: string,
 ) {
   const right = width - margin;
   const span = width - margin * 2;
@@ -295,6 +295,8 @@ function justifyWaiverLine(line: RunPosition[], span: number, size: number): Run
   const count = gaps.filter(Boolean).length;
   if (!count) return line;
   const extra = (span - words.at(-1)!.right) / count;
+  // Keep a ragged edge when a long following token would more than double the word gaps.
+  if (extra > measureWaiver(' ', size, 'plain')) return line;
   let offset = 0;
   return words.map(({ run, x }, index) => {
     if (gaps[index]) offset += extra;
@@ -581,11 +583,175 @@ function frameFixedTable(section: Extract<PaperSection, { kind: 'table-pages' }>
   return pages;
 }
 
+function frameFlow(section: PaperFlowSection, mark: PaperDescription['mark'], width: number, height: number) {
+  const left = 48;
+  const right = width - left;
+  const valueX = right - 20;
+  const bottom = height - 47;
+  const span = right - left;
+  const pages: PaperCommand[][] = [];
+  let page: PaperCommand[] = [];
+  let y = 0;
+
+  function nextPage() {
+    page = [];
+    pages.push(page);
+    if (mark) {
+      const markWidth = measure(mark, 110, 'bold');
+      page.push(text(mark, (width - markWidth * 0.866) / 2, (height + markWidth * 0.5) / 2, 110, 'bold', 'mark', false, 30));
+    }
+    if (pages.length > 1) {
+      const { left: name, right: title } = section.continuation;
+      page.push(text(name, left, 62, fit(name, span * 0.44, 12, 'bold'), 'bold'),
+        text(title, right, 62, fit(title, span * 0.54, 12, 'bold'), 'bold', 'dark', true));
+      y = 82;
+    }
+  }
+
+  function reserve(points: number) {
+    if (y + points > bottom) nextPage();
+  }
+
+  function heading(block: Extract<PaperFlowBlock, { kind: 'document-heading' }>) {
+    const { name, title, fields, notice } = block;
+    page.push(text(title, right, 66, fit(title, span * 0.40, 22, 'bold'), 'bold', 'dark', true));
+    for (const [index, field] of fields.entries()) {
+      const baseline = 86 + index * 13;
+      page.push(text(field.label, right - 112, baseline, 9, 'plain', 'muted', true),
+        text(field.text, right, baseline, fit(field.text, 109, 9.5, 'bold'), 'bold', 'dark', true));
+    }
+    y = 62;
+    for (const line of name.split(/\r?\n/).flatMap((part) => wrappedText(part, span * 0.56, 16, 'bold'))) {
+      reserve(4);
+      page.push(text(line, left, y, 16, 'bold'));
+      y += 16;
+    }
+    const details = block.details.flatMap((line) => wrappedText(line, span * 0.56, 9));
+    for (const line of details) {
+      reserve(4);
+      page.push(text(line, left, y, 9, 'plain', 'muted'));
+      y += 12;
+    }
+    y = Math.max(pages.length === 1 ? Math.max(128, 102 + fields.length * 13) : 0, y);
+    reserve(notice ? 18 : 0);
+    if (notice) {
+      page.push(text(notice, left, y, fit(notice, span, 10, 'bold'), 'bold'));
+      y += 18;
+    }
+    page.push({ ...rule(left, y, span), weight: 0.75, ink: 'rule' });
+  }
+
+  function pairedDetails(block: Extract<PaperFlowBlock, { kind: 'paired-details' }>) {
+    const gap = 48;
+    const columnWidth = block.columns.length === 1 ? (span + gap) / 2 : (span - gap * (block.columns.length - 1)) / block.columns.length;
+    const columns = block.columns.map(({ label, lines }, index) => ({
+      label, x: block.columns.length === 1 ? left : left + index * (columnWidth + gap),
+      lines: lines.flatMap(({ text: value, face }) => value.split(/\r?\n/).flatMap((part) =>
+        wrappedText(part, columnWidth, 9.5, face).map((line) => ({ value: line, face })))),
+    }));
+    const depth = Math.max(1, ...columns.map(({ lines }) => lines.length));
+    for (let start = 0; start < depth;) {
+      reserve(46.5);
+      const room = Math.floor((bottom - y - 46.5) / 12.5) + 1;
+      const count = Math.min(room, depth - start);
+      for (const { x, label, lines } of columns) {
+        if (start && start >= lines.length) continue;
+        page.push(text(label, x, y + 18, 8, 'bold', 'muted'));
+        for (const [index, { value, face }] of lines.slice(start, start + count).entries()) {
+          page.push(text(value, x, y + 32 + index * 12.5, 9.5, face));
+        }
+      }
+      y += 46.5 + (count - 1) * 12.5;
+      start += count;
+      if (start < depth) nextPage();
+    }
+  }
+
+  function headedRows(block: Extract<PaperFlowBlock, { kind: 'headed-rows' }>) {
+    function band() {
+      page.push({ kind: 'fill', x: left, y, width: span, height: 20, ink: 'band' },
+        text(block.textHeading, left + 6, y + 14, 8.5, 'bold', 'muted'),
+        text(block.valueHeading, valueX, y + 14, 8.5, 'bold', 'muted', true));
+      y += 26;
+    }
+    reserve(26 + (block.rows.length ? 27.5 : 0));
+    band();
+    for (const row of block.rows) {
+      const description = wrappedText(row.text, span - 126, 9.5);
+      for (let start = 0; start < description.length;) {
+        if (y + 27.5 > bottom) {
+          nextPage();
+          band();
+        }
+        const room = Math.floor((bottom - y - 27.5) / 12.5) + 1;
+        const chunk = description.slice(start, start + room);
+        chunk.forEach((line, index) => page.push(text(line, left + 6, y + 12 + index * 12.5, 9.5)));
+        if (start === 0) {
+          page.push(text(row.value, valueX, y + 12, fit(row.value, 102, 9.5, 'plain'), 'plain', 'dark', true));
+          if (row.suffix) page.push(text(row.suffix, right - 13, y + 12, fit(row.suffix, 13, 9.5, 'plain')));
+        }
+        start += chunk.length;
+        y += 27.5 + (chunk.length - 1) * 12.5;
+        page.push({ ...rule(left, y, span), ink: 'rule' });
+      }
+    }
+  }
+
+  function alignedTotals(block: Extract<PaperFlowBlock, { kind: 'aligned-totals' }>) {
+    const totalOffset = 26 + block.rows.length * 14.5;
+    const depth = totalOffset + (block.note ? 17 : 2);
+    reserve(depth);
+    const ruleX = left + span * (216 / 516);
+    function row(label: string, value: string, baseline: number, size: number, face: 'plain' | 'bold') {
+      const labelRight = Math.min(valueX - 54, valueX - measure(value, size, face) - 14);
+      page.push(text(label, labelRight, baseline, size, face, face === 'bold' ? 'dark' : 'muted', true),
+        text(value, valueX, baseline, size, face, 'dark', true));
+    }
+    block.rows.forEach(({ label, value }, index) => row(label, value, y + 18 + index * 14.5, 9.5, 'plain'));
+    page.push({ ...rule(ruleX, y + totalOffset - 12, right - ruleX), weight: 0.75, ink: 'rule' });
+    row(block.total.label, block.total.value, y + totalOffset, 12, 'bold');
+    if (block.note) page.push(text(block.note, left, y + depth, 8, 'plain', 'muted'));
+    y += block.note ? depth : totalOffset;
+  }
+
+  nextPage();
+  for (const block of section.blocks) {
+    switch (block.kind) {
+      case 'document-heading': heading(block); break;
+      case 'paired-details': pairedDetails(block); break;
+      case 'headed-rows': headedRows(block); break;
+      case 'aligned-totals': alignedTotals(block); break;
+      case 'flow-copy':
+        if (block.heading) {
+          reserve(36);
+          y += 23;
+          page.push(text(block.heading, left, y, 8, 'bold', 'muted'));
+        }
+        for (const line of wrappedText(block.text, span, block.heading ? 9.5 : 8)) {
+          const advance = block.heading ? 12.5 : 20;
+          reserve(advance);
+          y += advance;
+          page.push(text(line, left, y, block.heading ? 9.5 : 8, 'plain', block.heading ? 'dark' : 'muted'));
+        }
+        break;
+    }
+  }
+  const { title, pagination } = section.footer;
+  for (const [index, current] of pages.entries()) {
+    current.push(text(`${title} · ${pagination.prefix}${index + 1}${pagination.separator}${pages.length}`, right - 4, height - 26, 8, 'plain', 'muted', true));
+  }
+  return pages;
+}
+
 function frameSections(paper: PaperDescription, width: number, height: number) {
   const pages: PaperCommand[][] = [];
   const span = width - margin * 2;
   const footerY = height - 24;
   for (const section of paper.sections!) {
+    if (section.kind === 'flow') {
+      pages.push(...frameFlow(section, paper.mark, width, height));
+      continue;
+    }
     const { bottom } = sectionHeader(paper, section, width);
     const contents = section.kind === 'table-pages' ? frameFixedTable(section, bottom, height - 137)
       : [framePageBlocks(section.blocks, width, bottom + 16, footerY - 5)];
@@ -608,7 +774,8 @@ function frameSections(paper: PaperDescription, width: number, height: number) {
   return pages;
 }
 
-function frameInvoice(paper: PaperDescription, width: number, height: number) {
+/** Read back previously stored preview descriptions with their original geometry. */
+function frameLegacyInvoice(paper: PaperDescription, width: number, height: number) {
   const invoice = paper.invoice!;
   const left = 48;
   const right = width - left;
@@ -725,7 +892,7 @@ function frameInvoice(paper: PaperDescription, width: number, height: number) {
 export function framePaper(paper: PaperDescription) {
   const wide = paper.page.direction === 'wide';
   const [width, height] = wide ? [792, 612] : [612, 792];
-  if (paper.invoice) return { width, height, pages: frameInvoice(paper, width, height) };
+  if (paper.invoice) return { width, height, pages: frameLegacyInvoice(paper, width, height) };
   if (paper.sections) return { width, height, pages: frameSections(paper, width, height) };
   const contentWidth = width - margin * 2;
   const header = makeLetterhead(paper, width);

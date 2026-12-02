@@ -652,13 +652,13 @@ function LinesTable({
 function InvoicePaperPane({ invoiceId, revision, digest }: { invoiceId: string; revision: number; digest?: string }) {
   const paper = useBillingRead(() => readInvoicePaper(invoiceId), [invoiceId, revision]);
   return <ReadGate state={paper.state} onRetry={paper.reload} what="the invoice PDF" loading="Loading invoice…">
-    {(file) => file.preview ? <>
+    {(file) => file.preview ? <div className="invoice-paper-pane">
       <div className="draws-paper-tools no-print">
         {digest ? <span className="billing-muted">Fingerprint {fingerprintText(digest)}</span> : <span />}
         <button type="button" className="button" onClick={() => downloadDrawPaper(file)}>Download PDF</button>
       </div>
       <PaperPreview paper={file.preview} logoUrl={null} />
-    </> : <p role="alert" className="billing-error">The invoice preview is unavailable.</p>}
+    </div> : <p role="alert" className="billing-error">The invoice preview is unavailable.</p>}
   </ReadGate>;
 }
 
