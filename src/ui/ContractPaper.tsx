@@ -1,3 +1,4 @@
+import { sampleWordingNotice } from '../billing/wording-fields.ts';
 import { formatRate, type DrawPricing } from '../draws/model';
 import { formatCents } from '../estimate/model';
 import { contractorChargeLabel, packetAmountLabels, type Packet } from '../jobs/packet';
@@ -99,11 +100,12 @@ function ContractScope({ packet }: { packet: Packet }) {
 export function ContractPaper({ packet }: { packet: Packet }) {
   const { contract, digest } = packet as ContractPacket;
   const terms = contract?.terms;
-  const wording = digest ? contract?.wording.trim() : '';
+  const wording = contract?.wording.trim();
+  const sample = !digest && wording?.startsWith(`${sampleWordingNotice}\n`);
   const signer = [contract?.signerName, contract?.signerTitle].filter(Boolean).join(' · ');
   const amountLabel = packet.incomplete.length ? packetAmountLabels(packet).charge : 'Contract amount';
   return (
-    <div data-packet="contract">
+    <div data-packet="contract" data-sample-contract={sample ? '' : undefined}>
       <h1>Contract</h1>
       <PacketBusiness business={packet.business} />
       <h2>Parties</h2>
@@ -128,7 +130,7 @@ export function ContractPaper({ packet }: { packet: Packet }) {
         <p className="packet-tax">Tax not applied</p>
       </section>
       <ContractScope packet={packet} />
-      {wording && <section>
+      {wording && <section className={digest ? undefined : 'no-print'}>
         <h2>Terms</h2>
         <p className="contract-wording">{wording}</p>
       </section>}

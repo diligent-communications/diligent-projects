@@ -83,10 +83,16 @@ test('the mixed money run issues both waivers and reissues the Final Draw under 
     const settings = await billing.readSettings();
     assert.ok(settings.ok);
     const settingsWrite = { baseRevision: settings.value.revision, requestId: 'waiver-settings' };
-    refuses(await cli('billing.update_settings', { ...settingsWrite, waivers: { progressText: '{amout}' } }), 'waiver_text_invalid');
+    const waiverPack = (progress: string, final: string) => ({ schema: 'wording-pack/v1', source: 'Synthetic', papers: {
+      'waiver.conditional_progress': { body: progress }, 'waiver.conditional_final': { body: final },
+    } });
+    refuses(await cli('documents.load_wording', { baseRevision: 1, requestId: 'bad-waiver', pack: waiverPack('{amout}', 'Synthetic final.') }), 'waiver_text_invalid');
+    ok(await mcp('documents.load_wording', { baseRevision: 1, requestId: 'wording',
+      pack: waiverPack('Progress for {invoiceNumber}: {amount}.', 'Final for {invoiceNumber}: {amount}.'),
+    }));
     ok(await mcp('billing.update_settings', {
       ...settingsWrite, business: { name: 'Synthetic Building Company' },
-      waivers: { progressText: 'Progress for {invoiceNumber}: {amount}.', finalText: 'Final for {invoiceNumber}: {amount}.', signerName: 'Synthetic Signer', signerTitle: 'Sample Role' },
+      waivers: { signerName: 'Synthetic Signer', signerTitle: 'Sample Role' },
     }));
 
     ok(await cli('job.create', { jobId, customerName: 'Synthetic Customer A', siteLabel: 'Sample job site' }));
@@ -170,9 +176,9 @@ test('the mixed money run issues both waivers and reissues the Final Draw under 
     assert.deepEqual(await readPacket(first), progressIssue.data.snapshot);
     const changedSettings = await billing.readSettings();
     assert.ok(changedSettings.ok);
-    ok(await cli('billing.update_settings', {
-      baseRevision: changedSettings.value.revision, requestId: 'change-waivers',
-      waivers: { progressText: 'Revised progress {amount}.', finalText: 'Revised final for {invoiceNumber}: {amount}.' },
+    ok(await cli('documents.load_wording', {
+      baseRevision: 2, requestId: 'change-waivers',
+      pack: waiverPack('Revised progress {amount}.', 'Revised final for {invoiceNumber}: {amount}.'),
     }));
     await write(mcp, 'rename_line', 'rename-doors', { lineId: 'exterior-doors', label: 'Renamed exterior doors' });
     await attachCost('materials-two', 6_000);

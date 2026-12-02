@@ -959,7 +959,7 @@ function voidInvoice(store: DrawsStore, invoiceId: string, requestId: string) {
   return billing(store, 'billing.void_invoice', { invoiceId, baseRevision: invoiceRevision(store, invoiceId), requestId, reason: 'Synthetic correction' });
 }
 
-test('blank final wording refuses issue before either store writes; blank progress wording permits issue', () => {
+test('enabled final wording refuses issue before either store writes; a switched-off progress Draw can issue without wording', () => {
   const store = seeded();
   const billingStore = billingStoreFor(jobStoreOf(store));
   for (const drawId of ['progress', 'final']) {
@@ -974,15 +974,62 @@ test('blank final wording refuses issue before either store writes; blank progre
   failure(write(store, 'draws.mark_draw_final', { drawId: 'final', final: 'true' }), 400, 'invalid_input');
   assert.equal(store.read('job-synthetic-1')?.revision, beforeMark);
   ok(write(store, 'draws.mark_draw_final', { drawId: 'final', final: true }));
-  ok(billing(store, 'billing.update_settings', { baseRevision: 1, requestId: 'progress-only', waivers: { progressText: 'Synthetic progress.', finalText: ' \n ' } }));
+  ok(billing(store, 'documents.load_wording', { baseRevision: 1, requestId: 'progress-only',
+    pack: { schema: 'wording-pack/v1', source: 'Synthetic', papers: { 'waiver.conditional_progress': { body: 'Synthetic progress.' } } },
+  }));
   const beforeDraws = store.read('job-synthetic-1');
   const beforeBilling = billingStore.read();
   const issue = { drawId: 'final', requestId: 'final-once' };
-  failure(write(store, 'draws.issue_draw', issue), 422, 'waiver_text_missing');
+  failure(write(store, 'draws.issue_draw', issue), 422, 'wording_not_loaded');
   assert.deepEqual(store.read('job-synthetic-1'), beforeDraws);
   assert.deepEqual(billingStore.read(), beforeBilling);
-  ok(billing(store, 'billing.update_settings', { baseRevision: 2, requestId: 'final-text', waivers: { finalText: 'Synthetic final for {amount}.' } }));
+  ok(billing(store, 'documents.load_wording', { baseRevision: 2, requestId: 'final-text',
+    pack: { schema: 'wording-pack/v1', source: 'Synthetic', papers: { 'waiver.conditional_final': { body: 'Synthetic final for {amount}.' } } },
+  }));
   assert.equal(invoiceOf(write(store, 'draws.issue_draw', issue)).number, 'INV-0002');
+});
+
+test('enabled progress wording refuses missing and sample papers without assigning a number, then freezes the loaded waiver', () => {
+  const store = seeded();
+  const billingStore = billingStoreFor(jobStoreOf(store));
+  const drawId = 'wording-progress';
+  ok(write(store, 'draws.create_draft', { drawId }));
+  ok(write(store, 'draws.set_tax_rate', { drawId, taxRateBps: 0 }));
+  ok(write(store, 'draws.set_line_amount', { drawId, lineId: 'ln-foundation', currentCents: 100 }));
+  ok(billing(store, 'documents.update_settings', { baseRevision: 1, requestId: 'switch-on', waiverOnEveryDraw: true }));
+  const saved = store.read('job-synthetic-1');
+  const paper = 'waiver.conditional_progress';
+  const issue = { drawId, requestId: 'issue-progress', baseRevision: saved!.revision };
+  const assertRefusal = (code: string) => {
+    const rejected = write(store, 'draws.issue_draw', issue);
+    failure(rejected, 422, code);
+    if (!rejected.ok) assert.equal(rejected.error.details?.paper, paper);
+    assert.deepEqual(store.read('job-synthetic-1'), saved);
+    assert.equal(billingStore.read().settings.nextNumber, 1);
+    assert.deepEqual(Object.keys(billingStore.read().invoices), []);
+  };
+  const load = (baseRevision: number, text: string, sample = false) => ok(billing(store, 'documents.load_wording', {
+    baseRevision, requestId: `load-${baseRevision}`, pack: { schema: 'wording-pack/v1', source: 'Synthetic', sample,
+      papers: { [paper]: { body: text, title: 'Synthetic title for {invoiceNumber}', citation: 'Synthetic citation', note: 'Synthetic note' } },
+    },
+  }));
+  assertRefusal('wording_not_loaded');
+  load(2, 'Synthetic sample only.', true);
+  assertRefusal('wording_is_sample');
+  load(3, 'Synthetic waiver paragraph for {amount}.');
+  const invoice = invoiceOf(write(store, 'draws.issue_draw', issue));
+  assert.equal(invoice.number, 'INV-0001');
+  const frozen = reprint(store, invoice.invoiceId);
+  const waiver = (frozen.face as Face & { waiver: { title: string; body: string; amountCents: number } }).waiver;
+  assert.equal(waiver.title, 'Synthetic title for INV-0001');
+  assert.equal(waiver.body, 'Synthetic waiver paragraph for $1.00.');
+  assert.equal(waiver.amountCents, 100);
+  assert.equal(frozen.digest.length, 64);
+  load(4, 'Synthetic replacement paragraph.');
+  assert.deepEqual(reprint(store, invoice.invoiceId), frozen);
+  ok(billing(store, 'documents.remove_wording', { baseRevision: 5, requestId: 'remove', paper }));
+  assert.deepEqual(reprint(store, invoice.invoiceId), frozen);
+  assert.equal(invoiceOf(write(store, 'draws.issue_draw', issue)).number, invoice.number);
 });
 
 test('reaccept protects a billed line after its invoice is voided and its reopened Draw is deleted', () => {
