@@ -1,0 +1,164 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { defaultContract } from '../src/billing/contract-wording.ts';
+import { defaultWaivers } from '../src/billing/waiver.ts';
+import { createBillingStore, defaultSettings } from './billing-store.ts';
+import { createWordingStore, loadEntry } from './documents-store.ts';
+import { createThemeStore } from './theme-store.ts';
+
+const actor = { kind: 'person' } as const;
+const at = '2026-12-02T12:00:00Z';
+const requestId = 'synthetic-settings-edit';
+const wording = 'Synthetic contract wording for store verification.';
+
+const settings = [
+  {
+    name: 'Theme', file: 'theme.json',
+    seed(directory: string) {
+      const store = createThemeStore(directory);
+      store.choose({ baseRevision: 1, requestId: 'seed', hash: 'seed', mode: 'dark' }, { actor, at, operation: 'theme.choose' });
+      const { id: _starterId, ...starter } = store.get('gruvbox').theme;
+      const theme = { ...starter, name: 'Synthetic Workshop' };
+      return () => createThemeStore(directory).save({ baseRevision: 2, requestId, hash: requestId, theme }, { actor, at, operation: 'theme.save' });
+    },
+  },
+  {
+    name: 'Wording', file: 'wording.json',
+    seed(directory: string) {
+      const open = () => createWordingStore(directory, () => ({
+        waivers: defaultWaivers, contract: { ...defaultContract, text: 'Synthetic original terms.' },
+      }));
+      open().read(at);
+      const request = { baseRevision: 1, requestId, hash: requestId, actor, at, operation: 'documents.load_wording' };
+      return () => open().write(request, (contents) => {
+        const previous = contents.papers['contract.terms']!;
+        contents.papers['contract.terms'] = loadEntry({ slots: { body: wording } }, 'Synthetic test', false, at, actor);
+        return { 'contract.terms': previous };
+      });
+    },
+  },
+];
+
+function scratchDirectory(t: TestContext) {
+  const directory = fs.mkdtempSync(join(tmpdir(), 'projects-settings-rename-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+function observeRenames(t: TestContext, path: string, before: () => void) {
+  const rename = fs.renameSync;
+  const stub = t.mock.method(fs, 'renameSync', (stage: fs.PathLike, destination: fs.PathLike) => {
+    assert.equal(stage, `${path}.tmp`);
+    assert.equal(destination, path);
+    before();
+    rename(stage, destination);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    stub.mock.restore();
+    syncBuiltinESMExports();
+  });
+  return stub.mock;
+}
+
+type SettingsHistory = { revision: number; history: { revision: number; requestId: string }[]; requests: Record<string, unknown> };
+
+for (const { name, file, seed } of settings) {
+  test(`${name} retries the three lock errors, saves one revision, and replays the same result`, (t) => {
+    const directory = scratchDirectory(t);
+    const path = join(directory, file);
+    const publish = seed(directory);
+    const original = fs.readFileSync(path);
+    const previous = JSON.parse(original.toString('utf8')) as SettingsHistory;
+    const errors = ['EPERM', 'EBUSY', 'EACCES'];
+    let staged: Buffer | undefined;
+    const attempts = observeRenames(t, path, () => {
+      assert.deepEqual(fs.readFileSync(path), original);
+      const bytes = fs.readFileSync(`${path}.tmp`);
+      staged ??= bytes;
+      assert.deepEqual(bytes, staged);
+      const code = errors.shift();
+      if (code) throw Object.assign(new Error('rename locked'), { code });
+    });
+
+    const saved = publish();
+    assert.equal(saved.revision, previous.revision + 1);
+    assert.equal(saved.replayed, false);
+    assert.equal(attempts.callCount(), 4);
+    assert.deepEqual(fs.readFileSync(path), staged);
+    assert.equal(fs.existsSync(`${path}.tmp`), false);
+    const committed = JSON.parse(fs.readFileSync(path, 'utf8')) as SettingsHistory;
+    assert.deepEqual(committed.history.slice(0, -1), previous.history);
+    assert.equal(committed.history.at(-1)?.requestId, requestId);
+    assert.deepEqual(Object.keys(committed.requests), [...Object.keys(previous.requests), requestId]);
+    assert.deepEqual(publish(), { ...saved, replayed: true });
+    assert.equal(attempts.callCount(), 4);
+  });
+
+  test(`${name} preserves the committed file and exact error after exhaustion, then saves after reopen`, (t) => {
+    const directory = scratchDirectory(t);
+    const path = join(directory, file);
+    const publish = seed(directory);
+    const original = fs.readFileSync(path);
+    const previous = JSON.parse(original.toString('utf8')) as SettingsHistory;
+    const busy = Object.assign(new Error('rename still locked'), { code: 'EBUSY' });
+    let locked = true;
+    const attempts = observeRenames(t, path, () => {
+      if (locked) throw busy;
+    });
+    assert.throws(publish, (error) => error === busy);
+    assert.equal(attempts.callCount(), 5);
+    assert.deepEqual(fs.readFileSync(path), original);
+    assert.ok(fs.existsSync(`${path}.tmp`));
+
+    locked = false;
+    const saved = publish();
+    assert.equal(saved.revision, previous.revision + 1);
+    assert.equal(saved.replayed, false);
+    assert.equal(fs.existsSync(`${path}.tmp`), false);
+    assert.deepEqual(publish(), { ...saved, replayed: true });
+    assert.equal(attempts.callCount(), 6);
+  });
+
+  test(`${name} propagates an unrelated rename error immediately`, (t) => {
+    const directory = scratchDirectory(t);
+    const path = join(directory, file);
+    const publish = seed(directory);
+    const original = fs.readFileSync(path);
+    const error = Object.assign(new Error('rename failed for another reason'), { code: 'EIO' });
+    const attempts = observeRenames(t, path, () => { throw error; });
+    assert.throws(publish, (caught) => caught === error);
+    assert.equal(attempts.callCount(), 1);
+    assert.deepEqual(fs.readFileSync(path), original);
+  });
+}
+
+test('the first Wording read retries publishing its legacy import and leaves Billing bytes intact', (t) => {
+  const directory = scratchDirectory(t);
+  const path = join(directory, 'wording.json');
+  const billingPath = join(directory, 'billing.json');
+  fs.writeFileSync(billingPath, JSON.stringify({
+    schema: 'billing-store/v1', customers: {}, invoices: {}, requests: {}, history: [],
+    settings: { ...defaultSettings(), contract: { ...defaultContract, text: wording } },
+  }));
+  const billingBytes = fs.readFileSync(billingPath);
+  let locked = true;
+  const attempts = observeRenames(t, path, () => {
+    assert.equal(fs.existsSync(path), false);
+    if (locked) {
+      locked = false;
+      throw Object.assign(new Error('legacy import stage locked'), { code: 'EACCES' });
+    }
+  });
+  const imported = createBillingStore(directory).wording.read(at);
+  assert.equal(imported.revision, 1);
+  assert.equal(imported.papers['contract.terms']?.slots.body, wording);
+  assert.deepEqual(imported.history.map(({ requestId }) => requestId), ['legacy-settings']);
+  assert.deepEqual(createBillingStore(directory).wording.read(at), imported);
+  assert.deepEqual(fs.readFileSync(billingPath), billingBytes);
+  assert.equal(attempts.callCount(), 2);
+});
