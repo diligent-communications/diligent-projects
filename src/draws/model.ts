@@ -35,15 +35,18 @@ export type DrawLine = DrawItemFields & {
   label: string;
   /** Accepted estimate on a Cost-Plus line, billing ceiling on a fixed-price line. */
   approvedCents: number;
-  /** Fixed at acceptance on Cost-Plus lines. Missing markup means the target is not calculated. */
+  /** From the accepted estimate on Cost-Plus lines. Missing markup means new costs cannot be priced. */
   markupBps: number | null;
   /** Cost entered by hand (not from a vendor bill). Missing is not zero. */
   manualCostCents: number | null;
+  manualCostPrice?: CostPlusPrice;
   /** Calculation basis typed over the recorded cost. Missing means "use recorded cost". */
   overrideCostCents: number | null;
   done: boolean;
   costCode: string | null;
 };
+
+export type CostPlusPrice = { grossCents: number; markupBps: number; taxable: boolean; taxRateBps: number | null };
 
 export type ContingencyRow = {
   rowId: string;
@@ -173,6 +176,8 @@ export type VendorBill = {
   document: BillDocument | null;
   /** The Draw Helper line this cost is counted against, or null while unresolved. */
   attachedLineId: string | null;
+  /** Price paid for this assignment. Detaching a bill does not erase the price for that line. */
+  costPlusPrice?: { lineId: string; price: CostPlusPrice };
   /** Lines the user said this bill does not belong to; never suggested again. */
   rejectedLineIds: string[];
 };
@@ -260,6 +265,8 @@ export type DrawCharge = {
 
 export type InvoiceCharge = DrawCharge & { taxable: boolean };
 
+export type DrawInvoiceLine = { lineId: string; description: string; amountCents: number; taxable?: true };
+
 export const drawChargeLabels: Record<DrawCharge['kind'], string> = {
   'fixed-price': 'Fixed-price work',
   'cost-plus': 'Cost-Plus work',
@@ -345,8 +352,10 @@ export type DrawPacketSnapshot = DrawPacketVersion & {
   taxRateBps: number | null;
   /** Present when the Draw and Schedule of Values used tax-inclusive amounts. */
   amountsIncludeTax?: true;
-  /** Frozen net lines for the invoice. Present on tax-inclusive issues only. */
+  /** Group totals, used as invoice lines by earlier tax-inclusive issues. */
   invoiceCharges?: InvoiceCharge[];
+  /** New issues freeze one net invoice line for each billed Schedule of Values row. */
+  invoiceLines?: DrawInvoiceLine[];
   groups: PacketGroup[];
   /**
    * Whether the Contingency pool was funded when the packet was built. Frozen and digested with the

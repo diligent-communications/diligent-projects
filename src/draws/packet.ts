@@ -11,9 +11,10 @@ import {
   priorBilledCents,
   recordedCostCents,
 } from './engine.ts';
+import { splitGrossCents } from './line-tax.ts';
 import {
   checkedAdd, checkedSum, checkIssueDate, drawItemFields, DrawsError, formatMoney, localBusinessDate,
-  type Actor, type DrawBook, type DrawPacketSnapshot, type DrawPacketVersion, type PacketChangeOrder, type PacketCost,
+  type Actor, type DrawBook, type DrawInvoiceLine, type DrawPacketSnapshot, type DrawPacketVersion, type PacketChangeOrder, type PacketCost,
   type FinalBilling, type PacketCostPlusLine, type PacketGroup,
 } from './model.ts';
 
@@ -182,6 +183,25 @@ export function formatVariance(cents: number): string {
   return sign + formatMoney(Math.abs(cents));
 }
 
+/** Use the same label for the Schedule of Values row and its invoice line. */
+export function packetChangeOrderLabel(order: Pick<PacketChangeOrder, 'number' | 'description'>): string {
+  return `CO ${order.number} · ${order.description}`;
+}
+
+function invoiceLinesForPacket(packet: Pick<DrawPacketView, 'groups' | 'contingency' | 'taxRateBps'> &
+    Pick<PacketVersion2, 'costPlus' | 'changeOrders'>): DrawInvoiceLine[] {
+  const { groups, costPlus, changeOrders, contingency, taxRateBps } = packet;
+  const rows = [
+    ...groups.flatMap((group) => group.lines.map((line) => ({ ...line, description: line.label }))),
+    ...(costPlus ?? []).map((line) => ({ ...line, description: line.label })),
+    ...changeOrders.map((order) => ({ ...order, lineId: order.changeOrderId, description: packetChangeOrderLabel(order) })),
+    ...contingency.rows.map((row) => ({ ...row, lineId: `contingency:${row.rowId}`, currentCents: row.amountCents })),
+  ];
+  return rows.filter((row) => row.currentCents > 0).map(({ lineId, description, currentCents, taxable }) => taxable
+    ? { lineId, description, amountCents: splitGrossCents(currentCents, taxRateBps!).netCents, taxable: true }
+    : { lineId, description, amountCents: currentCents });
+}
+
 function finalBilling(approvedCents: number, billedCents: number): FinalBilling {
   return { approvedCents, billedCents, varianceCents: billedCents - approvedCents };
 }
@@ -204,7 +224,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
     const currentCents = entry?.currentCents ?? 0;
     const taxable = choices.get(lineId) ?? null;
     const note = currentCents > 0 && entry?.note ? { note: entry.note } : {};
-    const ceiling = lineCeilingCents(book, line, taxable);
+    const ceiling = lineCeilingCents(book, line);
     if (line.pricing === 'cost_plus') {
       costPlus.push({
         lineId, label, pricing: 'cost_plus', estimateCents: approvedCents, priorCents, currentCents, taxable,
@@ -286,7 +306,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
     contract: finalBilling(contractCents, contractBilledCents),
     overall: finalBilling(checkedAdd(contractCents, costPlusTotals.estimateCents), billedToDate),
   } : undefined;
-  return {
+  const packet: ReturnType<typeof buildDrawPacket> = {
     schema: 'draw-packet/v2',
     amountsIncludeTax: true,
     jobId: book.jobId,
@@ -339,6 +359,8 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
       balanceCents: contractCents - contractBilledCents,
     },
   };
+  if (totals.invoiceCharges) packet.invoiceLines = invoiceLinesForPacket(packet);
+  return packet;
 }
 
 /** Build the customer-visible facts for a draft as they stand now, including its digest. */
@@ -346,7 +368,7 @@ export function buildPacketSnapshot(book: DrawBook, drawId: string, meta: Packet
   if (!book.amountsIncludeTax) throw new DrawsError('estimate_tax_inclusive_required');
   const view = buildDrawPacket(book, drawId, meta);
   const { taxableCents, taxCents, subtotalCents, customerChargeCents } = view.totals;
-  if (!view.invoiceCharges || taxableCents == null || taxCents == null || subtotalCents == null || customerChargeCents == null) {
+  if (!view.invoiceLines || taxableCents == null || taxCents == null || subtotalCents == null || customerChargeCents == null) {
     throw new DrawsError(view.taxRateBps == null ? 'tax_rate_missing' : 'billed_taxable_missing');
   }
   const content = {

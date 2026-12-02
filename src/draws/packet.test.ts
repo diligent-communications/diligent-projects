@@ -27,7 +27,8 @@ let sequence = 0;
 function legacyPacketContent(packet: DrawPacketSnapshot) {
   assert.equal(packet.schema, 'draw-packet/v2');
   const { digest: _digest, changeOrders: _changeOrders, charges: _charges, schema: _schema,
-    pricing: _pricing, costPlus: _costPlus, costs: _costs, invoiceCharges: _invoiceCharges, amountsIncludeTax: _amountsIncludeTax, totals, groups, ...content } = packet;
+    pricing: _pricing, costPlus: _costPlus, costs: _costs, invoiceCharges: _invoiceCharges, invoiceLines: _invoiceLines,
+    amountsIncludeTax: _amountsIncludeTax, totals, groups, ...content } = packet;
   const { costPlus: _costPlusTotals, taxableCents: _taxableCents, priorBilledCents, billedToDateCents, balanceCents, ...beforeTaxFields } = totals;
   const legacyTotals = { ...beforeTaxFields, priorBilledBeforeTaxCents: priorBilledCents, billedToDateBeforeTaxCents: billedToDateCents, balanceBeforeTaxCents: balanceCents };
   const legacyGroups = groups.map((group) => ({ ...group, lines: group.lines.map(({ pricing: _pricing, taxable: _taxable, ...line }) => line) }));

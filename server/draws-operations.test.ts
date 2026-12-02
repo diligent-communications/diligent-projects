@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -181,7 +181,8 @@ test('change orders bill from their own limits and freeze their paperwork across
   assert.equal(first.changeOrders[0]?.document, null);
   const frozenFace = ok(billing(store, 'billing.reprint_invoice', { invoiceId: d1Invoice }));
   const lines = (frozenFace as unknown as { face: Face }).face.lines;
-  assert.deepEqual(lines.map((line) => [line.lineId, line.amountCents]), first.invoiceCharges?.map((charge) => [charge.kind, charge.amountCents]));
+  assert.deepEqual(lines, first.invoiceLines);
+  assert.deepEqual(lines.map((line) => [line.lineId, line.amountCents]), [['ln-foundation', 18_476], ['co-1', 55_427], ['contingency:pool-1', 11_085]]);
 
   refuse('issue_draw', { drawId: 'd2' }, 422, 'line_ceiling_exceeded');
   send('set_line_amount', bill('d2', 'ln-foundation', 0));
@@ -1011,7 +1012,8 @@ test('Cost-Plus job and row pricing are fixed when an estimate is reaccepted', (
   assert.equal(store.read(jobId)?.book.pricing, 'fixed_price');
   assert.equal(store.read(jobId)?.book.lines[0]?.pricing, 'cost_plus');
   assert.deepEqual(jobs.readJob(jobId)?.snapshot, snapshot);
-  ok(run('estimate.unlock', { baseRevision: accepted.revision, requestId: 'unlock', reason: 'Synthetic amendment' }));
+  const recorded = ok(run('draws.set_manual_cost', { baseRevision: accepted.revision, requestId: 'first-cost', lineId: 'materials', manualCostCents: 1002 }));
+  ok(run('estimate.unlock', { baseRevision: recorded.revision, requestId: 'unlock', reason: 'Synthetic amendment' }));
   failure(accept('switch-job', { pricing: 'cost_plus' }), 409, 'estimate_pricing_fixed');
   failure(accept('switch-row', { costPlus: { lineIds: ['carpet'] } }), 409, 'estimate_pricing_fixed');
   const amendment = structuredClone(snapshot);
@@ -1024,7 +1026,12 @@ test('Cost-Plus job and row pricing are fixed when an estimate is reaccepted', (
   const material = reaccepted.book.lines.find((line) => line.lineId === 'materials');
   assert.equal(reaccepted.book.pricing, 'fixed_price');
   assert.equal(material?.pricing, 'cost_plus');
-  assert.equal(material?.markupBps, 1000);
+  assert.equal(material?.markupBps, 2000);
+  assert.deepEqual(material?.manualCostPrice, { markupBps: 1000, grossCents: 1102, taxable: true, taxRateBps: 0 });
+  const bill = ok(run('draws.register_bill', { baseRevision: reaccepted.revision, requestId: 'new-bill', source: 'manual_upload',
+    bill: { billId: 'after-amendment', vendorLabel: 'Synthetic Vendor', billNumber: 'TEST-1', amountCents: 1230, description: '' } }));
+  const attached = ok(run('draws.attach_bill', { baseRevision: bill.revision, requestId: 'attach-new', billId: 'after-amendment', lineId: 'materials' }));
+  assert.deepEqual(attached.book.bills[0]?.costPlusPrice?.price, { markupBps: 2000, grossCents: 1476, taxable: true, taxRateBps: 0 });
   assert.equal(reaccepted.book.lines.find((line) => line.lineId === 'carpet')?.pricing, 'fixed_price');
 });
 
@@ -1039,6 +1046,33 @@ test('a Draw book saved before pricing reads as fixed-price throughout', () => {
   assert.equal(read.pricing, 'fixed_price');
   assert.ok(read.lines.every((line) => line.pricing === 'fixed_price'));
   assert.deepEqual(store.read(book.jobId)?.book, book);
+});
+
+test('both catalog reads project a legacy Cost-Plus price and only the next save persists it', () => {
+  const store = freshStore();
+  const book = syntheticDrawBook(825);
+  const { jobId } = book;
+  const { lineId } = book.lines[0]!;
+  book.lines[0]!.pricing = 'cost_plus';
+  book.lines[0]!.manualCostCents = 1002;
+  book.draws.push({ drawId: 'legacy', status: 'draft', issue: null, entries: [{ lineId, currentCents: 1302, percentCompleteBps: null }], contingencyRows: [] });
+  const path = join(store.directory, 'draws.json');
+  const stored = { schema: 'draws-store/v1', jobs: { [jobId]: { book, revision: 1, history: [], journal: {}, snapshots: { 1: book } } } };
+  writeFileSync(path, JSON.stringify(stored));
+  const before = readFileSync(path, 'utf8');
+  const price = { grossCents: 1302, markupBps: 2000, taxable: true, taxRateBps: 825 };
+  const entries = [{ lineId, costCents: 1002, source: 'manual', price }];
+  const readBook = () => ok(call(store, 'draws.get_book', {})).data as { costEntries: unknown };
+  const readDraw = () => ok(call(store, 'draws.get_draw', { drawId: 'legacy' })).data as { costEntries: unknown; invoiceLines: unknown };
+  assert.deepEqual(readBook().costEntries, entries);
+  assert.deepEqual(readDraw().costEntries, entries);
+  assert.deepEqual(readDraw().invoiceLines, [{ lineId, description: 'Foundation', amountCents: 1203, taxable: true }]);
+  assert.equal(readFileSync(path, 'utf8'), before);
+
+  ok(write(store, 'draws.rename_line', { lineId, label: 'Synthetic foundation' }));
+  assert.deepEqual(store.read(jobId)?.book.lines[0]?.manualCostPrice, price);
+  assert.equal(store.readRevision(jobId, 1)?.book.lines[0]?.manualCostPrice, undefined);
+  assert.deepEqual(readDraw().costEntries, entries);
 });
 
 /* ------------------------------------------------------------------ Draw invoices (Billing slice B) */
@@ -1239,16 +1273,17 @@ test('issuing a Draw issues one numbered invoice with its packet; a replay gives
   assert.equal(printed.face.kind, 'draw');
   assert.deepEqual(printed.face.packet, data.snapshot, 'the frozen packet is embedded');
   assert.equal(printed.face.drawNumber, 1);
-  assert.deepEqual(printed.face.lines.map((line) => [line.description, line.amountCents]), [['Fixed-price work, Draw 1', 739_030], ['Contingency, Draw 1', 110_855]]);
+  assert.deepEqual(printed.face.lines.map((line) => [line.description, line.amountCents]), [['Foundation', 739_030], ['Synthetic overage', 110_855]]);
   assert.deepEqual([printed.face.subtotalCents, printed.face.taxCents, printed.face.totalCents], [849_885, 70_115, 920_000]);
   assert.equal(printed.face.totalCents, data.snapshot.totals.customerChargeCents);
   assert.deepEqual(printed.face.billTo, { customerId: 'cus-a', name: 'Synthetic Customer A', billingAddress: '1 Sample Road' });
 
   const book = ok(call(store, 'draws.get_book', {})).data as { invoices: Record<string, unknown> };
   assert.deepEqual(book.invoices.d1, { invoiceId: invoice.invoiceId, number: 'INV-0002', status: 'issued', replacedByNumber: null });
-  const draw = ok(call(store, 'draws.get_draw', { drawId: 'd1' })).data as { invoice: unknown; priorInvoices: unknown[] };
+  const draw = ok(call(store, 'draws.get_draw', { drawId: 'd1' })).data as { invoice: unknown; priorInvoices: unknown[]; invoiceLines: unknown };
   assert.deepEqual(draw.invoice, book.invoices.d1);
   assert.deepEqual(draw.priorInvoices, []);
+  assert.deepEqual(draw.invoiceLines, printed.face.lines);
 
   assert.equal((ok(standalone(store, 'inv-s2')).data as { invoice: { number: string } }).invoice.number, 'INV-0003', 'consecutive numbers across both kinds');
   const register = ok(billing(store, 'billing.list_invoices', {})) as unknown as { invoices: { number: string; kind: string }[] };
@@ -1261,7 +1296,7 @@ test('a Draw issued with no Bill To bills the book\'s customer label; the face l
   const invoice = invoiceOf(write(store, 'draws.issue_draw', { drawId: 'd1' }));
   const face = reprint(store, invoice.invoiceId).face;
   assert.deepEqual(face.billTo, { customerId: null, name: 'Sample Customer', billingAddress: '' });
-  assert.deepEqual(face.lines.map((line) => line.lineId), ['fixed-price'], 'a zero Contingency row is left out');
+  assert.deepEqual(face.lines.map((line) => line.lineId), ['ln-foundation'], 'a zero Contingency row is left out');
 });
 
 test('no second invoice for a Draw: a second issue is refused, a replay adds nothing, and the store refuses a second live invoice', () => {

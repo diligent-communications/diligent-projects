@@ -3,6 +3,7 @@ import {
   applySuggestion,
   applyPercentComplete,
   assertBookComputable,
+  freezeCostPlusPrices,
   billRemainder,
   chooseContingencyTax,
   createDraft,
@@ -147,6 +148,7 @@ export type CommandContext = {
  */
 export function applyDrawCommand(book: DrawBook, command: DrawCommand, context: CommandContext): DrawBook {
   const next = applyUnchecked(book, command, context);
+  freezeCostPlusPrices(next);
   assertBookComputable(next);
   return next;
 }

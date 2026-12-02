@@ -20,8 +20,10 @@ import { syntheticDrawBook, syntheticMixedTaxBook } from '../draws/fixtures.ts';
 import { createDrawsDraftStorage } from '../draws/draft-storage.ts';
 import { readDrawsStanding } from '../draws/http-transport.ts';
 import { adoptNewerServer, enqueue, shownBook } from '../draws/offline-draft.ts';
-import { reprintPacket } from '../draws/packet.ts';
-import { buildDrawFace } from './engine.ts';
+import { reprintPacket, verifyPacket } from '../draws/packet.ts';
+import { buildDrawFace, verifyFace } from './engine.ts';
+import type { InvoiceFace as FrozenFace } from './model.ts';
+import issuedBeforeRowLines from './issued-before-row-lines.fixture.json' with { type: 'json' };
 import { buildDrawWaiver, defaultWaivers } from './waiver.ts';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
@@ -53,6 +55,41 @@ type FixtureModule = typeof import('./face-fixture.ts');
 function text(html: string): string {
   return html.replace(/<[^>]+>/g, ' ').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
 }
+
+test('the original tax-inclusive invoice fingerprint and printed grouped lines survive the row upgrade', async () => {
+  const { InvoiceFace, printableFromFrozen } = await load<FaceModule>('/src/billing/InvoiceFace.tsx');
+  const { digest } = issuedBeforeRowLines;
+  const face = issuedBeforeRowLines.face as FrozenFace;
+  assert.equal(verifyFace(face, digest), true);
+  assert.equal(verifyPacket(face.packet!), true);
+  assert.equal(face.packet?.invoiceLines, undefined);
+  assert.deepEqual(buildDrawFace({ packet: face.packet!, number: face.number, seller: face.seller,
+    billTo: face.billTo, replacesNumber: face.replacesNumber }), face);
+  const html = renderToStaticMarkup(createElement(InvoiceFace, { face: printableFromFrozen(face), digest }));
+  const printed = text(html.slice(0, html.indexOf('class="invoice-packet"')));
+  assert.match(printed, /Fixed-price work, Draw 1 T \$600\.00 Fixed-price work, Draw 1 \$300\.00/);
+  assert.match(printed, /Subtotal \$900\.00 Sales tax 8\.25% on \$600\.00 \$49\.50 This invoice \$949\.50/);
+});
+
+test('the invoice face includes all 40 billed rows in order before the total and packet', async () => {
+  const { InvoiceFace, printableFromFrozen } = await load<FaceModule>('/src/billing/InvoiceFace.tsx');
+  let book = syntheticDrawBook(825);
+  book.lines = Array.from({ length: 40 }, (_, index) => ({ ...book.lines[0]!,
+    lineId: `synthetic-${index + 1}`, label: `Synthetic work row ${index + 1}`, approvedCents: 10825 }));
+  const drawId = 'long';
+  const context = { actor: { kind: 'person' as const }, requestId: 'synthetic-long-issue', chargeId: 'synthetic-long-charge', now: '2026-12-02T12:00:00Z' };
+  book = applyDrawCommand(book, { type: 'create_draft', drawId }, context);
+  for (const { lineId } of book.lines) book = applyDrawCommand(book, { type: 'bill_remainder', drawId, lineId }, context);
+  book = applyDrawCommand(book, { type: 'issue_draw', drawId }, context);
+  const face = buildDrawFace({ packet: reprintPacket(book, drawId), number: 'SYN-0040',
+    seller: { name: 'Synthetic Builder', address: '', phone: '', email: '' },
+    billTo: { customerId: null, name: 'Synthetic Customer', billingAddress: '' }, replacesNumber: null });
+  const html = renderToStaticMarkup(createElement(InvoiceFace, { face: printableFromFrozen(face) }));
+  const printed = text(html.slice(0, html.indexOf('class="invoice-packet"')));
+  assert.deepEqual([...printed.matchAll(/Synthetic work row (\d+) T \$100\.00/g)].map((match) => Number(match[1])),
+    Array.from({ length: 40 }, (_, index) => index + 1));
+  assert.match(printed, /Synthetic work row 40 T \$100\.00 Subtotal \$4,000\.00 Sales tax 8\.25% on \$4,000\.00 \$330\.00 This invoice \$4,330\.00/);
+});
 
 test('a Billing read shows loading, failed with Retry, or empty: three distinct states', async () => {
   const { ReadGate } = await load<ReadGateModule>('/src/billing/ReadGate.tsx');
@@ -211,7 +248,7 @@ test('only the invoice splits mixed taxable rows and prints the tax legend', asy
   });
   const html = renderToStaticMarkup(createElement(InvoiceFace, { face: printableFromFrozen(face) }));
   const [invoice, packet] = text(html).split('Progress Draw 1, supporting packet');
-  assert.match(invoice!, /Fixed-price work, Draw 1 T \$600\.00 Fixed-price work, Draw 1 \$300\.00/);
+  assert.match(invoice!, /Materials T \$600\.00 Installation \$300\.00/);
   assert.match(invoice!, /Subtotal \$900\.00 Sales tax 8\.25% on \$600\.00 \$49\.50 This invoice \$949\.50/);
   assert.match(invoice!, /T = taxable line\. Line amounts are before tax\./);
   assert.doesNotMatch(invoice!, /due|paid|balance/i);

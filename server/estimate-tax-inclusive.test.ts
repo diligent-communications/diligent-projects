@@ -130,7 +130,7 @@ test('reissue uses the newly accepted Tax choices and rate while preserving the 
     assert.equal(verifyPacket(packet), true);
     assert.equal(verifyFace(issued.face, issued.digest), true);
     assert.deepEqual([issued.face.taxRateBps, issued.face.subtotalCents, issued.face.taxCents, issued.face.totalCents], [825, 20_162, 1_663, 21_825]);
-    assert.deepEqual(issued.face.lines.map(({ taxable }) => taxable), [true]);
+    assert.deepEqual(issued.face.lines.map(({ lineId, taxable }) => [lineId, taxable]), [['materials', true], ['exterior-doors', true]]);
 
     ok('billing.void_invoice', { invoiceId: original.invoiceId, baseRevision: 1, requestId: 'void', reason: 'Synthetic tax correction' });
     write('estimate.unlock', 'unlock', { reason: 'Synthetic tax correction' });

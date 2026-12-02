@@ -159,7 +159,7 @@ test('the mixed money run issues both waivers and reissues the Final Draw under 
     const progress = await readInvoice(progressIssue.invoice.invoiceId);
     assert.deepEqual([progress.face.subtotalCents, progress.face.taxCents, progress.face.totalCents], [330_512, 27_268, 357_780]);
     assert.deepEqual(progress.face.lines.map((line) => [line.lineId, line.amountCents]), [
-      ['fixed-price', 247_500], ['cost-plus', 16_500], ['change-orders', 55_427], ['contingency', 11_085],
+      ['exterior-doors', 247_500], ['materials', 16_500], ['co-1', 55_427], ['contingency:overage', 11_085],
     ]);
     assert.equal(progress.face.lines.reduce((total, line) => total + line.amountCents, 0), progress.face.subtotalCents);
     assert.equal(progress.face.waiver?.kind, 'conditional_progress');
