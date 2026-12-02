@@ -17,7 +17,7 @@ export type PaperText = { text: string; face: 'plain' | 'bold' | 'italic' };
 export type PaperHeading = { title: string; label?: string; detail?: PaperText; compactRule?: boolean };
 export type PaperFooter = { left: string; center: string; right?: string };
 export type PaperPageBlock =
-  | { kind: 'waiver'; title: string; citation?: string; copy: readonly PaperText[]; note?: string;
+  | { kind: 'waiver'; title: string; citation?: string; copy: readonly PaperText[]; note?: string; justify?: boolean;
       left: readonly { label: string; value: string }[]; right: readonly { label: string; value: string }[];
       date: string; signer: string; company: string }
   | { kind: 'facing-values'; left: { label: string; value: string; detail?: string }; right: { label: string; value: string; detail: string }; rightSize?: number; advance?: number }

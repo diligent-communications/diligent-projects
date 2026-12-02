@@ -279,6 +279,29 @@ function authorizationLines(body: string | undefined, width: number) {
   return [first, rest.join(' ')].filter(Boolean).flatMap((paragraph) => wrappedText(paragraph!, width, 8));
 }
 
+/** Enlarge the existing word gaps without moving or restyling the individual glyphs. */
+function justifyWaiverLine(line: RunPosition[], span: number, size: number): RunPosition[] {
+  const words = line.flatMap(({ run, x }) => {
+    if (!('value' in run)) return [];
+    let next = x;
+    return run.value.split(' ').map((value) => {
+      const width = measureWaiver(value, size, run.face);
+      const word = { run: { value, face: run.face }, x: next, right: next + width };
+      next += width + measureWaiver(' ', size, run.face);
+      return word;
+    });
+  });
+  const gaps = words.map((word, index) => index > 0 && word.x - words[index - 1]!.right > 0.01);
+  const count = gaps.filter(Boolean).length;
+  if (!count) return line;
+  const extra = (span - words.at(-1)!.right) / count;
+  let offset = 0;
+  return words.map(({ run, x }, index) => {
+    if (gaps[index]) offset += extra;
+    return { run, x: x + offset };
+  });
+}
+
 function waiverCommands(block: Extract<PaperPageBlock, { kind: 'waiver' }>, width: number, start: number, end: number) {
   const span = width - margin * 2;
   const commands: PaperCommand[] = [
@@ -310,8 +333,9 @@ function waiverCommands(block: Extract<PaperPageBlock, { kind: 'waiver' }>, widt
   }
   let y = start + 42;
   for (const paragraph of lines) {
-    for (const line of paragraph) {
-      for (const { run, x } of line) if ('value' in run) commands.push(text(run.value, margin + x, y, size, run.face));
+    for (const [index, line] of paragraph.entries()) {
+      const runs = block.justify && index < paragraph.length - 1 ? justifyWaiverLine(line, span, size) : line;
+      for (const { run, x } of runs) if ('value' in run) commands.push(text(run.value, margin + x, y, size, run.face));
       y += 14 * size / 9.5;
     }
     y += 6 * size / 9.5;
