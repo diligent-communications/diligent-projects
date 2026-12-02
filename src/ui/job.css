@@ -851,3 +851,40 @@
     flex: 0 0 auto;
   }
 }
+
+.helper-head h2:has(.estimate-helper-title) {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.estimate-helper-name {
+  display: grid;
+}
+
+.estimate-helper-name > * {
+  grid-area: 1 / 1;
+}
+
+.estimate-helper-name-text {
+  visibility: hidden;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  margin: var(--base-size-4) var(--base-size-8);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.estimate-helper-name:not(:focus-within) .estimate-helper-name-text {
+  visibility: visible;
+}
+
+.estimate-helper-name:not(:focus-within) input {
+  color: transparent;
+}
+
+.estimate-helper-name .cell-edit {
+  height: auto;
+}

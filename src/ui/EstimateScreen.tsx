@@ -410,11 +410,12 @@ export function EstimateScreen({
     return error ? <CellMessage key={key} onRevert={() => setField(key)}>{error}</CellMessage> : null;
   }
 
-  function editField(row: EditableRow, column: EditColumn, label: string, saved: string, fallback?: string) {
+  function editField(row: EditableRow, column: EditColumn, label: string, saved: string, fallback?: string, wrapName = false) {
     const key = fieldKey(row.key, column);
     const field = pending.sheetFields?.[key];
     const decimal = column === 'unitCost' || column === 'markup';
-    return <span className="estimate-edit-field">
+    return <span className={`estimate-edit-field${wrapName ? ' estimate-helper-name' : ''}`}>
+      {wrapName ? <span className="estimate-helper-name-text" aria-hidden="true">{field?.text ?? saved}</span> : null}
       <CellInput row={row.key} column={column} label={label} text={field?.text ?? saved} saved={saved}
         inputMode={decimal ? 'decimal' : 'text'} state={field?.error ? 'refused' : field ? 'pending' : 'saved'}
         onText={(text) => setField(key, text === saved ? undefined : { text })}
@@ -1006,7 +1007,7 @@ export function EstimateScreen({
 
   function paneField(row: EditableRow, column: EditColumn, label: string, saved: string, fallback?: string) {
     return <div>
-      <label className="helper-field">{label}{editField(row, column, `${rowName(row)} ${label.toLowerCase()}`, saved, fallback)}</label>
+      <label className="helper-field">{label}{editField(row, column, `${rowName(row)} ${label.toLowerCase()}`, saved, fallback, column === 'item')}</label>
       {fieldMessage(row.key, column)}
     </div>;
   }
@@ -1059,7 +1060,7 @@ export function EstimateScreen({
         open={Boolean(paneLine || paneItem || paneCategory || paneProposal)}
         rowKey={paneLine?.key ?? paneItem?.key}
         firstFigure={paneLine ? 'unitCost' : 'cost'}
-        title={paneLine?.line.name ?? paneItem?.name ?? paneCategory?.name ?? (paneProposal?.kind === 'proposal-row' ? paneProposal.row.text : 'Plans')}
+        title={<span className="estimate-helper-title">{paneLine ? 'Line' : paneItem ? 'Item' : paneCategory ? 'Category' : paneProposal?.kind === 'proposal-row' ? paneProposal.row.text : 'Plans'}</span>}
         onClose={() => {
           setDismissedId(paneId);
           setOpenedId(null);
