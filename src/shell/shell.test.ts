@@ -221,6 +221,30 @@ test('the footer store keeps one item per record, in a fixed order, and wakes it
 type ShellModule = typeof import('./AppShell.tsx');
 type StatusModule = typeof import('./status.ts');
 
+test('pointer-down on either resize handle leaves a sheet editor focused', async () => {
+  const { focusResizeHandle } = await load<ShellModule>('/src/shell/AppShell.tsx');
+  const editor = { matches: (selector: string) => {
+    assert.match(selector, /^\.sheet-grid \.cell-slot /);
+    return true;
+  } };
+  const outside = { matches: () => false };
+  const ownerDocument = { activeElement: editor };
+  const focusCalls: string[] = [];
+  const handles = ['sidebar', 'helper'].map((panel) => ({
+    ownerDocument,
+    focus(options: FocusOptions) {
+      assert.deepEqual(options, { preventScroll: true });
+      focusCalls.push(panel);
+    },
+  }) as unknown as HTMLElement);
+
+  for (const handle of handles) focusResizeHandle(handle);
+  assert.deepEqual(focusCalls, []);
+  ownerDocument.activeElement = outside;
+  for (const handle of handles) focusResizeHandle(handle);
+  assert.deepEqual(focusCalls, ['sidebar', 'helper']);
+});
+
 test('the shell draws the navigation, one header line, the job tabs, the helper slot and the footer', async () => {
   const { AppShell } = await load<ShellModule>('/src/shell/AppShell.tsx');
   const status = await load<StatusModule>('/src/shell/status.ts');
