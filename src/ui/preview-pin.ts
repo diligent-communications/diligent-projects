@@ -4,7 +4,7 @@
  * Each visit waits until the saved-copy read has settled. The record on screen could be older than the saved
  * revision, such as after an agent's write, and pinning it would also displace the read.
  */
-import { readEstimateSnapshot, sameJobSnapshot, type LocalRecord } from '../jobs/revision.ts';
+import { readEstimateSnapshot, sameJobSnapshot, type LocalRecord, type PinnedPreview } from '../jobs/revision.ts';
 import { canPinPreview, pinFetchedRevision, type Packet } from '../jobs/packet.ts';
 import { callDrawsOperation } from '../draws/http-transport.ts';
 import { readPreviewPacket, readPreviewSnapshot } from './preview-read.ts';
@@ -16,10 +16,11 @@ export function previewPacketDigest(packet: Packet | null | undefined) {
   return (packet as (Packet & { digest?: string }) | null | undefined)?.digest ?? null;
 }
 
-/** Undefined leaves the digest unknown offline or for legacy acceptances. Null requires a working packet. */
-export function previewPacketMatches(packet: Packet | null | undefined, digest: string | null | undefined, legacyAccepted = false) {
-  if (legacyAccepted && packet?.datedSchedule !== undefined) return false;
-  if (digest === null) return packet?.schema === 'estimate-packet/v2' && previewPacketDigest(packet) === null;
+/** A legacy accepted packet can also be digestless. Use the read that supplied the pin to tell them apart. */
+export function previewPinMatches(pin: PinnedPreview | null | undefined, digest: string | null | undefined, legacyAccepted = false) {
+  const packet = pin?.packet;
+  if (legacyAccepted) return pin?.source === 'revision' && packet?.datedSchedule === undefined;
+  if (digest === null) return pin?.source === 'working' && packet?.schema === 'estimate-packet/v2' && previewPacketDigest(packet) === null;
   return digest === undefined || previewPacketDigest(packet) === digest;
 }
 
@@ -34,7 +35,7 @@ export function previewPinStep(
     unsavedEdit || !record.stored || record.browserSaveError || record.saveState !== 'synced') return 'wait';
   const pinned = record.pinnedPreview;
   if ((pinned?.packet.schema === 'estimate-packet/v1' || pinned?.packet.schema === 'estimate-packet/v2')
-    && pinned.revision === revision && previewPacketMatches(pinned.packet, digest, legacyAccepted)
+    && pinned.revision === revision && previewPinMatches(pinned, digest, legacyAccepted)
     && (!isWorkingRevision || sameJobSnapshot(pinned.snapshot, record.snapshot))) return 'shown';
   return 'pin';
 }
@@ -63,5 +64,5 @@ export async function fetchPreviewPin(
   ]);
   if (!isCurrent()) return { kind: 'moved' };
   if (!packet || !snapshot) return { kind: 'unavailable' };
-  return { kind: 'ready', record: pinFetchedRevision(record, readEstimateSnapshot(snapshot), packet) };
+  return { kind: 'ready', record: pinFetchedRevision(record, readEstimateSnapshot(snapshot), packet, working ? 'working' : 'revision') };
 }

@@ -13,7 +13,7 @@ import { buildPacket, pinSavedRevision, previewStatusText, type Packet } from '.
 import { recordAfterApiRefresh } from '../jobs/reconcile.ts';
 import { adoptOrConflict, readEstimateSnapshot, snapshotDifferences, type JobSnapshot, type LocalRecord } from '../jobs/revision.ts';
 import { refreshFromApi, resetSyncForTests, useJobStorage } from '../jobs/sync.ts';
-import { fetchPreviewPin, previewPinStep } from './preview-pin.ts';
+import { fetchPreviewPin, previewPinMatches, previewPinStep } from './preview-pin.ts';
 
 const template = freezeTemplate(JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate);
 const jobId = 'SYN-PREVIEW-LOAD';
@@ -98,8 +98,37 @@ test('a dated working Preview pin cannot stand in for a pre-freeze acceptance at
     return packetAnswer(historical);
   });
   assert.equal(frozen.kind, 'ready');
+  assert.equal(previewPinMatches(cached.record.pinnedPreview, undefined, true), false, 'relock hides the working paper while the history read is pending');
+  assert.equal(previewPinMatches(frozen.record.pinnedPreview, undefined, true), true);
   assert.equal(previewPinStep(frozen.record, false, true, 4, undefined, true), 'shown');
   assert.equal(previewPinStep(cached.record, false, true, 4), 'shown', 'offline keeps the existing pin');
+});
+
+test('unlocking at the same revision waits for working paper even when the accepted pin has no digest', async () => {
+  const record = saved(4, 10);
+  const historical = buildPacket(record.snapshot, 4, template);
+  const accepted = await fetchPreviewPin(record, 4, () => true, async () => packetAnswer(historical));
+  assert.equal(accepted.kind, 'ready');
+  const afterReload = normalizeRecord(accepted.record);
+  const unclassified = pinSavedRevision(record, template).pinnedPreview;
+  assert.equal(previewPinMatches(afterReload.pinnedPreview, undefined, true), true);
+  assert.equal(previewPinMatches(unclassified, undefined, true), false);
+  assert.equal(previewPinMatches(unclassified, null), false);
+  assert.equal(previewPinMatches(unclassified, undefined), true, 'the offline view can still show an older pin');
+  assert.equal(previewPinStep(afterReload, false, true, 4, null), 'pin');
+
+  let reply!: (response: Response) => void;
+  const waiting = new Promise<Response>((resolve) => { reply = resolve; });
+  const read = fetchPreviewPin(afterReload, 4, () => true, async () => waiting, true);
+  assert.equal(previewPinMatches(afterReload.pinnedPreview, null), false, 'pending read does not expose accepted paper to Preview or Print');
+  reply(new Response('{}', { status: 503 }));
+  assert.deepEqual(await read, { kind: 'unavailable' });
+  assert.equal(previewPinMatches(afterReload.pinnedPreview, null), false, 'failed read still cannot expose accepted paper');
+
+  const working = await fetchPreviewPin(afterReload, 4, () => true, async () => packetAnswer(historical), true);
+  assert.equal(working.kind, 'ready');
+  assert.equal(previewPinMatches(normalizeRecord(working.record).pinnedPreview, null), true, 'a successful working read can show even the same packet bytes');
+  assert.equal(previewPinMatches(working.record.pinnedPreview, undefined, true), false, 'relocking requires the historical paper even without dated tasks');
 });
 
 test('a load refresh that finds nothing newer leaves the stored pin as it is', () => {
@@ -168,7 +197,7 @@ test('a pin from before the packet was versioned refreshes online and remains av
 
   const result = await fetchPreviewPin(old, 4, () => true, async () => packetAnswer(pin.packet));
   assert.equal(result.kind, 'ready');
-  assert.deepEqual(result.record.pinnedPreview, pin);
+  assert.deepEqual(result.record.pinnedPreview, { ...pin, source: 'revision' });
   assert.equal(previewPinStep(result.record, false, true), 'shown');
 });
 
@@ -221,7 +250,7 @@ test('an accepted revision behind the current job pins its own saved snapshot an
   assert.equal(result.kind, 'ready');
   assert.equal(result.record.baseRevision, 5, 'pinning an older accepted packet does not replace the working revision');
   assert.deepEqual(result.record.snapshot, working.snapshot);
-  assert.deepEqual(result.record.pinnedPreview, { revision: 4, packet, snapshot: accepted });
+  assert.deepEqual(result.record.pinnedPreview, { revision: 4, packet, snapshot: accepted, source: 'revision' });
   assert.equal(previewPinStep(result.record, false, true, 4), 'shown');
   assert.equal(previewPinStep(result.record, false, true), 'pin', 'unlock can pin the working revision again');
 });

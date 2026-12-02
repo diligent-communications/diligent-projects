@@ -6,7 +6,7 @@ import { sameJobSnapshot, type LocalRecord } from '../jobs/revision';
 import { ViewHead } from '../shell/AppShell';
 import { ContractBar } from './ContractBar';
 import { PacketPreview, type PacketView } from './PacketPreview';
-import { fetchPreviewPin, previewPacketDigest, previewPacketMatches, previewPinStep } from './preview-pin';
+import { fetchPreviewPin, previewPacketDigest, previewPinMatches, previewPinStep } from './preview-pin';
 import type { RecordDraft } from './record-signed-state';
 
 type PreviewProps = {
@@ -55,7 +55,7 @@ export function PreviewScreen({
   const working = lock?.locked === false;
   const expectedDigest = working ? null : previewPacketDigest(lock?.packet) ?? undefined;
   const legacyAccepted = lock?.locked === true && !!lock.packet && expectedDigest === undefined;
-  const wrongPacket = (!!lock?.locked && pinned?.revision !== revision) || !previewPacketMatches(pinned?.packet, expectedDigest, legacyAccepted);
+  const wrongPacket = (!!lock?.locked && pinned?.revision !== revision) || !previewPinMatches(pinned, expectedDigest, legacyAccepted);
   const checked = attempt?.key === currentVisit?.key && attempt?.revision === revision;
   useEffect(() => {
     if (!currentVisit || checked || revision === null) return;
@@ -66,8 +66,8 @@ export function PreviewScreen({
     const stillCurrent = () => live && isCurrent(record);
     void fetchPreviewPin(record, revision, stillCurrent, undefined, working).then((result) => {
       if (!stillCurrent() || result.kind === 'moved') return;
-      const packet = result.kind === 'ready' ? result.record.pinnedPreview?.packet : null;
-      const failed = !packet || !previewPacketMatches(packet, expectedDigest, legacyAccepted);
+      const pin = result.kind === 'ready' ? result.record.pinnedPreview : null;
+      const failed = !pin || !previewPinMatches(pin, expectedDigest, legacyAccepted);
       setAttempt({ key: currentVisit.key, revision, failed });
       if (!failed && result.kind === 'ready') onPin(result.record);
     });

@@ -107,6 +107,7 @@ export type PinnedPreview = {
   revision: number;
   snapshot: JobSnapshot;
   packet: Packet;
+  source?: 'working' | 'revision';
 };
 
 export type LocalRecord = {

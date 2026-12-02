@@ -6,7 +6,7 @@ import { estimateRows, estimateTotalLabel, formatCents, formatQuantity, groupedE
 import { proposalContent, type ProposalCostRow, type ProposalRow } from '../estimate/proposal.ts';
 import { findScheduleTemplate, type ScheduleTemplate } from '../schedule/templates.ts';
 import type { IsoDate, ScheduleDocument } from '../schedule/model.ts';
-import { canonicalJson, type JobDocument, type JobSnapshot, type LocalRecord } from './revision.ts';
+import { canonicalJson, type JobDocument, type JobSnapshot, type LocalRecord, type PinnedPreview } from './revision.ts';
 
 export type PacketLine = {
   id: string;
@@ -312,11 +312,13 @@ export function pinSavedRevision(record: LocalRecord, template: EstimateTemplate
 }
 
 /** Store the local API's packet alongside the exact saved snapshot it describes. */
-export function pinFetchedRevision(record: LocalRecord, snapshot: JobSnapshot, packet: Packet): LocalRecord {
+export function pinFetchedRevision(
+  record: LocalRecord, snapshot: JobSnapshot, packet: Packet, source: NonNullable<PinnedPreview['source']>,
+): LocalRecord {
   return {
     ...record,
     localRevision: record.localRevision + 1,
-    pinnedPreview: structuredClone({ revision: packet.revision, snapshot, packet }),
+    pinnedPreview: structuredClone({ revision: packet.revision, snapshot, packet, source }),
   };
 }
 
