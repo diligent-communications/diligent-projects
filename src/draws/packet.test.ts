@@ -67,6 +67,45 @@ test('split categories group under one heading in Draw-screen order; duplicate l
   assert.notEqual(finishes[0]?.lineId, finishes[1]?.lineId);
 });
 
+test('v2 fingerprints cover item facts and category codes; the stored pre-item v2 fixture still verifies', () => {
+  const older: DrawPacketSnapshot = JSON.parse(readFileSync(new URL('../../checks/fixtures/draw-packet-before-items.json', import.meta.url), 'utf8'));
+  assert.equal(older.schema, 'draw-packet/v2');
+  assert.ok(verifyPacket(older));
+  assert.deepEqual(older.groups.map(({ heading, lines }) => [heading, lines.map(({ label }) => label)]), [
+    ['Rough carpentry', ['Materials']], ['Flooring', ['Carpet', 'Exterior doors']],
+  ]);
+  assert.ok(older.groups.every((group) => !('code' in group) && group.lines.every((line) => !('itemId' in line))));
+
+  const book = syntheticDrawBook();
+  book.categories[0]!.code = '0100';
+  const fixedItem = { itemId: 'footing', itemCode: '0110', itemName: 'Footings' };
+  const costPlusItem = { itemId: 'wall-work', itemCode: '', itemName: 'Wall work' };
+  Object.assign(book.lines[0]!, fixedItem);
+  Object.assign(book.lines[1]!, costPlusItem, { pricing: 'cost_plus' });
+  const issued = run(book,
+    { type: 'create_draft', drawId: 'd1' },
+    { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 },
+    { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-foundation', currentCents: 100 },
+    { type: 'issue_draw', drawId: 'd1' },
+  );
+  const packet = reprintPacket(issued, 'd1');
+  assert.equal(packet.schema, older.schema);
+  assert.ok(verifyPacket(packet));
+  const group = packet.groups[0]!;
+  assert.equal(group.heading, 'Site work', 'printed category heading still has no code');
+  assert.equal(group.code, '0100');
+  const { itemId, itemCode, itemName } = group.lines[0]!;
+  assert.deepEqual({ itemId, itemCode, itemName }, fixedItem);
+  assert.equal(packet.schema, 'draw-packet/v2');
+  assert.ok(packet.costPlus?.some((row) => row.itemId === costPlusItem.itemId && row.itemName === costPlusItem.itemName && row.itemCode === ''));
+  const changedCode = structuredClone(packet);
+  changedCode.groups[0]!.code = '0999';
+  assert.equal(verifyPacket(changedCode), false);
+  const changedItem = structuredClone(packet);
+  changedItem.groups[0]!.lines[0]!.itemName = 'Edited later';
+  assert.equal(verifyPacket(changedItem), false);
+});
+
 test('an issued Draw reprints unchanged after later charges, row renames and edits', () => {
   let book = run(
     syntheticDrawBook(),
