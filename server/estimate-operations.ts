@@ -12,7 +12,6 @@ import {
   deriveDraft,
   estimateRows,
   estimateTotalLabel,
-  summarizeEstimate,
   formatCents,
   hasEstimateItems,
   isEstimateTaxRate,
@@ -92,7 +91,7 @@ import {
   type Workflow,
 } from './catalog.ts';
 import { hashBytes, isDocumentId, isStorageId, maxDocumentIdLength, type ApplyResult, type JobStore, type StagedDocument } from './job-store.ts';
-import { checkEstimateLock, estimateLockState, requireEstimateUnlocked } from './estimate-lock.ts';
+import { checkEstimateGrouping, checkEstimateLock, estimateLockState, requireEstimateUnlocked } from './estimate-lock.ts';
 import { readAcceptedEstimatePacket } from './draws-operations.ts';
 import { drawsStoreFor } from './draws-store.ts';
 import { billingStoreFor } from './billing-store.ts';
@@ -147,6 +146,8 @@ const estimateRefusals: Record<string, number> = {
   estimate_exists: 409,
   estimate_not_started: 409,
   estimate_locked: 409,
+  grouped_item_billed: 409,
+  grouped_item_cost_plus: 409,
   accepted_revision_unavailable: 409,
   packet_digest_mismatch: 422,
   details_required: 409,
@@ -204,7 +205,7 @@ function estimateListsProblem(draft: Record<string, unknown>, lines: unknown[]):
     ['item', draft.items, 500],
   ] as const) {
     const key = kind === 'category' ? 'categoryId' : 'itemId';
-    const allowed = kind === 'category' ? ['categoryId', 'code', 'name'] : ['itemId', 'categoryId', 'code', 'name'];
+    const allowed = kind === 'category' ? ['categoryId', 'code', 'name'] : ['itemId', 'categoryId', 'code', 'name', 'grouped'];
     for (const [index, entry] of entries.entries()) {
       const id: unknown = isRecord(entry) ? entry[key] : undefined;
       if (!isRecord(entry) || !validId(id)) return `${kind} at entry ${index + 1} needs a valid ${key}`;
@@ -218,6 +219,7 @@ function estimateListsProblem(draft: Record<string, unknown>, lines: unknown[]):
         if (categoryIds.has(id)) return `category ${id} is listed twice`;
         categoryIds.add(id);
       } else {
+        if (Object.hasOwn(entry, 'grouped') && typeof entry.grouped !== 'boolean') return `item ${id} grouped must be a boolean`;
         if (itemCategories.has(id)) return `item ${id} is listed twice`;
         if (typeof entry.categoryId !== 'string' || !categoryIds.has(entry.categoryId)) return `item ${id} needs a saved category`;
         itemCategories.set(id, entry.categoryId);
@@ -412,7 +414,10 @@ export function checkSnapshotTransition(
     const items = next.draft.items.map((item) => ({ ...item, name: priorNames.get(item.itemId) ?? item.name }));
     next = { ...next, draft: { ...next.draft, items } };
   }
-  if (previous) checkEstimateLock(store, previous, next);
+  if (previous) {
+    checkEstimateLock(store, previous, next);
+    checkEstimateGrouping(store, previous, next);
+  }
   if (next.draft) {
     try {
       assertEstimateAmounts(next.draft);
@@ -667,6 +672,7 @@ function revisionedWrite(
         return estimateError(error);
       }
       checkEstimateLock(context.store, current, next);
+      checkEstimateGrouping(context.store, current, next);
       const upgraded = upgradeForSave(next, current);
       checkSnapshotSize(upgraded);
       return upgraded;
@@ -719,7 +725,7 @@ function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revisio
       ...item, lineIds: [] as string[], overriddenCount: 0, taxableLineCount: 0,
     }];
   }));
-  const projections = new Map(rows.flatMap((row) => row.kind === 'line' ? [[row.lineId, row.projection] as const] : []));
+  const lineRows = new Map(rows.flatMap((row) => row.kind === 'line' ? [[row.lineId, row] as const] : []));
   for (const line of draft.lines) {
     const item = items.get(line.itemId)!;
     item.lineIds.push(line.lineId);
@@ -727,7 +733,7 @@ function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revisio
     if (line.link === 'overridden') item.overriddenCount += 1;
   }
   function groupAmounts(lineIds: string[], isItem: boolean) {
-    const { amounts, incompleteCount } = summarizeEstimate(lineIds.map((lineId) => projections.get(lineId)!));
+    const { amounts, incompleteCount } = estimateTotalLabel(lineIds.map((lineId) => lineRows.get(lineId)!));
     const { afterMarkupCents, taxCents, totalCents } = amounts;
     const costCents = isItem && incompleteCount > 0 ? null : amounts.costCents;
     const chargeCents = costCents === null ? null : afterMarkupCents;
@@ -748,11 +754,12 @@ function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revisio
     categories: [...categories.values()].map((category) => ({
       ...category, ...groupAmounts(category.itemIds.flatMap((itemId) => items.get(itemId)!.lineIds), false),
     })),
-    items: [...items.values()].map((item) => ({ ...item, ...groupAmounts(item.lineIds, true) })),
+    items: [...items.values()].map((item) => ({ ...item, grouped: item.grouped ?? false, ...groupAmounts(item.lineIds, true) })),
     rows: rows.map((row) => row.kind === 'category'
       ? row
       : {
-          ...row,
+          kind: row.kind, lineId: row.lineId, categoryId: row.categoryId, name: row.name, unit: row.unit, note: row.note,
+          unitCostCents: row.unitCostCents, markupBps: row.markupBps, markupSource: row.markupSource, taxable: row.taxable, projection: row.projection,
           quantityThousandths: row.projection.quantityThousandths,
           helper: row.projection.link === 'overridden' ? 'disconnected' : 'connected',
           calculation: calculationText(row),
@@ -791,7 +798,13 @@ function estimateEdit({ name, title, description, fields, required, change, dest
     run(context, input) {
       return revisionedWrite(context, operation, input, (current) => {
         const draft = requireDraft(current);
-        if (!rename) requireEstimateUnlocked(context.store, current.jobId);
+        if (!rename) {
+          const grouping = name === 'put_item' && input.grouped === true
+            ? draft.items.find((item) => item.itemId === input.itemId)
+              ?? { itemId: input.itemId as string, name: input.name as string | undefined ?? String(input.itemId) }
+            : undefined;
+          requireEstimateUnlocked(context.store, current.jobId, grouping);
+        }
         return { ...current, draft: change(draft, input) };
       });
     },
@@ -856,9 +869,10 @@ const estimateEdits: OperationDefinition[] = [
   }),
   estimateEdit({
     name: 'put_item', title: 'Add or edit an estimate item',
-    description: 'Add an item at the end of its category, or edit its code and name. A new item needs a category and name.',
-    app: 'Estimate sheet: New item and item Code; Helper: Code',
-    fields: { itemId: itemIdField, categoryId: categoryIdField, code: costCodeField, name: entryNameField },
+    description: 'Add an item, or edit its code, name or Grouped choice. A new item needs a category and name. Grouped items are billed as one row on fixed-price jobs.',
+    app: 'Estimate sheet: New item and item Code; Helper: Code and Grouped',
+    fields: { itemId: itemIdField, categoryId: categoryIdField, code: costCodeField, name: entryNameField,
+      grouped: { type: 'boolean', description: 'Bill as one item row. Defaults to false for new items. Omit to preserve the current choice.' } },
     required: ['itemId'],
     change: (draft, input) => putItem(draft, input as Parameters<typeof putItem>[1]),
   }),

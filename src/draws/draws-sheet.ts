@@ -3,7 +3,7 @@
  * reads the book and the frozen packets for the rest of the figures.
  */
 import type { SheetColumn } from '../grid/layout.ts';
-import type { DrawHelperRow, ProfitStatus } from './engine.ts';
+import { attributedDrawLine, type DrawHelperRow, type ProfitStatus } from './engine.ts';
 import { ownValue, type DrawInvoiceFact } from './client.ts';
 import { checkedSum, type ChangeOrder, type ContingencyRow, type Draw, type DrawBook } from './model.ts';
 import { groupLinesForPacket } from './packet.ts';
@@ -159,7 +159,7 @@ export function drawSheetRows(book: DrawBook, lines: readonly DrawHelperRow[], d
   const charges = sheetContingencyCharges(draws).map(({ drawId, row }) => ({
     row: {
       kind: 'contingency', key: contingencyKey(row.rowId), className: 'draws-contingency-row', drawId, row,
-      lineLabel: row.attributedLineId ? bookLines.get(row.attributedLineId)?.label ?? null : null,
+      lineLabel: row.attributedLineId ? attributedDrawLine(book, row.attributedLineId)?.label ?? null : null,
     } satisfies AttributableRow,
     parentId: row.attributedLineId,
   }));
@@ -167,7 +167,7 @@ export function drawSheetRows(book: DrawBook, lines: readonly DrawHelperRow[], d
   const children = new Map<string, AttributableRow[]>();
   for (const { row, parentId } of [...orderRows, ...charges]) {
     if (!parentId) continue;
-    const parent = lineKey(parentId);
+    const parent = lineKey(attributedDrawLine(book, parentId)?.lineId ?? parentId);
     const siblings = children.get(parent);
     if (siblings) siblings.push(row);
     else children.set(parent, [row]);
@@ -191,7 +191,7 @@ export function drawSheetRows(book: DrawBook, lines: readonly DrawHelperRow[], d
     }
     for (const line of group.lines) {
       const item = bookLines.get(line.lineId);
-      if (!item?.itemId) {
+      if (!item?.itemId || item.group) {
         append(lineRow(line));
         continue;
       }

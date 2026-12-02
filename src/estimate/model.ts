@@ -68,7 +68,7 @@ export type DraftLine = LineFields & {
 type TaxableDraftLine = DraftLine & { taxable: boolean };
 
 export type EstimateCategory = { categoryId: string; code: string; name: string };
-export type EstimateItem = { itemId: string; categoryId: string; code: string; name: string };
+export type EstimateItem = { itemId: string; categoryId: string; code: string; name: string; grouped?: boolean };
 
 type DraftFields = {
   jobId: string;
@@ -136,6 +136,7 @@ export type LineTableRow = {
   markupSource: 'default' | 'line';
   taxable: boolean;
   projection: ProjectedLine;
+  groupedBilling?: EstimateAmounts | null;
 };
 
 export type EstimateTableRow = CategoryTableRow | LineTableRow;
@@ -330,8 +331,8 @@ export function removeCategory(draft: StructuredEstimate, categoryId: string): S
   return { ...draft, categories: draft.categories.filter((category) => category !== current) };
 }
 
-export function putItem(draft: StructuredEstimate, { itemId, categoryId, code, name }: {
-  itemId: string; categoryId?: string; code?: string; name?: string;
+export function putItem(draft: StructuredEstimate, { itemId, categoryId, code, name, grouped }: {
+  itemId: string; categoryId?: string; code?: string; name?: string; grouped?: boolean;
 }): StructuredEstimate {
   const current = draft.items.find((item) => item.itemId === itemId);
   const parentId = categoryId ?? current?.categoryId;
@@ -339,8 +340,10 @@ export function putItem(draft: StructuredEstimate, { itemId, categoryId, code, n
   if (current && parentId !== current.categoryId) throw new EstimateInputError('invalid_input:use move_item to change an item’s category');
   entry(draft.categories, 'categoryId', parentId, 'category');
   checkText('code', code, 20);
-  const next = { itemId, categoryId: parentId, code: code ?? current?.code ?? '', name: nameFor(name, current?.name, 500) };
-  return { ...draft, items: put(draft.items, current, next) };
+  const next: EstimateItem = { itemId, categoryId: parentId, code: code ?? current?.code ?? '', name: nameFor(name, current?.name, 500) };
+  if (grouped !== undefined || current?.grouped !== undefined) next.grouped = grouped ?? current?.grouped;
+  const updated = { ...draft, items: put(draft.items, current, next) };
+  return grouped === undefined ? updated : assertEstimateAmounts(updated);
 }
 
 export function moveItem(draft: StructuredEstimate, itemId: string, categoryId: string | undefined, beforeItemId: string | null): StructuredEstimate {
@@ -501,16 +504,22 @@ export function projectLine(line: DraftLine, defaultMarkupBps: number, taxRateBp
 }
 
 export function assertEstimateAmounts(draft: StructuredEstimate): StructuredEstimate {
+  const hasGroups = draft.items.some((item) => item.grouped);
   let total = 0;
+  let hasPrice = false;
   for (const line of draft.lines) {
     const projection = projectLine(line, draft.defaultMarkupBps, draft.taxRateBps);
     if (projection.chargeStatus === 'out_of_range') {
       throw new EstimateInputError('amount_out_of_range', `line ${line.lineId} amount is outside the range this estimate can store`);
     }
+    if (projection.chargeStatus === 'ready') hasPrice = true;
     total += projection.totalCents ?? 0;
-    if (!Number.isSafeInteger(total)) {
+    if (!hasGroups && !Number.isSafeInteger(total)) {
       throw new EstimateInputError('amount_out_of_range', 'estimate total with tax is outside the range this estimate can store');
     }
+  }
+  if (hasGroups && hasPrice && estimateTotalLabel(estimateRows(null, draft)).amounts.totalCents === null) {
+    throw new EstimateInputError('amount_out_of_range', 'estimate total with tax is outside the range this estimate can store');
   }
   return draft;
 }
@@ -532,7 +541,7 @@ function lineRow(line: TaxableDraftLine, defaultMarkupBps: number, taxRateBps: n
 }
 
 /** Read the draft's own rows in category, item and line order. */
-export function estimateRows(_template: EstimateTemplate, draft: EstimateDraft): EstimateTableRow[] {
+export function estimateRows(_template: EstimateTemplate | null, draft: EstimateDraft): EstimateTableRow[] {
   const estimate = readEstimateDraft(draft);
   const linesByItem = new Map<string, TaxableDraftLine[]>();
   for (const line of estimate.lines) {
@@ -540,23 +549,25 @@ export function estimateRows(_template: EstimateTemplate, draft: EstimateDraft):
     if (lines) lines.push(line);
     else linesByItem.set(line.itemId, [line]);
   }
-  const linesByCategory = new Map<string, TaxableDraftLine[]>();
+  const linesByCategory = new Map<string, LineTableRow[]>();
   for (const item of estimate.items) {
     const lines = linesByItem.get(item.itemId);
     if (!lines) continue;
-    const categoryLines = linesByCategory.get(item.categoryId);
-    if (categoryLines) {
-      for (const line of lines) categoryLines.push(line);
-    } else {
-      linesByCategory.set(item.categoryId, lines);
-    }
+    const categoryLines = linesByCategory.get(item.categoryId) ?? [];
+    const billing = item.grouped ? groupedEstimateAmounts(estimate, lines) : undefined;
+    lines.forEach((line, index) => {
+      const row = lineRow(line, estimate.defaultMarkupBps, estimate.taxRateBps);
+      if (billing !== undefined) row.groupedBilling = index === 0 ? billing : null;
+      categoryLines.push(row);
+    });
+    linesByCategory.set(item.categoryId, categoryLines);
   }
   const rows: EstimateTableRow[] = [];
   for (const { categoryId, name } of estimate.categories) {
     const lines = linesByCategory.get(categoryId);
     if (!lines) continue;
     rows.push({ kind: 'category', categoryId, name });
-    for (const line of lines) rows.push(lineRow(line, estimate.defaultMarkupBps, estimate.taxRateBps));
+    for (const line of lines) rows.push(line);
   }
   return rows;
 }
@@ -568,28 +579,61 @@ export type EstimateAmounts = {
   totalCents: number | null;
 };
 
-export function summarizeEstimate(lines: Iterable<ProjectedLine>) {
-  let amounts: EstimateAmounts = { costCents: null, afterMarkupCents: null, taxCents: null, totalCents: null };
-  let incompleteCount = 0;
+/** Exact grouped prices use thousandths of a unit and two basis-point factors.
+ * Round P, G and T only at the group boundary. Its internal cost uses the existing My cost figures.
+ */
+export function groupedEstimateAmounts(draft: StructuredEstimate, lines: readonly DraftLine[]) {
+  const basis = 10000n;
+  const priceScale = 1000n * basis;
+  const grossScale = priceScale * basis;
+  const taxableFactor = basis + BigInt(draft.taxRateBps ?? 0);
+  let exactPrice = 0n;
+  let exactTaxablePrice = 0n;
+  let costCents: number | null = null;
   for (const line of lines) {
-    const { usedCostCents, chargeBeforeTaxCents, taxCents, totalCents } = line;
-    if (usedCostCents === null || chargeBeforeTaxCents === null || taxCents === null || totalCents === null) {
-      incompleteCount += 1;
-      continue;
-    }
+    const projection = projectLine(line, draft.defaultMarkupBps, draft.taxRateBps);
+    if (projection.usedCostCents === null) continue;
+    const price = line.link === 'overridden'
+      ? BigInt(line.manualCostCents!) * priceScale
+      : BigInt(line.quantityThousandths!) * BigInt(line.unitCostCents!) * (basis + BigInt(effectiveMarkup(line, draft.defaultMarkupBps)));
+    exactPrice += price;
+    if (line.taxable !== false) exactTaxablePrice += price;
+    costCents = (costCents ?? 0) + projection.usedCostCents;
+  }
+  if (costCents === null) return { costCents, afterMarkupCents: null, taxCents: null, totalCents: null, taxableGrossCents: null };
+  const round = (numerator: bigint, denominator: bigint) => Number(
+    (numerator + (numerator < 0n ? -denominator : denominator) / 2n) / denominator,
+  );
+  const afterMarkupCents = round(exactPrice, priceScale);
+  const totalCents = round((exactPrice - exactTaxablePrice) * basis + exactTaxablePrice * taxableFactor, grossScale);
+  const taxableGrossCents = round(exactTaxablePrice * taxableFactor, grossScale);
+  return { costCents, afterMarkupCents, taxCents: totalCents - afterMarkupCents, totalCents, taxableGrossCents };
+}
+
+function sumEstimateAmounts(entries: Iterable<EstimateAmounts>) {
+  let amounts: EstimateAmounts = { costCents: null, afterMarkupCents: null, taxCents: null, totalCents: null };
+  for (const { costCents, afterMarkupCents, taxCents, totalCents } of entries) {
+    if (costCents === null || afterMarkupCents === null || taxCents === null || totalCents === null) continue;
     amounts = {
-      costCents: (amounts.costCents ?? 0) + usedCostCents,
-      afterMarkupCents: (amounts.afterMarkupCents ?? 0) + chargeBeforeTaxCents,
+      costCents: (amounts.costCents ?? 0) + costCents,
+      afterMarkupCents: (amounts.afterMarkupCents ?? 0) + afterMarkupCents,
       taxCents: (amounts.taxCents ?? 0) + taxCents,
       totalCents: (amounts.totalCents ?? 0) + totalCents,
     };
   }
   if (amounts.totalCents !== null && !Number.isSafeInteger(amounts.totalCents)) amounts.totalCents = null;
-  return { amounts, incompleteCount };
+  return amounts;
 }
 
 export function estimateTotalLabel(rows: readonly EstimateTableRow[]) {
-  const { amounts, incompleteCount } = summarizeEstimate(rows.flatMap((row) => row.kind === 'line' ? [row.projection] : []));
+  let incompleteCount = 0;
+  const amounts = sumEstimateAmounts(rows.flatMap((row) => {
+    if (row.kind !== 'line') return [];
+    const { usedCostCents: costCents, chargeBeforeTaxCents: afterMarkupCents, taxCents, totalCents } = row.projection;
+    if (totalCents === null) incompleteCount += 1;
+    if (row.groupedBilling === null) return [];
+    return [row.groupedBilling ?? { costCents, afterMarkupCents, taxCents, totalCents }];
+  }));
   const noun = incompleteCount === 1 ? 'line' : 'lines';
   return {
     cents: amounts.totalCents,

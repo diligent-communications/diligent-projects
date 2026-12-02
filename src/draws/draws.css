@@ -539,3 +539,4 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+.draw-estimate-breakdown dt { overflow-wrap: anywhere; }

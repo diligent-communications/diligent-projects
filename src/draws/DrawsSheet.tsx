@@ -490,7 +490,7 @@ function LineItemCell({ row, rowKey, drawId, locked, indented, apply, open }: Li
     : amountState != null || percent.state != null || note.state != null || row.percentCompleteStale ? 'pending' : 'saved';
   return (
     <div className={`cell cell-main${indented ? ' cell-indent' : ''}`} data-line-id={row.lineId}>
-      <button type="button" className="row-title row-open" onClick={() => open(rowKey)}>{row.label}</button>
+      <button type="button" className="row-title row-open" onClick={() => open(rowKey)}>{row.group && row.costCode ? `${row.costCode} — ` : ''}{row.label}</button>
       <span className="row-narrow">
         {flag === 'saved' ? <StatusWord row={row} /> : <span className="cell-flag" data-cell-state={flag}><StatusWord row={row} /></span>}
         {row.done ? ' · Closed' : ''}

@@ -67,7 +67,8 @@ export function DrawHelperPanel({ row, locked, busy = false, lineFields, lineNot
         </div>
         <div>
           <dt>Tax</dt>
-          <dd>{row.taxable == null ? 'Not chosen' : row.taxable ? 'Taxable' : 'Not taxable'}</dd>
+          <dd>{row.group && row.group.taxableGrossCents > 0 && row.group.taxableGrossCents < row.approvedCents
+            ? 'Mixed' : row.taxable == null ? 'Not chosen' : row.taxable ? 'Taxable' : 'Not taxable'}</dd>
         </div>
         {row.done || (changeOrder && suggestion == null) ? null : (
           <>
@@ -84,6 +85,12 @@ export function DrawHelperPanel({ row, locked, busy = false, lineFields, lineNot
           </>
         )}
       </dl>
+      {row.group ? <>
+        <h3>Estimate breakdown</h3>
+        <dl className="helper-rows draw-estimate-breakdown">
+          {row.group.children.map((child) => <div key={child.lineId}><dt>{child.name}</dt><dd><Money cents={child.costCents} /></dd></div>)}
+        </dl>
+      </> : null}
       {lineNote ? <div className="helper-fields">{lineNote}</div> : null}
       {!locked && suggestion != null ? (
         <div className="helper-actions">
