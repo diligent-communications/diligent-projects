@@ -1,5 +1,4 @@
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { parse, type Declaration } from 'postcss';
 
 const src = new URL('../src/', import.meta.url);
 const baseline = new URL('./fixtures/theme-colours.before.json', import.meta.url);
@@ -16,37 +15,62 @@ function stylesheets(dir = src, prefix = ''): string[] {
   });
 }
 
-interface Entry {
-  file: string;
+interface Declaration {
   context: string[];
   selector: string;
   property: string;
   value: string;
 }
 
-function entries(file: string): Entry[] {
-  const declarations: Entry[] = [];
-  parse(readFileSync(new URL(file, src), 'utf8'), { from: file }).walkDecls((declaration: Declaration) => {
-    const context: string[] = [];
-    let selector = '';
-    for (let parent = declaration.parent; parent && parent.type !== 'root'; parent = parent.parent) {
-      if (parent.type === 'atrule') context.unshift(`@${parent.name} ${parent.params}`);
-      if (parent.type === 'rule') selector = parent.selector.replace(/\s+/g, ' ');
+/** Read declarations in the checked-in stylesheets, keeping each enclosing at-rule and selector. */
+export function cssDeclarations(css: string): Declaration[] {
+  const declarations: Declaration[] = [];
+  const scopes: string[] = [];
+  const source = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  let depth = 0;
+  let start = 0;
+  for (const token of source.matchAll(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[()[\]{};]/g)) {
+    const symbol = token[0];
+    if (symbol === '(' || symbol === '[') depth++;
+    if (symbol === ')' || symbol === ']') depth--;
+    if (depth || !['{', '}', ';'].includes(symbol)) continue;
+    const chunk = source.slice(start, token.index).trim();
+    start = token.index + 1;
+    if (symbol === '{') {
+      scopes.push(chunk);
+      continue;
     }
-    declarations.push({ file, context, selector, property: declaration.prop, value: declaration.value });
-  });
+    const declaration = /^([\w-]+)\s*:\s*([\s\S]+)$/.exec(chunk);
+    const selector = scopes.find((scope) => !scope.startsWith('@'));
+    if (declaration && selector) {
+      declarations.push({
+        context: scopes.filter((scope) => scope.startsWith('@')),
+        selector: selector.replace(/\s+/g, ' '),
+        property: declaration[1]!,
+        value: declaration[2]!.replace(/\s*!important$/i, ''),
+      });
+    }
+    if (symbol === '}') scopes.pop();
+  }
   return declarations;
 }
 
-function rootValues(files: Map<string, Entry[]>, dark: boolean, print: boolean): Map<string, string> {
+type Entry = Declaration & { file: string };
+const systemDark = ':root:where(:not([data-mode="light"]))';
+const forcedDark = ':root:where([data-mode="dark"])';
+
+function rootValues(files: Map<string, Entry[]>, dark: boolean, print: boolean, forced: boolean): Map<string, string> {
   const root = new Map<string, string>();
   const main = readFileSync(new URL('main.tsx', src), 'utf8');
   // Conditional layout rules do not define the root colour palette. Match the import order of the shell.
   for (const [, file] of main.matchAll(/^import '\.\/([^']+\.css)';$/gm)) {
     for (const entry of files.get(file!) ?? []) {
-      if (entry.selector !== ':root' || !entry.property.startsWith('--')) continue;
+      if (!entry.property.startsWith('--')) continue;
+      if (entry.selector === forcedDark && (!forced || !dark)) continue;
+      if (entry.selector === systemDark && forced) continue;
+      if (![':root', forcedDark, systemDark].includes(entry.selector)) continue;
       const active = entry.context.every((condition) => {
-        if (condition === `@media ${darkMedia}`) return dark;
+        if (condition === `@media ${darkMedia}`) return forced && entry.file !== 'theme/theme.css' ? !dark : dark;
         if (condition === '@media print') return print;
         return condition === '@media screen' && !print;
       });
@@ -57,6 +81,12 @@ function rootValues(files: Map<string, Entry[]>, dark: boolean, print: boolean):
 }
 
 function resolve(value: string, root: Map<string, string>, chain: string[] = []): string {
+  const fallback = /^var\((--theme-[\w-]+),\s*([\s\S]+)\)$/.exec(value);
+  if (fallback) {
+    const preferred = root.get(fallback[1]!);
+    if (preferred !== undefined) return resolve(preferred, root, [...chain, fallback[1]!]);
+    return resolve(fallback[2]!, root, chain);
+  }
   return value.replace(variable, (reference, name: string) => {
     const next = root.get(name);
     if (next === undefined) return reference; // Selector-local colours get their own snapshot entries.
@@ -71,11 +101,13 @@ function resolvedColours(value: string): string {
     (_, rgb: string, alpha: string) => rgb + Number(alpha).toString(16).padStart(2, '0'));
 }
 
-export function colourSnapshot() {
-  const files = new Map(stylesheets().sort().map((file) => [file, entries(file)]));
+export function colourSnapshot(forced = false) {
+  const files = new Map(stylesheets().sort().map((file) => [
+    file, cssDeclarations(readFileSync(new URL(file, src), 'utf8')).map((entry): Entry => ({ file, ...entry })),
+  ]));
   const declarations = [...files.values()].flat();
-  const screenRoots = [rootValues(files, false, false), rootValues(files, true, false)];
-  const printRoots = [rootValues(files, false, true), rootValues(files, true, true)];
+  const screenRoots = [rootValues(files, false, false, forced), rootValues(files, true, false, forced)];
+  const printRoots = [rootValues(files, false, true, forced), rootValues(files, true, true, forced)];
   const colourNames = new Set(declarations.filter(({ value }) => colour.test(value)).map(({ property }) => property));
   // Recognize indirect uses of selector-local aliases, even though those aliases have no value on :root.
   let previousSize = 0;

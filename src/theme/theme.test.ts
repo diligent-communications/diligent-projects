@@ -3,13 +3,15 @@ import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { parse, type AtRule, type Rule } from 'postcss';
-import { colourSnapshot, readColourBaseline } from '../../checks/theme-colours.ts';
+import { colourSnapshot, cssDeclarations, readColourBaseline } from '../../checks/theme-colours.ts';
 import { themePrefix, themeSchema, themeValues } from './values.js';
 
 const src = new URL('../', import.meta.url);
 const read = (path: string) => readFileSync(new URL(path, src), 'utf8').replaceAll('\r\n', '\n');
 const dark = '(prefers-color-scheme: dark)';
+const systemDark = ':root:where(:not([data-mode="light"]))';
+const forcedLight = ':root:where([data-mode="light"])';
+const forcedDark = ':root:where([data-mode="dark"])';
 const primer = /--(?:(?:fg|bg|border)Color-|control-(?:transparent-)?bgColor-|overlay-backdrop-bgColor|shadow-floating-)[\w-]*/g;
 
 // Frozen schema 1 as specified in issue #95.
@@ -60,21 +62,16 @@ const primerEquivalents = {
   '--bgColor-done-muted': 'done-tint',
 };
 
-function rule(css: string, selector: string, media?: string): Rule {
-  const root = parse(css);
-  const frame = media === undefined ? root : root.nodes.find((node): node is AtRule =>
-    node.type === 'atrule' && node.name === 'media' && node.params === media);
-  const match = frame?.nodes?.find((node): node is Rule => node.type === 'rule' && node.selector === selector);
-  assert.ok(match, `Missing ${selector} in ${media ?? 'the default palette'}`);
-  return match;
-}
-
-function declarations(rule: Rule): [property: string, value: string][] {
-  return rule.nodes.flatMap((node) => node.type === 'decl' ? [[node.prop, node.value]] : []);
+function declarations(css: string, selector: string, media?: string): [property: string, value: string][] {
+  const entries = cssDeclarations(css).filter((entry) =>
+    entry.selector === selector.replace(/\s+/g, ' ') && entry.context.join(' ') === (media ? `@media ${media}` : ''));
+  assert.ok(entries.length, `Missing ${selector} in ${media ?? 'the default palette'}`);
+  return entries.map(({ property, value }) => [property, value]);
 }
 
 const themeCss = read('theme/theme.css');
-const valuesCss = (media?: string) => declarations(rule(themeCss, ':root', media)).filter(([name]) => name.startsWith(themePrefix));
+const palette = (selector: string, media?: string) => declarations(themeCss, selector, media).filter(([name]) => name.startsWith(themePrefix));
+const valuesCss = (media?: string) => media ? palette(systemDark, media) : palette(':root');
 
 test('theme schema 1 has the 60 ordered names and groups in both palettes', () => {
   assert.equal(themeSchema, 1);
@@ -89,20 +86,26 @@ test('theme schema 1 has the 60 ordered names and groups in both palettes', () =
     assert.deepEqual(values.map(([name]) => name), expectedProperties);
     for (const [, value] of values) assert.match(value, /^#[0-9a-f]{6}(?:[0-9a-f]{2})?$/);
   }
-  const all: string[] = [];
-  parse(themeCss).walkDecls(/^--theme-/, (entry) => { all.push(entry.prop); });
-  assert.deepEqual(all, [...expectedProperties, ...expectedProperties]);
-  for (const file of ['theme/theme.css', 'theme/values.js']) {
+  assert.deepEqual(palette(forcedDark), valuesCss(dark));
+  assert.deepEqual(cssDeclarations(themeCss).filter(({ property }) => property.startsWith(themePrefix)).map(({ property }) => property),
+    [...expectedProperties, ...expectedProperties, ...expectedProperties]);
+  for (const file of ['theme/theme.css', 'theme/values.js', 'theme/theme.js', '../public/theme/theme-boot.js']) {
     assert.doesNotMatch(read(file), /\bimport\b|\burl\s*\(/i);
   }
   assert.doesNotMatch(read('theme/values.js'), /#[0-9a-f]{3,8}\b|\b(?:rgb|hsl|color-mix)a?\(/i);
 });
 
+test('explicit modes hold against the device scheme and set the browser scheme', () => {
+  assert.deepEqual(declarations(themeCss, forcedLight), [['color-scheme', 'light']]);
+  assert.equal(new Map(declarations(themeCss, forcedDark)).get('color-scheme'), 'dark');
+  assert.equal(new Map(declarations(themeCss, systemDark, dark)).get('color-scheme'), 'dark');
+});
+
 test('both theme palettes retain the Primer defaults and the two reserved row colours', () => {
   for (const media of [undefined, dark]) {
     const originals = new Map([
-      ...declarations(rule(read('design/tokens.css'), ':root', media)),
-      ...declarations(rule(read('design/projects.css'), ':root', media)),
+      ...declarations(read('design/tokens.css'), ':root', media),
+      ...declarations(read('design/projects.css'), ':root', media),
     ]);
     const palette = new Map(valuesCss(media));
     for (const [original, names] of Object.entries(primerEquivalents)) {
@@ -119,9 +122,9 @@ test('the browser-ready shared files match their recorded LF byte counts and has
   const record = read('theme/SHARED.md');
   assert.match(record, /Theme schema: 1/);
   const files = [...record.matchAll(/^\| `([^\x60]+)` \| (\d+) \| `([0-9a-f]{64})` \|$/gm)];
-  assert.deepEqual(files.map(([, file]) => file), ['theme.css', 'values.js']);
+  assert.deepEqual(files.map(([, file]) => file), ['theme.css', 'values.js', 'theme.js', 'theme-boot.js']);
   for (const [, file, bytes, sha] of files) {
-    const value = read(`theme/${file}`);
+    const value = read(file === 'theme-boot.js' ? `../public/theme/${file}` : `theme/${file}`);
     assert.equal(Buffer.byteLength(value), Number(bytes), file);
     assert.equal(createHash('sha256').update(value).digest('hex'), sha, file);
   }
@@ -131,14 +134,14 @@ test('the shell names theme surfaces and the screen bridge covers remaining Prim
   for (const file of ['design/ui.css', 'schedule/schedule.css', 'design/paper.css']) {
     assert.doesNotMatch(read(file), primer, file);
   }
-  const bridge = declarations(rule(read('design/theme-bridge.css'), ':root', 'screen'));
+  const bridge = declarations(read('design/theme-bridge.css'), ':root', 'screen');
   const aliases = new Map(bridge);
   for (const file of readdirSync(src, { recursive: true, withFileTypes: true })) {
     if (!file.isFile() || !file.name.endsWith('.css')) continue;
     const path = join(file.parentPath, file.name);
-    parse(readFileSync(path, 'utf8')).walkDecls(({ value }) => {
+    for (const { value } of cssDeclarations(readFileSync(path, 'utf8'))) {
       for (const name of value.match(primer) ?? []) assert.ok(aliases.has(name), `${name} in ${file.name}`);
-    });
+    }
   }
   for (const [name, value] of bridge) {
     const target = /^var\((--[\w-]+)\)$/.exec(value)?.[1];
@@ -156,10 +159,11 @@ test('the shell names theme surfaces and the screen bridge covers remaining Prim
 
 test('paper and print use all 60 light values and paper keeps its nine approved colours', () => {
   const css = read('design/projects.css');
-  const page = declarations(rule(css, '.paper,\n.invoice-face,\n.packet-sheet,\n.draw-packet'));
-  const print = declarations(rule(css, ':root', 'print'));
+  const page = declarations(css, '.paper,\n.invoice-face,\n.packet-sheet,\n.draw-packet');
+  const print = declarations(css, ':root', 'print');
   assert.deepEqual(page.filter(([name]) => name.startsWith(themePrefix)), valuesCss());
   assert.deepEqual(print.filter(([name]) => name.startsWith(themePrefix)), valuesCss());
+  assert.equal([...css.slice(css.indexOf('@media print')).matchAll(/--theme-[a-z-]+: #[0-9a-f]+ !important;/g)].length, 60);
   const fixed = new Map(page);
   for (const [name, value] of Object.entries({
     '--paper': '#fafaf9', '--ink': '#1c1917', '--muted': '#57534e', '--surface': '#ffffff',
@@ -168,20 +172,24 @@ test('paper and print use all 60 light values and paper keeps its nine approved 
   })) assert.equal(fixed.get(name), value, name);
 });
 
-test('every existing shell, Schedule and paper colour resolves to the before value in light and dark', () => {
-  const files = ['design/ui.css', 'design/projects.css', 'design/paper.css', 'design/grid-vars.css', 'schedule/schedule.css'];
+test('shell, paper and area colours resolve to the before values, even with the opposite device scheme', () => {
+  const areas = ['design/sheet.css', 'ui/job.css', 'draws/draws.css', 'billing/billing.css', 'design/settings.css'];
+  const files = ['design/ui.css', 'design/projects.css', 'design/paper.css', 'design/grid-vars.css', 'schedule/schedule.css', ...areas];
   const fromScope = (snapshot: ReturnType<typeof colourSnapshot>) =>
     Object.fromEntries(Object.entries(snapshot).filter(([key]) => files.includes(key.split(' | ')[0]!)));
   const before = fromScope(readColourBaseline());
+  const forced = fromScope(colourSnapshot(true));
   const after = fromScope(colourSnapshot());
-  for (const [selector, surface] of [
-    ['.app-main', 'content'], ['.view-head', 'header'], ['.job-tabs', 'tabs'],
+  for (const file of areas) assert.ok(Object.keys(before).some((key) => key.startsWith(`${file} | `)), file);
+  for (const [selector, surface, fallback] of [
+    ['.app-main', 'content', 'window'], ['.view-head', 'header', 'content'], ['.job-tabs', 'tabs', 'content'],
   ]) {
     const key = `design/ui.css | ${selector} | background`;
-    const defaults = ['#ffffff', '#0d1117'].map((value) =>
-      `if(style(--theme-${surface}: ${value}): transparent; else: ${value})`);
-    assert.deepEqual(after[key], [defaults], selector);
-    delete after[key];
+    assert.ok(declarations(read('design/ui.css'), selector).some(([property, value]) =>
+      property === 'background' && value === `var(--theme-${surface}, var(--theme-${fallback}))`), selector);
+    // The transparent surfaces inherited these exact backgrounds before the fallback rules.
+    before[key] = [['#ffffff', '#0d1117']];
   }
   assert.deepEqual(after, before);
+  assert.deepEqual(forced, after);
 });
