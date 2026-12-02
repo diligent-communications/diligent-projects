@@ -1,3 +1,4 @@
+import { displayDate } from '../ui/display-date.ts';
 import type { ReactNode } from 'react';
 import { issueGate, offersReload, ownValue, type PendingState } from './client.ts';
 import { drawKindLabel } from './draws-sheet.ts';
@@ -80,7 +81,7 @@ export function DrawSummary({
       </dl>
       {locked ? (
         <p className="draws-meta">
-          Issued {draw.issue?.snapshot.issueDate} as {drawKindLabel(draw)} {draw.issue?.drawNumber}{draw.issue?.invoiceNumber ? ` (${draw.issue.invoiceNumber})` : ''} by {actorText(draw.issue?.actor)}.
+          Issued {displayDate(draw.issue?.snapshot.issueDate)} as {drawKindLabel(draw)} {draw.issue?.drawNumber}{draw.issue?.invoiceNumber ? ` (${draw.issue.invoiceNumber})` : ''} by {actorText(draw.issue?.actor)}.
         </p>
       ) : (
         <div className="issue-row">
