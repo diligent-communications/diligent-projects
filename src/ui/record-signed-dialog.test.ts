@@ -561,6 +561,11 @@ test('the record signed dialog scrolls its body and keeps the actions inside the
   assert.match(block('.record-signed-dialog form'), /grid-template-rows:\s*auto minmax\(0, 1fr\) auto/);
   assert.match(block('.record-signed-dialog'), /max-height:\s*calc\(100dvh - var\(--base-size-32\)\)/);
   assert.match(shell, /width:\s*min\(480px, calc\(100vw - var\(--base-size-32\)\)\)/);
+  assert.match(shell, /--dialog-padding:\s*var\(--base-size-20\)/);
+  assert.match(shell, /--dialog-field-height:\s*var\(--base-size-28\)/);
+  assert.match(shell, /height:\s*var\(--dialog-field-height\)/);
+  assert.match(shell, /\.dialog-actions button\s*\{\s*width:\s*100%/);
+  assert.match(shell, /\.dialog-actions :is\(\.button-main, button\[type="submit"\]\)\s*\{\s*order:\s*-1/);
   assert.match(shell, /max-width:\s*600px/);
   assert.match(shell, /width:\s*100%/);
   assert.match(shell, /margin-block:\s*auto var\(--status-room\)/);

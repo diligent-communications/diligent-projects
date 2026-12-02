@@ -2,10 +2,23 @@
    At 600 px and narrower the same dialog is a sheet from the foot, above the status bar. */
 
 .accept-dialog.form-dialog {
+  --dialog-padding: var(--base-size-20);
+  --dialog-field-height: var(--base-size-28);
+  padding: var(--dialog-padding);
   width: min(480px, calc(100vw - var(--base-size-32)));
   max-width: min(480px, calc(100vw - var(--base-size-32)));
   max-height: calc(100dvh - var(--base-size-32));
   overflow: auto;
+}
+
+.accept-dialog.form-dialog form :is(input:not([type="checkbox"], [type="radio"], [type="file"]), select, textarea) {
+  box-sizing: border-box;
+  min-height: var(--dialog-field-height);
+}
+
+.accept-dialog.form-dialog form :is(input:not([type="checkbox"], [type="radio"], [type="file"]), select) {
+  height: var(--dialog-field-height);
+  padding-block: 0;
 }
 
 .accept-dialog.form-dialog .dialog-actions {
@@ -14,6 +27,7 @@
 
 @media (max-width: 600px) {
   .accept-dialog.form-dialog {
+    --dialog-field-height: var(--base-size-44);
     width: 100%;
     max-width: 100%;
     max-height: 75dvh;
@@ -21,5 +35,22 @@
     margin-inline: 0;
     border-end-start-radius: 0;
     border-end-end-radius: 0;
+  }
+
+  .accept-dialog.form-dialog .dialog-actions:has(> button),
+  .accept-dialog.form-dialog .dialog-actions > div:has(> button) {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    reading-flow: flex-visual;
+  }
+
+  .accept-dialog.form-dialog .dialog-actions button {
+    width: 100%;
+    min-height: var(--base-size-44);
+  }
+
+  .accept-dialog.form-dialog .dialog-actions :is(.button-main, button[type="submit"]) {
+    order: -1;
   }
 }
