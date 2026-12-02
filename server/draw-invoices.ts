@@ -9,9 +9,9 @@
  * here takes the stores it reads as arguments.
  */
 import { createHash } from 'node:crypto';
-import { buildDrawFace, faceDigest } from '../src/billing/engine.ts';
+import { buildDrawFace, drawInvoiceLines, faceDigest } from '../src/billing/engine.ts';
 import { buildDrawWaiver, type WaiverSettings } from '../src/billing/waiver.ts';
-import { BillingError, billingMessage, type Invoice, type InvoiceStatus } from '../src/billing/model.ts';
+import { BillingError, billingMessage, type Invoice, type InvoiceLine, type InvoiceStatus } from '../src/billing/model.ts';
 import { findDraw, latestIssuedDraw } from '../src/draws/engine.ts';
 import type { Draw, DrawBook } from '../src/draws/model.ts';
 import { OperationFailure } from './catalog.ts';
@@ -230,10 +230,16 @@ export function drawInvoiceFacts(billing: BillingStore, book: DrawBook): Record<
 }
 
 /** One Draw's current invoice and the invoices of its earlier, reopened issues (oldest first). */
-export function drawInvoiceFactsFor(billing: BillingStore, draw: Draw): { invoice: DrawInvoiceFact | null; priorInvoices: DrawInvoiceFact[] } {
+export function drawInvoiceFactsFor(billing: BillingStore, draw: Draw): {
+  invoice: DrawInvoiceFact | null; priorInvoices: DrawInvoiceFact[]; invoiceLines: InvoiceLine[] | null;
+} {
   const database = billing.read();
+  const issue = draw.status === 'issued' ? draw.issue : null;
+  const invoiceId = issue?.invoiceId;
+  const saved = invoiceId ? ownValue(database.invoices, invoiceId) : undefined;
   return {
-    invoice: draw.status === 'issued' && draw.issue?.invoiceId ? fact(database, draw.issue.invoiceId) : null,
+    invoice: invoiceId ? fact(database, invoiceId) : null,
+    invoiceLines: saved?.issue?.face.lines ?? (invoiceId && issue ? drawInvoiceLines(issue.snapshot) : null),
     priorInvoices: (draw.priorIssues ?? []).flatMap((prior) => (prior.invoiceId ? [fact(database, prior.invoiceId)] : [])),
   };
 }

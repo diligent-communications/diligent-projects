@@ -13,7 +13,7 @@ import { Icon } from './icons.tsx';
 import { navModel, type JobStage, type NavEntry } from './nav.ts';
 import { HELPER_MIN, SIDEBAR_MAX, SIDEBAR_RAIL, dragPanel, helperMax, helperWidth, loadShellLayout, movePanel, resetPanel, resizeArrow, saveShellLayout, sidebarWidth, writePanelWidths, type ShellLayout } from './resize.ts';
 import type { Route } from './routes.ts';
-import { useStatusItems, useTabCounts, type StatusItem } from './status.ts';
+import { phoneFooterItems, useStatusItems, useTabCounts, type StatusItem } from './status.ts';
 
 const HeadSlot = createContext<HTMLElement | null>(null);
 /** Inside a job, the job's own facts that open every screen's header line: its ID and its customer. */
@@ -53,6 +53,7 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
   }, []);
   const helper = useMemo(() => ({ node: pane, setOpen: setPaneOpen, visible: paneOpen }), [pane, paneOpen, setPaneOpen]);
   const frame = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLDivElement>(null);
   const activeDrag = useRef<(() => void) | null>(null);
   const [layout, setLayout] = useState(() => loadShellLayout(shellStorage));
   const [viewport, setViewport] = useState(() => typeof window === 'undefined' ? 0 : window.innerWidth);
@@ -62,7 +63,15 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
   }, []);
   const toggleSidebar = useCallback(() => applyLayout({ ...layout, collapsed: !layout.collapsed }), [applyLayout, layout]);
   useLayoutEffect(() => {
-    if (frame.current && !activeDrag.current) writePanelWidths(frame.current, layout, viewport);
+    const resize = () => {
+      if (frame.current && !activeDrag.current) writePanelWidths(frame.current, layout, viewport, content.current);
+    };
+    resize();
+    const body = content.current;
+    if (!body || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(resize);
+    observer.observe(body);
+    return () => observer.disconnect();
   }, [layout, viewport]);
   useEffect(() => {
     const resize = () => setViewport(window.innerWidth);
@@ -105,11 +114,11 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
           event.preventDefault();
           focusResizeHandle(event.currentTarget);
           activeDrag.current = dragPanel(event.nativeEvent, event.currentTarget,
-            (delta) => writePanelWidths(element, movePanel(layout, panel, delta, window.innerWidth, false), window.innerWidth),
+            (delta) => writePanelWidths(element, movePanel(layout, panel, delta, window.innerWidth, false), window.innerWidth, content.current),
             (delta) => {
               activeDrag.current = null;
               const next = movePanel(layout, panel, delta, window.innerWidth);
-              writePanelWidths(element, next, window.innerWidth);
+              writePanelWidths(element, next, window.innerWidth, content.current);
               if (next !== layout) applyLayout(next);
             });
         }}
@@ -196,14 +205,14 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
                 {nav.jobTabs.map((entry) => <NavLink key={entry.key} entry={entry} className="job-tab" />)}
               </nav>
             ) : null}
-            <div className="app-content">{children}</div>
+            <div className="app-content" ref={content}>{children}</div>
           </main>
           <aside className="helper-pane" id="projects-helper-pane" aria-label="Helper" hidden={!paneOpen} ref={setPane}>
             {paneOpen && !paneRequested ? <HelperContents title="Helper" onClose={() => setPaneOverride(false)} visible /> : null}
           </aside>
           {paneOpen ? resizeHandle('helper') : null}
         </div>
-        <StatusBar />
+        <StatusBar phone={viewport > 0 && viewport <= 600} />
       </HelperSlotContext.Provider>
      </JobFacts.Provider>
     </HeadSlot.Provider>
@@ -276,10 +285,29 @@ function HeadLine({ title, facts, meta, actions }: { title: ReactNode; facts: Re
 }
 
 /** The status footer: one item for each record open in this session. A click opens its full line and action. */
-export function StatusBar() {
+export function StatusBar({ phone }: { phone: boolean }) {
   const items = useStatusItems();
   const [open, setOpen] = useState<string | null>(null);
   const [openState, setOpenState] = useState<string | null>(null);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const footer = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const bar = footer.current;
+    if (!phone || !bar) return;
+    const rootStyle = bar.ownerDocument.documentElement.style;
+    // Reserve the height CSS actually laid out so a taller footer cannot cover the sheet.
+    const reserve = () => rootStyle.setProperty('--phone-status-room', `${bar.getBoundingClientRect().height}px`);
+    const observer = new ResizeObserver(reserve);
+    reserve();
+    observer.observe(bar);
+    return () => {
+      observer.disconnect();
+      rootStyle.removeProperty('--phone-status-room');
+    };
+  }, [phone]);
+  const { visible, overflow, hiddenAttention } = phone
+    ? phoneFooterItems(items)
+    : { visible: items, overflow: [], hiddenAttention: 0 };
   const shown = items.find((item) => item.key === open) ?? null;
   const revertedDraw = shown?.key === 'draws' && openState === 'failed' && shown.state === 'saved';
   useEffect(() => {
@@ -287,38 +315,70 @@ export function StatusBar() {
     else if (shown?.key === 'draws' && shown.state === 'failed') setOpenState('failed');
   }, [revertedDraw, shown?.key, shown?.state]);
   useEffect(() => {
-    if (!shown) return undefined;
+    if (!shown && !moreOpen) return undefined;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(null);
+      if (event.key === 'Escape') {
+        setOpen(null);
+        setMoreOpen(false);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [shown]);
+  }, [shown, moreOpen]);
+  const renderItem = (item: StatusItem) => (
+    <button
+      key={item.key}
+      type="button"
+      className={`status-item status-${item.tone}`}
+      aria-expanded={open === item.key && !revertedDraw}
+      title={item.detail}
+      data-status-item={item.key}
+      data-save-state={item.state}
+      onClick={() => {
+        setMoreOpen(false);
+        setOpen(open === item.key ? null : item.key);
+        setOpenState(item.state);
+      }}
+    >
+      <StatusLabel item={item} />
+    </button>
+  );
   return (
-    <footer className="status-bar" aria-label="Status">
+    <footer className="status-bar" aria-label="Status" ref={footer}>
       {shown && !revertedDraw ? <StatusDetail item={shown} onClose={() => setOpen(null)} /> : null}
       <div className="status-items">
-        {items.map((item) => (
+        {phone ? <div className="status-primary">{visible.map(renderItem)}</div> : visible.map(renderItem)}
+        {overflow.length > 0 ? (
           <button
-            key={item.key}
             type="button"
-            className={`status-item status-${item.tone}`}
-            aria-expanded={open === item.key && !revertedDraw}
-            title={item.detail}
-            data-status-item={item.key}
-            data-save-state={item.state}
+            className={`status-item status-more${hiddenAttention ? ' status-attention' : ''}`}
+            aria-label={hiddenAttention ? `Attention (${hiddenAttention}), more status` : 'More status'}
+            aria-expanded={moreOpen}
             onClick={() => {
-              setOpen(open === item.key ? null : item.key);
-              setOpenState(item.state);
+              setOpen(null);
+              setMoreOpen(!moreOpen);
             }}
           >
-            <span className="status-dot" aria-hidden="true" />
-            <span className="status-name">{item.name}</span>
-            <span className="status-short">{item.short}</span>
+            {hiddenAttention ? `Attention (${hiddenAttention})` : 'More'}
           </button>
-        ))}
+        ) : null}
       </div>
+      {moreOpen && overflow.length > 0 ? (
+        <div className="status-detail status-overflow" aria-label="More status">
+          {overflow.map(renderItem)}
+        </div>
+      ) : null}
     </footer>
+  );
+}
+
+function StatusLabel({ item }: { item: StatusItem }) {
+  return (
+    <>
+      <span className="status-dot" aria-hidden="true" />
+      <span className="status-name">{item.name}</span>
+      <span className="status-short">{item.short}</span>
+    </>
   );
 }
 

@@ -6,6 +6,8 @@ export const SIDEBAR_RAIL = 40;
 export const HELPER_MIN = 240;
 const HELPER_MAX = 720;
 const SHEET_ROOM = 640;
+const SHEET_DOCK_MIN = 1100;
+const SHEET_GUTTERS = 34; // two 16 px page gutters and the grid's two 1 px borders
 const OVERLAY_MAX = 420;
 const ARROW_STEP = 16;
 
@@ -36,6 +38,10 @@ export function helperWidth(layout: ShellLayout, viewport: number, sidebar = sid
   const width = helperDefault(viewport);
   if (viewport < 1000) return width;
   return clamp(layout.helperWidth ?? width, HELPER_MIN, helperMax(viewport, sidebar));
+}
+
+export function helperBeside(viewport: number, frameWidth: number, sidebar: number, helper: number, scrollGutter: number): boolean {
+  return viewport >= 1200 && frameWidth - sidebar - helper - SHEET_GUTTERS - scrollGutter >= SHEET_DOCK_MIN;
 }
 
 export function loadShellLayout(storage: StorageAccess): ShellLayout {
@@ -84,9 +90,14 @@ export function resizeArrow(key: string): number {
   return key === 'ArrowRight' ? ARROW_STEP : 0;
 }
 
-export function writePanelWidths(frame: HTMLElement, layout: ShellLayout, viewport: number): void {
-  frame.style.setProperty('--sidebar-panel-width', `${sidebarWidth(layout)}px`);
-  frame.style.setProperty('--helper-panel-width', `${helperWidth(layout, viewport)}px`);
+export function writePanelWidths(frame: HTMLElement, layout: ShellLayout, viewport: number, content: HTMLElement | null): void {
+  const sidebar = sidebarWidth(layout);
+  const helper = helperWidth(layout, viewport, sidebar);
+  const gutter = content ? content.offsetWidth - content.clientWidth : 0;
+  frame.style.setProperty('--sidebar-panel-width', `${sidebar}px`);
+  frame.style.setProperty('--helper-panel-width', `${helper}px`);
+  const placement = helperBeside(viewport, frame.clientWidth, sidebar, helper, gutter) ? 'beside' : 'over';
+  if (frame.dataset.helperPlacement !== placement) frame.dataset.helperPlacement = placement;
 }
 
 /** Keep the gesture over the page, including over frames and other controls. */

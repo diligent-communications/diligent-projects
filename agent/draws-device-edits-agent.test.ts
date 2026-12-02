@@ -116,6 +116,7 @@ async function fixture(t: TestContext) {
     seed('estimate.start', { baseRevision: 1 });
     seed('estimate.set_manual_cost', { baseRevision: 2, lineId, manualCostCents: 20_000 });
     seed('estimate.set_quantity', { baseRevision: 3, lineId: 'exterior-doors', quantity: 1 });
+    seed('estimate.set_tax_rate', { baseRevision: 4, taxRateBps: 0 });
     seed('estimate.accept', { contingencyCents: 100_000 });
   }
   const values = new Map<string, string>();
@@ -185,7 +186,6 @@ async function fixture(t: TestContext) {
     const customerId = 'synthetic-bill-to';
     ok(await call('billing.create_customer', { requestId: 'synthetic-bill-to-request', customerId, name: 'Sample Customer' }));
     ok(await write(call, 'contract.record_signed', { signedBy: 'Sample Customer', signedOn: '2026-11-30' }));
-    ok(await write(call, 'draws.set_tax_rate', { drawId, taxRateBps: 0 }));
     ok(await write(call, 'draws.set_line_amount', { drawId, lineId, currentCents }));
     return ok(await write(call, 'draws.issue_draw', { drawId, billToCustomerId: customerId }));
   };

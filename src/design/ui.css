@@ -13,7 +13,8 @@
   --shell-header-room: calc(var(--base-size-44) + var(--base-size-4));
   --shell-tabs-room: var(--base-size-44);
   /* The status footer's height, and the room the page has above it. */
-  --status-room: calc(var(--base-size-44) + var(--borderWidth-thin) + env(safe-area-inset-bottom));
+  --status-min-room: calc(var(--base-size-44) + var(--borderWidth-thin) + env(safe-area-inset-bottom));
+  --status-room: var(--phone-status-room, var(--status-min-room));
   --page-room: calc(100dvh - var(--status-room));
   /* The helper pane, beside the sheet from 1200 px: 288 px, 320 px from 1440 px. */
   --helper-width: calc(var(--base-size-32) * 9);
@@ -51,20 +52,7 @@
 
 /* ---------------------------------------------------------------- the frame */
 
-/*
- * The older colour names the areas still use, each pointing at a token. Light and dark follow the system setting.
- * On paper (.invoice-face, .packet-sheet, .draw-packet) projects.css gives them their light values.
- */
 :root {
-  --ink: var(--theme-text);
-  --muted: var(--theme-text-muted);
-  --paper: var(--theme-sheet);
-  --surface: var(--theme-content);
-  --line: var(--theme-border);
-  --band: var(--theme-sheet-header);
-  --select: var(--theme-row-selected);
-  --override: var(--theme-danger-text);
-  --override-surface: var(--theme-danger-tint);
   font-family: var(--fontStack-system);
   font-size: 16px;
 }
@@ -615,16 +603,16 @@ body:has(.shell-resize-overlay) { user-select: none; }
 }
 
 @media (min-width: 1200px) and (max-width: 1439px) {
-  .app-shell[data-helper="open"] .view-head,
-  .app-shell[data-helper="open"] .view-meta {
+  .app-shell[data-helper="open"][data-helper-placement="beside"] .view-head,
+  .app-shell[data-helper="open"][data-helper-placement="beside"] .view-meta {
     gap: var(--base-size-4) var(--base-size-8);
   }
 
-  .app-shell[data-helper="open"] .view-actions {
+  .app-shell[data-helper="open"][data-helper-placement="beside"] .view-actions {
     gap: var(--base-size-6);
   }
 
-  .app-shell[data-helper="open"] .view-job-customer {
+  .app-shell[data-helper="open"][data-helper-placement="beside"] .view-job-customer {
     display: none;
   }
 }
@@ -1204,6 +1192,49 @@ body:has(.shell-resize-overlay) { user-select: none; }
   cursor: pointer;
 }
 
+@media (max-width: 600px) {
+  .status-bar {
+    height: auto;
+    min-height: var(--status-min-room);
+  }
+
+  .status-items {
+    width: 100%;
+    overflow: visible;
+  }
+
+  .status-primary {
+    display: flex;
+    flex: 1;
+    flex-wrap: wrap;
+    gap: var(--base-size-2);
+    min-width: 0;
+  }
+
+  .status-primary .status-item {
+    min-height: var(--base-size-44);
+    max-width: 100%;
+    padding-block: var(--base-size-4);
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: start;
+  }
+}
+
+.status-overflow {
+  max-height: calc(100dvh - var(--status-room) - var(--base-size-16));
+  overflow-y: auto;
+}
+
+.status-overflow .status-item {
+  display: flex;
+  width: 100%;
+  padding-block: var(--base-size-8);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
 .status-item:hover,
 .status-item[aria-expanded="true"] {
   background: var(--theme-hover);
@@ -1269,8 +1300,8 @@ body:has(.shell-resize-overlay) { user-select: none; }
 /* ----------------------------------------------------------- the helper pane */
 
 /* The slot on the right that the open area fills for the line in hand (src/shell/HelperPane.tsx). It takes no room
-   while it is closed. From 1200 px it is a column beside the sheet; from 601 to 1199 px it opens over the sheet from
-   the right edge; on a phone it is a sheet from the foot of the screen. A rule on its left, its own header line the
+   while it is closed. On a desktop it docks when the sheet still fits, otherwise it opens from the right edge.
+   On a phone it is a sheet from the foot of the screen. A rule on its left, its own header line the
    height of the page's, then ruled rows. No card. */
 .helper-pane {
   box-sizing: border-box;
@@ -1435,11 +1466,11 @@ body:has(.shell-resize-overlay) { user-select: none; }
 }
 
 @media (min-width: 1200px) {
-  .app-shell[data-helper="open"] {
+  .app-shell[data-helper="open"][data-helper-placement="beside"] {
     grid-template-columns: var(--sidebar-panel-width, var(--sidebar-width)) minmax(0, 1fr) var(--helper-panel-width, var(--helper-width));
   }
 
-  .app-shell[data-helper="open"] .helper-pane {
+  .app-shell[data-helper-placement="beside"] .helper-pane {
     grid-area: 1 / 3;
     width: var(--helper-panel-width, var(--helper-width));
     position: sticky;
@@ -1447,7 +1478,7 @@ body:has(.shell-resize-overlay) { user-select: none; }
     height: var(--page-room);
   }
 
-  .shell-resize-helper {
+  .app-shell[data-helper-placement="beside"] .shell-resize-helper {
     position: sticky;
     display: block;
     grid-area: 1 / 3;
@@ -1456,9 +1487,26 @@ body:has(.shell-resize-overlay) { user-select: none; }
     margin-left: -4px;
     z-index: 2;
   }
+
+  .app-shell[data-helper-placement="over"] .shell-resize-helper {
+    position: fixed;
+    display: block;
+    top: var(--shell-header-room);
+    right: calc(var(--helper-panel-width, var(--helper-width)) - 4px);
+    bottom: var(--status-room);
+    z-index: 31;
+  }
+
+  .app-shell[data-helper-placement="over"] .helper-pane {
+    position: fixed;
+    top: var(--shell-header-room);
+    right: 0;
+    bottom: var(--status-room);
+    z-index: 30;
+  }
 }
 
-@media (min-width: 1000px) and (max-width: 1199px) {
+@media (min-width: 1000px) {
   .helper-pane { width: var(--helper-panel-width, var(--helper-width)); }
 }
 

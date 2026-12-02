@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { freezeCostPlusPrices } from '../src/draws/engine.ts';
 import { isDrawsId, type Actor, type DrawBook } from '../src/draws/model.ts';
 import type { JobStore } from './job-store.ts';
 
@@ -185,7 +186,10 @@ export function createDrawsStore(directory: string): DrawsStore {
       if (!current) return { status: 'rejected', reason: 'unknown_job' };
       if (baseRevision !== current.revision) return { status: 'conflict', serverRevision: current.revision };
     }
+    // Price legacy entries under the saved terms before a change (such as reacceptance) can replace them.
+    if (current) freezeCostPlusPrices(current.book);
     const next = change(current);
+    freezeCostPlusPrices(next.book);
     const revision = (current?.revision ?? 0) + 1;
     const entry: HistoryEntry = { requestId: request.requestId, operation: request.meta.operation, revision, actor: request.meta.actor, at: request.meta.at };
     const journal = ownTable(current?.journal);

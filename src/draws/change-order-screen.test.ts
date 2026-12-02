@@ -85,7 +85,7 @@ test('both add rows and editable amount cells use only the selected draft column
 test('adding a draft order attribution preserves its sheet key, pending note text and editable cell', async () => {
   const { changeOrderSheetRows } = await vite.ssrLoadModule('/src/draws/ChangeOrderPane.tsx') as typeof import('./ChangeOrderPane.tsx');
   const { DraftContext } = await vite.ssrLoadModule('/src/draws/useDraft.ts') as typeof import('./useDraft.ts');
-  const order = { changeOrderId: 'co-a', description: 'Extra panel', amountCents: 1234 };
+  const order = { changeOrderId: 'co-a', description: 'Extra panel', amountCents: 1234, taxable: false };
   const original = addChangeOrder(createDraft(syntheticDrawBook(), 'd1'), order);
   const moved = updateChangeOrder(original, order.changeOrderId, { attributedLineId: 'ln-foundation' });
   const form = emptyContingencyForm();
@@ -120,7 +120,7 @@ test('adding a draft order attribution preserves its sheet key, pending note tex
 test('an attributed Contingency charge keeps its second-line reference and its own amount', async () => {
   const { sheetRowsFor } = await vite.ssrLoadModule('/src/draws/DrawsSheet.tsx') as typeof import('./DrawsSheet.tsx');
   const book = addContingencyRow(createDraft(syntheticDrawBook(), 'd1'), 'd1', {
-    rowId: 'synthetic-charge', description: 'Extra fasteners', amountCents: 1234, attributedLineId: 'ln-foundation', costCode: '0310',
+    rowId: 'synthetic-charge', taxable: false, description: 'Extra fasteners', amountCents: 1234, attributedLineId: 'ln-foundation', costCode: '0310',
   });
   const draw = book.draws[0]!;
   const amounts = drawColumnAmounts(book, book.draws);

@@ -27,6 +27,21 @@
   padding: var(--base-size-6) var(--base-size-8);
 }
 
+@media (min-width: 1200px) {
+  /* Space to pan columns out from under the overlay, without taking width from the sheet. */
+  .app-shell[data-helper="open"][data-helper-placement="over"] .sheet-grid:is([data-sheet="estimate"], [data-sheet="schedule"])
+    :is(.tabulator-table, .tabulator-headers)::after {
+    position: absolute;
+    inset: 0 calc(-1 * var(--helper-panel-width)) 0 100%;
+    content: "";
+    pointer-events: none;
+  }
+
+  .sheet-grid [data-overlay-amount] .cell-money:not(:focus-within) {
+    opacity: 0;
+  }
+}
+
 .sheet-grid .tabulator-header:has(.sheet-column-subtitle) :is(.tabulator-col, .tabulator-col-content) {
   min-height: var(--base-size-44);
 }

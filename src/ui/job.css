@@ -434,9 +434,28 @@
     padding-inline: var(--base-size-4);
   }
 
-  .estimate-screen .sheet-grid [data-grid-host] .row-item .tabulator-cell[tabulator-field="_b_helper"] {
+  .estimate-screen .sheet-grid [data-grid-host] .tabulator-cell[tabulator-field="_b_helper"] {
     padding-inline: var(--base-size-2);
-    white-space: nowrap;
+  }
+
+  .estimate-screen .estimate-menu-cell {
+    gap: var(--base-size-2);
+  }
+
+  .estimate-screen .sheet-grid .dg-col-markup .tabulator-col-title {
+    text-align: right;
+  }
+
+  .estimate-screen .sheet-grid [data-grid-host] .tabulator-cell.dg-col-markup {
+    padding-inline-start: var(--base-size-2);
+  }
+
+  .estimate-screen .sheet-grid :is(.dg-col-markup, .dg-col-unitCost) .cell-edit input {
+    padding-inline-end: 0;
+  }
+
+  .estimate-screen .sheet-grid :is(.dg-col-item, .dg-col-unit) .cell-edit input {
+    padding-inline-start: 0;
   }
 
   .estimate-screen .row-item .helper-word {
@@ -489,6 +508,35 @@
 .estimate-percent-fact .cell-message { white-space: normal; }
 
 .estimate-tax-cell { justify-content: center; }
+.estimate-head-figures {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--base-size-4) var(--base-size-8);
+}
+
+.estimate-head-figures > span { white-space: nowrap; }
+
+@media (min-width: 601px) {
+  .estimate-head-figures { flex-wrap: nowrap; }
+}
+
+@media (min-width: 601px) and (max-width: 1599px) {
+  .app-shell[data-helper="open"] .estimate-item-count { display: none; }
+
+  .app-shell[data-helper="open"] .estimate-head-figures > span {
+    line-height: 1.1;
+  }
+
+  .app-shell[data-helper="open"] .estimate-head-figures .money {
+    display: block;
+  }
+}
+
+@media (min-width: 601px) and (max-width: 1359px) {
+  .app-shell[data-helper="open"] .view-meta:has(.estimate-head-figures) > span:first-child {
+    display: none;
+  }
+}
 .estimate-tax-tick { margin: 0; }
 .estimate-tax-item {
   display: grid;
@@ -578,7 +626,6 @@
   .estimate-screen .estimate-item-label .row-toggle { width: var(--base-size-44); min-width: var(--base-size-44); justify-content: center; }
   .estimate-screen .estimate-item-label .row-open { width: 100%; min-height: var(--base-size-44); text-align: start; }
   .estimate-screen .estimate-add-fields:has(input:nth-of-type(2)) { display: grid; grid-template-columns: 5ch minmax(0, 1fr); }
-  .estimate-screen .estimate-tax-label .row-title { white-space: normal; }
 }
 
 /* The Estimate Helper, in the helper pane for the line that is open. */

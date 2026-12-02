@@ -20,9 +20,9 @@ import { createContext, useContext, useEffect, useMemo, useRef, useState, type R
 import { createPortal } from 'react-dom';
 import { rowEndColumn, SheetKeysContext, type SheetKeys } from './cells.tsx';
 import { moveTarget, type CellAt, type CellMove } from './keys.ts';
-import { createLayoutVisit, defaultView, deviceStorage, type LayoutMode, type NarrowShape, type SheetColumn } from './layout.ts';
+import { automaticWidth, createLayoutVisit, defaultView, deviceStorage, type LayoutMode, type NarrowShape, type SheetColumn } from './layout.ts';
 import { SheetBar } from './SheetBar.tsx';
-import { watchSheetPresentation } from './sheet-presentation.ts';
+import { sheetTextWidths, watchSheetPresentation } from './sheet-presentation.ts';
 import { holdSheetFocus } from './sheet-focus.ts';
 import { removeStatusItem, setStatusItem } from '../shell/status.ts';
 
@@ -130,7 +130,7 @@ declare global {
   }
 }
 
-function followSheetWidth(root: HTMLElement, view: ReturnType<typeof layoutVisit>) {
+function followSheetWidth(root: HTMLElement, view: ReturnType<typeof layoutVisit>, textWidths: () => ReadonlyMap<string, number>) {
   const element = root.querySelector<HTMLElement>('.tabulator');
   const holder = element?.querySelector<HTMLElement>('.tabulator-tableholder');
   const header = element?.querySelector('.tabulator-header');
@@ -140,7 +140,7 @@ function followSheetWidth(root: HTMLElement, view: ReturnType<typeof layoutVisit
 
   const measure = () => {
     if (!holder.clientWidth) return;
-    const widths = view.autoWidths(holder.clientWidth, window.innerWidth);
+    const widths = view.autoWidths(holder.clientWidth, window.innerWidth, textWidths());
     for (const column of table.getColumns()) {
       const width = widths.get(column.getField().slice('_b_'.length));
       if (width !== undefined && column.isVisible() && width !== column.getWidth()) column.setWidth(width);
@@ -155,12 +155,13 @@ function followSheetWidth(root: HTMLElement, view: ReturnType<typeof layoutVisit
   table.on('columnResized', measure);
   window.addEventListener('resize', measure);
   measure();
-  return () => {
+  const stop = () => {
     window.removeEventListener('resize', measure);
     table.off('columnResized', measure);
     widthChanges.disconnect();
     headerChanges.disconnect();
   };
+  return { measure, stop };
 }
 
 /** How long the grid has to load and mount, in milliseconds. */
@@ -381,8 +382,11 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
 
   const sizing = useRef({ declared: columns, narrow });
   sizing.current = { declared: columns, narrow };
+  const remeasure = useRef<(() => void) | undefined>(undefined);
+  const textWidths = useRef<ReadonlyMap<string, number>>(new Map());
   const shape = JSON.stringify([narrow.main, narrow.side, narrow.sideWidth, columns.map((column) => [
     column.key, column.title, column.type, column.width, column.sortable, column.pin, column.hidden, column.grow, column.subtitle, column.className,
+    column.minWidth, column.maxWidth, column.shrink, column.fitText,
   ])]);
   const hasBands = rows.some((row) => /(?:^|\s)row-band-(?:category|sub)(?:\s|$)/.test(row.className ?? ''));
 
@@ -416,7 +420,11 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
             root: rootRef.current,
             sections: [{ name: SECTION, placeholder: empty }],
             // The grid floors a column at 80 px unless it is told otherwise; a narrower column keeps its own width.
-            columns: config.declared.map((column) => ({ key: column.key, title: column.title, type: column.type, width: column.width, minWidth: Math.min(80, column.width), ...(column.sortable === false ? { sortable: false } : {}) })),
+            columns: config.declared.map((column) => ({
+              key: column.key, title: column.title, type: column.type, width: column.width,
+              minWidth: (mode === 'wide' ? column.minWidth : undefined) ?? Math.min(80, column.width),
+              ...(column.sortable === false ? { sortable: false } : {}),
+            })),
             // The pinned grid disables the visibility control for its tree column, even in this flat mode.
             treeColumn: config.declared.find((column) => !column.hidden)?.key ?? '\u0000',
             groups: [],
@@ -429,19 +437,24 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
           if (mounted && !ended && mode === 'wide') {
             const root = rootRef.current;
             stopViewControl = watchViewControl(root, visit, statusKey);
-            if (typeof ResizeObserver !== 'undefined' && config.declared.some((column) => column.grow)) {
+            if (typeof ResizeObserver !== 'undefined' && config.declared.some((column) => automaticWidth(column) || column.minWidth !== undefined)) {
               // The pinned wrapper can finish mounting before Tabulator builds its table.
-              let unfollow: (() => void) | undefined;
+              let follower: ReturnType<typeof followSheetWidth>;
               const start = () => {
-                unfollow = followSheetWidth(root, visit);
-                if (unfollow) pendingTable.disconnect();
+                follower = followSheetWidth(root, visit, () => textWidths.current);
+                if (follower) {
+                  remeasure.current = follower.measure;
+                  pendingTable.disconnect();
+                }
               };
               const pendingTable = new MutationObserver(start);
               pendingTable.observe(root, { childList: true, subtree: true });
               start();
               stopSizing = () => {
                 pendingTable.disconnect();
-                unfollow?.();
+                follower?.stop();
+                remeasure.current = undefined;
+                textWidths.current = new Map();
               };
             }
           }
@@ -528,9 +541,13 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
         if (gridRef.current !== grid || drawing !== renderCount.current) return;
         const focus = heldFocus.current;
         heldFocus.current = null;
+        if (page && scrollTop !== undefined && page.scrollTop !== scrollTop) page.scrollTop = scrollTop;
         if (drawn === true) focus?.restore();
         else focus?.cancel();
-        if (page && scrollTop !== undefined && page.scrollTop !== scrollTop) page.scrollTop = scrollTop;
+        if (drawn === true && root && mode === 'wide' && columns.some((column) => column.fitText)) {
+          textWidths.current = sheetTextWidths(root, columns, rows);
+          remeasure.current?.();
+        }
         redrawing.current = false;
         if (drawn !== true) {
           gridRef.current = null;

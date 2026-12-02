@@ -179,6 +179,7 @@ export function updateBill(book: DrawBook, billId: string, raw: BillChanges): Dr
   if (input.amountCents !== undefined) {
     if (!isWholeCents(input.amountCents)) throw new DrawsError('money_not_whole_cents');
     applyBps(input.amountCents, 10000);
+    if (input.amountCents !== target.amountCents) delete target.costPlusPrice;
     target.amountCents = input.amountCents;
   }
   const others = { ...next, bills: next.bills.filter((bill) => bill.billId !== billId) };

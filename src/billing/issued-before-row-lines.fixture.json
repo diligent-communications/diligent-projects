@@ -1,0 +1,148 @@
+{
+  "face": {
+    "schema": "invoice-face/v1",
+    "number": "SYN-0001",
+    "kind": "draw",
+    "issueDate": "2026-12-02",
+    "seller": {
+      "name": "Synthetic Builder",
+      "address": "",
+      "phone": "",
+      "email": ""
+    },
+    "billTo": {
+      "name": "Sample Customer",
+      "billingAddress": "",
+      "customerId": null
+    },
+    "job": {
+      "jobId": "job-synthetic-1",
+      "siteLabel": "100 Synthetic Street"
+    },
+    "lines": [
+      {
+        "lineId": "fixed-price-taxable",
+        "description": "Fixed-price work, Draw 1",
+        "amountCents": 60000,
+        "taxable": true
+      },
+      {
+        "lineId": "fixed-price",
+        "description": "Fixed-price work, Draw 1",
+        "amountCents": 30000
+      }
+    ],
+    "memo": "",
+    "subtotalCents": 90000,
+    "taxRateBps": 825,
+    "taxCents": 4950,
+    "totalCents": 94950,
+    "replacesNumber": null,
+    "drawNumber": 1,
+    "packet": {
+      "schema": "draw-packet/v2",
+      "amountsIncludeTax": true,
+      "jobId": "job-synthetic-1",
+      "customerLabel": "Sample Customer",
+      "jobLabel": "100 Synthetic Street",
+      "drawId": "synthetic-old-draw",
+      "drawNumber": 1,
+      "chargeId": "synthetic-old-charge",
+      "issuedAt": "2026-12-02T12:00:00Z",
+      "issueDate": "2026-12-02",
+      "taxRateBps": 825,
+      "invoiceCharges": [
+        {
+          "kind": "fixed-price",
+          "taxable": true,
+          "amountCents": 60000
+        },
+        {
+          "kind": "fixed-price",
+          "taxable": false,
+          "amountCents": 30000
+        }
+      ],
+      "groups": [
+        {
+          "categoryId": "cat-site",
+          "heading": "Site work",
+          "lines": [
+            {
+              "lineId": "ln-foundation",
+              "label": "Materials",
+              "approvedCents": 129900,
+              "priorCents": 0,
+              "currentCents": 64950,
+              "taxable": true,
+              "pricing": "fixed_price",
+              "done": false,
+              "remainingCents": 64950
+            }
+          ]
+        },
+        {
+          "categoryId": "cat-frame",
+          "heading": "Framing",
+          "lines": [
+            {
+              "lineId": "ln-walls",
+              "label": "Installation",
+              "approvedCents": 60000,
+              "priorCents": 0,
+              "currentCents": 30000,
+              "taxable": false,
+              "pricing": "fixed_price",
+              "done": false,
+              "remainingCents": 30000
+            }
+          ]
+        }
+      ],
+      "changeOrders": [],
+      "pricing": "fixed_price",
+      "costPlus": [],
+      "costs": [],
+      "charges": [
+        {
+          "kind": "fixed-price",
+          "amountCents": 94950
+        }
+      ],
+      "poolFunded": false,
+      "contingency": {
+        "label": "Contingency",
+        "fundedCents": 0,
+        "priorIssuedCents": 0,
+        "currentCents": 0,
+        "remainingAfterCents": 0,
+        "rows": []
+      },
+      "totals": {
+        "fixedPrice": {
+          "approvedCents": 189900,
+          "priorCents": 0,
+          "currentCents": 94950,
+          "remainingCents": 94950
+        },
+        "costPlus": {
+          "estimateCents": 0,
+          "priorCents": 0,
+          "currentCents": 0
+        },
+        "contractCents": 189900,
+        "priorBilledCents": 0,
+        "fixedPriceCurrentCents": 94950,
+        "contingencyCurrentCents": 0,
+        "subtotalCents": 90000,
+        "taxableCents": 60000,
+        "taxCents": 4950,
+        "customerChargeCents": 94950,
+        "billedToDateCents": 94950,
+        "balanceCents": 94950
+      },
+      "digest": "a4b6768323b4bcaccf115034b7b10e983d31670a4854d752a21519f8c5cd5977"
+    }
+  },
+  "digest": "37a0d2ab737ffa913561e099d8685f6754c4f27b6d7065efce87342cafb3dc30"
+}

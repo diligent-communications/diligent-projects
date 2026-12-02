@@ -18,6 +18,7 @@ export function previewPacketDigest(packet: Packet | null | undefined) {
 
 /** Undefined leaves the digest unknown offline or for legacy acceptances. Null requires a working packet. */
 export function previewPacketMatches(packet: Packet | null | undefined, digest: string | null | undefined) {
+  if (digest === null) return packet?.schema === 'estimate-packet/v2' && previewPacketDigest(packet) === null;
   return digest === undefined || previewPacketDigest(packet) === digest;
 }
 
@@ -28,7 +29,8 @@ export function previewPinStep(record: LocalRecord, unsavedEdit: boolean, refres
   if (isWorkingRevision ? !canPinPreview(record, unsavedEdit) :
     unsavedEdit || !record.stored || record.browserSaveError || record.saveState !== 'synced') return 'wait';
   const pinned = record.pinnedPreview;
-  if (pinned?.packet.schema === 'estimate-packet/v1' && pinned.revision === revision && previewPacketMatches(pinned.packet, digest)
+  if ((pinned?.packet.schema === 'estimate-packet/v1' || pinned?.packet.schema === 'estimate-packet/v2')
+    && pinned.revision === revision && previewPacketMatches(pinned.packet, digest)
     && (!isWorkingRevision || sameJobSnapshot(pinned.snapshot, record.snapshot))) return 'shown';
   return 'pin';
 }

@@ -1,21 +1,21 @@
-import { estimateTaxFromRows, estimateTaxRows, estimateTotalLabel, parseManualCostCents, type EstimateDraft, type EstimateTableRow, type LineTableRow, type StructuredEstimate } from '../estimate/model.ts';
+import { estimateTotalLabel, parseManualCostCents, type EstimateAmounts, type EstimateDraft, type EstimateTableRow, type LineTableRow, type StructuredEstimate } from '../estimate/model.ts';
 import { proposalContent, proposalListFields, putProposalRow, removeProposalRow, type ProposalList, type ProposalRow, type ProposalCostRow } from '../estimate/proposal.ts';
 import { quantityEditUnresolved, type QuantityField } from '../estimate/quantity-input.ts';
 import type { SheetColumn } from '../grid/layout.ts';
 
-/** The 856 px wide layout follows estimate order. Item takes any spare room. */
+/** Item takes spare room. Unit, Lines and Helper give way first, in that order. */
 export const estimateColumns: SheetColumn[] = [
   { key: 'code', title: 'Code', type: 'text', width: 48, sortable: false, pin: 'left' },
-  { key: 'item', title: 'Item', type: 'text', width: 76, sortable: false, pin: 'left', grow: true },
-  { key: 'lines', title: 'Lines', type: 'number', width: 48, sortable: false },
+  { key: 'item', title: 'Item', type: 'text', width: 280, minWidth: 280, sortable: false, pin: 'left', grow: true },
+  { key: 'lines', title: 'Lines', type: 'number', width: 48, minWidth: 44, shrink: 2, sortable: false },
   { key: 'quantity', title: 'Qty', type: 'number', width: 72, sortable: false },
-  { key: 'unit', title: 'Unit', type: 'text', width: 80, sortable: false },
-  { key: 'unitCost', title: 'Unit cost', type: 'cents', width: 88, sortable: false },
-  { key: 'cost', title: 'My cost', type: 'cents', width: 108, sortable: false },
-  { key: 'markup', title: 'Markup', type: 'text', width: 88, sortable: false },
+  { key: 'unit', title: 'Unit', type: 'text', width: 80, minWidth: 56, shrink: 1, sortable: false },
+  { key: 'unitCost', title: 'Unit cost', type: 'cents', width: 108, minWidth: 108, sortable: false },
+  { key: 'cost', title: 'My cost', type: 'cents', width: 108, minWidth: 108, sortable: false },
+  { key: 'markup', title: 'Markup', type: 'text', width: 88, minWidth: 88, sortable: false },
   { key: 'tax', title: 'Tax', type: 'text', width: 44, sortable: false },
-  { key: 'charge', title: 'Total', type: 'cents', width: 108, sortable: false },
-  { key: 'helper', title: 'Helper', type: 'text', width: 96, sortable: false },
+  { key: 'charge', title: 'Total', type: 'cents', width: 108, minWidth: 108, sortable: false },
+  { key: 'helper', title: 'Helper', type: 'text', width: 96, minWidth: 80, shrink: 3, sortable: false },
 ];
 
 /** New desktop columns are part of the existing main cell on a phone, even in a kept layout. */
@@ -23,18 +23,17 @@ export const estimatePhoneColumns = estimateColumns.map((column) => column.key =
   ? { ...column, hidden: true, pin: undefined } : column);
 export const estimateNarrow = { main: 'item', side: 'quantity', sideWidth: 112 };
 
-type SheetAmounts = { costCents: number | null; markupCents: number | null; chargeCents: number | null };
+type SheetAmounts = EstimateAmounts & { markupCents: number | null };
 export type EstimateSheetRow =
   | { kind: 'band'; key: string; className: 'row-band-category' | 'row-band-sub'; name: string; chargeCents?: number | null }
   | { kind: 'category'; key: string; className: 'row-band-category'; categoryId: string; code: string; name: string;
-    chargeCents: number | null; empty: boolean }
+    totalCents: number | null; partial: boolean; empty: boolean }
   | { kind: 'add'; key: string; className: 'estimate-add'; entry: 'category' | 'item' | 'line'; parentId?: string }
   | ({ kind: 'item'; key: string; className: string; itemId: string; categoryId: string; code: string; name: string; lineCount: number;
     expanded: boolean; pricePending: boolean; helperLabel: string; manualCount: number; taxableLineCount: number; lineIds: string[] } & SheetAmounts)
   | { kind: 'line'; key: string; className: string; line: LineTableRow; itemId: string; overridden: boolean;
     lineMarkupBps: number | null; defaultMarkupBps: number }
   | ({ kind: 'total'; key: 'total'; className: 'row-total'; label: string; complete: boolean } & SheetAmounts)
-  | { kind: 'tax'; key: string; className: 'row-total'; label: string; chargeCents: number | null }
   | ProposalSheetRow;
 
 type ProposalEntry = { list: ProposalList; label: string; hasCost: boolean };
@@ -77,14 +76,7 @@ export function lineIdOfKey(key: string): string | null {
  * them). Null when no line has one. Missing is never zero.
  */
 export function estimateCostTotal(rows: readonly EstimateTableRow[]): number | null {
-  let total = 0;
-  let any = false;
-  for (const row of rows) {
-    if (row.kind !== 'line' || row.projection.chargeStatus !== 'ready' || row.projection.usedCostCents == null) continue;
-    total += row.projection.usedCostCents;
-    any = true;
-  }
-  return any ? total : null;
+  return estimateTotalLabel(rows).amounts.costCents;
 }
 
 /** Closing a row cannot hide an unresolved quantity, even when closing the whole sheet. */
@@ -99,14 +91,14 @@ export function keepPendingItems(draft: StructuredEstimate, open: ReadonlySet<st
 
 /** The phone uses the same right-hand column for the per-row value or control. */
 export function estimatePhoneValue(row: EstimateSheetRow): 'charge' | 'quantity' | undefined {
-  if (row.kind === 'item' || row.kind === 'total' || row.kind === 'tax' || row.kind === 'category' || (row.kind === 'band' && row.chargeCents !== undefined)) return 'charge';
+  if (row.kind === 'item' || row.kind === 'total' || row.kind === 'category' || (row.kind === 'band' && row.chargeCents !== undefined)) return 'charge';
   if (row.kind === 'line') return 'quantity';
 }
 
-function sheetAmounts(rows: readonly EstimateTableRow[], chargeCents: number | null): SheetAmounts {
-  const costCents = chargeCents === null ? null : estimateCostTotal(rows);
-  const markupCents = costCents === null || chargeCents === null ? null : chargeCents - costCents;
-  return { costCents, markupCents, chargeCents };
+function sheetAmounts(amounts: EstimateAmounts): SheetAmounts {
+  const { costCents, afterMarkupCents } = amounts;
+  const markupCents = costCents === null || afterMarkupCents === null ? null : afterMarkupCents - costCents;
+  return { ...amounts, markupCents };
 }
 
 export function estimateSheetRows(rows: readonly EstimateTableRow[], draft: StructuredEstimate,
@@ -134,8 +126,9 @@ export function estimateSheetRows(rows: readonly EstimateTableRow[], draft: Stru
   }
   for (const { categoryId, name, code } of draft.categories) {
     const items = categoryItems.get(categoryId) ?? [];
+    const category = estimateTotalLabel(categoryLines.get(categoryId) ?? []);
     sheet.push({ kind: 'category', key: `band:${categoryId}`, className: 'row-band-category', categoryId, code, name, empty: items.length === 0,
-      chargeCents: estimateTotalLabel(categoryLines.get(categoryId) ?? []).cents });
+      totalCents: category.amounts.totalCents, partial: category.incompleteCount > 0 });
     for (const item of items) {
       const details = itemLines.get(item.itemId) ?? [];
       const total = estimateTotalLabel(details);
@@ -148,7 +141,9 @@ export function estimateSheetRows(rows: readonly EstimateTableRow[], draft: Stru
         className: manualCount ? 'row-item tone-red' : 'row-item', expanded, pricePending, manualCount,
         helperLabel: manualCount ? `${manualCount} manual` : needsQuantity ? 'Needs a quantity' : needsUnitCost ? 'Needs a unit cost' : 'Calculated',
         lineCount: details.length, taxableLineCount: details.filter((line) => line.taxable).length, lineIds: details.map((line) => line.lineId),
-        ...sheetAmounts(details, pricePending ? null : total.cents) });
+        ...sheetAmounts(total.amounts),
+        // Keep the two pre-tax columns blank until all of the item's prices are known.
+        ...(pricePending ? { costCents: null, markupCents: null } : {}) });
       if (!expanded) continue;
       for (const line of details) {
         const overridden = line.projection.link === 'overridden';
@@ -160,11 +155,8 @@ export function estimateSheetRows(rows: readonly EstimateTableRow[], draft: Stru
     if (!locked) sheet.push({ kind: 'add', key: estimateAddKey('item', categoryId), className: 'estimate-add', entry: 'item', parentId: categoryId });
   }
   if (!locked) sheet.push({ kind: 'add', key: estimateAddKey('category'), className: 'estimate-add', entry: 'category' });
-  const total = estimateTotalLabel([...rows]);
-  sheet.push({ kind: 'total', key: 'total', className: 'row-total', label: total.label, ...sheetAmounts(rows, total.cents), complete: total.incompleteCount === 0 });
-  for (const { key, label, cents } of estimateTaxRows(draft.taxRateBps, estimateTaxFromRows(draft.taxRateBps, rows))) {
-    sheet.push({ kind: 'tax', key, className: 'row-total', label, chargeCents: cents });
-  }
+  const total = estimateTotalLabel(rows);
+  sheet.push({ kind: 'total', key: 'total', className: 'row-total', label: total.label, ...sheetAmounts(total.amounts), complete: total.incompleteCount === 0 });
   const proposal = proposalContent(draft);
   sheet.push({ kind: 'band', key: 'proposal', className: 'row-band-category', name: 'Proposal' });
   for (const { name, ...entry } of proposalSections) {

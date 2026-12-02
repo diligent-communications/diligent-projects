@@ -1,0 +1,368 @@
+{
+  "revision": 5,
+  "snapshot": {
+    "jobId": "SYN-ESTIMATE-ISSUE-144",
+    "customerName": "Synthetic Customer",
+    "customerPhone": "",
+    "siteLabel": "Synthetic Site",
+    "templateId": "rough-bid-starter",
+    "draft": {
+      "jobId": "SYN-ESTIMATE-ISSUE-144",
+      "templateId": "rough-bid-starter",
+      "templateName": "Synthetic rough bid starter",
+      "defaultMarkupBps": 1000,
+      "taxApplied": false,
+      "taxRateBps": 825,
+      "categories": [
+        {
+          "categoryId": "rough-carpentry",
+          "code": "0600",
+          "name": "Rough carpentry"
+        },
+        {
+          "categoryId": "flooring",
+          "code": "0900",
+          "name": "Flooring"
+        }
+      ],
+      "items": [
+        {
+          "itemId": "framing",
+          "categoryId": "rough-carpentry",
+          "code": "0610",
+          "name": "Framing"
+        },
+        {
+          "itemId": "flooring-and-doors",
+          "categoryId": "flooring",
+          "code": "0910",
+          "name": "Flooring and doors"
+        }
+      ],
+      "lines": [
+        {
+          "lineId": "materials",
+          "categoryId": "rough-carpentry",
+          "itemId": "framing",
+          "name": "Materials",
+          "unit": "piece",
+          "note": "Synthetic framing pieces at a starter unit cost.",
+          "quantityThousandths": 10000,
+          "unitCostCents": 2000,
+          "markupBps": 1000,
+          "taxable": true,
+          "manualCostCents": null,
+          "link": "calculated"
+        },
+        {
+          "lineId": "carpet",
+          "categoryId": "flooring",
+          "itemId": "flooring-and-doors",
+          "name": "Carpet",
+          "unit": "allowance",
+          "note": "$0.00 lower-cost carpet substitution covered under the laminate flooring allowance. There is no added charge when carpet is substituted for laminate.",
+          "quantityThousandths": 1000,
+          "unitCostCents": 0,
+          "markupBps": 0,
+          "taxable": true,
+          "manualCostCents": null,
+          "link": "calculated"
+        },
+        {
+          "lineId": "exterior-doors",
+          "categoryId": "flooring",
+          "itemId": "flooring-and-doors",
+          "name": "Exterior doors",
+          "unit": "each",
+          "note": "Opening count is unknown until the doors are measured.",
+          "quantityThousandths": 2000,
+          "unitCostCents": 45000,
+          "markupBps": 1000,
+          "taxable": false,
+          "manualCostCents": null,
+          "link": "calculated"
+        }
+      ]
+    },
+    "documents": []
+  },
+  "packet": {
+    "schema": "estimate-packet/v1",
+    "jobId": "SYN-ESTIMATE-ISSUE-144",
+    "customerName": "Synthetic Customer",
+    "siteLabel": "Synthetic Site",
+    "revision": 5,
+    "taxApplied": false,
+    "taxRateBps": 825,
+    "tax": {
+      "taxableCents": 22000,
+      "taxCents": 1815,
+      "totalWithTaxCents": 122815,
+      "partial": false
+    },
+    "contractorChargeCents": 121000,
+    "lines": [
+      {
+        "id": "materials",
+        "name": "Materials",
+        "category": "Rough carpentry",
+        "unit": "piece",
+        "quantity": 10,
+        "costCents": 20000,
+        "chargeCents": 22000,
+        "taxable": true,
+        "explanation": null,
+        "responsibility": "Contractor"
+      },
+      {
+        "id": "carpet",
+        "name": "Carpet",
+        "category": "Flooring",
+        "unit": "allowance",
+        "quantity": 1,
+        "costCents": 0,
+        "chargeCents": 0,
+        "taxable": true,
+        "explanation": "$0.00 lower-cost carpet substitution covered under the laminate flooring allowance. There is no added charge when carpet is substituted for laminate.",
+        "responsibility": "Contractor"
+      },
+      {
+        "id": "exterior-doors",
+        "name": "Exterior doors",
+        "category": "Flooring",
+        "unit": "each",
+        "quantity": 2,
+        "costCents": 90000,
+        "chargeCents": 99000,
+        "taxable": false,
+        "explanation": null,
+        "responsibility": "Contractor"
+      }
+    ],
+    "incomplete": [],
+    "specifications": [],
+    "ownerPaid": [],
+    "ownerPaidKnownCents": 0,
+    "ownerPaidUnknownCount": 0,
+    "schedule": null,
+    "plans": [],
+    "exclusions": [],
+    "ownerObligations": [],
+    "business": null,
+    "contract": {
+      "wording": "",
+      "signerName": "",
+      "signerTitle": "",
+      "terms": {
+        "pricing": "fixed_price",
+        "costPlusLines": [],
+        "contingencyCents": null
+      }
+    },
+    "digest": "a71c835cbf0e5c04ae74da1cd20e27cb94b8b939818bd25b0181686168de845c"
+  },
+  "contract": {
+    "status": "signed_copy_pending",
+    "acceptedRevision": 5,
+    "packetDigest": "a71c835cbf0e5c04ae74da1cd20e27cb94b8b939818bd25b0181686168de845c",
+    "signings": [
+      {
+        "signingId": "sign",
+        "estimateRevision": 5,
+        "packetDigest": "a71c835cbf0e5c04ae74da1cd20e27cb94b8b939818bd25b0181686168de845c",
+        "signedBy": "Synthetic Customer",
+        "signedOn": "2020-01-01",
+        "recordedAt": "2026-12-01T19:00:00.000Z",
+        "actor": {
+          "kind": "agent",
+          "label": "Synthetic agent"
+        },
+        "requestId": "sign",
+        "document": null,
+        "void": null
+      }
+    ]
+  },
+  "book": {
+    "jobId": "SYN-ESTIMATE-ISSUE-144",
+    "pricing": "fixed_price",
+    "customerLabel": "Synthetic Customer",
+    "jobLabel": "Synthetic Site",
+    "categories": [
+      {
+        "categoryId": "rough-carpentry",
+        "name": "Rough carpentry",
+        "code": "0600"
+      },
+      {
+        "categoryId": "flooring",
+        "name": "Flooring",
+        "code": "0900"
+      }
+    ],
+    "lines": [
+      {
+        "lineId": "materials",
+        "pricing": "fixed_price",
+        "categoryId": "rough-carpentry",
+        "label": "Materials",
+        "approvedCents": 22000,
+        "markupBps": 1000,
+        "manualCostCents": null,
+        "overrideCostCents": null,
+        "done": false,
+        "costCode": "0610",
+        "itemId": "framing",
+        "itemCode": "0610",
+        "itemName": "Framing"
+      },
+      {
+        "lineId": "carpet",
+        "pricing": "fixed_price",
+        "categoryId": "flooring",
+        "label": "Carpet",
+        "approvedCents": 0,
+        "markupBps": 0,
+        "manualCostCents": null,
+        "overrideCostCents": null,
+        "done": false,
+        "costCode": "0910",
+        "itemId": "flooring-and-doors",
+        "itemCode": "0910",
+        "itemName": "Flooring and doors"
+      },
+      {
+        "lineId": "exterior-doors",
+        "pricing": "fixed_price",
+        "categoryId": "flooring",
+        "label": "Exterior doors",
+        "approvedCents": 99000,
+        "markupBps": 1000,
+        "manualCostCents": null,
+        "overrideCostCents": null,
+        "done": false,
+        "costCode": "0910",
+        "itemId": "flooring-and-doors",
+        "itemCode": "0910",
+        "itemName": "Flooring and doors"
+      }
+    ],
+    "contingency": {
+      "label": "Contingency",
+      "fundedCents": null
+    },
+    "draws": [],
+    "bills": [],
+    "estimateHistory": [
+      {
+        "kind": "accepted",
+        "estimateRevision": 5,
+        "actor": {
+          "kind": "agent",
+          "label": "Synthetic agent"
+        },
+        "at": "2026-12-01T19:00:00.000Z"
+      }
+    ],
+    "acceptedPackets": [
+      {
+        "estimateRevision": 5,
+        "acceptedAt": "2026-12-01T19:00:00.000Z",
+        "packet": {
+          "schema": "estimate-packet/v1",
+          "jobId": "SYN-ESTIMATE-ISSUE-144",
+          "customerName": "Synthetic Customer",
+          "siteLabel": "Synthetic Site",
+          "revision": 5,
+          "taxApplied": false,
+          "taxRateBps": 825,
+          "tax": {
+            "taxableCents": 22000,
+            "taxCents": 1815,
+            "totalWithTaxCents": 122815,
+            "partial": false
+          },
+          "contractorChargeCents": 121000,
+          "lines": [
+            {
+              "id": "materials",
+              "name": "Materials",
+              "category": "Rough carpentry",
+              "unit": "piece",
+              "quantity": 10,
+              "costCents": 20000,
+              "chargeCents": 22000,
+              "taxable": true,
+              "explanation": null,
+              "responsibility": "Contractor"
+            },
+            {
+              "id": "carpet",
+              "name": "Carpet",
+              "category": "Flooring",
+              "unit": "allowance",
+              "quantity": 1,
+              "costCents": 0,
+              "chargeCents": 0,
+              "taxable": true,
+              "explanation": "$0.00 lower-cost carpet substitution covered under the laminate flooring allowance. There is no added charge when carpet is substituted for laminate.",
+              "responsibility": "Contractor"
+            },
+            {
+              "id": "exterior-doors",
+              "name": "Exterior doors",
+              "category": "Flooring",
+              "unit": "each",
+              "quantity": 2,
+              "costCents": 90000,
+              "chargeCents": 99000,
+              "taxable": false,
+              "explanation": null,
+              "responsibility": "Contractor"
+            }
+          ],
+          "incomplete": [],
+          "specifications": [],
+          "ownerPaid": [],
+          "ownerPaidKnownCents": 0,
+          "ownerPaidUnknownCount": 0,
+          "schedule": null,
+          "plans": [],
+          "exclusions": [],
+          "ownerObligations": [],
+          "business": null,
+          "contract": {
+            "wording": "",
+            "signerName": "",
+            "signerTitle": "",
+            "terms": {
+              "pricing": "fixed_price",
+              "costPlusLines": [],
+              "contingencyCents": null
+            }
+          },
+          "digest": "a71c835cbf0e5c04ae74da1cd20e27cb94b8b939818bd25b0181686168de845c"
+        }
+      }
+    ],
+    "contract": {
+      "signings": [
+        {
+          "signingId": "sign",
+          "estimateRevision": 5,
+          "packetDigest": "a71c835cbf0e5c04ae74da1cd20e27cb94b8b939818bd25b0181686168de845c",
+          "signedBy": "Synthetic Customer",
+          "signedOn": "2020-01-01",
+          "recordedAt": "2026-12-01T19:00:00.000Z",
+          "actor": {
+            "kind": "agent",
+            "label": "Synthetic agent"
+          },
+          "requestId": "sign",
+          "document": null,
+          "void": null
+        }
+      ]
+    }
+  }
+}

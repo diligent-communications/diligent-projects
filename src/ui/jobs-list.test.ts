@@ -3,6 +3,7 @@
  * Billing screen tests are.
  */
 import assert from 'node:assert/strict';
+import { grownColumns } from '../grid/column-widths.ts';
 import { readFileSync } from 'node:fs';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -36,6 +37,9 @@ test('Jobs is a grid of job, customer, site and stage; a phone shows the job on 
   assert.deepEqual(jobNarrow, { main: 'job', side: 'stage', sideWidth: 112 });
   // Beside the 192 px sidebar at a 1280 px window, with the page's 16 px gutters, every column fits.
   assert.ok(jobColumns.reduce((sum, column) => sum + column.width, 0) <= 1280 - 192 - 32);
+  for (const [room, site] of [[1681, 1027], [1201, 547]] as const) {
+    assert.deepEqual(grownColumns(jobColumns, room, [], room, new Map([['customer', 366]])).map(({ width }) => width), [160, 366, site, 128]);
+  }
 
   const rows = jobRows([
     { jobId: 'SYN-JOB-1', customerName: 'Sample Customer', siteLabel: '12 Test Lane', stage: 'prospect' },
@@ -94,7 +98,7 @@ test('the empty estimate packet is paper alone, with pricing and incomplete line
   assert.match(rule(estimate, '.packet-sheet h1'), /font-size: 1\.6rem;/);
 });
 
-test('the shared proposal paper renders the two tax rows and reads historical paper with no tax totals', async () => {
+test('shared papers show tax-inclusive amounts and preserve both generations of historical print text', async () => {
   const { PacketPreview } = await vite.ssrLoadModule('/src/ui/PacketPreview.tsx') as PacketModule;
   const template = freezeTemplate(templateData as EstimateTemplate);
   const jobId = 'SYN-PAPER-TAX';
@@ -102,17 +106,28 @@ test('the shared proposal paper renders the two tax rows and reads historical pa
   const snapshot = { jobId, customerName: 'Synthetic Customer', customerPhone: '', siteLabel: '12 Test Lane', templateId: template.id, draft, documents: [] };
   const packet = buildPacket(snapshot, 3, template);
   const proposal = renderToStaticMarkup(createElement(PacketPreview, { packet, view: 'proposal' }));
-  assert.match(proposal, /data-contractor-charge="22000"[^>]*>\$220\.00[\s\S]*data-proposal-tax="tax"><strong>Tax 8\.4% on \$220\.00 \(partial\)<\/strong><strong>\$18\.48/);
-  assert.match(proposal, /data-proposal-tax="total-with-tax"><strong>Total with tax \(partial\)<\/strong><strong>\$238\.48/);
+  assert.match(proposal, /data-line="materials".*data-label="Amount">\$238\.48/);
+  assert.match(proposal, /data-contractor-charge="23848"[^>]*>\$238\.48/);
+  assert.doesNotMatch(proposal, /data-proposal-tax|Total with tax|Tax not applied/);
   assert.equal(packet.incomplete.find(({ id }) => id === 'exterior-doors')?.taxable, true);
   assert.equal(packet.lines.find(({ id }) => id === 'carpet')?.taxable, false);
   const contract = renderToStaticMarkup(createElement(PacketPreview, { packet, view: 'contract' }));
-  assert.doesNotMatch(contract, /Total with tax|\$238\.48/);
+  assert.match(contract, /data-contractor-charge="23848"[^>]*>\$238\.48.*data-label="Amount">\$238\.48/);
+  assert.doesNotMatch(contract, /data-proposal-tax|Total with tax|Tax not applied/);
   const historical = JSON.parse(readFileSync(new URL('../../checks/fixtures/estimate-before-tax.json', import.meta.url), 'utf8')) as { packet: Packet };
   const old = renderToStaticMarkup(createElement(PacketPreview, { packet: historical.packet, view: 'proposal' }));
   assert.match(old, /data-contractor-charge="121000"[^>]*>\$1,210\.00/);
   assert.match(old, /Tax not applied/);
   assert.doesNotMatch(old, /data-proposal-tax|Total with tax/);
+  const issue144 = JSON.parse(readFileSync(new URL('../../checks/fixtures/estimate-issue-144.json', import.meta.url), 'utf8')) as { packet: Packet };
+  const oldTax = renderToStaticMarkup(createElement(PacketPreview, { packet: issue144.packet, view: 'proposal' }));
+  assert.match(oldTax, /data-contractor-charge="121000"[^>]*>\$1,210\.00/);
+  assert.match(oldTax, /data-proposal-tax="tax"><strong>Tax 8\.25% on \$220\.00<\/strong><strong>\$18\.15/);
+  assert.match(oldTax, /data-proposal-tax="total-with-tax"><strong>Total with tax<\/strong><strong>\$1,228\.15/);
+  for (const frozen of [historical.packet, issue144.packet]) {
+    const paper = renderToStaticMarkup(createElement(PacketPreview, { packet: frozen, view: 'contract' }));
+    assert.match(paper, /data-contractor-charge="121000"[^>]*>\$1,210\.00.*Tax not applied/);
+  }
 });
 
 test('the proposal prints its saved sections and the contract prints frozen wording only after acceptance', async () => {
@@ -167,6 +182,7 @@ test('the proposal prints its saved sections and the contract prints frozen word
   const frozen = renderToStaticMarkup(createElement(PacketPreview, { packet: accepted, view: 'contract', estimateStatus: `Accepted estimate · ${digest}` }));
   assert.match(frozen, /data-print-identity="">Job SYN-PAPER\. Saved revision 3\. Accepted estimate · a{64}/);
   assert.match(frozen, /data-contractor-charge="170500">\$1,705\.00/);
-  assert.match(frozen, /Fixed-Price.*8\.25% markup.*Contingency approved.*\$500\.00.*Tax not applied/);
+  assert.match(frozen, /Fixed-Price.*8\.25% markup.*Contingency approved.*\$500\.00/);
+  assert.doesNotMatch(frozen, /Tax not applied/);
   assert.match(frozen, /<h2>Terms<\/h2>.*Wording held for the contract\..*<h2>Signatures<\/h2>.*Synthetic Signer · Builder/);
 });

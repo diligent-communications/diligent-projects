@@ -1,5 +1,31 @@
 import type { SheetColumn } from './layout.ts';
 
+/** Measure the actual cell font, including both cell insets and the column rule. */
+export function sheetTextWidths(
+  root: HTMLElement,
+  columns: readonly SheetColumn[],
+  rows: readonly { values: Record<string, string | number | null> }[],
+) {
+  const widths = new Map<string, number>();
+  for (const { key, fitText } of columns) {
+    if (!fitText) continue;
+    const cell = root.querySelector<HTMLElement>(`.tabulator-cell[tabulator-field="_b_${CSS.escape(key)}"]`);
+    const text = cell?.querySelector<HTMLElement>('.row-title, .cell-text > span');
+    const canvas = root.ownerDocument.createElement('canvas').getContext('2d');
+    if (!cell || !text || !canvas) continue;
+    const style = getComputedStyle(cell);
+    const font = getComputedStyle(text);
+    canvas.font = `${font.fontWeight} ${font.fontSize} ${font.fontFamily}`;
+    const insets = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight) + parseFloat(style.borderRightWidth);
+    const longest = rows.reduce((width, row) => {
+      const name = row.values[key];
+      return typeof name === 'string' ? Math.max(width, canvas.measureText(name).width) : width;
+    }, 0);
+    widths.set(key, Math.ceil(longest + insets));
+  }
+  return widths;
+}
+
 const BAND_TITLE = ':is(.row-band-category, .row-band-sub) .band-title';
 
 /** Decorate the DOM the pinned grid owns. Its own layout controls can replace the headers and rows. */

@@ -183,10 +183,3 @@
   .theme-option .settings-label { flex-basis: 100%; }
   .theme-option .theme-swatches-pair { flex: 1 0 100%; }
 }
-
-/* The sheet uses Primer's emphasis alias for bands as well as accent controls. */
-@media screen {
-  .sheet-grid .row-band-category {
-    --fgColor-onEmphasis: var(--theme-band-category-text);
-  }
-}

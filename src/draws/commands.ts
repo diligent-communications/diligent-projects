@@ -3,7 +3,9 @@ import {
   applySuggestion,
   applyPercentComplete,
   assertBookComputable,
+  freezeCostPlusPrices,
   billRemainder,
+  chooseContingencyTax,
   createDraft,
   fundContingency,
   markLineDone,
@@ -17,7 +19,6 @@ import {
   setLineNote,
   setManualCost,
   setMarkup,
-  setTaxRate,
 } from './engine.ts';
 import { DrawsError, type Actor, type BillDocument, type ContingencyRow, type DrawBook } from './model.ts';
 import { issueDraw } from './packet.ts';
@@ -25,6 +26,7 @@ import {
   addChangeOrder,
   approveChangeOrder,
   attachChangeOrderDocument,
+  chooseChangeOrderTax,
   removeChangeOrder,
   updateChangeOrder,
   voidChangeOrder,
@@ -65,9 +67,11 @@ export type DrawCommand =
   | { type: 'rename_line'; lineId: string; label: string }
   | { type: 'fund_contingency'; fundedCents: number | null }
   | { type: 'add_contingency_row'; drawId: string; row: ContingencyRow }
+  | { type: 'choose_contingency_tax'; drawId: string; rowId: string; taxable: boolean }
   | { type: 'remove_contingency_row'; drawId: string; rowId: string }
   | { type: 'add_change_order'; changeOrder: ChangeOrderInput }
   | { type: 'update_change_order'; changeOrderId: string; changes: ChangeOrderChanges }
+  | { type: 'choose_change_order_tax'; changeOrderId: string; taxable: boolean }
   | { type: 'remove_change_order'; changeOrderId: string }
   | { type: 'approve_change_order'; changeOrderId: string; approvedBy: string; approvedOn: string }
   | { type: 'void_change_order'; changeOrderId: string; reason: string }
@@ -107,9 +111,11 @@ export const drawCommandTypes: readonly DrawCommandType[] = [
   'rename_line',
   'fund_contingency',
   'add_contingency_row',
+  'choose_contingency_tax',
   'remove_contingency_row',
   'add_change_order',
   'update_change_order',
+  'choose_change_order_tax',
   'remove_change_order',
   'approve_change_order',
   'void_change_order',
@@ -142,6 +148,7 @@ export type CommandContext = {
  */
 export function applyDrawCommand(book: DrawBook, command: DrawCommand, context: CommandContext): DrawBook {
   const next = applyUnchecked(book, command, context);
+  freezeCostPlusPrices(next);
   assertBookComputable(next);
   return next;
 }
@@ -155,7 +162,7 @@ function applyUnchecked(book: DrawBook, command: DrawCommand, context: CommandCo
     case 'mark_draw_final':
       return markDrawFinal(book, command.drawId, command.final);
     case 'set_tax_rate':
-      return setTaxRate(book, command.drawId, command.taxRateBps);
+      throw new DrawsError('tax_rate_from_estimate');
     case 'apply_suggestion':
       return applySuggestion(book, command.drawId, command.lineId);
     case 'set_line_amount':
@@ -180,12 +187,16 @@ function applyUnchecked(book: DrawBook, command: DrawCommand, context: CommandCo
       return fundContingency(book, command.fundedCents);
     case 'add_contingency_row':
       return addContingencyRow(book, command.drawId, command.row);
+    case 'choose_contingency_tax':
+      return chooseContingencyTax(book, command.drawId, command.rowId, command.taxable);
     case 'remove_contingency_row':
       return removeContingencyRow(book, command.drawId, command.rowId);
     case 'add_change_order':
       return addChangeOrder(book, command.changeOrder);
     case 'update_change_order':
       return updateChangeOrder(book, command.changeOrderId, command.changes);
+    case 'choose_change_order_tax':
+      return chooseChangeOrderTax(book, command.changeOrderId, command.taxable);
     case 'remove_change_order':
       return removeChangeOrder(book, command.changeOrderId);
     case 'approve_change_order':
@@ -250,8 +261,10 @@ export function parseDrawCommand(value: unknown): DrawCommand {
     set_markup: ['lineId'],
     rename_line: ['lineId', 'label'],
     add_contingency_row: ['drawId'],
+    choose_contingency_tax: ['drawId', 'rowId'],
     remove_contingency_row: ['drawId', 'rowId'],
     update_change_order: ['changeOrderId'],
+    choose_change_order_tax: ['changeOrderId'],
     remove_change_order: ['changeOrderId'],
     approve_change_order: ['changeOrderId', 'approvedBy', 'approvedOn'],
     void_change_order: ['changeOrderId', 'reason'],
@@ -286,6 +299,9 @@ export function parseDrawCommand(value: unknown): DrawCommand {
   }
   if (type === 'mark_line_done' && typeof record.done !== 'boolean') throw new DrawsError('command_field_invalid', { field: 'done' });
   if (type === 'mark_draw_final' && typeof record.final !== 'boolean') throw new DrawsError('command_field_invalid', { field: 'final' });
+  if ((type === 'choose_change_order_tax' || type === 'choose_contingency_tax') && typeof record.taxable !== 'boolean') {
+    throw new DrawsError('command_field_invalid', { field: 'taxable' });
+  }
   if (type === 'issue_draw' && record.issueDate !== undefined && typeof record.issueDate !== 'string') throw new DrawsError('command_field_invalid', { field: 'issueDate' });
   if (type === 'issue_draw' && record.billToCustomerId !== undefined && typeof record.billToCustomerId !== 'string') throw new DrawsError('command_field_invalid', { field: 'billToCustomerId' });
   if (type === 'add_contingency_row' && (!record.row || typeof record.row !== 'object')) {
