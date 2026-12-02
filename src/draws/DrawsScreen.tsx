@@ -32,7 +32,7 @@ import {
 import type { DrawCommand } from './commands.ts';
 import { DrawHelperPanel, sheetMoney } from './DrawHelperPanel.tsx';
 import { ChangeOrderPane, changeOrderMessageRow, changeOrderSheetRows, useChangeOrderControls } from './ChangeOrderPane.tsx';
-import { columnsAtWidth, contingencyKey, costPlusDrawColumns, drawColumns, drawKindLabel, drawNarrow, drawSheetRows, lineIdOfKey, lineKey } from './draws-sheet.ts';
+import { columnsForGrowth, contingencyKey, costPlusDrawColumns, drawColumns, drawKindLabel, drawNarrow, drawSheetRows, ITEM_GROWS_FROM, lineIdOfKey, lineKey } from './draws-sheet.ts';
 import type { BillToChoice, DrawsBillingReads, drawsScreenHooks } from './http-transport.ts';
 import { invoiceHref } from '../billing/BillingChrome.tsx';
 import { SheetGrid, useNarrowScreen, type SheetRow } from '../grid/SheetGrid.tsx';
@@ -181,7 +181,7 @@ export function DrawsScreen(props: Props) {
   return <DrawsScreenForJob key={startBook.jobId} {...props} />;
 }
 
-/** True from this window width up. The grid grows a flagged column on every screen wider than 600 px, so Draws withholds the flag below 1000 px. */
+/** True from this window width up. The grid grows a flagged column on every screen wider than 600 px, so Draws withholds the flag until {@link ITEM_GROWS_FROM}. */
 function useMinWidth(px: number): boolean {
   const query = `(min-width: ${px}px)`;
   const [matches, setMatches] = useState(() => typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia(query).matches);
@@ -221,9 +221,9 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   }
   const drawId = resolveDrawId(book, chosenDrawId);
   const narrow = useNarrowScreen();
-  const itemGrows = useMinWidth(1000);
+  const itemGrows = useMinWidth(ITEM_GROWS_FROM);
   const columns = useMemo(
-    () => columnsAtWidth(book.pricing === 'cost_plus' ? costPlusDrawColumns : drawColumns, itemGrows ? 1000 : 0),
+    () => columnsForGrowth(book.pricing === 'cost_plus' ? costPlusDrawColumns : drawColumns, itemGrows),
     [book.pricing, itemGrows],
   );
   // The row with focus (a wide screen's pane follows it), the row a phone opened with a tap, and the row whose pane

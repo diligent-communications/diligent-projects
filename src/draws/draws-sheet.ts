@@ -21,13 +21,18 @@ import { groupLinesForPacket } from './packet.ts';
 /** Item grows into spare room from this window width. Below it the declared widths stay, including on a phone. */
 export const ITEM_GROWS_FROM = 1000;
 
+/** The declared columns, with Item's growth left off unless `grows` is set. */
+export function columnsForGrowth<T extends SheetColumn>(columns: readonly T[], grows: boolean): readonly T[] {
+  if (grows) return columns;
+  return columns.map((column) => (column.grow ? { ...column, grow: false } : column));
+}
+
 /**
- * The columns the sheet uses at this window width. Item keeps `grow` only at {@link ITEM_GROWS_FROM} and wider;
- * below that the flag is left off, so the grid's wide-screen growth does not change the column.
+ * The columns the sheet uses at this window width. Item keeps `grow` only at {@link ITEM_GROWS_FROM} and wider.
+ * The screen's media query uses that same value.
  */
 export function columnsAtWidth<T extends SheetColumn>(columns: readonly T[], windowWidth: number): readonly T[] {
-  if (windowWidth >= ITEM_GROWS_FROM) return columns;
-  return columns.map((column) => (column.grow ? { ...column, grow: false } : column));
+  return columnsForGrowth(columns, windowWidth >= ITEM_GROWS_FROM);
 }
 
 export const drawColumns: SheetColumn[] = [
