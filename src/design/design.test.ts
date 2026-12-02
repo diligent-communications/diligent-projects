@@ -255,8 +255,9 @@ test('a sheet grows a column only on an uncapped page, so the helper pane openin
     assert.ok(app.includes(`estimate-app ${sheet.shell}`), `${sheet.shell} is a page JobApp draws`);
     if (/grow: true/.test(read(sheet.file))) assert.ok(uncapped(sheet.shell), `${sheet.file} grows a column, so its page ${sheet.shell} must not be capped`);
   }
-  // Both kinds are covered: Draws is still a capped page (1120 px), and Estimate an uncapped one.
-  assert.equal(uncapped('draws-shell'), false, 'the Draws page keeps its cap');
+  // Draws grows Item, so its page is uncapped, the same as Estimate. A capped page is still checked below:
+  // the open and closed pane would count different rooms, and the grid would be made again on every toggle.
+  assert.equal(uncapped('draws-shell'), true, 'the Draws page is not capped');
   assert.equal(uncapped('estimate-shell'), true);
 
   // Why a capped page may not grow: the pane takes less than its own width from the sheet there, so the room counted

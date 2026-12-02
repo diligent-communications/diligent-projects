@@ -15,10 +15,11 @@ import { groupLinesForPacket } from './packet.ts';
  * beside the helper pane at a 1280 px window (751 px of room with a page scroll bar). Cells on this sheet have 4 px
  * of padding a side (draws.css). Measured at 14 px: Approved, Prior, This Draw and Left hold $9,999,999.99 in the
  * totals row's semibold (89 px); Suggested holds a line's $999,999.99 (74 px); Status the longest word, "Above
- * target" (71 px). Item gives the most; a long name ends in an ellipsis and the row's other cells stay whole.
+ * target" (71 px). Item gives the most and is the one column that grows into spare room; a long name ends in an
+ * ellipsis and the row's other cells stay whole.
  */
 export const drawColumns: SheetColumn[] = [
-  { key: 'item', title: 'Item', type: 'text', width: 104, sortable: false, pin: 'left' },
+  { key: 'item', title: 'Item', type: 'text', width: 104, sortable: false, pin: 'left', grow: true },
   { key: 'approved', title: 'Approved', type: 'cents', width: 98, sortable: false },
   { key: 'prior', title: 'Prior', type: 'cents', width: 98, sortable: false },
   { key: 'thisDraw', title: 'This Draw', type: 'cents', width: 98, sortable: false },

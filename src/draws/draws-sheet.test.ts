@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { applyDrawCommand, type CommandContext, type DrawCommand } from './commands.ts';
+import { grownColumns } from '../grid/layout.ts';
 import { costPlusDrawColumns, drawColumns, drawLineTotals, drawNarrow, drawSheetRows, lineIdOfKey, lineKey, lineLimitCell, statusWord } from './draws-sheet.ts';
 import { drawHelperRows, drawTotals } from './engine.ts';
 import { syntheticDrawBook } from './fixtures.ts';
@@ -48,6 +49,35 @@ test('Draws sheet: nine columns, the helper columns last, nothing sorts, This Dr
   assert.ok(drawColumns.reduce((sum, column) => sum + column.width, 0) <= 751);
   // With 4 px of padding a side, the totals' $9,999,999.99 in semibold (89 px) fits Approved, Prior, This Draw and Left.
   for (const key of ['approved', 'prior', 'thisDraw', 'left']) assert.ok(drawColumns.find((column) => column.key === key)!.width >= 89 + 9, key);
+});
+
+test('Draws columns grow Item and only Item', () => {
+  const widthOf = (columns: readonly { key: string; width: number }[]) => Object.fromEntries(columns.map((column) => [column.key, column.width]));
+  const fixed = widthOf(drawColumns);
+  const plus = widthOf(costPlusDrawColumns);
+  assert.equal(drawColumns.find((column) => column.key === 'item')?.grow, true);
+  assert.equal(costPlusDrawColumns.find((column) => column.key === 'item')?.grow, true);
+  assert.deepEqual(drawColumns.filter((column) => column.grow).map((column) => column.key), ['item']);
+  assert.deepEqual(costPlusDrawColumns.filter((column) => column.grow).map((column) => column.key), ['item']);
+  const rooms = [
+    [752, 104, 152],
+    [880, 232, 280],
+    [1360, 712, 760],
+  ] as const;
+  for (const [room, item, plusItem] of rooms) {
+    const grown = grownColumns(drawColumns, room);
+    const grownPlus = grownColumns(costPlusDrawColumns, room);
+    assert.equal(grown.find((column) => column.key === 'item')?.width, item, `fixed-price Item at ${room}`);
+    assert.equal(grownPlus.find((column) => column.key === 'item')?.width, plusItem, `Cost-Plus Item at ${room}`);
+    for (const column of grown) {
+      if (column.key === 'item') continue;
+      assert.equal(column.width, fixed[column.key], `${column.key} at ${room}`);
+    }
+    for (const column of grownPlus) {
+      if (column.key === 'item') continue;
+      assert.equal(column.width, plus[column.key], `Cost-Plus ${column.key} at ${room}`);
+    }
+  }
 });
 
 test('Draws sheet: tinted category rows, lines total, Change orders controls and the Contingency rows', () => {

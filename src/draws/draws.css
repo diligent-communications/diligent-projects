@@ -1,9 +1,15 @@
 /*
  * Draws. The sheet is the shared grid (src/design/sheet.css), the header is the shell's one line and the Draw
- * Helper is the shell's helper pane (src/design/ui.css). What is left here: the sheet's few Draws rules, the alert
- * strips under the header, the issue box under the sheet, vendor bills and the Draw packet. Every rule is scoped
- * under .draws-screen, so nothing here reaches another screen.
+ * Helper is the shell's helper pane (src/design/ui.css). What is left here: the page width, the sheet's few Draws
+ * rules, the alert strips under the header, the issue box under the sheet, vendor bills and the Draw packet.
+ * Screen rules are scoped under .draws-screen, so nothing here reaches another screen. The one rule outside it
+ * lifts this page's width cap.
  */
+
+/* The page's full width beside the sidebar, with the shell's 16 px gutter, as Estimate. */
+.estimate-app.draws-shell {
+  max-width: none;
+}
 
 .draws-screen,
 .draws-screen .draw-packet {
