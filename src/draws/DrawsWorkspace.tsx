@@ -1,16 +1,20 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { registerDeviceAdapter } from '../offline/device-edits-bridge.ts';
+import { isDevicePageOrigin } from '../offline/device-edits.ts';
+import { createDrawsDeviceActions, type DrawsQueueChoice } from '../offline/draws-device-edits.ts';
 import { createSyncController, type SyncController } from '../offline/sync-controller.ts';
 import { drawsDeviceStatus, removeStatusItem, setStatusItem } from '../shell/status.ts';
 import type { CommandHandler } from './client.ts';
-import { browserDrawsDraftStorage } from './draft-storage.ts';
+import { browserDrawsDraftStorage, peekDrawsDraft } from './draft-storage.ts';
 import { drawsDraftTransport, syncDrawsOnce } from './draft-sync.ts';
 import { DrawsScreen } from './DrawsScreen.tsx';
 import { drawsBillingReads, drawsScreenHooks } from './http-transport.ts';
 import { formatMoney, formatRate } from './model.ts';
 import {
-  adoptNewerServer, canRunOnline, drawsDifferences, dropEdit, enqueue, keepDeviceEdits, localFromServer,
-  recoverStaleSending, shownBook, useSavedCopy, worksOffline, type DrawsBase, type LocalDraws, type OfflineDrawCommand,
+  adoptNewerServer, canRunOnline, drawsDifferences, enqueue, localFromServer,
+  recoverStaleSending, shownBook, worksOffline, type DrawsBase, type LocalDraws, type OfflineDrawCommand,
 } from './offline-draft.ts';
+import { DrawsDeviceChoices } from './useDraft.ts';
 
 const waitForEdits = 'Send or resolve the Draws edits on this device first.';
 
@@ -38,10 +42,10 @@ function editLabel(command: OfflineDrawCommand, base: DrawsBase) {
   return [draft, line, edit].filter(Boolean).join(' · ');
 }
 
-function ResolutionStrip({ record, check, change }: {
+function ResolutionStrip({ record, check, choose }: {
   record: LocalDraws;
   check: () => void;
-  change: (resolve: (current: LocalDraws) => LocalDraws) => void;
+  choose: (action: DrawsQueueChoice) => void;
 }) {
   const [confirm, setConfirm] = useState<'send' | 'drop' | 'saved' | null>(null);
   const { conflict, refusal } = record;
@@ -82,9 +86,7 @@ function ResolutionStrip({ record, check, change }: {
               : 'Discard the unsent edits on this device.'}</span>
             <button type="button" className={send ? 'button button-main' : 'button button-danger'} onClick={() => {
               setConfirm(null);
-              if (send) change(keepDeviceEdits);
-              else if (drop && refusal) change((current) => dropEdit(current, refusal.requestId));
-              else change(useSavedCopy);
+              choose(send ? 'send_my_edits' : drop ? 'drop_edit' : 'use_saved_copy');
             }}>{action}</button>
             <button type="button" className="button" onClick={() => setConfirm(null)}>Cancel</button>
           </span>
@@ -109,13 +111,17 @@ export function DrawsWorkspace({ jobId, base, source, initialDrawId }: { jobId: 
     return loaded.status === 'loaded' ? loaded.record : localFromServer(jobId, base);
   });
   const recordRef = useRef(record);
+  const renderedRecord = useRef(record);
+  useLayoutEffect(() => { renderedRecord.current = record; }, [record]);
   const controller = useRef<SyncController | null>(null);
   const [persistFailed, setPersistFailed] = useState(!storage.durable);
+  const persistFailedRef = useRef(persistFailed);
 
   const setRecord = useCallback((next: LocalDraws) => {
     if (next === recordRef.current) return;
     recordRef.current = next;
-    setPersistFailed(!storage.save(next) || !storage.durable);
+    persistFailedRef.current = !storage.save(next) || !storage.durable;
+    setPersistFailed(persistFailedRef.current);
     setRecordState(next);
   }, [storage]);
 
@@ -189,6 +195,24 @@ export function DrawsWorkspace({ jobId, base, source, initialDrawId }: { jobId: 
   useEffect(() => controller.current?.kick(), [record]);
   useEffect(() => () => removeStatusItem('draws'), []);
 
+  const choices = useMemo(() => createDrawsDeviceActions({
+    jobId, get: () => recordRef.current, set: setRecord,
+    peek: () => peekDrawsDraft(jobId),
+    durable: () => !persistFailedRef.current,
+    rendered: () => renderedRecord.current === recordRef.current,
+    controller: () => controller.current, transport,
+  }), [jobId, setRecord, transport]);
+  const active = useRef(false);
+  const devicePage = typeof location !== 'undefined' && isDevicePageOrigin(location.origin) && Boolean(navigator.locks);
+  useEffect(() => {
+    active.current = true;
+    const unregister = devicePage ? registerDeviceAdapter(choices.adapter) : undefined;
+    return () => {
+      active.current = false;
+      unregister?.();
+    };
+  }, [choices, devicePage]);
+
   const onCommand: CommandHandler = async (request, preview) => {
     const current = recordRef.current;
     if (worksOffline(request.command)) {
@@ -225,10 +249,11 @@ export function DrawsWorkspace({ jobId, base, source, initialDrawId }: { jobId: 
     return { ...next.base, book: shownBook(next) };
   };
 
-  const check = () => void controller.current?.checkNow({ takeOverSending: true });
+  const choose = (action: DrawsQueueChoice) => void choices.chooseHuman(record, action, () => active.current);
+  const check = () => choose('check_now');
   const book = useMemo(() => shownBook(record), [record]);
   const resolutionKey = record.conflict?.serverRevision ?? record.refusal?.requestId ?? record.saveState;
-  return <DrawsScreen
+  return <DrawsDeviceChoices value={devicePage ? choices : null}><DrawsScreen
     book={book}
     baseRevision={record.base.revision}
     invoices={record.base.invoices}
@@ -242,7 +267,7 @@ export function DrawsWorkspace({ jobId, base, source, initialDrawId }: { jobId: 
     issueDisabledReason={canRunOnline(record) ? undefined : waitForEdits}
     device={{
       status: drawsDeviceStatus(record, check, persistFailed),
-      panel: <ResolutionStrip key={resolutionKey} record={record} check={check} change={(resolve) => setRecord(resolve(recordRef.current))} />,
+      panel: <ResolutionStrip key={resolutionKey} record={record} check={check} choose={choose} />,
     }}
-  />;
+  /></DrawsDeviceChoices>;
 }

@@ -58,6 +58,17 @@ export function createDrawsDraftStorage(backing: KeyValueStorage | null) {
   return createDeviceStorage(format, backing);
 }
 
+/** Inspect the durable record without recovering a send or moving a damaged entry. */
+export function peekDrawsDraft(jobId: string, backing?: KeyValueStorage): LocalDraws | null | 'unknown' {
+  try {
+    const text = (backing ?? localStorage).getItem(prefix + jobId);
+    if (text === null) return null;
+    return format.parse(jobId, JSON.parse(text)) ?? 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
 let storage: ReturnType<typeof browserDeviceStorage<LocalDraws>> | undefined;
 
 /** Standing reads and the workspace share the same memory fallback within this page. */
