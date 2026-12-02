@@ -15,6 +15,7 @@ import {
   type SubmitResult,
   type WriteMeta,
 } from '../src/jobs/revision.ts';
+import { renameStoreFile } from './rename-store-file.ts';
 
 type Database = { jobs: Record<string, ServerJob> };
 export const jobBackupFiles = { record: 'jobs.json', files: /^documents\/[^/]+\/[^/]+$/ };
@@ -129,7 +130,7 @@ export function createJobStore(directory: string): JobStore {
   function write(database: Database) {
     const tempPath = `${databasePath}.tmp`;
     writeFileSync(tempPath, `${JSON.stringify(database)}\n`);
-    renameSync(tempPath, databasePath);
+    renameStoreFile(tempPath, databasePath);
   }
 
   /** Staged files this store wrote: where each one is, and how to mark it moved into place. */
