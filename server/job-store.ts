@@ -17,6 +17,7 @@ import {
 } from '../src/jobs/revision.ts';
 
 type Database = { jobs: Record<string, ServerJob> };
+export const jobBackupFiles = { record: 'jobs.json', files: /^documents\/[^/]+\/[^/]+$/ };
 
 export type StoredJob = {
   revision: number;
@@ -109,7 +110,7 @@ function revisionSnapshot(job: ServerJob, revision: number): JobSnapshot | null 
 
 export function createJobStore(directory: string): JobStore {
   mkdirSync(directory, { recursive: true });
-  const databasePath = join(directory, 'jobs.json');
+  const databasePath = join(directory, jobBackupFiles.record);
 
   function read(): Database {
     if (!existsSync(databasePath)) return { jobs: {} };

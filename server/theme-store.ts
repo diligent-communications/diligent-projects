@@ -5,6 +5,7 @@ import { defaultChoice, themeModes, type ThemeMode } from '../src/theme/theme.js
 import { OperationFailure } from './catalog.ts';
 
 type Choice = { mode: ThemeMode; theme: string };
+export const themeBackupFiles = { record: 'theme.json' };
 type SavedChoice = { revision: number; choice: Choice };
 type JournalEntry = SavedChoice & { hash: string };
 type HistoryEntry = WriteMeta & { requestId: string; revision: number };
@@ -38,7 +39,7 @@ function load(path: string): ThemeDatabase {
 }
 
 export function createThemeStore(directory: string) {
-  const path = join(directory, 'theme.json');
+  const path = join(directory, themeBackupFiles.record);
   return {
     read(): SavedChoice {
       const { revision, choice } = load(path);
