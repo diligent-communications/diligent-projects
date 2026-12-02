@@ -62,6 +62,7 @@
   "design/grid-vars.css | :root | --dg-row-alt": [["#ffffff","#0d1117"]],
   "design/grid-vars.css | :root | --dg-row-rule-color": [["#d1d9e0b3","#3d444db3"]],
   "design/grid-vars.css | :root | --dg-column-rule-color": [["#d1d9e0b3","#3d444db3"]],
+  "design/paper.css | .draws-paper .paper-preview svg | border": [["1px solid #d1d9e0","1px solid #3d444d"]],
   "design/paper.css | .packet-parties dt, .packet-tax | color": [["#57534e","#57534e"]],
   "design/paper.css | @media screen and (max-width: 700px) | .packet-sheet [data-packet=\"proposal\"] .packet-table tbody tr | border-bottom": [["1px solid #d6d3d1","1px solid #d6d3d1"]],
   "design/paper.css | @media screen and (max-width: 700px) | .packet-sheet [data-pricing] td:nth-child(2), .packet-sheet [data-owner-paid] td:nth-child(3), .packet-sheet [data-schedule] td:nth-child(1) | color": [["#57534e","#57534e"]],

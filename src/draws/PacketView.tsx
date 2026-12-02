@@ -1,15 +1,18 @@
 import { useEffect, useState } from 'react';
 import type { DrawInvoiceFact } from './client.ts';
 import { DrawPacket } from './DrawPacket.tsx';
-import type { BillToChoice, DrawsBillingReads } from './http-transport.ts';
-import { draftNumberText, InvoiceFace, printableFromFrozen } from '../billing/InvoiceFace.tsx';
+import { showDocument } from './draws-documents.ts';
+import type { DrawsBillingReads } from './http-transport.ts';
+import { InvoiceFace, printableFromFrozen } from '../billing/InvoiceFace.tsx';
 import { invoiceHref } from '../billing/BillingChrome.tsx';
-import { buildDrawFace } from '../billing/engine.ts';
-import { buildDrawWaiver } from '../billing/waiver.ts';
-import type { Reprint, SettingsView } from '../billing/http-transport.ts';
+import { readBilling, readDocuments, type LogoRead, type Reprint, type SettingsView } from '../billing/http-transport.ts';
+import { drawPaper, drawPaperFileName, drawPaperIdentity } from '../documents/draw-paper.ts';
+import { PaperPreview } from '../documents/PaperPreview.tsx';
+import type { PaperLogo } from '../documents/paper.ts';
+import type { PaperEntry } from '../documents/wording.ts';
 import { useDocumentTitle } from '../ui/document-title.ts';
-import { errorMessage, formatMoney, localBusinessDate, messageForCode, type Draw, type DrawBook } from './model.ts';
-import { buildDraftPacketPreview, buildPacketSnapshot, reprintPacket, type DrawPacketView } from './packet.ts';
+import { errorMessage, type Draw, type DrawBook } from './model.ts';
+import { buildDraftPacketPreview, reprintPacket } from './packet.ts';
 
 type InvoiceRead = { status: 'loading' } | { status: 'failed'; message: string } | { status: 'ready'; value: Reprint };
 
@@ -59,76 +62,98 @@ export function InvoiceTab({ invoiceId, status, readInvoice }: { invoiceId: stri
   );
 }
 
-export function PacketView({ book, draw, billing, billToId }: { book: DrawBook; draw: Draw; billing?: DrawsBillingReads; billToId?: string }) {
-  let packet: DrawPacketView | null = null;
-  let problem: string | null = null;
+export function PacketView({ book, draw }: { book: DrawBook; draw: Draw }) {
+  if (draw.status === 'draft') return <DraftPaperView book={book} draw={draw} />;
   try {
-    packet = draw.status === 'issued' ? reprintPacket(book, draw.drawId) : buildDraftPacketPreview(book, draw.drawId);
+    return <DrawPacket packet={reprintPacket(book, draw.drawId)} />;
   } catch (caught) {
-    problem = errorMessage(caught);
+    return <p className="draws-error is-banner alert-strip is-danger" role="alert">{errorMessage(caught)}</p>;
   }
-  if (problem || !packet) return <p className="draws-error is-banner alert-strip is-danger" role="alert">{problem}</p>;
-  const preview = draw.status === 'draft';
-  return <>
-    <DrawPacket packet={packet} preview={preview} />
-    {preview && billing && book.amountsIncludeTax && packet.totals.taxCents != null ? (
-      <DraftWaiver book={book} draw={draw} drawNumber={packet.drawNumber} billing={billing} billToId={billToId} />
-    ) : null}
-  </>;
 }
 
-type DraftWaiverRead = { ok: true; settings: SettingsView; billTo: BillToChoice } | { ok: false; message: string };
-
-function DraftWaiver({ book, draw, drawNumber, billing, billToId }: { book: DrawBook; draw: Draw; drawNumber: number; billing: DrawsBillingReads; billToId?: string }) {
-  const [read, setRead] = useState<DraftWaiverRead | null>(null);
-  const [attempt, setAttempt] = useState(0);
-  useEffect(() => {
-    let live = true;
-    void Promise.all([billing.readSettings(), billing.readBillTo()]).then(([settings, billTo]) => {
-      if (!live) return;
-      if (!settings.ok) setRead(settings);
-      else if (!billTo.ok) setRead(billTo);
-      else setRead({ ok: true, settings: settings.value, billTo: billTo.value });
-    });
-    return () => { live = false; };
-  }, [billing, attempt]);
-
-  if (!read) return <p className="draws-meta" role="status">Loading waiver…</p>;
-  if (!read.ok) return (
-    <p className="draws-error" role="alert">
-      {read.message}{' '}
-      <button type="button" className="button" onClick={() => { setRead(null); setAttempt((count) => count + 1); }}>Retry</button>
-    </p>
-  );
-  const { settings, billTo } = read;
-  if (!settings.waivers.enabled) return null;
-  if (!(draw.final ? settings.waivers.finalText : settings.waivers.progressText).trim()) {
-    return draw.final ? <p className="draws-error" role="status">{messageForCode('waiver_text_missing')}</p> : null;
+async function readPaperProfile() {
+  const [profile, wording] = await Promise.all([
+    readBilling<SettingsView>('get_settings'),
+    readDocuments<PaperEntry>('read_wording', { paper: 'draw.authorization' }),
+  ]);
+  if (!profile.ok) throw new Error(profile.message);
+  if (!wording.ok && wording.code !== 'wording_not_loaded') throw new Error(wording.message);
+  const { business, waivers, logo: expected } = profile.value;
+  const authorization = wording.ok ? { body: wording.value.slots.body, sample: wording.value.sample } : undefined;
+  let logo: PaperLogo | undefined;
+  let logoBytes: Uint8Array<ArrayBuffer> | undefined;
+  if (expected) {
+    const result = await readBilling<LogoRead>('read_logo');
+    if (!result.ok) throw new Error(result.message);
+    if (expected.sha256 !== result.value.document.sha256) throw new Error('The logo changed. Reload the preview.');
+    const { width, height, mediaType } = expected;
+    logo = { width, height, mediaType, bytesBase64: result.value.bytesBase64 };
+    const { grayscaleLogo } = await import('../documents/paper-logo.ts');
+    logoBytes = Uint8Array.from(grayscaleLogo(logo));
   }
-  const customer = billTo.customers.find((item) => item.customerId === (billToId ?? billTo.defaultCustomerId));
-  const issueDate = localBusinessDate(new Date());
-  const packet = buildPacketSnapshot(book, draw.drawId, { drawNumber, chargeId: '', issuedAt: '', issueDate });
-  const face = buildDrawFace({
-    packet, number: draftNumberText, seller: settings.business, replacesNumber: null,
-    billTo: { customerId: customer?.customerId ?? null, name: customer?.name ?? book.customerLabel, billingAddress: customer?.billingAddress ?? '' },
-  });
-  const waiver = buildDrawWaiver(face, settings.waivers, settings.business);
-  if (!waiver) return null;
-  return (
-    <section className="draw-packet invoice-waiver draws-draft-waiver" aria-label={waiver.title}>
-      <h2>{waiver.title}</h2>
-      <p className="invoice-waiver-body">{waiver.body}</p>
-      <dl className="invoice-waiver-terms">
-        <div><dt>Invoice number</dt><dd>{draftNumberText}</dd></div>
-        <div><dt>Amount</dt><dd>{formatMoney(waiver.amountCents)}</dd></div>
-        <div><dt>Through date</dt><dd>{waiver.throughDate}</dd></div>
-      </dl>
-      <div className="invoice-waiver-signer">
-        {waiver.claimant ? <strong>{waiver.claimant}</strong> : null}
-        {waiver.signerName ? <span>{waiver.signerName}</span> : null}
-        {waiver.signerTitle ? <span>{waiver.signerTitle}</span> : null}
+  return { business, waivers, authorization, logo, logoBytes };
+}
+
+function DraftPaperView({ book, draw }: { book: DrawBook; draw: Draw }) {
+  const [profile, setProfile] = useState<(Awaited<ReturnType<typeof readPaperProfile>> & { logoUrl: string | null }) | null>(null);
+  const [error, setError] = useState('');
+  const [attempt, setAttempt] = useState(0);
+  const [downloading, setDownloading] = useState(false);
+  useEffect(() => {
+    let active = true;
+    let logoUrl: string | null = null;
+    void readPaperProfile().then((result) => {
+      if (!active) return;
+      if (result.logoBytes) logoUrl = URL.createObjectURL(new Blob([result.logoBytes], { type: 'image/png' }));
+      setProfile({ ...result, logoUrl });
+    }).catch((failure: Error) => { if (active) setError(failure.message); });
+    return () => {
+      active = false;
+      if (logoUrl) URL.revokeObjectURL(logoUrl);
+    };
+  }, [attempt]);
+
+  if (!profile) return error ? (
+    <p className="draws-error is-banner alert-strip is-danger" role="alert">
+      {error}{' '}
+      <button type="button" className="button" onClick={() => { setError(''); setAttempt((count) => count + 1); }}>Retry</button>
+    </p>
+  ) : <p className="draws-meta" role="status">Loading packet…</p>;
+
+  try {
+    const packet = buildDraftPacketPreview(book, draw.drawId, profile.authorization);
+    const paper = drawPaper(packet, profile.business, profile.logo);
+    const waiverName = draw.final ? 'Conditional final waiver' : 'Conditional progress waiver';
+    const wording = draw.final ? profile.waivers.final : profile.waivers.progress;
+    const waiver = !profile.waivers.enabled || packet.paper?.cover.currentCents === 0 ? 'No waiver'
+      : wording?.sample ? `${waiverName} · Sample wording`
+        : wording ? waiverName : `${waiverName} · Wording not loaded`;
+
+    async function save() {
+      setDownloading(true);
+      setError('');
+      try {
+        const { renderBrowserPaper } = await import('../documents/browser-paper.ts');
+        const bytes = await renderBrowserPaper(paper, drawPaperIdentity(paper));
+        showDocument(bytes, drawPaperFileName(packet.drawNumber), 'download', 'application/pdf');
+      } catch {
+        setError('The packet PDF could not be downloaded.');
+      } finally {
+        setDownloading(false);
+      }
+    }
+
+    return (
+      <div className="draws-paper">
+        <div className="draws-paper-tools no-print">
+          <span className="draws-meta">{waiver}</span>
+          <button type="button" className="button" onClick={save} disabled={downloading}>{downloading ? 'Making PDF…' : 'Download PDF'}</button>
+        </div>
+        {error ? <p className="draws-error is-banner alert-strip is-danger" role="alert">{error}</p> : null}
+        <PaperPreview paper={paper} logoUrl={profile.logoUrl} />
       </div>
-      <div className="invoice-waiver-signature"><span>Signature</span><span>Date</span></div>
-    </section>
-  );
+    );
+  } catch (caught) {
+    return <p className="draws-error is-banner alert-strip is-danger" role="alert">{errorMessage(caught)}</p>;
+  }
 }

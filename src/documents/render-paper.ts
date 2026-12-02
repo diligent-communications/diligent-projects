@@ -18,9 +18,9 @@ export function renderPaper(Engine: typeof jsPDF, paper: PaperDescription, ident
         case 'text': writer.text(command.value, x, y, {
           ...command, gray: gray[command.ink], noKerning: true,
         }); break;
-        case 'rule': writer.line(x, y, x + command.width, y, gray.dark); break;
-        case 'fill': writer.rect(x, y, command.width, command.height, gray.band, true); break;
-        case 'box': writer.rect(x, y, command.width, command.height, gray.dark, false); break;
+        case 'rule': writer.line(x, y, x + command.width, y, gray[command.ink ?? 'dark'], command.weight); break;
+        case 'fill': writer.rect(x, y, command.width, command.height, gray[command.ink ?? 'band'], true); break;
+        case 'box': writer.rect(x, y, command.width, command.height, gray[command.ink ?? 'dark'], false); break;
         case 'logo': writer.image(logo!, 'PNG', x, y, command.width, command.height, 'letterhead', 'FAST'); break;
       }
     }

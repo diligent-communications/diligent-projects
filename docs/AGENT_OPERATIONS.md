@@ -351,6 +351,9 @@ Load a `wording-pack/v1` pack with a source and at least one named paper or list
 | Operation | Access | App | HTTP | CLI | MCP |
 | --- | --- | --- | --- | --- | --- |
 | `paper.letterhead` | read | Settings → Business → Letterhead: Preview… and PDF | `POST /api/operations/paper.letterhead` | `projects paper.letterhead --out <path>` | `paper_letterhead` |
+| `paper.draw` | read | Draws → Packet → Download PDF | `POST /api/operations/paper.draw` | `projects paper.draw --jobId <id> --drawId <id> --out <path>` | `paper_draw` |
+
+`paper.draw` returns the saved draft's payment application and Schedule of Values. An issued Draw returns `paper_not_kept`. A draft based on an estimate accepted before tax-inclusive amounts returns `estimate_tax_inclusive_required`. The optional `draw.authorization` wording uses the `body` slot. Sample wording marks the draft PDF and refuses issue.
 
 The letterhead check uses the current business profile and makes a SAMPLE PDF without saving anything to the install. The answer includes `fileName`, `mediaType`, `byteLength`, `sha256`, `bytesBase64` and `layout { name, version }`. With `--out <path>` the CLI checks the bytes, creates the file without overwriting, and prints a receipt without base64.
 

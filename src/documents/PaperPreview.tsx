@@ -7,19 +7,19 @@ function PaperElement({ command, logoUrl }: { command: PaperCommand; logoUrl: st
   const { x, y } = command;
   switch (command.kind) {
     case 'text': return (
-      <text x={x} y={y} fontSize={command.size} textAnchor={command.right ? 'end' : 'start'}
+      <text x={x} y={y} fontSize={command.size} textAnchor={command.right ? 'end' : command.center ? 'middle' : 'start'}
         className={command.face === 'script' ? 'paper-script' : undefined}
-        fontWeight={command.face === 'bold' ? 700 : 400} fill={color(gray[command.ink])}
+        fontWeight={command.face === 'bold' ? 700 : 400} fontStyle={command.face === 'italic' ? 'italic' : undefined} fill={color(gray[command.ink])}
         transform={command.angle ? `rotate(${-command.angle} ${x} ${y})` : undefined}
         aria-hidden={command.ink === 'mark' ? true : undefined}>
         {command.value}
       </text>
     );
-    case 'rule': return <line x1={x} y1={y} x2={x + command.width} y2={y} stroke={color(gray.dark)} strokeWidth={0.5} />;
+    case 'rule': return <line x1={x} y1={y} x2={x + command.width} y2={y} stroke={color(gray[command.ink ?? 'dark'])} strokeWidth={command.weight ?? 0.5} />;
     case 'fill':
     case 'box': return <rect x={x} y={y} width={command.width} height={command.height} strokeWidth={0.5}
-      fill={command.kind === 'fill' ? color(gray.band) : 'none'}
-      stroke={command.kind === 'box' ? color(gray.dark) : 'none'} />;
+      fill={command.kind === 'fill' ? color(gray[command.ink ?? 'band']) : 'none'}
+      stroke={command.kind === 'box' ? color(gray[command.ink ?? 'dark']) : 'none'} />;
     case 'logo': return logoUrl ? <image x={x} y={y} width={command.width} height={command.height} href={logoUrl}
       aria-label="Business logo" /> : null;
   }

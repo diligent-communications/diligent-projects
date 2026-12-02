@@ -1,7 +1,7 @@
 import type { jsPDF } from 'jspdf';
 import type { PaperIdentity } from './paper.ts';
 
-type Face = 'plain' | 'bold' | 'script';
+type Face = 'plain' | 'bold' | 'italic' | 'script';
 
 /** The jsPDF adapter. Only this module calls the engine. */
 export function pdfWriter(
@@ -23,6 +23,7 @@ export function pdfWriter(
   const faces: Record<Face, [string, string]> = {
     plain: ['helvetica', 'normal'],
     bold: ['helvetica', 'bold'],
+    italic: ['helvetica', 'italic'],
     script: [scriptName, 'normal'],
   };
   let page = 0;
@@ -32,18 +33,18 @@ export function pdfWriter(
       page += 1;
     },
     text(value: string, x: number, y: number, {
-      face = 'plain', size = 10, gray = 26, right = false, angle = 0, noKerning = false,
-    }: { face?: Face; size?: number; gray?: number; right?: boolean; angle?: number; noKerning?: boolean } = {}) {
+      face = 'plain', size = 10, gray = 26, right = false, center = false, angle = 0, noKerning = false,
+    }: { face?: Face; size?: number; gray?: number; right?: boolean; center?: boolean; angle?: number; noKerning?: boolean } = {}) {
       if (!value) return;
       pdf.setFont(...faces[face]).setFontSize(size).setTextColor(gray);
-      pdf.text(value, x, y, { align: right ? 'right' : 'left', angle, ...(noKerning ? { doKerning: false } : {}) });
+      pdf.text(value, x, y, { align: right ? 'right' : center ? 'center' : 'left', angle, ...(noKerning ? { doKerning: false } : {}) });
     },
     measure(value: string, size: number, face: Face) {
       pdf.setFont(...faces[face]).setFontSize(size);
       return pdf.getTextWidth(value);
     },
-    line(x1: number, y1: number, x2: number, y2: number, gray: number) {
-      pdf.setDrawColor(gray).setLineWidth(0.5).line(x1, y1, x2, y2);
+    line(x1: number, y1: number, x2: number, y2: number, gray: number, weight = 0.5) {
+      pdf.setDrawColor(gray).setLineWidth(weight).line(x1, y1, x2, y2);
     },
     rect(x: number, y: number, w: number, h: number, gray: number, fill: boolean) {
       if (fill) pdf.setFillColor((gray / 255).toFixed(4));
