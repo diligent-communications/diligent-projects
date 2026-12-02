@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Actor } from '../src/jobs/revision.ts';
 import type { DeviceCommand, DeviceOutcome, DeviceScan, DeviceSession, DeviceSnapshot } from '../src/offline/device-edits.ts';
 import { OperationFailure, invalid } from './catalog.ts';
 import { isStorageId, type JobStore } from './job-store.ts';
+import { renameStoreFile } from './rename-store-file.ts';
 
 const liveMs = 4_000;
 const claimWindowMs = 10_000;
@@ -49,7 +50,7 @@ function openMailbox(store: JobStore) {
     // A claim is durable before the browser receives it. Mirrors and receipts are outside business history.
     const temporary = `${path}.new`;
     writeFileSync(temporary, JSON.stringify(mail));
-    renameSync(temporary, path);
+    renameStoreFile(temporary, path);
   }
 
   function activeSession(owner: DeviceSession, now: number) {

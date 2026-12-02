@@ -11,7 +11,7 @@
  */
 import { displayDate } from '../ui/display-date.ts';
 import { dependencyText, type ScheduleEdit } from './engine.ts';
-import { type IsoDate, type ScheduleDocument, type ScheduleTask } from './model.ts';
+import { schedulePhaseTasks, scheduleTaskStatus, type IsoDate, type ScheduleDocument, type ScheduleTask } from './model.ts';
 import { parseDuration, parseTaskName, pickedDate, type Parsed } from './sheet-input.ts';
 import type { SheetColumn } from '../grid/layout.ts';
 
@@ -35,8 +35,10 @@ export const scheduleColumns: SheetColumn[] = [
 /** On a phone: the task on two lines (the task, then the contractor and start date), and the confirm toggle on the right. */
 export const scheduleNarrow = { main: 'task', side: 'confirm', sideWidth: 64 };
 
+const statusLabels = { done: 'Done', confirmed: 'Confirmed', tentative: 'Tentative' };
+
 export function schedulePhoneDetails(task: ScheduleTask) {
-  return [task.assignedContact, displayDate(task.start), task.complete ? 'Done' : task.confirmed ? 'Confirmed' : 'Tentative']
+  return [task.assignedContact, displayDate(task.start), statusLabels[scheduleTaskStatus(task)]]
     .filter((part): part is string => Boolean(part));
 }
 
@@ -65,9 +67,7 @@ export function afterText(schedule: ScheduleDocument, task: ScheduleTask): strin
  */
 export function scheduleSheetRows(schedule: ScheduleDocument, show: (task: ScheduleTask) => boolean = () => true): ScheduleSheetRow[] {
   const rows: ScheduleSheetRow[] = [];
-  for (const phase of schedule.phases) {
-    const tasks = schedule.tasks.filter((task) => task.phaseId === phase.phaseId && show(task));
-    if (tasks.length === 0) continue;
+  for (const { phase, tasks } of schedulePhaseTasks(schedule.phases, schedule.tasks.filter(show))) {
     rows.push({ kind: 'band', key: `band:${phase.phaseId}`, className: 'row-band-category', name: phase.name });
     for (const task of tasks) {
       rows.push({ kind: 'task', key: taskKey(task.taskId), className: task.complete ? 'schedule-task is-done' : 'schedule-task', task, after: afterText(schedule, task) });

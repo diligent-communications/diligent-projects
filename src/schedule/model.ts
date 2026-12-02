@@ -62,6 +62,18 @@ export type ScheduleDocument = {
   tasks: ScheduleTask[];
 };
 
+/** Keep the saved phase and task order, omitting phases with no included tasks. */
+export function schedulePhaseTasks<T extends ScheduleTask>(phases: readonly SchedulePhase[], tasks: readonly T[]) {
+  return phases.flatMap((phase) => {
+    const phaseTasks = tasks.filter((task) => task.phaseId === phase.phaseId);
+    return phaseTasks.length > 0 ? [{ phase, tasks: phaseTasks }] : [];
+  });
+}
+
+export function scheduleTaskStatus(task: ScheduleTask): 'done' | 'confirmed' | 'tentative' {
+  return task.complete ? 'done' : task.confirmed ? 'confirmed' : 'tentative';
+}
+
 export type ScheduleErrorCode =
   | 'invalid_date'
   | 'invalid_duration'

@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { WriteMeta } from '../src/jobs/revision.ts';
 import { themePresets } from '../src/theme/presets.js';
@@ -7,6 +7,7 @@ import { defaultChoice, inspectTheme, themeModes, validateTheme,
   type SavedTheme, type ThemeInspection, type ThemeList, type ThemeMode } from '../src/theme/theme.js';
 import { themeValues } from '../src/theme/values.js';
 import { OperationFailure } from './catalog.ts';
+import { renameStoreFile } from './rename-store-file.ts';
 
 type Choice = { mode: ThemeMode; theme: string };
 export const themeBackupFiles = { record: 'theme.json' };
@@ -86,7 +87,7 @@ export function createThemeStore(directory: string) {
     mkdirSync(directory, { recursive: true });
     const temp = `${path}.tmp`;
     writeFileSync(temp, `${JSON.stringify(data)}\n`);
-    renameSync(temp, path);
+    renameStoreFile(temp, path);
     return { ...result, requestId, replayed: false };
   }
   return {

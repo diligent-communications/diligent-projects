@@ -1,10 +1,11 @@
 import { legacyEstimateForTest, wholeUnits } from '../src/estimate/compatibility-fixture.ts';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import fs, { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import test from 'node:test';
 import { deriveDraft, formatQuantity, setManualCost, setQuantity, type EstimateTemplate, type StructuredEstimate } from '../src/estimate/model.ts';
 import { keepTabCopy, readEstimateSnapshot, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
@@ -670,6 +671,114 @@ test('document media types are legal headers on upload, a stored illegal one is 
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+for (const caller of ['app upload', 'document.attach'] as const) {
+  test(`${caller} surfaces the original byte rename error when stage discard also fails`, async (t) => {
+    const directory = mkdtempSync(join(tmpdir(), 'projects-attachment-stage-'));
+    const store = createJobStore(directory);
+    const job = snapshot('Synthetic Customer');
+    const jobId = job.jobId;
+    store.createJob(jobId, job);
+    const oldBytes = Buffer.from('original synthetic attachment');
+    store.putDocument(jobId, { id: 'old', name: 'old.txt', mediaType: 'text/plain', byteLength: 0, sha256: '' }, oldBytes);
+    const folder = join(directory, 'documents', jobId);
+    const oldMetadata = readFileSync(join(folder, 'old.json'));
+    const oldJob = readFileSync(join(directory, 'jobs.json'));
+    const destination = join(folder, 'new');
+    const publication = Object.assign(new Error('byte rename blocked'), { code: 'EBUSY', syscall: 'rename' });
+    const cleanup = Object.assign(new Error('stage discard blocked'), { code: 'EPERM', syscall: 'rm' });
+    const rename = fs.renameSync;
+    const discard = fs.rmSync;
+    let stage: fs.PathLike | undefined;
+    let blocked = true;
+    let attempts = 0;
+    let discards = 0;
+    let reachedListener: unknown;
+    const publishMock = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+      if (to === destination) {
+        attempts += 1;
+        if (blocked) {
+          assert.match(basename(String(from)), /^\.staging-/);
+          stage = from;
+          throw publication;
+        }
+      }
+      rename(from, to);
+    });
+    const discardMock = t.mock.method(fs, 'rmSync', (target: fs.PathLike, options?: fs.RmOptions) => {
+      if (blocked && target === stage) {
+        discards += 1;
+        throw cleanup;
+      }
+      discard(target, options);
+    });
+    syncBuiltinESMExports();
+    const server = createServer((request, response) => {
+      handleApi(store, request, response).catch((error: unknown) => {
+        reachedListener = error;
+        response.writeHead(500, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ error: error instanceof Error ? error.message : 'local_api_failed' }));
+      });
+    });
+    t.after(async () => {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      discardMock.mock.restore();
+      publishMock.mock.restore();
+      syncBuiltinESMExports();
+      rmSync(directory, { recursive: true, force: true });
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    const newBytes = Buffer.from('new synthetic attachment');
+    const bytesBase64 = newBytes.toString('base64');
+    const document = { id: 'new', name: 'new.txt', mediaType: 'text/plain' };
+    const path = caller === 'app upload' ? `/api/jobs/${jobId}/documents` : '/api/operations/document.attach';
+    const body = caller === 'app upload' ? { document, bytesBase64 } : {
+      input: { jobId, documentId: document.id, name: document.name, mediaType: document.mediaType, baseRevision: 1, requestId: 'same-attach', bytesBase64 },
+      actor: { kind: 'agent' },
+    };
+    const post = () => fetch(`http://127.0.0.1:${address.port}${path}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+
+    const failed = await post();
+    assert.equal(failed.status, 500);
+    assert.deepEqual(await failed.json(), { error: publication.message });
+    assert.equal(reachedListener, publication);
+    assert.equal(attempts, 1);
+    assert.equal(discards, 1);
+    assert.ok(stage && existsSync(stage));
+    assert.equal(existsSync(destination), false);
+    assert.equal(existsSync(`${destination}.json`), false);
+    assert.deepEqual(readFileSync(join(directory, 'jobs.json')), oldJob);
+
+    blocked = false;
+    const recovered = await post();
+    assert.equal(recovered.status, 200);
+    const accepted = await recovered.json() as { document?: { id: string }; result?: { revision: number; replayed: boolean } };
+    const repeated = await post();
+    assert.equal(repeated.status, 200);
+    const replay = await repeated.json() as typeof accepted;
+    if (caller === 'app upload') {
+      assert.equal(accepted.document?.id, document.id);
+      assert.deepEqual(replay.document, accepted.document);
+      assert.deepEqual(readFileSync(join(directory, 'jobs.json')), oldJob);
+    } else {
+      assert.equal(accepted.result?.revision, 2);
+      assert.equal(accepted.result?.replayed, false);
+      assert.equal(replay.result?.replayed, true);
+      assert.equal(replay.result?.revision, 2);
+      assert.equal(store.readJob(jobId)?.revision, 2);
+    }
+    assert.equal(attempts, 2);
+    assert.deepEqual(readFileSync(destination), newBytes);
+    assert.deepEqual(readFileSync(join(folder, 'old')), oldBytes);
+    assert.deepEqual(readFileSync(join(folder, 'old.json')), oldMetadata);
+    assert.ok(existsSync(stage));
+  });
+}
 
 test('an app sync and upload keep a stored document\'s name and media type, and a malformed operation name is a 400', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'projects-local-api-'));

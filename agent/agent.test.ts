@@ -27,6 +27,7 @@ import { recordAfterApiRefresh, recordForOpenJob } from '../src/jobs/reconcile.t
 import { keepBrowserCopy, keepTabCopy, saveStatusText, useOtherCopy, useOtherTab, withLocalSnapshot, type Actor, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
 import { flushJob, persistRecord, refreshFromApi, removeSavedDocument, resetSyncForTests, useJobStorage } from '../src/jobs/sync.ts';
 import { fetchPreviewPin } from '../src/ui/preview-pin.ts';
+import { readPreviewPacket } from '../src/ui/preview-read.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const planPath = join(root, 'checks', 'fixtures', 'synthetic-plan.txt');
@@ -351,6 +352,15 @@ async function syntheticEstimateEdits(call: Call, api: string, jobId: string, la
   const doors = app.packet?.lines.find(({ id }) => id === 'exterior-doors');
   assert.deepEqual([doors?.chargeCents, doors?.taxCents, doors?.totalCents], [99_000, 8_316, 107_316]);
   assert.equal((estimate.total as { incompleteCount: number }).incompleteCount, 0);
+
+  ok(await call('schedule.start', { jobId, requestId: 'start-schedule', anchorDate: '2040-06-04' }));
+  ok(await call('estimate.accept', { jobId, requestId: 'accept-dated', estimateRevision: baseRevision }));
+  const accepted = await readPreviewPacket(jobId, baseRevision, (path, init) => fetch(new URL(String(path), api), init));
+  assert.ok(accepted?.digest);
+  assert.equal(accepted.datedSchedule?.[0]?.tasks[0]?.start, '2040-06-04');
+  assert.deepEqual(accepted.amounts, app.packet?.amounts);
+  ok(await call('schedule.anchor.set', { jobId, baseRevision: 1, requestId: 'move-live-schedule', anchorDate: '2040-07-02' }));
+  assert.deepEqual(ok(await call('preview.read', { jobId, revision: baseRevision })).packet, accepted);
 }
 
 test('an agent runs the synthetic Estimate job through the CLI, and its preview is the app\'s', async () => {
