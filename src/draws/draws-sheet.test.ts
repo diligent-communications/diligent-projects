@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { applyDrawCommand, type CommandContext, type DrawCommand } from './commands.ts';
 import { createLayoutVisit } from '../grid/layout.ts';
 import { fitColumns } from '../grid/column-widths.ts';
-import { drawColumns, drawLineTotals, drawNarrow, drawNumbers, drawPickerLabel, drawSheetRows, editableDrawLineColumns, lineIdOfKey, lineKey, statusWord } from './draws-sheet.ts';
+import { drawColumns, drawLineTotals, drawNarrow, drawNumbers, drawPickerLabel, drawSheetRows, drawSheetView, editableDrawLineColumns, lineIdOfKey, lineKey, statusWord, type DrawShow } from './draws-sheet.ts';
 import { drawColumnAmounts, drawJobSummary, lineFinish, lineLimitCell, sheetDraws } from './sheet-figures.ts';
 import { createDraft, contingencyLedger, drawHelperRows, drawTotals } from './engine.ts';
 import { syntheticDrawBook } from './fixtures.ts';
@@ -43,6 +43,63 @@ function sheetFor(book: DrawBook, editable = true) {
   const amounts = drawColumnAmounts(book, draws);
   return { lines, amounts, sheet: drawSheetRows(book, lines, draws, amounts, editable) };
 }
+
+test('Draws filter keeps grouped and attached row identities, bands, add rows and exact totals', () => {
+  const base = syntheticDrawBook();
+  const foundation = base.lines[0]!;
+  Object.assign(foundation, { itemId: 'foundation', itemCode: '0310', itemName: 'Concrete package',
+    group: { taxableGrossCents: foundation.approvedCents, children: [
+      { lineId: 'pour', name: 'Slab pour', costCents: 20_000 }, { lineId: 'forms', name: 'Formwork', costCents: 30_000 },
+    ] } });
+  Object.assign(base.lines[2]!, { itemId: 'grading', itemCode: '0320', itemName: 'Excavation' });
+  base.lines.push(...Array.from({ length: 7 }, (_, index) => ({ ...base.lines[4]!, lineId: `extra-${index}`, label: `Synthetic finish ${index}` })));
+  const book = run(base,
+    { type: 'create_draft', drawId: 'd1' }, { type: 'create_draft', drawId: 'd2' },
+    { type: 'add_change_order', changeOrder: { changeOrderId: 'extra-gate', description: 'Install a side gate', amountCents: 10_000, taxable: true, attributedLineId: 'ln-foundation' } },
+    { type: 'approve_change_order', changeOrderId: 'extra-gate', approvedBy: 'Synthetic Customer', approvedOn: '2026-11-30' },
+    { type: 'add_contingency_row', drawId: 'd2', row: { rowId: 'c1', description: 'Hardware freight', amountCents: 2_000, taxable: true, attributedLineId: 'ln-foundation', costCode: null } },
+    { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-foundation', currentCents: 1_000_000 },
+    { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 2_400_000 },
+    { type: 'set_line_amount', drawId: 'd2', lineId: 'extra-gate', currentCents: 1_200 },
+    { type: 'set_line_note', drawId: 'd1', lineId: 'ln-walls', note: 'Wait for inspection' },
+    { type: 'mark_line_done', lineId: 'ln-paint-b', done: true },
+  );
+  const before = JSON.stringify(book);
+  const packetBefore = JSON.stringify(buildDraftPacketPreview(book, 'd1'));
+  const { sheet, amounts } = sheetFor(book);
+  const figures = (rows: readonly (typeof sheet)[number][]) => rows.filter((row) => row.kind === 'total');
+  const view = (filter = '', show: DrawShow = 'All', drawId = 'd1') => {
+    const selected = drawId === 'd1' ? sheet : drawSheetRows(book, drawHelperRows(book, drawId), sheetDraws(book), amounts, true);
+    const projection = drawSheetView(selected, book, drawId, amounts, filter, show);
+    assert.deepEqual(figures(projection.sheet), figures(selected));
+    assert.deepEqual(projection.sheet.filter((row) => row.kind === 'add' || row.kind === 'change-order-add').map(({ key }) => key), ['change-orders-add', 'contingency-add']);
+    return projection;
+  };
+  const keys = (result: ReturnType<typeof view>) => result.sheet.filter((row) => row.kind === 'line' || row.kind === 'contingency').map(({ key }) => key);
+  const gate = view('SIDE GATE');
+  assert.deepEqual(keys(gate), ['line:ln-foundation', 'line:extra-gate']);
+  assert.deepEqual([gate.shown, gate.total], [2, 14]);
+  assert.deepEqual(gate.sheet.slice(0, 3).map(({ key }) => key), ['band:cat-site', 'line:ln-foundation', 'line:extra-gate']);
+  assert.deepEqual(keys(view('CO 1')), keys(gate));
+  assert.deepEqual(keys(view('fREIGHT')), ['line:ln-foundation', 'contingency:c1']);
+  assert.deepEqual(keys(view('0310')), ['line:ln-foundation', 'line:extra-gate', 'contingency:c1']);
+  assert.deepEqual(keys(view('slab pour')), keys(view('concrete package')));
+  assert.deepEqual(keys(view('inspection')), ['line:ln-walls']);
+  assert.deepEqual(keys(view('inspection', 'All', 'd2')), []);
+  assert.ok(view('excavat').sheet.some(({ key }) => key === 'item-band:cat-site:grading'));
+  assert.deepEqual(keys(view('Site work')), ['line:ln-foundation', 'line:extra-gate', 'contingency:c1', 'line:ln-grading']);
+  assert.deepEqual(keys(view('', 'Billed on this Draw')), ['line:ln-foundation', 'line:ln-walls']);
+  assert.deepEqual(keys(view('', 'Billed on this Draw', 'd2')), ['line:ln-foundation', 'line:extra-gate', 'contingency:c1']);
+  assert.ok(!keys(view('', 'Left to bill')).includes('line:ln-walls'));
+  assert.ok(keys(view('', 'Left to bill')).includes('line:ln-grading'));
+  assert.deepEqual(keys(view('side gate', 'Left to bill')), ['line:ln-foundation', 'line:extra-gate']);
+  assert.deepEqual(keys(view('', 'Closed')), ['line:ln-paint-b']);
+  assert.deepEqual(keys(view('Side gate', 'Billed on this Draw')), []);
+  assert.deepEqual(keys(view('Side gate', 'Billed on this Draw', 'd2')), keys(gate));
+  assert.deepEqual(view().sheet, sheet);
+  assert.equal(JSON.stringify(book), before);
+  assert.equal(JSON.stringify(buildDraftPacketPreview(book, 'd1')), packetBefore);
+});
 
 const twoDrafts = run(fourTones(), { type: 'create_draft', drawId: 'd2' }).draws;
 const fixedColumns = drawColumns(twoDrafts, twoDrafts[0]!, false);

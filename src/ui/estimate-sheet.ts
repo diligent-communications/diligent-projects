@@ -23,6 +23,21 @@ export const estimatePhoneColumns = estimateColumns.map((column) => column.key =
   ? { ...column, hidden: true, pin: undefined } : column);
 export const estimateNarrow = { main: 'item', side: 'quantity', sideWidth: 112 };
 
+export const estimateSortOptions = ['Contract order', 'Code', 'Item', 'Lines', 'My cost', 'Total'] as const;
+export const estimateShowOptions = ['All', 'Needs a price', 'Manual'] as const;
+type EstimateSortField = typeof estimateSortOptions[number];
+export type EstimateSort = { by: 'Contract order' } | {
+  by: Exclude<EstimateSortField, 'Contract order'>; direction: 'ascending' | 'descending';
+};
+export type EstimateShow = typeof estimateShowOptions[number];
+
+export const contractOrder: EstimateSort = { by: 'Contract order' };
+
+export function chooseEstimateSort(current: EstimateSort, by: EstimateSortField): EstimateSort {
+  if (by === 'Contract order') return contractOrder;
+  return { by, direction: current.by === by && current.direction === 'ascending' ? 'descending' : 'ascending' };
+}
+
 type SheetAmounts = EstimateAmounts & { markupCents: number | null };
 export type EstimateSheetRow =
   | { kind: 'band'; key: string; className: 'row-band-category' | 'row-band-sub'; name: string; chargeCents?: number | null }
@@ -30,7 +45,7 @@ export type EstimateSheetRow =
     totalCents: number | null; partial: boolean; empty: boolean }
   | { kind: 'add'; key: string; className: 'estimate-add'; entry: 'category' | 'item' | 'line'; parentId?: string }
   | ({ kind: 'item'; key: string; className: string; itemId: string; categoryId: string; code: string; name: string; lineCount: number;
-    grouped?: boolean; expanded: boolean; pricePending: boolean; helperLabel: string; manualCount: number; taxableLineCount: number; lineIds: string[] } & SheetAmounts)
+    grouped?: boolean; expanded: boolean; forcedOpen?: boolean; pricePending: boolean; helperLabel: string; manualCount: number; taxableLineCount: number; lineIds: string[] } & SheetAmounts)
   | { kind: 'line'; key: string; className: string; line: LineTableRow; itemId: string; overridden: boolean;
     lineMarkupBps: number | null; defaultMarkupBps: number }
   | ({ kind: 'total'; key: 'total'; className: 'row-total'; label: string; complete: boolean } & SheetAmounts)
@@ -101,10 +116,34 @@ function sheetAmounts(amounts: EstimateAmounts): SheetAmounts {
   return { ...amounts, markupCents };
 }
 
+type ItemSheetRow = Extract<EstimateSheetRow, { kind: 'item' }>;
+
+function compareItems({ by, direction }: Exclude<EstimateSort, { by: 'Contract order' }>, a: ItemSheetRow, b: ItemSheetRow): number {
+  const sign = direction === 'ascending' ? 1 : -1;
+  if (by === 'Code' || by === 'Item') {
+    const key = by === 'Code' ? 'code' : 'name';
+    return sign * a[key].localeCompare(b[key], undefined, { sensitivity: 'base' });
+  }
+  const key = by === 'Lines' ? 'lineCount' : by === 'My cost' ? 'costCents' : 'totalCents';
+  const first = a[key];
+  const second = b[key];
+  if (first === null) return second === null ? 0 : 1;
+  if (second === null) return -1;
+  return sign * (first - second);
+}
+
 export function estimateSheetRows(rows: readonly EstimateTableRow[], draft: StructuredEstimate,
-  { open, locked = false }: { open?: ReadonlySet<string>; locked?: boolean } = {},
+  { open, locked = false, filter = '', sort = contractOrder, show = 'All', activeAdd }: {
+    open?: ReadonlySet<string>; locked?: boolean; filter?: string; sort?: EstimateSort; show?: EstimateShow; activeAdd?: string | null;
+  } = {},
 ): EstimateSheetRow[] {
   const sheet: EstimateSheetRow[] = [];
+  const query = filter.trim().toLowerCase();
+  const narrowed = Boolean(query) || show !== 'All';
+  function appendAdd(entry: 'category' | 'item' | 'line', parentId?: string) {
+    const key = estimateAddKey(entry, parentId);
+    if (!locked && (!narrowed || key === activeAdd)) sheet.push({ kind: 'add', key, className: 'estimate-add', entry, ...(parentId ? { parentId } : {}) });
+  }
   const draftLine = new Map(draft.lines.map((line) => [line.lineId, line]));
   const itemLines = new Map<string, LineTableRow[]>();
   const categoryLines = new Map<string, LineTableRow[]>();
@@ -126,35 +165,51 @@ export function estimateSheetRows(rows: readonly EstimateTableRow[], draft: Stru
   }
   for (const { categoryId, name, code } of draft.categories) {
     const items = categoryItems.get(categoryId) ?? [];
-    const category = estimateTotalLabel(categoryLines.get(categoryId) ?? []);
-    sheet.push({ kind: 'category', key: `band:${categoryId}`, className: 'row-band-category', categoryId, code, name, empty: items.length === 0,
-      totalCents: category.amounts.totalCents, partial: category.incompleteCount > 0 });
+    const visibleItems: { row: ItemSheetRow; lines: readonly LineTableRow[] }[] = [];
     for (const item of items) {
       const details = itemLines.get(item.itemId) ?? [];
       const total = estimateTotalLabel(details);
       const pricePending = details.length === 0 || total.incompleteCount > 0;
-      const manualCount = details.filter((line) => line.projection.link === 'overridden').length;
+      const manual = details.filter((line) => line.projection.link === 'overridden');
+      const manualCount = manual.length;
+      if (show === 'Needs a price' && !(pricePending && total.amounts.totalCents === null)) continue;
+      if (show === 'Manual' && !manualCount) continue;
+      const eligible = show === 'Manual' ? manual : details;
+      const matches = query ? eligible.filter((line) => line.name.toLowerCase().includes(query)) : [];
+      if (query && !matches.length && ![item.code, item.name].some((text) => text.toLowerCase().includes(query))) continue;
       const needsQuantity = details.some((line) => line.projection.chargeStatus === 'missing' && line.projection.quantityStatus === 'missing');
       const needsUnitCost = details.some((line) => line.projection.chargeStatus === 'missing' && line.unitCostCents === null);
-      const expanded = open?.has(item.itemId) ?? false;
-      sheet.push({ ...item, kind: 'item', key: `item:${item.itemId}`,
+      const forcedOpen = matches.length > 0 || show === 'Manual';
+      const expanded = forcedOpen || Boolean(open?.has(item.itemId));
+      const row: ItemSheetRow = { ...item, kind: 'item', key: `item:${item.itemId}`,
         className: manualCount ? 'row-item tone-red' : 'row-item', expanded, pricePending, manualCount,
+        ...(forcedOpen ? { forcedOpen } : {}),
         helperLabel: manualCount ? `${manualCount} manual` : needsQuantity ? 'Needs a quantity' : needsUnitCost ? 'Needs a unit cost' : 'Calculated',
         lineCount: details.length, taxableLineCount: details.filter((line) => line.taxable).length, lineIds: details.map((line) => line.lineId),
         ...sheetAmounts(total.amounts),
         // Keep the two pre-tax columns blank until all of the item's prices are known.
-        ...(pricePending ? { costCents: null, markupCents: null } : {}) });
-      if (!expanded) continue;
-      for (const line of details) {
+        ...(pricePending ? { costCents: null, markupCents: null } : {}) };
+      visibleItems.push({ row, lines: matches.length ? matches : eligible });
+    }
+    if (!narrowed || visibleItems.length) {
+      const category = estimateTotalLabel(categoryLines.get(categoryId) ?? []);
+      sheet.push({ kind: 'category', key: `band:${categoryId}`, className: 'row-band-category', categoryId, code, name, empty: items.length === 0,
+        totalCents: category.amounts.totalCents, partial: category.incompleteCount > 0 });
+    }
+    if (sort.by !== 'Contract order') visibleItems.sort((a, b) => compareItems(sort, a.row, b.row));
+    for (const { row, lines } of visibleItems) {
+      sheet.push(row);
+      if (!row.expanded) continue;
+      for (const line of lines) {
         const overridden = line.projection.link === 'overridden';
         sheet.push({ kind: 'line', key: lineKey(line.lineId), className: overridden ? 'estimate-line tone-red' : 'estimate-line', line,
-          itemId: item.itemId, overridden, lineMarkupBps: draftLine.get(line.lineId)!.markupBps, defaultMarkupBps: draft.defaultMarkupBps });
+          itemId: row.itemId, overridden, lineMarkupBps: draftLine.get(line.lineId)!.markupBps, defaultMarkupBps: draft.defaultMarkupBps });
       }
-      if (!locked) sheet.push({ kind: 'add', key: estimateAddKey('line', item.itemId), className: 'estimate-add', entry: 'line', parentId: item.itemId });
+      appendAdd('line', row.itemId);
     }
-    if (!locked) sheet.push({ kind: 'add', key: estimateAddKey('item', categoryId), className: 'estimate-add', entry: 'item', parentId: categoryId });
+    appendAdd('item', categoryId);
   }
-  if (!locked) sheet.push({ kind: 'add', key: estimateAddKey('category'), className: 'estimate-add', entry: 'category' });
+  appendAdd('category');
   const total = estimateTotalLabel(rows);
   sheet.push({ kind: 'total', key: 'total', className: 'row-total', label: total.label, ...sheetAmounts(total.amounts), complete: total.incompleteCount === 0 });
   const proposal = proposalContent(draft);

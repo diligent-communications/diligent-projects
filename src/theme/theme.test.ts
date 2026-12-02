@@ -237,6 +237,17 @@ test('all retained colours resolve to the before values, even with the opposite 
   before[jobFacts + '.job-confirm-count | color'] = [['#59636e', '#9198a1']];
   before[jobFacts + '@media (max-width: 600px) | .job-fact + .job-fact | border-top'] = [['0.0625rem solid #d1d9e0b3', '0.0625rem solid #3d444db3']];
 
+  const sheetBar = 'design/sheet.css | ';
+  before[sheetBar + '.sheet-choice | border'] = [['0.0625rem solid #d1d9e0', '0.0625rem solid #3d444d']];
+  before[sheetBar + '.sheet-choice | background'] = [['#ffffff', '#0d1117']];
+  before[sheetBar + '.sheet-choice | color'] = [['#1f2328', '#f0f6fc']];
+  before[sheetBar + '.sheet-choice select | background'] = [['#ffffff', '#0d1117']];
+  before[sheetBar + '.sheet-bar-status | color'] = [['#59636e', '#9198a1']];
+  before[sheetBar + '.sheet-choices-menu | border'] = [['0.0625rem solid #d1d9e0', '0.0625rem solid #3d444d']];
+  before[sheetBar + '.sheet-choices-menu | background'] = [['#ffffff', '#0d1117']];
+  before[sheetBar + '.sheet-choices-menu | color'] = [['#1f2328', '#f0f6fc']];
+  before[sheetBar + '.sheet-choices-menu | box-shadow'] = [['0 40px 80px 0 #25292e3d', '0 0 0 1px #3d444d, 0 24px 48px 0 #010409']];
+
 
   const retired = Object.keys(before).filter((key) => !(key in after));
   assert.equal(retired.length, 85);
