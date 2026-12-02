@@ -46,9 +46,10 @@ function HelperWord({ overridden, manualLabel = 'Manual cost', quiet = false }: 
   return overridden ? <span className="status-word tone-red">{manualLabel}</span> : <span className={quiet ? "visually-hidden" : "helper-word"}>Calculated</span>;
 }
 
-export function EstimateHeaderFacts({ draft, locked, onChange }: {
+export function EstimateHeaderFacts({ draft, locked, previouslyAccepted = false, onChange }: {
   draft: EstimateDraft;
   locked: boolean;
+  previouslyAccepted?: boolean;
   onChange: (recipe: (draft: EstimateDraft) => EstimateDraft) => void;
 }) {
   const { defaultMarkupBps, taxRateBps, items } = readEstimateDraft(draft);
@@ -68,6 +69,8 @@ export function EstimateHeaderFacts({ draft, locked, onChange }: {
     <EstimatePercentFact label={taxRateBps === null ? 'Tax rate not set' : `Tax ${formatMarkup(taxRateBps)}`}
       inputLabel="Tax rate" bps={taxRateBps} locked={locked}
       saveValue={(value) => onChange((current) => applyEstimateEdit(current, { kind: 'taxRate', value }))} />
+    {locked ? <a href="#/settings/estimates">Accepted, locked</a>
+      : previouslyAccepted ? <span>Unlocked</span> : null}
     <span className="estimate-item-count">{items.length} {items.length === 1 ? 'item' : 'items'}</span>
     <span className="estimate-head-figures head-figure" role="group" aria-label={incompleteCount ? 'Partial estimate amounts' : 'Estimate amounts'}>
       {figures.map(([label, cents]) => <span key={label}>{label} <strong className="money">{formatCents(cents)}</strong></span>)}
@@ -128,6 +131,7 @@ function EstimateTaxTick({ row, label, checked, locked, toggle, item = false }: 
   const tick = <input type="checkbox" className="estimate-tax-tick" aria-label={label} data-cell-input={row ? '' : undefined}
     ref={(box) => { if (box) box.indeterminate = checked === 'mixed'; }}
     checked={checked === true} disabled={locked} onChange={toggle} onKeyDown={onKeyDown} />;
+  if (locked) return <span aria-label={label}>{checked === 'mixed' ? 'Mixed' : checked ? 'Yes' : 'No'}</span>;
   return item ? <span className="estimate-tax-item">
     {tick}
     <span aria-hidden="true">{checked === 'mixed' ? 'Some' : checked ? '✓' : ''}</span>

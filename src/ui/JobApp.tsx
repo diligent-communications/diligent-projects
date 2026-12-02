@@ -883,7 +883,7 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, initialRecord, writerI
     </>,
     onEstimate ? estimateActions : jobActions,
     onPreview ? null : onEstimate ? 'Estimate' : 'Job',
-    onEstimate && screenDraft ? <EstimateHeaderFacts draft={screenDraft} locked={amountLocked} onChange={updateDraft} />
+    onEstimate && screenDraft ? <EstimateHeaderFacts draft={screenDraft} locked={amountLocked} previouslyAccepted={Boolean(estimateLock?.history.length)} onChange={updateDraft} />
       : undefined,
   );
 }
