@@ -8,7 +8,7 @@ import { activeChangeOrderConfirmation, commitDraftField, draftKey, emptyConting
 import { drawsScreenHooks } from './http-transport.ts';
 import { buildDraftPacketPreview, sha256HexBytes, verifyPacket } from './packet.ts';
 import { drawSheetRows, lineKey } from './draws-sheet.ts';
-import { createDraft, drawHelperRows, findLine, findDraw, setLineAmount, setLineNote } from './engine.ts';
+import { addContingencyRow, createDraft, drawHelperRows, findLine, findDraw, setLineAmount, setLineNote } from './engine.ts';
 import { addChangeOrder, updateChangeOrder } from './change-orders.ts';
 import { applyDrawCommand, type DrawCommand } from './commands.ts';
 import { errorMessage, formatMoney, parseMoney, type DrawPacketSnapshot } from './model.ts';
@@ -115,6 +115,24 @@ test('adding a draft order attribution preserves its sheet key, pending note tex
   assert.match(after.item, /cell-indent.*CO draft · Extra panel/);
   assert.match(after.note, /value="Panel deta"/);
   assert.equal(before.note, after.note);
+});
+
+test('an attributed Contingency charge keeps its second-line reference and its own amount', async () => {
+  const { sheetRowsFor } = await vite.ssrLoadModule('/src/draws/DrawsSheet.tsx') as typeof import('./DrawsSheet.tsx');
+  const book = addContingencyRow(createDraft(syntheticDrawBook(), 'd1'), 'd1', {
+    rowId: 'synthetic-charge', description: 'Extra fasteners', amountCents: 1234, attributedLineId: 'ln-foundation', costCode: '0310',
+  });
+  const draw = book.draws[0]!;
+  const amounts = drawColumnAmounts(book, book.draws);
+  const row = drawSheetRows(book, drawHelperRows(book, draw.drawId), book.draws, amounts, true).find((row) => row.kind === 'contingency');
+  assert.ok(row);
+  const noop = () => {};
+  const [rendered] = sheetRowsFor(row, {
+    book, draw, amounts, locked: false, busy: false, drafts: {}, form: emptyContingencyForm(),
+    apply: async () => null, open: noop, editForm: noop, add: noop, discard: noop,
+  });
+  assert.match(renderToStaticMarkup(rendered?.cells.item), /cell-indent.*Contingency · Extra fasteners.*row-narrow">For Foundation · Cost code 0310/);
+  assert.match(renderToStaticMarkup(rendered?.cells['draw:d1']), /\$12\.34/);
 });
 
 for (const { name, typed, closes, amountCents } of [

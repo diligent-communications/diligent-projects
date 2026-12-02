@@ -120,7 +120,7 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
   if (row.kind === 'contingency') {
     const charge = row.row;
     const label = `Contingency · ${charge.description}`;
-    const meta = [!row.indented && row.lineLabel ? `For ${row.lineLabel}` : null, charge.costCode ? `Cost code ${charge.costCode}` : null].filter(Boolean).join(' · ');
+    const meta = [row.lineLabel ? `For ${row.lineLabel}` : null, charge.costCode ? `Cost code ${charge.costCode}` : null].filter(Boolean).join(' · ');
     return {
       key: row.key,
       className: row.className,
