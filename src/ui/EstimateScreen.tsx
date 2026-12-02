@@ -42,8 +42,8 @@ function money(cents: number | null, status?: string) {
 }
 
 /** The Helper column's one word, and the pane's: Calculated, or Manual cost in the red tone. */
-function HelperWord({ overridden, manualLabel = 'Manual cost' }: { overridden: boolean; manualLabel?: string }) {
-  return overridden ? <span className="status-word tone-red">{manualLabel}</span> : <span className="helper-word">Calculated</span>;
+function HelperWord({ overridden, manualLabel = 'Manual cost', quiet = false }: { overridden: boolean; manualLabel?: string; quiet?: boolean }) {
+  return overridden ? <span className="status-word tone-red">{manualLabel}</span> : <span className={quiet ? "visually-hidden" : "helper-word"}>Calculated</span>;
 }
 
 export function EstimateHeaderFacts({ draft, locked, onChange }: {
@@ -865,7 +865,7 @@ export function EstimateScreen({
       const code = row.code && <span className="estimate-code">{row.code}</span>;
       const total = row.pricePending && row.totalCents === null ? <span className="status-text tone-yellow">Price pending</span> : money(row.totalCents);
       const partial = row.pricePending && row.totalCents !== null;
-      const status = <span className={row.manualCount ? 'status-text tone-red' : 'helper-word'}>{partial ? 'Partial' : row.helperLabel}</span>;
+      const status = <span className={row.manualCount ? 'status-text tone-red' : !partial && row.helperLabel === 'Calculated' ? 'visually-hidden' : 'helper-word'}>{partial ? 'Partial' : row.helperLabel}</span>;
       const nameField = editField(row, 'item', `${row.name} name`, row.name);
       const messages = [fieldMessage(row.key, 'code'), fieldMessage(row.key, 'item'), fieldMessage(row.key, 'tax'), rowActions(row, 'sheet')];
       return {
@@ -972,8 +972,8 @@ export function EstimateScreen({
         helper: (
           <div className="cell estimate-menu-cell">
             {manualMessage
-              ? <span className="cell-flag" data-cell-state={manualError ? 'refused' : 'pending'}><HelperWord overridden={row.overridden} manualLabel="Manual" /></span>
-              : <HelperWord overridden={row.overridden} manualLabel="Manual" />}
+              ? <span className="cell-flag" data-cell-state={manualError ? 'refused' : 'pending'}><HelperWord overridden={row.overridden} manualLabel="Manual" quiet /></span>
+              : <HelperWord overridden={row.overridden} manualLabel="Manual" quiet />}
             {menuButton(row, 'sheet')}
           </div>
         ),
