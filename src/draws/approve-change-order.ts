@@ -4,16 +4,16 @@
  * order the dialog opened on with the order the workspace holds now. After a lost
  * answer, the dialog offers Close and can settle from the workspace's approved order.
  */
-import { validateChangeOrderApproval } from './change-orders.ts';
-import { DrawsError, formatMoney, messageForCode } from './model.ts';
+import { parseChangeOrderDetails, validateChangeOrderApproval, type ChangeOrderFormDetails } from './change-orders.ts';
+import { DrawsError, formatMoney, messageForCode, type ChangeOrderDetails } from './model.ts';
 
 export const closeAgainLine = 'Close this and open it again.';
 export const orderChangedMessage = 'This change order is no longer the draft this dialog opened on.';
 export const approvedBySomeoneElseMessage = 'This change order was approved by someone else.';
 export const unconfirmedMessage = "The local API did not answer, and the change order's row will show whether the approval was recorded.";
 
-export type ApprovalFields = { approvedBy: string; approvedOn: string };
-export type ApprovalPayload = { approvedBy: string; approvedOn: string };
+export type ApprovalFields = ChangeOrderFormDetails & { approvedBy: string; approvedOn: string };
+export type ApprovalPayload = ChangeOrderDetails & { approvedBy: string; approvedOn: string };
 export type ApprovalStep = 'entry' | 'confirm' | 'unanswered' | 'stopped';
 
 export type ApprovalDialogState = {
@@ -32,7 +32,7 @@ export type ApprovalEvent =
   | { type: 'back' }
   | { type: 'approve'; today: string; matches: boolean }
   | { type: 'answered'; message: string | null }
-  | { type: 'settled'; approved: { approvedBy: string | null; approvedOn: string | null } }
+  | { type: 'settled'; approved: ChangeOrderDetails & { approvedBy: string | null; approvedOn: string | null } }
   | { type: 'dismiss' };
 
 export type ApprovalTransition = { state: ApprovalDialogState; send: boolean; close: boolean };
@@ -43,7 +43,7 @@ export type ApprovalRefusal =
   | { kind: 'unanswered'; message: string }
   | { kind: 'form'; message: string };
 
-export type PinnedChangeOrder = {
+export type PinnedChangeOrder = ChangeOrderDetails & {
   changeOrderId: string;
   description: string;
   amountCents: number;
@@ -79,6 +79,8 @@ export function openedDraftHeld(pin: PinnedChangeOrder, live: LiveChangeOrder): 
     && live.amountCents === pin.amountCents
     && live.taxable === pin.taxable
     && live.attributedLineId === pin.attributedLineId
+    && (live.scheduleImpactDays ?? null) === (pin.scheduleImpactDays ?? null)
+    && (live.scope ?? null) === (pin.scope ?? null)
     && live.lineLabel === pin.lineLabel;
 }
 
@@ -102,6 +104,10 @@ export function approvalFieldErrors(fields: ApprovalFields, today: string): Part
   const day = fieldMessage(() => validateChangeOrderApproval('Synthetic Customer', fields.approvedOn, today), 'approval_date_invalid');
   if (name) errors.approvedBy = name;
   if (day) errors.approvedOn = day;
+  const days = fieldMessage(() => parseChangeOrderDetails({ scheduleImpactDays: fields.scheduleImpactDays }), 'change_order_schedule_impact_invalid');
+  const scope = fieldMessage(() => parseChangeOrderDetails({ scope: fields.scope }), 'change_order_scope_invalid');
+  if (days) errors.scheduleImpactDays = days;
+  if (scope) errors.scope = scope;
   return errors;
 }
 
@@ -110,6 +116,8 @@ export function classifyApprovalRefusal(message: string): ApprovalRefusal {
     return { kind: 'field', field: 'approvedBy', message };
   }
   if (message === dayMessage) return { kind: 'field', field: 'approvedOn', message };
+  if (message === messageForCode('change_order_schedule_impact_invalid')) return { kind: 'field', field: 'scheduleImpactDays', message };
+  if (message === messageForCode('change_order_scope_invalid')) return { kind: 'field', field: 'scope', message };
   if (
     message === messageForCode('stale_base_revision')
     || message === messageForCode('change_order_not_draft')
@@ -140,21 +148,22 @@ export function approvalCommand(changeOrderId: string, payload: ApprovalPayload)
   return {
     type: 'approve_change_order' as const,
     changeOrderId,
-    approvedBy: payload.approvedBy,
-    approvedOn: payload.approvedOn,
+    ...payload,
   };
 }
 
-export type ChangeOrderDraftFields = { description: string; amount: string; attributedLineId: string; costCode: string };
+export type ChangeOrderDraftFields = ChangeOrderFormDetails & { description: string; amount: string; attributedLineId: string; costCode: string };
 
 export function changeOrderDraftDirty(
   fields: ChangeOrderDraftFields,
-  order: { description: string; amountCents: number; attributedLineId: string | null; costCode: string | null },
+  order: ChangeOrderDetails & { description: string; amountCents: number; attributedLineId: string | null; costCode: string | null },
 ): boolean {
   return fields.description !== order.description
     || fields.amount !== formatMoney(order.amountCents)
     || fields.attributedLineId !== (order.attributedLineId ?? '')
-    || fields.costCode !== (order.costCode ?? '');
+    || fields.costCode !== (order.costCode ?? '')
+    || (fields.scheduleImpactDays ?? '') !== String(order.scheduleImpactDays ?? '')
+    || (fields.scope ?? '') !== (order.scope ?? '');
 }
 
 /** Untouched panes display the current saved order. Only a real edit becomes a local draft. */
@@ -189,7 +198,7 @@ export function approvalTransition(state: ApprovalDialogState, event: ApprovalEv
     case 'continue': {
       if (state.pending || state.step !== 'entry') return hold(state);
       const fieldErrors = approvalFieldErrors(state.fields, event.today);
-      if (fieldErrors.approvedBy || fieldErrors.approvedOn) {
+      if (Object.keys(fieldErrors).length) {
         return { state: { ...state, fieldErrors, message: null }, send: false, close: false };
       }
       return { state: { ...state, step: 'confirm', fieldErrors: {}, message: null }, send: false, close: false };
@@ -201,11 +210,13 @@ export function approvalTransition(state: ApprovalDialogState, event: ApprovalEv
     case 'approve': {
       if (state.pending || state.step !== 'confirm') return hold(state);
       const fieldErrors = approvalFieldErrors(state.fields, event.today);
-      if (fieldErrors.approvedBy || fieldErrors.approvedOn) {
+      if (Object.keys(fieldErrors).length) {
         return { state: { ...state, step: 'entry', fieldErrors, message: null, pending: false }, send: false, close: false };
       }
       if (!event.matches) return stop(state, orderChangedMessage);
-      const payload = { approvedBy: state.fields.approvedBy.trim(), approvedOn: state.fields.approvedOn };
+      const payload = {
+        approvedBy: state.fields.approvedBy.trim(), approvedOn: state.fields.approvedOn, ...parseChangeOrderDetails(state.fields),
+      };
       return {
         state: { ...state, pending: true, payload, message: null, fieldErrors: {} },
         send: true,
@@ -232,7 +243,9 @@ export function approvalTransition(state: ApprovalDialogState, event: ApprovalEv
     case 'settled': {
       if (state.pending || state.step !== 'unanswered' || !state.payload) return hold(state);
       const { approvedBy, approvedOn } = event.approved;
-      if (approvedBy === state.payload.approvedBy && approvedOn === state.payload.approvedOn) {
+      if (approvedBy === state.payload.approvedBy && approvedOn === state.payload.approvedOn
+          && (state.payload.scheduleImpactDays === undefined || state.payload.scheduleImpactDays === (event.approved.scheduleImpactDays ?? null))
+          && (state.payload.scope === undefined || state.payload.scope === (event.approved.scope ?? null))) {
         return { state: { ...state, message: null }, send: false, close: true };
       }
       return stop(state, approvedBySomeoneElseMessage);

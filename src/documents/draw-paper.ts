@@ -1,7 +1,8 @@
 import type { Business } from '../billing/model.ts';
+import { scheduleImpactText } from '../draws/change-orders.ts';
 import { DrawsError, formatMoney } from '../draws/model.ts';
-import { sha256Hex, type DrawPacketView } from '../draws/packet.ts';
-import type { FixedTableColumn, PaperDescription, PaperIdentity, PaperLogo, PaperText } from './paper.ts';
+import { billedChangeOrders, sha256Hex, type DrawPacketView } from '../draws/packet.ts';
+import type { FixedTableColumn, PaperDescription, PaperIdentity, PaperLogo, PaperSection, PaperText } from './paper.ts';
 
 const layout = { name: 'draw-packet', version: 1 } as const;
 const columns: FixedTableColumn[] = [
@@ -17,7 +18,7 @@ export function drawPaper(packet: DrawPacketView, business: Business, logo?: Pap
     if (!packet.issueDate) throw new DrawsError('estimate_tax_inclusive_required');
     throw new Error('This Draw has no PDF layout.');
   }
-  const { cover, sections, totals, authorization } = packet.paper;
+  const { cover, sections, totals, authorization, changeOrderAuthorization } = packet.paper;
   const draft = !packet.issueDate;
   const drawName = `${draft ? 'DRAFT ' : ''}${packet.final ? 'Final ' : ''}Draw ${packet.drawNumber}`;
   const date = draft ? 'Not issued' : dateFormat.format(new Date(`${packet.issueDate}T00:00:00Z`));
@@ -26,7 +27,39 @@ export function drawPaper(packet: DrawPacketView, business: Business, logo?: Pap
   const percent = cover.billedTenths == null ? null : (cover.billedTenths / 10).toFixed(1);
   const footer = { left: business.name, center: `${packet.jobLabel}  •  ${drawName}` };
   const signer = business.signerName.trim();
+  const signatureLines = [
+    { label: 'Customer signature / printed name' },
+    { label: 'Contractor signature / printed name', ...(signer ? { name: signer, date } : {}) },
+  ];
   const overview = packet.paper.overview?.trim().slice(0, 1000).replace(/\s+/g, ' ');
+  const orders = billedChangeOrders(packet.changeOrders);
+  const orderNames = orders.map(({ number }) => `Change Order ${number}`);
+  const attachment = orders.length > 0
+    ? `${orderNames.join(', ')} ${orders.length === 1 ? 'is' : 'are'} attached to this packet.`
+    : undefined;
+  const orderPages = orders.map((order, index): PaperSection => ({
+    kind: 'page',
+    header: {
+      label: 'CHANGE ORDER', title: orderNames[index]!, compactRule: true,
+      ...(draft ? { detail: { text: 'DRAFT NOT FOR SIGNATURE', face: 'bold' } } : {}),
+    },
+    footer: { ...footer, right: orderNames[index] },
+    blocks: [
+      { kind: 'facing-values', left: { label: 'PROJECT', value: packet.jobLabel },
+        right: { label: 'Included with', value: drawName, detail: date }, rightSize: 13, advance: 68 },
+      { kind: 'metric-boxes', height: 46, advance: 57, entries: [
+        { label: 'PRICE CHANGE', value: formatMoney(order.approvedCents), size: 14 },
+        { label: 'SCHEDULE IMPACT', value: scheduleImpactText(order.scheduleImpactDays), size: 14 },
+        { label: 'STATUS', value: 'Approved' },
+      ] },
+      { kind: 'titled-copy', heading: 'What changed', title: order.description,
+        subheading: 'Scope of the change', body: order.scope?.trim() || 'No description recorded for this change order.',
+        status: { label: 'Approval', value: 'Approved' }, maxLines: 26 },
+      ...(!draft ? [{
+        kind: 'authorization' as const, heading: 'Authorization', body: changeOrderAuthorization?.body, lines: signatureLines,
+      }] : []),
+    ],
+  }));
 
   return {
     layout, page: { size: 'letter', direction: 'upright' },
@@ -35,7 +68,7 @@ export function drawPaper(packet: DrawPacketView, business: Business, logo?: Pap
       ...(logo ? { logo: { mediaType: logo.mediaType, width: logo.width, height: logo.height, bytesBase64: logo.bytesBase64 } } : {}),
     },
     title: drawName, shortName: drawName, subject: packet.jobLabel,
-    ...(authorization?.sample ? { mark: 'SAMPLE' } : {}),
+    ...(authorization?.sample || (orders.length && changeOrderAuthorization?.sample) ? { mark: 'SAMPLE' } : {}),
     blocks: [],
     sections: [
       {
@@ -62,13 +95,11 @@ export function drawPaper(packet: DrawPacketView, business: Business, logo?: Pap
             entries: billed.slice(0, 8).map((row) => ({ name: row.name, amount: formatMoney(row.values[2]), detail: row.coverDetail })),
             note: omitted > 0 ? `+${omitted} additional billed ${omitted === 1 ? 'line' : 'lines'} shown in the Schedule of Values`
               : billed.length === 0 ? 'No line-item charges entered' : undefined,
+            attachment,
           },
           ...(!draft ? [{
             kind: 'authorization' as const, heading: 'Authorization', body: authorization?.body,
-            lines: [
-              { label: 'Customer signature / printed name' },
-              { label: 'Contractor signature / printed name', ...(signer ? { name: signer, date } : {}) },
-            ],
+            lines: signatureLines,
           }] : []),
         ],
       },
@@ -89,6 +120,7 @@ export function drawPaper(packet: DrawPacketView, business: Business, logo?: Pap
         })),
         totals: { cells: ['Contract totals', ...totals], size: 8 },
       },
+      ...orderPages,
     ],
   };
 }

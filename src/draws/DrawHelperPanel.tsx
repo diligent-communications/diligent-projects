@@ -67,7 +67,7 @@ export function DrawHelperPanel({ row, locked, busy = false, lineFields, lineNot
         </div>
         <div>
           <dt>Tax</dt>
-          <dd>{row.group && row.group.taxableGrossCents > 0 && row.group.taxableGrossCents < row.approvedCents
+          <dd>{row.group && row.group.taxableGrossCents > 0 && row.group.taxableGrossCents < row.acceptedCents
             ? 'Mixed' : row.taxable == null ? 'Not chosen' : row.taxable ? 'Taxable' : 'Not taxable'}</dd>
         </div>
         {row.done || (changeOrder && suggestion == null) ? null : (

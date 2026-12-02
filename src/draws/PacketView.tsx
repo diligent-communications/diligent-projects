@@ -72,14 +72,17 @@ export function PacketView({ book, draw }: { book: DrawBook; draw: Draw }) {
 }
 
 async function readPaperProfile() {
-  const [profile, wording] = await Promise.all([
+  const [profile, wording, orderWording] = await Promise.all([
     readBilling<SettingsView>('get_settings'),
     readDocuments<PaperEntry>('read_wording', { paper: 'draw.authorization' }),
+    readDocuments<PaperEntry>('read_wording', { paper: 'change_order.authorization' }),
   ]);
   if (!profile.ok) throw new Error(profile.message);
   if (!wording.ok && wording.code !== 'wording_not_loaded') throw new Error(wording.message);
+  if (!orderWording.ok && orderWording.code !== 'wording_not_loaded') throw new Error(orderWording.message);
   const { business, waivers, logo: expected } = profile.value;
   const authorization = wording.ok ? { body: wording.value.slots.body, sample: wording.value.sample } : undefined;
+  const changeOrderAuthorization = orderWording.ok ? { body: orderWording.value.slots.body, sample: orderWording.value.sample } : undefined;
   let logo: PaperLogo | undefined;
   let logoBytes: Uint8Array<ArrayBuffer> | undefined;
   if (expected) {
@@ -91,7 +94,7 @@ async function readPaperProfile() {
     const { grayscaleLogo } = await import('../documents/paper-logo.ts');
     logoBytes = Uint8Array.from(grayscaleLogo(logo));
   }
-  return { business, waivers, authorization, logo, logoBytes };
+  return { business, waivers, authorization, changeOrderAuthorization, logo, logoBytes };
 }
 
 function DraftPaperView({ book, draw }: { book: DrawBook; draw: Draw }) {
@@ -121,7 +124,7 @@ function DraftPaperView({ book, draw }: { book: DrawBook; draw: Draw }) {
   ) : <p className="draws-meta" role="status">Loading packet…</p>;
 
   try {
-    const packet = buildDraftPacketPreview(book, draw.drawId, profile.authorization);
+    const packet = buildDraftPacketPreview(book, draw.drawId, profile.authorization, profile.changeOrderAuthorization);
     const paper = drawPaper(packet, profile.business, profile.logo);
     const waiverName = draw.final ? 'Conditional final waiver' : 'Conditional progress waiver';
     const wording = draw.final ? profile.waivers.final : profile.waivers.progress;

@@ -81,8 +81,12 @@ export const paperWorkflow: Workflow = {
         throw new OperationFailure(code, messageForCode(code), { jobId, drawId });
       }
       const { business, logo } = paperProfile(store);
-      const wording = billingStoreFor(store).wording.read(now()).papers['draw.authorization'];
-      const packet = buildDraftPacketPreview(record.book, drawId, wording && { body: wording.slots.body, sample: wording.sample });
+      const wordings = billingStoreFor(store).wording.read(now()).papers;
+      const wording = wordings['draw.authorization'];
+      const orderWording = wordings['change_order.authorization'];
+      const packet = buildDraftPacketPreview(record.book, drawId,
+        wording && { body: wording.slots.body, sample: wording.sample },
+        orderWording && { body: orderWording.slots.body, sample: orderWording.sample });
       const paper = drawPaper(packet, business, logo);
       return renderFile(paper, drawPaperFileName(packet.drawNumber), drawPaperIdentity(paper));
     },

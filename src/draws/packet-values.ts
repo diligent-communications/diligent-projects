@@ -5,9 +5,9 @@ import {
 
 export function scheduleValues(contract: number | null, previous: number, current: number): ScheduleValues {
   const billed = checkedAdd(previous, current);
-  const remaining = contract == null ? null : Math.max(0, contract - billed);
-  const projected = remaining == null ? null : checkedAdd(billed, remaining);
-  return [contract, previous, current, remaining, projected, projected == null ? null : projected - contract!];
+  if (contract == null) return [null, previous, current, null, null, null];
+  const projected = Math.max(contract, billed);
+  return [contract, previous, current, contract - billed, projected, projected - contract];
 }
 
 export function scheduleScope(line: DrawItemFields & { label: string }) {
@@ -26,6 +26,7 @@ function percentTenths(billed: number, contract: number | null) {
 export function freezeDrawPaper(
   sections: { band: string; rows: ScheduleValueRow[] }[],
   authorization?: DrawAuthorization,
+  changeOrderAuthorization?: DrawAuthorization,
 ): DrawPaperFacts {
   const rows = sections.flatMap((section) => section.rows);
   const sum = (column: number) => checkedSum(rows.map(({ values }) => values[column]!));
@@ -44,5 +45,6 @@ export function freezeDrawPaper(
       rowCount: rows.filter(({ values }) => values[2] !== 0).length,
     },
     ...(authorization ? { authorization: { ...authorization } } : {}),
+    ...(changeOrderAuthorization ? { changeOrderAuthorization: { ...changeOrderAuthorization } } : {}),
   };
 }

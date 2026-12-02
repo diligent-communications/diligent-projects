@@ -32,6 +32,8 @@ import {
 import type { DrawCommand } from './commands.ts';
 import { DrawHelperPanel, sheetMoney } from './DrawHelperPanel.tsx';
 import { ChangeOrderPane, changeOrderMessageRow, changeOrderSheetRows, useChangeOrderControls } from './ChangeOrderPane.tsx';
+import { ChangeOrderDetailsFields } from './ChangeOrderDetailsFields.tsx';
+import { parseChangeOrderDetails } from './change-orders.ts';
 import { drawColumnKey, drawColumns, drawKindLabel, drawNarrow, drawNumbers, drawPickerLabel, drawSheetRows, drawSheetView, drawShowOptions, lineIdOfKey, lineKey, type DrawShow } from './draws-sheet.ts';
 import { drawColumnAmounts, drawJobSummary, sheetDraws } from './sheet-figures.ts';
 import type { BillToChoice, DrawsBillingReads, drawsScreenHooks } from './http-transport.ts';
@@ -457,15 +459,17 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
       return;
     }
     let cents: number;
+    let details: ReturnType<typeof parseChangeOrderDetails> = {};
     try {
       const parsed = parseMoney(current.amount);
       if (parsed == null) throw new Error(messageForCode('money_required'));
       cents = parsed;
+      if (key === CHANGE_ORDER_ADD) details = parseChangeOrderDetails(current);
     } catch (caught) {
       updateAddRow(key, () => ({ ...current, error: errorMessage(caught), offer: null }));
       return;
     }
-    const content = { description: current.description, amountCents: cents, taxable: current.taxable };
+    const content = { description: current.description, amountCents: cents, taxable: current.taxable, ...details };
     const charge = { ...content, attributedLineId: current.lineId || null, costCode: current.costCode || null };
     const identity = identityForSubmit(current.identity, JSON.stringify(key === ADD ? charge : content));
     updateAddRow(key, () => ({ ...current, identity }));
@@ -933,6 +937,8 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         ) : paneAddOrder ? (
           <div className="helper-fields">
             <TaxChoice value={changeOrderForm.taxable} disabled={busy} onChange={(taxable) => editAddRow(CHANGE_ORDER_ADD, { taxable })} />
+            <ChangeOrderDetailsFields fields={changeOrderForm} disabled={busy}
+              onChange={(field, value) => editAddRow(CHANGE_ORDER_ADD, { [field]: value })} />
             {changeOrderForm.error && <p className="field-error" role="alert">{changeOrderForm.error}</p>}
             <button type="button" className="button" disabled={busy || changeOrderForm.taxable == null} onClick={() => void addRow(CHANGE_ORDER_ADD)}>Add change order</button>
           </div>

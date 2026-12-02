@@ -127,7 +127,14 @@ export type ChangeOrderApproval = {
   requestId: string;
 };
 
-export type ChangeOrder = {
+export const maxChangeOrderScopeLength = 4000;
+
+export type ChangeOrderDetails = {
+  scheduleImpactDays?: number | null;
+  scope?: string | null;
+};
+
+export type ChangeOrder = ChangeOrderDetails & {
   changeOrderId: string;
   taxable?: boolean;
   description: string;
@@ -297,6 +304,7 @@ export type DrawPaperFacts = {
   sections: { band: string; rows: ScheduleValueRow[] }[];
   totals: ScheduleValues;
   authorization?: DrawAuthorization;
+  changeOrderAuthorization?: DrawAuthorization;
   overview?: string;
 };
 
@@ -316,7 +324,7 @@ export const drawChargeLabels: Record<DrawCharge['kind'], string> = {
   contingency: 'Contingency',
 };
 
-export type PacketChangeOrder = {
+export type PacketChangeOrder = ChangeOrderDetails & {
   changeOrderId: string;
   taxable?: boolean | null;
   number: number;
@@ -572,6 +580,8 @@ const messages: Record<string, string> = {
   unknown_change_order: 'That change order does not exist.',
   change_order_exists: 'That change order ID is already in use.',
   change_order_amount_zero: 'A change order amount must be more than $0.00.',
+  change_order_schedule_impact_invalid: 'Enter zero or more whole days, or leave Schedule impact blank.',
+  change_order_scope_invalid: 'Scope of the change must be at most 4,000 characters.',
   change_order_not_draft: 'Only a draft change order can be changed, approved or removed.',
   change_order_not_approved: 'Only an approved change order can be voided.',
   change_order_billed: 'This change order has billing and cannot be voided.',
