@@ -29,12 +29,14 @@ function ContractScope({ packet }: { packet: Packet }) {
       </section>}
       {!!packet.lines.length && <section>
         <h3>Pricing</h3>
-        <table className="packet-table">
-          <thead><tr><th>Item</th><th>Quantity</th><th>Responsibility</th><th>Amount</th></tr></thead>
+        <table className="packet-table" data-pricing="">
+          <thead>
+            <tr><th scope="col">Item</th><th scope="col">Quantity</th><th scope="col">Responsibility</th><th scope="col">Amount</th></tr>
+          </thead>
           <tbody>{packet.lines.map((line) => (
             <tr key={line.id}>
               <td data-label="Item">{line.name}{line.explanation && <span className="packet-item-note">{line.explanation}</span>}</td>
-              <td data-label="Quantity">{line.group ? '—' : line.quantity == null ? 'Unknown' : `${line.quantity} ${line.unit}`}</td>
+              <td data-label="Quantity" data-quantity={line.group || line.quantity == null ? 'unknown' : line.quantity}>{line.group ? '—' : line.quantity == null ? 'Unknown' : `${line.quantity} ${line.unit}`}</td>
               <td data-label="Responsibility">{line.responsibility ?? 'Contractor'}</td>
               <td data-label="Amount">{formatCents(line.totalCents ?? line.chargeCents)}</td>
             </tr>
