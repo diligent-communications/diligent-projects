@@ -1,7 +1,7 @@
 import { billDocumentFromReadAnswer, bytesToBase64 } from '../draws/client.ts';
 import type { ContractStatus } from '../draws/contract.ts';
 import { readChosenFile } from '../draws/draws-documents.ts';
-import { callDrawsOperation } from '../draws/http-transport.ts';
+import { callDrawsOperation, type EstimateLockStatus } from '../draws/http-transport.ts';
 import { messageForCode, type ContractSigning } from '../draws/model.ts';
 import { sha256HexBytes } from '../draws/packet.ts';
 
@@ -17,6 +17,19 @@ export type ContractStanding = {
 };
 
 type Outcome<T> = { ok: true; value: T } | { ok: false; code: string; message: string };
+export type RecordAcceptance = {
+  jobId: string;
+  baseRevision: number;
+  acceptedRevision: number;
+  packetDigest: string | null;
+  amountCents?: number | null;
+};
+
+type SignedCopy = { document?: { fileName: string; mediaType: string }; documentBase64?: string };
+export type RecordSignedRequest = SignedCopy & {
+  jobId: string; baseRevision: number; requestId: string; estimateRevision: number; signedBy: string; signedOn: string;
+};
+
 type Change =
   | { kind: 'record'; signedBy: string; signedOn: string; file?: File; requestId?: string }
   | { kind: 'attach'; file: File }
@@ -40,37 +53,71 @@ export async function readContractStanding(jobId: string, fetcher?: typeof fetch
   return { ok: true, value: result };
 }
 
+/** Read the write base and the accepted paper together when Record signed is opened. */
+export async function readRecordAcceptance(jobId: string, fetcher?: typeof fetch): Promise<Outcome<RecordAcceptance>> {
+  const answer = await callDrawsOperation('estimate.lock_status', { jobId }, fetcher);
+  if (!answer.ok) return fromAnswer(answer);
+  const lock = answer.result as EstimateLockStatus | null;
+  if (!lock?.locked || lock.drawRevision == null || lock.acceptedRevision == null) {
+    return refused('estimate_not_accepted', 'Accept the estimate first.');
+  }
+  const { packet, acceptedRevision } = lock;
+  if (packet && (packet.jobId !== jobId || packet.revision !== acceptedRevision)) {
+    return refused('contract_unreadable', 'The accepted contract could not be read.');
+  }
+  return { ok: true, value: {
+    jobId, baseRevision: lock.drawRevision, acceptedRevision,
+    packetDigest: packet?.digest ?? null, amountCents: packet?.contractorChargeCents,
+  } };
+}
+
+async function prepareSignedCopy(file?: File): Promise<Outcome<SignedCopy>> {
+  try {
+    const chosen = await readChosenFile(file, 'signed-contract');
+    if (typeof chosen === 'string') {
+      const code = (['document_empty', 'document_too_large'] as const).find((item) => messageForCode(item) === chosen) ?? 'document_invalid';
+      return refused(code, chosen);
+    }
+    if (!chosen) return { ok: true, value: {} };
+    const { bytes, document: { fileName, mediaType } } = chosen;
+    return { ok: true, value: { document: { fileName, mediaType }, documentBase64: bytesToBase64(bytes) } };
+  } catch {
+    return refused('document_unreadable', 'The selected file could not be read.');
+  }
+}
+
+export async function prepareRecordSigned(
+  { jobId, baseRevision, acceptedRevision }: RecordAcceptance,
+  requestId: string,
+  { signedBy, signedOn, file }: { signedBy: string; signedOn: string; file?: File },
+): Promise<Outcome<RecordSignedRequest>> {
+  const copy = await prepareSignedCopy(file);
+  if (!copy.ok) return copy;
+  return { ok: true, value: { jobId, baseRevision, requestId, estimateRevision: acceptedRevision, signedBy, signedOn, ...copy.value } };
+}
+
+export async function sendRecordSigned(request: RecordSignedRequest, fetcher?: typeof fetch): Promise<Outcome<null>> {
+  const answer = await callDrawsOperation('contract.record_signed', request, fetcher);
+  return answer.ok ? { ok: true, value: null } : fromAnswer(answer);
+}
+
 export async function changeContract(standing: ContractStanding, change: Change, fetcher?: typeof fetch): Promise<Outcome<null>> {
   const { jobId, revision, data } = standing;
   if (revision === null || data.acceptedRevision === null) return refused('estimate_not_accepted', 'Accept the estimate first.');
-  const requestId = change.kind === 'record' && change.requestId ? change.requestId : crypto.randomUUID();
-  const input = { jobId, baseRevision: revision, requestId };
+  if (change.kind === 'record') {
+    const prepared = await prepareRecordSigned({
+      jobId, baseRevision: revision, acceptedRevision: data.acceptedRevision, packetDigest: data.packetDigest,
+    }, change.requestId ?? crypto.randomUUID(), change);
+    return prepared.ok ? sendRecordSigned(prepared.value, fetcher) : prepared;
+  }
+  const input = { jobId, baseRevision: revision, requestId: crypto.randomUUID() };
   if (change.kind === 'void') {
     const answer = await callDrawsOperation('contract.void_signing', { ...input, reason: change.reason }, fetcher);
     return answer.ok ? { ok: true, value: null } : fromAnswer(answer);
   }
-
-  let attachment = {};
-  if (change.file) {
-    try {
-      const chosen = await readChosenFile(change.file, 'signed-contract');
-      if (typeof chosen === 'string') {
-        const code = (['document_empty', 'document_too_large'] as const).find((item) => messageForCode(item) === chosen) ?? 'document_invalid';
-        return refused(code, chosen);
-      }
-      if (chosen) {
-        const { bytes, document: { fileName, mediaType } } = chosen;
-        attachment = { document: { fileName, mediaType }, documentBase64: bytesToBase64(bytes) };
-      }
-    } catch {
-      return refused('document_unreadable', 'The selected file could not be read.');
-    }
-  }
-  const answer = change.kind === 'record'
-    ? await callDrawsOperation('contract.record_signed', {
-      ...input, ...attachment, estimateRevision: data.acceptedRevision, signedBy: change.signedBy, signedOn: change.signedOn,
-    }, fetcher)
-    : await callDrawsOperation('contract.attach_signed_copy', { ...input, ...attachment }, fetcher);
+  const copy = await prepareSignedCopy(change.file);
+  if (!copy.ok) return copy;
+  const answer = await callDrawsOperation('contract.attach_signed_copy', { ...input, ...copy.value }, fetcher);
   return answer.ok ? { ok: true, value: null } : fromAnswer(answer);
 }
 

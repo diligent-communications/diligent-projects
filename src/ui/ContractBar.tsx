@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { showDocument } from '../draws/draws-documents';
 import { readBillDocumentView } from '../draws/vendor-bills';
 import { removeStatusItem, setStatusItem } from '../shell/status';
-import { changeContract, readContractStanding, readSignedCopy, type ContractStanding } from './contract-transport';
-import { RecordSignedDialog, type RecordDraft, type ShownPaper } from './RecordSignedDialog';
+import { changeContract, readContractStanding, readRecordAcceptance, readSignedCopy, type ContractStanding, type RecordAcceptance } from './contract-transport';
+import { RecordSignedDialog, type UnconfirmedSigning } from './RecordSignedDialog';
+import type { RecordDraft, ShownPaper } from './record-signed-state';
 
 export function contractBarState(standing: ContractStanding) {
   const { status, signings, acceptedRevision, packetDigest } = standing.data;
@@ -41,9 +42,11 @@ export function activeContractConfirmation(confirm: Confirmation | null, current
   return (confirm.kind === 'record' ? state.action === 'record' : Boolean(state.signing)) ? confirm : null;
 }
 
-export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, paper }: {
+export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, paper, draft, setDraft }: {
   jobId: string; refreshKey: number; locked: boolean | null; acceptedRevision: number | null;
   paper: ShownPaper | null;
+  draft: RecordDraft | null;
+  setDraft: Dispatch<SetStateAction<RecordDraft | null>>;
 }) {
   const [read, setRead] = useState<{ key: number; standing: ContractStanding | null } | null>(null);
   const [reload, setReload] = useState(0);
@@ -51,8 +54,8 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, paper
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState('');
-  const [recording, setRecording] = useState<ContractStanding | null>(null);
-  const [held, setHeld] = useState<RecordDraft | null>(null);
+  const [recording, setRecording] = useState<RecordAcceptance | null>(null);
+  const unconfirmed = useRef<UnconfirmedSigning | undefined>(undefined);
   const opener = useRef<HTMLButtonElement>(null);
   const alive = useRef(false);
   const working = useRef(false);
@@ -63,20 +66,20 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, paper
   }, []);
 
   useEffect(() => {
-    setHeld(null);
-    setRecording(null);
-  }, [jobId]);
-
-  useEffect(() => {
     let live = true;
     void readContractStanding(jobId).then((result) => {
       if (!live) return;
       const standing = result.ok ? result.value : null;
       setRead({ key: refreshKey, standing });
       setConfirm((opened) => activeContractConfirmation(opened, standing));
+      const attempt = unconfirmed.current;
+      if (attempt && standing?.data.signings.some((signing) => signing.requestId === attempt.requestId)) {
+        unconfirmed.current = undefined;
+        setDraft((held) => held === attempt.draft ? null : held);
+      }
     });
     return () => { live = false; };
-  }, [jobId, refreshKey, reload]);
+  }, [jobId, refreshKey, reload, setDraft]);
 
   useEffect(() => {
     if (problem) {
@@ -98,10 +101,22 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, paper
     setConfirm({ kind: 'void', standing: current });
   }
 
-  function openRecord() {
-    if (!current || recording) return;
+  async function openRecord() {
+    if (state?.action !== 'record' || recording || working.current) return;
+    working.current = true;
+    setBusy(true);
     setProblem('');
-    setRecording(current);
+    const result = await readRecordAcceptance(jobId);
+    if (!alive.current) return;
+    working.current = false;
+    setBusy(false);
+    if (result.ok) setRecording(result.value);
+    else setProblem(result.message);
+  }
+
+  function refreshStanding() {
+    setRead(null);
+    setReload((count) => count + 1);
   }
 
   async function save(change: Parameters<typeof changeContract>[1], target: ContractStanding | undefined) {
@@ -115,8 +130,7 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, paper
     setBusy(false);
     setConfirm(null);
     if (!result.ok) setProblem(result.message);
-    setRead(null);
-    setReload((count) => count + 1);
+    refreshStanding();
   }
 
   async function openCopy() {
@@ -143,7 +157,7 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, paper
       <div className="contract-bar-row">
         <span className="status-word" role="status">{label}</span>
         <div className="contract-bar-actions">
-          {state?.action === 'record' && <button ref={opener} type="button" className="button" disabled={busy || !!form} onClick={openRecord}>Record signed</button>}
+          {state?.action === 'record' && <button ref={opener} type="button" className="button" disabled={busy || !!form} onClick={() => void openRecord()}>Record signed</button>}
           {state?.action === 'attach' && <label className="button contract-file-action">
             Attach signed copy
             <input type="file" aria-label="Attach signed copy" disabled={busy || !!form} onChange={(event) => {
@@ -165,16 +179,13 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, paper
           <button type="button" className="button" disabled={busy} onClick={() => setConfirm(null)}>Cancel</button>
         </div>
       )}
-      {recording && <RecordSignedDialog standing={recording} paper={paper} initialDraft={held} returnFocusRef={opener} onClose={(draft) => {
-        setHeld(draft);
+      {recording && <RecordSignedDialog acceptance={recording} paper={paper} initialDraft={draft} returnFocusRef={opener} onDraftChange={setDraft} onClose={(attempt) => {
+        if (attempt) unconfirmed.current = attempt;
         setRecording(null);
-        setRead(null);
-        setReload((count) => count + 1);
-      }} onSaved={() => {
-        setHeld(null);
-        setRecording(null);
-        setRead(null);
-        setReload((count) => count + 1);
+        refreshStanding();
+      }} onRecorded={(signed, closed) => {
+        setDraft((held) => held === signed ? null : held);
+        if (closed && alive.current) refreshStanding();
       }} />}
     </section>
   );
