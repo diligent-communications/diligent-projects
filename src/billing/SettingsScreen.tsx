@@ -224,7 +224,16 @@ export function SettingsForm({ settings, send, section }: { settings: SettingsVi
   function save(row: Row, text: string) {
     if (pending.current.has(row.id) || edits[row.id]?.stale) return;
     const draft = { text, originalValue: edits[row.id]?.originalValue };
-    const previous = draft.originalValue ?? rowValue(latest.current, row.field);
+    const current = rowValue(latest.current, row.field);
+    const previous = draft.originalValue ?? current;
+    const refuseConflict = () => change(row.id, {
+      ...draft, state: 'refused', error: 'This setting changed elsewhere. Revert to use the saved value.', stale: true,
+    });
+    // Matching the old value is only a no-op if the saved field still matches it too.
+    if (previous !== current) {
+      refuseConflict();
+      return;
+    }
     if (text === previous || (row.field[0] === 'nextNumber' && invoiceNumber(text) === latest.current.nextNumber)) {
       if (edits[row.id]?.text !== undefined) change(row.id, {});
       return;
@@ -240,7 +249,7 @@ export function SettingsForm({ settings, send, section }: { settings: SettingsVi
     queue.current = queue.current.then(async () => {
       if (previous !== rowValue(latest.current, row.field)) {
         pending.current.delete(row.id);
-        change(row.id, { ...draft, state: 'refused', error: 'This setting changed elsewhere. Revert to use the saved value.', stale: true });
+        refuseConflict();
         return;
       }
       const result = await send<SettingsView>('update_settings', { baseRevision: latest.current.revision, ...patch.input });
