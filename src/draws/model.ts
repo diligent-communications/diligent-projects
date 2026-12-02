@@ -56,7 +56,7 @@ export type ContingencyRow = {
 
 export type DrawLineEntry = {
   lineId: string;
-  /** Restored from a voided Draw's packet when reopened. */
+  /** Historical field from earlier reopen behavior. Draft tax choices come from the book. */
   taxable?: boolean;
   currentCents: number;
   /** Percent complete used to suggest this amount, if the user chose one. */

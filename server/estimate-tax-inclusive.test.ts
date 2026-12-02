@@ -89,6 +89,76 @@ test('the worked taxable estimate carries $1,899.00 into Draws and issues a $949
   }
 });
 
+test('reissue uses the newly accepted Tax choices and rate while preserving the voided papers', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-reissue-tax-'));
+  try {
+    const store = createJobStore(directory);
+    const jobId = 'synthetic-reissue-tax';
+    const ok = (name: string, fields: Record<string, unknown>) => {
+      const answer = runOperation(store, name, name.startsWith('billing.') ? fields : { jobId, ...fields }, { kind: 'person' });
+      if (!answer.ok) assert.fail(`${answer.error.code}: ${answer.error.message}`);
+      return answer.result as { revision: number; invoice?: { invoiceId: string } };
+    };
+    const reprint = (invoiceId: string) => ok('billing.reprint_invoice', { invoiceId }) as unknown as {
+      face: InvoiceFace; digest: string; status: string; replacedByInvoiceId: string | null;
+    };
+    ok('job.create', { customerName: 'Synthetic Customer', siteLabel: 'Synthetic Site' });
+    let { revision: estimateRevision } = ok('estimate.start', { baseRevision: 1, requestId: 'start' });
+    const edit = (op: string, requestId: string, fields: Record<string, unknown>) => {
+      ({ revision: estimateRevision } = ok(`estimate.${op}`, { baseRevision: estimateRevision, requestId, ...fields }));
+    };
+    edit('set_quantity', 'doors', { lineId: 'exterior-doors', quantity: 3 });
+    edit('set_taxable', 'initial-ticks', { lineIds: ['materials', 'exterior-doors'], taxable: true });
+    edit('set_tax_rate', 'initial-rate', { taxRateBps: 825 });
+    let { revision } = ok('estimate.accept', { estimateRevision, requestId: 'accept' });
+    const write = (name: string, requestId: string, fields: Record<string, unknown>) => {
+      const answer = ok(name, { baseRevision: revision, requestId, ...fields });
+      revision = answer.revision;
+      return answer;
+    };
+    const signing = { signedBy: 'Synthetic Customer', signedOn: '2020-01-01' };
+    const drawId = 'progress';
+    write('contract.record_signed', 'sign', signing);
+    write('draws.create_draft', 'draft', { drawId });
+    write('draws.set_line_amount', 'amount-materials', { drawId, lineId: 'materials', currentCents: 10_825 });
+    write('draws.set_line_amount', 'amount-doors', { drawId, lineId: 'exterior-doors', currentCents: 11_000 });
+    const { invoice: original } = write('draws.issue_draw', 'issue', { drawId });
+    assert.ok(original);
+    const issued = reprint(original.invoiceId);
+    const packet = issued.face.packet;
+    assert.ok(packet);
+    assert.equal(verifyPacket(packet), true);
+    assert.equal(verifyFace(issued.face, issued.digest), true);
+    assert.deepEqual([issued.face.taxRateBps, issued.face.subtotalCents, issued.face.taxCents, issued.face.totalCents], [825, 20_162, 1_663, 21_825]);
+    assert.deepEqual(issued.face.lines.map(({ taxable }) => taxable), [true]);
+
+    ok('billing.void_invoice', { invoiceId: original.invoiceId, baseRevision: 1, requestId: 'void', reason: 'Synthetic tax correction' });
+    write('estimate.unlock', 'unlock', { reason: 'Synthetic tax correction' });
+    edit('set_taxable', 'change-tick', { lineIds: ['materials'], taxable: false });
+    edit('set_tax_rate', 'change-rate', { taxRateBps: 1000 });
+    ({ revision } = ok('estimate.accept', { estimateRevision, requestId: 'reaccept' }));
+    write('contract.record_signed', 'sign-reaccepted', signing);
+    write('draws.reopen_draw', 'reopen', { drawId });
+    const { invoice: replacement } = write('draws.issue_draw', 'reissue', { drawId });
+    assert.ok(replacement);
+    const reissued = reprint(replacement.invoiceId).face;
+    assert.equal(reissued.replacesNumber, issued.face.number);
+    assert.deepEqual(reissued.lines.map(({ amountCents, taxable }) => [amountCents, taxable ?? false]), [[10_825, false], [10_000, true]]);
+    assert.deepEqual([reissued.taxRateBps, reissued.subtotalCents, reissued.taxCents, reissued.totalCents], [1000, 20_825, 1_000, 21_825]);
+
+    const archived = reprint(original.invoiceId);
+    assert.equal(archived.status, 'void');
+    assert.equal(archived.replacedByInvoiceId, replacement.invoiceId);
+    assert.equal(archived.digest, issued.digest);
+    assert.deepEqual(archived.face, issued.face);
+    assert.deepEqual(archived.face.packet, packet);
+    assert.equal(verifyFace(archived.face, issued.digest), true);
+    assert.equal(verifyPacket(archived.face.packet!), true);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test('a saved pre-inclusive book protects its issued Draw and can issue again after reacceptance', () => {
   const directory = mkdtempSync(join(tmpdir(), 'projects-reaccept-inclusive-'));
   try {

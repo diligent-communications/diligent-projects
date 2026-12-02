@@ -56,11 +56,14 @@ test('issue #147: Draws and the packet use gross even when the invoice splits a 
   const waiver = buildDrawWaiver(face, { ...defaultWaivers, progressText: 'Synthetic {amount}' }, { signerName: '', signerTitle: '' });
   assert.equal(waiver?.amountCents, face.totalCents);
 
-  const reaccepted = { ...read(), taxRateBps: 0, lines: read().lines.map((line) => ({ ...line, taxable: false })) };
+  const reaccepted = { ...read(), taxRateBps: 1000, lines: read().lines.map((line) => ({ ...line, taxable: false })) };
   assert.equal(drawTotals(reaccepted, drawId).taxCents, 4_950);
   assert.deepEqual(reprintPacket(reaccepted, drawId), packet);
   const reopened = ledger(applyDrawCommand(reaccepted, { type: 'reopen_draw', drawId }, context));
-  assert.equal(drawHelperRow(reopened.read(), drawId, 'ln-foundation').taxable, true);
+  const draftEntry = findDraw(reopened.read(), drawId).entries.find((entry) => entry.lineId === 'ln-foundation')!;
+  assert.equal(draftEntry.taxable, undefined);
+  draftEntry.taxable = true; // An already-persisted reopened draft can still carry this field.
+  assert.equal(drawHelperRow(reopened.read(), drawId, 'ln-foundation').taxable, false);
   assert.equal(drawTotals(reopened.read(), drawId).grossCents, 94_950);
   reopened.send({ type: 'issue_draw', drawId });
   assert.equal(reprintPacket(reopened.read(), drawId).totals.taxCents, 0);

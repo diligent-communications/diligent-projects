@@ -80,12 +80,7 @@ function packetLineTaxChoices(packet: DrawPacketSnapshot): Map<string, boolean |
 }
 
 export function drawLineTaxChoices(book: DrawBook, draw: Draw): Map<string, boolean | null> {
-  if (draw.issue) return packetLineTaxChoices(draw.issue.snapshot);
-  const choices = bookLineTaxChoices(book);
-  for (const entry of draw.entries) {
-    if (entry.taxable !== undefined) choices.set(entry.lineId, entry.taxable);
-  }
-  return choices;
+  return draw.issue ? packetLineTaxChoices(draw.issue.snapshot) : bookLineTaxChoices(book);
 }
 
 function taxOnCharge(cents: number, rate: number): number {
@@ -493,12 +488,10 @@ export function reopenDraw(book: DrawBook, drawId: string): DrawBook {
     ...book.lines.map((line) => line.lineId),
     ...(book.changeOrders ?? []).filter((order) => order.status === 'draft').map((order) => order.changeOrderId),
   ]);
-  const choices = packetLineTaxChoices(issue.snapshot);
-  target.entries = target.entries.filter((entry) => entry.currentCents > 0 || lineIds.has(entry.lineId)).map((entry) => {
-    const taxable = choices.get(entry.lineId);
-    const currentCents = checkedAdd(entry.currentCents, credits?.lines.get(entry.lineId) ?? 0);
-    return { ...entry, currentCents, ...(taxable == null ? {} : { taxable }) };
-  });
+  target.entries = target.entries.filter((entry) => entry.currentCents > 0 || lineIds.has(entry.lineId))
+    .map(({ taxable: _oldTaxable, ...entry }) => ({
+      ...entry, currentCents: checkedAdd(entry.currentCents, credits?.lines.get(entry.lineId) ?? 0),
+    }));
   if (credits) target.contingencyRows = target.contingencyRows.map((row) => ({
     ...row, amountCents: checkedAdd(row.amountCents, credits.contingency.get(row.rowId) ?? 0),
   }));

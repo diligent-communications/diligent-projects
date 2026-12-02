@@ -547,7 +547,7 @@ const commandText: Record<DrawCommandType, { title: string; description: string;
   reopen_draw: {
     title: 'Reopen an issued Draw',
     description:
-      'Return the latest issued Draw to draft after its invoice was voided (billing.void_invoice), keeping its amounts, Contingency rows and tax rate for editing. Refused with draw_not_issued, invoice_not_void (naming the invoice) or later_draw_issued. While it is a draft no other Draw on the job can be issued (reopened_draw_open). Issuing it again keeps its Draw number and issues a new invoice that replaces the void one.',
+      'Return the latest issued Draw to draft after its invoice was voided (billing.void_invoice), keeping its amounts, notes, change orders and Contingency rows. The draft uses the current Draw book rate and estimate line Tax choices. Refused with draw_not_issued, invoice_not_void (naming the invoice) or later_draw_issued. While it is a draft no other Draw on the job can be issued (reopened_draw_open). Issuing it again keeps its Draw number and issues a new invoice that replaces the void one.',
     app: 'Draws: void invoice banner, Reopen Draw…, then Reopen Draw; a void Draw invoice in Billing: Reopen Draw N',
   },
 };
