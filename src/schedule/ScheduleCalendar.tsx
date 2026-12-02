@@ -1,6 +1,7 @@
+import { displayDate } from '../ui/display-date.ts';
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { calendarWeekday, dayPreview, initialCalendarMonth, monthOf, sameDayInMonth, weekdayCalendarMonth, weekdayEntries, type CalendarEntry } from './calendar';
-import { addDays, shortDateLabel, type IsoDate, type ScheduleDocument } from './model';
+import { addDays, type IsoDate, type ScheduleDocument } from './model';
 
 const weekdayHeads = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
 
@@ -73,7 +74,7 @@ export function ScheduleCalendar({ schedule, today }: { schedule: ScheduleDocume
                 const isSelected = day.date === selected;
                 const { shown, hidden, tentative } = dayPreview(day.entries);
                 const count = day.entries.length === 0 ? 'no work' : `${day.entries.length} task${day.entries.length === 1 ? '' : 's'}${tentative > 0 ? `, ${tentative} tentative` : ''}`;
-                const label = `${shortDateLabel(day.date)}${day.isToday ? ', today' : ''}: ${count}`;
+                const label = `${displayDate(day.date, 'header')}${day.isToday ? ', today' : ''}: ${count}`;
                 return (
                   <td key={day.date} className={day.inMonth ? undefined : 'is-outside'}>
                     <button
@@ -91,7 +92,7 @@ export function ScheduleCalendar({ schedule, today }: { schedule: ScheduleDocume
                         {shown.map((entry) => (
                           <span key={`${entry.taskId}:${entry.actualDate}`} className={`cal-entry${entry.complete ? ' is-complete' : ''}`}>
                             <Marker entry={entry} />
-                            {entry.actualDate !== day.date && <span className="cal-entry-date">{shortDateLabel(entry.actualDate)}</span>}
+                            {entry.actualDate !== day.date && <span className="cal-entry-date">{displayDate(entry.actualDate, 'header')}</span>}
                             <span className="cal-entry-name">{entry.name}</span>
                           </span>
                         ))}
@@ -106,7 +107,7 @@ export function ScheduleCalendar({ schedule, today }: { schedule: ScheduleDocume
         </tbody>
       </table>
       <section className="cal-details" aria-label="Selected day">
-        <p className="cal-details-head">{shortDateLabel(selected)}{selected === today ? ' · Today' : ''}</p>
+        <p className="cal-details-head">{displayDate(selected, 'header')}{selected === today ? ' · Today' : ''}</p>
         {details.length === 0 ? (
           <p className="cal-empty">No scheduled work.</p>
         ) : (
@@ -115,7 +116,7 @@ export function ScheduleCalendar({ schedule, today }: { schedule: ScheduleDocume
               <li key={`${entry.taskId}:${entry.actualDate}`} className={entry.complete ? 'is-complete' : ''}>
                 <Marker entry={entry} />
                 <span className="cal-detail-text">
-                  <strong>{entry.actualDate !== selected && `${shortDateLabel(entry.actualDate)} � `}{entry.name}</strong>
+                  <strong>{entry.actualDate !== selected && `${displayDate(entry.actualDate, 'header')} · `}{entry.name}</strong>
                   <span>{entry.assignedContact || 'No contractor'} · {entry.marker === 'confirmed' ? 'Confirmed' : 'Tentative'}{entry.complete ? ' · Done' : ''}{entry.starts ? ' · Starts' : ''}</span>
                 </span>
               </li>

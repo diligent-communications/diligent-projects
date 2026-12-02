@@ -48,14 +48,6 @@ export function statusText(status: InvoiceStatus): string {
   return 'Void';
 }
 
-/** The business day of an ISO time, in the viewer's time zone: "2026-11-30". */
-export function dayOf(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso.slice(0, 10);
-  const pad = (value: number) => String(value).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
-}
-
 /** Invoice prefix plus a sequence padded to 4 digits, as Settings shows it while typing. */
 export function nextNumberPreview(prefix: string, nextNumber: number): string {
   return `${prefix}${String(nextNumber).padStart(4, '0')}`;

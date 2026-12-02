@@ -1,3 +1,4 @@
+import { displayDate } from '../ui/display-date.ts';
 /** Invoices: the register on the grid, with status chips, one search box and New invoice above it. */
 import { useMemo, useState } from 'react';
 import { BillingHeader, invoiceHref } from './BillingChrome.tsx';
@@ -93,7 +94,7 @@ export function registerRows(rows: readonly InvoiceRow[]): SheetRow[] {
     const customer = row.customerName ?? 'No customer';
     const total = row.totalCents === null ? null : formatMoney(row.totalCents);
     const status = <span className={`status-word ${tone[row.status]}`}>{statusText(row.status)}</span>;
-    const second = [row.issueDate ?? '', forText(row)].filter(Boolean).join(' · ');
+    const second = [displayDate(row.issueDate), forText(row)].filter(Boolean).join(' · ');
     return {
       key: row.invoiceId,
       className: `register-row is-${row.status}`,
@@ -105,7 +106,7 @@ export function registerRows(rows: readonly InvoiceRow[]): SheetRow[] {
             {second ? <span className="row-narrow">{second}</span> : null}
           </div>
         ),
-        date: <div className="cell cell-text"><span>{row.issueDate ?? ''}</span></div>,
+        date: <div className="cell cell-text"><span>{displayDate(row.issueDate)}</span></div>,
         customer: <div className="cell cell-text"><span className={row.customerName ? undefined : 'muted'}>{customer}</span></div>,
         for: <div className="cell cell-text"><span>{forText(row)}</span></div>,
         total: (

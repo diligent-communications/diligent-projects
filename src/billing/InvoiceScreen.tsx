@@ -1,3 +1,4 @@
+import { displayDate } from '../ui/display-date.ts';
 /**
  * One invoice. A draft opens in the editor (Edit and Preview tabs, Issue then Confirm, Delete draft then confirm).
  * An issued or void invoice shows its frozen face, read through `billing.reprint_invoice`, with Print, Void, and for
@@ -11,7 +12,7 @@ import { DrawsError, parseMoney, parsePercent } from '../draws/model.ts';
 import { BillingHeader, invoiceHref } from './BillingChrome.tsx';
 import { NewCustomerDialog } from './NewCustomerDialog.tsx';
 import type { CustomerFields, CustomerResult, CustomerTarget } from './new-customer-state.ts';
-import { amountInputText, dayOf, formatMoney, statusText, taxRateInputText, totalsRows } from './display.ts';
+import { amountInputText, formatMoney, statusText, taxRateInputText, totalsRows } from './display.ts';
 import { newRequestId, readBilling, type BillingWriter, type InvoiceView, type Reprint, type SettingsView, type WriteOutcome } from './http-transport.ts';
 import { draftPreviewFace, InvoiceFace, printableFromFrozen } from './InvoiceFace.tsx';
 import { billingMessage, limits, type Customer, type InvoiceLine } from './model.ts';
@@ -740,7 +741,7 @@ function IssuedInvoice({ view, send, onView }: { view: InvoiceView; send: Billin
         meta={
           <>
             <StatusChip status={invoice.status} />
-            {voided && invoice.void ? <span data-void-detail="">Voided {dayOf(invoice.void.voidedAt)} · {invoice.void.reason}</span> : null}
+            {voided && invoice.void ? <span data-void-detail="">Voided {displayDate(invoice.void.voidedAt)} · {invoice.void.reason}</span> : null}
             {voided && view.replacedByNumber && invoice.replacedByInvoiceId ? <span>Replaced by <a className="link-text" href={invoiceHref(invoice.replacedByInvoiceId)}>{view.replacedByNumber}</a></span> : null}
             {view.replacesNumber && invoice.replacesInvoiceId ? <span>Replaces <a className="link-text" href={invoiceHref(invoice.replacesInvoiceId)}>{view.replacesNumber}</a></span> : null}
             {source ? <span data-draw-link=""><a className="link-text" href={drawHref(source.jobId, source.drawId)}>Draw {source.drawNumber} · {source.jobId}</a></span> : null}
@@ -761,7 +762,7 @@ function IssuedInvoice({ view, send, onView }: { view: InvoiceView; send: Billin
       />
       {voided && invoice.void ? (
         <p className="invoice-void-summary no-print" data-void-summary="">
-          Voided {dayOf(invoice.void.voidedAt)} · {invoice.void.reason}
+          Voided {displayDate(invoice.void.voidedAt)} · {invoice.void.reason}
         </p>
       ) : null}
       {problemAt('correct')}
