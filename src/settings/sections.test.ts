@@ -22,7 +22,7 @@ test('Appearance is always available, section order and hrefs hold, and unavaila
 test('each row on main belongs to exactly one Settings group', () => {
   const { sections } = settingsModel(null, { estimates: true });
   assert.deepEqual(sections.map(({ groups }) => groups.map(({ rows }) => rows)), [
-    [['business-name', 'business-address', 'business-phone', 'business-email', 'business-website', 'business-logo']],
+    [['business-name', 'business-address', 'business-phone', 'business-email', 'business-website', 'business-logo', 'letterhead']],
     [['prefix', 'nextNumber', 'next-invoice']],
     [
       ['waiver.conditional_progress', 'waiver.conditional_final', 'waiver.unconditional_progress', 'contract.terms', 'proposal.exclusions', 'load-wording'],
