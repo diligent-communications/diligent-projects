@@ -44,7 +44,7 @@ Both the CLI and the MCP server go through the local API rather than opening `da
 | Operation | Access | In the app | HTTP API | CLI | MCP tool |
 | --- | --- | --- | --- | --- | --- |
 | `job.list` | read | Jobs: every saved job, with customer, site and stage (Prospect, Accepted or Signed) | `POST /api/operations/job.list` | `projects job.list` | `job_list` |
-| `template.read` | read | Job page: Start estimate uses this template. The response has categories and items with cost codes, and lines under each item. | `POST /api/operations/template.read` | `projects template.read` | `template_read` |
+| `template.read` | read | Job page: Start estimate uses this template. The response has categories and items with cost codes, and taxable lines under each item. | `POST /api/operations/template.read` | `projects template.read` | `template_read` |
 | `job.create` | write | Jobs: New job in the header line | `POST /api/jobs` (app), `POST /api/operations/job.create` | `projects job.create` | `job_create` |
 | `job.read` | read | Jobs: a job's row (opening the job) | `GET /api/jobs/:jobId` (app), `POST /api/operations/job.read` | `projects job.read` | `job_read` |
 | `revision.read` | read | Status footer: Job or Estimate, its full line "Saved revision N" | `POST /api/operations/revision.read` | `projects revision.read` | `revision_read` |
@@ -53,7 +53,9 @@ Both the CLI and the MCP server go through the local API rather than opening `da
 | `document.read` | read | Job page: Open on a document's row | `GET /api/jobs/:jobId/documents/:documentId` (app), `POST /api/operations/document.read` | `projects document.read` | `document_read` |
 | `document.remove` | write | Job page: Remove on a document's row | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/document.remove` | `projects document.remove` | `document_remove` |
 | `estimate.start` | write | Job page: Start estimate in the header line | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.start` | `projects estimate.start` | `estimate_start` |
-| `estimate.read` | read | Estimate: the sheet and the Estimate Helper pane. The response includes saved categories and items with cost codes, member IDs and totals. | `POST /api/operations/estimate.read` | `projects estimate.read` | `estimate_read` |
+| `estimate.read` | read | Estimate: the sheet and the Estimate Helper pane. Includes category and item totals before tax, the rate, line ticks, taxable line counts by item and the separate tax totals. | `POST /api/operations/estimate.read` | `projects estimate.read` | `estimate_read` |
+| `estimate.set_tax_rate` | write | Estimate header: Tax (in More on a phone). Uses whole basis points from 0 to 10,000 or null to clear. | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.set_tax_rate` | `projects estimate.set_tax_rate` | `estimate_set_tax_rate` |
+| `estimate.set_taxable` | write | Estimate sheet: Tax on a line or item. On a phone the line's Tax tick is in its panel. Supply 1 to 500 line IDs as a JSON array and a boolean. | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.set_taxable` | `projects estimate.set_taxable` | `estimate_set_taxable` |
 | Open or close estimate items | Device view | Estimate: item toggle, Open all and Close all. Each job’s open items are remembered on this device. This is not an action on saved data. | — | — | — |
 | `estimate.rename_line` | write | Estimate sheet: line name; Helper: Line name | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.rename_line` | `projects estimate.rename_line` | `estimate_rename_line` |
 | `estimate.set_quantity` | write | Estimate sheet and Helper: Qty | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.set_quantity` | `projects estimate.set_quantity` | `estimate_set_quantity` |
@@ -64,7 +66,7 @@ Both the CLI and the MCP server go through the local API rather than opening `da
 | `estimate.put_item` | write | Estimate sheet: New item and item Code; Helper: Code | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.put_item` | `projects estimate.put_item` | `estimate_put_item` |
 | `estimate.move_item` | write | Estimate sheet: Alt+Up, Alt+Down or item row menu; Helper: Move | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.move_item` | `projects estimate.move_item` | `estimate_move_item` |
 | `estimate.remove_item` | write, destructive | Estimate sheet and Helper: item row menu, Remove item and its lines | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.remove_item` | `projects estimate.remove_item` | `estimate_remove_item` |
-| `estimate.put_line` | write | Estimate sheet: New line, Unit, Unit cost and Markup; Helper: Unit, Unit cost, Markup and Follow the default | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.put_line` | `projects estimate.put_line` | `estimate_put_line` |
+| `estimate.put_line` | write | Estimate sheet: New line, Unit, Unit cost, Markup and Tax. New lines start taxable unless `taxable` is false. | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.put_line` | `projects estimate.put_line` | `estimate_put_line` |
 | `estimate.move_line` | write | Estimate sheet: Alt+Up, Alt+Down or line row menu; Helper: Move | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.move_line` | `projects estimate.move_line` | `estimate_move_line` |
 | `estimate.remove_line` | write, destructive | Estimate sheet and Helper: line row menu, Remove | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.remove_line` | `projects estimate.remove_line` | `estimate_remove_line` |
 | `estimate.rename_item` | write | Estimate sheet: Item name; Helper: Item name | sync `POST /api/jobs/:jobId/draft`, `POST /api/operations/estimate.rename_item` | `projects estimate.rename_item` | `estimate_rename_item` |
@@ -355,11 +357,20 @@ Appearance is shared by the install and included in its backup. `theme.list` ret
 
 To copy a starter, read it with `theme.get`, drop the theme's ID, and give it a name. Save it with `theme.save`, using `--file <path>` in the CLI or a `theme` object over HTTP or MCP. The answer includes both colour maps and all contrast and hue-distance warnings. A custom money colour must stay in its status colour family. Up to 50 custom themes can be saved. Removing the selected theme switches to GitHub and keeps the current mode.
 
+To copy a theme between installs, give each command its local API address and use the destination appearance revision from `theme.list`. Export writes only `result.theme` and refuses to overwrite a file unless `--overwrite true` is given. Import as a new theme by omitting the source ID. The import command below uses `jq` in a POSIX shell. You can also remove `id` from a copy of the file and pass it with `theme.save --file`.
+
+```sh
+projects theme.get --api "$SOURCE" --id "$THEME_ID" --out workshop-dusk.theme.json
+projects theme.save --api "$DESTINATION" --baseRevision "$REVISION" --input "$(jq -c '{theme: del(.id)}' workshop-dusk.theme.json)"
+```
+
+Over MCP, call `theme_get`, write `result.theme` as the JSON file, then pass that object without `id` to `theme_save` on the destination. Settings → Appearance imports a fresh copy, adds a number if the name is in use, and keeps the current choice.
+
 | Catalog name | Access | App action | HTTP route | CLI | MCP tool |
 | --- | --- | --- | --- | --- | --- |
 | `theme.list` | read | Settings: Appearance | `POST /api/operations/theme.list` | `projects theme.list` | `theme_list` |
-| `theme.get` | read | Settings: the chosen theme is applied on load. The full theme record is available to agents. | `POST /api/operations/theme.get` | `projects theme.get` | `theme_get` |
-| `theme.save` | write | Theme editor (planned) | `POST /api/operations/theme.save` | `projects theme.save --file <path>` | `theme_save` |
+| `theme.get` | read | Settings: Appearance, Export on starter and custom theme rows | `POST /api/operations/theme.get` | `projects theme.get --out <path>` | `theme_get` |
+| `theme.save` | write | Settings: Appearance, Import under Your themes | `POST /api/operations/theme.save` | `projects theme.save --file <path>` | `theme_save` |
 | `theme.remove` | write | Theme editor (planned) | `POST /api/operations/theme.remove` | `projects theme.remove` | `theme_remove` |
 | `theme.choose` | write | Settings: Appearance, Mode or Theme | `POST /api/operations/theme.choose` | `projects theme.choose` | `theme_choose` |
 

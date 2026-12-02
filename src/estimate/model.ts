@@ -11,6 +11,7 @@ export type TemplateLine = {
   quantityThousandths: number | null;
   unitCostCents: number | null;
   markupBps: number | null;
+  taxable: boolean;
   note: string;
 };
 
@@ -44,6 +45,7 @@ type LineFields = {
   note: string;
   manualCostCents: number | null;
   link: LineLink;
+  taxable?: boolean;
 };
 
 export type LegacyDraftLine = LineFields & {
@@ -63,6 +65,7 @@ export type DraftLine = LineFields & {
   unitCostCents: number | null;
   markupBps: number | null;
 };
+type TaxableDraftLine = DraftLine & { taxable: boolean };
 
 export type EstimateCategory = { categoryId: string; code: string; name: string };
 export type EstimateItem = { itemId: string; categoryId: string; code: string; name: string };
@@ -72,6 +75,7 @@ type DraftFields = {
   templateId: string;
   templateName: string;
   taxApplied: false;
+  taxRateBps?: number | null;
   proposal?: EstimateProposal;
 };
 
@@ -84,9 +88,10 @@ export type LegacyEstimate = DraftFields & {
 
 export type StructuredEstimate = DraftFields & {
   defaultMarkupBps: number;
+  taxRateBps: number | null;
   categories: EstimateCategory[];
   items: EstimateItem[];
-  lines: DraftLine[];
+  lines: TaxableDraftLine[];
 };
 
 export type EstimateDraft = DraftFields & {
@@ -127,6 +132,7 @@ export type LineTableRow = {
   unitCostCents: number | null;
   markupBps: number;
   markupSource: 'default' | 'line';
+  taxable: boolean;
   projection: ProjectedLine;
 };
 
@@ -160,15 +166,20 @@ export function isOversizedLegacyQuantity(value: unknown): value is string {
 
 /** Read a saved estimate without persisting it. A flat line becomes its own item, in saved order. */
 export function readEstimateDraft(draft: EstimateDraft): StructuredEstimate {
-  if (draft.defaultMarkupBps !== undefined) return draft as StructuredEstimate;
+  const taxRateBps = draft.taxRateBps ?? null;
+  if (draft.defaultMarkupBps !== undefined) {
+    if (draft.taxRateBps !== undefined && draft.lines.every((line) => line.taxable !== undefined)) return draft as StructuredEstimate;
+    const structured = draft as StructuredEstimate;
+    return { ...structured, taxRateBps, lines: structured.lines.map((line) => ({ ...line, taxable: line.taxable ?? true })) };
+  }
   const legacy = draft as LegacyEstimate;
   const template = estimateTemplate(draft.templateId);
   const defaultMarkupBps = template?.defaultMarkupBps ?? 0;
   if (draft.categories && draft.items) {
     const lines = legacy.lines.map(({ quantity, ...line }) => ({
-      ...line, itemId: line.itemId!, quantityThousandths: readWholeQuantity(quantity),
+      ...line, itemId: line.itemId!, quantityThousandths: readWholeQuantity(quantity), taxable: line.taxable ?? true,
     }));
-    return { ...draft, defaultMarkupBps, categories: draft.categories, items: draft.items, lines };
+    return { ...draft, defaultMarkupBps, taxRateBps, categories: draft.categories, items: draft.items, lines };
   }
   const templateCategories = new Map(template?.categories.map((category) => [category.id, category]));
   const categories = new Map<string, EstimateCategory>();
@@ -180,9 +191,9 @@ export function readEstimateDraft(draft: EstimateDraft): StructuredEstimate {
       categories.set(categoryId, { categoryId, code: category?.code ?? '', name: category?.name ?? categoryId });
     }
     items.push({ itemId: lineId, categoryId, code: '', name });
-    return { ...line, itemId: lineId, quantityThousandths: readWholeQuantity(quantity) };
+    return { ...line, itemId: lineId, quantityThousandths: readWholeQuantity(quantity), taxable: line.taxable ?? true };
   });
-  return { ...draft, defaultMarkupBps, categories: [...categories.values()], items, lines };
+  return { ...draft, defaultMarkupBps, taxRateBps, categories: [...categories.values()], items, lines };
 }
 
 export function deriveDraft(template: EstimateTemplate, jobId: string): StructuredEstimate {
@@ -204,6 +215,7 @@ export function deriveDraft(template: EstimateTemplate, jobId: string): Structur
           quantityThousandths: line.quantityThousandths,
           unitCostCents: line.unitCostCents,
           markupBps: line.markupBps,
+          taxable: line.taxable,
           manualCostCents: null,
           link: 'calculated',
         });
@@ -216,6 +228,7 @@ export function deriveDraft(template: EstimateTemplate, jobId: string): Structur
     templateName: template.name,
     defaultMarkupBps: template.defaultMarkupBps,
     taxApplied: false,
+    taxRateBps: null,
     categories,
     items,
     lines,
@@ -225,6 +238,30 @@ export function deriveDraft(template: EstimateTemplate, jobId: string): Structur
 export const maxEstimateLineNameLength = 500;
 export const maxUnlockReasonLength = 500;
 export const maxEstimateMarkupBps = 1_000_000;
+export const maxEstimateTaxRateBps = 10_000;
+export const maxTaxableLineIds = 500;
+
+export function isEstimateTaxRate(value: unknown): value is number | null {
+  return value === null || (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= maxEstimateTaxRateBps);
+}
+
+export function setEstimateTaxRate(draft: StructuredEstimate, taxRateBps: number | null): StructuredEstimate {
+  if (!isEstimateTaxRate(taxRateBps)) {
+    throw new EstimateInputError('tax_rate_out_of_range', 'Enter a tax rate from 0% to 100%.');
+  }
+  return assertEstimateAmounts({ ...draft, taxRateBps });
+}
+
+export function setEstimateTaxable(draft: StructuredEstimate, lineIds: readonly string[], taxable: boolean): StructuredEstimate {
+  const existing = new Set(draft.lines.map((line) => line.lineId));
+  const missing = lineIds.find((id) => !existing.has(id));
+  if (missing !== undefined) throw new EstimateInputError(`unknown_line:${missing}`);
+  const selected = new Set(lineIds);
+  return assertEstimateAmounts({
+    ...draft,
+    lines: draft.lines.map((line) => selected.has(line.lineId) ? { ...line, taxable } : line),
+  });
+}
 
 function entry<T>(entries: readonly T[], key: keyof T, id: string, kind: 'category' | 'item' | 'line'): T {
   const result = entries.find((candidate) => candidate[key] === id);
@@ -320,9 +357,9 @@ export function removeItem(draft: StructuredEstimate, itemId: string): Structure
   return { ...draft, items: draft.items.filter((item) => item !== current), lines: draft.lines.filter((line) => line.itemId !== itemId) };
 }
 
-export function putLine(draft: StructuredEstimate, { lineId, itemId, name, unit, unitCostCents, markupBps, quantityThousandths, note }: {
+export function putLine(draft: StructuredEstimate, { lineId, itemId, name, unit, unitCostCents, markupBps, quantityThousandths, note, taxable }: {
   lineId: string; itemId?: string; name?: string; unit?: string; unitCostCents?: number | null;
-  markupBps?: number | null; quantityThousandths?: number | null; note?: string;
+  markupBps?: number | null; quantityThousandths?: number | null; note?: string; taxable?: boolean;
 }): StructuredEstimate {
   const current = draft.lines.find((line) => line.lineId === lineId);
   const parentId = itemId ?? current?.itemId;
@@ -334,13 +371,14 @@ export function putLine(draft: StructuredEstimate, { lineId, itemId, name, unit,
   checkWhole('unitCostCents', unitCostCents);
   checkWhole('markupBps', markupBps);
   checkWhole('quantityThousandths', quantityThousandths);
-  const next: DraftLine = {
+  const next: TaxableDraftLine = {
     lineId, itemId: parentId, categoryId, name: nameFor(name, current?.name, maxEstimateLineNameLength),
     unit: unit ?? current?.unit ?? '', note: note ?? current?.note ?? '',
     unitCostCents: unitCostCents === undefined ? current?.unitCostCents ?? null : unitCostCents,
     markupBps: markupBps === undefined ? current?.markupBps ?? null : markupBps,
     quantityThousandths: quantityThousandths === undefined ? current?.quantityThousandths ?? null : quantityThousandths,
     manualCostCents: current?.manualCostCents ?? null, link: current?.link ?? 'calculated',
+    taxable: taxable ?? current?.taxable ?? true,
   };
   return assertEstimateAmounts({ ...draft, lines: put(draft.lines, current, next) });
 }
@@ -369,7 +407,7 @@ export function renameEstimateItem(draft: StructuredEstimate, itemId: string, na
   return putItem(draft, { itemId: current.itemId, name });
 }
 
-function replaceLine(draft: EstimateDraft, lineId: string, change: Partial<DraftLine>): StructuredEstimate {
+function replaceLine(draft: EstimateDraft, lineId: string, change: Partial<TaxableDraftLine>): StructuredEstimate {
   const estimate = readEstimateDraft(draft);
   const current = entry(estimate.lines, 'lineId', lineId, 'line');
   return { ...estimate, lines: put(estimate.lines, current, { ...current, ...change }) };
@@ -456,20 +494,25 @@ export function projectLine(line: DraftLine, defaultMarkupBps: number): Projecte
 
 export function assertEstimateAmounts(draft: StructuredEstimate): StructuredEstimate {
   let total = 0;
+  let taxableCents = 0;
   for (const line of draft.lines) {
     const projection = projectLine(line, draft.defaultMarkupBps);
     if (projection.chargeStatus === 'out_of_range') {
       throw new EstimateInputError('amount_out_of_range', `line ${line.lineId} amount is outside the range this estimate can store`);
     }
     total += projection.chargeBeforeTaxCents ?? 0;
+    if (line.taxable) taxableCents += projection.chargeBeforeTaxCents ?? 0;
     if (!Number.isSafeInteger(total)) {
       throw new EstimateInputError('amount_out_of_range', 'estimate total is outside the range this estimate can store');
     }
   }
+  if (draft.taxRateBps !== null && !Number.isSafeInteger(total + roundEstimateTaxCents(taxableCents, draft.taxRateBps))) {
+    throw new EstimateInputError('amount_out_of_range', 'estimate total with tax is outside the range this estimate can store');
+  }
   return draft;
 }
 
-function lineRow(line: DraftLine, defaultMarkupBps: number): LineTableRow {
+function lineRow(line: TaxableDraftLine, defaultMarkupBps: number): LineTableRow {
   return {
     kind: 'line',
     lineId: line.lineId,
@@ -480,6 +523,7 @@ function lineRow(line: DraftLine, defaultMarkupBps: number): LineTableRow {
     unitCostCents: line.unitCostCents,
     markupBps: effectiveMarkup(line, defaultMarkupBps),
     markupSource: line.markupBps === null ? 'default' : 'line',
+    taxable: line.taxable,
     projection: projectLine(line, defaultMarkupBps),
   };
 }
@@ -487,13 +531,13 @@ function lineRow(line: DraftLine, defaultMarkupBps: number): LineTableRow {
 /** Read the draft's own rows in category, item and line order. */
 export function estimateRows(_template: EstimateTemplate, draft: EstimateDraft): EstimateTableRow[] {
   const estimate = readEstimateDraft(draft);
-  const linesByItem = new Map<string, DraftLine[]>();
+  const linesByItem = new Map<string, TaxableDraftLine[]>();
   for (const line of estimate.lines) {
     const lines = linesByItem.get(line.itemId);
     if (lines) lines.push(line);
     else linesByItem.set(line.itemId, [line]);
   }
-  const linesByCategory = new Map<string, DraftLine[]>();
+  const linesByCategory = new Map<string, TaxableDraftLine[]>();
   for (const item of estimate.items) {
     const lines = linesByItem.get(item.itemId);
     if (!lines) continue;
@@ -537,6 +581,43 @@ export function estimateTotalLabel(rows: EstimateTableRow[]): { cents: number | 
 
 export function estimateTotalCents(rows: EstimateTableRow[]): number | null {
   return estimateTotalLabel(rows).cents;
+}
+
+export type EstimateTax = { taxableCents: number; taxCents: number | null; totalWithTaxCents: number | null; partial: boolean };
+type TaxableCharge = { taxable: boolean; chargeCents: number | null };
+
+function roundEstimateTaxCents(taxableCents: number, taxRateBps: number): number {
+  return Number((BigInt(taxableCents) * BigInt(taxRateBps) + 5000n) / 10000n);
+}
+
+export function estimateTax(taxRateBps: number | null, lines: Iterable<TaxableCharge>): EstimateTax {
+  let taxableCents = 0;
+  let total: number | null = null;
+  let partial = false;
+  for (const { taxable, chargeCents } of lines) {
+    if (chargeCents === null) {
+      partial = true;
+      continue;
+    }
+    total = (total ?? 0) + chargeCents;
+    if (taxable) taxableCents += chargeCents;
+  }
+  const taxCents = taxRateBps === null ? null : roundEstimateTaxCents(taxableCents, taxRateBps);
+  return { taxableCents, taxCents, totalWithTaxCents: taxCents === null || total === null ? null : total + taxCents, partial };
+}
+
+export function estimateTaxFromRows(taxRateBps: number | null, rows: readonly EstimateTableRow[]): EstimateTax {
+  return estimateTax(taxRateBps, rows.flatMap((row) => row.kind === 'line'
+    ? [{ taxable: row.taxable, chargeCents: row.projection.chargeBeforeTaxCents }] : []));
+}
+
+export function estimateTaxRows(taxRateBps: number | null, tax: EstimateTax) {
+  if (taxRateBps === null) return [];
+  const partial = tax.partial ? ' (partial)' : '';
+  return [
+    { key: 'tax', label: `Tax ${formatMarkup(taxRateBps)} on ${formatCents(tax.taxableCents)}${partial}`, cents: tax.taxCents },
+    { key: 'total-with-tax', label: `Total with tax${partial}`, cents: tax.totalWithTaxCents },
+  ];
 }
 
 export function lineById(rows: EstimateTableRow[], lineId: string): LineTableRow | null {

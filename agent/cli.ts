@@ -7,14 +7,15 @@
  * It prints the operation's JSON answer on standard output and nothing else, and exits 0 when the operation
  * succeeded, 1 when it was refused, and 2 when the command itself could not be read.
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { basename } from 'node:path';
 import { logoMediaType } from '../server/billing-logo.ts';
 import { catalogView, findOperation, OperationFailure, validateInput, type FieldSchema, type OperationAnswer, type OperationDefinition } from '../server/operations.ts';
 import { maxDocumentBytes, oversizeDocumentMessage, refusedJsonNumber, refusedJsonNumberMessage } from '../src/jobs/limits.ts';
 import { wordingFileLimit } from '../src/documents/wording.ts';
-import { themeFileLimit } from '../src/theme/theme.js';
+import { themeFileLimit, type SavedTheme } from '../src/theme/theme.js';
+import { themeFileText } from '../src/theme/theme-file.ts';
 import { maxLogoBytes } from '../src/billing/model.ts';
 import { agentActor, apiAddress, callOperation } from './client.ts';
 
@@ -68,7 +69,8 @@ function operationHelp(definition: OperationDefinition): string {
   const lines = [`projects ${definition.name}`, '', definition.description, '', `Access: ${definition.access}. In the app: ${definition.app}. MCP tool: ${definition.tool}.`, '', 'Inputs:'];
   for (const [name, field] of Object.entries(definition.input.properties)) {
     const required = definition.input.required.includes(name) ? 'required' : 'optional';
-    const type = field.type === 'object' ? 'JSON object' : field.type === 'boolean' ? 'true or false' : field.nullable ? `${field.type} or null` : field.type;
+    const type = field.type === 'object' || field.type === 'array' ? `JSON ${field.type}`
+      : field.type === 'boolean' ? 'true or false' : field.nullable ? `${field.type} or null` : field.type;
     lines.push(`  --${name} <${type}> (${required})  ${field.description}`);
   }
   return `${lines.join('\n')}\n`;
@@ -82,7 +84,7 @@ function usageError(message: string, operation = ''): CliResult {
 function parseValue(name: string, field: FieldSchema, raw: string): unknown {
   // A nullable text input takes the word null for null, as a nullable number does.
   if (field.type === 'string') return field.nullable && raw === 'null' ? null : raw;
-  if (field.type === 'object') {
+  if (field.type === 'object' || field.type === 'array') {
     const number = refusedJsonNumber(raw);
     if (number !== null) throw new Error(`--${name}: ${refusedJsonNumberMessage(number)}`);
     try {
@@ -255,6 +257,10 @@ export async function runCli(argv: string[], env: Record<string, string | undefi
       const receipt = await saveFileOutput(out, overwrite === 'true', async () => {
         const fileAnswer = await callOperation(api, definition.name, input, actor);
         if (!fileAnswer.ok) throw new OperationFailure(fileAnswer.error.code, fileAnswer.error.message, fileAnswer.error.details);
+        if (definition.name === 'theme.get') {
+          const bytes = Buffer.from(themeFileText((fileAnswer.result as { theme: SavedTheme }).theme));
+          return { bytesBase64: bytes.toString('base64'), byteLength: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+        }
         return fileAnswer.result;
       }, definition.name === 'backup.export' ? async () => {
         try {

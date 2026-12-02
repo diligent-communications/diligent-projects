@@ -82,6 +82,57 @@ const workshop: SavedTheme = { kind: 'diligent.theme', schema: 1, id: 'theme_a01
 const customOption = { kind: 'custom', id: workshop.id, name: workshop.name, startedFrom: workshop.startedFrom,
   seeds: { light: workshop.light.seeds, dark: workshop.dark.seeds } } as const;
 
+test('import sends only a valid theme without its ID, keeps the choice and shows save refusals and warnings', async () => {
+  const fake = page();
+  const writes: unknown[] = [];
+  const fixture = readFileSync(new URL('../../checks/fixtures/synthetic-comms.theme.json', import.meta.url), 'utf8');
+  const theme = JSON.parse(fixture) as SavedTheme;
+  const listed = { revision: 3, choice: { mode: 'dark', theme: 'github' }, themes: [{ ...customOption, name: theme.name }] };
+  const warning = { form: 'light', check: 'contrast', pair: 'text-muted on sidebar', ratio: 1, least: 3, message: 'Muted text is hard to read.' };
+  let refuse!: (response: Response) => void;
+  let markSaveReached!: () => void;
+  const refusal = new Promise<Response>((resolve) => { refuse = resolve; });
+  const saveReached = new Promise<void>((resolve) => { markSaveReached = resolve; });
+  fake.browser.fetch = async (url, options) => {
+    if (url === '/api/operations/theme.list') return Response.json({ ok: true, result: listed });
+    assert.equal(url, '/api/operations/theme.save');
+    writes.push(JSON.parse(options!.body as string));
+    if (writes.length === 1) {
+      markSaveReached();
+      return refusal;
+    }
+    return Response.json({ ok: true, result: { revision: 4, theme: { ...theme, id: 'theme_b0123456789b', name: 'Workshop Dusk 2' }, warnings: [warning] } });
+  };
+  const appearance = createAppearance(fake.browser as unknown as Window, fake.storage);
+  await setImmediate();
+  for (const bad of ['{', '[]', '{"kind":"diligent.theme","schema":2}', JSON.stringify({ ...theme, extra: true }),
+    JSON.stringify({ ...theme, light: { ...theme.light, set: { accent: 'url(x)' } } }), ' '.repeat(65537)]) {
+    await appearance.importTheme(new File([bad], 'bad.theme.json'));
+    assert.equal(appearance.read().importStatus?.kind, 'refused');
+  }
+  assert.deepEqual(writes, []);
+  const file = new File([fixture], 'workshop.theme.json');
+  const pending = appearance.importTheme(file);
+  assert.deepEqual(appearance.read().importStatus, { kind: 'saving' });
+  await saveReached;
+  refuse(Response.json({ ok: false, error: { code: 'theme_limit', message: 'The raw refusal.' } }));
+  await pending;
+  assert.deepEqual(appearance.read().importStatus, { kind: 'refused', message: 'There are already 50 themes. Delete one first.' });
+  await appearance.importTheme(file);
+  const { id: _id, ...portable } = theme;
+  assert.equal(writes.length, 2);
+  for (const write of writes) {
+    const { input, actor } = write as { input: Record<string, unknown>; actor: unknown };
+    assert.equal(input.baseRevision, 3);
+    assert.equal(typeof input.requestId, 'string');
+    assert.deepEqual(input.theme, { ...portable, name: 'Workshop Dusk 2' });
+    assert.deepEqual(actor, { kind: 'person' });
+  }
+  assert.deepEqual(appearance.read().choice, listed.choice);
+  assert.equal(appearance.read().customThemes.at(-1)?.name, 'Workshop Dusk 2');
+  assert.deepEqual(appearance.read().importStatus, { kind: 'saved', warnings: [warning] });
+});
+
 test('the classic boot applies all 60 values before the app in each mode against both device schemes', () => {
   for (const dark of [false, true]) {
     for (const mode of themeModes) {
@@ -327,7 +378,8 @@ test('the rendered picker has accessible controls, two swatch strips per row and
   const section = settingsModel('appearance').current;
   assert.equal(section.id, 'appearance');
   const state: AppearanceState = { choice: { mode: 'dark', theme: 'tokyo-night' }, customThemes: [], canChoose: true, feedback: 'idle' };
-  const appearance = { choose: async () => {}, revert: async () => {} };
+  const appearance = { choose: async () => {}, revert: async () => {}, importTheme: async () => {},
+    getTheme: async () => ({ ok: true as const, result: { theme: workshop } }) };
   const render = (updates: Partial<AppearanceState> = {}) =>
     renderToStaticMarkup(createElement(AppearanceRows, { appearance, groups: section.groups, state: { ...state, ...updates } }));
   const markup = render();
@@ -345,6 +397,7 @@ test('the rendered picker has accessible controls, two swatch strips per row and
     assert.ok(row.includes(preset.source.replaceAll("'", '&#x27;')));
     assert.equal([...row.matchAll(/class="theme-swatch"/g)].length, 20, id);
     assert.match(row, /data-form="light"[\s\S]*data-form="dark"/);
+    assert.ok(row.includes(`aria-label="Export ${preset.name}"`));
   }
   const target = { row: 'theme', id: 'tokyo-night' } as const;
   assert.match(render({ target, feedback: 'saving' }).split('data-setting="theme-tokyo-night"')[1]!, /role="status">Saving…/);
@@ -352,7 +405,10 @@ test('the rendered picker has accessible controls, two swatch strips per row and
   assert.match(render({ target, error: 'Appearance changed elsewhere.' }).split('data-setting="theme-tokyo-night"')[1]!,
     /role="alert">Appearance changed elsewhere.<\/span><button[^>]*>Revert<\/button>/);
 
-  assert.doesNotMatch(markup, /Your themes/);
+  const empty = markup.split('data-settings-group="your-themes"')[1]!;
+  assert.match(empty, /<h3>Your themes<\/h3><button[^>]*>Import<\/button>/);
+  assert.match(empty, /hidden="" type="file" accept="\.json"/);
+  assert.doesNotMatch(empty, /type="radio"/);
   const custom = render({ choice: { mode: 'dark', theme: workshop.id }, customThemes: [customOption] });
   assert.equal([...custom.matchAll(/role="radiogroup"/g)].length, 1);
   assert.equal([...custom.matchAll(/name="appearance-theme"/g)].length, 9);
@@ -360,8 +416,17 @@ test('the rendered picker has accessible controls, two swatch strips per row and
   const customRow = custom.split('data-settings-group="your-themes"')[1]!;
   assert.match(customRow, /<h3>Your themes<\/h3>/);
   assert.match(customRow, /Started from Gruvbox/);
+  assert.match(customRow, /aria-label="Export Workshop"/);
   assert.match(customRow, /<input(?=[^>]*\bvalue="theme_a0123456789b")(?=[^>]*\schecked="")[^>]*>/);
   assert.equal([...customRow.matchAll(/class="theme-swatch"/g)].length, 20);
+  assert.match(render({ importStatus: { kind: 'saving' } }), /role="status">Saving…/);
+  assert.match(render({ importStatus: { kind: 'refused', message: 'workshop.theme.json is not a theme file.' } }),
+    /role="alert">workshop\.theme\.json is not a theme file\./);
+  const warnings = ['a', 'b', 'c', 'd'].map((pair) => ({ form: 'light' as const, check: 'contrast' as const,
+    pair, ratio: 1, least: 3, message: `Warning ${pair}.` }));
+  const saved = render({ importStatus: { kind: 'saved', warnings } });
+  assert.match(saved, /Saved with 4 warnings<div>Warning a\.<\/div><div>Warning b\.<\/div><div>Warning c\.<\/div>/);
+  assert.doesNotMatch(saved, /Warning d\./);
 });
 
 test('Draws renders the status word with transparent money tints in a valid custom theme', async (t) => {
