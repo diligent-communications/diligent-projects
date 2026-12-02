@@ -198,13 +198,16 @@ test('shell, paper and area colours resolve to the before values, even with the 
     before[key] = [['#ffffff', '#0d1117']];
   }
   // Draws now uses the shared column rule and intentionally adds a tint to the selected column.
-  const grid = 'draws/draws.css | .draws-screen .sheet-grid [data-grid-host]';
+  const gridSelector = '.draws-screen .sheet-grid [data-grid-host]';
+  const grid = `draws/draws.css | ${gridSelector}`;
   delete before[`${grid} .tabulator-row:not(.row-band-category):not(.row-message) .tabulator-cell.dg-col-suggested, .draws-screen .sheet-grid [data-grid-host] .tabulator-col.dg-col-suggested | border-left`];
-  before[`${grid} .row-band-category .col-rule-before, .draws-screen .sheet-grid [data-grid-host] .row-message .col-rule-before | border-left-color`] = [['transparent', 'transparent']];
+  const ruleBefore = ['.row-band-category', '.row-band-sub', '.row-message'].map((row) =>
+    `${gridSelector} ${row} .col-rule-before`).join(', ');
+  before[`draws/draws.css | ${ruleBefore} | border-left-color`] = [['transparent', 'transparent']];
   const selectedHeader = `${grid} .tabulator .tabulator-header .is-selected-draw`;
   before[`${selectedHeader} | background`] = [['#ddf4ff', '#388bfd1a']];
   before[`${selectedHeader} | color`] = [['#0969da', '#4493f8']];
-  const selectedCell = `${grid} .tabulator .tabulator-row:not(.row-band-category):not(.row-message) .is-selected-draw`;
+  const selectedCell = `${grid} .tabulator .tabulator-row:not(.row-band-category):not(.row-band-sub):not(.row-message) .is-selected-draw`;
   before[`${selectedCell} | --draw-selection-tint`] = [['color-mix(in srgb, #0969da 11%, transparent)', 'color-mix(in srgb, #4493f8 11%, transparent)']];
   const cellBackground = 'linear-gradient(var(--draw-selection-tint), var(--draw-selection-tint)), linear-gradient(var(--tone-fill, transparent), var(--tone-fill, transparent))';
   before[`${selectedCell} | background`] = [[`${cellBackground}, #ffffff`, `${cellBackground}, #0d1117`]];

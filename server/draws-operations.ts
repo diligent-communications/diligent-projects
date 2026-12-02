@@ -19,7 +19,7 @@ import { wordingField } from '../src/billing/wording-fields.ts';
 import { applyDrawCommand, drawCommandTypes, parseDrawCommand, type DrawCommand, type DrawCommandType } from '../src/draws/commands.ts';
 import { findChangeOrder, readChangeOrders } from '../src/draws/change-orders.ts';
 import { contingencyLedger, drawHelperRows, drawTotals, entryCents, findDraw, issueBlockers, parseNewBook } from '../src/draws/engine.ts';
-import { changeOrdersCategoryId, DrawsError, drawsIdPattern, formatMoney, isDrawsId, localBusinessDate, maxBillDocumentBytes, messageForCode, type Actor, type BillDocument, type DrawBook, type DrawPricing } from '../src/draws/model.ts';
+import { changeOrdersCategoryId, drawItemFields, DrawsError, drawsIdPattern, formatMoney, isDrawsId, localBusinessDate, maxBillDocumentBytes, messageForCode, type Actor, type BillDocument, type DrawBook, type DrawPricing } from '../src/draws/model.ts';
 import { reprintPacket, sha256Hex, sha256HexBytes } from '../src/draws/packet.ts';
 import { drawJobSummary, lineFinish, wholeJobFigures } from '../src/draws/sheet-figures.ts';
 import { lookupBills, preflightBill, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
@@ -724,8 +724,9 @@ function bookFromEstimate(job: StoredJob, contingencyCents: number | null, prici
   if (notReady.length > 0) {
     throw new DrawsRefusal('estimate_incomplete', `Every estimate line needs a calculated amount before the estimate is accepted. Missing: ${notReady.join(', ')}.`, { lineIds: notReady });
   }
-  const template = templates.find((item) => item.id === snapshot.templateId);
-  const categoryNames = new Map((template?.categories ?? []).map((category) => [category.id, category.name] as const));
+  const estimateCategories = new Map(draft.categories.map((category) => [category.categoryId, category]));
+  const estimateItems = new Map(draft.items.map((item) => [item.itemId, item]));
+  const itemsByLine = new Map(draft.lines.map((line) => [line.lineId, estimateItems.get(line.itemId)]));
   const categoryIds = [...new Set(draft.lines.map((line) => line.categoryId))];
   if (categoryIds.includes(changeOrdersCategoryId) || draft.lines.some((line) => line.lineId === changeOrdersCategoryId)) {
     throw new DrawsRefusal('estimate_reserved_id');
@@ -734,12 +735,12 @@ function bookFromEstimate(job: StoredJob, contingencyCents: number | null, prici
   for (const lineId of costPlusIds) {
     if (!estimateIds.has(lineId)) throw new DrawsRefusal('unknown_line', undefined, { lineId });
   }
-  return {
+  const book = parseNewBook({
     jobId,
     pricing,
     customerLabel,
     jobLabel,
-    categories: categoryIds.map((categoryId) => ({ categoryId, name: categoryNames.get(categoryId) ?? categoryId })),
+    categories: categoryIds.map((categoryId) => ({ categoryId, name: estimateCategories.get(categoryId)?.name ?? categoryId })),
     lines: draft.lines.map((line) => ({
       lineId: line.lineId,
       pricing: costPlusIds.has(line.lineId) ? 'cost_plus' : pricing,
@@ -750,12 +751,24 @@ function bookFromEstimate(job: StoredJob, contingencyCents: number | null, prici
       manualCostCents: null,
       overrideCostCents: null,
       done: false,
-      costCode: null,
+      costCode: itemsByLine.get(line.lineId)?.code || null,
     })),
     contingency: { label: 'Contingency', fundedCents: contingencyCents },
     draws: [],
     bills: [],
     changeOrders: [],
+  });
+  // The new-book validator checks the billing fields. The accepted estimate supplies the display facts.
+  return {
+    ...book,
+    categories: book.categories.map((category) => {
+      const source = estimateCategories.get(category.categoryId);
+      return source ? { ...category, code: source.code } : category;
+    }),
+    lines: book.lines.map((line) => {
+      const item = itemsByLine.get(line.lineId);
+      return item ? { ...line, itemId: item.itemId, itemCode: item.code, itemName: item.name } : line;
+    }),
   };
 }
 
@@ -812,13 +825,17 @@ function mergeAcceptedBook(existing: DrawsRecord, accepted: DrawBook, previousNa
     }
     if (!next) return [];
     const label = next.label === previousNames.get(line.lineId) ? line.label : next.label;
-    return [{ ...line, label, categoryId: next.categoryId, approvedCents: next.approvedCents }];
+    return [{ ...line, ...drawItemFields(next), label, categoryId: next.categoryId, approvedCents: next.approvedCents, costCode: next.costCode }];
   });
   const knownCategories = new Set(current.categories.map((category) => category.categoryId));
+  const acceptedCategories = new Map(accepted.categories.map((category) => [category.categoryId, category]));
   return {
     ...current,
     pricing: current.pricing ?? 'fixed_price',
-    categories: [...current.categories, ...accepted.categories.filter((category) => !knownCategories.has(category.categoryId))],
+    categories: [
+      ...current.categories.map((category) => acceptedCategories.get(category.categoryId) ?? category),
+      ...accepted.categories.filter((category) => !knownCategories.has(category.categoryId)),
+    ],
     lines: [...lines.filter((line) => !line.changeOrderId), ...incoming.values(), ...lines.filter((line) => line.changeOrderId)],
   };
 }
@@ -828,7 +845,7 @@ const acceptEstimate: OperationDefinition = {
   tool: 'estimate_accept',
   title: 'Accept the estimate',
   description:
-    'Accept and lock a saved estimate, freeze its proposal and contract, and open its Draw book. Set pricing for the job and optionally name Cost-Plus lines on a fixed-price job. After unlock, reacceptance keeps the existing pricing terms, Contingency pool and billed amounts.',
+    'Accept and lock a saved estimate, freeze its proposal and contract, and carry its items and cost codes into the Draw book. Set pricing for the job and optionally name Cost-Plus lines on a fixed-price job. After unlock, reacceptance refreshes item and category details while keeping the existing pricing terms, Contingency pool and billed amounts.',
   access: 'write',
   revisioned: false,
   idempotent: true,
@@ -861,7 +878,7 @@ const acceptEstimate: OperationDefinition = {
         throw new DrawsRefusal('estimate_revision_changed', undefined, { serverRevision: job.revision });
       }
       const { pricing, costPlusIds } = acceptancePricing(input, existing?.book);
-      const proposed = parseNewBook(bookFromEstimate(job, (input.contingencyCents as number | null | undefined) ?? null, pricing, costPlusIds));
+      const proposed = bookFromEstimate(job, (input.contingencyCents as number | null | undefined) ?? null, pricing, costPlusIds);
       const previous = lock.acceptedRevision === null ? null : operationContext.store.readRevision(jobId, lock.acceptedRevision);
       const previousNames = new Map(previous?.snapshot.draft?.lines.map((line) => [line.lineId, line.name]) ??
         existing?.book.lines.map((line) => [line.lineId, line.label]));
@@ -1071,7 +1088,7 @@ export const drawsOperations: readonly OperationDefinition[] = [
   readOperation(
     'draws.get_book',
     'Read the Draw book',
-    'Read the Draw book, its revision, the job summary (contractCents, billedCents and leftCents), the Contingency balance, each change order with billedCents and leftToBillCents, and the invoice of each issued Draw. An invoice status of missing can be finished with draws.finish_invoice. A job whose estimate is not accepted is refused with estimate_not_accepted.',
+    'Read the Draw book, including accepted line items and category codes when saved, its revision, the job summary (contractCents, billedCents and leftCents), the Contingency balance, each change order with billedCents and leftToBillCents, and the invoice of each issued Draw. An invoice status of missing can be finished with draws.finish_invoice. A job whose estimate is not accepted is refused with estimate_not_accepted.',
     "Draws (with each issued Draw's invoice number and status); Billing: Reopen Draw N reads its revision",
     {},
     (record, _input, context) => ({
@@ -1086,17 +1103,18 @@ export const drawsOperations: readonly OperationDefinition[] = [
   readOperation(
     'draws.get_draw',
     'Read one Draw',
-    'Read one Draw with Final and Difference on each Draw Helper row, whole-job Approved, Final, Difference and Left, the Draw totals, anything blocking issue, its invoice (invoiceId, number, status, replacedByNumber) and the invoices of earlier issues voided before a reopen.',
+    'Read one Draw with accepted item details when saved, Final and Difference on each Draw Helper row, whole-job Approved, Final, Difference and Left, the Draw totals, anything blocking issue, its invoice (invoiceId, number, status, replacedByNumber) and the invoices of earlier issues voided before a reopen.',
     'Draws sheet and the Draw Helper pane',
     { drawId: drawIdField },
     (record, input, context) => {
       const drawId = input.drawId as string;
       const draw = findDraw(record.book, drawId);
       const rows = drawHelperRows(record.book, drawId);
+      const lines = new Map(record.book.lines.map((line) => [line.lineId, line]));
       return {
         draw,
         ...drawInvoiceFactsFor(context.billing as BillingStore, draw),
-        helperRows: rows.map((row) => ({ ...row, ...lineFinish(row) })),
+        helperRows: rows.map((row) => ({ ...row, ...lineFinish(row), ...drawItemFields(lines.get(row.lineId) ?? {}) })),
         wholeJob: wholeJobFigures(record.book, rows),
         totals: drawTotals(record.book, drawId),
         blockers: issueBlockers(record.book, drawId),

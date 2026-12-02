@@ -8,13 +8,24 @@
 /** Who made a change. Same shape as the shared operation catalog: a kind and an optional display label. */
 export type Actor = { kind: 'person' | 'agent'; label?: string };
 
-export type DrawCategory = { categoryId: string; name: string };
+export type DrawCategory = { categoryId: string; name: string; code?: string };
+
+/** Facts copied from the accepted estimate. Older books and change orders omit them. */
+export type DrawItemFields = { itemId?: string; itemCode?: string; itemName?: string };
+
+export function drawItemFields({ itemId, itemCode, itemName }: DrawItemFields): DrawItemFields {
+  return {
+    ...(itemId !== undefined ? { itemId } : {}),
+    ...(itemCode !== undefined ? { itemCode } : {}),
+    ...(itemName !== undefined ? { itemName } : {}),
+  };
+}
 
 export const changeOrdersCategoryId = 'change-orders';
 export type DrawPricing = 'fixed_price' | 'cost_plus';
 
 /** A billable row from the accepted estimate or from an approved change order. */
-export type DrawLine = {
+export type DrawLine = DrawItemFields & {
   lineId: string;
   changeOrderId?: string;
   /** Absent on older books, which use fixed-price terms. */
@@ -205,7 +216,7 @@ export type DrawBook = {
   contract?: { signings: ContractSigning[] };
 };
 
-export type PacketLine = {
+export type PacketLine = DrawItemFields & {
   lineId: string;
   pricing?: 'fixed_price';
   label: string;
@@ -216,7 +227,7 @@ export type PacketLine = {
   done: boolean;
 };
 
-export type PacketGroup = { categoryId: string; heading: string; lines: PacketLine[] };
+export type PacketGroup = { categoryId: string; heading: string; code?: string; lines: PacketLine[] };
 
 export type PacketContingencyRow = {
   rowId: string;
@@ -255,7 +266,7 @@ export type PacketChangeOrder = {
   remainingCents: number;
 };
 
-export type PacketCostPlusLine = {
+export type PacketCostPlusLine = DrawItemFields & {
   lineId: string;
   pricing: 'cost_plus';
   label: string;

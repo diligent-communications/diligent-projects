@@ -76,6 +76,7 @@
 }
 
 .draws-screen .sheet-grid [data-grid-host] .row-band-category .col-rule-before,
+.draws-screen .sheet-grid [data-grid-host] .row-band-sub .col-rule-before,
 .draws-screen .sheet-grid [data-grid-host] .row-message .col-rule-before {
   border-left-color: transparent;
 }
@@ -109,7 +110,7 @@
   color: var(--fgColor-accent);
 }
 
-.draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-row:not(.row-band-category):not(.row-message) .is-selected-draw {
+.draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-row:not(.row-band-category):not(.row-band-sub):not(.row-message) .is-selected-draw {
   --draw-selection-tint: color-mix(in srgb, var(--fgColor-accent) 11%, transparent);
   background: linear-gradient(var(--draw-selection-tint), var(--draw-selection-tint)), linear-gradient(var(--tone-fill, transparent), var(--tone-fill, transparent)), var(--bgColor-default);
 }
