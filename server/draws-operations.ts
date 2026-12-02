@@ -199,7 +199,7 @@ function checkTaxable(value: Record<string, unknown>, field: string, required: b
  * What the Draws rule path can reach: the Draws store, the writer and the clock; the Billing store, read to check that
  * a Draw's invoice is void before it is reopened; and, for an issue, the invoice ID the server derived for it.
  */
-export type DrawsContext = { store: DrawsStore; actor: Actor; now: () => string; billing?: BillingStore; invoiceId?: string };
+export type DrawsContext = { store: DrawsStore; actor: Actor; now: () => string; billing?: BillingStore; invoiceId?: string; authorization?: import('../src/draws/model.ts').DrawAuthorization };
 
 function drawsContext(context: OperationContext): DrawsContext {
   return { store: drawsStoreFor(context.store), actor: context.actor, now: context.now, billing: billingStoreFor(context.store) };
@@ -622,7 +622,7 @@ function attachDocumentWithBytes(
 }
 
 function commandContext(context: DrawsContext, requestId: string, chargeId = '') {
-  return { actor: context.actor, requestId, now: context.now(), chargeId, invoiceId: context.invoiceId };
+  return { actor: context.actor, requestId, now: context.now(), chargeId, invoiceId: context.invoiceId, authorization: context.authorization };
 }
 
 /**
@@ -1104,7 +1104,11 @@ function issueDrawWithInvoice(operationContext: OperationContext, context: Draws
   const drawId = input.drawId as string;
   const requestId = input.requestId as string;
   checkDrawIssue(billing, context.store, { jobId, drawId, requestId, billToCustomerId: input.billToCustomerId as string | undefined });
-  const issuing: DrawsContext = { ...context, invoiceId: drawInvoiceId(jobId, drawId, requestId) };
+  const wording = billing.wording.read(context.now()).papers['draw.authorization'];
+  const issuing: DrawsContext = {
+    ...context, invoiceId: drawInvoiceId(jobId, drawId, requestId),
+    authorization: wording && { body: wording.slots.body, sample: wording.sample },
+  };
   const answer = revisionedWrite(operationContext.store, issuing, 'draws.issue_draw', input, (book) => drawsCommandChange('issue_draw', book, input, issuing));
   const invoice = finishDrawInvoice(billing, answer.book, drawId, context.now());
   return { ...answer, invoice: invoice ? { invoiceId: invoice.invoiceId, number: invoice.number, status: invoice.status } : null };

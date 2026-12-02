@@ -14,7 +14,7 @@ import { deriveDraft, estimateRows, estimateTotalLabel, formatCents, freezeTempl
 import { commitQuantityText, quantityFieldAfterTyping } from '../estimate/quantity-input.ts';
 import { createLayoutVisit, defaultView, grownColumns, viewStore } from '../grid/layout.ts';
 import { helperBeside, helperWidth, sidebarWidth, DEFAULT_SHELL_LAYOUT } from '../shell/resize.ts';
-import { editProposalRow, estimateColumns, estimateCostTotal, estimateNarrow, estimatePhoneColumns, estimatePhoneValue, estimateSheetRows as buildSheet, keepPendingItems, lineIdOfKey, lineKey } from './estimate-sheet.ts';
+import { chooseEstimateSort, contractOrder, editProposalRow, estimateColumns, estimateCostTotal, estimateNarrow, estimatePhoneColumns, estimatePhoneValue, estimateSheetRows as buildSheet, estimateSortOptions, keepPendingItems, lineIdOfKey, lineKey } from './estimate-sheet.ts';
 
 const template = freezeTemplate(JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate);
 
@@ -54,6 +54,129 @@ test('Estimate sheet: a dark band per category, its items and the open items’ 
     [['0600 — Rough carpentry', 22_000], ['0900 — Flooring', 0]]);
   assert.equal(estimatePhoneValue(sheet.find((row) => row.kind === 'item')!), 'charge');
   assert.equal(estimatePhoneValue(sheet.find((row) => row.kind === 'line')!), 'quantity');
+});
+
+function viewFixture() {
+  const item = (id: string, code: string, name: string, ...lines: [string, string, number | null][]) => ({
+    id, code, name,
+    lines: lines.map(([lineId, lineName, unitCostCents]) => ({ id: lineId, name: lineName, unit: 'each', quantityThousandths: 1_000,
+      unitCostCents, markupBps: 0, taxable: true, note: '' })),
+  });
+  const draft = deriveDraft({ ...template, categories: [
+    { id: 'site', name: 'Site', code: '0100', items: [
+      item('survey', '0110', 'Survey', ['survey-line', 'Survey stakes', 100_000]),
+      item('grade', '0120', 'Grading', ['grade-line', 'Strip topsoil', 200_000]),
+    ] },
+    { id: 'frame', name: 'Framing', code: '0300', items: [
+      item('truss', '0320', 'Trusses', ['truss-line', 'Roof truss package', 700_000], ['hanger-line', 'Hangers', 20_000]),
+      item('walls', '0310', 'Walls', ['wall-line', 'Frame walls', 2_712_312]),
+      item('steel', '0150', 'Steel', ['steel-line', 'Steel beam', null]),
+    ] },
+    { id: 'finish', name: 'Finishes', code: '0900', items: [
+      item('paint', '0910', 'Paint', ['paint-line', 'Coat walls', 10_000]),
+      item('trim', '0920', 'Trim', ['trim-line', 'Fit trim', 10_000]),
+      item('door', '0930', 'Doors', ['door-line', 'Hang doors', 0]),
+    ] },
+  ] }, 'SYN-SHEET-VIEW');
+  draft.taxRateBps = 0;
+  draft.items.find(({ itemId }) => itemId === 'truss')!.grouped = true;
+  return setManualCost(draft, 'hanger-line', 20_000);
+}
+
+test('Estimate filter and Show preserve the whole figures, stable line keys, and open state', () => {
+  const draft = viewFixture();
+  const rows = estimateRows(template, draft);
+  const open = new Set(['survey']);
+  const full = estimateSheetRows(rows, draft, { open });
+  const view = (options: Parameters<typeof buildSheet>[2]) => estimateSheetRows(rows, draft, { open, ...options });
+  const trusses = view({ filter: 'TrUsS' });
+  assert.deepEqual(trusses.slice(0, 4).map(({ key }) => key), ['band:frame', 'item:truss', 'line:truss-line', 'total']);
+  assert.deepEqual(trusses.find(({ key }) => key === 'band:frame'), full.find(({ key }) => key === 'band:frame'));
+  assert.deepEqual(trusses.slice(3), full.slice(full.findIndex(({ key }) => key === 'total')));
+  assert.equal(trusses.find((row) => row.kind === 'category')?.totalCents, 3_432_312);
+  assert.equal(trusses.find((row) => row.kind === 'total')?.totalCents, 3_752_312);
+  assert.ok(trusses.find((row) => row.kind === 'item')?.expanded);
+  assert.deepEqual(view({ filter: '031' }).filter((row) => row.kind === 'item').map(({ itemId }) => itemId), ['walls']);
+  assert.deepEqual(view({ filter: 'HANGERS' }).filter((row) => row.kind === 'line').map(({ key }) => key), ['line:hanger-line']);
+  assert.deepEqual(view({}).filter((row) => row.kind === 'line').map(({ key }) => key), ['line:survey-line']);
+  assert.deepEqual([...open], ['survey']);
+  assert.deepEqual(view({ show: 'Needs a price' }).filter((row) => row.kind === 'item').map(({ itemId }) => itemId), ['steel']);
+  assert.deepEqual(view({ show: 'Manual' }).filter((row) => row.kind === 'line').map(({ key }) => key), ['line:hanger-line']);
+  const empty = view({ show: 'Manual', filter: 'roof truss' });
+  assert.equal(empty.filter((row) => row.kind === 'item').length, 0, '0 of 8 items');
+  assert.equal(full.filter((row) => row.kind === 'item').length, 8);
+  assert.deepEqual(empty.find((row) => row.kind === 'total'), full.find((row) => row.kind === 'total'));
+  assert.deepEqual(view({ filter: 'no match', activeAdd: 'add:item:frame' }).filter((row) => row.kind === 'add').map(({ key }) => key), ['add:item:frame']);
+});
+
+test('Each Estimate sort starts ascending, flips on repeat, and Contract order drops direction', () => {
+  for (const by of estimateSortOptions.slice(1)) {
+    const first = chooseEstimateSort(contractOrder, by);
+    const repeat = chooseEstimateSort(first, by);
+    assert.deepEqual(first, { by, direction: 'ascending' });
+    assert.deepEqual(repeat, { by, direction: 'descending' });
+    assert.deepEqual(chooseEstimateSort(repeat, by), first);
+    assert.deepEqual(chooseEstimateSort(repeat, 'Contract order'), { by: 'Contract order' });
+    const another = by === 'Code' ? 'Item' : 'Code';
+    assert.deepEqual(chooseEstimateSort(chooseEstimateSort(repeat, another), by), first);
+  }
+});
+
+test('Estimate view sort stays inside category bands and leaves saved order, proposal and contract bytes intact', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-estimate-sort-'));
+  try {
+    const unpriced = viewFixture();
+    const { jobId, templateId } = unpriced;
+    const store = createJobStore(directory);
+    const snapshot = { jobId, templateId, draft: unpriced, documents: [], customerName: 'Synthetic Customer', customerPhone: '', siteLabel: 'Synthetic site' };
+    store.createJob(jobId, snapshot);
+    const call = (name: string, input = {}) => runOperation(store, name, { jobId, ...input }, { kind: 'agent' });
+    const items = (options: Parameters<typeof buildSheet>[2]) => estimateSheetRows(estimateRows(template, unpriced), unpriced, options)
+      .filter((row) => row.kind === 'item').map(({ itemId }) => itemId);
+    const jobsFile = join(directory, 'jobs.json');
+    const before = readFileSync(jobsFile);
+    const packet = () => {
+      const response = call('preview.read');
+      assert.ok(response.ok);
+      return canonicalJson(response.result);
+    };
+    const packetBefore = packet();
+    const sort = (by: Parameters<typeof chooseEstimateSort>[1], descending = false) => {
+      const first = chooseEstimateSort(contractOrder, by);
+      return descending ? chooseEstimateSort(first, by) : first;
+    };
+    assert.deepEqual(items({ sort: sort('Total') }), ['survey', 'grade', 'truss', 'walls', 'steel', 'door', 'paint', 'trim']);
+    assert.deepEqual(items({ sort: sort('Total', true) }), ['grade', 'survey', 'walls', 'truss', 'steel', 'paint', 'trim', 'door']);
+    assert.deepEqual(items({ sort: sort('My cost') }).slice(2, 5), ['truss', 'walls', 'steel']);
+    assert.deepEqual(items({ sort: sort('My cost', true) }).slice(2, 5), ['walls', 'truss', 'steel']);
+    assert.deepEqual(items({ sort: sort('Code') }).slice(2, 5), ['steel', 'walls', 'truss']);
+    assert.deepEqual(items({ sort: sort('Code', true) }).slice(2, 5), ['truss', 'walls', 'steel']);
+    assert.deepEqual(items({ sort: sort('Item') }).slice(2, 5), ['steel', 'truss', 'walls']);
+    assert.deepEqual(items({ sort: sort('Item', true) }).slice(2, 5), ['walls', 'truss', 'steel']);
+    assert.deepEqual(items({ sort: sort('Lines') }).slice(2, 5), ['walls', 'steel', 'truss']);
+    assert.deepEqual(items({ sort: sort('Lines', true) }).slice(2, 5), ['truss', 'walls', 'steel']);
+    assert.deepEqual(items({ sort: contractOrder }), unpriced.items.map(({ itemId }) => itemId));
+    assert.deepEqual(items({ sort: sort('Total'), filter: 'walls' }), ['walls', 'paint']);
+    const sortedLines = estimateSheetRows(estimateRows(template, unpriced), unpriced, { sort: sort('Total'), open: new Set(['truss']) });
+    assert.deepEqual(sortedLines.filter((row) => row.kind === 'line').map(({ key }) => key), ['line:truss-line', 'line:hanger-line']);
+    assert.deepEqual(items({ filter: 'truss', show: 'Manual' }), ['truss']);
+    assert.deepEqual(readFileSync(jobsFile), before);
+    assert.equal(packet(), packetBefore);
+    const refused = call('estimate.accept', { requestId: 'unpriced-estimate' });
+    assert.ok(!refused.ok);
+    assert.equal(refused.error.code, 'estimate_incomplete');
+    assert.deepEqual(refused.error.details?.lineIds, ['steel-line']);
+    const priced = setManualCost(unpriced, 'steel-line', 42_000);
+    const saved = saveAppSnapshot(store, jobId, { baseRevision: 1, opId: 'price-steel', snapshot: { ...snapshot, draft: priced } }, { kind: 'person' });
+    assert.equal(saved.status, 'accepted');
+    const accepted = call('estimate.accept', { requestId: 'priced-estimate' });
+    assert.ok(accepted.ok);
+    const { book } = accepted.result as { book: { lines: { itemId: string; group?: { children: { lineId: string }[] } }[] } };
+    assert.deepEqual(book.lines.map(({ itemId }) => itemId), unpriced.items.map(({ itemId }) => itemId));
+    assert.deepEqual(book.lines.find(({ itemId }) => itemId === 'truss')?.group?.children.map(({ lineId }) => lineId), ['truss-line', 'hanger-line']);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test('inclusive totals and item ticks are derived from the same draft as estimate.read', () => {

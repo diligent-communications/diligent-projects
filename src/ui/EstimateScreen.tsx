@@ -1,4 +1,4 @@
-import { useContext, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useContext, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import type { DrawBook } from '../draws/model.ts';
 import { starterTemplate as template } from '../estimate/templates';
 import {
@@ -25,13 +25,14 @@ import { CellInput, CellMessage, RowEndButton, SheetKeysContext } from '../grid/
 import { keyAction } from '../grid/keys';
 import { openRowsStore } from '../grid/open-rows';
 import { RowToggle } from '../grid/RowToggle';
+import { SheetChoice, SheetChoices, SheetCount, SheetFilter } from '../grid/SheetBar';
 import { SheetGrid, useNarrowScreen, type SheetRow } from '../grid/SheetGrid';
 import { HelperPane } from '../shell/HelperPane';
 import { removeStatusItem, setStatusItem } from '../shell/status';
 import { maxProposalTextLength, proposalContent, ProposalInputError, setProposalPlans, setProposalScheduleTemplate } from '../estimate/proposal';
 import { findScheduleTemplate, scheduleTemplates } from '../schedule/templates';
 import type { JobDocument } from '../jobs/revision';
-import { editProposalRow, estimateAddKey, estimateColumns, estimateNarrow, estimatePhoneColumns, estimatePhoneValue, estimateSheetRows, keepPendingItems, lineIdOfKey, lineKey, type EstimateSheetRow, type ProposalField, type ProposalSheetRow } from './estimate-sheet';
+import { chooseEstimateSort, contractOrder, editProposalRow, estimateAddKey, estimateColumns, estimateNarrow, estimatePhoneColumns, estimatePhoneValue, estimateSheetRows, estimateShowOptions, estimateSortOptions, keepPendingItems, lineIdOfKey, lineKey, type EstimateSheetRow, type EstimateShow, type EstimateSort, type ProposalField, type ProposalSheetRow } from './estimate-sheet';
 import { ProposalPane, ProposalPlans } from './ProposalPane';
 
 function money(cents: number | null, status?: string) {
@@ -41,13 +42,14 @@ function money(cents: number | null, status?: string) {
 }
 
 /** The Helper column's one word, and the pane's: Calculated, or Manual cost in the red tone. */
-function HelperWord({ overridden, manualLabel = 'Manual cost' }: { overridden: boolean; manualLabel?: string }) {
-  return overridden ? <span className="status-word tone-red">{manualLabel}</span> : <span className="helper-word">Calculated</span>;
+function HelperWord({ overridden, manualLabel = 'Manual cost', quiet = false }: { overridden: boolean; manualLabel?: string; quiet?: boolean }) {
+  return overridden ? <span className="status-word tone-red">{manualLabel}</span> : <span className={quiet ? "visually-hidden" : "helper-word"}>Calculated</span>;
 }
 
-export function EstimateHeaderFacts({ draft, locked, onChange }: {
+export function EstimateHeaderFacts({ draft, locked, previouslyAccepted = false, onChange }: {
   draft: EstimateDraft;
   locked: boolean;
+  previouslyAccepted?: boolean;
   onChange: (recipe: (draft: EstimateDraft) => EstimateDraft) => void;
 }) {
   const { defaultMarkupBps, taxRateBps, items } = readEstimateDraft(draft);
@@ -67,6 +69,8 @@ export function EstimateHeaderFacts({ draft, locked, onChange }: {
     <EstimatePercentFact label={taxRateBps === null ? 'Tax rate not set' : `Tax ${formatMarkup(taxRateBps)}`}
       inputLabel="Tax rate" bps={taxRateBps} locked={locked}
       saveValue={(value) => onChange((current) => applyEstimateEdit(current, { kind: 'taxRate', value }))} />
+    {locked ? <a href="#/settings/estimates">Accepted, locked</a>
+      : previouslyAccepted ? <span>Unlocked</span> : null}
     <span className="estimate-item-count">{items.length} {items.length === 1 ? 'item' : 'items'}</span>
     <span className="estimate-head-figures head-figure" role="group" aria-label={incompleteCount ? 'Partial estimate amounts' : 'Estimate amounts'}>
       {figures.map(([label, cents]) => <span key={label}>{label} <strong className="money">{formatCents(cents)}</strong></span>)}
@@ -127,6 +131,7 @@ function EstimateTaxTick({ row, label, checked, locked, toggle, item = false }: 
   const tick = <input type="checkbox" className="estimate-tax-tick" aria-label={label} data-cell-input={row ? '' : undefined}
     ref={(box) => { if (box) box.indeterminate = checked === 'mixed'; }}
     checked={checked === true} disabled={locked} onChange={toggle} onKeyDown={onKeyDown} />;
+  if (locked) return <span aria-label={label}>{checked === 'mixed' ? 'Mixed' : checked ? 'Yes' : 'No'}</span>;
   return item ? <span className="estimate-tax-item">
     {tick}
     <span aria-hidden="true">{checked === 'mixed' ? 'Some' : checked ? '✓' : ''}</span>
@@ -136,6 +141,27 @@ function EstimateTaxTick({ row, label, checked, locked, toggle, item = false }: 
 type EditableRow = Extract<EstimateSheetRow, { kind: 'category' | 'item' | 'line' }>;
 type EditColumn = 'code' | 'item' | 'unit' | 'unitCost' | 'markup';
 type AddRow = Extract<EstimateSheetRow, { kind: 'add' }>;
+
+function EstimateSortMenu({ sort, onChange }: { sort: EstimateSort; onChange: (sort: EstimateSort) => void }) {
+  const id = useId();
+  const menu = useRef<HTMLDivElement>(null);
+  return <>
+    <button type="button" className="button sheet-sort" popoverTarget={id}>
+      Sort: {sort.by}
+      {sort.by !== 'Contract order' ? <>
+        <span aria-hidden="true">{sort.direction === 'ascending' ? '↑' : '↓'}</span>
+        <span className="visually-hidden">, {sort.direction}</span>
+      </> : null}
+    </button>
+    <div id={id} ref={menu} popover="auto" className="sheet-choices-menu sheet-sort-menu" role="group" aria-label="Sort estimate items">
+      {estimateSortOptions.map((by) => <button key={by} type="button" className="button button-plain"
+        aria-pressed={sort.by === by} onClick={() => {
+          onChange(chooseEstimateSort(sort, by));
+          menu.current?.hidePopover();
+        }}>{by}</button>)}
+    </div>
+  </>;
+}
 
 export function EstimateScreen({
   draft,
@@ -161,7 +187,14 @@ export function EstimateScreen({
   const [openedId, setOpenedId] = useState<string | null>(null);
   // Escape closed the pane on this line; it opens again when another line takes focus.
   const [dismissedId, setDismissedId] = useState<string | null>(null);
+  const [filter, setFilter] = useState('');
+  const [sort, setSort] = useState<EstimateSort>(contractOrder);
+  const [show, setShow] = useState<EstimateShow>('All');
+  const narrowed = Boolean(filter.trim()) || show !== 'All';
+  const sorted = sort.by !== 'Contract order';
   const [addPicker, setAddPicker] = useState(false);
+  const [activeAdd, setActiveAdd] = useState<string | null>(null);
+  const addButton = useRef<HTMLButtonElement>(null);
   const [categoryEditor, setCategoryEditor] = useState<string | null>(null);
   const [menu, setMenu] = useState<{ key: string; place: 'sheet' | 'pane'; step: 'actions' | 'destination' | 'remove'; error?: string } | null>(null);
   const [focusRequest, setFocusRequest] = useState<{ key: string; column?: string; scroll?: boolean; pane?: boolean } | null>(null);
@@ -330,7 +363,9 @@ export function EstimateScreen({
   }
 
   const proposal = proposalContent(draft);
-  const sheet = useMemo(() => estimateSheetRows(rows, structured, { open: expandedItems, locked: amountLocked }), [rows, structured, expandedItems, amountLocked]);
+  const sheet = useMemo(() => estimateSheetRows(rows, structured, { open: expandedItems, locked: amountLocked, filter, sort, show, activeAdd }),
+    [rows, structured, expandedItems, amountLocked, filter, sort, show, activeAdd]);
+  const shownItems = sheet.filter((row) => row.kind === 'item').length;
 
   function saveEdit(edit: EstimateEdit) {
     onChange((current) => applyEstimateEdit(current, edit));
@@ -375,11 +410,12 @@ export function EstimateScreen({
     return error ? <CellMessage key={key} onRevert={() => setField(key)}>{error}</CellMessage> : null;
   }
 
-  function editField(row: EditableRow, column: EditColumn, label: string, saved: string, fallback?: string) {
+  function editField(row: EditableRow, column: EditColumn, label: string, saved: string, fallback?: string, wrapName = false) {
     const key = fieldKey(row.key, column);
     const field = pending.sheetFields?.[key];
     const decimal = column === 'unitCost' || column === 'markup';
-    return <span className="estimate-edit-field">
+    return <span className={`estimate-edit-field${wrapName ? ' estimate-helper-name' : ''}`}>
+      {wrapName ? <span className="estimate-helper-name-text" aria-hidden="true">{field?.text ?? saved}</span> : null}
       <CellInput row={row.key} column={column} label={label} text={field?.text ?? saved} saved={saved}
         inputMode={decimal ? 'decimal' : 'text'} state={field?.error ? 'refused' : field ? 'pending' : 'saved'}
         onText={(text) => setField(key, text === saved ? undefined : { text })}
@@ -442,6 +478,13 @@ export function EstimateScreen({
       }
       setField(nameKey);
       setField(codeKey);
+      if (row.key === activeAdd) {
+        setActiveAdd(null);
+        if (narrowed) {
+          setFocusRequest(null);
+          addButton.current?.focus();
+        }
+      }
     } catch (error) {
       setField(nameKey, { text: name, error: estimateEditMessage(error) });
     }
@@ -458,7 +501,16 @@ export function EstimateScreen({
         onChange={(event) => setField(key, event.target.value ? { text: event.target.value } : undefined)}
         onKeyDown={(event) => {
           if (event.key === 'Enter' && !event.repeat) { event.preventDefault(); addEntry(row); }
-          if (event.key === 'Escape') { event.preventDefault(); setField(key); }
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            setField(key);
+            if (row.key === activeAdd) {
+              event.stopPropagation();
+              setActiveAdd(null);
+              setFocusRequest(null);
+              addButton.current?.focus();
+            }
+          }
         }} />;
     }
     return {
@@ -500,6 +552,7 @@ export function EstimateScreen({
   }
 
   function moveRow(row: EditableRow, before: string | null, parent?: string) {
+    if (row.kind === 'item' && sorted) return;
     const id = rowId(row);
     try {
       if (row.kind === 'category') saveEdit({ kind: 'moveCategory', id, before });
@@ -552,6 +605,7 @@ export function EstimateScreen({
     if (amountLocked || menu?.key !== row.key || menu.place !== place) return null;
     const up = relativePosition(row, -1);
     const down = relativePosition(row, 1);
+    const moveBlocked = row.kind === 'item' && sorted;
     const removable = row.kind !== 'category' || row.empty;
     const destinations = row.kind === 'category' ? structured.categories
       .filter(({ categoryId }) => categoryId !== row.categoryId)
@@ -575,14 +629,14 @@ export function EstimateScreen({
         {button('Remove', () => removeRow(row))}
         {button('Cancel', () => setMenu({ ...menu, step: 'actions' }))}
       </> : menu.step === 'destination' ? <>
-        {destinations.map(({ id, name }) => <button key={id} type="button" className="button" onClick={() =>
+        {destinations.map(({ id, name }) => <button key={id} type="button" className="button" disabled={moveBlocked} onClick={() =>
           row.kind === 'category' ? moveRow(row, id) : moveRow(row, null, id)}>{name}</button>)}
         {row.kind === 'category' ? button('End', () => moveRow(row, null), down === undefined) : null}
         {button('Back', () => setMenu({ ...menu, step: 'actions' }))}
       </> : <>
-        {button('Move up', () => { if (up !== undefined) moveRow(row, up); }, up === undefined)}
-        {button('Move down', () => { if (down !== undefined) moveRow(row, down); }, down === undefined)}
-        {button('Move to…', () => setMenu({ ...menu, step: 'destination' }), !destinations.length)}
+        {button('Move up', () => { if (up !== undefined) moveRow(row, up); }, moveBlocked || up === undefined)}
+        {button('Move down', () => { if (down !== undefined) moveRow(row, down); }, moveBlocked || down === undefined)}
+        {button('Move to…', () => setMenu({ ...menu, step: 'destination' }), moveBlocked || !destinations.length)}
         {removable ? button('Remove…', () => setMenu({ ...menu, step: 'remove' })) : null}
       </>}
       {menu.error ? <span className="field-error" role="alert">{menu.error}</span> : null}
@@ -614,13 +668,17 @@ export function EstimateScreen({
   function addLineFor(itemId: string) {
     openItem(itemId, true);
     if (narrow) setOpenedId(null);
-    setFocusRequest({ key: estimateAddKey('line', itemId), column: 'item', scroll: true });
+    const key = estimateAddKey('line', itemId);
+    if (narrowed) setActiveAdd(key);
+    setFocusRequest({ key, column: 'item', scroll: true });
   }
 
   function addItemIn(categoryId: string) {
     setAddPicker(false);
     if (narrow) setOpenedId(null);
-    setFocusRequest({ key: estimateAddKey('item', categoryId), column: 'item', scroll: true });
+    const key = estimateAddKey('item', categoryId);
+    if (narrowed) setActiveAdd(key);
+    setFocusRequest({ key, column: 'item', scroll: true });
   }
 
   function moveByKey(event: KeyboardEvent<HTMLElement>) {
@@ -812,7 +870,7 @@ export function EstimateScreen({
       const code = row.code && <span className="estimate-code">{row.code}</span>;
       const total = row.pricePending && row.totalCents === null ? <span className="status-text tone-yellow">Price pending</span> : money(row.totalCents);
       const partial = row.pricePending && row.totalCents !== null;
-      const status = <span className={row.manualCount ? 'status-text tone-red' : 'helper-word'}>{partial ? 'Partial' : row.helperLabel}</span>;
+      const status = <span className={row.manualCount ? 'status-text tone-red' : !partial && row.helperLabel === 'Calculated' ? 'visually-hidden' : 'helper-word'}>{partial ? 'Partial' : row.helperLabel}</span>;
       const nameField = editField(row, 'item', `${row.name} name`, row.name);
       const messages = [fieldMessage(row.key, 'code'), fieldMessage(row.key, 'item'), fieldMessage(row.key, 'tax'), rowActions(row, 'sheet')];
       return {
@@ -823,7 +881,7 @@ export function EstimateScreen({
           code: <div className="cell cell-text estimate-code">{amountLocked ? code : editField(row, 'code', `${row.name} code`, row.code)}</div>,
           item: <div className="cell cell-main">
             <div className="estimate-item-label">
-              <RowToggle name={row.name} expanded={row.expanded} onToggle={(expanded) => openItem(itemId, expanded)} />
+              <RowToggle name={row.name} expanded={row.expanded} fixedOpen={row.forcedOpen} onToggle={(expanded) => openItem(itemId, expanded)} />
               {narrow ? <button type="button" className="row-title row-open" data-estimate-row-focus="" onClick={() => openPane(row)}>{row.name}</button>
                 : nameField}
               {row.grouped ? <span className="helper-word estimate-grouped-word">Grouped</span> : null}
@@ -919,8 +977,8 @@ export function EstimateScreen({
         helper: (
           <div className="cell estimate-menu-cell">
             {manualMessage
-              ? <span className="cell-flag" data-cell-state={manualError ? 'refused' : 'pending'}><HelperWord overridden={row.overridden} manualLabel="Manual" /></span>
-              : <HelperWord overridden={row.overridden} manualLabel="Manual" />}
+              ? <span className="cell-flag" data-cell-state={manualError ? 'refused' : 'pending'}><HelperWord overridden={row.overridden} manualLabel="Manual" quiet /></span>
+              : <HelperWord overridden={row.overridden} manualLabel="Manual" quiet />}
             {menuButton(row, 'sheet')}
           </div>
         ),
@@ -949,7 +1007,7 @@ export function EstimateScreen({
 
   function paneField(row: EditableRow, column: EditColumn, label: string, saved: string, fallback?: string) {
     return <div>
-      <label className="helper-field">{label}{editField(row, column, `${rowName(row)} ${label.toLowerCase()}`, saved, fallback)}</label>
+      <label className="helper-field">{label}{editField(row, column, `${rowName(row)} ${label.toLowerCase()}`, saved, fallback, column === 'item')}</label>
       {fieldMessage(row.key, column)}
     </div>;
   }
@@ -965,17 +1023,24 @@ export function EstimateScreen({
         rowNoun="lines"
         empty="This estimate has no lines."
         toolbarActions={<>
+          <SheetFilter label="Filter items" value={filter} onChange={setFilter} />
+          <SheetChoices narrow={narrow}>
+            <EstimateSortMenu sort={sort} onChange={setSort} />
+            <SheetChoice label="Show" value={show} options={estimateShowOptions} onChange={setShow} />
+          </SheetChoices>
+          <SheetCount shown={shownItems} total={structured.items.length} noun="items" />
           <button type="button" className="button" onClick={() => setExpandedItems(itemIds)}>Open all</button>
           <button type="button" className="button" onClick={() => setExpandedItems(new Set())}>Close all</button>
           {!amountLocked ? <div className="estimate-add-picker" onKeyDown={(event) => {
             if (event.key === 'Escape') { event.preventDefault(); setAddPicker(false); }
           }}>
-            <button type="button" className="button" aria-expanded={addPicker} disabled={!structured.categories.length}
+            <button ref={addButton} type="button" className="button" aria-expanded={addPicker} disabled={!structured.categories.length}
               onClick={() => setAddPicker(!addPicker)}>Add item</button>
             {addPicker ? <div className="estimate-category-picker" role="group" aria-label="Choose a category">
               {structured.categories.map(({ categoryId, name }) => <button key={categoryId} className="button" type="button" onClick={() => addItemIn(categoryId)}>{name}</button>)}
             </div> : null}
           </div> : null}
+          {sorted ? <span className="sheet-bar-status" role="status">Sorted by {sort.by}. Choose Contract order to move items.</span> : null}
         </>}
         onFocusRow={(key) => {
           const id = key ? lineIdOfKey(key) ?? key : null;
@@ -995,7 +1060,7 @@ export function EstimateScreen({
         open={Boolean(paneLine || paneItem || paneCategory || paneProposal)}
         rowKey={paneLine?.key ?? paneItem?.key}
         firstFigure={paneLine ? 'unitCost' : 'cost'}
-        title={paneLine?.line.name ?? paneItem?.name ?? paneCategory?.name ?? (paneProposal?.kind === 'proposal-row' ? paneProposal.row.text : 'Plans')}
+        title={<span className="estimate-helper-title">{paneLine ? 'Line' : paneItem ? 'Item' : paneCategory ? 'Category' : paneProposal?.kind === 'proposal-row' ? paneProposal.row.text : 'Plans'}</span>}
         onClose={() => {
           setDismissedId(paneId);
           setOpenedId(null);

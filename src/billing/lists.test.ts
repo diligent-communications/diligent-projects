@@ -166,6 +166,7 @@ test('Documents rows show unloaded, loaded and sample summaries without wording 
   const plate = { ...facts, filledSlots: [] };
   const loaded = { ...plate, loaded: true, loadedAt: '2026-11-30T16:00:00Z', sample: false };
   assert.equal(wordingSummary(plate), 'Not loaded. This document cannot be printed yet.');
+  assert.equal(wordingSummary(plate, true), 'Not loaded.');
   assert.equal(wordingSummary(loaded), 'Loaded 11/30/2026.');
   assert.equal(wordingSummary({ ...loaded, sample: true }), 'Sample wording. Cannot be issued.');
   assert.equal(wordingSummary({ ...facts, rowCount: 0 }), 'Not loaded.');
@@ -174,10 +175,11 @@ test('Documents rows show unloaded, loaded and sample summaries without wording 
   const html = renderToStaticMarkup(createElement(DocumentsRows, { initial: {
     revision: 1, waiverOnEveryDraw: true, papers: {
       'waiver.conditional_progress': loaded, 'waiver.conditional_final': plate,
-      'waiver.unconditional_progress': { ...loaded, sample: true }, 'contract.terms': plate,
+      'waiver.unconditional_progress': { ...loaded, sample: true }, 'contract.terms': plate, 'draw.authorization': plate,
     }, lists: { 'proposal.exclusions': { ...facts, rowCount: 0 } },
   }, reload: () => undefined, render: (rows) => Object.values(rows) }));
   assert.match(html, /aria-label="View Contract terms"[^>]*>View<\/button>/);
+  assert.match(html, /Draw authorization.*Not loaded\.<\/[^>]+>.*aria-label="View Draw authorization"/);
   assert.match(html, /aria-label="View Standard exclusions"[^>]*>View<\/button>/);
   assert.match(html, /role="switch"[^>]*checked/);
   assert.match(html, />Load…<\/button>/);

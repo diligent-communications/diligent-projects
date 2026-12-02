@@ -1,0 +1,102 @@
+import type { Business } from '../billing/model.ts';
+import { DrawsError, formatMoney } from '../draws/model.ts';
+import { sha256Hex, type DrawPacketView } from '../draws/packet.ts';
+import type { FixedTableColumn, PaperDescription, PaperIdentity, PaperLogo, PaperText } from './paper.ts';
+
+const layout = { name: 'draw-packet', version: 1 } as const;
+const columns: FixedTableColumn[] = [
+  { heading: 'SCOPE OF WORK', width: 226, kind: 'text' },
+  ...['CONTRACT', 'PREVIOUS', 'THIS DRAW', 'REMAINING', 'PROJECTED', 'VARIANCE'].map((heading) => ({
+    heading, width: 55, kind: 'money' as const, bold: heading === 'THIS DRAW',
+  })),
+];
+const dateFormat = new Intl.DateTimeFormat('en-US', { dateStyle: 'long', timeZone: 'UTC' });
+
+export function drawPaper(packet: DrawPacketView, business: Business, logo?: PaperLogo): PaperDescription {
+  if (packet.schema !== 'draw-packet/v2' || !packet.paper) {
+    if (!packet.issueDate) throw new DrawsError('estimate_tax_inclusive_required');
+    throw new Error('This Draw has no PDF layout.');
+  }
+  const { cover, sections, totals, authorization } = packet.paper;
+  const draft = !packet.issueDate;
+  const drawName = `${draft ? 'DRAFT ' : ''}${packet.final ? 'Final ' : ''}Draw ${packet.drawNumber}`;
+  const date = draft ? 'Not issued' : dateFormat.format(new Date(`${packet.issueDate}T00:00:00Z`));
+  const billed = sections.flatMap(({ rows }) => rows.filter(({ values }) => values[2] !== 0));
+  const omitted = cover.rowCount - 8;
+  const percent = cover.billedTenths == null ? null : (cover.billedTenths / 10).toFixed(1);
+  const footer = { left: business.name, center: `${packet.jobLabel}  •  ${drawName}` };
+  const signer = business.signerName.trim();
+  const overview = packet.paper.overview?.trim().slice(0, 1000).replace(/\s+/g, ' ');
+
+  return {
+    layout, page: { size: 'letter', direction: 'upright' },
+    letterhead: {
+      name: business.name, address: business.address, website: business.website, email: business.email, phone: '',
+      ...(logo ? { logo: { mediaType: logo.mediaType, width: logo.width, height: logo.height, bytesBase64: logo.bytesBase64 } } : {}),
+    },
+    title: drawName, shortName: drawName, subject: packet.jobLabel,
+    ...(authorization?.sample ? { mark: 'SAMPLE' } : {}),
+    blocks: [],
+    sections: [
+      {
+        kind: 'page',
+        header: {
+          label: 'PAYMENT APPLICATION', title: drawName,
+          detail: draft ? { text: 'DRAFT NOT FOR SIGNATURE', face: 'bold' } : { text: 'Progress billing', face: 'plain' },
+        },
+        footer: { ...footer, ...(draft ? {} : { right: 'Customer signs by hand' }) },
+        blocks: [
+          { kind: 'facing-values',
+            left: { label: 'PROJECT', value: packet.jobLabel, detail: draft ? date : `Submitted ${date}` },
+            right: { label: 'This Draw', value: formatMoney(cover.currentCents), detail: `${cover.rowCount} billed line ${cover.rowCount === 1 ? 'item' : 'items'}` },
+          },
+          { kind: 'metric-boxes', entries: [
+            { label: 'Approved contract', value: formatMoney(cover.approvedCents) },
+            { label: 'Previously billed', value: formatMoney(cover.previousCents) },
+            { label: 'Balance after this draw', value: formatMoney(cover.balanceCents) },
+          ] },
+          { kind: 'progress', portion: cover.billedTenths == null ? null : cover.billedTenths / 1000,
+            detail: `${percent == null ? '' : `${percent}% billed through ${drawName}  •  `}${formatMoney(cover.billedCents)} total billed`,
+          },
+          { kind: 'work-list', heading: 'Work included in this draw',
+            entries: billed.slice(0, 8).map((row) => ({ name: row.name, amount: formatMoney(row.values[2]), detail: row.coverDetail })),
+            note: omitted > 0 ? `+${omitted} additional billed ${omitted === 1 ? 'line' : 'lines'} shown in the Schedule of Values`
+              : billed.length === 0 ? 'No line-item charges entered' : undefined,
+          },
+          ...(!draft ? [{
+            kind: 'authorization' as const, heading: 'Authorization', body: authorization?.body,
+            lines: [
+              { label: 'Customer signature / printed name' },
+              { label: 'Contractor signature / printed name', ...(signer ? { name: signer, date } : {}) },
+            ],
+          }] : []),
+        ],
+      },
+      {
+        kind: 'table-pages',
+        header: { title: 'Schedule of Values', detail: { text: [packet.jobLabel, drawName, date].join('  •  '), face: 'plain' } },
+        footer: { ...footer, right: 'Schedule of Values' },
+        intro: overview ? { heading: 'Project overview', body: overview } : undefined,
+        columns,
+        groups: sections.map(({ band, rows }) => ({
+          band,
+          rows: rows.map(({ scope, values, note, orderLabel }) => {
+            const detail: PaperText[] = [];
+            if (orderLabel) detail.push({ text: orderLabel, face: 'bold' });
+            if (note && values[2] !== 0) detail.push({ text: note, face: 'italic' });
+            return { cells: [scope, ...values], shaded: values[2] !== 0, detail };
+          }),
+        })),
+        totals: { cells: ['Contract totals', ...totals], size: 8 },
+      },
+    ],
+  };
+}
+
+export function drawPaperIdentity(paper: PaperDescription): PaperIdentity {
+  return { creationDate: '2000-01-01T00:00:00Z', id: sha256Hex(JSON.stringify(paper)).slice(0, 32).toUpperCase() };
+}
+
+export function drawPaperFileName(drawNumber: number): string {
+  return `draw-${drawNumber}-packet.pdf`;
+}

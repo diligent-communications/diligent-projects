@@ -28,11 +28,12 @@ function legacyPacketContent(packet: DrawPacketSnapshot) {
   assert.equal(packet.schema, 'draw-packet/v2');
   const { digest: _digest, changeOrders: _changeOrders, charges: _charges, schema: _schema,
     pricing: _pricing, costPlus: _costPlus, costs: _costs, invoiceCharges: _invoiceCharges, invoiceLines: _invoiceLines,
-    amountsIncludeTax: _amountsIncludeTax, totals, groups, ...content } = packet;
+    amountsIncludeTax: _amountsIncludeTax, paper: _paper, contingency, totals, groups, ...content } = packet;
+  const { priorRows: _priorRows, ...legacyContingency } = contingency;
   const { costPlus: _costPlusTotals, taxableCents: _taxableCents, priorBilledCents, billedToDateCents, balanceCents, ...beforeTaxFields } = totals;
   const legacyTotals = { ...beforeTaxFields, priorBilledBeforeTaxCents: priorBilledCents, billedToDateBeforeTaxCents: billedToDateCents, balanceBeforeTaxCents: balanceCents };
   const legacyGroups = groups.map((group) => ({ ...group, lines: group.lines.map(({ pricing: _pricing, taxable: _taxable, ...line }) => line) }));
-  return { schema: 'draw-packet/v1' as const, ...content, totals: legacyTotals, groups: legacyGroups };
+  return { schema: 'draw-packet/v1' as const, ...content, contingency: legacyContingency, totals: legacyTotals, groups: legacyGroups };
 }
 
 function run(book: DrawBook, ...commands: (DrawCommand | { acceptedTaxRate: number })[]): DrawBook {
@@ -569,7 +570,7 @@ test('an issued packet freezes the local business issue date, so a US-evening Dr
   const here = dirname(fileURLToPath(import.meta.url));
   const screen = readFileSync(join(here, 'DrawsScreen.tsx'), 'utf8') + readFileSync(join(here, 'DrawPacket.tsx'), 'utf8') + readFileSync(join(here, 'DrawSummary.tsx'), 'utf8') + readFileSync(join(here, 'PacketView.tsx'), 'utf8');
   assert.match(screen, /\{ type: 'issue_draw', drawId: draw\.drawId, issueDate: localBusinessDate\(new Date\(\)\) \}/);
-  assert.match(screen, /Issued \{draw\.issue\?\.snapshot\.issueDate\}/);
+  assert.match(screen, /Issued \{displayDate\(draw\.issue\?\.snapshot\.issueDate\)\}/);
   assert.match(screen, /\{packetIssueDateText\(packet\)\}/);
   assert.doesNotMatch(screen, /issuedAt\.slice\(0, 10\)/);
 });

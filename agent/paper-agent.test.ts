@@ -11,6 +11,8 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { authorization, workedDrawPaper } from '../checks/draw-paper-fixture.ts';
+import { drawsStoreFor } from '../server/draws-store.ts';
 import { createJobStore } from '../server/job-store.ts';
 import { handleApi } from '../server/local-api.ts';
 import { httpStatus, runOperation, type OperationAnswer } from '../server/operations.ts';
@@ -81,4 +83,79 @@ test('paper.letterhead is an input-free read with byte-identical CLI and MCP dow
   await assert.rejects(run(process.execPath, [...args, '--out', path], { cwd: root }), /refuses to overwrite/);
   assert.deepEqual(await readFile(path), bytes);
   assert.deepEqual((await readdir(directory)).filter((item) => item !== 'sample.pdf'), before);
+});
+
+test('paper.draw exports the saved draft through HTTP, CLI and MCP and refuses the issued Draw', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'projects-draw-paper-agent-'));
+  const store = createJobStore(directory);
+  const actor = { kind: 'agent' } as const;
+  const now = () => '2041-04-07T12:00:00.000Z';
+  const call = (name: string, input: Record<string, unknown>) => runOperation(store, name, input, actor, now);
+  const { progress } = workedDrawPaper();
+  const jobId = progress.jobId;
+  const draws = drawsStoreFor(store);
+  draws.create(jobId, { requestId: 'seed', contentHash: 'seed', meta: { actor, operation: 'seed', at: now() } },
+    () => ({ book: progress, data: null }));
+  const inputs = { jobId, drawId: 'second' };
+  assert.equal(httpStatus(call('paper.draw', { ...inputs, drawId: 'missing' })), 404);
+  const refused = call('paper.draw', { ...inputs, drawId: 'first' });
+  assert.equal(httpStatus(refused), 404);
+  assert.ok(!refused.ok && refused.error.code === 'paper_not_kept');
+  const oldJob = 'synthetic-old-draft';
+  draws.create(oldJob, { requestId: 'seed-old', contentHash: 'seed-old', meta: { actor, operation: 'seed', at: now() } },
+    () => ({ book: { ...progress, jobId: oldJob, amountsIncludeTax: undefined }, data: null }));
+  const legacyDraft = call('paper.draw', { ...inputs, jobId: oldJob });
+  assert.equal(httpStatus(legacyDraft), 422);
+  assert.ok(!legacyDraft.ok && legacyDraft.error.code === 'estimate_tax_inclusive_required');
+  const pack = (sample: boolean) => ({
+    schema: 'wording-pack/v1', source: 'Synthetic selection', sample,
+    papers: { 'draw.authorization': { body: authorization.body } },
+  });
+  result(call('documents.load_wording', { baseRevision: 1, requestId: 'sample-authorization', pack: pack(true) }));
+  const issue = { ...inputs, baseRevision: 1, requestId: 'issue-second', issueDate: '2041-04-07' };
+  const sampleIssue = call('draws.issue_draw', issue);
+  assert.ok(!sampleIssue.ok && sampleIssue.error.code === 'wording_is_sample');
+  assert.equal(draws.read(jobId)?.revision, 1);
+
+  const server = createServer((request, response) => {
+    void handleApi(store, request, response).catch((error: Error) => response.writeHead(500).end(error.message));
+  });
+  const client = new Client({ name: 'draw-paper-test', version: '0.0.0' });
+  server.listen(0, '127.0.0.1');
+  t.after(async () => {
+    await client.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(directory, { recursive: true, force: true });
+  });
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const api = `http://127.0.0.1:${address.port}`;
+  const http = await fetch(`${api}/api/operations/paper.draw`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ input: inputs, actor }),
+  });
+  assert.equal(http.status, 200);
+  const file = result<PaperFile>(await http.json() as OperationAnswer);
+  assert.deepEqual(file.layout, { name: 'draw-packet', version: 1 });
+  assert.match(Buffer.from(file.bytesBase64, 'base64').toString('latin1'), /\(SAMPLE\) Tj/);
+  const path = join(directory, 'draw.pdf');
+  const cli = await run(process.execPath,
+    ['--experimental-strip-types', 'agent/projects.ts', 'paper.draw', '--api', api, '--jobId', jobId, '--drawId', 'second', '--out', path],
+    { cwd: root });
+  assert.equal(result<PaperFile>(JSON.parse(cli.stdout)).sha256, file.sha256);
+  assert.equal(hash(await readFile(path)), file.sha256);
+  await client.connect(new StdioClientTransport({
+    command: process.execPath, cwd: root, stderr: 'pipe', args: ['--experimental-strip-types', 'agent/mcp-server.ts', '--api', api],
+  }));
+  const mcp = await client.callTool({ name: 'paper_draw', arguments: inputs });
+  assert.equal(mcp.isError, false);
+  assert.deepEqual(result<PaperFile>(mcp.structuredContent as OperationAnswer), file);
+
+  result(call('documents.load_wording', { baseRevision: 2, requestId: 'approved-authorization', pack: pack(false) }));
+  result(call('draws.issue_draw', issue));
+  const snapshot = draws.read(jobId)?.book.draws.find((draw) => draw.drawId === 'second')?.issue?.snapshot;
+  assert.ok(snapshot?.schema === 'draw-packet/v2');
+  assert.deepEqual(snapshot.paper?.authorization, authorization);
+  const after = call('paper.draw', inputs);
+  assert.ok(!after.ok && after.error.code === 'paper_not_kept');
 });

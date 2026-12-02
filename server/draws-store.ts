@@ -112,7 +112,13 @@ export function isDrawsStorageId(value: unknown): value is string {
 }
 
 function restoreRecord(record: DrawsRecord): DrawsRecord {
-  return { ...record, journal: ownTable(record.journal), snapshots: ownTable(record.snapshots) };
+  const snapshots = ownTable(record.snapshots);
+  const pool = record.book.contingency;
+  if (pool.fundedCents == null && !pool.hadFunding &&
+      Object.values(snapshots).some((book) => book.contingency.fundedCents != null)) {
+    pool.hadFunding = true;
+  }
+  return { ...record, journal: ownTable(record.journal), snapshots };
 }
 
 export function createDrawsStore(directory: string): DrawsStore {

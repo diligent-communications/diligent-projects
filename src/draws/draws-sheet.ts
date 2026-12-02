@@ -11,21 +11,23 @@ import { lineFinish, sheetContingencyCharges, sheetDrawNumber, wholeJobFigures, 
 
 export const drawColumnKey = (drawId: string) => `draw:${drawId}`;
 
-/** Until issue assigns a number, label drafts in sheet order around the issued and reopened numbers. */
-export function drawNumbers(draws: readonly Draw[]) {
-  const reserved = new Set(draws.map(sheetDrawNumber));
-  let next = 1;
-  return new Map(draws.map((draw) => {
-    const saved = sheetDrawNumber(draw);
-    if (saved !== undefined) return [draw.drawId, saved];
-    while (reserved.has(next)) next++;
-    return [draw.drawId, next++];
-  }));
+export function pendingDrawNumber(draws: readonly Draw[]): number {
+  return draws.filter((draw) => draw.status === 'issued' && draw.issue).length + 1;
 }
 
-export function drawPickerLabel(draw: Draw, number: number, invoice?: DrawInvoiceFact): string {
+/** Only the first draft in sheet order claims the next visible number. */
+export function drawNumbers(draws: readonly Draw[]) {
+  const firstDraft = draws.find((draw) => draw.status === 'draft');
+  const next = pendingDrawNumber(draws);
+  return new Map(draws.map((draw) => [draw.drawId,
+    draw.status === 'issued' ? sheetDrawNumber(draw) : draw === firstDraft ? next : undefined,
+  ]));
+}
+
+export function drawPickerLabel(draw: Draw, number: number | undefined, invoice?: DrawInvoiceFact, after?: number): string {
   const status = draw.status === 'draft' ? 'draft' : invoice?.status === 'void' ? 'void' : 'issued';
-  return `Draw ${number}, ${status}`;
+  const final = drawKindLabel(draw) === 'Final Draw' ? ', Final' : '';
+  return number === undefined ? `Draft after Draw ${after}${final}` : `Draw ${number}, ${status}${final}`;
 }
 
 const moneyColumn = (key: string, title: string, width = 100): SheetColumn =>
@@ -40,16 +42,17 @@ export function drawColumns(draws: readonly Draw[], selected: Draw | null, costP
     const number = sheetDrawNumber(draw);
     const invoice = ownValue(invoices, draw.drawId);
     const invoiceNumber = invoice?.number ?? draw.issue?.invoiceNumber;
+    const shownNumber = numbers.get(draw.drawId);
     const state = draw.status === 'draft' ? 'Draft' : invoice?.status === 'void' ? 'Void' : 'Issued';
     const subtitle = [
       ...(drawKindLabel(draw) === 'Final Draw' ? ['Final'] : []),
-      state,
+      shownNumber === undefined ? `after Draw ${pendingDrawNumber(draws)}` : state,
       ...(invoiceNumber && draw.issue ? [invoiceNumber] : []),
     ].join(' · ');
     const tone = draw.drawId === selected?.drawId ? ' is-selected-draw'
       : number !== undefined && selectedNumber !== undefined && number > selectedNumber ? ' is-later-draw' : '';
     return {
-      ...moneyColumn(drawColumnKey(draw.drawId), `Draw ${numbers.get(draw.drawId)}`, draw.drawId === selected?.drawId && draw.status === 'draft' ? 112 : 100),
+      ...moneyColumn(drawColumnKey(draw.drawId), shownNumber === undefined ? 'Draft' : `Draw ${shownNumber}`, draw.drawId === selected?.drawId && draw.status === 'draft' ? 112 : 100),
       subtitle,
       className: `draw-amount-column${tone}`,
     };
@@ -106,6 +109,11 @@ export type DrawSheetRow =
   | { kind: 'contingency'; key: string; className: 'draws-contingency-row'; drawId: string; row: ContingencyRow; lineLabel: string | null; indented?: boolean }
   | { kind: 'add'; key: 'contingency-add'; className: 'draws-contingency-add' };
 
+type AttributableRow = Extract<DrawSheetRow, { kind: 'line' | 'change-order-draft' | 'contingency' }>;
+
+export const drawShowOptions = ['All', 'Billed on this Draw', 'Left to bill', 'Closed'] as const;
+export type DrawShow = typeof drawShowOptions[number];
+
 export const lineKey = (lineId: string) => `line:${lineId}`;
 export const contingencyKey = (rowId: string) => `contingency:${rowId}`;
 
@@ -138,7 +146,6 @@ export function drawSheetRows(book: DrawBook, lines: readonly DrawHelperRow[], d
   const sheet: DrawSheetRow[] = [];
   const bidLines = lines.filter((line) => !line.changeOrderId);
   const bookLines = new Map(book.lines.map((line) => [line.lineId, line]));
-  type AttributableRow = Extract<DrawSheetRow, { kind: 'line' | 'change-order-draft' | 'contingency' }>;
   const lineRow = (line: DrawHelperRow): AttributableRow => {
     const tone = line.status.tone === 'gray' ? '' : ` tone-${line.status.tone}`;
     return { kind: 'line', key: lineKey(line.lineId), className: `draws-line${tone}${line.done ? ' is-closed' : ''}`, line };
@@ -244,4 +251,75 @@ export function drawSheetRows(book: DrawBook, lines: readonly DrawHelperRow[], d
     },
   });
   return sheet;
+}
+
+function isDrawSheetLine(row: DrawSheetRow): row is AttributableRow {
+  return row.kind === 'line' || row.kind === 'change-order-draft' || row.kind === 'contingency';
+}
+
+/** Project the fully built sheet. A matching attached charge keeps its displayed parent as context. */
+export function drawSheetView(sheet: readonly DrawSheetRow[], book: DrawBook, drawId: string,
+  amounts: DrawColumnAmounts, filter: string, show: DrawShow,
+) {
+  const lines = sheet.filter(isDrawSheetLine);
+  const total = lines.length;
+  const query = filter.trim().toLowerCase();
+  if (!query && show === 'All') return { sheet, shown: total, total };
+
+  const categories = new Map(book.categories.map((category) => [category.categoryId, category]));
+  const bookLines = new Map(book.lines.map((line) => [line.lineId, line]));
+  const orders = new Map(book.changeOrders?.map((order) => [order.changeOrderId, order]));
+  const column = amounts.get(drawId)?.lines;
+  const parents = new Map<string, string>();
+  const matching = new Set<string>();
+  const visible = new Set<string>();
+  for (const row of lines) {
+    const line = row.kind === 'line' ? row.line : undefined;
+    const item = line ? bookLines.get(line.lineId) : undefined;
+    const order = row.kind === 'change-order-draft' ? row.order : line?.changeOrderId ? orders.get(line.changeOrderId) : undefined;
+    const category = line ? categories.get(line.categoryId) : undefined;
+    const charge = row.kind === 'contingency' ? row.row : undefined;
+    const parentId = row.indented ? order?.attributedLineId ?? charge?.attributedLineId : undefined;
+    const parent = parentId ? lineKey(attributedDrawLine(book, parentId)?.lineId ?? parentId) : undefined;
+    if (parent) parents.set(row.key, parent);
+    const text = [line?.label, line?.note, item?.itemName, item?.itemCode, category?.name, category?.code,
+      order?.description, order?.number?.toString(), charge?.description, ...(line?.group?.children.map((child) => child.name) ?? [])];
+    if (!query || (parent && matching.has(parent)) || text.some((value) => value?.toLowerCase().includes(query))) {
+      matching.add(row.key);
+      const billed = line ? column?.get(line.lineId) : row.kind === 'contingency' && row.drawId === drawId ? row.row.amountCents : undefined;
+      if (show === 'All' || (show === 'Billed on this Draw' && billed !== undefined && billed !== 0)
+        || (show === 'Left to bill' && line && line.unusedAllowanceCents > 0) || (show === 'Closed' && line?.done)) visible.add(row.key);
+    }
+  }
+  // A displayed child follows its parent, so this also retains ancestors of nested changes, without changing their order.
+  for (let index = lines.length - 1; index >= 0; index--) {
+    const { key } = lines[index]!;
+    const parent = parents.get(key);
+    if (parent && visible.has(key)) visible.add(parent);
+  }
+  const shown = visible.size;
+  const itemBands = new Map<string, string>();
+  let category: string | undefined;
+  let subsection: string | undefined;
+  for (const row of sheet) {
+    if (row.kind === 'band') {
+      if (row.className === 'row-band-category') { category = row.key; subsection = undefined; }
+      else subsection = row.key;
+    } else if (row.kind === 'total') {
+      visible.add(row.key);
+      category = subsection = undefined;
+    } else if (row.kind === 'add' || row.kind === 'change-order-add' || visible.has(row.key)) {
+      visible.add(row.key);
+      if (category) visible.add(category);
+      const parent = parents.get(row.key);
+      const item = row.kind === 'line' ? bookLines.get(row.line.lineId) : undefined;
+      const itemBand = parent ? itemBands.get(parent)
+        : item?.itemId && !item.group && subsection === `item-band:${item.categoryId}:${item.itemId}` ? subsection : undefined;
+      if (itemBand) {
+        itemBands.set(row.key, itemBand);
+        visible.add(itemBand);
+      }
+    }
+  }
+  return { sheet: sheet.filter(({ key }) => visible.has(key)), shown, total };
 }

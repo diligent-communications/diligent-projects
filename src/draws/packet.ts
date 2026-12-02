@@ -7,6 +7,7 @@ import {
   issueBlockers,
   drawLineTaxChoices,
   issuedDraws,
+  issuedTaxCredits,
   lineCeilingCents,
   otherDraftIds,
   priorBilledCents,
@@ -16,8 +17,9 @@ import { groupedTaxablePart, splitBilledGrossCents } from './line-tax.ts';
 import {
   checkedAdd, checkedSum, checkIssueDate, drawItemFields, DrawsError, formatMoney, localBusinessDate,
   type Actor, type DrawBook, type DrawInvoiceLine, type DrawPacketSnapshot, type DrawPacketVersion, type PacketChangeOrder, type PacketCost,
-  type FinalBilling, type PacketCostPlusLine, type PacketGroup,
+  type DrawAuthorization, type FinalBilling, type PacketCostPlusLine, type PacketGroup, type ScheduleValueRow,
 } from './model.ts';
+import { freezeDrawPaper, scheduleScope, scheduleValues } from './packet-values.ts';
 
 export { checkedAdd, checkedSum };
 
@@ -145,6 +147,7 @@ export type PacketMeta = {
   issuedAt: string;
   /** Business issue date (`YYYY-MM-DD`); empty on a draft preview. */
   issueDate: string;
+  authorization?: DrawAuthorization;
 };
 
 /**
@@ -224,7 +227,9 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
   const lines = [];
   const costPlus: PacketCostPlusLine[] = [];
   const costs: PacketCost[] = [];
+  const paperLines: (ScheduleValueRow & { lineId: string; categoryId: string })[] = [];
   const entries = new Map(draw.entries.map((entry) => [entry.lineId, entry]));
+  const categories = new Map(book.categories.map((category) => [category.categoryId, category]));
   for (const line of book.lines) {
     const { lineId, label, approvedCents } = line;
     const priorCents = priorBilledCents(book, lineId, meta.drawNumber);
@@ -233,10 +238,21 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
     const taxable = choices.get(lineId) ?? null;
     const note = currentCents > 0 && entry?.note ? { note: entry.note } : {};
     const ceiling = lineCeilingCents(book, line);
+    const recorded = line.pricing === 'cost_plus' ? recordedCostCents(book, lineId) : null;
+    if (!line.changeOrderId) {
+      const path = [categories.get(line.categoryId)?.code, line.itemCode, line.itemName].filter(Boolean).join(' • ');
+      paperLines.push({
+        lineId, categoryId: line.categoryId, name: label, scope: scheduleScope(line),
+        values: scheduleValues(recorded == null ? approvedCents : ceiling, priorCents, currentCents),
+        ...note,
+        ...(note.note ? { coverDetail: { text: note.note, face: 'italic' } }
+          : path ? { coverDetail: { text: path, face: 'plain' } } : {}),
+      });
+    }
     if (line.pricing === 'cost_plus') {
       costPlus.push({
         lineId, label, pricing: 'cost_plus', estimateCents: approvedCents, priorCents, currentCents, taxable,
-        costToDateCents: recordedCostCents(book, lineId), markupBps: line.markupBps, billableToDateCents: ceiling,
+        costToDateCents: recorded, markupBps: line.markupBps, billableToDateCents: ceiling,
         ...drawItemFields(line),
         ...note,
       });
@@ -281,13 +297,51 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
   }
   changeOrders.sort((a, b) => a.number - b.number);
   const ledger = contingencyLedger(book);
-  const priorIssuedContingency = checkedSum(
-    issuedDraws(book)
-      .filter((item) => (item.issue?.drawNumber ?? 0) < meta.drawNumber)
-      .map((item) => contingencyCents(book, item)),
-  );
+  const earlier = issuedDraws(book).filter((item) => item.issue!.drawNumber < meta.drawNumber);
+  const priorIssuedContingency = checkedSum(earlier.map((item) => contingencyCents(book, item)));
+  const priorRows = earlier.flatMap((item) => {
+    const { snapshot, drawNumber } = item.issue!;
+    const credits = issuedTaxCredits(book, item)?.contingency;
+    return snapshot.contingency.rows.map(({ rowId, description, amountCents, costCode }) => ({
+      description, amountCents: checkedAdd(amountCents, credits?.get(rowId) ?? 0), costCode, drawNumber,
+    }));
+  });
   const totals = drawTotals(book, drawId);
   const funded = ledger.fundedCents ?? 0;
+  const remainingFunded = funded - checkedAdd(priorIssuedContingency, totals.contingencyCents);
+  const sections: NonNullable<PacketVersion2['paper']>['sections'] = groupLinesForPacket(book, paperLines)
+    .map(({ heading, code, lines }) => ({
+      band: [code, heading].filter(Boolean).join(' - '),
+      rows: lines.map(({ lineId: _line, categoryId: _category, ...row }) => row),
+    }));
+  if (changeOrders.length) sections.push({
+    band: 'Change-order work',
+    rows: changeOrders.map(({ description, number, approvedCents, priorCents, currentCents, note }) => {
+      const orderLabel = `Change Order ${number}`;
+      return {
+        name: description, scope: description,
+        values: scheduleValues(approvedCents, priorCents, currentCents),
+        coverDetail: { text: `${orderLabel}  ${description}`, face: 'bold' },
+        ...(priorCents || currentCents ? { orderLabel } : {}),
+        ...(note ? { note } : {}),
+      };
+    }),
+  });
+  const hadPool = ledger.fundedCents != null || book.contingency.hadFunding || earlier.some((item) => {
+    const { snapshot } = item.issue!;
+    return snapshot.poolFunded === true || snapshot.contingency.fundedCents > 0;
+  });
+  if (hadPool) {
+    const charges: ScheduleValueRow[] = [...priorRows, ...draw.contingencyRows].map((row) => ({
+      name: row.description, scope: [row.costCode, row.description].filter(Boolean).join('  '),
+      values: scheduleValues(row.amountCents, 'drawNumber' in row ? row.amountCents : 0, 'drawNumber' in row ? 0 : row.amountCents),
+      ...(row.costCode ? { coverDetail: { text: row.costCode, face: 'plain' } } : {}),
+    }));
+    const label = 'Unallocated Contingency';
+    sections.push({ band: 'Contingency', rows: [...charges, {
+      name: label, scope: label, values: scheduleValues(remainingFunded, 0, 0),
+    }] });
+  }
   const fixedPrice = {
     approvedCents: checkedSum(estimateLines.map((line) => line.approvedCents)),
     priorCents: checkedSum(estimateLines.map((line) => line.priorCents)),
@@ -333,6 +387,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
     pricing: book.pricing ?? 'fixed_price',
     costPlus,
     costs,
+    ...(book.amountsIncludeTax ? { paper: freezeDrawPaper(sections, meta.authorization) } : {}),
     charges: totals.charges,
     poolFunded: ledger.fundedCents != null,
     contingency: {
@@ -340,7 +395,8 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
       fundedCents: funded,
       priorIssuedCents: priorIssuedContingency,
       currentCents: totals.contingencyCents,
-      remainingAfterCents: funded - checkedAdd(priorIssuedContingency, totals.contingencyCents),
+      remainingAfterCents: remainingFunded,
+      priorRows,
       rows: draw.contingencyRows.map((row) => ({
         rowId: row.rowId,
         ...(row.taxable === undefined ? {} : { taxable: row.taxable }),
@@ -391,7 +447,7 @@ export function buildPacketSnapshot(book: DrawBook, drawId: string, meta: Packet
  * A full line-by-line preview of a draft's packet, built by the same builder issue uses. It has the
  * Draw number it would get if issued now, and no charge or digest yet.
  */
-export function buildDraftPacketPreview(book: DrawBook, drawId: string): DrawPacketView {
+export function buildDraftPacketPreview(book: DrawBook, drawId: string, authorization?: DrawAuthorization): PacketVersion2 & PacketViewFields {
   const draw = findDraw(book, drawId);
   if (draw.status !== 'draft') throw new DrawsError('draw_already_issued', { drawId });
   const view = buildDrawPacket(book, drawId, {
@@ -399,6 +455,7 @@ export function buildDraftPacketPreview(book: DrawBook, drawId: string): DrawPac
     chargeId: '',
     issuedAt: '',
     issueDate: '',
+    authorization,
   });
   return { ...view, digest: null };
 }
@@ -423,6 +480,7 @@ export type IssueRequest = {
   invoiceId?: string;
   /** The Billing customer to bill; left out, the invoice bills the Draw book's customer label. */
   billToCustomerId?: string | null;
+  authorization?: DrawAuthorization;
 };
 
 /**
@@ -433,6 +491,7 @@ export type IssueRequest = {
 export function issueDraw(book: DrawBook, request: IssueRequest): DrawBook {
   const draw = findDraw(book, request.drawId);
   if (draw.status === 'issued') throw new DrawsError('draw_already_issued', { drawId: request.drawId, chargeId: draw.issue?.chargeId });
+  if (request.authorization?.sample) throw new DrawsError('wording_is_sample', { paper: 'draw.authorization' });
   const blockers = issueBlockers(book, request.drawId);
   if (blockers.includes('final_other_drafts_open')) {
     throw new DrawsError('final_other_drafts_open', { blockers, drawIds: otherDraftIds(book, request.drawId) });
@@ -445,6 +504,7 @@ export function issueDraw(book: DrawBook, request: IssueRequest): DrawBook {
     chargeId: request.chargeId,
     issuedAt: request.issuedAt,
     issueDate,
+    authorization: request.authorization,
   });
   const next = structuredClone(book);
   const target = findDraw(next, request.drawId);

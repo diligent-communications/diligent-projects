@@ -32,11 +32,12 @@ import {
 import type { DrawCommand } from './commands.ts';
 import { DrawHelperPanel, sheetMoney } from './DrawHelperPanel.tsx';
 import { ChangeOrderPane, changeOrderMessageRow, changeOrderSheetRows, useChangeOrderControls } from './ChangeOrderPane.tsx';
-import { drawColumnKey, drawColumns, drawKindLabel, drawNarrow, drawNumbers, drawPickerLabel, drawSheetRows, lineIdOfKey, lineKey } from './draws-sheet.ts';
+import { drawColumnKey, drawColumns, drawKindLabel, drawNarrow, drawNumbers, drawPickerLabel, pendingDrawNumber, drawSheetRows, drawSheetView, drawShowOptions, lineIdOfKey, lineKey, type DrawShow } from './draws-sheet.ts';
 import { drawColumnAmounts, drawJobSummary, sheetDraws } from './sheet-figures.ts';
 import type { BillToChoice, DrawsBillingReads, drawsScreenHooks } from './http-transport.ts';
 import { invoiceHref } from '../billing/BillingChrome.tsx';
 import { SheetGrid, useNarrowScreen, type SheetRow } from '../grid/SheetGrid.tsx';
+import { SheetChoice, SheetChoices, SheetCount, SheetFilter } from '../grid/SheetBar.tsx';
 import { ViewHead } from '../shell/AppShell.tsx';
 import { HelperPane } from '../shell/HelperPane.tsx';
 import { useDocumentTitle } from '../ui/document-title.ts';
@@ -290,7 +291,9 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   const issueFailure = draw && unfinished?.drawId === draw.drawId && (!invoiceFact || invoiceFact.invoiceId === unfinished.invoiceId)
     ? unfinished : null;
   const missingInvoiceId = invoiceFact?.status === 'missing' ? invoiceFact.invoiceId : !invoiceFact ? issueFailure?.invoiceId : undefined;
-  const drawLabel = draw ? `Draw ${numbers.get(draw.drawId)}` : '';
+  const nextDrawNumber = pendingDrawNumber(orderedDraws);
+  const shownNumber = draw ? numbers.get(draw.drawId) : undefined;
+  const drawLabel = !draw ? '' : shownNumber === undefined ? 'Draft' : `Draw ${shownNumber}`;
   useDocumentTitle(`Draws · ${book.jobLabel}`, 1);
   // Sheet and Draw Helper share one order: categories grouped in Draw-screen order, keyed by stable line id.
   const computed = useMemo(() => {
@@ -302,7 +305,11 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
       return { rows: [] as DrawHelperRow[], amounts: new Map(), sheet: [], problem: errorMessage(caught) };
     }
   }, [book, draw, orderedDraws, locked]);
-  const { rows, amounts, sheet } = computed;
+  const { rows, amounts } = computed;
+  const [sheetFilter, setSheetFilter] = useState('');
+  const [sheetShow, setSheetShow] = useState<DrawShow>('All');
+  const { sheet, shown, total } = useMemo(() => drawSheetView(computed.sheet, book, draw?.drawId ?? '', amounts, sheetFilter, sheetShow),
+    [computed, book, draw, amounts, sheetFilter, sheetShow]);
   const summary = useMemo(() => drawJobSummary(book), [book]);
   const billedPercent = summary.contractCents > 0
     ? Math.round(summary.billedCents / summary.contractCents * 100)
@@ -631,7 +638,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
       {book.draws.length === 0 ? <option value="">No Draws yet</option> : null}
       {book.draws.map((item) => (
         <option key={item.drawId} value={item.drawId}>
-          {drawPickerLabel(item, numbers.get(item.drawId)!, ownValue(invoices, item.drawId))}
+          {drawPickerLabel(item, numbers.get(item.drawId), ownValue(invoices, item.drawId), nextDrawNumber)}
         </option>
       ))}
     </select>
@@ -700,9 +707,10 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         {activeConfirm && draw && !locked && issueTotals ? (
           <div className="confirm-panel no-print" role="group" aria-label="Confirm issue">
             <p>
-              Issue this as {drawKindLabel(draw)} {issuedDraws(book).length + 1} and invoice it for {formatMoney(issueTotals.grossCents)}?
+              Issue this as {drawKindLabel(draw)} {nextDrawNumber} and invoice it for {formatMoney(issueTotals.grossCents)}?
               {finalDraft ? <span className="draw-waiver-kind">Waiver: conditional final</span> : null}
             </p>
+            {shownNumber === undefined ? <p>The other draft becomes Draw {nextDrawNumber + 1}.</p> : null}
             {readBillTo ? (
               <label className="draws-field bill-to-field">
                 <span>Bill to</span>
@@ -818,7 +826,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
           locked && billing && draw.issue?.invoiceId ? (
             <InvoiceTab key={draw.issue.invoiceId} invoiceId={draw.issue.invoiceId} status={invoiceFact?.status ?? null} readInvoice={billing.readInvoice} />
           ) : (
-            <PacketView book={book} draw={draw} billing={billing} billToId={activeConfirm?.billTo.status === 'ready' ? activeConfirm.billToId : undefined} />
+            <PacketView book={book} draw={draw} />
           )
         ) : (
           <>
@@ -830,6 +838,13 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
               rows={sheetRows}
               rowNoun="lines"
               empty="This Draw has no lines."
+              toolbarActions={<>
+                <SheetFilter label="Filter lines" value={sheetFilter} onChange={setSheetFilter} />
+                <SheetChoices narrow={narrow}>
+                  <SheetChoice label="Show" value={sheetShow} options={drawShowOptions} onChange={setSheetShow} />
+                </SheetChoices>
+                <SheetCount shown={shown} total={total} noun="lines" />
+              </>}
               onPressHeading={(key) => {
                 if (key.startsWith('draw:')) selectDraw(key.slice('draw:'.length));
               }}

@@ -140,6 +140,7 @@ export type CommandContext = {
   chargeId: string;
   /** The Billing invoice ID the server derives for an issue. The browser's local preview has none. */
   invoiceId?: string;
+  authorization?: import('./model.ts').DrawAuthorization;
 };
 
 /**
@@ -183,8 +184,11 @@ function applyUnchecked(book: DrawBook, command: DrawCommand, context: CommandCo
       return setMarkup(book, command.lineId, command.markupBps);
     case 'rename_line':
       return renameLine(book, command.lineId, command.label);
-    case 'fund_contingency':
-      return fundContingency(book, command.fundedCents);
+    case 'fund_contingency': {
+      const next = fundContingency(book, command.fundedCents);
+      if (command.fundedCents == null && book.contingency.fundedCents != null) next.contingency.hadFunding = true;
+      return next;
+    }
     case 'add_contingency_row':
       return addContingencyRow(book, command.drawId, command.row);
     case 'choose_contingency_tax':
@@ -230,6 +234,7 @@ function applyUnchecked(book: DrawBook, command: DrawCommand, context: CommandCo
         issueDate: command.issueDate,
         actor: context.actor,
         invoiceId: context.invoiceId,
+        authorization: context.authorization,
         billToCustomerId: command.billToCustomerId ?? null,
       });
     case 'reopen_draw':
