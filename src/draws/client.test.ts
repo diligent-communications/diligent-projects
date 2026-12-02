@@ -350,9 +350,19 @@ test('every Draws style is scoped under .draws-screen and no class collides with
   const css = readFileSync(new URL('./draws.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
   const headers = [...css.matchAll(/([^{};]+)\{/g)].map((match) => (match[1] ?? '').trim()).filter((header) => !header.startsWith('@'));
   assert.ok(headers.length > 50, 'rules were found');
+  const pageCap = '.estimate-app.draws-shell';
+  let pageCapRules = 0;
   for (const header of headers) {
-    for (const selector of header.split(',')) assert.match(selector.trim(), /^\.draws-screen(?![\w-])/, `scoped: ${selector.trim()}`);
+    for (const selector of header.split(',')) {
+      const trimmed = selector.trim();
+      if (trimmed === pageCap) {
+        pageCapRules += 1;
+        continue;
+      }
+      assert.match(trimmed, /^\.draws-screen(?![\w-])/, `scoped: ${trimmed}`);
+    }
   }
+  assert.equal(pageCapRules, 1, 'the page-width rule is the one Draws selector outside the screen');
   assert.doesNotMatch(css, /(?<![\w-])\.helper-detail/, 'the Estimate Bid Helper class is not styled here');
   assert.doesNotMatch(css, /\.num(?![\w-])/, 'no generic .num rule');
   // Markup uses only the Draws names, so job.css `.helper-detail:not([open]) > :not(summary)` can never hide the expanded Draw Helper.
