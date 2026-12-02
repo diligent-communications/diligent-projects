@@ -24,10 +24,16 @@ export function drawItemFields({ itemId, itemCode, itemName }: DrawItemFields): 
 export const changeOrdersCategoryId = 'change-orders';
 export type DrawPricing = 'fixed_price' | 'cost_plus';
 
+export type DrawGroup = {
+  taxableGrossCents: number;
+  children: { lineId: string; name: string; costCents: number }[];
+};
+
 /** A billable row from the accepted estimate or from an approved change order. */
 export type DrawLine = DrawItemFields & {
   lineId: string;
   taxable?: boolean;
+  group?: DrawGroup;
   changeOrderId?: string;
   /** Absent on older books, which use fixed-price terms. */
   pricing?: DrawPricing;
@@ -610,6 +616,7 @@ const messages: Record<string, string> = {
   estimate_revision_changed: 'The saved estimate changed. Reload it before accepting.',
   estimate_already_unlocked: 'This estimate is already unlocked.',
   estimate_line_billed: 'Keep the approved amount on lines that already have billing.',
+  grouped_item_cost_plus: 'Grouped items require Fixed-Price terms.',
   estimate_line_in_use: 'This estimate line has an ID or reference in use on the Draw book.',
   estimate_pricing_fixed: 'Pricing is fixed at acceptance.',
   book_invalid: 'The Draw book is not valid.',
