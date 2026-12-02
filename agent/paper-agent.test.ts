@@ -33,7 +33,7 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 
 function result<T>(answer: OperationAnswer): T {
-  if (!answer.ok) assert.fail(answer.error.message);
+  if (!answer.ok) assert.fail(`${answer.error.message} ${JSON.stringify(answer.error.details ?? {})}`);
   return answer.result as T;
 }
 
