@@ -11,12 +11,15 @@ import {
   calculationText,
   deriveDraft,
   estimateRows,
+  estimateTaxFromRows,
   estimateTotalLabel,
   formatCents,
   hasEstimateItems,
+  isEstimateTaxRate,
   isOversizedLegacyQuantity,
   maxEstimateLineNameLength,
   maxEstimateMarkupBps,
+  maxTaxableLineIds,
   moveCategory,
   moveItem,
   moveLine,
@@ -32,6 +35,8 @@ import {
   renameEstimateItem,
   renameEstimateLine,
   setDefaultMarkup,
+  setEstimateTaxRate,
+  setEstimateTaxable,
   setManualCost,
   setQuantity,
   setQuantityThousandths,
@@ -132,6 +137,7 @@ const estimateRefusals: Record<string, number> = {
   unknown_category: 404,
   unknown_item: 404,
   unknown_line: 404,
+  tax_rate_out_of_range: 422,
   category_not_empty: 409,
   unknown_row: 404,
   unknown_schedule_template: 404,
@@ -166,8 +172,8 @@ function wholeNonNegative(value: unknown) {
 
 const snapshotKeys = ['jobId', 'customerName', 'customerPhone', 'siteLabel', 'templateId', 'draft', 'documents'];
 const documentKeys = ['id', 'name', 'mediaType', 'byteLength', 'sha256'];
-const draftKeys = ['jobId', 'templateId', 'templateName', 'taxApplied', 'categories', 'items', 'lines', 'proposal', 'defaultMarkupBps'];
-const lineFields = ['lineId', 'categoryId', 'itemId', 'name', 'unit', 'note', 'unitCostCents', 'markupBps', 'manualCostCents', 'link'];
+const draftKeys = ['jobId', 'templateId', 'templateName', 'taxApplied', 'taxRateBps', 'categories', 'items', 'lines', 'proposal', 'defaultMarkupBps'];
+const lineFields = ['lineId', 'categoryId', 'itemId', 'name', 'unit', 'note', 'unitCostCents', 'markupBps', 'manualCostCents', 'link', 'taxable'];
 
 function unknownKey(value: Record<string, unknown>, allowed: string[]) {
   return Object.keys(value).find((key) => !allowed.includes(key)) ?? null;
@@ -268,6 +274,9 @@ export function snapshotProblem(jobId: string, value: unknown): string | null {
   if (draft.jobId !== jobId) return 'snapshot.draft.jobId must match the job';
   if (typeof draft.templateId !== 'string' || typeof draft.templateName !== 'string') return 'snapshot.draft needs its template';
   if (draft.taxApplied !== false) return 'snapshot.draft.taxApplied must be false';
+  if (Object.hasOwn(draft, 'taxRateBps') && !isEstimateTaxRate(draft.taxRateBps)) {
+    return 'snapshot.draft.taxRateBps must be from 0 to 10000 whole basis points or null';
+  }
   const newer = Object.hasOwn(draft, 'defaultMarkupBps');
   if (newer && (!wholeNonNegative(draft.defaultMarkupBps) || Number(draft.defaultMarkupBps) > maxEstimateMarkupBps)) {
     return `snapshot.draft.defaultMarkupBps must be from 0 to ${maxEstimateMarkupBps} whole basis points`;
@@ -284,6 +293,7 @@ export function snapshotProblem(jobId: string, value: unknown): string | null {
     if (!isRecord(line) || typeof line.lineId !== 'string' || line.lineId === '') return 'each line needs a lineId';
     const extraLineKey = unknownKey(line, lineKeys);
     if (extraLineKey) return `line ${line.lineId} ${extraLineKey} is not a line field`;
+    if (Object.hasOwn(line, 'taxable') && typeof line.taxable !== 'boolean') return `line ${line.lineId} taxable must be true or false`;
     for (const key of ['categoryId', 'name', 'unit', 'note'] as const) {
       if (typeof line[key] !== 'string') return `line ${line.lineId} ${key} must be a string`;
     }
@@ -352,6 +362,11 @@ export function checkSnapshotTransition(
   const template = estimateTemplate(snapshot.templateId);
   if (!template) return badSnapshot(`templateId ${snapshot.templateId} is not a known template`);
   const draft = snapshot.draft;
+  const previousDraft = previous?.draft;
+  if (previousDraft && draft && (previousDraft.taxRateBps !== undefined || previousDraft.lines.some((line) => line.taxable !== undefined))
+    && (draft.taxRateBps === undefined || draft.lines.some((line) => line.taxable === undefined))) {
+    badSnapshot('this estimate has newer fields; reload the app');
+  }
   if (previous?.draft && !draft) badSnapshot('snapshot.draft cannot remove the saved estimate');
   if (draft?.proposal) {
     const { scheduleTemplateId, planDocumentIds } = draft.proposal;
@@ -587,8 +602,8 @@ function estimateError(error: unknown): never {
         throw new OperationFailure(code, `This estimate has no ${kind} ${detail}.`, { [`${kind}Id`]: detail });
       }
     }
-    if (error.code === 'amount_out_of_range' && error.message !== error.code) {
-      throw new OperationFailure('amount_out_of_range', error.message);
+    if (error.code === 'tax_rate_out_of_range' || (error.code === 'amount_out_of_range' && error.message !== error.code)) {
+      throw new OperationFailure(error.code, error.message);
     }
     const messages: Record<string, [OperationErrorCode, string]> = {
       manual_cost_not_whole_cents: ['manual_cost_not_whole_cents', 'Manual cost must be whole cents of 0 or more.'],
@@ -702,7 +717,7 @@ function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revisio
   const items = new Map(draft.items.map((item) => {
     categories.get(item.categoryId)!.itemIds.push(item.itemId);
     return [item.itemId, {
-      ...item, lineIds: [] as string[], costCents: 0, markupCents: 0, chargeCents: 0, incompleteCount: 0, overriddenCount: 0,
+      ...item, lineIds: [] as string[], costCents: 0, markupCents: 0, chargeCents: 0, incompleteCount: 0, overriddenCount: 0, taxableLineCount: 0,
     }];
   }));
   const projections = new Map(rows.flatMap((row) => row.kind === 'line' ? [[row.lineId, row.projection] as const] : []));
@@ -712,6 +727,7 @@ function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revisio
     const projection = projections.get(line.lineId)!;
     const { usedCostCents, chargeBeforeTaxCents } = projection;
     item.lineIds.push(line.lineId);
+    if (line.taxable) item.taxableLineCount += 1;
     if (line.link === 'overridden') item.overriddenCount += 1;
     if (chargeBeforeTaxCents === null || usedCostCents === null) {
       item.incompleteCount += 1;
@@ -731,6 +747,8 @@ function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revisio
     templateId: draft.templateId,
     defaultMarkupBps: draft.defaultMarkupBps,
     taxApplied: false,
+    taxRateBps: draft.taxRateBps,
+    tax: estimateTaxFromRows(draft.taxRateBps, rows),
     proposal: proposalContent(draft),
     categories: [...categories.values()],
     items: [...items.values()].map((item) => item.lineIds.length && !item.incompleteCount
@@ -787,8 +805,28 @@ function estimateEdit({ name, title, description, fields, required, change, dest
 const categoryNameField: FieldSchema = { type: 'string', minLength: 1, maxLength: 200, description: 'Category name.' };
 const entryNameField: FieldSchema = { type: 'string', minLength: 1, maxLength: 500, description: 'Name of the item or line.' };
 const costCodeField: FieldSchema = { type: 'string', maxLength: 20, description: 'Cost code. An empty string clears it.' };
+const taxableField: FieldSchema = { type: 'boolean', description: 'Whether the line is included in the estimate’s taxable amount.' };
 
 const estimateEdits: OperationDefinition[] = [
+  estimateEdit({
+    name: 'set_tax_rate', title: 'Set the estimate tax rate',
+    description: 'Set the tax rate in basis points, or clear the rate with null.',
+    app: 'Estimate header: Tax (in More on a phone)',
+    fields: { taxRateBps: { type: 'integer', nullable: true, description: '0 to 10000 whole basis points, or null. 840 means 8.4%.' } },
+    required: ['taxRateBps'],
+    change: (draft, input) => setEstimateTaxRate(draft, input.taxRateBps as number | null),
+  }),
+  estimateEdit({
+    name: 'set_taxable', title: 'Set the Tax tick on estimate lines',
+    description: 'Set the Tax tick on one or more estimate lines in one revision.',
+    app: 'Estimate sheet: Tax on a line or item; line panel: Tax',
+    fields: {
+      lineIds: { type: 'array', minItems: 1, maxItems: maxTaxableLineIds, items: { type: 'string', pattern: idPattern }, description: 'IDs of the estimate lines to change.' },
+      taxable: taxableField,
+    },
+    required: ['lineIds', 'taxable'],
+    change: (draft, input) => setEstimateTaxable(draft, input.lineIds as string[], input.taxable as boolean),
+  }),
   estimateEdit({
     name: 'set_default_markup', title: 'Set the estimate default markup',
     description: 'Set markup in basis points for lines that follow the estimate default.',
@@ -853,6 +891,7 @@ const estimateEdits: OperationDefinition[] = [
       unitCostCents: { type: 'integer', minimum: 0, nullable: true, description: 'Unit cost in whole cents. Null leaves the price pending.' },
       markupBps: { type: 'integer', minimum: 0, nullable: true, description: 'Line markup in basis points. Null follows the estimate default.' },
       note: { type: 'string', maxLength: 1000, description: 'Note on this line.' },
+      taxable: taxableField,
     },
     required: ['lineId'],
     change: (draft, input) => putLine(draft, input as Parameters<typeof putLine>[1]),

@@ -86,6 +86,7 @@ export type FieldSchema =
   | { type: 'integer'; description: string; minimum?: number; maximum?: number; nullable?: boolean }
   /** true or false, never coerced from text or numbers. */
   | { type: 'boolean'; description: string }
+  | { type: 'array'; description: string; minItems: number; maxItems: number; items: { type: 'string'; pattern: string } }
   | { type: 'object'; description: string };
 
 export type InputSchema = { properties: Record<string, FieldSchema>; required: string[]; additionalProperties?: boolean };
@@ -168,6 +169,14 @@ export function validateInput(definition: OperationDefinition, raw: unknown): Re
       if (field.maximum != null && value > field.maximum) invalid(name, `must be at most ${field.maximum}`);
     } else if (field.type === 'boolean') {
       if (typeof value !== 'boolean') invalid(name, 'must be true or false');
+    } else if (field.type === 'array') {
+      if (!Array.isArray(value) || value.length < field.minItems || value.length > field.maxItems) {
+        invalid(name, `must be a list of ${field.minItems} to ${field.maxItems} entries`);
+      }
+      const allowed = new RegExp(field.items.pattern);
+      if (value.some((item) => typeof item !== 'string' || !allowed.test(item))) {
+        invalid(name, 'each entry must be text with the allowed characters');
+      }
     } else if (!value || typeof value !== 'object' || Array.isArray(value)) {
       invalid(name, 'must be an object');
     }

@@ -477,16 +477,32 @@
   font-size: var(--base-text-size-xs);
 }
 
-.estimate-markup-fact,
-.estimate-markup-fact form {
+.estimate-percent-fact,
+.estimate-percent-fact form {
   display: inline-flex;
   align-items: center;
   gap: var(--base-size-4);
 }
 
-.estimate-markup-fact .button { min-height: 0; padding-block: 0; }
-.estimate-markup-fact input { width: 7ch; padding-inline: var(--base-size-4); }
-.estimate-markup-fact .cell-message { white-space: normal; }
+.estimate-percent-fact .button { min-height: 0; padding-block: 0; }
+.estimate-percent-fact input { width: 7ch; padding-inline: var(--base-size-4); }
+.estimate-percent-fact .cell-message { white-space: normal; }
+
+.estimate-tax-cell { justify-content: center; }
+.estimate-tax-tick { margin: 0; }
+.estimate-tax-item {
+  display: grid;
+  position: relative;
+  place-items: center;
+  min-width: 32px;
+  min-height: 26px;
+  font-size: var(--base-text-size-xs);
+}
+.estimate-tax-item:focus-within { outline: auto; }
+.estimate-tax-item .estimate-tax-tick { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; }
+.estimate-tax-item > span { pointer-events: none; }
+.estimate-tax-panel { min-height: var(--base-size-44); }
+.estimate-tax-panel .estimate-tax-tick { width: 1.25rem; height: 1.25rem; }
 
 .estimate-screen .estimate-item-label .row-toggle { flex: 0 0 auto; width: auto; padding-inline: 0; }
 .estimate-screen .estimate-item-label .row-toggle-name {
@@ -549,7 +565,7 @@
 }
 
 @media (max-width: 600px) {
-  .estimate-markup-fact .button, .estimate-screen .estimate-category-title .button,
+  .estimate-percent-fact .button, .estimate-screen .estimate-category-title .button,
   .estimate-screen .estimate-add button { min-width: var(--base-size-44); min-height: var(--base-size-44); }
   .estimate-screen .estimate-category-title:has(> .button:nth-child(2)) { display: flex; gap: var(--base-size-4); }
   .estimate-screen .estimate-category-title > button:first-child {
@@ -562,6 +578,7 @@
   .estimate-screen .estimate-item-label .row-toggle { width: var(--base-size-44); min-width: var(--base-size-44); justify-content: center; }
   .estimate-screen .estimate-item-label .row-open { width: 100%; min-height: var(--base-size-44); text-align: start; }
   .estimate-screen .estimate-add-fields:has(input:nth-of-type(2)) { display: grid; grid-template-columns: 5ch minmax(0, 1fr); }
+  .estimate-screen .estimate-tax-label .row-title { white-space: normal; }
 }
 
 /* The Estimate Helper, in the helper pane for the line that is open. */

@@ -52,6 +52,7 @@ export function changeOrderMessageRow(key: string, controls: Pick<Controls, 'err
 export function changeOrderSheetRows(row: DrawSheetRow, controls: Controls, { busy, open, draw, amounts, locked, apply, drafts }: Pick<RowContext, 'busy' | 'open' | 'draw' | 'amounts' | 'locked' | 'apply' | 'drafts'>): SheetRow[] | null {
   const drawId = draw.drawId;
   if (row.kind === 'change-order-draft') {
+    const label = `CO draft · ${row.order.description}`;
     const note = drawNoteProps(draw, row.order.changeOrderId, locked, apply);
     const problem = !locked && liveDraft(drafts, draftKey('note', drawId, note.lineId), note.saved)?.error;
     const main: SheetRow = {
@@ -60,8 +61,8 @@ export function changeOrderSheetRows(row: DrawSheetRow, controls: Controls, { bu
       values: {},
       editable: locked ? [] : ['note'],
       cells: {
-        item: <div className="cell cell-main">
-          <button type="button" className="row-title row-open" onClick={() => open(row.key)}>{row.order.description}</button>
+        item: <div className={`cell cell-main${row.indented ? ' cell-indent' : ''}`}>
+          <button type="button" className="row-title row-open" onClick={() => open(row.key)}>{label}</button>
           <span className="row-narrow">Draft</span>
         </div>,
         approved: <div className="cell cell-money"><Money cents={row.order.amountCents} /></div>,
@@ -71,7 +72,7 @@ export function changeOrderSheetRows(row: DrawSheetRow, controls: Controls, { bu
         difference: <div className="cell cell-money"><Money cents={null} /></div>,
         status: <div className="cell cell-text">Draft</div>,
       },
-      fallback: <><span>{row.order.description}</span><span>Draft</span></>,
+      fallback: <><span>{label}</span><span>Draft</span></>,
     };
     return problem ? [main, {
       key: `${row.key}:note-message`, className: 'row-message msg-note', values: {}, fallback: null,

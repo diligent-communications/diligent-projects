@@ -9,9 +9,9 @@ import { fileURLToPath } from 'node:url';
 import { createElement, Fragment } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
-import { deriveDraft, freezeTemplate, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
+import { deriveDraft, freezeTemplate, setEstimateTaxRate, setEstimateTaxable, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
 import { proposalContent } from '../estimate/proposal.ts';
-import { buildPacket } from '../jobs/packet.ts';
+import { buildPacket, type Packet } from '../jobs/packet.ts';
 import { routeFromHash } from '../shell/routes.ts';
 
 const templateData: unknown = JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8'));
@@ -69,7 +69,7 @@ test('the empty estimate packet is paper alone, with pricing and incomplete line
   assert.match(proposal, /\$220\.00/);
   assert.match(proposal, /data-line="carpet".*\$0\.00 lower-cost carpet substitution/);
   assert.match(proposal, /data-incomplete="exterior-doors"/);
-  assert.match(proposal, /Tax not applied/);
+  assert.doesNotMatch(proposal, /Tax not applied|data-proposal-tax/, 'a working proposal with no chosen rate has no tax rows');
   assert.doesNotMatch(proposal, /sample|data-slice-limits|<svg|Specifications|Costs paid directly by the owner|Schedule template|Marked-up plans|Exclusions|Owner obligations/i);
   assert.doesNotMatch(proposal, /#[0-9a-fA-F]{3,8}\b|fill="|stroke="/, 'paper colors come from the shared tokens');
   const contract = renderToStaticMarkup(createElement(PacketPreview, { packet, view: 'contract' }));
@@ -92,6 +92,27 @@ test('the empty estimate packet is paper alone, with pricing and incomplete line
   }
   assert.match(billing, /\.invoice-ident h2 \{[^}]*font-size: 1\.6rem/);
   assert.match(rule(estimate, '.packet-sheet h1'), /font-size: 1\.6rem;/);
+});
+
+test('the shared proposal paper renders the two tax rows and reads historical paper with no tax totals', async () => {
+  const { PacketPreview } = await vite.ssrLoadModule('/src/ui/PacketPreview.tsx') as PacketModule;
+  const template = freezeTemplate(templateData as EstimateTemplate);
+  const jobId = 'SYN-PAPER-TAX';
+  const draft = setEstimateTaxable(setEstimateTaxRate(deriveDraft(template, jobId), 840), ['carpet'], false);
+  const snapshot = { jobId, customerName: 'Synthetic Customer', customerPhone: '', siteLabel: '12 Test Lane', templateId: template.id, draft, documents: [] };
+  const packet = buildPacket(snapshot, 3, template);
+  const proposal = renderToStaticMarkup(createElement(PacketPreview, { packet, view: 'proposal' }));
+  assert.match(proposal, /data-contractor-charge="22000"[^>]*>\$220\.00[\s\S]*data-proposal-tax="tax"><strong>Tax 8\.4% on \$220\.00 \(partial\)<\/strong><strong>\$18\.48/);
+  assert.match(proposal, /data-proposal-tax="total-with-tax"><strong>Total with tax \(partial\)<\/strong><strong>\$238\.48/);
+  assert.equal(packet.incomplete.find(({ id }) => id === 'exterior-doors')?.taxable, true);
+  assert.equal(packet.lines.find(({ id }) => id === 'carpet')?.taxable, false);
+  const contract = renderToStaticMarkup(createElement(PacketPreview, { packet, view: 'contract' }));
+  assert.doesNotMatch(contract, /Total with tax|\$238\.48/);
+  const historical = JSON.parse(readFileSync(new URL('../../checks/fixtures/estimate-before-tax.json', import.meta.url), 'utf8')) as { packet: Packet };
+  const old = renderToStaticMarkup(createElement(PacketPreview, { packet: historical.packet, view: 'proposal' }));
+  assert.match(old, /data-contractor-charge="121000"[^>]*>\$1,210\.00/);
+  assert.match(old, /Tax not applied/);
+  assert.doesNotMatch(old, /data-proposal-tax|Total with tax/);
 });
 
 test('the proposal prints its saved sections and the contract prints frozen wording only after acceptance', async () => {

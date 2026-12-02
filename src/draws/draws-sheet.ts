@@ -96,11 +96,11 @@ export type DrawTotalsRow = WholeJobFigures & { amounts: Record<string, number>;
 
 export type DrawSheetRow =
   | { kind: 'band'; key: string; className: 'row-band-category' | 'row-band-sub'; name: string }
-  | { kind: 'line'; key: string; className: string; line: DrawHelperRow }
+  | { kind: 'line'; key: string; className: string; line: DrawHelperRow; indented?: boolean }
   | { kind: 'total'; key: 'total' | 'change-orders-total' | 'whole-job'; className: 'row-total'; label: string; totals: DrawTotalsRow }
-  | { kind: 'change-order-draft'; key: string; className: 'draws-line'; order: ChangeOrder }
+  | { kind: 'change-order-draft'; key: string; className: 'draws-line'; order: ChangeOrder; indented?: boolean }
   | { kind: 'change-order-add'; key: 'change-orders-add'; className: 'draws-contingency-add' }
-  | { kind: 'contingency'; key: string; className: 'draws-contingency-row'; drawId: string; row: ContingencyRow; lineLabel: string | null }
+  | { kind: 'contingency'; key: string; className: 'draws-contingency-row'; drawId: string; row: ContingencyRow; lineLabel: string | null; indented?: boolean }
   | { kind: 'add'; key: 'contingency-add'; className: 'draws-contingency-add' };
 
 export const lineKey = (lineId: string) => `line:${lineId}`;
@@ -128,18 +128,54 @@ function bandName(name: string, code?: string): string {
 }
 
 /**
- * The sheet, in the order the Draw screen and packet use. A line is tinted by its state (green, yellow, red); a gray
- * line stays plain. The totals row sums the fixed-price lines only, so it sits under them, before Contingency.
- * The add row is there only while the Draw can still change.
+ * Place extra work under its displayed parent using saved line IDs. Keep the membership of each subtotal
+ * independent of placement, and keep the add rows with their bands at the foot.
  */
 export function drawSheetRows(book: DrawBook, lines: readonly DrawHelperRow[], draws: readonly Draw[], columns: DrawColumnAmounts, editable: boolean): DrawSheetRow[] {
   const sheet: DrawSheetRow[] = [];
   const bidLines = lines.filter((line) => !line.changeOrderId);
   const bookLines = new Map(book.lines.map((line) => [line.lineId, line]));
-  const lineRow = (line: DrawHelperRow): DrawSheetRow => {
+  type AttributableRow = Extract<DrawSheetRow, { kind: 'line' | 'change-order-draft' | 'contingency' }>;
+  const lineRow = (line: DrawHelperRow): AttributableRow => {
     const tone = line.status.tone === 'gray' ? '' : ` tone-${line.status.tone}`;
     return { kind: 'line', key: lineKey(line.lineId), className: `draws-line${tone}${line.done ? ' is-closed' : ''}`, line };
   };
+  const orderLines = new Map(lines.filter((line) => line.changeOrderId).map((line) => [line.changeOrderId, line]));
+  const orders = book.changeOrders ?? [];
+  const approved = orders.flatMap((order) => {
+    const line = orderLines.get(order.changeOrderId);
+    return order.status === 'approved' && line ? [{ order, number: order.number, line }] : [];
+  }).sort((a, b) => a.number - b.number);
+  const orderRows = [
+    ...approved.map(({ order, line }) => ({ row: lineRow(line), parentId: order.attributedLineId })),
+    ...orders.filter((order) => order.status === 'draft').map((order) => ({
+      row: { kind: 'change-order-draft', key: lineKey(order.changeOrderId), className: 'draws-line', order } satisfies AttributableRow,
+      parentId: order.attributedLineId,
+    })),
+  ];
+  const charges = sheetContingencyCharges(draws).map(({ drawId, row }) => ({
+    row: {
+      kind: 'contingency', key: contingencyKey(row.rowId), className: 'draws-contingency-row', drawId, row,
+      lineLabel: row.attributedLineId ? bookLines.get(row.attributedLineId)?.label ?? null : null,
+    } satisfies AttributableRow,
+    parentId: row.attributedLineId,
+  }));
+  const parentKeys = new Set([...bidLines.map((line) => lineKey(line.lineId)), ...orderRows.map(({ row }) => row.key)]);
+  const children = new Map<string, AttributableRow[]>();
+  for (const { row, parentId } of [...orderRows, ...charges]) {
+    if (!parentId) continue;
+    const parent = lineKey(parentId);
+    const siblings = children.get(parent);
+    if (siblings) siblings.push(row);
+    else children.set(parent, [row]);
+  }
+  const placed = new Set<string>();
+  function append(row: AttributableRow, indented = false) {
+    if (placed.has(row.key)) return;
+    placed.add(row.key);
+    sheet.push(indented ? { ...row, indented } : row);
+    for (const child of children.get(row.key) ?? []) append(child, true);
+  }
   for (const group of groupLinesForPacket(book, bidLines)) {
     sheet.push({ kind: 'band', key: `band:${group.categoryId}`, className: 'row-band-category', name: bandName(group.heading, group.code) });
     const items = new Map<string, DrawHelperRow[]>();
@@ -153,7 +189,7 @@ export function drawSheetRows(book: DrawBook, lines: readonly DrawHelperRow[], d
     for (const line of group.lines) {
       const item = bookLines.get(line.lineId);
       if (!item?.itemId) {
-        sheet.push(lineRow(line));
+        append(lineRow(line));
         continue;
       }
       const siblings = items.get(item.itemId);
@@ -165,7 +201,7 @@ export function drawSheetRows(book: DrawBook, lines: readonly DrawHelperRow[], d
           name: bandName(item.itemName, item.itemCode),
         });
       }
-      sheet.push(...siblings.map(lineRow));
+      for (const sibling of siblings) append(lineRow(sibling));
     }
   }
   const costPlusJob = book.pricing === 'cost_plus';
@@ -180,29 +216,22 @@ export function drawSheetRows(book: DrawBook, lines: readonly DrawHelperRow[], d
   // A Fixed-Price-only job, and a job whose every line is Cost-Plus, keeps "Lines total".
   const linesLabel = !costPlusJob && bidLines.some((line) => line.pricing === 'cost_plus') ? 'Fixed-price total' : 'Lines total';
   sheet.push({ kind: 'total', key: 'total', className: 'row-total', label: linesLabel, totals });
-  const orderLines = new Map(lines.filter((line) => line.changeOrderId).map((line) => [line.changeOrderId, line]));
-  const orders = book.changeOrders ?? [];
-  const approved = orders.flatMap((order) => {
-    const line = orderLines.get(order.changeOrderId);
-    return order.status === 'approved' && line ? [{ number: order.number, line }] : [];
-  }).sort((a, b) => a.number - b.number).map(({ line }) => line);
-  const drafts = orders.filter((order) => order.status === 'draft');
-  if (editable || approved.length || drafts.length) {
+  const ordersAbove = orderRows.filter(({ row }) => placed.has(row.key)).length;
+  const orderLabel = ordersAbove === 0 ? 'Change orders total' : `Change orders total (${ordersAbove} shown under their lines)`;
+  if (editable || orderRows.length) {
     sheet.push({ kind: 'band', key: 'band:change-orders', className: 'row-band-category', name: 'Change orders' });
-    sheet.push(...approved.map(lineRow));
-    for (const order of drafts) {
-      sheet.push({ kind: 'change-order-draft', key: lineKey(order.changeOrderId), className: 'draws-line', order });
+    for (const { row, parentId } of orderRows) {
+      if (!parentId || !parentKeys.has(lineKey(parentId))) append(row);
     }
+    // Still show every row if older saved links do not lead back to a visible root.
+    for (const { row } of orderRows) append(row);
     if (editable) sheet.push({ kind: 'change-order-add', key: 'change-orders-add', className: 'draws-contingency-add' });
-    const orderTotals = drawLineTotals(approved, columns);
+    const orderTotals = drawLineTotals(approved.map(({ line }) => line), columns);
     if (costPlusJob) orderTotals.billableCents = orderTotals.approvedCents;
-    sheet.push({ kind: 'total', key: 'change-orders-total', className: 'row-total', label: 'Change orders total', totals: orderTotals });
+    sheet.push({ kind: 'total', key: 'change-orders-total', className: 'row-total', label: orderLabel, totals: orderTotals });
   }
   sheet.push({ kind: 'band', key: 'band:contingency', className: 'row-band-category', name: book.contingency.label });
-  for (const { drawId, row } of sheetContingencyCharges(draws)) {
-    const line = row.attributedLineId ? book.lines.find((item) => item.lineId === row.attributedLineId) : undefined;
-    sheet.push({ kind: 'contingency', key: contingencyKey(row.rowId), className: 'draws-contingency-row', drawId, row, lineLabel: line?.label ?? null });
-  }
+  for (const { row } of charges) append(row);
   if (editable) sheet.push({ kind: 'add', key: 'contingency-add', className: 'draws-contingency-add' });
   sheet.push({
     kind: 'total', key: 'whole-job', className: 'row-total', label: 'Total, whole job',

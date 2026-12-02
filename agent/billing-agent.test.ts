@@ -182,6 +182,14 @@ async function agentBillsAStandaloneInvoice(tracked: Call, label: string) {
   // 2. A customer.
   const customer = ok(await call('billing.create_customer', { requestId: 'customer-a', customerId: 'cus-syn-a', name: 'Synthetic Customer A', billingAddress: '2 Sample Avenue' })).data.customer;
   assert.equal((ok(await call('billing.list_customers', { query: 'synthetic' })).customers as Result[]).length, 1);
+  const compoundDraft = ok(await call('billing.create_invoice', { requestId: 'compound-draft', invoiceId: 'inv-compound' }));
+  const compound = ok(await call('billing.create_invoice_customer', {
+    invoiceId: 'inv-compound', baseRevision: compoundDraft.revision, requestId: 'compound-customer', name: 'Sample Compound',
+  }));
+  assert.equal(compound.data.invoice.draft.customerId, compound.data.customer.customerId);
+  assert.equal(compound.revision, compoundDraft.revision + 1);
+  ok(await call('billing.remove_invoice', { invoiceId: 'inv-compound', baseRevision: compound.revision, requestId: 'remove-compound' }));
+
 
   // 3. A draft with two lines: tax and total are missing, not zero, and issue is refused.
   const draft = ok(await call('billing.create_invoice', { requestId: 'draft-1', invoiceId: 'inv-syn-1', customerId: customer.customerId }));
@@ -364,6 +372,8 @@ test('the full run: standalone and Draw invoices across the app transport, the r
     } }));
     const customer = ok(await mcp('billing.create_customer', { requestId: 'run-customer', customerId: 'cus-run-a', name: 'Synthetic Customer A', billingAddress: '2 Sample Avenue' })).data.customer;
     assert.equal((ok(await mcp('billing.list_customers', {})).customers as Result[]).length, 1);
+
+
 
     // 2. A standalone draft with two lines: tax and total missing, not zero; issue refused until a rate is set.
     let revision = ok(await cli('billing.create_invoice', { requestId: 'run-draft', invoiceId: 'inv-run-1', customerId: customer.customerId })).revision as number;
@@ -550,6 +560,13 @@ test('the full run: standalone and Draw invoices across the app transport, the r
     database.invoices[drawInvoiceId].issue.face.waiver.body = 'Tampered synthetic wording.';
     writeFileSync(billingPath, JSON.stringify(database));
     refusedWith(await mcp('billing.reprint_invoice', { invoiceId: drawInvoiceId }), 'invoice_face_mismatch');
+
+    const compoundDraft = ok(await cli('billing.create_invoice', { requestId: 'run-compound-draft', invoiceId: 'inv-run-compound' }));
+    const compound = ok(await mcp('billing.create_invoice_customer', {
+      invoiceId: 'inv-run-compound', baseRevision: compoundDraft.revision, requestId: 'run-compound-customer', name: 'Sample Compound',
+    }));
+    assert.equal(compound.data.invoice.draft.customerId, compound.data.customer.customerId);
+    ok(await cli('billing.remove_invoice', { invoiceId: 'inv-run-compound', baseRevision: compound.revision, requestId: 'run-remove-compound' }));
 
     // 11. Between them the CLI and MCP called every Billing operation.
     const billingNames = billingOperations.map((operation) => operation.name).sort();

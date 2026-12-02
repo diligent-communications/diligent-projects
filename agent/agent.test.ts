@@ -155,7 +155,7 @@ async function syntheticJob(call: Call, jobId: string, label: string, attach: (i
   const incomplete = ok(await run('estimate.read', { jobId }));
   assert.deepEqual((incomplete.items as Array<{ itemId: string }>).find((item) => item.itemId === 'flooring-and-doors'), {
     itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors',
-    lineIds: ['carpet', 'exterior-doors'], costCents: null, markupCents: null, chargeCents: null, incompleteCount: 1, overriddenCount: 0,
+    lineIds: ['carpet', 'exterior-doors'], costCents: null, markupCents: null, chargeCents: null, incompleteCount: 1, overriddenCount: 0, taxableLineCount: 2,
   });
   assert.equal((incomplete.categories as Array<{ categoryId: string; chargeCents: number }>).find((category) => category.categoryId === 'flooring')?.chargeCents, 0);
   ok(await run('estimate.set_quantity', { jobId, baseRevision: 4, requestId: `${jobId}-doors`, lineId: 'exterior-doors', quantity: 2 }));
@@ -164,7 +164,7 @@ async function syntheticJob(call: Call, jobId: string, label: string, attach: (i
   assert.equal((estimate.total as { formatted: string }).formatted, '$1,210.00');
   assert.deepEqual((estimate.items as Array<{ itemId: string }>).find((item) => item.itemId === 'flooring-and-doors'), {
     itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors',
-    lineIds: ['carpet', 'exterior-doors'], costCents: 90000, markupCents: 9000, chargeCents: 99000, incompleteCount: 0, overriddenCount: 0,
+    lineIds: ['carpet', 'exterior-doors'], costCents: 90000, markupCents: 9000, chargeCents: 99000, incompleteCount: 0, overriddenCount: 0, taxableLineCount: 2,
   });
   assert.equal((estimate.categories as Array<{ categoryId: string; chargeCents: number }>).find((category) => category.categoryId === 'flooring')?.chargeCents, 99000);
   ok(await run('estimate.set_manual_cost', { jobId, baseRevision: 5, requestId: `${jobId}-manual`, lineId: 'materials', manualCostCents: 25000 }));
@@ -293,7 +293,7 @@ async function syntheticEstimateEdits(call: Call, api: string, jobId: string, la
   refusedWith(await call('estimate.rename_category', { jobId, baseRevision: category.baseRevision, requestId: 'stale-rename', categoryId: 'sample', name: 'Stale' }), 'stale_base_revision');
   await edit('put_item', { itemId: 'sample', categoryId: 'sample', code: '1210', name: 'First item' });
   await edit('put_item', { itemId: 'second', categoryId: 'sample', name: 'Second item' });
-  await edit('put_line', { lineId: 'sample', itemId: 'sample', name: 'Decimal sample', unit: 'ft', unitCostCents: 800 });
+  await edit('put_line', { lineId: 'sample', itemId: 'sample', name: 'Decimal sample', unit: 'ft', unitCostCents: 800, taxable: false });
   await edit('put_line', { lineId: 'second', itemId: 'second', name: 'Disposable line', unitCostCents: 1, quantityThousandths: 2500, markupBps: 0 });
   await edit('put_line', { lineId: 'third', itemId: 'second', name: 'Disposable with item' });
   await edit('set_quantity', { lineId: 'sample', quantityThousandths: 12500 });
@@ -315,6 +315,12 @@ async function syntheticEstimateEdits(call: Call, api: string, jobId: string, la
   await edit('remove_line', { lineId: 'second' });
   await edit('remove_item', { itemId: 'second' });
   await edit('remove_category', { categoryId: 'sample' });
+  const rate = await edit('set_tax_rate', { taxRateBps: 840 });
+  assert.equal(ok(await call('estimate.set_tax_rate', rate)).replayed, true);
+  const tick = await edit('set_taxable', { lineIds: ['materials', 'carpet'], taxable: false });
+  assert.equal(ok(await call('estimate.set_taxable', tick)).replayed, true);
+  refusedWith(await call('estimate.set_taxable', { ...tick, baseRevision, requestId: 'unknown-tax-line', lineIds: ['materials', 'absent'], taxable: true }), 'unknown_line');
+  refusedWith(await call('estimate.set_tax_rate', { ...rate, baseRevision, requestId: 'bad-tax-rate', taxRateBps: 10_001 }), 'tax_rate_out_of_range');
   estimate = ok(await call('estimate.read', { jobId }));
   assert.deepEqual((estimate.items as Array<{ itemId: string; lineIds: string[] }>).find(({ itemId }) => itemId === 'framing')?.lineIds, ['sample', 'materials']);
   assert.ok(!(estimate.categories as Array<{ categoryId: string }>).some(({ categoryId }) => categoryId === 'sample'));
@@ -324,6 +330,11 @@ async function syntheticEstimateEdits(call: Call, api: string, jobId: string, la
   assert.equal(app.job.snapshot.draft?.defaultMarkupBps, 1500);
   assert.deepEqual(app.job.snapshot.draft?.lines.find(({ lineId }) => lineId === 'sample')?.itemId, 'framing');
   assert.equal(app.packet?.lines.find(({ id }) => id === 'sample')?.quantity, 12.5);
+  assert.equal(app.packet?.lines.find(({ id }) => id === 'sample')?.taxable, false, 'put_line preserves an explicitly unticked line');
+  assert.equal(app.packet?.lines.find(({ id }) => id === 'materials')?.taxable, false);
+  assert.equal(app.packet?.taxRateBps, 840);
+  assert.deepEqual(app.packet?.tax, { taxableCents: 99_000, taxCents: 8_316, totalWithTaxCents: 151_816, partial: false });
+  assert.deepEqual(app.packet?.tax, estimate.tax);
 }
 
 test('an agent runs the synthetic Estimate job through the CLI, and its preview is the app\'s', async () => {
@@ -332,7 +343,10 @@ test('an agent runs the synthetic Estimate job through the CLI, and its preview 
     // PROJECTS_ACTOR_KIND is not an option: every write below must still be recorded as an agent.
     const env = { PROJECTS_API: api.api, PROJECTS_ACTOR_LABEL: 'Synthetic CLI agent', PROJECTS_ACTOR_KIND: 'person' };
     const call: Call = async (operation, input) => {
-      const result = await runProjects([operation, '--input', JSON.stringify(input)], env);
+      const args = operation === 'estimate.set_taxable' || operation === 'estimate.set_tax_rate'
+        ? Object.entries(input).flatMap(([name, value]) => [`--${name}`, Array.isArray(value) ? JSON.stringify(value) : String(value)])
+        : ['--input', JSON.stringify(input)];
+      const result = await runProjects([operation, ...args], env);
       const answer = JSON.parse(result.stdout) as OperationAnswer;
       assert.equal(result.code, answer.ok ? 0 : 1);
       return answer;
@@ -1039,5 +1053,61 @@ test('a number that is not a plain whole number is refused through CLI flags, CL
   } finally {
     mcp.kill();
     await api.close();
+  }
+});
+
+test('New customer returns identical records through the app HTTP, CLI and MCP routes', async () => {
+  const app = await startApi();
+  const cli = await startApi();
+  const mcp = await startApi();
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ['--experimental-strip-types', 'agent/mcp-server.ts', '--api', mcp.api, '--actor-label', 'Synthetic MCP'],
+    cwd: root, stderr: 'pipe',
+  });
+  const client = new Client({ name: 'synthetic-customer-test', version: '0.0.0' });
+  try {
+    await client.connect(transport);
+    const http = async (api: string, name: string, input: Record<string, unknown>): Promise<OperationAnswer> => {
+      const response = await fetch(`${api}/api/operations/${name}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ input, actor: { kind: 'person' } }),
+      });
+      return await response.json() as OperationAnswer;
+    };
+    const cliCall = async (name: string, input: Record<string, unknown>): Promise<OperationAnswer> => {
+      const result = await runProjects([name, ...Object.entries(input).flatMap(([key, value]) => [`--${key}`, String(value)])], {
+        PROJECTS_API: cli.api,
+      });
+      assert.equal(result.code, 0, result.stderr || result.stdout);
+      return JSON.parse(result.stdout) as OperationAnswer;
+    };
+    const mcpCall = async (name: string, input: Record<string, unknown>): Promise<OperationAnswer> => {
+      const result = await client.callTool({ name: name.replace('.', '_'), arguments: input });
+      assert.equal(Boolean(result.isError), false, JSON.stringify(result.content));
+      return result.structuredContent as OperationAnswer;
+    };
+    const invoiceId = 'inv-parity';
+    for (const { api } of [app, cli, mcp]) {
+      ok(await http(api, 'billing.create_invoice', { invoiceId, requestId: 'draft-parity' }));
+    }
+    const fields = { name: 'Synthetic Parity', billingAddress: '10 Sample Ave', phone: '555-0104', email: 'parity@example.invalid' };
+    for (const [name, input] of [
+      ['billing.create_customer', { ...fields, requestId: 'direct-parity' }],
+      ['billing.create_invoice_customer', { ...fields, invoiceId, baseRevision: 1, requestId: 'compound-parity' }],
+    ] as const) {
+      const expected = ok(await http(app.api, name, input)).data;
+      assert.deepEqual(ok(await cliCall(name, input)).data, expected);
+      assert.deepEqual(ok(await mcpCall(name, input)).data, expected);
+    }
+    const customers = ok(await http(app.api, 'billing.list_customers', {}));
+    assert.deepEqual(ok(await cliCall('billing.list_customers', {})), customers);
+    assert.deepEqual(ok(await mcpCall('billing.list_customers', {})), customers);
+    const invoice = ok(await http(app.api, 'billing.get_invoice', { invoiceId }));
+    assert.deepEqual(ok(await cliCall('billing.get_invoice', { invoiceId })), invoice);
+    assert.deepEqual(ok(await mcpCall('billing.get_invoice', { invoiceId })), invoice);
+  } finally {
+    await client.close();
+    await Promise.all([app.close(), cli.close(), mcp.close()]);
   }
 });

@@ -48,6 +48,29 @@ test('a cell you can change is a flat box that carries its state for the corner 
   assert.equal(message, '<span class="cell-message" role="alert"><span class="cell-message-text">Enter a whole quantity</span><button type="button" class="cell-message-revert">Revert</button></span>');
 });
 
+test('the footer follows pending cell text over a saved or offline sheet record', async () => {
+  const status = await vite.ssrLoadModule('/src/shell/status.ts') as typeof import('../shell/status.ts');
+  const saved = { key: 'draws', name: 'Draws', short: 'Saved', detail: 'Every change to these Draws is saved.', state: 'synced', tone: 'ok' } as const;
+  const offline = { ...saved, short: 'Not sent', detail: 'One edit is waiting on this device.', state: 'local', tone: 'busy', action: { label: 'Check now', run: () => undefined } } as const;
+  status.setStatusItem(saved);
+  const releaseFirst = status.trackPendingSheetEdit(saved.key);
+  const releaseSecond = status.trackPendingSheetEdit(saved.key);
+  try {
+    assert.equal(status.statusItems().find((item) => item.key === saved.key)?.short, 'Not saved');
+    status.setStatusItem(offline);
+    const pending = () => status.statusItems().find((item) => item.key === saved.key);
+    assert.equal(pending()?.short, 'Not saved');
+    assert.match(pending()?.detail ?? '', /waiting on this device/);
+    assert.equal(pending()?.action, offline.action);
+    releaseFirst();
+    assert.equal(pending()?.short, 'Not saved', 'the other cell still has uncommitted text');
+    releaseSecond();
+    assert.equal(pending(), offline, 'committing or reverting the last cell restores the current record status');
+  } finally {
+    status.removeStatusItem(saved.key);
+  }
+});
+
 test('regression: a blur from a redraw the app causes never saves half-typed text; only the person leaving the cell saves', async () => {
   const { cellBlurHandler } = await vite.ssrLoadModule('/src/grid/cells.tsx') as CellsModule;
   // The saved quantity is 120. A stray "q", then Backspace: the box is empty, its row's class changes, and the grid
