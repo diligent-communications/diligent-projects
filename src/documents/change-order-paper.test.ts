@@ -66,13 +66,11 @@ test('sample order wording marks packets with order pages and blocks issue only 
     { code: 'change_order_not_draft' });
 });
 
-test('extended scope stops within 26 lines and leaves the issued signature on the page', () => {
+test('extended scope reflows in full and leaves the issued signature on one page', () => {
   const scope = Array.from({ length: 30 }, (_, index) => `Synthetic scope line ${index + 1}.`).join('\n');
   const { second } = workedDrawPaper({ 1: { scope } }, wording);
   const page = pageText(second)[2]!;
-  assert.equal(page.match(/Synthetic scope line/g)?.length, 26);
-  assert.match(page, /Synthetic scope line 26\.…/);
-  assert.doesNotMatch(page, /Synthetic scope line 27\./);
+  assert.ok(page.replace(/\s+/g, ' ').includes(scope.replace(/\s+/g, ' ')));
   const framed = framePaper(drawPaper(second, sampleBusiness)).pages[2]!;
   const signatureBox = framed.filter((element) => element.kind === 'box').at(-1);
   assert.ok(signatureBox?.kind === 'box');

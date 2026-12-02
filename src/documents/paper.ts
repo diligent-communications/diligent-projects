@@ -21,8 +21,8 @@ export type PaperPageBlock =
   | { kind: 'metric-boxes'; entries: readonly { label: string; value: string; size?: number }[]; height?: number; advance?: number }
   | { kind: 'progress'; portion: number | null; detail: string }
   | { kind: 'work-list'; heading: string; entries: readonly { name: string; amount: string; detail?: PaperText }[]; note?: string; attachment?: string }
-  | { kind: 'titled-copy'; heading: string; title: string; subheading: string; body: string; status: { label: string; value: string }; maxLines: number }
-  | { kind: 'authorization'; heading: string; body?: string; lines: readonly { label: string; name?: string; date?: string }[] };
+  | { kind: 'titled-copy'; heading: string; title: string; subheading: string; body: string; status: { label: string; value: string } }
+  | { kind: 'authorization'; heading: string; body?: string; signatureGap?: number; lines: readonly { label: string; name?: string; date?: string }[] };
 
 export type FixedTableColumn = { heading: string; width: number; kind: 'text' | 'money'; bold?: boolean };
 export type FixedTableRow = {

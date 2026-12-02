@@ -333,17 +333,25 @@ function framePageBlocks(blocks: readonly PaperPageBlock[], width: number, start
         // Leave room below the approval rule for the shared authorization box when present.
         const authorization = blocks.find((entry) => entry.kind === 'authorization');
         const signatureSpace = authorization
-          ? 17 + 24 + authorizationLines(authorization.body, span - 24).length * 10 + authorization.lines.length * 46
+          ? 17 + 24 + authorizationLines(authorization.body, span - 24).length * 10 + (authorization.signatureGap ?? 0)
+            + authorization.lines.length * 46
           : 0;
-        const available = end - y - 113 - signatureSpace;
-        const limit = Math.min(block.maxLines, Math.max(1, Math.floor(available / 10.5) + 1));
-        const lines = wrappedText(block.body, span, 10);
-        for (const [index, line] of lines.slice(0, limit).entries()) {
-          const clipped = index === limit - 1 && lines.length > limit;
-          const value = clipped ? `${line.trimEnd()}…` : line;
-          commands.push(text(value, margin, y + 63 + index * 10.5, fit(value, span, 10, 'plain')));
+        const available = Math.max(12, end - y - 113 - signatureSpace);
+        let size = 10;
+        let lines = wrappedText(block.body, span, size);
+        if ((lines.length - 1) * (size + 0.5) > available) {
+          // Reflow long scope on the same page without dropping any of its text.
+          const copy = block.body.replace(/\s+/g, ' ');
+          lines = wrappedText(copy, span, size);
+          while ((lines.length - 1) * (size + 0.5) > available) {
+            size *= 0.95;
+            lines = wrappedText(copy, span, size);
+          }
         }
-        y += 84 + (Math.min(lines.length, limit) - 1) * 10.5;
+        for (const [index, line] of lines.entries()) {
+          commands.push(text(line, margin, y + 63 + index * (size + 0.5), size));
+        }
+        y += 84 + (lines.length - 1) * (size + 0.5);
         commands.push({ ...rule(margin, y, span), ink: 'rule' },
           text(block.status.label, margin, y + 16, 9, 'bold', 'muted'),
           text(block.status.value, margin + 70, y + 16, 10));
@@ -361,6 +369,7 @@ function framePageBlocks(blocks: readonly PaperPageBlock[], width: number, start
           commands.push(text(line, x, y + 8, 8, 'plain', 'muted'));
           y += 10;
         }
+        y += block.signatureGap ?? 0;
         for (const line of block.lines) {
           y += 20;
           if (line.name) commands.push(text(line.name, x + 2, y - 8, fit(line.name, lineWidth - 75, 18, 'script'), 'script'));

@@ -54,9 +54,10 @@ export function drawPaper(packet: DrawPacketView, business: Business, logo?: Pap
       ] },
       { kind: 'titled-copy', heading: 'What changed', title: order.description,
         subheading: 'Scope of the change', body: order.scope?.trim() || 'No description recorded for this change order.',
-        status: { label: 'Approval', value: 'Approved' }, maxLines: 26 },
+        status: { label: 'Approval', value: 'Approved' } },
       ...(!draft ? [{
-        kind: 'authorization' as const, heading: 'Authorization', body: changeOrderAuthorization?.body, lines: signatureLines,
+        kind: 'authorization' as const, heading: 'Authorization', body: changeOrderAuthorization?.body,
+        signatureGap: 10, lines: signatureLines,
       }] : []),
     ],
   }));
