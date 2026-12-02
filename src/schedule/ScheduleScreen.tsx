@@ -20,6 +20,7 @@ import { CellInput, CellMessage, useCellSelection } from '../grid/cells';
 import { SheetGrid, useNarrowScreen, type SheetRow } from '../grid/SheetGrid';
 import { ViewHead } from '../shell/AppShell';
 import { HelperPane } from '../shell/HelperPane';
+import { usePendingSheetEdit } from '../shell/status';
 import {
   cancelLink,
   clearAnchorEffect,
@@ -84,6 +85,7 @@ function CommitField<T>({
 }) {
   const [text, setText] = useState(value);
   const [error, setError] = useState('');
+  usePendingSheetEdit('schedule', text !== value || error !== '');
   const errorId = useId();
   const reportRefusal = useContext(FieldRefusal);
   useEffect(() => {
