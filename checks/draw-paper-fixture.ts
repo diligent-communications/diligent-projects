@@ -1,6 +1,6 @@
 import { applyDrawCommand, type DrawCommand } from '../src/draws/commands.ts';
 import { syntheticDrawBook } from '../src/draws/fixtures.ts';
-import type { DrawAuthorization, DrawBook } from '../src/draws/model.ts';
+import type { ChangeOrderDetails, DrawAuthorization, DrawBook } from '../src/draws/model.ts';
 import { buildDraftPacketPreview, reprintPacket } from '../src/draws/packet.ts';
 
 export const authorization: DrawAuthorization = {
@@ -13,14 +13,15 @@ export function reprintWorked(book: DrawBook, drawId: string) {
   return { ...packet, paper: packet.paper };
 }
 
-export function paperCommands(book: DrawBook, commands: DrawCommand[], wording?: DrawAuthorization) {
+export function paperCommands(book: DrawBook, commands: DrawCommand[], wording?: DrawAuthorization, orderWording?: DrawAuthorization) {
   return commands.reduce((next, command, index) => applyDrawCommand(next, command, {
     actor: { kind: 'agent' }, requestId: `paper-test-${index}`, now: '2041-04-07T12:00:00.000Z',
     chargeId: `paper-charge-${index}`, authorization: wording,
+    changeOrderAuthorization: orderWording,
   }), book);
 }
 
-export function workedDrawPaper() {
+export function workedDrawPaper(orderDetails: Partial<Record<number, ChangeOrderDetails>> = {}, orderWording?: DrawAuthorization) {
   const book = syntheticDrawBook(825);
   book.jobLabel = 'Training Workshop';
   book.categories[0]!.code = '1100';
@@ -37,7 +38,7 @@ export function workedDrawPaper() {
   const commands: DrawCommand[] = [];
   for (const [number, amountCents, description] of [[1, 4531, 'Add window stops'], [2, 1839, 'Fit vent grille']] as const) {
     const changeOrderId = `order-${number}`;
-    commands.push({ type: 'add_change_order', changeOrder: { changeOrderId, amountCents, description, taxable: true } },
+    commands.push({ type: 'add_change_order', changeOrder: { changeOrderId, amountCents, description, taxable: true, ...orderDetails[number] } },
       { type: 'approve_change_order', changeOrderId, approvedBy: 'Synthetic Customer', approvedOn: '2041-04-06' });
   }
   const amounts = (drawId: string, entries: [string, number][]): DrawCommand[] =>
@@ -53,9 +54,9 @@ export function workedDrawPaper() {
       taxable: true, rowId: 'reserve-1', description: 'Extra threshold', amountCents: 1589, attributedLineId: 'scope-3', costCode: '1113',
     } },
   );
-  const progress = paperCommands(book, commands, authorization);
+  const progress = paperCommands(book, commands, authorization, orderWording);
   const first = reprintWorked(progress, 'first');
-  const draft = buildDraftPacketPreview(progress, 'second', authorization);
+  const draft = buildDraftPacketPreview(progress, 'second', authorization, orderWording);
   const final = paperCommands(progress, [
     { type: 'issue_draw', drawId: 'second', issueDate: '2041-04-07' },
     { type: 'set_manual_cost', lineId: 'cost-entry', manualCostCents: 2232 },
@@ -69,8 +70,8 @@ export function workedDrawPaper() {
     { type: 'add_contingency_row', drawId: 'third', row: {
       taxable: true, rowId: 'reserve-2', description: 'Extra trim', amountCents: 1188, attributedLineId: null, costCode: '1115',
     } },
-  ], authorization);
-  return { first, draft, progress, second: reprintWorked(final, 'second'), final, third: buildDraftPacketPreview(final, 'third', authorization) };
+  ], authorization, orderWording);
+  return { first, draft, progress, second: reprintWorked(final, 'second'), final, third: buildDraftPacketPreview(final, 'third', authorization, orderWording) };
 }
 
 export function overflowDrawPaper() {

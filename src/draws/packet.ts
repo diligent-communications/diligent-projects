@@ -9,6 +9,7 @@ import {
   issuedDraws,
   issuedTaxCredits,
   lineCeilingCents,
+  lineContractCents,
   otherDraftIds,
   priorBilledCents,
   recordedCostCents,
@@ -148,6 +149,7 @@ export type PacketMeta = {
   /** Business issue date (`YYYY-MM-DD`); empty on a draft preview. */
   issueDate: string;
   authorization?: DrawAuthorization;
+  changeOrderAuthorization?: DrawAuthorization;
 };
 
 /**
@@ -243,7 +245,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
       const path = [categories.get(line.categoryId)?.code, line.itemCode, line.itemName].filter(Boolean).join(' • ');
       paperLines.push({
         lineId, categoryId: line.categoryId, name: label, scope: scheduleScope(line),
-        values: scheduleValues(recorded == null ? approvedCents : ceiling, priorCents, currentCents),
+        values: scheduleValues(lineContractCents(line, recorded, ceiling), priorCents, currentCents),
         ...note,
         ...(note.note ? { coverDetail: { text: note.note, face: 'italic' } }
           : path ? { coverDetail: { text: path, face: 'plain' } } : {}),
@@ -292,6 +294,8 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
       attributedLineId: order.attributedLineId, costCode: order.costCode,
       approvedCents, priorCents, currentCents, remainingCents,
       taxable: line.taxable,
+      ...(order.scheduleImpactDays !== undefined ? { scheduleImpactDays: order.scheduleImpactDays } : {}),
+      ...(order.scope !== undefined ? { scope: order.scope } : {}),
       ...(line.note ? { note: line.note } : {}),
     });
   }
@@ -387,7 +391,8 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
     pricing: book.pricing ?? 'fixed_price',
     costPlus,
     costs,
-    ...(book.amountsIncludeTax ? { paper: freezeDrawPaper(sections, meta.authorization) } : {}),
+    ...(book.amountsIncludeTax ? { paper: freezeDrawPaper(sections, meta.authorization,
+      billedChangeOrders(changeOrders).length ? meta.changeOrderAuthorization : undefined) } : {}),
     charges: totals.charges,
     poolFunded: ledger.fundedCents != null,
     contingency: {
@@ -431,6 +436,9 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
 export function buildPacketSnapshot(book: DrawBook, drawId: string, meta: PacketMeta): DrawPacketSnapshot & PacketVersion2 {
   if (!book.amountsIncludeTax) throw new DrawsError('estimate_tax_inclusive_required');
   const view = buildDrawPacket(book, drawId, meta);
+  if (view.paper?.changeOrderAuthorization?.sample) {
+    throw new DrawsError('wording_is_sample', { paper: 'change_order.authorization' });
+  }
   const { taxableCents, taxCents, subtotalCents, customerChargeCents } = view.totals;
   if (!view.invoiceLines || taxableCents == null || taxCents == null || subtotalCents == null || customerChargeCents == null) {
     throw new DrawsError(view.taxRateBps == null ? 'tax_rate_missing' : 'billed_taxable_missing');
@@ -443,11 +451,18 @@ export function buildPacketSnapshot(book: DrawBook, drawId: string, meta: Packet
   return deepFreeze({ ...content, digest: packetDigest(content) });
 }
 
+/** Deduce the attached order pages from the billing frozen in the packet. */
+export function billedChangeOrders(orders: readonly PacketChangeOrder[]): PacketChangeOrder[] {
+  return orders.filter((order) => order.priorCents > 0 || order.currentCents > 0).sort((a, b) => a.number - b.number);
+}
+
 /**
  * A full line-by-line preview of a draft's packet, built by the same builder issue uses. It has the
  * Draw number it would get if issued now, and no charge or digest yet.
  */
-export function buildDraftPacketPreview(book: DrawBook, drawId: string, authorization?: DrawAuthorization): PacketVersion2 & PacketViewFields {
+export function buildDraftPacketPreview(
+  book: DrawBook, drawId: string, authorization?: DrawAuthorization, changeOrderAuthorization?: DrawAuthorization,
+): PacketVersion2 & PacketViewFields {
   const draw = findDraw(book, drawId);
   if (draw.status !== 'draft') throw new DrawsError('draw_already_issued', { drawId });
   const view = buildDrawPacket(book, drawId, {
@@ -456,6 +471,7 @@ export function buildDraftPacketPreview(book: DrawBook, drawId: string, authoriz
     issuedAt: '',
     issueDate: '',
     authorization,
+    changeOrderAuthorization,
   });
   return { ...view, digest: null };
 }
@@ -481,6 +497,7 @@ export type IssueRequest = {
   /** The Billing customer to bill; left out, the invoice bills the Draw book's customer label. */
   billToCustomerId?: string | null;
   authorization?: DrawAuthorization;
+  changeOrderAuthorization?: DrawAuthorization;
 };
 
 /**
@@ -505,6 +522,7 @@ export function issueDraw(book: DrawBook, request: IssueRequest): DrawBook {
     issuedAt: request.issuedAt,
     issueDate,
     authorization: request.authorization,
+    changeOrderAuthorization: request.changeOrderAuthorization,
   });
   const next = structuredClone(book);
   const target = findDraw(next, request.drawId);

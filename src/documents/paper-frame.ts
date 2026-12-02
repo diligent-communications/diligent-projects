@@ -233,7 +233,7 @@ function sectionHeader(
   const { name, address, website, email, logo } = paper.letterhead;
   const addressLines = address ? wrappedText(address.trim().replace(/\r?\n\s*/g, ', '), span * 0.54, 8) : [];
   const addressDepth = Math.max(0, addressLines.length - 1) * 9;
-  const bottom = (narrow ? 81 : 95) + addressDepth;
+  const bottom = (narrow ? 81 : section.header.compactRule ? 93 : 95) + addressDepth;
   const commands: PaperCommand[] = [];
   if (logo) {
     const scale = Math.min(146 / logo.width, logoHeight / logo.height);
@@ -259,7 +259,13 @@ function sectionHeader(
   return { commands, bottom };
 }
 
-function framePageBlocks(blocks: readonly PaperPageBlock[], width: number, start: number) {
+function authorizationLines(body: string | undefined, width: number) {
+  if (!body) return [];
+  const [first, ...rest] = body.trim().split(/\r?\n/);
+  return [first, rest.join(' ')].filter(Boolean).flatMap((paragraph) => wrappedText(paragraph!, width, 8));
+}
+
+function framePageBlocks(blocks: readonly PaperPageBlock[], width: number, start: number, end: number) {
   const right = width - margin;
   const span = width - margin * 2;
   const commands: PaperCommand[] = [];
@@ -272,22 +278,23 @@ function framePageBlocks(blocks: readonly PaperPageBlock[], width: number, start
           const end = side === 'right';
           const x = end ? right : margin;
           const available = span * (end ? 0.33 : 0.65);
+          const valueSize = end ? block.rightSize ?? 18 : 18;
           commands.push(text(label, x, y + 14, 8, 'bold', 'muted', end),
-            text(value, x, y + (end ? 36 : 34), fit(value, available, 18, 'bold'), 'bold', 'dark', end),
-            text(detail, x, y + 50, fit(detail, available, end ? 9 : 10, 'plain'), 'plain', 'muted', end));
+            text(value, x, y + (end && valueSize === 18 ? 36 : 34), fit(value, available, valueSize, 'bold'), 'bold', 'dark', end));
+          if (detail) commands.push(text(detail, x, y + 50, fit(detail, available, end ? 9 : 10, 'plain'), 'plain', 'muted', end));
         }
-        y += 72;
+        y += block.advance ?? 72;
         break;
       }
       case 'metric-boxes': {
         const boxWidth = span / block.entries.length;
-        for (const [{ label, value }, i] of block.entries.map((entry, index) => [entry, index] as const)) {
+        for (const [{ label, value, size }, i] of block.entries.map((entry, index) => [entry, index] as const)) {
           const x = margin + i * boxWidth;
-          commands.push({ kind: 'box', x, y, width: boxWidth, height: 42, ink: 'rule' },
+          commands.push({ kind: 'box', x, y, width: boxWidth, height: block.height ?? 42, ink: 'rule' },
             text(label, x + 10, y + 14, fit(label, boxWidth - 20, 7, 'bold'), 'bold', 'muted'),
-            text(value, x + 10, y + 32, fit(value, boxWidth - 20, 12, 'bold'), 'bold'));
+            text(value, x + 10, y + (block.height ? 34 : 32), fit(value, boxWidth - 20, size ?? 12, 'bold'), 'bold'));
         }
-        y += 64;
+        y += block.advance ?? 64;
         break;
       }
       case 'progress':
@@ -311,11 +318,46 @@ function framePageBlocks(blocks: readonly PaperPageBlock[], width: number, start
           commands.push({ ...rule(margin, y + 21, span), ink: 'rule' });
           y += 25;
         }
-        if (block.note) {
-          commands.push(text(block.note, margin, y + 10, fit(block.note, span, 8, 'plain'), 'plain', 'muted'));
+        for (const note of [block.note, block.attachment]) {
+          if (!note) continue;
+          const lines = wrappedText(note, span, 8);
+          commands.push(...lines.map((line, i) => text(line, margin, y + 10 + i * 10, 8, 'plain', 'muted')));
+          y += (lines.length - 1) * 10;
           y += 15;
         }
         break;
+      case 'titled-copy': {
+        commands.push(text(block.heading, margin, y + 13, 11, 'bold'),
+          text(block.title, margin, y + 29, fit(block.title, span, 12, 'bold'), 'bold'),
+          text(block.subheading, margin, y + 49, 9, 'bold', 'muted'));
+        // Leave room below the approval rule for the shared authorization box when present.
+        const authorization = blocks.find((entry) => entry.kind === 'authorization');
+        const signatureSpace = authorization
+          ? 17 + 24 + authorizationLines(authorization.body, span - 24).length * 10 + (authorization.signatureGap ?? 0)
+            + authorization.lines.length * 46
+          : 0;
+        const available = Math.max(12, end - y - 113 - signatureSpace);
+        let size = 10;
+        let lines = wrappedText(block.body, span, size);
+        if ((lines.length - 1) * (size + 0.5) > available) {
+          // Reflow long scope on the same page without dropping any of its text.
+          const copy = block.body.replace(/\s+/g, ' ');
+          lines = wrappedText(copy, span, size);
+          while ((lines.length - 1) * (size + 0.5) > available) {
+            size *= 0.95;
+            lines = wrappedText(copy, span, size);
+          }
+        }
+        for (const [index, line] of lines.entries()) {
+          commands.push(text(line, margin, y + 63 + index * (size + 0.5), size));
+        }
+        y += 84 + (lines.length - 1) * (size + 0.5);
+        commands.push({ ...rule(margin, y, span), ink: 'rule' },
+          text(block.status.label, margin, y + 16, 9, 'bold', 'muted'),
+          text(block.status.value, margin + 70, y + 16, 10));
+        y += 29;
+        break;
+      }
       case 'authorization': {
         y += 17;
         const top = y;
@@ -323,15 +365,11 @@ function framePageBlocks(blocks: readonly PaperPageBlock[], width: number, start
         const lineWidth = Math.min(348, span - 24);
         commands.push(text(block.heading, x, y + 16, 11, 'bold'));
         y += 24;
-        if (block.body) {
-          const [first, ...rest] = block.body.trim().split(/\r?\n/);
-          for (const paragraph of [first, rest.join(' ')].filter(Boolean)) {
-            for (const line of wrappedText(paragraph!, span - 24, 8)) {
-              commands.push(text(line, x, y + 8, 8, 'plain', 'muted'));
-              y += 10;
-            }
-          }
+        for (const line of authorizationLines(block.body, span - 24)) {
+          commands.push(text(line, x, y + 8, 8, 'plain', 'muted'));
+          y += 10;
         }
+        y += block.signatureGap ?? 0;
         for (const line of block.lines) {
           y += 20;
           if (line.name) commands.push(text(line.name, x + 2, y - 8, fit(line.name, lineWidth - 75, 18, 'script'), 'script'));
@@ -447,7 +485,7 @@ function frameSections(paper: PaperDescription, width: number, height: number) {
   for (const section of paper.sections!) {
     const { bottom } = sectionHeader(paper, section, width);
     const contents = section.kind === 'table-pages' ? frameFixedTable(section, bottom, height - 137)
-      : [framePageBlocks(section.blocks, width, bottom + 16)];
+      : [framePageBlocks(section.blocks, width, bottom + 16, footerY - 5)];
     for (const [index, commands] of contents.entries()) {
       const { left, center, right } = section.footer;
       const full: PaperCommand[] = [];

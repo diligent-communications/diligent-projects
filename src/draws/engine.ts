@@ -46,6 +46,11 @@ export function lineCeilingCents(book: DrawBook, line: DrawLine): number | null 
   return checkedSum(entries.map(({ price }) => price!.grossCents));
 }
 
+/** The published contract basis is distinct from the ceiling that controls new billing. */
+export function lineContractCents(line: DrawLine, recordedCost: number | null, ceiling: number | null) {
+  return line.pricing === 'cost_plus' && recordedCost != null ? ceiling : line.approvedCents;
+}
+
 export function findDraw(book: DrawBook, drawId: string): Draw {
   const draw = book.draws.find((item) => item.drawId === drawId);
   if (!draw) throw new DrawsError('unknown_draw', { drawId });
@@ -282,7 +287,8 @@ export type DrawHelperRow = {
   categoryId: string;
   label: string;
   done: boolean;
-  approvedCents: number;
+  acceptedCents: number;
+  approvedCents: number | null;
   ceilingCents: number | null;
   priorBilledCents: number;
   actualDrawCents: number;
@@ -337,6 +343,7 @@ export function drawHelperRow(book: DrawBook, drawId: string, lineId: string, ch
   const target = targetBeforeTaxCents(basis, line.markupBps);
   const taxable = (choices ?? drawLineTaxChoices(book, draw)).get(lineId) ?? null;
   const ceiling = lineCeilingCents(book, line);
+  const approved = lineContractCents(line, recorded, ceiling);
   const rate = draw.issue ? draw.issue.snapshot.taxRateBps : acceptedDrawTaxRate(book);
   const inclusive = draw.issue ? draw.issue.snapshot.amountsIncludeTax : book.amountsIncludeTax;
   const grossTarget = line.pricing === 'cost_plus' ? ceiling
@@ -366,7 +373,8 @@ export function drawHelperRow(book: DrawBook, drawId: string, lineId: string, ch
     categoryId: line.categoryId,
     label: line.label,
     done: line.done,
-    approvedCents: line.approvedCents,
+    acceptedCents: line.approvedCents,
+    approvedCents: approved,
     ceilingCents: ceiling,
     priorBilledCents: prior,
     actualDrawCents: actual,

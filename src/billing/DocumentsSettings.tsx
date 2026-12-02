@@ -84,7 +84,7 @@ export function DocumentsRows({ initial, reload, render }: { initial: WordingSta
     { id: exclusionsId, title: exclusionTitle, status: status.lists[exclusionsId] }] as const;
   const switchId = 'waiver-on-every-draw';
   const rows: DocumentSettingsRows = Object.fromEntries(entries.map((entry) => [
-    entry.id, <SettingsRow key={entry.id} id={entry.id} title={entry.title} description={wordingSummary(entry.status, entry.id === 'draw.authorization')}>
+    entry.id, <SettingsRow key={entry.id} id={entry.id} title={entry.title} description={wordingSummary(entry.status, entry.id === 'draw.authorization' || entry.id === 'change_order.authorization')}>
       <button type="button" className="button" aria-label={`View ${entry.title}`} onClick={() => setPaper(entry.id)}>View</button>
     </SettingsRow>,
   ]));

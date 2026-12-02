@@ -6,15 +6,17 @@ import {
   isWholeCents,
   localBusinessDate,
   maxBillDocumentBytes,
+  maxChangeOrderScopeLength,
   maxCostCodeLength,
   type Actor,
   type BillDocument,
   type ChangeOrder,
   type ChangeOrderApproval,
+  type ChangeOrderDetails,
   type DrawBook,
 } from './model.ts';
 
-export type ChangeOrderChanges = {
+export type ChangeOrderChanges = ChangeOrderDetails & {
   taxable?: boolean;
   description?: string;
   amountCents?: number;
@@ -30,6 +32,35 @@ export type ChangeOrderInput = ChangeOrderChanges & {
 };
 
 type RecordContext = { actor: Actor; now: string; requestId: string };
+
+export function changeOrderDetails(details: ChangeOrderDetails): ChangeOrderDetails {
+  const { scheduleImpactDays, scope } = details;
+  if (scheduleImpactDays != null && !isWholeCents(scheduleImpactDays)) {
+    throw new DrawsError('change_order_schedule_impact_invalid');
+  }
+  if (scope != null && (typeof scope !== 'string' || scope.length > maxChangeOrderScopeLength)) {
+    throw new DrawsError('change_order_scope_invalid');
+  }
+  return {
+    ...(scheduleImpactDays !== undefined ? { scheduleImpactDays } : {}),
+    ...(scope !== undefined ? { scope: scope?.trim() || null } : {}),
+  };
+}
+
+export function scheduleImpactText(days: number | null | undefined): string {
+  return days ? `+${days} ${days === 1 ? 'day' : 'days'}` : 'None';
+}
+
+export type ChangeOrderFormDetails = { scheduleImpactDays?: string; scope?: string };
+
+export function parseChangeOrderDetails(fields: ChangeOrderFormDetails): ChangeOrderDetails {
+  const days = fields.scheduleImpactDays?.trim();
+  if (days && !/^\d+$/.test(days)) throw new DrawsError('change_order_schedule_impact_invalid');
+  return changeOrderDetails({
+    scheduleImpactDays: days === undefined ? undefined : days ? Number(days) : null,
+    scope: fields.scope,
+  });
+}
 
 export function findChangeOrder(book: DrawBook, changeOrderId: string): ChangeOrder {
   const order = book.changeOrders?.find((item) => item.changeOrderId === changeOrderId);
@@ -62,7 +93,8 @@ function editDraft(book: DrawBook, changes: ChangeOrderChanges, draft?: ChangeOr
   if (costCode !== null && (typeof costCode !== 'string' || costCode.length > maxCostCodeLength)) throw new DrawsError('cost_code_invalid');
   const taxable = changes.taxable === undefined ? draft?.taxable : changes.taxable;
   if (taxable !== undefined && typeof taxable !== 'boolean') throw new DrawsError('taxable_required', { field: 'taxable' });
-  return { description: description.trim(), amountCents, attributedLineId, costCode: costCode?.trim() || null, taxable };
+  return { description: description.trim(), amountCents, attributedLineId, costCode: costCode?.trim() || null, taxable,
+    ...changeOrderDetails(changes) };
 }
 
 function replaceOrder(book: DrawBook, order: ChangeOrder): DrawBook {
@@ -141,13 +173,13 @@ function recordApproval(approvedBy: string, approvedOn: string, context: RecordC
   return { approvedBy: approvedBy.trim(), approvedOn, recordedAt: context.now, actor: context.actor, requestId: context.requestId };
 }
 
-export function approveChangeOrder(book: DrawBook, changeOrderId: string, approvedBy: string, approvedOn: string, context: RecordContext): DrawBook {
+export function approveChangeOrder(book: DrawBook, changeOrderId: string, approvedBy: string, approvedOn: string, context: RecordContext, details: ChangeOrderDetails = {}): DrawBook {
   const draft = findDraftOrder(book, changeOrderId);
   if (draft.taxable === undefined) throw new DrawsError('taxable_required', { changeOrderId, field: 'taxable' });
   const approval = recordApproval(approvedBy, approvedOn, context);
   const highestNumber = (book.changeOrders ?? []).reduce((highest, order) => Math.max(highest, order.number ?? 0), 0);
   const number = checkedAdd(highestNumber, 1);
-  const next = replaceOrder(book, { ...draft, status: 'approved', number, approval });
+  const next = replaceOrder(book, { ...draft, ...changeOrderDetails(details), status: 'approved', number, approval });
   const categories = book.categories.some((category) => category.categoryId === changeOrdersCategoryId)
     ? book.categories
     : [...book.categories, { categoryId: changeOrdersCategoryId, name: 'Change orders' }];

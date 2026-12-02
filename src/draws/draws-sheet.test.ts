@@ -285,7 +285,7 @@ test('Draws sheet: a finished line is closed, and an issued Draw has no add row'
   assert.ok(locked.every((row) => row.kind !== 'add' && row.kind !== 'change-order-add'), 'no add row once the Draw cannot change');
 });
 
-test('Cost-Plus uses the accepted estimate, recorded ceiling and remaining capacity separately', () => {
+test('Cost-Plus sheet figures use the recorded basis after pricing and the estimate before pricing', () => {
   const book = syntheticDrawBook();
   const foundation = book.lines[0]!;
   Object.assign(foundation, { pricing: 'cost_plus', markupBps: 1000, manualCostCents: 5 });
@@ -293,9 +293,10 @@ test('Cost-Plus uses the accepted estimate, recorded ceiling and remaining capac
     { type: 'set_line_amount', drawId: 'd1', lineId: foundation.lineId, currentCents: 6 });
   const { lines, amounts, sheet } = sheetFor(mixed);
   const row = lines.find((line) => line.lineId === foundation.lineId)!;
-  assert.equal(row.approvedCents, foundation.approvedCents);
+  assert.equal(row.acceptedCents, foundation.approvedCents);
+  assert.equal(row.approvedCents, 6);
   assert.equal(lineLimitCell(row, false), 0);
-  assert.equal(lineLimitCell(row, true), 6);
+  assert.equal(lineLimitCell(row, true), 0);
   assert.equal(sheet[sheet.findIndex((item) => item.key === 'band:cat-site') + 1]?.key, lineKey(foundation.lineId));
   const mixedTotal = sheet.find((item) => item.key === 'total');
   assert.ok(mixedTotal?.kind === 'total');
@@ -309,15 +310,15 @@ test('Cost-Plus uses the accepted estimate, recorded ceiling and remaining capac
   const whole = sheetFor(mixed);
   const missing = whole.lines.find((line) => line.lineId === 'ln-paint-b')!;
   assert.equal(missing.unusedAllowanceCents, 0);
-  assert.equal(lineLimitCell(missing, false), null);
-  assert.equal(lineLimitCell(missing, true), null);
+  assert.equal(lineLimitCell(missing, false), missing.acceptedCents);
+  assert.equal(lineLimitCell(missing, true), missing.acceptedCents);
   const wholeTotal = whole.sheet.find((item) => item.key === 'total');
   assert.ok(wholeTotal?.kind === 'total');
   assert.equal(wholeTotal.label, 'Lines total', 'a job whose every line is Cost-Plus keeps Lines total');
-  assert.equal(wholeTotal.totals.billableCents, null);
+  assert.equal(wholeTotal.totals.billableCents, 3_300_000);
   const jobTotal = whole.sheet.at(-1);
   assert.ok(jobTotal?.kind === 'total' && jobTotal.key === 'whole-job');
-  assert.equal(jobTotal.totals.leftCents, null, 'a missing ceiling is not a zero contribution to the job total');
+  assert.equal(jobTotal.totals.leftCents, 3_300_000, 'the estimate contributes before costs are recorded');
 });
 
 test('an attributed approved order sits under its line and an unlinked draft stays in the Change orders band', () => {
@@ -479,11 +480,11 @@ test('every Draw column agrees with its packet and the whole-job row includes at
   assert.deepEqual(drawJobSummary(booked), { contractCents: 4_310_000, billedCents: 1_283_000, leftCents: 3_027_000 });
   const { amounts: columnTotals, ...jobFigures } = total.totals;
   assert.deepEqual(jobFigures, {
-    approvedCents: 4_310_000, finalCents: 4_538_000, differenceCents: 228_000, leftCents: 3_708_000,
+    approvedCents: 5_110_000, finalCents: 5_138_000, differenceCents: 28_000, leftCents: 3_708_000,
   });
   const foundation = lines.find((line) => line.lineId === 'ln-foundation')!;
   assert.equal(foundation.ceilingCents, 1_800_000, 'the cost retained its counted 0% tax price');
-  assert.deepEqual(lineFinish(foundation), { finalCents: 1_200_000, differenceCents: 200_000 });
+  assert.deepEqual(lineFinish(foundation), { finalCents: 1_800_000, differenceCents: 0 });
   assert.deepEqual(lineFinish(lines.find((line) => line.lineId === 'co-1')!), { finalCents: 10_000, differenceCents: 0 });
   assert.deepEqual(lineFinish(lines.find((line) => line.lineId === 'ln-walls')!), { finalCents: 2_400_000, differenceCents: 0 });
   const charges = sheet.filter((row) => row.kind === 'contingency');

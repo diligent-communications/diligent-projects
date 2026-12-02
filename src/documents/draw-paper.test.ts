@@ -4,6 +4,8 @@ import { authorization, overflowDrawPaper, paperCommands, reprintWorked, workedD
 import { make, sampleBusiness } from '../../checks/paper-fixture.ts';
 import { buildDraftPacketPreview, reprintPacket, verifyPacket } from '../draws/packet.ts';
 import { syntheticDrawBook } from '../draws/fixtures.ts';
+import { drawHelperRow } from '../draws/engine.ts';
+import { lineFinish, lineLimitCell } from '../draws/sheet-figures.ts';
 import { drawPaper } from './draw-paper.ts';
 import { framePaper, type PaperCommand } from './paper-frame.ts';
 
@@ -58,14 +60,15 @@ test('draft and issued renderings use the same facts, note styling and separate 
   assert.match(draftCover!, /DRAFT Draw 2\nDRAFT NOT FOR SIGNATURE/);
   assert.match(draftCover!, /Not issued\nThis Draw\n\$87\.82\n7 billed line items/);
   assert.match(draftCover!, /48\.7% billed through DRAFT Draw 2  •  \$118\.43 total billed/);
-  assert.doesNotMatch(draftCover!, /SAMPLE|Authorization|Customer signs by hand|attached to this packet/);
+  assert.doesNotMatch(draftCover!, /SAMPLE|Authorization|Customer signs by hand/);
+  assert.match(draftCover!, /Change Order 1 is attached to this packet\./);
   assert.match(draftSchedule!, /DRAFT Draw 2.*Not issued\nPage 1 of 1/);
   assert.match(draftSchedule!, /1100 - Site work/);
   assert.match(draftSchedule!, /1111 - Joinery 1  Face panel/);
   assert.equal(draftSchedule!.match(/Cabinet set/g)?.length, 1);
   assert.match(draftSchedule!, /SCOPE OF WORK\nCONTRACT\nPREVIOUS\nTHIS DRAW\nREMAINING\nPROJECTED\nVARIANCE/);
   assert.doesNotMatch(draftCover! + draftSchedule!, /\b(tax|due|paid|fingerprint|waiver)\b|Contract allowances|Cabinet component|synthetic unbilled note/i);
-  for (const page of framePaper(draftPaper).pages) {
+  for (const page of framePaper(draftPaper).pages.slice(0, 2)) {
     assert.equal(words(page).find(({ value }) => value === 'Finish checked during the mock inspection.')?.face, 'italic');
   }
   assert.match(Buffer.from(make(draftPaper)).toString('latin1'), /\/BaseFont \/Helvetica-Oblique/);
@@ -164,4 +167,41 @@ test('a draft from before tax-inclusive estimate acceptance cannot render a PDF'
   const legacyDraft = buildDraftPacketPreview({ ...progress, amountsIncludeTax: undefined }, 'second');
   assert.equal(legacyDraft.paper, undefined);
   assert.throws(() => drawPaper(legacyDraft, sampleBusiness), { code: 'estimate_tax_inclusive_required' });
+});
+
+test('a corrected billed Cost-Plus row keeps the reviewer’s negative Remaining in the issued PDF basis', () => {
+  const { progress } = workedDrawPaper();
+  const corrected = paperCommands(progress, [
+    { type: 'issue_draw', drawId: 'second' },
+    { type: 'set_manual_cost', lineId: 'cost-entry', manualCostCents: 500 },
+    { type: 'create_draft', drawId: 'third' },
+    { type: 'set_line_amount', drawId: 'third', lineId: 'scope-1', currentCents: 1 },
+    { type: 'issue_draw', drawId: 'third' },
+  ]);
+  const packet = reprintWorked(corrected, 'third');
+  assert.deepEqual(details(packet).find((row) => row.name === 'Finish supplies')?.values, [650, 1302, 0, -652, 1302, 652]);
+  assert.equal(packet.paper.totals[3], packet.paper.cover.balanceCents);
+  assert.equal(details(reprintWorked(corrected, 'second')).find((row) => row.name === 'Finish supplies')?.values[0], 1302);
+  const row = drawHelperRow(corrected, 'third', 'cost-entry');
+  assert.equal(row.approvedCents, 650);
+  assert.equal(lineLimitCell(row, true), -652);
+  assert.deepEqual(lineFinish(row), { finalCents: 1302, differenceCents: 652 });
+});
+
+test('Cost-Plus sheet figures follow the Schedule before, during and after recording costs', () => {
+  const { progress, final } = workedDrawPaper();
+  const before = structuredClone(progress);
+  const line = before.lines.find((row) => row.lineId === 'cost-entry')!;
+  line.manualCostCents = null;
+  delete line.manualCostEntries;
+  before.draws[1]!.entries = before.draws[1]!.entries.filter(({ lineId }) => lineId !== 'cost-entry');
+  for (const [book, draw, approved, left] of [
+    [before, 'second', 4806, 4806], [progress, 'second', 1302, 0], [final, 'third', 4807, 0],
+  ] as const) {
+    const row = drawHelperRow(book, draw, 'cost-entry');
+    assert.equal(row.approvedCents, approved);
+    assert.equal(lineLimitCell(row, false), left);
+    assert.equal(lineLimitCell(row, true), left);
+    assert.deepEqual(lineFinish(row), { finalCents: approved, differenceCents: 0 });
+  }
 });

@@ -10,14 +10,21 @@ export function drawJobSummary(book: DrawBook) {
 }
 
 export function lineFinish({ approvedCents, toDateCents }: DrawHelperRow) {
+  if (approvedCents == null) return { finalCents: null, differenceCents: null };
   const finalCents = Math.max(approvedCents, toDateCents);
   return { finalCents, differenceCents: finalCents - approvedCents };
 }
 
-/** A Cost-Plus job's limit column shows the billable ceiling; other jobs show capacity left. */
+/** Cost-Plus rows show the signed balance on their current contract basis. */
 export function lineLimitCell(line: DrawHelperRow, costPlusJob: boolean): number | null {
+  if (line.pricing === 'cost_plus') return line.approvedCents == null ? null : line.approvedCents - line.toDateCents;
   if (line.ceilingCents === null) return null;
   return costPlusJob ? line.ceilingCents : line.unusedAllowanceCents;
+}
+
+/** A subtotal is unknown if one of its components is still unpriced. */
+export function sumKnown(values: readonly (number | null)[]): number | null {
+  return values.every((value): value is number => value !== null) ? checkedSum(values) : null;
 }
 
 /** A reopened draft retains its former number and position. Unnumbered drafts stay in book order. */
@@ -42,14 +49,12 @@ export function sheetContingencyCharges(draws: readonly Draw[]) {
 }
 
 export function wholeJobFigures(book: DrawBook, lines: readonly DrawHelperRow[]) {
-  const approvedCents = checkedSum(lines.map((line) => line.approvedCents));
+  const approvedCents = sumKnown(lines.map((line) => line.approvedCents));
   const limits = lines.map((line) => lineLimitCell(line, book.pricing === 'cost_plus'));
   const contingencyTotal = checkedSum(book.draws.map((draw) => contingencyCents(book, draw)));
-  const finalCents = checkedSum([contingencyTotal, ...lines.map((line) => lineFinish(line).finalCents)]);
-  const leftCents = limits.some((limit) => limit === null)
-    ? null
-    : checkedSum(limits.flatMap((limit) => limit === null ? [] : [limit]));
-  return { approvedCents, finalCents, differenceCents: finalCents - approvedCents, leftCents };
+  const finalCents = sumKnown([contingencyTotal, ...lines.map((line) => lineFinish(line).finalCents)]);
+  const leftCents = sumKnown(limits);
+  return { approvedCents, finalCents, differenceCents: finalCents == null || approvedCents == null ? null : finalCents - approvedCents, leftCents };
 }
 
 export type WholeJobFigures = ReturnType<typeof wholeJobFigures>;

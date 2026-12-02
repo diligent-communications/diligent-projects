@@ -2,6 +2,8 @@ import { displayDate } from '../ui/display-date.ts';
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { FormDialog } from '../shell/FormDialog.tsx';
 import { formatMoney, messageForCode } from './model.ts';
+import { ChangeOrderDetailsFields } from './ChangeOrderDetailsFields.tsx';
+import { parseChangeOrderDetails, scheduleImpactText } from './change-orders.ts';
 import {
   approvalActions, approvalCommand, approvalConfirmation, approvalDialogState, approvalTransition, closeAgainLine, openedDraftHeld,
   type ApprovalDialogState, type ApprovalEvent, type ApprovalFields, type LiveChangeOrder, type PinnedChangeOrder,
@@ -61,12 +63,12 @@ export function ApproveChangeOrderDialog({
   applyRef.current = apply;
 
   const orderApproved = live.changeOrderId === pin.changeOrderId && live.status === 'approved';
-  const { approvedBy, approvedOn } = live;
+  const { approvedBy, approvedOn, scheduleImpactDays, scope } = live;
   useLayoutEffect(() => {
     if (state.step === 'unanswered' && orderApproved) {
-      applyRef.current({ type: 'settled', approved: { approvedBy, approvedOn } });
+      applyRef.current({ type: 'settled', approved: { approvedBy, approvedOn, scheduleImpactDays, scope } });
     }
-  }, [state.step, orderApproved, approvedBy, approvedOn]);
+  }, [state.step, orderApproved, approvedBy, approvedOn, scheduleImpactDays, scope]);
 
   const onFieldsRef = useRef(onFields);
   onFieldsRef.current = onFields;
@@ -94,6 +96,8 @@ export function ApproveChangeOrderDialog({
       </button>
     );
   });
+  const confirmationDetails = state.step === 'confirm' ? parseChangeOrderDetails(state.fields)
+    : state.step === 'unanswered' ? state.payload : null;
 
   return (
     <FormDialog title="Approve change order" onClose={() => apply({ type: 'dismiss' })} onSubmit={submit} actions={actions}>
@@ -102,6 +106,10 @@ export function ApproveChangeOrderDialog({
           <div><dt>Description</dt><dd>{pin.description}</dd></div>
           <div><dt>Amount</dt><dd>{formatMoney(pin.amountCents)}</dd></div>
           <div><dt>For</dt><dd>{pin.lineLabel}</dd></div>
+          {confirmationDetails ? <>
+            <div><dt>Schedule impact</dt><dd>{scheduleImpactText(confirmationDetails.scheduleImpactDays)}</dd></div>
+            {confirmationDetails.scope ? <div><dt>Scope of the change</dt><dd>{confirmationDetails.scope}</dd></div> : null}
+          </> : null}
           {state.step === 'unanswered' && state.payload ? (
             <>
               <div><dt>Customer who approved</dt><dd>{state.payload.approvedBy}</dd></div>
@@ -137,6 +145,8 @@ export function ApproveChangeOrderDialog({
               />
             </label>
             {state.fieldErrors.approvedOn ? <p id={dayErrorId} className="field-error" role="alert">{state.fieldErrors.approvedOn}</p> : null}
+            <ChangeOrderDetailsFields fields={state.fields} errors={state.fieldErrors}
+              onChange={(field, value) => apply({ type: 'edit', field, value })} />
           </>
         ) : null}
         {state.step === 'confirm' ? <p>{approvalConfirmation(pin.description, pin.amountCents)}</p> : null}
