@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs, { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -62,7 +63,7 @@ function setup(t: TestContext, file: string, create: typeof jobFixture | typeof 
   const rename = fs.renameSync;
   let published = original;
   let left = failures;
-  t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+  const renameMock = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
     assert.equal(to, destination);
     const source = String(from);
     assert.equal(dirname(source), directory);
@@ -78,7 +79,34 @@ function setup(t: TestContext, file: string, create: typeof jobFixture | typeof 
     return 'timed-out';
   });
   syncBuiltinESMExports();
-  return { ...store, directory, destination, original, failure, sources, waits, release: () => { left = 0; } };
+  return { ...store, directory, destination, original, failure, sources, waits, renameMock, release: () => { left = 0; } };
+}
+
+function saveInFreshProcess(directory: string, file: string) {
+  const entry = file === 'jobs.json' ? './job-store.ts' : './draws-store.ts';
+  const script = `
+    import assert from 'node:assert/strict';
+    import * as stores from ${JSON.stringify(new URL(entry, import.meta.url).href)};
+    const [directory, file, requestId, label] = process.argv.slice(1);
+    let result;
+    if (file === 'jobs.json') {
+      const store = stores.createJobStore(directory);
+      result = store.apply('SYN-ATOMIC-JOB', { opId: requestId, baseRevision: 1, contentHash: label },
+        (current) => ({ ...current, customerName: label }));
+    } else {
+      const store = stores.createDrawsStore(directory);
+      const [jobId] = store.jobIds();
+      const meta = { actor: { kind: 'person' }, operation: 'draws.save', at: '2026-01-02T03:04:05Z' };
+      result = store.apply(jobId, { requestId, baseRevision: 1, contentHash: label, meta },
+        (current) => ({ book: { ...current, jobLabel: label }, data: null }));
+    }
+    assert.ok(result.status === 'accepted' && !result.replayed);
+  `;
+  const child = spawnSync(process.execPath,
+    ['--experimental-strip-types', '--input-type=module', '--eval', script, directory, file, requestId, editedLabel],
+    { encoding: 'utf8', timeout: 5000 });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, child.stderr);
 }
 
 for (const [file, create] of [['jobs.json', jobFixture], ['draws.json', drawsFixture]] as const) {
@@ -144,7 +172,9 @@ for (const [file, create] of [['jobs.json', jobFixture], ['draws.json', drawsFix
 
     assert.throws(store.write, (error) => error === store.failure);
     const held = store.sources[0]!;
+    const receipt = `${held}.failed.tmp`;
     assert.ok(existsSync(held));
+    assert.ok(existsSync(receipt));
     assert.deepEqual(readFileSync(store.destination), store.original);
     assert.deepEqual(store.saved(), { revision: 1, label: originalLabel, edits: 0 });
 
@@ -158,8 +188,46 @@ for (const [file, create] of [['jobs.json', jobFixture], ['draws.json', drawsFix
     const label = 'Synthetic later revision';
     assert.equal(store.write(2, 'synthetic-store-edit-2', label).status, 'accepted');
     assert.equal(existsSync(held), false);
-    assert.deepEqual(cleanup, [held, held, held]);
+    assert.equal(existsSync(receipt), false);
+    assert.deepEqual(cleanup, [held, held, held, receipt]);
     assert.equal(readFileSync(otherStage, 'utf8'), otherBytes);
     assert.deepEqual(store.saved(), { revision: 3, label, edits: 1 });
+  });
+
+  test(`${file} reclaims a failed stage in a fresh process without touching an active write`, (t) => {
+    const store = setup(t, file, create, 'EBUSY', Infinity);
+    const remove = fs.rmSync;
+    let locked = true;
+    t.mock.method(fs, 'rmSync', (path: fs.PathLike, options?: fs.RmOptions) => {
+      if (locked && path === store.sources[0]) throw Object.assign(new Error('Synthetic stage lock'), { code: 'EACCES' });
+      return remove(path, options);
+    });
+    syncBuiltinESMExports();
+    assert.throws(store.write, (error) => error === store.failure);
+    const held = store.sources[0]!;
+    assert.ok(existsSync(held));
+    assert.deepEqual(readFileSync(store.destination), store.original);
+    assert.deepEqual(store.saved(), { revision: 1, label: originalLabel, edits: 0 });
+
+    const otherStage = `${store.destination}.01234567-89ab-4def-8123-456789abcdef.tmp`;
+    writeFileSync(otherStage, 'Synthetic unrelated stage');
+    // A receipt-shaped file with a different file identity doesn't authorize deleting this stage.
+    writeFileSync(`${otherStage}.failed.tmp`, 'projects-store-stage/v1:0:0:0\n');
+    locked = false;
+    const stopActiveWrite = Object.assign(new Error('Stop the stale test write'), { code: 'EIO' });
+    store.renameMock.mock.mockImplementation((from: fs.PathLike, to: fs.PathLike) => {
+      assert.equal(to, store.destination);
+      assert.notEqual(from, held);
+      const activeBytes = readFileSync(from);
+      saveInFreshProcess(store.directory, file);
+      assert.deepEqual(readFileSync(from), activeBytes, 'the other writer still owns its stage');
+      assert.equal(existsSync(held), false);
+      assert.equal(existsSync(`${held}.failed.tmp`), false);
+      assert.equal(readFileSync(otherStage, 'utf8'), 'Synthetic unrelated stage');
+      throw stopActiveWrite;
+    });
+    // Pause this actual store write at rename while a separate process saves and reclaims the earlier failure.
+    assert.throws(() => store.write(1, 'active-writer', 'Synthetic in-flight revision'), (error) => error === stopActiveWrite);
+    assert.deepEqual(store.saved(), { revision: 2, label: editedLabel, edits: 1 });
   });
 }
