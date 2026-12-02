@@ -13,6 +13,7 @@ import './design/paper.css';
 import { JobApp } from './ui/JobApp';
 import { deviceStorage, discardOldLayouts } from './grid/layout';
 import { startDeviceEdits } from './offline/device-edits-bridge';
+import { startAppearance } from './theme/appearance.ts';
 import './ui/job.css';
 import './billing/billing.css';
 import './design/settings.css';
@@ -24,7 +25,9 @@ if (import.meta.env.PROD && 'serviceWorker' in navigator) {
 const root = document.getElementById('root');
 if (!root) throw new Error('missing_root');
 
-discardOldLayouts(deviceStorage());
+const storage = deviceStorage();
+startAppearance(window, storage);
+discardOldLayouts(storage);
 startDeviceEdits();
 
 createRoot(root).render(

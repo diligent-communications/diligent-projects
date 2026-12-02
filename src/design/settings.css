@@ -71,6 +71,10 @@
 .settings-block .form-page > .section-head { padding-block: var(--base-size-8); }
 .settings-row:has(.documents-switch) .settings-feedback { margin-inline-start: var(--base-size-8); }
 
+@media (pointer: fine) {
+  [data-setting="theme-mode"] .segmented .button { min-height: var(--control-small-size); }
+}
+
 @media (min-width: 1000px) {
   [data-route="settings"] .sidebar-brand,
   .settings-head { min-height: var(--shell-strip-height); }

@@ -21,8 +21,14 @@ export function RowToggle({ name, expanded, onToggle }: {
         if (action === 'open' || action === 'close') onToggle(action === 'open');
         if (action === 'previous' || action === 'next') {
           const row = event.currentTarget.closest('.tabulator-row');
-          const adjacent = action === 'previous' ? row?.previousElementSibling : row?.nextElementSibling;
-          adjacent?.querySelector<HTMLButtonElement>('.row-toggle')?.focus();
+          const sibling = action === 'previous' ? 'previousElementSibling' : 'nextElementSibling';
+          for (let adjacent = row?.[sibling]; adjacent; adjacent = adjacent[sibling]) {
+            const toggle = adjacent.querySelector<HTMLButtonElement>('.row-toggle');
+            if (toggle) {
+              toggle.focus();
+              break;
+            }
+          }
         }
       }}
     >

@@ -11,6 +11,7 @@ import {
   manualCostBaseline,
   manualCostTextUnapplied,
   parseManualCostCents,
+  readEstimateDraft,
   reconnect,
   renameEstimateLine,
   setManualCost,
@@ -21,13 +22,15 @@ import {
 } from '../estimate/model';
 import { commitQuantityText, pendingQuantityCommits, quantityEditUnresolved, quantityFieldAfterTyping, reconcileManualCostField, reconcileQuantityField, refusedQuantityField, savePendingQuantities, visiblePendingEdits, withoutPendingLines, type PendingQuantitySave, type ManualCostField, type PendingEstimateEdits, type QuantityField } from '../estimate/quantity-input';
 import { CellInput, CellMessage } from '../grid/cells';
+import { openRowsStore } from '../grid/open-rows';
+import { RowToggle } from '../grid/RowToggle';
 import { SheetGrid, useNarrowScreen, type SheetRow } from '../grid/SheetGrid';
 import { HelperPane } from '../shell/HelperPane';
 import { removeStatusItem, setStatusItem } from '../shell/status';
 import { maxProposalTextLength, proposalContent, ProposalInputError, setProposalPlans, setProposalScheduleTemplate } from '../estimate/proposal';
 import { findScheduleTemplate, scheduleTemplates } from '../schedule/templates';
 import type { JobDocument } from '../jobs/revision';
-import { editProposalRow, estimateColumns, estimateNarrow, estimateSheetRows, lineIdOfKey, lineKey, type ProposalField, type ProposalSheetRow } from './estimate-sheet';
+import { editProposalRow, estimateColumns, estimateNarrow, estimatePhoneColumns, estimatePhoneValue, estimateSheetRows, keepPendingItems, lineIdOfKey, lineKey, type ProposalField, type ProposalSheetRow } from './estimate-sheet';
 import { ProposalPane, ProposalPlans } from './ProposalPane';
 
 const template = freezeTemplate(templateData as EstimateTemplate);
@@ -39,8 +42,8 @@ function money(cents: number | null, status?: string) {
 }
 
 /** The Helper column's one word, and the pane's: Calculated, or Manual cost in the red tone. */
-function HelperWord({ overridden }: { overridden: boolean }) {
-  return overridden ? <span className="status-word tone-red">Manual cost</span> : <span className="helper-word">Calculated</span>;
+function HelperWord({ overridden, manualLabel = 'Manual cost' }: { overridden: boolean; manualLabel?: string }) {
+  return overridden ? <span className="status-word tone-red">{manualLabel}</span> : <span className="helper-word">Calculated</span>;
 }
 
 export function EstimateScreen({
@@ -73,8 +76,13 @@ export function EstimateScreen({
     onPendingChange((current) => ({ ...current, quantityFields: recipe(current.quantityFields) }));
   };
   const rows = useMemo(() => estimateRows(template, draft), [draft]);
+  const structured = useMemo(() => readEstimateDraft(draft, template), [draft]);
+  const openStore = useMemo(() => openRowsStore(`estimate:${draft.jobId}`), [draft.jobId]);
+  const [openItems, setOpenItems] = useState(() => openStore.load());
+  const itemIds = useMemo(() => new Set(structured.items.map(({ itemId }) => itemId)), [structured]);
   const visible = useMemo(() => amountLocked ? { quantityFields: {}, manualCostFields: {} } : visiblePendingEdits(pending, template, draft), [pending, draft, amountLocked]);
   const visibleQuantities = visible.quantityFields;
+  const expandedItems = useMemo(() => keepPendingItems(structured, openItems, visibleQuantities), [structured, openItems, visibleQuantities]);
   const visibleRef = useRef(visibleQuantities);
   visibleRef.current = visibleQuantities;
   const onChangeRef = useRef(onChange);
@@ -191,7 +199,13 @@ export function EstimateScreen({
   }
 
   const proposal = proposalContent(draft);
-  const sheet = useMemo(() => estimateSheetRows(rows, draft, amountLocked), [rows, draft, amountLocked]);
+  const sheet = useMemo(() => estimateSheetRows(rows, structured, { open: expandedItems, locked: amountLocked }), [rows, structured, expandedItems, amountLocked]);
+
+  function setExpandedItems(requested: ReadonlySet<string>) {
+    const next = keepPendingItems(structured, requested, visibleQuantities);
+    setOpenItems(next);
+    openStore.save(next, itemIds);
+  }
   const proposalPending = !amountLocked && Object.keys(proposalFields).length > 0;
   useEffect(() => {
     if (amountLocked) setProposalFields({});
@@ -309,14 +323,52 @@ export function EstimateScreen({
     };
   }
 
+  const titleColumn = narrow ? estimateNarrow.main : 'code';
   const sheetRows: SheetRow[] = sheet.map((row) => {
+    const sideValue = estimatePhoneValue(row);
+    const totalColumn = narrow && sideValue === 'charge' ? estimateNarrow.side : 'charge';
     if (row.kind === 'band') {
       return {
         key: row.key,
         className: row.className,
         values: {},
-        cells: { item: <div className="cell band-title">{row.name}</div> },
+        cells: {
+          [titleColumn]: <div className="cell band-title">{row.name}</div>,
+          [totalColumn]: row.chargeCents === undefined ? undefined : <div className="cell cell-money estimate-band-total">{money(row.chargeCents)}</div>,
+        },
         fallback: <strong>{row.name}</strong>,
+      };
+    }
+    if (row.kind === 'item') {
+      const { itemId } = row;
+      const lineLabel = `${row.lineCount} ${row.lineCount === 1 ? 'line' : 'lines'}`;
+      const code = row.code && <span className="estimate-code">{row.code}</span>;
+      const total = row.pricePending ? <span className="status-text tone-yellow">Price pending</span> : money(row.chargeCents);
+      const status = <span className={row.manualCount ? 'status-text tone-red' : 'helper-word'}>{row.helperLabel}</span>;
+      function toggle(expanded: boolean) {
+        const next = new Set(expandedItems);
+        if (expanded) next.add(itemId);
+        else next.delete(itemId);
+        setExpandedItems(next);
+      }
+      return {
+        key: row.key, className: row.className, values: {},
+        cells: {
+          code: <div className="cell cell-text">{code}</div>,
+          item: <div className="cell cell-main">
+            <div className="estimate-item-label">
+              {narrow ? code : null}
+              <RowToggle name={row.name} expanded={row.expanded} onToggle={toggle} />
+            </div>
+            <span className="row-narrow">{lineLabel}{row.manualCount > 0 && <> · {status}</>}</span>
+          </div>,
+          lines: <div className="cell cell-money">{row.lineCount}</div>,
+          cost: <div className="cell cell-money">{money(row.costCents)}</div>,
+          markup: <div className="cell cell-money">{money(row.markupCents)}</div>,
+          [totalColumn]: <div className="cell cell-money cell-side">{total}</div>,
+          helper: <div className="cell">{status}</div>,
+        },
+        fallback: <><strong>{row.code ? `${row.code} · ` : ''}{row.name}</strong><span>{lineLabel} · {row.helperLabel}</span>{total}</>,
       };
     }
     if (row.kind === 'total') {
@@ -325,15 +377,15 @@ export function EstimateScreen({
         className: row.className,
         values: {},
         cells: {
-          item: (
-            <div className="cell cell-main" data-estimate-total={row.chargeCents ?? 'unknown'} data-estimate-total-label={row.label}>
-              <span className="row-title">{row.label}</span>
+          [titleColumn]: (
+            <div className="cell cell-main estimate-total-label" data-estimate-total={row.chargeCents ?? 'unknown'} data-estimate-total-label={row.label}>
+              <span className="row-title" title={row.label}>{row.label}</span>
               <span className="row-narrow">Cost {row.costCents == null ? '—' : formatCents(row.costCents)}</span>
             </div>
           ),
-          quantity: <div className="cell cell-money cell-side"><span className="row-narrow">{money(row.chargeCents)}</span></div>,
           cost: <div className="cell cell-money" data-estimate-cost-total={row.costCents ?? 'unknown'}>{money(row.costCents)}</div>,
-          charge: <div className="cell cell-money">{money(row.chargeCents)}</div>,
+          markup: <div className="cell cell-money">{money(row.markupCents)}</div>,
+          [totalColumn]: <div className="cell cell-money cell-side">{money(row.chargeCents)}</div>,
         },
         fallback: <><strong>{row.label}</strong><span className="money">{row.chargeCents == null ? '—' : formatCents(row.chargeCents)}</span></>,
       };
@@ -359,20 +411,20 @@ export function EstimateScreen({
       editable: amountLocked ? [] : ['quantity'],
       cells: {
         item: (
-          <div className="cell cell-main" data-line-id={line.lineId}>
+          <div className="cell cell-main cell-indent" data-line-id={line.lineId}>
             <button type="button" className="row-title row-open" onClick={() => {
               setFocusedId(line.lineId);
               setOpenedId(line.lineId);
               setDismissedId(null);
             }}>{line.name}</button>
             <span className="row-narrow">{manualMessage
-              ? <span className="cell-flag" data-cell-state={manualError ? 'refused' : 'pending'}><HelperWord overridden={row.overridden} /></span>
-              : <HelperWord overridden={row.overridden} />} · {line.unit} · {line.projection.chargeStatus === 'out_of_range' ? 'Out of range' : formatCents(line.projection.chargeBeforeTaxCents)}</span>
+              ? <span className="cell-flag" data-cell-state={manualError ? 'refused' : 'pending'}><HelperWord overridden={row.overridden} manualLabel="Manual" /></span>
+              : <HelperWord overridden={row.overridden} manualLabel="Manual" />} · {line.unit} · {line.projection.chargeStatus === 'out_of_range' ? 'Out of range' : formatCents(line.projection.chargeBeforeTaxCents)}</span>
             {field.error ? <CellMessage onRevert={() => revertQuantity(line.lineId)}>{field.error}</CellMessage> : null}
             {manualMessage ? <CellMessage onRevert={() => revertManual(line)}>{manualMessage}</CellMessage> : null}
           </div>
         ),
-        quantity: (
+        [narrow && sideValue === 'quantity' ? estimateNarrow.side : 'quantity']: (
           <div className="cell cell-money cell-side">
             {amountLocked ? <span>{saved || '—'}</span> : <CellInput
               row={row.key}
@@ -396,8 +448,8 @@ export function EstimateScreen({
         helper: (
           <div className="cell">
             {manualMessage
-              ? <span className="cell-flag" data-cell-state={manualError ? 'refused' : 'pending'}><HelperWord overridden={row.overridden} /></span>
-              : <HelperWord overridden={row.overridden} />}
+              ? <span className="cell-flag" data-cell-state={manualError ? 'refused' : 'pending'}><HelperWord overridden={row.overridden} manualLabel="Manual" /></span>
+              : <HelperWord overridden={row.overridden} manualLabel="Manual" />}
           </div>
         ),
       },
@@ -421,12 +473,17 @@ export function EstimateScreen({
       <SheetGrid
         table="estimate"
         label="Estimate lines"
-        columns={estimateColumns}
+        columns={narrow ? estimatePhoneColumns : estimateColumns}
         narrow={estimateNarrow}
         rows={sheetRows}
         rowNoun="lines"
         empty="This estimate has no lines."
+        toolbarActions={<>
+          <button type="button" className="button" onClick={() => setExpandedItems(itemIds)}>Open all</button>
+          <button type="button" className="button" onClick={() => setExpandedItems(new Set())}>Close all</button>
+        </>}
         onFocusRow={(key) => {
+          if (key?.startsWith('item:')) return;
           const id = key ? lineIdOfKey(key) ?? key : null;
           if (id !== focusedId) setDismissedId(null);
           setFocusedId(id);
