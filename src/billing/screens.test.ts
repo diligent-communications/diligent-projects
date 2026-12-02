@@ -320,7 +320,8 @@ for (const { change, unsent } of invoiceRefreshCases) {
     call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: 'Synthetic Site' });
     const started = call('estimate.start', { jobId, baseRevision: 1, requestId: 'start' });
     const priced = call('estimate.set_quantity', { jobId, baseRevision: started.revision, requestId: 'price', lineId: 'exterior-doors', quantity: 3 });
-    let { revision } = call('estimate.accept', { jobId, estimateRevision: priced.revision, requestId: 'accept' });
+    const rated = call('estimate.set_tax_rate', { jobId, baseRevision: priced.revision, requestId: 'estimate-tax', taxRateBps: 0 });
+    let { revision } = call('estimate.accept', { jobId, estimateRevision: rated.revision, requestId: 'accept' });
     ({ revision } = call('contract.record_signed', { jobId, baseRevision: revision, requestId: 'sign', signedBy: 'Synthetic Customer', signedOn: '2020-01-01' }));
     function write(name: string, requestId: string, fields: Record<string, unknown>) {
       ({ revision } = call(name, { jobId, baseRevision: revision, requestId, ...fields }));

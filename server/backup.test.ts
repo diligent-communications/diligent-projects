@@ -112,6 +112,7 @@ function usedInstall({ call }: Awaited<ReturnType<typeof start>>) {
       rev = ok(call('estimate.set_quantity', { jobId, baseRevision: rev, requestId: 'quantity-' + row.lineId, lineId: row.lineId, quantity: 10 })).revision;
     }
   }
+  ok(call('estimate.set_tax_rate', { jobId, baseRevision: rev, requestId: 'estimate-tax', taxRateBps: 0 }));
   const accepted = ok<{ book: { lines: Array<{ lineId: string; approvedCents: number }> } }>(
     call('estimate.accept', { jobId, requestId: 'accept', contingencyCents: 500_000 }),
   );

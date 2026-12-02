@@ -145,6 +145,7 @@ test('proposal to signed contract to Draw through the real CLI, MCP and app tran
   await edit(mcp, 'document.attach', 'plan', { documentId: 'plan', name: 'synthetic-plan.txt', bytesBase64: plan.toString('base64') });
   await edit(cli, 'estimate.start', 'start', {});
   await edit(mcp, 'estimate.set_quantity', 'doors', { lineId: 'exterior-doors', quantity: 3 });
+  await edit(cli, 'estimate.set_tax_rate', 'estimate-tax', { taxRateBps: 0 });
   await stage('prospect');
   await edit(cli, 'proposal.put_row', 'specification', { list: 'specifications', rowId: 'spec', text: 'Use the listed finish.' });
   await edit(mcp, 'proposal.put_row', 'permit', { list: 'owner_paid', rowId: 'permit', text: 'Building permit', costCents: 50_000 });

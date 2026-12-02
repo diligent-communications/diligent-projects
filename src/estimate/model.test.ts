@@ -180,7 +180,8 @@ test('a flat estimate reads in saved order with one item per line and every figu
   });
   assert.deepEqual(read.lines.map((line) => projectLine(line, read.defaultMarkupBps).chargeBeforeTaxCents), oldCharges);
   assert.deepEqual(estimateTotalLabel(estimateRows(template, read)), {
-    cents: 25306, incompleteCount: 1, label: 'Partial estimate total (1 incomplete line)',
+    cents: 25306, amounts: { costCents: 23005, afterMarkupCents: 25306, taxCents: 0, totalCents: 25306 },
+    incompleteCount: 1, label: 'Partial estimate total (1 incomplete line)',
   });
   assert.deepEqual(flat, before);
   assert.equal(readEstimateDraft(read), read);

@@ -844,10 +844,10 @@ test('estimate.accept builds the Draw book from the estimate; a Prospect job has
   const rows = (ok(run('estimate.read', { jobId })) as unknown as { rows: Array<{ kind: string; lineId: string; projection: { quantityStatus: string; chargeBeforeTaxCents: number | null } }> }).rows;
   const missing = rows.filter((row) => row.kind === 'line' && row.projection.quantityStatus === 'missing');
   assert.ok(missing.length > 0, 'the template leaves quantities to enter');
+  let revision = ok(run('estimate.set_tax_rate', { jobId, baseRevision: 2, requestId: 'estimate-tax', taxRateBps: 0 })).revision;
   // A missing quantity is never billed as $0: the estimate is refused until every line has an amount.
   const incomplete = failure(run('estimate.accept', { jobId, requestId: 'a1' }), 409, 'estimate_incomplete');
   assert.deepEqual(incomplete.details?.lineIds, missing.map((row) => row.lineId));
-  let revision = 2;
   for (const row of missing) revision = ok(run('estimate.set_quantity', { jobId, baseRevision: revision, requestId: `q-${row.lineId}`, lineId: row.lineId, quantity: 3 })).revision;
   const priced = (ok(run('estimate.read', { jobId })) as unknown as { rows: typeof rows }).rows.filter((row) => row.kind === 'line');
   failure(run('estimate.accept', { jobId, requestId: 'a2', contingencyCents: -1 }), 400, 'invalid_input');
@@ -894,6 +894,7 @@ test('estimate reacceptance adds and refreshes item facts by line ID while keepi
     estimateRevision = run(`estimate.${name}`, { baseRevision: estimateRevision, requestId: `estimate-${estimateRevision}`, ...input }).revision;
   };
   estimate('set_quantity', { lineId: 'exterior-doors', quantity: 3 });
+  estimate('set_tax_rate', { taxRateBps: 0 });
   estimate('put_category', { categoryId: 'rough-carpentry', code: '0300', name: 'Structure' });
   estimate('put_item', { itemId: 'framing', code: '0310', name: 'Framing scope' });
   estimate('put_item', { itemId: 'flooring-and-doors', code: '' });
@@ -969,7 +970,7 @@ test('Cost-Plus job and row pricing are fixed when an estimate is reaccepted', (
   const jobs = jobStoreOf(store);
   const jobId = 'job-synthetic-1';
   const template = templates[0]!;
-  const draft = setQuantity(deriveDraft(template, jobId), 'exterior-doors', 3);
+  const draft = { ...setQuantity(deriveDraft(template, jobId), 'exterior-doors', 3), taxRateBps: 0 };
   const snapshot = {
     jobId, customerName: 'Synthetic Customer', customerPhone: '', siteLabel: '1 Synthetic Way', templateId: template.id,
     draft, documents: [],
@@ -1131,7 +1132,7 @@ test('reaccept protects a billed line after its invoice is voided and its reopen
   const lineId = 'materials';
   jobs.createJob(jobId, {
     jobId, customerName: 'Synthetic Customer', customerPhone: '', siteLabel: '1 Synthetic Way', templateId: template.id,
-    draft: setQuantity(deriveDraft(template, jobId), 'exterior-doors', 3), documents: [],
+    draft: { ...setQuantity(deriveDraft(template, jobId), 'exterior-doors', 3), taxRateBps: 0 }, documents: [],
   });
   const run = (name: string, input: Record<string, unknown>) =>
     runOperation(jobs, name, { jobId, ...input }, agent, now, () => '2026-11-30');

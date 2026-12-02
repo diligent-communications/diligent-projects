@@ -16,7 +16,7 @@ type ContractPacket = Omit<Packet, 'contract'> & {
 };
 
 function ContractScope({ packet }: { packet: Packet }) {
-  const content = packet.schema === 'estimate-packet/v1' ? packet : null;
+  const content = packet.schema === 'estimate-packet/v1' || packet.schema === 'estimate-packet/v2' ? packet : null;
   const schedule = content?.schedule;
   const tasks = schedule?.phases.flatMap((phase) => phase.tasks.map((task) => ({ ...task, phase: phase.name }))) ?? [];
   const taskNames = new Map(tasks.map((task) => [task.taskId, task.name]));
@@ -36,7 +36,7 @@ function ContractScope({ packet }: { packet: Packet }) {
               <td data-label="Item">{line.name}{line.explanation && <span className="packet-item-note">{line.explanation}</span>}</td>
               <td data-label="Quantity">{line.quantity == null ? 'Unknown' : `${line.quantity} ${line.unit}`}</td>
               <td data-label="Responsibility">{line.responsibility ?? 'Contractor'}</td>
-              <td data-label="Amount">{formatCents(line.chargeCents)}</td>
+              <td data-label="Amount">{formatCents(line.totalCents ?? line.chargeCents)}</td>
             </tr>
           ))}</tbody>
         </table>
@@ -127,7 +127,7 @@ export function ContractPaper({ packet }: { packet: Packet }) {
           ))}
           <div><dt>Contingency approved</dt><dd>{terms.contingencyCents === null ? 'Not set' : formatCents(terms.contingencyCents)}</dd></div>
         </dl>}
-        <p className="packet-tax">Tax not applied</p>
+        {packet.schema !== 'estimate-packet/v2' && <p className="packet-tax">Tax not applied</p>}
       </section>
       <ContractScope packet={packet} />
       {wording && <section className={digest ? undefined : 'no-print'}>

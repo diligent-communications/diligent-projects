@@ -263,7 +263,7 @@ test('the app sync route locks estimate prices and line identity, while a rename
   });
   const original = snapshot('Synthetic Customer');
   const { jobId } = original;
-  const draft = setQuantity(deriveDraft(templateOnDisk, jobId), 'exterior-doors', 2);
+  const draft: StructuredEstimate = { ...setQuantity(deriveDraft(templateOnDisk, jobId), 'exterior-doors', 2), taxRateBps: 0 };
   original.draft = draft;
   const { categories, items } = readEstimateSnapshot(original).draft!;
   const sync = (opId: string, updated: typeof draft, baseRevision = 1) =>

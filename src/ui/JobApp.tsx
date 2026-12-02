@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type ReactNode } from 'react';
 import templateData from '../estimate/template.json';
-import { deriveDraft, freezeTemplate, readEstimateDraft, type EstimateDraft, type EstimateTemplate } from '../estimate/model';
+import { deriveDraft, formatCents, freezeTemplate, readEstimateDraft, type EstimateDraft, type EstimateTemplate } from '../estimate/model';
 import { noPendingEstimateEdits, pendingEditsBlockPreview, prunePendingEdits, type PendingEstimateEdits } from '../estimate/quantity-input';
 import { listJobRecords, loadFile, loadRecord, saveFile } from '../jobs/browser-store';
 import { readJobs, visibleJobs, type JobListEntry } from '../jobs/list';
@@ -822,6 +822,8 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
     </>
   ) : null;
   const onPreview = route.name === 'preview';
+  const acceptedPacket = estimateLock?.packet;
+  const contractAmount = route.name === 'job' && acceptedPacket?.digest ? acceptedPacket.contractorChargeCents : null;
   // The Job page's one action: start the estimate once the customer's name and site are in.
   const jobActions = route.name === 'job' && !record.snapshot.draft ? (
     <button type="button" className="button button-main" onClick={startEstimate} disabled={!ready}>Start estimate</button>
@@ -910,6 +912,8 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
     </>,
     onEstimate ? estimateActions : jobActions,
     onPreview ? null : onEstimate ? 'Estimate' : 'Job',
-    onEstimate && screenDraft ? <EstimateHeaderFacts draft={screenDraft} locked={amountLocked} onChange={updateDraft} /> : undefined,
+    onEstimate && screenDraft ? <EstimateHeaderFacts draft={screenDraft} locked={amountLocked} onChange={updateDraft} />
+      : contractAmount !== null ? <span className="head-figure">Contract <strong className="money">{formatCents(contractAmount)}</strong></span>
+        : undefined,
   );
 }
