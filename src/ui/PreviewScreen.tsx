@@ -7,7 +7,7 @@ import { ViewHead } from '../shell/AppShell';
 import { ContractBar } from './ContractBar';
 import { PacketPreview, type PacketView } from './PacketPreview';
 import { fetchPreviewPin, previewPacketDigest, previewPacketMatches, previewPinStep } from './preview-pin';
-import type { RecordDraft } from './record-signed-state';
+import type { RecordDraft, ShownPaper } from './record-signed-state';
 
 type PreviewProps = {
   record: LocalRecord;
@@ -24,8 +24,10 @@ export function PreviewScreen({
   record, unsavedEdit, loadRefreshSettled, refreshSavedCopy, isCurrent, onPin, view, onViewChange,
 }: PreviewProps) {
   const jobId = record.snapshot.jobId;
-  const [visit, setVisit] = useState<{ jobId: string; lock: EstimateLockStatus | null; key: number } | null>(null);
-  const [attempt, setAttempt] = useState<{ key: number; revision: number; failed: boolean } | null>(null);
+  const [visit, setVisit] = useState<{
+    jobId: string; lock: EstimateLockStatus | null; key: number; focus: number; snapshot: LocalRecord['snapshot']; baseRevision: number | null;
+  } | null>(null);
+  const [attempt, setAttempt] = useState<{ key: number; revision: number; failed: boolean; verifiedPaper: ShownPaper | null } | null>(null);
   const [focus, setFocus] = useState(0);
   const [recordDraft, setRecordDraft] = useState<RecordDraft | null>(null);
   const { baseRevision, snapshot } = record;
@@ -43,13 +45,15 @@ export function PreviewScreen({
     let live = true;
     // Refresh the saved copy and lock together before choosing a revision.
     void Promise.all([refreshSavedCopy(), readEstimateLock(jobId)]).then(([, lock]) => {
-      if (live) setVisit((previous) => ({ jobId, lock, key: (previous?.key ?? 0) + 1 }));
+      if (live) setVisit((previous) => ({ jobId, lock, key: (previous?.key ?? 0) + 1, focus, snapshot, baseRevision }));
     });
     return () => { live = false; };
   }, [jobId, baseRevision, snapshot, focus, loadRefreshSettled, refreshSavedCopy]);
 
   const currentVisit = visit?.jobId === jobId ? visit : null;
   const lock = currentVisit?.lock;
+  const signingLock = loadRefreshSettled && currentVisit?.focus === focus && currentVisit.snapshot === snapshot &&
+    currentVisit.baseRevision === baseRevision ? lock ?? null : null;
   const revision = lock?.locked ? lock.acceptedRevision : baseRevision;
   const pinned = record.pinnedPreview;
   const working = lock?.locked === false;
@@ -67,11 +71,14 @@ export function PreviewScreen({
       if (!stillCurrent() || result.kind === 'moved') return;
       const packet = result.kind === 'ready' ? result.record.pinnedPreview?.packet : null;
       const failed = !packet || !previewPacketMatches(packet, expectedDigest);
-      setAttempt({ key: currentVisit.key, revision, failed });
+      const packetDigest = previewPacketDigest(packet);
+      const verifiedPaper = !failed && result.kind === 'ready' && result.currentAcceptance && lock?.locked &&
+        packetDigest === previewPacketDigest(lock.packet) ? { acceptedRevision: revision, packetDigest } : null;
+      setAttempt({ key: currentVisit.key, revision, failed, verifiedPaper });
       if (!failed && result.kind === 'ready') onPin(result.record);
     });
     return () => { live = false; };
-  }, [record, unsavedEdit, currentVisit, revision, checked, expectedDigest, working, isCurrent, onPin]);
+  }, [record, unsavedEdit, currentVisit, revision, checked, expectedDigest, working, lock, isCurrent, onPin]);
 
   const readFailed = checked && attempt?.failed;
   const packet = wrongPacket || (readFailed && pinned?.revision !== revision) ? null : pinned?.packet;
@@ -109,7 +116,9 @@ export function PreviewScreen({
       )} />
       {view === 'contract' && <ContractBar key={jobId} jobId={jobId} refreshKey={currentVisit?.key ?? 0}
         locked={lock?.locked ?? null} acceptedRevision={lock?.acceptedRevision ?? null}
+        signingLock={signingLock}
         paper={packet && !working ? { acceptedRevision: packet.revision, packetDigest: digest } : null}
+        verifiedPaper={signingLock && checked ? attempt.verifiedPaper : null}
         draft={recordDraft} setDraft={setRecordDraft} />}
       <div className="estimate-app preview-shell">
         {packet ? (

@@ -1,9 +1,11 @@
 import { useId, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import type { EstimateLockStatus } from '../draws/http-transport';
 import { contractorChargeLabel } from '../jobs/packet';
 import { FormDialog } from '../shell/FormDialog';
 import { prepareRecordSigned, sendRecordSigned, type RecordAcceptance } from './contract-transport';
+import { readCurrentSigningPaper } from './preview-read';
 import {
-  openRecordSigned, recordSignedAnswer, recordSignedRefusal, recordSignedView, requestedRecordWrite, transitionRecordSigned,
+  openRecordSigned, recordSignedAnswer, recordSignedRefusal, recordSignedView, requestedRecordWrite, sameShownPaper, transitionRecordSigned,
   type RecordDraft, type RecordSignedEvent, type RecordSignedState, type ShownPaper,
 } from './record-signed-state';
 import './record-signed-dialog.css';
@@ -109,16 +111,21 @@ export function RecordSignedForm({ state, dispatch, onClose, onWrite }: {
 
 export type UnconfirmedSigning = { requestId: string; draft: RecordDraft };
 
-export function RecordSignedDialog({ acceptance, paper, initialDraft, onDraftChange, onClose, onRecorded, returnFocusRef }: {
+export function RecordSignedDialog({ acceptance, lock, paper, verifiedPaper, initialDraft, onDraftChange, onClose, onRecorded, returnFocusRef }: {
   acceptance: RecordAcceptance;
+  lock: EstimateLockStatus | null;
   paper: ShownPaper | null;
+  verifiedPaper: ShownPaper | null;
   initialDraft: RecordDraft | null;
   onDraftChange: (draft: RecordDraft) => void;
   onClose: (attempt?: UnconfirmedSigning) => void;
   onRecorded: (draft: RecordDraft, closed: boolean) => void;
   returnFocusRef: RefObject<HTMLButtonElement | null>;
 }) {
-  const [state, setState] = useState(() => openRecordSigned(acceptance, paper, crypto.randomUUID(), initialDraft));
+  const [state, setState] = useState(() => transitionRecordSigned(
+    openRecordSigned(acceptance, acceptance, crypto.randomUUID(), initialDraft), { type: 'checking-paper' },
+  ));
+  const [verified, setVerified] = useState<{ lock: EstimateLockStatus; paper: ShownPaper } | null>(null);
   // The rendered snapshot may lag an event. POST decisions use the synchronously reduced state.
   const current = useRef(state);
   const mounted = useRef(false);
@@ -127,7 +134,38 @@ export function RecordSignedDialog({ acceptance, paper, initialDraft, onDraftCha
     return () => { mounted.current = false; };
   }, []);
   useLayoutEffect(() => {
-    dispatch({ type: 'paper', paper });
+    const held = dispatch({ type: 'checking-paper' });
+    if (!lock || held.closed || held.phase.kind === 'stopped' || held.phase.kind === 'done') return;
+    if (lock.locked === false) {
+      dispatch({ type: 'paper', paper: null });
+      return;
+    }
+    if (lock.acceptedRevision == null) return;
+    const lockedPaper = { acceptedRevision: lock.acceptedRevision, packetDigest: lock.packet?.digest ?? null };
+    let live = true;
+    void readCurrentSigningPaper(acceptance.jobId).then((result) => {
+      if (!live || !result) return;
+      if (result.kind === 'working' || !sameShownPaper(lockedPaper, result.paper)) {
+        // The current paper moved between the lock and Preview reads.
+        dispatch({ type: 'paper', paper: null });
+      } else if (!sameShownPaper(acceptance, result.paper)) {
+        // Both reads verified a different accepted paper from the one opened for signing.
+        dispatch({ type: 'paper', paper: result.paper });
+      } else {
+        setVerified({ lock, paper: result.paper });
+      }
+    });
+    return () => { live = false; };
+  }, [lock, acceptance]);
+
+  useLayoutEffect(() => {
+    if (verifiedPaper && !sameShownPaper(acceptance, verifiedPaper)) {
+      dispatch({ type: 'paper', paper: verifiedPaper });
+    } else if (lock && verified?.lock === lock && sameShownPaper(verified.paper, paper)) {
+      dispatch({ type: 'paper', paper });
+    } else {
+      dispatch({ type: 'checking-paper' });
+    }
   });
 
   function dispatch(event: RecordSignedEvent) {

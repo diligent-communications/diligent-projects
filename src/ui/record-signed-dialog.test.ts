@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { after, before, test } from 'node:test';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createElement, isValidElement, type ReactElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
+import { createJobStore } from '../../server/job-store.ts';
+import { runOperation } from '../../server/operations.ts';
 import { messageForCode } from '../draws/model.ts';
+import { deriveDraft, setQuantity } from '../estimate/model.ts';
+import { starterTemplate } from '../estimate/templates.ts';
 import type { RecordAcceptance } from './contract-transport.ts';
 import { openRecordSigned, recordSignedView, transitionRecordSigned, type RecordDraft,
   type RecordSignedEvent, type ShownPaper } from './record-signed-state.ts';
@@ -461,12 +467,18 @@ test('close, Proposal, Contract and reopen use the same held values with a fresh
       documentLocal: {}, pinnedPreview: null, localRevision: 1, stored: true, browserSaveError: false, writerId: 'synthetic-tab',
     },
     unsavedEdit: false, loadRefreshSettled: true, refreshSavedCopy: async () => {},
-    isCurrent: () => true, onPin: () => {}, view: 'contract', onViewChange: () => {},
+    isCurrent: () => true, onPin: (record) => { props.record = record; }, view: 'contract', onViewChange: () => {},
   };
   const origFetch = globalThis.fetch;
   const origWindow = globalThis.window;
   let openingReads = 0;
   let current = paper;
+  function show(paper: ShownPaper) {
+    const { record } = props;
+    props.record = { ...record, baseRevision: paper.acceptedRevision,
+      pinnedPreview: { revision: paper.acceptedRevision, snapshot: record.snapshot, packet: previewReply(paper).packet } };
+  }
+  show(current);
   const api = callsOf(async (url) => {
     const { acceptedRevision, packetDigest } = current;
     if (url === '/api/operations/estimate.lock_status') {
@@ -475,6 +487,7 @@ test('close, Proposal, Contract and reopen use the same held values with a fresh
         packet: { jobId: acceptance.jobId, revision: acceptedRevision, digest: packetDigest,
           contractorChargeCents: current === paper ? acceptance.amountCents : undefined } } });
     }
+    if (url === '/api/operations/preview.read') return previewResponse(current);
     if (url === '/api/operations/contract.record_signed') return saved();
     assert.equal(url, '/api/operations/contract.read');
     return Response.json({ ok: true, result: { jobId: acceptance.jobId, revision: acceptedRevision + 1,
@@ -490,7 +503,7 @@ test('close, Proposal, Contract and reopen use the same held values with a fresh
     const barProps = renderPreview().find((element) => element.type === ContractBar)?.props as BarProps;
     assert.ok(barProps);
     const barTree = hookFrame();
-    const renderBar = () => elements(barTree.render(() => ContractBar({ ...barProps, locked: true, paper: current, acceptedRevision: current.acceptedRevision })));
+    const renderBar = () => elements(barTree.render(() => ContractBar(barProps)));
     renderBar();
     await setImmediate();
     const button = renderBar().find((element) => element.type === 'button' && element.props.children === 'Record signed');
@@ -503,10 +516,15 @@ test('close, Proposal, Contract and reopen use the same held values with a fresh
     assert.ok(dialogProps);
     const frame = hookFrame();
     const renderDialog = () => frame.render(() => RecordSignedDialog(dialogProps)).props as FormProps;
+    renderDialog();
+    await setImmediate();
+    renderDialog();
     return { barTree, frame, renderBar, renderDialog };
   }
   try {
     // Prime the existing Preview lock read before taking the bar props.
+    renderPreview();
+    await setImmediate();
     renderPreview();
     await setImmediate();
     const first = await open();
@@ -524,6 +542,11 @@ test('close, Proposal, Contract and reopen use the same held values with a fresh
     assert.ok(!renderPreview().some((element) => element.type === ContractBar));
     props.view = 'contract';
     current = movedPaper;
+    show(current);
+    renderPreview();
+    await setImmediate();
+    renderPreview();
+    await setImmediate();
     const reopened = await open();
     const next = reopened.renderDialog().state;
     assert.equal(next.phase.kind, 'editing');
@@ -534,6 +557,7 @@ test('close, Proposal, Contract and reopen use the same held values with a fresh
     assert.equal(next.acceptance.packetDigest, 'digest-b');
     assert.equal(next.acceptance.amountCents, undefined);
     assertHeld(renderForm(next));
+    assert.equal(recordSignedView(next).canSubmit, true);
     reopened.renderDialog().onWrite({ type: 'submit' });
     await setImmediate();
     assert.equal(api.calls.at(-1)?.url, '/api/operations/contract.record_signed');
@@ -551,6 +575,296 @@ test('close, Proposal, Contract and reopen use the same held values with a fresh
     Object.assign(globalThis, { window: origWindow });
   }
 });
+
+async function mountedSigning(check: (session: {
+  form: () => Parameters<Dialog['RecordSignedForm']>[0];
+  refocus: (lock: ShownPaper, packet: Promise<Response>, pinAnswer?: Response) => Promise<void>;
+  pinned: () => string | undefined;
+  posts: () => number;
+}) => Promise<void>, { loseFirstWrite = false, initialPaper = paper, operations }: {
+  loseFirstWrite?: boolean;
+  initialPaper?: ShownPaper;
+  operations?: (name: string, input: Record<string, unknown>) => Response;
+} = {}) {
+  const { PreviewScreen } = await vite.ssrLoadModule('/src/ui/PreviewScreen.tsx?wiring') as Preview;
+  const { ContractBar } = await vite.ssrLoadModule('/src/ui/ContractBar.tsx?wiring') as Bar;
+  const { RecordSignedDialog } = await vite.ssrLoadModule('/src/ui/RecordSignedDialog.tsx?wiring') as Dialog;
+  const frames = [hookFrame(), hookFrame(), hookFrame()] as const;
+  const [preview, bar, dialogFrame] = frames;
+  const browser = new EventTarget();
+  const originalFetch = globalThis.fetch;
+  const originalWindow = globalThis.window;
+  let lockedPaper = initialPaper;
+  let answer: Promise<Response> | undefined;
+  let explicitAnswer: Response | undefined;
+  let postCount = 0;
+  const template = starterTemplate;
+  const props: Parameters<Preview['PreviewScreen']>[0] = {
+    record: {
+      snapshot: { jobId: acceptance.jobId, customerName: 'Synthetic Customer', customerPhone: '', siteLabel: 'Synthetic Site',
+        templateId: template.id, draft: deriveDraft(template, acceptance.jobId), documents: [] },
+      baseRevision: initialPaper.acceptedRevision, pending: null, conflict: null, tabNotice: null, saveState: 'synced', documentSync: {},
+      documentLocal: {}, pinnedPreview: null, localRevision: 1, stored: true, browserSaveError: false, writerId: 'synthetic-tab',
+    },
+    unsavedEdit: false, loadRefreshSettled: true, refreshSavedCopy: async () => {}, isCurrent: () => true,
+    onPin: (record) => { props.record = record; }, view: 'contract', onViewChange: () => {},
+  };
+  props.record.pinnedPreview = { revision: initialPaper.acceptedRevision, packet: previewReply(initialPaper).packet, snapshot: props.record.snapshot };
+
+  Object.assign(globalThis, { window: browser });
+  globalThis.fetch = async (url, init) => {
+    const name = String(url).replace('/api/operations/', '');
+    const { input } = JSON.parse(String(init?.body));
+    if (name === 'preview.read') {
+      const override = input.revision === undefined ? answer : explicitAnswer;
+      if (override) return override;
+    }
+    if (name === 'contract.record_signed') {
+      postCount += 1;
+      if (loseFirstWrite && postCount === 1) throw new Error('lost answer');
+    }
+    if (operations) return operations(name, input);
+    const locked = previewReply(lockedPaper);
+    switch (String(url)) {
+      case '/api/operations/estimate.lock_status':
+        return Response.json({ ok: true, result: { locked: true, acceptedRevision: locked.revision,
+          drawRevision: acceptance.baseRevision, packet: locked.packet } });
+      case '/api/operations/contract.read':
+        return Response.json({ ok: true, result: { jobId: acceptance.jobId, revision: acceptance.baseRevision,
+          data: { status: 'not_signed', ...lockedPaper, signings: [] } } });
+      case '/api/operations/preview.read':
+        return previewResponse(lockedPaper);
+      case '/api/operations/contract.record_signed':
+        return saved();
+      default: throw new Error(`Unexpected request ${String(url)}`);
+    }
+  };
+
+  function renderBar() {
+    const element = elements(preview.render(() => PreviewScreen(props))).find((node) => node.type === ContractBar);
+    assert.ok(element);
+    return elements(bar.render(() => ContractBar(element.props as Parameters<Bar['ContractBar']>[0])));
+  }
+  function form() {
+    const element = renderBar().find((node) => node.type === RecordSignedDialog);
+    assert.ok(element);
+    const dialogProps = element.props as Parameters<Dialog['RecordSignedDialog']>[0];
+    return dialogFrame.render(() => RecordSignedDialog(dialogProps)).props as Parameters<Dialog['RecordSignedForm']>[0];
+  }
+  async function refocus(lock: ShownPaper, packet: Promise<Response>, pinAnswer?: Response) {
+    lockedPaper = lock;
+    answer = packet;
+    explicitAnswer = pinAnswer;
+    browser.dispatchEvent(new Event('focus'));
+    form();
+    await setImmediate();
+    form();
+    await setImmediate();
+  }
+  try {
+    renderBar();
+    await setImmediate();
+    const open = renderBar().find((node) => node.type === 'button' && node.props.children === 'Record signed');
+    assert.ok(open);
+    (open.props.onClick as () => void)();
+    await setImmediate();
+    const editing = form();
+    editing.dispatch({ type: 'field', name: 'signedBy', value: draft.signedBy });
+    editing.dispatch({ type: 'field', name: 'signedOn', value: draft.signedOn });
+    editing.dispatch({ type: 'file', file });
+    await setImmediate();
+    form();
+    await check({ form, refocus, pinned: () => props.record.pinnedPreview?.packet.digest, posts: () => postCount });
+  } finally {
+    [...frames].reverse().forEach((frame) => frame.unmount());
+    globalThis.fetch = originalFetch;
+    Object.assign(globalThis, { window: originalWindow });
+  }
+}
+
+function previewReply(shown: ShownPaper, accepted = true) {
+  const { acceptedRevision: revision, packetDigest } = shown;
+  const jobId = acceptance.jobId;
+  return { jobId, revision, accepted, currentAcceptance: accepted, packet: {
+    schema: 'estimate-packet/v2' as const, jobId, revision, digest: packetDigest ?? undefined, contractorChargeCents: 125_000,
+    customerName: '', siteLabel: '', lines: [], incomplete: [], specifications: [], ownerPaid: [], ownerPaidKnownCents: null,
+    ownerPaidUnknownCount: 0, schedule: null, plans: [], exclusions: [], ownerObligations: [], business: null, contract: null,
+  } };
+}
+
+function previewResponse(shown: ShownPaper, accepted = true) {
+  return Response.json({ ok: true, result: previewReply(shown, accepted) });
+}
+
+const changedDigest = { ...paper, packetDigest: 'digest-b' };
+
+for (const [name, lock, reply] of [
+  ['a working packet between the lock and Preview reads', paper, () => previewResponse({ ...paper, packetDigest: null }, false)],
+  ['a different accepted digest between the lock and Preview reads', paper, () => previewResponse(changedDigest)],
+  ['a newly verified accepted digest', changedDigest, () => previewResponse(changedDigest)],
+] as const) {
+  test(`${name} permanently stops its own editing dialog`, async () => mountedSigning(async ({ form, refocus, posts }) => {
+    assert.equal(recordSignedView(form().state).canSubmit, true, 'Submit is enabled before this event');
+    const packet = deferred<Response>();
+    await refocus(lock, packet.promise);
+    assert.equal(form().state.phase.kind, 'editing', 'awaiting the packet only holds the dialog');
+    assert.equal(recordSignedView(form().state).canSubmit, false);
+    packet.resolve(reply());
+    await setImmediate();
+    const stopped = form();
+    assertStopped(renderForm(stopped.state));
+    await refocus(paper, Promise.resolve(previewResponse(paper)));
+    assertStopped(renderForm(form().state));
+    form().onWrite({ type: 'submit' });
+    form().onWrite({ type: 'retry' });
+    await setImmediate();
+    assert.equal(posts(), 0);
+  }));
+}
+
+test('the main Preview verifies B while the dialog read is unavailable, then A cannot revive that dialog', async () =>
+  mountedSigning(async ({ form, refocus, pinned, posts }) => {
+    const opening = form().state;
+    assert.equal(recordSignedView(opening).canSubmit, true);
+    const unavailable = deferred<Response>();
+    await refocus(changedDigest, unavailable.promise, refused('server_unreachable'));
+    assert.equal(pinned(), paper.packetDigest, 'the failed pin read has left A in storage');
+    assert.equal(form().state.phase.kind, 'editing', 'a lock for B and an absent or unverified pin only hold');
+    assert.equal(recordSignedView(form().state).canSubmit, false);
+    unavailable.resolve(refused('server_unreachable'));
+    await setImmediate();
+
+    await refocus(changedDigest, Promise.resolve(refused('server_unreachable')));
+    assert.equal(pinned(), changedDigest.packetDigest, 'the successful explicit read pinned B');
+    form();
+    assertStopped(renderForm(form().state));
+    assert.equal(form().state.draft, opening.draft);
+    await refocus(paper, Promise.resolve(previewResponse(paper)));
+    assert.equal(pinned(), paper.packetDigest, 'Preview really returned to A');
+    assertStopped(renderForm(form().state));
+    form().onWrite({ type: 'submit' });
+    form().onWrite({ type: 'retry' });
+    await setImmediate();
+    assert.equal(posts(), 0);
+  }));
+
+test('a real pre-freeze unlock between the reads stops that dialog even when the same paper returns', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-signing-pre-freeze-'));
+  try {
+    const store = createJobStore(directory);
+    const { jobId } = acceptance;
+    const operate = (name: string, input: Record<string, unknown> = {}) => {
+      const answer = runOperation(store, name, { jobId, ...input }, { kind: 'person' });
+      if (!answer.ok) assert.fail(`${answer.error.code}: ${answer.error.message}`);
+      return answer;
+    };
+    operate('job.create', { customerName: 'Synthetic Customer', siteLabel: 'Synthetic Site' });
+    operate('estimate.start', { baseRevision: 1, requestId: 'start' });
+    const { snapshot } = store.readJob(jobId)!;
+    const priced = { ...setQuantity(snapshot.draft!, 'exterior-doors', 3), taxRateBps: 0 };
+    assert.equal(store.submit(jobId, { baseRevision: 2, opId: 'price', snapshot: { ...snapshot, draft: priced } }).status, 'accepted');
+    operate('estimate.accept', { requestId: 'accept' });
+    const path = join(directory, 'draws.json');
+    const old = JSON.parse(readFileSync(path, 'utf8'));
+    delete old.jobs[jobId].book.acceptedPackets;
+    delete old.jobs[jobId].snapshots['1'].acceptedPackets;
+    writeFileSync(path, JSON.stringify(old));
+
+    const initialPaper = { acceptedRevision: 3, packetDigest: null };
+    const original = operate('preview.read').result as {
+      revision: number; accepted: boolean; currentAcceptance: boolean; packet: { digest?: string };
+    };
+    assert.equal(original.packet.digest, undefined);
+    await mountedSigning(async ({ form, refocus, posts }) => {
+      const opening = form().state;
+      assert.equal(opening.acceptance.packetDigest, null);
+      assert.equal(recordSignedView(opening).canSubmit, true, 'the unchanged revision-only acceptance can be signed');
+      const packet = deferred<Response>();
+      await refocus(initialPaper, packet.promise);
+      assert.equal(form().state.phase.kind, 'editing');
+      assert.equal(recordSignedView(form().state).canSubmit, false);
+      operate('estimate.unlock', { baseRevision: 1, requestId: 'unlock', reason: 'Synthetic review' });
+      const working = operate('preview.read');
+      const historical = operate('preview.read', { revision: 3 }).result as typeof original;
+      assert.equal(store.readJob(jobId)!.revision, original.revision);
+      assert.deepEqual(working.result, historical, 'the default and explicit reads still produce the same legacy packet');
+      assert.equal(historical.accepted, true);
+      assert.deepEqual(historical.packet, original.packet);
+      packet.resolve(Response.json(working));
+      await setImmediate();
+      form();
+      assertStopped(renderForm(form().state));
+      assert.equal(original.currentAcceptance, true);
+      assert.equal(historical.currentAcceptance, false);
+      assert.equal(form().state.draft, opening.draft);
+
+      operate('estimate.accept', { requestId: 'return-to-original' });
+      const restored = operate('preview.read');
+      assert.deepEqual(restored.result, original, 'real reacceptance restores the same revision-only paper');
+      await refocus(initialPaper, Promise.resolve(Response.json(restored)));
+      assertStopped(renderForm(form().state));
+      form().onWrite({ type: 'submit' });
+      form().onWrite({ type: 'retry' });
+      await setImmediate();
+      assert.equal(posts(), 0);
+    }, { initialPaper, operations: (name, input) => Response.json(operate(name, input)) });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('refocus and an unavailable Preview hold Submit and Retry until the same accepted paper returns', async () =>
+  mountedSigning(async ({ form, refocus, posts }) => {
+    const opening = form().state;
+    assert.equal(recordSignedView(opening).canSubmit, true);
+    const packet = deferred<Response>();
+    await refocus(paper, packet.promise);
+    assert.equal(recordSignedView(form().state).canSubmit, false, 'Submit is held before the read answers');
+    form().onWrite({ type: 'submit' });
+    packet.resolve(refused('server_unreachable'));
+    await setImmediate();
+    assert.equal(form().state.phase.kind, 'editing');
+    assert.equal(recordSignedView(form().state).canSubmit, false);
+    assert.equal(posts(), 0);
+
+    await refocus(paper, Promise.resolve(previewResponse(paper)));
+    assert.equal(form().state.requestId, opening.requestId);
+    assert.equal(form().state.draft, opening.draft);
+    assert.equal(recordSignedView(form().state).canSubmit, true);
+    form().onWrite({ type: 'submit' });
+    await setImmediate();
+    assert.equal(recordSignedView(form().state).submit, 'Retry');
+    assert.equal(recordSignedView(form().state).canSubmit, true);
+    await refocus(paper, Promise.resolve(refused('server_unreachable')));
+    assert.equal(recordSignedView(form().state).submit, 'Retry');
+    assert.equal(recordSignedView(form().state).canSubmit, false);
+    form().onWrite({ type: 'retry' });
+    await setImmediate();
+    assert.equal(posts(), 1);
+    await refocus(paper, Promise.resolve(previewResponse(paper)));
+    assert.equal(form().state.requestId, opening.requestId);
+    assert.equal(recordSignedView(form().state).canSubmit, true);
+    form().onWrite({ type: 'retry' });
+    await setImmediate();
+    assert.equal(posts(), 2);
+  }, { loseFirstWrite: true }));
+
+test('a confirmed change removes an available Retry even when the original paper returns', async () =>
+  mountedSigning(async ({ form, refocus, posts }) => {
+    form().onWrite({ type: 'submit' });
+    await setImmediate();
+    assert.equal(recordSignedView(form().state).submit, 'Retry');
+    assert.equal(recordSignedView(form().state).canSubmit, true);
+    await refocus(changedDigest, Promise.resolve(refused('server_unreachable')));
+    form();
+    assertStopped(renderForm(form().state));
+    assert.match(renderForm(form().state), /The earlier attempt may have been recorded/);
+    await refocus(paper, Promise.resolve(previewResponse(paper)));
+    assertStopped(renderForm(form().state));
+    form().onWrite({ type: 'retry' });
+    await setImmediate();
+    assert.equal(posts(), 1);
+  }, { loseFirstWrite: true }));
 
 test('the record signed dialog scrolls its body and keeps the actions inside the screen', () => {
   const css = readFileSync(new URL('./record-signed-dialog.css', import.meta.url), 'utf8');
