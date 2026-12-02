@@ -117,9 +117,11 @@ export function VendorBillPanel({
             })}
           </ul>
         </section>
-        <button ref={addButton} type="button" className="button" onClick={() => setDialogOpen(true)}>
-          Add a bill by hand
-        </button>
+        <div>
+          <button ref={addButton} type="button" className="button" onClick={() => setDialogOpen(true)}>
+            Add a bill by hand
+          </button>
+        </div>
         {dialogOpen ? <VendorBillDialog
           book={book} busy={busy} held={held} apply={apply}
           onSaved={(file) => {
