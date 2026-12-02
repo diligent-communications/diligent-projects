@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { buildDrawFace } from '../billing/engine.ts';
 import { applyDrawCommand, type DrawCommand } from './commands.ts';
+import { drawHelperRow } from './engine.ts';
 import { syntheticDrawBook } from './fixtures.ts';
 import { DrawsError, formatMoney, localBusinessDate, type DrawBook, type DrawPacketSnapshot } from './model.ts';
 import {
@@ -104,6 +105,46 @@ test('v2 fingerprints cover item facts and category codes; the stored pre-item v
   const changedItem = structuredClone(packet);
   changedItem.groups[0]!.lines[0]!.itemName = 'Edited later';
   assert.equal(verifyPacket(changedItem), false);
+});
+
+test('a line note follows its Draw and only charged notes are printed into the frozen v2 packet', () => {
+  const book = syntheticDrawBook();
+  Object.assign(book.lines[1]!, { pricing: 'cost_plus', manualCostCents: 100_000 });
+  const note = (lineId: string, text: string): DrawCommand => ({ type: 'set_line_note', drawId: 'd1', lineId, note: text });
+  const amount = (lineId: string, currentCents: number): DrawCommand => ({ type: 'set_line_amount', drawId: 'd1', lineId, currentCents });
+  const draft = run(book,
+    { type: 'create_draft', drawId: 'd1' }, { type: 'set_tax_rate', drawId: 'd1', taxRateBps: 0 },
+    { type: 'add_change_order', changeOrder: { changeOrderId: 'co-note', description: 'Extra blocking', amountCents: 1000 } },
+    note('co-note', 'Extra work completed'),
+    { type: 'approve_change_order', changeOrderId: 'co-note', approvedBy: 'Sample Customer', approvedOn: '2026-11-29' },
+    note('ln-foundation', 'Forms stripped'), note('ln-grading', 'Uncharged note'), note('ln-walls', 'Recorded cost'),
+    amount('ln-foundation', 100), amount('ln-foundation', 0),
+  );
+  assert.equal(drawHelperRow(draft, 'd1', 'ln-foundation').note, 'Forms stripped');
+  assert.equal(drawHelperRow(run(draft, note('ln-foundation', '')), 'd1', 'ln-foundation').note, null);
+  assert.equal(drawHelperRow(run(draft, note('ln-foundation', 'x'.repeat(300))), 'd1', 'ln-foundation').note?.length, 300);
+  assert.throws(() => run(draft, note('ln-foundation', 'x'.repeat(301))), { code: 'invalid_input' });
+  assert.throws(() => run(draft, note('contingency', 'Cannot add a note')), { code: 'unknown_line' });
+  const ready = run(draft,
+    amount('ln-foundation', 100), amount('ln-walls', 100), amount('co-note', 100),
+    { type: 'apply_percent_complete', drawId: 'd1', lineId: 'ln-foundation', percentCompleteBps: 7000 },
+  );
+  const issued = run(ready, { type: 'issue_draw', drawId: 'd1' });
+  const packet = reprintPacket(issued, 'd1');
+  assert.equal(packet.schema, 'draw-packet/v2');
+  assert.deepEqual(packet.groups[0]!.lines.map((line) => line.note), ['Forms stripped', undefined]);
+  assert.equal(packet.costPlus?.[0]?.note, 'Recorded cost');
+  assert.equal(packet.changeOrders[0]?.note, 'Extra work completed');
+  assert.ok(verifyPacket(packet));
+  const tampered = structuredClone(packet);
+  tampered.groups[0]!.lines[0]!.note = 'Changed text';
+  assert.equal(verifyPacket(tampered), false);
+  assert.throws(() => run(issued, note('ln-foundation', 'Edit')), { code: 'draw_issued_locked' });
+  const newDraft = run(issued, { type: 'create_draft', drawId: 'd2' });
+  assert.equal(drawHelperRow(newDraft, 'd2', 'ln-foundation').note, null);
+  const reopened = run(newDraft, { type: 'reopen_draw', drawId: 'd1' });
+  assert.equal(drawHelperRow(reopened, 'd1', 'ln-foundation').note, 'Forms stripped');
+  assert.equal(drawHelperRow(reopened, 'd1', 'ln-grading').note, 'Uncharged note');
 });
 
 test('an issued Draw reprints unchanged after later charges, row renames and edits', () => {

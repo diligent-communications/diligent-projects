@@ -1,12 +1,12 @@
 import { useRef, useState } from 'react';
 import { CellMessage } from '../grid/cells.tsx';
 import type { SheetRow } from '../grid/SheetGrid.tsx';
-import { activeChangeOrderConfirmation, contingencyFormPending, ownValue, withOwnValue, type ContingencyForm, type BillDocumentBytes, type ChangeOrderConfirmation } from './client.ts';
+import { activeChangeOrderConfirmation, contingencyFormPending, draftKey, liveDraft, ownValue, withOwnValue, type ContingencyForm, type BillDocumentBytes, type ChangeOrderConfirmation } from './client.ts';
 import type { DrawCommand } from './commands.ts';
 import { readChosenFile, showDocument, type DocumentStore } from './draws-documents.ts';
 import { drawColumnKey, lineKey, type DrawSheetRow } from './draws-sheet.ts';
 import { Money } from './DrawHelperPanel.tsx';
-import { drawAmountCells, ReadOnlyDrawAmount } from './DrawsSheet.tsx';
+import { drawAmountCells, drawNoteProps, NoteCell, NoteMessage, ReadOnlyDrawAmount, type RowContext } from './DrawsSheet.tsx';
 import { errorMessage, formatMoney, localBusinessDate, maxCostCodeLength, messageForCode, parseMoney, type ChangeOrder, type DrawLine } from './model.ts';
 import { billFileAccept, readBillDocumentView } from './vendor-bills.ts';
 
@@ -47,24 +47,35 @@ export function changeOrderMessageRow(key: string, controls: Pick<Controls, 'err
   }] : [];
 }
 
-export function changeOrderSheetRows(row: DrawSheetRow, controls: Controls, busy: boolean, open: (key: string) => void, drawId: string, drawIds: Iterable<string>): SheetRow[] | null {
-  if (row.kind === 'change-order-draft') return [{
-    key: row.key,
-    className: row.className,
-    values: {},
-    cells: {
-      item: <div className="cell cell-main">
-        <button type="button" className="row-title row-open" onClick={() => open(row.key)}>{row.order.description}</button>
-        <span className="row-narrow">Draft</span>
-      </div>,
-      approved: <div className="cell cell-money"><Money cents={row.order.amountCents} /></div>,
-      ...drawAmountCells(drawIds, () => <ReadOnlyDrawAmount cents={0} />),
-      final: <div className="cell cell-money"><Money cents={null} /></div>,
-      difference: <div className="cell cell-money"><Money cents={null} /></div>,
-      status: <div className="cell cell-text">Draft</div>,
-    },
-    fallback: <><span>{row.order.description}</span><span>Draft</span></>,
-  }];
+export function changeOrderSheetRows(row: DrawSheetRow, controls: Controls, { busy, open, draw, amounts, locked, apply, drafts }: Pick<RowContext, 'busy' | 'open' | 'draw' | 'amounts' | 'locked' | 'apply' | 'drafts'>): SheetRow[] | null {
+  const drawId = draw.drawId;
+  if (row.kind === 'change-order-draft') {
+    const note = drawNoteProps(draw, row.order.changeOrderId, locked, apply);
+    const problem = !locked && liveDraft(drafts, draftKey('note', drawId, note.lineId), note.saved)?.error;
+    const main: SheetRow = {
+      key: row.key,
+      className: row.className,
+      values: {},
+      editable: locked ? [] : ['note'],
+      cells: {
+        item: <div className="cell cell-main">
+          <button type="button" className="row-title row-open" onClick={() => open(row.key)}>{row.order.description}</button>
+          <span className="row-narrow">Draft</span>
+        </div>,
+        approved: <div className="cell cell-money"><Money cents={row.order.amountCents} /></div>,
+        ...drawAmountCells(amounts.keys(), () => <ReadOnlyDrawAmount cents={0} />),
+        note: <NoteCell {...note} rowKey={row.key} label={row.order.description} />,
+        final: <div className="cell cell-money"><Money cents={null} /></div>,
+        difference: <div className="cell cell-money"><Money cents={null} /></div>,
+        status: <div className="cell cell-text">Draft</div>,
+      },
+      fallback: <><span>{row.order.description}</span><span>Draft</span></>,
+    };
+    return problem ? [main, {
+      key: `${row.key}:note-message`, className: 'row-message msg-note', values: {}, fallback: null,
+      cells: { item: <div className="cell cell-main"><NoteMessage {...note} /></div> },
+    }] : [main];
+  }
   if (row.kind !== 'change-order-add') return null;
   const { form, edit, add, discard } = controls.addRow;
   const disabled = busy;

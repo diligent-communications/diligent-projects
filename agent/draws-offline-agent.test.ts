@@ -14,7 +14,7 @@ import type { OperationAnswer } from '../server/operations.ts';
 import type { DrawCommand } from '../src/draws/commands.ts';
 import { createDrawsDraftStorage } from '../src/draws/draft-storage.ts';
 import { drawsDraftTransport, syncDrawsOnce } from '../src/draws/draft-sync.ts';
-import { drawTotals, entryCents, findDraw } from '../src/draws/engine.ts';
+import { drawHelperRow, drawTotals, entryCents, findDraw } from '../src/draws/engine.ts';
 import { drawsScreenHooks, readDrawsStanding } from '../src/draws/http-transport.ts';
 import type { Actor, DrawBook } from '../src/draws/model.ts';
 import {
@@ -246,4 +246,34 @@ test('Draws offline run persists, replays as a person and resolves competing CLI
   assert.equal(local.queue.length, 0);
   assert.equal(billed(shownBook(local), second), 67_000);
   assert.deepEqual(shownBook(local), (await saved()).book);
+
+  const priorRevision = local.base.revision;
+  connected = false;
+  const note = { type: 'set_line_note', drawId: second, lineId: doors, note: 'Device note' } as const;
+  enqueueEdit(note);
+  enqueueEdit({ type: 'bill_remainder', drawId: second, lineId: doors });
+  const visible = drawHelperRow(shownBook(local), second, doors);
+  assert.deepEqual([visible.note, visible.actualDrawCents, visible.percentCompleteBps], ['Device note', 68_500, 10000]);
+  assert.equal(await step(), 'unknown');
+  connected = true;
+  const noteSend = nextSend(local)!;
+  assert.equal(await step(), 'sent');
+  const remainderSend = nextSend(local)!;
+  assert.equal(await step(), 'sent');
+  for (const request of [noteSend, remainderSend]) {
+    const replay = await transport.send(request);
+    assert.ok(replay.ok && replay.replayed);
+  }
+  assert.equal((await saved()).revision, priorRevision + 2);
+  assert.deepEqual(drawHelperRow((await saved()).book, second, doors), visible);
+
+  connected = false;
+  enqueueEdit({ ...note, note: 'New device note' });
+  await write('set_line_note', { drawId: second, lineId: doors, note: 'Competing note' });
+  connected = true;
+  assert.equal(await step(), 'checked');
+  assert.equal(await step(), 'idle');
+  assert.deepEqual(drawsDifferences(shownBook(local), local.conflict!.serverBook), [
+    'Draft 2 · Exterior doors: Note "New device note" on this device, "Competing note" saved',
+  ]);
 });

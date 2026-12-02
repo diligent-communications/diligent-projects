@@ -138,6 +138,7 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
                 <tr key={line.lineId} className="draws-line-row" data-line-id={line.lineId}>
                   <th scope="row" className="col-item" data-label="Item">
                     {line.label}
+                    {line.note ? <div className="draws-meta packet-line-note">{line.note}</div> : null}
                   </th>
                   <td className="draws-num" data-label="Approved">{formatMoney(line.approvedCents)}</td>
                   <td className="draws-num" data-label="Prior">{formatMoney(line.priorCents)}</td>
@@ -183,7 +184,10 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
             <tbody>
               {costPlus.map((line) => (
                 <tr key={line.lineId} className="draws-line-row" data-line-id={line.lineId}>
-                  <th scope="row" className="col-item" data-label="Item">{line.label}</th>
+                  <th scope="row" className="col-item" data-label="Item">
+                    {line.label}
+                    {line.note ? <div className="draws-meta packet-line-note">{line.note}</div> : null}
+                  </th>
                   <td className="draws-num" data-label="Estimate">{formatMoney(line.estimateCents)}</td>
                   {final ? null : <>
                     <td className="draws-num" data-label="Cost to date">{formatMoney(line.costToDateCents)}</td>
@@ -260,7 +264,8 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
                 <tr key={order.changeOrderId} className="draws-line-row" data-line-id={order.changeOrderId}>
                   <th scope="row" className="col-item" data-label="Item">
                     CO {order.number} · {order.description}
-                    <br />
+                    {order.note ? <div className="draws-meta packet-line-note">{order.note}</div> : null}
+                    {order.note ? null : <br />}
                     <span className="draws-meta">{order.approvedBy} · {order.approvedOn}</span>
                   </th>
                   <td className="draws-num" data-label="Approved">{formatMoney(order.approvedCents)}</td>

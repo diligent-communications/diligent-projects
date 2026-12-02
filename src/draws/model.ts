@@ -57,7 +57,10 @@ export type DrawLineEntry = {
   currentCents: number;
   /** Percent complete used to suggest this amount, if the user chose one. */
   percentCompleteBps: number | null;
+  note?: string;
 };
+
+export const maxLineNoteLength = 300;
 
 export type IssueRecord = {
   chargeId: string;
@@ -225,6 +228,7 @@ export type PacketLine = DrawItemFields & {
   currentCents: number;
   remainingCents: number;
   done: boolean;
+  note?: string;
 };
 
 export type PacketGroup = { categoryId: string; heading: string; code?: string; lines: PacketLine[] };
@@ -264,6 +268,7 @@ export type PacketChangeOrder = {
   priorCents: number;
   currentCents: number;
   remainingCents: number;
+  note?: string;
 };
 
 export type PacketCostPlusLine = DrawItemFields & {
@@ -276,6 +281,7 @@ export type PacketCostPlusLine = DrawItemFields & {
   billableToDateCents: number | null;
   priorCents: number;
   currentCents: number;
+  note?: string;
 };
 
 export type PacketCost = {
@@ -447,6 +453,17 @@ export function parsePercent(text: string, max = 10000): number | null {
   const bps = Number(whole) * 100 + Number(fraction.padEnd(2, '0'));
   if (bps > max) throw new DrawsError('percent_out_of_range');
   return bps;
+}
+
+export type DrawAmountInput = { kind: 'amount'; cents: number } | { kind: 'percent'; bps: number };
+
+/** The amount box accepts dollars or an explicit percent with no space before its suffix. */
+export function parseDrawAmount(text: string): DrawAmountInput {
+  const trimmed = text.trim();
+  if (!trimmed.endsWith('%')) return { kind: 'amount', cents: parseMoney(text) ?? 0 };
+  const bps = parsePercent(trimmed);
+  if (bps === null) throw new DrawsError('percent_not_whole_bps');
+  return { kind: 'percent', bps };
 }
 
 const messages: Record<string, string> = {

@@ -136,6 +136,20 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
   // A partial fixed-price Draw: half the line by percent complete, never past its approved amount.
   revision = ok(await call('draws.create_draft', { jobId, baseRevision: revision, requestId: `${jobId}-draft`, drawId: 'draw-1' })).revision;
   revision = ok(await call('draws.set_tax_rate', { jobId, baseRevision: revision, requestId: `${jobId}-tax`, drawId: 'draw-1', taxRateBps: 0 })).revision;
+  const noteInput = { jobId, baseRevision: revision, requestId: `${jobId}-note`, drawId: 'draw-1', lineId: line.lineId, note: 'Materials delivered' };
+  for (const [changes, code] of [
+    [{ note: 'x'.repeat(301) }, 'invalid_input'], [{ lineId: 'unused-line' }, 'unknown_line'], [{ drawId: 'unused-draw' }, 'unknown_draw'],
+  ] as const) refusedWith(await call('draws.set_line_note', { ...noteInput, ...changes }), code);
+  const noted = ok(await call('draws.set_line_note', noteInput));
+  assert.deepEqual((noted.history as { actor: unknown }).actor, { kind: 'agent', label });
+  assert.equal(ok(await call('draws.set_line_note', noteInput)).replayed, true);
+  revision = noted.revision;
+  const remainderInput = { jobId, baseRevision: revision, requestId: `${jobId}-remainder`, drawId: 'draw-1', lineId: line.lineId };
+  const remainder = ok(await call('draws.bill_remainder', remainderInput));
+  assert.deepEqual((remainder.history as { actor: unknown }).actor, { kind: 'agent', label });
+  assert.equal(ok(await call('draws.bill_remainder', remainderInput)).replayed, true);
+  assert.equal((remainder.book as DrawBook).draws[0]?.entries.find((entry) => entry.lineId === line.lineId)?.currentCents, line.approvedCents);
+  revision = remainder.revision;
   refusedWith(await call('draws.set_line_amount', { jobId, baseRevision: revision, requestId: `${jobId}-over`, drawId: 'draw-1', lineId: line.lineId, currentCents: line.approvedCents + 1 }), 'line_ceiling_exceeded');
   revision = ok(await call('draws.apply_percent_complete', { jobId, baseRevision: revision, requestId: `${jobId}-half`, drawId: 'draw-1', lineId: line.lineId, percentCompleteBps: 5000 })).revision;
 
@@ -149,7 +163,7 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
   assert.deepEqual(header, { contractCents, billedCents: 0, leftCents: contractCents });
   const draft = ok(await call('draws.get_draw', { jobId, drawId: 'draw-1' })).data as {
     blockers: string[]; contingency: { remainingCents: number }; wholeJob: unknown;
-    helperRows: { lineId: string; finalCents: number; differenceCents: number; itemId?: string; itemCode?: string; itemName?: string }[];
+    helperRows: { lineId: string; finalCents: number; differenceCents: number; note: string | null; itemId?: string; itemCode?: string; itemName?: string }[];
   };
   assert.deepEqual(draft.blockers, []);
   assert.deepEqual(draft.wholeJob, {
@@ -161,12 +175,15 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
     readBook.lines.map(({ lineId, itemId, itemCode, itemName }) => [lineId, itemId, itemCode, itemName]));
   assert.equal(focusRow?.finalCents, line.approvedCents);
   assert.equal(focusRow?.differenceCents, 0);
+  assert.equal(focusRow?.note, noteInput.note);
 
   // Issue (submit) the Draw: one Draw number, one charge, a frozen packet, and one numbered invoice billed to a customer.
   const customerId = `cus-${jobId}`;
   ok(await call('billing.create_customer', { requestId: `${jobId}-customer`, customerId, name: 'Synthetic Customer A', billingAddress: '1 Sample Road' }));
   const issueInput = { jobId, baseRevision: revision, requestId: `${jobId}-issue`, drawId: 'draw-1', billToCustomerId: customerId };
   const issued = ok(await call('draws.issue_draw', issueInput));
+  refusedWith(await call('draws.set_line_note', { ...noteInput, baseRevision: issued.revision, requestId: 'note-after-issue' }), 'draw_issued_locked');
+  refusedWith(await call('draws.bill_remainder', { ...remainderInput, baseRevision: issued.revision, requestId: 'remainder-after-issue' }), 'draw_issued_locked');
   const issue = issued.data as { snapshot: DrawPacketSnapshot; chargeId: string; drawNumber: number; invoiceId: string };
   assert.equal(issue.drawNumber, 1);
   assert.equal(issue.snapshot.invoiceNumber, undefined, 'the packet carries no invoice number');
@@ -233,6 +250,7 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
   revision = ok(await call('draws.create_draft', { jobId, baseRevision: revision, requestId: `${jobId}-draft-2`, drawId: 'draw-2' })).revision;
   const closed = await call('draws.set_line_amount', { jobId, baseRevision: revision, requestId: `${jobId}-closed`, drawId: 'draw-2', lineId: line.lineId, currentCents: 100 });
   refusedWith(closed, 'line_finished');
+  refusedWith(await call('draws.bill_remainder', { ...remainderInput, baseRevision: revision, requestId: 'closed-remainder', drawId: 'draw-2' }), 'line_finished');
   if (!closed.ok) assert.match(closed.error.message, /reopen/i);
   assert.deepEqual(ok(await call('draws.reprint_packet', { jobId, drawId: 'draw-1' })).data, issue.snapshot);
   revision = ok(await call('draws.mark_line_done', { jobId, baseRevision: revision, requestId: `${jobId}-reopen`, lineId: line.lineId, done: false })).revision;
@@ -259,6 +277,8 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
   const voidBook = ok(await call('draws.get_book', { jobId })).data as { invoices: Record<string, { status: string; number: string }> };
   assert.deepEqual([voidBook.invoices['draw-1']?.status, voidBook.invoices['draw-1']?.number], ['void', 'INV-0001'], 'the Draw stays issued with its invoice void');
   revision = ok(await call('draws.reopen_draw', { jobId, baseRevision: revision, requestId: `${jobId}-reopen-1`, drawId: 'draw-1' })).revision;
+  const reopened = ok(await call('draws.get_draw', { jobId, drawId: 'draw-1' })).data as typeof draft;
+  assert.equal(reopened.helperRows.find((row) => row.lineId === line.lineId)?.note, noteInput.note);
   revision = ok(await call('draws.set_line_amount', { jobId, baseRevision: revision, requestId: `${jobId}-fix`, drawId: 'draw-1', lineId: line.lineId, currentCents: 1_000 })).revision;
   const reissued = ok(await call('draws.issue_draw', { jobId, baseRevision: revision, requestId: `${jobId}-reissue`, drawId: 'draw-1', billToCustomerId: customerId }));
   assert.equal((reissued.data as { drawNumber: number }).drawNumber, 1, 'the reissued Draw keeps its number');
@@ -398,6 +418,7 @@ async function agentBillsCostPlus(call: Call, jobId: string, appFetch: typeof fe
   refusedWith(await command('draws.issue_draw', 'issue-2-over', { drawId: 'draw-2' }), 'line_ceiling_exceeded');
 
   await send('draws.detach_bill', 'detach', { billId: 'cost' });
+  refusedWith(await command('draws.bill_remainder', 'remainder-missing-cost', { drawId: 'draw-2', lineId }), 'cost_plus_cost_missing');
   refusedWith(await command('draws.issue_draw', 'issue-2-missing', { drawId: 'draw-2' }), 'cost_plus_cost_missing');
   await send('draws.set_line_amount', 'clear', { drawId: 'draw-2', lineId, currentCents: 0 });
   await send('draws.add_contingency_row', 'contingency', { drawId: 'draw-2', row: { rowId: 'extra', description: 'Synthetic work', amountCents: 10 } });
@@ -698,7 +719,7 @@ test('CLI and MCP close out a mixed job, freeze both waivers, and reopen the Fin
 test('every Draws action a person can take in the app has a catalog operation', () => {
   const names = new Set(drawsOperations.map((operation) => operation.name));
   // The screen sends each of its commands as draws.<type> (operationRequestFor in src/draws/client.ts).
-  const screenCommands = ['create_draft', 'remove_draft', 'set_tax_rate', 'set_line_amount', 'apply_percent_complete', 'mark_line_done', 'set_manual_cost', 'set_cost_override', 'set_markup', 'fund_contingency', 'add_contingency_row', 'remove_contingency_row', 'register_bill', 'attach_bill', 'reject_bill_match', 'detach_bill', 'update_bill', 'remove_bill', 'attach_bill_document', 'issue_draw'];
+  const screenCommands = ['create_draft', 'remove_draft', 'set_tax_rate', 'set_line_amount', 'bill_remainder', 'set_line_note', 'apply_percent_complete', 'mark_line_done', 'set_manual_cost', 'set_cost_override', 'set_markup', 'fund_contingency', 'add_contingency_row', 'remove_contingency_row', 'register_bill', 'attach_bill', 'reject_bill_match', 'detach_bill', 'update_bill', 'remove_bill', 'attach_bill_document', 'issue_draw'];
   for (const command of screenCommands) assert.ok(names.has(`draws.${command}`), command);
   for (const read of ['estimate.accept', 'draws.get_book', 'draws.read_bill_document']) assert.ok(names.has(read), read);
 });

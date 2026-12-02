@@ -28,7 +28,7 @@ export function columnsAtWidth<T extends SheetColumn>(columns: readonly T[], win
 
 export const drawColumnKey = (drawId: string) => `draw:${drawId}`;
 
-/** Two Draws leave 1,040 px of visible columns at their declared widths. Prior is off by default. */
+/** Prior is off by default. On a phone, the line panel carries Note. */
 export function drawColumns(draws: readonly Draw[], selected: Draw | null, costPlusJob: boolean, invoices?: Record<string, DrawInvoiceFact>, narrow = false): SheetColumn[] {
   const selectedNumber = selected?.issue?.drawNumber;
   const available = narrow ? draws.filter((draw) => draw.drawId === selected?.drawId) : draws;
@@ -55,14 +55,16 @@ export function drawColumns(draws: readonly Draw[], selected: Draw | null, costP
     };
   });
   const item: SheetColumn = { key: 'item', title: 'Estimate line', type: 'text', width: 200, sortable: false, pin: 'left', grow: true };
+  const note: SheetColumn = { key: 'note', title: 'Note', type: 'text', width: 160, sortable: false };
   // The grid's Columns menu can reveal any declared column. A phone only declares its two columns.
   if (narrow) return [item, ...dynamic];
   return [
     item,
     { key: 'approved', title: costPlusJob ? 'Estimate' : 'Approved', type: 'cents', width: 98, sortable: false },
     ...dynamic,
+    ...(costPlusJob ? [note] : []),
     { key: 'prior', title: 'Prior', type: 'cents', width: 98, sortable: false, hidden: true },
-    ...(costPlusJob ? [] : [{ key: 'percent', title: '%', type: 'number' as const, width: 48, sortable: false }]),
+    ...(costPlusJob ? [] : [{ key: 'percent', title: '%', type: 'number' as const, width: 48, sortable: false }, note]),
     { key: 'left', title: costPlusJob ? 'Billable' : 'Left', type: 'cents', width: 98, sortable: false },
     { key: 'final', title: 'Final', type: 'cents', width: 98, sortable: false },
     { key: 'difference', title: 'Difference', type: 'cents', width: 98, sortable: false },
@@ -77,7 +79,7 @@ export const drawNarrow = (drawId: string) => ({ main: 'item', side: drawColumnK
 
 export function editableDrawLineColumns(draw: Draw, costPlus: boolean): string[] {
   if (draw.status === 'issued') return [];
-  return costPlus ? [drawColumnKey(draw.drawId)] : [drawColumnKey(draw.drawId), 'percent'];
+  return costPlus ? [drawColumnKey(draw.drawId), 'note'] : [drawColumnKey(draw.drawId), 'percent', 'note'];
 }
 
 /** An issued Draw uses the mark frozen in its packet. */

@@ -95,7 +95,13 @@ export function updateChangeOrder(book: DrawBook, changeOrderId: string, changes
 
 export function removeChangeOrder(book: DrawBook, changeOrderId: string): DrawBook {
   findDraftOrder(book, changeOrderId);
-  return { ...book, changeOrders: book.changeOrders?.filter((order) => order.changeOrderId !== changeOrderId) };
+  return {
+    ...book,
+    changeOrders: book.changeOrders?.filter((order) => order.changeOrderId !== changeOrderId),
+    draws: book.draws.map((draw) => draw.status === 'issued' ? draw : {
+      ...draw, entries: draw.entries.filter((entry) => entry.lineId !== changeOrderId),
+    }),
+  };
 }
 
 /** Record the customer's approval given outside Projects. */

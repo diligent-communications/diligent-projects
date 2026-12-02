@@ -32,6 +32,7 @@ type Props = {
   busy?: boolean;
   /** On a phone the pane also carries the line's other columns (Approved, Prior, %, Left, Done). */
   lineFields?: ReactNode;
+  lineNote?: ReactNode;
   onUseSuggestion: (lineId: string) => unknown;
   onOverride: (lineId: string, cents: number | null) => Promise<string | null> | void;
   onManualCost: (lineId: string, cents: number | null) => Promise<string | null> | void;
@@ -43,7 +44,7 @@ type Props = {
  * cost and profit to date against the target, and the three fields that change the figures. A finished line is
  * closed: no suggestion is offered, and it cannot be billed until it is reopened.
  */
-export function DrawHelperPanel({ row, locked, busy = false, lineFields, onUseSuggestion, onOverride, onManualCost, onMarkup }: Props) {
+export function DrawHelperPanel({ row, locked, busy = false, lineFields, lineNote, onUseSuggestion, onOverride, onManualCost, onMarkup }: Props) {
   const overridden = row.overrideCostCents != null;
   const costPlus = row.pricing === 'cost_plus';
   const suggestion = row.done ? null : row.suggestedBillCents;
@@ -87,6 +88,7 @@ export function DrawHelperPanel({ row, locked, busy = false, lineFields, onUseSu
           </>
         )}
       </dl>
+      {lineNote ? <div className="helper-fields">{lineNote}</div> : null}
       {!locked && suggestion != null ? (
         <div className="helper-actions">
           <button type="button" className="button" disabled={busy} onClick={() => onUseSuggestion(row.lineId)}>
