@@ -137,8 +137,15 @@ export function calendarWeekday(date: IsoDate): IsoDate {
 export function weekdayEntries(document: ScheduleDocument, date: IsoDate) {
   const weekday = dayOfWeek(date);
   const weekend = weekday === 1 ? addDays(date, -1) : weekday === 5 ? addDays(date, 1) : null;
-  return (weekend && weekday === 1 ? [weekend, date] : weekend ? [date, weekend] : [date])
+  // Sunday comes first so a task that continues into Monday keeps its actual start date in the cell.
+  const visible = new Set<string>();
+  const entries = (weekend && weekday === 1 ? [weekend, date] : weekend ? [date, weekend] : [date])
     .flatMap((actualDate) => entriesOn(document, actualDate).map((entry) => ({ ...entry, actualDate })));
+  return entries.filter(({ taskId }) => {
+    if (visible.has(taskId)) return false;
+    visible.add(taskId);
+    return true;
+  });
 }
 
 export function weekdayCalendarMonth(document: ScheduleDocument, month: string, today: IsoDate) {

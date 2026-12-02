@@ -529,13 +529,29 @@ test('weekday calendar keeps Saturday starts and their real dates in a month beg
   const friday = view.weeks[0]![4]!;
   assert.equal(friday.date, '2027-04-30');
   assert.ok(friday.isToday);
-  assert.ok(friday.entries.some((entry) => entry.taskId === 'slab' && entry.actualDate === '2027-05-01'));
+  assert.deepEqual(friday.entries.filter(({ taskId }) => taskId === 'slab').map(({ actualDate, starts }) => [actualDate, starts]),
+    [['2027-05-01', true]]);
   assert.equal(taskById(schedule, 'slab').start, '2027-05-01');
 });
 
-test('weekday calendar keeps a Sunday at the end of a month on the following Monday', () => {
-  const schedule = applyScheduleEdit(fresh(), { kind: 'moveStart', taskId: 'slab', start: '2027-10-31' });
-  const monday = weekdayCalendarMonth(schedule, '2027-10', '2027-10-31').weeks.at(-1)![0]!;
-  assert.equal(monday.date, '2027-11-01');
-  assert.ok(monday.entries.some((entry) => entry.taskId === 'slab' && entry.actualDate === '2027-10-31'));
+test('weekday calendar shows a Sunday start once on Monday, labelled with its real date', () => {
+  const pinned = applyScheduleEdit(fresh(), { kind: 'moveStart', taskId: 'slab', start: '2027-10-31' });
+  const schedule = applyScheduleEdit(pinned, { kind: 'setDuration', taskId: 'slab', durationDays: 3 });
+  const [monday, tuesday] = weekdayCalendarMonth(schedule, '2027-10', '2027-10-31').weeks.at(-1)!;
+  assert.equal(monday!.date, '2027-11-01');
+  assert.deepEqual(monday!.entries.filter(({ taskId }) => taskId === 'slab').map(({ actualDate, starts }) => [actualDate, starts]),
+    [['2027-10-31', true]]);
+  assert.ok(tuesday!.entries.some(({ taskId, actualDate, starts }) => taskId === 'slab' && actualDate === '2027-11-02' && !starts));
+});
+
+test('weekday calendar preserves both working days of a task spanning a weekend', () => {
+  const pinned = applyScheduleEdit(fresh(), { kind: 'moveStart', taskId: 'slab', start: '2027-11-05' });
+  const schedule = applyScheduleEdit(pinned, { kind: 'setDuration', taskId: 'slab', durationDays: 2 });
+  const days = weekdayCalendarMonth(schedule, '2027-11', '2027-11-05').weeks.flat();
+  const appearances = days.flatMap(({ date, entries }) =>
+    entries.filter(({ taskId }) => taskId === 'slab').map(({ actualDate, starts }) => [date, actualDate, starts]));
+  assert.deepEqual(appearances, [
+    ['2027-11-05', '2027-11-05', true],
+    ['2027-11-08', '2027-11-08', false],
+  ]);
 });
