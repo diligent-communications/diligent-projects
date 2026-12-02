@@ -1,4 +1,4 @@
-import { formatCents } from '../estimate/model';
+import { estimateTaxRows, formatCents } from '../estimate/model';
 import { contractorChargeLabel, packetAmountLabels, type Packet } from '../jobs/packet';
 
 export function PacketBusiness({ business }: { business: Packet['business'] }) {
@@ -61,7 +61,12 @@ export function ProposalPaper({ packet }: { packet: Packet }) {
           <strong>{packetAmountLabels(packet).charge}</strong>
           <strong data-contractor-charge={packet.contractorChargeCents ?? 'unknown'}>{contractorChargeLabel(packet.contractorChargeCents)}</strong>
         </div>
-        <p className="packet-tax">Tax not applied</p>
+        {packet.tax && estimateTaxRows(packet.taxRateBps ?? null, packet.tax).map(({ key, label, cents }) => (
+          <div className="packet-total" key={key} data-proposal-tax={key}>
+            <strong>{label}</strong><strong>{formatCents(cents)}</strong>
+          </div>
+        ))}
+        {packet.digest && !packet.tax && <p className="packet-tax">Tax not applied</p>}
       </section>
       {content && content.ownerPaid.length > 0 && (
         <section>

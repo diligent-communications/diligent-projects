@@ -65,12 +65,13 @@ function lockedFields(draft: StructuredEstimate) {
   return [
     draft.templateId,
     draft.taxApplied,
+    draft.taxRateBps,
     draft.defaultMarkupBps,
     draft.proposal ?? null,
     draft.categories.map(({ categoryId, code }) => [categoryId, code]),
     draft.items.map(({ itemId, categoryId, code }) => [itemId, categoryId, code]),
     draft.lines.map((line) => [
-      line.lineId, line.categoryId, line.itemId, line.unit, line.quantityThousandths, line.unitCostCents, line.markupBps, line.manualCostCents, line.link,
+      line.lineId, line.categoryId, line.itemId, line.unit, line.quantityThousandths, line.unitCostCents, line.markupBps, line.manualCostCents, line.link, line.taxable,
     ]),
   ];
 }

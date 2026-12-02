@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { starterTemplate as template } from '../estimate/templates';
 import {
   calculationText,
@@ -19,7 +19,8 @@ import {
 } from '../estimate/model';
 import { commitQuantityText, pendingQuantityCommits, quantityEditUnresolved, quantityFieldAfterTyping, reconcileManualCostField, reconcileQuantityField, refusedQuantityField, savePendingQuantities, visiblePendingEdits, withoutPendingLines, type PendingQuantitySave, type ManualCostField, type PendingEstimateEdits, type QuantityField } from '../estimate/quantity-input';
 import { applyEstimateEdit, estimateEditMessage, parseEstimatePercent, parseEstimateUnitCost, siblingPosition, type EstimateEdit } from '../estimate/estimate-input';
-import { CellInput, CellMessage, RowEndButton } from '../grid/cells';
+import { CellInput, CellMessage, RowEndButton, SheetKeysContext } from '../grid/cells';
+import { keyAction } from '../grid/keys';
 import { openRowsStore } from '../grid/open-rows';
 import { RowToggle } from '../grid/RowToggle';
 import { SheetGrid, useNarrowScreen, type SheetRow } from '../grid/SheetGrid';
@@ -47,11 +48,26 @@ export function EstimateHeaderFacts({ draft, locked, onChange }: {
   locked: boolean;
   onChange: (recipe: (draft: EstimateDraft) => EstimateDraft) => void;
 }) {
-  const { defaultMarkupBps, items } = readEstimateDraft(draft);
+  const { defaultMarkupBps, taxRateBps, items } = readEstimateDraft(draft);
+  const markupLabel = `Markup ${new Intl.NumberFormat('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 2 }).format(defaultMarkupBps / 100)}%`;
+  return <>
+    <EstimatePercentFact label={markupLabel} inputLabel="Default markup" bps={defaultMarkupBps} locked={locked} saveValue={(value) => {
+      if (value === null) throw new EstimateInputError('Enter a default markup, including 0.');
+      onChange((current) => applyEstimateEdit(current, { kind: 'defaultMarkup', value }));
+    }} />
+    <EstimatePercentFact label={taxRateBps === null ? 'Tax not set' : `Tax ${formatMarkup(taxRateBps)}`}
+      inputLabel="Tax rate" bps={taxRateBps} locked={locked}
+      saveValue={(value) => onChange((current) => applyEstimateEdit(current, { kind: 'taxRate', value }))} />
+    <span>{items.length} {items.length === 1 ? 'item' : 'items'}</span>
+  </>;
+}
+
+function EstimatePercentFact({ label, inputLabel, bps, locked, saveValue }: {
+  label: string; inputLabel: string; bps: number | null; locked: boolean; saveValue: (value: number | null) => void;
+}) {
   const [text, setText] = useState<string | null>(null);
   const [error, setError] = useState('');
   const toggle = useRef<HTMLButtonElement>(null);
-  const label = `Markup ${new Intl.NumberFormat('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 2 }).format(defaultMarkupBps / 100)}%`;
   function close() {
     setText(null);
     setError('');
@@ -61,27 +77,48 @@ export function EstimateHeaderFacts({ draft, locked, onChange }: {
     if (text === null) return;
     try {
       const value = parseEstimatePercent(text);
-      if (value === null) throw new EstimateInputError('Enter a default markup, including 0.');
-      if (value !== defaultMarkupBps) onChange((current) => applyEstimateEdit(current, { kind: 'defaultMarkup', value }));
+      if (value !== bps) saveValue(value);
       close();
     } catch (error) {
       setError(estimateEditMessage(error));
     }
   }
-  return <>
-    {locked ? <span>{label}</span> : <span className="estimate-markup-fact">
+  return locked ? <span>{label}</span> : <span className="estimate-percent-fact">
       <button type="button" ref={toggle} className="button button-plain" hidden={text !== null}
-        onClick={(event) => { event.stopPropagation(); setText(String(defaultMarkupBps / 100)); }}>{label}</button>
+        onClick={(event) => { event.stopPropagation(); setText(bps === null ? '' : String(bps / 100)); }}>{label}</button>
       {text !== null ? <form onSubmit={(event) => { event.preventDefault(); save(); }} onClick={(event) => event.stopPropagation()}>
-        <input aria-label="Default markup" inputMode="decimal" aria-invalid={Boolean(error)} value={text} autoFocus
+        <input aria-label={inputLabel} inputMode="decimal" aria-invalid={Boolean(error)} value={text} autoFocus
           onFocus={(event) => event.currentTarget.select()} onChange={(event) => { setText(event.target.value); setError(''); }}
           onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); close(); } }} />
         <button type="submit" className="button button-plain">Save</button>
         {error ? <CellMessage onRevert={close}>{error}</CellMessage> : null}
       </form> : null}
-    </span>}
-    <span>{items.length} {items.length === 1 ? 'item' : 'items'}</span>
-  </>;
+    </span>;
+}
+
+function EstimateTaxTick({ row, label, checked, locked, toggle, item = false }: {
+  row?: string; label: string; checked: boolean | 'mixed'; locked: boolean; toggle: () => void; item?: boolean;
+}) {
+  const keys = useContext(SheetKeysContext);
+  const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    const action = keyAction(event);
+    if (!row || action === null) return;
+    if (action === 'revert') {
+      keys?.idleEscape(row);
+    } else {
+      const moved = keys?.move(row, 'tax', action);
+      if (!moved && (action === 'prev' || action === 'next')) return;
+    }
+    event.preventDefault();
+    if (event.key === 'Enter') event.stopPropagation();
+  };
+  const tick = <input type="checkbox" className="estimate-tax-tick" aria-label={label} data-cell-input={row ? '' : undefined}
+    ref={(box) => { if (box) box.indeterminate = checked === 'mixed'; }}
+    checked={checked === true} disabled={locked} onChange={toggle} onKeyDown={onKeyDown} />;
+  return item ? <span className="estimate-tax-item">
+    {tick}
+    <span aria-hidden="true">{checked === 'mixed' ? 'Some' : checked ? '✓' : ''}</span>
+  </span> : tick;
 }
 
 type EditableRow = Extract<EstimateSheetRow, { kind: 'category' | 'item' | 'line' }>;
@@ -283,6 +320,16 @@ export function EstimateScreen({
 
   function saveEdit(edit: EstimateEdit) {
     onChange((current) => applyEstimateEdit(current, edit));
+  }
+
+  function saveTaxTick(row: string, ids: readonly string[], value: boolean) {
+    const key = fieldKey(row, 'tax');
+    try {
+      saveEdit({ kind: 'taxable', ids, value });
+      if (pending.sheetFields?.[key]) setField(key);
+    } catch (error) {
+      setField(key, { text: '', error: estimateEditMessage(error) });
+    }
   }
 
   function setField(key: string, data?: { text: string; error?: string }) {
@@ -752,10 +799,10 @@ export function EstimateScreen({
       const total = row.pricePending ? <span className="status-text tone-yellow">Price pending</span> : money(row.chargeCents);
       const status = <span className={row.manualCount ? 'status-text tone-red' : 'helper-word'}>{row.helperLabel}</span>;
       const nameField = editField(row, 'item', `${row.name} name`, row.name);
-      const messages = [fieldMessage(row.key, 'code'), fieldMessage(row.key, 'item'), rowActions(row, 'sheet')];
+      const messages = [fieldMessage(row.key, 'code'), fieldMessage(row.key, 'item'), fieldMessage(row.key, 'tax'), rowActions(row, 'sheet')];
       return {
         key: row.key, className: messages.some(Boolean) ? `${row.className} has-cell-message` : row.className, values: {},
-        editable: narrow ? [] : amountLocked ? ['item'] : ['code', 'item'],
+        editable: narrow ? [] : amountLocked ? ['item'] : row.lineCount > 0 ? ['code', 'item', 'tax'] : ['code', 'item'],
         rowEnd: !amountLocked && !narrow ? 'helper' : undefined,
         cells: {
           code: <div className="cell cell-text estimate-code">{amountLocked ? code : editField(row, 'code', `${row.name} code`, row.code)}</div>,
@@ -771,10 +818,27 @@ export function EstimateScreen({
           lines: <div className="cell cell-money">{row.lineCount}</div>,
           cost: <div className="cell cell-money">{money(row.costCents)}</div>,
           markup: <div className="cell cell-money">{money(row.markupCents)}</div>,
+          tax: row.lineCount > 0 ? <div className="cell estimate-tax-cell">
+            <EstimateTaxTick row={row.key} label={`Tax for ${row.name} lines`} locked={amountLocked} item
+              checked={row.taxableLineCount === 0 ? false : row.taxableLineCount === row.lineCount ? true : 'mixed'}
+              toggle={() => saveTaxTick(row.key, row.lineIds, row.taxableLineCount !== row.lineCount)} />
+          </div> : undefined,
           [totalColumn]: <div className="cell cell-money cell-side">{total}</div>,
           helper: <div className="cell estimate-menu-cell">{status}{menuButton(row, 'sheet')}</div>,
         },
         fallback: <><strong>{row.code ? `${row.code} · ` : ''}{row.name}</strong><span>{lineLabel} · {row.helperLabel}</span>{total}</>,
+      };
+    }
+    if (row.kind === 'tax') {
+      return {
+        key: row.key, className: row.className, values: {},
+        cells: {
+          [titleColumn]: <div className="cell cell-main estimate-total-label estimate-tax-label" data-estimate-tax={row.key}>
+            <span className="row-title">{row.label}</span>
+          </div>,
+          [totalColumn]: <div className="cell cell-money cell-side">{money(row.chargeCents)}</div>,
+        },
+        fallback: <><strong>{row.label}</strong>{money(row.chargeCents)}</>,
       };
     }
     if (row.kind === 'total') {
@@ -801,7 +865,7 @@ export function EstimateScreen({
     const field = visibleQuantities[line.lineId] ?? reconcileQuantityField(undefined, line.projection.quantityThousandths);
     const saved = formatQuantity(line.projection.quantityThousandths);
     const nameField = editField(row, 'item', `${line.name} name`, line.name);
-    const editMessages = (['item', 'unit', 'unitCost', 'markup'] as const).map((column) => fieldMessage(row.key, column));
+    const editMessages = ['item', 'unit', 'unitCost', 'markup', 'tax'].map((column) => fieldMessage(row.key, column));
     const actions = rowActions(row, 'sheet');
     const unitCost = line.unitCostCents === null ? '' : formatCents(line.unitCostCents);
     const markup = row.lineMarkupBps === null ? '' : formatMarkup(row.lineMarkupBps);
@@ -819,7 +883,7 @@ export function EstimateScreen({
       // A row showing a refused value's line is taller; the class makes the grid lay the row out again.
       className: field.error || manualMessage || editMessages.some(Boolean) || actions ? `${row.className} has-cell-message` : row.className,
       values: {},
-      editable: narrow ? amountLocked ? [] : ['quantity'] : amountLocked ? ['item'] : ['item', 'quantity', 'unit', 'unitCost', 'markup'],
+      editable: narrow ? amountLocked ? [] : ['quantity'] : amountLocked ? ['item'] : ['item', 'quantity', 'unit', 'unitCost', 'markup', 'tax'],
       rowEnd: !amountLocked && !narrow ? 'helper' : undefined,
       cells: {
         item: (
@@ -845,6 +909,8 @@ export function EstimateScreen({
         markup: <div className="cell cell-money">{amountLocked
           ? <span className={row.lineMarkupBps === null ? 'helper-word' : undefined}>{markup || effectiveMarkup}</span>
           : editField(row, 'markup', `${line.name} markup`, markup, effectiveMarkup)}</div>,
+        tax: <div className="cell estimate-tax-cell"><EstimateTaxTick row={row.key} label={`${line.name} Tax`} checked={line.taxable}
+          locked={amountLocked} toggle={() => saveTaxTick(row.key, [line.lineId], !line.taxable)} /></div>,
         charge: <div className="cell cell-money">{money(line.projection.chargeBeforeTaxCents, line.projection.chargeStatus)}</div>,
         helper: (
           <div className="cell estimate-menu-cell">
@@ -951,6 +1017,10 @@ export function EstimateScreen({
                   } catch (error) { setField(key, { text: '', error: estimateEditMessage(error) }); }
                 }}>Follow the default</button>
               </> : null}
+              {narrow && <><label className="helper-field estimate-tax-panel">Tax
+                <EstimateTaxTick label="Tax" checked={paneLine.line.taxable} locked={amountLocked}
+                  toggle={() => saveTaxTick(paneLine.key, [paneLine.line.lineId], !paneLine.line.taxable)} />
+              </label>{fieldMessage(paneLine.key, 'tax')}</>}
             </>}
             actions={<>{menuButton(paneLine, 'pane')}{rowActions(paneLine, 'pane')}</>}
             manualField={visible.manualCostFields[paneLine.line.lineId] ?? reconcileManualCostField(undefined, manualCostBaseline(paneLine.line.projection))}

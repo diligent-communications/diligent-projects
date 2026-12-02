@@ -68,7 +68,8 @@ function operationHelp(definition: OperationDefinition): string {
   const lines = [`projects ${definition.name}`, '', definition.description, '', `Access: ${definition.access}. In the app: ${definition.app}. MCP tool: ${definition.tool}.`, '', 'Inputs:'];
   for (const [name, field] of Object.entries(definition.input.properties)) {
     const required = definition.input.required.includes(name) ? 'required' : 'optional';
-    const type = field.type === 'object' ? 'JSON object' : field.type === 'boolean' ? 'true or false' : field.nullable ? `${field.type} or null` : field.type;
+    const type = field.type === 'object' || field.type === 'array' ? `JSON ${field.type}`
+      : field.type === 'boolean' ? 'true or false' : field.nullable ? `${field.type} or null` : field.type;
     lines.push(`  --${name} <${type}> (${required})  ${field.description}`);
   }
   return `${lines.join('\n')}\n`;
@@ -82,7 +83,7 @@ function usageError(message: string, operation = ''): CliResult {
 function parseValue(name: string, field: FieldSchema, raw: string): unknown {
   // A nullable text input takes the word null for null, as a nullable number does.
   if (field.type === 'string') return field.nullable && raw === 'null' ? null : raw;
-  if (field.type === 'object') {
+  if (field.type === 'object' || field.type === 'array') {
     const number = refusedJsonNumber(raw);
     if (number !== null) throw new Error(`--${name}: ${refusedJsonNumberMessage(number)}`);
     try {

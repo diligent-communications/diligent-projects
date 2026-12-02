@@ -138,6 +138,7 @@ test('template additions and reordering do not reject a saved draft', () => {
             quantityThousandths: 1000,
             unitCostCents: 100,
             markupBps: 1000,
+            taxable: true,
             note: 'Added after the draft was saved.',
           }],
         })),
@@ -170,7 +171,7 @@ test('a flat estimate reads in saved order with one item per line and every figu
     { categoryId: 'retired', code: '', name: 'retired' },
   ]);
   assert.deepEqual(read.items, lines.map(({ lineId, categoryId, name }) => ({ itemId: lineId, categoryId, name, code: '' })));
-  assert.deepEqual(read.lines, lines.map(({ quantity, ...line }) => ({ ...line, itemId: line.lineId, quantityThousandths: quantity === null ? null : quantity * 1000 })));
+  assert.deepEqual(read.lines, lines.map(({ quantity, ...line }) => ({ ...line, itemId: line.lineId, taxable: true, quantityThousandths: quantity === null ? null : quantity * 1000 })));
   assert.equal(read.defaultMarkupBps, 1000);
   assert.deepEqual(read.lines.map((line) => line.markupBps), lines.map((line) => line.markupBps));
   const oldCharges = lines.map((line) => {
