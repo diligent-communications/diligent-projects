@@ -31,7 +31,7 @@ test('each row on main belongs to exactly one Settings group', () => {
     ],
     [['unlock']],
     [['theme-mode'], ['theme-github', 'theme-github-high-contrast', 'theme-neutral', 'theme-modern',
-      'theme-catppuccin', 'theme-tokyo-night', 'theme-one', 'theme-gruvbox']],
+      'theme-catppuccin', 'theme-tokyo-night', 'theme-one', 'theme-gruvbox'], []],
     [['download-backup']],
   ]);
 });
