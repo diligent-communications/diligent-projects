@@ -105,8 +105,7 @@ export function createScheduleStore(directory: string): ScheduleStore {
   }
 
   function save(database: Database) {
-    const tempPath = `${databasePath}.tmp`;
-    replaceStoreFile(tempPath, databasePath, `${JSON.stringify(database)}\n`);
+    replaceStoreFile(databasePath, `${JSON.stringify(database)}\n`);
   }
 
   function replay(stored: StoredSchedule, requestId: string, contentHash: string): ScheduleApplyResult | null {

@@ -133,8 +133,7 @@ export function createDrawsStore(directory: string): DrawsStore {
   }
 
   function save(database: Database) {
-    const tempPath = `${databasePath}.tmp`;
-    replaceStoreFile(tempPath, databasePath, `${JSON.stringify(database)}\n`);
+    replaceStoreFile(databasePath, `${JSON.stringify(database)}\n`);
   }
 
   function requireId(jobId: string) {
@@ -219,7 +218,7 @@ export function createDrawsStore(directory: string): DrawsStore {
       const path = documentPath(jobId, sha256);
       mkdirSync(join(directory, 'bill-documents', jobId), { recursive: true });
       if (!existsSync(path)) {
-        replaceStoreFile(`${path}.tmp`, path, bytes);
+        replaceStoreFile(path, bytes);
       }
       const back = readFileSync(path);
       if (back.length !== bytes.length || sha256Bytes(back) !== sha256) throw new Error('document_write_unverified');

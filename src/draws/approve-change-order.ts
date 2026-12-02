@@ -115,6 +115,7 @@ export function classifyApprovalRefusal(message: string): ApprovalRefusal {
     || message === messageForCode('change_order_not_draft')
     || message === messageForCode('unknown_change_order')
     || message === messageForCode('request_id_reused')
+    || message === messageForCode('store_busy')
     || message.startsWith('These Draws are at saved revision')
   ) return { kind: 'stopped', message };
   if (unansweredMessages.has(message)) return { kind: 'unanswered', message };

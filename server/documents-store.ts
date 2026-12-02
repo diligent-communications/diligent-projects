@@ -61,8 +61,7 @@ export function wordingStatus(database: Database): WordingStatus {
 export function createWordingStore(directory: string, legacySettings: () => Pick<BillingSettings, 'waivers' | 'contract'>) {
   const path = join(directory, wordingBackupFiles.record);
   function save(database: Database) {
-    const temp = `${path}.tmp`;
-    replaceStoreFile(temp, path, `${JSON.stringify(database)}\n`);
+    replaceStoreFile(path, `${JSON.stringify(database)}\n`);
   }
 
   function read(at: string): Database {

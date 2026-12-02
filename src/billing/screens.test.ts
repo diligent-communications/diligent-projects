@@ -3,7 +3,8 @@
  * module loader (the same transform the app build uses) and rendered to HTML with React's server renderer.
  */
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync } from 'node:fs';
+import fs, { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -403,12 +404,21 @@ for (const { change, unsent } of invoiceRefreshCases) {
 
     const issue = { jobId, baseRevision: revision, requestId: 'issue', drawId: 'issued' };
     if (change === 'finished') {
-      const blockBillingSave = join(directory, 'billing.json.tmp');
-      mkdirSync(blockBillingSave);
-      const failedInvoice = operation('draws.issue_draw', issue);
-      assert.equal(failedInvoice.ok, false);
-      assert.equal(failedInvoice.error.code, 'draw_invoice_not_saved');
-      rmdirSync(blockBillingSave);
+      const billingPath = join(directory, 'billing.json');
+      const rename = fs.renameSync;
+      const fault = t.mock.method(fs, 'renameSync', (source: fs.PathLike, target: fs.PathLike) => {
+        if (target === billingPath) throw Object.assign(new Error('synthetic rename failure'), { code: 'EIO' });
+        return rename(source, target);
+      });
+      syncBuiltinESMExports();
+      try {
+        const failedInvoice = operation('draws.issue_draw', issue);
+        assert.equal(failedInvoice.ok, false);
+        assert.equal(failedInvoice.error.code, 'draw_invoice_not_saved');
+      } finally {
+        fault.mock.restore();
+        syncBuiltinESMExports();
+      }
     }
     type IssueResult = { invoice: { invoiceId: string; number: string } };
     const issued = change === 'void' ? call<IssueResult>('draws.issue_draw', issue) : null;

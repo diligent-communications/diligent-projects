@@ -60,6 +60,7 @@ export async function sendJobCreate(input: JobCreateInput, fetcher: typeof fetch
     }
     const error = answer?.ok === false ? answer.error : null;
     if (typeof error?.message !== 'string') return noAnswer;
+    if (error.code === 'store_busy') return { kind: 'retry', input, message: error.message };
     const field = fields.find(({ field }) => field === error.details?.field)?.field;
     if (error.code === 'invalid_input' && field) return { kind: 'edit', field, message: error.message };
     return { kind: 'stopped', message: error.message };

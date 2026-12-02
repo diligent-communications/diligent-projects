@@ -85,8 +85,7 @@ export function createThemeStore(directory: string) {
     Object.defineProperty(data.requests, requestId, { value: { ...result, hash }, enumerable: true });
     data.history.push({ ...meta, requestId, revision: result.revision });
     mkdirSync(directory, { recursive: true });
-    const temp = `${path}.tmp`;
-    replaceStoreFile(temp, path, `${JSON.stringify(data)}\n`);
+    replaceStoreFile(path, `${JSON.stringify(data)}\n`);
     return { ...result, requestId, replayed: false };
   }
   return {

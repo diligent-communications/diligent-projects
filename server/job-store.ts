@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
-import { replaceStoreFile } from './store-write.ts';
+import { cleanStoreStages, discardStoreStage, renameStorePath, replaceStoreFile } from './store-write.ts';
 import { maxDocumentBytes } from '../src/jobs/limits.ts';
 import {
   canonicalJson,
@@ -128,8 +128,7 @@ export function createJobStore(directory: string): JobStore {
   }
 
   function write(database: Database) {
-    const tempPath = `${databasePath}.tmp`;
-    replaceStoreFile(tempPath, databasePath, `${JSON.stringify(database)}\n`);
+    replaceStoreFile(databasePath, `${JSON.stringify(database)}\n`);
   }
 
   /** Staged files this store wrote: where each one is, and how to mark it moved into place. */
@@ -143,6 +142,7 @@ export function createJobStore(directory: string): JobStore {
     mkdirSync(folder, { recursive: true });
     // A leading dot is not a storage ID, so a temporary file never shares a name with a document.
     const tempPath = join(folder, `.staging-${randomUUID()}`);
+    const destination = confinedPath(directory, ['documents', jobId, documentId]);
     let moved = false;
     const staged: StagedDocument = {
       jobId,
@@ -150,7 +150,7 @@ export function createJobStore(directory: string): JobStore {
       byteLength: bytes.length,
       sha256,
       discard: () => {
-        if (!moved) rmSync(tempPath, { force: true });
+        if (!moved) discardStoreStage(tempPath, destination);
       },
     };
     try {
@@ -173,10 +173,7 @@ export function createJobStore(directory: string): JobStore {
     requireId(metaName);
     const metaPath = confinedPath(directory, ['documents', jobId, metaName]);
     const stored: JobDocument = { ...document, byteLength: staged.byteLength, sha256: staged.sha256 };
-    const writeMeta = () => {
-      const metaTemp = join(confinedPath(directory, ['documents', jobId]), `.meta-${randomUUID()}`);
-      replaceStoreFile(metaTemp, metaPath, `${JSON.stringify(stored)}\n`);
-    };
+    const writeMeta = () => replaceStoreFile(metaPath, `${JSON.stringify(stored)}\n`);
     // A document ID names one file forever. Earlier revisions may still list it after it is removed from the job,
     // so stored bytes are never replaced: the same bytes are accepted as a repeat, different bytes are refused.
     if (existsSync(bytesPath) || existsSync(metaPath)) {
@@ -198,12 +195,12 @@ export function createJobStore(directory: string): JobStore {
       // The same ID also keeps its name and media type, so the job, document.read and the app's download never disagree.
       if (kept && (kept.name !== document.name || kept.mediaType !== document.mediaType)) throw new Error('document_id_exists');
       staged.discard();
-      if (kept) return kept;
-      writeMeta();
-      return stored;
+      if (!kept) writeMeta();
+      cleanStoreStages(bytesPath);
+      return kept ?? stored;
     }
     // The bytes were verified when staged; one rename puts them in place whole, or not at all.
-    replaceStoreFile(file.tempPath, bytesPath);
+    renameStorePath(file.tempPath, bytesPath);
     file.committed();
     stagedFiles.delete(staged);
     writeMeta();

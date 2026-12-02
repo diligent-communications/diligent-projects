@@ -167,8 +167,7 @@ export function createBillingStore(directory: string): BillingStore {
   }
 
   function save(database: BillingDatabase) {
-    const tempPath = `${databasePath}.tmp`;
-    replaceStoreFile(tempPath, databasePath, `${JSON.stringify(database)}\n`);
+    replaceStoreFile(databasePath, `${JSON.stringify(database)}\n`);
   }
 
   const wording = createWordingStore(directory, () => {

@@ -155,6 +155,7 @@ const estimateRefusals: Record<string, number> = {
   document_too_large: 413,
   document_integrity_mismatch: 500,
   document_write_unverified: 503,
+  document_attach_not_saved: 503,
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1136,6 +1137,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
       // file; they take the document ID only once every check of the new snapshot has passed.
       const sha256 = hashBytes(bytes);
       let staged: StagedDocument;
+      let documentStored = false;
       try {
         staged = context.store.stageDocument(jobId, documentId, bytes, sha256);
       } catch (error) {
@@ -1167,8 +1169,18 @@ export const estimateOperations: readonly OperationDefinition[] = [
           if (stored.sha256 !== sha256 || stored.byteLength !== bytes.length) {
             throw new OperationFailure('document_write_unverified', 'The stored file did not read back with the same bytes. It was not attached.');
           }
+          documentStored = true;
           return next;
         });
+      } catch (error) {
+        if (documentStored && error instanceof OperationFailure && error.code === 'store_busy') {
+          throw new OperationFailure(
+            'document_attach_not_saved',
+            `Document ${documentId} is stored, but the job could not be saved. Send the same request again (same requestId) to finish attaching it.`,
+            { documentStored, documentId, requestId: input.requestId },
+          );
+        }
+        throw error;
       } finally {
         staged.discard();
       }

@@ -634,6 +634,7 @@ const messages: Record<string, string> = {
   base_revision_required: 'Read the Draw book first and send the revision your change is based on.',
   stale_base_revision: 'Someone saved a newer version of these Draws. Nothing was saved. Reload and make the change again.',
   request_id_reused: 'This request ID was already used for a different change. Nothing was saved.',
+  store_busy: 'The saved file is busy. Try saving again.',
   store_damaged: 'The Draws store could not be read. It was not replaced.',
   server_unreachable: 'The server did not answer. Nothing was confirmed as saved.',
 };

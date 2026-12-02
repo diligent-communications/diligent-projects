@@ -58,7 +58,7 @@ export function transitionCustomer(state: CustomerState, event: CustomerEvent): 
       if (phase.kind !== 'sending') return state;
       const { answer } = event;
       if (answer.ok) return { ...state, phase: { kind: 'done' } };
-      if (answer.kind === 'unconfirmed') {
+      if (answer.kind === 'unconfirmed' || answer.code === 'store_busy') {
         return { ...state, phase: { kind: 'unconfirmed', request: phase.request, message: answer.message } };
       }
       if (answer.kind === 'stale' || ['invoice_not_draft', 'unknown_invoice', 'request_id_reused'].includes(answer.code)) {

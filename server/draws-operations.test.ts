@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -1340,27 +1341,48 @@ test('no second invoice for a Draw: a second issue is refused, a replay adds not
   }
 });
 
-test('a Draw issued with its invoice write lost is finished by a retry of the same request and by the start-up catch-up', () => {
+test('a Draw issued with its invoice write lost is finished by a retry of the same request and by the start-up catch-up', (t) => {
   const store = withCustomer();
-  const blocker = join(store.directory, 'billing.json.tmp');
+  const billingPath = join(store.directory, 'billing.json');
+  const rename = fs.renameSync;
+  let fault: 'EBUSY' | 'EIO' | undefined;
+  t.mock.method(fs, 'renameSync', (source: fs.PathLike, target: fs.PathLike) => {
+    if (fault && target === billingPath) throw Object.assign(new Error(fault), { code: fault });
+    return rename(source, target);
+  });
+  t.mock.method(Atomics, 'wait', () => 'timed-out');
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
   readyDraw(store, 'd1', 10_000);
   const base = store.read('job-synthetic-1')!.revision;
-  mkdirSync(blocker); // the next Billing save fails, as if the process stopped between the two writes
+  const savedBilling = readFileSync(billingPath);
+  fault = 'EBUSY';
   const lost = failure(call(store, 'draws.issue_draw', { requestId: 'lost-1', baseRevision: base, drawId: 'd1' }), 503, 'draw_invoice_not_saved');
   assert.match(lost.message, /same request/);
+  assert.equal(lost.details?.drawIssued, true);
+  assert.equal(lost.details?.drawNumber, 1);
+  assert.equal(store.read('job-synthetic-1')?.revision, base + 1);
+  assert.deepEqual(readFileSync(billingPath), savedBilling);
   assert.equal(store.read('job-synthetic-1')?.book.draws[0]?.status, 'issued', 'the Draw is issued');
   const pending = ok(call(store, 'draws.get_book', {})).data as { invoices: Record<string, { status: string; number: string | null }> };
   assert.deepEqual([pending.invoices.d1?.status, pending.invoices.d1?.number], ['missing', null]);
-  rmSync(blocker, { recursive: true });
+  fault = undefined;
   const retried = ok(call(store, 'draws.issue_draw', { requestId: 'lost-1', baseRevision: base, drawId: 'd1' }));
   assert.equal(retried.replayed, true);
-  assert.equal(invoiceOf({ ok: true, operation: 'draws.issue_draw', result: retried }).number, 'INV-0001');
+  const invoice = invoiceOf({ ok: true, operation: 'draws.issue_draw', result: retried });
+  assert.equal(invoice.number, 'INV-0001');
+  assert.equal(store.read('job-synthetic-1')?.revision, base + 1);
+  assert.equal(invoiceOf(call(store, 'draws.issue_draw', { requestId: 'lost-1', baseRevision: base, drawId: 'd1' })).number, invoice.number);
+  assert.equal((ok(billing(store, 'billing.list_invoices', { kind: 'draw' })) as unknown as { invoices: unknown[] }).invoices.length, 1);
 
   readyDraw(store, 'd2', 10_000);
-  mkdirSync(blocker);
+  fault = 'EIO';
   const base2 = store.read('job-synthetic-1')!.revision;
   failure(call(store, 'draws.issue_draw', { requestId: 'lost-2', baseRevision: base2, drawId: 'd2' }), 503, 'draw_invoice_not_saved');
-  rmSync(blocker, { recursive: true });
+  fault = undefined;
   const caughtUp = catchUpDrawInvoices(billingStoreFor(jobStoreOf(store)), store, now());
   assert.deepEqual(caughtUp.issued.map((item) => [item.drawId, item.number]), [['d2', 'INV-0002']]);
   assert.deepEqual(caughtUp.failed, []);

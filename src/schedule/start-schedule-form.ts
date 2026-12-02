@@ -25,6 +25,7 @@ export function startScheduleSubmission(state: StartScheduleState, jobId: string
 export function startScheduleState(request: ScheduleStartRequest, outcome: StartScheduleOutcome): StartScheduleState | { kind: 'created' } {
   if (outcome.kind === 'accepted' || outcome.kind === 'queued') return { kind: 'created' };
   if (outcome.kind === 'no_answer') return { kind: 'retry', request, message: 'The local API did not answer.' };
+  if (outcome.code === 'store_busy') return { kind: 'retry', request, message: outcome.message };
   if (['schedule_exists', 'stale_base_revision', 'unknown_job', 'request_id_reused'].includes(outcome.code)) {
     return { kind: 'stopped', message: outcome.message };
   }

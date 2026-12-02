@@ -127,7 +127,7 @@ export function vendorBillTransition(state: VendorBillState, event: VendorBillEv
       if (message === null) return { state, close: 'saved' };
       const lostAnswer = message === messageForCode('server_unreachable')
         || message === 'The local API did not answer. Nothing was confirmed as saved.';
-      if (lostAnswer || message === messageForCode('stale_base_revision') || message.startsWith('These Draws are at saved revision')
+      if (lostAnswer || message === messageForCode('store_busy') || message === messageForCode('stale_base_revision') || message.startsWith('These Draws are at saved revision')
         || (state.recovering && message === messageForCode('duplicate_bill'))) {
         return { state: { ...state, step: 'stopped', lostAnswer, message: lostAnswer ? billUnanswered : message } };
       }

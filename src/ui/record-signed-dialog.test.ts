@@ -285,6 +285,24 @@ test('a future date is refused on its field and the typed values and chosen file
   assert.match(html.slice(html.lastIndexOf('<input', date), date), /aria-invalid="true"/);
 });
 
+test('a busy store offers Retry with the original signing request and copy', async () => {
+  const copy = new File(['signed'], 'signed.pdf', { type: 'application/pdf' });
+  const session = opened({ ...draft, file: copy });
+  const message = 'The saved file is busy. Try saving again.';
+  let attempts = 0;
+  const { calls, fetcher } = writes(async () => ++attempts === 1
+    ? Response.json({ ok: false, error: { code: 'store_busy', message } }, { status: 423 })
+    : saved());
+  await session.write(fetcher);
+  const html = session.markup();
+  assertHeld(html);
+  assert.ok(html.includes(message));
+  assert.match(html, />Retry<\/button>/);
+  assert.equal((await session.write(fetcher, 'retry'))?.answer.kind, 'signed');
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1], calls[0]);
+});
+
 test('a lost answer stays unconfirmed and Retry submits the identical prepared request', async () => {
   let reads = 0;
   const copy = new File(['signed'], 'signed.pdf', { type: 'application/pdf' });

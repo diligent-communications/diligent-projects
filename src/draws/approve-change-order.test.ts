@@ -86,7 +86,7 @@ test('approval dialog states keep typed values and write nothing from a stopped 
     {
       name: 'stale or exists refusal',
       run(start) {
-        for (const message of [messageForCode('stale_base_revision'), messageForCode('change_order_not_draft'), 'These Draws are at saved revision 4, not 3. Nothing was saved.']) {
+        for (const message of [messageForCode('store_busy'), messageForCode('stale_base_revision'), messageForCode('change_order_not_draft'), 'These Draws are at saved revision 4, not 3. Nothing was saved.']) {
           const ready = step(step(start, { type: 'continue', today }).state, matchingApprove);
           const stopped = step(ready.state, { type: 'answered', message });
           assert.equal(stopped.send, false);

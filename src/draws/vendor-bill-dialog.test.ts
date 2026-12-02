@@ -56,6 +56,11 @@ test('vendor bill dialog actions, allocation, and transition table', () => {
     assert.deepEqual(step(stopped, event), { state: stopped });
   }
   assert.equal(step(stopped, { type: 'close' }).close, 'closed');
+  const busyMessage = messageForCode('store_busy');
+  const busy = step(pending, { type: 'answered', message: busyMessage }).state;
+  assert.equal(busy.message, busyMessage);
+  assert.equal(busy.lostAnswer, false);
+  assert.deepEqual(vendorBillActions(busy), ['Close']);
 });
 
 test('required fields and exact whole cents use the shared bill rules', () => {
@@ -170,6 +175,11 @@ for (const landed of [true, false]) {
     const stopped = step(pending, { type: 'answered', message: lost.error }).state;
     assert.equal(stopped.message, billUnanswered);
     assert.equal(step(stopped, { type: 'close' }).close, 'closed');
+  const busyMessage = messageForCode('store_busy');
+  const busy = step(pending, { type: 'answered', message: busyMessage }).state;
+  assert.equal(busy.message, busyMessage);
+  assert.equal(busy.lostAnswer, false);
+  assert.deepEqual(vendorBillActions(busy), ['Close']);
     const held: HeldVendorBill = { billId: stopped.billId!, fields: stopped.fields, file: stopped.file };
     assert.equal(heldBillAfterReadback(held, initial.book), held);
     const reopened = vendorBillState(heldBillAfterReadback(held, initial.book));

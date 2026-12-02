@@ -77,7 +77,7 @@ export function storeBusinessLogo(directory: string, encoded: string, metadata: 
   const path = join(folder, sha256);
   if (!existsSync(path)) {
     mkdirSync(folder, { recursive: true });
-    replaceStoreFile(`${path}.tmp`, path, bytes);
+    replaceStoreFile(path, bytes);
   }
   return { sha256, fileName, mediaType, byteLength: bytes.length, ...dimensions };
 }

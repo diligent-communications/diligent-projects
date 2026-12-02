@@ -42,6 +42,8 @@ test('job dialog state and events preserve fields and only retry the original re
       kind: 'stopped', dismiss: 'Close', submit: null, request: null },
     { name: 'exists refusal', response: () => refusal('job_exists', 'Job already exists.'),
       kind: 'stopped', dismiss: 'Close', submit: null, request: null },
+    { name: 'busy store', response: () => refusal('store_busy', 'The saved file is busy. Try saving again.'),
+      kind: 'retry', dismiss: 'Cancel', submit: 'Retry', request: input },
     { name: 'no answer', response: () => new Response(''),
       kind: 'retry', dismiss: 'Cancel', submit: 'Retry', request: input },
   ];

@@ -48,7 +48,7 @@ const stopCodes = new Set([
 export function recordSignedAnswer(result: { ok: true } | { ok: false; code: string; message: string }): WriteAnswer {
   if (result.ok) return { kind: 'signed' };
   const { code, message } = result;
-  if (code === 'server_unreachable') return { kind: 'no-answer', message };
+  if (code === 'server_unreachable' || code === 'store_busy') return { kind: 'no-answer', message };
   return recordSignedRefusal(code, message);
 }
 

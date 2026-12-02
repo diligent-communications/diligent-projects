@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { renameStorePath } from './store-write.ts';
+import { cleanStoreStages, discardStoreStage, renameStorePath } from './store-write.ts';
 import type { PaperFile, PaperLayout } from '../src/documents/paper.ts';
 import { OperationFailure } from './catalog.ts';
 
@@ -37,7 +37,11 @@ export function paperStore(directory: string) {
       const sha256 = digest(bytes);
       const destination = join(folder, sha256);
       const reference: KeptPaper = { sha256, fileName, layout, madeAt, mediaType: 'application/pdf', byteLength: bytes.length };
-      if (existsSync(destination)) return readEntry(sha256).metadata;
+      if (existsSync(destination)) {
+        const saved = readEntry(sha256).metadata;
+        cleanStoreStages(destination);
+        return saved;
+      }
       // Publish one complete directory. A concurrent writer can only win with the same digest.
       mkdirSync(folder, { recursive: true });
       const staged = join(folder, `.${sha256}.${randomUUID()}`);
@@ -55,12 +59,12 @@ export function paperStore(directory: string) {
           return readEntry(sha256).metadata;
         }
       } finally {
-        if (existsSync(staged)) {
+        discardStoreStage(staged, destination, () => {
+          if (!existsSync(staged)) return;
           if (existsSync(pdfPath)) unlinkSync(pdfPath);
           if (existsSync(metaPath)) unlinkSync(metaPath);
-          // Use the non-recursive operation: the staging directory only ever holds these two files.
           rmdirSync(staged);
-        }
+        });
       }
     },
     read(sha256: string): PaperFile {

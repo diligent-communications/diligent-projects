@@ -9,6 +9,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { createJobStore } from './job-store.ts';
 import { handleApi } from './local-api.ts';
+import { httpStatus, runOperation } from './operations.ts';
+import { replaceStoreFile } from './store-write.ts';
 
 test('file contention preserves the saved revision until the same request can be saved', async (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'projects-busy-'));
@@ -104,4 +106,96 @@ test('file contention preserves the saved revision until the same request can be
     assert.deepEqual(readFileSync(path), original);
     assert.deepEqual(readdirSync(directory), ['theme.json']);
   });
+});
+
+test('blocked staging cleanup preserves the busy refusal and a later save clears the leftover', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-stage-'));
+  const destination = join(directory, 'theme.json');
+  const rename = fs.renameSync;
+  const remove = fs.rmSync;
+  const write = fs.writeFileSync;
+  let locked: fs.PathLike | undefined;
+  let cleanupBlocked = true;
+  replaceStoreFile(destination, 'saved');
+  t.mock.method(fs, 'renameSync', (source: fs.PathLike, target: fs.PathLike) => {
+    if (target === destination && (!locked || source === locked)) {
+      locked = source;
+      throw Object.assign(new Error('busy rename'), { code: 'EPERM' });
+    }
+    return rename(source, target);
+  });
+  t.mock.method(fs, 'rmSync', (path: fs.PathLike, options?: fs.RmOptions) => {
+    if (path === locked && cleanupBlocked) throw Object.assign(new Error('busy cleanup'), { code: 'EBUSY' });
+    return remove(path, options);
+  });
+  t.mock.method(fs, 'writeFileSync', (path: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
+    if (path === locked) throw new Error('The abandoned stage was opened again');
+    return write(path, data, options);
+  });
+  t.mock.method(Atomics, 'wait', () => 'timed-out');
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  assert.throws(() => replaceStoreFile(destination, 'refused'), { code: 'store_busy' });
+  assert.equal(readFileSync(destination, 'utf8'), 'saved');
+  assert.equal(readdirSync(directory).length, 2);
+  replaceStoreFile(destination, 'saved while the leftover is locked');
+  assert.equal(readFileSync(destination, 'utf8'), 'saved while the leftover is locked');
+  assert.equal(readdirSync(directory).length, 2);
+  cleanupBlocked = false;
+  replaceStoreFile(destination, 'saved after unlock');
+  assert.deepEqual(readdirSync(directory), ['theme.json']);
+});
+
+test('a busy job save after document publication reports the partial attach and replays the original ID', (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-partial-attach-'));
+  const store = createJobStore(directory);
+  const actor = { kind: 'agent' } as const;
+  const jobId = 'SYN-ATTACH';
+  const documentId = 'doc-sample';
+  const call = (operation: string, input: Record<string, unknown>) => runOperation(store, operation, { jobId, ...input }, actor);
+  assert.equal(call('job.create', { customerName: 'Synthetic Customer', siteLabel: 'Synthetic Site' }).ok, true);
+  const jobsPath = join(directory, 'jobs.json');
+  const original = readFileSync(jobsPath);
+  const rename = fs.renameSync;
+  let blocked = true;
+  let documentPublications = 0;
+  t.mock.method(fs, 'renameSync', (source: fs.PathLike, target: fs.PathLike) => {
+    if (blocked && target === jobsPath) throw Object.assign(new Error('busy jobs file'), { code: 'EACCES' });
+    if (target === join(directory, 'documents', jobId, documentId)) documentPublications++;
+    return rename(source, target);
+  });
+  t.mock.method(Atomics, 'wait', () => 'timed-out');
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  const request = { baseRevision: 1, requestId: 'attach-sample', documentId, name: 'sample.txt', bytesBase64: 'c2FtcGxl' };
+  const partial = call('document.attach', request);
+  assert.equal(httpStatus(partial), 503);
+  assert.deepEqual(partial, { ok: false, operation: 'document.attach', error: {
+    code: 'document_attach_not_saved',
+    message: 'Document doc-sample is stored, but the job could not be saved. Send the same request again (same requestId) to finish attaching it.',
+    details: { documentStored: true, documentId, requestId: request.requestId },
+  } });
+  assert.deepEqual(readFileSync(jobsPath), original);
+  assert.deepEqual(store.readJob(jobId)?.snapshot.documents, []);
+  assert.equal(store.readDocument(jobId, documentId)?.bytes.toString(), 'sample');
+
+  blocked = false;
+  assert.equal(call('document.attach', request).ok, true);
+  const replay = call('document.attach', request);
+  assert.equal(replay.ok && (replay.result as { replayed: boolean }).replayed, true);
+  const job = store.readJob(jobId);
+  assert.equal(job?.revision, 2);
+  assert.deepEqual(job?.snapshot.documents.map((document) => document.id), [documentId]);
+  assert.equal(job?.history.filter((entry) => entry.opId === request.requestId).length, 1);
+  assert.equal(documentPublications, 1);
 });

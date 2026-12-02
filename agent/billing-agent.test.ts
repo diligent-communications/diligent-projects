@@ -9,7 +9,8 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -720,13 +721,19 @@ test('CLI and MCP share the app’s Draw suggestion, bill preflight, invoice sea
     assert.equal(byNumber.data.sha256, null);
 
     const invoiceTarget = { jobId, drawId };
-    const blocker = join(directory, 'billing.json.tmp');
+    const billingPath = join(directory, 'billing.json');
     const issue = input('issue', { drawId });
-    mkdirSync(blocker);
+    const rename = fs.renameSync;
+    const fault = t.mock.method(fs, 'renameSync', (source: fs.PathLike, target: fs.PathLike) => {
+      if (target === billingPath) throw Object.assign(new Error('synthetic rename failure'), { code: 'EIO' });
+      return rename(source, target);
+    });
+    syncBuiltinESMExports();
     try {
       refusedWith(await personRead('draws.issue_draw', issue), 'draw_invoice_not_saved');
     } finally {
-      rmdirSync(blocker);
+      fault.mock.restore();
+      syncBuiltinESMExports();
     }
     const pending = ok(await call('draws.get_draw', invoiceTarget)).data;
     assert.equal(pending.invoice.status, 'missing');

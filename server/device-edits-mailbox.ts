@@ -48,8 +48,7 @@ function openMailbox(store: JobStore) {
 
   function persist(mail: Mail) {
     // A claim is durable before the browser receives it. Mirrors and receipts are outside business history.
-    const temporary = `${path}.new`;
-    replaceStoreFile(temporary, path, JSON.stringify(mail));
+    replaceStoreFile(path, JSON.stringify(mail));
   }
 
   function activeSession(owner: DeviceSession, now: number) {

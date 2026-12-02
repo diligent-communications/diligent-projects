@@ -25,6 +25,7 @@ test('Start schedule dialog events keep the same inputs, guard sending and stopp
     { outcome: { kind: 'refused', code: 'invalid_date', field: 'anchorDate', message: 'Invalid day' }, state: 'editing', actions: ['Cancel', 'Create'] },
     { outcome: { kind: 'refused', code: 'schedule_exists', message: 'Already exists' }, state: 'stopped', actions: ['Close'] },
     { outcome: { kind: 'refused', code: 'stale_base_revision', message: 'Changed' }, state: 'stopped', actions: ['Close'] },
+    { outcome: { kind: 'refused', code: 'store_busy', message: 'Saved file is busy' }, state: 'retry', actions: ['Cancel', 'Retry'] },
     { outcome: { kind: 'no_answer' }, state: 'retry', actions: ['Cancel', 'Retry'] },
   ];
   for (const row of cases) {

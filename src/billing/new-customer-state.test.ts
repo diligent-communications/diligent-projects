@@ -16,6 +16,7 @@ const events = {
   retry: { type: 'retry' },
   close: { type: 'close' },
   noAnswer: { type: 'answer', answer: refused('server_unreachable', 'unconfirmed') },
+  busy: { type: 'answer', answer: refused('store_busy') },
   invalidName: { type: 'answer', answer: refused('invalid_input', 'refused', 'name') },
   stale: { type: 'answer', answer: refused('stale_base_revision', 'stale') },
   issuedOrVoid: { type: 'answer', answer: refused('invoice_not_draft') },
@@ -35,7 +36,7 @@ const states = {
 };
 type Mode = keyof typeof states;
 type Event = keyof typeof events;
-const writeAnswers = { noAnswer: 'unconfirmed', invalidName: 'editing', stale: 'stopped', issuedOrVoid: 'stopped', created: 'done' } as const;
+const writeAnswers = { noAnswer: 'unconfirmed', busy: 'unconfirmed', invalidName: 'editing', stale: 'stopped', issuedOrVoid: 'stopped', created: 'done' } as const;
 const rows: Record<Mode, Partial<Record<Event, Mode>>> = {
   editing: { submit: 'sending', close: 'closed' },
   sending: writeAnswers,

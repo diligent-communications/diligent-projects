@@ -1119,7 +1119,7 @@ function finishDrawInvoice(billing: BillingStore, book: DrawBook, drawId: string
     const drawNumber = issue?.drawNumber;
     const reason = error instanceof OperationFailure ? error.message : 'The Billing store could not be written.';
     throw new DrawsRefusal(
-      error instanceof OperationFailure ? error.code : 'draw_invoice_not_saved',
+      error instanceof OperationFailure && error.code !== 'store_busy' ? error.code : 'draw_invoice_not_saved',
       `Draw ${drawNumber} is issued, but its invoice was not saved: ${reason} Send the same request again (same requestId) to finish it.`,
       { drawIssued: true, drawId, drawNumber, invoiceId: issue?.invoiceId, ...(error instanceof OperationFailure ? error.details : {}) },
     );
