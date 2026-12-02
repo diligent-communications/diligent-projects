@@ -32,7 +32,9 @@ import { allocateInvoiceNumber, billingStoreFor, settingsWithWording, storedSett
 import { readBusinessLogo, storeBusinessLogo } from './billing-logo.ts';
 import type { JobStore } from './job-store.ts';
 import { drawsStoreFor, ownValue } from './draws-store.ts';
-import { checkDrawInvoiceVoidable } from './draw-invoices.ts';
+import { checkDrawInvoiceVoidable, finishPendingDrawInvoices } from './draw-invoices.ts';
+import { keepDrawPaper } from './paper-operations.ts';
+import { paperStore } from './paper-store.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
 // Store
@@ -66,6 +68,9 @@ const billingRefusals: Record<string, number> = {
   later_draw_issued: 409,
   invoice_number_taken: 409,
   invoice_face_mismatch: 503,
+  draw_invoice_not_saved: 503,
+  paper_file_damaged: 503,
+  paper_not_saved: 503,
   logo_not_set: 404,
   logo_digest_mismatch: 503,
 };
@@ -190,6 +195,9 @@ type WriteRun = (database: BillingDatabase, input: Record<string, unknown>, cont
 function write(context: OperationContext, name: string, input: Record<string, unknown>, change: WriteRun) {
   const store = billingStoreFor(context.store);
   const request = { requestId: input.requestId as string, contentHash: requestHash(name, input, context.actor), meta: { actor: context.actor, operation: name, at: context.now() } };
+  if (name === 'billing.issue_invoice' && !ownValue(store.read().requests, request.requestId)) {
+    finishPendingDrawInvoices(store, drawsStoreFor(context.store), request.meta.at);
+  }
   const applied = store.write(request, (database) => guarded(() => change(database, input, context)));
   if (applied.status === 'rejected') throw new BillingRefusal('request_id_reused', 'This requestId was already used for a different request. Nothing was saved.', { requestId: input.requestId });
   const entry = applied.entry;
@@ -722,8 +730,15 @@ const voidInvoice = writeOperation(
     if (invoice.kind === 'draw') checkDrawInvoiceVoidable(drawsStoreFor(context.store), invoice);
     const reason = (input.reason as string).trim();
     if (!reason) invalid('reason', 'must not be blank');
+    const voidedAt = context.now();
+    const packetPaper = invoice.packetPaper && (() => {
+      const files = paperStore(context.store.directory);
+      const paper = files.readPreview(invoice.packetPaper);
+      const file = files.read(invoice.packetPaper.sha256);
+      return keepDrawPaper(context.store.directory, { ...paper, mark: 'VOID' }, invoice.invoiceId, file.fileName, voidedAt);
+    })();
     invoice.status = 'void';
-    invoice.void = { voidedAt: context.now(), actor: context.actor, requestId: input.requestId as string, reason };
+    invoice.void = { voidedAt, actor: context.actor, requestId: input.requestId as string, reason, ...(packetPaper ? { packetPaper } : {}) };
     invoice.revision += 1;
     return { subject: `invoice:${invoice.invoiceId}`, revision: invoice.revision, data: invoiceView(database, invoice) };
   },
@@ -859,6 +874,7 @@ const reprintInvoice = readOperation(
       void: invoice.void,
       replacedByInvoiceId: invoice.replacedByInvoiceId,
       replacedByNumber: view.replacedByNumber,
+      ...(invoice.packetPaper ? { packetKept: true } : {}),
     };
   },
 );

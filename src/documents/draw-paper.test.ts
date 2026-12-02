@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import type { InvoiceWaiver } from '../billing/waiver.ts';
 import { authorization, overflowDrawPaper, paperCommands, reprintWorked, workedDrawPaper } from '../../checks/draw-paper-fixture.ts';
 import { make, sampleBusiness } from '../../checks/paper-fixture.ts';
 import { buildDraftPacketPreview, reprintPacket, verifyPacket } from '../draws/packet.ts';
@@ -203,5 +204,25 @@ test('Cost-Plus sheet figures follow the Schedule before, during and after recor
     assert.equal(lineLimitCell(row, false), left);
     assert.equal(lineLimitCell(row, true), left);
     assert.deepEqual(lineFinish(row), { finalCents: approved, differenceCents: 0 });
+  }
+});
+test('a final waiver is the last page with its frozen recap and loaded slots, and zero and draft packets omit it', () => {
+  const { final, draft } = workedDrawPaper();
+  const packet = reprintWorked(paperCommands(final, [{ type: 'issue_draw', drawId: 'third' }]), 'third');
+  const waiver: InvoiceWaiver = { kind: 'conditional_final', title: 'Training final release', body: 'Training body',
+    throughDate: packet.issueDate, amountCents: packet.totals.customerChargeCents, claimant: sampleBusiness.name,
+    customer: 'Training Owner', jobSite: 'Training Lane', signerName: sampleBusiness.signerName, signerTitle: 'Owner',
+    paper: { citation: 'Training citation', copy: [{ text: 'Training body', face: 'plain' }], note: 'Training note' } };
+  const pages = framePaper(drawPaper(packet, sampleBusiness, undefined, waiver)).pages;
+  const printed = (page: (typeof pages)[number]) => page.flatMap((command) => command.kind === 'text' ? [command.value] : []).join('\n');
+  assert.equal(pages.length, 5);
+  assert.match(printed(pages[3]!), /Change Order 2/);
+  const last = printed(pages[4]!);
+  assert.match(last, /LIEN WAIVER & RELEASE\nIncluded with Final Draw 3\nTRAINING FINAL RELEASE\nTraining citation/);
+  assert.match(last, /DISPUTED WORK\n\$0\.00[\s\S]*AMOUNT\n\$159\.58[\s\S]*Training note[\s\S]*Conditional final release/);
+  assert.doesNotMatch(last, /THROUGH\n/);
+  for (const paper of [drawPaper(draft, sampleBusiness, undefined, waiver),
+    drawPaper(packet, sampleBusiness, undefined, { ...waiver, amountCents: 0 })]) {
+    assert.doesNotMatch(framePaper(paper).pages.map(printed).join('\n'), /LIEN WAIVER & RELEASE/);
   }
 });

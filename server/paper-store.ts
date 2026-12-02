@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { PaperFile, PaperLayout } from '../src/documents/paper.ts';
+import type { KeptDrawPaper, PaperDescription, PaperFile, PaperLayout } from '../src/documents/paper.ts';
 import { OperationFailure } from './catalog.ts';
 
 /** Save this reference beside a frozen record, outside the record's existing fingerprint. */
 export type KeptPaper = Omit<PaperFile, 'bytesBase64'> & { madeAt: string };
+type PaperMetadata = KeptPaper & { preview?: PaperDescription };
 
 const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 const paperFolder = 'paper';
@@ -22,7 +23,7 @@ export function paperStore(directory: string) {
     if (!/^[0-9a-f]{64}$/.test(sha256)) damaged(sha256);
     try {
       const root = join(folder, sha256);
-      const metadata = JSON.parse(readFileSync(join(root, 'file.json'), 'utf8')) as KeptPaper;
+      const metadata = JSON.parse(readFileSync(join(root, 'file.json'), 'utf8')) as PaperMetadata;
       const bytes = readFileSync(join(root, 'file.pdf'));
       if (metadata.sha256 !== sha256 || metadata.byteLength !== bytes.length || digest(bytes) !== sha256) damaged(sha256);
       return { metadata, bytes };
@@ -32,20 +33,20 @@ export function paperStore(directory: string) {
   }
 
   return {
-    keep(bytes: Uint8Array, { fileName, layout, madeAt }: { fileName: string; layout: PaperLayout; madeAt: string }): KeptPaper {
+    keep(bytes: Uint8Array, { fileName, layout, madeAt, preview }: { fileName: string; layout: PaperLayout; madeAt: string; preview?: PaperDescription }): KeptPaper {
       const sha256 = digest(bytes);
       const destination = join(folder, sha256);
       const reference: KeptPaper = { sha256, fileName, layout, madeAt, mediaType: 'application/pdf', byteLength: bytes.length };
       if (existsSync(destination)) return readEntry(sha256).metadata;
       // Publish one complete directory. A concurrent writer can only win with the same digest.
       mkdirSync(folder, { recursive: true });
-      const staged = join(folder, `.${sha256}.${randomUUID()}`);
+      const staged = join(folder, `.staging-${sha256}-${randomUUID()}`);
       mkdirSync(staged);
       const pdfPath = join(staged, 'file.pdf');
       const metaPath = join(staged, 'file.json');
       try {
         writeFileSync(pdfPath, bytes);
-        writeFileSync(metaPath, JSON.stringify(reference) + '\n');
+        writeFileSync(metaPath, JSON.stringify({ ...reference, ...(preview ? { preview } : {}) }) + '\n');
         try {
           renameSync(staged, destination);
           return reference;
@@ -67,5 +68,12 @@ export function paperStore(directory: string) {
       const { fileName, mediaType, byteLength, layout } = metadata;
       return { fileName, mediaType, byteLength, sha256, layout, bytesBase64: bytes.toString('base64') };
     },
+    readPreview(reference: KeptDrawPaper): PaperDescription {
+      const { metadata } = readEntry(reference.sha256);
+      if (!metadata.preview || previewDigest(metadata.preview) !== reference.previewSha256) return damaged(reference.sha256);
+      return metadata.preview;
+    },
   };
 }
+
+export const previewDigest = (preview: PaperDescription) => digest(Buffer.from(JSON.stringify(preview)));

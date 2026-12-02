@@ -44,7 +44,9 @@ export function workedDrawPaper(orderDetails: Partial<Record<number, ChangeOrder
   const amounts = (drawId: string, entries: [string, number][]): DrawCommand[] =>
     entries.map(([lineId, currentCents]) => ({ type: 'set_line_amount', drawId, lineId, currentCents }));
   commands.push({ type: 'create_draft', drawId: 'first' }, ...amounts('first', [['scope-1', 109], ['scope-2', 2506], ['scope-3', 446]]),
-    { type: 'issue_draw', drawId: 'first', issueDate: '2041-04-07' },
+    { type: 'issue_draw', drawId: 'first', issueDate: '2041-04-07' });
+  const beforeCosts = paperCommands(book, commands, authorization, orderWording);
+  const progress = paperCommands(beforeCosts, [
     { type: 'set_manual_cost', lineId: 'cost-entry', manualCostCents: 1002 },
     { type: 'create_draft', drawId: 'second' },
     ...amounts('second', [['scope-1', 54], ['scope-2', 2004], ['scope-3', 666], ['scope-5', 1182], ['cost-entry', 1302], ['order-1', 1985]]),
@@ -53,8 +55,7 @@ export function workedDrawPaper(orderDetails: Partial<Record<number, ChangeOrder
     { type: 'add_contingency_row', drawId: 'second', row: {
       taxable: true, rowId: 'reserve-1', description: 'Extra threshold', amountCents: 1589, attributedLineId: 'scope-3', costCode: '1113',
     } },
-  );
-  const progress = paperCommands(book, commands, authorization, orderWording);
+  ], authorization, orderWording);
   const first = reprintWorked(progress, 'first');
   const draft = buildDraftPacketPreview(progress, 'second', authorization, orderWording);
   const final = paperCommands(progress, [
@@ -71,7 +72,7 @@ export function workedDrawPaper(orderDetails: Partial<Record<number, ChangeOrder
       taxable: true, rowId: 'reserve-2', description: 'Extra trim', amountCents: 1188, attributedLineId: null, costCode: '1115',
     } },
   ], authorization, orderWording);
-  return { first, draft, progress, second: reprintWorked(final, 'second'), final, third: buildDraftPacketPreview(final, 'third', authorization, orderWording) };
+  return { first, beforeCosts, draft, progress, second: reprintWorked(final, 'second'), final, third: buildDraftPacketPreview(final, 'third', authorization, orderWording) };
 }
 
 export function overflowDrawPaper() {

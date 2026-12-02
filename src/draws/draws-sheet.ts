@@ -66,12 +66,12 @@ export function drawColumns(draws: readonly Draw[], selected: Draw | null, costP
   if (narrow) return [item, ...dynamic];
   return [
     item,
-    moneyColumn('approved', costPlusJob ? 'Estimate' : 'Approved'),
+    moneyColumn('approved', 'Approved'),
     ...dynamic,
     ...(costPlusJob ? [note] : []),
     { ...moneyColumn('prior', 'Prior'), hidden: true },
     ...(costPlusJob ? [] : [{ key: 'percent', title: '%', type: 'number' as const, width: 48, sortable: false }, note]),
-    moneyColumn('left', costPlusJob ? 'Billable' : 'Left'),
+    moneyColumn('left', 'Left'),
     moneyColumn('final', 'Final'),
     moneyColumn('difference', 'Difference'),
     { key: 'done', title: 'Done', type: 'text', width: 48, sortable: false },

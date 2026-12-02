@@ -43,7 +43,9 @@ import { estimateLockState } from './estimate-lock.ts';
 import type { JobStore, StoredJob } from './job-store.ts';
 import { drawsStoreFor, sha256Bytes, type DrawsApplyResult, type DrawsChange, type DrawsRecord, type DrawsStore } from './draws-store.ts';
 import { billingStoreFor, type BillingStore } from './billing-store.ts';
-import { checkDrawIssue, drawInvoiceFacts, drawInvoiceFactsFor, drawInvoiceId, issueDrawInvoice, requireVoidDrawInvoice } from './draw-invoices.ts';
+import { checkDrawIssue, drawInvoiceFacts, drawInvoiceFactsFor, drawInvoiceId, finishPendingDrawInvoices, issueDrawInvoice, prepareDrawInvoice, requireVoidDrawInvoice } from './draw-invoices.ts';
+import { keepDrawPaper, paperProfile } from './paper-operations.ts';
+import { drawPaper, drawPaperFileName } from '../src/documents/draw-paper.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
 // Store
@@ -106,6 +108,7 @@ const drawsRefusals: Record<string, number> = {
   document_too_large: 413,
   document_write_unverified: 503,
   draw_invoice_not_saved: 503,
+  paper_not_saved: 503,
 };
 
 /** Turn a Draws engine refusal into an operation refusal; anything else is thrown as it is. */
@@ -1121,7 +1124,19 @@ function issueDrawWithInvoice(operationContext: OperationContext, context: Draws
     authorization: wording && { body: wording.slots.body, sample: wording.sample },
     changeOrderAuthorization: orderWording && { body: orderWording.slots.body, sample: orderWording.sample },
   };
-  const answer = revisionedWrite(operationContext.store, issuing, 'draws.issue_draw', input, (book) => drawsCommandChange('issue_draw', book, input, issuing));
+  const answer = revisionedWrite(operationContext.store, issuing, 'draws.issue_draw', input, (book) => {
+    const change = drawsCommandChange('issue_draw', book, input, issuing);
+    const draw = findDraw(change.book, drawId);
+    const issue = draw.issue!;
+    finishPendingDrawInvoices(billing, context.store, issue.issuedAt);
+    const site = operationContext.store.readJob(jobId)?.snapshot.siteLabel ?? book.jobLabel;
+    const prepared = prepareDrawInvoice(billing.read(), jobId, draw, billing.wording.read(issue.issuedAt), site);
+    const { business, logo } = paperProfile(operationContext.store);
+    const preview = drawPaper(issue.snapshot, business, logo, prepared.face.waiver);
+    issue.paper = keepDrawPaper(billing.directory, preview, issue.invoiceId!, drawPaperFileName(issue.drawNumber), issue.issuedAt);
+    issue.preparedInvoice = prepared;
+    return change;
+  });
   const invoice = finishDrawInvoice(billing, answer.book, drawId, context.now());
   return { ...answer, invoice: invoice ? { invoiceId: invoice.invoiceId, number: invoice.number, status: invoice.status } : null };
 }

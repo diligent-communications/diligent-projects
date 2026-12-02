@@ -66,7 +66,7 @@ function Lines({ text }: { text: string }) {
   return <>{rows.map((row, index) => <span key={index} className="invoice-face-line">{row}</span>)}</>;
 }
 
-export function InvoiceFace({ face, voided = false, digest = null }: { face: PrintableFace; voided?: boolean; digest?: string | null }) {
+export function InvoiceFace({ face, voided = false, digest = null, packetKept = false }: { face: PrintableFace; voided?: boolean; digest?: string | null; packetKept?: boolean }) {
   const preview = face.number === null;
   const inclusive = face.kind === 'draw' && face.packet?.amountsIncludeTax === true;
   const hasTaxableLine = face.lines.some((line) => line.taxable);
@@ -160,14 +160,14 @@ export function InvoiceFace({ face, voided = false, digest = null }: { face: Pri
         </footer>
       ) : null}
 
-      {face.packet ? (
+      {face.packet && !packetKept ? (
         <section className="invoice-packet" aria-label={`${drawLabel} ${face.packet.drawNumber}, supporting packet`}>
           <div className="draws-screen invoice-packet-body">
             <DrawPacket packet={face.packet} supporting />
           </div>
         </section>
       ) : null}
-      {face.waiver ? (
+      {face.waiver && !packetKept ? (
         <section className="invoice-waiver" aria-label={face.waiver.title}>
           {voided ? <div className="invoice-void-mark invoice-waiver-void" data-waiver-void-mark="">VOID</div> : null}
           <h2>{face.waiver.title}</h2>

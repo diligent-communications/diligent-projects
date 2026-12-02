@@ -351,9 +351,13 @@ Load a `wording-pack/v1` pack with a source and at least one named paper or list
 | Operation | Access | App | HTTP | CLI | MCP |
 | --- | --- | --- | --- | --- | --- |
 | `paper.letterhead` | read | Settings → Business → Letterhead: Preview… and PDF | `POST /api/operations/paper.letterhead` | `projects paper.letterhead --out <path>` | `paper_letterhead` |
-| `paper.draw` | read | Draws → Packet → Download PDF | `POST /api/operations/paper.draw` | `projects paper.draw --jobId <id> --drawId <id> --out <path>` | `paper_draw` |
+| `paper.draw` | read | Draws → Packet → Download PDF, Billing → Download Draw packet | `POST /api/operations/paper.draw` | `projects paper.draw --jobId <id> --drawId <id> --out <path>` | `paper_draw` |
 
-`paper.draw` returns the saved draft's payment application, Schedule of Values and one page per approved change order billed on this Draw or earlier. An issued Draw returns `paper_not_kept`. A draft based on an estimate accepted before tax-inclusive amounts returns `estimate_tax_inclusive_required`. The optional `draw.authorization` and `change_order.authorization` wordings use the `body` slot. Sample wording marks the draft PDF and refuses issue when that paper would use it.
+`paper.draw` renders a draft's payment application, Schedule of Values and billed change orders. An issued Draw returns its kept bytes and SHA-256. Pass `invoiceId` to reprint a particular issue, including the VOID PDF of an earlier invoice, or `preview: true` to include the frozen preview source. An older issued Draw without a kept file returns `paper_not_kept` and keeps its web reprint. A damaged kept file returns `paper_file_damaged`. `draws.reprint_packet` still returns the frozen Draw data.
+
+The numbered invoice is prepared before the PDF is kept. Issue saves the Draw only after reading back and verifying the PDF. `paper_not_saved` leaves the Draw a draft and uses no invoice number. If the Billing write is interrupted after the Draw is saved, the same request, `draws.finish_invoice`, or start-up catch-up publishes the prepared invoice under its reserved number. The packet reference is outside the Draw fingerprint. Backups include its PDF and preview metadata.
+
+A draft based on an estimate accepted before tax-inclusive amounts returns `estimate_tax_inclusive_required`. The optional `draw.authorization` and `change_order.authorization` wordings use the `body` slot. Sample wording marks the draft PDF and refuses issue when that paper would use it. The conditional waiver prints last on positive issued Draws with waivers enabled. It uses the issued invoice's waiver and the loaded wording. Draft PDFs have no waiver.
 
 The letterhead check uses the current business profile and makes a SAMPLE PDF without saving anything to the install. The answer includes `fileName`, `mediaType`, `byteLength`, `sha256`, `bytesBase64` and `layout { name, version }`. With `--out <path>` the CLI checks the bytes, creates the file without overwriting, and prints a receipt without base64.
 

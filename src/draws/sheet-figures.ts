@@ -1,12 +1,17 @@
-import { contingencyCents, drawTotals, issuedTaxCredits, priorBilledCents, type DrawHelperRow } from './engine.ts';
+import { contingencyCents, drawTotals, issuedDraws, issuedTaxCredits, lineCeilingCents, lineContractCents, priorBilledCents, recordedCostCents, type DrawHelperRow } from './engine.ts';
 import { legacyTaxCredits } from './line-tax.ts';
 import { checkedSum, type Draw, type DrawBook } from './model.ts';
 
-/** The header reports the contract and issued line billing outside the Contingency pool. */
+/** The contract and billed amounts cover the same work as the Schedule of Values. */
 export function drawJobSummary(book: DrawBook) {
-  const contractCents = checkedSum(book.lines.map((line) => line.approvedCents));
-  const billedCents = checkedSum(book.lines.map((line) => priorBilledCents(book, line.lineId)));
-  return { contractCents, billedCents, leftCents: Math.max(0, contractCents - billedCents) };
+  const lineAmounts = book.lines.map((line) => line.pricing === 'cost_plus'
+    ? lineContractCents(line, recordedCostCents(book, line.lineId), lineCeilingCents(book, line)) : line.approvedCents);
+  const contractCents = sumKnown([book.contingency.fundedCents ?? 0, ...lineAmounts]);
+  const billedCents = checkedSum([
+    ...book.lines.map((line) => priorBilledCents(book, line.lineId)),
+    ...issuedDraws(book).map((draw) => contingencyCents(book, draw)),
+  ]);
+  return { contractCents, billedCents, leftCents: contractCents == null ? null : Math.max(0, contractCents - billedCents) };
 }
 
 export function lineFinish({ approvedCents, toDateCents }: DrawHelperRow) {
@@ -49,11 +54,12 @@ export function sheetContingencyCharges(draws: readonly Draw[]) {
 }
 
 export function wholeJobFigures(book: DrawBook, lines: readonly DrawHelperRow[]) {
-  const approvedCents = sumKnown(lines.map((line) => line.approvedCents));
+  const funded = book.contingency.fundedCents ?? 0;
+  const approvedCents = sumKnown([funded, ...lines.map((line) => line.approvedCents)]);
   const limits = lines.map((line) => lineLimitCell(line, book.pricing === 'cost_plus'));
   const contingencyTotal = checkedSum(book.draws.map((draw) => contingencyCents(book, draw)));
-  const finalCents = sumKnown([contingencyTotal, ...lines.map((line) => lineFinish(line).finalCents)]);
-  const leftCents = sumKnown(limits);
+  const finalCents = sumKnown([Math.max(funded, contingencyTotal), ...lines.map((line) => lineFinish(line).finalCents)]);
+  const leftCents = sumKnown([funded - contingencyTotal, ...limits]);
   return { approvedCents, finalCents, differenceCents: finalCents == null || approvedCents == null ? null : finalCents - approvedCents, leftCents };
 }
 

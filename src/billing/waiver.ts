@@ -1,5 +1,7 @@
 import { formatMoney } from '../draws/model.ts';
 import type { BusinessSigner, InvoiceFace } from './model.ts';
+import type { PaperText } from '../documents/paper.ts';
+import type { Slots } from '../documents/wording.ts';
 import { sampleWordingNotice, unknownWordingField, wordingField } from './wording-fields.ts';
 
 export type WaiverKind = 'conditional_progress' | 'conditional_final';
@@ -26,6 +28,7 @@ export type InvoiceWaiver = {
   jobSite: string;
   signerName: string;
   signerTitle: string;
+  paper?: { citation?: string; note?: string; copy: PaperText[] };
 };
 
 export const defaultWaivers: WaiverSettings = { progressText: '', finalText: '', signerName: '', signerTitle: '' };
@@ -36,7 +39,7 @@ export function unknownWaiverField(text: string): string | undefined {
   return unknownWordingField(text, waiverFields, 'waiver_text_invalid')?.field;
 }
 
-export function buildDrawWaiver(face: InvoiceFace, settings: WaiverSettings, signer: BusinessSigner): InvoiceWaiver | undefined {
+export function buildDrawWaiver(face: InvoiceFace, settings: WaiverSettings, signer: BusinessSigner, packetSlots?: Slots): InvoiceWaiver | undefined {
   const isFinal = face.packet?.final === true;
   const kind = isFinal ? 'conditional_final' : 'conditional_progress';
   const text = isFinal ? settings.finalText : settings.progressText;
@@ -53,6 +56,23 @@ export function buildDrawWaiver(face: InvoiceFace, settings: WaiverSettings, sig
     throughDate: face.issueDate,
   };
   const fill = (wording: string) => wording.replace(wordingField, (token, field: keyof typeof fields) => Object.hasOwn(fields, field) ? fields[field] : token);
+  let packet: InvoiceWaiver['paper'];
+  if (packetSlots) {
+    const copy: PaperText[] = [];
+    let end = 0;
+    for (const match of text.matchAll(wordingField)) {
+      const start = match.index!;
+      if (start > end) copy.push({ text: text.slice(end, start), face: 'plain' });
+      const longDate = match[1] === 'throughDate'
+        ? new Intl.DateTimeFormat('en-US', { dateStyle: 'long', timeZone: 'UTC' }).format(new Date(`${face.issueDate}T00:00:00Z`))
+        : null;
+      copy.push({ text: longDate ?? fill(match[0]), face: 'bold' });
+      end = start + match[0].length;
+    }
+    if (end < text.length) copy.push({ text: text.slice(end), face: 'plain' });
+    packet = { copy, ...(packetSlots.citation?.trim() ? { citation: fill(packetSlots.citation.trim()) } : {}),
+      ...(packetSlots.note?.trim() ? { note: fill(packetSlots.note.trim()) } : {}) };
+  }
   const title = paper?.title?.trim() ? fill(paper.title) : isFinal ? 'Conditional Final Waiver' : 'Conditional Progress Waiver';
   return {
     kind,
@@ -65,5 +85,6 @@ export function buildDrawWaiver(face: InvoiceFace, settings: WaiverSettings, sig
     jobSite: fields.jobSite,
     signerName: signer.signerName,
     signerTitle: signer.signerTitle,
+    ...(packet ? { paper: packet } : {}),
   };
 }

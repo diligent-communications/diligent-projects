@@ -313,7 +313,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   const { sheet, shown, total } = useMemo(() => drawSheetView(computed.sheet, book, draw?.drawId ?? '', amounts, sheetFilter, sheetShow),
     [computed, book, draw, amounts, sheetFilter, sheetShow]);
   const summary = useMemo(() => drawJobSummary(book), [book]);
-  const billedPercent = summary.contractCents > 0
+  const billedPercent = summary.contractCents != null && summary.contractCents > 0
     ? Math.round(summary.billedCents / summary.contractCents * 100)
     : null;
   const ledger = contingencyLedger(book);
@@ -689,7 +689,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
             </button>
             {draw ? (
               <button type="button" className="button" aria-pressed={view === 'packet'} onClick={() => setView(view === 'packet' ? 'sheet' : 'packet')}>
-                {locked ? 'Invoice' : 'Packet'}
+                {locked && !draw.issue?.paper ? 'Invoice' : 'Packet'}
               </button>
             ) : null}
             {draw && !locked && !activeConfirm ? (
@@ -811,9 +811,9 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         ) : null}
 
         <div className="draws-job-summary no-print" role="group" aria-label="Draws job summary">
-          <span>{costPlusJob ? 'Estimate' : 'Contract'} <strong className="money">{sheetMoney(summary.contractCents)}</strong></span>
+          <span>Contract <strong className="money">{summary.contractCents == null ? '—' : sheetMoney(summary.contractCents)}</strong></span>
           <span>Billed <strong className="money">{sheetMoney(summary.billedCents)}</strong>{billedPercent === null ? '' : ` (${billedPercent}%)`}</span>
-          <span>Left <strong className="money">{sheetMoney(summary.leftCents)}</strong></span>
+          <span>Left <strong className="money">{summary.leftCents == null ? '—' : sheetMoney(summary.leftCents)}</strong></span>
           <button
             type="button"
             className="button button-plain"
@@ -827,10 +827,10 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         {!draw ? (
           <p className="draws-empty">No Draws yet.</p>
         ) : view === 'packet' ? (
-          locked && billing && draw.issue?.invoiceId ? (
+          locked && billing && draw.issue?.invoiceId && !draw.issue.paper ? (
             <InvoiceTab key={draw.issue.invoiceId} invoiceId={draw.issue.invoiceId} status={invoiceFact?.status ?? null} readInvoice={billing.readInvoice} />
           ) : (
-            <PacketView book={book} draw={draw} />
+            <PacketView book={book} draw={draw} invoiceStatus={invoiceFact?.status} />
           )
         ) : (
           <>

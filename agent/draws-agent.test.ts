@@ -206,7 +206,7 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
   const overage = { taxable: true, rowId: 'overage-1', description: 'Extra blocking beyond the bid', amountCents: 120_000, attributedLineId: line.lineId, costCode: null };
   revision = ok(await call('draws.add_contingency_row', { jobId, baseRevision: revision, requestId: `${jobId}-overage`, drawId: 'draw-1', row: overage })).revision;
   revision = ok(await call('contract.record_signed', { jobId, baseRevision: revision, requestId: `${jobId}-sign`, signedBy: 'Synthetic Customer', signedOn: '2020-01-01' })).revision;
-  const contractCents = book.lines.reduce((sum, item) => sum + item.approvedCents, 0);
+  const contractCents = book.lines.reduce((sum, item) => sum + item.approvedCents, book.contingency.fundedCents!);
   const selectedAmount = Math.floor((line.approvedCents + 1) / 2);
   const header = (ok(await call('draws.get_book', { jobId })).data as { summary: unknown }).summary;
   assert.deepEqual(header, { contractCents, billedCents: 0, leftCents: contractCents });
@@ -216,8 +216,8 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
   };
   assert.deepEqual(draft.blockers, []);
   assert.deepEqual(draft.wholeJob, {
-    approvedCents: contractCents, leftCents: contractCents - selectedAmount,
-    finalCents: contractCents + overage.amountCents, differenceCents: overage.amountCents,
+    approvedCents: contractCents, leftCents: contractCents - selectedAmount - overage.amountCents,
+    finalCents: contractCents, differenceCents: 0,
   });
   const focusRow = draft.helperRows.find((item) => item.lineId === line.lineId);
   assert.deepEqual(draft.helperRows.map(({ lineId, itemId, itemCode, itemName }) => [lineId, itemId, itemCode, itemName]),
@@ -249,7 +249,7 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
   const issuedBook = issued.book as DrawBook;
   assert.equal(issuedBook.lines.find((item) => item.lineId === line.lineId)?.approvedCents, line.approvedCents, 'the overage never raises the line');
   const after = ok(await call('draws.get_book', { jobId })).data as { contingency: { remainingCents: number | null }; summary: unknown };
-  assert.deepEqual(after.summary, { contractCents, billedCents: selectedAmount, leftCents: contractCents - selectedAmount });
+  assert.deepEqual(after.summary, { contractCents, billedCents: selectedAmount + overage.amountCents, leftCents: contractCents - selectedAmount - overage.amountCents });
   assert.equal(after.contingency.remainingCents, 380_000, '$5,000 pool less the $1,200 overage');
 
   // Unlock and edit both a billed line and an unbilled line. Only the unbilled amendment can be accepted.
