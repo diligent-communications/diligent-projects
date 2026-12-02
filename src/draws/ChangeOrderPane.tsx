@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 import { CellMessage } from '../grid/cells.tsx';
 import type { SheetRow } from '../grid/SheetGrid.tsx';
-import { activeChangeOrderConfirmation, contingencyFormPending, ownValue, withOwnValue, type ContingencyForm, type BillDocumentBytes, type ChangeOrderConfirmation } from './client.ts';
+import { activeChangeOrderConfirmation, contingencyFormPending, newRequestId, ownValue, withOwnValue, type ContingencyForm, type BillDocumentBytes, type ChangeOrderConfirmation } from './client.ts';
 import type { DrawCommand } from './commands.ts';
 import { readChosenFile, showDocument, type DocumentStore } from './draws-documents.ts';
 import { drawColumnKey, lineKey, type DrawSheetRow } from './draws-sheet.ts';
@@ -9,6 +9,8 @@ import { Money } from './DrawHelperPanel.tsx';
 import { drawAmountCells, ReadOnlyDrawAmount } from './DrawsSheet.tsx';
 import { errorMessage, formatMoney, localBusinessDate, maxCostCodeLength, messageForCode, parseMoney, type ChangeOrder, type DrawLine } from './model.ts';
 import { billFileAccept, readBillDocumentView } from './vendor-bills.ts';
+import { ApproveChangeOrderDialog } from './ApproveChangeOrderDialog.tsx';
+import { pendingChangeOrderDraft, type ChangeOrderDraftFields, type PinnedChangeOrder } from './approve-change-order.ts';
 
 type Apply = (command: DrawCommand, options?: { documentBytes?: Uint8Array; requestId?: string }) => Promise<string | null>;
 const addKey = 'change-orders-add';
@@ -112,28 +114,56 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
 }) {
   const { changeOrderId } = order;
   const key = lineKey(changeOrderId);
-  const [mode, setMode] = useState<'approve' | 'void' | null>(null);
+  const [mode, setMode] = useState<'void' | null>(null);
   const [confirmation, setConfirmation] = useState<ChangeOrderConfirmation | null>(null);
-  const [customer, setCustomer] = useState('');
-  const [date, setDate] = useState(localBusinessDate(new Date()));
   const [reason, setReason] = useState('');
   const [opening, setOpening] = useState(false);
+  const [held, setHeld] = useState(() => ({ approvedBy: '', approvedOn: localBusinessDate(new Date()) }));
+  const [pin, setPin] = useState<{ requestId: string; order: PinnedChangeOrder } | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
-  const [fields, setFields] = useState(() => ({
-    description: order.description, amount: formatMoney(order.amountCents),
+  const approveButton = useRef<HTMLButtonElement>(null);
+  const [draftFields, setDraftFields] = useState<ChangeOrderDraftFields | null>(null);
+  const savedAmount = formatMoney(order.amountCents);
+  const savedFields = {
+    description: order.description, amount: savedAmount,
     attributedLineId: order.attributedLineId ?? '', costCode: order.costCode ?? '',
-  }));
+  };
+  const pendingFields = pendingChangeOrderDraft(draftFields, order);
+  if (pendingFields !== draftFields) setDraftFields(pendingFields);
+  const fields = pendingFields ?? savedFields;
+  const edited = pendingFields !== null;
   const draft = order.status === 'draft';
   const voidable = order.status === 'approved' && canVoid;
   const active = activeChangeOrderConfirmation(confirmation, order, canVoid);
   const problem = ownValue(controls.errors, key);
   const report = (message: string | null) => controls.setProblem(key, message);
-  const lineLabel = lines.find((line) => line.lineId === order.attributedLineId)?.label;
-  const edit = (field: keyof typeof fields, value: string) => setFields((current) => ({ ...current, [field]: value }));
+  const lineLabel = lines.find((line) => line.lineId === order.attributedLineId)?.label ?? '—';
+  const edit = (field: keyof ChangeOrderDraftFields, value: string) => setDraftFields((current) => (
+    pendingChangeOrderDraft({ ...(current ?? savedFields), [field]: value }, order)
+  ));
   const cancel = () => { setMode(null); setConfirmation(null); };
-  const savedAmount = formatMoney(order.amountCents);
-  const edited = fields.description !== order.description || fields.amount !== savedAmount
-    || fields.attributedLineId !== (order.attributedLineId ?? '') || fields.costCode !== (order.costCode ?? '');
+  const today = localBusinessDate(new Date());
+  const shownOrder: PinnedChangeOrder = {
+    changeOrderId, description: order.description, amountCents: order.amountCents, attributedLineId: order.attributedLineId, lineLabel,
+  };
+  const live = {
+    ...shownOrder,
+    status: order.status, approvedBy: order.approval?.approvedBy ?? null, approvedOn: order.approval?.approvedOn ?? null,
+  };
+
+  function openApproval() {
+    if (busy || edited || pin || order.status !== 'draft') return;
+    setPin({
+      requestId: newRequestId('approve-co'),
+      order: shownOrder,
+    });
+  }
+
+  function closeApproval() {
+    const button = approveButton.current;
+    setPin(null);
+    queueMicrotask(() => { if (button?.isConnected) button.focus(); });
+  }
 
   async function save() {
     try {
@@ -144,7 +174,7 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
         changes: { description, amountCents: cents, attributedLineId: attributedLineId || null, costCode: costCode || null },
       });
       report(refusal);
-      if (!refusal) setFields({ ...fields, description: description.trim(), amount: formatMoney(cents), costCode: costCode.trim() });
+      if (!refusal) setDraftFields((current) => current === fields ? null : current);
     } catch (caught) {
       report(errorMessage(caught));
     }
@@ -185,7 +215,7 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
       <div><dt>Amount</dt><dd><Money cents={order.amountCents} /></dd></div>
       <div><dt>Approved by</dt><dd>{order.approval?.approvedBy ?? '—'}</dd></div>
       <div><dt>Date</dt><dd>{order.approval?.approvedOn ?? '—'}</dd></div>
-      <div><dt>For</dt><dd>{lineLabel ?? '—'}</dd></div>
+      <div><dt>For</dt><dd>{lineLabel}</dd></div>
       <div><dt>Cost code</dt><dd>{order.costCode ?? '—'}</dd></div>
       <div><dt>Signed copy</dt><dd>{order.document?.fileName ?? '—'}</dd></div>
     </dl>
@@ -214,21 +244,16 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
         <label className="helper-field">Cost code<input value={fields.costCode} maxLength={maxCostCodeLength} disabled={busy} onChange={(event) => edit('costCode', event.target.value)} /></label>
         <div className="helper-actions">
           {edited ? <button type="button" className="button" disabled={busy} onClick={() => void save()}>Save</button> : null}
-          <button type="button" className="button" disabled={busy || edited} onClick={() => setMode('approve')}>Approve…</button>
+          <button type="button" className="button" ref={approveButton} disabled={busy || edited} onClick={openApproval}>Approve…</button>
           <button type="button" className="button button-plain" disabled={busy} onClick={() => setConfirmation({ type: 'remove_change_order', changeOrderId })}>Remove…</button>
         </div>
       </> : null}
       {voidable && !mode ? <button type="button" className="button" disabled={busy} onClick={() => setMode('void')}>Void…</button> : null}
-      {!active && ((mode === 'approve' && draft) || (mode === 'void' && voidable)) ? <>
-        {mode === 'approve' ? <>
-          <label className="helper-field">Customer name<input value={customer} onChange={(event) => setCustomer(event.target.value)} /></label>
-          <label className="helper-field">Approval date<input type="date" value={date} onChange={(event) => setDate(event.target.value)} /></label>
-        </> : <label className="helper-field">Reason<input value={reason} onChange={(event) => setReason(event.target.value)} /></label>}
+      {!active && mode === 'void' && voidable ? <>
+        <label className="helper-field">Reason<input value={reason} onChange={(event) => setReason(event.target.value)} /></label>
         <div className="helper-actions">
-          <button type="button" className="button" disabled={busy || (mode === 'approve' ? !customer.trim() || !date : !reason.trim())} onClick={() => {
-            setConfirmation(mode === 'approve'
-              ? { type: 'approve_change_order', changeOrderId, approvedBy: customer, approvedOn: date }
-              : { type: 'void_change_order', changeOrderId, reason });
+          <button type="button" className="button" disabled={busy || !reason.trim()} onClick={() => {
+            setConfirmation({ type: 'void_change_order', changeOrderId, reason });
           }}>Continue</button>
           <button type="button" className="button button-plain" onClick={cancel}>Cancel</button>
         </div>
@@ -243,5 +268,17 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
       </div> : null}
       {problem ? <CellMessage onRevert={() => report(null)}>{problem}</CellMessage> : null}
     </div>
+    {pin ? (
+      <ApproveChangeOrderDialog
+        pin={pin.order}
+        requestId={pin.requestId}
+        initialFields={held}
+        today={today}
+        live={live}
+        onFields={setHeld}
+        onApply={(command, requestId) => controls.apply(command, { requestId })}
+        onClose={closeApproval}
+      />
+    ) : null}
   </section>;
 }
