@@ -102,6 +102,9 @@ export function revisionBook(record: DrawsRecord, revision: number): DrawBook | 
 type Database = { schema: 'draws-store/v1'; jobs: Record<string, DrawsRecord> };
 export const drawsBackupFiles = { record: 'draws.json', files: /^bill-documents\/[^/]+\/[a-f0-9]{64}$/ };
 
+const renameDelaysMs = [20, 40, 80, 160];
+const renameWait = new Int32Array(new SharedArrayBuffer(4));
+
 export function sha256Bytes(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
@@ -140,7 +143,19 @@ export function createDrawsStore(directory: string): DrawsStore {
   function save(database: Database) {
     const tempPath = `${databasePath}.tmp`;
     writeFileSync(tempPath, `${JSON.stringify(database)}\n`);
-    renameSync(tempPath, databasePath);
+    // Only the listening local API writes Draws in data/. Keep the wait synchronous so another
+    // request cannot reuse the fixed stage. On exhaustion the next save still reuses this path.
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        renameSync(tempPath, databasePath);
+        return;
+      } catch (error) {
+        const delay = renameDelaysMs[attempt];
+        const { code } = error as NodeJS.ErrnoException;
+        if (delay === undefined || (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')) throw error;
+        Atomics.wait(renameWait, 0, 0, delay);
+      }
+    }
   }
 
   function requireId(jobId: string) {
