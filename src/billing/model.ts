@@ -6,6 +6,7 @@
  * The money and digest helpers are the shared ones in `src/draws/` (moving them to a neutral module is later work).
  */
 import type { Actor, DrawPacketSnapshot } from '../draws/model.ts';
+import type { KeptDrawPaper } from '../documents/paper.ts';
 
 import type { ContractWording } from './contract-wording.ts';
 import type { InvoiceWaiver, WaiverSettings } from './waiver.ts';
@@ -131,7 +132,9 @@ export type InvoiceKind = 'standalone' | 'draw';
 export type InvoiceStatus = 'draft' | 'issued' | 'void';
 
 export type IssueRecord = { issuedAt: string; issueDate: string; actor: Actor; requestId: string; face: InvoiceFace; digest: string };
-export type VoidRecord = { voidedAt: string; actor: Actor; requestId: string; reason: string };
+export type VoidRecord = { voidedAt: string; actor: Actor; requestId: string; reason: string; packetPaper?: KeptDrawPaper };
+
+export type PreparedDrawInvoice = { sequence: number; face: Omit<InvoiceFace, 'packet'>; replacesInvoiceId: string | null };
 
 export type Invoice = {
   invoiceId: string;
@@ -147,6 +150,7 @@ export type Invoice = {
   replacedByInvoiceId: string | null;
   /** Draw invoices only. */
   source?: InvoiceSource | null;
+  packetPaper?: KeptDrawPaper;
 };
 
 /** A Billing rule refusal. The server turns it into an operation refusal with the message below. */

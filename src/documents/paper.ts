@@ -17,6 +17,9 @@ export type PaperText = { text: string; face: 'plain' | 'bold' | 'italic' };
 export type PaperHeading = { title: string; label?: string; detail?: PaperText; compactRule?: boolean };
 export type PaperFooter = { left: string; center: string; right?: string };
 export type PaperPageBlock =
+  | { kind: 'waiver'; title: string; citation?: string; copy: readonly PaperText[]; note?: string;
+      left: readonly { label: string; value: string }[]; right: readonly { label: string; value: string }[];
+      date: string; signer: string; company: string }
   | { kind: 'facing-values'; left: { label: string; value: string; detail?: string }; right: { label: string; value: string; detail: string }; rightSize?: number; advance?: number }
   | { kind: 'metric-boxes'; entries: readonly { label: string; value: string; size?: number }[]; height?: number; advance?: number }
   | { kind: 'progress'; portion: number | null; detail: string }
@@ -66,3 +69,6 @@ export type PaperFile = {
   bytesBase64: string;
   layout: PaperLayout;
 };
+
+export type KeptDrawPaper = { sha256: string; previewSha256: string };
+export type DrawPaperFile = PaperFile & { preview?: PaperDescription };

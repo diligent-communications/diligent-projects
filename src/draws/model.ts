@@ -5,6 +5,9 @@
  * `null` always means "not entered"; it is never treated as zero.
  */
 
+import type { KeptDrawPaper } from '../documents/paper.ts';
+import type { PreparedDrawInvoice } from '../billing/model.ts';
+
 /** Who made a change. Same shape as the shared operation catalog: a kind and an optional display label. */
 export type Actor = { kind: 'person' | 'agent'; label?: string };
 
@@ -95,6 +98,10 @@ export type IssueRecord = {
   actor: Actor;
   requestId: string;
   snapshot: DrawPacketSnapshot;
+  /** Published and verified before this issue is committed, outside the packet digest. */
+  paper?: KeptDrawPaper;
+  /** The invoice write can be completed after a process stop using its already reserved fields. */
+  preparedInvoice?: PreparedDrawInvoice;
 };
 
 /** An earlier issue of a Draw that was voided and reopened. Kept so the voided invoice stays linked to its Draw. */

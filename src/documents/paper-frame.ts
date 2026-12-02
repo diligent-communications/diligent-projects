@@ -250,8 +250,8 @@ function sectionHeader(
   }
   const { title, label, detail } = section.header;
   if (label) commands.push(text(label, right, 30, 8, 'bold', 'muted', true));
-  commands.push(text(title, right, narrow ? 30 : 52, fit(title, span * 0.48, 16, 'bold'), 'bold', 'dark', true));
-  if (detail) commands.push(text(detail.text, right, narrow ? 44 : 66,
+  if (title) commands.push(text(title, right, narrow ? 30 : 52, fit(title, span * 0.48, 16, 'bold'), 'bold', 'dark', true));
+  if (detail) commands.push(text(detail.text, right, narrow ? 44 : title ? 66 : 46,
     fit(detail.text, narrow ? span * 0.63 : span * 0.46, 8, detail.face),
     detail.face, detail.face === 'bold' ? 'dark' : 'muted', true));
   if (pageNumber) commands.push(text(pageNumber, right, 55, 8, 'bold', 'muted', true));
@@ -265,6 +265,68 @@ function authorizationLines(body: string | undefined, width: number) {
   return [first, rest.join(' ')].filter(Boolean).flatMap((paragraph) => wrappedText(paragraph!, width, 8));
 }
 
+function waiverCommands(block: Extract<PaperPageBlock, { kind: 'waiver' }>, width: number, start: number, end: number) {
+  const span = width - margin * 2;
+  const commands: PaperCommand[] = [
+    { ...text(block.title, width / 2, start + 6, fit(block.title, span, 12, 'bold'), 'bold'), center: true },
+  ];
+  if (block.citation) commands.push({ ...text(block.citation, width / 2, start + 20, fit(block.citation, span, 8.5, 'plain'), 'plain', 'muted'), center: true });
+  const paragraphs: Run[][] = [[]];
+  for (const part of block.copy) {
+    const lines = part.text.split(/\r?\n+/);
+    for (const [index, value] of lines.entries()) {
+      if (index) paragraphs.push([]);
+      if (value) paragraphs.at(-1)!.push({ value, face: part.face });
+    }
+  }
+  const copy = paragraphs.filter((paragraph) => paragraph.length);
+  // Use the full legal copy. More text can reflow within the available page before the recap and signature.
+  let size = 9.5;
+  const noteLines = block.note ? wrappedText(block.note.replace(/\s+/g, ' '), span, 7) : [];
+  const noteEnd = end - 20;
+  let lines = copy.map((paragraph) => wrap(paragraph, span, size));
+  const contentHeight = () => lines.reduce((height, paragraph) => height + (paragraph.length * 14 + 6) * size / 9.5, 0);
+  if (contentHeight() > noteEnd - start - 264 - noteLines.length * 9 && copy.length > 20) {
+    copy.splice(0, copy.length, copy.flatMap((paragraph, index) => index ? [{ value: ' ', face: 'plain' }, ...paragraph] : paragraph));
+    lines = copy.map((paragraph) => wrap(paragraph, span, size));
+  }
+  while (contentHeight() > Math.max(12, noteEnd - start - 264 - noteLines.length * 9)) {
+    size *= 0.95;
+    lines = copy.map((paragraph) => wrap(paragraph, span, size));
+  }
+  let y = start + 42;
+  for (const paragraph of lines) {
+    for (const line of paragraph) {
+      for (const { run, x } of line) if ('value' in run) commands.push(text(run.value, margin + x, y, size, run.face));
+      y += 14 * size / 9.5;
+    }
+    y += 6 * size / 9.5;
+  }
+  y += 4;
+  commands.push({ ...rule(margin, y, span), ink: 'rule' });
+  y += 16;
+  for (const [column, entries] of [block.left, block.right].entries()) {
+    const x = column ? margin + 300 : margin;
+    const offset = column ? 78 : 96;
+    for (const [index, { label, value }] of entries.entries()) {
+      commands.push(text(label, x, y + index * 16, 7, 'bold', 'muted'),
+        text(value, x + offset, y + index * 16, fit(value, (column ? span - 300 : 288) - offset, 9, 'plain')));
+    }
+  }
+  y += 88;
+  commands.push(text('Dated:', margin, y, 8, 'bold', 'muted'), text(block.date, margin + 40, y, 9));
+  const signX = margin + 200;
+  if (block.signer) commands.push(text(block.signer, signX + 4, y + 22, fit(block.signer, span - 204, 18, 'script'), 'script'));
+  commands.push({ ...rule(signX, y + 30, span - 200), weight: 0.7 },
+    text('Signature of claimant / authorized agent', signX, y + 42, 7, 'plain', 'muted'),
+    { ...rule(margin, y + 64, span), weight: 0.7 },
+    text('Company name', margin, y + 75, 7, 'plain', 'muted'),
+    text(block.company, margin, y + 88, fit(block.company, 294, 9, 'bold'), 'bold'),
+    text('Title', margin + 300, y + 75, 7, 'plain', 'muted'));
+  commands.push(...noteLines.map((line, i) => text(line, margin, noteEnd - (noteLines.length - 1 - i) * 9, 7, 'plain', 'muted')));
+  return commands;
+}
+
 function framePageBlocks(blocks: readonly PaperPageBlock[], width: number, start: number, end: number) {
   const right = width - margin;
   const span = width - margin * 2;
@@ -272,6 +334,9 @@ function framePageBlocks(blocks: readonly PaperPageBlock[], width: number, start
   let y = start;
   for (const block of blocks) {
     switch (block.kind) {
+      case 'waiver':
+        commands.push(...waiverCommands(block, width, y, end));
+        break;
       case 'facing-values': {
         for (const side of ['left', 'right'] as const) {
           const { label, value, detail } = block[side];

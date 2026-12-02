@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,7 +17,10 @@ import { createJobStore } from '../server/job-store.ts';
 import { handleApi } from '../server/local-api.ts';
 import { httpStatus, runOperation, type OperationAnswer } from '../server/operations.ts';
 import { makeGolden, sampleBusiness } from '../checks/paper-fixture.ts';
-import type { PaperFile } from '../src/documents/paper.ts';
+import type { DrawPaperFile, PaperFile } from '../src/documents/paper.ts';
+import { backupManifest } from '../server/backup.ts';
+import { framePaper } from '../src/documents/paper-frame.ts';
+import { verifyPacket } from '../src/draws/packet.ts';
 
 const run = promisify(execFile);
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -85,7 +88,7 @@ test('paper.letterhead is an input-free read with byte-identical CLI and MCP dow
   assert.deepEqual((await readdir(directory)).filter((item) => item !== 'sample.pdf'), before);
 });
 
-test('paper.draw exports the saved draft through HTTP, CLI and MCP and refuses the issued Draw', async (t) => {
+test('paper.draw exports previews and kept Draw PDFs through HTTP, CLI and MCP, and refuses a legacy issue', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'projects-draw-paper-agent-'));
   const store = createJobStore(directory);
   const actor = { kind: 'agent' } as const;
@@ -93,6 +96,9 @@ test('paper.draw exports the saved draft through HTTP, CLI and MCP and refuses t
   const call = (name: string, input: Record<string, unknown>) => runOperation(store, name, input, actor, now);
   const { progress } = workedDrawPaper();
   const jobId = progress.jobId;
+  result(call('job.create', { jobId, customerName: 'Synthetic Book Customer', siteLabel: '1 Training Lane' }));
+  result(call('billing.update_settings', { baseRevision: 1, requestId: 'synthetic-profile', business: sampleBusiness }));
+  result(call('billing.create_customer', { requestId: 'synthetic-bill-to', customerId: 'bill-to-sample', name: 'Synthetic Bill To' }));
   const draws = drawsStoreFor(store);
   draws.create(jobId, { requestId: 'seed', contentHash: 'seed', meta: { actor, operation: 'seed', at: now() } },
     () => ({ book: progress, data: null }));
@@ -112,7 +118,7 @@ test('paper.draw exports the saved draft through HTTP, CLI and MCP and refuses t
     papers: { 'draw.authorization': { body: authorization.body } },
   });
   result(call('documents.load_wording', { baseRevision: 1, requestId: 'sample-authorization', pack: pack(true) }));
-  const issue = { ...inputs, baseRevision: 1, requestId: 'issue-second', issueDate: '2041-04-07' };
+  const issue = { ...inputs, baseRevision: 1, requestId: 'issue-second', issueDate: '2041-04-07', billToCustomerId: 'bill-to-sample' };
   const sampleIssue = call('draws.issue_draw', issue);
   assert.ok(!sampleIssue.ok && sampleIssue.error.code === 'wording_is_sample');
   assert.equal(draws.read(jobId)?.revision, 1);
@@ -151,11 +157,67 @@ test('paper.draw exports the saved draft through HTTP, CLI and MCP and refuses t
   assert.equal(mcp.isError, false);
   assert.deepEqual(result<PaperFile>(mcp.structuredContent as OperationAnswer), file);
 
-  result(call('documents.load_wording', { baseRevision: 2, requestId: 'approved-authorization', pack: pack(false) }));
-  result(call('draws.issue_draw', issue));
-  const snapshot = draws.read(jobId)?.book.draws.find((draw) => draw.drawId === 'second')?.issue?.snapshot;
+  const loaded = { ...pack(false), papers: { ...pack(false).papers,
+    'waiver.conditional_progress': { title: 'Training progress release', citation: 'Training citation',
+      body: 'A practice entry for {customer} at {jobSite}.\nThe practice amount is {amount} through {throughDate}.', note: 'Training reference note.' } } };
+  result(call('documents.load_wording', { baseRevision: 2, requestId: 'approved-authorization', pack: loaded }));
+  const blocker = join(directory, 'paper');
+  await writeFile(blocker, 'Synthetic obstruction');
+  const failed = call('draws.issue_draw', issue);
+  assert.equal(httpStatus(failed), 503);
+  assert.ok(!failed.ok && failed.error.code === 'paper_not_saved');
+  assert.equal(draws.read(jobId)?.revision, 1);
+  assert.deepEqual(result<{ invoices: unknown[] }>(call('billing.list_invoices', { jobId })).invoices, []);
+  await rm(blocker);
+  const { invoice } = result<{ invoice: { invoiceId: string; number: string } }>(call('draws.issue_draw', issue));
+  assert.equal(invoice.number, 'INV-0001');
+  const saved = draws.read(jobId)?.book.draws.find((draw) => draw.drawId === 'second')?.issue;
+  const snapshot = saved?.snapshot;
   assert.ok(snapshot?.schema === 'draw-packet/v2');
+  assert.ok(verifyPacket(snapshot));
   assert.deepEqual(snapshot.paper?.authorization, authorization);
-  const after = call('paper.draw', inputs);
-  assert.ok(!after.ok && after.error.code === 'paper_not_kept');
+  const kept = result<DrawPaperFile>(call('paper.draw', { ...inputs, preview: true }));
+  assert.equal(kept.sha256, saved?.paper?.sha256);
+  assert.ok(kept.preview);
+  const waiverPage = framePaper(kept.preview).pages.at(-1)!;
+  const text = waiverPage.flatMap((command) => command.kind === 'text' ? [command.value] : []).join('\n');
+  assert.match(text, /TRAINING PROGRESS RELEASE\nTraining citation/);
+  assert.match(text, /MAKER OF CHECK\nSynthetic Bill To\nPAYEE OF CHECK\nExample Paper Works\nTHROUGH\nApril 7, 2041/);
+  assert.match(text, /JOB \/ LOCATED AT\n1 Training Lane\nJOB DESCRIPTION\njob-synthetic-1\nAMOUNT\n\$87\.82\nOWNER\nSynthetic Bill To/);
+  assert.match(text, /Dated:\nApril 7, 2041\nAvery Example\nSignature of claimant \/ authorized agent\nCompany name\nExample Paper Works\nTitle\nTraining reference note\./);
+  assert.ok(waiverPage.some((command) => command.kind === 'text' && command.face === 'bold' && command.value === 'Synthetic Bill To'));
+
+  result(call('job.update_details', { jobId, baseRevision: 1, requestId: 'move-site', siteLabel: '2 Training Lane' }));
+  result(call('documents.load_wording', { baseRevision: 3, requestId: 'updated-release', pack: { ...loaded,
+    papers: { 'waiver.conditional_progress': { body: 'A revised training release.' } } } }));
+  result(call('draws.create_draft', { jobId, baseRevision: 2, requestId: 'later-draft', drawId: 'next' }));
+  result(call('draws.add_contingency_row', { jobId, baseRevision: 3, requestId: 'later-charge', drawId: 'next', row: {
+    rowId: 'later-charge', amountCents: 100, taxable: true, description: 'Training supplies', attributedLineId: null, costCode: null,
+  } }));
+  assert.deepEqual(result(call('paper.draw', { ...inputs, preview: true })), kept);
+  const keptPath = join(directory, 'kept.pdf');
+  const keptCli = await run(process.execPath,
+    ['--experimental-strip-types', 'agent/projects.ts', 'paper.draw', '--api', api, '--jobId', jobId, '--drawId', 'second', '--out', keptPath],
+    { cwd: root });
+  assert.equal(result<PaperFile>(JSON.parse(keptCli.stdout)).sha256, kept.sha256);
+  assert.equal(hash(await readFile(keptPath)), kept.sha256);
+  const keptMcp = await client.callTool({ name: 'paper_draw', arguments: inputs });
+  assert.equal(result<PaperFile>(keptMcp.structuredContent as OperationAnswer).bytesBase64, kept.bytesBase64);
+
+  result(call('billing.void_invoice', { invoiceId: invoice.invoiceId, baseRevision: 1, requestId: 'void-packet', reason: 'Synthetic correction' }));
+  const voided = result<DrawPaperFile>(call('paper.draw', { ...inputs, invoiceId: invoice.invoiceId, preview: true }));
+  assert.notEqual(voided.sha256, kept.sha256);
+  assert.ok(voided.preview);
+  assert.ok(framePaper(voided.preview).pages.every((page) => page[0]?.kind === 'text' && page[0].value === 'VOID'));
+  assert.equal(result<PaperFile>(call('paper.draw', inputs)).sha256, voided.sha256);
+  result(call('draws.reopen_draw', { ...inputs, baseRevision: 4, requestId: 'reopen-packet' }));
+  result(call('draws.issue_draw', { ...issue, baseRevision: 5, requestId: 'reissue-packet' }));
+  const corrected = result<PaperFile>(call('paper.draw', inputs));
+  assert.notEqual(corrected.sha256, kept.sha256);
+  assert.equal(result<PaperFile>(call('paper.draw', { ...inputs, invoiceId: invoice.invoiceId })).sha256, voided.sha256);
+  const backup = backupManifest(directory, now());
+  for (const file of [kept, voided, corrected]) {
+    assert.ok(backup.entries.some(({ path, sha256 }) => path === `paper/${file.sha256}/file.pdf` && sha256 === file.sha256));
+    assert.ok(backup.entries.some(({ path }) => path === `paper/${file.sha256}/file.json`));
+  }
 });

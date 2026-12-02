@@ -15,6 +15,7 @@ import type { CustomerFields, CustomerResult, CustomerTarget } from './new-custo
 import { amountInputText, formatMoney, statusText, taxRateInputText, totalsRows } from './display.ts';
 import { newRequestId, readBilling, type BillingWriter, type InvoiceView, type Reprint, type SettingsView, type WriteOutcome } from './http-transport.ts';
 import { draftPreviewFace, InvoiceFace, printableFromFrozen } from './InvoiceFace.tsx';
+import { KeptPacketDownload } from '../documents/kept-draw-packet.tsx';
 import { billingMessage, limits, type Customer, type InvoiceLine } from './model.ts';
 import { ReadGate, useBillingRead } from './ReadGate.tsx';
 import { callDrawsOperation } from '../draws/http-transport.ts';
@@ -752,6 +753,7 @@ function IssuedInvoice({ view, send, onView }: { view: InvoiceView; send: Billin
         actions={
           <>
             <button type="button" className="button" onClick={() => window.print()} disabled={reprint.state.status !== 'ready'}>Print</button>
+            {source && invoice.packetPaper ? <KeptPacketDownload selection={{ jobId: source.jobId, drawId: source.drawId, invoiceId: invoice.invoiceId }} /> : null}
             {!voided && !voiding ? <button type="button" className="button" onClick={() => setVoiding(true)}>Void invoice…</button> : null}
             {voided && source && !invoice.replacedByInvoiceId ? (
               <button type="button" className="button button-main" onClick={() => void reopenDraw()} disabled={busy}>Reopen Draw {source.drawNumber}</button>
@@ -783,7 +785,7 @@ function IssuedInvoice({ view, send, onView }: { view: InvoiceView; send: Billin
       ) : null}
       <div className="invoice-sheet">
         <ReadGate state={reprint.state} onRetry={reprint.reload} what="the invoice face" loading="Loading invoice face…">
-          {(value) => <InvoiceFace face={printableFromFrozen(value.face)} voided={value.status === 'void'} digest={value.digest} />}
+          {(value) => <InvoiceFace face={printableFromFrozen(value.face)} voided={value.status === 'void'} digest={value.digest} packetKept={value.packetKept} />}
         </ReadGate>
       </div>
     </>

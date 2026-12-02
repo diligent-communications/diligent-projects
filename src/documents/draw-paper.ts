@@ -1,4 +1,5 @@
 import type { Business } from '../billing/model.ts';
+import type { InvoiceWaiver } from '../billing/waiver.ts';
 import { scheduleImpactText } from '../draws/change-orders.ts';
 import { DrawsError, formatMoney } from '../draws/model.ts';
 import { billedChangeOrders, sha256Hex, type DrawPacketView } from '../draws/packet.ts';
@@ -13,7 +14,7 @@ const columns: FixedTableColumn[] = [
 ];
 const dateFormat = new Intl.DateTimeFormat('en-US', { dateStyle: 'long', timeZone: 'UTC' });
 
-export function drawPaper(packet: DrawPacketView, business: Business, logo?: PaperLogo): PaperDescription {
+export function drawPaper(packet: DrawPacketView, business: Business, logo?: PaperLogo, waiver?: InvoiceWaiver): PaperDescription {
   if (packet.schema !== 'draw-packet/v2' || !packet.paper) {
     if (!packet.issueDate) throw new DrawsError('estimate_tax_inclusive_required');
     throw new Error('This Draw has no PDF layout.');
@@ -61,6 +62,24 @@ export function drawPaper(packet: DrawPacketView, business: Business, logo?: Pap
       }] : []),
     ],
   }));
+  const waiverPage: PaperSection | undefined = !draft && waiver && waiver.amountCents > 0 ? {
+    kind: 'page',
+    header: { label: 'LIEN WAIVER & RELEASE', title: '', compactRule: true,
+      detail: { text: `Included with ${drawName}`, face: 'plain' } },
+    footer: { ...footer, right: waiver.kind === 'conditional_final' ? 'Conditional final release' : 'Conditional progress release' },
+    blocks: [{ kind: 'waiver', title: waiver.title.toUpperCase(), citation: waiver.paper?.citation,
+      copy: waiver.paper?.copy ?? [{ text: waiver.body, face: 'plain' }], note: waiver.paper?.note,
+      left: [
+        { label: 'MAKER OF CHECK', value: waiver.customer },
+        { label: 'PAYEE OF CHECK', value: waiver.claimant },
+        waiver.kind === 'conditional_final' ? { label: 'DISPUTED WORK', value: formatMoney(0) } : { label: 'THROUGH', value: date },
+        { label: 'JOB / LOCATED AT', value: waiver.jobSite },
+        { label: 'JOB DESCRIPTION', value: packet.jobId },
+      ],
+      right: [{ label: 'AMOUNT', value: formatMoney(waiver.amountCents) }, { label: 'OWNER', value: waiver.customer }],
+      date, signer: waiver.signerName, company: waiver.claimant,
+    }],
+  } : undefined;
 
   return {
     layout, page: { size: 'letter', direction: 'upright' },
@@ -122,6 +141,7 @@ export function drawPaper(packet: DrawPacketView, business: Business, logo?: Pap
         totals: { cells: ['Contract totals', ...totals], size: 8 },
       },
       ...orderPages,
+      ...(waiverPage ? [waiverPage] : []),
     ],
   };
 }

@@ -82,6 +82,7 @@ export type Reprint = {
   void: VoidRecord | null;
   replacedByInvoiceId: string | null;
   replacedByNumber: string | null;
+  packetKept?: boolean;
 };
 
 export type SettingsView = BillingSettings & { nextNumberText: string };

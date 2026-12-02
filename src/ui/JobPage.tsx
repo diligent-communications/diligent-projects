@@ -63,7 +63,7 @@ function JobFacts({ snapshot, standing, stage, schedule, onStart }: {
     {contract ? <>
       <Fact label="Contract" href={drawsHref}>{money(summary?.contractCents)}</Fact>
       <Fact label="Billed" href={drawsHref}>{money(summary?.billedCents)}
-        {summary && summary.contractCents > 0 ? ` (${Math.round(summary.billedCents / summary.contractCents * 100)}%)` : ''}
+        {summary?.contractCents != null && summary.contractCents > 0 ? ` (${Math.round(summary.billedCents / summary.contractCents * 100)}%)` : ''}
       </Fact>
       <Fact label="Left" href={drawsHref}>{money(summary?.leftCents)}</Fact>
     </> : <Fact label="Estimate" href={estimateHref} disabled={figures.kind === 'no-estimate' && !detailsReady(snapshot)}

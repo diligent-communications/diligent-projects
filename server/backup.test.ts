@@ -173,7 +173,7 @@ test('a used install archives and restores every store and issued fingerprint wi
   const manifest = ok<BackupManifest>(answer);
   assert.equal(manifest.schema, 'projects-backup/v1');
   assert.deepEqual(manifest.leftOut, excluded);
-  assert.deepEqual(manifest.counts, { jobs: 2, schedules: 1, drawBooks: 1, invoices: 2, customers: 1, files: 7 });
+  assert.deepEqual(manifest.counts, { jobs: 2, schedules: 1, drawBooks: 1, invoices: 2, customers: 1, files: 9 });
   const expected = [...before].filter(([path]) => !excluded.includes(path)).sort(([a], [b]) => a < b ? -1 : 1);
   assert.deepEqual(manifest.entries, expected.map(([path, bytes]) => ({ path, byteLength: bytes.length, sha256: digest(bytes) })));
   assert.equal(manifest.totalBytes, expected.reduce((sum, [, bytes]) => sum + bytes.length, 0));
@@ -190,7 +190,7 @@ test('a used install archives and restores every store and issued fingerprint wi
   const restoredTheme = ok<ThemeList>(recovery.call('theme.list'));
   assert.deepEqual(restoredTheme.chosenTheme, theme);
   const reads: Array<[string, Record<string, unknown>?]> = [
-    ['job.list'], ['schedule.read', { jobId }], ['draws.get_book', { jobId }], ['draws.reprint_packet', { jobId, drawId }],
+    ['job.list'], ['schedule.read', { jobId }], ['draws.get_book', { jobId }], ['draws.reprint_packet', { jobId, drawId }], ['paper.draw', { jobId, drawId, preview: true }],
     ['billing.get_settings'], ['billing.list_customers'], ['billing.list_invoices'], ['billing.reprint_invoice', { invoiceId: voidId }],
     ['billing.reprint_invoice', { invoiceId: invoice.invoiceId }], ['billing.read_logo'], ['theme.list'], ['documents.wording_status'],
     ['documents.read_wording', { paper: 'waiver.conditional_progress' }], ['draws.read_bill_document', { jobId, billId }],
@@ -259,8 +259,9 @@ test('a backpressured ZIP queues a write to both Draws and Billing and has a con
   }
   assert.deepEqual(files(restored), before);
   const after = files(original);
-  const changed = [...after.keys()].filter((path) => !after.get(path)?.equals(before.get(path)!)).sort();
-  assert.deepEqual(changed, ['billing.json', 'draws.json']);
+  const changed = [...after.keys()].filter((path) => !before.has(path) || !after.get(path)?.equals(before.get(path)!)).sort();
+  const { sha256 } = ok<{ sha256: string }>((await api.post('paper.draw', { jobId, drawId })).answer);
+  assert.deepEqual(changed, ['billing.json', 'draws.json', `paper/${sha256}/file.json`, `paper/${sha256}/file.pdf`]);
   const recovery = await start(t, restored);
   for (const [name, input] of [['draws.reprint_packet', { jobId, drawId }], ['billing.list_invoices', { jobId }]] as const) {
     assert.notDeepEqual(await api.post(name, input), await recovery.post(name, input));
