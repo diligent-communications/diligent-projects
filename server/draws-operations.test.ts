@@ -1027,8 +1027,14 @@ test('Cost-Plus job and row pricing are fixed when an estimate is reaccepted', (
   assert.equal(reaccepted.book.pricing, 'fixed_price');
   assert.equal(material?.pricing, 'cost_plus');
   assert.equal(material?.markupBps, 2000);
-  assert.deepEqual(material?.manualCostPrice, { markupBps: 1000, grossCents: 1102, taxable: true, taxRateBps: 0 });
-  const bill = ok(run('draws.register_bill', { baseRevision: reaccepted.revision, requestId: 'new-bill', source: 'manual_upload',
+  const originalPrice = { markupBps: 1000, grossCents: 1102, taxable: true, taxRateBps: 0 };
+  assert.deepEqual(material?.manualCostEntries, [{ costCents: 1002, price: originalPrice }]);
+  const increased = ok(run('draws.set_manual_cost', { baseRevision: reaccepted.revision, requestId: 'second-cost', lineId: 'materials', manualCostCents: 2232 }));
+  assert.deepEqual(increased.book.lines.find((line) => line.lineId === 'materials')?.manualCostEntries, [
+    { costCents: 1002, price: originalPrice },
+    { costCents: 1230, price: { markupBps: 2000, grossCents: 1476, taxable: true, taxRateBps: 0 } },
+  ]);
+  const bill = ok(run('draws.register_bill', { baseRevision: increased.revision, requestId: 'new-bill', source: 'manual_upload',
     bill: { billId: 'after-amendment', vendorLabel: 'Synthetic Vendor', billNumber: 'TEST-1', amountCents: 1230, description: '' } }));
   const attached = ok(run('draws.attach_bill', { baseRevision: bill.revision, requestId: 'attach-new', billId: 'after-amendment', lineId: 'materials' }));
   assert.deepEqual(attached.book.bills[0]?.costPlusPrice?.price, { markupBps: 2000, grossCents: 1476, taxable: true, taxRateBps: 0 });
@@ -1062,17 +1068,24 @@ test('both catalog reads project a legacy Cost-Plus price and only the next save
   const before = readFileSync(path, 'utf8');
   const price = { grossCents: 1302, markupBps: 2000, taxable: true, taxRateBps: 825 };
   const entries = [{ lineId, costCents: 1002, source: 'manual', price }];
-  const readBook = () => ok(call(store, 'draws.get_book', {})).data as { costEntries: unknown };
-  const readDraw = () => ok(call(store, 'draws.get_draw', { drawId: 'legacy' })).data as { costEntries: unknown; invoiceLines: unknown };
+  const readBook = () => ok(call(store, 'draws.get_book', {})).data as { book: DrawBook; costEntries: unknown };
+  const readDraw = () => ok(call(store, 'draws.get_draw', { drawId: 'legacy' })).data as { costEntries: unknown; invoiceLines: unknown; helperRows: DrawHelperRow[] };
   assert.deepEqual(readBook().costEntries, entries);
   assert.deepEqual(readDraw().costEntries, entries);
   assert.deepEqual(readDraw().invoiceLines, [{ lineId, description: 'Foundation', amountCents: 1203, taxable: true }]);
   assert.equal(readFileSync(path, 'utf8'), before);
 
   ok(write(store, 'draws.rename_line', { lineId, label: 'Synthetic foundation' }));
-  assert.deepEqual(store.read(jobId)?.book.lines[0]?.manualCostPrice, price);
-  assert.equal(store.readRevision(jobId, 1)?.book.lines[0]?.manualCostPrice, undefined);
+  assert.deepEqual(store.read(jobId)?.book.lines[0]?.manualCostEntries, [{ costCents: 1002, price }]);
+  assert.equal(store.readRevision(jobId, 1)?.book.lines[0]?.manualCostEntries, undefined);
   assert.deepEqual(readDraw().costEntries, entries);
+
+  ok(write(store, 'draws.set_manual_cost', { lineId, manualCostCents: 2232 }));
+  const increasedEntries = [...entries, { lineId, source: 'manual', costCents: 1230, price: { ...price, grossCents: 1598 } }];
+  assert.deepEqual(readBook().costEntries, increasedEntries);
+  assert.deepEqual(readDraw().costEntries, increasedEntries);
+  assert.equal(readBook().book.lines[0]?.manualCostCents, 2232);
+  assert.equal(readDraw().helperRows[0]?.manualCostCents, 2232);
 });
 
 /* ------------------------------------------------------------------ Draw invoices (Billing slice B) */

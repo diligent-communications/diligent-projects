@@ -36,6 +36,85 @@ test('Cost-Plus prices the exact product once, with halves away from zero', () =
   assert.equal(priceCostPlusGrossCents(-5, 1000, 0), -6);
 });
 
+test('raising the hand total counts three Cost-Plus entries across two Draws', () => {
+  const seed = syntheticDrawBook(825);
+  seed.lines[0]!.pricing = 'cost_plus';
+  const { lineId } = seed.lines[0]!;
+  const { read, send } = ledger(seed);
+  const setTotal = (manualCostCents: number) => send({ type: 'set_manual_cost', lineId, manualCostCents });
+  setTotal(1002);
+  send({ type: 'create_draft', drawId: 'first' });
+  send({ type: 'bill_remainder', drawId: 'first', lineId });
+  send({ type: 'issue_draw', drawId: 'first' });
+  const first = reprintPacket(read(), 'first');
+  assert.equal(first.totals.customerChargeCents, 1302);
+
+  setTotal(2232);
+  setTotal(3700);
+  assert.deepEqual(costPlusEntries(read()).map(({ source, costCents, price }) => [source, costCents, price?.grossCents]), [
+    ['manual', 1002, 1302], ['manual', 1230, 1598], ['manual', 1468, 1907],
+  ]);
+  send({ type: 'create_draft', drawId: 'second' });
+  const second = drawHelperRow(read(), 'second', lineId);
+  assert.deepEqual([second.manualCostCents, second.ceilingCents, second.suggestedBillCents], [3700, 4807, 3505]);
+  send({ type: 'bill_remainder', drawId: 'second', lineId });
+  send({ type: 'issue_draw', drawId: 'second' });
+  const issuedSecond = reprintPacket(read(), 'second');
+  assert.equal(issuedSecond.totals.customerChargeCents, 3505);
+
+  setTotal(1500);
+  send({ type: 'create_draft', drawId: 'third' });
+  assert.equal(drawHelperRow(read(), 'third', lineId).suggestedBillCents, 0);
+  assert.throws(() => send({ type: 'set_line_amount', drawId: 'third', lineId, currentCents: 1 }), { code: 'line_ceiling_exceeded' });
+  assert.deepEqual(reprintPacket(read(), 'first'), first);
+  assert.deepEqual(reprintPacket(read(), 'second'), issuedSecond);
+});
+
+test('lowering hand costs consumes the newest entries at their original terms', () => {
+  const seed = syntheticDrawBook(825);
+  seed.lines[0]!.pricing = 'cost_plus';
+  const { lineId } = seed.lines[0]!;
+  const { read, send } = ledger(seed);
+  const setTotal = (manualCostCents: number | null) => send({ type: 'set_manual_cost', lineId, manualCostCents });
+  for (const total of [1002, 2232, 3700]) setTotal(total);
+  const original = costPlusEntries(read());
+  read().lines[0]!.markupBps = 2500;
+  read().taxRateBps = 1000;
+  setTotal(3700);
+  assert.deepEqual(costPlusEntries(read()), original);
+  setTotal(3000);
+  assert.deepEqual(costPlusEntries(read()), [original[0], original[1], {
+    ...original[2], costCents: 768, price: { grossCents: 998, markupBps: 2000, taxable: true, taxRateBps: 825 },
+  }]);
+  setTotal(1500);
+  assert.deepEqual(costPlusEntries(read()), [original[0], {
+    ...original[1], costCents: 498, price: { grossCents: 647, markupBps: 2000, taxable: true, taxRateBps: 825 },
+  }]);
+  send({ type: 'create_draft', drawId: 'next' });
+  assert.equal(drawHelperRow(read(), 'next', lineId).manualCostCents, 1500);
+  setTotal(0);
+  assert.deepEqual(costPlusEntries(read()), []);
+  assert.equal(drawHelperRow(read(), 'next', lineId).ceilingCents, 0);
+  setTotal(null);
+  assert.equal(drawHelperRow(read(), 'next', lineId).recordedCostCents, null);
+});
+
+test('a saved single hand price stays in force when a new entry is counted', () => {
+  const seed = syntheticDrawBook(1000);
+  const line = seed.lines[0]!;
+  Object.assign(line, { pricing: 'cost_plus', markupBps: 2500, manualCostCents: 1002,
+    manualCostPrice: { grossCents: 1302, markupBps: 2000, taxable: true, taxRateBps: 825 } });
+  const { read, send } = ledger(seed);
+  const original = costPlusEntries(read());
+  assert.deepEqual(original, [{ lineId: line.lineId, source: 'manual', costCents: 1002, price: line.manualCostPrice }]);
+  send({ type: 'set_manual_cost', lineId: line.lineId, manualCostCents: 2232 });
+  assert.deepEqual(costPlusEntries(read()), [...original, {
+    lineId: line.lineId, source: 'manual', costCents: 1230,
+    price: { grossCents: 1691, markupBps: 2500, taxable: true, taxRateBps: 1000 },
+  }]);
+  assert.equal(read().lines[0]?.manualCostPrice, undefined);
+});
+
 test('three Cost-Plus costs set the limit and suggestion across two issued Draws', () => {
   const seed = syntheticDrawBook(825);
   const line = seed.lines[0]!;
@@ -87,8 +166,13 @@ test('new and corrected costs use new terms while untouched entries keep their o
   ]);
   send({ type: 'set_manual_cost', lineId, manualCostCents: 1002 });
   assert.equal(costPlusEntries(read())[0]?.price?.grossCents, 1302, 'resaving the same cost preserves its price');
+  send({ type: 'set_manual_cost', lineId, manualCostCents: 2232 });
+  assert.deepEqual(costPlusEntries(read()).slice(0, 2).map(({ price }) => price), [
+    { grossCents: 1302, markupBps: 2000, taxable: true, taxRateBps: 825 },
+    { grossCents: 1538, markupBps: 2500, taxable: false, taxRateBps: 1000 },
+  ]);
   send({ type: 'set_manual_cost', lineId, manualCostCents: 1000 });
-  assert.deepEqual(costPlusEntries(read())[0]?.price, { grossCents: 1250, markupBps: 2500, taxable: false, taxRateBps: 1000 });
+  assert.deepEqual(costPlusEntries(read())[0]?.price, { grossCents: 1299, markupBps: 2000, taxable: true, taxRateBps: 825 });
   assert.throws(() => send({ type: 'update_bill', billId, changes: { amountCents: 100 } }), { code: 'bill_attached_locked' });
   send({ type: 'detach_bill', billId });
   send({ type: 'update_bill', billId, changes: { amountCents: 100 } });

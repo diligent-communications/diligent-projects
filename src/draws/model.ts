@@ -39,6 +39,9 @@ export type DrawLine = DrawItemFields & {
   markupBps: number | null;
   /** Cost entered by hand (not from a vendor bill). Missing is not zero. */
   manualCostCents: number | null;
+  /** Cost-Plus hand costs in the order counted. Their costs sum to manualCostCents. */
+  manualCostEntries?: ManualCostEntry[];
+  /** Older books saved a single price with the hand total. */
   manualCostPrice?: CostPlusPrice;
   /** Calculation basis typed over the recorded cost. Missing means "use recorded cost". */
   overrideCostCents: number | null;
@@ -47,6 +50,7 @@ export type DrawLine = DrawItemFields & {
 };
 
 export type CostPlusPrice = { grossCents: number; markupBps: number; taxable: boolean; taxRateBps: number | null };
+export type ManualCostEntry = { costCents: number; price: CostPlusPrice | null };
 
 export type ContingencyRow = {
   rowId: string;

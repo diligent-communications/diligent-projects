@@ -19,6 +19,7 @@ import {
   type DrawPacketSnapshot,
   type DrawPricing,
   type InvoiceCharge,
+  type ManualCostEntry,
 } from './model.ts';
 
 /* ------------------------------------------------------------------ lookups */
@@ -32,8 +33,10 @@ export function findLine(book: DrawBook, lineId: string): DrawLine {
 /** The total that this row can bill across all Draws. */
 export function lineCeilingCents(book: DrawBook, line: DrawLine): number | null {
   if (line.pricing !== 'cost_plus') return line.approvedCents;
-  const entries = costPlusLineEntries(book, findLine(book, line.lineId));
-  if (!entries.length || entries.some(({ price }) => price === null)) return null;
+  const current = findLine(book, line.lineId);
+  const entries = costPlusLineEntries(book, current);
+  if (!entries.length) return current.manualCostCents === 0 ? costPlusPrice(book, current, 0)?.grossCents ?? null : null;
+  if (entries.some(({ price }) => price === null)) return null;
   return checkedSum(entries.map(({ price }) => price!.grossCents));
 }
 
@@ -84,13 +87,15 @@ type CostPlusEntry = { lineId: string; costCents: number; price: CostPlusPrice |
   { source: 'manual' } | { source: 'vendor_bill'; billId: string }
 );
 
+function pricedManualCosts(book: DrawBook, line: DrawLine): ManualCostEntry[] {
+  const { manualCostCents, manualCostEntries, manualCostPrice } = line;
+  const entries = manualCostEntries ?? (manualCostCents === null ? [] : [{ costCents: manualCostCents, price: manualCostPrice ?? null }]);
+  return entries.map((entry) => entry.price ? entry : { ...entry, price: costPlusPrice(book, line, entry.costCents) });
+}
+
 function costPlusLineEntries(book: DrawBook, line: DrawLine): CostPlusEntry[] {
-  const { lineId, manualCostCents } = line;
-  const entries: CostPlusEntry[] = [];
-  if (manualCostCents !== null) entries.push({
-    lineId, source: 'manual', costCents: manualCostCents,
-    price: line.manualCostPrice ?? costPlusPrice(book, line, manualCostCents),
-  });
+  const { lineId } = line;
+  const entries: CostPlusEntry[] = pricedManualCosts(book, line).map((entry) => ({ ...entry, lineId, source: 'manual' }));
   for (const bill of book.bills) {
     if (bill.attachedLineId !== lineId) continue;
     const { billId, amountCents, costPlusPrice: saved } = bill;
@@ -109,9 +114,9 @@ export function costPlusEntries(book: DrawBook): CostPlusEntry[] {
 export function freezeCostPlusPrices(book: DrawBook): void {
   const lines = new Map(book.lines.filter((line) => line.pricing === 'cost_plus').map((line) => [line.lineId, line]));
   for (const line of lines.values()) {
-    if (line.manualCostCents === null || line.manualCostPrice) continue;
-    const price = costPlusPrice(book, line, line.manualCostCents);
-    if (price) line.manualCostPrice = price;
+    if (line.manualCostCents === null) continue;
+    line.manualCostEntries = pricedManualCosts(book, line);
+    delete line.manualCostPrice;
   }
   for (const bill of book.bills) {
     if (bill.attachedLineId == null || bill.costPlusPrice?.lineId === bill.attachedLineId) continue;
@@ -740,8 +745,34 @@ export function setManualCost(book: DrawBook, lineId: string, manualCostCents: n
   assertCostInRange(manualCostCents, line.markupBps);
   const next = cloneBook(book);
   const target = findLine(next, lineId);
-  if (target.manualCostCents !== manualCostCents) delete target.manualCostPrice;
-  target.manualCostCents = manualCostCents;
+  if (target.manualCostCents === manualCostCents) return next;
+  if (target.pricing !== 'cost_plus' || manualCostCents === null) {
+    target.manualCostCents = manualCostCents;
+    delete target.manualCostEntries;
+    delete target.manualCostPrice;
+    return next;
+  }
+
+  const entries = pricedManualCosts(next, target);
+  const change = manualCostCents - (target.manualCostCents ?? 0);
+  if (change > 0) entries.push({ costCents: change, price: costPlusPrice(next, target, change) });
+  let reduction = -change;
+  while (reduction > 0 && entries.length) {
+    const { costCents, price } = entries.pop()!;
+    if (reduction < costCents) {
+      const corrected = costCents - reduction;
+      entries.push({ costCents: corrected, price: price && {
+        ...price,
+        grossCents: priceCostPlusGrossCents(corrected, price.markupBps, price.taxable ? price.taxRateBps! : 0),
+      } });
+      break;
+    }
+    reduction -= costCents;
+  }
+  // A typed zero remains a known total after every positive hand entry has been removed.
+  target.manualCostCents = checkedSum(entries.map(({ costCents }) => costCents));
+  target.manualCostEntries = entries;
+  delete target.manualCostPrice;
   return next;
 }
 
