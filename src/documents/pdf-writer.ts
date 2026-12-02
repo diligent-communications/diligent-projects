@@ -50,8 +50,8 @@ export function pdfWriter(
       else pdf.setDrawColor(gray).setLineWidth(0.5);
       pdf.rect(x, y, w, h, fill ? 'F' : 'S');
     },
-    image(bytes: Uint8Array, format: 'PNG' | 'JPEG', x: number, y: number, w: number, h: number, id: string) {
-      pdf.addImage(bytes, format, x, y, w, h, id);
+    image(bytes: Uint8Array, format: 'PNG' | 'JPEG', x: number, y: number, w: number, h: number, id: string, compression?: 'FAST') {
+      pdf.addImage(bytes, format, x, y, w, h, id, compression);
     },
     bytes() {
       return new Uint8Array(pdf.output('arraybuffer'));

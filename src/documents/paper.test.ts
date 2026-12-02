@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { encode } from 'fast-png';
 import { framePaper } from './paper-frame.ts';
@@ -97,6 +98,17 @@ test('all marks are below readable text, every drawing operator and logo use gra
       assert.match(content, /\s[gG]$/m);
     }
   }
+});
+
+test('a JPEG logo prints inside its physical bounds with a grayscale image object', () => {
+  const jpeg = readFileSync(new URL('../../checks/pdf-proof/logo.jpg', import.meta.url));
+  const width = 160;
+  const height = 88;
+  const paper = letterheadCheck(sampleBusiness, { mediaType: 'image/jpeg', width, height, bytesBase64: jpeg.toString('base64') });
+  const logo = framePaper(paper).pages[0]!.find((command) => command.kind === 'logo');
+  assert.ok(logo && logo.width <= 150 && logo.height <= 34);
+  assert.match(source(make(paper)), /\/ColorSpace \/DeviceGray\b/);
+  assert.doesNotMatch(source(make(paper)), /Example Paper Works/);
 });
 
 test('only a named contractor or claimant uses the script face, and missing signatures are blank', () => {

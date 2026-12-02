@@ -21,7 +21,7 @@ export function renderPaper(Engine: typeof jsPDF, paper: PaperDescription, ident
         case 'rule': writer.line(x, y, x + command.width, y, gray.dark); break;
         case 'fill': writer.rect(x, y, command.width, command.height, gray.band, true); break;
         case 'box': writer.rect(x, y, command.width, command.height, gray.dark, false); break;
-        case 'logo': writer.image(logo!, 'PNG', x, y, command.width, command.height, 'letterhead'); break;
+        case 'logo': writer.image(logo!, 'PNG', x, y, command.width, command.height, 'letterhead', 'FAST'); break;
       }
     }
   }
