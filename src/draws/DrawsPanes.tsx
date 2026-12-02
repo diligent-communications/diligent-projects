@@ -1,7 +1,7 @@
 import { contingencyFormPending, draftKey, type ContingencyForm } from './client.ts';
 import { Money, MoneyField, sheetMoney } from './DrawHelperPanel.tsx';
 import { contingencyLedger } from './engine.ts';
-import { maxCostCodeLength, type ContingencyRow, type DrawBook } from './model.ts';
+import { maxCostCodeLength, taxChoiceText, type ContingencyRow, type DrawBook } from './model.ts';
 import type { Apply } from './draws-screen-shared.ts';
 
 /** The Contingency pool: what is funded, issued, held by drafts and left, and the approved amount. */
@@ -35,7 +35,10 @@ export function PoolPane({ ledger, apply }: { ledger: ReturnType<typeof continge
 }
 
 /** A Contingency charge on this Draw: its amount, the line it is for, its cost code, and Remove. */
-export function ChargePane({ book, row, locked, busy, onRemove }: { book: DrawBook; row: ContingencyRow; locked: boolean; busy: boolean; onRemove: () => void }) {
+export function ChargePane({ book, row, locked, busy, onRemove, onChooseTax }: {
+  book: DrawBook; row: ContingencyRow; locked: boolean; busy: boolean;
+  onRemove: () => void; onChooseTax: (taxable: boolean) => void;
+}) {
   const line = book.lines.find((item) => item.lineId === row.attributedLineId);
   return (
     <div data-row-id={row.rowId}>
@@ -52,14 +55,31 @@ export function ChargePane({ book, row, locked, busy, onRemove }: { book: DrawBo
           <dt>Cost code</dt>
           <dd>{row.costCode ?? '—'}</dd>
         </div>
+        <div><dt>Tax</dt><dd>{taxChoiceText(row.taxable)}</dd></div>
       </dl>
       {locked ? null : (
-        <div className="helper-actions">
-          <button type="button" className="button" disabled={busy} onClick={onRemove}>Remove</button>
+        <div className="helper-fields">
+          {row.taxable === undefined && <TaxChoice value={null} disabled={busy} onChange={onChooseTax} />}
+          <div className="helper-actions">
+            <button type="button" className="button" disabled={busy} onClick={onRemove}>Remove</button>
+          </div>
         </div>
       )}
     </div>
   );
+}
+
+export function TaxChoice({ value, disabled, onChange }: {
+  value: boolean | null | undefined; disabled: boolean; onChange: (taxable: boolean) => void;
+}) {
+  return <label className="helper-field">
+    Tax
+    <select value={value == null ? '' : String(value)} disabled={disabled} onChange={(event) => onChange(event.target.value === 'true')}>
+      <option value="" disabled>Not chosen</option>
+      <option value="true">Taxable</option>
+      <option value="false">Not taxable</option>
+    </select>
+  </label>;
 }
 
 /** The add row's charge in full: description, amount, the line it is for and its cost code. */
@@ -111,9 +131,10 @@ export function AddChargePane({ book, form, busy, remainingCents, edit, add, dis
         Cost code
         <input value={form.costCode} maxLength={maxCostCodeLength} onChange={(event) => edit({ costCode: event.target.value })} />
       </label>
+      <TaxChoice value={form.taxable} disabled={busy} onChange={(taxable) => edit({ taxable })} />
       {form.error ? <p className="field-error" role="alert">{form.error}</p> : null}
       <div className="helper-actions">
-        <button type="submit" className="button" disabled={busy}>Add charge</button>
+        <button type="submit" className="button" disabled={busy || form.taxable == null}>Add charge</button>
         {typed ? <button type="button" className="button button-plain" disabled={busy} onClick={discard}>Discard</button> : null}
       </div>
     </form>

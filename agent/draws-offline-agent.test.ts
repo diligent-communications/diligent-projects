@@ -32,7 +32,7 @@ const third = '3';
 const amount = (drawId: string, currentCents: number): DrawCommand => ({ type: 'set_line_amount', drawId, lineId: doors, currentCents });
 const charge = (drawId: string, amountCents: number): DrawCommand => ({
   type: 'add_contingency_row', drawId,
-  row: { rowId: `charge-${drawId}`, description: 'Synthetic charge', amountCents, attributedLineId: doors, costCode: null },
+  row: { taxable: true, rowId: `charge-${drawId}`, description: 'Synthetic charge', amountCents, attributedLineId: doors, costCode: null },
 });
 const billed = (book: DrawBook, drawId: string) => entryCents(findDraw(book, drawId), doors);
 const runFile = promisify(execFile);
@@ -90,13 +90,13 @@ test('Draws offline run persists, replays as a person and resolves competing CLI
   await cli('job.create', { customerName: 'Synthetic Customer', siteLabel: 'Synthetic Job Site' });
   const started = await cli('estimate.start', { baseRevision: 1, requestId: requestId() });
   const priced = await cli('estimate.set_quantity', { baseRevision: started.revision, requestId: requestId(), lineId: doors, quantity: 3 });
-  const rated = await cli('estimate.set_tax_rate', { baseRevision: priced.revision, requestId: requestId(), taxRateBps: 0 });
+  const rated = await cli('estimate.set_tax_rate', { baseRevision: priced.revision, requestId: requestId(), taxRateBps: 825 });
   const accepted = await cli('estimate.accept', { requestId: requestId(), estimateRevision: rated.revision, contingencyCents: 50_000 });
   await cli('contract.record_signed', { baseRevision: accepted.revision, requestId: requestId(), signedBy: 'Synthetic Customer', signedOn: '2020-01-01' });
   const standing = await readDrawsStanding(jobId, appFetch, storage);
   assert.equal(standing.kind, 'accepted');
   assert.equal(standing.source, 'server');
-  assert.deepEqual(standing.state.book.lines.map(({ approvedCents }) => approvedCents), [22_000, 0, 148_500]);
+  assert.deepEqual(standing.state.book.lines.map(({ approvedCents }) => approvedCents), [23_815, 0, 160_751]);
   assert.equal(standing.state.book.contingency.fundedCents, 50_000);
 
   const load = () => {
@@ -129,11 +129,11 @@ test('Draws offline run persists, replays as a person and resolves competing CLI
   connected = false;
   enqueueEdit({ type: 'apply_percent_complete', drawId: first, lineId: 'materials', percentCompleteBps: 5000 });
   enqueueEdit(amount(first, 74_250));
-  enqueueEdit({ type: 'set_tax_rate', drawId: first, taxRateBps: 825 });
+  enqueueEdit({ type: 'set_line_note', drawId: first, lineId: doors, note: 'Synthetic first note' });
   addCharge(first, 12_000);
   const totals = drawTotals(shownBook(local), first);
-  assert.equal(entryCents(findDraw(shownBook(local), first), 'materials'), 11_000);
-  assert.deepEqual([totals.subtotalCents, totals.taxCents, totals.customerChargeCents], [97_250, 8_023, 105_273]);
+  assert.equal(entryCents(findDraw(shownBook(local), first), 'materials'), 11_908);
+  assert.deepEqual([totals.subtotalCents, totals.taxCents, totals.customerChargeCents], [90_676, 7_482, 98_158]);
   assert.equal((await readDraft(first)).data.totals.subtotalCents, 0);
   storage = createDrawsDraftStorage(backing);
   const reopened = await readDrawsStanding(jobId, appFetch, storage);
@@ -159,7 +159,7 @@ test('Draws offline run persists, replays as a person and resolves competing CLI
   const history = await cli<{ data: { operation: string; actor: Actor }[] }>('draws.history');
   assert.deepEqual(history.data.slice(-4).map(({ operation, actor }) => [operation, actor.kind]), [
     ['draws.apply_percent_complete', 'person'], ['draws.set_line_amount', 'person'],
-    ['draws.set_tax_rate', 'person'], ['draws.add_contingency_row', 'person'],
+    ['draws.set_line_note', 'person'], ['draws.add_contingency_row', 'person'],
   ]);
   for (const request of requests) {
     const replay = await transport.send(request);
@@ -195,7 +195,7 @@ test('Draws offline run persists, replays as a person and resolves competing CLI
   enqueueEdit({ type: 'create_draft', drawId: second });
   assert.equal(await step(), 'sent');
   connected = false;
-  enqueueEdit(amount(second, 80_000));
+  enqueueEdit(amount(second, 90_000));
   await write('issue_draw', { drawId: first });
   connected = true;
   assert.equal(await step(), 'checked');
@@ -206,10 +206,10 @@ test('Draws offline run persists, replays as a person and resolves competing CLI
   assert.equal(billed((await saved()).book, first), 80_000);
   assert.ok(local.refusal);
   access.set(dropEdit(local, local.refusal.requestId));
-  refusedLocally(amount(second, 68_501), 'line_ceiling_exceeded');
-  enqueueEdit(amount(second, 68_500));
+  refusedLocally(amount(second, 80_752), 'line_ceiling_exceeded');
+  enqueueEdit(amount(second, 80_751));
   assert.equal(await step(), 'sent');
-  assert.equal(billed((await saved()).book, second), 68_500);
+  assert.equal(billed((await saved()).book, second), 80_751);
 
   enqueueEdit({ type: 'create_draft', drawId: third });
   assert.equal(await step(), 'sent');
@@ -224,12 +224,12 @@ test('Draws offline run persists, replays as a person and resolves competing CLI
   assert.equal(await step(), 'sent');
   assert.equal(local.refusal?.code, 'contingency_overdraw');
   assert.ok(local.refusal);
-  enqueueEdit({ type: 'set_tax_rate', drawId: second, taxRateBps: 825 });
+  enqueueEdit({ type: 'set_line_note', drawId: second, lineId: doors, note: 'After refused charge' });
   assert.equal(await step(), 'idle');
   assert.match(drawsDeviceStatus(local, () => {}, false).detail, /2 edits are waiting/);
-  assert.equal(findDraw(shownBook(local), second).taxRateBps, null, 'the refused head hides the later edit until resolved');
+  assert.equal(findDraw(shownBook(local), second).entries.find((entry) => entry.lineId === doors)?.note, undefined, 'the refused head hides the later edit until resolved');
   access.set(dropEdit(local, local.refusal.requestId));
-  assert.equal(findDraw(shownBook(local), second).taxRateBps, 825);
+  assert.equal(findDraw(shownBook(local), second).entries.find((entry) => entry.lineId === doors)?.note, 'After refused charge');
   assert.equal(await step(), 'sent');
   refusedLocally(charge(second, 8_001), 'contingency_overdraw');
   addCharge(second, 8_000);
@@ -254,7 +254,7 @@ test('Draws offline run persists, replays as a person and resolves competing CLI
   enqueueEdit(note);
   enqueueEdit({ type: 'bill_remainder', drawId: second, lineId: doors });
   const visible = drawHelperRow(shownBook(local), second, doors);
-  assert.deepEqual([visible.note, visible.actualDrawCents, visible.percentCompleteBps], ['Device note', 68_500, 10000]);
+  assert.deepEqual([visible.note, visible.actualDrawCents, visible.percentCompleteBps], ['Device note', 80_751, 10000]);
   assert.equal(await step(), 'unknown');
   connected = true;
   const noteSend = nextSend(local)!;

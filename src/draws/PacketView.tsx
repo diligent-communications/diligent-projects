@@ -71,7 +71,7 @@ export function PacketView({ book, draw, billing, billToId }: { book: DrawBook; 
   const preview = draw.status === 'draft';
   return <>
     <DrawPacket packet={packet} preview={preview} />
-    {preview && billing && packet.totals.customerChargeCents != null ? (
+    {preview && billing && book.amountsIncludeTax && packet.totals.taxCents != null ? (
       <DraftWaiver book={book} draw={draw} drawNumber={packet.drawNumber} billing={billing} billToId={billToId} />
     ) : null}
   </>;

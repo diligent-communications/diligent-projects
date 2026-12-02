@@ -41,11 +41,11 @@ import { ViewHead } from '../shell/AppShell.tsx';
 import { HelperPane } from '../shell/HelperPane.tsx';
 import { useDocumentTitle } from '../ui/document-title.ts';
 import { contingencyLedger, drawHelperRows, drawTotals, issueBlockers, issuedDraws, type DrawHelperRow } from './engine.ts';
-import { errorMessage, formatMoney, formatRate, localBusinessDate, messageForCode, parseMoney, type Actor, type BillDocument, type Draw, type DrawBook } from './model.ts';
+import { errorMessage, formatMoney, localBusinessDate, messageForCode, parseMoney, type Actor, type BillDocument, type Draw, type DrawBook } from './model.ts';
 import { groupLinesForPacket } from './packet.ts';
 import { drawsStatus, removeStatusItem, setStatusItem, type StatusItem } from '../shell/status.ts';
 import { drawNoteProps, LineFields, PanelNote, sheetRowsFor } from './DrawsSheet.tsx';
-import { PoolPane, ChargePane, AddChargePane } from './DrawsPanes.tsx';
+import { PoolPane, ChargePane, AddChargePane, TaxChoice } from './DrawsPanes.tsx';
 import { DrawsRefusal, DrawSummary } from './DrawSummary.tsx';
 import { VendorBillPanel } from './VendorBills.tsx';
 import { InvoiceTab, PacketView } from './PacketView.tsx';
@@ -164,7 +164,7 @@ export function issueCommandForConfirm(
   return confirm.billToId ? { ...base, billToCustomerId: confirm.billToId } : base;
 }
 
-const emptyFormView: ContingencyForm = { description: '', amount: '', lineId: '', costCode: '', error: null, identity: { rowId: '', requestId: '', payloadKey: null, uncertain: false } };
+const emptyFormView: ContingencyForm = { description: '', amount: '', lineId: '', costCode: '', taxable: null, error: null, identity: { rowId: '', requestId: '', payloadKey: null, uncertain: false } };
 
 const POOL = 'pool';
 const ADD = 'contingency-add';
@@ -477,6 +477,10 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   async function addRow(key: AddRowKey) {
     if (!editableDrawId || busy) return;
     const current = addForms[key] ?? newAddRow(key);
+    if (current.taxable == null) {
+      openRow(key);
+      return;
+    }
     let cents: number;
     try {
       const parsed = parseMoney(current.amount);
@@ -486,7 +490,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
       updateAddRow(key, () => ({ ...current, error: errorMessage(caught), offer: null }));
       return;
     }
-    const content = { description: current.description, amountCents: cents };
+    const content = { description: current.description, amountCents: cents, taxable: current.taxable };
     const charge = { ...content, attributedLineId: current.lineId || null, costCode: current.costCode || null };
     const identity = identityForSubmit(current.identity, JSON.stringify(key === ADD ? charge : content));
     updateAddRow(key, () => ({ ...current, identity }));
@@ -494,6 +498,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
       ? { type: 'add_contingency_row', drawId: editableDrawId, row: { rowId: identity.rowId, ...charge } }
       : { type: 'add_change_order', changeOrder: { changeOrderId: identity.rowId, ...content } };
     const outcome = await run(command, { requestId: identity.requestId, fieldKey: key });
+    if (outcome.ok && key === CHANGE_ORDER_ADD) openRow(lineKey(identity.rowId));
     const after = identityAfterOutcome(identity, outcome);
     if (key === CHANGE_ORDER_ADD && after.identity.rowId !== identity.rowId) after.identity = freshAddIdentity('co');
     const refusal = outcome.ok ? null : (outcome.error ?? messageForCode(outcome.code ?? 'command_invalid'));
@@ -512,7 +517,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     form: changeOrderForm,
     edit: (field, value) => editAddRow(CHANGE_ORDER_ADD, { [field]: value }),
     discard: () => discardAddRow(CHANGE_ORDER_ADD),
-    add: () => void addRow(CHANGE_ORDER_ADD),
+    add: () => openRow(CHANGE_ORDER_ADD),
   });
 
   async function newDraft() {
@@ -592,8 +597,9 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   const paneRow = sheet.find((row) => row.key === paneKey);
   const paneCharge = paneRow?.kind === 'contingency' ? paneRow : null;
   const paneAdd = paneKey === ADD && draw && !locked;
-  const paneTitle = paneKey === POOL ? ledger.label : paneLine ? paneLine.label : paneOrder ? paneOrder.description : paneCharge ? paneCharge.row.description : paneAdd ? `New ${ledger.label} charge` : '';
-  const paneOpen = paneKey === POOL || paneLine != null || paneOrder != null || paneCharge != null || Boolean(paneAdd);
+  const paneAddOrder = paneKey === CHANGE_ORDER_ADD && draw && !locked;
+  const paneTitle = paneKey === POOL ? ledger.label : paneLine ? paneLine.label : paneOrder ? paneOrder.description : paneCharge ? paneCharge.row.description : paneAdd ? `New ${ledger.label} charge` : paneAddOrder ? 'New change order' : '';
+  const paneOpen = paneKey === POOL || paneLine != null || paneOrder != null || paneCharge != null || Boolean(paneAdd) || Boolean(paneAddOrder);
 
   function openRow(key: PaneKey) {
     setPoolOpen(false);
@@ -722,7 +728,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         {activeConfirm && draw && !locked && issueTotals ? (
           <div className="confirm-panel no-print" role="group" aria-label="Confirm issue">
             <p>
-              Issue this as {drawKindLabel(draw)} {issuedDraws(book).length + 1} and invoice it for {formatMoney(issueTotals.customerChargeCents)} ({formatMoney(issueTotals.subtotalCents)} before tax, tax {formatRate(draw.taxRateBps)})?
+              Issue this as {drawKindLabel(draw)} {issuedDraws(book).length + 1} and invoice it for {formatMoney(issueTotals.grossCents)}?
               {finalDraft ? <span className="draw-waiver-kind">Waiver: conditional final</span> : null}
             </p>
             {readBillTo ? (
@@ -861,7 +867,6 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
               draw={draw}
               locked={locked}
               pending={draftPending}
-              apply={apply}
               draftControls={locked ? null : (
                 <>
                   {finalDraft ? (
@@ -936,9 +941,18 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
             ) : null}
           </>
         ) : paneCharge && draw ? (
-          <ChargePane book={book} row={paneCharge.row} locked={locked || paneCharge.drawId !== draw.drawId} busy={busy} onRemove={() => void apply({ type: 'remove_contingency_row', drawId: paneCharge.drawId, rowId: paneCharge.row.rowId })} />
+          <ChargePane book={book} row={paneCharge.row} locked={locked || paneCharge.drawId !== draw.drawId} busy={busy}
+            onRemove={() => void apply({ type: 'remove_contingency_row', drawId: paneCharge.drawId, rowId: paneCharge.row.rowId })}
+            onChooseTax={(taxable) => void apply({ type: 'choose_contingency_tax', drawId: paneCharge.drawId, rowId: paneCharge.row.rowId, taxable })}
+          />
         ) : paneAdd && draw ? (
           <AddChargePane book={book} form={form} busy={busy} remainingCents={ledger.remainingCents} edit={editForm} add={() => void addRow(ADD)} discard={() => discardAddRow(ADD)} />
+        ) : paneAddOrder ? (
+          <div className="helper-fields">
+            <TaxChoice value={changeOrderForm.taxable} disabled={busy} onChange={(taxable) => editAddRow(CHANGE_ORDER_ADD, { taxable })} />
+            {changeOrderForm.error && <p className="field-error" role="alert">{changeOrderForm.error}</p>}
+            <button type="button" className="button" disabled={busy || changeOrderForm.taxable == null} onClick={() => void addRow(CHANGE_ORDER_ADD)}>Add change order</button>
+          </div>
         ) : null}
       </HelperPane>
     </DraftContext.Provider>

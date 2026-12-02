@@ -273,6 +273,8 @@
 .invoice-totals .is-total dd { font-weight: 700; }
 .invoice-totals .is-missing dd { font-weight: 500; font-style: italic; }
 .invoice-face .invoice-totals .is-missing dd { color: var(--muted); }
+.invoice-tax-mark { text-decoration: none; font-weight: 600; }
+.invoice-tax-note { width: min(100%, 20rem); margin: var(--base-size-8) 0 0 auto; font-size: 0.875rem; }
 .invoice-totals.is-draft .is-missing dd { color: var(--theme-text-muted); }
 
 .invoice-totals.is-draft { width: 100%; margin: 0; padding: 10px 12px; background: var(--theme-content); border: 1px solid var(--theme-border); }
