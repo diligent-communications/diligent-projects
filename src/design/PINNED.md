@@ -11,3 +11,11 @@ Two blocks of the Communications stylesheet are copied here unchanged, so the tw
 | --- | --- | --- | --- |
 | `tokens.css` | 8 to 107 | 3705 | `51b6777093389c0f5006ded684bc86e34f85ddc474149b34f2f6b2859260673b` |
 | `grid-vars.css` | 2114 to 2131 | 682 | `a4870d2373fb09ca665df19e72111e3e9b0049c8f7596b0c27f86729875e8f84` |
+
+## Shared shell values
+
+The Projects and Comms shell design approved on December 1, 2026 defines these chrome values in rem. The hash covers the rules after the opening comment, with LF line endings.
+
+| File | Source | Bytes | SHA-256 |
+| --- | --- | --- | --- |
+| `shell.css` | Approved shell design, sections 7.1 and 7.8 | 138 | `74b5d1916b67a38e83f67801cde87a1d05ddeb82f0b60a71f18a8bb5f0179cf2` |
