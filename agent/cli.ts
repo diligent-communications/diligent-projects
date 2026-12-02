@@ -7,14 +7,15 @@
  * It prints the operation's JSON answer on standard output and nothing else, and exits 0 when the operation
  * succeeded, 1 when it was refused, and 2 when the command itself could not be read.
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import { basename } from 'node:path';
 import { logoMediaType } from '../server/billing-logo.ts';
 import { catalogView, findOperation, OperationFailure, validateInput, type FieldSchema, type OperationAnswer, type OperationDefinition } from '../server/operations.ts';
 import { maxDocumentBytes, oversizeDocumentMessage, refusedJsonNumber, refusedJsonNumberMessage } from '../src/jobs/limits.ts';
 import { wordingFileLimit } from '../src/documents/wording.ts';
-import { themeFileLimit } from '../src/theme/theme.js';
+import { themeFileLimit, type SavedTheme } from '../src/theme/theme.js';
+import { themeFileText } from '../src/theme/theme-file.ts';
 import { maxLogoBytes } from '../src/billing/model.ts';
 import { agentActor, apiAddress, callOperation } from './client.ts';
 
@@ -255,6 +256,10 @@ export async function runCli(argv: string[], env: Record<string, string | undefi
       const receipt = await saveFileOutput(out, overwrite === 'true', async () => {
         const fileAnswer = await callOperation(api, definition.name, input, actor);
         if (!fileAnswer.ok) throw new OperationFailure(fileAnswer.error.code, fileAnswer.error.message, fileAnswer.error.details);
+        if (definition.name === 'theme.get') {
+          const bytes = Buffer.from(themeFileText((fileAnswer.result as { theme: SavedTheme }).theme));
+          return { bytesBase64: bytes.toString('base64'), byteLength: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+        }
         return fileAnswer.result;
       }, definition.name === 'backup.export' ? async () => {
         try {

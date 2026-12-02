@@ -49,6 +49,19 @@
 
 .theme-radio[aria-disabled="true"] { cursor: default; }
 
+.theme-export { position: relative; }
+
+.theme-custom-group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--base-size-8);
+}
+
+.theme-custom-group > h3 { margin: 0; }
+.theme-custom-group > .settings-block { grid-column: 1 / -1; }
+.theme-import-feedback { white-space: normal; text-align: start; }
+
 .theme-option:has(.theme-radio:hover:not([aria-disabled="true"])) { background: var(--theme-hover); }
 
 .theme-option:has(.theme-radio:focus-visible) {

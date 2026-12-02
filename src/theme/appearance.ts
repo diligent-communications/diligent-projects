@@ -1,10 +1,12 @@
 import { themePresets } from './presets.js';
+import { readThemeFile, themeFileError } from './theme-file.ts';
 import { applyMode, applyValues, customThemeId, defaultChoice, deviceScheme, readTheme, resolvePalette, themeForm, themeKey, watchDevice, writeTheme,
-  type SavedTheme, type ThemeChoice, type ThemeList, type ThemeMode } from './theme.js';
+  type SavedTheme, type ThemeChoice, type ThemeList, type ThemeMode, type ThemeNotice } from './theme.js';
 
 type InstalledChoice = Pick<ThemeList, 'revision' | 'choice' | 'chosenTheme'>;
-type ThemeResults = { list: ThemeList; choose: InstalledChoice };
-type ThemeAnswer<T> = { ok: true; result: T } | { ok: false; error: { message: string } };
+type ThemeResults = { list: ThemeList; choose: InstalledChoice; get: { theme: SavedTheme };
+  save: { revision: number; theme: SavedTheme; warnings: ThemeNotice[] } };
+type ThemeAnswer<T> = { ok: true; result: T } | { ok: false; error: Parameters<typeof themeFileError>[1] };
 type SaveTarget = { row: 'mode' } | { row: 'theme'; id: string };
 type CustomThemeOption = Extract<ThemeList['themes'][number], { kind: 'custom' }>;
 export type AppearanceState = {
@@ -14,6 +16,7 @@ export type AppearanceState = {
   feedback: 'idle' | 'saving' | 'saved';
   target?: SaveTarget;
   error?: string;
+  importStatus?: { kind: 'saving' } | { kind: 'saved'; warnings: ThemeNotice[] } | { kind: 'refused'; message: string };
 };
 
 const palettes = new Map(themePresets.map((preset) => [preset.id, preset]));
@@ -31,7 +34,7 @@ function resolveChoice({ mode, theme }: InstalledChoice['choice'], chosenTheme?:
   return { mode, theme, light: resolvePalette(palette.light, 'light'), dark: resolvePalette(palette.dark, 'dark') };
 }
 
-export function createAppearance(browser: Window, storage: Storage | null) {
+export function createAppearance(browser: Window, storage: Pick<Storage, 'getItem' | 'setItem'> | null) {
   const device = browser.matchMedia(deviceScheme);
   let recovering = new URLSearchParams(browser.location.search).get('theme') === 'default';
   const cached = recovering ? null : readTheme(storage);
@@ -69,7 +72,7 @@ export function createAppearance(browser: Window, storage: Storage | null) {
   }
 
   async function refresh(clearError = false) {
-    if (state.feedback === 'saving') return;
+    if (state.feedback === 'saving' || state.importStatus?.kind === 'saving') return;
     const read = ++readNumber;
     const answer = await call('list', {});
     if (read !== readNumber) return;
@@ -88,7 +91,7 @@ export function createAppearance(browser: Window, storage: Storage | null) {
 
   async function choose(mode: ThemeMode, theme?: string) {
     const themeId = theme ?? confirmed.theme;
-    if (!installed || state.feedback === 'saving' ||
+    if (!installed || !state.canChoose ||
       (!recovering && confirmed.mode === mode && confirmed.theme === themeId)) return;
     const target: SaveTarget = theme === undefined ? { row: 'mode' } : { row: 'theme', id: theme };
     readNumber++;
@@ -108,6 +111,28 @@ export function createAppearance(browser: Window, storage: Storage | null) {
     show({ ...state, choice: confirmed, canChoose: true, feedback: 'saved', target });
   }
 
+  async function importTheme(file: File) {
+    if (!installed || !state.canChoose) return;
+    readNumber++;
+    show({ ...state, canChoose: false, importStatus: { kind: 'saving' } });
+    const names = [...themePresets, ...state.customThemes].map(({ name }) => name);
+    const parsed = await readThemeFile(file, names);
+    if (!parsed.ok) {
+      show({ ...state, canChoose: true, importStatus: { kind: 'refused', message: parsed.message } });
+      return;
+    }
+    const answer = await call('save', { theme: parsed.theme, baseRevision: installed.revision, requestId: browser.crypto.randomUUID() });
+    if (!answer.ok) {
+      show({ ...state, canChoose: true, importStatus: { kind: 'refused', message: themeFileError(file.name, answer.error) } });
+      await refresh();
+      return;
+    }
+    const { revision, theme: { id, name, startedFrom, light, dark }, warnings } = answer.result;
+    installed = { ...installed, revision };
+    const option: CustomThemeOption = { id, name, kind: 'custom', startedFrom, seeds: { light: light.seeds, dark: dark.seeds } };
+    show({ ...state, customThemes: [...state.customThemes, option], canChoose: true, importStatus: { kind: 'saved', warnings } });
+  }
+
   if (cached && cached.theme !== confirmed.theme) {
     paint(confirmed);
     writeTheme(storage, confirmed);
@@ -118,7 +143,7 @@ export function createAppearance(browser: Window, storage: Storage | null) {
     if (browser.document.visibilityState === 'visible') void refresh();
   });
   browser.addEventListener('storage', (event) => {
-    if (recovering || event.key !== themeKey || !event.newValue || state.feedback === 'saving') return;
+    if (recovering || event.key !== themeKey || !event.newValue || (installed && !state.canChoose)) return;
     const copy = readTheme(storage);
     if (!copy) return;
     confirmed = supportedCopy(copy);
@@ -134,6 +159,8 @@ export function createAppearance(browser: Window, storage: Storage | null) {
       return () => { listeners.delete(listener); };
     },
     choose,
+    importTheme,
+    getTheme: (id: string) => call('get', { id }),
     revert: () => refresh(true),
   };
 }
