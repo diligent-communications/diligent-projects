@@ -51,6 +51,35 @@ function line(result: Record<string, unknown>, lineId: string) {
   return row as { projection: Record<string, unknown>; helper: string; calculation: string };
 }
 
+test('a manually priced line with no quantity has the same charge in estimate summaries and acceptance', () => withStore((store) => {
+  const jobId = 'SYN-MANUAL-PRICE';
+  const call = (name: string, input: Record<string, unknown> = {}) => caller(store)(name, { jobId, ...input });
+  ok(call('job.create', { customerName: 'Synthetic Customer', siteLabel: 'Synthetic Site' }));
+  ok(call('estimate.start', { baseRevision: 1, requestId: 'start' }));
+  refused(call('estimate.accept', { estimateRevision: 2, requestId: 'accept-unpriced' }), 'estimate_incomplete');
+
+  ok(call('estimate.set_manual_cost', { baseRevision: 2, requestId: 'override', lineId: 'exterior-doors', manualCostCents: 12345 }));
+  const estimate = ok(call('estimate.read'));
+  const { quantity, proposedCostCents, usedCostCents, chargeBeforeTaxCents } = line(estimate, 'exterior-doors').projection;
+  assert.deepEqual([quantity, proposedCostCents, usedCostCents, chargeBeforeTaxCents], [null, null, 12345, 13580]);
+  const item = (estimate.items as Array<{ itemId: string }>).find(({ itemId }) => itemId === 'flooring-and-doors');
+  assert.deepEqual(item, {
+    itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors',
+    lineIds: ['carpet', 'exterior-doors'], costCents: 12345, markupCents: 1235, chargeCents: 13580,
+    incompleteCount: 0, overriddenCount: 1,
+  });
+  const category = (estimate.categories as Array<{ categoryId: string }>).find(({ categoryId }) => categoryId === 'flooring');
+  assert.deepEqual(category, {
+    categoryId: 'flooring', code: '0900', name: 'Flooring', itemIds: ['flooring-and-doors'],
+    costCents: 12345, markupCents: 1235, chargeCents: 13580,
+  });
+  assert.equal((estimate.total as { incompleteCount: number }).incompleteCount, 0);
+
+  const accepted = ok(call('estimate.accept', { estimateRevision: 3, requestId: 'accept-priced' }));
+  const approved = (accepted.book as { lines: Array<{ lineId: string; approvedCents: number }> }).lines;
+  assert.equal(approved.find(({ lineId }) => lineId === 'exterior-doors')?.approvedCents, chargeBeforeTaxCents);
+}));
+
 test('the catalog lists every operation once, with its CLI command, MCP tool, HTTP route and a strict input schema except for estimate.accept', () => {
   const names = operations.map((operation) => operation.name);
   const tools = operations.map((operation) => operation.tool);
@@ -180,8 +209,8 @@ test('an agent runs the whole Estimate workflow through the shared layer with th
   assert.equal(line(helper, 'exterior-doors').projection.chargeBeforeTaxCents, null);
   assert.match((helper.total as { label: string }).label, /Partial estimate total \(1 incomplete line\)/);
   assert.deepEqual(helper.categories, [
-    { categoryId: 'rough-carpentry', code: '0600', name: 'Rough carpentry', itemIds: ['framing'], chargeCents: 22000 },
-    { categoryId: 'flooring', code: '0900', name: 'Flooring', itemIds: ['flooring-and-doors'], chargeCents: 0 },
+    { categoryId: 'rough-carpentry', code: '0600', name: 'Rough carpentry', itemIds: ['framing'], costCents: 20000, markupCents: 2000, chargeCents: 22000 },
+    { categoryId: 'flooring', code: '0900', name: 'Flooring', itemIds: ['flooring-and-doors'], costCents: 0, markupCents: 0, chargeCents: 0 },
   ]);
   assert.deepEqual(helper.items, [
     { itemId: 'framing', categoryId: 'rough-carpentry', code: '0610', name: 'Framing', lineIds: ['materials'], costCents: 20000, markupCents: 2000, chargeCents: 22000, incompleteCount: 0, overriddenCount: 0 },

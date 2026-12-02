@@ -623,7 +623,8 @@ function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revisio
   const rows = estimateRows(template, draft);
   const total = estimateTotalLabel(rows);
   const categories = new Map(draft.categories.map((category) => [category.categoryId, {
-    ...category, itemIds: [] as string[], chargeCents: null as number | null,
+    ...category, itemIds: [] as string[],
+    costCents: null as number | null, markupCents: null as number | null, chargeCents: null as number | null,
   }]));
   const items = new Map(draft.items.map((item) => {
     categories.get(item.categoryId)!.itemIds.push(item.itemId);
@@ -639,14 +640,17 @@ function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revisio
     const { usedCostCents, chargeBeforeTaxCents } = projection;
     item.lineIds.push(line.lineId);
     if (line.link === 'overridden') item.overriddenCount += 1;
-    if (chargeBeforeTaxCents !== null) category.chargeCents = (category.chargeCents ?? 0) + chargeBeforeTaxCents;
-    if (usedCostCents === null || chargeBeforeTaxCents === null || line.quantity === null) {
+    if (chargeBeforeTaxCents === null || usedCostCents === null) {
       item.incompleteCount += 1;
-    } else {
-      item.costCents += usedCostCents;
-      item.chargeCents += chargeBeforeTaxCents;
-      item.markupCents += chargeBeforeTaxCents - usedCostCents;
+      continue;
     }
+    const markupCents = chargeBeforeTaxCents - usedCostCents;
+    item.costCents += usedCostCents;
+    item.markupCents += markupCents;
+    item.chargeCents += chargeBeforeTaxCents;
+    category.costCents = (category.costCents ?? 0) + usedCostCents;
+    category.markupCents = (category.markupCents ?? 0) + markupCents;
+    category.chargeCents = (category.chargeCents ?? 0) + chargeBeforeTaxCents;
   }
   return {
     jobId: snapshot.jobId,
