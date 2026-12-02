@@ -36,8 +36,9 @@
 /* Money never breaks mid-number. */
 .billing-num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
 
-.settings-entry.settings-logo { justify-content: flex-start; flex-wrap: wrap; }
-.settings-logo-thumbnail { display: block; max-width: 150px; max-height: 34px; object-fit: contain; }
+.settings-entry.settings-logo { justify-content: flex-start; }
+.settings-logo .button { flex-shrink: 0; }
+.settings-logo-thumbnail { display: block; min-width: 0; max-width: 150px; max-height: 34px; object-fit: contain; }
 :is(#setting-business-website, #setting-signer-name, #setting-signer-title) { width: 240px; max-width: 100%; }
 
 /* ----------------------------------------------------------------- controls */
