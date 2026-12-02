@@ -160,3 +160,89 @@ test('first open carries over legacy wording once and never rewrites Billing', (
   assert.equal(ok<typeof settings>(call('billing.get_settings')).waivers.finalText, '');
   assert.equal(readFileSync(path, 'utf8'), original);
 });
+
+test('Washington contract notices support loaded, absent and sample states, slot checks, and older wording packs', (t) => {
+  const { call, directory } = fixture(t);
+  const defectNotice = 'contract.defect_notice';
+  const customerNotice = 'contract.customer_notice';
+
+  const initial = ok<WordingStatus>(call('documents.wording_status'));
+  assert.equal(initial.papers[defectNotice].loaded, false);
+  assert.equal(initial.papers[customerNotice].loaded, false);
+  refusal(call('documents.read_wording', { paper: defectNotice }), 404, 'wording_not_loaded');
+  refusal(call('documents.read_wording', { paper: customerNotice }), 404, 'wording_not_loaded');
+
+  // Reject disallowed slots and unknown {field} tokens with contract_text_invalid (422)
+  refusal(call('documents.load_wording', {
+    baseRevision: 1, requestId: 'bad-defect-slot',
+    pack: pack({ papers: { [defectNotice]: { body: 'Synthetic defect notice.', note: 'Not allowed here.' } } }),
+  }), 400, 'invalid_input');
+  for (const [noticeId, field] of [
+    [defectNotice, 'contractAmount'],
+    [defectNotice, 'contingency'],
+    [defectNotice, 'business'],
+    [customerNotice, 'unknownField'],
+  ] as const) {
+    const error = refusal(call('documents.load_wording', {
+      baseRevision: 1, requestId: `bad-field-${noticeId}-${field}`,
+      pack: pack({ papers: { [noticeId]: { body: `Synthetic {${field}} notice.` } } }),
+    }), 422, 'contract_text_invalid');
+    assert.deepEqual(error.details, { paper: noticeId, slot: 'body', field });
+  }
+  assert.equal(ok<WordingStatus>(call('documents.wording_status')).revision, 1);
+  refusal(call('documents.read_wording', { paper: defectNotice }), 404, 'wording_not_loaded');
+
+  // Older wording pack without the new notice IDs still imports and leaves notices unloaded
+  const olderPack = ok<Saved>(call('documents.load_wording', {
+    baseRevision: 1, requestId: 'older-pack',
+    pack: pack({ papers: { [terms]: { body: 'Synthetic contract terms for {customer}.' } } }),
+  }));
+  assert.equal(olderPack.data.papers[terms].loaded, true);
+  assert.equal(olderPack.data.papers[defectNotice].loaded, false);
+  assert.equal(olderPack.data.papers[customerNotice].loaded, false);
+
+  // Sample state
+  const sampleDefectSlots = { title: 'Synthetic Defect Title', citation: 'Synthetic Citation A', body: 'Synthetic defect body.' };
+  const sampleCustomerSlots = {
+    title: 'Synthetic Customer Notice Title', citation: 'Synthetic Citation B',
+    body: 'Synthetic customer notice body.', note: 'Synthetic receipt acknowledgment.',
+  };
+  const sampleLoaded = ok<Saved>(call('documents.load_wording', {
+    baseRevision: 2, requestId: 'load-sample-notices',
+    pack: pack({ sample: true, papers: { [defectNotice]: sampleDefectSlots, [customerNotice]: sampleCustomerSlots } }),
+  }));
+  assert.equal(sampleLoaded.data.papers[defectNotice].loaded, true);
+  assert.equal(sampleLoaded.data.papers[defectNotice].sample, true);
+  assert.deepEqual(sampleLoaded.data.papers[defectNotice].filledSlots, ['title', 'citation', 'body']);
+  assert.equal(sampleLoaded.data.papers[customerNotice].loaded, true);
+  assert.equal(sampleLoaded.data.papers[customerNotice].sample, true);
+  assert.deepEqual(sampleLoaded.data.papers[customerNotice].filledSlots, ['title', 'citation', 'body', 'note']);
+
+  // Non-sample replacement and readback
+  const realDefectSlots = { title: 'Synthetic Final Defect Title', citation: 'Synthetic Ref 1', body: 'Synthetic non-sample defect text.' };
+  const realCustomerSlots = { title: 'Synthetic Final Customer Title', citation: 'Synthetic Ref 2', body: 'Synthetic non-sample customer text.', note: 'Synthetic receipt line.' };
+  const realLoaded = ok<Saved>(call('documents.load_wording', {
+    baseRevision: 3, requestId: 'load-real-notices',
+    pack: pack({ sample: false, papers: { [defectNotice]: realDefectSlots, [customerNotice]: realCustomerSlots } }),
+  }));
+  assert.equal(realLoaded.data.papers[defectNotice].sample, false);
+  assert.equal(realLoaded.data.papers[customerNotice].sample, false);
+  assert.deepEqual(ok<{ slots: typeof realDefectSlots }>(call('documents.read_wording', { paper: defectNotice })).slots, realDefectSlots);
+  assert.deepEqual(ok<{ slots: typeof realCustomerSlots }>(call('documents.read_wording', { paper: customerNotice })).slots, realCustomerSlots);
+
+  // Remove one notice and verify absent state
+  const removed = ok<Saved>(call('documents.remove_wording', { baseRevision: 4, requestId: 'remove-defect', paper: defectNotice }));
+  assert.equal(removed.data.papers[defectNotice].loaded, false);
+  assert.equal(removed.data.papers[customerNotice].loaded, true);
+  refusal(call('documents.read_wording', { paper: defectNotice }), 404, 'wording_not_loaded');
+
+  // Existing wording.json written before the two notice IDs existed still reads cleanly
+  const stored = JSON.parse(readFileSync(join(directory, 'wording.json'), 'utf8'));
+  delete stored.papers[defectNotice];
+  delete stored.papers[customerNotice];
+  writeFileSync(join(directory, 'wording.json'), JSON.stringify(stored));
+  const legacyRead = ok<WordingStatus>(call('documents.wording_status'));
+  assert.equal(legacyRead.papers[terms].loaded, true);
+  assert.equal(legacyRead.papers[defectNotice].loaded, false);
+  assert.equal(legacyRead.papers[customerNotice].loaded, false);
+});

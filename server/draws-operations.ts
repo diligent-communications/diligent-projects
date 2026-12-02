@@ -982,8 +982,16 @@ const acceptEstimate: OperationDefinition = {
       }
       const settings = billing.read().settings;
       // A same-revision reacceptance can upgrade the live Draw book and keep its original signed paper.
-      const unchanged = previousPacket?.packet.schema === 'estimate-packet/v1' ||
-        (previousPacket && freezeAcceptedEstimatePacket(job, book, settings, previousPacket.acceptedAt).digest === previousPacket.packet.digest);
+      let unchanged = previousPacket?.packet.schema === 'estimate-packet/v1';
+      if (previousPacket?.packet.schema === 'estimate-packet/v2') {
+        const rebuilt = freezeAcceptedEstimatePacket(job, book, settings, previousPacket.acceptedAt);
+        // Compare only the facts that were covered by a verified pre-category packet.
+        const { categories: _categories, ...preCategoryContent } = rebuilt;
+        const comparisonDigest = previousPacket.packet.categories === undefined
+          ? estimatePacketDigest(preCategoryContent)
+          : rebuilt.digest;
+        unchanged = comparisonDigest === previousPacket.packet.digest;
+      }
       const next: AcceptedPacketBook = {
         ...book,
         estimateHistory: [...lock.history, acceptance],
