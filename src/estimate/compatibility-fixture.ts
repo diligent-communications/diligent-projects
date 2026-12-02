@@ -1,7 +1,8 @@
 import { formatQuantity, readEstimateDraft, type EstimateDraft, type LegacyEstimate, type StoredQuantity } from './model.ts';
 
 export function wholeUnits(thousandths: StoredQuantity | undefined): number | null | undefined {
-  return thousandths == null ? thousandths : Number(formatQuantity(thousandths));
+  if (thousandths == null) return thousandths;
+  return typeof thousandths === 'string' ? Number(formatQuantity(thousandths)) : thousandths / 1000;
 }
 
 /** Synthetic pre-items storage fixture built from a whole-unit starter draft. */
