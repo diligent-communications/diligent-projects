@@ -214,7 +214,13 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
       prior: <div className="cell cell-money"><Money cents={line.priorBilledCents} /></div>,
       ...drawAmountCells(amounts.keys(), (drawId) => !locked && drawId === draw.drawId
         ? <AmountCell key={drawId} row={line} rowKey={row.key} drawId={drawId} apply={context.apply} />
-        : <ReadOnlyDrawAmount cents={amounts.get(drawId)?.lines.get(line.lineId) ?? 0} />,
+        : (() => {
+          const cents = amounts.get(drawId)?.lines.get(line.lineId) ?? 0;
+          const issued = cents === 0 ? context.book.draws.find((entry) => entry.drawId === drawId)?.issue : undefined;
+          return issued
+            ? <span className="visually-hidden">Not billed on Draw {issued.drawNumber}</span>
+            : <ReadOnlyDrawAmount cents={cents} />;
+        })(),
       (drawId) => drawId === draw.drawId && Boolean(line.note)),
       percent: (
         <div className="cell cell-money">
@@ -237,7 +243,8 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
         </div>
       ),
       suggested: <div className="cell cell-money">{line.done ? <span className="money-missing">Closed</span> : <Money cents={line.suggestedBillCents} />}</div>,
-      status: <div className="cell cell-text"><StatusWord row={line} /></div>,
+      status: <div className="cell cell-text">{line.status.tone === 'gray' && line.status.label === 'Not calculated'
+        ? <span className="visually-hidden">Not figured</span> : <StatusWord row={line} />}</div>,
     },
     fallback: (
       <>

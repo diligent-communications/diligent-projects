@@ -11,21 +11,23 @@ import { lineFinish, lineLimitCell, sheetContingencyCharges, sheetDrawNumber, su
 
 export const drawColumnKey = (drawId: string) => `draw:${drawId}`;
 
-/** Until issue assigns a number, label drafts in sheet order around the issued and reopened numbers. */
-export function drawNumbers(draws: readonly Draw[]) {
-  const reserved = new Set(draws.map(sheetDrawNumber));
-  let next = 1;
-  return new Map(draws.map((draw) => {
-    const saved = sheetDrawNumber(draw);
-    if (saved !== undefined) return [draw.drawId, saved];
-    while (reserved.has(next)) next++;
-    return [draw.drawId, next++];
-  }));
+export function pendingDrawNumber(draws: readonly Draw[]): number {
+  return draws.filter((draw) => draw.status === 'issued' && draw.issue).length + 1;
 }
 
-export function drawPickerLabel(draw: Draw, number: number, invoice?: DrawInvoiceFact): string {
+/** Only the first draft in sheet order claims the next visible number. */
+export function drawNumbers(draws: readonly Draw[]) {
+  const firstDraft = draws.find((draw) => draw.status === 'draft');
+  const next = pendingDrawNumber(draws);
+  return new Map(draws.map((draw) => [draw.drawId,
+    draw.status === 'issued' ? sheetDrawNumber(draw) : draw === firstDraft ? next : undefined,
+  ]));
+}
+
+export function drawPickerLabel(draw: Draw, number: number | undefined, invoice?: DrawInvoiceFact, after?: number): string {
   const status = draw.status === 'draft' ? 'draft' : invoice?.status === 'void' ? 'void' : 'issued';
-  return `Draw ${number}, ${status}`;
+  const final = drawKindLabel(draw) === 'Final Draw' ? ', Final' : '';
+  return number === undefined ? `Draft after Draw ${after}${final}` : `Draw ${number}, ${status}${final}`;
 }
 
 const moneyColumn = (key: string, title: string, width = 100): SheetColumn =>
@@ -40,16 +42,17 @@ export function drawColumns(draws: readonly Draw[], selected: Draw | null, costP
     const number = sheetDrawNumber(draw);
     const invoice = ownValue(invoices, draw.drawId);
     const invoiceNumber = invoice?.number ?? draw.issue?.invoiceNumber;
+    const shownNumber = numbers.get(draw.drawId);
     const state = draw.status === 'draft' ? 'Draft' : invoice?.status === 'void' ? 'Void' : 'Issued';
     const subtitle = [
       ...(drawKindLabel(draw) === 'Final Draw' ? ['Final'] : []),
-      state,
+      shownNumber === undefined ? `after Draw ${pendingDrawNumber(draws)}` : state,
       ...(invoiceNumber && draw.issue ? [invoiceNumber] : []),
     ].join(' · ');
     const tone = draw.drawId === selected?.drawId ? ' is-selected-draw'
       : number !== undefined && selectedNumber !== undefined && number > selectedNumber ? ' is-later-draw' : '';
     return {
-      ...moneyColumn(drawColumnKey(draw.drawId), `Draw ${numbers.get(draw.drawId)}`, draw.drawId === selected?.drawId && draw.status === 'draft' ? 112 : 100),
+      ...moneyColumn(drawColumnKey(draw.drawId), shownNumber === undefined ? 'Draft' : `Draw ${shownNumber}`, draw.drawId === selected?.drawId && draw.status === 'draft' ? 112 : 100),
       subtitle,
       className: `draw-amount-column${tone}`,
     };

@@ -1,8 +1,9 @@
+import { useState } from 'react';
 import type { ReactNode } from 'react';
 import { textState, type PendingState } from './client.ts';
 import type { DrawHelperRow } from './engine.ts';
 import { statusWord } from './draws-sheet.ts';
-import { formatRate, parseMoney, parsePercent } from './model.ts';
+import { formatMoney, formatRate, parseMoney, parsePercent } from './model.ts';
 import { useDraftField, type DraftField } from './useDraft.ts';
 
 /** A commit handler may report a refusal (message) so the field shows it beside itself. */
@@ -181,6 +182,7 @@ function readState<T>(text: string, saved: T, parse: (text: string) => T): Pendi
  * value survives the field being hidden and shown again.
  */
 export function MoneyField({ label, value, draftKey, onCommit }: { label: string; value: number | null; draftKey: string; onCommit: Commit<number | null> }) {
+  const [focused, setFocused] = useState(false);
   const field = useDraftField(draftKey, moneyText(value), (text) => readState(text, value, parseMoney));
   const commit = () => field.commit({ parse: parseMoney, saved: value, toText: moneyText, send: (cents) => onCommit(cents) });
   return (
@@ -188,13 +190,14 @@ export function MoneyField({ label, value, draftKey, onCommit }: { label: string
       {label}
       <input
         inputMode="decimal"
-        value={field.text}
+        value={focused || field.state || field.error || value == null ? field.text : formatMoney(value)}
+        onFocus={() => setFocused(true)}
         placeholder="—"
         onChange={(event) => field.type(event.target.value)}
         onKeyDown={(event) => {
           if (event.key === 'Enter') void commit();
         }}
-        onBlur={() => void commit()}
+        onBlur={() => { setFocused(false); void commit(); }}
         aria-invalid={field.error ? true : undefined}
       />
       <FieldNote field={field} />

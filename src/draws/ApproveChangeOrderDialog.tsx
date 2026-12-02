@@ -1,3 +1,4 @@
+import { displayDate } from '../ui/display-date.ts';
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { FormDialog } from '../shell/FormDialog.tsx';
 import { formatMoney, messageForCode } from './model.ts';
@@ -112,7 +113,7 @@ export function ApproveChangeOrderDialog({
           {state.step === 'unanswered' && state.payload ? (
             <>
               <div><dt>Customer who approved</dt><dd>{state.payload.approvedBy}</dd></div>
-              <div><dt>Day of approval</dt><dd>{state.payload.approvedOn}</dd></div>
+              <div><dt>Day of approval</dt><dd>{displayDate(state.payload.approvedOn)}</dd></div>
             </>
           ) : null}
         </dl>
