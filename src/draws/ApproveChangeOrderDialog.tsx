@@ -2,19 +2,20 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { FormDialog } from '../shell/FormDialog.tsx';
 import { formatMoney, messageForCode } from './model.ts';
 import {
-  approvalCommand, approvalConfirmation, approvalDialogState, approvalPinDrift, approvalTransition, closeAgainLine,
+  approvalActions, approvalCommand, approvalConfirmation, approvalDialogState, approvalTransition, closeAgainLine, openedDraftHeld,
   type ApprovalDialogState, type ApprovalEvent, type ApprovalFields, type LiveChangeOrder, type PinnedChangeOrder,
 } from './approve-change-order.ts';
 import './approve-change-order.css';
 
 export function ApproveChangeOrderDialog({
-  pin, requestId, initialFields, today, live, onApply, onFields, onClose,
+  pin, requestId, initialFields, today, live, queueBlocked, onApply, onFields, onClose,
 }: {
   pin: PinnedChangeOrder;
   requestId: string;
   initialFields: ApprovalFields;
   today: string;
   live: LiveChangeOrder;
+  queueBlocked: boolean;
   onApply: (command: ReturnType<typeof approvalCommand>, requestId: string) => Promise<string | null>;
   onFields: (fields: ApprovalFields) => void;
   onClose: () => void;
@@ -27,6 +28,10 @@ export function ApproveChangeOrderDialog({
   const nameErrorId = useId();
   const dayErrorId = useId();
   stateRef.current = state;
+  const liveRef = useRef(live);
+  liveRef.current = live;
+  const queueBlockedRef = useRef(queueBlocked);
+  queueBlockedRef.current = queueBlocked;
 
   async function deliver(current: ApprovalDialogState) {
     if (sending.current || !current.payload) return;
@@ -58,46 +63,63 @@ export function ApproveChangeOrderDialog({
 
   const applyRef = useRef(apply);
   applyRef.current = apply;
-  const liveRef = useRef(live);
-  liveRef.current = live;
-  const liveKey = JSON.stringify([live.changeOrderId, live.status, live.description, live.amountCents, live.lineLabel, live.documentSha256]);
+
+  function submitEvent(): ApprovalEvent | null {
+    const current = stateRef.current;
+    const matches = openedDraftHeld(pin, liveRef.current);
+    const queueEmpty = !queueBlockedRef.current;
+    const approved = liveRef.current.status === 'approved'
+      ? { approvedBy: liveRef.current.approvedBy, approvedOn: liveRef.current.approvedOn }
+      : null;
+    if (current.step === 'entry') return { type: 'continue', today };
+    if (current.step === 'confirm') return { type: 'approve', today, matches, queueEmpty };
+    if (current.step === 'unanswered') return { type: 'retry', matches, queueEmpty, approved };
+    if (current.step === 'stopped') return { type: 'dismiss' };
+    return null;
+  }
+
+  const liveKey = JSON.stringify([
+    live.changeOrderId, live.status, live.description, live.amountCents, live.lineLabel, live.approvedBy, live.approvedOn,
+  ]);
+  const step = state.step;
   useEffect(() => {
-    const message = approvalPinDrift(pin, liveRef.current);
-    if (message) applyRef.current({ type: 'drift', message });
-  }, [liveKey, pin]);
+    if (stateRef.current.step !== 'unanswered') return;
+    const current = liveRef.current;
+    applyRef.current({
+      type: 'settled',
+      matches: openedDraftHeld(pin, current),
+      approved: current.status === 'approved' ? { approvedBy: current.approvedBy, approvedOn: current.approvedOn } : null,
+    });
+  }, [liveKey, pin, step]);
 
   const onFieldsRef = useRef(onFields);
   onFieldsRef.current = onFields;
   useEffect(() => () => onFieldsRef.current(stateRef.current.fields), []);
 
   function submit() {
-    const current = stateRef.current;
-    if (current.pending) return;
-    if (current.step === 'entry') apply({ type: 'continue', today });
-    else if (current.step === 'confirm') apply({ type: 'approve', today });
-    else if (current.step === 'unanswered') apply({ type: 'retry' });
+    if (stateRef.current.pending) return;
+    const event = submitEvent();
+    if (event && event.type !== 'dismiss') apply(event);
   }
 
-  const disabled = state.pending;
-  const actions = state.step === 'stopped' ? (
-    <button type="button" className="button" onClick={() => apply({ type: 'dismiss' })}>Close</button>
-  ) : state.step === 'unanswered' ? (
-    <>
-      <button type="button" className="button button-plain" disabled={disabled} onClick={() => apply({ type: 'dismiss' })}>Cancel</button>
-      <button type="button" className="button button-main" disabled={disabled} onClick={() => apply({ type: 'retry' })}>Retry</button>
-    </>
-  ) : state.step === 'confirm' ? (
-    <>
-      <button type="button" className="button button-plain" disabled={disabled} onClick={() => apply({ type: 'dismiss' })}>Cancel</button>
-      <button type="button" className="button button-plain" disabled={disabled} onClick={() => apply({ type: 'back' })}>Back</button>
-      <button type="button" className="button button-main" disabled={disabled} onClick={() => apply({ type: 'approve', today })}>Approve change order</button>
-    </>
-  ) : (
-    <>
-      <button type="button" className="button button-plain" disabled={disabled} onClick={() => apply({ type: 'dismiss' })}>Cancel</button>
-      <button type="button" className="button button-main" disabled={disabled} onClick={() => apply({ type: 'continue', today })}>Continue</button>
-    </>
-  );
+  function onAction(label: string) {
+    if (label === 'Cancel' || label === 'Close') apply({ type: 'dismiss' });
+    else if (label === 'Back') apply({ type: 'back' });
+    else {
+      const event = submitEvent();
+      if (event && event.type !== 'dismiss') apply(event);
+    }
+  }
+
+  const actions = approvalActions(state).map((label) => {
+    const main = label === 'Continue' || label === 'Approve change order' || label === 'Retry';
+    const plain = label === 'Cancel' || label === 'Back';
+    return (
+      <button key={label} type="button" className={main ? 'button button-main' : plain ? 'button button-plain' : 'button'} onClick={() => onAction(label)}>
+        {label}
+      </button>
+    );
+  });
 
   return (
     <FormDialog title="Approve change order" onClose={() => apply({ type: 'dismiss' })} onSubmit={submit} actions={actions}>
@@ -122,7 +144,6 @@ export function ApproveChangeOrderDialog({
                 value={state.fields.approvedBy}
                 autoComplete="off"
                 autoFocus
-                disabled={disabled}
                 aria-invalid={Boolean(state.fieldErrors.approvedBy)}
                 aria-describedby={state.fieldErrors.approvedBy ? nameErrorId : undefined}
                 onChange={(event) => apply({ type: 'edit', field: 'approvedBy', value: event.target.value })}
@@ -136,7 +157,6 @@ export function ApproveChangeOrderDialog({
                 type="date"
                 max={today}
                 value={state.fields.approvedOn}
-                disabled={disabled}
                 aria-invalid={Boolean(state.fieldErrors.approvedOn)}
                 aria-describedby={state.fieldErrors.approvedOn ? dayErrorId : undefined}
                 onChange={(event) => apply({ type: 'edit', field: 'approvedOn', value: event.target.value })}

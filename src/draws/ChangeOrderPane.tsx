@@ -99,7 +99,7 @@ export function changeOrderSheetRows(row: DrawSheetRow, controls: Controls, busy
   }];
 }
 
-export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documents, readDocument }: {
+export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documents, readDocument, queueBlocked = false }: {
   order: ChangeOrder;
   lines: readonly DrawLine[];
   canVoid: boolean;
@@ -107,6 +107,8 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
   controls: Controls;
   documents: DocumentStore;
   readDocument?: (changeOrderId: string, expectedSha256: string) => Promise<BillDocumentBytes | null>;
+  /** True while this device still has Draws edits that have not been sent. */
+  queueBlocked?: boolean;
 }) {
   const { changeOrderId } = order;
   const key = lineKey(changeOrderId);
@@ -135,7 +137,7 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
   const today = localBusinessDate(new Date());
   const live = {
     changeOrderId: order.changeOrderId, description: order.description, amountCents: order.amountCents,
-    lineLabel, documentSha256: order.document?.sha256 ?? null, status: order.status,
+    lineLabel, status: order.status, approvedBy: order.approval?.approvedBy ?? null, approvedOn: order.approval?.approvedOn ?? null,
   };
 
   function openApproval() {
@@ -143,8 +145,7 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
     setPin({
       requestId: newRequestId('approve-co'),
       order: {
-        changeOrderId: order.changeOrderId, description: order.description, amountCents: order.amountCents,
-        lineLabel, documentSha256: order.document?.sha256 ?? null,
+        changeOrderId: order.changeOrderId, description: order.description, amountCents: order.amountCents, lineLabel,
       },
     });
   }
@@ -265,6 +266,7 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
         initialFields={held}
         today={today}
         live={live}
+        queueBlocked={queueBlocked}
         onFields={setHeld}
         onApply={(command, requestId) => controls.apply(command, { requestId })}
         onClose={closeApproval}

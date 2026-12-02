@@ -1,11 +1,17 @@
 /**
  * Approve change order: one dialog, two steps, one request for its life.
- * Opening, typing, Back, Escape and Cancel do not write. A lost answer is retried
- * with the same request. A stale book or an order that is no longer a draft stops.
+ * Opening, typing, Back, Escape and Cancel do not write. Submit compares the
+ * order the dialog opened on with the order the workspace holds now. A lost
+ * answer is retried only while that draft is still the one opened. When the
+ * workspace then shows it approved, the dialog closes or stops and sends nothing more.
  */
-import { formatMoney, messageForCode } from './model.ts';
+import { validateChangeOrderApproval } from './change-orders.ts';
+import { DrawsError, formatMoney, messageForCode } from './model.ts';
 
 export const closeAgainLine = 'Close this and open it again.';
+export const orderChangedMessage = 'This change order is no longer the draft this dialog opened on.';
+export const approvedBySomeoneElseMessage = 'This change order was approved by someone else.';
+export const deviceQueueBlockedMessage = 'Send or resolve the Draws edits on this device first.';
 
 export type ApprovalFields = { approvedBy: string; approvedOn: string };
 export type ApprovalPayload = { approvedBy: string; approvedOn: string };
@@ -21,15 +27,21 @@ export type ApprovalDialogState = {
   payload: ApprovalPayload | null;
 };
 
+export type ApprovalCheck = {
+  matches: boolean;
+  queueEmpty: boolean;
+  approved: { approvedBy: string | null; approvedOn: string | null } | null;
+};
+
 export type ApprovalEvent =
   | { type: 'edit'; field: keyof ApprovalFields; value: string }
   | { type: 'continue'; today: string }
   | { type: 'back' }
-  | { type: 'approve'; today: string }
+  | { type: 'approve'; today: string; matches: boolean; queueEmpty: boolean }
   | { type: 'answered'; message: string | null }
-  | { type: 'retry' }
-  | { type: 'dismiss' }
-  | { type: 'drift'; message: string };
+  | { type: 'retry'; matches: boolean; queueEmpty: boolean; approved: ApprovalCheck['approved'] }
+  | { type: 'settled'; matches: boolean; approved: ApprovalCheck['approved'] }
+  | { type: 'dismiss' };
 
 export type ApprovalTransition = { state: ApprovalDialogState; send: boolean; close: boolean };
 
@@ -44,10 +56,13 @@ export type PinnedChangeOrder = {
   description: string;
   amountCents: number;
   lineLabel: string;
-  documentSha256: string | null;
 };
 
-export type LiveChangeOrder = PinnedChangeOrder & { status: 'draft' | 'approved' | 'void' };
+export type LiveChangeOrder = PinnedChangeOrder & {
+  status: 'draft' | 'approved' | 'void';
+  approvedBy: string | null;
+  approvedOn: string | null;
+};
 
 const nameMessage = messageForCode('approval_name_required');
 const dayMessage = messageForCode('approval_date_invalid');
@@ -60,20 +75,32 @@ export function approvalDialogState(fields: ApprovalFields, requestId: string): 
   return { step: 'entry', fields, fieldErrors: {}, message: null, requestId, pending: false, payload: null };
 }
 
-/** The same day rule the Draws engine uses: a real calendar day, today or earlier. */
-export function approvalDayAllowed(approvedOn: string, today: string): boolean {
-  const date = new Date(`${approvedOn}T00:00:00.000Z`);
-  return /^\d{4}-\d{2}-\d{2}$/.test(approvedOn)
-    && Number.isFinite(date.valueOf())
-    && date.toISOString().slice(0, 10) === approvedOn
-    && approvedOn <= today;
+/** True when the workspace still holds the draft this dialog opened on. */
+export function openedDraftHeld(pin: PinnedChangeOrder, live: LiveChangeOrder): boolean {
+  return live.changeOrderId === pin.changeOrderId
+    && live.status === 'draft'
+    && live.description === pin.description
+    && live.amountCents === pin.amountCents
+    && live.lineLabel === pin.lineLabel;
 }
 
+function fieldMessage(check: () => void, code: string): string | undefined {
+  try {
+    check();
+    return undefined;
+  } catch (error) {
+    if (error instanceof DrawsError && error.code === code) return messageForCode(code);
+    throw error;
+  }
+}
+
+/** Each field uses the domain validator. A known-good other value lets both answers show at once. */
 export function approvalFieldErrors(fields: ApprovalFields, today: string): Partial<Record<keyof ApprovalFields, string>> {
   const errors: Partial<Record<keyof ApprovalFields, string>> = {};
-  const name = fields.approvedBy.trim();
-  if (!name || name.length > 200) errors.approvedBy = nameMessage;
-  if (!approvalDayAllowed(fields.approvedOn, today)) errors.approvedOn = dayMessage;
+  const name = fieldMessage(() => validateChangeOrderApproval(fields.approvedBy, today, today), 'approval_name_required');
+  const day = fieldMessage(() => validateChangeOrderApproval('Synthetic Customer', fields.approvedOn, today), 'approval_date_invalid');
+  if (name) errors.approvedBy = name;
+  if (day) errors.approvedOn = day;
   return errors;
 }
 
@@ -115,19 +142,6 @@ export function approvalCommand(changeOrderId: string, payload: ApprovalPayload)
   };
 }
 
-/** The order or the book it was opened on moved. The dialog stops and does not adopt the newer one. */
-export function approvalPinDrift(pin: PinnedChangeOrder, live: LiveChangeOrder): string | null {
-  if (live.changeOrderId !== pin.changeOrderId) return messageForCode('unknown_change_order');
-  if (live.status !== 'draft') return messageForCode('change_order_not_draft');
-  if (
-    live.description !== pin.description
-    || live.amountCents !== pin.amountCents
-    || live.lineLabel !== pin.lineLabel
-    || live.documentSha256 !== pin.documentSha256
-  ) return messageForCode('stale_base_revision');
-  return null;
-}
-
 export function changeOrderDraftDirty(
   fields: { description: string; amount: string; attributedLineId: string; costCode: string },
   order: { description: string; amountCents: number; attributedLineId: string | null; costCode: string | null },
@@ -140,6 +154,24 @@ export function changeOrderDraftDirty(
 
 function hold(state: ApprovalDialogState): ApprovalTransition {
   return { state, send: false, close: false };
+}
+
+function stop(state: ApprovalDialogState, message: string): ApprovalTransition {
+  return { state: { ...state, step: 'stopped', message, fieldErrors: {}, pending: false }, send: false, close: false };
+}
+
+function submitStop(matches: boolean, queueEmpty: boolean): string | null {
+  if (!matches) return orderChangedMessage;
+  if (!queueEmpty) return deviceQueueBlockedMessage;
+  return null;
+}
+
+function recordedOrStopped(state: ApprovalDialogState, approved: ApprovalCheck['approved']): ApprovalTransition | null {
+  if (!approved || !state.payload) return null;
+  if (approved.approvedBy === state.payload.approvedBy && approved.approvedOn === state.payload.approvedOn) {
+    return { state: { ...state, pending: false, message: null }, send: false, close: true };
+  }
+  return stop(state, approvedBySomeoneElseMessage);
 }
 
 export function approvalTransition(state: ApprovalDialogState, event: ApprovalEvent): ApprovalTransition {
@@ -175,6 +207,8 @@ export function approvalTransition(state: ApprovalDialogState, event: ApprovalEv
       if (fieldErrors.approvedBy || fieldErrors.approvedOn) {
         return { state: { ...state, step: 'entry', fieldErrors, message: null, pending: false }, send: false, close: false };
       }
+      const blocked = submitStop(event.matches, event.queueEmpty);
+      if (blocked) return stop(state, blocked);
       const payload = { approvedBy: state.fields.approvedBy.trim(), approvedOn: state.fields.approvedOn };
       return { state: { ...state, pending: true, payload, message: null, fieldErrors: {} }, send: true, close: false };
     }
@@ -189,9 +223,7 @@ export function approvalTransition(state: ApprovalDialogState, event: ApprovalEv
           close: false,
         };
       }
-      if (refusal.kind === 'stopped') {
-        return { state: { ...state, pending: false, step: 'stopped', message: refusal.message, fieldErrors: {} }, send: false, close: false };
-      }
+      if (refusal.kind === 'stopped') return stop(state, refusal.message);
       if (refusal.kind === 'unanswered') {
         return { state: { ...state, pending: false, step: 'unanswered', message: refusal.message, fieldErrors: {} }, send: false, close: false };
       }
@@ -199,11 +231,18 @@ export function approvalTransition(state: ApprovalDialogState, event: ApprovalEv
     }
     case 'retry': {
       if (state.pending || state.step !== 'unanswered' || !state.payload) return hold(state);
+      const recorded = recordedOrStopped(state, event.approved);
+      if (recorded) return recorded;
+      const blocked = submitStop(event.matches, event.queueEmpty);
+      if (blocked) return stop(state, blocked);
       return { state: { ...state, pending: true, message: null }, send: true, close: false };
     }
-    case 'drift': {
-      if (state.pending || state.step === 'stopped') return hold(state);
-      return { state: { ...state, step: 'stopped', message: event.message, fieldErrors: {}, pending: false }, send: false, close: false };
+    case 'settled': {
+      if (state.pending || state.step !== 'unanswered' || !state.payload) return hold(state);
+      const recorded = recordedOrStopped(state, event.approved);
+      if (recorded) return recorded;
+      if (!event.matches) return stop(state, orderChangedMessage);
+      return hold(state);
     }
     case 'dismiss': {
       if (state.pending) return hold(state);

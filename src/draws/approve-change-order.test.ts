@@ -9,9 +9,10 @@ import { createJobStore } from '../../server/job-store.ts';
 import { runOperation } from '../../server/operations.ts';
 import { resultFromOperationAnswer, runScreenCommand, type ScreenState } from './client.ts';
 import { syntheticDrawBook } from './fixtures.ts';
-import { messageForCode, type Actor, type DrawBook } from './model.ts';
+import { localBusinessDate, messageForCode, type Actor, type DrawBook } from './model.ts';
 import {
-  approvalActions, approvalCommand, approvalConfirmation, approvalDialogState, approvalFieldErrors, approvalPinDrift,
+  approvalActions, approvalCommand, approvalConfirmation, approvalDialogState, approvalFieldErrors,
+  approvedBySomeoneElseMessage, deviceQueueBlockedMessage, openedDraftHeld, orderChangedMessage,
   approvalTransition, changeOrderDraftDirty, classifyApprovalRefusal, closeAgainLine,
   type ApprovalDialogState, type ApprovalEvent,
 } from './approve-change-order.ts';
@@ -26,6 +27,9 @@ const day = () => today;
 function step(state: ApprovalDialogState, event: ApprovalEvent) {
   return approvalTransition(state, event);
 }
+
+const matchingApprove = { type: 'approve' as const, today, matches: true, queueEmpty: true };
+const matchingRetry = { type: 'retry' as const, matches: true, queueEmpty: true, approved: null };
 
 test('approval dialog states keep typed values and write nothing from a stopped dialog', () => {
   const table: { name: string; run: (start: ApprovalDialogState) => void }[] = [
@@ -44,7 +48,7 @@ test('approval dialog states keep typed values and write nothing from a stopped 
         assert.equal(back.state.step, 'entry');
         assert.equal(back.state.fields.approvedOn, today);
         const again = step(back.state, { type: 'continue', today });
-        const sending = step(again.state, { type: 'approve', today });
+        const sending = step(again.state, matchingApprove);
         assert.equal(sending.send, true);
         assert.equal(sending.state.pending, true);
         assert.deepEqual(sending.state.payload, { approvedBy: name, approvedOn: today });
@@ -62,7 +66,7 @@ test('approval dialog states keep typed values and write nothing from a stopped 
       run(start) {
         const refused = step(start, { type: 'answered', message: messageForCode('approval_date_invalid') });
         assert.equal(refused.send, false);
-        const ready = step(step(start, { type: 'continue', today }).state, { type: 'approve', today });
+        const ready = step(step(start, { type: 'continue', today }).state, matchingApprove);
         const back = step(ready.state, { type: 'answered', message: messageForCode('approval_date_invalid') });
         assert.equal(back.send, false);
         assert.equal(back.state.step, 'entry');
@@ -78,7 +82,7 @@ test('approval dialog states keep typed values and write nothing from a stopped 
       name: 'stale or exists refusal',
       run(start) {
         for (const message of [messageForCode('stale_base_revision'), messageForCode('change_order_not_draft'), 'These Draws are at saved revision 4, not 3. Nothing was saved.']) {
-          const ready = step(step(start, { type: 'continue', today }).state, { type: 'approve', today });
+          const ready = step(step(start, { type: 'continue', today }).state, matchingApprove);
           const stopped = step(ready.state, { type: 'answered', message });
           assert.equal(stopped.send, false);
           assert.equal(stopped.close, false);
@@ -88,8 +92,8 @@ test('approval dialog states keep typed values and write nothing from a stopped 
           assert.deepEqual(approvalActions(stopped.state), ['Close']);
           let writes = ready.send ? 1 : 0;
           for (const event of [
-            { type: 'approve', today },
-            { type: 'retry' },
+            matchingApprove,
+            matchingRetry,
             { type: 'continue', today },
             { type: 'edit', field: 'approvedBy', value: 'Someone else' },
           ] as const) {
@@ -107,12 +111,12 @@ test('approval dialog states keep typed values and write nothing from a stopped 
     {
       name: 'no answer, Retry, Close and reopen',
       run(start) {
-        const ready = step(step(start, { type: 'continue', today }).state, { type: 'approve', today });
+        const ready = step(step(start, { type: 'continue', today }).state, matchingApprove);
         const lost = step(ready.state, { type: 'answered', message: messageForCode('server_unreachable') });
         assert.equal(lost.state.step, 'unanswered');
         assert.equal(lost.state.payload?.approvedBy, name);
         assert.deepEqual(approvalActions(lost.state), ['Cancel', 'Retry']);
-        const retry = step(lost.state, { type: 'retry' });
+        const retry = step(lost.state, matchingRetry);
         assert.equal(retry.send, true);
         assert.equal(retry.state.requestId, start.requestId);
         assert.deepEqual(retry.state.payload, ready.state.payload);
@@ -126,6 +130,71 @@ test('approval dialog states keep typed values and write nothing from a stopped 
         assert.equal(reopened.step, 'entry');
         assert.equal(reopened.payload, null);
         assert.deepEqual(approvalActions(reopened), ['Cancel', 'Continue']);
+      },
+    },
+    {
+      name: 'order unchanged submits even when the rest of the book moved',
+      run(start) {
+        const confirm = step(start, { type: 'continue', today });
+        const sending = step(confirm.state, matchingApprove);
+        assert.equal(sending.send, true);
+        assert.equal(sending.close, false);
+        assert.equal(sending.state.pending, true);
+        assert.deepEqual(approvalActions(sending.state), []);
+      },
+    },
+    {
+      name: 'order changed stops and sends nothing',
+      run(start) {
+        const confirm = step(start, { type: 'continue', today });
+        const stopped = step(confirm.state, { ...matchingApprove, matches: false });
+        assert.equal(stopped.send, false);
+        assert.equal(stopped.close, false);
+        assert.equal(stopped.state.step, 'stopped');
+        assert.equal(stopped.state.message, orderChangedMessage);
+        assert.equal(stopped.state.fields.approvedBy, name);
+        assert.deepEqual(approvalActions(stopped.state), ['Close']);
+        assert.equal(step(stopped.state, { ...matchingRetry, matches: false }).send, false);
+      },
+    },
+    {
+      name: 'a device queue that is not empty stops and sends nothing',
+      run(start) {
+        const confirm = step(start, { type: 'continue', today });
+        const stopped = step(confirm.state, { ...matchingApprove, queueEmpty: false });
+        assert.equal(stopped.send, false);
+        assert.equal(stopped.state.step, 'stopped');
+        assert.equal(stopped.state.message, deviceQueueBlockedMessage);
+        assert.deepEqual(approvalActions(stopped.state), ['Close']);
+      },
+    },
+    {
+      name: 'a lost answer then the same approval closes and sends nothing more',
+      run(start) {
+        const ready = step(step(start, { type: 'continue', today }).state, matchingApprove);
+        const lost = step(ready.state, { type: 'answered', message: messageForCode('server_unreachable') });
+        const closed = step(lost.state, { type: 'settled', matches: false, approved: { approvedBy: name, approvedOn: today } });
+        assert.equal(closed.close, true);
+        assert.equal(closed.send, false);
+        assert.equal(step(lost.state, { ...matchingRetry, matches: false, approved: { approvedBy: name, approvedOn: today } }).send, false);
+      },
+    },
+    {
+      name: 'a lost answer then someone else approved stops with only Close',
+      run(start) {
+        const ready = step(step(start, { type: 'continue', today }).state, matchingApprove);
+        const lost = step(ready.state, { type: 'answered', message: messageForCode('server_unreachable') });
+        const stopped = step(lost.state, { type: 'settled', matches: false, approved: { approvedBy: 'Someone else', approvedOn: today } });
+        assert.equal(stopped.send, false);
+        assert.equal(stopped.close, false);
+        assert.equal(stopped.state.step, 'stopped');
+        assert.equal(stopped.state.message, approvedBySomeoneElseMessage);
+        assert.deepEqual(approvalActions(stopped.state), ['Close']);
+        assert.equal(step(stopped.state, matchingRetry).send, false);
+        const changed = step(lost.state, { type: 'settled', matches: false, approved: null });
+        assert.equal(changed.send, false);
+        assert.equal(changed.state.step, 'stopped');
+        assert.deepEqual(approvalActions(changed.state), ['Close']);
       },
     },
   ];
@@ -163,18 +232,18 @@ test('unsaved pane edits hold Approve back', () => {
   assert.match(pane, /ApproveChangeOrderDialog/);
 });
 
-test('a changed book or an order already approved stops the dialog', () => {
-  const pin = {
-    changeOrderId: 'co-1', description: 'Add a side door', amountCents: 100_000, lineLabel: 'Foundation', documentSha256: 'abc',
-  };
-  assert.equal(approvalPinDrift(pin, { ...pin, status: 'draft' }), null);
-  assert.equal(approvalPinDrift(pin, { ...pin, status: 'approved' }), messageForCode('change_order_not_draft'));
-  assert.equal(approvalPinDrift(pin, { ...pin, status: 'draft', amountCents: 100_001 }), messageForCode('stale_base_revision'));
-  const start = approvalDialogState(fields, 'approve-co-1');
-  const drifted = step(start, { type: 'drift', message: messageForCode('stale_base_revision') });
-  assert.equal(drifted.send, false);
-  assert.equal(drifted.state.step, 'stopped');
-  assert.equal(step(drifted.state, { type: 'approve', today }).send, false);
+test('submit compares the opened order, not the rest of the book', () => {
+  const pin = { changeOrderId: 'co-1', description: 'Add a side door', amountCents: 100_000, lineLabel: 'Foundation' };
+  const draft = { ...pin, status: 'draft' as const, approvedBy: null, approvedOn: null };
+  assert.equal(openedDraftHeld(pin, draft), true);
+  assert.equal(openedDraftHeld(pin, { ...draft, amountCents: 100_001 }), false);
+  assert.equal(openedDraftHeld(pin, { ...draft, status: 'approved', approvedBy: name, approvedOn: today }), false);
+  const dialog = readFileSync(new URL('./ApproveChangeOrderDialog.tsx', import.meta.url), 'utf8');
+  assert.match(dialog, /approvalActions\(state\)\.map/);
+  assert.match(dialog, /\{label\}/);
+  assert.doesNotMatch(dialog, />Continue</);
+  assert.doesNotMatch(dialog, />Retry</);
+  assert.doesNotMatch(dialog, />Close</);
   assert.equal(closeAgainLine, 'Close this and open it again.');
   assert.equal(approvalConfirmation(pin.description, pin.amountCents), 'Approve Add a side door for $1,000.00?');
 });
@@ -215,7 +284,7 @@ test('a lost answer and Retry give one approval, one number, one billable line, 
   assert.equal(attached.ok, true);
   const opened = record();
   let screen: ScreenState = { book: opened.book, revision: opened.revision };
-  const dialog = step(step(approvalDialogState(fields, 'approve-co-1'), { type: 'continue', today }).state, { type: 'approve', today });
+  const dialog = step(step(approvalDialogState(fields, 'approve-co-1'), { type: 'continue', today }).state, matchingApprove);
   assert.equal(dialog.send, true);
   const command = approvalCommand('co-1', dialog.state.payload!);
   let lose = true;
@@ -235,7 +304,7 @@ test('a lost answer and Retry give one approval, one number, one billable line, 
   assert.equal(lost.code, 'server_unreachable');
   assert.equal(screen.revision, opened.revision);
   const unanswered = step(dialog.state, { type: 'answered', message: messageForCode('server_unreachable') });
-  const retry = step(unanswered.state, { type: 'retry' });
+  const retry = step(unanswered.state, matchingRetry);
   assert.equal(retry.send, true);
   assert.equal(retry.state.requestId, 'approve-co-1');
   assert.deepEqual(retry.state.payload, dialog.state.payload);
@@ -274,11 +343,51 @@ test('a lost answer and Retry give one approval, one number, one billable line, 
   assert.equal(second.code, 'change_order_not_draft');
   const stopped = step(approvalDialogState(fields, 'approve-co-2'), { type: 'answered', message: second.error ?? '' });
   assert.equal(stopped.state.step, 'entry');
-  const fromConfirm = step(step(step(approvalDialogState(fields, 'approve-co-2'), { type: 'continue', today }).state, { type: 'approve', today }).state, {
+  const fromConfirm = step(step(step(approvalDialogState(fields, 'approve-co-2'), { type: 'continue', today }).state, matchingApprove).state, {
     type: 'answered', message: messageForCode('change_order_not_draft'),
   });
   assert.equal(fromConfirm.state.step, 'stopped');
-  assert.equal(step(fromConfirm.state, { type: 'approve', today }).send, false);
+  assert.equal(step(fromConfirm.state, matchingApprove).send, false);
   assert.equal(ordersOf(record().book).filter((item) => item.number != null).length, 1);
   assert.equal(record().book.lines.filter((line) => line.changeOrderId).length, 1);
+});
+
+test('the dialog and the catalog operation answer the same name and day', (t) => {
+  const { run, record } = freshBook(t);
+  const catalogToday = localBusinessDate(clock());
+  const tomorrow = new Date(`${catalogToday}T00:00:00.000Z`);
+  tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
+  const tomorrowText = tomorrow.toISOString().slice(0, 10);
+  const add = (id: string) => {
+    const added = run('draws.add_change_order', {
+      baseRevision: record().revision, requestId: `add-${id}`,
+      changeOrder: { changeOrderId: id, description: 'Add a side door', amountCents: 100_000, attributedLineId: 'ln-foundation', costCode: 'SYN-DOOR' },
+    });
+    assert.equal(added.ok, true);
+  };
+  let request = 0;
+  const answers = (id: string, approvedBy: string, approvedOn: string) => {
+    const errors = approvalFieldErrors({ approvedBy, approvedOn }, catalogToday);
+    const dialog = errors.approvedBy || errors.approvedOn
+      ? { ok: false as const, message: errors.approvedBy ?? errors.approvedOn }
+      : { ok: true as const, approvedBy: step(step(approvalDialogState({ approvedBy, approvedOn }, id), { type: 'continue', today: catalogToday }).state, { ...matchingApprove, today: catalogToday }).state.payload?.approvedBy };
+    const catalog = run('draws.approve_change_order', {
+      baseRevision: record().revision, requestId: `approve-${id}-${request++}`,
+      changeOrderId: id, approvedBy, approvedOn,
+    });
+    const operation = catalog.ok
+      ? { ok: true as const, approvedBy: ordersOf(record().book).find((order) => order.changeOrderId === id)?.approval?.approvedBy }
+      : { ok: false as const, message: messageForCode(catalog.error.code) };
+    assert.deepEqual(dialog, operation);
+  };
+  add('co-long');
+  answers('co-long', 'S'.repeat(201), catalogToday);
+  answers('co-long', ` ${'S'.repeat(200)} `, catalogToday);
+  answers('co-long', name, tomorrowText);
+  add('co-spaces');
+  answers('co-spaces', `  ${name}  `, catalogToday);
+  add('co-200');
+  answers('co-200', 'S'.repeat(200), catalogToday);
+  add('co-today');
+  answers('co-today', name, catalogToday);
 });

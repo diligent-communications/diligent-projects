@@ -401,7 +401,7 @@ const commandInputs: Record<DrawCommandType, { properties: Record<string, FieldS
   approve_change_order: {
     properties: {
       changeOrderId: changeOrderIdField,
-      approvedBy: { type: 'string', minLength: 1, maxLength: 200, description: 'Name of the customer who approved this outside Projects.' },
+      approvedBy: { type: 'string', minLength: 1, description: 'Name of the customer who approved this outside Projects. The Draws rule refuses a blank name and a name over 200 characters before trimming.' },
       approvedOn: { type: 'string', description: 'Approval day in YYYY-MM-DD, today or earlier.' },
     },
   },

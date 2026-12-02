@@ -888,6 +888,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
                 controls={changeOrders}
                 documents={documents.current}
                 readDocument={onReadChangeOrderDocument}
+                queueBlocked={Boolean(issueDisabledReason)}
               />
             ) : null}
             {paneLine ? (
