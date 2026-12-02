@@ -18,7 +18,7 @@ import { readJobs, type JobListEntry } from '../src/jobs/list.ts';
 import type { Packet } from '../src/jobs/packet.ts';
 import { findScheduleTemplate } from '../src/schedule/templates.ts';
 import { readContractStanding, readSignedCopy } from '../src/ui/contract-transport.ts';
-import { readPreviewPacket } from '../src/ui/preview-read.ts';
+import { readPreviewPacket, readPreviewSelection } from '../src/ui/preview-read.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const jobId = 'synthetic-proposal-to-draw';
@@ -173,6 +173,17 @@ test('proposal to signed contract to Draw through the real CLI, MCP and app tran
   assert.deepEqual(proposal.ownerObligations.map(({ text }) => text), ['Provide site access.']);
   assert.doesNotMatch(JSON.stringify(proposal), /Sample/i);
 
+  ok(await mcp('schedule.start', { jobId, requestId: 'start-dated', anchorDate: '2040-06-04' }));
+  const dated = ok<{ packet: Packet; accepted: boolean; currentAcceptance: boolean }>(await cli('preview.read', { jobId }));
+  assert.deepEqual(ok(await mcp('preview.read', { jobId })), dated);
+  assert.equal(dated.accepted, false);
+  assert.equal(dated.currentAcceptance, false);
+  assert.equal(dated.packet.datedSchedule?.[0]?.tasks[0]?.start, '2040-06-04');
+  assert.deepEqual(dated.packet.schedule, proposal.schedule);
+  assert.deepEqual(await readPreviewSelection(jobId, jobRevision, appFetch, true), { packet: dated.packet, currentAcceptance: false });
+  assert.deepEqual(await readPreviewPacket(jobId, jobRevision, appFetch), proposal);
+  assert.equal(await readPreviewSelection(jobId, jobRevision, async () => { throw new TypeError('transport unavailable'); }, true), null);
+
   const originalRevision = jobRevision;
   await accept(mcp, 'accept');
   await stage('accepted');
@@ -181,6 +192,7 @@ test('proposal to signed contract to Draw through the real CLI, MCP and app tran
   assert.match(first.digest, /^[a-f0-9]{64}$/);
   assert.deepEqual(first.contract.terms, { pricing: 'fixed_price', contingencyCents: 50_000, costPlusLines: [] });
   assert.equal(first.contract.wording, 'Contract amount is $1,845.66.');
+  assert.deepEqual(first.datedSchedule, dated.packet.datedSchedule);
   assert.deepEqual(await readPreviewPacket(jobId, originalRevision, appFetch), first);
   await prepareDraw('first');
   await blockers('first', ['contract_not_signed']);
