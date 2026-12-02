@@ -25,7 +25,7 @@ import { drawJobSummary, lineFinish, wholeJobFigures } from '../src/draws/sheet-
 import { lookupBills, preflightBill, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
 import { effectiveMarkup, formatCents, groupedEstimateAmounts, maxUnlockReasonLength, projectLine, readEstimateDraft } from '../src/estimate/model.ts';
 import { buildPacket, estimatePacketDigest, groupedEstimateEntries, type Packet } from '../src/jobs/packet.ts';
-import { documentProblem } from '../src/schedule/model.ts';
+import { documentProblem, schedulePhaseTasks, scheduleTaskStatus, type IsoDate, type ScheduleTask } from '../src/schedule/model.ts';
 import {
   OperationFailure,
   historyView,
@@ -718,13 +718,15 @@ function readDatedProposalSchedule(store: JobStore, jobId: string): Packet['date
   if (documentProblem(jobId, document)) {
     throw new OperationFailure('store_damaged', 'The saved Schedule could not be read. The estimate was not accepted.', { jobId });
   }
-  const phases: NonNullable<Packet['datedSchedule']> = document.phases.map(({ phaseId, name }) => ({ phaseId, name, tasks: [] }));
-  const byId = new Map(phases.map((phase) => [phase.phaseId, phase]));
-  for (const { phaseId, taskId, name, start, finish, complete, confirmed } of document.tasks) {
-    if (start === null || finish === null) continue;
-    byId.get(phaseId)!.tasks.push({ taskId, name, start, finish, status: complete ? 'done' : confirmed ? 'confirmed' : 'tentative' });
-  }
-  const dated = phases.filter(({ tasks }) => tasks.length > 0);
+  const datedTasks = document.tasks.filter((task): task is ScheduleTask & { start: IsoDate; finish: IsoDate } =>
+    task.start !== null && task.finish !== null);
+  const dated = schedulePhaseTasks(document.phases, datedTasks).map(({ phase, tasks }) => ({
+    phaseId: phase.phaseId,
+    name: phase.name,
+    tasks: tasks.map((task) => ({
+      taskId: task.taskId, name: task.name, start: task.start, finish: task.finish, status: scheduleTaskStatus(task),
+    })),
+  }));
   return dated.length ? dated : undefined;
 }
 

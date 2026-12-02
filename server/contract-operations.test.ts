@@ -521,6 +521,22 @@ test('acceptance records the saved Schedule dates in its packet and keeps them o
   assert.deepEqual(call('preview.read', { revision: 4 }).packet, accepted);
 }));
 
+test('accepted Schedule keeps only dated tasks and omits phases left empty', () => withEstimate((_store, call) => {
+  call('schedule.start', { requestId: 'undated' });
+  call('schedule.task.start', { baseRevision: 1, requestId: 'pin-flooring', taskId: 'flooring', start: '2040-06-04' });
+  call('schedule.task.assign', { baseRevision: 2, requestId: 'assign', taskId: 'flooring', assignedContact: 'Synthetic contractor' });
+  call('schedule.task.confirmation', { baseRevision: 3, requestId: 'confirm', taskId: 'flooring', status: 'confirmed' });
+  call('schedule.task.completion', { baseRevision: 4, requestId: 'done', taskId: 'flooring', status: 'complete' });
+  call('estimate.accept', { requestId: 'accept' });
+  const frozen = (call('preview.read', { revision: 3 }) as unknown as Preview).packet;
+  assert.deepEqual(frozen.datedSchedule, [{
+    phaseId: 'finish',
+    name: 'Interior and finish',
+    tasks: [{ taskId: 'flooring', name: 'Flooring', start: '2040-06-04', finish: '2040-06-06', status: 'done' }],
+  }]);
+  assert.equal(estimatePacketDigest(frozen), frozen.digest);
+}));
+
 for (const selectedTemplate of [null, 'house-build-starter']) {
   test(`an undated saved Schedule keeps the accepted ${selectedTemplate ? 'template' : 'empty schedule'} fallback`, () => withEstimate((_store, call) => {
     if (selectedTemplate) call('proposal.set_schedule_template', { baseRevision: 3, requestId: 'template', scheduleTemplateId: selectedTemplate });
