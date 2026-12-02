@@ -270,6 +270,6 @@ test('the record signed dialog scrolls its body and keeps the actions inside the
   assert.match(shell, /width:\s*min\(480px, calc\(100vw - var\(--base-size-32\)\)\)/);
   assert.match(shell, /max-width:\s*600px/);
   assert.match(shell, /width:\s*100%/);
-  assert.match(shell, /margin-block:\s*auto calc\(var\(--status-room\)/);
+  assert.match(shell, /margin-block:\s*auto var\(--status-room\)/);
   assert.doesNotMatch(shell, /::before|content:\s*["']×|close-dialog/);
 });
