@@ -123,6 +123,7 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
             {meta ? <span className="row-narrow">{meta}</span> : null}
           </div>
         ),
+        approved: <div className="cell cell-money"><Money cents={null} /></div>,
         ...drawAmountCells(amounts.keys(), (drawId) => <Money cents={drawId === row.drawId ? charge.amountCents : null} />),
         left: <div className="cell cell-money"><Money cents={null} /></div>,
         final: <div className="cell cell-money"><Money cents={charge.amountCents} /></div>,
