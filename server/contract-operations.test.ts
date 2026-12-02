@@ -101,6 +101,9 @@ test('sample terms are marked in the working contract and cannot lock the estima
   const accepted = call('preview.read') as unknown as Preview;
   assert.equal(accepted.accepted, true);
   assert.equal(accepted.packet.contract?.wording, '');
+  assert.ok(working.packet.categories?.length);
+  assert.deepEqual(accepted.packet.categories, working.packet.categories);
+  assert.equal(accepted.packet.contractorChargeCents, working.packet.contractorChargeCents);
   assert.equal(estimatePacketDigest(accepted.packet), accepted.packet.digest);
 }));
 

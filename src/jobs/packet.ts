@@ -2,7 +2,7 @@ import type { ContractWording } from '../billing/contract-wording.ts';
 import { businessLetterhead, type BusinessLetterhead } from '../billing/model.ts';
 import { wordingField } from '../billing/wording-fields.ts';
 import { sha256Hex } from '../draws/packet.ts';
-import { estimateRows, estimateTotalLabel, formatCents, formatQuantity, groupedEstimateAmounts, projectLine, readEstimateDraft, type EstimateAmounts, type EstimateTemplate, type ProjectedLine, type StructuredEstimate } from '../estimate/model.ts';
+import { estimateRows, estimateTotalLabel, formatCents, formatQuantity, groupedEstimateAmounts, projectLine, readEstimateDraft, type EstimateAmounts, type EstimateCategory, type EstimateItem, type EstimateTemplate, type EstimateTableRow, type LineTableRow, type ProjectedLine, type StructuredEstimate } from '../estimate/model.ts';
 import { proposalContent, type ProposalCostRow, type ProposalRow } from '../estimate/proposal.ts';
 import { findScheduleTemplate, type ScheduleTemplate } from '../schedule/templates.ts';
 import { canonicalJson, type JobDocument, type JobSnapshot, type LocalRecord } from './revision.ts';
@@ -25,6 +25,16 @@ export type PacketLine = {
 
 type PacketOwnerCost = ProposalCostRow & { responsibility: 'Owner'; contractorChargeCents: 0 };
 
+type PacketScopePrice = {
+  /** Tax-inclusive subtotal of priced lines, or null when no price is available. */
+  pricedTotalCents: number | null;
+  incomplete: boolean;
+};
+
+type PacketCategory = EstimateCategory & PacketScopePrice & {
+  items: (Pick<EstimateItem, 'itemId' | 'code' | 'name'> & PacketScopePrice)[];
+};
+
 export type Packet = {
   schema: 'estimate-packet/v1' | 'estimate-packet/v2';
   digest?: string;
@@ -37,6 +47,7 @@ export type Packet = {
   tax?: { taxableCents: number; taxCents: number | null; totalWithTaxCents: number | null; partial: boolean };
   amounts?: EstimateAmounts;
   contractorChargeCents: number | null;
+  categories?: PacketCategory[];
   lines: PacketLine[];
   incomplete: { id: string; name: string; reason: string; taxable?: boolean }[];
   specifications: ProposalRow[];
@@ -51,10 +62,11 @@ export type Packet = {
   contract: { wording: string; signerName: string; signerTitle: string; terms: null } | null;
 };
 
-type InclusivePacket = Omit<Packet, 'schema' | 'taxRateBps' | 'amounts' | 'lines'> & {
+type InclusivePacket = Omit<Packet, 'schema' | 'taxRateBps' | 'amounts' | 'categories' | 'lines'> & {
   schema: 'estimate-packet/v2';
   taxRateBps: number | null;
   amounts: EstimateAmounts;
+  categories: PacketCategory[];
   lines: (PacketLine & { taxable: boolean; taxCents: number; totalCents: number })[];
 };
 
@@ -83,6 +95,39 @@ export function groupedEstimateEntries(draft: StructuredEstimate) {
 function missingPriceReason(projection: ProjectedLine) {
   if (projection.chargeStatus === 'out_of_range') return 'The amount is outside the range this estimate can store.';
   return projection.quantityStatus === 'missing' ? 'Quantity is missing.' : 'Unit cost is missing.';
+}
+
+function packetScopePrice(rows: LineTableRow[]): PacketScopePrice {
+  const { cents, incompleteCount } = estimateTotalLabel(rows);
+  return { pricedTotalCents: cents, incomplete: incompleteCount > 0 };
+}
+
+function packetCategories(draft: StructuredEstimate, rows: EstimateTableRow[]): PacketCategory[] {
+  const itemIdByLine = new Map(draft.lines.map(({ lineId, itemId }) => [lineId, itemId]));
+  const rowsByItem = new Map<string, LineTableRow[]>();
+  for (const row of rows) {
+    if (row.kind !== 'line') continue;
+    const itemId = itemIdByLine.get(row.lineId)!;
+    const itemRows = rowsByItem.get(itemId);
+    if (itemRows) itemRows.push(row);
+    else rowsByItem.set(itemId, [row]);
+  }
+  const itemsByCategory = new Map<string, EstimateItem[]>();
+  for (const item of draft.items) {
+    const items = itemsByCategory.get(item.categoryId);
+    if (items) items.push(item);
+    else itemsByCategory.set(item.categoryId, [item]);
+  }
+  return draft.categories.map(({ categoryId, code, name }) => {
+    const items = itemsByCategory.get(categoryId) ?? [];
+    return {
+      categoryId, code, name,
+      ...packetScopePrice(items.flatMap(({ itemId }) => rowsByItem.get(itemId) ?? [])),
+      items: items.map(({ itemId, code, name }) => ({
+        itemId, code, name, ...packetScopePrice(rowsByItem.get(itemId) ?? []),
+      })),
+    };
+  });
 }
 
 export function buildPacket(snapshot: JobSnapshot, revision: number, template: EstimateTemplate, context?: PacketContext): InclusivePacket {
@@ -136,7 +181,8 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
     });
   }
 
-  const { amounts } = estimateTotalLabel(estimateRows(template, draft));
+  const rows = estimateRows(template, draft);
+  const { amounts } = estimateTotalLabel(rows);
   const contractorChargeCents = amounts.totalCents;
   const proposal = proposalContent(snapshot.draft);
   let ownerPaidKnownCents = 0;
@@ -172,6 +218,7 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
     taxRateBps: draft.taxRateBps,
     amounts,
     contractorChargeCents,
+    categories: packetCategories(draft, rows),
     lines,
     incomplete,
     specifications: proposal.specifications.map((row) => ({ ...row })),

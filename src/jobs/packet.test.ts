@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { deriveDraft, freezeTemplate, reconnect, setManualCost, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
+import { deriveDraft, freezeTemplate, putItem, putLine, readEstimateDraft, reconnect, setManualCost, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
 import { proposalContent } from '../estimate/proposal.ts';
-import { buildPacket, canPinPreview, contractorChargeLabel, packetAmountLabels, pinSavedRevision } from './packet.ts';
+import { buildPacket, canPinPreview, contractorChargeLabel, estimatePacketDigest, packetAmountLabels, pinSavedRevision } from './packet.ts';
 import { canonicalJson, type LocalRecord } from './revision.ts';
 
 const template = freezeTemplate(JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate);
@@ -88,6 +88,33 @@ test('the packet charge is the sum of the ready lines', () => {
   assert.equal(packet.contractorChargeCents, packet.lines.reduce((sum, line) => sum + line.totalCents, 0));
   assert.match(packet.lines.find((line) => line.id === 'carpet')?.explanation ?? '', /lower-cost/);
   assert.deepEqual(packet.specifications, []);
+});
+
+test('packet scope keeps saved order and codes, exact grouped prices, and pending plus zero prices', () => {
+  const { snapshot } = savedRecord();
+  let draft = readEstimateDraft(snapshot.draft!);
+  draft = putItem(draft, { itemId: 'framing', name: 'Synthetic revised scope', code: '0690', grouped: true });
+  draft = putItem(draft, { itemId: 'synthetic-finish', categoryId: 'rough-carpentry', name: 'Synthetic finish', code: '0695' });
+  const fractionalLine = { itemId: 'framing', quantityThousandths: 500, unitCostCents: 1, markupBps: 0 };
+  draft = putLine(draft, { ...fractionalLine, lineId: 'materials' });
+  draft = putLine(draft, { ...fractionalLine, lineId: 'synthetic-join', name: 'Synthetic join' });
+  draft = putLine(draft, { lineId: 'synthetic-pending', itemId: 'synthetic-finish', name: 'Synthetic pending' });
+  draft = { ...draft, taxRateBps: 1000, categories: [...draft.categories].reverse(), items: [...draft.items].reverse() };
+
+  const packet = buildPacket({ ...snapshot, draft }, 4, template);
+  assert.deepEqual(packet.categories, [
+    { categoryId: 'flooring', name: 'Flooring', code: '0900', pricedTotalCents: 0, incomplete: true, items: [
+      { itemId: 'flooring-and-doors', name: 'Flooring and doors', code: '0910', pricedTotalCents: 0, incomplete: true },
+    ] },
+    { categoryId: 'rough-carpentry', name: 'Rough carpentry', code: '0600', pricedTotalCents: 1, incomplete: true, items: [
+      { itemId: 'synthetic-finish', name: 'Synthetic finish', code: '0695', pricedTotalCents: null, incomplete: true },
+      { itemId: 'framing', name: 'Synthetic revised scope', code: '0690', pricedTotalCents: 1, incomplete: false },
+    ] },
+  ]);
+  assert.equal(packet.contractorChargeCents, 1);
+  const digest = estimatePacketDigest(packet);
+  const changed = { ...packet, categories: [...packet.categories].reverse() };
+  assert.notEqual(estimatePacketDigest(changed), digest);
 });
 
 test('a ready manual charge stays in the packet when quantity is unknown', () => {
