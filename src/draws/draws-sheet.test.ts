@@ -114,13 +114,13 @@ test('Draws sizing keeps the name floor and all required columns with one or six
 
   const cases = [
     [1681, false, [613, true, 0], [385, false, 0]],
-    [1681, true, [817, true, 0], [429, true, 0]],
+    [1681, true, [813, true, 0], [425, true, 0]],
     [1361, false, [293, true, 0], [280, false, 215]],
-    [1361, true, [497, true, 0], [280, false, 11]],
+    [1361, true, [493, true, 0], [280, false, 15]],
     [1201, false, [293, false, 0], [280, false, 375]],
-    [1201, true, [337, true, 0], [280, false, 171]],
+    [1201, true, [333, true, 0], [280, false, 175]],
     [881, false, [280, false, 307], [280, false, 695]],
-    [881, true, [280, false, 103], [280, false, 491]],
+    [881, true, [280, false, 107], [280, false, 495]],
   ] as const;
   for (const [room, beside, expectedFew, expectedSix] of cases) {
     for (const [book, expected] of [[few, expectedFew], [one, expectedSix]] as const) {

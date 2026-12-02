@@ -71,9 +71,9 @@ export function drawColumns(draws: readonly Draw[], selected: Draw | null, costP
     moneyColumn('left', costPlusJob ? 'Billable' : 'Left'),
     moneyColumn('final', 'Final'),
     moneyColumn('difference', 'Difference'),
-    { key: 'done', title: 'Done', type: 'text', width: 44, sortable: false },
+    { key: 'done', title: 'Done', type: 'text', width: 48, sortable: false },
     { ...moneyColumn('suggested', 'Suggested'), coveredByHelper: true, className: 'col-rule-before' },
-    { key: 'status', title: 'Status', type: 'text', width: 104, sortable: false, coveredByHelper: true },
+    { key: 'status', title: 'Status', type: 'text', width: 100, sortable: false, coveredByHelper: true },
   ];
 }
 
