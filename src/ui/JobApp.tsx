@@ -19,7 +19,7 @@ import { useEstimateLock } from './estimate-lock-read';
 import type { PacketView } from './PacketPreview';
 import { PreviewScreen } from './PreviewScreen';
 import { jobColumns, jobNarrow, jobRows } from './jobs-list';
-import { SheetGrid } from '../grid/SheetGrid';
+import { SheetGrid, SheetJobContext } from '../grid/SheetGrid';
 import { BillingRoute } from '../billing/BillingRoute';
 import { useDocumentTitle } from './document-title';
 import { AppShell } from '../shell/AppShell';
@@ -174,15 +174,16 @@ export function JobApp() {
   return (
     <>
       {[...sessions].map(([jobId, initialRecord]) => (
-        <JobWorkspace
-          key={jobId}
-          jobId={jobId}
-          route={'jobId' in route && route.jobId === jobId ? route : null}
-          jobCount={allJobs}
-          initialRecord={initialRecord}
-          writerId={writerId}
-          reportRecord={reportRecord}
-        />
+        <SheetJobContext.Provider key={jobId} value={jobId}>
+          <JobWorkspace
+            jobId={jobId}
+            route={'jobId' in route && route.jobId === jobId ? route : null}
+            jobCount={allJobs}
+            initialRecord={initialRecord}
+            writerId={writerId}
+            reportRecord={reportRecord}
+          />
+        </SheetJobContext.Provider>
       ))}
       {route.name === 'billing' ? (
         <AppShell route={route} jobId="" stage={rootStage} jobCount={allJobs} title={null}>

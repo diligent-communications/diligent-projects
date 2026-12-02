@@ -13,18 +13,64 @@
  * - Tells the host which row has focus, and when focus leaves both the sheet and the helper pane.
  * - Remakes the grid when the screen crosses 600 px, with that width's own layout, and when the room a growing column
  *   can take changes with the window's width. The helper pane opening or closing never changes it (layout.ts).
- * - Remembers the layout on this device only (src/grid/layout.ts). Reset layout is the grid's own control.
+ * - Keeps unsaved layouts for this visit. The grid owns Reset layout; the host owns Save view.
  * - If the grid script is missing or does not mount within five seconds, the rows are a plain read-only list with
  *   one alert and Reload.
  */
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { SheetKeysContext, type SheetKeys } from './cells.tsx';
 import { moveTarget } from './keys.ts';
-import { defaultView, deviceStorage, grownColumns, layoutStore, roomForGrowth, type LayoutMode, type NarrowShape, type SheetColumn } from './layout.ts';
+import { createLayoutVisit, defaultView, deviceStorage, grownColumns, roomForGrowth, type LayoutMode, type NarrowShape, type SheetColumn } from './layout.ts';
 import { watchSheetPresentation } from './sheet-presentation.ts';
+import { removeStatusItem, setStatusItem } from '../shell/status.ts';
 
 export type { SheetColumn } from './layout.ts';
+
+export const SheetJobContext = createContext<string | null>(null);
+const layoutVisit = createLayoutVisit(deviceStorage);
+
+function watchViewControl(root: HTMLElement, view: ReturnType<typeof layoutVisit>, statusKey: string) {
+  const host = root.querySelector('[data-grid-toolbar]')!;
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'dg-mini';
+  button.textContent = 'Save view';
+  const place = () => {
+    const toolbar = host.querySelector('.dg-toolbar');
+    if (!toolbar || !view.changed()) {
+      button.remove();
+      return;
+    }
+    if (button.parentElement !== toolbar) {
+      const reset = toolbar.querySelector('[data-grid-reset-layout]');
+      if (reset) reset.after(button);
+      else toolbar.append(button);
+    }
+  };
+  button.addEventListener('click', () => {
+    const saved = view.saveView();
+    setStatusItem({
+      key: statusKey,
+      name: saved ? 'View' : 'This view',
+      short: saved ? 'saved' : 'could not be saved on this device',
+      detail: saved ? 'View saved' : 'This view could not be saved on this device',
+      state: saved ? 'saved' : 'failed',
+      tone: saved ? 'ok' : 'attention',
+    });
+    if (saved && document.activeElement === button) {
+      host.querySelector<HTMLElement>('[data-grid-reset-layout], summary')?.focus();
+    }
+    place();
+  });
+  const observer = new MutationObserver(place);
+  observer.observe(host, { childList: true, subtree: true });
+  place();
+  return () => {
+    observer.disconnect();
+    button.remove();
+  };
+}
 
 export type SheetRow = {
   key: string;
@@ -104,9 +150,10 @@ function within<T>(promise: Promise<T>, limit: number): Promise<T | 'late'> {
   return Promise.race([promise, late]).finally(() => window.clearTimeout(timer));
 }
 
-export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty, onFocusRow, onEscape }: {
-  /** The sheet's name: the grid's table and the key its layout is kept under. */
+export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, empty, onFocusRow, onEscape }: {
   table: string;
+  /** The view's name, independent of the pinned grid's table. */
+  view?: string;
   label: string;
   columns: readonly SheetColumn[];
   narrow: NarrowShape;
@@ -118,6 +165,10 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
   /** Escape in a cell with nothing to put back. */
   onEscape?: (row: string) => void;
 }) {
+  const jobId = useContext(SheetJobContext);
+  const viewName = view ?? (jobId ? `${table}:${jobId}` : table);
+  const statusKey = `sheet-view:${viewName}`;
+  useEffect(() => () => removeStatusItem(statusKey), [statusKey]);
   const rootRef = useRef<HTMLDivElement>(null);
   const gridRef = useRef<GridInstance | null>(null);
   const containers = useRef(new Map<string, HTMLElement>());
@@ -300,6 +351,7 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
     if (measuring) return undefined;
     let ended = false;
     let made: GridInstance | null = null;
+    let stopViewControl: (() => void) | undefined;
     const deadline = Date.now() + GRID_START_LIMIT;
     setState('starting');
     void (async () => {
@@ -321,6 +373,7 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
             return width === undefined ? column : { ...column, width };
           }) : config.sized;
           const defaults = defaultView(mode, width, rendered, config.narrow);
+          const visit = layoutVisit(viewName, mode, config.declared, rendered, width, config.narrow);
           made = window.DilliGrid!.create(document, {
             table,
             presentation: true,
@@ -332,13 +385,15 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
             treeColumn: config.declared.find((column) => !column.hidden)?.key ?? '\u0000',
             groups: [],
             defaultView: defaults,
-            // A grown width is never kept as the person's layout: it was only the spare room of that moment.
-            savedLayout: layoutStore(deviceStorage(), table, mode, config.declared, rendered, defaultView(mode, width, config.declared, config.narrow).columns),
+            savedLayout: visit,
             rowNoun,
             maxHeight: 'none',
           });
           mounted = (await within(made.mount(Promise.resolve()), deadline - Date.now())) === true;
-          if (mounted && !ended) lastSizing.current = { table, room: config.room, mode, declared: config.declared, sized: rendered };
+          if (mounted && !ended) {
+            lastSizing.current = { table, room: config.room, mode, declared: config.declared, sized: rendered };
+            if (mode === 'wide') stopViewControl = watchViewControl(rootRef.current, visit, statusKey);
+          }
         }
       } catch {
         mounted = false;
@@ -361,6 +416,7 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
     })();
     return () => {
       ended = true;
+      stopViewControl?.();
       gridRef.current = null;
       // A remake (the 600 px crossing) takes every box out of the page; the next draw puts them back, with focus.
       redrawing.current = true;
@@ -376,7 +432,7 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
     };
     // `columns`, their grown widths and `narrow` are read through `shape`; a new array with the same columns does not
     // remake the grid.
-  }, [mode, table, shape, rowNoun, empty, measuring]);
+  }, [mode, table, viewName, statusKey, shape, rowNoun, empty, measuring]);
 
   // Hand the grid its rows when the rows, their order or classes change, or a value a column sorts by. Everything
   // else a cell shows changes through React alone.

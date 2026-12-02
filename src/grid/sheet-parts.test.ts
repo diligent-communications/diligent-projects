@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { defaultView, layoutKey, layoutStore, type SheetColumn } from './layout.ts';
+import { createLayoutVisit, defaultView, viewKey, type SheetColumn } from './layout.ts';
 import { openRowsStore } from './open-rows.ts';
 import { rowToggleKey } from './row-toggle-keys.ts';
 
@@ -24,42 +24,63 @@ const narrow = { main: 'label', side: 'total', sideWidth: 144 };
 
 test('new columns use the nearest kept predecessor, preserve the kept layout, and prune retired columns on save', () => {
   const storage = memoryStorage();
-  const key = layoutKey('fixture', 'wide');
+  const key = viewKey('fixture');
   storage.setItem(key, JSON.stringify({ columns: [
     { key: 'total', width: 190 }, { key: 'retired', width: 100 }, { key: 'draw-1', width: 160 },
   ] }));
-  const defaults = defaultView('wide', 1200, columns, narrow).columns;
-  const store = layoutStore(storage, 'fixture', 'wide', columns, columns, defaults);
+  const open = createLayoutVisit(() => storage);
+  const store = open('fixture', 'wide', columns, columns, 1200, narrow);
   const expected = [
     { key: 'label', width: 220 }, { key: 'total', width: 190 }, { key: 'draw-1', width: 160 },
     { key: 'draw-2', width: 135 }, { key: 'draw-3', width: 145, hidden: true },
   ];
   assert.deepEqual(store.load()?.columns, expected);
-  store.save({ columns: [...expected, { key: 'retired', width: 100 }] });
-  assert.deepEqual(JSON.parse(storage.getItem(key)!).columns, expected);
+  const changed = [{ key: 'label', width: 243 }, ...expected.slice(1), { key: 'retired', width: 100 }];
+  store.save({ columns: changed });
+  assert.equal(store.saveView(), true);
+  assert.deepEqual(JSON.parse(storage.getItem(key)!).columns, changed.slice(0, -1));
+  const nextColumns = columns.filter(({ key }) => key !== 'draw-2').map((column) => ({ ...column }));
+  nextColumns.splice(2, 0, { key: 'draw-4', title: 'Draw 4', type: 'cents', width: 130 });
+  assert.deepEqual(open('fixture', 'wide', nextColumns, nextColumns, 1200, narrow).load()?.columns, [
+    ...changed.slice(0, 3), { key: 'draw-4', width: 130 }, changed[4],
+  ]);
 });
 
 test('a column declared hidden is available in the standard view and stays hidden until shown', () => {
   const storage = memoryStorage();
   const defaults = defaultView('wide', 1200, columns, narrow).columns;
   assert.deepEqual(defaults.find(({ key }) => key === 'draw-3'), { key: 'draw-3', width: 145, hidden: true });
-  const store = layoutStore(storage, 'fixture', 'wide', columns, columns, defaults);
-  store.save({ columns: [{ key: 'label', width: 230 }] });
+  storage.setItem(viewKey('fixture'), JSON.stringify({ columns: [{ key: 'label', width: 230 }] }));
+  const store = createLayoutVisit(() => storage)('fixture', 'wide', columns, columns, 1200, narrow);
   assert.equal(store.load()?.columns.find(({ key }) => key === 'draw-3')?.hidden, true);
   store.save({ columns: defaults.map((column) => column.key === 'draw-3' ? { key: 'draw-3', width: 145 } : column) });
   assert.deepEqual(store.load()?.columns.find(({ key }) => key === 'draw-3'), { key: 'draw-3', width: 145 });
 });
 
-test('a saved phone layout keeps its hidden columns and shows a new declaration at its declared width', () => {
+test('a phone never reads or writes layouts and only shows extra columns chosen for the visit', () => {
+  const oldKey = 'projects.sheet-layout.v1:fixture:narrow';
   const storage = memoryStorage();
   const defaults = defaultView('narrow', 360, columns, narrow).columns;
   assert.deepEqual(defaults.map(({ key }) => key), ['label', 'total']);
-  const store = layoutStore(storage, 'fixture', 'narrow', columns, columns, defaults);
-  store.save({ columns: [{ key: 'label' }, { key: 'total' }, { key: 'draw-1', hidden: true }] });
-  assert.deepEqual(store.load()?.columns, [
-    { key: 'label' }, { key: 'total' }, { key: 'draw-1', hidden: true },
-    { key: 'draw-2', width: 135 }, { key: 'draw-3', width: 145, hidden: true },
-  ]);
+  for (const old of [null, JSON.stringify({ columns: [{ key: 'draw-3' }] })]) {
+    if (old) storage.setItem(oldKey, old);
+    let accesses = 0;
+    const visit = createLayoutVisit(() => { accesses++; return storage; });
+    const open = (shape = narrow) => visit('fixture', 'narrow', columns, columns, 360, shape);
+    assert.equal(open().load(), null);
+    const store = open();
+    const shown = [...defaults, { key: 'draw-1', width: 190 }];
+    store.save({ columns: shown });
+    assert.equal(store.changed(), false);
+    assert.equal(store.saveView(), false);
+    assert.deepEqual(open().load()?.columns, shown);
+    assert.deepEqual(open({ ...narrow, side: 'draw-2' }).load()?.columns, [
+      defaults[0], { key: 'draw-2', width: narrow.sideWidth }, shown[2],
+    ]);
+    assert.equal(accesses, 0);
+    assert.equal(storage.getItem(oldKey), old);
+    assert.equal(storage.getItem(viewKey('fixture')), null);
+  }
 });
 
 test('open rows round trip by sheet, pruning keys that no longer exist', () => {
