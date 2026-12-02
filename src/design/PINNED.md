@@ -19,3 +19,5 @@ The Projects and Comms shell design approved on December 1, 2026 defines these c
 | File | Source | Bytes | SHA-256 |
 | --- | --- | --- | --- |
 | `shell.css` | Approved shell design, sections 7.1 and 7.8 | 138 | `74b5d1916b67a38e83f67801cde87a1d05ddeb82f0b60a71f18a8bb5f0179cf2` |
+
+Projects holds the shared theme files. See [SHARED.md](../theme/SHARED.md) for the schema and their hashes.
