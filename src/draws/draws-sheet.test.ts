@@ -122,16 +122,16 @@ test('a saved view places a new draft after the existing Draw columns at 98 px',
     setItem: (key, value) => void storage.set(key, value),
     removeItem: (key) => void storage.delete(key),
   }));
-  const original = visit()('draws:test-job', 'wide', fixedColumns, fixedColumns, 1040, drawNarrow('d2'));
+  const original = visit()('draws:test-job', 'wide', fixedColumns, 1040, drawNarrow('d2'));
   original.save({ columns: fixedColumns.map((column) => column.key === 'draw:d2' ? { ...column, width: 112 } : column) });
   assert.equal(original.saveView(), true);
   const book = createDraft({ ...syntheticDrawBook(), draws: twoDrafts }, 'd3');
   const nextColumns = drawColumns(book.draws, book.draws[2]!, false);
-  const next = visit()('draws:test-job', 'wide', nextColumns, nextColumns, 1040, drawNarrow('d3')).load();
+  const next = visit()('draws:test-job', 'wide', nextColumns, 1040, drawNarrow('d3')).load();
   assert.deepEqual(next?.columns.slice(2, 5), [
     { key: 'draw:d1', width: 98 }, { key: 'draw:d2', width: 112 }, { key: 'draw:d3', width: 98 },
   ]);
-  const phone = visit()('draws:test-job', 'narrow', nextColumns, nextColumns, 360, drawNarrow('d3'));
+  const phone = visit()('draws:test-job', 'narrow', nextColumns, 360, drawNarrow('d3'));
   assert.equal(phone.load(), null);
 });
 
