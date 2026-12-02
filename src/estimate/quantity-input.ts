@@ -181,6 +181,7 @@ export function reconcileManualCostField(field: ManualCostField | undefined, bas
 export type PendingEstimateEdits = {
   quantityFields: Record<string, QuantityField>;
   manualCostFields: Record<string, ManualCostField>;
+  sheetFields?: Record<string, { text: string; error?: string }>;
 };
 
 export const noPendingEstimateEdits: PendingEstimateEdits = { quantityFields: {}, manualCostFields: {} };
@@ -198,6 +199,7 @@ export function visiblePendingEdits(edits: PendingEstimateEdits, template: Estim
 
 /** True while a typed quantity or manual cost is not in the draft. It blocks a preview and warns on unload on every screen. */
 export function pendingEditsBlockPreview(edits: PendingEstimateEdits, template: EstimateTemplate, draft: EstimateDraft): boolean {
+  if (edits.sheetFields && Object.keys(edits.sheetFields).length) return true;
   const visible = visiblePendingEdits(edits, template, draft);
   if (quantityEditsBlockPreview(Object.values(visible.quantityFields))) return true;
   return Object.values(visible.manualCostFields).some((field) => manualCostTextUnapplied(field.text, field.baseline));
@@ -227,7 +229,7 @@ export function prunePendingEdits(edits: PendingEstimateEdits, template: Estimat
     if (baselines.has(lineId) && baselines.get(lineId) === field.baseline) manualCostFields[lineId] = field;
     else changed = true;
   }
-  return changed ? { quantityFields, manualCostFields } : edits;
+  return changed ? { ...edits, quantityFields, manualCostFields } : edits;
 }
 
 /** Remove the named lines' pending text, once it is saved, applied or reconnected. */

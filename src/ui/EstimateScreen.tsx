@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { starterTemplate as template } from '../estimate/templates';
 import {
   calculationText,
@@ -7,20 +7,19 @@ import {
   formatCents,
   formatMarkup,
   formatQuantity,
-  maxEstimateLineNameLength,
   manualCostBaseline,
   manualCostTextUnapplied,
   parseManualCostCents,
   readEstimateDraft,
   reconnect,
-  renameEstimateLine,
   setManualCost,
   setQuantityThousandths,
   type EstimateDraft,
   type LineTableRow,
 } from '../estimate/model';
 import { commitQuantityText, pendingQuantityCommits, quantityEditUnresolved, quantityFieldAfterTyping, reconcileManualCostField, reconcileQuantityField, refusedQuantityField, savePendingQuantities, visiblePendingEdits, withoutPendingLines, type PendingQuantitySave, type ManualCostField, type PendingEstimateEdits, type QuantityField } from '../estimate/quantity-input';
-import { CellInput, CellMessage } from '../grid/cells';
+import { applyEstimateEdit, estimateEditMessage, parseEstimatePercent, parseEstimateUnitCost, siblingPosition, type EstimateEdit } from '../estimate/estimate-input';
+import { CellInput, CellMessage, RowEndButton } from '../grid/cells';
 import { openRowsStore } from '../grid/open-rows';
 import { RowToggle } from '../grid/RowToggle';
 import { SheetGrid, useNarrowScreen, type SheetRow } from '../grid/SheetGrid';
@@ -29,7 +28,7 @@ import { removeStatusItem, setStatusItem } from '../shell/status';
 import { maxProposalTextLength, proposalContent, ProposalInputError, setProposalPlans, setProposalScheduleTemplate } from '../estimate/proposal';
 import { findScheduleTemplate, scheduleTemplates } from '../schedule/templates';
 import type { JobDocument } from '../jobs/revision';
-import { editProposalRow, estimateColumns, estimateNarrow, estimatePhoneColumns, estimatePhoneValue, estimateSheetRows, keepPendingItems, lineIdOfKey, lineKey, type ProposalField, type ProposalSheetRow } from './estimate-sheet';
+import { editProposalRow, estimateAddKey, estimateColumns, estimateNarrow, estimatePhoneColumns, estimatePhoneValue, estimateSheetRows, keepPendingItems, lineIdOfKey, lineKey, type EstimateSheetRow, type ProposalField, type ProposalSheetRow } from './estimate-sheet';
 import { ProposalPane, ProposalPlans } from './ProposalPane';
 
 function money(cents: number | null, status?: string) {
@@ -42,6 +41,52 @@ function money(cents: number | null, status?: string) {
 function HelperWord({ overridden, manualLabel = 'Manual cost' }: { overridden: boolean; manualLabel?: string }) {
   return overridden ? <span className="status-word tone-red">{manualLabel}</span> : <span className="helper-word">Calculated</span>;
 }
+
+export function EstimateHeaderFacts({ draft, locked, onChange }: {
+  draft: EstimateDraft;
+  locked: boolean;
+  onChange: (recipe: (draft: EstimateDraft) => EstimateDraft) => void;
+}) {
+  const { defaultMarkupBps, items } = readEstimateDraft(draft);
+  const [text, setText] = useState<string | null>(null);
+  const [error, setError] = useState('');
+  const toggle = useRef<HTMLButtonElement>(null);
+  const label = `Markup ${new Intl.NumberFormat('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 2 }).format(defaultMarkupBps / 100)}%`;
+  function close() {
+    setText(null);
+    setError('');
+    requestAnimationFrame(() => toggle.current?.focus());
+  }
+  function save() {
+    if (text === null) return;
+    try {
+      const value = parseEstimatePercent(text);
+      if (value === null) throw new EstimateInputError('Enter a default markup, including 0.');
+      if (value !== defaultMarkupBps) onChange((current) => applyEstimateEdit(current, { kind: 'defaultMarkup', value }));
+      close();
+    } catch (error) {
+      setError(estimateEditMessage(error));
+    }
+  }
+  return <>
+    {locked ? <span>{label}</span> : <span className="estimate-markup-fact">
+      <button type="button" ref={toggle} className="button button-plain" hidden={text !== null}
+        onClick={(event) => { event.stopPropagation(); setText(String(defaultMarkupBps / 100)); }}>{label}</button>
+      {text !== null ? <form onSubmit={(event) => { event.preventDefault(); save(); }} onClick={(event) => event.stopPropagation()}>
+        <input aria-label="Default markup" inputMode="decimal" aria-invalid={Boolean(error)} value={text} autoFocus
+          onFocus={(event) => event.currentTarget.select()} onChange={(event) => { setText(event.target.value); setError(''); }}
+          onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); close(); } }} />
+        <button type="submit" className="button button-plain">Save</button>
+        {error ? <CellMessage onRevert={close}>{error}</CellMessage> : null}
+      </form> : null}
+    </span>}
+    <span>{items.length} {items.length === 1 ? 'item' : 'items'}</span>
+  </>;
+}
+
+type EditableRow = Extract<EstimateSheetRow, { kind: 'category' | 'item' | 'line' }>;
+type EditColumn = 'code' | 'item' | 'unit' | 'unitCost' | 'markup';
+type AddRow = Extract<EstimateSheetRow, { kind: 'add' }>;
 
 export function EstimateScreen({
   draft,
@@ -65,6 +110,11 @@ export function EstimateScreen({
   const [openedId, setOpenedId] = useState<string | null>(null);
   // Escape closed the pane on this line; it opens again when another line takes focus.
   const [dismissedId, setDismissedId] = useState<string | null>(null);
+  const [addPicker, setAddPicker] = useState(false);
+  const [categoryEditor, setCategoryEditor] = useState<string | null>(null);
+  const [menu, setMenu] = useState<{ key: string; place: 'sheet' | 'pane'; step: 'actions' | 'destination' | 'remove'; error?: string } | null>(null);
+  const [focusRequest, setFocusRequest] = useState<{ key: string; column?: string; scroll?: boolean; pane?: boolean } | null>(null);
+  const screen = useRef<HTMLElement>(null);
   const [proposalFields, setProposalFields] = useState<Record<string, ProposalField>>({});
   // Why a manual cost was refused, per line, against the manual cost and link it was refused over. It stays on the
   // line's row whichever line the pane is on, until that line's manual cost or link changes.
@@ -86,6 +136,38 @@ export function EstimateScreen({
   onChangeRef.current = onChange;
   const onPendingChangeRef = useRef(onPendingChange);
   onPendingChangeRef.current = onPendingChange;
+
+  useEffect(() => {
+    const host = screen.current;
+    if (!host || !focusRequest) return;
+    const { key, column, scroll, pane } = focusRequest;
+    const row = `.cell-slot[data-row="${CSS.escape(key)}"]`;
+    const root = pane ? host.closest('.app-shell') ?? host : host;
+    const selector = pane ? '.helper-pane [data-estimate-pane-quantity] input'
+      : column ? `${row}[data-column="${column}"] input`
+        : `${row} button[data-estimate-row-focus], ${row}[data-column="item"] .estimate-edit-field input`;
+    function focus() {
+      const input = root.querySelector<HTMLElement>(selector);
+      if (!input?.getClientRects().length) return false;
+      input.focus({ preventScroll: true });
+      if (scroll) input.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      setFocusRequest(null);
+      return true;
+    }
+    let frame = 0;
+    const afterDraw = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        if (focus()) observer.disconnect();
+      });
+    };
+    const observer = new MutationObserver(afterDraw);
+    observer.observe(root, { childList: true, subtree: true, attributes: pane });
+    afterDraw();
+    const deadline = window.setTimeout(() => { observer.disconnect(); setFocusRequest(null); }, 1500);
+    return () => { observer.disconnect(); cancelAnimationFrame(frame); window.clearTimeout(deadline); };
+  }, [focusRequest]);
 
   // A valid typed quantity is saved when the user leaves without Enter or blur: pagehide, a hidden tab, Back or another screen.
   useEffect(() => {
@@ -198,6 +280,298 @@ export function EstimateScreen({
 
   const proposal = proposalContent(draft);
   const sheet = useMemo(() => estimateSheetRows(rows, structured, { open: expandedItems, locked: amountLocked }), [rows, structured, expandedItems, amountLocked]);
+
+  function saveEdit(edit: EstimateEdit) {
+    onChange((current) => applyEstimateEdit(current, edit));
+  }
+
+  function setField(key: string, data?: { text: string; error?: string }) {
+    onPendingChange((current) => ({
+      ...current,
+      sheetFields: data ? { ...current.sheetFields, [key]: data } : withoutPendingLines(current.sheetFields ?? {}, [key]),
+    }));
+  }
+
+  function fieldEdit(row: EditableRow, column: EditColumn, text: string): EstimateEdit {
+    if (row.kind === 'category') return column === 'code'
+      ? { kind: 'putCategory', entry: { categoryId: row.categoryId, code: text } }
+      : { kind: 'renameCategory', id: row.categoryId, name: text };
+    if (row.kind === 'item') return column === 'code'
+      ? { kind: 'putItem', entry: { itemId: row.itemId, code: text } }
+      : { kind: 'renameItem', id: row.itemId, name: text };
+    const { lineId } = row.line;
+    if (column === 'item') return { kind: 'renameLine', id: lineId, name: text };
+    const field = column === 'unit' ? { unit: text }
+      : column === 'unitCost' ? { unitCostCents: parseEstimateUnitCost(text) }
+        : { markupBps: parseEstimatePercent(text) };
+    return { kind: 'putLine', entry: { lineId, ...field } };
+  }
+
+  const fieldKey = (row: string, column: string) => `${row}#${column}`;
+  function fieldMessage(row: string, column: string) {
+    const key = fieldKey(row, column);
+    const error = pending.sheetFields?.[key]?.error;
+    return error ? <CellMessage key={key} onRevert={() => setField(key)}>{error}</CellMessage> : null;
+  }
+
+  function editField(row: EditableRow, column: EditColumn, label: string, saved: string, fallback?: string) {
+    const key = fieldKey(row.key, column);
+    const field = pending.sheetFields?.[key];
+    const decimal = column === 'unitCost' || column === 'markup';
+    return <span className="estimate-edit-field">
+      <CellInput row={row.key} column={column} label={label} text={field?.text ?? saved} saved={saved}
+        inputMode={decimal ? 'decimal' : 'text'} state={field?.error ? 'refused' : field ? 'pending' : 'saved'}
+        onText={(text) => setField(key, text === saved ? undefined : { text })}
+        onCommit={(text) => {
+          if (text === saved) return;
+          try {
+            saveEdit(fieldEdit(row, column, text));
+            setField(key);
+          } catch (error) {
+            setField(key, { text, error: estimateEditMessage(error) });
+            return false;
+          }
+        }}
+        onRevert={() => setField(key)} />
+      {fallback && !(field?.text ?? saved) ? <span className="estimate-muted-value" aria-hidden="true">{fallback}</span> : null}
+    </span>;
+  }
+
+  function quantityInput(row: Extract<EditableRow, { kind: 'line' }>) {
+    const { line } = row;
+    const field = visibleQuantities[line.lineId] ?? reconcileQuantityField(undefined, line.projection.quantityThousandths);
+    return <CellInput row={row.key} column="quantity" label={`${line.name} quantity`} inputMode="decimal"
+      text={field.text} saved={formatQuantity(line.projection.quantityThousandths)}
+      state={field.error ? 'refused' : quantityEditUnresolved(field) ? 'pending' : 'saved'}
+      onText={(text) => changeQuantity(line.lineId, text)} onCommit={(text) => commitQuantity(line.lineId, text)}
+      onRevert={() => revertQuantity(line.lineId)} />;
+  }
+
+  function openItem(itemId: string, expanded: boolean) {
+    const next = new Set(expandedItems);
+    if (expanded) next.add(itemId);
+    else next.delete(itemId);
+    setExpandedItems(next);
+  }
+
+  function addEntry(row: AddRow) {
+    const nameKey = fieldKey(row.key, 'item');
+    const codeKey = fieldKey(row.key, 'code');
+    const name = pending.sheetFields?.[nameKey]?.text ?? '';
+    if (!name.trim()) return;
+    const code = pending.sheetFields?.[codeKey]?.text ?? '';
+    const id = crypto.randomUUID();
+    try {
+      if (row.entry === 'category') {
+        saveEdit({ kind: 'putCategory', entry: { categoryId: id, name, code } });
+        setFocusRequest({ key: estimateAddKey('item', id), column: 'item', scroll: true });
+      } else if (row.entry === 'item') {
+        saveEdit({ kind: 'putItem', entry: { itemId: id, categoryId: row.parentId!, name } });
+        const next = new Set(expandedItems).add(id);
+        setOpenItems(next);
+        openStore.save(next, new Set(itemIds).add(id));
+        setFocusRequest({ key: estimateAddKey('line', id), column: 'item', scroll: true });
+      } else {
+        saveEdit({ kind: 'putLine', entry: { lineId: id, itemId: row.parentId!, name } });
+        if (narrow) {
+          setOpenedId(id);
+          setDismissedId(null);
+          setFocusRequest({ key: lineKey(id), pane: true });
+        } else setFocusRequest({ key: lineKey(id), column: 'quantity', scroll: true });
+      }
+      setField(nameKey);
+      setField(codeKey);
+    } catch (error) {
+      setField(nameKey, { text: name, error: estimateEditMessage(error) });
+    }
+  }
+
+  function addRow(row: AddRow): SheetRow {
+    const label = `New ${row.entry}`;
+    function box(column: 'item' | 'code') {
+      const key = fieldKey(row.key, column);
+      const field = pending.sheetFields?.[key];
+      const title = column === 'code' ? 'New category code' : label;
+      return <input className="form-input" data-cell-input="" aria-label={title} placeholder={column === 'code' ? 'Code' : label}
+        value={field?.text ?? ''} aria-invalid={Boolean(field?.error)}
+        onChange={(event) => setField(key, event.target.value ? { text: event.target.value } : undefined)}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' && !event.repeat) { event.preventDefault(); addEntry(row); }
+          if (event.key === 'Escape') { event.preventDefault(); setField(key); }
+        }} />;
+    }
+    return {
+      key: row.key, className: `${row.className}${narrow ? ' row-item' : ''}${pending.sheetFields?.[fieldKey(row.key, 'item')]?.error ? ' has-cell-message' : ''}`,
+      values: {}, editable: narrow || row.entry !== 'category' ? ['item'] : ['code', 'item'],
+      cells: {
+        code: !narrow && row.entry === 'category' ? <div className="cell">{box('code')}</div> : undefined,
+        item: <div className="cell cell-main estimate-add-fields">
+          {narrow && row.entry === 'category' ? box('code') : null}
+          {box('item')}
+          {fieldMessage(row.key, 'item')}
+        </div>,
+        [narrow ? estimateNarrow.side : 'helper']: narrow
+          ? <div className="cell cell-side"><button type="button" className="button" onClick={() => addEntry(row)}>Add {row.entry}</button></div>
+          : undefined,
+      },
+      fallback: label,
+    };
+  }
+
+  function siblingKeys(row: EditableRow) {
+    if (row.kind === 'category') return structured.categories.map(({ categoryId }) => ({ id: categoryId, key: `band:${categoryId}` }));
+    if (row.kind === 'item') {
+      return structured.items.filter(({ categoryId }) => categoryId === row.categoryId).map(({ itemId }) => ({ id: itemId, key: `item:${itemId}` }));
+    }
+    return structured.lines.filter(({ itemId }) => itemId === row.itemId).map(({ lineId }) => ({ id: lineId, key: lineKey(lineId) }));
+  }
+
+  function rowId(row: EditableRow) {
+    return row.kind === 'category' ? row.categoryId : row.kind === 'item' ? row.itemId : row.line.lineId;
+  }
+
+  function parentRowKey(row: EditableRow) {
+    return row.kind === 'line' ? `item:${row.itemId}` : row.kind === 'item' ? `band:${row.categoryId}` : estimateAddKey('category');
+  }
+
+  function relativePosition(row: EditableRow, direction: -1 | 1) {
+    return siblingPosition(siblingKeys(row).map(({ id }) => id), rowId(row), direction);
+  }
+
+  function moveRow(row: EditableRow, before: string | null, parent?: string) {
+    const id = rowId(row);
+    try {
+      if (row.kind === 'category') saveEdit({ kind: 'moveCategory', id, before });
+      else if (row.kind === 'item') saveEdit({ kind: 'moveItem', id, before, parent });
+      else {
+        saveEdit({ kind: 'moveLine', id, before, parent });
+        if (parent) openItem(parent, true);
+      }
+      setMenu(null);
+      if (narrow) setOpenedId(null);
+      setFocusRequest({ key: row.key });
+    } catch (error) {
+      setMenu((current) => ({ key: row.key, place: current?.place ?? 'sheet', step: current?.step ?? 'actions', error: estimateEditMessage(error) }));
+    }
+  }
+
+  function removeRow(row: EditableRow) {
+    const siblings = siblingKeys(row);
+    const index = siblings.findIndex(({ key }) => key === row.key);
+    const key = siblings[index + 1]?.key ?? siblings[index - 1]?.key ?? parentRowKey(row);
+    try {
+      const id = rowId(row);
+      const removed = new Set([row.key]);
+      if (row.kind === 'category') {
+        saveEdit({ kind: 'removeCategory', id });
+        removed.add(estimateAddKey('item', id));
+      } else if (row.kind === 'item') {
+        for (const { lineId, itemId } of structured.lines) if (itemId === id) removed.add(lineKey(lineId));
+        removed.add(estimateAddKey('line', id));
+        saveEdit({ kind: 'removeItem', id });
+      } else saveEdit({ kind: 'removeLine', id });
+      onPendingChange((current) => ({
+        ...current,
+        sheetFields: withoutPendingLines(current.sheetFields ?? {},
+          Object.keys(current.sheetFields ?? {}).filter((field) => removed.has(field.split('#')[0]!))),
+      }));
+      setMenu(null);
+      setOpenedId(null);
+      setFocusRequest(key.startsWith('add:') ? { key, column: 'item' } : { key });
+    } catch (error) {
+      setMenu((current) => ({ key: row.key, place: current?.place ?? 'sheet', step: 'remove', error: estimateEditMessage(error) }));
+    }
+  }
+
+  function rowName(row: EditableRow) {
+    return row.kind === 'line' ? row.line.name : row.name;
+  }
+
+  function rowActions(row: EditableRow, place: 'sheet' | 'pane') {
+    if (amountLocked || menu?.key !== row.key || menu.place !== place) return null;
+    const up = relativePosition(row, -1);
+    const down = relativePosition(row, 1);
+    const removable = row.kind !== 'category' || row.empty;
+    const destinations = row.kind === 'category' ? structured.categories
+      .filter(({ categoryId }) => categoryId !== row.categoryId)
+      .map(({ categoryId, name }) => ({ id: categoryId, name: `Before ${name}` }))
+      : row.kind === 'item' ? structured.categories.filter(({ categoryId }) => categoryId !== row.categoryId)
+        .map(({ categoryId, name }) => ({ id: categoryId, name }))
+        : structured.items.filter(({ itemId }) => itemId !== row.itemId)
+          .map(({ itemId, name, code }) => ({ id: itemId, name: code ? `${code} — ${name}` : name }));
+    const name = rowName(row);
+    const button = (label: string, action: () => void, disabled = false) =>
+      <button type="button" className="button" onClick={action} disabled={disabled}>{label}</button>;
+    return <div className="estimate-row-actions inline-confirm" role="group" aria-label={menu.step === 'remove' ? `Remove ${name}?` : `${name} row actions`}
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        setMenu(null);
+        setFocusRequest({ key: row.key });
+      }}>
+      {menu.step === 'remove' ? <>
+        <span>{row.kind === 'item' ? `Remove ${name} and its ${row.lineCount} ${row.lineCount === 1 ? 'line' : 'lines'}?` : `Remove ${name}?`}</span>
+        {button('Remove', () => removeRow(row))}
+        {button('Cancel', () => setMenu({ ...menu, step: 'actions' }))}
+      </> : menu.step === 'destination' ? <>
+        {destinations.map(({ id, name }) => <button key={id} type="button" className="button" onClick={() =>
+          row.kind === 'category' ? moveRow(row, id) : moveRow(row, null, id)}>{name}</button>)}
+        {row.kind === 'category' ? button('End', () => moveRow(row, null), down === undefined) : null}
+        {button('Back', () => setMenu({ ...menu, step: 'actions' }))}
+      </> : <>
+        {button('Move up', () => { if (up !== undefined) moveRow(row, up); }, up === undefined)}
+        {button('Move down', () => { if (down !== undefined) moveRow(row, down); }, down === undefined)}
+        {button('Move to…', () => setMenu({ ...menu, step: 'destination' }), !destinations.length)}
+        {removable ? button('Remove…', () => setMenu({ ...menu, step: 'remove' })) : null}
+      </>}
+      {menu.error ? <span className="field-error" role="alert">{menu.error}</span> : null}
+    </div>;
+  }
+
+  function menuButton(row: EditableRow, place: 'sheet' | 'pane') {
+    if (amountLocked) return null;
+    const active = menu?.key === row.key && menu.place === place;
+    const onClick = () => {
+      setMenu(active ? null : { key: row.key, place, step: 'actions' });
+      if (!active) requestAnimationFrame(() => {
+        const root = place === 'sheet' ? screen.current : document.querySelector('.helper-pane');
+        root?.querySelector<HTMLButtonElement>('.estimate-row-actions button:not([disabled])')?.focus({ preventScroll: true });
+      });
+    };
+    return place === 'sheet' ? <RowEndButton row={row.key} className="button button-plain estimate-row-menu"
+      aria-label={`${rowName(row)} row menu`} aria-expanded={active} onClick={onClick}>⋯</RowEndButton>
+      : <button type="button" className="button" aria-expanded={active} onClick={onClick}>Move or remove</button>;
+  }
+
+  function openPane(row: EditableRow) {
+    const id = row.kind === 'line' ? row.line.lineId : row.key;
+    setFocusedId(id);
+    setOpenedId(id);
+    setDismissedId(null);
+  }
+
+  function addLineFor(itemId: string) {
+    openItem(itemId, true);
+    if (narrow) setOpenedId(null);
+    setFocusRequest({ key: estimateAddKey('line', itemId), column: 'item', scroll: true });
+  }
+
+  function addItemIn(categoryId: string) {
+    setAddPicker(false);
+    if (narrow) setOpenedId(null);
+    setFocusRequest({ key: estimateAddKey('item', categoryId), column: 'item', scroll: true });
+  }
+
+  function moveByKey(event: KeyboardEvent<HTMLElement>) {
+    if (amountLocked || !event.altKey || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return;
+    const key = (event.target as HTMLElement).closest<HTMLElement>('.cell-slot')?.dataset.row;
+    const row = sheet.find((entry) => entry.key === key);
+    if (row?.kind !== 'item' && row?.kind !== 'line') return;
+    event.preventDefault();
+    event.stopPropagation();
+    const before = relativePosition(row, event.key === 'ArrowUp' ? -1 : 1);
+    if (before !== undefined) moveRow(row, before);
+  }
 
   function setExpandedItems(requested: ReadonlySet<string>) {
     const next = keepPendingItems(structured, requested, visibleQuantities);
@@ -325,6 +699,40 @@ export function EstimateScreen({
   const sheetRows: SheetRow[] = sheet.map((row) => {
     const sideValue = estimatePhoneValue(row);
     const totalColumn = narrow && sideValue === 'charge' ? estimateNarrow.side : 'charge';
+    if (row.kind === 'add') return addRow(row);
+    if (row.kind === 'category') {
+      const editing = !narrow && categoryEditor === row.key;
+      const title = row.code ? `${row.code} — ${row.name}` : row.name;
+      const errors = fieldMessage(row.key, 'code') || fieldMessage(row.key, 'item');
+      const menuOpen = menu?.key === row.key && menu.place === 'sheet';
+      return {
+        key: row.key, values: {}, rowEnd: !amountLocked && !narrow ? 'helper' : undefined,
+        className: `${row.className} estimate-category${errors || menuOpen ? ' has-cell-message' : ''}`,
+        editable: editing ? amountLocked ? ['item'] : ['code', 'item'] : [],
+        cells: {
+          [titleColumn]: editing ? <div className="cell estimate-category-code">{amountLocked ? row.code : editField(row, 'code', `${row.name} code`, row.code)}</div>
+            : <div className="cell band-title estimate-category-title">
+              <button type="button" className="button button-plain" data-estimate-row-focus=""
+                onClick={() => {
+                  if (narrow) { openPane(row); return; }
+                  setCategoryEditor(row.key);
+                  setFocusRequest({ key: row.key, column: amountLocked ? 'item' : 'code' });
+                }}>{title}</button>
+              {narrow && !amountLocked ? <button type="button" className="button" onClick={() => addItemIn(row.categoryId)}>Add item</button> : null}
+            </div>,
+          ...(!narrow ? { item: editing || errors || menuOpen ? <div className="cell cell-main estimate-category-editor"
+            onKeyDown={(event) => {
+              if (event.key === 'Escape' && !event.defaultPrevented) setCategoryEditor(null);
+            }}>
+            {editing ? editField(row, 'item', `${row.name} name`, row.name) : null}
+            {fieldMessage(row.key, 'code')}{fieldMessage(row.key, 'item')}{rowActions(row, 'sheet')}
+          </div> : undefined } : {}),
+          [totalColumn]: <div className="cell cell-money estimate-band-total">{money(row.chargeCents)}</div>,
+          helper: !narrow ? <div className="cell estimate-menu-cell">{menuButton(row, 'sheet')}</div> : undefined,
+        },
+        fallback: <strong>{title}</strong>,
+      };
+    }
     if (row.kind === 'band') {
       return {
         key: row.key,
@@ -343,28 +751,28 @@ export function EstimateScreen({
       const code = row.code && <span className="estimate-code">{row.code}</span>;
       const total = row.pricePending ? <span className="status-text tone-yellow">Price pending</span> : money(row.chargeCents);
       const status = <span className={row.manualCount ? 'status-text tone-red' : 'helper-word'}>{row.helperLabel}</span>;
-      function toggle(expanded: boolean) {
-        const next = new Set(expandedItems);
-        if (expanded) next.add(itemId);
-        else next.delete(itemId);
-        setExpandedItems(next);
-      }
+      const nameField = editField(row, 'item', `${row.name} name`, row.name);
+      const messages = [fieldMessage(row.key, 'code'), fieldMessage(row.key, 'item'), rowActions(row, 'sheet')];
       return {
-        key: row.key, className: row.className, values: {},
+        key: row.key, className: messages.some(Boolean) ? `${row.className} has-cell-message` : row.className, values: {},
+        editable: narrow ? [] : amountLocked ? ['item'] : ['code', 'item'],
+        rowEnd: !amountLocked && !narrow ? 'helper' : undefined,
         cells: {
-          code: <div className="cell cell-text">{code}</div>,
+          code: <div className="cell cell-text estimate-code">{amountLocked ? code : editField(row, 'code', `${row.name} code`, row.code)}</div>,
           item: <div className="cell cell-main">
             <div className="estimate-item-label">
-              {narrow ? code : null}
-              <RowToggle name={row.name} expanded={row.expanded} onToggle={toggle} />
+              <RowToggle name={row.name} expanded={row.expanded} onToggle={(expanded) => openItem(itemId, expanded)} />
+              {narrow ? <button type="button" className="row-title row-open" data-estimate-row-focus="" onClick={() => openPane(row)}>{row.name}</button>
+                : nameField}
             </div>
-            <span className="row-narrow">{lineLabel}{row.manualCount > 0 && <> · {status}</>}</span>
+            <span className="row-narrow">{narrow && code ? <>{code} · </> : null}{lineLabel}{row.manualCount > 0 && <> · {status}</>}</span>
+            {messages}
           </div>,
           lines: <div className="cell cell-money">{row.lineCount}</div>,
           cost: <div className="cell cell-money">{money(row.costCents)}</div>,
           markup: <div className="cell cell-money">{money(row.markupCents)}</div>,
           [totalColumn]: <div className="cell cell-money cell-side">{total}</div>,
-          helper: <div className="cell">{status}</div>,
+          helper: <div className="cell estimate-menu-cell">{status}{menuButton(row, 'sheet')}</div>,
         },
         fallback: <><strong>{row.code ? `${row.code} · ` : ''}{row.name}</strong><span>{lineLabel} · {row.helperLabel}</span>{total}</>,
       };
@@ -392,7 +800,12 @@ export function EstimateScreen({
     const line = row.line;
     const field = visibleQuantities[line.lineId] ?? reconcileQuantityField(undefined, line.projection.quantityThousandths);
     const saved = formatQuantity(line.projection.quantityThousandths);
-    const state = field.error ? 'refused' : quantityEditUnresolved(field) ? 'pending' : 'saved';
+    const nameField = editField(row, 'item', `${line.name} name`, line.name);
+    const editMessages = (['item', 'unit', 'unitCost', 'markup'] as const).map((column) => fieldMessage(row.key, column));
+    const actions = rowActions(row, 'sheet');
+    const unitCost = line.unitCostCents === null ? '' : formatCents(line.unitCostCents);
+    const markup = row.lineMarkupBps === null ? '' : formatMarkup(row.lineMarkupBps);
+    const effectiveMarkup = formatMarkup(row.defaultMarkupBps);
     // A manual cost typed in the pane and not applied, or refused, shows on its own row too, whichever line the pane
     // is on: the mark on the Helper cell, and the message with Revert under the item name.
     const manualField = visible.manualCostFields[line.lineId] ?? reconcileManualCostField(undefined, manualCostBaseline(line.projection));
@@ -404,50 +817,41 @@ export function EstimateScreen({
     return {
       key: row.key,
       // A row showing a refused value's line is taller; the class makes the grid lay the row out again.
-      className: field.error || manualMessage ? `${row.className} has-cell-message` : row.className,
+      className: field.error || manualMessage || editMessages.some(Boolean) || actions ? `${row.className} has-cell-message` : row.className,
       values: {},
-      editable: amountLocked ? [] : ['quantity'],
+      editable: narrow ? amountLocked ? [] : ['quantity'] : amountLocked ? ['item'] : ['item', 'quantity', 'unit', 'unitCost', 'markup'],
+      rowEnd: !amountLocked && !narrow ? 'helper' : undefined,
       cells: {
         item: (
           <div className="cell cell-main cell-indent" data-line-id={line.lineId}>
-            <button type="button" className="row-title row-open" onClick={() => {
-              setFocusedId(line.lineId);
-              setOpenedId(line.lineId);
-              setDismissedId(null);
-            }}>{line.name}</button>
+            {narrow ? <button type="button" className="row-title row-open" data-estimate-row-focus="" onClick={() => openPane(row)}>{line.name}</button>
+              : nameField}
             <span className="row-narrow">{manualMessage
               ? <span className="cell-flag" data-cell-state={manualError ? 'refused' : 'pending'}><HelperWord overridden={row.overridden} manualLabel="Manual" /></span>
-              : <HelperWord overridden={row.overridden} manualLabel="Manual" />} · {line.unit} · {line.projection.chargeStatus === 'out_of_range' ? 'Out of range' : formatCents(line.projection.chargeBeforeTaxCents)}</span>
+              : <HelperWord overridden={row.overridden} manualLabel="Manual" />} · {line.unit} · {money(line.projection.chargeBeforeTaxCents, line.projection.chargeStatus)}</span>
             {field.error ? <CellMessage onRevert={() => revertQuantity(line.lineId)}>{field.error}</CellMessage> : null}
             {manualMessage ? <CellMessage onRevert={() => revertManual(line)}>{manualMessage}</CellMessage> : null}
+            {editMessages}{actions}
           </div>
         ),
         [narrow && sideValue === 'quantity' ? estimateNarrow.side : 'quantity']: (
           <div className="cell cell-money cell-side">
-            {amountLocked ? <span>{saved || '—'}</span> : <CellInput
-              row={row.key}
-              column="quantity"
-              label={`${line.name} quantity`}
-              inputMode="decimal"
-              text={field.text}
-              saved={saved}
-              state={state}
-              onText={(text) => changeQuantity(line.lineId, text)}
-              onCommit={(text) => commitQuantity(line.lineId, text)}
-              onRevert={() => revertQuantity(line.lineId)}
-            />}
+            {amountLocked ? <span>{saved || '—'}</span> : quantityInput(row)}
           </div>
         ),
-        unit: <div className="cell cell-text"><span>{line.unit}</span></div>,
-        unitCost: <div className="cell cell-money">{money(line.unitCostCents)}</div>,
+        unit: <div className="cell cell-text">{amountLocked ? line.unit : editField(row, 'unit', `${line.name} unit`, line.unit)}</div>,
+        unitCost: <div className="cell cell-money">{amountLocked ? money(line.unitCostCents) : editField(row, 'unitCost', `${line.name} unit cost`, unitCost)}</div>,
         cost: <div className="cell cell-money">{money(line.projection.usedCostCents)}</div>,
-        markup: <div className="cell cell-money">{formatMarkup(line.markupBps)}</div>,
+        markup: <div className="cell cell-money">{amountLocked
+          ? <span className={row.lineMarkupBps === null ? 'helper-word' : undefined}>{markup || effectiveMarkup}</span>
+          : editField(row, 'markup', `${line.name} markup`, markup, effectiveMarkup)}</div>,
         charge: <div className="cell cell-money">{money(line.projection.chargeBeforeTaxCents, line.projection.chargeStatus)}</div>,
         helper: (
-          <div className="cell">
+          <div className="cell estimate-menu-cell">
             {manualMessage
               ? <span className="cell-flag" data-cell-state={manualError ? 'refused' : 'pending'}><HelperWord overridden={row.overridden} manualLabel="Manual" /></span>
               : <HelperWord overridden={row.overridden} manualLabel="Manual" />}
+            {menuButton(row, 'sheet')}
           </div>
         ),
       },
@@ -461,13 +865,22 @@ export function EstimateScreen({
     };
   });
 
-  // The pane follows the focused line on a wide screen; on a phone it opens when a line is tapped.
+  // The pane follows the focused row on a wide screen. On a phone, the title opens it.
   const paneId = narrow ? openedId : focusedId;
-  const paneLine = paneId && paneId !== dismissedId ? rows.find((one): one is LineTableRow => one.kind === 'line' && one.lineId === paneId) ?? null : null;
+  const paneLine = paneId && paneId !== dismissedId ? sheet.find((row): row is Extract<EditableRow, { kind: 'line' }> => row.kind === 'line' && row.line.lineId === paneId) : undefined;
+  const paneItem = paneId !== dismissedId ? sheet.find((row): row is Extract<EditableRow, { kind: 'item' }> => row.kind === 'item' && row.key === paneId) : undefined;
+  const paneCategory = narrow && paneId !== dismissedId ? sheet.find((row): row is Extract<EditableRow, { kind: 'category' }> => row.kind === 'category' && row.key === paneId) : undefined;
   const paneProposal = paneId !== dismissedId ? sheet.find((row) => row.key === paneId && (row.kind === 'proposal-row' || row.kind === 'proposal-plans')) : undefined;
 
+  function paneField(row: EditableRow, column: EditColumn, label: string, saved: string, fallback?: string) {
+    return <div>
+      <label className="helper-field">{label}{editField(row, column, `${rowName(row)} ${label.toLowerCase()}`, saved, fallback)}</label>
+      {fieldMessage(row.key, column)}
+    </div>;
+  }
+
   return (
-    <section className="estimate-screen">
+    <section className="estimate-screen" ref={screen} onKeyDownCapture={moveByKey}>
       <SheetGrid
         table="estimate"
         label="Estimate lines"
@@ -479,41 +892,101 @@ export function EstimateScreen({
         toolbarActions={<>
           <button type="button" className="button" onClick={() => setExpandedItems(itemIds)}>Open all</button>
           <button type="button" className="button" onClick={() => setExpandedItems(new Set())}>Close all</button>
+          {!amountLocked ? <div className="estimate-add-picker" onKeyDown={(event) => {
+            if (event.key === 'Escape') { event.preventDefault(); setAddPicker(false); }
+          }}>
+            <button type="button" className="button" aria-expanded={addPicker} disabled={!structured.categories.length}
+              onClick={() => setAddPicker(!addPicker)}>Add item</button>
+            {addPicker ? <div className="estimate-category-picker" role="group" aria-label="Choose a category">
+              {structured.categories.map(({ categoryId, name }) => <button key={categoryId} className="button" type="button" onClick={() => addItemIn(categoryId)}>{name}</button>)}
+            </div> : null}
+          </div> : null}
         </>}
         onFocusRow={(key) => {
-          if (key?.startsWith('item:')) return;
           const id = key ? lineIdOfKey(key) ?? key : null;
           if (id !== focusedId) setDismissedId(null);
           setFocusedId(id);
           if (id === null) setOpenedId(null);
+          if (key !== categoryEditor) setCategoryEditor(null);
         }}
-        onEscape={(key) => setDismissedId(lineIdOfKey(key) ?? key)}
+        onEscape={(key) => {
+          if (categoryEditor === key) {
+            setCategoryEditor(null);
+            setFocusRequest({ key });
+          } else setDismissedId(lineIdOfKey(key) ?? key);
+        }}
       />
       <HelperPane
-        open={paneLine !== null || paneProposal !== undefined}
-        title={paneLine?.name ?? (paneProposal?.kind === 'proposal-row' ? paneProposal.row.text : 'Plans')}
+        open={Boolean(paneLine || paneItem || paneCategory || paneProposal)}
+        title={paneLine?.line.name ?? paneItem?.name ?? paneCategory?.name ?? (paneProposal?.kind === 'proposal-row' ? paneProposal.row.text : 'Plans')}
         onClose={() => {
           setDismissedId(paneId);
           setOpenedId(null);
+          setMenu(null);
           // Back to the line's quantity, so the keyboard carries on down the column.
-          const quantity = paneLine ? document.querySelector<HTMLInputElement>(`.cell-slot[data-row="${lineKey(paneLine.lineId)}"][data-column="quantity"] [data-cell-input]`) : null;
+          const quantity = paneLine ? screen.current?.querySelector<HTMLInputElement>(`.cell-slot[data-row="${CSS.escape(paneLine.key)}"][data-column="quantity"] [data-cell-input]`) : null;
           if (quantity?.isConnected && !narrow) quantity.focus();
         }}
       >
         {paneLine ? (
           <EstimateHelper
-            key={paneLine.lineId}
-            row={paneLine}
+            key={paneLine.line.lineId}
+            row={paneLine.line}
             amountLocked={amountLocked}
-            onRename={(name) => onChange((current) => renameEstimateLine(current, paneLine.lineId, name))}
-            quantityError={visibleQuantities[paneLine.lineId]?.error ?? ''}
-            manualField={visible.manualCostFields[paneLine.lineId] ?? reconcileManualCostField(undefined, manualCostBaseline(paneLine.projection))}
-            manualError={manualErrorFor(paneLine)}
-            onManualError={(message) => setManualError(paneLine, message)}
+            fields={<>
+              {paneField(paneLine, 'item', 'Line name', paneLine.line.name)}
+              {!amountLocked ? <>
+                <label className="helper-field" data-estimate-pane-quantity="">Qty{quantityInput(paneLine)}</label>
+                {visibleQuantities[paneLine.line.lineId]?.error ? <CellMessage onRevert={() => revertQuantity(paneLine.line.lineId)}>
+                  {visibleQuantities[paneLine.line.lineId]?.error}
+                </CellMessage> : null}
+                {paneField(paneLine, 'unit', 'Unit', paneLine.line.unit)}
+                {paneField(paneLine, 'unitCost', 'Unit cost', paneLine.line.unitCostCents === null ? '' : formatCents(paneLine.line.unitCostCents))}
+                {paneField(paneLine, 'markup', 'Markup', paneLine.lineMarkupBps === null ? '' : formatMarkup(paneLine.lineMarkupBps), formatMarkup(paneLine.defaultMarkupBps))}
+                <button type="button" className="button" aria-pressed={paneLine.lineMarkupBps === null} onClick={() => {
+                  const key = fieldKey(paneLine.key, 'markup');
+                  try {
+                    if (paneLine.lineMarkupBps !== null) saveEdit(fieldEdit(paneLine, 'markup', ''));
+                    setField(key);
+                  } catch (error) { setField(key, { text: '', error: estimateEditMessage(error) }); }
+                }}>Follow the default</button>
+              </> : null}
+            </>}
+            actions={<>{menuButton(paneLine, 'pane')}{rowActions(paneLine, 'pane')}</>}
+            manualField={visible.manualCostFields[paneLine.line.lineId] ?? reconcileManualCostField(undefined, manualCostBaseline(paneLine.line.projection))}
+            manualError={manualErrorFor(paneLine.line)}
+            onManualError={(message) => setManualError(paneLine.line, message)}
             onManual={applyManual}
             onManualText={changeManualText}
             onReconnect={reconnectLine}
           />
+        ) : paneItem ? (
+          <div className="estimate-helper">
+            {amountLocked ? <dl className="helper-rows"><div><dt>Code</dt><dd>{paneItem.code || '—'}</dd></div></dl>
+              : paneField(paneItem, 'code', 'Code', paneItem.code)}
+            {paneField(paneItem, 'item', 'Item name', paneItem.name)}
+            <dl className="helper-rows">
+              <div><dt>Lines</dt><dd>{paneItem.lineCount}</dd></div>
+              <div><dt>My cost</dt><dd>{money(paneItem.costCents)}</dd></div>
+              <div><dt>Markup</dt><dd>{money(paneItem.markupCents)}</dd></div>
+              <div><dt>Total</dt><dd>{paneItem.pricePending ? 'Price pending' : money(paneItem.chargeCents)}</dd></div>
+            </dl>
+            {!amountLocked ? <div className="helper-actions">
+              <button type="button" className="button" onClick={() => addLineFor(paneItem.itemId)}>Add line</button>
+              {menuButton(paneItem, 'pane')}
+            </div> : null}
+            {rowActions(paneItem, 'pane')}
+          </div>
+        ) : paneCategory ? (
+          <div className="estimate-helper">
+            {!amountLocked ? paneField(paneCategory, 'code', 'Code', paneCategory.code) : null}
+            {paneField(paneCategory, 'item', 'Category name', paneCategory.name)}
+            {!amountLocked ? <div className="helper-actions">
+              <button type="button" className="button" onClick={() => addItemIn(paneCategory.categoryId)}>Add item</button>
+              {menuButton(paneCategory, 'pane')}
+            </div> : null}
+            {rowActions(paneCategory, 'pane')}
+          </div>
         ) : paneProposal?.kind === 'proposal-row' ? (
           <ProposalPane key={paneProposal.key} row={paneProposal} locked={amountLocked}
             field={proposalFields[paneProposal.key]} onField={(field) => setProposalField(paneProposal.key, field)}
@@ -541,8 +1014,8 @@ export function EstimateScreen({
 function EstimateHelper({
   row,
   amountLocked,
-  onRename,
-  quantityError,
+  fields,
+  actions,
   manualField,
   manualError,
   onManualError,
@@ -552,8 +1025,8 @@ function EstimateHelper({
 }: {
   row: LineTableRow;
   amountLocked: boolean;
-  onRename: (name: string) => void;
-  quantityError: string;
+  fields: ReactNode;
+  actions: ReactNode;
   manualField: ManualCostField;
   manualError: string;
   onManualError: (message: string) => void;
@@ -566,15 +1039,6 @@ function EstimateHelper({
   const manualText = manualField.text;
   const baseline = manualField.baseline;
   const unapplied = manualCostTextUnapplied(manualText, baseline);
-  const [name, setName] = useState(row.name);
-  useEffect(() => setName(row.name), [row.name]);
-
-  function commitName() {
-    const next = name.trim();
-    if (next && next !== row.name) onRename(next);
-    else setName(row.name);
-  }
-
   function commit() {
     try {
       onManual(row.lineId, manualText);
@@ -600,14 +1064,8 @@ function EstimateHelper({
 
   return (
     <div className="estimate-helper" data-helper-for={row.lineId} data-link={row.projection.link}>
-      <label className="helper-field">
-        Line name
-        <input value={name} maxLength={maxEstimateLineNameLength} onChange={(event) => setName(event.target.value)} onBlur={commitName} onKeyDown={(event) => {
-          if (event.key === 'Enter') event.currentTarget.blur();
-        }} />
-      </label>
+      {fields}
       <p className="helper-status"><HelperWord overridden={overridden} /></p>
-      {quantityError ? <p className="field-error" role="alert">{quantityError}</p> : null}
       <p className="calculation" data-markup-step="">{calculationText(row)}</p>
       <dl className="helper-rows">
         <div>
@@ -654,6 +1112,7 @@ function EstimateHelper({
         </button>
       </div>
       {manualError ? <p className="field-error" role="alert">{manualError}</p> : null}
+      {actions}
       </> : null}
     </div>
   );
