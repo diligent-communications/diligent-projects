@@ -84,6 +84,19 @@ export function useStatusItems(): StatusItem[] {
   return useSyncExternalStore(subscribeStatus, statusItems, statusItems);
 }
 
+/** On a phone, saved statuses give their space to attention statuses. */
+export function phoneFooterItems(items: readonly StatusItem[]) {
+  const attention = items.filter((item) => item.tone !== 'ok');
+  const saved = items.filter((item) => item.tone === 'ok');
+  const shown = attention.slice(0, 2);
+  const remaining = attention.slice(2);
+  return {
+    visible: attention.length ? shown : saved.slice(0, 1),
+    overflow: [...remaining, ...saved.slice(attention.length ? 0 : 1)],
+    hiddenAttention: remaining.length,
+  };
+}
+
 /** Publish pending text against the sheet's existing footer item until the editor settles or closes. */
 export function trackPendingSheetEdit(key: string): () => void {
   const count = pendingSheetEdits.get(key) ?? 0;

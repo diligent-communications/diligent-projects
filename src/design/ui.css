@@ -13,7 +13,8 @@
   --shell-header-room: calc(var(--base-size-44) + var(--base-size-4));
   --shell-tabs-room: var(--base-size-44);
   /* The status footer's height, and the room the page has above it. */
-  --status-room: calc(var(--base-size-44) + var(--borderWidth-thin) + env(safe-area-inset-bottom));
+  --status-min-room: calc(var(--base-size-44) + var(--borderWidth-thin) + env(safe-area-inset-bottom));
+  --status-room: var(--phone-status-room, var(--status-min-room));
   --page-room: calc(100dvh - var(--status-room));
   /* The helper pane, beside the sheet from 1200 px: 288 px, 320 px from 1440 px. */
   --helper-width: calc(var(--base-size-32) * 9);
@@ -1189,6 +1190,49 @@ body:has(.shell-resize-overlay) { user-select: none; }
   font: inherit;
   white-space: nowrap;
   cursor: pointer;
+}
+
+@media (max-width: 600px) {
+  .status-bar {
+    height: auto;
+    min-height: var(--status-min-room);
+  }
+
+  .status-items {
+    width: 100%;
+    overflow: visible;
+  }
+
+  .status-primary {
+    display: flex;
+    flex: 1;
+    flex-wrap: wrap;
+    gap: var(--base-size-2);
+    min-width: 0;
+  }
+
+  .status-primary .status-item {
+    min-height: var(--base-size-44);
+    max-width: 100%;
+    padding-block: var(--base-size-4);
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: start;
+  }
+}
+
+.status-overflow {
+  max-height: calc(100dvh - var(--status-room) - var(--base-size-16));
+  overflow-y: auto;
+}
+
+.status-overflow .status-item {
+  display: flex;
+  width: 100%;
+  padding-block: var(--base-size-8);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
 }
 
 .status-item:hover,

@@ -4,6 +4,7 @@
  * Vite's server-side module loader and rendered to HTML, as the Billing screen tests do.
  */
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
@@ -11,7 +12,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
 import { jobTabs, navModel } from './nav.ts';
 import { billingViewFromParts, jobHref, routeFromHash, type Route } from './routes.ts';
-import { drawsStatus, estimateStatus, invoiceDraftStatus, removeStatusItem, scheduleStatus, setStatusItem, setTabCount, statusItems, subscribeStatus, tabCounts } from './status.ts';
+import { drawsStatus, estimateStatus, invoiceDraftStatus, phoneFooterItems, removeStatusItem, scheduleStatus, setStatusItem, setTabCount, statusItems, subscribeStatus, tabCounts, type StatusItem } from './status.ts';
 import type { LocalRecord } from '../jobs/revision.ts';
 import type { LocalSchedule } from '../schedule/offline-draft.ts';
 
@@ -196,7 +197,7 @@ test("the schedule's save state is a footer item, with Check now while a save is
   assert.deepEqual(words('refused'), ['Refused', 'attention', null]);
 });
 
-test('the footer store keeps one item per record, in a fixed order, and wakes its readers only on a change', () => {
+test('the footer store keeps one item per record, preserves order among saved items, and wakes its readers only on a change', () => {
   let wakes = 0;
   const stop = subscribeStatus(() => wakes++);
   const item = (key: string, short: string) => ({ key, name: key, short, detail: short, tone: 'ok' as const, state: 'synced' });
@@ -218,8 +219,83 @@ test('the footer store keeps one item per record, in a fixed order, and wakes it
   assert.equal(tabCounts().schedule, undefined);
 });
 
+test('the phone footer gives saved items to More while the desktop keeps the established order', () => {
+  const keys = (items: StatusItem[]) => items.map((item) => item.key);
+  const put = (key: string, tone: 'ok' | 'attention' | 'busy', short: string) =>
+    setStatusItem({ key, name: key, short, detail: short, tone, state: short });
+  try {
+    put('proposal', 'ok', 'Saved');
+    put('schedule', 'ok', 'Saved');
+    put('estimate', 'ok', 'Saved');
+    assert.deepEqual(keys(statusItems()), ['estimate', 'schedule', 'proposal']);
+    assert.deepEqual(keys(phoneFooterItems(statusItems()).visible), ['estimate']);
+
+    put('proposal', 'attention', 'Not saved');
+    assert.deepEqual(keys(phoneFooterItems(statusItems()).visible), ['proposal']);
+    assert.deepEqual(keys(phoneFooterItems(statusItems()).overflow), ['estimate', 'schedule']);
+
+    put('schedule', 'busy', 'Not sent');
+    assert.deepEqual(keys(phoneFooterItems(statusItems()).visible), ['schedule', 'proposal']);
+    assert.deepEqual(keys(phoneFooterItems(statusItems()).overflow), ['estimate']);
+    assert.deepEqual(keys(statusItems()), ['estimate', 'schedule', 'proposal'], 'desktop order stays fixed across tones');
+  } finally {
+    for (const key of ['estimate', 'schedule', 'proposal']) removeStatusItem(key);
+  }
+});
+
 type ShellModule = typeof import('./AppShell.tsx');
 type StatusModule = typeof import('./status.ts');
+
+const footerItems = (html: string) => [...html.matchAll(/data-status-item="([^"]+)"/g)].map((match) => match[1]);
+
+for (const count of [1, 2, 3, 5]) {
+  test(`at 360 px the first two of ${count} attention statuses render in full and any others are counted`, async () => {
+    const { StatusBar } = await load<ShellModule>('/src/shell/AppShell.tsx');
+    const status = await load<StatusModule>('/src/shell/status.ts');
+    const keys = Array.from({ length: count }, (_, index) => `job-list:SYN-JOB-${index + 1}`);
+    try {
+      for (const key of keys) {
+        status.setStatusItem({ key, name: key, detail: 'Waiting to send', short: 'Waiting to send', tone: 'attention', state: 'offline' });
+      }
+      const html = renderToStaticMarkup(createElement(StatusBar, { phone: 360 <= 600 }));
+      assert.deepEqual(footerItems(html), keys.slice(0, 2));
+      assert.equal([...html.matchAll(/<span class="status-short">Waiting to send<\/span>/g)].length, Math.min(count, 2));
+      const changes = phoneFooterItems(status.statusItems());
+      assert.deepEqual(changes.overflow.map((item) => item.key), keys.slice(2));
+      if (count <= 2) assert.doesNotMatch(html, /class="status-item status-more/);
+      else assert.ok(html.includes(`aria-label="Attention (${count - 2}), more status"`));
+    } finally {
+      for (const key of keys) status.removeStatusItem(key);
+    }
+  });
+}
+
+test('at 360 px the offline Estimate and the typed Proposal row both show without an attention counter', async () => {
+  const { StatusBar } = await load<ShellModule>('/src/shell/AppShell.tsx');
+  const status = await load<StatusModule>('/src/shell/status.ts');
+  try {
+    status.setStatusItem({ key: 'estimate', name: 'Estimate', short: 'Unlocked working copy · Waiting to send', detail: 'Offline', tone: 'attention', state: 'offline' });
+    status.setStatusItem({ key: 'proposal', name: 'Proposal', short: 'Not saved', detail: 'Typed row', tone: 'attention', state: 'unsaved' });
+    const html = renderToStaticMarkup(createElement(StatusBar, { phone: true }));
+    assert.deepEqual(footerItems(html), ['estimate', 'proposal']);
+    assert.match(html, /Unlocked working copy · Waiting to send/);
+    assert.match(html, /Proposal<\/span><span class="status-short">Not saved/);
+    assert.doesNotMatch(html, /class="status-item status-more/);
+  } finally {
+    status.removeStatusItem('estimate');
+    status.removeStatusItem('proposal');
+  }
+});
+
+test('the phone footer can grow and wrap full items and labels without horizontal scrolling or clipping', () => {
+  const css = readFileSync(new URL('../design/ui.css', import.meta.url), 'utf8');
+  const footer = css.slice(css.indexOf('/* --------------------------------------------------------- the status footer */'));
+  const phone = footer.slice(footer.indexOf('@media (max-width: 600px)'), footer.indexOf('.status-overflow'));
+  assert.match(phone, /\.status-bar\s*\{\s*height: auto;/);
+  assert.match(phone, /\.status-items\s*\{[^}]*overflow: visible;/);
+  assert.match(phone, /\.status-primary\s*\{[^}]*flex-wrap: wrap;[^}]*min-width: 0;/);
+  assert.match(phone, /\.status-primary \.status-item\s*\{[^}]*max-width: 100%;[^}]*white-space: normal;[^}]*overflow-wrap: anywhere;/);
+});
 
 test('pointer-down on either resize handle leaves a sheet editor focused', async () => {
   const { focusResizeHandle } = await load<ShellModule>('/src/shell/AppShell.tsx');
@@ -338,7 +414,7 @@ test('Draws and an open invoice draft have their own footer items: saving, saved
   setStatusItem(invoiceDraftStatus({ sending: 0, problem: null, unsaved: [] }));
   setStatusItem(drawsStatus({ sending: 0, error: null }));
   setStatusItem({ key: 'estimate', name: 'Estimate', short: 'Saved', detail: 'Saved', tone: 'ok', state: 'synced' });
-  assert.deepEqual(statusItems().map((one) => one.key), ['estimate', 'draws', 'invoice'], 'the footer keeps one fixed order');
+  assert.deepEqual(statusItems().map((one) => one.key), ['estimate', 'draws', 'invoice'], 'saved items keep their established order');
   for (const key of ['estimate', 'draws', 'invoice']) removeStatusItem(key);
 });
 
