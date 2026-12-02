@@ -484,7 +484,7 @@ test('an issued packet freezes the local business issue date, so a US-evening Dr
   }
   // The screen sends the issuer's local day and prints only the frozen date.
   const here = dirname(fileURLToPath(import.meta.url));
-  const screen = readFileSync(join(here, 'DrawsScreen.tsx'), 'utf8') + readFileSync(join(here, 'DrawPacket.tsx'), 'utf8');
+  const screen = readFileSync(join(here, 'DrawsScreen.tsx'), 'utf8') + readFileSync(join(here, 'DrawPacket.tsx'), 'utf8') + readFileSync(join(here, 'DrawSummary.tsx'), 'utf8') + readFileSync(join(here, 'PacketView.tsx'), 'utf8');
   assert.match(screen, /\{ type: 'issue_draw', drawId: draw\.drawId, issueDate: localBusinessDate\(new Date\(\)\) \}/);
   assert.match(screen, /Issued \{draw\.issue\?\.snapshot\.issueDate\}/);
   assert.match(screen, /\{packetIssueDateText\(packet\)\}/);
