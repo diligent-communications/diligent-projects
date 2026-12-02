@@ -21,7 +21,8 @@ import { createJobStore } from '../server/job-store.ts';
 import { handleApi } from '../server/local-api.ts';
 import { billingOperations, type OperationAnswer } from '../server/operations.ts';
 import { forText } from '../src/billing/display.ts';
-import { createBillingWriter, readBilling, type InvoiceRow } from '../src/billing/http-transport.ts';
+import { createBillingWriter, createDocumentsWriter, readBilling, type InvoiceRow } from '../src/billing/http-transport.ts';
+import { exclusionsId, wordingFileLimit, type WordingStatus } from '../src/documents/wording.ts';
 import { drawsBillingReads, drawsScreenHooks, readDrawsStanding } from '../src/draws/http-transport.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -77,6 +78,76 @@ function refusedWith(answer: OperationAnswer, code: string) {
   if (!answer.ok) assert.equal(answer.error.code, code);
   return answer;
 }
+
+test('Projects CLI file import and MCP share the Documents store and the Settings switch writes alone', async () => {
+  const api = await startApi();
+  const client = new Client({ name: 'synthetic-wording-test', version: '0.0.0' });
+  const env = { PROJECTS_API: api.api, PROJECTS_ACTOR_LABEL: 'Synthetic CLI' };
+  const cli = async (...args: string[]) => {
+    const command = await runProjects(args, env);
+    const answer = JSON.parse(command.stdout) as OperationAnswer;
+    assert.equal(command.code, answer.ok ? 0 : 1, command.stderr);
+    return answer;
+  };
+  const mcp: Call = async (name, input) => {
+    const reply = await client.callTool({ name: name.replace('.', '_'), arguments: input });
+    const answer = reply.structuredContent as OperationAnswer;
+    assert.ok(answer, JSON.stringify(reply.content));
+    assert.equal(reply.isError === true, !answer.ok);
+    return answer;
+  };
+  try {
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: ['--experimental-strip-types', 'agent/mcp-server.ts'], cwd: root,
+      env: { PROJECTS_API: api.api, PROJECTS_ACTOR_LABEL: 'Synthetic MCP' }, stderr: 'pipe',
+    }));
+    const tools = (await client.listTools()).tools;
+    assert.equal(tools.filter((tool) => tool.name.startsWith('documents_')).length, 5);
+    assert.equal(tools.find((tool) => tool.name === 'documents_remove_wording')?.annotations?.destructiveHint, true);
+    const file = join(api.directory, 'synthetic-wording.json');
+    const flags = ['--baseRevision', '1', '--requestId', 'load-file', '--file', file];
+    for (const fileText of ['not JSON', ' '.repeat(wordingFileLimit + 1)]) {
+      writeFileSync(file, fileText);
+      assert.equal((await runProjects(['documents.load_wording', ...flags], env)).code, 2);
+    }
+    const paper = 'waiver.conditional_progress';
+    const initialSlots = { body: 'Synthetic waiver for {amount}.', title: 'Synthetic title' };
+    const list = ['Synthetic exclusion.', 'Another synthetic exclusion.'];
+    writeFileSync(file, JSON.stringify({ schema: 'wording-pack/v1', source: 'Synthetic file', papers: { [paper]: initialSlots }, lists: { [exclusionsId]: list } }));
+    const loaded = ok(await cli('documents.load_wording', ...flags));
+    assert.equal(loaded.data.waiverOnEveryDraw, true);
+    assert.deepEqual(loaded.history.actor, { kind: 'agent', label: 'Synthetic CLI' });
+    assert.deepEqual(ok(await mcp('documents.wording_status', {})).papers, loaded.data.papers);
+    assert.deepEqual(ok(await mcp('documents.read_wording', { paper })).slots, initialSlots);
+    assert.deepEqual(ok(await cli('documents.read_wording', '--paper', exclusionsId)).rows, list);
+    const replacement = { body: 'Replacement synthetic waiver.' };
+    const replaced = ok(await mcp('documents.load_wording', { requestId: 'replace-paper', baseRevision: loaded.revision,
+      pack: { schema: 'wording-pack/v1', source: 'Synthetic MCP', papers: { [paper]: replacement } },
+    }));
+    assert.deepEqual(ok(await cli('documents.read_wording', '--paper', paper)).slots, replacement);
+    assert.deepEqual(replaced.history.actor, { kind: 'agent', label: 'Synthetic MCP' });
+    assert.deepEqual(ok(await cli('documents.wording_status')).lists, loaded.data.lists);
+    const removed = ok(await cli('documents.remove_wording', '--baseRevision', String(replaced.revision), '--paper', paper));
+    refusedWith(await mcp('documents.read_wording', { paper }), 'wording_not_loaded');
+    const off = ok(await mcp('documents.update_settings', { requestId: 'switch-off', baseRevision: removed.revision, waiverOnEveryDraw: false }));
+    assert.equal(off.data.waiverOnEveryDraw, false);
+    const clientRequests: Record<string, unknown>[] = [];
+    const send = createDocumentsWriter((url, init) => {
+      clientRequests.push(JSON.parse(String(init?.body)));
+      return fetch(`${api.api}${String(url)}`, init);
+    });
+    const on = await send<WordingStatus>('update_settings', { baseRevision: off.revision, waiverOnEveryDraw: true });
+    assert.ok(on.ok);
+    assert.equal(on.data.waiverOnEveryDraw, true);
+    assert.deepEqual(on.data.papers, off.data.papers);
+    assert.deepEqual(on.data.lists, off.data.lists);
+    assert.equal(clientRequests.length, 1);
+    assert.deepEqual(Object.keys(clientRequests[0]!.input as object).sort(), ['baseRevision', 'requestId', 'waiverOnEveryDraw']);
+    assert.deepEqual(clientRequests[0]!.actor, { kind: 'person' });
+  } finally {
+    await client.close();
+    await api.close();
+  }
+});
 
 /** The Billing story both agent routes run. Returns the operations it called and the first invoice's face and digest. */
 async function agentBillsAStandaloneInvoice(tracked: Call, label: string) {
@@ -264,9 +335,12 @@ test('the full run: standalone and Draw invoices across the app transport, the r
 
     // 1. Settings and a customer.
     const settings = ok(await cli('billing.get_settings', {}));
+    ok(await cli('documents.load_wording', { baseRevision: 1, requestId: 'run-wording', pack: { schema: 'wording-pack/v1', source: 'Synthetic', papers: {
+      'waiver.conditional_progress': { body: 'Synthetic example: {business}; {customer}; {jobSite}; {invoiceNumber}; Draw {drawNumber}; {amount}; {throughDate}.' },
+      'waiver.conditional_final': { body: 'Synthetic final {amount}.' },
+    } } }));
     ok(await cli('billing.update_settings', { baseRevision: settings.revision, requestId: 'run-series', prefix: 'SYN-', nextNumber: 101, business: { name: 'Sample Builder Co', address: '9 Sample Road' }, waivers: {
-      progressText: 'Synthetic example: {business}; {customer}; {jobSite}; {invoiceNumber}; Draw {drawNumber}; {amount}; {throughDate}.',
-      finalText: 'Synthetic final {amount}.', signerName: 'Sample Signer', signerTitle: 'Sample Role',
+      signerName: 'Sample Signer', signerTitle: 'Sample Role',
     } }));
     const customer = ok(await mcp('billing.create_customer', { requestId: 'run-customer', customerId: 'cus-run-a', name: 'Synthetic Customer A', billingAddress: '2 Sample Avenue' })).data.customer;
     assert.equal((ok(await mcp('billing.list_customers', {})).customers as Result[]).length, 1);
@@ -363,13 +437,16 @@ test('the full run: standalone and Draw invoices across the app transport, the r
     ok(await mcp('draws.rename_line', { jobId, baseRevision: (await readDrawsStanding(jobId, appFetch) as { state: { revision: number } }).state.revision, requestId: 'run-rename-line', lineId: line.lineId, label: 'Renamed synthetic line' }));
     const job = ok(await cli('job.read', { jobId }));
     ok(await cli('job.update_details', { jobId, baseRevision: job.revision, requestId: 'run-job-customer', customerName: 'Renamed Sample Customer' }));
-    const waiverSettings = ok(await mcp('billing.get_settings', {}));
-    const changedWaivers = ok(await mcp('billing.update_settings', {
-      baseRevision: waiverSettings.revision, requestId: 'run-new-waiver', waivers: { progressText: 'Revised synthetic {invoiceNumber}: {amount}.' },
+    const waiverSettings = ok(await mcp('documents.wording_status', {}));
+    const revised = 'Revised synthetic {invoiceNumber}: {amount}.';
+    ok(await mcp('documents.load_wording', {
+      baseRevision: waiverSettings.revision, requestId: 'run-new-waiver', pack: { schema: 'wording-pack/v1', source: 'Synthetic',
+        papers: { 'waiver.conditional_progress': { body: revised } } },
     }));
     const appSettings = await appRead<Result>('get_settings', {});
     assert.ok(appSettings.ok);
-    assert.deepEqual(appSettings.value.waivers, changedWaivers.data.waivers);
+    assert.equal(appSettings.value.waivers.progressText, revised);
+    assert.deepEqual(appSettings.value.waivers, ok(await mcp('billing.get_settings', {})).waivers);
     assert.equal(appSettings.value.waivers.signerName, 'Sample Signer');
     const appDrawFace = await billingReads.readInvoice(drawInvoiceId);
     assert.ok(appDrawFace.ok);
@@ -429,8 +506,10 @@ test('the full run: standalone and Draw invoices across the app transport, the r
     assert.equal(frozenEdit.ok, false);
     if (!frozenEdit.ok) assert.equal(frozenEdit.code, 'invoice_not_draft');
 
-    const noWording = ok(await cli('billing.get_settings', {}));
-    ok(await cli('billing.update_settings', { baseRevision: noWording.revision, requestId: 'run-waiver-empty', waivers: { progressText: '' } }));
+    const noWording = ok(await cli('documents.wording_status', {}));
+    const removed = ok(await cli('documents.remove_wording', { baseRevision: noWording.revision, requestId: 'run-waiver-empty', paper: 'waiver.conditional_progress' }));
+    ok(await cli('documents.update_settings', { baseRevision: removed.revision, requestId: 'run-waiver-off', waiverOnEveryDraw: false }));
+    assert.deepEqual(ok(await cli('billing.reprint_invoice', { invoiceId: drawInvoiceId })).face, drawFace.face);
     drawsRevision = ok(await mcp('draws.create_draft', { jobId, baseRevision: finalBook.state.revision, requestId: 'run-draft-2', drawId: 'draw-2' })).revision;
     drawsRevision = ok(await cli('draws.set_line_amount', { jobId, baseRevision: drawsRevision, requestId: 'run-amount-2', drawId: 'draw-2', lineId: line.lineId, currentCents: 100 })).revision;
     drawsRevision = ok(await cli('draws.set_tax_rate', { jobId, baseRevision: drawsRevision, requestId: 'run-tax-2', drawId: 'draw-2', taxRateBps: 0 })).revision;
@@ -482,16 +561,18 @@ test('contract wording saves and reads back through the CLI, the MCP server and 
 
     const before = ok(await cli('billing.get_settings', {}));
     assert.deepEqual(before.contract, { text: '', signerName: '', signerTitle: '' });
-    const typo = await mcp('billing.update_settings', {
-      baseRevision: before.revision, requestId: 'contract-typo', contract: { text: 'Synthetic {amout}.' },
+    const contractPack = (body: string) => ({ schema: 'wording-pack/v1', source: 'Synthetic', papers: { 'contract.terms': { body } } });
+    const typo = await mcp('documents.load_wording', {
+      baseRevision: 1, requestId: 'contract-typo', pack: contractPack('Synthetic {amout}.'),
     });
     refusedWith(typo, 'contract_text_invalid');
     if (!typo.ok) assert.match(typo.error.message, /\{amout\}/);
     assert.deepEqual(ok(await cli('billing.get_settings', {})).contract, before.contract);
 
     const text = 'Synthetic terms for {business}, {customer}, {jobSite}, {contractAmount}, {contingency}, {estimateRevision} and {acceptedDate}.';
+    ok(await cli('documents.load_wording', { baseRevision: 1, requestId: 'contract-wording', pack: contractPack(text) }));
     const saved = ok(await cli('billing.update_settings', {
-      baseRevision: before.revision, requestId: 'contract-cli', contract: { text, signerName: 'Sample Signer', signerTitle: 'Sample Role' },
+      baseRevision: before.revision, requestId: 'contract-cli', contract: { signerName: 'Sample Signer', signerTitle: 'Sample Role' },
     }));
     assert.deepEqual(saved.data.contract, { text, signerName: 'Sample Signer', signerTitle: 'Sample Role' });
     assert.deepEqual(ok(await mcp('billing.get_settings', {})).contract, saved.data.contract);
@@ -543,7 +624,9 @@ test('CLI and MCP share the app’s Draw suggestion, bill preflight, invoice sea
     return answer;
   };
 
-  ok(await personRead('billing.update_settings', { baseRevision: 1, requestId: 'parity-settings', contract: { text: 'Synthetic contract {contractAmount}.' } }));
+  ok(await personRead('documents.load_wording', { baseRevision: 1, requestId: 'parity-settings',
+    pack: { schema: 'wording-pack/v1', source: 'Synthetic', papers: { 'contract.terms': { body: 'Synthetic contract {contractAmount}.' } } },
+  }));
   for (const [route, call, other] of [['cli', cli, mcp], ['mcp', mcp, cli]] as const) {
     const jobId = 'synthetic-parity-' + route;
     const drawId = 'draw-1';

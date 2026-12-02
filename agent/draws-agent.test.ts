@@ -532,10 +532,16 @@ test('CLI and MCP close out a mixed job, freeze both waivers, and reopen the Fin
     let revision = ok(await cli('estimate.accept', { jobId, requestId: 'accept', contingencyCents: 50_000, costPlus: { lineIds: ['materials'] } })).revision;
     revision = ok(await mcp('contract.record_signed', { jobId, baseRevision: revision, requestId: 'sign', signedBy: 'Synthetic Customer', signedOn: '2020-01-01' })).revision;
     const settings = await app('billing.get_settings', {});
-    refusedWith(await mcp('billing.update_settings', { baseRevision: ok(settings).revision, requestId: 'waiver-typo', waivers: { finalText: '{amout}' } }), 'waiver_text_invalid');
+    const waiverPack = (progress: string, final: string) => ({ schema: 'wording-pack/v1', source: 'Synthetic', papers: {
+      'waiver.conditional_progress': { body: progress }, 'waiver.conditional_final': { body: final },
+    } });
+    refusedWith(await mcp('documents.load_wording', { baseRevision: 1, requestId: 'waiver-typo', pack: waiverPack('Synthetic.', '{amout}') }), 'waiver_text_invalid');
+    ok(await mcp('documents.load_wording', { baseRevision: 1, requestId: 'waiver-wording',
+      pack: waiverPack('Synthetic progress wording for {invoiceNumber}, {amount}.', 'Synthetic final wording for {invoiceNumber}, {amount}.'),
+    }));
     ok(await mcp('billing.update_settings', {
       baseRevision: ok(settings).revision, requestId: 'waivers',
-      waivers: { progressText: 'Synthetic progress wording for {invoiceNumber}, {amount}.', finalText: 'Synthetic final wording for {invoiceNumber}, {amount}.', signerName: 'Synthetic Signer' },
+      waivers: { signerName: 'Synthetic Signer' },
     }));
     const send = async (call: Call, name: string, requestId: string, fields: Record<string, unknown>) => {
       const answer = ok(await call(`draws.${name}`, { jobId, baseRevision: revision, requestId, ...fields }));
@@ -630,8 +636,10 @@ test('CLI and MCP close out a mixed job, freeze both waivers, and reopen the Fin
     assert.equal(standing.kind, 'accepted');
     assert.deepEqual(standing.state.book.draws.find((draw) => draw.drawId === drawId)?.issue?.snapshot, savedPacket);
 
-    const updated = ok(await app('billing.get_settings', {}));
-    ok(await app('billing.update_settings', { baseRevision: updated.revision, requestId: 'new-wording', waivers: { finalText: 'Synthetic replacement {amount}.', progressText: 'Synthetic revised progress.' } }));
+    const updated = ok(await app('documents.wording_status', {}));
+    ok(await app('documents.load_wording', { baseRevision: updated.revision, requestId: 'new-wording',
+      pack: waiverPack('Synthetic revised progress.', 'Synthetic replacement {amount}.'),
+    }));
     await send(app, 'rename_line', 'rename-doors', { lineId: 'exterior-doors', label: 'Synthetic doors renamed' });
     assert.deepEqual(ok(await app('draws.reprint_packet', { jobId, drawId })).data, savedPacket);
     assert.deepEqual(ok(await app('billing.reprint_invoice', { invoiceId: final.invoiceId })), final.reprint);

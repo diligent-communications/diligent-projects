@@ -12,6 +12,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { basename } from 'node:path';
 import { catalogView, findOperation, type FieldSchema, type OperationAnswer, type OperationDefinition } from '../server/operations.ts';
 import { maxDocumentBytes, oversizeDocumentMessage, refusedJsonNumber, refusedJsonNumberMessage } from '../src/jobs/limits.ts';
+import { wordingFileLimit } from '../src/documents/wording.ts';
 import { agentActor, apiAddress, callOperation } from './client.ts';
 
 export type CliResult = { code: number; stdout: string; stderr: string };
@@ -22,6 +23,7 @@ const fileOperationsWithMetadata = new Set([
   'draws.attach_bill_document', 'draws.attach_change_order_document', 'contract.record_signed', 'contract.attach_signed_copy',
 ]);
 const fileOperations = new Set(['document.attach', 'draws.register_bill', 'draws.preflight_bill', ...fileOperationsWithMetadata]);
+const wordingFileOperation = 'documents.load_wording';
 
 function usage(): string {
   const lines = [
@@ -39,9 +41,10 @@ function usage(): string {
     '  --input <json>         Give inputs as one JSON object; flags override its fields.',
     `  --file <path>          Read file bytes for ${[...fileOperations].join(', ')}`,
     '                         (bytesBase64 or documentBase64, and a default name) from a file.',
+    `  --file <path>          Read a wording pack JSON file (up to 256 KB) for ${wordingFileOperation}.`,
     '',
     'A write needs --baseRevision (from job.read, schedule.read, draws.get_book, contract.read, or for Billing the record\'s own',
-    'billing.get_settings, billing.get_customer or billing.get_invoice) and takes --requestId; one is made up',
+    'billing.get_settings, billing.get_customer, billing.get_invoice, or documents.wording_status) and takes --requestId; one is made up',
     'when left out and is shown in the answer, including when the API does not answer. Send the same command with the same',
     '--requestId to retry it safely.',
     '',
@@ -167,8 +170,17 @@ export async function runCli(argv: string[], env: Record<string, string | undefi
     }
   }
   const file = flags.get('file');
-  if (file !== undefined) {
-    if (!fileOperations.has(definition.name)) return usageError(`--file is only for ${[...fileOperations].join(', ')}.`, definition.name);
+  if (file !== undefined && definition.name === wordingFileOperation) {
+    try {
+      if (statSync(file).size > wordingFileLimit) return usageError('--file must be at most 256 KB.', definition.name);
+      const bytes = readFileSync(file);
+      if (bytes.length > wordingFileLimit) return usageError('--file must be at most 256 KB.', definition.name);
+      input.pack = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''));
+    } catch {
+      return usageError('--file must be a readable JSON wording pack.', definition.name);
+    }
+  } else if (file !== undefined) {
+    if (!fileOperations.has(definition.name)) return usageError(`--file is only for ${[...fileOperations, wordingFileOperation].join(', ')}.`, definition.name);
     let size: number;
     try {
       size = statSync(file).size;
