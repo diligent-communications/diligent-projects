@@ -135,6 +135,69 @@ test('an attributed Contingency charge keeps its second-line reference and its o
   assert.match(renderToStaticMarkup(rendered?.cells['draw:d1']), /\$12\.34/);
 });
 
+test('the helper and the cell show the same draft Note and its saved amount marker', async () => {
+  const { drawNoteProps, PanelNote, sheetRowsFor } = await vite.ssrLoadModule('/src/draws/DrawsSheet.tsx') as typeof import('./DrawsSheet.tsx');
+  const { DraftContext } = await vite.ssrLoadModule('/src/draws/useDraft.ts') as typeof import('./useDraft.ts');
+  const book = setLineNote(createDraft(syntheticDrawBook(), 'synthetic-storage-key'), 'synthetic-storage-key', 'ln-foundation', 'Forms stripped');
+  const draw = book.draws[0]!;
+  const amounts = drawColumnAmounts(book, book.draws);
+  const rows = drawSheetRows(book, drawHelperRows(book, draw.drawId), book.draws, amounts, true);
+  const row = rows.find(({ key }) => key === 'line:ln-foundation')!;
+  const drafts = { [draftKey('note', draw.drawId, 'ln-foundation')]: typedDraft('Forms handed over', 'Forms stripped', 'dirty')! };
+  const noop = () => {};
+  const apply = async () => null;
+  const [rendered] = sheetRowsFor(row, {
+    book, draw, amounts, drafts, locked: false, busy: false, form: emptyContingencyForm(),
+    apply, open: noop, editForm: noop, add: noop, discard: noop,
+  });
+  const inDraft = { value: { drafts, setDraft: noop, updateDraft: noop } };
+  const fields = renderToStaticMarkup(createElement(DraftContext.Provider, inDraft,
+    rendered?.cells.note, createElement(PanelNote, drawNoteProps(draw, 'ln-foundation', false, apply))));
+  assert.equal(fields.match(/value="Forms handed over"/g)?.length, 2);
+  const amount = renderToStaticMarkup(createElement(DraftContext.Provider, inDraft, rendered?.cells[`draw:${draw.drawId}`]));
+  assert.match(amount, /class="draw-note-mark"[^>]*aria-label="Has a note"/);
+});
+
+test('Draws puts the same job figures above the sheet and keeps the picker in the header', async () => {
+  const { DrawsScreen } = await vite.ssrLoadModule('/src/draws/DrawsScreen.tsx') as typeof import('./DrawsScreen.tsx');
+  let book = setLineAmount(createDraft(syntheticDrawBook(), 'synthetic-issued'), 'synthetic-issued', 'ln-foundation', 500_000);
+  book = applyDrawCommand(book, { type: 'issue_draw', drawId: 'synthetic-issued' }, {
+    actor: { kind: 'person' }, requestId: 'synthetic-issue', now: '2026-11-30T12:00:00.000Z', chargeId: 'synthetic-issue',
+  });
+  book = createDraft(book, 'synthetic-working');
+  const html = renderToStaticMarkup(createElement(DrawsScreen, { initialBook: book }));
+  const header = html.slice(0, html.indexOf('</header>'));
+  const summary = html.slice(html.indexOf('class="draws-job-summary'), html.indexOf('class="sheet-grid'));
+  assert.match(header, /Draw 1, issued.*Draw 2, draft/);
+  assert.doesNotMatch(header, /Contract|Billed|Contingency/);
+  assert.match(summary, /Contract <strong[^>]*>\$43,000\.00<\/strong>.*Billed <strong[^>]*>\$5,000\.00<\/strong> \(12%\).*Left <strong[^>]*>\$38,000\.00<\/strong>.*Contingency.*\$5,000\.00 left/);
+});
+
+test('the change order helper styles its attribution and Void and omits missing cost figures', async () => {
+  const { ChangeOrderPane } = await vite.ssrLoadModule('/src/draws/ChangeOrderPane.tsx') as typeof import('./ChangeOrderPane.tsx');
+  const { DrawHelperPanel } = await vite.ssrLoadModule('/src/draws/DrawHelperPanel.tsx') as typeof import('./DrawHelperPanel.tsx');
+  const { DraftContext } = await vite.ssrLoadModule('/src/draws/useDraft.ts') as typeof import('./useDraft.ts');
+  let book = createDraft(syntheticDrawBook(), 'active-draw');
+  book.lines[0]!.label = 'Framing labor for the upper floor of the synthetic workshop';
+  book = addChangeOrder(book, { changeOrderId: 'order', description: 'Extra blocking', amountCents: 1234, taxable: false, attributedLineId: 'ln-foundation' });
+  book = applyDrawCommand(book, { type: 'approve_change_order', changeOrderId: 'order', approvedBy: 'Synthetic Owner', approvedOn: '2026-11-29' }, {
+    actor: { kind: 'person' }, requestId: 'synthetic-approval', now: '2026-11-30T12:00:00.000Z', chargeId: 'synthetic-approval',
+  });
+  const noop = () => {};
+  const controls = { apply: async () => null, errors: {}, setProblem: noop, addRow: { form: emptyContingencyForm(), edit: noop, discard: noop, add: noop } };
+  const row = drawHelperRows(book, 'active-draw').find(({ lineId }) => lineId === 'order')!;
+  const pane = createElement(ChangeOrderPane, {
+    order: book.changeOrders![0]!, lines: book.lines, canVoid: true, busy: false, controls, documents: new Map(),
+  }, createElement(DrawHelperPanel, { row, locked: false, changeOrder: true,
+    onUseSuggestion: noop, onOverride: async () => null, onManualCost: async () => null, onMarkup: async () => null }));
+  const html = renderToStaticMarkup(createElement(DraftContext.Provider, { value: { drafts: {}, setDraft: noop, updateDraft: noop } }, pane));
+  assert.match(html, /<dd class="draw-order-for">Framing labor for the upper floor of the synthetic workshop<\/dd>/);
+  assert.match(html, /Profit status: .*Not figured.*class="button button-danger">Void…/);
+  assert.doesNotMatch(html, /data-helper-figures="profit"|<dt>Suggested<\/dt>/);
+  const css = readFileSync(new URL('./draws.css', import.meta.url), 'utf8');
+  assert.match(css, /\.draw-order-for \{[^}]*overflow-wrap: anywhere;[^}]*white-space: normal;/);
+});
+
 for (const { name, typed, closes, amountCents } of [
   { name: 'saves the typed amount first', typed: '23.45', closes: true, amountCents: 2345 },
   { name: 'keeps the refused text and leaves the line open', typed: '10000.01', closes: false, amountCents: 0 },

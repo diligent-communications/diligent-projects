@@ -9,28 +9,32 @@ import { checkedSum, type ChangeOrder, type ContingencyRow, type Draw, type Draw
 import { groupLinesForPacket } from './packet.ts';
 import { lineFinish, sheetContingencyCharges, sheetDrawNumber, wholeJobFigures, type DrawColumnAmounts, type WholeJobFigures } from './sheet-figures.ts';
 
-/** Item grows into spare room from this window width. Below it the declared widths stay, including on a phone. */
-export const ITEM_GROWS_FROM = 1000;
-
-/** The declared columns, with Item's growth left off unless `grows` is set. */
-export function columnsForGrowth<T extends SheetColumn>(columns: readonly T[], grows: boolean): readonly T[] {
-  if (grows) return columns;
-  return columns.map((column) => (column.grow ? { ...column, grow: false } : column));
-}
-
-/**
- * The columns the sheet uses at this window width. Item keeps `grow` only at {@link ITEM_GROWS_FROM} and wider.
- * The screen's media query uses that same value.
- */
-export function columnsAtWidth<T extends SheetColumn>(columns: readonly T[], windowWidth: number): readonly T[] {
-  return columnsForGrowth(columns, windowWidth >= ITEM_GROWS_FROM);
-}
-
 export const drawColumnKey = (drawId: string) => `draw:${drawId}`;
+
+/** Until issue assigns a number, label drafts in sheet order around the issued and reopened numbers. */
+export function drawNumbers(draws: readonly Draw[]) {
+  const reserved = new Set(draws.map(sheetDrawNumber));
+  let next = 1;
+  return new Map(draws.map((draw) => {
+    const saved = sheetDrawNumber(draw);
+    if (saved !== undefined) return [draw.drawId, saved];
+    while (reserved.has(next)) next++;
+    return [draw.drawId, next++];
+  }));
+}
+
+export function drawPickerLabel(draw: Draw, number: number, invoice?: DrawInvoiceFact): string {
+  const status = draw.status === 'draft' ? 'draft' : invoice?.status === 'void' ? 'void' : 'issued';
+  return `Draw ${number}, ${status}`;
+}
+
+const moneyColumn = (key: string, title: string, width = 100): SheetColumn =>
+  ({ key, title, type: 'cents', width, fitText: true, sortable: false });
 
 /** Prior is off by default. On a phone, the line panel carries Note. */
 export function drawColumns(draws: readonly Draw[], selected: Draw | null, costPlusJob: boolean, invoices?: Record<string, DrawInvoiceFact>, narrow = false): SheetColumn[] {
   const selectedNumber = selected?.issue?.drawNumber;
+  const numbers = drawNumbers(draws);
   const available = narrow ? draws.filter((draw) => draw.drawId === selected?.drawId) : draws;
   const dynamic = available.map((draw): SheetColumn => {
     const number = sheetDrawNumber(draw);
@@ -45,32 +49,31 @@ export function drawColumns(draws: readonly Draw[], selected: Draw | null, costP
     const tone = draw.drawId === selected?.drawId ? ' is-selected-draw'
       : number !== undefined && selectedNumber !== undefined && number > selectedNumber ? ' is-later-draw' : '';
     return {
-      key: drawColumnKey(draw.drawId),
-      title: number === undefined ? 'Draft' : `Draw ${number}`,
+      ...moneyColumn(drawColumnKey(draw.drawId), `Draw ${numbers.get(draw.drawId)}`, draw.drawId === selected?.drawId && draw.status === 'draft' ? 112 : 100),
       subtitle,
       className: `draw-amount-column${tone}`,
-      type: 'cents',
-      width: 98,
-      sortable: false,
     };
   });
-  const item: SheetColumn = { key: 'item', title: 'Estimate line', type: 'text', width: 200, sortable: false, pin: 'left', grow: true };
-  const note: SheetColumn = { key: 'note', title: 'Note', type: 'text', width: 160, sortable: false };
+  const item: SheetColumn = {
+    key: 'item', title: 'Estimate line', type: 'text', width: narrow ? 200 : 280, sortable: false, pin: 'left',
+    ...(narrow ? {} : { minWidth: 280, grow: true }),
+  };
+  const note: SheetColumn = { key: 'note', title: 'Note', type: 'text', width: 160, sortable: false, drop: 1 };
   // The grid's Columns menu can reveal any declared column. A phone only declares its two columns.
   if (narrow) return [item, ...dynamic];
   return [
     item,
-    { key: 'approved', title: costPlusJob ? 'Estimate' : 'Approved', type: 'cents', width: 98, sortable: false },
+    moneyColumn('approved', costPlusJob ? 'Estimate' : 'Approved'),
     ...dynamic,
     ...(costPlusJob ? [note] : []),
-    { key: 'prior', title: 'Prior', type: 'cents', width: 98, sortable: false, hidden: true },
+    { ...moneyColumn('prior', 'Prior'), hidden: true },
     ...(costPlusJob ? [] : [{ key: 'percent', title: '%', type: 'number' as const, width: 48, sortable: false }, note]),
-    { key: 'left', title: costPlusJob ? 'Billable' : 'Left', type: 'cents', width: 98, sortable: false },
-    { key: 'final', title: 'Final', type: 'cents', width: 98, sortable: false },
-    { key: 'difference', title: 'Difference', type: 'cents', width: 98, sortable: false },
-    { key: 'done', title: 'Done', type: 'text', width: 40, sortable: false },
-    { key: 'suggested', title: 'Suggested', type: 'cents', width: 84, sortable: false, className: 'col-rule-before' },
-    { key: 'status', title: 'Status', type: 'text', width: 80, sortable: false },
+    moneyColumn('left', costPlusJob ? 'Billable' : 'Left'),
+    moneyColumn('final', 'Final'),
+    moneyColumn('difference', 'Difference'),
+    { key: 'done', title: 'Done', type: 'text', width: 48, sortable: false },
+    { ...moneyColumn('suggested', 'Suggested'), coveredByHelper: true, className: 'col-rule-before' },
+    { key: 'status', title: 'Status', type: 'text', width: 100, sortable: false, coveredByHelper: true },
   ];
 }
 

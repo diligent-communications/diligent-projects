@@ -26,10 +26,13 @@ export type RowContext = {
   discard: () => void;
 };
 
-export function drawAmountCells(draws: Iterable<string>, value: (drawId: string) => ReactNode) {
+export function drawAmountCells(draws: Iterable<string>, value: (drawId: string) => ReactNode, hasNote?: (drawId: string) => boolean) {
   return Object.fromEntries(Array.from(draws, (drawId) => [
     drawColumnKey(drawId),
-    <div className="cell cell-money cell-side">{value(drawId)}</div>,
+    <div className="cell cell-money cell-side draw-amount-cell">
+      {value(drawId)}
+      {hasNote?.(drawId) ? <span className="draw-note-mark" role="img" aria-label="Has a note" title="Has a note" /> : null}
+    </div>,
   ]));
 }
 
@@ -211,7 +214,8 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
       prior: <div className="cell cell-money"><Money cents={line.priorBilledCents} /></div>,
       ...drawAmountCells(amounts.keys(), (drawId) => !locked && drawId === draw.drawId
         ? <AmountCell key={drawId} row={line} rowKey={row.key} drawId={drawId} apply={context.apply} />
-        : <ReadOnlyDrawAmount cents={amounts.get(drawId)?.lines.get(line.lineId) ?? 0} />),
+        : <ReadOnlyDrawAmount cents={amounts.get(drawId)?.lines.get(line.lineId) ?? 0} />,
+      (drawId) => drawId === draw.drawId && Boolean(line.note)),
       percent: (
         <div className="cell cell-money">
           {costPlusLine ? 'Cost+' : locked ? (line.percentCompleteBps == null ? <span className="money-missing">—</span> : formatRate(line.percentCompleteBps)) : <PercentCell row={line} rowKey={row.key} drawId={draw.drawId} apply={context.apply} />}

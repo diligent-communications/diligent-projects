@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 import { CellMessage } from '../grid/cells.tsx';
 import type { SheetRow } from '../grid/SheetGrid.tsx';
 import { activeChangeOrderConfirmation, contingencyFormPending, draftKey, liveDraft, newRequestId, ownValue, withOwnValue, type ContingencyForm, type BillDocumentBytes, type ChangeOrderConfirmation } from './client.ts';
@@ -67,7 +67,7 @@ export function changeOrderSheetRows(row: DrawSheetRow, controls: Controls, { bu
           <span className="row-narrow">Draft</span>
         </div>,
         approved: <div className="cell cell-money"><Money cents={row.order.amountCents} /></div>,
-        ...drawAmountCells(amounts.keys(), () => <ReadOnlyDrawAmount cents={0} />),
+        ...drawAmountCells(amounts.keys(), () => <ReadOnlyDrawAmount cents={0} />, (id) => id === drawId && Boolean(note.saved)),
         note: <NoteCell {...note} rowKey={row.key} label={row.order.description} />,
         final: <div className="cell cell-money"><Money cents={null} /></div>,
         difference: <div className="cell cell-money"><Money cents={null} /></div>,
@@ -116,8 +116,9 @@ export function changeOrderSheetRows(row: DrawSheetRow, controls: Controls, { bu
   }];
 }
 
-export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documents, readDocument }: {
+export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documents, readDocument, children }: {
   order: ChangeOrder;
+  children?: ReactNode;
   lines: readonly DrawLine[];
   canVoid: boolean;
   busy: boolean;
@@ -227,7 +228,7 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
     }
   }
 
-  return <section aria-label="Change order">
+  return <section className="draw-change-order" aria-label="Change order">
     <h3>Change order</h3>
     <dl className="helper-rows">
       <div><dt>Number</dt><dd>{order.number == null ? '—' : `CO ${order.number}`}</dd></div>
@@ -236,7 +237,7 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
       {!draft && <div><dt>Tax</dt><dd>{taxChoiceText(order.taxable)}</dd></div>}
       <div><dt>Approved by</dt><dd>{order.approval?.approvedBy ?? '—'}</dd></div>
       <div><dt>Date</dt><dd>{order.approval?.approvedOn ?? '—'}</dd></div>
-      <div><dt>For</dt><dd>{lineLabel}</dd></div>
+      <div><dt>For</dt><dd className="draw-order-for">{lineLabel}</dd></div>
       <div><dt>Cost code</dt><dd>{order.costCode ?? '—'}</dd></div>
       <div><dt>Signed copy</dt><dd>{order.document?.fileName ?? '—'}</dd></div>
     </dl>
@@ -271,7 +272,12 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
           <button type="button" className="button button-plain" disabled={busy} onClick={() => setConfirmation({ type: 'remove_change_order', changeOrderId })}>Remove…</button>
         </div>
       </> : null}
-      {voidable && !mode ? <button type="button" className="button" disabled={busy} onClick={() => setMode('void')}>Void…</button> : null}
+    </div>
+    {children}
+    {voidable || active || problem ? <div className="helper-fields">
+      {voidable && !mode ? <div className="helper-actions">
+        <button type="button" className="button button-danger" disabled={busy} onClick={() => setMode('void')}>Void…</button>
+      </div> : null}
       {!active && mode === 'void' && voidable ? <>
         <label className="helper-field">Reason<input value={reason} onChange={(event) => setReason(event.target.value)} /></label>
         <div className="helper-actions">
@@ -290,7 +296,7 @@ export function ChangeOrderPane({ order, lines, canVoid, busy, controls, documen
         <button type="button" className="button button-plain" disabled={busy} onClick={cancel}>Cancel</button>
       </div> : null}
       {problem ? <CellMessage onRevert={() => report(null)}>{problem}</CellMessage> : null}
-    </div>
+    </div> : null}
     {pin ? (
       <ApproveChangeOrderDialog
         pin={pin.order}

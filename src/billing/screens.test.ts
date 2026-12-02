@@ -324,6 +324,7 @@ test('a Final Draw invoice prints the close-out columns and conditional final wa
 type DisplayModule = typeof import('./display.ts');
 type InvoiceScreenModule = typeof import('./InvoiceScreen.tsx');
 type DrawsScreenModule = typeof import('../draws/DrawsScreen.tsx');
+type DrawsSheetModule = typeof import('../draws/draws-sheet.ts');
 type TitleModule = typeof import('../ui/document-title.ts');
 
 test('the register names a Draw invoice by its Draw and job', async () => {
@@ -333,14 +334,19 @@ test('the register names a Draw invoice by its Draw and job', async () => {
   assert.equal(forText({ kind: 'standalone', jobId: null, drawNumber: null }), '');
 });
 
-test('a Draw is named by its number and invoice, and a reopened draft by the Draw it was', async () => {
-  const { drawName } = await load<DrawsScreenModule>('/src/draws/DrawsScreen.tsx');
-  const issue = { drawNumber: 2, invoiceId: 'inv-2' } as never;
-  const issued = { drawId: 'd2', status: 'issued', issue } as never;
-  assert.equal(drawName(issued, { d2: { invoiceId: 'inv-2', number: 'SYN-0107', status: 'issued', replacedByNumber: null } }), 'Draw 2 · SYN-0107');
-  assert.equal(drawName(issued), 'Draw 2', 'no invoice facts read yet');
-  assert.equal(drawName({ drawId: 'd2', status: 'draft', issue: null, priorIssues: [{ invoiceId: 'inv-2', drawNumber: 2, issueDate: '2026-11-30', requestId: 'r' }] } as never), 'Draft, reopened Draw 2');
-  assert.equal(drawName({ drawId: 'draft-3', status: 'draft', issue: null } as never), 'Draft draft-3');
+test('the Draw heading carries the invoice number and the picker carries the Draw number and status', async () => {
+  const { drawColumns, drawNumbers, drawPickerLabel } = await load<DrawsSheetModule>('/src/draws/draws-sheet.ts');
+  const issued = { drawId: 'd1', status: 'issued', issue: { drawNumber: 1, invoiceId: 'inv-1' } } as never;
+  const invoices = { d1: { invoiceId: 'inv-1', number: 'SYN-0107', status: 'issued' as const, replacedByNumber: null } };
+  const heading = drawColumns([issued], issued, false, invoices).find(({ key }) => key === 'draw:d1');
+  assert.deepEqual([heading?.title, heading?.subtitle], ['Draw 1', 'Issued · SYN-0107']);
+  assert.equal(drawColumns([issued], issued, false).find(({ key }) => key === 'draw:d1')?.subtitle, 'Issued', 'no invoice facts read yet');
+  const reopened = { drawId: 'd2', status: 'draft', issue: null, priorIssues: [{ invoiceId: 'inv-2', drawNumber: 2, issueDate: '2026-11-30', requestId: 'r' }] } as never;
+  const draft = { drawId: 'draft-storage-id', status: 'draft', issue: null } as never;
+  const numbers = drawNumbers([issued, reopened, draft]);
+  assert.equal(drawPickerLabel(issued, numbers.get('d1')!, invoices.d1), 'Draw 1, issued');
+  assert.equal(drawPickerLabel(reopened, numbers.get('d2')!), 'Draw 2, draft');
+  assert.equal(drawPickerLabel(draft, numbers.get('draft-storage-id')!), 'Draw 3, draft');
 });
 
 const invoiceRefreshCases = [

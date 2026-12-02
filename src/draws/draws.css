@@ -2,8 +2,7 @@
  * Draws. The sheet is the shared grid (src/design/sheet.css), the header is the shell's one line and the Draw
  * Helper is the shell's helper pane (src/design/ui.css). What is left here: the page width, the sheet's few Draws
  * rules, the alert strips under the header, the issue box under the sheet, vendor bills and the Draw packet.
- * Screen rules are scoped under .draws-screen. The page width and Draws header facts use their own hooks in
- * the shared shell.
+ * Screen rules are scoped under .draws-screen. The change order uses its own hook in the shell's helper.
  */
 
 /* The page's full width beside the sidebar, with the shell's 16 px gutter, as Estimate. */
@@ -80,6 +79,20 @@
   flex: 0 0 auto;
 }
 
+.draws-screen .draw-amount-cell { position: relative; }
+
+.draws-screen .draw-note-mark {
+  display: none;
+  position: absolute;
+  inset: var(--base-size-4) auto auto 0;
+  width: var(--base-size-6);
+  height: var(--base-size-6);
+  border-radius: 50%;
+  background: var(--theme-accent-text);
+}
+
+.draws-screen .sheet-grid[data-fit-hidden~="note"] .draw-note-mark { display: inline-block; }
+
 .draws-screen .draw-amount-menu {
   position: fixed;
   inset: auto;
@@ -129,40 +142,42 @@
   .draws-screen .draw-order-total-title { font-size: var(--base-text-size-xs); }
 }
 
-/* The Draw columns leave room for the amount within their 98 px width. */
-.draws-screen .sheet-grid [data-grid-host] .tabulator-row .tabulator-cell,
-.draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-header .tabulator-col .tabulator-col-content {
-  padding-right: var(--base-size-4);
-}
-
-.draws-screen .sheet-grid [data-grid-host] .tabulator-row .tabulator-cell:not(:where(:has(.cell-indent))),
-.draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-header .tabulator-col .tabulator-col-content {
-  padding-left: var(--base-size-4);
-}
-
 .draws-screen .sheet-grid [data-grid-host] .row-band-category .col-rule-before,
 .draws-screen .sheet-grid [data-grid-host] .row-band-sub .col-rule-before,
 .draws-screen .sheet-grid [data-grid-host] .row-message .col-rule-before {
   border-left-color: transparent;
 }
 
-.draws-head-facts {
-  display: inline-flex;
+.draws-screen .draws-job-summary {
+  display: flex;
+  align-items: center;
   flex-wrap: wrap;
-  gap: var(--base-size-4) var(--base-size-8);
+  gap: 0 var(--base-size-24);
+  padding: 0 var(--base-size-8);
+  margin-bottom: calc(-1 * var(--base-size-8));
+  border-bottom: var(--borderWidth-thin) solid var(--theme-border-muted);
+  color: var(--d-muted);
+  font-size: var(--base-text-size-xs);
   white-space: nowrap;
 }
 
-@media (min-width: 601px) {
-  .view-meta:has(> .draws-head-facts) > span:first-child:not(.draws-head-facts),
-  .view-meta:has(> .draws-head-facts) > .view-select {
-    flex: 0 1 auto;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
+.draws-screen .draws-job-summary > span { padding-block: var(--base-size-6); }
+.draws-screen .draws-job-summary .money { color: var(--theme-text); }
+.draws-screen .draws-job-summary .button { font-size: inherit; }
 
-  .view-meta:has(> .draws-head-facts) > span:first-child:not(.draws-head-facts) { flex-shrink: 3; }
+.draw-change-order {
+  min-width: 0;
+}
+
+.draw-change-order .helper-rows .draw-order-for {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.draw-change-order input,
+.draw-change-order select {
+  min-width: 0;
 }
 
 .draws-screen .sheet-grid [data-grid-host] .tabulator .tabulator-header .draw-amount-column .tabulator-col-title {

@@ -8,18 +8,34 @@ export function grownColumns(
   viewport = 1000,
   textWidths: ReadonlyMap<string, number> = new Map(),
 ): readonly SheetColumn[] {
+  return fitColumns(columns, room, layout, viewport, textWidths).columns;
+}
+
+export function fitColumns(
+  columns: readonly SheetColumn[],
+  room: number,
+  layout: readonly KeptColumn[] = [],
+  viewport = 1000,
+  textWidths: ReadonlyMap<string, number> = new Map(),
+  helperBeside = false,
+) {
   // Keep the compact layout's existing gutter and 16 px increments.
-  const compact = viewport < 1000;
+  const responsive = columns.some((column) => column.drop !== undefined || column.coveredByHelper);
+  const compact = !responsive && viewport < 1000;
   const kept = new Map(compact ? [] : layout.map((column) => [column.key, column]));
-  const visible = columns.filter((column) => {
+  const hidden = new Set<string>();
+  const plans = columns.flatMap((column) => {
     const saved = kept.get(column.key);
-    return compact || !(saved ? saved.hidden : column.hidden);
-  });
-  const plans = visible.map((column) => {
-    const fixed = kept.get(column.key)?.width;
-    const min = column.minWidth ?? (fixed === undefined ? column.width : Math.min(80, column.width));
-    const preferred = fixed ?? Math.max(column.width, textWidths.get(column.key) ?? 0);
-    return { column, fixed, min, width: Math.min(column.maxWidth ?? Infinity, Math.max(min, preferred)) };
+    if (!compact && ((saved ? saved.hidden : column.hidden) || (helperBeside && column.coveredByHelper && !saved?.shown))) {
+      hidden.add(column.key);
+      return [];
+    }
+    const fixed = saved?.width;
+    const measured = textWidths.get(column.key) ?? 0;
+    const declaredMin = column.minWidth ?? (fixed === undefined ? column.width : Math.min(80, column.width));
+    const min = column.type === 'cents' && column.fitText ? Math.max(measured, declaredMin) : declaredMin;
+    const preferred = fixed ?? Math.max(column.width, measured);
+    return [{ column, fixed, min, width: Math.min(column.maxWidth ?? Infinity, Math.max(min, preferred)) }];
   });
   const available = Math.floor(room) - (compact ? 16 : 0);
   let spare = available - plans.reduce((sum, plan) => sum + plan.width, 0);
@@ -35,8 +51,16 @@ export function grownColumns(
     }
   }
 
+  const dropping = plans.filter(({ column }) => column.drop !== undefined && !kept.get(column.key)?.shown)
+    .sort((a, b) => a.column.drop! - b.column.drop!);
+  for (const { column, width } of dropping) {
+    if (spare >= 0) break;
+    hidden.add(column.key);
+    spare += width;
+  }
+
   const step = compact ? 16 : 1;
-  let growing = plans.filter(({ column, fixed, width }) => fixed === undefined && column.grow && width < (column.maxWidth ?? Infinity));
+  let growing = plans.filter(({ column, fixed, width }) => !hidden.has(column.key) && fixed === undefined && column.grow && width < (column.maxWidth ?? Infinity));
   while (spare >= step && growing.length) {
     const share = Math.floor(spare / growing.length / step) * step;
     let remainder = compact ? 0 : spare % growing.length;
@@ -51,7 +75,11 @@ export function grownColumns(
   }
 
   const widths = new Map(plans.filter(({ column, width, fixed }) =>
-    width !== column.width && (fixed === undefined || column.minWidth !== undefined || column.maxWidth !== undefined))
+    width !== column.width && (fixed === undefined || column.minWidth !== undefined || column.maxWidth !== undefined ||
+      (column.type === 'cents' && column.fitText)))
     .map(({ column, width }) => [column.key, width]));
-  return widths.size ? columns.map((column) => widths.has(column.key) ? { ...column, width: widths.get(column.key)! } : column) : columns;
+  return {
+    columns: widths.size ? columns.map((column) => widths.has(column.key) ? { ...column, width: widths.get(column.key)! } : column) : columns,
+    hidden,
+  };
 }
