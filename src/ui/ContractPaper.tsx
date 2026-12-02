@@ -34,7 +34,7 @@ function ContractScope({ packet }: { packet: Packet }) {
           <tbody>{packet.lines.map((line) => (
             <tr key={line.id}>
               <td data-label="Item">{line.name}{line.explanation && <span className="packet-item-note">{line.explanation}</span>}</td>
-              <td data-label="Quantity">{line.quantity == null ? 'Unknown' : `${line.quantity} ${line.unit}`}</td>
+              <td data-label="Quantity">{line.group ? '—' : line.quantity == null ? 'Unknown' : `${line.quantity} ${line.unit}`}</td>
               <td data-label="Responsibility">{line.responsibility ?? 'Contractor'}</td>
               <td data-label="Amount">{formatCents(line.totalCents ?? line.chargeCents)}</td>
             </tr>

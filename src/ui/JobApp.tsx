@@ -820,6 +820,7 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
           jobId={jobId}
           estimateRevision={record.baseRevision}
           lines={workingDraft?.lines ?? []}
+          groupedItems={workingNames?.items.filter((item) => item.grouped)}
           existingBook={drawsStanding?.kind === 'accepted' ? drawsStanding.state.book : undefined}
           blocked={estimateLock.drawRevision !== null && drawsStanding?.kind !== 'accepted'
             ? 'The saved Draw book is unavailable.'
@@ -867,7 +868,7 @@ function JobWorkspace({ jobId, route, jobCount, initialRecord, writerId, reportR
           view={packetView} onViewChange={setPacketView} />
       ) : <div className={onEstimate ? 'estimate-app estimate-shell' : 'estimate-app'}>
         {onEstimate ? (
-          screenDraft ? <EstimateScreen draft={screenDraft} amountLocked={amountLocked} onChange={updateDraft} pending={pendingEdits} onPendingChange={setPendingEdits} documents={record.snapshot.documents} />
+          screenDraft ? <EstimateScreen draft={screenDraft} amountLocked={amountLocked} drawBook={drawsStanding?.kind === 'accepted' ? drawsStanding.state.book : undefined} onChange={updateDraft} pending={pendingEdits} onPendingChange={setPendingEdits} documents={record.snapshot.documents} />
             : <p className="page-state">The accepted estimate is unavailable.</p>
         ) : (
           <div className="form-page job-page">

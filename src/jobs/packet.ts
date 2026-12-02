@@ -2,7 +2,7 @@ import type { ContractWording } from '../billing/contract-wording.ts';
 import { businessLetterhead, type BusinessLetterhead } from '../billing/model.ts';
 import { wordingField } from '../billing/wording-fields.ts';
 import { sha256Hex } from '../draws/packet.ts';
-import { formatCents, formatQuantity, projectLine, readEstimateDraft, summarizeEstimate, type EstimateAmounts, type EstimateTemplate } from '../estimate/model.ts';
+import { estimateRows, estimateTotalLabel, formatCents, formatQuantity, groupedEstimateAmounts, projectLine, readEstimateDraft, type EstimateAmounts, type EstimateTemplate, type ProjectedLine, type StructuredEstimate } from '../estimate/model.ts';
 import { proposalContent, type ProposalCostRow, type ProposalRow } from '../estimate/proposal.ts';
 import { findScheduleTemplate, type ScheduleTemplate } from '../schedule/templates.ts';
 import { canonicalJson, type JobDocument, type JobSnapshot, type LocalRecord } from './revision.ts';
@@ -18,6 +18,7 @@ export type PacketLine = {
   taxable?: boolean;
   taxCents?: number;
   totalCents?: number;
+  group?: { itemId: string; taxableGrossCents: number; children: { lineId: string; taxable: boolean }[] };
   explanation: string | null;
   responsibility: 'Contractor';
 };
@@ -66,6 +67,24 @@ type PacketContext = {
   contract: ContractWording;
 };
 
+/** A Draw group has its own identity, even when an older estimate reused an item ID as a child's ID. */
+export function groupedEstimateRowId(itemId: string) {
+  return `group-${sha256Hex(itemId)}`;
+}
+
+export function groupedEstimateEntries(draft: StructuredEstimate) {
+  const groups = new Map(draft.items.filter((item) => item.grouped).map((item) => [item.itemId, {
+    item, id: groupedEstimateRowId(item.itemId), children: [] as StructuredEstimate['lines'],
+  }]));
+  for (const line of draft.lines) groups.get(line.itemId)?.children.push(line);
+  return groups;
+}
+
+function missingPriceReason(projection: ProjectedLine) {
+  if (projection.chargeStatus === 'out_of_range') return 'The amount is outside the range this estimate can store.';
+  return projection.quantityStatus === 'missing' ? 'Quantity is missing.' : 'Unit cost is missing.';
+}
+
 export function buildPacket(snapshot: JobSnapshot, revision: number, template: EstimateTemplate, context?: PacketContext): InclusivePacket {
   if (!snapshot.draft) throw new Error('preview_needs_estimate');
   const draft = readEstimateDraft(snapshot.draft);
@@ -73,15 +92,31 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
   const lines: InclusivePacket['lines'] = [];
   const incomplete: Packet['incomplete'] = [];
   const projections = draft.lines.map((line) => projectLine(line, draft.defaultMarkupBps, draft.taxRateBps));
+  const byLineId = new Map(projections.map((projection) => [projection.lineId, projection]));
+  const groups = groupedEstimateEntries(draft);
+  const includedGroups = new Set<string>();
   for (const [index, line] of draft.lines.entries()) {
+    const group = groups.get(line.itemId);
+    if (group) {
+      if (includedGroups.has(group.id)) continue;
+      includedGroups.add(group.id);
+      const amounts = groupedEstimateAmounts(draft, group.children);
+      const { costCents, afterMarkupCents, taxCents, totalCents, taxableGrossCents } = amounts;
+      const missing = group.children.map((child) => byLineId.get(child.lineId)!).find((projection) => projection.chargeStatus !== 'ready');
+      if (missing) incomplete.push({ id: group.id, name: group.item.name, reason: missingPriceReason(missing) });
+      if (costCents === null || afterMarkupCents === null || taxCents === null || totalCents === null || taxableGrossCents === null) continue;
+      lines.push({
+        id: group.id, name: group.item.name, category: categoryName.get(line.categoryId) ?? line.categoryId,
+        unit: '', quantity: null, costCents, chargeCents: afterMarkupCents, taxable: taxableGrossCents > 0, taxCents, totalCents,
+        explanation: null, responsibility: 'Contractor',
+        group: { itemId: group.item.itemId, taxableGrossCents, children: group.children.map(({ lineId, taxable }) => ({ lineId, taxable })) },
+      });
+      continue;
+    }
     const projection = projections[index]!;
     const { usedCostCents, chargeBeforeTaxCents, taxCents, totalCents } = projection;
     if (usedCostCents === null || chargeBeforeTaxCents === null || taxCents === null || totalCents === null) {
-      const reason = projection.chargeStatus === 'out_of_range'
-        ? 'The amount is outside the range this estimate can store. This line is not in the contractor total.'
-        : projection.quantityStatus === 'missing'
-          ? 'Quantity is missing. This line is not in the contractor total.'
-          : 'Unit cost is missing. This line is not in the contractor total.';
+      const reason = `${missingPriceReason(projection)} This line is not in the contractor total.`;
       incomplete.push({ id: line.lineId, name: line.name, reason, taxable: line.taxable });
       continue;
     }
@@ -101,7 +136,7 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
     });
   }
 
-  const { amounts } = summarizeEstimate(projections);
+  const { amounts } = estimateTotalLabel(estimateRows(template, draft));
   const contractorChargeCents = amounts.totalCents;
   const proposal = proposalContent(snapshot.draft);
   let ownerPaidKnownCents = 0;

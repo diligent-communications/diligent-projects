@@ -66,7 +66,7 @@ test('a manually priced line with no quantity has the same charge in estimate su
   assert.deepEqual([quantityThousandths, proposedCostCents, usedCostCents, chargeBeforeTaxCents], [null, null, 12345, 13580]);
   const item = (estimate.items as Array<{ itemId: string }>).find(({ itemId }) => itemId === 'flooring-and-doors');
   assert.deepEqual(item, {
-    itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors',
+    itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors', grouped: false,
     lineIds: ['carpet', 'exterior-doors'], costCents: 12345, markupCents: 1235, chargeCents: 13580,
     incompleteCount: 0, overriddenCount: 1, taxableLineCount: 2, amounts: { afterMarkupCents: 13580, taxCents: 0, totalCents: 13580 },
   });
@@ -221,8 +221,8 @@ test('an agent runs the whole Estimate workflow through the shared layer with th
     { categoryId: 'flooring', code: '0900', name: 'Flooring', itemIds: ['flooring-and-doors'], costCents: 0, markupCents: 0, chargeCents: 0, incompleteCount: 1, amounts: { afterMarkupCents: 0, taxCents: 0, totalCents: 0 } },
   ]);
   assert.deepEqual(helper.items, [
-    { itemId: 'framing', categoryId: 'rough-carpentry', code: '0610', name: 'Framing', lineIds: ['materials'], costCents: 20000, markupCents: 2000, chargeCents: 22000, incompleteCount: 0, overriddenCount: 0, taxableLineCount: 1, amounts: { afterMarkupCents: 22000, taxCents: 0, totalCents: 22000 } },
-    { itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors', lineIds: ['carpet', 'exterior-doors'], costCents: null, markupCents: null, chargeCents: null, incompleteCount: 1, overriddenCount: 0, taxableLineCount: 2, amounts: { afterMarkupCents: 0, taxCents: 0, totalCents: 0 } },
+    { itemId: 'framing', categoryId: 'rough-carpentry', code: '0610', name: 'Framing', grouped: false, lineIds: ['materials'], costCents: 20000, markupCents: 2000, chargeCents: 22000, incompleteCount: 0, overriddenCount: 0, taxableLineCount: 1, amounts: { afterMarkupCents: 22000, taxCents: 0, totalCents: 22000 } },
+    { itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors', grouped: false, lineIds: ['carpet', 'exterior-doors'], costCents: null, markupCents: null, chargeCents: null, incompleteCount: 1, overriddenCount: 0, taxableLineCount: 2, amounts: { afterMarkupCents: 0, taxCents: 0, totalCents: 0 } },
   ]);
   const doors = ok(call('estimate.set_quantity', { jobId, baseRevision: 5, requestId: 'req-doors', lineId: 'exterior-doors', quantity: 2 }));
   assert.equal(doors.revision, 6);

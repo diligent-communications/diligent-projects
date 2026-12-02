@@ -154,7 +154,7 @@ async function syntheticJob(call: Call, jobId: string, label: string, attach: (i
   // 4. Edit quantities, inspect the helper, override, recalculate and reconnect.
   const incomplete = ok(await run('estimate.read', { jobId }));
   assert.deepEqual((incomplete.items as Array<{ itemId: string }>).find((item) => item.itemId === 'flooring-and-doors'), {
-    itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors',
+    itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors', grouped: false,
     lineIds: ['carpet', 'exterior-doors'], costCents: null, markupCents: null, chargeCents: null, incompleteCount: 1, overriddenCount: 0, taxableLineCount: 2, amounts: { afterMarkupCents: 0, taxCents: 0, totalCents: 0 },
   });
   assert.equal((incomplete.categories as Array<{ categoryId: string; chargeCents: number }>).find((category) => category.categoryId === 'flooring')?.chargeCents, 0);
@@ -163,7 +163,7 @@ async function syntheticJob(call: Call, jobId: string, label: string, attach: (i
   assert.equal(lineRow(estimate, 'exterior-doors').calculation, '2 × $450.00 = $900.00. Cost used $900.00, plus 10% markup = $990.00 charge.');
   assert.equal((estimate.total as { formatted: string }).formatted, '$1,210.00');
   assert.deepEqual((estimate.items as Array<{ itemId: string }>).find((item) => item.itemId === 'flooring-and-doors'), {
-    itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors',
+    itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors', grouped: false,
     lineIds: ['carpet', 'exterior-doors'], costCents: 90000, markupCents: 9000, chargeCents: 99000, incompleteCount: 0, overriddenCount: 0, taxableLineCount: 2,
     amounts: { afterMarkupCents: 99000, taxCents: 0, totalCents: 99000 },
   });

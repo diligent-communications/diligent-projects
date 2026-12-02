@@ -1,5 +1,5 @@
 import { contractOpensBilling, type ContractAcceptance } from './contract.ts';
-import { grossFromNetCents, legacyTaxCredits, priceCostPlusGrossCents, splitDrawBilling, splitGrossCents, type BilledRow } from './line-tax.ts';
+import { grossFromNetCents, groupedTaxablePart, legacyTaxCredits, priceCostPlusGrossCents, splitDrawBilling, splitGrossCents, type BilledRow } from './line-tax.ts';
 import {
   applyBps,
   checkedAdd,
@@ -28,6 +28,12 @@ export function findLine(book: DrawBook, lineId: string): DrawLine {
   const line = book.lines.find((item) => item.lineId === lineId);
   if (!line) throw new DrawsError('unknown_line', { lineId });
   return line;
+}
+
+/** Attribution may name an estimate child. Billing edits still use the actual Draw row ID. */
+export function attributedDrawLine(book: DrawBook, lineId: string): DrawLine | undefined {
+  return book.lines.find((line) => line.lineId === lineId)
+    ?? book.lines.find((line) => line.group?.children.some((child) => child.lineId === lineId));
 }
 
 /** The total that this row can bill across all Draws. */
@@ -167,10 +173,13 @@ export function priorBilledCents(book: DrawBook, lineId: string, beforeDrawNumbe
   return total;
 }
 
-function priorNetCents(book: DrawBook, lineId: string, beforeDrawNumber = Infinity): number {
+function priorNetCents(book: DrawBook, line: DrawLine, beforeDrawNumber = Infinity): number {
+  const { lineId } = line;
   return checkedSum(issuedDraws(book).filter((draw) => draw.issue!.drawNumber < beforeDrawNumber).map((draw) => {
     const { snapshot } = draw.issue!;
     const cents = entryCents(draw, lineId);
+    const frozenNet = line.group ? snapshot.invoiceLines?.find((row) => row.lineId === lineId) : undefined;
+    if (frozenNet) return frozenNet.amountCents;
     return cents && snapshot.amountsIncludeTax && snapshot.taxRateBps != null && packetLineTaxChoices(snapshot).get(lineId) === true
       ? splitGrossCents(cents, snapshot.taxRateBps).netCents : cents;
   }));
@@ -264,6 +273,8 @@ export function percentCompleteIsStale(book: DrawBook, drawId: string, lineId: s
 }
 
 export type DrawHelperRow = {
+  group?: DrawLine['group'];
+  costCode?: string | null;
   taxable: boolean | null;
   lineId: string;
   changeOrderId: string | null;
@@ -334,16 +345,20 @@ export function drawHelperRow(book: DrawBook, drawId: string, lineId: string, ch
   const lineTax = (cents: number) => {
     if (taxable === false) return 0;
     if (taxable !== true || rate === null) return null;
-    return inclusive ? splitGrossCents(cents, rate).taxCents : taxOnCharge(cents, rate);
+    const taxableGross = groupedTaxablePart(line, prior, cents) ?? cents;
+    return inclusive ? splitGrossCents(taxableGross, rate).taxCents : taxOnCharge(cents, rate);
   };
   const suggestedTax = suggested === null ? null : lineTax(suggested);
   const recordedTarget = targetBeforeTaxCents(recorded, line.markupBps);
-  const actualTax = draw.issue && !inclusive && draw.issue.snapshot.totals.taxableCents === undefined && rate !== null
+  const frozenGroupNet = line.group && draw.issue?.snapshot.invoiceLines?.find((entry) => entry.lineId === lineId);
+  const actualTax = frozenGroupNet ? actual - frozenGroupNet.amountCents
+    : draw.issue && !inclusive && draw.issue.snapshot.totals.taxableCents === undefined && rate !== null
     ? applyBps(actual, rate)
     : lineTax(actual);
   const profitBasis = !inclusive ? toDate : actualTax == null && actual > 0 ? null
-    : checkedAdd(priorNetCents(book, lineId, draw.issue?.drawNumber), actual - (actualTax ?? 0));
+    : checkedAdd(priorNetCents(book, line, draw.issue?.drawNumber), actual - (actualTax ?? 0));
   return {
+    ...(line.group ? { group: line.group, costCode: line.costCode } : {}),
     taxable,
     lineId,
     changeOrderId: line.changeOrderId ?? null,
@@ -421,13 +436,16 @@ export function drawTotals(book: DrawBook, drawId: string): DrawTotals {
     };
   }
   const choices = drawLineTaxChoices(book, draw);
-  const kinds = new Map(book.lines.map((line) => [
-    line.lineId, line.changeOrderId ? 'change-orders' : line.pricing === 'cost_plus' ? 'cost-plus' : 'fixed-price',
-  ] as const));
+  const lines = new Map(book.lines.map((line) => [line.lineId, line]));
   const billed: BilledRow[] = [
-    ...draw.entries.filter((entry) => entry.currentCents > 0).map((entry) => ({
-      kind: kinds.get(entry.lineId) ?? 'fixed-price', grossCents: entry.currentCents, taxable: choices.get(entry.lineId) ?? null,
-    })),
+    ...draw.entries.filter((entry) => entry.currentCents > 0).map(({ lineId, currentCents }) => {
+      const line = lines.get(lineId);
+      return {
+        kind: line?.changeOrderId ? 'change-orders' as const : line?.pricing === 'cost_plus' ? 'cost-plus' as const : 'fixed-price' as const,
+        grossCents: currentCents, taxable: choices.get(lineId) ?? null,
+        ...(line?.group ? { taxableGrossCents: groupedTaxablePart(line, priorBilledCents(book, lineId), currentCents) } : {}),
+      };
+    }),
     ...draw.contingencyRows.map((row) => ({ kind: 'contingency' as const, grossCents: row.amountCents, taxable: row.taxable ?? null })),
   ];
   const grossByKind: Record<DrawCharge['kind'], number> = { 'fixed-price': 0, 'cost-plus': 0, 'change-orders': 0, contingency: 0 };
@@ -826,7 +844,9 @@ export function addContingencyRow(book: DrawBook, drawId: string, row: Contingen
   const description = requireText(row.description, 'description_required', 300);
   const amount = requireCents(row.amountCents);
   if (amount === 0) throw new DrawsError('contingency_amount_zero');
-  if (row.attributedLineId != null) findLine(book, row.attributedLineId);
+  if (row.attributedLineId != null && !attributedDrawLine(book, row.attributedLineId)) {
+    throw new DrawsError('unknown_line', { lineId: row.attributedLineId });
+  }
   if (row.costCode != null && (typeof row.costCode !== 'string' || row.costCode.length > maxCostCodeLength)) throw new DrawsError('cost_code_invalid');
   if (book.draws.some((draw) => draw.contingencyRows.some((item) => item.rowId === rowId))) {
     throw new DrawsError('contingency_row_exists', { rowId });
