@@ -369,7 +369,7 @@ export function SheetGrid({ table, label, columns, narrow, rows, rowNoun, empty,
 
     function renderRows() {
       if (!grid) return;
-      const page = rootRef.current?.closest('.app-shell');
+      const page = rootRef.current?.closest('.app-content');
       const scrollTop = page?.scrollTop;
       // A redraw puts the cell nodes into new places, which drops focus. Put it, and the caret, back afterwards.
       const active = document.activeElement;

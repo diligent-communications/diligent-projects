@@ -1,0 +1,7 @@
+/* Shared chrome values from the approved Projects and Comms shell design. */
+:root {
+  --shell-text: 0.8125rem;
+  --shell-menu-heading-text: 0.6875rem;
+  --shell-strip-height: 2.25rem;
+  --shell-tab-height: 2rem;
+}
