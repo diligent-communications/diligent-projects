@@ -552,3 +552,16 @@ test('regression: pressing Enter in the void Reason field does not submit the ir
   assert.match(block, /<button[^>]*type="button"[^>]*onClick=\{\(\) => void voidInvoice\(\)\}[^>]*>Void invoice<\/button>/, 'Void invoice triggers only via its button click');
   assert.doesNotMatch(block, /onKey(?:Down|Up|Press)\s*=/, 'Reason input does not submit on keyboard Enter');
 });
+
+test('the draft editor keeps tax feedback in the totals and shows dollar amounts without changing edit text', () => {
+  const source = readFileSync(new URL('./InvoiceScreen.tsx', import.meta.url), 'utf8');
+  const start = source.indexOf('<div className="draft-editor"');
+  assert.ok(start > 0);
+  assert.doesNotMatch(source.slice(0, start), /billingMessage\(blockers\[0\]|Choose a tax rate before issuing/);
+  assert.match(source, /code !== 'tax_rate_missing'/);
+  const draft = source.slice(start, source.indexOf('function LinesTable', start));
+  assert.match(draft, /row.key === 'tax' && row.missing \? <dt>Tax rate needed<\/dt>/);
+  assert.match(draft, /saved=\{taxRateInputText\(draft.taxRateBps\)\}/);
+  assert.doesNotMatch(draft, /placeholder="8\.25"/);
+  assert.match(source.slice(source.indexOf('function LinesTable')), /className="draft-amount-text"[^>]*>\{`\$\$\{text\}`\}/);
+});

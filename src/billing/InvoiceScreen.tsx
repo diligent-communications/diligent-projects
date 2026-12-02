@@ -225,6 +225,7 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
   // An edit that failed (refused, unconfirmed or stale) on any field also blocks issue until it is fixed or reloaded.
   const failedEdit = problem !== null && problem.control !== 'issue' && problem.control !== 'delete';
   const unsavedText = unsavedDraftText(Object.values(unsaved), failedEdit && Object.keys(unsaved).length === 0);
+  const issueBlocker = blockers.find((code) => code !== 'tax_rate_missing');
   const canIssue = blockers.length === 0 && unsavedText === null && !failedEdit;
   if (confirm === 'issue' && !canIssue && !busy) setConfirm(null);
 
@@ -258,7 +259,7 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
             </span>
             {confirm === null ? (
               <>
-                <button type="button" className="button button-main" disabled={!canIssue} onClick={() => setConfirm('issue')}>Issue invoice…</button>
+                <button type="button" className="button button-main" disabled={!canIssue} title={issueBlocker ? billingMessage(issueBlocker) : undefined} onClick={() => setConfirm('issue')}>Issue invoice…</button>
                 <button type="button" className="button button-plain" onClick={() => setConfirm('delete')}>Delete draft…</button>
               </>
             ) : null}
@@ -285,12 +286,10 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
           <button type="button" className="button button-plain" onClick={() => setConfirm(null)} disabled={busy}>Cancel</button>
         </div>
       ) : null}
-      {unsavedText || blockers.length > 0 || problemAt('issue') || problemAt('delete') ? (
+      {unsavedText || problemAt('issue') || problemAt('delete') ? (
         <div className="draft-actions no-print">
           {unsavedText ? (
             <span className="billing-muted" data-issue-blocker="" data-unsaved="">{unsavedText}</span>
-          ) : blockers.length > 0 ? (
-            <span className="billing-muted" data-issue-blocker="">{billingMessage(blockers[0]!)}</span>
           ) : null}
           {problemAt('issue')}
           {problemAt('delete')}
@@ -351,7 +350,6 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
                   saved={taxRateInputText(draft.taxRateBps)}
                   onDirty={markUnsaved('tax', 'Tax rate')}
                   inputMode="decimal"
-                  placeholder="8.25"
                   onCommit={(value) => {
                     let bps: number | null;
                     try {
@@ -382,8 +380,10 @@ function DraftEditor({ view, send, jobIds, onView, onReload }: { view: InvoiceVi
             <dl className="invoice-totals is-draft">
               {totalsRows(totals).map((row) => (
                 <div key={row.key} className={`${row.key === 'total' ? 'is-total' : ''}${row.missing ? ' is-missing' : ''}`.trim() || undefined} data-total-row={row.key}>
-                  <dt>{row.label}</dt>
-                  <dd className="billing-num">{row.value}</dd>
+                  {row.key === 'tax' && row.missing ? <dt>Tax rate needed</dt> : <>
+                    <dt>{row.label}</dt>
+                    <dd className="billing-num">{row.value}</dd>
+                  </>}
                 </div>
               ))}
             </dl>
@@ -565,7 +565,7 @@ function LinesTable({
 
   const cell = (row: string, column: LineColumn, saved: string, label: string, onCommit: (text: string) => void, refused: boolean) => {
     const text = typedAt(row, column) ?? saved;
-    return (
+    const input = (
       <CellInput
         row={row}
         column={column}
@@ -578,6 +578,13 @@ function LinesTable({
         onCommit={onCommit}
         onRevert={() => (row === addRow ? (dropText(addRow, column), setProblem((current) => (current?.control === 'add-line' ? null : current))) : revertLine(row))}
       />
+    );
+    if (column !== 'amount') return input;
+    return (
+      <div className="draft-amount">
+        {input}
+        {text !== '' && <span className="draft-amount-text" aria-hidden="true">{`$${text}`}</span>}
+      </div>
     );
   };
 
@@ -610,7 +617,7 @@ function LinesTable({
                     {cell(line.lineId, 'amount', amountInputText(line.amountCents), 'Amount', (text) => saveLine(line, 'amount', text), refused)}
                   </td>
                   <td className="col-remove">
-                    <button type="button" className="button button-plain" aria-label={`Remove ${line.description}`} onClick={() => void edit(control, 'remove_invoice_line', { lineId: line.lineId })}>Remove</button>
+                    <button type="button" className="button" aria-label={`Remove ${line.description}`} onClick={() => void edit(control, 'remove_invoice_line', { lineId: line.lineId })}>Remove</button>
                   </td>
                 </tr>
               );
