@@ -1,0 +1,40 @@
+{
+  "kind": "diligent.theme",
+  "schema": 1,
+  "id": "theme_a0123456789b",
+  "name": "Workshop Dusk",
+  "startedFrom": "gruvbox",
+  "light": {
+    "seeds": {
+      "window": "#fbf1c7",
+      "sidebar": "#f2e5bc",
+      "raised": "#f9f5d7",
+      "border": "#d5c4a1",
+      "text": "#3c3836",
+      "muted": "#665c54",
+      "accent": "#076678",
+      "green": "#427b58",
+      "yellow": "#b57614",
+      "red": "#9d0006"
+    },
+    "set": {
+      "accent": "#805117",
+      "text-muted": "#f2e5bc"
+    }
+  },
+  "dark": {
+    "seeds": {
+      "window": "#282828",
+      "sidebar": "#1d2021",
+      "raised": "#3c3836",
+      "border": "#504945",
+      "text": "#ebdbb2",
+      "muted": "#aea08d",
+      "accent": "#83a598",
+      "green": "#8ec07c",
+      "yellow": "#fabd2f",
+      "red": "#fb4934"
+    },
+    "set": {}
+  }
+}

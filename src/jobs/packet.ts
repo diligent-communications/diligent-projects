@@ -2,7 +2,7 @@ import type { ContractWording } from '../billing/contract-wording.ts';
 import { businessLetterhead, type BusinessLetterhead } from '../billing/model.ts';
 import { wordingField } from '../billing/wording-fields.ts';
 import { sha256Hex } from '../draws/packet.ts';
-import { formatCents, formatQuantity, projectLine, readEstimateDraft, type EstimateTemplate } from '../estimate/model.ts';
+import { estimateTax, formatCents, formatQuantity, projectLine, readEstimateDraft, type EstimateTax, type EstimateTemplate } from '../estimate/model.ts';
 import { proposalContent, type ProposalCostRow, type ProposalRow } from '../estimate/proposal.ts';
 import { findScheduleTemplate, type ScheduleTemplate } from '../schedule/templates.ts';
 import { canonicalJson, type JobDocument, type JobSnapshot, type LocalRecord } from './revision.ts';
@@ -15,6 +15,7 @@ export type PacketLine = {
   quantity: number | null;
   costCents: number;
   chargeCents: number;
+  taxable?: boolean;
   explanation: string | null;
   responsibility: 'Contractor';
 };
@@ -29,9 +30,11 @@ export type Packet = {
   siteLabel: string;
   revision: number;
   taxApplied: false;
+  taxRateBps?: number | null;
+  tax?: EstimateTax;
   contractorChargeCents: number | null;
   lines: PacketLine[];
-  incomplete: { id: string; name: string; reason: string }[];
+  incomplete: { id: string; name: string; reason: string; taxable?: boolean }[];
   specifications: ProposalRow[];
   ownerPaid: PacketOwnerCost[];
   ownerPaidKnownCents: number | null;
@@ -59,15 +62,17 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
   const categoryName = new Map(template.categories.map((category) => [category.id, category.name]));
   const lines: PacketLine[] = [];
   const incomplete: Packet['incomplete'] = [];
+  const taxLines = [];
   for (const line of draft.lines) {
     const projection = projectLine(line, draft.defaultMarkupBps);
+    taxLines.push({ taxable: line.taxable, chargeCents: projection.chargeBeforeTaxCents });
     if (projection.chargeStatus !== 'ready' || projection.usedCostCents == null || projection.chargeBeforeTaxCents == null) {
       const reason = projection.chargeStatus === 'out_of_range'
         ? 'The amount is outside the range this estimate can store. This line is not in the contractor total.'
         : projection.quantityStatus === 'missing'
           ? 'Quantity is missing. This line is not in the contractor total.'
           : 'Unit cost is missing. This line is not in the contractor total.';
-      incomplete.push({ id: line.lineId, name: line.name, reason });
+      incomplete.push({ id: line.lineId, name: line.name, reason, taxable: line.taxable });
       continue;
     }
     lines.push({
@@ -78,6 +83,7 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
       quantity: line.quantityThousandths === null ? null : Number(formatQuantity(line.quantityThousandths)),
       costCents: projection.usedCostCents,
       chargeCents: projection.chargeBeforeTaxCents,
+      taxable: line.taxable,
       explanation: projection.chargeBeforeTaxCents === 0 ? line.note : null,
       responsibility: 'Contractor',
     });
@@ -116,6 +122,8 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
     siteLabel: snapshot.siteLabel,
     revision,
     taxApplied: false,
+    taxRateBps: draft.taxRateBps,
+    tax: estimateTax(draft.taxRateBps, taxLines),
     contractorChargeCents,
     lines,
     incomplete,

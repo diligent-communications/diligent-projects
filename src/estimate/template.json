@@ -20,6 +20,7 @@
               "quantityThousandths": 10000,
               "unitCostCents": 2000,
               "markupBps": 1000,
+              "taxable": true,
               "note": "Synthetic framing pieces at a starter unit cost."
             }
           ]
@@ -43,6 +44,7 @@
               "quantityThousandths": 1000,
               "unitCostCents": 0,
               "markupBps": 0,
+              "taxable": true,
               "note": "$0.00 lower-cost carpet substitution covered under the laminate flooring allowance. There is no added charge when carpet is substituted for laminate."
             },
             {
@@ -52,6 +54,7 @@
               "quantityThousandths": null,
               "unitCostCents": 45000,
               "markupBps": 1000,
+              "taxable": true,
               "note": "Opening count is unknown until the doors are measured."
             }
           ]

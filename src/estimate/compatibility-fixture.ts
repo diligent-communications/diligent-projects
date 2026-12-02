@@ -7,10 +7,10 @@ export function wholeUnits(thousandths: StoredQuantity | undefined): number | nu
 
 /** Synthetic pre-items storage fixture built from a whole-unit starter draft. */
 export function legacyEstimateForTest(draft: EstimateDraft): LegacyEstimate {
-  const { categories, items, defaultMarkupBps, lines, ...rest } = readEstimateDraft(draft);
+  const { categories, items, defaultMarkupBps, taxRateBps, lines, ...rest } = readEstimateDraft(draft);
   return {
     ...rest,
-    lines: lines.map(({ itemId, quantityThousandths, markupBps, unitCostCents, ...line }) => {
+    lines: lines.map(({ itemId, quantityThousandths, markupBps, unitCostCents, taxable, ...line }) => {
       const quantity = quantityThousandths === null ? null : Number(formatQuantity(quantityThousandths));
       if (markupBps === null || unitCostCents === null || (quantity !== null && !Number.isSafeInteger(quantity))) {
         throw new Error('Legacy fixtures require explicit markup, unit cost and whole units');
