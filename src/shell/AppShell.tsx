@@ -160,7 +160,7 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
           data-settings-index={settingsIndex || undefined}>
           <header className="bar">
             <div className="sidebar-brand">
-              {nav.back ? <NavLink entry={nav.back} className="nav-link settings-back" />
+              {nav.back ? <NavLink entry={nav.back} className="nav-link settings-back" rail={layout.collapsed} />
                 : <a className="home" href="#/"><span className="home-mark" aria-hidden="true">P</span>Projects</a>}
               {nav.back && layout.collapsed ? null : toggle}
             </div>
@@ -168,12 +168,12 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
               {nav.sections.map((section) => (
                 <div className="nav-section" key={section.heading ?? 'top'}>
                   {section.heading ? <p className="nav-head" aria-hidden="true">{section.heading}</p> : null}
-                  {section.entries.map((entry) => <NavLink key={entry.key} entry={entry} className="nav-link" />)}
+                  {section.entries.map((entry) => <NavLink key={entry.key} entry={entry} className="nav-link" rail={layout.collapsed} />)}
                 </div>
               ))}
               {nav.back ? layout.collapsed && <div className="nav-section nav-foot">{toggle}</div>
                 : <div className="nav-section nav-foot">
-                  {nav.foot.map((entry) => <NavLink key={entry.key} entry={entry} className="nav-link" />)}
+                  {nav.foot.map((entry) => <NavLink key={entry.key} entry={entry} className="nav-link" rail={layout.collapsed} />)}
                 </div>}
             </nav>
             {resizeHandle('sidebar')}
@@ -214,14 +214,14 @@ export function AppShell({ route, jobId, customer, stage, jobCount, title, meta,
           </aside>
           {paneOpen ? resizeHandle('helper') : null}
         </div>
-        <StatusBar phone={viewport > 0 && viewport <= 600} />
+        {route.name !== 'settings' && <StatusBar phone={viewport > 0 && viewport <= 600} />}
       </HelperSlotContext.Provider>
      </JobFacts.Provider>
     </HeadSlot.Provider>
   );
 }
 
-function NavLink({ entry, className }: { entry: NavEntry; className: string }) {
+function NavLink({ entry, className, rail = false }: { entry: NavEntry; className: string; rail?: boolean }) {
   const inner = (
     <>
       <Icon name={entry.icon} />
@@ -233,7 +233,7 @@ function NavLink({ entry, className }: { entry: NavEntry; className: string }) {
   if (entry.href === null) {
     return <span className={`${className} is-muted`} aria-disabled="true" data-nav={entry.key}>{inner}</span>;
   }
-  return <a className={className} href={entry.href} aria-current={entry.current ? 'page' : undefined} data-nav={entry.key}>{inner}</a>;
+  return <a className={className} href={entry.href} aria-current={entry.current ? 'page' : undefined} data-nav={entry.key} aria-label={rail ? entry.label : undefined}>{inner}</a>;
 }
 
 /**

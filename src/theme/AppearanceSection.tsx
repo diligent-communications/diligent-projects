@@ -32,17 +32,18 @@ function Feedback({ state }: { state: AppearanceState['feedback'] }) {
 
 type ThemeOption = { id: string; name: string };
 
-function ThemeMenu({ theme, custom, disabled, duplicate, remove }: {
-  theme: ThemeOption; custom: boolean; disabled: boolean; duplicate: () => void; remove: () => void;
+function ThemeMenu({ theme, custom, canEdit, duplicate, remove, exportTheme }: {
+  theme: ThemeOption; custom: boolean; canEdit: boolean; duplicate: () => void; remove: () => void; exportTheme: () => void;
 }) {
   const id = useId();
   const menu = useRef<HTMLDivElement>(null);
   return <>
-    <button type="button" className="button theme-more" aria-label={`More ${theme.name}`} popoverTarget={id} disabled={disabled}>More</button>
+    <button type="button" className="button theme-more" aria-label={`More ${theme.name}`} popoverTarget={id}>More</button>
     <div ref={menu} id={id} popover="auto" className="theme-menu" role="group" aria-label={theme.name}>
-      {custom && <a href={themeEditorHref(theme.id)} onClick={() => menu.current?.hidePopover()}>Edit</a>}
-      <button type="button" onClick={() => { menu.current?.hidePopover(); duplicate(); }}>Duplicate</button>
-      {custom && <button type="button" onClick={() => { menu.current?.hidePopover(); remove(); }}>Delete</button>}
+      {custom && canEdit && <a href={themeEditorHref(theme.id)} onClick={() => menu.current?.hidePopover()}>Edit</a>}
+      <button type="button" disabled={!canEdit} onClick={() => { menu.current?.hidePopover(); duplicate(); }}>Duplicate</button>
+      <button type="button" aria-label={`Export ${theme.name}`} onClick={() => { menu.current?.hidePopover(); exportTheme(); }}>Export</button>
+      {custom && <button type="button" disabled={!canEdit} onClick={() => { menu.current?.hidePopover(); remove(); }}>Delete</button>}
     </div>
   </>;
 }
@@ -105,9 +106,8 @@ export function AppearanceRows({ groups: [modeGroup, themeGroup, customGroup], s
             <Swatches seeds={light} form="light" />
             <Swatches seeds={dark} form="dark" />
           </span>
-          <button type="button" className="button theme-export" aria-label={`Export ${name}`}
-            onClick={() => void exportTheme(themeId)}>Export</button>
-          <ThemeMenu theme={{ id: themeId, name }} custom={custom} disabled={!state.canChoose}
+          <ThemeMenu theme={{ id: themeId, name }} custom={custom} canEdit={state.canChoose}
+            exportTheme={() => void exportTheme(themeId)}
             duplicate={() => setDialog({ name: 'new', source: { id: themeId, name } })}
             remove={() => { setDeleteError(undefined); setDialog({ name: 'delete', theme: { id: themeId, name } }); }} />
           {themeTarget === themeId ? <Feedback state={state.feedback} /> : null}

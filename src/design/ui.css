@@ -34,6 +34,10 @@
   }
 }
 
+:root:has(.app-shell[data-route="settings"]) {
+  --status-room: 0px;
+}
+
 ::selection {
   background: var(--theme-accent-tint);
   color: var(--theme-text);
