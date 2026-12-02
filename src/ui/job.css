@@ -833,3 +833,21 @@
   justify-content: flex-end;
   gap: var(--base-size-8);
 }
+
+@media (min-width: 601px) {
+  .view-head:has(.estimate-head-figures) .view-job-heading {
+    flex: 0 1 auto;
+  }
+
+  .view-head:has(.estimate-head-figures) .view-job-identity > :first-child {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .view-head:has(.estimate-head-figures) .view-meta {
+    flex: 0 0 auto;
+  }
+}
