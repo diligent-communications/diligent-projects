@@ -21,10 +21,10 @@ export function estimateLockState(store: JobStore, record: DrawsRecord | null, j
   const accepted = store.readSnapshots(job.snapshot.jobId).find(({ revision, snapshot }) => {
     const at = dated.get(revision);
     if (at && at > original.at) return false;
-    const lines = snapshot.draft?.lines;
-    return lines?.length === approved.length && lines.every((line, index) => {
+    const draft = readEstimateSnapshot(snapshot).draft;
+    return draft?.lines.length === approved.length && draft.lines.every((line, index) => {
       const originalLine = approved[index];
-      return originalLine?.lineId === line.lineId && originalLine.approvedCents === projectLine(line).chargeBeforeTaxCents;
+      return originalLine?.lineId === line.lineId && originalLine.approvedCents === projectLine(line, draft.defaultMarkupBps).chargeBeforeTaxCents;
     });
   });
   const estimateRevision = accepted?.revision ?? null;
@@ -65,11 +65,12 @@ function lockedFields(draft: StructuredEstimate) {
   return [
     draft.templateId,
     draft.taxApplied,
+    draft.defaultMarkupBps,
     draft.proposal ?? null,
     draft.categories.map(({ categoryId, code }) => [categoryId, code]),
     draft.items.map(({ itemId, categoryId, code }) => [itemId, categoryId, code]),
     draft.lines.map((line) => [
-      line.lineId, line.categoryId, line.itemId, line.unit, line.quantity, line.unitCostCents, line.markupBps, line.manualCostCents, line.link,
+      line.lineId, line.categoryId, line.itemId, line.unit, line.quantityThousandths, line.unitCostCents, line.markupBps, line.manualCostCents, line.link,
     ]),
   ];
 }

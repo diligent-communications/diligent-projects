@@ -1,7 +1,8 @@
+import { wholeUnits } from '../estimate/compatibility-fixture.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { deriveDraft, freezeTemplate, setManualCost, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
+import { deriveDraft, freezeTemplate, readEstimateDraft, setManualCost, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
 import { putProposalRow, setProposalPlans } from '../estimate/proposal.ts';
 import { pendingEditsBlockPreview, prunePendingEdits, type PendingEstimateEdits } from '../estimate/quantity-input.ts';
 import { recordAfterApiRefresh, recordAfterTabBroadcast } from './reconcile.ts';
@@ -32,7 +33,7 @@ import { adoptLatestApiCopy, documentRemovalResult, isContentRefusal, liveRecord
 const template = freezeTemplate(JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate);
 
 function quantityOf(snapshot: JobSnapshot) {
-  return snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity;
+  return wholeUnits(snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantityThousandths);
 }
 
 function priced(jobId: string, quantity: number): JobSnapshot {
@@ -1397,7 +1398,8 @@ test('a sync write holding a number JSON cannot carry is refused unsent, never s
   useJobStorage(memory.store);
   const jobId = 'SYN-NON-FINITE';
   const start = priced(jobId, 10);
-  const broken = { ...start, draft: { ...start.draft!, lines: start.draft!.lines.map((line) => line.lineId === 'materials' ? { ...line, quantity: Infinity } : line) } };
+  const draft = readEstimateDraft(start.draft!);
+  const broken = { ...start, draft: { ...draft, lines: draft.lines.map((line) => line.lineId === 'materials' ? { ...line, quantityThousandths: Infinity } : line) } };
   await memory.store.saveRecord(record(broken, {
     pending: { opId: 'op-non-finite', snapshot: broken, submitted: false },
     saveState: 'local',

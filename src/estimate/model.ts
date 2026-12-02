@@ -1,4 +1,6 @@
 import type { EstimateProposal } from './proposal.ts';
+import { estimateTemplate } from './templates.ts';
+export { freezeTemplate } from './templates.ts';
 
 export type LineLink = 'calculated' | 'overridden';
 
@@ -6,9 +8,9 @@ export type TemplateLine = {
   id: string;
   name: string;
   unit: string;
-  quantity: number | null;
-  unitCostCents: number;
-  markupBps: number;
+  quantityThousandths: number | null;
+  unitCostCents: number | null;
+  markupBps: number | null;
   note: string;
 };
 
@@ -29,48 +31,76 @@ export type TemplateCategory = {
 export type EstimateTemplate = {
   id: string;
   name: string;
+  defaultMarkupBps: number;
   categories: TemplateCategory[];
 };
 
-export type DraftLine = {
+type LineFields = {
   lineId: string;
   categoryId: string;
   itemId?: string;
   name: string;
   unit: string;
   note: string;
-  quantity: number | null;
-  unitCostCents: number;
-  markupBps: number;
   manualCostCents: number | null;
   link: LineLink;
+};
+
+export type LegacyDraftLine = LineFields & {
+  quantity: number | null;
+  quantityThousandths?: never;
+  unitCostCents: number;
+  markupBps: number;
+};
+
+/** A digit string carries an older whole quantity whose thousandths cannot fit in a safe integer. */
+export type StoredQuantity = number | string | null;
+
+export type DraftLine = LineFields & {
+  itemId: string;
+  quantity?: never;
+  quantityThousandths: StoredQuantity;
+  unitCostCents: number | null;
+  markupBps: number | null;
 };
 
 export type EstimateCategory = { categoryId: string; code: string; name: string };
 export type EstimateItem = { itemId: string; categoryId: string; code: string; name: string };
 
-export type EstimateDraft = {
+type DraftFields = {
   jobId: string;
   templateId: string;
   templateName: string;
   taxApplied: false;
-  categories?: EstimateCategory[];
-  items?: EstimateItem[];
-  lines: DraftLine[];
   proposal?: EstimateProposal;
 };
 
-export type StructuredEstimate = EstimateDraft & {
+export type LegacyEstimate = DraftFields & {
+  defaultMarkupBps?: never;
+  categories?: EstimateCategory[];
+  items?: EstimateItem[];
+  lines: LegacyDraftLine[];
+};
+
+export type StructuredEstimate = DraftFields & {
+  defaultMarkupBps: number;
   categories: EstimateCategory[];
   items: EstimateItem[];
-  lines: (DraftLine & { itemId: string })[];
+  lines: DraftLine[];
+};
+
+export type EstimateDraft = DraftFields & {
+  defaultMarkupBps?: number;
+  categories?: EstimateCategory[];
+  items?: EstimateItem[];
+  lines: (DraftLine | LegacyDraftLine)[];
 };
 
 export type ChargeStatus = 'ready' | 'missing' | 'out_of_range';
 
 export type ProjectedLine = {
   lineId: string;
-  quantity: number | null;
+  quantityThousandths: StoredQuantity;
   quantityStatus: 'missing' | 'present';
   link: LineLink;
   manualCostCents: number | null;
@@ -94,8 +124,9 @@ export type LineTableRow = {
   name: string;
   unit: string;
   note: string;
-  unitCostCents: number;
+  unitCostCents: number | null;
   markupBps: number;
+  markupSource: 'default' | 'line';
   projection: ProjectedLine;
 };
 
@@ -104,48 +135,57 @@ export type EstimateTableRow = CategoryTableRow | LineTableRow;
 export class EstimateInputError extends Error {
   readonly code: string;
 
-  constructor(code: string) {
-    super(code);
+  constructor(code: string, message = code) {
+    super(message);
     this.name = 'EstimateInputError';
     this.code = code;
   }
 }
 
-function freeze<T>(value: T): T {
-  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
-    for (const child of Object.values(value)) freeze(child);
-    Object.freeze(value);
-  }
-  return value;
-}
-
-export function freezeTemplate(template: EstimateTemplate): EstimateTemplate {
-  return freeze(structuredClone(template));
-}
-
-export function hasEstimateItems(draft: EstimateDraft): draft is StructuredEstimate {
+export function hasEstimateItems(draft: EstimateDraft): boolean {
   return draft.categories !== undefined && draft.items !== undefined;
 }
 
-/** Read a saved estimate. A flat line always becomes its own item, in saved order. */
-export function readEstimateDraft(draft: EstimateDraft, template?: EstimateTemplate): StructuredEstimate {
-  if (hasEstimateItems(draft)) return draft;
+function readWholeQuantity(quantity: number | null): StoredQuantity {
+  if (quantity === null) return null;
+  const thousandths = quantity * 1000;
+  return Number.isSafeInteger(thousandths) ? thousandths : `${quantity}000`;
+}
+
+export function isOversizedLegacyQuantity(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^[1-9]\d{12,15}000$/.test(value)) return false;
+  const units = Number(value.slice(0, -3));
+  return Number.isSafeInteger(units) && !Number.isSafeInteger(units * 1000);
+}
+
+/** Read a saved estimate without persisting it. A flat line becomes its own item, in saved order. */
+export function readEstimateDraft(draft: EstimateDraft): StructuredEstimate {
+  if (draft.defaultMarkupBps !== undefined) return draft as StructuredEstimate;
+  const legacy = draft as LegacyEstimate;
+  const template = estimateTemplate(draft.templateId);
+  const defaultMarkupBps = template?.defaultMarkupBps ?? 0;
+  if (draft.categories && draft.items) {
+    const lines = legacy.lines.map(({ quantity, ...line }) => ({
+      ...line, itemId: line.itemId!, quantityThousandths: readWholeQuantity(quantity),
+    }));
+    return { ...draft, defaultMarkupBps, categories: draft.categories, items: draft.items, lines };
+  }
   const templateCategories = new Map(template?.categories.map((category) => [category.id, category]));
   const categories = new Map<string, EstimateCategory>();
   const items: EstimateItem[] = [];
-  const lines = draft.lines.map((line) => {
+  const lines = legacy.lines.map(({ quantity, ...line }) => {
     const { categoryId, lineId, name } = line;
     if (!categories.has(categoryId)) {
       const category = templateCategories.get(categoryId);
       categories.set(categoryId, { categoryId, code: category?.code ?? '', name: category?.name ?? categoryId });
     }
     items.push({ itemId: lineId, categoryId, code: '', name });
-    return { ...line, itemId: lineId };
+    return { ...line, itemId: lineId, quantityThousandths: readWholeQuantity(quantity) };
   });
-  return { ...draft, categories: [...categories.values()], items, lines };
+  return { ...draft, defaultMarkupBps, categories: [...categories.values()], items, lines };
 }
 
-export function deriveDraft(template: EstimateTemplate, jobId: string): EstimateDraft {
+export function deriveDraft(template: EstimateTemplate, jobId: string): StructuredEstimate {
   const categories: EstimateCategory[] = [];
   const items: EstimateItem[] = [];
   const lines: StructuredEstimate['lines'] = [];
@@ -161,7 +201,7 @@ export function deriveDraft(template: EstimateTemplate, jobId: string): Estimate
           name: line.name,
           unit: line.unit,
           note: line.note,
-          quantity: line.quantity,
+          quantityThousandths: line.quantityThousandths,
           unitCostCents: line.unitCostCents,
           markupBps: line.markupBps,
           manualCostCents: null,
@@ -174,6 +214,7 @@ export function deriveDraft(template: EstimateTemplate, jobId: string): Estimate
     jobId,
     templateId: template.id,
     templateName: template.name,
+    defaultMarkupBps: template.defaultMarkupBps,
     taxApplied: false,
     categories,
     items,
@@ -181,46 +222,184 @@ export function deriveDraft(template: EstimateTemplate, jobId: string): Estimate
   };
 }
 
-function replaceLine(draft: EstimateDraft, lineId: string, change: Partial<DraftLine>): EstimateDraft {
-  const index = draft.lines.findIndex((line) => line.lineId === lineId);
-  const current = draft.lines[index];
-  if (!current) throw new EstimateInputError(`unknown_line:${lineId}`);
-  const lines = draft.lines.slice();
-  lines[index] = { ...current, ...change };
-  return { ...draft, lines };
-}
-
 export const maxEstimateLineNameLength = 500;
 export const maxUnlockReasonLength = 500;
+export const maxEstimateMarkupBps = 1_000_000;
 
-export function renameEstimateLine(draft: EstimateDraft, lineId: string, name: string): EstimateDraft {
-  return replaceLine(draft, lineId, { name: name.trim() });
+function entry<T>(entries: readonly T[], key: keyof T, id: string, kind: 'category' | 'item' | 'line'): T {
+  const result = entries.find((candidate) => candidate[key] === id);
+  if (!result) throw new EstimateInputError(`unknown_${kind}:${id}`);
+  return result;
 }
 
-function assertStoredLine(draft: EstimateDraft, lineId: string): EstimateDraft {
-  const line = draft.lines.find((item) => item.lineId === lineId);
-  if (!line) throw new EstimateInputError(`unknown_line:${lineId}`);
-  if (projectLine(line).chargeStatus === 'out_of_range') throw new EstimateInputError('amount_out_of_range');
-  return draft;
+function put<T>(entries: readonly T[], current: T | undefined, next: T): T[] {
+  return current ? entries.map((candidate) => candidate === current ? next : candidate) : [...entries, next];
 }
 
-export function setQuantity(draft: EstimateDraft, lineId: string, quantity: number | null): EstimateDraft {
-  if (quantity !== null && (!Number.isSafeInteger(quantity) || quantity < 0)) {
-    throw new EstimateInputError('quantity_not_whole_number');
+function move<T>(entries: readonly T[], current: T, next: T, before: T | null): T[] {
+  if (current === before) return [...entries];
+  const result = entries.filter((candidate) => candidate !== current);
+  result.splice(before === null ? result.length : result.indexOf(before), 0, next);
+  return result;
+}
+
+function nameFor(name: string | undefined, current: string | undefined, max: number): string {
+  if (name === undefined && current !== undefined) return current;
+  if (name === undefined || name.trim() === '' || name.length > max) {
+    throw new EstimateInputError(`invalid_input:name must be 1 to ${max} characters`);
   }
-  return assertStoredLine(replaceLine(draft, lineId, { quantity }), lineId);
+  return name.trim();
 }
 
-export function setManualCost(draft: EstimateDraft, lineId: string, manualCostCents: number): EstimateDraft {
+function checkText(field: string, value: string | undefined, max: number): void {
+  if (value !== undefined && value.length > max) {
+    throw new EstimateInputError(`invalid_input:${field} must be at most ${max} characters`);
+  }
+}
+
+function checkWhole(field: string, value: number | null | undefined, max = Number.MAX_SAFE_INTEGER): void {
+  if (value != null && (!Number.isSafeInteger(value) || value < 0 || value > max)) {
+    throw new EstimateInputError(`invalid_input:${field} must be a whole number from 0 to ${max}`);
+  }
+}
+
+export function setDefaultMarkup(draft: StructuredEstimate, markupBps: number): StructuredEstimate {
+  checkWhole('markupBps', markupBps, maxEstimateMarkupBps);
+  return assertEstimateAmounts({ ...draft, defaultMarkupBps: markupBps });
+}
+
+export function putCategory(draft: StructuredEstimate, { categoryId, code, name }: {
+  categoryId: string; code?: string; name?: string;
+}): StructuredEstimate {
+  const current = draft.categories.find((category) => category.categoryId === categoryId);
+  checkText('code', code, 20);
+  const next = { categoryId, code: code ?? current?.code ?? '', name: nameFor(name, current?.name, 200) };
+  return { ...draft, categories: put(draft.categories, current, next) };
+}
+
+export function moveCategory(draft: StructuredEstimate, categoryId: string, beforeCategoryId: string | null): StructuredEstimate {
+  const current = entry(draft.categories, 'categoryId', categoryId, 'category');
+  const before = beforeCategoryId === null ? null : entry(draft.categories, 'categoryId', beforeCategoryId, 'category');
+  return { ...draft, categories: move(draft.categories, current, current, before) };
+}
+
+export function removeCategory(draft: StructuredEstimate, categoryId: string): StructuredEstimate {
+  const current = entry(draft.categories, 'categoryId', categoryId, 'category');
+  if (draft.items.some((item) => item.categoryId === categoryId)) {
+    throw new EstimateInputError(`category_not_empty:${categoryId}`);
+  }
+  return { ...draft, categories: draft.categories.filter((category) => category !== current) };
+}
+
+export function putItem(draft: StructuredEstimate, { itemId, categoryId, code, name }: {
+  itemId: string; categoryId?: string; code?: string; name?: string;
+}): StructuredEstimate {
+  const current = draft.items.find((item) => item.itemId === itemId);
+  const parentId = categoryId ?? current?.categoryId;
+  if (parentId === undefined) throw new EstimateInputError('invalid_input:categoryId is required for a new item');
+  if (current && parentId !== current.categoryId) throw new EstimateInputError('invalid_input:use move_item to change an item’s category');
+  entry(draft.categories, 'categoryId', parentId, 'category');
+  checkText('code', code, 20);
+  const next = { itemId, categoryId: parentId, code: code ?? current?.code ?? '', name: nameFor(name, current?.name, 500) };
+  return { ...draft, items: put(draft.items, current, next) };
+}
+
+export function moveItem(draft: StructuredEstimate, itemId: string, categoryId: string | undefined, beforeItemId: string | null): StructuredEstimate {
+  const current = entry(draft.items, 'itemId', itemId, 'item');
+  const parentId = categoryId ?? current.categoryId;
+  entry(draft.categories, 'categoryId', parentId, 'category');
+  const before = beforeItemId === null ? null : entry(draft.items, 'itemId', beforeItemId, 'item');
+  if (before && before.categoryId !== parentId) throw new EstimateInputError('invalid_input:beforeItemId must be in the destination category');
+  const lines = parentId === current.categoryId ? draft.lines
+    : draft.lines.map((line) => line.itemId === itemId ? { ...line, categoryId: parentId } : line);
+  return { ...draft, items: move(draft.items, current, { ...current, categoryId: parentId }, before), lines };
+}
+
+export function removeItem(draft: StructuredEstimate, itemId: string): StructuredEstimate {
+  const current = entry(draft.items, 'itemId', itemId, 'item');
+  return { ...draft, items: draft.items.filter((item) => item !== current), lines: draft.lines.filter((line) => line.itemId !== itemId) };
+}
+
+export function putLine(draft: StructuredEstimate, { lineId, itemId, name, unit, unitCostCents, markupBps, quantityThousandths, note }: {
+  lineId: string; itemId?: string; name?: string; unit?: string; unitCostCents?: number | null;
+  markupBps?: number | null; quantityThousandths?: number | null; note?: string;
+}): StructuredEstimate {
+  const current = draft.lines.find((line) => line.lineId === lineId);
+  const parentId = itemId ?? current?.itemId;
+  if (parentId === undefined) throw new EstimateInputError('invalid_input:itemId is required for a new line');
+  if (current && parentId !== current.itemId) throw new EstimateInputError('invalid_input:use move_line to change a line’s item');
+  const { categoryId } = entry(draft.items, 'itemId', parentId, 'item');
+  checkText('unit', unit, 40);
+  checkText('note', note, 1000);
+  checkWhole('unitCostCents', unitCostCents);
+  checkWhole('markupBps', markupBps);
+  checkWhole('quantityThousandths', quantityThousandths);
+  const next: DraftLine = {
+    lineId, itemId: parentId, categoryId, name: nameFor(name, current?.name, maxEstimateLineNameLength),
+    unit: unit ?? current?.unit ?? '', note: note ?? current?.note ?? '',
+    unitCostCents: unitCostCents === undefined ? current?.unitCostCents ?? null : unitCostCents,
+    markupBps: markupBps === undefined ? current?.markupBps ?? null : markupBps,
+    quantityThousandths: quantityThousandths === undefined ? current?.quantityThousandths ?? null : quantityThousandths,
+    manualCostCents: current?.manualCostCents ?? null, link: current?.link ?? 'calculated',
+  };
+  return assertEstimateAmounts({ ...draft, lines: put(draft.lines, current, next) });
+}
+
+export function moveLine(draft: StructuredEstimate, lineId: string, itemId: string | undefined, beforeLineId: string | null): StructuredEstimate {
+  const current = entry(draft.lines, 'lineId', lineId, 'line');
+  const parent = entry(draft.items, 'itemId', itemId ?? current.itemId, 'item');
+  const before = beforeLineId === null ? null : entry(draft.lines, 'lineId', beforeLineId, 'line');
+  if (before && before.itemId !== parent.itemId) throw new EstimateInputError('invalid_input:beforeLineId must be in the destination item');
+  const next = { ...current, itemId: parent.itemId, categoryId: parent.categoryId };
+  return { ...draft, lines: move(draft.lines, current, next, before) };
+}
+
+export function removeLine(draft: StructuredEstimate, lineId: string): StructuredEstimate {
+  const current = entry(draft.lines, 'lineId', lineId, 'line');
+  return { ...draft, lines: draft.lines.filter((line) => line !== current) };
+}
+
+export function renameEstimateCategory(draft: StructuredEstimate, categoryId: string, name: string): StructuredEstimate {
+  const current = entry(draft.categories, 'categoryId', categoryId, 'category');
+  return putCategory(draft, { categoryId: current.categoryId, name });
+}
+
+export function renameEstimateItem(draft: StructuredEstimate, itemId: string, name: string): StructuredEstimate {
+  const current = entry(draft.items, 'itemId', itemId, 'item');
+  return putItem(draft, { itemId: current.itemId, name });
+}
+
+function replaceLine(draft: EstimateDraft, lineId: string, change: Partial<DraftLine>): StructuredEstimate {
+  const estimate = readEstimateDraft(draft);
+  const current = entry(estimate.lines, 'lineId', lineId, 'line');
+  return { ...estimate, lines: put(estimate.lines, current, { ...current, ...change }) };
+}
+
+export function renameEstimateLine(draft: EstimateDraft, lineId: string, name: string): StructuredEstimate {
+  return replaceLine(draft, lineId, { name: nameFor(name, undefined, maxEstimateLineNameLength) });
+}
+
+export function setQuantityThousandths(draft: EstimateDraft, lineId: string, quantityThousandths: number | null): StructuredEstimate {
+  checkWhole('quantityThousandths', quantityThousandths);
+  return assertEstimateAmounts(replaceLine(draft, lineId, { quantityThousandths }));
+}
+
+export function setQuantity(draft: EstimateDraft, lineId: string, quantity: number | null): StructuredEstimate {
+  checkWhole('quantity', quantity);
+  const thousandths = quantity === null ? null : quantity * 1000;
+  if (thousandths !== null && !Number.isSafeInteger(thousandths)) throw new EstimateInputError('amount_out_of_range');
+  return setQuantityThousandths(draft, lineId, thousandths);
+}
+
+export function setManualCost(draft: EstimateDraft, lineId: string, manualCostCents: number): StructuredEstimate {
   if (!Number.isSafeInteger(manualCostCents) || manualCostCents < 0) {
     throw new EstimateInputError('manual_cost_not_whole_cents');
   }
-  return assertStoredLine(replaceLine(draft, lineId, { manualCostCents, link: 'overridden' }), lineId);
+  return assertEstimateAmounts(replaceLine(draft, lineId, { manualCostCents, link: 'overridden' }));
 }
 
-export function reconnect(draft: EstimateDraft, lineId: string): EstimateDraft {
-  // The calculated cost may be outside the stored range even when the manual cost was not, so check it like any edit.
-  return assertStoredLine(replaceLine(draft, lineId, { link: 'calculated' }), lineId);
+export function reconnect(draft: EstimateDraft, lineId: string): StructuredEstimate {
+  return assertEstimateAmounts(replaceLine(draft, lineId, { link: 'calculated' }));
 }
 
 export function chargeBeforeTaxCents(costCents: number, markupBps: number): number {
@@ -237,64 +416,60 @@ export function chargeBeforeTaxCents(costCents: number, markupBps: number): numb
   return Math.floor((product + 5000) / 10000);
 }
 
-function outOfRange(line: DraftLine, proposedCostCents: number | null): ProjectedLine {
-  return {
-    lineId: line.lineId,
-    quantity: line.quantity,
-    quantityStatus: line.quantity == null ? 'missing' : 'present',
-    link: line.link,
-    manualCostCents: line.manualCostCents,
-    proposedCostCents: proposedCostCents != null && Number.isSafeInteger(proposedCostCents) ? proposedCostCents : null,
-    usedCostCents: null,
-    chargeBeforeTaxCents: null,
-    chargeStatus: 'out_of_range',
-    taxApplied: false,
-  };
+export function effectiveMarkup(line: DraftLine, defaultMarkupBps: number): number {
+  return line.markupBps ?? defaultMarkupBps;
 }
 
-export function projectLine(line: DraftLine): ProjectedLine {
-  const proposedCostCents = line.quantity == null ? null : line.quantity * line.unitCostCents;
-  if (proposedCostCents != null && !Number.isSafeInteger(proposedCostCents)) return outOfRange(line, proposedCostCents);
-  const usedCostCents = line.link === 'overridden' ? line.manualCostCents : proposedCostCents;
-  if (line.link === 'overridden' && usedCostCents == null) {
-    throw new EstimateInputError('overridden_without_manual_cost');
-  }
-  if (usedCostCents == null) {
-    return {
-      lineId: line.lineId,
-      quantity: line.quantity,
-      quantityStatus: 'missing',
-      link: line.link,
-      manualCostCents: line.manualCostCents,
-      proposedCostCents,
-      usedCostCents: null,
-      chargeBeforeTaxCents: null,
-      chargeStatus: 'missing',
-      taxApplied: false,
-    };
-  }
-  const product = usedCostCents * (10000 + line.markupBps);
-  if (!Number.isSafeInteger(product)) return outOfRange(line, proposedCostCents);
+export function formatQuantity(thousandths: StoredQuantity): string {
+  if (thousandths === null) return '';
+  const digits = String(thousandths).padStart(4, '0');
+  const fraction = digits.slice(-3).replace(/0+$/, '');
+  return fraction ? digits.slice(0, -3) + '.' + fraction : digits.slice(0, -3);
+}
+
+export function projectLine(line: DraftLine, defaultMarkupBps: number): ProjectedLine {
+  const { quantityThousandths, unitCostCents, manualCostCents, lineId, link } = line;
+  const cost = quantityThousandths === null || unitCostCents === null
+    ? null : (BigInt(quantityThousandths) * BigInt(unitCostCents) + 500n) / 1000n;
+  const outOfRange = cost !== null && cost > BigInt(Number.MAX_SAFE_INTEGER);
+  const proposedCostCents = cost === null || outOfRange ? null : Number(cost);
+  const projection: ProjectedLine = {
+    lineId, quantityThousandths, link, manualCostCents, proposedCostCents,
+    quantityStatus: quantityThousandths === null ? 'missing' : 'present',
+    usedCostCents: null, chargeBeforeTaxCents: null,
+    chargeStatus: outOfRange ? 'out_of_range' : 'missing', taxApplied: false,
+  };
+  if (outOfRange) return projection;
+  const usedCostCents = link === 'overridden' ? manualCostCents : proposedCostCents;
+  if (link === 'overridden' && usedCostCents === null) throw new EstimateInputError('overridden_without_manual_cost');
+  if (usedCostCents === null) return projection;
   try {
-    return {
-      lineId: line.lineId,
-      quantity: line.quantity,
-      quantityStatus: line.quantity == null ? 'missing' : 'present',
-      link: line.link,
-      manualCostCents: line.manualCostCents,
-      proposedCostCents,
-      usedCostCents,
-      chargeBeforeTaxCents: chargeBeforeTaxCents(usedCostCents, line.markupBps),
-      chargeStatus: 'ready',
-      taxApplied: false,
-    };
+    const charge = chargeBeforeTaxCents(usedCostCents, effectiveMarkup(line, defaultMarkupBps));
+    return { ...projection, usedCostCents, chargeBeforeTaxCents: charge, chargeStatus: 'ready' };
   } catch (error) {
-    if (error instanceof EstimateInputError && error.code === 'amount_out_of_range') return outOfRange(line, proposedCostCents);
+    if (error instanceof EstimateInputError && error.code === 'amount_out_of_range') {
+      return { ...projection, chargeStatus: 'out_of_range' };
+    }
     throw error;
   }
 }
 
-function lineRow(line: DraftLine): LineTableRow {
+export function assertEstimateAmounts(draft: StructuredEstimate): StructuredEstimate {
+  let total = 0;
+  for (const line of draft.lines) {
+    const projection = projectLine(line, draft.defaultMarkupBps);
+    if (projection.chargeStatus === 'out_of_range') {
+      throw new EstimateInputError('amount_out_of_range', `line ${line.lineId} amount is outside the range this estimate can store`);
+    }
+    total += projection.chargeBeforeTaxCents ?? 0;
+    if (!Number.isSafeInteger(total)) {
+      throw new EstimateInputError('amount_out_of_range', 'estimate total is outside the range this estimate can store');
+    }
+  }
+  return draft;
+}
+
+function lineRow(line: DraftLine, defaultMarkupBps: number): LineTableRow {
   return {
     kind: 'line',
     lineId: line.lineId,
@@ -303,29 +478,38 @@ function lineRow(line: DraftLine): LineTableRow {
     unit: line.unit,
     note: line.note,
     unitCostCents: line.unitCostCents,
-    markupBps: line.markupBps,
-    projection: projectLine(line),
+    markupBps: effectiveMarkup(line, defaultMarkupBps),
+    markupSource: line.markupBps === null ? 'default' : 'line',
+    projection: projectLine(line, defaultMarkupBps),
   };
 }
 
-/**
- * The table rows of a saved estimate. A started estimate is an independent copy of its template, so the rows are the
- * draft's own lines, grouped by saved category. The template supplies category labels for flat estimates.
- */
-export function estimateRows(template: EstimateTemplate, draft: EstimateDraft): EstimateTableRow[] {
-  const estimate = readEstimateDraft(draft, template);
-  const groups = new Map<string, DraftLine[]>();
+/** Read the draft's own rows in category, item and line order. */
+export function estimateRows(_template: EstimateTemplate, draft: EstimateDraft): EstimateTableRow[] {
+  const estimate = readEstimateDraft(draft);
+  const linesByItem = new Map<string, DraftLine[]>();
   for (const line of estimate.lines) {
-    const group = groups.get(line.categoryId);
-    if (group) group.push(line);
-    else groups.set(line.categoryId, [line]);
+    const lines = linesByItem.get(line.itemId);
+    if (lines) lines.push(line);
+    else linesByItem.set(line.itemId, [line]);
+  }
+  const linesByCategory = new Map<string, DraftLine[]>();
+  for (const item of estimate.items) {
+    const lines = linesByItem.get(item.itemId);
+    if (!lines) continue;
+    const categoryLines = linesByCategory.get(item.categoryId);
+    if (categoryLines) {
+      for (const line of lines) categoryLines.push(line);
+    } else {
+      linesByCategory.set(item.categoryId, lines);
+    }
   }
   const rows: EstimateTableRow[] = [];
   for (const { categoryId, name } of estimate.categories) {
-    const lines = groups.get(categoryId);
+    const lines = linesByCategory.get(categoryId);
     if (!lines) continue;
     rows.push({ kind: 'category', categoryId, name });
-    for (const line of lines) rows.push(lineRow(line));
+    for (const line of lines) rows.push(lineRow(line, estimate.defaultMarkupBps));
   }
   return rows;
 }
@@ -370,8 +554,7 @@ export function formatCents(cents: number | null): string {
 }
 
 export function formatMarkup(markupBps: number): string {
-  if (markupBps % 100 === 0) return `${markupBps / 100}%`;
-  return `${markupBps} bps`;
+  return `${markupBps / 100}%`;
 }
 
 export function parseManualCostCents(text: string): number | null {
@@ -407,9 +590,11 @@ export function calculationText(row: LineTableRow): string {
     if (projection.link === 'overridden' && projection.usedCostCents != null && projection.chargeBeforeTaxCents != null) {
       return `Manual cost ${formatCents(projection.usedCostCents)} plus ${formatMarkup(row.markupBps)} markup = ${formatCents(projection.chargeBeforeTaxCents)} charge.`;
     }
-    return 'Quantity is unknown, so the calculated cost is unknown.';
+    return projection.quantityStatus === 'missing'
+      ? 'Quantity is unknown, so the calculated cost is unknown.'
+      : 'Unit cost is unknown, so the calculated cost is unknown.';
   }
-  const quantityStep = `${projection.quantity} × ${formatCents(row.unitCostCents)} = ${formatCents(projection.proposedCostCents)}`;
+  const quantityStep = `${formatQuantity(projection.quantityThousandths)} × ${formatCents(row.unitCostCents)} = ${formatCents(projection.proposedCostCents)}`;
   if (projection.usedCostCents == null || projection.chargeBeforeTaxCents == null) return quantityStep;
   const used = projection.link === 'overridden'
     ? `Manual cost ${formatCents(projection.usedCostCents)} replaces that calculated cost`

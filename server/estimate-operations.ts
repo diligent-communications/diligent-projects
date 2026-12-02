@@ -5,26 +5,41 @@
  * on is `catalog.ts`; `operations.ts` registers this workflow.
  */
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import {
   EstimateInputError,
+  assertEstimateAmounts,
   calculationText,
   deriveDraft,
   estimateRows,
   estimateTotalLabel,
   formatCents,
-  freezeTemplate,
   hasEstimateItems,
+  isOversizedLegacyQuantity,
   maxEstimateLineNameLength,
-  projectLine,
+  maxEstimateMarkupBps,
+  moveCategory,
+  moveItem,
+  moveLine,
+  putCategory,
+  putItem,
+  putLine,
   readEstimateDraft,
   reconnect,
+  removeCategory,
+  removeItem,
+  removeLine,
+  renameEstimateCategory,
+  renameEstimateItem,
   renameEstimateLine,
+  setDefaultMarkup,
   setManualCost,
   setQuantity,
+  setQuantityThousandths,
   type EstimateDraft,
   type EstimateTemplate,
+  type StructuredEstimate,
 } from '../src/estimate/model.ts';
+import { estimateTemplate, starterTemplate } from '../src/estimate/templates.ts';
 import {
   maxProposalTextLength,
   proposalContent,
@@ -80,13 +95,10 @@ import { billingStoreFor } from './billing-store.ts';
 // ---------------------------------------------------------------------------------------------------------------
 // Templates
 
-const templateUrl = new URL('../src/estimate/template.json', import.meta.url);
-
-/** Reusable templates, frozen so starting or editing an estimate can never change them. */
-export const templates: readonly EstimateTemplate[] = [freezeTemplate(JSON.parse(readFileSync(templateUrl, 'utf8')) as EstimateTemplate)];
+export { templates } from '../src/estimate/templates.ts';
 
 function findTemplate(templateId: string): EstimateTemplate {
-  const found = templates.find((template) => template.id === templateId);
+  const found = estimateTemplate(templateId);
   if (!found) throw new OperationFailure('unknown_template', `No template has the ID ${templateId}.`);
   return found;
 }
@@ -103,6 +115,11 @@ export function defaultDocumentId(requestId: string) {
 
 const baseRevisionField = revisionInput('Saved revision this change is based on. A write against an older revision is refused with stale_base_revision and changes nothing.');
 const lineIdField: FieldSchema = { type: 'string', pattern: idPattern, description: 'Estimate line ID, such as materials.' };
+const categoryIdField: FieldSchema = { type: 'string', pattern: idPattern, description: 'Estimate category ID.' };
+const itemIdField: FieldSchema = { type: 'string', pattern: idPattern, description: 'Estimate item ID.' };
+const quantityThousandthsField: FieldSchema = {
+  type: 'integer', minimum: 0, nullable: true, description: 'Whole thousandths of a unit, or null when unknown. For example, 12.5 units is 12500.',
+};
 const revisionField: FieldSchema = { type: 'integer', minimum: 1, description: 'Saved revision to read. Defaults to the latest saved revision.' };
 
 function writeFields(extra: Record<string, FieldSchema>): Record<string, FieldSchema> {
@@ -112,6 +129,10 @@ function writeFields(extra: Record<string, FieldSchema>): Record<string, FieldSc
 /** Estimate refusal codes and their HTTP status. */
 const estimateRefusals: Record<string, number> = {
   unknown_document: 404,
+  unknown_category: 404,
+  unknown_item: 404,
+  unknown_line: 404,
+  category_not_empty: 409,
   unknown_row: 404,
   unknown_schedule_template: 404,
   proposal_row_limit: 422,
@@ -145,8 +166,8 @@ function wholeNonNegative(value: unknown) {
 
 const snapshotKeys = ['jobId', 'customerName', 'customerPhone', 'siteLabel', 'templateId', 'draft', 'documents'];
 const documentKeys = ['id', 'name', 'mediaType', 'byteLength', 'sha256'];
-const draftKeys = ['jobId', 'templateId', 'templateName', 'taxApplied', 'categories', 'items', 'lines', 'proposal'];
-const lineKeys = ['lineId', 'categoryId', 'itemId', 'name', 'unit', 'note', 'quantity', 'unitCostCents', 'markupBps', 'manualCostCents', 'link'];
+const draftKeys = ['jobId', 'templateId', 'templateName', 'taxApplied', 'categories', 'items', 'lines', 'proposal', 'defaultMarkupBps'];
+const lineFields = ['lineId', 'categoryId', 'itemId', 'name', 'unit', 'note', 'unitCostCents', 'markupBps', 'manualCostCents', 'link'];
 
 function unknownKey(value: Record<string, unknown>, allowed: string[]) {
   return Object.keys(value).find((key) => !allowed.includes(key)) ?? null;
@@ -247,11 +268,18 @@ export function snapshotProblem(jobId: string, value: unknown): string | null {
   if (draft.jobId !== jobId) return 'snapshot.draft.jobId must match the job';
   if (typeof draft.templateId !== 'string' || typeof draft.templateName !== 'string') return 'snapshot.draft needs its template';
   if (draft.taxApplied !== false) return 'snapshot.draft.taxApplied must be false';
+  const newer = Object.hasOwn(draft, 'defaultMarkupBps');
+  if (newer && (!wholeNonNegative(draft.defaultMarkupBps) || Number(draft.defaultMarkupBps) > maxEstimateMarkupBps)) {
+    return `snapshot.draft.defaultMarkupBps must be from 0 to ${maxEstimateMarkupBps} whole basis points`;
+  }
+  if (newer && (!Array.isArray(draft.categories) || !Array.isArray(draft.items))) return 'snapshot.draft requires both categories and items lists';
   if (Object.hasOwn(draft, 'proposal')) {
     const problem = proposalShapeProblem(draft.proposal);
     if (problem) return `snapshot.draft.proposal: ${problem}`;
   }
   if (!Array.isArray(draft.lines)) return 'snapshot.draft.lines must be a list';
+  const quantityField = newer ? 'quantityThousandths' : 'quantity';
+  const lineKeys = [...lineFields, quantityField];
   for (const line of draft.lines) {
     if (!isRecord(line) || typeof line.lineId !== 'string' || line.lineId === '') return 'each line needs a lineId';
     const extraLineKey = unknownKey(line, lineKeys);
@@ -259,9 +287,17 @@ export function snapshotProblem(jobId: string, value: unknown): string | null {
     for (const key of ['categoryId', 'name', 'unit', 'note'] as const) {
       if (typeof line[key] !== 'string') return `line ${line.lineId} ${key} must be a string`;
     }
-    if (line.quantity !== null && !wholeNonNegative(line.quantity)) return `line ${line.lineId} quantity must be a whole number or null`;
-    if (!wholeNonNegative(line.unitCostCents)) return `line ${line.lineId} unitCostCents must be whole cents`;
-    if (!wholeNonNegative(line.markupBps)) return `line ${line.lineId} markupBps must be whole basis points`;
+    const quantity = line[quantityField];
+    if (quantity !== null && !wholeNonNegative(quantity) && !(newer && isOversizedLegacyQuantity(quantity))) {
+      return `line ${line.lineId} ${quantityField} must be a whole number or null`;
+    }
+    if (!(newer && line.unitCostCents === null) && !wholeNonNegative(line.unitCostCents)) return `line ${line.lineId} unitCostCents must be whole cents`;
+    if (!(newer && line.markupBps === null) && !wholeNonNegative(line.markupBps)) return `line ${line.lineId} markupBps must be whole basis points`;
+    if (newer && (String(line.name).trim() === '' || String(line.name).length > maxEstimateLineNameLength)) {
+      return `line ${line.lineId} name must be 1 to ${maxEstimateLineNameLength} characters`;
+    }
+    if (newer && String(line.unit).length > 40) return `line ${line.lineId} unit must be at most 40 characters`;
+    if (newer && String(line.note).length > 1000) return `line ${line.lineId} note must be at most 1000 characters`;
     if (line.manualCostCents !== null && !wholeNonNegative(line.manualCostCents)) return `line ${line.lineId} manualCostCents must be whole cents or null`;
     if (line.link !== 'calculated' && line.link !== 'overridden') return `line ${line.lineId} link must be calculated or overridden`;
     if (line.link === 'overridden' && line.manualCostCents === null) return `line ${line.lineId} is overridden without a manual cost`;
@@ -306,12 +342,14 @@ export function checkSnapshotTransition(
   carriedEstimate = false,
   carriedDocuments = false,
 ) {
+  if (previous?.draft?.defaultMarkupBps !== undefined && snapshot.draft && snapshot.draft.defaultMarkupBps === undefined) {
+    badSnapshot('this estimate has newer fields; reload the app');
+  }
   if (previous?.draft && hasEstimateItems(previous.draft) && snapshot.draft && !hasEstimateItems(snapshot.draft)) {
     badSnapshot('this estimate has items; reload the app');
   }
   if (previous?.draft?.proposal && !snapshot.draft?.proposal) badSnapshot('snapshot.draft.proposal cannot remove the saved proposal');
-  if (previous) checkEstimateLock(store, previous, snapshot);
-  const template = templates.find((item) => item.id === snapshot.templateId);
+  const template = estimateTemplate(snapshot.templateId);
   if (!template) return badSnapshot(`templateId ${snapshot.templateId} is not a known template`);
   const draft = snapshot.draft;
   if (previous?.draft && !draft) badSnapshot('snapshot.draft cannot remove the saved estimate');
@@ -326,7 +364,7 @@ export function checkSnapshotTransition(
   }
   if (draft) {
     if (draft.templateId !== snapshot.templateId) badSnapshot('snapshot.draft must use the job template');
-    if (draft.lines.length === 0) badSnapshot('snapshot.draft needs at least one line');
+    if (draft.defaultMarkupBps === undefined && draft.lines.length === 0) badSnapshot('snapshot.draft needs at least one line');
     const lineIds = new Set<string>();
     const previousNames = new Map(previous?.draft?.lines.map((line) => [line.lineId, line.name]));
     for (const line of draft.lines) {
@@ -334,7 +372,6 @@ export function checkSnapshotTransition(
       lineIds.add(line.lineId);
       if (line.categoryId === '') badSnapshot(`line ${line.lineId} needs a categoryId`);
       if (previousNames.has(line.lineId) && previousNames.get(line.lineId) !== line.name) checkLineName(line.name);
-      if (projectLine(line).chargeStatus === 'out_of_range') badSnapshot(`line ${line.lineId} amount is outside the range this estimate can store`);
     }
     if (!previous?.draft && !carriedEstimate) requireDetails(snapshot, 'start the estimate');
   }
@@ -353,7 +390,22 @@ export function checkSnapshotTransition(
       badSnapshot(`document ${document.id} name and mediaType must match the stored file`);
     }
   }
-  const next = upgradeForSave(snapshot);
+  let next = upgradeForSave(snapshot, previous);
+  // An older tab can still rename a line in a flat estimate. Keep the names of the items that the saved lines implied.
+  if (next.draft && draft && !hasEstimateItems(draft) && previous?.draft && !hasEstimateItems(previous.draft)) {
+    const priorNames = new Map(readEstimateDraft(previous.draft).items.map(({ itemId, name }) => [itemId, name]));
+    const items = next.draft.items.map((item) => ({ ...item, name: priorNames.get(item.itemId) ?? item.name }));
+    next = { ...next, draft: { ...next.draft, items } };
+  }
+  if (previous) checkEstimateLock(store, previous, next);
+  if (next.draft) {
+    try {
+      assertEstimateAmounts(next.draft);
+    } catch (error) {
+      if (draft?.defaultMarkupBps === undefined && error instanceof EstimateInputError) badSnapshot(error.message);
+      estimateError(error);
+    }
+  }
   checkSnapshotSize(next);
   return next;
 }
@@ -495,16 +547,26 @@ function requireDetails(snapshot: JobSnapshot, action: string) {
 
 function requireDraft(snapshot: JobSnapshot) {
   if (!snapshot.draft) throw new OperationFailure('estimate_not_started', 'Start the estimate from a template first.');
-  const problem = estimateListsProblem(snapshot.draft, snapshot.draft.lines);
+  const problem = snapshotProblem(snapshot.jobId, snapshot);
   if (problem) badSnapshot(problem);
-  return readEstimateDraft(snapshot.draft, templates.find((template) => template.id === snapshot.draft?.templateId));
+  return readEstimateDraft(snapshot.draft);
 }
 
-function upgradeForSave(snapshot: JobSnapshot) {
+function upgradeForSave(snapshot: JobSnapshot, previous: JobSnapshot | null) {
   const next = readEstimateSnapshot(snapshot);
   if (next.draft) {
     const problem = estimateListsProblem(next.draft, next.draft.lines);
     if (problem) badSnapshot(problem);
+    const oversized = next.draft.lines.filter(({ quantityThousandths }) => quantityThousandths !== null && !wholeNonNegative(quantityThousandths));
+    if (oversized.length > 0) {
+      const stored = previous?.draft ? readEstimateDraft(previous.draft) : null;
+      const priorQuantities = new Map(stored?.lines.map(({ lineId, quantityThousandths }) => [lineId, quantityThousandths]));
+      const changed = oversized.find(({ lineId, quantityThousandths }) =>
+        !isOversizedLegacyQuantity(quantityThousandths) || priorQuantities.get(lineId) !== quantityThousandths);
+      if (changed) {
+        throw new OperationFailure('amount_out_of_range', `line ${changed.lineId} quantity is outside the range this estimate can store`);
+      }
+    }
   }
   return next;
 }
@@ -512,12 +574,23 @@ function upgradeForSave(snapshot: JobSnapshot) {
 function estimateError(error: unknown): never {
   if (error instanceof ProposalInputError) throw new OperationFailure(error.code, error.message);
   if (error instanceof EstimateInputError) {
-    if (error.code.startsWith('unknown_line:')) {
-      const lineId = error.code.slice('unknown_line:'.length);
-      throw new OperationFailure('unknown_line', `This estimate has no line ${lineId}.`, { lineId });
+    const separator = error.code.indexOf(':');
+    if (separator !== -1) {
+      const code = error.code.slice(0, separator);
+      const detail = error.code.slice(separator + 1);
+      if (code === 'invalid_input') throw new OperationFailure(code, detail);
+      if (code === 'category_not_empty') {
+        throw new OperationFailure(code, `Category ${detail} still has items.`, { categoryId: detail });
+      }
+      if (code === 'unknown_category' || code === 'unknown_item' || code === 'unknown_line') {
+        const kind = code.slice('unknown_'.length);
+        throw new OperationFailure(code, `This estimate has no ${kind} ${detail}.`, { [`${kind}Id`]: detail });
+      }
+    }
+    if (error.code === 'amount_out_of_range' && error.message !== error.code) {
+      throw new OperationFailure('amount_out_of_range', error.message);
     }
     const messages: Record<string, [OperationErrorCode, string]> = {
-      quantity_not_whole_number: ['quantity_not_whole_number', 'Quantity must be a whole number of 0 or more, or null when it is not known yet.'],
       manual_cost_not_whole_cents: ['manual_cost_not_whole_cents', 'Manual cost must be whole cents of 0 or more.'],
       amount_out_of_range: ['amount_out_of_range', 'This amount is outside the range this estimate can store. Nothing was saved.'],
     };
@@ -579,7 +652,7 @@ function revisionedWrite(
         return estimateError(error);
       }
       checkEstimateLock(context.store, current, next);
-      const upgraded = upgradeForSave(next);
+      const upgraded = upgradeForSave(next, current);
       checkSnapshotSize(upgraded);
       return upgraded;
     },
@@ -656,6 +729,7 @@ function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revisio
     jobId: snapshot.jobId,
     revision,
     templateId: draft.templateId,
+    defaultMarkupBps: draft.defaultMarkupBps,
     taxApplied: false,
     proposal: proposalContent(draft),
     categories: [...categories.values()],
@@ -663,10 +737,161 @@ function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revisio
       ? item : { ...item, costCents: null, markupCents: null, chargeCents: null }),
     rows: rows.map((row) => row.kind === 'category'
       ? row
-      : { ...row, helper: row.projection.link === 'overridden' ? 'disconnected' : 'connected', calculation: calculationText(row) }),
+      : {
+          ...row,
+          quantityThousandths: row.projection.quantityThousandths,
+          helper: row.projection.link === 'overridden' ? 'disconnected' : 'connected',
+          calculation: calculationText(row),
+        }),
     total: { ...total, formatted: formatCents(total.cents) },
   };
 }
+
+type EstimateEdit = {
+  name: string;
+  title: string;
+  description: string;
+  fields: Record<string, FieldSchema>;
+  required: string[];
+  change: (draft: StructuredEstimate, input: Record<string, unknown>) => StructuredEstimate;
+  destructive?: boolean;
+  rename?: boolean;
+  app?: string;
+};
+
+function estimateEdit({ name, title, description, fields, required, change, destructive = false, rename = false, app }: EstimateEdit): OperationDefinition {
+  const operation = `estimate.${name}`;
+  return {
+    name: operation,
+    tool: `estimate_${name}`,
+    title,
+    description,
+    access: 'write',
+    revisioned: true,
+    idempotent: true,
+    destructive,
+    subject: 'job',
+    app: app ?? 'Estimate sheet: Editing planned',
+    appRoutes: app ? ['POST /api/jobs/:jobId/draft'] : [],
+    input: { properties: writeFields(fields), required: ['jobId', 'baseRevision', 'requestId', ...required] },
+    run(context, input) {
+      return revisionedWrite(context, operation, input, (current) => {
+        const draft = requireDraft(current);
+        if (!rename) requireEstimateUnlocked(context.store, current.jobId);
+        return { ...current, draft: change(draft, input) };
+      });
+    },
+  };
+}
+
+const categoryNameField: FieldSchema = { type: 'string', minLength: 1, maxLength: 200, description: 'Category name.' };
+const entryNameField: FieldSchema = { type: 'string', minLength: 1, maxLength: 500, description: 'Name of the item or line.' };
+const costCodeField: FieldSchema = { type: 'string', maxLength: 20, description: 'Cost code. An empty string clears it.' };
+
+const estimateEdits: OperationDefinition[] = [
+  estimateEdit({
+    name: 'set_default_markup', title: 'Set the estimate default markup',
+    description: 'Set markup in basis points for lines that follow the estimate default.',
+    fields: { markupBps: { type: 'integer', minimum: 0, maximum: maxEstimateMarkupBps, description: 'Default markup in basis points.' } },
+    required: ['markupBps'],
+    change: (draft, input) => setDefaultMarkup(draft, input.markupBps as number),
+  }),
+  estimateEdit({
+    name: 'put_category', title: 'Add or edit an estimate category',
+    description: 'Add a category at the end, or edit its code and name. A new category needs a name.',
+    fields: { categoryId: categoryIdField, code: costCodeField, name: categoryNameField },
+    required: ['categoryId'],
+    change: (draft, input) => putCategory(draft, input as Parameters<typeof putCategory>[1]),
+  }),
+  estimateEdit({
+    name: 'move_category', title: 'Move an estimate category',
+    description: 'Move the category with its items and lines before another category, or to the end.',
+    fields: { categoryId: categoryIdField, beforeCategoryId: { ...categoryIdField, nullable: true, description: 'Place before this category, or null for the end.' } },
+    required: ['categoryId', 'beforeCategoryId'],
+    change: (draft, input) => moveCategory(draft, input.categoryId as string, input.beforeCategoryId as string | null),
+  }),
+  estimateEdit({
+    name: 'remove_category', title: 'Remove an empty estimate category',
+    description: 'Remove a category after all its items have been moved or removed.',
+    fields: { categoryId: categoryIdField }, required: ['categoryId'], destructive: true,
+    change: (draft, input) => removeCategory(draft, input.categoryId as string),
+  }),
+  estimateEdit({
+    name: 'put_item', title: 'Add or edit an estimate item',
+    description: 'Add an item at the end of its category, or edit its code and name. A new item needs a category and name.',
+    fields: { itemId: itemIdField, categoryId: categoryIdField, code: costCodeField, name: entryNameField },
+    required: ['itemId'],
+    change: (draft, input) => putItem(draft, input as Parameters<typeof putItem>[1]),
+  }),
+  estimateEdit({
+    name: 'move_item', title: 'Move an estimate item',
+    description: 'Move an item and its lines within the same category, or into a different category.',
+    fields: { itemId: itemIdField, categoryId: categoryIdField, beforeItemId: { ...itemIdField, nullable: true, description: 'Place before this item in the destination, or null for the end.' } },
+    required: ['itemId', 'beforeItemId'],
+    change: (draft, input) => moveItem(draft, input.itemId as string, input.categoryId as string | undefined, input.beforeItemId as string | null),
+  }),
+  estimateEdit({
+    name: 'remove_item', title: 'Remove an estimate item',
+    description: 'Remove the item and all its lines. Earlier revisions keep them.',
+    fields: { itemId: itemIdField }, required: ['itemId'], destructive: true,
+    change: (draft, input) => removeItem(draft, input.itemId as string),
+  }),
+  estimateEdit({
+    name: 'put_line', title: 'Add or edit an estimate line',
+    description: 'Add a line at the end of its item, or edit the supplied fields. A new line needs an item and name.',
+    fields: {
+      lineId: lineIdField, itemId: itemIdField, name: entryNameField, quantityThousandths: quantityThousandthsField,
+      unit: { type: 'string', maxLength: 40, description: 'Unit of measure.' },
+      unitCostCents: { type: 'integer', minimum: 0, nullable: true, description: 'Unit cost in whole cents. Null leaves the price pending.' },
+      markupBps: { type: 'integer', minimum: 0, nullable: true, description: 'Line markup in basis points. Null follows the estimate default.' },
+      note: { type: 'string', maxLength: 1000, description: 'Note on this line.' },
+    },
+    required: ['lineId'],
+    change: (draft, input) => putLine(draft, input as Parameters<typeof putLine>[1]),
+  }),
+  estimateEdit({
+    name: 'move_line', title: 'Move an estimate line',
+    description: 'Move a line within its item or into a different item.',
+    fields: { lineId: lineIdField, itemId: itemIdField, beforeLineId: { ...lineIdField, nullable: true, description: 'Place before this line in the destination, or null for the end.' } },
+    required: ['lineId', 'beforeLineId'],
+    change: (draft, input) => moveLine(draft, input.lineId as string, input.itemId as string | undefined, input.beforeLineId as string | null),
+  }),
+  estimateEdit({
+    name: 'remove_line', title: 'Remove an estimate line',
+    description: 'Remove the line. Its item remains even if it is empty.',
+    fields: { lineId: lineIdField }, required: ['lineId'], destructive: true,
+    change: (draft, input) => removeLine(draft, input.lineId as string),
+  }),
+  estimateEdit({
+    name: 'rename_item', title: 'Rename an estimate item',
+    description: 'Change only the item name, including on an accepted estimate.',
+    fields: { itemId: itemIdField, name: entryNameField }, required: ['itemId', 'name'], rename: true,
+    change: (draft, input) => renameEstimateItem(draft, input.itemId as string, input.name as string),
+  }),
+  estimateEdit({
+    name: 'rename_category', title: 'Rename an estimate category',
+    description: 'Change only the category name, including on an accepted estimate.',
+    fields: { categoryId: categoryIdField, name: categoryNameField }, required: ['categoryId', 'name'], rename: true,
+    change: (draft, input) => renameEstimateCategory(draft, input.categoryId as string, input.name as string),
+  }),
+  estimateEdit({
+    name: 'set_quantity', title: 'Set a line quantity',
+    description: 'Set a quantity in whole thousandths, or supply whole units through quantity. Null marks it unknown and zero is kept. Manual cost stays applied.',
+    app: 'Estimate sheet: Quantity (Enter, Tab or leaving the cell)',
+    fields: {
+      lineId: lineIdField, quantityThousandths: quantityThousandthsField,
+      quantity: { type: 'integer', minimum: 0, nullable: true, description: 'Legacy whole-unit quantity, or null when unknown.' },
+    },
+    required: ['lineId'],
+    change(draft, input) {
+      const whole = Object.hasOwn(input, 'quantity');
+      if (whole === Object.hasOwn(input, 'quantityThousandths')) invalid('quantityThousandths', 'give exactly one of quantityThousandths or quantity');
+      const lineId = input.lineId as string;
+      return whole ? setQuantity(draft, lineId, input.quantity as number | null)
+        : setQuantityThousandths(draft, lineId, input.quantityThousandths as number | null);
+    },
+  }),
+];
 
 const detailFields = (description: (name: string) => string): Record<string, FieldSchema> => ({
   customerName: { type: 'string', maxLength: maxDetailLength, description: description('Customer name') },
@@ -985,7 +1210,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     run(context, input) {
       const found = savedRevision(context.store, input.jobId as string, input.revision);
       const draft = requireDraft(found.snapshot);
-      return estimateView(findTemplate(draft.templateId), found.snapshot, found.revision);
+      return estimateView(estimateTemplate(draft.templateId) ?? starterTemplate, found.snapshot, found.revision);
     },
   },
   {
@@ -1015,32 +1240,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
       });
     },
   },
-  {
-    name: 'estimate.set_quantity',
-    tool: 'estimate_set_quantity',
-    title: 'Set a line quantity',
-    description: 'Set a line\'s quantity to a whole number of 0 or more, or null when it is not known. 0 is a real quantity and is kept as 0. A line with a manual cost keeps it; the helper recalculates beside it.',
-    access: 'write',
-    revisioned: true,
-    idempotent: true,
-    destructive: false,
-    subject: 'job',
-    app: 'Estimate sheet: Quantity (Enter, Tab or leaving the cell)',
-    appRoutes: ['POST /api/jobs/:jobId/draft'],
-    input: {
-      properties: writeFields({
-        lineId: lineIdField,
-        quantity: { type: 'integer', minimum: 0, nullable: true, description: 'Whole-number quantity, or null when unknown.' },
-      }),
-      required: ['jobId', 'baseRevision', 'requestId', 'lineId', 'quantity'],
-    },
-    run(context, input) {
-      return revisionedWrite(context, 'estimate.set_quantity', input, (current) => ({
-        ...current,
-        draft: setQuantity(requireDraft(current), input.lineId as string, input.quantity as number | null),
-      }));
-    },
-  },
+  ...estimateEdits,
   {
     name: 'estimate.set_manual_cost',
     tool: 'estimate_set_manual_cost',

@@ -1,5 +1,4 @@
-import { formatCents, readEstimateDraft, type EstimateDraft, type LineLink, type StructuredEstimate } from '../estimate/model.ts';
-import starterTemplate from '../estimate/template.json' with { type: 'json' };
+import { formatCents, formatQuantity, readEstimateDraft, type EstimateDraft, type LineLink, type StructuredEstimate } from '../estimate/model.ts';
 import type { EstimateProposal, ProposalCostRow, ProposalRow } from '../estimate/proposal.ts';
 import type { Packet } from './packet.ts';
 
@@ -500,11 +499,13 @@ export function snapshotDifferences(local: JobSnapshot, other: JobSnapshot): str
   if (local.customerName !== other.customerName) lines.push(`Customer name: this tab has "${local.customerName}", the other copy has "${other.customerName}".`);
   if (local.customerPhone !== other.customerPhone) lines.push(`Phone: this tab has "${local.customerPhone}", the other copy has "${other.customerPhone}".`);
   if (local.siteLabel !== other.siteLabel) lines.push(`Site: this tab has "${local.siteLabel}", the other copy has "${other.siteLabel}".`);
+  local = readEstimateSnapshot(local);
+  other = readEstimateSnapshot(other);
   const ids = new Set([...(local.draft?.lines ?? []), ...(other.draft?.lines ?? [])].map((line) => line.lineId));
   for (const id of ids) {
     const left = local.draft?.lines.find((line) => line.lineId === id);
     const right = other.draft?.lines.find((line) => line.lineId === id);
-    if (left?.quantity !== right?.quantity) lines.push(`${left?.name ?? right?.name ?? id} quantity: this tab has ${left?.quantity ?? 'unknown'}, the other copy has ${right?.quantity ?? 'unknown'}.`);
+    if (left?.quantityThousandths !== right?.quantityThousandths) lines.push(`${left?.name ?? right?.name ?? id} quantity: this tab has ${formatQuantity(left?.quantityThousandths ?? null) || 'unknown'}, the other copy has ${formatQuantity(right?.quantityThousandths ?? null) || 'unknown'}.`);
     const name = left?.name ?? right?.name ?? id;
     if (left?.manualCostCents !== right?.manualCostCents) {
       lines.push(`${name} manual cost: this tab has ${moneyLabel(left?.manualCostCents)}, the other copy has ${moneyLabel(right?.manualCostCents)}.`);
@@ -567,9 +568,9 @@ function linkLabel(link: LineLink | undefined) {
   return 'no estimate line';
 }
 
-export function readEstimateSnapshot(snapshot: JobSnapshot): JobSnapshot & { draft: StructuredEstimate | null } {
+export function readEstimateSnapshot(snapshot: JobSnapshot): Omit<JobSnapshot, 'draft'> & { draft: StructuredEstimate | null } {
   const saved = snapshot.draft;
-  const draft = saved && readEstimateDraft(saved, saved.templateId === starterTemplate.id ? starterTemplate : undefined);
+  const draft = saved && readEstimateDraft(saved);
   return draft === saved ? snapshot as JobSnapshot & { draft: StructuredEstimate | null } : { ...snapshot, draft };
 }
 

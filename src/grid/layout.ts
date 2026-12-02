@@ -18,60 +18,37 @@ export type SheetColumn = {
   grow?: boolean;
 };
 
-/** The grid's own border, left and right, inside the sheet's room. */
-const GRID_EDGES = 2;
-/** Spare room is shared out in steps of this many pixels, so a small change of width does not remake the grid. */
-const GROW_STEP = 16;
-
 /**
- * The wide columns for the room the sheet has: each growing column gets an equal share of what the declared widths
- * leave, never less than its own width. With no room to spare (1280 px with the pane open) they are as declared.
+ * Each visible automatic column takes a share of the room inside the sheet's
+ * scroll holder that the current layout leaves, with its declaration as a floor.
  */
-export function grownColumns(columns: readonly SheetColumn[], room: number): readonly SheetColumn[] {
-  const growing = columns.filter((column) => column.grow);
+export function grownColumns(
+  columns: readonly SheetColumn[],
+  room: number,
+  layout: readonly KeptColumn[] = [],
+  viewport = 1000,
+): readonly SheetColumn[] {
+  // Keep the compact layout's existing gutter and 16 px increments.
+  const compact = viewport < 1000;
+  const kept = new Map(layout.map((column) => [column.key, column]));
+  const visible = compact ? columns : columns.filter((column) => {
+    const previous = kept.get(column.key);
+    return !(previous ? previous.hidden : column.hidden);
+  });
+  const growing = visible.filter((column) => column.grow && (compact || !kept.get(column.key)?.width));
   if (growing.length === 0) return columns;
-  const used = columns.reduce((sum, column) => sum + column.width, 0) + GRID_EDGES;
-  const share = Math.floor(Math.max(0, Math.floor(room) - used) / growing.length / GROW_STEP) * GROW_STEP;
-  if (share === 0) return columns;
-  return columns.map((column) => (column.grow ? { ...column, width: column.width + share } : column));
-}
-
-/** From this window width the helper pane opens beside the sheet; below it, it opens over the sheet (ui.css). */
-export const PANE_BESIDE_FROM = 1200;
-/** Room kept free for a page scroll bar that may come or go. */
-const SCROLL_BAR_ROOM = 16;
-
-/** The helper pane's width beside the sheet, as ui.css sets it: 288 px, 320 px from 1440 px. */
-export function helperWidthFor(windowWidth: number): number {
-  return windowWidth >= 1440 ? 320 : 288;
-}
-
-/**
- * The room a growing column may share: the sheet's width as it is with the helper pane beside it, whether the pane is
- * open or not. Opening or closing the pane therefore never changes a column's width, so it never remakes the grid or
- * moves the sheet under a press. Below 1200 px the pane opens over the sheet and takes nothing from it.
- */
-export function roomForGrowth(sheetWidth: number, windowWidth: number, paneOpen: boolean, helperWidth = helperWidthFor(windowWidth)): number {
-  const pane = windowWidth >= PANE_BESIDE_FROM && !paneOpen ? helperWidth : 0;
-  return Math.max(0, Math.floor(sheetWidth) - pane - SCROLL_BAR_ROOM);
-}
-
-/**
- * A layout as it is kept, without a growing column's width when that width is only the share of spare room it had
- * when the layout was saved. The person's own width for it (one they resized to) is kept.
- */
-export function withoutGrownWidths(layout: KeptLayout, declared: readonly SheetColumn[], grown: readonly SheetColumn[]): KeptLayout {
-  const declaredWidth = new Map(declared.map((column) => [column.key, column.width]));
-  const grownWidth = new Map(grown.filter((column) => column.grow).map((column) => [column.key, column.width]));
-  return {
-    ...layout,
-    columns: layout.columns.map((column) => {
-      const share = grownWidth.get(column.key);
-      if (share === undefined || share === declaredWidth.get(column.key) || column.width !== share) return column;
-      const { width: _grown, ...rest } = column;
-      return rest;
-    }),
-  };
+  const used = visible.reduce((sum, column) => sum + ((compact ? undefined : kept.get(column.key)?.width) ?? column.width), 0);
+  const spare = Math.max(0, Math.floor(room) - used - (compact ? 16 : 0));
+  const step = compact ? 16 : 1;
+  const share = Math.floor(spare / growing.length / step) * step;
+  let remainder = compact ? 0 : spare % growing.length;
+  if (!share && !remainder) return columns;
+  return columns.map((column) => {
+    if (!growing.includes(column)) return column;
+    const extra = remainder > 0 ? 1 : 0;
+    remainder -= extra;
+    return { ...column, width: column.width + share + extra };
+  });
 }
 
 export type LayoutMode = 'wide' | 'narrow';
@@ -94,7 +71,9 @@ export function defaultView(mode: LayoutMode, room: number, columns: readonly Sh
     }
     return { columns: phoneColumns, sort: [], group: '' };
   }
-  return { columns: columns.map(({ key, width, pin, hidden }) => ({ key, width, ...(pin ? { pin } : {}), ...(hidden ? { hidden } : {}) })), sort: [], group: '' };
+  return { columns: columns.map(({ key, width, pin, hidden, grow }) => ({
+    key, ...(grow ? {} : { width }), ...(pin ? { pin } : {}), ...(hidden ? { hidden } : {}),
+  })), sort: [], group: '' };
 }
 
 /**
@@ -197,8 +176,8 @@ export function createLayoutVisit(storage: () => KeyValueStore | null) {
   const wide = new Map<string, KeptLayout | null>();
   const phone = new Map<string, { layout: KeptLayout; side: string }>();
 
-  return (view: string, mode: LayoutMode, declared: readonly SheetColumn[], rendered: readonly SheetColumn[], room: number, narrow: NarrowShape) => {
-    const standard = keptLayout(defaultView(mode, room, rendered, narrow), declared)!;
+  return (view: string, mode: LayoutMode, declared: readonly SheetColumn[], room: number, narrow: NarrowShape) => {
+    const standard = keptLayout(defaultView(mode, room, declared, narrow), declared)!;
     const defaults = defaultView(mode, room, declared, narrow).columns;
     const store = mode === 'wide' ? viewStore(storage(), view, declared) : null;
     const reconcileWide = (layout: KeptLayout | null) => {
@@ -222,23 +201,46 @@ export function createLayoutVisit(storage: () => KeyValueStore | null) {
     const comparable = (layout: KeptLayout | null) => {
       const effective = layout ?? standard;
       return JSON.stringify({
-        columns: effective.columns.map(({ key, width, hidden, pin }) => [key, width ?? rendered.find((column) => column.key === key)?.width, hidden, pin]),
+        columns: effective.columns.map(({ key, width, hidden, pin }) => [key, width, hidden, pin]),
         sort: effective.sort,
       });
     };
     const changed = () => mode === 'wide' && comparable(current) !== comparable(saved);
+    const automatic = new Map<string, number>();
+    let lastReported: KeptLayout | null = null;
     return {
       // The pinned grid calls this pair when it opens and after every presentation change.
-      load: () => current && mode === 'wide' ? {
-        ...current,
-        columns: current.columns.map((column) => ({ ...column, width: column.width ?? rendered.find(({ key }) => key === column.key)?.width })),
-      } : current,
+      load: () => current,
       save(layout: unknown) {
         const kept = keptLayout(layout, declared);
-        current = mode === 'wide' && kept ? withoutGrownWidths(kept, declared, rendered) : kept;
+        if (mode === 'wide' && kept) {
+          const widths = new Map(current?.columns.map(({ key, width }) => [key, width]));
+          const previous = new Map(lastReported?.columns.map(({ key, width }) => [key, width]));
+          lastReported = { ...kept, columns: kept.columns.map((column) => ({ ...column })) };
+          // A move or resize reports every width; a later sort can report the same snapshot again.
+          for (const column of kept.columns) {
+            const autoWidth = automatic.get(column.key);
+            if (widths.get(column.key) === undefined && autoWidth !== undefined
+              && (column.width === Math.min(1200, autoWidth) || column.width === previous.get(column.key))) {
+              delete column.width;
+            }
+          }
+        } else {
+          lastReported = null;
+        }
+        current = kept;
         if (mode === 'wide') wide.set(view, current);
         else if (current) phone.set(view, { layout: current, side: narrow.side });
         else phone.delete(view);
+      },
+      autoWidths(room: number, viewport: number) {
+        const layout = current?.columns ?? standard.columns;
+        const fixed = new Map(layout.map(({ key, width }) => [key, width]));
+        automatic.clear();
+        for (const column of grownColumns(declared, room, layout, viewport)) {
+          if (column.grow && fixed.get(column.key) === undefined) automatic.set(column.key, column.width);
+        }
+        return automatic;
       },
       changed,
       saveView() {

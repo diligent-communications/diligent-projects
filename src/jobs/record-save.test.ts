@@ -1,3 +1,4 @@
+import { wholeUnits } from '../estimate/compatibility-fixture.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -10,7 +11,7 @@ import { persistRecord, resetSyncForTests, useJobStorage } from './sync.ts';
 const template = freezeTemplate(JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate);
 
 function quantityOf(snapshot: JobSnapshot) {
-  return snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantity;
+  return wholeUnits(snapshot.draft?.lines.find((line) => line.lineId === 'materials')?.quantityThousandths);
 }
 
 function priced(jobId: string, quantity: number): JobSnapshot {

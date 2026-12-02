@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { legacyEstimateForTest } from '../estimate/compatibility-fixture.ts';
 import { deriveDraft, freezeTemplate, setQuantity, type EstimateTemplate } from '../estimate/model.ts';
 import { normalizeRecord } from '../jobs/browser-store.ts';
 import { createMemoryStore } from '../jobs/memory-store.ts';
@@ -90,8 +91,7 @@ test('a load refresh that finds nothing newer leaves the stored pin as it is', (
 
 test('browser recovery and pinned preview treat flat and structured copies of one saved estimate as equal', () => {
   const now = saved(4, 10);
-  const { categories, items, ...draft } = now.snapshot.draft!;
-  const flat = { ...now.snapshot, draft: { ...draft, lines: draft.lines.map(({ itemId, ...line }) => line) } };
+  const flat = { ...now.snapshot, draft: legacyEstimateForTest(now.snapshot.draft!) };
   const original = pinSavedRevision({ ...now, snapshot: flat }, template);
   const structured = readEstimateSnapshot(flat);
   const open = { ...original, snapshot: structured };

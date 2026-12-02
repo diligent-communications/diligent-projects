@@ -11,8 +11,7 @@
  * - Gives the cells inside it the one keyboard model (keys.ts, cells.tsx): Enter, Tab and the arrows save and move
  *   to the next cell you can change.
  * - Tells the host which row has focus, and when focus leaves both the sheet and the helper pane.
- * - Remakes the grid when the screen crosses 600 px, with that width's own layout, and when the room a growing column
- *   can take changes with the window's width. The helper pane opening or closing never changes it (layout.ts).
+ * - Remakes the grid when the screen crosses 600 px. Keeps the mounted grid and cells in place during panel resize.
  * - Keeps unsaved layouts for this visit. The grid owns Reset layout; the host owns Save view.
  * - If the grid script is missing or does not mount within five seconds, the rows are a plain read-only list with
  *   one alert and Reload.
@@ -21,7 +20,7 @@ import { createContext, useContext, useEffect, useMemo, useRef, useState, type R
 import { createPortal } from 'react-dom';
 import { SheetKeysContext, type SheetKeys } from './cells.tsx';
 import { moveTarget } from './keys.ts';
-import { createLayoutVisit, defaultView, deviceStorage, grownColumns, roomForGrowth, type LayoutMode, type NarrowShape, type SheetColumn } from './layout.ts';
+import { createLayoutVisit, defaultView, deviceStorage, type LayoutMode, type NarrowShape, type SheetColumn } from './layout.ts';
 import { SheetBar } from './SheetBar.tsx';
 import { watchSheetPresentation } from './sheet-presentation.ts';
 import { removeStatusItem, setStatusItem } from '../shell/status.ts';
@@ -94,10 +93,55 @@ type GridInstance = {
   destroy(): void;
 };
 
+type GridTable = {
+  getColumns(): {
+    getField(): string;
+    getWidth(): number;
+    isVisible(): boolean;
+    setWidth(width: number): void;
+  }[];
+  on(event: 'columnResized', callback: () => void): void;
+  off(event: 'columnResized', callback: () => void): void;
+};
+
 declare global {
   interface Window {
     DilliGrid?: { version: string; create(document: Document, options: Record<string, unknown>): GridInstance };
+    Tabulator?: { findTable(element: HTMLElement): GridTable[] | false };
   }
+}
+
+function followSheetWidth(root: HTMLElement, view: ReturnType<typeof layoutVisit>) {
+  const element = root.querySelector<HTMLElement>('.tabulator');
+  const holder = element?.querySelector<HTMLElement>('.tabulator-tableholder');
+  const header = element?.querySelector('.tabulator-header');
+  const tables = element && window.Tabulator?.findTable(element);
+  const table = tables && tables[0];
+  if (!holder || !header || !table) return;
+
+  const measure = () => {
+    if (!holder.clientWidth) return;
+    const widths = view.autoWidths(holder.clientWidth, window.innerWidth);
+    for (const column of table.getColumns()) {
+      const width = widths.get(column.getField().slice('_b_'.length));
+      if (width !== undefined && column.isVisible() && width !== column.getWidth()) column.setWidth(width);
+    }
+  };
+  // Reset layout and the column menu can replace the grid's columns. Observe the
+  // header to reapply sizing to those columns as well as to the initial ones.
+  const headerChanges = new MutationObserver(measure);
+  headerChanges.observe(header, { childList: true, subtree: true });
+  const widthChanges = new ResizeObserver(measure);
+  widthChanges.observe(holder);
+  table.on('columnResized', measure);
+  window.addEventListener('resize', measure);
+  measure();
+  return () => {
+    window.removeEventListener('resize', measure);
+    table.off('columnResized', measure);
+    widthChanges.disconnect();
+    headerChanges.disconnect();
+  };
 }
 
 /** How long the grid has to load and mount, in milliseconds. */
@@ -311,30 +355,9 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
     };
   }, [state]);
 
-  // The sheet's own width, for a column that grows into spare room. Only a wide screen grows a column.
-  const [room, setRoom] = useState(0);
-  useEffect(() => {
-    const root = rootRef.current;
-    if (!root || typeof ResizeObserver === 'undefined') return undefined;
-    // A sheet that is out of sight (width 0) keeps the width it last had. The room is measured as if the helper pane
-    // were beside the sheet, open or not, so the pane opening or closing changes nothing here.
-    const measure = () => {
-      if (root.clientWidth === 0) return;
-      const frame = root.closest<HTMLElement>('.app-shell');
-      const paneOpen = frame?.dataset.helper === 'open';
-      const paneWidth = Number.parseFloat(frame?.style.getPropertyValue('--helper-panel-width') ?? '');
-      setRoom(Math.max(1, roomForGrowth(root.clientWidth, window.innerWidth, paneOpen, Number.isFinite(paneWidth) ? paneWidth : undefined)));
-    };
-    const observer = new ResizeObserver(measure);
-    observer.observe(root);
-    measure();
-    return () => observer.disconnect();
-  }, []);
-  const sized = mode === 'wide' && room > 0 ? grownColumns(columns, room) : columns;
-  const lastSizing = useRef<{ table: string; room: number; mode: LayoutMode; declared: readonly SheetColumn[]; sized: readonly SheetColumn[] } | null>(null);
-  const sizing = useRef({ declared: columns, sized, narrow, room });
-  sizing.current = { declared: columns, sized, narrow, room };
-  const shape = JSON.stringify([narrow.main, narrow.side, narrow.sideWidth, sized.map((column) => [
+  const sizing = useRef({ declared: columns, narrow });
+  sizing.current = { declared: columns, narrow };
+  const shape = JSON.stringify([narrow.main, narrow.side, narrow.sideWidth, columns.map((column) => [
     column.key, column.title, column.type, column.width, column.sortable, column.pin, column.hidden, column.grow, column.subtitle, column.className,
   ])]);
   const hasBands = rows.some((row) => /(?:^|\s)row-band-(?:category|sub)(?:\s|$)/.test(row.className ?? ''));
@@ -348,13 +371,11 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
 
   // Make the grid for this screen width; take it down when the width crosses 600 px, the columns change or the
   // screen closes.
-  // A wide sheet waits for its first measured width, so it is made once at its grown widths.
-  const measuring = mode === 'wide' && room === 0 && typeof ResizeObserver !== 'undefined';
   useEffect(() => {
-    if (measuring) return undefined;
     let ended = false;
     let made: GridInstance | null = null;
     let stopViewControl: (() => void) | undefined;
+    let stopSizing: (() => void) | undefined;
     const deadline = Date.now() + GRID_START_LIMIT;
     setState('starting');
     void (async () => {
@@ -363,27 +384,15 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
         if (await gridScript(deadline) && !ended && rootRef.current) {
           const width = rootRef.current.clientWidth || document.documentElement.clientWidth;
           const config = sizing.current;
-          const previous = lastSizing.current;
-          const kept = previous?.table === table && previous.mode === mode && previous.room === config.room ? previous : null;
-          const declaredKeys = new Set(config.declared.map((column) => column.key));
-          const changedKeys = kept && (kept.declared.length !== declaredKeys.size || kept.declared.some((column) => !declaredKeys.has(column.key)));
-          // A schema change preserves a surviving grown width. A new column starts at its declared width; real
-          // room changes still redistribute spare space, and the grid's saved layout restores user-set widths.
-          const rendered = changedKeys && mode === 'wide' ? config.declared.map((column) => {
-            const before = kept.declared.find((one) => one.key === column.key);
-            const width = before?.width === column.width && before.grow === column.grow
-              ? kept.sized.find((one) => one.key === column.key)?.width : undefined;
-            return width === undefined ? column : { ...column, width };
-          }) : config.sized;
-          const defaults = defaultView(mode, width, rendered, config.narrow);
-          const visit = layoutVisit(viewName, mode, config.declared, rendered, width, config.narrow);
+          const defaults = defaultView(mode, width, config.declared, config.narrow);
+          const visit = layoutVisit(viewName, mode, config.declared, width, config.narrow);
           made = window.DilliGrid!.create(document, {
             table,
             presentation: true,
             root: rootRef.current,
             sections: [{ name: SECTION, placeholder: empty }],
             // The grid floors a column at 80 px unless it is told otherwise; a narrower column keeps its own width.
-            columns: rendered.map((column) => ({ key: column.key, title: column.title, type: column.type, width: column.width, minWidth: Math.min(80, column.width), ...(column.sortable === false ? { sortable: false } : {}) })),
+            columns: config.declared.map((column) => ({ key: column.key, title: column.title, type: column.type, width: column.width, minWidth: Math.min(80, column.width), ...(column.sortable === false ? { sortable: false } : {}) })),
             // The pinned grid disables the visibility control for its tree column, even in this flat mode.
             treeColumn: config.declared.find((column) => !column.hidden)?.key ?? '\u0000',
             groups: [],
@@ -393,9 +402,24 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
             maxHeight: 'none',
           });
           mounted = (await within(made.mount(Promise.resolve()), deadline - Date.now())) === true;
-          if (mounted && !ended) {
-            lastSizing.current = { table, room: config.room, mode, declared: config.declared, sized: rendered };
-            if (mode === 'wide') stopViewControl = watchViewControl(rootRef.current, visit, statusKey);
+          if (mounted && !ended && mode === 'wide') {
+            const root = rootRef.current;
+            stopViewControl = watchViewControl(root, visit, statusKey);
+            if (typeof ResizeObserver !== 'undefined' && config.declared.some((column) => column.grow)) {
+              // The pinned wrapper can finish mounting before Tabulator builds its table.
+              let unfollow: (() => void) | undefined;
+              const start = () => {
+                unfollow = followSheetWidth(root, visit);
+                if (unfollow) pendingTable.disconnect();
+              };
+              const pendingTable = new MutationObserver(start);
+              pendingTable.observe(root, { childList: true, subtree: true });
+              start();
+              stopSizing = () => {
+                pendingTable.disconnect();
+                unfollow?.();
+              };
+            }
           }
         }
       } catch {
@@ -419,6 +443,7 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
     })();
     return () => {
       ended = true;
+      stopSizing?.();
       stopViewControl?.();
       gridRef.current = null;
       // A remake (the 600 px crossing) takes every box out of the page; the next draw puts them back, with focus.
@@ -433,9 +458,8 @@ export function SheetGrid({ table, view, label, columns, narrow, rows, rowNoun, 
         // Already ended.
       }
     };
-    // `columns`, their grown widths and `narrow` are read through `shape`; a new array with the same columns does not
-    // remake the grid.
-  }, [mode, table, viewName, statusKey, shape, rowNoun, empty, measuring]);
+    // `columns` and `narrow` are read through `shape`; an equivalent array does not remake the grid.
+  }, [mode, table, viewName, statusKey, shape, rowNoun, empty]);
 
   // Hand the grid its rows when the rows, their order or classes change, or a value a column sorts by. Everything
   // else a cell shows changes through React alone.
