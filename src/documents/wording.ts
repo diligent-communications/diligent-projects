@@ -4,11 +4,14 @@ import { unknownWordingField, wordingField } from '../billing/wording-fields.ts'
 import type { Actor } from '../jobs/revision.ts';
 
 const waiverSlots = { body: waiverTextLimit, title: 200, citation: 200, note: 2_000 };
+const defectNoticeSlots = { body: waiverTextLimit, title: 200, citation: 200 };
 export const papers = {
   'waiver.conditional_progress': { title: 'Progress lien waiver', limits: waiverSlots, fields: waiverFields },
   'waiver.conditional_final': { title: 'Final lien waiver', limits: waiverSlots, fields: waiverFields },
   'waiver.unconditional_progress': { title: 'Unconditional progress waiver', limits: waiverSlots, fields: waiverFields },
   'contract.terms': { title: 'Contract terms', limits: { body: contractTextLimit }, fields: contractFields },
+  'contract.defect_notice': { title: 'Construction defect notice', limits: defectNoticeSlots, fields: contractFields },
+  'contract.customer_notice': { title: 'Notice to Customer', limits: waiverSlots, fields: contractFields },
   'draw.authorization': { title: 'Draw authorization', limits: { body: 400 }, fields: [] },
   'change_order.authorization': { title: 'Change order authorization', limits: { body: 400 }, fields: [] },
 } as const;
@@ -94,7 +97,7 @@ export function readWordingPack(value: unknown): WordingPack {
       if ((id === 'draw.authorization' || id === 'change_order.authorization') && text.search(wordingField) !== -1) {
         invalid(path, 'cannot contain {field} marks');
       }
-      const code = id === 'contract.terms' ? 'contract_text_invalid' : 'waiver_text_invalid';
+      const code = id.startsWith('contract.') ? 'contract_text_invalid' : 'waiver_text_invalid';
       const problem = unknownWordingField(text, papers[id].fields, code);
       if (problem) throw new WordingPackError(code, `${path} does not allow {${problem.field}}.`, { paper: id, slot: key, field: problem.field });
     }

@@ -25,7 +25,7 @@ test('each row on main belongs to exactly one Settings group', () => {
     [['business-name', 'business-address', 'business-phone', 'business-email', 'business-website', 'business-logo', 'letterhead']],
     [['prefix', 'nextNumber', 'next-invoice']],
     [
-      ['waiver.conditional_progress', 'waiver.conditional_final', 'waiver.unconditional_progress', 'contract.terms', 'draw.authorization', 'change_order.authorization', 'proposal.exclusions', 'load-wording'],
+      ['waiver.conditional_progress', 'waiver.conditional_final', 'waiver.unconditional_progress', 'contract.terms', 'contract.defect_notice', 'contract.customer_notice', 'draw.authorization', 'change_order.authorization', 'proposal.exclusions', 'load-wording'],
       ['waiver-on-every-draw'],
       ['signer-name', 'signer-title'],
     ],
