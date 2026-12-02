@@ -1,4 +1,4 @@
-import { formatCents, formatQuantity, readEstimateDraft, type EstimateDraft, type LineLink, type StructuredEstimate } from '../estimate/model.ts';
+import { formatCents, formatMarkup, formatQuantity, readEstimateDraft, type EstimateDraft, type LineLink, type StructuredEstimate } from '../estimate/model.ts';
 import type { EstimateProposal, ProposalCostRow, ProposalRow } from '../estimate/proposal.ts';
 import type { Packet } from './packet.ts';
 
@@ -506,6 +506,10 @@ export function snapshotDifferences(local: JobSnapshot, other: JobSnapshot): str
   const label = ({ code, name }: { code: string; name: string }) => code ? `${code} — ${name}` : name;
   const describesChange = (kind: string, left?: string, right?: string) =>
     `${kind}: this tab has ${left ? `"${left}"` : 'no entry'}, the other copy has ${right ? `"${right}"` : 'no entry'}.`;
+  if (leftDraft && rightDraft && leftDraft.taxRateBps !== rightDraft.taxRateBps) {
+    const rate = (bps: number | null) => bps === null ? 'not set' : formatMarkup(bps);
+    lines.push(describesChange('Tax rate', rate(leftDraft.taxRateBps), rate(rightDraft.taxRateBps)));
+  }
   const leftCategories = new Map(leftDraft?.categories.map((entry) => [entry.categoryId, entry]));
   const rightCategories = new Map(rightDraft?.categories.map((entry) => [entry.categoryId, entry]));
   const leftItems = new Map(leftDraft?.items.map((entry) => [entry.itemId, entry]));
@@ -549,6 +553,9 @@ export function snapshotDifferences(local: JobSnapshot, other: JobSnapshot): str
     if (left && right && left.markupBps !== right.markupBps) {
       lines.push(describesChange(`${name} markup`, left.markupBps === null ? 'follows the default' : `${left.markupBps / 100}%`,
         right.markupBps === null ? 'follows the default' : `${right.markupBps / 100}%`));
+    }
+    if (left && right && left.taxable !== right.taxable) {
+      lines.push(describesChange(`${name} Tax`, left.taxable ? 'ticked' : 'unticked', right.taxable ? 'ticked' : 'unticked'));
     }
     if (left?.manualCostCents !== right?.manualCostCents) {
       lines.push(`${name} manual cost: this tab has ${moneyLabel(left?.manualCostCents)}, the other copy has ${moneyLabel(right?.manualCostCents)}.`);

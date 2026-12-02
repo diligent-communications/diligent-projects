@@ -1,7 +1,7 @@
 import {
   EstimateInputError, maxEstimateMarkupBps, moveCategory, moveItem, moveLine, parseManualCostCents, putCategory, putItem,
   putLine, readEstimateDraft, reconnect, removeCategory, removeItem, removeLine, renameEstimateCategory, renameEstimateItem,
-  renameEstimateLine, setDefaultMarkup, setManualCost, setQuantityThousandths, type EstimateDraft,
+  renameEstimateLine, setDefaultMarkup, setEstimateTaxRate, setEstimateTaxable, setManualCost, setQuantityThousandths, type EstimateDraft,
 } from './model.ts';
 
 export function parseEstimatePercent(raw: string): number | null {
@@ -36,7 +36,9 @@ export type EstimateEdit =
   | { kind: 'removeCategory' | 'removeItem' | 'removeLine' | 'reconnect'; id: string }
   | { kind: 'quantity'; id: string; value: number | null }
   | { kind: 'manual'; id: string; value: number }
-  | { kind: 'defaultMarkup'; value: number };
+  | { kind: 'defaultMarkup'; value: number }
+  | { kind: 'taxRate'; value: number | null }
+  | { kind: 'taxable'; ids: readonly string[]; value: boolean };
 
 /** The sheet uses the same model functions as the catalog, then sends its whole draft through sync. */
 export function applyEstimateEdit(draft: EstimateDraft, edit: EstimateEdit): EstimateDraft {
@@ -58,6 +60,8 @@ export function applyEstimateEdit(draft: EstimateDraft, edit: EstimateEdit): Est
     case 'quantity': return setQuantityThousandths(draft, edit.id, edit.value);
     case 'manual': return setManualCost(draft, edit.id, edit.value);
     case 'defaultMarkup': return setDefaultMarkup(estimate, edit.value);
+    case 'taxRate': return setEstimateTaxRate(estimate, edit.value);
+    case 'taxable': return setEstimateTaxable(estimate, edit.ids, edit.value);
   }
 }
 

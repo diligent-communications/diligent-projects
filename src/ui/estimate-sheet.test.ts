@@ -12,7 +12,7 @@ import { applyEstimateEdit, parseEstimatePercent, parseEstimateUnitCost, sibling
 import { canonicalJson } from '../jobs/revision.ts';
 import { deriveDraft, estimateRows, estimateTotalLabel, freezeTemplate, readEstimateDraft, setManualCost, setQuantity, type EstimateDraft, type EstimateTableRow, type EstimateTemplate } from '../estimate/model.ts';
 import { commitQuantityText, quantityFieldAfterTyping } from '../estimate/quantity-input.ts';
-import { grownColumns } from '../grid/layout.ts';
+import { createLayoutVisit, defaultView, grownColumns, viewStore } from '../grid/layout.ts';
 import { editProposalRow, estimateColumns, estimateCostTotal, estimateNarrow, estimatePhoneColumns, estimatePhoneValue, estimateSheetRows as buildSheet, keepPendingItems, lineIdOfKey, lineKey } from './estimate-sheet.ts';
 
 const template = freezeTemplate(JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate);
@@ -23,7 +23,7 @@ const estimateSheetRows = (rows: readonly EstimateTableRow[], draft: EstimateDra
 test('Estimate sheet: Code to Helper, nothing sorts, and Quantity is the two-column phone layout’s right slot', () => {
   assert.deepEqual(estimateColumns.map((column) => [column.key, column.title, column.width]), [
     ['code', 'Code', 48], ['item', 'Item', 120], ['lines', 'Lines', 48], ['quantity', 'Qty', 72], ['unit', 'Unit', 80],
-    ['unitCost', 'Unit cost', 88], ['cost', 'My cost', 108], ['markup', 'Markup', 88], ['charge', 'Total', 108], ['helper', 'Helper', 96],
+    ['unitCost', 'Unit cost', 88], ['cost', 'My cost', 108], ['markup', 'Markup', 88], ['tax', 'Tax', 44], ['charge', 'Total', 108], ['helper', 'Helper', 96],
   ]);
   assert.ok(estimateColumns.every((column) => column.sortable === false), 'a banded sheet keeps the document order');
   assert.deepEqual(estimateColumns.filter((column) => column.type === 'cents').map((column) => column.key), ['unitCost', 'cost', 'charge']);
@@ -53,6 +53,43 @@ test('Estimate sheet: a dark band per category, its items and the open items’ 
     [['0600 — Rough carpentry', 22_000], ['0900 — Flooring', 0]]);
   assert.equal(estimatePhoneValue(sheet.find((row) => row.kind === 'item')!), 'charge');
   assert.equal(estimatePhoneValue(sheet.find((row) => row.kind === 'line')!), 'quantity');
+});
+
+test('tax rows and item ticks are derived from the same draft as estimate.read', () => {
+  const starter = deriveDraft(template, 'SYN-TAX-SHEET');
+  const priced = applyEstimateEdit(starter, { kind: 'taxRate', value: 840 });
+  const open = new Set(['flooring-and-doors']);
+  const sheet = (draft: EstimateDraft) => estimateSheetRows(estimateRows(template, draft), draft, { open });
+  const ticks = (draft: EstimateDraft) => {
+    const row = sheet(draft).find((row) => row.kind === 'item' && row.itemId === 'flooring-and-doors');
+    return row?.kind === 'item' ? row.taxableLineCount : null;
+  };
+  assert.equal(ticks(priced), 2);
+  const mixed = applyEstimateEdit(priced, { kind: 'taxable', ids: ['carpet'], value: false });
+  assert.equal(ticks(mixed), 1);
+  assert.deepEqual(sheet(mixed).flatMap((row) => row.kind === 'line' ? [[row.line.lineId, row.line.taxable]] : []), [
+    ['carpet', false], ['exterior-doors', true],
+  ]);
+  const unticked = applyEstimateEdit(mixed, { kind: 'taxable', ids: ['carpet', 'exterior-doors'], value: false });
+  assert.equal(ticks(unticked), 0);
+  assert.deepEqual(sheet(mixed).filter((row) => row.kind === 'total' || row.kind === 'tax').map(({ key, label, chargeCents }) => [key, label, chargeCents]), [
+    ['total', 'Partial estimate total (1 incomplete line)', 22_000],
+    ['tax', 'Tax 8.4% on $220.00 (partial)', 1848],
+    ['total-with-tax', 'Total with tax (partial)', 23_848],
+  ]);
+  const zero = applyEstimateEdit(mixed, { kind: 'taxRate', value: 0 });
+  assert.deepEqual(sheet(zero).filter((row) => row.kind === 'tax').map((row) => [estimatePhoneValue(row), row.chargeCents]), [['charge', 0], ['charge', 22_000]]);
+  assert.ok(!sheet(applyEstimateEdit(zero, { kind: 'taxRate', value: null })).some((row) => row.kind === 'tax'));
+});
+
+test('the Tax column joins a kept view directly after Markup', () => {
+  const saved = new Map<string, string>();
+  const storage = { getItem: (key: string) => saved.get(key) ?? null, setItem: (key: string, value: string) => { saved.set(key, value); }, removeItem: (key: string) => { saved.delete(key); } };
+  const oldColumns = estimateColumns.filter(({ key }) => key !== 'tax');
+  const oldView = defaultView('wide', 1000, oldColumns, estimateNarrow);
+  viewStore(storage, 'estimate', oldColumns).save({ ...oldView, group: '', filters: [] });
+  const newView = createLayoutVisit(() => storage)('estimate', 'wide', estimateColumns, 1000, estimateNarrow).load();
+  assert.deepEqual(newView?.columns.map(({ key }) => key), estimateColumns.map(({ key }) => key));
 });
 
 test('Estimate sheet: the totals row is the model total; cost sums the lines that have a charge; missing is never zero', () => {
@@ -97,12 +134,12 @@ test('Estimate sheet: the manual line and its item are tinted red, and the manua
   if (total.kind === 'total') assert.deepEqual([total.costCents, total.chargeCents], [15_000, 16_500]);
 });
 
-test('Estimate sheet: the ten columns fit at 1280 px without the helper and at 1440 px beside it', () => {
+test('Estimate sheet: the columns fit at 1280 px without the helper and at 1920 px beside it', () => {
   const total = estimateColumns.reduce((sum, column) => sum + column.width, 0);
   const fit = (viewport: number, pane: number) => viewport - 192 - pane - 2 * 16 - 2 - 15;
-  assert.equal(total, 856);
-  assert.ok(total <= fit(1280, 0) && total <= fit(1440, 320));
-  assert.ok(total > fit(1280, 288));
+  assert.equal(total, 900);
+  assert.ok(total <= fit(1280, 0) && total <= fit(1440, 0) && total <= fit(1920, 320));
+  assert.ok(total > fit(1280, 288) && total > fit(1440, 320));
   const width = (key: string) => estimateColumns.find((column) => column.key === key)!.width;
   // Measured in the browser at 14 px with 8 px cell padding and a 1 px rule: $9,999,999.99 semibold is 88 px.
   assert.ok(width('cost') >= 88 + 17 && width('charge') >= 88 + 17, 'Cost and Charge hold seven figures without wrapping or cutting');
@@ -114,7 +151,7 @@ test('Estimate reserves the desktop scroll gutter so rendering rows cannot chang
   assert.match(css, /@media screen and \(min-width: 1000px\) and \(pointer: fine\)\s*\{\s*\.app-content:has\(\.estimate-screen\)\s*\{\s*scrollbar-gutter: stable;/,
     'the desktop scroll container reserves room for the scrollbar before and after rows render');
 
-  for (const [viewport, helper, closedItem, openItem] of [[1280, 288, 303, 120], [1440, 320, 463, 143], [1920, 320, 943, 623]]) {
+  for (const [viewport, helper, closedItem, openItem] of [[1280, 288, 259, 120], [1440, 320, 419, 120], [1920, 320, 899, 579]]) {
     const sheet = viewport - 192 - 32 - 15 - 2;
     const closed = grownColumns(estimateColumns, sheet);
     const open = grownColumns(estimateColumns, sheet - helper);

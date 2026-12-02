@@ -7,12 +7,16 @@ import { contractOpensBilling, readContract, recordContractSigning } from '../sr
 import { syntheticDrawBook } from '../src/draws/fixtures.ts';
 import { localBusinessDate, type Draw } from '../src/draws/model.ts';
 import { estimatePacketDigest, type Packet } from '../src/jobs/packet.ts';
+import type { JobSnapshot } from '../src/jobs/revision.ts';
 import { drawsStoreFor } from './draws-store.ts';
 import { createJobStore, type JobStore } from './job-store.ts';
 import { httpStatus, runOperation, type OperationAnswer } from './operations.ts';
 
 const actor = { kind: 'agent' } as const;
 const now = '2026-12-01T19:00:00.000Z';
+const historical = JSON.parse(readFileSync(new URL('../checks/fixtures/estimate-before-tax.json', import.meta.url), 'utf8')) as {
+  snapshot: JobSnapshot; packet: Packet & { digest: string }; contract: ReturnType<typeof readContract>;
+};
 
 function result(answer: OperationAnswer): unknown {
   if (!answer.ok) assert.fail(`${answer.error.code}: ${answer.error.message}`);
@@ -94,6 +98,56 @@ test('sample terms are marked in the working contract and cannot lock the estima
   assert.equal(accepted.accepted, true);
   assert.equal(accepted.packet.contract?.wording, '');
   assert.equal(estimatePacketDigest(accepted.packet), accepted.packet.digest);
+}));
+
+test('a historical frozen proposal and its recorded signing keep the original verified digest', () => withEstimate((store, call) => {
+  call('estimate.accept', { requestId: 'accept' });
+  call('contract.record_signed', {
+    baseRevision: 1, requestId: 'sign', signedBy: 'Synthetic Customer', signedOn: '2020-01-01',
+  });
+  const path = join(store.directory, 'draws.json');
+  const database = JSON.parse(readFileSync(path, 'utf8'));
+  const { book } = database.jobs[jobId];
+  // The fixture was issued and signed before tax fields existed. Keep its original envelope and signing together.
+  const oldJobId = historical.snapshot.jobId;
+  const job = store.readJob(jobId)!;
+  store.createJob(oldJobId, historical.snapshot);
+  database.jobs[oldJobId] = database.jobs[jobId];
+  delete database.jobs[jobId];
+  book.jobId = oldJobId;
+  book.acceptedPackets[0].packet = historical.packet;
+  book.contract.signings = historical.contract.signings;
+  writeFileSync(path, JSON.stringify(database));
+  const before = readFileSync(path);
+  const oldCall = (name: string) => result(runOperation(store, name, { jobId: oldJobId }, actor)) as Record<string, unknown>;
+  const { accepted, packet } = oldCall('preview.read') as unknown as Preview;
+  assert.equal(accepted, true);
+  assert.equal(estimatePacketDigest(packet), historical.packet.digest);
+  assert.deepEqual(packet, historical.packet);
+  assert.deepEqual(oldCall('contract.read').data, historical.contract);
+  assert.deepEqual(readFileSync(path), before);
+  assert.deepEqual(store.readJob(jobId), job);
+}));
+
+test('acceptance freezes the rate and line ticks in the digest, with a before-tax contract amount', () => withEstimate((_store, call) => {
+  call('documents.load_wording', { baseRevision: 1, requestId: 'tax-terms',
+    pack: { schema: 'wording-pack/v1', source: 'Synthetic', papers: { 'contract.terms': { body: 'Price: {contractAmount}.' } } },
+  });
+  call('estimate.set_tax_rate', { baseRevision: 3, requestId: 'rate', taxRateBps: 840 });
+  call('estimate.set_taxable', { baseRevision: 4, requestId: 'ticks', lineIds: ['exterior-doors'], taxable: false });
+  call('estimate.accept', { estimateRevision: 5, requestId: 'accept' });
+  const { packet } = call('preview.read') as unknown as Preview;
+  assert.equal(packet.taxRateBps, 840);
+  assert.deepEqual(packet.tax, { taxableCents: 22_000, taxCents: 1848, totalWithTaxCents: 172_348, partial: false });
+  assert.deepEqual(packet.lines.map(({ id, taxable }) => [id, taxable]), [
+    ['materials', true], ['carpet', true], ['exterior-doors', false],
+  ]);
+  assert.equal(packet.contractorChargeCents, 170_500);
+  assert.equal(packet.contract?.wording, 'Price: $1,705.00.');
+  assert.equal(estimatePacketDigest(packet), packet.digest);
+  assert.notEqual(estimatePacketDigest({ ...packet, ...{ taxRateBps: 0 } }), packet.digest);
+  const changedTicks = packet.lines.map((line) => ({ ...line, taxable: !line.taxable }));
+  assert.notEqual(estimatePacketDigest({ ...packet, ...{ lines: changedTicks } }), packet.digest);
 }));
 
 test('acceptance freezes the proposal and contract, including Settings, schedule, renamed lines and removed plans', () => withEstimate((store, call) => {
