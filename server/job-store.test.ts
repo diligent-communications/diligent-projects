@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import type { JobSnapshot } from '../src/jobs/revision.ts';
 import { maxDocumentBytes } from '../src/jobs/limits.ts';
 import { confinedPath, createJobStore, isStorageId } from './job-store.ts';
@@ -80,4 +81,103 @@ test('a damaged jobs file is left in place and an unsafe id is rejected before a
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+function seededJob(t: TestContext) {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-job-rename-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const store = createJobStore(directory);
+  const previous = snapshot('Synthetic Customer');
+  assert.equal(store.createJob(previous.jobId, previous).revision, 1);
+  const destination = join(directory, 'jobs.json');
+  return { store, previous, destination };
+}
+
+function renameAttempts(t: TestContext, destination: string, beforeRename: () => void) {
+  const rename = fs.renameSync;
+  const mocked = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    assert.equal(from, `${destination}.tmp`);
+    assert.equal(to, destination);
+    beforeRename();
+    rename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  });
+  return mocked.mock;
+}
+
+const edit = { opId: 'rename-test-edit', baseRevision: 1, contentHash: 'synthetic-edit' };
+
+for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
+  test(`Jobs saves one revision after a transient ${code} and replays without another rename`, (t) => {
+    const { store, previous, destination } = seededJob(t);
+    const original = readFileSync(destination);
+    const edited = snapshot('Synthetic Customer Updated');
+    let failuresLeft = 2;
+    let edits = 0;
+    const attempts = renameAttempts(t, destination, () => {
+      assert.deepEqual(readFileSync(destination), original);
+      if (failuresLeft-- > 0) throw Object.assign(new Error('rename locked'), { code });
+    });
+
+    const saved = store.apply(previous.jobId, edit, () => {
+      edits += 1;
+      return edited;
+    });
+    assert.equal(saved.status, 'accepted');
+    assert.equal(saved.replayed, false);
+    assert.equal(saved.ack.revision, 2);
+    assert.equal(edits, 1);
+    assert.equal(attempts.callCount(), 3);
+    assert.equal(existsSync(`${destination}.tmp`), false);
+    assert.deepEqual(store.readRevision(previous.jobId, 1)?.snapshot, previous);
+    assert.deepEqual(store.readJob(previous.jobId)?.snapshot, edited);
+    assert.deepEqual(store.readJob(previous.jobId)?.history.map(({ opId, revision }) => [opId, revision]), [[edit.opId, 2]]);
+
+    const replay = store.apply(previous.jobId, edit, () => assert.fail('replay must not run the edit'));
+    assert.deepEqual(replay, { ...saved, replayed: true });
+    assert.equal(attempts.callCount(), 3);
+  });
+}
+
+test('an exhausted Jobs rename keeps the exact error and committed bytes, and a fresh store reuses the stage', (t) => {
+  const { store, previous, destination } = seededJob(t);
+  const original = readFileSync(destination);
+  const edited = snapshot('Synthetic Customer Updated');
+  const busy = Object.assign(new Error('rename still locked'), { code: 'EBUSY' });
+  let locked = true;
+  const attempts = renameAttempts(t, destination, () => {
+    if (locked) throw busy;
+  });
+
+  assert.throws(() => store.apply(previous.jobId, edit, () => edited), (error) => error === busy);
+  assert.equal(attempts.callCount(), 5);
+  assert.deepEqual(readFileSync(destination), original);
+  assert.equal(store.readJob(previous.jobId)?.revision, 1);
+  assert.deepEqual(store.readJob(previous.jobId)?.history, []);
+  assert.equal(store.readRevision(previous.jobId, 2), null);
+  assert.ok(existsSync(`${destination}.tmp`));
+
+  locked = false;
+  const reopened = createJobStore(store.directory);
+  const saved = reopened.apply(previous.jobId, edit, () => edited);
+  assert.equal(saved.status, 'accepted');
+  assert.equal(saved.replayed, false);
+  assert.equal(saved.ack.revision, 2);
+  assert.deepEqual(reopened.readJob(previous.jobId)?.snapshot, edited);
+  assert.equal(attempts.callCount(), 6);
+  assert.equal(existsSync(`${destination}.tmp`), false);
+});
+
+test('Jobs does not retry an unrelated rename error', (t) => {
+  const { store, previous, destination } = seededJob(t);
+  const original = readFileSync(destination);
+  const error = Object.assign(new Error('rename failed for another reason'), { code: 'EIO' });
+  const attempts = renameAttempts(t, destination, () => { throw error; });
+  assert.throws(() => store.apply(previous.jobId, edit, () => snapshot('Synthetic Customer Updated')), (caught) => caught === error);
+  assert.equal(attempts.callCount(), 1);
+  assert.deepEqual(readFileSync(destination), original);
 });
