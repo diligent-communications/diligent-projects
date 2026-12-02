@@ -1,6 +1,6 @@
 import type { DrawInvoiceFact } from './client.ts';
 import { applyDrawCommand, type DrawCommand } from './commands.ts';
-import { DrawsError, errorMessage, formatMoney, formatRate, type DrawBook } from './model.ts';
+import { DrawsError, errorMessage, formatMoney, formatRate, taxChoiceText, type DrawBook } from './model.ts';
 
 const offlineKinds = [
   'create_draft', 'remove_draft', 'mark_draw_final', 'set_tax_rate', 'set_line_amount', 'apply_suggestion',
@@ -241,7 +241,7 @@ export function drawsDifferences(device: DrawBook, saved: DrawBook): string[] {
     }
     compare(`${label}:`, left.status === 'issued' ? 'Issued' : 'Draft', right.status === 'issued' ? 'Issued' : 'Draft');
     compare(`${label}:`, left.final ? 'Final' : 'Progress', right.final ? 'Final' : 'Progress');
-    compare(`${label}: Tax`, formatRate(left.taxRateBps), formatRate(right.taxRateBps));
+    // Formerly queued per-Draw rates are still addressable, but never affect a total.
     for (const [localEntry, savedEntry] of paired(left.entries, right.entries, (entry) => entry.lineId)) {
       const line = (savedEntry ?? localEntry!).lineId;
       const name = `${label} · ${lines.get(line) ?? line}:`;
@@ -251,6 +251,9 @@ export function drawsDifferences(device: DrawBook, saved: DrawBook): string[] {
     }
     for (const [localRow, savedRow] of paired(left.contingencyRows, right.contingencyRows, (row) => row.rowId)) {
       const name = `${label} · Contingency · ${(savedRow ?? localRow!).description}`;
+      if (localRow && savedRow && localRow.taxable !== savedRow.taxable) {
+        compare(`${name}: Tax`, taxChoiceText(localRow.taxable), taxChoiceText(savedRow.taxable));
+      }
       if (localRow && savedRow && localRow.amountCents !== savedRow.amountCents) {
         compare(`${name}:`, formatMoney(localRow.amountCents), formatMoney(savedRow.amountCents));
       } else comparePresence(name, localRow, savedRow);

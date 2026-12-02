@@ -253,8 +253,8 @@ test('unsaved pane edits hold Approve back', () => {
   assert.equal(changeOrderDraftDirty(saved, order), false);
   assert.equal(changeOrderDraftDirty({ ...saved, description: 'Add two doors' }, order), true);
   const pane = readFileSync(new URL('./ChangeOrderPane.tsx', import.meta.url), 'utf8');
-  assert.match(pane, /disabled=\{busy \|\| edited\}[^>]*>Approve…<\/button>/);
-  assert.match(pane, /if \(busy \|\| edited \|\| pin \|\| order\.status !== 'draft'\) return;/);
+  assert.match(pane, /disabled=\{busy \|\| edited \|\| order.taxable === undefined\}[^>]*>Approve…<\/button>/);
+  assert.match(pane, /if \(busy \|\| edited \|\| pin \|\| order\.status !== 'draft' \|\| order\.taxable === undefined\) return;/);
   assert.doesNotMatch(pane, /Customer name/);
   assert.doesNotMatch(pane, /Approval date/);
   assert.match(pane, /ApproveChangeOrderDialog/);
@@ -263,6 +263,7 @@ test('unsaved pane edits hold Approve back', () => {
 test('submit compares the opened order, not the rest of the book', () => {
   assert.equal(openedDraftHeld(pin, draft), true);
   assert.equal(openedDraftHeld(pin, { ...draft, amountCents: 100_001 }), false);
+  assert.equal(openedDraftHeld({ ...pin, taxable: true }, { ...draft, taxable: false }), false);
   assert.equal(openedDraftHeld(pin, { ...draft, status: 'approved', approvedBy: name, approvedOn: today }), false);
   const dialog = readFileSync(new URL('./ApproveChangeOrderDialog.tsx', import.meta.url), 'utf8');
   assert.match(dialog, /approvalActions\(state\)\.map/);
@@ -314,7 +315,7 @@ test('a recorded approval with a lost answer keeps its number, billable line and
   const { run, record } = freshBook(t);
   const added = run('draws.add_change_order', {
     baseRevision: record().revision, requestId: 'add-co',
-    changeOrder: { changeOrderId: 'co-1', description: 'Add a side door', amountCents: 100_000, attributedLineId: 'ln-foundation', costCode: 'SYN-DOOR' },
+    changeOrder: { taxable: true, changeOrderId: 'co-1', description: 'Add a side door', amountCents: 100_000, attributedLineId: 'ln-foundation', costCode: 'SYN-DOOR' },
   });
   assert.equal(added.ok, true);
   const attached = run('draws.attach_change_order_document', {
@@ -417,7 +418,7 @@ test('the dialog and the catalog operation answer the same name and day', (t) =>
   const add = (id: string) => {
     const added = run('draws.add_change_order', {
       baseRevision: record().revision, requestId: `add-${id}`,
-      changeOrder: { changeOrderId: id, description: 'Add a side door', amountCents: 100_000, attributedLineId: 'ln-foundation', costCode: 'SYN-DOOR' },
+      changeOrder: { taxable: true, changeOrderId: id, description: 'Add a side door', amountCents: 100_000, attributedLineId: 'ln-foundation', costCode: 'SYN-DOOR' },
     });
     assert.equal(added.ok, true);
   };

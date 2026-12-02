@@ -78,7 +78,7 @@ export type Customer = {
   email: string;
 };
 
-export type InvoiceLine = { lineId: string; description: string; amountCents: number };
+export type InvoiceLine = { lineId: string; description: string; amountCents: number; taxable?: true };
 
 /** What a standalone draft holds. Edited only while the invoice is a draft. */
 export type InvoiceDraft = {
@@ -113,7 +113,7 @@ export type InvoiceFace = {
   lines: InvoiceLine[];
   memo: string;
   subtotalCents: number;
-  taxRateBps: number;
+  taxRateBps: number | null;
   taxCents: number;
   totalCents: number;
   /** The number of the voided invoice this one replaces. */

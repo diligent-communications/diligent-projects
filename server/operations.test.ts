@@ -891,7 +891,6 @@ test('a flat estimate reads without changing the jobs file, then accepts, signs,
   const drawId = 'draw-1';
   for (const [name, fields] of [
     ['create_draft', {}],
-    ['set_tax_rate', { taxRateBps: 0 }],
     ['set_line_amount', { lineId: 'materials', currentCents: 100 }],
     ['issue_draw', {}],
   ] as const) {

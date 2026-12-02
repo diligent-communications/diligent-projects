@@ -416,7 +416,7 @@ test('the full run: standalone and Draw invoices across the app transport, the r
       if (row.kind !== 'line' || row.projection.quantityStatus !== 'missing') continue;
       jobRevision = ok(await mcp('estimate.set_quantity', { jobId, baseRevision: jobRevision, requestId: `run-q-${row.lineId}`, lineId: row.lineId, quantity: 10 })).revision;
     }
-    jobRevision = ok(await mcp('estimate.set_tax_rate', { jobId, baseRevision: jobRevision, requestId: 'run-estimate-tax', taxRateBps: 0 })).revision;
+    jobRevision = ok(await mcp('estimate.set_tax_rate', { jobId, baseRevision: jobRevision, requestId: 'run-estimate-tax', taxRateBps: 825 })).revision;
     ok(await cli('estimate.accept', { jobId, requestId: 'run-accept', contingencyCents: 500_000 }));
     const hooks = drawsScreenHooks(jobId, appFetch);
     const billingReads = drawsBillingReads(jobId, appFetch);
@@ -427,8 +427,7 @@ test('the full run: standalone and Draw invoices across the app transport, the r
     let drawsRevision = ok(await cli('contract.record_signed', { jobId, baseRevision: standing.state.revision, requestId: 'run-sign', signedBy: 'Synthetic Customer', signedOn: '2020-01-01' })).revision;
     drawsRevision = ok(await mcp('draws.create_draft', { jobId, baseRevision: drawsRevision, requestId: 'run-draft-1', drawId: 'draw-1' })).revision;
     drawsRevision = ok(await cli('draws.set_line_amount', { jobId, baseRevision: drawsRevision, requestId: 'run-amount', drawId: 'draw-1', lineId: line.lineId, currentCents: 100_000 })).revision;
-    drawsRevision = ok(await mcp('draws.add_contingency_row', { jobId, baseRevision: drawsRevision, requestId: 'run-overage', drawId: 'draw-1', row: { rowId: 'c1', description: 'Synthetic overage', amountCents: 20_000, attributedLineId: line.lineId, costCode: null } })).revision;
-    drawsRevision = ok(await cli('draws.set_tax_rate', { jobId, baseRevision: drawsRevision, requestId: 'run-draw-tax', drawId: 'draw-1', taxRateBps: 825 })).revision;
+    drawsRevision = ok(await mcp('draws.add_contingency_row', { jobId, baseRevision: drawsRevision, requestId: 'run-overage', drawId: 'draw-1', row: { taxable: true, rowId: 'c1', description: 'Synthetic overage', amountCents: 20_000, attributedLineId: line.lineId, costCode: null } })).revision;
     const before = await billingReads.readBillTo();
     assert.ok(before.ok);
     assert.equal(before.value.defaultCustomerId, null, 'no previous Draw invoice: no default Bill to');
@@ -445,11 +444,12 @@ test('the full run: standalone and Draw invoices across the app transport, the r
     const packet = afterIssue.state.book.draws.find((item) => item.drawId === 'draw-1')!.issue!.snapshot;
     assert.deepEqual(drawFace.face.packet, packet, 'the frozen packet is embedded');
     assert.deepEqual([drawFace.face.subtotalCents, drawFace.face.taxCents, drawFace.face.totalCents], [packet.totals.subtotalCents, packet.totals.taxCents, packet.totals.customerChargeCents]);
+    assert.deepEqual([drawFace.face.subtotalCents, drawFace.face.taxCents, drawFace.face.totalCents], [110_855, 9_145, 120_000]);
     assert.equal(drawFace.face.billTo.name, 'Renamed Synthetic Customer');
     assert.equal(drawFace.face.drawNumber, 1);
     assert.deepEqual(drawFace.face.waiver, {
       kind: 'conditional_progress', title: 'Conditional Progress Waiver',
-      body: 'Synthetic example: Renamed Builder Co; Renamed Synthetic Customer; 100 Synthetic Street; SYN-0102; Draw 1; $1,299.00; 2026-11-30.',
+      body: 'Synthetic example: Renamed Builder Co; Renamed Synthetic Customer; 100 Synthetic Street; SYN-0102; Draw 1; $1,200.00; 2026-11-30.',
       amountCents: drawFace.face.totalCents, throughDate: '2026-11-30', claimant: 'Renamed Builder Co',
       customer: 'Renamed Synthetic Customer', jobSite: '100 Synthetic Street', signerName: 'Sample Signer', signerTitle: 'Sample Role',
     });
@@ -512,7 +512,7 @@ test('the full run: standalone and Draw invoices across the app transport, the r
     assert.equal(reissued.invoice.number, 'SYN-0103');
     const newFace = ok(await cli('billing.reprint_invoice', { invoiceId: reissued.invoice.invoiceId }));
     assert.equal(newFace.face.replacesNumber, 'SYN-0102');
-    assert.equal(newFace.face.waiver.body, 'Revised synthetic SYN-0103: $1,190.75.');
+    assert.equal(newFace.face.waiver.body, 'Revised synthetic SYN-0103: $1,100.00.');
     assert.equal(newFace.face.waiver.amountCents, newFace.face.totalCents);
     assert.equal(newFace.face.waiver.signerName, 'Another Synthetic Signer');
     assert.equal(newFace.face.waiver.signerTitle, 'Another Synthetic Role');
@@ -552,7 +552,6 @@ test('the full run: standalone and Draw invoices across the app transport, the r
     assert.deepEqual(ok(await cli('billing.reprint_invoice', { invoiceId: drawInvoiceId })).face, drawFace.face);
     drawsRevision = ok(await mcp('draws.create_draft', { jobId, baseRevision: finalBook.state.revision, requestId: 'run-draft-2', drawId: 'draw-2' })).revision;
     drawsRevision = ok(await cli('draws.set_line_amount', { jobId, baseRevision: drawsRevision, requestId: 'run-amount-2', drawId: 'draw-2', lineId: line.lineId, currentCents: 100 })).revision;
-    drawsRevision = ok(await cli('draws.set_tax_rate', { jobId, baseRevision: drawsRevision, requestId: 'run-tax-2', drawId: 'draw-2', taxRateBps: 0 })).revision;
     const second = ok(await mcp('draws.issue_draw', { jobId, baseRevision: drawsRevision, requestId: 'run-issue-draw-2', drawId: 'draw-2' }));
     assert.equal(ok(await cli('billing.reprint_invoice', { invoiceId: second.invoice.invoiceId })).face.waiver, undefined);
 
@@ -693,7 +692,6 @@ test('CLI and MCP share the app’s Draw suggestion, bill preflight, invoice sea
     })).revision;
     await write('contract.record_signed', 'sign', { signedBy: 'Synthetic Signer', signedOn: '2020-01-01' });
     await write('draws.create_draft', 'draft', { drawId });
-    await write('draws.set_tax_rate', 'tax', { drawId, taxRateBps: 825 });
     refusedWith(await call('draws.apply_suggestion', input('missing-cost', { drawId, lineId })), 'suggestion_missing');
     const stale = input('stale', { drawId, lineId });
     await write('draws.set_manual_cost', 'cost', { lineId, manualCostCents: 30_000 });
