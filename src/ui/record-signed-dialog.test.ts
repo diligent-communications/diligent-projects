@@ -7,6 +7,12 @@ import { createElement, isValidElement, type ReactElement, type ReactNode } from
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
 import { messageForCode } from '../draws/model.ts';
+import { deriveDraft, freezeTemplate, type EstimateTemplate } from '../estimate/model.ts';
+import { pinFetchedRevision, buildPacket } from '../jobs/packet.ts';
+import { createMemoryStore } from '../jobs/memory-store.ts';
+import { recordAfterTabBroadcast } from '../jobs/reconcile.ts';
+import { shouldLoadBroadcast } from '../jobs/revision.ts';
+import { broadcastStored, jobBroadcastName, persistRecord, resetSyncForTests, useJobStorage } from '../jobs/sync.ts';
 import type { RecordAcceptance } from './contract-transport.ts';
 import { openRecordSigned, recordSignedView, transitionRecordSigned, type RecordDraft,
   type RecordSignedEvent, type ShownPaper } from './record-signed-state.ts';
@@ -119,6 +125,20 @@ const draft = { signedBy: 'Synthetic Customer', signedOn: '2020-02-29' };
 const file = new File(['signed'], 'signed.pdf', { type: 'application/pdf' });
 const fileDraft = { ...draft, file };
 const noAnswer = 'The local API did not answer. Nothing was confirmed as saved.';
+const estimateTemplate = freezeTemplate(JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate);
+
+function previewFixture(): Parameters<Preview['PreviewScreen']>[0] {
+  return {
+    record: {
+      snapshot: { jobId: acceptance.jobId, customerName: 'Synthetic Customer', customerPhone: '', siteLabel: 'Synthetic Site',
+        templateId: estimateTemplate.id, draft: deriveDraft(estimateTemplate, acceptance.jobId), documents: [] },
+      baseRevision: 8, pending: null, conflict: null, tabNotice: null, saveState: 'synced', documentSync: {},
+      documentLocal: {}, pinnedPreview: null, localRevision: 1, stored: true, browserSaveError: false, writerId: 'synthetic-tab',
+    },
+    unsavedEdit: false, loadRefreshSettled: true, refreshSavedCopy: async () => {},
+    isCurrent: () => true, onPin: () => {}, view: 'contract', onViewChange: () => {},
+  };
+}
 
 function opened(values: RecordDraft = draft, read: RecordAcceptance = acceptance, shown: ShownPaper | null = paper, id = 'req-1') {
   let state = openRecordSigned(read, shown, id, values);
@@ -454,18 +474,11 @@ test('close, Proposal, Contract and reopen use the same held values with a fresh
   const { ContractBar } = await vite.ssrLoadModule('/src/ui/ContractBar.tsx?wiring') as Bar;
   const { RecordSignedDialog } = await vite.ssrLoadModule('/src/ui/RecordSignedDialog.tsx?wiring') as Dialog;
   const previewTree = hookFrame();
-  const props: Parameters<Preview['PreviewScreen']>[0] = {
-    record: {
-      snapshot: { jobId: acceptance.jobId, customerName: '', customerPhone: '', siteLabel: '', templateId: 'rough-bid-starter', draft: null, documents: [] },
-      baseRevision: 8, pending: null, conflict: null, tabNotice: null, saveState: 'synced', documentSync: {},
-      documentLocal: {}, pinnedPreview: null, localRevision: 1, stored: true, browserSaveError: false, writerId: 'synthetic-tab',
-    },
-    unsavedEdit: false, loadRefreshSettled: true, refreshSavedCopy: async () => {},
-    isCurrent: () => true, onPin: () => {}, view: 'contract', onViewChange: () => {},
-  };
+  const props = previewFixture();
   const origFetch = globalThis.fetch;
   const origWindow = globalThis.window;
   let openingReads = 0;
+  let nextPreviewRead: ReturnType<typeof deferred<Response>> | undefined;
   let current = paper;
   const api = callsOf(async (url) => {
     const { acceptedRevision, packetDigest } = current;
@@ -476,21 +489,43 @@ test('close, Proposal, Contract and reopen use the same held values with a fresh
           contractorChargeCents: current === paper ? acceptance.amountCents : undefined } } });
     }
     if (url === '/api/operations/contract.record_signed') return saved();
+    if (url === '/api/operations/revision.read') {
+      return Response.json({ ok: true, result: { jobId: acceptance.jobId, revision: acceptedRevision, snapshot: props.record.snapshot } });
+    }
+    if (url === '/api/operations/preview.read') {
+      const held = nextPreviewRead;
+      nextPreviewRead = undefined;
+      return held?.promise ?? paperAnswer();
+    }
     assert.equal(url, '/api/operations/contract.read');
     return Response.json({ ok: true, result: { jobId: acceptance.jobId, revision: acceptedRevision + 1,
       data: { status: 'not_signed', acceptedRevision, packetDigest, signings: [] } } });
   });
+  const paperAnswer = () => Response.json({ ok: true, result: {
+    jobId: acceptance.jobId, revision: current.acceptedRevision, accepted: true,
+    packet: { ...buildPacket(props.record.snapshot, current.acceptedRevision, estimateTemplate), digest: current.packetDigest },
+  } });
   globalThis.fetch = api.fetcher;
   Object.assign(globalThis, { window: new EventTarget() });
   const renderPreview = () => elements(previewTree.render(() => PreviewScreen(props)));
+  const printButton = () => nodesOf(previewTree.render(() => PreviewScreen(props)))
+    .find((element) => element.type === 'button' && element.props.children === 'Print')?.props;
   type BarProps = Parameters<Bar['ContractBar']>[0];
   type DialogProps = Parameters<Dialog['RecordSignedDialog']>[0];
   type FormProps = Parameters<Dialog['RecordSignedForm']>[0];
+  async function settlePreview() {
+    renderPreview();
+    await setImmediate();
+    renderPreview();
+    await setImmediate();
+  }
   async function open() {
-    const barProps = renderPreview().find((element) => element.type === ContractBar)?.props as BarProps;
-    assert.ok(barProps);
     const barTree = hookFrame();
-    const renderBar = () => elements(barTree.render(() => ContractBar({ ...barProps, locked: true, paper: current, acceptedRevision: current.acceptedRevision })));
+    const renderBar = () => {
+      const barProps = renderPreview().find((element) => element.type === ContractBar)?.props as BarProps;
+      assert.ok(barProps);
+      return elements(barTree.render(() => ContractBar(barProps)));
+    };
     renderBar();
     await setImmediate();
     const button = renderBar().find((element) => element.type === 'button' && element.props.children === 'Record signed');
@@ -499,22 +534,48 @@ test('close, Proposal, Contract and reopen use the same held values with a fresh
     (button.props.onClick as () => void)();
     await setImmediate();
     assert.equal(openingReads, priorReads + 1, 'clicking Record signed makes one opening read');
-    const dialogProps = renderBar().find((element) => element.type === RecordSignedDialog)?.props as DialogProps;
-    assert.ok(dialogProps);
     const frame = hookFrame();
-    const renderDialog = () => frame.render(() => RecordSignedDialog(dialogProps)).props as FormProps;
+    const renderDialog = () => {
+      const dialogProps = renderBar().find((element) => element.type === RecordSignedDialog)?.props as DialogProps;
+      assert.ok(dialogProps);
+      return frame.render(() => RecordSignedDialog(dialogProps)).props as FormProps;
+    };
     return { barTree, frame, renderBar, renderDialog };
   }
   try {
     // Prime the existing Preview lock read before taking the bar props.
-    renderPreview();
-    await setImmediate();
+    await settlePreview();
     const first = await open();
     const form = first.renderDialog();
     form.dispatch({ type: 'field', name: 'signedBy', value: draft.signedBy });
     form.dispatch({ type: 'field', name: 'signedOn', value: draft.signedOn });
-    form.dispatch({ type: 'file', file });
-    form.onClose();
+    const held = nextPreviewRead = deferred<Response>();
+    window.dispatchEvent(new Event('focus'));
+    await settlePreview();
+    first.renderDialog();
+    const waiting = first.renderDialog();
+    waiting.dispatch({ type: 'file', file });
+    assert.equal(first.renderDialog().state.phase.kind, 'editing', 'file-picker focus suspends the write without ending the dialog');
+    assert.equal(recordSignedView(first.renderDialog().state).canSubmit, false);
+    assertHeld(renderForm(first.renderDialog().state));
+    assert.equal(printButton()?.disabled, true);
+    waiting.onWrite({ type: 'submit' });
+    assert.equal(api.calls.some(({ url }) => url === '/api/operations/contract.record_signed'), false);
+    held.resolve(paperAnswer());
+    await setImmediate();
+    first.renderDialog();
+    const resumed = first.renderDialog().state;
+    assert.equal(resumed.requestId, form.state.requestId);
+    assert.equal(recordSignedView(resumed).canSubmit, true);
+    assertHeld(renderForm(resumed));
+    assert.equal(printButton()?.disabled, false);
+
+    current = { ...paper, packetDigest: 'new-digest-at-the-same-revision' };
+    window.dispatchEvent(new Event('focus'));
+    await settlePreview();
+    first.renderDialog();
+    assertStopped(renderForm(first.renderDialog().state));
+    first.renderDialog().onClose();
     first.renderBar();
     await setImmediate();
     assert.equal(api.calls.at(-1)?.url, '/api/operations/contract.read', 'Close refreshes standing');
@@ -524,6 +585,8 @@ test('close, Proposal, Contract and reopen use the same held values with a fresh
     assert.ok(!renderPreview().some((element) => element.type === ContractBar));
     props.view = 'contract';
     current = movedPaper;
+    window.dispatchEvent(new Event('focus'));
+    await settlePreview();
     const reopened = await open();
     const next = reopened.renderDialog().state;
     assert.equal(next.phase.kind, 'editing');
@@ -549,6 +612,118 @@ test('close, Proposal, Contract and reopen use the same held values with a fresh
     previewTree.unmount();
     globalThis.fetch = origFetch;
     Object.assign(globalThis, { window: origWindow });
+  }
+});
+
+test('an integrity refusal hides a stored paper and Print, while loss of connection shows the last pin', async () => {
+  const { PreviewScreen } = await vite.ssrLoadModule('/src/ui/PreviewScreen.tsx?wiring') as Preview;
+  const frame = hookFrame();
+  const props = previewFixture();
+  props.view = 'proposal';
+  const { snapshot } = props.record;
+  const packet = { ...buildPacket(snapshot, 8, estimateTemplate), digest: paper.packetDigest };
+  props.record = pinFetchedRevision(props.record, snapshot, packet, true);
+  let reachable = true;
+  let prints = 0;
+  const origFetch = globalThis.fetch;
+  const origWindow = globalThis.window;
+  Object.assign(globalThis, { window: Object.assign(new EventTarget(), { print: () => { prints += 1; } }) });
+  globalThis.fetch = async (url) => {
+    assert.equal(url, '/api/operations/estimate.lock_status');
+    if (!reachable) throw new TypeError('connection lost');
+    return Response.json({ ok: false, error: { code: 'packet_digest_mismatch', message: 'The accepted packet no longer matches its fingerprint.' } }, { status: 422 });
+  };
+  const render = () => nodesOf(frame.render(() => PreviewScreen(props)));
+  const print = (nodes: ReturnType<typeof render>) => nodes.find((el) => el.type === 'button' && el.props.children === 'Print')!.props;
+  try {
+    render();
+    await setImmediate();
+    const refusedView = render();
+    assert.ok(refusedView.some(({ props }) => props.children === 'The accepted packet no longer matches its fingerprint.'));
+    assert.ok(!refusedView.some(({ props }) => props.packet !== undefined));
+    assert.equal(print(refusedView).disabled, true);
+    (print(refusedView).onClick as () => void)();
+    assert.equal(prints, 0);
+    reachable = false;
+    window.dispatchEvent(new Event('focus'));
+    render();
+    await setImmediate();
+    const offline = render();
+    assert.ok(offline.some(({ props }) => props.children === 'Acceptance status unavailable'));
+    assert.deepEqual(offline.find(({ props }) => props.packet)?.props.packet, packet);
+    assert.equal(print(offline).disabled, false);
+    (print(offline).onClick as () => void)();
+    assert.equal(prints, 1);
+  } finally {
+    frame.unmount();
+    globalThis.fetch = origFetch;
+    Object.assign(globalThis, { window: origWindow });
+  }
+});
+
+test('two clean Preview tabs revalidate the same broadcast pin without saving it again', { timeout: 10_000 }, async () => {
+  const { PreviewScreen } = await vite.ssrLoadModule('/src/ui/PreviewScreen.tsx?wiring') as Preview;
+  const first = previewFixture();
+  const second = previewFixture();
+  first.view = second.view = 'proposal';
+  second.record.writerId = 'synthetic-second-tab';
+  resetSyncForTests();
+  const memory = createMemoryStore();
+  useJobStorage(memory.store);
+  await memory.store.saveRecord(first.record, 'edit');
+  const channel = new BroadcastChannel(jobBroadcastName(acceptance.jobId));
+  const frames = [hookFrame(), hookFrame()];
+  const packet = { ...buildPacket(first.record.snapshot, 8, estimateTemplate), digest: paper.packetDigest };
+  const adopted = deferred<void>();
+  const saves: Promise<unknown>[] = [];
+  const secondWriter = second.record.writerId;
+  const originalFetch = globalThis.fetch;
+  const originalWindow = globalThis.window;
+  let paperReads = 0;
+  Object.assign(globalThis, { window: new EventTarget() });
+  globalThis.fetch = async (url) => {
+    if (url === '/api/operations/estimate.lock_status') return Response.json({ ok: true, result: { ...paper, locked: true, packet } });
+    assert.equal(url, '/api/operations/preview.read');
+    paperReads += 1;
+    return Response.json({ ok: true, result: { jobId: acceptance.jobId, revision: 8, accepted: true, packet } });
+  };
+  channel.onmessage = async ({ data }) => {
+    if (data.writerId === secondWriter || !shouldLoadBroadcast(second.record, data.localRevision, data.baseRevision)) return;
+    const stored = await memory.store.loadRecord(acceptance.jobId);
+    assert.ok(stored);
+    second.record = recordAfterTabBroadcast(second.record, stored, false);
+    adopted.resolve();
+  };
+  for (const tab of [first, second]) {
+    const writerId = tab.record.writerId;
+    tab.isCurrent = (record) => tab.record === record;
+    tab.onPin = (next) => {
+      saves.push(persistRecord({ ...next, writerId }).then((stored) => { tab.record = stored; broadcastStored(stored); }));
+    };
+  }
+  async function readTab(index: number) {
+    const props = [first, second][index]!;
+    for (let step = 0; step < 3; step += 1) {
+      frames[index]!.render(() => PreviewScreen(props));
+      await setImmediate();
+    }
+  }
+  try {
+    await readTab(0);
+    assert.equal(saves.length, 1);
+    await adopted.promise;
+    assert.deepEqual(second.record.pinnedPreview, first.record.pinnedPreview);
+    const storedRevision = second.record.localRevision;
+    await readTab(1);
+    assert.equal(paperReads, 2, 'each tab verifies the same saved accepted paper');
+    assert.equal(saves.length, 1, 'the second verified read neither saves nor broadcasts another pin');
+    assert.equal((await memory.store.loadRecord(acceptance.jobId))?.localRevision, storedRevision);
+  } finally {
+    channel.close();
+    frames.forEach((frame) => frame.unmount());
+    globalThis.fetch = originalFetch;
+    Object.assign(globalThis, { window: originalWindow });
+    resetSyncForTests();
   }
 });
 

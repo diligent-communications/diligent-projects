@@ -94,9 +94,25 @@ export type EstimateLockStatus = {
   packet: Packet | null;
 };
 
+export type EstimateLockRead = { kind: 'known'; lock: EstimateLockStatus }
+  | { kind: 'unavailable' }
+  | { kind: 'refused'; message: string };
+
+export async function readEstimateLockResult(jobId: string, fetcher?: typeof fetch): Promise<EstimateLockRead> {
+  const answer = await callDrawsOperation('estimate.lock_status', { jobId }, fetcher);
+  if (answer.ok) {
+    const lock = answer.result as EstimateLockStatus | null;
+    return typeof lock?.locked === 'boolean'
+      ? { kind: 'known', lock }
+      : { kind: 'refused', message: 'Acceptance status could not be read.' };
+  }
+  if (answer.error?.code === 'server_unreachable') return { kind: 'unavailable' };
+  return { kind: 'refused', message: answer.error?.message ?? 'Acceptance status could not be read.' };
+}
+
 export async function readEstimateLock(jobId: string) {
-  const answer = await callDrawsOperation('estimate.lock_status', { jobId });
-  return answer.ok ? answer.result as EstimateLockStatus : null;
+  const result = await readEstimateLockResult(jobId);
+  return result.kind === 'known' ? result.lock : null;
 }
 
 /** The Draws screen's server hooks: commands, reload and bill files, all through the catalog. */

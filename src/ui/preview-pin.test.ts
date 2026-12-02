@@ -202,6 +202,29 @@ test('a fetched packet is dropped if the record moves before its read completes'
   assert.equal(canFetchPreviewPin(current, false, true), true, 'an eligible newer record can start its own read');
 });
 
+test('same-revision working dates still replace an otherwise identical pin', async () => {
+  const record = saved(4, 10);
+  const packet = buildPacket(record.snapshot, 4, template);
+  const dated = (start: string): Packet => ({ ...packet, datedSchedule: [{
+    phaseId: 'site', name: 'Synthetic phase', tasks: [{ taskId: 'task', name: 'Synthetic layout', status: 'tentative', start, finish: start }],
+  }] });
+  const fetchPin = (source: LocalRecord, input: Packet, accepted = false) => fetchPreviewPin(
+    source, 4, () => true, async () => packetAnswer(input, { jobId, revision: 4, accepted }), { accepted, digest: null },
+  );
+  const first = await fetchPin(record, dated('2040-06-04'));
+  assert.equal(first.kind, 'ready');
+  const repeated = await fetchPin(first.record, dated('2040-06-04'));
+  assert.equal(repeated.kind, 'ready');
+  assert.equal(repeated.record, first.record);
+  const changed = await fetchPin(first.record, dated('2040-06-05'));
+  assert.equal(changed.kind, 'ready');
+  assert.equal(changed.record.localRevision, first.record.localRevision + 1);
+  assert.equal(changed.record.pinnedPreview?.packet.datedSchedule?.[0]?.tasks[0]?.start, '2040-06-05');
+  const relocked = await fetchPin(changed.record, dated('2040-06-05'), true);
+  assert.equal(relocked.kind, 'ready');
+  assert.equal(relocked.record.localRevision, changed.record.localRevision + 1, 'mode is part of identity even without a digest');
+});
+
 test('without the API the last pin survives and a saved record without a pin stays empty', async () => {
   const last = pinSavedRevision(saved(4, 10), template);
   const current = saved(5, 50);

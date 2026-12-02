@@ -5,7 +5,7 @@ import { readBillDocumentView } from '../draws/vendor-bills';
 import { removeStatusItem, setStatusItem } from '../shell/status';
 import { changeContract, readContractStanding, readRecordAcceptance, readSignedCopy, type ContractStanding, type RecordAcceptance } from './contract-transport';
 import { RecordSignedDialog, type UnconfirmedSigning } from './RecordSignedDialog';
-import type { RecordDraft, ShownPaper } from './record-signed-state';
+import type { RecordDraft, RecordSignedPaper } from './record-signed-state';
 
 export function contractBarState(standing: ContractStanding) {
   const { status, signings, acceptedRevision, packetDigest } = standing.data;
@@ -45,7 +45,7 @@ export function activeContractConfirmation(confirm: Confirmation | null, current
 
 export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, paper, draft, setDraft }: {
   jobId: string; refreshKey: number; locked: boolean | null; acceptedRevision: number | null;
-  paper: ShownPaper | null;
+  paper: RecordSignedPaper;
   draft: RecordDraft | null;
   setDraft: Dispatch<SetStateAction<RecordDraft | null>>;
 }) {
@@ -94,6 +94,7 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, paper
   const current = locked && saved?.jobId === jobId && saved.data.acceptedRevision === acceptedRevision ? saved : null;
   const state = current ? contractBarState(current) : null;
   const form = activeContractConfirmation(confirm, current);
+  const verifiedPaper = paper !== 'unverified' && paper !== null;
 
   function openVoid() {
     if (!current) return;
@@ -103,7 +104,7 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, paper
   }
 
   async function openRecord() {
-    if (state?.action !== 'record' || recording || working.current) return;
+    if (!verifiedPaper || state?.action !== 'record' || recording || working.current) return;
     working.current = true;
     setBusy(true);
     setProblem('');
@@ -158,7 +159,7 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, paper
       <div className="contract-bar-row">
         <span className="status-word" role="status">{label}</span>
         <div className="contract-bar-actions">
-          {state?.action === 'record' && <button ref={opener} type="button" className="button" disabled={busy || !!form} onClick={() => void openRecord()}>Record signed</button>}
+          {state?.action === 'record' && <button ref={opener} type="button" className="button" disabled={!verifiedPaper || busy || !!form} onClick={() => void openRecord()}>Record signed</button>}
           {state?.action === 'attach' && <label className="button contract-file-action">
             Attach signed copy
             <input type="file" aria-label="Attach signed copy" disabled={busy || !!form} onChange={(event) => {

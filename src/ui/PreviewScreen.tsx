@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { sampleWordingNotice } from '../billing/wording-fields.ts';
-import { readEstimateLock, type EstimateLockStatus } from '../draws/http-transport';
+import { readEstimateLockResult, type EstimateLockRead } from '../draws/http-transport';
 import { previewStatusText } from '../jobs/packet';
 import { sameJobSnapshot, type JobSnapshot, type LocalRecord } from '../jobs/revision';
 import { ViewHead } from '../shell/AppShell';
@@ -24,7 +24,7 @@ type PreviewVisit = {
   snapshot: JobSnapshot;
   baseRevision: number | null;
   focus: number;
-  lock: EstimateLockStatus | null;
+  acceptance: EstimateLockRead;
   key: number;
 };
 
@@ -51,15 +51,16 @@ export function PreviewScreen({
     if (!loadRefreshSettled) return;
     let live = true;
     // Refresh the saved copy and lock together before choosing a revision.
-    void Promise.all([refreshSavedCopy(), readEstimateLock(jobId)]).then(([, lock]) => {
-      if (live) setVisit((previous) => ({ snapshot, baseRevision, focus, lock, key: (previous?.key ?? 0) + 1 }));
+    void Promise.all([refreshSavedCopy(), readEstimateLockResult(jobId)]).then(([, acceptance]) => {
+      if (live) setVisit((previous) => ({ snapshot, baseRevision, focus, acceptance, key: (previous?.key ?? 0) + 1 }));
     });
     return () => { live = false; };
   }, [jobId, baseRevision, snapshot, focus, loadRefreshSettled, refreshSavedCopy]);
 
   const currentVisit = loadRefreshSettled && visit?.snapshot === snapshot && visit.baseRevision === baseRevision && visit.focus === focus
     ? visit : null;
-  const lock = currentVisit?.lock;
+  const acceptance = currentVisit?.acceptance;
+  const lock = acceptance?.kind === 'known' ? acceptance.lock : null;
   const revision = lock?.locked ? lock.acceptedRevision : baseRevision;
   const read = attempt?.visit === currentVisit ? attempt?.read : undefined;
   const canRead = canFetchPreviewPin(record, unsavedEdit, currentVisit !== null, revision);
@@ -72,27 +73,29 @@ export function PreviewScreen({
     void fetchPreviewPin(record, revision, stillCurrent, undefined, expected).then((result) => {
       if (!stillCurrent() || result.kind === 'moved') return;
       setAttempt({ visit: currentVisit, read: result });
-      if (result.kind === 'ready') onPin(result.record);
+      if (result.kind === 'ready' && result.record !== record) onPin(result.record);
     });
     return () => { live = false; };
   }, [record, currentVisit, lock, revision, read, canRead, isCurrent, onPin]);
 
-  const pinned = previewPaperPin(record, read, lock === null);
+  const pinned = previewPaperPin(record, read, acceptance?.kind === 'unavailable');
   const packet = pinned?.packet;
   const lockLabel = read?.kind === 'changed' ? 'Acceptance changed'
     : lock?.locked ? 'Accepted estimate'
       : lock ? lock.acceptedRevision === null ? 'Not accepted' : 'Unlocked working copy'
-        : lock === null ? 'Acceptance status unavailable' : 'Checking acceptance…';
+        : acceptance?.kind === 'refused' ? 'Acceptance could not be verified'
+          : acceptance ? 'Acceptance status unavailable' : 'Checking acceptance…';
   const laterEdits = !lock?.locked && pinned && !sameJobSnapshot(record.snapshot, pinned.snapshot);
   const digest = previewPacketDigest(packet);
   const sampleContract = view === 'contract' && !digest && packet?.contract?.wording.startsWith(`${sampleWordingNotice}\n`);
   const paperStatus = view === 'contract' && lock?.locked && digest ? `Accepted estimate · ${digest}`
     : view === 'contract' && lock?.locked === false ? 'Not accepted' : lockLabel;
-  const emptyState = read?.kind === 'changed' ? 'Acceptance changed. Reopen Preview.'
-    : read?.kind === 'unavailable' || (lock === null && baseRevision !== null) ? 'Preview needs the local API.'
-      : lock?.locked && revision === null ? 'The accepted packet is unavailable.'
-        : revision !== null && (!currentVisit || canRead)
-          ? `Loading preview of revision ${revision}…` : previewStatusText(record);
+  const emptyState = acceptance?.kind === 'refused' ? acceptance.message
+    : read?.kind === 'changed' ? 'Acceptance changed. Reopen Preview.'
+      : read?.kind === 'unavailable' || (acceptance?.kind === 'unavailable' && baseRevision !== null) ? 'Preview needs the local API.'
+        : lock?.locked && revision === null ? 'The accepted packet is unavailable.'
+          : revision !== null && (!currentVisit || canRead)
+            ? `Loading preview of revision ${revision}…` : previewStatusText(record);
 
   return (
     <>
@@ -114,9 +117,10 @@ export function PreviewScreen({
           <button type="button" className="button" disabled={!packet || sampleContract} onClick={() => { if (packet && !sampleContract) window.print(); }}>Print</button>
         </>
       )} />
-      {view === 'contract' && <ContractBar key={jobId} jobId={jobId} refreshKey={currentVisit?.key ?? 0}
+      {view === 'contract' && <ContractBar key={jobId} jobId={jobId} refreshKey={visit?.key ?? 0}
         locked={lock?.locked ?? null} acceptedRevision={lock?.acceptedRevision ?? null}
-        paper={packet && lock?.locked ? { acceptedRevision: packet.revision, packetDigest: digest } : null}
+        paper={read?.kind !== 'ready' || !packet ? 'unverified'
+          : lock?.locked ? { acceptedRevision: packet.revision, packetDigest: digest } : null}
         draft={recordDraft} setDraft={setRecordDraft} />}
       <div className="estimate-app preview-shell">
         {packet ? (

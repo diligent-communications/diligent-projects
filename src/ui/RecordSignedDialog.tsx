@@ -4,7 +4,7 @@ import { FormDialog } from '../shell/FormDialog';
 import { prepareRecordSigned, sendRecordSigned, type RecordAcceptance } from './contract-transport';
 import {
   openRecordSigned, recordSignedAnswer, recordSignedRefusal, recordSignedView, requestedRecordWrite, transitionRecordSigned,
-  type RecordDraft, type RecordSignedEvent, type RecordSignedState, type ShownPaper,
+  type RecordDraft, type RecordSignedEvent, type RecordSignedState, type RecordSignedPaper,
 } from './record-signed-state';
 import './record-signed-dialog.css';
 
@@ -111,7 +111,7 @@ export type UnconfirmedSigning = { requestId: string; draft: RecordDraft };
 
 export function RecordSignedDialog({ acceptance, paper, initialDraft, onDraftChange, onClose, onRecorded, returnFocusRef }: {
   acceptance: RecordAcceptance;
-  paper: ShownPaper | null;
+  paper: RecordSignedPaper;
   initialDraft: RecordDraft | null;
   onDraftChange: (draft: RecordDraft) => void;
   onClose: (attempt?: UnconfirmedSigning) => void;
