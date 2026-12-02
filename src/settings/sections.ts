@@ -34,6 +34,7 @@ const sections = [
     groups: [
       { id: 'mode', title: 'Mode', rows: ['theme-mode'] },
       { id: 'theme', title: 'Theme', rows: themePresets.map(({ id }) => `theme-${id}` as const) },
+      { id: 'your-themes', title: 'Your themes', rows: [] },
     ],
   },
   {

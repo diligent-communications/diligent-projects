@@ -14,6 +14,7 @@ import { logoMediaType } from '../server/billing-logo.ts';
 import { catalogView, findOperation, OperationFailure, validateInput, type FieldSchema, type OperationAnswer, type OperationDefinition } from '../server/operations.ts';
 import { maxDocumentBytes, oversizeDocumentMessage, refusedJsonNumber, refusedJsonNumberMessage } from '../src/jobs/limits.ts';
 import { wordingFileLimit } from '../src/documents/wording.ts';
+import { themeFileLimit } from '../src/theme/theme.js';
 import { maxLogoBytes } from '../src/billing/model.ts';
 import { agentActor, apiAddress, callOperation } from './client.ts';
 
@@ -27,6 +28,7 @@ const fileOperationsWithMetadata = new Set([
 ]);
 const fileOperations = new Set(['document.attach', 'draws.register_bill', 'draws.preflight_bill', ...fileOperationsWithMetadata]);
 const wordingFileOperation = 'documents.load_wording';
+const themeFileOperation = 'theme.save';
 
 function usage(): string {
   const lines = [
@@ -47,6 +49,7 @@ function usage(): string {
     `  --file <path>          Read file bytes for ${[...fileOperations].join(', ')}`,
     '                         (bytesBase64 or documentBase64, and a default name) from a file.',
     `  --file <path>          Read a wording pack JSON file (up to 256 KB) for ${wordingFileOperation}.`,
+    `  --file <path>          Read a theme JSON file (up to 64 KB) for ${themeFileOperation}.`,
     '',
     'A write needs --baseRevision (from job.read, schedule.read, draws.get_book, contract.read, or for Billing the record\'s own',
     'billing.get_settings, billing.get_customer, billing.get_invoice, or documents.wording_status) and takes --requestId; one is made up',
@@ -181,7 +184,19 @@ export async function runCli(argv: string[], env: Record<string, string | undefi
     }
   }
   const file = flags.get('file');
-  if (file !== undefined && definition.name === wordingFileOperation) {
+  if (file !== undefined && definition.name === themeFileOperation) {
+    try {
+      if (statSync(file).size > themeFileLimit) return usageError('--file must be at most 64 KB.', definition.name);
+      const bytes = readFileSync(file);
+      if (bytes.length > themeFileLimit) return usageError('--file must be at most 64 KB.', definition.name);
+      const raw = bytes.toString('utf8').replace(/^\uFEFF/, '');
+      const number = refusedJsonNumber(raw);
+      if (number !== null) return usageError(refusedJsonNumberMessage(number), definition.name);
+      input.theme = JSON.parse(raw);
+    } catch {
+      return usageError('--file must be a readable JSON theme.', definition.name);
+    }
+  } else if (file !== undefined && definition.name === wordingFileOperation) {
     try {
       if (statSync(file).size > wordingFileLimit) return usageError('--file must be at most 256 KB.', definition.name);
       const bytes = readFileSync(file);
@@ -191,7 +206,7 @@ export async function runCli(argv: string[], env: Record<string, string | undefi
       return usageError('--file must be a readable JSON wording pack.', definition.name);
     }
   } else if (file !== undefined) {
-    if (!fileOperations.has(definition.name)) return usageError(`--file is only for ${[...fileOperations, wordingFileOperation].join(', ')}.`, definition.name);
+    if (!fileOperations.has(definition.name)) return usageError(`--file is only for ${[...fileOperations, wordingFileOperation, themeFileOperation].join(', ')}.`, definition.name);
     let size: number;
     try {
       size = statSync(file).size;

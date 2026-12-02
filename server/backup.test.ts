@@ -13,6 +13,7 @@ import type { DrawPacketSnapshot } from '../src/draws/model.ts';
 import { packetDigest } from '../src/draws/packet.ts';
 import { estimatePacketDigest } from '../src/jobs/packet.ts';
 import type { JobSnapshot } from '../src/jobs/revision.ts';
+import type { SavedTheme, ThemeList } from '../src/theme/theme.js';
 import { backupRangeLimit, backupZip, type BackupManifest } from './backup.ts';
 import { createJobStore } from './job-store.ts';
 import { handleApi } from './local-api.ts';
@@ -160,6 +161,11 @@ test('a used install archives and restores every store and issued fingerprint wi
   const { root, original, restored } = housing(t);
   const api = await start(t, original);
   const { invoice } = ok<{ invoice: { invoiceId: string } }>(api.call('draws.issue_draw', usedInstall(api)));
+  const { theme: { id: _starter, ...copy } } = ok<{ theme: SavedTheme }>(api.call('theme.get', { id: 'gruvbox' }));
+  const { revision, theme } = ok<{ revision: number; theme: SavedTheme }>(api.call('theme.save', {
+    baseRevision: 2, requestId: 'backup-custom-theme', theme: { ...copy, name: 'Synthetic backup theme' },
+  }));
+  ok(api.call('theme.choose', { baseRevision: revision, requestId: 'backup-choose-custom', mode: 'dark', theme: theme.id }));
   const excluded = ['device-edits.json', 'jobs.json.tmp', 'documents/' + jobId + '/.staging-tmp', 'documents/' + jobId + '/.meta-tmp'].sort();
   for (const path of excluded) writeFileSync(join(original, path), 'Synthetic unsaved');
   const before = files(original);
@@ -181,12 +187,14 @@ test('a used install archives and restores every store and issued fingerprint wi
   assert.deepEqual(files(original), before);
 
   const recovery = await start(t, restored);
+  const restoredTheme = ok<ThemeList>(recovery.call('theme.list'));
+  assert.deepEqual(restoredTheme.chosenTheme, theme);
   const reads: Array<[string, Record<string, unknown>?]> = [
     ['job.list'], ['schedule.read', { jobId }], ['draws.get_book', { jobId }], ['draws.reprint_packet', { jobId, drawId }],
     ['billing.get_settings'], ['billing.list_customers'], ['billing.list_invoices'], ['billing.reprint_invoice', { invoiceId: voidId }],
     ['billing.reprint_invoice', { invoiceId: invoice.invoiceId }], ['billing.read_logo'], ['theme.list'], ['documents.wording_status'],
     ['documents.read_wording', { paper: 'waiver.conditional_progress' }], ['draws.read_bill_document', { jobId, billId }],
-    ['contract.read_signed_copy', { jobId }], ['preview.read', { jobId }],
+    ['contract.read_signed_copy', { jobId }], ['preview.read', { jobId }], ['theme.get', { id: theme.id }],
   ];
   for (const id of jobIds) {
     reads.push(['job.read', { jobId: id }], ['document.read', { jobId: id, documentId }]);

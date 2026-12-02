@@ -10,7 +10,8 @@ import { createServer } from 'vite';
 import { settingsModel } from '../settings/sections.ts';
 import { createAppearance, type AppearanceState } from './appearance.ts';
 import { themePresets } from './presets.js';
-import { applyMode, applyValues, readTheme, resolvePalette, themeForm, themeKey, themeModes, writeTheme, type ThemeChoice } from './theme.js';
+import { applyMode, applyValues, readTheme, resolvePalette, themeForm, themeKey, themeModes, validateTheme, writeTheme,
+  type SavedTheme, type ThemeChoice, type ThemeList } from './theme.js';
 
 function page(raw: string | null = null, dark = false, search = '', blocked = false) {
   const values = new Map<string, string>();
@@ -74,6 +75,11 @@ const tokyo = themePresets.find(({ id }) => id === 'tokyo-night')!;
 const tokyoLight = resolvePalette(tokyo.light, 'light');
 const tokyoDark = resolvePalette(tokyo.dark, 'dark');
 const tokyoMaps = { theme: tokyo.id, light: tokyoLight, dark: tokyoDark };
+const gruvbox = themePresets.find(({ id }) => id === 'gruvbox')!;
+const workshop: SavedTheme = { kind: 'diligent.theme', schema: 1, id: 'theme_a0123456789b', name: 'Workshop',
+  startedFrom: 'gruvbox', light: gruvbox.light, dark: gruvbox.dark };
+const customOption = { kind: 'custom', id: workshop.id, name: workshop.name, startedFrom: workshop.startedFrom,
+  seeds: { light: workshop.light.seeds, dark: workshop.dark.seeds } } as const;
 
 test('the classic boot applies all 60 values before the app in each mode against both device schemes', () => {
   for (const dark of [false, true]) {
@@ -255,6 +261,62 @@ test('an unknown choice falls back and is rewritten, and choosing a theme ends r
   assert.deepEqual(readTheme(recovery.storage), { schema: 1, mode: 'system', ...tokyoMaps });
 });
 
+test('a selected custom theme persists both maps for boot, refreshes edits and falls back after removal', async () => {
+  let remote: ThemeList = { revision: 4, choice: { mode: 'dark', theme: workshop.id }, themes: [customOption], chosenTheme: workshop };
+  const fake = page();
+  fake.browser.fetch = async (url, init) => {
+    if (String(url).endsWith('.choose')) {
+      const { input, actor } = JSON.parse(String(init?.body));
+      assert.equal(input.baseRevision, remote.revision);
+      assert.deepEqual(actor, { kind: 'person' });
+      remote = { ...remote, revision: remote.revision + 1, choice: { mode: input.mode, theme: input.theme },
+        chosenTheme: input.theme === workshop.id ? workshop : undefined };
+      const { themes: _themes, ...choice } = remote;
+      return Response.json({ ok: true, result: choice });
+    }
+    return Response.json({ ok: true, result: remote });
+  };
+  const row = createAppearance(fake.browser as unknown as Window, fake.storage as Storage);
+  await setImmediate();
+  assert.deepEqual(row.read().customThemes, [customOption]);
+  assert.equal(row.read().choice.theme, workshop.id);
+  const cached = readTheme(fake.storage)!;
+  assert.deepEqual(Object.keys(cached.light!).length, 60);
+  assert.deepEqual(Object.keys(cached.dark!).length, 60);
+  for (const mode of ['light', 'dark'] as const) {
+    const reload = page(copy(mode, { ...cached, mode }));
+    bootIn(reload);
+    assert.equal(reload.values.size, 60);
+    assert.equal(reload.values.get('--theme-window'), cached[mode]!.window);
+  }
+  const recovery = page(fake.storage.getItem(themeKey), false, '?theme=default');
+  bootIn(recovery);
+  recovery.browser.fetch = fake.browser.fetch;
+  const recovering = createAppearance(recovery.browser as unknown as Window, recovery.storage as Storage);
+  await setImmediate();
+  assert.equal(recovery.values.size, 0);
+  assert.equal(recovery.storage.getItem(themeKey), null);
+  assert.equal(recovering.read().choice.theme, 'github');
+
+  await row.choose('dark', 'tokyo-night');
+  assert.equal(readTheme(fake.storage)?.theme, 'tokyo-night');
+  await row.choose('dark', workshop.id);
+  assert.equal(readTheme(fake.storage)?.theme, workshop.id);
+  remote = { ...remote, revision: remote.revision + 1, chosenTheme: { ...workshop,
+    dark: { ...workshop.dark, set: { ...workshop.dark.set, window: '#24292e' } } } };
+  fake.browser.dispatchEvent(new Event('focus'));
+  await setImmediate();
+  assert.equal(fake.values.get('--theme-window'), '#24292e');
+  assert.equal(readTheme(fake.storage)?.dark?.window, '#24292e');
+
+  remote = { revision: remote.revision + 1, choice: { mode: 'dark', theme: 'github' }, themes: [] };
+  fake.browser.dispatchEvent(new Event('focus'));
+  await setImmediate();
+  assert.deepEqual(row.read().customThemes, []);
+  assert.deepEqual(readTheme(fake.storage), { schema: 1, mode: 'dark', theme: 'github' });
+  assert.equal(fake.values.size, 0);
+});
+
 test('the rendered picker has accessible controls, two swatch strips per row and row-scoped save states', async (t) => {
   const vite = await createServer({ root: fileURLToPath(new URL('../..', import.meta.url)), configFile: false,
     logLevel: 'silent', appType: 'custom', server: { middlewareMode: true, hmr: false, ws: false },
@@ -263,7 +325,7 @@ test('the rendered picker has accessible controls, two swatch strips per row and
   const { AppearanceRows } = await vite.ssrLoadModule('/src/theme/AppearanceSection.tsx') as typeof import('./AppearanceSection.tsx');
   const section = settingsModel('appearance').current;
   assert.equal(section.id, 'appearance');
-  const state = { choice: { mode: 'dark', theme: 'tokyo-night' } as const, canChoose: true, feedback: 'idle' as const };
+  const state: AppearanceState = { choice: { mode: 'dark', theme: 'tokyo-night' }, customThemes: [], canChoose: true, feedback: 'idle' };
   const appearance = { choose: async () => {}, revert: async () => {} };
   const render = (updates: Partial<AppearanceState> = {}) =>
     renderToStaticMarkup(createElement(AppearanceRows, { appearance, groups: section.groups, state: { ...state, ...updates } }));
@@ -288,4 +350,37 @@ test('the rendered picker has accessible controls, two swatch strips per row and
   assert.match(render({ target: { row: 'mode' }, feedback: 'saved' }), /role="status">Saved/);
   assert.match(render({ target, error: 'Appearance changed elsewhere.' }).split('data-setting="theme-tokyo-night"')[1]!,
     /role="alert">Appearance changed elsewhere.<\/span><button[^>]*>Revert<\/button>/);
+
+  assert.doesNotMatch(markup, /Your themes/);
+  const custom = render({ choice: { mode: 'dark', theme: workshop.id }, customThemes: [customOption] });
+  assert.equal([...custom.matchAll(/role="radiogroup"/g)].length, 1);
+  assert.equal([...custom.matchAll(/name="appearance-theme"/g)].length, 9);
+  assert.equal([...custom.matchAll(/ checked=""/g)].length, 1);
+  const customRow = custom.split('data-settings-group="your-themes"')[1]!;
+  assert.match(customRow, /<h3>Your themes<\/h3>/);
+  assert.match(customRow, /Started from Gruvbox/);
+  assert.match(customRow, /<input(?=[^>]*\bvalue="theme_a0123456789b")(?=[^>]*\schecked="")[^>]*>/);
+  assert.equal([...customRow.matchAll(/class="theme-swatch"/g)].length, 20);
+});
+
+test('Draws renders the status word with transparent money tints in a valid custom theme', async (t) => {
+  const vite = await createServer({ root: fileURLToPath(new URL('../..', import.meta.url)), configFile: false,
+    logLevel: 'silent', appType: 'custom', server: { middlewareMode: true, hmr: false, ws: false },
+    optimizeDeps: { noDiscovery: true, include: [] } });
+  t.after(() => vite.close());
+  const { StatusWord } = await vite.ssrLoadModule('/src/draws/DrawHelperPanel.tsx') as typeof import('../draws/DrawHelperPanel.tsx');
+  const clearTints = { 'money-green-tint': '#407b5800', 'money-yellow-tint': '#a5761400', 'money-red-tint': '#9d000600' };
+  const valid = validateTheme({ ...workshop, light: { ...workshop.light, set: { ...workshop.light.set, ...clearTints } },
+    dark: { ...workshop.dark, set: { ...workshop.dark.set, ...clearTints } } });
+  assert.ok(valid.ok);
+  const fake = page(copy('light', { theme: workshop.id, ...valid.colours }));
+  bootIn(fake);
+  for (const [value, tint] of Object.entries(clearTints)) {
+    assert.equal(fake.values.get('--theme-' + value), tint);
+    assert.ok(tint.endsWith('00'), 'the sheet backing shows through this tint');
+  }
+  for (const [tone, label] of [['red', 'Loss'], ['yellow', 'Below target'], ['green', 'Above target']] as const) {
+    const markup = renderToStaticMarkup(createElement(StatusWord, { row: { status: { tone, label } } }));
+    assert.equal(markup, `<span class="status-text tone-${tone}">${label}</span>`);
+  }
 });
