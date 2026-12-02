@@ -3,7 +3,7 @@ import { showDocument } from '../draws/draws-documents';
 import { readBillDocumentView } from '../draws/vendor-bills';
 import { removeStatusItem, setStatusItem } from '../shell/status';
 import { changeContract, readContractStanding, readSignedCopy, type ContractStanding } from './contract-transport';
-import { RecordSignedDialog, type ShownPaper } from './RecordSignedDialog';
+import { RecordSignedDialog, type RecordDraft, type ShownPaper } from './RecordSignedDialog';
 
 export function contractBarState(standing: ContractStanding) {
   const { status, signings, acceptedRevision, packetDigest } = standing.data;
@@ -41,9 +41,9 @@ export function activeContractConfirmation(confirm: Confirmation | null, current
   return (confirm.kind === 'record' ? state.action === 'record' : Boolean(state.signing)) ? confirm : null;
 }
 
-export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, paper, onRefreshPaper }: {
+export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, paper }: {
   jobId: string; refreshKey: number; locked: boolean | null; acceptedRevision: number | null;
-  paper: ShownPaper | null; onRefreshPaper: () => Promise<boolean>;
+  paper: ShownPaper | null;
 }) {
   const [read, setRead] = useState<{ key: number; standing: ContractStanding | null } | null>(null);
   const [reload, setReload] = useState(0);
@@ -52,6 +52,7 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, paper
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState('');
   const [recording, setRecording] = useState<ContractStanding | null>(null);
+  const [held, setHeld] = useState<RecordDraft | null>(null);
   const opener = useRef<HTMLButtonElement>(null);
   const alive = useRef(false);
   const working = useRef(false);
@@ -60,6 +61,11 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, paper
     alive.current = true;
     return () => { alive.current = false; removeStatusItem('contract'); };
   }, []);
+
+  useEffect(() => {
+    setHeld(null);
+    setRecording(null);
+  }, [jobId]);
 
   useEffect(() => {
     let live = true;
@@ -159,7 +165,13 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, paper
           <button type="button" className="button" disabled={busy} onClick={() => setConfirm(null)}>Cancel</button>
         </div>
       )}
-      {recording && <RecordSignedDialog standing={recording} paper={paper} onRefreshPaper={onRefreshPaper} returnFocusRef={opener} onClose={() => setRecording(null)} onSaved={() => {
+      {recording && <RecordSignedDialog standing={recording} paper={paper} initialDraft={held} returnFocusRef={opener} onClose={(draft) => {
+        setHeld(draft);
+        setRecording(null);
+        setRead(null);
+        setReload((count) => count + 1);
+      }} onSaved={() => {
+        setHeld(null);
         setRecording(null);
         setRead(null);
         setReload((count) => count + 1);

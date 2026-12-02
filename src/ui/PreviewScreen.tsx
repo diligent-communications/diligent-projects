@@ -105,12 +105,7 @@ export function PreviewScreen({
       )} />
       {view === 'contract' && <ContractBar key={jobId} jobId={jobId} refreshKey={currentVisit?.key ?? 0}
         locked={lock?.locked ?? null} acceptedRevision={lock?.acceptedRevision ?? null}
-        paper={packet ? { acceptedRevision: packet.revision, packetDigest: previewPacketDigest(packet) } : null}
-        onRefreshPaper={async () => {
-          setFocus((count) => count + 1);
-          const lock = await readEstimateLock(jobId);
-          return lock !== null;
-        }} />}
+        paper={packet ? { acceptedRevision: packet.revision, packetDigest: previewPacketDigest(packet) } : null} />}
       <div className="estimate-app preview-shell">
         {packet ? (
           <PacketPreview packet={packet} view={view} estimateStatus={paperStatus} />
