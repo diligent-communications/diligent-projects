@@ -1286,10 +1286,11 @@ test('document.attach: a held write of the jobs.json temp file keeps its own err
   const f = custody(t);
   const jobsBefore = f.jobs();
   const held = sharing('synthetic jobs temp write refused', 'EPERM');
-  intercept(t, 'writeFileSync', (write) => ((path: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
-    if (typeof path === 'string' && basename(path) === 'jobs.json.tmp') throw held;
-    return write(path, data, options);
-  }) as typeof write);
+  // The Jobs store stages each save under its own name, `jobs.json.<uuid>.tmp` (see jobs-stage); refuse creating it.
+  intercept(t, 'openSync', (open) => ((...args: Parameters<typeof fs.openSync>) => {
+    if (typeof args[0] === 'string' && /^jobs\.json\.[0-9a-f-]{36}\.tmp$/.test(basename(args[0]))) throw held;
+    return open(...args);
+  }) as typeof open);
   assert.throws(() => f.attach(jobA, 'plan', Buffer.from('synthetic plan bytes\n'), 'attach-plan'), (error) => error === held);
   assert.deepEqual(f.jobs(), jobsBefore);
 });

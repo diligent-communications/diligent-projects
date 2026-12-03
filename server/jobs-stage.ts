@@ -1,0 +1,208 @@
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  closeSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, unlinkSync, writeSync,
+  type BigIntStats,
+} from 'node:fs';
+import { join } from 'node:path';
+
+// Custody of the stage the Jobs store writes before it replaces jobs.json.
+//
+// Each save writes its own stage `jobs.json.<uuid>.tmp` (created exclusively and flushed) and then records its
+// ownership in `.staging-jobs+<uuid>` beside it: length, SHA-256 and the stage's file identity taken when it was
+// created. The stage then replaces jobs.json with the shared bounded rename. When Windows still holds the stage after
+// the last attempt, the save's own cleanup cannot remove it; the listening writer's startup and idle passes remove it
+// once released, only while it still matches its record, checked again after the bytes are read. The record is retired
+// only once its stage is gone. A stage is never published by recovery, only removed.
+//
+// A file with no record, including the fixed `jobs.json.tmp` of earlier versions and any lookalike, a damaged or
+// mismatched record, or anything reached through a link stays where it is. Each save stages under a fresh name, so it
+// never overwrites such a file and a held older stage never blocks the next save. Both names are left out of backups
+// (`.tmp`, `.staging-`).
+
+const schema = 'jobs-stage/v1';
+const recordPrefix = '.staging-jobs+';
+const uuidPattern = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const recordName = new RegExp(`^\\.staging-jobs\\+(${uuidPattern})$`);
+const maxRecordBytes = 1024;
+
+type Record = { schema: typeof schema; uuid: string; byteLength: number; sha256: string; dev: string; ino: string };
+
+/** What one pass did: owned stages settled (stage removed or already gone, record retired), and records kept. */
+export type JobsStageRecovery = { removed: number; kept: number };
+
+const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+const stat = (path: string) => lstatSync(path, { bigint: true, throwIfNoEntry: false });
+const plainFile = (info: BigIntStats | undefined): info is BigIntStats => !!info && info.isFile() && info.nlink === 1n;
+const sameIdentity = (info: BigIntStats, owner: { dev: string; ino: string }) => String(info.dev) === owner.dev && String(info.ino) === owner.ino;
+const stageName = (uuid: string) => `jobs.json.${uuid}.tmp`;
+
+/** The data folder itself, only when it is a real folder (not a link or junction). */
+function realFolder(path: string) {
+  return lstatSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
+}
+
+/** The file at `path` is the recorded stage: same identity and length, recorded SHA-256, unchanged after the read. */
+function holdsBytes(path: string, owner: Record) {
+  const info = stat(path);
+  if (!plainFile(info) || !sameIdentity(info, owner) || info.size !== BigInt(owner.byteLength)) return false;
+  const bytes = readFileSync(path);
+  const after = stat(path);
+  return bytes.length === owner.byteLength && digest(bytes) === owner.sha256
+    && plainFile(after) && sameIdentity(after, owner) && after.size === info.size;
+}
+
+/**
+ * Remove the record's stage while it is still exactly the recorded file, then retire the record. A stage that changed,
+ * or that Windows still holds, stays with its record. Throws what removal throws.
+ */
+function settle(directory: string, record: Record, recordPath: string): 'retired' | 'kept' {
+  if (!realFolder(directory)) return 'kept';
+  const stage = join(directory, stageName(record.uuid));
+  if (stat(stage)) {
+    if (!holdsBytes(stage, record)) return 'kept';
+    unlinkSync(stage);
+  }
+  // The stage is gone (removed, or published as jobs.json): nothing is left for this record to claim.
+  unlinkSync(recordPath);
+  return 'retired';
+}
+
+/** Read one record. Absent is undefined; anything that is not a whole record for its own name is 'damaged'. */
+function readRecord(directory: string, name: string): Record | 'damaged' | undefined {
+  const uuid = recordName.exec(name)?.[1];
+  if (!uuid) return 'damaged';
+  const info = stat(join(directory, name));
+  if (!info) return undefined;
+  if (!plainFile(info) || info.size > BigInt(maxRecordBytes)) return 'damaged';
+  let value: Partial<Record> | null;
+  try {
+    value = JSON.parse(readFileSync(join(directory, name), 'utf8')) as Partial<Record> | null;
+  } catch (error) {
+    if (error instanceof SyntaxError) return 'damaged';
+    throw error;
+  }
+  if (!value || typeof value !== 'object' || value.schema !== schema || value.uuid !== uuid
+    || !Number.isSafeInteger(value.byteLength) || value.byteLength! < 1
+    || typeof value.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(value.sha256)
+    || typeof value.dev !== 'string' || !/^\d+$/.test(value.dev) || typeof value.ino !== 'string' || !/^\d+$/.test(value.ino)) return 'damaged';
+  return value as Record;
+}
+
+/**
+ * Settle every Jobs stage record in the data folder. The listening writer calls this at startup and when idle, between
+ * requests, so no Jobs save is in progress. Never throws.
+ */
+export function recoverJobsStages(directory: string): JobsStageRecovery {
+  const result = { removed: 0, kept: 0 };
+  let names: string[];
+  try {
+    if (!realFolder(directory)) return result;
+    names = readdirSync(directory);
+  } catch {
+    return result;
+  }
+  for (const name of names) {
+    if (!name.startsWith(recordPrefix)) continue;
+    try {
+      const record = readRecord(directory, name);
+      if (record === undefined) continue;
+      if (record === 'damaged') {
+        result.kept += 1;
+        continue;
+      }
+      result[settle(directory, record, join(directory, name)) === 'retired' ? 'removed' : 'kept'] += 1;
+    } catch {
+      // Still held, or no longer readable: kept for a later attempt.
+      result.kept += 1;
+    }
+  }
+  return result;
+}
+
+/**
+ * Create `path` (never an existing file), take its identity, write all of `bytes` and flush them. If writing fails,
+ * the file is removed only while it is still this call's file holding only the start of these bytes, checked again
+ * after the read; the first error is thrown.
+ */
+function writeOwnedFile(path: string, bytes: Uint8Array): { dev: string; ino: string } {
+  const fd = openSync(path, 'wx');
+  let identity: { dev: string; ino: string } | undefined;
+  let failure: { error: unknown } | undefined;
+  try {
+    const created = fstatSync(fd, { bigint: true });
+    identity = { dev: String(created.dev), ino: String(created.ino) };
+    for (let offset = 0; offset < bytes.length;) offset += writeSync(fd, bytes, offset, bytes.length - offset);
+    fsyncSync(fd);
+  } catch (error) {
+    failure = { error };
+  }
+  try {
+    closeSync(fd);
+  } catch (error) {
+    failure ??= { error };
+  }
+  if (!failure) return identity!;
+  try {
+    const info = stat(path);
+    if (identity && plainFile(info) && sameIdentity(info, identity) && info.size <= BigInt(bytes.length)) {
+      const start = readFileSync(path);
+      const after = stat(path);
+      if (start.equals(Buffer.from(bytes).subarray(0, start.length)) && plainFile(after) && sameIdentity(after, identity) && after.size === info.size) {
+        unlinkSync(path);
+      }
+    }
+  } catch {
+    // Left in place: it was never published and nothing records it as owned.
+  }
+  throw failure.error;
+}
+
+export type JobsStage = {
+  /** The stage to publish onto jobs.json. */
+  path: string;
+  /** The stage became jobs.json: retire its record. Never throws. */
+  published: () => void;
+  /** The publish failed: remove the stage while it is provably this save's own, then its record. Never throws. */
+  release: () => void;
+};
+
+/**
+ * Write one Jobs save's own stage in the data folder and record its ownership. Throws the first error, after
+ * removing whatever it wrote that is provably its own; nothing it throws is a held final replacement.
+ */
+export function stageJobsDatabase(directory: string, text: string): JobsStage {
+  const bytes = Buffer.from(text);
+  const uuid = randomUUID();
+  const path = join(directory, stageName(uuid));
+  const recordPath = join(directory, `${recordPrefix}${uuid}`);
+  const identity = writeOwnedFile(path, bytes);
+  const record: Record = { schema, uuid, byteLength: bytes.length, sha256: digest(bytes), ...identity };
+  try {
+    writeOwnedFile(recordPath, Buffer.from(`${JSON.stringify(record)}\n`));
+  } catch (error) {
+    // No record names this stage, so remove it only while it is provably this save's file; otherwise it stays, unowned.
+    try {
+      if (holdsBytes(path, record)) unlinkSync(path);
+    } catch {
+      // Left in place.
+    }
+    throw error;
+  }
+  return {
+    path,
+    published() {
+      try {
+        if (!stat(path)) unlinkSync(recordPath);
+      } catch {
+        // Retired by the listener's next pass.
+      }
+    },
+    release() {
+      try {
+        settle(directory, record, recordPath);
+      } catch {
+        // Kept for the listener's startup and idle passes.
+      }
+    },
+  };
+}

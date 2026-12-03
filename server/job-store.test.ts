@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs, { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import type { JobSnapshot } from '../src/jobs/revision.ts';
 import { maxDocumentBytes } from '../src/jobs/limits.ts';
@@ -119,10 +119,15 @@ test('discard still surfaces a cleanup failure when there was no failed byte pub
   assert.equal(existsSync(temporary), false);
 });
 
+/** This save's own stage beside jobs.json: `jobs.json.<uuid>.tmp` (see jobs-stage). */
+const jobsStagePattern = /^jobs\.json\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
+const jobsStages = (destination: string) => readdirSync(join(destination, '..')).filter((name) => jobsStagePattern.test(name) || name.startsWith('.staging-jobs+'));
+
 function renameAttempts(t: TestContext, destination: string, beforeRename: () => void) {
   const rename = fs.renameSync;
   const mocked = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
-    assert.equal(from, `${destination}.tmp`);
+    assert.equal(join(String(from), '..'), join(destination, '..'));
+    assert.match(basename(String(from)), jobsStagePattern);
     assert.equal(to, destination);
     beforeRename();
     rename(from, to);
@@ -158,7 +163,7 @@ for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
     assert.equal(saved.ack.revision, 2);
     assert.equal(edits, 1);
     assert.equal(attempts.callCount(), 3);
-    assert.equal(existsSync(`${destination}.tmp`), false);
+    assert.deepEqual(jobsStages(destination), [], 'no stage or ownership record is left');
     assert.deepEqual(store.readRevision(previous.jobId, 1)?.snapshot, previous);
     assert.deepEqual(store.readJob(previous.jobId)?.snapshot, edited);
     assert.deepEqual(store.readJob(previous.jobId)?.history.map(({ opId, revision }) => [opId, revision]), [[edit.opId, 2]]);
@@ -185,7 +190,8 @@ test('an exhausted Jobs rename keeps the exact error and committed bytes, and a 
   assert.equal(store.readJob(previous.jobId)?.revision, 1);
   assert.deepEqual(store.readJob(previous.jobId)?.history, []);
   assert.equal(store.readRevision(previous.jobId, 2), null);
-  assert.ok(existsSync(`${destination}.tmp`));
+  // This save's own stage was removed at once, since Windows allowed it; nothing else was written beside jobs.json.
+  assert.deepEqual(jobsStages(destination), []);
 
   locked = false;
   const reopened = createJobStore(store.directory);
@@ -195,7 +201,7 @@ test('an exhausted Jobs rename keeps the exact error and committed bytes, and a 
   assert.equal(saved.ack.revision, 2);
   assert.deepEqual(reopened.readJob(previous.jobId)?.snapshot, edited);
   assert.equal(attempts.callCount(), 6);
-  assert.equal(existsSync(`${destination}.tmp`), false);
+  assert.deepEqual(jobsStages(destination), []);
 });
 
 test('Jobs does not retry an unrelated rename error', (t) => {
@@ -206,4 +212,5 @@ test('Jobs does not retry an unrelated rename error', (t) => {
   assert.throws(() => store.apply(previous.jobId, edit, () => snapshot('Synthetic Customer Updated')), (caught) => caught === error);
   assert.equal(attempts.callCount(), 1);
   assert.deepEqual(readFileSync(destination), original);
+  assert.deepEqual(jobsStages(destination), []);
 });

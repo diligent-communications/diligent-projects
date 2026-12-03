@@ -144,6 +144,37 @@ const preload = `data:text/javascript,${encodeURIComponent(`
     };
     syncBuiltinESMExports();
   }
+  // Jobs save stage maintenance: hold Jobs stages like a Windows handle would while held-jobs-test exists.
+  if (process.env.PROJECTS_TEST_JOBS_HOLD) {
+    const unlinkJobs = fs.unlinkSync;
+    const jobsStage = /^jobs[.]json[.][0-9a-f-]{36}[.]tmp$/;
+    fs.unlinkSync = (target) => {
+      if (jobsStage.test(basename(String(target))) && fs.existsSync('held-jobs-test')) {
+        throw Object.assign(new Error('synthetic jobs stage still open'), { code: 'EBUSY' });
+      }
+      return unlinkJobs(target);
+    };
+    syncBuiltinESMExports();
+  }
+  // Native Jobs hold: at the first jobs.json replacement, tell the test which stage is about to be renamed and wait
+  // until it has opened that stage with a real Windows handle (jobs-hold-ready).
+  if (process.env.PROJECTS_TEST_JOBS_NATIVE_HOLD) {
+    const renameJobs = fs.renameSync;
+    let announced = false;
+    fs.renameSync = (from, to) => {
+      if (!announced && basename(String(to)) === 'jobs.json' && /^jobs[.]json[.][0-9a-f-]{36}[.]tmp$/.test(basename(String(from)))) {
+        announced = true;
+        process.send({ kind: 'jobsStaging', path: String(from) });
+        const sleeper = new Int32Array(new SharedArrayBuffer(4));
+        for (let waited = 0; !fs.existsSync('jobs-hold-ready'); waited += 10) {
+          if (waited > 20000) throw new Error('the test did not hold the jobs stage');
+          wait(sleeper, 0, 0, 10);
+        }
+      }
+      return renameJobs(from, to);
+    };
+    syncBuiltinESMExports();
+  }
   if (process.env.PROJECTS_TEST_PUBLISH_PAUSE) {
     const rename = fs.renameSync;
     let paused = false;
@@ -1107,6 +1138,142 @@ test('native Windows: a keep scratch held through every publish attempt refuses 
     assert.ok(replay.ok, JSON.stringify(replay));
     assert.equal((replay.result as { replayed: boolean }).replayed, true);
     assert.deepEqual(kept.map((name) => readdirSync(join(paper, name)).map((file) => readFileSync(join(paper, name, file)).toString('base64')).join()), keptBytes, 'kept paper unchanged');
+  } finally {
+    await unlock();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Jobs save stages: a jobs.json stage Windows still held after a refused save stays under its ownership record and is
+// reclaimed by the bind winner's startup or idle pass once released. Earlier and unowned temp files stay.
+
+const jobsJob = 'SYN-JOBS-STAGE';
+const jobsStageName = /^jobs\.json\.[0-9a-f-]{36}\.tmp$/;
+
+/** A job, a saved revision, and an app-owned stage left by a refused save whose stage Windows would not release. */
+function jobsLeftovers(f: ReturnType<typeof fixture>) {
+  const created = runOperation(f.jobs, 'job.create', { jobId: jobsJob, customerName: 'Synthetic Jobs Customer', siteLabel: '1 Stage Street' }, actor);
+  assert.ok(created.ok, JSON.stringify(created));
+  const rename = fs.renameSync;
+  const unlink = fs.unlinkSync;
+  fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+    if (basename(String(to)) === 'jobs.json') throw Object.assign(new Error('synthetic EBUSY replacing jobs.json'), { code: 'EBUSY' });
+    return rename(from, to);
+  }) as typeof fs.renameSync;
+  fs.unlinkSync = ((path: fs.PathLike) => {
+    if (jobsStageName.test(basename(String(path)))) throw Object.assign(new Error('synthetic EBUSY removing'), { code: 'EBUSY' });
+    return unlink(path);
+  }) as typeof fs.unlinkSync;
+  syncBuiltinESMExports();
+  try {
+    const refused = runOperation(f.jobs, 'job.update_details', { jobId: jobsJob, baseRevision: 1, requestId: 'held-rename', siteLabel: '2 Stage Street' }, actor);
+    assert.ok(!refused.ok && refused.error.code === 'job_save_busy', JSON.stringify(refused));
+  } finally {
+    fs.renameSync = rename;
+    fs.unlinkSync = unlink;
+    syncBuiltinESMExports();
+  }
+  const owned = join(f.jobs.directory, readdirSync(f.jobs.directory).find((name) => jobsStageName.test(name))!);
+  const legacy = join(f.jobs.directory, 'jobs.json.tmp');
+  writeFileSync(legacy, readFileSync(join(f.jobs.directory, 'jobs.json')));
+  const unowned = join(f.jobs.directory, 'jobs.json.0f1e2d3c-4b5a-4968-8776-5a4b3c2d1e0f.tmp');
+  writeFileSync(unowned, readFileSync(join(f.jobs.directory, 'jobs.json')));
+  return {
+    owned, legacy, unowned,
+    jobs: () => readFileSync(join(f.jobs.directory, 'jobs.json')),
+    records: () => readdirSync(f.jobs.directory).filter((name) => name.startsWith('.staging-jobs+')),
+  };
+}
+
+test('the winning startup reclaims an app-owned Jobs stage and keeps earlier and unowned temp files', { timeout: 15000 }, async (t) => {
+  const f = fixture(t);
+  const left = jobsLeftovers(f);
+  const jobs = left.jobs();
+  const legacy = readFileSync(left.legacy);
+  const api = f.start();
+  await api.next('bound');
+  assert.match(await api.ready, /local api pid/);
+  assert.equal(existsSync(left.owned), false, 'startup verified the record and removed the stage');
+  assert.deepEqual(left.records(), []);
+  assert.deepEqual(readFileSync(left.legacy), legacy, 'the earlier fixed temp file stays');
+  assert.deepEqual(readFileSync(left.unowned), legacy, 'an unowned lookalike stays');
+  assert.deepEqual(left.jobs(), jobs, 'jobs.json is untouched');
+  assert.doesNotMatch(api.stderr(), /jobs save stages kept/);
+});
+
+test('an idle listener reclaims a held Jobs stage once released, and a launch that lost the bind removes nothing', { timeout: 20000 }, async (t) => {
+  const f = fixture(t);
+  const left = jobsLeftovers(f);
+  writeFileSync(join(f.directory, 'held-jobs-test'), '');
+  const winner = f.start(0, '', { PROJECTS_TEST_JOBS_HOLD: '1', PROJECTS_TEST_IDLE_MS: '50' });
+  const port = await winner.next('bound');
+  assert.match(await winner.ready, /local api pid/);
+  assert.match(winner.stderr(), /jobs save stages kept for a later attempt: 1/);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.ok(existsSync(left.owned));
+  const duplicate = await f.start(port).exited;
+  assert.equal(duplicate.code, 1);
+  assert.match(duplicate.stderr, /EADDRINUSE/);
+  assert.doesNotMatch(duplicate.stdout + duplicate.stderr, /local api pid|stages kept/);
+  assert.ok(existsSync(left.owned), 'the launch that lost the bind did no maintenance');
+  rmSync(join(f.directory, 'held-jobs-test'));
+  await eventually(() => !existsSync(left.owned) && left.records().length === 0, 'idle Jobs stage recovery');
+  assert.ok(existsSync(left.legacy));
+  assert.ok(existsSync(left.unowned));
+});
+
+test('native Windows: a Jobs stage held through every rename answers 423, survives a restart, a retry saves once, and it is reclaimed after release', {
+  timeout: 60000, skip: process.platform !== 'win32' && 'needs native Windows file sharing',
+}, async (t) => {
+  const f = fixture(t);
+  const created = runOperation(f.jobs, 'job.create', { jobId: jobsJob, customerName: 'Synthetic Jobs Customer', siteLabel: '1 Stage Street' }, actor);
+  assert.ok(created.ok, JSON.stringify(created));
+  const jobsPath = join(f.jobs.directory, 'jobs.json');
+  const previous = readFileSync(jobsPath);
+  const edit = { jobId: jobsJob, baseRevision: 1, requestId: 'native-held-rename', siteLabel: '2 Stage Street' };
+
+  const first = f.start(0, '', { PROJECTS_TEST_JOBS_NATIVE_HOLD: '1' });
+  const firstPort = await first.next('bound');
+  assert.match(await first.ready, /local api pid/);
+  const pending = call(t, firstPort, 'job.update_details', edit).answer;
+  const stage = (await first.message('jobsStaging')).path!;
+  const hold = await holdNatively(t, stage, 'Read');
+  let released = false;
+  const unlock = async () => {
+    if (!released) {
+      released = true;
+      await hold();
+    }
+  };
+  try {
+    writeFileSync(join(f.directory, 'jobs-hold-ready'), '');
+    const held = await pending;
+    assert.ok(!held.ok, JSON.stringify(held));
+    assert.equal(held.error.code, 'job_save_busy');
+    assert.equal(JSON.stringify(held).includes(f.directory), false);
+    assert.deepEqual(readFileSync(jobsPath), previous, 'the previous jobs.json is unchanged');
+    assert.ok(existsSync(stage), 'the held stage stays');
+    assert.equal(readdirSync(f.jobs.directory).filter((name) => name.startsWith('.staging-jobs+')).length, 1, 'with its record');
+    first.stop();
+    await first.exited;
+
+    const second = f.start(0, '', { PROJECTS_TEST_IDLE_MS: '100' });
+    const port = await second.next('bound');
+    assert.match(await second.ready, /local api pid/);
+    assert.match(second.stderr(), /jobs save stages kept for a later attempt: 1/);
+    const saved = await call(t, port, 'job.update_details', edit).answer;
+    assert.ok(saved.ok, JSON.stringify(saved));
+    assert.deepEqual([(saved.result as { revision: number }).revision, (saved.result as { replayed: boolean }).replayed], [2, false]);
+    const committed = readFileSync(jobsPath);
+    assert.ok(existsSync(stage), 'still held, still kept');
+
+    await unlock();
+    await eventually(() => !existsSync(stage) && readdirSync(f.jobs.directory).every((name) => !name.startsWith('.staging-jobs+')),
+      'idle Jobs stage recovery after the handle closed', 15000);
+    assert.deepEqual(readFileSync(jobsPath), committed, 'the new revision is preserved');
+    const replay = await call(t, port, 'job.update_details', edit).answer;
+    assert.ok(replay.ok && (replay.result as { replayed: boolean }).replayed, JSON.stringify(replay));
+    assert.deepEqual(readFileSync(jobsPath), committed);
   } finally {
     await unlock();
   }
