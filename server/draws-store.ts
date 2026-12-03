@@ -1,8 +1,9 @@
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { freezeCostPlusPrices } from '../src/draws/engine.ts';
 import { isDrawsId, type Actor, type DrawBook } from '../src/draws/model.ts';
+import { ownedBillStage, removeOwnedBillStages, writeBillStage } from './bill-document-stage.ts';
 import type { JobStore } from './job-store.ts';
 import { isSharingError, renameStoreFile } from './rename-store-file.ts';
 
@@ -235,15 +236,27 @@ export function createDrawsStore(directory: string): DrawsStore {
     writeBillDocument(jobId, bytes) {
       const sha256 = sha256Bytes(bytes);
       const path = documentPath(jobId, sha256);
-      mkdirSync(join(directory, 'bill-documents', jobId), { recursive: true });
+      const folder = join(directory, 'bill-documents', jobId);
+      mkdirSync(folder, { recursive: true });
+      // Verified stages an earlier attempt could not remove go first, once Windows allows it (see bill-document-stage).
+      removeOwnedBillStages(folder);
       if (!existsSync(path)) {
-        writeFileSync(`${path}.tmp`, bytes);
+        // Each attempt stages under its own name, so a stage Windows still holds never blocks the next attempt.
+        const stage = `${path}.${randomUUID()}.tmp`;
+        const identity = writeBillStage(stage, bytes);
         try {
           // The shared bounded retry for the final rename only. It rethrows a sharing-class error after its last
-          // attempt: then Windows still holds the stage, nothing was published, and the deterministic stage is reused
-          // by the next attempt. That error becomes document_write_busy, with the rename error as its cause.
-          renameStoreFile(`${path}.tmp`, path);
+          // attempt: then nothing was published. That error becomes document_write_busy, with the rename error as its
+          // cause; any other error is thrown as it is.
+          renameStoreFile(stage, path);
         } catch (error) {
+          // Remove this attempt's verified stage now if Windows allows it; otherwise the next save of this job's
+          // documents, or the listener's startup or idle pass, removes it once it is released.
+          try {
+            if (ownedBillStage(stage, sha256, identity)) rmSync(stage);
+          } catch {
+            // Kept for a later attempt.
+          }
           if (isSharingError(error)) throw Object.assign(new Error('document_write_busy'), { cause: error });
           throw error;
         }

@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { recoverAttachmentStages, type RecoveryResult } from './attachment-stage.ts';
+import { recoverBillDocumentStages, type BillStageRecovery } from './bill-document-stage.ts';
 import { recoverLogoStages, type LogoStageRecovery } from './billing-logo.ts';
 import { billingStoreFor } from './billing-store.ts';
 import { catchUpDrawInvoices } from './draw-invoices.ts';
@@ -10,7 +11,7 @@ import { handleApi } from './local-api.ts';
 import { catchUpInvoicePapers, catchUpProposalPapers } from './paper-operations.ts';
 
 const store = createJobStore(resolve(process.cwd(), 'data'));
-/** How often the idle listener retries attachment and logo stages that Windows still held at the last attempt. */
+/** How often the idle listener retries attachment, logo and bill-document stages that Windows still held at the last attempt. */
 const attachmentRecoveryIntervalMs = 30_000;
 
 function reportAttachmentStages(result: RecoveryResult) {
@@ -22,10 +23,15 @@ function reportLogoStages(result: LogoStageRecovery) {
   if (result.kept > 0) process.stderr.write(`logo stages kept for a later attempt: ${result.kept}\n`);
 }
 
-/** The idle pass: attachment stages first, then logo stages, as at startup. */
+function reportBillDocumentStages(result: BillStageRecovery) {
+  if (result.kept > 0) process.stderr.write(`bill document stages kept for a later attempt: ${result.kept}\n`);
+}
+
+/** The idle pass: attachment stages first, then logo and bill-document stages, as at startup. */
 function recoverStages(directory: string) {
   recoverAttachmentStages(directory);
   recoverLogoStages(directory);
+  recoverBillDocumentStages(directory);
 }
 
 const server = createServer((request, response) => {
@@ -41,8 +47,9 @@ server.listen(5199, '127.0.0.1', () => {
   // requests or announcing readiness, so a duplicate launch that loses the bind cannot write.
   reportAttachmentStages(recoverAttachmentStages(store.directory));
   reportLogoStages(recoverLogoStages(store.directory));
-  // Store work is synchronous once a request body has been read, so a timer turn never lands inside an attachment or
-  // logo write.
+  reportBillDocumentStages(recoverBillDocumentStages(store.directory));
+  // Store work is synchronous once a request body has been read, so a timer turn never lands inside an attachment,
+  // logo or bill-document write.
   setInterval(() => recoverStages(store.directory), attachmentRecoveryIntervalMs).unref();
   try {
     const caughtUp = catchUpDrawInvoices(billingStoreFor(store), drawsStoreFor(store), new Date().toISOString());
