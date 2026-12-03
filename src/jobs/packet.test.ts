@@ -416,6 +416,29 @@ test('included allowances repeat complete grouped and ungrouped item totals once
     [['partial-allowance', null, true], ['empty-allowance', null, true]],
   );
 
+  // An empty 0-line allowance item keeps its item, parent category, packet.incomplete and labels partial even when every other item is priced.
+  const onlyEmptyAllowance = putItem(draft, { itemId: 'empty-allowance', categoryId: 'flooring', code: '0960', name: 'Synthetic empty allowance', allowance: true });
+  const emptyPacket = buildPacket({ ...snapshot, draft: onlyEmptyAllowance }, 4, template);
+  const flooringCategory = emptyPacket.categories.find(({ categoryId }) => categoryId === 'flooring')!;
+  const emptyItem = flooringCategory.items.find(({ itemId }) => itemId === 'empty-allowance')!;
+  assert.deepEqual([emptyItem.allowance, emptyItem.pricedTotalCents, emptyItem.incomplete], [true, null, true]);
+  assert.equal(flooringCategory.incomplete, true);
+  assert.equal(flooringCategory.pricedTotalCents, withFlagsPacket.categories.find(({ categoryId }) => categoryId === 'flooring')!.pricedTotalCents);
+  assert.deepEqual(emptyPacket.incomplete.map(({ id }) => id), ['empty-allowance']);
+  assert.equal(packetAmountLabels(emptyPacket).charge, 'Partial contractor proposed charge (incomplete estimate)');
+  assert.equal(packetAmountLabels(emptyPacket).subtotal, 'Partial contractor subtotal');
+
+  // Entering an explicit $0.00 line resolves the empty allowance to complete $0.00 across item, category, packet and labels.
+  const enteredZero = putLine(onlyEmptyAllowance, { lineId: 'empty-zero-line', itemId: 'empty-allowance', name: 'Zero budget', quantityThousandths: 1000, unitCostCents: 0, markupBps: 0 });
+  const resolvedPacket = buildPacket({ ...snapshot, draft: enteredZero }, 4, template);
+  const resolvedCategory = resolvedPacket.categories.find(({ categoryId }) => categoryId === 'flooring')!;
+  const resolvedItem = resolvedCategory.items.find(({ itemId }) => itemId === 'empty-allowance')!;
+  assert.deepEqual([resolvedItem.allowance, resolvedItem.pricedTotalCents, resolvedItem.incomplete], [true, 0, false]);
+  assert.equal(resolvedCategory.incomplete, false);
+  assert.deepEqual(resolvedPacket.incomplete, []);
+  assert.equal(packetAmountLabels(resolvedPacket).charge, 'Contractor proposed charge');
+  assert.deepEqual(resolvedPacket.allowances?.find(({ itemId }) => itemId === 'empty-allowance')?.budgetCents, 0);
+
   // Clearing allowance back to false restores absence and exact baseline digest.
   let cleared = readEstimateDraft(snapshot.draft!);
   cleared = putLine(cleared, { lineId: 'exterior-doors', quantityThousandths: 2000 });

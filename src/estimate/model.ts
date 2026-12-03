@@ -651,6 +651,25 @@ export function estimateTotalLabel(rows: readonly EstimateTableRow[]) {
   };
 }
 
+/** Allowance items with no lines have no priced budget yet and keep the estimate pending. */
+export function emptyAllowanceItems(draft: StructuredEstimate): EstimateItem[] {
+  const itemsWithLines = new Set(draft.lines.map((line) => line.itemId));
+  return draft.items.filter((item) => item.allowance === true && !itemsWithLines.has(item.itemId));
+}
+
+export function estimatePendingTotal(rows: readonly EstimateTableRow[], draft: StructuredEstimate) {
+  const base = estimateTotalLabel(rows);
+  const pendingAllowances = emptyAllowanceItems(draft).length;
+  const incompleteCount = base.incompleteCount + pendingAllowances;
+  const noun = incompleteCount === 1 ? 'line' : 'lines';
+  const label = incompleteCount === 0
+    ? 'Estimate total'
+    : base.incompleteCount === 0
+      ? `Partial estimate total (${pendingAllowances} pending ${pendingAllowances === 1 ? 'allowance' : 'allowances'})`
+      : `Partial estimate total (${incompleteCount} incomplete ${noun})`;
+  return { ...base, incompleteCount, label };
+}
+
 export function estimateTotalCents(rows: EstimateTableRow[]): number | null {
   return estimateTotalLabel(rows).cents;
 }

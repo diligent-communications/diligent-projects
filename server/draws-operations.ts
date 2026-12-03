@@ -23,7 +23,7 @@ import { changeOrdersCategoryId, drawItemFields, DrawsError, drawsIdPattern, for
 import { buildDraftPacketPreview, reprintPacket, sha256Hex, sha256HexBytes } from '../src/draws/packet.ts';
 import { drawJobSummary, lineFinish, wholeJobFigures } from '../src/draws/sheet-figures.ts';
 import { lookupBills, preflightBill, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
-import { effectiveMarkup, formatCents, groupedEstimateAmounts, maxUnlockReasonLength, projectLine, readEstimateDraft } from '../src/estimate/model.ts';
+import { effectiveMarkup, emptyAllowanceItems, formatCents, groupedEstimateAmounts, maxUnlockReasonLength, projectLine, readEstimateDraft } from '../src/estimate/model.ts';
 import { buildPacket, estimatePacketDigest, groupedEstimateEntries, type Packet } from '../src/jobs/packet.ts';
 import { documentProblem, schedulePhaseTasks, scheduleTaskStatus, type IsoDate, type ScheduleTask } from '../src/schedule/model.ts';
 import {
@@ -787,6 +787,11 @@ function bookFromEstimate(job: StoredJob, contingencyCents: number | null, prici
   const notReady = projected.filter(({ amounts }) => amounts.chargeStatus !== 'ready').map(({ line }) => line.lineId);
   if (notReady.length > 0) {
     throw new DrawsRefusal('estimate_incomplete', `Every estimate line needs a calculated amount before the estimate is accepted. Missing: ${notReady.join(', ')}.`, { lineIds: notReady });
+  }
+  const emptyAllowances = emptyAllowanceItems(draft);
+  if (emptyAllowances.length > 0) {
+    const itemIds = emptyAllowances.map(({ itemId }) => itemId);
+    throw new DrawsRefusal('estimate_incomplete', `Every allowance item needs at least one priced line before the estimate is accepted. Missing: ${itemIds.join(', ')}.`, { itemIds });
   }
   const estimateCategories = new Map(draft.categories.map((category) => [category.categoryId, category]));
   const estimateItems = new Map(draft.items.map((item) => [item.itemId, item]));

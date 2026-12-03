@@ -1,4 +1,4 @@
-import { estimateTotalLabel, parseManualCostCents, type EstimateAmounts, type EstimateDraft, type EstimateTableRow, type LineTableRow, type StructuredEstimate } from '../estimate/model.ts';
+import { estimatePendingTotal, estimateTotalLabel, parseManualCostCents, type EstimateAmounts, type EstimateDraft, type EstimateTableRow, type LineTableRow, type StructuredEstimate } from '../estimate/model.ts';
 import { proposalContent, proposalRows, putProposalRow, removeProposalRow, type ProposalList, type ProposalRow, type ProposalCostRow } from '../estimate/proposal.ts';
 import { quantityEditUnresolved, type QuantityField } from '../estimate/quantity-input.ts';
 import type { SheetColumn } from '../grid/layout.ts';
@@ -194,8 +194,9 @@ export function estimateSheetRows(rows: readonly EstimateTableRow[], draft: Stru
     }
     if (!narrowed || visibleItems.length) {
       const category = estimateTotalLabel(categoryLines.get(categoryId) ?? []);
+      const emptyAllowancesInCategory = items.filter((item) => item.allowance && !(itemLines.get(item.itemId)?.length)).length;
       sheet.push({ kind: 'category', key: `band:${categoryId}`, className: 'row-band-category', categoryId, code, name, empty: items.length === 0,
-        totalCents: category.amounts.totalCents, partial: category.incompleteCount > 0 });
+        totalCents: category.amounts.totalCents, partial: category.incompleteCount + emptyAllowancesInCategory > 0 });
     }
     if (sort.by !== 'Contract order') visibleItems.sort((a, b) => compareItems(sort, a.row, b.row));
     for (const { row, lines } of visibleItems) {
@@ -211,7 +212,7 @@ export function estimateSheetRows(rows: readonly EstimateTableRow[], draft: Stru
     appendAdd('item', categoryId);
   }
   appendAdd('category');
-  const total = estimateTotalLabel(rows);
+  const total = estimatePendingTotal(rows, draft);
   sheet.push({ kind: 'total', key: 'total', className: 'row-total', label: total.label, ...sheetAmounts(total.amounts), complete: total.incompleteCount === 0 });
   const proposal = proposalContent(draft);
   sheet.push({ kind: 'band', key: 'proposal', className: 'row-band-category', name: 'Proposal' });

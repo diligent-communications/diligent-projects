@@ -1,6 +1,6 @@
 import { drawJobSummary } from '../draws/sheet-figures.ts';
 import type { DrawsStanding } from '../draws/http-transport.ts';
-import { estimateRows, estimateTotalLabel } from '../estimate/model.ts';
+import { estimatePendingTotal, estimateRows, readEstimateDraft } from '../estimate/model.ts';
 import type { JobListEntry } from '../jobs/list.ts';
 import type { JobSnapshot } from '../jobs/revision.ts';
 import { needsConfirmation } from '../schedule/engine.ts';
@@ -16,7 +16,8 @@ export function jobMoney(snapshot: JobSnapshot, standing: DrawsStanding | null, 
     return { kind: 'loading' as const };
   }
   if (!snapshot.draft) return { kind: 'no-estimate' as const };
-  const { amounts, incompleteCount } = estimateTotalLabel(estimateRows(null, snapshot.draft));
+  const draft = readEstimateDraft(snapshot.draft);
+  const { amounts, incompleteCount } = estimatePendingTotal(estimateRows(null, draft), draft);
   return { kind: 'estimate' as const, cents: amounts.totalCents, partial: incompleteCount > 0 };
 }
 

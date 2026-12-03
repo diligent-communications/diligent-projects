@@ -2,7 +2,7 @@ import type { ContractWording } from '../billing/contract-wording.ts';
 import { businessLetterhead, type BusinessLetterhead } from '../billing/model.ts';
 import { wordingField } from '../billing/wording-fields.ts';
 import { sha256Hex } from '../draws/packet.ts';
-import { estimateRows, estimateTotalLabel, formatCents, formatQuantity, groupedEstimateAmounts, projectLine, readEstimateDraft, type EstimateAmounts, type EstimateCategory, type EstimateItem, type EstimateTemplate, type EstimateTableRow, type LineTableRow, type ProjectedLine, type StructuredEstimate } from '../estimate/model.ts';
+import { emptyAllowanceItems, estimateRows, estimateTotalLabel, formatCents, formatQuantity, groupedEstimateAmounts, projectLine, readEstimateDraft, type EstimateAmounts, type EstimateCategory, type EstimateItem, type EstimateTemplate, type EstimateTableRow, type LineTableRow, type ProjectedLine, type StructuredEstimate } from '../estimate/model.ts';
 import { proposalContent, proposalRows, type ProposalCostRow, type ProposalRow } from '../estimate/proposal.ts';
 import { findScheduleTemplate, type ScheduleTemplate } from '../schedule/templates.ts';
 import type { IsoDate } from '../schedule/model.ts';
@@ -171,18 +171,19 @@ function packetCategories(
     if (items) items.push(item);
     else itemsByCategory.set(item.categoryId, [item]);
   }
+  const emptyAllowances = new Set(emptyAllowanceItems(draft).map(({ itemId }) => itemId));
   return draft.categories.map(({ categoryId, code, name }) => {
     const items = itemsByCategory.get(categoryId) ?? [];
     return {
       categoryId, code, name,
       ...packetScopePrice(
         items.flatMap(({ itemId }) => rowsByItem.get(itemId) ?? []),
-        items.some(({ itemId }) => itemsWithPendingTax.has(itemId)),
+        items.some(({ itemId }) => itemsWithPendingTax.has(itemId) || emptyAllowances.has(itemId)),
       ),
       items: items.map(({ itemId, code, name, specification, allowance }) => ({
         itemId, code, name, ...(specification == null ? {} : { specification }),
         ...(allowance ? { allowance: true as const } : {}),
-        ...packetScopePrice(rowsByItem.get(itemId) ?? [], itemsWithPendingTax.has(itemId)),
+        ...packetScopePrice(rowsByItem.get(itemId) ?? [], itemsWithPendingTax.has(itemId) || emptyAllowances.has(itemId)),
       })),
     };
   });
@@ -237,6 +238,9 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
       explanation: chargeBeforeTaxCents === 0 ? line.note : null,
       responsibility: 'Contractor',
     });
+  }
+  for (const item of emptyAllowanceItems(draft)) {
+    incomplete.push({ id: item.itemId, name: item.name, reason: 'Allowance has no lines. This item is not in the contractor total.' });
   }
 
   const rows = estimateRows(template, draft);

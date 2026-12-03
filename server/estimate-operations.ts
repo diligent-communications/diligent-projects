@@ -10,6 +10,8 @@ import {
   assertEstimateAmounts,
   calculationText,
   deriveDraft,
+  emptyAllowanceItems,
+  estimatePendingTotal,
   estimateRows,
   estimateTotalLabel,
   formatCents,
@@ -747,7 +749,8 @@ function proposalWrite({
 function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revision: number) {
   const draft = requireDraft(snapshot);
   const rows = estimateRows(template, draft);
-  const { amounts, ...total } = estimateTotalLabel(rows);
+  const { amounts, ...total } = estimatePendingTotal(rows, draft);
+  const emptyAllowances = new Set(emptyAllowanceItems(draft).map(({ itemId }) => itemId));
   const categories = new Map(draft.categories.map((category) => [category.categoryId, {
     ...category, itemIds: [] as string[],
   }]));
@@ -764,8 +767,9 @@ function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revisio
     if (line.taxable) item.taxableLineCount += 1;
     if (line.link === 'overridden') item.overriddenCount += 1;
   }
-  function groupAmounts(lineIds: string[], isItem: boolean) {
-    const { amounts, incompleteCount } = estimateTotalLabel(lineIds.map((lineId) => lineRows.get(lineId)!));
+  function groupAmounts(lineIds: string[], isItem: boolean, pendingAllowances = 0) {
+    const { amounts, incompleteCount: missingLines } = estimateTotalLabel(lineIds.map((lineId) => lineRows.get(lineId)!));
+    const incompleteCount = missingLines + pendingAllowances;
     const { afterMarkupCents, taxCents, totalCents } = amounts;
     const costCents = isItem && incompleteCount > 0 ? null : amounts.costCents;
     const chargeCents = costCents === null ? null : afterMarkupCents;
@@ -784,9 +788,19 @@ function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revisio
     amounts,
     proposal: proposalContent(draft),
     categories: [...categories.values()].map((category) => ({
-      ...category, ...groupAmounts(category.itemIds.flatMap((itemId) => items.get(itemId)!.lineIds), false),
+      ...category,
+      ...groupAmounts(
+        category.itemIds.flatMap((itemId) => items.get(itemId)!.lineIds),
+        false,
+        category.itemIds.filter((itemId) => emptyAllowances.has(itemId)).length,
+      ),
     })),
-    items: [...items.values()].map((item) => ({ ...item, grouped: item.grouped ?? false, allowance: item.allowance ?? false, ...groupAmounts(item.lineIds, true) })),
+    items: [...items.values()].map((item) => ({
+      ...item,
+      grouped: item.grouped ?? false,
+      allowance: item.allowance ?? false,
+      ...groupAmounts(item.lineIds, true, emptyAllowances.has(item.itemId) ? 1 : 0),
+    })),
     rows: rows.map((row) => row.kind === 'category'
       ? row
       : {

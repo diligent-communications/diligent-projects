@@ -3,8 +3,8 @@ import type { DrawBook } from '../draws/model.ts';
 import { starterTemplate as template } from '../estimate/templates';
 import {
   calculationText,
+  estimatePendingTotal,
   estimateRows,
-  estimateTotalLabel,
   EstimateInputError,
   formatCents,
   formatMarkup,
@@ -52,8 +52,9 @@ export function EstimateHeaderFacts({ draft, locked, previouslyAccepted = false,
   previouslyAccepted?: boolean;
   onChange: (recipe: (draft: EstimateDraft) => EstimateDraft) => void;
 }) {
-  const { defaultMarkupBps, taxRateBps, items } = readEstimateDraft(draft);
-  const { amounts, incompleteCount } = estimateTotalLabel(estimateRows(template, draft));
+  const structured = readEstimateDraft(draft);
+  const { defaultMarkupBps, taxRateBps, items } = structured;
+  const { amounts, incompleteCount } = estimatePendingTotal(estimateRows(template, draft), structured);
   const figures = [
     ['Cost', amounts.costCents],
     ['After markup', amounts.afterMarkupCents],
