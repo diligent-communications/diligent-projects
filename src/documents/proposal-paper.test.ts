@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { jsPDF } from 'jspdf';
 import {
   longProposalInput,
   makeLongProposalPaper,
@@ -12,14 +14,28 @@ import {
   templateOnlyMinimalProposalInput,
 } from '../../checks/proposal-paper-fixture.ts';
 import type { Packet } from '../jobs/packet.ts';
-import type { PaperCommand } from './paper-frame.ts';
+import { paperFallbackFaces, type PaperCommand } from './paper-frame.ts';
+import {
+  measurePaperText,
+  paperFallbackFonts,
+  UnsupportedPaperText,
+  type PaperFallbackFont,
+  type PaperTextRun,
+} from './paper-text.ts';
 import {
   frameProposalPaper,
   proposalPaper,
   proposalPaperFileName,
+  proposalPaperIdentity,
   proposalPaperLayout,
   proposalPaperReadiness,
+  proposalTextMode,
+  renderProposalPaper,
 } from './proposal-paper.ts';
+
+const scriptFont = readFileSync(new URL('./fonts/AlexBrush-Regular.ttf', import.meta.url));
+const fallbackFont = (id: PaperFallbackFont) =>
+  new Uint8Array(readFileSync(new URL(`./fonts/${paperFallbackFonts[id].file}`, import.meta.url)));
 
 const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 const latin1 = (bytes: Uint8Array) => Buffer.from(bytes).toString('latin1');
@@ -306,4 +322,365 @@ test('legacy v1 packet without categories or allowance facts renders saved lines
   const bytesB = renderProposalFixturePdf(proposalPaper({ packet: legacyPacket, date: '2026-11-15', mode: 'working' }));
   assert.equal(JSON.stringify(legacyPacket), copyBefore);
   assert.equal(sha(bytesA), sha(bytesB));
+});
+
+test('opted-in Condensed proposal renders Latin Extended and core Han with exact metrics, ToUnicode, and pure WinAnsi fast path', () => {
+  const ordinary = makeOrdinaryProposalPaper();
+  const mode = proposalTextMode(ordinary);
+  assert.equal(mode, 'latin-han-core-v1');
+  assert.equal(proposalTextMode({ layout: { name: 'proposal-condensed', version: 2 } }), undefined);
+
+  // Plain WinAnsi proposal loads zero fallback assets and stays byte-identical under opt-in textMode.
+  const plainBaseline = renderProposalFixturePdf(ordinary);
+  const plainOptedIn = renderProposalPaper(jsPDF, ordinary, proposalPaperIdentity(ordinary), scriptFont, {
+    textMode: mode!,
+    readFallbackFont: () => {
+      assert.fail('Plain WinAnsi proposal must not load fallback fonts');
+    },
+  });
+  assert.equal(sha(plainOptedIn), sha(plainBaseline));
+
+  const base = ordinaryProposalInput();
+  const mixedInput = {
+    ...base,
+    projectName: 'Łukasz Dvořák & 王小明 Porch Remodel',
+    business: {
+      ...base.business!,
+      name: 'Čapek & 張雅婷 Synthetic Builders',
+      address: '100 Māra Āboliņa Way\n林志遠区 Suite 200',
+    },
+    packet: {
+      ...base.packet,
+      overview:
+        'Scope prepared for Nguyễn Đặng, İpek Şahin and 陳美華. ' +
+        '王小明張雅婷陈伟林志遠劉嘉儀趙欣怡工程项目定制安装全部完成。',
+      categories: base.packet.categories!.map((category, catIndex) =>
+        catIndex === 0
+          ? {
+              ...category,
+              name: `${category.name} — Čapek 工程`,
+              items: category.items.map((item, itemIndex) =>
+                itemIndex === 0
+                  ? {
+                      ...item,
+                      name: `${item.name} · Łukasz 王小明`,
+                      specification:
+                        'Install framed partitions for Nguyễn Đặng and 劉嘉儀. ' +
+                        '王小明張雅婷陈伟林志遠劉嘉儀趙欣怡黄慧玲陳美華工程项目说明。'.repeat(3),
+                    }
+                  : item,
+              ),
+            }
+          : category,
+      ),
+      datedSchedule: base.packet.datedSchedule!.map((phase, phaseIndex) =>
+        phaseIndex === 0
+          ? {
+              ...phase,
+              name: `${phase.name} · 工程准备`,
+              tasks: phase.tasks.map((task, taskIndex) =>
+                taskIndex === 0 ? { ...task, name: `${task.name} (Łukasz / 陳美華)` } : task,
+              ),
+            }
+          : phase,
+      ),
+      exclusions: [{ id: 'exc-mixed', text: 'Custom stonework by İpek Şahin & 趙欣怡', costCents: 150_000 }],
+      plans: [{ id: 'plan-mixed', name: 'A1.0-Čapek-工程图.pdf', sha256: 'b'.repeat(64) }],
+    },
+  };
+  const mixed = proposalPaper(mixedInput);
+
+  // Without opt-in textMode, non-WinAnsi text is refused explicitly instead of silently dropped.
+  assert.throws(
+    () => frameProposalPaper(mixed),
+    (error) => error instanceof UnsupportedPaperText && error.codePoint === 'Č'.codePointAt(0) && error.field === 'letterhead name',
+  );
+  // With opt-in textMode but missing readFallbackFont, rendering refuses explicitly before returning bytes.
+  assert.throws(
+    () => renderProposalPaper(jsPDF, mixed, proposalPaperIdentity(mixed), scriptFont, { textMode: mode! }),
+    /requires fallback font\(s\).*pass readFallbackFont/,
+  );
+
+  const framed = frameProposalPaper(mixed, mode);
+  assert.ok(framed.pages.length >= 2);
+  assert.deepEqual(paperFallbackFaces(framed.pages).sort(), ['han-bold', 'han-regular', 'latin-bold', 'latin-regular']);
+
+  for (const page of framed.pages) {
+    for (const cmd of textCommands(page)) {
+      if (cmd.value === 'PROJECT' || cmd.value === 'SPECIFICATIONS' || cmd.value === 'Customer packet' || /^\$[\d,]+\.\d{2}$/.test(cmd.value)) {
+        assert.equal(cmd.runs, undefined, `Pure WinAnsi command "${cmd.value}" must stay in Base 14 Helvetica`);
+      }
+      if (cmd.value !== 'Customer packet' && !/^Page \d+ of \d+$/.test(cmd.value)) {
+        assert.ok(cmd.y < 760, `content "${cmd.value}" at y=${cmd.y} must stay above footer rule`);
+      }
+      if (!cmd.runs) continue;
+      const weight = cmd.face === 'bold' ? 'bold' : 'plain';
+      assert.equal(cmd.runs.map(({ value }) => value).join(''), cmd.value);
+      let cursor = cmd.runs[0]!.x;
+      for (const run of cmd.runs) {
+        assert.ok(Math.abs(run.x - cursor) < 1e-6);
+        assert.ok(Math.abs(run.width - measurePaperText(run.value, cmd.size, weight)) < 1e-6);
+        cursor += run.width;
+      }
+      if (cmd.right) {
+        const lastRun: PaperTextRun = cmd.runs.at(-1)!;
+        assert.ok(Math.abs(lastRun.x + lastRun.width - cmd.x) < 1e-6, `right-aligned "${cmd.value}" must end at x=${cmd.x}`);
+      } else {
+        assert.ok(cursor <= 584 + 1e-6, `left-aligned "${cmd.value}" overflowed page margin (end=${cursor})`);
+      }
+    }
+  }
+
+  const requested: PaperFallbackFont[] = [];
+  const bytes = renderProposalPaper(jsPDF, mixed, proposalPaperIdentity(mixed), scriptFont, {
+    textMode: mode!,
+    readFallbackFont: (id) => {
+      requested.push(id);
+      return fallbackFont(id);
+    },
+  });
+  assert.deepEqual(requested.sort(), ['han-bold', 'han-regular', 'latin-bold', 'latin-regular']);
+  const raw = latin1(bytes);
+  for (const name of ['ProjectsLatin-Regular', 'ProjectsLatin-Bold', 'ProjectsHanCore-Regular', 'ProjectsHanCore-Bold', 'Helvetica']) {
+    assert.ok(raw.includes('/BaseFont /' + name), `missing embedded /BaseFont /${name}`);
+  }
+  const codes = new Set(Array.from(raw.matchAll(/^<[\da-f]{4}>\s*<([\da-f]{4})>$/gim), (match) => Number.parseInt(match[1]!, 16)));
+  for (const character of 'ŁřČĀņễĐặİŞ王張工项目林陳劉趙') {
+    assert.ok(codes.has(character.codePointAt(0)!), `ToUnicode missing ${character}`);
+  }
+  assert.equal(
+    sha(renderProposalPaper(jsPDF, mixed, proposalPaperIdentity(mixed), scriptFont, { textMode: mode!, readFallbackFont: fallbackFont })),
+    sha(bytes),
+  );
+});
+
+test('unsupported glyphs, NBSP, and lone CR are refused explicitly before normalization or font loading across body, headings and labels', () => {
+  const mode = 'latin-han-core-v1' as const;
+  const neverReadFont = () => {
+    assert.fail('Fallback font must not load before text validation completes');
+  };
+
+  for (const character of ['🏠', '𠮷', '龘', 'Ж', 'あ', 'ح', '\u00A0', '\u2002', '\u00AD', '\u030C', '\r']) {
+    const input = ordinaryProposalInput();
+    input.packet = { ...input.packet, overview: `Synthetic scope ${character} end` };
+    const paper = proposalPaper(input);
+    const matches = (error: unknown) =>
+      error instanceof UnsupportedPaperText &&
+      error.codePoint === character.codePointAt(0) &&
+      error.field === 'overview' &&
+      error.message.includes('overview');
+    assert.throws(() => frameProposalPaper(paper, mode), matches, `mode U+${character.codePointAt(0)!.toString(16)}`);
+    assert.throws(() => frameProposalPaper(paper), matches, `default U+${character.codePointAt(0)!.toString(16)}`);
+    assert.throws(
+      () => renderProposalPaper(jsPDF, paper, proposalPaperIdentity(paper), scriptFont, { textMode: mode, readFallbackFont: neverReadFont }),
+      matches,
+    );
+  }
+
+  // Raw pre-normalization checks: trailing/leading/whitespace-only NBSP and lone CR in headings, labels, captions and lists.
+  const png1x1 = {
+    mediaType: 'image/png' as const,
+    width: 1,
+    height: 1,
+    bytesBase64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  };
+  const rawCases: Array<{ label: string; expectedField: string; codePoint: number; mutate: (input: ReturnType<typeof ordinaryProposalInput>) => void }> = [
+    {
+      label: 'projectName trailing NBSP',
+      expectedField: 'project name',
+      codePoint: 0x00a0,
+      mutate: (input) => { input.projectName = 'Cedar Porch\u00A0'; },
+    },
+    {
+      label: 'projectName NBSP-only',
+      expectedField: 'project name',
+      codePoint: 0x00a0,
+      mutate: (input) => { input.projectName = '\u00A0'; },
+    },
+    {
+      label: 'siteLabel fallback lone CR',
+      expectedField: 'project name',
+      codePoint: 0x000d,
+      mutate: (input) => {
+        input.projectName = undefined;
+        input.packet = { ...input.packet, siteLabel: '50 Oak\rLane' };
+      },
+    },
+    {
+      label: 'letterhead name trailing NBSP even when logo is present',
+      expectedField: 'letterhead name',
+      codePoint: 0x00a0,
+      mutate: (input) => {
+        input.logo = png1x1;
+        input.business = { ...input.business!, name: 'Synthetic Builder\u00A0' };
+      },
+    },
+    {
+      label: 'letterhead address NBSP after newline',
+      expectedField: 'letterhead address',
+      codePoint: 0x00a0,
+      mutate: (input) => { input.business = { ...input.business!, address: '100 Main St\n\u00A0Suite 2' }; },
+    },
+    {
+      label: 'letterhead address lone CR',
+      expectedField: 'letterhead address',
+      codePoint: 0x000d,
+      mutate: (input) => { input.business = { ...input.business!, address: '100 Main St\rSuite 2' }; },
+    },
+    {
+      label: 'letterhead website NBSP-only (not dropped by businessLetterhead)',
+      expectedField: 'letterhead website',
+      codePoint: 0x00a0,
+      mutate: (input) => { input.business = { ...input.business!, website: '\u00A0' }; },
+    },
+    {
+      label: 'letterhead phone trailing CR',
+      expectedField: 'letterhead phone',
+      codePoint: 0x000d,
+      mutate: (input) => { input.business = { ...input.business!, phone: '555-0100\r' }; },
+    },
+    {
+      label: 'proposal date trailing NBSP',
+      expectedField: 'proposal date',
+      codePoint: 0x00a0,
+      mutate: (input) => { input.date = '2026-12-02\u00A0'; },
+    },
+    {
+      label: 'overview paragraph separator containing NBSP',
+      expectedField: 'overview',
+      codePoint: 0x00a0,
+      mutate: (input) => { input.packet = { ...input.packet, overview: 'Paragraph 1\n\u00A0\nParagraph 2' }; },
+    },
+    {
+      label: 'category heading lone CR',
+      expectedField: 'specification category heading',
+      codePoint: 0x000d,
+      mutate: (input) => {
+        input.packet = {
+          ...input.packet,
+          categories: input.packet.categories!.map((cat, idx) => (idx === 0 ? { ...cat, name: `${cat.name}\r` } : cat)),
+        };
+      },
+    },
+    {
+      label: 'item code trailing NBSP',
+      expectedField: 'specification item code',
+      codePoint: 0x00a0,
+      mutate: (input) => {
+        input.packet = {
+          ...input.packet,
+          categories: input.packet.categories!.map((cat, idx) =>
+            idx === 0 ? { ...cat, items: cat.items.map((item, j) => (j === 0 ? { ...item, code: `${item.code}\u00A0` } : item)) } : cat,
+          ),
+        };
+      },
+    },
+    {
+      label: 'schedule phase heading NBSP',
+      expectedField: 'schedule phase heading',
+      codePoint: 0x00a0,
+      mutate: (input) => {
+        input.packet = {
+          ...input.packet,
+          datedSchedule: input.packet.datedSchedule!.map((phase, idx) =>
+            idx === 0 ? { ...phase, name: `Site\u00A0prep` } : phase,
+          ),
+        };
+      },
+    },
+    {
+      label: 'allowance code lone CR',
+      expectedField: 'allowance code',
+      codePoint: 0x000d,
+      mutate: (input) => {
+        input.packet = {
+          ...input.packet,
+          allowances: input.packet.allowances!.map((row, idx) => (idx === 0 ? { ...row, code: `${row.code}\r` } : row)),
+        };
+      },
+    },
+    {
+      label: 'exclusion NBSP-only',
+      expectedField: 'exclusion',
+      codePoint: 0x00a0,
+      mutate: (input) => {
+        input.packet = { ...input.packet, exclusions: [{ id: 'exc-nbsp', text: '\u00A0', costCents: null }] };
+      },
+    },
+    {
+      label: 'plan filename trailing NBSP',
+      expectedField: 'plan name',
+      codePoint: 0x00a0,
+      mutate: (input) => {
+        input.packet = { ...input.packet, plans: [{ id: 'plan-nbsp', name: 'A1.0.pdf\u00A0', sha256: 'c'.repeat(64) }] };
+      },
+    },
+  ];
+
+  for (const rawCase of rawCases) {
+    const input = ordinaryProposalInput();
+    rawCase.mutate(input);
+    const paper = proposalPaper(input);
+    assert.throws(
+      () => renderProposalPaper(jsPDF, paper, proposalPaperIdentity(paper), scriptFont, { textMode: mode, readFallbackFont: neverReadFont }),
+      (error) =>
+        error instanceof UnsupportedPaperText &&
+        error.codePoint === rawCase.codePoint &&
+        error.field === rawCase.expectedField,
+      rawCase.label,
+    );
+  }
+});
+
+test('LF and CRLF produce equivalent Condensed layout and pagination while lone CR is refused', () => {
+  const mode = 'latin-han-core-v1' as const;
+  const overviewLines = Array.from({ length: 18 }, (_, i) => `Paragraph line ${i + 1}: synthetic multi-line scope detail.`);
+  const lfOverview = `${overviewLines.slice(0, 9).join('\n')}\n\n${overviewLines.slice(9).join('\n')}`;
+  const crlfOverview = lfOverview.replace(/\n/g, '\r\n');
+  const crOverview = lfOverview.replace(/\n/, '\r');
+
+  const baseLf = ordinaryProposalInput();
+  baseLf.business = { ...baseLf.business!, address: '100 Mock Yard Lane\nSampletown, WA 98000' };
+  baseLf.packet = {
+    ...baseLf.packet,
+    overview: lfOverview,
+    categories: baseLf.packet.categories!.map((cat, idx) =>
+      idx === 0
+        ? {
+            ...cat,
+            items: cat.items.map((item, j) =>
+              j === 0 ? { ...item, specification: 'Line A of specification.\nLine B of specification.' } : item,
+            ),
+          }
+        : cat,
+    ),
+  };
+
+  const baseCrlf = ordinaryProposalInput();
+  baseCrlf.business = { ...baseCrlf.business!, address: '100 Mock Yard Lane\r\nSampletown, WA 98000' };
+  baseCrlf.packet = {
+    ...baseCrlf.packet,
+    overview: crlfOverview,
+    categories: baseCrlf.packet.categories!.map((cat, idx) =>
+      idx === 0
+        ? {
+            ...cat,
+            items: cat.items.map((item, j) =>
+              j === 0 ? { ...item, specification: 'Line A of specification.\r\nLine B of specification.' } : item,
+            ),
+          }
+        : cat,
+    ),
+  };
+
+  const framedLf = frameProposalPaper(proposalPaper(baseLf), mode);
+  const framedCrlf = frameProposalPaper(proposalPaper(baseCrlf), mode);
+  assert.deepEqual(framedCrlf, framedLf, 'CRLF and LF must yield identical line layout, cursor positions, and pagination');
+
+  const baseCr = ordinaryProposalInput();
+  baseCr.packet = { ...baseCr.packet, overview: crOverview };
+  assert.throws(
+    () => frameProposalPaper(proposalPaper(baseCr), mode),
+    (error) => error instanceof UnsupportedPaperText && error.codePoint === 0x000d && error.field === 'overview',
+  );
 });

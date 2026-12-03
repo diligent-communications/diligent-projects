@@ -1,10 +1,9 @@
 import { formatMoney } from '../draws/model.ts';
-import { checkPaperSignatureText, checkPaperWrapWhitespace, helveticaAscii, measurePaperText, positionPaperText,
-  type PaperFallbackFont, type PaperTextMode, type PaperTextRun } from './paper-text.ts';
+import { checkPaperSignatureText, checkPaperWrapWhitespace, helveticaAscii, measurePaperText, measureWinAnsiText,
+  positionPaperText, UnsupportedPaperText, type HelveticaFace, type PaperFallbackFont, type PaperTextMode, type PaperTextRun } from './paper-text.ts';
 import type { FixedTableRow, PaperBlock, PaperDescription, PaperDocumentBlock, PaperFlowBlock, PaperLogo, PaperPageBlock, PaperSection, ParagraphPart, TableColumn, TableRow } from './paper.ts';
 
 type Face = 'plain' | 'bold' | 'italic' | 'serif' | 'script';
-type HelveticaFace = 'plain' | 'bold' | 'italic';
 type FlowFace = HelveticaFace | 'serif';
 export const gray = { dark: 28, muted: 105, band: 235, mark: 239, light: 242, rule: 205, white: 255 } as const;
 type Ink = keyof typeof gray;
@@ -183,7 +182,7 @@ function wrap(runs: readonly Run[], maxWidth: number, size: number, measureRun: 
       continue;
     }
     const { face } = run;
-    if (measureRun === measurePaperText) checkPaperWrapWhitespace(run.value);
+    if (measureRun === measurePaperText || measureRun === measureWinAnsiText) checkPaperWrapWhitespace(run.value);
     for (const token of run.value.split(/(\r?\n|[^\S\r\n]+)/).filter(Boolean)) {
       if (token.includes('\n')) {
         nextLine();
@@ -1201,15 +1200,7 @@ function frameDocumentSection(
   for (const [index, current] of pages.entries()) {
     current.push(text(`${footerTitle} · ${prefix}${index + 1}${separator}${pages.length}`, right - 4, height - 26, 8, 'plain', 'muted', true));
   }
-  if (textMode) {
-    for (const commands of pages) {
-      for (const command of commands) {
-        if (command.kind !== 'text' || command.face === 'script' || command.face === 'serif' || command.runs) continue;
-        const runs = positionPaperText({ ...command, face: command.face });
-        if (runs) command.runs = runs;
-      }
-    }
-  }
+  if (textMode) positionPaperCommands(pages);
   return pages;
 }
 
@@ -1446,16 +1437,69 @@ export function framePaper(paper: PaperDescription, textMode?: PaperTextMode) {
       text(`Page ${index + 1} of ${pages.length}`, width - margin, footer + 12, 9, 'plain', 'muted', true),
     );
   }
-  if (textMode) {
-    for (const commands of pages) {
-      for (const command of commands) {
-        if (command.kind !== 'text' || command.face === 'script' || command.face === 'serif' || command.runs) continue;
-        const runs = positionPaperText({ ...command, face: command.face });
-        if (runs) command.runs = runs;
-      }
+  if (textMode) positionPaperCommands(pages);
+  return { width, height, pages };
+}
+
+function positionPaperCommands(pages: readonly (readonly PaperCommand[])[]) {
+  for (const commands of pages) {
+    for (const command of commands) {
+      if (command.kind !== 'text' || command.face === 'script' || command.face === 'serif' || command.runs) continue;
+      const runs = positionPaperText({ ...command, face: command.face });
+      if (runs) command.runs = runs;
     }
   }
-  return { width, height, pages };
+}
+
+function withField<T>(field: string | undefined, fn: () => T): T {
+  try {
+    return fn();
+  } catch (error) {
+    if (error instanceof UnsupportedPaperText && field && !error.field) {
+      throw new UnsupportedPaperText(String.fromCodePoint(error.codePoint), field);
+    }
+    throw error;
+  }
+}
+
+/** Shared text measurement, wrapping, validation, command and fallback-positioning helpers for standalone paper layouts. */
+export function paperTextHelpers(textMode?: PaperTextMode) {
+  const measureRun: MeasureText = textMode ? measurePaperText : measureWinAnsiText;
+  return {
+    measure(value: string, size: number, face: HelveticaFace = 'plain', field?: string) {
+      return withField(field, () => measureRun(value, size, face));
+    },
+    check(value: string, field?: string) {
+      checkPaperWrapWhitespace(value, field);
+    },
+    checkRaw(value: string, field?: string) {
+      checkPaperWrapWhitespace(value, field);
+      for (const segment of value.split(/\r?\n|[ \t]+/)) {
+        if (segment) withField(field, () => measureRun(segment, 10, 'plain'));
+      }
+    },
+    fit(value: string, width: number, size: number, face: HelveticaFace = 'plain', field?: string) {
+      checkPaperWrapWhitespace(value, field);
+      return withField(field, () => fit(value, width, size, face, measureRun));
+    },
+    wrap(value: string, available: number, size: number, face: HelveticaFace = 'plain', field?: string) {
+      checkPaperWrapWhitespace(value, field);
+      return withField(field, () => wrappedText(value, available, size, face, measureRun));
+    },
+    text,
+    position(pages: readonly (readonly PaperCommand[])[]) {
+      if (!textMode) {
+        for (const commands of pages) {
+          for (const command of commands) {
+            if (command.kind !== 'text' || command.face === 'script' || command.face === 'serif') continue;
+            measureWinAnsiText(command.value, command.size, command.face);
+          }
+        }
+        return;
+      }
+      positionPaperCommands(pages);
+    },
+  };
 }
 
 export function paperFallbackFaces(pages: readonly (readonly PaperCommand[])[]) {

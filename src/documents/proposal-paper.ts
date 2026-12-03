@@ -3,26 +3,25 @@ import { formatMoney } from '../draws/model.ts';
 import { sha256Hex } from '../draws/packet.ts';
 import type { jsPDF } from 'jspdf';
 import type { Packet, PacketAllowance } from '../jobs/packet.ts';
-import type { PaperCommand } from './paper-frame.ts';
+import { paperFallbackFaces, paperTextHelpers, type PaperCommand } from './paper-frame.ts';
 import type { PaperIdentity, PaperLayout, PaperLogo } from './paper.ts';
-import { helveticaAscii } from './paper-text.ts';
+import type { PaperFallbackFont, PaperTextMode } from './paper-text.ts';
 import { renderPaperFrame } from './render-paper.ts';
 
 export const proposalPaperLayout = { name: 'proposal-condensed', version: 1 } as const satisfies PaperLayout;
 
+/** Opt-in fallback text mode bound to the Condensed proposal layout version. */
+export function proposalTextMode(paper: { layout: PaperLayout }): PaperTextMode | undefined {
+  return paper.layout.name === proposalPaperLayout.name && paper.layout.version === proposalPaperLayout.version
+    ? 'latin-han-core-v1'
+    : undefined;
+}
+
 const mediumDate = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeZone: 'UTC' });
 
-const winAnsiExtraWidths: Record<string, number> = {
-  '\u00b7': 278,
-  '\u2013': 556,
-  '\u2014': 1000,
-  '\u2018': 222,
-  '\u2019': 222,
-  '\u201c': 333,
-  '\u201d': 333,
-  '\u2022': 350,
-  '\u2026': 1000,
-};
+// Trim only ASCII spaces, tabs, LF and CRLF so unsupported Unicode whitespace or bare CR reaches paper validation intact.
+const trimAscii = (value: string) => value.replace(/^[ \t]+|[ \t]+$/g, '');
+const trimAsciiBlock = (value: string) => value.replace(/^(?:\r\n|[ \t\n])+/, '').replace(/(?:\r\n|[ \t\n])+$/, '');
 
 const pageWidth = 612;
 const pageHeight = 792;
@@ -180,7 +179,7 @@ export type ProposalPaperDocument = {
 };
 
 function formatProposalDate(value: string | null | undefined): string {
-  const trimmed = value?.trim() ?? '';
+  const trimmed = trimAscii(value ?? '');
   if (!trimmed) return '';
   if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
     const parsed = new Date(`${trimmed}T00:00:00Z`);
@@ -227,10 +226,10 @@ export function proposalPaperReadiness(input: ProposalPaperInput): ProposalPaper
   if (packet.allowances?.some((allowance) => allowance.incomplete || allowance.budgetCents === null)) {
     issues.push('One or more included allowances remain pending.');
   }
-  if (!packet.customerName.trim()) {
+  if (!trimAscii(packet.customerName)) {
     issues.push('Customer name is missing.');
   }
-  if (!packet.siteLabel.trim()) {
+  if (!trimAscii(packet.siteLabel)) {
     issues.push('Project site address is missing.');
   }
   return {
@@ -241,14 +240,16 @@ export function proposalPaperReadiness(input: ProposalPaperInput): ProposalPaper
 }
 
 function buildSpecifications(packet: Packet, preliminary: boolean): ProposalPaperModel['specifications'] {
-  const notes = packet.specifications.map((row) => row.text.trim()).filter(Boolean);
+  const notes = packet.specifications.map((row) => trimAsciiBlock(row.text)).filter(Boolean);
   let categories: ProposalSpecCategory[];
 
   if (packet.categories !== undefined) {
     categories = packet.categories
       .filter((category) => category.items.length > 0)
       .map((category) => {
-        const heading = [category.code.trim(), category.name.trim()].filter(Boolean).join(' ');
+        const catCode = trimAscii(category.code);
+        const catName = trimAscii(category.name);
+        const heading = [catCode, catName].filter(Boolean).join(' ');
         const incomplete = category.incomplete || category.pricedTotalCents === null;
         if (category.pricedTotalCents !== null) {
           assertWholeCents(category.pricedTotalCents, `Category "${category.name}" subtotal`);
@@ -258,14 +259,14 @@ function buildSpecifications(packet: Packet, preliminary: boolean): ProposalPape
           if (item.pricedTotalCents !== null) {
             assertWholeCents(item.pricedTotalCents, `Item "${item.name}" total`);
           }
-          const baseName = item.name.trim();
+          const baseName = trimAscii(item.name);
           const allowance = item.allowance === true;
           const displayName = allowance && !/\(Allowance\)$/i.test(baseName)
             ? `${baseName} (Allowance)`
             : baseName;
-          const spec = item.specification?.trim();
+          const spec = item.specification !== undefined ? trimAsciiBlock(item.specification) : undefined;
           return {
-            code: item.code.trim(),
+            code: trimAscii(item.code),
             name: displayName,
             ...(spec ? { specification: spec } : {}),
             allowance,
@@ -275,8 +276,8 @@ function buildSpecifications(packet: Packet, preliminary: boolean): ProposalPape
           };
         });
         return {
-          code: category.code.trim(),
-          name: category.name.trim(),
+          code: catCode,
+          name: catName,
           heading,
           subtotal: incomplete ? '' : formatMoney(category.pricedTotalCents!),
           pricedCents: incomplete ? null : category.pricedTotalCents,
@@ -290,17 +291,17 @@ function buildSpecifications(packet: Packet, preliminary: boolean): ProposalPape
     for (const line of packet.lines) {
       const cents = line.totalCents ?? line.chargeCents;
       assertWholeCents(cents, `Line "${line.name}" total`);
-      const categoryName = line.category.trim() || 'Scope';
+      const categoryName = trimAscii(line.category) || 'Scope';
       let bucket = byCategory.get(categoryName);
       if (!bucket) {
         bucket = { name: categoryName, totalCents: 0, items: [] };
         byCategory.set(categoryName, bucket);
       }
       bucket.totalCents += cents;
-      const spec = line.explanation?.trim();
+      const spec = line.explanation ? trimAsciiBlock(line.explanation) : undefined;
       bucket.items.push({
         code: '',
-        name: line.name.trim(),
+        name: trimAscii(line.name),
         ...(spec ? { specification: spec } : {}),
         allowance: false,
         amount: formatMoney(cents),
@@ -343,12 +344,12 @@ function buildSchedule(packet: Packet): ProposalScheduleModel | null {
           if (task.finish > maxFinish) maxFinish = task.finish;
         }
         return {
-          name: phase.name.trim(),
+          name: trimAscii(phase.name),
           dateRange: `${formatIsoMediumDate(minStart)} \u2013 ${formatIsoMediumDate(maxFinish)}`,
           tasks: phase.tasks.map((task) => ({
             status: task.status,
             statusLabel: statusLabels[task.status],
-            name: task.name.trim(),
+            name: trimAscii(task.name),
             start: formatIsoMediumDate(task.start),
             finish: formatIsoMediumDate(task.finish),
           })),
@@ -361,17 +362,17 @@ function buildSchedule(packet: Packet): ProposalScheduleModel | null {
   const templatePhases = template?.phases.filter((phase) => phase.tasks.length > 0) ?? [];
   if (template && templatePhases.length > 0) {
     const taskNames = new Map(
-      template.phases.flatMap((phase) => phase.tasks.map((task) => [task.taskId, task.name.trim()] as const)),
+      template.phases.flatMap((phase) => phase.tasks.map((task) => [task.taskId, trimAscii(task.name)] as const)),
     );
     return {
       kind: 'template',
-      templateName: template.name.trim(),
+      templateName: trimAscii(template.name),
       phases: templatePhases.map((phase) => ({
-        name: phase.name.trim(),
+        name: trimAscii(phase.name),
         tasks: phase.tasks.map((task) => {
           const predecessor = task.predecessorId ? (taskNames.get(task.predecessorId) ?? task.predecessorId) : '\u2014';
           return {
-            name: task.name.trim(),
+            name: trimAscii(task.name),
             duration: `${task.durationDays} ${task.durationDays === 1 ? 'day' : 'days'}`,
             startsAfter: predecessor,
           };
@@ -391,8 +392,8 @@ function buildAllowances(allowances: readonly PacketAllowance[] | undefined): Pr
         assertWholeCents(allowance.budgetCents, `Allowance "${allowance.name}" budget`);
       }
       return {
-        code: allowance.code.trim(),
-        name: allowance.name.trim(),
+        code: trimAscii(allowance.code),
+        name: trimAscii(allowance.name),
         amount: pending ? 'Price pending' : formatMoney(allowance.budgetCents!),
         budgetCents: pending ? null : allowance.budgetCents,
         pending,
@@ -405,7 +406,7 @@ function buildAllowances(allowances: readonly PacketAllowance[] | undefined): Pr
 function buildAmountRows(rows: readonly { text: string; costCents: number | null }[], label: string): ProposalAmountTextRow[] {
   return rows
     .map((row) => {
-      const text = row.text.trim();
+      const text = trimAsciiBlock(row.text);
       if (!text) return null;
       if (row.costCents !== null) assertWholeCents(row.costCents, `${label} "${text}"`);
       return {
@@ -425,7 +426,10 @@ function taxNoteFor(packet: Packet): string {
 function resolveLetterhead(input: ProposalPaperInput): BusinessLetterhead & { logo?: PaperLogo } {
   const source = input.business ?? input.packet.business;
   const projected: BusinessLetterhead = source
-    ? businessLetterhead(source)
+    ? {
+        ...businessLetterhead(source),
+        ...(source.website && trimAscii(source.website) ? { website: source.website } : {}),
+      }
     : { name: '', address: '', phone: '', email: '', website: '' };
   return input.logo ? { ...projected, logo: input.logo } : projected;
 }
@@ -446,23 +450,23 @@ export function proposalPaper(input: ProposalPaperInput): ProposalPaperDocument 
   }
 
   const letterhead = resolveLetterhead(input);
-  const projectName = input.projectName?.trim() || packet.siteLabel.trim() || packet.customerName.trim() || 'Proposal';
+  const projectName = trimAscii(input.projectName ?? '') || trimAscii(packet.siteLabel) || trimAscii(packet.customerName) || 'Proposal';
   const date = formatProposalDate(input.date);
   const preliminary = readiness.preliminary;
   const footerLeft = preliminary ? 'PRELIMINARY ESTIMATE' : 'Customer packet';
 
-  const overview = packet.overview?.trim() || null;
+  const overview = packet.overview ? trimAsciiBlock(packet.overview) || null : null;
   const specifications = buildSpecifications(packet, preliminary);
   const schedule = buildSchedule(packet);
   const allowances = buildAllowances(packet.allowances);
   const exclusions = buildAmountRows(packet.exclusions, 'Exclusion');
-  const customerFurnishedRows = (packet.customerFurnished ?? []).map((row) => row.text.trim()).filter(Boolean);
+  const customerFurnishedRows = (packet.customerFurnished ?? []).map((row) => trimAsciiBlock(row.text)).filter(Boolean);
   const customerFurnished = customerFurnishedRows.length
     ? { intro: CUSTOMER_FURNISHED_INTRO, rows: customerFurnishedRows }
     : null;
   const ownerSupplied = buildAmountRows(packet.ownerPaid, 'Owner-supplied item');
-  const ownerObligations = packet.ownerObligations.map((row) => row.text.trim()).filter(Boolean);
-  const plans = packet.plans.map((plan) => plan.name.trim()).filter(Boolean);
+  const ownerObligations = packet.ownerObligations.map((row) => trimAsciiBlock(row.text)).filter(Boolean);
+  const plans = packet.plans.map((plan) => trimAscii(plan.name)).filter(Boolean);
 
   const model: ProposalPaperModel = {
     projectName,
@@ -500,94 +504,26 @@ export function proposalPaper(input: ProposalPaperInput): ProposalPaperDocument 
   };
 }
 
-function measureText(value: string, size: number, face: 'plain' | 'bold' = 'plain'): number {
-  const table = helveticaAscii[face];
-  let units = 0;
-  for (const char of value) {
-    const extra = winAnsiExtraWidths[char];
-    if (extra !== undefined) {
-      units += extra;
-      continue;
-    }
-    const base = char.normalize('NFD')[0]!;
-    units += table[base.charCodeAt(0) - 32] ?? 1000;
-  }
-  return units * size / 1000;
-}
+type ProposalTextTools = ReturnType<typeof paperTextHelpers>;
 
-function fitSize(value: string, maxWidth: number, size: number, face: 'plain' | 'bold' = 'plain'): number {
-  const width = measureText(value, size, face);
-  return width <= maxWidth || width === 0 ? size : size * (maxWidth / width);
-}
-
-function wrapLines(value: string, maxWidth: number, size: number, face: 'plain' | 'bold' = 'plain'): string[] {
-  const lines: string[] = [];
-  const spaceWidth = measureText(' ', size, face);
-  for (const rawLine of value.split(/\r?\n/)) {
-    let current = '';
-    let currentWidth = 0;
-    let gap = 0;
-    for (const token of rawLine.split(/([^\S\r\n]+)/).filter(Boolean)) {
-      if (token.trim() === '') {
-        if (current) gap = spaceWidth;
-        continue;
-      }
-      const tokenWidth = measureText(token, size, face);
-      if (tokenWidth <= maxWidth) {
-        if (current && currentWidth + gap + tokenWidth > maxWidth) {
-          lines.push(current);
-          current = token;
-          currentWidth = tokenWidth;
-          gap = 0;
-        } else {
-          current += (gap ? ' ' : '') + token;
-          currentWidth += gap + tokenWidth;
-          gap = 0;
-        }
-      } else {
-        if (current) {
-          lines.push(current);
-          current = '';
-          currentWidth = 0;
-          gap = 0;
-        }
-        let piece = '';
-        for (const char of token) {
-          if (piece && measureText(piece + char, size, face) > maxWidth) {
-            lines.push(piece);
-            piece = '';
-          }
-          piece += char;
-        }
-        if (piece) {
-          current = piece;
-          currentWidth = measureText(piece, size, face);
-        }
-      }
-    }
-    lines.push(current);
-  }
-  return lines;
-}
-
-function textCmd(
-  value: string,
-  x: number,
-  y: number,
-  size: number,
-  face: 'plain' | 'bold' = 'plain',
-  ink: 'dark' | 'muted' = 'dark',
-  right = false,
-): Extract<PaperCommand, { kind: 'text' }> {
-  return { kind: 'text', value, x, y, size, face, ink, right, angle: 0 };
-}
-
-function buildHeader(paper: ProposalPaperDocument): { commands: PaperCommand[]; startY: number } {
+function buildHeader(
+  paper: ProposalPaperDocument,
+  tools: ProposalTextTools,
+): { commands: PaperCommand[]; startY: number } {
   const { name, address, phone, email, website, logo } = paper.letterhead;
   const { projectName, date } = paper.model;
+  const { checkRaw, fit, text, wrap } = tools;
   const leftMaxWidth = span * 0.56;
   const rightMaxWidth = span * 0.42;
   const commands: PaperCommand[] = [];
+
+  checkRaw(name, 'letterhead name');
+  checkRaw(address, 'letterhead address');
+  checkRaw(phone, 'letterhead phone');
+  checkRaw(website ?? '', 'letterhead website');
+  checkRaw(email, 'letterhead email');
+  checkRaw(projectName, 'project name');
+  checkRaw(date, 'proposal date');
 
   let leftY = 24;
   if (logo) {
@@ -596,41 +532,41 @@ function buildHeader(paper: ProposalPaperDocument): { commands: PaperCommand[]; 
     const h = logo.height * scale;
     commands.push({ kind: 'logo', logo, x: margin, y: leftY, width: w, height: h });
     leftY += h + 10;
-  } else if (name.trim()) {
-    const nameLines = wrapLines(name.trim(), leftMaxWidth, 14, 'bold');
+  } else if (trimAscii(name)) {
+    const nameLines = wrap(trimAscii(name), leftMaxWidth, 14, 'bold', 'letterhead name');
     for (const [index, line] of nameLines.entries()) {
-      commands.push(textCmd(line, margin, 38 + index * 16, 14, 'bold', 'dark'));
+      commands.push(text(line, margin, 38 + index * 16, 14, 'bold', 'dark'));
     }
     leftY = 38 + (nameLines.length - 1) * 16 + 14;
   } else {
     leftY = 58;
   }
 
-  const addressText = address.trim().replace(/\r?\n\s*/g, ', ');
+  const addressText = trimAsciiBlock(address).replace(/\r?\n[ \t]*/g, ', ');
   if (addressText) {
-    const addrLines = wrapLines(addressText, leftMaxWidth, 9, 'plain');
+    const addrLines = wrap(addressText, leftMaxWidth, 9, 'plain', 'letterhead address');
     for (const line of addrLines) {
-      commands.push(textCmd(line, margin, leftY, 9, 'plain', 'muted'));
+      commands.push(text(line, margin, leftY, 9, 'plain', 'muted'));
       leftY += 12;
     }
   }
-  const contact = [phone.trim(), website?.trim() ?? '', email.trim()].filter(Boolean).join(' \u00b7 ');
+  const contact = [trimAscii(phone), trimAscii(website ?? ''), trimAscii(email)].filter(Boolean).join(' \u00b7 ');
   if (contact) {
-    commands.push(textCmd(contact, margin, leftY, fitSize(contact, leftMaxWidth, 9, 'plain'), 'plain', 'muted'));
+    commands.push(text(contact, margin, leftY, fit(contact, leftMaxWidth, 9, 'plain', 'letterhead contact'), 'plain', 'muted'));
     leftY += 12;
   }
 
   // Right header: PROJECT eyebrow, bold project name, medium date (matching approved proposal.pdf).
-  commands.push(textCmd('PROJECT', rightEdge, 33, 8, 'bold', 'muted', true));
-  const projectLines = wrapLines(projectName, rightMaxWidth, 12, 'bold');
+  commands.push(text('PROJECT', rightEdge, 33, 8, 'bold', 'muted', true));
+  const projectLines = wrap(projectName, rightMaxWidth, 12, 'bold', 'project name');
   let rightY = 49;
   for (const [index, line] of projectLines.entries()) {
-    commands.push(textCmd(line, rightEdge, rightY + index * 14, fitSize(line, rightMaxWidth, 12, 'bold'), 'bold', 'dark', true));
+    commands.push(text(line, rightEdge, rightY + index * 14, fit(line, rightMaxWidth, 12, 'bold', 'project name'), 'bold', 'dark', true));
   }
   rightY += (projectLines.length - 1) * 14;
   if (date) {
     rightY += 14;
-    commands.push(textCmd(date, rightEdge, rightY, fitSize(date, rightMaxWidth, 9, 'plain'), 'plain', 'muted', true));
+    commands.push(text(date, rightEdge, rightY, fit(date, rightMaxWidth, 9, 'plain', 'proposal date'), 'plain', 'muted', true));
   }
 
   const ruleY = Math.max(95, leftY + 3, rightY + 12);
@@ -642,12 +578,17 @@ function buildHeader(paper: ProposalPaperDocument): { commands: PaperCommand[]; 
  * Lay out the Condensed proposal into fixed US Letter pages (`PaperCommand[][]`), matching the
  * approved Condensed page order, typography, keep-with-heading rules, and continuation headers.
  */
-export function frameProposalPaper(paper: ProposalPaperDocument): {
+export function frameProposalPaper(
+  paper: ProposalPaperDocument,
+  textMode?: PaperTextMode,
+): {
   width: number;
   height: number;
   pages: PaperCommand[][];
 } {
-  const header = buildHeader(paper);
+  const tools = paperTextHelpers(textMode);
+  const { check, checkRaw, fit, measure, position, text, wrap } = tools;
+  const header = buildHeader(paper, tools);
   const pages: PaperCommand[][] = [];
   let commands: PaperCommand[] = [];
   let y = header.startY;
@@ -655,7 +596,7 @@ export function frameProposalPaper(paper: ProposalPaperDocument): {
   let activeContinuationDrawer: (() => void) | null = null;
 
   function startPage(continuation: boolean) {
-    commands = [...header.commands];
+    commands = header.commands.map((command) => ({ ...command }));
     pages.push(commands);
     y = header.startY;
     if (continuation && activeSectionHeading) {
@@ -674,7 +615,7 @@ export function frameProposalPaper(paper: ProposalPaperDocument): {
 
   function drawSectionHeading(title: string, addTopGap: boolean) {
     if (addTopGap && y > header.startY) y += 12;
-    commands.push(textCmd(title, leftX, y + 12, fitSize(title, span - 10, 12, 'bold'), 'bold', 'dark'));
+    commands.push(text(title, leftX, y + 12, fit(title, span - 10, 12, 'bold', 'section heading'), 'bold', 'dark'));
     y += 22;
   }
 
@@ -687,25 +628,33 @@ export function frameProposalPaper(paper: ProposalPaperDocument): {
     activeSectionHeading = title;
   }
 
-  function drawBand(leftText: string, rightText = '') {
+  function drawBand(leftText: string, rightText = '', field = 'section band') {
     commands.push({ kind: 'fill', x: margin, y, width: span, height: bandHeight, ink: 'band' });
-    const rightWidth = rightText ? Math.min(180, measureText(rightText, 10, 'bold') + 8) : 0;
+    const rightWidth = rightText ? Math.min(180, measure(rightText, 10, 'bold', field) + 8) : 0;
     const leftWidth = span - 10 - rightWidth;
-    commands.push(textCmd(leftText, leftX, y + 12.5, fitSize(leftText, leftWidth, 10, 'bold'), 'bold', 'dark'));
+    commands.push(text(leftText, leftX, y + 12.5, fit(leftText, leftWidth, 10, 'bold', field), 'bold', 'dark'));
     if (rightText) {
-      commands.push(textCmd(rightText, rightTextX, y + 12.5, fitSize(rightText, 180, 10, 'bold'), 'bold', 'dark', true));
+      commands.push(text(rightText, rightTextX, y + 12.5, fit(rightText, 180, 10, 'bold', field), 'bold', 'dark', true));
     }
     y += bandHeight + 4;
   }
 
-  function drawWrappedParagraph(text: string, x: number, maxWidth: number, size = 10, face: 'plain' | 'bold' = 'plain') {
-    const paragraphs = text.split(/\r?\n\s*\r?\n/).filter((part) => part.trim().length > 0);
+  function drawWrappedParagraph(
+    value: string,
+    x: number,
+    maxWidth: number,
+    size = 10,
+    face: 'plain' | 'bold' = 'plain',
+    field = 'paragraph',
+  ) {
+    check(value, field);
+    const paragraphs = value.split(/\r?\n[ \t]*\r?\n/).filter((part) => trimAsciiBlock(part).length > 0);
     for (const [pIndex, paragraph] of paragraphs.entries()) {
       if (pIndex > 0 && y > header.startY) y += 6;
-      const lines = wrapLines(paragraph.trim(), maxWidth, size, face);
+      const lines = wrap(trimAsciiBlock(paragraph), maxWidth, size, face, field);
       for (const line of lines) {
         ensureSpace(bodyLeading);
-        commands.push(textCmd(line, x, y + 10, size, face, 'dark'));
+        commands.push(text(line, x, y + 10, size, face, 'dark'));
         y += bodyLeading;
       }
     }
@@ -717,9 +666,9 @@ export function frameProposalPaper(paper: ProposalPaperDocument): {
 
   // 1. OVERVIEW
   if (model.overview) {
-    const firstLines = wrapLines(model.overview, span - 10, 10, 'plain');
+    const firstLines = wrap(model.overview, span - 10, 10, 'plain', 'overview');
     beginSection('OVERVIEW', Math.min(2, firstLines.length) * bodyLeading);
-    drawWrappedParagraph(model.overview, leftX, span - 10);
+    drawWrappedParagraph(model.overview, leftX, span - 10, 10, 'plain', 'overview');
   }
 
   // 2. SPECIFICATIONS
@@ -730,14 +679,14 @@ export function frameProposalPaper(paper: ProposalPaperDocument): {
       (notes.length ? bodyLeading + 4 : categories.length ? bandHeight + 4 + 20 : bodyLeading);
     beginSection('SPECIFICATIONS', minSpecStart);
     if (preliminaryBand) {
-      drawBand(preliminaryBand);
+      drawBand(preliminaryBand, '', 'preliminary banner');
     }
     for (const note of notes) {
-      const lines = wrapLines(`\u2022 ${note}`, span - 10, 10, 'plain');
+      const lines = wrap(`\u2022 ${note}`, span - 10, 10, 'plain', 'specification note');
       ensureSpace(Math.min(2, lines.length) * bodyLeading + 4);
       for (const line of lines) {
         ensureSpace(bodyLeading);
-        commands.push(textCmd(line, leftX, y + 10, 10, 'plain', 'dark'));
+        commands.push(text(line, leftX, y + 10, 10, 'plain', 'dark'));
         y += bodyLeading;
       }
       y += 4;
@@ -749,17 +698,23 @@ export function frameProposalPaper(paper: ProposalPaperDocument): {
 
     for (const category of categories) {
       const firstItem = category.items[0];
-      const firstItemHeadingLines = firstItem ? wrapLines(firstItem.name, itemNameWidth, 10, 'bold') : [];
-      const firstItemSpecLines = firstItem?.specification ? wrapLines(firstItem.specification, specBodyWidth, 10, 'plain') : [];
+      const firstItemHeadingLines = firstItem
+        ? wrap(firstItem.name, itemNameWidth, 10, 'bold', 'specification item name')
+        : [];
+      const firstItemSpecLines = firstItem?.specification
+        ? wrap(firstItem.specification, specBodyWidth, 10, 'plain', 'specification item description')
+        : [];
       const firstItemMinHeight = firstItem
         ? firstItemHeadingLines.length * bodyLeading + 4 + Math.min(2, firstItemSpecLines.length) * bodyLeading
         : 0;
       ensureSpace(bandHeight + 4 + firstItemMinHeight);
-      drawBand(category.heading, category.subtotal);
+      drawBand(category.heading, category.subtotal, 'specification category heading');
 
       for (const item of category.items) {
-        const headingLines = wrapLines(item.name, itemNameWidth, 10, 'bold');
-        const specLines = item.specification ? wrapLines(item.specification, specBodyWidth, 10, 'plain') : [];
+        const headingLines = wrap(item.name, itemNameWidth, 10, 'bold', 'specification item name');
+        const specLines = item.specification
+          ? wrap(item.specification, specBodyWidth, 10, 'plain', 'specification item description')
+          : [];
         // Keep the item heading together with its first specification lines (never orphan heading).
         const keepSpecLines = Math.min(specLines.length, 2);
         const minItemHeight =
@@ -769,18 +724,18 @@ export function frameProposalPaper(paper: ProposalPaperDocument): {
         ensureSpace(minItemHeight);
 
         if (item.code) {
-          commands.push(textCmd(item.code, leftX, y + 10, fitSize(item.code, itemNameX - leftX - 6, 10, 'bold'), 'bold', 'dark'));
+          commands.push(text(item.code, leftX, y + 10, fit(item.code, itemNameX - leftX - 6, 10, 'bold', 'specification item code'), 'bold', 'dark'));
         }
         for (const [lineIndex, line] of headingLines.entries()) {
-          commands.push(textCmd(line, itemNameX, y + 10 + lineIndex * bodyLeading, 10, 'bold', 'dark'));
+          commands.push(text(line, itemNameX, y + 10 + lineIndex * bodyLeading, 10, 'bold', 'dark'));
         }
-        commands.push(textCmd(item.amount, rightTextX, y + 10, fitSize(item.amount, amountReserved - 4, 10, 'plain'), 'plain', 'dark', true));
+        commands.push(text(item.amount, rightTextX, y + 10, fit(item.amount, amountReserved - 4, 10, 'plain', 'specification item amount'), 'plain', 'dark', true));
         y += headingLines.length * bodyLeading + 4;
 
         if (specLines.length) {
           for (const line of specLines) {
             ensureSpace(bodyLeading);
-            commands.push(textCmd(line, itemNameX, y + 10, 10, 'plain', 'dark'));
+            commands.push(text(line, itemNameX, y + 10, 10, 'plain', 'dark'));
             y += bodyLeading;
           }
           y += 4;
@@ -793,12 +748,12 @@ export function frameProposalPaper(paper: ProposalPaperDocument): {
 
   // 3. CONTRACT TOTAL / PRELIMINARY TOTAL
   {
-    const taxLines = wrapLines(model.total.taxNote, span - 10, 10, 'plain');
+    const taxLines = wrap(model.total.taxNote, span - 10, 10, 'plain', 'tax note');
     const totalBlockHeight = bandHeight + 4 + taxLines.length * bodyLeading + 6;
     beginSection(model.total.heading, totalBlockHeight);
-    drawBand(model.total.label, model.total.amount);
+    drawBand(model.total.label, model.total.amount, 'contract total');
     for (const line of taxLines) {
-      commands.push(textCmd(line, leftX, y + 10, 10, 'plain', 'dark'));
+      commands.push(text(line, leftX, y + 10, 10, 'plain', 'dark'));
       y += bodyLeading;
     }
     y += 6;
@@ -810,10 +765,10 @@ export function frameProposalPaper(paper: ProposalPaperDocument): {
       const drawDatedColumns = () => {
         commands.push(
           { kind: 'fill', x: margin, y, width: span, height: bandHeight, ink: 'band' },
-          textCmd('Status', leftX, y + 12.5, 10, 'bold', 'dark'),
-          textCmd('Task', scheduleTaskX, y + 12.5, 10, 'bold', 'dark'),
-          textCmd('Start', scheduleStartX, y + 12.5, 10, 'bold', 'dark'),
-          textCmd('Finish', scheduleFinishX, y + 12.5, 10, 'bold', 'dark'),
+          text('Status', leftX, y + 12.5, 10, 'bold', 'dark'),
+          text('Task', scheduleTaskX, y + 12.5, 10, 'bold', 'dark'),
+          text('Start', scheduleStartX, y + 12.5, 10, 'bold', 'dark'),
+          text('Finish', scheduleFinishX, y + 12.5, 10, 'bold', 'dark'),
         );
         y += bandHeight + 3;
       };
@@ -823,30 +778,30 @@ export function frameProposalPaper(paper: ProposalPaperDocument): {
       activeContinuationDrawer = drawDatedColumns;
 
       const taskMaxWidth = scheduleStartX - scheduleTaskX - 8;
-      const disclaimerLines = wrapLines(model.schedule.disclaimer, span - 10, 10, 'plain');
+      const disclaimerLines = wrap(model.schedule.disclaimer, span - 10, 10, 'plain', 'schedule disclaimer');
       const disclaimerHeight = disclaimerLines.length * bodyLeading + 6;
       for (const [phaseIndex, phase] of model.schedule.phases.entries()) {
         const isLastPhase = phaseIndex === model.schedule.phases.length - 1;
         const firstTask = phase.tasks[0];
-        const firstTaskLines = firstTask ? wrapLines(firstTask.name, taskMaxWidth, 10, 'plain') : [];
+        const firstTaskLines = firstTask ? wrap(firstTask.name, taskMaxWidth, 10, 'plain', 'schedule task name') : [];
         const firstNeedsDisclaimer = isLastPhase && phase.tasks.length === 1 ? disclaimerHeight : 0;
         ensureSpace(bandHeight + 4 + Math.max(1, firstTaskLines.length) * bodyLeading + 6 + firstNeedsDisclaimer);
-        drawBand(phase.name, phase.dateRange);
+        drawBand(phase.name, phase.dateRange, 'schedule phase heading');
 
         for (const [taskIndex, task] of phase.tasks.entries()) {
           const isFinalTask = isLastPhase && taskIndex === phase.tasks.length - 1;
-          const taskLines = wrapLines(task.name, taskMaxWidth, 10, 'plain');
+          const taskLines = wrap(task.name, taskMaxWidth, 10, 'plain', 'schedule task name');
           const rowHeight = Math.max(1, taskLines.length) * bodyLeading + 6;
           ensureSpace(rowHeight + (isFinalTask ? disclaimerHeight : 0));
           const statusFace = task.status === 'done' ? 'bold' : 'plain';
           const statusInk = task.status === 'done' ? 'dark' : 'muted';
           commands.push(
-            textCmd(task.statusLabel, leftX, y + 10, fitSize(task.statusLabel, scheduleTaskX - leftX - 4, 10, statusFace), statusFace, statusInk),
-            textCmd(task.start, scheduleStartX, y + 10, fitSize(task.start, scheduleFinishX - scheduleStartX - 6, 10, 'plain'), 'plain', 'dark'),
-            textCmd(task.finish, scheduleFinishX, y + 10, fitSize(task.finish, rightTextX - scheduleFinishX, 10, 'plain'), 'plain', 'dark'),
+            text(task.statusLabel, leftX, y + 10, fit(task.statusLabel, scheduleTaskX - leftX - 4, 10, statusFace, 'schedule task status'), statusFace, statusInk),
+            text(task.start, scheduleStartX, y + 10, fit(task.start, scheduleFinishX - scheduleStartX - 6, 10, 'plain', 'schedule task start'), 'plain', 'dark'),
+            text(task.finish, scheduleFinishX, y + 10, fit(task.finish, rightTextX - scheduleFinishX, 10, 'plain', 'schedule task finish'), 'plain', 'dark'),
           );
           for (const [lineIndex, line] of taskLines.entries()) {
-            commands.push(textCmd(line, scheduleTaskX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
+            commands.push(text(line, scheduleTaskX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
           }
           y += rowHeight;
         }
@@ -854,17 +809,18 @@ export function frameProposalPaper(paper: ProposalPaperDocument): {
       activeContinuationDrawer = null;
       ensureSpace(disclaimerHeight);
       for (const line of disclaimerLines) {
-        commands.push(textCmd(line, leftX, y + 10, 10, 'plain', 'dark'));
+        commands.push(text(line, leftX, y + 10, 10, 'plain', 'dark'));
         y += bodyLeading;
       }
       y += 6;
     } else {
+      checkRaw(model.schedule.templateName, 'schedule template name');
       const drawTemplateColumns = () => {
         commands.push(
           { kind: 'fill', x: margin, y, width: span, height: bandHeight, ink: 'band' },
-          textCmd('Task', leftX, y + 12.5, 10, 'bold', 'dark'),
-          textCmd('Duration', templateDurationRightX, y + 12.5, 10, 'bold', 'dark', true),
-          textCmd('Starts after', templateAfterX, y + 12.5, 10, 'bold', 'dark'),
+          text('Task', leftX, y + 12.5, 10, 'bold', 'dark'),
+          text('Duration', templateDurationRightX, y + 12.5, 10, 'bold', 'dark', true),
+          text('Starts after', templateAfterX, y + 12.5, 10, 'bold', 'dark'),
         );
         y += bandHeight + 3;
       };
@@ -878,24 +834,24 @@ export function frameProposalPaper(paper: ProposalPaperDocument): {
         const firstTask = phase.tasks[0];
         const firstLines = firstTask
           ? Math.max(
-              wrapLines(firstTask.name, taskMaxWidth, 10, 'plain').length,
-              wrapLines(firstTask.startsAfter, afterMaxWidth, 10, 'plain').length,
+              wrap(firstTask.name, taskMaxWidth, 10, 'plain', 'schedule task name').length,
+              wrap(firstTask.startsAfter, afterMaxWidth, 10, 'plain', 'schedule task predecessor').length,
             )
           : 1;
         ensureSpace(bandHeight + 4 + firstLines * bodyLeading + 6);
-        drawBand(phase.name);
+        drawBand(phase.name, '', 'schedule phase heading');
 
         for (const task of phase.tasks) {
-          const taskLines = wrapLines(task.name, taskMaxWidth, 10, 'plain');
-          const afterLines = wrapLines(task.startsAfter, afterMaxWidth, 10, 'plain');
+          const taskLines = wrap(task.name, taskMaxWidth, 10, 'plain', 'schedule task name');
+          const afterLines = wrap(task.startsAfter, afterMaxWidth, 10, 'plain', 'schedule task predecessor');
           const rowHeight = Math.max(taskLines.length, afterLines.length) * bodyLeading + 6;
           ensureSpace(rowHeight);
           for (const [lineIndex, line] of taskLines.entries()) {
-            commands.push(textCmd(line, leftX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
+            commands.push(text(line, leftX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
           }
-          commands.push(textCmd(task.duration, templateDurationRightX, y + 10, 10, 'plain', 'dark', true));
+          commands.push(text(task.duration, templateDurationRightX, y + 10, 10, 'plain', 'dark', true));
           for (const [lineIndex, line] of afterLines.entries()) {
-            commands.push(textCmd(line, templateAfterX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
+            commands.push(text(line, templateAfterX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
           }
           y += rowHeight;
         }
@@ -909,25 +865,25 @@ export function frameProposalPaper(paper: ProposalPaperDocument): {
   if (model.allowances) {
     const amountReserved = 96;
     const nameWidth = rightTextX - itemNameX - amountReserved;
-    const firstAllowanceLines = wrapLines(model.allowances.rows[0]!.name, nameWidth, 10, 'plain');
+    const firstAllowanceLines = wrap(model.allowances.rows[0]!.name, nameWidth, 10, 'plain', 'allowance name');
     beginSection('ALLOWANCES', firstAllowanceLines.length * bodyLeading + 6);
     for (const row of model.allowances.rows) {
-      const nameLines = wrapLines(row.name, nameWidth, 10, 'plain');
+      const nameLines = wrap(row.name, nameWidth, 10, 'plain', 'allowance name');
       const rowHeight = nameLines.length * bodyLeading + 6;
       ensureSpace(rowHeight);
       if (row.code) {
-        commands.push(textCmd(row.code, leftX, y + 10, fitSize(row.code, itemNameX - leftX - 6, 10, 'bold'), 'bold', 'dark'));
+        commands.push(text(row.code, leftX, y + 10, fit(row.code, itemNameX - leftX - 6, 10, 'bold', 'allowance code'), 'bold', 'dark'));
       }
       for (const [lineIndex, line] of nameLines.entries()) {
-        commands.push(textCmd(line, itemNameX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
+        commands.push(text(line, itemNameX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
       }
-      commands.push(textCmd(row.amount, rightTextX, y + 10, fitSize(row.amount, amountReserved - 4, 10, 'plain'), 'plain', 'dark', true));
+      commands.push(text(row.amount, rightTextX, y + 10, fit(row.amount, amountReserved - 4, 10, 'plain', 'allowance amount'), 'plain', 'dark', true));
       y += rowHeight;
     }
-    const noteLines = wrapLines(model.allowances.note, span - 10, 10, 'plain');
+    const noteLines = wrap(model.allowances.note, span - 10, 10, 'plain', 'allowance note');
     ensureSpace(noteLines.length * bodyLeading + 6);
     for (const line of noteLines) {
-      commands.push(textCmd(line, leftX, y + 10, 10, 'plain', 'dark'));
+      commands.push(text(line, leftX, y + 10, 10, 'plain', 'dark'));
       y += bodyLeading;
     }
     y += 6;
@@ -937,15 +893,15 @@ export function frameProposalPaper(paper: ProposalPaperDocument): {
   if (model.exclusions.length > 0) {
     beginSection('EXCLUSIONS', bodyLeading + 6);
     for (const row of model.exclusions) {
-      const amountReserved = row.amount !== null ? Math.max(82, measureText(row.amount, 10, 'plain') + 12) : 0;
-      const lines = wrapLines(`\u2022 ${row.text}`, span - 10 - amountReserved, 10, 'plain');
+      const amountReserved = row.amount !== null ? Math.max(82, measure(row.amount, 10, 'plain', 'exclusion amount') + 12) : 0;
+      const lines = wrap(`\u2022 ${row.text}`, span - 10 - amountReserved, 10, 'plain', 'exclusion');
       const rowHeight = lines.length * bodyLeading + 6;
       ensureSpace(rowHeight);
       for (const [lineIndex, line] of lines.entries()) {
-        commands.push(textCmd(line, leftX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
+        commands.push(text(line, leftX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
       }
       if (row.amount !== null) {
-        commands.push(textCmd(row.amount, rightTextX, y + 10, fitSize(row.amount, amountReserved - 4, 10, 'plain'), 'plain', 'dark', true));
+        commands.push(text(row.amount, rightTextX, y + 10, fit(row.amount, amountReserved - 4, 10, 'plain', 'exclusion amount'), 'plain', 'dark', true));
       }
       y += rowHeight;
     }
@@ -953,21 +909,21 @@ export function frameProposalPaper(paper: ProposalPaperDocument): {
 
   // 7. Customer to furnish
   if (model.customerFurnished) {
-    const introLines = wrapLines(model.customerFurnished.intro, span - 10, 10, 'plain');
-    const firstRowLines = wrapLines(model.customerFurnished.rows[0]!, span - 10, 10, 'plain');
+    const introLines = wrap(model.customerFurnished.intro, span - 10, 10, 'plain', 'customer-furnished intro');
+    const firstRowLines = wrap(model.customerFurnished.rows[0]!, span - 10, 10, 'plain', 'customer-furnished item');
     beginSection('Customer to furnish', introLines.length * bodyLeading + 6 + firstRowLines.length * bodyLeading + 6);
     for (const line of introLines) {
       ensureSpace(bodyLeading);
-      commands.push(textCmd(line, leftX, y + 10, 10, 'plain', 'dark'));
+      commands.push(text(line, leftX, y + 10, 10, 'plain', 'dark'));
       y += bodyLeading;
     }
     y += 6;
-    for (const text of model.customerFurnished.rows) {
-      const lines = wrapLines(text, span - 10, 10, 'plain');
+    for (const itemText of model.customerFurnished.rows) {
+      const lines = wrap(itemText, span - 10, 10, 'plain', 'customer-furnished item');
       const rowHeight = lines.length * bodyLeading + 6;
       ensureSpace(rowHeight);
       for (const [lineIndex, line] of lines.entries()) {
-        commands.push(textCmd(line, leftX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
+        commands.push(text(line, leftX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
       }
       y += rowHeight;
     }
@@ -977,15 +933,15 @@ export function frameProposalPaper(paper: ProposalPaperDocument): {
   if (model.ownerSupplied.length > 0) {
     beginSection('Owner-supplied (not in contract)', bodyLeading + 6);
     for (const row of model.ownerSupplied) {
-      const amountReserved = row.amount !== null ? Math.max(82, measureText(row.amount, 10, 'plain') + 12) : 0;
-      const lines = wrapLines(row.text, span - 10 - amountReserved, 10, 'plain');
+      const amountReserved = row.amount !== null ? Math.max(82, measure(row.amount, 10, 'plain', 'owner-supplied amount') + 12) : 0;
+      const lines = wrap(row.text, span - 10 - amountReserved, 10, 'plain', 'owner-supplied item');
       const rowHeight = lines.length * bodyLeading + 6;
       ensureSpace(rowHeight);
       for (const [lineIndex, line] of lines.entries()) {
-        commands.push(textCmd(line, leftX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
+        commands.push(text(line, leftX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
       }
       if (row.amount !== null) {
-        commands.push(textCmd(row.amount, rightTextX, y + 10, fitSize(row.amount, amountReserved - 4, 10, 'plain'), 'plain', 'dark', true));
+        commands.push(text(row.amount, rightTextX, y + 10, fit(row.amount, amountReserved - 4, 10, 'plain', 'owner-supplied amount'), 'plain', 'dark', true));
       }
       y += rowHeight;
     }
@@ -994,12 +950,12 @@ export function frameProposalPaper(paper: ProposalPaperDocument): {
   // 9. Owner obligations
   if (model.ownerObligations.length > 0) {
     beginSection('Owner obligations', bodyLeading + 6);
-    for (const text of model.ownerObligations) {
-      const lines = wrapLines(`\u2022 ${text}`, span - 10, 10, 'plain');
+    for (const obligation of model.ownerObligations) {
+      const lines = wrap(`\u2022 ${obligation}`, span - 10, 10, 'plain', 'owner obligation');
       const rowHeight = lines.length * bodyLeading + 6;
       ensureSpace(rowHeight);
       for (const [lineIndex, line] of lines.entries()) {
-        commands.push(textCmd(line, leftX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
+        commands.push(text(line, leftX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
       }
       y += rowHeight;
     }
@@ -1009,11 +965,11 @@ export function frameProposalPaper(paper: ProposalPaperDocument): {
   if (model.plans.length > 0) {
     beginSection('Plans', bodyLeading + 6);
     for (const name of model.plans) {
-      const lines = wrapLines(`\u2022 ${name}`, span - 10, 10, 'plain');
+      const lines = wrap(`\u2022 ${name}`, span - 10, 10, 'plain', 'plan name');
       const rowHeight = lines.length * bodyLeading + 6;
       ensureSpace(rowHeight);
       for (const [lineIndex, line] of lines.entries()) {
-        commands.push(textCmd(line, leftX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
+        commands.push(text(line, leftX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
       }
       y += rowHeight;
     }
@@ -1023,11 +979,12 @@ export function frameProposalPaper(paper: ProposalPaperDocument): {
   for (const [index, pageCommands] of pages.entries()) {
     pageCommands.push(
       { kind: 'rule', x: margin, y: footerRuleY, width: span, ink: 'rule', weight: 0.6 },
-      textCmd(model.footerLeft, margin, footerTextY, 9, 'plain', 'muted'),
-      textCmd(`Page ${index + 1} of ${pages.length}`, rightEdge, footerTextY, 9, 'plain', 'muted', true),
+      text(model.footerLeft, margin, footerTextY, 9, 'plain', 'muted'),
+      text(`Page ${index + 1} of ${pages.length}`, rightEdge, footerTextY, 9, 'plain', 'muted', true),
     );
   }
 
+  position(pages);
   return { width: pageWidth, height: pageHeight, pages };
 }
 
@@ -1037,8 +994,19 @@ export function renderProposalPaper(
   paper: ProposalPaperDocument,
   identity: PaperIdentity,
   font: Uint8Array,
+  options?: {
+    textMode?: PaperTextMode;
+    readFallbackFont?: (font: PaperFallbackFont) => Uint8Array;
+  },
 ): Uint8Array {
-  return renderPaperFrame(Engine, frameProposalPaper(paper), identity, font, paper.letterhead.logo);
+  const framed = frameProposalPaper(paper, options?.textMode);
+  const neededFaces = paperFallbackFaces(framed.pages);
+  if (neededFaces.length > 0 && !options?.readFallbackFont) {
+    throw new Error(
+      `The proposal requires fallback font(s) (${neededFaces.join(', ')}) for non-WinAnsi text; pass readFallbackFont.`,
+    );
+  }
+  return renderPaperFrame(Engine, framed, identity, font, paper.letterhead.logo, options?.readFallbackFont);
 }
 
 /** Deterministic PDF identity derived from the immutable proposal document content. */
