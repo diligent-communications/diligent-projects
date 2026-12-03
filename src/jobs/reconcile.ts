@@ -1,3 +1,5 @@
+import type { EstimateDraft } from '../estimate/model.ts';
+import { withSavedCustomerFurnished, type ProposalRow } from '../estimate/proposal.ts';
 import { mergeDocumentSync } from './record-save.ts';
 import { adoptTabRecord, documentFlagsForSnapshot, sameJobSnapshot, tabNoticeFor, withLocalSnapshot, type JobSnapshot, type LocalRecord } from './revision.ts';
 
@@ -141,6 +143,51 @@ export function restoresOmittedSavedText(cached: LocalRecord, saved: JobSnapshot
   }
   // Compare the rest of the snapshot too. An equal revision is only safe to adopt for these omissions.
   return restoresText && sameJobSnapshot({ ...cached.snapshot, draft }, saved);
+}
+
+/**
+ * A synced copy whose proposal has no Customer to furnish list may have been acknowledged by an older bundle, while the
+ * API kept saved rows at that revision. The list is unknown until the saved rows are read.
+ */
+export function customerFurnishedUnknown(record: LocalRecord): boolean {
+  const proposal = record.snapshot.draft?.proposal;
+  return record.baseRevision != null && proposal != null && !Object.hasOwn(proposal, 'customerFurnished');
+}
+
+export type SavedCustomerFurnished = { revision: number; rows: ProposalRow[] };
+
+export const customerFurnishedUnreadText = 'The saved Customer to furnish list could not be read, so nothing changed. Your text is kept. Try again when the local API is reachable.';
+export const customerFurnishedMovedText = 'This copy is not on the latest saved revision, so nothing changed. Your text is kept. Try again once it has saved or refreshed.';
+
+/**
+ * Apply a Customer to furnish edit. A known list is edited at once. An unknown list is first read from the API, and the
+ * edit is applied on top of the rows saved at this copy's revision, so it never replaces rows it has not seen. When the
+ * rows cannot be read, or the copy moved to another revision meanwhile, nothing changes and the refusal is returned.
+ */
+export async function editCustomerFurnished(
+  latest: () => LocalRecord | null,
+  readSaved: () => Promise<SavedCustomerFurnished | 'unavailable'>,
+  edit: (draft: EstimateDraft) => EstimateDraft,
+  apply: (draft: EstimateDraft) => void | Promise<void>,
+): Promise<string | null> {
+  const before = latest();
+  if (!before?.snapshot.draft) return customerFurnishedMovedText;
+  if (!customerFurnishedUnknown(before)) {
+    await apply(edit(before.snapshot.draft));
+    return null;
+  }
+  const saved = await readSaved();
+  const current = latest();
+  if (!current?.snapshot.draft) return customerFurnishedMovedText;
+  // A refresh may have read the saved rows back while the API was read.
+  if (!customerFurnishedUnknown(current)) {
+    await apply(edit(current.snapshot.draft));
+    return null;
+  }
+  if (saved === 'unavailable') return customerFurnishedUnreadText;
+  if (saved.revision !== current.baseRevision) return customerFurnishedMovedText;
+  await apply(edit(withSavedCustomerFurnished(current.snapshot.draft, saved.rows)));
+  return null;
 }
 
 /**

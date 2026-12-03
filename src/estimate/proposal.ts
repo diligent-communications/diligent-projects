@@ -44,15 +44,26 @@ export class ProposalInputError extends Error {
   }
 }
 
+/** A new proposal starts with every list known, so its Customer to furnish list is a known empty list. */
 export function proposalContent(draft: EstimateDraft): EstimateProposal {
   return draft.proposal ?? {
     specifications: [],
     ownerPaid: [],
     exclusions: [],
+    customerFurnished: [],
     ownerObligations: [],
     scheduleTemplateId: null,
     planDocumentIds: [],
   };
+}
+
+/**
+ * Fill an absent Customer to furnish list with the rows saved at the same revision. A list the draft already has is
+ * kept as it is, so an edit or a deliberate clear is never replaced by the saved rows.
+ */
+export function withSavedCustomerFurnished(draft: EstimateDraft, rows: readonly ProposalRow[]): EstimateDraft {
+  if (!draft.proposal || Object.hasOwn(draft.proposal, 'customerFurnished')) return draft;
+  return { ...draft, proposal: { ...draft.proposal, customerFurnished: rows.map(({ id, text }) => ({ id, text })) } };
 }
 
 /** The saved rows of one list; a list missing from an older proposal reads as empty. */

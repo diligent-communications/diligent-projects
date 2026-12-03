@@ -2,7 +2,7 @@ import { removeProposalPlan } from '../estimate/proposal.ts';
 import { deleteFile as deleteStoredFile, loadFile as loadStoredFile, loadRecord as loadStoredRecord, saveFile as saveStoredFile, saveRecord as saveStoredRecord } from './browser-store.ts';
 import { nonFiniteNumberPath } from './limits.ts';
 import { type SavePurpose } from './record-save.ts';
-import { restoresOmittedSavedText } from './reconcile.ts';
+import { restoresOmittedSavedText, type SavedCustomerFurnished } from './reconcile.ts';
 import type { JobStorage } from './memory-store.ts';
 import {
   adoptOwnCreate,
@@ -412,6 +412,13 @@ async function readServerJob(jobId: string): Promise<{ revision: number; snapsho
   } catch {
     return 'rejected';
   }
+}
+
+/** The Customer to furnish rows saved on the API's latest revision, read without changing this browser's copy. */
+export async function readSavedCustomerFurnished(jobId: string): Promise<SavedCustomerFurnished | 'unavailable'> {
+  const server = await readServerJob(jobId);
+  if (typeof server === 'string') return 'unavailable';
+  return { revision: server.revision, rows: server.snapshot.draft?.proposal?.customerFurnished ?? [] };
 }
 
 /** Open an API-only job as a synced browser copy, without replacing another tab's record if it just opened the job. */

@@ -171,6 +171,7 @@ export function EstimateScreen({
   pending,
   onPendingChange,
   documents,
+  onCustomerFurnishedEdit,
 }: {
   draft: EstimateDraft;
   amountLocked?: boolean;
@@ -180,6 +181,11 @@ export function EstimateScreen({
   pending: PendingEstimateEdits;
   onPendingChange: (recipe: (pending: PendingEstimateEdits) => PendingEstimateEdits) => void;
   documents: readonly JobDocument[];
+  /**
+   * Applies a Customer to furnish edit over the rows saved at this copy's revision, reading them first when this copy
+   * does not have them. Resolves to a refusal message when nothing changed.
+   */
+  onCustomerFurnishedEdit?: (recipe: (draft: EstimateDraft) => EstimateDraft) => Promise<string | null>;
 }) {
   const narrow = useNarrowScreen();
   // The line whose row has focus (a wide screen's pane follows it), and on a phone the line opened by a tap.
@@ -721,15 +727,29 @@ export function EstimateScreen({
     setProposalFields((fields) => ({ ...fields, [key]: field }));
   }
 
+  function proposalSaveError(error: unknown) {
+    return error instanceof ProposalInputError ? error.message
+      : error instanceof EstimateInputError ? 'Enter an amount with up to two decimals.' : 'The proposal row could not be saved.';
+  }
+
   function saveProposal(row: Extract<ProposalSheetRow, { kind: 'proposal-add' | 'proposal-row' }>, field: ProposalField) {
     if (amountLocked) return;
+    const id = row.kind === 'proposal-row' ? row.row.id : crypto.randomUUID();
+    const recipe = (current: EstimateDraft) => editProposalRow(current, amountLocked, { kind: 'put', list: row.list, id, field });
+    if (row.list === 'customer_furnished' && onCustomerFurnishedEdit) {
+      // The typed text stays in the field until the edit is in the draft; a refusal keeps it with the reason.
+      onCustomerFurnishedEdit(recipe).then(
+        (problem) => problem ? setProposalField(row.key, { ...field, error: problem })
+          : setProposalFields((fields) => fields[row.key] === field || !fields[row.key] ? withoutPendingLines(fields, [row.key]) : fields),
+        (error: unknown) => setProposalField(row.key, { ...field, error: proposalSaveError(error) }),
+      );
+      return;
+    }
     try {
-      const id = row.kind === 'proposal-row' ? row.row.id : crypto.randomUUID();
-      onChange((current) => editProposalRow(current, amountLocked, { kind: 'put', list: row.list, id, field }));
+      onChange(recipe);
       revertProposal(row.key);
     } catch (error) {
-      setProposalField(row.key, { ...field, error: error instanceof ProposalInputError ? error.message
-        : error instanceof EstimateInputError ? 'Enter an amount with up to two decimals.' : 'The proposal row could not be saved.' });
+      setProposalField(row.key, { ...field, error: proposalSaveError(error) });
     }
   }
 

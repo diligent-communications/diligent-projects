@@ -461,7 +461,7 @@ test('app snapshot writes keep Customer to furnish rows an older client leaves o
   assert.deepEqual(furnished(), [rows[0]]);
 }));
 
-test('a pre-tax estimate normalizes on read and saves tax fields only on the next revision',() => withStore((store) => {
+test('a pre-tax estimate normalizes on read and saves tax fields only on the next revision', () => withStore((store) => {
   const { snapshot } = JSON.parse(readFileSync(new URL('../checks/fixtures/estimate-before-tax.json', import.meta.url), 'utf8')) as { snapshot: JobSnapshot };
   const { jobId } = snapshot;
   store.createJob(jobId, snapshot);

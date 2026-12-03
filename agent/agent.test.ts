@@ -19,13 +19,14 @@ import { trailingRequestId } from './mcp-stdio.ts';
 import { createJobStore } from '../server/job-store.ts';
 import { handleApi } from '../server/local-api.ts';
 import { estimateOperations, operations, type OperationAnswer } from '../server/operations.ts';
-import { deriveDraft, readEstimateDraft, setQuantity, type EstimateTemplate } from '../src/estimate/model.ts';
+import { deriveDraft, readEstimateDraft, setQuantity, type EstimateDraft, type EstimateTemplate } from '../src/estimate/model.ts';
 import { putProposalRow, removeProposalRow, setProposalPlans } from '../src/estimate/proposal.ts';
+import { editProposalRow } from '../src/ui/estimate-sheet.ts';
 import { readJobs } from '../src/jobs/list.ts';
 import { createMemoryStore } from '../src/jobs/memory-store.ts';
-import { recordAfterApiRefresh, recordForOpenJob } from '../src/jobs/reconcile.ts';
+import { customerFurnishedMovedText, customerFurnishedUnknown, customerFurnishedUnreadText, editCustomerFurnished, recordAfterApiRefresh, recordForOpenJob } from '../src/jobs/reconcile.ts';
 import { keepBrowserCopy, keepTabCopy, saveStatusText, useOtherCopy, useOtherTab, withLocalSnapshot, type Actor, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
-import { flushJob, persistRecord, refreshFromApi, removeSavedDocument, resetSyncForTests, useJobStorage } from '../src/jobs/sync.ts';
+import { flushJob, persistRecord, readSavedCustomerFurnished, refreshFromApi, removeSavedDocument, resetSyncForTests, useJobStorage } from '../src/jobs/sync.ts';
 import { fetchPreviewPin } from '../src/ui/preview-pin.ts';
 import { readPreviewPacket } from '../src/ui/preview-read.ts';
 
@@ -266,6 +267,7 @@ async function syntheticProposal(call: Call, api: string, jobId: string, used: S
       { id: 'landscape', text: 'Landscaping', costCents: null },
       { id: 'guards', text: 'Gutter guards', costCents: 15000 },
     ],
+    customerFurnished: [],
     ownerObligations: [{ id: 'access', text: 'Provide site access.' }],
     scheduleTemplateId: 'house-build-starter',
     planDocumentIds: [documentId],
@@ -783,6 +785,120 @@ test('an upgraded browser copy reads back Customer to furnish rows an older bund
     assert.deepEqual(furnished(api.store.readJob(jobId)!.snapshot), []);
     assert.equal((await refreshFromApi(jobId)).status, 'current');
     assert.deepEqual(furnished((await reopened.store.loadRecord(jobId))!.snapshot), []);
+  } finally {
+    app.restore();
+    await api.close();
+  }
+});
+
+test('an upgraded Customer to furnish edit over a legacy cache lands on the saved rows, and a refused read loses nothing', async () => {
+  const api = await startApi();
+  const app = appAgainst(api.api);
+  const jobId = 'SYN-FURNISHED-UNKNOWN-EDIT';
+  const saved = [{ id: 'tile', text: 'Synthetic floor tile' }, { id: 'fixtures', text: 'Synthetic light fixtures' }];
+  const sink = { id: 'sink', text: 'Synthetic utility sink' };
+  const furnished = (snapshot: JobSnapshot) => snapshot.draft?.proposal?.customerFurnished;
+  const server = () => api.store.readJob(jobId)!;
+  const loaded = async (id = jobId) => (await app.memory.store.loadRecord(id))!;
+  const put = (id: string, text: string) => (draft: EstimateDraft) =>
+    editProposalRow(draft, false, { kind: 'put', list: 'customer_furnished', id, field: { text, amount: '' } });
+  const remove = (id: string) => (draft: EstimateDraft) => editProposalRow(draft, false, { kind: 'remove', list: 'customer_furnished', id });
+  // The screen applies the edited draft as a local edit, exactly as its updateDraft does.
+  let applied = 0;
+  const apply = (id = jobId) => async (draft: EstimateDraft) => {
+    applied += 1;
+    const latest = await loaded(id);
+    await persistRecord(withLocalSnapshot(latest, { ...latest.snapshot, draft }));
+  };
+  let reads = 0;
+  const readSaved = (id = jobId) => () => {
+    reads += 1;
+    return readSavedCustomerFurnished(id);
+  };
+  const offline = async <T>(run: () => Promise<T>) => {
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (() => Promise.reject(new TypeError('Synthetic unreachable API'))) as typeof fetch;
+    try {
+      return await run();
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  };
+  try {
+    await app.memory.store.saveRecord(newAppRecord(jobId), 'sync');
+    assert.equal((await flushJob(jobId))?.baseRevision, 1);
+    assert.equal((await appEdit(app.memory, jobId, (snapshot) => ({
+      ...snapshot, draft: putProposalRow(deriveDraft(template, jobId), 'specifications', 'spec', 'Synthetic specification'),
+    })))?.baseRevision, 2);
+    for (const [index, row] of saved.entries()) {
+      ok(await callOperation(api.api, 'proposal.put_row', {
+        jobId, baseRevision: 2 + index, requestId: `furnished-${row.id}`, list: 'customer_furnished', rowId: row.id, text: row.text,
+      }, { kind: 'agent' }));
+    }
+    assert.equal((await refreshFromApi(jobId)).status, 'refreshed');
+    // An older bundle acknowledges revision 5 without the list, while the API keeps the saved rows.
+    const acknowledged = await appEdit(app.memory, jobId, (snapshot) => {
+      const { customerFurnished: _rows, ...legacy } = snapshot.draft!.proposal!;
+      return { ...snapshot, customerPhone: '555-0142', draft: { ...snapshot.draft!, proposal: legacy } };
+    });
+    assert.equal(acknowledged?.baseRevision, 5);
+    assert.deepEqual(furnished(server().snapshot), saved);
+
+    // The refresh that would read the rows back is held, and an unrelated edit is waiting to sync.
+    assert.equal((await refreshFromApi(jobId, { hold: () => true })).status, 'skipped');
+    const waiting = await loaded();
+    await persistRecord(withLocalSnapshot(waiting, { ...waiting.snapshot, customerPhone: '555-0199' }));
+    let record = await loaded();
+    assert.equal(record.pending?.snapshot.customerPhone, '555-0199');
+    assert.equal(customerFurnishedUnknown(record), true);
+    // The published editor applied the add straight to this copy: the absent list read as empty and replaced the rows.
+    assert.deepEqual(furnished({ ...record.snapshot, draft: put(sink.id, sink.text)(record.snapshot.draft!) }), [sink]);
+
+    // The saved rows cannot be read: nothing changes, and the waiting edit stays.
+    assert.equal(await offline(() => editCustomerFurnished(() => record, readSaved(), put(sink.id, sink.text), apply())), customerFurnishedUnreadText);
+    // A read from another revision is refused the same way.
+    assert.equal(await editCustomerFurnished(() => record, async () => ({ revision: 6, rows: [] }), put(sink.id, sink.text), apply()), customerFurnishedMovedText);
+    assert.equal(applied, 0);
+    record = await loaded();
+    assert.equal(furnished(record.snapshot), undefined);
+    assert.equal(record.pending?.snapshot.customerPhone, '555-0199');
+    assert.equal(server().revision, 5);
+    assert.deepEqual(furnished(server().snapshot), saved);
+
+    // Trying again with the API reachable adds the row to the saved rows, and the waiting edit syncs with it.
+    assert.equal(await editCustomerFurnished(() => record, readSaved(), put(sink.id, sink.text), apply()), null);
+    assert.equal((await flushJob(jobId))?.baseRevision, 6);
+    assert.deepEqual(furnished(server().snapshot), [...saved, sink]);
+    assert.equal(server().snapshot.customerPhone, '555-0199');
+    assert.equal(server().snapshot.draft?.proposal?.specifications[0]?.text, 'Synthetic specification');
+
+    // A known list is edited without reading again: an edit replaces its row, and removing every row clears the list.
+    record = await loaded();
+    const readsBefore = reads;
+    assert.equal(await editCustomerFurnished(() => record, readSaved(), put('tile', 'Synthetic floor tile and grout'), apply()), null);
+    assert.equal((await flushJob(jobId))?.baseRevision, 7);
+    assert.deepEqual(furnished(server().snapshot), [{ id: 'tile', text: 'Synthetic floor tile and grout' }, saved[1], sink]);
+    for (const id of ['tile', 'fixtures', 'sink']) {
+      record = await loaded();
+      assert.equal(await editCustomerFurnished(() => record, readSaved(), remove(id), apply()), null);
+    }
+    assert.equal((await flushJob(jobId))?.baseRevision, 8);
+    assert.deepEqual(furnished(server().snapshot), []);
+    assert.equal(reads, readsBefore);
+    assert.equal((await refreshFromApi(jobId)).status, 'current');
+    assert.deepEqual(furnished((await loaded()).snapshot), []);
+
+    // A proposal started on this copy knows its list is empty, so its first row is added even while offline.
+    const fresh = 'SYN-FURNISHED-FIRST-ADD';
+    await app.memory.store.saveRecord(newAppRecord(fresh), 'sync');
+    assert.equal((await flushJob(fresh))?.baseRevision, 1);
+    assert.equal((await appEdit(app.memory, fresh, (snapshot) => ({ ...snapshot, draft: deriveDraft(template, fresh) })))?.baseRevision, 2);
+    const first = await loaded(fresh);
+    assert.equal(first.snapshot.draft?.proposal, undefined);
+    assert.equal(await offline(() => editCustomerFurnished(() => first, readSaved(fresh), put(sink.id, sink.text), apply(fresh))), null);
+    assert.equal(reads, readsBefore);
+    assert.equal((await flushJob(fresh))?.baseRevision, 3);
+    assert.deepEqual(furnished(api.store.readJob(fresh)!.snapshot), [sink]);
   } finally {
     app.restore();
     await api.close();

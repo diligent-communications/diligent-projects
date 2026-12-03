@@ -7,7 +7,7 @@ import { legacyEstimateForTest } from '../estimate/compatibility-fixture.ts';
 import { createJobStore } from '../../server/job-store.ts';
 import { runOperation } from '../../server/operations.ts';
 import { saveAppSnapshot } from '../../server/estimate-operations.ts';
-import { proposalContent } from '../estimate/proposal.ts';
+import { proposalContent, withSavedCustomerFurnished } from '../estimate/proposal.ts';
 import { applyEstimateEdit, parseEstimatePercent, parseEstimateUnitCost, siblingPosition, type EstimateEdit } from '../estimate/estimate-input.ts';
 import { canonicalJson } from '../jobs/revision.ts';
 import { deriveDraft, estimateRows, estimateTotalLabel, formatCents, freezeTemplate, readEstimateDraft, setManualCost, setQuantity, type EstimateDraft, type EstimateTableRow, type EstimateTemplate } from '../estimate/model.ts';
@@ -610,4 +610,10 @@ test('Customer to furnish edits inline as text only, beside unchanged owner-paid
   assert.equal(sheetOf(older).filter((row) => row.kind === 'proposal-row' && row.list === 'customer_furnished').length, 0);
   assert.equal(Object.hasOwn(put(older, 'exclusions', 'paint', 'Paint').proposal!, 'customerFurnished'), false);
   assert.deepEqual(put(older, 'customer_furnished', 'tile', 'Floor tile').proposal?.customerFurnished, [{ id: 'tile', text: 'Floor tile' }]);
+  // Saved rows fill only an absent list: a known list, including a deliberate clear, is never replaced.
+  const savedRows = [{ id: 'saved', text: 'Saved row' }];
+  assert.deepEqual(withSavedCustomerFurnished(older, savedRows).proposal?.customerFurnished, savedRows);
+  assert.equal(withSavedCustomerFurnished(cleared, savedRows), cleared);
+  assert.equal(withSavedCustomerFurnished(edited, savedRows), edited);
+  assert.deepEqual(proposalContent(draft).customerFurnished, []);
 });
