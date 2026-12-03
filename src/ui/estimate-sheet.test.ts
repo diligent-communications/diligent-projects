@@ -2,19 +2,25 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { Window, type HTMLElement as PageElement, type HTMLInputElement } from 'happy-dom';
+import { act, createElement, useState } from 'react';
+import { createServer } from 'vite';
 import { legacyEstimateForTest } from '../estimate/compatibility-fixture.ts';
 import { createJobStore } from '../../server/job-store.ts';
 import { runOperation } from '../../server/operations.ts';
 import { saveAppSnapshot } from '../../server/estimate-operations.ts';
 import { proposalContent, withSavedCustomerFurnished } from '../estimate/proposal.ts';
 import { applyEstimateEdit, parseEstimatePercent, parseEstimateUnitCost, siblingPosition, type EstimateEdit } from '../estimate/estimate-input.ts';
-import { canonicalJson } from '../jobs/revision.ts';
+import { canonicalJson, showLocalApiRetry, withLocalSnapshot, type LocalRecord } from '../jobs/revision.ts';
+import { createMemoryStore } from '../jobs/memory-store.ts';
+import { flushJob, persistRecord, resetSyncForTests, useJobStorage } from '../jobs/sync.ts';
 import { deriveDraft, estimateRows, estimateTotalLabel, formatCents, freezeTemplate, readEstimateDraft, setManualCost, setQuantity, type EstimateDraft, type EstimateTableRow, type EstimateTemplate } from '../estimate/model.ts';
-import { commitQuantityText, quantityFieldAfterTyping } from '../estimate/quantity-input.ts';
+import { commitQuantityText, noPendingEstimateEdits, quantityFieldAfterTyping } from '../estimate/quantity-input.ts';
 import { createLayoutVisit, defaultView, grownColumns, viewStore } from '../grid/layout.ts';
 import { helperBeside, helperWidth, sidebarWidth, DEFAULT_SHELL_LAYOUT } from '../shell/resize.ts';
-import { chooseEstimateSort, contractOrder, editProposalRow, estimateColumns, estimateCostTotal, estimateNarrow, estimatePhoneColumns, estimatePhoneValue, estimateSheetRows as buildSheet, estimateSortOptions, keepPendingItems, lineIdOfKey, lineKey } from './estimate-sheet.ts';
+import { chooseEstimateSort, contractOrder, editProposalRow, estimateAddKey, estimateColumns, estimateCostTotal, estimateNarrow, estimatePhoneColumns, estimatePhoneValue, estimateSheetRows as buildSheet, estimateSortOptions, keepPendingItems, lineIdOfKey, lineKey } from './estimate-sheet.ts';
 import { jobMoney } from './job-facts.ts';
 
 const template = freezeTemplate(JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate);
@@ -413,13 +419,259 @@ test('Alt+Up and Alt+Down stop at the edges and choose the adjacent sibling posi
   assert.equal(siblingPosition(siblings, 'middle', 1), null);
 });
 
+// Use the existing Vite/Happy DOM screen harness and attach the grid's portal
+// slots so React's key handlers and the screen's focus lookup share a DOM tree.
+async function estimateKeyboard(t: TestContext) {
+  const window = new Window({ settings: { enableJavaScriptEvaluation: false } });
+  const { document } = window;
+  const globals = {
+    window, document, localStorage: window.localStorage, IS_REACT_ACT_ENVIRONMENT: true,
+    MutationObserver: window.MutationObserver, ResizeObserver: window.ResizeObserver,
+    matchMedia: window.matchMedia.bind(window), getComputedStyle: window.getComputedStyle.bind(window),
+    requestAnimationFrame: window.requestAnimationFrame.bind(window), cancelAnimationFrame: window.cancelAnimationFrame.bind(window),
+    HTMLElement: window.HTMLElement, HTMLInputElement: window.HTMLInputElement, Element: window.Element, Node: window.Node, CSS: window.CSS,
+  };
+  // Happy DOM has no layout. The desktop focus target must count as visible.
+  t.mock.method(window.HTMLInputElement.prototype, 'getClientRects', () => [new window.DOMRect(0, 0, 100, 36)]);
+  Object.assign(globalThis, globals);
+  const vite = await createServer({
+    root: fileURLToPath(new URL('../..', import.meta.url)), configFile: false, logLevel: 'silent', appType: 'custom',
+    server: { middlewareMode: true, hmr: false, ws: false },
+    optimizeDeps: { noDiscovery: true, include: [] },
+  });
+  const mountedScreens: (() => Promise<void>)[] = [];
+  t.after(async () => {
+    for (const unmount of mountedScreens) await unmount();
+    await vite.close();
+    await window.close();
+    for (const key of Object.keys(globals)) Reflect.deleteProperty(globalThis, key);
+  });
+  const { createRoot } = await import('react-dom/client');
+  const { EstimateScreen } = await vite.ssrLoadModule('/src/ui/EstimateScreen.tsx') as typeof import('./EstimateScreen.tsx');
+  const slots: PageElement[] = [];
+  const create = document.createElement.bind(document);
+  t.mock.method(document, 'createElement', (tag: string, options?: ElementCreationOptions) => {
+    const node = create(tag, options);
+    if (tag === 'div') slots.push(node as unknown as PageElement);
+    return node;
+  });
+
+  async function mount(initial: EstimateDraft, onEdit?: (draft: EstimateDraft) => void) {
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container as unknown as HTMLElement);
+    const firstSlot = slots.length;
+    let draft = initial;
+    let edits = 0;
+    function Harness() {
+      const [shown, setShown] = useState(initial);
+      const [pending, setPending] = useState(noPendingEstimateEdits);
+      return createElement(EstimateScreen, {
+        draft: shown, pending, onPendingChange: setPending, documents: [],
+        onChange: (recipe) => {
+          draft = recipe(draft);
+          edits += 1;
+          setShown(draft);
+          onEdit?.(draft);
+        },
+      });
+    }
+    let mounted = true;
+    const unmount = async () => {
+      if (!mounted) return;
+      mounted = false;
+      await act(async () => root.unmount());
+      container.remove();
+    };
+    mountedScreens.push(unmount);
+
+    async function update(action: () => void) {
+      await act(async () => action());
+      const screen = container.querySelector('.estimate-screen')!;
+      for (const slot of slots.slice(firstSlot)) {
+        if (slot.classList.contains('cell-slot') && slot.childElementCount && !slot.isConnected) screen.append(slot);
+      }
+      await act(async () => new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve())));
+    }
+    await update(() => root.render(createElement(Harness)));
+    const field = (row: string, column: string) => {
+      const input = container.querySelector<HTMLInputElement>(`.cell-slot[data-row="${row}"][data-column="${column}"] input`);
+      assert.ok(input, `${row} has a ${column} input`);
+      return input;
+    };
+    const press = (input: HTMLInputElement, key: string, altKey = false) => update(() => {
+      input.focus();
+      input.dispatchEvent(new window.KeyboardEvent('keydown', { key, altKey, bubbles: true, cancelable: true }));
+    });
+    const add = async (row: string, name: string) => {
+      const input = field(row, 'item');
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!;
+      await update(() => {
+        input.focus();
+        setter.call(input, name);
+        input.dispatchEvent(new window.Event('input', { bubbles: true }));
+      });
+      await press(input, 'Enter');
+    };
+    const openAll = () => update(() => {
+      const button = [...container.querySelectorAll('button')].find((element) => element.textContent === 'Open all');
+      assert.ok(button);
+      button.click();
+    });
+    return { draft: () => readEstimateDraft(draft), editCount: () => edits, field, press, add, openAll, unmount };
+  }
+  return { mount, document };
+}
+
+test('Enter in New line saves one line, focuses its Qty, and leaves an empty add row', async (t) => {
+  const { mount, document } = await estimateKeyboard(t);
+  const screen = await mount(deriveDraft(template, 'SYN-ESTIMATE-ENTER'));
+  await screen.openAll();
+  const addRow = estimateAddKey('line', 'framing');
+  const before = screen.draft().lines.length;
+  await screen.add(addRow, 'Blocking');
+  const lines = screen.draft().lines.filter(({ name }) => name === 'Blocking');
+  assert.equal(screen.draft().lines.length, before + 1);
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0]!.itemId, 'framing');
+  assert.equal(document.activeElement, screen.field(lineKey(lines[0]!.lineId), 'quantity'));
+  const fresh = screen.field(addRow, 'item');
+  assert.equal(fresh.value, '');
+  assert.equal(fresh.getAttribute('aria-label'), 'New line');
+  const rows = estimateSheetRows(estimateRows(template, screen.draft()), screen.draft(), { open: new Set(['framing']) });
+  const addedAt = rows.findIndex(({ key }) => key === lineKey(lines[0]!.lineId));
+  assert.ok(addedAt >= 0);
+  assert.equal(rows[addedAt + 1]?.key, addRow);
+});
+
+test('an item and two lines survive an offline reload and save once with the same IDs on explicit retry', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-estimate-offline-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const server = createJobStore(directory);
+  const jobId = 'SYN-ESTIMATE-OFFLINE';
+  const draft = deriveDraft(template, jobId);
+  const snapshot = { jobId, templateId: draft.templateId, draft, documents: [],
+    customerName: 'Synthetic customer', customerPhone: '', siteLabel: 'Synthetic site' };
+  server.createJob(jobId, snapshot);
+  const { store } = createMemoryStore();
+  useJobStorage(store);
+  t.after(resetSyncForTests);
+  let record: LocalRecord = {
+    snapshot, baseRevision: 1, localRevision: 1, pending: null, conflict: null, tabNotice: null,
+    saveState: 'synced', documentSync: {}, documentLocal: {}, pinnedPreview: null, stored: true, browserSaveError: false,
+  };
+  await store.saveRecord(record);
+  let reachable = false;
+  t.mock.method(globalThis, 'fetch', async (url: Parameters<typeof fetch>[0], options?: RequestInit) => {
+    assert.equal(String(url), `/api/jobs/${jobId}/draft`);
+    assert.equal(options?.method, 'POST');
+    if (!reachable) throw new TypeError('Synthetic local service unavailable');
+    const result = saveAppSnapshot(server, jobId, JSON.parse(String(options?.body)), { kind: 'person' });
+    assert.equal(result.status, 'accepted');
+    return Response.json(result);
+  });
+  const { mount } = await estimateKeyboard(t);
+  let pendingSave: Promise<void>;
+  const screen = await mount(draft, (edited) => {
+    pendingSave = (async () => {
+      record = await persistRecord(withLocalSnapshot(record, { ...record.snapshot, draft: edited }));
+      assert.equal(record.stored, true);
+      const offline = await flushJob(jobId);
+      assert.ok(offline);
+      assert.equal(offline.saveState, 'offline');
+      assert.equal(offline.syncError, 'unreachable');
+      record = offline;
+    })();
+  });
+  await screen.add(estimateAddKey('item', 'flooring'), 'Paint');
+  await pendingSave!;
+  const item = screen.draft().items.find(({ name }) => name === 'Paint');
+  assert.ok(item);
+  const addRow = estimateAddKey('line', item.itemId);
+  await screen.add(addRow, 'Primer');
+  await pendingSave!;
+  await screen.add(addRow, 'Finish coat');
+  await pendingSave!;
+
+  const expectedItem = { ...item };
+  const expectedLines = screen.draft().lines.filter(({ itemId }) => itemId === item.itemId);
+  assert.deepEqual(expectedLines.map(({ name }) => name), ['Primer', 'Finish coat']);
+  const ids = [item.itemId, ...expectedLines.map(({ lineId }) => lineId)];
+  assert.equal(ids.some((id) => !id), false);
+  assert.equal(new Set(ids).size, 3);
+  assert.equal(server.readJob(jobId)!.revision, 1);
+  assert.equal(canonicalJson(server.readJob(jobId)!.snapshot), canonicalJson(snapshot));
+  const assertAddedOnce = (copy: EstimateDraft) => {
+    const saved = readEstimateDraft(copy);
+    assert.deepEqual(saved.items.filter(({ name, itemId }) => name === 'Paint' || itemId === item.itemId), [expectedItem]);
+    assert.deepEqual(saved.lines.filter(({ itemId, lineId }) => itemId === item.itemId || ids.includes(lineId)), expectedLines);
+    for (const { name } of expectedLines) assert.equal(saved.lines.filter((line) => line.name === name).length, 1);
+  };
+
+  await screen.unmount();
+  resetSyncForTests();
+  useJobStorage(store);
+  const reloaded = await store.loadRecord(jobId);
+  assert.ok(reloaded?.snapshot.draft);
+  assert.equal(showLocalApiRetry(reloaded), true);
+  const reopened = await mount(reloaded.snapshot.draft);
+  assertAddedOnce(reopened.draft());
+  await reopened.openAll();
+  assert.equal(reopened.field(`item:${item.itemId}`, 'item').value, 'Paint');
+  for (const { lineId, name } of expectedLines) assert.equal(reopened.field(lineKey(lineId), 'item').value, name);
+
+  // JobApp's explicit Retry calls this same flush with the rehydrated copy.
+  reachable = true;
+  const synced = await flushJob(jobId);
+  assert.equal(synced?.saveState, 'synced');
+  assert.equal(synced.pending, null);
+  const saved = server.readJob(jobId)!;
+  assert.equal(saved.revision, synced.baseRevision);
+  assert.ok(saved.snapshot.draft);
+  assertAddedOnce(saved.snapshot.draft);
+  assert.equal(canonicalJson(saved.snapshot), canonicalJson(synced.snapshot));
+});
+
+test('Alt+Up and Alt+Down on item and line inputs move within their parents and stop at both edges', async (t) => {
+  const { mount } = await estimateKeyboard(t);
+  const initial = applyEstimateEdit(deriveDraft(template, 'SYN-ESTIMATE-MOVE'), {
+    kind: 'putItem', entry: { itemId: 'trim', categoryId: 'flooring', name: 'Trim' },
+  });
+  const screen = await mount(initial);
+  await screen.openAll();
+  const baseline = screen.draft();
+  for (const { row, order, first, second } of [
+    { row: 'item:flooring-and-doors', first: 'flooring-and-doors', second: 'trim',
+      order: () => screen.draft().items.filter(({ categoryId }) => categoryId === 'flooring').map(({ itemId }) => itemId) },
+    { row: lineKey('carpet'), first: 'carpet', second: 'exterior-doors',
+      order: () => screen.draft().lines.filter(({ itemId }) => itemId === 'flooring-and-doors').map(({ lineId }) => lineId) },
+  ]) {
+    const count = screen.editCount();
+    const move = (key: string) => screen.press(screen.field(row, 'item'), key, true);
+    await move('ArrowUp');
+    assert.deepEqual(order(), [first, second]);
+    assert.equal(screen.editCount(), count);
+    await move('ArrowDown');
+    assert.deepEqual(order(), [second, first]);
+    assert.equal(screen.editCount(), count + 1);
+    await move('ArrowDown');
+    assert.deepEqual(order(), [second, first]);
+    assert.equal(screen.editCount(), count + 1);
+    await move('ArrowUp');
+    assert.deepEqual(order(), [first, second]);
+    assert.equal(screen.editCount(), count + 2);
+    assert.equal(canonicalJson(screen.draft()), canonicalJson(baseline));
+  }
+});
+
 test('catalog mutations and the Estimate sheet result save the same draft and totals at each revision', () => {
   const directory = mkdtempSync(join(tmpdir(), 'projects-estimate-edit-'));
   try {
     const store = createJobStore(directory);
     const appStore = createJobStore(join(directory, 'app'));
     const jobId = 'SYN-ESTIMATE-PARITY';
-    let draft: EstimateDraft = deriveDraft(template, jobId);
+    const base = deriveDraft(template, jobId);
+    let draft: EstimateDraft = base;
     const initial = { jobId, templateId: draft.templateId, draft, documents: [],
       customerName: 'Synthetic customer', customerPhone: '', siteLabel: 'Synthetic site' };
     store.createJob(jobId, initial);
@@ -446,8 +698,57 @@ test('catalog mutations and the Estimate sheet result save the same draft and to
       [{ kind: 'removeItem', id: 'test-item' }, 'remove_item', { itemId: 'test-item' }],
       [{ kind: 'removeCategory', id: 'test' }, 'remove_category', { categoryId: 'test' }],
     ];
+    const category = { categoryId: 'test', name: 'Test', code: '001' };
+    const revisedCategory = { ...category, name: 'Revised', code: '002' };
+    const item = { itemId: 'test-item', categoryId: 'test', name: 'Item', code: '' };
+    const movedItem = { ...item, categoryId: 'flooring', name: 'Revised item', code: '100' };
+    const line = {
+      lineId: 'test-line', itemId: 'test-item', categoryId: 'flooring', name: 'Charge',
+      unit: '', note: '', quantityThousandths: null, unitCostCents: null, markupBps: null,
+      manualCostCents: null, link: 'calculated', taxable: true,
+    } satisfies (typeof base.lines)[number];
+    const priced = { ...line, quantityThousandths: 125, unit: 'lf', unitCostCents: 99, markupBps: 1250 };
+    const renamed = { ...priced, name: 'Revised charge' };
+    const overridden = { ...renamed, manualCostCents: 0, link: 'overridden' as const };
+    const followsDefault = { ...overridden, markupBps: null };
+    const reconnected = { ...followsDefault, link: 'calculated' as const };
+    const orderedCategories = [base.categories[0]!, revisedCategory, base.categories[1]!];
+    const orderedItems = [base.items[0]!, movedItem, base.items[1]!];
+    const withLine = (added: (typeof base.lines)[number]) => ({ lines: [...base.lines, added] });
+    // Each step describes just its permitted draft changes. Accumulate these over
+    // the untouched fixture to check the complete saved snapshot after every edit.
+    const expectedChanges: Partial<typeof base>[] = [
+      { categories: [...base.categories, category] },
+      { categories: [...base.categories, { ...category, code: '002' }] },
+      { categories: [...base.categories, revisedCategory] },
+      { categories: orderedCategories },
+      { items: [...base.items, item] },
+      { items: [...base.items, { ...item, code: '100' }] },
+      { items: [...base.items, { ...item, code: '100', name: 'Revised item' }] },
+      { items: orderedItems },
+      withLine(line),
+      withLine({ ...line, quantityThousandths: 125 }),
+      withLine(priced),
+      withLine(renamed),
+      { defaultMarkupBps: 875 },
+      withLine(overridden),
+      withLine(followsDefault),
+      withLine(reconnected),
+      { lines: [{ ...reconnected, itemId: 'framing', categoryId: 'rough-carpentry' }, ...base.lines] },
+      { lines: base.lines },
+      { items: base.items },
+      { categories: base.categories },
+    ];
+    assert.equal(expectedChanges.length, edits.length);
+    const beforeRows = estimateRows(template, base);
+    const baseLineAmounts = Object.fromEntries(beforeRows.flatMap((row) =>
+      row.kind === 'line' ? [[row.lineId, [row.projection.usedCostCents, row.projection.totalCents]]] : []));
+    const baseTotal = estimateTotalLabel(beforeRows);
+    assert.ok(baseTotal.cents !== null && baseTotal.amounts.costCents !== null);
+    let expected = base;
     let baseRevision = 1;
     for (const [edit, name, input] of edits) {
+      expected = { ...expected, ...expectedChanges[baseRevision - 1] };
       draft = applyEstimateEdit(draft, edit);
       const result = runOperation(store, `estimate.${name}`, { jobId, baseRevision, requestId: `req-${baseRevision}`, ...input }, { kind: 'agent' });
       assert.ok(result.ok, JSON.stringify(result));
@@ -456,9 +757,23 @@ test('catalog mutations and the Estimate sheet result save the same draft and to
       const saved = store.readJob(jobId)!;
       assert.equal(saved.revision, ++baseRevision);
       assert.equal(canonicalJson(saved.snapshot), canonicalJson(appStore.readJob(jobId)!.snapshot), name);
+      assert.equal(canonicalJson(saved.snapshot), canonicalJson({ ...initial, draft: expected }), `${name} changes only the intended data`);
       const read = runOperation(store, 'estimate.read', { jobId, revision: baseRevision }, { kind: 'agent' });
       assert.ok(read.ok);
-      const rows = estimateSheetRows(estimateRows(template, draft), draft);
+      const modelRows = estimateRows(template, draft);
+      const lineAmounts = Object.fromEntries(modelRows.flatMap((row) =>
+        row.kind === 'line' ? [[row.lineId, [row.projection.usedCostCents, row.projection.totalCents]]] : []));
+      const added = expected.lines.find(({ lineId }) => lineId === 'test-line');
+      // 0.125 lf at 99 cents rounds to 12 cents. It charges 14 cents at
+      // 12.5%, zero while overridden, and 13 cents at the 8.75% default.
+      const addedAmounts = added && (added.link === 'overridden' ? [0, 0]
+        : added.unitCostCents === null ? [null, null] : [12, added.markupBps === null ? 13 : 14]);
+      assert.deepEqual(lineAmounts, { ...baseLineAmounts, ...(addedAmounts && { 'test-line': addedAmounts }) }, name);
+      const total = estimateTotalLabel(modelRows);
+      assert.equal(total.amounts.costCents, baseTotal.amounts.costCents + (addedAmounts?.[0] ?? 0), name);
+      assert.equal(total.cents, baseTotal.cents + (addedAmounts?.[1] ?? 0), name);
+      assert.equal(total.incompleteCount, baseTotal.incompleteCount + (addedAmounts?.[1] === null ? 1 : 0), name);
+      const rows = estimateSheetRows(modelRows, draft);
       const items = rows.filter((row) => row.kind === 'item');
       const figures = (entries: typeof items) => Object.fromEntries(entries.map(({ itemId, costCents, markupCents, totalCents }) =>
         [itemId, [costCents, markupCents, totalCents]]));
