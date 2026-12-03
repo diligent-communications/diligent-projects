@@ -30,11 +30,14 @@ export type PaperTextRun = { value: string; x: number; width: number; font?: Pap
 
 export class UnsupportedPaperText extends Error {
   readonly codePoint: number;
-  constructor(character: string) {
+  readonly field?: string;
+  constructor(character: string, field?: string) {
     const point = character.codePointAt(0)!;
-    super(`The paper cannot print Unicode U+${point.toString(16).toUpperCase().padStart(4, '0')}.`);
+    const code = `U+${point.toString(16).toUpperCase().padStart(4, '0')}`;
+    super(field ? `The paper cannot print Unicode ${code} in ${field}.` : `The paper cannot print Unicode ${code}.`);
     this.name = 'UnsupportedPaperText';
     this.codePoint = point;
+    if (field) this.field = field;
   }
 }
 
@@ -64,11 +67,16 @@ function latinWidths() {
   return latin;
 }
 
-function metrics(character: string, face: HelveticaFace): { units: number; font?: PaperFallbackFont } {
+function winAnsiUnits(character: string, face: HelveticaFace): number | undefined {
   const point = character.codePointAt(0)!;
   const weight = face === 'bold' ? 'bold' : 'plain';
-  const units = helveticaAscii[weight][point - 32] ?? extendedWidths[weight][extended.indexOf(character)];
+  return helveticaAscii[weight][point - 32] ?? extendedWidths[weight][extended.indexOf(character)];
+}
+
+function metrics(character: string, face: HelveticaFace, field?: string): { units: number; font?: PaperFallbackFont } {
+  const units = winAnsiUnits(character, face);
   if (units !== undefined) return { units };
+  const point = character.codePointAt(0)!;
   const fontWeight = face === 'bold' ? 'bold' : 'regular';
   if ((point >= 0xA0 && point < 0x250) || (point >= 0x1E00 && point < 0x1F00)) {
     const widths = latinWidths().get(point);
@@ -79,19 +87,29 @@ function metrics(character: string, face: HelveticaFace): { units: number; font?
     han ??= atob(packedHanCoverage);
     if (han.charCodeAt(offset >> 3) & (1 << (offset & 7))) return { units: 1000, font: `han-${fontWeight}` };
   }
-  throw new UnsupportedPaperText(character);
+  throw new UnsupportedPaperText(character, field);
 }
 
-export function measurePaperText(value: string, size: number, face: HelveticaFace) {
+export function measureWinAnsiText(value: string, size: number, face: HelveticaFace, field?: string) {
   let units = 0;
-  for (const character of value) units += metrics(character, face).units;
+  for (const character of value) {
+    const advance = winAnsiUnits(character, face);
+    if (advance === undefined) throw new UnsupportedPaperText(character, field);
+    units += advance;
+  }
+  return units * size / 1000;
+}
+
+export function measurePaperText(value: string, size: number, face: HelveticaFace, field?: string) {
+  let units = 0;
+  for (const character of value) units += metrics(character, face, field).units;
   return units * size / 1000;
 }
 
 /** Check whitespace the block wrapper would otherwise collapse or trim. */
-export function checkPaperWrapWhitespace(value: string) {
+export function checkPaperWrapWhitespace(value: string, field?: string) {
   const unsupported = value.match(/[^\S \t\r\n]|\r(?!\n)/u)?.[0];
-  if (unsupported) throw new UnsupportedPaperText(unsupported);
+  if (unsupported) throw new UnsupportedPaperText(unsupported, field);
 }
 
 /** Position contiguous runs using the same advances used to wrap and fit the block. */
