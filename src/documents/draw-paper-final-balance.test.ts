@@ -1,0 +1,91 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { authorization, paperCommands, reprintWorked } from '../../checks/draw-paper-fixture.ts';
+import { sampleBusiness } from '../../checks/paper-fixture.ts';
+import type { DrawCommand } from '../draws/commands.ts';
+import { syntheticDrawBook } from '../draws/fixtures.ts';
+import { buildDraftPacketPreview } from '../draws/packet.ts';
+import { drawPaper, finalBalanceSplit } from './draw-paper.ts';
+import { framePaper } from './paper-frame.ts';
+
+/** A synthetic fixed-price job: $71,700.00 of work, an optional pool, one issued progress Draw and a Final Draw draft. */
+function finalJob(poolCents: number | null, finalAmounts: [string, number][], charge?: number) {
+  const book = syntheticDrawBook(0);
+  book.jobLabel = 'Training Cedar Annex';
+  book.contingency.fundedCents = poolCents;
+  const approved = [1_800_000, 3_600_000, 450_000, 900_000, 420_000];
+  book.lines = book.lines.map((line, index) => ({ ...line, approvedCents: approved[index]! }));
+  const amounts = (drawId: string, entries: [string, number][]): DrawCommand[] =>
+    entries.map(([lineId, currentCents]) => ({ type: 'set_line_amount', drawId, lineId, currentCents }));
+  const progress = paperCommands(book, [
+    { type: 'create_draft', drawId: 'progress' },
+    ...amounts('progress', [['ln-foundation', 1_800_000], ['ln-walls', 1_800_000]]),
+    ...(charge ? [{ type: 'add_contingency_row', drawId: 'progress', row: {
+      taxable: true, rowId: 'reserve-1', description: 'Added blocking', amountCents: charge, attributedLineId: null, costCode: '06-110',
+    } } as DrawCommand] : []),
+    { type: 'issue_draw', drawId: 'progress', issueDate: '2041-04-07' },
+    { type: 'create_draft', drawId: 'final' },
+    { type: 'mark_draw_final', drawId: 'final', final: true },
+    ...amounts('final', finalAmounts),
+  ], authorization);
+  return { progress, draft: buildDraftPacketPreview(progress, 'final', authorization) };
+}
+
+const allRemaining: [string, number][] = [['ln-walls', 1_800_000], ['ln-grading', 450_000], ['ln-paint-a', 900_000], ['ln-paint-b', 420_000]];
+const cover = (paper: ReturnType<typeof drawPaper>) => framePaper(paper).pages[0]!
+  .flatMap((command) => command.kind === 'text' ? [command.value] : []).join('\n');
+
+test('a fully billed Final Draw shows no remaining work and the unused Contingency on its own, from draft to issue', () => {
+  const { progress, draft } = finalJob(1_015_000, allRemaining);
+  assert.deepEqual(finalBalanceSplit(draft.paper!), { remainingWorkCents: 0, unusedContingencyCents: 1_015_000 });
+  const issuedBook = paperCommands(progress, [{ type: 'issue_draw', drawId: 'final', issueDate: '2041-04-07' }], authorization);
+  const issued = reprintWorked(issuedBook, 'final');
+  for (const packet of [draft, issued]) {
+    const facts = packet.paper!.cover;
+    assert.deepEqual([facts.approvedCents, facts.balanceCents, facts.billedTenths],
+      [8_185_000, 1_015_000, 876], 'the frozen cover facts keep the approved total, balance and share billed');
+    const printed = cover(drawPaper(packet, sampleBusiness));
+    assert.match(printed, /Approved contract\n\$81,850\.00\nPreviously billed\n\$36,000\.00\nRemaining work\n\$0\.00\nUnused Contingency\n\$10,150\.00/);
+    assert.match(printed, /This Draw\n\$35,700\.00/);
+    assert.match(printed, /87\.6% of approved contract billed through (DRAFT )?Final Draw 2  •  \$71,700\.00 total billed/);
+    assert.doesNotMatch(printed, /Balance after this draw/);
+  }
+  const schedule = framePaper(drawPaper(issued, sampleBusiness)).pages[1]!
+    .flatMap((command) => command.kind === 'text' ? [command.value] : []).join('\n');
+  assert.match(schedule, /Unallocated Contingency\n\$10,150\.00\n\$0\.00\n\$0\.00\n\$10,150\.00\n\$10,150\.00\n\$0\.00/);
+  assert.match(schedule, /Contract totals\n\$81,850\.00\n\$36,000\.00\n\$35,700\.00\n\$10,150\.00\n\$81,850\.00\n\$0\.00/);
+});
+
+test('unbilled work and unused Contingency print apart and add up to the balance', () => {
+  const { draft } = finalJob(1_100_000, [['ln-walls', 1_000_000], ['ln-grading', 450_000], ['ln-paint-a', 900_000]], 85_000);
+  const split = finalBalanceSplit(draft.paper!)!;
+  assert.deepEqual(split, { remainingWorkCents: 1_220_000, unusedContingencyCents: 1_015_000 });
+  assert.equal(split.remainingWorkCents! + split.unusedContingencyCents, draft.paper!.cover.balanceCents);
+  assert.equal(split.unusedContingencyCents, draft.contingency.remainingAfterCents, 'the same pool the packet froze');
+  const printed = cover(drawPaper(draft, sampleBusiness));
+  assert.match(printed, /Remaining work\n\$12,200\.00\nUnused Contingency\n\$10,150\.00/);
+});
+
+test('an unknown balance stays unknown as remaining work while the unused Contingency still prints', () => {
+  const { draft } = finalJob(1_015_000, allRemaining);
+  const unknown = { ...draft, paper: { ...draft.paper!, cover: { ...draft.paper!.cover, balanceCents: null } } };
+  assert.deepEqual(finalBalanceSplit(unknown.paper), { remainingWorkCents: null, unusedContingencyCents: 1_015_000 });
+  assert.match(cover(drawPaper(unknown, sampleBusiness)), /Remaining work\nNot entered\nUnused Contingency\n\$10,150\.00/);
+});
+
+test('a job without a pool and every progress Draw keep the single balance and the original percent wording', () => {
+  const { draft: noPool } = finalJob(null, allRemaining);
+  assert.equal(finalBalanceSplit(noPool.paper!), null);
+  const { progress } = finalJob(1_015_000, allRemaining);
+  const progressDraw = reprintWorked(progress, 'progress');
+  assert.ok(finalBalanceSplit(progressDraw.paper), 'the pool is on the paper, but a progress Draw is not split');
+  for (const [packet, balance, line] of [
+    [noPool, '$0.00', /100\.0% billed through DRAFT Final Draw 2  •  \$71,700\.00 total billed/],
+    [progressDraw, '$45,850.00', /44\.0% billed through Draw 1  •  \$36,000\.00 total billed/],
+  ] as const) {
+    const printed = cover(drawPaper(packet, sampleBusiness));
+    assert.match(printed, new RegExp(`Previously billed\\n\\$[\\d,.]+\\nBalance after this draw\\n\\${balance}`));
+    assert.match(printed, line);
+    assert.doesNotMatch(printed, /Remaining work|Unused Contingency|of approved contract/);
+  }
+});
