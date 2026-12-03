@@ -3,7 +3,8 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import type { jsPDF } from 'jspdf';
 import { invoiceTotals, verifyFace } from '../src/billing/engine.ts';
-import { billingIdPattern, businessLetterhead } from '../src/billing/model.ts';
+import { billingIdPattern, businessLetterhead, type InvoiceFace, type InvoiceLayoutVersion } from '../src/billing/model.ts';
+import { drawInvoicePaper, drawInvoicePaperFileName, drawInvoicePaperIdentity, drawInvoiceTextMode } from '../src/documents/draw-invoice-paper.ts';
 import { drawPaper, drawPaperFileName, drawPaperIdentity } from '../src/documents/draw-paper.ts';
 import { invoicePaper, invoicePaperFileName, invoicePaperIdentity, invoiceTextMode } from '../src/documents/invoice-paper.ts';
 import { letterheadCheck, letterheadFileName, letterheadIdentity } from '../src/documents/paper-layouts.ts';
@@ -50,12 +51,43 @@ export function paperProfile(store: JobStore) {
   };
 }
 
+function paperTextMode(paper: Pick<PaperDescription, 'layout'>): PaperTextMode | undefined {
+  return invoiceTextMode(paper) ?? drawInvoiceTextMode(paper);
+}
+
+/** Verify the stored Draw invoice face and frozen Draw packet paper describe the same issue before composing. */
+export function bindDrawInvoicePacket(
+  face: InvoiceFace,
+  packetPaper: PaperDescription,
+  voided = false,
+  version: InvoiceLayoutVersion = 1,
+): PaperDescription {
+  const packet = face.packet;
+  if (!packet) throw new Error('Draw invoice composite requires a frozen Draw packet.');
+  if (face.issueDate !== packet.issueDate) {
+    throw new Error(`Draw invoice issueDate (${face.issueDate ?? 'missing'}) does not match packet issueDate (${packet.issueDate}).`);
+  }
+  if (face.taxRateBps !== packet.taxRateBps) {
+    throw new Error(`Draw invoice taxRateBps (${face.taxRateBps}) does not match packet taxRateBps (${packet.taxRateBps}).`);
+  }
+  if (packetPaper.subject !== packet.jobLabel) {
+    throw new Error(`Draw packet paper subject (${packetPaper.subject}) does not match packet jobLabel (${packet.jobLabel}).`);
+  }
+  return drawInvoicePaper(face, packetPaper, voided, version);
+}
+
+function invoicePaperMeta(preview: PaperDescription, number: string) {
+  return preview.layout.name === 'draw-invoice'
+    ? { fileName: drawInvoicePaperFileName(number), identity: drawInvoicePaperIdentity(preview) }
+    : { fileName: invoicePaperFileName(number), identity: invoicePaperIdentity(preview) };
+}
+
 /** Publish and read the file and its preview before a Draw or a void can refer to them. */
 export function keepDrawPaper(directory: string, preview: PaperDescription, invoiceId: string, fileName: string, at: string): KeptDrawPaper {
   return keepPaper(directory, preview, invoiceId, fileName, at, drawPaperIdentity(preview), 'Draw packet');
 }
 
-/** Stage and verify a standalone invoice PDF before the Billing ledger commits its reference. */
+/** Stage and verify an invoice PDF (standalone or Draw composite) before the ledger commits its reference. */
 export function stageInvoicePaper(
   directory: string,
   preview: PaperDescription,
@@ -64,7 +96,28 @@ export function stageInvoicePaper(
   at: string,
   expected?: KeptDrawPaper,
 ): KeptDrawPaper {
-  return keepPaper(directory, preview, invoiceId, invoicePaperFileName(number), at, invoicePaperIdentity(preview), 'invoice', true, expected);
+  const { fileName, identity } = invoicePaperMeta(preview, number);
+  return keepPaper(directory, preview, invoiceId, fileName, at, identity, 'invoice', true, expected);
+}
+
+/** Bind and stage a Draw invoice composite PDF before the Draw and Billing stores commit its reference. */
+export function stageDrawInvoicePaper(
+  directory: string,
+  face: InvoiceFace,
+  packetPaper: PaperDescription,
+  invoiceId: string,
+  at: string,
+  expected?: KeptDrawPaper,
+  version: InvoiceLayoutVersion = 1,
+): KeptDrawPaper {
+  let preview: PaperDescription;
+  try {
+    preview = bindDrawInvoicePacket(face, packetPaper, false, version);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : 'draw_invoice_binding_failed';
+    throw new OperationFailure('paper_not_saved', 'The invoice PDF could not be saved and verified. Nothing was issued or voided.', { reason });
+  }
+  return stageInvoicePaper(directory, preview, invoiceId, face.number!, at, expected);
 }
 
 function keepPaper(
@@ -80,7 +133,7 @@ function keepPaper(
 ): KeptDrawPaper {
   try {
     identity.id = createHash('sha256').update(`${invoiceId}:${identity.id}`).digest('hex').slice(0, 32).toUpperCase();
-    const rendered = renderFile(preview, fileName, identity, invoiceTextMode(preview));
+    const rendered = renderFile(preview, fileName, identity, paperTextMode(preview));
     const reference = { sha256: rendered.sha256, previewSha256: previewDigest(preview) };
     if (expected && (reference.sha256 !== expected.sha256 || reference.previewSha256 !== expected.previewSha256)) {
       throw new OperationFailure('paper_file_damaged', 'The frozen invoice no longer renders its committed PDF bytes.', { invoiceId });
@@ -98,9 +151,9 @@ function keepPaper(
   }
 }
 
-/** Complete only papers owned by a committed standalone invoice, reusing canonical or verified staged bytes before rendering. */
-export function finishStandaloneInvoicePaper(billing: BillingStore, invoice: StoredInvoice) {
-  if (invoice.kind !== 'standalone' || !invoice.issue) return;
+/** Complete only papers owned by a committed invoice (standalone or Draw composite), reusing canonical or verified staged bytes before rendering. */
+export function finishInvoicePaper(billing: BillingStore, invoice: StoredInvoice) {
+  if ((invoice.kind !== 'standalone' && invoice.kind !== 'draw') || !invoice.issue) return;
   const { issue, invoiceId } = invoice;
   const files = paperStore(billing.directory);
   let reference = issue.paper;
@@ -109,16 +162,29 @@ export function finishStandaloneInvoicePaper(billing: BillingStore, invoice: Sto
     if (!verifyFace(face, issue.digest)) {
       throw new OperationFailure('invoice_face_mismatch', 'The stored invoice face does not match its digest.', { invoiceId });
     }
+    let description: PaperDescription;
     try {
-      return stageInvoicePaper(billing.directory, restore(), invoiceId, face.number, at, expected);
+      description = restore();
+    } catch (error) {
+      if (error instanceof OperationFailure) throw error;
+      const reason = error instanceof Error ? error.message : 'paper_restore_failed';
+      throw new OperationFailure('paper_not_saved', 'The invoice is recorded. Its PDF could not be finished. Try reading the invoice again.', { invoiceId, reason });
+    }
+    try {
+      return stageInvoicePaper(billing.directory, description, invoiceId, face.number, at, expected);
     } catch (error) {
       if (!(error instanceof OperationFailure) || error.code !== 'paper_not_saved') throw error;
       throw new OperationFailure('paper_not_saved', 'The invoice is recorded. Its PDF could not be finished. Try reading the invoice again.', { invoiceId, ...error.details });
     }
   }
+  function restoreIssuePaper() {
+    if (invoice.kind === 'standalone') return invoicePaper(face, false, issue.invoiceLayout ?? 1);
+    if (!invoice.packetPaper) throw new OperationFailure('paper_file_damaged', 'The kept Draw packet PDF is missing.', { invoiceId });
+    return bindDrawInvoicePacket(face, files.readPreview(invoice.packetPaper), false, issue.invoiceLayout ?? 1);
+  }
   if ((!reference && issue.invoiceLayout) || issue.paperStaged) {
     if (!reference || !files.hasInvoicePaper(reference)) {
-      const staged = stage(() => invoicePaper(face, false, issue.invoiceLayout ?? 1), issuedAt, reference);
+      const staged = stage(restoreIssuePaper, issuedAt, reference);
       reference ??= billing.attachInvoicePaper(invoiceId, staged);
     }
     files.publishInvoice(reference);
@@ -136,15 +202,19 @@ export function finishStandaloneInvoicePaper(billing: BillingStore, invoice: Sto
   return reference;
 }
 
-export function catchUpStandalonePapers(billing: BillingStore, onFailure: (invoiceId: string, error: unknown) => void) {
+export const finishStandaloneInvoicePaper = finishInvoicePaper;
+
+export function catchUpInvoicePapers(billing: BillingStore, onFailure: (invoiceId: string, error: unknown) => void) {
   for (const invoice of Object.values(billing.read().invoices)) {
     try {
-      finishStandaloneInvoicePaper(billing, invoice);
+      finishInvoicePaper(billing, invoice);
     } catch (error) {
       onFailure(invoice.invoiceId, error);
     }
   }
 }
+
+export const catchUpStandalonePapers = catchUpInvoicePapers;
 
 function renderFile(paper: PaperDescription, fileName: string, identity: PaperIdentity, textMode?: PaperTextMode): PaperFile {
   try {
@@ -184,7 +254,7 @@ export const paperWorkflow: Workflow = {
     },
   }, {
     name: 'paper.invoice', tool: 'paper_invoice', title: 'Read an invoice PDF',
-    description: 'Return a saved standalone invoice PDF or a standalone draft preview. Earlier issued invoices and invoices without a kept PDF return paper_not_kept.',
+    description: 'Return a saved issued invoice PDF (standalone invoice or Draw invoice composite) or a standalone draft preview. Earlier issued invoices and invoices without a kept PDF return paper_not_kept.',
     access: 'read', revisioned: false, idempotent: true, destructive: false,
     subject: 'Invoice', app: 'Invoices → Preview or issued standalone invoice → Download PDF', appRoutes: [],
     input: {
@@ -205,7 +275,7 @@ export const paperWorkflow: Workflow = {
         if (!verifyFace(face, digest)) {
           throw new OperationFailure('invoice_face_mismatch', 'The stored invoice face does not match its digest.', { invoiceId });
         }
-        const kept = invoice.kind === 'standalone' ? finishStandaloneInvoicePaper(billing, invoice) : undefined;
+        const kept = finishInvoicePaper(billing, invoice);
         if (!kept) throw new OperationFailure('paper_not_kept', 'This issued invoice has no kept PDF.', { invoiceId });
         const reference = invoice.status === 'void' ? invoice.void?.paper : kept;
         if (!reference) throw new OperationFailure('paper_file_damaged', 'The kept void invoice PDF is missing.', { invoiceId });

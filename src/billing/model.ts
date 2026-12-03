@@ -142,7 +142,13 @@ export type IssueRecord = { issuedAt: string; issueDate: string; actor: Actor; r
 export type VoidRecord = { voidedAt: string; actor: Actor; requestId: string; reason: string; packetPaper?: KeptDrawPaper };
 export type InvoiceLayoutVersion = 1;
 
-export type PreparedDrawInvoice = { sequence: number; face: Omit<InvoiceFace, 'packet'>; replacesInvoiceId: string | null };
+export type PreparedDrawInvoice = {
+  sequence: number;
+  face: Omit<InvoiceFace, 'packet'>;
+  replacesInvoiceId: string | null;
+  invoicePaper?: KeptDrawPaper;
+  invoiceLayout?: InvoiceLayoutVersion;
+};
 
 export type Invoice = {
   invoiceId: string;

@@ -45,7 +45,7 @@ import type { JobStore, StoredJob } from './job-store.ts';
 import { drawsStoreFor, sha256Bytes, type DrawsApplyResult, type DrawsChange, type DrawsRecord, type DrawsStore } from './draws-store.ts';
 import { billingStoreFor, type BillingStore } from './billing-store.ts';
 import { checkDrawIssue, drawInvoiceFacts, drawInvoiceFactsFor, drawInvoiceId, finishPendingDrawInvoices, issueDrawInvoice, prepareDrawInvoice, requireVoidDrawInvoice } from './draw-invoices.ts';
-import { keepDrawPaper, paperProfile } from './paper-operations.ts';
+import { keepDrawPaper, paperProfile, stageDrawInvoicePaper } from './paper-operations.ts';
 import { drawPaper, drawPaperFileName } from '../src/documents/draw-paper.ts';
 import { scheduleStoreFor } from './schedule-operations.ts';
 
@@ -108,6 +108,7 @@ const drawsRefusals: Record<string, number> = {
   draw_invoice_changed: 409,
   invoice_number_taken: 409,
   document_too_large: 413,
+  invoice_text_unsupported: 422,
   document_write_unverified: 503,
   draw_invoice_not_saved: 503,
   paper_not_saved: 503,
@@ -1179,7 +1180,10 @@ function issueDrawWithInvoice(operationContext: OperationContext, context: Draws
     const prepared = prepareDrawInvoice(billing.read(), jobId, draw, billing.wording.read(issue.issuedAt), site);
     const { business, logo } = paperProfile(operationContext.store);
     const preview = drawPaper(issue.snapshot, business, logo, prepared.face.waiver);
+    const invoicePaper = stageDrawInvoicePaper(billing.directory, { ...prepared.face, packet: issue.snapshot }, preview, issue.invoiceId!, issue.issuedAt);
     issue.paper = keepDrawPaper(billing.directory, preview, issue.invoiceId!, drawPaperFileName(issue.drawNumber), issue.issuedAt);
+    prepared.invoicePaper = invoicePaper;
+    prepared.invoiceLayout = 1;
     issue.preparedInvoice = prepared;
     return change;
   });

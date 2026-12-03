@@ -12,7 +12,10 @@ import { promisify } from 'node:util';
 import test from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { authorization, workedDrawPaper } from '../checks/draw-paper-fixture.ts';
+import { sampleBusiness } from '../checks/paper-fixture.ts';
 import type { BackupManifest } from '../server/backup.ts';
+import { drawsStoreFor } from '../server/draws-store.ts';
 import { createJobStore } from '../server/job-store.ts';
 import { handleApi } from '../server/local-api.ts';
 import { runOperation } from '../server/operations.ts';
@@ -279,6 +282,109 @@ test('real CLI and MCP share exact standalone invoice backup bytes and refuse in
     assert.equal(mcpRefused.isError, true);
     const mcpError = (mcpRefused.structuredContent as { error: { code: string } }).error;
     assert.equal(mcpError.code, 'backup_incomplete_invoice_paper');
+  } finally {
+    await client.close();
+  }
+});
+
+test('real CLI and MCP share exact Draw composite backup bytes and refuse incomplete composite paper by name', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'projects-backup-draw-composite-agent-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = createJobStore(join(root, 'data'));
+  const actor = { kind: 'person' } as const;
+  const now = () => '2041-04-08T12:00:00.000Z';
+  const call = (name: string, input: Record<string, unknown>) => {
+    const answer = runOperation(store, name, input, actor, now);
+    assert.equal(answer.ok, true, answer.ok ? '' : answer.error.code + ': ' + answer.error.message);
+    return answer.result;
+  };
+  const { progress } = workedDrawPaper();
+  const jobId = progress.jobId;
+  call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '100 Main St' });
+  call('billing.update_settings', { baseRevision: 1, requestId: 'seller', business: sampleBusiness });
+  call('billing.create_customer', { requestId: 'buyer', customerId: 'buyer', name: 'José 田中', billingAddress: '10 Oak St' });
+  call('documents.load_wording', {
+    baseRevision: 1, requestId: 'wording',
+    pack: { schema: 'wording-pack/v1', source: 'Synthetic', sample: false, papers: { 'draw.authorization': { body: authorization.body } } },
+  });
+  drawsStoreFor(store).create(jobId, { requestId: 'seed', contentHash: 'seed', meta: { actor, operation: 'seed', at: now() } },
+    () => ({ book: progress, data: null }));
+  const { invoice } = call('draws.issue_draw', {
+    jobId, drawId: 'second', baseRevision: 1, requestId: 'issue-draw', issueDate: '2041-04-08', billToCustomerId: 'buyer',
+  }) as { invoice: { invoiceId: string } };
+  const issuedComposite = call('paper.invoice', { invoiceId: invoice.invoiceId }) as { sha256: string; bytesBase64: string };
+  const issuedPacket = call('paper.draw', { jobId, drawId: 'second' }) as { sha256: string; bytesBase64: string };
+  call('billing.void_invoice', { invoiceId: invoice.invoiceId, baseRevision: 1, requestId: 'void-draw', reason: 'Synthetic void' });
+  const voidComposite = call('paper.invoice', { invoiceId: invoice.invoiceId }) as { sha256: string; bytesBase64: string };
+  const voidPacket = call('paper.draw', { jobId, drawId: 'second', invoiceId: invoice.invoiceId }) as { sha256: string; bytesBase64: string };
+  assert.equal(new Set([issuedComposite.sha256, issuedPacket.sha256, voidComposite.sha256, voidPacket.sha256]).size, 4);
+
+  const server = createServer((request, response) => {
+    void handleApi(store, request, response).catch(() => { response.writeHead(500); response.end(); });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const api = 'http://127.0.0.1:' + address.port;
+  const runCli = (...args: string[]) => exec(process.execPath, ['--experimental-strip-types', 'agent/projects.ts', ...args, '--api', api]);
+
+  const cliPdfPath = join(root, 'void-draw-composite.pdf');
+  await runCli('paper.invoice', '--input', JSON.stringify({ invoiceId: invoice.invoiceId }), '--out', cliPdfPath);
+  assert.deepEqual(readFileSync(cliPdfPath), Buffer.from(voidComposite.bytesBase64, 'base64'));
+
+  const zipPath = join(root, 'draw-backup.zip');
+  const zipSaved = JSON.parse((await runCli('backup.export', '--out', zipPath)).stdout);
+  assert.equal(zipSaved.ok, true);
+  assert.equal(zipSaved.result.counts.files, 8);
+  const extracted = join(root, 'extracted-draw');
+  fsSync.mkdirSync(extracted, { recursive: true });
+  if (process.platform === 'win32') execFileSync('tar.exe', ['-xf', zipPath, '-C', extracted]);
+  else execFileSync('unzip', ['-q', zipPath, '-d', extracted]);
+  for (const expected of [issuedComposite, issuedPacket, voidComposite, voidPacket]) {
+    assert.deepEqual(readFileSync(join(extracted, 'paper', expected.sha256, 'file.pdf')), Buffer.from(expected.bytesBase64, 'base64'));
+  }
+
+  const client = new Client({ name: 'synthetic-draw-composite-backup', version: '1.0.0' });
+  const transport = new StdioClientTransport({
+    command: process.execPath, args: ['--experimental-strip-types', 'agent/mcp-server.ts', '--api', api],
+    maxBufferSize: mcpStdioMessageLimit,
+  });
+  await client.connect(transport);
+  try {
+    const manifest = ((await client.callTool({ name: 'backup_export', arguments: {} })).structuredContent as { result: BackupManifest }).result;
+    assert.equal(manifest.counts.files, 8);
+    for (const expected of [issuedComposite, issuedPacket, voidComposite, voidPacket]) {
+      const path = 'paper/' + expected.sha256 + '/file.pdf';
+      const read = await client.callTool({ name: 'backup_read_entry', arguments: { path, sha256: expected.sha256 } });
+      assert.equal(read.isError, false);
+      const bytes = Buffer.from((read.structuredContent as { result: { bytesBase64: string } }).result.bytesBase64, 'base64');
+      assert.deepEqual(bytes, Buffer.from(expected.bytesBase64, 'base64'));
+    }
+
+    // Removing the kept original Draw composite PDF refuses HTTP, CLI and MCP backups with 503 naming INV-0001.
+    rmSync(join(store.directory, 'paper', issuedComposite.sha256, 'file.pdf'));
+    const httpRefused = await fetch(api + '/api/backup');
+    assert.equal(httpRefused.status, 503);
+    const httpBody = await httpRefused.json() as { error: string; code: string; reason: string };
+    assert.equal(httpBody.code, 'backup_incomplete_invoice_paper');
+    assert.match(httpBody.reason, /INV-0001/);
+
+    const refusedZip = join(root, 'refused-draw.zip');
+    await assert.rejects(runCli('backup.export', '--out', refusedZip), (error: { code?: number; stderr?: string }) => {
+      assert.equal(error.code, 1);
+      assert.match(error.stderr ?? '', /backup_incomplete_invoice_paper/);
+      return true;
+    });
+    assert.equal(fsSync.existsSync(refusedZip), false);
+
+    const mcpRefused = await client.callTool({ name: 'backup_export', arguments: {} });
+    assert.equal(mcpRefused.isError, true);
+    assert.equal((mcpRefused.structuredContent as { error: { code: string } }).error.code, 'backup_incomplete_invoice_paper');
   } finally {
     await client.close();
   }

@@ -15,18 +15,22 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { authorization, workedDrawPaper } from '../checks/draw-paper-fixture.ts';
 import { billingStoreFor } from '../server/billing-store.ts';
+import { catchUpDrawInvoices } from '../server/draw-invoices.ts';
 import { drawsStoreFor } from '../server/draws-store.ts';
 import { createJobStore } from '../server/job-store.ts';
 import { handleApi } from '../server/local-api.ts';
 import { httpStatus, runOperation, type OperationAnswer } from '../server/operations.ts';
-import { catchUpStandalonePapers } from '../server/paper-operations.ts';
+import { bindDrawInvoicePacket, catchUpInvoicePapers, catchUpStandalonePapers, stageDrawInvoicePaper } from '../server/paper-operations.ts';
+import { paperStore } from '../server/paper-store.ts';
 import { makeGolden, sampleBusiness } from '../checks/paper-fixture.ts';
 import { verifyFace } from '../src/billing/engine.ts';
+import { drawInvoiceTextMode } from '../src/documents/draw-invoice-paper.ts';
+import { drawPaper } from '../src/documents/draw-paper.ts';
 import { invoiceTextMode } from '../src/documents/invoice-paper.ts';
 import type { DrawPaperFile, PaperFile } from '../src/documents/paper.ts';
 import { backupManifest } from '../server/backup.ts';
 import { framePaper } from '../src/documents/paper-frame.ts';
-import { verifyPacket } from '../src/draws/packet.ts';
+import { packetDigest, verifyPacket } from '../src/draws/packet.ts';
 
 const run = promisify(execFile);
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -509,4 +513,348 @@ test('paper.draw exports previews and kept Draw PDFs through HTTP, CLI and MCP, 
     assert.ok(backup.entries.some(({ path, sha256 }) => path === `paper/${file.sha256}/file.pdf` && sha256 === file.sha256));
     assert.ok(backup.entries.some(({ path }) => path === `paper/${file.sha256}/file.json`));
   }
+});
+
+test('draw invoice composite keeps verified PDF across HTTP, CLI, MCP, VOID, $0.00 and mixed-tax groups, and preserves legacy Draw behavior', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'projects-draw-composite-agent-'));
+  const store = createJobStore(directory);
+  const actor = { kind: 'agent' } as const;
+  const now = () => '2041-04-07T12:00:00.000Z';
+  const call = (name: string, input: Record<string, unknown>) => runOperation(store, name, input, actor, now);
+  const { progress } = workedDrawPaper();
+  // Make scope-5 a mixed-tax grouped line (part taxable, part non-taxable) so Review Note 4 is exercised end to end.
+  progress.lines[4]!.group = {
+    taxableGrossCents: 1800,
+    children: [
+      { lineId: 'cabinet-taxable', costCents: 1500, name: 'Cabinet hardware' },
+      { lineId: 'cabinet-exempt', costCents: 1500, name: 'Cabinet permit allowance' },
+    ],
+  };
+  const jobId = progress.jobId;
+  result(call('job.create', { jobId, customerName: 'Synthetic Book Customer', siteLabel: '1 Training Lane' }));
+  result(call('billing.update_settings', {
+    baseRevision: 1,
+    requestId: 'synthetic-profile',
+    business: {
+      ...sampleBusiness,
+      contractorRegistrationNumber: 'SYNREG*808DD',
+      contractorRegistrationExpirationDate: '2042-09-15',
+      contractorBondOrDepositCents: 3_000_000,
+    },
+  }));
+  const billToName = 'Łukasz Dvořák / 王小明';
+  result(call('billing.create_customer', {
+    requestId: 'synthetic-bill-to', customerId: 'bill-to-sample', name: billToName, billingAddress: '10 Łódź Rd\n陳美華 Suite 4',
+  }));
+  result(call('documents.load_wording', {
+    baseRevision: 1,
+    requestId: 'approved-wording',
+    pack: {
+      schema: 'wording-pack/v1', source: 'Synthetic selection', sample: false,
+      papers: {
+        'draw.authorization': { body: authorization.body },
+        'waiver.conditional_progress': {
+          title: 'Training progress release', citation: 'Training citation',
+          body: 'A practice entry for {customer} at {jobSite}.\nThe practice amount is {amount} through {throughDate}.',
+          note: 'Training reference note.',
+        },
+      },
+    },
+  }));
+  const draws = drawsStoreFor(store);
+  draws.create(jobId, { requestId: 'seed', contentHash: 'seed', meta: { actor, operation: 'seed', at: now() } },
+    () => ({ book: progress, data: null }));
+
+  const server = createServer((request, response) => {
+    void handleApi(store, request, response).catch((error: Error) => response.writeHead(500).end(error.message));
+  });
+  const client = new Client({ name: 'draw-composite-test', version: '0.0.0' });
+  server.listen(0, '127.0.0.1');
+  t.after(async () => {
+    await client.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(directory, { recursive: true, force: true });
+  });
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const api = `http://127.0.0.1:${address.port}`;
+
+  // Issue the mixed-tax grouped Draw and verify both kept PDFs (composite via paper.invoice, packet via paper.draw).
+  const { invoice } = result<{ invoice: { invoiceId: string; number: string } }>(call('draws.issue_draw', {
+    jobId, drawId: 'second', baseRevision: 1, requestId: 'issue-mixed-tax', issueDate: '2041-04-07', billToCustomerId: 'bill-to-sample',
+  }));
+  assert.equal(invoice.number, 'INV-0001');
+  const billing = billingStoreFor(store);
+  const stored = billing.read().invoices[invoice.invoiceId]!;
+  assert.equal(stored.kind, 'draw');
+  assert.equal(stored.issue?.invoiceLayout, 1);
+  assert.equal(stored.issue?.paperStaged, undefined);
+  assert.ok(stored.issue?.paper);
+  assert.ok(stored.packetPaper);
+  assert.notEqual(stored.issue.paper.sha256, stored.packetPaper.sha256);
+  // Keep billing.get_invoice paperView standalone-only until the Draw Invoice screen slice lands.
+  assert.equal(result<{ paperView?: string }>(call('billing.get_invoice', { invoiceId: invoice.invoiceId })).paperView, undefined);
+
+  const composite = result<DrawPaperFile>(call('paper.invoice', { invoiceId: invoice.invoiceId, preview: true }));
+  const packet = result<DrawPaperFile>(call('paper.draw', { jobId, drawId: 'second', preview: true }));
+  assert.deepEqual(composite.layout, { name: 'draw-invoice', version: 1 });
+  assert.deepEqual(packet.layout, { name: 'draw-packet', version: 1 });
+  assert.equal(composite.sha256, stored.issue.paper.sha256);
+  assert.equal(packet.sha256, stored.packetPaper.sha256);
+  assert.notEqual(composite.sha256, packet.sha256);
+  assert.ok(composite.preview && packet.preview);
+  assert.deepEqual(composite.preview.sections!.slice(1), packet.preview.sections);
+  const compositeLatin = Buffer.from(composite.bytesBase64, 'base64').toString('latin1');
+  assert.doesNotMatch(compositeLatin, /SYNREG\*808DD/);
+  for (const name of ['ProjectsLatin-Regular', 'ProjectsLatin-Bold', 'ProjectsHanCore-Regular', 'ProjectsHanCore-Bold']) {
+    assert.ok(compositeLatin.includes(`/BaseFont /${name}`), name);
+  }
+
+  // Later edits never alter the kept composite or Draw packet PDF.
+  result(call('billing.update_settings', {
+    baseRevision: 2, requestId: 'later-seller', business: { ...sampleBusiness, name: 'Later Changed Co' },
+  }));
+  result(call('billing.update_customer', {
+    customerId: 'bill-to-sample', baseRevision: 1, requestId: 'later-buyer', changes: { billingAddress: '99 Changed Rd' },
+  }));
+  assert.deepEqual(result(call('paper.invoice', { invoiceId: invoice.invoiceId, preview: true })), composite);
+  assert.deepEqual(result(call('paper.draw', { jobId, drawId: 'second', preview: true })), packet);
+
+  // HTTP, CLI --out, and MCP paper_invoice return byte-identical Draw composite PDFs.
+  const httpResp = await fetch(`${api}/api/operations/paper.invoice`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ input: { invoiceId: invoice.invoiceId }, actor }),
+  });
+  assert.equal(httpResp.status, 200);
+  const httpFile = result<PaperFile>(await httpResp.json() as OperationAnswer);
+  assert.equal(httpFile.sha256, composite.sha256);
+  assert.equal(httpFile.bytesBase64, composite.bytesBase64);
+
+  const cliOutPath = join(directory, 'draw-composite.pdf');
+  const cli = await run(process.execPath, [
+    '--experimental-strip-types', 'agent/projects.ts', 'paper.invoice', '--api', api,
+    '--invoiceId', invoice.invoiceId, '--out', cliOutPath,
+  ], { cwd: root });
+  assert.equal(result<PaperFile>(JSON.parse(cli.stdout)).sha256, composite.sha256);
+  assert.equal(hash(await readFile(cliOutPath)), composite.sha256);
+
+  await client.connect(new StdioClientTransport({
+    command: process.execPath, cwd: root, stderr: 'pipe',
+    args: ['--experimental-strip-types', 'agent/mcp-server.ts', '--api', api],
+  }));
+  const mcp = await client.callTool({ name: 'paper_invoice', arguments: { invoiceId: invoice.invoiceId } });
+  assert.equal(mcp.isError, false);
+  assert.equal(result<PaperFile>(mcp.structuredContent as OperationAnswer).bytesBase64, composite.bytesBase64);
+
+  // Void preserves both original kept files and creates distinct VOID packet (paper.draw) and VOID composite (paper.invoice).
+  result(call('billing.void_invoice', {
+    invoiceId: invoice.invoiceId, baseRevision: 1, requestId: 'void-composite', reason: 'Synthetic composite void',
+  }));
+  const voidComposite = result<DrawPaperFile>(call('paper.invoice', { invoiceId: invoice.invoiceId, preview: true }));
+  const voidPacket = result<DrawPaperFile>(call('paper.draw', { jobId, drawId: 'second', invoiceId: invoice.invoiceId, preview: true }));
+  assert.equal(new Set([composite.sha256, packet.sha256, voidComposite.sha256, voidPacket.sha256]).size, 4);
+  assert.equal(voidComposite.preview?.mark, 'VOID');
+  const voidPages = framePaper(voidComposite.preview!, drawInvoiceTextMode(voidComposite.preview!)).pages;
+  assert.ok(voidPages.length >= 4);
+  assert.ok(voidPages.every((page) => page[0]?.kind === 'text' && page[0].value === 'VOID'));
+  const backup = backupManifest(directory, now());
+  for (const keptFile of [composite, packet, voidComposite, voidPacket]) {
+    assert.ok(backup.entries.some(({ path, sha256 }) => path === `paper/${keptFile.sha256}/file.pdf` && sha256 === keptFile.sha256));
+  }
+
+  // Reissue without waivers (progress Draw with no waiver page) and verify a $0.00 verified composite (no waiver page).
+  result(call('draws.reopen_draw', { jobId, drawId: 'second', baseRevision: 2, requestId: 'reopen-no-waiver' }));
+  result(call('documents.update_settings', { baseRevision: 2, requestId: 'disable-waivers', waiverOnEveryDraw: false }));
+  const noWaiverIssued = result<{ invoice: { invoiceId: string; number: string } }>(call('draws.issue_draw', {
+    jobId, drawId: 'second', baseRevision: 3, requestId: 'issue-no-waiver', issueDate: '2041-04-07', billToCustomerId: 'bill-to-sample',
+  }));
+  const noWaiverComposite = result<DrawPaperFile>(call('paper.invoice', { invoiceId: noWaiverIssued.invoice.invoiceId, preview: true }));
+  const noWaiverPacket = result<DrawPaperFile>(call('paper.draw', { jobId, drawId: 'second', preview: true }));
+  assert.deepEqual(noWaiverComposite.layout, { name: 'draw-invoice', version: 1 });
+  assert.notEqual(noWaiverComposite.sha256, noWaiverPacket.sha256);
+  const noWaiverTexts = framePaper(noWaiverComposite.preview!, drawInvoiceTextMode(noWaiverComposite.preview!)).pages
+    .map((page) => page.flatMap((cmd) => cmd.kind === 'text' ? [cmd.value] : []).join('\n'));
+  assert.equal(noWaiverTexts.some((text) => text.includes('LIEN WAIVER & RELEASE')), false);
+
+  // $0.00 verified Draw composite (Review Note 4): even with a waiver object whose amountCents is 0, no waiver page prints.
+  const baseFace = billing.read().invoices[invoice.invoiceId]!.issue!.face;
+  const zeroPacket = structuredClone(baseFace.packet!);
+  assert.equal(zeroPacket.schema, 'draw-packet/v2');
+  zeroPacket.totals = { ...zeroPacket.totals, subtotalCents: 0, taxCents: 0, customerChargeCents: 0, taxableCents: 0 };
+  zeroPacket.paper!.cover = { ...zeroPacket.paper!.cover, currentCents: 0, rowCount: 0 };
+  zeroPacket.digest = packetDigest(zeroPacket);
+  assert.ok(verifyPacket(zeroPacket));
+  const zeroFace = {
+    ...baseFace,
+    lines: [],
+    subtotalCents: 0,
+    taxCents: 0,
+    totalCents: 0,
+    packet: zeroPacket,
+    waiver: { ...baseFace.waiver!, amountCents: 0 },
+  };
+  const zeroPacketPaper = drawPaper(zeroPacket, sampleBusiness, undefined, zeroFace.waiver);
+  const zeroCompositeRef = stageDrawInvoicePaper(directory, zeroFace, zeroPacketPaper, 'inv-zero-composite', now());
+  const zeroFiles = paperStore(directory);
+  zeroFiles.publishInvoice(zeroCompositeRef);
+  const zeroPreview = zeroFiles.readPreview(zeroCompositeRef);
+  const zeroTexts = framePaper(zeroPreview, drawInvoiceTextMode(zeroPreview)).pages
+    .map((page) => page.flatMap((cmd) => cmd.kind === 'text' ? [cmd.value] : []).join('\n'));
+  assert.equal(zeroTexts.some((text) => text.includes('LIEN WAIVER & RELEASE')), false);
+  assert.ok(zeroTexts[0]!.includes('$0.00'));
+  assert.ok(zeroTexts[1]!.includes('$0.00'));
+
+  // Legacy Draw invoice (has packetPaper only, no issue.paper/invoiceLayout): paper.invoice returns 404 paper_not_kept,
+  // paper.draw and billing.reprint_invoice keep working, and void writes only void.packetPaper without fabricating void.paper.
+  billing.write({ requestId: 'seed-legacy-draw', contentHash: 'seed-legacy-draw', meta: { actor, at: now(), operation: 'seed' } }, (db) => {
+    const legacy = structuredClone(db.invoices[noWaiverIssued.invoice.invoiceId]!);
+    legacy.invoiceId = 'legacy-draw-invoice';
+    legacy.number = 'INV-0090';
+    legacy.sequence = 90;
+    legacy.status = 'issued';
+    legacy.void = null;
+    delete legacy.issue!.paper;
+    delete legacy.issue!.paperStaged;
+    delete legacy.issue!.invoiceLayout;
+    db.invoices[legacy.invoiceId] = legacy;
+    return { subject: 'invoice:legacy-draw-invoice', revision: legacy.revision, data: null };
+  });
+  const legacyRead = call('paper.invoice', { invoiceId: 'legacy-draw-invoice' });
+  assert.equal(httpStatus(legacyRead), 404);
+  assert.ok(!legacyRead.ok && legacyRead.error.code === 'paper_not_kept');
+  assert.equal(result<PaperFile>(call('paper.draw', { jobId, drawId: 'second', invoiceId: 'legacy-draw-invoice' })).sha256, noWaiverPacket.sha256);
+  assert.ok(result(call('billing.reprint_invoice', { invoiceId: 'legacy-draw-invoice' })));
+  result(call('billing.void_invoice', { invoiceId: 'legacy-draw-invoice', baseRevision: 1, requestId: 'void-legacy-draw', reason: 'Legacy void' }));
+  const voidedLegacy = billing.read().invoices['legacy-draw-invoice']!;
+  assert.ok(voidedLegacy.void?.packetPaper);
+  assert.equal(voidedLegacy.void?.paper, undefined);
+  assert.equal(httpStatus(call('paper.invoice', { invoiceId: 'legacy-draw-invoice' })), 404);
+});
+
+test('draw invoice composite stages before Draws commit, recovers across two-store and publish interruptions, enforces bindings, and refuses unsupported text', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'projects-draw-composite-recovery-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const store = createJobStore(directory);
+  const billing = billingStoreFor(store);
+  const draws = drawsStoreFor(store);
+  const actor = { kind: 'agent' } as const;
+  const now = () => '2041-04-07T12:00:00.000Z';
+  const call = (name: string, input: Record<string, unknown>) => runOperation(store, name, input, actor, now);
+  const { progress } = workedDrawPaper();
+  const jobId = progress.jobId;
+  result(call('job.create', { jobId, customerName: 'Synthetic Book Customer', siteLabel: '1 Training Lane' }));
+  result(call('billing.update_settings', { baseRevision: 1, requestId: 'seller', business: sampleBusiness }));
+  result(call('billing.create_customer', {
+    requestId: 'bad-buyer', customerId: 'bad-buyer', name: 'Synthetic Buyer', billingAddress: '10 Oak St \u{1F552}',
+  }));
+  result(call('billing.create_customer', {
+    requestId: 'good-buyer', customerId: 'good-buyer', name: 'Synthetic Buyer', billingAddress: '10 Oak St',
+  }));
+  result(call('documents.load_wording', {
+    baseRevision: 1,
+    requestId: 'wording',
+    pack: { schema: 'wording-pack/v1', source: 'Synthetic', sample: false, papers: { 'draw.authorization': { body: authorization.body } } },
+  }));
+  draws.create(jobId, { requestId: 'seed', contentHash: 'seed', meta: { actor, operation: 'seed', at: now() } },
+    () => ({ book: progress, data: null }));
+
+  // 1. Unsupported Unicode in billTo billingAddress refuses BEFORE keeping any Draw packet or writing either store.
+  const unsupported = call('draws.issue_draw', {
+    jobId, drawId: 'second', baseRevision: 1, requestId: 'issue-bad-unicode', issueDate: '2041-04-07', billToCustomerId: 'bad-buyer',
+  });
+  assert.equal(httpStatus(unsupported), 422);
+  assert.ok(!unsupported.ok && unsupported.error.code === 'invoice_text_unsupported');
+  assert.match(unsupported.error.message, /U\+1F552/);
+  assert.equal(draws.read(jobId)?.revision, 1);
+  assert.equal(billing.read().settings.nextNumber, 1);
+  assert.deepEqual(Object.keys(billing.read().invoices), []);
+  assert.equal((await readdir(directory)).includes('paper'), false);
+
+  // 2. Two-store crash after draws.json commits (billing.json write fails): replay finishes exact composite and number.
+  const issueInput = {
+    jobId, drawId: 'second', baseRevision: 1, requestId: 'issue-two-store', issueDate: '2041-04-07', billToCustomerId: 'good-buyer',
+  };
+  const ledgerTemp = join(directory, 'billing.json.tmp');
+  await mkdir(ledgerTemp);
+  const partial = call('draws.issue_draw', issueInput);
+  await rmdir(ledgerTemp);
+  assert.equal(httpStatus(partial), 503);
+  assert.ok(!partial.ok && partial.error.code === 'draw_invoice_not_saved');
+  const savedIssue = draws.read(jobId)!.book.draws.find((d) => d.drawId === 'second')!.issue!;
+  const expectedComposite = savedIssue.preparedInvoice!.invoicePaper!;
+  assert.equal(savedIssue.preparedInvoice!.invoiceLayout, 1);
+  assert.equal(billing.read().invoices[savedIssue.invoiceId!], undefined);
+
+  const replayed = result<{ replayed: boolean; invoice: { invoiceId: string; number: string } }>(call('draws.issue_draw', issueInput));
+  assert.equal(replayed.replayed, true);
+  assert.equal(replayed.invoice.number, 'INV-0001');
+  assert.equal(billing.read().settings.nextNumber, 2);
+  assert.equal(billing.read().invoices[savedIssue.invoiceId!]?.issue?.paper?.sha256, expectedComposite.sha256);
+  assert.equal(billing.read().invoices[savedIssue.invoiceId!]?.issue?.paperStaged, undefined);
+  const composite = result<DrawPaperFile>(call('paper.invoice', { invoiceId: savedIssue.invoiceId!, preview: true }));
+  const packet = result<DrawPaperFile>(call('paper.draw', { jobId, drawId: 'second', preview: true }));
+  assert.equal(composite.sha256, expectedComposite.sha256);
+
+  // 3. Server read-only binding validation refuses date, tax-rate, and job-label mismatches.
+  const storedFace = billing.read().invoices[savedIssue.invoiceId!]!.issue!.face;
+  assert.throws(() => bindDrawInvoicePacket({ ...storedFace, issueDate: '2041-04-08' }, packet.preview!), /issueDate/);
+  assert.throws(() => bindDrawInvoicePacket({ ...storedFace, taxRateBps: 900 }, packet.preview!), /taxRateBps/);
+  assert.throws(() => bindDrawInvoicePacket(storedFace, { ...packet.preview!, subject: 'Wrong Job Label' }), /subject/);
+
+  // 4. Interrupted post-commit void publication recovers on catchUpInvoicePapers, and hash drift refuses with 500.
+  const realRename = fs.renameSync;
+  const blockVoid = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (String(from).includes('.staging-invoice-')) throw new Error('Simulated void publish interruption');
+    realRename(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    result(call('billing.void_invoice', {
+      invoiceId: savedIssue.invoiceId!, baseRevision: 1, requestId: 'void-staged', reason: 'Synthetic void',
+    }));
+    assert.equal(billing.read().invoices[savedIssue.invoiceId!]?.void?.paperStaged, true);
+  } finally {
+    blockVoid.mock.restore();
+    syncBuiltinESMExports();
+  }
+  const voidRef = billing.read().invoices[savedIssue.invoiceId!]!.void!.paper!;
+  catchUpInvoicePapers(billing, (_id, error) => { throw error; });
+  assert.equal(billing.read().invoices[savedIssue.invoiceId!]?.void?.paperStaged, undefined);
+  assert.equal(result<PaperFile>(call('paper.invoice', { invoiceId: savedIssue.invoiceId! })).sha256, voidRef.sha256);
+
+  // Hash drift on a Draw invoice never rerenders to a different hash.
+  billing.write({ requestId: 'seed-draw-drift', contentHash: 'seed-draw-drift', meta: { actor, at: now(), operation: 'seed' } }, (db) => {
+    const drifted = structuredClone(db.invoices[savedIssue.invoiceId!]!);
+    drifted.invoiceId = 'drifted-draw-invoice';
+    drifted.status = 'issued';
+    drifted.void = null;
+    drifted.issue!.paper = { sha256: '0'.repeat(64), previewSha256: '0'.repeat(64) };
+    drifted.issue!.paperStaged = true;
+    db.invoices[drifted.invoiceId] = drifted;
+    return { subject: 'invoice:drifted-draw-invoice', revision: drifted.revision, data: null };
+  });
+  const driftRefused = call('paper.invoice', { invoiceId: 'drifted-draw-invoice' });
+  assert.equal(httpStatus(driftRefused), 500);
+  assert.ok(!driftRefused.ok && driftRefused.error.code === 'paper_file_damaged');
+
+  // 5. Old pending preparedInvoice (without invoicePaper/invoiceLayout) finishes without creating a composite.
+  const drawsPath = join(directory, 'draws.json');
+  const drawsDb = JSON.parse(await readFile(drawsPath, 'utf8'));
+  const oldPending = structuredClone(drawsDb.jobs[jobId].book.draws.find((d: { drawId: string }) => d.drawId === 'second'));
+  oldPending.drawId = 'old-pending-draw';
+  oldPending.issue.invoiceId = 'inv-old-pending-draw';
+  oldPending.issue.preparedInvoice.sequence = 50;
+  oldPending.issue.preparedInvoice.face.number = 'INV-0050';
+  delete oldPending.issue.preparedInvoice.invoicePaper;
+  delete oldPending.issue.preparedInvoice.invoiceLayout;
+  drawsDb.jobs[jobId].book.draws.push(oldPending);
+  await writeFile(drawsPath, JSON.stringify(drawsDb) + '\n');
+  const caught = catchUpDrawInvoices(billing, draws, now());
+  assert.deepEqual(caught.failed, []);
+  assert.equal(caught.issued.some((item) => item.invoiceId === 'inv-old-pending-draw'), true);
+  const oldInvoice = billing.read().invoices['inv-old-pending-draw']!;
+  assert.equal(oldInvoice.issue?.paper, undefined);
+  assert.equal(oldInvoice.issue?.invoiceLayout, undefined);
+  assert.equal(httpStatus(call('paper.invoice', { invoiceId: 'inv-old-pending-draw' })), 404);
 });
