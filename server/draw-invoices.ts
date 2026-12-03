@@ -18,6 +18,7 @@ import { OperationFailure } from './catalog.ts';
 import { allocateInvoiceNumber, nextNumberHolder, settingsWithWording, type BillingDatabase, type BillingStore } from './billing-store.ts';
 import type { WordingStore } from './documents-store.ts';
 import { ownValue, type DrawsStore } from './draws-store.ts';
+import { finishInvoicePaper } from './paper-operations.ts';
 
 /** What Draws answers show about a Draw's invoice. `missing` means the Draw is issued but its invoice write was lost. */
 export type DrawInvoiceFact = { invoiceId: string; number: string | null; status: InvoiceStatus | 'missing'; replacedByNumber: string | null };
@@ -100,16 +101,23 @@ export function issueDrawInvoice(billing: BillingStore, book: DrawBook, drawId: 
   const issue = draw.issue;
   if (draw.status !== 'issued' || !issue?.invoiceId) return null;
   const invoiceId = issue.invoiceId;
-  if (ownValue(billing.read().invoices, invoiceId)) return fact(billing.read(), invoiceId);
-  const request = { requestId: `draw-invoice:${invoiceId}`, contentHash: invoiceId, meta: { actor: issue.actor, operation: 'draws.issue_draw', at } };
-  const applied = billing.write(request, (database) => {
-    try {
-      return writeDrawInvoice(database, book.jobId, draw, at, billing.wording.read(at));
-    } catch (error) {
-      return asRefusal(error);
-    }
-  });
-  if (applied.status === 'rejected') throw new OperationFailure('request_id_reused', 'This Draw invoice was already written from a different request.', { invoiceId });
+  if (!ownValue(billing.read().invoices, invoiceId)) {
+    const request = { requestId: `draw-invoice:${invoiceId}`, contentHash: invoiceId, meta: { actor: issue.actor, operation: 'draws.issue_draw', at } };
+    const applied = billing.write(request, (database) => {
+      try {
+        return writeDrawInvoice(database, book.jobId, draw, at, billing.wording.read(at));
+      } catch (error) {
+        return asRefusal(error);
+      }
+    });
+    if (applied.status === 'rejected') throw new OperationFailure('request_id_reused', 'This Draw invoice was already written from a different request.', { invoiceId });
+  }
+  try {
+    const saved = ownValue(billing.read().invoices, invoiceId);
+    if (saved) finishInvoicePaper(billing, saved);
+  } catch {
+    // The committed reference and verified staged bytes remain the durable recovery record.
+  }
   return fact(billing.read(), invoiceId);
 }
 
@@ -161,7 +169,16 @@ function writeDrawInvoice(database: BillingDatabase, jobId: string, draw: Draw, 
     draft: { customerId: face.billTo.customerId, jobId, lines: face.lines, taxRateBps: face.taxRateBps, memo: '' },
     number,
     sequence,
-    issue: { issuedAt: issue.preparedInvoice ? issue.issuedAt : at, issueDate: face.issueDate, actor: issue.actor, requestId: issue.requestId, face, digest: faceDigest(face) },
+    issue: {
+      issuedAt: issue.preparedInvoice ? issue.issuedAt : at,
+      issueDate: face.issueDate,
+      actor: issue.actor,
+      requestId: issue.requestId,
+      face,
+      digest: faceDigest(face),
+      ...(prepared.invoicePaper ? { paper: prepared.invoicePaper, paperStaged: true as const } : {}),
+      ...(prepared.invoiceLayout ? { invoiceLayout: prepared.invoiceLayout } : {}),
+    },
     void: null,
     replacesInvoiceId,
     replacedByInvoiceId: null,

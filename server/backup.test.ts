@@ -21,7 +21,9 @@ import { createJobStore } from './job-store.ts';
 import { handleApi } from './local-api.ts';
 import { runOperation, type OperationAnswer } from './operations.ts';
 import { billingStoreFor } from './billing-store.ts';
-import { catchUpStandalonePapers } from './paper-operations.ts';
+import { catchUpDrawInvoices } from './draw-invoices.ts';
+import { drawsStoreFor } from './draws-store.ts';
+import { catchUpInvoicePapers, catchUpStandalonePapers } from './paper-operations.ts';
 import { paperStore } from './paper-store.ts';
 import { crc32, planZip } from './zip.ts';
 
@@ -178,7 +180,7 @@ test('a used install archives and restores every store and issued fingerprint wi
   const manifest = ok<BackupManifest>(answer);
   assert.equal(manifest.schema, 'projects-backup/v1');
   assert.deepEqual(manifest.leftOut, excluded);
-  assert.deepEqual(manifest.counts, { jobs: 2, schedules: 1, drawBooks: 1, invoices: 2, customers: 1, files: 13 });
+  assert.deepEqual(manifest.counts, { jobs: 2, schedules: 1, drawBooks: 1, invoices: 2, customers: 1, files: 15 });
   const expected = [...before].filter(([path]) => !excluded.includes(path)).sort(([a], [b]) => a < b ? -1 : 1);
   assert.deepEqual(manifest.entries, expected.map(([path, bytes]) => ({ path, byteLength: bytes.length, sha256: digest(bytes) })));
   assert.equal(manifest.totalBytes, expected.reduce((sum, [, bytes]) => sum + bytes.length, 0));
@@ -198,6 +200,7 @@ test('a used install archives and restores every store and issued fingerprint wi
     ['job.list'], ['schedule.read', { jobId }], ['draws.get_book', { jobId }], ['draws.reprint_packet', { jobId, drawId }], ['paper.draw', { jobId, drawId, preview: true }],
     ['billing.get_settings'], ['billing.list_customers'], ['billing.list_invoices'], ['billing.reprint_invoice', { invoiceId: voidId }],
     ['billing.reprint_invoice', { invoiceId: invoice.invoiceId }], ['paper.invoice', { invoiceId: voidId, preview: true }],
+    ['paper.invoice', { invoiceId: invoice.invoiceId, preview: true }],
     ['billing.read_logo'], ['theme.list'], ['documents.wording_status'],
     ['documents.read_wording', { paper: 'waiver.conditional_progress' }], ['draws.read_bill_document', { jobId, billId }],
     ['contract.read_signed_copy', { jobId }], ['preview.read', { jobId }], ['theme.get', { id: theme.id }],
@@ -266,8 +269,16 @@ test('a backpressured ZIP queues a write to both Draws and Billing and has a con
   assert.deepEqual(files(restored), before);
   const after = files(original);
   const changed = [...after.keys()].filter((path) => !before.has(path) || !after.get(path)?.equals(before.get(path)!)).sort();
-  const { sha256 } = ok<{ sha256: string }>((await api.post('paper.draw', { jobId, drawId })).answer);
-  assert.deepEqual(changed, ['billing.json', 'draws.json', `paper/${sha256}/file.json`, `paper/${sha256}/file.pdf`]);
+  const { sha256: drawSha } = ok<{ sha256: string }>((await api.post('paper.draw', { jobId, drawId })).answer);
+  const { invoices } = ok<{ invoices: Array<{ invoiceId: string; kind: string }> }>((await api.post('billing.list_invoices', { jobId })).answer);
+  const drawInvoiceId = invoices.find((item) => item.kind === 'draw')!.invoiceId;
+  const { sha256: compositeSha } = ok<{ sha256: string }>((await api.post('paper.invoice', { invoiceId: drawInvoiceId })).answer);
+  assert.notEqual(compositeSha, drawSha);
+  assert.deepEqual(changed, [
+    'billing.json', 'draws.json',
+    `paper/${drawSha}/file.json`, `paper/${drawSha}/file.pdf`,
+    `paper/${compositeSha}/file.json`, `paper/${compositeSha}/file.pdf`,
+  ].sort());
   const recovery = await start(t, restored);
   for (const [name, input] of [['draws.reprint_packet', { jobId, drawId }], ['billing.list_invoices', { jobId }]] as const) {
     assert.notDeepEqual(await api.post(name, input), await recovery.post(name, input));
@@ -704,4 +715,187 @@ test('standalone invoice backup archives verified staged issue and void bytes at
     }
     assert.equal((await api.post('backup.export')).status, 200, label);
   }
+});
+
+test('draw invoice composite backup archives intermediate, staged issue and void bytes at canonical paths, refuses corruption, and restores without the renderer', async (t) => {
+  const { root, original, restored } = housing(t);
+  const api = await start(t, original);
+  const issue = usedInstall(api);
+
+  // 1. Two-store interruption: draws.json commits packet + prepared composite, before billing.json writes the invoice.
+  const ledgerTemp = join(original, 'billing.json.tmp');
+  mkdirSync(ledgerTemp);
+  const partial = await api.post('draws.issue_draw', issue);
+  rmdirSync(ledgerTemp);
+  assert.equal(partial.status, 503);
+  assert.ok(!partial.answer.ok && partial.answer.error.code === 'draw_invoice_not_saved');
+
+  const drawsMid = JSON.parse(readFileSync(join(original, 'draws.json'), 'utf8'));
+  const drawIssue = drawsMid.jobs[jobId].book.draws.find((item: { drawId: string }) => item.drawId === drawId).issue;
+  const drawInvoiceId = drawIssue.invoiceId as string;
+  const packetSha = drawIssue.paper.sha256 as string;
+  const compositeSha = drawIssue.preparedInvoice.invoicePaper.sha256 as string;
+  assert.equal(drawIssue.preparedInvoice.invoiceLayout, 1);
+  assert.notEqual(compositeSha, packetSha);
+  assert.equal(fs.existsSync(join(original, 'paper', compositeSha)), false);
+  assert.equal(fs.existsSync(join(original, 'paper', `.staging-invoice-${compositeSha}`, 'file.pdf')), true);
+  assert.equal(JSON.parse(readFileSync(join(original, 'billing.json'), 'utf8')).invoices[drawInvoiceId], undefined);
+  const midDiskBefore = files(original);
+
+  // Backup during the intermediate two-store crash window archives BOTH packet and staged composite at canonical paths.
+  const midManifest = ok<BackupManifest>((await api.post('backup.export')).answer);
+  assert.deepEqual(files(original), midDiskBefore, 'intermediate backup.export must not mutate disk');
+  assert.equal(midManifest.leftOut.includes(`paper/.staging-invoice-${compositeSha}`), false);
+  for (const sha of [packetSha, compositeSha]) {
+    assert.ok(midManifest.entries.some((entry) => entry.path === `paper/${sha}/file.pdf` && entry.sha256 === sha));
+    assert.ok(midManifest.entries.some((entry) => entry.path === `paper/${sha}/file.json`));
+  }
+
+  // backup.read_entry resolves the intermediate staged composite at its canonical path before Billing writes.
+  const midRead = await api.post('backup.read_entry', { path: `paper/${compositeSha}/file.pdf`, sha256: compositeSha });
+  assert.equal(midRead.status, 200);
+  assert.equal(digest(Buffer.from(ok<{ bytesBase64: string }>(midRead.answer).bytesBase64, 'base64')), compositeSha);
+
+  // ZIP from the intermediate window restores canonical files and completes startup catch-up without the renderer.
+  const midZipResponse = await fetch(api.url + '/api/backup');
+  assert.equal(midZipResponse.status, 200);
+  const midZipBytes = Buffer.from(await midZipResponse.arrayBuffer());
+  const midRestored = join(root, 'restored-mid-draw');
+  assert.deepEqual({ ...extract(midZipBytes, root, midRestored), madeAt: midManifest.madeAt }, midManifest);
+  assert.equal(digest(readFileSync(join(midRestored, 'paper', compositeSha, 'file.pdf'))), compositeSha);
+  const realReadFileSync = fs.readFileSync;
+  const blockFontsMid = t.mock.method(fs, 'readFileSync', (...args: Parameters<typeof realReadFileSync>) => {
+    if (String(args[0]).endsWith('.ttf')) throw new Error('Renderer font loading is blocked in Draw restore proof');
+    return realReadFileSync(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const restoredMidApi = await start(t, midRestored);
+    const caught = catchUpDrawInvoices(billingStoreFor(restoredMidApi.store), drawsStoreFor(restoredMidApi.store), at);
+    assert.deepEqual(caught.failed, []);
+    assert.equal(caught.issued.some((item) => item.invoiceId === drawInvoiceId), true);
+    catchUpInvoicePapers(billingStoreFor(restoredMidApi.store), (_id, error) => { throw error; });
+    const restoredBilling = JSON.parse(readFileSync(join(midRestored, 'billing.json'), 'utf8'));
+    assert.equal(restoredBilling.invoices[drawInvoiceId].issue.paper.sha256, compositeSha);
+    assert.equal(restoredBilling.invoices[drawInvoiceId].issue.paperStaged, undefined);
+    const readBack = ok<{ sha256: string; bytesBase64: string }>((await restoredMidApi.post('paper.invoice', { invoiceId: drawInvoiceId })).answer);
+    assert.equal(readBack.sha256, compositeSha);
+    assert.equal(digest(Buffer.from(readBack.bytesBase64, 'base64')), compositeSha);
+  } finally {
+    blockFontsMid.mock.restore();
+    syncBuiltinESMExports();
+  }
+
+  // Missing or corrupt staged composite during the intermediate window refuses backup with 503 and mutates nothing.
+  const stagedCompositePdf = join(original, 'paper', `.staging-invoice-${compositeSha}`, 'file.pdf');
+  const origCompositeBytes = readFileSync(stagedCompositePdf);
+  const damagedBytes = Buffer.from(origCompositeBytes);
+  damagedBytes[damagedBytes.length - 2] ^= 1;
+  writeFileSync(stagedCompositePdf, damagedBytes);
+  const midDamagedDisk = files(original);
+  const midRefused = await api.post('backup.export');
+  assert.equal(midRefused.status, 503);
+  assert.ok(!midRefused.answer.ok && midRefused.answer.error.code === 'backup_incomplete_invoice_paper');
+  assert.deepEqual(midRefused.answer.error.details, { jobId, drawId, invoiceId: drawInvoiceId, paper: 'draw_invoice', sha256: compositeSha });
+  assert.deepEqual(files(original), midDamagedDisk);
+  writeFileSync(stagedCompositePdf, origCompositeBytes);
+
+  // 2. Finish the Draw invoice, verify backup.read_entry works across stage-to-final rename, then interrupt void publish.
+  const finished = await api.post('draws.finish_invoice', { jobId, drawId, invoiceId: drawInvoiceId });
+  assert.equal(finished.status, 200);
+  const afterPublishRead = await api.post('backup.read_entry', { path: `paper/${compositeSha}/file.pdf`, sha256: compositeSha });
+  assert.equal(afterPublishRead.status, 200);
+  assert.deepEqual(afterPublishRead.answer, midRead.answer);
+
+  const realRename = fs.renameSync;
+  const blockVoidPublish = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (String(from).includes('.staging-invoice-')) throw new Error('Simulated crash before Draw void composite publish');
+    realRename(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    const voided = await api.post('billing.void_invoice', {
+      invoiceId: drawInvoiceId, baseRevision: 1, requestId: 'void-draw-staged', reason: 'Synthetic Draw void',
+    });
+    assert.equal(voided.status, 200);
+  } finally {
+    blockVoidPublish.mock.restore();
+    syncBuiltinESMExports();
+  }
+  const billingVoided = JSON.parse(readFileSync(join(original, 'billing.json'), 'utf8'));
+  const drawRec = billingVoided.invoices[drawInvoiceId];
+  const voidPacketSha = drawRec.void.packetPaper.sha256 as string;
+  const voidCompositeSha = drawRec.void.paper.sha256 as string;
+  assert.equal(drawRec.void.paperStaged, true);
+  assert.equal(new Set([packetSha, compositeSha, voidPacketSha, voidCompositeSha]).size, 4);
+
+  // Same-length mutation of staged Draw void composite after backupZip preflight aborts before central directory.
+  const voidStagedPdfPath = join(original, 'paper', `.staging-invoice-${voidCompositeSha}`, 'file.pdf');
+  const origVoidComposite = readFileSync(voidStagedPdfPath);
+  const liveZip = backupZip(original, new Date(at));
+  const mutatedVoid = Buffer.from(origVoidComposite);
+  mutatedVoid[mutatedVoid.length - 2] ^= 1;
+  writeFileSync(voidStagedPdfPath, mutatedVoid);
+  const zipChunks: Buffer[] = [];
+  assert.throws(() => { for (const chunk of liveZip.chunks()) zipChunks.push(chunk); },
+    (error: Error & { code?: string }) => error.code === 'backup_changed');
+  assert.equal(Buffer.concat(zipChunks).includes(Buffer.from([0x50, 0x4b, 0x05, 0x06])), false);
+  writeFileSync(voidStagedPdfPath, origVoidComposite);
+
+  // Reassemble all 4 Draw PDFs + stores via backup.read_entry and restore without the renderer.
+  const voidManifest = ok<BackupManifest>((await api.post('backup.export')).answer);
+  for (const sha of [packetSha, compositeSha, voidPacketSha, voidCompositeSha]) {
+    assert.ok(voidManifest.entries.some((entry) => entry.path === `paper/${sha}/file.pdf` && entry.sha256 === sha));
+    assert.ok(voidManifest.entries.some((entry) => entry.path === `paper/${sha}/file.json`));
+  }
+  for (const entry of voidManifest.entries) {
+    const read = await api.post('backup.read_entry', { path: entry.path, sha256: entry.sha256 });
+    assert.equal(read.status, 200, entry.path);
+    const bytes = Buffer.from(ok<{ bytesBase64: string }>(read.answer).bytesBase64, 'base64');
+    assert.equal(digest(bytes), entry.sha256, entry.path);
+    mkdirSync(join(restored, entry.path, '..'), { recursive: true });
+    writeFileSync(join(restored, entry.path), bytes);
+  }
+  const blockFontsVoid = t.mock.method(fs, 'readFileSync', (...args: Parameters<typeof realReadFileSync>) => {
+    if (String(args[0]).endsWith('.ttf')) throw new Error('Renderer font loading is blocked in Draw void restore proof');
+    return realReadFileSync(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const restoredVoidApi = await start(t, restored);
+    catchUpInvoicePapers(billingStoreFor(restoredVoidApi.store), (_id, error) => { throw error; });
+    assert.equal(JSON.parse(readFileSync(join(restored, 'billing.json'), 'utf8')).invoices[drawInvoiceId].void.paperStaged, undefined);
+    assert.equal(ok<{ sha256: string }>((await restoredVoidApi.post('paper.invoice', { invoiceId: drawInvoiceId })).answer).sha256, voidCompositeSha);
+    assert.equal(ok<{ sha256: string }>((await restoredVoidApi.post('paper.draw', { jobId, drawId, invoiceId: drawInvoiceId })).answer).sha256, voidPacketSha);
+    assert.equal(digest(readFileSync(join(restored, 'paper', compositeSha, 'file.pdf'))), compositeSha);
+    assert.equal(digest(readFileSync(join(restored, 'paper', packetSha, 'file.pdf'))), packetSha);
+  } finally {
+    blockFontsVoid.mock.restore();
+    syncBuiltinESMExports();
+  }
+
+  // 3. Legacy Draw invoice (packetPaper only, no issue.paper/invoiceLayout) and old pending preparedInvoice back up cleanly.
+  const billingPath = join(original, 'billing.json');
+  const db = JSON.parse(readFileSync(billingPath, 'utf8'));
+  const legacyDraw = structuredClone(db.invoices[drawInvoiceId]);
+  legacyDraw.invoiceId = 'inv-legacy-draw';
+  legacyDraw.number = 'INV-0099';
+  legacyDraw.sequence = 99;
+  legacyDraw.status = 'issued';
+  legacyDraw.void = null;
+  delete legacyDraw.issue.paper;
+  delete legacyDraw.issue.paperStaged;
+  delete legacyDraw.issue.invoiceLayout;
+  db.invoices['inv-legacy-draw'] = legacyDraw;
+  writeFileSync(billingPath, JSON.stringify(db) + '\n');
+  const drawsPath = join(original, 'draws.json');
+  const drawsDb = JSON.parse(readFileSync(drawsPath, 'utf8'));
+  const oldPending = structuredClone(drawsDb.jobs[jobId].book.draws.find((item: { drawId: string }) => item.drawId === drawId));
+  oldPending.drawId = 'old-pending';
+  oldPending.issue.invoiceId = 'inv-old-pending-not-in-billing';
+  delete oldPending.issue.preparedInvoice.invoicePaper;
+  delete oldPending.issue.preparedInvoice.invoiceLayout;
+  drawsDb.jobs[jobId].book.draws.push(oldPending);
+  writeFileSync(drawsPath, JSON.stringify(drawsDb) + '\n');
+  assert.equal((await api.post('backup.export')).status, 200);
 });
