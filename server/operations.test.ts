@@ -1478,3 +1478,113 @@ test('document attach preserves a saved payload occupying another attachment’s
   assert.equal(replay.revision, 2);
   assert.deepEqual(readFileSync(join(store.directory, 'jobs.json')), jobBytes);
 }));
+
+// ---------------------------------------------------------------------------------------------------------------
+// Jobs and Estimate saves when Windows still holds jobs.json after the store's bounded retry.
+
+/** Decide each rename onto jobs.json; count the attempts. */
+function heldJobsSave(t: TestContext, store: JobStore, decide: () => string | null) {
+  const destination = join(store.directory, 'jobs.json');
+  const rename = fs.renameSync;
+  let attempts = 0;
+  const stub = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (String(to) === destination) {
+      attempts += 1;
+      const code = decide();
+      if (code) throw Object.assign(new Error(`synthetic ${code} replacing ${destination}`), { code, syscall: 'rename' });
+    }
+    rename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    stub.mock.restore();
+    syncBuiltinESMExports();
+  });
+  return { attempts: () => attempts };
+}
+
+function savedJob(store: JobStore, jobId: string) {
+  const bytes = readFileSync(join(store.directory, 'jobs.json'));
+  const job = (JSON.parse(bytes.toString('utf8')) as { jobs: Record<string, { revision: number; history: { opId: string }[]; operations?: Record<string, unknown> }> }).jobs[jobId]!;
+  return { bytes, revision: job.revision, history: job.history.map(({ opId }) => opId), receipts: Object.keys(job.operations ?? {}).sort() };
+}
+
+function assertJobSaveBusy(answer: OperationAnswer, jobId: string, directory: string) {
+  refused(answer, 'job_save_busy');
+  assert.equal(httpStatus(answer), 423);
+  if (!answer.ok) {
+    assert.deepEqual(answer.error.details, { jobId });
+    assert.match(answer.error.message, /not committed.*Send the same request again/);
+    assert.equal(answer.error.message.includes(directory), false, 'no local path is exposed');
+  }
+}
+
+for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
+  test(`a revisioned job write held by ${code} on every attempt answers 423 job_save_busy, then the same request saves once`, (t) => withStore((store) => {
+    const call = caller(store);
+    const jobId = 'SYN-JOB-HELD';
+    ok(call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
+    const before = savedJob(store, jobId);
+    let held = true;
+    const save = heldJobsSave(t, store, () => (held ? code : null));
+    const update = { jobId, baseRevision: 1, requestId: 'held-update', siteLabel: '200 Synthetic Street' };
+
+    assertJobSaveBusy(call('job.update_details', update), jobId, store.directory);
+    assert.equal(save.attempts(), 5, 'the store\'s bounded schedule');
+    // The previous database, revision, history and receipt table are unchanged.
+    const after = savedJob(store, jobId);
+    assert.deepEqual(after, before);
+    // A stale or changed request is still answered by the existing rules, without a save attempt.
+    refused(call('job.update_details', { ...update, baseRevision: 2, requestId: 'held-stale' }), 'stale_base_revision');
+    assert.equal(save.attempts(), 5);
+
+    held = false;
+    assert.equal(revisionOf(call('job.update_details', update)), 2);
+    const replay = ok(call('job.update_details', update));
+    assert.deepEqual([replay.revision, replay.replayed], [2, true]);
+    assert.equal(save.attempts(), 6);
+    assert.deepEqual(savedJob(store, jobId).history, ['held-update']);
+  }));
+}
+
+test('job.create held through every attempt answers 423 job_save_busy, then the same request creates the job once', (t) => withStore((store) => {
+  const call = caller(store);
+  const create = { jobId: 'SYN-JOB-NEW', customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' };
+  ok(call('job.create', { ...create, jobId: 'SYN-JOB-OTHER' }));
+  const before = readFileSync(join(store.directory, 'jobs.json'));
+  let held = true;
+  const save = heldJobsSave(t, store, () => (held ? 'EBUSY' : null));
+  assertJobSaveBusy(call('job.create', create), create.jobId, store.directory);
+  assert.equal(save.attempts(), 5);
+  assert.deepEqual(readFileSync(join(store.directory, 'jobs.json')), before);
+  assert.equal(store.readJob(create.jobId), null);
+
+  held = false;
+  const created = ok(call('job.create', create));
+  assert.deepEqual([created.revision, created.replayed], [1, false]);
+  assert.equal(ok(call('job.create', create)).replayed, true);
+  assert.equal(save.attempts(), 6);
+}));
+
+test('an Estimate write held briefly is waited out and saves one revision', (t) => withStore((store) => {
+  const call = caller(store);
+  const jobId = 'SYN-JOB-BRIEF';
+  ok(call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
+  let failures = 2;
+  const save = heldJobsSave(t, store, () => (failures-- > 0 ? 'EACCES' : null));
+  assert.equal(revisionOf(call('estimate.start', { jobId, baseRevision: 1, requestId: 'brief-start' })), 2);
+  assert.equal(save.attempts(), 3);
+  assert.deepEqual(savedJob(store, jobId).history, ['brief-start']);
+}));
+
+test('another job save error gets one attempt and keeps its own error', (t) => withStore((store) => {
+  const call = caller(store);
+  const jobId = 'SYN-JOB-EIO';
+  ok(call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
+  const before = savedJob(store, jobId);
+  const save = heldJobsSave(t, store, () => 'EIO');
+  assert.throws(() => call('job.update_details', { jobId, baseRevision: 1, requestId: 'eio-update', siteLabel: '200 Synthetic Street' }),
+    (error) => (error as NodeJS.ErrnoException).code === 'EIO' && !(error instanceof OperationFailure));
+  assert.equal(save.attempts(), 1);
+  assert.deepEqual(savedJob(store, jobId), before);
+}));
