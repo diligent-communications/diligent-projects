@@ -1,7 +1,7 @@
 import type { Business } from '../billing/model.ts';
 import type { InvoiceWaiver } from '../billing/waiver.ts';
 import { scheduleImpactText } from '../draws/change-orders.ts';
-import { DrawsError, formatMoney } from '../draws/model.ts';
+import { DrawsError, formatMoney, type DrawPaperFacts } from '../draws/model.ts';
 import { billedChangeOrders, sha256Hex, type DrawPacketView } from '../draws/packet.ts';
 import type { FixedTableColumn, PaperDescription, PaperIdentity, PaperLogo, PaperSection, PaperText } from './paper.ts';
 
@@ -26,6 +26,7 @@ export function drawPaper(packet: DrawPacketView, business: Business, logo?: Pap
   const billed = sections.flatMap(({ rows }) => rows.filter(({ values }) => values[2] !== 0));
   const omitted = cover.rowCount - 8;
   const percent = cover.billedTenths == null ? null : (cover.billedTenths / 10).toFixed(1);
+  const split = packet.final ? finalBalanceSplit(packet) : null;
   const footer = { left: business.name, center: `${packet.jobLabel}  •  ${drawName}` };
   const signer = business.signerName.trim();
   const signatureLines = [
@@ -106,10 +107,13 @@ export function drawPaper(packet: DrawPacketView, business: Business, logo?: Pap
           { kind: 'metric-boxes', entries: [
             { label: 'Approved contract', value: formatMoney(cover.approvedCents) },
             { label: 'Previously billed', value: formatMoney(cover.previousCents) },
-            { label: 'Balance after this draw', value: formatMoney(cover.balanceCents) },
+            ...(split ? [
+              { label: 'Remaining work', value: formatMoney(split.remainingWorkCents) },
+              { label: 'Unused Contingency', value: formatMoney(split.unusedContingencyCents) },
+            ] : [{ label: 'Balance after this draw', value: formatMoney(cover.balanceCents) }]),
           ] },
           { kind: 'progress', portion: cover.billedTenths == null ? null : cover.billedTenths / 1000,
-            detail: `${percent == null ? '' : `${percent}% billed through ${drawName}  •  `}${formatMoney(cover.billedCents)} total billed`,
+            detail: `${percent == null ? '' : `${percent}% ${split ? 'of approved contract ' : ''}billed through ${drawName}  •  `}${formatMoney(cover.billedCents)} total billed`,
           },
           { kind: 'work-list', heading: 'Work included in this draw',
             entries: billed.slice(0, 8).map((row) => ({ name: row.name, amount: formatMoney(row.values[2]), detail: row.coverDetail })),
@@ -144,6 +148,22 @@ export function drawPaper(packet: DrawPacketView, business: Business, logo?: Pap
       ...(waiverPage ? [waiverPage] : []),
     ],
   };
+}
+
+/**
+ * A Final Draw's balance after the Draw, split into remaining work and unused Contingency. The unused pool is the
+ * packet's frozen, digested `contingency.remainingAfterCents`; the remaining work is the rest of the frozen cover
+ * balance, so the two add up to it, and stays unknown when the balance is.
+ *
+ * Whether to split follows the paper's frozen `pool` fact: the packet builder sets it for a job that has ever had a
+ * pool, including one funded earlier and unfunded since. A job that never had a pool has no split, whatever its
+ * estimate categories and lines are called, and so does a packet frozen before the fact existed.
+ */
+export function finalBalanceSplit(packet: { paper?: DrawPaperFacts; contingency: { remainingAfterCents: number } }): { remainingWorkCents: number | null; unusedContingencyCents: number } | null {
+  if (!packet.paper?.pool) return null;
+  const unusedContingencyCents = packet.contingency.remainingAfterCents;
+  const { balanceCents } = packet.paper.cover;
+  return { remainingWorkCents: balanceCents == null ? null : balanceCents - unusedContingencyCents, unusedContingencyCents };
 }
 
 export function drawPaperIdentity(paper: PaperDescription): PaperIdentity {
