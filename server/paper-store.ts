@@ -11,6 +11,21 @@ type PaperMetadata = KeptPaper & { preview?: PaperDescription };
 const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 const paperFolder = 'paper';
 export const paperBackupFiles = { files: new RegExp('^' + paperFolder + '/[a-f0-9]{64}/file\\.(json|pdf)$') };
+/** The canonical pair of one kept PDF, as data-folder paths. */
+export const keptPaperPaths = (sha256: string) => ({ pdf: `${paperFolder}/${sha256}/file.pdf`, metadata: `${paperFolder}/${sha256}/file.json` });
+
+/** Whether metadata describes the PDF with this digest and length. Readers and the backup apply the same rule. */
+export function describesKeptPdf(metadata: unknown, sha256: string, byteLength: number): metadata is PaperMetadata {
+  if (!metadata || typeof metadata !== 'object') return false;
+  const { sha256: named, byteLength: length, mediaType, fileName, layout } = metadata as Record<string, unknown>;
+  const { name, version } = (layout && typeof layout === 'object' ? layout : {}) as Record<string, unknown>;
+  return named === sha256 && length === byteLength && mediaType === 'application/pdf' && typeof fileName === 'string'
+    && typeof name === 'string' && Number.isInteger(version);
+}
+
+/** Whether a committed reference's preview is the one kept beside its PDF. */
+export const keepsPreview = (metadata: PaperMetadata, reference: KeptDrawPaper) =>
+  !!metadata.preview && previewDigest(metadata.preview) === reference.previewSha256;
 
 export function paperStore(directory: string) {
   const folder = join(directory, paperFolder);
@@ -23,9 +38,9 @@ export function paperStore(directory: string) {
     if (!/^[0-9a-f]{64}$/.test(sha256)) damaged(sha256);
     try {
       const root = join(folder, sha256);
-      const metadata = JSON.parse(readFileSync(join(root, 'file.json'), 'utf8')) as PaperMetadata;
+      const metadata = JSON.parse(readFileSync(join(root, 'file.json'), 'utf8')) as unknown;
       const bytes = readFileSync(join(root, 'file.pdf'));
-      if (metadata.sha256 !== sha256 || metadata.byteLength !== bytes.length || digest(bytes) !== sha256) damaged(sha256);
+      if (!describesKeptPdf(metadata, sha256, bytes.length) || digest(bytes) !== sha256) damaged(sha256);
       return { metadata, bytes };
     } catch {
       return damaged(sha256);
@@ -70,8 +85,8 @@ export function paperStore(directory: string) {
     },
     readPreview(reference: KeptDrawPaper): PaperDescription {
       const { metadata } = readEntry(reference.sha256);
-      if (!metadata.preview || previewDigest(metadata.preview) !== reference.previewSha256) return damaged(reference.sha256);
-      return metadata.preview;
+      if (!keepsPreview(metadata, reference)) return damaged(reference.sha256);
+      return metadata.preview!;
     },
   };
 }

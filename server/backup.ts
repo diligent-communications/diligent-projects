@@ -1,14 +1,15 @@
 import { createHash } from 'node:crypto';
-import { closeSync, fstatSync, openSync, readFileSync, readSync, readdirSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { billingBackupFiles } from './billing-store.ts';
 import { invalid, OperationFailure } from './catalog.ts';
 import { wordingBackupFiles } from './documents-store.ts';
 import { drawsBackupFiles } from './draws-store.ts';
 import { jobBackupFiles } from './job-store.ts';
-import { paperBackupFiles } from './paper-store.ts';
+import { describesKeptPdf, keepsPreview, keptPaperPaths, paperBackupFiles } from './paper-store.ts';
 import { scheduleBackupFiles } from './schedule-store.ts';
 import { themeBackupFiles } from './theme-store.ts';
+import type { KeptDrawPaper } from '../src/documents/paper.ts';
 import { checkZipSize, crc32, planZip } from './zip.ts';
 
 export type BackupEntry = { path: string; byteLength: number; sha256: string };
@@ -24,6 +25,7 @@ export type BackupManifest = {
 };
 
 type InventoryEntry = { sourcePath: string; path: string; unclaimed: boolean };
+type KeptEntry = InventoryEntry & { byteLength: number; sha256: string; crc: number; bytes?: Buffer };
 const stores: readonly { record?: string; files?: RegExp }[] = [
   jobBackupFiles, scheduleBackupFiles, drawsBackupFiles, billingBackupFiles, wordingBackupFiles, themeBackupFiles, paperBackupFiles,
 ];
@@ -117,10 +119,12 @@ function fingerprint(directory: string, path: string, readChunk?: (bytes: Buffer
   return { byteLength, sha256: sha256.digest('hex'), crc };
 }
 
-function record(directory: string, entries: Set<string>, path: string): Record<string, object | undefined> {
-  if (!entries.has(path)) return {};
+/** Parse the bytes the preflight hashed, so counts and kept-paper checks describe the archived record. */
+function record(entries: Map<string, KeptEntry>, path: string): Record<string, unknown> {
+  const entry = entries.get(path);
+  if (!entry || entry.unclaimed) return {};
   try {
-    const value = JSON.parse(readFileSync(join(directory, path), 'utf8'));
+    const value = JSON.parse(entry.bytes!.toString('utf8'));
     if (value && typeof value === 'object' && !Array.isArray(value)) return value;
   } catch {
     // Inventory found this store record. An unreadable record must fail the export.
@@ -128,17 +132,76 @@ function record(directory: string, entries: Set<string>, path: string): Record<s
   unreadable(path);
 }
 
+const held = (path: string) => stores.some((store) => store.record === path) || /^paper\/[a-f0-9]{64}\/file\.json$/.test(path);
+const table = (value: unknown) => (value && typeof value === 'object' && !Array.isArray(value) ? value : {}) as Record<string, unknown>;
+
+/**
+ * Every kept PDF that the snapshotted Billing and Draws records commit to: each Draw invoice's packet, the void copy
+ * of a voided one beside its original, and each issued Draw's packet. Records from before kept PDFs refer to none.
+ */
+function committedPapers(billing: Record<string, unknown>, draws: Record<string, unknown>) {
+  const papers: { reference: unknown; label: string; details: Record<string, unknown> }[] = [];
+  for (const value of Object.values(table(billing.invoices))) {
+    const invoice = table(value);
+    const named = { invoiceId: invoice.invoiceId, number: invoice.number };
+    if (invoice.packetPaper !== undefined) papers.push({ reference: invoice.packetPaper, label: 'invoice ' + String(invoice.number), details: { ...named, paper: 'invoice' } });
+    const voided = table(invoice.void);
+    if (voided.packetPaper !== undefined) papers.push({ reference: voided.packetPaper, label: 'the void copy of invoice ' + String(invoice.number), details: { ...named, paper: 'void' } });
+  }
+  for (const [jobId, value] of Object.entries(table(draws.jobs))) {
+    const book = table(table(value).book);
+    for (const item of Array.isArray(book.draws) ? book.draws : []) {
+      const draw = table(item);
+      const issue = table(draw.issue);
+      if (issue.paper !== undefined) papers.push({ reference: issue.paper, label: 'Draw ' + String(issue.drawNumber) + ' of job ' + jobId, details: { jobId, drawId: draw.drawId, paper: 'draw' } });
+    }
+  }
+  return papers;
+}
+
+/** Refuse the whole backup unless each committed PDF and its metadata are in it, unchanged, at their canonical paths. */
+function checkCommittedPapers(entries: Map<string, KeptEntry>, billing: Record<string, unknown>, draws: Record<string, unknown>) {
+  for (const { reference, label, details } of committedPapers(billing, draws)) {
+    const { sha256, previewSha256 } = table(reference);
+    const valid = typeof sha256 === 'string' && /^[a-f0-9]{64}$/.test(sha256) && typeof previewSha256 === 'string';
+    const paths = valid ? keptPaperPaths(sha256) : undefined;
+    const pdf = paths && entries.get(paths.pdf);
+    const metadata = paths && entries.get(paths.metadata);
+    let whole = false;
+    if (pdf && metadata && pdf.sha256 === sha256) {
+      try {
+        const described = JSON.parse(metadata.bytes!.toString('utf8')) as unknown;
+        whole = describesKeptPdf(described, sha256, pdf.byteLength) && keepsPreview(described, reference as KeptDrawPaper);
+      } catch {
+        // Unreadable metadata leaves the copy incomplete.
+      }
+    }
+    if (!whole) {
+      throw new OperationFailure('backup_incomplete_invoice_paper',
+        'The backup was not made: the kept PDF of ' + label + ' is missing or damaged. Put back that file from an earlier backup, then try again.',
+        { ...details, sha256 });
+    }
+  }
+}
+
 function snapshot(directory: string, madeAt: string) {
   // Inventory and preflight are synchronous like the stores' writes. Every byte
   // is checked before a response can advertise the backup as a whole.
   const { entries, excluded } = inventory(directory);
-  const kept = entries.map((entry) => ({ ...entry, ...fingerprint(directory, entry.sourcePath) }));
+  const kept: KeptEntry[] = entries.map((entry) => {
+    if (entry.unclaimed || !held(entry.path)) return { ...entry, ...fingerprint(directory, entry.sourcePath) };
+    const chunks: Buffer[] = [];
+    const facts = fingerprint(directory, entry.sourcePath, (bytes) => chunks.push(bytes));
+    return { ...entry, ...facts, bytes: Buffer.concat(chunks) };
+  });
+  const byPath = new Map(kept.map((entry) => [entry.path, entry]));
   const names = new Set(entries.filter((entry) => !entry.unclaimed).map((entry) => entry.path));
-  const jobs = record(directory, names, jobBackupFiles.record);
-  const schedules = record(directory, names, scheduleBackupFiles.record);
-  const draws = record(directory, names, drawsBackupFiles.record);
-  const billing = record(directory, names, billingBackupFiles.record);
-  const count = (table: object | undefined) => Object.keys(table ?? {}).length;
+  const jobs = record(byPath, jobBackupFiles.record);
+  const schedules = record(byPath, scheduleBackupFiles.record);
+  const draws = record(byPath, drawsBackupFiles.record);
+  const billing = record(byPath, billingBackupFiles.record);
+  checkCommittedPapers(byPath, billing, draws);
+  const count = (value: unknown) => Object.keys(table(value)).length;
   const manifest: BackupManifest = {
     schema: 'projects-backup/v1',
     madeAt,
@@ -181,6 +244,18 @@ export function readBackupEntry(directory: string, path: string, sha256: string,
   return { path, sha256, byteLength: entry.byteLength, offset, bytesBase64: Buffer.concat(range).toString('base64') };
 }
 
+/** Stream an entry and stop before the next one, and the ZIP's directory, unless it still has the preflight's bytes. */
+function* unchangedChunks(directory: string, entry: KeptEntry): Generator<Buffer> {
+  const sha256 = createHash('sha256');
+  for (const bytes of fileChunks(directory, entry.sourcePath, entry.byteLength)) {
+    sha256.update(bytes);
+    yield bytes;
+  }
+  if (sha256.digest('hex') !== entry.sha256) {
+    throw new OperationFailure('backup_changed', entry.sourcePath + ' changed while the backup was made. Start again.', { path: entry.path });
+  }
+}
+
 export function backupZip(directory: string, now: Date) {
   const { manifest, kept } = snapshot(directory, now.toISOString());
   const manifestBytes = Buffer.from(JSON.stringify(manifest) + '\n');
@@ -194,12 +269,12 @@ export function backupZip(directory: string, now: Date) {
   const date = pad(now.getFullYear(), 4) + pad(now.getMonth() + 1) + pad(now.getDate());
   const time = pad(now.getHours()) + pad(now.getMinutes()) + pad(now.getSeconds());
   const fileName = 'projects-backup-' + date + '-' + time + '.zip';
-  const sources = new Map(kept.map((entry) => [entry.path, entry.sourcePath]));
+  const sources = new Map(kept.map((entry) => [entry.path, entry]));
   function* chunks() {
     for (const entry of zip.local) {
       yield entry.header;
       if (entry.path === 'backup.json') yield manifestBytes;
-      else yield* fileChunks(directory, sources.get(entry.path)!, entry.byteLength);
+      else yield* unchangedChunks(directory, sources.get(entry.path)!);
     }
     yield* zip.tail;
   }

@@ -32,6 +32,17 @@ top-level unclaimed/ folder. The manifest's unclaimed list gives each original r
 byte length. These files are also in entries, so agents can retrieve and verify them by their archive paths. Their
 bytes count toward totalBytes, and the Projects file count covers store-owned files.
 
+Kept PDFs are stored once under `paper/<sha256>/` as `file.pdf` and `file.json`. Before any backup is offered, the
+export reads the Billing and Draws records it is about to archive and checks each kept PDF they commit to: a Draw
+invoice's packet, the void copy of a voided one together with its original, and an issued Draw's packet. Both files
+must be in the backup at those paths, the PDF must have the committed SHA-256 and length, and the metadata must name
+that PDF and hold the committed preview. If any is missing or damaged, the manifest, ZIP and CLI `--out` all refuse
+with `backup_incomplete_invoice_paper` (HTTP 503), naming the invoice or Draw and the SHA-256, and Settings shows the
+same reason. The check only reads: it does not make the PDF again or change any file. Put back the named folder from
+an earlier backup, then export again. Invoices and Draws issued before kept PDFs, and standalone invoices, refer to
+no kept PDF and back up as before. While the ZIP streams, each entry must still have the bytes the export listed, or
+the download stops before the ZIP is complete.
+
 The manifest lists any excluded `device-edits.json`, `*.tmp`, `.staging-*` and `.meta-*` paths it finds. The live
 device edit view and edits still waiting on another device are outside the backup. Links and other non-regular
 filesystem entries are listed as excluded. The local API serves the backup
