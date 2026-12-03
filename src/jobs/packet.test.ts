@@ -328,3 +328,124 @@ test('a preview can be pinned only when details, quantities, and the saved copy 
     tabNotice: { localRevision: 5, snapshot: ready.snapshot },
   }, false), false);
 });
+
+test('included allowances repeat complete grouped and ungrouped item totals once, keep zero distinct from pending, and are never inferred', () => {
+  const { snapshot } = savedRecord();
+  let draft = readEstimateDraft(snapshot.draft!);
+  // Starter carpet uses unit "allowance" and $0.00; an unmarked item named with "allowance" must stay non-allowance too.
+  draft = putLine(draft, { lineId: 'exterior-doors', quantityThousandths: 2000 });
+  draft = putItem(draft, { itemId: 'unmarked-allowance', categoryId: 'flooring', code: '0920', name: 'Synthetic tile allowance' });
+  draft = putLine(draft, { lineId: 'unmarked-line', itemId: 'unmarked-allowance', name: 'Synthetic tile', quantityThousandths: 1000, unitCostCents: 10_000, markupBps: 0 });
+  draft = { ...draft, taxRateBps: 825 };
+  const baseline = buildPacket({ ...snapshot, draft }, 4, template);
+  assert.equal(Object.hasOwn(baseline, 'allowances'), false);
+  assert.ok(baseline.categories.flatMap(({ items }) => items).every((item) => !Object.hasOwn(item, 'allowance')));
+  const baselineDigest = estimatePacketDigest(baseline);
+
+  // Add grouped (fractional + mixed tax), ungrouped, zero, partial, and empty allowance items.
+  draft = putItem(draft, {
+    itemId: 'framing', grouped: true, allowance: true, specification: 'Synthetic framing allowance budget.',
+  });
+  draft = putLine(draft, { lineId: 'materials', quantityThousandths: 500, unitCostCents: 1, markupBps: 0, taxable: true });
+  draft = putLine(draft, { lineId: 'framing-part-2', itemId: 'framing', name: 'Synthetic second half', quantityThousandths: 500, unitCostCents: 1, markupBps: 0, taxable: true });
+  draft = putLine(draft, { lineId: 'framing-exempt', itemId: 'framing', name: 'Synthetic exempt part', quantityThousandths: 1000, unitCostCents: 1000, markupBps: 2000, taxable: false });
+
+  draft = putItem(draft, { itemId: 'fixtures', categoryId: 'flooring', code: '0930', name: 'Synthetic plumbing fixtures', allowance: true, specification: 'Faucets and trim.' });
+  draft = putLine(draft, { lineId: 'fixtures-main', itemId: 'fixtures', name: 'Fixtures', quantityThousandths: 2000, unitCostCents: 2137, markupBps: 2000, taxable: true });
+
+  draft = putItem(draft, { itemId: 'zero-allowance', categoryId: 'flooring', code: '0940', name: 'Synthetic zero allowance', allowance: true });
+  draft = putLine(draft, { lineId: 'zero-line', itemId: 'zero-allowance', name: 'Zero budget', quantityThousandths: 1000, unitCostCents: 0, markupBps: 0, taxable: true });
+
+  const completeWithoutFlags = { ...draft, items: draft.items.map(({ allowance: _a, ...item }) => item) };
+  const withoutFlagsPacket = buildPacket({ ...snapshot, draft: completeWithoutFlags }, 4, template);
+  const withFlagsPacket = buildPacket({ ...snapshot, draft }, 4, template);
+
+  // Marking items as allowances never changes contractor totals, category totals, item totals, or Draw lines.
+  assert.equal(withFlagsPacket.contractorChargeCents, withoutFlagsPacket.contractorChargeCents);
+  assert.deepEqual(withFlagsPacket.amounts, withoutFlagsPacket.amounts);
+  assert.deepEqual(withFlagsPacket.lines, withoutFlagsPacket.lines);
+  assert.deepEqual(
+    withFlagsPacket.categories.map(({ categoryId, pricedTotalCents, incomplete }) => [categoryId, pricedTotalCents, incomplete]),
+    withoutFlagsPacket.categories.map(({ categoryId, pricedTotalCents, incomplete }) => [categoryId, pricedTotalCents, incomplete]),
+  );
+
+  // Grouped allowance total: exact ($0.01 * 1.0825) + ($10.00 * 1.20) = 1.0825 + 1200 = 1201 cents.
+  // Ungrouped fixtures total: round(4274 * 1.20) = 5129; tax = round(5129 * 0.0825) = 423; total = 5552 cents.
+  assert.deepEqual(withFlagsPacket.allowances, [
+    {
+      itemId: 'framing', categoryId: 'rough-carpentry', categoryCode: '0600', categoryName: 'Rough carpentry',
+      code: '0610', name: 'Framing', specification: 'Synthetic framing allowance budget.',
+      budgetCents: 1201, incomplete: false,
+    },
+    {
+      itemId: 'fixtures', categoryId: 'flooring', categoryCode: '0900', categoryName: 'Flooring',
+      code: '0930', name: 'Synthetic plumbing fixtures', specification: 'Faucets and trim.',
+      budgetCents: 5552, incomplete: false,
+    },
+    {
+      itemId: 'zero-allowance', categoryId: 'flooring', categoryCode: '0900', categoryName: 'Flooring',
+      code: '0940', name: 'Synthetic zero allowance',
+      budgetCents: 0, incomplete: false,
+    },
+  ]);
+
+  // Fixed scope + included allowance budgets reconcile to the exact cent with contractorChargeCents.
+  const allowanceSum = withFlagsPacket.allowances!.reduce((sum, entry) => sum + (entry.budgetCents ?? 0), 0);
+  const fixedScopeSum = withFlagsPacket.categories.flatMap(({ items }) => items)
+    .filter((item) => !item.allowance)
+    .reduce((sum, item) => sum + (item.pricedTotalCents ?? 0), 0);
+  assert.equal(fixedScopeSum + allowanceSum, withFlagsPacket.contractorChargeCents);
+
+  // Pending tax rate leaves taxable allowances pending (null) while keeping entered $0.00 as 0.
+  const pendingTax = buildPacket({ ...snapshot, draft: { ...draft, taxRateBps: null } }, 4, template);
+  assert.deepEqual(pendingTax.allowances?.map(({ itemId, budgetCents, incomplete }) => [itemId, budgetCents, incomplete]), [
+    ['framing', null, true],
+    ['fixtures', null, true],
+    ['zero-allowance', 0, false],
+  ]);
+
+  // Partial multi-line allowance (one priced, one missing qty) and empty 0-line allowance stay pending (budgetCents: null).
+  let withIncomplete = putItem(draft, { itemId: 'partial-allowance', categoryId: 'flooring', code: '0950', name: 'Synthetic partial allowance', allowance: true });
+  withIncomplete = putLine(withIncomplete, { lineId: 'partial-priced', itemId: 'partial-allowance', name: 'Priced part', quantityThousandths: 1000, unitCostCents: 5000, markupBps: 0 });
+  withIncomplete = putLine(withIncomplete, { lineId: 'partial-missing', itemId: 'partial-allowance', name: 'Pending part' });
+  withIncomplete = putItem(withIncomplete, { itemId: 'empty-allowance', categoryId: 'flooring', code: '0960', name: 'Synthetic empty allowance', allowance: true });
+  const incompletePacket = buildPacket({ ...snapshot, draft: withIncomplete }, 4, template);
+  assert.deepEqual(
+    incompletePacket.allowances?.filter(({ itemId }) => itemId === 'partial-allowance' || itemId === 'empty-allowance')
+      .map(({ itemId, budgetCents, incomplete }) => [itemId, budgetCents, incomplete]),
+    [['partial-allowance', null, true], ['empty-allowance', null, true]],
+  );
+
+  // An empty 0-line allowance item keeps its item, parent category, packet.incomplete and labels partial even when every other item is priced.
+  const onlyEmptyAllowance = putItem(draft, { itemId: 'empty-allowance', categoryId: 'flooring', code: '0960', name: 'Synthetic empty allowance', allowance: true });
+  const emptyPacket = buildPacket({ ...snapshot, draft: onlyEmptyAllowance }, 4, template);
+  const flooringCategory = emptyPacket.categories.find(({ categoryId }) => categoryId === 'flooring')!;
+  const emptyItem = flooringCategory.items.find(({ itemId }) => itemId === 'empty-allowance')!;
+  assert.deepEqual([emptyItem.allowance, emptyItem.pricedTotalCents, emptyItem.incomplete], [true, null, true]);
+  assert.equal(flooringCategory.incomplete, true);
+  assert.equal(flooringCategory.pricedTotalCents, withFlagsPacket.categories.find(({ categoryId }) => categoryId === 'flooring')!.pricedTotalCents);
+  assert.deepEqual(emptyPacket.incomplete.map(({ id }) => id), ['empty-allowance']);
+  assert.equal(packetAmountLabels(emptyPacket).charge, 'Partial contractor proposed charge (incomplete estimate)');
+  assert.equal(packetAmountLabels(emptyPacket).subtotal, 'Partial contractor subtotal');
+
+  // Entering an explicit $0.00 line resolves the empty allowance to complete $0.00 across item, category, packet and labels.
+  const enteredZero = putLine(onlyEmptyAllowance, { lineId: 'empty-zero-line', itemId: 'empty-allowance', name: 'Zero budget', quantityThousandths: 1000, unitCostCents: 0, markupBps: 0 });
+  const resolvedPacket = buildPacket({ ...snapshot, draft: enteredZero }, 4, template);
+  const resolvedCategory = resolvedPacket.categories.find(({ categoryId }) => categoryId === 'flooring')!;
+  const resolvedItem = resolvedCategory.items.find(({ itemId }) => itemId === 'empty-allowance')!;
+  assert.deepEqual([resolvedItem.allowance, resolvedItem.pricedTotalCents, resolvedItem.incomplete], [true, 0, false]);
+  assert.equal(resolvedCategory.incomplete, false);
+  assert.deepEqual(resolvedPacket.incomplete, []);
+  assert.equal(packetAmountLabels(resolvedPacket).charge, 'Contractor proposed charge');
+  assert.deepEqual(resolvedPacket.allowances?.find(({ itemId }) => itemId === 'empty-allowance')?.budgetCents, 0);
+
+  // Clearing allowance back to false restores absence and exact baseline digest.
+  let cleared = readEstimateDraft(snapshot.draft!);
+  cleared = putLine(cleared, { lineId: 'exterior-doors', quantityThousandths: 2000 });
+  cleared = putItem(cleared, { itemId: 'unmarked-allowance', categoryId: 'flooring', code: '0920', name: 'Synthetic tile allowance', allowance: true });
+  cleared = putLine(cleared, { lineId: 'unmarked-line', itemId: 'unmarked-allowance', name: 'Synthetic tile', quantityThousandths: 1000, unitCostCents: 10_000, markupBps: 0 });
+  cleared = putItem({ ...cleared, taxRateBps: 825 }, { itemId: 'unmarked-allowance', allowance: false });
+  const clearedPacket = buildPacket({ ...snapshot, draft: cleared }, 4, template);
+  assert.equal(Object.hasOwn(clearedPacket, 'allowances'), false);
+  assert.equal(estimatePacketDigest(clearedPacket), baselineDigest);
+});

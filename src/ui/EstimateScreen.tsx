@@ -3,8 +3,8 @@ import type { DrawBook } from '../draws/model.ts';
 import { starterTemplate as template } from '../estimate/templates';
 import {
   calculationText,
+  estimatePendingTotal,
   estimateRows,
-  estimateTotalLabel,
   EstimateInputError,
   formatCents,
   formatMarkup,
@@ -52,8 +52,9 @@ export function EstimateHeaderFacts({ draft, locked, previouslyAccepted = false,
   previouslyAccepted?: boolean;
   onChange: (recipe: (draft: EstimateDraft) => EstimateDraft) => void;
 }) {
-  const { defaultMarkupBps, taxRateBps, items } = readEstimateDraft(draft);
-  const { amounts, incompleteCount } = estimateTotalLabel(estimateRows(template, draft));
+  const structured = readEstimateDraft(draft);
+  const { defaultMarkupBps, taxRateBps, items } = structured;
+  const { amounts, incompleteCount } = estimatePendingTotal(estimateRows(template, draft), structured);
   const figures = [
     ['Cost', amounts.costCents],
     ['After markup', amounts.afterMarkupCents],
@@ -922,6 +923,7 @@ export function EstimateScreen({
               {narrow ? <button type="button" className="row-title row-open" data-estimate-row-focus="" onClick={() => openPane(row)}>{row.name}</button>
                 : nameField}
               {row.grouped ? <span className="helper-word estimate-grouped-word">Grouped</span> : null}
+              {row.allowance ? <span className="helper-word estimate-allowance-word">Allowance</span> : null}
             </div>
             <span className="row-narrow">{narrow && code ? <>{code} · </> : null}{lineLabel}{(partial || row.manualCount > 0) && <> · {status}</>}</span>
             {messages}
@@ -1194,6 +1196,20 @@ export function EstimateScreen({
               Grouped
             </label> : null}
             {fieldMessage(paneItem.key, 'grouped')}
+            <label className="helper-check">
+              <input type="checkbox" checked={paneItem.allowance ?? false} disabled={amountLocked}
+                onChange={(event) => {
+                  const key = fieldKey(paneItem.key, 'allowance');
+                  try {
+                    saveEdit({ kind: 'putItem', entry: { itemId: paneItem.itemId, allowance: event.target.checked } });
+                    if (pending.sheetFields?.[key]) setField(key);
+                  } catch (error) {
+                    setField(key, { text: '', error: estimateEditMessage(error) });
+                  }
+                }} />
+              Allowance
+            </label>
+            {fieldMessage(paneItem.key, 'allowance')}
             <dl className="helper-rows">
               <div><dt>Lines</dt><dd>{paneItem.lineCount}</dd></div>
               <div><dt>My cost</dt><dd>{money(paneItem.costCents)}</dd></div>

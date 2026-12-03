@@ -68,7 +68,7 @@ export type DraftLine = LineFields & {
 type TaxableDraftLine = DraftLine & { taxable: boolean };
 
 export type EstimateCategory = { categoryId: string; code: string; name: string };
-export type EstimateItem = { itemId: string; categoryId: string; code: string; name: string; grouped?: boolean; specification?: string | null };
+export type EstimateItem = { itemId: string; categoryId: string; code: string; name: string; grouped?: boolean; allowance?: boolean; specification?: string | null };
 
 type DraftFields = {
   jobId: string;
@@ -331,8 +331,8 @@ export function removeCategory(draft: StructuredEstimate, categoryId: string): S
   return { ...draft, categories: draft.categories.filter((category) => category !== current) };
 }
 
-export function putItem(draft: StructuredEstimate, { itemId, categoryId, code, name, grouped, specification }: {
-  itemId: string; categoryId?: string; code?: string; name?: string; grouped?: boolean; specification?: string | null;
+export function putItem(draft: StructuredEstimate, { itemId, categoryId, code, name, grouped, allowance, specification }: {
+  itemId: string; categoryId?: string; code?: string; name?: string; grouped?: boolean; allowance?: boolean; specification?: string | null;
 }): StructuredEstimate {
   const current = draft.items.find((item) => item.itemId === itemId);
   const parentId = categoryId ?? current?.categoryId;
@@ -348,6 +348,7 @@ export function putItem(draft: StructuredEstimate, { itemId, categoryId, code, n
   }
   if (detail !== undefined) next.specification = detail;
   if (grouped !== undefined || current?.grouped !== undefined) next.grouped = grouped ?? current?.grouped;
+  if (allowance !== undefined || current?.allowance !== undefined) next.allowance = allowance ?? current?.allowance;
   const updated = { ...draft, items: put(draft.items, current, next) };
   return grouped === undefined ? updated : assertEstimateAmounts(updated);
 }
@@ -648,6 +649,25 @@ export function estimateTotalLabel(rows: readonly EstimateTableRow[]) {
     incompleteCount,
     label: incompleteCount === 0 ? 'Estimate total' : `Partial estimate total (${incompleteCount} incomplete ${noun})`,
   };
+}
+
+/** Allowance items with no lines have no priced budget yet and keep the estimate pending. */
+export function emptyAllowanceItems(draft: StructuredEstimate): EstimateItem[] {
+  const itemsWithLines = new Set(draft.lines.map((line) => line.itemId));
+  return draft.items.filter((item) => item.allowance === true && !itemsWithLines.has(item.itemId));
+}
+
+export function estimatePendingTotal(rows: readonly EstimateTableRow[], draft: StructuredEstimate) {
+  const base = estimateTotalLabel(rows);
+  const pendingAllowances = emptyAllowanceItems(draft).length;
+  const incompleteCount = base.incompleteCount + pendingAllowances;
+  const noun = incompleteCount === 1 ? 'line' : 'lines';
+  const label = incompleteCount === 0
+    ? 'Estimate total'
+    : base.incompleteCount === 0
+      ? `Partial estimate total (${pendingAllowances} pending ${pendingAllowances === 1 ? 'allowance' : 'allowances'})`
+      : `Partial estimate total (${incompleteCount} incomplete ${noun})`;
+  return { ...base, incompleteCount, label };
 }
 
 export function estimateTotalCents(rows: EstimateTableRow[]): number | null {

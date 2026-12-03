@@ -163,7 +163,7 @@ async function syntheticJob(call: Call, jobId: string, label: string, attach: (i
   // 4. Edit quantities, inspect the helper, override, recalculate and reconnect.
   const incomplete = ok(await run('estimate.read', { jobId }));
   assert.deepEqual((incomplete.items as Array<{ itemId: string }>).find((item) => item.itemId === 'flooring-and-doors'), {
-    itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors', grouped: false,
+    itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors', grouped: false, allowance: false,
     lineIds: ['carpet', 'exterior-doors'], costCents: null, markupCents: null, chargeCents: null, incompleteCount: 1, overriddenCount: 0, taxableLineCount: 2, amounts: { afterMarkupCents: 0, taxCents: 0, totalCents: 0 },
   });
   assert.equal((incomplete.categories as Array<{ categoryId: string; chargeCents: number }>).find((category) => category.categoryId === 'flooring')?.chargeCents, 0);
@@ -172,7 +172,7 @@ async function syntheticJob(call: Call, jobId: string, label: string, attach: (i
   assert.equal(lineRow(estimate, 'exterior-doors').calculation, '2 × $450.00 = $900.00. Cost used $900.00, plus 10% markup = $990.00 charge.');
   assert.equal((estimate.total as { formatted: string }).formatted, '$1,210.00');
   assert.deepEqual((estimate.items as Array<{ itemId: string }>).find((item) => item.itemId === 'flooring-and-doors'), {
-    itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors', grouped: false,
+    itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors', grouped: false, allowance: false,
     lineIds: ['carpet', 'exterior-doors'], costCents: 90000, markupCents: 9000, chargeCents: 99000, incompleteCount: 0, overriddenCount: 0, taxableLineCount: 2,
     amounts: { afterMarkupCents: 99000, taxCents: 0, totalCents: 99000 },
   });
@@ -243,7 +243,7 @@ async function syntheticProposal(call: Call, api: string, jobId: string, used: S
   }
 
   await edit('proposal.set_overview', { overview: 'Synthetic renovation overview.' });
-  await edit('estimate.put_item', { itemId: 'framing', specification: 'Fit the synthetic frame.' });
+  await edit('estimate.put_item', { itemId: 'framing', specification: 'Fit the synthetic frame.', allowance: true });
   await edit('proposal.put_row', { list: 'specifications', rowId: 'finish', text: 'Use the listed finish.' });
   await edit('proposal.put_row', { list: 'owner_paid', rowId: 'permit', text: 'Building permit', costCents: 50000 });
   await edit('proposal.put_row', { list: 'owner_paid', rowId: 'other-permit', text: 'Street use permit' });
@@ -282,6 +282,13 @@ async function syntheticProposal(call: Call, api: string, jobId: string, used: S
   assert.equal(saved.packet?.schema, 'estimate-packet/v2');
   assert.equal(saved.packet?.overview, 'Synthetic renovation overview.');
   assert.equal(saved.packet?.categories?.flatMap(({ items }) => items).find(({ itemId }) => itemId === 'framing')?.specification, 'Fit the synthetic frame.');
+  assert.equal(saved.packet?.categories?.flatMap(({ items }) => items).find(({ itemId }) => itemId === 'framing')?.allowance, true);
+  assert.deepEqual(saved.packet?.allowances, [{
+    itemId: 'framing', categoryId: 'rough-carpentry', categoryCode: '0600', categoryName: 'Rough carpentry',
+    code: '0610', name: 'Framing', specification: 'Fit the synthetic frame.', budgetCents: null, incomplete: true,
+  }]);
+  assert.equal((estimate.items as Array<{ itemId: string; allowance: boolean }>).find(({ itemId }) => itemId === 'framing')?.allowance, true);
+  assert.equal((estimate.items as Array<{ itemId: string; allowance: boolean }>).find(({ itemId }) => itemId === 'flooring-and-doors')?.allowance, false);
   assert.equal(saved.packet?.contractorChargeCents, 132000);
   assert.equal(saved.packet?.ownerPaidKnownCents, 50000);
   assert.equal(saved.packet?.ownerPaidUnknownCount, 1);
@@ -361,6 +368,10 @@ async function syntheticEstimateEdits(call: Call, api: string, jobId: string, la
   assert.ok(accepted?.digest);
   assert.equal(accepted.datedSchedule?.[0]?.tasks[0]?.start, '2040-06-04');
   assert.deepEqual(accepted.amounts, app.packet?.amounts);
+  assert.deepEqual(accepted.allowances, [{
+    itemId: 'framing', categoryId: 'rough-carpentry', categoryCode: '0600', categoryName: 'Rough carpentry',
+    code: '0610', name: 'Framing', specification: 'Fit the synthetic frame.', budgetCents: 44_500, incomplete: false,
+  }]);
   ok(await call('schedule.anchor.set', { jobId, baseRevision: 1, requestId: 'move-live-schedule', anchorDate: '2040-07-02' }));
   assert.deepEqual(ok(await call('preview.read', { jobId, revision: baseRevision })).packet, accepted);
 }
@@ -646,18 +657,19 @@ test('the app\'s saved copy picks up an agent\'s writes, and its saved-revision 
   }
 });
 
-test('reopening a legacy acknowledged estimate restores only its missing item specification', async () => {
+test('reopening a legacy acknowledged estimate restores omitted item specification and allowance flags', async () => {
   const api = await startApi();
   const app = appAgainst(api.api);
   const jobId = 'SYN-PROPOSAL-LEGACY-REOPEN';
   const savedText = 'Keep the saved synthetic specification.';
   const spec = (snapshot: JobSnapshot) => snapshot.draft?.items?.find(({ itemId }) => itemId === 'framing')?.specification;
+  const allowance = (snapshot: JobSnapshot) => snapshot.draft?.items?.find(({ itemId }) => itemId === 'framing')?.allowance;
   try {
     await app.memory.store.saveRecord(newAppRecord(jobId), 'sync');
     assert.equal((await flushJob(jobId))?.baseRevision, 1);
     assert.equal((await appEdit(app.memory, jobId, (snapshot) => ({ ...snapshot, draft: deriveDraft(template, jobId) })))?.baseRevision, 2);
     ok(await callOperation(api.api, 'estimate.put_item', {
-      jobId, baseRevision: 2, requestId: 'specification', itemId: 'framing', specification: savedText,
+      jobId, baseRevision: 2, requestId: 'specification', itemId: 'framing', specification: savedText, allowance: true,
     }, { kind: 'agent' }));
     assert.equal((await refreshFromApi(jobId)).status, 'refreshed');
     const acknowledged = await appEdit(app.memory, jobId, (snapshot) => {
@@ -665,7 +677,7 @@ test('reopening a legacy acknowledged estimate restores only its missing item sp
       // A baseline item rename reconstructs the item without fields it does not know about.
       const items = draft.items.map((item) => {
         if (item.itemId !== 'framing') return item;
-        const { specification: _specification, ...legacy } = item;
+        const { specification: _specification, allowance: _allowance, ...legacy } = item;
         return { ...legacy, name: 'Renamed synthetic framing' };
       });
       return { ...snapshot, draft: { ...draft, items } };
@@ -673,12 +685,15 @@ test('reopening a legacy acknowledged estimate restores only its missing item sp
     assert.equal(acknowledged?.baseRevision, 4);
     assert.equal(acknowledged?.saveState, 'synced');
     assert.equal(spec(acknowledged!.snapshot), undefined);
+    assert.equal(allowance(acknowledged!.snapshot), undefined);
     assert.equal(spec(api.store.readJob(jobId)!.snapshot), savedText);
+    assert.equal(allowance(api.store.readJob(jobId)!.snapshot), true);
 
     const shown = recordForOpenJob(null, await app.memory.store.loadRecord(jobId))!;
     const held = await refreshFromApi(jobId, { hold: () => true });
     assert.equal(held.status, 'skipped');
     assert.equal(spec((await app.memory.store.loadRecord(jobId))!.snapshot), undefined);
+    assert.equal(allowance((await app.memory.store.loadRecord(jobId))!.snapshot), undefined);
     const edited = withLocalSnapshot(shown, { ...shown.snapshot, customerPhone: '555-0199' });
     await persistRecord(edited);
     assert.equal((await refreshFromApi(jobId)).status, 'skipped');
@@ -699,22 +714,29 @@ test('reopening a legacy acknowledged estimate restores only its missing item sp
     const after = recordAfterApiRefresh(displayed, refreshed);
     assert.equal(after.baseRevision, 4);
     assert.equal(spec(after.snapshot), savedText);
+    assert.equal(allowance(after.snapshot), true);
     assert.equal(after.snapshot.draft?.items?.find(({ itemId }) => itemId === 'framing')?.name, 'Renamed synthetic framing');
     assert.equal(spec((await reopened.store.loadRecord(jobId))!.snapshot), savedText);
+    assert.equal(allowance((await reopened.store.loadRecord(jobId))!.snapshot), true);
     const alreadyCurrent = await refreshFromApi(jobId);
     assert.equal(alreadyCurrent.status, 'current');
     assert.equal(spec(recordAfterApiRefresh(displayed, alreadyCurrent).snapshot), savedText);
+    assert.equal(allowance(recordAfterApiRefresh(displayed, alreadyCurrent).snapshot), true);
     assert.equal(recordAfterApiRefresh(edited, alreadyCurrent), edited);
     const different = { ...displayed, snapshot: { ...displayed.snapshot, customerName: 'Different synthetic customer' } };
     assert.equal(recordAfterApiRefresh(different, alreadyCurrent), different);
     const cleared = structuredClone(displayed);
     cleared.snapshot.draft!.items!.find(({ itemId }) => itemId === 'framing')!.specification = null;
     assert.equal(recordAfterApiRefresh(cleared, alreadyCurrent), cleared);
+    const clearedAllowance = structuredClone(displayed);
+    clearedAllowance.snapshot.draft!.items!.find(({ itemId }) => itemId === 'framing')!.allowance = false;
+    assert.equal(recordAfterApiRefresh(clearedAllowance, alreadyCurrent), clearedAllowance);
 
     const pin = await fetchPreviewPin(after, 4, () => true);
     assert.equal(pin.kind, 'ready');
     const packet = pin.record.pinnedPreview?.packet;
     assert.equal(packet?.categories?.flatMap(({ items }) => items).find(({ itemId }) => itemId === 'framing')?.specification, savedText);
+    assert.equal(packet?.allowances?.[0]?.itemId, 'framing');
     assert.equal(api.store.readJob(jobId)?.revision, 4);
   } finally {
     app.restore();

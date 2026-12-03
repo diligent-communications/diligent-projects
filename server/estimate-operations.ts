@@ -10,6 +10,8 @@ import {
   assertEstimateAmounts,
   calculationText,
   deriveDraft,
+  emptyAllowanceItems,
+  estimatePendingTotal,
   estimateRows,
   estimateTotalLabel,
   formatCents,
@@ -209,7 +211,7 @@ function estimateListsProblem(draft: Record<string, unknown>, lines: unknown[]):
     ['item', draft.items, 500],
   ] as const) {
     const key = kind === 'category' ? 'categoryId' : 'itemId';
-    const allowed = kind === 'category' ? ['categoryId', 'code', 'name'] : ['itemId', 'categoryId', 'code', 'name', 'grouped', 'specification'];
+    const allowed = kind === 'category' ? ['categoryId', 'code', 'name'] : ['itemId', 'categoryId', 'code', 'name', 'grouped', 'allowance', 'specification'];
     for (const [index, entry] of entries.entries()) {
       const id: unknown = isRecord(entry) ? entry[key] : undefined;
       if (!isRecord(entry) || !validId(id)) return `${kind} at entry ${index + 1} needs a valid ${key}`;
@@ -224,6 +226,7 @@ function estimateListsProblem(draft: Record<string, unknown>, lines: unknown[]):
         categoryIds.add(id);
       } else {
         if (Object.hasOwn(entry, 'grouped') && typeof entry.grouped !== 'boolean') return `item ${id} grouped must be a boolean`;
+        if (Object.hasOwn(entry, 'allowance') && typeof entry.allowance !== 'boolean') return `item ${id} allowance must be a boolean`;
         if (Object.hasOwn(entry, 'specification') && entry.specification !== null) {
           const problem = proposalDetailProblem(entry.specification);
           if (problem) return `item ${id} specification: ${problem}`;
@@ -429,11 +432,15 @@ export function checkSnapshotTransition(
     next = { ...next, draft: { ...next.draft, items } };
   }
   if (next.draft && previousDraft?.items) {
-    // Older clients rebuild edited items without the specification field. An explicit null clears it.
-    const priorDetails = new Map(previousDraft.items.map(({ itemId, specification }) => [itemId, specification]));
+    // Older clients rebuild edited items without specification or allowance. Explicit null or false clears them.
+    const priorItems = new Map(previousDraft.items.map((item) => [item.itemId, item]));
     next = { ...next, draft: { ...next.draft, items: next.draft.items.map((item) => {
-      const specification = priorDetails.get(item.itemId);
-      return item.specification === undefined && specification !== undefined ? { ...item, specification } : item;
+      const prior = priorItems.get(item.itemId);
+      if (!prior) return item;
+      let restored = item;
+      if (restored.specification === undefined && prior.specification !== undefined) restored = { ...restored, specification: prior.specification };
+      if (restored.allowance === undefined && prior.allowance !== undefined) restored = { ...restored, allowance: prior.allowance };
+      return restored;
     }) } };
   }
   const savedFurnished = previousDraft?.proposal?.customerFurnished;
@@ -742,7 +749,8 @@ function proposalWrite({
 function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revision: number) {
   const draft = requireDraft(snapshot);
   const rows = estimateRows(template, draft);
-  const { amounts, ...total } = estimateTotalLabel(rows);
+  const { amounts, ...total } = estimatePendingTotal(rows, draft);
+  const emptyAllowances = new Set(emptyAllowanceItems(draft).map(({ itemId }) => itemId));
   const categories = new Map(draft.categories.map((category) => [category.categoryId, {
     ...category, itemIds: [] as string[],
   }]));
@@ -759,8 +767,9 @@ function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revisio
     if (line.taxable) item.taxableLineCount += 1;
     if (line.link === 'overridden') item.overriddenCount += 1;
   }
-  function groupAmounts(lineIds: string[], isItem: boolean) {
-    const { amounts, incompleteCount } = estimateTotalLabel(lineIds.map((lineId) => lineRows.get(lineId)!));
+  function groupAmounts(lineIds: string[], isItem: boolean, pendingAllowances = 0) {
+    const { amounts, incompleteCount: missingLines } = estimateTotalLabel(lineIds.map((lineId) => lineRows.get(lineId)!));
+    const incompleteCount = missingLines + pendingAllowances;
     const { afterMarkupCents, taxCents, totalCents } = amounts;
     const costCents = isItem && incompleteCount > 0 ? null : amounts.costCents;
     const chargeCents = costCents === null ? null : afterMarkupCents;
@@ -779,9 +788,19 @@ function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revisio
     amounts,
     proposal: proposalContent(draft),
     categories: [...categories.values()].map((category) => ({
-      ...category, ...groupAmounts(category.itemIds.flatMap((itemId) => items.get(itemId)!.lineIds), false),
+      ...category,
+      ...groupAmounts(
+        category.itemIds.flatMap((itemId) => items.get(itemId)!.lineIds),
+        false,
+        category.itemIds.filter((itemId) => emptyAllowances.has(itemId)).length,
+      ),
     })),
-    items: [...items.values()].map((item) => ({ ...item, grouped: item.grouped ?? false, ...groupAmounts(item.lineIds, true) })),
+    items: [...items.values()].map((item) => ({
+      ...item,
+      grouped: item.grouped ?? false,
+      allowance: item.allowance ?? false,
+      ...groupAmounts(item.lineIds, true, emptyAllowances.has(item.itemId) ? 1 : 0),
+    })),
     rows: rows.map((row) => row.kind === 'category'
       ? row
       : {
@@ -896,10 +915,11 @@ const estimateEdits: OperationDefinition[] = [
   }),
   estimateEdit({
     name: 'put_item', title: 'Add or edit an estimate item',
-    description: 'Add an item, or edit its code, name, specification or Grouped choice. A new item needs a category and name. Grouped items are billed as one row on fixed-price jobs.',
-    app: 'Estimate sheet: New item and item Code; Helper: Code, Specification and Grouped',
+    description: 'Add an item, or edit its code, name, specification, Grouped or Allowance choice. A new item needs a category and name. Grouped items are billed as one row on fixed-price jobs. Allowance items repeat their already-included total as a proposal allowance budget.',
+    app: 'Estimate sheet: New item and item Code; Helper: Code, Specification, Grouped and Allowance',
     fields: { itemId: itemIdField, categoryId: categoryIdField, code: costCodeField, name: entryNameField,
       grouped: { type: 'boolean', description: 'Bill as one item row. Defaults to false for new items. Omit to preserve the current choice.' },
+      allowance: { type: 'boolean', description: 'Mark this item as an included allowance budget. Defaults to false for new items. Omit to preserve the current choice.' },
       specification: { type: 'string', maxLength: maxProposalDetailLength, nullable: true, description: 'Customer-facing item specification. Omit to preserve, or send null to clear.' } },
     required: ['itemId'],
     change: (draft, input) => putItem(draft, input as Parameters<typeof putItem>[1]),
