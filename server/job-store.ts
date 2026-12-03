@@ -142,7 +142,16 @@ export function createJobStore(directory: string): JobStore {
   function write(database: Database) {
     const tempPath = `${databasePath}.tmp`;
     writeFileSync(tempPath, `${JSON.stringify(database)}\n`);
-    renameStoreFile(tempPath, databasePath);
+    try {
+      renameStoreFile(tempPath, databasePath);
+    } catch (error) {
+      // The shared bounded retry gives up with a sharing-class error only after its last attempt. That error is marked
+      // `jobSaveHeld` and rethrown unchanged, so every caller still sees it; a caller that can answer with a retryable
+      // refusal may. The previous jobs.json is still in place, and the next save reuses the fixed temp file.
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') Object.defineProperty(error, 'jobSaveHeld', { value: true });
+      throw error;
+    }
   }
 
   /** Only this store can publish a file it staged. */

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
+import { createServer } from 'node:http';
 import fs, {
   appendFileSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync,
   symlinkSync, unlinkSync, writeFileSync,
@@ -14,6 +15,7 @@ import type { Actor, JobDocument } from '../src/jobs/revision.ts';
 import { recoverAttachmentStages } from './attachment-stage.ts';
 import { backupManifest } from './backup.ts';
 import { createJobStore } from './job-store.ts';
+import { handleApi } from './local-api.ts';
 import { httpStatus, OperationFailure, runOperation, saveAppSnapshot, storeDocument, type OperationAnswer } from './operations.ts';
 
 const agent: Actor = { kind: 'agent', label: 'Synthetic agent' };
@@ -91,7 +93,7 @@ function assertBusy(send: () => unknown, cause: Error) {
 }
 
 /** Swap one fs export for the rest of the test or until released. */
-function intercept<K extends 'renameSync' | 'rmSync' | 'readFileSync' | 'lstatSync' | 'openSync'>(t: TestContext, name: K, replace: (original: typeof fs[K]) => typeof fs[K]) {
+function intercept<K extends 'renameSync' | 'rmSync' | 'readFileSync' | 'lstatSync' | 'openSync' | 'writeFileSync'>(t: TestContext, name: K, replace: (original: typeof fs[K]) => typeof fs[K]) {
   const original = fs[name];
   const mocked = t.mock.method(fs, name, replace(original) as never);
   syncBuiltinESMExports();
@@ -569,7 +571,7 @@ test('a held write of the pending intent keeps its own error, not the busy refus
   assert.deepEqual(readdirSync(f.folder(jobA)), []);
 });
 
-test('a jobs.json save Windows still holds after attachment publication keeps its own error, not the busy refusal', (t) => {
+test('a jobs.json save Windows still holds after attachment publication is the job-save refusal, not the attachment one', (t) => {
   const f = custody(t);
   const jobsBefore = f.jobs();
   const held = sharing('synthetic jobs save locked', 'EPERM');
@@ -577,7 +579,9 @@ test('a jobs.json save Windows still holds after attachment publication keeps it
     if (basename(String(to)) === 'jobs.json') throw held;
     rename(from, to);
   }) as typeof rename);
-  assert.throws(() => f.attach(jobA, 'plan', Buffer.from('synthetic plan bytes\n'), 'attach-plan'), (error) => error === held);
+  const answer = f.attach(jobA, 'plan', Buffer.from('synthetic plan bytes\n'), 'attach-plan');
+  refused(answer, 'job_save_busy');
+  assert.equal(httpStatus(answer), 423);
   assert.deepEqual(f.jobs(), jobsBefore);
   assert.equal(f.revision(jobA), 1);
 });
@@ -1175,4 +1179,162 @@ test('native Windows: a real sharing lock on the pending intent through every at
   assert.deepEqual(readFileSync(join(f.folder(jobA), 'plan')), plan);
   assert.deepEqual(readdirSync(f.directory).filter((name) => name.startsWith('.staging-')), []);
   t.diagnostic(`native intent rename codes: ${codes.join(',')}`);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// The job commit: jobs.json held by Windows after the store's bounded retry.
+
+/** Count renames onto jobs.json, letting `attempt` decide each one. */
+function jobSaves(t: TestContext, directory: string, attempt: (from: string, rename: typeof fs.renameSync, count: number) => void) {
+  const destination = join(directory, 'jobs.json');
+  let calls = 0;
+  let active = true;
+  intercept(t, 'renameSync', (rename) => ((from: fs.PathLike, to: fs.PathLike) => {
+    if (!active || String(to) !== destination) return rename(from, to);
+    calls += 1;
+    attempt(String(from), rename, calls);
+  }) as typeof rename);
+  return { calls: () => calls, release: () => { active = false; } };
+}
+
+async function catalogRoute(t: TestContext, f: ReturnType<typeof custody>) {
+  const server = createServer((request, response) => {
+    handleApi(f.store, request, response).catch((error: unknown) => {
+      response.writeHead(500, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: error instanceof Error ? error.message : 'local_api_failed' }));
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const { port } = server.address() as { port: number };
+  return async (input: Record<string, unknown>) => {
+    const response = await fetch(`http://127.0.0.1:${port}/api/operations/document.attach`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ actor: agent, input }),
+    });
+    return { status: response.status, answer: await response.json() as OperationAnswer };
+  };
+}
+
+test('document.attach through the catalog route: a held job save answers 423 job_save_busy, then the same request saves once and replays', async (t) => {
+  const f = custody(t);
+  const saved = Buffer.from('synthetic saved bytes\n');
+  assert.equal(ok(f.attach(jobA, 'saved', saved, 'attach-saved')).revision, 2);
+  const savedFiles = new Map(f.files(jobA).map((name) => [name, readFileSync(join(f.folder(jobA), name))]));
+  const jobsBefore = f.jobs();
+  const plan = Buffer.from('synthetic plan bytes\n');
+  const input = { jobId: jobA, baseRevision: 2, requestId: 'attach-plan', documentId: 'plan', name: 'plan.txt', mediaType: 'text/plain', bytesBase64: plan.toString('base64') };
+  const post = await catalogRoute(t, f);
+  const held = sharing(`synthetic jobs save locked at ${join(f.directory, 'jobs.json')}`, 'EBUSY');
+  const saves = jobSaves(t, f.directory, () => { throw held; });
+
+  const refusal = await post(input);
+  assert.equal(refusal.status, 423);
+  assert.equal(refusal.answer.ok, false);
+  if (!refusal.answer.ok) {
+    assert.equal(refusal.answer.error.code, 'job_save_busy');
+    assert.deepEqual(refusal.answer.error.details, { jobId: jobA });
+    assert.match(refusal.answer.error.message, /not committed.*Send the same request again/);
+    assert.equal(refusal.answer.error.message.includes(f.directory), false, 'no local path is exposed');
+  }
+  assert.equal(saves.calls(), 5, 'the store\'s bounded schedule');
+  // The previous jobs.json, revision and files stay; no receipt was recorded for the failed revision.
+  assert.deepEqual(f.jobs(), jobsBefore);
+  assert.equal(f.revision(jobA), 2);
+  assert.deepEqual(f.store.readJob(jobA)!.history.map(({ opId }) => opId), ['attach-saved']);
+  for (const [name, bytes] of savedFiles) assert.deepEqual(readFileSync(join(f.folder(jobA), name)), bytes);
+  // The attachment prepared for it stays whole for the exact same request.
+  assert.deepEqual(readFileSync(join(f.folder(jobA), 'plan')), plan);
+  const prepared = lstatSync(join(f.folder(jobA), 'plan'), { bigint: true });
+
+  saves.release();
+  const committed = await post(input);
+  assert.equal(committed.status, 200);
+  const first = ok(committed.answer);
+  assert.deepEqual([first.revision, first.replayed], [3, false]);
+  const replay = ok((await post(input)).answer);
+  assert.deepEqual([replay.revision, replay.replayed], [3, true]);
+  // The same attachment bytes were used, not replaced.
+  const after = lstatSync(join(f.folder(jobA), 'plan'), { bigint: true });
+  assert.deepEqual([after.dev, after.ino], [prepared.dev, prepared.ino]);
+  assert.deepEqual(f.store.readJob(jobA)!.history.map(({ opId }) => opId), ['attach-saved', 'attach-plan']);
+  assert.deepEqual(f.intents(), []);
+});
+
+test('document.attach: a briefly held job save is waited out and commits one revision', (t) => {
+  const f = custody(t);
+  const saves = jobSaves(t, f.directory, (from, rename, count) => {
+    if (count <= 2) throw sharing('synthetic jobs save locked', 'EACCES');
+    rename(from, join(f.directory, 'jobs.json'));
+  });
+  assert.equal(ok(f.attach(jobA, 'plan', Buffer.from('synthetic plan bytes\n'), 'attach-plan')).revision, 2);
+  assert.equal(saves.calls(), 3);
+  assert.deepEqual(f.store.readJob(jobA)!.history.map(({ revision }) => revision), [2]);
+});
+
+test('document.attach: another job save error gets one attempt and keeps its own error', (t) => {
+  const f = custody(t);
+  const jobsBefore = f.jobs();
+  const failure = sharing('synthetic jobs save failure', 'EIO');
+  const saves = jobSaves(t, f.directory, () => { throw failure; });
+  assert.throws(() => f.attach(jobA, 'plan', Buffer.from('synthetic plan bytes\n'), 'attach-plan'), (error) => error === failure);
+  assert.equal(saves.calls(), 1);
+  assert.deepEqual(f.jobs(), jobsBefore);
+});
+
+test('document.attach: a held write of the jobs.json temp file keeps its own error', (t) => {
+  const f = custody(t);
+  const jobsBefore = f.jobs();
+  const held = sharing('synthetic jobs temp write refused', 'EPERM');
+  intercept(t, 'writeFileSync', (write) => ((path: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
+    if (typeof path === 'string' && basename(path) === 'jobs.json.tmp') throw held;
+    return write(path, data, options);
+  }) as typeof write);
+  assert.throws(() => f.attach(jobA, 'plan', Buffer.from('synthetic plan bytes\n'), 'attach-plan'), (error) => error === held);
+  assert.deepEqual(f.jobs(), jobsBefore);
+});
+
+test('other job writes keep the held save\'s own error unchanged', (t) => {
+  const f = custody(t);
+  const held = sharing('synthetic jobs save locked', 'EBUSY');
+  jobSaves(t, f.directory, () => { throw held; });
+  assert.throws(() => f.call('job.update_details', { jobId: jobA, baseRevision: 1, requestId: 'rename-site', siteLabel: '200 Synthetic Street' }),
+    (error) => error === held);
+  assert.equal(f.revision(jobA), 1);
+});
+
+test('native Windows: a real sharing lock on the jobs.json temp file through every attempt answers 423, then the same request saves once', {
+  timeout: 60000, skip: process.platform !== 'win32' && 'needs native Windows file sharing',
+}, async (t) => {
+  const f = custody(t);
+  const signals = mkdtempSync(join(tmpdir(), 'projects-jobs-lock-'));
+  t.after(() => rmSync(signals, { recursive: true, force: true }));
+  const jobsBefore = f.jobs();
+  const plan = Buffer.from('synthetic plan bytes\n');
+  const codes: string[] = [];
+  let helper: ReturnType<typeof holdNatively> | undefined;
+  const saves = jobSaves(t, f.directory, (from, rename) => {
+    helper ??= holdNatively(from, signals);
+    try {
+      rename(from, join(f.directory, 'jobs.json'));
+    } catch (error) {
+      codes.push((error as NodeJS.ErrnoException).code ?? 'unknown');
+      throw error;
+    }
+  });
+  const busy = f.attach(jobA, 'plan', plan, 'attach-plan');
+  refused(busy, 'job_save_busy');
+  assert.equal(httpStatus(busy), 423);
+  assert.equal(codes.length, 5, JSON.stringify(codes));
+  assert.ok(codes.every((code) => ['EPERM', 'EBUSY', 'EACCES'].includes(code)), JSON.stringify(codes));
+  assert.deepEqual(f.jobs(), jobsBefore);
+  assert.equal(f.revision(jobA), 1);
+
+  helper!.release();
+  await helper!.exited;
+  saves.release();
+  assert.equal(ok(f.attach(jobA, 'plan', plan, 'attach-plan')).revision, 2);
+  const replay = ok(f.attach(jobA, 'plan', plan, 'attach-plan'));
+  assert.deepEqual([replay.revision, replay.replayed], [2, true]);
+  t.diagnostic(`native jobs.json rename codes: ${codes.join(',')}`);
 });
