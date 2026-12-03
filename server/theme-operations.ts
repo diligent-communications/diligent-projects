@@ -17,7 +17,7 @@ function writeContext(context: OperationContext, operation: string, input: Recor
 
 export const themeWorkflow: Workflow = {
   name: 'theme',
-  refusals: { unknown_theme: 404, starter_read_only: 409, theme_limit: 409, invalid_theme: 400, money_colour_outside_family: 400 },
+  refusals: { unknown_theme: 404, starter_read_only: 409, theme_limit: 409, invalid_theme: 400, money_colour_outside_family: 400, theme_save_busy: 423 },
   operations: [
     {
       name: 'theme.list', tool: 'theme_list', title: 'List themes',

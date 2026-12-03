@@ -7,7 +7,7 @@ import { defaultChoice, inspectTheme, themeModes, validateTheme,
   type SavedTheme, type ThemeInspection, type ThemeList, type ThemeMode } from '../src/theme/theme.js';
 import { themeValues } from '../src/theme/values.js';
 import { OperationFailure } from './catalog.ts';
-import { renameStoreFile } from './rename-store-file.ts';
+import { isSharingError, renameStoreFile } from './rename-store-file.ts';
 
 type Choice = { mode: ThemeMode; theme: string };
 export const themeBackupFiles = { record: 'theme.json' };
@@ -87,7 +87,19 @@ export function createThemeStore(directory: string) {
     mkdirSync(directory, { recursive: true });
     const temp = `${path}.tmp`;
     writeFileSync(temp, `${JSON.stringify(data)}\n`);
-    renameStoreFile(temp, path);
+    try {
+      renameStoreFile(temp, path);
+    } catch (error) {
+      // The shared retry rethrows a sharing-class error only after its last attempt: Windows still holds theme.json.
+      // Nothing was committed and no receipt was recorded, and the fixed temp file is reused by the next save, so the
+      // same request can be sent again. The rename error stays on the server as the cause; the answer names no path.
+      if (isSharingError(error)) {
+        throw Object.assign(new OperationFailure('theme_save_busy',
+          'The appearance change was not saved because Windows is still using the appearance file. Nothing changed. Try the same change again shortly.'),
+        { cause: error });
+      }
+      throw error;
+    }
     return { ...result, requestId, replayed: false };
   }
   return {
