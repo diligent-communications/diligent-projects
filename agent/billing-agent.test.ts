@@ -21,7 +21,7 @@ import { createJobStore } from '../server/job-store.ts';
 import { handleApi } from '../server/local-api.ts';
 import { billingOperations, type OperationAnswer } from '../server/operations.ts';
 import { forText } from '../src/billing/display.ts';
-import { createBillingWriter, createDocumentsWriter, readBilling, type InvoiceRow } from '../src/billing/http-transport.ts';
+import { createBillingWriter, createDocumentsWriter, readBilling, type InvoiceRow, type SettingsView } from '../src/billing/http-transport.ts';
 import { exclusionsId, wordingFileLimit, type WordingStatus } from '../src/documents/wording.ts';
 import { drawsBillingReads, drawsScreenHooks, readDrawsStanding } from '../src/draws/http-transport.ts';
 
@@ -81,6 +81,75 @@ function refusedWith(answer: OperationAnswer, code: string) {
   if (!answer.ok) assert.equal(answer.error.code, code);
   return answer;
 }
+
+test('app, Projects CLI and MCP edit the same guarded Washington notice settings', async () => {
+  const api = await startApi();
+  const client = new Client({ name: 'synthetic-registration-test', version: '0.0.0' });
+  const env = { PROJECTS_API: api.api, PROJECTS_ACTOR_LABEL: 'Synthetic CLI' };
+  const cli = async (name: string, input: Record<string, unknown> = {}) => {
+    const command = await runProjects([name, '--input', JSON.stringify(input)], env);
+    const answer = JSON.parse(command.stdout) as OperationAnswer;
+    assert.equal(command.code, answer.ok ? 0 : 1, command.stderr);
+    return answer;
+  };
+  const mcp = async (name: string, input: Record<string, unknown> = {}) => {
+    const reply = await client.callTool({ name, arguments: input });
+    const answer = reply.structuredContent as OperationAnswer;
+    assert.equal(Boolean(reply.isError), !answer.ok);
+    return answer;
+  };
+  const appFetch: typeof fetch = (url, options) => fetch(`${api.api}${url}`, options);
+  const readApp = () => readBilling<SettingsView>('get_settings', {}, appFetch);
+  const writeApp = createBillingWriter(appFetch);
+  try {
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, args: ['--experimental-strip-types', 'agent/mcp-server.ts'], cwd: root, env,
+    }));
+    const initial = await readApp();
+    assert.ok(initial.ok);
+    const appSaved = await writeApp<SettingsView>('update_settings', {
+      baseRevision: initial.value.revision, business: { contractorRegistrationNumber: 'SYN-WA-0042' },
+    });
+    assert.ok(appSaved.ok);
+    const cliSaved = ok(await cli('billing.update_settings', {
+      baseRevision: appSaved.revision, requestId: 'synthetic-expiration',
+      business: { contractorRegistrationExpirationDate: '2028-02-29' },
+    }));
+    refusedWith(await mcp('billing_update_settings', {
+      baseRevision: appSaved.revision, requestId: 'synthetic-stale', business: { contractorBondOrDepositCents: 10 },
+    }), 'stale_base_revision');
+    refusedWith(await cli('billing.update_settings', {
+      baseRevision: cliSaved.revision, requestId: 'synthetic-bad-date', business: { contractorRegistrationExpirationDate: '2027-02-29' },
+    }), 'invalid_input');
+    const raw = await fetch(`${api.api}/api/operations/billing.update_settings`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: `{"input":{"baseRevision":${cliSaved.revision},"requestId":"synthetic-decimal","business":{"contractorBondOrDepositCents":1.0}},"actor":{"kind":"person"}}`,
+    });
+    assert.equal(raw.status, 400);
+    refusedWith(await raw.json() as OperationAnswer, 'invalid_input');
+    const saved = ok(await mcp('billing_update_settings', {
+      baseRevision: cliSaved.revision, requestId: 'synthetic-bond', business: { contractorBondOrDepositCents: 1234567 },
+    }));
+    const expected = {
+      ...initial.value.business, contractorRegistrationNumber: 'SYN-WA-0042',
+      contractorRegistrationExpirationDate: '2028-02-29', contractorBondOrDepositCents: 1234567,
+    };
+    assert.deepEqual(saved.data.business, expected);
+    const appReadback = await readApp();
+    assert.ok(appReadback.ok);
+    assert.deepEqual(appReadback.value.business, expected);
+    assert.deepEqual(ok(await cli('billing.get_settings')).business, expected);
+    assert.deepEqual(ok(await mcp('billing_get_settings')).business, expected);
+    const clear = await writeApp<SettingsView>('update_settings', {
+      baseRevision: saved.revision, business: { contractorRegistrationNumber: null },
+    });
+    assert.ok(clear.ok);
+    assert.deepEqual(ok(await mcp('billing_get_settings')).business, { ...expected, contractorRegistrationNumber: null });
+  } finally {
+    await client.close();
+    await api.close();
+  }
+});
 
 test('Projects CLI file import and MCP share the Documents store and the Settings switch writes alone', async () => {
   const api = await startApi();

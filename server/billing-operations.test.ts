@@ -103,6 +103,79 @@ test('settings: default series INV-0001; the next number can only be raised and 
   refused(call('billing.update_settings', { baseRevision: 2, requestId: 's5', business: { name: 'x', fax: '1' } }), 'invalid_input');
 });
 
+test('Washington notice details survive older whole-profile writes and clear one at a time', () => {
+  const jobs = freshJobs();
+  const call = caller(jobs);
+  const legacyBusiness = {
+    name: 'Synthetic Workshop', address: '1 Example Way', phone: '555-0100', email: 'builder@example.test',
+    website: 'builder.example.test', signerName: 'Sample Signer', signerTitle: 'Sample Role',
+  };
+  const oldSettings = { revision: 7, business: legacyBusiness, prefix: 'SYN-', nextNumber: 24, logo: null };
+  writeFileSync(join(jobs.directory, 'billing.json'), JSON.stringify({
+    schema: 'billing-store/v1', settings: oldSettings, customers: {}, invoices: {}, requests: {}, history: [],
+  }));
+  const before = ok(call('billing.get_settings', {}));
+  assert.deepEqual(before.business, legacyBusiness);
+  const registration = {
+    contractorRegistrationNumber: 'SYN-WA-0042',
+    contractorRegistrationExpirationDate: '2028-02-29',
+    contractorBondOrDepositCents: Number.MAX_SAFE_INTEGER,
+  };
+  const input = { baseRevision: before.revision, requestId: 'synthetic-registration', business: registration };
+  const saved = ok(call('billing.update_settings', input));
+  assert.deepEqual(saved.data.business, { ...legacyBusiness, ...registration });
+  const profile = { ...legacyBusiness, phone: '555-0101' };
+  const oldWriter = ok(call('billing.update_settings', {
+    baseRevision: saved.revision, requestId: 'synthetic-legacy-writer',
+    prefix: before.prefix, nextNumber: before.nextNumber, business: profile,
+  }));
+  assert.deepEqual(oldWriter.data.business, { ...profile, ...registration });
+  const reopened = caller(createJobStore(jobs.directory));
+  const expected = { ...oldWriter.data, nextNumberText: 'SYN-0024' };
+  assert.deepEqual(ok(reopened('billing.get_settings', {})), expected);
+  refused(reopened('billing.update_settings', { ...input, requestId: 'synthetic-stale' }), 'stale_base_revision');
+  const replay = ok(reopened('billing.update_settings', input));
+  assert.equal(replay.replayed, true);
+  assert.deepEqual(replay.data.business, saved.data.business);
+  const clear = ok(reopened('billing.update_settings', {
+    baseRevision: oldWriter.revision, requestId: 'synthetic-clear-amount', business: { contractorBondOrDepositCents: null },
+  }));
+  assert.deepEqual(clear.data.business, { ...profile, ...registration, contractorBondOrDepositCents: null });
+  assert.deepEqual(ok(reopened('billing.get_settings', {})).business, clear.data.business);
+});
+
+test('Washington notice settings reject invalid dates and cents without consuming the revision', () => {
+  const call = caller(freshJobs());
+  const before = ok(call('billing.get_settings', {}));
+  const bad = [
+    ['contractorRegistrationNumber', '  '],
+    ['contractorRegistrationNumber', 'SYN\nREG'],
+    ['contractorRegistrationNumber', 'X'.repeat(81)],
+    ['contractorRegistrationExpirationDate', '2027-02-29'],
+    ['contractorRegistrationExpirationDate', '2028-2-09'],
+    ['contractorRegistrationExpirationDate', '2028-02-29T00:00:00Z'],
+    ['contractorRegistrationExpirationDate', ''],
+    ['contractorBondOrDepositCents', '1250'],
+    ['contractorBondOrDepositCents', true],
+    ['contractorBondOrDepositCents', -1],
+    ['contractorBondOrDepositCents', 1250.5],
+    ['contractorBondOrDepositCents', Number.MAX_SAFE_INTEGER + 1],
+  ] as const;
+  for (const [index, [field, value]] of bad.entries()) {
+    const answer = refused(call('billing.update_settings', {
+      baseRevision: before.revision, requestId: `synthetic-invalid-${index}`,
+      business: { name: 'Never Saved Workshop', [field]: value },
+    }), 'invalid_input');
+    if (!answer.ok) assert.equal(answer.error.details?.field, `business.${field}`);
+  }
+  assert.deepEqual(ok(call('billing.get_settings', {})), before);
+  const saved = ok(call('billing.update_settings', {
+    baseRevision: before.revision, requestId: 'synthetic-zero',
+    business: { contractorBondOrDepositCents: 0, contractorRegistrationExpirationDate: '2028-02-29' },
+  }));
+  assert.equal(saved.data.business.contractorBondOrDepositCents, 0);
+});
+
 test('same number on retry; a new issue is refused; a draft, refused issue or deleted draft uses no number; numbers are never reused', () => {
   const jobs = freshJobs();
   const call = caller(jobs);

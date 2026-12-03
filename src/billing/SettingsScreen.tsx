@@ -3,6 +3,8 @@ import { nextNumberPreview } from './display.ts';
 import { readBilling, type BillingWriter, type LogoRead, type SettingsView } from './http-transport.ts';
 import { limits, maxLogoBytes, prefixPattern, type BusinessLogo } from './model.ts';
 import { bytesToBase64 } from '../draws/client.ts';
+import { DrawsError, formatMoney, parseMoney } from '../draws/model.ts';
+import { isIsoDate } from '../schedule/model.ts';
 import { ReadGate, useBillingRead } from './ReadGate.tsx';
 import { DocumentsSettings } from './DocumentsSettings.tsx';
 import type { SettingsRowId, SettingsSection } from '../settings/sections.ts';
@@ -55,7 +57,8 @@ type Row = {
   field: Field;
   maxLength?: number;
   kind: SettingsControlKind;
-  inputMode?: 'numeric' | 'tel' | 'email';
+  inputMode?: 'numeric' | 'decimal' | 'tel' | 'email';
+  explicitSave?: boolean;
 };
 
 const fieldRows: Partial<Record<BillingSection['groups'][number]['rows'][number], Row>> = Object.fromEntries(([
@@ -68,13 +71,19 @@ const fieldRows: Partial<Record<BillingSection['groups'][number]['rows'][number]
     { id: 'business-website', kind: 'long-text', title: 'Website', description: 'Printed with the address.', field: ['business', 'website'], maxLength: limits.businessWebsite },
     { id: 'signer-name', kind: 'short-text', title: 'Signer', description: 'The person who signs for the business on every document.', field: ['business', 'signerName'], maxLength: limits.businessSigner },
     { id: 'signer-title', kind: 'short-text', title: "Signer's title", description: "Printed under the signer's name.", field: ['business', 'signerTitle'], maxLength: limits.businessSigner },
+    { id: 'contractor-registration-number', kind: 'short-text', title: 'Contractor registration number', description: 'Optional. Enter the number from your Washington registration.', field: ['business', 'contractorRegistrationNumber'], maxLength: limits.contractorRegistrationNumber, explicitSave: true },
+    { id: 'contractor-registration-expiration', kind: 'short-text', title: 'Registration expiration date', description: 'Optional. Use YYYY-MM-DD.', field: ['business', 'contractorRegistrationExpirationDate'], explicitSave: true },
+    { id: 'contractor-bond-or-deposit', kind: 'short-text', title: 'Bond or deposit amount', description: 'Optional. Enter dollars and cents.', field: ['business', 'contractorBondOrDepositCents'], inputMode: 'decimal', explicitSave: true },
 ] satisfies Row[]).map((row) => [row.id, row]));
 
 function rowValue(settings: SettingsView, field: Field): string {
   switch (field[0]) {
     case 'prefix':
     case 'nextNumber': return String(settings[field[0]]);
-    case 'business': return settings.business[field[1]];
+    case 'business': {
+      const value = settings.business[field[1]];
+      return typeof value === 'number' ? formatMoney(value) : value ?? '';
+    }
   }
 }
 
@@ -86,10 +95,39 @@ export function rowPatch([group, key]: Field, text: string) {
     const number = invoiceNumber(text);
     return number === null ? { error: 'Enter a whole number, 1 or more.' } : { input: { nextNumber: number } };
   }
-  return { input: { [group]: { [key!]: text } } };
+  const trimmed = text.trim();
+  switch (key) {
+    case 'contractorRegistrationNumber':
+      return { input: { business: { [key]: trimmed || null } } };
+    case 'contractorRegistrationExpirationDate':
+      return trimmed && !isIsoDate(trimmed)
+        ? { error: 'Enter a real date in YYYY-MM-DD format.' }
+        : { input: { business: { [key]: trimmed || null } } };
+    case 'contractorBondOrDepositCents': {
+      if (!trimmed) return { input: { business: { [key]: null } } };
+      // Validate the notice amount before the shared parser removes grouping commas.
+      if (!/^\$?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?$/.test(trimmed)) {
+        return { error: 'Enter dollars and cents, like 1250.00 or 1,250.00.' };
+      }
+      try {
+        return { input: { business: { [key]: parseMoney(trimmed) } } };
+      } catch (error) {
+        if (!(error instanceof DrawsError)) throw error;
+        return { error: error.message };
+      }
+    }
+    default:
+      return { input: { business: { [key!]: text } } };
+  }
 }
 
-type Edit = { text?: string; state?: 'saving' | 'saved' | 'refused'; error?: string; stale?: boolean };
+type Edit = {
+  text?: string;
+  originalValue?: string;
+  state?: 'saving' | 'saved' | 'refused';
+  error?: string;
+  stale?: boolean;
+};
 
 const logoId = 'business-logo';
 
@@ -185,29 +223,39 @@ export function SettingsForm({ settings, send, section }: { settings: SettingsVi
 
   function save(row: Row, text: string) {
     if (pending.current.has(row.id) || edits[row.id]?.stale) return;
-    const previous = rowValue(latest.current, row.field);
+    const draft = { text, originalValue: edits[row.id]?.originalValue };
+    const current = rowValue(latest.current, row.field);
+    const previous = draft.originalValue ?? current;
+    const refuseConflict = () => change(row.id, {
+      ...draft, state: 'refused', error: 'This setting changed elsewhere. Revert to use the saved value.', stale: true,
+    });
+    // Matching the old value is only a no-op if the saved field still matches it too.
+    if (previous !== current) {
+      refuseConflict();
+      return;
+    }
     if (text === previous || (row.field[0] === 'nextNumber' && invoiceNumber(text) === latest.current.nextNumber)) {
       if (edits[row.id]?.text !== undefined) change(row.id, {});
       return;
     }
     const patch = rowPatch(row.field, text);
     if (patch.error !== undefined) {
-      change(row.id, { text, state: 'refused', error: patch.error });
+      change(row.id, { ...draft, state: 'refused', error: patch.error });
       return;
     }
     pending.current.add(row.id);
-    change(row.id, { text, state: 'saving' });
+    change(row.id, { ...draft, state: 'saving' });
     // Local commits take turns. External changes fail the server's revision check.
     queue.current = queue.current.then(async () => {
       if (previous !== rowValue(latest.current, row.field)) {
         pending.current.delete(row.id);
-        change(row.id, { text, state: 'refused', error: 'This setting changed elsewhere. Revert to use the saved value.', stale: true });
+        refuseConflict();
         return;
       }
       const result = await send<SettingsView>('update_settings', { baseRevision: latest.current.revision, ...patch.input });
       pending.current.delete(row.id);
       if (!result.ok) {
-        change(row.id, { text, state: 'refused', error: result.message, stale: result.kind === 'stale' });
+        change(row.id, { ...draft, state: 'refused', error: result.message, stale: result.kind === 'stale' });
         return;
       }
       latest.current = result.data;
@@ -279,6 +327,7 @@ export function SettingsForm({ settings, send, section }: { settings: SettingsVi
     const { id } = row;
     const value = rowValue(saved, row.field);
     const edit = edits[id] ?? {};
+    const action = value && edit.text?.trim() === '' ? 'Clear' : 'Save';
     const inputId = `setting-${id}`;
     const errorId = `${inputId}-error`;
     const describedBy = `${inputId}-description${edit.error ? ` ${errorId}` : ''}`;
@@ -287,27 +336,58 @@ export function SettingsForm({ settings, send, section }: { settings: SettingsVi
       className: 'form-input',
       value: edit.text ?? value,
       maxLength: row.maxLength,
+      autoComplete: row.explicitSave ? 'off' : undefined,
       readOnly: edit.state === 'saving',
       'aria-invalid': Boolean(edit.error) || undefined,
       'aria-describedby': describedBy,
-      onChange: (event: { target: { value: string } }) => change(id, { text: event.target.value, stale: edit.stale, error: edit.stale ? edit.error : undefined }),
+      onChange: (event: { target: { value: string } }) => {
+        const text = event.target.value;
+        change(id, row.explicitSave && text === value && !edit.stale ? {} : {
+          text,
+          // An explicit draft keeps the value the user saw when typing began, even if another row refreshes Settings.
+          originalValue: row.explicitSave ? edit.originalValue ?? value : undefined,
+          stale: edit.stale,
+          error: edit.stale ? edit.error : undefined,
+        });
+      },
       onBlur: (event: { currentTarget: { value: string } }) => {
-        if (!edit.error) save(row, event.currentTarget.value);
+        if (!row.explicitSave && !edit.error) save(row, event.currentTarget.value);
       },
       onKeyDown: (event: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
-        if (event.key !== 'Enter' || event.nativeEvent.isComposing || (id === 'business-address' && event.shiftKey)) return;
+        if (row.explicitSave || event.key !== 'Enter' || event.nativeEvent.isComposing || (id === 'business-address' && event.shiftKey)) return;
         event.preventDefault();
         save(row, event.currentTarget.value);
       },
     };
+    const entry = (
+      <div className="settings-entry">
+        {id === 'business-address' ? <textarea {...shortField} rows={1} /> : <input {...shortField} inputMode={row.inputMode} />}
+        {edit.state === 'saved' ? <span className="settings-feedback" role="status">Saved</span> : null}
+        {edit.state === 'saving' ? <span className="settings-feedback" role="status">Saving…</span> : null}
+      </div>
+    );
     return (
       <SettingsRow key={id} id={id} title={row.title} description={row.description} inputId={inputId} kind={row.kind}
         refusal={edit.error ? { message: edit.error, revert: () => revert(id) } : undefined}>
-        <div className="settings-entry">
-          {id === 'business-address' ? <textarea {...shortField} rows={1} /> : <input {...shortField} inputMode={row.inputMode} />}
-          {edit.state === 'saved' ? <span className="settings-feedback" role="status">Saved</span> : null}
-          {edit.state === 'saving' ? <span className="settings-feedback" role="status">Saving…</span> : null}
-        </div>
+        {row.explicitSave ? (
+          <form className="settings-notice-entry" onSubmit={(event) => {
+            event.preventDefault();
+            const input = event.currentTarget.querySelector('input');
+            input?.focus();
+            if (edit.text !== undefined) save(row, edit.text);
+          }}>
+            {entry}
+            {edit.text !== undefined && !edit.stale ? (
+              <div className="settings-entry">
+                <button type="submit" className="button" aria-label={`${action} ${row.title.toLowerCase()}`} disabled={edit.state === 'saving'}>{action}</button>
+                {!edit.error ? <button type="button" className="button" aria-label={`Cancel editing ${row.title.toLowerCase()}`} disabled={edit.state === 'saving'} onClick={(event) => {
+                  event.currentTarget.form?.querySelector('input')?.focus();
+                  revert(id);
+                }}>Cancel</button> : null}
+              </div>
+            ) : null}
+          </form>
+        ) : entry}
       </SettingsRow>
     );
   }

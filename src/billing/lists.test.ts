@@ -112,6 +112,10 @@ test('Settings shows one signer in Documents and the website and logo in Busines
   const business = renderToStaticMarkup(createElement(SettingsForm, { section: businessSection, settings, send }));
   assert.match(business, /id="setting-business-website"[^>]*value="builder\.example\.test"/);
   assert.match(business, /No logo\. The business name prints in its place\./);
+  assert.match(business, /aria-label="Washington Notice to Customer"/);
+  assert.match(business, /for="setting-contractor-registration-number">Contractor registration number<\/label>/);
+  assert.match(business, /id="setting-contractor-registration-expiration"[^>]*value=""/);
+  assert.match(business, /id="setting-contractor-bond-or-deposit"[^>]*inputMode="decimal"/i);
   assert.doesNotMatch(business, /id="setting-signer-name"/);
 });
 
@@ -136,6 +140,25 @@ test('each settings write contains only the edited field and keeps numbers numer
   assert.deepEqual(rowPatch(['nextNumber'], ' 123 '), { input: { nextNumber: 123 } });
   assert.match(rowPatch(['nextNumber'], '9007199254740992').error ?? '', /whole number/);
   assert.match(rowPatch(['prefix'], 'BAD PREFIX').error ?? '', /letters, digits/);
+});
+
+test('notice field edits send one explicit clear or an exact date or cents value', async () => {
+  const { rowPatch } = await load<SettingsModule>('/src/billing/SettingsScreen.tsx');
+  assert.deepEqual(rowPatch(['business', 'contractorRegistrationNumber'], ' SYN-WA-0042 '), {
+    input: { business: { contractorRegistrationNumber: 'SYN-WA-0042' } },
+  });
+  const date = ['business', 'contractorRegistrationExpirationDate'] as const;
+  assert.deepEqual(rowPatch(date, '2028-02-29'), { input: { business: { contractorRegistrationExpirationDate: '2028-02-29' } } });
+  assert.deepEqual(rowPatch(date, ''), { input: { business: { contractorRegistrationExpirationDate: null } } });
+  assert.match(rowPatch(date, '2027-02-29').error ?? '', /real date/);
+  const amount = ['business', 'contractorBondOrDepositCents'] as const;
+  for (const [text, cents] of [['', null], ['0', 0], ['0.01', 1], ['1,234.5', 123450],
+    ['$12,345.67', 1234567], ['$90,071,992,547,409.91', Number.MAX_SAFE_INTEGER]] as const) {
+    assert.deepEqual(rowPatch(amount, text), { input: { business: { contractorBondOrDepositCents: cents } } });
+  }
+  for (const text of ['$', '-1', '1.001', '1e2', '90071992547409.92', '0,01', '12,34.56', '1,,234', '1,234.5,6']) {
+    assert.ok(rowPatch(amount, text).error, text);
+  }
 });
 
 test('the wording dialog shows full text, allowed fields and a named refusal with Save and Cancel', async () => {
