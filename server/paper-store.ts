@@ -192,13 +192,13 @@ export function paperStore(directory: string) {
     readPreview(reference: KeptDrawPaper): PaperDescription {
       const { metadata } = readEntry(reference.sha256);
       const preview = checkPreview(metadata, reference);
-      if (preview.layout.name === 'proposal-condensed') return damaged(reference.sha256);
+      if (preview.layout?.name === 'proposal-condensed') return damaged(reference.sha256);
       return preview as PaperDescription;
     },
     readProposalPreview(reference: KeptDrawPaper): ProposalPaperDocument {
       const { metadata } = readEntry(reference.sha256);
       const preview = checkPreview(metadata, reference);
-      if (preview.layout.name !== 'proposal-condensed') return damaged(reference.sha256);
+      if (preview.layout?.name !== 'proposal-condensed') return damaged(reference.sha256);
       return preview as ProposalPaperDocument;
     },
   };

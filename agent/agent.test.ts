@@ -337,6 +337,7 @@ async function syntheticEstimateEdits(call: Call, api: string, jobId: string, la
   await edit('move_line', { lineId: 'sample', itemId: 'framing', beforeLineId: 'materials' });
   await edit('remove_line', { lineId: 'second' });
   await edit('remove_item', { itemId: 'second' });
+  await edit('remove_item', { itemId: 'sample' });
   await edit('remove_category', { categoryId: 'sample' });
   const rate = await edit('set_tax_rate', { taxRateBps: 840 });
   assert.equal(ok(await call('estimate.set_tax_rate', rate)).replayed, true);
