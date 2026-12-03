@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import type { Actor } from '../src/jobs/revision.ts';
+import { recoverLogoStages } from './billing-logo.ts';
 import { createJobStore } from './job-store.ts';
 import { httpStatus, runOperation, type OperationAnswer } from './operations.ts';
 
@@ -449,3 +450,93 @@ for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
     assert.equal(renames.calls(), 6);
   });
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Listener maintenance: reclaiming verified logo stages without another save
+
+/** A store with the PNG logo saved, and leftover stage-named files of each kind beside it. */
+function leftovers(t: TestContext) {
+  const f = logoStore(t);
+  const owned = join(f.folder, `${digest(jpeg)}.${randomUUID()}.tmp`);
+  const legacy = join(f.folder, `${digest(jpeg)}.tmp`);
+  const wrongDigest = join(f.folder, `${digest(png)}.${randomUUID()}.tmp`);
+  const unrecognized = join(f.folder, 'synthetic-notes.tmp');
+  writeFileSync(owned, jpeg);
+  writeFileSync(legacy, jpeg);
+  writeFileSync(wrongDigest, jpeg);
+  writeFileSync(unrecognized, 'synthetic');
+  const saved = { billing: f.billing(), logo: readFileSync(join(f.folder, digest(png))) };
+  return { f, owned, legacy, wrongDigest, unrecognized, saved };
+}
+
+test('maintenance removes only verified stages and leaves the saved logo, ledger and other files intact', (t) => {
+  const { f, owned, legacy, wrongDigest, unrecognized, saved } = leftovers(t);
+  assert.deepEqual(recoverLogoStages(f.directory), { removed: 2, kept: 1 });
+  assert.equal(existsSync(owned), false);
+  assert.equal(existsSync(legacy), false);
+  assert.deepEqual(readFileSync(wrongDigest), jpeg, 'bytes that do not match the name stay');
+  assert.equal(readFileSync(unrecognized, 'utf8'), 'synthetic', 'a name the app never writes is not considered');
+  assert.deepEqual(f.billing(), saved.billing);
+  assert.deepEqual(readFileSync(join(f.folder, digest(png))), saved.logo);
+  assert.equal(ok(f.call('billing.read_logo')).bytesBase64, png.toString('base64'));
+  // Nothing more to do on the next pass, and the same request still saves once and replays.
+  assert.deepEqual(recoverLogoStages(f.directory), { removed: 0, kept: 1 });
+  const replace = ok(f.call('billing.set_logo', f.replace));
+  assert.deepEqual([replace.revision, ok(f.call('billing.set_logo', f.replace)).replayed], [3, true]);
+});
+
+test('maintenance keeps a stage Windows still holds and removes it on a later pass once released', (t) => {
+  const { f, owned } = leftovers(t);
+  const release = holdStageRemoval(t);
+  assert.deepEqual(recoverLogoStages(f.directory), { removed: 0, kept: 3 });
+  assert.deepEqual(readFileSync(owned), jpeg);
+  release();
+  assert.deepEqual(recoverLogoStages(f.directory), { removed: 2, kept: 1 });
+  assert.equal(existsSync(owned), false);
+});
+
+test('maintenance keeps a stage replaced after its bytes were verified, and one with another link', (t) => {
+  const f = logoStore(t);
+  const owned = join(f.folder, `${digest(jpeg)}.${randomUUID()}.tmp`);
+  writeFileSync(owned, jpeg);
+  // Between the digest check and removal, the name is given to a different file with the same bytes.
+  const read = fs.readFileSync;
+  let swapped = false;
+  const mocked = t.mock.method(fs, 'readFileSync', (path: fs.PathOrFileDescriptor, options?: unknown) => {
+    const result = (read as (p: fs.PathOrFileDescriptor, o?: unknown) => Buffer | string)(path, options);
+    if (!swapped && String(path) === owned) {
+      swapped = true;
+      // The replacement is created while the original still exists, so it is a different file on every platform
+      // (an unlink then create could reuse the inode), then moved onto the stage name.
+      const replacement = `${owned}.replacement`;
+      writeFileSync(replacement, jpeg);
+      fs.renameSync(replacement, owned);
+    }
+    return result;
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.deepEqual(recoverLogoStages(f.directory), { removed: 0, kept: 1 });
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(readFileSync(owned), jpeg);
+  const otherLink = join(f.directory, 'synthetic-other-link');
+  linkSync(owned, otherLink);
+  assert.deepEqual(recoverLogoStages(f.directory), { removed: 0, kept: 1 });
+  unlinkSync(otherLink);
+  assert.deepEqual(recoverLogoStages(f.directory), { removed: 1, kept: 0 });
+});
+
+test('maintenance never reads or removes through a linked logo folder, and never throws', (t) => {
+  const { f, owned } = leftovers(t);
+  const outside = mkdtempSync(join(tmpdir(), 'projects-logo-outside-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  const moved = join(outside, 'billing-logos');
+  fs.renameSync(f.folder, moved);
+  fs.symlinkSync(moved, f.folder, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.deepEqual(recoverLogoStages(f.directory), { removed: 0, kept: 0 });
+  assert.deepEqual(readFileSync(join(moved, basename(owned))), jpeg);
+  assert.deepEqual(recoverLogoStages(join(f.directory, 'missing-directory')), { removed: 0, kept: 0 });
+});
