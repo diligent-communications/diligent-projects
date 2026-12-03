@@ -8,6 +8,14 @@ import { drawInvoicePaper, drawInvoicePaperFileName, drawInvoicePaperIdentity, d
 import { drawPaper, drawPaperFileName, drawPaperIdentity } from '../src/documents/draw-paper.ts';
 import { invoicePaper, invoicePaperFileName, invoicePaperIdentity, invoiceTextMode } from '../src/documents/invoice-paper.ts';
 import { letterheadCheck, letterheadFileName, letterheadIdentity } from '../src/documents/paper-layouts.ts';
+import {
+  proposalPaper,
+  proposalPaperFileName,
+  proposalPaperIdentity,
+  proposalTextMode,
+  renderProposalPaper,
+  type ProposalPaperDocument,
+} from '../src/documents/proposal-paper.ts';
 import type { DrawPaperFile, KeptDrawPaper, PaperDescription, PaperFile, PaperIdentity } from '../src/documents/paper.ts';
 import { paperFallbackFonts, UnsupportedPaperText, type PaperFallbackFont, type PaperTextMode } from '../src/documents/paper-text.ts';
 import { messageForCode } from '../src/draws/model.ts';
@@ -16,6 +24,7 @@ import { readBusinessLogo } from './billing-logo.ts';
 import { billingStoreFor, type BillingStore, type StoredInvoice } from './billing-store.ts';
 import { idPattern, jobIdField, OperationFailure, type Workflow } from './catalog.ts';
 import { drawsStoreFor, ownValue } from './draws-store.ts';
+import { resolvePreviewRead } from './estimate-operations.ts';
 import type { JobStore } from './job-store.ts';
 import { paperStore, previewDigest } from './paper-store.ts';
 
@@ -234,12 +243,40 @@ function renderFile(paper: PaperDescription, fileName: string, identity: PaperId
   }
 }
 
+function unsupportedProposalText(error: unknown) {
+  if (error instanceof UnsupportedPaperText) {
+    const hex = error.codePoint.toString(16).toUpperCase().padStart(4, '0');
+    throw new OperationFailure(
+      'proposal_text_unsupported',
+      `The proposal PDF cannot print Unicode U+${hex}. The source text is still saved.`,
+      { ...(error.field ? { field: error.field } : {}), codePoint: error.codePoint, unicode: `U+${hex}` },
+    );
+  }
+}
+
+function renderProposalFile(paper: ProposalPaperDocument, fileName: string, identity: PaperIdentity): PaperFile {
+  try {
+    const engine = load('jspdf') as { jsPDF: typeof jsPDF };
+    font ??= readFileSync(new URL('../src/documents/fonts/AlexBrush-Regular.ttf', import.meta.url));
+    const textMode = proposalTextMode(paper);
+    const bytes = Buffer.from(renderProposalPaper(engine.jsPDF, paper, identity, font, { textMode, readFallbackFont }));
+    return {
+      fileName, mediaType: 'application/pdf', byteLength: bytes.length,
+      sha256: createHash('sha256').update(bytes).digest('hex'), bytesBase64: bytes.toString('base64'), layout: paper.layout,
+    };
+  } catch (error) {
+    unsupportedProposalText(error);
+    throw new OperationFailure('paper_render_failed', error instanceof Error ? error.message : 'The PDF could not be made.');
+  }
+}
+
 export const paperWorkflow: Workflow = {
   name: 'paper',
   refusals: {
     paper_file_damaged: 500, logo_digest_mismatch: 500, paper_render_failed: 500, paper_not_saved: 503, invoice_face_mismatch: 503,
     paper_not_kept: 404, unknown_draw: 404, unknown_invoice: 404, estimate_not_accepted: 409, estimate_tax_inclusive_required: 422,
-    invoice_text_unsupported: 422,
+    invoice_text_unsupported: 422, proposal_text_unsupported: 422, details_required: 409, estimate_not_started: 409,
+    accepted_revision_unavailable: 409,
   },
   operations: [{
     name: 'paper.letterhead', tool: 'paper_letterhead', title: 'Make a letterhead check PDF',
@@ -251,6 +288,47 @@ export const paperWorkflow: Workflow = {
       const { business, logo } = paperProfile(store);
       const paper = letterheadCheck(business, logo);
       return renderFile(paper, letterheadFileName, letterheadIdentity(paper));
+    },
+  }, {
+    name: 'paper.estimate', tool: 'paper_estimate', title: 'Read a working proposal PDF',
+    description: 'Render the Condensed customer proposal PDF from a saved working estimate revision and current Settings. Default unlocked reads and explicit reads of the current unlocked, unaccepted revision include the live dated Schedule; older working revisions omit live Schedule dates, and accepted revisions without a kept proposal PDF return paper_not_kept.',
+    access: 'read', revisioned: false, idempotent: true, destructive: false,
+    subject: 'job', app: 'Preview → Proposal (working) → Download PDF', appRoutes: [],
+    input: {
+      properties: {
+        jobId: jobIdField,
+        revision: { type: 'integer', minimum: 1, description: 'Saved revision to read. Defaults to the latest saved working revision; passing the current unlocked, unaccepted revision matches the default working read.' },
+        preview: { type: 'boolean', description: 'Include the Condensed proposal layout source and revision metadata for the app preview.' },
+      },
+      required: ['jobId'], additionalProperties: false,
+    },
+    run(context, input): PaperFile & { preview?: ProposalPaperDocument; revision?: number; accepted?: boolean; currentAcceptance?: boolean } {
+      const { preview } = input as { jobId: string; revision?: number; preview?: boolean };
+      const resolved = resolvePreviewRead(context, input, { includeExplicitCurrentWorkingDatedSchedule: true });
+      if (resolved.frozen || resolved.currentAcceptance || (!resolved.working && resolved.accepted)) {
+        throw new OperationFailure('paper_not_kept', 'This accepted estimate has no kept proposal PDF.', {
+          jobId: resolved.jobId,
+          revision: resolved.revision,
+        });
+      }
+      const { business, logo } = paperProfile(context.store);
+      const paper = proposalPaper({
+        packet: resolved.packet,
+        business,
+        logo,
+        date: context.today(),
+        mode: 'working',
+      });
+      const file = renderProposalFile(paper, proposalPaperFileName(resolved.jobId, paper.preliminary), proposalPaperIdentity(paper));
+      return preview
+        ? {
+            ...file,
+            preview: paper,
+            revision: resolved.revision,
+            accepted: resolved.working ? false : resolved.accepted,
+            currentAcceptance: resolved.currentAcceptance,
+          }
+        : file;
     },
   }, {
     name: 'paper.invoice', tool: 'paper_invoice', title: 'Read an invoice PDF',
