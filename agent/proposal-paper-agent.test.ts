@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -158,14 +158,27 @@ test('paper.estimate delivers byte-identical PDF across HTTP, CLI --out and MCP 
   assert.equal(templateOnly.fileName, 'proposal-SYN-PROP-1.pdf');
   assert.equal(templateOnly.preview?.preliminary, false);
 
-  // Start dated Schedule -> default unlocked read uses dated Schedule, explicit non-accepted revision uses template.
+  // Start dated Schedule -> default unlocked read and explicit current working revision read both use dated Schedule
+  // and produce byte-identical PDFs, while preview.read preserves its explicit-revision contract without live dates.
   ok(call('schedule.start', { jobId, templateId: 'house-build-starter', anchorDate: '2041-07-01', requestId: 'sched-start' }));
   const datedPreview = ok<EstimatePaperResponse>(call('paper.estimate', { jobId, preview: true }));
   assert.equal(datedPreview.preview?.model.schedule?.kind, 'dated');
-  const explicitRev = ok<EstimatePaperResponse>(call('paper.estimate', { jobId, revision: rev, preview: true }));
-  assert.equal(explicitRev.preview?.model.schedule?.kind, 'template');
+  const explicitCurrent = ok<EstimatePaperResponse>(call('paper.estimate', { jobId, revision: rev, preview: true }));
+  assert.equal(explicitCurrent.preview?.model.schedule?.kind, 'dated');
+  assert.equal(explicitCurrent.sha256, datedPreview.sha256);
+  assert.equal(explicitCurrent.bytesBase64, datedPreview.bytesBase64);
+  assert.deepEqual(explicitCurrent.preview, datedPreview.preview);
+  assert.equal(explicitCurrent.revision, rev);
+  assert.equal(explicitCurrent.accepted, false);
+  assert.equal(explicitCurrent.currentAcceptance, false);
 
-  // Verify HTTP, CLI (--out + stdout), and MCP stdio return byte-identical PDF bytes & SHA-256.
+  const previewDefault = ok<{ packet: { datedSchedule?: unknown; schedule: unknown } }>(call('preview.read', { jobId }));
+  assert.ok(previewDefault.packet.datedSchedule, 'preview.read default unlocked read keeps datedSchedule');
+  const previewExplicit = ok<{ packet: { datedSchedule?: unknown; schedule: unknown } }>(call('preview.read', { jobId, revision: rev }));
+  assert.equal(previewExplicit.packet.datedSchedule, undefined, 'preview.read explicit read preserves no live datedSchedule');
+  assert.ok(previewExplicit.packet.schedule);
+
+  // Verify HTTP, CLI (--out + stdout), and MCP stdio return byte-identical PDF bytes & SHA-256 for both default and explicit current revision.
   const httpRes = await fetch(`${api}/api/operations/paper.estimate`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -178,9 +191,24 @@ test('paper.estimate delivers byte-identical PDF across HTTP, CLI --out and MCP 
   assert.equal(httpFile.byteLength, Buffer.from(httpFile.bytesBase64, 'base64').length);
   assert.equal(pdfPageCount(httpFile.bytesBase64), frameProposalPaper(datedPreview.preview!, proposalTextMode(datedPreview.preview!)).pages.length);
 
+  const httpExplicitRes = await fetch(`${api}/api/operations/paper.estimate`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ input: { jobId, revision: rev }, actor }),
+  });
+  assert.equal(httpExplicitRes.status, 200);
+  const httpExplicitFile = ok<PaperFile>(await httpExplicitRes.json() as OperationAnswer);
+  assert.deepEqual(httpExplicitFile, httpFile);
+
   const cliArgs = ['--experimental-strip-types', 'agent/projects.ts', 'paper.estimate', '--api', api, '--jobId', jobId];
   const cliJson = await run(process.execPath, cliArgs, { cwd: root });
   assert.deepEqual(ok<PaperFile>(JSON.parse(cliJson.stdout)), httpFile);
+
+  const cliExplicitOutPath = join(directory, 'proposal-explicit-out.pdf');
+  const cliExplicitOut = await run(process.execPath, [...cliArgs, '--revision', String(rev), '--out', cliExplicitOutPath], { cwd: root });
+  const explicitReceipt = ok<Omit<PaperFile, 'bytesBase64'> & { path: string }>(JSON.parse(cliExplicitOut.stdout));
+  assert.equal(explicitReceipt.sha256, httpFile.sha256);
+  assert.equal(hash(await readFile(cliExplicitOutPath)), httpFile.sha256);
 
   const outPath = join(directory, 'proposal-out.pdf');
   const cliOut = await run(process.execPath, [...cliArgs, '--out', outPath], { cwd: root });
@@ -198,10 +226,30 @@ test('paper.estimate delivers byte-identical PDF across HTTP, CLI --out and MCP 
   assert.equal(mcpRes.isError, false);
   assert.deepEqual(ok<PaperFile>(mcpRes.structuredContent as OperationAnswer), httpFile);
 
+  const mcpExplicitRes = await client.callTool({ name: 'paper_estimate', arguments: { jobId, revision: rev } });
+  assert.equal(mcpExplicitRes.isError, false);
+  assert.deepEqual(ok<PaperFile>(mcpExplicitRes.structuredContent as OperationAnswer), httpFile);
+
+  // Older historical working revision does NOT receive live dated Schedule (keeps its saved template).
+  const newerWorkingRev = ok<{ revision: number }>(call('proposal.set_overview', {
+    jobId,
+    baseRevision: rev,
+    requestId: 'newer-working',
+    overview: 'Updated working overview with live dated schedule.',
+  })).revision;
+  const historicalWorking = ok<EstimatePaperResponse>(call('paper.estimate', { jobId, revision: rev, preview: true }));
+  assert.equal(historicalWorking.preview?.model.schedule?.kind, 'template');
+  assert.equal(historicalWorking.revision, rev);
+  const newerDefault = ok<EstimatePaperResponse>(call('paper.estimate', { jobId, preview: true }));
+  const newerExplicit = ok<EstimatePaperResponse>(call('paper.estimate', { jobId, revision: newerWorkingRev, preview: true }));
+  assert.equal(newerDefault.preview?.model.schedule?.kind, 'dated');
+  assert.equal(newerExplicit.preview?.model.schedule?.kind, 'dated');
+  assert.equal(newerExplicit.sha256, newerDefault.sha256);
+
   // Unsupported Unicode (emoji & lone CR) returns 422 proposal_text_unsupported without mutating saved data.
   const badEmojiRev = ok<{ revision: number }>(call('proposal.set_overview', {
     jobId,
-    baseRevision: rev,
+    baseRevision: newerWorkingRev,
     requestId: 'bad-emoji',
     overview: 'Great kitchen 😀',
   })).revision;
@@ -254,13 +302,120 @@ test('paper.estimate delivers byte-identical PDF across HTTP, CLI --out and MCP 
   assert.equal(acceptedExplicit.error.code, 'paper_not_kept');
   assert.equal(httpStatus(acceptedExplicit), 404);
 
-  // Unlocking returns to a working copy: default read works again while explicit accepted revision stays paper_not_kept.
+  // While locked, an explicit read of an older unaccepted revision never uses live dated Schedule.
+  const lockedOlderUnaccepted = ok<EstimatePaperResponse>(call('paper.estimate', { jobId, revision: rev, preview: true }));
+  assert.equal(lockedOlderUnaccepted.preview?.model.schedule?.kind, 'template');
+
+  // Unlocking on the SAME accepted revision and shifting the live Schedule:
+  // - default read is working (uses live shifted 2042-01-06 dates)
+  // - explicit read of cleanRev retains historical accepted treatment (404 paper_not_kept, and preview.read returns its frozen 2041-07-01 packet without live dates).
   const book = ok<{ revision: number }>(call('draws.get_book', { jobId }));
   ok(call('estimate.unlock', { jobId, baseRevision: book.revision, requestId: 'unlock-1', reason: 'Revise allowance' }));
+  ok(call('schedule.anchor.set', { jobId, baseRevision: 1, requestId: 'shift-anchor', anchorDate: '2042-01-06' }));
   const unlockedWorking = ok<EstimatePaperResponse>(call('paper.estimate', { jobId, preview: true }));
   assert.equal(unlockedWorking.accepted, false);
   assert.equal(unlockedWorking.currentAcceptance, false);
+  assert.equal(unlockedWorking.preview?.model.schedule?.kind, 'dated');
+  assert.match(JSON.stringify(unlockedWorking.preview?.model.schedule), /Jan 6, 2042/);
   const stillHistoricalAccepted = call('paper.estimate', { jobId, revision: cleanRev });
   assert.equal(stillHistoricalAccepted.ok, false);
   assert.equal(stillHistoricalAccepted.error.code, 'paper_not_kept');
+  assert.equal(httpStatus(stillHistoricalAccepted), 404);
+  const historicalPreview = ok<{ accepted: boolean; currentAcceptance: boolean; packet: { datedSchedule?: unknown; digest?: string } }>(
+    call('preview.read', { jobId, revision: cleanRev }),
+  );
+  assert.equal(historicalPreview.accepted, true);
+  assert.equal(historicalPreview.currentAcceptance, false);
+  assert.match(JSON.stringify(historicalPreview.packet.datedSchedule), /2041-07-01/);
+  assert.doesNotMatch(JSON.stringify(historicalPreview.packet.datedSchedule), /2042-01-06/);
+  assert.ok(historicalPreview.packet.digest);
+
+  // Saving a new working revision after unlock restores explicit-current-revision parity with default working selection,
+  // while the previously accepted revision remains paper_not_kept and older unaccepted revisions keep template-only.
+  const postUnlockRev = ok<{ revision: number }>(call('proposal.set_overview', {
+    jobId,
+    baseRevision: cleanRev,
+    requestId: 'post-unlock-overview',
+    overview: 'Revised post-unlock scope.',
+  })).revision;
+  const fixedToday = () => '2041-07-15';
+  const postUnlockDefault = ok<EstimatePaperResponse>(
+    runOperation(store, 'paper.estimate', { jobId, preview: true }, actor, undefined, fixedToday),
+  );
+  const postUnlockExplicit = ok<EstimatePaperResponse>(
+    runOperation(store, 'paper.estimate', { jobId, revision: postUnlockRev, preview: true }, actor, undefined, fixedToday),
+  );
+  assert.equal(postUnlockDefault.preview?.model.schedule?.kind, 'dated');
+  assert.equal(postUnlockExplicit.preview?.model.schedule?.kind, 'dated');
+  assert.equal(postUnlockExplicit.sha256, postUnlockDefault.sha256);
+  assert.equal(postUnlockExplicit.bytesBase64, postUnlockDefault.bytesBase64);
+  assert.equal(call('paper.estimate', { jobId, revision: cleanRev }).ok, false);
+  const postUnlockOlder = ok<EstimatePaperResponse>(
+    runOperation(store, 'paper.estimate', { jobId, revision: rev, preview: true }, actor, undefined, fixedToday),
+  );
+  assert.equal(postUnlockOlder.preview?.model.schedule?.kind, 'template');
+});
+
+test('reopening a pre-freeze acceptance on the same revision preserves historical accepted treatment on explicit reads', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'projects-proposal-prefreeze-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const store = createJobStore(directory);
+  const actor = { kind: 'agent', label: 'Synthetic pre-freeze agent' } as const;
+  const fixedToday = () => '2041-08-01';
+  const call = (name: string, input: Record<string, unknown>) =>
+    runOperation(store, name, input, actor, undefined, fixedToday);
+
+  const jobId = 'SYN-PREFREEZE';
+  ok(call('job.create', { jobId, customerName: 'Synthetic PreFreeze', siteLabel: '12 Pine Rd' }));
+  let rev = ok<{ revision: number }>(call('estimate.start', { jobId, baseRevision: 1, requestId: 's1' })).revision;
+  rev = ok<{ revision: number }>(call('estimate.set_tax_rate', { jobId, baseRevision: rev, requestId: 'tax', taxRateBps: 0 })).revision;
+  const est = ok<{ rows: Array<{ kind: string; lineId?: string }> }>(call('estimate.read', { jobId }));
+  for (const [i, row] of est.rows.filter((r): r is { kind: 'line'; lineId: string } => r.kind === 'line' && typeof r.lineId === 'string').entries()) {
+    rev = ok<{ revision: number }>(call('estimate.set_quantity', { jobId, baseRevision: rev, requestId: `q-${i}`, lineId: row.lineId, quantity: 1 })).revision;
+  }
+  rev = ok<{ revision: number }>(call('proposal.set_schedule_template', {
+    jobId, baseRevision: rev, requestId: 'tpl', scheduleTemplateId: 'house-build-starter',
+  })).revision;
+  ok(call('documents.load_wording', {
+    baseRevision: 1,
+    requestId: 'terms',
+    pack: { schema: 'wording-pack/v1', source: 'Synthetic legal pack', sample: false, papers: { 'contract.terms': { body: 'Synthetic non-sample terms.' } } },
+  }));
+  ok(call('estimate.accept', { jobId, requestId: 'acc', pricingMode: 'fixed', contingencyCents: 0 }));
+  const book = ok<{ revision: number }>(call('draws.get_book', { jobId }));
+  ok(call('estimate.unlock', { jobId, baseRevision: book.revision, requestId: 'unlock', reason: 'Reopen on same revision' }));
+  ok(call('schedule.start', { jobId, templateId: 'house-build-starter', anchorDate: '2041-08-10', requestId: 'sched' }));
+
+  // Strip frozen acceptedPackets to simulate a legacy pre-freeze acceptance reopened on the same revision.
+  const drawsPath = join(directory, 'draws.json');
+  const rawDraws = JSON.parse(await readFile(drawsPath, 'utf8')) as {
+    jobs: Record<string, { book: { acceptedPackets?: unknown } }>;
+  };
+  delete rawDraws.jobs[jobId]!.book.acceptedPackets;
+  await writeFile(drawsPath, JSON.stringify(rawDraws));
+
+  const freshStore = createJobStore(directory);
+  const runFresh = (name: string, input: Record<string, unknown>) =>
+    runOperation(freshStore, name, input, actor, undefined, fixedToday);
+
+  // Default unlocked read still produces the working dated proposal.
+  const defaultUnlocked = ok<EstimatePaperResponse>(runFresh('paper.estimate', { jobId, preview: true }));
+  assert.equal(defaultUnlocked.preview?.model.schedule?.kind, 'dated');
+  assert.equal(defaultUnlocked.accepted, false);
+  assert.equal(defaultUnlocked.currentAcceptance, false);
+
+  // Explicit read of the same historically accepted revision keeps historical accepted treatment (404 paper_not_kept, never live dates).
+  const explicitSameAccepted = runFresh('paper.estimate', { jobId, revision: rev });
+  assert.equal(explicitSameAccepted.ok, false);
+  assert.equal(explicitSameAccepted.error.code, 'paper_not_kept');
+  assert.equal(httpStatus(explicitSameAccepted), 404);
+
+  // preview.read explicit read of that same revision keeps accepted=true, currentAcceptance=false, and omits live datedSchedule.
+  const previewHistorical = ok<{ accepted: boolean; currentAcceptance: boolean; packet: { datedSchedule?: unknown; schedule: unknown } }>(
+    runFresh('preview.read', { jobId, revision: rev }),
+  );
+  assert.equal(previewHistorical.accepted, true);
+  assert.equal(previewHistorical.currentAcceptance, false);
+  assert.equal(previewHistorical.packet.datedSchedule, undefined);
+  assert.ok(previewHistorical.packet.schedule);
 });

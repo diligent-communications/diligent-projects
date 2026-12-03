@@ -1040,7 +1040,11 @@ const detailFields = (description: (name: string) => string): Record<string, Fie
 });
 
 /** Resolve the proposal/contract preview packet and acceptance metadata shared by `preview.read` and `paper.estimate`. */
-export function resolvePreviewRead(context: OperationContext, input: Record<string, unknown>) {
+export function resolvePreviewRead(
+  context: OperationContext,
+  input: Record<string, unknown>,
+  options: { includeExplicitCurrentWorkingDatedSchedule?: boolean } = {},
+) {
   const jobId = input.jobId as string;
   const job = readJobOrThrow(context.store, jobId);
   const record = drawsStoreFor(context.store).read(jobId);
@@ -1072,7 +1076,14 @@ export function resolvePreviewRead(context: OperationContext, input: Record<stri
   const draft = requireDraft(found.snapshot);
   const { business, contract } = billingStoreFor(context.store).read().settings;
   const savedPacket = buildPacket(found.snapshot, revision, findTemplate(draft.templateId), { business, contract });
-  const datedSchedule = working
+  const useLiveDatedSchedule = working || (
+    options.includeExplicitCurrentWorkingDatedSchedule === true &&
+    !lock.locked &&
+    revision === job.revision &&
+    !frozen &&
+    !accepted
+  );
+  const datedSchedule = useLiveDatedSchedule
     ? readDatedProposalSchedule(context.store, jobId, 'The saved Schedule could not be read for the working Preview.')
     : undefined;
   const packet = datedSchedule === undefined ? savedPacket : { ...savedPacket, datedSchedule };

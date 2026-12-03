@@ -291,20 +291,20 @@ export const paperWorkflow: Workflow = {
     },
   }, {
     name: 'paper.estimate', tool: 'paper_estimate', title: 'Read a working proposal PDF',
-    description: 'Render the Condensed customer proposal PDF from a saved working estimate revision, current Settings, and live dated Schedule on default unlocked reads. Accepted revisions without a kept proposal PDF return paper_not_kept.',
+    description: 'Render the Condensed customer proposal PDF from a saved working estimate revision and current Settings. Default unlocked reads and explicit reads of the current unlocked, unaccepted revision include the live dated Schedule; older working revisions omit live Schedule dates, and accepted revisions without a kept proposal PDF return paper_not_kept.',
     access: 'read', revisioned: false, idempotent: true, destructive: false,
     subject: 'job', app: 'Preview → Proposal (working) → Download PDF', appRoutes: [],
     input: {
       properties: {
         jobId: jobIdField,
-        revision: { type: 'integer', minimum: 1, description: 'Saved revision to read. Defaults to the latest saved working revision.' },
+        revision: { type: 'integer', minimum: 1, description: 'Saved revision to read. Defaults to the latest saved working revision; passing the current unlocked, unaccepted revision matches the default working read.' },
         preview: { type: 'boolean', description: 'Include the Condensed proposal layout source and revision metadata for the app preview.' },
       },
       required: ['jobId'], additionalProperties: false,
     },
     run(context, input): PaperFile & { preview?: ProposalPaperDocument; revision?: number; accepted?: boolean; currentAcceptance?: boolean } {
       const { preview } = input as { jobId: string; revision?: number; preview?: boolean };
-      const resolved = resolvePreviewRead(context, input);
+      const resolved = resolvePreviewRead(context, input, { includeExplicitCurrentWorkingDatedSchedule: true });
       if (resolved.frozen || resolved.currentAcceptance || (!resolved.working && resolved.accepted)) {
         throw new OperationFailure('paper_not_kept', 'This accepted estimate has no kept proposal PDF.', {
           jobId: resolved.jobId,
