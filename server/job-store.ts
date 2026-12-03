@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { maxDocumentBytes } from '../src/jobs/limits.ts';
 import {
@@ -18,6 +18,7 @@ import {
 import {
   attachmentFolder, attachmentRoles, checkDestinationOwners, createStage, isPlainFile, type AttachmentStage,
 } from './attachment-stage.ts';
+import { stageJobsDatabase } from './jobs-stage.ts';
 import { renameStoreFile } from './rename-store-file.ts';
 
 type Database = { jobs: Record<string, ServerJob> };
@@ -140,18 +141,21 @@ export function createJobStore(directory: string): JobStore {
   }
 
   function write(database: Database) {
-    const tempPath = `${databasePath}.tmp`;
-    writeFileSync(tempPath, `${JSON.stringify(database)}\n`);
+    // This save's own stage, owned by a record (see jobs-stage): never an earlier or unrecognized temp file.
+    const stage = stageJobsDatabase(directory, `${JSON.stringify(database)}\n`);
     try {
-      renameStoreFile(tempPath, databasePath);
+      renameStoreFile(stage.path, databasePath);
     } catch (error) {
       // The shared bounded retry gives up with a sharing-class error only after its last attempt. That error is marked
       // `jobSaveHeld` and rethrown unchanged, so every caller still sees it; a caller that can answer with a retryable
-      // refusal may. The previous jobs.json is still in place, and the next save reuses the fixed temp file.
+      // refusal may. The previous jobs.json is still in place. This save's stage is removed now if Windows allows it;
+      // otherwise it stays with its record for the listener's startup and idle passes.
+      stage.release();
       const code = (error as NodeJS.ErrnoException | null)?.code;
       if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') Object.defineProperty(error, 'jobSaveHeld', { value: true });
       throw error;
     }
+    stage.published();
   }
 
   /** Only this store can publish a file it staged. */
