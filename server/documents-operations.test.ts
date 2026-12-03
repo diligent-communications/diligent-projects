@@ -346,6 +346,42 @@ for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
   });
 }
 
+test('a sharing-class failure writing the temporary wording file keeps its own error; only an exhausted final rename is wording_save_busy', (t) => {
+  const { directory, call, disk } = wordingInstall(t);
+  const before = disk();
+  const temp = join(directory, 'wording.json.tmp');
+  const write = fs.writeFileSync;
+  const held = Object.assign(new Error('synthetic EBUSY writing the temporary file'), { code: 'EBUSY', syscall: 'open' });
+  let tempWrites = 0;
+  const stub = t.mock.method(fs, 'writeFileSync', (...args: Parameters<typeof fs.writeFileSync>) => {
+    if (String(args[0]) === temp) {
+      tempWrites += 1;
+      throw held;
+    }
+    return write(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    stub.mock.restore();
+    syncBuiltinESMExports();
+  });
+  const save = heldWordingSave(t, directory, () => null);
+  for (const [name, input] of [
+    ['documents.load_wording', { baseRevision: 2, requestId: 'temp-load', pack: pack({ papers: { [unconditional]: { body: synthetic } } }) }],
+    ['documents.remove_wording', { baseRevision: 2, requestId: 'temp-remove', paper: unconditional }],
+    ['documents.update_settings', { baseRevision: 2, requestId: 'temp-switch', waiverOnEveryDraw: true }],
+  ] as const) {
+    // The exact original error propagates, not the named refusal: no rename was attempted.
+    let answer: OperationAnswer | undefined;
+    assert.throws(() => { answer = call(name, input); }, (error) => error === held);
+    assert.equal(answer, undefined, `${name} answered ${JSON.stringify(answer)}`);
+  }
+  assert.equal(tempWrites, 3);
+  assert.equal(save.attempts(), 0, 'no rename was attempted');
+  // No revision, receipt, history or wording changed.
+  assert.deepEqual(disk(), before);
+});
+
 test('a wording write held briefly is waited out and saves one revision', (t) => {
   const { directory, call, disk } = wordingInstall(t);
   let failures = 2;

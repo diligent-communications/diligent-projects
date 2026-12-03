@@ -60,10 +60,19 @@ export function wordingStatus(database: Database): WordingStatus {
 
 export function createWordingStore(directory: string, legacySettings: () => Pick<BillingSettings, 'waivers' | 'contract'>) {
   const path = join(directory, wordingBackupFiles.record);
-  function save(database: Database) {
+  /**
+   * Write the fixed temp file, then replace wording.json through the shared bounded retry. A temp-write error, and any
+   * rename error that `held` does not map, propagates unchanged. `held` sees only a sharing-class error from the final
+   * rename, which the shared retry rethrows after its last attempt.
+   */
+  function save(database: Database, held?: (error: unknown) => unknown) {
     const temp = `${path}.tmp`;
     writeFileSync(temp, `${JSON.stringify(database)}\n`);
-    renameStoreFile(temp, path);
+    try {
+      renameStoreFile(temp, path);
+    } catch (error) {
+      throw held && isSharingError(error) ? held(error) : error;
+    }
   }
 
   function read(at: string): Database {
@@ -121,19 +130,12 @@ export function createWordingStore(directory: string, legacySettings: () => Pick
       const result = { history, data: { ...wordingStatus(database), waiverEnabled: !enabled && database.waiverOnEveryDraw && request.operation === 'documents.load_wording' } };
       database.history.push({ ...history, previous });
       database.requests[request.requestId] = { hash: request.hash, result };
-      try {
-        save(database);
-      } catch (error) {
-        // The shared retry rethrows a sharing-class error only after its last attempt: Windows still holds wording.json.
-        // Nothing was committed and no receipt was recorded, and the fixed temp file is reused by the next save, so the
-        // same request can be sent again. The rename error stays on the server as the cause; the answer names no path.
-        if (isSharingError(error)) {
-          throw Object.assign(new OperationFailure('wording_save_busy',
-            'The document wording change was not saved because Windows is still using the wording file. Nothing changed. Send the same change again shortly.'),
-          { cause: error });
-        }
-        throw error;
-      }
+      // Only the final rename, held by Windows past the shared retry's last attempt, becomes the refusal. Nothing was
+      // committed and no receipt was recorded, and the fixed temp file is reused by the next save, so the same request can
+      // be sent again. The rename error stays on the server as the cause; the answer names no path.
+      save(database, (error) => Object.assign(new OperationFailure('wording_save_busy',
+        'The document wording change was not saved because Windows is still using the wording file. Nothing changed. Send the same change again shortly.'),
+      { cause: error }));
       return { status: 'accepted' as const, replayed: false, requestId: request.requestId, revision: database.revision, ...result };
     },
   };
