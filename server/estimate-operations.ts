@@ -94,7 +94,8 @@ import {
   type OperationErrorCode,
   type Workflow,
 } from './catalog.ts';
-import { hashBytes, isDocumentId, isStorageId, maxDocumentIdLength, type ApplyResult, type JobStore, type StagedDocument } from './job-store.ts';
+import { AttachmentPublicationBusy } from './attachment-stage.ts';
+import { hashBytes, isDocumentId, isStorageId, maxDocumentIdLength, withStagedDocument, type ApplyResult, type JobStore, type StagedDocument } from './job-store.ts';
 import { checkEstimateGrouping, checkEstimateLock, estimateLockState, requireEstimateUnlocked } from './estimate-lock.ts';
 import { readAcceptedEstimatePacket, readDatedProposalSchedule } from './draws-operations.ts';
 import { drawsStoreFor } from './draws-store.ts';
@@ -159,6 +160,7 @@ const estimateRefusals: Record<string, number> = {
   document_too_large: 413,
   document_integrity_mismatch: 500,
   document_write_unverified: 503,
+  attachment_publication_busy: 423,
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -477,6 +479,12 @@ export function decodeDocumentBase64(encoded: string): Buffer {
 
 /** A storage error from the job store's document writes, as the refusal the caller sees. */
 function documentStoreFailure(error: unknown, documentId: string): unknown {
+  if (error instanceof AttachmentPublicationBusy) {
+    return Object.assign(new OperationFailure(
+      'attachment_publication_busy',
+      'The attachment could not be saved while its file was busy. Wait for the file to unlock and retry the same request.',
+    ), { cause: error.cause });
+  }
   if (error instanceof Error && error.message === 'document_write_unverified') {
     return new OperationFailure('document_write_unverified', 'The stored file did not read back with the same bytes. It was not attached.');
   }
@@ -1171,8 +1179,8 @@ export const estimateOperations: readonly OperationDefinition[] = [
       } catch (error) {
         throw documentStoreFailure(error, documentId);
       }
-      try {
-        return revisionedWrite(context, 'document.attach', input, (current) => {
+      return withStagedDocument(staged, () =>
+        revisionedWrite(context, 'document.attach', input, (current) => {
           requireDetails(current, 'attach documents');
           if (current.documents.some((document) => document.id === documentId)) {
             throw new OperationFailure('document_exists', `Document ${documentId} is already on this job.`);
@@ -1198,10 +1206,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
             throw new OperationFailure('document_write_unverified', 'The stored file did not read back with the same bytes. It was not attached.');
           }
           return next;
-        });
-      } finally {
-        staged.discard();
-      }
+        }));
     },
   },
   {

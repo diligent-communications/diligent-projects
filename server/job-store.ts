@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync, type BigIntStats } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { maxDocumentBytes } from '../src/jobs/limits.ts';
 import {
@@ -16,6 +16,9 @@ import {
   type WriteMeta,
 } from '../src/jobs/revision.ts';
 import { renameStoreFile } from './rename-store-file.ts';
+import {
+  attachmentDirectory, attachmentPublication, isUncontestedAttachmentMetadata, parseDocumentMetadata, stageAttachmentBytes,
+} from './attachment-stage.ts';
 
 type Database = { jobs: Record<string, ServerJob> };
 export const jobBackupFiles = { record: 'jobs.json', files: /^documents\/[^/]+\/[^/]+$/ };
@@ -72,6 +75,22 @@ export type JobStore = {
 /** Verified bytes waiting in a temporary file. `discard` removes the file if it was not committed, and is safe to repeat. */
 export type StagedDocument = { jobId: string; documentId: string; byteLength: number; sha256: string; discard: () => void };
 
+export function withStagedDocument<T>(staged: StagedDocument, work: () => T): T {
+  let result: T;
+  try {
+    result = work();
+  } catch (error) {
+    try {
+      staged.discard();
+    } catch {
+      // A failed cleanup must preserve the original refusal and leave custody for recovery.
+    }
+    throw error;
+  }
+  staged.discard();
+  return result;
+}
+
 export function isStorageId(value: string) {
   return /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(value);
 }
@@ -99,6 +118,13 @@ export function confinedPath(root: string, parts: string[]) {
 
 export function hashBytes(bytes: Buffer) {
   return createHash('sha256').update(bytes).digest('hex');
+}
+
+function unchangedDocumentFile(path: string, original: BigIntStats) {
+  const now = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  return now?.isFile() && now.dev === original.dev && now.ino === original.ino
+    && now.birthtimeNs === original.birthtimeNs && now.size === original.size
+    && now.mtimeNs === original.mtimeNs && now.ctimeNs === original.ctimeNs && now.nlink === original.nlink;
 }
 
 function requireId(value: string) {
@@ -134,54 +160,21 @@ export function createJobStore(directory: string): JobStore {
   }
 
   /** Only this store can publish a file it staged. */
-  const stagedFiles = new WeakMap<StagedDocument, { publish: (destination: string) => void }>();
+  const stagedFiles = new WeakMap<StagedDocument, ReturnType<typeof stageAttachmentBytes>>();
 
   function stageDocument(jobId: string, documentId: string, bytes: Buffer, sha256: string): StagedDocument {
     requireId(jobId);
     if (!isDocumentId(documentId)) throw new Error('invalid_id');
     if (bytes.length > maxDocumentBytes) throw new Error('document_too_large');
-    const folder = confinedPath(directory, ['documents', jobId]);
-    mkdirSync(folder, { recursive: true });
-    // A leading dot is not a storage ID, so a temporary file never shares a name with a document.
-    const tempPath = join(folder, `.staging-${randomUUID()}`);
-    let moved = false;
-    let byteRenameFailed = false;
+    const file = stageAttachmentBytes(directory, jobId, documentId, bytes, sha256);
     const staged: StagedDocument = {
       jobId,
       documentId,
       byteLength: bytes.length,
       sha256,
-      discard: () => {
-        if (moved) return;
-        try {
-          rmSync(tempPath, { force: true });
-        } catch (error) {
-          // Both attachment callers discard in finally. Keep the error from publishing the bytes.
-          if (!byteRenameFailed) throw error;
-        } finally {
-          byteRenameFailed = false;
-        }
-      },
+      discard: file.discard,
     };
-    try {
-      writeFileSync(tempPath, bytes);
-      const readBack = readFileSync(tempPath);
-      if (readBack.length !== bytes.length || hashBytes(readBack) !== sha256) throw new Error('document_write_unverified');
-    } catch (error) {
-      staged.discard();
-      throw error;
-    }
-    stagedFiles.set(staged, {
-      publish(destination) {
-        try {
-          renameSync(tempPath, destination);
-        } catch (error) {
-          byteRenameFailed = true;
-          throw error;
-        }
-        moved = true;
-      },
-    });
+    stagedFiles.set(staged, file);
     return staged;
   }
 
@@ -192,22 +185,29 @@ export function createJobStore(directory: string): JobStore {
     const metaName = `${document.id}.json`;
     requireId(metaName);
     const metaPath = confinedPath(directory, ['documents', jobId, metaName]);
+    const folder = attachmentDirectory(directory, jobId, true)!;
+
+    // Only ENOENT means an available name. lstat also sees links and aliases that existsSync or an unsuccessful
+    // read could confuse with absence. An occupied name must belong to this exact ID, including its casing.
+    const bytesEntry = lstatSync(bytesPath, { bigint: true, throwIfNoEntry: false });
+    const metaEntry = lstatSync(metaPath, { bigint: true, throwIfNoEntry: false });
+    if (bytesEntry || metaEntry) {
+      const names = readdirSync(folder);
+      if ((bytesEntry && (!bytesEntry.isFile() || !names.includes(document.id)))
+        || (metaEntry && (!metaEntry.isFile() || !names.includes(metaName)))) throw new Error('document_id_exists');
+    }
     const stored: JobDocument = { ...document, byteLength: staged.byteLength, sha256: staged.sha256 };
     const writeMeta = () => {
-      const metaTemp = join(confinedPath(directory, ['documents', jobId]), `.meta-${randomUUID()}`);
+      const metaTemp = join(folder, `.meta-${randomUUID()}`);
       writeFileSync(metaTemp, `${JSON.stringify(stored)}\n`);
       renameSync(metaTemp, metaPath);
     };
-    let metadata: string | undefined;
-    try {
-      metadata = readFileSync(metaPath, 'utf8');
-    } catch (error) {
-      // A failed read can hide the name and media type of an already-owned ID.
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
+    // If an occupied metadata path cannot be read, the caller must not repair it.
+    const metadata = metaEntry ? readFileSync(metaPath) : undefined;
     // A document ID names one file forever. Earlier revisions may still list it after it is removed from the job,
     // so stored bytes are never replaced: the same bytes are accepted as a repeat, different bytes are refused.
-    if (existsSync(bytesPath) || metadata !== undefined) {
+    if (bytesEntry || metaEntry) {
+      if (!bytesEntry) throw new Error('document_id_exists');
       let existing: Buffer | null = null;
       try {
         existing = readFileSync(bytesPath);
@@ -215,31 +215,40 @@ export function createJobStore(directory: string): JobStore {
         existing = null;
       }
       if (!existing || existing.length !== staged.byteLength || hashBytes(existing) !== staged.sha256) throw new Error('document_id_exists');
-      if (metadata !== undefined) {
-        let kept: JobDocument;
-        try {
-          kept = JSON.parse(metadata) as JobDocument;
-        } catch (error) {
-          if (!(error instanceof SyntaxError)) throw error;
-          // This path can also hold the payload of an attachment whose ID ends in ".json".
-          // Only an absent sidecar can be repaired without replacing an existing file.
-          throw new Error('document_id_exists');
-        }
+      if (!unchangedDocumentFile(bytesPath, bytesEntry)) throw new Error('document_id_exists');
+      if (metadata !== undefined && metaEntry) {
+        const kept = parseDocumentMetadata(metadata.toString('utf8'), document.id);
         // The same ID also keeps its name and media type, so the job, document.read and the app's download never disagree.
-        if (!kept || kept.id !== document.id || kept.name !== document.name || kept.mediaType !== document.mediaType) {
+        if (!kept || kept.name !== document.name || kept.mediaType !== document.mediaType
+          || kept.byteLength !== staged.byteLength || kept.sha256 !== staged.sha256
+          || !isUncontestedAttachmentMetadata(directory, jobId, document.id, metaPath, metadata)
+          || !unchangedDocumentFile(metaPath, metaEntry)) {
           throw new Error('document_id_exists');
         }
         staged.discard();
         return kept;
       }
+      const publication = attachmentPublication(directory, jobId, document.id, bytesPath);
+      if (publication && publication.status !== 'owned') throw new Error('document_id_exists');
+      // A genuine sidecar is a complete metadata record. A payload may contain any JSON, including a
+      // matching ID or even all metadata fields. A receipt for the exact renamed file settles that case.
+      if (!publication && /\.json$/i.test(document.id)
+        && parseDocumentMetadata(existing.toString('utf8'), document.id.slice(0, -5))) {
+        throw new Error('document_id_exists');
+      }
       staged.discard();
+      if (!unchangedDocumentFile(bytesPath, bytesEntry) || lstatSync(metaPath, { throwIfNoEntry: false })) {
+        throw new Error('document_id_exists');
+      }
       writeMeta();
+      publication?.complete();
       return stored;
     }
     // The bytes were verified when staged; one rename puts them in place whole, or not at all.
     file.publish(bytesPath);
     stagedFiles.delete(staged);
     writeMeta();
+    file.complete();
     return stored;
   }
 
@@ -345,11 +354,7 @@ export function createJobStore(directory: string): JobStore {
     commitDocument,
     putDocument(jobId, document, bytes) {
       const staged = stageDocument(jobId, document.id, bytes, hashBytes(bytes));
-      try {
-        return commitDocument(jobId, document, staged);
-      } finally {
-        staged.discard();
-      }
+      return withStagedDocument(staged, () => commitDocument(jobId, document, staged));
     },
     readDocument(jobId, documentId) {
       requireId(jobId);

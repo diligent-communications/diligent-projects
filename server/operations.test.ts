@@ -737,14 +737,17 @@ test('an attach refused as job_too_large stores nothing and leaves its document 
 test('staged document bytes are verified outside the store write, and a failed check leaves no file', () => withStore((store) => {
   const jobId = 'SYN-JOB-STAGE';
   store.createJob(jobId, { jobId, customerName: 'Synthetic Customer', customerPhone: '', siteLabel: '100 Synthetic Street', templateId: 'rough-bid-starter', draft: null, documents: [] });
-  const folder = join(store.directory, 'documents', jobId);
+  const folder = join(store.directory, '.staging-job-attachments');
   const bytes = Buffer.from('synthetic bytes');
   // A hash that does not match the bytes: the read-back check refuses it and removes the temporary file.
   assert.throws(() => store.stageDocument(jobId, 'doc-bad', bytes, 'b'.repeat(64)), /document_write_unverified/);
   assert.deepEqual(readdirSync(folder), []);
   // A staged file that is discarded never takes its document ID.
   const staged = store.stageDocument(jobId, 'doc-later', bytes, createHash('sha256').update(bytes).digest('hex'));
-  assert.equal(readdirSync(folder).length, 1);
+  const entries = readdirSync(folder);
+  assert.equal(entries.length, 2);
+  assert.ok(entries.some((name) => name.endsWith('.bytes')));
+  assert.ok(entries.some((name) => name.endsWith('.json')));
   staged.discard();
   staged.discard();
   assert.deepEqual(readdirSync(folder), []);
@@ -1313,7 +1316,12 @@ test('document attach preserves a saved payload occupying another attachment’s
   assert.throws(() => call('document.attach', attach), (error) => error === failed);
   blockFirstPublication = false;
 
-  const otherBytes = Buffer.from('second synthetic payload\n');
+  // The second attachment is legitimate JSON even though its payload looks exactly like
+  // the missing metadata for the first attachment.
+  const otherBytes = Buffer.from(`${JSON.stringify({
+    id: attach.documentId, name: attach.name, mediaType: attach.mediaType,
+    byteLength: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'),
+  })}\n`);
   const other = {
     ...attach, requestId: 'attach-second',
     documentId: `${attach.documentId}.json`, name: 'other.txt', bytesBase64: otherBytes.toString('base64'),
