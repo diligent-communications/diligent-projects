@@ -392,7 +392,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
     costPlus,
     costs,
     ...(book.amountsIncludeTax ? { paper: freezeDrawPaper(sections, meta.authorization,
-      billedChangeOrders(changeOrders).length ? meta.changeOrderAuthorization : undefined) } : {}),
+      billedChangeOrders(changeOrders).length ? meta.changeOrderAuthorization : undefined, hadPool) } : {}),
     charges: totals.charges,
     poolFunded: ledger.fundedCents != null,
     contingency: {

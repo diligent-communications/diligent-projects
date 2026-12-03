@@ -27,6 +27,7 @@ export function freezeDrawPaper(
   sections: { band: string; rows: ScheduleValueRow[] }[],
   authorization?: DrawAuthorization,
   changeOrderAuthorization?: DrawAuthorization,
+  hadPool = false,
 ): DrawPaperFacts {
   const rows = sections.flatMap((section) => section.rows);
   const sum = (column: number) => checkedSum(rows.map(({ values }) => values[column]!));
@@ -46,5 +47,6 @@ export function freezeDrawPaper(
     },
     ...(authorization ? { authorization: { ...authorization } } : {}),
     ...(changeOrderAuthorization ? { changeOrderAuthorization: { ...changeOrderAuthorization } } : {}),
+    ...(hadPool ? { pool: true as const } : {}),
   };
 }

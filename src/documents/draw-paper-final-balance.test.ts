@@ -79,7 +79,7 @@ test('a pool funded earlier and unfunded since still prints the split, with no u
   const unfunded = paperCommands(progress, [{ type: 'fund_contingency', fundedCents: null }], authorization);
   const draft = buildDraftPacketPreview(unfunded, 'final', authorization);
   assert.equal(draft.poolFunded, false);
-  assert.equal(draft.paper!.sections.at(-1)!.band, 'Contingency', 'the pool it once had stays on the paper');
+  assert.equal(draft.paper!.pool, true, 'the pool it once had stays a frozen fact');
   assert.deepEqual(finalBalanceSplit(draft), { remainingWorkCents: 0, unusedContingencyCents: 0 });
   assert.equal(draft.paper!.cover.balanceCents, 0);
   const printed = cover(drawPaper(draft, sampleBusiness));
@@ -92,6 +92,44 @@ test('an unknown balance stays unknown as remaining work while the unused Contin
   const unknown = { ...draft, paper: { ...draft.paper!, cover: { ...draft.paper!.cover, balanceCents: null } } };
   assert.deepEqual(finalBalanceSplit(unknown), { remainingWorkCents: null, unusedContingencyCents: 1_015_000 });
   assert.match(cover(drawPaper(unknown, sampleBusiness)), /Remaining work\nNot entered\nUnused Contingency\n\$10,150\.00/);
+});
+
+test('the packet freezes whether the job has ever had a pool, and only then', () => {
+  const funded = finalJob(1_015_000, allRemaining);
+  const issued = reprintWorked(paperCommands(funded.progress, [{ type: 'issue_draw', drawId: 'final', issueDate: '2041-04-07' }], authorization), 'final');
+  const unfunded = buildDraftPacketPreview(
+    paperCommands(funded.progress, [{ type: 'fund_contingency', fundedCents: null }], authorization), 'final', authorization);
+  assert.equal(funded.draft.paper!.pool, true, 'funded now');
+  assert.equal(issued.paper!.pool, true, 'frozen into the issued packet');
+  assert.equal(unfunded.paper!.pool, true, 'funded earlier and unfunded since');
+  assert.equal(reprintWorked(funded.progress, 'progress').paper!.pool, true, 'a progress Draw on the same job');
+  assert.equal(Object.hasOwn(finalJob(null, allRemaining).draft.paper!, 'pool'), false, 'never had a pool: no field at all');
+});
+
+test('estimate names matching the pool band do not make a job without a pool split its balance', () => {
+  const book = syntheticDrawBook(0);
+  book.jobLabel = 'Training Pool-Name Annex';
+  book.contingency.fundedCents = null;
+  book.categories = book.categories.map((category) => category.categoryId === 'cat-finish' ? { categoryId: category.categoryId, name: 'Contingency' } : category);
+  book.lines = book.lines.map((line) => line.lineId === 'ln-paint-b' ? { ...line, label: 'Unallocated Contingency' } : line);
+  const draft = buildDraftPacketPreview(paperCommands(book, [
+    { type: 'create_draft', drawId: 'final' }, { type: 'mark_draw_final', drawId: 'final', final: true },
+    ...book.lines.map((line): DrawCommand => ({ type: 'set_line_amount', drawId: 'final', lineId: line.lineId, currentCents: line.approvedCents })),
+  ], authorization), 'final', authorization);
+  const last = draft.paper!.sections.at(-1)!;
+  assert.deepEqual([last.band, last.rows.at(-1)!.name], ['Contingency', 'Unallocated Contingency'], 'the names collide on the paper');
+  assert.equal(finalBalanceSplit(draft), null);
+  const printed = cover(drawPaper(draft, sampleBusiness));
+  assert.match(printed, /Previously billed\n\$0\.00\nBalance after this draw\n\$0\.00/);
+  assert.match(printed, /100\.0% billed through DRAFT Final Draw 1  •/);
+  assert.doesNotMatch(printed, /Remaining work|Unused Contingency|of approved contract/);
+});
+
+test('a packet frozen before the pool fact existed keeps its single balance', () => {
+  const { draft } = finalJob(1_015_000, allRemaining);
+  const { pool: _pool, ...earlier } = draft.paper!;
+  assert.equal(finalBalanceSplit({ ...draft, paper: earlier }), null);
+  assert.match(cover(drawPaper({ ...draft, paper: earlier }, sampleBusiness)), /Balance after this draw\n\$10,150\.00/);
 });
 
 test('a job without a pool and every progress Draw keep the single balance and the original percent wording', () => {

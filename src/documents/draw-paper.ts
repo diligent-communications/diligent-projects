@@ -155,21 +155,15 @@ export function drawPaper(packet: DrawPacketView, business: Business, logo?: Pap
  * packet's frozen, digested `contingency.remainingAfterCents`; the remaining work is the rest of the frozen cover
  * balance, so the two add up to it, and stays unknown when the balance is.
  *
- * Whether to split follows the pool's presence on the frozen paper. The packet builder appends the Contingency band,
- * ending in its Unallocated Contingency row, only for a job that has ever had a pool, including a pool funded earlier
- * and unfunded since; no packet field records that history, so the band's presence is the only frozen record of it.
- * A job that never had a pool has no band and no split.
+ * Whether to split follows the paper's frozen `pool` fact: the packet builder sets it for a job that has ever had a
+ * pool, including one funded earlier and unfunded since. A job that never had a pool has no split, whatever its
+ * estimate categories and lines are called, and so does a packet frozen before the fact existed.
  */
 export function finalBalanceSplit(packet: { paper?: DrawPaperFacts; contingency: { remainingAfterCents: number } }): { remainingWorkCents: number | null; unusedContingencyCents: number } | null {
-  if (!packet.paper || !hadPoolOnPaper(packet.paper)) return null;
+  if (!packet.paper?.pool) return null;
   const unusedContingencyCents = packet.contingency.remainingAfterCents;
   const { balanceCents } = packet.paper.cover;
   return { remainingWorkCents: balanceCents == null ? null : balanceCents - unusedContingencyCents, unusedContingencyCents };
-}
-
-function hadPoolOnPaper(paper: DrawPaperFacts): boolean {
-  const pool = paper.sections.at(-1);
-  return pool?.band === 'Contingency' && pool.rows.at(-1)?.name === 'Unallocated Contingency';
 }
 
 export function drawPaperIdentity(paper: PaperDescription): PaperIdentity {
