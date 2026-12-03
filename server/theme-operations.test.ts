@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
-import fs, { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -201,6 +201,10 @@ function heldThemeSave(t: TestContext, directory: string, decide: () => string |
   return { attempts: () => attempts };
 }
 
+/** Each save's own stage beside theme.json, `theme.json.<uuid>.tmp`, and its ownership record (see jobs-stage). */
+const themeStagePattern = /^theme\.json\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
+const themeStages = (directory: string) => fs.readdirSync(directory).filter((name) => themeStagePattern.test(name) || name.startsWith('.staging-theme+'));
+
 /** A synthetic install with one custom theme, chosen in dark mode, at revision 3. */
 function heldInstall(t: TestContext) {
   const directory = mkdtempSync(join(tmpdir(), 'projects-theme-held-'));
@@ -248,10 +252,10 @@ for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
       assertThemeSaveBusy(call(name, input), directory);
     }
     assert.equal(save.attempts(), 20, 'five bounded attempts for each of the four writes');
-    // The previous theme.json bytes, revision, active selection, custom themes, receipts and history are unchanged,
-    // and the fixed temp file stays for the next save to reuse.
+    // The previous theme.json bytes, revision, active selection, custom themes, receipts and history are unchanged.
+    // Each refused save removed its own stage at once, since Windows allowed it; nothing else was written beside theme.json.
     assert.deepEqual(disk(), before);
-    assert.ok(existsSync(join(directory, 'theme.json.tmp')));
+    assert.deepEqual(themeStages(directory), []);
     // Validation, starter, unknown, stale and reused-request refusals keep their answers without a save attempt.
     for (const [name, input, refusal] of [
       ['choose', { ...choose, mode: 'sepia' }, 'invalid_input'],
@@ -283,7 +287,7 @@ for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
     const after = disk();
     assert.deepEqual(after.history, ['seed-theme', 'seed-choice', 'held-choose', 'held-create', 'held-replace', 'held-remove']);
     assert.deepEqual(after.themes, [[created.theme.id, 'Synthetic held']]);
-    assert.equal(existsSync(join(directory, 'theme.json.tmp')), false);
+    assert.deepEqual(themeStages(directory), [], 'no stage or ownership record is left');
   });
 }
 
