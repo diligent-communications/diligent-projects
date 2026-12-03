@@ -197,16 +197,30 @@ const draftInvoiceView = {
 };
 
 test('a draft preview shows "Assigned when issued" and withholds the total until a tax rate is chosen', async () => {
-  const { InvoiceFace, draftPreviewFace } = await load<FaceModule>('/src/billing/InvoiceFace.tsx');
-  const customer = { customerId: 'cus-a', revision: 1, name: 'Synthetic Customer A', billingAddress: '', phone: '', email: '' };
-  const html = renderToStaticMarkup(createElement(InvoiceFace, { face: draftPreviewFace(draftInvoiceView, { ...seller, website: 'builder.example.test' }, customer) }));
+  const { PaperPreview } = await load<typeof import('../documents/PaperPreview.tsx')>('/src/documents/PaperPreview.tsx');
+  const { invoicePaper, invoiceTextMode } = await load<typeof import('../documents/invoice-paper.ts')>('/src/documents/invoice-paper.ts');
+  const paper = invoicePaper({
+    kind: draftInvoiceView.invoice.kind,
+    number: null,
+    issueDate: null,
+    seller: { ...seller, website: 'builder.example.test' },
+    billTo: { name: 'Synthetic Customer A', billingAddress: '' },
+    job: { jobId: 'SYN-JOB-1', siteLabel: '' },
+    lines: draftInvoiceView.invoice.draft.lines,
+    memo: '',
+    ...draftInvoiceView.totals,
+    replacesNumber: null,
+  });
+  const html = renderToStaticMarkup(createElement(PaperPreview, { paper, logoUrl: null, textMode: invoiceTextMode(paper) }));
   const body = text(html);
-  assert.match(html, /class="invoice-face is-preview"/);
-  assert.match(body, /Number Assigned when issued/);
-  assert.match(body, /Subtotal \$500\.00 Tax Choose tax rate This invoice —/);
+  assert.match(html, /class="paper-preview"/);
+  assert.match(body, /DRAFT INVOICE/);
+  assert.match(body, /Invoice no\. Assigned when issued/);
+  assert.match(body, /DRAFT - not issued\. This is not a request for payment\./);
+  assert.match(body, /Subtotal \$500\.00 Sales tax Not stated: tax rate missing This invoice Withheld until the tax rate is entered/);
   assert.doesNotMatch(body, /\$0\.00/, 'a missing tax rate never shows as zero');
-  assert.match(body, /Job SYN-JOB-1/);
-  assert.match(html, /invoice-face-line">[^<]*@[^<]+<\/span><span class="invoice-face-line">builder\.example\.test<\/span>/);
+  assert.match(body, /PROJECT SYN-JOB-1/);
+  assert.match(body, /builder\.example\.test/);
 });
 
 test('the Draw kind of the face has a job site block and the supporting packet (fixture face)', async () => {

@@ -5,6 +5,7 @@ import { catchUpDrawInvoices } from './draw-invoices.ts';
 import { drawsStoreFor } from './draws-store.ts';
 import { createJobStore } from './job-store.ts';
 import { handleApi } from './local-api.ts';
+import { catchUpStandalonePapers } from './paper-operations.ts';
 
 const store = createJobStore(resolve(process.cwd(), 'data'));
 
@@ -25,6 +26,13 @@ server.listen(5199, '127.0.0.1', () => {
     for (const item of caughtUp.failed) process.stderr.write(`could not issue the invoice for ${item.jobId} Draw ${item.drawId}: ${item.code}\n`);
   } catch (error) {
     process.stderr.write(`invoice catch-up skipped: ${error instanceof Error ? error.message : String(error)}\n`);
+  }
+  try {
+    catchUpStandalonePapers(billingStoreFor(store), (invoiceId, error) => {
+      process.stderr.write(`could not finish paper for invoice ${invoiceId}: ${error instanceof Error ? error.message : String(error)}\n`);
+    });
+  } catch (error) {
+    process.stderr.write(`standalone paper catch-up skipped: ${error instanceof Error ? error.message : String(error)}\n`);
   }
   process.stdout.write(`local api pid ${process.pid} http://127.0.0.1:5199\n`);
 });
