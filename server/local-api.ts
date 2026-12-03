@@ -19,6 +19,7 @@ import {
   validActor,
   verifiedDocument,
 } from './operations.ts';
+import { jobSaveRefusal } from './estimate-operations.ts';
 
 /** The app's own routes are a person using the app. */
 const appActor: Actor = { kind: 'person' };
@@ -232,7 +233,13 @@ export async function handleApi(store: JobStore, request: IncomingMessage, respo
       }
       // The same structure and rules as a sync write, against no saved job.
       const snapshot = checkAppCreate(store, jobId, { ...body.snapshot as object, jobId });
-      const created = store.createJob(jobId, snapshot, { actor: appActor, at: new Date().toISOString() });
+      let created: ReturnType<JobStore['createJob']>;
+      try {
+        created = store.createJob(jobId, snapshot, { actor: appActor, at: new Date().toISOString() });
+      } catch (error) {
+        // A held jobs.json after the store's bounded retry: the same refusal as the catalog, answered in the app's shape.
+        throw jobSaveRefusal(error, jobId);
+      }
       if (!created.created) {
         // As job.create: the same create again returns the job; a different create for an existing job is job_exists.
         // Both answers carry the saved job, which the app compares with its own copy.
@@ -262,7 +269,12 @@ export async function handleApi(store: JobStore, request: IncomingMessage, respo
         return sendJson(response, 400, { error: 'invalid_input', reason: 'baseRevision must be a whole number of 1 or more.' });
       }
       // The revisioned store write, with the snapshot checked against the saved job after the revision check.
-      const result = saveAppSnapshot(store, jobId, { opId: body.opId, baseRevision: body.baseRevision, snapshot: body.snapshot }, appActor);
+      let result: ReturnType<typeof saveAppSnapshot>;
+      try {
+        result = saveAppSnapshot(store, jobId, { opId: body.opId, baseRevision: body.baseRevision, snapshot: body.snapshot }, appActor);
+      } catch (error) {
+        throw jobSaveRefusal(error, jobId);
+      }
       // As the catalog: a stale base or a reused op ID with any difference is 409, an unknown job 404.
       const status = result.status === 'conflict' ? 409 : result.status === 'rejected' ? (result.reason === 'unknown_job' ? 404 : 409) : 200;
       return sendJson(response, status, result);

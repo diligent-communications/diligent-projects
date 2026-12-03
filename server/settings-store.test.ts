@@ -7,6 +7,7 @@ import { test, type TestContext } from 'node:test';
 import { defaultContract } from '../src/billing/contract-wording.ts';
 import { defaultWaivers } from '../src/billing/waiver.ts';
 import { createBillingStore, defaultSettings } from './billing-store.ts';
+import { OperationFailure } from './catalog.ts';
 import { createWordingStore, loadEntry } from './documents-store.ts';
 import { createThemeStore } from './theme-store.ts';
 
@@ -18,6 +19,8 @@ const wording = 'Synthetic contract wording for store verification.';
 const settings = [
   {
     name: 'Theme', file: 'theme.json',
+    /** Theme answers an exhausted sharing error as its retryable refusal, keeping the exact error as the cause. */
+    exhausted: (error: unknown, busy: Error) => error instanceof OperationFailure && error.code === 'theme_save_busy' && error.cause === busy,
     seed(directory: string) {
       const store = createThemeStore(directory);
       store.choose({ baseRevision: 1, requestId: 'seed', hash: 'seed', mode: 'dark' }, { actor, at, operation: 'theme.choose' });
@@ -28,6 +31,8 @@ const settings = [
   },
   {
     name: 'Wording', file: 'wording.json',
+    /** Wording answers an exhausted sharing error as its retryable refusal, keeping the exact error as the cause. */
+    exhausted: (error: unknown, busy: Error) => error instanceof OperationFailure && error.code === 'wording_save_busy' && error.cause === busy,
     seed(directory: string) {
       const open = () => createWordingStore(directory, () => ({
         waivers: defaultWaivers, contract: { ...defaultContract, text: 'Synthetic original terms.' },
@@ -67,7 +72,7 @@ function observeRenames(t: TestContext, path: string, before: () => void) {
 
 type SettingsHistory = { revision: number; history: { revision: number; requestId: string }[]; requests: Record<string, unknown> };
 
-for (const { name, file, seed } of settings) {
+for (const { name, file, seed, exhausted } of settings) {
   test(`${name} retries the three lock errors, saves one revision, and replays the same result`, (t) => {
     const directory = scratchDirectory(t);
     const path = join(directory, file);
@@ -110,7 +115,7 @@ for (const { name, file, seed } of settings) {
     const attempts = observeRenames(t, path, () => {
       if (locked) throw busy;
     });
-    assert.throws(publish, (error) => error === busy);
+    assert.throws(publish, (error) => exhausted(error, busy));
     assert.equal(attempts.callCount(), 5);
     assert.deepEqual(fs.readFileSync(path), original);
     assert.ok(fs.existsSync(`${path}.tmp`));

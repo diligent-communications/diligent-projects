@@ -7,7 +7,7 @@
  */
 import type { ScheduleDocument } from './model.ts';
 import type { ServerSchedule } from './offline-draft.ts';
-import type { ScheduleSaveAnswer, ScheduleTransport } from './sync.ts';
+import { isScheduleSaveBusy, type ScheduleSaveAnswer, type ScheduleTransport } from './sync.ts';
 
 const requestTimeoutMs = 30_000;
 
@@ -63,8 +63,10 @@ export function httpScheduleTransport(fetcher: typeof fetch = (...args) => fetch
         if (!saved) throw new UnknownOutcome('schedule.save was stale but no saved schedule could be read');
         return { kind: 'conflict', serverRevision: saved.revision, serverDocument: saved.document };
       }
-      // A store or server failure says nothing about whether the save landed.
-      if (status >= 500) throw new UnknownOutcome(`${answer.error.code}: ${answer.error.message}`);
+      // A store or server failure says nothing about whether the save landed. A held schedule file (423
+      // schedule_save_busy) is a retryable refusal that committed nothing; it takes the existing check-then-retry
+      // reconciliation, so the same requestId and frozen body are sent again after the server has been read.
+      if (status >= 500 || isScheduleSaveBusy(status, answer)) throw new UnknownOutcome(`${answer.error.code}: ${answer.error.message}`);
       return { kind: 'refused', code: answer.error.code, message: answer.error.message };
     },
   };

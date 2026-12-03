@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import fs, { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, request as httpRequest } from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { themePresets } from '../src/theme/presets.js';
 import type { SavedTheme, ThemeFile, ThemeInspection, ThemeList } from '../src/theme/theme.js';
 import { createJobStore } from './job-store.ts';
-import { httpStatus, requestHash, runOperation } from './operations.ts';
+import { handleApi } from './local-api.ts';
+import { httpStatus, requestHash, runOperation, type OperationAnswer } from './operations.ts';
 
 test('the installed choice validates, revisions and replays writes, and records the actor', (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'projects-theme-'));
@@ -169,4 +175,216 @@ test('up to 50 custom themes are kept in creation order, with an existing ID sti
   assert.ok(list.ok);
   assert.deepEqual((list.result as ThemeList).themes.slice(8).map(({ id, name }, i) => [id, name]),
     ids.map((id, i) => [id, i === 0 ? 'New name' : `Theme ${i + 1}`]));
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// A theme.json replacement that Windows still holds after the store's bounded retry
+
+/** Count and optionally fail every rename onto theme.json; `decide` returns the code to fail with, or null. */
+function heldThemeSave(t: TestContext, directory: string, decide: () => string | null) {
+  const destination = join(directory, 'theme.json');
+  const rename = fs.renameSync;
+  let attempts = 0;
+  const stub = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (String(to) === destination) {
+      attempts += 1;
+      const code = decide();
+      if (code) throw Object.assign(new Error(`synthetic ${code} replacing ${destination}`), { code, syscall: 'rename' });
+    }
+    rename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    stub.mock.restore();
+    syncBuiltinESMExports();
+  });
+  return { attempts: () => attempts };
+}
+
+/** A synthetic install with one custom theme, chosen in dark mode, at revision 3. */
+function heldInstall(t: TestContext) {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-theme-held-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const store = createJobStore(directory);
+  const actor = { kind: 'agent', label: 'Synthetic theme agent' } as const;
+  const call = (name: string, input: Record<string, unknown> = {}) => runOperation(store, 'theme.' + name, input, actor, () => '2027-01-02T03:04:05.000Z');
+  const ok = <T = Record<string, unknown>>(name: string, input?: Record<string, unknown>) => {
+    const answer = call(name, input);
+    assert.ok(answer.ok, JSON.stringify(answer));
+    return answer.result as T;
+  };
+  const { id: _starter, ...copy } = (ok<{ theme: SavedTheme }>('get', { id: 'gruvbox' })).theme;
+  const custom = ok<{ theme: SavedTheme }>('save', { baseRevision: 1, requestId: 'seed-theme', theme: { ...copy, name: 'Synthetic seed' } }).theme;
+  ok('choose', { baseRevision: 2, requestId: 'seed-choice', mode: 'dark', theme: custom.id });
+  const disk = () => {
+    const bytes = readFileSync(join(directory, 'theme.json'));
+    const data = JSON.parse(bytes.toString('utf8')) as { revision: number; choice: unknown; customThemes: { id: string; name: string }[]; requests: Record<string, unknown>; history: { requestId: string }[] };
+    return { bytes, revision: data.revision, choice: data.choice, themes: data.customThemes.map(({ id, name }) => [id, name]),
+      receipts: Object.keys(data.requests).sort(), history: data.history.map(({ requestId }) => requestId) };
+  };
+  return { directory, store, call, ok, copy, custom, disk };
+}
+
+function assertThemeSaveBusy(answer: OperationAnswer, directory: string) {
+  assert.ok(!answer.ok, JSON.stringify(answer));
+  assert.deepEqual([answer.error.code, httpStatus(answer), answer.error.details], ['theme_save_busy', 423, undefined]);
+  assert.match(answer.error.message, /not saved.*Nothing changed\. Try the same change again/);
+  const wire = JSON.stringify(answer);
+  assert.equal(wire.includes(directory.replaceAll('\\', '\\\\')) || wire.includes('synthetic'), false, 'no local path or rename error');
+}
+
+for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
+  test(`theme writes held by ${code} on every attempt answer 423 theme_save_busy, then each same request saves once and replays`, (t) => {
+    const { directory, call, ok, copy, custom, disk } = heldInstall(t);
+    const before = disk();
+    let held = true;
+    const save = heldThemeSave(t, directory, () => (held ? code : null));
+    const choose = { baseRevision: 3, requestId: 'held-choose', mode: 'light', theme: 'gruvbox' };
+    const create = { baseRevision: 3, requestId: 'held-create', theme: { ...copy, name: 'Synthetic held' } };
+    const replace = { baseRevision: 3, requestId: 'held-replace', theme: { ...custom, name: 'Synthetic renamed' } };
+    const remove = { baseRevision: 3, requestId: 'held-remove', id: custom.id };
+
+    for (const [name, input] of [['choose', choose], ['save', create], ['save', replace], ['remove', remove]] as const) {
+      assertThemeSaveBusy(call(name, input), directory);
+    }
+    assert.equal(save.attempts(), 20, 'five bounded attempts for each of the four writes');
+    // The previous theme.json bytes, revision, active selection, custom themes, receipts and history are unchanged,
+    // and the fixed temp file stays for the next save to reuse.
+    assert.deepEqual(disk(), before);
+    assert.ok(existsSync(join(directory, 'theme.json.tmp')));
+    // Validation, starter, unknown, stale and reused-request refusals keep their answers without a save attempt.
+    for (const [name, input, refusal] of [
+      ['choose', { ...choose, mode: 'sepia' }, 'invalid_input'],
+      ['save', { ...create, theme: { ...copy, schema: 2 } }, 'invalid_theme'],
+      ['remove', { ...remove, id: 'gruvbox' }, 'starter_read_only'],
+      ['remove', { ...remove, id: 'theme_000000000000' }, 'unknown_theme'],
+      ['choose', { ...choose, baseRevision: 2 }, 'stale_base_revision'],
+      ['choose', { ...choose, requestId: 'seed-choice' }, 'request_id_reused'],
+    ] as const) {
+      const answer = call(name, input);
+      assert.ok(!answer.ok);
+      assert.equal(answer.error.code, refusal);
+    }
+    assert.equal(save.attempts(), 20);
+
+    held = false;
+    const chosen = ok<{ revision: number; replayed: boolean; choice: unknown }>('choose', choose);
+    assert.deepEqual([chosen.revision, chosen.replayed, chosen.choice], [4, false, { mode: 'light', theme: 'gruvbox' }]);
+    assert.deepEqual(ok('choose', choose), { ...chosen, replayed: true });
+    const created = ok<{ revision: number; replayed: boolean; theme: SavedTheme }>('save', { ...create, baseRevision: 4 });
+    assert.deepEqual([created.revision, created.replayed, created.theme.name], [5, false, 'Synthetic held']);
+    assert.deepEqual(ok('save', { ...create, baseRevision: 4 }), { ...created, replayed: true });
+    const replaced = ok<{ revision: number; theme: SavedTheme }>('save', { ...replace, baseRevision: 5 });
+    assert.deepEqual([replaced.revision, replaced.theme.id, replaced.theme.name], [6, custom.id, 'Synthetic renamed']);
+    const removed = ok('remove', { ...remove, baseRevision: 6 });
+    assert.deepEqual(removed, { revision: 7, choice: { mode: 'light', theme: 'gruvbox' }, requestId: remove.requestId, replayed: false });
+    assert.deepEqual(ok('remove', { ...remove, baseRevision: 6 }), { ...removed, replayed: true });
+    assert.equal(save.attempts(), 24, 'one save for each committed write, none for a replay');
+    const after = disk();
+    assert.deepEqual(after.history, ['seed-theme', 'seed-choice', 'held-choose', 'held-create', 'held-replace', 'held-remove']);
+    assert.deepEqual(after.themes, [[created.theme.id, 'Synthetic held']]);
+    assert.equal(existsSync(join(directory, 'theme.json.tmp')), false);
+  });
+}
+
+test('the same exact request held and then released commits once at its original base revision', (t) => {
+  const { directory, ok, call, custom, disk } = heldInstall(t);
+  let held = true;
+  const save = heldThemeSave(t, directory, () => (held ? 'EBUSY' : null));
+  const input = { baseRevision: 3, requestId: 'exact-remove', id: custom.id };
+  assertThemeSaveBusy(call('remove', input), directory);
+  held = false;
+  const removed = ok('remove', input);
+  assert.deepEqual(removed, { revision: 4, choice: { mode: 'dark', theme: 'github' }, requestId: 'exact-remove', replayed: false });
+  assert.deepEqual(ok('remove', input), { ...removed, replayed: true });
+  assert.equal(save.attempts(), 6);
+  assert.deepEqual(disk().history, ['seed-theme', 'seed-choice', 'exact-remove']);
+});
+
+test('a theme write held briefly is waited out and saves one revision', (t) => {
+  const { directory, ok, disk } = heldInstall(t);
+  let failures = 2;
+  const save = heldThemeSave(t, directory, () => (failures-- > 0 ? 'EACCES' : null));
+  const chosen = ok<{ revision: number; replayed: boolean }>('choose', { baseRevision: 3, requestId: 'brief-choose', mode: 'system' });
+  assert.deepEqual([chosen.revision, chosen.replayed], [4, false]);
+  assert.equal(save.attempts(), 3);
+  assert.deepEqual(disk().history, ['seed-theme', 'seed-choice', 'brief-choose']);
+});
+
+test('another theme save error gets one attempt and keeps its own error', (t) => {
+  const { directory, call, disk } = heldInstall(t);
+  const before = disk();
+  const save = heldThemeSave(t, directory, () => 'EIO');
+  assert.throws(() => call('choose', { baseRevision: 3, requestId: 'eio-choose', mode: 'light' }),
+    (error) => (error as NodeJS.ErrnoException).code === 'EIO' && (error as Error).message.startsWith('synthetic EIO'));
+  assert.equal(save.attempts(), 1);
+  assert.deepEqual(disk(), before);
+});
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+
+function runProjects(args: string[], env: Record<string, string>): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    execFile(process.execPath, ['--experimental-strip-types', '--no-warnings', 'agent/projects.ts', ...args], {
+      cwd: root, env: { ...process.env, ...env }, timeout: 30_000,
+    }, (error, stdout, stderr) => {
+      const code = error && typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : error ? -1 : 0;
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+test('over the local API and the projects CLI, a held theme save answers 423 theme_save_busy, then the same request saves once', async (t) => {
+  const { directory, store, custom, disk } = heldInstall(t);
+  const server = createServer((request, response) => {
+    handleApi(store, request, response).catch((error: unknown) => {
+      response.writeHead(500, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: error instanceof Error ? error.message : 'local_api_failed' }));
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { if (server.listening) server.close(); });
+  const address = server.address();
+  const api = `http://127.0.0.1:${address && typeof address === 'object' ? address.port : 0}`;
+  // Plain node:http with no pooled agent: fetch's pooled socket can trip a libuv assertion under --test-force-exit on Windows.
+  const post = (input: Record<string, unknown>) => new Promise<{ status: number; text: string }>((resolve, reject) => {
+    const sent = httpRequest(`${api}/api/operations/theme.choose`, { method: 'POST', agent: false, headers: { 'content-type': 'application/json' } }, (answer) => {
+      let text = '';
+      answer.setEncoding('utf8').on('data', (chunk: string) => { text += chunk; }).on('end', () => resolve({ status: answer.statusCode ?? 0, text }));
+    });
+    sent.on('error', reject);
+    sent.end(JSON.stringify({ input, actor: { kind: 'person' } }));
+  });
+  let held = true;
+  const save = heldThemeSave(t, directory, () => (held ? 'EPERM' : null));
+  const appChoose = { baseRevision: 3, requestId: 'app-choose', mode: 'light' };
+  const busy = await post(appChoose);
+  assert.equal(busy.status, 423);
+  assertThemeSaveBusy(JSON.parse(busy.text) as OperationAnswer, directory);
+  const env = { PROJECTS_API: api, PROJECTS_ACTOR_LABEL: 'Synthetic CLI agent' };
+  const cliRemove = ['theme.remove', '--input', JSON.stringify({ baseRevision: 3, requestId: 'cli-remove', id: custom.id })];
+  const cliBusy = await runProjects(cliRemove, env);
+  assert.equal(cliBusy.code, 1);
+  assert.match(cliBusy.stderr, /^theme_save_busy: /);
+  assert.equal(save.attempts(), 10);
+
+  held = false;
+  // The agent's exact request commits once and then replays.
+  const removed = await runProjects(cliRemove, env);
+  assert.equal(removed.code, 0, removed.stderr);
+  assert.deepEqual([JSON.parse(removed.stdout).result.revision, JSON.parse(removed.stdout).result.replayed], [4, false]);
+  assert.equal(JSON.parse((await runProjects(cliRemove, env)).stdout).result.replayed, true);
+  // The app's held choice was based on revision 3, so its exact repeat now meets the existing stale rule; the app
+  // itself always sends a fresh request at the revision it has just read.
+  const stale = await post(appChoose);
+  assert.equal(stale.status, 409);
+  assert.equal((JSON.parse(stale.text) as OperationAnswer & { ok: false }).error.code, 'stale_base_revision');
+  const chosen = await post({ ...appChoose, baseRevision: 4, requestId: 'app-choose-2' });
+  assert.equal(chosen.status, 200);
+  assert.equal(save.attempts(), 12);
+  assert.deepEqual(disk().history, ['seed-theme', 'seed-choice', 'cli-remove', 'app-choose-2']);
+  const closed = once(server, 'close');
+  server.close();
+  await closed;
 });

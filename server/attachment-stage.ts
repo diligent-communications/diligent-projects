@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeSync,
+  closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, writeSync,
   type BigIntStats,
 } from 'node:fs';
 import { join } from 'node:path';
@@ -45,16 +45,76 @@ export type AttachmentStage = {
   uuid: string;
   /** The stage file. Its bytes were read back with the expected length and SHA-256 before the intent was written. */
   path: string;
-  /** The temporary name for this attempt's metadata record, kept in the same custody as the stage. */
-  recordTemp: string;
-  /** Move the verified stage to its destination with one rename. */
+  /** Move the verified stage to its destination, never replacing a file there. See `publishWithoutReplacing`. */
   publish: (destination: string) => void;
+  /** Write this attempt's metadata record and move it to `destination` the same way. */
+  publishRecord: (destination: string, text: string) => void;
   /** Remove what this attempt no longer needs and retire its intent when nothing it wrote is left unverified. */
   settle: () => StageOutcome;
 };
 
 function digest(bytes: Buffer) {
   return createHash('sha256').update(bytes).digest('hex');
+}
+
+/** Sharing-class rename errors: Windows refuses while a scanner, indexer or reader briefly holds the file. */
+const sharingCodes = new Set(['EPERM', 'EBUSY', 'EACCES']);
+// The same bounded waits as the stores' shared rename retry (`renameStoreFile`), which cannot check the destination
+// between attempts.
+const publicationDelaysMs = [20, 40, 80, 160];
+const publicationWait = new Int32Array(new SharedArrayBuffer(4));
+
+/**
+ * Publication still met a sharing violation after every bounded attempt. Nothing was published by the attempt that
+ * failed. The original rename error is kept as the cause for the server; callers answer with a retryable refusal.
+ */
+export class AttachmentPublicationBusy extends Error {
+  constructor(cause: unknown) {
+    super('attachment_publication_busy', { cause });
+  }
+}
+
+function isSharingError(error: unknown) {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return !!code && sharingCodes.has(code);
+}
+
+/**
+ * Rename `from` onto `to` with bounded waits. Before every attempt `ready` verifies the attachment folder and the
+ * source's identity, length and content, and `to` must still be absent: a file that appeared there, for example during
+ * a wait, belongs to another owner and is refused with document_id_exists, never replaced. A source that changed is
+ * refused by `ready` and never published.
+ *
+ * Only a sharing-class error is waited out: from the rename itself, or from `ready`'s read of a source that Windows is
+ * holding. Either way that attempt publishes nothing. Any other error is thrown at once, after one attempt.
+ *
+ * This is not an atomic no-replace rename; Node has none. The check and the rename run synchronously under the
+ * listening API's single writer, so nothing in this process writes between them. Another process could still create
+ * `to` in that short window, and the rename would then replace it.
+ */
+function publishWithoutReplacing(from: string, to: string, ready: () => void) {
+  for (let attempt = 0; ; attempt += 1) {
+    let held: unknown;
+    try {
+      ready();
+    } catch (error) {
+      if (!isSharingError(error)) throw error;
+      held = error;
+    }
+    if (!held) {
+      if (lstatSync(to, { throwIfNoEntry: false })) throw new Error('document_id_exists');
+      try {
+        renameSync(from, to);
+        return;
+      } catch (error) {
+        if (!isSharingError(error)) throw error;
+        held = error;
+      }
+    }
+    const delay = publicationDelaysMs[attempt];
+    if (delay === undefined) throw new AttachmentPublicationBusy(held);
+    Atomics.wait(publicationWait, 0, 0, delay);
+  }
 }
 
 function slotKey(jobId: string, name: string) {
@@ -311,8 +371,11 @@ export function createStage(directory: string, folder: string, jobId: string, do
   const pendingPath = join(directory, `${pendingPrefix}${key}+${uuid}`);
   const intentPath = join(directory, `${intentPrefix}${key}+${uuid}`);
   let pendingCreated = false;
+  let renaming = false;
   try {
     writeWhole(pendingPath, Buffer.from(`${JSON.stringify(intent)}\n`), () => { pendingCreated = true; });
+    renaming = true;
+    // The shared bounded retry waits out a held pending intent and gives up only on a sharing-class error.
     renameStoreFile(pendingPath, intentPath);
   } catch (error) {
     try {
@@ -321,6 +384,9 @@ export function createStage(directory: string, folder: string, jobId: string, do
     } catch {
       // A whole pending intent still names this stage, and recovery removes both once they can be verified.
     }
+    // Windows still held the pending intent after every attempt: nothing was published, so the request may simply be
+    // sent again. Any other failure, including writing the pending intent, keeps its own error.
+    if (renaming && isSharingError(error)) throw new AttachmentPublicationBusy(error);
     throw error;
   }
 
@@ -328,12 +394,29 @@ export function createStage(directory: string, folder: string, jobId: string, do
   return {
     uuid,
     path,
-    recordTemp: join(folder, `.meta-${uuid}`),
     publish(destination) {
-      // Only the verified stage this call wrote can take the document ID.
-      if (published || !holdsBytes(path, intent)) throw new Error('document_write_unverified');
-      renameSync(path, destination);
+      if (published) throw new Error('document_write_unverified');
+      publishWithoutReplacing(path, destination, () => {
+        // Only the stage this call wrote can take the document ID, through the folder it was written in, and only while
+        // it is still that file with the length and SHA-256 its intent recorded. Bytes changed since they were staged,
+        // even at the same length, are never published. A read Windows refuses while it holds the stage is retried.
+        if (attachmentFolder(directory, jobId) !== folder || !holdsBytes(path, intent)) throw new Error('document_write_unverified');
+      });
       published = true;
+    },
+    publishRecord(destination, text) {
+      // This attempt's metadata record temp, in the same custody as the stage.
+      const recordTemp = join(folder, `.meta-${uuid}`);
+      writeFileSync(recordTemp, text);
+      const written = stat(recordTemp);
+      if (!plainFile(written)) throw new Error('document_write_unverified');
+      const identity = { dev: String(written.dev), ino: String(written.ino) };
+      publishWithoutReplacing(recordTemp, destination, () => {
+        // As for the stage: the very file this call wrote, holding exactly this record, or it is never published.
+        const info = stat(recordTemp);
+        if (attachmentFolder(directory, jobId) !== folder || !plainFile(info) || !sameIdentity(info, identity)
+          || info.size !== written.size || readFileSync(recordTemp, 'utf8') !== text) throw new Error('document_write_unverified');
+      });
     },
     settle() {
       if (!stat(intentPath)) return 'retired';

@@ -110,5 +110,5 @@ const settings = write('update_settings', 'Update document settings', 'Set wheth
 
 export const documentsWorkflow: Workflow = {
   name: 'documents', operations: [status, read, load, remove, settings],
-  refusals: { wording_not_loaded: 404, waiver_text_invalid: 422, contract_text_invalid: 422 },
+  refusals: { wording_not_loaded: 404, waiver_text_invalid: 422, contract_text_invalid: 422, wording_save_busy: 423 },
 };

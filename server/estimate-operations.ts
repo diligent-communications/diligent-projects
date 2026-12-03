@@ -161,6 +161,8 @@ const estimateRefusals: Record<string, number> = {
   document_too_large: 413,
   document_integrity_mismatch: 500,
   document_write_unverified: 503,
+  attachment_publication_busy: 423,
+  job_save_busy: 423,
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -492,6 +494,15 @@ function documentStoreFailure(error: unknown, documentId: string): unknown {
   if (error instanceof Error && error.message === 'document_write_unverified') {
     return new OperationFailure('document_write_unverified', 'The stored file did not read back with the same bytes. It was not attached.');
   }
+  if (error instanceof Error && error.message === 'attachment_publication_busy') {
+    // Retryable: Windows still held the file after every bounded attempt. The rename's own error stays on the server
+    // as the cause; the answer names the refusal plainly. Prior bytes and the saved revision are unchanged.
+    return Object.assign(new OperationFailure(
+      'attachment_publication_busy',
+      `Document ${documentId} could not be stored yet because Windows is still using the file. Nothing was saved. Send the same request again shortly.`,
+      { documentId },
+    ), { cause: error.cause });
+  }
   if (error instanceof Error && error.message === 'document_id_exists') {
     return new OperationFailure(
       'document_id_exists',
@@ -682,6 +693,21 @@ function writeAnswer(store: JobStore, jobId: string, applied: ApplyResult, input
   };
 }
 
+/**
+ * The refusal for a job save that Windows still held after the job store's bounded retry. Only the error the store
+ * marks `jobSaveHeld` (a sharing-class failure of the final jobs.json replacement) becomes `job_save_busy`, HTTP 423:
+ * nothing was committed and no receipt was recorded, so the same request can be sent again. The rename error stays on
+ * the server as the cause; the answer names no local path. Any other error is returned unchanged.
+ */
+export function jobSaveRefusal(error: unknown, jobId: string): unknown {
+  if ((error as { jobSaveHeld?: unknown } | null)?.jobSaveHeld !== true) return error;
+  return Object.assign(new OperationFailure(
+    'job_save_busy',
+    `The job change was not committed because Windows is still using the job file. Nothing was saved to job ${jobId}. Send the same request again shortly.`,
+    { jobId },
+  ), { cause: error });
+}
+
 function revisionedWrite(
   context: OperationContext,
   operation: string,
@@ -690,28 +716,33 @@ function revisionedWrite(
   contentHash = requestHash(operation, input, context.actor),
 ) {
   const jobId = input.jobId as string;
-  const applied = context.store.apply(
-    jobId,
-    {
-      opId: input.requestId as string,
-      baseRevision: input.baseRevision as number,
-      contentHash,
-      meta: { actor: context.actor, operation, at: context.now() },
-    },
-    (current) => {
-      let next: JobSnapshot;
-      try {
-        next = change(current);
-      } catch (error) {
-        return estimateError(error);
-      }
-      checkEstimateLock(context.store, current, next);
-      checkEstimateGrouping(context.store, current, next);
-      const upgraded = upgradeForSave(next, current);
-      checkSnapshotSize(upgraded);
-      return upgraded;
-    },
-  );
+  let applied: ApplyResult;
+  try {
+    applied = context.store.apply(
+      jobId,
+      {
+        opId: input.requestId as string,
+        baseRevision: input.baseRevision as number,
+        contentHash,
+        meta: { actor: context.actor, operation, at: context.now() },
+      },
+      (current) => {
+        let next: JobSnapshot;
+        try {
+          next = change(current);
+        } catch (error) {
+          return estimateError(error);
+        }
+        checkEstimateLock(context.store, current, next);
+        checkEstimateGrouping(context.store, current, next);
+        const upgraded = upgradeForSave(next, current);
+        checkSnapshotSize(upgraded);
+        return upgraded;
+      },
+    );
+  } catch (error) {
+    throw jobSaveRefusal(error, jobId);
+  }
   return writeAnswer(context.store, jobId, applied, input);
 }
 
@@ -1056,7 +1087,12 @@ export const estimateOperations: readonly OperationDefinition[] = [
         draft: null,
         documents: [],
       };
-      const created = context.store.createJob(jobId, snapshot, { actor: context.actor, at: context.now() });
+      let created: ReturnType<JobStore['createJob']>;
+      try {
+        created = context.store.createJob(jobId, snapshot, { actor: context.actor, at: context.now() });
+      } catch (error) {
+        throw jobSaveRefusal(error, jobId);
+      }
       if (!created.created) {
         const first = context.store.readRevision(jobId, 1);
         if (!first || canonicalJson(first.snapshot) !== canonicalJson(snapshot)) {
@@ -1225,6 +1261,8 @@ export const estimateOperations: readonly OperationDefinition[] = [
           return next;
         });
       } finally {
+        // A held job save is answered by revisionedWrite as job_save_busy. The attachment prepared for it stays, so the
+        // same request saves once when sent again.
         staged.discard();
       }
     },

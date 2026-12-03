@@ -673,7 +673,7 @@ test('document media types are legal headers on upload, a stored illegal one is 
 });
 
 for (const caller of ['app upload', 'document.attach'] as const) {
-  test(`${caller} surfaces the original byte rename error when stage discard also fails`, async (t) => {
+  test(`${caller} answers the retryable busy refusal after bounded byte rename attempts when stage discard also fails`, async (t) => {
     const directory = mkdtempSync(join(tmpdir(), 'projects-attachment-stage-'));
     const store = createJobStore(directory);
     const job = snapshot('Synthetic Customer');
@@ -743,11 +743,24 @@ for (const caller of ['app upload', 'document.attach'] as const) {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
     });
 
+    // Every bounded attempt meets the sharing violation and the stage's removal also fails: the answer is still the
+    // publication's own retryable refusal, not the cleanup error. (The kept cause is asserted in attachment-stage.test.)
     const failed = await post();
-    assert.equal(failed.status, 500);
-    assert.deepEqual(await failed.json(), { error: publication.message });
-    assert.equal(reachedListener, publication);
-    assert.equal(attempts, 1);
+    assert.equal(failed.status, 423);
+    const refusal = await failed.json() as { error: unknown; code?: string; reason?: string; ok?: boolean };
+    if (caller === 'app upload') {
+      assert.deepEqual([refusal.error, refusal.code], ['attachment_publication_busy', 'attachment_publication_busy']);
+      assert.match(refusal.reason ?? '', /Nothing was saved\. Send the same request again/);
+    } else {
+      assert.equal(refusal.ok, false);
+      assert.deepEqual(refusal.error, {
+        code: 'attachment_publication_busy',
+        message: (refusal.error as { message: string }).message,
+        details: { documentId: 'new' },
+      });
+    }
+    assert.equal(reachedListener, undefined);
+    assert.equal(attempts, 5);
     assert.equal(discards, 1);
     assert.ok(stage && existsSync(stage));
     assert.equal(existsSync(destination), false);
@@ -772,7 +785,7 @@ for (const caller of ['app upload', 'document.attach'] as const) {
       assert.equal(replay.result?.revision, 2);
       assert.equal(store.readJob(jobId)?.revision, 2);
     }
-    assert.equal(attempts, 2);
+    assert.equal(attempts, 6);
     assert.deepEqual(readFileSync(destination), newBytes);
     assert.deepEqual(readFileSync(join(folder, 'old')), oldBytes);
     assert.deepEqual(readFileSync(join(folder, 'old.json')), oldMetadata);
@@ -988,4 +1001,86 @@ test('every JSON route refuses a number that is not a plain whole number before 
     await once(server, 'close');
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test('the app create and /draft routes answer a held job save with 423 job_save_busy, then the same request saves once', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-app-job-save-'));
+  const store = createJobStore(directory);
+  const jobsPath = join(directory, 'jobs.json');
+  let held: string | null = null;
+  let attempts = 0;
+  const rename = fs.renameSync;
+  const stub = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (String(to) === jobsPath) {
+      attempts += 1;
+      if (held) throw Object.assign(new Error(`synthetic ${held} replacing ${jobsPath}`), { code: held, syscall: 'rename' });
+    }
+    rename(from, to);
+  });
+  syncBuiltinESMExports();
+  const server = createServer((request, response) => {
+    handleApi(store, request, response).catch((error: unknown) => {
+      response.writeHead(500, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: error instanceof Error ? error.message : 'local_api_failed' }));
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    stub.mock.restore();
+    syncBuiltinESMExports();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const post = async (path: string, body: unknown) => {
+    const response = await fetch(`http://127.0.0.1:${address.port}${path}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    return { status: response.status, body: await response.json() as Record<string, unknown> };
+  };
+  const busy = (answer: { status: number; body: Record<string, unknown> }) => {
+    assert.equal(answer.status, 423);
+    assert.deepEqual([answer.body.error, answer.body.code], ['job_save_busy', 'job_save_busy']);
+    assert.match(String(answer.body.reason), /not committed.*Send the same request again/);
+    assert.equal(String(answer.body.reason).includes(directory), false, 'no local path is exposed');
+  };
+  const create = { jobId: 'SYN-JOB-1', snapshot: snapshot('Synthetic Customer') };
+
+  // Create: held on every attempt, nothing is created; then the same create saves once and repeats.
+  held = 'EPERM';
+  busy(await post('/api/jobs', create));
+  assert.equal(attempts, 5);
+  assert.equal(store.readJob('SYN-JOB-1'), null);
+  held = null;
+  const created = await post('/api/jobs', create);
+  assert.deepEqual([created.status, created.body.created, created.body.revision], [200, true, 1]);
+  const repeated = await post('/api/jobs', create);
+  assert.deepEqual([repeated.status, repeated.body.created], [200, false]);
+
+  // Sync: held on every attempt, jobs.json and the revision stay; then the same opId saves once and replays.
+  const before = readFileSync(jobsPath);
+  const draft = { opId: 'op-held', baseRevision: 1, snapshot: snapshot('Synthetic Customer Two') };
+  held = 'EBUSY';
+  attempts = 0;
+  busy(await post('/api/jobs/SYN-JOB-1/draft', draft));
+  assert.equal(attempts, 5);
+  assert.deepEqual(readFileSync(jobsPath), before);
+  assert.equal(store.readJob('SYN-JOB-1')?.revision, 1);
+  held = null;
+  const saved = await post('/api/jobs/SYN-JOB-1/draft', draft);
+  assert.deepEqual([saved.status, saved.body.status, saved.body.revision], [200, 'accepted', 2]);
+  const replay = await post('/api/jobs/SYN-JOB-1/draft', draft);
+  assert.deepEqual([replay.status, replay.body.revision], [200, 2]);
+  assert.equal(store.readJob('SYN-JOB-1')?.history.length, 1);
+
+  // Another error keeps its own answer after one attempt.
+  held = 'EIO';
+  attempts = 0;
+  const failed = await post('/api/jobs/SYN-JOB-1/draft', { opId: 'op-eio', baseRevision: 2, snapshot: snapshot('Synthetic Customer Three') });
+  assert.equal(failed.status, 500);
+  assert.match(String(failed.body.error), /synthetic EIO/);
+  assert.equal(attempts, 1);
+  assert.equal(store.readJob('SYN-JOB-1')?.revision, 2);
 });
