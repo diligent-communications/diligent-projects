@@ -2414,3 +2414,74 @@ test('native Windows: a held mailbox stage answers 423 for a choice, survives a 
     await unlock();
   }
 });
+
+test('native Windows: a held finish after a committed device-applied save answers 423 device_mailbox_busy; the same finish then records once and the stage is reclaimed', {
+  timeout: 60000, skip: process.platform !== 'win32' && 'needs native Windows file sharing',
+}, async (t) => {
+  const f = fixture(t);
+  for (const [name, input] of [
+    ['job.create', { jobId: 'synthetic-job', customerName: 'Synthetic Job', siteLabel: 'Synthetic site' }],
+    ['schedule.start', { jobId: 'synthetic-job', requestId: 'seed-schedule', anchorDate: '2026-12-01' }],
+  ] as const) {
+    const answer = runOperation(f.jobs, name, input, actor);
+    assert.ok(answer.ok, JSON.stringify(answer));
+  }
+  const mailboxPath = join(f.jobs.directory, 'device-edits.json');
+  const schedulesPath = join(f.jobs.directory, 'schedules.json');
+  const api = f.start(0, '', { PROJECTS_TEST_MAILBOX_NATIVE_HOLD: '1', PROJECTS_TEST_IDLE_MS: '100' });
+  const port = await api.next('bound');
+  assert.match(await api.ready, /local api pid/);
+  assert.equal((await devicePage(port, 'exchange', { scan: mailboxScan })).status, 200);
+  const read = await call(t, port, 'device_edits.read', { subject: mailboxSubject }).answer;
+  assert.ok(read.ok, JSON.stringify(read));
+  const offer = (read.result as { actions: { action: string; token: string }[] }).actions[0]!;
+  const accepted = await call(t, port, 'device_edits.act', { subject: mailboxSubject, requestId: 'native-finish-choice', version: 'v1', action: offer.action, token: offer.token }).answer;
+  assert.ok(accepted.ok, JSON.stringify(accepted));
+  assert.deepEqual(JSON.parse((await devicePage(port, 'claim', { requestId: 'native-finish-choice' })).text), { claimed: true });
+  // The device's own synced request commits the Schedule change before the page reports its outcome.
+  const saved = await call(t, port, 'schedule.anchor.set', { jobId: 'synthetic-job', baseRevision: 1, requestId: 'device-sync-1', anchorDate: '2026-12-08' }).answer;
+  assert.ok(saved.ok, JSON.stringify(saved));
+  const outcome = { status: 'saved', revision: (saved.result as { revision: number }).revision };
+  const committed = readFileSync(schedulesPath);
+  const previous = readFileSync(mailboxPath);
+
+  writeFileSync(join(f.directory, 'mailbox-hold-armed'), '');
+  const pending = devicePage(port, 'finish', { requestId: 'native-finish-choice', outcome });
+  const stage = (await api.message('mailboxStaging')).path!;
+  assert.match(basename(stage), mailboxStageName, 'the actual source of the finish rename onto device-edits.json');
+  const hold = await holdNatively(t, stage, 'Read');
+  let released = false;
+  const unlock = async () => {
+    if (!released) {
+      released = true;
+      await hold();
+    }
+  };
+  try {
+    writeFileSync(join(f.directory, 'mailbox-hold-ready'), '');
+    const held = await pending;
+    assert.equal(held.status, 423, held.text);
+    assert.equal(JSON.parse(held.text).error, 'device_mailbox_busy');
+    assert.equal(held.text.includes(f.directory.replaceAll('\\', '\\\\')), false, 'no local path');
+    assert.deepEqual(readFileSync(mailboxPath), previous, 'no outcome was recorded');
+    assert.ok(existsSync(stage), 'the held stage stays');
+    assert.equal(mailboxRecords(f.jobs.directory).length, 1, 'with its record');
+    const fresh = await call(t, port, 'device_edits.read', { subject: mailboxSubject }).answer;
+    assert.ok(fresh.ok, JSON.stringify(fresh));
+    assert.equal((fresh.result as { availability: string }).availability, 'fresh', 'the session subject is as it was');
+
+    await unlock();
+    const again = await devicePage(port, 'finish', { requestId: 'native-finish-choice', outcome });
+    assert.deepEqual([again.status, JSON.parse(again.text)], [200, {}], 'the same finish, sent again, is recorded');
+    const result = await call(t, port, 'device_edits.result', { receiptId: 'native-finish-choice' }).answer;
+    assert.ok(result.ok, JSON.stringify(result));
+    assert.deepEqual([(result.result as { status: string }).status, (result.result as { revision: number }).revision], ['saved', outcome.revision]);
+    const recorded = readFileSync(mailboxPath);
+    assert.deepEqual(JSON.parse((await devicePage(port, 'finish', { requestId: 'native-finish-choice', outcome })).text), {}, 'a repeat is a no-op');
+    assert.deepEqual(readFileSync(mailboxPath), recorded, 'one recorded result');
+    assert.deepEqual(readFileSync(schedulesPath), committed, 'the committed Schedule bytes are identical');
+    await eventually(() => !existsSync(stage) && mailboxRecords(f.jobs.directory).length === 0, 'idle mailbox stage recovery after the handle closed', 15000);
+  } finally {
+    await unlock();
+  }
+});

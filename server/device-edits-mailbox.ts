@@ -67,6 +67,15 @@ function openMailbox(store: JobStore) {
     stage.published();
   }
 
+  /**
+   * The device page's refusal when Windows still holds the mailbox after the shared retry's last attempt: nothing this
+   * write carried was recorded, so the page can send the same request again. The rename error stays on the server as
+   * the cause; the answer names no path. Accepting a choice keeps its own `device_choice_busy`.
+   */
+  const pageBusy = (error: unknown) => Object.assign(new OperationFailure('device_mailbox_busy',
+    'The device mailbox was not updated because Windows is still using its file. Nothing was recorded. Send the same request again shortly.'),
+  { cause: error });
+
   function activeSession(owner: DeviceSession, now: number) {
     const session = sessions.get(owner.sessionId);
     return session?.profileId === owner.profileId && session.until > now ? session : undefined;
@@ -148,9 +157,9 @@ function openMailbox(store: JobStore) {
       if (busy) throw new OperationFailure('action_unavailable', 'This device draft already has a choice in progress.');
       const command = { ...input, expiresAt: now + claimWindowMs };
       mail.receipts.push({ command, owner: entry.owner, actor });
-      // Only accepting a new choice answers a held final rename with the retryable refusal. Nothing was accepted: no
+      // Accepting a new choice answers a held final rename with its own retryable refusal. Nothing was accepted: no
       // receipt was recorded and the page cannot be handed this command, so the same request can be sent again while
-      // the choice is still live. Claims and device reports keep their own errors. The cause stays on the server.
+      // the choice is still live. The cause stays on the server.
       persist(mail, (error) => Object.assign(new OperationFailure('device_choice_busy',
         'The device choice was not accepted because Windows is still using the device mailbox file. Nothing was sent to the device. Send the same choice again shortly.'),
       { cause: error }));
@@ -182,7 +191,7 @@ function openMailbox(store: JobStore) {
           changed = true;
         }
       }
-      if (changed) persist(mail);
+      if (changed) persist(mail, pageBusy);
       sessions.set(owner.sessionId, { profileId: owner.profileId, until: now + liveMs, scan: scan.status, subjects });
       const next = mail.receipts.find((receipt) => receipt.owner.sessionId === owner.sessionId
         && receipt.owner.profileId === owner.profileId && receipt.claimedAt === undefined && !receipt.outcome
@@ -204,7 +213,7 @@ function openMailbox(store: JobStore) {
       const entry = mail.published.find((item) => publicSubject(item) === receipt.command.subject && item.owner.sessionId === owner.sessionId);
       if (!entry || !activeSession(owner, now)) throw new OperationFailure('device_not_live', 'The page holding this choice is no longer live.');
       receipt.claimedAt = now;
-      persist(mail);
+      persist(mail, pageBusy);
       return { claimed: true };
     },
     report(owner: DeviceSession, requestId: string, phase: 'applied' | 'finish', outcome?: DeviceOutcome) {
@@ -218,11 +227,14 @@ function openMailbox(store: JobStore) {
       else {
         receipt.outcome = outcome;
         receipt.appliedOnDevice ||= outcome?.status === 'saved' || outcome?.status === 'applied_on_device';
-        // Require a new scan from this session before accepting a new choice on its old mirror.
+      }
+      persist(mail, pageBusy);
+      if (phase === 'finish') {
+        // Only once the outcome is recorded: require a new scan from this session before accepting a new choice on its
+        // old mirror. A finish that was not recorded leaves the session's subjects as they were.
         const session = sessions.get(owner.sessionId);
         session?.subjects.delete(receipt.command.subject.slice(owner.profileId.length + 1));
       }
-      persist(mail);
       return {};
     },
   };

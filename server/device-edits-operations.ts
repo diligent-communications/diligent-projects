@@ -65,6 +65,6 @@ export const deviceEditsWorkflow: Workflow = {
   name: 'device_edits', operations,
   refusals: {
     device_state_changed: 409, action_unavailable: 409, wrong_session: 409,
-    device_not_live: 409, unknown_device_request: 404, device_choice_busy: 423,
+    device_not_live: 409, unknown_device_request: 404, device_choice_busy: 423, device_mailbox_busy: 423,
   },
 };
