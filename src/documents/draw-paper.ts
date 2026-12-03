@@ -26,7 +26,7 @@ export function drawPaper(packet: DrawPacketView, business: Business, logo?: Pap
   const billed = sections.flatMap(({ rows }) => rows.filter(({ values }) => values[2] !== 0));
   const omitted = cover.rowCount - 8;
   const percent = cover.billedTenths == null ? null : (cover.billedTenths / 10).toFixed(1);
-  const split = packet.final ? finalBalanceSplit(packet.paper) : null;
+  const split = packet.final ? finalBalanceSplit(packet) : null;
   const footer = { left: business.name, center: `${packet.jobLabel}  •  ${drawName}` };
   const signer = business.signerName.trim();
   const signatureLines = [
@@ -151,18 +151,25 @@ export function drawPaper(packet: DrawPacketView, business: Business, logo?: Pap
 }
 
 /**
- * A Final Draw's balance after the Draw, split into remaining work and unused Contingency. Both come from the frozen
- * Schedule of Values: the Contingency band (always last, printed only on a job that has had a pool) ends with its
- * Unallocated Contingency row, whose Remaining is the unused pool. The remaining work is the rest of the cover balance,
- * so the two add up to it, and stays unknown when the balance is. A job that never had a pool has no split.
+ * A Final Draw's balance after the Draw, split into remaining work and unused Contingency. The unused pool is the
+ * packet's frozen, digested `contingency.remainingAfterCents`; the remaining work is the rest of the frozen cover
+ * balance, so the two add up to it, and stays unknown when the balance is.
+ *
+ * Whether to split follows the pool's presence on the frozen paper. The packet builder appends the Contingency band,
+ * ending in its Unallocated Contingency row, only for a job that has ever had a pool, including a pool funded earlier
+ * and unfunded since; no packet field records that history, so the band's presence is the only frozen record of it.
+ * A job that never had a pool has no band and no split.
  */
-export function finalBalanceSplit(paper: DrawPaperFacts): { remainingWorkCents: number | null; unusedContingencyCents: number } | null {
-  const pool = paper.sections.at(-1);
-  const unallocated = pool?.band === 'Contingency' ? pool.rows.at(-1) : undefined;
-  const unusedContingencyCents = unallocated?.name === 'Unallocated Contingency' ? unallocated.values[3] : null;
-  if (unusedContingencyCents == null) return null;
-  const { balanceCents } = paper.cover;
+export function finalBalanceSplit(packet: { paper?: DrawPaperFacts; contingency: { remainingAfterCents: number } }): { remainingWorkCents: number | null; unusedContingencyCents: number } | null {
+  if (!packet.paper || !hadPoolOnPaper(packet.paper)) return null;
+  const unusedContingencyCents = packet.contingency.remainingAfterCents;
+  const { balanceCents } = packet.paper.cover;
   return { remainingWorkCents: balanceCents == null ? null : balanceCents - unusedContingencyCents, unusedContingencyCents };
+}
+
+function hadPoolOnPaper(paper: DrawPaperFacts): boolean {
+  const pool = paper.sections.at(-1);
+  return pool?.band === 'Contingency' && pool.rows.at(-1)?.name === 'Unallocated Contingency';
 }
 
 export function drawPaperIdentity(paper: PaperDescription): PaperIdentity {
