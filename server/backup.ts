@@ -6,7 +6,7 @@ import { invalid, OperationFailure } from './catalog.ts';
 import { wordingBackupFiles } from './documents-store.ts';
 import { drawsBackupFiles } from './draws-store.ts';
 import { jobBackupFiles } from './job-store.ts';
-import { describesKeptPdf, keepsPreview, keptPaperPaths, paperBackupFiles, stagedInvoicePaperPaths } from './paper-store.ts';
+import { describesKeptPdf, keepsPreview, keptPaperPaths, paperBackupFiles, stagedInvoicePaperPaths, stagedProposalPaperPaths } from './paper-store.ts';
 import { scheduleBackupFiles } from './schedule-store.ts';
 import { themeBackupFiles } from './theme-store.ts';
 import type { KeptDrawPaper } from '../src/documents/paper.ts';
@@ -135,13 +135,13 @@ function record(entries: Map<string, KeptEntry>, path: string): Record<string, u
 const held = (path: string) => stores.some((store) => store.record === path) || /^paper\/[a-f0-9]{64}\/file\.json$/.test(path);
 const table = (value: unknown) => (value && typeof value === 'object' && !Array.isArray(value) ? value : {}) as Record<string, unknown>;
 
-type CommittedPaper = { reference: unknown; staged: boolean; label: string; details: Record<string, unknown> };
+type CommittedPaper = { reference: unknown; staged: boolean; stageKind: 'invoice' | 'proposal'; label: string; details: Record<string, unknown> };
 
 /**
  * Every kept PDF that the snapshotted Billing and Draws records commit to: each kept standalone or Draw composite
  * invoice, each Draw invoice's packet, the void copy of a voided one beside its original, each issued Draw's packet,
- * and an issued Draw's prepared composite before Billing writes its invoice. Records from before kept PDFs refer to
- * none; an issue promising a kept layout without a reference is incomplete.
+ * an issued Draw's prepared composite before Billing writes its invoice, and each accepted estimate's kept proposal PDF.
+ * Records from before kept PDFs refer to none; a record promising a kept layout without a reference is incomplete.
  */
 function committedPapers(billing: Record<string, unknown>, draws: Record<string, unknown>): CommittedPaper[] {
   const papers: CommittedPaper[] = [];
@@ -152,27 +152,39 @@ function committedPapers(billing: Record<string, unknown>, draws: Record<string,
     const issue = table(invoice.issue);
     const voided = table(invoice.void);
     if (invoice.packetPaper !== undefined) {
-      papers.push({ reference: invoice.packetPaper, staged: false, label: 'invoice ' + String(invoice.number), details: { ...named, paper: 'invoice' } });
+      papers.push({ reference: invoice.packetPaper, staged: false, stageKind: 'invoice', label: 'invoice ' + String(invoice.number), details: { ...named, paper: 'invoice' } });
     }
     if (voided.packetPaper !== undefined) {
-      papers.push({ reference: voided.packetPaper, staged: false, label: 'the void copy of invoice ' + String(invoice.number), details: { ...named, paper: 'void' } });
+      papers.push({ reference: voided.packetPaper, staged: false, stageKind: 'invoice', label: 'the void copy of invoice ' + String(invoice.number), details: { ...named, paper: 'void' } });
     }
     const expectsKeptIssue = issue.paper !== undefined || issue.invoiceLayout !== undefined;
     if (expectsKeptIssue) {
-      papers.push({ reference: issue.paper, staged: issue.paperStaged === true, label: 'invoice ' + String(invoice.number), details: { ...named, paper: 'invoice' } });
+      papers.push({ reference: issue.paper, staged: issue.paperStaged === true, stageKind: 'invoice', label: 'invoice ' + String(invoice.number), details: { ...named, paper: 'invoice' } });
     }
     const expectsKeptVoid = voided.paper !== undefined || (invoice.status === 'void' && expectsKeptIssue);
     if (expectsKeptVoid) {
-      papers.push({ reference: voided.paper, staged: voided.paperStaged === true, label: 'the void copy of invoice ' + String(invoice.number), details: { ...named, paper: 'void' } });
+      papers.push({ reference: voided.paper, staged: voided.paperStaged === true, stageKind: 'invoice', label: 'the void copy of invoice ' + String(invoice.number), details: { ...named, paper: 'void' } });
     }
   }
   for (const [jobId, value] of Object.entries(table(draws.jobs))) {
     const book = table(table(value).book);
+    for (const entry of Array.isArray(book.acceptedPackets) ? book.acceptedPackets : []) {
+      const accepted = table(entry);
+      if (accepted.proposalPaper !== undefined || accepted.proposalLayout !== undefined) {
+        papers.push({
+          reference: accepted.proposalPaper,
+          staged: accepted.proposalPaperStaged === true,
+          stageKind: 'proposal',
+          label: 'the accepted proposal for revision ' + String(accepted.estimateRevision) + ' of job ' + jobId,
+          details: { jobId, revision: accepted.estimateRevision, paper: 'proposal' },
+        });
+      }
+    }
     for (const item of Array.isArray(book.draws) ? book.draws : []) {
       const draw = table(item);
       const issue = table(draw.issue);
       if (issue.paper !== undefined) {
-        papers.push({ reference: issue.paper, staged: false, label: 'Draw ' + String(issue.drawNumber) + ' of job ' + jobId, details: { jobId, drawId: draw.drawId, paper: 'draw' } });
+        papers.push({ reference: issue.paper, staged: false, stageKind: 'invoice', label: 'Draw ' + String(issue.drawNumber) + ' of job ' + jobId, details: { jobId, drawId: draw.drawId, paper: 'draw' } });
       }
       const prepared = table(issue.preparedInvoice);
       const inBilling = typeof issue.invoiceId === 'string' && Object.prototype.hasOwnProperty.call(billingInvoices, issue.invoiceId);
@@ -180,6 +192,7 @@ function committedPapers(billing: Record<string, unknown>, draws: Record<string,
         papers.push({
           reference: prepared.invoicePaper,
           staged: true,
+          stageKind: 'invoice',
           label: 'the invoice of Draw ' + String(issue.drawNumber) + ' of job ' + jobId,
           details: { jobId, drawId: draw.drawId, ...(typeof issue.invoiceId === 'string' ? { invoiceId: issue.invoiceId } : {}), paper: 'draw_invoice' },
         });
@@ -199,10 +212,10 @@ function verifyKeptPair(pdf: KeptEntry | undefined, metadata: KeptEntry | undefi
   }
 }
 
-/** Read and verify one deterministic staged standalone pair without mutating disk or invoking the renderer. */
-function readStagedPair(directory: string, sha256: string, reference: KeptDrawPaper) {
+/** Read and verify one deterministic staged pair without mutating disk or invoking the renderer. */
+function readStagedPair(directory: string, sha256: string, reference: KeptDrawPaper, stageKind: 'invoice' | 'proposal') {
   const canonical = keptPaperPaths(sha256);
-  const staged = stagedInvoicePaperPaths(sha256);
+  const staged = stageKind === 'proposal' ? stagedProposalPaperPaths(sha256) : stagedInvoicePaperPaths(sha256);
   try {
     const pdfFacts = fingerprint(directory, staged.pdf);
     const metaChunks: Buffer[] = [];
@@ -231,7 +244,7 @@ function checkCommittedPapers(
   draws: Record<string, unknown>,
 ) {
   let promotedAny = false;
-  for (const { reference, staged, label, details } of committedPapers(billing, draws)) {
+  for (const { reference, staged, stageKind, label, details } of committedPapers(billing, draws)) {
     const { sha256, previewSha256 } = table(reference);
     const valid = typeof sha256 === 'string' && /^[a-f0-9]{64}$/.test(sha256) && typeof previewSha256 === 'string';
     const paths = valid ? keptPaperPaths(sha256) : undefined;
@@ -239,7 +252,7 @@ function checkCommittedPapers(
     const metadata = paths && entries.get(paths.metadata);
     let whole = valid && verifyKeptPair(pdf, metadata, reference as KeptDrawPaper, sha256);
     if (!whole && valid && staged && !pdf && !metadata) {
-      const promoted = readStagedPair(directory, sha256, reference as KeptDrawPaper);
+      const promoted = readStagedPair(directory, sha256, reference as KeptDrawPaper, stageKind);
       if (promoted) {
         entries.set(promoted.pdf.path, promoted.pdf);
         entries.set(promoted.metadata.path, promoted.metadata);
@@ -316,7 +329,7 @@ function readOptionalRecord(directory: string, entries: readonly InventoryEntry[
   }
 }
 
-/** Resolve an authorized staged invoice paper alias when canonical publication has not finished yet. */
+/** Resolve an authorized staged invoice or proposal paper alias when canonical publication has not finished yet. */
 function stagedBackupSource(directory: string, entries: readonly InventoryEntry[], path: string): string | undefined {
   const match = /^paper\/([a-f0-9]{64})\/file\.(pdf|json)$/.exec(path);
   if (!match) return undefined;
@@ -330,7 +343,7 @@ function stagedBackupSource(directory: string, entries: readonly InventoryEntry[
     return sha256 === dirSha && typeof previewSha256 === 'string';
   });
   if (!authorized) return undefined;
-  const verified = readStagedPair(directory, dirSha, authorized.reference as KeptDrawPaper);
+  const verified = readStagedPair(directory, dirSha, authorized.reference as KeptDrawPaper, authorized.stageKind);
   if (!verified) return undefined;
   return extension === 'pdf' ? verified.pdf.sourcePath : verified.metadata.sourcePath;
 }

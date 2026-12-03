@@ -2,23 +2,31 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { KeptDrawPaper, PaperDescription, PaperFile, PaperLayout } from '../src/documents/paper.ts';
+import type { ProposalPaperDocument } from '../src/documents/proposal-paper.ts';
 import { OperationFailure } from './catalog.ts';
 import { isSharingError } from './rename-store-file.ts';
 
 /** Save this reference beside a frozen record, outside the record's existing fingerprint. */
 export type KeptPaper = Omit<PaperFile, 'bytesBase64'> & { madeAt: string };
-type PaperMetadata = KeptPaper & { preview?: PaperDescription };
+export type PaperPreviewSource = PaperDescription | ProposalPaperDocument;
+type PaperMetadata = KeptPaper & { preview?: PaperPreviewSource };
 
 const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 const paperFolder = 'paper';
 export const paperBackupFiles = { files: new RegExp('^' + paperFolder + '/[a-f0-9]{64}/file\\.(json|pdf)$') };
 /** The canonical pair of one kept PDF, as data-folder paths. */
 export const keptPaperPaths = (sha256: string) => ({ pdf: `${paperFolder}/${sha256}/file.pdf`, metadata: `${paperFolder}/${sha256}/file.json` });
-/** The deterministic staging pair used while a standalone invoice commit is in flight. */
+/** The deterministic staging pair used while a standalone or Draw invoice commit is in flight. */
 export const stagedInvoicePaperPaths = (sha256: string) => ({
   directory: `${paperFolder}/.staging-invoice-${sha256}`,
   pdf: `${paperFolder}/.staging-invoice-${sha256}/file.pdf`,
   metadata: `${paperFolder}/.staging-invoice-${sha256}/file.json`,
+});
+/** The deterministic staging pair used while an estimate acceptance proposal commit is in flight. */
+export const stagedProposalPaperPaths = (sha256: string) => ({
+  directory: `${paperFolder}/.staging-proposal-${sha256}`,
+  pdf: `${paperFolder}/.staging-proposal-${sha256}/file.pdf`,
+  metadata: `${paperFolder}/.staging-proposal-${sha256}/file.json`,
 });
 
 /** Whether metadata describes the PDF with this digest and length. Readers and the backup apply the same rule. */
@@ -80,23 +88,25 @@ export function paperStore(directory: string) {
     }
   }
 
-  const stagedInvoice = (sha256: string) => join(folder, `.staging-invoice-${sha256}`);
+  const stagedPath = (kind: 'invoice' | 'proposal', sha256: string) =>
+    join(folder, `.staging-${kind}-${sha256}`);
 
-  function checkPreview(metadata: PaperMetadata, reference: KeptDrawPaper) {
+  function checkPreview(metadata: PaperMetadata, reference: KeptDrawPaper): PaperPreviewSource {
     if (!keepsPreview(metadata, reference)) return damaged(reference.sha256);
     return metadata.preview!;
   }
 
   function keep(
     bytes: Uint8Array,
-    { fileName, layout, madeAt, preview }: { fileName: string; layout: PaperLayout; madeAt: string; preview?: PaperDescription },
-    stageInvoice = false,
+    { fileName, layout, madeAt, preview }: { fileName: string; layout: PaperLayout; madeAt: string; preview?: PaperPreviewSource },
+    stage: boolean | 'invoice' | 'proposal' = false,
   ): KeptPaper {
     const sha256 = digest(bytes);
-    const destination = stageInvoice ? stagedInvoice(sha256) : join(folder, sha256);
+    const stageKind = stage === true ? 'invoice' : stage === false ? null : stage;
+    const destination = stageKind ? stagedPath(stageKind, sha256) : join(folder, sha256);
     const reference: KeptPaper = { sha256, fileName, layout, madeAt, mediaType: 'application/pdf', byteLength: bytes.length };
     if (existsSync(destination)) return readEntry(sha256, destination).metadata;
-    if (stageInvoice && existsSync(join(folder, sha256))) return readEntry(sha256).metadata;
+    if (stageKind && existsSync(join(folder, sha256))) return readEntry(sha256).metadata;
     // Publish one complete directory. A concurrent writer can only win with the same digest.
     mkdirSync(folder, { recursive: true });
     const staged = join(folder, `.staging-${sha256}-${randomUUID()}`);
@@ -124,33 +134,55 @@ export function paperStore(directory: string) {
     }
   }
 
+  function hasStagedOrCanonical(kind: 'invoice' | 'proposal', reference: KeptDrawPaper) {
+    const { sha256 } = reference;
+    if (!/^[0-9a-f]{64}$/.test(sha256)) return damaged(sha256);
+    return existsSync(join(folder, sha256)) || existsSync(stagedPath(kind, sha256));
+  }
+
+  function verifyStaged(kind: 'invoice' | 'proposal', reference: KeptDrawPaper) {
+    const { sha256 } = reference;
+    if (!/^[0-9a-f]{64}$/.test(sha256)) return damaged(sha256);
+    const canonical = join(folder, sha256);
+    const target = existsSync(canonical) ? canonical : stagedPath(kind, sha256);
+    checkPreview(readEntry(sha256, target).metadata, reference);
+  }
+
+  function publishStaged(kind: 'invoice' | 'proposal', reference: KeptDrawPaper) {
+    const { sha256 } = reference;
+    if (!/^[0-9a-f]{64}$/.test(sha256)) return damaged(sha256);
+    const destination = join(folder, sha256);
+    if (existsSync(destination)) {
+      checkPreview(readEntry(sha256).metadata, reference);
+      return;
+    }
+    const staged = stagedPath(kind, sha256);
+    checkPreview(readEntry(sha256, staged).metadata, reference);
+    // A failed promotion leaves the committed stage in place for the next read or listener start to finish.
+    if (!publishDirectory(staged, destination)) checkPreview(readEntry(sha256).metadata, reference);
+  }
+
   return {
     keep,
     hasInvoicePaper(reference: KeptDrawPaper) {
-      const { sha256 } = reference;
-      if (!/^[0-9a-f]{64}$/.test(sha256)) return damaged(sha256);
-      return existsSync(join(folder, sha256)) || existsSync(stagedInvoice(sha256));
+      return hasStagedOrCanonical('invoice', reference);
     },
     verifyStagedInvoice(reference: KeptDrawPaper) {
-      const { sha256 } = reference;
-      if (!/^[0-9a-f]{64}$/.test(sha256)) return damaged(sha256);
-      const canonical = join(folder, sha256);
-      const target = existsSync(canonical) ? canonical : stagedInvoice(sha256);
-      checkPreview(readEntry(sha256, target).metadata, reference);
+      verifyStaged('invoice', reference);
     },
     /** Only a committed Billing record authorizes moving staged invoice files to their canonical path. */
     publishInvoice(reference: KeptDrawPaper) {
-      const { sha256 } = reference;
-      if (!/^[0-9a-f]{64}$/.test(sha256)) return damaged(sha256);
-      const destination = join(folder, sha256);
-      if (existsSync(destination)) {
-        checkPreview(readEntry(sha256).metadata, reference);
-        return;
-      }
-      const staged = stagedInvoice(sha256);
-      checkPreview(readEntry(sha256, staged).metadata, reference);
-      // A failed promotion leaves the committed stage in place for the next read or listener start to finish.
-      if (!publishDirectory(staged, destination)) checkPreview(readEntry(sha256).metadata, reference);
+      publishStaged('invoice', reference);
+    },
+    hasProposalPaper(reference: KeptDrawPaper) {
+      return hasStagedOrCanonical('proposal', reference);
+    },
+    verifyStagedProposal(reference: KeptDrawPaper) {
+      verifyStaged('proposal', reference);
+    },
+    /** Only a committed Draw-book acceptance authorizes moving staged proposal files to their canonical path. */
+    publishProposal(reference: KeptDrawPaper) {
+      publishStaged('proposal', reference);
     },
     read(sha256: string): PaperFile {
       const { metadata, bytes } = readEntry(sha256);
@@ -159,9 +191,17 @@ export function paperStore(directory: string) {
     },
     readPreview(reference: KeptDrawPaper): PaperDescription {
       const { metadata } = readEntry(reference.sha256);
-      return checkPreview(metadata, reference);
+      const preview = checkPreview(metadata, reference);
+      if (preview.layout.name === 'proposal-condensed') return damaged(reference.sha256);
+      return preview as PaperDescription;
+    },
+    readProposalPreview(reference: KeptDrawPaper): ProposalPaperDocument {
+      const { metadata } = readEntry(reference.sha256);
+      const preview = checkPreview(metadata, reference);
+      if (preview.layout.name !== 'proposal-condensed') return damaged(reference.sha256);
+      return preview as ProposalPaperDocument;
     },
   };
 }
 
-export const previewDigest = (preview: PaperDescription) => digest(Buffer.from(JSON.stringify(preview)));
+export const previewDigest = (preview: PaperPreviewSource) => digest(Buffer.from(JSON.stringify(preview)));
