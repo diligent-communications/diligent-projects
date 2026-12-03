@@ -1,7 +1,7 @@
 import type { RecordAcceptance, RecordSignedRequest } from './contract-transport.ts';
 
 export type RecordDraft = { signedBy: string; signedOn: string; file?: File };
-export type ShownPaper = Pick<RecordAcceptance, 'acceptedRevision' | 'packetDigest'>;
+export type ShownPaper = Pick<RecordAcceptance, 'acceptedRevision' | 'packetDigest' | 'contractPaperSha256'>;
 type FieldName = keyof RecordDraft;
 type FieldError = { name: FieldName; message: string };
 
@@ -44,7 +44,7 @@ export type RecordSignedEvent =
 
 const stopCodes = new Set([
   'stale_base_revision', 'estimate_revision_changed', 'estimate_not_accepted', 'estimate_unlocked',
-  'contract_already_signed', 'request_id_reused',
+  'contract_already_signed', 'request_id_reused', 'paper_file_damaged',
 ]);
 
 export function recordSignedAnswer(result: { ok: true } | { ok: false; code: string; message: string }): WriteAnswer {
@@ -70,7 +70,10 @@ export function openRecordSigned(
 }
 
 export function sameShownPaper(first: ShownPaper, second: ShownPaper | null) {
-  return second !== null && first.acceptedRevision === second.acceptedRevision && first.packetDigest === second.packetDigest;
+  return second !== null
+    && first.acceptedRevision === second.acceptedRevision
+    && first.packetDigest === second.packetDigest
+    && (first.contractPaperSha256 ?? null) === (second.contractPaperSha256 ?? null);
 }
 
 function validDraft(draft: RecordDraft) {

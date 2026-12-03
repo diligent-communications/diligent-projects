@@ -1,11 +1,23 @@
+import type { KeptDrawPaper } from '../documents/paper.ts';
 import { DrawsError, isWholeCents, maxBillDocumentBytes, type Actor, type BillDocument, type ContractSigning, type DrawBook } from './model.ts';
 
 export type ContractStatus = 'not_accepted' | 'not_signed' | 'needs_signature' | 'signed_copy_pending' | 'signed_copy_attached';
 
-export type ContractAcceptance = { acceptedRevision: number | null; packetDigest: string | null; locked: boolean };
+export type ContractAcceptance = {
+  acceptedRevision: number | null;
+  packetDigest: string | null;
+  locked: boolean;
+  contractPaper?: KeptDrawPaper | null;
+};
 
 type SigningContext = { actor: Actor; now: string; requestId: string };
-type SigningInput = { estimateRevision?: number; signedBy: string; signedOn: string };
+type SigningInput = {
+  estimateRevision?: number;
+  packetDigest?: string;
+  contractPaperSha256?: string;
+  signedBy: string;
+  signedOn: string;
+};
 
 export function liveContractSigning(book: DrawBook | null, acceptance: ContractAcceptance) {
   return (book?.contract?.signings ?? []).find((signing) => {
@@ -32,11 +44,21 @@ export function contractOpensBilling(book: DrawBook, acceptance: ContractAccepta
 }
 
 export function recordContractSigning(book: DrawBook, acceptance: ContractAcceptance, input: SigningInput, today: string, context: SigningContext) {
-  const { acceptedRevision, packetDigest, locked } = acceptance;
+  const { acceptedRevision, packetDigest, locked, contractPaper } = acceptance;
   if (acceptedRevision === null) throw new DrawsError('estimate_not_accepted');
   if (!locked) throw new DrawsError('estimate_unlocked');
   if (input.estimateRevision !== undefined && input.estimateRevision !== acceptedRevision) {
     throw new DrawsError('estimate_revision_changed', { acceptedRevision });
+  }
+  if (input.packetDigest !== undefined && input.packetDigest !== packetDigest) {
+    throw new DrawsError('estimate_revision_changed', { acceptedRevision, packetDigest });
+  }
+  if (input.contractPaperSha256 !== undefined && contractPaper?.sha256 !== input.contractPaperSha256) {
+    throw new DrawsError('estimate_revision_changed', {
+      acceptedRevision,
+      packetDigest,
+      contractPaperSha256: contractPaper?.sha256 ?? null,
+    });
   }
   if (liveContractSigning(book, acceptance)) throw new DrawsError('contract_already_signed');
   const { signedBy, signedOn } = input;
@@ -48,6 +70,7 @@ export function recordContractSigning(book: DrawBook, acceptance: ContractAccept
   }
   const signing: ContractSigning = {
     signingId: context.requestId, estimateRevision: acceptedRevision, packetDigest,
+    ...(contractPaper ? { contractPaper } : {}),
     signedBy: signedBy.trim(), signedOn, recordedAt: context.now, actor: context.actor,
     requestId: context.requestId, document: null, void: null,
   };

@@ -1,4 +1,6 @@
 import { callDrawsOperation } from '../draws/http-transport.ts';
+import { contractPacketLayout, type ContractPacketDocument } from '../documents/contract-packet.ts';
+import type { ContractPaperReadiness } from '../documents/contract-paper.ts';
 import type { PaperFile } from '../documents/paper.ts';
 import { proposalPaper, proposalPaperLayout, type ProposalPaperDocument } from '../documents/proposal-paper.ts';
 import type { Packet } from '../jobs/packet.ts';
@@ -14,6 +16,23 @@ export type EstimatePaperPreviewFile = PaperFile & {
 
 export type WorkingProposalPaperResult =
   | { ok: true; file: EstimatePaperPreviewFile }
+  | { ok: false; code: string; message: string };
+
+export type ContractPaperPreviewFile = PaperFile & {
+  preview: ContractPacketDocument;
+  kept: boolean;
+  revision: number;
+  packetDigest: string;
+  proposalSha256: string;
+  keptAt: string | null;
+  projectName: string;
+  accepted: boolean;
+  currentAcceptance: boolean;
+  readiness: ContractPaperReadiness;
+};
+
+export type ContractPaperResult =
+  | { ok: true; file: ContractPaperPreviewFile }
   | { ok: false; code: string; message: string };
 
 async function readProposalPaper(
@@ -62,6 +81,43 @@ export async function readAcceptedProposalPaper(
   return readProposalPaper({ jobId, revision, preview: true }, fetcher);
 }
 
+/** Read a verified kept contract PDF + preview, or an unkept draft preview with setup readiness, from `paper.contract`. */
+export async function readContractPaper(
+  input: { jobId: string; revision?: number; packetDigest?: string; projectName?: string },
+  fetcher?: typeof fetch,
+): Promise<ContractPaperResult> {
+  const answer = await callDrawsOperation('paper.contract', { ...input, preview: true }, fetcher);
+  if (!answer.ok) return { ok: false, code: answer.error.code, message: answer.error.message };
+  const result = answer.result as Partial<ContractPaperPreviewFile> | null;
+  if (
+    !result ||
+    typeof result.fileName !== 'string' ||
+    result.mediaType !== 'application/pdf' ||
+    typeof result.byteLength !== 'number' ||
+    typeof result.sha256 !== 'string' ||
+    typeof result.bytesBase64 !== 'string' ||
+    result.layout?.name !== contractPacketLayout.name ||
+    result.layout.version !== contractPacketLayout.version ||
+    !result.preview ||
+    result.preview.layout?.name !== contractPacketLayout.name ||
+    result.preview.layout.version !== contractPacketLayout.version ||
+    typeof result.kept !== 'boolean' ||
+    !Number.isSafeInteger(result.revision) ||
+    (result.revision ?? 0) < 1 ||
+    typeof result.packetDigest !== 'string' ||
+    typeof result.proposalSha256 !== 'string' ||
+    typeof result.projectName !== 'string' ||
+    typeof result.accepted !== 'boolean' ||
+    typeof result.currentAcceptance !== 'boolean' ||
+    !result.readiness ||
+    typeof result.readiness.customerReady !== 'boolean' ||
+    !Array.isArray(result.readiness.issues)
+  ) {
+    return { ok: false, code: 'invalid_response', message: 'The contract PDF response could not be read.' };
+  }
+  return { ok: true, file: result as ContractPaperPreviewFile };
+}
+
 /** Verify that a working Condensed proposal preview matches the exact canonical packet read for this visit. */
 export function proposalPaperMatchesPacket(paper: ProposalPaperDocument, packet: Packet): boolean {
   try {
@@ -85,8 +141,12 @@ export function proposalPaperMatchesPacket(paper: ProposalPaperDocument, packet:
 }
 
 /** The default Preview reports the current paper. An explicit revision can return historical accepted paper. */
-export async function readCurrentSigningPaper(jobId: string): Promise<{ kind: 'working' } | { kind: 'accepted'; paper: ShownPaper } | null> {
-  const answer = await callDrawsOperation('preview.read', { jobId });
+export async function readCurrentSigningPaper(
+  jobId: string,
+  expectedContractSha256?: string | null,
+  fetcher?: typeof fetch,
+): Promise<{ kind: 'working' } | { kind: 'accepted'; paper: ShownPaper } | null> {
+  const answer = await callDrawsOperation('preview.read', { jobId }, fetcher);
   if (!answer.ok) return null;
   const result = answer.result as { jobId: string; revision: number; currentAcceptance?: boolean; packet: Packet } | null;
   if (result?.jobId !== jobId || !Number.isSafeInteger(result.revision) || result.revision < 1) return null;
@@ -96,6 +156,17 @@ export async function readCurrentSigningPaper(jobId: string): Promise<{ kind: 'w
       (packet.digest !== undefined && typeof packet.digest !== 'string')) return null;
   if (result.currentAcceptance === false) return { kind: 'working' };
   if (result.currentAcceptance !== true) return null;
+  if (expectedContractSha256) {
+    if (!packet.digest) return { kind: 'accepted', paper: { acceptedRevision: revision, packetDigest: null, contractPaperSha256: null } };
+    const contractRead = await readContractPaper({ jobId, revision, packetDigest: packet.digest }, fetcher);
+    if (!contractRead.ok) {
+      if (contractRead.code === 'server_unreachable') return null;
+      return { kind: 'accepted', paper: { acceptedRevision: revision, packetDigest: packet.digest, contractPaperSha256: null } };
+    }
+    const verifiedSha = contractRead.file.kept && contractRead.file.currentAcceptance && contractRead.file.packetDigest === packet.digest
+      ? contractRead.file.sha256 : null;
+    return { kind: 'accepted', paper: { acceptedRevision: revision, packetDigest: packet.digest, contractPaperSha256: verifiedSha } };
+  }
   return { kind: 'accepted', paper: { acceptedRevision: revision, packetDigest: packet.digest ?? null } };
 }
 

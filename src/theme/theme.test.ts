@@ -255,6 +255,11 @@ test('all retained colours resolve to the before values, even with the opposite 
   before[sheetBar + '.sheet-choices-menu | color'] = [['#1f2328', '#f0f6fc']];
   before[sheetBar + '.sheet-choices-menu | box-shadow'] = [['0 40px 80px 0 #25292e3d', '0 0 0 1px #3d444d, 0 24px 48px 0 #010409']];
 
+  const contractKeep = 'ui/job.css | ';
+  before[contractKeep + '.contract-keep-row | border-bottom'] = [['1px solid #d1d9e0', '1px solid #3d444d']];
+  before[contractKeep + '.contract-keep-field | color'] = [['#59636e', '#9198a1']];
+  before[contractKeep + '.contract-keep-note | color'] = [['#59636e', '#9198a1']];
+
 
   const retired = Object.keys(before).filter((key) => !(key in after));
   assert.equal(retired.length, 85);

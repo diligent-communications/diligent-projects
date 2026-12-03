@@ -253,7 +253,7 @@ test('the record signed dialog save path submits one contract.record_signed, wit
   const [sent] = without.calls;
   assert.deepEqual(sent?.body?.actor, { kind: 'person' });
   assert.deepEqual(sent?.body?.input, {
-    jobId: 'synthetic-job', baseRevision: 9, requestId: 'req-1', estimateRevision: 8, ...draft,
+    jobId: 'synthetic-job', baseRevision: 9, requestId: 'req-1', estimateRevision: 8, packetDigest: 'digest-a', ...draft,
   });
   const withFile = writes();
   const attached = opened(fileDraft, acceptance, paper, 'req-2');
@@ -391,6 +391,23 @@ test('the rendered actions reflect mismatched or absent paper, stale and signed 
   lost.dispatch({ type: 'paper', paper: movedPaper });
   assertStopped(lost.markup(), 'The earlier attempt may have been recorded. The contract bar will show it.');
   assert.equal(await lost.write(fetcher, 'retry'), undefined);
+  assert.equal(calls.length, 1);
+});
+
+test('same-revision reacceptance with a different packet while Record signed is open refuses estimate_revision_changed, preserves draft, and cannot write to the newer packet', async () => {
+  const session = opened(fileDraft, { ...acceptance, contractPaperSha256: 'a'.repeat(64) }, { ...paper, contractPaperSha256: 'a'.repeat(64) }, 'req-same-rev-stale');
+  const { calls, fetcher } = writes(async () => refused('estimate_revision_changed'));
+  const result = await session.write(fetcher);
+  assert.equal(result?.answer.kind, 'stopped');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.body?.input?.estimateRevision, acceptance.acceptedRevision);
+  assert.equal(calls[0]?.body?.input?.packetDigest, acceptance.packetDigest);
+  assert.equal(calls[0]?.body?.input?.contractPaperSha256, 'a'.repeat(64));
+  assertStopped(session.markup());
+  assert.equal(session.state.draft.signedBy, fileDraft.signedBy);
+  assert.equal(session.state.draft.signedOn, fileDraft.signedOn);
+  assert.equal(session.state.draft.file, fileDraft.file);
+  assert.equal(await session.write(fetcher), undefined);
   assert.equal(calls.length, 1);
 });
 
