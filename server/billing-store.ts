@@ -1,8 +1,9 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { defaultContract } from '../src/billing/contract-wording.ts';
-import { BillingError, defaultNextNumber, defaultPrefix, invoiceNumberText, type Actor, type BillingSettings, type Business, type BusinessSigner, type Customer, type Invoice } from '../src/billing/model.ts';
+import { BillingError, defaultNextNumber, defaultPrefix, invoiceNumberText, type Actor, type BillingSettings, type Business, type BusinessSigner, type Customer, type Invoice, type InvoiceLayoutVersion } from '../src/billing/model.ts';
 import { defaultWaivers } from '../src/billing/waiver.ts';
+import type { KeptDrawPaper } from '../src/documents/paper.ts';
 import { sampleWordingNotice, type PaperEntry } from '../src/documents/wording.ts';
 import { createWordingStore, type WordingStore } from './documents-store.ts';
 import { ownTable, ownValue } from './draws-store.ts';
@@ -36,11 +37,16 @@ type LegacySettings = Omit<StoredSettings, 'business' | 'logo'> & {
 
 export type BillingJournalEntry = { operation: string; payloadHash: string; subject: string; revision: number; data: unknown };
 
+export type StoredInvoice = Invoice & {
+  issue: (NonNullable<Invoice['issue']> & { paper?: KeptDrawPaper; paperStaged?: true; invoiceLayout?: InvoiceLayoutVersion }) | null;
+  void: (NonNullable<Invoice['void']> & { paper?: KeptDrawPaper; paperStaged?: true }) | null;
+};
+
 export type BillingDatabase = {
   schema: 'billing-store/v1';
   settings: StoredSettings;
   customers: Record<string, Customer>;
-  invoices: Record<string, Invoice>;
+  invoices: Record<string, StoredInvoice>;
   requests: Record<string, BillingJournalEntry>;
   history: BillingHistoryEntry[];
 };
@@ -62,6 +68,8 @@ export type BillingStore = {
   read: () => BillingDatabase & { settings: BillingSettings };
   /** Replay check, then `change` on a private copy of the database, which it edits in place; saved only if it returns. */
   write: (request: BillingWriteRequest, change: (database: BillingDatabase) => BillingChange) => BillingApplyResult;
+  attachInvoicePaper: (invoiceId: string, reference: KeptDrawPaper) => KeptDrawPaper;
+  markInvoicePaperPublished: (invoiceId: string, record: 'issue' | 'void', sha256: string) => void;
 };
 
 /** Wording comes from the install's document store. Keep the three old Billing read fields for existing readers. */
@@ -188,6 +196,23 @@ export function createBillingStore(directory: string): BillingStore {
     read() {
       const { database } = load();
       return { ...database, settings: settingsWithWording(database.settings, wording.read(new Date().toISOString())) };
+    },
+    attachInvoicePaper(invoiceId, reference) {
+      const { database } = load();
+      const invoice = ownValue(database.invoices, invoiceId);
+      if (invoice?.kind !== 'standalone' || !invoice.issue?.invoiceLayout) throw new Error('invoice_layout_missing');
+      if (invoice.issue.paper) return invoice.issue.paper;
+      invoice.issue.paper = reference;
+      invoice.issue.paperStaged = true;
+      save(database);
+      return reference;
+    },
+    markInvoicePaperPublished(invoiceId, record, sha256) {
+      const { database } = load();
+      const paper = ownValue(database.invoices, invoiceId)?.[record];
+      if (!paper?.paperStaged || paper.paper?.sha256 !== sha256) return;
+      delete paper.paperStaged;
+      save(database);
     },
     write(request, change) {
       const { database, legacy } = load();
