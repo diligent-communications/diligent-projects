@@ -35,8 +35,23 @@ export type FixedTableRow = {
   shaded?: boolean;
 };
 
+export type PaperFlowBlock =
+  | { kind: 'banner'; heading: string; items: readonly string[] }
+  | { kind: 'facts'; rows: readonly { label: string; value?: string | null; ruled?: boolean }[]; labelWidth?: number; rowGap?: number }
+  | { kind: 'divider' }
+  | { kind: 'subheading'; text: string }
+  | { kind: 'copy'; text: string; tone?: 'body' | 'muted' | 'conspicuous'; boxed?: boolean }
+  | { kind: 'amount-rows'; rows: readonly { label: string; amount: string; description?: string; emphasis?: 'total' | 'strong'; ruleAbove?: boolean; ruleBelow?: boolean }[] }
+  | { kind: 'signatures'; heading?: string; notice?: string; leadIn?: string; lines: readonly { label: string; caption?: string; dateLabel?: string }[] };
+
 export type PaperSection = { header: PaperHeading; footer: PaperFooter } & (
   | { kind: 'page'; blocks: readonly PaperPageBlock[] }
+  | {
+      kind: 'flow';
+      sectionLabel: string;
+      continuationTitle?: string;
+      blocks: readonly PaperFlowBlock[];
+    }
   | {
       kind: 'table-pages';
       intro?: { heading: string; body: string };
@@ -55,6 +70,7 @@ export type PaperDescription = {
   shortName: string;
   number?: string;
   mark?: 'DRAFT' | 'VOID' | 'SAMPLE';
+  pageNumbers?: 'continuous';
   blocks: readonly PaperBlock[];
   sections?: readonly PaperSection[];
 };
