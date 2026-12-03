@@ -163,9 +163,12 @@ test('a failed stage cleanup after exhaustion keeps the primary error and leaves
   t.after(() => { stub.mock.restore(); syncBuiltinESMExports(); });
   assert.throws(() => store.keep(bytes, info), (error) => error !== cleanupError && (error as NodeJS.ErrnoException).code === 'EBUSY'
     && (error as Error).message.includes('renaming a paper directory'));
-  const left = readdirSync(paper);
-  assert.equal(left.length, 1);
-  assert.match(left[0]!, new RegExp(`^\\.staging-${sha256}-[0-9a-f-]{36}$`));
+  // Only its own scratch folder stays, with the owner record of the same attempt beside it (see paper-scratch).
+  const left = readdirSync(paper).sort();
+  assert.equal(left.length, 2);
+  const uuid = new RegExp(`^\\.staging-${sha256}-([0-9a-f-]{36})$`).exec(left.find((name) => !name.startsWith('.staging-scratch+'))!)?.[1];
+  assert.ok(uuid);
+  assert.deepEqual(left, [`.staging-${sha256}-${uuid}`, `.staging-scratch+${uuid}`].sort());
   assert.equal(existsSync(join(paper, sha256)), false);
 
   held = false;

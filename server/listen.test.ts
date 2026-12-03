@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { paperLayouts } from '../src/documents/paper-layouts.ts';
 import { createDraft, setLineAmount } from '../src/draws/engine.ts';
 import { syntheticDrawBook } from '../src/draws/fixtures.ts';
 import { issueDraw } from '../src/draws/packet.ts';
@@ -16,6 +17,7 @@ import { billingStoreFor } from './billing-store.ts';
 import { drawsStoreFor, type DrawsRecord } from './draws-store.ts';
 import { createJobStore } from './job-store.ts';
 import { runOperation, storeDocument, type OperationAnswer } from './operations.ts';
+import { paperStore } from './paper-store.ts';
 
 const actor = { kind: 'person' } as const;
 const at = '2026-12-02T12:00:00.000Z';
@@ -105,6 +107,40 @@ const preload = `data:text/javascript,${encodeURIComponent(`
         }
       }
       return renameBill(from, to);
+    };
+    syncBuiltinESMExports();
+  }
+  // Paper keep scratch maintenance: hold files inside keep scratch folders like a Windows handle would while
+  // held-paper-test exists.
+  if (process.env.PROJECTS_TEST_PAPER_HOLD) {
+    const unlinkPaper = fs.unlinkSync;
+    const scratchFolder = /^\.staging-[0-9a-f]{64}-[0-9a-f-]{36}$/;
+    fs.unlinkSync = (target) => {
+      const path = String(target);
+      const parent = path.slice(0, Math.max(path.lastIndexOf('/'), path.lastIndexOf(String.fromCharCode(92))));
+      if (scratchFolder.test(basename(parent)) && fs.existsSync('held-paper-test')) {
+        throw Object.assign(new Error('synthetic paper scratch file still open'), { code: 'EBUSY' });
+      }
+      return unlinkPaper(target);
+    };
+    syncBuiltinESMExports();
+  }
+  // Native paper hold: at the first keep publish, tell the test which scratch folder is about to be renamed and wait
+  // until it has opened that folder's PDF with a real Windows handle (paper-hold-ready).
+  if (process.env.PROJECTS_TEST_PAPER_NATIVE_HOLD) {
+    const renamePaper = fs.renameSync;
+    let announced = false;
+    fs.renameSync = (from, to) => {
+      if (!announced && /^\.staging-[0-9a-f]{64}-[0-9a-f-]{36}$/.test(basename(String(from)))) {
+        announced = true;
+        process.send({ kind: 'paperStaging', path: String(from) });
+        const sleeper = new Int32Array(new SharedArrayBuffer(4));
+        for (let waited = 0; !fs.existsSync('paper-hold-ready'); waited += 10) {
+          if (waited > 20000) throw new Error('the test did not hold the paper scratch');
+          wait(sleeper, 0, 0, 10);
+        }
+      }
+      return renamePaper(from, to);
     };
     syncBuiltinESMExports();
   }
@@ -921,6 +957,157 @@ test('native Windows: a bill stage held through every publish attempt answers 42
     assert.deepEqual([record.revision, record.history.map((item) => item.requestId)], [2, ['seed-draw', 'native-held-bill']]);
   } finally {
     // The fixture removes the folder afterwards, which Windows refuses while the handle is open.
+    await unlock();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Paper keep scratch: a keep whose scratch folder Windows still held stays under its owner record and is reclaimed
+// by the bind winner's startup or idle pass once released. Published and deterministic papers are never touched.
+
+const scratchName = /^\.staging-[0-9a-f]{64}-[0-9a-f-]{36}$/;
+const paperInfo = { fileName: 'synthetic.pdf', layout: paperLayouts.letterheadCheck, madeAt: '2026-12-02T12:00:00Z' };
+
+/** A keep whose publish and scratch removal Windows refused (EBUSY), leaving the scratch folder with its record. */
+function leaveOwnedPaperScratch(directory: string, bytes: Buffer) {
+  const rename = fs.renameSync;
+  const unlink = fs.unlinkSync;
+  fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+    if (scratchName.test(basename(String(from)))) throw Object.assign(new Error('synthetic EPERM renaming a paper directory'), { code: 'EPERM' });
+    return rename(from, to);
+  }) as typeof fs.renameSync;
+  fs.unlinkSync = ((path: fs.PathLike) => {
+    if (scratchName.test(basename(join(String(path), '..')))) throw Object.assign(new Error('synthetic EBUSY removing'), { code: 'EBUSY' });
+    return unlink(path);
+  }) as typeof fs.unlinkSync;
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => paperStore(directory).keep(bytes, paperInfo), (error) => (error as NodeJS.ErrnoException).code === 'EPERM');
+  } finally {
+    fs.renameSync = rename;
+    fs.unlinkSync = unlink;
+    syncBuiltinESMExports();
+  }
+}
+
+/** Published and deterministic papers, one owned scratch left by an earlier process, and an unowned lookalike. */
+function paperLeftovers(f: ReturnType<typeof fixture>) {
+  f.seedDraw(currentJob);
+  const store = paperStore(f.jobs.directory);
+  const paper = join(f.jobs.directory, 'paper');
+  store.keep(Buffer.from('%PDF-1.4 canonical synthetic\n'), paperInfo);
+  store.keep(Buffer.from('%PDF-1.4 staged invoice synthetic\n'), paperInfo, 'invoice');
+  store.keep(Buffer.from('%PDF-1.4 staged proposal synthetic\n'), paperInfo, 'proposal');
+  const published = new Map(readdirSync(paper).map((name) => [name, readdirSync(join(paper, name)).map((file) => readFileSync(join(paper, name, file)).toString('base64')).join()]));
+  leaveOwnedPaperScratch(f.jobs.directory, Buffer.from('%PDF-1.4 held keep synthetic\n'));
+  const owned = readdirSync(paper).find((name) => scratchName.test(name))!;
+  const unowned = join(paper, `.staging-${'a'.repeat(64)}-0f1e2d3c-4b5a-4968-8776-5a4b3c2d1e0f`);
+  mkdirSync(unowned);
+  writeFileSync(join(unowned, 'file.pdf'), '%PDF-1.4 unowned synthetic\n');
+  return {
+    paper, owned: join(paper, owned), unowned,
+    publishedIntact: () => {
+      for (const [name, bytes] of published) {
+        assert.equal(readdirSync(join(paper, name)).map((file) => readFileSync(join(paper, name, file)).toString('base64')).join(), bytes, name);
+      }
+    },
+    records: () => readdirSync(paper).filter((name) => name.startsWith('.staging-scratch+')),
+  };
+}
+
+test('the winning startup reclaims an owned paper keep scratch and keeps published, deterministic and unowned folders', { timeout: 15000 }, async (t) => {
+  const f = fixture(t);
+  const left = paperLeftovers(f);
+  assert.equal(left.records().length, 1);
+  const api = f.start();
+  await api.next('bound');
+  assert.match(await api.ready, /local api pid/);
+  assert.equal(existsSync(left.owned), false, 'startup alone verified the record and removed the scratch');
+  assert.deepEqual(left.records(), []);
+  assert.deepEqual(readdirSync(left.unowned), ['file.pdf'], 'a scratch folder with no record stays');
+  left.publishedIntact();
+  assert.doesNotMatch(api.stderr(), /paper keep scratch kept/);
+});
+
+test('an idle listener reclaims a held paper keep scratch once released, and a launch that lost the bind removes nothing', { timeout: 20000 }, async (t) => {
+  const f = fixture(t);
+  const left = paperLeftovers(f);
+  writeFileSync(join(f.directory, 'held-paper-test'), '');
+  const winner = f.start(0, '', { PROJECTS_TEST_PAPER_HOLD: '1', PROJECTS_TEST_IDLE_MS: '50' });
+  const port = await winner.next('bound');
+  assert.match(await winner.ready, /local api pid/);
+  assert.match(winner.stderr(), /paper keep scratch kept for a later attempt: 1/);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.ok(existsSync(left.owned));
+  const duplicate = await f.start(port).exited;
+  assert.equal(duplicate.code, 1);
+  assert.match(duplicate.stderr, /EADDRINUSE/);
+  assert.doesNotMatch(duplicate.stdout + duplicate.stderr, /local api pid|scratch kept/);
+  assert.ok(existsSync(left.owned), 'the launch that lost the bind did no maintenance');
+  rmSync(join(f.directory, 'held-paper-test'));
+  // The listener removes the folder, then its record: wait for both, since this test reads from another process.
+  await eventually(() => !existsSync(left.owned) && left.records().length === 0, 'idle paper scratch recovery');
+  assert.deepEqual(readdirSync(left.unowned), ['file.pdf']);
+  left.publishedIntact();
+});
+
+test('native Windows: a keep scratch held through every publish attempt refuses the issue, survives a restart, a retry issues once, and it is reclaimed after release', {
+  timeout: 60000, skip: process.platform !== 'win32' && 'needs native Windows file sharing',
+}, async (t) => {
+  const f = fixture(t);
+  f.seedDraw(currentJob);
+  const paper = join(f.jobs.directory, 'paper');
+  const draws = readFileSync(f.drawsPath);
+  const issue = { jobId: currentJob, drawId, baseRevision: 1, requestId: 'native-held-paper' };
+
+  const first = f.start(0, '', { PROJECTS_TEST_PAPER_NATIVE_HOLD: '1' });
+  const firstPort = await first.next('bound');
+  assert.match(await first.ready, /local api pid/);
+  const pending = call(t, firstPort, 'draws.issue_draw', issue).answer;
+  const scratch = (await first.message('paperStaging')).path!;
+  // A real reader opens the scratch PDF, sharing Read only, before the folder is published.
+  const hold = await holdNatively(t, join(scratch, 'file.pdf'), 'Read');
+  let released = false;
+  const unlock = async () => {
+    if (!released) {
+      released = true;
+      await hold();
+    }
+  };
+  try {
+    writeFileSync(join(f.directory, 'paper-hold-ready'), '');
+    const held = await pending;
+    assert.ok(!held.ok, JSON.stringify(held));
+    assert.equal(held.error.code, 'paper_not_saved');
+    assert.equal(JSON.stringify(held).includes(f.directory), false);
+    assert.deepEqual(readFileSync(f.drawsPath), draws, 'nothing was issued');
+    assert.ok(existsSync(join(scratch, 'file.pdf')), 'the held scratch stays');
+    const record = readdirSync(paper).filter((name) => name.startsWith('.staging-scratch+'));
+    assert.equal(record.length, 1, 'with its owner record');
+    first.stop();
+    await first.exited;
+
+    const second = f.start(0, '', { PROJECTS_TEST_IDLE_MS: '100' });
+    const port = await second.next('bound');
+    assert.match(await second.ready, /local api pid/);
+    assert.match(second.stderr(), /paper keep scratch kept for a later attempt: 1/);
+    // The exact retry while the old scratch is still held issues once through its own scratch.
+    const issued = await call(t, port, 'draws.issue_draw', issue).answer;
+    assert.ok(issued.ok, JSON.stringify(issued));
+    assert.deepEqual([(issued.result as { revision: number }).revision, (issued.result as { replayed: boolean }).replayed], [2, false]);
+    const kept = readdirSync(paper).filter((name) => /^[0-9a-f]{64}$/.test(name) || /^\.staging-(invoice|proposal)-/.test(name));
+    const keptBytes = kept.map((name) => readdirSync(join(paper, name)).map((file) => readFileSync(join(paper, name, file)).toString('base64')).join());
+    assert.ok(kept.length > 0, 'the issue kept its paper');
+    assert.ok(existsSync(scratch), 'still held, still kept');
+
+    await unlock();
+    await eventually(() => !existsSync(scratch) && readdirSync(paper).every((name) => !name.startsWith('.staging-scratch+')),
+      'idle paper scratch recovery after the handle closed', 15000);
+    const replay = await call(t, port, 'draws.issue_draw', issue).answer;
+    assert.ok(replay.ok, JSON.stringify(replay));
+    assert.equal((replay.result as { replayed: boolean }).replayed, true);
+    assert.deepEqual(kept.map((name) => readdirSync(join(paper, name)).map((file) => readFileSync(join(paper, name, file)).toString('base64')).join()), keptBytes, 'kept paper unchanged');
+  } finally {
     await unlock();
   }
 });
