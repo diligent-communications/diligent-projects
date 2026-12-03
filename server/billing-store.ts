@@ -200,7 +200,7 @@ export function createBillingStore(directory: string): BillingStore {
     attachInvoicePaper(invoiceId, reference) {
       const { database } = load();
       const invoice = ownValue(database.invoices, invoiceId);
-      if (invoice?.kind !== 'standalone' || !invoice.issue?.invoiceLayout) throw new Error('invoice_layout_missing');
+      if (!invoice?.issue?.invoiceLayout) throw new Error('invoice_layout_missing');
       if (invoice.issue.paper) return invoice.issue.paper;
       invoice.issue.paper = reference;
       invoice.issue.paperStaged = true;
