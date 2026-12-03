@@ -506,8 +506,11 @@ test('maintenance keeps a stage replaced after its bytes were verified, and one 
     const result = (read as (p: fs.PathOrFileDescriptor, o?: unknown) => Buffer | string)(path, options);
     if (!swapped && String(path) === owned) {
       swapped = true;
-      rmSync(owned);
-      writeFileSync(owned, jpeg);
+      // The replacement is created while the original still exists, so it is a different file on every platform
+      // (an unlink then create could reuse the inode), then moved onto the stage name.
+      const replacement = `${owned}.replacement`;
+      writeFileSync(replacement, jpeg);
+      fs.renameSync(replacement, owned);
     }
     return result;
   });
