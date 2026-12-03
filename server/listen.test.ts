@@ -753,18 +753,56 @@ function billRequest(requestId: string, bytes = billFile) {
   };
 }
 
-/** A seeded Draw book, one published bill file, an owned stage left by an earlier process, and a lookalike. */
+const thirdBill = Buffer.from('%PDF-1.4 a third synthetic listener bill\n');
+
+/**
+ * An app-owned stage, written by this store and left the way Windows leaves it: the publish and the stage's removal
+ * are refused (EBUSY) through every attempt, so the stage stays with its ownership record.
+ */
+function leaveOwnedBillStage(jobs: ReturnType<typeof fixture>['jobs'], bytes: Buffer) {
+  const rename = fs.renameSync;
+  const remove = fs.rmSync;
+  fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+    if (/^[0-9a-f]{64}$/.test(basename(String(to)))) throw Object.assign(new Error('synthetic EBUSY publishing'), { code: 'EBUSY' });
+    return rename(from, to);
+  }) as typeof fs.renameSync;
+  fs.rmSync = ((path: fs.PathLike, options?: fs.RmOptions) => {
+    if (String(path).endsWith('.tmp')) throw Object.assign(new Error('synthetic EBUSY removing'), { code: 'EBUSY' });
+    return remove(path, options);
+  }) as typeof fs.rmSync;
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => drawsStoreFor(jobs).writeBillDocument(currentJob, bytes), (error) => (error as Error).message === 'document_write_busy');
+  } finally {
+    fs.renameSync = rename;
+    fs.rmSync = remove;
+    syncBuiltinESMExports();
+  }
+  const folder = join(jobs.directory, 'bill-documents', currentJob);
+  const stage = readdirSync(folder).find((name) => name.startsWith(`${billDigest(bytes)}.`) && name.endsWith('.tmp'));
+  assert.ok(stage);
+  return join(folder, stage);
+}
+
+const billRecords = (f: ReturnType<typeof fixture>) => readdirSync(join(f.jobs.directory, 'bill-documents')).filter((name) => name.startsWith('.staging-bill+'));
+
+/**
+ * A seeded Draw book, one published bill file, an app-owned stage left by an earlier process, an owned stage that
+ * another file with the same bytes replaced, and an unowned stage whose bytes match its name (no record).
+ */
 function billLeftovers(f: ReturnType<typeof fixture>) {
   f.seedDraw(currentJob);
   const folder = join(f.jobs.directory, 'bill-documents', currentJob);
   mkdirSync(folder, { recursive: true });
   const published = join(folder, billDigest(otherBill));
   writeFileSync(published, otherBill);
-  const owned = join(folder, `${billDigest(billFile)}.0f1e2d3c-4b5a-4968-8776-5a4b3c2d1e0f.tmp`);
-  const lookalike = join(folder, `${billDigest(otherBill)}.1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d.tmp`);
-  writeFileSync(owned, billFile);
-  writeFileSync(lookalike, billFile);
-  return { folder, published, owned, lookalike, draws: () => readFileSync(f.drawsPath) };
+  const owned = leaveOwnedBillStage(f.jobs, billFile);
+  const replaced = leaveOwnedBillStage(f.jobs, thirdBill);
+  writeFileSync(`${replaced}.replacement`, thirdBill);
+  renameSync(`${replaced}.replacement`, replaced);
+  const unowned = join(folder, `${billDigest(billFile)}.1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d.tmp`);
+  writeFileSync(unowned, billFile);
+  return { folder, published, owned, replaced, unowned, draws: () => readFileSync(f.drawsPath) };
 }
 
 /** The bill saves once with its file and the same request replays; the published bytes are the exact bytes sent. */
@@ -779,22 +817,25 @@ async function billSavedOnceAndReplays(t: TestContext, port: number, requestId: 
   assert.deepEqual(readFileSync(join(folder, billDigest(billFile))), billFile);
 }
 
-test('the winning startup reclaims an owned bill-document stage left by an earlier process and keeps a lookalike', { timeout: 15000 }, async (t) => {
+test('the winning startup reclaims an app-owned bill-document stage and keeps unowned and replaced ones', { timeout: 15000 }, async (t) => {
   const f = fixture(t);
   const bill = billLeftovers(f);
   const draws = bill.draws();
+  assert.equal(billRecords(f).length, 2);
   const api = f.start();
   const port = await api.next('bound');
   assert.match(await api.ready, /local api pid/);
-  assert.equal(existsSync(bill.owned), false, 'startup alone verified and removed the owned stage');
-  assert.deepEqual(readFileSync(bill.lookalike), billFile, 'bytes that do not match the name stay');
+  assert.equal(existsSync(bill.owned), false, 'startup alone verified the record and removed its stage');
+  assert.deepEqual(readFileSync(bill.unowned), billFile, 'a stage with no ownership record stays, whatever its bytes');
+  assert.deepEqual(readFileSync(bill.replaced), thirdBill, 'a same-content replacement of an owned stage stays');
+  assert.equal(billRecords(f).length, 1, 'the replaced stage keeps its record');
   assert.deepEqual(readFileSync(bill.published), otherBill, 'the published document is untouched');
   assert.match(api.stderr(), /bill document stages kept for a later attempt: 1/);
   assert.deepEqual(bill.draws(), draws, 'the Draw book is unchanged');
   await billSavedOnceAndReplays(t, port, 'bill-after-startup', bill.folder);
 });
 
-test('an idle listener reclaims a held bill-document stage once released, and a launch that lost the bind removes nothing', { timeout: 20000 }, async (t) => {
+test('an idle listener reclaims a held app-owned bill-document stage once released, and a launch that lost the bind removes nothing', { timeout: 20000 }, async (t) => {
   const f = fixture(t);
   const bill = billLeftovers(f);
   writeFileSync(join(f.directory, 'held-bill-test'), '');
@@ -812,7 +853,8 @@ test('an idle listener reclaims a held bill-document stage once released, and a 
   assert.deepEqual(readFileSync(bill.owned), billFile, 'the launch that lost the bind did no maintenance');
   rmSync(join(f.directory, 'held-bill-test'));
   await eventually(() => !existsSync(bill.owned), 'idle bill stage recovery');
-  assert.deepEqual(readFileSync(bill.lookalike), billFile);
+  assert.deepEqual(readFileSync(bill.unowned), billFile);
+  assert.deepEqual(readFileSync(bill.replaced), thirdBill);
   assert.deepEqual(readFileSync(bill.published), otherBill);
   await billSavedOnceAndReplays(t, port, 'bill-after-idle', bill.folder);
 });
