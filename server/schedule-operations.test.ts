@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import fs, { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import type { ScheduleDocument } from '../src/schedule/model.ts';
 import { sendScheduleStart } from '../src/schedule/sync.ts';
 import { createJobStore } from './job-store.ts';
+import { handleApi } from './local-api.ts';
 import { catalogView, httpStatus, runOperation, type OperationAnswer } from './operations.ts';
 import { scheduleOperations, scheduleStoreFor } from './schedule-operations.ts';
 import type { ScheduleActor } from './schedule-store.ts';
@@ -537,4 +543,240 @@ test('a finished task stays put through agent edits and app saves; reopening it 
   } finally {
     cleanup();
   }
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// A schedules.json replacement that Windows still holds after the store's bounded retry
+
+/** Count and optionally fail every rename onto schedules.json; `decide` returns the code to fail with, or null. */
+function heldSchedulesSave(t: TestContext, directory: string, decide: () => string | null) {
+  const destination = join(directory, 'schedules.json');
+  const rename = fs.renameSync;
+  let attempts = 0;
+  const stub = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (String(to) === destination) {
+      attempts += 1;
+      const code = decide();
+      if (code) throw Object.assign(new Error(`synthetic ${code} replacing ${destination}`), { code, syscall: 'rename' });
+    }
+    rename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    stub.mock.restore();
+    syncBuiltinESMExports();
+  });
+  return { attempts: () => attempts };
+}
+
+function savedSchedules(directory: string) {
+  const bytes = readFileSync(join(directory, 'schedules.json'));
+  const schedules = (JSON.parse(bytes.toString('utf8')) as {
+    schedules: Record<string, { revision: number; revisions: Record<string, unknown>; requests: Record<string, unknown>; history: { requestId: string }[] }>;
+  }).schedules;
+  const view = Object.fromEntries(Object.entries(schedules).map(([jobId, stored]) => [jobId, {
+    revision: stored.revision,
+    revisions: Object.keys(stored.revisions).sort(),
+    receipts: Object.keys(stored.requests).sort(),
+    history: stored.history.map(({ requestId }) => requestId),
+  }]));
+  return { bytes, view };
+}
+
+function assertScheduleSaveBusy(answer: ScheduleOperationAnswer, jobId: string, directory: string) {
+  const refusal = refused(answer);
+  assert.deepEqual([refusal.code, refusal.status], ['schedule_save_busy', 423]);
+  assert.deepEqual(refusal.details, { jobId });
+  assert.match(refusal.message, /not committed.*Send the same request again/);
+  assert.equal(refusal.message.includes(directory), false, 'no local path is exposed');
+  assert.equal(JSON.stringify(answer).includes('synthetic'), false, 'the rename error stays on the server');
+}
+
+for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
+  test(`a schedule edit held by ${code} on every attempt answers 423 schedule_save_busy, then the same request saves once and replays`, (t) => {
+    const { run, directory, cleanup } = setup();
+    t.after(cleanup);
+    const jobId = 'SYN-JOB-1';
+    ok(run('schedule.start', { jobId, requestId: 'held-start', anchorDate: '2027-03-01' }));
+    const before = savedSchedules(directory);
+    let held = true;
+    const save = heldSchedulesSave(t, directory, () => (held ? code : null));
+    const edit = { jobId, baseRevision: 1, requestId: 'held-anchor', anchorDate: '2027-03-08' };
+
+    assertScheduleSaveBusy(run('schedule.anchor.set', edit), jobId, directory);
+    assert.equal(save.attempts(), 5, 'the store\'s bounded schedule');
+    // The previous schedules.json bytes, revision, revisions, history and receipts are unchanged.
+    assert.deepEqual(savedSchedules(directory), before);
+    // Stale, invalid and rule refusals keep their own answers and never reach a save attempt.
+    const stale = refused(run('schedule.anchor.set', { ...edit, baseRevision: 2, requestId: 'held-stale' }));
+    assert.deepEqual([stale.code, stale.status], ['stale_base_revision', 409]);
+    assert.equal(refused(run('schedule.task.rename', { jobId, baseRevision: 1, requestId: 'held-blank', taskId: 'framing', name: '' })).code, 'invalid_input');
+    assert.equal(refused(run('schedule.task.remove', { jobId, baseRevision: 1, requestId: 'held-remove', taskId: 'framing' })).code, 'task_has_successors');
+    assert.equal(save.attempts(), 5);
+
+    held = false;
+    const saved = ok(run('schedule.anchor.set', edit));
+    assert.deepEqual([saved.revision, saved.replayed, saved.schedule.anchorDate], [2, false, '2027-03-08']);
+    const replay = ok(run('schedule.anchor.set', edit));
+    assert.deepEqual([replay.revision, replay.replayed], [2, true]);
+    assert.deepEqual(replay.schedule, saved.schedule);
+    assert.equal(save.attempts(), 6);
+    assert.deepEqual(savedSchedules(directory).view[jobId]!.history, ['held-start', 'held-anchor']);
+  });
+}
+
+test('schedule.start held through every attempt answers 423 schedule_save_busy, then the same request starts the schedule once', (t) => {
+  const { run, store, directory, cleanup } = setup();
+  t.after(cleanup);
+  ok(run('schedule.start', { jobId: 'SYN-JOB-9', requestId: 'other-start', anchorDate: '2027-03-01' }));
+  const before = savedSchedules(directory);
+  let held = true;
+  const save = heldSchedulesSave(t, directory, () => (held ? 'EBUSY' : null));
+  const start = { jobId: 'SYN-JOB-1', requestId: 'held-start', anchorDate: '2027-03-01' };
+
+  assertScheduleSaveBusy(run('schedule.start', start), start.jobId, directory);
+  assert.equal(save.attempts(), 5);
+  assert.deepEqual(savedSchedules(directory), before);
+  assert.equal(store.read(start.jobId), null);
+
+  held = false;
+  const created = ok(run('schedule.start', start));
+  assert.deepEqual([created.revision, created.replayed], [1, false]);
+  assert.equal(ok(run('schedule.start', start)).replayed, true);
+  assert.equal(save.attempts(), 6);
+  assert.deepEqual(savedSchedules(directory).view[start.jobId]!.history, ['held-start']);
+});
+
+test('schedule.save held through every attempt answers 423 for a create and for an update, then each saves once and replays', (t) => {
+  const { run, directory, cleanup } = setup();
+  t.after(cleanup);
+  const document = ok(run('schedule.start', { jobId: 'SYN-JOB-9', requestId: 'seed', anchorDate: '2027-03-01' })).schedule;
+  let held = true;
+  const save = heldSchedulesSave(t, directory, () => (held ? 'EPERM' : null));
+  const create = { jobId: 'SYN-JOB-2', baseRevision: 0, requestId: 'device-create', schedule: { ...structuredClone(document), jobId: 'SYN-JOB-2' } };
+  const renamed = structuredClone(document);
+  renamed.tasks.find((item) => item.taskId === 'framing')!.name = 'Synthetic framing';
+  const update = { jobId: 'SYN-JOB-9', baseRevision: 1, requestId: 'device-update', schedule: renamed };
+  const before = savedSchedules(directory);
+
+  assertScheduleSaveBusy(run('schedule.save', create), create.jobId, directory);
+  assertScheduleSaveBusy(run('schedule.save', update), update.jobId, directory);
+  assert.equal(save.attempts(), 10);
+  assert.deepEqual(savedSchedules(directory), before);
+
+  held = false;
+  assert.deepEqual([ok(run('schedule.save', create)).revision, ok(run('schedule.save', create)).replayed], [1, true]);
+  const updated = ok(run('schedule.save', update));
+  assert.deepEqual([updated.revision, updated.replayed, task(updated, 'framing').name], [2, false, 'Synthetic framing']);
+  assert.equal(ok(run('schedule.save', update)).replayed, true);
+  assert.equal(save.attempts(), 12);
+  const after = savedSchedules(directory).view;
+  assert.deepEqual([after['SYN-JOB-2']!.history, after['SYN-JOB-9']!.history], [['device-create'], ['seed', 'device-update']]);
+});
+
+test('a schedule edit held briefly is waited out and saves one revision', (t) => {
+  const { run, directory, cleanup } = setup();
+  t.after(cleanup);
+  const jobId = 'SYN-JOB-1';
+  ok(run('schedule.start', { jobId, requestId: 'brief-start', anchorDate: '2027-03-01' }));
+  let failures = 2;
+  const save = heldSchedulesSave(t, directory, () => (failures-- > 0 ? 'EACCES' : null));
+  const renamed = ok(run('schedule.task.rename', { jobId, baseRevision: 1, requestId: 'brief-rename', taskId: 'framing', name: 'Synthetic framing' }));
+  assert.deepEqual([renamed.revision, renamed.replayed], [2, false]);
+  assert.equal(save.attempts(), 3);
+  const saved = savedSchedules(directory).view[jobId]!;
+  assert.deepEqual([saved.revision, saved.revisions, saved.history], [2, ['1', '2'], ['brief-start', 'brief-rename']]);
+});
+
+test('another schedule save error gets one attempt and keeps its own error', (t) => {
+  const { run, directory, cleanup } = setup();
+  t.after(cleanup);
+  const jobId = 'SYN-JOB-1';
+  ok(run('schedule.start', { jobId, requestId: 'eio-start', anchorDate: '2027-03-01' }));
+  const before = savedSchedules(directory);
+  const save = heldSchedulesSave(t, directory, () => 'EIO');
+  assert.throws(() => run('schedule.anchor.set', { jobId, baseRevision: 1, requestId: 'eio-anchor', anchorDate: '2027-03-08' }),
+    (error) => (error as NodeJS.ErrnoException).code === 'EIO' && !(error as { scheduleSaveHeld?: unknown }).scheduleSaveHeld);
+  assert.equal(save.attempts(), 1);
+  assert.deepEqual(savedSchedules(directory), before);
+});
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+
+function runProjects(args: string[], env: Record<string, string>): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    execFile(process.execPath, ['--experimental-strip-types', '--no-warnings', 'agent/projects.ts', ...args], {
+      cwd: root,
+      env: { ...process.env, ...env },
+      timeout: 30_000,
+    }, (error, stdout, stderr) => {
+      const code = error && typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : error ? -1 : 0;
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+test('over the local API and the projects CLI, a held schedule save answers 423 schedule_save_busy, then the same request saves once', async (t) => {
+  const { jobs, run, directory, cleanup } = setup();
+  const server = createServer((request, response) => {
+    handleApi(jobs, request, response).catch((error: unknown) => {
+      response.writeHead(500, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: error instanceof Error ? error.message : 'local_api_failed' }));
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    server.close();
+    await once(server, 'close');
+    cleanup();
+  });
+  const address = server.address();
+  const api = `http://127.0.0.1:${address && typeof address === 'object' ? address.port : 0}`;
+  const post = async (name: string, input: Record<string, unknown>) => {
+    const response = await fetch(`${api}/api/operations/${name}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ input, actor: person }),
+    });
+    return { status: response.status, text: await response.text() };
+  };
+  const jobId = 'SYN-JOB-1';
+  const document = ok(run('schedule.start', { jobId, requestId: 'route-start', anchorDate: '2027-03-01' })).schedule;
+  let held = true;
+  const save = heldSchedulesSave(t, directory, () => (held ? 'EBUSY' : null));
+  const renamed = structuredClone(document);
+  renamed.tasks.find((item) => item.taskId === 'framing')!.name = 'Synthetic framing';
+  const appSave = { jobId, baseRevision: 1, requestId: 'route-save', schedule: renamed };
+
+  const busy = await post('schedule.save', appSave);
+  assert.equal(busy.status, 423);
+  const answer = JSON.parse(busy.text) as ScheduleOperationAnswer;
+  assert.equal(answer.ok, false);
+  if (!answer.ok) assert.deepEqual([answer.operation, answer.error.code, answer.error.details], ['schedule.save', 'schedule_save_busy', { jobId }]);
+  assert.equal(busy.text.includes(directory.replaceAll('\\', '\\\\')) || busy.text.includes('synthetic EBUSY'), false);
+
+  const env = { PROJECTS_API: api, PROJECTS_ACTOR_LABEL: 'Synthetic CLI agent' };
+  const cliEdit = ['schedule.task.duration', '--input', JSON.stringify({ jobId: 'SYN-JOB-2', baseRevision: 1, requestId: 'cli-duration', taskId: 'framing', durationDays: 9 })];
+  held = false;
+  ok(run('schedule.start', { jobId: 'SYN-JOB-2', requestId: 'cli-start', anchorDate: '2027-03-01' }));
+  held = true;
+  const cliBusy = await runProjects(cliEdit, env);
+  assert.equal(cliBusy.code, 1);
+  assert.equal((JSON.parse(cliBusy.stdout) as ScheduleOperationAnswer).ok, false);
+  assert.match(cliBusy.stderr, /^schedule_save_busy: /);
+  assert.equal(save.attempts(), 11);
+
+  held = false;
+  const saved = await post('schedule.save', appSave);
+  assert.equal(saved.status, 200);
+  assert.deepEqual([(JSON.parse(saved.text) as { result: Accepted }).result.revision, (JSON.parse(saved.text) as { result: Accepted }).result.replayed], [2, false]);
+  const replayed = await post('schedule.save', appSave);
+  assert.equal((JSON.parse(replayed.text) as { result: Accepted }).result.replayed, true);
+  const cliSaved = await runProjects(cliEdit, env);
+  assert.equal(cliSaved.code, 0, cliSaved.stderr);
+  assert.deepEqual([JSON.parse(cliSaved.stdout).result.revision, JSON.parse(cliSaved.stdout).result.replayed], [2, false]);
+  const cliReplay = await runProjects(cliEdit, env);
+  assert.equal(JSON.parse(cliReplay.stdout).result.replayed, true);
+  assert.equal(save.attempts(), 13);
+  const after = savedSchedules(directory).view;
+  assert.deepEqual([after[jobId]!.history, after['SYN-JOB-2']!.history], [['route-start', 'route-save'], ['cli-start', 'cli-duration']]);
 });

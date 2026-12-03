@@ -36,6 +36,16 @@ export type ScheduleStartAnswer =
   | Extract<ScheduleSaveAnswer, { kind: 'accepted' }>
   | (Extract<ScheduleSaveAnswer, { kind: 'refused' }> & { field?: 'templateId' | 'anchorDate' });
 
+/**
+ * The server's retryable refusal for a schedules.json replacement Windows still held (HTTP 423 schedule_save_busy).
+ * The server confirms nothing was committed. The app answers it with the existing reconciliation: read the server,
+ * then send the same requestId and frozen body again. Any other 423 keeps its ordinary refusal handling.
+ */
+export function isScheduleSaveBusy(status: number, answer: unknown): boolean {
+  const refusal = answer as { ok?: unknown; error?: { code?: unknown } } | null;
+  return status === 423 && refusal?.ok === false && refusal.error?.code === 'schedule_save_busy';
+}
+
 export async function sendScheduleStart(request: ScheduleStartRequest, fetcher: typeof fetch = fetch): Promise<ScheduleStartAnswer> {
   const response = await fetcher('/api/operations/schedule.start', {
     method: 'POST',
@@ -44,7 +54,11 @@ export async function sendScheduleStart(request: ScheduleStartRequest, fetcher: 
     signal: AbortSignal.timeout(30_000),
   });
   const answer = await response.json();
-  if (response.status >= 500 || answer?.operation !== 'schedule.start') throw new Error('The local API did not confirm the start.');
+  // A held schedule file (423 schedule_save_busy) is a retryable refusal that committed nothing. It takes the existing
+  // unconfirmed-start reconciliation: the dialog and the queued start read the server first, then send the same request.
+  if (response.status >= 500 || isScheduleSaveBusy(response.status, answer) || answer?.operation !== 'schedule.start') {
+    throw new Error('The local API did not confirm the start.');
+  }
   if (answer.ok === true && answer.result?.requestId === request.requestId && Number.isSafeInteger(answer.result.revision)
     && answer.result.revision > 0 && documentProblem(request.jobId, answer.result.schedule) === null) {
     return { kind: 'accepted', requestId: answer.result.requestId, revision: answer.result.revision, schedule: answer.result.schedule };
@@ -76,7 +90,7 @@ export type ScheduleSaveAnswer =
   | { kind: 'refused'; code: string; message: string };
 
 export type ScheduleTransport = {
-  /** Resolve with the server's answer. Reject when the outcome is unknown (network drop, timeout, 5xx). */
+  /** Resolve with the server's answer. Reject when the outcome is unknown (network drop, timeout, 5xx) or retryable (423 schedule_save_busy). */
   save: (request: ScheduleSaveRequest) => Promise<ScheduleSaveAnswer>;
   /** The saved schedule with its request history, or null when the job has none. Reject when the read fails. */
   read: (jobId: string) => Promise<ServerSchedule | null>;
