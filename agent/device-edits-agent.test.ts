@@ -54,7 +54,12 @@ function memory(): KeyValueStorage {
   };
 }
 
-async function fixture(t: TestContext, observeDeviceResponse?: (url: string, status: number) => void) {
+async function fixture(
+  t: TestContext,
+  observeDeviceResponse?: (url: string, status: number) => void,
+  /** Pass the page's device request through, or replace its answer (for example, lose it after it landed). */
+  deviceFetch?: (url: string, real: () => Promise<Response>) => Promise<Response>,
+) {
   const directory = mkdtempSync(join(tmpdir(), 'projects-device-agent-'));
   const store = createJobStore(directory);
   const server = createServer((req, res) => {
@@ -107,10 +112,13 @@ async function fixture(t: TestContext, observeDeviceResponse?: (url: string, sta
   const bridge = (origin = api) => createDeviceBridgeClient({
     origin, storage: backing, adapters, lock,
     fetcher: async (url, init) => {
-      const response = await fetch(`${api}${url}`, { ...init, headers: { ...init?.headers, origin, 'sec-fetch-site': 'same-origin' } });
+      const real = () => fetch(`${api}${url}`, { ...init, headers: { ...init?.headers, origin, 'sec-fetch-site': 'same-origin' } });
+      const response = await (deviceFetch ? deviceFetch(String(url), real) : real());
       observeDeviceResponse?.(String(url), response.status);
       return response;
     },
+    // Deliver a held finish again without waiting the page's real poll interval.
+    wait: () => new Promise((resolve) => setImmediate(resolve)),
   });
   const page = bridge();
   assert.ok(page);
@@ -249,7 +257,7 @@ test('the device mailbox settles real Schedule conflicts via CLI and MCP once, w
   }
 });
 
-test('failure to publish a final mailbox receipt never confirms or repeats a saved Schedule mutation', async (t) => {
+test('a final mailbox receipt that stays held is delivered again only within the page budget, never confirms or repeats a saved Schedule mutation, and ends unknown', async (t) => {
   t.mock.timers.enable({ apis: ['Date'] });
   const finishResponses: number[] = [];
   const fx = await fixture(t, (url, status) => {
@@ -285,9 +293,10 @@ test('failure to publish a final mailbox receipt never confirms or repeats a sav
 
   await fx.page.tick();
   await fx.page.settled();
-  // The held final receipt is a named, path-free refusal: nothing was recorded.
-  assert.deepEqual(finishResponses, [423]);
-  assert.equal(priorReceipts.length, 5);
+  // The held final receipt is a named, path-free refusal: nothing was recorded. The page sends the same finish again
+  // up to its limit (the first delivery and eight more), each through the store's five bounded rename attempts.
+  assert.deepEqual(finishResponses, Array(9).fill(423));
+  assert.equal(priorReceipts.length, 45);
   for (const prior of priorReceipts) assert.deepEqual(readFileSync(path), prior);
   const saved = await fx.appTransport.read(jobId);
   assert.ok(saved);
@@ -303,7 +312,7 @@ test('failure to publish a final mailbox receipt never confirms or repeats a sav
   assert.deepEqual(ok(await fx.cli('device_edits.act', input)), accepted);
   await fx.page.tick();
   assert.equal(fx.page.settled(), null);
-  assert.deepEqual(finishResponses, [423]);
+  assert.deepEqual(finishResponses, Array(9).fill(423), 'no further delivery once the budget is spent');
   t.mock.timers.tick(90_001);
   assert.deepEqual(ok(await fx.mcp('device_edits.result', resultInput)), {
     requestId: input.requestId, requestedBy, status: 'outcome_unknown', appliedOnDevice: true,
@@ -427,4 +436,88 @@ test('Schedule reports its original refusal, retries once with a fresh ID, drops
   assert.equal(empty.storage.peek(emptyId), null);
   assert.equal(await fx.appTransport.read(emptyId), null);
   assert.equal((await fx.appTransport.read(jobId))?.revision, 3);
+});
+
+test('a final mailbox receipt held for a while is delivered by the same live page: the original saved revision, one Schedule save, no second claim', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  const deviceCalls: string[] = [];
+  const fx = await fixture(t, (url, status) => { deviceCalls.push(`${url} ${status}`); });
+  const jobId = 'SYN-DEVICE-RETRY';
+  const local = await seed(fx.cli, fx.appTransport, jobId);
+  const held = mount(t, fx, rename(local, 'Device excavation'));
+  ok(await fx.cli('schedule.task.rename', { jobId, taskId: 'excavation', name: 'Saved excavation', baseRevision: 1 }));
+  await syncScheduleOnce({ get: () => held.get()!, set: held.set }, fx.appTransport, { retryScheduled: false });
+  const read = await readDraft(fx, fx.mcp, jobId);
+  const input = inputFor(read, 'keep_device_copy', 'device-retry-save');
+  ok(await fx.cli('device_edits.act', input));
+
+  // Windows holds the mailbox for the first two finish deliveries, then lets go.
+  const path = join(fx.directory, 'device-edits.json');
+  const renameFile = fs.renameSync;
+  let heldFinishes = 0;
+  const blocked = t.mock.method(fs, 'renameSync', (stage: fs.PathLike, destination: fs.PathLike) => {
+    if (destination === path) {
+      const next = JSON.parse(readFileSync(stage, 'utf8')) as { receipts: { command: { requestId: string }; outcome?: { status: string } }[] };
+      if (next.receipts.some((receipt) => receipt.command.requestId === input.requestId && receipt.outcome?.status === 'saved') && heldFinishes < 10) {
+        heldFinishes += 1;
+        throw Object.assign(new Error('synthetic final receipt lock'), { code: 'EBUSY' });
+      }
+    }
+    renameFile(stage, destination);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    blocked.mock.restore();
+    syncBuiltinESMExports();
+  });
+
+  await fx.page.tick();
+  await fx.page.settled();
+  assert.deepEqual(deviceCalls.filter((call) => call.startsWith('/api/device-page/finish')),
+    ['/api/device-page/finish 423', '/api/device-page/finish 423', '/api/device-page/finish 200']);
+  assert.equal(deviceCalls.filter((call) => call.startsWith('/api/device-page/claim')).length, 1, 'claimed once');
+  const saved = await fx.appTransport.read(jobId);
+  assert.ok(saved);
+  assert.deepEqual(saved.history.map(({ revision }) => revision), [1, 2, 3], 'one device save');
+  const savedBytes = JSON.stringify(saved);
+  assert.deepEqual(ok(await fx.mcp('device_edits.result', { receiptId: input.requestId })), {
+    requestId: input.requestId, requestedBy, status: 'saved', revision: 3,
+  });
+  assert.equal(JSON.stringify(await fx.appTransport.read(jobId)), savedBytes, 'the saved Schedule is unchanged by the delivery');
+});
+
+test('a finish that landed but whose answer was lost is sent again as a no-op, and the result keeps the first saved revision', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  const finishes: { status: number }[] = [];
+  let lose = true;
+  const fx = await fixture(t, undefined, async (url, real) => {
+    const response = await real();
+    if (url === '/api/device-page/finish') {
+      finishes.push({ status: response.status });
+      if (lose) {
+        lose = false;
+        await response.text();
+        throw new TypeError('synthetic lost answer');
+      }
+    }
+    return response;
+  });
+  const jobId = 'SYN-DEVICE-LOST';
+  const local = await seed(fx.cli, fx.appTransport, jobId);
+  const held = mount(t, fx, rename(local, 'Device excavation'));
+  ok(await fx.cli('schedule.task.rename', { jobId, taskId: 'excavation', name: 'Saved excavation', baseRevision: 1 }));
+  await syncScheduleOnce({ get: () => held.get()!, set: held.set }, fx.appTransport, { retryScheduled: false });
+  const read = await readDraft(fx, fx.mcp, jobId);
+  const input = inputFor(read, 'keep_device_copy', 'device-lost-answer');
+  ok(await fx.cli('device_edits.act', input));
+  const path = join(fx.directory, 'device-edits.json');
+  await fx.page.tick();
+  await fx.page.settled();
+  assert.deepEqual(finishes.map(({ status }) => status), [200, 200], 'the lost first answer, then a no-op repeat');
+  const recorded = readFileSync(path);
+  assert.deepEqual(ok(await fx.mcp('device_edits.result', { receiptId: input.requestId })), {
+    requestId: input.requestId, requestedBy, status: 'saved', revision: 3,
+  });
+  assert.deepEqual(readFileSync(path), recorded);
+  assert.deepEqual((await fx.appTransport.read(jobId))?.history.map(({ revision }) => revision), [1, 2, 3], 'one device save');
 });

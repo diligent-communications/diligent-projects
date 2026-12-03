@@ -13,6 +13,7 @@ import { paperLayouts } from '../src/documents/paper-layouts.ts';
 import { createDraft, setLineAmount } from '../src/draws/engine.ts';
 import { syntheticDrawBook } from '../src/draws/fixtures.ts';
 import { issueDraw } from '../src/draws/packet.ts';
+import { createDeviceBridgeClient, type DeviceAdapter } from '../src/offline/device-edits-bridge.ts';
 import { billingStoreFor } from './billing-store.ts';
 import { deviceMailboxFor } from './device-edits-mailbox.ts';
 import { drawsStoreFor, type DrawsRecord } from './draws-store.ts';
@@ -2484,4 +2485,91 @@ test('native Windows: a held finish after a committed device-applied save answer
   } finally {
     await unlock();
   }
+});
+
+test('native Windows: the page delivers its computed finish again after a real held mailbox stage, with the same body, one claim and one adapter run', {
+  timeout: 60000, skip: process.platform !== 'win32' && 'needs native Windows file sharing',
+}, async (t) => {
+  const f = fixture(t);
+  for (const [name, input] of [
+    ['job.create', { jobId: 'synthetic-job', customerName: 'Synthetic Job', siteLabel: 'Synthetic site' }],
+    ['schedule.start', { jobId: 'synthetic-job', requestId: 'seed-schedule', anchorDate: '2026-12-01' }],
+  ] as const) {
+    const answer = runOperation(f.jobs, name, input, actor);
+    assert.ok(answer.ok, JSON.stringify(answer));
+  }
+  const schedulesPath = join(f.jobs.directory, 'schedules.json');
+  const api = f.start(0, '', { PROJECTS_TEST_MAILBOX_NATIVE_HOLD: '1', PROJECTS_TEST_IDLE_MS: '100' });
+  const port = await api.next('bound');
+  assert.match(await api.ready, /local api pid/);
+  const origin = `http://127.0.0.1:${port}`;
+
+  let runs = 0;
+  const adapter: DeviceAdapter = {
+    subject: 'schedule/synthetic-job',
+    scan: async () => ({ subject: 'schedule/synthetic-job', version: 'v1', value: {}, actions: [{ action: 'keep_device_copy', label: 'Keep my copy' }] }),
+    run: async (_command, applied) => {
+      runs += 1;
+      applied();
+      // The device's own synced request commits the Schedule change.
+      const saved = await call(t, port, 'schedule.anchor.set', { jobId: 'synthetic-job', baseRevision: 1, requestId: 'device-sync-1', anchorDate: '2026-12-08' }).answer;
+      assert.ok(saved.ok, JSON.stringify(saved));
+      return { status: 'saved', revision: (saved.result as { revision: number }).revision };
+    },
+  };
+  const values = new Map<string, string>();
+  const claims: number[] = [];
+  const finishes: { body: string; status: number }[] = [];
+  let release: (() => Promise<void>) | undefined;
+  let stage = '';
+  const client = createDeviceBridgeClient({
+    origin, adapters: new Map([[adapter.subject, adapter]]), lock: async (_subject, run) => run(),
+    storage: { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => { values.set(key, value); }, removeItem: (key) => { values.delete(key); } },
+    fetcher: async (url, init) => {
+      const send = () => fetch(`${origin}${url}`, { ...init, headers: { ...init?.headers as Record<string, string>, origin, 'sec-fetch-site': 'same-origin' } });
+      if (String(url).endsWith('/claim')) claims.push(1);
+      if (!String(url).endsWith('/finish')) return send();
+      if (finishes.length === 0) {
+        // Hold the actual source of this first finish's rename onto device-edits.json with a real Windows handle.
+        writeFileSync(join(f.directory, 'mailbox-hold-armed'), '');
+        const pending = send();
+        stage = (await api.message('mailboxStaging')).path!;
+        release = await holdNatively(t, stage, 'Read');
+        writeFileSync(join(f.directory, 'mailbox-hold-ready'), '');
+        const response = await pending;
+        finishes.push({ body: String(init?.body), status: response.status });
+        return response;
+      }
+      const response = await send();
+      finishes.push({ body: String(init?.body), status: response.status });
+      return response;
+    },
+    // Release the held stage before the page's next delivery.
+    wait: async () => { if (release) { const close = release; release = undefined; await close(); } },
+  });
+  assert.ok(client);
+  t.after(async () => { if (release) await release(); });
+
+  await client.tick();
+  const list = await call(t, port, 'device_edits.list', {}).answer;
+  assert.ok(list.ok, JSON.stringify(list));
+  const subject = (list.result as { subjects: { subject: string }[] }).subjects[0]!.subject;
+  const read = await call(t, port, 'device_edits.read', { subject }).answer;
+  assert.ok(read.ok, JSON.stringify(read));
+  const offer = (read.result as { actions: { action: string; token: string }[] }).actions[0]!;
+  const accepted = await call(t, port, 'device_edits.act', { subject, requestId: 'native-retry-choice', version: 'v1', action: offer.action, token: offer.token }).answer;
+  assert.ok(accepted.ok, JSON.stringify(accepted));
+
+  await client.tick();
+  await client.settled();
+  assert.match(basename(stage), mailboxStageName, 'the actual source of the finish rename onto device-edits.json');
+  assert.deepEqual(finishes.map(({ status }) => status), [423, 200], 'held, then delivered once released');
+  assert.equal(finishes[0]!.body, finishes[1]!.body, 'the identical serialized finish');
+  assert.deepEqual([claims.length, runs], [1, 1], 'one claim and one adapter run');
+  const committed = readFileSync(schedulesPath);
+  const result = await call(t, port, 'device_edits.result', { receiptId: 'native-retry-choice' }).answer;
+  assert.ok(result.ok, JSON.stringify(result));
+  assert.deepEqual([(result.result as { status: string }).status, (result.result as { revision: number }).revision], ['saved', 2]);
+  assert.deepEqual(readFileSync(schedulesPath), committed, 'the saved Schedule bytes are unchanged');
+  await eventually(() => !existsSync(stage) && mailboxRecords(f.jobs.directory).length === 0, 'idle mailbox stage recovery after the handle closed', 15000);
 });
