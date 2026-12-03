@@ -56,6 +56,8 @@ export const frameworkRefusals: Record<string, number> = {
   unknown_revision: 404,
   unknown_template: 404,
   base_revision_required: 428,
+  /** The document wording file is shared: any workflow that sets it up on first read can meet Windows holding it. */
+  wording_save_busy: 423,
   stale_base_revision: 409,
   request_id_reused: 409,
   job_too_large: 413,

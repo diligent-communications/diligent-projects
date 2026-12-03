@@ -110,7 +110,12 @@ export function createWordingStore(directory: string, legacySettings: () => Pick
       schema: 'wording-store/v1', revision: 1, papers, lists: {}, requests: {}, history,
       waiverOnEveryDraw: Boolean(papers['waiver.conditional_progress'] || papers['waiver.conditional_final']),
     };
-    save(database);
+    // Setting up the missing wording.json: only its final rename, held by Windows past the shared retry's last attempt,
+    // becomes the named refusal. wording.json was not created and this stage stays with its record for the listener's
+    // passes, so the next read sets it up under a new stage. The rename error stays as the cause; the answer names no path.
+    save(database, (error) => Object.assign(new OperationFailure('wording_save_busy',
+      'The document wording file could not be set up because Windows is still using it. Try again shortly.'),
+    { cause: error }));
     return database;
   }
 

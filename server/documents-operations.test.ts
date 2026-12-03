@@ -406,12 +406,48 @@ test('another wording save error gets one attempt and keeps its own error', (t) 
   assert.deepEqual(disk(), before);
 });
 
-test('the first read\'s legacy import keeps its own held error; it is a read, not a wording change', (t) => {
+test('setting up a missing wording.json held on every attempt answers 423 wording_save_busy; the same read then sets it up once', (t) => {
   const { directory, call } = fixture(t);
-  const save = heldWordingSave(t, directory, () => 'EBUSY');
-  assert.throws(() => call('documents.wording_status'), (error) => (error as NodeJS.ErrnoException).code === 'EBUSY');
-  assert.equal(save.attempts(), 5);
+  let held = true;
+  const save = heldWordingSave(t, directory, () => (held ? 'EBUSY' : null));
+  const answer = call('documents.wording_status');
+  const error = refusal(answer, 423, 'wording_save_busy');
+  assert.equal(error.details, undefined);
+  assert.match(error.message, /could not be set up because Windows is still using it\. Try again shortly\./);
+  assert.equal(/Nothing|saved|change/.test(error.message), false, 'no claim about any earlier request');
+  const wire = JSON.stringify(answer);
+  assert.equal(wire.includes(directory.replaceAll('\\', '\\\\')) || wire.includes('synthetic'), false, 'no local path or rename error');
+  assert.equal(save.attempts(), 5, 'the store\'s bounded schedule');
+  assert.equal(existsSync(join(directory, 'wording.json')), false, 'wording.json was not created');
+  assert.equal(wordingStages(directory).length, 0, 'the stage Windows let go is removed with its record');
+
+  held = false;
+  assert.equal(ok<WordingStatus>(call('documents.wording_status')).revision, 1);
+  assert.equal(save.attempts(), 6, 'set up once');
+  assert.equal(ok<WordingStatus>(call('documents.wording_status')).revision, 1);
+  assert.equal(save.attempts(), 6, 'a later read only reads');
+});
+
+test('setting up a missing wording.json keeps an EIO rename error and a stage-creation error as they are', (t) => {
+  const { directory, call } = fixture(t);
+  const save = heldWordingSave(t, directory, () => 'EIO');
+  assert.throws(() => call('documents.wording_status'), (error) => (error as NodeJS.ErrnoException).code === 'EIO');
+  assert.equal(save.attempts(), 1, 'another error gets one attempt');
   assert.equal(existsSync(join(directory, 'wording.json')), false);
+
+  const open = fs.openSync;
+  const creating = Object.assign(new Error('synthetic EBUSY creating the wording stage'), { code: 'EBUSY', syscall: 'open' });
+  const stub = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+    if (wordingStagePattern.test(String(args[0]).split(/[\\/]/).pop()!)) throw creating;
+    return open(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    stub.mock.restore();
+    syncBuiltinESMExports();
+  });
+  assert.throws(() => call('documents.wording_status'), (error) => error === creating);
+  assert.equal(save.attempts(), 1, 'no rename was attempted');
 });
 
 const root = fileURLToPath(new URL('..', import.meta.url));

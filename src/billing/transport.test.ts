@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { totalsRows, taxRateText } from './display.ts';
-import { callBillingOperation, createBillingWriter, readBilling, writeOutcome, type BillingAnswer } from './http-transport.ts';
+import { callBillingOperation, createBillingWriter, createDocumentsWriter, readBilling, writeOutcome, type BillingAnswer } from './http-transport.ts';
 
 type Call = { url: string; body: { input: Record<string, unknown>; actor: { kind: string } } };
 
@@ -109,4 +109,25 @@ test('a held logo publication is a definite refusal that keeps its request ID fo
   assert.notEqual(ids[1], ids[0], 'a different file is a different request');
   assert.equal(ids[2], ids[0], 'the same file again reuses the held request ID');
   assert.notEqual(ids[3], ids[2], 'after it saved, a new request gets a new ID');
+});
+
+test('a held document wording file keeps its request ID for the next unchanged try, in the Billing and Documents writers', async () => {
+  const busy = refused('wording_save_busy', 'The document wording file could not be set up because Windows is still using it. Try again shortly.');
+  for (const [name, create, input] of [
+    ['update_settings', createBillingWriter, { baseRevision: 2, business: { name: 'Synthetic Builder' } }],
+    ['update_settings', createDocumentsWriter, { baseRevision: 1, waiverOnEveryDraw: true }],
+  ] as const) {
+    const calls: Call[] = [];
+    const saved = { ok: true as const, operation: `x.${name}`, result: { revision: 3, data: {} } };
+    const send = create(fakeFetch([busy, busy, saved, saved], calls));
+    const first = await send(name, input);
+    assert.ok(!first.ok && first.kind === 'refused' && first.code === 'wording_save_busy' && /could not be set up/.test(first.message));
+    await send(name, { ...input, baseRevision: 9 });
+    await send(name, input);
+    await send(name, input);
+    const ids = calls.map((call) => call.body.input.requestId);
+    assert.notEqual(ids[1], ids[0], 'a changed input gets its own request ID');
+    assert.equal(ids[2], ids[0], 'the unchanged try reuses the held request ID');
+    assert.notEqual(ids[3], ids[2], 'after it saved, a new request gets a new ID');
+  }
 });
