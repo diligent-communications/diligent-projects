@@ -8,7 +8,7 @@ import { sampleWordingNotice, type PaperEntry } from '../src/documents/wording.t
 import { createWordingStore, type WordingStore } from './documents-store.ts';
 import { ownTable, ownValue } from './draws-store.ts';
 import type { JobStore } from './job-store.ts';
-import { renameStoreFile } from './rename-store-file.ts';
+import { isSharingError, renameStoreFile } from './rename-store-file.ts';
 
 export const billingBackupFiles = { record: 'billing.json', files: /^billing-logos\/[a-f0-9]{64}$/ };
 
@@ -174,13 +174,23 @@ export function createBillingStore(directory: string): BillingStore {
     };
   }
 
-  function save(database: BillingDatabase) {
+  /**
+   * `markHeld` is set only by `write`. Then a sharing-class error from the final rename, which the shared retry rethrows
+   * after its last attempt, is marked `billingSaveHeld` and rethrown as the same object, so the operation boundary can
+   * answer with a retryable refusal. The temp write, any other error and the paper handoff saves are not marked.
+   */
+  function save(database: BillingDatabase, markHeld = false) {
     const tempPath = `${databasePath}.tmp`;
     writeFileSync(tempPath, `${JSON.stringify(database)}\n`);
     // The shared bounded retry: EPERM, EBUSY and EACCES are retried on its short schedule and the last one is rethrown
     // unchanged; any other error is thrown at once. A failed save leaves the previous billing.json and its journal in
     // place, and the next save reuses the fixed temporary file.
-    renameStoreFile(tempPath, databasePath);
+    try {
+      renameStoreFile(tempPath, databasePath);
+    } catch (error) {
+      if (markHeld && isSharingError(error)) Object.defineProperty(error, 'billingSaveHeld', { value: true });
+      throw error;
+    }
   }
 
   const wording = createWordingStore(directory, () => {
@@ -248,7 +258,7 @@ export function createBillingStore(directory: string): BillingStore {
       if (legacy?.waivers?.progressText || legacy?.waivers?.finalText || legacy?.contract?.text) wording.read(request.meta.at);
       database.requests[request.requestId] = { operation: request.meta.operation, payloadHash: request.contentHash, subject: result.subject, revision: result.revision, data: result.data };
       database.history.push(entry);
-      save(database);
+      save(database, true);
       return { status: 'accepted', replayed: false, requestId: request.requestId, subject: result.subject, revision: result.revision, entry, data: result.data };
     },
   };

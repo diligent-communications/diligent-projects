@@ -75,7 +75,10 @@ const billingRefusals: Record<string, number> = {
   invoice_text_unsupported: 422,
   logo_not_set: 404,
   logo_digest_mismatch: 503,
+  billing_save_busy: 423,
 };
+
+const billingSaveBusyMessage = 'The change could not be saved because the Billing file is in use by another program. Nothing was saved. Try again.';
 
 function refusal(error: unknown): never {
   if (error instanceof BillingError) {
@@ -208,7 +211,17 @@ function write(context: OperationContext, name: string, input: Record<string, un
     const invoice = ownValue(store.read().invoices, input.invoiceId as string);
     if (invoice?.status === 'issued') finishInvoicePaper(store, invoice);
   }
-  const applied = store.write(request, (database) => guarded(() => change(database, input, context)));
+  let applied: ReturnType<typeof store.write>;
+  try {
+    applied = store.write(request, (database) => guarded(() => change(database, input, context)));
+  } catch (error) {
+    // Only this direct ledger save: Windows still held billing.json after the store's bounded retry. Nothing was
+    // committed and no receipt was recorded, so the same request can be sent again. The rename error stays as the cause.
+    if ((error as { billingSaveHeld?: unknown } | null)?.billingSaveHeld === true) {
+      throw Object.assign(new BillingRefusal('billing_save_busy', billingSaveBusyMessage), { cause: error });
+    }
+    throw error;
+  }
   if (applied.status === 'rejected') throw new BillingRefusal('request_id_reused', 'This requestId was already used for a different request. Nothing was saved.', { requestId: input.requestId });
   if (name === 'billing.issue_invoice' || name === 'billing.void_invoice') {
     // A committed issue or void owns its record even if publication must resume on a later read or startup.

@@ -163,3 +163,22 @@ test('the invoice paper handoff saves through the same bounded replacement and k
   assert.equal(ledger.attempts(), 7);
   assert.equal(store.read().invoices['inv-synthetic']?.issue?.paperStaged, undefined);
 });
+
+test('only an exhausted direct write is marked billingSaveHeld; the paper handoff and other errors are not', (t) => {
+  const { directory, store, path } = seeded(t);
+  store.write(request('issue'), (database) => {
+    database.invoices['inv-synthetic'] = { invoiceId: 'inv-synthetic', issue: { invoiceLayout: 1 }, void: null } as unknown as StoredInvoice;
+    return { subject: 'invoice:inv-synthetic', revision: 1, data: null };
+  });
+  let code: string | null = 'EBUSY';
+  heldLedger(t, path, () => code);
+  let thrown: unknown;
+  assert.throws(() => store.write(request('held'), rename('Synthetic Held Builder')), (error) => { thrown = error; return true; });
+  assert.equal((thrown as { billingSaveHeld?: unknown }).billingSaveHeld, true);
+  assert.equal(Object.keys(thrown as object).includes('billingSaveHeld'), false, 'the mark is not enumerable');
+  assert.throws(() => store.attachInvoicePaper('inv-synthetic', { sha256: 'a'.repeat(64), previewSha256: 'b'.repeat(64) }),
+    (error) => (error as NodeJS.ErrnoException).code === 'EBUSY' && (error as { billingSaveHeld?: unknown }).billingSaveHeld === undefined);
+  code = 'EIO';
+  assert.throws(() => createBillingStore(directory).write(request('eio'), rename('Synthetic EIO')),
+    (error) => (error as NodeJS.ErrnoException).code === 'EIO' && (error as { billingSaveHeld?: unknown }).billingSaveHeld === undefined);
+});
