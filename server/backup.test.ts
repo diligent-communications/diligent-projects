@@ -457,3 +457,24 @@ test('an issued Draw whose invoice is still being saved keeps its PDF in the bac
   assert.deepEqual(refused.answer.error.details, { jobId, drawId, paper: 'draw', sha256 });
   assert.match(refused.answer.error.message, /the kept PDF of Draw 1 of job SYN-BACKUP-1 is missing or damaged/);
 });
+
+test('paper.draw reads kept Draw metadata only while it names a PDF', async (t) => {
+  const { original } = housing(t);
+  const api = await start(t, original);
+  ok(api.call('draws.issue_draw', usedInstall(api)));
+  const input = { jobId, drawId, preview: true };
+  const valid = await api.post('paper.draw', input);
+  assert.equal(valid.status, 200);
+  const kept = ok<{ sha256: string; mediaType: string }>(valid.answer);
+  assert.equal(kept.mediaType, 'application/pdf');
+  const path = join(original, 'paper', kept.sha256, 'file.json');
+  const metadata = readFileSync(path);
+  writeFileSync(path, JSON.stringify({ ...JSON.parse(metadata.toString('utf8')), mediaType: 'text/plain' }) + '\n');
+  const refused = await api.post('paper.draw', input);
+  assert.equal(refused.status, 500);
+  assert.ok(!refused.answer.ok);
+  assert.equal(refused.answer.error.code, 'paper_file_damaged');
+  assert.deepEqual(refused.answer.error.details, { sha256: kept.sha256 });
+  writeFileSync(path, metadata);
+  assert.deepEqual(await api.post('paper.draw', input), valid);
+});
