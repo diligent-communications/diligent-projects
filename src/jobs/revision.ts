@@ -580,6 +580,7 @@ export function snapshotDifferences(local: JobSnapshot, other: JobSnapshot): str
     specifications: 'Specifications',
     ownerPaid: 'Owner-paid costs',
     exclusions: 'Exclusions',
+    customerFurnished: 'Customer to furnish',
     ownerObligations: 'Owner obligations',
   } satisfies Partial<Record<keyof EstimateProposal, string>>;
   const leftProposal = local.draft?.proposal;

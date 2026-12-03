@@ -152,6 +152,15 @@ test('proposal to signed contract to Draw through the real CLI, MCP and app tran
   await edit(mcp, 'proposal.put_row', 'guards', { list: 'exclusions', rowId: 'guards', text: 'Gutter guards', costCents: 15_000 });
   await edit(cli, 'proposal.put_row', 'landscaping', { list: 'exclusions', rowId: 'landscaping', text: 'Landscaping' });
   await edit(mcp, 'proposal.put_row', 'access', { list: 'owner_obligations', rowId: 'access', text: 'Provide site access.' });
+  await edit(cli, 'proposal.put_row', 'furnished-tile', { list: 'customer_furnished', rowId: 'tile', text: 'Floor tile, selected by the customer' });
+  await edit(mcp, 'proposal.put_row', 'furnished-fixtures', { list: 'customer_furnished', rowId: 'fixtures', text: 'Light fixtures' });
+  await edit(cli, 'proposal.put_row', 'furnished-sink', { list: 'customer_furnished', rowId: 'sink', text: 'Utility sink' });
+  await edit(mcp, 'proposal.remove_row', 'remove-sink', { list: 'customer_furnished', rowId: 'sink' });
+  for (const [transport, costCents] of [[cli, 0], [mcp, null]] as const) {
+    refuses(await transport('proposal.put_row', {
+      jobId, baseRevision: jobRevision, requestId: `furnished-amount-${costCents}`, list: 'customer_furnished', rowId: 'tile', text: 'Floor tile', costCents,
+    }), 'invalid_input');
+  }
   await edit(cli, 'proposal.put_row', 'temporary', { list: 'specifications', rowId: 'temporary', text: 'Temporary specification' });
   await edit(mcp, 'proposal.remove_row', 'remove-temporary', { list: 'specifications', rowId: 'temporary' });
   await edit(cli, 'proposal.set_schedule_template', 'schedule', { scheduleTemplateId: 'house-build-starter' });
@@ -171,6 +180,7 @@ test('proposal to signed contract to Draw through the real CLI, MCP and app tran
   assert.deepEqual(proposal.plans, [{ id: 'plan', name: 'synthetic-plan.txt', sha256: sha256(plan) }]);
   assert.deepEqual(proposal.specifications.map(({ text }) => text), ['Use the listed finish.']);
   assert.deepEqual(proposal.ownerObligations.map(({ text }) => text), ['Provide site access.']);
+  assert.deepEqual(proposal.customerFurnished, [{ id: 'tile', text: 'Floor tile, selected by the customer' }, { id: 'fixtures', text: 'Light fixtures' }]);
   assert.doesNotMatch(JSON.stringify(proposal), /Sample/i);
 
   ok(await mcp('schedule.start', { jobId, requestId: 'start-dated', anchorDate: '2040-06-04' }));
@@ -193,6 +203,8 @@ test('proposal to signed contract to Draw through the real CLI, MCP and app tran
   assert.deepEqual(first.contract.terms, { pricing: 'fixed_price', contingencyCents: 50_000, costPlusLines: [] });
   assert.equal(first.contract.wording, 'Contract amount is $1,845.66.');
   assert.deepEqual(first.datedSchedule, dated.packet.datedSchedule);
+  assert.deepEqual(first.customerFurnished, proposal.customerFurnished);
+  assert.equal(first.contractorChargeCents, proposal.contractorChargeCents);
   assert.deepEqual(await readPreviewPacket(jobId, originalRevision, appFetch), first);
   await prepareDraw('first');
   await blockers('first', ['contract_not_signed']);

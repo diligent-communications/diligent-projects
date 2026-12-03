@@ -171,6 +171,7 @@ export function EstimateScreen({
   pending,
   onPendingChange,
   documents,
+  onCustomerFurnishedEdit,
 }: {
   draft: EstimateDraft;
   amountLocked?: boolean;
@@ -180,6 +181,11 @@ export function EstimateScreen({
   pending: PendingEstimateEdits;
   onPendingChange: (recipe: (pending: PendingEstimateEdits) => PendingEstimateEdits) => void;
   documents: readonly JobDocument[];
+  /**
+   * Applies a Customer to furnish edit over the rows saved at this copy's revision, reading them first when this copy
+   * does not have them. Resolves to a refusal message when nothing changed.
+   */
+  onCustomerFurnishedEdit?: (recipe: (draft: EstimateDraft) => EstimateDraft) => Promise<string | null>;
 }) {
   const narrow = useNarrowScreen();
   // The line whose row has focus (a wide screen's pane follows it), and on a phone the line opened by a tap.
@@ -200,6 +206,8 @@ export function EstimateScreen({
   const [focusRequest, setFocusRequest] = useState<{ key: string; column?: string; scroll?: boolean; pane?: boolean } | null>(null);
   const screen = useRef<HTMLElement>(null);
   const [proposalFields, setProposalFields] = useState<Record<string, ProposalField>>({});
+  /** Customer to furnish fields whose submission is still being read and applied. */
+  const furnishedSubmissions = useRef(new Set<string>());
   // Why a manual cost was refused, per line, against the manual cost and link it was refused over. It stays on the
   // line's row whichever line the pane is on, until that line's manual cost or link changes.
   const [manualErrors, setManualErrors] = useState<Record<string, { message: string; baseline: number | null; link: string }>>({});
@@ -721,15 +729,37 @@ export function EstimateScreen({
     setProposalFields((fields) => ({ ...fields, [key]: field }));
   }
 
+  function proposalSaveError(error: unknown) {
+    return error instanceof ProposalInputError ? error.message
+      : error instanceof EstimateInputError ? 'Enter an amount with up to two decimals.' : 'The proposal row could not be saved.';
+  }
+
   function saveProposal(row: Extract<ProposalSheetRow, { kind: 'proposal-add' | 'proposal-row' }>, field: ProposalField) {
     if (amountLocked) return;
+    const id = row.kind === 'proposal-row' ? row.row.id : crypto.randomUUID();
+    const recipe = (current: EstimateDraft) => editProposalRow(current, amountLocked, { kind: 'put', list: row.list, id, field });
+    if (row.list === 'customer_furnished' && onCustomerFurnishedEdit) {
+      // One submission per field until it settles: a second Enter, Add or Save cannot add the row twice.
+      if (furnishedSubmissions.current.has(row.key)) return;
+      furnishedSubmissions.current.add(row.key);
+      const submitted = (current: ProposalField | undefined) => current?.text === field.text && current.amount === field.amount;
+      // The field keeps whatever is typed while the edit is read and applied. A saved edit clears the field only when
+      // it still holds the submitted text, and a field reverted or left meanwhile is never brought back.
+      const settle = (problem: string | null) => setProposalFields((fields) => {
+        const current = fields[row.key];
+        if (!current) return fields;
+        if (problem) return { ...fields, [row.key]: { ...current, error: problem } };
+        return submitted(current) ? withoutPendingLines(fields, [row.key]) : fields;
+      });
+      onCustomerFurnishedEdit(recipe).then(settle, (error: unknown) => settle(proposalSaveError(error)))
+        .finally(() => furnishedSubmissions.current.delete(row.key));
+      return;
+    }
     try {
-      const id = row.kind === 'proposal-row' ? row.row.id : crypto.randomUUID();
-      onChange((current) => editProposalRow(current, amountLocked, { kind: 'put', list: row.list, id, field }));
+      onChange(recipe);
       revertProposal(row.key);
     } catch (error) {
-      setProposalField(row.key, { ...field, error: error instanceof ProposalInputError ? error.message
-        : error instanceof EstimateInputError ? 'Enter an amount with up to two decimals.' : 'The proposal row could not be saved.' });
+      setProposalField(row.key, { ...field, error: proposalSaveError(error) });
     }
   }
 
