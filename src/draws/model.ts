@@ -327,6 +327,12 @@ export type DrawPaperFacts = {
   authorization?: DrawAuthorization;
   changeOrderAuthorization?: DrawAuthorization;
   overview?: string;
+  /**
+   * Set when the job had ever had a Contingency pool as this packet was frozen (the builder's own `hadPool`), so the
+   * Schedule of Values closes with the pool's band. Left out for a job that never had a pool, and absent from packets
+   * frozen before the field existed, which stay as they were issued.
+   */
+  pool?: true;
 };
 
 export type DrawCharge = {
