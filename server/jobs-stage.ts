@@ -5,16 +5,16 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 
-// Custody of the stage the Jobs and Draws stores write before they replace jobs.json and draws.json.
+// Custody of the stage the Jobs, Draws and Billing stores write before they replace jobs.json, draws.json and billing.json.
 //
 // Each save writes its own stage `<file>.<uuid>.tmp` (created exclusively and flushed) and then records its ownership
-// beside it, in `.staging-jobs+<uuid>` for jobs.json or `.staging-draws+<uuid>` for draws.json: length, SHA-256 and the
+// beside it, in `.staging-jobs+<uuid>`, `.staging-draws+<uuid>` or `.staging-billing+<uuid>`: length, SHA-256 and the
 // stage's file identity taken when it was created. The stage then replaces its file with the shared bounded rename. When Windows still holds the stage after
 // the last attempt, the save's own cleanup cannot remove it; the listening writer's startup and idle passes remove it
 // once released, only while it still matches its record, checked again after the bytes are read. The record is retired
 // only once its stage is gone. A stage is never published by recovery, only removed.
 //
-// A file with no record, including the fixed `jobs.json.tmp` / `draws.json.tmp` of earlier versions and any lookalike, a damaged or
+// A file with no record, including the fixed `<file>.tmp` of earlier versions and any lookalike, a damaged or
 // mismatched record, or anything reached through a link stays where it is. Each save stages under a fresh name, so it
 // never overwrites such a file and a held older stage never blocks the next save. Both names are left out of backups
 // (`.tmp`, `.staging-`).
@@ -29,6 +29,7 @@ const kind = (file: string, schema: string, store: string): StageKind => ({
 });
 const jobsKind = kind('jobs.json', 'jobs-stage/v1', 'jobs');
 const drawsKind = kind('draws.json', 'draws-stage/v1', 'draws');
+const billingKind = kind('billing.json', 'billing-stage/v1', 'billing');
 
 type Record = { schema: string; uuid: string; byteLength: number; sha256: string; dev: string; ino: string };
 
@@ -223,3 +224,7 @@ export const recoverJobsStages = (directory: string): JobsStageRecovery => recov
 export const stageDrawsDatabase = (directory: string, text: string): StoreStage => stageDatabase(drawsKind, directory, text);
 /** Reclaim released Draws stages (startup and idle). Never throws. */
 export const recoverDrawsStages = (directory: string): StoreStageRecovery => recoverStages(drawsKind, directory);
+/** The Billing store's stage for billing.json. */
+export const stageBillingDatabase = (directory: string, text: string): StoreStage => stageDatabase(billingKind, directory, text);
+/** Reclaim released Billing stages (startup and idle). Never throws. */
+export const recoverBillingStages = (directory: string): StoreStageRecovery => recoverStages(billingKind, directory);

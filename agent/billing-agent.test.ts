@@ -9,7 +9,8 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { blockBillingStage } from '../checks/billing-stage-fault.ts';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -799,13 +800,12 @@ test('CLI and MCP share the app’s Draw suggestion, bill preflight, invoice sea
     assert.equal(byNumber.data.sha256, null);
 
     const invoiceTarget = { jobId, drawId };
-    const blocker = join(directory, 'billing.json.tmp');
     const issue = input('issue', { drawId });
-    mkdirSync(blocker);
+    const unblock = blockBillingStage();
     try {
       refusedWith(await personRead('draws.issue_draw', issue), 'draw_invoice_not_saved');
     } finally {
-      rmdirSync(blocker);
+      unblock();
     }
     const pending = ok(await call('draws.get_draw', invoiceTarget)).data;
     assert.equal(pending.invoice.status, 'missing');

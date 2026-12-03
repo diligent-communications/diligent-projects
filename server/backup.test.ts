@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import fs, { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, renameSync, rmdirSync, writeFileSync } from 'node:fs';
 import { createServer, get, type IncomingMessage } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
+import { blockBillingStage } from '../checks/billing-stage-fault.ts';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -510,10 +511,9 @@ test('standalone invoice backup archives verified staged issue and void bytes at
   ok(api.call('billing.update_invoice', { requestId: 'rate', invoiceId, baseRevision: 2, changes: { taxRateBps: 825 } }));
 
   // 1. Pre-commit failure: uncommitted staging stays excluded and unreadable through backup.read_entry.
-  const ledgerTemp = join(original, 'billing.json.tmp');
-  mkdirSync(ledgerTemp);
+  const unblockLedger = blockBillingStage();
   assert.throws(() => api.call('billing.issue_invoice', { invoiceId, baseRevision: 3, requestId: 'precommit-fail', issueDate: '2026-12-01' }), { code: 'EISDIR' });
-  rmdirSync(ledgerTemp);
+  unblockLedger();
   const uncommittedDir = readdirSync(join(original, 'paper')).find((name) => name.startsWith('.staging-invoice-'));
   assert.ok(uncommittedDir);
   const uncommittedSha = uncommittedDir.slice('.staging-invoice-'.length);
@@ -724,10 +724,9 @@ test('draw invoice composite backup archives intermediate, staged issue and void
   const issue = usedInstall(api);
 
   // 1. Two-store interruption: draws.json commits packet + prepared composite, before billing.json writes the invoice.
-  const ledgerTemp = join(original, 'billing.json.tmp');
-  mkdirSync(ledgerTemp);
+  const unblockLedger = blockBillingStage();
   const partial = await api.post('draws.issue_draw', issue);
-  rmdirSync(ledgerTemp);
+  unblockLedger();
   assert.equal(partial.status, 503);
   assert.ok(!partial.answer.ok && partial.answer.error.code === 'draw_invoice_not_saved');
 

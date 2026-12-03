@@ -3,9 +3,10 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs';
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, rmdir, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
+import { blockBillingStage } from '../checks/billing-stage-fault.ts';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -252,15 +253,14 @@ test('standalone invoice publication follows the committed ledger, recovers on r
   const issue = { ...input, baseRevision: 3, requestId: 'uncommitted', issueDate: '2041-04-07' };
   const inventory = () => backupManifest(directory, now());
   const keptPaths = () => inventory().entries.filter(({ path }) => path.startsWith('paper/')).map(({ path }) => path);
-  const ledgerTemp = join(directory, 'billing.json.tmp');
-  await mkdir(ledgerTemp);
+  const unblockLedger = blockBillingStage();
   assert.throws(() => call('billing.issue_invoice', issue), { code: 'EISDIR' });
   assert.equal(billing.read().invoices[input.invoiceId]?.status, 'draft');
   assert.equal(billing.read().settings.nextNumber, 1);
   assert.ok(inventory().leftOut.some((path) => /paper\/\.staging-invoice-[a-f0-9]{64}/.test(path)));
   assert.deepEqual(keptPaths(), []);
   assert.match(result<PaperFile>(call('paper.invoice', input)).fileName, /^draft-/);
-  await rmdir(ledgerTemp);
+  unblockLedger();
 
   // Edit draft, then simulate interruption right after ledger commit (before .staging-invoice -> canonical rename).
   result(call('billing.put_invoice_line', { ...input, baseRevision: 3, requestId: 'edited', line: {
@@ -777,10 +777,9 @@ test('draw invoice composite stages before Draws commit, recovers across two-sto
   const issueInput = {
     jobId, drawId: 'second', baseRevision: 1, requestId: 'issue-two-store', issueDate: '2041-04-07', billToCustomerId: 'good-buyer',
   };
-  const ledgerTemp = join(directory, 'billing.json.tmp');
-  await mkdir(ledgerTemp);
+  const unblockLedger = blockBillingStage();
   const partial = call('draws.issue_draw', issueInput);
-  await rmdir(ledgerTemp);
+  unblockLedger();
   assert.equal(httpStatus(partial), 503);
   assert.ok(!partial.ok && partial.error.code === 'draw_invoice_not_saved');
   const savedIssue = draws.read(jobId)!.book.draws.find((d) => d.drawId === 'second')!.issue!;

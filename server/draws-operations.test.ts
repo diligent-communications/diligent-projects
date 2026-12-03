@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test, type TestContext } from 'node:test';
@@ -9,6 +9,7 @@ import { once } from 'node:events';
 import fs from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
+import { blockBillingStage } from '../checks/billing-stage-fault.ts';
 import { fileURLToPath } from 'node:url';
 import {
   billDocumentFromReadAnswer,
@@ -1349,25 +1350,24 @@ test('no second invoice for a Draw: a second issue is refused, a replay adds not
 
 test('a Draw issued with its invoice write lost is finished by a retry of the same request and by the start-up catch-up', () => {
   const store = withCustomer();
-  const blocker = join(store.directory, 'billing.json.tmp');
   readyDraw(store, 'd1', 10_000);
   const base = store.read('job-synthetic-1')!.revision;
-  mkdirSync(blocker); // the next Billing save fails, as if the process stopped between the two writes
+  const unblock = blockBillingStage(); // the next Billing save fails, as if the process stopped between the two writes
   const lost = failure(call(store, 'draws.issue_draw', { requestId: 'lost-1', baseRevision: base, drawId: 'd1' }), 503, 'draw_invoice_not_saved');
   assert.match(lost.message, /same request/);
   assert.equal(store.read('job-synthetic-1')?.book.draws[0]?.status, 'issued', 'the Draw is issued');
   const pending = ok(call(store, 'draws.get_book', {})).data as { invoices: Record<string, { status: string; number: string | null }> };
   assert.deepEqual([pending.invoices.d1?.status, pending.invoices.d1?.number], ['missing', null]);
-  rmSync(blocker, { recursive: true });
+  unblock();
   const retried = ok(call(store, 'draws.issue_draw', { requestId: 'lost-1', baseRevision: base, drawId: 'd1' }));
   assert.equal(retried.replayed, true);
   assert.equal(invoiceOf({ ok: true, operation: 'draws.issue_draw', result: retried }).number, 'INV-0001');
 
   readyDraw(store, 'd2', 10_000);
-  mkdirSync(blocker);
+  const unblockAgain = blockBillingStage();
   const base2 = store.read('job-synthetic-1')!.revision;
   failure(call(store, 'draws.issue_draw', { requestId: 'lost-2', baseRevision: base2, drawId: 'd2' }), 503, 'draw_invoice_not_saved');
-  rmSync(blocker, { recursive: true });
+  unblockAgain();
   const caughtUp = catchUpDrawInvoices(billingStoreFor(jobStoreOf(store)), store, now());
   assert.deepEqual(caughtUp.issued.map((item) => [item.drawId, item.number]), [['d2', 'INV-0002']]);
   assert.deepEqual(caughtUp.failed, []);
