@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, renameSync, writeFileSync } from 'node:fs';
 import { createServer, get, type IncomingMessage } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import test, { type TestContext } from 'node:test';
 import { faceDigest } from '../src/billing/engine.ts';
 import type { InvoiceFace } from '../src/billing/model.ts';
@@ -32,6 +33,7 @@ const billId = 'bill-1';
 const voidId = 'invoice-void';
 const file = (name: string) => Buffer.from(name).toString('base64');
 const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+const exec = promisify(execFile);
 
 function ok<T = { revision: number }>(answer: OperationAnswer): T {
   if (!answer.ok) assert.fail(answer.operation + ' refused ' + answer.error.code + ': ' + answer.error.message);
@@ -336,4 +338,143 @@ test('classic ZIP bytes and dates are stable and an oversized entry is refused b
   assert.equal(Buffer.concat([zip.local[0]!.header, bytes, ...zip.tail]).toString('hex'),
     '504b030414000008000000002100c2412435030000000300000005000000782e747874616263504b0102140014000008000000002100c24124350300000003000000050000000000000000000000000000000000782e747874504b0506000000000100010033000000260000000000');
   assert.throws(() => planZip([{ path: 'huge.dat', byteLength: 0x1_0000_0000, crc: 0 }]), /huge\.dat/);
+});
+
+test('a backup keeps every committed Draw invoice PDF whole, including the original of a void, or refuses by name', async (t) => {
+  const { root, original, restored } = housing(t);
+  const api = await start(t, original);
+  const { invoice } = ok<{ invoice: { invoiceId: string; number: string } }>(api.call('draws.issue_draw', usedInstall(api)));
+  ok(api.call('billing.void_invoice', { invoiceId: invoice.invoiceId, baseRevision: 1, requestId: 'void-packet', reason: 'Synthetic correction' }));
+  const packet = ok<{ sha256: string }>(api.call('paper.draw', { jobId, drawId }));
+  const voided = ok<{ sha256: string; bytesBase64: string }>(api.call('paper.draw', { jobId, drawId, invoiceId: invoice.invoiceId }));
+  const billing = JSON.parse(readFileSync(join(original, 'billing.json'), 'utf8'));
+  const stored = billing.invoices[invoice.invoiceId];
+  const originalSha = stored.packetPaper.sha256 as string;
+  assert.equal(stored.void.packetPaper.sha256, voided.sha256);
+  assert.equal(packet.sha256, voided.sha256);
+  assert.notEqual(originalSha, voided.sha256);
+  // An interrupted keep leaves a staging pair that was never committed. It stays outside every output.
+  const orphan = 'paper/.staging-' + originalSha + '-00000000-0000-4000-8000-000000000000';
+  mkdirSync(join(original, orphan));
+  writeFileSync(join(original, orphan, 'file.pdf'), 'Synthetic unpublished bytes');
+  const before = files(original);
+  const pairs = [originalSha, voided.sha256].map((sha256) => ['paper/' + sha256 + '/file.json', 'paper/' + sha256 + '/file.pdf']).flat();
+
+  const manifest = ok<BackupManifest>((await api.post('backup.export')).answer);
+  assert.deepEqual(manifest.leftOut, [orphan]);
+  for (const path of pairs) assert.deepEqual(manifest.entries.find((entry) => entry.path === path), { path, byteLength: before.get(path)!.length, sha256: digest(before.get(path)!) });
+  const response = await fetch(api.url + '/api/backup');
+  assert.equal(response.status, 200);
+  assert.deepEqual({ ...extract(Buffer.from(await response.arrayBuffer()), root, restored), madeAt: manifest.madeAt }, manifest);
+  assert.equal(files(restored).has(orphan + '/file.pdf'), false);
+  const recovery = await start(t, restored);
+  for (const input of [{ jobId, drawId }, { jobId, drawId, invoiceId: invoice.invoiceId, preview: true }]) {
+    assert.deepEqual(await recovery.post('paper.draw', input), await api.post('paper.draw', input));
+  }
+  for (const path of pairs) assert.deepEqual(readFileSync(join(restored, path)), before.get(path));
+
+  const damage: Array<[string, string, (path: string) => void]> = [
+    ['missing original PDF', 'paper/' + originalSha + '/file.pdf', (path) => rmSync(path)],
+    ['same-length change to the void PDF', 'paper/' + voided.sha256 + '/file.pdf', (path) => {
+      const bytes = readFileSync(path);
+      bytes[bytes.length - 2] ^= 1;
+      writeFileSync(path, bytes);
+    }],
+    ['another preview in the original metadata', 'paper/' + originalSha + '/file.json', (path) => {
+      const metadata = JSON.parse(readFileSync(path, 'utf8'));
+      metadata.preview.mark = 'SYNTHETIC';
+      writeFileSync(path, JSON.stringify(metadata) + '\n');
+    }],
+    ['metadata naming another media type', 'paper/' + voided.sha256 + '/file.json', (path) => {
+      const metadata = JSON.parse(readFileSync(path, 'utf8'));
+      writeFileSync(path, JSON.stringify({ ...metadata, mediaType: 'text/plain' }) + '\n');
+    }],
+    ['original moved back to an uncommitted staging pair', 'paper/' + originalSha, (path) => renameSync(path, join(original, 'paper', '.staging-' + originalSha + '-11111111-1111-4111-8111-111111111111'))],
+  ];
+  const cli = join(root, 'refused.zip');
+  for (const [label, path, change] of damage) {
+    change(join(original, path));
+    const damaged = files(original);
+    const sha256 = path.split('/')[1]!;
+    const expected = { invoiceId: invoice.invoiceId, number: invoice.number, paper: sha256 === originalSha ? 'invoice' : 'void', sha256 };
+    // An agent holding the earlier manifest cannot finish it with changed or missing bytes.
+    const listed = manifest.entries.find((entry) => entry.path === (/\.(pdf|json)$/.test(path) ? path : path + '/file.pdf'))!;
+    const range = await api.post('backup.read_entry', { path: listed.path, sha256: listed.sha256 });
+    assert.ok(!range.answer.ok && ['backup_changed', 'backup_entry_unknown'].includes(range.answer.error.code), label);
+    const exported = await api.post('backup.export');
+    assert.equal(exported.status, 503, label);
+    assert.ok(!exported.answer.ok, label);
+    assert.equal(exported.answer.error.code, 'backup_incomplete_invoice_paper', label);
+    assert.match(exported.answer.error.message, new RegExp('invoice ' + invoice.number), label);
+    assert.deepEqual(exported.answer.error.details, expected, label);
+    const zip = await fetch(api.url + '/api/backup');
+    assert.equal(zip.status, 503, label);
+    assert.deepEqual(await zip.json(), { error: 'backup_incomplete_invoice_paper', code: 'backup_incomplete_invoice_paper', reason: exported.answer.error.message }, label);
+    await assert.rejects(exec(process.execPath, ['--experimental-strip-types', 'agent/projects.ts', 'backup.export', '--api', api.url, '--out', cli]),
+      { code: 1, stderr: 'backup_incomplete_invoice_paper: ' + exported.answer.error.message + '\n' }, label);
+    assert.equal(readdirSync(root).includes('refused.zip'), false, label);
+    // A refused backup reads only: it neither renders again nor repairs, moves or replaces a file.
+    assert.deepEqual(files(original), damaged, label);
+    rmSync(original, { recursive: true });
+    for (const [file, bytes] of before) {
+      mkdirSync(join(original, file, '..'), { recursive: true });
+      writeFileSync(join(original, file), bytes);
+    }
+    assert.equal((await api.post('backup.export')).status, 200, label);
+  }
+});
+
+test('a ZIP aborts before its directory when a kept PDF changes after the preflight', async (t) => {
+  const { original } = housing(t);
+  const api = await start(t, original);
+  ok(api.call('draws.issue_draw', usedInstall(api)));
+  const { sha256 } = ok<{ sha256: string }>(api.call('paper.draw', { jobId, drawId }));
+  const zip = backupZip(original, new Date(at));
+  const path = join(original, 'paper', sha256, 'file.pdf');
+  const bytes = readFileSync(path);
+  bytes[bytes.length - 2] ^= 1;
+  writeFileSync(path, bytes);
+  const output: Buffer[] = [];
+  assert.throws(() => { for (const chunk of zip.chunks()) output.push(chunk); }, (error: Error & { code?: string }) => error.code === 'backup_changed');
+  assert.equal(Buffer.concat(output).includes(Buffer.from([0x50, 0x4b, 0x05, 0x06])), false);
+});
+
+test('an issued Draw whose invoice is still being saved keeps its PDF in the backup too', async (t) => {
+  const { original } = housing(t);
+  const api = await start(t, original);
+  const { invoice } = ok<{ invoice: { invoiceId: string } }>(api.call('draws.issue_draw', usedInstall(api)));
+  const { sha256 } = ok<{ sha256: string }>(api.call('paper.draw', { jobId, drawId }));
+  // The state after a Draw is saved and before its invoice: only the Draw book refers to the kept PDF.
+  const path = join(original, 'billing.json');
+  const billing = JSON.parse(readFileSync(path, 'utf8'));
+  delete billing.invoices[invoice.invoiceId];
+  writeFileSync(path, JSON.stringify(billing) + '\n');
+  assert.equal((await api.post('backup.export')).status, 200);
+  rmSync(join(original, 'paper', sha256, 'file.json'));
+  const refused = await api.post('backup.export');
+  assert.equal(refused.status, 503);
+  assert.ok(!refused.answer.ok);
+  assert.deepEqual(refused.answer.error.details, { jobId, drawId, paper: 'draw', sha256 });
+  assert.match(refused.answer.error.message, /the kept PDF of Draw 1 of job SYN-BACKUP-1 is missing or damaged/);
+});
+
+test('paper.draw reads kept Draw metadata only while it names a PDF', async (t) => {
+  const { original } = housing(t);
+  const api = await start(t, original);
+  ok(api.call('draws.issue_draw', usedInstall(api)));
+  const input = { jobId, drawId, preview: true };
+  const valid = await api.post('paper.draw', input);
+  assert.equal(valid.status, 200);
+  const kept = ok<{ sha256: string; mediaType: string }>(valid.answer);
+  assert.equal(kept.mediaType, 'application/pdf');
+  const path = join(original, 'paper', kept.sha256, 'file.json');
+  const metadata = readFileSync(path);
+  writeFileSync(path, JSON.stringify({ ...JSON.parse(metadata.toString('utf8')), mediaType: 'text/plain' }) + '\n');
+  const refused = await api.post('paper.draw', input);
+  assert.equal(refused.status, 500);
+  assert.ok(!refused.answer.ok);
+  assert.equal(refused.answer.error.code, 'paper_file_damaged');
+  assert.deepEqual(refused.answer.error.details, { sha256: kept.sha256 });
+  writeFileSync(path, metadata);
+  assert.deepEqual(await api.post('paper.draw', input), valid);
 });
