@@ -1335,8 +1335,13 @@ export function framePaper(paper: PaperDescription, textMode?: PaperTextMode) {
   const wide = paper.page.direction === 'wide';
   const [width, height] = wide ? [792, 612] : [612, 792];
   if (paper.sections) {
-    const documentOnly = paper.sections.length > 0 && paper.sections.every((section) => section.kind === 'document');
-    if (textMode && !documentOnly) throw new Error('Local fallback is available for block papers only.');
+    const firstNonDocument = paper.sections.findIndex((section) => section.kind !== 'document');
+    const supportsTextMode = paper.pageNumbers !== 'continuous'
+      && paper.sections.length > 0
+      && paper.sections[0]!.kind === 'document'
+      && (firstNonDocument === -1
+        || paper.sections.slice(firstNonDocument).every((section) => section.kind === 'page' || section.kind === 'table-pages'));
+    if (textMode && !supportsTextMode) throw new Error('Local fallback is available for block papers only.');
     return { width, height, pages: frameSections(paper, width, height, textMode) };
   }
   const measureRun = textMode ? measurePaperText : measure;
