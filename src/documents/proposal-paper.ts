@@ -1,0 +1,1055 @@
+import { businessLetterhead, type Business, type BusinessLetterhead } from '../billing/model.ts';
+import { formatMoney } from '../draws/model.ts';
+import { sha256Hex } from '../draws/packet.ts';
+import type { jsPDF } from 'jspdf';
+import type { Packet, PacketAllowance } from '../jobs/packet.ts';
+import type { PaperCommand } from './paper-frame.ts';
+import type { PaperIdentity, PaperLayout, PaperLogo } from './paper.ts';
+import { helveticaAscii } from './paper-text.ts';
+import { renderPaperFrame } from './render-paper.ts';
+
+export const proposalPaperLayout = { name: 'proposal-condensed', version: 1 } as const satisfies PaperLayout;
+
+const mediumDate = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeZone: 'UTC' });
+
+const winAnsiExtraWidths: Record<string, number> = {
+  '\u00b7': 278,
+  '\u2013': 556,
+  '\u2014': 1000,
+  '\u2018': 222,
+  '\u2019': 222,
+  '\u201c': 333,
+  '\u201d': 333,
+  '\u2022': 350,
+  '\u2026': 1000,
+};
+
+const pageWidth = 612;
+const pageHeight = 792;
+const margin = 28;
+const span = pageWidth - margin * 2;
+const leftX = margin + 5; // 33 pt
+const rightEdge = pageWidth - margin; // 584 pt
+const rightTextX = rightEdge - 5; // 579 pt
+const itemNameX = 91.38;
+const scheduleTaskX = 88;
+const scheduleStartX = 377.72;
+const scheduleFinishX = 483.36;
+const templateDurationRightX = 395;
+const templateAfterX = 410;
+const bandHeight = 18;
+const bodyLeading = 14;
+const footerRuleY = pageHeight - 30; // 762 pt
+const footerTextY = pageHeight - 17; // 775 pt
+const contentEnd = footerRuleY - 14; // 748 pt
+
+const ALLOWANCE_NOTE =
+  'Allowance amounts shown repeat the budgets already included in Specifications. Actual cost differences are billed or credited at selection.';
+const CUSTOMER_FURNISHED_INTRO =
+  'Supply not included. Customer provides these items; quantities and selections to agree. Installation only as listed in the priced scope.';
+const SCHEDULE_DISCLAIMER =
+  'Dates are our working plan and shift with weather, inspections and material lead times. Your project manager keeps this current.';
+
+export type ProposalPaperInput = {
+  /** Immutable canonical Packet projection (working or frozen accepted snapshot). */
+  packet: Packet;
+  /** Optional explicit letterhead; projected through businessLetterhead so install-local registration fields never leak. */
+  business?: Business | BusinessLetterhead | null;
+  logo?: PaperLogo;
+  /** Human project name shown under PROJECT; defaults to siteLabel or customerName, never a raw job ID or revision label. */
+  projectName?: string;
+  /** Explicit ISO date (YYYY-MM-DD) or formatted date string; omitted when null/empty (never reads the live clock). */
+  date?: string | null;
+  /** Explicit rendering context; does not inspect live lock/revision state. */
+  mode?: 'working' | 'accepted';
+  /** When true, throws if the proposal is preliminary or incomplete and cannot be accepted. */
+  requireAcceptedReady?: boolean;
+};
+
+export type ProposalPaperReadiness = {
+  preliminary: boolean;
+  acceptable: boolean;
+  issues: string[];
+};
+
+export type ProposalSpecItem = {
+  code: string;
+  name: string;
+  specification?: string;
+  allowance: boolean;
+  amount: string;
+  pricedCents: number | null;
+  pending: boolean;
+};
+
+export type ProposalSpecCategory = {
+  code: string;
+  name: string;
+  heading: string;
+  subtotal: string;
+  pricedCents: number | null;
+  incomplete: boolean;
+  items: readonly ProposalSpecItem[];
+};
+
+export type ProposalDatedScheduleTask = {
+  status: 'done' | 'confirmed' | 'tentative';
+  statusLabel: string;
+  name: string;
+  start: string;
+  finish: string;
+};
+
+export type ProposalDatedSchedulePhase = {
+  name: string;
+  dateRange: string;
+  tasks: readonly ProposalDatedScheduleTask[];
+};
+
+export type ProposalTemplateScheduleTask = {
+  name: string;
+  duration: string;
+  startsAfter: string;
+};
+
+export type ProposalTemplateSchedulePhase = {
+  name: string;
+  tasks: readonly ProposalTemplateScheduleTask[];
+};
+
+export type ProposalScheduleModel =
+  | { kind: 'dated'; phases: readonly ProposalDatedSchedulePhase[]; disclaimer: string }
+  | { kind: 'template'; templateName: string; phases: readonly ProposalTemplateSchedulePhase[] };
+
+export type ProposalAllowanceRow = {
+  code: string;
+  name: string;
+  amount: string;
+  budgetCents: number | null;
+  pending: boolean;
+};
+
+export type ProposalAmountTextRow = {
+  text: string;
+  amount: string | null;
+  costCents: number | null;
+};
+
+export type ProposalPaperModel = {
+  projectName: string;
+  date: string;
+  preliminary: boolean;
+  footerLeft: 'Customer packet' | 'PRELIMINARY ESTIMATE';
+  overview: string | null;
+  specifications: {
+    preliminaryBand: string | null;
+    notes: readonly string[];
+    categories: readonly ProposalSpecCategory[];
+  } | null;
+  total: {
+    heading: string;
+    label: string;
+    amount: string;
+    contractorChargeCents: number | null;
+    taxNote: string;
+  };
+  schedule: ProposalScheduleModel | null;
+  allowances: {
+    rows: readonly ProposalAllowanceRow[];
+    note: string;
+  } | null;
+  exclusions: readonly ProposalAmountTextRow[];
+  customerFurnished: {
+    intro: string;
+    rows: readonly string[];
+  } | null;
+  ownerSupplied: readonly ProposalAmountTextRow[];
+  ownerObligations: readonly string[];
+  plans: readonly string[];
+};
+
+export type ProposalPaperDocument = {
+  layout: typeof proposalPaperLayout;
+  page: { size: 'letter'; direction: 'upright' };
+  letterhead: BusinessLetterhead & { logo?: PaperLogo };
+  title: string;
+  subject: string;
+  shortName: string;
+  preliminary: boolean;
+  model: ProposalPaperModel;
+};
+
+function formatProposalDate(value: string | null | undefined): string {
+  const trimmed = value?.trim() ?? '';
+  if (!trimmed) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const parsed = new Date(`${trimmed}T00:00:00Z`);
+    if (!Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === trimmed) {
+      return mediumDate.format(parsed);
+    }
+  }
+  return trimmed;
+}
+
+function formatIsoMediumDate(iso: string): string {
+  const parsed = new Date(`${iso}T00:00:00Z`);
+  return Number.isNaN(parsed.getTime()) ? iso : mediumDate.format(parsed);
+}
+
+function assertWholeCents(value: number, label: string) {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`${label} must be a non-negative whole number of cents.`);
+  }
+}
+
+function isPacketPreliminary(packet: Packet): boolean {
+  if (packet.incomplete.length > 0) return true;
+  if (packet.contractorChargeCents === null) return true;
+  if (packet.categories?.some((category) => category.incomplete || category.items.some((item) => item.incomplete))) {
+    return true;
+  }
+  if (packet.allowances?.some((allowance) => allowance.incomplete || allowance.budgetCents === null)) {
+    return true;
+  }
+  return false;
+}
+
+export function proposalPaperReadiness(input: ProposalPaperInput): ProposalPaperReadiness {
+  const { packet } = input;
+  const issues: string[] = [];
+  const preliminary = isPacketPreliminary(packet);
+  if (packet.incomplete.length > 0) {
+    issues.push(`${packet.incomplete.length} item${packet.incomplete.length === 1 ? '' : 's'} remain price pending.`);
+  }
+  if (packet.contractorChargeCents === null) {
+    issues.push('Estimate total is pending.');
+  }
+  if (packet.allowances?.some((allowance) => allowance.incomplete || allowance.budgetCents === null)) {
+    issues.push('One or more included allowances remain pending.');
+  }
+  if (!packet.customerName.trim()) {
+    issues.push('Customer name is missing.');
+  }
+  if (!packet.siteLabel.trim()) {
+    issues.push('Project site address is missing.');
+  }
+  return {
+    preliminary,
+    acceptable: !preliminary && issues.length === 0,
+    issues,
+  };
+}
+
+function buildSpecifications(packet: Packet, preliminary: boolean): ProposalPaperModel['specifications'] {
+  const notes = packet.specifications.map((row) => row.text.trim()).filter(Boolean);
+  let categories: ProposalSpecCategory[];
+
+  if (packet.categories !== undefined) {
+    categories = packet.categories
+      .filter((category) => category.items.length > 0)
+      .map((category) => {
+        const heading = [category.code.trim(), category.name.trim()].filter(Boolean).join(' ');
+        const incomplete = category.incomplete || category.pricedTotalCents === null;
+        if (category.pricedTotalCents !== null) {
+          assertWholeCents(category.pricedTotalCents, `Category "${category.name}" subtotal`);
+        }
+        const items: ProposalSpecItem[] = category.items.map((item) => {
+          const pending = item.incomplete || item.pricedTotalCents === null;
+          if (item.pricedTotalCents !== null) {
+            assertWholeCents(item.pricedTotalCents, `Item "${item.name}" total`);
+          }
+          const baseName = item.name.trim();
+          const allowance = item.allowance === true;
+          const displayName = allowance && !/\(Allowance\)$/i.test(baseName)
+            ? `${baseName} (Allowance)`
+            : baseName;
+          const spec = item.specification?.trim();
+          return {
+            code: item.code.trim(),
+            name: displayName,
+            ...(spec ? { specification: spec } : {}),
+            allowance,
+            amount: pending ? 'Price pending' : formatMoney(item.pricedTotalCents!),
+            pricedCents: pending ? null : item.pricedTotalCents,
+            pending,
+          };
+        });
+        return {
+          code: category.code.trim(),
+          name: category.name.trim(),
+          heading,
+          subtotal: incomplete ? '' : formatMoney(category.pricedTotalCents!),
+          pricedCents: incomplete ? null : category.pricedTotalCents,
+          incomplete,
+          items,
+        };
+      });
+  } else {
+    // Legacy v1 packet fallback: preserve saved lines grouped by category without inferring missing codes or allowances.
+    const byCategory = new Map<string, { name: string; totalCents: number; items: ProposalSpecItem[] }>();
+    for (const line of packet.lines) {
+      const cents = line.totalCents ?? line.chargeCents;
+      assertWholeCents(cents, `Line "${line.name}" total`);
+      const categoryName = line.category.trim() || 'Scope';
+      let bucket = byCategory.get(categoryName);
+      if (!bucket) {
+        bucket = { name: categoryName, totalCents: 0, items: [] };
+        byCategory.set(categoryName, bucket);
+      }
+      bucket.totalCents += cents;
+      const spec = line.explanation?.trim();
+      bucket.items.push({
+        code: '',
+        name: line.name.trim(),
+        ...(spec ? { specification: spec } : {}),
+        allowance: false,
+        amount: formatMoney(cents),
+        pricedCents: cents,
+        pending: false,
+      });
+    }
+    categories = [...byCategory.values()].map((bucket) => ({
+      code: '',
+      name: bucket.name,
+      heading: bucket.name,
+      subtotal: formatMoney(bucket.totalCents),
+      pricedCents: bucket.totalCents,
+      incomplete: false,
+      items: bucket.items,
+    }));
+  }
+
+  if (!notes.length && !categories.length) return null;
+  return {
+    preliminaryBand: preliminary ? 'Preliminary estimate \u00b7 prices pending' : null,
+    notes,
+    categories,
+  };
+}
+
+function buildSchedule(packet: Packet): ProposalScheduleModel | null {
+  const datedPhases = packet.datedSchedule?.filter((phase) => phase.tasks.length > 0) ?? [];
+  if (datedPhases.length > 0) {
+    const statusLabels = { done: 'Done', confirmed: 'Confirmed', tentative: 'Tentative' } as const;
+    return {
+      kind: 'dated',
+      disclaimer: SCHEDULE_DISCLAIMER,
+      phases: datedPhases.map((phase) => {
+        const first = phase.tasks[0]!;
+        let minStart = first.start;
+        let maxFinish = first.finish;
+        for (const task of phase.tasks) {
+          if (task.start < minStart) minStart = task.start;
+          if (task.finish > maxFinish) maxFinish = task.finish;
+        }
+        return {
+          name: phase.name.trim(),
+          dateRange: `${formatIsoMediumDate(minStart)} \u2013 ${formatIsoMediumDate(maxFinish)}`,
+          tasks: phase.tasks.map((task) => ({
+            status: task.status,
+            statusLabel: statusLabels[task.status],
+            name: task.name.trim(),
+            start: formatIsoMediumDate(task.start),
+            finish: formatIsoMediumDate(task.finish),
+          })),
+        };
+      }),
+    };
+  }
+
+  const template = packet.schedule;
+  const templatePhases = template?.phases.filter((phase) => phase.tasks.length > 0) ?? [];
+  if (template && templatePhases.length > 0) {
+    const taskNames = new Map(
+      template.phases.flatMap((phase) => phase.tasks.map((task) => [task.taskId, task.name.trim()] as const)),
+    );
+    return {
+      kind: 'template',
+      templateName: template.name.trim(),
+      phases: templatePhases.map((phase) => ({
+        name: phase.name.trim(),
+        tasks: phase.tasks.map((task) => {
+          const predecessor = task.predecessorId ? (taskNames.get(task.predecessorId) ?? task.predecessorId) : '\u2014';
+          return {
+            name: task.name.trim(),
+            duration: `${task.durationDays} ${task.durationDays === 1 ? 'day' : 'days'}`,
+            startsAfter: predecessor,
+          };
+        }),
+      })),
+    };
+  }
+  return null;
+}
+
+function buildAllowances(allowances: readonly PacketAllowance[] | undefined): ProposalPaperModel['allowances'] {
+  if (!allowances?.length) return null;
+  return {
+    rows: allowances.map((allowance) => {
+      const pending = allowance.incomplete || allowance.budgetCents === null;
+      if (allowance.budgetCents !== null) {
+        assertWholeCents(allowance.budgetCents, `Allowance "${allowance.name}" budget`);
+      }
+      return {
+        code: allowance.code.trim(),
+        name: allowance.name.trim(),
+        amount: pending ? 'Price pending' : formatMoney(allowance.budgetCents!),
+        budgetCents: pending ? null : allowance.budgetCents,
+        pending,
+      };
+    }),
+    note: ALLOWANCE_NOTE,
+  };
+}
+
+function buildAmountRows(rows: readonly { text: string; costCents: number | null }[], label: string): ProposalAmountTextRow[] {
+  return rows
+    .map((row) => {
+      const text = row.text.trim();
+      if (!text) return null;
+      if (row.costCents !== null) assertWholeCents(row.costCents, `${label} "${text}"`);
+      return {
+        text,
+        amount: row.costCents === null ? null : formatMoney(row.costCents),
+        costCents: row.costCents,
+      };
+    })
+    .filter((row): row is ProposalAmountTextRow => row !== null);
+}
+
+function taxNoteFor(packet: Packet): string {
+  if (packet.taxRateBps === 0 || packet.taxApplied === false) return 'No sales tax was applied.';
+  return 'Sales tax is included where it applies.';
+}
+
+function resolveLetterhead(input: ProposalPaperInput): BusinessLetterhead & { logo?: PaperLogo } {
+  const source = input.business ?? input.packet.business;
+  const projected: BusinessLetterhead = source
+    ? businessLetterhead(source)
+    : { name: '', address: '', phone: '', email: '', website: '' };
+  return input.logo ? { ...projected, logo: input.logo } : projected;
+}
+
+/** Build the immutable Condensed customer proposal document model from a canonical Packet snapshot. */
+export function proposalPaper(input: ProposalPaperInput): ProposalPaperDocument {
+  const { packet } = input;
+  const readiness = proposalPaperReadiness(input);
+  if ((input.requireAcceptedReady || input.mode === 'accepted') && readiness.preliminary) {
+    throw new Error(`A preliminary proposal cannot be accepted: ${readiness.issues.join(' ')}`);
+  }
+  if (input.requireAcceptedReady && !readiness.acceptable) {
+    throw new Error(`Proposal is not ready for acceptance: ${readiness.issues.join(' ')}`);
+  }
+
+  if (packet.contractorChargeCents !== null) {
+    assertWholeCents(packet.contractorChargeCents, 'Contractor charge total');
+  }
+
+  const letterhead = resolveLetterhead(input);
+  const projectName = input.projectName?.trim() || packet.siteLabel.trim() || packet.customerName.trim() || 'Proposal';
+  const date = formatProposalDate(input.date);
+  const preliminary = readiness.preliminary;
+  const footerLeft = preliminary ? 'PRELIMINARY ESTIMATE' : 'Customer packet';
+
+  const overview = packet.overview?.trim() || null;
+  const specifications = buildSpecifications(packet, preliminary);
+  const schedule = buildSchedule(packet);
+  const allowances = buildAllowances(packet.allowances);
+  const exclusions = buildAmountRows(packet.exclusions, 'Exclusion');
+  const customerFurnishedRows = (packet.customerFurnished ?? []).map((row) => row.text.trim()).filter(Boolean);
+  const customerFurnished = customerFurnishedRows.length
+    ? { intro: CUSTOMER_FURNISHED_INTRO, rows: customerFurnishedRows }
+    : null;
+  const ownerSupplied = buildAmountRows(packet.ownerPaid, 'Owner-supplied item');
+  const ownerObligations = packet.ownerObligations.map((row) => row.text.trim()).filter(Boolean);
+  const plans = packet.plans.map((plan) => plan.name.trim()).filter(Boolean);
+
+  const model: ProposalPaperModel = {
+    projectName,
+    date,
+    preliminary,
+    footerLeft,
+    overview,
+    specifications,
+    total: {
+      heading: preliminary ? 'PRELIMINARY TOTAL \u2014 NOT A FINAL CONTRACT PRICE' : 'CONTRACT TOTAL',
+      label: preliminary ? 'Priced items only' : 'Base estimate',
+      amount: packet.contractorChargeCents === null ? 'Price pending' : formatMoney(packet.contractorChargeCents),
+      contractorChargeCents: packet.contractorChargeCents,
+      taxNote: taxNoteFor(packet),
+    },
+    schedule,
+    allowances,
+    exclusions,
+    customerFurnished,
+    ownerSupplied,
+    ownerObligations,
+    plans,
+  };
+
+  const title = preliminary ? 'Preliminary proposal' : 'Proposal';
+  return {
+    layout: proposalPaperLayout,
+    page: { size: 'letter', direction: 'upright' },
+    letterhead,
+    title,
+    subject: projectName,
+    shortName: footerLeft,
+    preliminary,
+    model,
+  };
+}
+
+function measureText(value: string, size: number, face: 'plain' | 'bold' = 'plain'): number {
+  const table = helveticaAscii[face];
+  let units = 0;
+  for (const char of value) {
+    const extra = winAnsiExtraWidths[char];
+    if (extra !== undefined) {
+      units += extra;
+      continue;
+    }
+    const base = char.normalize('NFD')[0]!;
+    units += table[base.charCodeAt(0) - 32] ?? 1000;
+  }
+  return units * size / 1000;
+}
+
+function fitSize(value: string, maxWidth: number, size: number, face: 'plain' | 'bold' = 'plain'): number {
+  const width = measureText(value, size, face);
+  return width <= maxWidth || width === 0 ? size : size * (maxWidth / width);
+}
+
+function wrapLines(value: string, maxWidth: number, size: number, face: 'plain' | 'bold' = 'plain'): string[] {
+  const lines: string[] = [];
+  const spaceWidth = measureText(' ', size, face);
+  for (const rawLine of value.split(/\r?\n/)) {
+    let current = '';
+    let currentWidth = 0;
+    let gap = 0;
+    for (const token of rawLine.split(/([^\S\r\n]+)/).filter(Boolean)) {
+      if (token.trim() === '') {
+        if (current) gap = spaceWidth;
+        continue;
+      }
+      const tokenWidth = measureText(token, size, face);
+      if (tokenWidth <= maxWidth) {
+        if (current && currentWidth + gap + tokenWidth > maxWidth) {
+          lines.push(current);
+          current = token;
+          currentWidth = tokenWidth;
+          gap = 0;
+        } else {
+          current += (gap ? ' ' : '') + token;
+          currentWidth += gap + tokenWidth;
+          gap = 0;
+        }
+      } else {
+        if (current) {
+          lines.push(current);
+          current = '';
+          currentWidth = 0;
+          gap = 0;
+        }
+        let piece = '';
+        for (const char of token) {
+          if (piece && measureText(piece + char, size, face) > maxWidth) {
+            lines.push(piece);
+            piece = '';
+          }
+          piece += char;
+        }
+        if (piece) {
+          current = piece;
+          currentWidth = measureText(piece, size, face);
+        }
+      }
+    }
+    lines.push(current);
+  }
+  return lines;
+}
+
+function textCmd(
+  value: string,
+  x: number,
+  y: number,
+  size: number,
+  face: 'plain' | 'bold' = 'plain',
+  ink: 'dark' | 'muted' = 'dark',
+  right = false,
+): Extract<PaperCommand, { kind: 'text' }> {
+  return { kind: 'text', value, x, y, size, face, ink, right, angle: 0 };
+}
+
+function buildHeader(paper: ProposalPaperDocument): { commands: PaperCommand[]; startY: number } {
+  const { name, address, phone, email, website, logo } = paper.letterhead;
+  const { projectName, date } = paper.model;
+  const leftMaxWidth = span * 0.56;
+  const rightMaxWidth = span * 0.42;
+  const commands: PaperCommand[] = [];
+
+  let leftY = 24;
+  if (logo) {
+    const scale = Math.min(150 / logo.width, 34 / logo.height);
+    const w = logo.width * scale;
+    const h = logo.height * scale;
+    commands.push({ kind: 'logo', logo, x: margin, y: leftY, width: w, height: h });
+    leftY += h + 10;
+  } else if (name.trim()) {
+    const nameLines = wrapLines(name.trim(), leftMaxWidth, 14, 'bold');
+    for (const [index, line] of nameLines.entries()) {
+      commands.push(textCmd(line, margin, 38 + index * 16, 14, 'bold', 'dark'));
+    }
+    leftY = 38 + (nameLines.length - 1) * 16 + 14;
+  } else {
+    leftY = 58;
+  }
+
+  const addressText = address.trim().replace(/\r?\n\s*/g, ', ');
+  if (addressText) {
+    const addrLines = wrapLines(addressText, leftMaxWidth, 9, 'plain');
+    for (const line of addrLines) {
+      commands.push(textCmd(line, margin, leftY, 9, 'plain', 'muted'));
+      leftY += 12;
+    }
+  }
+  const contact = [phone.trim(), website?.trim() ?? '', email.trim()].filter(Boolean).join(' \u00b7 ');
+  if (contact) {
+    commands.push(textCmd(contact, margin, leftY, fitSize(contact, leftMaxWidth, 9, 'plain'), 'plain', 'muted'));
+    leftY += 12;
+  }
+
+  // Right header: PROJECT eyebrow, bold project name, medium date (matching approved proposal.pdf).
+  commands.push(textCmd('PROJECT', rightEdge, 33, 8, 'bold', 'muted', true));
+  const projectLines = wrapLines(projectName, rightMaxWidth, 12, 'bold');
+  let rightY = 49;
+  for (const [index, line] of projectLines.entries()) {
+    commands.push(textCmd(line, rightEdge, rightY + index * 14, fitSize(line, rightMaxWidth, 12, 'bold'), 'bold', 'dark', true));
+  }
+  rightY += (projectLines.length - 1) * 14;
+  if (date) {
+    rightY += 14;
+    commands.push(textCmd(date, rightEdge, rightY, fitSize(date, rightMaxWidth, 9, 'plain'), 'plain', 'muted', true));
+  }
+
+  const ruleY = Math.max(95, leftY + 3, rightY + 12);
+  commands.push({ kind: 'rule', x: margin, y: ruleY, width: span, ink: 'rule', weight: 0.6 });
+  return { commands, startY: ruleY + 12 };
+}
+
+/**
+ * Lay out the Condensed proposal into fixed US Letter pages (`PaperCommand[][]`), matching the
+ * approved Condensed page order, typography, keep-with-heading rules, and continuation headers.
+ */
+export function frameProposalPaper(paper: ProposalPaperDocument): {
+  width: number;
+  height: number;
+  pages: PaperCommand[][];
+} {
+  const header = buildHeader(paper);
+  const pages: PaperCommand[][] = [];
+  let commands: PaperCommand[] = [];
+  let y = header.startY;
+  let activeSectionHeading: string | null = null;
+  let activeContinuationDrawer: (() => void) | null = null;
+
+  function startPage(continuation: boolean) {
+    commands = [...header.commands];
+    pages.push(commands);
+    y = header.startY;
+    if (continuation && activeSectionHeading) {
+      drawSectionHeading(activeSectionHeading, false);
+      if (activeContinuationDrawer) activeContinuationDrawer();
+    }
+  }
+
+  function ensureSpace(needed: number): boolean {
+    if (y > header.startY && y + needed > contentEnd) {
+      startPage(true);
+      return true;
+    }
+    return false;
+  }
+
+  function drawSectionHeading(title: string, addTopGap: boolean) {
+    if (addTopGap && y > header.startY) y += 12;
+    commands.push(textCmd(title, leftX, y + 12, fitSize(title, span - 10, 12, 'bold'), 'bold', 'dark'));
+    y += 22;
+  }
+
+  function beginSection(title: string, minFirstUnitHeight: number) {
+    activeSectionHeading = null;
+    activeContinuationDrawer = null;
+    const topGap = y > header.startY ? 12 : 0;
+    ensureSpace(topGap + 22 + minFirstUnitHeight);
+    drawSectionHeading(title, true);
+    activeSectionHeading = title;
+  }
+
+  function drawBand(leftText: string, rightText = '') {
+    commands.push({ kind: 'fill', x: margin, y, width: span, height: bandHeight, ink: 'band' });
+    const rightWidth = rightText ? Math.min(180, measureText(rightText, 10, 'bold') + 8) : 0;
+    const leftWidth = span - 10 - rightWidth;
+    commands.push(textCmd(leftText, leftX, y + 12.5, fitSize(leftText, leftWidth, 10, 'bold'), 'bold', 'dark'));
+    if (rightText) {
+      commands.push(textCmd(rightText, rightTextX, y + 12.5, fitSize(rightText, 180, 10, 'bold'), 'bold', 'dark', true));
+    }
+    y += bandHeight + 4;
+  }
+
+  function drawWrappedParagraph(text: string, x: number, maxWidth: number, size = 10, face: 'plain' | 'bold' = 'plain') {
+    const paragraphs = text.split(/\r?\n\s*\r?\n/).filter((part) => part.trim().length > 0);
+    for (const [pIndex, paragraph] of paragraphs.entries()) {
+      if (pIndex > 0 && y > header.startY) y += 6;
+      const lines = wrapLines(paragraph.trim(), maxWidth, size, face);
+      for (const line of lines) {
+        ensureSpace(bodyLeading);
+        commands.push(textCmd(line, x, y + 10, size, face, 'dark'));
+        y += bodyLeading;
+      }
+    }
+    y += 6;
+  }
+
+  startPage(false);
+  const { model } = paper;
+
+  // 1. OVERVIEW
+  if (model.overview) {
+    const firstLines = wrapLines(model.overview, span - 10, 10, 'plain');
+    beginSection('OVERVIEW', Math.min(2, firstLines.length) * bodyLeading);
+    drawWrappedParagraph(model.overview, leftX, span - 10);
+  }
+
+  // 2. SPECIFICATIONS
+  if (model.specifications) {
+    const { preliminaryBand, notes, categories } = model.specifications;
+    const minSpecStart =
+      (preliminaryBand ? bandHeight + 4 : 0) +
+      (notes.length ? bodyLeading + 4 : categories.length ? bandHeight + 4 + 20 : bodyLeading);
+    beginSection('SPECIFICATIONS', minSpecStart);
+    if (preliminaryBand) {
+      drawBand(preliminaryBand);
+    }
+    for (const note of notes) {
+      const lines = wrapLines(`\u2022 ${note}`, span - 10, 10, 'plain');
+      ensureSpace(Math.min(2, lines.length) * bodyLeading + 4);
+      for (const line of lines) {
+        ensureSpace(bodyLeading);
+        commands.push(textCmd(line, leftX, y + 10, 10, 'plain', 'dark'));
+        y += bodyLeading;
+      }
+      y += 4;
+    }
+
+    const amountReserved = 96;
+    const itemNameWidth = rightTextX - itemNameX - amountReserved;
+    const specBodyWidth = rightTextX - itemNameX;
+
+    for (const category of categories) {
+      const firstItem = category.items[0];
+      const firstItemHeadingLines = firstItem ? wrapLines(firstItem.name, itemNameWidth, 10, 'bold') : [];
+      const firstItemSpecLines = firstItem?.specification ? wrapLines(firstItem.specification, specBodyWidth, 10, 'plain') : [];
+      const firstItemMinHeight = firstItem
+        ? firstItemHeadingLines.length * bodyLeading + 4 + Math.min(2, firstItemSpecLines.length) * bodyLeading
+        : 0;
+      ensureSpace(bandHeight + 4 + firstItemMinHeight);
+      drawBand(category.heading, category.subtotal);
+
+      for (const item of category.items) {
+        const headingLines = wrapLines(item.name, itemNameWidth, 10, 'bold');
+        const specLines = item.specification ? wrapLines(item.specification, specBodyWidth, 10, 'plain') : [];
+        // Keep the item heading together with its first specification lines (never orphan heading).
+        const keepSpecLines = Math.min(specLines.length, 2);
+        const minItemHeight =
+          headingLines.length * bodyLeading +
+          (specLines.length ? 4 + keepSpecLines * bodyLeading : 0) +
+          6;
+        ensureSpace(minItemHeight);
+
+        if (item.code) {
+          commands.push(textCmd(item.code, leftX, y + 10, fitSize(item.code, itemNameX - leftX - 6, 10, 'bold'), 'bold', 'dark'));
+        }
+        for (const [lineIndex, line] of headingLines.entries()) {
+          commands.push(textCmd(line, itemNameX, y + 10 + lineIndex * bodyLeading, 10, 'bold', 'dark'));
+        }
+        commands.push(textCmd(item.amount, rightTextX, y + 10, fitSize(item.amount, amountReserved - 4, 10, 'plain'), 'plain', 'dark', true));
+        y += headingLines.length * bodyLeading + 4;
+
+        if (specLines.length) {
+          for (const line of specLines) {
+            ensureSpace(bodyLeading);
+            commands.push(textCmd(line, itemNameX, y + 10, 10, 'plain', 'dark'));
+            y += bodyLeading;
+          }
+          y += 4;
+        } else {
+          y += 2;
+        }
+      }
+    }
+  }
+
+  // 3. CONTRACT TOTAL / PRELIMINARY TOTAL
+  {
+    const taxLines = wrapLines(model.total.taxNote, span - 10, 10, 'plain');
+    const totalBlockHeight = bandHeight + 4 + taxLines.length * bodyLeading + 6;
+    beginSection(model.total.heading, totalBlockHeight);
+    drawBand(model.total.label, model.total.amount);
+    for (const line of taxLines) {
+      commands.push(textCmd(line, leftX, y + 10, 10, 'plain', 'dark'));
+      y += bodyLeading;
+    }
+    y += 6;
+  }
+
+  // 4. SCHEDULE (dated takes precedence over template; repeats column headers on continuation pages)
+  if (model.schedule) {
+    if (model.schedule.kind === 'dated') {
+      const drawDatedColumns = () => {
+        commands.push(
+          { kind: 'fill', x: margin, y, width: span, height: bandHeight, ink: 'band' },
+          textCmd('Status', leftX, y + 12.5, 10, 'bold', 'dark'),
+          textCmd('Task', scheduleTaskX, y + 12.5, 10, 'bold', 'dark'),
+          textCmd('Start', scheduleStartX, y + 12.5, 10, 'bold', 'dark'),
+          textCmd('Finish', scheduleFinishX, y + 12.5, 10, 'bold', 'dark'),
+        );
+        y += bandHeight + 3;
+      };
+      // Keep SCHEDULE heading + column header + first phase band + first task together
+      beginSection('SCHEDULE', bandHeight + 3 + bandHeight + 4 + bodyLeading + 6);
+      drawDatedColumns();
+      activeContinuationDrawer = drawDatedColumns;
+
+      const taskMaxWidth = scheduleStartX - scheduleTaskX - 8;
+      const disclaimerLines = wrapLines(model.schedule.disclaimer, span - 10, 10, 'plain');
+      const disclaimerHeight = disclaimerLines.length * bodyLeading + 6;
+      for (const [phaseIndex, phase] of model.schedule.phases.entries()) {
+        const isLastPhase = phaseIndex === model.schedule.phases.length - 1;
+        const firstTask = phase.tasks[0];
+        const firstTaskLines = firstTask ? wrapLines(firstTask.name, taskMaxWidth, 10, 'plain') : [];
+        const firstNeedsDisclaimer = isLastPhase && phase.tasks.length === 1 ? disclaimerHeight : 0;
+        ensureSpace(bandHeight + 4 + Math.max(1, firstTaskLines.length) * bodyLeading + 6 + firstNeedsDisclaimer);
+        drawBand(phase.name, phase.dateRange);
+
+        for (const [taskIndex, task] of phase.tasks.entries()) {
+          const isFinalTask = isLastPhase && taskIndex === phase.tasks.length - 1;
+          const taskLines = wrapLines(task.name, taskMaxWidth, 10, 'plain');
+          const rowHeight = Math.max(1, taskLines.length) * bodyLeading + 6;
+          ensureSpace(rowHeight + (isFinalTask ? disclaimerHeight : 0));
+          const statusFace = task.status === 'done' ? 'bold' : 'plain';
+          const statusInk = task.status === 'done' ? 'dark' : 'muted';
+          commands.push(
+            textCmd(task.statusLabel, leftX, y + 10, fitSize(task.statusLabel, scheduleTaskX - leftX - 4, 10, statusFace), statusFace, statusInk),
+            textCmd(task.start, scheduleStartX, y + 10, fitSize(task.start, scheduleFinishX - scheduleStartX - 6, 10, 'plain'), 'plain', 'dark'),
+            textCmd(task.finish, scheduleFinishX, y + 10, fitSize(task.finish, rightTextX - scheduleFinishX, 10, 'plain'), 'plain', 'dark'),
+          );
+          for (const [lineIndex, line] of taskLines.entries()) {
+            commands.push(textCmd(line, scheduleTaskX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
+          }
+          y += rowHeight;
+        }
+      }
+      activeContinuationDrawer = null;
+      ensureSpace(disclaimerHeight);
+      for (const line of disclaimerLines) {
+        commands.push(textCmd(line, leftX, y + 10, 10, 'plain', 'dark'));
+        y += bodyLeading;
+      }
+      y += 6;
+    } else {
+      const drawTemplateColumns = () => {
+        commands.push(
+          { kind: 'fill', x: margin, y, width: span, height: bandHeight, ink: 'band' },
+          textCmd('Task', leftX, y + 12.5, 10, 'bold', 'dark'),
+          textCmd('Duration', templateDurationRightX, y + 12.5, 10, 'bold', 'dark', true),
+          textCmd('Starts after', templateAfterX, y + 12.5, 10, 'bold', 'dark'),
+        );
+        y += bandHeight + 3;
+      };
+      beginSection('SCHEDULE', bandHeight + 3 + bandHeight + 4 + bodyLeading + 6);
+      drawTemplateColumns();
+      activeContinuationDrawer = drawTemplateColumns;
+
+      const taskMaxWidth = templateDurationRightX - leftX - 68;
+      const afterMaxWidth = rightTextX - templateAfterX;
+      for (const phase of model.schedule.phases) {
+        const firstTask = phase.tasks[0];
+        const firstLines = firstTask
+          ? Math.max(
+              wrapLines(firstTask.name, taskMaxWidth, 10, 'plain').length,
+              wrapLines(firstTask.startsAfter, afterMaxWidth, 10, 'plain').length,
+            )
+          : 1;
+        ensureSpace(bandHeight + 4 + firstLines * bodyLeading + 6);
+        drawBand(phase.name);
+
+        for (const task of phase.tasks) {
+          const taskLines = wrapLines(task.name, taskMaxWidth, 10, 'plain');
+          const afterLines = wrapLines(task.startsAfter, afterMaxWidth, 10, 'plain');
+          const rowHeight = Math.max(taskLines.length, afterLines.length) * bodyLeading + 6;
+          ensureSpace(rowHeight);
+          for (const [lineIndex, line] of taskLines.entries()) {
+            commands.push(textCmd(line, leftX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
+          }
+          commands.push(textCmd(task.duration, templateDurationRightX, y + 10, 10, 'plain', 'dark', true));
+          for (const [lineIndex, line] of afterLines.entries()) {
+            commands.push(textCmd(line, templateAfterX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
+          }
+          y += rowHeight;
+        }
+      }
+      activeContinuationDrawer = null;
+      y += 4;
+    }
+  }
+
+  // 5. ALLOWANCES
+  if (model.allowances) {
+    const amountReserved = 96;
+    const nameWidth = rightTextX - itemNameX - amountReserved;
+    const firstAllowanceLines = wrapLines(model.allowances.rows[0]!.name, nameWidth, 10, 'plain');
+    beginSection('ALLOWANCES', firstAllowanceLines.length * bodyLeading + 6);
+    for (const row of model.allowances.rows) {
+      const nameLines = wrapLines(row.name, nameWidth, 10, 'plain');
+      const rowHeight = nameLines.length * bodyLeading + 6;
+      ensureSpace(rowHeight);
+      if (row.code) {
+        commands.push(textCmd(row.code, leftX, y + 10, fitSize(row.code, itemNameX - leftX - 6, 10, 'bold'), 'bold', 'dark'));
+      }
+      for (const [lineIndex, line] of nameLines.entries()) {
+        commands.push(textCmd(line, itemNameX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
+      }
+      commands.push(textCmd(row.amount, rightTextX, y + 10, fitSize(row.amount, amountReserved - 4, 10, 'plain'), 'plain', 'dark', true));
+      y += rowHeight;
+    }
+    const noteLines = wrapLines(model.allowances.note, span - 10, 10, 'plain');
+    ensureSpace(noteLines.length * bodyLeading + 6);
+    for (const line of noteLines) {
+      commands.push(textCmd(line, leftX, y + 10, 10, 'plain', 'dark'));
+      y += bodyLeading;
+    }
+    y += 6;
+  }
+
+  // 6. EXCLUSIONS
+  if (model.exclusions.length > 0) {
+    beginSection('EXCLUSIONS', bodyLeading + 6);
+    for (const row of model.exclusions) {
+      const amountReserved = row.amount !== null ? Math.max(82, measureText(row.amount, 10, 'plain') + 12) : 0;
+      const lines = wrapLines(`\u2022 ${row.text}`, span - 10 - amountReserved, 10, 'plain');
+      const rowHeight = lines.length * bodyLeading + 6;
+      ensureSpace(rowHeight);
+      for (const [lineIndex, line] of lines.entries()) {
+        commands.push(textCmd(line, leftX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
+      }
+      if (row.amount !== null) {
+        commands.push(textCmd(row.amount, rightTextX, y + 10, fitSize(row.amount, amountReserved - 4, 10, 'plain'), 'plain', 'dark', true));
+      }
+      y += rowHeight;
+    }
+  }
+
+  // 7. Customer to furnish
+  if (model.customerFurnished) {
+    const introLines = wrapLines(model.customerFurnished.intro, span - 10, 10, 'plain');
+    const firstRowLines = wrapLines(model.customerFurnished.rows[0]!, span - 10, 10, 'plain');
+    beginSection('Customer to furnish', introLines.length * bodyLeading + 6 + firstRowLines.length * bodyLeading + 6);
+    for (const line of introLines) {
+      ensureSpace(bodyLeading);
+      commands.push(textCmd(line, leftX, y + 10, 10, 'plain', 'dark'));
+      y += bodyLeading;
+    }
+    y += 6;
+    for (const text of model.customerFurnished.rows) {
+      const lines = wrapLines(text, span - 10, 10, 'plain');
+      const rowHeight = lines.length * bodyLeading + 6;
+      ensureSpace(rowHeight);
+      for (const [lineIndex, line] of lines.entries()) {
+        commands.push(textCmd(line, leftX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
+      }
+      y += rowHeight;
+    }
+  }
+
+  // 8. Owner-supplied (not in contract)
+  if (model.ownerSupplied.length > 0) {
+    beginSection('Owner-supplied (not in contract)', bodyLeading + 6);
+    for (const row of model.ownerSupplied) {
+      const amountReserved = row.amount !== null ? Math.max(82, measureText(row.amount, 10, 'plain') + 12) : 0;
+      const lines = wrapLines(row.text, span - 10 - amountReserved, 10, 'plain');
+      const rowHeight = lines.length * bodyLeading + 6;
+      ensureSpace(rowHeight);
+      for (const [lineIndex, line] of lines.entries()) {
+        commands.push(textCmd(line, leftX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
+      }
+      if (row.amount !== null) {
+        commands.push(textCmd(row.amount, rightTextX, y + 10, fitSize(row.amount, amountReserved - 4, 10, 'plain'), 'plain', 'dark', true));
+      }
+      y += rowHeight;
+    }
+  }
+
+  // 9. Owner obligations
+  if (model.ownerObligations.length > 0) {
+    beginSection('Owner obligations', bodyLeading + 6);
+    for (const text of model.ownerObligations) {
+      const lines = wrapLines(`\u2022 ${text}`, span - 10, 10, 'plain');
+      const rowHeight = lines.length * bodyLeading + 6;
+      ensureSpace(rowHeight);
+      for (const [lineIndex, line] of lines.entries()) {
+        commands.push(textCmd(line, leftX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
+      }
+      y += rowHeight;
+    }
+  }
+
+  // 10. Plans
+  if (model.plans.length > 0) {
+    beginSection('Plans', bodyLeading + 6);
+    for (const name of model.plans) {
+      const lines = wrapLines(`\u2022 ${name}`, span - 10, 10, 'plain');
+      const rowHeight = lines.length * bodyLeading + 6;
+      ensureSpace(rowHeight);
+      for (const [lineIndex, line] of lines.entries()) {
+        commands.push(textCmd(line, leftX, y + 10 + lineIndex * bodyLeading, 10, 'plain', 'dark'));
+      }
+      y += rowHeight;
+    }
+  }
+
+  // Footers on every page
+  for (const [index, pageCommands] of pages.entries()) {
+    pageCommands.push(
+      { kind: 'rule', x: margin, y: footerRuleY, width: span, ink: 'rule', weight: 0.6 },
+      textCmd(model.footerLeft, margin, footerTextY, 9, 'plain', 'muted'),
+      textCmd(`Page ${index + 1} of ${pages.length}`, rightEdge, footerTextY, 9, 'plain', 'muted', true),
+    );
+  }
+
+  return { width: pageWidth, height: pageHeight, pages };
+}
+
+/** Render the Condensed proposal PDF through the shared renderPaperFrame / pdfWriter kit. */
+export function renderProposalPaper(
+  Engine: typeof jsPDF,
+  paper: ProposalPaperDocument,
+  identity: PaperIdentity,
+  font: Uint8Array,
+): Uint8Array {
+  return renderPaperFrame(Engine, frameProposalPaper(paper), identity, font, paper.letterhead.logo);
+}
+
+/** Deterministic PDF identity derived from the immutable proposal document content. */
+export function proposalPaperIdentity(paper: ProposalPaperDocument): PaperIdentity {
+  return {
+    creationDate: '2000-01-01T00:00:00Z',
+    id: sha256Hex(JSON.stringify(paper)).slice(0, 32).toUpperCase(),
+  };
+}
+
+export function proposalPaperFileName(jobId: string, preliminary = false): string {
+  const safe = jobId.trim().replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'job';
+  return preliminary ? `proposal-${safe}-preliminary.pdf` : `proposal-${safe}.pdf`;
+}
