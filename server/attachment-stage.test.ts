@@ -1,0 +1,519 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import fs, {
+  appendFileSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync,
+  symlinkSync, unlinkSync, writeFileSync,
+} from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import type { Actor, JobDocument } from '../src/jobs/revision.ts';
+import { recoverAttachmentStages } from './attachment-stage.ts';
+import { backupManifest } from './backup.ts';
+import { createJobStore } from './job-store.ts';
+import { OperationFailure, runOperation, storeDocument, type OperationAnswer } from './operations.ts';
+
+const agent: Actor = { kind: 'agent', label: 'Synthetic agent' };
+const at = '2026-12-02T12:00:00.000Z';
+const jobA = 'SYN-CUSTODY-A';
+const jobB = 'SYN-CUSTODY-B';
+const caseless = process.platform === 'win32' || process.platform === 'darwin';
+const stageName = /^\.staging-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+const sharing = (message: string, code = 'EPERM') => Object.assign(new Error(message), { code });
+
+function ok(answer: OperationAnswer) {
+  if (!answer.ok) assert.fail(`${answer.operation} refused: ${answer.error.code} ${answer.error.message}`);
+  return answer.result as Record<string, unknown>;
+}
+
+function refused(answer: OperationAnswer, code: string) {
+  assert.equal(answer.ok, false, `${answer.operation} should be refused with ${code}`);
+  if (!answer.ok) assert.equal(answer.error.code, code);
+}
+
+function custody(t: TestContext, jobs = [jobA, jobB]) {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-attachment-custody-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const store = createJobStore(directory);
+  const call = (name: string, input: Record<string, unknown>) => runOperation(store, name, input, agent, () => at);
+  for (const jobId of jobs) ok(call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: '100 Synthetic Street' }));
+  const folder = (jobId: string) => join(directory, 'documents', jobId);
+  return {
+    directory, store, call, folder,
+    attach: (jobId: string, documentId: string, bytes: Buffer, requestId: string, baseRevision = 1, name = 'plan.txt') => call('document.attach', {
+      jobId, baseRevision, requestId, documentId, name, mediaType: 'text/plain', bytesBase64: bytes.toString('base64'),
+    }),
+    upload: (jobId: string, documentId: string, bytes: Buffer, name = 'plan.txt') => storeDocument(store, jobId, {
+      id: documentId, name, mediaType: 'text/plain', byteLength: 0, sha256: '',
+    }, bytes),
+    intents: () => readdirSync(directory).filter((name) => name.startsWith('.staging-intent+')).sort(),
+    stages: (jobId: string) => (existsSync(folder(jobId)) ? readdirSync(folder(jobId)).filter((name) => stageName.test(name)) : []),
+    files: (jobId: string) => readdirSync(folder(jobId)).sort(),
+    jobs: () => readFileSync(join(directory, 'jobs.json')),
+    revision: (jobId: string) => store.readJob(jobId)!.revision,
+  };
+}
+
+/** Swap one fs export for the rest of the test or until released. */
+function intercept<K extends 'renameSync' | 'rmSync' | 'readFileSync'>(t: TestContext, name: K, replace: (original: typeof fs[K]) => typeof fs[K]) {
+  const original = fs[name];
+  const mocked = t.mock.method(fs, name, replace(original) as never);
+  syncBuiltinESMExports();
+  let active = true;
+  const release = () => {
+    if (!active) return;
+    active = false;
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  };
+  t.after(release);
+  return release;
+}
+
+/** Windows holds the stage: the byte rename and the stage's removal both fail until released. */
+function holdStage(t: TestContext, destination: string) {
+  let stage: string | undefined;
+  const publication = sharing('synthetic sharing violation on rename');
+  const releaseRename = intercept(t, 'renameSync', (rename) => ((from: fs.PathLike, to: fs.PathLike) => {
+    if (String(to) === destination) {
+      stage = String(from);
+      throw publication;
+    }
+    rename(from, to);
+  }) as typeof rename);
+  const releaseRemove = intercept(t, 'rmSync', (remove) => ((target: fs.PathLike, options?: fs.RmOptions) => {
+    if (stage && String(target) === stage) throw sharing('synthetic stage still open', 'EBUSY');
+    remove(target, options);
+  }) as typeof remove);
+  return {
+    publication,
+    stage: () => stage!,
+    release() {
+      releaseRename();
+      releaseRemove();
+    },
+  };
+}
+
+/** The metadata record's single rename fails. */
+function failRecord(t: TestContext, record: string) {
+  const failure = sharing('synthetic record rename locked', 'EBUSY');
+  const release = intercept(t, 'renameSync', (rename) => ((from: fs.PathLike, to: fs.PathLike) => {
+    if (String(to) === record) throw failure;
+    rename(from, to);
+  }) as typeof rename);
+  return { failure, release };
+}
+
+for (const route of ['app upload', 'document.attach'] as const) {
+  test(`${route}: an exhausted byte rename keeps its stage under custody, and recovery after unlock lets the same request save once`, (t) => {
+    const f = custody(t);
+    const bytes = Buffer.from('synthetic plan bytes\n');
+    const destination = join(f.folder(jobA), 'plan');
+    const jobsBefore = f.jobs();
+    const send = () => (route === 'app upload' ? f.upload(jobA, 'plan', bytes) : f.attach(jobA, 'plan', bytes, 'attach-plan'));
+    const held = holdStage(t, destination);
+
+    assert.throws(send, (error) => error === held.publication);
+    assert.deepEqual(readFileSync(held.stage()), bytes);
+    assert.equal(f.intents().length, 1);
+    assert.equal(existsSync(destination), false);
+    assert.equal(existsSync(`${destination}.json`), false);
+    assert.deepEqual(f.jobs(), jobsBefore);
+    // Still held: recovery verifies the stage but cannot remove it, and keeps its intent.
+    assert.deepEqual(recoverAttachmentStages(f.directory), { retired: 0, kept: 0, failed: 1 });
+    assert.equal(existsSync(held.stage()), true);
+    assert.equal(f.intents().length, 1);
+
+    held.release();
+    assert.deepEqual(recoverAttachmentStages(f.directory), { retired: 1, kept: 0, failed: 0 });
+    assert.equal(existsSync(held.stage()), false);
+    assert.deepEqual(f.intents(), []);
+
+    const saved = send();
+    if (route === 'document.attach') {
+      const result = ok(saved as OperationAnswer);
+      assert.equal(result.revision, 2);
+      const replay = ok(send() as OperationAnswer);
+      assert.deepEqual([replay.revision, replay.replayed], [2, true]);
+      assert.equal(f.revision(jobA), 2);
+    } else {
+      assert.equal((saved as JobDocument).sha256, digest(bytes));
+      assert.deepEqual(send(), saved);
+      assert.deepEqual(f.jobs(), jobsBefore);
+    }
+    assert.deepEqual(f.files(jobA), ['plan', 'plan.json']);
+    assert.deepEqual(f.intents(), []);
+  });
+
+  test(`${route}: the original inspection error stands when its stage cannot be removed`, (t) => {
+    const f = custody(t);
+    const bytes = Buffer.from('synthetic inspected bytes\n');
+    const record = join(f.folder(jobA), 'plan.json');
+    const inspection = sharing('synthetic record read failed', 'EIO');
+    let failRead = true;
+    const releaseRead = intercept(t, 'readFileSync', (read) => ((path: fs.PathOrFileDescriptor, options?: unknown) => {
+      if (failRead && path === record) throw inspection;
+      return read(path, options as never);
+    }) as typeof read);
+    const releaseRemove = intercept(t, 'rmSync', (remove) => ((target: fs.PathLike, options?: fs.RmOptions) => {
+      if (stageName.test(basename(String(target)))) throw sharing('synthetic stage still open', 'EBUSY');
+      remove(target, options);
+    }) as typeof remove);
+    const send = () => (route === 'app upload' ? f.upload(jobA, 'plan', bytes) : f.attach(jobA, 'plan', bytes, 'attach-plan'));
+
+    assert.throws(send, (error) => error === inspection);
+    assert.equal(f.stages(jobA).length, 1);
+    assert.equal(f.intents().length, 1);
+    assert.equal(f.revision(jobA), 1);
+
+    failRead = false;
+    releaseRead();
+    releaseRemove();
+    assert.deepEqual(recoverAttachmentStages(f.directory), { retired: 1, kept: 0, failed: 0 });
+    send();
+    assert.deepEqual(f.files(jobA), ['plan', 'plan.json']);
+    assert.equal(f.revision(jobA), route === 'app upload' ? 1 : 2);
+  });
+}
+
+test('a torn or unreadable intent for another destination does not stop exact repeats in the same job or another job', (t) => {
+  const f = custody(t);
+  const plan = Buffer.from('synthetic saved plan\n');
+  assert.equal(ok(f.attach(jobA, 'plan', plan, 'attach-plan')).revision, 2);
+  const uploadedB = f.upload(jobB, 'plan', plan);
+
+  // An interrupted upload of another document in each job leaves its stage under an intent.
+  for (const jobId of [jobA, jobB]) {
+    const held = holdStage(t, join(f.folder(jobId), 'other'));
+    assert.throws(() => f.upload(jobId, 'other', Buffer.from(`synthetic other bytes for ${jobId}\n`)), (error) => error === held.publication);
+    held.release();
+  }
+  const [first, second] = f.intents();
+  assert.ok(first && second);
+  // Tear one intent, and deny reading the other.
+  const torn = join(f.directory, first);
+  writeFileSync(torn, readFileSync(torn).subarray(0, 40));
+  const denied = join(f.directory, second);
+  let deniedReads = 0;
+  intercept(t, 'readFileSync', (read) => ((path: fs.PathOrFileDescriptor, options?: unknown) => {
+    if (path === denied) {
+      deniedReads += 1;
+      throw sharing('synthetic intent read denied', 'EACCES');
+    }
+    return read(path, options as never);
+  }) as typeof read);
+  const jobsBefore = f.jobs();
+  const savedA = readFileSync(join(f.folder(jobA), 'plan.json'));
+
+  // Exact app repeats in both jobs, the catalog's replay, and a new attachment in the same job.
+  assert.deepEqual(f.upload(jobA, 'plan', plan), f.store.readDocument(jobA, 'plan')!.document);
+  assert.deepEqual(f.upload(jobB, 'plan', plan), uploadedB);
+  const replay = ok(f.attach(jobA, 'plan', plan, 'attach-plan'));
+  assert.deepEqual([replay.revision, replay.replayed], [2, true]);
+  assert.deepEqual(f.jobs(), jobsBefore);
+  assert.equal(ok(f.attach(jobA, 'plan-2', Buffer.from('synthetic second plan\n'), 'attach-plan-2', 2)).revision, 3);
+  assert.equal(deniedReads, 0, 'an unrelated intent is never read');
+  assert.deepEqual(readFileSync(join(f.folder(jobA), 'plan.json')), savedA);
+
+  // Recovery keeps the torn intent and counts the unreadable one; both stages stay.
+  assert.deepEqual(recoverAttachmentStages(f.directory), { retired: 0, kept: 1, failed: 1 });
+  assert.deepEqual(f.intents(), [first, second]);
+  assert.equal(f.stages(jobA).length + f.stages(jobB).length, 2);
+});
+
+test('an intent holding the record path refuses the other document, and keeps saved bytes and revisions', (t) => {
+  const f = custody(t);
+  const folder = f.folder(jobA);
+  const plan = Buffer.from('synthetic plan bytes\n');
+  const planRecord: JobDocument = { id: 'plan', name: 'plan.txt', mediaType: 'text/plain', byteLength: plan.length, sha256: digest(plan) };
+  // The other document's bytes are exactly the record this document would have written.
+  const competing = Buffer.from(`${JSON.stringify(planRecord)}\n`);
+
+  const first = failRecord(t, join(folder, 'plan.json'));
+  assert.throws(() => f.attach(jobA, 'plan', plan, 'attach-plan'), (error) => error === first.failure);
+  first.release();
+  const second = failRecord(t, join(folder, 'plan.json.json'));
+  assert.throws(() => f.attach(jobA, 'plan.json', competing, 'attach-plan-json', 1, 'plan-record.txt'), (error) => error === second.failure);
+  second.release();
+  assert.deepEqual(readFileSync(join(folder, 'plan.json')), competing);
+  // Recovery does not take those bytes as `plan`'s record either: both intents stay, and only the record temps go.
+  assert.deepEqual(recoverAttachmentStages(f.directory), { retired: 0, kept: 2, failed: 0 });
+  assert.deepEqual(f.files(jobA), ['plan', 'plan.json']);
+  const jobsBefore = f.jobs();
+  const filesBefore = f.files(jobA);
+  const intents = f.intents();
+  assert.equal(intents.length, 2);
+  const unchanged = () => {
+    assert.deepEqual(readFileSync(join(folder, 'plan')), plan);
+    assert.deepEqual(readFileSync(join(folder, 'plan.json')), competing);
+    assert.deepEqual(f.jobs(), jobsBefore);
+    assert.equal(f.revision(jobA), 1);
+    assert.deepEqual(f.files(jobA), filesBefore);
+    assert.deepEqual(f.intents(), intents);
+  };
+
+  // The other document's published bytes are never taken as this document's record.
+  refused(f.attach(jobA, 'plan', plan, 'attach-plan'), 'document_id_exists');
+  assert.throws(() => f.upload(jobA, 'plan', plan), (error) => error instanceof OperationFailure && error.code === 'document_id_exists');
+  unchanged();
+
+  // Which intent holds it: a torn one is refused, and one that cannot be read throws its own error.
+  const holder = intents.map((name) => join(f.directory, name)).find((path) => readFileSync(path, 'utf8').includes('"documentId":"plan.json"'))!;
+  const whole = readFileSync(holder);
+  writeFileSync(holder, whole.subarray(0, 50));
+  refused(f.attach(jobA, 'plan', plan, 'attach-plan'), 'document_id_exists');
+  writeFileSync(holder, whole);
+  const denied = sharing('synthetic intent read denied', 'EACCES');
+  const releaseRead = intercept(t, 'readFileSync', (read) => ((path: fs.PathOrFileDescriptor, options?: unknown) => {
+    if (path === holder) throw denied;
+    return read(path, options as never);
+  }) as typeof read);
+  assert.throws(() => f.attach(jobA, 'plan', plan, 'attach-plan'), (error) => error === denied);
+  releaseRead();
+  unchanged();
+
+  // The owner of those bytes finishes its own record with its same request.
+  assert.equal(ok(f.attach(jobA, 'plan.json', competing, 'attach-plan-json', 1, 'plan-record.txt')).revision, 2);
+  assert.equal(f.store.readDocument(jobA, 'plan.json')!.document.name, 'plan-record.txt');
+});
+
+test('a failed record rename keeps the bytes under their intent until the same request saves the record', (t) => {
+  const f = custody(t);
+  const folder = f.folder(jobA);
+  const plan = Buffer.from('synthetic plan bytes\n');
+  const blocked = failRecord(t, join(folder, 'plan.json'));
+  assert.throws(() => f.attach(jobA, 'plan', plan, 'attach-plan'), (error) => error === blocked.failure);
+  blocked.release();
+  const leftover = readdirSync(folder).filter((name) => name.startsWith('.meta-'));
+  assert.equal(leftover.length, 1);
+  assert.equal(f.intents().length, 1);
+
+  // Recovery removes the leftover record temp, which records exactly these bytes, and keeps the intent for the bytes.
+  assert.deepEqual(recoverAttachmentStages(f.directory), { retired: 0, kept: 1, failed: 0 });
+  assert.deepEqual(f.files(jobA), ['plan']);
+  assert.equal(f.intents().length, 1);
+
+  assert.equal(ok(f.attach(jobA, 'plan', plan, 'attach-plan')).revision, 2);
+  assert.deepEqual(recoverAttachmentStages(f.directory), { retired: 1, kept: 0, failed: 0 });
+  assert.deepEqual(f.intents(), []);
+  const replay = ok(f.attach(jobA, 'plan', plan, 'attach-plan'));
+  assert.deepEqual([replay.revision, replay.replayed], [2, true]);
+  assert.deepEqual(f.files(jobA), ['plan', 'plan.json']);
+  assert.deepEqual(f.store.readJob(jobA)!.history.map(({ revision }) => revision), [2]);
+});
+
+test('recovery keeps what it cannot verify and never removes saved files', (t) => {
+  const f = custody(t);
+  const folder = f.folder(jobA);
+  assert.equal(ok(f.attach(jobA, 'saved', Buffer.from('synthetic saved bytes\n'), 'attach-saved')).revision, 2);
+  // Leftovers an older version could leave: no intent names them.
+  const legacyStage = join(folder, '.staging-00000000-0000-4000-8000-000000000000');
+  const legacyRecord = join(folder, '.meta-00000000-0000-4000-8000-000000000001');
+  writeFileSync(legacyStage, 'synthetic legacy stage');
+  writeFileSync(legacyRecord, 'synthetic legacy record');
+  // A torn pending intent that never became visible.
+  const tornPending = join(f.directory, `.staging-pending+${'0'.repeat(32)}+00000000-0000-4000-8000-000000000002`);
+  writeFileSync(tornPending, '{"schema":"attachment-stage/v1","uu');
+
+  const changed = holdStage(t, join(folder, 'changed'));
+  assert.throws(() => f.upload(jobA, 'changed', Buffer.from('synthetic changed bytes\n')));
+  changed.release();
+  appendFileSync(changed.stage(), 'tampered');
+  const changedBytes = readFileSync(changed.stage());
+
+  const linked = holdStage(t, join(folder, 'linked'));
+  assert.throws(() => f.upload(jobA, 'linked', Buffer.from('synthetic linked bytes\n')));
+  linked.release();
+  const extraLink = join(f.directory, 'synthetic-extra-link');
+  linkSync(linked.stage(), extraLink);
+
+  const savedFiles = new Map(['saved', 'saved.json'].map((name) => [name, readFileSync(join(folder, name))]));
+  assert.deepEqual(recoverAttachmentStages(f.directory), { retired: 0, kept: 3, failed: 0 });
+  assert.deepEqual(readFileSync(changed.stage()), changedBytes);
+  assert.equal(existsSync(linked.stage()), true);
+  for (const path of [legacyStage, legacyRecord, tornPending]) assert.equal(existsSync(path), true);
+  for (const [name, bytes] of savedFiles) assert.deepEqual(readFileSync(join(folder, name)), bytes);
+
+  // With the extra link gone, that stage is again verifiably the one its intent recorded.
+  unlinkSync(extraLink);
+  assert.deepEqual(recoverAttachmentStages(f.directory), { retired: 1, kept: 2, failed: 0 });
+  assert.equal(existsSync(linked.stage()), false);
+  assert.equal(f.intents().length, 1);
+});
+
+test('an intent that cannot be renamed into place leaves nothing, or a whole pending intent that recovery can verify', (t) => {
+  const f = custody(t);
+  const plan = Buffer.from('synthetic plan bytes\n');
+  let blockIntent = true;
+  let removable = true;
+  const pendingFailure = sharing('synthetic intent rename locked');
+  intercept(t, 'renameSync', (rename) => ((from: fs.PathLike, to: fs.PathLike) => {
+    if (blockIntent && basename(String(from)).startsWith('.staging-pending+')) throw pendingFailure;
+    rename(from, to);
+  }) as typeof rename);
+  intercept(t, 'rmSync', (remove) => ((target: fs.PathLike, options?: fs.RmOptions) => {
+    if (!removable && stageName.test(basename(String(target)))) throw sharing('synthetic stage still open', 'EBUSY');
+    remove(target, options);
+  }) as typeof remove);
+
+  assert.throws(() => f.attach(jobA, 'plan', plan, 'attach-plan'), (error) => error === pendingFailure);
+  assert.deepEqual(readdirSync(f.folder(jobA)), []);
+  assert.deepEqual(readdirSync(f.directory).filter((name) => name.startsWith('.staging-')), []);
+
+  removable = false;
+  assert.throws(() => f.attach(jobA, 'plan', plan, 'attach-plan'), (error) => error === pendingFailure);
+  assert.equal(f.stages(jobA).length, 1);
+  assert.equal(readdirSync(f.directory).filter((name) => name.startsWith('.staging-pending+')).length, 1);
+  assert.equal(f.revision(jobA), 1);
+
+  blockIntent = false;
+  removable = true;
+  assert.deepEqual(recoverAttachmentStages(f.directory), { retired: 1, kept: 0, failed: 0 });
+  assert.deepEqual(readdirSync(f.folder(jobA)), []);
+  assert.deepEqual(readdirSync(f.directory).filter((name) => name.startsWith('.staging-')), []);
+  assert.equal(ok(f.attach(jobA, 'plan', plan, 'attach-plan')).revision, 2);
+});
+
+function link(target: string, path: string) {
+  symlinkSync(target, path, process.platform === 'win32' ? 'junction' : 'dir');
+}
+
+test('a linked attachment folder is refused before anything inside it is read, written or removed', (t) => {
+  const f = custody(t);
+  const outside = mkdtempSync(join(tmpdir(), 'projects-attachment-outside-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  const bytes = Buffer.from('synthetic linked bytes\n');
+
+  // The job's folder, then the documents folder, as a link elsewhere.
+  mkdirSync(join(f.directory, 'documents'));
+  link(outside, f.folder(jobA));
+  refused(f.attach(jobA, 'plan', bytes, 'attach-plan'), 'document_id_exists');
+  assert.throws(() => f.upload(jobA, 'plan', bytes), (error) => error instanceof OperationFailure && error.code === 'document_id_exists');
+  assert.deepEqual(readdirSync(outside), []);
+  unlinkSync(f.folder(jobA));
+  rmSync(join(f.directory, 'documents'), { recursive: true });
+  link(outside, join(f.directory, 'documents'));
+  refused(f.attach(jobB, 'plan', bytes, 'attach-plan'), 'document_id_exists');
+  assert.deepEqual(readdirSync(outside), []);
+  unlinkSync(join(f.directory, 'documents'));
+  assert.equal(f.revision(jobA), 1);
+
+  // A held stage whose folder is later moved and linked back is not read or removed through the link.
+  const held = holdStage(t, join(f.folder(jobA), 'plan'));
+  assert.throws(() => f.upload(jobA, 'plan', bytes), (error) => error === held.publication);
+  held.release();
+  const moved = join(outside, 'moved');
+  renameSync(f.folder(jobA), moved);
+  link(moved, f.folder(jobA));
+  assert.deepEqual(recoverAttachmentStages(f.directory), { retired: 0, kept: 0, failed: 1 });
+  assert.equal(existsSync(join(moved, basename(held.stage()))), true);
+  unlinkSync(f.folder(jobA));
+  renameSync(moved, f.folder(jobA));
+  assert.deepEqual(recoverAttachmentStages(f.directory), { retired: 1, kept: 0, failed: 0 });
+  assert.deepEqual(f.files(jobA), []);
+});
+
+test('document IDs that differ only by case share a slot where file names ignore case', (t) => {
+  const f = custody(t);
+  const folder = f.folder(jobA);
+  const bytes = Buffer.from('synthetic plan bytes\n');
+  const blocked = failRecord(t, join(folder, 'Plan.json'));
+  assert.throws(() => f.attach(jobA, 'Plan', bytes, 'attach-upper'), (error) => error === blocked.failure);
+  blocked.release();
+
+  if (caseless) {
+    // `plan` is the same file as `Plan` here, and an intent shows those bytes are `Plan`'s.
+    assert.throws(() => f.upload(jobA, 'plan', bytes), (error) => error instanceof OperationFailure && error.code === 'document_id_exists');
+    assert.equal(existsSync(join(folder, 'Plan.json')), false);
+  } else {
+    assert.equal(f.upload(jobA, 'plan', bytes).id, 'plan');
+  }
+  assert.equal(ok(f.attach(jobA, 'Plan', bytes, 'attach-upper')).revision, 2);
+  assert.equal(f.store.readDocument(jobA, 'Plan')!.document.id, 'Plan');
+});
+
+test('the published bytes keep the file identity their intent recorded for the stage', (t) => {
+  const f = custody(t);
+  const bytes = Buffer.from('synthetic identity bytes\n');
+  const staged = f.store.stageDocument(jobA, 'plan', bytes, digest(bytes));
+  const [name] = f.intents();
+  assert.ok(name);
+  const intent = JSON.parse(readFileSync(join(f.directory, name), 'utf8')) as { dev: string; ino: string };
+  const stage = lstatSync(join(f.folder(jobA), f.stages(jobA)[0]!), { bigint: true });
+  assert.deepEqual([String(stage.dev), String(stage.ino)], [intent.dev, intent.ino]);
+  try {
+    f.store.commitDocument(jobA, { id: 'plan', name: 'plan.txt', mediaType: 'text/plain', byteLength: 0, sha256: '' }, staged);
+  } finally {
+    staged.discard();
+  }
+  const published = lstatSync(join(f.folder(jobA), 'plan'), { bigint: true });
+  assert.deepEqual([String(published.dev), String(published.ino)], [intent.dev, intent.ino]);
+  assert.deepEqual(f.intents(), []);
+});
+
+test('a backup and its restore keep saved attachments and leave staging custody out', (t) => {
+  const f = custody(t);
+  const plan = Buffer.from('synthetic saved plan\n');
+  assert.equal(ok(f.attach(jobA, 'plan', plan, 'attach-plan')).revision, 2);
+  const held = holdStage(t, join(f.folder(jobA), 'other'));
+  assert.throws(() => f.upload(jobA, 'other', Buffer.from('synthetic held bytes\n')), (error) => error === held.publication);
+  held.release();
+  const [intent] = f.intents();
+  assert.ok(intent);
+
+  const manifest = backupManifest(f.directory, at);
+  const paths = manifest.entries.map((entry) => entry.path);
+  assert.ok(paths.includes(`documents/${jobA}/plan`) && paths.includes(`documents/${jobA}/plan.json`) && paths.includes('jobs.json'));
+  assert.ok(paths.every((path) => !basename(path).startsWith('.staging-')));
+  assert.deepEqual(manifest.leftOut.sort(), [intent, `documents/${jobA}/${basename(held.stage())}`].sort());
+
+  // Restore the listed entries into an empty folder, as a hand restore of the archive would.
+  const restored = mkdtempSync(join(tmpdir(), 'projects-attachment-restored-'));
+  t.after(() => rmSync(restored, { recursive: true, force: true }));
+  for (const entry of manifest.entries) {
+    const target = join(restored, ...entry.path.split('/'));
+    mkdirSync(dirname(target), { recursive: true });
+    cpSync(join(f.directory, ...entry.path.split('/')), target);
+    assert.equal(digest(readFileSync(target)), entry.sha256);
+  }
+  const store = createJobStore(restored);
+  const read = runOperation(store, 'document.read', { jobId: jobA, documentId: 'plan' }, agent);
+  assert.equal(Buffer.from(ok(read).bytesBase64 as string, 'base64').equals(plan), true);
+  assert.deepEqual(recoverAttachmentStages(restored), { retired: 0, kept: 0, failed: 0 });
+  const replay = ok(runOperation(store, 'document.attach', {
+    jobId: jobA, baseRevision: 1, requestId: 'attach-plan', documentId: 'plan', name: 'plan.txt', mediaType: 'text/plain', bytesBase64: plan.toString('base64'),
+  }, agent, () => at));
+  assert.deepEqual([replay.revision, replay.replayed], [2, true]);
+});
+
+test('saved attachments keep the format an older version reads, and an older install keeps working', (t) => {
+  const f = custody(t);
+  const plan = Buffer.from('synthetic plan bytes\n');
+  ok(f.attach(jobA, 'plan', plan, 'attach-plan'));
+  const record = { id: 'plan', name: 'plan.txt', mediaType: 'text/plain', byteLength: plan.length, sha256: digest(plan) };
+  assert.equal(readFileSync(join(f.folder(jobA), 'plan.json'), 'utf8'), `${JSON.stringify(record)}\n`);
+  assert.deepEqual(f.files(jobA), ['plan', 'plan.json']);
+  assert.deepEqual(readdirSync(f.directory).filter((name) => name.startsWith('.')), []);
+
+  // An install saved by an older version: bytes, record and job revision, plus an older leftover stage, and no intents.
+  const legacy = Buffer.from('synthetic legacy plan\n');
+  const legacyRecord: JobDocument = { id: 'legacy', name: 'legacy.txt', mediaType: 'text/plain', byteLength: legacy.length, sha256: digest(legacy) };
+  mkdirSync(f.folder(jobB), { recursive: true });
+  writeFileSync(join(f.folder(jobB), 'legacy'), legacy);
+  writeFileSync(join(f.folder(jobB), 'legacy.json'), `${JSON.stringify(legacyRecord)}\n`);
+  writeFileSync(join(f.folder(jobB), '.staging-00000000-0000-4000-8000-000000000003'), 'synthetic older leftover');
+  const snapshot = f.store.readJob(jobB)!.snapshot;
+  assert.equal(f.store.submit(jobB, { opId: 'legacy-save', baseRevision: 1, snapshot: { ...snapshot, documents: [legacyRecord] } }).status, 'accepted');
+  const before = f.files(jobB);
+
+  const read = ok(f.call('document.read', { jobId: jobB, documentId: 'legacy' }));
+  assert.equal(Buffer.from(read.bytesBase64 as string, 'base64').equals(legacy), true);
+  assert.deepEqual(f.upload(jobB, 'legacy', legacy, 'legacy.txt'), legacyRecord);
+  assert.deepEqual(recoverAttachmentStages(f.directory), { retired: 0, kept: 0, failed: 0 });
+  assert.deepEqual(f.files(jobB), before);
+  assert.deepEqual(f.intents(), []);
+});

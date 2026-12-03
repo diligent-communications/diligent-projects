@@ -1,5 +1,5 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { maxDocumentBytes } from '../src/jobs/limits.ts';
 import {
@@ -15,6 +15,7 @@ import {
   type SubmitResult,
   type WriteMeta,
 } from '../src/jobs/revision.ts';
+import { attachmentFolder, checkDestinationOwners, createStage, type AttachmentStage } from './attachment-stage.ts';
 import { renameStoreFile } from './rename-store-file.ts';
 
 type Database = { jobs: Record<string, ServerJob> };
@@ -109,6 +110,15 @@ function revisionSnapshot(job: ServerJob, revision: number): JobSnapshot | null 
   return job.snapshots?.[revision] ?? (revision === job.revision ? job.snapshot : null);
 }
 
+/** Retire a committed attempt's intent now if possible. The saved result stands; a failure leaves it for the listener. */
+function settleQuietly(stage: AttachmentStage) {
+  try {
+    stage.settle();
+  } catch {
+    // Kept under its intent.
+  }
+}
+
 export function createJobStore(directory: string): JobStore {
   mkdirSync(directory, { recursive: true });
   const databasePath = join(directory, jobBackupFiles.record);
@@ -134,70 +144,56 @@ export function createJobStore(directory: string): JobStore {
   }
 
   /** Only this store can publish a file it staged. */
-  const stagedFiles = new WeakMap<StagedDocument, { publish: (destination: string) => void }>();
+  const stagedFiles = new WeakMap<StagedDocument, { stage: AttachmentStage; folder: string; attempted: () => void }>();
 
   function stageDocument(jobId: string, documentId: string, bytes: Buffer, sha256: string): StagedDocument {
     requireId(jobId);
     if (!isDocumentId(documentId)) throw new Error('invalid_id');
     if (bytes.length > maxDocumentBytes) throw new Error('document_too_large');
-    const folder = confinedPath(directory, ['documents', jobId]);
-    mkdirSync(folder, { recursive: true });
-    // A leading dot is not a storage ID, so a temporary file never shares a name with a document.
-    const tempPath = join(folder, `.staging-${randomUUID()}`);
-    let moved = false;
-    let byteRenameFailed = false;
+    const folder = attachmentFolder(directory, jobId, true)!;
+    // A leading dot is not a storage ID, so a stage never shares a name with a document.
+    const stage = createStage(directory, folder, jobId, documentId, bytes, sha256);
+    // Once a commit has been attempted, its error is the one the caller sees. A stage that cannot be removed then
+    // stays under its intent for the listener to retry.
+    let attempted = false;
+    let retired = false;
     const staged: StagedDocument = {
       jobId,
       documentId,
       byteLength: bytes.length,
       sha256,
       discard: () => {
-        if (moved) return;
+        stagedFiles.delete(staged);
+        if (retired) return;
         try {
-          rmSync(tempPath, { force: true });
+          retired = stage.settle() === 'retired';
         } catch (error) {
-          // Both attachment callers discard in finally. Keep the error from publishing the bytes.
-          if (!byteRenameFailed) throw error;
-        } finally {
-          byteRenameFailed = false;
+          if (!attempted) throw error;
         }
       },
     };
-    try {
-      writeFileSync(tempPath, bytes);
-      const readBack = readFileSync(tempPath);
-      if (readBack.length !== bytes.length || hashBytes(readBack) !== sha256) throw new Error('document_write_unverified');
-    } catch (error) {
-      staged.discard();
-      throw error;
-    }
-    stagedFiles.set(staged, {
-      publish(destination) {
-        try {
-          renameSync(tempPath, destination);
-        } catch (error) {
-          byteRenameFailed = true;
-          throw error;
-        }
-        moved = true;
-      },
-    });
+    stagedFiles.set(staged, { stage, folder, attempted: () => { attempted = true; } });
     return staged;
   }
 
   function commitDocument(jobId: string, document: JobDocument, staged: StagedDocument): JobDocument {
     const file = stagedFiles.get(staged);
     if (!file || staged.jobId !== jobId || staged.documentId !== document.id) throw new Error('document_not_staged');
-    const bytesPath = confinedPath(directory, ['documents', jobId, document.id]);
+    // One commit per stage. Whatever happens next, a failed discard cannot replace this commit's own error.
+    stagedFiles.delete(staged);
+    file.attempted();
+    const { stage, folder } = file;
+    const bytesPath = join(folder, document.id);
     const metaName = `${document.id}.json`;
     requireId(metaName);
-    const metaPath = confinedPath(directory, ['documents', jobId, metaName]);
+    const metaPath = join(folder, metaName);
     const stored: JobDocument = { ...document, byteLength: staged.byteLength, sha256: staged.sha256 };
     const writeMeta = () => {
-      const metaTemp = join(confinedPath(directory, ['documents', jobId]), `.meta-${randomUUID()}`);
-      writeFileSync(metaTemp, `${JSON.stringify(stored)}\n`);
-      renameSync(metaTemp, metaPath);
+      writeFileSync(stage.recordTemp, `${JSON.stringify(stored)}\n`);
+      renameSync(stage.recordTemp, metaPath);
     };
+    // The folder was checked when staged; a link put in its place since then is refused before anything is read.
+    if (attachmentFolder(directory, jobId) !== folder) throw new Error('document_id_exists');
     let metadata: string | undefined;
     try {
       metadata = readFileSync(metaPath, 'utf8');
@@ -215,6 +211,8 @@ export function createJobStore(directory: string): JobStore {
         existing = null;
       }
       if (!existing || existing.length !== staged.byteLength || hashBytes(existing) !== staged.sha256) throw new Error('document_id_exists');
+      // The bytes match. Before using the record path, refuse when another attempt's published bytes may be there.
+      checkDestinationOwners(directory, folder, jobId, document.id, stage);
       if (metadata !== undefined) {
         let kept: JobDocument;
         try {
@@ -226,20 +224,22 @@ export function createJobStore(directory: string): JobStore {
           throw new Error('document_id_exists');
         }
         // The same ID also keeps its name and media type, so the job, document.read and the app's download never disagree.
-        if (!kept || kept.id !== document.id || kept.name !== document.name || kept.mediaType !== document.mediaType) {
+        // A record of other bytes is not this document's record, even when its ID and name match.
+        if (!kept || kept.id !== document.id || kept.name !== document.name || kept.mediaType !== document.mediaType
+          || kept.byteLength !== staged.byteLength || kept.sha256 !== staged.sha256) {
           throw new Error('document_id_exists');
         }
-        staged.discard();
+        settleQuietly(stage);
         return kept;
       }
-      staged.discard();
       writeMeta();
+      settleQuietly(stage);
       return stored;
     }
     // The bytes were verified when staged; one rename puts them in place whole, or not at all.
-    file.publish(bytesPath);
-    stagedFiles.delete(staged);
+    stage.publish(bytesPath);
     writeMeta();
+    settleQuietly(stage);
     return stored;
   }
 
