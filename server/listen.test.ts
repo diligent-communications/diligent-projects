@@ -77,6 +77,37 @@ const preload = `data:text/javascript,${encodeURIComponent(`
     };
     syncBuiltinESMExports();
   }
+  // Bill-document stage maintenance: hold bill stages like a Windows handle would while held-bill-test exists.
+  if (process.env.PROJECTS_TEST_BILL_HOLD) {
+    const removeBill = fs.rmSync;
+    const billStage = /^[0-9a-f]{64}([.][0-9a-f-]{36})?[.]tmp$/;
+    fs.rmSync = (target, options) => {
+      if (billStage.test(basename(String(target))) && String(target).includes('bill-documents') && fs.existsSync('held-bill-test')) {
+        throw Object.assign(new Error('synthetic bill stage still open'), { code: 'EBUSY' });
+      }
+      return removeBill(target, options);
+    };
+    syncBuiltinESMExports();
+  }
+  // Native bill hold: at the first bill-document publish, tell the test which stage is about to be published and wait
+  // until it has opened that stage with a real Windows handle (bill-hold-ready), so the publish meets a real reader.
+  if (process.env.PROJECTS_TEST_BILL_NATIVE_HOLD) {
+    const renameBill = fs.renameSync;
+    let announced = false;
+    fs.renameSync = (from, to) => {
+      if (!announced && String(to).includes('bill-documents') && /^[0-9a-f]{64}$/.test(basename(String(to)))) {
+        announced = true;
+        process.send({ kind: 'billStaging', path: String(from) });
+        const sleeper = new Int32Array(new SharedArrayBuffer(4));
+        for (let waited = 0; !fs.existsSync('bill-hold-ready'); waited += 10) {
+          if (waited > 20000) throw new Error('the test did not hold the bill stage');
+          wait(sleeper, 0, 0, 10);
+        }
+      }
+      return renameBill(from, to);
+    };
+    syncBuiltinESMExports();
+  }
   if (process.env.PROJECTS_TEST_PUBLISH_PAUSE) {
     const rename = fs.renameSync;
     let paused = false;
@@ -704,4 +735,192 @@ test('native Windows: a draws.json held with FileShare.Read answers 423 draws_sa
   assert.deepEqual([record.revision, record.history.map((item) => item.requestId)], [2, ['seed-draw', 'native-held-draft']]);
   assert.equal(existsSync(`${f.drawsPath}.tmp`), false);
   assert.equal(child.stderr(), '');
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Bill-document stages: a vendor bill file or signed copy whose publish Windows refused stays under verified ownership
+// and is reclaimed by the bind winner's startup or idle pass once released.
+
+const billFile = Buffer.from('%PDF-1.4 synthetic listener bill\n');
+const otherBill = Buffer.from('%PDF-1.4 another synthetic listener bill\n');
+const billDigest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+
+function billRequest(requestId: string, bytes = billFile) {
+  return {
+    jobId: currentJob, baseRevision: 1, requestId, source: 'manual_upload', documentBase64: bytes.toString('base64'),
+    bill: { billId: `bill-${requestId}`, vendorLabel: 'Synthetic Vendor', billNumber: 'SV-1', description: 'Synthetic bill', amountCents: 1000,
+      document: { fileName: 'bill.pdf', mediaType: 'application/pdf', byteLength: bytes.length, sha256: billDigest(bytes) } },
+  };
+}
+
+const thirdBill = Buffer.from('%PDF-1.4 a third synthetic listener bill\n');
+
+/**
+ * An app-owned stage, written by this store and left the way Windows leaves it: the publish and the stage's removal
+ * are refused (EBUSY) through every attempt, so the stage stays with its ownership record.
+ */
+function leaveOwnedBillStage(jobs: ReturnType<typeof fixture>['jobs'], bytes: Buffer) {
+  const rename = fs.renameSync;
+  const remove = fs.rmSync;
+  fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+    if (/^[0-9a-f]{64}$/.test(basename(String(to)))) throw Object.assign(new Error('synthetic EBUSY publishing'), { code: 'EBUSY' });
+    return rename(from, to);
+  }) as typeof fs.renameSync;
+  fs.rmSync = ((path: fs.PathLike, options?: fs.RmOptions) => {
+    if (String(path).endsWith('.tmp')) throw Object.assign(new Error('synthetic EBUSY removing'), { code: 'EBUSY' });
+    return remove(path, options);
+  }) as typeof fs.rmSync;
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => drawsStoreFor(jobs).writeBillDocument(currentJob, bytes), (error) => (error as Error).message === 'document_write_busy');
+  } finally {
+    fs.renameSync = rename;
+    fs.rmSync = remove;
+    syncBuiltinESMExports();
+  }
+  const folder = join(jobs.directory, 'bill-documents', currentJob);
+  const stage = readdirSync(folder).find((name) => name.startsWith(`${billDigest(bytes)}.`) && name.endsWith('.tmp'));
+  assert.ok(stage);
+  return join(folder, stage);
+}
+
+const billRecords = (f: ReturnType<typeof fixture>) => readdirSync(join(f.jobs.directory, 'bill-documents')).filter((name) => name.startsWith('.staging-bill+'));
+
+/**
+ * A seeded Draw book, one published bill file, an app-owned stage left by an earlier process, an owned stage that
+ * another file with the same bytes replaced, and an unowned stage whose bytes match its name (no record).
+ */
+function billLeftovers(f: ReturnType<typeof fixture>) {
+  f.seedDraw(currentJob);
+  const folder = join(f.jobs.directory, 'bill-documents', currentJob);
+  mkdirSync(folder, { recursive: true });
+  const published = join(folder, billDigest(otherBill));
+  writeFileSync(published, otherBill);
+  const owned = leaveOwnedBillStage(f.jobs, billFile);
+  const replaced = leaveOwnedBillStage(f.jobs, thirdBill);
+  writeFileSync(`${replaced}.replacement`, thirdBill);
+  renameSync(`${replaced}.replacement`, replaced);
+  const unowned = join(folder, `${billDigest(billFile)}.1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d.tmp`);
+  writeFileSync(unowned, billFile);
+  return { folder, published, owned, replaced, unowned, draws: () => readFileSync(f.drawsPath) };
+}
+
+/** The bill saves once with its file and the same request replays; the published bytes are the exact bytes sent. */
+async function billSavedOnceAndReplays(t: TestContext, port: number, requestId: string, folder: string) {
+  const request = billRequest(requestId);
+  const saved = await call(t, port, 'draws.register_bill', request).answer;
+  assert.ok(saved.ok, JSON.stringify(saved));
+  assert.deepEqual([(saved.result as { revision: number }).revision, (saved.result as { replayed: boolean }).replayed], [2, false]);
+  const replay = await call(t, port, 'draws.register_bill', request).answer;
+  assert.ok(replay.ok, JSON.stringify(replay));
+  assert.deepEqual([(replay.result as { revision: number }).revision, (replay.result as { replayed: boolean }).replayed], [2, true]);
+  assert.deepEqual(readFileSync(join(folder, billDigest(billFile))), billFile);
+}
+
+test('the winning startup reclaims an app-owned bill-document stage and keeps unowned and replaced ones', { timeout: 15000 }, async (t) => {
+  const f = fixture(t);
+  const bill = billLeftovers(f);
+  const draws = bill.draws();
+  assert.equal(billRecords(f).length, 2);
+  const api = f.start();
+  const port = await api.next('bound');
+  assert.match(await api.ready, /local api pid/);
+  assert.equal(existsSync(bill.owned), false, 'startup alone verified the record and removed its stage');
+  assert.deepEqual(readFileSync(bill.unowned), billFile, 'a stage with no ownership record stays, whatever its bytes');
+  assert.deepEqual(readFileSync(bill.replaced), thirdBill, 'a same-content replacement of an owned stage stays');
+  assert.equal(billRecords(f).length, 1, 'the replaced stage keeps its record');
+  assert.deepEqual(readFileSync(bill.published), otherBill, 'the published document is untouched');
+  assert.match(api.stderr(), /bill document stages kept for a later attempt: 1/);
+  assert.deepEqual(bill.draws(), draws, 'the Draw book is unchanged');
+  await billSavedOnceAndReplays(t, port, 'bill-after-startup', bill.folder);
+});
+
+test('an idle listener reclaims a held app-owned bill-document stage once released, and a launch that lost the bind removes nothing', { timeout: 20000 }, async (t) => {
+  const f = fixture(t);
+  const bill = billLeftovers(f);
+  writeFileSync(join(f.directory, 'held-bill-test'), '');
+  const winner = f.start(0, '', { PROJECTS_TEST_BILL_HOLD: '1', PROJECTS_TEST_IDLE_MS: '50' });
+  const port = await winner.next('bound');
+  assert.match(await winner.ready, /local api pid/);
+  assert.match(winner.stderr(), /bill document stages kept for a later attempt: 2/);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.deepEqual(readFileSync(bill.owned), billFile);
+  // A second launch on the same port has no hold, so it would remove the stage if it ran maintenance. It loses the bind.
+  const duplicate = await f.start(port).exited;
+  assert.equal(duplicate.code, 1);
+  assert.match(duplicate.stderr, /EADDRINUSE/);
+  assert.doesNotMatch(duplicate.stdout + duplicate.stderr, /local api pid|stages kept/);
+  assert.deepEqual(readFileSync(bill.owned), billFile, 'the launch that lost the bind did no maintenance');
+  rmSync(join(f.directory, 'held-bill-test'));
+  await eventually(() => !existsSync(bill.owned), 'idle bill stage recovery');
+  assert.deepEqual(readFileSync(bill.unowned), billFile);
+  assert.deepEqual(readFileSync(bill.replaced), thirdBill);
+  assert.deepEqual(readFileSync(bill.published), otherBill);
+  await billSavedOnceAndReplays(t, port, 'bill-after-idle', bill.folder);
+});
+
+test('native Windows: a bill stage held through every publish attempt answers 423, survives a restart, a retry saves once, and it is reclaimed after release', {
+  timeout: 60000, skip: process.platform !== 'win32' && 'needs native Windows file sharing',
+}, async (t) => {
+  const f = fixture(t);
+  f.seedDraw(currentJob);
+  const folder = join(f.jobs.directory, 'bill-documents', currentJob);
+  const final = join(folder, billDigest(billFile));
+  const draws = readFileSync(f.drawsPath);
+  const request = billRequest('native-held-bill');
+
+  const first = f.start(0, '', { PROJECTS_TEST_BILL_NATIVE_HOLD: '1' });
+  const firstPort = await first.next('bound');
+  assert.match(await first.ready, /local api pid/);
+  const pending = call(t, firstPort, 'draws.register_bill', request).answer;
+  const stage = (await first.message('billStaging')).path!;
+  // A real reader opens this attempt's stage, sharing Read only, before the publish and keeps it through a restart.
+  const hold = await holdNatively(t, stage, 'Read');
+  let released = false;
+  const unlock = async () => {
+    if (!released) {
+      released = true;
+      await hold();
+    }
+  };
+  try {
+    writeFileSync(join(f.directory, 'bill-hold-ready'), '');
+    const held = await pending;
+    assert.ok(!held.ok, JSON.stringify(held));
+    assert.equal(held.error.code, 'document_write_busy');
+    assert.equal(JSON.stringify(held).includes(f.directory), false);
+    assert.deepEqual(readFileSync(f.drawsPath), draws, 'no bill on the Draw book');
+    assert.equal(existsSync(final), false, 'nothing was published');
+    assert.deepEqual(readdirSync(folder), [basename(stage)], 'the held stage could not be removed and is kept');
+    assert.deepEqual(readFileSync(stage), billFile);
+    first.stop();
+    await first.exited;
+
+    // A new process starts while the reader still holds the stage: it is verified and kept.
+    const second = f.start(0, '', { PROJECTS_TEST_IDLE_MS: '100' });
+    const port = await second.next('bound');
+    assert.match(await second.ready, /local api pid/);
+    assert.match(second.stderr(), /bill document stages kept for a later attempt: 1/);
+    assert.deepEqual(readFileSync(stage), billFile);
+    // The exact retry before reclamation stages under its own name and saves once.
+    const saved = await call(t, port, 'draws.register_bill', request).answer;
+    assert.ok(saved.ok, JSON.stringify(saved));
+    assert.deepEqual([(saved.result as { revision: number }).revision, (saved.result as { replayed: boolean }).replayed], [2, false]);
+    assert.deepEqual(readFileSync(final), billFile);
+    assert.ok(existsSync(stage), 'still held, still kept');
+
+    await unlock();
+    await eventually(() => !existsSync(stage), 'idle bill stage recovery after the handle closed', 15000);
+    // After reclamation the same request replays the original receipt, and the published bytes are unchanged.
+    const replay = await call(t, port, 'draws.register_bill', request).answer;
+    assert.ok(replay.ok, JSON.stringify(replay));
+    assert.deepEqual([(replay.result as { revision: number }).revision, (replay.result as { replayed: boolean }).replayed], [2, true]);
+    assert.deepEqual(readFileSync(final), billFile);
+    assert.deepEqual(readdirSync(folder), [billDigest(billFile)]);
+    const record = (JSON.parse(readFileSync(f.drawsPath, 'utf8')) as { jobs: Record<string, DrawsRecord> }).jobs[currentJob]!;
+    assert.deepEqual([record.revision, record.history.map((item) => item.requestId)], [2, ['seed-draw', 'native-held-bill']]);
+  } finally {
+    // The fixture removes the folder afterwards, which Windows refuses while the handle is open.
+    await unlock();
+  }
 });

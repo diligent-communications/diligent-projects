@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { syntheticDrawBook } from '../src/draws/fixtures.ts';
 import { createDrawsStore, type DrawsWriteRequest } from './draws-store.ts';
@@ -159,13 +159,26 @@ function billStore(t: TestContext) {
   return { store, destination: (bytes: Uint8Array) => join(directory, 'bill-documents', 'job-synthetic-1', billSha(bytes)) };
 }
 
-/** Count renames onto the bill document path; `decide` names the code to fail with, or null. */
+const billStagePattern = /^[0-9a-f]{64}\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
+
+/** The stage-named files beside the document: none is left once a publish succeeds or its stage could be removed. */
+function billStages(destination: string) {
+  const folder = join(destination, '..');
+  return fs.existsSync(folder) ? fs.readdirSync(folder).filter((name) => name.endsWith('.tmp')) : [];
+}
+
+/** Count renames onto the bill document path; `decide` names the code to fail with, or null. Records each stage used. */
 function heldBillRename(t: TestContext, destination: string, decide: (attempt: number) => string | null) {
   const realRename = fs.renameSync;
   let attempts = 0;
+  const stages: string[] = [];
   const stub = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
     if (String(to) === destination) {
-      assert.equal(String(from), `${destination}.tmp`);
+      // This attempt's own stage: the document's digest, then a fresh UUID, beside the document.
+      assert.equal(join(String(from), '..'), join(destination, '..'));
+      assert.match(basename(String(from)), billStagePattern);
+      assert.ok(basename(String(from)).startsWith(`${basename(destination)}.`));
+      if (stages.at(-1) !== String(from)) stages.push(String(from));
       attempts += 1;
       const code = decide(attempts);
       if (code) throw Object.assign(new Error(`synthetic ${code} publishing a bill document`), { code, syscall: 'rename' });
@@ -177,7 +190,7 @@ function heldBillRename(t: TestContext, destination: string, decide: (attempt: n
     stub.mock.restore();
     syncBuiltinESMExports();
   });
-  return { attempts: () => attempts };
+  return { attempts: () => attempts, stages: () => stages };
 }
 
 for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
@@ -186,8 +199,9 @@ for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
     const rename = heldBillRename(t, destination(billBytes), (attempt) => (attempt <= 2 ? code : null));
     assert.equal(store.writeBillDocument('job-synthetic-1', billBytes), billSha(billBytes));
     assert.equal(rename.attempts(), 3);
+    assert.equal(rename.stages().length, 1, 'one stage for the whole bounded retry');
     assert.deepEqual(Buffer.from(store.readBillDocument('job-synthetic-1', billSha(billBytes))!), billBytes);
-    assert.equal(fs.existsSync(`${destination(billBytes)}.tmp`), false);
+    assert.deepEqual(billStages(destination(billBytes)), []);
   });
 
   test(`a bill document held by ${code} on every attempt is document_write_busy with the exact cause, then publishes after release`, (t) => {
@@ -204,13 +218,15 @@ for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
     assert.ok(thrown);
     assert.equal(rename.attempts(), 5, 'the shared bounded schedule');
     assert.equal(fs.existsSync(path), false, 'nothing was published');
-    assert.ok(fs.existsSync(`${path}.tmp`), 'the deterministic stage is kept for the next attempt');
+    assert.deepEqual(billStages(path), [], 'the verified stage was removed, since Windows allowed it');
     assert.equal(store.readBillDocument('job-synthetic-1', billSha(billBytes)), null);
 
     held = false;
     assert.equal(store.writeBillDocument('job-synthetic-1', billBytes), billSha(billBytes));
     assert.equal(rename.attempts(), 6);
+    assert.equal(rename.stages().length, 2, 'the retry staged under its own name');
     assert.deepEqual(Buffer.from(store.readBillDocument('job-synthetic-1', billSha(billBytes))!), billBytes);
+    assert.deepEqual(billStages(path), []);
   });
 }
 
@@ -220,17 +236,18 @@ test('another bill document rename error gets one attempt and keeps its own erro
   assert.throws(() => store.writeBillDocument('job-synthetic-1', billBytes),
     (error) => (error as NodeJS.ErrnoException).code === 'EIO' && (error as Error).message === 'synthetic EIO publishing a bill document');
   assert.equal(rename.attempts(), 1);
+  assert.deepEqual(billStages(destination(billBytes)), [], 'its verified stage is removed too');
 });
 
-test('a sharing-class failure writing the bill document stage keeps its own error, with no rename', (t) => {
+test('a sharing-class failure creating the bill document stage keeps its own error, with no rename and no stage', (t) => {
   const { store, destination } = billStore(t);
   const path = destination(billBytes);
   const rename = heldBillRename(t, path, () => null);
-  const realWrite = fs.writeFileSync;
-  const held = Object.assign(new Error('synthetic EBUSY writing a bill document stage'), { code: 'EBUSY', syscall: 'open' });
-  const stub = t.mock.method(fs, 'writeFileSync', (...args: Parameters<typeof fs.writeFileSync>) => {
-    if (String(args[0]) === `${path}.tmp`) throw held;
-    return realWrite(...args);
+  const realOpen = fs.openSync;
+  const held = Object.assign(new Error('synthetic EBUSY creating a bill document stage'), { code: 'EBUSY', syscall: 'open' });
+  const stub = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+    if (billStagePattern.test(basename(String(args[0])))) throw held;
+    return realOpen(...args);
   });
   syncBuiltinESMExports();
   t.after(() => {
@@ -240,6 +257,7 @@ test('a sharing-class failure writing the bill document stage keeps its own erro
   assert.throws(() => store.writeBillDocument('job-synthetic-1', billBytes), (error) => error === held);
   assert.equal(rename.attempts(), 0);
   assert.equal(fs.existsSync(path), false);
+  assert.deepEqual(billStages(path), []);
 });
 
 test('an existing bill document is reused when it verifies and refused, never replaced, when it is damaged', (t) => {

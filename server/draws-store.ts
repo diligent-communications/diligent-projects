@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { freezeCostPlusPrices } from '../src/draws/engine.ts';
 import { isDrawsId, type Actor, type DrawBook } from '../src/draws/model.ts';
+import { storeBillDocument } from './bill-document-stage.ts';
 import type { JobStore } from './job-store.ts';
 import { isSharingError, renameStoreFile } from './rename-store-file.ts';
 
@@ -233,24 +234,9 @@ export function createDrawsStore(directory: string): DrawsStore {
   return {
     directory,
     writeBillDocument(jobId, bytes) {
-      const sha256 = sha256Bytes(bytes);
-      const path = documentPath(jobId, sha256);
-      mkdirSync(join(directory, 'bill-documents', jobId), { recursive: true });
-      if (!existsSync(path)) {
-        writeFileSync(`${path}.tmp`, bytes);
-        try {
-          // The shared bounded retry for the final rename only. It rethrows a sharing-class error after its last
-          // attempt: then Windows still holds the stage, nothing was published, and the deterministic stage is reused
-          // by the next attempt. That error becomes document_write_busy, with the rename error as its cause.
-          renameStoreFile(`${path}.tmp`, path);
-        } catch (error) {
-          if (isSharingError(error)) throw Object.assign(new Error('document_write_busy'), { cause: error });
-          throw error;
-        }
-      }
-      const back = readFileSync(path);
-      if (back.length !== bytes.length || sha256Bytes(back) !== sha256) throw new Error('document_write_unverified');
-      return sha256;
+      requireId(jobId);
+      // Owned staging, verified publication and link-safe folders: see bill-document-stage.
+      return storeBillDocument(directory, jobId, bytes);
     },
     readBillDocument(jobId, sha256) {
       const path = documentPath(jobId, sha256);
