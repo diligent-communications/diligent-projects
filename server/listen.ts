@@ -1,5 +1,6 @@
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
+import { recoverAttachmentStages, type RecoveryResult } from './attachment-stage.ts';
 import { billingStoreFor } from './billing-store.ts';
 import { catchUpDrawInvoices } from './draw-invoices.ts';
 import { drawsStoreFor } from './draws-store.ts';
@@ -7,6 +8,13 @@ import { createJobStore } from './job-store.ts';
 import { handleApi } from './local-api.ts';
 
 const store = createJobStore(resolve(process.cwd(), 'data'));
+/** How often the idle listener retries attachment stages that Windows still held at the last attempt. */
+const attachmentRecoveryIntervalMs = 30_000;
+
+function reportAttachmentStages(result: RecoveryResult) {
+  const left = result.kept + result.failed;
+  if (left > 0) process.stderr.write(`attachment stages kept for a later attempt: ${left}\n`);
+}
 
 const server = createServer((request, response) => {
   handleApi(store, request, response).catch((error: unknown) => {
@@ -19,6 +27,9 @@ const server = createServer((request, response) => {
 server.listen(5199, '127.0.0.1', () => {
   // The listener owns the data-directory writer role. Recover synchronously before serving
   // requests or announcing readiness, so a duplicate launch that loses the bind cannot write.
+  reportAttachmentStages(recoverAttachmentStages(store.directory));
+  // Store work is synchronous once a request body has been read, so a timer turn never lands inside an attachment write.
+  setInterval(() => recoverAttachmentStages(store.directory), attachmentRecoveryIntervalMs).unref();
   try {
     const caughtUp = catchUpDrawInvoices(billingStoreFor(store), drawsStoreFor(store), new Date().toISOString());
     for (const item of caughtUp.issued) process.stdout.write(`issued missing invoice ${item.number} for ${item.jobId} Draw ${item.drawId}\n`);

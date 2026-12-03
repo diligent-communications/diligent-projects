@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { fork } from 'node:child_process';
+import { fork, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { on, once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createDraft, setLineAmount } from '../src/draws/engine.ts';
@@ -13,7 +15,7 @@ import { issueDraw } from '../src/draws/packet.ts';
 import { billingStoreFor } from './billing-store.ts';
 import { drawsStoreFor, type DrawsRecord } from './draws-store.ts';
 import { createJobStore } from './job-store.ts';
-import { runOperation, type OperationAnswer } from './operations.ts';
+import { runOperation, storeDocument, type OperationAnswer } from './operations.ts';
 
 const actor = { kind: 'person' } as const;
 const at = '2026-12-02T12:00:00.000Z';
@@ -47,6 +49,39 @@ const preload = `data:text/javascript,${encodeURIComponent(`
       if (Date.now() > deadline) throw new Error('test did not release ' + kind);
       wait(sleeper, 0, 0, 10);
     }
+  }
+  // Attachment custody: shorten the idle retry, hold stages like a Windows handle would, or pause before a byte publish.
+  const setIntervalOriginal = globalThis.setInterval;
+  globalThis.setInterval = (callback, delay, ...args) =>
+    setIntervalOriginal(callback, delay === 30000 && process.env.PROJECTS_TEST_IDLE_MS ? Number(process.env.PROJECTS_TEST_IDLE_MS) : delay, ...args);
+  const stageName = /^\.staging-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  if (process.env.PROJECTS_TEST_HOLD) {
+    const remove = fs.rmSync;
+    fs.rmSync = (target, options) => {
+      if (stageName.test(basename(String(target))) && fs.existsSync('held-test')) {
+        throw Object.assign(new Error('synthetic stage still open'), { code: 'EBUSY' });
+      }
+      return remove(target, options);
+    };
+    syncBuiltinESMExports();
+  }
+  if (process.env.PROJECTS_TEST_PUBLISH_PAUSE) {
+    const rename = fs.renameSync;
+    let paused = false;
+    fs.renameSync = (from, to) => {
+      if (!paused && stageName.test(basename(String(from))) && !basename(String(to)).startsWith('.')) {
+        paused = true;
+        process.send({ kind: 'publishing', path: String(from) });
+        const deadline = Date.now() + 15000;
+        const sleeper = new Int32Array(new SharedArrayBuffer(4));
+        while (!fs.existsSync('continue-test')) {
+          if (Date.now() > deadline) throw new Error('test did not release publishing');
+          wait(sleeper, 0, 0, 10);
+        }
+      }
+      return rename(from, to);
+    };
+    syncBuiltinESMExports();
   }
   if (mode) {
     const rename = fs.renameSync;
@@ -85,11 +120,11 @@ function fixture(t: TestContext) {
     rmSync(directory, { recursive: true, force: true });
   });
 
-  function start(port = 0, pause = '') {
+  function start(port = 0, pause = '', extra: Record<string, string> = {}) {
     const child = fork(entry, [], {
       cwd: directory, silent: true,
       execArgv: ['--experimental-strip-types', '--import', preload],
-      env: { ...process.env, PROJECTS_TEST_PORT: String(port), PROJECTS_TEST_PAUSE: pause },
+      env: { ...process.env, PROJECTS_TEST_PORT: String(port), PROJECTS_TEST_PAUSE: pause, ...extra },
     });
     let stdout = '';
     let stderr = '';
@@ -104,17 +139,22 @@ function fixture(t: TestContext) {
     const stop = () => { if (child.exitCode === null && child.signalCode === null) child.kill(); };
     children.push({ stop, exited });
     const events = on(child, 'message', { signal: t.signal });
+    async function message(kind: string) {
+      const event = await Promise.race([events.next(), exited]);
+      assert.ok('value' in event, JSON.stringify(event));
+      const [received] = event.value as [{ kind: string; port?: number; path?: string }];
+      assert.equal(received.kind, kind);
+      return received;
+    }
     return {
       exited,
       stop,
+      stderr: () => stderr,
       ready: Promise.race([ready, exited.then(() => '')]),
       async next(kind: string) {
-        const event = await Promise.race([events.next(), exited]);
-        assert.ok('value' in event, JSON.stringify(event));
-        const [message] = event.value as [{ kind: string; port?: number }];
-        assert.equal(message.kind, kind);
-        return message.port!;
+        return (await message(kind)).port!;
       },
+      message,
     };
   }
 
@@ -130,7 +170,7 @@ function fixture(t: TestContext) {
   }
 
   return {
-    start, seedDraw, billing,
+    start, seedDraw, billing, jobs, directory,
     release: () => writeFileSync(join(directory, 'continue-test'), ''),
     billingPath: join(jobs.directory, 'billing.json'),
     drawsPath: join(jobs.directory, 'draws.json'),
@@ -231,4 +271,257 @@ test('the winning startup reports a failed recovery and still serves the API', {
   assert.deepEqual(readFileSync(f.billingPath), oldBilling);
   api.stop();
   assert.match((await api.exited).stderr, /could not issue the invoice for synthetic-legacy Draw draw-1:/);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Attachment stages left under custody by an earlier process.
+
+const custodyJob = 'synthetic-custody';
+const planBytes = Buffer.from('synthetic custody plan\n');
+const stageName = /^\.staging-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function custodyFiles(f: ReturnType<typeof fixture>) {
+  const folder = join(f.jobs.directory, 'documents', custodyJob);
+  return {
+    folder,
+    stages: () => (existsSync(folder) ? readdirSync(folder).filter((name) => stageName.test(name)) : []),
+    intents: () => readdirSync(f.jobs.directory).filter((name) => name.startsWith('.staging-intent+')),
+  };
+}
+
+/** In this process, fail one app upload's byte rename and the stage's removal, as a Windows handle would. */
+function leaveHeldStage(t: TestContext, f: ReturnType<typeof fixture>) {
+  const created = runOperation(f.jobs, 'job.create', { jobId: custodyJob, customerName: 'Synthetic Customer', siteLabel: '1 Synthetic Road' }, actor);
+  assert.ok(created.ok, JSON.stringify(created));
+  const destination = join(f.jobs.directory, 'documents', custodyJob, 'plan');
+  const rename = fs.renameSync;
+  const remove = fs.rmSync;
+  let stage = '';
+  const renames = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (String(to) === destination) {
+      stage = String(from);
+      throw Object.assign(new Error('synthetic sharing violation'), { code: 'EPERM' });
+    }
+    rename(from, to);
+  });
+  const removes = t.mock.method(fs, 'rmSync', (target: fs.PathLike, options?: fs.RmOptions) => {
+    if (String(target) === stage) throw Object.assign(new Error('synthetic stage still open'), { code: 'EBUSY' });
+    remove(target, options);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => storeDocument(f.jobs, custodyJob, { id: 'plan', name: 'plan.txt', mediaType: 'text/plain', byteLength: 0, sha256: '' }, planBytes), /synthetic sharing violation/);
+  } finally {
+    renames.mock.restore();
+    removes.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(readFileSync(stage), planBytes);
+  return stage;
+}
+
+const attachPlan = { jobId: custodyJob, baseRevision: 1, requestId: 'attach-plan', documentId: 'plan', name: 'plan.txt', mediaType: 'text/plain', bytesBase64: planBytes.toString('base64') };
+
+async function eventually(check: () => boolean, what: string, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) assert.fail(`timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
+async function saveOnceAndReplay(t: TestContext, port: number) {
+  const saved = await call(t, port, 'document.attach', attachPlan).answer;
+  assert.ok(saved.ok, JSON.stringify(saved));
+  assert.equal((saved.result as { revision: number }).revision, 2);
+  const replay = await call(t, port, 'document.attach', attachPlan).answer;
+  assert.ok(replay.ok, JSON.stringify(replay));
+  assert.deepEqual([(replay.result as { revision: number }).revision, (replay.result as { replayed: boolean }).replayed], [2, true]);
+}
+
+test('the winning startup removes an attachment stage left by an earlier process before announcing readiness', { timeout: 15000 }, async (t) => {
+  const f = fixture(t);
+  const stage = leaveHeldStage(t, f);
+  const files = custodyFiles(f);
+  assert.equal(files.intents().length, 1);
+  const api = f.start();
+  const port = await api.next('bound');
+  assert.match(await api.ready, /local api pid/);
+  // No request yet: startup alone verified and removed the stage and retired its intent.
+  assert.equal(existsSync(stage), false);
+  assert.deepEqual(files.intents(), []);
+  assert.doesNotMatch(api.stderr(), /attachment stages kept/);
+  await saveOnceAndReplay(t, port);
+});
+
+test('an idle listener removes a held stage once it is released, without another request', { timeout: 15000 }, async (t) => {
+  const f = fixture(t);
+  const stage = leaveHeldStage(t, f);
+  const files = custodyFiles(f);
+  writeFileSync(join(f.directory, 'held-test'), '');
+  const api = f.start(0, '', { PROJECTS_TEST_HOLD: '1', PROJECTS_TEST_IDLE_MS: '50' });
+  const port = await api.next('bound');
+  assert.match(await api.ready, /local api pid/);
+  assert.match(api.stderr(), /attachment stages kept for a later attempt: 1/);
+  // Several idle turns while still held: the stage and its intent stay.
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.deepEqual(readFileSync(stage), planBytes);
+  assert.equal(files.intents().length, 1);
+  rmSync(join(f.directory, 'held-test'));
+  await eventually(() => !existsSync(stage) && files.intents().length === 0, 'idle recovery');
+  await saveOnceAndReplay(t, port);
+});
+
+test('startup and idle recovery do not read or remove through a linked job folder', { timeout: 15000 }, async (t) => {
+  const f = fixture(t);
+  const stage = leaveHeldStage(t, f);
+  const files = custodyFiles(f);
+  const outside = mkdtempSync(join(tmpdir(), 'projects-startup-outside-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  const moved = join(outside, 'moved');
+  renameSync(files.folder, moved);
+  symlinkSync(moved, files.folder, process.platform === 'win32' ? 'junction' : 'dir');
+  const api = f.start(0, '', { PROJECTS_TEST_IDLE_MS: '50' });
+  await api.next('bound');
+  assert.match(await api.ready, /local api pid/);
+  assert.match(api.stderr(), /attachment stages kept for a later attempt: 1/);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.deepEqual(readFileSync(join(moved, basename(stage))), planBytes);
+  assert.equal(files.intents().length, 1);
+  unlinkSync(files.folder);
+  renameSync(moved, files.folder);
+  await eventually(() => !existsSync(stage) && files.intents().length === 0, 'idle recovery after the folder is restored');
+});
+
+/**
+ * Hold a real Windows handle with no sharing, as a scanner or indexer can. The listener's own idle reads can briefly
+ * share the file, so the helper retries the open and reports `locked` only once it holds the handle.
+ */
+async function holdNatively(t: TestContext, path: string) {
+  const script = [
+    `$path = '${path.replaceAll("'", "''")}'`,
+    '$h = $null',
+    'for ($i = 0; $i -lt 200 -and $null -eq $h; $i++) { try { $h = [System.IO.File]::Open($path, \'Open\', \'ReadWrite\', \'None\') } catch { Start-Sleep -Milliseconds 10 } }',
+    'if ($null -eq $h) { [Console]::Error.WriteLine(\'could not take the handle\'); exit 3 }',
+    "[Console]::Out.WriteLine('locked')",
+    '[void][Console]::In.ReadLine()',
+    '$h.Dispose()',
+  ].join('; ');
+  const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+  const exited = once(child, 'exit');
+  // Never let a failed test leave the handle open or keep the runner alive.
+  child.unref();
+  t.after(() => { if (child.exitCode === null) child.kill(); });
+  let output = '';
+  let errors = '';
+  await new Promise<void>((resolve, reject) => {
+    child.stdout!.setEncoding('utf8').on('data', (chunk: string) => {
+      output += chunk;
+      if (output.split(/\r?\n/).includes('locked')) resolve();
+    });
+    child.stderr!.setEncoding('utf8').on('data', (chunk: string) => { errors += chunk; });
+    void exited.then(() => reject(new Error(`lock helper exited: ${output}${errors}`)));
+  });
+  return async () => {
+    child.stdin!.end('\n');
+    await exited;
+  };
+}
+
+test('native Windows: a sharing lock held through a listener restart is cleared once released, and the same request saves once', {
+  timeout: 60000, skip: process.platform !== 'win32' && 'needs native Windows file sharing',
+}, async (t) => {
+  const f = fixture(t);
+  const created = runOperation(f.jobs, 'job.create', { jobId: custodyJob, customerName: 'Synthetic Customer', siteLabel: '1 Synthetic Road' }, actor);
+  assert.ok(created.ok, JSON.stringify(created));
+  const files = custodyFiles(f);
+  const destination = join(files.folder, 'plan');
+  const jobsBefore = readFileSync(join(f.jobs.directory, 'jobs.json'));
+
+  const first = f.start(0, '', { PROJECTS_TEST_PUBLISH_PAUSE: '1' });
+  const firstPort = await first.next('bound');
+  assert.match(await first.ready, /local api pid/);
+  const pending = call(t, firstPort, 'document.attach', attachPlan);
+  const { path: stage } = await first.message('publishing');
+  assert.ok(stage);
+  const [intentName] = files.intents();
+  assert.ok(intentName);
+  const intent = JSON.parse(readFileSync(join(f.jobs.directory, intentName), 'utf8')) as { dev: string; ino: string };
+  const stageInfo = lstatSync(stage, { bigint: true });
+  assert.deepEqual([String(stageInfo.dev), String(stageInfo.ino)], [intent.dev, intent.ino]);
+  const unlock = await holdNatively(t, stage);
+  f.release();
+  // The real rename and the stage's removal both meet the held handle; the rename's own error is answered.
+  const failed = await pending.answer as unknown as { error: string };
+  assert.match(failed.error, /^(EBUSY|EPERM|EACCES)\b.*rename/);
+  assert.equal(existsSync(stage), true);
+  assert.equal(existsSync(destination), false);
+  assert.deepEqual(files.intents(), [intentName]);
+  first.stop();
+  await first.exited;
+  rmSync(join(f.directory, 'continue-test'));
+
+  // A new process starts while the handle is still held: the stage stays under its intent.
+  const second = f.start(0, '', { PROJECTS_TEST_IDLE_MS: '100' });
+  const port = await second.next('bound');
+  assert.match(await second.ready, /local api pid/);
+  assert.match(second.stderr(), /attachment stages kept for a later attempt: 1/);
+  // The handle denies reads too, so only the stage's metadata can be checked while it is held.
+  assert.throws(() => readFileSync(stage), { code: 'EBUSY' });
+  assert.equal(lstatSync(stage).size, planBytes.length);
+  assert.deepEqual(readFileSync(join(f.jobs.directory, 'jobs.json')), jobsBefore);
+  await unlock();
+  await eventually(() => !existsSync(stage) && files.intents().length === 0, 'idle recovery after the handle closed', 15000);
+  await saveOnceAndReplay(t, port);
+  assert.deepEqual(readFileSync(destination), planBytes);
+});
+
+test('native Windows: an intersecting intent that cannot be read refuses the replay and keeps saved bytes and revision', {
+  timeout: 60000, skip: process.platform !== 'win32' && 'needs native Windows file sharing',
+}, async (t) => {
+  const f = fixture(t);
+  const created = runOperation(f.jobs, 'job.create', { jobId: custodyJob, customerName: 'Synthetic Customer', siteLabel: '1 Synthetic Road' }, actor);
+  assert.ok(created.ok, JSON.stringify(created));
+  const files = custodyFiles(f);
+  const record = { id: 'plan', name: 'plan.txt', mediaType: 'text/plain', byteLength: planBytes.length, sha256: createHash('sha256').update(planBytes).digest('hex') };
+  const competing = Buffer.from(`${JSON.stringify(record)}\n`);
+  // In this process: `plan` saves its bytes but not its record, then `plan.json` takes that record path for its own bytes.
+  const rename = fs.renameSync;
+  const renames = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    const record = String(to) === join(files.folder, 'plan.json') || String(to) === join(files.folder, 'plan.json.json');
+    if (record && basename(String(from)).startsWith('.meta-')) {
+      throw Object.assign(new Error('synthetic record rename locked'), { code: 'EBUSY' });
+    }
+    rename(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => runOperation(f.jobs, 'document.attach', attachPlan, actor), /synthetic record rename locked/);
+    assert.throws(() => runOperation(f.jobs, 'document.attach', {
+      ...attachPlan, requestId: 'attach-plan-json', documentId: 'plan.json', name: 'plan-record.txt', bytesBase64: competing.toString('base64'),
+    }, actor), /synthetic record rename locked/);
+  } finally {
+    renames.mock.restore();
+    syncBuiltinESMExports();
+  }
+  const holder = files.intents().map((name) => join(f.jobs.directory, name)).find((path) => readFileSync(path, 'utf8').includes('"documentId":"plan.json"'))!;
+  assert.ok(holder);
+  const jobsBefore = readFileSync(join(f.jobs.directory, 'jobs.json'));
+
+  const api = f.start(0, '', { PROJECTS_TEST_IDLE_MS: '100' });
+  const port = await api.next('bound');
+  assert.match(await api.ready, /local api pid/);
+  // Startup removed the leftover record temps; both documents' bytes and both intents stay.
+  assert.deepEqual(readdirSync(files.folder).sort(), ['plan', 'plan.json']);
+  assert.equal(files.intents().length, 2);
+  const before = new Map(readdirSync(files.folder).map((name) => [name, readFileSync(join(files.folder, name))]));
+  const unlock = await holdNatively(t, holder);
+  const denied = await call(t, port, 'document.attach', attachPlan).answer as unknown as { error: string };
+  assert.match(denied.error, /^(EBUSY|EPERM|EACCES)\b/);
+  await unlock();
+  const refused = await call(t, port, 'document.attach', attachPlan).answer;
+  assert.equal(refused.ok, false);
+  assert.equal(!refused.ok && refused.error.code, 'document_id_exists');
+  assert.deepEqual(new Map(readdirSync(files.folder).map((name) => [name, readFileSync(join(files.folder, name))])), before);
+  assert.deepEqual(readFileSync(join(f.jobs.directory, 'jobs.json')), jobsBefore);
 });
