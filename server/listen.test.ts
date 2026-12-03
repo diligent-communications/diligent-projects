@@ -299,6 +299,37 @@ const preload = `data:text/javascript,${encodeURIComponent(`
     };
     syncBuiltinESMExports();
   }
+  // Schedule save stage maintenance: hold Schedule stages like a Windows handle would while held-schedule-test exists.
+  if (process.env.PROJECTS_TEST_SCHEDULE_STAGE_HOLD) {
+    const unlinkSchedule = fs.unlinkSync;
+    const scheduleStage = /^schedules[.]json[.][0-9a-f-]{36}[.]tmp$/;
+    fs.unlinkSync = (target) => {
+      if (scheduleStage.test(basename(String(target))) && fs.existsSync('held-schedule-test')) {
+        throw Object.assign(new Error('synthetic schedule stage still open'), { code: 'EBUSY' });
+      }
+      return unlinkSchedule(target);
+    };
+    syncBuiltinESMExports();
+  }
+  // Native Schedule hold: at the first schedules.json replacement, tell the test which stage is about to be renamed and
+  // wait until it has opened that stage with a real Windows handle (schedule-hold-ready).
+  if (process.env.PROJECTS_TEST_SCHEDULE_NATIVE_HOLD) {
+    const renameSchedule = fs.renameSync;
+    let announced = false;
+    fs.renameSync = (from, to) => {
+      if (!announced && basename(String(to)) === 'schedules.json') {
+        announced = true;
+        process.send({ kind: 'scheduleStaging', path: String(from) });
+        const sleeper = new Int32Array(new SharedArrayBuffer(4));
+        for (let waited = 0; !fs.existsSync('schedule-hold-ready'); waited += 10) {
+          if (waited > 20000) throw new Error('the test did not hold the schedule stage');
+          wait(sleeper, 0, 0, 10);
+        }
+      }
+      return renameSchedule(from, to);
+    };
+    syncBuiltinESMExports();
+  }
   // Theme save stage maintenance: hold theme stages like a Windows handle would while held-theme-test exists.
   if (process.env.PROJECTS_TEST_THEME_STAGE_HOLD) {
     const unlinkTheme = fs.unlinkSync;
@@ -2046,4 +2077,148 @@ test('native Windows: with both startup setups held, held wording setups answer 
   assert.doesNotMatch(restarted.stderr(), /wording save stages kept/);
   assert.deepEqual(wordingRecords(f.jobs.directory), [], 'the bind winner reclaimed every released stage');
   assert.deepEqual(readdirSync(f.jobs.directory).filter((name) => wordingStageName.test(name)), []);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Schedule save stages: the same custody as the Jobs, Draws, Billing, wording and theme saves, for schedules.json.
+
+const scheduleStageName = /^schedules\.json\.[0-9a-f-]{36}\.tmp$/;
+const scheduleJob = 'job-schedule-1';
+const scheduleAnchor = (requestId: string, baseRevision: number) => ({ jobId: scheduleJob, requestId, baseRevision, anchorDate: '2026-12-08' });
+const scheduleRecords = (directory: string) => readdirSync(directory).filter((name) => name.startsWith('.staging-schedules+'));
+
+/** Write schedules.json once (revision 1) before the listener starts. */
+function seedSchedule(f: ReturnType<typeof fixture>) {
+  for (const [name, input] of [
+    ['job.create', { jobId: scheduleJob, customerName: 'Synthetic Schedule Job', siteLabel: 'Synthetic site' }],
+    ['schedule.start', { jobId: scheduleJob, requestId: 'seed-schedule', anchorDate: '2026-12-01' }],
+  ] as const) {
+    const answer = runOperation(f.jobs, name, input, actor);
+    assert.ok(answer.ok, JSON.stringify(answer));
+  }
+  return join(f.jobs.directory, 'schedules.json');
+}
+
+/** An app-owned Schedule stage left by a refused save whose stage Windows would not release, plus earlier temps. */
+function scheduleLeftovers(f: ReturnType<typeof fixture>) {
+  const schedulesPath = seedSchedule(f);
+  const rename = fs.renameSync;
+  const unlink = fs.unlinkSync;
+  fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+    if (basename(String(to)) === 'schedules.json') throw Object.assign(new Error('synthetic EBUSY replacing schedules.json'), { code: 'EBUSY' });
+    return rename(from, to);
+  }) as typeof fs.renameSync;
+  fs.unlinkSync = ((path: fs.PathLike) => {
+    if (scheduleStageName.test(basename(String(path)))) throw Object.assign(new Error('synthetic EBUSY removing'), { code: 'EBUSY' });
+    return unlink(path);
+  }) as typeof fs.unlinkSync;
+  syncBuiltinESMExports();
+  try {
+    const refused = runOperation(f.jobs, 'schedule.anchor.set', scheduleAnchor('held-anchor', 1), actor);
+    assert.ok(!refused.ok && refused.error.code === 'schedule_save_busy', JSON.stringify(refused));
+  } finally {
+    fs.renameSync = rename;
+    fs.unlinkSync = unlink;
+    syncBuiltinESMExports();
+  }
+  const owned = join(f.jobs.directory, readdirSync(f.jobs.directory).find((name) => scheduleStageName.test(name))!);
+  const legacy = join(f.jobs.directory, 'schedules.json.tmp');
+  writeFileSync(legacy, readFileSync(schedulesPath));
+  const unowned = join(f.jobs.directory, 'schedules.json.0f1e2d3c-4b5a-4968-8776-5a4b3c2d1e0f.tmp');
+  writeFileSync(unowned, readFileSync(schedulesPath));
+  return { owned, legacy, unowned, schedulesPath, records: () => scheduleRecords(f.jobs.directory) };
+}
+
+test('the winning startup reclaims an app-owned Schedule stage and keeps earlier and unowned temp files', { timeout: 15000 }, async (t) => {
+  const f = fixture(t);
+  const left = scheduleLeftovers(f);
+  const schedules = readFileSync(left.schedulesPath);
+  const legacy = readFileSync(left.legacy);
+  const api = f.start();
+  await api.next('bound');
+  assert.match(await api.ready, /local api pid/);
+  assert.equal(existsSync(left.owned), false, 'startup verified the record and removed the stage');
+  assert.deepEqual(left.records(), []);
+  assert.deepEqual(readFileSync(left.legacy), legacy);
+  assert.deepEqual(readFileSync(left.unowned), legacy);
+  assert.deepEqual(readFileSync(left.schedulesPath), schedules, 'schedules.json is untouched: cleanup never publishes');
+  assert.doesNotMatch(api.stderr(), /schedule save stages kept/);
+});
+
+test('an idle listener reclaims a held Schedule stage once released, and a launch that lost the bind removes nothing', { timeout: 20000 }, async (t) => {
+  const f = fixture(t);
+  const left = scheduleLeftovers(f);
+  writeFileSync(join(f.directory, 'held-schedule-test'), '');
+  const winner = f.start(0, '', { PROJECTS_TEST_SCHEDULE_STAGE_HOLD: '1', PROJECTS_TEST_IDLE_MS: '50' });
+  const port = await winner.next('bound');
+  assert.match(await winner.ready, /local api pid/);
+  assert.match(winner.stderr(), /schedule save stages kept for a later attempt: 1/);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.ok(existsSync(left.owned));
+  const duplicate = await f.start(port).exited;
+  assert.equal(duplicate.code, 1);
+  assert.match(duplicate.stderr, /EADDRINUSE/);
+  assert.doesNotMatch(duplicate.stdout + duplicate.stderr, /local api pid|stages kept/);
+  assert.ok(existsSync(left.owned), 'the launch that lost the bind did no maintenance');
+  rmSync(join(f.directory, 'held-schedule-test'));
+  await eventually(() => !existsSync(left.owned) && left.records().length === 0, 'idle Schedule stage recovery');
+  assert.ok(existsSync(left.legacy));
+  assert.ok(existsSync(left.unowned));
+});
+
+test('native Windows: a Schedule stage held through every rename answers 423, survives a restart, a retry saves once, and it is reclaimed after release', {
+  timeout: 60000, skip: process.platform !== 'win32' && 'needs native Windows file sharing',
+}, async (t) => {
+  const f = fixture(t);
+  const schedulesPath = seedSchedule(f);
+  const previous = readFileSync(schedulesPath);
+  const request = scheduleAnchor('native-held-anchor', 1);
+
+  const first = f.start(0, '', { PROJECTS_TEST_SCHEDULE_NATIVE_HOLD: '1' });
+  const firstPort = await first.next('bound');
+  assert.match(await first.ready, /local api pid/);
+  const pending = call(t, firstPort, 'schedule.anchor.set', request).answer;
+  const stage = (await first.message('scheduleStaging')).path!;
+  assert.match(basename(stage), scheduleStageName, 'the actual source of the first rename onto schedules.json');
+  const hold = await holdNatively(t, stage, 'Read');
+  let released = false;
+  const unlock = async () => {
+    if (!released) {
+      released = true;
+      await hold();
+    }
+  };
+  try {
+    writeFileSync(join(f.directory, 'schedule-hold-ready'), '');
+    const held = await pending;
+    assert.ok(!held.ok, JSON.stringify(held));
+    assert.equal(held.error.code, 'schedule_save_busy');
+    assert.equal(JSON.stringify(held).includes(f.directory), false);
+    assert.deepEqual(readFileSync(schedulesPath), previous, 'the previous schedules.json is unchanged');
+    assert.ok(existsSync(stage), 'the held stage stays');
+    assert.equal(scheduleRecords(f.jobs.directory).length, 1, 'with its record');
+    first.stop();
+    await first.exited;
+
+    const second = f.start(0, '', { PROJECTS_TEST_IDLE_MS: '100' });
+    const port = await second.next('bound');
+    assert.match(await second.ready, /local api pid/);
+    assert.match(second.stderr(), /schedule save stages kept for a later attempt: 1/);
+    const saved = await call(t, port, 'schedule.anchor.set', request).answer;
+    assert.ok(saved.ok, JSON.stringify(saved));
+    assert.deepEqual([(saved.result as { revision: number }).revision, (saved.result as { replayed: boolean }).replayed], [2, false]);
+    const committed = readFileSync(schedulesPath);
+    assert.ok(existsSync(stage), 'still held, still kept');
+
+    await unlock();
+    await eventually(() => !existsSync(stage) && scheduleRecords(f.jobs.directory).length === 0,
+      'idle Schedule stage recovery after the handle closed', 15000);
+    assert.deepEqual(readFileSync(schedulesPath), committed, 'the committed Schedule is preserved');
+    const replay = await call(t, port, 'schedule.anchor.set', request).answer;
+    assert.ok(replay.ok && (replay.result as { replayed: boolean }).replayed, JSON.stringify(replay));
+    const stored = (JSON.parse(readFileSync(schedulesPath, 'utf8')) as { schedules: Record<string, { requests: Record<string, unknown> }> }).schedules[scheduleJob]!;
+    assert.deepEqual(Object.keys(stored.requests), ['seed-schedule', 'native-held-anchor'], 'one receipt each');
+  } finally {
+    await unlock();
+  }
 });

@@ -5,9 +5,10 @@
  * the same content returns the original result without writing again; with different content it is refused.
  * Each saved revision keeps who made it (person or agent), which operation, and when.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ScheduleDocument } from '../src/schedule/model.ts';
+import { stageScheduleDatabase } from './jobs-stage.ts';
 import { renameStoreFile } from './rename-store-file.ts';
 
 export type ScheduleActor = { kind: 'person' | 'agent'; label?: string };
@@ -105,18 +106,23 @@ export function createScheduleStore(directory: string): ScheduleStore {
   }
 
   function save(database: Database) {
-    const tempPath = `${databasePath}.tmp`;
-    writeFileSync(tempPath, `${JSON.stringify(database)}\n`);
+    // This save's own stage, owned by a record (see jobs-stage): never an earlier or unrecognized temp file.
+    const stage = stageScheduleDatabase(directory, `${JSON.stringify(database)}\n`);
     try {
-      renameStoreFile(tempPath, databasePath);
+      renameStoreFile(stage.path, databasePath);
     } catch (error) {
+      // Remove this save's stage while Windows allows it; a stage it still holds stays with its record for the
+      // listener's startup and idle passes.
+      stage.release();
       // The shared bounded retry gives up with a sharing-class error only after its last attempt. That error is marked
       // `scheduleSaveHeld` and rethrown unchanged, so every caller still sees it; a caller that can answer with a
-      // retryable refusal may. The previous schedules.json is still in place, and the next save reuses the fixed temp file.
+      // retryable refusal may. The previous schedules.json is still in place, and the next save stages under its own
+      // name even while this stage is held.
       const code = (error as NodeJS.ErrnoException | null)?.code;
       if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') Object.defineProperty(error, 'scheduleSaveHeld', { value: true });
       throw error;
     }
+    stage.published();
   }
 
   function replay(stored: StoredSchedule, requestId: string, contentHash: string): ScheduleApplyResult | null {

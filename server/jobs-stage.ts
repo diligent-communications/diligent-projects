@@ -5,12 +5,12 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 
-// Custody of the stage the Jobs, Draws, Billing, document wording and Appearance stores write before they replace
-// jobs.json, draws.json, billing.json, wording.json and theme.json.
+// Custody of the stage the Jobs, Draws, Billing, document wording, Appearance and Schedule stores write before they
+// replace jobs.json, draws.json, billing.json, wording.json, theme.json and schedules.json.
 //
 // Each save writes its own stage `<file>.<uuid>.tmp` (created exclusively and flushed) and then records its ownership
-// beside it, in `.staging-jobs+<uuid>`, `.staging-draws+<uuid>`, `.staging-billing+<uuid>`, `.staging-wording+<uuid>`
-// or `.staging-theme+<uuid>`: length, SHA-256 and the stage's file identity taken when it was created. The stage then replaces its file with the shared bounded rename. When Windows still holds the stage after
+// beside it, in `.staging-jobs+<uuid>`, `.staging-draws+<uuid>`, `.staging-billing+<uuid>`, `.staging-wording+<uuid>`,
+// `.staging-theme+<uuid>` or `.staging-schedules+<uuid>`: length, SHA-256 and the stage's file identity taken when it was created. The stage then replaces its file with the shared bounded rename. When Windows still holds the stage after
 // the last attempt, the save's own cleanup cannot remove it; the listening writer's startup and idle passes remove it
 // once released, only while it still matches its record, checked again after the bytes are read. The record is retired
 // only once its stage is gone. A stage is never published by recovery, only removed.
@@ -33,6 +33,7 @@ const drawsKind = kind('draws.json', 'draws-stage/v1', 'draws');
 const billingKind = kind('billing.json', 'billing-stage/v1', 'billing');
 const wordingKind = kind('wording.json', 'wording-stage/v1', 'wording');
 const themeKind = kind('theme.json', 'theme-stage/v1', 'theme');
+const scheduleKind = kind('schedules.json', 'schedules-stage/v1', 'schedules');
 
 type Record = { schema: string; uuid: string; byteLength: number; sha256: string; dev: string; ino: string };
 
@@ -239,3 +240,7 @@ export const recoverWordingStages = (directory: string): StoreStageRecovery => r
 export const stageThemeDatabase = (directory: string, text: string): StoreStage => stageDatabase(themeKind, directory, text);
 /** Reclaim released Appearance stages (startup and idle). Never throws. */
 export const recoverThemeStages = (directory: string): StoreStageRecovery => recoverStages(themeKind, directory);
+/** The Schedule store's stage for schedules.json. */
+export const stageScheduleDatabase = (directory: string, text: string): StoreStage => stageDatabase(scheduleKind, directory, text);
+/** Reclaim released Schedule stages (startup and idle). Never throws. */
+export const recoverScheduleStages = (directory: string): StoreStageRecovery => recoverStages(scheduleKind, directory);

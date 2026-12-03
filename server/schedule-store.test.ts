@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { applyScheduleEdit } from '../src/schedule/engine.ts';
 import type { ScheduleDocument } from '../src/schedule/model.ts';
@@ -35,10 +35,17 @@ function seededSchedule(t: TestContext) {
   return { store, previous, destination: join(directory, 'schedules.json') };
 }
 
+/** This save's own stage beside schedules.json: `schedules.json.<uuid>.tmp` (see jobs-stage). */
+const schedulesStagePattern = /^schedules\.json\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
+/** Any Schedule stage or ownership record left beside schedules.json. */
+const schedulesStages = (destination: string) => fs.readdirSync(dirname(destination))
+  .filter((name) => schedulesStagePattern.test(name) || name.startsWith('.staging-schedules+'));
+
 function renameAttempts(t: TestContext, destination: string, beforeRename: () => void) {
   const rename = fs.renameSync;
   const mocked = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
-    assert.equal(from, `${destination}.tmp`);
+    assert.equal(dirname(String(from)), dirname(destination));
+    assert.match(basename(String(from)), schedulesStagePattern);
     assert.equal(to, destination);
     beforeRename();
     rename(from, to);
@@ -70,7 +77,7 @@ for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
     assert.equal(saved.ack.revision, 2);
     assert.equal(edits, 1);
     assert.equal(attempts.callCount(), 3);
-    assert.equal(fs.existsSync(`${destination}.tmp`), false);
+    assert.deepEqual(schedulesStages(destination), [], 'no stage or ownership record is left');
     assert.deepEqual(store.readRevision(jobId, 1)?.document, previous);
     assert.deepEqual(store.read(jobId)?.document, moveAnchor(previous));
     assert.deepEqual(store.read(jobId)?.history.map(({ requestId, revision }) => [requestId, revision]), [['start', 1], [edit.requestId, 2]]);
@@ -81,7 +88,7 @@ for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
   });
 }
 
-test('an exhausted Schedule rename keeps the error and committed bytes, and a reopened store reuses the stage', (t) => {
+test('an exhausted Schedule rename keeps the error and committed bytes, and a reopened store saves under a new stage', (t) => {
   const { store, previous, destination } = seededSchedule(t);
   const committed = fs.readFileSync(destination);
   const busy = Object.assign(new Error('rename still locked'), { code: 'EBUSY' });
@@ -96,7 +103,8 @@ test('an exhausted Schedule rename keeps the error and committed bytes, and a re
   assert.equal(store.read(jobId)?.revision, 1);
   assert.deepEqual(store.read(jobId)?.history.map(({ requestId }) => requestId), ['start']);
   assert.equal(store.readRevision(jobId, 2), null);
-  assert.ok(fs.existsSync(`${destination}.tmp`));
+  // This save's own stage was removed at once, since Windows allowed it; nothing else was written beside schedules.json.
+  assert.deepEqual(schedulesStages(destination), []);
 
   locked = false;
   const reopened = createScheduleStore(store.directory);
@@ -106,7 +114,7 @@ test('an exhausted Schedule rename keeps the error and committed bytes, and a re
   assert.equal(saved.ack.revision, 2);
   assert.deepEqual(reopened.read(jobId)?.document, moveAnchor(previous));
   assert.equal(attempts.callCount(), 6);
-  assert.equal(fs.existsSync(`${destination}.tmp`), false);
+  assert.deepEqual(schedulesStages(destination), []);
 });
 
 test('Schedule propagates a non-retryable rename error after one attempt', (t) => {
