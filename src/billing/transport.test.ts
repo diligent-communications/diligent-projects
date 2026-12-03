@@ -93,3 +93,20 @@ test('a held Billing save is a definite refusal that keeps its request ID for th
   assert.equal(ids[2], ids[0], 'the unchanged try reuses the held request ID');
   assert.notEqual(ids[3], ids[2], 'after it saved, a new request gets a new ID');
 });
+
+test('a held logo publication is a definite refusal that keeps its request ID for the same file only', async () => {
+  const calls: Call[] = [];
+  const busy = refused('logo_save_busy', 'The logo could not be saved because its file is in use by another program. Nothing was saved. Try again.');
+  const saved = { ok: true as const, operation: 'billing.set_logo', result: { revision: 3, data: {} } };
+  const send = createBillingWriter(fakeFetch([busy, busy, saved, saved], calls));
+  const upload = { baseRevision: 2, document: { fileName: 'synthetic.png', mediaType: 'image/png' }, documentBase64: 'iVBORw0KGgo=' };
+  const first = await send('set_logo', upload);
+  assert.ok(!first.ok && first.kind === 'refused' && first.code === 'logo_save_busy' && /in use by another program/.test(first.message));
+  await send('set_logo', { ...upload, document: { fileName: 'other.png', mediaType: 'image/png' } });
+  await send('set_logo', upload);
+  await send('set_logo', upload);
+  const ids = calls.map((call) => call.body.input.requestId);
+  assert.notEqual(ids[1], ids[0], 'a different file is a different request');
+  assert.equal(ids[2], ids[0], 'the same file again reuses the held request ID');
+  assert.notEqual(ids[3], ids[2], 'after it saved, a new request gets a new ID');
+});
