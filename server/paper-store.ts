@@ -1,11 +1,12 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { contractPacketLayout, type ContractPacketDocument } from '../src/documents/contract-packet.ts';
 import { contractPaperLayout } from '../src/documents/contract-paper.ts';
 import type { KeptDrawPaper, PaperDescription, PaperFile, PaperLayout } from '../src/documents/paper.ts';
 import { proposalPaperLayout, type ProposalPaperDocument } from '../src/documents/proposal-paper.ts';
 import { OperationFailure } from './catalog.ts';
+import { createPaperScratch } from './paper-scratch.ts';
 import { isSharingError } from './rename-store-file.ts';
 
 /** Save this reference beside a frozen record, outside the record's existing fingerprint. */
@@ -169,28 +170,16 @@ export function paperStore(directory: string) {
     if (stageKind && existsSync(join(folder, sha256))) return readEntry(sha256).metadata;
     // Publish one complete directory. A concurrent writer can only win with the same digest.
     mkdirSync(folder, { recursive: true });
-    const staged = join(folder, `.staging-${sha256}-${randomUUID()}`);
-    mkdirSync(staged);
-    const pdfPath = join(staged, 'file.pdf');
-    const metaPath = join(staged, 'file.json');
+    // This keep's own scratch folder, owned by a record once both files are written (see paper-scratch).
+    const scratch = createPaperScratch(folder, sha256);
     try {
-      writeFileSync(pdfPath, bytes);
-      writeFileSync(metaPath, JSON.stringify({ ...reference, ...(preview ? { preview } : {}) }) + '\n');
-      if (publishDirectory(staged, destination)) return reference;
+      scratch.write(bytes, JSON.stringify({ ...reference, ...(preview ? { preview } : {}) }) + '\n');
+      if (publishDirectory(scratch.path, destination)) return reference;
       return readEntry(sha256, destination).metadata;
     } finally {
-      // This uniquely named stage is only ours. Removing it is best effort: a reader may still hold a file inside it,
-      // and a failed cleanup must not replace this call's own answer or error. A stage left behind is never read.
-      try {
-        if (existsSync(staged)) {
-          if (existsSync(pdfPath)) unlinkSync(pdfPath);
-          if (existsSync(metaPath)) unlinkSync(metaPath);
-          // Use the non-recursive operation: the staging directory only ever holds these two files.
-          rmdirSync(staged);
-        }
-      } catch {
-        // Kept for the reason above.
-      }
+      // Best effort and fail-soft: a reader may still hold a file inside it, and a failed cleanup must not replace this
+      // call's own answer or error. What stays is never read, and the listener removes it once released.
+      scratch.settle();
     }
   }
 

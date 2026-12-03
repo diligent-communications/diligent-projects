@@ -9,9 +9,10 @@ import { drawsStoreFor } from './draws-store.ts';
 import { createJobStore } from './job-store.ts';
 import { handleApi } from './local-api.ts';
 import { catchUpInvoicePapers, catchUpProposalPapers } from './paper-operations.ts';
+import { recoverPaperScratch, type ScratchRecovery } from './paper-scratch.ts';
 
 const store = createJobStore(resolve(process.cwd(), 'data'));
-/** How often the idle listener retries attachment, logo and bill-document stages that Windows still held at the last attempt. */
+/** How often the idle listener retries attachment, logo, bill-document and paper keep stages Windows still held at the last attempt. */
 const attachmentRecoveryIntervalMs = 30_000;
 
 function reportAttachmentStages(result: RecoveryResult) {
@@ -27,11 +28,16 @@ function reportBillDocumentStages(result: BillStageRecovery) {
   if (result.kept > 0) process.stderr.write(`bill document stages kept for a later attempt: ${result.kept}\n`);
 }
 
-/** The idle pass: attachment stages first, then logo and bill-document stages, as at startup. */
+function reportPaperScratch(result: ScratchRecovery) {
+  if (result.kept > 0) process.stderr.write(`paper keep scratch kept for a later attempt: ${result.kept}\n`);
+}
+
+/** The idle pass: attachment stages first, then logo, bill-document and paper keep stages, as at startup. */
 function recoverStages(directory: string) {
   recoverAttachmentStages(directory);
   recoverLogoStages(directory);
   recoverBillDocumentStages(directory);
+  recoverPaperScratch(directory);
 }
 
 const server = createServer((request, response) => {
@@ -48,8 +54,9 @@ server.listen(5199, '127.0.0.1', () => {
   reportAttachmentStages(recoverAttachmentStages(store.directory));
   reportLogoStages(recoverLogoStages(store.directory));
   reportBillDocumentStages(recoverBillDocumentStages(store.directory));
+  reportPaperScratch(recoverPaperScratch(store.directory));
   // Store work is synchronous once a request body has been read, so a timer turn never lands inside an attachment,
-  // logo or bill-document write.
+  // logo, bill-document or paper write.
   setInterval(() => recoverStages(store.directory), attachmentRecoveryIntervalMs).unref();
   try {
     const caughtUp = catchUpDrawInvoices(billingStoreFor(store), drawsStoreFor(store), new Date().toISOString());
