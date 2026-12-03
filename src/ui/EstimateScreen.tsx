@@ -206,6 +206,8 @@ export function EstimateScreen({
   const [focusRequest, setFocusRequest] = useState<{ key: string; column?: string; scroll?: boolean; pane?: boolean } | null>(null);
   const screen = useRef<HTMLElement>(null);
   const [proposalFields, setProposalFields] = useState<Record<string, ProposalField>>({});
+  /** Customer to furnish fields whose submission is still being read and applied. */
+  const furnishedSubmissions = useRef(new Set<string>());
   // Why a manual cost was refused, per line, against the manual cost and link it was refused over. It stays on the
   // line's row whichever line the pane is on, until that line's manual cost or link changes.
   const [manualErrors, setManualErrors] = useState<Record<string, { message: string; baseline: number | null; link: string }>>({});
@@ -737,12 +739,20 @@ export function EstimateScreen({
     const id = row.kind === 'proposal-row' ? row.row.id : crypto.randomUUID();
     const recipe = (current: EstimateDraft) => editProposalRow(current, amountLocked, { kind: 'put', list: row.list, id, field });
     if (row.list === 'customer_furnished' && onCustomerFurnishedEdit) {
-      // The typed text stays in the field until the edit is in the draft; a refusal keeps it with the reason.
-      onCustomerFurnishedEdit(recipe).then(
-        (problem) => problem ? setProposalField(row.key, { ...field, error: problem })
-          : setProposalFields((fields) => fields[row.key] === field || !fields[row.key] ? withoutPendingLines(fields, [row.key]) : fields),
-        (error: unknown) => setProposalField(row.key, { ...field, error: proposalSaveError(error) }),
-      );
+      // One submission per field until it settles: a second Enter, Add or Save cannot add the row twice.
+      if (furnishedSubmissions.current.has(row.key)) return;
+      furnishedSubmissions.current.add(row.key);
+      const submitted = (current: ProposalField | undefined) => current?.text === field.text && current.amount === field.amount;
+      // The field keeps whatever is typed while the edit is read and applied. A saved edit clears the field only when
+      // it still holds the submitted text, and a field reverted or left meanwhile is never brought back.
+      const settle = (problem: string | null) => setProposalFields((fields) => {
+        const current = fields[row.key];
+        if (!current) return fields;
+        if (problem) return { ...fields, [row.key]: { ...current, error: problem } };
+        return submitted(current) ? withoutPendingLines(fields, [row.key]) : fields;
+      });
+      onCustomerFurnishedEdit(recipe).then(settle, (error: unknown) => settle(proposalSaveError(error)))
+        .finally(() => furnishedSubmissions.current.delete(row.key));
       return;
     }
     try {
