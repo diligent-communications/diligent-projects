@@ -157,7 +157,9 @@ function createWriter(workflow: 'billing' | 'documents', fetcher: Fetcher = (...
     const key = `${name}:${JSON.stringify(input)}`;
     const requestId = unconfirmed.get(key) ?? newRequestId(name.replace(/_/g, '-'));
     const outcome = writeOutcome<T>(await callOperation(`${workflow}.${name}`, { ...input, requestId }, fetcher));
-    if (!outcome.ok && outcome.kind === 'unconfirmed') unconfirmed.set(key, requestId);
+    // A held Billing save is a definite refusal that committed nothing; the next equivalent try reuses its request ID.
+    const heldSave = !outcome.ok && workflow === 'billing' && outcome.code === 'billing_save_busy';
+    if (!outcome.ok && (outcome.kind === 'unconfirmed' || heldSave)) unconfirmed.set(key, requestId);
     else unconfirmed.delete(key);
     return outcome;
   };

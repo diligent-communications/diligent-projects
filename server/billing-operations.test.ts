@@ -4,10 +4,11 @@
  */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { after, test } from 'node:test';
+import { after, test, type TestContext } from 'node:test';
 import { invoiceTotals } from '../src/billing/engine.ts';
 import { customerWrite, sendCustomerRequest, transitionCustomer, type CustomerState } from '../src/billing/new-customer-state.ts';
 import { maxLogoBytes, type InvoiceFace } from '../src/billing/model.ts';
@@ -639,4 +640,145 @@ test('blank names, stale drafts, issued invoices and void invoices leave the Bil
   unchanged('billing.create_invoice_customer', { ...create, baseRevision: issued.revision }, 'invoice_not_draft');
   const voided = ok(call('billing.void_invoice', { invoiceId, baseRevision: issued.revision, requestId: 'void', reason: 'Synthetic correction' }));
   unchanged('billing.create_invoice_customer', { ...create, baseRevision: voided.revision }, 'invoice_not_draft');
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// A billing.json replacement that Windows still holds after the store's bounded retry
+
+/** Count renames onto `destination()`; `decide` names the code to fail with, or null. */
+function heldRename(t: TestContext, destination: () => string, decide: (attempt: number) => string | null) {
+  const realRename = fs.renameSync;
+  let attempts = 0;
+  const stub = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (String(to) === destination()) {
+      attempts += 1;
+      const code = decide(attempts);
+      if (code) throw Object.assign(new Error(`synthetic ${code} replacing a Billing file`), { code, syscall: 'rename' });
+    }
+    realRename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    stub.mock.restore();
+    syncBuiltinESMExports();
+  });
+  return { attempts: () => attempts };
+}
+
+function savedLedger(jobs: JobStore) {
+  const bytes = readFileSync(join(jobs.directory, 'billing.json'));
+  const database = JSON.parse(bytes.toString('utf8')) as { settings: { revision: number }; customers: Record<string, unknown>; requests: Record<string, unknown>; history: { requestId: string }[] };
+  return { bytes, settingsRevision: database.settings.revision, customers: Object.keys(database.customers).sort(), receipts: Object.keys(database.requests).sort(), history: database.history.map(({ requestId }) => requestId) };
+}
+
+const billingSaveBusyText = 'The change could not be saved because the Billing file is in use by another program. Nothing was saved. Try again.';
+
+function assertBillingSaveBusy(answer: OperationAnswer, jobs: JobStore) {
+  assert.ok(!answer.ok, JSON.stringify(answer));
+  assert.deepEqual([answer.error.code, httpStatus(answer), answer.error.details, answer.error.message], ['billing_save_busy', 423, undefined, billingSaveBusyText]);
+  const wire = JSON.stringify(answer);
+  assert.equal(wire.includes(JSON.stringify(jobs.directory).slice(1, -1)) || wire.includes('synthetic'), false, 'no local path or rename error');
+}
+
+for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
+  test(`a Billing write held by ${code} on every attempt answers 423 billing_save_busy, saves nothing, then the same request saves once and replays`, (t) => {
+    const jobs = freshJobs();
+    const call = caller(jobs);
+    ok(call('billing.update_settings', { baseRevision: 1, requestId: 'seed', business: { name: 'Synthetic Builder' } }));
+    const before = savedLedger(jobs);
+    let held = true;
+    const ledger = heldRename(t, () => join(jobs.directory, 'billing.json'), () => (held ? code : null));
+    const settings = { baseRevision: before.settingsRevision, requestId: 'held-settings', business: { name: 'Synthetic Held Builder' } };
+    const customer = { requestId: 'held-customer', customerId: 'cus-held', name: 'Synthetic Held Customer' };
+
+    assertBillingSaveBusy(call('billing.update_settings', settings), jobs);
+    assertBillingSaveBusy(call('billing.create_customer', customer), jobs);
+    assert.equal(ledger.attempts(), 10, 'five bounded attempts for each write');
+    // The previous billing.json bytes, settings revision, customers, receipts and history are unchanged.
+    assert.deepEqual(savedLedger(jobs), before);
+    assert.ok(existsSync(join(jobs.directory, 'billing.json.tmp')), 'the fixed stage stays, as established');
+    // Validation, stale and reused-request refusals keep their answers without a save attempt.
+    refused(call('billing.update_settings', { ...settings, requestId: 'held-bad', prefix: 'SYN 1' }), 'prefix_invalid');
+    refused(call('billing.update_settings', { ...settings, requestId: 'held-stale', baseRevision: before.settingsRevision - 1 }), 'stale_base_revision');
+    refused(call('billing.update_settings', { ...settings, requestId: 'seed' }), 'request_id_reused');
+    assert.equal(ledger.attempts(), 10);
+
+    held = false;
+    const saved = ok(call('billing.update_settings', settings));
+    assert.deepEqual([saved.revision, saved.replayed], [before.settingsRevision + 1, false]);
+    assert.equal(ok(call('billing.update_settings', settings)).replayed, true);
+    const created = ok(call('billing.create_customer', customer));
+    assert.equal(created.replayed, false);
+    assert.equal(ok(call('billing.create_customer', customer)).replayed, true);
+    assert.equal(ledger.attempts(), 12, 'one save per commit, none per replay');
+    const after = savedLedger(jobs);
+    assert.deepEqual([after.history, after.customers], [['seed', 'held-settings', 'held-customer'], ['cus-held']]);
+  });
+}
+
+test('a Billing write held briefly is waited out and saves one revision', (t) => {
+  const jobs = freshJobs();
+  const call = caller(jobs);
+  ok(call('billing.update_settings', { baseRevision: 1, requestId: 'seed', business: { name: 'Synthetic Builder' } }));
+  const ledger = heldRename(t, () => join(jobs.directory, 'billing.json'), (attempt) => (attempt <= 2 ? 'EPERM' : null));
+  const saved = ok(call('billing.update_settings', { baseRevision: 2, requestId: 'brief', business: { name: 'Synthetic Brief Builder' } }));
+  assert.deepEqual([saved.revision, ledger.attempts()], [3, 3]);
+  assert.deepEqual(savedLedger(jobs).history, ['seed', 'brief']);
+});
+
+test('another Billing rename error and a held stage write keep their own errors, with nothing saved', (t) => {
+  const jobs = freshJobs();
+  const call = caller(jobs);
+  ok(call('billing.update_settings', { baseRevision: 1, requestId: 'seed', business: { name: 'Synthetic Builder' } }));
+  const before = savedLedger(jobs);
+  let mode: 'eio' | 'stage' = 'eio';
+  const ledger = heldRename(t, () => join(jobs.directory, 'billing.json'), () => (mode === 'eio' ? 'EIO' : null));
+  assert.throws(() => call('billing.update_settings', { baseRevision: 2, requestId: 'eio', business: { name: 'Synthetic EIO' } }),
+    (error) => (error as NodeJS.ErrnoException).code === 'EIO' && (error as Error).message === 'synthetic EIO replacing a Billing file');
+  assert.equal(ledger.attempts(), 1);
+  mode = 'stage';
+  const realWrite = fs.writeFileSync;
+  const stageError = Object.assign(new Error('synthetic EBUSY writing the Billing stage'), { code: 'EBUSY', syscall: 'open' });
+  const stub = t.mock.method(fs, 'writeFileSync', (...args: Parameters<typeof fs.writeFileSync>) => {
+    if (String(args[0]) === join(jobs.directory, 'billing.json.tmp')) throw stageError;
+    return realWrite(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { stub.mock.restore(); syncBuiltinESMExports(); });
+  assert.throws(() => call('billing.update_settings', { baseRevision: 2, requestId: 'stage', business: { name: 'Synthetic Stage' } }), (error) => error === stageError);
+  assert.equal(ledger.attempts(), 1);
+  assert.deepEqual(savedLedger(jobs), before);
+});
+
+test('the logo stays its own publication: a held logo rename is not billing_save_busy, and a held ledger after the logo is', (t) => {
+  const jobs = freshJobs();
+  const call = caller(jobs);
+  const logoSha = createHash('sha256').update(png).digest('hex');
+  const logoPath = join(jobs.directory, 'billing-logos', logoSha);
+  let target: 'logo' | 'ledger' | 'none' = 'logo';
+  heldRename(t, () => (target === 'logo' ? logoPath : join(jobs.directory, 'billing.json')), () => (target === 'none' ? null : 'EBUSY'));
+  ok(call('billing.update_settings', { baseRevision: 1, requestId: 'seed', business: { name: 'Synthetic Builder' } }));
+  const before = savedLedger(jobs);
+  // The logo publication is held: it keeps its own answer (its refusal and cleanup are separate work), nothing saved.
+  let logoAnswer: OperationAnswer | undefined;
+  try {
+    logoAnswer = call('billing.set_logo', { baseRevision: 2, requestId: 'logo-held', ...logoInput });
+  } catch {
+    logoAnswer = undefined;
+  }
+  assert.ok(!logoAnswer?.ok);
+  assert.notEqual(logoAnswer && !logoAnswer.ok ? logoAnswer.error.code : null, 'billing_save_busy');
+  assert.deepEqual(savedLedger(jobs), before);
+  // The logo publishes, then the ledger save is held: the retryable refusal; the content-addressed logo is unreferenced.
+  target = 'ledger';
+  const setLogo = { baseRevision: 2, requestId: 'logo-ledger-held', ...logoInput };
+  assertBillingSaveBusy(call('billing.set_logo', setLogo), jobs);
+  assert.ok(existsSync(logoPath));
+  assert.deepEqual(savedLedger(jobs), before);
+  // The same request after release commits once, reusing the stored logo, and then replays.
+  target = 'none';
+  const saved = ok(call('billing.set_logo', setLogo));
+  assert.deepEqual([saved.revision, saved.replayed], [3, false]);
+  assert.equal(ok(call('billing.set_logo', setLogo)).replayed, true);
+  assert.equal(ok(call('billing.get_settings', {})).logo?.sha256, logoSha);
 });

@@ -75,3 +75,21 @@ test('draft totals with no tax rate show "Choose tax rate" and withhold the tota
   assert.equal(taxRateText(850), '8.5%');
   assert.equal(taxRateText(800), '8%');
 });
+
+test('a held Billing save is a definite refusal that keeps its request ID for the next unchanged try only', async () => {
+  const calls: Call[] = [];
+  const busy = refused('billing_save_busy', 'The change could not be saved because the Billing file is in use by another program. Nothing was saved. Try again.');
+  const saved = { ok: true as const, operation: 'billing.update_settings', result: { revision: 3, data: {} } };
+  const send = createBillingWriter(fakeFetch([busy, busy, saved, saved], calls));
+  const input = { baseRevision: 2, business: { name: 'Synthetic Builder' } };
+  const first = await send('update_settings', input);
+  assert.ok(!first.ok && first.kind === 'refused' && first.code === 'billing_save_busy' && /in use by another program/.test(first.message));
+  // A changed input is a different request; the held one keeps its own ID for its own next try.
+  await send('update_settings', { ...input, business: { name: 'Synthetic Builder Two' } });
+  await send('update_settings', input);
+  await send('update_settings', input);
+  const ids = calls.map((call) => call.body.input.requestId);
+  assert.notEqual(ids[1], ids[0], 'a different input gets its own request ID');
+  assert.equal(ids[2], ids[0], 'the unchanged try reuses the held request ID');
+  assert.notEqual(ids[3], ids[2], 'after it saved, a new request gets a new ID');
+});
