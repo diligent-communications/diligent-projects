@@ -102,7 +102,7 @@ function lockedFields(draft: StructuredEstimate) {
     draft.defaultMarkupBps,
     draft.proposal ?? null,
     draft.categories.map(({ categoryId, code }) => [categoryId, code]),
-    draft.items.map(({ itemId, categoryId, code, grouped, specification }) => [itemId, categoryId, code, grouped ?? false, specification ?? null]),
+    draft.items.map(({ itemId, categoryId, code, grouped, allowance, specification }) => [itemId, categoryId, code, grouped ?? false, allowance ?? false, specification ?? null]),
     draft.lines.map((line) => [
       line.lineId, line.categoryId, line.itemId, line.unit, line.quantityThousandths, line.unitCostCents, line.markupBps, line.manualCostCents, line.link, line.taxable,
     ]),

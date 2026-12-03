@@ -512,6 +512,144 @@ test('Customer to furnish rows freeze as text only, change no amount and keep an
   assert.deepEqual(call('preview.read', { revision: 7 }).packet, accepted.packet);
 }));
 
+test('included allowance budgets freeze into new acceptances, keep Draw totals unchanged, and require re-signing only when changed', () => withEstimate((store, call) => {
+  call('estimate.set_tax_rate', { baseRevision: 3, requestId: 'tax', taxRateBps: 825 });
+  call('estimate.put_item', { baseRevision: 4, requestId: 'zero-item', itemId: 'zero-allowance', categoryId: 'flooring', code: '0940', name: 'Synthetic zero allowance', allowance: true });
+  call('estimate.put_line', { baseRevision: 5, requestId: 'zero-line', lineId: 'zero-line', itemId: 'zero-allowance', name: 'Zero budget', quantityThousandths: 1000, unitCostCents: 0, markupBps: 0 });
+  call('estimate.put_item', { baseRevision: 6, requestId: 'group-allowance', itemId: 'framing', grouped: true, allowance: true, specification: 'Synthetic framing allowance.' });
+  const working = (call('preview.read') as unknown as Preview).packet;
+  assert.deepEqual(working.allowances, [
+    {
+      itemId: 'framing', categoryId: 'rough-carpentry', categoryCode: '0600', categoryName: 'Rough carpentry',
+      code: '0610', name: 'Framing', specification: 'Synthetic framing allowance.',
+      budgetCents: 23_815, incomplete: false,
+    },
+    {
+      itemId: 'zero-allowance', categoryId: 'flooring', categoryCode: '0900', categoryName: 'Flooring',
+      code: '0940', name: 'Synthetic zero allowance',
+      budgetCents: 0, incomplete: false,
+    },
+  ]);
+
+  const acceptedWrite = call('estimate.accept', { requestId: 'accept-allowances' });
+  const drawLines = (acceptedWrite.book as { lines: Array<{ approvedCents: number }> }).lines;
+  assert.equal(drawLines.reduce((sum, line) => sum + line.approvedCents, 0), working.contractorChargeCents);
+
+  const accepted = call('preview.read') as unknown as Preview;
+  assert.equal(accepted.accepted, true);
+  assert.equal(accepted.currentAcceptance, true);
+  assert.deepEqual(accepted.packet.allowances, working.allowances);
+  assert.equal(accepted.packet.digest, estimatePacketDigest(accepted.packet));
+  const { allowances: _withoutAllowances, ...stripped } = accepted.packet;
+  assert.notEqual(estimatePacketDigest(stripped), accepted.packet.digest);
+
+  const signing = call('contract.record_signed', { baseRevision: 1, requestId: 'sign', signedBy: 'Synthetic Customer', signedOn: '2026-12-01' });
+  assert.equal((signing.data as { signing: { packetDigest: string } }).signing.packetDigest, accepted.packet.digest);
+
+  // Unlock and reaccept without changing allowances: frozen packet and live signing remain intact.
+  call('estimate.unlock', { baseRevision: 2, requestId: 'unlock-unchanged', reason: 'Synthetic review' });
+  call('estimate.accept', { requestId: 'reaccept-unchanged' });
+  const unchanged = call('preview.read') as unknown as Preview;
+  assert.deepEqual(unchanged.packet, accepted.packet);
+  assert.equal(unchanged.signed, 'signed_copy_pending');
+  assert.equal(drawsStoreFor(store).read(jobId)!.book.acceptedPackets?.length, 1);
+
+  // Unlock, clear one allowance flag, and accept again: digest changes, new signature is required, and prior packet stays readable.
+  call('estimate.unlock', { baseRevision: 4, requestId: 'unlock-change', reason: 'Remove framing allowance designation' });
+  call('estimate.put_item', { baseRevision: 7, requestId: 'clear-framing-allowance', itemId: 'framing', allowance: false });
+  call('estimate.accept', { requestId: 'reaccept-changed', estimateRevision: 8 });
+  const changed = call('preview.read') as unknown as Preview;
+  assert.deepEqual(changed.packet.allowances?.map(({ itemId }) => itemId), ['zero-allowance']);
+  assert.equal(changed.packet.contractorChargeCents, accepted.packet.contractorChargeCents);
+  assert.notEqual(changed.packet.digest, accepted.packet.digest);
+  assert.equal(changed.signed, 'needs_signature');
+  assert.deepEqual(call('preview.read', { revision: 7 }).packet, accepted.packet);
+}));
+
+test('a 0-line allowance stays pending, refuses acceptance without touching storage, and accepts once priced (including entered $0.00)', () => withEstimate((store, call) => {
+  call('estimate.set_tax_rate', { baseRevision: 3, requestId: 'tax', taxRateBps: 825 });
+  call('estimate.put_item', { baseRevision: 4, requestId: 'empty-allowance', itemId: 'tile-allowance', categoryId: 'flooring', code: '0950', name: 'Synthetic tile allowance', allowance: true });
+
+  const workingEstimate = call('estimate.read') as {
+    categories: Array<{ categoryId: string; incompleteCount: number }>;
+    items: Array<{ itemId: string; incompleteCount: number; chargeCents: number | null }>;
+    total: { incompleteCount: number; label: string };
+  };
+  assert.equal(workingEstimate.items.find(({ itemId }) => itemId === 'tile-allowance')?.incompleteCount, 1);
+  assert.equal(workingEstimate.items.find(({ itemId }) => itemId === 'tile-allowance')?.chargeCents, null);
+  assert.equal(workingEstimate.categories.find(({ categoryId }) => categoryId === 'flooring')?.incompleteCount, 1);
+  assert.equal(workingEstimate.total.incompleteCount, 1);
+  assert.equal(workingEstimate.total.label, 'Partial estimate total (1 pending allowance)');
+
+  const workingPreview = call('preview.read') as unknown as Preview & { labels: { charge: string; subtotal: string } };
+  const previewCategory = workingPreview.packet.categories!.find(({ categoryId }) => categoryId === 'flooring')!;
+  const previewItem = previewCategory.items.find(({ itemId }) => itemId === 'tile-allowance')!;
+  assert.deepEqual([previewItem.allowance, previewItem.pricedTotalCents, previewItem.incomplete], [true, null, true]);
+  assert.equal(previewCategory.incomplete, true);
+  assert.deepEqual(workingPreview.packet.incomplete.map(({ id }) => id), ['tile-allowance']);
+  assert.equal(workingPreview.labels.charge, 'Partial contractor proposed charge (incomplete estimate)');
+  assert.deepEqual(workingPreview.packet.allowances, [{
+    itemId: 'tile-allowance', categoryId: 'flooring', categoryCode: '0900', categoryName: 'Flooring',
+    code: '0950', name: 'Synthetic tile allowance', budgetCents: null, incomplete: true,
+  }]);
+
+  const snapshotFiles = () => readdirSync(store.directory, { withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map(({ name }) => [name, readFileSync(join(store.directory, name))]);
+  const filesBeforeRefusal = snapshotFiles();
+  const refused = runOperation(store, 'estimate.accept', { jobId, requestId: 'accept-empty-allowance' }, actor);
+  assert.ok(!refused.ok);
+  assert.equal(refused.error.code, 'estimate_incomplete');
+  assert.equal(httpStatus(refused), 409);
+  assert.deepEqual(refused.error.details, { itemIds: ['tile-allowance'] });
+  assert.deepEqual(snapshotFiles(), filesBeforeRefusal, 'refused acceptance leaves every store file untouched');
+  assert.equal(call('estimate.lock_status').locked, false);
+  assert.equal(drawsStoreFor(store).read(jobId), null);
+
+  // Entering an explicit $0.00 line resolves the allowance and permits acceptance and signing.
+  call('estimate.put_line', {
+    baseRevision: 5, requestId: 'zero-line', lineId: 'tile-zero', itemId: 'tile-allowance',
+    name: 'Zero allowance budget', quantityThousandths: 1000, unitCostCents: 0, markupBps: 0,
+  });
+  const readyEstimate = call('estimate.read') as { total: { incompleteCount: number; label: string } };
+  assert.equal(readyEstimate.total.incompleteCount, 0);
+  assert.equal(readyEstimate.total.label, 'Estimate total');
+  call('estimate.accept', { requestId: 'accept-zero-allowance' });
+  const accepted = call('preview.read') as unknown as Preview;
+  assert.equal(accepted.accepted, true);
+  assert.deepEqual(accepted.packet.incomplete, []);
+  assert.deepEqual(accepted.packet.allowances, [{
+    itemId: 'tile-allowance', categoryId: 'flooring', categoryCode: '0900', categoryName: 'Flooring',
+    code: '0950', name: 'Synthetic tile allowance', budgetCents: 0, incomplete: false,
+  }]);
+  call('contract.record_signed', { baseRevision: 1, requestId: 'sign-zero', signedBy: 'Synthetic Customer', signedOn: '2026-12-01' });
+
+  // Removing the allowance item's last line after unlock refuses reacceptance and leaves Draw storage and history untouched.
+  call('estimate.unlock', { baseRevision: 2, requestId: 'unlock-empty', reason: 'Edit tile allowance' });
+  call('estimate.remove_line', { baseRevision: 6, requestId: 'remove-zero-line', lineId: 'tile-zero' });
+  const drawsBeforeRefusal = readFileSync(join(store.directory, 'draws.json'), 'utf8');
+  const refusedReaccept = runOperation(store, 'estimate.accept', { jobId, requestId: 'reaccept-empty-allowance' }, actor);
+  assert.ok(!refusedReaccept.ok);
+  assert.equal(refusedReaccept.error.code, 'estimate_incomplete');
+  assert.deepEqual(refusedReaccept.error.details, { itemIds: ['tile-allowance'] });
+  assert.equal(readFileSync(join(store.directory, 'draws.json'), 'utf8'), drawsBeforeRefusal);
+  assert.equal(call('estimate.lock_status').locked, false);
+  assert.deepEqual(call('preview.read', { revision: 6 }).packet, accepted.packet);
+
+  // Restoring the entered $0.00 line allows reacceptance; reaccepting the same complete packet keeps history intact.
+  call('estimate.put_line', {
+    baseRevision: 7, requestId: 'restore-zero-line', lineId: 'tile-zero', itemId: 'tile-allowance',
+    name: 'Zero allowance budget', quantityThousandths: 1000, unitCostCents: 0, markupBps: 0,
+  });
+  call('estimate.accept', { requestId: 'reaccept-restored-zero' });
+  const restored = call('preview.read') as unknown as Preview;
+  assert.equal(restored.accepted, true);
+  assert.equal(restored.currentAcceptance, true);
+  assert.deepEqual(restored.packet.allowances, accepted.packet.allowances);
+  assert.deepEqual(call('preview.read', { revision: 6 }).packet, accepted.packet);
+}));
+
 test('a pre-freeze acceptance and signing still read by estimate revision without rewriting the book', () => withEstimate((store, call) => {
   call('estimate.accept', { requestId: 'accept' });
   const path = join(store.directory, 'draws.json');

@@ -67,7 +67,7 @@ test('a manually priced line with no quantity has the same charge in estimate su
   assert.deepEqual([quantityThousandths, proposedCostCents, usedCostCents, chargeBeforeTaxCents], [null, null, 12345, 13580]);
   const item = (estimate.items as Array<{ itemId: string }>).find(({ itemId }) => itemId === 'flooring-and-doors');
   assert.deepEqual(item, {
-    itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors', grouped: false,
+    itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors', grouped: false, allowance: false,
     lineIds: ['carpet', 'exterior-doors'], costCents: 12345, markupCents: 1235, chargeCents: 13580,
     incompleteCount: 0, overriddenCount: 1, taxableLineCount: 2, amounts: { afterMarkupCents: 13580, taxCents: 0, totalCents: 13580 },
   });
@@ -222,8 +222,8 @@ test('an agent runs the whole Estimate workflow through the shared layer with th
     { categoryId: 'flooring', code: '0900', name: 'Flooring', itemIds: ['flooring-and-doors'], costCents: 0, markupCents: 0, chargeCents: 0, incompleteCount: 1, amounts: { afterMarkupCents: 0, taxCents: 0, totalCents: 0 } },
   ]);
   assert.deepEqual(helper.items, [
-    { itemId: 'framing', categoryId: 'rough-carpentry', code: '0610', name: 'Framing', grouped: false, lineIds: ['materials'], costCents: 20000, markupCents: 2000, chargeCents: 22000, incompleteCount: 0, overriddenCount: 0, taxableLineCount: 1, amounts: { afterMarkupCents: 22000, taxCents: 0, totalCents: 22000 } },
-    { itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors', grouped: false, lineIds: ['carpet', 'exterior-doors'], costCents: null, markupCents: null, chargeCents: null, incompleteCount: 1, overriddenCount: 0, taxableLineCount: 2, amounts: { afterMarkupCents: 0, taxCents: 0, totalCents: 0 } },
+    { itemId: 'framing', categoryId: 'rough-carpentry', code: '0610', name: 'Framing', grouped: false, allowance: false, lineIds: ['materials'], costCents: 20000, markupCents: 2000, chargeCents: 22000, incompleteCount: 0, overriddenCount: 0, taxableLineCount: 1, amounts: { afterMarkupCents: 22000, taxCents: 0, totalCents: 22000 } },
+    { itemId: 'flooring-and-doors', categoryId: 'flooring', code: '0910', name: 'Flooring and doors', grouped: false, allowance: false, lineIds: ['carpet', 'exterior-doors'], costCents: null, markupCents: null, chargeCents: null, incompleteCount: 1, overriddenCount: 0, taxableLineCount: 2, amounts: { afterMarkupCents: 0, taxCents: 0, totalCents: 0 } },
   ]);
   const doors = ok(call('estimate.set_quantity', { jobId, baseRevision: 5, requestId: 'req-doors', lineId: 'exterior-doors', quantity: 2 }));
   assert.equal(doors.revision, 6);
@@ -397,6 +397,84 @@ test('app snapshot writes preserve omitted item specifications and apply explici
   }));
   assert.ok(!saved().items.some(({ itemId }) => itemId === 'flooring-and-doors'));
   assert.equal(saved().items.find(({ itemId }) => itemId === 'replacement')?.specification, undefined);
+}));
+
+test('item allowance edits preserve old-client omissions, enforce strict validation and lock, and never change estimate totals', () => withStore((store) => {
+  const jobId = 'synthetic-allowance-ops';
+  const call = caller(store);
+  ok(call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: 'Synthetic Site' }));
+  ok(call('estimate.start', { jobId, baseRevision: 1, requestId: 'start' }));
+  ok(call('estimate.set_quantity', { jobId, baseRevision: 2, requestId: 'doors', lineId: 'exterior-doors', quantity: 2 }));
+  ok(call('estimate.set_tax_rate', { jobId, baseRevision: 3, requestId: 'tax', taxRateBps: 825 }));
+  const before = { estimate: ok(call('estimate.read', { jobId })), packet: ok(call('preview.read', { jobId })).packet as Packet };
+  assert.equal(Object.hasOwn(before.packet, 'allowances'), false);
+
+  refused(call('estimate.put_item', { jobId, baseRevision: 4, requestId: 'bad-allowance', itemId: 'framing', allowance: 'yes' }), 'invalid_input');
+  ok(call('estimate.put_item', { jobId, baseRevision: 4, requestId: 'mark-allowance', itemId: 'framing', allowance: true, specification: 'Synthetic framing budget.' }));
+  const after = { estimate: ok(call('estimate.read', { jobId })), packet: ok(call('preview.read', { jobId })).packet as Packet };
+  assert.deepEqual(after.estimate.amounts, before.estimate.amounts);
+  assert.deepEqual(after.estimate.total, before.estimate.total);
+  assert.equal((after.estimate.items as Array<{ itemId: string; allowance: boolean }>).find(({ itemId }) => itemId === 'framing')?.allowance, true);
+  assert.equal(after.packet.contractorChargeCents, before.packet.contractorChargeCents);
+  assert.deepEqual(after.packet.allowances, [{
+    itemId: 'framing', categoryId: 'rough-carpentry', categoryCode: '0600', categoryName: 'Rough carpentry',
+    code: '0610', name: 'Framing', specification: 'Synthetic framing budget.',
+    budgetCents: 23_815, incomplete: false,
+  }]);
+
+  // App sync refuses a non-boolean allowance value.
+  const current = store.readJob(jobId)!;
+  const badSnapshot = structuredClone(current.snapshot);
+  (badSnapshot.draft!.items![0] as Record<string, unknown>).allowance = 1;
+  appRefusal(() => appSave(store, jobId, 'bad-app-allowance', current.revision, badSnapshot), 'invalid_input', /allowance must be a boolean/);
+
+  // An older client rebuilds the item without the allowance field at the same base: the server keeps allowance: true.
+  const draft = readEstimateDraft(current.snapshot.draft!);
+  const legacyItems = draft.items.map((item) => {
+    if (item.itemId !== 'framing') return item;
+    const { allowance: _omitted, ...legacy } = item;
+    return { ...legacy, code: '0615', name: 'Synthetic renamed framing' };
+  });
+  const legacySnapshot = { ...current.snapshot, draft: { ...draft, items: legacyItems } };
+  assert.equal(appSave(store, jobId, 'legacy-omitted-allowance', current.revision, legacySnapshot).status, 'accepted');
+  const savedItem = () => readEstimateDraft(store.readJob(jobId)!.snapshot.draft!).items.find(({ itemId }) => itemId === 'framing')!;
+  assert.equal(savedItem().allowance, true);
+  assert.equal(savedItem().code, '0615');
+  assert.match(snapshotDifferences(legacySnapshot, store.readJob(jobId)!.snapshot).join(' '),
+    /allowance: this tab has "not an allowance", the other copy has "allowance"\./);
+
+  // Locking protects allowance from both catalog and app sync, while rename_item and legacy locked rename keep it.
+  ok(call('estimate.accept', { jobId, requestId: 'accept' }));
+  refused(call('estimate.put_item', { jobId, baseRevision: 6, requestId: 'locked-toggle', itemId: 'framing', allowance: false }), 'estimate_locked');
+  const locked = store.readJob(jobId)!;
+  appRefusal(() => appSave(store, jobId, 'locked-app-toggle', locked.revision, {
+    ...locked.snapshot, draft: putItem(readEstimateDraft(locked.snapshot.draft!), { itemId: 'framing', allowance: false }),
+  }), 'estimate_locked');
+  ok(call('estimate.rename_item', { jobId, baseRevision: 6, requestId: 'locked-rename', itemId: 'framing', name: 'Synthetic framing allowance renamed' }));
+  assert.equal(savedItem().allowance, true);
+  const afterLockedRename = store.readJob(jobId)!;
+  const legacyLockedRename = {
+    ...afterLockedRename.snapshot,
+    draft: {
+      ...readEstimateDraft(afterLockedRename.snapshot.draft!),
+      items: readEstimateDraft(afterLockedRename.snapshot.draft!).items.map((item) => {
+        if (item.itemId !== 'framing') return item;
+        const { allowance: _omitted, ...legacy } = item;
+        return { ...legacy, name: 'Synthetic legacy locked rename' };
+      }),
+    },
+  };
+  assert.equal(appSave(store, jobId, 'legacy-locked-rename-allowance', afterLockedRename.revision, legacyLockedRename).status, 'accepted');
+  assert.equal(savedItem().allowance, true);
+
+  // After unlocking, explicit allowance: false clears the designation.
+  ok(call('estimate.unlock', { jobId, baseRevision: 1, requestId: 'unlock', reason: 'Clear synthetic allowance' }));
+  const unlocked = store.readJob(jobId)!;
+  assert.equal(appSave(store, jobId, 'clear-allowance', unlocked.revision, {
+    ...unlocked.snapshot, draft: putItem(readEstimateDraft(unlocked.snapshot.draft!), { itemId: 'framing', allowance: false }),
+  }).status, 'accepted');
+  assert.equal(savedItem().allowance, false);
+  assert.equal(Object.hasOwn(ok(call('preview.read', { jobId })).packet as Packet, 'allowances'), false);
 }));
 
 test('app snapshot writes keep Customer to furnish rows an older client leaves out and clear them on an empty list', () => withStore((store) => {

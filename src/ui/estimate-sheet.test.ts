@@ -15,6 +15,7 @@ import { commitQuantityText, quantityFieldAfterTyping } from '../estimate/quanti
 import { createLayoutVisit, defaultView, grownColumns, viewStore } from '../grid/layout.ts';
 import { helperBeside, helperWidth, sidebarWidth, DEFAULT_SHELL_LAYOUT } from '../shell/resize.ts';
 import { chooseEstimateSort, contractOrder, editProposalRow, estimateColumns, estimateCostTotal, estimateNarrow, estimatePhoneColumns, estimatePhoneValue, estimateSheetRows as buildSheet, estimateSortOptions, keepPendingItems, lineIdOfKey, lineKey } from './estimate-sheet.ts';
+import { jobMoney } from './job-facts.ts';
 
 const template = freezeTemplate(JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate);
 
@@ -616,4 +617,72 @@ test('Customer to furnish edits inline as text only, beside unchanged owner-paid
   assert.equal(withSavedCustomerFurnished(cleared, savedRows), cleared);
   assert.equal(withSavedCustomerFurnished(edited, savedRows), edited);
   assert.deepEqual(proposalContent(draft).customerFurnished, []);
+});
+
+test('Allowance items carry their explicit flag on the Estimate sheet without changing item or estimate totals', () => {
+  const base = setQuantity(deriveDraft(template, 'SYN-JOB-1'), 'exterior-doors', 2);
+  const marked = applyEstimateEdit(base, { kind: 'putItem', entry: { itemId: 'framing', allowance: true } });
+  const baseSheet = buildSheet(estimateRows(template, base), readEstimateDraft(base));
+  const markedSheet = buildSheet(estimateRows(template, marked), readEstimateDraft(marked));
+  const item = markedSheet.find((row) => row.key === 'item:framing');
+  const other = markedSheet.find((row) => row.key === 'item:flooring-and-doors');
+  assert.ok(item?.kind === 'item' && other?.kind === 'item');
+  assert.equal(item.allowance, true);
+  assert.equal(other.allowance, undefined);
+  const markedTotal = markedSheet.find((row) => row.kind === 'total');
+  const baseTotal = baseSheet.find((row) => row.kind === 'total');
+  assert.ok(markedTotal?.kind === 'total' && baseTotal?.kind === 'total');
+  assert.equal(markedTotal.totalCents, baseTotal.totalCents);
+  const renamed = applyEstimateEdit(marked, { kind: 'renameItem', id: 'framing', name: 'Renamed framing' });
+  assert.equal(readEstimateDraft(renamed).items.find(({ itemId }) => itemId === 'framing')?.allowance, true);
+  const cleared = applyEstimateEdit(renamed, { kind: 'putItem', entry: { itemId: 'framing', allowance: false } });
+  assert.equal(readEstimateDraft(cleared).items.find(({ itemId }) => itemId === 'framing')?.allowance, false);
+});
+
+test('A 0-line allowance keeps the sheet category, total, and job money partial until a line is entered (including $0.00)', () => {
+  const priced = setQuantity(deriveDraft(template, 'SYN-JOB-ALLOW-0'), 'exterior-doors', 2);
+  const withEmptyAllowance = applyEstimateEdit(priced, {
+    kind: 'putItem',
+    entry: { itemId: 'tile-allowance', categoryId: 'flooring', code: '0930', name: 'Tile Allowance', allowance: true },
+  });
+  const pendingSheet = buildSheet(estimateRows(template, withEmptyAllowance), readEstimateDraft(withEmptyAllowance));
+  const pendingItem = pendingSheet.find((row) => row.key === 'item:tile-allowance');
+  const pendingCategory = pendingSheet.find((row) => row.key === 'band:flooring');
+  const pendingTotal = pendingSheet.find((row) => row.key === 'total');
+  assert.ok(pendingItem?.kind === 'item' && pendingCategory?.kind === 'category' && pendingTotal?.kind === 'total');
+  assert.equal(pendingItem.allowance, true);
+  assert.equal(pendingItem.pricePending, true);
+  assert.equal(pendingItem.totalCents, null);
+  assert.equal(pendingCategory.partial, true);
+  assert.equal(pendingTotal.complete, false);
+  assert.equal(pendingTotal.label, 'Partial estimate total (1 pending allowance)');
+  const snapshotOf = (draft: EstimateDraft) => ({
+    jobId: 'SYN-JOB-ALLOW-0', customerName: 'Synthetic Customer', customerPhone: '', siteLabel: '', templateId: template.id, draft, documents: [],
+  });
+  const pendingMoney = jobMoney(snapshotOf(withEmptyAllowance), { kind: 'prospect' }, 'prospect');
+  assert.equal(pendingMoney.kind, 'estimate');
+  assert.equal(pendingMoney.partial, true);
+  assert.equal(pendingMoney.cents, pendingTotal.totalCents);
+
+  const withZeroLine = applyEstimateEdit(withEmptyAllowance, {
+    kind: 'putLine',
+    entry: {
+      lineId: 'tile-zero', itemId: 'tile-allowance', name: 'Known zero allowance', unit: 'lot',
+      quantityThousandths: 1000, unitCostCents: 0, markupBps: 0, taxable: true,
+    },
+  });
+  const completeSheet = buildSheet(estimateRows(template, withZeroLine), readEstimateDraft(withZeroLine));
+  const completeItem = completeSheet.find((row) => row.key === 'item:tile-allowance');
+  const completeCategory = completeSheet.find((row) => row.key === 'band:flooring');
+  const completeTotal = completeSheet.find((row) => row.key === 'total');
+  assert.ok(completeItem?.kind === 'item' && completeCategory?.kind === 'category' && completeTotal?.kind === 'total');
+  assert.equal(completeItem.pricePending, false);
+  assert.equal(completeItem.totalCents, 0);
+  assert.equal(completeCategory.partial, false);
+  assert.equal(completeTotal.complete, true);
+  assert.equal(completeTotal.label, 'Estimate total');
+  const completeMoney = jobMoney(snapshotOf(withZeroLine), { kind: 'prospect' }, 'prospect');
+  assert.equal(completeMoney.kind, 'estimate');
+  assert.equal(completeMoney.partial, false);
+  assert.equal(completeMoney.cents, completeTotal.totalCents);
 });
