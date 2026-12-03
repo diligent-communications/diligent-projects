@@ -1,15 +1,23 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { contractPacketLayout, type ContractPacketDocument } from '../src/documents/contract-packet.ts';
+import { contractPaperLayout } from '../src/documents/contract-paper.ts';
 import type { KeptDrawPaper, PaperDescription, PaperFile, PaperLayout } from '../src/documents/paper.ts';
-import type { ProposalPaperDocument } from '../src/documents/proposal-paper.ts';
+import { proposalPaperLayout, type ProposalPaperDocument } from '../src/documents/proposal-paper.ts';
 import { OperationFailure } from './catalog.ts';
 import { isSharingError } from './rename-store-file.ts';
 
 /** Save this reference beside a frozen record, outside the record's existing fingerprint. */
 export type KeptPaper = Omit<PaperFile, 'bytesBase64'> & { madeAt: string };
-export type PaperPreviewSource = PaperDescription | ProposalPaperDocument;
-type PaperMetadata = KeptPaper & { preview?: PaperPreviewSource };
+export type PaperPreviewSource = PaperDescription | ProposalPaperDocument | ContractPacketDocument;
+export type PaperMetadata = KeptPaper & { preview?: PaperPreviewSource };
+export type ContractPaperBinding = {
+  jobId: string;
+  estimateRevision: number;
+  packetDigest: string;
+  proposalPaper: KeptDrawPaper;
+};
 
 const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 const paperFolder = 'paper';
@@ -41,6 +49,58 @@ export function describesKeptPdf(metadata: unknown, sha256: string, byteLength: 
 /** Whether a committed reference's preview is the one kept beside its PDF. */
 export const keepsPreview = (metadata: PaperMetadata, reference: KeptDrawPaper) =>
   !!metadata.preview && previewDigest(metadata.preview) === reference.previewSha256;
+
+function isContractPreviewShape(preview: unknown): preview is ContractPacketDocument {
+  if (!preview || typeof preview !== 'object' || Array.isArray(preview)) return false;
+  const doc = preview as Record<string, unknown>;
+  const layout = doc.layout as Record<string, unknown> | undefined;
+  const contract = doc.contract as Record<string, unknown> | undefined;
+  const contractLayout = contract?.layout as Record<string, unknown> | undefined;
+  const proposal = doc.proposal as Record<string, unknown> | undefined;
+  const proposalLayout = proposal?.layout as Record<string, unknown> | undefined;
+  const acceptance = doc.acceptance as Record<string, unknown> | undefined;
+  return layout?.name === contractPacketLayout.name
+    && layout?.version === contractPacketLayout.version
+    && contractLayout?.name === contractPaperLayout.name
+    && contractLayout?.version === contractPaperLayout.version
+    && proposalLayout?.name === proposalPaperLayout.name
+    && proposalLayout?.version === proposalPaperLayout.version
+    && !!acceptance && typeof acceptance === 'object' && !Array.isArray(acceptance);
+}
+
+/**
+ * Whether kept metadata describes a composed contract PDF bound to the exact acceptance and kept proposal reference.
+ * Shared by `paper.contract` reads and backup verification.
+ */
+export function describesKeptContract(
+  metadata: PaperMetadata,
+  reference: KeptDrawPaper,
+  binding?: ContractPaperBinding,
+): metadata is PaperMetadata & { preview: ContractPacketDocument } {
+  if (metadata.layout.name !== contractPacketLayout.name || metadata.layout.version !== contractPacketLayout.version) {
+    return false;
+  }
+  if (!keepsPreview(metadata, reference) || !isContractPreviewShape(metadata.preview)) {
+    return false;
+  }
+  if (!binding) return true;
+  const { acceptance, proposal } = metadata.preview;
+  if (
+    acceptance.jobId !== binding.jobId
+    || acceptance.estimateRevision !== binding.estimateRevision
+    || acceptance.packetDigest !== binding.packetDigest
+  ) {
+    return false;
+  }
+  if (
+    !acceptance.proposalPaper
+    || acceptance.proposalPaper.sha256 !== binding.proposalPaper.sha256
+    || acceptance.proposalPaper.previewSha256 !== binding.proposalPaper.previewSha256
+  ) {
+    return false;
+  }
+  return previewDigest(proposal) === binding.proposalPaper.previewSha256;
+}
 
 // The same bounded waits as the stores' shared rename retry (`renameStoreFile`). On Windows a directory rename answers
 // EPERM both while any file inside it is held open (an indexer or scanner reading a new PDF) and when the destination
@@ -192,14 +252,21 @@ export function paperStore(directory: string) {
     readPreview(reference: KeptDrawPaper): PaperDescription {
       const { metadata } = readEntry(reference.sha256);
       const preview = checkPreview(metadata, reference);
-      if (preview.layout?.name === 'proposal-condensed') return damaged(reference.sha256);
+      if (preview.layout?.name === proposalPaperLayout.name || preview.layout?.name === contractPacketLayout.name) {
+        return damaged(reference.sha256);
+      }
       return preview as PaperDescription;
     },
     readProposalPreview(reference: KeptDrawPaper): ProposalPaperDocument {
       const { metadata } = readEntry(reference.sha256);
       const preview = checkPreview(metadata, reference);
-      if (preview.layout?.name !== 'proposal-condensed') return damaged(reference.sha256);
+      if (preview.layout?.name !== proposalPaperLayout.name) return damaged(reference.sha256);
       return preview as ProposalPaperDocument;
+    },
+    readContractPreview(reference: KeptDrawPaper, binding?: ContractPaperBinding): ContractPacketDocument {
+      const { metadata } = readEntry(reference.sha256);
+      if (!describesKeptContract(metadata, reference, binding)) return damaged(reference.sha256);
+      return metadata.preview;
     },
   };
 }

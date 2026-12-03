@@ -87,7 +87,10 @@ test('the catalog lists every operation once, with its CLI command, MCP tool, HT
   const names = operations.map((operation) => operation.name);
   const tools = operations.map((operation) => operation.tool);
   assert.deepEqual(names.filter((name) => name.startsWith('contract.')).sort(), [
-    'contract.attach_signed_copy', 'contract.read', 'contract.read_signed_copy', 'contract.record_signed', 'contract.void_signing',
+    'contract.attach_signed_copy', 'contract.keep_paper', 'contract.read', 'contract.read_signed_copy', 'contract.record_signed', 'contract.void_signing',
+  ]);
+  assert.deepEqual(names.filter((name) => name.startsWith('paper.')).sort(), [
+    'paper.contract', 'paper.draw', 'paper.estimate', 'paper.invoice', 'paper.letterhead',
   ]);
   assert.equal(new Set(names).size, names.length);
   assert.equal(new Set(tools).size, tools.length);

@@ -6,7 +6,7 @@ import { invalid, OperationFailure } from './catalog.ts';
 import { wordingBackupFiles } from './documents-store.ts';
 import { drawsBackupFiles } from './draws-store.ts';
 import { jobBackupFiles } from './job-store.ts';
-import { describesKeptPdf, keepsPreview, keptPaperPaths, paperBackupFiles, stagedInvoicePaperPaths, stagedProposalPaperPaths } from './paper-store.ts';
+import { describesKeptContract, describesKeptPdf, keepsPreview, keptPaperPaths, paperBackupFiles, stagedInvoicePaperPaths, stagedProposalPaperPaths, type PaperMetadata } from './paper-store.ts';
 import { scheduleBackupFiles } from './schedule-store.ts';
 import { themeBackupFiles } from './theme-store.ts';
 import type { KeptDrawPaper } from '../src/documents/paper.ts';
@@ -135,7 +135,14 @@ function record(entries: Map<string, KeptEntry>, path: string): Record<string, u
 const held = (path: string) => stores.some((store) => store.record === path) || /^paper\/[a-f0-9]{64}\/file\.json$/.test(path);
 const table = (value: unknown) => (value && typeof value === 'object' && !Array.isArray(value) ? value : {}) as Record<string, unknown>;
 
-type CommittedPaper = { reference: unknown; staged: boolean; stageKind: 'invoice' | 'proposal'; label: string; details: Record<string, unknown> };
+type CommittedPaper = {
+  reference: unknown;
+  staged: boolean;
+  stageKind: 'invoice' | 'proposal';
+  label: string;
+  details: Record<string, unknown>;
+  verifyMetadata?: (metadata: PaperMetadata, reference: KeptDrawPaper) => boolean;
+};
 
 /**
  * Every kept PDF that the snapshotted Billing and Draws records commit to: each kept standalone or Draw composite
@@ -179,6 +186,39 @@ function committedPapers(billing: Record<string, unknown>, draws: Record<string,
           details: { jobId, revision: accepted.estimateRevision, paper: 'proposal' },
         });
       }
+      if (accepted.contractPaper !== undefined || accepted.contractLayout !== undefined) {
+        const expectedProposal = table(accepted.proposalPaper);
+        const expectedContractProposal = accepted.contractProposalPaper !== undefined ? table(accepted.contractProposalPaper) : null;
+        const expectedPacket = table(accepted.packet);
+        const proposalRefValid = typeof expectedProposal.sha256 === 'string'
+          && /^[a-f0-9]{64}$/.test(expectedProposal.sha256)
+          && typeof expectedProposal.previewSha256 === 'string'
+          && /^[a-f0-9]{64}$/.test(expectedProposal.previewSha256);
+        const contractProposalMatches = !expectedContractProposal || (
+          expectedContractProposal.sha256 === expectedProposal.sha256
+          && expectedContractProposal.previewSha256 === expectedProposal.previewSha256
+        );
+        papers.push({
+          reference: accepted.contractPaper,
+          staged: false,
+          stageKind: 'proposal',
+          label: 'the kept contract for revision ' + String(accepted.estimateRevision) + ' of job ' + jobId,
+          details: { jobId, revision: accepted.estimateRevision, paper: 'contract' },
+          verifyMetadata(metadata, reference) {
+            if (!proposalRefValid || !contractProposalMatches) return false;
+            if (typeof accepted.estimateRevision !== 'number' || typeof expectedPacket.digest !== 'string') return false;
+            return describesKeptContract(metadata, reference, {
+              jobId,
+              estimateRevision: accepted.estimateRevision,
+              packetDigest: expectedPacket.digest,
+              proposalPaper: {
+                sha256: expectedProposal.sha256 as string,
+                previewSha256: expectedProposal.previewSha256 as string,
+              },
+            });
+          },
+        });
+      }
     }
     for (const item of Array.isArray(book.draws) ? book.draws : []) {
       const draw = table(item);
@@ -202,11 +242,19 @@ function committedPapers(billing: Record<string, unknown>, draws: Record<string,
   return papers;
 }
 
-function verifyKeptPair(pdf: KeptEntry | undefined, metadata: KeptEntry | undefined, reference: KeptDrawPaper, sha256: string) {
+function verifyKeptPair(
+  pdf: KeptEntry | undefined,
+  metadata: KeptEntry | undefined,
+  reference: KeptDrawPaper,
+  sha256: string,
+  verifyMetadata?: (metadata: PaperMetadata, reference: KeptDrawPaper) => boolean,
+) {
   if (!pdf || !metadata || pdf.sha256 !== sha256 || !metadata.bytes) return false;
   try {
     const described = JSON.parse(metadata.bytes.toString('utf8')) as unknown;
-    return describesKeptPdf(described, sha256, pdf.byteLength) && keepsPreview(described, reference);
+    return describesKeptPdf(described, sha256, pdf.byteLength)
+      && keepsPreview(described, reference)
+      && (verifyMetadata ? verifyMetadata(described, reference) : true);
   } catch {
     return false;
   }
@@ -244,13 +292,13 @@ function checkCommittedPapers(
   draws: Record<string, unknown>,
 ) {
   let promotedAny = false;
-  for (const { reference, staged, stageKind, label, details } of committedPapers(billing, draws)) {
+  for (const { reference, staged, stageKind, label, details, verifyMetadata } of committedPapers(billing, draws)) {
     const { sha256, previewSha256 } = table(reference);
     const valid = typeof sha256 === 'string' && /^[a-f0-9]{64}$/.test(sha256) && typeof previewSha256 === 'string';
     const paths = valid ? keptPaperPaths(sha256) : undefined;
     const pdf = paths && entries.get(paths.pdf);
     const metadata = paths && entries.get(paths.metadata);
-    let whole = valid && verifyKeptPair(pdf, metadata, reference as KeptDrawPaper, sha256);
+    let whole = valid && verifyKeptPair(pdf, metadata, reference as KeptDrawPaper, sha256, verifyMetadata);
     if (!whole && valid && staged && !pdf && !metadata) {
       const promoted = readStagedPair(directory, sha256, reference as KeptDrawPaper, stageKind);
       if (promoted) {

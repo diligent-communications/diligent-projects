@@ -4,12 +4,13 @@ import {
 } from '../src/draws/contract.ts';
 import { DrawsError, type DrawBook } from '../src/draws/model.ts';
 import {
-  baseRevisionField, idPattern, jobIdField, readJobOrThrow, writeFields,
+  baseRevisionField, idPattern, jobIdField, OperationFailure, readJobOrThrow, writeFields,
   type FieldSchema, type OperationContext, type OperationDefinition, type Workflow,
 } from './catalog.ts';
 import { decodeBillDocument, DrawsRefusal, readAcceptedEstimatePacket, revisionedWrite, storeBillBytes, type DrawsContext } from './draws-operations.ts';
-import { drawsStoreFor, sha256Bytes, type DrawsRecord } from './draws-store.ts';
+import { drawsStoreFor, ownValue, sha256Bytes, type DrawsRecord } from './draws-store.ts';
 import { estimateLockState } from './estimate-lock.ts';
+import { finishProposalPaper, keepContractPaper } from './paper-operations.ts';
 
 function acceptedEstimate(context: OperationContext, record: DrawsRecord | null, jobId: string): ContractAcceptance {
   const job = readJobOrThrow(context.store, jobId);
@@ -113,6 +114,141 @@ export const contractOperations: readonly OperationDefinition[] = [
   writeOperation('contract.void_signing', 'Void a contract signing', 'Void the current signing with a reason. Keep its record and signed copy for history.', {
     reason: { type: 'string', description: 'Reason for voiding the signing, up to 300 characters.' },
   }, ['reason'], (book, acceptance, input, _context, audit) => voidContractSigning(book, acceptance, input.reason as string, audit), true),
+  {
+    name: 'contract.keep_paper',
+    tool: 'contract_keep_paper',
+    title: 'Keep a verified contract PDF',
+    description: 'Compose, verify, and keep the immutable contract PDF (contract-composed v1) for the current locked estimate acceptance, bound by accepted revision, packet digest, and its kept proposal PDF. Refuses missing or sample setup, stale revisions, or duplicate keeps; replays the exact receipt by requestId.',
+    access: 'write',
+    revisioned: true,
+    idempotent: true,
+    destructive: false,
+    subject: 'Draw book',
+    app: 'Agents only for now',
+    appRoutes: [],
+    input: {
+      properties: writeFields(
+        baseRevisionField('Saved Draw book revision from contract.read or draws.get_book.'),
+        {
+          estimateRevision: { type: 'integer', minimum: 1, description: 'Current locked accepted estimate revision to bind and keep.' },
+          packetDigest: { type: 'string', pattern: '^[a-f0-9]{64}$', description: 'SHA-256 digest of the current locked accepted estimate packet.' },
+          projectName: { type: 'string', maxLength: 200, description: 'Optional project name frozen on the kept contract. Defaults to the accepted site label when omitted or blank.' },
+          additionalOwnerName: { type: 'string', maxLength: 200, description: 'Optional additional owner name printed on the signature block.' },
+          includeAdditionalOwner: { type: 'boolean', description: 'Whether to print the optional additional owner signature line (defaults to true).' },
+        },
+      ),
+      required: ['jobId', 'baseRevision', 'requestId', 'estimateRevision', 'packetDigest'],
+      additionalProperties: false,
+    },
+    run(context, input) {
+      const now = context.now();
+      const draws: DrawsContext = { store: drawsStoreFor(context.store), actor: context.actor, now: () => now };
+      const jobId = input.jobId as string;
+      const requestId = input.requestId as string;
+      const existing = draws.store.read(jobId);
+      if (existing && !ownValue(existing.journal, requestId) && existing.revision === input.baseRevision) {
+        const target = existing.book.acceptedPackets?.slice().reverse().find((item) => item.estimateRevision === input.estimateRevision);
+        if (target?.proposalPaperStaged) finishProposalPaper(draws.store, jobId, target);
+      }
+      return revisionedWrite(context.store, draws, 'contract.keep_paper', input, (book) => {
+        const job = readJobOrThrow(context.store, jobId);
+        const lock = estimateLockState(context.store, draws.store.read(jobId), job);
+        if (!lock.locked) {
+          throw new DrawsRefusal('estimate_unlocked', 'Accept and lock the estimate before keeping the contract PDF.');
+        }
+        if (lock.acceptedRevision === null) {
+          throw new OperationFailure('accepted_revision_unavailable', 'The accepted estimate revision is unavailable.', { jobId });
+        }
+        const requestedRevision = input.estimateRevision as number;
+        const requestedDigest = input.packetDigest as string;
+        if (requestedRevision !== lock.acceptedRevision) {
+          throw new DrawsRefusal(
+            'estimate_revision_changed',
+            `The current locked acceptance is revision ${lock.acceptedRevision}, not ${requestedRevision}. Reload and try again.`,
+            { acceptedRevision: lock.acceptedRevision, estimateRevision: requestedRevision },
+          );
+        }
+        const entry = readAcceptedEstimatePacket(book, lock.acceptedRevision);
+        if (!entry) {
+          throw new OperationFailure(
+            'proposal_missing',
+            'This accepted estimate has no frozen acceptance packet or kept proposal PDF to compose into a contract.',
+            { jobId, revision: lock.acceptedRevision },
+          );
+        }
+        if (entry.packet.digest !== requestedDigest) {
+          throw new DrawsRefusal(
+            'estimate_revision_changed',
+            'The current locked acceptance packet changed. Reload the acceptance before keeping the contract PDF.',
+            { acceptedRevision: lock.acceptedRevision, packetDigest: entry.packet.digest, requestedPacketDigest: requestedDigest },
+          );
+        }
+        if (entry.contractPaper !== undefined || entry.contractLayout !== undefined) {
+          throw new OperationFailure(
+            'contract_paper_exists',
+            'This accepted estimate already has a kept contract PDF. Its first kept copy is immutable.',
+            {
+              jobId,
+              estimateRevision: entry.estimateRevision,
+              packetDigest: entry.packet.digest,
+              sha256: entry.contractPaper?.sha256 ?? null,
+            },
+          );
+        }
+
+        const kept = keepContractPaper(context.store, jobId, entry, now, {
+          ...(input.projectName !== undefined ? { projectName: input.projectName as string } : {}),
+          ...(input.additionalOwnerName !== undefined ? { additionalOwnerName: input.additionalOwnerName as string } : {}),
+          ...(input.includeAdditionalOwner !== undefined ? { includeAdditionalOwner: input.includeAdditionalOwner as boolean } : {}),
+        });
+
+        const entries = book.acceptedPackets ?? [];
+        let targetIndex = -1;
+        for (let i = entries.length - 1; i >= 0; i -= 1) {
+          const candidate = entries[i]!;
+          if (
+            candidate.estimateRevision === entry.estimateRevision
+            && candidate.acceptedAt === entry.acceptedAt
+            && candidate.packet.digest === entry.packet.digest
+          ) {
+            targetIndex = i;
+            break;
+          }
+        }
+        if (targetIndex === -1) {
+          throw new OperationFailure('paper_file_damaged', 'The accepted estimate entry disappeared before commit.', {
+            jobId,
+            revision: entry.estimateRevision,
+          });
+        }
+        const updatedEntries = entries.map((item, index) => (index === targetIndex
+          ? {
+              ...item,
+              contractPaper: kept.reference,
+              contractLayout: 1 as const,
+              contractProposalPaper: kept.proposalPaper,
+              contractProjectName: kept.projectName,
+              contractKeptAt: now,
+            }
+          : item));
+        const nextBook: DrawBook = { ...book, acceptedPackets: updatedEntries };
+        return {
+          book: nextBook,
+          data: {
+            estimateRevision: entry.estimateRevision,
+            packetDigest: entry.packet.digest,
+            proposalSha256: kept.proposalPaper.sha256,
+            keptAt: now,
+            projectName: kept.projectName,
+            paper: kept.reference,
+            fileName: kept.fileName,
+            byteLength: kept.byteLength,
+            layout: kept.layout,
+          },
+        };
+      });
+    },
+  },
 ];
 
 export const contractWorkflow: Workflow = {
@@ -121,11 +257,18 @@ export const contractWorkflow: Workflow = {
     unknown_document: 404,
     estimate_not_accepted: 409,
     estimate_unlocked: 409,
+    accepted_revision_unavailable: 409,
     contract_already_signed: 409,
+    contract_paper_exists: 409,
+    proposal_missing: 409,
     estimate_revision_changed: 409,
     contract_not_signed: 409,
     contract_document_exists: 409,
     document_too_large: 413,
+    paper_file_damaged: 500,
+    logo_digest_mismatch: 500,
+    paper_render_failed: 500,
+    paper_not_saved: 503,
     document_write_unverified: 503,
     document_write_busy: 423,
   },

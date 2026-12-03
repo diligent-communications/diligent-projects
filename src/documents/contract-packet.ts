@@ -1,6 +1,6 @@
 import type { jsPDF } from 'jspdf';
 import { businessLetterhead, type Business, type BusinessLetterhead } from '../billing/model.ts';
-import { unknownWordingField, wordingField } from '../billing/wording-fields.ts';
+import { sampleWordingNotice, unknownWordingField, wordingField } from '../billing/wording-fields.ts';
 import { formatMoney, type DrawPricing } from '../draws/model.ts';
 import { sha256Hex } from '../draws/packet.ts';
 import { estimatePacketDigest, type Packet } from '../jobs/packet.ts';
@@ -18,7 +18,7 @@ import {
   type ContractPricing,
 } from './contract-paper.ts';
 import { framePaper, paperFallbackFaces, paperTextHelpers, type PaperCommand } from './paper-frame.ts';
-import type { PaperDescription, PaperIdentity, PaperLayout, PaperLogo } from './paper.ts';
+import type { KeptDrawPaper, PaperDescription, PaperIdentity, PaperLayout, PaperLogo } from './paper.ts';
 import {
   checkPaperWrapWhitespace,
   measureWinAnsiText,
@@ -35,7 +35,7 @@ import {
 import { renderPaperFrame } from './render-paper.ts';
 import { papers as wordingPapers } from './wording.ts';
 
-export const contractPacketLayout = contractPaperLayout;
+export const contractPacketLayout = { name: 'contract-composed', version: 1 } as const;
 
 /** Opt-in fallback text mode bound to the composed contract packet layout version. */
 export function contractPacketTextMode(paper: { layout: PaperLayout }): PaperTextMode | undefined {
@@ -96,6 +96,8 @@ export type ContractPacketInput = {
   accepted: AcceptedContractSource;
   /** Verified frozen Condensed proposal preview representation kept for the same acceptance. */
   proposal: ProposalPaperDocument | null | undefined;
+  /** Verified kept proposal paper reference bound into the composed contract acceptance record when kept. */
+  proposalPaper?: KeptDrawPaper;
   /** Install-local registration details (and fallback signer/letterhead if blank at acceptance). */
   business?: Partial<Business> | null;
   /** Optional logo when the frozen proposal had no logo; must match if the proposal already froze one. */
@@ -129,6 +131,8 @@ export type ContractPacketDocument = {
     acceptedDate: string;
     packetDigest: string;
     pricingKind: 'fixed_price' | 'cost_plus';
+    /** Verified kept proposal paper reference when composed from kept proposal custody. */
+    proposalPaper?: KeptDrawPaper;
   };
   /** Approved contract sections (cover, terms and signatures, construction defect notice, Notice to Customer). */
   contract: PaperDescription;
@@ -571,18 +575,26 @@ function expandContractSlot(
 function expandWording(
   wording: ContractPaperWording | null | undefined,
   fields: Record<string, string | undefined>,
+  frozenTermsBody: string,
 ): ContractPaperWording | undefined {
-  if (!wording) return undefined;
   const result: ContractPaperWording = {};
-  if (wording.terms) {
+  let hasAny = false;
+  if (frozenTermsBody.trim().length > 0) {
+    // Already-frozen nonblank acceptance wording was expanded at acceptance time; preserve verbatim without a second expansion.
+    const isSampleStamped = frozenTermsBody.trimStart().startsWith(sampleWordingNotice);
+    result.terms = { body: frozenTermsBody, sample: isSampleStamped };
+    hasAny = true;
+  } else if (wording?.terms) {
     result.terms = {
       ...wording.terms,
       body: expandContractSlot('contract.terms', 'body', wording.terms.body, fields),
     };
-  } else if (wording.terms === null) {
+    hasAny = true;
+  } else if (wording?.terms === null) {
     result.terms = null;
+    hasAny = true;
   }
-  if (wording.defectNotice) {
+  if (wording?.defectNotice) {
     result.defectNotice = {
       ...wording.defectNotice,
       body: expandContractSlot('contract.defect_notice', 'body', wording.defectNotice.body, fields),
@@ -593,10 +605,12 @@ function expandWording(
         ? { citation: expandContractSlot('contract.defect_notice', 'citation', wording.defectNotice.citation, fields) }
         : {}),
     };
-  } else if (wording.defectNotice === null) {
+    hasAny = true;
+  } else if (wording?.defectNotice === null) {
     result.defectNotice = null;
+    hasAny = true;
   }
-  if (wording.customerNotice) {
+  if (wording?.customerNotice) {
     const notice: ContractLoadedPaper = {
       ...wording.customerNotice,
       body: expandContractSlot('contract.customer_notice', 'body', wording.customerNotice.body, fields),
@@ -611,21 +625,35 @@ function expandWording(
         : {}),
     };
     result.customerNotice = notice;
-  } else if (wording.customerNotice === null) {
+    hasAny = true;
+  } else if (wording?.customerNotice === null) {
     result.customerNotice = null;
+    hasAny = true;
   }
-  return result;
+  return hasAny ? result : undefined;
+}
+
+function validateProposalPaperReference(reference: KeptDrawPaper | undefined): KeptDrawPaper | undefined {
+  if (reference === undefined) return undefined;
+  const hex64 = /^[0-9a-f]{64}$/;
+  if (!isRecord(reference) || typeof reference.sha256 !== 'string' || !hex64.test(reference.sha256)
+    || typeof reference.previewSha256 !== 'string' || !hex64.test(reference.previewSha256)) {
+    throw new ContractCompositionError('proposal_damaged', 'Kept accepted proposal reference is invalid.');
+  }
+  return { sha256: reference.sha256, previewSha256: reference.previewSha256 };
 }
 
 function prepareContractInput(input: ContractPacketInput): {
   packet: AcceptedContractPacket;
   proposal: ProposalPaperDocument;
+  proposalPaper?: KeptDrawPaper;
   acceptedDate: string;
   pricing: ContractPricing;
   contractInput: ContractPaperInput;
 } {
   const packet = verifyAcceptedSource(input.accepted);
   const { acceptedDate, proposal } = resolveAndVerifyProposal(input.accepted, packet, input.proposal, input.acceptedDate);
+  const proposalPaperRef = validateProposalPaperReference(input.proposalPaper);
   const pricing = buildVerifiedPricing(packet);
 
   validateLogoShape(input.logo, 'acceptance_invalid', 'Contract');
@@ -677,7 +705,7 @@ function prepareContractInput(input: ContractPacketInput): {
     estimateRevision: String(packet.revision),
     acceptedDate,
   };
-  const wording = expandWording(input.wording, wordingFields);
+  const wording = expandWording(input.wording, wordingFields, packet.contract.wording);
 
   const projectName = input.projectName?.trim() || packet.siteLabel.trim();
 
@@ -704,7 +732,7 @@ function prepareContractInput(input: ContractPacketInput): {
     requireCustomerReady: false,
   };
 
-  return { packet, proposal, acceptedDate, pricing, contractInput };
+  return { packet, proposal, ...(proposalPaperRef ? { proposalPaper: proposalPaperRef } : {}), acceptedDate, pricing, contractInput };
 }
 
 /** Validate acceptance, proposal association, and pricing facts, then return contract readiness without throwing on missing setup. */
@@ -718,7 +746,7 @@ export function contractPacketReadiness(input: ContractPacketInput): ContractPap
  * proposal preview. Preserves the proposal untouched while binding fixed-price or Cost-Plus agreement pages ahead of it.
  */
 export function composeContractPacket(input: ContractPacketInput): ContractPacketDocument {
-  const { packet, proposal, acceptedDate, pricing, contractInput } = prepareContractInput(input);
+  const { packet, proposal, proposalPaper: proposalPaperRef, acceptedDate, pricing, contractInput } = prepareContractInput(input);
   const readiness = contractPaperReadiness(contractInput);
   if (input.requireCustomerReady && !readiness.customerReady) {
     throw new ContractCompositionError(
@@ -748,6 +776,7 @@ export function composeContractPacket(input: ContractPacketInput): ContractPacke
       acceptedDate,
       packetDigest: packet.digest,
       pricingKind: pricing.kind,
+      ...(proposalPaperRef ? { proposalPaper: proposalPaperRef } : {}),
     },
     contract,
     proposal: frozenProposal,
@@ -991,6 +1020,7 @@ export function contractPacketIdentity(paper: ContractPacketDocument): PaperIden
   };
 }
 
-export function contractPacketFileName(jobId: string): string {
-  return contractPaperFileName(jobId);
+export function contractPacketFileName(jobId: string, draft = false): string {
+  const base = contractPaperFileName(jobId);
+  return draft ? base.replace(/\.pdf$/i, '-draft.pdf') : base;
 }
