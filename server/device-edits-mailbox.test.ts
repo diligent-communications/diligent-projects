@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { OperationFailure } from './catalog.ts';
 import { deviceMailboxFor } from './device-edits-mailbox.ts';
@@ -27,12 +27,19 @@ function fixture(t: TestContext) {
   return { mailbox, path: join(directory, 'device-edits.json'), input };
 }
 
-function observeRenames(t: TestContext, path: string, before: () => void) {
+/** This write's own stage beside device-edits.json: `device-edits.json.<uuid>.tmp` (see jobs-stage). */
+const mailboxStagePattern = /^device-edits\.json\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
+/** Any mailbox stage or ownership record left beside device-edits.json. */
+const mailboxStages = (path: string) => fs.readdirSync(dirname(path))
+  .filter((name) => mailboxStagePattern.test(name) || name.startsWith('.staging-device-edits+'));
+
+function observeRenames(t: TestContext, path: string, before: (stage: string) => void) {
   const rename = fs.renameSync;
   const stub = t.mock.method(fs, 'renameSync', (stage: fs.PathLike, destination: fs.PathLike) => {
-    assert.equal(stage, `${path}.new`);
+    assert.equal(dirname(String(stage)), dirname(path));
+    assert.match(basename(String(stage)), mailboxStagePattern);
     assert.equal(destination, path);
-    before();
+    before(String(stage));
     rename(stage, destination);
   });
   syncBuiltinESMExports();
@@ -49,10 +56,10 @@ test('mailbox rename retries preserve one command, its original lease, and same-
   const chosenAt = Date.now();
   const errors = ['EPERM', 'EBUSY', 'EACCES'];
   let staged: Buffer | undefined;
-  const attempts = observeRenames(t, path, () => {
+  const attempts = observeRenames(t, path, (stage) => {
     assert.deepEqual(fs.readFileSync(path), original);
     assert.throws(() => mailbox.result(input.requestId), { code: 'unknown_device_request' });
-    const bytes = fs.readFileSync(`${path}.new`);
+    const bytes = fs.readFileSync(stage);
     staged ??= bytes;
     assert.deepEqual(bytes, staged);
     const code = errors.shift();
@@ -61,7 +68,7 @@ test('mailbox rename retries preserve one command, its original lease, and same-
   const accepted = mailbox.accept(input, actor);
   assert.deepEqual(accepted, { requestId: input.requestId, status: 'accepted', expiresAt: chosenAt + 10_000 });
   assert.equal(attempts.callCount(), 4);
-  assert.equal(fs.existsSync(`${path}.new`), false);
+  assert.deepEqual(mailboxStages(path), [], 'no stage or ownership record is left');
   assert.equal(mailbox.result(input.requestId).status, 'waiting');
   assert.deepEqual(mailbox.exchange(owner, { status: 'ready', subjects: [snapshot] }).command, { ...input, expiresAt: accepted.expiresAt });
   assert.deepEqual(mailbox.accept(input, actor), accepted);
@@ -80,7 +87,8 @@ test('mailbox rename exhaustion leaves the original claim bytes and owner, and p
   assert.throws(() => mailbox.claim(owner, input.requestId), (error) => error === lockedError);
   assert.equal(attempts.callCount(), 5);
   assert.deepEqual(fs.readFileSync(path), original);
-  assert.ok(fs.existsSync(`${path}.new`));
+  // This write's own stage was removed at once, since Windows allowed it; nothing else was written beside the mailbox.
+  assert.deepEqual(mailboxStages(path), []);
   assert.equal(mailbox.result(input.requestId).status, 'waiting');
   assert.deepEqual(mailbox.accept(input, actor), accepted);
   assert.throws(() => mailbox.claim({ ...owner, sessionId: 'other-page' }, input.requestId), { code: 'wrong_session' });
@@ -90,7 +98,7 @@ test('mailbox rename exhaustion leaves the original claim bytes and owner, and p
   assert.deepEqual(mailbox.claim(owner, input.requestId), { claimed: true });
   assert.deepEqual(mailbox.claim(owner, input.requestId), { claimed: false });
   assert.equal(mailbox.result(input.requestId).status, 'claimed');
-  assert.equal(fs.existsSync(`${path}.new`), false);
+  assert.deepEqual(mailboxStages(path), []);
   assert.equal(attempts.callCount(), 6);
 });
 
@@ -145,7 +153,7 @@ for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
     assert.equal(attempts.callCount(), 5, 'the shared bounded schedule');
     // No receipt was recorded and the page is handed no command; the previous mailbox bytes stay.
     assert.deepEqual(fs.readFileSync(path), original);
-    assert.ok(fs.existsSync(`${path}.new`), 'the fixed stage stays for the next write to reuse');
+    assert.deepEqual(mailboxStages(path), [], 'each refused write removed its own stage, since Windows allowed it');
     assert.throws(() => mailbox.result(input.requestId), { code: 'unknown_device_request' });
     assert.equal(mailbox.exchange(owner, { status: 'ready', subjects: [snapshot] }).command, null);
     // Existing refusals keep their answers without a write.
@@ -170,7 +178,7 @@ for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
     assert.ok(repeat.ok);
     assert.deepEqual(repeat.result, accepted.result);
     assert.equal(attempts.callCount(), 6, 'a replay writes nothing');
-    assert.equal(fs.existsSync(`${path}.new`), false);
+    assert.deepEqual(mailboxStages(path), []);
     assert.equal(JSON.parse(fs.readFileSync(path, 'utf8')).receipts.length, 1);
   });
 }
@@ -201,11 +209,12 @@ test('after a held acceptance, a retry meets the existing refusals when the page
 test('a sharing-class failure staging the acceptance keeps its own error, with no rename and no receipt', (t) => {
   const { mailbox, path, input, act } = catalogFixture(t);
   const original = fs.readFileSync(path);
-  const write = fs.writeFileSync;
+  const open = fs.openSync;
   const held = Object.assign(new Error('synthetic EBUSY staging the mailbox'), { code: 'EBUSY', syscall: 'open' });
-  const stub = t.mock.method(fs, 'writeFileSync', (...args: Parameters<typeof fs.writeFileSync>) => {
-    if (String(args[0]) === `${path}.new`) throw held;
-    return write(...args);
+  // Each write creates its own stage `device-edits.json.<uuid>.tmp`; refuse creating it.
+  const stub = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+    if (mailboxStagePattern.test(basename(String(args[0])))) throw held;
+    return open(...args);
   });
   syncBuiltinESMExports();
   t.after(() => {
