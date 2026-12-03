@@ -10,7 +10,7 @@ import { isSharingError, renameStoreFile } from './rename-store-file.ts';
 
 // Backups exclude .staging-* directories. No committed attachment or paper lives here.
 const stageFolder = '.staging-job-attachments';
-const recordName = /^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.json$/;
+const recordName = /^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.json$/i;
 const schema = 'job-attachment-stage/v2';
 const activeStages = new Set<string>();
 const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
@@ -28,6 +28,7 @@ type Claim = {
   sha256: string;
 };
 type Receipt = { path: string; info: BigIntStats; claim: Claim; seal?: Fingerprint };
+type ReceiptScan = { entries: Receipt[]; incomplete: boolean };
 
 export class AttachmentPublicationBusy extends Error {
   constructor(cause: unknown) {
@@ -72,6 +73,27 @@ function stageRoot(directory: string, create: boolean) {
   return root;
 }
 
+/** Check the owned parents in order before inspecting anything within a job's attachment directory. */
+export function attachmentDirectory(directory: string, jobId: string, create = false) {
+  const documents = resolve(directory, 'documents');
+  const documentsEntry = stat(documents);
+  if (!documentsEntry) {
+    if (!create) return;
+    mkdirSync(documents);
+  } else if (!documentsEntry.isDirectory()) {
+    throw new Error('document_id_exists');
+  }
+  const folder = join(documents, jobId);
+  const jobEntry = stat(folder);
+  if (!jobEntry) {
+    if (!create) return;
+    mkdirSync(folder);
+  } else if (!jobEntry.isDirectory() || !readdirSync(documents).includes(jobId)) {
+    throw new Error('document_id_exists');
+  }
+  return folder;
+}
+
 function fingerprint(info: BigIntStats, sha256: string): Fingerprint {
   return { size: Number(info.size), mtime: info.mtimeNs.toString(), ctime: info.ctimeNs.toString(), sha256 };
 }
@@ -112,7 +134,7 @@ export function parseDocumentMetadata(text: string, id: string): JobDocument | u
 }
 
 function readReceipt(root: string, name: string): Receipt | undefined {
-  const id = recordName.exec(name)?.[1];
+  const id = recordName.exec(name)?.[1]?.toLowerCase();
   if (!id) return;
   const path = join(root, name);
   const info = stat(path);
@@ -143,7 +165,61 @@ function forget(receipt: Receipt) {
   rmSync(receipt.path);
 }
 
-function reclaim(root: string, receipt: Receipt) {
+function inspectReceipts(root: string): ReceiptScan {
+  const scan: ReceiptScan = { entries: [], incomplete: false };
+  for (const name of readdirSync(root)) {
+    const id = recordName.exec(name)?.[1]?.toLowerCase();
+    if (!id || activeStages.has(join(root, id + '.bytes'))) continue;
+    try {
+      const receipt = readReceipt(root, name);
+      if (receipt) scan.entries.push(receipt);
+      else scan.incomplete = true;
+    } catch {
+      // A UUID cannot tell us which destination an uninspected receipt might claim.
+      scan.incomplete = true;
+    }
+  }
+  return scan;
+}
+
+function sealedForPublication(receipt: Receipt) {
+  const { claim, seal } = receipt;
+  return seal?.size === claim.size && seal.sha256 === claim.sha256 ? seal : undefined;
+}
+
+function mayHavePublished(root: string, receipt: Receipt) {
+  if (!sealedForPublication(receipt)) return false;
+  const stage = stat(join(root, receipt.claim.id + '.bytes'));
+  return !stage || !plainFile(stage) || fileId(stage) !== receipt.claim.fileId;
+}
+
+function metadataIsUncontested(
+  root: string | undefined, scan: ReceiptScan | undefined, jobId: string, documentId: string, path: string, bytes: Buffer,
+) {
+  const aliasId = documentId + '.json';
+  if (aliasId.length > 76) return true; // Too long to be a payload ID.
+  if (scan?.incomplete) return false;
+  if (root && scan?.entries.some((receipt) =>
+    receipt.claim.jobId.toLowerCase() === jobId.toLowerCase()
+    && receipt.claim.documentId.toLowerCase() === aliasId.toLowerCase()
+    && mayHavePublished(root, receipt))) return false;
+
+  // A fully saved alias may already have retired its receipt. Its verified sidecar still establishes its role.
+  const aliasRecord = path + '.json';
+  const info = stat(aliasRecord);
+  if (!info) return true;
+  if (!plainFile(info) || !readdirSync(dirname(path)).includes(aliasId + '.json')) return false;
+  const metadata = parseDocumentMetadata(readFileSync(aliasRecord, 'utf8'), aliasId);
+  return sameFileState(info, stat(aliasRecord))
+    && !(metadata?.byteLength === bytes.length && metadata.sha256 === digest(bytes));
+}
+
+export function isUncontestedAttachmentMetadata(directory: string, jobId: string, documentId: string, path: string, bytes: Buffer) {
+  const root = stageRoot(directory, false);
+  return metadataIsUncontested(root, root ? inspectReceipts(root) : undefined, jobId, documentId, path, bytes);
+}
+
+function reclaim(root: string, receipt: Receipt, scan?: ReceiptScan) {
   if (!sameFileState(receipt.info, stat(receipt.path))) throw new Error('attachment_stage_changed');
   const stage = join(root, receipt.claim.id + '.bytes');
   const info = stat(stage);
@@ -152,33 +228,30 @@ function reclaim(root: string, receipt: Receipt) {
     rmSync(stage);
   } else {
     // The byte rename may already have succeeded. Keep the evidence until the store has saved metadata.
-    const { claim, seal } = receipt;
-    const folder = join(dirname(root), 'documents', claim.jobId);
+    const { claim } = receipt;
+    const folder = attachmentDirectory(dirname(root), claim.jobId);
+    if (!folder) {
+      forget(receipt);
+      return;
+    }
     const destination = join(folder, claim.documentId);
     const published = stat(destination);
     if (published) {
+      const seal = sealedForPublication(receipt);
       const sidecar = destination + '.json';
       const metaInfo = stat(sidecar);
-      if (!seal || seal.size !== claim.size || seal.sha256 !== claim.sha256 || !metaInfo || !plainFile(metaInfo)
-        || !readdirSync(folder).includes(claim.documentId + '.json')
+      if (!seal || !metaInfo || !plainFile(metaInfo)) return;
+      const names = readdirSync(folder);
+      if (!names.includes(claim.documentId) || !names.includes(claim.documentId + '.json')
         || !matches(destination, published, claim, seal, true)) return;
-      const metadata = parseDocumentMetadata(readFileSync(sidecar, 'utf8'), claim.documentId);
+      const bytes = readFileSync(sidecar);
+      const metadata = parseDocumentMetadata(bytes.toString('utf8'), claim.documentId);
       if (metadata?.sha256 !== claim.sha256 || metadata.byteLength !== claim.size
+        || !metadataIsUncontested(root, scan ?? inspectReceipts(root), claim.jobId, claim.documentId, sidecar, bytes)
         || !sameFileState(metaInfo, stat(sidecar))) return;
     }
   }
   forget(receipt);
-}
-
-function* receipts(root: string) {
-  for (const name of readdirSync(root)) {
-    try {
-      const receipt = readReceipt(root, name);
-      if (receipt && !activeStages.has(join(root, receipt.claim.id + '.bytes'))) yield receipt;
-    } catch {
-      // Locked, damaged and unverified receipts cannot authorize removal.
-    }
-  }
 }
 
 /** Called by the listening writer at startup and on later attempts, between synchronous attachment writes. */
@@ -186,9 +259,10 @@ export function recoverAttachmentStages(directory: string) {
   try {
     const root = stageRoot(directory, false);
     if (!root) return;
-    for (const receipt of receipts(root)) {
+    const scan = inspectReceipts(root);
+    for (const receipt of scan.entries) {
       try {
-        reclaim(root, receipt);
+        reclaim(root, receipt, scan);
       } catch {
         // Windows sharing can outlast this attempt. Changed or unverified files stay in place.
       }
@@ -202,15 +276,21 @@ export function recoverAttachmentStages(directory: string) {
 export function attachmentPublication(directory: string, jobId: string, documentId: string, destination: string) {
   const root = stageRoot(directory, false);
   if (!root) return;
+  const scan = inspectReceipts(root);
   let changed = false;
-  for (const receipt of receipts(root)) {
-    const { claim, seal } = receipt;
-    if (claim.jobId !== jobId || claim.documentId !== documentId || !seal || seal.size !== claim.size || seal.sha256 !== claim.sha256
-      || stat(join(root, claim.id + '.bytes'))) continue;
+  for (const receipt of scan.entries) {
+    const { claim } = receipt;
+    const seal = sealedForPublication(receipt);
+    if (claim.jobId !== jobId || claim.documentId !== documentId || !seal) continue;
+    const stage = stat(join(root, claim.id + '.bytes'));
+    if (stage) {
+      changed ||= !plainFile(stage) || fileId(stage) !== claim.fileId;
+      continue;
+    }
     const info = stat(destination);
     if (info && matches(destination, info, claim, seal, true)) {
       return {
-        changed: false,
+        status: 'owned',
         complete() {
           try {
             forget(receipt);
@@ -222,7 +302,8 @@ export function attachmentPublication(directory: string, jobId: string, document
     }
     changed = true;
   }
-  if (changed) return { changed: true } as const;
+  if (changed) return { status: 'changed' } as const;
+  if (scan.incomplete) return { status: 'unavailable' } as const;
 }
 
 export function stageAttachmentBytes(directory: string, jobId: string, documentId: string, bytes: Buffer, sha256: string) {

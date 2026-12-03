@@ -375,7 +375,125 @@ test('metadata aliases leave saved attachment files intact', (t) => {
   assert.equal(existsSync(sidecar + '.json'), false);
 });
 
+for (const linkedParent of ['documents', 'job'] as const) {
+  test(`listener startup and idle recovery skip a linked ${linkedParent} parent`, async (t) => {
+    const f = fixture(t);
+    const remove = fs.rmSync;
+    const hold = t.mock.method(fs, 'rmSync', (path: fs.PathLike, options?: fs.RmOptions) => {
+      if (typeof path === 'string' && dirname(path) === f.stageRoot) throw new Error('receipt held');
+      remove(path, options);
+    });
+    syncBuiltinESMExports();
+    f.store.putDocument(jobId, document, bytes);
+    hold.mock.restore();
+    syncBuiltinESMExports();
+    const [record] = readdirSync(f.stageRoot);
+    assert.match(record, /\.json$/);
+
+    const folder = dirname(f.destination);
+    const parent = linkedParent === 'job' ? folder : dirname(folder);
+    const moved = join(f.directory, 'redirected-' + linkedParent);
+    renameSync(parent, moved);
+    symlinkSync(moved, parent, 'junction');
+    const metaPath = f.destination + '.json';
+    const expectedMeta = readFileSync(metaPath);
+    const inspect = fs.lstatSync;
+    const traverse = Object.assign(new Error('redirected child inspected'), { code: 'EIO' });
+    let redirectedInspections = 0;
+    let redirected = true;
+    t.mock.method(fs, 'lstatSync', (path: fs.PathLike, options?: fs.StatOptions) => {
+      if (redirected && typeof path === 'string'
+        && (path === f.destination || path === metaPath || (linkedParent === 'documents' && path === folder))) {
+        redirectedInspections += 1;
+        throw traverse;
+      }
+      return inspect(path, options);
+    });
+    syncBuiltinESMExports();
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    const listener = startLocalApi(f.directory, 0);
+    t.after(() => new Promise<void>((resolve) => listener.close(() => resolve())));
+    await once(listener, 'listening');
+    const startupInspections = redirectedInspections;
+    assert.deepEqual(readdirSync(f.stageRoot), [record]);
+    t.mock.timers.tick(30_000);
+    assert.deepEqual([startupInspections, redirectedInspections - startupInspections], [0, 0]);
+    assert.deepEqual(readdirSync(f.stageRoot), [record]);
+    assert.deepEqual(readFileSync(f.destination), bytes);
+    assert.deepEqual(readFileSync(metaPath), expectedMeta);
+
+    redirected = false;
+    rmSync(parent);
+    renameSync(moved, parent);
+    t.mock.timers.tick(30_000);
+    assert.deepEqual(readdirSync(f.stageRoot), []);
+    assert.deepEqual(f.store.readDocument(jobId, document.id)?.bytes, bytes);
+  });
+}
+
 for (const route of ['app', 'catalog']) {
+  test(`${route} refuses a metadata alias while the competing publication receipt cannot be read`, async (t) => {
+    const f = fixture(t);
+    const path = f.destination;
+    const metaPath = path + '.json';
+    const nestedPath = metaPath + '.json';
+    const metaBytes = Buffer.from(`${JSON.stringify({ ...document, byteLength: bytes.length, sha256: hashBytes(bytes) })}\n`);
+    const aliasRequest = { ...request, documentId: document.id + '.json', name: 'alias.json',
+      mediaType: 'application/json', bytesBase64: metaBytes.toString('base64'), requestId: 'same-alias-request' };
+    const rename = fs.renameSync;
+    const read = fs.readFileSync;
+    const failed = Object.assign(new Error('metadata held'), { code: 'EBUSY' });
+    const renameGuard = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+      if ((to === metaPath || to === nestedPath) && typeof from === 'string'
+        && dirname(from) === dirname(path)) throw failed;
+      rename(from, to);
+    });
+    syncBuiltinESMExports();
+    const original = await upload(t, route, f.store);
+    const alias = await upload(t, route, f.store, aliasRequest);
+    assert.equal((await original()).status, 500);
+    assert.equal((await alias()).status, 500);
+    renameGuard.mock.restore();
+    syncBuiltinESMExports();
+
+    const records = readdirSync(f.stageRoot);
+    assert.equal(records.length, 2);
+    const locked = records.map((name) => join(f.stageRoot, name))
+      .find((receipt) => readFileSync(receipt, 'utf8').includes('"documentId":"new.json"'));
+    assert.ok(locked);
+    const before = readFileSync(f.jobPath);
+    const receiptGuard = t.mock.method(fs, 'readFileSync', (file: Parameters<typeof read>[0], options?: Parameters<typeof read>[1]) => {
+      if (file === locked) throw Object.assign(new Error('receipt read held'), { code: 'EBUSY' });
+      return options === undefined ? read(file) : read(file, options);
+    });
+    syncBuiltinESMExports();
+    const refused = await original();
+    assert.equal(refused.status, 409, await refused.text());
+    assert.deepEqual(readdirSync(f.stageRoot), records);
+    assert.deepEqual(readFileSync(f.jobPath), before);
+    assert.deepEqual(readFileSync(path), bytes);
+    assert.deepEqual(readFileSync(metaPath), metaBytes);
+    assert.equal(existsSync(nestedPath), false);
+
+    receiptGuard.mock.restore();
+    syncBuiltinESMExports();
+    const reopened = createJobStore(f.directory);
+    recoverAttachmentStages(reopened.directory);
+    assert.deepEqual(readdirSync(f.stageRoot), records);
+    const retry = await upload(t, route, reopened, aliasRequest);
+    const accepted = await retry();
+    assert.equal(accepted.status, 200, await accepted.text());
+    const replay = await retry();
+    assert.equal(replay.status, 200);
+    if (route === 'catalog') assert.equal((await replay.json()).result.replayed, true);
+    assert.deepEqual(reopened.readDocument(jobId, aliasRequest.documentId)?.bytes, metaBytes);
+    assert.deepEqual(readFileSync(path), bytes);
+    assert.equal(reopened.readJob(jobId)?.revision, route === 'catalog' ? 2 : 1);
+    recoverAttachmentStages(reopened.directory);
+    assert.deepEqual(readdirSync(f.stageRoot), records.filter((name) => join(f.stageRoot, name) !== locked),
+      'the original receipt remains while its sidecar path is occupied');
+  });
+
   test(`${route} keeps the exact destination inspection error when its discard also fails`, async (t) => {
     const f = fixture(t);
     const inspect = fs.lstatSync;

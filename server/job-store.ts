@@ -16,7 +16,9 @@ import {
   type WriteMeta,
 } from '../src/jobs/revision.ts';
 import { renameStoreFile } from './rename-store-file.ts';
-import { attachmentPublication, parseDocumentMetadata, stageAttachmentBytes } from './attachment-stage.ts';
+import {
+  attachmentDirectory, attachmentPublication, isUncontestedAttachmentMetadata, parseDocumentMetadata, stageAttachmentBytes,
+} from './attachment-stage.ts';
 
 type Database = { jobs: Record<string, ServerJob> };
 export const jobBackupFiles = { record: 'jobs.json', files: /^documents\/[^/]+\/[^/]+$/ };
@@ -183,14 +185,7 @@ export function createJobStore(directory: string): JobStore {
     const metaName = `${document.id}.json`;
     requireId(metaName);
     const metaPath = confinedPath(directory, ['documents', jobId, metaName]);
-    const documents = confinedPath(directory, ['documents']);
-    const folder = confinedPath(directory, ['documents', jobId]);
-    const documentsEntry = lstatSync(documents, { throwIfNoEntry: false });
-    if (!documentsEntry) mkdirSync(documents);
-    else if (!documentsEntry.isDirectory()) throw new Error('document_id_exists');
-    const jobEntry = lstatSync(folder, { throwIfNoEntry: false });
-    if (!jobEntry) mkdirSync(folder);
-    else if (!jobEntry.isDirectory() || !readdirSync(documents).includes(jobId)) throw new Error('document_id_exists');
+    const folder = attachmentDirectory(directory, jobId, true)!;
 
     // Only ENOENT means an available name. lstat also sees links and aliases that existsSync or an unsuccessful
     // read could confuse with absence. An occupied name must belong to this exact ID, including its casing.
@@ -208,7 +203,7 @@ export function createJobStore(directory: string): JobStore {
       renameSync(metaTemp, metaPath);
     };
     // If an occupied metadata path cannot be read, the caller must not repair it.
-    const metadata = metaEntry ? readFileSync(metaPath, 'utf8') : undefined;
+    const metadata = metaEntry ? readFileSync(metaPath) : undefined;
     // A document ID names one file forever. Earlier revisions may still list it after it is removed from the job,
     // so stored bytes are never replaced: the same bytes are accepted as a repeat, different bytes are refused.
     if (bytesEntry || metaEntry) {
@@ -222,33 +217,19 @@ export function createJobStore(directory: string): JobStore {
       if (!existing || existing.length !== staged.byteLength || hashBytes(existing) !== staged.sha256) throw new Error('document_id_exists');
       if (!unchangedDocumentFile(bytesPath, bytesEntry)) throw new Error('document_id_exists');
       if (metadata !== undefined && metaEntry) {
-        if (!unchangedDocumentFile(metaPath, metaEntry)) throw new Error('document_id_exists');
-        const kept = parseDocumentMetadata(metadata, document.id);
+        const kept = parseDocumentMetadata(metadata.toString('utf8'), document.id);
         // The same ID also keeps its name and media type, so the job, document.read and the app's download never disagree.
         if (!kept || kept.name !== document.name || kept.mediaType !== document.mediaType
-          || kept.byteLength !== staged.byteLength || kept.sha256 !== staged.sha256) {
+          || kept.byteLength !== staged.byteLength || kept.sha256 !== staged.sha256
+          || !isUncontestedAttachmentMetadata(directory, jobId, document.id, metaPath, metadata)
+          || !unchangedDocumentFile(metaPath, metaEntry)) {
           throw new Error('document_id_exists');
-        }
-        // An attachment can itself occupy this name. Its own sidecar (or pending byte publication)
-        // establishes that role even when its contents also look like this document's metadata.
-        if (isDocumentId(metaName)) {
-          const otherPublication = attachmentPublication(directory, jobId, metaName, metaPath);
-          const otherRecordPath = confinedPath(folder, [metaName + '.json']);
-          const otherEntry = lstatSync(otherRecordPath, { throwIfNoEntry: false });
-          if (otherPublication) throw new Error('document_id_exists');
-          if (otherEntry?.isFile() && readdirSync(folder).includes(metaName + '.json')) {
-            const other = parseDocumentMetadata(readFileSync(otherRecordPath, 'utf8'), metaName);
-            const metadataBytes = Buffer.from(metadata);
-            if (other?.byteLength === metadataBytes.length && other.sha256 === hashBytes(metadataBytes)) {
-              throw new Error('document_id_exists');
-            }
-          }
         }
         staged.discard();
         return kept;
       }
       const publication = attachmentPublication(directory, jobId, document.id, bytesPath);
-      if (publication?.changed) throw new Error('document_id_exists');
+      if (publication && publication.status !== 'owned') throw new Error('document_id_exists');
       // A genuine sidecar is a complete metadata record. A payload may contain any JSON, including a
       // matching ID or even all metadata fields. A receipt for the exact renamed file settles that case.
       if (!publication && /\.json$/i.test(document.id)
