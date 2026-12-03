@@ -3,7 +3,7 @@ import { businessLetterhead, type BusinessLetterhead } from '../billing/model.ts
 import { wordingField } from '../billing/wording-fields.ts';
 import { sha256Hex } from '../draws/packet.ts';
 import { estimateRows, estimateTotalLabel, formatCents, formatQuantity, groupedEstimateAmounts, projectLine, readEstimateDraft, type EstimateAmounts, type EstimateCategory, type EstimateItem, type EstimateTemplate, type EstimateTableRow, type LineTableRow, type ProjectedLine, type StructuredEstimate } from '../estimate/model.ts';
-import { proposalContent, type ProposalCostRow, type ProposalRow } from '../estimate/proposal.ts';
+import { proposalContent, proposalRows, type ProposalCostRow, type ProposalRow } from '../estimate/proposal.ts';
 import { findScheduleTemplate, type ScheduleTemplate } from '../schedule/templates.ts';
 import type { IsoDate } from '../schedule/model.ts';
 import { canonicalJson, type JobDocument, type JobSnapshot, type LocalRecord } from './revision.ts';
@@ -73,6 +73,8 @@ export type Packet = {
   datedSchedule?: DatedSchedulePhase[];
   plans: Pick<JobDocument, 'id' | 'name' | 'sha256'>[];
   exclusions: ProposalCostRow[];
+  /** What the customer supplies, text only and outside every amount. Omitted when there are none. */
+  customerFurnished?: ProposalRow[];
   ownerObligations: ProposalRow[];
   business: BusinessLetterhead | null;
   contract: { wording: string; signerName: string; signerTitle: string; terms: null } | null;
@@ -225,6 +227,7 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
   const { amounts } = estimateTotalLabel(rows);
   const contractorChargeCents = amounts.totalCents;
   const proposal = proposalContent(snapshot.draft);
+  const customerFurnished = proposalRows(proposal, 'customer_furnished').map(({ id, text }) => ({ id, text }));
   let ownerPaidKnownCents = 0;
   let ownerPaidUnknownCount = 0;
   const ownerPaid = proposal.ownerPaid.map((row): PacketOwnerCost => {
@@ -269,6 +272,7 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
     schedule: structuredClone(schedule),
     plans,
     exclusions: proposal.exclusions.map((row) => ({ ...row })),
+    ...(customerFurnished.length ? { customerFurnished } : {}),
     ownerObligations: proposal.ownerObligations.map((row) => ({ ...row })),
     business,
     contract: wording && Object.values(wording).some((value) => value.trim()) ? {

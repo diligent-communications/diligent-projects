@@ -114,22 +114,33 @@ export function reconcileSyncResult(current: LocalRecord, next: LocalRecord): Lo
   return kept;
 }
 
-/** A legacy acknowledgment could leave out item specifications that the API kept at the same revision. */
-export function restoresMissingItemSpecifications(cached: LocalRecord, saved: JobSnapshot): boolean {
+/**
+ * A legacy acknowledgment could leave out item specifications or Customer to furnish rows that the API kept at the
+ * same revision. True only when a clean synced copy differs from the saved revision by those omissions alone.
+ */
+export function restoresOmittedSavedText(cached: LocalRecord, saved: JobSnapshot): boolean {
   if (!cached.stored || cached.saveState !== 'synced' || cached.browserSaveError || cached.pending || cached.conflict || cached.tabNotice) return false;
   if (cached.snapshot.documents.some(({ id }) => cached.documentSync[id] === 'browser')) return false;
-  const { draft } = cached.snapshot;
-  if (!draft?.items || !saved.draft?.items) return false;
-  const specifications = new Map(saved.draft.items.map(({ itemId, specification }) => [itemId, specification]));
+  let draft = cached.snapshot.draft;
+  if (!draft || !saved.draft) return false;
   let restoresText = false;
-  const items = draft.items.map((item) => {
-    const specification = specifications.get(item.itemId);
-    if (Object.hasOwn(item, 'specification') || specification === undefined) return item;
-    if (typeof specification === 'string') restoresText = true;
-    return { ...item, specification };
-  });
-  // Compare the rest of the snapshot too. An equal revision is only safe to adopt for this omission.
-  return restoresText && sameJobSnapshot({ ...cached.snapshot, draft: { ...draft, items } }, saved);
+  if (draft.items && saved.draft.items) {
+    const specifications = new Map(saved.draft.items.map(({ itemId, specification }) => [itemId, specification]));
+    const items = draft.items.map((item) => {
+      const specification = specifications.get(item.itemId);
+      if (Object.hasOwn(item, 'specification') || specification === undefined) return item;
+      if (typeof specification === 'string') restoresText = true;
+      return { ...item, specification };
+    });
+    draft = { ...draft, items };
+  }
+  const furnished = saved.draft.proposal?.customerFurnished;
+  if (draft.proposal && furnished && !Object.hasOwn(draft.proposal, 'customerFurnished')) {
+    if (furnished.length) restoresText = true;
+    draft = { ...draft, proposal: { ...draft.proposal, customerFurnished: furnished } };
+  }
+  // Compare the rest of the snapshot too. An equal revision is only safe to adopt for these omissions.
+  return restoresText && sameJobSnapshot({ ...cached.snapshot, draft }, saved);
 }
 
 /**
@@ -150,7 +161,7 @@ export function recordAfterApiRefresh(
   // applied or cleared, as with a refresh that finds the stored record already current.
   if (holdingTypedInput) return shown;
   if (stored.baseRevision === shown.baseRevision) {
-    return stored.localRevision > shown.localRevision && restoresMissingItemSpecifications(shown, stored.snapshot)
+    return stored.localRevision > shown.localRevision && restoresOmittedSavedText(shown, stored.snapshot)
       ? adoptTabRecord(shown, stored) : shown;
   }
   if (refresh.status === 'refreshed') {

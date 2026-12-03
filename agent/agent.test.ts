@@ -20,7 +20,7 @@ import { createJobStore } from '../server/job-store.ts';
 import { handleApi } from '../server/local-api.ts';
 import { estimateOperations, operations, type OperationAnswer } from '../server/operations.ts';
 import { deriveDraft, readEstimateDraft, setQuantity, type EstimateTemplate } from '../src/estimate/model.ts';
-import { putProposalRow, setProposalPlans } from '../src/estimate/proposal.ts';
+import { putProposalRow, removeProposalRow, setProposalPlans } from '../src/estimate/proposal.ts';
 import { readJobs } from '../src/jobs/list.ts';
 import { createMemoryStore } from '../src/jobs/memory-store.ts';
 import { recordAfterApiRefresh, recordForOpenJob } from '../src/jobs/reconcile.ts';
@@ -714,6 +714,75 @@ test('reopening a legacy acknowledged estimate restores only its missing item sp
     const packet = pin.record.pinnedPreview?.packet;
     assert.equal(packet?.categories?.flatMap(({ items }) => items).find(({ itemId }) => itemId === 'framing')?.specification, savedText);
     assert.equal(api.store.readJob(jobId)?.revision, 4);
+  } finally {
+    app.restore();
+    await api.close();
+  }
+});
+
+test('an upgraded browser copy reads back Customer to furnish rows an older bundle left out, and a deliberate clear stays cleared', async () => {
+  const api = await startApi();
+  const app = appAgainst(api.api);
+  const jobId = 'SYN-FURNISHED-LEGACY-REOPEN';
+  const rows = [{ id: 'tile', text: 'Synthetic floor tile' }, { id: 'fixtures', text: 'Synthetic light fixtures' }];
+  const furnished = (snapshot: JobSnapshot) => snapshot.draft?.proposal?.customerFurnished;
+  try {
+    await app.memory.store.saveRecord(newAppRecord(jobId), 'sync');
+    assert.equal((await flushJob(jobId))?.baseRevision, 1);
+    assert.equal((await appEdit(app.memory, jobId, (snapshot) => ({
+      ...snapshot, draft: putProposalRow(deriveDraft(template, jobId), 'specifications', 'spec', 'Synthetic specification'),
+    })))?.baseRevision, 2);
+    for (const [index, row] of rows.entries()) {
+      ok(await callOperation(api.api, 'proposal.put_row', {
+        jobId, baseRevision: 2 + index, requestId: `furnished-${row.id}`, list: 'customer_furnished', rowId: row.id, text: row.text,
+      }, { kind: 'agent' }));
+    }
+    assert.equal((await refreshFromApi(jobId)).status, 'refreshed');
+    // An older bundle rebuilds the proposal at revision 4 without the list it does not know.
+    const acknowledged = await appEdit(app.memory, jobId, (snapshot) => {
+      const { customerFurnished: _rows, ...legacy } = snapshot.draft!.proposal!;
+      return { ...snapshot, customerPhone: '555-0142', draft: { ...snapshot.draft!, proposal: legacy } };
+    });
+    assert.equal(acknowledged?.baseRevision, 5);
+    assert.equal(acknowledged?.saveState, 'synced');
+    assert.equal(furnished(acknowledged!.snapshot), undefined);
+    assert.deepEqual(furnished(api.store.readJob(jobId)!.snapshot), rows);
+
+    // Unsent edits on that copy stay until they are saved; nothing replaces them.
+    const shown = recordForOpenJob(null, await app.memory.store.loadRecord(jobId))!;
+    const edited = withLocalSnapshot(shown, { ...shown.snapshot, customerPhone: '555-0199' });
+    await persistRecord(edited);
+    assert.equal((await refreshFromApi(jobId)).status, 'skipped');
+    assert.equal((await app.memory.store.loadRecord(jobId))!.pending?.snapshot.customerPhone, '555-0199');
+
+    // Reopening the acknowledged copy at the same revision reads the saved rows back.
+    const reopened = createMemoryStore();
+    useJobStorage(reopened.store);
+    await reopened.store.saveRecord(shown, 'sync');
+    const displayed = recordForOpenJob(null, await reopened.store.loadRecord(jobId))!;
+    const refreshed = await refreshFromApi(jobId);
+    assert.equal(refreshed.status, 'refreshed');
+    assert.equal(recordAfterApiRefresh(displayed, refreshed, true), displayed);
+    const after = recordAfterApiRefresh(displayed, refreshed);
+    assert.equal(after.baseRevision, 5);
+    assert.deepEqual(furnished(after.snapshot), rows);
+    assert.equal(after.snapshot.customerPhone, '555-0142');
+    const alreadyCurrent = await refreshFromApi(jobId);
+    assert.equal(alreadyCurrent.status, 'current');
+    assert.equal(recordAfterApiRefresh(edited, alreadyCurrent), edited);
+    const different = { ...displayed, snapshot: { ...displayed.snapshot, customerName: 'Different synthetic customer' } };
+    assert.equal(recordAfterApiRefresh(different, alreadyCurrent), different);
+    const pin = await fetchPreviewPin(after, 5, () => true);
+    assert.equal(pin.kind, 'ready');
+    assert.deepEqual(pin.record.pinnedPreview?.packet.customerFurnished, rows);
+
+    // Removing both rows on the screen sends an empty list, which clears them, and a refresh keeps the clear.
+    const clearedRecord = await appEdit(reopened, jobId, (snapshot) => ({ ...snapshot, draft: removeProposalRow(
+      removeProposalRow(snapshot.draft!, 'customer_furnished', 'tile'), 'customer_furnished', 'fixtures') }));
+    assert.equal(clearedRecord?.baseRevision, 6);
+    assert.deepEqual(furnished(api.store.readJob(jobId)!.snapshot), []);
+    assert.equal((await refreshFromApi(jobId)).status, 'current');
+    assert.deepEqual(furnished((await reopened.store.loadRecord(jobId))!.snapshot), []);
   } finally {
     app.restore();
     await api.close();

@@ -436,6 +436,11 @@ export function checkSnapshotTransition(
       return item.specification === undefined && specification !== undefined ? { ...item, specification } : item;
     }) } };
   }
+  const savedFurnished = previousDraft?.proposal?.customerFurnished;
+  if (next.draft?.proposal && savedFurnished && !Object.hasOwn(next.draft.proposal, 'customerFurnished')) {
+    // Older clients save the proposal without Customer to furnish. Keep the saved rows; an explicit empty list clears them.
+    next = { ...next, draft: { ...next.draft, proposal: { ...next.draft.proposal, customerFurnished: structuredClone(savedFurnished) } } };
+  }
   if (previous) {
     checkEstimateLock(store, previous, next);
     checkEstimateGrouping(store, previous, next);
@@ -1394,7 +1399,7 @@ export const estimateOperations: readonly OperationDefinition[] = [
     name: 'proposal.put_row',
     tool: 'proposal_put_row',
     title: 'Add or replace a proposal row',
-    description: 'Save a specification, owner-paid cost, exclusion or owner obligation by row ID. An omitted or null amount on a cost row means unknown.',
+    description: 'Save a specification, owner-paid cost, exclusion, customer-furnished item or owner obligation by row ID. An omitted or null amount on a cost row means unknown. Customer-furnished items are text only and take no amount.',
     app: 'Estimate Proposal: Add or edit a row (screen planned)',
     fields: {
       ...proposalRowFields,

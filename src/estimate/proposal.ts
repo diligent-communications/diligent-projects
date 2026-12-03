@@ -8,6 +8,12 @@ export type EstimateProposal = {
   specifications: ProposalRow[];
   ownerPaid: ProposalCostRow[];
   exclusions: ProposalCostRow[];
+  /**
+   * What the customer supplies, outside the contractor charge. Text only: charged installation stays a priced estimate
+   * line. Absent on proposals saved before the list existed, so an older client's whole-draft save that leaves it out
+   * keeps the saved rows; an empty list is a deliberate clear.
+   */
+  customerFurnished?: ProposalRow[];
   ownerObligations: ProposalRow[];
   scheduleTemplateId: string | null;
   planDocumentIds: string[];
@@ -17,6 +23,7 @@ export const proposalListFields = {
   specifications: 'specifications',
   owner_paid: 'ownerPaid',
   exclusions: 'exclusions',
+  customer_furnished: 'customerFurnished',
   owner_obligations: 'ownerObligations',
 } as const;
 export type ProposalList = keyof typeof proposalListFields;
@@ -46,6 +53,11 @@ export function proposalContent(draft: EstimateDraft): EstimateProposal {
     scheduleTemplateId: null,
     planDocumentIds: [],
   };
+}
+
+/** The saved rows of one list; a list missing from an older proposal reads as empty. */
+export function proposalRows(proposal: EstimateProposal, list: ProposalList): Array<ProposalRow | ProposalCostRow> {
+  return proposal[proposalListFields[list]] ?? [];
 }
 
 export function proposalDetailProblem(value: unknown): string | null {
@@ -92,7 +104,7 @@ export function putProposalRow(draft: EstimateDraft, list: ProposalList, id: str
   }
   const proposal = proposalContent(draft);
   const field = proposalListFields[list];
-  const rows = [...proposal[field]];
+  const rows = [...proposalRows(proposal, list)];
   const index = rows.findIndex((row) => row.id === id);
   const row = hasCost(list) ? { id, text, costCents: costCents ?? null } : { id, text };
   if (index >= 0) rows[index] = row;
@@ -106,8 +118,9 @@ export function putProposalRow(draft: EstimateDraft, list: ProposalList, id: str
 export function removeProposalRow(draft: EstimateDraft, list: ProposalList, id: string): EstimateDraft {
   const proposal = proposalContent(draft);
   const field = proposalListFields[list];
-  const rows = proposal[field].filter((row) => row.id !== id);
-  if (rows.length === proposal[field].length) throw new ProposalInputError('unknown_row', `No row ${id} is in this proposal list.`);
+  const saved = proposalRows(proposal, list);
+  const rows = saved.filter((row) => row.id !== id);
+  if (rows.length === saved.length) throw new ProposalInputError('unknown_row', `No row ${id} is in this proposal list.`);
   return { ...draft, proposal: { ...proposal, [field]: rows } };
 }
 
@@ -150,6 +163,7 @@ export function proposalShapeProblem(value: unknown): string | null {
   }
   for (const list of lists) {
     const field = proposalListFields[list];
+    if (field === 'customerFurnished' && !Object.hasOwn(value, field)) continue;
     const rows = value[field];
     if (!Array.isArray(rows) || rows.length > maxProposalRows) return `${field} must be a list of at most ${maxProposalRows} rows.`;
     const allowed = hasCost(list) ? ['id', 'text', 'costCents'] : ['id', 'text'];

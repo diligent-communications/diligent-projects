@@ -529,7 +529,7 @@ test('The sheet and estimate.read agree on saved item figures, including a flat 
   }
 });
 
-test('Proposal follows the total in five subsections, with an add row in each typed list until accepted', () => {
+test('Proposal follows the total in six subsections, with an add row in each typed list until accepted', () => {
   const draft = deriveDraft(template, 'SYN-JOB-1');
   const rows = estimateRows(template, draft);
   const sheet = estimateSheetRows(rows, draft);
@@ -540,11 +540,12 @@ test('Proposal follows the total in five subsections, with an add row in each ty
     ['Specifications', 'row-band-sub'],
     ['Owner-paid costs', 'row-band-sub'],
     ['Exclusions', 'row-band-sub'],
+    ['Customer to furnish', 'row-band-sub'],
     ['Owner obligations', 'row-band-sub'],
     ['Proposal attachments', 'row-band-sub'],
   ]);
   assert.deepEqual(section.filter((row) => row.kind === 'proposal-add').map((row) => row.list),
-    ['specifications', 'owner_paid', 'exclusions', 'owner_obligations']);
+    ['specifications', 'owner_paid', 'exclusions', 'customer_furnished', 'owner_obligations']);
   assert.deepEqual(section.slice(-2).map((row) => row.kind), ['proposal-schedule', 'proposal-plans']);
   assert.ok(estimateSheetRows(rows, draft, { locked: true }).every((row) => row.kind !== 'proposal-add'));
 });
@@ -571,4 +572,42 @@ test('Proposal adds, edits and removes by list and ID, keeps exact cents and nev
   const removed = editProposalRow(final, false, removal);
   assert.deepEqual(proposalContent(removed).exclusions.map((row) => row.id), ['landscaping']);
   assert.deepEqual(proposalContent(removed).ownerPaid, proposalContent(final).ownerPaid);
+});
+
+test('Customer to furnish edits inline as text only, beside unchanged owner-paid and exclusion amounts', () => {
+  const draft = setQuantity(deriveDraft(template, 'SYN-JOB-1'), 'exterior-doors', 3);
+  const put = (current: EstimateDraft, list: 'owner_paid' | 'exclusions' | 'customer_furnished', id: string, text: string, amount = '') =>
+    editProposalRow(current, false, { kind: 'put', list, id, field: { text, amount } });
+  const priced = put(put(draft, 'owner_paid', 'permit', 'Building permit', '0'), 'exclusions', 'guards', 'Gutter guards');
+  const added = put(put(priced, 'customer_furnished', 'tile', ' Floor tile '), 'customer_furnished', 'fixtures', 'Light fixtures', '25');
+  assert.deepEqual(proposalContent(added).customerFurnished, [{ id: 'tile', text: 'Floor tile' }, { id: 'fixtures', text: 'Light fixtures' }]);
+  const edited = put(added, 'customer_furnished', 'tile', 'Floor tile, selected by the customer');
+  assert.deepEqual(proposalContent(edited).customerFurnished?.map(({ id }) => id), ['tile', 'fixtures']);
+  assert.deepEqual(proposalContent(edited).ownerPaid, [{ id: 'permit', text: 'Building permit', costCents: 0 }]);
+  assert.deepEqual(proposalContent(edited).exclusions, [{ id: 'guards', text: 'Gutter guards', costCents: null }]);
+  const sheetOf = (current: EstimateDraft, locked = false) => buildSheet(estimateRows(template, current), readEstimateDraft(current), { locked });
+  const rows = sheetOf(edited);
+  const band = rows.findIndex((row) => row.key === 'proposal:band:customer_furnished');
+  assert.deepEqual(rows.slice(band + 1, band + 4).map((row) => [row.kind, row.key]), [
+    ['proposal-row', 'proposal:row:customer_furnished:tile'],
+    ['proposal-row', 'proposal:row:customer_furnished:fixtures'],
+    ['proposal-add', 'proposal:add:customer_furnished'],
+  ]);
+  const furnishedRows = rows.flatMap((row) => row.kind === 'proposal-row' && row.list === 'customer_furnished' ? [row] : []);
+  assert.equal(furnishedRows.length, 2);
+  assert.ok(furnishedRows.every((row) => !row.hasCost && !('costCents' in row.row)));
+  assert.equal(rows.find((row) => row.kind === 'total')?.totalCents, sheetOf(priced).find((row) => row.kind === 'total')?.totalCents);
+  const removal = { kind: 'remove', list: 'customer_furnished', id: 'tile' } as const;
+  assert.equal(editProposalRow(edited, true, removal), edited);
+  assert.equal(editProposalRow(edited, true, { kind: 'put', list: 'customer_furnished', id: 'tile', field: { text: 'Changed', amount: '' } }), edited);
+  assert.ok(!sheetOf(edited, true).some((row) => row.key === 'proposal:add:customer_furnished'));
+  const cleared = editProposalRow(editProposalRow(edited, false, removal), false, { kind: 'remove', list: 'customer_furnished', id: 'fixtures' });
+  assert.deepEqual(cleared.proposal?.customerFurnished, []);
+  assert.deepEqual(proposalContent(cleared).ownerPaid, proposalContent(edited).ownerPaid);
+  // A proposal saved before the list existed reads it as empty and keeps it absent until a row is added.
+  const { customerFurnished: _rows, ...legacy } = priced.proposal!;
+  const older = { ...priced, proposal: legacy };
+  assert.equal(sheetOf(older).filter((row) => row.kind === 'proposal-row' && row.list === 'customer_furnished').length, 0);
+  assert.equal(Object.hasOwn(put(older, 'exclusions', 'paint', 'Paint').proposal!, 'customerFurnished'), false);
+  assert.deepEqual(put(older, 'customer_furnished', 'tile', 'Floor tile').proposal?.customerFurnished, [{ id: 'tile', text: 'Floor tile' }]);
 });
