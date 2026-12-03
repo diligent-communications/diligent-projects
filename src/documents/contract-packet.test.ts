@@ -41,6 +41,7 @@ import type { PaperFile, PaperLogo } from './paper.ts';
 import { paperFallbackFonts, UnsupportedPaperText, type PaperFallbackFont } from './paper-text.ts';
 import {
   frameProposalPaper,
+  proposalPaper,
   proposalPaperIdentity,
   proposalTextMode,
   renderProposalPaper,
@@ -995,16 +996,30 @@ test('composition boundary validates frozen association, legacy/damaged inputs, 
 });
 
 test('explicit acceptedDate validates timezone-independent calendar day matching acceptedAt and proposal date', (t) => {
-  // Simulate an acceptance late in UTC (next day UTC vs previous day local) where proposal.model.date is Dec 2, 2026.
-  const fixture = createAcceptedSyntheticJob(t, {
+  // Simulate a frozen acceptance recorded at 2026-12-03T01:30:00.000Z in Pacific time (Dec 2, 2026 local day),
+  // regardless of the host timezone running this test.
+  const base = createAcceptedSyntheticJob(t, {
     jobId: 'SYN-TZ-203',
-    acceptedAt: '2026-12-03T01:30:00.000Z',
+    acceptedAt: '2026-12-02T20:00:00.000Z',
     today: '2026-12-02',
   });
+  const crossTzAccepted: AcceptedContractSource = {
+    ...base.accepted,
+    acceptedAt: '2026-12-03T01:30:00.000Z',
+  };
+  const crossTzProposal = proposalPaper({
+    packet: { ...crossTzAccepted.packet, contract: null },
+    business: base.proposal.letterhead,
+    logo: base.proposal.letterhead.logo,
+    date: '2026-12-02',
+    mode: 'accepted',
+    requireAcceptedReady: true,
+  });
+
   // Without explicit acceptedDate, resolver deterministically picks the matching +/- 1 day calendar date from proposal.model.date.
   const composedAuto = composeContractPacket({
-    accepted: fixture.accepted,
-    proposal: fixture.proposal,
+    accepted: crossTzAccepted,
+    proposal: crossTzProposal,
     business: syntheticContractBusiness,
     wording: syntheticContractWording,
     requireCustomerReady: true,
@@ -1013,8 +1028,8 @@ test('explicit acceptedDate validates timezone-independent calendar day matching
 
   // Explicit matching acceptedDate produces identical document and identity.
   const composedExplicit = composeContractPacket({
-    accepted: fixture.accepted,
-    proposal: fixture.proposal,
+    accepted: crossTzAccepted,
+    proposal: crossTzProposal,
     business: syntheticContractBusiness,
     wording: syntheticContractWording,
     acceptedDate: '2026-12-02',
@@ -1025,16 +1040,16 @@ test('explicit acceptedDate validates timezone-independent calendar day matching
   // Explicit date outside +/- 1 day or mismatching proposal date is refused.
   assert.throws(
     () => composeContractPacket({
-      accepted: fixture.accepted,
-      proposal: fixture.proposal,
+      accepted: crossTzAccepted,
+      proposal: crossTzProposal,
       acceptedDate: '2026-11-28',
     }),
     (error: unknown) => error instanceof ContractCompositionError && error.code === 'acceptance_invalid',
   );
   assert.throws(
     () => composeContractPacket({
-      accepted: fixture.accepted,
-      proposal: fixture.proposal,
+      accepted: crossTzAccepted,
+      proposal: crossTzProposal,
       acceptedDate: '2026-12-03',
     }),
     (error: unknown) => error instanceof ContractCompositionError && error.code === 'proposal_mismatch',
