@@ -14,7 +14,7 @@ import { basename, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import type { Actor } from '../src/jobs/revision.ts';
 import { createJobStore } from './job-store.ts';
-import { runOperation, type OperationAnswer } from './operations.ts';
+import { httpStatus, runOperation, type OperationAnswer } from './operations.ts';
 
 const agent: Actor = { kind: 'agent', label: 'Synthetic agent' };
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a/mQAAAAASUVORK5CYII=', 'base64');
@@ -25,6 +25,16 @@ const sharing = (message: string, code: string) => Object.assign(new Error(messa
 function ok(answer: OperationAnswer) {
   if (!answer.ok) assert.fail(`${answer.operation} refused: ${answer.error.code} ${answer.error.message}`);
   return answer.result as Record<string, any>;
+}
+
+const logoSaveBusyText = 'The logo could not be saved because its file is in use by another program. Nothing was saved. Try again.';
+
+/** The named, path-free retryable refusal for a logo publication Windows still held after every attempt. */
+function logoBusy(answer: OperationAnswer, directory: string) {
+  assert.ok(!answer.ok, JSON.stringify(answer));
+  assert.deepEqual([answer.error.code, httpStatus(answer), answer.error.details, answer.error.message], ['logo_save_busy', 423, undefined, logoSaveBusyText]);
+  const wire = JSON.stringify(answer);
+  assert.equal(wire.includes(JSON.stringify(directory).slice(1, -1)) || wire.includes('synthetic'), false, 'no local path or rename error');
 }
 
 /** A store with the PNG logo saved at settings revision 2, and the request that would replace it with the JPEG. */
@@ -133,7 +143,7 @@ test('a persistent refusal keeps the previous logo and settings, and the same re
     if (locked) throw busy;
     rename(from, f.destination);
   });
-  assert.throws(() => f.call('billing.set_logo', f.replace), (error) => error === busy);
+  logoBusy(f.call('billing.set_logo', f.replace), f.directory);
   assert.equal(renames.calls(), 5);
   f.previousKept(before);
   // The stage was this request's own and Windows let it go: nothing is left behind.
@@ -158,7 +168,7 @@ test('a stage Windows still holds is kept for later, then removed by the next sa
     rename(from, f.destination);
   });
   const releaseRemoval = holdStageRemoval(t);
-  assert.throws(() => f.call('billing.set_logo', f.replace), (error) => error === busy);
+  logoBusy(f.call('billing.set_logo', f.replace), f.directory);
   f.previousKept(before);
   const [kept] = f.stages();
   assert.ok(kept, 'the held stage is kept, not lost');
@@ -395,7 +405,8 @@ test('native Windows: a real sharing lock on the stage is waited out, or refused
       throw error;
     }
   });
-  assert.throws(() => g.call('billing.set_logo', g.replace), (error) => ['EPERM', 'EBUSY', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? ''));
+  logoBusy(g.call('billing.set_logo', g.replace), g.directory);
+  assert.ok(persistentCodes.length === 5 && persistentCodes.every((code) => ['EPERM', 'EBUSY', 'EACCES'].includes(code)), JSON.stringify(persistentCodes));
   assert.equal(persistent.calls(), 5);
   g.previousKept(before);
   const [kept] = g.stages();
@@ -410,3 +421,31 @@ test('native Windows: a real sharing lock on the stage is waited out, or refused
   assert.deepEqual([ok(g.call('billing.set_logo', g.replace)).replayed, ok(g.call('billing.get_settings')).revision], [true, 3]);
   t.diagnostic(`persistent native rename codes: ${persistentCodes.join(',')}`);
 });
+
+for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
+  test(`a logo publication held by ${code} through every attempt answers 423 logo_save_busy, and the same request then saves once and replays`, (t) => {
+    const f = logoStore(t);
+    const before = f.billing();
+    let locked = true;
+    const renames = renamesOnto(t, f.destination, (from, rename) => {
+      if (locked) throw sharing(`synthetic ${code} on the logo rename`, code);
+      rename(from, f.destination);
+    });
+    logoBusy(f.call('billing.set_logo', f.replace), f.directory);
+    assert.equal(renames.calls(), 5);
+    f.previousKept(before);
+    // Stale and validation answers keep their own codes without a publication attempt.
+    const stale = f.call('billing.set_logo', { ...f.replace, requestId: 'logo-stale', baseRevision: 1 });
+    assert.ok(!stale.ok && stale.error.code === 'stale_base_revision');
+    const invalid = f.call('billing.set_logo', { ...f.replace, requestId: 'logo-invalid', document: { fileName: 'synthetic.jpg', mediaType: 'image/png' } });
+    assert.ok(!invalid.ok && invalid.error.code === 'logo_invalid');
+    assert.equal(renames.calls(), 5);
+    f.previousKept(before);
+
+    locked = false;
+    const saved = ok(f.call('billing.set_logo', f.replace));
+    assert.deepEqual([saved.revision, saved.replayed, saved.data.logo.sha256], [3, false, digest(jpeg)]);
+    assert.equal(ok(f.call('billing.set_logo', f.replace)).replayed, true);
+    assert.equal(renames.calls(), 6);
+  });
+}
