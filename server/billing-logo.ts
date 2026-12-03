@@ -1,8 +1,9 @@
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { maxLogoBytes, type BusinessLogo, type LogoMediaType } from '../src/billing/model.ts';
 import { OperationFailure } from './catalog.ts';
+import { renameStoreFile } from './rename-store-file.ts';
 
 const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const jpegSignature = Buffer.from([255, 216, 255]);
@@ -56,6 +57,37 @@ function digest(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+// A logo is staged as `<sha256>.<uuid>.tmp` (or, from older versions, `<sha256>.tmp`) beside its final `<sha256>` name.
+// The name states the content, so a stage is verifiably the app's own when it is a plain, singly linked file whose
+// bytes hash to that name. Backups already leave out `.tmp` names.
+const stageName = /^([0-9a-f]{64})(?:\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\.tmp$/;
+
+/** A stage this module wrote: a plain file with one link whose bytes match the digest in its name. */
+function ownedStage(path: string, sha256: string) {
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  if (!info?.isFile() || info.nlink !== 1 || info.size > maxLogoBytes) return false;
+  return digest(readFileSync(path)) === sha256;
+}
+
+/**
+ * Remove stages that Windows kept from an earlier save once they can be removed. Only verified stages go; a partial
+ * or changed one stays. A stage still held stays for the next save.
+ */
+function removeOwnedStages(folder: string) {
+  const info = lstatSync(folder, { throwIfNoEntry: false });
+  if (!info?.isDirectory()) return;
+  for (const name of readdirSync(folder)) {
+    const sha256 = stageName.exec(name)?.[1];
+    if (!sha256) continue;
+    const path = join(folder, name);
+    try {
+      if (ownedStage(path, sha256)) rmSync(path);
+    } catch {
+      // Still held, or no longer readable: kept for a later save.
+    }
+  }
+}
+
 /** Save the validated bytes before Billing commits their settings reference. The name on disk is always the digest. */
 export function storeBusinessLogo(directory: string, encoded: string, metadata: Record<string, unknown>): BusinessLogo {
   const { fileName, mediaType } = metadata;
@@ -74,10 +106,36 @@ export function storeBusinessLogo(directory: string, encoded: string, metadata: 
   const sha256 = digest(bytes);
   const folder = join(directory, 'billing-logos');
   const path = join(folder, sha256);
+  removeOwnedStages(folder);
   if (!existsSync(path)) {
     mkdirSync(folder, { recursive: true });
-    writeFileSync(`${path}.tmp`, bytes);
-    renameSync(`${path}.tmp`, path);
+    // Each attempt stages under its own name, so a stage Windows still holds never blocks the next attempt.
+    const stage = `${path}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(stage, bytes, { flag: 'wx' });
+    } catch (error) {
+      // A write that stopped partway leaves a file holding only the start of these bytes under this call's own name.
+      try {
+        const info = lstatSync(stage, { throwIfNoEntry: false });
+        if (info?.isFile() && info.nlink === 1 && info.size <= bytes.length && readFileSync(stage).equals(bytes.subarray(0, info.size))) rmSync(stage);
+      } catch {
+        // Kept; it was never published.
+      }
+      throw error;
+    }
+    try {
+      // The shared bounded retry: a scanner or indexer briefly holding the stage is waited out, other errors are not.
+      renameStoreFile(stage, path);
+    } catch (error) {
+      // Nothing was published and the settings keep their previous logo. Remove this attempt's verified stage now if
+      // Windows allows it; otherwise the next save removes it once it is released. The rename's error is the answer.
+      try {
+        if (ownedStage(stage, sha256)) rmSync(stage);
+      } catch {
+        // Kept for a later save.
+      }
+      throw error;
+    }
   }
   return { sha256, fileName, mediaType, byteLength: bytes.length, ...dimensions };
 }
