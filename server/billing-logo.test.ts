@@ -217,6 +217,110 @@ test('only stages whose bytes match the digest in their name are removed, and st
   assert.deepEqual(f.stages(), [basename(partial), basename(unrelated)].sort());
 });
 
+const uuidStage = /\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
+
+for (const [label, existing] of [['an empty file', Buffer.alloc(0)], ['a file holding the start of the logo', jpeg.subarray(0, 4)]] as const) {
+  test(`a refused exclusive stage creation leaves ${label} already at that name untouched`, (t) => {
+    const f = logoStore(t);
+    const before = f.billing();
+    const open = fs.openSync;
+    const taken = sharing('synthetic name already taken', 'EEXIST');
+    let foreign = '';
+    const mocked = t.mock.method(fs, 'openSync', (path: fs.PathLike, flags?: fs.OpenMode, mode?: fs.Mode) => {
+      if (!foreign && flags === 'wx' && uuidStage.test(String(path))) {
+        // Another file already holds the very name this attempt chose.
+        foreign = String(path);
+        const fd = open(path, 'w');
+        fs.writeSync(fd, existing);
+        fs.closeSync(fd);
+        throw taken;
+      }
+      return open(path, flags ?? 'r', mode);
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      mocked.mock.restore();
+      syncBuiltinESMExports();
+    });
+    assert.throws(() => f.call('billing.set_logo', f.replace), (error) => error === taken);
+    assert.ok(foreign);
+    assert.deepEqual(readFileSync(foreign), existing, 'a file this attempt did not create is kept');
+    f.previousKept(before);
+  });
+}
+
+test('a write that stops partway removes this call\'s own stage, and keeps a file put in its place', (t) => {
+  const f = logoStore(t);
+  const before = f.billing();
+  const write = fs.writeSync;
+  const close = fs.closeSync;
+  const full = sharing('synthetic disk full', 'ENOSPC');
+  let replace = false;
+  let replaced = '';
+  const writes = t.mock.method(fs, 'writeSync', ((fd: number, buffer: Buffer, offset: number, length: number) => {
+    write(fd, buffer, offset, Math.min(length, 10));
+    throw full;
+  }) as unknown as typeof fs.writeSync);
+  // Windows will not rename a file this call still has open, so the swap happens as soon as the handle closes.
+  const closes = t.mock.method(fs, 'closeSync', (fd: number) => {
+    close(fd);
+    const stage = readdirSync(f.folder).find((name) => uuidStage.test(name));
+    if (replace && stage && !replaced) {
+      replaced = join(f.folder, stage);
+      fs.renameSync(replaced, join(f.directory, 'synthetic-moved-stage'));
+      fs.writeFileSync(replaced, jpeg.subarray(0, 10));
+    }
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    writes.mock.restore();
+    closes.mock.restore();
+    syncBuiltinESMExports();
+  });
+
+  assert.throws(() => f.call('billing.set_logo', f.replace), (error) => error === full);
+  assert.deepEqual(f.stages(), [], 'the partial stage this call created is removed');
+  f.previousKept(before);
+
+  replace = true;
+  assert.throws(() => f.call('billing.set_logo', f.replace), (error) => error === full);
+  assert.ok(replaced);
+  assert.deepEqual(readFileSync(replaced), jpeg.subarray(0, 10), 'a file put in its place is kept');
+  f.previousKept(before);
+});
+
+for (const [step, failure] of [['listed', 'readdirSync'], ['inspected', 'lstatSync']] as const) {
+  test(`a logo folder that cannot be ${step} for maintenance still lets the logo save, replay and repeat`, (t) => {
+    const f = logoStore(t);
+    const original = fs[failure] as (...args: unknown[]) => unknown;
+    const denied = sharing(`synthetic folder ${step} denied`, failure === 'readdirSync' ? 'EACCES' : 'EIO');
+    let calls = 0;
+    const mocked = t.mock.method(fs, failure, ((...args: unknown[]) => {
+      if (String(args[0]) === f.folder) {
+        calls += 1;
+        throw denied;
+      }
+      return original(...args);
+    }) as never);
+    syncBuiltinESMExports();
+    t.after(() => {
+      mocked.mock.restore();
+      syncBuiltinESMExports();
+    });
+    // A new logo is published, its exact request replays, and an already stored logo is chosen again.
+    const saved = ok(f.call('billing.set_logo', f.replace));
+    assert.equal(saved.revision, 3);
+    assert.deepEqual(readFileSync(f.destination), jpeg);
+    const replay = ok(f.call('billing.set_logo', f.replace));
+    assert.deepEqual([replay.revision, replay.replayed], [3, true]);
+    const again = ok(f.call('billing.set_logo', {
+      baseRevision: 3, requestId: 'logo-png-again', document: { fileName: 'synthetic.png', mediaType: 'image/png' }, documentBase64: png.toString('base64'),
+    }));
+    assert.deepEqual([again.revision, again.data.logo.sha256], [4, digest(png)]);
+    assert.ok(calls >= 1, 'the maintenance step met the denied folder');
+  });
+}
+
 /**
  * Hold a real NTFS handle with no sharing on `path`, from another process, until `release` is called. Returns once the
  * handle is open, so the caller's next rename meets it.
