@@ -258,8 +258,11 @@ export function createBillingStore(directory: string): BillingStore {
           entry.note = { kind: 'legacy_contract_signer', signerName, signerTitle };
         }
       }
-      // Import directly typed legacy settings before the first write drops the old settings fields.
-      if (legacy?.waivers?.progressText || legacy?.waivers?.finalText || legacy?.contract?.text) wording.read(request.meta.at);
+      // Import directly typed legacy settings before the first write drops the old settings fields. A settings change
+      // also needs the wording for its answer: set the wording file up here, after the change was validated and before
+      // billing.json is saved, so a refused setup leaves this request uncommitted and the same request can be sent again.
+      if (legacy?.waivers?.progressText || legacy?.waivers?.finalText || legacy?.contract?.text ||
+          request.meta.operation === 'billing.update_settings') wording.read(request.meta.at);
       database.requests[request.requestId] = { operation: request.meta.operation, payloadHash: request.contentHash, subject: result.subject, revision: result.revision, data: result.data };
       database.history.push(entry);
       save(database, true);

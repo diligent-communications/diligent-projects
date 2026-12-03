@@ -279,6 +279,26 @@ const preload = `data:text/javascript,${encodeURIComponent(`
     };
     syncBuiltinESMExports();
   }
+  // Native wording setup holds: pause the first N distinct renames onto wording.json (each stage's first attempt), tell
+  // the test which stage is about to be renamed, and wait until it has opened it with a real Windows handle.
+  if (process.env.PROJECTS_TEST_WORDING_SETUP_HOLDS) {
+    const renameSetup = fs.renameSync;
+    const holds = Number(process.env.PROJECTS_TEST_WORDING_SETUP_HOLDS);
+    const seen = new Set();
+    fs.renameSync = (from, to) => {
+      if (seen.size < holds && basename(String(to)) === 'wording.json' && !seen.has(String(from))) {
+        seen.add(String(from));
+        process.send({ kind: 'wordingSetupStaging', path: String(from) });
+        const sleeper = new Int32Array(new SharedArrayBuffer(4));
+        for (let waited = 0; !fs.existsSync('wording-setup-ready-' + seen.size); waited += 10) {
+          if (waited > 30000) throw new Error('the test did not hold the wording setup stage');
+          wait(sleeper, 0, 0, 10);
+        }
+      }
+      return renameSetup(from, to);
+    };
+    syncBuiltinESMExports();
+  }
   // Theme save stage maintenance: hold theme stages like a Windows handle would while held-theme-test exists.
   if (process.env.PROJECTS_TEST_THEME_STAGE_HOLD) {
     const unlinkTheme = fs.unlinkSync;
@@ -1942,4 +1962,88 @@ test('native Windows: a theme stage held through every rename answers 423, survi
   } finally {
     await unlock();
   }
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Setting up a missing wording.json while Windows holds it: the named, path-free refusal before anything is committed.
+
+/** One operation over HTTP, with the response status. */
+function postWithStatus(port: number, operation: string, input: Record<string, unknown>) {
+  return new Promise<{ status: number; text: string }>((resolve, reject) => {
+    const req = request(`http://127.0.0.1:${port}/api/operations/${operation}`, {
+      method: 'POST', agent: false, headers: { 'content-type': 'application/json' },
+    }, (res) => {
+      let text = '';
+      res.setEncoding('utf8').on('data', (chunk: string) => { text += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, text }));
+      res.on('error', reject);
+    });
+    req.on('error', reject);
+    req.end(JSON.stringify({ actor, input }));
+  });
+}
+
+test('native Windows: with both startup setups held, held wording setups answer 423 with nothing committed; the exact retry commits once; a restart reclaims the stages', {
+  timeout: 90000, skip: process.platform !== 'win32' && 'needs native Windows file sharing',
+}, async (t) => {
+  const f = fixture(t);
+  const wordingPath = join(f.jobs.directory, 'wording.json');
+  assert.equal(existsSync(wordingPath), false, 'the fixture has no wording.json');
+  const billingBefore = readFileSync(f.billingPath);
+  const releases: Array<() => Promise<void>> = [];
+  const api = f.start(0, '', { PROJECTS_TEST_WORDING_SETUP_HOLDS: '4' });
+  const port = await api.next('bound');
+  const holdNext = async (n: number) => {
+    const stage = (await api.message('wordingSetupStaging')).path!;
+    assert.match(basename(stage), wordingStageName, 'the actual source of a rename onto wording.json');
+    releases.push(await holdNatively(t, stage, 'Read'));
+    writeFileSync(join(f.directory, `wording-setup-ready-${n}`), '');
+  };
+  try {
+    await holdNext(1);
+    await holdNext(2);
+    assert.match(await api.ready, /local api pid/);
+    assert.match(api.stderr(), /invoice catch-up skipped: The document wording file could not be set up because Windows is still using it\. Try again shortly\./);
+    assert.equal(api.stderr().includes(f.directory), false, 'the startup log names no path');
+    assert.equal(existsSync(wordingPath), false);
+
+    const settings = { requestId: 'native-setup-settings', baseRevision: 1, business: { name: 'Synthetic Builder Co' } };
+    const pendingSettings = postWithStatus(port, 'billing.update_settings', settings);
+    await holdNext(3);
+    const refusedSettings = await pendingSettings;
+    const pendingStatus = postWithStatus(port, 'documents.wording_status', {});
+    await holdNext(4);
+    const refusedStatus = await pendingStatus;
+    for (const [operation, answer] of [['billing.update_settings', refusedSettings], ['documents.wording_status', refusedStatus]] as const) {
+      assert.equal(answer.status, 423, `${operation}: ${answer.text}`);
+      const parsed = JSON.parse(answer.text) as OperationAnswer;
+      assert.ok(!parsed.ok && parsed.error.code === 'wording_save_busy', answer.text);
+      assert.equal(answer.text.includes(f.directory.replaceAll('\\', '\\\\')), false, `${operation}: no path`);
+    }
+    assert.deepEqual(readFileSync(f.billingPath), billingBefore, 'billing.json unchanged: no settings change and no receipt');
+    assert.equal(existsSync(wordingPath), false);
+    assert.equal(wordingRecords(f.jobs.directory).length, 4, 'each held stage is kept with its record');
+
+    const saved = await postWithStatus(port, 'billing.update_settings', settings);
+    assert.equal(saved.status, 200, saved.text);
+    const savedAnswer = JSON.parse(saved.text) as { ok: true; result: { revision: number; replayed: boolean } };
+    assert.deepEqual([savedAnswer.result.revision, savedAnswer.result.replayed], [2, false]);
+    const replay = await postWithStatus(port, 'billing.update_settings', settings);
+    assert.deepEqual(JSON.parse(replay.text), { ...savedAnswer, result: { ...savedAnswer.result, replayed: true } });
+    const status = await postWithStatus(port, 'documents.wording_status', {});
+    assert.equal(status.status, 200, status.text);
+    const receipts = Object.keys((JSON.parse(readFileSync(f.billingPath, 'utf8')) as { requests: Record<string, unknown> }).requests);
+    assert.equal(receipts.filter((id) => id === 'native-setup-settings').length, 1, 'one receipt');
+    assert.equal(wordingRecords(f.jobs.directory).length, 4, 'the held stages stay until released');
+  } finally {
+    for (const release of releases) await release();
+  }
+  api.stop();
+  await api.exited;
+  const restarted = f.start();
+  await restarted.next('bound');
+  assert.match(await restarted.ready, /local api pid/);
+  assert.doesNotMatch(restarted.stderr(), /wording save stages kept/);
+  assert.deepEqual(wordingRecords(f.jobs.directory), [], 'the bind winner reclaimed every released stage');
+  assert.deepEqual(readdirSync(f.jobs.directory).filter((name) => wordingStageName.test(name)), []);
 });
