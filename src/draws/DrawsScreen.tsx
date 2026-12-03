@@ -689,7 +689,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
             </button>
             {draw ? (
               <button type="button" className="button" aria-pressed={view === 'packet'} onClick={() => setView(view === 'packet' ? 'sheet' : 'packet')}>
-                {locked && !draw.issue?.paper ? 'Invoice' : 'Packet'}
+                {locked && (!draw.issue?.paper || draw.issue.preparedInvoice?.invoicePaper || draw.issue.preparedInvoice?.invoiceLayout) ? 'Invoice' : 'Packet'}
               </button>
             ) : null}
             {draw && !locked && !activeConfirm ? (
@@ -827,8 +827,19 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         {!draw ? (
           <p className="draws-empty">No Draws yet.</p>
         ) : view === 'packet' ? (
-          locked && billing && draw.issue?.invoiceId && !draw.issue.paper ? (
-            <InvoiceTab key={draw.issue.invoiceId} invoiceId={draw.issue.invoiceId} status={invoiceFact?.status ?? null} readInvoice={billing.readInvoice} />
+          locked && billing && draw.issue?.invoiceId && (!draw.issue.paper || draw.issue.preparedInvoice?.invoicePaper || draw.issue.preparedInvoice?.invoiceLayout) ? (
+            <InvoiceTab
+              key={draw.issue.invoiceId}
+              jobId={book.jobId}
+              drawId={draw.drawId}
+              invoiceId={draw.issue.invoiceId}
+              invoiceNumber={invoiceFact?.number ?? draw.issue.preparedInvoice?.face.number ?? null}
+              status={invoiceFact?.status ?? null}
+              keptComposite={Boolean(draw.issue.preparedInvoice?.invoicePaper || draw.issue.preparedInvoice?.invoiceLayout)}
+              expectedCompositeSha256={draw.issue.preparedInvoice?.invoicePaper?.sha256}
+              packetPaperSha256={draw.issue.paper?.sha256}
+              readInvoice={billing.readInvoice}
+            />
           ) : (
             <PacketView book={book} draw={draw} invoiceStatus={invoiceFact?.status} />
           )

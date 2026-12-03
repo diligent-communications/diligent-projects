@@ -53,6 +53,7 @@ export type InvoiceView = {
   replacesNumber: string | null;
   replacedByNumber: string | null;
   paperView?: 'kept';
+  paperSha256?: string;
 };
 
 export type InvoiceRow = {
