@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { freezeCostPlusPrices } from '../src/draws/engine.ts';
 import { isDrawsId, type Actor, type DrawBook } from '../src/draws/model.ts';
 import type { JobStore } from './job-store.ts';
-import { renameStoreFile } from './rename-store-file.ts';
+import { isSharingError, renameStoreFile } from './rename-store-file.ts';
 
 /**
  * File-backed Draws store. One JSON file holds every job's Draw book with its revision,
@@ -229,7 +229,15 @@ export function createDrawsStore(directory: string): DrawsStore {
       mkdirSync(join(directory, 'bill-documents', jobId), { recursive: true });
       if (!existsSync(path)) {
         writeFileSync(`${path}.tmp`, bytes);
-        renameSync(`${path}.tmp`, path);
+        try {
+          // The shared bounded retry for the final rename only. It rethrows a sharing-class error after its last
+          // attempt: then Windows still holds the stage, nothing was published, and the deterministic stage is reused
+          // by the next attempt. That error becomes document_write_busy, with the rename error as its cause.
+          renameStoreFile(`${path}.tmp`, path);
+        } catch (error) {
+          if (isSharingError(error)) throw Object.assign(new Error('document_write_busy'), { cause: error });
+          throw error;
+        }
       }
       const back = readFileSync(path);
       if (back.length !== bytes.length || sha256Bytes(back) !== sha256) throw new Error('document_write_unverified');
