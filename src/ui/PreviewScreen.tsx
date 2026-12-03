@@ -7,7 +7,7 @@ import { previewStatusText, type Packet } from '../jobs/packet';
 import { sameJobSnapshot, type LocalRecord } from '../jobs/revision';
 import { ViewHead } from '../shell/AppShell';
 import { ContractBar, type ContractKeepControls } from './ContractBar';
-import { keepContractPaper } from './contract-transport';
+import { keepContractPaper, readContractStanding, type ContractStanding } from './contract-transport';
 import { PacketPreview, type PacketView } from './PacketPreview';
 import { fetchPreviewPin, previewPacketDigest, previewPacketMatches, previewPinStep } from './preview-pin';
 import {
@@ -29,12 +29,26 @@ type PreviewProps = {
   onDownloadContract?: (file: ContractPaperPreviewFile) => void;
 };
 
+/** Explicit composition refusals that fall back to the existing packet view and signing flow when no contract PDF is kept. */
+const contractCompositionFallbackCodes = new Set([
+  'mixed_pricing_unsupported',
+  'cost_plus_allowances_unsupported',
+  'cost_plus_fee_ambiguous',
+]);
+
 export function PreviewScreen({
   record, unsavedEdit, loadRefreshSettled, refreshSavedCopy, isCurrent, onPin, view, onViewChange, onDownloadProposal, onDownloadContract,
 }: PreviewProps) {
   const jobId = record.snapshot.jobId;
   const [visit, setVisit] = useState<{
-    jobId: string; lock: EstimateLockStatus | null; key: number; focus: number; snapshot: LocalRecord['snapshot']; baseRevision: number | null;
+    jobId: string;
+    lock: EstimateLockStatus | null;
+    contractStanding: ContractStanding | null;
+    contractStandingChecked: boolean;
+    key: number;
+    focus: number;
+    snapshot: LocalRecord['snapshot'];
+    baseRevision: number | null;
   } | null>(null);
   const [attempt, setAttempt] = useState<{
     key: number;
@@ -68,6 +82,7 @@ export function PreviewScreen({
     requestedProjectName: string;
     file: ContractPaperPreviewFile | null;
     error: string | null;
+    code: string | null;
   } | null>(null);
   const [lastContractPaper, setLastContractPaper] = useState<{
     acceptanceKey: string;
@@ -87,18 +102,37 @@ export function PreviewScreen({
     return () => window.removeEventListener('focus', onFocus);
   }, []);
 
+  const contractView = view === 'contract';
+
   useEffect(() => {
     if (!loadRefreshSettled) return;
     let live = true;
-    // Refresh the saved copy and lock together before choosing a revision.
-    void Promise.all([refreshSavedCopy(), readEstimateLock(jobId)]).then(([, lock]) => {
-      if (live) setVisit((previous) => ({ jobId, lock, key: (previous?.key ?? 0) + 1, focus, snapshot, baseRevision }));
+    // Refresh the saved copy, lock, and (on Contract view) signing standing together before choosing a revision.
+    void Promise.all([
+      refreshSavedCopy(),
+      readEstimateLock(jobId),
+      contractView ? readContractStanding(jobId) : Promise.resolve(null),
+    ]).then(([, lock, standingResult]) => {
+      if (!live) return;
+      const contractStanding = standingResult && standingResult.ok ? standingResult.value : null;
+      setVisit((previous) => ({
+        jobId,
+        lock,
+        contractStanding,
+        contractStandingChecked: contractView,
+        key: (previous?.key ?? 0) + 1,
+        focus,
+        snapshot,
+        baseRevision,
+      }));
     });
     return () => { live = false; };
-  }, [jobId, baseRevision, snapshot, focus, loadRefreshSettled, refreshSavedCopy]);
+  }, [jobId, baseRevision, snapshot, focus, loadRefreshSettled, refreshSavedCopy, contractView]);
 
   const currentVisit = visit?.jobId === jobId ? visit : null;
   const lock = currentVisit?.lock;
+  const contractStandingChecked = currentVisit?.contractStandingChecked === true;
+  const contractStanding = currentVisit?.contractStanding ?? null;
   const visitSettled = loadRefreshSettled && currentVisit?.focus === focus && currentVisit.snapshot === snapshot &&
     currentVisit.baseRevision === baseRevision;
   const signingLock = visitSettled ? lock ?? null : null;
@@ -110,10 +144,29 @@ export function PreviewScreen({
   const wrongPacket = (!!lock?.locked && pinned?.revision !== revision) || !previewPacketMatches(pinned?.packet, expectedDigest);
   const expectedKeptSha = lock?.locked ? (lock.proposalPaper?.sha256 ?? null) : null;
   const expectedContractSha = lock?.locked ? (lock.contractPaper?.sha256 ?? null) : null;
+  const liveUnboundSigning = Boolean(
+    contractView
+    && lock?.locked
+    && expectedKeptSha !== null
+    && expectedContractSha === null
+    && contractStandingChecked
+    && contractStanding
+    && contractStanding.jobId === jobId
+    && contractStanding.data.acceptedRevision === revision
+    && (expectedDigest === undefined || contractStanding.data.packetDigest === null || contractStanding.data.packetDigest === expectedDigest)
+    && contractStanding.data.signings.some((signing) =>
+      !signing.void
+      && !signing.contractPaper
+      && (expectedDigest !== undefined && signing.packetDigest !== null
+        ? signing.packetDigest === expectedDigest
+        : signing.estimateRevision === revision)),
+  );
   const keptAcceptedProposal = view === 'proposal' && !!lock?.locked && expectedKeptSha !== null;
   const needProposalPaper = view === 'proposal' && (working || keptAcceptedProposal);
-  const composedContract = view === 'contract' && !!lock?.locked && expectedKeptSha !== null;
+  const composedContract = contractView && !!lock?.locked && expectedKeptSha !== null && !liveUnboundSigning;
   const keptContract = composedContract && expectedContractSha !== null;
+  const standingReadyForUnkeptDraft = keptContract || (contractStandingChecked && Boolean(contractStanding));
+  const standingUnavailableForUnkeptDraft = composedContract && !keptContract && contractStandingChecked && !contractStanding;
   const acceptanceKey = `${jobId}:${revision ?? ''}:${expectedDigest ?? ''}`;
   const defaultProjectName = lock?.packet?.siteLabel?.trim() || pinned?.packet?.siteLabel?.trim() || snapshot.siteLabel.trim();
   const currentProjectName = projectNameEdit?.key === acceptanceKey ? projectNameEdit.value : defaultProjectName;
@@ -154,7 +207,7 @@ export function PreviewScreen({
   );
 
   useEffect(() => {
-    if (!composedContract || !currentVisit || !visitSettled || revision === null || !expectedDigest || !expectedKeptSha || contractChecked) return;
+    if (!composedContract || !standingReadyForUnkeptDraft || !currentVisit || !visitSettled || revision === null || !expectedDigest || !expectedKeptSha || contractChecked) return;
     let live = true;
     const requestedProjectName = keptContract ? '' : activePreviewProjectName;
     const input = keptContract
@@ -164,8 +217,10 @@ export function PreviewScreen({
       if (!live || !isCurrent(record)) return;
       let file: ContractPaperPreviewFile | null = null;
       let error: string | null = null;
+      let code: string | null = null;
       if (!result.ok) {
         error = result.message || 'Preview needs the local API.';
+        code = result.code;
       } else if (keptContract) {
         if (
           result.file.kept !== true ||
@@ -197,6 +252,7 @@ export function PreviewScreen({
         requestedProjectName,
         file,
         error,
+        code,
       });
       if (file) {
         setLastContractPaper({ acceptanceKey, expectedContractSha, file });
@@ -204,7 +260,7 @@ export function PreviewScreen({
     });
     return () => { live = false; };
   }, [
-    composedContract, currentVisit, visitSettled, revision, expectedDigest, expectedKeptSha,
+    composedContract, standingReadyForUnkeptDraft, currentVisit, visitSettled, revision, expectedDigest, expectedKeptSha,
     expectedContractSha, keptContract, acceptanceKey, activePreviewProjectName, contractChecked,
     jobId, record, isCurrent,
   ]);
@@ -304,24 +360,37 @@ export function PreviewScreen({
         ? lastWorkingPaper.file : null))
       : null;
   const proposalPaperError = condensedProposal && checked ? attempt?.proposalPaperError ?? null : null;
-  const verifiedContractPaper = composedContract && visitSettled && contractChecked && contractPaperState?.file
+  const unsupportedContractComposition = Boolean(
+    composedContract
+    && !keptContract
+    && contractChecked
+    && contractPaperState?.code
+    && contractCompositionFallbackCodes.has(contractPaperState.code),
+  );
+  const useComposedContract = composedContract && !unsupportedContractComposition;
+  const verifiedContractPaper = useComposedContract && visitSettled && contractChecked && contractPaperState?.file
     ? contractPaperState.file : null;
   const verifiedKeptContract = keptContract && verifiedContractPaper?.kept && verifiedContractPaper.sha256 === expectedContractSha
     ? verifiedContractPaper : null;
-  const displayedContractPaper = composedContract
+  const displayedContractPaper = useComposedContract
     ? (verifiedContractPaper ?? (
         !contractPaperState?.error && lastContractPaper && lastContractPaper.acceptanceKey === acceptanceKey && lastContractPaper.expectedContractSha === expectedContractSha
           ? lastContractPaper.file : null
       ))
     : null;
-  const contractPaperError = composedContract && contractChecked ? contractPaperState?.error ?? null : null;
-  const contractPreviewUpdating = composedContract && !keptContract && (
+  const contractPaperError = useComposedContract
+    ? (standingUnavailableForUnkeptDraft
+        ? 'Preview needs the local API.'
+        : contractChecked ? contractPaperState?.error ?? null : null)
+    : null;
+  const contractPreviewUpdating = useComposedContract && !keptContract && (
     currentProjectName !== activePreviewProjectName || (!contractChecked && !!displayedContractPaper)
   );
   const activeKeepError = keepError?.key === acceptanceKey ? keepError : null;
   const canKeepContract = Boolean(
-    composedContract
+    useComposedContract
     && !keptContract
+    && standingReadyForUnkeptDraft
     && visitSettled
     && !keepBusy
     && lock?.drawRevision != null
@@ -368,7 +437,7 @@ export function PreviewScreen({
     setFocus((count) => count + 1);
   }
 
-  const contractKeepControls: ContractKeepControls | null = composedContract ? {
+  const contractKeepControls: ContractKeepControls | null = useComposedContract ? {
     kept: keptContract,
     verified: Boolean(verifiedKeptContract),
     projectName: currentProjectName,
@@ -388,14 +457,14 @@ export function PreviewScreen({
     onKeep() { void handleKeepContract(); },
   } : null;
 
-  const canPrint = !condensedProposal && !composedContract && !!packet && !sampleContract;
+  const canPrint = !condensedProposal && !useComposedContract && !!packet && !sampleContract;
   const paperStatus = view === 'contract' && digest ? `Accepted estimate · ${digest}`
     : view === 'contract' && lock?.locked === false ? 'Not accepted' : lockLabel;
   const emptyState = readFailed || (currentVisit && !lock && baseRevision !== null) ? 'Preview needs the local API.'
     : lock?.locked && revision === null ? 'The accepted packet is unavailable.'
       : revision !== null && (wrongPacket || !currentVisit || previewPinStep(record, unsavedEdit, true, revision) === 'pin' ||
         (needProposalPaper && !checked && (keptAcceptedProposal || !unsavedEdit)) ||
-        (composedContract && !contractChecked))
+        (useComposedContract && (!standingReadyForUnkeptDraft || !contractChecked) && !standingUnavailableForUnkeptDraft))
         ? `Loading preview of revision ${revision}…` : previewStatusText(record);
 
   return (
@@ -420,7 +489,7 @@ export function PreviewScreen({
             <button type="button" className="button" disabled={!verifiedProposalPaper} onClick={() => {
               if (verifiedProposalPaper && isCurrent(record)) (onDownloadProposal ?? downloadProposalPdf)(verifiedProposalPaper);
             }}>Download PDF</button>
-          ) : composedContract ? (
+          ) : useComposedContract ? (
             <button type="button" className="button" disabled={!verifiedKeptContract} onClick={() => {
               if (verifiedKeptContract && isCurrent(record)) (onDownloadContract ?? downloadContractPdf)(verifiedKeptContract);
             }}>Download PDF</button>
@@ -437,14 +506,15 @@ export function PreviewScreen({
         paper={packet && !working ? {
           acceptedRevision: packet.revision,
           packetDigest: digest,
-          ...(composedContract ? { contractPaperSha256: verifiedKeptContract?.sha256 ?? null } : {}),
+          ...(useComposedContract ? { contractPaperSha256: verifiedKeptContract?.sha256 ?? null } : {}),
         } : null}
         verifiedPaper={signingLock && checked && attempt.verifiedPaper
-          ? (composedContract
+          ? (useComposedContract
               ? (verifiedKeptContract ? { ...attempt.verifiedPaper, contractPaperSha256: verifiedKeptContract.sha256 } : null)
               : attempt.verifiedPaper)
           : null}
         contractKeep={contractKeepControls}
+        onRefreshPreview={() => setFocus((count) => count + 1)}
         draft={recordDraft} setDraft={setRecordDraft} />}
       <div className="estimate-app preview-shell">
         {condensedProposal ? (
@@ -468,7 +538,7 @@ export function PreviewScreen({
               {workingProposal && unsavedEdit && packet ? 'Save your edits to view the proposal PDF.' : emptyState}
             </p>
           )
-        ) : composedContract ? (
+        ) : useComposedContract ? (
           contractPaperError || displayedContractPaper ? (
             <div className="draws-paper">
               {contractPaperError ? (

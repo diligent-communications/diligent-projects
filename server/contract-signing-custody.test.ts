@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -515,6 +515,164 @@ test('legacy acceptance without kept proposal or kept contract continues to sign
     assert.equal(signed.data.signing.contractPaper, undefined);
     const standing = ok<{ data: { status: string } }>(legacyCall('contract.read', { jobId }));
     assert.equal(standing.data.status, 'signed_copy_pending');
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('live unbound signing refuses contract.keep_paper with 409 contract_already_signed leaving storage untouched, while distinct same-revision acceptance and voided signing allow keep', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'projects-contract-live-unbound-'));
+  try {
+    const jobId = 'synthetic-live-unbound';
+    const { call, estimateRevision } = setupContractReadyStore(directory, jobId);
+
+    const accept1 = ok<{ revision: number }>(call('estimate.accept', {
+      jobId,
+      estimateRevision,
+      requestId: 'accept-unbound-1',
+    }));
+    const digest1 = ok<{ packet: { digest: string } }>(call('estimate.lock_status', { jobId })).packet.digest;
+
+    // Record a live signing WITHOUT keeping a contract PDF first (CLI/MCP or legacy app signing).
+    const copy1 = Buffer.from('%PDF-1.4\n% unbound signed copy\n', 'utf8');
+    const signed1 = ok<{ revision: number; data: { signing: { signingId: string; contractPaper?: unknown } } }>(
+      call('contract.record_signed', {
+        jobId,
+        baseRevision: accept1.revision,
+        requestId: 'sign-unbound-1',
+        estimateRevision,
+        packetDigest: digest1,
+        signedBy: 'Synthetic Unbound Signer',
+        signedOn: fixedToday,
+        document: { fileName: 'unbound-signed.pdf', mediaType: 'application/pdf' },
+        documentBase64: copy1.toString('base64'),
+      }),
+    );
+    assert.equal(signed1.data.signing.contractPaper, undefined);
+
+    const drawsPath = join(directory, 'draws.json');
+    const paperDir = join(directory, 'paper');
+    const drawsBefore = readFileSync(drawsPath, 'utf8');
+    const paperEntriesBefore = existsSync(paperDir) ? readdirSync(paperDir).sort() : [];
+
+    // Attempting contract.keep_paper on that live-signed acceptance MUST refuse with 409 contract_already_signed
+    // before creating any new paper artifact or draws.json journal entry.
+    const refusedKeep = call('contract.keep_paper', {
+      jobId,
+      baseRevision: signed1.revision,
+      requestId: 'keep-after-unbound-sign',
+      estimateRevision,
+      packetDigest: digest1,
+      projectName: 'Should Never Keep',
+    });
+    assert.equal(refusedKeep.ok, false);
+    if (!refusedKeep.ok) {
+      assert.equal(refusedKeep.error.code, 'contract_already_signed');
+      assert.equal(httpStatus(refusedKeep), 409);
+    }
+    assert.equal(readFileSync(drawsPath, 'utf8'), drawsBefore, 'draws.json must be byte-unchanged after refused keep');
+    assert.deepEqual(
+      existsSync(paperDir) ? readdirSync(paperDir).sort() : [],
+      paperEntriesBefore,
+      'paper/ must gain no artifact after refused keep',
+    );
+
+    // Same estimateRevision reaccepted under a DISTINCT packetDigest MUST NOT be caught by the unrelated signing on digest1.
+    const unlocked = ok<{ revision: number }>(call('estimate.unlock', {
+      jobId,
+      baseRevision: signed1.revision,
+      requestId: 'unlock-for-distinct-packet',
+      reason: 'Synthetic wording change for distinct packet',
+    }));
+    const wording = ok<{ revision: number }>(call('documents.wording_status'));
+    ok(call('documents.load_wording', {
+      baseRevision: wording.revision,
+      requestId: 'wording-distinct-packet',
+      pack: wordingPack('Distinct synthetic contract terms for same-revision reacceptance.'),
+    }));
+    const accept2 = ok<{ revision: number }>(call('estimate.accept', {
+      jobId,
+      estimateRevision,
+      requestId: 'accept-distinct-2',
+    }));
+    const digest2 = ok<{ packet: { digest: string } }>(call('estimate.lock_status', { jobId })).packet.digest;
+    assert.notEqual(digest2, digest1);
+
+    const kept2 = ok<{ revision: number; replayed: boolean; data: { paper: { sha256: string } } }>(
+      call('contract.keep_paper', {
+        jobId,
+        baseRevision: accept2.revision,
+        requestId: 'keep-distinct-2',
+        estimateRevision,
+        packetDigest: digest2,
+        projectName: 'Synthetic Distinct Packet Contract',
+      }),
+    );
+    assert.equal(kept2.replayed, false);
+    assert.ok(kept2.data.paper.sha256);
+
+    // Historical unbound signing and its signed copy stay intact and readable by signingId.
+    const priorCopy = ok<{ data: { signingId: string; bytesBase64: string } }>(call('contract.read_signed_copy', {
+      jobId,
+      signingId: signed1.data.signing.signingId,
+    }));
+    assert.equal(priorCopy.data.signingId, signed1.data.signing.signingId);
+    assert.equal(priorCopy.data.bytesBase64, copy1.toString('base64'));
+
+    // Replaying the committed keep requestId AFTER signing digest2 still replays its exact receipt!
+    const signed2 = ok<{ revision: number }>(call('contract.record_signed', {
+      jobId,
+      baseRevision: kept2.revision,
+      requestId: 'sign-distinct-2',
+      estimateRevision,
+      packetDigest: digest2,
+      contractPaperSha256: kept2.data.paper.sha256,
+      signedBy: 'Synthetic Signer Two',
+      signedOn: fixedToday,
+    }));
+    assert.ok(signed2.revision > kept2.revision);
+    const replayedKeep2 = ok<{ revision: number; replayed: boolean; data: { paper: { sha256: string } } }>(
+      call('contract.keep_paper', {
+        jobId,
+        baseRevision: accept2.revision,
+        requestId: 'keep-distinct-2',
+        estimateRevision,
+        packetDigest: digest2,
+        projectName: 'Synthetic Distinct Packet Contract',
+      }),
+    );
+    assert.equal(replayedKeep2.replayed, true);
+    assert.equal(replayedKeep2.data.paper.sha256, kept2.data.paper.sha256);
+
+    // Voiding an unbound signing on a fresh job allows contract.keep_paper to proceed cleanly.
+    const job2 = 'synthetic-void-then-keep';
+    const { call: call2, estimateRevision: rev2 } = setupContractReadyStore(directory, job2);
+    const a2 = ok<{ revision: number }>(call2('estimate.accept', { jobId: job2, estimateRevision: rev2, requestId: 'a2' }));
+    const d2 = ok<{ packet: { digest: string } }>(call2('estimate.lock_status', { jobId: job2 })).packet.digest;
+    const s2 = ok<{ revision: number }>(call2('contract.record_signed', {
+      jobId: job2,
+      baseRevision: a2.revision,
+      requestId: 's2-unbound',
+      estimateRevision: rev2,
+      packetDigest: d2,
+      signedBy: 'Synthetic Voided Signer',
+      signedOn: fixedToday,
+    }));
+    const v2 = ok<{ revision: number }>(call2('contract.void_signing', {
+      jobId: job2,
+      baseRevision: s2.revision,
+      requestId: 'v2-unbound',
+      reason: 'Need kept contract PDF before re-signing',
+    }));
+    const k2 = ok<{ revision: number; data: { paper: { sha256: string } } }>(call2('contract.keep_paper', {
+      jobId: job2,
+      baseRevision: v2.revision,
+      requestId: 'k2-after-void',
+      estimateRevision: rev2,
+      packetDigest: d2,
+    }));
+    assert.ok(k2.data.paper.sha256);
+    void unlocked;
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

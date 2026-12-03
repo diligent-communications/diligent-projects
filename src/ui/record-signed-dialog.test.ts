@@ -394,6 +394,23 @@ test('the rendered actions reflect mismatched or absent paper, stale and signed 
   assert.equal(calls.length, 1);
 });
 
+test('same-revision reacceptance with a different packet while Record signed is open refuses estimate_revision_changed, preserves draft, and cannot write to the newer packet', async () => {
+  const session = opened(fileDraft, { ...acceptance, contractPaperSha256: 'a'.repeat(64) }, { ...paper, contractPaperSha256: 'a'.repeat(64) }, 'req-same-rev-stale');
+  const { calls, fetcher } = writes(async () => refused('estimate_revision_changed'));
+  const result = await session.write(fetcher);
+  assert.equal(result?.answer.kind, 'stopped');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.body?.input?.estimateRevision, acceptance.acceptedRevision);
+  assert.equal(calls[0]?.body?.input?.packetDigest, acceptance.packetDigest);
+  assert.equal(calls[0]?.body?.input?.contractPaperSha256, 'a'.repeat(64));
+  assertStopped(session.markup());
+  assert.equal(session.state.draft.signedBy, fileDraft.signedBy);
+  assert.equal(session.state.draft.signedOn, fileDraft.signedOn);
+  assert.equal(session.state.draft.file, fileDraft.file);
+  assert.equal(await session.write(fetcher), undefined);
+  assert.equal(calls.length, 1);
+});
+
 test('Clear signed copy removes a refused file and keeps the name and date', async () => {
   const empty = new File([], 'empty.pdf', { type: 'application/pdf' });
   const session = opened({ ...draft, file: empty });

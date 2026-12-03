@@ -555,3 +555,510 @@ test('Cost-Plus acceptance renders ContractPaperPreview, keeps, and disables Dow
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('unsupported composition pricing (mixed, Cost-Plus allowance, ambiguous Cost-Plus fee) falls back to PacketPreview, Print, and Record signed while opening Draw issue; transport failure does not fall back', async () => {
+  const { PreviewScreen } = await vite.ssrLoadModule('/src/ui/PreviewScreen.tsx?wiring') as PreviewModule;
+  const { PacketPreview } = await vite.ssrLoadModule('/src/ui/PacketPreview.tsx') as PacketPreviewModule;
+  const { ContractPaperPreview } = await vite.ssrLoadModule('/src/documents/ContractPaperPreview.tsx') as ContractPreviewModule;
+  const { ContractBar } = await vite.ssrLoadModule('/src/ui/ContractBar.tsx') as ContractBarModule;
+  const { ContractBar: WiredContractBar } = await vite.ssrLoadModule('/src/ui/ContractBar.tsx?wiring') as ContractBarModule;
+  const directory = mkdtempSync(join(tmpdir(), 'projects-preview-contract-fallback-'));
+  const browser = new EventTarget();
+  const originalFetch = globalThis.fetch;
+  const originalWindow = globalThis.window;
+
+  try {
+    const store = createJobStore(directory);
+    const today = () => '2026-12-03';
+    const run = (name: string, input: Record<string, unknown> = {}) =>
+      ok(runOperation(store, name, input, { kind: 'person' }, undefined, today));
+
+    const settings = run('billing.get_settings') as { revision: number };
+    run('billing.update_settings', {
+      baseRevision: settings.revision,
+      requestId: 'biz-fb',
+      business: {
+        name: syntheticContractBusiness.name,
+        address: syntheticContractBusiness.address,
+        phone: syntheticContractBusiness.phone,
+        email: syntheticContractBusiness.email,
+        website: syntheticContractBusiness.website,
+        signerName: syntheticContractBusiness.signerName,
+        signerTitle: syntheticContractBusiness.signerTitle,
+        contractorRegistrationNumber: syntheticContractBusiness.contractorRegistrationNumber,
+        contractorRegistrationExpirationDate: syntheticContractBusiness.contractorRegistrationExpirationDate,
+        contractorBondOrDepositCents: syntheticContractBusiness.contractorBondOrDepositCents,
+      },
+    });
+    const wording = run('documents.wording_status') as { revision: number };
+    run('documents.load_wording', {
+      baseRevision: wording.revision,
+      requestId: 'wording-fb',
+      pack: fullWordingPack(),
+    });
+
+    // 1. Mixed pricing: fixed-price book with one Cost-Plus line + kept proposal.
+    const mixedJob = 'synthetic-mixed-fallback';
+    const mixedRev = createEstimateJob(run, mixedJob, 'Synthetic Mixed Owner', '200 Oak Ave');
+    const mixedEst = run('estimate.read', { jobId: mixedJob }) as { rows: Array<{ kind: string; lineId?: string }> };
+    const firstLineId = mixedEst.rows.find((r) => r.kind === 'line' && r.lineId)?.lineId!;
+    const mixedAccept = run('estimate.accept', {
+      jobId: mixedJob,
+      estimateRevision: mixedRev,
+      requestId: 'mixed-accept',
+      pricing: 'fixed_price',
+      costPlus: { lineIds: [firstLineId] },
+    }) as { revision: number };
+    const mixedLock = run('estimate.lock_status', { jobId: mixedJob }) as {
+      proposalPaper: { sha256: string } | null;
+      packet: { digest: string };
+    };
+    assert.ok(mixedLock.proposalPaper, 'mixed acceptance has a kept proposal PDF');
+
+    // 2. Cost-Plus with an allowance item.
+    const cpAllowJob = 'synthetic-cp-allowance-fallback';
+    let cpAllowRev = createEstimateJob(run, cpAllowJob, 'Synthetic CP Allow Owner', '201 Oak Ave', 1800);
+    const cpAllowEst = run('estimate.read', { jobId: cpAllowJob }) as { categories: Array<{ categoryId: string }> };
+    cpAllowRev = (run('estimate.put_item', {
+      jobId: cpAllowJob,
+      baseRevision: cpAllowRev,
+      requestId: 'cp-allow-item',
+      itemId: 'allow-tile',
+      categoryId: cpAllowEst.categories[0]!.categoryId,
+      code: '0930',
+      name: 'Tile allowance',
+      allowance: true,
+      specification: 'Tile material allowance.',
+    }) as { revision: number }).revision;
+    cpAllowRev = (run('estimate.put_line', {
+      jobId: cpAllowJob,
+      baseRevision: cpAllowRev,
+      requestId: 'cp-allow-line',
+      lineId: 'allow-tile-line',
+      itemId: 'allow-tile',
+      name: 'Tile allowance package',
+      unit: 'lot',
+      quantityThousandths: 1000,
+      unitCostCents: 150_000,
+      markupBps: 1800,
+      taxable: true,
+    }) as { revision: number }).revision;
+    run('estimate.accept', {
+      jobId: cpAllowJob,
+      estimateRevision: cpAllowRev,
+      requestId: 'cp-allow-accept',
+      pricing: 'cost_plus',
+    });
+
+    // 3. Cost-Plus with ambiguous (varying) line markups.
+    const cpAmbigJob = 'synthetic-cp-ambig-fallback';
+    let cpAmbigRev = createEstimateJob(run, cpAmbigJob, 'Synthetic CP Ambig Owner', '202 Oak Ave', 1800);
+    const cpAmbigEst = run('estimate.read', { jobId: cpAmbigJob }) as { rows: Array<{ kind: string; lineId?: string }> };
+    const cpAmbigLines = cpAmbigEst.rows.filter((r): r is { kind: 'line'; lineId: string } => r.kind === 'line' && Boolean(r.lineId));
+    cpAmbigRev = (run('estimate.put_line', {
+      jobId: cpAmbigJob,
+      baseRevision: cpAmbigRev,
+      requestId: 'cp-ambig-mu',
+      lineId: cpAmbigLines[1]!.lineId,
+      markupBps: 2500,
+    }) as { revision: number }).revision;
+    run('estimate.accept', {
+      jobId: cpAmbigJob,
+      estimateRevision: cpAmbigRev,
+      requestId: 'cp-ambig-accept',
+      pricing: 'cost_plus',
+    });
+
+    Object.assign(globalThis, {
+      window: Object.assign(browser, { atob: globalThis.atob, btoa: globalThis.btoa, setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout }),
+      fetch: installStoreFetch(store, today),
+    });
+
+    for (const fallbackJobId of [mixedJob, cpAllowJob, cpAmbigJob]) {
+      const fFrame = hookFrame();
+      const bFrame = hookFrame();
+      try {
+        const props = previewProps(store, fallbackJobId, []);
+        const tree = await flushRenders(fFrame, () => PreviewScreen(props));
+        const nodes = elements(tree);
+        assert.ok(nodes.some((n) => n.type === PacketPreview), `${fallbackJobId} should fall back to PacketPreview`);
+        assert.ok(!nodes.some((n) => n.type === ContractPaperPreview), `${fallbackJobId} must not show ContractPaperPreview`);
+        const actions = nodes.find((n) => n.props.actions)?.props.actions as ReactNode;
+        const printBtn = elements(actions).find((n) => n.type === 'button' && n.props.children === 'Print');
+        assert.ok(printBtn && printBtn.props.disabled === false, `${fallbackJobId} should restore enabled Print`);
+        assert.equal(elements(actions).find((n) => n.type === 'button' && n.props.children === 'Download PDF'), undefined);
+
+        const bar = nodes.find((n) => n.type === ContractBar);
+        assert.ok(bar);
+        assert.equal(bar.props.contractKeep, null, `${fallbackJobId} must hide Keep contract controls`);
+        const barTree = await flushRenders(bFrame, () => WiredContractBar(bar.props as Parameters<typeof ContractBar>[0]));
+        const recordBtn = elements(barTree).find((n) => n.type === 'button' && n.props.children === 'Record signed');
+        assert.ok(recordBtn && recordBtn.props.disabled === false, `${fallbackJobId} must keep Record signed enabled`);
+      } finally {
+        fFrame.unmount();
+        bFrame.unmount();
+      }
+    }
+
+    // Recording a signing on the mixed job opens the Draw issue gate cleanly!
+    const drawId = 'draw-mixed-1';
+    const draft = run('draws.create_draft', {
+      jobId: mixedJob,
+      baseRevision: mixedAccept.revision,
+      requestId: 'mixed-draft-1',
+      drawId,
+    }) as { revision: number };
+    const book = run('draws.get_book', { jobId: mixedJob }) as {
+      book?: { lines: Array<{ lineId?: string; id?: string; approvedCents?: number }> };
+      data?: { book?: { lines: Array<{ lineId?: string; id?: string; approvedCents?: number }> } };
+      lines?: Array<{ lineId?: string; id?: string; approvedCents?: number }>;
+    };
+    const mixedLines = book.data?.book?.lines ?? book.book?.lines ?? book.lines ?? [];
+    const fixedLineId = mixedLines.find((l) => (l.lineId ?? l.id) !== firstLineId && (l.approvedCents ?? 0) > 0)!;
+    const billed = run('draws.set_line_amount', {
+      jobId: mixedJob,
+      baseRevision: draft.revision,
+      requestId: 'mixed-bill-1',
+      drawId,
+      lineId: fixedLineId.lineId ?? fixedLineId.id,
+      currentCents: Math.min(1000, fixedLineId.approvedCents ?? 100),
+    }) as { revision: number };
+    const blockedIssue = runOperation(store, 'draws.issue_draw', {
+      jobId: mixedJob,
+      baseRevision: billed.revision,
+      requestId: 'mixed-issue-pre',
+      drawId,
+    }, { kind: 'person' }, undefined, today);
+    assert.equal(blockedIssue.ok, false);
+    if (!blockedIssue.ok) assert.equal(blockedIssue.error.code, 'contract_not_signed');
+
+    const mixedSigned = run('contract.record_signed', {
+      jobId: mixedJob,
+      baseRevision: billed.revision,
+      requestId: 'mixed-sign-1',
+      estimateRevision: mixedRev,
+      packetDigest: mixedLock.packet.digest,
+      signedBy: 'Synthetic Mixed Owner',
+      signedOn: today(),
+    }) as { revision: number };
+    const issued = run('draws.issue_draw', {
+      jobId: mixedJob,
+      baseRevision: mixedSigned.revision,
+      requestId: 'mixed-issue-1',
+      drawId,
+    }) as { revision: number };
+    assert.ok(issued.revision > mixedSigned.revision, 'Draw issue gate opens after signing mixed job');
+
+    // Transport failure on an eligible job MUST NOT silently fall back to PacketPreview or enable Record signed!
+    const eligibleJob = 'synthetic-transport-fail';
+    const eligRev = createEstimateJob(run, eligibleJob, 'Synthetic Eligible Owner', '203 Oak Ave');
+    run('estimate.accept', { jobId: eligibleJob, estimateRevision: eligRev, requestId: 'elig-accept' });
+    const baseFetch = installStoreFetch(store, today);
+    Object.assign(globalThis, {
+      fetch: (async (url: string | URL | Request, init?: RequestInit) => {
+        if (String(url).endsWith('/api/operations/paper.contract')) throw new Error('network down');
+        return baseFetch(url, init);
+      }) as typeof fetch,
+    });
+    const tFrame = hookFrame();
+    const tbFrame = hookFrame();
+    try {
+      const tProps = previewProps(store, eligibleJob, []);
+      const tTree = await flushRenders(tFrame, () => PreviewScreen(tProps));
+      const tNodes = elements(tTree);
+      assert.ok(!tNodes.some((n) => n.type === PacketPreview), 'transport failure must not fall back to PacketPreview');
+      const tBar = tNodes.find((n) => n.type === ContractBar);
+      assert.ok(tBar);
+      const tBarTree = await flushRenders(tbFrame, () => WiredContractBar(tBar.props as Parameters<typeof ContractBar>[0]));
+      const tRecordBtn = elements(tBarTree).find((n) => n.type === 'button' && n.props.children === 'Record signed');
+      assert.ok(tRecordBtn && tRecordBtn.props.disabled === true, 'transport failure must keep Record signed disabled');
+    } finally {
+      tFrame.unmount();
+      tbFrame.unmount();
+    }
+  } finally {
+    Object.assign(globalThis, { fetch: originalFetch, window: originalWindow });
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('live unbound signing on kept-proposal acceptance shows signed PacketPreview, hides Keep/draft controls, and restores draft/Keep once voided', async () => {
+  const { PreviewScreen } = await vite.ssrLoadModule('/src/ui/PreviewScreen.tsx?wiring') as PreviewModule;
+  const { PacketPreview } = await vite.ssrLoadModule('/src/ui/PacketPreview.tsx') as PacketPreviewModule;
+  const { ContractPaperPreview } = await vite.ssrLoadModule('/src/documents/ContractPaperPreview.tsx') as ContractPreviewModule;
+  const { ContractBar } = await vite.ssrLoadModule('/src/ui/ContractBar.tsx') as ContractBarModule;
+  const { ContractBar: WiredContractBar } = await vite.ssrLoadModule('/src/ui/ContractBar.tsx?wiring') as ContractBarModule;
+  const directory = mkdtempSync(join(tmpdir(), 'projects-preview-contract-unbound-'));
+  const frame = hookFrame();
+  const barFrame = hookFrame();
+  const browser = new EventTarget();
+  const originalFetch = globalThis.fetch;
+  const originalWindow = globalThis.window;
+
+  try {
+    const store = createJobStore(directory);
+    const today = () => '2026-12-03';
+    const run = (name: string, input: Record<string, unknown> = {}) =>
+      ok(runOperation(store, name, input, { kind: 'person' }, undefined, today));
+
+    const settings = run('billing.get_settings') as { revision: number };
+    run('billing.update_settings', {
+      baseRevision: settings.revision,
+      requestId: 'biz-ub',
+      business: {
+        name: syntheticContractBusiness.name,
+        address: syntheticContractBusiness.address,
+        phone: syntheticContractBusiness.phone,
+        email: syntheticContractBusiness.email,
+        website: syntheticContractBusiness.website,
+        signerName: syntheticContractBusiness.signerName,
+        signerTitle: syntheticContractBusiness.signerTitle,
+        contractorRegistrationNumber: syntheticContractBusiness.contractorRegistrationNumber,
+        contractorRegistrationExpirationDate: syntheticContractBusiness.contractorRegistrationExpirationDate,
+        contractorBondOrDepositCents: syntheticContractBusiness.contractorBondOrDepositCents,
+      },
+    });
+    const wording = run('documents.wording_status') as { revision: number };
+    run('documents.load_wording', {
+      baseRevision: wording.revision,
+      requestId: 'wording-ub',
+      pack: fullWordingPack(),
+    });
+
+    const jobId = 'synthetic-unbound-ui';
+    const rev = createEstimateJob(run, jobId, 'Synthetic Unbound Family', '300 Elm Street');
+    const accept = run('estimate.accept', { jobId, estimateRevision: rev, requestId: 'ub-accept' }) as { revision: number };
+    const digest = (run('estimate.lock_status', { jobId }) as { packet: { digest: string } }).packet.digest;
+    const signed = run('contract.record_signed', {
+      jobId,
+      baseRevision: accept.revision,
+      requestId: 'ub-sign',
+      estimateRevision: rev,
+      packetDigest: digest,
+      signedBy: 'Synthetic Prior Signer',
+      signedOn: today(),
+    }) as { revision: number };
+
+    const calledOps: string[] = [];
+    const props = previewProps(store, jobId, []);
+    Object.assign(globalThis, {
+      window: Object.assign(browser, { atob: globalThis.atob, btoa: globalThis.btoa, setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout }),
+      fetch: installStoreFetch(store, today, calledOps),
+    });
+
+    const tree = await flushRenders(frame, () => PreviewScreen(props));
+    const nodes = elements(tree);
+    assert.ok(nodes.some((n) => n.type === PacketPreview), 'live unbound signing should display PacketPreview of what was signed');
+    assert.ok(!nodes.some((n) => n.type === ContractPaperPreview), 'live unbound signing must not render DRAFT ContractPaperPreview');
+    assert.ok(!calledOps.includes('paper.contract'), 'live unbound signing should not fetch draft paper.contract');
+    const actions = nodes.find((n) => n.props.actions)?.props.actions as ReactNode;
+    assert.ok(elements(actions).some((n) => n.type === 'button' && n.props.children === 'Print'));
+    assert.equal(elements(actions).find((n) => n.type === 'button' && n.props.children === 'Download PDF'), undefined);
+
+    const bar = nodes.find((n) => n.type === ContractBar);
+    assert.ok(bar);
+    assert.equal(bar.props.contractKeep, null, 'Keep controls must be hidden on live unbound signing');
+    const barTree = await flushRenders(barFrame, () => WiredContractBar(bar.props as Parameters<typeof ContractBar>[0]));
+    const barHtml = renderToStaticMarkup(barTree);
+    assert.match(barHtml, /Signed by Synthetic Prior Signer/);
+    assert.doesNotMatch(barHtml, /Keep contract|Project name/);
+    assert.match(barHtml, /Attach signed copy/);
+    assert.match(barHtml, /Void signing/);
+
+    // Once that unbound signing is voided, refocus restores the eligible composed draft + Keep controls cleanly.
+    run('contract.void_signing', {
+      jobId,
+      baseRevision: signed.revision,
+      requestId: 'ub-void',
+      reason: 'Void unbound signing to keep composed contract',
+    });
+    browser.dispatchEvent(new Event('focus'));
+    const afterVoidTree = await flushRenders(frame, () => PreviewScreen(props), 8);
+    const afterVoidNodes = elements(afterVoidTree);
+    assert.ok(afterVoidNodes.some((n) => n.type === ContractPaperPreview), 'after voiding unbound signing, composed draft returns');
+    const afterVoidBar = afterVoidNodes.find((n) => n.type === ContractBar);
+    assert.ok(afterVoidBar && afterVoidBar.props.contractKeep !== null, 'Keep controls return once unbound signing is voided');
+  } finally {
+    frame.unmount();
+    barFrame.unmount();
+    Object.assign(globalThis, { fetch: originalFetch, window: originalWindow });
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('same-revision reacceptance under a different packet while Record signed is open stops stale submit, preserves draft, refreshes Preview on Close, and signs the newer kept contract', async () => {
+  const { PreviewScreen } = await vite.ssrLoadModule('/src/ui/PreviewScreen.tsx?wiring') as PreviewModule;
+  const { ContractBar } = await vite.ssrLoadModule('/src/ui/ContractBar.tsx') as ContractBarModule;
+  const { ContractBar: WiredContractBar } = await vite.ssrLoadModule('/src/ui/ContractBar.tsx?wiring') as ContractBarModule;
+  const { RecordSignedDialog } = await vite.ssrLoadModule('/src/ui/RecordSignedDialog.tsx') as typeof import('./RecordSignedDialog.tsx');
+  const { RecordSignedDialog: WiredDialog, RecordSignedForm } = await vite.ssrLoadModule('/src/ui/RecordSignedDialog.tsx?wiring') as typeof import('./RecordSignedDialog.tsx');
+  const directory = mkdtempSync(join(tmpdir(), 'projects-preview-contract-samerev-ui-'));
+  const pFrame = hookFrame();
+  const bFrame = hookFrame();
+  let dFrame = hookFrame();
+  let dialogMounted = false;
+  const browser = new EventTarget();
+  const originalFetch = globalThis.fetch;
+  const originalWindow = globalThis.window;
+
+  try {
+    const store = createJobStore(directory);
+    const today = () => '2026-12-03';
+    const run = (name: string, input: Record<string, unknown> = {}) =>
+      ok(runOperation(store, name, input, { kind: 'person' }, undefined, today));
+
+    const settings = run('billing.get_settings') as { revision: number };
+    run('billing.update_settings', {
+      baseRevision: settings.revision,
+      requestId: 'biz-sr',
+      business: {
+        name: syntheticContractBusiness.name,
+        address: syntheticContractBusiness.address,
+        phone: syntheticContractBusiness.phone,
+        email: syntheticContractBusiness.email,
+        website: syntheticContractBusiness.website,
+        signerName: syntheticContractBusiness.signerName,
+        signerTitle: syntheticContractBusiness.signerTitle,
+        contractorRegistrationNumber: syntheticContractBusiness.contractorRegistrationNumber,
+        contractorRegistrationExpirationDate: syntheticContractBusiness.contractorRegistrationExpirationDate,
+        contractorBondOrDepositCents: syntheticContractBusiness.contractorBondOrDepositCents,
+      },
+    });
+    const wording = run('documents.wording_status') as { revision: number };
+    run('documents.load_wording', {
+      baseRevision: wording.revision,
+      requestId: 'wording-sr-1',
+      pack: fullWordingPack(),
+    });
+
+    const jobId = 'synthetic-samerev-dialog';
+    const rev = createEstimateJob(run, jobId, 'Synthetic Reaccept Owner', '400 Spruce Lane');
+    const accept1 = run('estimate.accept', { jobId, estimateRevision: rev, requestId: 'sr-accept-1' }) as { revision: number };
+    const digest1 = (run('estimate.lock_status', { jobId }) as { packet: { digest: string } }).packet.digest;
+    const keep1 = run('contract.keep_paper', {
+      jobId,
+      baseRevision: accept1.revision,
+      requestId: 'sr-keep-1',
+      estimateRevision: rev,
+      packetDigest: digest1,
+      projectName: 'Spruce Contract V1',
+    }) as { revision: number; data: { paper: { sha256: string } } };
+
+    const props = previewProps(store, jobId, []);
+    Object.assign(globalThis, {
+      window: Object.assign(browser, { atob: globalThis.atob, btoa: globalThis.btoa, setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout }),
+      fetch: installStoreFetch(store, today),
+    });
+
+    // 1. Render Preview + ContractBar for V1 and open Record signed dialog.
+    const renderAll = async (passes = 6) => {
+      let pTree = await flushRenders(pFrame, () => PreviewScreen(props), passes);
+      let barEl = elements(pTree).find((n) => n.type === ContractBar)!;
+      let bTree = await flushRenders(bFrame, () => WiredContractBar(barEl.props as Parameters<typeof ContractBar>[0]), passes);
+      const dlgEl = elements(bTree).find((n) => n.type === RecordSignedDialog);
+      if (!dlgEl && dialogMounted) {
+        dFrame.unmount();
+        dFrame = hookFrame();
+        dialogMounted = false;
+      }
+      if (dlgEl) dialogMounted = true;
+      let dTree = dlgEl ? await flushRenders(dFrame, () => WiredDialog(dlgEl.props as Parameters<typeof RecordSignedDialog>[0]), passes) : null;
+      return { pTree, barEl, bTree, dlgEl, dTree };
+    };
+
+    const initial = await renderAll();
+    const openBtn = elements(initial.bTree).find((n) => n.type === 'button' && n.props.children === 'Record signed');
+    assert.ok(openBtn && openBtn.props.disabled === false);
+    (openBtn.props.onClick as () => void)();
+    const opened = await renderAll();
+    assert.ok(opened.dTree, 'RecordSignedDialog should open for V1');
+    const formV1 = elements(opened.dTree).find((n) => n.type === RecordSignedForm)!;
+    const dispatchV1 = formV1.props.dispatch as (event: unknown) => void;
+    dispatchV1({ type: 'field', name: 'signedBy', value: 'Synthetic Reaccept Owner' });
+    dispatchV1({ type: 'field', name: 'signedOn', value: today() });
+    const typed = await renderAll(3);
+    const typedForm = elements(typed.dTree!).find((n) => n.type === RecordSignedForm)!;
+    const typedState = typedForm.props.state as { requestId: string; draft: { signedBy: string; signedOn: string } };
+    assert.equal(typedState.draft.signedBy, 'Synthetic Reaccept Owner');
+
+    // 2. While the dialog stays open, reaccept the SAME estimateRevision under a DIFFERENT packetDigest & keep V2!
+    run('estimate.unlock', { jobId, baseRevision: keep1.revision, requestId: 'sr-unlock', reason: 'Update terms' });
+    const w2 = run('documents.wording_status') as { revision: number };
+    run('documents.load_wording', {
+      baseRevision: w2.revision,
+      requestId: 'wording-sr-2',
+      pack: {
+        ...fullWordingPack(),
+        papers: {
+          ...fullWordingPack().papers,
+          'contract.terms': { body: 'Updated synthetic contract terms for V2 same-revision reacceptance.' },
+        },
+      },
+    });
+    const accept2 = run('estimate.accept', { jobId, estimateRevision: rev, requestId: 'sr-accept-2' }) as { revision: number };
+    const digest2 = (run('estimate.lock_status', { jobId }) as { packet: { digest: string } }).packet.digest;
+    assert.notEqual(digest2, digest1);
+    const keep2 = run('contract.keep_paper', {
+      jobId,
+      baseRevision: accept2.revision,
+      requestId: 'sr-keep-2',
+      estimateRevision: rev,
+      packetDigest: digest2,
+      projectName: 'Spruce Contract V2',
+    }) as { revision: number; data: { paper: { sha256: string } } };
+
+    // 3. Submit from the open V1 dialog -> MUST be refused, stop dialog, preserve typed values, and write NOTHING to V2!
+    (typedForm.props.onWrite as (event: { type: 'submit' }) => void)({ type: 'submit' });
+    const afterStaleSubmit = await renderAll(6);
+    const stoppedForm = elements(afterStaleSubmit.dTree!).find((n) => n.type === RecordSignedForm)!;
+    const stoppedView = recordSignedView(stoppedForm.props.state as Parameters<typeof recordSignedView>[0]);
+    assert.equal(stoppedView.stopped, true, 'outdated submit must stop the dialog');
+    assert.equal(stoppedView.submit, null, 'stopped dialog must not allow submit');
+    assert.equal(stoppedView.dismiss, 'Close');
+    const standingAfterStale = run('contract.read', { jobId }) as { data: { status: string; signings: unknown[] } };
+    assert.equal(standingAfterStale.data.status, 'not_signed', 'stale submit must not record against V2');
+    assert.equal(standingAfterStale.data.signings.length, 0);
+
+    // 4. Close the stopped dialog WITHOUT manually refocusing window -> Preview must refresh automatically to V2!
+    (stoppedForm.props.onClose as () => void)();
+    const afterClose = await renderAll(8);
+    assert.equal(afterClose.dlgEl, undefined, 'dialog should be closed');
+    const refreshedPaper = afterClose.barEl.props.paper as { packetDigest: string; contractPaperSha256?: string };
+    assert.equal(refreshedPaper.packetDigest, digest2, 'closing stopped dialog must refresh Preview to V2 packetDigest');
+    assert.equal(refreshedPaper.contractPaperSha256, keep2.data.paper.sha256, 'closing stopped dialog must refresh Preview to V2 kept SHA');
+
+    // 5. Reopen Record signed -> preserved typed values return on fresh V2 acceptance + fresh requestId, and submit succeeds!
+    const reopenBtn = elements(afterClose.bTree).find((n) => n.type === 'button' && n.props.children === 'Record signed');
+    assert.ok(reopenBtn && reopenBtn.props.disabled === false);
+    (reopenBtn.props.onClick as () => void)();
+    const reopened = await renderAll(8);
+    const formV2 = elements(reopened.dTree!).find((n) => n.type === RecordSignedForm)!;
+    const stateV2 = formV2.props.state as {
+      requestId: string;
+      draft: { signedBy: string; signedOn: string };
+      acceptance: { packetDigest: string; contractPaperSha256?: string; projectName?: string };
+    };
+    assert.equal(stateV2.draft.signedBy, 'Synthetic Reaccept Owner', 'typed signer preserved');
+    assert.equal(stateV2.draft.signedOn, today(), 'typed signing date preserved');
+    assert.notEqual(stateV2.requestId, typedState.requestId, 'fresh requestId on reopen');
+    assert.equal(stateV2.acceptance.packetDigest, digest2);
+    assert.equal(stateV2.acceptance.contractPaperSha256, keep2.data.paper.sha256);
+    assert.equal(stateV2.acceptance.projectName, 'Spruce Contract V2');
+
+    (formV2.props.onWrite as (event: { type: 'submit' }) => void)({ type: 'submit' });
+    await renderAll(8);
+    const finalStanding = run('contract.read', { jobId }) as {
+      data: { status: string; signings: Array<{ packetDigest: string; contractPaper?: { sha256: string } }> };
+    };
+    assert.equal(finalStanding.data.status, 'signed_copy_pending');
+    assert.equal(finalStanding.data.signings.length, 1);
+    assert.equal(finalStanding.data.signings[0]!.packetDigest, digest2);
+    assert.equal(finalStanding.data.signings[0]!.contractPaper?.sha256, keep2.data.paper.sha256);
+  } finally {
+    pFrame.unmount();
+    bFrame.unmount();
+    dFrame.unmount();
+    Object.assign(globalThis, { fetch: originalFetch, window: originalWindow });
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

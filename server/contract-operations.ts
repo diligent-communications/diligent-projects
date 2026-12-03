@@ -163,7 +163,12 @@ export const contractOperations: readonly OperationDefinition[] = [
       const existing = draws.store.read(jobId);
       if (existing && !ownValue(existing.journal, requestId) && existing.revision === input.baseRevision) {
         const target = existing.book.acceptedPackets?.slice().reverse().find((item) => item.estimateRevision === input.estimateRevision);
-        if (target?.proposalPaperStaged) finishProposalPaper(draws.store, jobId, target);
+        const alreadySigned = target && liveContractSigning(existing.book, {
+          acceptedRevision: target.estimateRevision,
+          packetDigest: target.packet.digest,
+          locked: true,
+        });
+        if (target?.proposalPaperStaged && !alreadySigned) finishProposalPaper(draws.store, jobId, target);
       }
       return revisionedWrite(context.store, draws, 'contract.keep_paper', input, (book) => {
         const job = readJobOrThrow(context.store, jobId);
@@ -207,6 +212,23 @@ export const contractOperations: readonly OperationDefinition[] = [
               estimateRevision: entry.estimateRevision,
               packetDigest: entry.packet.digest,
               sha256: entry.contractPaper?.sha256 ?? null,
+            },
+          );
+        }
+        const liveSigning = liveContractSigning(book, {
+          acceptedRevision: entry.estimateRevision,
+          packetDigest: entry.packet.digest,
+          locked: true,
+        });
+        if (liveSigning) {
+          throw new DrawsRefusal(
+            'contract_already_signed',
+            'This accepted estimate already has a live signing without a kept contract PDF. Void that signing before keeping a new contract PDF.',
+            {
+              jobId,
+              estimateRevision: entry.estimateRevision,
+              packetDigest: entry.packet.digest,
+              signingId: liveSigning.signingId,
             },
           );
         }

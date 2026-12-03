@@ -61,7 +61,7 @@ export type ContractKeepControls = {
   onKeep: () => void;
 };
 
-export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signingLock, paper, verifiedPaper, draft, setDraft, contractKeep }: {
+export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signingLock, paper, verifiedPaper, draft, setDraft, contractKeep, onRefreshPreview }: {
   jobId: string; refreshKey: number; locked: boolean | null; acceptedRevision: number | null;
   paper: ShownPaper | null;
   verifiedPaper: ShownPaper | null;
@@ -69,6 +69,7 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
   draft: RecordDraft | null;
   setDraft: Dispatch<SetStateAction<RecordDraft | null>>;
   contractKeep?: ContractKeepControls | null;
+  onRefreshPreview?: () => void;
 }) {
   const [read, setRead] = useState<{ key: number; standing: ContractStanding | null } | null>(null);
   const [reload, setReload] = useState(0);
@@ -139,6 +140,7 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
     }
     if (contractKeep && (!result.value.contractPaperSha256 || (verifiedPaper?.contractPaperSha256 && result.value.contractPaperSha256 !== verifiedPaper.contractPaperSha256))) {
       setProblem('The kept contract changed. Reload Preview and try again.');
+      onRefreshPreview?.();
       return;
     }
     setRecording(result.value);
@@ -160,6 +162,7 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
     setBusy(false);
     setConfirm(null);
     if (!result.ok) setProblem(result.message);
+    else if (change.kind === 'void') onRefreshPreview?.();
     refreshStanding();
   }
 
@@ -210,7 +213,7 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
           {state?.signing && <button type="button" className="button" disabled={busy || !!form} onClick={openVoid}>Void signing…</button>}
         </div>
       </div>
-      {contractKeep && !contractKeep.kept && (
+      {contractKeep && !contractKeep.kept && !state?.signing && (
         <div className="contract-keep-row" data-contract-keep="">
           <label className="contract-keep-field">
             <span>Project name</span>
@@ -247,7 +250,7 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
       {contractKeep?.error ? (
         <p className="alert-strip is-danger contract-keep-alert" role="alert" data-contract-keep-error="">{contractKeep.error}</p>
       ) : null}
-      {contractKeep && !contractKeep.kept && contractKeep.readiness && !contractKeep.readiness.customerReady ? (
+      {contractKeep && !contractKeep.kept && !state?.signing && contractKeep.readiness && !contractKeep.readiness.customerReady ? (
         <div
           className={`alert-strip contract-keep-alert${contractKeep.readiness.sample ? ' is-danger' : ''}`}
           role={contractKeep.readiness.sample ? 'alert' : 'status'}
@@ -275,6 +278,7 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
         if (attempt) unconfirmed.current = attempt;
         setRecording(null);
         refreshStanding();
+        onRefreshPreview?.();
       }} onRecorded={(signed, closed) => {
         setDraft((held) => held === signed ? null : held);
         if (closed && alive.current) refreshStanding();
