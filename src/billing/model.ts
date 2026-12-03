@@ -32,6 +32,7 @@ export const limits = {
   businessAddress: 500,
   businessWebsite: 200,
   businessSigner: 200,
+  contractorRegistrationNumber: 80,
   lineDescription: 300,
   lines: 200,
   memo: 1000,
@@ -41,7 +42,13 @@ export const limits = {
 /** The printed fields. Older issued faces and accepted packets have no website field. */
 export type BusinessLetterhead = { name: string; address: string; phone: string; email: string; website?: string };
 export type BusinessSigner = { signerName: string; signerTitle: string };
-export type Business = BusinessLetterhead & BusinessSigner & { website: string };
+export type Business = BusinessLetterhead & BusinessSigner & {
+  website: string;
+  // Install-local Notice to Customer details. Earlier Business profiles omit these fields.
+  contractorRegistrationNumber?: string | null;
+  contractorRegistrationExpirationDate?: string | null;
+  contractorBondOrDepositCents?: number | null;
+};
 
 export const maxLogoBytes = 1024 * 1024;
 export type LogoMediaType = 'image/png' | 'image/jpeg';
