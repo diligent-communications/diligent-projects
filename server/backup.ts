@@ -6,7 +6,7 @@ import { invalid, OperationFailure } from './catalog.ts';
 import { wordingBackupFiles } from './documents-store.ts';
 import { drawsBackupFiles } from './draws-store.ts';
 import { jobBackupFiles } from './job-store.ts';
-import { describesKeptPdf, keepsPreview, keptPaperPaths, paperBackupFiles } from './paper-store.ts';
+import { describesKeptPdf, keepsPreview, keptPaperPaths, paperBackupFiles, stagedInvoicePaperPaths } from './paper-store.ts';
 import { scheduleBackupFiles } from './schedule-store.ts';
 import { themeBackupFiles } from './theme-store.ts';
 import type { KeptDrawPaper } from '../src/documents/paper.ts';
@@ -135,45 +135,109 @@ function record(entries: Map<string, KeptEntry>, path: string): Record<string, u
 const held = (path: string) => stores.some((store) => store.record === path) || /^paper\/[a-f0-9]{64}\/file\.json$/.test(path);
 const table = (value: unknown) => (value && typeof value === 'object' && !Array.isArray(value) ? value : {}) as Record<string, unknown>;
 
+type CommittedPaper = { reference: unknown; staged: boolean; label: string; details: Record<string, unknown> };
+
 /**
- * Every kept PDF that the snapshotted Billing and Draws records commit to: each Draw invoice's packet, the void copy
- * of a voided one beside its original, and each issued Draw's packet. Records from before kept PDFs refer to none.
+ * Every kept PDF that the snapshotted Billing and Draws records commit to: each kept standalone invoice, each Draw
+ * invoice's packet, the void copy of a voided one beside its original, and each issued Draw's packet. Records from
+ * before kept PDFs refer to none; a standalone issue promising a kept layout without a reference is incomplete.
  */
-function committedPapers(billing: Record<string, unknown>, draws: Record<string, unknown>) {
-  const papers: { reference: unknown; label: string; details: Record<string, unknown> }[] = [];
+function committedPapers(billing: Record<string, unknown>, draws: Record<string, unknown>): CommittedPaper[] {
+  const papers: CommittedPaper[] = [];
   for (const value of Object.values(table(billing.invoices))) {
     const invoice = table(value);
     const named = { invoiceId: invoice.invoiceId, number: invoice.number };
-    if (invoice.packetPaper !== undefined) papers.push({ reference: invoice.packetPaper, label: 'invoice ' + String(invoice.number), details: { ...named, paper: 'invoice' } });
+    const issue = table(invoice.issue);
     const voided = table(invoice.void);
-    if (voided.packetPaper !== undefined) papers.push({ reference: voided.packetPaper, label: 'the void copy of invoice ' + String(invoice.number), details: { ...named, paper: 'void' } });
+    if (invoice.packetPaper !== undefined) {
+      papers.push({ reference: invoice.packetPaper, staged: false, label: 'invoice ' + String(invoice.number), details: { ...named, paper: 'invoice' } });
+    }
+    if (voided.packetPaper !== undefined) {
+      papers.push({ reference: voided.packetPaper, staged: false, label: 'the void copy of invoice ' + String(invoice.number), details: { ...named, paper: 'void' } });
+    }
+    const expectsKeptIssue = issue.paper !== undefined || (invoice.kind === 'standalone' && issue.invoiceLayout !== undefined);
+    if (expectsKeptIssue) {
+      papers.push({ reference: issue.paper, staged: issue.paperStaged === true, label: 'invoice ' + String(invoice.number), details: { ...named, paper: 'invoice' } });
+    }
+    const expectsKeptVoid = voided.paper !== undefined || (invoice.kind === 'standalone' && invoice.status === 'void' && expectsKeptIssue);
+    if (expectsKeptVoid) {
+      papers.push({ reference: voided.paper, staged: voided.paperStaged === true, label: 'the void copy of invoice ' + String(invoice.number), details: { ...named, paper: 'void' } });
+    }
   }
   for (const [jobId, value] of Object.entries(table(draws.jobs))) {
     const book = table(table(value).book);
     for (const item of Array.isArray(book.draws) ? book.draws : []) {
       const draw = table(item);
       const issue = table(draw.issue);
-      if (issue.paper !== undefined) papers.push({ reference: issue.paper, label: 'Draw ' + String(issue.drawNumber) + ' of job ' + jobId, details: { jobId, drawId: draw.drawId, paper: 'draw' } });
+      if (issue.paper !== undefined) {
+        papers.push({ reference: issue.paper, staged: false, label: 'Draw ' + String(issue.drawNumber) + ' of job ' + jobId, details: { jobId, drawId: draw.drawId, paper: 'draw' } });
+      }
     }
   }
   return papers;
 }
 
-/** Refuse the whole backup unless each committed PDF and its metadata are in it, unchanged, at their canonical paths. */
-function checkCommittedPapers(entries: Map<string, KeptEntry>, billing: Record<string, unknown>, draws: Record<string, unknown>) {
-  for (const { reference, label, details } of committedPapers(billing, draws)) {
+function verifyKeptPair(pdf: KeptEntry | undefined, metadata: KeptEntry | undefined, reference: KeptDrawPaper, sha256: string) {
+  if (!pdf || !metadata || pdf.sha256 !== sha256 || !metadata.bytes) return false;
+  try {
+    const described = JSON.parse(metadata.bytes.toString('utf8')) as unknown;
+    return describesKeptPdf(described, sha256, pdf.byteLength) && keepsPreview(described, reference);
+  } catch {
+    return false;
+  }
+}
+
+/** Read and verify one deterministic staged standalone pair without mutating disk or invoking the renderer. */
+function readStagedPair(directory: string, sha256: string, reference: KeptDrawPaper) {
+  const canonical = keptPaperPaths(sha256);
+  const staged = stagedInvoicePaperPaths(sha256);
+  try {
+    const pdfFacts = fingerprint(directory, staged.pdf);
+    const metaChunks: Buffer[] = [];
+    const metaFacts = fingerprint(directory, staged.metadata, (bytes) => metaChunks.push(bytes));
+    const pdf: KeptEntry = { sourcePath: staged.pdf, path: canonical.pdf, unclaimed: false, ...pdfFacts };
+    const metadata: KeptEntry = { sourcePath: staged.metadata, path: canonical.metadata, unclaimed: false, ...metaFacts, bytes: Buffer.concat(metaChunks) };
+    if (!verifyKeptPair(pdf, metadata, reference, sha256)) return null;
+    const names = readdirSync(join(directory, staged.directory)).sort();
+    const cleanDirectory = names.length === 2 && names[0] === 'file.json' && names[1] === 'file.pdf';
+    return { pdf, metadata, directoryPath: staged.directory, cleanDirectory };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Refuse the whole backup unless each committed PDF and its metadata are present and verified.
+ * Canonical paths win; an authorized deterministic staging pair is archived once under its canonical paths.
+ */
+function checkCommittedPapers(
+  directory: string,
+  entries: Map<string, KeptEntry>,
+  kept: KeptEntry[],
+  excluded: string[],
+  billing: Record<string, unknown>,
+  draws: Record<string, unknown>,
+) {
+  let promotedAny = false;
+  for (const { reference, staged, label, details } of committedPapers(billing, draws)) {
     const { sha256, previewSha256 } = table(reference);
     const valid = typeof sha256 === 'string' && /^[a-f0-9]{64}$/.test(sha256) && typeof previewSha256 === 'string';
     const paths = valid ? keptPaperPaths(sha256) : undefined;
     const pdf = paths && entries.get(paths.pdf);
     const metadata = paths && entries.get(paths.metadata);
-    let whole = false;
-    if (pdf && metadata && pdf.sha256 === sha256) {
-      try {
-        const described = JSON.parse(metadata.bytes!.toString('utf8')) as unknown;
-        whole = describesKeptPdf(described, sha256, pdf.byteLength) && keepsPreview(described, reference as KeptDrawPaper);
-      } catch {
-        // Unreadable metadata leaves the copy incomplete.
+    let whole = valid && verifyKeptPair(pdf, metadata, reference as KeptDrawPaper, sha256);
+    if (!whole && valid && staged && !pdf && !metadata) {
+      const promoted = readStagedPair(directory, sha256, reference as KeptDrawPaper);
+      if (promoted) {
+        entries.set(promoted.pdf.path, promoted.pdf);
+        entries.set(promoted.metadata.path, promoted.metadata);
+        kept.push(promoted.pdf, promoted.metadata);
+        if (promoted.cleanDirectory) {
+          const at = excluded.indexOf(promoted.directoryPath);
+          if (at !== -1) excluded.splice(at, 1);
+        }
+        promotedAny = true;
+        whole = true;
       }
     }
     if (!whole) {
@@ -182,6 +246,7 @@ function checkCommittedPapers(entries: Map<string, KeptEntry>, billing: Record<s
         { ...details, sha256 });
     }
   }
+  if (promotedAny) kept.sort((a, b) => a.path < b.path ? -1 : Number(a.path > b.path));
 }
 
 function snapshot(directory: string, madeAt: string) {
@@ -195,12 +260,12 @@ function snapshot(directory: string, madeAt: string) {
     return { ...entry, ...facts, bytes: Buffer.concat(chunks) };
   });
   const byPath = new Map(kept.map((entry) => [entry.path, entry]));
-  const names = new Set(entries.filter((entry) => !entry.unclaimed).map((entry) => entry.path));
   const jobs = record(byPath, jobBackupFiles.record);
   const schedules = record(byPath, scheduleBackupFiles.record);
   const draws = record(byPath, drawsBackupFiles.record);
   const billing = record(byPath, billingBackupFiles.record);
-  checkCommittedPapers(byPath, billing, draws);
+  checkCommittedPapers(directory, byPath, kept, excluded, billing, draws);
+  const names = new Set(kept.filter((entry) => !entry.unclaimed).map((entry) => entry.path));
   const count = (value: unknown) => Object.keys(table(value)).length;
   const manifest: BackupManifest = {
     schema: 'projects-backup/v1',
@@ -225,14 +290,44 @@ export function backupManifest(directory: string, madeAt: string): BackupManifes
   return snapshot(directory, madeAt).manifest;
 }
 
+/** Resolve an authorized staged standalone paper alias when canonical publication has not finished yet. */
+function stagedBackupSource(directory: string, entries: readonly InventoryEntry[], path: string): string | undefined {
+  const match = /^paper\/([a-f0-9]{64})\/file\.(pdf|json)$/.exec(path);
+  if (!match) return undefined;
+  const [, dirSha, extension] = match as unknown as [string, string, 'pdf' | 'json'];
+  const billingEntry = entries.find((entry) => !entry.unclaimed && entry.path === billingBackupFiles.record);
+  if (!billingEntry) return undefined;
+  const chunks: Buffer[] = [];
+  fingerprint(directory, billingEntry.sourcePath, (bytes) => chunks.push(bytes));
+  let billing: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    billing = parsed as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+  const authorized = committedPapers(billing, {}).find((paper) => {
+    if (!paper.staged) return false;
+    const { sha256, previewSha256 } = table(paper.reference);
+    return sha256 === dirSha && typeof previewSha256 === 'string';
+  });
+  if (!authorized) return undefined;
+  const verified = readStagedPair(directory, dirSha, authorized.reference as KeptDrawPaper);
+  if (!verified) return undefined;
+  return extension === 'pdf' ? verified.pdf.sourcePath : verified.metadata.sourcePath;
+}
+
 export function readBackupEntry(directory: string, path: string, sha256: string, offset: number, length: number) {
   if (!safeBackupPath(path)) invalid('path', 'must be a path relative to the data folder, using /');
-  const listed = inventory(directory).entries.find((entry) => entry.path === path);
-  if (!listed) {
+  const { entries } = inventory(directory);
+  const listed = entries.find((entry) => entry.path === path);
+  const sourcePath = listed?.sourcePath ?? stagedBackupSource(directory, entries, path);
+  if (!sourcePath) {
     throw new OperationFailure('backup_entry_unknown', path + ' is not in the backup.', { path });
   }
   const range: Buffer[] = [];
-  const entry = fingerprint(directory, listed.sourcePath, (bytes, start) => {
+  const entry = fingerprint(directory, sourcePath, (bytes, start) => {
     if (start < offset + length && offset < start + bytes.length) {
       range.push(bytes.subarray(Math.max(0, offset - start), offset + length - start));
     }

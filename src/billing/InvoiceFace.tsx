@@ -1,7 +1,6 @@
 /**
- * The printed invoice. One component for both kinds, rendering only a face: the frozen face from
- * `billing.reprint_invoice` for an issued or void invoice, or a draft preview built by `draftPreviewFace` (number
- * "Assigned when issued", total withheld until a tax rate is chosen). Never list or register data.
+ * The legacy web invoice face. Retained for invoices issued before kept PDFs (and Draw invoices until their
+ * composite PDF lands), rendering only a frozen face from `billing.reprint_invoice`. Never list or register data.
  *
  * Letter page, print-first. Seller top left; INVOICE, number and date top right; Bill To; the job; lines; totals
  * with the total labeled "This invoice". No amount due, paid or balance. A void invoice has VOID across it.
@@ -10,8 +9,7 @@ import { DrawPacket } from '../draws/DrawPacket.tsx';
 import type { DrawPacketView } from '../draws/packet.ts';
 import { fingerprintText, formatMoney, totalsRows } from './display.ts';
 import { drawTaxLabel } from '../draws/model.ts';
-import type { BusinessLetterhead, Customer, InvoiceFace as FrozenFace, InvoiceLine } from './model.ts';
-import type { InvoiceView } from './http-transport.ts';
+import type { BusinessLetterhead, InvoiceFace as FrozenFace, InvoiceLine } from './model.ts';
 
 /** What the face prints. An issued face has every field; a draft preview may lack the number and the tax. */
 export type PrintableFace = {
@@ -39,26 +37,6 @@ export const draftNumberText = 'Assigned when issued';
 /** A frozen face, as the face prints it. */
 export function printableFromFrozen(face: FrozenFace): PrintableFace {
   return { ...face, billTo: { name: face.billTo.name, billingAddress: face.billTo.billingAddress } };
-}
-
-/** The draft preview: the draft as it would print now, from the current customer and settings. */
-export function draftPreviewFace(view: InvoiceView, seller: BusinessLetterhead, customer: Customer | null): PrintableFace {
-  const { draft } = view.invoice;
-  return {
-    number: null,
-    kind: view.invoice.kind,
-    issueDate: null,
-    seller,
-    billTo: customer ? { name: customer.name, billingAddress: customer.billingAddress } : null,
-    job: draft.jobId ? { jobId: draft.jobId, siteLabel: '' } : null,
-    lines: draft.lines,
-    memo: draft.memo,
-    subtotalCents: view.totals.subtotalCents,
-    taxRateBps: view.totals.taxRateBps,
-    taxCents: view.totals.taxCents,
-    totalCents: view.totals.totalCents,
-    replacesNumber: view.replacesNumber,
-  };
 }
 
 function Lines({ text }: { text: string }) {

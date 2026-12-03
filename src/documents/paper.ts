@@ -44,6 +44,16 @@ export type PaperFlowBlock =
   | { kind: 'amount-rows'; rows: readonly { label: string; amount: string; description?: string; emphasis?: 'total' | 'strong'; ruleAbove?: boolean; ruleBelow?: boolean }[] }
   | { kind: 'signatures'; heading?: string; notice?: string; leadIn?: string; lines: readonly { label: string; caption?: string; dateLabel?: string }[] };
 
+export type PaperDocumentBlock =
+  | { kind: 'document-heading'; name: string; title: string; details: readonly string[];
+      fields: readonly { label: string; text: string }[]; notice?: string }
+  | { kind: 'paired-details'; columns: readonly { label: string; lines: readonly PaperText[] }[] }
+  | { kind: 'headed-rows'; textHeading: string; valueHeading: string;
+      rows: readonly { text: string; value: string; suffix?: string }[] }
+  | { kind: 'aligned-totals'; rows: readonly { label: string; value: string }[];
+      total: { label: string; value: string }; note?: string }
+  | { kind: 'document-copy'; heading?: string; text: string };
+
 export type PaperSection = { header: PaperHeading; footer: PaperFooter } & (
   | { kind: 'page'; blocks: readonly PaperPageBlock[] }
   | {
@@ -51,6 +61,11 @@ export type PaperSection = { header: PaperHeading; footer: PaperFooter } & (
       sectionLabel: string;
       continuationTitle?: string;
       blocks: readonly PaperFlowBlock[];
+    }
+  | {
+      kind: 'document';
+      pagination: { prefix: string; separator: string };
+      blocks: readonly PaperDocumentBlock[];
     }
   | {
       kind: 'table-pages';
