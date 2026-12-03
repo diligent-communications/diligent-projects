@@ -56,6 +56,13 @@
   padding-block-end: var(--base-size-12);
 }
 
+.draws-paper-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--base-size-8);
+}
+
 .draws-paper .paper-preview svg {
   border: 1px solid var(--theme-border);
   white-space: pre;
