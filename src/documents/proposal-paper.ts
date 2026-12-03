@@ -201,90 +201,131 @@ function assertWholeCents(value: number, label: string) {
   }
 }
 
-function isPacketPreliminary(packet: Packet): boolean {
-  if (packet.incomplete.length > 0) return true;
-  if (packet.contractorChargeCents === null) return true;
-  if (packet.categories?.some((category) => category.incomplete || category.items.some((item) => item.incomplete))) {
-    return true;
-  }
-  if (packet.allowances?.some((allowance) => allowance.incomplete || allowance.budgetCents === null)) {
-    return true;
-  }
-  return false;
+type AnalyzedProposalPricing = {
+  preliminary: boolean;
+  hasMissingTaxForTaxable: boolean;
+  issues: string[];
+  categories: ProposalSpecCategory[];
+  shownPricedItemCount: number;
+  displayedTotalCents: number | null;
+  pendingItemIds: Set<string>;
+  allPendingCategoryKeys: Set<string>;
+  reconciliationError: string | null;
+};
+
+function formatBigIntMoney(value: bigint): string {
+  return value <= BigInt(Number.MAX_SAFE_INTEGER) ? formatMoney(Number(value)) : `${value.toString()} cents`;
 }
 
-export function proposalPaperReadiness(input: ProposalPaperInput): ProposalPaperReadiness {
-  const { packet } = input;
-  const issues: string[] = [];
-  const preliminary = isPacketPreliminary(packet);
-  if (packet.incomplete.length > 0) {
-    issues.push(`${packet.incomplete.length} item${packet.incomplete.length === 1 ? '' : 's'} remain price pending.`);
+function analyzeProposalPricing(packet: Packet): AnalyzedProposalPricing {
+  if (packet.contractorChargeCents !== null) {
+    assertWholeCents(packet.contractorChargeCents, 'Contractor charge total');
   }
-  if (packet.contractorChargeCents === null) {
-    issues.push('Estimate total is pending.');
-  }
-  if (packet.allowances?.some((allowance) => allowance.incomplete || allowance.budgetCents === null)) {
-    issues.push('One or more included allowances remain pending.');
-  }
-  if (!trimAscii(packet.customerName)) {
-    issues.push('Customer name is missing.');
-  }
-  if (!trimAscii(packet.siteLabel)) {
-    issues.push('Project site address is missing.');
-  }
-  return {
-    preliminary,
-    acceptable: !preliminary && issues.length === 0,
-    issues,
-  };
-}
 
-function buildSpecifications(packet: Packet, preliminary: boolean): ProposalPaperModel['specifications'] {
-  const notes = packet.specifications.map((row) => trimAsciiBlock(row.text)).filter(Boolean);
   let categories: ProposalSpecCategory[];
+  let shownPricedItemCount = 0;
+  let shownItemTotal = 0n;
+  let pendingItemCount = 0;
+  let incompleteCategoryCount = 0;
+  let pendingAllowanceCount = 0;
+  const pendingItemIds = new Set<string>();
+  const shownCategoryKeys = new Set<string>();
+  const allPendingCategoryCandidates = new Set<string>();
+  let reconciliationError: string | null = null;
 
   if (packet.categories !== undefined) {
-    categories = packet.categories
-      .filter((category) => category.items.length > 0)
-      .map((category) => {
-        const catCode = trimAscii(category.code);
-        const catName = trimAscii(category.name);
-        const heading = [catCode, catName].filter(Boolean).join(' ');
-        const incomplete = category.incomplete || category.pricedTotalCents === null;
-        if (category.pricedTotalCents !== null) {
-          assertWholeCents(category.pricedTotalCents, `Category "${category.name}" subtotal`);
+    categories = [];
+    const itemPriceById = new Map<string, { pending: boolean; pricedCents: number | null }>();
+
+    for (const category of packet.categories) {
+      if (category.pricedTotalCents !== null) {
+        assertWholeCents(category.pricedTotalCents, `Category "${category.name}" subtotal`);
+      }
+      if (category.items.length === 0) {
+        if (category.incomplete) incompleteCategoryCount += 1;
+        continue;
+      }
+
+      const catCode = trimAscii(category.code);
+      const catName = trimAscii(category.name);
+      const heading = [catCode, catName].filter(Boolean).join(' ');
+      let catItemsTotal = 0n;
+      let hasPendingItem = false;
+
+      const items: ProposalSpecItem[] = category.items.map((item) => {
+        if (item.pricedTotalCents !== null) {
+          assertWholeCents(item.pricedTotalCents, `Item "${item.name}" total`);
         }
-        const items: ProposalSpecItem[] = category.items.map((item) => {
-          const pending = item.incomplete || item.pricedTotalCents === null;
-          if (item.pricedTotalCents !== null) {
-            assertWholeCents(item.pricedTotalCents, `Item "${item.name}" total`);
-          }
-          const baseName = trimAscii(item.name);
-          const allowance = item.allowance === true;
-          const displayName = allowance && !/\(Allowance\)$/i.test(baseName)
-            ? `${baseName} (Allowance)`
-            : baseName;
-          const spec = item.specification !== undefined ? trimAsciiBlock(item.specification) : undefined;
-          return {
-            code: trimAscii(item.code),
-            name: displayName,
-            ...(spec ? { specification: spec } : {}),
-            allowance,
-            amount: pending ? 'Price pending' : formatMoney(item.pricedTotalCents!),
-            pricedCents: pending ? null : item.pricedTotalCents,
-            pending,
-          };
-        });
+        const pending = item.incomplete || item.pricedTotalCents === null;
+        const pricedCents = pending ? null : item.pricedTotalCents!;
+        if (pending) {
+          hasPendingItem = true;
+          pendingItemCount += 1;
+          pendingItemIds.add(item.itemId);
+        } else {
+          shownPricedItemCount += 1;
+          const big = BigInt(pricedCents!);
+          shownItemTotal += big;
+          catItemsTotal += big;
+        }
+        itemPriceById.set(item.itemId, { pending, pricedCents });
+
+        const baseName = trimAscii(item.name);
+        const allowance = item.allowance === true;
+        const displayName = allowance && !/\(Allowance\)$/i.test(baseName)
+          ? `${baseName} (Allowance)`
+          : baseName;
+        const spec = item.specification !== undefined ? trimAsciiBlock(item.specification) : undefined;
         return {
-          code: catCode,
-          name: catName,
-          heading,
-          subtotal: incomplete ? '' : formatMoney(category.pricedTotalCents!),
-          pricedCents: incomplete ? null : category.pricedTotalCents,
-          incomplete,
-          items,
+          code: trimAscii(item.code),
+          name: displayName,
+          ...(spec ? { specification: spec } : {}),
+          allowance,
+          amount: pending ? 'Price pending' : formatMoney(pricedCents!),
+          pricedCents,
+          pending,
         };
       });
+
+      const categoryIncomplete = category.incomplete || category.pricedTotalCents === null || hasPendingItem;
+      if (items.some((item) => !item.pending)) {
+        shownCategoryKeys.add(category.categoryId);
+        shownCategoryKeys.add(catName);
+      } else {
+        allPendingCategoryCandidates.add(category.categoryId);
+        allPendingCategoryCandidates.add(catName);
+      }
+      if (categoryIncomplete) {
+        incompleteCategoryCount += 1;
+      } else if (catItemsTotal !== BigInt(category.pricedTotalCents!)) {
+        reconciliationError ??= `Category "${catName}" subtotal (${formatMoney(category.pricedTotalCents!)}) does not reconcile with its displayed items (${formatBigIntMoney(catItemsTotal)}).`;
+      }
+
+      categories.push({
+        code: catCode,
+        name: catName,
+        heading,
+        subtotal: categoryIncomplete ? '' : formatMoney(category.pricedTotalCents!),
+        pricedCents: categoryIncomplete ? null : category.pricedTotalCents,
+        incomplete: categoryIncomplete,
+        items,
+      });
+    }
+
+    for (const allowance of packet.allowances ?? []) {
+      if (allowance.budgetCents !== null) {
+        assertWholeCents(allowance.budgetCents, `Allowance "${allowance.name}" budget`);
+      }
+      const pending = allowance.incomplete || allowance.budgetCents === null;
+      if (pending) {
+        pendingAllowanceCount += 1;
+      } else {
+        const specItem = itemPriceById.get(allowance.itemId);
+        if (specItem && (specItem.pending || specItem.pricedCents !== allowance.budgetCents)) {
+          reconciliationError ??= `Allowance "${trimAscii(allowance.name)}" budget (${formatMoney(allowance.budgetCents!)}) does not reconcile with its Specifications item amount (${specItem.pricedCents === null ? 'Price pending' : formatMoney(specItem.pricedCents)}).`;
+        }
+      }
+    }
   } else {
     // Legacy v1 packet fallback: preserve saved lines grouped by category without inferring missing codes or allowances.
     const byCategory = new Map<string, { name: string; totalCents: number; items: ProposalSpecItem[] }>();
@@ -298,6 +339,8 @@ function buildSpecifications(packet: Packet, preliminary: boolean): ProposalPape
         byCategory.set(categoryName, bucket);
       }
       bucket.totalCents += cents;
+      shownPricedItemCount += 1;
+      shownItemTotal += BigInt(cents);
       const spec = line.explanation ? trimAsciiBlock(line.explanation) : undefined;
       bucket.items.push({
         code: '',
@@ -318,8 +361,106 @@ function buildSpecifications(packet: Packet, preliminary: boolean): ProposalPape
       incomplete: false,
       items: bucket.items,
     }));
+    for (const allowance of packet.allowances ?? []) {
+      if (allowance.budgetCents !== null) {
+        assertWholeCents(allowance.budgetCents, `Allowance "${allowance.name}" budget`);
+      }
+      if (allowance.incomplete || allowance.budgetCents === null) pendingAllowanceCount += 1;
+    }
   }
 
+  const hasMissingTaxForTaxable =
+    packet.taxRateBps === null &&
+    (pendingItemCount > 0 ||
+      incompleteCategoryCount > 0 ||
+      packet.lines.some((line) => line.taxable === true) ||
+      packet.incomplete.some((entry) => entry.taxable === true));
+
+  const preliminary =
+    packet.incomplete.length > 0 ||
+    packet.contractorChargeCents === null ||
+    pendingItemCount > 0 ||
+    incompleteCategoryCount > 0 ||
+    pendingAllowanceCount > 0;
+
+  let displayedTotalCents: number | null;
+  if (packet.categories !== undefined) {
+    if (shownItemTotal > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new Error('Proposal displayed scope total exceeds supported cent range.');
+    }
+    const shownTotalNumber = shownPricedItemCount > 0 ? Number(shownItemTotal) : null;
+    if (preliminary) {
+      displayedTotalCents = shownTotalNumber;
+    } else {
+      if (shownItemTotal !== BigInt(packet.contractorChargeCents!)) {
+        reconciliationError ??= `Proposal displayed scope total (${formatBigIntMoney(shownItemTotal)}) does not reconcile with packet contractor total (${formatMoney(packet.contractorChargeCents!)}).`;
+      }
+      displayedTotalCents = packet.contractorChargeCents!;
+    }
+  } else {
+    displayedTotalCents = packet.contractorChargeCents;
+  }
+
+  const issues: string[] = [];
+  if (packet.incomplete.length > 0) {
+    issues.push(`${packet.incomplete.length} item${packet.incomplete.length === 1 ? '' : 's'} remain price pending.`);
+  }
+  if (hasMissingTaxForTaxable) {
+    issues.push('Sales tax rate is missing; choose a tax rate, including 0%, before accepting.');
+  }
+  if (pendingItemCount > 0 && packet.incomplete.length === 0 && !hasMissingTaxForTaxable) {
+    issues.push(`${pendingItemCount} scope item${pendingItemCount === 1 ? ' remains' : 's remain'} price pending.`);
+  } else if (incompleteCategoryCount > 0 && pendingItemCount === 0 && packet.incomplete.length === 0 && !hasMissingTaxForTaxable) {
+    issues.push(`${incompleteCategoryCount} scope ${incompleteCategoryCount === 1 ? 'category remains' : 'categories remain'} incomplete.`);
+  }
+  if (packet.contractorChargeCents === null) {
+    issues.push('Estimate total is pending.');
+  }
+  if (pendingAllowanceCount > 0) {
+    issues.push('One or more included allowances remain pending.');
+  }
+  if (reconciliationError) {
+    issues.push(reconciliationError);
+  }
+  if (preliminary && issues.length === 0) {
+    issues.push('Estimate pricing is incomplete.');
+  }
+  if (!trimAscii(packet.customerName)) {
+    issues.push('Customer name is missing.');
+  }
+  if (!trimAscii(packet.siteLabel)) {
+    issues.push('Project site address is missing.');
+  }
+
+  const allPendingCategoryKeys = new Set(
+    [...allPendingCategoryCandidates].filter((key) => !shownCategoryKeys.has(key)),
+  );
+
+  return {
+    preliminary,
+    hasMissingTaxForTaxable,
+    issues,
+    categories,
+    shownPricedItemCount,
+    displayedTotalCents,
+    pendingItemIds,
+    allPendingCategoryKeys,
+    reconciliationError,
+  };
+}
+
+export function proposalPaperReadiness(input: ProposalPaperInput): ProposalPaperReadiness {
+  const analysis = analyzeProposalPricing(input.packet);
+  return {
+    preliminary: analysis.preliminary,
+    acceptable: !analysis.preliminary && analysis.issues.length === 0,
+    issues: analysis.issues,
+  };
+}
+
+function buildSpecifications(packet: Packet, pricing: AnalyzedProposalPricing): ProposalPaperModel['specifications'] {
+  const notes = packet.specifications.map((row) => trimAsciiBlock(row.text)).filter(Boolean);
+  const { categories, preliminary } = pricing;
   if (!notes.length && !categories.length) return null;
   return {
     preliminaryBand: preliminary ? 'Preliminary estimate \u00b7 prices pending' : null,
@@ -418,8 +559,34 @@ function buildAmountRows(rows: readonly { text: string; costCents: number | null
     .filter((row): row is ProposalAmountTextRow => row !== null);
 }
 
-function taxNoteFor(packet: Packet): string {
-  if (packet.taxRateBps === 0 || packet.taxApplied === false) return 'No sales tax was applied.';
+function taxNoteFor(packet: Packet, pricing: AnalyzedProposalPricing): string {
+  if (packet.taxRateBps === null) {
+    return 'Sales tax rate is not set yet; no sales tax was applied.';
+  }
+  if (packet.taxRateBps === 0 || packet.taxApplied === false) {
+    return 'No sales tax was applied.';
+  }
+  if (packet.categories !== undefined) {
+    if (pricing.shownPricedItemCount === 0 || (pricing.displayedTotalCents ?? 0) === 0) {
+      return 'No sales tax was applied.';
+    }
+    if (packet.amounts !== undefined && (packet.amounts.taxCents === null || packet.amounts.taxCents === 0)) {
+      return 'No sales tax was applied.';
+    }
+    if (pricing.preliminary && packet.lines.length > 0) {
+      const hasTaxOnShownScope = packet.lines.some((line) => {
+        if ((line.taxCents ?? 0) <= 0) return false;
+        if (line.group && pricing.pendingItemIds.has(line.group.itemId)) return false;
+        if (pricing.allPendingCategoryKeys.has(trimAscii(line.category))) return false;
+        return true;
+      });
+      if (!hasTaxOnShownScope) return 'No sales tax was applied.';
+    }
+    return 'Sales tax is included where it applies.';
+  }
+  if (packet.tax && (packet.tax.taxCents === null || packet.tax.taxCents === 0)) {
+    return 'No sales tax was applied.';
+  }
   return 'Sales tax is included where it applies.';
 }
 
@@ -437,26 +604,29 @@ function resolveLetterhead(input: ProposalPaperInput): BusinessLetterhead & { lo
 /** Build the immutable Condensed customer proposal document model from a canonical Packet snapshot. */
 export function proposalPaper(input: ProposalPaperInput): ProposalPaperDocument {
   const { packet } = input;
-  const readiness = proposalPaperReadiness(input);
-  if ((input.requireAcceptedReady || input.mode === 'accepted') && readiness.preliminary) {
-    throw new Error(`A preliminary proposal cannot be accepted: ${readiness.issues.join(' ')}`);
+  const pricing = analyzeProposalPricing(packet);
+  if (pricing.reconciliationError) {
+    throw new Error(pricing.reconciliationError);
   }
-  if (input.requireAcceptedReady && !readiness.acceptable) {
-    throw new Error(`Proposal is not ready for acceptance: ${readiness.issues.join(' ')}`);
+  const acceptable = !pricing.preliminary && pricing.issues.length === 0;
+  if ((input.requireAcceptedReady || input.mode === 'accepted') && pricing.preliminary) {
+    throw new Error(`A preliminary proposal cannot be accepted: ${pricing.issues.join(' ')}`);
   }
-
-  if (packet.contractorChargeCents !== null) {
-    assertWholeCents(packet.contractorChargeCents, 'Contractor charge total');
+  if ((input.requireAcceptedReady || input.mode === 'accepted') && pricing.hasMissingTaxForTaxable) {
+    throw new Error(`Proposal is not ready for acceptance: ${pricing.issues.join(' ')}`);
+  }
+  if (input.requireAcceptedReady && !acceptable) {
+    throw new Error(`Proposal is not ready for acceptance: ${pricing.issues.join(' ')}`);
   }
 
   const letterhead = resolveLetterhead(input);
   const projectName = trimAscii(input.projectName ?? '') || trimAscii(packet.siteLabel) || trimAscii(packet.customerName) || 'Proposal';
   const date = formatProposalDate(input.date);
-  const preliminary = readiness.preliminary;
+  const preliminary = pricing.preliminary;
   const footerLeft = preliminary ? 'PRELIMINARY ESTIMATE' : 'Customer packet';
 
   const overview = packet.overview ? trimAsciiBlock(packet.overview) || null : null;
-  const specifications = buildSpecifications(packet, preliminary);
+  const specifications = buildSpecifications(packet, pricing);
   const schedule = buildSchedule(packet);
   const allowances = buildAllowances(packet.allowances);
   const exclusions = buildAmountRows(packet.exclusions, 'Exclusion');
@@ -478,9 +648,9 @@ export function proposalPaper(input: ProposalPaperInput): ProposalPaperDocument 
     total: {
       heading: preliminary ? 'PRELIMINARY TOTAL \u2014 NOT A FINAL CONTRACT PRICE' : 'CONTRACT TOTAL',
       label: preliminary ? 'Priced items only' : 'Base estimate',
-      amount: packet.contractorChargeCents === null ? 'Price pending' : formatMoney(packet.contractorChargeCents),
-      contractorChargeCents: packet.contractorChargeCents,
-      taxNote: taxNoteFor(packet),
+      amount: pricing.displayedTotalCents === null ? 'Price pending' : formatMoney(pricing.displayedTotalCents),
+      contractorChargeCents: pricing.displayedTotalCents,
+      taxNote: taxNoteFor(packet, pricing),
     },
     schedule,
     allowances,

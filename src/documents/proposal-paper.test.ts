@@ -11,9 +11,13 @@ import {
   ordinaryProposalInput,
   preliminaryProposalInput,
   renderProposalFixturePdf,
+  syntheticProposalBusiness,
   templateOnlyMinimalProposalInput,
 } from '../../checks/proposal-paper-fixture.ts';
-import type { Packet } from '../jobs/packet.ts';
+import { applyEstimateEdit } from '../estimate/estimate-input.ts';
+import { deriveDraft, freezeTemplate, setQuantity, type EstimateDraft, type EstimateTemplate } from '../estimate/model.ts';
+import { buildPacket, type Packet } from '../jobs/packet.ts';
+import type { JobSnapshot } from '../jobs/revision.ts';
 import { paperFallbackFaces, type PaperCommand } from './paper-frame.ts';
 import {
   measurePaperText,
@@ -683,4 +687,272 @@ test('LF and CRLF produce equivalent Condensed layout and pagination while lone 
     () => frameProposalPaper(proposalPaper(baseCr), mode),
     (error) => error instanceof UnsupportedPaperText && error.codePoint === 0x000d && error.field === 'overview',
   );
+});
+
+const proposalTestTemplate = freezeTemplate(
+  JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate,
+);
+
+function buildProposalTestSnapshot(draft: EstimateDraft): JobSnapshot {
+  return {
+    jobId: draft.jobId,
+    customerName: 'Synthetic Regression Owner',
+    customerPhone: '',
+    siteLabel: '200 Regression Way, Sampletown, WA',
+    templateId: proposalTestTemplate.id,
+    draft,
+    documents: [],
+  };
+}
+
+test('preliminary priced-items total uses only displayed priced items, excludes hidden partial/untaxed amounts, and reconciles complete proposals', () => {
+  // 1. Fresh deriveDraft with missing taxRateBps (null): all positive taxable items are pending -> total is Price pending (not untaxed charge).
+  let allTaxPendingDraft: EstimateDraft = deriveDraft(proposalTestTemplate, 'SYN-TAX-NULL-ALL');
+  allTaxPendingDraft = setQuantity(allTaxPendingDraft, 'exterior-doors', 1);
+  const allTaxPendingPacket = buildPacket(buildProposalTestSnapshot(allTaxPendingDraft), 1, proposalTestTemplate);
+  assert.equal(allTaxPendingPacket.taxRateBps, null);
+  assert.ok((allTaxPendingPacket.contractorChargeCents ?? 0) > 0, 'buildPacket retains untaxed charge');
+  const allTaxPendingInput = { packet: allTaxPendingPacket, business: syntheticProposalBusiness, date: '2026-12-02' };
+  const allTaxPendingReadiness = proposalPaperReadiness(allTaxPendingInput);
+  assert.equal(allTaxPendingReadiness.preliminary, true);
+  assert.equal(allTaxPendingReadiness.acceptable, false);
+  assert.ok(allTaxPendingReadiness.issues.some((issue) => /tax rate is missing/i.test(issue)));
+  assert.throws(
+    () => proposalPaper({ ...allTaxPendingInput, mode: 'accepted' }),
+    /A preliminary proposal cannot be accepted:.*tax rate is missing/i,
+  );
+  const allTaxPendingPaper = proposalPaper(allTaxPendingInput);
+  assert.equal(allTaxPendingPaper.preliminary, true);
+  assert.equal(allTaxPendingPaper.model.total.contractorChargeCents, null);
+  assert.equal(allTaxPendingPaper.model.total.amount, 'Price pending');
+  assert.equal(allTaxPendingPaper.model.total.taxNote, 'Sales tax rate is not set yet; no sales tax was applied.');
+  const allTaxPendingText = frameProposalPaper(allTaxPendingPaper).pages.map(pageText).join('\n');
+  assert.match(allTaxPendingText, /PRELIMINARY TOTAL — NOT A FINAL CONTRACT PRICE\nPriced items only\nPrice pending/);
+  assert.match(allTaxPendingText, /Sales tax rate is not set yet; no sales tax was applied\./);
+  assert.doesNotMatch(allTaxPendingText, /\$715\.00|Sales tax is included where it applies/);
+
+  // 2. Missing taxRateBps (null) with mixed non-taxable ($2.00), entered $0.00, mixed grouped (hidden 101c), and pending taxable item.
+  let mixedTaxNullDraft: EstimateDraft = deriveDraft(proposalTestTemplate, 'SYN-TAX-NULL-MIX');
+  mixedTaxNullDraft = setQuantity(mixedTaxNullDraft, 'exterior-doors', 1);
+  mixedTaxNullDraft = applyEstimateEdit(mixedTaxNullDraft, { kind: 'putItem', entry: { itemId: 'framing', grouped: true } });
+  mixedTaxNullDraft = applyEstimateEdit(mixedTaxNullDraft, {
+    kind: 'putLine',
+    entry: { lineId: 'grp-nontax', itemId: 'framing', name: 'Group labor', unit: 'lot', quantityThousandths: 500, unitCostCents: 201, markupBps: 0, taxable: false },
+  });
+  mixedTaxNullDraft = applyEstimateEdit(mixedTaxNullDraft, {
+    kind: 'putItem',
+    entry: { itemId: 'nontax-item', categoryId: 'rough-carpentry', code: '0620', name: 'Non-taxable labor' },
+  });
+  mixedTaxNullDraft = applyEstimateEdit(mixedTaxNullDraft, {
+    kind: 'putLine',
+    entry: { lineId: 'nontax-line', itemId: 'nontax-item', name: 'Labor', unit: 'lot', quantityThousandths: 1000, unitCostCents: 200, markupBps: 0, taxable: false },
+  });
+  mixedTaxNullDraft = applyEstimateEdit(mixedTaxNullDraft, {
+    kind: 'putItem',
+    entry: { itemId: 'zero-item', categoryId: 'flooring', code: '0945', name: 'Entered zero item' },
+  });
+  mixedTaxNullDraft = applyEstimateEdit(mixedTaxNullDraft, {
+    kind: 'putLine',
+    entry: { lineId: 'zero-line', itemId: 'zero-item', name: 'Zero line', unit: 'lot', quantityThousandths: 1000, unitCostCents: 0, markupBps: 0, taxable: true },
+  });
+  const mixedTaxNullPacket = buildPacket(buildProposalTestSnapshot(mixedTaxNullDraft), 2, proposalTestTemplate);
+  const mixedTaxNullPaper = proposalPaper({ packet: mixedTaxNullPacket, business: syntheticProposalBusiness, date: '2026-12-02' });
+  assert.equal(mixedTaxNullPaper.preliminary, true);
+  assert.equal(mixedTaxNullPaper.model.total.contractorChargeCents, 200);
+  assert.equal(mixedTaxNullPaper.model.total.amount, '$2.00');
+  const mixedTaxNullText = frameProposalPaper(mixedTaxNullPaper).pages.map(pageText).join('\n');
+  assert.match(mixedTaxNullText, /0945\nEntered zero item\n\$0\.00/);
+  assert.match(mixedTaxNullText, /Priced items only\n\$2\.00/);
+
+  // 3. Mixed priced + pending grouped item AND ungrouped multi-line item at 10% tax: hidden child charges excluded from Priced items only.
+  let mixedChildDraft: EstimateDraft = deriveDraft(proposalTestTemplate, 'SYN-MIXED-CHILD');
+  mixedChildDraft = applyEstimateEdit(mixedChildDraft, { kind: 'taxRate', value: 1000 });
+  mixedChildDraft = setQuantity(mixedChildDraft, 'exterior-doors', 1);
+  mixedChildDraft = applyEstimateEdit(mixedChildDraft, { kind: 'putItem', entry: { itemId: 'framing', grouped: true } });
+  mixedChildDraft = applyEstimateEdit(mixedChildDraft, {
+    kind: 'putLine',
+    entry: { lineId: 'framing-missing', itemId: 'framing', name: 'Pending grouped child', unit: 'lot', quantityThousandths: null, unitCostCents: 50_000, markupBps: 0, taxable: true },
+  });
+  mixedChildDraft = applyEstimateEdit(mixedChildDraft, {
+    kind: 'putItem',
+    entry: { itemId: 'ungrouped-mix', categoryId: 'rough-carpentry', code: '0630', name: 'Mixed ungrouped scope' },
+  });
+  mixedChildDraft = applyEstimateEdit(mixedChildDraft, {
+    kind: 'putLine',
+    entry: { lineId: 'um-priced', itemId: 'ungrouped-mix', name: 'Priced child', unit: 'lot', quantityThousandths: 1000, unitCostCents: 10_000, markupBps: 0, taxable: true },
+  });
+  mixedChildDraft = applyEstimateEdit(mixedChildDraft, {
+    kind: 'putLine',
+    entry: { lineId: 'um-pending', itemId: 'ungrouped-mix', name: 'Pending child', unit: 'lot', quantityThousandths: null, unitCostCents: 10_000, markupBps: 0, taxable: true },
+  });
+  const mixedChildPacket = buildPacket(buildProposalTestSnapshot(mixedChildDraft), 3, proposalTestTemplate);
+  const mixedChildPaper = proposalPaper({ packet: mixedChildPacket, business: syntheticProposalBusiness, date: '2026-12-02' });
+  const flooringDisplayed = mixedChildPaper.model.specifications!.categories.find((c) => c.code === '0900')!.pricedCents!;
+  assert.ok(mixedChildPacket.contractorChargeCents! > flooringDisplayed, 'packet total includes hidden partial children');
+  assert.equal(mixedChildPaper.model.total.contractorChargeCents, flooringDisplayed);
+  assert.equal(mixedChildPaper.model.total.amount, '$544.50');
+  const mixedChildPdf = renderProposalFixturePdf(mixedChildPaper);
+  assert.ok(mixedChildPdf.length > 0);
+  const mixedChildText = frameProposalPaper(mixedChildPaper).pages.map(pageText).join('\n');
+  assert.match(mixedChildText, /Priced items only\n\$544\.50/);
+
+  // 4. Entered $0.00 as the only priced item alongside a pending item keeps $0.00 distinct from Price pending.
+  let zeroOnlyDraft: EstimateDraft = deriveDraft(proposalTestTemplate, 'SYN-ZERO-ONLY');
+  zeroOnlyDraft = applyEstimateEdit(zeroOnlyDraft, { kind: 'taxRate', value: 825 });
+  zeroOnlyDraft = applyEstimateEdit(zeroOnlyDraft, {
+    kind: 'putLine',
+    entry: { lineId: 'materials', quantityThousandths: 1000, unitCostCents: 0, markupBps: 0, taxable: false },
+  });
+  // exterior-doors remains quantityThousandths: null -> pending in flooring category
+  const zeroOnlyPacket = buildPacket(buildProposalTestSnapshot(zeroOnlyDraft), 1, proposalTestTemplate);
+  const zeroOnlyPaper = proposalPaper({ packet: zeroOnlyPacket, business: syntheticProposalBusiness, date: '2026-12-02' });
+  assert.equal(zeroOnlyPaper.preliminary, true);
+  assert.equal(zeroOnlyPaper.model.total.contractorChargeCents, 0);
+  assert.equal(zeroOnlyPaper.model.total.amount, '$0.00');
+  assert.equal(zeroOnlyPaper.model.total.taxNote, 'No sales tax was applied.');
+
+  // 5. Complete proposal reconciles displayed cents against packet total, category subtotals, and allowances, refusing any mismatch.
+  const complete = ordinaryProposalInput();
+  const mismatchedTotal = { ...complete, packet: { ...complete.packet, contractorChargeCents: complete.packet.contractorChargeCents! + 1 } };
+  assert.equal(proposalPaperReadiness(mismatchedTotal).acceptable, false);
+  assert.throws(() => proposalPaper(mismatchedTotal), /displayed scope total .* does not reconcile with packet contractor total/i);
+
+  const mismatchedCategory = {
+    ...complete,
+    packet: {
+      ...complete.packet,
+      categories: complete.packet.categories!.map((cat, idx) =>
+        idx === 0 ? { ...cat, pricedTotalCents: cat.pricedTotalCents! + 50 } : cat,
+      ),
+    },
+  };
+  assert.equal(proposalPaperReadiness(mismatchedCategory).acceptable, false);
+  assert.throws(() => proposalPaper(mismatchedCategory), /Category ".*" subtotal .* does not reconcile with its displayed items/i);
+
+  const mismatchedAllowance = {
+    ...complete,
+    packet: {
+      ...complete.packet,
+      allowances: complete.packet.allowances!.map((row, idx) =>
+        idx === 0 ? { ...row, budgetCents: row.budgetCents! + 100 } : row,
+      ),
+    },
+  };
+  assert.equal(proposalPaperReadiness(mismatchedAllowance).acceptable, false);
+  assert.throws(() => proposalPaper(mismatchedAllowance), /Allowance ".*" budget .* does not reconcile with its Specifications item amount/i);
+});
+
+test('regular zero-line item drives preliminary state, blank category subtotal, actionable readiness failure, and acceptance block', () => {
+  let draft: EstimateDraft = deriveDraft(proposalTestTemplate, 'SYN-ZERO-LINE-REG');
+  draft = applyEstimateEdit(draft, { kind: 'taxRate', value: 825 });
+  draft = setQuantity(draft, 'exterior-doors', 1);
+  draft = applyEstimateEdit(draft, {
+    kind: 'putItem',
+    entry: { itemId: 'regular-empty', categoryId: 'rough-carpentry', code: '0699', name: 'Unlined carpentry scope' },
+  });
+  const packet = buildPacket(buildProposalTestSnapshot(draft), 1, proposalTestTemplate);
+  const rawItem = packet.categories.flatMap((c) => c.items).find((i) => i.itemId === 'regular-empty');
+  assert.deepEqual({ pricedTotalCents: rawItem?.pricedTotalCents, incomplete: rawItem?.incomplete }, { pricedTotalCents: null, incomplete: false });
+
+  const input = { packet, business: syntheticProposalBusiness, date: '2026-12-02' };
+  const readiness = proposalPaperReadiness(input);
+  assert.equal(readiness.preliminary, true);
+  assert.equal(readiness.acceptable, false);
+  assert.deepEqual(readiness.issues, ['1 scope item remains price pending.']);
+
+  assert.throws(
+    () => proposalPaper({ ...input, mode: 'accepted' }),
+    /A preliminary proposal cannot be accepted: 1 scope item remains price pending\./,
+  );
+  assert.throws(
+    () => proposalPaper({ ...input, requireAcceptedReady: true }),
+    /A preliminary proposal cannot be accepted: 1 scope item remains price pending\./,
+  );
+
+  const paper = proposalPaper(input);
+  assert.equal(paper.preliminary, true);
+  assert.equal(paper.model.footerLeft, 'PRELIMINARY ESTIMATE');
+  assert.equal(paper.model.total.heading, 'PRELIMINARY TOTAL — NOT A FINAL CONTRACT PRICE');
+  assert.equal(paper.model.total.label, 'Priced items only');
+  const roughCat = paper.model.specifications!.categories.find((c) => c.code === '0600')!;
+  const floorCat = paper.model.specifications!.categories.find((c) => c.code === '0900')!;
+  assert.equal(roughCat.incomplete, true);
+  assert.equal(roughCat.subtotal, '');
+  assert.equal(roughCat.pricedCents, null);
+  assert.equal(floorCat.incomplete, false);
+  assert.ok(floorCat.subtotal.startsWith('$'));
+
+  const displayedSum = paper.model.specifications!.categories
+    .flatMap((c) => c.items)
+    .reduce((sum, item) => sum + (item.pricedCents ?? 0), 0);
+  assert.equal(paper.model.total.contractorChargeCents, displayedSum);
+  const fullText = frameProposalPaper(paper).pages.map(pageText).join('\n');
+  assert.match(fullText, /SPECIFICATIONS\nPreliminary estimate · prices pending/);
+  assert.match(fullText, /0699\nUnlined carpentry scope\nPrice pending/);
+  assert.match(fullText, /PRELIMINARY ESTIMATE\nPage 1 of/);
+  assert.ok(renderProposalFixturePdf(paper).length > 0);
+});
+
+test('tax wording distinguishes missing tax rate, known zero tax rate, positive rate with no taxable priced lines, and applied tax', () => {
+  // 1. Positive tax rate (8.25%) where every priced line is non-taxable (amounts.taxCents === 0) -> No sales tax was applied.
+  let nonTaxableDraft: EstimateDraft = deriveDraft(proposalTestTemplate, 'SYN-NONTAX-ALL');
+  nonTaxableDraft = applyEstimateEdit(nonTaxableDraft, { kind: 'taxRate', value: 825 });
+  nonTaxableDraft = setQuantity(nonTaxableDraft, 'exterior-doors', 1);
+  for (const line of nonTaxableDraft.lines) {
+    nonTaxableDraft = applyEstimateEdit(nonTaxableDraft, { kind: 'putLine', entry: { lineId: line.lineId, taxable: false } });
+  }
+  const nonTaxablePacket = buildPacket(buildProposalTestSnapshot(nonTaxableDraft), 1, proposalTestTemplate);
+  assert.equal(nonTaxablePacket.taxRateBps, 825);
+  assert.equal(nonTaxablePacket.amounts.taxCents, 0);
+  const nonTaxablePaper = proposalPaper({ packet: nonTaxablePacket, business: syntheticProposalBusiness, date: '2026-12-02', mode: 'accepted', requireAcceptedReady: true });
+  assert.equal(nonTaxablePaper.model.total.taxNote, 'No sales tax was applied.');
+  const nonTaxableText = frameProposalPaper(nonTaxablePaper).pages.map(pageText).join('\n');
+  assert.match(nonTaxableText, /No sales tax was applied\./);
+  assert.doesNotMatch(nonTaxableText, /Sales tax is included where it applies\./);
+
+  // 2. Known 0% tax rate -> No sales tax was applied (distinct from missing null).
+  let zeroRateDraft: EstimateDraft = deriveDraft(proposalTestTemplate, 'SYN-TAX-ZERO');
+  zeroRateDraft = applyEstimateEdit(zeroRateDraft, { kind: 'taxRate', value: 0 });
+  zeroRateDraft = setQuantity(zeroRateDraft, 'exterior-doors', 1);
+  const zeroRatePaper = proposalPaper({
+    packet: buildPacket(buildProposalTestSnapshot(zeroRateDraft), 1, proposalTestTemplate),
+    business: syntheticProposalBusiness,
+    date: '2026-12-02',
+    mode: 'accepted',
+    requireAcceptedReady: true,
+  });
+  assert.equal(zeroRatePaper.model.total.taxNote, 'No sales tax was applied.');
+
+  // 3. Missing tax rate (null) on all non-taxable items -> explicitly notes tax rate not set yet (not conflated with 0%).
+  let nullRateNonTaxDraft: EstimateDraft = deriveDraft(proposalTestTemplate, 'SYN-TAX-NULL-NONTAX');
+  nullRateNonTaxDraft = setQuantity(nullRateNonTaxDraft, 'exterior-doors', 1);
+  for (const line of nullRateNonTaxDraft.lines) {
+    nullRateNonTaxDraft = applyEstimateEdit(nullRateNonTaxDraft, { kind: 'putLine', entry: { lineId: line.lineId, taxable: false } });
+  }
+  const nullRateNonTaxPaper = proposalPaper({
+    packet: buildPacket(buildProposalTestSnapshot(nullRateNonTaxDraft), 1, proposalTestTemplate),
+    business: syntheticProposalBusiness,
+    date: '2026-12-02',
+  });
+  assert.equal(nullRateNonTaxPaper.model.total.taxNote, 'Sales tax rate is not set yet; no sales tax was applied.');
+
+  // 4. Positive tax rate (8.25%) where ONLY a pending grouped item has a taxable child while displayed priced item is non-taxable -> No sales tax was applied.
+  let hiddenTaxDraft: EstimateDraft = deriveDraft(proposalTestTemplate, 'SYN-TAX-HIDDEN-PENDING');
+  hiddenTaxDraft = applyEstimateEdit(hiddenTaxDraft, { kind: 'taxRate', value: 825 });
+  hiddenTaxDraft = setQuantity(hiddenTaxDraft, 'exterior-doors', 1);
+  hiddenTaxDraft = applyEstimateEdit(hiddenTaxDraft, { kind: 'putItem', entry: { itemId: 'framing', grouped: true } });
+  hiddenTaxDraft = applyEstimateEdit(hiddenTaxDraft, {
+    kind: 'putLine',
+    entry: { lineId: 'framing-missing', itemId: 'framing', name: 'Pending part', unit: 'lot', quantityThousandths: null, unitCostCents: 10_000, markupBps: 0, taxable: true },
+  });
+  for (const line of hiddenTaxDraft.lines) {
+    if (line.itemId !== 'framing') {
+      hiddenTaxDraft = applyEstimateEdit(hiddenTaxDraft, { kind: 'putLine', entry: { lineId: line.lineId, taxable: false } });
+    }
+  }
+  const hiddenTaxPacket = buildPacket(buildProposalTestSnapshot(hiddenTaxDraft), 1, proposalTestTemplate);
+  assert.ok((hiddenTaxPacket.amounts.taxCents ?? 0) > 0, 'packet amounts include hidden tax from pending grouped item');
+  const hiddenTaxPaper = proposalPaper({ packet: hiddenTaxPacket, business: syntheticProposalBusiness, date: '2026-12-02' });
+  assert.equal(hiddenTaxPaper.preliminary, true);
+  assert.equal(hiddenTaxPaper.model.total.taxNote, 'No sales tax was applied.');
 });
