@@ -162,3 +162,124 @@ test('file output falls back to an exclusive copy when the filesystem refuses ha
   assert.equal(attempts.mock.callCount(), 3);
   assert.deepEqual(readdirSync(root).sort(), ['document.pdf', 'raced.pdf']);
 });
+
+test('real CLI and MCP share exact standalone invoice backup bytes and refuse incomplete paper by name', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'projects-backup-standalone-agent-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = createJobStore(join(root, 'data'));
+  const actor = { kind: 'person' } as const;
+  const now = () => '2041-04-08T12:00:00.000Z';
+  const call = (name: string, input: Record<string, unknown>) => {
+    const answer = runOperation(store, name, input, actor, now);
+    assert.equal(answer.ok, true, answer.ok ? '' : answer.error.code + ': ' + answer.error.message);
+    return answer.result;
+  };
+  call('billing.update_settings', {
+    baseRevision: 1, requestId: 'seller',
+    business: {
+      name: 'Søren Builders 築', address: '100 Main St', phone: '555-0100', email: 'desk@example.invalid',
+      website: 'https://example.invalid',
+    },
+  });
+  call('billing.create_customer', { requestId: 'buyer', customerId: 'buyer', name: 'José 田中' });
+  call('billing.create_invoice', { requestId: 'draft', invoiceId: 'inv-backup', customerId: 'buyer' });
+  call('billing.put_invoice_line', {
+    requestId: 'line', invoiceId: 'inv-backup', baseRevision: 1,
+    line: { lineId: 'line-1', description: 'Phase 1 façade work', amountCents: 150_00 },
+  });
+  call('billing.update_invoice', { requestId: 'rate', invoiceId: 'inv-backup', baseRevision: 2, changes: { taxRateBps: 850 } });
+  call('billing.issue_invoice', { requestId: 'issue', invoiceId: 'inv-backup', baseRevision: 3, issueDate: '2041-04-08' });
+  const issuedPaper = call('paper.invoice', { invoiceId: 'inv-backup' }) as { sha256: string; bytesBase64: string };
+  call('billing.void_invoice', { requestId: 'void', invoiceId: 'inv-backup', baseRevision: 4, reason: 'Synthetic void' });
+  const voidPaper = call('paper.invoice', { invoiceId: 'inv-backup' }) as { sha256: string; bytesBase64: string };
+  assert.notEqual(issuedPaper.sha256, voidPaper.sha256);
+
+  const server = createServer((request, response) => {
+    void handleApi(store, request, response).catch(() => { response.writeHead(500); response.end(); });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const api = 'http://127.0.0.1:' + address.port;
+  const runCli = (...args: string[]) => exec(process.execPath, ['--experimental-strip-types', 'agent/projects.ts', ...args, '--api', api]);
+
+  const cliPdfPath = join(root, 'void.pdf');
+  await runCli('paper.invoice', '--input', JSON.stringify({ invoiceId: 'inv-backup' }), '--out', cliPdfPath);
+  const cliPdfBytes = readFileSync(cliPdfPath);
+  assert.equal(digest(cliPdfBytes), voidPaper.sha256);
+  assert.deepEqual(cliPdfBytes, Buffer.from(voidPaper.bytesBase64, 'base64'));
+
+  const zipPath = join(root, 'backup.zip');
+  const zipSaved = JSON.parse((await runCli('backup.export', '--out', zipPath)).stdout);
+  assert.equal(zipSaved.ok, true);
+  assert.equal(zipSaved.result.counts.files, 4);
+  const httpZipPath = join(root, 'http-backup.zip');
+  writeFileSync(httpZipPath, Buffer.from(await (await fetch(api + '/api/backup')).arrayBuffer()));
+  const extractZip = (archivePath: string, name: string) => {
+    const dest = join(root, name);
+    fsSync.mkdirSync(dest, { recursive: true });
+    if (process.platform === 'win32') execFileSync('tar.exe', ['-xf', archivePath, '-C', dest]);
+    else execFileSync('unzip', ['-q', archivePath, '-d', dest]);
+    return dest;
+  };
+  const cliExtracted = extractZip(zipPath, 'extracted-cli');
+  const httpExtracted = extractZip(httpZipPath, 'extracted-http');
+  for (const expected of [issuedPaper, voidPaper]) {
+    const expectedBytes = Buffer.from(expected.bytesBase64, 'base64');
+    const entryPath = join('paper', expected.sha256, 'file.pdf');
+    assert.deepEqual(readFileSync(join(cliExtracted, entryPath)), expectedBytes);
+    assert.deepEqual(readFileSync(join(httpExtracted, entryPath)), expectedBytes);
+  }
+
+  const client = new Client({ name: 'synthetic-standalone-backup', version: '1.0.0' });
+  const transport = new StdioClientTransport({
+    command: process.execPath, args: ['--experimental-strip-types', 'agent/mcp-server.ts', '--api', api],
+    maxBufferSize: mcpStdioMessageLimit,
+  });
+  await client.connect(transport);
+  try {
+    const manifestCall = await client.callTool({ name: 'backup_export', arguments: {} });
+    assert.equal(manifestCall.isError, false);
+    const manifest = (manifestCall.structuredContent as { result: BackupManifest }).result;
+    assert.equal(manifest.counts.files, 4);
+    for (const expected of [issuedPaper, voidPaper]) {
+      const path = 'paper/' + expected.sha256 + '/file.pdf';
+      const entry = manifest.entries.find((item) => item.path === path);
+      assert.ok(entry);
+      const read = await client.callTool({ name: 'backup_read_entry', arguments: { path, sha256: entry.sha256 } });
+      assert.equal(read.isError, false);
+      const bytes = Buffer.from((read.structuredContent as { result: { bytesBase64: string } }).result.bytesBase64, 'base64');
+      assert.equal(digest(bytes), expected.sha256);
+      assert.deepEqual(bytes, Buffer.from(expected.bytesBase64, 'base64'));
+    }
+
+    // Removing a kept standalone invoice PDF triggers an actionable named incomplete response across HTTP, CLI and MCP.
+    rmSync(join(store.directory, 'paper', issuedPaper.sha256, 'file.pdf'));
+    const httpRefused = await fetch(api + '/api/backup');
+    assert.equal(httpRefused.status, 503);
+    const httpBody = await httpRefused.json() as { error: string; code: string; reason: string };
+    assert.equal(httpBody.code, 'backup_incomplete_invoice_paper');
+    assert.equal(httpBody.error, 'backup_incomplete_invoice_paper');
+    assert.match(httpBody.reason, /INV-0001/);
+
+    const refusedZip = join(root, 'refused.zip');
+    await assert.rejects(runCli('backup.export', '--out', refusedZip), (error: { code?: number; stderr?: string }) => {
+      assert.equal(error.code, 1);
+      assert.match(error.stderr ?? '', /backup_incomplete_invoice_paper/);
+      return true;
+    });
+    assert.equal(fsSync.existsSync(refusedZip), false);
+
+    const mcpRefused = await client.callTool({ name: 'backup_export', arguments: {} });
+    assert.equal(mcpRefused.isError, true);
+    const mcpError = (mcpRefused.structuredContent as { error: { code: string } }).error;
+    assert.equal(mcpError.code, 'backup_incomplete_invoice_paper');
+  } finally {
+    await client.close();
+  }
+});
