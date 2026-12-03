@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { WriteMeta } from '../src/jobs/revision.ts';
 import { themePresets } from '../src/theme/presets.js';
@@ -7,6 +7,7 @@ import { defaultChoice, inspectTheme, themeModes, validateTheme,
   type SavedTheme, type ThemeInspection, type ThemeList, type ThemeMode } from '../src/theme/theme.js';
 import { themeValues } from '../src/theme/values.js';
 import { OperationFailure } from './catalog.ts';
+import { stageThemeDatabase } from './jobs-stage.ts';
 import { isSharingError, renameStoreFile } from './rename-store-file.ts';
 
 type Choice = { mode: ThemeMode; theme: string };
@@ -85,14 +86,18 @@ export function createThemeStore(directory: string) {
     Object.defineProperty(data.requests, requestId, { value: { ...result, hash }, enumerable: true });
     data.history.push({ ...meta, requestId, revision: result.revision });
     mkdirSync(directory, { recursive: true });
-    const temp = `${path}.tmp`;
-    writeFileSync(temp, `${JSON.stringify(data)}\n`);
+    // This save's own stage, owned by a record (see jobs-stage): never an earlier or unrecognized temp file.
+    const stage = stageThemeDatabase(directory, `${JSON.stringify(data)}\n`);
     try {
-      renameStoreFile(temp, path);
+      renameStoreFile(stage.path, path);
     } catch (error) {
+      // Remove this save's stage while Windows allows it; a stage it still holds stays with its record for the
+      // listener's startup and idle passes.
+      stage.release();
       // The shared retry rethrows a sharing-class error only after its last attempt: Windows still holds theme.json.
-      // Nothing was committed and no receipt was recorded, and the fixed temp file is reused by the next save, so the
-      // same request can be sent again. The rename error stays on the server as the cause; the answer names no path.
+      // Nothing was committed and no receipt was recorded, and the next save stages under its own name even while this
+      // stage is held, so the same request can be sent again. The rename error stays on the server as the cause; the
+      // answer names no path.
       if (isSharingError(error)) {
         throw Object.assign(new OperationFailure('theme_save_busy',
           'The appearance change was not saved because Windows is still using the appearance file. Nothing changed. Try the same change again shortly.'),
@@ -100,6 +105,7 @@ export function createThemeStore(directory: string) {
       }
       throw error;
     }
+    stage.published();
     return { ...result, requestId, replayed: false };
   }
   return {
