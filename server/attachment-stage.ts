@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeSync,
+  closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, writeSync,
   type BigIntStats,
 } from 'node:fs';
 import { join } from 'node:path';
@@ -45,16 +45,60 @@ export type AttachmentStage = {
   uuid: string;
   /** The stage file. Its bytes were read back with the expected length and SHA-256 before the intent was written. */
   path: string;
-  /** The temporary name for this attempt's metadata record, kept in the same custody as the stage. */
-  recordTemp: string;
-  /** Move the verified stage to its destination with one rename. */
+  /** Move the verified stage to its destination, never replacing a file there. See `publishWithoutReplacing`. */
   publish: (destination: string) => void;
+  /** Write this attempt's metadata record and move it to `destination` the same way. */
+  publishRecord: (destination: string, text: string) => void;
   /** Remove what this attempt no longer needs and retire its intent when nothing it wrote is left unverified. */
   settle: () => StageOutcome;
 };
 
 function digest(bytes: Buffer) {
   return createHash('sha256').update(bytes).digest('hex');
+}
+
+/** Sharing-class rename errors: Windows refuses while a scanner, indexer or reader briefly holds the file. */
+const sharingCodes = new Set(['EPERM', 'EBUSY', 'EACCES']);
+// The same bounded waits as the stores' shared rename retry (`renameStoreFile`), which cannot check the destination
+// between attempts.
+const publicationDelaysMs = [20, 40, 80, 160];
+const publicationWait = new Int32Array(new SharedArrayBuffer(4));
+
+/**
+ * Publication still met a sharing violation after every bounded attempt. Nothing was published by the attempt that
+ * failed. The original rename error is kept as the cause for the server; callers answer with a retryable refusal.
+ */
+export class AttachmentPublicationBusy extends Error {
+  constructor(cause: unknown) {
+    super('attachment_publication_busy', { cause });
+  }
+}
+
+/**
+ * Rename `from` onto `to`, retrying only a sharing-class error from the rename itself, with bounded waits. Before every
+ * attempt `ready` rechecks the attachment folder and the source, and `to` must still be absent: a file that appeared
+ * there, for example during a wait, belongs to another owner and is refused with document_id_exists, never replaced.
+ * Any other error is thrown at once, after one attempt.
+ *
+ * This is not an atomic no-replace rename; Node has none. The check and the rename run synchronously under the
+ * listening API's single writer, so nothing in this process writes between them. Another process could still create
+ * `to` in that short window, and the rename would then replace it.
+ */
+function publishWithoutReplacing(from: string, to: string, ready: () => void) {
+  for (let attempt = 0; ; attempt += 1) {
+    ready();
+    if (lstatSync(to, { throwIfNoEntry: false })) throw new Error('document_id_exists');
+    try {
+      renameSync(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!code || !sharingCodes.has(code)) throw error;
+      const delay = publicationDelaysMs[attempt];
+      if (delay === undefined) throw new AttachmentPublicationBusy(error);
+      Atomics.wait(publicationWait, 0, 0, delay);
+    }
+  }
 }
 
 function slotKey(jobId: string, name: string) {
@@ -328,12 +372,32 @@ export function createStage(directory: string, folder: string, jobId: string, do
   return {
     uuid,
     path,
-    recordTemp: join(folder, `.meta-${uuid}`),
     publish(destination) {
-      // Only the verified stage this call wrote can take the document ID.
-      if (published || !holdsBytes(path, intent)) throw new Error('document_write_unverified');
-      renameSync(path, destination);
+      if (published) throw new Error('document_write_unverified');
+      publishWithoutReplacing(path, destination, () => {
+        // Only the stage this call wrote and verified can take the document ID, through the folder it was written in.
+        // Its bytes were read back and hashed when it was written, earlier in this same request; each attempt checks
+        // that the name still holds that very file. That check needs no read, which Windows refuses while the file is
+        // held, so a held stage reaches the rename and its sharing retry.
+        const info = stat(path);
+        if (attachmentFolder(directory, jobId) !== folder || !plainFile(info) || !sameIdentity(info, intent)
+          || info.size !== BigInt(intent.byteLength)) throw new Error('document_write_unverified');
+      });
       published = true;
+    },
+    publishRecord(destination, text) {
+      // This attempt's metadata record temp, in the same custody as the stage.
+      const recordTemp = join(folder, `.meta-${uuid}`);
+      writeFileSync(recordTemp, text);
+      const written = stat(recordTemp);
+      if (!plainFile(written)) throw new Error('document_write_unverified');
+      const identity = { dev: String(written.dev), ino: String(written.ino) };
+      publishWithoutReplacing(recordTemp, destination, () => {
+        // As for the stage: each attempt checks, without a read, that the name still holds the file this call wrote.
+        const info = stat(recordTemp);
+        if (attachmentFolder(directory, jobId) !== folder || !plainFile(info) || !sameIdentity(info, identity)
+          || info.size !== written.size) throw new Error('document_write_unverified');
+      });
     },
     settle() {
       if (!stat(intentPath)) return 'retired';

@@ -673,7 +673,7 @@ test('document media types are legal headers on upload, a stored illegal one is 
 });
 
 for (const caller of ['app upload', 'document.attach'] as const) {
-  test(`${caller} surfaces the original byte rename error when stage discard also fails`, async (t) => {
+  test(`${caller} answers the retryable busy refusal after bounded byte rename attempts when stage discard also fails`, async (t) => {
     const directory = mkdtempSync(join(tmpdir(), 'projects-attachment-stage-'));
     const store = createJobStore(directory);
     const job = snapshot('Synthetic Customer');
@@ -743,11 +743,24 @@ for (const caller of ['app upload', 'document.attach'] as const) {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
     });
 
+    // Every bounded attempt meets the sharing violation and the stage's removal also fails: the answer is still the
+    // publication's own retryable refusal, not the cleanup error. (The kept cause is asserted in attachment-stage.test.)
     const failed = await post();
-    assert.equal(failed.status, 500);
-    assert.deepEqual(await failed.json(), { error: publication.message });
-    assert.equal(reachedListener, publication);
-    assert.equal(attempts, 1);
+    assert.equal(failed.status, 423);
+    const refusal = await failed.json() as { error: unknown; code?: string; reason?: string; ok?: boolean };
+    if (caller === 'app upload') {
+      assert.deepEqual([refusal.error, refusal.code], ['attachment_publication_busy', 'attachment_publication_busy']);
+      assert.match(refusal.reason ?? '', /Nothing was saved\. Send the same request again/);
+    } else {
+      assert.equal(refusal.ok, false);
+      assert.deepEqual(refusal.error, {
+        code: 'attachment_publication_busy',
+        message: (refusal.error as { message: string }).message,
+        details: { documentId: 'new' },
+      });
+    }
+    assert.equal(reachedListener, undefined);
+    assert.equal(attempts, 5);
     assert.equal(discards, 1);
     assert.ok(stage && existsSync(stage));
     assert.equal(existsSync(destination), false);
@@ -772,7 +785,7 @@ for (const caller of ['app upload', 'document.attach'] as const) {
       assert.equal(replay.result?.revision, 2);
       assert.equal(store.readJob(jobId)?.revision, 2);
     }
-    assert.equal(attempts, 2);
+    assert.equal(attempts, 6);
     assert.deepEqual(readFileSync(destination), newBytes);
     assert.deepEqual(readFileSync(join(folder, 'old')), oldBytes);
     assert.deepEqual(readFileSync(join(folder, 'old.json')), oldMetadata);

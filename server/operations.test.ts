@@ -1410,7 +1410,7 @@ test('document attach and app upload leave a sidecar intact when its read fails'
   assert.deepEqual(readdirSync(join(store.directory, 'documents', jobId)).sort(), ['doc-synthetic', 'doc-synthetic.json']);
 }));
 
-test('document attach keeps a single publication attempt and recovers missing metadata with the same request', (t) => withStore((store) => {
+test('document attach answers a retryable refusal after bounded record publication attempts and recovers missing metadata with the same request', (t) => withStore((store) => {
   const { call, jobId, bytes, path, sidecar, attach } = attachmentFixture(store);
   const folder = join(store.directory, 'documents', jobId);
   const locked = Object.assign(new Error('sidecar rename locked'), { code: 'EBUSY' });
@@ -1422,8 +1422,9 @@ test('document attach keeps a single publication attempt and recovers missing me
     if (blocked) throw locked;
   });
 
-  assert.throws(() => call('document.attach', attach), (error) => error === locked);
-  assert.equal(attempts, 1);
+  // A sharing violation on every bounded attempt: the retryable refusal, nothing saved to the job.
+  assert.equal(httpStatus(refused(call('document.attach', attach), 'attachment_publication_busy')), 423);
+  assert.equal(attempts, 5);
   assert.deepEqual(readFileSync(path), bytes);
   assert.equal(existsSync(sidecar), false);
   assert.deepEqual(readFileSync(join(store.directory, 'jobs.json')), jobBytes);
@@ -1437,7 +1438,7 @@ test('document attach keeps a single publication attempt and recovers missing me
   const replay = ok(call('document.attach', attach));
   assert.equal(replay.replayed, true);
   assert.equal(replay.revision, 2);
-  assert.equal(attempts, 2);
+  assert.equal(attempts, 6);
   assert.deepEqual(readFileSync(path), bytes);
   assert.deepEqual(readdirSync(folder).sort(), ['doc-synthetic', 'doc-synthetic.json', ...stages].sort());
   assert.equal(store.readJob(jobId)?.revision, 2);
@@ -1450,7 +1451,7 @@ test('document attach preserves a saved payload occupying another attachment’s
   observeMetadataRenames(t, sidecar, () => {
     if (blockFirstPublication) throw failed;
   });
-  assert.throws(() => call('document.attach', attach), (error) => error === failed);
+  refused(call('document.attach', attach), 'attachment_publication_busy');
   blockFirstPublication = false;
 
   const otherBytes = Buffer.from('second synthetic payload\n');

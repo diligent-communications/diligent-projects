@@ -310,7 +310,9 @@ function leaveHeldStage(t: TestContext, f: ReturnType<typeof fixture>) {
   });
   syncBuiltinESMExports();
   try {
-    assert.throws(() => storeDocument(f.jobs, custodyJob, { id: 'plan', name: 'plan.txt', mediaType: 'text/plain', byteLength: 0, sha256: '' }, planBytes), /synthetic sharing violation/);
+    // Every bounded attempt is refused: the app upload's retryable busy refusal, with the rename error as its cause.
+    assert.throws(() => storeDocument(f.jobs, custodyJob, { id: 'plan', name: 'plan.txt', mediaType: 'text/plain', byteLength: 0, sha256: '' }, planBytes),
+      (error) => (error as { code?: string }).code === 'attachment_publication_busy' && /synthetic sharing violation/.test(String((error as Error).cause)));
   } finally {
     renames.mock.restore();
     removes.mock.restore();
@@ -451,9 +453,10 @@ test('native Windows: a sharing lock held through a listener restart is cleared 
   assert.deepEqual([String(stageInfo.dev), String(stageInfo.ino)], [intent.dev, intent.ino]);
   const unlock = await holdNatively(t, stage);
   f.release();
-  // The real rename and the stage's removal both meet the held handle; the rename's own error is answered.
-  const failed = await pending.answer as unknown as { error: string };
-  assert.match(failed.error, /^(EBUSY|EPERM|EACCES)\b.*rename/);
+  // Every real rename attempt and the stage's removal meet the held handle; the answer is the retryable busy refusal.
+  const failed = await pending.answer;
+  assert.equal(failed.ok, false, JSON.stringify(failed));
+  assert.equal(!failed.ok && failed.error.code, 'attachment_publication_busy');
   assert.equal(existsSync(stage), true);
   assert.equal(existsSync(destination), false);
   assert.deepEqual(files.intents(), [intentName]);
@@ -496,10 +499,11 @@ test('native Windows: an intersecting intent that cannot be read refuses the rep
   });
   syncBuiltinESMExports();
   try {
-    assert.throws(() => runOperation(f.jobs, 'document.attach', attachPlan, actor), /synthetic record rename locked/);
-    assert.throws(() => runOperation(f.jobs, 'document.attach', {
+    const busy = (answer: OperationAnswer) => assert.equal(!answer.ok && answer.error.code, 'attachment_publication_busy', JSON.stringify(answer));
+    busy(runOperation(f.jobs, 'document.attach', attachPlan, actor));
+    busy(runOperation(f.jobs, 'document.attach', {
       ...attachPlan, requestId: 'attach-plan-json', documentId: 'plan.json', name: 'plan-record.txt', bytesBase64: competing.toString('base64'),
-    }, actor), /synthetic record rename locked/);
+    }, actor));
   } finally {
     renames.mock.restore();
     syncBuiltinESMExports();
