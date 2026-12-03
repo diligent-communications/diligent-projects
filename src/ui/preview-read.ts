@@ -16,12 +16,11 @@ export type WorkingProposalPaperResult =
   | { ok: true; file: EstimatePaperPreviewFile }
   | { ok: false; code: string; message: string };
 
-/** Read the working Condensed proposal PDF and its layout source from `paper.estimate`. */
-export async function readWorkingProposalPaper(
-  jobId: string,
+async function readProposalPaper(
+  input: { jobId: string; revision?: number; preview: true },
   fetcher?: typeof fetch,
 ): Promise<WorkingProposalPaperResult> {
-  const answer = await callDrawsOperation('paper.estimate', { jobId, preview: true }, fetcher);
+  const answer = await callDrawsOperation('paper.estimate', input, fetcher);
   if (!answer.ok) return { ok: false, code: answer.error.code, message: answer.error.message };
   const result = answer.result as Partial<EstimatePaperPreviewFile> | null;
   if (
@@ -44,6 +43,23 @@ export async function readWorkingProposalPaper(
     return { ok: false, code: 'invalid_response', message: 'The proposal PDF response could not be read.' };
   }
   return { ok: true, file: result as EstimatePaperPreviewFile };
+}
+
+/** Read the working Condensed proposal PDF and its layout source from `paper.estimate`. */
+export async function readWorkingProposalPaper(
+  jobId: string,
+  fetcher?: typeof fetch,
+): Promise<WorkingProposalPaperResult> {
+  return readProposalPaper({ jobId, preview: true }, fetcher);
+}
+
+/** Read the kept Condensed proposal PDF and frozen preview source for an accepted revision from `paper.estimate`. */
+export async function readAcceptedProposalPaper(
+  jobId: string,
+  revision: number,
+  fetcher?: typeof fetch,
+): Promise<WorkingProposalPaperResult> {
+  return readProposalPaper({ jobId, revision, preview: true }, fetcher);
 }
 
 /** Verify that a working Condensed proposal preview matches the exact canonical packet read for this visit. */

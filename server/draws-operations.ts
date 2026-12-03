@@ -45,8 +45,10 @@ import type { JobStore, StoredJob } from './job-store.ts';
 import { drawsStoreFor, sha256Bytes, type DrawsApplyResult, type DrawsChange, type DrawsRecord, type DrawsStore } from './draws-store.ts';
 import { billingStoreFor, type BillingStore } from './billing-store.ts';
 import { checkDrawIssue, drawInvoiceFacts, drawInvoiceFactsFor, drawInvoiceId, finishPendingDrawInvoices, issueDrawInvoice, prepareDrawInvoice, requireVoidDrawInvoice } from './draw-invoices.ts';
-import { keepDrawPaper, paperProfile, stageDrawInvoicePaper } from './paper-operations.ts';
+import { keepDrawPaper, paperProfile, stageDrawInvoicePaper, stageAcceptedProposalPaper, finishJobProposalPapers } from './paper-operations.ts';
 import { drawPaper, drawPaperFileName } from '../src/documents/draw-paper.ts';
+import type { KeptDrawPaper } from '../src/documents/paper.ts';
+import { proposalPaper, proposalPaperReadiness } from '../src/documents/proposal-paper.ts';
 import { scheduleStoreFor } from './schedule-operations.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -704,8 +706,15 @@ type FrozenEstimatePacket = Omit<Packet, 'contract'> & {
   };
 };
 
-type AcceptedEstimatePacket = { estimateRevision: number; acceptedAt: string; packet: FrozenEstimatePacket };
-type AcceptedPacketBook = DrawBook & { acceptedPackets?: AcceptedEstimatePacket[] };
+export type AcceptedEstimatePacket = {
+  estimateRevision: number;
+  acceptedAt: string;
+  packet: FrozenEstimatePacket;
+  proposalPaper?: KeptDrawPaper;
+  proposalPaperStaged?: true;
+  proposalLayout?: 1;
+};
+type AcceptedPacketBook = Omit<DrawBook, 'acceptedPackets'> & { acceptedPackets?: AcceptedEstimatePacket[] };
 
 export function readAcceptedEstimatePacket(book: AcceptedPacketBook | null, revision: number | null) {
   const accepted = book?.acceptedPackets?.slice().reverse().find((entry) => entry.estimateRevision === revision);
@@ -1037,12 +1046,52 @@ const acceptEstimate: OperationDefinition = {
         unchanged = comparisonDigest === previousPacket.packet.digest;
       }
       const datedSchedule = unchanged ? undefined : readDatedProposalSchedule(operationContext.store, jobId);
+      let nextAcceptedPackets = acceptedPackets;
+      if (!unchanged) {
+        const frozenPacket = freezeAcceptedEstimatePacket(job, book, settings, acceptedAt, datedSchedule);
+        const proposalSource: Packet = { ...frozenPacket, contract: null };
+        const readiness = proposalPaperReadiness({ packet: proposalSource });
+        if (!readiness.acceptable) {
+          const emptyRegularItems = frozenPacket.categories?.flatMap((category) =>
+            category.items.filter((item) => !item.allowance && (item.incomplete || item.pricedTotalCents === null)),
+          ) ?? [];
+          if (emptyRegularItems.length > 0) {
+            const names = emptyRegularItems.map((item) => item.name.trim() || item.itemId);
+            throw new DrawsRefusal(
+              'estimate_incomplete',
+              `Every estimate item needs at least one priced line before the estimate is accepted. Missing: ${names.join(', ')}.`,
+              { itemIds: emptyRegularItems.map((item) => item.itemId) },
+            );
+          }
+          throw new DrawsRefusal('estimate_incomplete', readiness.issues.join(' ') || 'A preliminary proposal cannot be accepted.');
+        }
+        assertBookComputable({ ...book, estimateHistory: [...lock.history, acceptance] });
+        const { business, logo } = paperProfile(operationContext.store);
+        const proposalDoc = proposalPaper({
+          packet: proposalSource,
+          business,
+          logo,
+          date: localBusinessDate(acceptedAt),
+          mode: 'accepted',
+          requireAcceptedReady: true,
+        });
+        const proposalPaperRef = stageAcceptedProposalPaper(operationContext.store.directory, proposalDoc, jobId, acceptedAt);
+        nextAcceptedPackets = [
+          ...acceptedPackets,
+          {
+            estimateRevision: job.revision,
+            acceptedAt,
+            packet: frozenPacket,
+            proposalPaper: proposalPaperRef,
+            proposalPaperStaged: true,
+            proposalLayout: 1,
+          },
+        ];
+      }
       const next: AcceptedPacketBook = {
         ...book,
         estimateHistory: [...lock.history, acceptance],
-        acceptedPackets: unchanged ? acceptedPackets : [
-          ...acceptedPackets, { estimateRevision: job.revision, acceptedAt, packet: freezeAcceptedEstimatePacket(job, book, settings, acceptedAt, datedSchedule) },
-        ],
+        acceptedPackets: nextAcceptedPackets,
       };
       assertBookComputable(next);
       return { book: next, data: null };
@@ -1050,6 +1099,14 @@ const acceptEstimate: OperationDefinition = {
     const applied = existing
       ? context.store.apply(jobId, { ...request, baseRevision: existing.revision }, accept)
       : context.store.create(jobId, request, accept);
+    if (applied.status === 'accepted') {
+      // A committed acceptance owns its record even if publication must resume on a later read, replay, or startup.
+      try {
+        finishJobProposalPapers(context.store, jobId);
+      } catch {
+        // The committed reference and verified staged bytes remain the durable recovery record.
+      }
+    }
     return writeAnswer(operationContext.store, jobId, applied, input);
   },
 };
@@ -1120,6 +1177,7 @@ const readEstimateLock: OperationDefinition = {
       contingencyCents: record?.book.contingency.fundedCents ?? null,
       acceptedDraft: saved?.snapshot.draft ?? null,
       packet,
+      proposalPaper: lock.locked ? (frozen?.proposalPaper ?? null) : null,
     };
   },
 };

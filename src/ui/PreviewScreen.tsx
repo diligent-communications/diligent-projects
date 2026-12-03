@@ -8,7 +8,7 @@ import { ViewHead } from '../shell/AppShell';
 import { ContractBar } from './ContractBar';
 import { PacketPreview, type PacketView } from './PacketPreview';
 import { fetchPreviewPin, previewPacketDigest, previewPacketMatches, previewPinStep } from './preview-pin';
-import { proposalPaperMatchesPacket, readWorkingProposalPaper, type EstimatePaperPreviewFile } from './preview-read';
+import { proposalPaperMatchesPacket, readAcceptedProposalPaper, readWorkingProposalPaper, type EstimatePaperPreviewFile } from './preview-read';
 import type { RecordDraft, ShownPaper } from './record-signed-state';
 
 type PreviewProps = {
@@ -37,12 +37,18 @@ export function PreviewScreen({
     verifiedPaper: ShownPaper | null;
     workingPacket: Packet | null;
     proposalChecked: boolean;
-    workingPaper: EstimatePaperPreviewFile | null;
-    workingPaperError: string | null;
+    proposalPaper: EstimatePaperPreviewFile | null;
+    proposalPaperError: string | null;
   } | null>(null);
   const [lastWorkingPaper, setLastWorkingPaper] = useState<{
     jobId: string;
     revision: number;
+    file: EstimatePaperPreviewFile;
+  } | null>(null);
+  const [lastKeptPaper, setLastKeptPaper] = useState<{
+    jobId: string;
+    revision: number;
+    sha256: string;
     file: EstimatePaperPreviewFile;
   } | null>(null);
   const [focus, setFocus] = useState(0);
@@ -78,23 +84,30 @@ export function PreviewScreen({
   const workingVisitReady = !working || visitSettled;
   const expectedDigest = working ? null : previewPacketDigest(lock?.packet) ?? undefined;
   const wrongPacket = (!!lock?.locked && pinned?.revision !== revision) || !previewPacketMatches(pinned?.packet, expectedDigest);
-  const needProposalPaper = working && view === 'proposal';
+  const expectedKeptSha = lock?.locked ? (lock.proposalPaper?.sha256 ?? null) : null;
+  const keptAcceptedProposal = view === 'proposal' && !!lock?.locked && expectedKeptSha !== null;
+  const needProposalPaper = view === 'proposal' && (working || keptAcceptedProposal);
   const checked = attempt?.key === currentVisit?.key && attempt?.revision === revision && (!needProposalPaper || attempt.proposalChecked);
 
   useEffect(() => {
     setLastWorkingPaper((previous) => (
       previous && previous.jobId === jobId && previous.revision === revision && !lock?.locked ? previous : null
     ));
-  }, [jobId, revision, lock?.locked]);
+    setLastKeptPaper((previous) => (
+      previous && previous.jobId === jobId && previous.revision === revision && previous.sha256 === expectedKeptSha ? previous : null
+    ));
+  }, [jobId, revision, lock?.locked, expectedKeptSha]);
 
   useEffect(() => {
     if (!currentVisit || checked || revision === null || !workingVisitReady) return;
     const step = previewPinStep(record, unsavedEdit, true, revision, expectedDigest);
-    // Working wording and proposal PDFs can change without a new estimate revision. Refresh them on each online visit.
-    if (step !== 'pin' && !(working && step === 'shown')) return;
+    // Working wording and proposal PDFs can change without a new estimate revision, and kept accepted PDFs are read per visit.
+    if (step !== 'pin' && !((working || keptAcceptedProposal) && step === 'shown')) return;
     let live = true;
     const stillCurrent = () => live && isCurrent(record);
-    const paperPromise = needProposalPaper ? readWorkingProposalPaper(jobId) : Promise.resolve(null);
+    const paperPromise = needProposalPaper
+      ? (keptAcceptedProposal ? readAcceptedProposalPaper(jobId, revision) : readWorkingProposalPaper(jobId))
+      : Promise.resolve(null);
     void Promise.all([
       fetchPreviewPin(record, revision, stillCurrent, undefined, working),
       paperPromise,
@@ -105,24 +118,36 @@ export function PreviewScreen({
       const packetDigest = previewPacketDigest(packet);
       const verifiedPaper = !failed && result.kind === 'ready' && result.currentAcceptance && lock?.locked &&
         packetDigest === previewPacketDigest(lock.packet) ? { acceptedRevision: revision, packetDigest } : null;
-      let workingPaper: EstimatePaperPreviewFile | null = null;
-      let workingPaperError: string | null = null;
+      let proposalPaper: EstimatePaperPreviewFile | null = null;
+      let proposalPaperError: string | null = null;
       if (needProposalPaper) {
         if (failed || !packet) {
-          workingPaperError = 'Preview needs the local API.';
+          proposalPaperError = 'Preview needs the local API.';
         } else if (!paperResult || !paperResult.ok) {
-          workingPaperError = paperResult?.code === 'paper_not_kept'
+          proposalPaperError = !keptAcceptedProposal && paperResult?.code === 'paper_not_kept'
             ? 'This estimate was accepted while the preview was loading. Refresh Preview to view the accepted estimate.'
             : paperResult?.message || 'Preview needs the local API.';
+        } else if (keptAcceptedProposal) {
+          if (
+            !verifiedPaper ||
+            paperResult.file.revision !== revision ||
+            paperResult.file.accepted !== true ||
+            paperResult.file.currentAcceptance !== true ||
+            paperResult.file.sha256 !== expectedKeptSha
+          ) {
+            proposalPaperError = 'The accepted proposal PDF did not match this accepted estimate. Refresh Preview to try again.';
+          } else {
+            proposalPaper = paperResult.file;
+          }
         } else if (
           paperResult.file.revision !== revision ||
           paperResult.file.accepted !== false ||
           paperResult.file.currentAcceptance !== false ||
           !proposalPaperMatchesPacket(paperResult.file.preview, packet)
         ) {
-          workingPaperError = 'The proposal preview changed while loading. Reopen or refocus Preview to refresh.';
+          proposalPaperError = 'The proposal preview changed while loading. Reopen or refocus Preview to refresh.';
         } else {
-          workingPaper = paperResult.file;
+          proposalPaper = paperResult.file;
         }
       }
       setAttempt({
@@ -132,14 +157,17 @@ export function PreviewScreen({
         verifiedPaper,
         workingPacket: working && !failed ? packet : null,
         proposalChecked: needProposalPaper,
-        workingPaper,
-        workingPaperError,
+        proposalPaper,
+        proposalPaperError,
       });
-      if (workingPaper) setLastWorkingPaper({ jobId, revision, file: workingPaper });
+      if (proposalPaper && !keptAcceptedProposal) setLastWorkingPaper({ jobId, revision, file: proposalPaper });
+      if (proposalPaper && keptAcceptedProposal && expectedKeptSha) {
+        setLastKeptPaper({ jobId, revision, sha256: expectedKeptSha, file: proposalPaper });
+      }
       if (!failed && result.kind === 'ready') onPin(result.record);
     });
     return () => { live = false; };
-  }, [record, unsavedEdit, currentVisit, revision, checked, expectedDigest, working, workingVisitReady, needProposalPaper, jobId, lock, isCurrent, onPin]);
+  }, [record, unsavedEdit, currentVisit, revision, checked, expectedDigest, expectedKeptSha, working, workingVisitReady, keptAcceptedProposal, needProposalPaper, jobId, lock, isCurrent, onPin]);
 
   const readFailed = checked && attempt?.failed;
   const packet = wrongPacket || (readFailed && pinned?.revision !== revision) ? null : pinned?.packet;
@@ -149,21 +177,29 @@ export function PreviewScreen({
   const digest = previewPacketDigest(packet);
   const sampleContract = view === 'contract' && !digest && packet?.contract?.wording.startsWith(`${sampleWordingNotice}\n`);
   const workingProposal = view === 'proposal' && (working || (!lock?.locked && !digest));
+  const condensedProposal = workingProposal || keptAcceptedProposal;
   const verifiedWorkingPacket = working && visitSettled && checked && attempt?.workingPacket === packet && !unsavedEdit;
-  const verifiedWorkingPaper = workingProposal && verifiedWorkingPacket && attempt?.proposalChecked && attempt.workingPaper
-    ? attempt.workingPaper : null;
-  const displayedWorkingPaper = workingProposal
-    ? (verifiedWorkingPaper ?? (lastWorkingPaper && lastWorkingPaper.jobId === jobId && lastWorkingPaper.revision === revision
-      ? lastWorkingPaper.file : null))
-    : null;
-  const workingProposalError = workingProposal && checked ? attempt?.workingPaperError ?? null : null;
-  const canPrint = !workingProposal && !!packet && !sampleContract;
+  const verifiedWorkingPaper = workingProposal && verifiedWorkingPacket && attempt?.proposalChecked && attempt.proposalPaper
+    ? attempt.proposalPaper : null;
+  const verifiedKeptPaper = keptAcceptedProposal && visitSettled && checked && attempt?.proposalChecked &&
+    attempt.proposalPaper && attempt.proposalPaper.sha256 === expectedKeptSha
+    ? attempt.proposalPaper : null;
+  const verifiedProposalPaper = keptAcceptedProposal ? verifiedKeptPaper : verifiedWorkingPaper;
+  const displayedProposalPaper = keptAcceptedProposal
+    ? (verifiedKeptPaper ?? (lastKeptPaper && lastKeptPaper.jobId === jobId && lastKeptPaper.revision === revision && lastKeptPaper.sha256 === expectedKeptSha
+      ? lastKeptPaper.file : null))
+    : workingProposal
+      ? (verifiedWorkingPaper ?? (lastWorkingPaper && lastWorkingPaper.jobId === jobId && lastWorkingPaper.revision === revision
+        ? lastWorkingPaper.file : null))
+      : null;
+  const proposalPaperError = condensedProposal && checked ? attempt?.proposalPaperError ?? null : null;
+  const canPrint = !condensedProposal && !!packet && !sampleContract;
   const paperStatus = view === 'contract' && digest ? `Accepted estimate · ${digest}`
     : view === 'contract' && lock?.locked === false ? 'Not accepted' : lockLabel;
   const emptyState = readFailed || (currentVisit && !lock && baseRevision !== null) ? 'Preview needs the local API.'
     : lock?.locked && revision === null ? 'The accepted packet is unavailable.'
       : revision !== null && (wrongPacket || !currentVisit || previewPinStep(record, unsavedEdit, true, revision) === 'pin' ||
-        (needProposalPaper && !checked && !unsavedEdit))
+        (needProposalPaper && !checked && (keptAcceptedProposal || !unsavedEdit)))
         ? `Loading preview of revision ${revision}…` : previewStatusText(record);
 
   return (
@@ -174,7 +210,7 @@ export function PreviewScreen({
           {packet ? (
             <span data-preview-status="" title={previewStatusText(record)}>
               Saved revision {packet.revision}{laterEdits ? ' · later edits not shown' : ''}
-              {workingProposal && displayedWorkingPaper && !verifiedWorkingPaper ? ' · last verified display' : ''}
+              {workingProposal && displayedProposalPaper && !verifiedWorkingPaper ? ' · last verified display' : ''}
             </span>
           ) : null}
         </>
@@ -184,9 +220,9 @@ export function PreviewScreen({
             <button type="button" className="button" aria-pressed={view === 'proposal'} onClick={() => onViewChange('proposal')}>Proposal</button>
             <button type="button" className="button" aria-pressed={view === 'contract'} onClick={() => onViewChange('contract')}>Contract</button>
           </span>
-          {workingProposal ? (
-            <button type="button" className="button" disabled={!verifiedWorkingPaper} onClick={() => {
-              if (verifiedWorkingPaper && isCurrent(record)) (onDownloadProposal ?? downloadProposalPdf)(verifiedWorkingPaper);
+          {condensedProposal ? (
+            <button type="button" className="button" disabled={!verifiedProposalPaper} onClick={() => {
+              if (verifiedProposalPaper && isCurrent(record)) (onDownloadProposal ?? downloadProposalPdf)(verifiedProposalPaper);
             }}>Download PDF</button>
           ) : (
             <button type="button" className="button" disabled={!canPrint} onClick={() => {
@@ -202,21 +238,25 @@ export function PreviewScreen({
         verifiedPaper={signingLock && checked ? attempt.verifiedPaper : null}
         draft={recordDraft} setDraft={setRecordDraft} />}
       <div className="estimate-app preview-shell">
-        {workingProposal ? (
-          workingProposalError || displayedWorkingPaper ? (
+        {condensedProposal ? (
+          proposalPaperError || displayedProposalPaper ? (
             <div className="draws-paper">
-              {workingProposalError ? (
-                <p className="alert-strip is-danger" role="alert" data-preview-error="">{workingProposalError}</p>
+              {proposalPaperError ? (
+                <p className="alert-strip is-danger" role="alert" data-preview-error="">{proposalPaperError}</p>
               ) : null}
-              {displayedWorkingPaper ? (
-                <div data-proposal-preview="" data-preview-revision={String(displayedWorkingPaper.revision)}>
-                  <ProposalPaperPreview paper={displayedWorkingPaper.preview} />
+              {displayedProposalPaper ? (
+                <div
+                  data-proposal-preview=""
+                  data-preview-revision={String(displayedProposalPaper.revision)}
+                  data-kept-proposal-sha256={keptAcceptedProposal ? displayedProposalPaper.sha256 : undefined}
+                >
+                  <ProposalPaperPreview paper={displayedProposalPaper.preview} />
                 </div>
               ) : null}
             </div>
           ) : (
             <p className="page-state" role={emptyState.startsWith('Loading preview') ? 'status' : undefined} data-preview-status="">
-              {unsavedEdit && packet ? 'Save your edits to view the proposal PDF.' : emptyState}
+              {workingProposal && unsavedEdit && packet ? 'Save your edits to view the proposal PDF.' : emptyState}
             </p>
           )
         ) : packet ? (

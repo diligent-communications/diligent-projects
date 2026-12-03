@@ -1068,6 +1068,7 @@ export function resolvePreviewRead(
       book,
       lock,
       frozen: true as const,
+      acceptedEntry: frozen,
       packet: frozen.packet,
     };
   }

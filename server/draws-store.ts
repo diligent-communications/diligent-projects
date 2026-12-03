@@ -81,6 +81,8 @@ export type DrawsStore = {
   writeBillDocument: (jobId: string, bytes: Uint8Array) => string;
   /** The stored bytes for a bill file, checked against its SHA-256, or null when none is stored. */
   readBillDocument: (jobId: string, sha256: string) => Uint8Array | null;
+  /** Clear the pending-stage marker on a committed accepted proposal once its canonical PDF is verified. */
+  markProposalPaperPublished: (jobId: string, estimateRevision: number, acceptedAt: string, sha256: string) => void;
 };
 
 /** A plain lookup table with no inherited keys, so IDs such as "constructor" are ordinary keys. */
@@ -262,6 +264,25 @@ export function createDrawsStore(directory: string): DrawsStore {
     },
     apply(jobId, request, next) {
       return write(jobId, request, request.baseRevision, (current) => next((current as DrawsRecord).book));
+    },
+    markProposalPaperPublished(jobId, estimateRevision, acceptedAt, sha256) {
+      requireId(jobId);
+      const database = load();
+      const stored = ownValue(database.jobs, jobId);
+      const book = stored?.book as (Omit<DrawBook, 'acceptedPackets'> & {
+        acceptedPackets?: Array<{
+          estimateRevision: number;
+          acceptedAt: string;
+          proposalPaper?: { sha256: string; previewSha256: string };
+          proposalPaperStaged?: true;
+        }>;
+      }) | undefined;
+      const entry = book?.acceptedPackets?.find(
+        (item) => item.estimateRevision === estimateRevision && item.acceptedAt === acceptedAt && item.proposalPaper?.sha256 === sha256,
+      );
+      if (!entry?.proposalPaperStaged) return;
+      delete entry.proposalPaperStaged;
+      save(database);
     },
   };
 }

@@ -23,10 +23,11 @@ import { buildDraftPacketPreview } from '../src/draws/packet.ts';
 import { readBusinessLogo } from './billing-logo.ts';
 import { billingStoreFor, type BillingStore, type StoredInvoice } from './billing-store.ts';
 import { idPattern, jobIdField, OperationFailure, type Workflow } from './catalog.ts';
-import { drawsStoreFor, ownValue } from './draws-store.ts';
+import { drawsStoreFor, ownValue, type DrawsStore } from './draws-store.ts';
 import { resolvePreviewRead } from './estimate-operations.ts';
 import type { JobStore } from './job-store.ts';
 import { paperStore, previewDigest } from './paper-store.ts';
+import { isSharingError } from './rename-store-file.ts';
 
 const load = createRequire(import.meta.url);
 let font: Uint8Array | undefined;
@@ -270,6 +271,113 @@ function renderProposalFile(paper: ProposalPaperDocument, fileName: string, iden
   }
 }
 
+type AcceptedProposalPaperRecord = {
+  estimateRevision: number;
+  acceptedAt: string;
+  proposalPaper?: KeptDrawPaper;
+  proposalPaperStaged?: true;
+  proposalLayout?: 1;
+};
+
+/** Stage and verify an accepted Condensed proposal PDF and its preview before the Draw book commits its reference. */
+export function stageAcceptedProposalPaper(
+  directory: string,
+  preview: ProposalPaperDocument,
+  jobId: string,
+  acceptedAt: string,
+): KeptDrawPaper {
+  try {
+    const rendered = renderProposalFile(preview, proposalPaperFileName(jobId, false), proposalPaperIdentity(preview));
+    const reference: KeptDrawPaper = { sha256: rendered.sha256, previewSha256: previewDigest(preview) };
+    const files = paperStore(directory);
+    files.keep(
+      Buffer.from(rendered.bytesBase64, 'base64'),
+      { fileName: rendered.fileName, layout: rendered.layout, madeAt: acceptedAt, preview },
+      'proposal',
+    );
+    files.verifyStagedProposal(reference);
+    return reference;
+  } catch (error) {
+    if (error instanceof OperationFailure && error.code === 'proposal_text_unsupported') throw error;
+    const reason = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
+      ? error.code
+      : 'paper_write_failed';
+    throw new OperationFailure(
+      'paper_not_saved',
+      'The accepted proposal PDF could not be saved and verified. The estimate was not accepted.',
+      { reason },
+    );
+  }
+}
+
+/**
+ * Promote an authorized post-commit staged proposal paper to its canonical path using only verified staged or
+ * canonical bytes (never rebuilding from live Settings, Schedule, wording, or logo). Returns null for older
+ * acceptances that have no kept proposal paper.
+ */
+export function finishProposalPaper(
+  draws: DrawsStore,
+  jobId: string,
+  entry: AcceptedProposalPaperRecord,
+): KeptDrawPaper | null {
+  if (!entry.proposalPaper && !entry.proposalLayout) return null;
+  if (!entry.proposalPaper) {
+    throw new OperationFailure('paper_file_damaged', 'The kept proposal PDF reference is missing.', {
+      jobId,
+      revision: entry.estimateRevision,
+    });
+  }
+  const files = paperStore(draws.directory);
+  if (entry.proposalPaperStaged) {
+    try {
+      files.publishProposal(entry.proposalPaper);
+    } catch (error) {
+      if (isSharingError(error)) {
+        const reason = (error as NodeJS.ErrnoException).code;
+        throw Object.assign(
+          new OperationFailure(
+            'paper_not_saved',
+            'The estimate is accepted. Its kept proposal PDF could not be finished because another program is still using the file. Try reading or downloading it again shortly.',
+            { jobId, revision: entry.estimateRevision, ...(reason ? { reason } : {}) },
+          ),
+          { cause: error },
+        );
+      }
+      throw error;
+    }
+    draws.markProposalPaperPublished(jobId, entry.estimateRevision, entry.acceptedAt, entry.proposalPaper.sha256);
+  }
+  return entry.proposalPaper;
+}
+
+/** Finish every pending staged proposal paper recorded on one job's committed Draw book. */
+export function finishJobProposalPapers(draws: DrawsStore, jobId: string) {
+  const record = draws.read(jobId);
+  const entries = (record?.book as { acceptedPackets?: AcceptedProposalPaperRecord[] } | undefined)?.acceptedPackets ?? [];
+  for (const entry of entries) {
+    if (entry.proposalPaperStaged) finishProposalPaper(draws, jobId, entry);
+  }
+}
+
+/** Promote all pending staged accepted proposal PDFs across every Draw book on startup. */
+export function catchUpProposalPapers(
+  draws: DrawsStore,
+  onFailure: (jobId: string, revision: number, error: unknown) => void,
+) {
+  for (const jobId of draws.jobIds()) {
+    const record = draws.read(jobId);
+    const entries = (record?.book as { acceptedPackets?: AcceptedProposalPaperRecord[] } | undefined)?.acceptedPackets ?? [];
+    for (const entry of entries) {
+      if (!entry.proposalPaperStaged && !(entry.proposalLayout && !entry.proposalPaper)) continue;
+      try {
+        finishProposalPaper(draws, jobId, entry);
+      } catch (error) {
+        onFailure(jobId, entry.estimateRevision, error);
+      }
+    }
+  }
+}
+
 export const paperWorkflow: Workflow = {
   name: 'paper',
   refusals: {
@@ -290,14 +398,14 @@ export const paperWorkflow: Workflow = {
       return renderFile(paper, letterheadFileName, letterheadIdentity(paper));
     },
   }, {
-    name: 'paper.estimate', tool: 'paper_estimate', title: 'Read a working proposal PDF',
-    description: 'Render the Condensed customer proposal PDF from a saved working estimate revision and current Settings. Default unlocked reads and explicit reads of the current unlocked, unaccepted revision include the live dated Schedule; older working revisions omit live Schedule dates, and accepted revisions without a kept proposal PDF return paper_not_kept.',
+    name: 'paper.estimate', tool: 'paper_estimate', title: 'Read a proposal PDF',
+    description: 'Return the kept Condensed proposal PDF for an accepted estimate revision or render a working Condensed proposal PDF from a saved working revision and current Settings. Default unlocked reads and explicit reads of the current unlocked, unaccepted revision include the live dated Schedule; older working revisions omit live Schedule dates, and earlier acceptances without a kept proposal PDF return paper_not_kept.',
     access: 'read', revisioned: false, idempotent: true, destructive: false,
-    subject: 'job', app: 'Preview → Proposal (working) → Download PDF', appRoutes: [],
+    subject: 'job', app: 'Preview → Proposal → Download PDF', appRoutes: [],
     input: {
       properties: {
         jobId: jobIdField,
-        revision: { type: 'integer', minimum: 1, description: 'Saved revision to read. Defaults to the latest saved working revision; passing the current unlocked, unaccepted revision matches the default working read.' },
+        revision: { type: 'integer', minimum: 1, description: 'Saved revision to read. Defaults to the accepted revision while locked or the latest saved working revision while unlocked; passing the current unlocked, unaccepted revision matches the default working read.' },
         preview: { type: 'boolean', description: 'Include the Condensed proposal layout source and revision metadata for the app preview.' },
       },
       required: ['jobId'], additionalProperties: false,
@@ -306,10 +414,26 @@ export const paperWorkflow: Workflow = {
       const { preview } = input as { jobId: string; revision?: number; preview?: boolean };
       const resolved = resolvePreviewRead(context, input, { includeExplicitCurrentWorkingDatedSchedule: true });
       if (resolved.frozen || resolved.currentAcceptance || (!resolved.working && resolved.accepted)) {
-        throw new OperationFailure('paper_not_kept', 'This accepted estimate has no kept proposal PDF.', {
-          jobId: resolved.jobId,
-          revision: resolved.revision,
-        });
+        const acceptedEntry = resolved.frozen ? resolved.acceptedEntry : null;
+        const kept = acceptedEntry ? finishProposalPaper(drawsStoreFor(context.store), resolved.jobId, acceptedEntry) : null;
+        if (!kept) {
+          throw new OperationFailure('paper_not_kept', 'This accepted estimate has no kept proposal PDF.', {
+            jobId: resolved.jobId,
+            revision: resolved.revision,
+          });
+        }
+        const files = paperStore(context.store.directory);
+        const file = files.read(kept.sha256);
+        const keptPreview = files.readProposalPreview(kept);
+        return preview
+          ? {
+              ...file,
+              preview: keptPreview,
+              revision: resolved.revision,
+              accepted: true,
+              currentAcceptance: resolved.currentAcceptance,
+            }
+          : file;
       }
       const { business, logo } = paperProfile(context.store);
       const paper = proposalPaper({
