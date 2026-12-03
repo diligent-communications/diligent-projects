@@ -4,8 +4,10 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { OperationFailure } from './catalog.ts';
 import { deviceMailboxFor } from './device-edits-mailbox.ts';
 import { createJobStore } from './job-store.ts';
+import { httpStatus, runOperation, type OperationAnswer } from './operations.ts';
 
 const owner = { profileId: 'synthetic-profile', sessionId: 'synthetic-page' };
 const actor = { kind: 'agent', label: 'Synthetic agent' } as const;
@@ -102,4 +104,148 @@ test('mailbox rename propagates other errors immediately and retains the publish
   assert.equal(attempts.callCount(), 1);
   assert.deepEqual(fs.readFileSync(path), original);
   assert.deepEqual(mailbox.read(subject), priorMirror);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Accepting a choice while Windows still holds device-edits.json after the shared bounded retry
+
+/** A live page with one offered action, reached through the catalog as an agent would. */
+function catalogFixture(t: TestContext) {
+  t.mock.timers.enable({ apis: ['Date'] });
+  const directory = fs.mkdtempSync(join(tmpdir(), 'projects-mailbox-held-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const store = createJobStore(directory);
+  const mailbox = deviceMailboxFor(store);
+  mailbox.exchange(owner, { status: 'ready', subjects: [snapshot] });
+  const offer = mailbox.read(subject).actions[0];
+  assert.ok(offer);
+  const input = { subject, action: offer.action, token: offer.token, version: snapshot.version, requestId: 'synthetic-held-choice' };
+  const act = (body: Record<string, unknown> = input) => runOperation(store, 'device_edits.act', body, actor, () => new Date(Date.now()).toISOString());
+  return { directory, mailbox, path: join(directory, 'device-edits.json'), input, act };
+}
+
+function assertChoiceBusy(answer: OperationAnswer, directory: string) {
+  assert.ok(!answer.ok, JSON.stringify(answer));
+  assert.deepEqual([answer.error.code, httpStatus(answer), answer.error.details], ['device_choice_busy', 423, undefined]);
+  assert.match(answer.error.message, /not accepted.*Nothing was sent to the device\. Send the same choice again/);
+  const wire = JSON.stringify(answer);
+  assert.equal(wire.includes(directory.replaceAll('\\', '\\\\')) || wire.includes('synthetic'), false, 'no local path or rename error');
+}
+
+for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
+  test(`accepting a choice held by ${code} on every attempt answers 423 device_choice_busy, delivers nothing, then the same request is accepted once and replays`, (t) => {
+    const { directory, mailbox, path, input, act } = catalogFixture(t);
+    const original = fs.readFileSync(path);
+    let held = true;
+    const attempts = observeRenames(t, path, () => {
+      if (held) throw Object.assign(new Error(`synthetic ${code} replacing the mailbox`), { code });
+    });
+
+    assertChoiceBusy(act(), directory);
+    assert.equal(attempts.callCount(), 5, 'the shared bounded schedule');
+    // No receipt was recorded and the page is handed no command; the previous mailbox bytes stay.
+    assert.deepEqual(fs.readFileSync(path), original);
+    assert.ok(fs.existsSync(`${path}.new`), 'the fixed stage stays for the next write to reuse');
+    assert.throws(() => mailbox.result(input.requestId), { code: 'unknown_device_request' });
+    assert.equal(mailbox.exchange(owner, { status: 'ready', subjects: [snapshot] }).command, null);
+    // Existing refusals keep their answers without a write.
+    for (const [body, refusal] of [
+      [{ ...input, version: 'v0' }, 'device_state_changed'],
+      [{ ...input, action: 'keep_mine' }, 'action_unavailable'],
+      [{ ...input, token: `other-page.${input.token.split('.')[1]}` }, 'wrong_session'],
+    ] as const) {
+      const answer = act(body);
+      assert.ok(!answer.ok);
+      assert.equal(answer.error.code, refusal);
+    }
+    assert.equal(attempts.callCount(), 5);
+
+    held = false;
+    const accepted = act();
+    assert.ok(accepted.ok, JSON.stringify(accepted));
+    assert.deepEqual(accepted.result, { requestId: input.requestId, status: 'accepted', expiresAt: Date.now() + 10_000 });
+    assert.equal(attempts.callCount(), 6);
+    assert.deepEqual(mailbox.exchange(owner, { status: 'ready', subjects: [snapshot] }).command, { ...input, expiresAt: Date.now() + 10_000 });
+    const repeat = act();
+    assert.ok(repeat.ok);
+    assert.deepEqual(repeat.result, accepted.result);
+    assert.equal(attempts.callCount(), 6, 'a replay writes nothing');
+    assert.equal(fs.existsSync(`${path}.new`), false);
+    assert.equal(JSON.parse(fs.readFileSync(path, 'utf8')).receipts.length, 1);
+  });
+}
+
+test('after a held acceptance, a retry meets the existing refusals when the page went quiet or its draft changed', (t) => {
+  const { directory, mailbox, path, input, act } = catalogFixture(t);
+  let held = true;
+  const attempts = observeRenames(t, path, () => {
+    if (held) throw Object.assign(new Error('synthetic EBUSY replacing the mailbox'), { code: 'EBUSY' });
+  });
+  assertChoiceBusy(act(), directory);
+  held = false;
+  // The page stops exchanging: its lease runs out and the choice is no longer live.
+  t.mock.timers.tick(4_001);
+  const quiet = act();
+  assert.ok(!quiet.ok);
+  assert.equal(quiet.error.code, 'device_not_live');
+  // The page returns with a changed draft: the version the agent read is gone.
+  mailbox.exchange(owner, { status: 'ready', subjects: [{ ...snapshot, version: 'v2' }] });
+  const changed = act();
+  assert.ok(!changed.ok);
+  assert.equal(changed.error.code, 'device_state_changed');
+  assert.throws(() => mailbox.result(input.requestId), { code: 'unknown_device_request' });
+  assert.equal(JSON.parse(fs.readFileSync(path, 'utf8')).receipts.length, 0);
+  assert.equal(attempts.callCount(), 6, 'five held acceptance attempts and one republished mirror');
+});
+
+test('a sharing-class failure staging the acceptance keeps its own error, with no rename and no receipt', (t) => {
+  const { mailbox, path, input, act } = catalogFixture(t);
+  const original = fs.readFileSync(path);
+  const write = fs.writeFileSync;
+  const held = Object.assign(new Error('synthetic EBUSY staging the mailbox'), { code: 'EBUSY', syscall: 'open' });
+  const stub = t.mock.method(fs, 'writeFileSync', (...args: Parameters<typeof fs.writeFileSync>) => {
+    if (String(args[0]) === `${path}.new`) throw held;
+    return write(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    stub.mock.restore();
+    syncBuiltinESMExports();
+  });
+  const attempts = observeRenames(t, path, () => {});
+  let answer: OperationAnswer | undefined;
+  assert.throws(() => { answer = act(); }, (error) => error === held);
+  assert.equal(answer, undefined, `answered ${JSON.stringify(answer)}`);
+  assert.equal(attempts.callCount(), 0);
+  assert.deepEqual(fs.readFileSync(path), original);
+  assert.throws(() => mailbox.result(input.requestId), { code: 'unknown_device_request' });
+});
+
+test('another acceptance rename error gets one attempt and keeps its own error', (t) => {
+  const { path, act } = catalogFixture(t);
+  const original = fs.readFileSync(path);
+  const error = Object.assign(new Error('synthetic EIO replacing the mailbox'), { code: 'EIO' });
+  const attempts = observeRenames(t, path, () => { throw error; });
+  assert.throws(() => act(), (caught) => caught === error);
+  assert.equal(attempts.callCount(), 1);
+  assert.deepEqual(fs.readFileSync(path), original);
+});
+
+test('claim, applied and final device reports keep their raw exhausted errors; only acceptance is retryable', (t) => {
+  const { mailbox, path, input } = fixture(t);
+  mailbox.accept(input, actor);
+  let held: string | null = null;
+  const attempts = observeRenames(t, path, () => {
+    if (held) throw Object.assign(new Error(`synthetic ${held} replacing the mailbox`), { code: held });
+  });
+  held = 'EPERM';
+  assert.throws(() => mailbox.claim(owner, input.requestId), (error) => !(error instanceof OperationFailure) && (error as NodeJS.ErrnoException).code === 'EPERM');
+  held = null;
+  assert.deepEqual(mailbox.claim(owner, input.requestId), { claimed: true });
+  held = 'EBUSY';
+  assert.throws(() => mailbox.report(owner, input.requestId, 'applied'), (error) => !(error instanceof OperationFailure) && (error as NodeJS.ErrnoException).code === 'EBUSY');
+  held = 'EACCES';
+  assert.throws(() => mailbox.report(owner, input.requestId, 'finish', { status: 'applied_on_device' }),
+    (error) => !(error instanceof OperationFailure) && (error as NodeJS.ErrnoException).code === 'EACCES');
+  assert.equal(attempts.callCount(), 16);
 });
