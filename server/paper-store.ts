@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, unlinkSync,
 import { join } from 'node:path';
 import type { KeptDrawPaper, PaperDescription, PaperFile, PaperLayout } from '../src/documents/paper.ts';
 import { OperationFailure } from './catalog.ts';
+import { isSharingError } from './rename-store-file.ts';
 
 /** Save this reference beside a frozen record, outside the record's existing fingerprint. */
 export type KeptPaper = Omit<PaperFile, 'bytesBase64'> & { madeAt: string };
@@ -32,6 +33,33 @@ export function describesKeptPdf(metadata: unknown, sha256: string, byteLength: 
 /** Whether a committed reference's preview is the one kept beside its PDF. */
 export const keepsPreview = (metadata: PaperMetadata, reference: KeptDrawPaper) =>
   !!metadata.preview && previewDigest(metadata.preview) === reference.previewSha256;
+
+// The same bounded waits as the stores' shared rename retry (`renameStoreFile`). On Windows a directory rename answers
+// EPERM both while any file inside it is held open (an indexer or scanner reading a new PDF) and when the destination
+// already exists, so every attempt first looks at the destination. The shared helper cannot, so it is not used here.
+const publishDelaysMs = [20, 40, 80, 160];
+const publishWait = new Int32Array(new SharedArrayBuffer(4));
+
+/**
+ * Rename one complete staged directory to its destination, never onto an existing one. Returns true when this call
+ * published it and false when the destination appeared first: a concurrent writer that the caller verifies. A sharing
+ * error is retried on the bounded schedule and the last one is thrown; any other error is thrown at once. The staged
+ * directory is left as it is on a throw.
+ */
+function publishDirectory(staged: string, destination: string): boolean {
+  for (let attempt = 0; ; attempt += 1) {
+    if (existsSync(destination)) return false;
+    try {
+      renameSync(staged, destination);
+      return true;
+    } catch (error) {
+      if (existsSync(destination)) return false;
+      const delay = publishDelaysMs[attempt];
+      if (delay === undefined || !isSharingError(error)) throw error;
+      Atomics.wait(publishWait, 0, 0, delay);
+    }
+  }
+}
 
 export function paperStore(directory: string) {
   const folder = join(directory, paperFolder);
@@ -78,19 +106,20 @@ export function paperStore(directory: string) {
     try {
       writeFileSync(pdfPath, bytes);
       writeFileSync(metaPath, JSON.stringify({ ...reference, ...(preview ? { preview } : {}) }) + '\n');
-      try {
-        renameSync(staged, destination);
-        return reference;
-      } catch (error) {
-        if (!existsSync(destination)) throw error;
-        return readEntry(sha256, destination).metadata;
-      }
+      if (publishDirectory(staged, destination)) return reference;
+      return readEntry(sha256, destination).metadata;
     } finally {
-      if (existsSync(staged)) {
-        if (existsSync(pdfPath)) unlinkSync(pdfPath);
-        if (existsSync(metaPath)) unlinkSync(metaPath);
-        // Use the non-recursive operation: the staging directory only ever holds these two files.
-        rmdirSync(staged);
+      // This uniquely named stage is only ours. Removing it is best effort: a reader may still hold a file inside it,
+      // and a failed cleanup must not replace this call's own answer or error. A stage left behind is never read.
+      try {
+        if (existsSync(staged)) {
+          if (existsSync(pdfPath)) unlinkSync(pdfPath);
+          if (existsSync(metaPath)) unlinkSync(metaPath);
+          // Use the non-recursive operation: the staging directory only ever holds these two files.
+          rmdirSync(staged);
+        }
+      } catch {
+        // Kept for the reason above.
       }
     }
   }
@@ -120,12 +149,8 @@ export function paperStore(directory: string) {
       }
       const staged = stagedInvoice(sha256);
       checkPreview(readEntry(sha256, staged).metadata, reference);
-      try {
-        renameSync(staged, destination);
-      } catch (error) {
-        if (!existsSync(destination)) throw error;
-        checkPreview(readEntry(sha256).metadata, reference);
-      }
+      // A failed promotion leaves the committed stage in place for the next read or listener start to finish.
+      if (!publishDirectory(staged, destination)) checkPreview(readEntry(sha256).metadata, reference);
     },
     read(sha256: string): PaperFile {
       const { metadata, bytes } = readEntry(sha256);
