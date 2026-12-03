@@ -1,0 +1,996 @@
+import type { jsPDF } from 'jspdf';
+import { businessLetterhead, type Business, type BusinessLetterhead } from '../billing/model.ts';
+import { unknownWordingField, wordingField } from '../billing/wording-fields.ts';
+import { formatMoney, type DrawPricing } from '../draws/model.ts';
+import { sha256Hex } from '../draws/packet.ts';
+import { estimatePacketDigest, type Packet } from '../jobs/packet.ts';
+import { canonicalJson } from '../jobs/revision.ts';
+import {
+  contractPaper,
+  contractPaperFileName,
+  contractPaperLayout,
+  contractPaperReadiness,
+  type ContractAllowance,
+  type ContractLoadedPaper,
+  type ContractPaperInput,
+  type ContractPaperReadiness,
+  type ContractPaperWording,
+  type ContractPricing,
+} from './contract-paper.ts';
+import { framePaper, paperFallbackFaces, paperTextHelpers, type PaperCommand } from './paper-frame.ts';
+import type { PaperDescription, PaperIdentity, PaperLayout, PaperLogo } from './paper.ts';
+import {
+  checkPaperWrapWhitespace,
+  measureWinAnsiText,
+  positionPaperText,
+  type PaperFallbackFont,
+  type PaperTextMode,
+} from './paper-text.ts';
+import {
+  frameProposalPaper,
+  proposalPaper,
+  proposalPaperLayout,
+  type ProposalPaperDocument,
+} from './proposal-paper.ts';
+import { renderPaperFrame } from './render-paper.ts';
+import { papers as wordingPapers } from './wording.ts';
+
+export const contractPacketLayout = contractPaperLayout;
+
+/** Opt-in fallback text mode bound to the composed contract packet layout version. */
+export function contractPacketTextMode(paper: { layout: PaperLayout }): PaperTextMode | undefined {
+  return paper.layout.name === contractPacketLayout.name && paper.layout.version === contractPacketLayout.version
+    ? 'latin-han-core-v1'
+    : undefined;
+}
+
+export type ContractCompositionErrorCode =
+  | 'legacy_packet_unsupported'
+  | 'packet_digest_mismatch'
+  | 'acceptance_invalid'
+  | 'proposal_missing'
+  | 'proposal_damaged'
+  | 'proposal_mismatch'
+  | 'mixed_pricing_unsupported'
+  | 'cost_plus_lines_mismatch'
+  | 'cost_plus_allowances_unsupported'
+  | 'cost_plus_fee_missing'
+  | 'cost_plus_fee_ambiguous'
+  | 'allowance_mismatch'
+  | 'logo_conflict'
+  | 'wording_invalid'
+  | 'contract_not_ready'
+  | 'composed_document_invalid';
+
+export class ContractCompositionError extends Error {
+  readonly code: ContractCompositionErrorCode;
+  readonly details?: Record<string, unknown>;
+
+  constructor(code: ContractCompositionErrorCode, message: string, details?: Record<string, unknown>) {
+    super(message);
+    this.name = 'ContractCompositionError';
+    this.code = code;
+    if (details) this.details = details;
+  }
+}
+
+export type AcceptedContractPacket = Omit<Packet, 'contract'> & {
+  digest: string;
+  contract: Omit<NonNullable<Packet['contract']>, 'terms'> & {
+    terms: {
+      pricing: DrawPricing;
+      costPlusLines: readonly { lineId: string; label: string; markupBps: number | null }[];
+      contingencyCents: number | null;
+    };
+  };
+};
+
+export type AcceptedContractSource = {
+  estimateRevision: number;
+  acceptedAt: string;
+  packet: AcceptedContractPacket;
+};
+
+export type ContractPacketInput = {
+  /** Verified frozen estimate acceptance record from the Draw book. */
+  accepted: AcceptedContractSource;
+  /** Verified frozen Condensed proposal preview representation kept for the same acceptance. */
+  proposal: ProposalPaperDocument | null | undefined;
+  /** Install-local registration details (and fallback signer/letterhead if blank at acceptance). */
+  business?: Partial<Business> | null;
+  /** Optional logo when the frozen proposal had no logo; must match if the proposal already froze one. */
+  logo?: PaperLogo;
+  /** Contract project name; defaults to accepted.packet.siteLabel and freezes on the composed document. */
+  projectName?: string;
+  /** Optional explicit ISO acceptance date (YYYY-MM-DD); verified against acceptedAt (+/- 1 day) and proposal date. */
+  acceptedDate?: string;
+  additionalOwnerName?: string;
+  includeAdditionalOwner?: boolean;
+  /** Loaded contract terms and Washington notices (synthetic placeholders in repository tests). */
+  wording?: ContractPaperWording | null;
+  customerNoticeReceiptStatement?: string;
+  /** When true, throws ContractCompositionError('contract_not_ready') if required wording or setup is missing or sample. */
+  requireCustomerReady?: boolean;
+};
+
+export type ContractPacketDocument = {
+  layout: typeof contractPacketLayout;
+  page: { size: 'letter'; direction: 'upright' };
+  letterhead: BusinessLetterhead & { logo?: PaperLogo };
+  title: string;
+  subject: string;
+  shortName: string;
+  mark?: 'DRAFT' | 'SAMPLE';
+  readiness: ContractPaperReadiness;
+  acceptance: {
+    jobId: string;
+    estimateRevision: number;
+    acceptedAt: string;
+    acceptedDate: string;
+    packetDigest: string;
+    pricingKind: 'fixed_price' | 'cost_plus';
+  };
+  /** Approved contract sections (cover, terms and signatures, construction defect notice, Notice to Customer). */
+  contract: PaperDescription;
+  /** Immutable frozen Condensed proposal preview representation appended behind the notices. */
+  proposal: ProposalPaperDocument;
+};
+
+const mediumDate = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeZone: 'UTC' });
+const dayMs = 24 * 60 * 60 * 1000;
+const trimAscii = (value: string) => value.replace(/^[ \t]+|[ \t]+$/g, '');
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isWholeNonNegative(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isValidIsoDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = Date.parse(`${value}T00:00:00.000Z`);
+  return Number.isFinite(parsed) && new Date(parsed).toISOString().slice(0, 10) === value;
+}
+
+function formatMediumDate(iso: string): string {
+  return mediumDate.format(new Date(`${iso}T00:00:00.000Z`));
+}
+
+function candidateAcceptanceDates(acceptedAt: string): string[] {
+  const parsed = Date.parse(acceptedAt);
+  if (!Number.isFinite(parsed)) {
+    throw new ContractCompositionError('acceptance_invalid', 'Accepted estimate timestamp is invalid.', { acceptedAt });
+  }
+  const utcDay = new Date(parsed).toISOString().slice(0, 10);
+  const centerMs = Date.parse(`${utcDay}T00:00:00.000Z`);
+  return [
+    new Date(centerMs - dayMs).toISOString().slice(0, 10),
+    utcDay,
+    new Date(centerMs + dayMs).toISOString().slice(0, 10),
+  ];
+}
+
+function normalizeLetterhead(value: BusinessLetterhead | null | undefined): Required<BusinessLetterhead> {
+  if (!value) return { name: '', address: '', phone: '', email: '', website: '' };
+  const projected = businessLetterhead(value);
+  return {
+    name: projected.name,
+    address: projected.address,
+    phone: projected.phone,
+    email: projected.email,
+    website: projected.website ?? '',
+  };
+}
+
+function normalizeLogo(logo: PaperLogo): PaperLogo {
+  return {
+    mediaType: logo.mediaType,
+    width: logo.width,
+    height: logo.height,
+    bytesBase64: logo.bytesBase64,
+  };
+}
+
+function sameLogo(a: PaperLogo, b: PaperLogo): boolean {
+  return canonicalJson(normalizeLogo(a)) === canonicalJson(normalizeLogo(b));
+}
+
+function validateLogoShape(logo: PaperLogo | undefined, code: ContractCompositionErrorCode, label: string) {
+  if (logo === undefined) return;
+  if (
+    !isRecord(logo)
+    || (logo.mediaType !== 'image/png' && logo.mediaType !== 'image/jpeg')
+    || typeof logo.width !== 'number' || !Number.isFinite(logo.width) || logo.width <= 0
+    || typeof logo.height !== 'number' || !Number.isFinite(logo.height) || logo.height <= 0
+    || typeof logo.bytesBase64 !== 'string' || logo.bytesBase64.length === 0
+  ) {
+    throw new ContractCompositionError(code, `${label} logo metadata is invalid.`);
+  }
+}
+
+function verifyAcceptedSource(accepted: AcceptedContractSource): AcceptedContractPacket {
+  if (!isRecord(accepted) || !isRecord(accepted.packet)) {
+    throw new ContractCompositionError('acceptance_invalid', 'Contract composition requires a frozen accepted estimate record.');
+  }
+  if (!isWholeNonNegative(accepted.estimateRevision) || accepted.estimateRevision < 1) {
+    throw new ContractCompositionError('acceptance_invalid', 'Accepted estimate revision must be a positive whole number.');
+  }
+  if (typeof accepted.acceptedAt !== 'string' || !Number.isFinite(Date.parse(accepted.acceptedAt))) {
+    throw new ContractCompositionError('acceptance_invalid', 'Accepted estimate timestamp is missing or invalid.');
+  }
+
+  const packet = accepted.packet;
+  if (packet.schema !== 'estimate-packet/v2') {
+    throw new ContractCompositionError(
+      'legacy_packet_unsupported',
+      `Legacy accepted packet schema (${String(packet.schema)}) cannot be composed into a kept contract.`,
+      { schema: packet.schema },
+    );
+  }
+  if (!Array.isArray(packet.categories) || !isRecord(packet.amounts)) {
+    throw new ContractCompositionError(
+      'legacy_packet_unsupported',
+      'Pre-category or pre-tax-inclusive accepted packet cannot be composed into a kept contract.',
+    );
+  }
+  if (typeof packet.digest !== 'string' || !/^[0-9a-f]{64}$/.test(packet.digest) || packet.digest !== estimatePacketDigest(packet)) {
+    throw new ContractCompositionError(
+      'packet_digest_mismatch',
+      'Accepted estimate packet no longer matches its frozen SHA-256 digest.',
+      { revision: accepted.estimateRevision },
+    );
+  }
+  if (typeof packet.jobId !== 'string' || !packet.jobId.trim()) {
+    throw new ContractCompositionError('acceptance_invalid', 'Accepted estimate packet is missing its job ID.');
+  }
+  if (packet.revision !== accepted.estimateRevision) {
+    throw new ContractCompositionError(
+      'acceptance_invalid',
+      `Accepted packet revision (${packet.revision}) does not match acceptance record revision (${accepted.estimateRevision}).`,
+      { packetRevision: packet.revision, estimateRevision: accepted.estimateRevision },
+    );
+  }
+  if (!Array.isArray(packet.incomplete) || packet.incomplete.length > 0) {
+    throw new ContractCompositionError('acceptance_invalid', 'Accepted estimate packet contains incomplete lines.');
+  }
+  if (packet.contractorChargeCents === null || !isWholeNonNegative(packet.contractorChargeCents)) {
+    throw new ContractCompositionError('acceptance_invalid', 'Accepted estimate packet is missing a valid contractor total.');
+  }
+  if (packet.amounts.totalCents !== packet.contractorChargeCents) {
+    throw new ContractCompositionError(
+      'acceptance_invalid',
+      'Accepted estimate packet total does not match its frozen tax-inclusive amounts.',
+    );
+  }
+  if (!isRecord(packet.contract) || !isRecord(packet.contract.terms)) {
+    throw new ContractCompositionError(
+      'legacy_packet_unsupported',
+      'Accepted estimate packet is missing frozen contract terms metadata.',
+    );
+  }
+  const { terms } = packet.contract;
+  if (terms.pricing !== 'fixed_price' && terms.pricing !== 'cost_plus') {
+    throw new ContractCompositionError(
+      'acceptance_invalid',
+      `Unsupported accepted contract pricing mode (${String(terms.pricing)}).`,
+      { pricing: terms.pricing },
+    );
+  }
+  if (!Array.isArray(terms.costPlusLines)) {
+    throw new ContractCompositionError('acceptance_invalid', 'Accepted contract terms are missing costPlusLines.');
+  }
+  if (terms.contingencyCents !== null && !isWholeNonNegative(terms.contingencyCents)) {
+    throw new ContractCompositionError('acceptance_invalid', 'Accepted contingency amount must be whole non-negative cents or null.');
+  }
+  return packet;
+}
+
+function resolveAndVerifyProposal(
+  accepted: AcceptedContractSource,
+  packet: AcceptedContractPacket,
+  proposal: ProposalPaperDocument | null | undefined,
+  explicitAcceptedDate?: string,
+): { acceptedDate: string; proposal: ProposalPaperDocument } {
+  if (!proposal) {
+    throw new ContractCompositionError('proposal_missing', 'A verified kept accepted proposal preview is required to compose the contract.');
+  }
+  if (!isRecord(proposal) || !isRecord(proposal.layout) || !isRecord(proposal.page) || !isRecord(proposal.letterhead) || !isRecord(proposal.model)) {
+    throw new ContractCompositionError('proposal_damaged', 'Kept accepted proposal preview is malformed.');
+  }
+  if (proposal.layout.name !== proposalPaperLayout.name || proposal.layout.version !== proposalPaperLayout.version) {
+    throw new ContractCompositionError(
+      'proposal_damaged',
+      `Unsupported proposal layout (${String(proposal.layout.name)} v${String(proposal.layout.version)}). Expected ${proposalPaperLayout.name} v${proposalPaperLayout.version}.`,
+      { layout: proposal.layout },
+    );
+  }
+  if (proposal.page.size !== 'letter' || proposal.page.direction !== 'upright') {
+    throw new ContractCompositionError('proposal_damaged', 'Kept accepted proposal must be upright US Letter.');
+  }
+  if (proposal.preliminary || proposal.model.preliminary || proposal.model.footerLeft !== 'Customer packet') {
+    throw new ContractCompositionError('proposal_damaged', 'A preliminary proposal cannot be composed into a contract.');
+  }
+  if (proposal.title !== 'Proposal' || proposal.shortName !== 'Customer packet' || proposal.subject !== proposal.model.projectName) {
+    throw new ContractCompositionError('proposal_damaged', 'Kept accepted proposal document headers do not match an accepted proposal.');
+  }
+  validateLogoShape(proposal.letterhead.logo, 'proposal_damaged', 'Kept proposal');
+
+  // Verify proposal letterhead matches the acceptance's frozen business snapshot.
+  const proposalHead = normalizeLetterhead(proposal.letterhead);
+  const packetHead = normalizeLetterhead(packet.business);
+  if (canonicalJson(proposalHead) !== canonicalJson(packetHead)) {
+    throw new ContractCompositionError(
+      'proposal_mismatch',
+      'Kept accepted proposal letterhead does not match the accepted estimate snapshot.',
+    );
+  }
+
+  // Verify acceptedDate against both acceptedAt (+/- 1 day for localBusinessDate) and proposal.model.date.
+  const candidates = candidateAcceptanceDates(accepted.acceptedAt);
+  let resolvedAcceptedDate: string;
+  if (explicitAcceptedDate !== undefined) {
+    const trimmed = explicitAcceptedDate.trim();
+    if (!isValidIsoDate(trimmed) || !candidates.includes(trimmed)) {
+      throw new ContractCompositionError(
+        'acceptance_invalid',
+        `Accepted date (${explicitAcceptedDate}) must be a valid YYYY-MM-DD day matching acceptedAt (${accepted.acceptedAt}).`,
+        { acceptedDate: explicitAcceptedDate, acceptedAt: accepted.acceptedAt },
+      );
+    }
+    if (proposal.model.date !== formatMediumDate(trimmed)) {
+      throw new ContractCompositionError(
+        'proposal_mismatch',
+        `Kept proposal date (${proposal.model.date || 'missing'}) does not match accepted date (${formatMediumDate(trimmed)}).`,
+        { proposalDate: proposal.model.date, acceptedDate: trimmed },
+      );
+    }
+    resolvedAcceptedDate = trimmed;
+  } else {
+    if (!proposal.model.date?.trim()) {
+      throw new ContractCompositionError('proposal_damaged', 'Kept accepted proposal is missing its acceptance date.');
+    }
+    const matched = candidates.find((day) => formatMediumDate(day) === proposal.model.date);
+    if (!matched) {
+      throw new ContractCompositionError(
+        'proposal_mismatch',
+        `Kept proposal date (${proposal.model.date}) does not match acceptedAt (${accepted.acceptedAt}).`,
+        { proposalDate: proposal.model.date, acceptedAt: accepted.acceptedAt },
+      );
+    }
+    resolvedAcceptedDate = matched;
+  }
+
+  // Verify the proposal projectName matches the acceptance's canonical default.
+  const expectedProposalProjectName = trimAscii(packet.siteLabel) || trimAscii(packet.customerName) || 'Proposal';
+  if (proposal.model.projectName !== expectedProposalProjectName) {
+    throw new ContractCompositionError(
+      'proposal_mismatch',
+      'Kept accepted proposal project name does not match the accepted estimate.',
+      { proposalProjectName: proposal.model.projectName, expectedProjectName: expectedProposalProjectName },
+    );
+  }
+
+  // Rebuild the canonical Condensed proposal from the frozen packet and verify exact model equality.
+  let expectedProposal: ProposalPaperDocument;
+  try {
+    expectedProposal = proposalPaper({
+      packet: { ...packet, contract: null },
+      business: proposal.letterhead,
+      logo: proposal.letterhead.logo,
+      projectName: proposal.model.projectName,
+      date: resolvedAcceptedDate,
+      mode: 'accepted',
+      requireAcceptedReady: true,
+    });
+  } catch (error) {
+    throw new ContractCompositionError(
+      'acceptance_invalid',
+      error instanceof Error ? error.message : 'Accepted estimate packet failed proposal reconciliation.',
+    );
+  }
+
+  if (canonicalJson(proposal.model) !== canonicalJson(expectedProposal.model)) {
+    throw new ContractCompositionError(
+      'proposal_mismatch',
+      'Kept accepted proposal content or amounts do not match the verified accepted estimate packet.',
+      {
+        proposalTotalCents: proposal.model.total?.contractorChargeCents ?? null,
+        packetTotalCents: packet.contractorChargeCents,
+      },
+    );
+  }
+
+  return { acceptedDate: resolvedAcceptedDate, proposal };
+}
+
+function buildVerifiedPricing(packet: AcceptedContractPacket): ContractPricing {
+  const { terms } = packet.contract;
+  const totalCents = packet.contractorChargeCents!;
+  const categories = packet.categories!;
+  const packetAllowances = packet.allowances ?? [];
+
+  if (terms.pricing === 'fixed_price') {
+    if (terms.costPlusLines.length > 0) {
+      throw new ContractCompositionError(
+        'mixed_pricing_unsupported',
+        'Mixed fixed-price and Cost-Plus acceptances have no approved contract paper representation.',
+        {
+          pricing: terms.pricing,
+          costPlusLineIds: terms.costPlusLines.map((line) => line.lineId),
+        },
+      );
+    }
+
+    const itemById = new Map(categories.flatMap((category) => category.items.map((item) => [item.itemId, item] as const)));
+    const expectedAllowanceIds = new Set(
+      categories.flatMap((category) => category.items.filter((item) => item.allowance === true).map((item) => item.itemId)),
+    );
+    const seenAllowanceIds = new Set<string>();
+    let allowanceSum = 0n;
+    const allowances: ContractAllowance[] = [];
+
+    for (const allowance of packetAllowances) {
+      if (seenAllowanceIds.has(allowance.itemId)) {
+        throw new ContractCompositionError(
+          'allowance_mismatch',
+          `Duplicate frozen allowance item (${allowance.itemId}).`,
+          { itemId: allowance.itemId },
+        );
+      }
+      seenAllowanceIds.add(allowance.itemId);
+      if (allowance.incomplete || allowance.budgetCents === null || !isWholeNonNegative(allowance.budgetCents)) {
+        throw new ContractCompositionError(
+          'allowance_mismatch',
+          `Frozen allowance "${allowance.name}" is incomplete or has an invalid budget.`,
+          { itemId: allowance.itemId },
+        );
+      }
+      const item = itemById.get(allowance.itemId);
+      if (!item || item.allowance !== true || item.incomplete || item.pricedTotalCents !== allowance.budgetCents) {
+        throw new ContractCompositionError(
+          'allowance_mismatch',
+          `Frozen allowance "${allowance.name}" does not reconcile with its accepted specification item on the cost + markup + tax basis.`,
+          { itemId: allowance.itemId, allowanceBudgetCents: allowance.budgetCents, itemPricedCents: item?.pricedTotalCents ?? null },
+        );
+      }
+      allowanceSum += BigInt(allowance.budgetCents);
+      allowances.push({
+        id: allowance.itemId,
+        name: allowance.name,
+        ...(allowance.specification?.trim() ? { description: allowance.specification.trim() } : {}),
+        includedBudgetCents: allowance.budgetCents,
+        pricingBasis: 'cost_plus_markup_and_tax',
+      });
+    }
+
+    if (seenAllowanceIds.size !== expectedAllowanceIds.size) {
+      throw new ContractCompositionError(
+        'allowance_mismatch',
+        'Frozen allowance list does not match the allowance items in the accepted estimate categories.',
+      );
+    }
+    if (allowanceSum > BigInt(totalCents)) {
+      throw new ContractCompositionError(
+        'allowance_mismatch',
+        'Included allowance budgets exceed the accepted starting contract price.',
+      );
+    }
+
+    return {
+      kind: 'fixed_price',
+      fixedScopeCents: Number(BigInt(totalCents) - allowanceSum),
+      startingContractPriceCents: totalCents,
+      allowances,
+    };
+  }
+
+  // Cost-Plus pricing mode.
+  const hasCategoryAllowances = categories.some((category) => category.items.some((item) => item.allowance === true));
+  if (packetAllowances.length > 0 || hasCategoryAllowances) {
+    throw new ContractCompositionError(
+      'cost_plus_allowances_unsupported',
+      'Cost-Plus acceptances with fixed-price allowances have no approved contract paper representation.',
+    );
+  }
+  if (packet.lines.length === 0 || terms.costPlusLines.length !== packet.lines.length) {
+    throw new ContractCompositionError(
+      'cost_plus_lines_mismatch',
+      'Cost-Plus acceptance terms must list every accepted estimate line.',
+      { packetLineCount: packet.lines.length, costPlusLineCount: terms.costPlusLines.length },
+    );
+  }
+  const packetLineIds = new Set(packet.lines.map((line) => line.id));
+  const seenCostPlusIds = new Set<string>();
+  const distinctMarkups = new Set<number>();
+
+  for (const entry of terms.costPlusLines) {
+    if (!packetLineIds.has(entry.lineId) || seenCostPlusIds.has(entry.lineId)) {
+      throw new ContractCompositionError(
+        'cost_plus_lines_mismatch',
+        `Cost-Plus line "${entry.lineId}" does not match the accepted estimate lines.`,
+        { lineId: entry.lineId },
+      );
+    }
+    seenCostPlusIds.add(entry.lineId);
+    if (entry.markupBps === null) {
+      throw new ContractCompositionError(
+        'cost_plus_fee_missing',
+        `Cost-Plus line "${entry.label || entry.lineId}" is missing its recorded contractor fee.`,
+        { lineId: entry.lineId },
+      );
+    }
+    if (!isWholeNonNegative(entry.markupBps)) {
+      throw new ContractCompositionError(
+        'acceptance_invalid',
+        `Cost-Plus line "${entry.label || entry.lineId}" has an invalid markup rate.`,
+        { lineId: entry.lineId, markupBps: entry.markupBps },
+      );
+    }
+    distinctMarkups.add(entry.markupBps);
+  }
+
+  if (distinctMarkups.size !== 1) {
+    const rates = [...distinctMarkups].sort((a, b) => a - b);
+    throw new ContractCompositionError(
+      'cost_plus_fee_ambiguous',
+      'Cost-Plus acceptances with multiple distinct line markup rates have no single agreed contractor fee for the approved Cost-Plus cover.',
+      { markupBpsRates: rates },
+    );
+  }
+
+  return {
+    kind: 'cost_plus',
+    planningEstimateCents: totalCents,
+    agreedFeeBps: [...distinctMarkups][0]!,
+  };
+}
+
+function expandContractSlot(
+  paperId: 'contract.terms' | 'contract.defect_notice' | 'contract.customer_notice',
+  slot: string,
+  text: string,
+  fields: Record<string, string | undefined>,
+): string {
+  const allowed = wordingPapers[paperId].fields;
+  const problem = unknownWordingField(text, allowed, 'contract_text_invalid');
+  if (problem) {
+    throw new ContractCompositionError(
+      'wording_invalid',
+      `${paperId}.${slot} does not allow {${problem.field}}.`,
+      { paper: paperId, slot, field: problem.field },
+    );
+  }
+  if (allowed.length === 0) return text;
+  return text.replace(wordingField, (token, field: string) =>
+    Object.hasOwn(fields, field) ? fields[field] ?? token : token,
+  );
+}
+
+function expandWording(
+  wording: ContractPaperWording | null | undefined,
+  fields: Record<string, string | undefined>,
+): ContractPaperWording | undefined {
+  if (!wording) return undefined;
+  const result: ContractPaperWording = {};
+  if (wording.terms) {
+    result.terms = {
+      ...wording.terms,
+      body: expandContractSlot('contract.terms', 'body', wording.terms.body, fields),
+    };
+  } else if (wording.terms === null) {
+    result.terms = null;
+  }
+  if (wording.defectNotice) {
+    result.defectNotice = {
+      ...wording.defectNotice,
+      body: expandContractSlot('contract.defect_notice', 'body', wording.defectNotice.body, fields),
+      ...(wording.defectNotice.title !== undefined
+        ? { title: expandContractSlot('contract.defect_notice', 'title', wording.defectNotice.title, fields) }
+        : {}),
+      ...(wording.defectNotice.citation !== undefined
+        ? { citation: expandContractSlot('contract.defect_notice', 'citation', wording.defectNotice.citation, fields) }
+        : {}),
+    };
+  } else if (wording.defectNotice === null) {
+    result.defectNotice = null;
+  }
+  if (wording.customerNotice) {
+    const notice: ContractLoadedPaper = {
+      ...wording.customerNotice,
+      body: expandContractSlot('contract.customer_notice', 'body', wording.customerNotice.body, fields),
+      ...(wording.customerNotice.title !== undefined
+        ? { title: expandContractSlot('contract.customer_notice', 'title', wording.customerNotice.title, fields) }
+        : {}),
+      ...(wording.customerNotice.citation !== undefined
+        ? { citation: expandContractSlot('contract.customer_notice', 'citation', wording.customerNotice.citation, fields) }
+        : {}),
+      ...(wording.customerNotice.note !== undefined
+        ? { note: expandContractSlot('contract.customer_notice', 'note', wording.customerNotice.note, fields) }
+        : {}),
+    };
+    result.customerNotice = notice;
+  } else if (wording.customerNotice === null) {
+    result.customerNotice = null;
+  }
+  return result;
+}
+
+function prepareContractInput(input: ContractPacketInput): {
+  packet: AcceptedContractPacket;
+  proposal: ProposalPaperDocument;
+  acceptedDate: string;
+  pricing: ContractPricing;
+  contractInput: ContractPaperInput;
+} {
+  const packet = verifyAcceptedSource(input.accepted);
+  const { acceptedDate, proposal } = resolveAndVerifyProposal(input.accepted, packet, input.proposal, input.acceptedDate);
+  const pricing = buildVerifiedPricing(packet);
+
+  validateLogoShape(input.logo, 'acceptance_invalid', 'Contract');
+  const frozenLogo = proposal.letterhead.logo;
+  if (frozenLogo && input.logo && !sameLogo(frozenLogo, input.logo)) {
+    throw new ContractCompositionError(
+      'logo_conflict',
+      'Contract logo cannot differ from the frozen accepted proposal logo.',
+    );
+  }
+  const resolvedLogo = frozenLogo ? normalizeLogo(frozenLogo) : input.logo ? normalizeLogo(input.logo) : undefined;
+
+  const proposalHead = normalizeLetterhead(proposal.letterhead);
+  const hasFrozenHead = Object.values(proposalHead).some((value) => value.trim().length > 0);
+  const setupHead = normalizeLetterhead(input.business ? {
+    name: input.business.name ?? '',
+    address: input.business.address ?? '',
+    phone: input.business.phone ?? '',
+    email: input.business.email ?? '',
+    website: input.business.website ?? '',
+  } : null);
+  const letterhead = hasFrozenHead ? proposalHead : setupHead;
+
+  const bondCents = input.business?.contractorBondOrDepositCents ?? null;
+  if (bondCents !== null && !isWholeNonNegative(bondCents)) {
+    throw new ContractCompositionError('acceptance_invalid', 'Contractor bond or deposit amount must be whole non-negative cents.');
+  }
+
+  const business: Business = {
+    name: letterhead.name,
+    address: letterhead.address,
+    phone: letterhead.phone,
+    email: letterhead.email,
+    website: letterhead.website,
+    signerName: packet.contract.signerName.trim() || input.business?.signerName?.trim() || '',
+    signerTitle: packet.contract.signerTitle.trim() || input.business?.signerTitle?.trim() || '',
+    contractorRegistrationNumber: input.business?.contractorRegistrationNumber ?? null,
+    contractorRegistrationExpirationDate: input.business?.contractorRegistrationExpirationDate ?? null,
+    contractorBondOrDepositCents: bondCents,
+  };
+
+  const contingencyCents = packet.contract.terms.contingencyCents;
+  const wordingFields: Record<string, string | undefined> = {
+    business: business.name.trim() || undefined,
+    customer: packet.customerName.trim() || undefined,
+    jobSite: packet.siteLabel.trim() || undefined,
+    contractAmount: formatMoney(packet.contractorChargeCents!),
+    contingency: contingencyCents === null ? 'Not funded' : formatMoney(contingencyCents),
+    estimateRevision: String(packet.revision),
+    acceptedDate,
+  };
+  const wording = expandWording(input.wording, wordingFields);
+
+  const projectName = input.projectName?.trim() || packet.siteLabel.trim();
+
+  const contractInput: ContractPaperInput = {
+    business,
+    ...(resolvedLogo ? { logo: resolvedLogo } : {}),
+    project: {
+      jobId: packet.jobId,
+      projectName,
+      owners: packet.customerName,
+      ...(input.additionalOwnerName !== undefined ? { additionalOwnerName: input.additionalOwnerName } : {}),
+      ...(input.includeAdditionalOwner !== undefined ? { includeAdditionalOwner: input.includeAdditionalOwner } : {}),
+      siteLabel: packet.siteLabel,
+      ...(packet.overview !== undefined ? { overview: packet.overview } : {}),
+      acceptedDate,
+    },
+    pricing,
+    ...(wording ? { wording } : {}),
+    attachedProposal: { kind: 'external' },
+    ...(input.customerNoticeReceiptStatement !== undefined
+      ? { customerNoticeReceiptStatement: input.customerNoticeReceiptStatement }
+      : {}),
+    mode: 'accepted',
+    requireCustomerReady: false,
+  };
+
+  return { packet, proposal, acceptedDate, pricing, contractInput };
+}
+
+/** Validate acceptance, proposal association, and pricing facts, then return contract readiness without throwing on missing setup. */
+export function contractPacketReadiness(input: ContractPacketInput): ContractPaperReadiness {
+  const { contractInput } = prepareContractInput(input);
+  return contractPaperReadiness(contractInput);
+}
+
+/**
+ * Compose a kept-contract document from a verified frozen estimate acceptance and its verified kept Condensed
+ * proposal preview. Preserves the proposal untouched while binding fixed-price or Cost-Plus agreement pages ahead of it.
+ */
+export function composeContractPacket(input: ContractPacketInput): ContractPacketDocument {
+  const { packet, proposal, acceptedDate, pricing, contractInput } = prepareContractInput(input);
+  const readiness = contractPaperReadiness(contractInput);
+  if (input.requireCustomerReady && !readiness.customerReady) {
+    throw new ContractCompositionError(
+      'contract_not_ready',
+      `Contract paper is not customer-ready: ${readiness.issues.join(' ')}`,
+      { issues: readiness.issues, sample: readiness.sample },
+    );
+  }
+
+  const contract = contractPaper(contractInput);
+  const frozenProposal = structuredClone(proposal);
+  const mark = contract.mark === 'DRAFT' || contract.mark === 'SAMPLE' ? contract.mark : undefined;
+
+  return {
+    layout: contractPacketLayout,
+    page: { size: 'letter', direction: 'upright' },
+    letterhead: structuredClone(contract.letterhead),
+    title: contract.title,
+    subject: contract.subject,
+    shortName: contract.shortName,
+    ...(mark ? { mark } : {}),
+    readiness,
+    acceptance: {
+      jobId: packet.jobId,
+      estimateRevision: input.accepted.estimateRevision,
+      acceptedAt: input.accepted.acceptedAt,
+      acceptedDate,
+      packetDigest: packet.digest,
+      pricingKind: pricing.kind,
+    },
+    contract,
+    proposal: frozenProposal,
+  };
+}
+
+function validateContractText(paper: PaperDescription, textMode?: PaperTextMode) {
+  const tools = paperTextHelpers(textMode);
+  const checkSerif = (value: string, field: string) => {
+    checkPaperWrapWhitespace(value, field);
+    for (const segment of value.split(/\r?\n|[ \t]+/)) {
+      if (segment) measureWinAnsiText(segment, 10, 'plain', field);
+    }
+  };
+
+  tools.checkRaw(paper.letterhead.name, 'letterhead name');
+  tools.checkRaw(paper.letterhead.address, 'letterhead address');
+  tools.checkRaw(paper.letterhead.phone, 'letterhead phone');
+  tools.checkRaw(paper.letterhead.email, 'letterhead email');
+  tools.checkRaw(paper.letterhead.website ?? '', 'letterhead website');
+
+  for (const section of paper.sections ?? []) {
+    if (section.kind !== 'flow') continue;
+    checkSerif(section.header.title, 'section title');
+    if (section.continuationTitle) checkSerif(section.continuationTitle, 'section continuation title');
+    if (section.header.label) tools.checkRaw(section.header.label, 'section header label');
+    if (section.header.detail?.text) tools.checkRaw(section.header.detail.text, 'section subtitle');
+    tools.checkRaw(section.sectionLabel, 'section label');
+    tools.checkRaw(section.footer.left, 'footer');
+    for (const block of section.blocks) {
+      switch (block.kind) {
+        case 'banner':
+          tools.checkRaw(block.heading, 'readiness banner heading');
+          for (const item of block.items) tools.checkRaw(item, 'readiness banner item');
+          break;
+        case 'facts':
+          for (const row of block.rows) {
+            tools.checkRaw(row.label, 'fact label');
+            if (row.value) tools.checkRaw(row.value, 'fact value');
+          }
+          break;
+        case 'divider':
+          break;
+        case 'subheading':
+          checkSerif(block.text, 'section subheading');
+          break;
+        case 'copy':
+          tools.checkRaw(block.text, 'contract copy');
+          break;
+        case 'amount-rows':
+          for (const row of block.rows) {
+            tools.checkRaw(row.label, 'amount row label');
+            tools.checkRaw(row.amount, 'amount row value');
+            if (row.description) tools.checkRaw(row.description, 'amount row description');
+          }
+          break;
+        case 'signatures':
+          if (block.heading) checkSerif(block.heading, 'signatures heading');
+          if (block.notice) tools.checkRaw(block.notice, 'signatures notice');
+          if (block.leadIn) tools.checkRaw(block.leadIn, 'signatures lead-in');
+          for (const line of block.lines) {
+            tools.checkRaw(line.label, 'signature label');
+            if (line.caption) tools.checkRaw(line.caption, 'signature caption');
+            if (line.dateLabel) tools.checkRaw(line.dateLabel, 'signature date label');
+          }
+          break;
+      }
+    }
+  }
+}
+
+const flowSpan = 612 - 54 * 2;
+const footerTagMaxWidth = flowSpan * 0.44;
+const proposalFooterPattern = /^Page (\d+) of (\d+)$/;
+const contractFooterPattern = /^(.+) \/ (\d+) of (\d+)$/;
+
+/**
+ * Lay out a composed contract packet into fixed US Letter vector pages (`PaperCommand[][]`) suitable for both
+ * `renderPaperFrame` and `FramedPaperPreview`. Appended proposal pages preserve every line, wrap, amount, and page
+ * break of the standalone Condensed proposal with only continuous renumbering (and non-ready watermark when applicable).
+ */
+export function frameContractPacket(
+  paper: ContractPacketDocument,
+  textMode?: PaperTextMode,
+): {
+  width: number;
+  height: number;
+  pages: PaperCommand[][];
+} {
+  if (
+    !isRecord(paper)
+    || paper.layout?.name !== contractPacketLayout.name
+    || paper.layout?.version !== contractPacketLayout.version
+    || paper.page?.size !== 'letter'
+    || paper.page?.direction !== 'upright'
+  ) {
+    throw new ContractCompositionError('composed_document_invalid', 'Composed contract packet header is invalid.');
+  }
+  if (
+    !isRecord(paper.contract)
+    || paper.contract.layout?.name !== contractPaperLayout.name
+    || paper.contract.layout?.version !== contractPaperLayout.version
+    || paper.contract.pageNumbers !== 'continuous'
+    || !Array.isArray(paper.contract.sections)
+    || paper.contract.sections.length !== 4
+    || !paper.contract.sections.every((section) => section.kind === 'flow')
+  ) {
+    throw new ContractCompositionError('composed_document_invalid', 'Composed contract sections are invalid or incomplete.');
+  }
+  if (
+    !isRecord(paper.proposal)
+    || paper.proposal.layout?.name !== proposalPaperLayout.name
+    || paper.proposal.layout?.version !== proposalPaperLayout.version
+    || paper.proposal.page?.size !== 'letter'
+    || paper.proposal.page?.direction !== 'upright'
+    || paper.proposal.preliminary
+    || paper.proposal.model?.preliminary
+  ) {
+    throw new ContractCompositionError('composed_document_invalid', 'Composed contract attached proposal is invalid.');
+  }
+  if (
+    paper.proposal.letterhead.logo
+    && (!paper.letterhead.logo || !sameLogo(paper.proposal.letterhead.logo, paper.letterhead.logo))
+  ) {
+    throw new ContractCompositionError('logo_conflict', 'Composed contract letterhead logo does not match the attached proposal logo.');
+  }
+
+  // Validate contract raw text before flow wrapping so unsupported whitespace or scalars fail loudly before font loads.
+  validateContractText(paper.contract, textMode);
+
+  const contractFramed = framePaper(paper.contract);
+  const proposalFramed = frameProposalPaper(paper.proposal, textMode);
+  if (contractFramed.width !== 612 || contractFramed.height !== 792 || proposalFramed.width !== 612 || proposalFramed.height !== 792) {
+    throw new ContractCompositionError('composed_document_invalid', 'Composed contract and proposal pages must both be US Letter.');
+  }
+
+  const tools = paperTextHelpers(textMode);
+  const contractCount = contractFramed.pages.length;
+  const proposalCount = proposalFramed.pages.length;
+  const totalPages = contractCount + proposalCount;
+
+  // Renumber contract pages continuously across the combined packet (1..C of C+P).
+  const contractPages: PaperCommand[][] = contractFramed.pages.map((page, index) => {
+    const commands = page.map((command) => ({ ...command }));
+    const last = commands.at(-1);
+    if (!last || last.kind !== 'text' || !last.right || last.ink !== 'muted') {
+      throw new ContractCompositionError('composed_document_invalid', `Contract page ${index + 1} is missing its continuous page footer.`);
+    }
+    const match = contractFooterPattern.exec(last.value);
+    if (!match || Number(match[2]) !== index + 1 || Number(match[3]) !== contractCount) {
+      throw new ContractCompositionError('composed_document_invalid', `Contract page ${index + 1} footer (${last.value}) could not be renumbered.`);
+    }
+    const nextTag = `${match[1]!} / ${index + 1} of ${totalPages}`;
+    const nextSize = tools.fit(nextTag, footerTagMaxWidth, 8.5, 'plain', 'footer page number');
+    const { runs: _runs, ...rest } = last;
+    commands[commands.length - 1] = { ...rest, value: nextTag, size: nextSize };
+    return commands;
+  });
+
+  // Validate and attach exact Latin/Han fallback runs on contract pages when textMode is enabled.
+  tools.position(contractPages);
+
+  // Append proposal pages with exact original content, wrapping, and breaks; update only continuous page numbering
+  // (and prepend DRAFT/SAMPLE watermark when the contract packet itself is not customer-ready).
+  const mark = paper.mark;
+  const markCommand: PaperCommand | null = mark
+    ? (() => {
+        const markWidth = measureWinAnsiText(mark, 110, 'bold');
+        return {
+          kind: 'text',
+          value: mark,
+          x: (612 - markWidth * 0.866) / 2,
+          y: (792 + markWidth * 0.5) / 2,
+          size: 110,
+          face: 'bold',
+          ink: 'mark',
+          right: false,
+          angle: 30,
+        };
+      })()
+    : null;
+
+  const proposalPages: PaperCommand[][] = proposalFramed.pages.map((page, index) => {
+    const commands = page.map((command) => ({ ...command }));
+    const last = commands.at(-1);
+    if (!last || last.kind !== 'text' || !last.right || last.ink !== 'muted') {
+      throw new ContractCompositionError('composed_document_invalid', `Appended proposal page ${index + 1} is missing its page footer.`);
+    }
+    const match = proposalFooterPattern.exec(last.value);
+    if (!match || Number(match[1]) !== index + 1 || Number(match[2]) !== proposalCount) {
+      throw new ContractCompositionError('composed_document_invalid', `Appended proposal page ${index + 1} footer (${last.value}) could not be renumbered.`);
+    }
+    const nextTag = `Accepted proposal / ${contractCount + index + 1} of ${totalPages}`;
+    const { runs: _runs, ...rest } = last;
+    const updatedFooter: Extract<PaperCommand, { kind: 'text' }> = {
+      ...rest,
+      value: nextTag,
+    };
+    if (textMode) {
+      const runs = positionPaperText({ ...updatedFooter, face: 'plain' });
+      if (runs) updatedFooter.runs = runs;
+    }
+    commands[commands.length - 1] = updatedFooter;
+    if (markCommand) commands.unshift({ ...markCommand });
+    return commands;
+  });
+
+  return {
+    width: 612,
+    height: 792,
+    pages: [...contractPages, ...proposalPages],
+  };
+}
+
+/** Render the composed contract packet PDF through the shared renderPaperFrame / pdfWriter kit. */
+export function renderContractPacket(
+  Engine: typeof jsPDF,
+  paper: ContractPacketDocument,
+  identity: PaperIdentity,
+  font: Uint8Array,
+  options?: {
+    textMode?: PaperTextMode;
+    readFallbackFont?: (font: PaperFallbackFont) => Uint8Array;
+  },
+): Uint8Array {
+  const framed = frameContractPacket(paper, options?.textMode);
+  const neededFaces = paperFallbackFaces(framed.pages);
+  if (neededFaces.length > 0 && !options?.readFallbackFont) {
+    throw new Error(
+      `The contract packet requires fallback font(s) (${neededFaces.join(', ')}) for non-WinAnsi text; pass readFallbackFont.`,
+    );
+  }
+  return renderPaperFrame(Engine, framed, identity, font, paper.letterhead.logo, options?.readFallbackFont);
+}
+
+/** Deterministic PDF identity derived from the immutable composed contract packet content. */
+export function contractPacketIdentity(paper: ContractPacketDocument): PaperIdentity {
+  return {
+    creationDate: '2000-01-01T00:00:00Z',
+    id: sha256Hex(JSON.stringify(paper)).slice(0, 32).toUpperCase(),
+  };
+}
+
+export function contractPacketFileName(jobId: string): string {
+  return contractPaperFileName(jobId);
+}

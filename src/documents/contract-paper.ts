@@ -50,6 +50,10 @@ export type ContractPaperWording = {
   customerNotice?: ContractLoadedPaper | null;
 };
 
+export type ContractAttachedProposal =
+  | Pick<PaperDescription, 'sections' | 'title' | 'shortName'>
+  | { readonly kind: 'external' };
+
 export type ContractPaperInput = {
   business: Business;
   logo?: PaperLogo;
@@ -68,8 +72,8 @@ export type ContractPaperInput = {
   };
   pricing: ContractPricing;
   wording?: ContractPaperWording;
-  /** Supplied immutable proposal PaperDescription (or sections slice) appended behind the notices without mutation. */
-  attachedProposal?: Pick<PaperDescription, 'sections' | 'title' | 'shortName'> | null;
+  /** Supplied immutable proposal PaperDescription (or sections slice), or `{ kind: 'external' }` when composed externally. */
+  attachedProposal?: ContractAttachedProposal | null;
   /** Optional custom receipt line for the Notice to Customer. */
   customerNoticeReceiptStatement?: string;
   mode?: 'accepted' | 'draft';
@@ -154,6 +158,17 @@ function reconcilePricing(pricing: ContractPricing): { allowanceTotalCents: numb
   return { allowanceTotalCents };
 }
 
+function attachedProposalSections(attached: ContractAttachedProposal | null | undefined): readonly PaperSection[] {
+  if (!attached || 'kind' in attached) return [];
+  return attached.sections ?? [];
+}
+
+function hasAttachedProposalInput(attached: ContractAttachedProposal | null | undefined): boolean {
+  if (!attached) return false;
+  if ('kind' in attached) return attached.kind === 'external';
+  return Boolean(attached.sections?.length);
+}
+
 export function contractPaperReadiness(input: ContractPaperInput): ContractPaperReadiness {
   const issues: string[] = [];
   const acceptedDate = input.project.acceptedDate?.trim() ?? '';
@@ -198,7 +213,7 @@ export function contractPaperReadiness(input: ContractPaperInput): ContractPaper
     issues.push('Bond or deposit amount is missing in Settings.');
   }
 
-  if (!input.attachedProposal?.sections?.length) {
+  if (!hasAttachedProposalInput(input.attachedProposal)) {
     issues.push('Accepted proposal is not attached.');
   }
 
@@ -226,8 +241,8 @@ export function contractPaper(input: ContractPaperInput): PaperDescription {
   const siteLabel = project.siteLabel.trim();
   const overview = project.overview?.trim();
   const acceptedDate = formatIsoDate(project.acceptedDate);
-  const attachedSections = input.attachedProposal?.sections ?? [];
-  const hasAttachedProposal = attachedSections.length > 0;
+  const attachedSections = attachedProposalSections(input.attachedProposal);
+  const hasAttachedProposal = hasAttachedProposalInput(input.attachedProposal);
   const includeAdditionalOwner = project.includeAdditionalOwner ?? true;
   const additionalOwnerName = project.additionalOwnerName?.trim() ?? '';
 
