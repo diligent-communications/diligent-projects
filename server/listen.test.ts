@@ -248,6 +248,37 @@ const preload = `data:text/javascript,${encodeURIComponent(`
     };
     syncBuiltinESMExports();
   }
+  // Wording save stage maintenance: hold wording stages like a Windows handle would while held-wording-test exists.
+  if (process.env.PROJECTS_TEST_WORDING_STAGE_HOLD) {
+    const unlinkWording = fs.unlinkSync;
+    const wordingStage = /^wording[.]json[.][0-9a-f-]{36}[.]tmp$/;
+    fs.unlinkSync = (target) => {
+      if (wordingStage.test(basename(String(target))) && fs.existsSync('held-wording-test')) {
+        throw Object.assign(new Error('synthetic wording stage still open'), { code: 'EBUSY' });
+      }
+      return unlinkWording(target);
+    };
+    syncBuiltinESMExports();
+  }
+  // Native wording hold: at the first wording.json replacement, tell the test which stage is about to be renamed and wait
+  // until it has opened that stage with a real Windows handle (wording-hold-ready).
+  if (process.env.PROJECTS_TEST_WORDING_NATIVE_HOLD) {
+    const renameWording = fs.renameSync;
+    let announced = false;
+    fs.renameSync = (from, to) => {
+      if (!announced && basename(String(to)) === 'wording.json') {
+        announced = true;
+        process.send({ kind: 'wordingStaging', path: String(from) });
+        const sleeper = new Int32Array(new SharedArrayBuffer(4));
+        for (let waited = 0; !fs.existsSync('wording-hold-ready'); waited += 10) {
+          if (waited > 20000) throw new Error('the test did not hold the wording stage');
+          wait(sleeper, 0, 0, 10);
+        }
+      }
+      return renameWording(from, to);
+    };
+    syncBuiltinESMExports();
+  }
   if (process.env.PROJECTS_TEST_PUBLISH_PAUSE) {
     const rename = fs.renameSync;
     let paused = false;
@@ -1606,6 +1637,139 @@ test('native Windows: a Billing stage held through every rename answers 423, sur
     assert.ok(replay.ok && (replay.result as { replayed: boolean }).replayed, JSON.stringify(replay));
     const receipts = Object.keys((JSON.parse(readFileSync(f.billingPath, 'utf8')) as { requests: Record<string, unknown> }).requests);
     assert.equal(receipts.filter((id) => id === 'native-held-customer').length, 1, 'one receipt');
+  } finally {
+    await unlock();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Document wording save stages: the same custody as Jobs, Draws and Billing saves, for wording.json.
+
+const wordingStageName = /^wording\.json\.[0-9a-f-]{36}\.tmp$/;
+const wordingSwitch = (requestId: string, baseRevision: number) => ({ requestId, baseRevision, waiverOnEveryDraw: true });
+const wordingRecords = (directory: string) => readdirSync(directory).filter((name) => name.startsWith('.staging-wording+'));
+
+/** An app-owned wording stage left by a refused save whose stage Windows would not release, plus earlier temps. */
+function wordingLeftovers(f: ReturnType<typeof fixture>) {
+  const wordingPath = join(f.jobs.directory, 'wording.json');
+  assert.ok(runOperation(f.jobs, 'documents.wording_status', {}, actor).ok, 'the first read writes wording.json');
+  const rename = fs.renameSync;
+  const unlink = fs.unlinkSync;
+  fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+    if (basename(String(to)) === 'wording.json') throw Object.assign(new Error('synthetic EBUSY replacing wording.json'), { code: 'EBUSY' });
+    return rename(from, to);
+  }) as typeof fs.renameSync;
+  fs.unlinkSync = ((path: fs.PathLike) => {
+    if (wordingStageName.test(basename(String(path)))) throw Object.assign(new Error('synthetic EBUSY removing'), { code: 'EBUSY' });
+    return unlink(path);
+  }) as typeof fs.unlinkSync;
+  syncBuiltinESMExports();
+  try {
+    const refused = runOperation(f.jobs, 'documents.update_settings', wordingSwitch('held-switch', 1), actor);
+    assert.ok(!refused.ok && refused.error.code === 'wording_save_busy', JSON.stringify(refused));
+  } finally {
+    fs.renameSync = rename;
+    fs.unlinkSync = unlink;
+    syncBuiltinESMExports();
+  }
+  const owned = join(f.jobs.directory, readdirSync(f.jobs.directory).find((name) => wordingStageName.test(name))!);
+  const legacy = join(f.jobs.directory, 'wording.json.tmp');
+  writeFileSync(legacy, readFileSync(wordingPath));
+  const unowned = join(f.jobs.directory, 'wording.json.0f1e2d3c-4b5a-4968-8776-5a4b3c2d1e0f.tmp');
+  writeFileSync(unowned, readFileSync(wordingPath));
+  return { owned, legacy, unowned, wordingPath, records: () => wordingRecords(f.jobs.directory) };
+}
+
+test('the winning startup reclaims an app-owned wording stage and keeps earlier and unowned temp files', { timeout: 15000 }, async (t) => {
+  const f = fixture(t);
+  const left = wordingLeftovers(f);
+  const wording = readFileSync(left.wordingPath);
+  const legacy = readFileSync(left.legacy);
+  const api = f.start();
+  await api.next('bound');
+  assert.match(await api.ready, /local api pid/);
+  assert.equal(existsSync(left.owned), false, 'startup verified the record and removed the stage');
+  assert.deepEqual(left.records(), []);
+  assert.deepEqual(readFileSync(left.legacy), legacy);
+  assert.deepEqual(readFileSync(left.unowned), legacy);
+  assert.deepEqual(readFileSync(left.wordingPath), wording, 'wording.json is untouched');
+  assert.doesNotMatch(api.stderr(), /wording save stages kept/);
+});
+
+test('an idle listener reclaims a held wording stage once released, and a launch that lost the bind removes nothing', { timeout: 20000 }, async (t) => {
+  const f = fixture(t);
+  const left = wordingLeftovers(f);
+  writeFileSync(join(f.directory, 'held-wording-test'), '');
+  const winner = f.start(0, '', { PROJECTS_TEST_WORDING_STAGE_HOLD: '1', PROJECTS_TEST_IDLE_MS: '50' });
+  const port = await winner.next('bound');
+  assert.match(await winner.ready, /local api pid/);
+  assert.match(winner.stderr(), /wording save stages kept for a later attempt: 1/);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.ok(existsSync(left.owned));
+  const duplicate = await f.start(port).exited;
+  assert.equal(duplicate.code, 1);
+  assert.match(duplicate.stderr, /EADDRINUSE/);
+  assert.doesNotMatch(duplicate.stdout + duplicate.stderr, /local api pid|stages kept/);
+  assert.ok(existsSync(left.owned), 'the launch that lost the bind did no maintenance');
+  rmSync(join(f.directory, 'held-wording-test'));
+  await eventually(() => !existsSync(left.owned) && left.records().length === 0, 'idle wording stage recovery');
+  assert.ok(existsSync(left.legacy));
+  assert.ok(existsSync(left.unowned));
+});
+
+test('native Windows: a wording stage held through every rename answers 423, survives a restart, a retry saves once, and it is reclaimed after release', {
+  timeout: 60000, skip: process.platform !== 'win32' && 'needs native Windows file sharing',
+}, async (t) => {
+  const f = fixture(t);
+  const wordingPath = join(f.jobs.directory, 'wording.json');
+  assert.ok(runOperation(f.jobs, 'documents.wording_status', {}, actor).ok, 'the first read writes wording.json');
+  const previous = readFileSync(wordingPath);
+  const request = wordingSwitch('native-held-switch', 1);
+
+  const first = f.start(0, '', { PROJECTS_TEST_WORDING_NATIVE_HOLD: '1' });
+  const firstPort = await first.next('bound');
+  assert.match(await first.ready, /local api pid/);
+  const pending = call(t, firstPort, 'documents.update_settings', request).answer;
+  const stage = (await first.message('wordingStaging')).path!;
+  assert.match(basename(stage), wordingStageName, 'the actual source of the first rename onto wording.json');
+  const hold = await holdNatively(t, stage, 'Read');
+  let released = false;
+  const unlock = async () => {
+    if (!released) {
+      released = true;
+      await hold();
+    }
+  };
+  try {
+    writeFileSync(join(f.directory, 'wording-hold-ready'), '');
+    const held = await pending;
+    assert.ok(!held.ok, JSON.stringify(held));
+    assert.equal(held.error.code, 'wording_save_busy');
+    assert.equal(JSON.stringify(held).includes(f.directory), false);
+    assert.deepEqual(readFileSync(wordingPath), previous, 'the previous wording.json is unchanged');
+    assert.ok(existsSync(stage), 'the held stage stays');
+    assert.equal(wordingRecords(f.jobs.directory).length, 1, 'with its record');
+    first.stop();
+    await first.exited;
+
+    const second = f.start(0, '', { PROJECTS_TEST_IDLE_MS: '100' });
+    const port = await second.next('bound');
+    assert.match(await second.ready, /local api pid/);
+    assert.match(second.stderr(), /wording save stages kept for a later attempt: 1/);
+    const saved = await call(t, port, 'documents.update_settings', request).answer;
+    assert.ok(saved.ok, JSON.stringify(saved));
+    assert.deepEqual([(saved.result as { revision: number }).revision, (saved.result as { replayed: boolean }).replayed], [2, false]);
+    const committed = readFileSync(wordingPath);
+    assert.ok(existsSync(stage), 'still held, still kept');
+
+    await unlock();
+    await eventually(() => !existsSync(stage) && wordingRecords(f.jobs.directory).length === 0,
+      'idle wording stage recovery after the handle closed', 15000);
+    assert.deepEqual(readFileSync(wordingPath), committed, 'the committed wording is preserved');
+    const replay = await call(t, port, 'documents.update_settings', request).answer;
+    assert.ok(replay.ok && (replay.result as { replayed: boolean }).replayed, JSON.stringify(replay));
+    const receipts = Object.keys((JSON.parse(readFileSync(wordingPath, 'utf8')) as { requests: Record<string, unknown> }).requests);
+    assert.deepEqual(receipts, ['native-held-switch'], 'one receipt');
   } finally {
     await unlock();
   }

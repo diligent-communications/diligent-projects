@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { defaultContract } from '../src/billing/contract-wording.ts';
 import { defaultWaivers } from '../src/billing/waiver.ts';
@@ -16,9 +16,23 @@ const at = '2026-12-02T12:00:00Z';
 const requestId = 'synthetic-settings-edit';
 const wording = 'Synthetic contract wording for store verification.';
 
+/** Theme still stages at the fixed `theme.json.tmp`. */
+const fixedStage = {
+  isStage: (path: string, stage: string) => stage === `${path}.tmp`,
+  left: (path: string) => (fs.existsSync(`${path}.tmp`) ? [`${path}.tmp`] : []),
+};
+/** Each Wording save stages under its own name `wording.json.<uuid>.tmp`, owned by a `.staging-wording+<uuid>` record. */
+const wordingStagePattern = /^wording\.json\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
+const ownedStage = {
+  isStage: (path: string, stage: string) => dirname(stage) === dirname(path) && wordingStagePattern.test(basename(stage)),
+  left: (path: string) => fs.readdirSync(dirname(path)).filter((name) => wordingStagePattern.test(name) || name.startsWith('.staging-wording+')),
+};
+
 const settings = [
   {
-    name: 'Theme', file: 'theme.json',
+    name: 'Theme', file: 'theme.json', stage: fixedStage,
+    /** The fixed temp file stays after a refused save, for the next save to reuse. */
+    keptAfterRefusal: 1,
     /** Theme answers an exhausted sharing error as its retryable refusal, keeping the exact error as the cause. */
     exhausted: (error: unknown, busy: Error) => error instanceof OperationFailure && error.code === 'theme_save_busy' && error.cause === busy,
     seed(directory: string) {
@@ -30,7 +44,9 @@ const settings = [
     },
   },
   {
-    name: 'Wording', file: 'wording.json',
+    name: 'Wording', file: 'wording.json', stage: ownedStage,
+    /** The refused save removed its own stage and record at once, since nothing still held it. */
+    keptAfterRefusal: 0,
     /** Wording answers an exhausted sharing error as its retryable refusal, keeping the exact error as the cause. */
     exhausted: (error: unknown, busy: Error) => error instanceof OperationFailure && error.code === 'wording_save_busy' && error.cause === busy,
     seed(directory: string) {
@@ -54,12 +70,12 @@ function scratchDirectory(t: TestContext) {
   return directory;
 }
 
-function observeRenames(t: TestContext, path: string, before: () => void) {
+function observeRenames(t: TestContext, path: string, before: (stage: string) => void, stageOf = fixedStage) {
   const rename = fs.renameSync;
   const stub = t.mock.method(fs, 'renameSync', (stage: fs.PathLike, destination: fs.PathLike) => {
-    assert.equal(stage, `${path}.tmp`);
+    assert.ok(stageOf.isStage(path, String(stage)), `${String(stage)} is this save's stage`);
     assert.equal(destination, path);
-    before();
+    before(String(stage));
     rename(stage, destination);
   });
   syncBuiltinESMExports();
@@ -72,7 +88,7 @@ function observeRenames(t: TestContext, path: string, before: () => void) {
 
 type SettingsHistory = { revision: number; history: { revision: number; requestId: string }[]; requests: Record<string, unknown> };
 
-for (const { name, file, seed, exhausted } of settings) {
+for (const { name, file, seed, exhausted, stage: stageOf, keptAfterRefusal } of settings) {
   test(`${name} retries the three lock errors, saves one revision, and replays the same result`, (t) => {
     const directory = scratchDirectory(t);
     const path = join(directory, file);
@@ -81,21 +97,21 @@ for (const { name, file, seed, exhausted } of settings) {
     const previous = JSON.parse(original.toString('utf8')) as SettingsHistory;
     const errors = ['EPERM', 'EBUSY', 'EACCES'];
     let staged: Buffer | undefined;
-    const attempts = observeRenames(t, path, () => {
+    const attempts = observeRenames(t, path, (stage) => {
       assert.deepEqual(fs.readFileSync(path), original);
-      const bytes = fs.readFileSync(`${path}.tmp`);
+      const bytes = fs.readFileSync(stage);
       staged ??= bytes;
       assert.deepEqual(bytes, staged);
       const code = errors.shift();
       if (code) throw Object.assign(new Error('rename locked'), { code });
-    });
+    }, stageOf);
 
     const saved = publish();
     assert.equal(saved.revision, previous.revision + 1);
     assert.equal(saved.replayed, false);
     assert.equal(attempts.callCount(), 4);
     assert.deepEqual(fs.readFileSync(path), staged);
-    assert.equal(fs.existsSync(`${path}.tmp`), false);
+    assert.deepEqual(stageOf.left(path), []);
     const committed = JSON.parse(fs.readFileSync(path, 'utf8')) as SettingsHistory;
     assert.deepEqual(committed.history.slice(0, -1), previous.history);
     assert.equal(committed.history.at(-1)?.requestId, requestId);
@@ -114,17 +130,17 @@ for (const { name, file, seed, exhausted } of settings) {
     let locked = true;
     const attempts = observeRenames(t, path, () => {
       if (locked) throw busy;
-    });
+    }, stageOf);
     assert.throws(publish, (error) => exhausted(error, busy));
     assert.equal(attempts.callCount(), 5);
     assert.deepEqual(fs.readFileSync(path), original);
-    assert.ok(fs.existsSync(`${path}.tmp`));
+    assert.equal(stageOf.left(path).length, keptAfterRefusal);
 
     locked = false;
     const saved = publish();
     assert.equal(saved.revision, previous.revision + 1);
     assert.equal(saved.replayed, false);
-    assert.equal(fs.existsSync(`${path}.tmp`), false);
+    assert.deepEqual(stageOf.left(path), []);
     assert.deepEqual(publish(), { ...saved, replayed: true });
     assert.equal(attempts.callCount(), 6);
   });
@@ -135,7 +151,7 @@ for (const { name, file, seed, exhausted } of settings) {
     const publish = seed(directory);
     const original = fs.readFileSync(path);
     const error = Object.assign(new Error('rename failed for another reason'), { code: 'EIO' });
-    const attempts = observeRenames(t, path, () => { throw error; });
+    const attempts = observeRenames(t, path, () => { throw error; }, stageOf);
     assert.throws(publish, (caught) => caught === error);
     assert.equal(attempts.callCount(), 1);
     assert.deepEqual(fs.readFileSync(path), original);
@@ -158,7 +174,7 @@ test('the first Wording read retries publishing its legacy import and leaves Bil
       locked = false;
       throw Object.assign(new Error('legacy import stage locked'), { code: 'EACCES' });
     }
-  });
+  }, ownedStage);
   const imported = createBillingStore(directory).wording.read(at);
   assert.equal(imported.revision, 1);
   assert.equal(imported.papers['contract.terms']?.slots.body, wording);
