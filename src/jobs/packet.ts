@@ -33,7 +33,20 @@ type PacketScopePrice = {
 };
 
 type PacketCategory = EstimateCategory & PacketScopePrice & {
-  items: (Pick<EstimateItem, 'itemId' | 'code' | 'name'> & PacketScopePrice & { specification?: string })[];
+  items: (Pick<EstimateItem, 'itemId' | 'code' | 'name'> & PacketScopePrice & { specification?: string; allowance?: true })[];
+};
+
+export type PacketAllowance = {
+  itemId: string;
+  categoryId: string;
+  categoryCode: string;
+  categoryName: string;
+  code: string;
+  name: string;
+  specification?: string;
+  /** Tax-inclusive budget already included in the item and contractor totals, or null while pending. */
+  budgetCents: number | null;
+  incomplete: boolean;
 };
 
 type DatedSchedulePhase = {
@@ -75,6 +88,8 @@ export type Packet = {
   exclusions: ProposalCostRow[];
   /** What the customer supplies, text only and outside every amount. Omitted when there are none. */
   customerFurnished?: ProposalRow[];
+  /** Included allowance budgets already in the item and contractor totals. Omitted when there are none. */
+  allowances?: PacketAllowance[];
   ownerObligations: ProposalRow[];
   business: BusinessLetterhead | null;
   contract: { wording: string; signerName: string; signerTitle: string; terms: null } | null;
@@ -164,8 +179,9 @@ function packetCategories(
         items.flatMap(({ itemId }) => rowsByItem.get(itemId) ?? []),
         items.some(({ itemId }) => itemsWithPendingTax.has(itemId)),
       ),
-      items: items.map(({ itemId, code, name, specification }) => ({
+      items: items.map(({ itemId, code, name, specification, allowance }) => ({
         itemId, code, name, ...(specification == null ? {} : { specification }),
+        ...(allowance ? { allowance: true as const } : {}),
         ...packetScopePrice(rowsByItem.get(itemId) ?? [], itemsWithPendingTax.has(itemId)),
       })),
     };
@@ -252,6 +268,23 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
     estimateRevision: String(revision),
   };
 
+  const categories = packetCategories(draft, rows, byLineId, groups);
+  const allowances: PacketAllowance[] = categories.flatMap((category) => category.items.flatMap((item) => {
+    if (!item.allowance) return [];
+    const incomplete = item.incomplete || item.pricedTotalCents === null;
+    return [{
+      itemId: item.itemId,
+      categoryId: category.categoryId,
+      categoryCode: category.code,
+      categoryName: category.name,
+      code: item.code,
+      name: item.name,
+      ...(item.specification === undefined ? {} : { specification: item.specification }),
+      budgetCents: incomplete ? null : item.pricedTotalCents,
+      incomplete,
+    }];
+  }));
+
   return {
     schema: 'estimate-packet/v2',
     jobId: snapshot.jobId,
@@ -261,7 +294,7 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
     taxRateBps: draft.taxRateBps,
     amounts,
     contractorChargeCents,
-    categories: packetCategories(draft, rows, byLineId, groups),
+    categories,
     ...(proposal.overview === undefined ? {} : { overview: proposal.overview }),
     lines,
     incomplete,
@@ -273,6 +306,7 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
     plans,
     exclusions: proposal.exclusions.map((row) => ({ ...row })),
     ...(customerFurnished.length ? { customerFurnished } : {}),
+    ...(allowances.length ? { allowances } : {}),
     ownerObligations: proposal.ownerObligations.map((row) => ({ ...row })),
     business,
     contract: wording && Object.values(wording).some((value) => value.trim()) ? {

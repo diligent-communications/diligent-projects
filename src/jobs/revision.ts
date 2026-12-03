@@ -539,6 +539,9 @@ export function snapshotDifferences(local: JobSnapshot, other: JobSnapshot): str
     if ((left?.specification ?? null) !== (right?.specification ?? null)) {
       lines.push(describesChange(`${label((left ?? right)!)} specification`, left?.specification ?? undefined, right?.specification ?? undefined));
     }
+    if (Boolean(left?.allowance) !== Boolean(right?.allowance)) {
+      lines.push(describesChange(`${label((left ?? right)!)} allowance`, left?.allowance ? 'allowance' : 'not an allowance', right?.allowance ? 'allowance' : 'not an allowance'));
+    }
   }
   const ids = new Set([...(local.draft?.lines ?? []), ...(other.draft?.lines ?? [])].map((line) => line.lineId));
   for (const id of ids) {

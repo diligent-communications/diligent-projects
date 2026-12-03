@@ -617,3 +617,23 @@ test('Customer to furnish edits inline as text only, beside unchanged owner-paid
   assert.equal(withSavedCustomerFurnished(edited, savedRows), edited);
   assert.deepEqual(proposalContent(draft).customerFurnished, []);
 });
+
+test('Allowance items carry their explicit flag on the Estimate sheet without changing item or estimate totals', () => {
+  const base = setQuantity(deriveDraft(template, 'SYN-JOB-1'), 'exterior-doors', 2);
+  const marked = applyEstimateEdit(base, { kind: 'putItem', entry: { itemId: 'framing', allowance: true } });
+  const baseSheet = buildSheet(estimateRows(template, base), readEstimateDraft(base));
+  const markedSheet = buildSheet(estimateRows(template, marked), readEstimateDraft(marked));
+  const item = markedSheet.find((row) => row.key === 'item:framing');
+  const other = markedSheet.find((row) => row.key === 'item:flooring-and-doors');
+  assert.ok(item?.kind === 'item' && other?.kind === 'item');
+  assert.equal(item.allowance, true);
+  assert.equal(other.allowance, undefined);
+  const markedTotal = markedSheet.find((row) => row.kind === 'total');
+  const baseTotal = baseSheet.find((row) => row.kind === 'total');
+  assert.ok(markedTotal?.kind === 'total' && baseTotal?.kind === 'total');
+  assert.equal(markedTotal.totalCents, baseTotal.totalCents);
+  const renamed = applyEstimateEdit(marked, { kind: 'renameItem', id: 'framing', name: 'Renamed framing' });
+  assert.equal(readEstimateDraft(renamed).items.find(({ itemId }) => itemId === 'framing')?.allowance, true);
+  const cleared = applyEstimateEdit(renamed, { kind: 'putItem', entry: { itemId: 'framing', allowance: false } });
+  assert.equal(readEstimateDraft(cleared).items.find(({ itemId }) => itemId === 'framing')?.allowance, false);
+});

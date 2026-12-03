@@ -117,8 +117,8 @@ export function reconcileSyncResult(current: LocalRecord, next: LocalRecord): Lo
 }
 
 /**
- * A legacy acknowledgment could leave out item specifications or Customer to furnish rows that the API kept at the
- * same revision. True only when a clean synced copy differs from the saved revision by those omissions alone.
+ * A legacy acknowledgment could leave out item specifications, allowance flags or Customer to furnish rows that the API
+ * kept at the same revision. True only when a clean synced copy differs from the saved revision by those omissions alone.
  */
 export function restoresOmittedSavedText(cached: LocalRecord, saved: JobSnapshot): boolean {
   if (!cached.stored || cached.saveState !== 'synced' || cached.browserSaveError || cached.pending || cached.conflict || cached.tabNotice) return false;
@@ -127,12 +127,20 @@ export function restoresOmittedSavedText(cached: LocalRecord, saved: JobSnapshot
   if (!draft || !saved.draft) return false;
   let restoresText = false;
   if (draft.items && saved.draft.items) {
-    const specifications = new Map(saved.draft.items.map(({ itemId, specification }) => [itemId, specification]));
+    const savedItems = new Map(saved.draft.items.map((item) => [item.itemId, item]));
     const items = draft.items.map((item) => {
-      const specification = specifications.get(item.itemId);
-      if (Object.hasOwn(item, 'specification') || specification === undefined) return item;
-      if (typeof specification === 'string') restoresText = true;
-      return { ...item, specification };
+      const savedItem = savedItems.get(item.itemId);
+      if (!savedItem) return item;
+      let restored = item;
+      if (!Object.hasOwn(item, 'specification') && savedItem.specification !== undefined) {
+        if (typeof savedItem.specification === 'string') restoresText = true;
+        restored = { ...restored, specification: savedItem.specification };
+      }
+      if (!Object.hasOwn(item, 'allowance') && savedItem.allowance !== undefined) {
+        if (savedItem.allowance) restoresText = true;
+        restored = { ...restored, allowance: savedItem.allowance };
+      }
+      return restored;
     });
     draft = { ...draft, items };
   }
