@@ -285,7 +285,8 @@ test('failure to publish a final mailbox receipt never confirms or repeats a sav
 
   await fx.page.tick();
   await fx.page.settled();
-  assert.deepEqual(finishResponses, [500]);
+  // The held final receipt is a named, path-free refusal: nothing was recorded.
+  assert.deepEqual(finishResponses, [423]);
   assert.equal(priorReceipts.length, 5);
   for (const prior of priorReceipts) assert.deepEqual(readFileSync(path), prior);
   const saved = await fx.appTransport.read(jobId);
@@ -294,13 +295,15 @@ test('failure to publish a final mailbox receipt never confirms or repeats a sav
   assert.equal(excavation(saved.document), 'Device excavation');
   const resultInput = { receiptId: input.requestId };
   assert.equal(ok(await fx.mcp('device_edits.result', resultInput)).status, 'applied_on_device');
+  // An unrecorded finish leaves the session's subject as it was; the claimed choice still holds the subject, so no other
+  // choice can be accepted on it while its outcome is outstanding.
   const mirror = ok<DraftRead>(await fx.mcp('device_edits.read', { subject: input.subject }));
-  assert.equal(mirror.availability, 'last_seen');
-  assert.deepEqual(mirror.actions, []);
+  assert.equal(mirror.availability, 'fresh');
+  refusal(await fx.cli('device_edits.act', { ...input, requestId: 'device-receipt-other' }), 'action_unavailable');
   assert.deepEqual(ok(await fx.cli('device_edits.act', input)), accepted);
   await fx.page.tick();
   assert.equal(fx.page.settled(), null);
-  assert.deepEqual(finishResponses, [500]);
+  assert.deepEqual(finishResponses, [423]);
   t.mock.timers.tick(90_001);
   assert.deepEqual(ok(await fx.mcp('device_edits.result', resultInput)), {
     requestId: input.requestId, requestedBy, status: 'outcome_unknown', appliedOnDevice: true,

@@ -117,7 +117,7 @@ test('a held choice keeps its stage and record through a restart; the exact retr
   assert.equal(s.mailbox.result(s.input.requestId).status, 'waiting');
 });
 
-test('a held claim keeps its own error and its stage; the same live page claims on its next try', (t) => {
+test('a held claim answers device_mailbox_busy and keeps its stage; the same live page claims on its next try', (t) => {
   const s = setup(t);
   const accepted = s.act();
   assert.ok(accepted.ok);
@@ -132,7 +132,9 @@ test('a held claim keeps its own error and its stage; the same live page claims 
     if (held && stagePattern.test(basename(String(path)))) throw Object.assign(new Error('synthetic EBUSY removing'), { code: 'EBUSY' });
     return real(path);
   }) as typeof fs.unlinkSync);
-  assert.throws(() => s.mailbox.claim(owner, s.input.requestId), (error) => error === lockedError, 'the claim keeps its own error');
+  assert.throws(() => s.mailbox.claim(owner, s.input.requestId),
+    (error) => (error as { code?: string; cause?: unknown }).code === 'device_mailbox_busy' && (error as { cause?: unknown }).cause === lockedError,
+    'the claim answers by name, keeping the rename error as its cause');
   assert.deepEqual(readFileSync(s.path), before, 'nothing was claimed');
   assert.equal(s.mailbox.result(s.input.requestId).status, 'waiting');
   assert.equal(s.stages().length, 1);
@@ -143,11 +145,12 @@ test('a held claim keeps its own error and its stage; the same live page claims 
   assert.deepEqual(recoverDeviceMailboxStages(s.directory), { removed: 1, kept: 0 });
 });
 
-test('a held mirror publish keeps its own error; the next exchange publishes under a new stage', (t) => {
+test('a held mirror publish answers device_mailbox_busy; the next exchange publishes under a new stage', (t) => {
   const s = setup(t);
   let held = true;
   holdStage(t, s.directory, () => held);
-  assert.throws(() => s.mailbox.exchange(owner, { status: 'ready', subjects: [{ ...snapshot, version: 'v2' }] }), { code: 'EBUSY' });
+  assert.throws(() => s.mailbox.exchange(owner, { status: 'ready', subjects: [{ ...snapshot, version: 'v2' }] }),
+    (error) => (error as { code?: string }).code === 'device_mailbox_busy' && ((error as { cause?: NodeJS.ErrnoException }).cause)?.code === 'EBUSY');
   const version = () => (s.mailbox.read(subject) as { version?: string }).version;
   assert.equal(version(), 'v1', 'the earlier mirror stays');
   held = false;

@@ -84,7 +84,9 @@ test('mailbox rename exhaustion leaves the original claim bytes and owner, and p
   let locked = true;
   const attempts = observeRenames(t, path, () => { if (locked) throw lockedError; });
 
-  assert.throws(() => mailbox.claim(owner, input.requestId), (error) => error === lockedError);
+  // The page is told its claim was not recorded, by name; the exact rename error stays as the cause.
+  assert.throws(() => mailbox.claim(owner, input.requestId),
+    (error) => error instanceof OperationFailure && error.code === 'device_mailbox_busy' && error.cause === lockedError);
   assert.equal(attempts.callCount(), 5);
   assert.deepEqual(fs.readFileSync(path), original);
   // This write's own stage was removed at once, since Windows allowed it; nothing else was written beside the mailbox.
@@ -240,21 +242,22 @@ test('another acceptance rename error gets one attempt and keeps its own error',
   assert.deepEqual(fs.readFileSync(path), original);
 });
 
-test('claim, applied and final device reports keep their raw exhausted errors; only acceptance is retryable', (t) => {
+test('claim, applied and final device reports answer an exhausted sharing rename with device_mailbox_busy, keeping the exact cause', (t) => {
   const { mailbox, path, input } = fixture(t);
   mailbox.accept(input, actor);
   let held: string | null = null;
   const attempts = observeRenames(t, path, () => {
     if (held) throw Object.assign(new Error(`synthetic ${held} replacing the mailbox`), { code: held });
   });
+  const pageBusy = (code: string) => (error: unknown) => error instanceof OperationFailure && error.code === 'device_mailbox_busy'
+    && (error.cause as NodeJS.ErrnoException).code === code && !error.message.includes(path);
   held = 'EPERM';
-  assert.throws(() => mailbox.claim(owner, input.requestId), (error) => !(error instanceof OperationFailure) && (error as NodeJS.ErrnoException).code === 'EPERM');
+  assert.throws(() => mailbox.claim(owner, input.requestId), pageBusy('EPERM'));
   held = null;
   assert.deepEqual(mailbox.claim(owner, input.requestId), { claimed: true });
   held = 'EBUSY';
-  assert.throws(() => mailbox.report(owner, input.requestId, 'applied'), (error) => !(error instanceof OperationFailure) && (error as NodeJS.ErrnoException).code === 'EBUSY');
+  assert.throws(() => mailbox.report(owner, input.requestId, 'applied'), pageBusy('EBUSY'));
   held = 'EACCES';
-  assert.throws(() => mailbox.report(owner, input.requestId, 'finish', { status: 'applied_on_device' }),
-    (error) => !(error instanceof OperationFailure) && (error as NodeJS.ErrnoException).code === 'EACCES');
+  assert.throws(() => mailbox.report(owner, input.requestId, 'finish', { status: 'applied_on_device' }), pageBusy('EACCES'));
   assert.equal(attempts.callCount(), 16);
 });
