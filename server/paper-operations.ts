@@ -27,6 +27,7 @@ import { drawsStoreFor, ownValue, type DrawsStore } from './draws-store.ts';
 import { resolvePreviewRead } from './estimate-operations.ts';
 import type { JobStore } from './job-store.ts';
 import { paperStore, previewDigest } from './paper-store.ts';
+import { isSharingError } from './rename-store-file.ts';
 
 const load = createRequire(import.meta.url);
 let font: Uint8Array | undefined;
@@ -328,7 +329,22 @@ export function finishProposalPaper(
   }
   const files = paperStore(draws.directory);
   if (entry.proposalPaperStaged) {
-    files.publishProposal(entry.proposalPaper);
+    try {
+      files.publishProposal(entry.proposalPaper);
+    } catch (error) {
+      if (isSharingError(error)) {
+        const reason = (error as NodeJS.ErrnoException).code;
+        throw Object.assign(
+          new OperationFailure(
+            'paper_not_saved',
+            'The estimate is accepted. Its kept proposal PDF could not be finished because another program is still using the file. Try reading or downloading it again shortly.',
+            { jobId, revision: entry.estimateRevision, ...(reason ? { reason } : {}) },
+          ),
+          { cause: error },
+        );
+      }
+      throw error;
+    }
     draws.markProposalPaperPublished(jobId, entry.estimateRevision, entry.acceptedAt, entry.proposalPaper.sha256);
   }
   return entry.proposalPaper;

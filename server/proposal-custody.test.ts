@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,11 +12,13 @@ import { sampleBusiness } from '../checks/paper-fixture.ts';
 import type { PaperFile } from '../src/documents/paper.ts';
 import type { ProposalPaperDocument } from '../src/documents/proposal-paper.ts';
 import { backupManifest, readBackupEntry } from './backup.ts';
+import { OperationFailure } from './catalog.ts';
 import { drawsStoreFor } from './draws-store.ts';
 import { createJobStore } from './job-store.ts';
+import { handleApi } from './local-api.ts';
 import { httpStatus, runOperation, type OperationAnswer } from './operations.ts';
-import { catchUpProposalPapers } from './paper-operations.ts';
-import { keptPaperPaths, stagedProposalPaperPaths } from './paper-store.ts';
+import { catchUpProposalPapers, finishProposalPaper } from './paper-operations.ts';
+import { keptPaperPaths, previewDigest, stagedProposalPaperPaths } from './paper-store.ts';
 
 type KeptEstimatePaper = PaperFile & {
   preview?: ProposalPaperDocument;
@@ -356,4 +361,278 @@ test('interrupted post-commit publication recovers identically on startup, next 
   assert.equal(httpStatus(damagedMeta), 500);
   assert.throws(() => backupManifest(env.directory, '2042-05-05T12:00:00.000Z'), (err: unknown) =>
     err instanceof Error && 'code' in err && (err as { code: string }).code === 'backup_incomplete_invoice_paper');
+});
+
+function acceptPendingStaged(t: TestContext, jobId: string) {
+  const env = setupJob(t, jobId);
+  const paperRoot = join(env.directory, 'paper');
+  const realRename = fs.renameSync;
+  const pause = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    const target = String(to);
+    if (target.startsWith(paperRoot) && !target.includes('.staging-')) {
+      throw Object.assign(new Error('setup pause canonical promotion'), { code: 'EPERM', syscall: 'rename' });
+    }
+    realRename(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    ok(env.call('estimate.accept', { jobId: env.jobId, requestId: 'accept-pending', contingencyCents: 0 }));
+  } finally {
+    pause.mock.restore();
+    syncBuiltinESMExports();
+  }
+  const record = drawsStoreFor(env.store).read(env.jobId)!;
+  const entry = (record.book as {
+    acceptedPackets?: Array<{
+      estimateRevision: number;
+      acceptedAt: string;
+      packet: { digest: string };
+      proposalPaper?: { sha256: string; previewSha256: string };
+      proposalPaperStaged?: true;
+      proposalLayout?: 1;
+    }>;
+  }).acceptedPackets![0]!;
+  assert.ok(entry.proposalPaper);
+  assert.equal(entry.proposalPaperStaged, true);
+  return {
+    env,
+    entry,
+    paperRoot,
+    canonical: keptPaperPaths(entry.proposalPaper.sha256),
+    staged: stagedProposalPaperPaths(entry.proposalPaper.sha256),
+  };
+}
+
+test('held proposal stage promotion answers 503 paper_not_saved without paths, preserves cause and non-sharing/damage errors, and recovers after release', (t) => {
+  for (const code of ['EPERM', 'EBUSY', 'EACCES'] as const) {
+    const { env, entry, canonical, staged } = acceptPendingStaged(t, `SYN-HELD-${code}`);
+    const { sha256, previewSha256 } = entry.proposalPaper!;
+    const canonicalDir = join(env.directory, 'paper', sha256);
+    const stagedPdfBytes = readFileSync(join(env.directory, staged.pdf));
+    const stagedMetaBytes = readFileSync(join(env.directory, staged.metadata));
+    const drawsBefore = readFileSync(join(env.directory, 'draws.json'));
+    const jobsBefore = readFileSync(join(env.directory, 'jobs.json'));
+
+    let attempts = 0;
+    const rawRenameError = Object.assign(
+      new Error(`${code}: operation not permitted, rename '${join(env.directory, staged.directory)}' -> '${canonicalDir}'`),
+      { code, syscall: 'rename' },
+    );
+    const realRename = fs.renameSync;
+    const hold = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+      if (String(to) === canonicalDir) {
+        attempts += 1;
+        throw rawRenameError;
+      }
+      realRename(from, to);
+    });
+    syncBuiltinESMExports();
+
+    // Direct promotion call preserves server-side cause on OperationFailure after all 5 bounded attempts.
+    assert.throws(
+      () => finishProposalPaper(drawsStoreFor(env.store), env.jobId, entry),
+      (error: unknown) => {
+        assert.ok(error instanceof OperationFailure);
+        assert.equal(error.code, 'paper_not_saved');
+        assert.equal((error as Error & { cause?: unknown }).cause, rawRenameError);
+        assert.equal(error.details?.reason, code);
+        assert.equal(error.details?.jobId, env.jobId);
+        assert.equal(error.details?.revision, entry.estimateRevision);
+        assert.equal(error.message.includes(env.directory), false);
+        assert.equal(error.message.includes('.staging-proposal-'), false);
+        return true;
+      },
+    );
+    assert.equal(attempts, 5);
+
+    // Normal paper.estimate read answers 503 paper_not_saved with a path-free retry message.
+    const refused = env.call('paper.estimate', { jobId: env.jobId, preview: true });
+    assert.equal(attempts, 10);
+    assert.equal(refused.ok, false);
+    assert.equal(refused.error.code, 'paper_not_saved');
+    assert.equal(httpStatus(refused), 503);
+    const serialized = JSON.stringify(refused);
+    assert.equal(serialized.includes(env.directory), false);
+    assert.equal(serialized.includes('.staging-proposal-'), false);
+
+    // Acceptance, pending reference, staged files, and job journal are untouched while held.
+    assert.deepEqual(readFileSync(join(env.directory, 'draws.json')), drawsBefore);
+    assert.deepEqual(readFileSync(join(env.directory, 'jobs.json')), jobsBefore);
+    assert.deepEqual(readFileSync(join(env.directory, staged.pdf)), stagedPdfBytes);
+    assert.deepEqual(readFileSync(join(env.directory, staged.metadata)), stagedMetaBytes);
+    assert.equal(existsSync(join(env.directory, canonical.pdf)), false);
+
+    // Release hold and verify exact recovery on next read with no extra acceptance.
+    hold.mock.restore();
+    syncBuiltinESMExports();
+    const recovered = ok<KeptEstimatePaper>(env.call('paper.estimate', { jobId: env.jobId, preview: true }));
+    assert.equal(recovered.sha256, sha256);
+    assert.deepEqual(Buffer.from(recovered.bytesBase64, 'base64'), stagedPdfBytes);
+    assert.equal(previewDigest(recovered.preview!), previewSha256);
+    assert.equal(existsSync(join(env.directory, canonical.pdf)), true);
+    assert.equal(existsSync(join(env.directory, staged.directory)), false);
+    const entriesAfter = (drawsStoreFor(env.store).read(env.jobId)!.book as {
+      acceptedPackets?: Array<{ packet: { digest: string }; proposalPaperStaged?: true }>;
+    }).acceptedPackets!;
+    assert.equal(entriesAfter.length, 1);
+    assert.equal(entriesAfter[0]!.packet.digest, entry.packet.digest);
+    assert.equal(entriesAfter[0]!.proposalPaperStaged, undefined);
+  }
+
+  // Non-sharing rename error (EIO) gets 1 attempt and is NOT misclassified as paper_not_saved.
+  {
+    const { env, entry, canonical, staged } = acceptPendingStaged(t, 'SYN-HELD-EIO');
+    const canonicalDir = join(env.directory, 'paper', entry.proposalPaper!.sha256);
+    const drawsBefore = readFileSync(join(env.directory, 'draws.json'));
+    const eio = Object.assign(new Error('synthetic EIO renaming proposal stage'), { code: 'EIO', syscall: 'rename' });
+    let attempts = 0;
+    const realRename = fs.renameSync;
+    const fail = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+      if (String(to) === canonicalDir) {
+        attempts += 1;
+        throw eio;
+      }
+      realRename(from, to);
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.throws(() => env.call('paper.estimate', { jobId: env.jobId }), (error) => error === eio);
+      assert.equal(attempts, 1);
+      assert.deepEqual(readFileSync(join(env.directory, 'draws.json')), drawsBefore);
+      assert.equal(existsSync(join(env.directory, canonical.pdf)), false);
+      assert.equal(existsSync(join(env.directory, staged.pdf)), true);
+    } finally {
+      fail.mock.restore();
+      syncBuiltinESMExports();
+    }
+  }
+
+  // Damaged staged bytes still return 500 paper_file_damaged rather than 503 paper_not_saved.
+  {
+    const { env, staged } = acceptPendingStaged(t, 'SYN-STAGED-DAMAGED');
+    writeFileSync(join(env.directory, staged.pdf), 'corrupted staged pdf');
+    const damaged = env.call('paper.estimate', { jobId: env.jobId });
+    assert.equal(damaged.ok, false);
+    assert.equal(damaged.error.code, 'paper_file_damaged');
+    assert.equal(httpStatus(damaged), 500);
+  }
+});
+
+function holdFileShareRead(filePath: string, signalsDir: string) {
+  mkdirSync(signalsDir, { recursive: true });
+  const locked = join(signalsDir, 'locked');
+  const release = join(signalsDir, 'release');
+  const quote = (value: string) => `'${value.replaceAll("'", "''")}'`;
+  const script = [
+    `$h = [System.IO.File]::Open(${quote(filePath)}, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)`,
+    `New-Item -ItemType File -Path ${quote(locked)} | Out-Null`,
+    `while (-not (Test-Path ${quote(release)})) { Start-Sleep -Milliseconds 10 }`,
+    '$h.Dispose()',
+  ].join('; ');
+  const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+  const exited = once(child, 'exit');
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = Date.now() + 15_000;
+  while (!existsSync(locked)) {
+    if (Date.now() > deadline || child.exitCode !== null) {
+      throw new Error('the native FileShare.Read helper did not acquire the handle');
+    }
+    Atomics.wait(sleeper, 0, 0, 10);
+  }
+  return {
+    release: () => writeFileSync(release, ''),
+    exited,
+  };
+}
+
+test('native Windows: real FileShare.Read on staged proposal PDF answers 503 paper_not_saved over HTTP without paths and recovers after release', {
+  timeout: 60_000,
+  skip: process.platform !== 'win32' && 'needs native Windows file sharing',
+}, async (t) => {
+  const { env, entry, canonical, staged } = acceptPendingStaged(t, 'SYN-WIN-HELD');
+  const { sha256, previewSha256 } = entry.proposalPaper!;
+  const stagedPdfPath = join(env.directory, staged.pdf);
+  const stagedPdfBytes = readFileSync(stagedPdfPath);
+  const stagedMetaBytes = readFileSync(join(env.directory, staged.metadata));
+  const drawsBefore = readFileSync(join(env.directory, 'draws.json'));
+  const jobsBefore = readFileSync(join(env.directory, 'jobs.json'));
+
+  const server = createServer((request, response) => {
+    handleApi(env.store, request, response).catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : 'local_api_failed';
+      response.writeHead(message === 'body_too_large' ? 413 : 500, { 'content-type': 'application/json; charset=utf-8' });
+      response.end(JSON.stringify({ error: message }));
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const url = `http://127.0.0.1:${addr.port}/api/operations/paper.estimate`;
+
+  const signals = mkdtempSync(join(tmpdir(), 'projects-proposal-win-lock-'));
+  let reader: ReturnType<typeof holdFileShareRead> | undefined;
+  let released = false;
+  try {
+    reader = holdFileShareRead(stagedPdfPath, signals);
+
+    // Real HTTP read while FileShare.Read holds file.pdf in paper/.staging-proposal-<sha>.
+    const heldResp = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ actor, input: { jobId: env.jobId, preview: true } }),
+    });
+    const heldText = await heldResp.text();
+    const heldBody = JSON.parse(heldText) as OperationAnswer;
+    assert.equal(heldResp.status, 503);
+    assert.equal(heldBody.ok, false);
+    assert.equal(heldBody.error.code, 'paper_not_saved');
+    assert.equal(heldText.includes(env.directory), false);
+    assert.equal(heldText.includes('.staging-proposal-'), false);
+
+    // Acceptance, pending reference, staged bytes/preview, and journal are preserved while held.
+    assert.deepEqual(readFileSync(join(env.directory, 'draws.json')), drawsBefore);
+    assert.deepEqual(readFileSync(join(env.directory, 'jobs.json')), jobsBefore);
+    assert.deepEqual(readFileSync(stagedPdfPath), stagedPdfBytes);
+    assert.deepEqual(readFileSync(join(env.directory, staged.metadata)), stagedMetaBytes);
+    assert.equal(existsSync(join(env.directory, canonical.pdf)), false);
+
+    // Release reader and verify exact recovery over HTTP with no extra acceptance.
+    reader.release();
+    released = true;
+    const [exitCode] = await reader.exited;
+    assert.equal(exitCode, 0);
+
+    const okResp = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ actor, input: { jobId: env.jobId, preview: true } }),
+    });
+    assert.equal(okResp.status, 200);
+    const okBody = (await okResp.json()) as OperationAnswer;
+    const recovered = ok<KeptEstimatePaper>(okBody);
+    assert.equal(recovered.sha256, sha256);
+    assert.deepEqual(Buffer.from(recovered.bytesBase64, 'base64'), stagedPdfBytes);
+    assert.equal(previewDigest(recovered.preview!), previewSha256);
+    assert.equal(existsSync(join(env.directory, canonical.pdf)), true);
+    assert.equal(existsSync(join(env.directory, staged.directory)), false);
+    const entriesAfter = (drawsStoreFor(env.store).read(env.jobId)!.book as {
+      acceptedPackets?: Array<{ packet: { digest: string }; proposalPaperStaged?: true }>;
+    }).acceptedPackets!;
+    assert.equal(entriesAfter.length, 1);
+    assert.equal(entriesAfter[0]!.packet.digest, entry.packet.digest);
+    assert.equal(entriesAfter[0]!.proposalPaperStaged, undefined);
+    assert.deepEqual(readFileSync(join(env.directory, 'jobs.json')), jobsBefore);
+  } finally {
+    if (reader && !released) {
+      reader.release();
+      await reader.exited;
+    }
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    rmSync(signals, { recursive: true, force: true });
+  }
 });
