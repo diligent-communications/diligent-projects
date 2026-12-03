@@ -7,7 +7,9 @@ import { billingStoreFor } from './billing-store.ts';
 import { catchUpDrawInvoices } from './draw-invoices.ts';
 import { drawsStoreFor } from './draws-store.ts';
 import { createJobStore } from './job-store.ts';
-import { recoverBillingStages, recoverDrawsStages, recoverJobsStages, recoverThemeStages, recoverWordingStages, type JobsStageRecovery } from './jobs-stage.ts';
+import {
+  recoverBillingStages, recoverDrawsStages, recoverJobsStages, recoverScheduleStages, recoverThemeStages, recoverWordingStages, type JobsStageRecovery,
+} from './jobs-stage.ts';
 import { handleApi } from './local-api.ts';
 import { catchUpInvoicePapers, catchUpProposalPapers } from './paper-operations.ts';
 import { recoverPaperScratch, type ScratchRecovery } from './paper-scratch.ts';
@@ -49,11 +51,15 @@ function reportThemeStages(result: JobsStageRecovery) {
   if (result.kept > 0) process.stderr.write(`theme save stages kept for a later attempt: ${result.kept}\n`);
 }
 
+function reportScheduleStages(result: JobsStageRecovery) {
+  if (result.kept > 0) process.stderr.write(`schedule save stages kept for a later attempt: ${result.kept}\n`);
+}
+
 function reportPaperScratch(result: ScratchRecovery) {
   if (result.kept > 0) process.stderr.write(`paper keep scratch kept for a later attempt: ${result.kept}\n`);
 }
 
-/** The idle pass: attachment stages first, then logo, bill-document, paper keep, Jobs, Draws, Billing, wording and theme save stages, as at startup. */
+/** The idle pass: attachment stages first, then logo, bill-document, paper keep, Jobs, Draws, Billing, wording, theme and Schedule save stages, as at startup. */
 function recoverStages(directory: string) {
   recoverAttachmentStages(directory);
   recoverLogoStages(directory);
@@ -64,6 +70,7 @@ function recoverStages(directory: string) {
   recoverBillingStages(directory);
   recoverWordingStages(directory);
   recoverThemeStages(directory);
+  recoverScheduleStages(directory);
 }
 
 const server = createServer((request, response) => {
@@ -86,6 +93,7 @@ server.listen(5199, '127.0.0.1', () => {
   reportBillingStages(recoverBillingStages(store.directory));
   reportWordingStages(recoverWordingStages(store.directory));
   reportThemeStages(recoverThemeStages(store.directory));
+  reportScheduleStages(recoverScheduleStages(store.directory));
   // Store work is synchronous once a request body has been read, so a timer turn never lands inside an attachment,
   // logo, bill-document or paper write.
   setInterval(() => recoverStages(store.directory), attachmentRecoveryIntervalMs).unref();
