@@ -1,5 +1,5 @@
 import { estimateTotalLabel, parseManualCostCents, type EstimateAmounts, type EstimateDraft, type EstimateTableRow, type LineTableRow, type StructuredEstimate } from '../estimate/model.ts';
-import { proposalContent, proposalListFields, putProposalRow, removeProposalRow, type ProposalList, type ProposalRow, type ProposalCostRow } from '../estimate/proposal.ts';
+import { proposalContent, proposalRows, putProposalRow, removeProposalRow, type ProposalList, type ProposalRow, type ProposalCostRow } from '../estimate/proposal.ts';
 import { quantityEditUnresolved, type QuantityField } from '../estimate/quantity-input.ts';
 import type { SheetColumn } from '../grid/layout.ts';
 
@@ -61,6 +61,7 @@ const proposalSections = [
   { list: 'specifications', name: 'Specifications', label: 'Specification', hasCost: false },
   { list: 'owner_paid', name: 'Owner-paid costs', label: 'Owner-paid cost', hasCost: true },
   { list: 'exclusions', name: 'Exclusions', label: 'Exclusion', hasCost: true },
+  { list: 'customer_furnished', name: 'Customer to furnish', label: 'Customer-furnished item', hasCost: false },
   { list: 'owner_obligations', name: 'Owner obligations', label: 'Obligation', hasCost: false },
 ] as const;
 
@@ -217,7 +218,7 @@ export function estimateSheetRows(rows: readonly EstimateTableRow[], draft: Stru
   sheet.push({ kind: 'proposal-overview', key: 'proposal:overview', className: 'proposal-row', label: 'Project overview' });
   for (const { name, ...entry } of proposalSections) {
     sheet.push({ kind: 'band', key: `proposal:band:${entry.list}`, className: 'row-band-sub', name });
-    for (const row of proposal[proposalListFields[entry.list]]) {
+    for (const row of proposalRows(proposal, entry.list)) {
       sheet.push({ ...entry, kind: 'proposal-row', key: `proposal:row:${entry.list}:${row.id}`, className: 'proposal-row', row });
     }
     if (!locked) sheet.push({ ...entry, kind: 'proposal-add', key: `proposal:add:${entry.list}`, className: 'proposal-add' });

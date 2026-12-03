@@ -5,8 +5,8 @@ import { noPendingEstimateEdits, pendingEditsBlockPreview, prunePendingEdits, ty
 import { listJobRecords, loadFile, loadRecord, saveFile } from '../jobs/browser-store';
 import { readJobs, visibleJobs, type JobListEntry } from '../jobs/list';
 import { documentSizeError, isMediaType } from '../jobs/limits';
-import { reconcileSyncResult, recordAfterApiRefresh, recordAfterOnline, recordAfterOpenSave, recordAfterTabBroadcast, recordForOpenJob } from '../jobs/reconcile';
-import { adoptLatestApiCopy, broadcastStored, documentRemovalResult, fetchServerDocument, flushJob, jobBroadcastName, loadApiJob, persistRecord, recordNeedsSync, refreshFromApi, removeSavedDocument, sha256Bytes } from '../jobs/sync';
+import { customerFurnishedMovedText, editCustomerFurnished, reconcileSyncResult, recordAfterApiRefresh, recordAfterOnline, recordAfterOpenSave, recordAfterTabBroadcast, recordForOpenJob } from '../jobs/reconcile';
+import { adoptLatestApiCopy, broadcastStored, documentRemovalResult, fetchServerDocument, flushJob, jobBroadcastName, loadApiJob, persistRecord, readSavedCustomerFurnished, recordNeedsSync, refreshFromApi, removeSavedDocument, sha256Bytes } from '../jobs/sync';
 import { canPinPreview, detailsReady } from '../jobs/packet';
 import { keepBrowserCopy, keepTabCopy, recoveryPanel, shouldLoadBroadcast, snapshotDifferences, tabNoticeFor, useOtherTab, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
 import { EstimateHeaderFacts, EstimateScreen } from './EstimateScreen';
@@ -528,6 +528,13 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, initialRecord, writerI
     });
   }
 
+  /** A Customer to furnish edit lands on the rows saved at this copy's revision, read first when the copy lacks them. */
+  function updateCustomerFurnished(recipe: (draft: EstimateDraft) => EstimateDraft) {
+    const jobId = recordRef.current?.snapshot.jobId;
+    if (!jobId) return Promise.resolve(customerFurnishedMovedText);
+    return editCustomerFurnished(() => recordRef.current, () => readSavedCustomerFurnished(jobId), recipe, (draft) => updateDraft(() => draft));
+  }
+
   async function attachFile(file: File) {
     const current = recordRef.current;
     if (!current || !detailsReady(current.snapshot)) return;
@@ -871,7 +878,7 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, initialRecord, writerI
           view={packetView} onViewChange={setPacketView} />
       ) : <div className={onEstimate ? 'estimate-app estimate-shell' : 'estimate-app'}>
         {onEstimate ? (
-          screenDraft ? <EstimateScreen draft={screenDraft} amountLocked={amountLocked} drawBook={drawsStanding?.kind === 'accepted' ? drawsStanding.state.book : undefined} onChange={updateDraft} pending={pendingEdits} onPendingChange={setPendingEdits} documents={record.snapshot.documents} />
+          screenDraft ? <EstimateScreen draft={screenDraft} amountLocked={amountLocked} drawBook={drawsStanding?.kind === 'accepted' ? drawsStanding.state.book : undefined} onChange={updateDraft} pending={pendingEdits} onPendingChange={setPendingEdits} documents={record.snapshot.documents} onCustomerFurnishedEdit={updateCustomerFurnished} />
             : <p className="page-state">The accepted estimate is unavailable.</p>
         ) : (
           <JobPage record={record} standing={drawsStanding} stage={jobStage} schedule={schedule}

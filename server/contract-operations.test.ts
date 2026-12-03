@@ -450,6 +450,68 @@ test('optional proposal text follows revision, lock, freeze and signing rules', 
   assert.deepEqual(call('preview.read', { revision: 6 }).packet, accepted.packet);
 }));
 
+test('Customer to furnish rows freeze as text only, change no amount and keep an unchanged acceptance signed', () => withEstimate((store, call) => {
+  call('proposal.put_row', { baseRevision: 3, requestId: 'owner-zero', list: 'owner_paid', rowId: 'permit', text: 'Synthetic permit', costCents: 0 });
+  call('proposal.put_row', { baseRevision: 4, requestId: 'exclusion-unknown', list: 'exclusions', rowId: 'guards', text: 'Synthetic gutter guards' });
+  call('estimate.accept', { requestId: 'accept-without-facts' });
+  const old = (call('preview.read') as unknown as Preview).packet;
+  assert.equal(Object.hasOwn(old, 'customerFurnished'), false);
+  assert.deepEqual(old.ownerPaid.map(({ costCents }) => costCents), [0]);
+  assert.deepEqual(old.exclusions.map(({ costCents }) => costCents), [null]);
+  const approved = () => drawsStoreFor(store).read(jobId)!.book.lines.map(({ lineId, approvedCents }) => [lineId, approvedCents]);
+  const approvedBefore = approved();
+  call('contract.record_signed', { baseRevision: 1, requestId: 'sign-without-facts', signedBy: 'Synthetic Customer', signedOn: '2026-12-01' });
+  const furnished = { list: 'customer_furnished', rowId: 'tile', text: 'Synthetic floor tile, selected by the customer' };
+  const locked = runOperation(store, 'proposal.put_row', { jobId, baseRevision: 5, requestId: 'locked-furnished', ...furnished }, actor);
+  assert.ok(!locked.ok);
+  assert.equal(locked.error.code, 'estimate_locked');
+
+  // Unlocking and accepting again with no new facts keeps the packet, its digest and the live signing.
+  call('estimate.unlock', { baseRevision: 2, requestId: 'unlock-unchanged', reason: 'Check unchanged packet' });
+  call('estimate.accept', { requestId: 'reaccept-unchanged' });
+  const unchanged = call('preview.read') as unknown as Preview;
+  assert.deepEqual(unchanged.packet, old);
+  assert.equal(unchanged.packet.digest, estimatePacketDigest(old));
+  assert.equal(unchanged.signed, 'signed_copy_pending');
+
+  call('estimate.unlock', { baseRevision: 4, requestId: 'unlock-for-furnished', reason: 'Add customer-furnished supply' });
+  for (const costCents of [0, null]) {
+    const priced = runOperation(store, 'proposal.put_row', { jobId, baseRevision: 5, requestId: `furnished-cost-${costCents}`, ...furnished, costCents }, actor);
+    assert.ok(!priced.ok);
+    assert.equal(priced.error.code, 'invalid_input');
+  }
+  call('proposal.put_row', { baseRevision: 5, requestId: 'furnished', ...furnished });
+  call('proposal.put_row', { baseRevision: 6, requestId: 'furnished-second', list: 'customer_furnished', rowId: 'fixtures', text: 'Synthetic light fixtures' });
+  const working = (call('preview.read') as unknown as Preview).packet;
+  assert.deepEqual(working.customerFurnished, [
+    { id: 'tile', text: furnished.text },
+    { id: 'fixtures', text: 'Synthetic light fixtures' },
+  ]);
+  // Every amount, priced line, owner-paid cost and exclusion is the same as before the text was added.
+  const { customerFurnished: _furnished, revision: _workingRevision, digest: _workingDigest, contract: _workingContract, ...workingRest } = working;
+  const { revision: _oldRevision, digest: _oldDigest, contract: _oldContract, ...oldRest } = old;
+  assert.deepEqual(workingRest, oldRest);
+
+  call('estimate.accept', { requestId: 'accept-with-furnished' });
+  const accepted = call('preview.read') as unknown as Preview;
+  assert.equal(accepted.signed, 'needs_signature');
+  assert.deepEqual(accepted.packet.customerFurnished, working.customerFurnished);
+  assert.equal(accepted.packet.contractorChargeCents, old.contractorChargeCents);
+  assert.deepEqual(accepted.packet.amounts, old.amounts);
+  assert.equal(accepted.packet.digest, estimatePacketDigest(accepted.packet));
+  assert.notEqual(accepted.packet.digest, estimatePacketDigest({ ...accepted.packet, ...{ customerFurnished: [] } }));
+  assert.deepEqual(approved(), approvedBefore);
+  assert.deepEqual(call('preview.read', { revision: 5 }).packet, old);
+
+  // A deliberate clear of the last row leaves the working packet without the field.
+  call('estimate.unlock', { baseRevision: 6, requestId: 'unlock-for-clear', reason: 'Clear customer-furnished supply' });
+  call('proposal.remove_row', { baseRevision: 7, requestId: 'remove-tile', list: 'customer_furnished', rowId: 'tile' });
+  call('proposal.remove_row', { baseRevision: 8, requestId: 'remove-fixtures', list: 'customer_furnished', rowId: 'fixtures' });
+  assert.deepEqual(store.readJob(jobId)!.snapshot.draft?.proposal?.customerFurnished, []);
+  assert.equal(Object.hasOwn((call('preview.read') as unknown as Preview).packet, 'customerFurnished'), false);
+  assert.deepEqual(call('preview.read', { revision: 7 }).packet, accepted.packet);
+}));
+
 test('a pre-freeze acceptance and signing still read by estimate revision without rewriting the book', () => withEstimate((store, call) => {
   call('estimate.accept', { requestId: 'accept' });
   const path = join(store.directory, 'draws.json');

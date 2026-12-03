@@ -399,6 +399,68 @@ test('app snapshot writes preserve omitted item specifications and apply explici
   assert.equal(saved().items.find(({ itemId }) => itemId === 'replacement')?.specification, undefined);
 }));
 
+test('app snapshot writes keep Customer to furnish rows an older client leaves out and clear them on an empty list', () => withStore((store) => {
+  const jobId = 'synthetic-customer-furnished';
+  const call = caller(store);
+  ok(call('job.create', { jobId, customerName: 'Synthetic Customer', siteLabel: 'Synthetic Site' }));
+  ok(call('estimate.start', { jobId, baseRevision: 1, requestId: 'start' }));
+  ok(call('estimate.set_quantity', { jobId, baseRevision: 2, requestId: 'price', lineId: 'exterior-doors', quantity: 3 }));
+  ok(call('proposal.put_row', { jobId, baseRevision: 3, requestId: 'spec', list: 'specifications', rowId: 'spec', text: 'Synthetic specification' }));
+  const before = { estimate: ok(call('estimate.read', { jobId })), packet: ok(call('preview.read', { jobId })).packet as Packet };
+  ok(call('proposal.put_row', { jobId, baseRevision: 4, requestId: 'tile', list: 'customer_furnished', rowId: 'tile', text: 'Synthetic floor tile' }));
+  ok(call('proposal.put_row', { jobId, baseRevision: 5, requestId: 'fixtures', list: 'customer_furnished', rowId: 'fixtures', text: 'Synthetic light fixtures' }));
+  refused(call('proposal.put_row', { jobId, baseRevision: 6, requestId: 'priced', list: 'customer_furnished', rowId: 'tile', text: 'Synthetic floor tile', costCents: 0 }), 'invalid_input');
+  const rows = [{ id: 'tile', text: 'Synthetic floor tile' }, { id: 'fixtures', text: 'Synthetic light fixtures' }];
+  const furnished = () => store.readJob(jobId)!.snapshot.draft?.proposal?.customerFurnished;
+  assert.deepEqual(furnished(), rows);
+  const after = { estimate: ok(call('estimate.read', { jobId })), packet: ok(call('preview.read', { jobId })).packet as Packet };
+  for (const key of ['amounts', 'total', 'rows', 'items', 'categories'] as const) assert.deepEqual(after.estimate[key], before.estimate[key]);
+  const { customerFurnished, revision: _after, ...afterPacket } = after.packet;
+  const { revision: _before, ...beforePacket } = before.packet;
+  assert.deepEqual(customerFurnished, rows);
+  assert.deepEqual(afterPacket, beforePacket);
+
+  // An older bundle rebuilds the proposal without the list. At the current base, the saved rows stay.
+  const current = store.readJob(jobId)!;
+  const { customerFurnished: _omitted, ...legacyProposal } = current.snapshot.draft!.proposal!;
+  const legacy = { ...current.snapshot, draft: { ...current.snapshot.draft!, proposal: { ...legacyProposal, specifications: [{ id: 'spec', text: 'Edited by an older tab' }] } } };
+  assert.equal(appSave(store, jobId, 'legacy-omission', current.revision, legacy).status, 'accepted');
+  assert.deepEqual(furnished(), rows);
+  assert.deepEqual(store.readJob(jobId)!.snapshot.draft?.proposal?.specifications, [{ id: 'spec', text: 'Edited by an older tab' }]);
+  assert.deepEqual(ok(call('revision.read', { jobId, revision: 7 })).snapshot, store.readJob(jobId)!.snapshot);
+  assert.match(snapshotDifferences(legacy, store.readJob(jobId)!.snapshot).join(' '),
+    /Customer to furnish: this tab has none, the other copy has "Synthetic floor tile", "Synthetic light fixtures"\./);
+
+  // Removing the last row sends an empty list, which clears the saved rows.
+  const saved = store.readJob(jobId)!;
+  const cleared = removeProposalRow(removeProposalRow(saved.snapshot.draft!, 'customer_furnished', 'tile'), 'customer_furnished', 'fixtures');
+  assert.equal(appSave(store, jobId, 'clear', saved.revision, { ...saved.snapshot, draft: cleared }).status, 'accepted');
+  assert.deepEqual(furnished(), []);
+  assert.equal(Object.hasOwn(ok(call('preview.read', { jobId })).packet as Packet, 'customerFurnished'), false);
+  // An older client's omission after the clear keeps it cleared, and earlier revisions keep their rows.
+  const clearedJob = store.readJob(jobId)!;
+  const { customerFurnished: _empty, ...clearedLegacy } = clearedJob.snapshot.draft!.proposal!;
+  assert.equal(appSave(store, jobId, 'legacy-after-clear', clearedJob.revision, {
+    ...clearedJob.snapshot, draft: { ...clearedJob.snapshot.draft!, proposal: clearedLegacy } }).status, 'accepted');
+  assert.deepEqual(furnished(), []);
+  assert.deepEqual((ok(call('revision.read', { jobId, revision: 7 })).snapshot as JobSnapshot).draft?.proposal?.customerFurnished, rows);
+
+  // While accepted, an older client's rename keeps the rows, and changing them is refused.
+  ok(call('proposal.put_row', { jobId, baseRevision: 9, requestId: 'tile-again', list: 'customer_furnished', rowId: 'tile', text: 'Synthetic floor tile' }));
+  ok(call('estimate.set_tax_rate', { jobId, baseRevision: 10, requestId: 'tax', taxRateBps: 0 }));
+  ok(call('estimate.accept', { jobId, requestId: 'accept' }));
+  const locked = store.readJob(jobId)!;
+  const { customerFurnished: _lockedRows, ...lockedLegacy } = locked.snapshot.draft!.proposal!;
+  const renamed = renameEstimateLine(locked.snapshot.draft!, 'exterior-doors', 'Synthetic renamed doors');
+  assert.equal(appSave(store, jobId, 'legacy-locked-rename', locked.revision, { ...locked.snapshot, draft: { ...renamed, proposal: lockedLegacy } }).status, 'accepted');
+  assert.deepEqual(furnished(), [rows[0]]);
+  const lockedNow = store.readJob(jobId)!;
+  appRefusal(() => appSave(store, jobId, 'locked-clear', lockedNow.revision, {
+    ...lockedNow.snapshot, draft: removeProposalRow(lockedNow.snapshot.draft!, 'customer_furnished', 'tile') }), 'estimate_locked');
+  refused(call('proposal.remove_row', { jobId, baseRevision: lockedNow.revision, requestId: 'locked-remove', list: 'customer_furnished', rowId: 'tile' }), 'estimate_locked');
+  assert.deepEqual(furnished(), [rows[0]]);
+}));
+
 test('a pre-tax estimate normalizes on read and saves tax fields only on the next revision', () => withStore((store) => {
   const { snapshot } = JSON.parse(readFileSync(new URL('../checks/fixtures/estimate-before-tax.json', import.meta.url), 'utf8')) as { snapshot: JobSnapshot };
   const { jobId } = snapshot;
