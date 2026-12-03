@@ -143,7 +143,16 @@ export function createDrawsStore(directory: string): DrawsStore {
   function save(database: Database) {
     const tempPath = `${databasePath}.tmp`;
     writeFileSync(tempPath, `${JSON.stringify(database)}\n`);
-    renameStoreFile(tempPath, databasePath);
+    try {
+      renameStoreFile(tempPath, databasePath);
+    } catch (error) {
+      // The shared bounded retry gives up with a sharing-class error only after its last attempt. Only that error, from
+      // this final draws.json replacement, is marked `drawsSaveHeld` on the same object and rethrown, so a caller that
+      // can answer with a retryable refusal may. The previous draws.json is still in place, nothing was committed, and
+      // the next save reuses the fixed temp file. A temp-file write error and any other error are not marked.
+      if (isSharingError(error)) Object.defineProperty(error, 'drawsSaveHeld', { value: true });
+      throw error;
+    }
   }
 
   function requireId(jobId: string) {

@@ -77,7 +77,8 @@ export function AcceptEstimateAction({ jobId, blocked, estimateRevision, lines, 
       onAccepted();
       return;
     }
-    if (outcome.code !== 'server_unreachable') setRequestId(newRequestId('accept'));
+    // A lost answer, or a held Draws file that committed nothing (draws_save_busy), keeps this ID for the retry.
+    if (outcome.code !== 'server_unreachable' && outcome.code !== 'draws_save_busy') setRequestId(newRequestId('accept'));
     setError(outcome);
   }
 

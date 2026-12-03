@@ -55,7 +55,8 @@ export async function syncDrawsOnce(
     access.set(accepted);
     return 'sent';
   }
-  if (answer.ok || answer.code === 'server_unreachable' || answer.code === 'store_damaged') {
+  // A held draws.json (423 draws_save_busy) committed nothing: it takes the same check-then-retry with this request ID.
+  if (answer.ok || answer.code === 'server_unreachable' || answer.code === 'store_damaged' || answer.code === 'draws_save_busy') {
     access.set(applyUnknown(latest, request.requestId, options.retryScheduled));
     return 'unknown';
   }

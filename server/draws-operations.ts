@@ -113,6 +113,7 @@ const drawsRefusals: Record<string, number> = {
   invoice_text_unsupported: 422,
   document_write_unverified: 503,
   document_write_busy: 423,
+  draws_save_busy: 423,
   draw_invoice_not_saved: 503,
   paper_not_saved: 503,
 };
@@ -290,11 +291,27 @@ function writeAnswer(jobs: JobStore | null, jobId: string, applied: DrawsApplyRe
   };
 }
 
+/**
+ * Run one Draws store write, answering a draws.json replacement that Windows still held after the store's bounded retry
+ * with `draws_save_busy`, HTTP 423. Only the error the store marks `drawsSaveHeld` becomes the refusal: the Draw book
+ * change was not committed and no receipt was recorded, so the same request can be sent again. The rename error stays on
+ * the server as the cause; the answer names no local path. Replay, stale and rule refusals are answered before the save
+ * and are unchanged, and any other error is thrown as it is.
+ */
+function heldDrawsSave(jobId: string, write: () => DrawsApplyResult): DrawsApplyResult {
+  try {
+    return write();
+  } catch (error) {
+    if ((error as { drawsSaveHeld?: unknown } | null)?.drawsSaveHeld !== true) throw error;
+    throw Object.assign(new DrawsRefusal('draws_save_busy', undefined, { jobId }), { cause: error });
+  }
+}
+
 /** A revisioned write: the store checks replay and the base revision, then `change` runs against the saved book. */
 function revisionedWrite(jobs: JobStore | null, context: DrawsContext, name: string, input: Record<string, unknown>, change: (book: DrawBook) => DrawsChange) {
   const jobId = input.jobId as string;
   const request = { ...writeRequest(context, name, input), baseRevision: input.baseRevision as number };
-  return writeAnswer(jobs, jobId, context.store.apply(jobId, request, (book) => guarded(() => change(book))), input);
+  return writeAnswer(jobs, jobId, heldDrawsSave(jobId, () => context.store.apply(jobId, request, (book) => guarded(() => change(book)))), input);
 }
 
 /**
@@ -311,7 +328,7 @@ export function createDrawBook(context: DrawsContext, name: string, input: Recor
     if (book.jobId !== jobId) throw new DrawsError('book_job_mismatch');
     return { book, data: null };
   };
-  return writeAnswer(null, jobId, context.store.create(jobId, writeRequest(context, name, input), () => guarded(build)), input);
+  return writeAnswer(null, jobId, heldDrawsSave(jobId, () => context.store.create(jobId, writeRequest(context, name, input), () => guarded(build))), input);
 }
 
 function readRecord(jobs: JobStore | null, store: DrawsStore, jobId: string): DrawsRecord {
@@ -1083,9 +1100,9 @@ const acceptEstimate: OperationDefinition = {
       assertBookComputable(next);
       return { book: next, data: null };
     });
-    const applied = existing
+    const applied = heldDrawsSave(jobId, () => existing
       ? context.store.apply(jobId, { ...request, baseRevision: existing.revision }, accept)
-      : context.store.create(jobId, request, accept);
+      : context.store.create(jobId, request, accept));
     if (applied.status === 'accepted') {
       // A committed acceptance owns its record even if publication must resume on a later read, replay, or startup.
       try {
@@ -1125,13 +1142,13 @@ const unlockEstimate: OperationDefinition = {
     const reason = (input.reason as string).trim();
     if (!reason) invalid('reason', 'enter a reason for unlocking the estimate');
     const request = { ...writeRequest(context, 'estimate.unlock', input), baseRevision: input.baseRevision as number };
-    const applied = context.store.apply(jobId, request, (book) => {
+    const applied = heldDrawsSave(jobId, () => context.store.apply(jobId, request, (book) => {
       const job = readJobOrThrow(operationContext.store, jobId);
       const lock = estimateLockState(operationContext.store, context.store.read(jobId), job);
       if (!lock.locked) throw new DrawsRefusal('estimate_already_unlocked');
       const unlock = { kind: 'unlocked' as const, actor: context.actor, at: request.meta.at, reason };
       return { book: { ...book, estimateHistory: [...lock.history, unlock] }, data: null };
-    });
+    }));
     return writeAnswer(operationContext.store, jobId, applied, input);
   },
 };
