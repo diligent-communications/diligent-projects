@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Actor } from '../src/jobs/revision.ts';
 import type { DeviceCommand, DeviceOutcome, DeviceScan, DeviceSession, DeviceSnapshot } from '../src/offline/device-edits.ts';
 import { OperationFailure, invalid } from './catalog.ts';
 import { isStorageId, type JobStore } from './job-store.ts';
+import { stageDeviceMailbox } from './jobs-stage.ts';
 import { isSharingError, renameStoreFile } from './rename-store-file.ts';
 
 const liveMs = 4_000;
@@ -48,17 +49,22 @@ function openMailbox(store: JobStore) {
 
   /**
    * A claim is durable before the browser receives it. Mirrors and receipts are outside business history.
-   * A temp-write error, and any rename error that `held` does not map, propagates unchanged. `held` sees only a
-   * sharing-class error from the final rename, which the shared retry rethrows after its last attempt.
+   * Each write stages under its own name, owned by a record (see jobs-stage), so a stage Windows still holds never blocks
+   * the next write; the earlier fixed `device-edits.json.new` is never reused. A stage-write error, and any rename error
+   * that `held` does not map, propagates unchanged. `held` sees only a sharing-class error from the final rename, which
+   * the shared retry rethrows after its last attempt.
    */
   function persist(mail: Mail, held?: (error: unknown) => unknown) {
-    const temporary = `${path}.new`;
-    writeFileSync(temporary, JSON.stringify(mail));
+    const stage = stageDeviceMailbox(store.directory, JSON.stringify(mail));
     try {
-      renameStoreFile(temporary, path);
+      renameStoreFile(stage.path, path);
     } catch (error) {
+      // Remove this write's stage while Windows allows it; a stage it still holds stays with its record for the
+      // listener's startup and idle passes.
+      stage.release();
       throw held && isSharingError(error) ? held(error) : error;
     }
+    stage.published();
   }
 
   function activeSession(owner: DeviceSession, now: number) {

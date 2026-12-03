@@ -14,6 +14,7 @@ import { createDraft, setLineAmount } from '../src/draws/engine.ts';
 import { syntheticDrawBook } from '../src/draws/fixtures.ts';
 import { issueDraw } from '../src/draws/packet.ts';
 import { billingStoreFor } from './billing-store.ts';
+import { deviceMailboxFor } from './device-edits-mailbox.ts';
 import { drawsStoreFor, type DrawsRecord } from './draws-store.ts';
 import { createJobStore } from './job-store.ts';
 import { runOperation, storeDocument, type OperationAnswer } from './operations.ts';
@@ -327,6 +328,37 @@ const preload = `data:text/javascript,${encodeURIComponent(`
         }
       }
       return renameSchedule(from, to);
+    };
+    syncBuiltinESMExports();
+  }
+  // Device mailbox stage maintenance: hold mailbox stages like a Windows handle would while held-mailbox-test exists.
+  if (process.env.PROJECTS_TEST_MAILBOX_STAGE_HOLD) {
+    const unlinkMailbox = fs.unlinkSync;
+    const mailboxStage = /^device-edits[.]json[.][0-9a-f-]{36}[.]tmp$/;
+    fs.unlinkSync = (target) => {
+      if (mailboxStage.test(basename(String(target))) && fs.existsSync('held-mailbox-test')) {
+        throw Object.assign(new Error('synthetic mailbox stage still open'), { code: 'EBUSY' });
+      }
+      return unlinkMailbox(target);
+    };
+    syncBuiltinESMExports();
+  }
+  // Native mailbox hold: once mailbox-hold-armed exists, at the next device-edits.json replacement tell the test which
+  // stage is about to be renamed and wait until it has opened that stage with a real Windows handle (mailbox-hold-ready).
+  if (process.env.PROJECTS_TEST_MAILBOX_NATIVE_HOLD) {
+    const renameMailbox = fs.renameSync;
+    let announced = false;
+    fs.renameSync = (from, to) => {
+      if (!announced && basename(String(to)) === 'device-edits.json' && fs.existsSync('mailbox-hold-armed')) {
+        announced = true;
+        process.send({ kind: 'mailboxStaging', path: String(from) });
+        const sleeper = new Int32Array(new SharedArrayBuffer(4));
+        for (let waited = 0; !fs.existsSync('mailbox-hold-ready'); waited += 10) {
+          if (waited > 20000) throw new Error('the test did not hold the mailbox stage');
+          wait(sleeper, 0, 0, 10);
+        }
+      }
+      return renameMailbox(from, to);
     };
     syncBuiltinESMExports();
   }
@@ -2218,6 +2250,166 @@ test('native Windows: a Schedule stage held through every rename answers 423, su
     assert.ok(replay.ok && (replay.result as { replayed: boolean }).replayed, JSON.stringify(replay));
     const stored = (JSON.parse(readFileSync(schedulesPath, 'utf8')) as { schedules: Record<string, { requests: Record<string, unknown> }> }).schedules[scheduleJob]!;
     assert.deepEqual(Object.keys(stored.requests), ['seed-schedule', 'native-held-anchor'], 'one receipt each');
+  } finally {
+    await unlock();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Device-edits mailbox stages: the same custody as the store saves, for device-edits.json. Synthetic mailbox only.
+
+const mailboxStageName = /^device-edits\.json\.[0-9a-f-]{36}\.tmp$/;
+const mailboxOwner = { profileId: 'synthetic-profile', sessionId: 'synthetic-page' };
+const mailboxScan = { status: 'ready' as const, subjects: [{ subject: 'schedule/synthetic-job', version: 'v1', value: {}, actions: [{ action: 'check_now', label: 'Check now' }] }] };
+const mailboxSubject = 'synthetic-profile/schedule/synthetic-job';
+const mailboxRecords = (directory: string) => readdirSync(directory).filter((name) => name.startsWith('.staging-device-edits+'));
+
+/** An app-owned mailbox stage left by a refused choice whose stage Windows would not release, plus earlier stages. */
+function mailboxLeftovers(f: ReturnType<typeof fixture>) {
+  const mailbox = deviceMailboxFor(f.jobs);
+  mailbox.exchange(mailboxOwner, mailboxScan);
+  const mailboxPath = join(f.jobs.directory, 'device-edits.json');
+  const offer = (mailbox.read(mailboxSubject) as { actions: { action: string; token: string }[] }).actions[0]!;
+  const rename = fs.renameSync;
+  const unlink = fs.unlinkSync;
+  fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+    if (basename(String(to)) === 'device-edits.json') throw Object.assign(new Error('synthetic EBUSY replacing the mailbox'), { code: 'EBUSY' });
+    return rename(from, to);
+  }) as typeof fs.renameSync;
+  fs.unlinkSync = ((path: fs.PathLike) => {
+    if (mailboxStageName.test(basename(String(path)))) throw Object.assign(new Error('synthetic EBUSY removing'), { code: 'EBUSY' });
+    return unlink(path);
+  }) as typeof fs.unlinkSync;
+  syncBuiltinESMExports();
+  try {
+    const refused = runOperation(f.jobs, 'device_edits.act', { subject: mailboxSubject, requestId: 'held-choice', version: 'v1', action: offer.action, token: offer.token }, actor);
+    assert.ok(!refused.ok && refused.error.code === 'device_choice_busy', JSON.stringify(refused));
+  } finally {
+    fs.renameSync = rename;
+    fs.unlinkSync = unlink;
+    syncBuiltinESMExports();
+  }
+  const owned = join(f.jobs.directory, readdirSync(f.jobs.directory).find((name) => mailboxStageName.test(name))!);
+  const legacy = join(f.jobs.directory, 'device-edits.json.new');
+  writeFileSync(legacy, readFileSync(mailboxPath));
+  const unowned = join(f.jobs.directory, 'device-edits.json.0f1e2d3c-4b5a-4968-8776-5a4b3c2d1e0f.tmp');
+  writeFileSync(unowned, readFileSync(mailboxPath));
+  return { owned, legacy, unowned, mailboxPath, records: () => mailboxRecords(f.jobs.directory) };
+}
+
+test('the winning startup reclaims an app-owned mailbox stage and keeps the earlier fixed and unowned stages', { timeout: 15000 }, async (t) => {
+  const f = fixture(t);
+  const left = mailboxLeftovers(f);
+  const mailbox = readFileSync(left.mailboxPath);
+  const legacy = readFileSync(left.legacy);
+  const api = f.start();
+  await api.next('bound');
+  assert.match(await api.ready, /local api pid/);
+  assert.equal(existsSync(left.owned), false, 'startup verified the record and removed the stage');
+  assert.deepEqual(left.records(), []);
+  assert.deepEqual(readFileSync(left.legacy), legacy);
+  assert.deepEqual(readFileSync(left.unowned), legacy);
+  assert.deepEqual(readFileSync(left.mailboxPath), mailbox, 'device-edits.json is untouched: cleanup never publishes');
+  assert.doesNotMatch(api.stderr(), /device mailbox stages kept/);
+});
+
+test('an idle listener reclaims a held mailbox stage once released, and a launch that lost the bind removes nothing', { timeout: 20000 }, async (t) => {
+  const f = fixture(t);
+  const left = mailboxLeftovers(f);
+  writeFileSync(join(f.directory, 'held-mailbox-test'), '');
+  const winner = f.start(0, '', { PROJECTS_TEST_MAILBOX_STAGE_HOLD: '1', PROJECTS_TEST_IDLE_MS: '50' });
+  const port = await winner.next('bound');
+  assert.match(await winner.ready, /local api pid/);
+  assert.match(winner.stderr(), /device mailbox stages kept for a later attempt: 1/);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.ok(existsSync(left.owned));
+  const duplicate = await f.start(port).exited;
+  assert.equal(duplicate.code, 1);
+  assert.match(duplicate.stderr, /EADDRINUSE/);
+  assert.doesNotMatch(duplicate.stdout + duplicate.stderr, /local api pid|stages kept/);
+  assert.ok(existsSync(left.owned), 'the launch that lost the bind did no maintenance');
+  rmSync(join(f.directory, 'held-mailbox-test'));
+  await eventually(() => !existsSync(left.owned) && left.records().length === 0, 'idle mailbox stage recovery');
+  assert.ok(existsSync(left.legacy));
+  assert.ok(existsSync(left.unowned));
+});
+
+/** The synthetic device page's own route, with the same-origin headers the page sends. */
+function devicePage(port: number, route: string, body: Record<string, unknown>) {
+  return new Promise<{ status: number; text: string }>((resolve, reject) => {
+    const req = request(`http://127.0.0.1:${port}/api/device-page/${route}`, {
+      method: 'POST', agent: false,
+      headers: { 'content-type': 'application/json', origin: `http://127.0.0.1:${port}`, 'sec-fetch-site': 'same-origin' },
+    }, (res) => {
+      let text = '';
+      res.setEncoding('utf8').on('data', (chunk: string) => { text += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, text }));
+      res.on('error', reject);
+    });
+    req.on('error', reject);
+    req.end(JSON.stringify({ ...mailboxOwner, ...body }));
+  });
+}
+
+test('native Windows: a held mailbox stage answers 423 for a choice, survives a restart, the exact retry is accepted once, and it is reclaimed after release', {
+  timeout: 60000, skip: process.platform !== 'win32' && 'needs native Windows file sharing',
+}, async (t) => {
+  const f = fixture(t);
+  const mailboxPath = join(f.jobs.directory, 'device-edits.json');
+  const first = f.start(0, '', { PROJECTS_TEST_MAILBOX_NATIVE_HOLD: '1' });
+  const firstPort = await first.next('bound');
+  assert.match(await first.ready, /local api pid/);
+  assert.equal((await devicePage(firstPort, 'exchange', { scan: mailboxScan })).status, 200);
+  const read = await call(t, firstPort, 'device_edits.read', { subject: mailboxSubject }).answer;
+  assert.ok(read.ok, JSON.stringify(read));
+  const offer = (read.result as { actions: { action: string; token: string }[] }).actions[0]!;
+  const choice = { subject: mailboxSubject, requestId: 'native-held-choice', version: 'v1', action: offer.action, token: offer.token };
+  const previous = readFileSync(mailboxPath);
+
+  writeFileSync(join(f.directory, 'mailbox-hold-armed'), '');
+  const pending = call(t, firstPort, 'device_edits.act', choice).answer;
+  const stage = (await first.message('mailboxStaging')).path!;
+  assert.match(basename(stage), mailboxStageName, 'the actual source of the first rename onto device-edits.json');
+  const hold = await holdNatively(t, stage, 'Read');
+  let released = false;
+  const unlock = async () => {
+    if (!released) {
+      released = true;
+      await hold();
+    }
+  };
+  try {
+    writeFileSync(join(f.directory, 'mailbox-hold-ready'), '');
+    const held = await pending;
+    assert.ok(!held.ok, JSON.stringify(held));
+    assert.equal(held.error.code, 'device_choice_busy');
+    assert.equal(JSON.stringify(held).includes(f.directory), false);
+    assert.deepEqual(readFileSync(mailboxPath), previous, 'the previous mailbox is unchanged: no receipt');
+    assert.ok(existsSync(stage), 'the held stage stays');
+    assert.equal(mailboxRecords(f.jobs.directory).length, 1, 'with its record');
+    first.stop();
+    await first.exited;
+
+    const second = f.start(0, '', { PROJECTS_TEST_IDLE_MS: '100' });
+    const port = await second.next('bound');
+    assert.match(await second.ready, /local api pid/);
+    assert.match(second.stderr(), /device mailbox stages kept for a later attempt: 1/);
+    // The page's lease lives in the listener; the same page exchanges again with the same draft.
+    assert.equal((await devicePage(port, 'exchange', { scan: mailboxScan })).status, 200);
+    const accepted = await call(t, port, 'device_edits.act', choice).answer;
+    assert.ok(accepted.ok, JSON.stringify(accepted));
+    const result = accepted.result as { status: string; expiresAt: number };
+    assert.equal(result.status, 'accepted');
+    assert.ok(existsSync(stage), 'still held, still kept');
+
+    await unlock();
+    await eventually(() => !existsSync(stage) && mailboxRecords(f.jobs.directory).length === 0,
+      'idle mailbox stage recovery after the handle closed', 15000);
+    const replay = await call(t, port, 'device_edits.act', choice).answer;
+    assert.ok(replay.ok, JSON.stringify(replay));
+    assert.deepEqual(replay.result, accepted.result, 'the replay keeps the original expiresAt');
+    const receipts = (JSON.parse(readFileSync(mailboxPath, 'utf8')) as { receipts: { command: { requestId: string } }[] }).receipts;
+    assert.deepEqual(receipts.map((receipt) => receipt.command.requestId), ['native-held-choice'], 'accepted once');
   } finally {
     await unlock();
   }

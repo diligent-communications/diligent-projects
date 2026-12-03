@@ -34,7 +34,9 @@ const chunkSize = 64 * 1024;
 
 function leftOut(path: string) {
   const name = path.split('/').at(-1)!;
-  return path === 'device-edits.json' || name.endsWith('.tmp') || name.startsWith('.staging-') || name.startsWith('.meta-');
+  // The device mailbox, and the fixed stage earlier versions wrote it through, are relay state, not business records.
+  return path === 'device-edits.json' || path === 'device-edits.json.new'
+    || name.endsWith('.tmp') || name.startsWith('.staging-') || name.startsWith('.meta-');
 }
 
 export function safeBackupPath(path: string) {
