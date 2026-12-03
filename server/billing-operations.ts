@@ -34,7 +34,7 @@ import { readBusinessLogo, storeBusinessLogo } from './billing-logo.ts';
 import type { JobStore } from './job-store.ts';
 import { drawsStoreFor, ownValue } from './draws-store.ts';
 import { checkDrawInvoiceVoidable, finishPendingDrawInvoices } from './draw-invoices.ts';
-import { finishStandaloneInvoicePaper, keepDrawPaper, stageInvoicePaper } from './paper-operations.ts';
+import { finishInvoicePaper, keepDrawPaper, stageInvoicePaper } from './paper-operations.ts';
 import { paperStore } from './paper-store.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -203,7 +203,7 @@ function write(context: OperationContext, name: string, input: Record<string, un
   }
   if (name === 'billing.void_invoice') {
     const invoice = ownValue(store.read().invoices, input.invoiceId as string);
-    if (invoice?.status === 'issued') finishStandaloneInvoicePaper(store, invoice);
+    if (invoice?.status === 'issued') finishInvoicePaper(store, invoice);
   }
   const applied = store.write(request, (database) => guarded(() => change(database, input, context)));
   if (applied.status === 'rejected') throw new BillingRefusal('request_id_reused', 'This requestId was already used for a different request. Nothing was saved.', { requestId: input.requestId });
@@ -211,7 +211,7 @@ function write(context: OperationContext, name: string, input: Record<string, un
     // A committed issue or void owns its record even if publication must resume on a later read or startup.
     try {
       const invoice = ownValue(store.read().invoices, input.invoiceId as string);
-      if (invoice) finishStandaloneInvoicePaper(store, invoice);
+      if (invoice) finishInvoicePaper(store, invoice);
     } catch {
       // The committed reference and verified staged bytes remain the durable recovery record.
     }
@@ -780,17 +780,23 @@ const voidInvoice = writeOperation(
     const reason = (input.reason as string).trim();
     if (!reason) invalid('reason', 'must not be blank');
     const voidedAt = context.now();
-    const packetPaper = invoice.packetPaper && (() => {
-      const files = paperStore(context.store.directory);
-      const paper = files.readPreview(invoice.packetPaper);
-      const file = files.read(invoice.packetPaper.sha256);
-      return keepDrawPaper(context.store.directory, { ...paper, mark: 'VOID' }, invoice.invoiceId, file.fileName, voidedAt);
-    })();
-    const paper = invoice.kind === 'standalone' && invoice.issue?.paper && stageInvoicePaper(
+    const files = paperStore(context.store.directory);
+    const originalPacket = invoice.packetPaper
+      ? { paper: files.readPreview(invoice.packetPaper), fileName: files.read(invoice.packetPaper.sha256).fileName }
+      : undefined;
+    const originalInvoice = invoice.issue?.paper ? files.readPreview(invoice.issue.paper) : undefined;
+    const paper = originalInvoice && stageInvoicePaper(
       context.store.directory,
-      { ...paperStore(context.store.directory).readPreview(invoice.issue.paper), mark: 'VOID' },
+      { ...originalInvoice, mark: 'VOID' },
       invoice.invoiceId,
       invoice.number!,
+      voidedAt,
+    );
+    const packetPaper = originalPacket && keepDrawPaper(
+      context.store.directory,
+      { ...originalPacket.paper, mark: 'VOID' },
+      invoice.invoiceId,
+      originalPacket.fileName,
       voidedAt,
     );
     invoice.status = 'void';

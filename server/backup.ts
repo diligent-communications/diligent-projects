@@ -138,13 +138,15 @@ const table = (value: unknown) => (value && typeof value === 'object' && !Array.
 type CommittedPaper = { reference: unknown; staged: boolean; label: string; details: Record<string, unknown> };
 
 /**
- * Every kept PDF that the snapshotted Billing and Draws records commit to: each kept standalone invoice, each Draw
- * invoice's packet, the void copy of a voided one beside its original, and each issued Draw's packet. Records from
- * before kept PDFs refer to none; a standalone issue promising a kept layout without a reference is incomplete.
+ * Every kept PDF that the snapshotted Billing and Draws records commit to: each kept standalone or Draw composite
+ * invoice, each Draw invoice's packet, the void copy of a voided one beside its original, each issued Draw's packet,
+ * and an issued Draw's prepared composite before Billing writes its invoice. Records from before kept PDFs refer to
+ * none; an issue promising a kept layout without a reference is incomplete.
  */
 function committedPapers(billing: Record<string, unknown>, draws: Record<string, unknown>): CommittedPaper[] {
   const papers: CommittedPaper[] = [];
-  for (const value of Object.values(table(billing.invoices))) {
+  const billingInvoices = table(billing.invoices);
+  for (const value of Object.values(billingInvoices)) {
     const invoice = table(value);
     const named = { invoiceId: invoice.invoiceId, number: invoice.number };
     const issue = table(invoice.issue);
@@ -155,11 +157,11 @@ function committedPapers(billing: Record<string, unknown>, draws: Record<string,
     if (voided.packetPaper !== undefined) {
       papers.push({ reference: voided.packetPaper, staged: false, label: 'the void copy of invoice ' + String(invoice.number), details: { ...named, paper: 'void' } });
     }
-    const expectsKeptIssue = issue.paper !== undefined || (invoice.kind === 'standalone' && issue.invoiceLayout !== undefined);
+    const expectsKeptIssue = issue.paper !== undefined || issue.invoiceLayout !== undefined;
     if (expectsKeptIssue) {
       papers.push({ reference: issue.paper, staged: issue.paperStaged === true, label: 'invoice ' + String(invoice.number), details: { ...named, paper: 'invoice' } });
     }
-    const expectsKeptVoid = voided.paper !== undefined || (invoice.kind === 'standalone' && invoice.status === 'void' && expectsKeptIssue);
+    const expectsKeptVoid = voided.paper !== undefined || (invoice.status === 'void' && expectsKeptIssue);
     if (expectsKeptVoid) {
       papers.push({ reference: voided.paper, staged: voided.paperStaged === true, label: 'the void copy of invoice ' + String(invoice.number), details: { ...named, paper: 'void' } });
     }
@@ -171,6 +173,16 @@ function committedPapers(billing: Record<string, unknown>, draws: Record<string,
       const issue = table(draw.issue);
       if (issue.paper !== undefined) {
         papers.push({ reference: issue.paper, staged: false, label: 'Draw ' + String(issue.drawNumber) + ' of job ' + jobId, details: { jobId, drawId: draw.drawId, paper: 'draw' } });
+      }
+      const prepared = table(issue.preparedInvoice);
+      const inBilling = typeof issue.invoiceId === 'string' && Object.prototype.hasOwnProperty.call(billingInvoices, issue.invoiceId);
+      if (draw.status === 'issued' && !inBilling && (prepared.invoicePaper !== undefined || prepared.invoiceLayout !== undefined)) {
+        papers.push({
+          reference: prepared.invoicePaper,
+          staged: true,
+          label: 'the invoice of Draw ' + String(issue.drawNumber) + ' of job ' + jobId,
+          details: { jobId, drawId: draw.drawId, ...(typeof issue.invoiceId === 'string' ? { invoiceId: issue.invoiceId } : {}), paper: 'draw_invoice' },
+        });
       }
     }
   }
@@ -290,24 +302,29 @@ export function backupManifest(directory: string, madeAt: string): BackupManifes
   return snapshot(directory, madeAt).manifest;
 }
 
-/** Resolve an authorized staged standalone paper alias when canonical publication has not finished yet. */
+function readOptionalRecord(directory: string, entries: readonly InventoryEntry[], recordPath: string): Record<string, unknown> | undefined {
+  const entry = entries.find((item) => !item.unclaimed && item.path === recordPath);
+  if (!entry) return {};
+  const chunks: Buffer[] = [];
+  fingerprint(directory, entry.sourcePath, (bytes) => chunks.push(bytes));
+  try {
+    const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Resolve an authorized staged invoice paper alias when canonical publication has not finished yet. */
 function stagedBackupSource(directory: string, entries: readonly InventoryEntry[], path: string): string | undefined {
   const match = /^paper\/([a-f0-9]{64})\/file\.(pdf|json)$/.exec(path);
   if (!match) return undefined;
   const [, dirSha, extension] = match as unknown as [string, string, 'pdf' | 'json'];
-  const billingEntry = entries.find((entry) => !entry.unclaimed && entry.path === billingBackupFiles.record);
-  if (!billingEntry) return undefined;
-  const chunks: Buffer[] = [];
-  fingerprint(directory, billingEntry.sourcePath, (bytes) => chunks.push(bytes));
-  let billing: Record<string, unknown>;
-  try {
-    const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
-    billing = parsed as Record<string, unknown>;
-  } catch {
-    return undefined;
-  }
-  const authorized = committedPapers(billing, {}).find((paper) => {
+  const billing = readOptionalRecord(directory, entries, billingBackupFiles.record);
+  const draws = readOptionalRecord(directory, entries, drawsBackupFiles.record);
+  if (!billing || !draws) return undefined;
+  const authorized = committedPapers(billing, draws).find((paper) => {
     if (!paper.staged) return false;
     const { sha256, previewSha256 } = table(paper.reference);
     return sha256 === dirSha && typeof previewSha256 === 'string';
