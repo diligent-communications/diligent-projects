@@ -2,7 +2,7 @@ import type { jsPDF } from 'jspdf';
 import type { PaperIdentity } from './paper.ts';
 import { paperFallbackFonts, type PaperFallbackFont } from './paper-text.ts';
 
-type Face = 'plain' | 'bold' | 'italic' | 'script';
+type Face = 'plain' | 'bold' | 'italic' | 'serif' | 'script';
 
 /** The jsPDF adapter. Only this module calls the engine. */
 export function pdfWriter(
@@ -52,6 +52,7 @@ export function pdfWriter(
     plain: ['helvetica', 'normal'],
     bold: ['helvetica', 'bold'],
     italic: ['helvetica', 'italic'],
+    serif: ['times', 'normal'],
     script: [scriptName, 'normal'],
   };
   let page = 0;
