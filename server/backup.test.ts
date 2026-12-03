@@ -57,7 +57,7 @@ async function start(t: TestContext, directory: string) {
   const url = 'http://127.0.0.1:' + address.port;
   return {
     store, url,
-    call: (name: string, input: Record<string, unknown> = {}) => runOperation(store, name, input, actor, () => at),
+    call: (name: string, input: Record<string, unknown> = {}) => runOperation(store, name, input, actor, () => at, () => at.slice(0, 10)),
     async post(name: string, input: Record<string, unknown> = {}) {
       const response = await fetch(url + '/api/operations/' + name, {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ actor, input }),
