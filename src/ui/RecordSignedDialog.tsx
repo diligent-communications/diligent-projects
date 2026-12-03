@@ -10,9 +10,11 @@ import {
 } from './record-signed-state';
 import './record-signed-dialog.css';
 
-export function acceptanceLine({ acceptedRevision, amountCents }: RecordAcceptance) {
-  const revision = `Accepted revision ${acceptedRevision}`;
-  return amountCents == null ? revision : `${revision} · ${contractorChargeLabel(amountCents)}`;
+export function acceptanceLine({ acceptedRevision, amountCents, projectName }: RecordAcceptance) {
+  const parts = [`Accepted revision ${acceptedRevision}`];
+  if (amountCents != null) parts.push(contractorChargeLabel(amountCents));
+  if (projectName?.trim()) parts.push(projectName.trim());
+  return parts.join(' · ');
 }
 
 type Dispatch = (event: RecordSignedEvent) => RecordSignedState;
@@ -141,9 +143,14 @@ export function RecordSignedDialog({ acceptance, lock, paper, verifiedPaper, ini
       return;
     }
     if (lock.acceptedRevision == null) return;
-    const lockedPaper = { acceptedRevision: lock.acceptedRevision, packetDigest: lock.packet?.digest ?? null };
+    const expectedContractSha = acceptance.contractPaperSha256 ?? null;
+    const lockedPaper: ShownPaper = {
+      acceptedRevision: lock.acceptedRevision,
+      packetDigest: lock.packet?.digest ?? null,
+      ...(expectedContractSha || lock.contractPaper?.sha256 ? { contractPaperSha256: lock.contractPaper?.sha256 ?? null } : {}),
+    };
     let live = true;
-    void readCurrentSigningPaper(acceptance.jobId).then((result) => {
+    void readCurrentSigningPaper(acceptance.jobId, expectedContractSha).then((result) => {
       if (!live || !result) return;
       if (result.kind === 'working' || !sameShownPaper(lockedPaper, result.paper)) {
         // The current paper moved between the lock and Preview reads.

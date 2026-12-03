@@ -1182,6 +1182,8 @@ const readEstimateLock: OperationDefinition = {
       acceptedDraft: saved?.snapshot.draft ?? null,
       packet,
       proposalPaper: lock.locked ? (frozen?.proposalPaper ?? null) : null,
+      contractPaper: lock.locked ? (frozen?.contractPaper ?? null) : null,
+      contractProjectName: lock.locked ? (frozen?.contractProjectName ?? null) : null,
     };
   },
 };

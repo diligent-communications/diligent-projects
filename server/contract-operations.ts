@@ -10,13 +10,18 @@ import {
 import { decodeBillDocument, DrawsRefusal, readAcceptedEstimatePacket, revisionedWrite, storeBillBytes, type DrawsContext } from './draws-operations.ts';
 import { drawsStoreFor, ownValue, sha256Bytes, type DrawsRecord } from './draws-store.ts';
 import { estimateLockState } from './estimate-lock.ts';
-import { finishProposalPaper, keepContractPaper } from './paper-operations.ts';
+import { finishProposalPaper, keepContractPaper, verifyKeptContractPaper } from './paper-operations.ts';
 
 function acceptedEstimate(context: OperationContext, record: DrawsRecord | null, jobId: string): ContractAcceptance {
   const job = readJobOrThrow(context.store, jobId);
   const { acceptedRevision, locked } = estimateLockState(context.store, record, job);
   const frozen = readAcceptedEstimatePacket(record?.book ?? null, acceptedRevision);
-  return { acceptedRevision, locked, packetDigest: frozen?.packet.digest ?? null };
+  return {
+    acceptedRevision,
+    locked,
+    packetDigest: frozen?.packet.digest ?? null,
+    contractPaper: frozen?.contractPaper ?? null,
+  };
 }
 
 function readOperation(
@@ -84,15 +89,25 @@ function writeOperation(
 export const contractOperations: readonly OperationDefinition[] = [
   readOperation('contract.read', 'Read contract standing', 'Read the current contract status, accepted estimate revision, packet digest and signing history.', {},
     (record, acceptance) => readContract(record?.book ?? null, acceptance)),
-  writeOperation('contract.record_signed', 'Record a contract signing', 'Record a customer’s signing of the latest accepted contract. A signed copy can be included now or attached later.', {
+  writeOperation('contract.record_signed', 'Record a contract signing', 'Record a customer’s signing of the latest accepted contract. Optionally bind exact packetDigest and contractPaperSha256 so a stale or damaged candidate cannot sign a different paper. A signed copy can be included now or attached later.', {
     signedBy: { type: 'string', description: 'Name of the customer who signed, up to 200 characters.' },
     signedOn: { type: 'string', description: 'Actual signing date (YYYY-MM-DD), today or earlier.' },
     estimateRevision: { type: 'integer', minimum: 1, description: 'Accepted estimate revision the customer signed. If omitted, use the latest acceptance.' },
+    packetDigest: { type: 'string', pattern: '^[a-f0-9]{64}$', description: 'Optional SHA-256 digest of the accepted estimate packet being signed. Refused with estimate_revision_changed if the current acceptance differs.' },
+    contractPaperSha256: { type: 'string', pattern: '^[a-f0-9]{64}$', description: 'Optional SHA-256 of the kept composed contract PDF being signed. Verified against the current acceptance and stored bytes before recording.' },
     ...copyFields,
   }, ['signedBy', 'signedOn'], (book, acceptance, input, context, audit, today) => {
     const recorded = recordContractSigning(book, acceptance, {
-      signedBy: input.signedBy as string, signedOn: input.signedOn as string, estimateRevision: input.estimateRevision as number | undefined,
+      signedBy: input.signedBy as string,
+      signedOn: input.signedOn as string,
+      estimateRevision: input.estimateRevision as number | undefined,
+      packetDigest: input.packetDigest as string | undefined,
+      contractPaperSha256: input.contractPaperSha256 as string | undefined,
     }, today(), audit);
+    const frozen = readAcceptedEstimatePacket(book, acceptance.acceptedRevision);
+    if (frozen && (frozen.contractPaper !== undefined || frozen.contractLayout !== undefined)) {
+      verifyKeptContractPaper(context.store.directory, book.jobId, frozen);
+    }
     return input.documentBase64 === undefined && input.document === undefined ? recorded : attachCopy(recorded.book, acceptance, context, input);
   }),
   writeOperation('contract.attach_signed_copy', 'Attach a signed contract copy', 'Attach the first copy to the current signing.', copyFields, ['documentBase64', 'document'],
@@ -124,7 +139,7 @@ export const contractOperations: readonly OperationDefinition[] = [
     idempotent: true,
     destructive: false,
     subject: 'Draw book',
-    app: 'Agents only for now',
+    app: 'Preview → Contract → Keep contract',
     appRoutes: [],
     input: {
       properties: writeFields(
@@ -148,7 +163,12 @@ export const contractOperations: readonly OperationDefinition[] = [
       const existing = draws.store.read(jobId);
       if (existing && !ownValue(existing.journal, requestId) && existing.revision === input.baseRevision) {
         const target = existing.book.acceptedPackets?.slice().reverse().find((item) => item.estimateRevision === input.estimateRevision);
-        if (target?.proposalPaperStaged) finishProposalPaper(draws.store, jobId, target);
+        const alreadySigned = target && liveContractSigning(existing.book, {
+          acceptedRevision: target.estimateRevision,
+          packetDigest: target.packet.digest,
+          locked: true,
+        });
+        if (target?.proposalPaperStaged && !alreadySigned) finishProposalPaper(draws.store, jobId, target);
       }
       return revisionedWrite(context.store, draws, 'contract.keep_paper', input, (book) => {
         const job = readJobOrThrow(context.store, jobId);
@@ -192,6 +212,23 @@ export const contractOperations: readonly OperationDefinition[] = [
               estimateRevision: entry.estimateRevision,
               packetDigest: entry.packet.digest,
               sha256: entry.contractPaper?.sha256 ?? null,
+            },
+          );
+        }
+        const liveSigning = liveContractSigning(book, {
+          acceptedRevision: entry.estimateRevision,
+          packetDigest: entry.packet.digest,
+          locked: true,
+        });
+        if (liveSigning) {
+          throw new DrawsRefusal(
+            'contract_already_signed',
+            'This accepted estimate already has a live signing without a kept contract PDF. Void that signing before keeping a new contract PDF.',
+            {
+              jobId,
+              estimateRevision: entry.estimateRevision,
+              packetDigest: entry.packet.digest,
+              signingId: liveSigning.signingId,
             },
           );
         }
