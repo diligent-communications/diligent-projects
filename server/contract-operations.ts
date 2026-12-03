@@ -286,5 +286,6 @@ export const contractWorkflow: Workflow = {
     paper_not_saved: 503,
     document_write_unverified: 503,
     document_write_busy: 423,
+    draws_save_busy: 423,
   },
 };
