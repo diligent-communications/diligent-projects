@@ -3,7 +3,7 @@ import { closeSync, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, open
 import { join } from 'node:path';
 import { maxLogoBytes, type BusinessLogo, type LogoMediaType } from '../src/billing/model.ts';
 import { OperationFailure } from './catalog.ts';
-import { renameStoreFile } from './rename-store-file.ts';
+import { isSharingError, renameStoreFile } from './rename-store-file.ts';
 
 const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const jpegSignature = Buffer.from([255, 216, 255]);
@@ -171,6 +171,9 @@ export function storeBusinessLogo(directory: string, encoded: string, metadata: 
       } catch {
         // Kept for a later save.
       }
+      // Only the shared retry's last sharing-class error, from this final rename, is marked `logoSaveHeld` on the same
+      // object, so set_logo can answer with its retryable refusal. A stage write error and any other error are not.
+      if (isSharingError(error)) Object.defineProperty(error, 'logoSaveHeld', { value: true });
       throw error;
     }
   }

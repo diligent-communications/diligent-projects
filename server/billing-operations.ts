@@ -76,7 +76,10 @@ const billingRefusals: Record<string, number> = {
   logo_not_set: 404,
   logo_digest_mismatch: 503,
   billing_save_busy: 423,
+  logo_save_busy: 423,
 };
+
+const logoSaveBusyMessage = 'The logo could not be saved because its file is in use by another program. Nothing was saved. Try again.';
 
 const billingSaveBusyMessage = 'The change could not be saved because the Billing file is in use by another program. Nothing was saved. Try again.';
 
@@ -431,7 +434,16 @@ const setLogo = writeOperation(
   (database, input, context) => {
     const settings = database.settings;
     checkBase('Billing settings', settings.revision, input.baseRevision);
-    settings.logo = storeBusinessLogo(context.store.directory, input.documentBase64 as string, input.document as Record<string, unknown>);
+    try {
+      settings.logo = storeBusinessLogo(context.store.directory, input.documentBase64 as string, input.document as Record<string, unknown>);
+    } catch (error) {
+      // Windows still held the staged logo after the bounded retry. Nothing was published or saved, so the same request
+      // can be sent again. The rename error stays as the cause.
+      if ((error as { logoSaveHeld?: unknown } | null)?.logoSaveHeld === true) {
+        throw Object.assign(new BillingRefusal('logo_save_busy', logoSaveBusyMessage), { cause: error });
+      }
+      throw error;
+    }
     settings.revision += 1;
     return { subject: 'settings', revision: settings.revision, data: { logo: settings.logo } };
   },

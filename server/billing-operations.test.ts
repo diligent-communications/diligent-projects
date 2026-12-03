@@ -750,7 +750,7 @@ test('another Billing rename error and a held stage write keep their own errors,
   assert.deepEqual(savedLedger(jobs), before);
 });
 
-test('the logo stays its own publication: a held logo rename is not billing_save_busy, and a held ledger after the logo is', (t) => {
+test('the logo stays its own publication: a held logo rename is logo_save_busy, and a held ledger after the logo is billing_save_busy', (t) => {
   const jobs = freshJobs();
   const call = caller(jobs);
   const logoSha = createHash('sha256').update(png).digest('hex');
@@ -766,8 +766,8 @@ test('the logo stays its own publication: a held logo rename is not billing_save
   } catch {
     logoAnswer = undefined;
   }
-  assert.ok(!logoAnswer?.ok);
-  assert.notEqual(logoAnswer && !logoAnswer.ok ? logoAnswer.error.code : null, 'billing_save_busy');
+  assert.ok(logoAnswer && !logoAnswer.ok);
+  if (logoAnswer && !logoAnswer.ok) assert.deepEqual([logoAnswer.error.code, httpStatus(logoAnswer)], ['logo_save_busy', 423], 'the logo publication answers for itself, not as a ledger save');
   assert.deepEqual(savedLedger(jobs), before);
   // The logo publishes, then the ledger save is held: the retryable refusal; the content-addressed logo is unreferenced.
   target = 'ledger';
