@@ -98,7 +98,15 @@ export function createDeviceBridgeClient(options: {
         const response = await send('finish', body);
         if (response.ok) return;
         if (response.status === 423) {
-          const refusal = await response.json().catch(() => null) as { code?: unknown } | null;
+          // Reading the body is still transport: an interruption or timeout here is retried like a failed request.
+          // Only a body that arrived and is not the mailbox refusal is final.
+          const text = await response.text();
+          let refusal: { code?: unknown } | null = null;
+          try {
+            refusal = JSON.parse(text) as { code?: unknown } | null;
+          } catch {
+            refusal = null;
+          }
           retry = refusal?.code === 'device_mailbox_busy';
         } else {
           retry = response.status >= 500;

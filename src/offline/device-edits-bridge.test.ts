@@ -7,7 +7,11 @@ import type { DeviceCommand, DeviceOutcome } from './device-edits.ts';
 // (423 device_mailbox_busy), a network failure or a server error, while the page is open and within a short budget
 // from its claim. It never claims again, runs the adapter again or recomputes the outcome. Synthetic data only.
 
-type Reply = { status: number; body?: unknown } | 'network';
+/**
+ * A fake answer: JSON `body`, or `raw` text exactly as delivered, or headers whose body stream then fails
+ * (`bodyFails`), or no answer at all (`network`).
+ */
+type Reply = { status: number; body?: unknown; raw?: string; bodyFails?: boolean } | 'network';
 type Sent = { route: string; body: string };
 
 const origin = 'http://127.0.0.1:5199';
@@ -40,7 +44,18 @@ function page(t: TestContext, finishReplies: Reply[], options: { claim?: Reply; 
   };
   const reply = (r: Reply) => {
     if (r === 'network') throw new TypeError('synthetic network failure');
-    return new Response(JSON.stringify(r.body ?? {}), { status: r.status, headers: { 'content-type': 'application/json' } });
+    const headers = { 'content-type': 'application/json' };
+    if (r.bodyFails) {
+      // The status and headers arrive, then the body stream is cut (an interruption or the request timeout).
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"error":"device_mail'));
+          controller.error(new TypeError('synthetic body interruption'));
+        },
+      });
+      return new Response(body, { status: r.status, headers });
+    }
+    return new Response(r.raw ?? JSON.stringify(r.body ?? {}), { status: r.status, headers });
   };
   let finishIndex = 0;
   const storage = memory();
@@ -166,4 +181,31 @@ test('a lost claim answer runs nothing and claims nothing again', async (t) => {
   assert.equal(p.sent.filter((entry) => entry.route === 'claim').length, 1);
   assert.equal(p.runs(), 0);
   assert.equal(p.finishes().length, 0);
+});
+
+test('a 423 whose body is cut after its headers is transport: the identical finish is delivered again, with one claim and one adapter run', async (t) => {
+  const p = page(t, [{ status: 423, bodyFails: true }, { status: 200, body: {} }]);
+  await settle(p);
+  const finishes = p.finishes();
+  assert.equal(finishes.length, 2);
+  assert.equal(finishes[0]!.body, finishes[1]!.body, 'the identical serialized finish');
+  assert.equal(p.sent.filter((entry) => entry.route === 'claim').length, 1, 'claimed once');
+  assert.equal(p.runs(), 1, 'the adapter ran once');
+  assert.deepEqual(p.waits, [650]);
+});
+
+test('a 423 whose body arrived but is malformed, empty or not the mailbox refusal is final', async (t) => {
+  for (const [name, final] of [
+    ['malformed', { status: 423, raw: '{"error":' }],
+    ['empty', { status: 423, raw: '' }],
+    ['null', { status: 423, raw: 'null' }],
+    ['other code', { status: 423, body: { code: 'device_choice_busy' } }],
+  ] as const) {
+    await t.test(name, async (st) => {
+      const p = page(st, [final, { status: 200 }]);
+      await settle(p);
+      assert.equal(p.finishes().length, 1);
+      assert.equal(p.runs(), 1);
+    });
+  }
 });
