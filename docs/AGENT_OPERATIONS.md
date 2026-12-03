@@ -363,8 +363,11 @@ Load a `wording-pack/v1` pack with a source and at least one named paper or list
 | Operation | Access | App | HTTP | CLI | MCP |
 | --- | --- | --- | --- | --- | --- |
 | `paper.letterhead` | read | Settings → Business → Letterhead: Preview… and PDF | `POST /api/operations/paper.letterhead` | `projects paper.letterhead --out <path>` | `paper_letterhead` |
+| `paper.estimate` | read | Preview → Proposal (working) → Download PDF | `POST /api/operations/paper.estimate` | `projects paper.estimate --jobId <id> --out <path>` | `paper_estimate` |
 | `paper.draw` | read | Draws → Packet → Download PDF, Billing → Download Draw packet | `POST /api/operations/paper.draw` | `projects paper.draw --jobId <id> --drawId <id> --out <path>` | `paper_draw` |
 | `paper.invoice` | read | Billing invoice → Preview or issued standalone invoice → Download PDF | `POST /api/operations/paper.invoice` | `projects paper.invoice --invoiceId <id> --out <path>` | `paper_invoice` |
+
+`paper.estimate` renders the Condensed customer proposal PDF (`proposal-condensed` v1) from a saved working estimate revision, current Settings, and live dated Schedule on default unlocked reads (matching `preview.read`). Pass `revision` to read a specific non-accepted revision without live Schedule dates, or `preview: true` to include the layout source and revision metadata for the Preview screen. Unsupported characters fail with `proposal_text_unsupported` (422) without changing saved text. Accepted revisions without a kept proposal PDF return `paper_not_kept` (404), and earlier accepted previews remain on the existing web layout.
 
 `paper.draw` renders a draft's payment application, Schedule of Values and billed change orders. An issued Draw returns its kept bytes and SHA-256. Pass `invoiceId` to reprint a particular issue, including the VOID PDF of an earlier invoice, or `preview: true` to include the frozen preview source. An older issued Draw without a kept file returns `paper_not_kept` and keeps its web reprint. A damaged kept file returns `paper_file_damaged`. `draws.reprint_packet` still returns the frozen Draw data.
 

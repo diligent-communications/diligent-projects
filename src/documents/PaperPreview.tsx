@@ -48,13 +48,23 @@ function FallbackPreview({ faces, children }: { faces: PaperFallbackFont[]; chil
   return children;
 }
 
-export function PaperPreview({ paper, logoUrl, textMode }: { paper: PaperDescription; logoUrl: string | null; textMode?: PaperTextMode }) {
-  const { width, height, pages } = framePaper(paper, textMode);
+export function FramedPaperPreview({
+  title,
+  framed,
+  logoUrl,
+  textMode,
+}: {
+  title: string;
+  framed: { width: number; height: number; pages: PaperCommand[][] };
+  logoUrl: string | null;
+  textMode?: PaperTextMode;
+}) {
+  const { width, height, pages } = framed;
   const content = (
     <div className="paper-preview">
       {pages.map((commands, index) => (
         <svg key={index} viewBox={`0 0 ${width} ${height}`} role="group"
-          aria-label={`${paper.title}, page ${index + 1} of ${pages.length}`}>
+          aria-label={`${title}, page ${index + 1} of ${pages.length}`}>
           <rect width={width} height={height} fill="white" />
           {commands.map((command, order) => <PaperElement key={order} command={command} logoUrl={logoUrl} />)}
         </svg>
@@ -64,4 +74,8 @@ export function PaperPreview({ paper, logoUrl, textMode }: { paper: PaperDescrip
   if (!textMode) return content;
   const faces = paperFallbackFaces(pages).sort();
   return faces.length ? <FallbackPreview key={faces.join(',')} faces={faces}>{content}</FallbackPreview> : content;
+}
+
+export function PaperPreview({ paper, logoUrl, textMode }: { paper: PaperDescription; logoUrl: string | null; textMode?: PaperTextMode }) {
+  return <FramedPaperPreview title={paper.title} framed={framePaper(paper, textMode)} logoUrl={logoUrl} textMode={textMode} />;
 }

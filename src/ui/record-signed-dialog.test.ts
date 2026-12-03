@@ -692,9 +692,9 @@ function previewReply(shown: ShownPaper, accepted = true) {
   } };
 }
 
-test('working proposal Print waits for this visit and uses the saved Schedule at the same Estimate revision', async () => {
+test('working proposal Download PDF waits for this visit and uses the saved Schedule at the same Estimate revision', async () => {
   const { PreviewScreen } = await vite.ssrLoadModule('/src/ui/PreviewScreen.tsx?wiring') as Preview;
-  const { PacketPreview } = await vite.ssrLoadModule('/src/ui/PacketPreview.tsx') as typeof import('./PacketPreview.tsx');
+  const { ProposalPaperPreview } = await vite.ssrLoadModule('/src/documents/ProposalPaperPreview.tsx') as typeof import('../documents/ProposalPaperPreview.tsx');
   const directory = mkdtempSync(join(tmpdir(), 'projects-proposal-print-'));
   const frame = hookFrame();
   const browser = new EventTarget();
@@ -703,8 +703,9 @@ test('working proposal Print waits for this visit and uses the saved Schedule at
   try {
     const store = createJobStore(directory);
     const jobId = 'synthetic-print';
+    const today = () => '2040-06-01';
     const operate = (name: string, input: Record<string, unknown> = {}) => {
-      const answer = runOperation(store, name, { jobId, ...input }, { kind: 'person' });
+      const answer = runOperation(store, name, { jobId, ...input }, { kind: 'person' }, undefined, today);
       if (!answer.ok) assert.fail(`${answer.error.code}: ${answer.error.message}`);
       return answer;
     };
@@ -712,6 +713,7 @@ test('working proposal Print waits for this visit and uses the saved Schedule at
     operate('estimate.start', { baseRevision: 1, requestId: 'start' });
     operate('schedule.start', { templateId: 'house-build-starter', anchorDate: '2040-06-04', requestId: 'schedule' });
     const { snapshot, revision } = store.readJob(jobId)!;
+    const downloads: { sha256: string; markup: string }[] = [];
     const props: Parameters<Preview['PreviewScreen']>[0] = {
       record: { snapshot, baseRevision: revision, pending: null, conflict: null, tabNotice: null, saveState: 'synced',
         documentSync: {}, documentLocal: {}, pinnedPreview: null, localRevision: 1, stored: true,
@@ -719,9 +721,16 @@ test('working proposal Print waits for this visit and uses the saved Schedule at
       unsavedEdit: false, loadRefreshSettled: true, refreshSavedCopy: async () => {},
       isCurrent: (record) => props.record === record, onPin: (record) => { props.record = record; },
       view: 'proposal', onViewChange: () => {},
+      onDownloadProposal: (file) => {
+        const paper = render().find((node) => node.type === ProposalPaperPreview);
+        assert.ok(paper);
+        downloads.push({ sha256: file.sha256, markup: renderToStaticMarkup(paper) });
+      },
     };
     let nextRead: Promise<Response> | undefined;
+    let nextPaper: Promise<Response> | undefined;
     let reads = 0;
+    let paperReads = 0;
     globalThis.fetch = async (url, init) => {
       const operation = String(url).replace('/api/operations/', '');
       const { input } = JSON.parse(String(init?.body));
@@ -730,23 +739,23 @@ test('working proposal Print waits for this visit and uses the saved Schedule at
         reads += 1;
         if (nextRead) return nextRead;
       }
+      if (operation === 'paper.estimate') {
+        assert.deepEqual(input, { jobId, preview: true });
+        paperReads += 1;
+        if (nextPaper) return nextPaper;
+      }
       return Response.json(operate(operation, input));
     };
     const render = () => elements(frame.render(() => PreviewScreen(props)));
-    const prints: string[] = [];
-    Object.assign(globalThis, { window: Object.assign(browser, { print: () => {
-      const paper = render().find((node) => node.type === PacketPreview);
-      assert.ok(paper);
-      prints.push(renderToStaticMarkup(paper));
-    } }) });
-    function attemptPrint(disabled: boolean, state: string) {
+    Object.assign(globalThis, { window: Object.assign(browser, { atob: globalThis.atob, btoa: globalThis.btoa }) });
+    function attemptDownload(disabled: boolean, state: string) {
       const actions = render().find((node) => node.props.actions)?.props.actions as ReactNode;
-      const button = elements(actions).find((node) => node.type === 'button' && node.props.children === 'Print');
-      assert.ok(button);
-      const previous = prints.length;
+      const button = elements(actions).find((node) => node.type === 'button' && node.props.children === 'Download PDF');
+      assert.ok(button, `${state}: Download PDF button`);
+      const previous = downloads.length;
       (button.props.onClick as () => void)();
       assert.equal(button.props.disabled, disabled, state);
-      assert.equal(prints.length, previous + (disabled ? 0 : 1), `${state}: Print handler`);
+      assert.equal(downloads.length, previous + (disabled ? 0 : 1), `${state}: Download PDF handler`);
     }
     async function openVisit() {
       render();
@@ -757,18 +766,23 @@ test('working proposal Print waits for this visit and uses the saved Schedule at
     function refocus() { browser.dispatchEvent(new Event('focus')); }
 
     await openVisit();
-    attemptPrint(false, 'initial working packet');
-    assert.match(prints[0]!, /dateTime="2040-06-04"/i);
+    attemptDownload(false, 'initial working packet');
+    assert.equal(paperReads, 1);
+    assert.match(downloads[0]!.markup, /Jun 4, 2040/);
+    const initialPaperAnswer = operate('paper.estimate', { preview: true });
+    const initialSha = (initialPaperAnswer.result as { sha256: string }).sha256;
+    assert.equal(downloads[0]!.sha256, initialSha);
+
     operate('schedule.anchor.set', { baseRevision: 1, requestId: 'edit-date', anchorDate: '2040-06-11' });
     assert.equal(store.readJob(jobId)!.revision, revision);
 
     const late = deferred<Response>();
     nextRead = late.promise;
     refocus();
-    attemptPrint(true, 'saved-copy and lock refresh pending');
+    attemptDownload(true, 'saved-copy and lock refresh pending');
     await openVisit();
     assert.equal(reads, 2);
-    attemptPrint(true, 'working packet pending');
+    attemptDownload(true, 'working packet pending');
 
     const failed = deferred<Response>();
     nextRead = failed.promise;
@@ -777,10 +791,10 @@ test('working proposal Print waits for this visit and uses the saved Schedule at
     assert.equal(reads, 3);
     late.resolve(Response.json(operate('preview.read')));
     await setImmediate();
-    attemptPrint(true, 'superseded response completed during the newer read');
+    attemptDownload(true, 'superseded response completed during the newer read');
     failed.resolve(refused('server_unreachable'));
     await setImmediate();
-    attemptPrint(true, 'working read failed');
+    attemptDownload(true, 'working read failed');
 
     const working = operate('preview.read');
     nextRead = Promise.resolve(Response.json({ ...working, result: {
@@ -788,14 +802,21 @@ test('working proposal Print waits for this visit and uses the saved Schedule at
     } }));
     refocus();
     await openVisit();
-    attemptPrint(true, 'acceptance raced the working read, even without a digest');
+    attemptDownload(true, 'acceptance raced the working read, even without a digest');
 
     nextRead = undefined;
+    nextPaper = Promise.resolve(Response.json(initialPaperAnswer));
     refocus();
     await openVisit();
-    attemptPrint(false, 'verified working packet');
-    assert.match(prints[1]!, /dateTime="2040-06-11"/i);
-    assert.doesNotMatch(prints[1]!, /dateTime="2040-06-04"/i);
+    attemptDownload(true, 'stale paper.estimate snapshot mismatched preview.read');
+
+    nextPaper = undefined;
+    refocus();
+    await openVisit();
+    attemptDownload(false, 'verified working packet');
+    assert.match(downloads[1]!.markup, /Jun 11, 2040/);
+    assert.doesNotMatch(downloads[1]!.markup, /Jun 4, 2040/);
+    assert.notEqual(downloads[1]!.sha256, initialSha);
   } finally {
     frame.unmount();
     globalThis.fetch = originalFetch;

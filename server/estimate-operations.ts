@@ -1039,6 +1039,57 @@ const detailFields = (description: (name: string) => string): Record<string, Fie
   siteLabel: { type: 'string', maxLength: maxDetailLength, description: description('Site address') },
 });
 
+/** Resolve the proposal/contract preview packet and acceptance metadata shared by `preview.read` and `paper.estimate`. */
+export function resolvePreviewRead(context: OperationContext, input: Record<string, unknown>) {
+  const jobId = input.jobId as string;
+  const job = readJobOrThrow(context.store, jobId);
+  const record = drawsStoreFor(context.store).read(jobId);
+  const book = record?.book ?? null;
+  const lock = estimateLockState(context.store, record, job);
+  if (input.revision === undefined && lock.locked && lock.acceptedRevision === null) {
+    throw new OperationFailure('accepted_revision_unavailable', 'The accepted estimate revision is unavailable.');
+  }
+  const revision = (input.revision as number | undefined) ?? (lock.locked ? lock.acceptedRevision! : job.revision);
+  const frozen = readAcceptedEstimatePacket(book, revision);
+  const working = input.revision === undefined && !lock.locked;
+  const accepted = frozen ? !working : lock.history.some((event) => event.kind === 'accepted' && event.estimateRevision === revision);
+  if (frozen && accepted) {
+    return {
+      jobId,
+      revision,
+      working,
+      accepted,
+      // The selected revision can have acceptance history while the Draw book is unlocked.
+      currentAcceptance: lock.locked && lock.acceptedRevision === revision,
+      book,
+      lock,
+      frozen: true as const,
+      packet: frozen.packet,
+    };
+  }
+  const found = savedRevision(context.store, jobId, revision);
+  requireDetails(found.snapshot, 'preview the proposal');
+  const draft = requireDraft(found.snapshot);
+  const { business, contract } = billingStoreFor(context.store).read().settings;
+  const savedPacket = buildPacket(found.snapshot, revision, findTemplate(draft.templateId), { business, contract });
+  const datedSchedule = working
+    ? readDatedProposalSchedule(context.store, jobId, 'The saved Schedule could not be read for the working Preview.')
+    : undefined;
+  const packet = datedSchedule === undefined ? savedPacket : { ...savedPacket, datedSchedule };
+  return {
+    jobId,
+    revision,
+    working,
+    accepted,
+    // The selected revision can have acceptance history while the Draw book is unlocked.
+    currentAcceptance: lock.locked && lock.acceptedRevision === revision,
+    book,
+    lock,
+    frozen: false as const,
+    packet,
+  };
+}
+
 export const estimateOperations: readonly OperationDefinition[] = [
   {
     name: 'template.read',
@@ -1522,39 +1573,13 @@ export const estimateOperations: readonly OperationDefinition[] = [
     appRoutes: [],
     input: { properties: { jobId: jobIdField, revision: revisionField }, required: ['jobId'] },
     run(context, input) {
-      const jobId = input.jobId as string;
-      const job = readJobOrThrow(context.store, jobId);
-      const record = drawsStoreFor(context.store).read(jobId);
-      const book = record?.book ?? null;
-      const lock = estimateLockState(context.store, record, job);
-      if (input.revision === undefined && lock.locked && lock.acceptedRevision === null) {
-        throw new OperationFailure('accepted_revision_unavailable', 'The accepted estimate revision is unavailable.');
-      }
-      const revision = (input.revision as number | undefined) ?? (lock.locked ? lock.acceptedRevision! : job.revision);
-      const frozen = readAcceptedEstimatePacket(book, revision);
-      const working = input.revision === undefined && !lock.locked;
-      const accepted = frozen ? !working : lock.history.some((event) => event.kind === 'accepted' && event.estimateRevision === revision);
-      let packet;
-      if (frozen && accepted) {
-        packet = frozen.packet;
-      } else {
-        const found = savedRevision(context.store, jobId, revision);
-        requireDetails(found.snapshot, 'preview the proposal');
-        const draft = requireDraft(found.snapshot);
-        const { business, contract } = billingStoreFor(context.store).read().settings;
-        const savedPacket = buildPacket(found.snapshot, revision, findTemplate(draft.templateId), { business, contract });
-        const datedSchedule = working
-          ? readDatedProposalSchedule(context.store, jobId, 'The saved Schedule could not be read for the working Preview.')
-          : undefined;
-        packet = datedSchedule === undefined ? savedPacket : { ...savedPacket, datedSchedule };
-      }
+      const { jobId, revision, accepted, currentAcceptance, book, lock, packet } = resolvePreviewRead(context, input);
       const signing = readContract(book, { acceptedRevision: accepted ? revision : null, packetDigest: packet.digest ?? null, locked: lock.locked });
       return {
         jobId,
         revision,
         accepted,
-        // The selected revision can have acceptance history while the Draw book is unlocked.
-        currentAcceptance: lock.locked && lock.acceptedRevision === revision,
+        currentAcceptance,
         views: ['proposal', 'contract'],
         signed: signing.status,
         packet,

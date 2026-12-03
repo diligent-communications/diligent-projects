@@ -1,7 +1,72 @@
 import { callDrawsOperation } from '../draws/http-transport.ts';
+import type { PaperFile } from '../documents/paper.ts';
+import { proposalPaper, proposalPaperLayout, type ProposalPaperDocument } from '../documents/proposal-paper.ts';
 import type { Packet } from '../jobs/packet.ts';
-import type { JobSnapshot } from '../jobs/revision.ts';
+import { canonicalJson, type JobSnapshot } from '../jobs/revision.ts';
 import type { ShownPaper } from './record-signed-state.ts';
+
+export type EstimatePaperPreviewFile = PaperFile & {
+  preview: ProposalPaperDocument;
+  revision: number;
+  accepted: boolean;
+  currentAcceptance: boolean;
+};
+
+export type WorkingProposalPaperResult =
+  | { ok: true; file: EstimatePaperPreviewFile }
+  | { ok: false; code: string; message: string };
+
+/** Read the working Condensed proposal PDF and its layout source from `paper.estimate`. */
+export async function readWorkingProposalPaper(
+  jobId: string,
+  fetcher?: typeof fetch,
+): Promise<WorkingProposalPaperResult> {
+  const answer = await callDrawsOperation('paper.estimate', { jobId, preview: true }, fetcher);
+  if (!answer.ok) return { ok: false, code: answer.error.code, message: answer.error.message };
+  const result = answer.result as Partial<EstimatePaperPreviewFile> | null;
+  if (
+    !result ||
+    typeof result.fileName !== 'string' ||
+    result.mediaType !== 'application/pdf' ||
+    typeof result.byteLength !== 'number' ||
+    typeof result.sha256 !== 'string' ||
+    typeof result.bytesBase64 !== 'string' ||
+    result.layout?.name !== proposalPaperLayout.name ||
+    result.layout.version !== proposalPaperLayout.version ||
+    !result.preview ||
+    result.preview.layout?.name !== proposalPaperLayout.name ||
+    result.preview.layout.version !== proposalPaperLayout.version ||
+    !Number.isSafeInteger(result.revision) ||
+    (result.revision ?? 0) < 1 ||
+    typeof result.accepted !== 'boolean' ||
+    typeof result.currentAcceptance !== 'boolean'
+  ) {
+    return { ok: false, code: 'invalid_response', message: 'The proposal PDF response could not be read.' };
+  }
+  return { ok: true, file: result as EstimatePaperPreviewFile };
+}
+
+/** Verify that a working Condensed proposal preview matches the exact canonical packet read for this visit. */
+export function proposalPaperMatchesPacket(paper: ProposalPaperDocument, packet: Packet): boolean {
+  try {
+    const expected = proposalPaper({
+      packet,
+      business: paper.letterhead,
+      logo: paper.letterhead.logo,
+      date: paper.model.date,
+      mode: 'working',
+    });
+    return (
+      expected.preliminary === paper.preliminary &&
+      expected.title === paper.title &&
+      expected.subject === paper.subject &&
+      expected.shortName === paper.shortName &&
+      canonicalJson(expected.model) === canonicalJson(paper.model)
+    );
+  } catch {
+    return false;
+  }
+}
 
 /** The default Preview reports the current paper. An explicit revision can return historical accepted paper. */
 export async function readCurrentSigningPaper(jobId: string): Promise<{ kind: 'working' } | { kind: 'accepted'; paper: ShownPaper } | null> {
