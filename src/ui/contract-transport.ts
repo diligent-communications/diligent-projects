@@ -23,11 +23,36 @@ export type RecordAcceptance = {
   acceptedRevision: number;
   packetDigest: string | null;
   amountCents?: number | null;
+  contractPaperSha256?: string | null;
+  projectName?: string | null;
 };
 
 type SignedCopy = { document?: { fileName: string; mediaType: string }; documentBase64?: string };
 export type RecordSignedRequest = SignedCopy & {
-  jobId: string; baseRevision: number; requestId: string; estimateRevision: number; signedBy: string; signedOn: string;
+  jobId: string;
+  baseRevision: number;
+  requestId: string;
+  estimateRevision: number;
+  packetDigest?: string;
+  contractPaperSha256?: string;
+  signedBy: string;
+  signedOn: string;
+};
+
+export type KeepContractRequest = {
+  jobId: string;
+  baseRevision: number;
+  requestId: string;
+  estimateRevision: number;
+  packetDigest: string;
+  projectName?: string;
+};
+
+export type KeptContractResult = {
+  revision: number;
+  projectName: string;
+  sha256: string;
+  replayed: boolean;
 };
 
 type Change =
@@ -65,10 +90,44 @@ export async function readRecordAcceptance(jobId: string, fetcher?: typeof fetch
   if (packet && (packet.jobId !== jobId || packet.revision !== acceptedRevision)) {
     return refused('contract_unreadable', 'The accepted contract could not be read.');
   }
+  const contractPaperSha256 = lock.contractPaper?.sha256 ?? undefined;
+  const projectName = lock.contractProjectName ?? undefined;
   return { ok: true, value: {
     jobId, baseRevision: lock.drawRevision, acceptedRevision,
     packetDigest: packet?.digest ?? null, amountCents: packet?.contractorChargeCents,
+    ...(contractPaperSha256 ? { contractPaperSha256 } : {}),
+    ...(projectName ? { projectName } : {}),
   } };
+}
+
+export async function keepContractPaper(
+  request: KeepContractRequest,
+  fetcher?: typeof fetch,
+): Promise<Outcome<KeptContractResult>> {
+  const answer = await callDrawsOperation('contract.keep_paper', request, fetcher);
+  if (!answer.ok) return fromAnswer(answer);
+  const result = answer.result as {
+    revision?: number;
+    replayed?: boolean;
+    data?: { projectName?: string; paper?: { sha256?: string } };
+  } | null;
+  if (
+    !result ||
+    !Number.isSafeInteger(result.revision) ||
+    typeof result.data?.projectName !== 'string' ||
+    typeof result.data.paper?.sha256 !== 'string'
+  ) {
+    return refused('contract_unreadable', 'The kept contract response could not be read.');
+  }
+  return {
+    ok: true,
+    value: {
+      revision: result.revision!,
+      projectName: result.data.projectName,
+      sha256: result.data.paper.sha256,
+      replayed: result.replayed === true,
+    },
+  };
 }
 
 async function prepareSignedCopy(file?: File): Promise<Outcome<SignedCopy>> {
@@ -87,13 +146,26 @@ async function prepareSignedCopy(file?: File): Promise<Outcome<SignedCopy>> {
 }
 
 export async function prepareRecordSigned(
-  { jobId, baseRevision, acceptedRevision }: RecordAcceptance,
+  { jobId, baseRevision, acceptedRevision, packetDigest, contractPaperSha256 }: RecordAcceptance,
   requestId: string,
   { signedBy, signedOn, file }: { signedBy: string; signedOn: string; file?: File },
 ): Promise<Outcome<RecordSignedRequest>> {
   const copy = await prepareSignedCopy(file);
   if (!copy.ok) return copy;
-  return { ok: true, value: { jobId, baseRevision, requestId, estimateRevision: acceptedRevision, signedBy, signedOn, ...copy.value } };
+  return {
+    ok: true,
+    value: {
+      jobId,
+      baseRevision,
+      requestId,
+      estimateRevision: acceptedRevision,
+      ...(packetDigest ? { packetDigest } : {}),
+      ...(contractPaperSha256 ? { contractPaperSha256 } : {}),
+      signedBy,
+      signedOn,
+      ...copy.value,
+    },
+  };
 }
 
 export async function sendRecordSigned(request: RecordSignedRequest, fetcher?: typeof fetch): Promise<Outcome<null>> {

@@ -253,7 +253,7 @@ test('the record signed dialog save path submits one contract.record_signed, wit
   const [sent] = without.calls;
   assert.deepEqual(sent?.body?.actor, { kind: 'person' });
   assert.deepEqual(sent?.body?.input, {
-    jobId: 'synthetic-job', baseRevision: 9, requestId: 'req-1', estimateRevision: 8, ...draft,
+    jobId: 'synthetic-job', baseRevision: 9, requestId: 'req-1', estimateRevision: 8, packetDigest: 'digest-a', ...draft,
   });
   const withFile = writes();
   const attached = opened(fileDraft, acceptance, paper, 'req-2');

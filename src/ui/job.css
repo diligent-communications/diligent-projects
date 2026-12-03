@@ -199,6 +199,7 @@
 /* ------------------------------------------------------ the estimate packet */
 
 .contract-bar {
+  padding-inline: var(--base-size-16);
   margin-block-end: var(--base-size-8);
   font-size: var(--base-text-size-sm);
 }
@@ -222,6 +223,73 @@
 .contract-bar .confirm-panel label { min-width: 0; }
 .contract-bar .confirm-panel input { display: block; max-width: 100%; }
 
+.contract-keep-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--base-size-8);
+  min-height: 40px;
+  padding-block: var(--base-size-6);
+  border-bottom: 1px solid var(--theme-border);
+}
+
+.contract-keep-field {
+  display: flex;
+  align-items: center;
+  gap: var(--base-size-8);
+  flex: 1 1 260px;
+  min-width: 0;
+  color: var(--theme-text-muted);
+}
+
+.contract-keep-field > span {
+  flex: none;
+  white-space: nowrap;
+}
+
+.contract-keep-field .input {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 380px;
+}
+
+.contract-keep-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--base-size-8);
+  flex: none;
+}
+
+.contract-keep-note {
+  color: var(--theme-text-muted);
+  font-size: var(--base-text-size-xs);
+}
+
+.contract-keep-alert {
+  display: grid;
+  gap: var(--base-size-8);
+  align-items: stretch;
+  margin-block: var(--base-size-8) 0;
+  padding: var(--base-size-12) var(--base-size-16);
+}
+
+.contract-readiness-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--base-size-8);
+}
+
+.contract-readiness-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+  gap: var(--base-size-4) var(--base-size-24);
+  margin: 0;
+  padding-left: var(--base-size-16);
+}
+
 .contract-file-action { position: relative; cursor: pointer; }
 .contract-file-action input { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: inherit; }
 .contract-file-action:focus-within { outline: 2px solid var(--theme-focus); outline-offset: 2px; }
@@ -237,6 +305,10 @@
 @media screen and (max-width: 700px) {
   .contract-bar-row { display: grid; gap: 2px; padding-block: 4px; }
   .contract-bar-actions { justify-self: end; }
+  .contract-keep-row { display: grid; }
+  .contract-keep-field { display: grid; gap: var(--base-size-4); }
+  .contract-keep-field .input { max-width: none; width: 100%; }
+  .contract-keep-actions { justify-self: end; }
   .contract-signatures { grid-template-columns: 1fr; }
 }
 

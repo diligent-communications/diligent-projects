@@ -216,6 +216,8 @@ export type ContractSigning = {
   signingId: string;
   estimateRevision: number;
   packetDigest: string | null;
+  /** Kept composed contract PDF reference when recorded against a kept contract paper. Absent on legacy signings. */
+  contractPaper?: KeptDrawPaper;
   signedBy: string;
   signedOn: string;
   recordedAt: string;

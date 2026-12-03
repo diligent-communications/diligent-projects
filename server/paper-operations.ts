@@ -31,6 +31,7 @@ import type { DrawPaperFile, KeptDrawPaper, PaperDescription, PaperFile, PaperId
 import { paperFallbackFonts, UnsupportedPaperText, type PaperFallbackFont, type PaperTextMode } from '../src/documents/paper-text.ts';
 import { messageForCode, type AcceptedEstimatePacket } from '../src/draws/model.ts';
 import { buildDraftPacketPreview } from '../src/draws/packet.ts';
+import { estimatePacketDigest } from '../src/jobs/packet.ts';
 import { readBusinessLogo } from './billing-logo.ts';
 import { billingStoreFor, type BillingStore, type StoredInvoice } from './billing-store.ts';
 import { idPattern, jobIdField, OperationFailure, readJobOrThrow, type Workflow } from './catalog.ts';
@@ -505,6 +506,57 @@ export type KeptContractReceipt = {
 };
 
 /**
+ * Verify a committed kept contract PDF, its metadata, its distinct contract-composed v1 layout,
+ * its preview digest, and its accepted proposal reference binding without rebuilding.
+ * Shared by `paper.contract` reads and `contract.record_signed` verification.
+ */
+export function verifyKeptContractPaper(
+  directory: string,
+  jobId: string,
+  entry: AcceptedEstimatePacket,
+): { file: PaperFile; preview: ContractPacketDocument; proposalPaper: KeptDrawPaper } {
+  const revision = entry.estimateRevision;
+  if (!entry.contractPaper) {
+    throw new OperationFailure('paper_file_damaged', 'The kept contract PDF reference is missing.', { jobId, revision });
+  }
+  if (!entry.proposalPaper) {
+    throw new OperationFailure('paper_file_damaged', 'The kept contract is missing its accepted proposal reference.', {
+      jobId,
+      revision,
+      sha256: entry.contractPaper.sha256,
+    });
+  }
+  if (
+    entry.contractProposalPaper
+    && (
+      entry.contractProposalPaper.sha256 !== entry.proposalPaper.sha256
+      || entry.contractProposalPaper.previewSha256 !== entry.proposalPaper.previewSha256
+    )
+  ) {
+    throw new OperationFailure('paper_file_damaged', 'The kept contract proposal reference does not match the accepted proposal.', {
+      jobId,
+      revision,
+      sha256: entry.contractPaper.sha256,
+    });
+  }
+  const files = paperStore(directory);
+  const binding: ContractPaperBinding = {
+    jobId,
+    estimateRevision: entry.estimateRevision,
+    packetDigest: entry.packet.digest,
+    proposalPaper: entry.proposalPaper,
+  };
+  const file = files.read(entry.contractPaper.sha256);
+  if (file.layout.name !== contractPacketLayout.name || file.layout.version !== contractPacketLayout.version) {
+    throw new OperationFailure('paper_file_damaged', `Kept contract ${entry.contractPaper.sha256} has an unexpected layout.`, {
+      sha256: entry.contractPaper.sha256,
+    });
+  }
+  const keptPreview = files.readContractPreview(entry.contractPaper, binding);
+  return { file, preview: keptPreview, proposalPaper: entry.proposalPaper };
+}
+
+/**
  * Compose, render, canonically publish, and read-back verify the kept contract PDF + preview pair
  * before `draws.json` commits its reference. Refuses missing/sample setup or unsupported text before writing.
  */
@@ -662,13 +714,14 @@ export const paperWorkflow: Workflow = {
     },
   }, {
     name: 'paper.contract', tool: 'paper_contract', title: 'Read a contract PDF',
-    description: 'Return the verified kept contract PDF (contract-composed v1) for an accepted estimate revision, or with preview: true render a non-persisted draft preview identifying missing or sample setup for the current locked acceptance before first keep. Unkept acceptances return paper_not_kept unless preview: true is requested for the current locked acceptance; damaged or mismatched kept files return paper_file_damaged without rebuilding.',
+    description: 'Return the verified kept contract PDF (contract-composed v1) for an accepted estimate revision, or with preview: true render a non-persisted draft preview identifying missing or sample setup for the current locked acceptance before first keep. Pass packetDigest to read an exact historical acceptance even when the same revision was reaccepted with a different packet. Unkept acceptances return paper_not_kept unless preview: true is requested for the current locked acceptance; damaged or mismatched kept files return paper_file_damaged without rebuilding.',
     access: 'read', revisioned: false, idempotent: true, destructive: false,
-    subject: 'job', app: 'Preview → Contract → Download PDF (screen planned)', appRoutes: [],
+    subject: 'job', app: 'Preview → Contract → Download PDF', appRoutes: [],
     input: {
       properties: {
         jobId: jobIdField,
         revision: { type: 'integer', minimum: 1, description: 'Accepted estimate revision to read. Defaults to the current locked acceptance while locked; pass an earlier accepted revision to read a historical kept contract.' },
+        packetDigest: { type: 'string', pattern: '^[a-f0-9]{64}$', description: 'Optional accepted estimate packet SHA-256 digest to select an exact historical acceptance, including when the same estimate revision was reaccepted with a different packet.' },
         preview: { type: 'boolean', description: 'Include the composed contract layout source, readiness, and custody metadata. For an unkept current locked acceptance, renders a non-persisted draft preview identifying missing or sample setup.' },
         projectName: { type: 'string', maxLength: 200, description: 'Optional project name for an unkept draft preview only. Ignored once the contract is kept.' },
         additionalOwnerName: { type: 'string', maxLength: 200, description: 'Optional additional owner name for an unkept draft preview only. Ignored once the contract is kept.' },
@@ -688,9 +741,10 @@ export const paperWorkflow: Workflow = {
       currentAcceptance?: boolean;
       readiness?: ContractPaperReadiness;
     } {
-      const { jobId, revision: requestedRevision, preview, projectName, additionalOwnerName, includeAdditionalOwner } = input as {
+      const { jobId, revision: requestedRevision, packetDigest: requestedDigest, preview, projectName, additionalOwnerName, includeAdditionalOwner } = input as {
         jobId: string;
         revision?: number;
+        packetDigest?: string;
         preview?: boolean;
         projectName?: string;
         additionalOwnerName?: string;
@@ -703,26 +757,52 @@ export const paperWorkflow: Workflow = {
         throw new OperationFailure('estimate_not_accepted', 'Accept the estimate before reading a contract PDF.', { jobId });
       }
       const lock = estimateLockState(context.store, record, job);
+      let entry: AcceptedEstimatePacket | null = null;
       let revision: number;
-      if (requestedRevision === undefined) {
-        if (!lock.locked) {
-          if (lock.acceptedRevision === null && lock.history.length === 0) {
-            throw new OperationFailure('estimate_not_accepted', 'Accept the estimate before reading a contract PDF.', { jobId });
-          }
-          throw new OperationFailure(
-            'estimate_unlocked',
-            'The estimate is unlocked. Pass revision to read a previously kept contract, or accept the estimate first.',
-            { jobId },
-          );
+      if (requestedDigest !== undefined) {
+        const matched = record.book.acceptedPackets?.slice().reverse().find((item) =>
+          item.packet?.digest === requestedDigest
+          && (requestedRevision === undefined || item.estimateRevision === requestedRevision),
+        ) ?? null;
+        if (!matched) {
+          throw new OperationFailure('paper_not_kept', 'No accepted estimate packet with that digest has a kept contract PDF.', {
+            jobId,
+            ...(requestedRevision !== undefined ? { revision: requestedRevision } : {}),
+            packetDigest: requestedDigest,
+          });
         }
-        if (lock.acceptedRevision === null) {
-          throw new OperationFailure('accepted_revision_unavailable', 'The accepted estimate revision is unavailable.', { jobId });
+        if (
+          matched.packet.jobId !== record.book.jobId
+          || matched.packet.revision !== matched.estimateRevision
+          || matched.packet.digest !== estimatePacketDigest(matched.packet)
+        ) {
+          throw new OperationFailure('packet_digest_mismatch', 'The accepted packet no longer matches its fingerprint.', {
+            revision: matched.estimateRevision,
+          });
         }
-        revision = lock.acceptedRevision;
+        entry = matched;
+        revision = matched.estimateRevision;
       } else {
-        revision = requestedRevision;
+        if (requestedRevision === undefined) {
+          if (!lock.locked) {
+            if (lock.acceptedRevision === null && lock.history.length === 0) {
+              throw new OperationFailure('estimate_not_accepted', 'Accept the estimate before reading a contract PDF.', { jobId });
+            }
+            throw new OperationFailure(
+              'estimate_unlocked',
+              'The estimate is unlocked. Pass revision to read a previously kept contract, or accept the estimate first.',
+              { jobId },
+            );
+          }
+          if (lock.acceptedRevision === null) {
+            throw new OperationFailure('accepted_revision_unavailable', 'The accepted estimate revision is unavailable.', { jobId });
+          }
+          revision = lock.acceptedRevision;
+        } else {
+          revision = requestedRevision;
+        }
+        entry = readAcceptedEstimatePacket(record.book, revision);
       }
-      const entry = readAcceptedEstimatePacket(record.book, revision);
       if (!entry) {
         const wasAccepted = lock.history.some((event) => event.kind === 'accepted' && event.estimateRevision === revision);
         if (wasAccepted) {
@@ -730,46 +810,15 @@ export const paperWorkflow: Workflow = {
         }
         throw new OperationFailure('estimate_not_accepted', `Revision ${revision} of job ${jobId} is not an accepted estimate.`, { jobId, revision });
       }
-      const currentAcceptance = lock.locked && lock.acceptedRevision === revision;
+      const latestCurrent = lock.locked && lock.acceptedRevision !== null
+        ? readAcceptedEstimatePacket(record.book, lock.acceptedRevision)
+        : null;
+      const currentAcceptance = lock.locked
+        && lock.acceptedRevision === revision
+        && latestCurrent?.packet.digest === entry.packet.digest;
 
       if (entry.contractPaper !== undefined || entry.contractLayout !== undefined) {
-        if (!entry.contractPaper) {
-          throw new OperationFailure('paper_file_damaged', 'The kept contract PDF reference is missing.', { jobId, revision });
-        }
-        if (!entry.proposalPaper) {
-          throw new OperationFailure('paper_file_damaged', 'The kept contract is missing its accepted proposal reference.', {
-            jobId,
-            revision,
-            sha256: entry.contractPaper.sha256,
-          });
-        }
-        if (
-          entry.contractProposalPaper
-          && (
-            entry.contractProposalPaper.sha256 !== entry.proposalPaper.sha256
-            || entry.contractProposalPaper.previewSha256 !== entry.proposalPaper.previewSha256
-          )
-        ) {
-          throw new OperationFailure('paper_file_damaged', 'The kept contract proposal reference does not match the accepted proposal.', {
-            jobId,
-            revision,
-            sha256: entry.contractPaper.sha256,
-          });
-        }
-        const files = paperStore(context.store.directory);
-        const binding: ContractPaperBinding = {
-          jobId,
-          estimateRevision: entry.estimateRevision,
-          packetDigest: entry.packet.digest,
-          proposalPaper: entry.proposalPaper,
-        };
-        const file = files.read(entry.contractPaper.sha256);
-        if (file.layout.name !== contractPacketLayout.name || file.layout.version !== contractPacketLayout.version) {
-          throw new OperationFailure('paper_file_damaged', `Kept contract ${entry.contractPaper.sha256} has an unexpected layout.`, {
-            sha256: entry.contractPaper.sha256,
-          });
-        }
-        const keptPreview = files.readContractPreview(entry.contractPaper, binding);
+        const { file, preview: keptPreview, proposalPaper } = verifyKeptContractPaper(context.store.directory, jobId, entry);
         return preview
           ? {
               ...file,
@@ -777,7 +826,7 @@ export const paperWorkflow: Workflow = {
               kept: true,
               revision: entry.estimateRevision,
               packetDigest: entry.packet.digest,
-              proposalSha256: entry.proposalPaper.sha256,
+              proposalSha256: proposalPaper.sha256,
               keptAt: entry.contractKeptAt ?? null,
               projectName: entry.contractProjectName ?? keptPreview.subject,
               accepted: true,

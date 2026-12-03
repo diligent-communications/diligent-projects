@@ -1,5 +1,6 @@
 import { displayDate } from './display-date.ts';
 import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import type { ContractPaperReadiness } from '../documents/contract-paper.ts';
 import { showDocument } from '../draws/draws-documents';
 import type { EstimateLockStatus } from '../draws/http-transport';
 import { readBillDocumentView } from '../draws/vendor-bills';
@@ -44,13 +45,30 @@ export function activeContractConfirmation(confirm: Confirmation | null, current
   return (confirm.kind === 'record' ? state.action === 'record' : Boolean(state.signing)) ? confirm : null;
 }
 
-export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signingLock, paper, verifiedPaper, draft, setDraft }: {
+export type ContractKeepControls = {
+  kept: boolean;
+  verified: boolean;
+  projectName: string;
+  defaultProjectName: string;
+  readiness: ContractPaperReadiness | null;
+  previewUpdating: boolean;
+  busy: boolean;
+  canKeep: boolean;
+  retryable: boolean;
+  error: string | null;
+  onProjectNameChange: (value: string) => void;
+  onProjectNameCommit: () => void;
+  onKeep: () => void;
+};
+
+export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signingLock, paper, verifiedPaper, draft, setDraft, contractKeep }: {
   jobId: string; refreshKey: number; locked: boolean | null; acceptedRevision: number | null;
   paper: ShownPaper | null;
   verifiedPaper: ShownPaper | null;
   signingLock: EstimateLockStatus | null;
   draft: RecordDraft | null;
   setDraft: Dispatch<SetStateAction<RecordDraft | null>>;
+  contractKeep?: ContractKeepControls | null;
 }) {
   const [read, setRead] = useState<{ key: number; standing: ContractStanding | null } | null>(null);
   const [reload, setReload] = useState(0);
@@ -97,6 +115,7 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
   const current = locked && saved?.jobId === jobId && saved.data.acceptedRevision === acceptedRevision ? saved : null;
   const state = current ? contractBarState(current) : null;
   const form = activeContractConfirmation(confirm, current);
+  const recordBlockedByContract = Boolean(contractKeep && (!contractKeep.kept || !contractKeep.verified));
 
   function openVoid() {
     if (!current) return;
@@ -106,7 +125,7 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
   }
 
   async function openRecord() {
-    if (state?.action !== 'record' || recording || working.current) return;
+    if (state?.action !== 'record' || recordBlockedByContract || recording || working.current) return;
     working.current = true;
     setBusy(true);
     setProblem('');
@@ -114,8 +133,15 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
     if (!alive.current) return;
     working.current = false;
     setBusy(false);
-    if (result.ok) setRecording(result.value);
-    else setProblem(result.message);
+    if (!result.ok) {
+      setProblem(result.message);
+      return;
+    }
+    if (contractKeep && (!result.value.contractPaperSha256 || (verifiedPaper?.contractPaperSha256 && result.value.contractPaperSha256 !== verifiedPaper.contractPaperSha256))) {
+      setProblem('The kept contract changed. Reload Preview and try again.');
+      return;
+    }
+    setRecording(result.value);
   }
 
   function refreshStanding() {
@@ -155,13 +181,23 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
     showDocument(result.value.bytes, fileName, mode, blobType);
   }
 
-  const label = locked === false ? 'Not accepted' : state?.label ?? (read?.key !== refreshKey ? 'Checking contract…' : 'Contract status unavailable');
+  const baseLabel = locked === false ? 'Not accepted' : state?.label ?? (read?.key !== refreshKey ? 'Checking contract…' : 'Contract status unavailable');
+  const label = contractKeep && !contractKeep.kept && state?.action === 'record' ? 'Contract not kept yet' : baseLabel;
   return (
     <section className="contract-bar no-print" aria-label="Contract signing">
       <div className="contract-bar-row">
         <span className="status-word" role="status">{label}</span>
         <div className="contract-bar-actions">
-          {state?.action === 'record' && <button ref={opener} type="button" className="button" disabled={busy || !!form} onClick={() => void openRecord()}>Record signed</button>}
+          {state?.action === 'record' && (
+            <button
+              ref={opener}
+              type="button"
+              className="button"
+              disabled={busy || !!form || recordBlockedByContract}
+              title={recordBlockedByContract ? (contractKeep?.kept ? 'Verify the kept contract PDF before recording signing.' : 'Keep the contract PDF before recording signing.') : undefined}
+              onClick={() => void openRecord()}
+            >Record signed</button>
+          )}
           {state?.action === 'attach' && <label className="button contract-file-action">
             Attach signed copy
             <input type="file" aria-label="Attach signed copy" disabled={busy || !!form} onChange={(event) => {
@@ -174,6 +210,58 @@ export function ContractBar({ jobId, refreshKey, locked, acceptedRevision, signi
           {state?.signing && <button type="button" className="button" disabled={busy || !!form} onClick={openVoid}>Void signing…</button>}
         </div>
       </div>
+      {contractKeep && !contractKeep.kept && (
+        <div className="contract-keep-row" data-contract-keep="">
+          <label className="contract-keep-field">
+            <span>Project name</span>
+            <input
+              className="input"
+              type="text"
+              maxLength={200}
+              value={contractKeep.projectName}
+              placeholder={contractKeep.defaultProjectName}
+              disabled={contractKeep.busy}
+              onChange={(event) => contractKeep.onProjectNameChange(event.target.value)}
+              onBlur={contractKeep.onProjectNameCommit}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault();
+                  contractKeep.onProjectNameCommit();
+                }
+              }}
+            />
+          </label>
+          <div className="contract-keep-actions">
+            {contractKeep.previewUpdating ? <span className="contract-keep-note" role="status">Updating preview…</span> : null}
+            <button
+              type="button"
+              className="button button-main"
+              disabled={!contractKeep.canKeep || contractKeep.busy}
+              onClick={contractKeep.onKeep}
+            >
+              {contractKeep.busy ? 'Keeping…' : contractKeep.retryable ? 'Retry keep' : 'Keep contract'}
+            </button>
+          </div>
+        </div>
+      )}
+      {contractKeep?.error ? (
+        <p className="alert-strip is-danger contract-keep-alert" role="alert" data-contract-keep-error="">{contractKeep.error}</p>
+      ) : null}
+      {contractKeep && !contractKeep.kept && contractKeep.readiness && !contractKeep.readiness.customerReady ? (
+        <div
+          className={`alert-strip contract-keep-alert${contractKeep.readiness.sample ? ' is-danger' : ''}`}
+          role={contractKeep.readiness.sample ? 'alert' : 'status'}
+          data-contract-readiness=""
+        >
+          <div className="contract-readiness-head">
+            <strong>{contractKeep.readiness.sample ? 'Sample wording cannot be kept' : 'Complete setup before keeping this contract'}</strong>
+            <a className="button" href="#/settings">Open Settings</a>
+          </div>
+          <ul className="contract-readiness-list">
+            {contractKeep.readiness.issues.map((issue) => <li key={issue}>{issue}</li>)}
+          </ul>
+        </div>
+      ) : null}
       {form?.kind === 'void' && (
         <div className="confirm-panel" role="group" aria-label="Void signing">
           <label>Reason<input className="input" value={reason} maxLength={300} onChange={(event) => setReason(event.target.value)} /></label>
