@@ -371,8 +371,11 @@ export function createStage(directory: string, folder: string, jobId: string, do
   const pendingPath = join(directory, `${pendingPrefix}${key}+${uuid}`);
   const intentPath = join(directory, `${intentPrefix}${key}+${uuid}`);
   let pendingCreated = false;
+  let renaming = false;
   try {
     writeWhole(pendingPath, Buffer.from(`${JSON.stringify(intent)}\n`), () => { pendingCreated = true; });
+    renaming = true;
+    // The shared bounded retry waits out a held pending intent and gives up only on a sharing-class error.
     renameStoreFile(pendingPath, intentPath);
   } catch (error) {
     try {
@@ -381,6 +384,9 @@ export function createStage(directory: string, folder: string, jobId: string, do
     } catch {
       // A whole pending intent still names this stage, and recovery removes both once they can be verified.
     }
+    // Windows still held the pending intent after every attempt: nothing was published, so the request may simply be
+    // sent again. Any other failure, including writing the pending intent, keeps its own error.
+    if (renaming && isSharingError(error)) throw new AttachmentPublicationBusy(error);
     throw error;
   }
 
