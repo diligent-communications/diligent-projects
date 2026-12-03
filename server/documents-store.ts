@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { BillingSettings } from '../src/billing/model.ts';
 import { exclusionsId, paperIds, type ListEntry, type LoadFacts, type PaperEntry, type PaperId, type Slot, type Slots, type WordingId, type WordingStatus } from '../src/documents/wording.ts';
 import { canonicalJson, type Actor } from '../src/jobs/revision.ts';
 import { OperationFailure } from './catalog.ts';
+import { stageWordingDatabase } from './jobs-stage.ts';
 import { isSharingError, renameStoreFile } from './rename-store-file.ts';
 
 type Contents = {
@@ -61,18 +62,20 @@ export function wordingStatus(database: Database): WordingStatus {
 export function createWordingStore(directory: string, legacySettings: () => Pick<BillingSettings, 'waivers' | 'contract'>) {
   const path = join(directory, wordingBackupFiles.record);
   /**
-   * Write the fixed temp file, then replace wording.json through the shared bounded retry. A temp-write error, and any
-   * rename error that `held` does not map, propagates unchanged. `held` sees only a sharing-class error from the final
-   * rename, which the shared retry rethrows after its last attempt.
+   * Write this save's own stage, owned by a record (see jobs-stage), then replace wording.json through the shared bounded
+   * retry. A stage-write error, and any rename error that `held` does not map, propagates unchanged. `held` sees only a
+   * sharing-class error from the final rename, which the shared retry rethrows after its last attempt. A refused stage
+   * is removed at once when Windows allows it; otherwise it stays with its record for the listener's passes.
    */
   function save(database: Database, held?: (error: unknown) => unknown) {
-    const temp = `${path}.tmp`;
-    writeFileSync(temp, `${JSON.stringify(database)}\n`);
+    const stage = stageWordingDatabase(directory, `${JSON.stringify(database)}\n`);
     try {
-      renameStoreFile(temp, path);
+      renameStoreFile(stage.path, path);
     } catch (error) {
+      stage.release();
       throw held && isSharingError(error) ? held(error) : error;
     }
+    stage.published();
   }
 
   function read(at: string): Database {
@@ -131,8 +134,8 @@ export function createWordingStore(directory: string, legacySettings: () => Pick
       database.history.push({ ...history, previous });
       database.requests[request.requestId] = { hash: request.hash, result };
       // Only the final rename, held by Windows past the shared retry's last attempt, becomes the refusal. Nothing was
-      // committed and no receipt was recorded, and the fixed temp file is reused by the next save, so the same request can
-      // be sent again. The rename error stays on the server as the cause; the answer names no path.
+      // committed and no receipt was recorded, and the next save stages under its own name even while this stage is held,
+      // so the same request can be sent again. The rename error stays on the server as the cause; the answer names no path.
       save(database, (error) => Object.assign(new OperationFailure('wording_save_busy',
         'The document wording change was not saved because Windows is still using the wording file. Nothing changed. Send the same change again shortly.'),
       { cause: error }));

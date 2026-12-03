@@ -257,6 +257,10 @@ test('Washington contract notices support loaded, absent and sample states, slot
 // A wording.json replacement that Windows still holds after the store's bounded retry
 
 /** Count and optionally fail every rename onto wording.json; `decide` returns the code to fail with, or null. */
+/** Each save's own stage beside wording.json, `wording.json.<uuid>.tmp`, and its ownership record (see jobs-stage). */
+const wordingStagePattern = /^wording\.json\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
+const wordingStages = (directory: string) => fs.readdirSync(directory).filter((name) => wordingStagePattern.test(name) || name.startsWith('.staging-wording+'));
+
 function heldWordingSave(t: TestContext, directory: string, decide: () => string | null) {
   const destination = join(directory, 'wording.json');
   const rename = fs.renameSync;
@@ -319,10 +323,10 @@ for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
       assertWordingSaveBusy(call(`documents.${name}`, input), directory);
       attempts += 5;
       assert.equal(save.attempts(), attempts, 'the store\'s bounded schedule');
-      // The previous wording.json bytes, entries and load facts, switch, revision, receipts and history are unchanged,
-      // and the fixed temp file stays for the next save to reuse.
+      // The previous wording.json bytes, entries and load facts, switch, revision, receipts and history are unchanged.
+      // This save's own stage was removed at once, since Windows allowed it; nothing else was written beside wording.json.
       assert.deepEqual(disk(), before);
-      assert.ok(existsSync(join(directory, 'wording.json.tmp')));
+      assert.deepEqual(wordingStages(directory), []);
       // Validation, missing wording, stale and reused-request refusals keep their answers without a save attempt.
       refusal(call('documents.load_wording', { ...input, requestId: 'held-bad-pack', pack: { schema: 'wording-pack/v0' } }), 400, 'invalid_input');
       refusal(call('documents.remove_wording', { baseRevision: before.revision, requestId: 'held-missing', paper: terms }), 404, 'wording_not_loaded');
@@ -338,7 +342,7 @@ for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
       assert.equal(replay.replayed, true);
       attempts += 1;
       assert.equal(save.attempts(), attempts, 'one save for the commit, none for the replay');
-      assert.equal(existsSync(join(directory, 'wording.json.tmp')), false);
+      assert.deepEqual(wordingStages(directory), [], 'no stage or ownership record is left');
     }
     const after = disk();
     assert.deepEqual([after.revision, after.history], [5, ['seed', 'held-load', 'held-remove', 'held-switch']]);
@@ -349,16 +353,16 @@ for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
 test('a sharing-class failure writing the temporary wording file keeps its own error; only an exhausted final rename is wording_save_busy', (t) => {
   const { directory, call, disk } = wordingInstall(t);
   const before = disk();
-  const temp = join(directory, 'wording.json.tmp');
-  const write = fs.writeFileSync;
+  const open = fs.openSync;
   const held = Object.assign(new Error('synthetic EBUSY writing the temporary file'), { code: 'EBUSY', syscall: 'open' });
   let tempWrites = 0;
-  const stub = t.mock.method(fs, 'writeFileSync', (...args: Parameters<typeof fs.writeFileSync>) => {
-    if (String(args[0]) === temp) {
+  // Each save creates its own stage `wording.json.<uuid>.tmp`; refuse creating it.
+  const stub = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+    if (wordingStagePattern.test(String(args[0]).split(/[\\/]/).pop()!)) {
       tempWrites += 1;
       throw held;
     }
-    return write(...args);
+    return open(...args);
   });
   syncBuiltinESMExports();
   t.after(() => {

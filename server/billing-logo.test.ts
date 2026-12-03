@@ -48,6 +48,8 @@ function logoStore(t: TestContext) {
     baseRevision: 1, requestId: 'logo-png', document: { fileName: 'synthetic.png', mediaType: 'image/png' }, documentBase64: png.toString('base64'),
   }));
   assert.equal(first.revision, 2);
+  // Settings reads import the document wording on first use; do that now, before any test replaces fs methods.
+  ok(call('billing.get_settings'));
   const folder = join(directory, 'billing-logos');
   const replace = {
     baseRevision: 2, requestId: 'logo-jpeg', document: { fileName: 'synthetic.jpg', mediaType: 'image/jpeg' }, documentBase64: jpeg.toString('base64'),
