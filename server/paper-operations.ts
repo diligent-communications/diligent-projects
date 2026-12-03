@@ -359,7 +359,23 @@ export function finishProposalPaper(
       }
       throw error;
     }
-    draws.markProposalPaperPublished(jobId, entry.estimateRevision, entry.acceptedAt, entry.proposalPaper.sha256);
+    try {
+      draws.markProposalPaperPublished(jobId, entry.estimateRevision, entry.acceptedAt, entry.proposalPaper.sha256);
+    } catch (error) {
+      // The PDF is published and the acceptance is committed; only recording that it is finished failed. When Windows
+      // still held draws.json through the Draws store's bounded retry (it marks that error `drawsSaveHeld`), the flag
+      // stays recorded and the next read, replay or startup finishes it from the published PDF without rendering or
+      // publishing again. The rename error stays on the server as the cause. Any other error is thrown as it is.
+      if ((error as { drawsSaveHeld?: unknown } | null)?.drawsSaveHeld !== true) throw error;
+      throw Object.assign(
+        new OperationFailure(
+          'paper_not_saved',
+          'The estimate is accepted and its kept proposal PDF is saved. Its finished status could not be recorded because another program is still using the Draws file. Try reading or downloading it again shortly.',
+          { jobId, revision: entry.estimateRevision },
+        ),
+        { cause: error },
+      );
+    }
   }
   return entry.proposalPaper;
 }
