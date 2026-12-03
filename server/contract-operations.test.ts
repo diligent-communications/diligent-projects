@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { contractOpensBilling, readContract, recordContractSigning } from '../src/draws/contract.ts';
 import { syntheticDrawBook } from '../src/draws/fixtures.ts';
 import { localBusinessDate, type Draw } from '../src/draws/model.ts';
@@ -921,4 +922,90 @@ test('private job notes stay out of proposals, contracts, frozen acceptance, Dra
   const money = jobMoney(withNotes, { kind: 'accepted', source: 'server', state: { book, revision, invoices: {} } }, 'signed');
   assert.equal(money.kind, 'contract');
   if (money.kind === 'contract') assert.deepEqual(money.summary, summary);
+}));
+
+// ---------------------------------------------------------------------------------------------------------------
+// A signed copy Windows still holds after the Draw bill-document store's bounded retry
+
+/** Fail every rename onto a stored bill document while `held()` says so; count those renames. */
+function heldSignedCopies(t: TestContext, store: JobStore, held: () => boolean) {
+  const folder = join(store.directory, 'bill-documents');
+  const realRename = fs.renameSync;
+  let attempts = 0;
+  const stub = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (String(to).startsWith(folder)) {
+      attempts += 1;
+      if (held()) throw Object.assign(new Error('synthetic EBUSY publishing a signed copy'), { code: 'EBUSY', syscall: 'rename' });
+    }
+    realRename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    stub.mock.restore();
+    syncBuiltinESMExports();
+  });
+  return { attempts: () => attempts };
+}
+
+function assertCopyBusy(answer: OperationAnswer, store: JobStore) {
+  assert.ok(!answer.ok, JSON.stringify(answer));
+  assert.deepEqual([answer.error.code, httpStatus(answer), answer.error.details], ['document_write_busy', 423, undefined]);
+  assert.equal(answer.error.message, 'The file could not be saved. It may be in use by another program. Try again.');
+  const wire = JSON.stringify(answer);
+  assert.equal(wire.includes(JSON.stringify(store.directory).slice(1, -1)) || wire.includes('synthetic EBUSY'), false, 'no local path or rename error');
+}
+
+test('a held signed copy answers 423 for contract.record_signed and contract.attach_signed_copy, saves nothing, then the same request commits once and replays', (t) => withEstimate((store, call) => {
+  call('estimate.accept', { requestId: 'accept' });
+  const draws = drawsStoreFor(store);
+  const saved = () => {
+    const record = draws.read(jobId)!;
+    return { bytes: readFileSync(join(store.directory, 'draws.json')), revision: record.revision, contract: record.book.contract ?? null, history: record.history.map((entry) => entry.requestId) };
+  };
+  let held = true;
+  const renames = heldSignedCopies(t, store, () => held);
+  const run = (name: string, input: Record<string, unknown>) => runOperation(store, name, { jobId, ...input }, actor, () => now, () => '2026-12-01');
+  const copy = (text: string) => ({ document: { fileName: 'synthetic-signed.txt', mediaType: 'text/plain' }, documentBase64: Buffer.from(text).toString('base64') });
+
+  // A signing recorded together with its copy: nothing is signed while the copy cannot be published.
+  const before = saved();
+  const signing = { requestId: 'signed-with-copy', baseRevision: before.revision, signedBy: 'Synthetic Customer', signedOn: '2026-12-01', ...copy('synthetic signed copy one') };
+  assertCopyBusy(run('contract.record_signed', signing), store);
+  assert.equal(renames.attempts(), 5, 'the shared bounded schedule');
+  assert.deepEqual(saved(), before);
+  assert.equal((result(run('contract.read', {})) as { data: { status: string } }).data.status, 'not_signed');
+  // Validation and stale refusals keep their answers without a publication attempt.
+  const invalid = run('contract.record_signed', { ...signing, requestId: 'signed-invalid', document: { fileName: 'x.txt' } });
+  assert.ok(!invalid.ok);
+  assert.equal(invalid.error.code, 'document_invalid');
+  const stale = run('contract.record_signed', { ...signing, requestId: 'signed-stale', baseRevision: before.revision + 5 });
+  assert.ok(!stale.ok);
+  assert.equal(stale.error.code, 'stale_base_revision');
+  assert.equal(renames.attempts(), 5);
+
+  held = false;
+  const recorded = result(run('contract.record_signed', signing)) as { revision: number; replayed: boolean };
+  assert.deepEqual([recorded.revision, recorded.replayed], [before.revision + 1, false]);
+  assert.equal((result(run('contract.record_signed', signing)) as { replayed: boolean }).replayed, true);
+  assert.equal(renames.attempts(), 6, 'one publication for the commit, none for the replay');
+  assert.equal((result(run('contract.read', {})) as { data: { status: string } }).data.status, 'signed_copy_attached');
+
+  // A copy attached later to a signing recorded without one.
+  const voided = result(run('contract.void_signing', { requestId: 'void', baseRevision: recorded.revision, reason: 'Synthetic re-sign' })) as { revision: number };
+  const resigned = result(run('contract.record_signed', { requestId: 'signed-later', baseRevision: voided.revision, signedBy: 'Synthetic Customer', signedOn: '2026-12-01' })) as { revision: number };
+  const pending = saved();
+  held = true;
+  const attach = { requestId: 'attach-later', baseRevision: resigned.revision, ...copy('synthetic signed copy two') };
+  assertCopyBusy(run('contract.attach_signed_copy', attach), store);
+  assert.equal(renames.attempts(), 11);
+  assert.deepEqual(saved(), pending);
+  assert.equal((result(run('contract.read', {})) as { data: { status: string } }).data.status, 'signed_copy_pending');
+
+  held = false;
+  const attached = result(run('contract.attach_signed_copy', attach)) as { revision: number; replayed: boolean };
+  assert.deepEqual([attached.revision, attached.replayed], [resigned.revision + 1, false]);
+  assert.equal((result(run('contract.attach_signed_copy', attach)) as { replayed: boolean }).replayed, true);
+  assert.equal(renames.attempts(), 12);
+  const read = result(run('contract.read_signed_copy', {})) as { data: { bytesBase64: string } };
+  assert.equal(Buffer.from(read.data.bytesBase64, 'base64').toString(), 'synthetic signed copy two');
 }));

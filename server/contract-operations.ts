@@ -127,5 +127,6 @@ export const contractWorkflow: Workflow = {
     contract_document_exists: 409,
     document_too_large: 413,
     document_write_unverified: 503,
+    document_write_busy: 423,
   },
 };
