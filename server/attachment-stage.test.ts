@@ -12,7 +12,7 @@ import type { Actor, JobDocument } from '../src/jobs/revision.ts';
 import { recoverAttachmentStages } from './attachment-stage.ts';
 import { backupManifest } from './backup.ts';
 import { createJobStore } from './job-store.ts';
-import { OperationFailure, runOperation, storeDocument, type OperationAnswer } from './operations.ts';
+import { OperationFailure, runOperation, saveAppSnapshot, storeDocument, type OperationAnswer } from './operations.ts';
 
 const agent: Actor = { kind: 'agent', label: 'Synthetic agent' };
 const at = '2026-12-02T12:00:00.000Z';
@@ -32,6 +32,18 @@ function ok(answer: OperationAnswer) {
 function refused(answer: OperationAnswer, code: string) {
   assert.equal(answer.ok, false, `${answer.operation} should be refused with ${code}`);
   if (!answer.ok) assert.equal(answer.error.code, code);
+}
+
+/** A document the reads and the app's /draft must not accept: read, download path, and draft adoption all refuse it. */
+function assertNotStored(f: ReturnType<typeof custody>, jobId: string, record: JobDocument) {
+  const jobsBefore = f.jobs();
+  assert.equal(f.store.readDocument(jobId, record.id), null);
+  refused(f.call('document.read', { jobId, documentId: record.id }), 'unknown_document');
+  const saved = f.store.readJob(jobId)!;
+  assert.throws(() => saveAppSnapshot(f.store, jobId, {
+    opId: `draft-${record.id}-${saved.revision}`, baseRevision: saved.revision, snapshot: { ...saved.snapshot, documents: [...saved.snapshot.documents, record] },
+  }, { kind: 'person' }), (error) => error instanceof OperationFailure);
+  assert.deepEqual(f.jobs(), jobsBefore);
 }
 
 function custody(t: TestContext, jobs = [jobA, jobB]) {
@@ -256,9 +268,11 @@ test('an intent holding the record path refuses the other document, and keeps sa
     assert.deepEqual(f.intents(), intents);
   };
 
-  // The other document's published bytes are never taken as this document's record.
+  // The other document's published bytes are never taken as this document's record: not by a repeat, a read, a
+  // download or the app's draft.
   refused(f.attach(jobA, 'plan', plan, 'attach-plan'), 'document_id_exists');
   assert.throws(() => f.upload(jobA, 'plan', plan), (error) => error instanceof OperationFailure && error.code === 'document_id_exists');
+  assertNotStored(f, jobA, planRecord);
   unchanged();
 
   // Which intent holds it: a torn one is refused, and one that cannot be read throws its own error.
@@ -291,6 +305,7 @@ test('an intent holding the record path refuses the other document, and keeps sa
   assert.equal(f.intents().length, 1, '`plan` keeps its intent: its bytes still have no record of their own');
   assert.deepEqual(readFileSync(join(folder, 'plan.json')), competing);
   assert.deepEqual(f.jobs(), savedJobs);
+  assertNotStored(f, jobA, planRecord);
   // The completed attachment keeps its ordinary ownership: its exact repeat and its catalog replay still succeed.
   assert.equal(f.upload(jobA, 'plan.json', competing, 'plan-record.txt').name, 'plan-record.txt');
   const replay = ok(f.attach(jobA, 'plan.json', competing, 'attach-plan-json', 1, 'plan-record.txt'));
@@ -534,6 +549,9 @@ test('a linked attachment folder is refused before anything inside it is read, w
   held.release();
   const moved = join(outside, 'moved');
   renameSync(f.folder(jobA), moved);
+  // While the folder is simply gone, the intent stays: its stage still exists where the folder went.
+  assert.deepEqual(recoverAttachmentStages(f.directory), { retired: 0, kept: 1, failed: 0 });
+  assert.equal(f.intents().length, 1);
   link(moved, f.folder(jobA));
   assert.deepEqual(recoverAttachmentStages(f.directory), { retired: 0, kept: 0, failed: 1 });
   assert.equal(existsSync(join(moved, basename(held.stage()))), true);
@@ -541,6 +559,63 @@ test('a linked attachment folder is refused before anything inside it is read, w
   renameSync(moved, f.folder(jobA));
   assert.deepEqual(recoverAttachmentStages(f.directory), { retired: 1, kept: 0, failed: 0 });
   assert.deepEqual(f.files(jobA), []);
+});
+
+test('a completed case variant at the record path keeps its role where file names ignore case', (t) => {
+  const f = custody(t);
+  const folder = f.folder(jobA);
+  const plan = Buffer.from('synthetic plan bytes\n');
+  const planRecord: JobDocument = { id: 'plan', name: 'plan.txt', mediaType: 'text/plain', byteLength: plan.length, sha256: digest(plan) };
+  const competing = Buffer.from(`${JSON.stringify(planRecord)}\n`);
+  const blocked = failRecord(t, join(folder, 'plan.json'));
+  assert.throws(() => f.attach(jobA, 'plan', plan, 'attach-plan'), (error) => error === blocked.failure);
+  blocked.release();
+  // `Plan.json` saves whole and retires its intent. Where case is ignored, its bytes are the file at `plan.json`.
+  assert.equal(ok(f.attach(jobA, 'Plan.json', competing, 'attach-upper-json', 1, 'plan-record.txt')).revision, 2);
+  assert.equal(f.store.readDocument(jobA, 'Plan.json')!.document.name, 'plan-record.txt');
+
+  if (caseless) {
+    assert.deepEqual(recoverAttachmentStages(f.directory), { retired: 0, kept: 1, failed: 0 });
+    const files = f.files(jobA);
+    refused(f.attach(jobA, 'plan', plan, 'attach-plan', 2), 'document_id_exists');
+    assert.throws(() => f.upload(jobA, 'plan', plan), (error) => error instanceof OperationFailure && error.code === 'document_id_exists');
+    assertNotStored(f, jobA, planRecord);
+    assert.deepEqual(recoverAttachmentStages(f.directory), { retired: 0, kept: 1, failed: 0 });
+    assert.deepEqual(f.files(jobA), files);
+    assert.deepEqual(readFileSync(join(folder, 'plan')), plan);
+    assert.equal(f.upload(jobA, 'Plan.json', competing, 'plan-record.txt').name, 'plan-record.txt');
+  } else {
+    // Separate files here: `plan` finishes its own record with its same request.
+    assert.equal(ok(f.attach(jobA, 'plan', plan, 'attach-plan', 2)).revision, 3);
+    assert.deepEqual(f.store.readDocument(jobA, 'plan')!.document, planRecord);
+  }
+});
+
+test('an exact repeat of a saved original succeeds when a nested .json.json document describes its record', (t) => {
+  const f = custody(t);
+  const folder = f.folder(jobA);
+  const plan = Buffer.from('synthetic plan bytes\n');
+  assert.equal(ok(f.attach(jobA, 'plan', plan, 'attach-plan')).revision, 2);
+  const saved = f.store.readDocument(jobA, 'plan')!.document;
+  const record = readFileSync(join(folder, 'plan.json'));
+  // A separate document whose bytes describe `plan.json` as if it were a document.
+  const nested = Buffer.from(`${JSON.stringify({ id: 'plan.json', name: 'plan-record.txt', mediaType: 'application/json', byteLength: record.length, sha256: digest(record) })}\n`);
+  assert.equal(ok(f.attach(jobA, 'plan.json.json', nested, 'attach-nested', 2, 'nested.json')).revision, 3);
+  assert.deepEqual(f.intents(), []);
+  const jobsBefore = f.jobs();
+  const files = f.files(jobA);
+
+  assert.deepEqual(f.upload(jobA, 'plan', plan), saved);
+  const replay = ok(f.attach(jobA, 'plan', plan, 'attach-plan'));
+  assert.deepEqual([replay.revision, replay.replayed], [2, true]);
+  assert.deepEqual(f.store.readDocument(jobA, 'plan')!.document, saved);
+  assert.equal(f.store.readDocument(jobA, 'plan.json.json')!.document.name, 'nested.json');
+  // `plan.json` is `plan`'s record, not a document of its own.
+  assert.equal(f.store.readDocument(jobA, 'plan.json'), null);
+  assert.equal(Buffer.from(ok(f.call('document.read', { jobId: jobA, documentId: 'plan' })).bytesBase64 as string, 'base64').equals(plan), true);
+  assert.deepEqual(f.files(jobA), files);
+  assert.deepEqual(f.jobs(), jobsBefore);
+  assert.deepEqual(recoverAttachmentStages(f.directory), { retired: 0, kept: 0, failed: 0 });
 });
 
 test('document IDs that differ only by case share a slot where file names ignore case', (t) => {

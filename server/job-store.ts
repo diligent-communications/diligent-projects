@@ -16,7 +16,7 @@ import {
   type WriteMeta,
 } from '../src/jobs/revision.ts';
 import {
-  attachmentFolder, checkDestinationOwners, createStage, isPlainFile, verifiedRecord, type AttachmentStage,
+  attachmentFolder, attachmentRoles, checkDestinationOwners, createStage, isPlainFile, type AttachmentStage,
 } from './attachment-stage.ts';
 import { renameStoreFile } from './rename-store-file.ts';
 
@@ -235,7 +235,8 @@ export function createJobStore(directory: string): JobStore {
         // A record of other bytes is not this document's record, even when its ID and name match. Nor is a record path
         // that is itself another saved document's bytes, shown by that document's own verified record.
         if (!kept || kept.id !== document.id || kept.name !== document.name || kept.mediaType !== document.mediaType
-          || kept.byteLength !== staged.byteLength || kept.sha256 !== staged.sha256 || verifiedRecord(folder, metaName)) {
+          || kept.byteLength !== staged.byteLength || kept.sha256 !== staged.sha256
+          || !attachmentRoles(directory, folder, jobId).recordOf(document.id)) {
           throw new Error('document_id_exists');
         }
         settleQuietly(stage);
@@ -373,7 +374,9 @@ export function createJobStore(directory: string): JobStore {
         // The same plain folders and plain files as a write: nothing is read through a link.
         const folder = attachmentFolder(directory, jobId);
         if (!folder || !isPlainFile(join(folder, metaName)) || !isPlainFile(join(folder, documentId))) return null;
-        const document = JSON.parse(readFileSync(join(folder, metaName), 'utf8')) as JobDocument;
+        // Only this document's own record: not another document's bytes that happen to sit at its record path.
+        const document = attachmentRoles(directory, folder, jobId).recordOf(documentId) as JobDocument | undefined;
+        if (!document) return null;
         const bytes = readFileSync(join(folder, documentId));
         return { document, bytes };
       } catch (error) {

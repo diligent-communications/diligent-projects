@@ -111,26 +111,84 @@ function recordStem(documentId: string) {
   return documentId.length > 5 && (foldCase ? suffix.toLowerCase() : suffix) === '.json' ? documentId.slice(0, -5) : undefined;
 }
 
+/** The record a job's attachment folder keeps for one document: its record file, shown to name that document. */
+type AttachmentRecord = Record<string, unknown>;
+
 /**
- * The document `id` is saved whole: `<id>.json` is a plain record for `id` whose length and SHA-256 match the plain
- * file at `<id>`. This is committed evidence of both files' roles, with or without any intent.
+ * Which document each file in one job's attachment folder belongs to. A file `<id>.json` is either the record of `<id>`
+ * or the bytes of a document named `<id>.json`, and IDs ending in `.json` chain: `plan`, `plan.json`, `plan.json.json`.
+ * Reads, downloads, draft adoption, replay, publication and recovery all ask this one question, so they agree.
+ *
+ * A file is a document's bytes when an intent still holds it by identity, length and digest (or an intent in its slot
+ * cannot be trusted), or when it is saved whole: its own record names it, with its length and digest, and that record
+ * is not itself another document's bytes. Only the slots and files along the one chain being asked about are read.
+ * Answers are for one call: make a new resolver for each read or write.
  */
-export function verifiedRecord(folder: string, id: string) {
-  const bytesPath = join(folder, id);
-  const recordPath = join(folder, `${id}.json`);
-  const bytesInfo = stat(bytesPath);
-  const recordInfo = stat(recordPath);
-  if (!bytesInfo?.isFile() || !recordInfo?.isFile() || recordInfo.size > BigInt(maxIntentBytes * 4)) return false;
-  let record: Record<string, unknown> | null;
-  try {
-    record = JSON.parse(readFileSync(recordPath, 'utf8')) as Record<string, unknown> | null;
-  } catch (error) {
-    if (error instanceof SyntaxError) return false;
-    throw error;
+export function attachmentRoles(directory: string, folder: string, jobId: string) {
+  let names: string[] | undefined;
+  const payloads = new Map<string, boolean>();
+  const sameId = (value: unknown, id: string) => typeof value === 'string' && (foldCase ? value.toLowerCase() === id.toLowerCase() : value === id);
+
+  function readRecord(id: string): AttachmentRecord | undefined {
+    const path = join(folder, `${id}.json`);
+    const info = stat(path);
+    if (!info?.isFile() || info.size > BigInt(maxIntentBytes * 4)) return undefined;
+    let value: unknown;
+    try {
+      value = JSON.parse(readFileSync(path, 'utf8'));
+    } catch (error) {
+      if (error instanceof SyntaxError) return undefined;
+      throw error;
+    }
+    return value && typeof value === 'object' && !Array.isArray(value) ? value as AttachmentRecord : undefined;
   }
-  if (!record || typeof record !== 'object' || record.id !== id || typeof record.name !== 'string' || typeof record.mediaType !== 'string'
-    || typeof record.sha256 !== 'string' || !Number.isSafeInteger(record.byteLength) || BigInt(record.byteLength as number) !== bytesInfo.size) return false;
-  return digest(readFileSync(bytesPath)) === record.sha256;
+
+  function heldByIntent(name: string) {
+    const target = stat(join(folder, name));
+    if (!target) return false;
+    const prefix = `${intentPrefix}${slotKey(jobId, name)}+`;
+    for (const entry of (names ??= readdirSync(directory))) {
+      if (!entry.startsWith(prefix)) continue;
+      const intent = readIntent(directory, entry);
+      if (intent === undefined) continue;
+      if (intent === 'damaged') return true;
+      const ownerFolder = attachmentFolder(directory, intent.jobId);
+      if (!ownerFolder) continue;
+      const owned = join(ownerFolder, intent.documentId);
+      const info = stat(owned);
+      if (info && info.dev === target.dev && info.ino === target.ino && holdsBytes(owned, intent)) return true;
+    }
+    return false;
+  }
+
+  function savedWhole(id: string) {
+    const bytesInfo = stat(join(folder, id));
+    if (!bytesInfo?.isFile()) return false;
+    const record = readRecord(id);
+    if (!record || !sameId(record.id, id) || typeof record.name !== 'string' || typeof record.mediaType !== 'string'
+      || typeof record.sha256 !== 'string' || !Number.isSafeInteger(record.byteLength) || BigInt(record.byteLength as number) !== bytesInfo.size) return false;
+    if (isPayload(`${id}.json`)) return false;
+    return digest(readFileSync(join(folder, id))) === record.sha256;
+  }
+
+  function isPayload(name: string): boolean {
+    const known = payloads.get(name);
+    if (known !== undefined) return known;
+    const result = heldByIntent(name) || savedWhole(name);
+    payloads.set(name, result);
+    return result;
+  }
+
+  return {
+    /**
+     * The record of `id`: `<id>.json` names exactly `id` and is not another document's bytes. Its length and digest
+     * are left to the caller, so a read can still report bytes that no longer match their record.
+     */
+    recordOf(id: string) {
+      const record = readRecord(id);
+      return record && record.id === id && !isPayload(`${id}.json`) ? record : undefined;
+    },
+  };
 }
 
 /**
@@ -179,32 +237,27 @@ function readIntent(directory: string, name: string): Intent | 'damaged' | undef
 
 function settleIntent(directory: string, intent: Intent, intentPath: string, recovering: boolean): StageOutcome {
   const folder = attachmentFolder(directory, intent.jobId);
-  if (folder) {
-    const stage = join(folder, `.staging-${intent.uuid}`);
-    if (stat(stage)) {
-      // A changed stage is not ours to remove. Keep it and its intent.
-      if (!holdsBytes(stage, intent)) return 'kept';
-      rmSync(stage);
-    }
-    const temp = join(folder, `.meta-${intent.uuid}`);
-    if (stat(temp)) {
-      // A request keeps a leftover record temp for the listener; recovery removes only a record of these exact bytes.
-      if (!recovering) return 'kept';
-      if (recordsBytes(temp, intent)) rmSync(temp);
-    }
-    // Published bytes keep their intent until their record is saved: it is the evidence of which document those bytes
-    // belong to. A record path holding another attempt's published bytes is not this document's record, whatever it says.
-    if (holdsBytes(join(folder, intent.documentId), intent)) {
-      const record = `${intent.documentId}.json`;
-      // A record path that is itself a saved document's bytes, with that document's own verified record, is not this record.
-      if (!recordsBytes(join(folder, record), intent) || verifiedRecord(folder, record)) return 'kept';
-      try {
-        checkOwners(directory, folder, intent.jobId, intent.documentId, [record], intent.uuid);
-      } catch (error) {
-        if (error instanceof Error && error.message === 'document_id_exists') return 'kept';
-        throw error;
-      }
-    }
+  // Every stage is written inside its job's folder, so a missing folder was moved or replaced outside the app. Its
+  // stage may still exist elsewhere: keep the intent rather than give up custody of it.
+  if (!folder) return 'kept';
+  const stage = join(folder, `.staging-${intent.uuid}`);
+  if (stat(stage)) {
+    // A changed stage is not ours to remove. Keep it and its intent.
+    if (!holdsBytes(stage, intent)) return 'kept';
+    rmSync(stage);
+  }
+  const temp = join(folder, `.meta-${intent.uuid}`);
+  if (stat(temp)) {
+    // A request keeps a leftover record temp for the listener; recovery removes only a record of these exact bytes.
+    if (!recovering) return 'kept';
+    if (recordsBytes(temp, intent)) rmSync(temp);
+  }
+  // Published bytes keep their intent until their own record is saved: it is the evidence of which document those
+  // bytes belong to. A record path that is another document's bytes is not this record, whatever it says.
+  if (holdsBytes(join(folder, intent.documentId), intent)) {
+    const record = attachmentRoles(directory, folder, intent.jobId).recordOf(intent.documentId);
+    if (!record || typeof record.name !== 'string' || typeof record.mediaType !== 'string'
+      || record.byteLength !== intent.byteLength || record.sha256 !== intent.sha256) return 'kept';
   }
   rmSync(intentPath);
   return 'retired';
