@@ -411,11 +411,13 @@ test('startup and idle recovery do not read or remove through a linked job folde
  * Hold a real Windows handle with no sharing, as a scanner or indexer can. The listener's own idle reads can briefly
  * share the file, so the helper retries the open and reports `locked` only once it holds the handle.
  */
-async function holdNatively(t: TestContext, path: string) {
+/** Hold `path` open in another process. The default shares nothing; `Read` lets readers in but still blocks a replace. */
+async function holdNatively(t: TestContext, path: string, share: 'None' | 'Read' = 'None') {
+  const access = share === 'None' ? 'ReadWrite' : 'Read';
   const script = [
     `$path = '${path.replaceAll("'", "''")}'`,
     '$h = $null',
-    'for ($i = 0; $i -lt 200 -and $null -eq $h; $i++) { try { $h = [System.IO.File]::Open($path, \'Open\', \'ReadWrite\', \'None\') } catch { Start-Sleep -Milliseconds 10 } }',
+    `for ($i = 0; $i -lt 200 -and $null -eq $h; $i++) { try { $h = [System.IO.File]::Open($path, 'Open', '${access}', '${share}') } catch { Start-Sleep -Milliseconds 10 } }`,
     'if ($null -eq $h) { [Console]::Error.WriteLine(\'could not take the handle\'); exit 3 }',
     "[Console]::Out.WriteLine('locked')",
     '[void][Console]::In.ReadLine()',
@@ -644,4 +646,62 @@ test('native Windows: a logo stage held through a listener restart is reclaimed 
   await eventually(() => !existsSync(logo.owned), 'idle logo stage recovery after the handle closed', 15000);
   assert.deepEqual(readFileSync(logo.wrong), logoJpeg);
   await logoSavedOnceAndReplays(t, port);
+});
+
+/** One HTTP operation call with its status and raw body, so a test can check exactly what the answer says. */
+function postRaw(t: TestContext, port: number, operation: string, input: Record<string, unknown>) {
+  return new Promise<{ status: number; text: string }>((resolve, reject) => {
+    const req = request(`http://127.0.0.1:${port}/api/operations/${operation}`, {
+      method: 'POST', agent: false, headers: { 'content-type': 'application/json' }, signal: t.signal,
+    }, (res) => {
+      let text = '';
+      res.setEncoding('utf8').on('data', (chunk: string) => { text += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, text }));
+      res.on('error', reject);
+    });
+    req.on('error', reject);
+    req.end(JSON.stringify({ actor, input }));
+  });
+}
+
+test('native Windows: a draws.json held with FileShare.Read answers 423 draws_save_busy without a path, keeps the book, and the same request saves once after release', {
+  timeout: 60000, skip: process.platform !== 'win32' && 'needs native Windows file sharing',
+}, async (t) => {
+  const f = fixture(t);
+  f.seedDraw(currentJob);
+  const child = f.start(0);
+  const port = await child.next('bound');
+  assert.match(await child.ready, /local api pid/);
+  const before = readFileSync(f.drawsPath);
+  const input = { jobId: currentJob, baseRevision: 1, requestId: 'native-held-draft', drawId: 'draw-native' };
+  const unlock = await holdNatively(t, f.drawsPath, 'Read');
+  // Release on every path: the fixture's cleanup removes the data folder, which Windows refuses while the handle is open.
+  try {
+    const held = await postRaw(t, port, 'draws.create_draft', input);
+    assert.equal(held.status, 423);
+    assert.deepEqual(JSON.parse(held.text), {
+      ok: false, operation: 'draws.create_draft',
+      error: {
+        code: 'draws_save_busy', details: { jobId: currentJob },
+        message: 'The Draw book change was not saved because another program is still using the Draws file. The Draw book is unchanged. Send the same change again shortly.',
+      },
+    });
+    for (const leak of [f.directory, JSON.stringify(f.directory).slice(1, -1), 'draws.json', 'EPERM', 'EBUSY', 'rename']) assert.equal(held.text.includes(leak), false, leak);
+    assert.deepEqual(readFileSync(f.drawsPath), before, 'readable while held, and unchanged');
+    const read = await call(t, port, 'draws.get_book', { jobId: currentJob }).answer;
+    assert.ok(read.ok && (read.result as { revision: number }).revision === 1);
+    assert.equal((await postRaw(t, port, 'draws.create_draft', input)).status, 423, 'the same request while still held');
+  } finally {
+    await unlock();
+  }
+
+  const saved = await call(t, port, 'draws.create_draft', input).answer;
+  assert.ok(saved.ok, JSON.stringify(saved));
+  assert.deepEqual([(saved.result as { revision: number }).revision, (saved.result as { replayed: boolean }).replayed], [2, false]);
+  const replay = await call(t, port, 'draws.create_draft', input).answer;
+  assert.ok(replay.ok && (replay.result as { replayed: boolean }).replayed);
+  const record = (JSON.parse(readFileSync(f.drawsPath, 'utf8')) as { jobs: Record<string, DrawsRecord> }).jobs[currentJob]!;
+  assert.deepEqual([record.revision, record.history.map((item) => item.requestId)], [2, ['seed-draw', 'native-held-draft']]);
+  assert.equal(existsSync(`${f.drawsPath}.tmp`), false);
+  assert.equal(child.stderr(), '');
 });

@@ -107,6 +107,43 @@ test('Draws does not retry an unrelated rename error', (t) => {
   assert.throws(() => store.apply(jobId, { ...request('failed'), baseRevision: 1 }, (book) => ({ book, data: null })), (caught) => caught === error);
   assert.equal(attempts.callCount(), 1);
   assert.deepEqual(fs.readFileSync(destination), previous);
+  assert.equal((error as { drawsSaveHeld?: unknown }).drawsSaveHeld, undefined, 'only a sharing-class error is marked');
+});
+
+for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
+  test(`an exhausted draws.json replacement marks the same ${code} error drawsSaveHeld, privately, and saves nothing`, (t) => {
+    const { store, jobId, destination } = seeded(t);
+    const previous = fs.readFileSync(destination);
+    const held = Object.assign(new Error(`rename still held by ${code}`), { code });
+    const attempts = renameAttempts(t, destination, () => { throw held; });
+    assert.throws(() => store.apply(jobId, { ...request('held'), baseRevision: 1 }, (book) => ({ book, data: null })), (error) => error === held);
+    assert.equal(attempts.callCount(), 5);
+    assert.equal((held as { drawsSaveHeld?: unknown }).drawsSaveHeld, true);
+    assert.equal(Object.keys(held).includes('drawsSaveHeld'), false, 'not enumerable, so it never reaches an answer');
+    assert.deepEqual(fs.readFileSync(destination), previous);
+    assert.equal(store.read(jobId)?.journal.held, undefined);
+  });
+}
+
+test('a draws.json temp-file write error is not marked drawsSaveHeld and is not retried', (t) => {
+  const { store, jobId, destination } = seeded(t);
+  const previous = fs.readFileSync(destination);
+  const write = fs.writeFileSync;
+  const stageError = Object.assign(new Error('temp write held'), { code: 'EBUSY' });
+  const mocked = t.mock.method(fs, 'writeFileSync', (path: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView) => {
+    if (String(path) === `${destination}.tmp`) throw stageError;
+    write(path, data);
+  });
+  const attempts = renameAttempts(t, destination, () => {});
+  syncBuiltinESMExports();
+  t.after(() => {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  });
+  assert.throws(() => store.apply(jobId, { ...request('stage'), baseRevision: 1 }, (book) => ({ book, data: null })), (error) => error === stageError);
+  assert.equal(attempts.callCount(), 0);
+  assert.equal((stageError as { drawsSaveHeld?: unknown }).drawsSaveHeld, undefined);
+  assert.deepEqual(fs.readFileSync(destination), previous);
 });
 
 // ---------------------------------------------------------------------------------------------------------------

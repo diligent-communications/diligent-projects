@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import fs, { mkdtempSync, rmSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -8,6 +9,7 @@ import { runOperation } from '../../server/operations.ts';
 import { operationRequestFor, type CommandResult } from './client.ts';
 import type { DrawCommand } from './commands.ts';
 import { drawsDraftTransport, syncDrawsOnce } from './draft-sync.ts';
+import { drawsSaveText } from './offline-draft.ts';
 import { contingencyLedger, drawTotals, entryCents, findDraw } from './engine.ts';
 import type { Actor, DrawBook } from './model.ts';
 import {
@@ -293,4 +295,45 @@ test('a second tab waits for the sending lease, then only retries the same reque
   assert.equal(await pending, 'idle');
   assert.deepEqual(sent[0], sent[1]);
   assert.equal((await saved()).revision, revision + 1);
+});
+
+test('a held Draws file (423 draws_save_busy) keeps the edit and retries the same request ID once released', async (t) => {
+  const { access, add, sent, step, saved } = await setup(t, '1');
+  const realRename = fs.renameSync;
+  let held = true;
+  let attempts = 0;
+  const stub = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (held && String(to).endsWith('draws.json')) {
+      attempts += 1;
+      throw Object.assign(new Error('synthetic EBUSY'), { code: 'EBUSY' });
+    }
+    realRename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    stub.mock.restore();
+    syncBuiltinESMExports();
+  });
+  const before = await saved();
+  add(amount('1', 80_000));
+  const queued = access.get().queue[0].requestId;
+
+  assert.equal(await step(), 'unknown');
+  assert.equal(access.get().saveState, 'uncertain');
+  assert.equal(access.get().queue.length, 1, 'the edit stays on this device');
+  assert.equal(access.get().refusal ?? null, null, 'not shown as refused');
+  assert.equal(drawsSaveText(access.get()), 'The last save was not confirmed. Your edits are on this device. It will check the server again shortly, or use Check now.');
+  assert.equal(cents(shownBook(access.get()), '1'), 80_000);
+  assert.equal(await step(), 'unknown', 'still held: the same request again');
+  assert.equal(attempts, 10);
+  assert.equal((await saved()).revision, before.revision, 'nothing committed');
+
+  held = false;
+  assert.equal(await step(), 'sent');
+  assert.deepEqual(sent.map(({ input }) => input.requestId), [queued, queued, queued]);
+  assert.deepEqual(sent[0], sent[2], 'the retry is the exact request');
+  const after = await saved();
+  assert.equal(after.revision, before.revision + 1, 'saved once');
+  assert.equal(cents(after.book, '1'), 80_000);
+  assert.equal(access.get().saveState, 'synced');
 });
