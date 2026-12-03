@@ -79,28 +79,55 @@ function ownedStage(path: string, sha256: string, identity?: FileIdentity) {
   return digest(readFileSync(path)) === sha256;
 }
 
+/** What one maintenance pass did: stages removed, and stage-named files it left in place. */
+export type LogoStageRecovery = { removed: number; kept: number };
+
 /**
- * Remove stages that Windows kept from an earlier save once they can be removed. Only verified stages go; a partial
- * or changed one stays, and a stage still held stays for the next save. This is maintenance only: a folder that
- * cannot be inspected or listed leaves the request's own logo handling to answer.
+ * Remove stages that Windows kept from an earlier save once they can be removed. Only verified stages go: the stage
+ * is identified by its file identity, its bytes are checked against the digest in its name, and it must still be that
+ * very file immediately before removal. A partial, changed or unrecognized one stays, and a stage still held stays for
+ * a later attempt. This is maintenance only: a folder that cannot be inspected or listed, or one reached through a
+ * link, is left alone and the request's own logo handling answers.
  */
-function removeOwnedStages(folder: string) {
+function removeOwnedStages(folder: string): LogoStageRecovery {
+  const result = { removed: 0, kept: 0 };
   let names: string[];
   try {
-    if (!lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) return;
+    if (!lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) return result;
     names = readdirSync(folder);
   } catch {
-    return;
+    return result;
   }
   for (const name of names) {
     const sha256 = stageName.exec(name)?.[1];
     if (!sha256) continue;
     const path = join(folder, name);
     try {
-      if (ownedStage(path, sha256)) rmSync(path);
+      const info = plainFileAt(path);
+      const identity = info && { dev: info.dev, ino: info.ino };
+      if (identity && ownedStage(path, sha256, identity) && plainFileAt(path, identity)) {
+        rmSync(path);
+        result.removed += 1;
+        continue;
+      }
     } catch {
-      // Still held, or no longer readable: kept for a later save.
+      // Still held, or no longer readable: kept for a later attempt.
     }
+    result.kept += 1;
+  }
+  return result;
+}
+
+/**
+ * Listener maintenance for the data directory's logo stages: the same verified removal the next logo save runs, so a
+ * stage Windows released after its request ended, or after the process that wrote it stopped, is reclaimed without
+ * another save. Never throws.
+ */
+export function recoverLogoStages(directory: string): LogoStageRecovery {
+  try {
+    return removeOwnedStages(join(directory, 'billing-logos'));
+  } catch {
+    return { removed: 0, kept: 0 };
   }
 }
 

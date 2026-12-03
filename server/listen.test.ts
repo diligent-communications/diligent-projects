@@ -65,6 +65,18 @@ const preload = `data:text/javascript,${encodeURIComponent(`
     };
     syncBuiltinESMExports();
   }
+  // Logo stage maintenance: hold logo stages like a Windows handle would while held-logo-test exists.
+  if (process.env.PROJECTS_TEST_LOGO_HOLD) {
+    const removeLogo = fs.rmSync;
+    const logoStage = /^[0-9a-f]{64}([.][0-9a-f-]{36})?[.]tmp$/;
+    fs.rmSync = (target, options) => {
+      if (logoStage.test(basename(String(target))) && fs.existsSync('held-logo-test')) {
+        throw Object.assign(new Error('synthetic logo stage still open'), { code: 'EBUSY' });
+      }
+      return removeLogo(target, options);
+    };
+    syncBuiltinESMExports();
+  }
   if (process.env.PROJECTS_TEST_PUBLISH_PAUSE) {
     const rename = fs.renameSync;
     let paused = false;
@@ -528,4 +540,108 @@ test('native Windows: an intersecting intent that cannot be read refuses the rep
   assert.equal(!refused.ok && refused.error.code, 'document_id_exists');
   assert.deepEqual(new Map(readdirSync(files.folder).map((name) => [name, readFileSync(join(files.folder, name))])), before);
   assert.deepEqual(readFileSync(join(f.jobs.directory, 'jobs.json')), jobsBefore);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Logo stages left by an earlier request or process
+
+const logoPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a/mQAAAAASUVORK5CYII=', 'base64');
+const logoJpeg = Buffer.from('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAACAAMBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AH//Z', 'base64');
+const logoDigest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+const logoUpload = (bytes: Buffer, mediaType: string, fileName: string) => ({ document: { fileName, mediaType }, documentBase64: bytes.toString('base64') });
+
+/** The PNG logo saved as the current logo, an owned unpublished JPEG stage, and a stage whose bytes do not match. */
+function logoLeftovers(f: ReturnType<typeof fixture>) {
+  const saved = runOperation(f.jobs, 'billing.set_logo', { baseRevision: 1, requestId: 'seed-logo', ...logoUpload(logoPng, 'image/png', 'synthetic.png') }, actor);
+  assert.ok(saved.ok, JSON.stringify(saved));
+  const folder = join(f.jobs.directory, 'billing-logos');
+  const owned = join(folder, `${logoDigest(logoJpeg)}.0f1e2d3c-4b5a-4968-8776-5a4b3c2d1e0f.tmp`);
+  const wrong = join(folder, `${logoDigest(logoPng)}.1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d.tmp`);
+  writeFileSync(owned, logoJpeg);
+  writeFileSync(wrong, logoJpeg);
+  return {
+    owned, wrong,
+    billing: () => readFileSync(f.billingPath),
+    savedLogo: () => readFileSync(join(folder, logoDigest(logoPng))),
+  };
+}
+
+async function logoSavedOnceAndReplays(t: TestContext, port: number) {
+  const read = await call(t, port, 'billing.read_logo', {}).answer;
+  assert.ok(read.ok, JSON.stringify(read));
+  assert.equal((read.result as { bytesBase64: string }).bytesBase64, logoPng.toString('base64'));
+  const replace = { baseRevision: 2, requestId: 'replace-logo', ...logoUpload(logoJpeg, 'image/jpeg', 'synthetic.jpg') };
+  const saved = await call(t, port, 'billing.set_logo', replace).answer;
+  assert.ok(saved.ok, JSON.stringify(saved));
+  assert.deepEqual([(saved.result as { revision: number }).revision, (saved.result as { replayed: boolean }).replayed], [3, false]);
+  const replay = await call(t, port, 'billing.set_logo', replace).answer;
+  assert.ok(replay.ok, JSON.stringify(replay));
+  assert.deepEqual([(replay.result as { revision: number }).revision, (replay.result as { replayed: boolean }).replayed], [3, true]);
+}
+
+test('the winning startup reclaims an owned logo stage left by an earlier process and keeps an unverified one', { timeout: 15000 }, async (t) => {
+  const f = fixture(t);
+  const logo = logoLeftovers(f);
+  const billing = logo.billing();
+  const api = f.start();
+  const port = await api.next('bound');
+  assert.match(await api.ready, /local api pid/);
+  // No request yet: startup alone verified and removed the owned stage.
+  assert.equal(existsSync(logo.owned), false);
+  assert.deepEqual(readFileSync(logo.wrong), logoJpeg, 'bytes that do not match the name stay');
+  assert.match(api.stderr(), /logo stages kept for a later attempt: 1/);
+  assert.deepEqual(logo.billing(), billing);
+  assert.deepEqual(logo.savedLogo(), logoPng);
+  await logoSavedOnceAndReplays(t, port);
+});
+
+test('an idle listener reclaims a held logo stage once released, and a launch that lost the bind removes nothing', { timeout: 20000 }, async (t) => {
+  const f = fixture(t);
+  const logo = logoLeftovers(f);
+  writeFileSync(join(f.directory, 'held-logo-test'), '');
+  const winner = f.start(0, '', { PROJECTS_TEST_LOGO_HOLD: '1', PROJECTS_TEST_IDLE_MS: '50' });
+  const port = await winner.next('bound');
+  assert.match(await winner.ready, /local api pid/);
+  assert.match(winner.stderr(), /logo stages kept for a later attempt: 2/);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.deepEqual(readFileSync(logo.owned), logoJpeg);
+  // A second launch on the same port has no hold, so it would remove the stage if it ran maintenance. It loses the bind.
+  const duplicate = await f.start(port).exited;
+  assert.equal(duplicate.code, 1);
+  assert.match(duplicate.stderr, /EADDRINUSE/);
+  assert.doesNotMatch(duplicate.stdout + duplicate.stderr, /local api pid|logo stages kept/);
+  assert.deepEqual(readFileSync(logo.owned), logoJpeg, 'the launch that lost the bind did no maintenance');
+  rmSync(join(f.directory, 'held-logo-test'));
+  await eventually(() => !existsSync(logo.owned), 'idle logo stage recovery');
+  assert.deepEqual(readFileSync(logo.wrong), logoJpeg);
+  assert.deepEqual(logo.savedLogo(), logoPng);
+  await logoSavedOnceAndReplays(t, port);
+});
+
+test('native Windows: a logo stage held through a listener restart is reclaimed once released, with the saved logo and replay intact', {
+  timeout: 60000, skip: process.platform !== 'win32' && 'needs native Windows file sharing',
+}, async (t) => {
+  const f = fixture(t);
+  const logo = logoLeftovers(f);
+  const billing = logo.billing();
+  const unlock = await holdNatively(t, logo.owned);
+  const first = f.start(0, '', { PROJECTS_TEST_IDLE_MS: '100' });
+  await first.next('bound');
+  assert.match(await first.ready, /local api pid/);
+  assert.match(first.stderr(), /logo stages kept for a later attempt: 2/);
+  first.stop();
+  await first.exited;
+  // A new process starts while the handle is still held: the stage stays, and so does everything saved.
+  const second = f.start(0, '', { PROJECTS_TEST_IDLE_MS: '100' });
+  const port = await second.next('bound');
+  assert.match(await second.ready, /local api pid/);
+  assert.match(second.stderr(), /logo stages kept for a later attempt: 2/);
+  assert.throws(() => readFileSync(logo.owned), { code: 'EBUSY' });
+  assert.equal(lstatSync(logo.owned).size, logoJpeg.length);
+  assert.deepEqual(logo.billing(), billing);
+  assert.deepEqual(logo.savedLogo(), logoPng);
+  await unlock();
+  await eventually(() => !existsSync(logo.owned), 'idle logo stage recovery after the handle closed', 15000);
+  assert.deepEqual(readFileSync(logo.wrong), logoJpeg);
+  await logoSavedOnceAndReplays(t, port);
 });
