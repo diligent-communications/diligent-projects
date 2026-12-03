@@ -161,6 +161,7 @@ const estimateRefusals: Record<string, number> = {
   document_too_large: 413,
   document_integrity_mismatch: 500,
   document_write_unverified: 503,
+  attachment_publication_busy: 423,
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -491,6 +492,15 @@ export function decodeDocumentBase64(encoded: string): Buffer {
 function documentStoreFailure(error: unknown, documentId: string): unknown {
   if (error instanceof Error && error.message === 'document_write_unverified') {
     return new OperationFailure('document_write_unverified', 'The stored file did not read back with the same bytes. It was not attached.');
+  }
+  if (error instanceof Error && error.message === 'attachment_publication_busy') {
+    // Retryable: Windows still held the file after every bounded attempt. The rename's own error stays on the server
+    // as the cause; the answer names the refusal plainly. Prior bytes and the saved revision are unchanged.
+    return Object.assign(new OperationFailure(
+      'attachment_publication_busy',
+      `Document ${documentId} could not be stored yet because Windows is still using the file. Nothing was saved. Send the same request again shortly.`,
+      { documentId },
+    ), { cause: error.cause });
   }
   if (error instanceof Error && error.message === 'document_id_exists') {
     return new OperationFailure(

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { maxDocumentBytes } from '../src/jobs/limits.ts';
 import {
@@ -190,10 +190,7 @@ export function createJobStore(directory: string): JobStore {
     requireId(metaName);
     const metaPath = join(folder, metaName);
     const stored: JobDocument = { ...document, byteLength: staged.byteLength, sha256: staged.sha256 };
-    const writeMeta = () => {
-      writeFileSync(stage.recordTemp, `${JSON.stringify(stored)}\n`);
-      renameSync(stage.recordTemp, metaPath);
-    };
+    const writeMeta = () => stage.publishRecord(metaPath, `${JSON.stringify(stored)}\n`);
     // The folder was checked when staged; a link put in its place since then is refused before anything is read.
     if (attachmentFolder(directory, jobId) !== folder) throw new Error('document_id_exists');
     // Either name held by a link or a folder is refused: nothing is read through it, and no rename replaces it.
