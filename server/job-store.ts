@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { maxDocumentBytes } from '../src/jobs/limits.ts';
 import {
@@ -15,7 +15,9 @@ import {
   type SubmitResult,
   type WriteMeta,
 } from '../src/jobs/revision.ts';
-import { attachmentFolder, checkDestinationOwners, createStage, type AttachmentStage } from './attachment-stage.ts';
+import {
+  attachmentFolder, checkDestinationOwners, createStage, isPlainFile, verifiedRecord, type AttachmentStage,
+} from './attachment-stage.ts';
 import { renameStoreFile } from './rename-store-file.ts';
 
 type Database = { jobs: Record<string, ServerJob> };
@@ -194,25 +196,31 @@ export function createJobStore(directory: string): JobStore {
     };
     // The folder was checked when staged; a link put in its place since then is refused before anything is read.
     if (attachmentFolder(directory, jobId) !== folder) throw new Error('document_id_exists');
+    // Either name held by a link or a folder is refused: nothing is read through it, and no rename replaces it.
+    const bytesFound = lstatSync(bytesPath, { throwIfNoEntry: false });
+    const metaFound = lstatSync(metaPath, { throwIfNoEntry: false });
+    if ((bytesFound && !bytesFound.isFile()) || (metaFound && !metaFound.isFile())) throw new Error('document_id_exists');
     let metadata: string | undefined;
-    try {
-      metadata = readFileSync(metaPath, 'utf8');
-    } catch (error) {
-      // A failed read can hide the name and media type of an already-owned ID.
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    if (metaFound) {
+      try {
+        metadata = readFileSync(metaPath, 'utf8');
+      } catch (error) {
+        // A failed read can hide the name and media type of an already-owned ID.
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
     }
     // A document ID names one file forever. Earlier revisions may still list it after it is removed from the job,
     // so stored bytes are never replaced: the same bytes are accepted as a repeat, different bytes are refused.
-    if (existsSync(bytesPath) || metadata !== undefined) {
+    if (bytesFound || metadata !== undefined) {
       let existing: Buffer | null = null;
       try {
-        existing = readFileSync(bytesPath);
+        existing = bytesFound ? readFileSync(bytesPath) : null;
       } catch {
         existing = null;
       }
       if (!existing || existing.length !== staged.byteLength || hashBytes(existing) !== staged.sha256) throw new Error('document_id_exists');
       // The bytes match. Before using the record path, refuse when another attempt's published bytes may be there.
-      checkDestinationOwners(directory, folder, jobId, document.id, stage);
+      const published = checkDestinationOwners(directory, folder, jobId, document.id, stage);
       if (metadata !== undefined) {
         let kept: JobDocument;
         try {
@@ -224,14 +232,19 @@ export function createJobStore(directory: string): JobStore {
           throw new Error('document_id_exists');
         }
         // The same ID also keeps its name and media type, so the job, document.read and the app's download never disagree.
-        // A record of other bytes is not this document's record, even when its ID and name match.
+        // A record of other bytes is not this document's record, even when its ID and name match. Nor is a record path
+        // that is itself another saved document's bytes, shown by that document's own verified record.
         if (!kept || kept.id !== document.id || kept.name !== document.name || kept.mediaType !== document.mediaType
-          || kept.byteLength !== staged.byteLength || kept.sha256 !== staged.sha256) {
+          || kept.byteLength !== staged.byteLength || kept.sha256 !== staged.sha256 || verifiedRecord(folder, metaName)) {
           throw new Error('document_id_exists');
         }
         settleQuietly(stage);
         return kept;
       }
+      // Bytes without a record are repaired only when an intent of this same document shows they are its own
+      // publication. Without that evidence they may be another document's record (this ID ending in `.json`), or an
+      // older interrupted write; they stay as they are.
+      if (!published) throw new Error('document_id_exists');
       writeMeta();
       settleQuietly(stage);
       return stored;
@@ -357,8 +370,11 @@ export function createJobStore(directory: string): JobStore {
       const metaName = `${documentId}.json`;
       requireId(metaName);
       try {
-        const document = JSON.parse(readFileSync(confinedPath(directory, ['documents', jobId, metaName]), 'utf8')) as JobDocument;
-        const bytes = readFileSync(confinedPath(directory, ['documents', jobId, documentId]));
+        // The same plain folders and plain files as a write: nothing is read through a link.
+        const folder = attachmentFolder(directory, jobId);
+        if (!folder || !isPlainFile(join(folder, metaName)) || !isPlainFile(join(folder, documentId))) return null;
+        const document = JSON.parse(readFileSync(join(folder, metaName), 'utf8')) as JobDocument;
+        const bytes = readFileSync(join(folder, documentId));
         return { document, bytes };
       } catch (error) {
         if (error instanceof Error && error.message === 'invalid_id') throw error;

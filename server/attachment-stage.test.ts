@@ -58,7 +58,7 @@ function custody(t: TestContext, jobs = [jobA, jobB]) {
 }
 
 /** Swap one fs export for the rest of the test or until released. */
-function intercept<K extends 'renameSync' | 'rmSync' | 'readFileSync'>(t: TestContext, name: K, replace: (original: typeof fs[K]) => typeof fs[K]) {
+function intercept<K extends 'renameSync' | 'rmSync' | 'readFileSync' | 'lstatSync'>(t: TestContext, name: K, replace: (original: typeof fs[K]) => typeof fs[K]) {
   const original = fs[name];
   const mocked = t.mock.method(fs, name, replace(original) as never);
   syncBuiltinESMExports();
@@ -153,12 +153,12 @@ for (const route of ['app upload', 'document.attach'] as const) {
     const f = custody(t);
     const bytes = Buffer.from('synthetic inspected bytes\n');
     const record = join(f.folder(jobA), 'plan.json');
-    const inspection = sharing('synthetic record read failed', 'EIO');
+    const inspection = sharing('synthetic record inspection failed', 'EIO');
     let failRead = true;
-    const releaseRead = intercept(t, 'readFileSync', (read) => ((path: fs.PathOrFileDescriptor, options?: unknown) => {
+    const releaseRead = intercept(t, 'lstatSync', (inspect) => ((path: fs.PathLike, options?: unknown) => {
       if (failRead && path === record) throw inspection;
-      return read(path, options as never);
-    }) as typeof read);
+      return inspect(path, options as never);
+    }) as typeof inspect);
     const releaseRemove = intercept(t, 'rmSync', (remove) => ((target: fs.PathLike, options?: fs.RmOptions) => {
       if (stageName.test(basename(String(target)))) throw sharing('synthetic stage still open', 'EBUSY');
       remove(target, options);
@@ -279,6 +279,72 @@ test('an intent holding the record path refuses the other document, and keeps sa
   // The owner of those bytes finishes its own record with its same request.
   assert.equal(ok(f.attach(jobA, 'plan.json', competing, 'attach-plan-json', 1, 'plan-record.txt')).revision, 2);
   assert.equal(f.store.readDocument(jobA, 'plan.json')!.document.name, 'plan-record.txt');
+
+  // The listener retires its earlier attempt's intent; its own saved record still shows those bytes are
+  // `plan.json`'s, not `plan`'s record.
+  assert.deepEqual(recoverAttachmentStages(f.directory), { retired: 1, kept: 1, failed: 0 });
+  assert.equal(f.intents().length, 1);
+  const savedJobs = f.jobs();
+  refused(f.attach(jobA, 'plan', plan, 'attach-plan', 2), 'document_id_exists');
+  assert.throws(() => f.upload(jobA, 'plan', plan), (error) => error instanceof OperationFailure && error.code === 'document_id_exists');
+  assert.deepEqual(recoverAttachmentStages(f.directory), { retired: 0, kept: 1, failed: 0 });
+  assert.equal(f.intents().length, 1, '`plan` keeps its intent: its bytes still have no record of their own');
+  assert.deepEqual(readFileSync(join(folder, 'plan.json')), competing);
+  assert.deepEqual(f.jobs(), savedJobs);
+  // The completed attachment keeps its ordinary ownership: its exact repeat and its catalog replay still succeed.
+  assert.equal(f.upload(jobA, 'plan.json', competing, 'plan-record.txt').name, 'plan-record.txt');
+  const replay = ok(f.attach(jobA, 'plan.json', competing, 'attach-plan-json', 1, 'plan-record.txt'));
+  assert.deepEqual([replay.revision, replay.replayed], [2, true]);
+});
+
+test('a saved record is never taken as another document\'s bytes, and record-less bytes need their own intent', (t) => {
+  const f = custody(t);
+  const folder = f.folder(jobA);
+  const plan = Buffer.from('synthetic plan bytes\n');
+  assert.equal(ok(f.attach(jobA, 'plan', plan, 'attach-plan')).revision, 2);
+  const record = readFileSync(join(folder, 'plan.json'));
+  assert.deepEqual(f.intents(), []);
+  const jobsBefore = f.jobs();
+
+  // No fault anywhere: `plan.json` offered with exactly `plan`'s record as its bytes is refused on both routes.
+  refused(f.attach(jobA, 'plan.json', record, 'attach-plan-json', 2, 'plan-record.txt'), 'document_id_exists');
+  assert.throws(() => f.upload(jobA, 'plan.json', record, 'plan-record.txt'), (error) => error instanceof OperationFailure && error.code === 'document_id_exists');
+  assert.deepEqual(f.files(jobA), ['plan', 'plan.json']);
+  assert.deepEqual(readFileSync(join(folder, 'plan.json')), record);
+  assert.deepEqual(f.jobs(), jobsBefore);
+  assert.equal(f.store.readDocument(jobA, 'plan.json'), null);
+  assert.deepEqual(f.store.readDocument(jobA, 'plan')!.bytes, plan);
+
+  // Bytes left without a record by an older version have no intent to show whose they are: they are kept, not claimed.
+  const older = Buffer.from('synthetic bytes an older version left without a record\n');
+  writeFileSync(join(folder, 'older'), older);
+  assert.throws(() => f.upload(jobA, 'older', older), (error) => error instanceof OperationFailure && error.code === 'document_id_exists');
+  assert.deepEqual(f.files(jobA), ['older', 'plan', 'plan.json']);
+  assert.deepEqual(readFileSync(join(folder, 'older')), older);
+});
+
+test('a damaged intent in the slot whose record path is this byte path stops the repair until it is resolved', (t) => {
+  const f = custody(t);
+  const folder = f.folder(jobA);
+  const payload = Buffer.from('synthetic payload named like a record\n');
+  // An interrupted `plan` upload leaves an intent in `plan`'s slot, which is later torn.
+  const held = holdStage(t, join(folder, 'plan'));
+  assert.throws(() => f.upload(jobA, 'plan', Buffer.from('synthetic plan bytes\n')), (error) => error === held.publication);
+  held.release();
+  const blocked = failRecord(t, join(folder, 'plan.json.json'));
+  assert.throws(() => f.attach(jobA, 'plan.json', payload, 'attach-plan-json'), (error) => error === blocked.failure);
+  blocked.release();
+  const torn = f.intents().map((name) => join(f.directory, name)).find((path) => readFileSync(path, 'utf8').includes('"documentId":"plan"'))!;
+  const whole = readFileSync(torn);
+  writeFileSync(torn, whole.subarray(0, 30));
+
+  refused(f.attach(jobA, 'plan.json', payload, 'attach-plan-json'), 'document_id_exists');
+  assert.equal(existsSync(join(folder, 'plan.json.json')), false);
+  assert.deepEqual(readFileSync(join(folder, 'plan.json')), payload);
+  assert.equal(f.revision(jobA), 1);
+
+  writeFileSync(torn, whole);
+  assert.equal(ok(f.attach(jobA, 'plan.json', payload, 'attach-plan-json')).revision, 2);
 });
 
 test('a failed record rename keeps the bytes under their intent until the same request saves the record', (t) => {
@@ -381,6 +447,66 @@ test('an intent that cannot be renamed into place leaves nothing, or a whole pen
 function link(target: string, path: string) {
   symlinkSync(target, path, process.platform === 'win32' ? 'junction' : 'dir');
 }
+
+/** A link at a document's own name. Windows junctions need no extra privilege, so they stand in for leaf links there. */
+function leafLink(target: string, path: string) {
+  symlinkSync(target, path, process.platform === 'win32' ? 'junction' : 'file');
+}
+
+test('reads refuse a linked folder or a linked record or byte name, and writes never replace one', (t) => {
+  const f = custody(t);
+  const folder = f.folder(jobA);
+  const plan = Buffer.from('synthetic plan bytes\n');
+  assert.equal(ok(f.attach(jobA, 'plan', plan, 'attach-plan')).revision, 2);
+  const outside = mkdtempSync(join(tmpdir(), 'projects-attachment-leaf-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  const outsideFile = join(outside, 'target');
+  writeFileSync(outsideFile, 'synthetic outside bytes');
+  const leafTarget = process.platform === 'win32' ? outside : outsideFile;
+  const outsideBefore = new Map(readdirSync(outside).map((name) => [name, readFileSync(join(outside, name))]));
+  const outsideAfter = () => new Map(readdirSync(outside).map((name) => [name, readFileSync(join(outside, name))]));
+
+  // The job's folder moved elsewhere and linked back: the read path refuses it before reading inside.
+  const moved = join(outside, 'moved');
+  renameSync(folder, moved);
+  link(moved, folder);
+  assert.equal(f.store.readDocument(jobA, 'plan'), null);
+  refused(f.call('document.read', { jobId: jobA, documentId: 'plan' }), 'unknown_document');
+  unlinkSync(folder);
+  renameSync(moved, folder);
+  assert.deepEqual(f.store.readDocument(jobA, 'plan')!.bytes, plan);
+
+  // A link at the record name or at the byte name of a saved document: reads refuse it.
+  const record = join(folder, 'plan.json');
+  const recordBytes = readFileSync(record);
+  renameSync(record, join(outside, 'plan.json'));
+  leafLink(process.platform === 'win32' ? outside : join(outside, 'plan.json'), record);
+  assert.equal(f.store.readDocument(jobA, 'plan'), null);
+  refused(f.call('document.read', { jobId: jobA, documentId: 'plan' }), 'unknown_document');
+  assert.throws(() => f.upload(jobA, 'plan', plan), (error) => error instanceof OperationFailure && error.code === 'document_id_exists');
+  unlinkSync(record);
+  writeFileSync(record, recordBytes);
+  rmSync(join(outside, 'plan.json'));
+
+  // A dangling or live link at a new document's byte or record name is refused, and never replaced by a rename.
+  for (const name of ['fresh', 'fresh.json']) {
+    leafLink(leafTarget, join(folder, name));
+    assert.throws(() => f.upload(jobA, 'fresh', Buffer.from('synthetic fresh bytes\n')), (error) => error instanceof OperationFailure && error.code === 'document_id_exists');
+    refused(f.attach(jobA, 'fresh', Buffer.from('synthetic fresh bytes\n'), 'attach-fresh', 2), 'document_id_exists');
+    assert.equal(lstatSync(join(folder, name)).isSymbolicLink(), true);
+    unlinkSync(join(folder, name));
+  }
+  if (process.platform !== 'win32') {
+    leafLink(join(outside, 'missing'), join(folder, 'dangling'));
+    assert.throws(() => f.upload(jobA, 'dangling', Buffer.from('synthetic dangling bytes\n')), (error) => error instanceof OperationFailure && error.code === 'document_id_exists');
+    assert.equal(existsSync(join(outside, 'missing')), false);
+    unlinkSync(join(folder, 'dangling'));
+  }
+  assert.deepEqual(outsideAfter(), outsideBefore);
+  assert.deepEqual(f.files(jobA), ['plan', 'plan.json']);
+  assert.equal(f.revision(jobA), 2);
+  assert.equal(ok(f.attach(jobA, 'fresh', Buffer.from('synthetic fresh bytes\n'), 'attach-fresh', 2)).revision, 3);
+});
 
 test('a linked attachment folder is refused before anything inside it is read, written or removed', (t) => {
   const f = custody(t);

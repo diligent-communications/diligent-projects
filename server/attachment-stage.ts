@@ -100,6 +100,39 @@ function recordsBytes(path: string, intent: Intent) {
     && record.byteLength === intent.byteLength && record.sha256 === intent.sha256;
 }
 
+/** A plain file at `path`: not a link, junction or folder. Nothing is read through a link at a document's own name. */
+export function isPlainFile(path: string) {
+  return lstatSync(path, { throwIfNoEntry: false })?.isFile() === true;
+}
+
+/** The stem of a document ID that names another document's record path, such as `plan` for `plan.json`. */
+function recordStem(documentId: string) {
+  const suffix = documentId.slice(-5);
+  return documentId.length > 5 && (foldCase ? suffix.toLowerCase() : suffix) === '.json' ? documentId.slice(0, -5) : undefined;
+}
+
+/**
+ * The document `id` is saved whole: `<id>.json` is a plain record for `id` whose length and SHA-256 match the plain
+ * file at `<id>`. This is committed evidence of both files' roles, with or without any intent.
+ */
+export function verifiedRecord(folder: string, id: string) {
+  const bytesPath = join(folder, id);
+  const recordPath = join(folder, `${id}.json`);
+  const bytesInfo = stat(bytesPath);
+  const recordInfo = stat(recordPath);
+  if (!bytesInfo?.isFile() || !recordInfo?.isFile() || recordInfo.size > BigInt(maxIntentBytes * 4)) return false;
+  let record: Record<string, unknown> | null;
+  try {
+    record = JSON.parse(readFileSync(recordPath, 'utf8')) as Record<string, unknown> | null;
+  } catch (error) {
+    if (error instanceof SyntaxError) return false;
+    throw error;
+  }
+  if (!record || typeof record !== 'object' || record.id !== id || typeof record.name !== 'string' || typeof record.mediaType !== 'string'
+    || typeof record.sha256 !== 'string' || !Number.isSafeInteger(record.byteLength) || BigInt(record.byteLength as number) !== bytesInfo.size) return false;
+  return digest(readFileSync(bytesPath)) === record.sha256;
+}
+
 /**
  * The job's attachment folder, checked one owned parent at a time. A link, junction or file in place of either
  * folder is refused before anything inside it is read, so nothing is read or written through a redirected parent.
@@ -163,7 +196,8 @@ function settleIntent(directory: string, intent: Intent, intentPath: string, rec
     // belong to. A record path holding another attempt's published bytes is not this document's record, whatever it says.
     if (holdsBytes(join(folder, intent.documentId), intent)) {
       const record = `${intent.documentId}.json`;
-      if (!recordsBytes(join(folder, record), intent)) return 'kept';
+      // A record path that is itself a saved document's bytes, with that document's own verified record, is not this record.
+      if (!recordsBytes(join(folder, record), intent) || verifiedRecord(folder, record)) return 'kept';
       try {
         checkOwners(directory, folder, intent.jobId, intent.documentId, [record], intent.uuid);
       } catch (error) {
@@ -258,15 +292,28 @@ export function createStage(directory: string, folder: string, jobId: string, do
 /**
  * Refuse when another attempt's intent may own a file at the document's byte path or its record path. An intent owns a
  * path only while that file still has its stage's identity, length and SHA-256; an intent whose stage never moved owns
- * nothing. Only the two slots for these paths are read, so a damaged intent for any other destination is never consulted.
- * A damaged intent in these slots is refused as document_id_exists, and an intent that cannot be read throws its error.
+ * nothing. Only the slots for these paths are read, and for an ID ending in `.json` also the slot of the document whose
+ * record path is this byte path, so a damaged intent for any other destination is never consulted. A damaged intent in
+ * these slots is refused as document_id_exists, and an intent that cannot be read throws its error.
+ *
+ * Returns true when an earlier attempt of this same document still holds the byte path by identity, length and digest:
+ * the positive evidence needed before a record is written beside bytes that have none.
  */
 export function checkDestinationOwners(directory: string, folder: string, jobId: string, documentId: string, own: AttachmentStage) {
-  checkOwners(directory, folder, jobId, documentId, [documentId, `${documentId}.json`], own.uuid);
+  const names = readdirSync(directory);
+  const published = checkOwners(directory, folder, jobId, documentId, [documentId, `${documentId}.json`], own.uuid, names);
+  const stem = recordStem(documentId);
+  if (stem) {
+    const prefix = `${intentPrefix}${slotKey(jobId, stem)}+`;
+    for (const entry of names) {
+      if (entry.startsWith(prefix) && readIntent(directory, entry) === 'damaged') throw new Error('document_id_exists');
+    }
+  }
+  return published;
 }
 
-function checkOwners(directory: string, folder: string, jobId: string, documentId: string, paths: string[], ownUuid: string) {
-  const names = readdirSync(directory);
+function checkOwners(directory: string, folder: string, jobId: string, documentId: string, paths: string[], ownUuid: string, names = readdirSync(directory)) {
+  let published = false;
   for (const name of paths) {
     const prefix = `${intentPrefix}${slotKey(jobId, name)}+`;
     const target = stat(join(folder, name));
@@ -277,7 +324,10 @@ function checkOwners(directory: string, folder: string, jobId: string, documentI
       const intent = readIntent(directory, entry);
       if (intent === undefined) continue;
       if (intent === 'damaged') throw new Error('document_id_exists');
-      if (intent.jobId === jobId && intent.documentId === documentId) continue;
+      if (intent.jobId === jobId && intent.documentId === documentId) {
+        if (name === documentId && holdsBytes(join(folder, documentId), intent)) published = true;
+        continue;
+      }
       const ownerFolder = attachmentFolder(directory, intent.jobId);
       if (!ownerFolder) continue;
       const owned = join(ownerFolder, intent.documentId);
@@ -286,6 +336,7 @@ function checkOwners(directory: string, folder: string, jobId: string, documentI
       if (info && info.dev === target.dev && info.ino === target.ino && holdsBytes(owned, intent)) throw new Error('document_id_exists');
     }
   }
+  return published;
 }
 
 export type RecoveryResult = { retired: number; kept: number; failed: number };
