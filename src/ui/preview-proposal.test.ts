@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -285,9 +285,10 @@ test('working Condensed Proposal Preview renders exact multi-page SVG matching P
   }
 });
 
-test('accepted historical Proposal keeps PacketPreview and Print unchanged without calling paper.estimate', async () => {
+test('accepted Proposal with kept PDF renders ProposalPaperPreview and Download PDF, and disables download on damaged file; legacy acceptance keeps PacketPreview and Print', async () => {
   const { PreviewScreen } = await vite.ssrLoadModule('/src/ui/PreviewScreen.tsx?wiring') as PreviewModule;
   const { PacketPreview } = await vite.ssrLoadModule('/src/ui/PacketPreview.tsx') as PacketPreviewModule;
+  const { ProposalPaperPreview } = await vite.ssrLoadModule('/src/documents/ProposalPaperPreview.tsx') as ProposalPreviewModule;
   const directory = mkdtempSync(join(tmpdir(), 'projects-preview-accepted-'));
   const frame = hookFrame();
   const browser = new EventTarget();
@@ -321,8 +322,10 @@ test('accepted historical Proposal keeps PacketPreview and Print unchanged witho
       },
     }, { kind: 'person' }));
     run('estimate.accept', { requestId: 'accept-1', pricingMode: 'fixed', contingencyCents: 0 });
+    const keptExpected = run('paper.estimate', { revision: rev, preview: true }) as EstimatePaperPreviewFile;
 
     const { snapshot, revision } = store.readJob(jobId)!;
+    const downloaded: EstimatePaperPreviewFile[] = [];
     const props: Parameters<PreviewModule['PreviewScreen']>[0] = {
       record: {
         snapshot, baseRevision: revision, pending: null, conflict: null, tabNotice: null, saveState: 'synced',
@@ -336,6 +339,7 @@ test('accepted historical Proposal keeps PacketPreview and Print unchanged witho
       onPin: (record) => { props.record = record; },
       view: 'proposal',
       onViewChange: () => {},
+      onDownloadProposal: (file) => downloaded.push(file),
     };
 
     let paperCalls = 0;
@@ -354,11 +358,53 @@ test('accepted historical Proposal keeps PacketPreview and Print unchanged witho
     await setImmediate();
     const nodes = render();
 
-    assert.equal(paperCalls, 0, 'accepted historical Proposal must not call paper.estimate');
-    assert.ok(nodes.find((node) => node.type === PacketPreview), 'accepted historical Proposal keeps PacketPreview');
+    assert.equal(paperCalls, 1, 'kept accepted Proposal fetches paper.estimate once');
+    const paperNode = nodes.find((node) => node.type === ProposalPaperPreview);
+    assert.ok(paperNode, 'kept accepted Proposal renders ProposalPaperPreview');
     const actions = nodes.find((node) => node.props.actions)?.props.actions as ReactNode;
-    assert.ok(elements(actions).find((node) => node.type === 'button' && node.props.children === 'Print'));
-    assert.equal(elements(actions).find((node) => node.type === 'button' && node.props.children === 'Download PDF'), undefined);
+    const downloadBtn = elements(actions).find((node) => node.type === 'button' && node.props.children === 'Download PDF');
+    assert.ok(downloadBtn);
+    assert.equal(downloadBtn.props.disabled, false);
+    (downloadBtn.props.onClick as () => void)();
+    assert.equal(downloaded.length, 1);
+    assert.equal(downloaded[0]!.sha256, keptExpected.sha256);
+
+    // Strip proposalPaper/proposalLayout to simulate an earlier historical acceptance without a kept PDF.
+    const drawsPath = join(directory, 'draws.json');
+    const rawDraws = JSON.parse(readFileSync(drawsPath, 'utf8')) as {
+      jobs: Record<string, { book: { acceptedPackets: Array<Record<string, unknown>> } }>;
+    };
+    delete rawDraws.jobs[jobId]!.book.acceptedPackets[0]!.proposalPaper;
+    delete rawDraws.jobs[jobId]!.book.acceptedPackets[0]!.proposalLayout;
+    writeFileSync(drawsPath, JSON.stringify(rawDraws));
+    const legacyStore = createJobStore(directory);
+
+    const legacyFrame = hookFrame();
+    let legacyPaperCalls = 0;
+    globalThis.fetch = async (url, init) => {
+      const operation = String(url).replace('/api/operations/', '');
+      const { input } = JSON.parse(String(init?.body));
+      if (operation === 'paper.estimate') legacyPaperCalls += 1;
+      return Response.json(runOperation(legacyStore, operation, input, { kind: 'person' }));
+    };
+    const legacyProps: Parameters<PreviewModule['PreviewScreen']>[0] = {
+      ...props,
+      record: { ...props.record, pinnedPreview: null },
+      isCurrent: (record) => legacyProps.record === record,
+      onPin: (record) => { legacyProps.record = record; },
+    };
+    const renderLegacy = () => elements(legacyFrame.render(() => PreviewScreen(legacyProps)));
+    renderLegacy();
+    await setImmediate();
+    renderLegacy();
+    await setImmediate();
+    const legacyNodes = renderLegacy();
+    assert.equal(legacyPaperCalls, 0, 'earlier historical acceptance without kept PDF must not call paper.estimate');
+    assert.ok(legacyNodes.find((node) => node.type === PacketPreview), 'earlier historical acceptance keeps PacketPreview');
+    const legacyActions = legacyNodes.find((node) => node.props.actions)?.props.actions as ReactNode;
+    assert.ok(elements(legacyActions).find((node) => node.type === 'button' && node.props.children === 'Print'));
+    assert.equal(elements(legacyActions).find((node) => node.type === 'button' && node.props.children === 'Download PDF'), undefined);
+    legacyFrame.unmount();
   } finally {
     frame.unmount();
     globalThis.fetch = originalFetch;

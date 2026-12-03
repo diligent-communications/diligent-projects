@@ -271,7 +271,8 @@ test('accept distinguishes a missing rate, chosen zero and an all-exempt estimat
       const draft = readEstimateDraft(snapshot.draft!);
       const priced = { ...draft.lines[0]!, taxable };
       store.apply(jobId, { baseRevision: 2, opId: 'example', contentHash: 'rate-example' }, () => ({
-        ...snapshot, draft: { ...draft, lines: [priced] },
+        ...snapshot,
+        draft: { ...draft, items: draft.items.filter(({ itemId }) => itemId === priced.itemId), lines: [priced] },
       }));
       const input = { estimateRevision: 3, requestId: 'accept' };
       const first = call('estimate.accept', input);

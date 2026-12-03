@@ -6,7 +6,7 @@ import { catchUpDrawInvoices } from './draw-invoices.ts';
 import { drawsStoreFor } from './draws-store.ts';
 import { createJobStore } from './job-store.ts';
 import { handleApi } from './local-api.ts';
-import { catchUpInvoicePapers } from './paper-operations.ts';
+import { catchUpInvoicePapers, catchUpProposalPapers } from './paper-operations.ts';
 
 const store = createJobStore(resolve(process.cwd(), 'data'));
 /** How often the idle listener retries attachment stages that Windows still held at the last attempt. */
@@ -44,6 +44,13 @@ server.listen(5199, '127.0.0.1', () => {
     });
   } catch (error) {
     process.stderr.write(`invoice paper catch-up skipped: ${error instanceof Error ? error.message : String(error)}\n`);
+  }
+  try {
+    catchUpProposalPapers(drawsStoreFor(store), (jobId, revision, error) => {
+      process.stderr.write(`could not finish accepted proposal paper for ${jobId} revision ${revision}: ${error instanceof Error ? error.message : String(error)}\n`);
+    });
+  } catch (error) {
+    process.stderr.write(`proposal paper catch-up skipped: ${error instanceof Error ? error.message : String(error)}\n`);
   }
   process.stdout.write(`local api pid ${process.pid} http://127.0.0.1:5199\n`);
 });

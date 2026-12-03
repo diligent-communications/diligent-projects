@@ -92,6 +92,7 @@ export type EstimateLockStatus = {
   history: EstimateLockEvent[];
   acceptedDraft: EstimateDraft | null;
   packet: Packet | null;
+  proposalPaper?: { sha256: string; previewSha256: string } | null;
 };
 
 export async function readEstimateLock(jobId: string) {

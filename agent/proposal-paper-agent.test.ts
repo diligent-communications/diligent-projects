@@ -292,15 +292,34 @@ test('paper.estimate delivers byte-identical PDF across HTTP, CLI --out and MCP 
   }));
   ok(call('estimate.accept', { jobId, requestId: 'accept-1', pricingMode: 'fixed', contingencyCents: 0 }));
 
-  const lockedDefault = call('paper.estimate', { jobId });
-  assert.equal(lockedDefault.ok, false);
-  assert.equal(lockedDefault.error.code, 'paper_not_kept');
-  assert.equal(httpStatus(lockedDefault), 404);
+  // New Part-3 acceptance keeps its exact Condensed proposal PDF and returns identical bytes across HTTP, CLI --out, and MCP.
+  const lockedDefault = ok<EstimatePaperResponse>(call('paper.estimate', { jobId, preview: true }));
+  assert.equal(lockedDefault.accepted, true);
+  assert.equal(lockedDefault.currentAcceptance, true);
+  assert.equal(lockedDefault.revision, cleanRev);
 
-  const acceptedExplicit = call('paper.estimate', { jobId, revision: cleanRev });
-  assert.equal(acceptedExplicit.ok, false);
-  assert.equal(acceptedExplicit.error.code, 'paper_not_kept');
-  assert.equal(httpStatus(acceptedExplicit), 404);
+  const acceptedExplicit = ok<EstimatePaperResponse>(call('paper.estimate', { jobId, revision: cleanRev, preview: true }));
+  assert.equal(acceptedExplicit.sha256, lockedDefault.sha256);
+  assert.equal(acceptedExplicit.bytesBase64, lockedDefault.bytesBase64);
+
+  const acceptedHttp = await fetch(`${api}/api/operations/paper.estimate`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ input: { jobId }, actor }),
+  });
+  assert.equal(acceptedHttp.status, 200);
+  const acceptedHttpFile = ok<PaperFile>(await acceptedHttp.json() as OperationAnswer);
+  assert.equal(acceptedHttpFile.sha256, lockedDefault.sha256);
+
+  const acceptedCliOutPath = join(directory, 'proposal-accepted-out.pdf');
+  const acceptedCliOut = await run(process.execPath, [...cliArgs, '--out', acceptedCliOutPath], { cwd: root });
+  const acceptedCliReceipt = ok<Omit<PaperFile, 'bytesBase64'> & { path: string }>(JSON.parse(acceptedCliOut.stdout));
+  assert.equal(acceptedCliReceipt.sha256, lockedDefault.sha256);
+  assert.equal(hash(await readFile(acceptedCliOutPath)), lockedDefault.sha256);
+
+  const acceptedMcp = await client.callTool({ name: 'paper_estimate', arguments: { jobId } });
+  assert.equal(acceptedMcp.isError, false);
+  assert.deepEqual(ok<PaperFile>(acceptedMcp.structuredContent as OperationAnswer), acceptedHttpFile);
 
   // While locked, an explicit read of an older unaccepted revision never uses live dated Schedule.
   const lockedOlderUnaccepted = ok<EstimatePaperResponse>(call('paper.estimate', { jobId, revision: rev, preview: true }));
@@ -308,7 +327,7 @@ test('paper.estimate delivers byte-identical PDF across HTTP, CLI --out and MCP 
 
   // Unlocking on the SAME accepted revision and shifting the live Schedule:
   // - default read is working (uses live shifted 2042-01-06 dates)
-  // - explicit read of cleanRev retains historical accepted treatment (404 paper_not_kept, and preview.read returns its frozen 2041-07-01 packet without live dates).
+  // - explicit read of cleanRev returns the kept accepted PDF bytes (unaffected by shifted Schedule) and preview.read keeps frozen 2041-07-01 dates.
   const book = ok<{ revision: number }>(call('draws.get_book', { jobId }));
   ok(call('estimate.unlock', { jobId, baseRevision: book.revision, requestId: 'unlock-1', reason: 'Revise allowance' }));
   ok(call('schedule.anchor.set', { jobId, baseRevision: 1, requestId: 'shift-anchor', anchorDate: '2042-01-06' }));
@@ -317,10 +336,11 @@ test('paper.estimate delivers byte-identical PDF across HTTP, CLI --out and MCP 
   assert.equal(unlockedWorking.currentAcceptance, false);
   assert.equal(unlockedWorking.preview?.model.schedule?.kind, 'dated');
   assert.match(JSON.stringify(unlockedWorking.preview?.model.schedule), /Jan 6, 2042/);
-  const stillHistoricalAccepted = call('paper.estimate', { jobId, revision: cleanRev });
-  assert.equal(stillHistoricalAccepted.ok, false);
-  assert.equal(stillHistoricalAccepted.error.code, 'paper_not_kept');
-  assert.equal(httpStatus(stillHistoricalAccepted), 404);
+  const keptHistoricalRead = ok<EstimatePaperResponse>(call('paper.estimate', { jobId, revision: cleanRev, preview: true }));
+  assert.equal(keptHistoricalRead.sha256, lockedDefault.sha256);
+  assert.equal(keptHistoricalRead.accepted, true);
+  assert.equal(keptHistoricalRead.currentAcceptance, false);
+  assert.match(JSON.stringify(keptHistoricalRead.preview?.model.schedule), /Jul 1, 2041/);
   const historicalPreview = ok<{ accepted: boolean; currentAcceptance: boolean; packet: { datedSchedule?: unknown; digest?: string } }>(
     call('preview.read', { jobId, revision: cleanRev }),
   );
@@ -331,7 +351,7 @@ test('paper.estimate delivers byte-identical PDF across HTTP, CLI --out and MCP 
   assert.ok(historicalPreview.packet.digest);
 
   // Saving a new working revision after unlock restores explicit-current-revision parity with default working selection,
-  // while the previously accepted revision remains paper_not_kept and older unaccepted revisions keep template-only.
+  // while the previously accepted revision remains readable by revision with its original kept bytes and older unaccepted revisions keep template-only.
   const postUnlockRev = ok<{ revision: number }>(call('proposal.set_overview', {
     jobId,
     baseRevision: cleanRev,
@@ -349,7 +369,7 @@ test('paper.estimate delivers byte-identical PDF across HTTP, CLI --out and MCP 
   assert.equal(postUnlockExplicit.preview?.model.schedule?.kind, 'dated');
   assert.equal(postUnlockExplicit.sha256, postUnlockDefault.sha256);
   assert.equal(postUnlockExplicit.bytesBase64, postUnlockDefault.bytesBase64);
-  assert.equal(call('paper.estimate', { jobId, revision: cleanRev }).ok, false);
+  assert.equal(ok<EstimatePaperResponse>(call('paper.estimate', { jobId, revision: cleanRev })).sha256, lockedDefault.sha256);
   const postUnlockOlder = ok<EstimatePaperResponse>(
     runOperation(store, 'paper.estimate', { jobId, revision: rev, preview: true }, actor, undefined, fixedToday),
   );
