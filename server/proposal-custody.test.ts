@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -569,9 +569,20 @@ test('native Windows: real FileShare.Read on staged proposal PDF answers 503 pap
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
+  t.after(() => { if (server.listening) { server.close(); server.closeAllConnections(); } });
   const addr = server.address();
   assert.ok(addr && typeof addr === 'object');
   const url = `http://127.0.0.1:${addr.port}/api/operations/paper.estimate`;
+  // Plain node:http with no pooled agent: fetch's pooled socket can trip a libuv assertion under --test-force-exit on Windows.
+  const post = (body: Record<string, unknown>) => new Promise<{ status: number; text: string }>((resolve, reject) => {
+    const sent = httpRequest(url, { method: 'POST', agent: false, headers: { 'content-type': 'application/json' } }, (answer) => {
+      let text = '';
+      answer.setEncoding('utf8').on('data', (chunk: string) => { text += chunk; }).on('end', () => resolve({ status: answer.statusCode ?? 0, text }));
+      answer.on('error', reject);
+    });
+    sent.on('error', reject);
+    sent.end(JSON.stringify(body));
+  });
 
   const signals = mkdtempSync(join(tmpdir(), 'projects-proposal-win-lock-'));
   let reader: ReturnType<typeof holdFileShareRead> | undefined;
@@ -580,12 +591,8 @@ test('native Windows: real FileShare.Read on staged proposal PDF answers 503 pap
     reader = holdFileShareRead(stagedPdfPath, signals);
 
     // Real HTTP read while FileShare.Read holds file.pdf in paper/.staging-proposal-<sha>.
-    const heldResp = await fetch(url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ actor, input: { jobId: env.jobId, preview: true } }),
-    });
-    const heldText = await heldResp.text();
+    const heldResp = await post({ actor, input: { jobId: env.jobId, preview: true } });
+    const heldText = heldResp.text;
     const heldBody = JSON.parse(heldText) as OperationAnswer;
     assert.equal(heldResp.status, 503);
     assert.equal(heldBody.ok, false);
@@ -606,13 +613,9 @@ test('native Windows: real FileShare.Read on staged proposal PDF answers 503 pap
     const [exitCode] = await reader.exited;
     assert.equal(exitCode, 0);
 
-    const okResp = await fetch(url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ actor, input: { jobId: env.jobId, preview: true } }),
-    });
+    const okResp = await post({ actor, input: { jobId: env.jobId, preview: true } });
     assert.equal(okResp.status, 200);
-    const okBody = (await okResp.json()) as OperationAnswer;
+    const okBody = JSON.parse(okResp.text) as OperationAnswer;
     const recovered = ok<KeptEstimatePaper>(okBody);
     assert.equal(recovered.sha256, sha256);
     assert.deepEqual(Buffer.from(recovered.bytesBase64, 'base64'), stagedPdfBytes);
@@ -631,8 +634,12 @@ test('native Windows: real FileShare.Read on staged proposal PDF answers 503 pap
       reader.release();
       await reader.exited;
     }
-    server.closeAllConnections();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (server.listening) {
+      const closed = once(server, 'close');
+      server.close();
+      server.closeAllConnections();
+      await closed;
+    }
     rmSync(signals, { recursive: true, force: true });
   }
 });
