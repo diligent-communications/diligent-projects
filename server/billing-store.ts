@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { defaultContract } from '../src/billing/contract-wording.ts';
 import { BillingError, defaultNextNumber, defaultPrefix, invoiceNumberText, type Actor, type BillingSettings, type Business, type BusinessSigner, type Customer, type Invoice, type InvoiceLayoutVersion } from '../src/billing/model.ts';
@@ -8,6 +8,7 @@ import { sampleWordingNotice, type PaperEntry } from '../src/documents/wording.t
 import { createWordingStore, type WordingStore } from './documents-store.ts';
 import { ownTable, ownValue } from './draws-store.ts';
 import type { JobStore } from './job-store.ts';
+import { stageBillingDatabase } from './jobs-stage.ts';
 import { isSharingError, renameStoreFile } from './rename-store-file.ts';
 
 export const billingBackupFiles = { record: 'billing.json', files: /^billing-logos\/[a-f0-9]{64}$/ };
@@ -180,17 +181,20 @@ export function createBillingStore(directory: string): BillingStore {
    * answer with a retryable refusal. The temp write, any other error and the paper handoff saves are not marked.
    */
   function save(database: BillingDatabase, markHeld = false) {
-    const tempPath = `${databasePath}.tmp`;
-    writeFileSync(tempPath, `${JSON.stringify(database)}\n`);
+    // This save's own stage, owned by a record (see jobs-stage): never an earlier or unrecognized temp file.
+    const stage = stageBillingDatabase(directory, `${JSON.stringify(database)}\n`);
     // The shared bounded retry: EPERM, EBUSY and EACCES are retried on its short schedule and the last one is rethrown
     // unchanged; any other error is thrown at once. A failed save leaves the previous billing.json and its journal in
-    // place, and the next save reuses the fixed temporary file.
+    // place. This save's stage is removed now if Windows allows it; otherwise it stays with its record for the
+    // listener's startup and idle passes.
     try {
-      renameStoreFile(tempPath, databasePath);
+      renameStoreFile(stage.path, databasePath);
     } catch (error) {
+      stage.release();
       if (markHeld && isSharingError(error)) Object.defineProperty(error, 'billingSaveHeld', { value: true });
       throw error;
     }
+    stage.published();
   }
 
   const wording = createWordingStore(directory, () => {

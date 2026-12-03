@@ -696,7 +696,8 @@ for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
     assert.equal(ledger.attempts(), 10, 'five bounded attempts for each write');
     // The previous billing.json bytes, settings revision, customers, receipts and history are unchanged.
     assert.deepEqual(savedLedger(jobs), before);
-    assert.ok(existsSync(join(jobs.directory, 'billing.json.tmp')), 'the fixed stage stays, as established');
+    assert.deepEqual(fs.readdirSync(jobs.directory).filter((name) => /^billing\.json\.[0-9a-f-]{36}\.tmp$/.test(name) || name.startsWith('.staging-billing+')), [],
+      'each refused save removed its own stage, since Windows allowed it');
     // Validation, stale and reused-request refusals keep their answers without a save attempt.
     refused(call('billing.update_settings', { ...settings, requestId: 'held-bad', prefix: 'SYN 1' }), 'prefix_invalid');
     refused(call('billing.update_settings', { ...settings, requestId: 'held-stale', baseRevision: before.settingsRevision - 1 }), 'stale_base_revision');
@@ -737,11 +738,12 @@ test('another Billing rename error and a held stage write keep their own errors,
     (error) => (error as NodeJS.ErrnoException).code === 'EIO' && (error as Error).message === 'synthetic EIO replacing a Billing file');
   assert.equal(ledger.attempts(), 1);
   mode = 'stage';
-  const realWrite = fs.writeFileSync;
+  const realOpen = fs.openSync;
   const stageError = Object.assign(new Error('synthetic EBUSY writing the Billing stage'), { code: 'EBUSY', syscall: 'open' });
-  const stub = t.mock.method(fs, 'writeFileSync', (...args: Parameters<typeof fs.writeFileSync>) => {
-    if (String(args[0]) === join(jobs.directory, 'billing.json.tmp')) throw stageError;
-    return realWrite(...args);
+  // Each save creates its own stage `billing.json.<uuid>.tmp`; refuse creating it.
+  const stub = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+    if (/^billing\.json\.[0-9a-f-]{36}\.tmp$/.test(String(args[0]).split(/[\\/]/).pop()!)) throw stageError;
+    return realOpen(...args);
   });
   syncBuiltinESMExports();
   t.after(() => { stub.mock.restore(); syncBuiltinESMExports(); });

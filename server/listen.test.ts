@@ -206,6 +206,48 @@ const preload = `data:text/javascript,${encodeURIComponent(`
     };
     syncBuiltinESMExports();
   }
+  // Billing save failure: refuse creating a Billing stage the way a folder at that name would (EISDIR).
+  if (process.env.PROJECTS_TEST_BILLING_STAGE_BLOCK) {
+    const openBilling = fs.openSync;
+    fs.openSync = (target, ...rest) => {
+      if (/^billing[.]json[.][0-9a-f-]{36}[.]tmp$/.test(basename(String(target)))) {
+        throw Object.assign(new Error('synthetic EISDIR creating the billing.json stage'), { code: 'EISDIR', syscall: 'open' });
+      }
+      return openBilling(target, ...rest);
+    };
+    syncBuiltinESMExports();
+  }
+  // Billing save stage maintenance: hold Billing stages like a Windows handle would while held-billing-test exists.
+  if (process.env.PROJECTS_TEST_BILLING_STAGE_HOLD) {
+    const unlinkBilling = fs.unlinkSync;
+    const billingStage = /^billing[.]json[.][0-9a-f-]{36}[.]tmp$/;
+    fs.unlinkSync = (target) => {
+      if (billingStage.test(basename(String(target))) && fs.existsSync('held-billing-test')) {
+        throw Object.assign(new Error('synthetic billing stage still open'), { code: 'EBUSY' });
+      }
+      return unlinkBilling(target);
+    };
+    syncBuiltinESMExports();
+  }
+  // Native Billing hold: at the first billing.json replacement, tell the test which stage is about to be renamed and wait
+  // until it has opened that stage with a real Windows handle (billing-hold-ready).
+  if (process.env.PROJECTS_TEST_BILLING_NATIVE_HOLD) {
+    const renameBilling = fs.renameSync;
+    let announced = false;
+    fs.renameSync = (from, to) => {
+      if (!announced && basename(String(to)) === 'billing.json') {
+        announced = true;
+        process.send({ kind: 'billingStaging', path: String(from) });
+        const sleeper = new Int32Array(new SharedArrayBuffer(4));
+        for (let waited = 0; !fs.existsSync('billing-hold-ready'); waited += 10) {
+          if (waited > 20000) throw new Error('the test did not hold the billing stage');
+          wait(sleeper, 0, 0, 10);
+        }
+      }
+      return renameBilling(from, to);
+    };
+    syncBuiltinESMExports();
+  }
   if (process.env.PROJECTS_TEST_PUBLISH_PAUSE) {
     const rename = fs.renameSync;
     let paused = false;
@@ -403,9 +445,9 @@ test('the winning startup finishes legacy recovery before announcing readiness o
 test('the winning startup reports a failed recovery and still serves the API', { timeout: 15000 }, async (t) => {
   const f = fixture(t);
   f.seedDraw(legacyJob, true);
-  mkdirSync(`${f.billingPath}.tmp`);
   const oldBilling = readFileSync(f.billingPath);
-  const api = f.start();
+  // Every Billing save in the listener fails creating its own stage, as a folder at that name would.
+  const api = f.start(0, '', { PROJECTS_TEST_BILLING_STAGE_BLOCK: '1' });
   const port = await api.next('bound');
   assert.match(await api.ready, /local api pid/);
   const answer = await call(t, port, 'billing.list_invoices', {}).answer;
@@ -1436,6 +1478,134 @@ test('native Windows: a Draws stage held through every rename answers 423, survi
     assert.ok(replay.ok && (replay.result as { replayed: boolean }).replayed, JSON.stringify(replay));
     const record = (JSON.parse(readFileSync(f.drawsPath, 'utf8')) as { jobs: Record<string, DrawsRecord> }).jobs[currentJob]!;
     assert.deepEqual([record.revision, record.history.map((item) => item.requestId)], [2, ['seed-draw', 'native-held-draft']]);
+  } finally {
+    await unlock();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Billing save stages: the same custody as Jobs and Draws saves, for billing.json.
+
+const billingStageName = /^billing\.json\.[0-9a-f-]{36}\.tmp$/;
+const billingCustomer = (requestId: string, customerId: string) => ({ requestId, customerId, name: 'Synthetic Held Customer', billingAddress: '2 Synthetic Road' });
+
+/** An app-owned Billing stage left by a refused save whose stage Windows would not release, plus earlier temps. */
+function billingLeftovers(f: ReturnType<typeof fixture>) {
+  const rename = fs.renameSync;
+  const unlink = fs.unlinkSync;
+  fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+    if (basename(String(to)) === 'billing.json') throw Object.assign(new Error('synthetic EBUSY replacing billing.json'), { code: 'EBUSY' });
+    return rename(from, to);
+  }) as typeof fs.renameSync;
+  fs.unlinkSync = ((path: fs.PathLike) => {
+    if (billingStageName.test(basename(String(path)))) throw Object.assign(new Error('synthetic EBUSY removing'), { code: 'EBUSY' });
+    return unlink(path);
+  }) as typeof fs.unlinkSync;
+  syncBuiltinESMExports();
+  try {
+    const refused = runOperation(f.jobs, 'billing.create_customer', billingCustomer('held-customer', 'cus-held'), actor);
+    assert.ok(!refused.ok && refused.error.code === 'billing_save_busy', JSON.stringify(refused));
+  } finally {
+    fs.renameSync = rename;
+    fs.unlinkSync = unlink;
+    syncBuiltinESMExports();
+  }
+  const owned = join(f.jobs.directory, readdirSync(f.jobs.directory).find((name) => billingStageName.test(name))!);
+  const legacy = join(f.jobs.directory, 'billing.json.tmp');
+  writeFileSync(legacy, readFileSync(f.billingPath));
+  const unowned = join(f.jobs.directory, 'billing.json.0f1e2d3c-4b5a-4968-8776-5a4b3c2d1e0f.tmp');
+  writeFileSync(unowned, readFileSync(f.billingPath));
+  return { owned, legacy, unowned, records: () => readdirSync(f.jobs.directory).filter((name) => name.startsWith('.staging-billing+')) };
+}
+
+test('the winning startup reclaims an app-owned Billing stage and keeps earlier and unowned temp files', { timeout: 15000 }, async (t) => {
+  const f = fixture(t);
+  const left = billingLeftovers(f);
+  const billing = readFileSync(f.billingPath);
+  const legacy = readFileSync(left.legacy);
+  const api = f.start();
+  await api.next('bound');
+  assert.match(await api.ready, /local api pid/);
+  assert.equal(existsSync(left.owned), false, 'startup verified the record and removed the stage');
+  assert.deepEqual(left.records(), []);
+  assert.deepEqual(readFileSync(left.legacy), legacy);
+  assert.deepEqual(readFileSync(left.unowned), legacy);
+  assert.deepEqual(readFileSync(f.billingPath), billing, 'billing.json is untouched');
+  assert.doesNotMatch(api.stderr(), /billing save stages kept/);
+});
+
+test('an idle listener reclaims a held Billing stage once released, and a launch that lost the bind removes nothing', { timeout: 20000 }, async (t) => {
+  const f = fixture(t);
+  const left = billingLeftovers(f);
+  writeFileSync(join(f.directory, 'held-billing-test'), '');
+  const winner = f.start(0, '', { PROJECTS_TEST_BILLING_STAGE_HOLD: '1', PROJECTS_TEST_IDLE_MS: '50' });
+  const port = await winner.next('bound');
+  assert.match(await winner.ready, /local api pid/);
+  assert.match(winner.stderr(), /billing save stages kept for a later attempt: 1/);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.ok(existsSync(left.owned));
+  const duplicate = await f.start(port).exited;
+  assert.equal(duplicate.code, 1);
+  assert.match(duplicate.stderr, /EADDRINUSE/);
+  assert.doesNotMatch(duplicate.stdout + duplicate.stderr, /local api pid|stages kept/);
+  assert.ok(existsSync(left.owned), 'the launch that lost the bind did no maintenance');
+  rmSync(join(f.directory, 'held-billing-test'));
+  await eventually(() => !existsSync(left.owned) && left.records().length === 0, 'idle Billing stage recovery');
+  assert.ok(existsSync(left.legacy));
+  assert.ok(existsSync(left.unowned));
+});
+
+test('native Windows: a Billing stage held through every rename answers 423, survives a restart, a retry saves once, and it is reclaimed after release', {
+  timeout: 60000, skip: process.platform !== 'win32' && 'needs native Windows file sharing',
+}, async (t) => {
+  const f = fixture(t);
+  const previous = readFileSync(f.billingPath);
+  const request = billingCustomer('native-held-customer', 'cus-native');
+
+  const first = f.start(0, '', { PROJECTS_TEST_BILLING_NATIVE_HOLD: '1' });
+  const firstPort = await first.next('bound');
+  assert.match(await first.ready, /local api pid/);
+  const pending = call(t, firstPort, 'billing.create_customer', request).answer;
+  const stage = (await first.message('billingStaging')).path!;
+  assert.match(basename(stage), billingStageName, 'the actual source of the first rename onto billing.json');
+  const hold = await holdNatively(t, stage, 'Read');
+  let released = false;
+  const unlock = async () => {
+    if (!released) {
+      released = true;
+      await hold();
+    }
+  };
+  try {
+    writeFileSync(join(f.directory, 'billing-hold-ready'), '');
+    const held = await pending;
+    assert.ok(!held.ok, JSON.stringify(held));
+    assert.equal(held.error.code, 'billing_save_busy');
+    assert.equal(JSON.stringify(held).includes(f.directory), false);
+    assert.deepEqual(readFileSync(f.billingPath), previous, 'the previous billing.json is unchanged');
+    assert.ok(existsSync(stage), 'the held stage stays');
+    assert.equal(readdirSync(f.jobs.directory).filter((name) => name.startsWith('.staging-billing+')).length, 1, 'with its record');
+    first.stop();
+    await first.exited;
+
+    const second = f.start(0, '', { PROJECTS_TEST_IDLE_MS: '100' });
+    const port = await second.next('bound');
+    assert.match(await second.ready, /local api pid/);
+    assert.match(second.stderr(), /billing save stages kept for a later attempt: 1/);
+    const saved = await call(t, port, 'billing.create_customer', request).answer;
+    assert.ok(saved.ok, JSON.stringify(saved));
+    assert.equal((saved.result as { replayed: boolean }).replayed, false);
+    const committed = readFileSync(f.billingPath);
+    assert.ok(existsSync(stage), 'still held, still kept');
+
+    await unlock();
+    await eventually(() => !existsSync(stage) && readdirSync(f.jobs.directory).every((name) => !name.startsWith('.staging-billing+')),
+      'idle Billing stage recovery after the handle closed', 15000);
+    assert.deepEqual(readFileSync(f.billingPath), committed, 'the committed ledger is preserved');
+    const replay = await call(t, port, 'billing.create_customer', request).answer;
+    assert.ok(replay.ok && (replay.result as { replayed: boolean }).replayed, JSON.stringify(replay));
+    const receipts = Object.keys((JSON.parse(readFileSync(f.billingPath, 'utf8')) as { requests: Record<string, unknown> }).requests);
+    assert.equal(receipts.filter((id) => id === 'native-held-customer').length, 1, 'one receipt');
   } finally {
     await unlock();
   }

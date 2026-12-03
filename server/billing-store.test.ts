@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { createBillingStore, type BillingDatabase, type BillingWriteRequest, type StoredInvoice } from './billing-store.ts';
 
@@ -32,13 +32,18 @@ const rename = (name: string) => (database: BillingDatabase) => {
   return { subject: 'settings', revision: database.settings.revision, data: { name } };
 };
 
-/** Count every rename of billing.json.tmp onto billing.json; `decide` names the code to fail with, or null. */
+/** This save's own stage beside billing.json: `billing.json.<uuid>.tmp` (see jobs-stage). */
+const billingStagePattern = /^billing\.json\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
+const billingStages = (ledger: string) => fs.readdirSync(join(ledger, '..')).filter((name) => billingStagePattern.test(name) || name.startsWith('.staging-billing+'));
+
+/** Count every rename of this save's stage onto billing.json; `decide` names the code to fail with, or null. */
 function heldLedger(t: TestContext, path: string, decide: (attempt: number) => string | null) {
   const realRename = fs.renameSync;
   let attempts = 0;
   const stub = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
     if (String(to) === path) {
-      assert.equal(String(from), `${path}.tmp`);
+      assert.equal(join(String(from), '..'), join(path, '..'));
+      assert.match(basename(String(from)), billingStagePattern);
       attempts += 1;
       const code = decide(attempts);
       if (code) throw Object.assign(new Error(`synthetic ${code} replacing billing.json`), { code, syscall: 'rename' });
@@ -71,7 +76,7 @@ for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
     assert.equal(accepted.status, 'accepted');
     assert.equal(ledger.attempts(), 3);
     assert.equal(changes, 1, 'the change runs once; only the rename is retried');
-    assert.equal(fs.existsSync(`${path}.tmp`), false);
+    assert.deepEqual(billingStages(path), [], 'no stage or ownership record is left');
     assert.deepEqual(saved(path).history, ['seed', 'brief']);
     const replay = store.write(request('brief'), () => assert.fail('a replay must not run the change'));
     assert.deepEqual(replay, { ...accepted, replayed: true });
@@ -90,9 +95,10 @@ for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
     });
     assert.ok(thrown);
     assert.equal(ledger.attempts(), 5, 'the shared bounded schedule');
-    // The previous bytes, settings revision, journal receipts and history are unchanged; the fixed temp file stays.
+    // The previous bytes, settings revision, journal receipts and history are unchanged. This save's own stage was
+    // removed at once, since Windows allowed it; nothing else was written beside billing.json.
     assert.deepEqual(saved(path), before);
-    assert.ok(fs.existsSync(`${path}.tmp`));
+    assert.deepEqual(billingStages(path), []);
 
     held = false;
     const reopened = createBillingStore(directory);
@@ -102,7 +108,7 @@ for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
     assert.deepEqual(saved(path).history, ['seed', 'held']);
     assert.equal(saved(path).revision, before.revision + 1);
     assert.deepEqual(reopened.write(request('held'), () => assert.fail('a replay must not run the change')), { ...accepted, replayed: true });
-    assert.equal(fs.existsSync(`${path}.tmp`), false);
+    assert.deepEqual(billingStages(path), []);
     assert.equal(store.read().settings.business.name, 'Synthetic Held Builder');
   });
 }
@@ -121,11 +127,12 @@ test('a sharing-class failure writing the temporary ledger is its own error, wit
   const { store, path } = seeded(t);
   const before = saved(path);
   const ledger = heldLedger(t, path, () => null);
-  const realWrite = fs.writeFileSync;
-  const held = Object.assign(new Error('synthetic EBUSY writing billing.json.tmp'), { code: 'EBUSY', syscall: 'open' });
-  const stub = t.mock.method(fs, 'writeFileSync', (...args: Parameters<typeof fs.writeFileSync>) => {
-    if (String(args[0]) === `${path}.tmp`) throw held;
-    return realWrite(...args);
+  const realOpen = fs.openSync;
+  const held = Object.assign(new Error('synthetic EBUSY creating the billing.json stage'), { code: 'EBUSY', syscall: 'open' });
+  // Each save creates its own stage `billing.json.<uuid>.tmp`; refuse creating it.
+  const stub = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+    if (billingStagePattern.test(basename(String(args[0])))) throw held;
+    return realOpen(...args);
   });
   syncBuiltinESMExports();
   t.after(() => {
