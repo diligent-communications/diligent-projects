@@ -13,6 +13,7 @@ function PaperElement({ command, logoUrl }: { command: PaperCommand; logoUrl: st
       <text x={x} y={y} fontSize={command.size}
         textAnchor={command.runs ? 'start' : command.right ? 'end' : command.center ? 'middle' : 'start'}
         className={command.face === 'script' ? 'paper-script' : undefined}
+        fontFamily={command.face === 'serif' ? "Times, 'Times New Roman', Georgia, serif" : undefined}
         fontWeight={command.face === 'bold' ? 700 : 400} fontStyle={command.face === 'italic' ? 'italic' : undefined} fill={color(gray[command.ink])}
         transform={command.angle ? `rotate(${-command.angle} ${x} ${y})` : undefined}
         aria-hidden={command.ink === 'mark' ? true : undefined}>
