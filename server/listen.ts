@@ -7,13 +7,13 @@ import { billingStoreFor } from './billing-store.ts';
 import { catchUpDrawInvoices } from './draw-invoices.ts';
 import { drawsStoreFor } from './draws-store.ts';
 import { createJobStore } from './job-store.ts';
-import { recoverJobsStages, type JobsStageRecovery } from './jobs-stage.ts';
+import { recoverDrawsStages, recoverJobsStages, type JobsStageRecovery } from './jobs-stage.ts';
 import { handleApi } from './local-api.ts';
 import { catchUpInvoicePapers, catchUpProposalPapers } from './paper-operations.ts';
 import { recoverPaperScratch, type ScratchRecovery } from './paper-scratch.ts';
 
 const store = createJobStore(resolve(process.cwd(), 'data'));
-/** How often the idle listener retries the attachment, logo, bill-document, paper keep and Jobs save stages Windows still held. */
+/** How often the idle listener retries the attachment, logo, bill-document, paper keep, Jobs and Draws stages Windows held. */
 const attachmentRecoveryIntervalMs = 30_000;
 
 function reportAttachmentStages(result: RecoveryResult) {
@@ -33,17 +33,22 @@ function reportJobsStages(result: JobsStageRecovery) {
   if (result.kept > 0) process.stderr.write(`jobs save stages kept for a later attempt: ${result.kept}\n`);
 }
 
+function reportDrawsStages(result: JobsStageRecovery) {
+  if (result.kept > 0) process.stderr.write(`draws save stages kept for a later attempt: ${result.kept}\n`);
+}
+
 function reportPaperScratch(result: ScratchRecovery) {
   if (result.kept > 0) process.stderr.write(`paper keep scratch kept for a later attempt: ${result.kept}\n`);
 }
 
-/** The idle pass: attachment stages first, then logo, bill-document, paper keep and Jobs save stages, as at startup. */
+/** The idle pass: attachment stages first, then logo, bill-document, paper keep, Jobs and Draws save stages, as at startup. */
 function recoverStages(directory: string) {
   recoverAttachmentStages(directory);
   recoverLogoStages(directory);
   recoverBillDocumentStages(directory);
   recoverPaperScratch(directory);
   recoverJobsStages(directory);
+  recoverDrawsStages(directory);
 }
 
 const server = createServer((request, response) => {
@@ -62,6 +67,7 @@ server.listen(5199, '127.0.0.1', () => {
   reportBillDocumentStages(recoverBillDocumentStages(store.directory));
   reportPaperScratch(recoverPaperScratch(store.directory));
   reportJobsStages(recoverJobsStages(store.directory));
+  reportDrawsStages(recoverDrawsStages(store.directory));
   // Store work is synchronous once a request body has been read, so a timer turn never lands inside an attachment,
   // logo, bill-document or paper write.
   setInterval(() => recoverStages(store.directory), attachmentRecoveryIntervalMs).unref();

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -733,8 +733,15 @@ test('corrupted or missing kept contract files refuse without rebuilding, and fa
   //    - Unreferenced paper/<contractSha>/ remains on disk (cannot overwrite proposal or any saved work)
   //    - paper.contract STILL returns 404 paper_not_kept (uncommitted artifact is never returned!)
   //    - Retrying the EXACT same requestId reuses the verified canonical pair and commits cleanly!
-  const drawsTmpDir = join(directory, 'draws.json.tmp');
-  mkdirSync(drawsTmpDir);
+  // Each Draws save creates its own stage `draws.json.<uuid>.tmp`; fail creating it the way a folder at that name would.
+  const realOpen = fs.openSync;
+  const stageBlocked = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+    if (/^draws\.json\.[0-9a-f-]{36}\.tmp$/.test(String(args[0]).split(/[\\/]/).pop()!)) {
+      throw Object.assign(new Error('synthetic EISDIR creating the draws.json stage'), { code: 'EISDIR' });
+    }
+    return realOpen(...args);
+  });
+  syncBuiltinESMExports();
   try {
     assert.throws(
       () => call('contract.keep_paper', {
@@ -747,7 +754,8 @@ test('corrupted or missing kept contract files refuse without rebuilding, and fa
       { code: 'EISDIR' },
     );
   } finally {
-    rmdirSync(drawsTmpDir);
+    stageBlocked.mock.restore();
+    syncBuiltinESMExports();
   }
   const paperDirsAfterCrash = readdirSync(join(directory, 'paper')).sort();
   assert.equal(paperDirsAfterCrash.length, 2, 'unreferenced canonical contract dir remains beside proposal');

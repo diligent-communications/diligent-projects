@@ -175,6 +175,37 @@ const preload = `data:text/javascript,${encodeURIComponent(`
     };
     syncBuiltinESMExports();
   }
+  // Draws save stage maintenance: hold Draws stages like a Windows handle would while held-draws-test exists.
+  if (process.env.PROJECTS_TEST_DRAWS_STAGE_HOLD) {
+    const unlinkDraws = fs.unlinkSync;
+    const drawsStage = /^draws[.]json[.][0-9a-f-]{36}[.]tmp$/;
+    fs.unlinkSync = (target) => {
+      if (drawsStage.test(basename(String(target))) && fs.existsSync('held-draws-test')) {
+        throw Object.assign(new Error('synthetic draws stage still open'), { code: 'EBUSY' });
+      }
+      return unlinkDraws(target);
+    };
+    syncBuiltinESMExports();
+  }
+  // Native Draws hold: at the first draws.json replacement, tell the test which stage is about to be renamed and wait
+  // until it has opened that stage with a real Windows handle (draws-hold-ready).
+  if (process.env.PROJECTS_TEST_DRAWS_NATIVE_HOLD) {
+    const renameDraws = fs.renameSync;
+    let announced = false;
+    fs.renameSync = (from, to) => {
+      if (!announced && basename(String(to)) === 'draws.json') {
+        announced = true;
+        process.send({ kind: 'drawsStaging', path: String(from) });
+        const sleeper = new Int32Array(new SharedArrayBuffer(4));
+        for (let waited = 0; !fs.existsSync('draws-hold-ready'); waited += 10) {
+          if (waited > 20000) throw new Error('the test did not hold the draws stage');
+          wait(sleeper, 0, 0, 10);
+        }
+      }
+      return renameDraws(from, to);
+    };
+    syncBuiltinESMExports();
+  }
   if (process.env.PROJECTS_TEST_PUBLISH_PAUSE) {
     const rename = fs.renameSync;
     let paused = false;
@@ -321,7 +352,9 @@ test('a duplicate startup cannot use the invoice number frozen by a Draws write 
   const issue = { jobId: currentJob, drawId, baseRevision: 1, requestId: 'issue-current' };
   const pending = call(t, port, 'draws.issue_draw', issue);
   await incumbent.next('retrying');
-  const stagedBytes = readFileSync(`${f.drawsPath}.tmp`);
+  // This save's own stage beside draws.json: `draws.json.<uuid>.tmp`.
+  const stagePath = join(f.drawsPath, '..', readdirSync(join(f.drawsPath, '..')).find((name) => /^draws[.]json[.][0-9a-f-]{36}[.]tmp$/.test(name))!);
+  const stagedBytes = readFileSync(stagePath);
   const staged = JSON.parse(stagedBytes.toString('utf8')) as { jobs: Record<string, DrawsRecord> };
   const number = staged.jobs[currentJob]?.book.draws[0]?.issue?.preparedInvoice?.face.number;
   assert.equal(number, 'INV-0001');
@@ -329,7 +362,7 @@ test('a duplicate startup cannot use the invoice number frozen by a Draws write 
   const duplicate = await f.start(port).exited;
   const afterDuplicateBilling = readFileSync(f.billingPath);
   const afterDuplicateDraws = readFileSync(f.drawsPath);
-  const afterDuplicateStage = readFileSync(`${f.drawsPath}.tmp`);
+  const afterDuplicateStage = readFileSync(stagePath);
   f.release();
   const answer = await pending.answer;
   assert.equal(duplicate.code, 1);
@@ -800,7 +833,7 @@ test('native Windows: a draws.json held with FileShare.Read answers 423 draws_sa
   assert.ok(replay.ok && (replay.result as { replayed: boolean }).replayed);
   const record = (JSON.parse(readFileSync(f.drawsPath, 'utf8')) as { jobs: Record<string, DrawsRecord> }).jobs[currentJob]!;
   assert.deepEqual([record.revision, record.history.map((item) => item.requestId)], [2, ['seed-draw', 'native-held-draft']]);
-  assert.equal(existsSync(`${f.drawsPath}.tmp`), false);
+  assert.deepEqual(readdirSync(join(f.drawsPath, '..')).filter((name) => name.startsWith('draws.json.') || name.startsWith('.staging-draws+')), [], 'no Draws stage or record is left');
   assert.equal(child.stderr(), '');
 });
 
@@ -1274,6 +1307,135 @@ test('native Windows: a Jobs stage held through every rename answers 423, surviv
     const replay = await call(t, port, 'job.update_details', edit).answer;
     assert.ok(replay.ok && (replay.result as { replayed: boolean }).replayed, JSON.stringify(replay));
     assert.deepEqual(readFileSync(jobsPath), committed);
+  } finally {
+    await unlock();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Draws save stages: the same custody as Jobs saves, for draws.json.
+
+const drawsStageName = /^draws\.json\.[0-9a-f-]{36}\.tmp$/;
+
+/** A seeded Draw book and an app-owned Draws stage left by a refused save whose stage Windows would not release. */
+function drawsLeftovers(f: ReturnType<typeof fixture>) {
+  f.seedDraw(currentJob);
+  const rename = fs.renameSync;
+  const unlink = fs.unlinkSync;
+  fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+    if (basename(String(to)) === 'draws.json') throw Object.assign(new Error('synthetic EBUSY replacing draws.json'), { code: 'EBUSY' });
+    return rename(from, to);
+  }) as typeof fs.renameSync;
+  fs.unlinkSync = ((path: fs.PathLike) => {
+    if (drawsStageName.test(basename(String(path)))) throw Object.assign(new Error('synthetic EBUSY removing'), { code: 'EBUSY' });
+    return unlink(path);
+  }) as typeof fs.unlinkSync;
+  syncBuiltinESMExports();
+  try {
+    const refused = runOperation(f.jobs, 'draws.create_draft', { jobId: currentJob, baseRevision: 1, requestId: 'held-draft', drawId: 'draw-held' }, actor);
+    assert.ok(!refused.ok && refused.error.code === 'draws_save_busy', JSON.stringify(refused));
+  } finally {
+    fs.renameSync = rename;
+    fs.unlinkSync = unlink;
+    syncBuiltinESMExports();
+  }
+  const owned = join(f.jobs.directory, readdirSync(f.jobs.directory).find((name) => drawsStageName.test(name))!);
+  const legacy = join(f.jobs.directory, 'draws.json.tmp');
+  writeFileSync(legacy, readFileSync(f.drawsPath));
+  const unowned = join(f.jobs.directory, 'draws.json.0f1e2d3c-4b5a-4968-8776-5a4b3c2d1e0f.tmp');
+  writeFileSync(unowned, readFileSync(f.drawsPath));
+  return { owned, legacy, unowned, records: () => readdirSync(f.jobs.directory).filter((name) => name.startsWith('.staging-draws+')) };
+}
+
+test('the winning startup reclaims an app-owned Draws stage and keeps earlier and unowned temp files', { timeout: 15000 }, async (t) => {
+  const f = fixture(t);
+  const left = drawsLeftovers(f);
+  const draws = readFileSync(f.drawsPath);
+  const legacy = readFileSync(left.legacy);
+  const api = f.start();
+  await api.next('bound');
+  assert.match(await api.ready, /local api pid/);
+  assert.equal(existsSync(left.owned), false, 'startup verified the record and removed the stage');
+  assert.deepEqual(left.records(), []);
+  assert.deepEqual(readFileSync(left.legacy), legacy);
+  assert.deepEqual(readFileSync(left.unowned), legacy);
+  assert.deepEqual(readFileSync(f.drawsPath), draws, 'draws.json is untouched');
+  assert.doesNotMatch(api.stderr(), /draws save stages kept/);
+});
+
+test('an idle listener reclaims a held Draws stage once released, and a launch that lost the bind removes nothing', { timeout: 20000 }, async (t) => {
+  const f = fixture(t);
+  const left = drawsLeftovers(f);
+  writeFileSync(join(f.directory, 'held-draws-test'), '');
+  const winner = f.start(0, '', { PROJECTS_TEST_DRAWS_STAGE_HOLD: '1', PROJECTS_TEST_IDLE_MS: '50' });
+  const port = await winner.next('bound');
+  assert.match(await winner.ready, /local api pid/);
+  assert.match(winner.stderr(), /draws save stages kept for a later attempt: 1/);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.ok(existsSync(left.owned));
+  const duplicate = await f.start(port).exited;
+  assert.equal(duplicate.code, 1);
+  assert.match(duplicate.stderr, /EADDRINUSE/);
+  assert.doesNotMatch(duplicate.stdout + duplicate.stderr, /local api pid|stages kept/);
+  assert.ok(existsSync(left.owned), 'the launch that lost the bind did no maintenance');
+  rmSync(join(f.directory, 'held-draws-test'));
+  await eventually(() => !existsSync(left.owned) && left.records().length === 0, 'idle Draws stage recovery');
+  assert.ok(existsSync(left.legacy));
+  assert.ok(existsSync(left.unowned));
+});
+
+test('native Windows: a Draws stage held through every rename answers 423, survives a restart, a retry saves once, and it is reclaimed after release', {
+  timeout: 60000, skip: process.platform !== 'win32' && 'needs native Windows file sharing',
+}, async (t) => {
+  const f = fixture(t);
+  f.seedDraw(currentJob);
+  const previous = readFileSync(f.drawsPath);
+  const edit = { jobId: currentJob, baseRevision: 1, requestId: 'native-held-draft', drawId: 'draw-native' };
+
+  const first = f.start(0, '', { PROJECTS_TEST_DRAWS_NATIVE_HOLD: '1' });
+  const firstPort = await first.next('bound');
+  assert.match(await first.ready, /local api pid/);
+  const pending = call(t, firstPort, 'draws.create_draft', edit).answer;
+  const stage = (await first.message('drawsStaging')).path!;
+  assert.match(basename(stage), drawsStageName, 'the actual source of the first rename onto draws.json');
+  const hold = await holdNatively(t, stage, 'Read');
+  let released = false;
+  const unlock = async () => {
+    if (!released) {
+      released = true;
+      await hold();
+    }
+  };
+  try {
+    writeFileSync(join(f.directory, 'draws-hold-ready'), '');
+    const held = await pending;
+    assert.ok(!held.ok, JSON.stringify(held));
+    assert.equal(held.error.code, 'draws_save_busy');
+    assert.equal(JSON.stringify(held).includes(f.directory), false);
+    assert.deepEqual(readFileSync(f.drawsPath), previous, 'the previous draws.json is unchanged');
+    assert.ok(existsSync(stage), 'the held stage stays');
+    assert.equal(readdirSync(f.jobs.directory).filter((name) => name.startsWith('.staging-draws+')).length, 1, 'with its record');
+    first.stop();
+    await first.exited;
+
+    const second = f.start(0, '', { PROJECTS_TEST_IDLE_MS: '100' });
+    const port = await second.next('bound');
+    assert.match(await second.ready, /local api pid/);
+    assert.match(second.stderr(), /draws save stages kept for a later attempt: 1/);
+    const saved = await call(t, port, 'draws.create_draft', edit).answer;
+    assert.ok(saved.ok, JSON.stringify(saved));
+    assert.deepEqual([(saved.result as { revision: number }).revision, (saved.result as { replayed: boolean }).replayed], [2, false]);
+    const committed = readFileSync(f.drawsPath);
+    assert.ok(existsSync(stage), 'still held, still kept');
+
+    await unlock();
+    await eventually(() => !existsSync(stage) && readdirSync(f.jobs.directory).every((name) => !name.startsWith('.staging-draws+')),
+      'idle Draws stage recovery after the handle closed', 15000);
+    assert.deepEqual(readFileSync(f.drawsPath), committed, 'the committed revision is preserved');
+    const replay = await call(t, port, 'draws.create_draft', edit).answer;
+    assert.ok(replay.ok && (replay.result as { replayed: boolean }).replayed, JSON.stringify(replay));
+    const record = (JSON.parse(readFileSync(f.drawsPath, 'utf8')) as { jobs: Record<string, DrawsRecord> }).jobs[currentJob]!;
+    assert.deepEqual([record.revision, record.history.map((item) => item.requestId)], [2, ['seed-draw', 'native-held-draft']]);
   } finally {
     await unlock();
   }

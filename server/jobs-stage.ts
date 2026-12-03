@@ -5,36 +5,42 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 
-// Custody of the stage the Jobs store writes before it replaces jobs.json.
+// Custody of the stage the Jobs and Draws stores write before they replace jobs.json and draws.json.
 //
-// Each save writes its own stage `jobs.json.<uuid>.tmp` (created exclusively and flushed) and then records its
-// ownership in `.staging-jobs+<uuid>` beside it: length, SHA-256 and the stage's file identity taken when it was
-// created. The stage then replaces jobs.json with the shared bounded rename. When Windows still holds the stage after
+// Each save writes its own stage `<file>.<uuid>.tmp` (created exclusively and flushed) and then records its ownership
+// beside it, in `.staging-jobs+<uuid>` for jobs.json or `.staging-draws+<uuid>` for draws.json: length, SHA-256 and the
+// stage's file identity taken when it was created. The stage then replaces its file with the shared bounded rename. When Windows still holds the stage after
 // the last attempt, the save's own cleanup cannot remove it; the listening writer's startup and idle passes remove it
 // once released, only while it still matches its record, checked again after the bytes are read. The record is retired
 // only once its stage is gone. A stage is never published by recovery, only removed.
 //
-// A file with no record, including the fixed `jobs.json.tmp` of earlier versions and any lookalike, a damaged or
+// A file with no record, including the fixed `jobs.json.tmp` / `draws.json.tmp` of earlier versions and any lookalike, a damaged or
 // mismatched record, or anything reached through a link stays where it is. Each save stages under a fresh name, so it
 // never overwrites such a file and a held older stage never blocks the next save. Both names are left out of backups
 // (`.tmp`, `.staging-`).
 
-const schema = 'jobs-stage/v1';
-const recordPrefix = '.staging-jobs+';
 const uuidPattern = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
-const recordName = new RegExp(`^\\.staging-jobs\\+(${uuidPattern})$`);
 const maxRecordBytes = 1024;
 
-type Record = { schema: typeof schema; uuid: string; byteLength: number; sha256: string; dev: string; ino: string };
+/** One store's stage names: its file, record schema and record prefix. Each store's records name only its own stages. */
+type StageKind = { file: string; schema: string; recordPrefix: string; recordName: RegExp };
+const kind = (file: string, schema: string, store: string): StageKind => ({
+  file, schema, recordPrefix: `.staging-${store}+`, recordName: new RegExp(`^\\.staging-${store}\\+(${uuidPattern})$`),
+});
+const jobsKind = kind('jobs.json', 'jobs-stage/v1', 'jobs');
+const drawsKind = kind('draws.json', 'draws-stage/v1', 'draws');
+
+type Record = { schema: string; uuid: string; byteLength: number; sha256: string; dev: string; ino: string };
 
 /** What one pass did: owned stages settled (stage removed or already gone, record retired), and records kept. */
 export type JobsStageRecovery = { removed: number; kept: number };
+export type StoreStageRecovery = JobsStageRecovery;
 
 const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 const stat = (path: string) => lstatSync(path, { bigint: true, throwIfNoEntry: false });
 const plainFile = (info: BigIntStats | undefined): info is BigIntStats => !!info && info.isFile() && info.nlink === 1n;
 const sameIdentity = (info: BigIntStats, owner: { dev: string; ino: string }) => String(info.dev) === owner.dev && String(info.ino) === owner.ino;
-const stageName = (uuid: string) => `jobs.json.${uuid}.tmp`;
+const stageName = (stageKind: StageKind, uuid: string) => `${stageKind.file}.${uuid}.tmp`;
 
 /** The data folder itself, only when it is a real folder (not a link or junction). */
 function realFolder(path: string) {
@@ -55,21 +61,21 @@ function holdsBytes(path: string, owner: Record) {
  * Remove the record's stage while it is still exactly the recorded file, then retire the record. A stage that changed,
  * or that Windows still holds, stays with its record. Throws what removal throws.
  */
-function settle(directory: string, record: Record, recordPath: string): 'retired' | 'kept' {
+function settle(stageKind: StageKind, directory: string, record: Record, recordPath: string): 'retired' | 'kept' {
   if (!realFolder(directory)) return 'kept';
-  const stage = join(directory, stageName(record.uuid));
+  const stage = join(directory, stageName(stageKind, record.uuid));
   if (stat(stage)) {
     if (!holdsBytes(stage, record)) return 'kept';
     unlinkSync(stage);
   }
-  // The stage is gone (removed, or published as jobs.json): nothing is left for this record to claim.
+  // The stage is gone (removed, or published as its file): nothing is left for this record to claim.
   unlinkSync(recordPath);
   return 'retired';
 }
 
 /** Read one record. Absent is undefined; anything that is not a whole record for its own name is 'damaged'. */
-function readRecord(directory: string, name: string): Record | 'damaged' | undefined {
-  const uuid = recordName.exec(name)?.[1];
+function readRecord(stageKind: StageKind, directory: string, name: string): Record | 'damaged' | undefined {
+  const uuid = stageKind.recordName.exec(name)?.[1];
   if (!uuid) return 'damaged';
   const info = stat(join(directory, name));
   if (!info) return undefined;
@@ -81,7 +87,7 @@ function readRecord(directory: string, name: string): Record | 'damaged' | undef
     if (error instanceof SyntaxError) return 'damaged';
     throw error;
   }
-  if (!value || typeof value !== 'object' || value.schema !== schema || value.uuid !== uuid
+  if (!value || typeof value !== 'object' || value.schema !== stageKind.schema || value.uuid !== uuid
     || !Number.isSafeInteger(value.byteLength) || value.byteLength! < 1
     || typeof value.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(value.sha256)
     || typeof value.dev !== 'string' || !/^\d+$/.test(value.dev) || typeof value.ino !== 'string' || !/^\d+$/.test(value.ino)) return 'damaged';
@@ -89,10 +95,10 @@ function readRecord(directory: string, name: string): Record | 'damaged' | undef
 }
 
 /**
- * Settle every Jobs stage record in the data folder. The listening writer calls this at startup and when idle, between
- * requests, so no Jobs save is in progress. Never throws.
+ * Settle every stage record of one store in the data folder. The listening writer calls this at startup and when
+ * idle, between requests, so no save of that store is in progress. Never throws.
  */
-export function recoverJobsStages(directory: string): JobsStageRecovery {
+function recoverStages(stageKind: StageKind, directory: string): StoreStageRecovery {
   const result = { removed: 0, kept: 0 };
   let names: string[];
   try {
@@ -102,15 +108,15 @@ export function recoverJobsStages(directory: string): JobsStageRecovery {
     return result;
   }
   for (const name of names) {
-    if (!name.startsWith(recordPrefix)) continue;
+    if (!name.startsWith(stageKind.recordPrefix)) continue;
     try {
-      const record = readRecord(directory, name);
+      const record = readRecord(stageKind, directory, name);
       if (record === undefined) continue;
       if (record === 'damaged') {
         result.kept += 1;
         continue;
       }
-      result[settle(directory, record, join(directory, name)) === 'retired' ? 'removed' : 'kept'] += 1;
+      result[settle(stageKind, directory, record, join(directory, name)) === 'retired' ? 'removed' : 'kept'] += 1;
     } catch {
       // Still held, or no longer readable: kept for a later attempt.
       result.kept += 1;
@@ -158,7 +164,7 @@ function writeOwnedFile(path: string, bytes: Uint8Array): { dev: string; ino: st
 }
 
 export type JobsStage = {
-  /** The stage to publish onto jobs.json. */
+  /** The stage to publish onto its file. */
   path: string;
   /** The stage became jobs.json: retire its record. Never throws. */
   published: () => void;
@@ -166,17 +172,19 @@ export type JobsStage = {
   release: () => void;
 };
 
+export type StoreStage = JobsStage;
+
 /**
- * Write one Jobs save's own stage in the data folder and record its ownership. Throws the first error, after
- * removing whatever it wrote that is provably its own; nothing it throws is a held final replacement.
+ * Write one save's own stage in the data folder and record its ownership. Throws the first error, after removing
+ * whatever it wrote that is provably its own; nothing it throws is a held final replacement.
  */
-export function stageJobsDatabase(directory: string, text: string): JobsStage {
+function stageDatabase(stageKind: StageKind, directory: string, text: string): StoreStage {
   const bytes = Buffer.from(text);
   const uuid = randomUUID();
-  const path = join(directory, stageName(uuid));
-  const recordPath = join(directory, `${recordPrefix}${uuid}`);
+  const path = join(directory, stageName(stageKind, uuid));
+  const recordPath = join(directory, `${stageKind.recordPrefix}${uuid}`);
   const identity = writeOwnedFile(path, bytes);
-  const record: Record = { schema, uuid, byteLength: bytes.length, sha256: digest(bytes), ...identity };
+  const record: Record = { schema: stageKind.schema, uuid, byteLength: bytes.length, sha256: digest(bytes), ...identity };
   try {
     writeOwnedFile(recordPath, Buffer.from(`${JSON.stringify(record)}\n`));
   } catch (error) {
@@ -199,10 +207,19 @@ export function stageJobsDatabase(directory: string, text: string): JobsStage {
     },
     release() {
       try {
-        settle(directory, record, recordPath);
+        settle(stageKind, directory, record, recordPath);
       } catch {
         // Kept for the listener's startup and idle passes.
       }
     },
   };
 }
+
+/** The Jobs store's stage for jobs.json. */
+export const stageJobsDatabase = (directory: string, text: string): JobsStage => stageDatabase(jobsKind, directory, text);
+/** Reclaim released Jobs stages (startup and idle). Never throws. */
+export const recoverJobsStages = (directory: string): JobsStageRecovery => recoverStages(jobsKind, directory);
+/** The Draws store's stage for draws.json. */
+export const stageDrawsDatabase = (directory: string, text: string): StoreStage => stageDatabase(drawsKind, directory, text);
+/** Reclaim released Draws stages (startup and idle). Never throws. */
+export const recoverDrawsStages = (directory: string): StoreStageRecovery => recoverStages(drawsKind, directory);

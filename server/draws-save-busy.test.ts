@@ -57,7 +57,7 @@ function heldDrawsSave(t: TestContext, directory: string, decide: () => string |
   let attempts = 0;
   const stub = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
     if (String(to) === target) {
-      assert.equal(String(from), `${target}.tmp`);
+      assert.match(basename(String(from)), /^draws\.json\.[0-9a-f-]{36}\.tmp$/, 'this save\'s own stage');
       attempts += 1;
       const code = decide();
       if (code) throw Object.assign(new Error(`synthetic ${code} replacing ${String(to)}`), { code, syscall: 'rename', path: String(from), dest: String(to) });
@@ -109,7 +109,7 @@ for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
     assert.deepEqual([replay.revision, replay.replayed], [2, true]);
     assert.equal(save.attempts(), 11, 'the replay writes nothing');
     assert.deepEqual(drawsStoreFor(jobs).read(jobId)!.history.map((entry) => entry.requestId), ['create-book', `draft-${code}`]);
-    assert.equal(existsSync(`${drawsPath}.tmp`), false);
+    assert.deepEqual(fs.readdirSync(join(drawsPath, '..')).filter((name) => name.startsWith('draws.json.') || name.startsWith('.staging-draws+')), []);
   });
 }
 

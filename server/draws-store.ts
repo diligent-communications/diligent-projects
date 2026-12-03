@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { freezeCostPlusPrices } from '../src/draws/engine.ts';
 import { isDrawsId, type Actor, type DrawBook } from '../src/draws/model.ts';
 import { storeBillDocument } from './bill-document-stage.ts';
 import type { JobStore } from './job-store.ts';
+import { stageDrawsDatabase } from './jobs-stage.ts';
 import { isSharingError, renameStoreFile } from './rename-store-file.ts';
 
 /**
@@ -142,18 +143,21 @@ export function createDrawsStore(directory: string): DrawsStore {
   }
 
   function save(database: Database) {
-    const tempPath = `${databasePath}.tmp`;
-    writeFileSync(tempPath, `${JSON.stringify(database)}\n`);
+    // This save's own stage, owned by a record (see jobs-stage): never an earlier or unrecognized temp file.
+    const stage = stageDrawsDatabase(directory, `${JSON.stringify(database)}\n`);
     try {
-      renameStoreFile(tempPath, databasePath);
+      renameStoreFile(stage.path, databasePath);
     } catch (error) {
       // The shared bounded retry gives up with a sharing-class error only after its last attempt. Only that error, from
       // this final draws.json replacement, is marked `drawsSaveHeld` on the same object and rethrown, so a caller that
-      // can answer with a retryable refusal may. The previous draws.json is still in place, nothing was committed, and
-      // the next save reuses the fixed temp file. A temp-file write error and any other error are not marked.
+      // can answer with a retryable refusal may. The previous draws.json is still in place and nothing was committed.
+      // This save's stage is removed now if Windows allows it; otherwise it stays with its record for the listener's
+      // startup and idle passes. A stage write error and any other error are not marked.
+      stage.release();
       if (isSharingError(error)) Object.defineProperty(error, 'drawsSaveHeld', { value: true });
       throw error;
     }
+    stage.published();
   }
 
   function requireId(jobId: string) {

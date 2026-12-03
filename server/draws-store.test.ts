@@ -22,10 +22,15 @@ function seeded(t: TestContext) {
   return { store, jobId, destination: join(directory, 'draws.json') };
 }
 
+/** This save's own stage beside draws.json: `draws.json.<uuid>.tmp` (see jobs-stage). */
+const drawsStagePattern = /^draws\.json\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
+const drawsStages = (destination: string) => fs.readdirSync(join(destination, '..')).filter((name) => drawsStagePattern.test(name) || name.startsWith('.staging-draws+'));
+
 function renameAttempts(t: TestContext, destination: string, beforeRename: () => void) {
   const rename = fs.renameSync;
   const mocked = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
-    assert.equal(from, `${destination}.tmp`);
+    assert.equal(join(String(from), '..'), join(destination, '..'));
+    assert.match(basename(String(from)), drawsStagePattern);
     assert.equal(to, destination);
     beforeRename();
     rename(from, to);
@@ -58,7 +63,7 @@ for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
     assert.equal(result.revision, 2);
     assert.equal(changes, 1);
     assert.equal(attempts.callCount(), 3);
-    assert.equal(fs.existsSync(`${destination}.tmp`), false);
+    assert.deepEqual(drawsStages(destination), [], 'no stage or ownership record is left');
     const record = store.read(jobId)!;
     assert.deepEqual(record.history.map(({ requestId, revision }) => [requestId, revision]), [['create', 1], ['transient', 2]]);
     assert.deepEqual(Object.keys(record.journal), ['create', 'transient']);
@@ -86,7 +91,8 @@ test('an exhausted Draws rename leaves committed bytes intact and the fixed stag
   assert.deepEqual(fs.readFileSync(destination), previous);
   assert.equal(store.read(jobId)?.revision, 1);
   assert.equal(store.read(jobId)?.journal.blocked, undefined);
-  assert.ok(fs.existsSync(`${destination}.tmp`));
+  // This save's own stage was removed at once, since Windows allowed it; nothing else was written beside draws.json.
+  assert.deepEqual(drawsStages(destination), []);
 
   locked = false;
   const reopened = createDrawsStore(store.directory);
@@ -96,7 +102,7 @@ test('an exhausted Draws rename leaves committed bytes intact and the fixed stag
   assert.equal(saved.revision, 2);
   assert.equal(reopened.read(jobId)?.journal.blocked?.data, 'accepted after unlock');
   assert.equal(attempts.callCount(), 6);
-  assert.equal(fs.existsSync(`${destination}.tmp`), false);
+  assert.deepEqual(drawsStages(destination), []);
 });
 
 test('Draws does not retry an unrelated rename error', (t) => {
@@ -128,11 +134,12 @@ for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
 test('a draws.json temp-file write error is not marked drawsSaveHeld and is not retried', (t) => {
   const { store, jobId, destination } = seeded(t);
   const previous = fs.readFileSync(destination);
-  const write = fs.writeFileSync;
+  const open = fs.openSync;
   const stageError = Object.assign(new Error('temp write held'), { code: 'EBUSY' });
-  const mocked = t.mock.method(fs, 'writeFileSync', (path: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView) => {
-    if (String(path) === `${destination}.tmp`) throw stageError;
-    write(path, data);
+  // Each save creates its own stage `draws.json.<uuid>.tmp`; refuse creating it.
+  const mocked = t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+    if (drawsStagePattern.test(basename(String(args[0])))) throw stageError;
+    return open(...args);
   });
   const attempts = renameAttempts(t, destination, () => {});
   syncBuiltinESMExports();
