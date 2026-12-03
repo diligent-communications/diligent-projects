@@ -170,6 +170,8 @@ function checkBase(subject: string, current: number, base: unknown) {
 function invoiceView(database: BillingDatabase, invoice: StoredInvoice) {
   const replaces = invoice.replacesInvoiceId ? ownValue(database.invoices, invoice.replacesInvoiceId) : undefined;
   const replacedBy = invoice.replacedByInvoiceId ? ownValue(database.invoices, invoice.replacedByInvoiceId) : undefined;
+  const hasKeptPaper = (invoice.kind === 'standalone' || invoice.kind === 'draw') && Boolean(invoice.issue?.paper || invoice.issue?.invoiceLayout);
+  const paperSha256 = hasKeptPaper ? (invoice.status === 'void' ? invoice.void?.paper?.sha256 : invoice.issue?.paper?.sha256) : undefined;
   return {
     invoice,
     numberText: invoice.number ?? 'Assigned when issued',
@@ -177,7 +179,8 @@ function invoiceView(database: BillingDatabase, invoice: StoredInvoice) {
     blockers: invoice.status === 'draft' ? issueBlockers(invoice.draft) : [],
     replacesNumber: replaces?.number ?? null,
     replacedByNumber: replacedBy?.number ?? null,
-    ...(invoice.kind === 'standalone' && (invoice.issue?.paper || invoice.issue?.invoiceLayout) ? { paperView: 'kept' as const } : {}),
+    ...(hasKeptPaper ? { paperView: 'kept' as const } : {}),
+    ...(paperSha256 ? { paperSha256 } : {}),
   };
 }
 

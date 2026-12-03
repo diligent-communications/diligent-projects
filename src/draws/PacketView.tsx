@@ -1,14 +1,14 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import type { DrawInvoiceFact } from './client.ts';
 import { DrawPacket } from './DrawPacket.tsx';
 import { showDocument } from './draws-documents.ts';
 import type { DrawsBillingReads } from './http-transport.ts';
 import { InvoiceFace, printableFromFrozen } from '../billing/InvoiceFace.tsx';
 import { invoiceHref } from '../billing/BillingChrome.tsx';
-import { readBilling, readDocuments, type LogoRead, type Reprint, type SettingsView } from '../billing/http-transport.ts';
+import { readBilling, readDocuments, type LogoRead, type ReadOutcome, type Reprint, type SettingsView } from '../billing/http-transport.ts';
 import { drawPaper, drawPaperFileName, drawPaperIdentity } from '../documents/draw-paper.ts';
 import { PaperPreview } from '../documents/PaperPreview.tsx';
-import { downloadDrawPaper, readKeptDrawPaper } from '../documents/kept-draw-packet.tsx';
+import { downloadDrawPaper, KeptInvoicePaper, readKeptDrawPaper } from '../documents/kept-draw-packet.tsx';
 import type { DrawPaperFile, PaperLogo } from '../documents/paper.ts';
 import type { PaperEntry } from '../documents/wording.ts';
 import { useDocumentTitle } from '../ui/document-title.ts';
@@ -17,11 +17,144 @@ import { buildDraftPacketPreview, reprintPacket } from './packet.ts';
 
 type InvoiceRead = { status: 'loading' } | { status: 'failed'; message: string } | { status: 'ready'; value: Reprint };
 
+export type InvoiceTabProps = {
+  jobId?: string;
+  drawId?: string;
+  invoiceId: string;
+  invoiceNumber?: string | null;
+  status: DrawInvoiceFact['status'] | null;
+  keptComposite?: boolean;
+  expectedCompositeSha256?: string;
+  packetPaperSha256?: string;
+  readInvoice: DrawsBillingReads['readInvoice'];
+  readPaper?: (invoiceId: string) => Promise<ReadOutcome<DrawPaperFile>>;
+  logoUrlFor?: (logo: PaperLogo) => Promise<string>;
+  onDownload?: (file: DrawPaperFile, bytes: Uint8Array) => void;
+};
+
 /**
- * The Invoice tab of an issued Draw: the frozen invoice face read through `billing.reprint_invoice`, with the Draw's
- * supporting packet under it (the face carries its own copy of the packet). Read again when the invoice's status changes.
+ * The Invoice tab of an issued Draw: shows the kept composite PDF from `paper.invoice` when present (with a link to
+ * Billing and a switch to the separate Draw packet view/download), or the legacy frozen face from
+ * `billing.reprint_invoice` for older issued Draws without a kept composite.
  */
-export function InvoiceTab({ invoiceId, status, readInvoice }: { invoiceId: string; status: DrawInvoiceFact['status'] | null; readInvoice: DrawsBillingReads['readInvoice'] }) {
+export function InvoiceTab({
+  jobId,
+  drawId,
+  invoiceId,
+  invoiceNumber = null,
+  status,
+  keptComposite = false,
+  expectedCompositeSha256,
+  packetPaperSha256,
+  readInvoice,
+  readPaper,
+  logoUrlFor,
+  onDownload,
+}: InvoiceTabProps) {
+  const [mode, setMode] = useState<'invoice' | 'packet'>('invoice');
+  useEffect(() => {
+    setMode('invoice');
+  }, [invoiceId, keptComposite]);
+
+  if (keptComposite) {
+    return (
+      <KeptCompositeInvoiceTab
+        jobId={jobId}
+        drawId={drawId}
+        invoiceId={invoiceId}
+        invoiceNumber={invoiceNumber}
+        status={status}
+        expectedCompositeSha256={expectedCompositeSha256}
+        packetPaperSha256={packetPaperSha256}
+        mode={mode}
+        onMode={setMode}
+        readPaper={readPaper}
+        logoUrlFor={logoUrlFor}
+        onDownload={onDownload}
+      />
+    );
+  }
+  return <LegacyInvoiceTab invoiceId={invoiceId} status={status} readInvoice={readInvoice} />;
+}
+
+function KeptCompositeInvoiceTab({
+  jobId,
+  drawId,
+  invoiceId,
+  invoiceNumber,
+  status,
+  expectedCompositeSha256,
+  packetPaperSha256,
+  mode,
+  onMode,
+  readPaper,
+  logoUrlFor,
+  onDownload,
+}: {
+  jobId?: string;
+  drawId?: string;
+  invoiceId: string;
+  invoiceNumber: string | null;
+  status: DrawInvoiceFact['status'] | null;
+  expectedCompositeSha256?: string;
+  packetPaperSha256?: string;
+  mode: 'invoice' | 'packet';
+  onMode: (next: 'invoice' | 'packet') => void;
+  readPaper?: (invoiceId: string) => Promise<ReadOutcome<DrawPaperFile>>;
+  logoUrlFor?: (logo: PaperLogo) => Promise<string>;
+  onDownload?: (file: DrawPaperFile, bytes: Uint8Array) => void;
+}) {
+  useDocumentTitle(invoiceNumber, 2);
+  const canViewPacket = Boolean(jobId && drawId && packetPaperSha256);
+  const billingLink = (
+    <a className="button button-plain" href={invoiceHref(invoiceId)}>
+      {invoiceNumber ? `Open ${invoiceNumber} in Billing` : 'Open invoice in Billing'}
+    </a>
+  );
+  if (mode === 'packet' && canViewPacket) {
+    return (
+      <KeptPaperView
+        key={`${packetPaperSha256}:${status ?? ''}`}
+        jobId={jobId!}
+        drawId={drawId!}
+        invoiceId={invoiceId}
+        toolsStart={
+          <span className="draws-paper-links">
+            <button type="button" className="button button-plain" onClick={() => onMode('invoice')}>Back to invoice</button>
+            {billingLink}
+          </span>
+        }
+      />
+    );
+  }
+  const expectedStatus = status === 'void' ? 'void' : status === 'issued' ? 'issued' : null;
+  return (
+    <KeptInvoicePaper
+      invoiceId={invoiceId}
+      cacheKey={`${jobId ?? ''}:${drawId ?? ''}:${invoiceId}:${status ?? ''}`}
+      expectedSha256={expectedStatus === 'issued' ? expectedCompositeSha256 : undefined}
+      unexpectedSha256={expectedStatus === 'void' ? expectedCompositeSha256 : undefined}
+      expectedStatus={expectedStatus}
+      expectedLayout="draw-invoice"
+      className="draws-paper"
+      loadingClassName="draws-meta"
+      errorClassName="draws-error is-banner alert-strip is-danger"
+      readPaper={readPaper}
+      logoUrlFor={logoUrlFor}
+      onDownload={onDownload}
+      toolsStart={
+        <span className="draws-paper-links">
+          {billingLink}
+          {canViewPacket ? (
+            <button type="button" className="button button-plain" onClick={() => onMode('packet')}>View Draw packet</button>
+          ) : null}
+        </span>
+      }
+    />
+  );
+}
+
+function LegacyInvoiceTab({ invoiceId, status, readInvoice }: { invoiceId: string; status: DrawInvoiceFact['status'] | null; readInvoice: DrawsBillingReads['readInvoice'] }) {
   const [read, setRead] = useState<InvoiceRead>({ status: 'loading' });
   const [reads, setReads] = useState(0);
   useEffect(() => {
@@ -73,13 +206,15 @@ export function PacketView({ book, draw, invoiceStatus }: { book: DrawBook; draw
   }
 }
 
-function KeptPaperView({ jobId, drawId, invoiceId }: { jobId: string; drawId: string; invoiceId?: string }) {
+function KeptPaperView({ jobId, drawId, invoiceId, toolsStart }: { jobId: string; drawId: string; invoiceId?: string; toolsStart?: ReactNode }) {
   const [result, setResult] = useState<{ file: DrawPaperFile; logoUrl: string | null } | null>(null);
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let active = true;
     let logoUrl: string | null = null;
+    setResult(null);
+    setError('');
     void (async () => {
       const file = await readKeptDrawPaper({ jobId, drawId }, true);
       if (!file.preview) throw new Error('The kept packet preview could not be read.');
@@ -93,14 +228,24 @@ function KeptPaperView({ jobId, drawId, invoiceId }: { jobId: string; drawId: st
       active = false;
       if (logoUrl) URL.revokeObjectURL(logoUrl);
     };
-  }, [jobId, drawId, attempt]);
-  if (error) return <p className="draws-error is-banner alert-strip is-danger" role="alert">{error}{' '}
-    <button type="button" className="button" onClick={() => { setError(''); setAttempt((count) => count + 1); }}>Retry</button>
-  </p>;
-  if (!result?.file.preview) return <p className="draws-meta" role="status">Loading packet…</p>;
+  }, [jobId, drawId, invoiceId, attempt]);
+  if (error) return (
+    <div className="draws-paper">
+      {toolsStart ? <div className="draws-paper-tools no-print">{toolsStart}<span /></div> : null}
+      <p className="draws-error is-banner alert-strip is-danger" role="alert">{error}{' '}
+        <button type="button" className="button" onClick={() => { setError(''); setAttempt((count) => count + 1); }}>Retry</button>
+      </p>
+    </div>
+  );
+  if (!result?.file.preview) return (
+    <div className="draws-paper">
+      {toolsStart ? <div className="draws-paper-tools no-print">{toolsStart}<span /></div> : null}
+      <p className="draws-meta" role="status">Loading packet…</p>
+    </div>
+  );
   return <div className="draws-paper">
     <div className="draws-paper-tools no-print">
-      {invoiceId ? <a className="button button-plain" href={invoiceHref(invoiceId)}>Open invoice</a> : <span />}
+      {toolsStart ?? (invoiceId ? <a className="button button-plain" href={invoiceHref(invoiceId)}>Open invoice</a> : <span />)}
       <button type="button" className="button" onClick={() => downloadDrawPaper(result.file)}>Download PDF</button>
     </div>
     <PaperPreview paper={result.file.preview} logoUrl={result.logoUrl} />

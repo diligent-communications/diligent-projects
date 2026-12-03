@@ -13,11 +13,9 @@ import { BillingHeader, invoiceHref } from './BillingChrome.tsx';
 import { NewCustomerDialog } from './NewCustomerDialog.tsx';
 import type { CustomerFields, CustomerResult, CustomerTarget } from './new-customer-state.ts';
 import { amountInputText, fingerprintText, formatMoney, statusText, taxRateInputText, totalsRows } from './display.ts';
-import { newRequestId, readBilling, readInvoicePaper, type BillingWriter, type InvoiceView, type Reprint, type SettingsView, type WriteOutcome } from './http-transport.ts';
+import { newRequestId, readBilling, type BillingWriter, type InvoiceView, type Reprint, type SettingsView, type WriteOutcome } from './http-transport.ts';
 import { InvoiceFace, printableFromFrozen } from './InvoiceFace.tsx';
-import { downloadDrawPaper, KeptPacketDownload } from '../documents/kept-draw-packet.tsx';
-import { invoiceTextMode } from '../documents/invoice-paper.ts';
-import { PaperPreview } from '../documents/PaperPreview.tsx';
+import { KeptInvoicePaper, KeptPacketDownload } from '../documents/kept-draw-packet.tsx';
 import { billingMessage, limits, type Customer, type InvoiceLine } from './model.ts';
 import { ReadGate, useBillingRead } from './ReadGate.tsx';
 import { callDrawsOperation } from '../draws/http-transport.ts';
@@ -304,7 +302,7 @@ export function DraftEditor({ view, send, jobIds, onView, onReload }: { view: In
       {/* Both tabs stay mounted, so switching to Preview never drops text typed in the editor but not yet saved. */}
       {tab === 'preview' ? (
         <div className="invoice-sheet">
-          <InvoicePaperPane invoiceId={invoice.invoiceId} revision={invoice.revision} />
+          <InvoicePaperPane invoiceId={invoice.invoiceId} revision={invoice.revision} expectedLayout="invoice" />
         </div>
       ) : null}
       {(
@@ -649,20 +647,33 @@ function LinesTable({
 // ---------------------------------------------------------------------------------------------------------------
 // Issued and void
 
-function InvoicePaperPane({ invoiceId, revision, digest }: { invoiceId: string; revision: number; digest?: string }) {
-  const paper = useBillingRead(() => readInvoicePaper(invoiceId), [invoiceId, revision]);
+function InvoicePaperPane({
+  invoiceId,
+  revision,
+  digest,
+  expectedSha256,
+  expectedStatus = null,
+  expectedLayout,
+}: {
+  invoiceId: string;
+  revision: number;
+  digest?: string;
+  expectedSha256?: string;
+  expectedStatus?: 'issued' | 'void' | null;
+  expectedLayout?: 'invoice' | 'draw-invoice';
+}) {
   return (
-    <ReadGate state={paper.state} onRetry={paper.reload} what="the invoice PDF" loading="Loading invoice…">
-      {(file) => file.preview ? (
-        <div className="draws-paper invoice-paper-pane">
-          <div className="draws-paper-tools no-print">
-            {digest ? <span className="billing-muted">Fingerprint {fingerprintText(digest)}</span> : <span />}
-            <button type="button" className="button" onClick={() => downloadDrawPaper(file)}>Download PDF</button>
-          </div>
-          <PaperPreview paper={file.preview} logoUrl={null} textMode={invoiceTextMode(file.preview)} />
-        </div>
-      ) : <p role="alert" className="billing-error">The invoice preview is unavailable.</p>}
-    </ReadGate>
+    <KeptInvoicePaper
+      invoiceId={invoiceId}
+      cacheKey={`${revision}:${expectedStatus ?? 'draft'}:${expectedSha256 ?? ''}`}
+      expectedSha256={expectedSha256}
+      expectedStatus={expectedStatus}
+      expectedLayout={expectedLayout}
+      className="draws-paper invoice-paper-pane"
+      loadingClassName="page-state"
+      errorClassName="sheet-alert billing-read-failed"
+      toolsStart={digest ? <span className="billing-muted">Fingerprint {fingerprintText(digest)}</span> : undefined}
+    />
   );
 }
 
@@ -802,7 +813,16 @@ function IssuedInvoice({ view, send, onView }: { view: InvoiceView; send: Billin
       <div className="invoice-sheet">
         <ReadGate state={reprint.state} onRetry={reprint.reload} what="the invoice face" loading="Loading invoice face…">
           {(value) => view.paperView
-            ? <InvoicePaperPane invoiceId={invoice.invoiceId} revision={invoice.revision} digest={value.digest} />
+            ? (
+              <InvoicePaperPane
+                invoiceId={invoice.invoiceId}
+                revision={invoice.revision}
+                digest={value.digest}
+                expectedSha256={view.paperSha256}
+                expectedStatus={voided ? 'void' : 'issued'}
+                expectedLayout={invoice.kind === 'draw' ? 'draw-invoice' : 'invoice'}
+              />
+            )
             : <InvoiceFace face={printableFromFrozen(value.face)} voided={value.status === 'void'} digest={value.digest} packetKept={value.packetKept} />}
         </ReadGate>
       </div>

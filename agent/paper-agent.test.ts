@@ -593,8 +593,8 @@ test('draw invoice composite keeps verified PDF across HTTP, CLI, MCP, VOID, $0.
   assert.ok(stored.issue?.paper);
   assert.ok(stored.packetPaper);
   assert.notEqual(stored.issue.paper.sha256, stored.packetPaper.sha256);
-  // Keep billing.get_invoice paperView standalone-only until the Draw Invoice screen slice lands.
-  assert.equal(result<{ paperView?: string }>(call('billing.get_invoice', { invoiceId: invoice.invoiceId })).paperView, undefined);
+  // Kept Draw invoices expose paperView: 'kept' so Billing shows the verified kept composite PDF.
+  assert.equal(result<{ paperView?: string }>(call('billing.get_invoice', { invoiceId: invoice.invoiceId })).paperView, 'kept');
 
   const composite = result<DrawPaperFile>(call('paper.invoice', { invoiceId: invoice.invoiceId, preview: true }));
   const packet = result<DrawPaperFile>(call('paper.draw', { jobId, drawId: 'second', preview: true }));
@@ -720,6 +720,8 @@ test('draw invoice composite keeps verified PDF across HTTP, CLI, MCP, VOID, $0.
     db.invoices[legacy.invoiceId] = legacy;
     return { subject: 'invoice:legacy-draw-invoice', revision: legacy.revision, data: null };
   });
+  const legacyView = result<{ paperView?: string }>(call('billing.get_invoice', { invoiceId: 'legacy-draw-invoice' }));
+  assert.equal(legacyView.paperView, undefined);
   const legacyRead = call('paper.invoice', { invoiceId: 'legacy-draw-invoice' });
   assert.equal(httpStatus(legacyRead), 404);
   assert.ok(!legacyRead.ok && legacyRead.error.code === 'paper_not_kept');
