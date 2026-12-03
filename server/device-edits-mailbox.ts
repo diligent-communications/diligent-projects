@@ -5,7 +5,7 @@ import type { Actor } from '../src/jobs/revision.ts';
 import type { DeviceCommand, DeviceOutcome, DeviceScan, DeviceSession, DeviceSnapshot } from '../src/offline/device-edits.ts';
 import { OperationFailure, invalid } from './catalog.ts';
 import { isStorageId, type JobStore } from './job-store.ts';
-import { renameStoreFile } from './rename-store-file.ts';
+import { isSharingError, renameStoreFile } from './rename-store-file.ts';
 
 const liveMs = 4_000;
 const claimWindowMs = 10_000;
@@ -46,11 +46,19 @@ function openMailbox(store: JobStore) {
   const path = join(store.directory, 'device-edits.json');
   const sessions = new Map<string, Session>();
 
-  function persist(mail: Mail) {
-    // A claim is durable before the browser receives it. Mirrors and receipts are outside business history.
+  /**
+   * A claim is durable before the browser receives it. Mirrors and receipts are outside business history.
+   * A temp-write error, and any rename error that `held` does not map, propagates unchanged. `held` sees only a
+   * sharing-class error from the final rename, which the shared retry rethrows after its last attempt.
+   */
+  function persist(mail: Mail, held?: (error: unknown) => unknown) {
     const temporary = `${path}.new`;
     writeFileSync(temporary, JSON.stringify(mail));
-    renameStoreFile(temporary, path);
+    try {
+      renameStoreFile(temporary, path);
+    } catch (error) {
+      throw held && isSharingError(error) ? held(error) : error;
+    }
   }
 
   function activeSession(owner: DeviceSession, now: number) {
@@ -134,7 +142,12 @@ function openMailbox(store: JobStore) {
       if (busy) throw new OperationFailure('action_unavailable', 'This device draft already has a choice in progress.');
       const command = { ...input, expiresAt: now + claimWindowMs };
       mail.receipts.push({ command, owner: entry.owner, actor });
-      persist(mail);
+      // Only accepting a new choice answers a held final rename with the retryable refusal. Nothing was accepted: no
+      // receipt was recorded and the page cannot be handed this command, so the same request can be sent again while
+      // the choice is still live. Claims and device reports keep their own errors. The cause stays on the server.
+      persist(mail, (error) => Object.assign(new OperationFailure('device_choice_busy',
+        'The device choice was not accepted because Windows is still using the device mailbox file. Nothing was sent to the device. Send the same choice again shortly.'),
+      { cause: error }));
       return { requestId: input.requestId, status: 'accepted', expiresAt: command.expiresAt };
     },
     result(requestId: string) {
