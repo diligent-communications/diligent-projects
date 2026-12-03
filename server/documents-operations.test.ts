@@ -1,15 +1,21 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import fs, { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, request as httpRequest } from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { exclusionsId, paperIds, type WordingPack, type WordingStatus } from '../src/documents/wording.ts';
 import { canonicalJson } from '../src/jobs/revision.ts';
 import { defaultSettings } from './billing-store.ts';
 import { defaultContract } from '../src/billing/contract-wording.ts';
 import { defaultWaivers } from '../src/billing/waiver.ts';
 import { createJobStore } from './job-store.ts';
+import { handleApi } from './local-api.ts';
 import { httpStatus, runOperation, type OperationAnswer } from './operations.ts';
 
 const progress = 'waiver.conditional_progress';
@@ -245,4 +251,191 @@ test('Washington contract notices support loaded, absent and sample states, slot
   assert.equal(legacyRead.papers[terms].loaded, true);
   assert.equal(legacyRead.papers[defectNotice].loaded, false);
   assert.equal(legacyRead.papers[customerNotice].loaded, false);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// A wording.json replacement that Windows still holds after the store's bounded retry
+
+/** Count and optionally fail every rename onto wording.json; `decide` returns the code to fail with, or null. */
+function heldWordingSave(t: TestContext, directory: string, decide: () => string | null) {
+  const destination = join(directory, 'wording.json');
+  const rename = fs.renameSync;
+  let attempts = 0;
+  const stub = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (String(to) === destination) {
+      attempts += 1;
+      const code = decide();
+      if (code) throw Object.assign(new Error(`synthetic ${code} replacing ${destination}`), { code, syscall: 'rename' });
+    }
+    rename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    stub.mock.restore();
+    syncBuiltinESMExports();
+  });
+  return { attempts: () => attempts };
+}
+
+/** A synthetic install with the unconditional waiver loaded at revision 2. */
+function wordingInstall(t: TestContext) {
+  const { directory, store, call } = fixture(t);
+  ok(call('documents.wording_status'));
+  ok(call('documents.load_wording', { baseRevision: 1, requestId: 'seed', pack: pack({ papers: { [unconditional]: { body } } }) }));
+  const disk = () => {
+    const bytes = readFileSync(join(directory, 'wording.json'));
+    const data = JSON.parse(bytes.toString('utf8')) as { revision: number; waiverOnEveryDraw: boolean; papers: Record<string, unknown>; lists: Record<string, unknown>; requests: Record<string, unknown>; history: { requestId: string }[] };
+    return { bytes, revision: data.revision, waiverOnEveryDraw: data.waiverOnEveryDraw, papers: data.papers, lists: data.lists,
+      receipts: Object.keys(data.requests).sort(), history: data.history.map(({ requestId }) => requestId) };
+  };
+  return { directory, store, call, disk };
+}
+
+function assertWordingSaveBusy(answer: OperationAnswer, directory: string) {
+  const error = refusal(answer, 423, 'wording_save_busy');
+  assert.equal(error.details, undefined);
+  assert.match(error.message, /not saved.*Nothing changed\. Send the same change again/);
+  const wire = JSON.stringify(answer);
+  assert.equal(wire.includes(directory.replaceAll('\\', '\\\\')) || wire.includes('synthetic'), false, 'no local path or rename error');
+}
+
+const synthetic = 'Synthetic replacement waiver paragraph for the held-save test.';
+
+for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
+  test(`wording writes held by ${code} on every attempt answer 423 wording_save_busy, then each same request saves once and replays`, (t) => {
+    const { directory, call, disk } = wordingInstall(t);
+    let held = false;
+    const save = heldWordingSave(t, directory, () => (held ? code : null));
+    const writes = [
+      ['load_wording', { requestId: 'held-load', pack: pack({ papers: { [unconditional]: { body: synthetic } } }) }],
+      ['remove_wording', { requestId: 'held-remove', paper: unconditional }],
+      ['update_settings', { requestId: 'held-switch', waiverOnEveryDraw: true }],
+    ] as const;
+    let attempts = 0;
+    for (const [name, fields] of writes) {
+      const before = disk();
+      const input = { ...fields, baseRevision: before.revision };
+      held = true;
+      assertWordingSaveBusy(call(`documents.${name}`, input), directory);
+      attempts += 5;
+      assert.equal(save.attempts(), attempts, 'the store\'s bounded schedule');
+      // The previous wording.json bytes, entries and load facts, switch, revision, receipts and history are unchanged,
+      // and the fixed temp file stays for the next save to reuse.
+      assert.deepEqual(disk(), before);
+      assert.ok(existsSync(join(directory, 'wording.json.tmp')));
+      // Validation, missing wording, stale and reused-request refusals keep their answers without a save attempt.
+      refusal(call('documents.load_wording', { ...input, requestId: 'held-bad-pack', pack: { schema: 'wording-pack/v0' } }), 400, 'invalid_input');
+      refusal(call('documents.remove_wording', { baseRevision: before.revision, requestId: 'held-missing', paper: terms }), 404, 'wording_not_loaded');
+      refusal(call(`documents.${name}`, { ...input, baseRevision: before.revision - 1, requestId: 'held-stale' }), 409, 'stale_base_revision');
+      refusal(call(`documents.${name}`, { ...input, requestId: 'seed' }), 409, 'request_id_reused');
+      assert.equal(save.attempts(), attempts);
+
+      held = false;
+      const saved = ok<Saved>(call(`documents.${name}`, input));
+      assert.deepEqual([saved.revision, saved.replayed], [before.revision + 1, false]);
+      const replay = ok<Saved>(call(`documents.${name}`, input));
+      assert.deepEqual({ ...replay, replayed: false }, saved);
+      assert.equal(replay.replayed, true);
+      attempts += 1;
+      assert.equal(save.attempts(), attempts, 'one save for the commit, none for the replay');
+      assert.equal(existsSync(join(directory, 'wording.json.tmp')), false);
+    }
+    const after = disk();
+    assert.deepEqual([after.revision, after.history], [5, ['seed', 'held-load', 'held-remove', 'held-switch']]);
+    assert.deepEqual([Object.keys(after.papers), after.waiverOnEveryDraw], [[], true]);
+  });
+}
+
+test('a wording write held briefly is waited out and saves one revision', (t) => {
+  const { directory, call, disk } = wordingInstall(t);
+  let failures = 2;
+  const save = heldWordingSave(t, directory, () => (failures-- > 0 ? 'EBUSY' : null));
+  const saved = ok<Saved>(call('documents.remove_wording', { baseRevision: 2, requestId: 'brief-remove', paper: unconditional }));
+  assert.deepEqual([saved.revision, saved.replayed], [3, false]);
+  assert.equal(save.attempts(), 3);
+  assert.deepEqual(disk().history, ['seed', 'brief-remove']);
+});
+
+test('another wording save error gets one attempt and keeps its own error', (t) => {
+  const { directory, call, disk } = wordingInstall(t);
+  const before = disk();
+  const save = heldWordingSave(t, directory, () => 'EIO');
+  assert.throws(() => call('documents.remove_wording', { baseRevision: 2, requestId: 'eio-remove', paper: unconditional }),
+    (error) => (error as NodeJS.ErrnoException).code === 'EIO' && (error as Error).message.startsWith('synthetic EIO'));
+  assert.equal(save.attempts(), 1);
+  assert.deepEqual(disk(), before);
+});
+
+test('the first read\'s legacy import keeps its own held error; it is a read, not a wording change', (t) => {
+  const { directory, call } = fixture(t);
+  const save = heldWordingSave(t, directory, () => 'EBUSY');
+  assert.throws(() => call('documents.wording_status'), (error) => (error as NodeJS.ErrnoException).code === 'EBUSY');
+  assert.equal(save.attempts(), 5);
+  assert.equal(existsSync(join(directory, 'wording.json')), false);
+});
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+
+function runProjects(args: string[], env: Record<string, string>): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    execFile(process.execPath, ['--experimental-strip-types', '--no-warnings', 'agent/projects.ts', ...args], {
+      cwd: root, env: { ...process.env, ...env }, timeout: 30_000,
+    }, (error, stdout, stderr) => {
+      const code = error && typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : error ? -1 : 0;
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+test('over the local API and the projects CLI, a held wording save answers 423 wording_save_busy, then the same request saves once', async (t) => {
+  const { directory, store, disk } = wordingInstall(t);
+  const server = createServer((request, response) => {
+    handleApi(store, request, response).catch((error: unknown) => {
+      response.writeHead(500, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: error instanceof Error ? error.message : 'local_api_failed' }));
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { if (server.listening) server.close(); });
+  const address = server.address();
+  const api = `http://127.0.0.1:${address && typeof address === 'object' ? address.port : 0}`;
+  // Plain node:http with no pooled agent: fetch's pooled socket can trip a libuv assertion under --test-force-exit on Windows.
+  const post = (name: string, input: Record<string, unknown>) => new Promise<{ status: number; text: string }>((resolve, reject) => {
+    const sent = httpRequest(`${api}/api/operations/${name}`, { method: 'POST', agent: false, headers: { 'content-type': 'application/json' } }, (answer) => {
+      let text = '';
+      answer.setEncoding('utf8').on('data', (chunk: string) => { text += chunk; }).on('end', () => resolve({ status: answer.statusCode ?? 0, text }));
+    });
+    sent.on('error', reject);
+    sent.end(JSON.stringify({ input, actor: { kind: 'person' } }));
+  });
+  let held = true;
+  const save = heldWordingSave(t, directory, () => (held ? 'EPERM' : null));
+  const before = disk();
+  const appLoad = { baseRevision: 2, requestId: 'app-load', pack: pack({ papers: { [unconditional]: { body: synthetic } } }) };
+  const busy = await post('documents.load_wording', appLoad);
+  assert.equal(busy.status, 423);
+  assertWordingSaveBusy(JSON.parse(busy.text) as OperationAnswer, directory);
+  const env = { PROJECTS_API: api, PROJECTS_ACTOR_LABEL: 'Synthetic CLI agent' };
+  const cliRemove = ['documents.remove_wording', '--input', JSON.stringify({ baseRevision: 2, requestId: 'cli-remove', paper: unconditional })];
+  const cliBusy = await runProjects(cliRemove, env);
+  assert.equal(cliBusy.code, 1);
+  assert.match(cliBusy.stderr, /^wording_save_busy: /);
+  assert.equal(save.attempts(), 10);
+  assert.deepEqual(disk(), before);
+
+  held = false;
+  // The agent's exact request commits once and then replays.
+  const removed = await runProjects(cliRemove, env);
+  assert.equal(removed.code, 0, removed.stderr);
+  assert.deepEqual([JSON.parse(removed.stdout).result.revision, JSON.parse(removed.stdout).result.replayed], [3, false]);
+  assert.equal(JSON.parse((await runProjects(cliRemove, env)).stdout).result.replayed, true);
+  // The app's held load was based on revision 2, so its exact repeat now meets the existing stale rule.
+  const stale = await post('documents.load_wording', appLoad);
+  assert.equal(stale.status, 409);
+  assert.equal(save.attempts(), 11);
+  assert.deepEqual(disk().history, ['seed', 'cli-remove']);
+  const closed = once(server, 'close');
+  server.close();
+  await closed;
 });

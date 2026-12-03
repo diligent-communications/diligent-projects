@@ -31,7 +31,8 @@ const settings = [
   },
   {
     name: 'Wording', file: 'wording.json',
-    exhausted: (error: unknown, busy: Error) => error === busy,
+    /** Wording answers an exhausted sharing error as its retryable refusal, keeping the exact error as the cause. */
+    exhausted: (error: unknown, busy: Error) => error instanceof OperationFailure && error.code === 'wording_save_busy' && error.cause === busy,
     seed(directory: string) {
       const open = () => createWordingStore(directory, () => ({
         waivers: defaultWaivers, contract: { ...defaultContract, text: 'Synthetic original terms.' },
