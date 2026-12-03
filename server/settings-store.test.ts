@@ -16,23 +16,18 @@ const at = '2026-12-02T12:00:00Z';
 const requestId = 'synthetic-settings-edit';
 const wording = 'Synthetic contract wording for store verification.';
 
-/** Theme still stages at the fixed `theme.json.tmp`. */
-const fixedStage = {
-  isStage: (path: string, stage: string) => stage === `${path}.tmp`,
-  left: (path: string) => (fs.existsSync(`${path}.tmp`) ? [`${path}.tmp`] : []),
-};
-/** Each Wording save stages under its own name `wording.json.<uuid>.tmp`, owned by a `.staging-wording+<uuid>` record. */
-const wordingStagePattern = /^wording\.json\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
-const ownedStage = {
-  isStage: (path: string, stage: string) => dirname(stage) === dirname(path) && wordingStagePattern.test(basename(stage)),
-  left: (path: string) => fs.readdirSync(dirname(path)).filter((name) => wordingStagePattern.test(name) || name.startsWith('.staging-wording+')),
-};
+/** Each save stages under its own name `<file>.<uuid>.tmp`, owned by a `.staging-<store>+<uuid>` record (see jobs-stage). */
+function ownedStage(file: string, store: string) {
+  const pattern = new RegExp(`^${file.replace('.', '\\.')}\\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.tmp$`);
+  return {
+    isStage: (path: string, stage: string) => dirname(stage) === dirname(path) && pattern.test(basename(stage)),
+    left: (path: string) => fs.readdirSync(dirname(path)).filter((name) => pattern.test(name) || name.startsWith(`.staging-${store}+`)),
+  };
+}
 
 const settings = [
   {
-    name: 'Theme', file: 'theme.json', stage: fixedStage,
-    /** The fixed temp file stays after a refused save, for the next save to reuse. */
-    keptAfterRefusal: 1,
+    name: 'Theme', file: 'theme.json', stage: ownedStage('theme.json', 'theme'),
     /** Theme answers an exhausted sharing error as its retryable refusal, keeping the exact error as the cause. */
     exhausted: (error: unknown, busy: Error) => error instanceof OperationFailure && error.code === 'theme_save_busy' && error.cause === busy,
     seed(directory: string) {
@@ -44,9 +39,7 @@ const settings = [
     },
   },
   {
-    name: 'Wording', file: 'wording.json', stage: ownedStage,
-    /** The refused save removed its own stage and record at once, since nothing still held it. */
-    keptAfterRefusal: 0,
+    name: 'Wording', file: 'wording.json', stage: ownedStage('wording.json', 'wording'),
     /** Wording answers an exhausted sharing error as its retryable refusal, keeping the exact error as the cause. */
     exhausted: (error: unknown, busy: Error) => error instanceof OperationFailure && error.code === 'wording_save_busy' && error.cause === busy,
     seed(directory: string) {
@@ -70,7 +63,7 @@ function scratchDirectory(t: TestContext) {
   return directory;
 }
 
-function observeRenames(t: TestContext, path: string, before: (stage: string) => void, stageOf = fixedStage) {
+function observeRenames(t: TestContext, path: string, before: (stage: string) => void, stageOf: ReturnType<typeof ownedStage>) {
   const rename = fs.renameSync;
   const stub = t.mock.method(fs, 'renameSync', (stage: fs.PathLike, destination: fs.PathLike) => {
     assert.ok(stageOf.isStage(path, String(stage)), `${String(stage)} is this save's stage`);
@@ -88,7 +81,7 @@ function observeRenames(t: TestContext, path: string, before: (stage: string) =>
 
 type SettingsHistory = { revision: number; history: { revision: number; requestId: string }[]; requests: Record<string, unknown> };
 
-for (const { name, file, seed, exhausted, stage: stageOf, keptAfterRefusal } of settings) {
+for (const { name, file, seed, exhausted, stage: stageOf } of settings) {
   test(`${name} retries the three lock errors, saves one revision, and replays the same result`, (t) => {
     const directory = scratchDirectory(t);
     const path = join(directory, file);
@@ -134,7 +127,8 @@ for (const { name, file, seed, exhausted, stage: stageOf, keptAfterRefusal } of 
     assert.throws(publish, (error) => exhausted(error, busy));
     assert.equal(attempts.callCount(), 5);
     assert.deepEqual(fs.readFileSync(path), original);
-    assert.equal(stageOf.left(path).length, keptAfterRefusal);
+    // The refused save removed its own stage and record at once, since nothing still held it.
+    assert.deepEqual(stageOf.left(path), []);
 
     locked = false;
     const saved = publish();
@@ -174,7 +168,7 @@ test('the first Wording read retries publishing its legacy import and leaves Bil
       locked = false;
       throw Object.assign(new Error('legacy import stage locked'), { code: 'EACCES' });
     }
-  }, ownedStage);
+  }, ownedStage('wording.json', 'wording'));
   const imported = createBillingStore(directory).wording.read(at);
   assert.equal(imported.revision, 1);
   assert.equal(imported.papers['contract.terms']?.slots.body, wording);

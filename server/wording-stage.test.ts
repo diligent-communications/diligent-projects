@@ -4,7 +4,11 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { defaultContract } from '../src/billing/contract-wording.ts';
+import { defaultWaivers } from '../src/billing/waiver.ts';
 import { backupManifest } from './backup.ts';
+import { OperationFailure } from './catalog.ts';
+import { createWordingStore } from './documents-store.ts';
 import { createJobStore } from './job-store.ts';
 import { recoverBillingStages, recoverDrawsStages, recoverJobsStages, recoverWordingStages } from './jobs-stage.ts';
 import { httpStatus, runOperation } from './operations.ts';
@@ -104,21 +108,27 @@ test('a held wording stage keeps its record through a restart; the exact retry s
   assert.deepEqual(s.state().receipts, ['load-held'], 'one receipt');
 });
 
-test('a held first-read import keeps its raw error, not wording_save_busy; its stage is kept and the next read imports once', (t) => {
+test('a held first-read setup answers 423 wording_save_busy with the exact cause; its stage is kept and the next read sets it up once', (t) => {
   const s = setup(t, { initialize: false });
   let held = true;
   holdStage(t, s.directory, () => held);
-  // The first read is not a mapped write: its held legacy import keeps throwing the exact rename error, as before.
-  assert.throws(() => s.call('documents.wording_status'), (error: NodeJS.ErrnoException) => error.code === 'EBUSY' && error.message === 'synthetic EBUSY replacing wording.json');
+  const busy = s.call('documents.wording_status');
+  assert.ok(!busy.ok);
+  assert.deepEqual([busy.error.code, httpStatus(busy), busy.error.details], ['wording_save_busy', 423, undefined]);
+  assert.equal(JSON.stringify(busy).includes(s.directory.replaceAll('\\', '\\\\')), false, 'no local path');
+  // The store keeps the exact rename error as the refusal's cause.
+  assert.throws(() => createWordingStore(s.directory, () => ({ waivers: defaultWaivers, contract: defaultContract })).read('2026-12-03T12:00:00.000Z'),
+    (error) => error instanceof OperationFailure && error.code === 'wording_save_busy'
+      && (error.cause as Error).message === 'synthetic EBUSY replacing wording.json' && (error.cause as NodeJS.ErrnoException).code === 'EBUSY');
   assert.equal(existsSync(s.wording), false, 'nothing was published');
-  assert.equal(s.stages().length, 1, 'the held import stage is kept');
-  assert.equal(s.records().length, 1);
+  assert.equal(s.stages().length, 2, 'each held setup stage is kept');
+  assert.equal(s.records().length, 2);
 
   held = false;
   s.must('documents.wording_status');
   assert.deepEqual(s.state().revision, 1);
-  assert.equal(s.stages().length, 1, 'the older stage is not reused');
-  assert.deepEqual(recoverWordingStages(s.directory), { removed: 1, kept: 0 });
+  assert.equal(s.stages().length, 2, 'the older stages are not reused');
+  assert.deepEqual(recoverWordingStages(s.directory), { removed: 2, kept: 0 });
   assert.deepEqual([s.stages(), s.records()], [[], []]);
   assert.deepEqual(s.state().revision, 1);
 });

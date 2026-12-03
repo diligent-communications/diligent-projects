@@ -9,7 +9,7 @@ export function isSharingError(error: unknown) {
 }
 
 /** The listening local API is the sole writer. Keep retries synchronous so another request
- * cannot reuse the fixed stage during the wait. On exhaustion the next save still reuses it.
+ * cannot reuse a stage or change the destination during the wait.
  */
 export function renameStoreFile(tempPath: string, databasePath: string) {
   for (let attempt = 0; ; attempt += 1) {

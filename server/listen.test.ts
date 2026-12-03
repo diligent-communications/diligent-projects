@@ -279,6 +279,57 @@ const preload = `data:text/javascript,${encodeURIComponent(`
     };
     syncBuiltinESMExports();
   }
+  // Native wording setup holds: pause the first N distinct renames onto wording.json (each stage's first attempt), tell
+  // the test which stage is about to be renamed, and wait until it has opened it with a real Windows handle.
+  if (process.env.PROJECTS_TEST_WORDING_SETUP_HOLDS) {
+    const renameSetup = fs.renameSync;
+    const holds = Number(process.env.PROJECTS_TEST_WORDING_SETUP_HOLDS);
+    const seen = new Set();
+    fs.renameSync = (from, to) => {
+      if (seen.size < holds && basename(String(to)) === 'wording.json' && !seen.has(String(from))) {
+        seen.add(String(from));
+        process.send({ kind: 'wordingSetupStaging', path: String(from) });
+        const sleeper = new Int32Array(new SharedArrayBuffer(4));
+        for (let waited = 0; !fs.existsSync('wording-setup-ready-' + seen.size); waited += 10) {
+          if (waited > 30000) throw new Error('the test did not hold the wording setup stage');
+          wait(sleeper, 0, 0, 10);
+        }
+      }
+      return renameSetup(from, to);
+    };
+    syncBuiltinESMExports();
+  }
+  // Theme save stage maintenance: hold theme stages like a Windows handle would while held-theme-test exists.
+  if (process.env.PROJECTS_TEST_THEME_STAGE_HOLD) {
+    const unlinkTheme = fs.unlinkSync;
+    const themeStage = /^theme[.]json[.][0-9a-f-]{36}[.]tmp$/;
+    fs.unlinkSync = (target) => {
+      if (themeStage.test(basename(String(target))) && fs.existsSync('held-theme-test')) {
+        throw Object.assign(new Error('synthetic theme stage still open'), { code: 'EBUSY' });
+      }
+      return unlinkTheme(target);
+    };
+    syncBuiltinESMExports();
+  }
+  // Native theme hold: at the first theme.json replacement, tell the test which stage is about to be renamed and wait
+  // until it has opened that stage with a real Windows handle (theme-hold-ready).
+  if (process.env.PROJECTS_TEST_THEME_NATIVE_HOLD) {
+    const renameTheme = fs.renameSync;
+    let announced = false;
+    fs.renameSync = (from, to) => {
+      if (!announced && basename(String(to)) === 'theme.json') {
+        announced = true;
+        process.send({ kind: 'themeStaging', path: String(from) });
+        const sleeper = new Int32Array(new SharedArrayBuffer(4));
+        for (let waited = 0; !fs.existsSync('theme-hold-ready'); waited += 10) {
+          if (waited > 20000) throw new Error('the test did not hold the theme stage');
+          wait(sleeper, 0, 0, 10);
+        }
+      }
+      return renameTheme(from, to);
+    };
+    syncBuiltinESMExports();
+  }
   if (process.env.PROJECTS_TEST_PUBLISH_PAUSE) {
     const rename = fs.renameSync;
     let paused = false;
@@ -1773,4 +1824,226 @@ test('native Windows: a wording stage held through every rename answers 423, sur
   } finally {
     await unlock();
   }
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Appearance (theme) save stages: the same custody as Jobs, Draws, Billing and wording saves, for theme.json.
+
+const themeStageName = /^theme\.json\.[0-9a-f-]{36}\.tmp$/;
+const themeChoice = (requestId: string, baseRevision: number) => ({ requestId, baseRevision, mode: 'light', theme: 'gruvbox' });
+const themeRecords = (directory: string) => readdirSync(directory).filter((name) => name.startsWith('.staging-theme+'));
+
+/** Write theme.json once (revision 2) before the listener starts. */
+function seedTheme(f: ReturnType<typeof fixture>) {
+  const seeded = runOperation(f.jobs, 'theme.choose', { requestId: 'seed-theme-choice', baseRevision: 1, mode: 'dark' }, actor);
+  assert.ok(seeded.ok, JSON.stringify(seeded));
+  return join(f.jobs.directory, 'theme.json');
+}
+
+/** An app-owned theme stage left by a refused save whose stage Windows would not release, plus earlier temps. */
+function themeLeftovers(f: ReturnType<typeof fixture>) {
+  const themePath = seedTheme(f);
+  const rename = fs.renameSync;
+  const unlink = fs.unlinkSync;
+  fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
+    if (basename(String(to)) === 'theme.json') throw Object.assign(new Error('synthetic EBUSY replacing theme.json'), { code: 'EBUSY' });
+    return rename(from, to);
+  }) as typeof fs.renameSync;
+  fs.unlinkSync = ((path: fs.PathLike) => {
+    if (themeStageName.test(basename(String(path)))) throw Object.assign(new Error('synthetic EBUSY removing'), { code: 'EBUSY' });
+    return unlink(path);
+  }) as typeof fs.unlinkSync;
+  syncBuiltinESMExports();
+  try {
+    const refused = runOperation(f.jobs, 'theme.choose', themeChoice('held-choice', 2), actor);
+    assert.ok(!refused.ok && refused.error.code === 'theme_save_busy', JSON.stringify(refused));
+  } finally {
+    fs.renameSync = rename;
+    fs.unlinkSync = unlink;
+    syncBuiltinESMExports();
+  }
+  const owned = join(f.jobs.directory, readdirSync(f.jobs.directory).find((name) => themeStageName.test(name))!);
+  const legacy = join(f.jobs.directory, 'theme.json.tmp');
+  writeFileSync(legacy, readFileSync(themePath));
+  const unowned = join(f.jobs.directory, 'theme.json.0f1e2d3c-4b5a-4968-8776-5a4b3c2d1e0f.tmp');
+  writeFileSync(unowned, readFileSync(themePath));
+  return { owned, legacy, unowned, themePath, records: () => themeRecords(f.jobs.directory) };
+}
+
+test('the winning startup reclaims an app-owned theme stage and keeps earlier and unowned temp files', { timeout: 15000 }, async (t) => {
+  const f = fixture(t);
+  const left = themeLeftovers(f);
+  const theme = readFileSync(left.themePath);
+  const legacy = readFileSync(left.legacy);
+  const api = f.start();
+  await api.next('bound');
+  assert.match(await api.ready, /local api pid/);
+  assert.equal(existsSync(left.owned), false, 'startup verified the record and removed the stage');
+  assert.deepEqual(left.records(), []);
+  assert.deepEqual(readFileSync(left.legacy), legacy);
+  assert.deepEqual(readFileSync(left.unowned), legacy);
+  assert.deepEqual(readFileSync(left.themePath), theme, 'theme.json is untouched');
+  assert.doesNotMatch(api.stderr(), /theme save stages kept/);
+});
+
+test('an idle listener reclaims a held theme stage once released, and a launch that lost the bind removes nothing', { timeout: 20000 }, async (t) => {
+  const f = fixture(t);
+  const left = themeLeftovers(f);
+  writeFileSync(join(f.directory, 'held-theme-test'), '');
+  const winner = f.start(0, '', { PROJECTS_TEST_THEME_STAGE_HOLD: '1', PROJECTS_TEST_IDLE_MS: '50' });
+  const port = await winner.next('bound');
+  assert.match(await winner.ready, /local api pid/);
+  assert.match(winner.stderr(), /theme save stages kept for a later attempt: 1/);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.ok(existsSync(left.owned));
+  const duplicate = await f.start(port).exited;
+  assert.equal(duplicate.code, 1);
+  assert.match(duplicate.stderr, /EADDRINUSE/);
+  assert.doesNotMatch(duplicate.stdout + duplicate.stderr, /local api pid|stages kept/);
+  assert.ok(existsSync(left.owned), 'the launch that lost the bind did no maintenance');
+  rmSync(join(f.directory, 'held-theme-test'));
+  await eventually(() => !existsSync(left.owned) && left.records().length === 0, 'idle theme stage recovery');
+  assert.ok(existsSync(left.legacy));
+  assert.ok(existsSync(left.unowned));
+});
+
+test('native Windows: a theme stage held through every rename answers 423, survives a restart, a retry saves once, and it is reclaimed after release', {
+  timeout: 60000, skip: process.platform !== 'win32' && 'needs native Windows file sharing',
+}, async (t) => {
+  const f = fixture(t);
+  const themePath = seedTheme(f);
+  const previous = readFileSync(themePath);
+  const request = themeChoice('native-held-choice', 2);
+
+  const first = f.start(0, '', { PROJECTS_TEST_THEME_NATIVE_HOLD: '1' });
+  const firstPort = await first.next('bound');
+  assert.match(await first.ready, /local api pid/);
+  const pending = call(t, firstPort, 'theme.choose', request).answer;
+  const stage = (await first.message('themeStaging')).path!;
+  assert.match(basename(stage), themeStageName, 'the actual source of the first rename onto theme.json');
+  const hold = await holdNatively(t, stage, 'Read');
+  let released = false;
+  const unlock = async () => {
+    if (!released) {
+      released = true;
+      await hold();
+    }
+  };
+  try {
+    writeFileSync(join(f.directory, 'theme-hold-ready'), '');
+    const held = await pending;
+    assert.ok(!held.ok, JSON.stringify(held));
+    assert.equal(held.error.code, 'theme_save_busy');
+    assert.equal(JSON.stringify(held).includes(f.directory), false);
+    assert.deepEqual(readFileSync(themePath), previous, 'the previous theme.json is unchanged');
+    assert.ok(existsSync(stage), 'the held stage stays');
+    assert.equal(themeRecords(f.jobs.directory).length, 1, 'with its record');
+    first.stop();
+    await first.exited;
+
+    const second = f.start(0, '', { PROJECTS_TEST_IDLE_MS: '100' });
+    const port = await second.next('bound');
+    assert.match(await second.ready, /local api pid/);
+    assert.match(second.stderr(), /theme save stages kept for a later attempt: 1/);
+    const saved = await call(t, port, 'theme.choose', request).answer;
+    assert.ok(saved.ok, JSON.stringify(saved));
+    assert.deepEqual([(saved.result as { revision: number }).revision, (saved.result as { replayed: boolean }).replayed], [3, false]);
+    const committed = readFileSync(themePath);
+    assert.ok(existsSync(stage), 'still held, still kept');
+
+    await unlock();
+    await eventually(() => !existsSync(stage) && themeRecords(f.jobs.directory).length === 0,
+      'idle theme stage recovery after the handle closed', 15000);
+    assert.deepEqual(readFileSync(themePath), committed, 'the committed choice is preserved');
+    const replay = await call(t, port, 'theme.choose', request).answer;
+    assert.ok(replay.ok && (replay.result as { replayed: boolean }).replayed, JSON.stringify(replay));
+    const receipts = Object.keys((JSON.parse(readFileSync(themePath, 'utf8')) as { requests: Record<string, unknown> }).requests);
+    assert.deepEqual(receipts, ['seed-theme-choice', 'native-held-choice'], 'one receipt each');
+  } finally {
+    await unlock();
+  }
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Setting up a missing wording.json while Windows holds it: the named, path-free refusal before anything is committed.
+
+/** One operation over HTTP, with the response status. */
+function postWithStatus(port: number, operation: string, input: Record<string, unknown>) {
+  return new Promise<{ status: number; text: string }>((resolve, reject) => {
+    const req = request(`http://127.0.0.1:${port}/api/operations/${operation}`, {
+      method: 'POST', agent: false, headers: { 'content-type': 'application/json' },
+    }, (res) => {
+      let text = '';
+      res.setEncoding('utf8').on('data', (chunk: string) => { text += chunk; });
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, text }));
+      res.on('error', reject);
+    });
+    req.on('error', reject);
+    req.end(JSON.stringify({ actor, input }));
+  });
+}
+
+test('native Windows: with both startup setups held, held wording setups answer 423 with nothing committed; the exact retry commits once; a restart reclaims the stages', {
+  timeout: 90000, skip: process.platform !== 'win32' && 'needs native Windows file sharing',
+}, async (t) => {
+  const f = fixture(t);
+  const wordingPath = join(f.jobs.directory, 'wording.json');
+  assert.equal(existsSync(wordingPath), false, 'the fixture has no wording.json');
+  const billingBefore = readFileSync(f.billingPath);
+  const releases: Array<() => Promise<void>> = [];
+  const api = f.start(0, '', { PROJECTS_TEST_WORDING_SETUP_HOLDS: '4' });
+  const port = await api.next('bound');
+  const holdNext = async (n: number) => {
+    const stage = (await api.message('wordingSetupStaging')).path!;
+    assert.match(basename(stage), wordingStageName, 'the actual source of a rename onto wording.json');
+    releases.push(await holdNatively(t, stage, 'Read'));
+    writeFileSync(join(f.directory, `wording-setup-ready-${n}`), '');
+  };
+  try {
+    await holdNext(1);
+    await holdNext(2);
+    assert.match(await api.ready, /local api pid/);
+    assert.match(api.stderr(), /invoice catch-up skipped: The document wording file could not be set up because Windows is still using it\. Try again shortly\./);
+    assert.equal(api.stderr().includes(f.directory), false, 'the startup log names no path');
+    assert.equal(existsSync(wordingPath), false);
+
+    const settings = { requestId: 'native-setup-settings', baseRevision: 1, business: { name: 'Synthetic Builder Co' } };
+    const pendingSettings = postWithStatus(port, 'billing.update_settings', settings);
+    await holdNext(3);
+    const refusedSettings = await pendingSettings;
+    const pendingStatus = postWithStatus(port, 'documents.wording_status', {});
+    await holdNext(4);
+    const refusedStatus = await pendingStatus;
+    for (const [operation, answer] of [['billing.update_settings', refusedSettings], ['documents.wording_status', refusedStatus]] as const) {
+      assert.equal(answer.status, 423, `${operation}: ${answer.text}`);
+      const parsed = JSON.parse(answer.text) as OperationAnswer;
+      assert.ok(!parsed.ok && parsed.error.code === 'wording_save_busy', answer.text);
+      assert.equal(answer.text.includes(f.directory.replaceAll('\\', '\\\\')), false, `${operation}: no path`);
+    }
+    assert.deepEqual(readFileSync(f.billingPath), billingBefore, 'billing.json unchanged: no settings change and no receipt');
+    assert.equal(existsSync(wordingPath), false);
+    assert.equal(wordingRecords(f.jobs.directory).length, 4, 'each held stage is kept with its record');
+
+    const saved = await postWithStatus(port, 'billing.update_settings', settings);
+    assert.equal(saved.status, 200, saved.text);
+    const savedAnswer = JSON.parse(saved.text) as { ok: true; result: { revision: number; replayed: boolean } };
+    assert.deepEqual([savedAnswer.result.revision, savedAnswer.result.replayed], [2, false]);
+    const replay = await postWithStatus(port, 'billing.update_settings', settings);
+    assert.deepEqual(JSON.parse(replay.text), { ...savedAnswer, result: { ...savedAnswer.result, replayed: true } });
+    const status = await postWithStatus(port, 'documents.wording_status', {});
+    assert.equal(status.status, 200, status.text);
+    const receipts = Object.keys((JSON.parse(readFileSync(f.billingPath, 'utf8')) as { requests: Record<string, unknown> }).requests);
+    assert.equal(receipts.filter((id) => id === 'native-setup-settings').length, 1, 'one receipt');
+    assert.equal(wordingRecords(f.jobs.directory).length, 4, 'the held stages stay until released');
+  } finally {
+    for (const release of releases) await release();
+  }
+  api.stop();
+  await api.exited;
+  const restarted = f.start();
+  await restarted.next('bound');
+  assert.match(await restarted.ready, /local api pid/);
+  assert.doesNotMatch(restarted.stderr(), /wording save stages kept/);
+  assert.deepEqual(wordingRecords(f.jobs.directory), [], 'the bind winner reclaimed every released stage');
+  assert.deepEqual(readdirSync(f.jobs.directory).filter((name) => wordingStageName.test(name)), []);
 });
