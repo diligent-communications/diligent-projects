@@ -162,6 +162,7 @@ const estimateRefusals: Record<string, number> = {
   document_integrity_mismatch: 500,
   document_write_unverified: 503,
   attachment_publication_busy: 423,
+  job_save_busy: 423,
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1234,6 +1235,18 @@ export const estimateOperations: readonly OperationDefinition[] = [
           }
           return next;
         });
+      } catch (error) {
+        // Windows still held jobs.json after the store's bounded retry: the job change was not committed, and no receipt
+        // was recorded. The attachment prepared for it stays, so the same request saves once when sent again. The
+        // rename error stays on the server as the cause; the answer names no local path.
+        if ((error as { jobSaveHeld?: unknown } | null)?.jobSaveHeld === true) {
+          throw Object.assign(new OperationFailure(
+            'job_save_busy',
+            `The job change was not committed because Windows is still using the job file. Nothing was saved to job ${jobId}. Send the same request again shortly.`,
+            { jobId },
+          ), { cause: error });
+        }
+        throw error;
       } finally {
         staged.discard();
       }
