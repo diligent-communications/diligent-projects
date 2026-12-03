@@ -3,7 +3,13 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { after, test } from 'node:test';
+import { after, test, type TestContext } from 'node:test';
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import fs from 'node:fs';
+import { createServer, request as httpRequest } from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import {
   billDocumentFromReadAnswer,
   createCommandQueue,
@@ -30,6 +36,7 @@ import { deriveDraft, setQuantity } from '../src/estimate/model.ts';
 import { createDrawsStore, type DrawsStore } from './draws-store.ts';
 import { chargeIdFor, createDrawBook, drawsCommandChange, drawsOperations, drawsStoreFor } from './draws-operations.ts';
 import { createJobStore, type JobStore } from './job-store.ts';
+import { handleApi } from './local-api.ts';
 import { billingStoreFor } from './billing-store.ts';
 import { catchUpDrawInvoices, issueDrawInvoice } from './draw-invoices.ts';
 import { OperationFailure, catalogView, httpStatus, runOperation, templates, validActor, type OperationAnswer } from './operations.ts';
@@ -1504,4 +1511,171 @@ test('a number text another invoice already prints is refused at issue, for a Dr
   // Raising the next number past it issues normally.
   ok(billing(store, 'billing.update_settings', { baseRevision: 3, requestId: 's3', nextNumber: 10006 }));
   assert.equal(invoiceOf(write(store, 'draws.issue_draw', { drawId: 'd1' })).number, 'INV-10006');
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// A bill file Windows still holds after the store's bounded retry
+
+/** Count renames onto bill document paths in this store; `decide` names the code to fail with, or null. */
+function heldBillDocuments(t: TestContext, store: DrawsStore, decide: () => string | null) {
+  const folder = join(store.directory, 'bill-documents');
+  const realRename = fs.renameSync;
+  let attempts = 0;
+  const stub = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (String(to).startsWith(folder)) {
+      attempts += 1;
+      const code = decide();
+      if (code) throw Object.assign(new Error(`synthetic ${code} publishing a bill document`), { code, syscall: 'rename' });
+    }
+    realRename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    stub.mock.restore();
+    syncBuiltinESMExports();
+  });
+  return { attempts: () => attempts };
+}
+
+function savedDraws(store: DrawsStore) {
+  const bytes = readFileSync(join(store.directory, 'draws.json'));
+  const record = store.read('job-synthetic-1')!;
+  return { bytes, revision: record.revision, bills: record.book.bills.map((bill) => [bill.billId, bill.documentSha256 ?? null]) };
+}
+
+function assertBillBusy(answer: DrawsOperationAnswer, store: DrawsStore) {
+  const error = failure(answer, 423, 'document_write_busy');
+  assert.equal(error.details, undefined);
+  assert.equal(error.message, 'The file could not be saved. It may be in use by another program. Try again.');
+  const wire = JSON.stringify(answer);
+  assert.equal(wire.includes(store.directory.replaceAll('\\', '\\\\')) || wire.includes('synthetic'), false, 'no local path or rename error');
+}
+
+for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
+  test(`a bill file held by ${code} answers 423 document_write_busy, saves nothing, then the same request commits once and replays`, (t) => {
+    const store = seeded();
+    const bytes = Buffer.from(`%PDF-1.4 synthetic held bill ${code}\n`);
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const document = { fileName: 'held.pdf', mediaType: 'application/pdf', byteLength: bytes.length, sha256 };
+    const before = savedDraws(store);
+    let held = true;
+    const rename = heldBillDocuments(t, store, () => (held ? code : null));
+    const register = { requestId: `held-register-${code}`, baseRevision: before.revision, source: 'manual_upload',
+      bill: { billId: 'held-1', vendorLabel: 'Synthetic Supply', billNumber: `H-${code}`, description: 'Held', amountCents: 1_000, documentSha256: sha256, document },
+      documentBase64: bytes.toString('base64') };
+
+    assertBillBusy(call(store, 'draws.register_bill', register), store);
+    assert.equal(rename.attempts(), 5);
+    // The Draw book, its revision, bills, journal and history are unchanged, and no file was published.
+    assert.deepEqual(savedDraws(store), before);
+    assert.equal(store.readBillDocument('job-synthetic-1', sha256), null);
+    // Ordinary refusals keep their answers without a rename.
+    failure(call(store, 'draws.register_bill', { ...register, requestId: 'held-stale', baseRevision: before.revision + 5 }), 409, 'stale_base_revision');
+    failure(call(store, 'draws.register_bill', { ...register, requestId: 'held-mismatch', bill: { ...register.bill, documentSha256: 'a'.repeat(64) } }), 422, 'document_digest_mismatch');
+    assert.equal(rename.attempts(), 5);
+
+    held = false;
+    const saved = ok(call(store, 'draws.register_bill', register));
+    assert.deepEqual([saved.revision, saved.replayed], [before.revision + 1, false]);
+    const replay = ok(call(store, 'draws.register_bill', register));
+    assert.deepEqual([replay.revision, replay.replayed], [saved.revision, true]);
+    assert.equal(rename.attempts(), 6, 'one publication for the commit, none for the replay');
+    assert.deepEqual(Buffer.from(store.readBillDocument('job-synthetic-1', sha256)!), bytes);
+    assert.deepEqual(savedDraws(store).bills.at(-1), ['held-1', sha256]);
+  });
+}
+
+test('attaching a held bill file answers 423, keeps the bill without a file, then the same request attaches once', (t) => {
+  const store = seeded();
+  ok(write(store, 'draws.register_bill', { source: 'manual_upload', bill: { billId: 'attach-1', vendorLabel: 'Synthetic Supply', billNumber: 'A-1', description: 'Later file', amountCents: 2_000 } }));
+  const bytes = Buffer.from('%PDF-1.4 synthetic attached bill\n');
+  const before = savedDraws(store);
+  let held = true;
+  const rename = heldBillDocuments(t, store, () => (held ? 'EPERM' : null));
+  const attach = { requestId: 'held-attach', baseRevision: before.revision, billId: 'attach-1', documentBase64: bytes.toString('base64'), document: { fileName: 'later.pdf', mediaType: 'application/pdf' } };
+  assertBillBusy(call(store, 'draws.attach_bill_document', attach), store);
+  assert.deepEqual(savedDraws(store), before);
+  held = false;
+  const saved = ok(call(store, 'draws.attach_bill_document', attach));
+  assert.equal(saved.revision, before.revision + 1);
+  assert.equal(ok(call(store, 'draws.attach_bill_document', attach)).replayed, true);
+  assert.equal(rename.attempts(), 6);
+});
+
+test('another bill file rename error gets one attempt and keeps its own error, with nothing saved', (t) => {
+  const store = seeded();
+  const before = savedDraws(store);
+  const rename = heldBillDocuments(t, store, () => 'EIO');
+  const bytes = Buffer.from('%PDF-1.4 synthetic eio bill\n');
+  assert.throws(() => write(store, 'draws.register_bill', { source: 'manual_upload',
+    bill: { billId: 'eio-1', vendorLabel: 'Synthetic Supply', billNumber: 'E-1', description: '', amountCents: 1 }, documentBase64: bytes.toString('base64') }),
+  (error) => (error as NodeJS.ErrnoException).code === 'EIO' && !(error instanceof OperationFailure));
+  assert.equal(rename.attempts(), 1);
+  assert.deepEqual(savedDraws(store), before);
+});
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+
+function runProjects(args: string[], env: Record<string, string>): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    execFile(process.execPath, ['--experimental-strip-types', '--no-warnings', 'agent/projects.ts', ...args], {
+      cwd: root, env: { ...process.env, ...env }, timeout: 30_000,
+    }, (error, stdout, stderr) => {
+      const code = error && typeof (error as { code?: unknown }).code === 'number' ? (error as { code: number }).code : error ? -1 : 0;
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+test('over the local API and the projects CLI, a held bill file answers 423, then the same request attaches once', async (t) => {
+  const store = seeded();
+  ok(write(store, 'draws.register_bill', { source: 'manual_upload', bill: { billId: 'route-1', vendorLabel: 'Synthetic Supply', billNumber: 'R-1', description: 'Route', amountCents: 3_000 } }));
+  ok(write(store, 'draws.register_bill', { source: 'manual_upload', bill: { billId: 'route-2', vendorLabel: 'Synthetic Supply', billNumber: 'R-2', description: 'Route', amountCents: 4_000 } }));
+  const jobs = jobStoreOf(store);
+  const server = createServer((request, response) => {
+    handleApi(jobs, request, response).catch((error: unknown) => {
+      response.writeHead(500, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: error instanceof Error ? error.message : 'local_api_failed' }));
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { if (server.listening) server.close(); });
+  const address = server.address();
+  const api = `http://127.0.0.1:${address && typeof address === 'object' ? address.port : 0}`;
+  // Plain node:http with no pooled agent: fetch's pooled socket can trip a libuv assertion under --test-force-exit on Windows.
+  const post = (input: Record<string, unknown>) => new Promise<{ status: number; text: string }>((resolve, reject) => {
+    const sent = httpRequest(`${api}/api/operations/draws.attach_bill_document`, { method: 'POST', agent: false, headers: { 'content-type': 'application/json' } }, (answer) => {
+      let text = '';
+      answer.setEncoding('utf8').on('data', (chunk: string) => { text += chunk; }).on('end', () => resolve({ status: answer.statusCode ?? 0, text }));
+    });
+    sent.on('error', reject);
+    sent.end(JSON.stringify({ input, actor: { kind: 'person' } }));
+  });
+  let held = true;
+  const rename = heldBillDocuments(t, store, () => (held ? 'EBUSY' : null));
+  const revision = store.read('job-synthetic-1')!.revision;
+  const appAttach = { jobId: 'job-synthetic-1', requestId: 'app-attach', baseRevision: revision, billId: 'route-1', documentBase64: Buffer.from('%PDF-1.4 synthetic app bill\n').toString('base64') };
+  const busy = await post(appAttach);
+  assert.equal(busy.status, 423);
+  assertBillBusy(JSON.parse(busy.text) as DrawsOperationAnswer, store);
+  const env = { PROJECTS_API: api, PROJECTS_ACTOR_LABEL: 'Synthetic CLI agent' };
+  const cliAttach = ['draws.attach_bill_document', '--input', JSON.stringify({ jobId: 'job-synthetic-1', requestId: 'cli-attach', baseRevision: revision, billId: 'route-2', documentBase64: Buffer.from('%PDF-1.4 synthetic cli bill\n').toString('base64') })];
+  const cliBusy = await runProjects(cliAttach, env);
+  assert.equal(cliBusy.code, 1);
+  assert.match(cliBusy.stderr, /^document_write_busy: /);
+  assert.equal(rename.attempts(), 10);
+  assert.equal(store.read('job-synthetic-1')!.revision, revision);
+
+  held = false;
+  const attached = await runProjects(cliAttach, env);
+  assert.equal(attached.code, 0, attached.stderr);
+  assert.deepEqual([JSON.parse(attached.stdout).result.revision, JSON.parse(attached.stdout).result.replayed], [revision + 1, false]);
+  assert.equal(JSON.parse((await runProjects(cliAttach, env)).stdout).result.replayed, true);
+  // The app's held attach was based on the earlier revision, so its exact repeat meets the existing stale rule.
+  assert.equal((await post(appAttach)).status, 409);
+  assert.equal(rename.attempts(), 11);
+  const closed = once(server, 'close');
+  server.close();
+  await closed;
 });

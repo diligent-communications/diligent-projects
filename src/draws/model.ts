@@ -648,6 +648,7 @@ const messages: Record<string, string> = {
   document_too_large: 'This file is over 8 MB. It was not added.',
   document_invalid: 'The file details are missing or not valid.',
   document_write_unverified: 'The file could not be saved and read back. It was not added.',
+  document_write_busy: 'The file could not be saved. It may be in use by another program. Try again.',
   unknown_document: 'That bill file is not stored.',
   money_not_whole_cents: 'Enter dollars and cents, like 1250.00.',
   money_required: 'Enter an amount.',

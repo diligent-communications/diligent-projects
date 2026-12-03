@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -106,4 +107,113 @@ test('Draws does not retry an unrelated rename error', (t) => {
   assert.throws(() => store.apply(jobId, { ...request('failed'), baseRevision: 1 }, (book) => ({ book, data: null })), (caught) => caught === error);
   assert.equal(attempts.callCount(), 1);
   assert.deepEqual(fs.readFileSync(destination), previous);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Bill document publication while Windows still holds its stage
+
+const billBytes = Buffer.from('%PDF-1.4 synthetic bill document\n');
+const billSha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+
+function billStore(t: TestContext) {
+  const directory = fs.mkdtempSync(join(tmpdir(), 'projects-bill-document-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const store = createDrawsStore(directory);
+  return { store, destination: (bytes: Uint8Array) => join(directory, 'bill-documents', 'job-synthetic-1', billSha(bytes)) };
+}
+
+/** Count renames onto the bill document path; `decide` names the code to fail with, or null. */
+function heldBillRename(t: TestContext, destination: string, decide: (attempt: number) => string | null) {
+  const realRename = fs.renameSync;
+  let attempts = 0;
+  const stub = t.mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+    if (String(to) === destination) {
+      assert.equal(String(from), `${destination}.tmp`);
+      attempts += 1;
+      const code = decide(attempts);
+      if (code) throw Object.assign(new Error(`synthetic ${code} publishing a bill document`), { code, syscall: 'rename' });
+    }
+    realRename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    stub.mock.restore();
+    syncBuiltinESMExports();
+  });
+  return { attempts: () => attempts };
+}
+
+for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
+  test(`a bill document held by ${code} briefly is published once and reads back`, (t) => {
+    const { store, destination } = billStore(t);
+    const rename = heldBillRename(t, destination(billBytes), (attempt) => (attempt <= 2 ? code : null));
+    assert.equal(store.writeBillDocument('job-synthetic-1', billBytes), billSha(billBytes));
+    assert.equal(rename.attempts(), 3);
+    assert.deepEqual(Buffer.from(store.readBillDocument('job-synthetic-1', billSha(billBytes))!), billBytes);
+    assert.equal(fs.existsSync(`${destination(billBytes)}.tmp`), false);
+  });
+
+  test(`a bill document held by ${code} on every attempt is document_write_busy with the exact cause, then publishes after release`, (t) => {
+    const { store, destination } = billStore(t);
+    const path = destination(billBytes);
+    let held = true;
+    let thrown: NodeJS.ErrnoException | undefined;
+    const rename = heldBillRename(t, path, () => (held ? code : null));
+    assert.throws(() => store.writeBillDocument('job-synthetic-1', billBytes), (error) => {
+      const cause = (error as Error & { cause?: NodeJS.ErrnoException }).cause;
+      thrown = cause;
+      return (error as Error).message === 'document_write_busy' && cause?.code === code && cause.message === `synthetic ${code} publishing a bill document`;
+    });
+    assert.ok(thrown);
+    assert.equal(rename.attempts(), 5, 'the shared bounded schedule');
+    assert.equal(fs.existsSync(path), false, 'nothing was published');
+    assert.ok(fs.existsSync(`${path}.tmp`), 'the deterministic stage is kept for the next attempt');
+    assert.equal(store.readBillDocument('job-synthetic-1', billSha(billBytes)), null);
+
+    held = false;
+    assert.equal(store.writeBillDocument('job-synthetic-1', billBytes), billSha(billBytes));
+    assert.equal(rename.attempts(), 6);
+    assert.deepEqual(Buffer.from(store.readBillDocument('job-synthetic-1', billSha(billBytes))!), billBytes);
+  });
+}
+
+test('another bill document rename error gets one attempt and keeps its own error', (t) => {
+  const { store, destination } = billStore(t);
+  const rename = heldBillRename(t, destination(billBytes), () => 'EIO');
+  assert.throws(() => store.writeBillDocument('job-synthetic-1', billBytes),
+    (error) => (error as NodeJS.ErrnoException).code === 'EIO' && (error as Error).message === 'synthetic EIO publishing a bill document');
+  assert.equal(rename.attempts(), 1);
+});
+
+test('a sharing-class failure writing the bill document stage keeps its own error, with no rename', (t) => {
+  const { store, destination } = billStore(t);
+  const path = destination(billBytes);
+  const rename = heldBillRename(t, path, () => null);
+  const realWrite = fs.writeFileSync;
+  const held = Object.assign(new Error('synthetic EBUSY writing a bill document stage'), { code: 'EBUSY', syscall: 'open' });
+  const stub = t.mock.method(fs, 'writeFileSync', (...args: Parameters<typeof fs.writeFileSync>) => {
+    if (String(args[0]) === `${path}.tmp`) throw held;
+    return realWrite(...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    stub.mock.restore();
+    syncBuiltinESMExports();
+  });
+  assert.throws(() => store.writeBillDocument('job-synthetic-1', billBytes), (error) => error === held);
+  assert.equal(rename.attempts(), 0);
+  assert.equal(fs.existsSync(path), false);
+});
+
+test('an existing bill document is reused when it verifies and refused, never replaced, when it is damaged', (t) => {
+  const { store, destination } = billStore(t);
+  const path = destination(billBytes);
+  const rename = heldBillRename(t, path, () => 'EPERM');
+  fs.mkdirSync(join(path, '..'), { recursive: true });
+  fs.writeFileSync(path, billBytes);
+  assert.equal(store.writeBillDocument('job-synthetic-1', billBytes), billSha(billBytes));
+  fs.writeFileSync(path, 'damaged synthetic bytes');
+  assert.throws(() => store.writeBillDocument('job-synthetic-1', billBytes), (error) => (error as Error).message === 'document_write_unverified');
+  assert.equal(fs.readFileSync(path, 'utf8'), 'damaged synthetic bytes', 'the damaged file is not replaced');
+  assert.equal(rename.attempts(), 0, 'no rename is attempted onto an existing document');
 });

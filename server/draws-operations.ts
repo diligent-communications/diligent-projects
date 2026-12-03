@@ -110,6 +110,7 @@ const drawsRefusals: Record<string, number> = {
   document_too_large: 413,
   invoice_text_unsupported: 422,
   document_write_unverified: 503,
+  document_write_busy: 423,
   draw_invoice_not_saved: 503,
   paper_not_saved: 503,
 };
@@ -598,6 +599,11 @@ function storeBillBytes(context: DrawsContext, jobId: string, bytes: Uint8Array)
     context.store.writeBillDocument(jobId, bytes);
   } catch (error) {
     if (error instanceof Error && error.message === 'document_write_unverified') throw new DrawsRefusal('document_write_unverified');
+    // Windows still held the file after the store's bounded retry. Nothing was published and the Draw book was not
+    // saved, so the same request can be sent again. The rename error stays on the server as the cause.
+    if (error instanceof Error && error.message === 'document_write_busy') {
+      throw Object.assign(new DrawsRefusal('document_write_busy'), { cause: error.cause });
+    }
     throw error;
   }
 }
