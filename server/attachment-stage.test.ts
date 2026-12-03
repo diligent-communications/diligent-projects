@@ -1294,12 +1294,13 @@ test('document.attach: a held write of the jobs.json temp file keeps its own err
   assert.deepEqual(f.jobs(), jobsBefore);
 });
 
-test('other job writes keep the held save\'s own error unchanged', (t) => {
+test('other job writes answer the same job-save refusal', (t) => {
   const f = custody(t);
   const held = sharing('synthetic jobs save locked', 'EBUSY');
   jobSaves(t, f.directory, () => { throw held; });
-  assert.throws(() => f.call('job.update_details', { jobId: jobA, baseRevision: 1, requestId: 'rename-site', siteLabel: '200 Synthetic Street' }),
-    (error) => error === held);
+  const answer = f.call('job.update_details', { jobId: jobA, baseRevision: 1, requestId: 'rename-site', siteLabel: '200 Synthetic Street' });
+  refused(answer, 'job_save_busy');
+  assert.equal(httpStatus(answer), 423);
   assert.equal(f.revision(jobA), 1);
 });
 
