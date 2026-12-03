@@ -876,7 +876,9 @@ test('native Windows: a real sharing lock that outlasts every attempt answers 42
   const busy = f.attach(jobA, 'plan', bytes, 'attach-plan', 2);
   refused(busy, 'attachment_publication_busy');
   assert.equal(httpStatus(busy), 423);
-  assert.equal(codes.length, 5, JSON.stringify(codes));
+  // The first rename meets the handle; later attempts may meet it already at the verification read. Either way the
+  // attempts are bounded and every refusal is a sharing violation.
+  assert.ok(codes.length >= 1 && codes.length <= 5, JSON.stringify(codes));
   assert.ok(codes.every((code) => ['EPERM', 'EBUSY', 'EACCES'].includes(code)), JSON.stringify(codes));
   assert.deepEqual(f.jobs(), jobsBefore);
   assert.equal(existsSync(destination), false);
@@ -894,3 +896,131 @@ test('native Windows: a real sharing lock that outlasts every attempt answers 42
   assert.deepEqual(recoverAttachmentStages(f.directory), { retired: 1, kept: 0, failed: 0 });
   t.diagnostic(`native rename codes: ${codes.join(',')}`);
 });
+
+// ---------------------------------------------------------------------------------------------------------------
+// Content verification at publication: changed bytes are never published, and a held read is waited out.
+
+const stagePattern = /\.staging-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+test('bytes changed at the same length after staging are never published, as on main', (t) => {
+  const f = custody(t);
+  const bytes = Buffer.from('synthetic plan bytes\n');
+  const staged = f.store.stageDocument(jobA, 'plan', bytes, digest(bytes));
+  const [stageName] = f.stages(jobA);
+  assert.ok(stageName);
+  const stage = join(f.folder(jobA), stageName);
+  const before = lstatSync(stage, { bigint: true });
+  writeFileSync(stage, Buffer.from('synthetic PLAN bytes\n'));
+  const after = lstatSync(stage, { bigint: true });
+  assert.deepEqual([after.ino, after.size], [before.ino, before.size], 'the same file at the same length');
+  try {
+    assert.throws(() => f.store.commitDocument(jobA, { id: 'plan', name: 'plan.txt', mediaType: 'text/plain', byteLength: 0, sha256: '' }, staged),
+      /document_write_unverified/);
+  } finally {
+    staged.discard();
+  }
+  assert.equal(existsSync(join(f.folder(jobA), 'plan')), false);
+  assert.equal(f.store.readDocument(jobA, 'plan'), null);
+  // The changed stage no longer matches its intent: it is kept, not removed, and not published.
+  assert.equal(existsSync(stage), true);
+  assert.deepEqual(recoverAttachmentStages(f.directory), { retired: 0, kept: 1, failed: 0 });
+});
+
+for (const route of ['app upload', 'document.attach'] as const) {
+  test(`${route}: bytes changed at the same length between attempts are refused, never cataloged`, (t) => {
+    const f = custody(t);
+    const bytes = Buffer.from('synthetic plan bytes\n');
+    const destination = join(f.folder(jobA), 'plan');
+    const jobsBefore = f.jobs();
+    const renames = renamesOnto(t, destination, (from) => {
+      // While Windows refuses the rename, something rewrites the stage in place at the same length.
+      writeFileSync(from, Buffer.from('synthetic PLAN bytes\n'));
+      throw sharing('synthetic sharing violation on rename', 'EBUSY');
+    });
+    if (route === 'app upload') {
+      assert.throws(() => f.upload(jobA, 'plan', bytes), (error) => error instanceof OperationFailure && error.code === 'document_write_unverified');
+    } else {
+      const answer = f.attach(jobA, 'plan', bytes, 'attach-plan');
+      refused(answer, 'document_write_unverified');
+      assert.equal(httpStatus(answer), 503);
+    }
+    assert.equal(renames.calls(), 1, 'the changed stage is not renamed again');
+    assert.equal(existsSync(destination), false);
+    assert.equal(f.store.readDocument(jobA, 'plan'), null);
+    assert.deepEqual(f.jobs(), jobsBefore);
+    assert.equal(f.stages(jobA).length, 1, 'the changed stage is kept under its intent');
+    assert.equal(f.intents().length, 1);
+    // No replay receipt was recorded: the same request later saves once, from its own new stage.
+    renames.release();
+    if (route === 'document.attach') {
+      assert.equal(ok(f.attach(jobA, 'plan', bytes, 'attach-plan')).revision, 2);
+      assert.deepEqual(ok(f.attach(jobA, 'plan', bytes, 'attach-plan')).replayed, true);
+    } else {
+      assert.equal(f.upload(jobA, 'plan', bytes).sha256, digest(bytes));
+    }
+    assert.deepEqual(readFileSync(destination), bytes);
+  });
+}
+
+test('a record temp changed at the same length between attempts is never published', (t) => {
+  const f = custody(t);
+  const bytes = Buffer.from('synthetic plan bytes\n');
+  const record = join(f.folder(jobA), 'plan.json');
+  const jobsBefore = f.jobs();
+  const renames = renamesOnto(t, record, (from) => {
+    const text = readFileSync(from, 'utf8');
+    writeFileSync(from, text.replace('plan.txt', 'PLAN.txt'));
+    throw sharing('synthetic sharing violation on rename', 'EBUSY');
+  });
+  refused(f.attach(jobA, 'plan', bytes, 'attach-plan'), 'document_write_unverified');
+  assert.equal(renames.calls(), 1);
+  assert.equal(existsSync(record), false);
+  assert.equal(f.store.readDocument(jobA, 'plan'), null);
+  refused(f.call('document.read', { jobId: jobA, documentId: 'plan' }), 'unknown_document');
+  assert.deepEqual(f.jobs(), jobsBefore);
+  // The published bytes keep their intent, so the same request finishes its own record once released.
+  renames.release();
+  assert.equal(ok(f.attach(jobA, 'plan', bytes, 'attach-plan')).revision, 2);
+  assert.equal(f.store.readDocument(jobA, 'plan')!.document.name, 'plan.txt');
+});
+
+for (const outcome of ['released', 'held'] as const) {
+  test(`a verification read Windows refuses is waited out like the rename (${outcome})`, (t) => {
+    const f = custody(t);
+    const bytes = Buffer.from('synthetic plan bytes\n');
+    const destination = join(f.folder(jobA), 'plan');
+    const jobsBefore = f.jobs();
+    const held = sharing('synthetic stage read refused', 'EBUSY');
+    let reads = 0;
+    let refusals = 0;
+    intercept(t, 'readFileSync', (read) => ((path: fs.PathOrFileDescriptor, options?: unknown) => {
+      if (typeof path === 'string' && stagePattern.test(path)) {
+        reads += 1;
+        // The read-back while staging is allowed; the reads at publication are refused while the stage is held.
+        if (reads > 1 && (outcome === 'held' || refusals < 2)) {
+          refusals += 1;
+          throw held;
+        }
+      }
+      return read(path, options as never);
+    }) as typeof read);
+    const renames = renamesOnto(t, destination, (from, rename) => rename(from, destination));
+    const answer = f.attach(jobA, 'plan', bytes, 'attach-plan');
+    if (outcome === 'held') {
+      refused(answer, 'attachment_publication_busy');
+      assert.equal(httpStatus(answer), 423);
+      // Five bounded publication attempts, then the cleanup's own ownership read, also refused, so the stage stays.
+      assert.equal(refusals, 6);
+      assert.equal(renames.calls(), 0, 'an unverified stage is never renamed');
+      assert.equal(f.stages(jobA).length, 1);
+      assert.equal(f.intents().length, 1);
+      assert.equal(existsSync(destination), false);
+      assert.deepEqual(f.jobs(), jobsBefore);
+    } else {
+      assert.equal(ok(answer).revision, 2);
+      assert.equal(refusals, 2);
+      assert.equal(renames.calls(), 1);
+      assert.deepEqual(readFileSync(destination), bytes);
+    }
+  });
+}

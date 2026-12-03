@@ -74,11 +74,19 @@ export class AttachmentPublicationBusy extends Error {
   }
 }
 
+function isSharingError(error: unknown) {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return !!code && sharingCodes.has(code);
+}
+
 /**
- * Rename `from` onto `to`, retrying only a sharing-class error from the rename itself, with bounded waits. Before every
- * attempt `ready` rechecks the attachment folder and the source, and `to` must still be absent: a file that appeared
- * there, for example during a wait, belongs to another owner and is refused with document_id_exists, never replaced.
- * Any other error is thrown at once, after one attempt.
+ * Rename `from` onto `to` with bounded waits. Before every attempt `ready` verifies the attachment folder and the
+ * source's identity, length and content, and `to` must still be absent: a file that appeared there, for example during
+ * a wait, belongs to another owner and is refused with document_id_exists, never replaced. A source that changed is
+ * refused by `ready` and never published.
+ *
+ * Only a sharing-class error is waited out: from the rename itself, or from `ready`'s read of a source that Windows is
+ * holding. Either way that attempt publishes nothing. Any other error is thrown at once, after one attempt.
  *
  * This is not an atomic no-replace rename; Node has none. The check and the rename run synchronously under the
  * listening API's single writer, so nothing in this process writes between them. Another process could still create
@@ -86,18 +94,26 @@ export class AttachmentPublicationBusy extends Error {
  */
 function publishWithoutReplacing(from: string, to: string, ready: () => void) {
   for (let attempt = 0; ; attempt += 1) {
-    ready();
-    if (lstatSync(to, { throwIfNoEntry: false })) throw new Error('document_id_exists');
+    let held: unknown;
     try {
-      renameSync(from, to);
-      return;
+      ready();
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (!code || !sharingCodes.has(code)) throw error;
-      const delay = publicationDelaysMs[attempt];
-      if (delay === undefined) throw new AttachmentPublicationBusy(error);
-      Atomics.wait(publicationWait, 0, 0, delay);
+      if (!isSharingError(error)) throw error;
+      held = error;
     }
+    if (!held) {
+      if (lstatSync(to, { throwIfNoEntry: false })) throw new Error('document_id_exists');
+      try {
+        renameSync(from, to);
+        return;
+      } catch (error) {
+        if (!isSharingError(error)) throw error;
+        held = error;
+      }
+    }
+    const delay = publicationDelaysMs[attempt];
+    if (delay === undefined) throw new AttachmentPublicationBusy(held);
+    Atomics.wait(publicationWait, 0, 0, delay);
   }
 }
 
@@ -375,13 +391,10 @@ export function createStage(directory: string, folder: string, jobId: string, do
     publish(destination) {
       if (published) throw new Error('document_write_unverified');
       publishWithoutReplacing(path, destination, () => {
-        // Only the stage this call wrote and verified can take the document ID, through the folder it was written in.
-        // Its bytes were read back and hashed when it was written, earlier in this same request; each attempt checks
-        // that the name still holds that very file. That check needs no read, which Windows refuses while the file is
-        // held, so a held stage reaches the rename and its sharing retry.
-        const info = stat(path);
-        if (attachmentFolder(directory, jobId) !== folder || !plainFile(info) || !sameIdentity(info, intent)
-          || info.size !== BigInt(intent.byteLength)) throw new Error('document_write_unverified');
+        // Only the stage this call wrote can take the document ID, through the folder it was written in, and only while
+        // it is still that file with the length and SHA-256 its intent recorded. Bytes changed since they were staged,
+        // even at the same length, are never published. A read Windows refuses while it holds the stage is retried.
+        if (attachmentFolder(directory, jobId) !== folder || !holdsBytes(path, intent)) throw new Error('document_write_unverified');
       });
       published = true;
     },
@@ -393,10 +406,10 @@ export function createStage(directory: string, folder: string, jobId: string, do
       if (!plainFile(written)) throw new Error('document_write_unverified');
       const identity = { dev: String(written.dev), ino: String(written.ino) };
       publishWithoutReplacing(recordTemp, destination, () => {
-        // As for the stage: each attempt checks, without a read, that the name still holds the file this call wrote.
+        // As for the stage: the very file this call wrote, holding exactly this record, or it is never published.
         const info = stat(recordTemp);
         if (attachmentFolder(directory, jobId) !== folder || !plainFile(info) || !sameIdentity(info, identity)
-          || info.size !== written.size) throw new Error('document_write_unverified');
+          || info.size !== written.size || readFileSync(recordTemp, 'utf8') !== text) throw new Error('document_write_unverified');
       });
     },
     settle() {
