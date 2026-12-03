@@ -12,7 +12,8 @@ import {
   type ServerSchedule,
 } from './offline-draft.ts';
 import { createScheduleDraftStorage, type KeyValueStorage } from './storage.ts';
-import { createScheduleSyncController, openScheduleDraft, queueScheduleStart, readWhenMissing, retryDelaysMs, syncScheduleOnce, type ScheduleSaveAnswer, type ScheduleStartRequest, type ScheduleTransport, type Timers } from './sync.ts';
+import { httpScheduleTransport } from './http-transport.ts';
+import { createScheduleSyncController, openScheduleDraft, queueScheduleStart, readWhenMissing, retryDelaysMs, sendScheduleStart, syncScheduleOnce, type ScheduleSaveAnswer, type ScheduleStartRequest, type ScheduleTransport, type Timers } from './sync.ts';
 import { scheduleTemplates, startFromTemplate } from './templates.ts';
 
 const base = startFromTemplate(scheduleTemplates[0]!, 'SYN-JOB-1', '2027-03-01');
@@ -425,4 +426,137 @@ test('a queued create encountering an existing schedule keeps both copies', asyn
   assert.equal(box.record?.document.anchorDate, null);
   assert.deepEqual(box.record?.conflict?.serverDocument, base);
   assert.equal(network.calls.saves, 0);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// 423 schedule_save_busy: Windows still held schedules.json and the server committed nothing
+
+/**
+ * The local API's schedule operations over HTTP, as the app reaches them. `refuse` answers the next save or start with
+ * the given status and code instead of committing it. Every call is logged with its requestId and body.
+ */
+function httpServer(start: { revision: number; document: ScheduleDocument } | null) {
+  let saved = start ? { revision: start.revision, document: structuredClone(start.document), history: [] as { requestId: string; revision: number }[] } : null;
+  const log: { name: string; requestId?: string; body?: string }[] = [];
+  const refuse: { status: number; code: string }[] = [];
+  const answer = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  const fetcher = (async (url: string | URL | Request, init?: RequestInit) => {
+    const name = String(url).replace('/api/operations/', '');
+    const { input } = JSON.parse(String(init?.body)) as { input: Record<string, unknown> };
+    log.push({ name, requestId: input.requestId as string | undefined, body: name === 'schedule.read' ? undefined : JSON.stringify(input) });
+    if (name === 'schedule.read') {
+      if (!saved) return answer(404, { ok: false, operation: name, error: { code: 'unknown_schedule', message: 'No schedule.' } });
+      return answer(200, { ok: true, operation: name, result: { revision: saved.revision, schedule: saved.document, history: saved.history } });
+    }
+    const refusal = refuse.shift();
+    if (refusal) return answer(refusal.status, { ok: false, operation: name, error: { code: refusal.code, message: 'Send the same request again shortly.', details: { jobId: input.jobId } } });
+    const requestId = input.requestId as string;
+    const seen = saved?.history.find((entry) => entry.requestId === requestId);
+    if (seen && saved) return answer(200, { ok: true, operation: name, result: { requestId, revision: seen.revision, schedule: saved.document, history: { requestId, revision: seen.revision } } });
+    if (name === 'schedule.start') {
+      if (saved) return answer(409, { ok: false, operation: name, error: { code: 'schedule_exists', message: 'Exists.' } });
+      const document = startFromTemplate(scheduleTemplates[0]!, input.jobId as string, (input.anchorDate as string | undefined) ?? null);
+      saved = { revision: 1, document, history: [{ requestId, revision: 1 }] };
+      return answer(200, { ok: true, operation: name, result: { requestId, revision: 1, schedule: document, history: { requestId, revision: 1 } } });
+    }
+    if (!saved || input.baseRevision !== saved.revision) {
+      return answer(409, { ok: false, operation: name, error: { code: 'stale_base_revision', message: 'Stale.' } });
+    }
+    saved.revision += 1;
+    saved.document = structuredClone(input.schedule as ScheduleDocument);
+    saved.history.push({ requestId, revision: saved.revision });
+    return answer(200, { ok: true, operation: name, result: { requestId, revision: saved.revision, schedule: saved.document, history: { requestId, revision: saved.revision } } });
+  }) as typeof fetch;
+  return { fetcher, log, refuse, saved: () => saved };
+}
+
+test('an offline save answered 423 schedule_save_busy reads the server first, resends the same requestId and frozen body, and keeps later edits', async () => {
+  const server = httpServer({ revision: 1, document: base });
+  const transport = httpScheduleTransport(server.fetcher);
+  const newId = ids();
+  const edited = editLocal(localFromServer('SYN-JOB-1', { revision: 1, document: base }), { kind: 'setDuration', taskId: 'slab', durationDays: 2 }, newId);
+  const { box, access } = holder(edited);
+  const step = () => syncScheduleOnce({ ...access, get: () => box.record! }, transport, { retryScheduled: true, newId });
+
+  server.refuse.push({ status: 423, code: 'schedule_save_busy' });
+  assert.equal(await step(), 'unknown');
+  assert.equal(box.record?.saveState, 'uncertain');
+  assert.equal(box.record?.retryScheduled, true);
+  assert.equal(box.record?.refusal, null);
+  const frozen = box.record!.pending!;
+  // An edit made while the outcome is open stays on the device and is not folded into the sent body.
+  access.set(editLocal(box.record!, { kind: 'rename', taskId: 'framing', name: 'Synthetic framing' }, newId));
+  assert.deepEqual(box.record?.pending, frozen);
+
+  assert.equal(await step(), 'checked');
+  assert.equal(box.record?.pending?.requestId, frozen.requestId);
+  assert.equal(await step(), 'sent');
+  const sends = server.log.filter((entry) => entry.name === 'schedule.save');
+  assert.deepEqual(server.log.map((entry) => entry.name), ['schedule.save', 'schedule.read', 'schedule.save']);
+  assert.deepEqual([sends[0]!.requestId, sends[1]!.requestId], [frozen.requestId, frozen.requestId]);
+  assert.equal(sends[1]!.body, sends[0]!.body, 'the same frozen body');
+  assert.equal(server.saved()?.revision, 2);
+
+  // The later edit goes out as its own save on top of the saved revision.
+  assert.equal(box.record?.saveState, 'local');
+  assert.notEqual(box.record?.pending?.requestId, frozen.requestId);
+  assert.equal(await step(), 'sent');
+  assert.equal(box.record?.saveState, 'synced');
+  assert.equal(server.saved()?.revision, 3);
+  assert.equal(taskById(server.saved()!.document, 'framing').name, 'Synthetic framing');
+  assert.equal(taskById(server.saved()!.document, 'slab').durationDays, 2);
+});
+
+test('any other 423 and an ordinary stale save keep their existing handling', async () => {
+  for (const code of ['job_save_busy', 'attachment_publication_busy']) {
+    const server = httpServer({ revision: 1, document: base });
+    const record = editLocal(localFromServer('SYN-JOB-1', { revision: 1, document: base }), { kind: 'setDuration', taskId: 'slab', durationDays: 2 }, ids());
+    const { box, access } = holder(record);
+    server.refuse.push({ status: 423, code });
+    assert.equal(await syncScheduleOnce({ ...access, get: () => box.record! }, httpScheduleTransport(server.fetcher), { retryScheduled: true }), 'sent');
+    assert.deepEqual([box.record?.saveState, box.record?.refusal?.code], ['refused', code]);
+    // schedule_save_busy under any status other than 423 is not this refusal either.
+    server.refuse.push({ status: 400, code: 'schedule_save_busy' });
+    const start = await sendScheduleStart({ jobId: 'SYN-JOB-2', requestId: 'start-400', templateId: base.templateId }, server.fetcher);
+    assert.deepEqual([start.kind, start.kind === 'refused' ? start.code : null], ['refused', 'schedule_save_busy']);
+    server.refuse.push({ status: 423, code });
+    const other = await sendScheduleStart({ jobId: 'SYN-JOB-2', requestId: 'start-other', templateId: base.templateId }, server.fetcher);
+    assert.deepEqual([other.kind, other.kind === 'refused' ? other.code : null], ['refused', code]);
+  }
+  const server = httpServer({ revision: 2, document: base });
+  const record = editLocal(localFromServer('SYN-JOB-1', { revision: 1, document: base }), { kind: 'setDuration', taskId: 'slab', durationDays: 2 }, ids());
+  const { box, access } = holder(record);
+  assert.equal(await syncScheduleOnce({ ...access, get: () => box.record! }, httpScheduleTransport(server.fetcher), { retryScheduled: true }), 'sent');
+  assert.deepEqual([box.record?.saveState, box.record?.conflict?.serverRevision], ['conflict', 2]);
+});
+
+test('a queued start answered 423 schedule_save_busy reads the server first, then sends the same start request', async () => {
+  const request = { jobId: 'SYN-JOB-1', requestId: 'start-held', templateId: base.templateId, anchorDate: base.anchorDate! };
+  const server = httpServer(null);
+  const transport = httpScheduleTransport(server.fetcher);
+  // The dialog's direct start sees no confirmation, as for a 5xx, so it never shows a refusal for a held save.
+  server.refuse.push({ status: 423, code: 'schedule_save_busy' });
+  await assert.rejects(sendScheduleStart(request, server.fetcher), /did not confirm the start/);
+
+  const draft = editLocal(queueScheduleStart(request), { kind: 'setComplete', taskId: 'excavation', complete: true });
+  const { box, access } = holder(draft);
+  const options = { retryScheduled: true, newId: () => 'next-task-edit', start: (input: ScheduleStartRequest) => sendScheduleStart(input, server.fetcher) };
+  const step = () => syncScheduleOnce({ ...access, get: () => box.record! }, transport, options);
+  server.refuse.push({ status: 423, code: 'schedule_save_busy' });
+  assert.equal(await step(), 'unknown');
+  assert.equal(box.record?.saveState, 'uncertain');
+  assert.equal(box.record?.pending?.requestId, request.requestId);
+  assert.equal(server.saved(), null);
+
+  assert.equal(await step(), 'sent');
+  const starts = server.log.filter((entry) => entry.name === 'schedule.start');
+  assert.deepEqual(server.log.map((entry) => entry.name), ['schedule.start', 'schedule.read', 'schedule.start', 'schedule.read', 'schedule.start']);
+  assert.equal(new Set(starts.map((entry) => entry.body)).size, 1, 'every start sends the same request');
+  assert.equal(server.saved()?.revision, 1);
+  assert.equal(box.record?.baseRevision, 1);
+
+  // The sheet edit made on the device goes out after the start, against its revision.
+  assert.equal(await step(), 'sent');
+  assert.equal(box.record?.saveState, 'synced');
+  assert.equal(taskById(server.saved()!.document, 'excavation').complete, true);
 });

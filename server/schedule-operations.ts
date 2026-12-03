@@ -56,7 +56,33 @@ const scheduleRefusals: Record<string, number> = {
   task_exists: 409,
   task_has_successors: 409,
   task_undated: 409,
+  schedule_save_busy: 423,
 };
+
+/**
+ * The refusal for a schedule save that Windows still held after the schedule store's bounded retry. Only the error the
+ * store marks `scheduleSaveHeld` (a sharing-class failure of the final schedules.json replacement) becomes
+ * `schedule_save_busy`, HTTP 423: nothing was committed and no receipt was recorded, so the same request can be sent
+ * again. The rename error stays on the server as the cause; the answer names no local path. Any other error is
+ * returned unchanged.
+ */
+function scheduleSaveRefusal(error: unknown, jobId: string): unknown {
+  if ((error as { scheduleSaveHeld?: unknown } | null)?.scheduleSaveHeld !== true) return error;
+  return Object.assign(new OperationFailure(
+    'schedule_save_busy',
+    `The schedule change was not committed because Windows is still using the schedule file. Nothing was saved to the schedule for job ${jobId}. Send the same request again shortly.`,
+    { jobId },
+  ), { cause: error });
+}
+
+/** Run one schedule store write, answering a held schedules.json replacement with `schedule_save_busy`. */
+function heldSave(jobId: string, write: () => ScheduleApplyResult): ScheduleApplyResult {
+  try {
+    return write();
+  } catch (error) {
+    throw scheduleSaveRefusal(error, jobId);
+  }
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Input fields
@@ -174,7 +200,7 @@ function writeAnswer(store: ScheduleStore, jobId: string, applied: ScheduleApply
 function editWrite(context: OperationContext, operation: string, input: Record<string, unknown>, edit: ScheduleEdit) {
   const jobId = input.jobId as string;
   const schedules = scheduleStoreFor(context.store);
-  const applied = schedules.apply(
+  const applied = heldSave(jobId, () => schedules.apply(
     jobId,
     {
       requestId: input.requestId as string,
@@ -191,7 +217,7 @@ function editWrite(context: OperationContext, operation: string, input: Record<s
       }
       return checkScheduleWrite(context.store, jobId, current, edited);
     },
-  );
+  ));
   return writeAnswer(schedules, jobId, applied, input);
 }
 
@@ -332,7 +358,7 @@ export const scheduleOperations: readonly OperationDefinition[] = [
       if (!template) throw new OperationFailure('unknown_template', `No schedule template has the ID ${templateId}.`);
       readJobOrThrow(context.store, jobId);
       const schedules = scheduleStoreFor(context.store);
-      const applied = schedules.create(
+      const applied = heldSave(jobId, () => schedules.create(
         jobId,
         { requestId: input.requestId as string, contentHash: requestHash('schedule.start', input, context.actor), meta: { actor: context.actor, operation: 'schedule.start', at: context.now() } },
         () => {
@@ -344,7 +370,7 @@ export const scheduleOperations: readonly OperationDefinition[] = [
           }
           return checkScheduleWrite(context.store, jobId, null, started);
         },
-      );
+      ));
       return writeAnswer(schedules, jobId, applied, input);
     },
   },
@@ -540,7 +566,7 @@ export const scheduleOperations: readonly OperationDefinition[] = [
         meta: { actor: context.actor, operation: 'schedule.save', at: context.now() },
       };
       if (input.baseRevision === 0) {
-        const created = schedules.create(jobId, request, () => checkScheduleWrite(context.store, jobId, null, input.schedule));
+        const created = heldSave(jobId, () => schedules.create(jobId, request, () => checkScheduleWrite(context.store, jobId, null, input.schedule)));
         if (created.status === 'rejected' && created.reason === 'schedule_exists') {
           const current = readOrThrow(schedules, jobId);
           throw new OperationFailure(
@@ -551,7 +577,7 @@ export const scheduleOperations: readonly OperationDefinition[] = [
         }
         return writeAnswer(schedules, jobId, created, input);
       }
-      const applied = schedules.apply(jobId, { ...request, baseRevision: input.baseRevision as number }, (current) => checkScheduleWrite(context.store, jobId, current, input.schedule));
+      const applied = heldSave(jobId, () => schedules.apply(jobId, { ...request, baseRevision: input.baseRevision as number }, (current) => checkScheduleWrite(context.store, jobId, current, input.schedule)));
       return writeAnswer(schedules, jobId, applied, input);
     },
   },

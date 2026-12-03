@@ -118,3 +118,40 @@ test('Schedule propagates a non-retryable rename error after one attempt', (t) =
   assert.equal(attempts.callCount(), 1);
   assert.deepEqual(fs.readFileSync(destination), committed);
 });
+
+for (const code of ['EPERM', 'EBUSY', 'EACCES']) {
+  test(`an exhausted ${code} Schedule save marks the same error scheduleSaveHeld for apply and create, and commits nothing`, (t) => {
+    const { store, destination } = seededSchedule(t);
+    const committed = fs.readFileSync(destination);
+    let held = Object.assign(new Error(`synthetic ${code}`), { code });
+    const attempts = renameAttempts(t, destination, () => {
+      throw held;
+    });
+
+    const onApply = held;
+    assert.throws(() => store.apply(jobId, edit, moveAnchor), (error) => error === onApply);
+    assert.equal((onApply as { scheduleSaveHeld?: unknown }).scheduleSaveHeld, true);
+    assert.equal(Object.keys(onApply).includes('scheduleSaveHeld'), false, 'the mark is not enumerable');
+    assert.equal(attempts.callCount(), 5);
+
+    held = Object.assign(new Error(`synthetic ${code} on create`), { code });
+    const onCreate = held;
+    assert.throws(() => store.create('SYN-SCHEDULE-2', {
+      requestId: 'start-2', contentHash: 'synthetic-start-2', meta: { actor, at, operation: 'schedule.start' },
+    }, () => ({ ...moveAnchor(store.read(jobId)!.document), jobId: 'SYN-SCHEDULE-2' })),
+    (error) => error === onCreate && (error as { scheduleSaveHeld?: unknown }).scheduleSaveHeld === true);
+    assert.equal(attempts.callCount(), 10);
+    assert.deepEqual(fs.readFileSync(destination), committed);
+    assert.equal(store.read('SYN-SCHEDULE-2'), null);
+    assert.equal(store.read(jobId)?.revision, 1);
+  });
+}
+
+test('a non-sharing Schedule rename error is not marked scheduleSaveHeld', (t) => {
+  const { store, destination } = seededSchedule(t);
+  const error = Object.assign(new Error('rename failed for another reason'), { code: 'EIO' });
+  const attempts = renameAttempts(t, destination, () => { throw error; });
+  assert.throws(() => store.apply(jobId, edit, moveAnchor), (caught) => caught === error);
+  assert.equal((error as { scheduleSaveHeld?: unknown }).scheduleSaveHeld, undefined);
+  assert.equal(attempts.callCount(), 1);
+});
