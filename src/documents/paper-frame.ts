@@ -1,4 +1,6 @@
 import { formatMoney } from '../draws/model.ts';
+import { checkPaperSignatureText, checkPaperWrapWhitespace, helveticaAscii, measurePaperText, positionPaperText,
+  type PaperFallbackFont, type PaperTextMode, type PaperTextRun } from './paper-text.ts';
 import type { FixedTableRow, PaperBlock, PaperDescription, PaperLogo, PaperPageBlock, PaperSection, ParagraphPart, TableColumn, TableRow } from './paper.ts';
 
 type Face = 'plain' | 'bold' | 'italic' | 'script';
@@ -6,7 +8,8 @@ export const gray = { dark: 28, muted: 105, band: 235, mark: 239, light: 242, ru
 type Ink = keyof typeof gray;
 
 export type PaperCommand =
-  | { kind: 'text'; value: string; x: number; y: number; size: number; face: Face; ink: Ink; right?: boolean; center?: boolean; angle?: number }
+  | { kind: 'text'; value: string; x: number; y: number; size: number; face: Face; ink: Ink; right?: boolean; center?: boolean;
+      angle?: number; runs?: readonly PaperTextRun[] }
   | { kind: 'rule'; x: number; y: number; width: number; ink?: Ink; weight?: number }
   | { kind: 'fill' | 'box'; x: number; y: number; width: number; height: number; ink?: Ink }
   | { kind: 'logo'; x: number; y: number; width: number; height: number; logo: PaperLogo };
@@ -24,15 +27,8 @@ const widths = {
   bold: [28,33,47,55,55,89,72,24,33,33,39,58,28,33,28,33,55,55,55,55,55,55,55,55,55,55,33,33,58,58,58,61,97,72,72,72,72,66,61,78,72,28,55,72,61,83,72,78,66,78,72,66,61,72,66,94,66,66,61,33,28,33,58,55,33,55,61,55,61,55,33,61,61,28,28,55,28,89,61,61,61,61,39,55,33,61,55,78,55,55,50,39,28,39,58],
 };
 
-// The waiver positions adjacent plain and bold runs independently. Use full Helvetica
-// advances there so rounding over a line of prose does not consume an inter-word space.
-const waiverWidths = {
-  plain: [278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,278,278,584,584,584,556,1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,667,778,722,667,611,722,667,944,667,667,611,278,278,278,469,556,333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,556,556,333,500,278,556,500,722,500,500,500,334,260,334,584],
-  bold: [278,333,474,556,556,889,722,238,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,333,333,584,584,584,611,975,722,722,722,722,667,611,778,722,278,556,722,611,833,722,778,667,778,722,667,611,722,667,944,667,667,611,333,278,333,584,556,333,556,611,556,611,556,333,611,611,278,278,556,278,889,611,611,611,611,389,556,333,611,556,778,556,556,500,389,280,389,584],
-};
-
 function measureWaiver(value: string, size: number, face: Exclude<Face, 'script'>) {
-  const advances = waiverWidths[face === 'bold' ? 'bold' : 'plain'];
+  const advances = helveticaAscii[face === 'bold' ? 'bold' : 'plain'];
   let units = 0;
   for (const char of value) units += advances[char.normalize('NFD').charCodeAt(0) - 32] ?? 1000;
   return units * size / 1000;
@@ -61,15 +57,17 @@ function rule(x: number, y: number, width: number): Extract<PaperCommand, { kind
 
 type Run = { value: string; face: Exclude<Face, 'script'> } | { blank: number };
 type RunPosition = { run: Run; x: number };
+type MeasureText = (value: string, size: number, face: Exclude<Face, 'script'>) => number;
 
-function paragraphRuns(parts: readonly ParagraphPart[]): Run[] {
+function paragraphRuns(parts: readonly ParagraphPart[], measureRun: MeasureText): Run[] {
   return parts.flatMap((part): Run[] => {
     if (typeof part === 'string') return [{ value: part, face: 'plain' }];
+    if (measureRun === measurePaperText && part.value) checkPaperWrapWhitespace(part.value);
     return part.value?.trim() ? [{ value: part.value, face: 'bold' }] : [{ blank: part.blankWidth }];
   });
 }
 
-function wrap(runs: readonly Run[], maxWidth: number, size: number, measureRun: typeof measureWaiver = measure): RunPosition[][] {
+function wrap(runs: readonly Run[], maxWidth: number, size: number, measureRun: MeasureText = measure): RunPosition[][] {
   const lines: RunPosition[][] = [[]];
   let x = 0;
   let gap = 0;
@@ -99,6 +97,7 @@ function wrap(runs: readonly Run[], maxWidth: number, size: number, measureRun: 
       continue;
     }
     const { face } = run;
+    if (measureRun === measurePaperText) checkPaperWrapWhitespace(run.value);
     for (const token of run.value.split(/(\r?\n|[^\S\r\n]+)/).filter(Boolean)) {
       if (token.includes('\n')) {
         nextLine();
@@ -123,16 +122,17 @@ function wrap(runs: readonly Run[], maxWidth: number, size: number, measureRun: 
   return lines;
 }
 
-function wrappedText(value: string, available: number, size: number, face: Exclude<Face, 'script'> = 'plain') {
-  return wrap([{ value, face }], available, size).map((line) =>
+function wrappedText(value: string, available: number, size: number, face: Exclude<Face, 'script'> = 'plain', measureRun: MeasureText = measure) {
+  return wrap([{ value, face }], available, size, measureRun).map((line) =>
     line.map(({ run }) => 'value' in run ? run.value : '').join(''));
 }
 
-function fit(value: string, width: number, size: number, face: Face) {
-  return Math.min(size, width * size / (measure(value, size, face) || 1));
+function fit(value: string, width: number, size: number, face: Face, measureRun: MeasureText = measure) {
+  const renderedWidth = face === 'script' ? measure(value, size, face) : measureRun(value, size, face);
+  return Math.min(size, width * size / (renderedWidth || 1));
 }
 
-function makeLetterhead(paper: PaperDescription, width: number) {
+function makeLetterhead(paper: PaperDescription, width: number, measureRun: MeasureText) {
   const right = width - margin;
   const leftWidth = (width - margin * 2) * 0.57;
   const rightWidth = right - margin - leftWidth - 18;
@@ -144,7 +144,7 @@ function makeLetterhead(paper: PaperDescription, width: number) {
     commands.push({ kind: 'logo', logo, x: margin, y: leftY, width: logo.width * scale, height: logo.height * scale });
     leftY += logo.height * scale + 3;
   } else if (name) {
-    for (const line of wrappedText(name, leftWidth, 16, 'bold')) {
+    for (const line of wrappedText(name, leftWidth, 16, 'bold', measureRun)) {
       leftY += 18;
       commands.push(text(line, margin, leftY, 16, 'bold'));
     }
@@ -152,7 +152,7 @@ function makeLetterhead(paper: PaperDescription, width: number) {
   }
 
   if (address) {
-    for (const line of wrappedText(address, leftWidth, 9)) {
+    for (const line of wrappedText(address, leftWidth, 9, 'plain', measureRun)) {
       leftY += 12;
       commands.push(text(line, margin, leftY, 9));
     }
@@ -160,16 +160,16 @@ function makeLetterhead(paper: PaperDescription, width: number) {
   const contact = [phone, email, website].filter(Boolean).join('  ·  ');
   if (contact) {
     leftY += 12;
-    commands.push(text(contact, margin, leftY, fit(contact, leftWidth, 9, 'plain'), 'plain', 'muted'));
+    commands.push(text(contact, margin, leftY, fit(contact, leftWidth, 9, 'plain', measureRun), 'plain', 'muted'));
   }
 
   let rightY = margin;
-  for (const line of wrappedText(paper.title, rightWidth, 16, 'bold')) {
+  for (const line of wrappedText(paper.title, rightWidth, 16, 'bold', measureRun)) {
     rightY += 18;
     commands.push(text(line, right, rightY, 16, 'bold', 'dark', true));
   }
   if (paper.subject) {
-    for (const line of wrappedText(paper.subject, rightWidth, 9)) {
+    for (const line of wrappedText(paper.subject, rightWidth, 9, 'plain', measureRun)) {
       rightY += 12;
       commands.push(text(line, right, rightY, 9, 'plain', 'muted', true));
     }
@@ -189,7 +189,7 @@ function cellValue(column: TableColumn, cell: string | number | null | undefined
   return cell == null ? '' : String(cell);
 }
 
-function tableRows(columns: readonly TableColumn[], rows: readonly TableRow[], width: number) {
+function tableRows(columns: readonly TableColumn[], rows: readonly TableRow[], width: number, measureRun: MeasureText) {
   const weight = columns.reduce((total, column) => total + column.weight, 0);
   if (!weight || columns.some((column) => column.weight <= 0)) throw new Error('Paper tables need positive column weights.');
   const columnWidths = columns.map((column) => width * column.weight / weight);
@@ -197,7 +197,7 @@ function tableRows(columns: readonly TableColumn[], rows: readonly TableRow[], w
   function row(values: readonly string[], band = false, header = false) {
     const face = band || header ? 'bold' : 'plain';
     const sizes = band ? [width] : columnWidths;
-    const lines = values.map((value, index) => wrappedText(value, sizes[index]! - padding * 2, bodySize, face));
+    const lines = values.map((value, index) => wrappedText(value, sizes[index]! - padding * 2, bodySize, face, measureRun));
     const height = Math.max(1, ...lines.map((each) => each.length)) * lineHeight + padding;
     return { height, draw(y: number): PaperCommand[] {
       const commands: PaperCommand[] = [];
@@ -224,16 +224,21 @@ function tableRows(columns: readonly TableColumn[], rows: readonly TableRow[], w
   };
 }
 
-function signature(block: Extract<PaperBlock, { kind: 'signature' }>, y: number): PaperCommand[] {
+function signature(block: Extract<PaperBlock, { kind: 'signature' }>, y: number, measureRun: MeasureText): PaperCommand[] {
   const width = 225;
   const signer = block.line === 'other' ? undefined : block.signer;
+  if (measureRun === measurePaperText && signer) {
+    checkPaperSignatureText(signer.signerName);
+    checkPaperWrapWhitespace(signer.signerTitle);
+    measurePaperText(signer.signerTitle.trim(), 9, 'plain');
+  }
   const name = signer?.signerName.trim();
   const printed = name ? [name, signer?.signerTitle.trim()].filter(Boolean).join(' · ') : '';
   return [
     ...(name ? [text(name, margin + 4, y + 28, fit(name, width - 8, 26, 'script'), 'script')] : []),
     rule(margin, y + 35, width),
-    ...(printed ? [text(printed, margin, y + 48, fit(printed, width, 9, 'plain'))] : []),
-    text(block.role, margin, y + (printed ? 60 : 48), fit(block.role, width, 9, 'plain'), 'plain', 'muted'),
+    ...(printed ? [text(printed, margin, y + 48, fit(printed, width, 9, 'plain', measureRun))] : []),
+    text(block.role, margin, y + (printed ? 60 : 48), fit(block.role, width, 9, 'plain', measureRun), 'plain', 'muted'),
   ];
 }
 
@@ -585,12 +590,16 @@ function frameSections(paper: PaperDescription, width: number, height: number) {
 }
 
 /** Lay out the fixed pages once. The visual preview and the writer consume the same positioned words and rules. */
-export function framePaper(paper: PaperDescription) {
+export function framePaper(paper: PaperDescription, textMode?: PaperTextMode) {
   const wide = paper.page.direction === 'wide';
   const [width, height] = wide ? [792, 612] : [612, 792];
-  if (paper.sections) return { width, height, pages: frameSections(paper, width, height) };
+  if (paper.sections) {
+    if (textMode) throw new Error('Local fallback is available for block papers only.');
+    return { width, height, pages: frameSections(paper, width, height) };
+  }
+  const measureRun = textMode ? measurePaperText : measure;
   const contentWidth = width - margin * 2;
-  const header = makeLetterhead(paper, width);
+  const header = makeLetterhead(paper, width, measureRun);
   const start = header.bottom + 16;
   const footer = height - margin - 15;
   const end = footer - 10;
@@ -618,7 +627,7 @@ export function framePaper(paper: PaperDescription) {
   const items = paper.blocks.map((block) => {
     switch (block.kind) {
       case 'table': {
-        const table = tableRows(block.columns, block.rows, contentWidth);
+        const table = tableRows(block.columns, block.rows, contentWidth, measureRun);
         return { height: table.header.height + (table.rows[0]?.height ?? 0), draw() {
           for (const [index, row] of table.rows.entries()) {
             if (index === 0 || y + row.height > end) {
@@ -632,7 +641,7 @@ export function framePaper(paper: PaperDescription) {
         } };
       }
       case 'heading': {
-        const lines = wrappedText(block.text, contentWidth, 13, 'bold');
+        const lines = wrappedText(block.text, contentWidth, 13, 'bold', measureRun);
         return { heading: true, height: lines.length * 16, draw() {
           for (const line of lines) {
             page.push(text(line, margin, y + 12, 13, 'bold'));
@@ -642,13 +651,13 @@ export function framePaper(paper: PaperDescription) {
       }
       case 'signature':
         return { height: 64, draw() {
-          page.push(...signature(block, y));
+          page.push(...signature(block, y, measureRun));
           y += 64;
         } };
       case 'paragraph':
       case 'box': {
         const inset = block.kind === 'box' ? padding : 0;
-        const lines = wrap(paragraphRuns(block.parts), contentWidth - inset * 2, bodySize);
+        const lines = wrap(paragraphRuns(block.parts, measureRun), contentWidth - inset * 2, bodySize, measureRun);
         const height = lines.length * lineHeight + inset * 2;
         return { height: inset ? height : lineHeight, draw() {
           if (inset) page.push({ kind: 'box', x: margin, y, width: contentWidth, height });
@@ -686,9 +695,29 @@ export function framePaper(paper: PaperDescription) {
     const left = [paper.shortName, paper.number].filter(Boolean).join(' · ');
     commands.push(
       rule(margin, footer, contentWidth),
-      text(left, margin, footer + 12, fit(left, contentWidth - 90, 9, 'plain'), 'plain', 'muted'),
+      text(left, margin, footer + 12, fit(left, contentWidth - 90, 9, 'plain', measureRun), 'plain', 'muted'),
       text(`Page ${index + 1} of ${pages.length}`, width - margin, footer + 12, 9, 'plain', 'muted', true),
     );
   }
+  if (textMode) {
+    for (const commands of pages) {
+      for (const command of commands) {
+        if (command.kind !== 'text' || command.face === 'script' || command.runs) continue;
+        const runs = positionPaperText({ ...command, face: command.face });
+        if (runs) command.runs = runs;
+      }
+    }
+  }
   return { width, height, pages };
+}
+
+export function paperFallbackFaces(pages: readonly (readonly PaperCommand[])[]) {
+  const fonts = new Set<PaperFallbackFont>();
+  for (const commands of pages) {
+    for (const command of commands) {
+      if (command.kind !== 'text' || !command.runs) continue;
+      for (const run of command.runs) if (run.font) fonts.add(run.font);
+    }
+  }
+  return [...fonts];
 }

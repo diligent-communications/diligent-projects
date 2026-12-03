@@ -1,4 +1,7 @@
-import { framePaper, gray, type PaperCommand } from './paper-frame.ts';
+import { useEffect, useState, type ReactNode } from 'react';
+import { loadPreviewFallbackFont } from './browser-paper-font.ts';
+import { framePaper, gray, paperFallbackFaces, type PaperCommand } from './paper-frame.ts';
+import { paperFallbackFonts, type PaperFallbackFont, type PaperTextMode } from './paper-text.ts';
 import type { PaperDescription } from './paper.ts';
 
 const color = (shade: number) => `rgb(${shade}, ${shade}, ${shade})`;
@@ -7,12 +10,16 @@ function PaperElement({ command, logoUrl }: { command: PaperCommand; logoUrl: st
   const { x, y } = command;
   switch (command.kind) {
     case 'text': return (
-      <text x={x} y={y} fontSize={command.size} textAnchor={command.right ? 'end' : command.center ? 'middle' : 'start'}
+      <text x={x} y={y} fontSize={command.size}
+        textAnchor={command.runs ? 'start' : command.right ? 'end' : command.center ? 'middle' : 'start'}
         className={command.face === 'script' ? 'paper-script' : undefined}
         fontWeight={command.face === 'bold' ? 700 : 400} fontStyle={command.face === 'italic' ? 'italic' : undefined} fill={color(gray[command.ink])}
         transform={command.angle ? `rotate(${-command.angle} ${x} ${y})` : undefined}
         aria-hidden={command.ink === 'mark' ? true : undefined}>
-        {command.value}
+        {command.runs ? command.runs.map((run) =>
+          <tspan key={run.x} x={run.x} xmlSpace="preserve" textLength={run.width} lengthAdjust="spacingAndGlyphs"
+            fontFamily={run.font ? paperFallbackFonts[run.font].family : undefined}
+            fontStyle={run.font ? 'normal' : undefined}>{run.value}</tspan>) : command.value}
       </text>
     );
     case 'rule': return <line x1={x} y1={y} x2={x + command.width} y2={y} stroke={color(gray[command.ink ?? 'dark'])} strokeWidth={command.weight ?? 0.5} />;
@@ -25,9 +32,24 @@ function PaperElement({ command, logoUrl }: { command: PaperCommand; logoUrl: st
   }
 }
 
-export function PaperPreview({ paper, logoUrl }: { paper: PaperDescription; logoUrl: string | null }) {
-  const { width, height, pages } = framePaper(paper);
-  return (
+function FallbackPreview({ faces, children }: { faces: PaperFallbackFont[]; children: ReactNode }) {
+  const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading');
+  useEffect(() => {
+    let active = true;
+    void Promise.all(faces.map(loadPreviewFallbackFont)).then(
+      () => { if (active) setState('ready'); },
+      () => { if (active) setState('failed'); },
+    );
+    return () => { active = false; };
+  }, [faces]);
+  if (state === 'loading') return <p role="status">Loading paper typefaces…</p>;
+  if (state === 'failed') return <p role="alert">The paper typefaces could not be loaded.</p>;
+  return children;
+}
+
+export function PaperPreview({ paper, logoUrl, textMode }: { paper: PaperDescription; logoUrl: string | null; textMode?: PaperTextMode }) {
+  const { width, height, pages } = framePaper(paper, textMode);
+  const content = (
     <div className="paper-preview">
       {pages.map((commands, index) => (
         <svg key={index} viewBox={`0 0 ${width} ${height}`} role="group"
@@ -38,4 +60,7 @@ export function PaperPreview({ paper, logoUrl }: { paper: PaperDescription; logo
       ))}
     </div>
   );
+  if (!textMode) return content;
+  const faces = paperFallbackFaces(pages).sort();
+  return faces.length ? <FallbackPreview key={faces.join(',')} faces={faces}>{content}</FallbackPreview> : content;
 }
