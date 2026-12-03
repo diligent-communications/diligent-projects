@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import test, { type TestContext } from 'node:test';
+import { syntheticContractBusiness, syntheticContractWording } from '../checks/contract-paper-fixture.ts';
 import { faceDigest } from '../src/billing/engine.ts';
 import type { InvoiceFace } from '../src/billing/model.ts';
 import type { DrawPacketSnapshot } from '../src/draws/model.ts';
@@ -898,4 +899,148 @@ test('draw invoice composite backup archives intermediate, staged issue and void
   drawsDb.jobs[jobId].book.draws.push(oldPending);
   writeFileSync(drawsPath, JSON.stringify(drawsDb) + '\n');
   assert.equal((await api.post('backup.export')).status, 200);
+});
+
+test('backup preserves kept contract PDF + preview, restores without the renderer, and refuses corrupted or mismatched contract custody', async (t) => {
+  const { root, original, restored } = housing(t);
+  const api = await start(t, original);
+  ok(api.call('billing.update_settings', { baseRevision: 1, requestId: 'biz-contract', business: syntheticContractBusiness }));
+  ok(api.call('documents.load_wording', {
+    baseRevision: 1,
+    requestId: 'wording-contract',
+    pack: {
+      schema: 'wording-pack/v1',
+      source: 'Synthetic legal pack',
+      sample: false,
+      papers: {
+        'contract.terms': { body: syntheticContractWording.terms.body },
+        'contract.defect_notice': {
+          title: syntheticContractWording.defectNotice.title,
+          citation: syntheticContractWording.defectNotice.citation,
+          body: syntheticContractWording.defectNotice.body,
+        },
+        'contract.customer_notice': {
+          title: syntheticContractWording.customerNotice.title,
+          citation: syntheticContractWording.customerNotice.citation,
+          body: syntheticContractWording.customerNotice.body,
+          note: syntheticContractWording.customerNotice.note,
+        },
+      },
+    },
+  }));
+  ok(api.call('job.create', { jobId, customerName: 'Synthetic Contract Owner', siteLabel: '100 Backup Cedar Ln' }));
+  let rev = ok<{ revision: number }>(api.call('estimate.start', { jobId, baseRevision: 1, requestId: 'est-start' })).revision;
+  rev = ok<{ revision: number }>(api.call('estimate.set_tax_rate', { jobId, baseRevision: rev, requestId: 'est-tax', taxRateBps: 825 })).revision;
+  const est = ok<{ rows: Array<{ kind: string; lineId?: string }> }>(api.call('estimate.read', { jobId }));
+  for (const [i, row] of est.rows.filter((r): r is { kind: 'line'; lineId: string } => r.kind === 'line' && typeof r.lineId === 'string').entries()) {
+    rev = ok<{ revision: number }>(api.call('estimate.set_quantity', { jobId, baseRevision: rev, requestId: `q-${i}`, lineId: row.lineId, quantity: 1 })).revision;
+  }
+  ok(api.call('estimate.accept', { jobId, requestId: 'accept-contract', pricing: 'fixed_price', contingencyCents: 0 }));
+  const lock = ok<{ acceptedRevision: number; packet: { digest: string } }>(api.call('estimate.lock_status', { jobId }));
+  const bookRev = ok<{ revision: number }>(api.call('draws.get_book', { jobId })).revision;
+
+  const keptWrite = ok<{
+    data: { paper: { sha256: string; previewSha256: string }; proposalSha256: string; projectName: string };
+  }>(api.call('contract.keep_paper', {
+    jobId,
+    baseRevision: bookRev,
+    requestId: 'keep-contract-1',
+    estimateRevision: lock.acceptedRevision,
+    packetDigest: lock.packet.digest,
+    projectName: 'Backup Cedar Addition',
+  }));
+  const contractSha = keptWrite.data.paper.sha256;
+  const proposalSha = keptWrite.data.proposalSha256;
+  assert.notEqual(contractSha, proposalSha);
+
+  const before = files(original);
+  const manifest = ok<BackupManifest>((await api.post('backup.export')).answer);
+  for (const sha of [proposalSha, contractSha]) {
+    assert.ok(manifest.entries.some((entry) => entry.path === `paper/${sha}/file.pdf` && entry.sha256 === sha));
+    assert.ok(manifest.entries.some((entry) => entry.path === `paper/${sha}/file.json`));
+  }
+
+  // Restore ZIP into a fresh directory and block .ttf font reads to prove kept reads never re-render.
+  const zipRes = await fetch(api.url + '/api/backup');
+  assert.equal(zipRes.status, 200);
+  assert.deepEqual({ ...extract(Buffer.from(await zipRes.arrayBuffer()), root, restored), madeAt: manifest.madeAt }, manifest);
+  const realReadFileSync = fs.readFileSync;
+  const blockFonts = t.mock.method(fs, 'readFileSync', (...args: Parameters<typeof realReadFileSync>) => {
+    if (String(args[0]).endsWith('.ttf')) throw new Error('Renderer font loading blocked in contract restore proof');
+    return realReadFileSync(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const recovery = await start(t, restored);
+    const origPdf = await api.post('paper.contract', { jobId });
+    const restoredPdf = await recovery.post('paper.contract', { jobId });
+    assert.equal(restoredPdf.status, 200);
+    assert.deepEqual(restoredPdf.answer, origPdf.answer);
+    const origPreview = await api.post('paper.contract', { jobId, preview: true });
+    const restoredPreview = await recovery.post('paper.contract', { jobId, preview: true });
+    assert.equal(restoredPreview.status, 200);
+    assert.deepEqual(restoredPreview.answer, origPreview.answer);
+  } finally {
+    blockFonts.mock.restore();
+    syncBuiltinESMExports();
+  }
+
+  // Every custody damage case refuses backup.export (503) without mutating disk.
+  const damageCases: Array<[string, () => void]> = [
+    ['missing kept contract PDF', () => rmSync(join(original, 'paper', contractSha, 'file.pdf'))],
+    ['1-bit corrupted contract PDF', () => {
+      const p = join(original, 'paper', contractSha, 'file.pdf');
+      const b = readFileSync(p);
+      b[b.length - 2] ^= 1;
+      writeFileSync(p, b);
+    }],
+    ['tampered contract preview JSON', () => {
+      const p = join(original, 'paper', contractSha, 'file.json');
+      const m = JSON.parse(readFileSync(p, 'utf8'));
+      m.preview.subject = 'Tampered Subject';
+      writeFileSync(p, JSON.stringify(m) + '\n');
+    }],
+    ['wrong layout identity (plain contract-packet instead of contract-composed)', () => {
+      const p = join(original, 'paper', contractSha, 'file.json');
+      const m = JSON.parse(readFileSync(p, 'utf8'));
+      m.layout = { name: 'contract-packet', version: 1 };
+      writeFileSync(p, JSON.stringify(m) + '\n');
+    }],
+    ['contractPaper pointing to proposal PDF instead of contract-composed PDF', () => {
+      const p = join(original, 'draws.json');
+      const db = JSON.parse(readFileSync(p, 'utf8'));
+      db.jobs[jobId].book.acceptedPackets[0].contractPaper = db.jobs[jobId].book.acceptedPackets[0].proposalPaper;
+      writeFileSync(p, JSON.stringify(db) + '\n');
+    }],
+    ['contractProposalPaper mismatching accepted proposalPaper', () => {
+      const p = join(original, 'draws.json');
+      const db = JSON.parse(readFileSync(p, 'utf8'));
+      db.jobs[jobId].book.acceptedPackets[0].contractProposalPaper.sha256 = 'f'.repeat(64);
+      writeFileSync(p, JSON.stringify(db) + '\n');
+    }],
+    ['contractLayout present without contractPaper reference', () => {
+      const p = join(original, 'draws.json');
+      const db = JSON.parse(readFileSync(p, 'utf8'));
+      delete db.jobs[jobId].book.acceptedPackets[0].contractPaper;
+      writeFileSync(p, JSON.stringify(db) + '\n');
+    }],
+  ];
+
+  for (const [label, mutate] of damageCases) {
+    mutate();
+    const damagedDisk = files(original);
+    const refused = await api.post('backup.export');
+    assert.equal(refused.status, 503, label);
+    assert.ok(!refused.answer.ok, label);
+    assert.equal(refused.answer.error.code, 'backup_incomplete_invoice_paper', label);
+    assert.equal(refused.answer.error.details?.paper, 'contract', label);
+    assert.deepEqual(files(original), damagedDisk, `refused backup must not mutate disk (${label})`);
+
+    rmSync(original, { recursive: true });
+    for (const [rel, bytes] of before) {
+      mkdirSync(join(original, rel, '..'), { recursive: true });
+      writeFileSync(join(original, rel), bytes);
+    }
+    assert.equal((await api.post('backup.export')).status, 200, `clean restore after ${label}`);
+  }
 });

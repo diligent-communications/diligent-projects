@@ -225,6 +225,27 @@ export type ContractSigning = {
   void: { voidedAt: string; actor: Actor; requestId: string; reason: string } | null;
 };
 
+export type AcceptedEstimatePacket = {
+  estimateRevision: number;
+  acceptedAt: string;
+  packet: Omit<import('../jobs/packet.ts').Packet, 'contract'> & {
+    digest: string;
+    contract: Omit<NonNullable<import('../jobs/packet.ts').Packet['contract']>, 'terms'> & {
+      terms: { pricing: DrawPricing; costPlusLines: { lineId: string; label: string; markupBps: number | null }[]; contingencyCents: number | null };
+    };
+  };
+  /** Kept Condensed proposal PDF reference saved outside packet.digest. */
+  proposalPaper?: KeptDrawPaper;
+  proposalPaperStaged?: true;
+  proposalLayout?: 1;
+  /** Kept composed contract PDF reference saved outside packet.digest on first keep. */
+  contractPaper?: KeptDrawPaper;
+  contractLayout?: 1;
+  contractProposalPaper?: KeptDrawPaper;
+  contractProjectName?: string;
+  contractKeptAt?: string;
+};
+
 export type DrawBook = {
   jobId: string;
   /** The accepted estimate supplied its tax-inclusive line totals. Absent on earlier books. */
@@ -244,16 +265,7 @@ export type DrawBook = {
   /** Books written before the change-order register can omit it. */
   changeOrders?: ChangeOrder[];
   estimateHistory?: EstimateLockEvent[];
-  acceptedPackets?: {
-    estimateRevision: number;
-    acceptedAt: string;
-    packet: Omit<import('../jobs/packet.ts').Packet, 'contract'> & {
-      digest: string;
-      contract: Omit<NonNullable<import('../jobs/packet.ts').Packet['contract']>, 'terms'> & {
-        terms: { pricing: DrawPricing; costPlusLines: { lineId: string; label: string; markupBps: number | null }[]; contingencyCents: number | null };
-      };
-    };
-  }[];
+  acceptedPackets?: AcceptedEstimatePacket[];
   contract?: { signings: ContractSigning[] };
 };
 

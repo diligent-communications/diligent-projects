@@ -4,6 +4,17 @@ import { createRequire } from 'node:module';
 import type { jsPDF } from 'jspdf';
 import { invoiceTotals, verifyFace } from '../src/billing/engine.ts';
 import { billingIdPattern, businessLetterhead, type InvoiceFace, type InvoiceLayoutVersion } from '../src/billing/model.ts';
+import {
+  composeContractPacket,
+  ContractCompositionError,
+  contractPacketFileName,
+  contractPacketIdentity,
+  contractPacketLayout,
+  contractPacketTextMode,
+  renderContractPacket,
+  type ContractPacketDocument,
+} from '../src/documents/contract-packet.ts';
+import type { ContractPaperReadiness, ContractPaperWording } from '../src/documents/contract-paper.ts';
 import { drawInvoicePaper, drawInvoicePaperFileName, drawInvoicePaperIdentity, drawInvoiceTextMode } from '../src/documents/draw-invoice-paper.ts';
 import { drawPaper, drawPaperFileName, drawPaperIdentity } from '../src/documents/draw-paper.ts';
 import { invoicePaper, invoicePaperFileName, invoicePaperIdentity, invoiceTextMode } from '../src/documents/invoice-paper.ts';
@@ -18,15 +29,17 @@ import {
 } from '../src/documents/proposal-paper.ts';
 import type { DrawPaperFile, KeptDrawPaper, PaperDescription, PaperFile, PaperIdentity } from '../src/documents/paper.ts';
 import { paperFallbackFonts, UnsupportedPaperText, type PaperFallbackFont, type PaperTextMode } from '../src/documents/paper-text.ts';
-import { messageForCode } from '../src/draws/model.ts';
+import { messageForCode, type AcceptedEstimatePacket } from '../src/draws/model.ts';
 import { buildDraftPacketPreview } from '../src/draws/packet.ts';
 import { readBusinessLogo } from './billing-logo.ts';
 import { billingStoreFor, type BillingStore, type StoredInvoice } from './billing-store.ts';
-import { idPattern, jobIdField, OperationFailure, type Workflow } from './catalog.ts';
+import { idPattern, jobIdField, OperationFailure, readJobOrThrow, type Workflow } from './catalog.ts';
+import { readAcceptedEstimatePacket } from './draws-operations.ts';
 import { drawsStoreFor, ownValue, type DrawsStore } from './draws-store.ts';
+import { estimateLockState } from './estimate-lock.ts';
 import { resolvePreviewRead } from './estimate-operations.ts';
 import type { JobStore } from './job-store.ts';
-import { paperStore, previewDigest } from './paper-store.ts';
+import { paperStore, previewDigest, type ContractPaperBinding } from './paper-store.ts';
 import { isSharingError } from './rename-store-file.ts';
 
 const load = createRequire(import.meta.url);
@@ -359,6 +372,196 @@ export function finishJobProposalPapers(draws: DrawsStore, jobId: string) {
   }
 }
 
+function unsupportedContractText(error: unknown) {
+  if (error instanceof UnsupportedPaperText) {
+    const hex = error.codePoint.toString(16).toUpperCase().padStart(4, '0');
+    throw new OperationFailure(
+      'contract_text_unsupported',
+      `The contract PDF cannot print Unicode U+${hex}. The source text is still saved.`,
+      { ...(error.field ? { field: error.field } : {}), codePoint: error.codePoint, unicode: `U+${hex}` },
+    );
+  }
+}
+
+function renderContractFile(paper: ContractPacketDocument, fileName: string): PaperFile {
+  try {
+    const engine = load('jspdf') as { jsPDF: typeof jsPDF };
+    font ??= readFileSync(new URL('../src/documents/fonts/AlexBrush-Regular.ttf', import.meta.url));
+    const textMode = contractPacketTextMode(paper);
+    const bytes = Buffer.from(
+      renderContractPacket(engine.jsPDF, paper, contractPacketIdentity(paper), font, { textMode, readFallbackFont }),
+    );
+    return {
+      fileName,
+      mediaType: 'application/pdf',
+      byteLength: bytes.length,
+      sha256: createHash('sha256').update(bytes).digest('hex'),
+      bytesBase64: bytes.toString('base64'),
+      layout: paper.layout,
+    };
+  } catch (error) {
+    unsupportedContractText(error);
+    if (error instanceof ContractCompositionError) {
+      throw new OperationFailure(error.code, error.message, error.details);
+    }
+    throw new OperationFailure('paper_render_failed', error instanceof Error ? error.message : 'The PDF could not be made.');
+  }
+}
+
+export type ContractComposeOptions = {
+  projectName?: string;
+  additionalOwnerName?: string;
+  includeAdditionalOwner?: boolean;
+  requireCustomerReady: boolean;
+};
+
+function loadedContractWording(store: JobStore, now: string): ContractPaperWording {
+  const papers = billingStoreFor(store).wording.read(now).papers;
+  const terms = papers['contract.terms'];
+  const defect = papers['contract.defect_notice'];
+  const customer = papers['contract.customer_notice'];
+  return {
+    terms: terms ? { body: terms.slots.body, sample: terms.sample } : null,
+    defectNotice: defect
+      ? {
+          body: defect.slots.body,
+          ...(defect.slots.title !== undefined ? { title: defect.slots.title } : {}),
+          ...(defect.slots.citation !== undefined ? { citation: defect.slots.citation } : {}),
+          sample: defect.sample,
+        }
+      : null,
+    customerNotice: customer
+      ? {
+          body: customer.slots.body,
+          ...(customer.slots.title !== undefined ? { title: customer.slots.title } : {}),
+          ...(customer.slots.citation !== undefined ? { citation: customer.slots.citation } : {}),
+          ...(customer.slots.note !== undefined ? { note: customer.slots.note } : {}),
+          sample: customer.sample,
+        }
+      : null,
+  };
+}
+
+/** Compose a contract packet from one verified frozen acceptance and its verified kept proposal preview. */
+export function composeAcceptedContract(
+  store: JobStore,
+  jobId: string,
+  entry: AcceptedEstimatePacket,
+  now: string,
+  options: ContractComposeOptions,
+): { composed: ContractPacketDocument; proposalPaper: KeptDrawPaper } {
+  if (!entry.proposalPaper && !entry.proposalLayout) {
+    throw new OperationFailure(
+      'proposal_missing',
+      'This accepted estimate has no kept proposal PDF to compose into a contract.',
+      { jobId, revision: entry.estimateRevision },
+    );
+  }
+  if (!entry.proposalPaper) {
+    throw new OperationFailure('paper_file_damaged', 'The kept proposal PDF reference is missing.', {
+      jobId,
+      revision: entry.estimateRevision,
+    });
+  }
+  const files = paperStore(store.directory);
+  files.read(entry.proposalPaper.sha256);
+  const proposalPreview = files.readProposalPreview(entry.proposalPaper);
+  const { business, logo } = paperProfile(store);
+  const wording = loadedContractWording(store, now);
+  try {
+    const composed = composeContractPacket({
+      accepted: {
+        estimateRevision: entry.estimateRevision,
+        acceptedAt: entry.acceptedAt,
+        packet: entry.packet,
+      },
+      proposal: proposalPreview,
+      proposalPaper: entry.proposalPaper,
+      business,
+      // Preserve the proposal's frozen logo untouched when one was frozen at acceptance.
+      ...(proposalPreview.letterhead.logo ? {} : logo ? { logo } : {}),
+      ...(options.projectName !== undefined ? { projectName: options.projectName } : {}),
+      ...(options.additionalOwnerName !== undefined ? { additionalOwnerName: options.additionalOwnerName } : {}),
+      ...(options.includeAdditionalOwner !== undefined ? { includeAdditionalOwner: options.includeAdditionalOwner } : {}),
+      wording,
+      requireCustomerReady: options.requireCustomerReady,
+    });
+    return { composed, proposalPaper: entry.proposalPaper };
+  } catch (error) {
+    if (error instanceof ContractCompositionError) {
+      throw new OperationFailure(error.code, error.message, error.details);
+    }
+    throw error;
+  }
+}
+
+export type KeptContractReceipt = {
+  reference: KeptDrawPaper;
+  proposalPaper: KeptDrawPaper;
+  projectName: string;
+  fileName: string;
+  byteLength: number;
+  layout: typeof contractPacketLayout;
+};
+
+/**
+ * Compose, render, canonically publish, and read-back verify the kept contract PDF + preview pair
+ * before `draws.json` commits its reference. Refuses missing/sample setup or unsupported text before writing.
+ */
+export function keepContractPaper(
+  store: JobStore,
+  jobId: string,
+  entry: AcceptedEstimatePacket,
+  now: string,
+  options: Omit<ContractComposeOptions, 'requireCustomerReady'>,
+): KeptContractReceipt {
+  const { composed, proposalPaper } = composeAcceptedContract(store, jobId, entry, now, {
+    ...options,
+    requireCustomerReady: true,
+  });
+  const fileName = contractPacketFileName(jobId, false);
+  const rendered = renderContractFile(composed, fileName);
+  const reference: KeptDrawPaper = { sha256: rendered.sha256, previewSha256: previewDigest(composed) };
+  const binding: ContractPaperBinding = {
+    jobId,
+    estimateRevision: entry.estimateRevision,
+    packetDigest: entry.packet.digest,
+    proposalPaper,
+  };
+  try {
+    const files = paperStore(store.directory);
+    files.keep(
+      Buffer.from(rendered.bytesBase64, 'base64'),
+      { fileName, layout: rendered.layout, madeAt: now, preview: composed },
+      false,
+    );
+    const verified = files.read(reference.sha256);
+    if (verified.layout.name !== contractPacketLayout.name || verified.layout.version !== contractPacketLayout.version) {
+      throw new OperationFailure('paper_file_damaged', `Kept contract ${reference.sha256} has an unexpected layout.`, {
+        sha256: reference.sha256,
+      });
+    }
+    files.readContractPreview(reference, binding);
+  } catch (error) {
+    const reason = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
+      ? error.code
+      : 'paper_write_failed';
+    throw new OperationFailure(
+      'paper_not_saved',
+      'The kept contract PDF could not be saved and verified. Nothing was kept.',
+      { reason },
+    );
+  }
+  return {
+    reference,
+    proposalPaper,
+    projectName: composed.subject,
+    fileName: rendered.fileName,
+    byteLength: rendered.byteLength,
+    layout: contractPacketLayout,
+  };
+}
+
 /** Promote all pending staged accepted proposal PDFs across every Draw book on startup. */
 export function catchUpProposalPapers(
   draws: DrawsStore,
@@ -382,9 +585,12 @@ export const paperWorkflow: Workflow = {
   name: 'paper',
   refusals: {
     paper_file_damaged: 500, logo_digest_mismatch: 500, paper_render_failed: 500, paper_not_saved: 503, invoice_face_mismatch: 503,
-    paper_not_kept: 404, unknown_draw: 404, unknown_invoice: 404, estimate_not_accepted: 409, estimate_tax_inclusive_required: 422,
-    invoice_text_unsupported: 422, proposal_text_unsupported: 422, details_required: 409, estimate_not_started: 409,
-    accepted_revision_unavailable: 409,
+    paper_not_kept: 404, unknown_draw: 404, unknown_invoice: 404, estimate_not_accepted: 409, estimate_unlocked: 409,
+    estimate_tax_inclusive_required: 422, invoice_text_unsupported: 422, proposal_text_unsupported: 422, contract_text_unsupported: 422,
+    packet_digest_mismatch: 422, legacy_packet_unsupported: 422, mixed_pricing_unsupported: 422, cost_plus_allowances_unsupported: 422,
+    cost_plus_fee_missing: 422, cost_plus_fee_ambiguous: 422, cost_plus_lines_mismatch: 422, allowance_mismatch: 422,
+    proposal_damaged: 422, proposal_mismatch: 422, logo_conflict: 422, wording_invalid: 422, acceptance_invalid: 422,
+    composed_document_invalid: 422, details_required: 409, estimate_not_started: 409, accepted_revision_unavailable: 409,
   },
   operations: [{
     name: 'paper.letterhead', tool: 'paper_letterhead', title: 'Make a letterhead check PDF',
@@ -453,6 +659,164 @@ export const paperWorkflow: Workflow = {
             currentAcceptance: resolved.currentAcceptance,
           }
         : file;
+    },
+  }, {
+    name: 'paper.contract', tool: 'paper_contract', title: 'Read a contract PDF',
+    description: 'Return the verified kept contract PDF (contract-composed v1) for an accepted estimate revision, or with preview: true render a non-persisted draft preview identifying missing or sample setup for the current locked acceptance before first keep. Unkept acceptances return paper_not_kept unless preview: true is requested for the current locked acceptance; damaged or mismatched kept files return paper_file_damaged without rebuilding.',
+    access: 'read', revisioned: false, idempotent: true, destructive: false,
+    subject: 'job', app: 'Preview → Contract → Download PDF (screen planned)', appRoutes: [],
+    input: {
+      properties: {
+        jobId: jobIdField,
+        revision: { type: 'integer', minimum: 1, description: 'Accepted estimate revision to read. Defaults to the current locked acceptance while locked; pass an earlier accepted revision to read a historical kept contract.' },
+        preview: { type: 'boolean', description: 'Include the composed contract layout source, readiness, and custody metadata. For an unkept current locked acceptance, renders a non-persisted draft preview identifying missing or sample setup.' },
+        projectName: { type: 'string', maxLength: 200, description: 'Optional project name for an unkept draft preview only. Ignored once the contract is kept.' },
+        additionalOwnerName: { type: 'string', maxLength: 200, description: 'Optional additional owner name for an unkept draft preview only. Ignored once the contract is kept.' },
+        includeAdditionalOwner: { type: 'boolean', description: 'Whether to include the optional additional owner line on an unkept draft preview only. Ignored once the contract is kept.' },
+      },
+      required: ['jobId'], additionalProperties: false,
+    },
+    run(context, input): PaperFile & {
+      preview?: ContractPacketDocument;
+      kept?: boolean;
+      revision?: number;
+      packetDigest?: string;
+      proposalSha256?: string;
+      keptAt?: string | null;
+      projectName?: string;
+      accepted?: boolean;
+      currentAcceptance?: boolean;
+      readiness?: ContractPaperReadiness;
+    } {
+      const { jobId, revision: requestedRevision, preview, projectName, additionalOwnerName, includeAdditionalOwner } = input as {
+        jobId: string;
+        revision?: number;
+        preview?: boolean;
+        projectName?: string;
+        additionalOwnerName?: string;
+        includeAdditionalOwner?: boolean;
+      };
+      const job = readJobOrThrow(context.store, jobId);
+      const draws = drawsStoreFor(context.store);
+      const record = draws.read(jobId);
+      if (!record) {
+        throw new OperationFailure('estimate_not_accepted', 'Accept the estimate before reading a contract PDF.', { jobId });
+      }
+      const lock = estimateLockState(context.store, record, job);
+      let revision: number;
+      if (requestedRevision === undefined) {
+        if (!lock.locked) {
+          if (lock.acceptedRevision === null && lock.history.length === 0) {
+            throw new OperationFailure('estimate_not_accepted', 'Accept the estimate before reading a contract PDF.', { jobId });
+          }
+          throw new OperationFailure(
+            'estimate_unlocked',
+            'The estimate is unlocked. Pass revision to read a previously kept contract, or accept the estimate first.',
+            { jobId },
+          );
+        }
+        if (lock.acceptedRevision === null) {
+          throw new OperationFailure('accepted_revision_unavailable', 'The accepted estimate revision is unavailable.', { jobId });
+        }
+        revision = lock.acceptedRevision;
+      } else {
+        revision = requestedRevision;
+      }
+      const entry = readAcceptedEstimatePacket(record.book, revision);
+      if (!entry) {
+        const wasAccepted = lock.history.some((event) => event.kind === 'accepted' && event.estimateRevision === revision);
+        if (wasAccepted) {
+          throw new OperationFailure('paper_not_kept', 'This accepted estimate has no kept contract PDF.', { jobId, revision });
+        }
+        throw new OperationFailure('estimate_not_accepted', `Revision ${revision} of job ${jobId} is not an accepted estimate.`, { jobId, revision });
+      }
+      const currentAcceptance = lock.locked && lock.acceptedRevision === revision;
+
+      if (entry.contractPaper !== undefined || entry.contractLayout !== undefined) {
+        if (!entry.contractPaper) {
+          throw new OperationFailure('paper_file_damaged', 'The kept contract PDF reference is missing.', { jobId, revision });
+        }
+        if (!entry.proposalPaper) {
+          throw new OperationFailure('paper_file_damaged', 'The kept contract is missing its accepted proposal reference.', {
+            jobId,
+            revision,
+            sha256: entry.contractPaper.sha256,
+          });
+        }
+        if (
+          entry.contractProposalPaper
+          && (
+            entry.contractProposalPaper.sha256 !== entry.proposalPaper.sha256
+            || entry.contractProposalPaper.previewSha256 !== entry.proposalPaper.previewSha256
+          )
+        ) {
+          throw new OperationFailure('paper_file_damaged', 'The kept contract proposal reference does not match the accepted proposal.', {
+            jobId,
+            revision,
+            sha256: entry.contractPaper.sha256,
+          });
+        }
+        const files = paperStore(context.store.directory);
+        const binding: ContractPaperBinding = {
+          jobId,
+          estimateRevision: entry.estimateRevision,
+          packetDigest: entry.packet.digest,
+          proposalPaper: entry.proposalPaper,
+        };
+        const file = files.read(entry.contractPaper.sha256);
+        if (file.layout.name !== contractPacketLayout.name || file.layout.version !== contractPacketLayout.version) {
+          throw new OperationFailure('paper_file_damaged', `Kept contract ${entry.contractPaper.sha256} has an unexpected layout.`, {
+            sha256: entry.contractPaper.sha256,
+          });
+        }
+        const keptPreview = files.readContractPreview(entry.contractPaper, binding);
+        return preview
+          ? {
+              ...file,
+              preview: keptPreview,
+              kept: true,
+              revision: entry.estimateRevision,
+              packetDigest: entry.packet.digest,
+              proposalSha256: entry.proposalPaper.sha256,
+              keptAt: entry.contractKeptAt ?? null,
+              projectName: entry.contractProjectName ?? keptPreview.subject,
+              accepted: true,
+              currentAcceptance,
+              readiness: keptPreview.readiness,
+            }
+          : file;
+      }
+
+      if (!preview || !currentAcceptance) {
+        throw new OperationFailure('paper_not_kept', 'This accepted estimate has no kept contract PDF.', { jobId, revision });
+      }
+      if (!entry.proposalPaper && !entry.proposalLayout) {
+        throw new OperationFailure('paper_not_kept', 'This accepted estimate has no kept proposal PDF to preview a contract.', {
+          jobId,
+          revision,
+        });
+      }
+      finishProposalPaper(draws, jobId, entry);
+      const { composed, proposalPaper } = composeAcceptedContract(context.store, jobId, entry, context.now(), {
+        ...(projectName !== undefined ? { projectName } : {}),
+        ...(additionalOwnerName !== undefined ? { additionalOwnerName } : {}),
+        ...(includeAdditionalOwner !== undefined ? { includeAdditionalOwner } : {}),
+        requireCustomerReady: false,
+      });
+      const file = renderContractFile(composed, contractPacketFileName(jobId, true));
+      return {
+        ...file,
+        preview: composed,
+        kept: false,
+        revision: entry.estimateRevision,
+        packetDigest: entry.packet.digest,
+        proposalSha256: proposalPaper.sha256,
+        keptAt: null,
+        projectName: composed.subject,
+        accepted: true,
+        currentAcceptance: true,
+        readiness: composed.readiness,
+      };
     },
   }, {
     name: 'paper.invoice', tool: 'paper_invoice', title: 'Read an invoice PDF',

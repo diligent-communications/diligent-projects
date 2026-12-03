@@ -6,7 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { makeGolden } from '../checks/paper-fixture.ts';
+import { contractPacketLayout, type ContractPacketDocument } from '../src/documents/contract-packet.ts';
+import { contractPaperLayout } from '../src/documents/contract-paper.ts';
 import { paperLayouts } from '../src/documents/paper-layouts.ts';
+import { proposalPaperLayout } from '../src/documents/proposal-paper.ts';
 import { OperationFailure } from './catalog.ts';
 import { httpStatus } from './operations.ts';
 import { paperStore, previewDigest } from './paper-store.ts';
@@ -244,4 +247,77 @@ test('publishInvoice() held briefly is waited out, and another error gets one at
   assert.equal(publish.attempts(), 4);
   assert.equal(existsSync(staged), false);
   assert.deepEqual(store.readPreview(reference), preview);
+});
+
+test('readContractPreview verifies distinct contract-composed layout, proposal reference binding, and blocks layout confusion', (t) => {
+  const { store } = paperFolder(t);
+  const bytes = makeGolden();
+  const proposalDoc = {
+    layout: proposalPaperLayout,
+    page: { size: 'letter', direction: 'upright' },
+    title: 'Proposal',
+    subject: '100 Sample Lane',
+    shortName: 'Customer packet',
+    preliminary: false,
+    letterhead: { name: 'Sample Builder', address: '', phone: '', email: '' },
+    model: { projectName: '100 Sample Lane' },
+  };
+  const proposalPreviewSha = previewDigest(proposalDoc as unknown as Parameters<typeof previewDigest>[0]);
+  const proposalRef = { sha256: 'a'.repeat(64), previewSha256: proposalPreviewSha };
+  const contractDoc = {
+    layout: contractPacketLayout,
+    page: { size: 'letter', direction: 'upright' },
+    letterhead: { name: 'Sample Builder', address: '', phone: '', email: '' },
+    title: 'Construction agreement',
+    subject: '100 Sample Lane',
+    shortName: 'Construction agreement',
+    readiness: { customerReady: true, draft: false, sample: false, issues: [] },
+    acceptance: {
+      jobId: 'SYN-STORE-1',
+      estimateRevision: 3,
+      acceptedAt: '2026-12-01T20:00:00.000Z',
+      acceptedDate: '2026-12-01',
+      packetDigest: 'b'.repeat(64),
+      pricingKind: 'fixed_price',
+      proposalPaper: proposalRef,
+    },
+    contract: { layout: contractPaperLayout, sections: [] },
+    proposal: proposalDoc,
+  } as unknown as ContractPacketDocument;
+
+  const kept = store.keep(bytes, {
+    fileName: 'contract-SYN-STORE-1.pdf',
+    layout: contractPacketLayout,
+    madeAt: '2026-12-01T20:00:00.000Z',
+    preview: contractDoc,
+  }, false);
+  const ref = { sha256: kept.sha256, previewSha256: previewDigest(contractDoc) };
+  const binding = {
+    jobId: 'SYN-STORE-1',
+    estimateRevision: 3,
+    packetDigest: 'b'.repeat(64),
+    proposalPaper: proposalRef,
+  };
+
+  assert.deepEqual(store.readContractPreview(ref, binding), contractDoc);
+  // Layout confusion guards: readPreview and readProposalPreview refuse contract-composed documents.
+  assert.throws(() => store.readPreview(ref), (error) => error instanceof OperationFailure && error.code === 'paper_file_damaged');
+  assert.throws(() => store.readProposalPreview(ref), (error) => error instanceof OperationFailure && error.code === 'paper_file_damaged');
+  // Binding mismatches (wrong jobId, revision, packetDigest, or proposal reference) are refused.
+  assert.throws(() => store.readContractPreview(ref, { ...binding, jobId: 'OTHER' }), (error) => error instanceof OperationFailure && error.code === 'paper_file_damaged');
+  assert.throws(() => store.readContractPreview(ref, { ...binding, estimateRevision: 4 }), (error) => error instanceof OperationFailure && error.code === 'paper_file_damaged');
+  assert.throws(() => store.readContractPreview(ref, { ...binding, packetDigest: 'c'.repeat(64) }), (error) => error instanceof OperationFailure && error.code === 'paper_file_damaged');
+  assert.throws(() => store.readContractPreview(ref, { ...binding, proposalPaper: { ...proposalRef, sha256: 'd'.repeat(64) } }), (error) => error instanceof OperationFailure && error.code === 'paper_file_damaged');
+
+  // Plain contract-packet layout is refused by readContractPreview.
+  const plainBytes = Buffer.from('%PDF-1.4 synthetic plain contract\n');
+  const plainPreview = { ...contractDoc, layout: contractPaperLayout } as unknown as PaperDescription;
+  const plainKept = store.keep(plainBytes, {
+    fileName: 'plain-contract.pdf',
+    layout: contractPaperLayout,
+    madeAt: '2026-12-01T20:00:00.000Z',
+    preview: plainPreview,
+  }, false);
+  const plainRef = { sha256: plainKept.sha256, previewSha256: previewDigest(plainPreview) };
+  assert.throws(() => store.readContractPreview(plainRef, binding), (error) => error instanceof OperationFailure && error.code === 'paper_file_damaged');
 });

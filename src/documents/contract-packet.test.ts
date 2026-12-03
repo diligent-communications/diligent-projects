@@ -36,6 +36,7 @@ import {
   type AcceptedContractSource,
   type ContractPacketDocument,
 } from './contract-packet.ts';
+import { contractPaperLayout } from './contract-paper.ts';
 import { paperFallbackFaces, type PaperCommand } from './paper-frame.ts';
 import type { PaperFile, PaperLogo } from './paper.ts';
 import { paperFallbackFonts, UnsupportedPaperText, type PaperFallbackFont } from './paper-text.ts';
@@ -386,7 +387,10 @@ test('fixed-price acceptance with allowances composes approved contract + real k
     requireCustomerReady: true,
   });
 
+  assert.deepEqual(composed.layout, { name: 'contract-composed', version: 1 });
   assert.deepEqual(composed.layout, contractPacketLayout);
+  assert.notEqual(composed.layout.name, contractPaperLayout.name);
+  assert.deepEqual(composed.contract.layout, contractPaperLayout);
   assert.equal(composed.subject, 'Cedar Lane addition');
   assert.equal(composed.acceptance.jobId, 'SYN-FIXED-203');
   assert.equal(composed.acceptance.pricingKind, 'fixed_price');
@@ -1054,4 +1058,150 @@ test('explicit acceptedDate validates timezone-independent calendar day matching
     }),
     (error: unknown) => error instanceof ContractCompositionError && error.code === 'proposal_mismatch',
   );
+});
+
+test('nonblank-frozen-first wording preserves already-expanded acceptance wording without double expansion and falls back when blank', (t) => {
+  const fixture = createAcceptedSyntheticJob(t, {
+    jobId: 'SYN-WORDING-PROVENANCE',
+    customerName: 'Jordan {contractAmount} & {literalNote} Sample',
+    includeAllowances: false,
+  });
+
+  // 1. Frozen nonblank wording wins over input.wording.terms (even sample or different wording) and is NOT expanded a second time.
+  const withFrozenTerms = structuredClone(fixture.accepted);
+  withFrozenTerms.packet.contract.wording = 'Frozen agreement for Jordan {contractAmount} & {literalNote} Sample at $1,705.00.';
+  withFrozenTerms.packet.digest = estimatePacketDigest(withFrozenTerms.packet);
+
+  const composedFromFrozen = composeContractPacket({
+    accepted: withFrozenTerms,
+    proposal: fixture.proposal,
+    business: syntheticContractBusiness,
+    wording: {
+      terms: { sample: true, body: 'Later sample replacement {unknownToken} that must be ignored.' },
+      defectNotice: syntheticContractWording.defectNotice,
+      customerNotice: syntheticContractWording.customerNotice,
+    },
+    requireCustomerReady: true,
+  });
+  assert.equal(composedFromFrozen.readiness.customerReady, true);
+  assert.equal(composedFromFrozen.readiness.sample, false);
+  const frozenText = frameContractPacket(composedFromFrozen, contractPacketTextMode(composedFromFrozen))
+    .pages.map(pageText).join('\n');
+  assert.match(frozenText, /Frozen agreement for Jordan \{contractAmount\} & \{literalNote\} Sample at \$1,705\.00\./);
+  assert.doesNotMatch(frozenText, /Later sample replacement/);
+
+  // 2. Sample-stamped frozen wording is refused as sample rather than silently accepted.
+  const withSampleFrozen = structuredClone(fixture.accepted);
+  withSampleFrozen.packet.contract.wording = 'SAMPLE WORDING. NOT FOR USE.\n\nOld sample prose.';
+  withSampleFrozen.packet.digest = estimatePacketDigest(withSampleFrozen.packet);
+  assert.equal(contractPacketReadiness({
+    accepted: withSampleFrozen,
+    proposal: fixture.proposal,
+    business: syntheticContractBusiness,
+    wording: syntheticContractWording,
+  }).sample, true);
+  assert.throws(
+    () => composeContractPacket({
+      accepted: withSampleFrozen,
+      proposal: fixture.proposal,
+      business: syntheticContractBusiness,
+      wording: syntheticContractWording,
+      requireCustomerReady: true,
+    }),
+    (error: unknown) => error instanceof ContractCompositionError && error.code === 'contract_not_ready',
+  );
+
+  // 3. Blank frozen wording falls back to newly loaded non-sample wording and expands placeholders once.
+  assert.equal(fixture.accepted.packet.contract.wording, '');
+  const composedFromLate = composeContractPacket({
+    accepted: fixture.accepted,
+    proposal: fixture.proposal,
+    business: syntheticContractBusiness,
+    wording: {
+      terms: { sample: false, body: 'Late loaded terms for {customer} totaling {contractAmount}.' },
+      defectNotice: syntheticContractWording.defectNotice,
+      customerNotice: syntheticContractWording.customerNotice,
+    },
+    requireCustomerReady: true,
+  });
+  const lateText = frameContractPacket(composedFromLate, contractPacketTextMode(composedFromLate))
+    .pages.map(pageText).join('\n');
+  assert.match(lateText, /Late loaded terms for Jordan \{contractAmount\} & \{literalNote\} Sample totaling \$/);
+});
+
+test('stored-preview and allowance integrity guards refuse tampered allowances, wrong layouts, and malformed composed documents', (t) => {
+  const fixture = createAcceptedSyntheticJob(t, {
+    jobId: 'SYN-GUARDS-203',
+    includeAllowances: true,
+    allowanceCount: 2,
+  });
+
+  const expectCode = (fn: () => unknown, code: string) => {
+    assert.throws(fn, (error: unknown) => {
+      assert.ok(error instanceof ContractCompositionError, `Expected ContractCompositionError(${code}), got ${String(error)}`);
+      assert.equal(error.code, code);
+      return true;
+    });
+  };
+
+  // Reachable allowance_mismatch guards (matching proposal rebuilt for the same mutated packet so proposal reconciliation passes).
+  const missingAllowanceAccepted = structuredClone(fixture.accepted);
+  missingAllowanceAccepted.packet.allowances = missingAllowanceAccepted.packet.allowances!.slice(0, 1);
+  missingAllowanceAccepted.packet.digest = estimatePacketDigest(missingAllowanceAccepted.packet);
+  const missingAllowanceProposal = proposalPaper({
+    packet: { ...missingAllowanceAccepted.packet, contract: null },
+    business: fixture.proposal.letterhead,
+    logo: fixture.proposal.letterhead.logo,
+    date: '2026-12-02',
+    mode: 'accepted',
+    requireAcceptedReady: true,
+  });
+  expectCode(
+    () => composeContractPacket({ accepted: missingAllowanceAccepted, proposal: missingAllowanceProposal, business: syntheticContractBusiness, wording: syntheticContractWording }),
+    'allowance_mismatch',
+  );
+
+  const duplicateAllowanceAccepted = structuredClone(fixture.accepted);
+  duplicateAllowanceAccepted.packet.allowances = [
+    duplicateAllowanceAccepted.packet.allowances![0]!,
+    duplicateAllowanceAccepted.packet.allowances![0]!,
+  ];
+  duplicateAllowanceAccepted.packet.digest = estimatePacketDigest(duplicateAllowanceAccepted.packet);
+  const duplicateAllowanceProposal = proposalPaper({
+    packet: { ...duplicateAllowanceAccepted.packet, contract: null },
+    business: fixture.proposal.letterhead,
+    logo: fixture.proposal.letterhead.logo,
+    date: '2026-12-02',
+    mode: 'accepted',
+    requireAcceptedReady: true,
+  });
+  expectCode(
+    () => composeContractPacket({ accepted: duplicateAllowanceAccepted, proposal: duplicateAllowanceProposal, business: syntheticContractBusiness, wording: syntheticContractWording }),
+    'allowance_mismatch',
+  );
+
+  // Reachable composed_document_invalid guards on stored previews passed to frameContractPacket.
+  const valid = composeContractPacket({
+    accepted: fixture.accepted,
+    proposal: fixture.proposal,
+    business: syntheticContractBusiness,
+    wording: syntheticContractWording,
+    requireCustomerReady: true,
+  });
+
+  const plainContractLayoutDoc = structuredClone(valid);
+  (plainContractLayoutDoc as { layout: unknown }).layout = contractPaperLayout;
+  expectCode(() => frameContractPacket(plainContractLayoutDoc), 'composed_document_invalid');
+
+  const wrongInnerContractLayout = structuredClone(valid);
+  (wrongInnerContractLayout.contract as { layout: unknown }).layout = contractPacketLayout;
+  expectCode(() => frameContractPacket(wrongInnerContractLayout), 'composed_document_invalid');
+
+  const missingSectionDoc = structuredClone(valid);
+  missingSectionDoc.contract.sections = missingSectionDoc.contract.sections!.slice(0, 3);
+  expectCode(() => frameContractPacket(missingSectionDoc), 'composed_document_invalid');
+
+  const preliminaryProposalDoc = structuredClone(valid);
+  preliminaryProposalDoc.proposal.preliminary = true;
+  expectCode(() => frameContractPacket(preliminaryProposalDoc), 'composed_document_invalid');
 });

@@ -19,7 +19,7 @@ import { wordingField } from '../src/billing/wording-fields.ts';
 import { applyDrawCommand, drawCommandTypes, parseDrawCommand, type DrawCommand, type DrawCommandType } from '../src/draws/commands.ts';
 import { findChangeOrder, readChangeOrders } from '../src/draws/change-orders.ts';
 import { acceptedDrawTaxRate, assertBookComputable, bookLineTaxChoices, contingencyLedger, costPlusEntries, drawHelperRows, drawTotals, entryCents, findDraw, issueBlockers, parseNewBook } from '../src/draws/engine.ts';
-import { changeOrdersCategoryId, drawItemFields, DrawsError, drawsIdPattern, formatMoney, isDrawsId, localBusinessDate, maxBillDocumentBytes, maxChangeOrderScopeLength, maxLineNoteLength, messageForCode, type Actor, type BillDocument, type DrawAuthorization, type DrawBook, type DrawGroup, type DrawPricing } from '../src/draws/model.ts';
+import { changeOrdersCategoryId, drawItemFields, DrawsError, drawsIdPattern, formatMoney, isDrawsId, localBusinessDate, maxBillDocumentBytes, maxChangeOrderScopeLength, maxLineNoteLength, messageForCode, type AcceptedEstimatePacket, type Actor, type BillDocument, type DrawAuthorization, type DrawBook, type DrawGroup, type DrawPricing } from '../src/draws/model.ts';
 import { buildDraftPacketPreview, reprintPacket, sha256Hex, sha256HexBytes } from '../src/draws/packet.ts';
 import { drawJobSummary, lineFinish, wholeJobFigures } from '../src/draws/sheet-figures.ts';
 import { lookupBills, preflightBill, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
@@ -699,22 +699,9 @@ export function drawsCommandChange(type: DrawCommandType, book: DrawBook, values
 // ---------------------------------------------------------------------------------------------------------------
 // Estimate acceptance: the only way a Draw book is created
 
-type FrozenEstimatePacket = Omit<Packet, 'contract'> & {
-  digest: string;
-  contract: Omit<NonNullable<Packet['contract']>, 'terms'> & {
-    terms: { pricing: DrawPricing; costPlusLines: { lineId: string; label: string; markupBps: number | null }[]; contingencyCents: number | null };
-  };
-};
-
-export type AcceptedEstimatePacket = {
-  estimateRevision: number;
-  acceptedAt: string;
-  packet: FrozenEstimatePacket;
-  proposalPaper?: KeptDrawPaper;
-  proposalPaperStaged?: true;
-  proposalLayout?: 1;
-};
-type AcceptedPacketBook = Omit<DrawBook, 'acceptedPackets'> & { acceptedPackets?: AcceptedEstimatePacket[] };
+type FrozenEstimatePacket = AcceptedEstimatePacket['packet'];
+export type { AcceptedEstimatePacket };
+type AcceptedPacketBook = DrawBook;
 
 export function readAcceptedEstimatePacket(book: AcceptedPacketBook | null, revision: number | null) {
   const accepted = book?.acceptedPackets?.slice().reverse().find((entry) => entry.estimateRevision === revision);
