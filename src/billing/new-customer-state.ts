@@ -1,5 +1,5 @@
 import type { Customer } from './model.ts';
-import { writeOutcome, type BillingAnswer, type InvoiceView, type WriteOutcome } from './http-transport.ts';
+import { sendStoredBillingWrite, type InvoiceView, type WriteOutcome } from './http-transport.ts';
 
 export const emptyCustomerFields = { name: '', phone: '', email: '', billingAddress: '' };
 export type CustomerFields = typeof emptyCustomerFields;
@@ -91,22 +91,5 @@ export function customerView({ phase }: CustomerState) {
 }
 
 export async function sendCustomerRequest(request: Request, fetcher: typeof fetch = fetch): Promise<CustomerAnswer> {
-  try {
-    const response = await fetcher(`/api/operations/billing.${request.operation}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: request.body,
-      signal: AbortSignal.timeout(60_000),
-    });
-    const answer = await response.json() as BillingAnswer;
-    if (answer?.ok === true || (answer?.ok === false && typeof answer.error?.message === 'string')) {
-      return writeOutcome<CustomerResult>(answer);
-    }
-  } catch {
-    // A connection failure, timeout or non-catalog reply leaves the saved result unknown.
-  }
-  return {
-    ok: false, kind: 'unconfirmed', code: 'server_unreachable', details: {},
-    message: 'The local API did not answer. Nothing was confirmed as saved.',
-  };
+  return sendStoredBillingWrite<CustomerResult>(request.operation, request.body, fetcher);
 }

@@ -1,0 +1,77 @@
+.new-invoice-fields {
+  display: grid;
+  gap: var(--base-size-12);
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.new-invoice-fields :is(input, select, textarea) {
+  min-width: 0;
+  width: 100%;
+}
+
+.new-invoice-fields textarea {
+  resize: vertical;
+}
+
+.new-invoice-customer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: var(--base-size-4) var(--base-size-8);
+  font-weight: 600;
+}
+
+.new-invoice-customer select,
+.new-invoice-customer-error {
+  grid-column: 1 / -1;
+}
+
+.new-invoice-customer > button {
+  grid-area: 1 / 2;
+}
+
+.new-invoice-customer-error {
+  display: grid;
+  justify-items: start;
+  font-weight: 400;
+}
+
+.new-invoice-pair,
+.new-invoice-prices {
+  display: grid;
+  gap: var(--base-size-8);
+}
+
+.new-invoice-pair {
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+}
+
+.new-invoice-prices {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.new-invoice-line {
+  padding-top: var(--base-size-12);
+  display: grid;
+  gap: var(--base-size-8);
+}
+
+.new-invoice-remove {
+  justify-self: end;
+}
+
+.new-invoice-add {
+  justify-self: start;
+}
+
+.accept-dialog.form-dialog.new-invoice-dialog .dialog-actions {
+  display: grid;
+  justify-content: stretch;
+}
+
+.new-invoice-dialog .dialog-actions p {
+  margin: 0;
+}

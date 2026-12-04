@@ -68,6 +68,87 @@ test('the catalog lists every Billing operation with the right access and destru
   assert.deepEqual(destructive, ['billing.remove_invoice', 'billing.remove_invoice_line', 'billing.remove_logo', 'billing.void_invoice']);
 });
 
+test('a populated standalone create saves one draft and its staged customer with one replayable history entry', () => {
+  const jobs = freshJobs();
+  const call = caller(jobs);
+  ok(call('job.create', { jobId: 'SYN-JOB-PARITY', customerName: 'Synthetic Job' }));
+  const input = {
+    requestId: 'populated-invoice', jobId: 'SYN-JOB-PARITY',
+    initial: {
+      taxRateBps: 0, memo: 'Synthetic memo',
+      newCustomer: { name: ' Synthetic Customer ', phone: '555-0101', email: 'customer@example.test', billingAddress: '1 Synthetic Ave' },
+      lines: [
+        { lineId: 'manual', description: 'Manual', amountCents: 100 },
+        { lineId: 'half', description: 'Half-up', quantityThousandths: 500, unitPriceCents: 1, amountCents: 1 },
+        { lineId: 'zero', description: 'Zero price', quantityThousandths: 1000, unitPriceCents: 0 },
+      ],
+    },
+  };
+  const { data, subject, revision } = ok(call('billing.create_invoice', input));
+  assert.equal(revision, 1);
+  assert.equal(data.invoice.number, null);
+  assert.equal(data.invoice.revision, 1);
+  assert.equal(data.invoice.draft.customerId, data.customer.customerId);
+  assert.deepEqual(data.invoice.draft, {
+    customerId: data.customer.customerId, jobId: input.jobId, taxRateBps: 0, memo: input.initial.memo,
+    lines: [...input.initial.lines.slice(0, 2), { ...input.initial.lines[2], amountCents: 0 }],
+  });
+  assert.deepEqual(data.customer, { ...input.initial.newCustomer, name: 'Synthetic Customer', customerId: data.customer.customerId, revision: 1 });
+  assert.deepEqual(data.totals, { subtotalCents: 101, taxRateBps: 0, taxCents: 0, totalCents: 101 });
+  const replay = ok(call('billing.create_invoice', input));
+  assert.equal(replay.replayed, true);
+  assert.deepEqual(replay.data, data);
+  refused(call('billing.create_invoice', { ...input, initial: { ...input.initial, memo: 'Conflicting intent' } }), 'request_id_reused');
+  refused(caller(jobs, person)('billing.create_invoice', input), 'request_id_reused');
+  const entries = ok(call('billing.history', {})).history;
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].subject, subject);
+  assert.equal(entries[0].relatedSubject, `customer:${data.customer.customerId}`);
+  assert.equal(ok(call('billing.list_customers', {})).customers.length, 1);
+  assert.equal(ok(call('billing.list_invoices', {})).invoices.length, 1);
+  assert.equal(ok(call('billing.get_settings', {})).nextNumber, 1);
+  const existing = ok(call('billing.create_invoice', {
+    requestId: 'existing-customer', customerId: data.customer.customerId, initial: { taxRateBps: null, lines: input.initial.lines },
+  })).data;
+  assert.equal(existing.invoice.draft.customerId, data.customer.customerId);
+  assert.deepEqual(existing.totals, { subtotalCents: 101, taxRateBps: null, taxCents: null, totalCents: null });
+  assert.ok(existing.blockers.includes('tax_rate_missing'));
+});
+
+test('invalid initial keys, incomplete prices, duplicate IDs and overflowing totals change no Billing bytes', () => {
+  const jobs = freshJobs();
+  const call = caller(jobs);
+  ok(call('billing.create_customer', { requestId: 'setup', customerId: 'existing', name: 'Synthetic Existing' }));
+  const file = join(jobs.directory, 'billing.json');
+  const bytes = readFileSync(file);
+  const line = { lineId: 'first', description: 'Synthetic Line', amountCents: 100 };
+  const initial = { newCustomer: { name: 'Synthetic Staged' }, taxRateBps: 0, lines: [line] };
+  const bad: [Record<string, unknown>, string, string?][] = [
+    [{ initial: { ...initial, discount: 0 } }, 'invalid_input', 'initial.discount'],
+    [{ initial: { ...initial, taxRateBps: '0' } }, 'invalid_input', 'initial.taxRateBps'],
+    [{ initial: { ...initial, lines: {} } }, 'invalid_input', 'initial.lines'],
+    [{ initial: { ...initial, lines: [line, line] } }, 'invalid_input', 'initial.lines.1.lineId'],
+    [{ initial: { ...initial, lines: [line, { ...line, lineId: 'line-two', discount: 0 }] } }, 'invalid_input', 'initial.lines.1.discount'],
+    [{ initial: { ...initial, lines: [line, { ...line, lineId: 'line-two', description: ' ' }] } }, 'invalid_input', 'initial.lines.1.description'],
+    [{ initial: { ...initial, lines: [line, { ...line, lineId: 'line-two', amountCents: 0 }] } }, 'invalid_input', 'initial.lines.1.amountCents'],
+    [{ initial: { ...initial, lines: [line, { ...line, lineId: 'line-two', quantityThousandths: 1 }] } }, 'invalid_input', 'initial.lines.1.unitPriceCents'],
+    [{ initial: { ...initial, lines: [line, { ...line, lineId: 'line-two', quantityThousandths: 500, unitPriceCents: 1 }] } }, 'invalid_input', 'initial.lines.1.amountCents'],
+    [{ initial: { ...initial, lines: [line, { ...line, lineId: 'large', amountCents: Number.MAX_SAFE_INTEGER }] } }, 'amount_out_of_range'],
+    [{ initial: { ...initial, newCustomer: { ...initial.newCustomer, customerId: 'override' } } }, 'invalid_input', 'initial.newCustomer.customerId'],
+    [{ initial: { ...initial, newCustomer: { name: ' ' } } }, 'invalid_input', 'initial.newCustomer.name'],
+    [{ initial, customerId: 'existing' }, 'invalid_input', 'initial.newCustomer'],
+    [{ initial: {}, replacesInvoiceId: 'anything' }, 'invalid_input', 'initial'],
+  ];
+  for (const [input, code, field] of bad) {
+    const answer = refused(call('billing.create_invoice', { requestId: 'same-uncommitted-id', ...input }), code);
+    if (!answer.ok && field) assert.equal(answer.error.details?.field, field);
+    assert.deepEqual(readFileSync(file), bytes, field ?? code);
+  }
+  const blank = ok(call('billing.create_invoice', { requestId: 'same-uncommitted-id' }));
+  assert.deepEqual(blank.data.invoice.draft, { customerId: null, jobId: null, taxRateBps: null, memo: '', lines: [] });
+  assert.equal(blank.data.invoice.revision, 1);
+});
+
 test('Documents refuse unknown fields in either waiver wording and Billing refuses typed wording without saving', () => {
   const call = caller(freshJobs());
   const before = ok(call('billing.get_settings', {}));

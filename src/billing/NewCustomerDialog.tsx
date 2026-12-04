@@ -15,11 +15,18 @@ const fields = [
   { field: 'billingAddress', label: 'Billing address', maxLength: limits.billingAddress, inputMode: 'text' },
 ] as const;
 
-function keepTabInDialog(event: KeyboardEvent) {
+export function keepTabInDialog(event: KeyboardEvent) {
   if (event.key !== 'Tab' || !(event.target instanceof Element)) return;
-  const controls = event.target.closest('dialog')?.querySelectorAll<HTMLElement>(
-    'input:not(:disabled), textarea:not(:disabled), button:not(:disabled)',
-  );
+  const controls = [...(event.target.closest('dialog')?.querySelectorAll<HTMLElement>(
+    ':is(input, select, textarea, button):not(:disabled)',
+  ) ?? [])];
+  if (window.matchMedia('(max-width: 600px)').matches) {
+    const primary = controls.findIndex((control) => control.matches('.dialog-actions button[type="submit"]'));
+    if (primary > 0 && controls[primary - 1]?.closest('.dialog-actions')) {
+      const [button] = controls.splice(primary, 1);
+      controls.splice(primary - 1, 0, button!);
+    }
+  }
   if (!controls?.length) {
     event.preventDefault();
     return;
@@ -30,6 +37,36 @@ function keepTabInDialog(event: KeyboardEvent) {
     event.preventDefault();
     (event.shiftKey ? last : first).focus();
   }
+}
+
+export function NewCustomerFields({ id, draft, problem, editable, stopped, onField }: {
+  id: string;
+  draft: CustomerFields;
+  problem?: { field?: keyof CustomerFields; message: string };
+  editable: boolean;
+  stopped?: boolean;
+  onField: (field: keyof CustomerFields, value: string) => void;
+}) {
+  return <div className="new-customer-fields">
+    {fields.map(({ field, label, maxLength, inputMode }) => {
+      const fieldId = `${id}-${field}`;
+      const error = problem?.field === field ? problem.message : undefined;
+      const props = {
+        id: fieldId, value: draft[field], maxLength, inputMode,
+        className: 'input',
+        disabled: stopped, readOnly: !editable,
+        'aria-invalid': error ? true : undefined,
+        'aria-describedby': error ? `${fieldId}-error` : undefined,
+        onChange: (event: { target: { value: string } }) => onField(field, event.target.value),
+      };
+      return <label className="helper-field" key={field}>
+        {label}
+        {field === 'billingAddress' ? <textarea {...props} rows={3} />
+          : <input {...props} autoFocus={field === 'name'} aria-required={field === 'name' || undefined} />}
+        {error && <span className="field-error" role="alert" id={`${fieldId}-error`}>{error}</span>}
+      </label>;
+    })}
+  </div>;
 }
 
 export function NewCustomerDialog({ target, initial, launcher, onClose, onCreated }: {
@@ -95,26 +132,8 @@ export function NewCustomerDialog({ target, initial, launcher, onClose, onCreate
           {primary && <button ref={primaryButton} type="submit" className="button button-main" disabled={pending}>{primary}</button>}
         </div>
       </>}>
-      <div className="new-customer-fields">
-        {fields.map(({ field, label, maxLength, inputMode }) => {
-          const fieldId = `${id}-${field}`;
-          const error = problem?.field === field ? problem.message : undefined;
-          const props = {
-            id: fieldId, value: state.draft[field], maxLength, inputMode,
-            className: 'input',
-            disabled: stopped, readOnly: !editable,
-            'aria-invalid': error ? true : undefined,
-            'aria-describedby': error ? `${fieldId}-error` : undefined,
-            onChange: (event: { target: { value: string } }) => dispatch({ type: 'field', field, value: event.target.value }),
-          };
-          return <label className="helper-field" key={field}>
-            {label}
-            {field === 'billingAddress' ? <textarea {...props} rows={3} />
-              : <input {...props} autoFocus={field === 'name'} aria-required={field === 'name' || undefined} />}
-            {error && <span className="field-error" role="alert" id={`${fieldId}-error`}>{error}</span>}
-          </label>;
-        })}
-      </div>
+      <NewCustomerFields id={id} draft={state.draft} problem={problem} editable={editable} stopped={stopped}
+        onField={(field, value) => dispatch({ type: 'field', field, value })} />
     </FormDialog>
   </div>;
 }

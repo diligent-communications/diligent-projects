@@ -27,6 +27,7 @@ import {
   type Customer,
   type Invoice,
   type InvoiceDraft,
+  type InvoiceLine,
 } from '../src/billing/model.ts';
 import { OperationFailure, invalid, isCalendarDate, requestHash, requestIdField, type FieldSchema, type OperationContext, type OperationDefinition, type Workflow } from './catalog.ts';
 import { allocateInvoiceNumber, billingStoreFor, settingsWithWording, storedSettings, type BillingChange, type BillingDatabase, type BillingStore, type StoredInvoice } from './billing-store.ts';
@@ -336,6 +337,38 @@ const customerFields = ['name', 'billingAddress', 'phone', 'email'] as const;
 const invoiceChangeFields = ['customerId', 'jobId', 'taxRateBps', 'memo'] as const;
 const lineFields = ['lineId', 'description', 'amountCents', 'quantityThousandths', 'unitPriceCents'] as const;
 
+function checkedTaxRate(rate: unknown, field: string): number | null {
+  if (rate === null) return null;
+  if (typeof rate !== 'number' || !Number.isSafeInteger(rate) || rate < 0 || rate > 10000) {
+    invalid(field, 'must be a whole number from 0 to 10000, or null');
+  }
+  return rate;
+}
+
+function checkedInvoiceLine(value: unknown, field: string): InvoiceLine {
+  const line = strictObject(value, field, lineFields);
+  if (typeof line.lineId !== 'string' || !billingIdPattern.test(line.lineId)) invalid(`${field}.lineId`, 'must be an ID: letters, digits, ".", "_" or "-"');
+  if (typeof line.description !== 'string' || line.description.trim().length === 0) invalid(`${field}.description`, 'must not be blank');
+  if (line.description.length > limits.lineDescription) invalid(`${field}.description`, `must be at most ${limits.lineDescription} characters`);
+  const identity = { lineId: line.lineId, description: line.description.trim() };
+  const { amountCents, quantityThousandths, unitPriceCents } = line;
+  if (!Object.hasOwn(line, 'quantityThousandths') && !Object.hasOwn(line, 'unitPriceCents')) {
+    if (typeof amountCents !== 'number' || !Number.isSafeInteger(amountCents) || amountCents < 1) invalid(`${field}.amountCents`, 'must be whole cents, 1 or more');
+    return { ...identity, amountCents };
+  }
+  if (typeof quantityThousandths !== 'number' || !Number.isSafeInteger(quantityThousandths) || quantityThousandths < 0) {
+    invalid(`${field}.quantityThousandths`, 'must be a nonnegative safe whole number of thousandths when pricing by quantity');
+  }
+  if (typeof unitPriceCents !== 'number' || !Number.isSafeInteger(unitPriceCents) || unitPriceCents < 0) {
+    invalid(`${field}.unitPriceCents`, 'must be a nonnegative safe whole number of cents when pricing by quantity');
+  }
+  const derivedCents = invoiceLineAmount(quantityThousandths, unitPriceCents);
+  if (Object.hasOwn(line, 'amountCents') && amountCents !== derivedCents) {
+    invalid(`${field}.amountCents`, 'must match the amount calculated from quantity and unit price');
+  }
+  return { ...identity, quantityThousandths, unitPriceCents, amountCents: derivedCents };
+}
+
 function readBusiness(value: unknown, current: Business): Business {
   const record = strictObject(value, 'business', businessFields);
   const business: Business = {
@@ -502,13 +535,13 @@ const customerProperties = {
   email: text('Email, up to 200 characters.', limits.email),
 };
 
-function addCustomer(database: BillingDatabase, input: Record<string, unknown>): Customer {
+function addCustomer(database: BillingDatabase, input: Record<string, unknown>, nameField = 'name'): Customer {
   const customerId = (input.customerId as string | undefined) ?? derivedId('cus', input.requestId as string);
   if (ownValue(database.customers, customerId)) throw new BillingRefusal('customer_exists', `A customer with the ID ${customerId} already exists.`, { customerId });
   const customer: Customer = {
     customerId,
     revision: 1,
-    name: requiredName(input.name, 'name'),
+    name: requiredName(input.name, nameField),
     billingAddress: (input.billingAddress as string | undefined) ?? '',
     phone: (input.phone as string | undefined) ?? '',
     email: (input.email as string | undefined) ?? '',
@@ -593,7 +626,7 @@ const createInvoice = writeOperation(
     name: 'billing.create_invoice',
     title: 'Start a standalone invoice',
     description:
-      'Start a standalone draft invoice, optionally for a customer and with a job reference (a label only). With replacesInvoiceId it copies the customer, job, lines, tax rate and memo of a voided standalone invoice, to be corrected and issued under a new number. No number is used until issue.',
+      'Start a standalone draft invoice, optionally for a customer and with a job reference (a label only). Initial fields and any new customer are saved with the invoice at revision 1. With replacesInvoiceId it copies a voided standalone invoice instead. No number is used until issue.',
     app: 'Invoices: New invoice; a void invoice: Create corrected invoice',
     subject: 'invoice',
     revisioned: false,
@@ -603,6 +636,7 @@ const createInvoice = writeOperation(
       customerId: customerIdField,
       jobId: id('Optional job reference, such as SYN-JOB-1. It must be an existing job. It prints as a label; it sets no billing limit.'),
       replacesInvoiceId: id('A voided standalone invoice this draft corrects. Its content is copied; issuing links the two both ways.'),
+      initial: { type: 'object', description: 'Optional { taxRateBps?, memo?, lines?, newCustomer? }. Tax is 0 to 10000 basis points or null (unchosen). Each line has a unique lineId, description, and either positive amountCents or both quantityThousandths and unitPriceCents (nonnegative, including zero). New customer has name, optional phone, email and billingAddress, and cannot be combined with customerId. Initial cannot be combined with replacesInvoiceId.' },
     },
     required: ['requestId'],
   },
@@ -611,6 +645,10 @@ const createInvoice = writeOperation(
     if (ownValue(database.invoices, invoiceId)) throw new BillingRefusal('invoice_exists', `An invoice with the ID ${invoiceId} already exists.`, { invoiceId });
     let draft = emptyDraft();
     let replacesInvoiceId: string | null = null;
+    let customer: Customer | undefined;
+    if (input.replacesInvoiceId !== undefined && input.initial !== undefined) invalid('initial', 'cannot be used when correcting a void invoice');
+    const initial = input.initial === undefined ? undefined : strictObject(input.initial, 'initial', ['taxRateBps', 'memo', 'lines', 'newCustomer']);
+    if (initial?.newCustomer !== undefined && input.customerId !== undefined) invalid('initial.newCustomer', 'cannot be used with customerId');
     if (input.replacesInvoiceId !== undefined) {
       const source = findInvoice(database, input.replacesInvoiceId as string);
       if (source.kind === 'draw') throw new BillingError('draw_invoice_not_replaceable', { invoiceId: source.invoiceId, number: source.number, source: source.source ?? null });
@@ -627,6 +665,34 @@ const createInvoice = writeOperation(
       requireJob(context.store, input.jobId as string);
       draft.jobId = input.jobId as string;
     }
+    if (initial) {
+      if (initial.taxRateBps !== undefined) draft.taxRateBps = checkedTaxRate(initial.taxRateBps, 'initial.taxRateBps');
+      draft.memo = optionalText(initial, 'initial', 'memo', limits.memo) ?? draft.memo;
+      if (initial.lines !== undefined) {
+        if (!Array.isArray(initial.lines)) invalid('initial.lines', 'must be a list');
+        if (initial.lines.length > limits.lines) throw new BillingError('too_many_lines', { max: limits.lines });
+        const ids = new Set<string>();
+        draft.lines = initial.lines.map((value: unknown, index: number) => {
+          const field = `initial.lines.${index}`;
+          const line = checkedInvoiceLine(value, field);
+          if (ids.has(line.lineId)) invalid(`${field}.lineId`, 'is already used by another initial line');
+          ids.add(line.lineId);
+          return line;
+        });
+      }
+      if (initial.newCustomer !== undefined) {
+        const field = 'initial.newCustomer';
+        const fields = strictObject(initial.newCustomer, field, customerFields);
+        customer = addCustomer(database, {
+          requestId: input.requestId,
+          name: fields.name,
+          billingAddress: optionalText(fields, field, 'billingAddress', limits.billingAddress),
+          phone: optionalText(fields, field, 'phone', limits.phone),
+          email: optionalText(fields, field, 'email', limits.email),
+        }, `${field}.name`);
+        draft.customerId = customer.customerId;
+      }
+    }
     const invoice: Invoice = {
       invoiceId,
       kind: 'standalone',
@@ -641,7 +707,13 @@ const createInvoice = writeOperation(
       replacedByInvoiceId: null,
     };
     database.invoices[invoiceId] = invoice;
-    return { subject: `invoice:${invoiceId}`, revision: 1, data: invoiceView(database, invoice) };
+    const view = invoiceView(database, invoice);
+    return {
+      subject: `invoice:${invoiceId}`,
+      revision: 1,
+      ...(customer ? { relatedSubject: `customer:${customer.customerId}` } : {}),
+      data: customer ? { ...view, customer } : view,
+    };
   },
 );
 
@@ -677,11 +749,7 @@ const updateInvoice = writeOperation(
         next.jobId = changes.jobId;
       }
     }
-    if (changes.taxRateBps !== undefined) {
-      const rate = changes.taxRateBps;
-      if (rate !== null && (typeof rate !== 'number' || !Number.isSafeInteger(rate) || rate < 0 || rate > 10000)) invalid('changes.taxRateBps', 'must be a whole number from 0 to 10000, or null');
-      next.taxRateBps = rate as number | null;
-    }
+    if (changes.taxRateBps !== undefined) next.taxRateBps = checkedTaxRate(changes.taxRateBps, 'changes.taxRateBps');
     if (changes.memo !== undefined) next.memo = optionalText(changes, 'changes', 'memo', limits.memo) as string;
     return next;
   }),
@@ -703,29 +771,7 @@ const putInvoiceLine = writeOperation(
     },
     required: ['invoiceId', 'baseRevision', 'requestId', 'line'],
   },
-  draftEdit((draft, input) => {
-    const line = strictObject(input.line, 'line', lineFields);
-    if (typeof line.lineId !== 'string' || !billingIdPattern.test(line.lineId)) invalid('line.lineId', 'must be an ID: letters, digits, ".", "_" or "-"');
-    if (typeof line.description !== 'string' || line.description.trim().length === 0) invalid('line.description', 'must not be blank');
-    if (line.description.length > limits.lineDescription) invalid('line.description', `must be at most ${limits.lineDescription} characters`);
-    const identity = { lineId: line.lineId, description: line.description.trim() };
-    const { amountCents, quantityThousandths, unitPriceCents } = line;
-    if (!Object.hasOwn(line, 'quantityThousandths') && !Object.hasOwn(line, 'unitPriceCents')) {
-      if (typeof amountCents !== 'number' || !Number.isSafeInteger(amountCents) || amountCents < 1) invalid('line.amountCents', 'must be whole cents, 1 or more');
-      return putLine(draft, { ...identity, amountCents });
-    }
-    if (typeof quantityThousandths !== 'number' || !Number.isSafeInteger(quantityThousandths) || quantityThousandths < 0) {
-      invalid('line.quantityThousandths', 'must be a nonnegative safe whole number of thousandths when pricing by quantity');
-    }
-    if (typeof unitPriceCents !== 'number' || !Number.isSafeInteger(unitPriceCents) || unitPriceCents < 0) {
-      invalid('line.unitPriceCents', 'must be a nonnegative safe whole number of cents when pricing by quantity');
-    }
-    const derivedCents = invoiceLineAmount(quantityThousandths, unitPriceCents);
-    if (Object.hasOwn(line, 'amountCents') && amountCents !== derivedCents) {
-      invalid('line.amountCents', 'must match the amount calculated from quantity and unit price');
-    }
-    return putLine(draft, { ...identity, quantityThousandths, unitPriceCents, amountCents: derivedCents });
-  }),
+  draftEdit((draft, input) => putLine(draft, checkedInvoiceLine(input.line, 'line'))),
 );
 
 const removeInvoiceLine = writeOperation(

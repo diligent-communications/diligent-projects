@@ -12,7 +12,7 @@ export function BillingRoute({ view, jobIds }: { view: BillingView; jobIds: read
   return (
     <div className="billing-screen">
       {view.name === 'invoice' ? <InvoiceScreen key={view.invoiceId} invoiceId={view.invoiceId} send={send} jobIds={jobIds} /> : null}
-      {view.name === 'invoices' ? <InvoicesScreen send={send} /> : null}
+      {view.name === 'invoices' ? <InvoicesScreen jobIds={jobIds} /> : null}
       {view.name === 'customers' ? <CustomersScreen send={send} /> : null}
     </div>
   );
