@@ -1346,7 +1346,8 @@ export function framePaper(paper: PaperDescription, textMode?: PaperTextMode) {
       && paper.sections.length > 0
       && paper.sections[0]!.kind === 'document'
       && (firstNonDocument === -1
-        || paper.sections.slice(firstNonDocument).every((section) => section.kind === 'page' || section.kind === 'table-pages'));
+        || (paper.sections[firstNonDocument]!.kind !== 'flow'
+          && paper.sections.slice(firstNonDocument).every((section) => section.kind === 'page' || section.kind === 'table-pages' || section.kind === 'flow')));
     if (textMode && !supportsTextMode) throw new Error('Local fallback is available for block papers only.');
     return { width, height, pages: frameSections(paper, width, height, textMode) };
   }

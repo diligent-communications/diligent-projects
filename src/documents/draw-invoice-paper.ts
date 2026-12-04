@@ -72,10 +72,11 @@ export function drawInvoicePaper(
   if (packetPaper.mark) {
     throw new Error(`Draw invoice composite cannot compose from a marked Draw packet (${packetPaper.mark}).`);
   }
+  // A packet issued after an owner-item adjustment carries its Owner item adjustments flow section; keep it as is.
   const packetSections = packetPaper.sections;
-  if (!packetSections || packetSections.length === 0
-      || !packetSections.every((section) => section.kind === 'page' || section.kind === 'table-pages')) {
-    throw new Error('Draw invoice composite requires Draw packet page and table-pages sections.');
+  if (!packetSections || packetSections.length === 0 || packetSections[0]!.kind !== 'page'
+      || !packetSections.every((section) => section.kind === 'page' || section.kind === 'table-pages' || section.kind === 'flow')) {
+    throw new Error('Draw invoice composite requires Draw packet page and table-pages sections, with any owner adjustments flow.');
   }
   const expectedDrawName = `${packet.final ? 'Final ' : ''}Draw ${packet.drawNumber}`;
   if (packetPaper.title !== expectedDrawName || packetPaper.shortName !== expectedDrawName) {
