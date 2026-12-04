@@ -410,8 +410,8 @@ test('a malformed container or reference that could carry a paper keeps every st
     ['a reference to another paper with a short preview digest', 'invoice', () => ({ billing: { invoices: { a: { invoiceId: 'a', issue: { paper: { sha256: elsewhere, previewSha256: 'abc' }, paperStaged: true } } } } })],
     ['a Draw reference to another paper with no preview digest', 'invoice', () => ({ draws: { jobs: { J: { book: { draws: [issuedDraw({ sha256: elsewhere })] } } } } })],
     ['an accepted proposal reference to another paper with an upper-case preview digest', 'proposal', () => ({ draws: { jobs: { J: { book: { acceptedPackets: [{ estimateRevision: 1, proposalPaper: { sha256: elsewhere, previewSha256: 'E'.repeat(64) }, proposalLayout: 1 }], draws: [] } } } } })],
-    ['a reference with an upper-case PDF digest', 'invoice', (sha256) => ({ billing: { invoices: { a: { invoiceId: 'a', issue: { paper: { sha256: sha256.toUpperCase(), previewSha256: 'e'.repeat(64) } } } } } })],
-    ['a reference that is a string', 'invoice', (sha256) => ({ billing: { invoices: { a: { invoiceId: 'a', issue: { paper: sha256 } } } } })],
+    ['a reference with an upper-case PDF digest', 'invoice', (sha256) => ({ billing: { invoices: { a: { invoiceId: 'a', issue: { paper: { sha256: sha256.toUpperCase(), previewSha256: 'e'.repeat(64) }, invoiceLayout: 1 } } } } })],
+    ['a reference that is a string', 'invoice', (sha256) => ({ billing: { invoices: { a: { invoiceId: 'a', issue: { paper: sha256, invoiceLayout: 1 } } } } })],
     ['a prepared Draw invoice not marked issued', 'invoice', (sha256) => ({ draws: { jobs: { J: { book: { draws: [{ ...issuedDraw(reference(sha256)), status: 'reopened' }] } } } } })],
   ];
   // Every case runs before the assertion, so a failure names each case that would remove its stage.
