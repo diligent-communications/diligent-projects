@@ -769,11 +769,13 @@ export function setLineNote(book: DrawBook, drawId: string, lineId: string, note
 }
 
 /**
- * Mark a line finished (closed to billing) or reopen it. Its approved amount, prior billing and unused allowance
- * stay exactly as they were; nothing moves to Contingency, and issued Draws are never touched.
+ * Set Done on a line outside the transfer rule, or reopen a legacy finished line with no recorded release.
  */
 export function markLineDone(book: DrawBook, lineId: string, done: boolean): DrawBook {
-  findLine(book, lineId);
+  const line = findLine(book, lineId);
+  if (done && usesLineFinishTransfer(book, line)) {
+    throw new DrawsError('line_finish_quote_required', { lineId });
+  }
   if (!done && activeLineRelease(book, lineId)) {
     throw new DrawsError('line_finish_confirmation_required', { lineId });
   }

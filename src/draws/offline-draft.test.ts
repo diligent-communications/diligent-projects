@@ -25,12 +25,13 @@ function amount(currentCents: number): DrawCommand {
 
 test('derive the shown book from its saved revision and reload without storing a second book', () => {
   const saved = record();
+  saved.base.book.lines.find((line) => line.lineId === 'ln-walls')!.pricing = 'cost_plus';
   let local = add(saved, amount(123_45), 'amount');
   local = add(local, { type: 'set_line_note', drawId: '1', lineId: 'ln-walls', note: 'Synthetic note' }, 'tax');
   local = add(local, { type: 'set_manual_cost', lineId: 'ln-foundation', manualCostCents: 0 }, 'cost');
   local = add(local, { type: 'set_cost_override', lineId: 'ln-foundation', overrideCostCents: null }, 'override');
   local = add(local, { type: 'set_markup', lineId: 'ln-foundation', markupBps: 1250 }, 'markup');
-  local = add(local, { type: 'mark_line_done', lineId: 'ln-foundation', done: true }, 'done');
+  local = add(local, { type: 'mark_line_done', lineId: 'ln-walls', done: true }, 'done');
   local = add(local, { type: 'mark_draw_final', drawId: '1', final: true }, 'final');
   const shown = shownBook(local);
   assert.equal(entryCents(findDraw(saved.base.book, '1'), 'ln-foundation'), 0);
@@ -38,7 +39,8 @@ test('derive the shown book from its saved revision and reload without storing a
   assert.equal(findDraw(shown, '1').entries.find((entry) => entry.lineId === 'ln-walls')?.note, 'Synthetic note');
   assert.equal(findDraw(shown, '1').final, true);
   const line = shown.lines.find((item) => item.lineId === 'ln-foundation');
-  assert.deepEqual([line?.manualCostCents, line?.overrideCostCents, line?.markupBps, line?.done], [0, null, 1250, true]);
+  assert.deepEqual([line?.manualCostCents, line?.overrideCostCents, line?.markupBps], [0, null, 1250]);
+  assert.equal(shown.lines.find((item) => item.lineId === 'ln-walls')?.done, true);
   const reloaded = recoverAfterReload(JSON.parse(JSON.stringify(local)) as LocalDraws);
   assert.deepEqual(reloaded, local);
   assert.deepEqual(shownBook(reloaded), shown);

@@ -428,7 +428,7 @@ const commandInputs: Record<DrawCommandType, { properties: Record<string, FieldS
   apply_percent_complete: {
     properties: { drawId: drawIdField, lineId: lineIdField, percentCompleteBps: bps('Percent complete in basis points (5000 = 50%). Bills approved × percent − prior billing.', 10000) },
   },
-  mark_line_done: { properties: { lineId: lineIdField, done: { type: 'boolean', description: 'Legacy Done flag. Use finish_line or reopen_line for a fixed-price transfer.' } } },
+  mark_line_done: { properties: { lineId: lineIdField, done: { type: 'boolean', description: 'Done for lines outside fixed-price transfers. False also reopens a legacy line with no recorded release.' } } },
   finish_line: { properties: lineFinishFields },
   reopen_line: { properties: lineFinishFields },
   set_manual_cost: { properties: { lineId: lineIdField, manualCostCents: cents('Hand-entered cost to date in cents; null clears it.', true) } },
@@ -544,7 +544,7 @@ const commandText: Record<DrawCommandType, { title: string; description: string;
   bill_remainder: { title: 'Bill the remainder', description: 'Set this draft’s amount to the line’s billing limit less prior billing. On a fixed-price line this sets 100% complete.', app: 'Draws sheet: This Draw menu, Remainder' },
   set_line_note: { title: 'Set a Draw line note', description: 'Set or clear the note on one line of a draft Draw. Charged lines carry the note into the issued packet.', app: 'Draws sheet: Note, or the line panel on a phone' },
   apply_percent_complete: { title: 'Bill by percent complete', description: 'Bill a fixed-price line by percent complete: approved × percent − prior billing. Cost-Plus lines take an amount.', app: 'Draws sheet: %' },
-  mark_line_done: { title: 'Set the legacy Done flag', description: 'Set Done without moving money. For a fixed-price bid line use draws.line_finish_quote and draws.finish_line or draws.reopen_line.', app: 'Draws sheet: Done' },
+  mark_line_done: { title: 'Set Done for a line outside fixed-price transfers', description: 'Set Done without moving money or reopen a legacy line with no release. For a fixed-price finish use draws.line_finish_quote and draws.finish_line.', app: 'Draws sheet: Done' },
   finish_line: { title: 'Finish a fixed-price line', description: 'With the owner’s confirmed quote, finish a line and release its unused amount to Contingency, preserving its original bid and saved billing.', app: 'Draws sheet: Line item finished' },
   reopen_line: { title: 'Reopen a finished fixed-price line', description: 'With the owner’s confirmed quote, return its exact release from available Contingency and reopen billing. A shortfall leaves the line finished.', app: 'Draws sheet: Reopen line' },
   set_manual_cost: { title: 'Record hand-entered cost', description: 'Record hand-entered cost to date on a line (null clears it). Refused if Draws could not compute its target.', app: 'Draw Helper pane: Cost entered by hand' },

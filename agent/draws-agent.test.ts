@@ -332,14 +332,21 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
 
   // A finished line is closed: no more billing on it until it is reopened. The issued packet never changes.
   revision = ok(await call('draws.get_book', { jobId })).revision;
-  revision = ok(await call('draws.mark_line_done', { jobId, baseRevision: revision, requestId: `${jobId}-finish`, lineId: line.lineId, done: true })).revision;
   revision = ok(await call('draws.create_draft', { jobId, baseRevision: revision, requestId: `${jobId}-draft-2`, drawId: 'draw-2' })).revision;
+  const target = { drawId: 'draw-2', lineId: line.lineId };
+  const { data: quote } = ok(await call('draws.line_finish_quote', { jobId, ...target }));
+  const { confirmedCents } = quote as { confirmedCents: number };
+  revision = ok(await call('draws.finish_line', {
+    jobId, baseRevision: revision, requestId: `${jobId}-finish`, ...target, confirmedCents, confirmedRevision: revision,
+  })).revision;
   const closed = await call('draws.set_line_amount', { jobId, baseRevision: revision, requestId: `${jobId}-closed`, drawId: 'draw-2', lineId: line.lineId, currentCents: 100 });
-  refusedWith(closed, 'line_finished');
+  refusedWith(closed, 'line_billing_locked');
   refusedWith(await call('draws.bill_remainder', { ...remainderInput, baseRevision: revision, requestId: 'closed-remainder', drawId: 'draw-2' }), 'line_finished');
   if (!closed.ok) assert.match(closed.error.message, /reopen/i);
   assert.deepEqual(ok(await call('draws.reprint_packet', { jobId, drawId: 'draw-1' })).data, issue.snapshot);
-  revision = ok(await call('draws.mark_line_done', { jobId, baseRevision: revision, requestId: `${jobId}-reopen`, lineId: line.lineId, done: false })).revision;
+  revision = ok(await call('draws.reopen_line', {
+    jobId, baseRevision: revision, requestId: `${jobId}-reopen`, ...target, confirmedCents, confirmedRevision: revision,
+  })).revision;
   revision = ok(await call('draws.set_line_amount', { jobId, baseRevision: revision, requestId: `${jobId}-reopened`, drawId: 'draw-2', lineId: line.lineId, currentCents: 100 })).revision;
   ok(await call('draws.remove_draft', { jobId, baseRevision: revision, requestId: `${jobId}-drop-2`, drawId: 'draw-2' }));
   assert.deepEqual(ok(await call('draws.reprint_packet', { jobId, drawId: 'draw-1' })).data, issue.snapshot);
@@ -544,9 +551,9 @@ test('an agent accepts the estimate and bills a Draw through the CLI, and the ap
     await agentBillsCostPlus(call, 'SYN-COST-PLUS-CLI', api.appFetch, true);
 
     // Flags work too: a boolean flag, and a made-up requestId.
-    const book = ok(await call('draws.get_book', { jobId: 'SYN-JOB-DRAW-CLI' }));
+    const book = ok(await call('draws.get_book', { jobId: 'SYN-COST-PLUS-CLI' }));
     const lineId = ((book.data as { book: DrawBook }).book.lines[0]!).lineId;
-    const done = await runProjects(['draws.mark_line_done', '--jobId', 'SYN-JOB-DRAW-CLI', '--baseRevision', String(book.revision), '--lineId', lineId, '--done', 'true'], env);
+    const done = await runProjects(['draws.mark_line_done', '--jobId', 'SYN-COST-PLUS-CLI', '--baseRevision', String(book.revision), '--lineId', lineId, '--done', 'true'], env);
     assert.equal(done.code, 0, done.stdout);
     const doneBook = ok(JSON.parse(done.stdout) as OperationAnswer).book as DrawBook;
     assert.equal(doneBook.lines[0]?.done, true);

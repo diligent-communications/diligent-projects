@@ -176,13 +176,13 @@ test('an issued Draw reprints unchanged after later charges, row renames and edi
     { type: 'rename_line', lineId: 'ln-foundation', label: 'Foundation and footings' },
     { type: 'rename_line', lineId: 'ln-paint-b', label: 'Paint touch-up' },
     { type: 'set_manual_cost', lineId: 'ln-foundation', manualCostCents: 700_000 },
-    { type: 'mark_line_done', lineId: 'ln-paint-b', done: true },
     { type: 'create_draft', drawId: 'd2' },
     { acceptedTaxRate: 0 },
     { type: 'set_line_amount', drawId: 'd2', lineId: 'ln-foundation', currentCents: 200_000 },
     { type: 'add_contingency_row', drawId: 'd2', row: { taxable: true, rowId: 'c1', description: 'Added drain line', amountCents: 120_000, attributedLineId: 'ln-foundation', costCode: null } },
-    { type: 'issue_draw', drawId: 'd2' },
   );
+  book.lines.find((line) => line.lineId === 'ln-paint-b')!.done = true;
+  book = run(book, { type: 'issue_draw', drawId: 'd2' });
   assert.equal(JSON.stringify(reprintPacket(book, 'd1')), frozenJson, 'the first Draw reprints byte-for-byte');
 
   const second = reprintPacket(book, 'd2');

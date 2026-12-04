@@ -202,11 +202,13 @@ for (const { name, typed, closes, amountCents } of [
   { name: 'saves the typed amount first', typed: '23.45', closes: true, amountCents: 2345 },
   { name: 'keeps the refused text and leaves the line open', typed: '10000.01', closes: false, amountCents: 0 },
 ]) {
-  test(`Line finished ${name}`, async () => {
+  test(`Line finished on a Cost-Plus line ${name}`, async () => {
     const { finishDrawLine } = await vite.ssrLoadModule('/src/draws/DrawsSheet.tsx') as typeof import('./DrawsSheet.tsx');
     const lineId = 'ln-foundation';
     const drawId = 'd1';
-    let book = createDraft(syntheticDrawBook(), drawId);
+    const fixture = syntheticDrawBook();
+    Object.assign(findLine(fixture, lineId), { pricing: 'cost_plus', manualCostCents: 1_000_000, markupBps: 0 });
+    let book = createDraft(fixture, drawId);
     const entry = () => findDraw(book, drawId).entries.find((line) => line.lineId === lineId);
     const calls: DrawCommand['type'][] = [];
     let draft = typedDraft(typed, formatMoney(0), 'dirty');

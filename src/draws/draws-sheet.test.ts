@@ -55,6 +55,7 @@ test('Draws filter keeps grouped and attached row identities, bands, add rows an
     ] } });
   Object.assign(base.lines[2]!, { itemId: 'grading', itemCode: '0320', itemName: 'Excavation' });
   base.lines.push(...Array.from({ length: 7 }, (_, index) => ({ ...base.lines[4]!, lineId: `extra-${index}`, label: `Synthetic finish ${index}` })));
+  base.lines.find((line) => line.lineId === 'ln-paint-b')!.done = true;
   const book = run(base,
     { type: 'create_draft', drawId: 'd1' }, { type: 'create_draft', drawId: 'd2' },
     { type: 'add_change_order', changeOrder: { changeOrderId: 'extra-gate', description: 'Install a side gate', amountCents: 10_000, taxable: true, attributedLineId: 'ln-foundation' } },
@@ -64,7 +65,6 @@ test('Draws filter keeps grouped and attached row identities, bands, add rows an
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 2_400_000 },
     { type: 'set_line_amount', drawId: 'd2', lineId: 'extra-gate', currentCents: 1_200 },
     { type: 'set_line_note', drawId: 'd1', lineId: 'ln-walls', note: 'Wait for inspection' },
-    { type: 'mark_line_done', lineId: 'ln-paint-b', done: true },
   );
   const before = JSON.stringify(book);
   const packetBefore = JSON.stringify(buildDraftPacketPreview(book, 'd1'));
@@ -277,7 +277,8 @@ test('Draws sheet: the lines total sums approved, prior, this Draw and left, and
 });
 
 test('Draws sheet: a finished line is closed, and an issued Draw has no add row', () => {
-  const closed = run(fourTones(), { type: 'mark_line_done', lineId: 'ln-paint-b', done: true });
+  const closed = fourTones();
+  closed.lines.find((line) => line.lineId === 'ln-paint-b')!.done = true;
   const { sheet } = sheetFor(closed);
   assert.equal(sheet.find((row) => row.key === 'line:ln-paint-b')?.className, 'draws-line is-closed');
   const locked = sheetFor(closed, false).sheet;

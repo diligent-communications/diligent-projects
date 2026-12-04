@@ -610,6 +610,7 @@ const messages: Record<string, string> = {
   suggestion_missing: 'No amount is suggested for this line yet.',
   line_finished: 'This line is marked finished, so no more can be billed on it. Reopen the line to bill it again.',
   line_billing_locked: 'This line is finished. Reopen it to change its saved billing.',
+  line_finish_quote_required: 'Use Line item finished to review and confirm the amount. Agent callers use draws.line_finish_quote, then draws.finish_line.',
   line_finish_confirmation_required: 'Confirm the amount to return from Contingency before reopening this line.',
   line_finish_confirmation_stale: 'Draws changed since this amount was shown. Review the saved Draw and confirm again.',
   line_finish_amount_changed: 'The unused line balance could not be verified. Review the saved Draw and confirm again.',

@@ -130,6 +130,31 @@ test('four offline edits survive serialization, sync in order and replay without
   assert.deepEqual(drawTotals(final.book, '1'), totals);
 });
 
+test('an old queued Done request stays available as a refusal and keeps later edits', async (t) => {
+  const { access, add, sent, step, saved } = await setup(t, '1');
+  add(note('1', 825));
+  const device = access.get();
+  const old = { requestId: 'before-release-rule', command: { type: 'mark_line_done', lineId: doors, done: true }, sentBaseRevision: null } as const;
+  access.set({ ...device, queue: [old, ...device.queue] });
+  const before = await saved();
+  assert.equal(shownBook(access.get()).lines.find((line) => line.lineId === doors)?.done, false);
+
+  assert.equal(await step(), 'sent');
+  const refused = access.get();
+  assert.equal(refused.saveState, 'refused');
+  assert.equal(refused.refusal?.requestId, old.requestId);
+  assert.equal(refused.refusal?.code, 'line_finish_quote_required');
+  assert.deepEqual(refused.queue.map(({ requestId }) => requestId), [old.requestId, device.queue[0]!.requestId]);
+  assert.equal(sent[0]?.input.requestId, old.requestId);
+  assert.deepEqual(await saved(), before);
+
+  access.set(dropEdit(refused, old.requestId));
+  assert.equal(await step(), 'sent');
+  const after = await saved();
+  assert.equal(after.book.draws[0]?.entries.find((entry) => entry.lineId === doors)?.note, '825');
+  assert.equal(after.book.lineFinishMovements, undefined);
+});
+
 test('a lost answer is resolved by exact replay before pausing for the competing revision', async (t) => {
   const { access, add, sent, fault, step, saved, editServer, newId } = await setup(t, '1');
   add(note('1', 825));

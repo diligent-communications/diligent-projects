@@ -150,10 +150,10 @@ test('grouping changes the billable unit, with one frozen paper and cumulative i
   write('draws.bill_remainder', 'remainder', { drawId: 'next', lineId });
   const next = finish('next', [2400, 0, 1608, 2267, 133]);
   assert.equal(first.face.taxCents + next.face.taxCents, 198);
-  write('draws.mark_line_done', 'done', { lineId, done: true });
+  write('draws.create_draft', 'attribution', { drawId: 'attribution' });
+  write('draws.finish_line', 'done', { drawId: 'attribution', lineId, confirmedRevision: revision, confirmedCents: 0 });
   assert.equal(getBook().lines[0]?.done, true);
 
-  write('draws.create_draft', 'attribution', { drawId: 'attribution' });
   write('draws.add_change_order', 'order', { changeOrder: { changeOrderId: 'order', description: 'Synthetic order',
     amountCents: 50, taxable: false, attributedLineId: 'install' } });
   write('draws.add_contingency_row', 'charge', { drawId: 'attribution', row: { rowId: 'charge', description: 'Synthetic charge',

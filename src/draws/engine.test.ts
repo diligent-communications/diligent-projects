@@ -28,6 +28,8 @@ function context(): CommandContext {
     requestId: `req-${sequence}`,
     now: '2026-11-30T12:00:00.000Z',
     chargeId: `chg-${sequence}`,
+    baseRevision: 1,
+    lineTransferOwner: true,
   };
 }
 
@@ -37,6 +39,10 @@ function run(book: DrawBook, ...commands: (DrawCommand | { acceptedTaxRate: numb
 
 function rejects(fn: () => unknown, code: string) {
   assert.throws(fn, (error: unknown) => error instanceof DrawsError && error.code === code);
+}
+
+function withLegacyDone(book: DrawBook, lineId: string): DrawBook {
+  return { ...book, lines: book.lines.map((line) => line.lineId === lineId ? { ...line, done: true } : line) };
 }
 
 test('the amount box distinguishes cents from a percent with an adjacent suffix', () => {
@@ -64,7 +70,7 @@ test('fixed-price remainder replaces the draft amount and goes stale when earlie
   const row = drawHelperRow(book, 'later', lineId);
   assert.deepEqual([row.actualDrawCents, row.percentCompleteBps, row.unusedAllowanceCents], [200_000 + leftBefore, 10000, 0]);
   rejects(() => run(book, { type: 'set_line_amount', drawId: 'later', lineId, currentCents: 500_001 }), 'line_ceiling_exceeded');
-  book = run(book, { type: 'mark_line_done', lineId, done: true });
+  book = run(book, { type: 'finish_line', drawId: 'later', lineId, confirmedCents: 0, confirmedRevision: 1 });
   rejects(() => run(book, remainder), 'line_finished');
   assert.equal(drawHelperRow(book, 'later', lineId).actualDrawCents, 500_000);
 });
@@ -187,16 +193,16 @@ test('percent complete suggests approved × percent − prior, and $0 leaves the
   assert.deepEqual(before, syntheticDrawBook(), 'commands never mutate their input');
 });
 
-test('a line marked done keeps its approved amount, prior billing and unused allowance', () => {
+test('a legacy finished line keeps its approved amount, prior billing and unused allowance', () => {
   let book = run(
     syntheticDrawBook(),
     { type: 'create_draft', drawId: 'd1' },
     { acceptedTaxRate: 0 },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-grading', currentCents: 250_000 },
     { type: 'issue_draw', drawId: 'd1' },
-    { type: 'mark_line_done', lineId: 'ln-grading', done: true },
     { type: 'create_draft', drawId: 'd2' },
   );
+  book = withLegacyDone(book, 'ln-grading');
   const row = drawHelperRow(book, 'd2', 'ln-grading');
   assert.equal(row.done, true);
   assert.equal(row.approvedCents, 300_000);
@@ -207,17 +213,17 @@ test('a line marked done keeps its approved amount, prior billing and unused all
   assert.equal(drawHelperRow(book, 'd2', 'ln-grading').unusedAllowanceCents, 50_000);
 });
 
-test('a finished line refuses new billing with its own code until it is reopened', () => {
+test('a legacy finished line refuses new billing with its own code until it is reopened', () => {
   let book = run(
     syntheticDrawBook(),
     { type: 'create_draft', drawId: 'd1' },
     { acceptedTaxRate: 0 },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-grading', currentCents: 250_000 },
     { type: 'issue_draw', drawId: 'd1' },
-    { type: 'mark_line_done', lineId: 'ln-grading', done: true },
     { type: 'create_draft', drawId: 'd2' },
     { acceptedTaxRate: 0 },
   );
+  book = withLegacyDone(book, 'ln-grading');
   rejects(() => run(book, { type: 'set_line_amount', drawId: 'd2', lineId: 'ln-grading', currentCents: 1 }), 'line_finished');
   rejects(() => run(book, { type: 'apply_percent_complete', drawId: 'd2', lineId: 'ln-grading', percentCompleteBps: 10_000 }), 'line_finished');
   assert.match(errorMessage(new DrawsError('line_finished')), /reopen/i);
@@ -237,14 +243,14 @@ test('a finished line refuses new billing with its own code until it is reopened
   assert.deepEqual(issueBlockers(book, 'd2'), []);
 });
 
-test('a draft amount already on a line when it is finished stands, and can be lowered but not raised', () => {
+test('a draft amount on a legacy finished line can be lowered but not raised', () => {
   let book = run(
     syntheticDrawBook(),
     { type: 'create_draft', drawId: 'd1' },
     { acceptedTaxRate: 0 },
     { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-grading', currentCents: 100_000 },
-    { type: 'mark_line_done', lineId: 'ln-grading', done: true },
   );
+  book = withLegacyDone(book, 'ln-grading');
   assert.equal(drawHelperRow(book, 'd1', 'ln-grading').actualDrawCents, 100_000);
   rejects(() => run(book, { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-grading', currentCents: 100_001 }), 'line_finished');
   book = run(book, { type: 'set_line_amount', drawId: 'd1', lineId: 'ln-grading', currentCents: 60_000 });
@@ -265,11 +271,12 @@ test('finishing or reopening a line never changes an issued Draw', () => {
   );
   const issued = structuredClone(book.draws.find((draw) => draw.drawId === 'd1'));
   const totals = drawTotals(book, 'd1');
-  book = run(book, { type: 'mark_line_done', lineId: 'ln-grading', done: true });
+  book = run(book, { type: 'create_draft', drawId: 'd2' },
+    { type: 'finish_line', drawId: 'd2', lineId: 'ln-grading', confirmedCents: 50_000, confirmedRevision: 1 });
   assert.deepEqual(book.draws.find((draw) => draw.drawId === 'd1'), issued);
   assert.deepEqual(drawTotals(book, 'd1'), totals);
   assert.equal(drawHelperRow(book, 'd1', 'ln-grading').actualDrawCents, 250_000);
-  book = run(book, { type: 'mark_line_done', lineId: 'ln-grading', done: false });
+  book = run(book, { type: 'reopen_line', drawId: 'd2', lineId: 'ln-grading', confirmedCents: 50_000, confirmedRevision: 1 });
   assert.deepEqual(book.draws.find((draw) => draw.drawId === 'd1'), issued);
   assert.deepEqual(drawTotals(book, 'd1'), totals);
 });
