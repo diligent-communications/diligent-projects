@@ -144,6 +144,13 @@ async function screen(t: TestContext, draft: EstimateDraft, pending: PendingEsti
       assert.ok(button, `an enabled ${label} button`);
       button.click();
     },
+    /** A person's Revert under one line's row. */
+    clickRevert: (lineId: string) => {
+      const button = [container, ...slots].flatMap((root) => Array.from(root.querySelectorAll('.cell-message-revert') as unknown as ArrayLike<HTMLButtonElement>))
+        .find((element) => element.closest(`[data-line-id="${lineId}"]`));
+      assert.ok(button, `a Revert under ${lineId}`);
+      button.click();
+    },
     /** The input a person sees with this label, in the sheet or the Helper pane. */
     input: (label: string) => {
       const found = [container, pane, ...slots].map((root) => root.querySelectorAll(`input[aria-label="${label}"]`)[0]).find(Boolean);
@@ -489,4 +496,125 @@ test('leaving the Estimate screen after the link answered still drops only that 
   assert.deepEqual(page.pending().manualCostFields, pending.manualCostFields, 'the other typed text stays on the Job page');
   assert.equal(page.reverts().length, 0, 'the screen and its links are gone');
   assert.equal(page.edits(), 0);
+});
+
+/** A line saved with a $1.00 manual cost whose calculated cost is out of range, so Reconnect is refused. */
+function refusedReconnectFixture() {
+  const draft = setQuantity(setManualCost(deriveDraft(template, 'SYN-REFUSED-RECONNECT'), 'exterior-doors', 100), 'exterior-doors', 20_000_000);
+  const pending: PendingEstimateEdits = { ...noPendingEstimateEdits, quantityFields: { materials: { text: '12x', error: pendingQuantityMessage(10_000), quantity: 10_000, committed: 10_000 } } };
+  return { draft, pending };
+}
+const refusedMessage = 'The calculated cost is outside the range this estimate can store. The line keeps its manual cost.';
+
+test('a refused Reconnect shows a Manual cost Revert with no typed value, and the paired page offers it to an agent', async (t) => {
+  const { draft, pending } = refusedReconnectFixture();
+  const page = await screen(t, draft, pending, { device: true });
+  await page.openAll();
+  await act(async () => page.focus('Exterior doors quantity'));
+  await page.settle();
+  await act(async () => page.click('Reconnect'));
+  await page.settle();
+  assert.match(page.text(), /The calculated cost is outside the range this estimate can store/);
+  const scan = (await page.adapter!.scan())!;
+  const { reverts } = scan.value as { reverts: Array<{ action: string; field: string; lineId: string; message: string }> };
+  const offer = reverts.find((item) => item.lineId === 'exterior-doors');
+  assert.ok(offer, 'the refused Reconnect Revert is offered');
+  assert.equal(offer.field, 'manual_cost_refusal');
+  assert.equal(offer.message, refusedMessage);
+  assert.ok(scan.actions.some(({ action }) => action === offer.action));
+});
+
+/** The paired Estimate with the Exterior doors Reconnect refused, as a person leaves it. */
+async function refusedReconnectScreen(t: TestContext) {
+  const { draft, pending } = refusedReconnectFixture();
+  const page = await screen(t, draft, pending, { device: true });
+  await page.openAll();
+  await act(async () => page.focus('Exterior doors quantity'));
+  await page.settle();
+  await act(async () => page.click('Reconnect'));
+  await page.settle();
+  return { page, draft, pending };
+}
+
+test('the production refusal Revert clears only that message, keeping the saved manual cost, its Reconnect and other typed text', async (t) => {
+  const { page, pending } = await refusedReconnectScreen(t);
+  const { outcome, applied, answers } = await runRevert(page, 'manual_cost_refusal', 'exterior-doors', () => {});
+  assert.deepEqual(answers, [true]);
+  assert.deepEqual(outcome, { status: 'applied_on_device' });
+  assert.equal(applied, 1);
+  assert.doesNotMatch(page.text(), /outside the range this estimate can store/, 'the message is gone from the row and the pane');
+  assert.equal(page.input('Exterior doors manual cost').value, '1.00', 'the manual cost stays');
+  assert.ok(page.reverts().every(({ lineId }) => lineId !== 'exterior-doors'), 'the Revert link and its choice are gone together');
+  assert.deepEqual(page.pending(), pending, 'typed text and its message stay');
+  assert.equal(page.edits(), 0, 'the saved draft is not changed');
+  // Reconnect is still offered, and refused again by name.
+  await act(async () => page.click('Reconnect'));
+  await page.settle();
+  assert.match(page.text(), /outside the range this estimate can store/);
+});
+
+test('a refusal Revert read before the same words were shown again is refused and keeps the newer message', async (t) => {
+  const { page } = await refusedReconnectScreen(t);
+  const scan = (await page.adapter!.scan())!;
+  const { reverts } = scan.value as { reverts: Array<{ action: string; lineId: string; shown?: number }> };
+  const offer = reverts.find((item) => item.lineId === 'exterior-doors')!;
+  // The person reverts the message and presses Reconnect again: the same words, a new showing.
+  await act(async () => page.clickRevert('exterior-doors'));
+  await page.settle();
+  assert.doesNotMatch(page.text(), /outside the range this estimate can store/);
+  await act(async () => page.click('Reconnect'));
+  await page.settle();
+  const again = (await page.adapter!.scan())!;
+  const newer = (again.value as typeof scan.value & { reverts: Array<{ lineId: string; shown?: number }> }).reverts.find((item) => item.lineId === 'exterior-doors')!;
+  assert.notEqual(newer.shown, offer.shown, 'a new showing has its own number');
+  assert.notEqual(again.version, scan.version);
+  let applied = 0;
+  const outcome = await page.adapter!.run({ requestId: 'synthetic-refusal-stale', subject: scan.subject, version: scan.version, action: offer.action, token: 'synthetic', expiresAt: Date.now() + 60_000 },
+    () => { applied += 1; }, () => true);
+  assert.deepEqual(refusedChanged(outcome), changed);
+  assert.equal(applied, 0);
+  assert.match(page.text(), /outside the range this estimate can store/, 'the newer message stays');
+});
+
+test('a Reconnect pressed again after the refusal Revert answered shows a newer message, and the action does not report applied', async (t) => {
+  const { page } = await refusedReconnectScreen(t);
+  const { outcome, applied, answers } = await runRevert(page, 'manual_cost_refusal', 'exterior-doors', () => {}, {
+    afterAnswer: () => page.click('Reconnect'),
+  });
+  assert.deepEqual(answers, [true]);
+  assert.deepEqual(refusedChanged(outcome), changed);
+  assert.equal(applied, 0);
+  assert.match(page.text(), /outside the range this estimate can store/, 'the newer message stays');
+});
+
+test('a refusal Revert whose removal has not rendered when its wait ends is unknown and claims nothing', async (t) => {
+  const { page } = await refusedReconnectScreen(t);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { outcome, applied, answers } = await runRevert(page, 'manual_cost_refusal', 'exterior-doors', () => {}, {
+    afterAnswer: () => t.mock.timers.tick(2_001), holdRender: true,
+  });
+  assert.deepEqual(answers, [true]);
+  assert.deepEqual(outcome, notConfirmed);
+  assert.equal(applied, 0);
+  assert.equal(page.edits(), 0);
+});
+
+test('leaving the Estimate screen after the refusal Revert answered takes the message with it, so the outcome is unknown', async (t) => {
+  const { page, pending } = await refusedReconnectScreen(t);
+  const { outcome, applied, answers } = await runRevert(page, 'manual_cost_refusal', 'exterior-doors', () => {}, {
+    afterAnswer: () => page.leaveScreen(),
+  });
+  assert.deepEqual(answers, [true]);
+  assert.deepEqual(outcome, notConfirmed);
+  assert.equal(applied, 0);
+  assert.deepEqual(page.pending(), pending, 'typed text stays on the Job page');
+  assert.equal(page.edits(), 0);
+});
+
+test('a refusal Revert after the person already reverted the message is refused', async (t) => {
+  const { page } = await refusedReconnectScreen(t);
+  const { outcome, applied, answers } = await runRevert(page, 'manual_cost_refusal', 'exterior-doors', () => page.clickRevert('exterior-doors'));
+  assert.deepEqual(answers, []);
+  assert.deepEqual(refusedChanged(outcome), changed);
+  assert.equal(applied, 0);
 });

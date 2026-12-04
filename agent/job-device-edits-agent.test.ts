@@ -188,6 +188,9 @@ async function fixture(t: TestContext) {
     // The Estimate screen's typed text per job, and the Revert links it shows for that text, as EstimateScreen mounts them.
     const pending = new Map<string, PendingEstimateEdits>();
     const links = new Map<string, () => void>();
+    // The screen's refused Manual cost messages, by job and line, each with its showing.
+    const refusals = new Map<string, { message: string; shown: number }>();
+    let showings = 0;
     // While set, a link answers for its text but its drop waits here, as a queued React update waits for its render.
     let queuedDrops: Array<() => void> | null = null;
     const typedOf = (jobId: string) => pending.get(jobId) ?? noPendingEstimateEdits;
@@ -247,6 +250,35 @@ async function fixture(t: TestContext) {
         }));
       },
       typed: (jobId: string) => typedText(typedOf(jobId)),
+      /**
+       * A refused Manual cost action's message on a line with no unapplied text, with the Revert link the row shows for
+       * it. Each call is a new showing; the agent's Revert removes only the showing it was read for.
+       */
+      refuse(jobId: string, lineId: string, message: string, applied: number | null, text: string) {
+        const key = `${jobId}/manual_cost_refusal/${lineId}`;
+        links.get(key)?.();
+        const shown = ++showings;
+        refusals.set(key, { message, shown });
+        links.set(key, choices.get(jobId)!.registerRevert({
+          field: 'manual_cost_refusal', lineId, text, applied, message, shown,
+          revert: (expected) => {
+            if (refusals.get(key)?.message !== expected || refusals.get(key)?.shown !== shown) return false;
+            refusals.delete(key);
+            links.get(key)?.();
+            links.delete(key);
+            return true;
+          },
+          rendered: () => refusals.get(key),
+        }));
+      },
+      /** The person's own Revert under the refused line. */
+      dismiss(jobId: string, lineId: string) {
+        const key = `${jobId}/manual_cost_refusal/${lineId}`;
+        refusals.delete(key);
+        links.get(key)?.();
+        links.delete(key);
+      },
+      refusal: (jobId: string, lineId: string) => refusals.get(`${jobId}/manual_cost_refusal/${lineId}`),
       /** Hold each answered link's drop unrendered until `renderDrops`, as a page that has not rendered yet. */
       holdDrops() { queuedDrops = []; },
       heldDrops: () => queuedDrops?.length ?? 0,
@@ -791,4 +823,74 @@ test('a Revert whose drop has not rendered within its wait is unknown and never 
 
   assert.deepEqual(a.record(jobId), tabRecord, 'the tab copy and its revisions are untouched');
   assert.deepEqual(ok<{ revision: number; snapshot: JobSnapshot }>(await fx.cli('job.read', { jobId })), savedJob);
+});
+
+test('a refused Reconnect Revert with no typed value clears only that message through the CLI and MCP, on its own tab and showing', async (t) => {
+  const fx = await fixture(t);
+  const a = fx.tab('a');
+  const b = fx.tab('b');
+  const jobId = 'synthetic-refused-reconnect';
+  fx.seed('job.create', { jobId, ...details });
+  fx.seed('estimate.start', { jobId, baseRevision: 1, requestId: 'refusal-start' });
+  fx.seed('estimate.set_manual_cost', { jobId, baseRevision: 2, requestId: 'refusal-cost', lineId: 'exterior-doors', manualCostCents: 100 });
+  fx.seed('estimate.set_quantity', { jobId, baseRevision: 3, requestId: 'refusal-qty', lineId: 'exterior-doors', quantityThousandths: 20_000_000_000 });
+  const savedJob = ok<{ revision: number; snapshot: JobSnapshot }>(await fx.cli('job.read', { jobId }));
+  await a.open(jobId);
+  await b.open(jobId);
+  const message = 'The calculated cost is outside the range this estimate can store. The line keeps its manual cost.';
+  a.type(jobId, { field: 'quantity', lineId: 'materials', text: '12x', applied: '10', message: pendingQuantityMessage(10_000) });
+  a.refuse(jobId, 'exterior-doors', message, 100, '1.00');
+  const tabRecord = structuredClone(a.record(jobId));
+  await a.settle();
+  await b.settle();
+
+  const shown = await fx.read(fx.mcp, a.subject(jobId));
+  const offered = shown.value.reverts?.find(({ field }) => field === 'manual_cost_refusal');
+  assert.deepEqual(offered, { action: 'revert_manual_cost_refusal_1', field: 'manual_cost_refusal', lineId: 'exterior-doors', text: '1.00', applied: 100, message, shown: 1 });
+  assert.deepEqual(await fx.read(fx.cli, a.subject(jobId)), shown, 'the CLI and MCP read the same');
+  const other = await fx.read(fx.mcp, b.subject(jobId));
+  assert.deepEqual([other.actions, other.value.reverts], [[], []]);
+  refused(await fx.cli('device_edits.act', { ...fx.request(shown, 'revert_manual_cost_refusal_1'), subject: other.subject }), 'wrong_session');
+
+  // A read taken before the person reverted and pressed Reconnect again names the old showing: refused, newer message kept.
+  a.dismiss(jobId, 'exterior-doors');
+  a.refuse(jobId, 'exterior-doors', message, 100, '1.00');
+  const stale = fx.request(shown, 'revert_manual_cost_refusal_1');
+  ok(await fx.cli('device_edits.act', stale));
+  await a.settle();
+  const staleResult = await fx.result(fx.mcp, stale.requestId);
+  assert.deepEqual([staleResult.status, staleResult.cause?.code], ['refused', 'device_state_changed']);
+  assert.equal(a.refusal(jobId, 'exterior-doors')?.shown, 2);
+
+  // The current showing through the CLI: only the message goes.
+  const current = await fx.read(fx.cli, a.subject(jobId));
+  const input = fx.request(current, 'revert_manual_cost_refusal_1');
+  const accepted = ok(await fx.cli('device_edits.act', input));
+  await a.settle();
+  assert.equal((await fx.result(fx.mcp, input.requestId)).status, 'applied_on_device');
+  assert.equal(a.refusal(jobId, 'exterior-doors'), undefined);
+  assert.deepEqual(a.typed(jobId).map(({ field, text }) => [field, text]), [['quantity', '12x']], 'other typed text stays');
+  assert.deepEqual(a.record(jobId), tabRecord, 'the tab copy, manual cost and revision are untouched');
+  const after = await fx.read(fx.mcp, a.subject(jobId));
+  assert.deepEqual(after.value.reverts?.map(({ field }) => field), ['quantity']);
+
+  // The person presses Reconnect again. The same request from either client is the same receipt and never runs again.
+  a.refuse(jobId, 'exterior-doors', message, 100, '1.00');
+  assert.deepEqual(ok(await fx.mcp('device_edits.act', input)), accepted);
+  await a.settle();
+  assert.equal((await fx.result(fx.cli, input.requestId)).status, 'applied_on_device');
+  assert.equal(a.refusal(jobId, 'exterior-doors')?.shown, 3, 'the newer message stays');
+
+  // Off the Estimate screen, and once the tab closes, nothing is offered.
+  a.showScreen(false);
+  await a.settle();
+  assert.deepEqual((await fx.read(fx.cli, a.subject(jobId))).actions, []);
+  a.showScreen(true);
+  await a.settle();
+  const last = await fx.read(fx.mcp, a.subject(jobId));
+  await a.page.close();
+  await b.page.close();
+  refused(await fx.mcp('device_edits.act', fx.request(last, 'revert_manual_cost_refusal_1', 'refusal-after-close')), 'device_not_live');
+
+  assert.deepEqual(ok<{ revision: number; snapshot: JobSnapshot }>(await fx.mcp('job.read', { jobId })), savedJob);
 });

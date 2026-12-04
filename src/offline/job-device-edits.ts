@@ -119,26 +119,38 @@ export function retrySync(workspace: JobWorkspace): Promise<LocalRecord | null> 
 
 export type JobChoice = 'keep_this_tab' | 'use_other_tab' | 'keep_browser_copy' | 'use_api_copy' | 'retry';
 
-/** The cell a mounted Revert link belongs to, with what it holds as shown on the screen. */
+/**
+ * The cell a mounted Revert link belongs to, with what it holds as shown on the screen. `manual_cost_refusal` is the
+ * Revert under a refused Manual cost action, such as Reconnect, when the box holds no unapplied text: it clears only
+ * that showing of the message.
+ */
 export type TypedRevertTarget = {
-  field: 'quantity' | 'manual_cost';
+  field: 'quantity' | 'manual_cost' | 'manual_cost_refusal';
   lineId: string;
-  /** The typed text that is not applied. */
+  /** The typed text that is not applied; for a refusal, the Manual cost box as shown. */
   text: string;
   /** The applied value the text was typed against: the Qty cell's text, or the manual cost in cents. */
   applied: string | number | null;
   /** The message beside the Revert link. */
   message: string;
+  /** For a refusal, which showing of the message this is: the same words shown again are a new showing. */
+  shown?: number;
 };
 
 /**
  * A Revert link the Estimate screen shows for typed Quantity or Manual cost text. `revert` drops that text only while
  * the cell still holds `expected`, and reports whether it did; newer typing is never discarded.
  */
-export type TypedRevertChoice = TypedRevertTarget & { revert: (expected: string) => boolean };
+export type TypedRevertChoice = TypedRevertTarget & {
+  /** Queues the drop, or for a refusal the message's removal, only while the link shows `expected` text or message. */
+  revert: (expected: string) => boolean;
+  /** For a refusal: the line's message as the screen last rendered it, undefined once none, or null once the screen is gone. */
+  rendered?: () => { message: string; shown: number } | undefined | null;
+};
 
 const revertKey = ({ field, lineId }: Pick<TypedRevertTarget, 'field' | 'lineId'>) => `${field}/${lineId}`;
-const revertDetails = ({ field, lineId, text, applied, message }: TypedRevertTarget): TypedRevertTarget => ({ field, lineId, text, applied, message });
+const revertDetails = ({ field, lineId, text, applied, message, shown }: TypedRevertTarget): TypedRevertTarget =>
+  field === 'manual_cost_refusal' ? { field, lineId, text, applied, message, shown } : { field, lineId, text, applied, message };
 
 /** The choices the recovery panel and the status footer show for this copy right now. */
 export function jobOffers(record: LocalRecord, screenOpen: boolean, checking: boolean): Array<DeviceOffer & { action: JobChoice }> {
@@ -290,7 +302,7 @@ export function createJobDeviceActions(options: {
   function typedReverts() {
     if (!options.screenOpen()) return [];
     const shown = [...mountedReverts.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, choices]) => choices.at(-1)!);
-    const counts = { quantity: 0, manual_cost: 0 };
+    const counts = { quantity: 0, manual_cost: 0, manual_cost_refusal: 0 };
     return shown.map((choice) => ({
       action: `revert_${choice.field}_${++counts[choice.field]}`,
       target: revertDetails(choice),
@@ -327,6 +339,20 @@ export function createJobDeviceActions(options: {
   }
 
   /**
+   * What the page renders for the read target after its link answered: still `kept`, `dropped` by the queued change,
+   * a `newer` value or message in its place, or `lost` with the screen that held it.
+   */
+  function renderedTarget(choice: TypedRevertChoice, observed: TypedRevertTarget): 'kept' | 'dropped' | 'newer' | 'lost' {
+    if (observed.field === 'manual_cost_refusal') {
+      const entry = choice.rendered ? choice.rendered() : null;
+      if (entry === null) return 'lost';
+      return !entry ? 'dropped' : entry.shown === observed.shown && entry.message === observed.message ? 'kept' : 'newer';
+    }
+    const text = renderedText(observed);
+    return text === observed.text ? 'kept' : text === undefined ? 'dropped' : 'newer';
+  }
+
+  /**
    * Revert one cell's typed text exactly as the screen's link does, for the cell, text and applied value that were
    * read. The link must still be mounted with the same target now, after every awaited read.
    *
@@ -337,21 +363,27 @@ export function createJobDeviceActions(options: {
    *   after the link answered is ordered after it, and applying a value changes the draft;
    * - no text on a changed draft: the page may have pruned or applied it, so this drop is not claimed;
    * - the drop not rendered within the wait: it may still run, so nothing is claimed.
+   *
+   * A refusal's Revert works the same way on the screen's message for that line: it removes only the showing that was
+   * read, never typed text, and a newer message, even in the same words, is refused. A screen that unmounts takes the
+   * message with it, so that outcome is unknown too.
    */
   async function revertTyped(action: string, observed: TypedRevertTarget, draft: LocalRecord['snapshot']['draft'], applied: () => void): Promise<DeviceOutcome> {
     const current = typedReverts().find((item) => item.action === action);
     if (!current || canonicalJson(current.target) !== canonicalJson(observed)) return changed();
-    if (!current.choice.revert(observed.text)) return changed();
+    const { choice } = current;
+    if (!choice.revert(observed.field === 'manual_cost_refusal' ? observed.message : observed.text)) return changed();
     const deadline = Date.now() + revertSettleMs;
-    let text = renderedText(observed);
-    // While the cell still shows the observed text the guarded drop has not rendered: it drops that exact text.
-    while (text === observed.text) {
-      // The drop is still queued and may yet run.
+    let shown = renderedTarget(choice, observed);
+    // While the cell still shows what was read the guarded change has not rendered: it removes exactly that.
+    while (shown === 'kept') {
+      // The change is still queued and may yet run.
       if (Date.now() > deadline) return unknownNotConfirmed;
       await new Promise((resolve) => setTimeout(resolve, 0));
-      text = renderedText(observed);
+      shown = renderedTarget(choice, observed);
     }
-    if (text !== undefined) return changed();
+    if (shown === 'newer') return changed();
+    if (shown === 'lost') return unknownNotConfirmed;
     if (workspace.get()?.snapshot.draft !== draft) return unknownNotConfirmed;
     applied();
     return appliedOnDevice;
