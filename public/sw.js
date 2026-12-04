@@ -1,4 +1,6 @@
-const CACHE = 'estimate-shell-v7';
+const CACHE = 'estimate-shell-v8';
+// The installed app's identity: its manifest and the icons the manifest names, kept for an offline start.
+const APP_FILES = ['/manifest.webmanifest', '/icons/projects.svg', '/icons/projects-192.png', '/icons/projects-512.png'];
 
 async function fresh(response) {
   const headers = new Headers(response.headers);
@@ -13,7 +15,7 @@ async function fresh(response) {
 }
 
 function assetUrls(html) {
-  const urls = new Set(['/', '/sw.js']);
+  const urls = new Set(['/', '/sw.js', ...APP_FILES]);
   for (const match of html.matchAll(/(?:src|href)="([^"]+)"/g)) {
     const path = match[1];
     // Keep the built app, pinned grid and theme boot script available for an offline reload.

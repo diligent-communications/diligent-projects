@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { resolve } from 'node:path';
+import { createAppFiles } from './app-files.ts';
 import { recoverAttachmentStages, type RecoveryResult } from './attachment-stage.ts';
 import { committedPaperDigests } from './backup.ts';
 import { recoverBillDocumentStages, type BillStageRecovery } from './bill-document-stage.ts';
@@ -13,10 +13,19 @@ import {
   recoverWordingStages, type JobsStageRecovery,
 } from './jobs-stage.ts';
 import { handleApi } from './local-api.ts';
+import { listenerOptions } from './listen-options.ts';
 import { catchUpInvoicePapers, catchUpProposalPapers } from './paper-operations.ts';
 import { recoverPaperScratch, recoverPaperStages, type ScratchRecovery } from './paper-scratch.ts';
+import { claimStore } from './store-owner.ts';
 
-const store = createJobStore(resolve(process.cwd(), 'data'));
+// With no arguments this is the default listener: port 5199 and data/ under the working folder. --port and --data name
+// another loopback origin and its own store, and --web serves the built app on that origin (server/listen-options.ts).
+const options = listenerOptions(process.argv.slice(2), process.cwd());
+const origin = `http://127.0.0.1:${options.port}`;
+const appFiles = options.webRoot ? createAppFiles(options.webRoot, origin) : null;
+const store = createJobStore(options.directory);
+/** Set once this process holds the data folder's claim and has recovered it. Nothing is served before then. */
+let serving = false;
 /** How often the idle listener retries the attachment, logo, bill-document, paper keep and JSON save stages Windows held. */
 const attachmentRecoveryIntervalMs = 30_000;
 
@@ -89,6 +98,22 @@ function recoverStages(directory: string) {
 }
 
 const server = createServer((request, response) => {
+  if (!serving) {
+    // Not reached in practice: the claim settles before the first request turn. A request is never handled unclaimed.
+    response.writeHead(503, { 'content-type': 'application/json; charset=utf-8' });
+    response.end(JSON.stringify({ error: 'local_api_starting' }));
+    return;
+  }
+  const path = new URL(request.url || '/', origin).pathname;
+  if (appFiles && path !== '/api' && !path.startsWith('/api/')) {
+    try {
+      appFiles(request, response);
+    } catch {
+      if (!response.headersSent) response.writeHead(500);
+      response.end();
+    }
+    return;
+  }
   handleApi(store, request, response).catch((error: unknown) => {
     const message = error instanceof Error ? error.message : 'local_api_failed';
     response.writeHead(message === 'body_too_large' ? 413 : 500, { 'content-type': 'application/json; charset=utf-8' });
@@ -96,9 +121,30 @@ const server = createServer((request, response) => {
   });
 });
 
-server.listen(5199, '127.0.0.1', () => {
+// A port already taken (another listener, or any other program) declines the start before any store work.
+function declineStart(error: Error) {
+  process.stderr.write(`local api did not start on ${origin}: ${error.message}\n`);
+  process.exitCode = 1;
+}
+server.once('error', declineStart);
+
+server.listen(options.port, '127.0.0.1', () => {
+  server.off('error', declineStart);
+  // The port alone does not make this the folder's only writer: another port can name the same folder, or the same
+  // folder by another name. Claim the resolved folder first; a listener that cannot is stopped before any recovery,
+  // catch-up or request, and the system drops the claim when this process ends, however it ends.
+  claimStore(store.directory, ownStore, (error, inUse) => {
+    const reason = inUse
+      ? `data folder ${store.directory} is open in another listener`
+      : `data folder ${store.directory} could not be claimed: ${error.message}`;
+    declineStart(new Error(reason));
+    server.close();
+  });
+});
+
+function ownStore() {
   // The listener owns the data-directory writer role. Recover synchronously before serving
-  // requests or announcing readiness, so a duplicate launch that loses the bind cannot write.
+  // requests or announcing readiness, so a duplicate launch that loses the bind or the claim cannot write.
   reportAttachmentStages(recoverAttachmentStages(store.directory));
   reportLogoStages(recoverLogoStages(store.directory));
   reportBillDocumentStages(recoverBillDocumentStages(store.directory));
@@ -135,5 +181,8 @@ server.listen(5199, '127.0.0.1', () => {
   } catch (error) {
     process.stderr.write(`proposal paper catch-up skipped: ${error instanceof Error ? error.message : String(error)}\n`);
   }
-  process.stdout.write(`local api pid ${process.pid} http://127.0.0.1:5199\n`);
-});
+  const named = options.configured ? ` data ${store.directory}` : '';
+  const app = options.webRoot ? ` app ${options.webRoot}` : '';
+  serving = true;
+  process.stdout.write(`local api pid ${process.pid} ${origin}${named}${app}\n`);
+}
