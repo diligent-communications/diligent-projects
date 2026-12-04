@@ -13,6 +13,7 @@ import './design/paper.css';
 import { JobApp } from './ui/JobApp';
 import { deviceStorage, discardOldLayouts } from './grid/layout';
 import { startDeviceEdits } from './offline/device-edits-bridge';
+import { startScheduleProfile } from './offline/schedule-profile';
 import { startAppearance } from './theme/appearance.ts';
 import './ui/job.css';
 import './billing/billing.css';
@@ -29,6 +30,7 @@ if (!root) throw new Error('missing_root');
 const storage = deviceStorage();
 startAppearance(window, storage);
 discardOldLayouts(storage);
+startScheduleProfile();
 startDeviceEdits();
 
 createRoot(root).render(
