@@ -1,5 +1,5 @@
 import {
-  attributedDrawLine,
+  attributedDrawLabel,
   contingencyCents,
   contingencyLedger,
   drawTotals,
@@ -21,6 +21,7 @@ import {
   type DrawAuthorization, type FinalBilling, type PacketCostPlusLine, type PacketGroup, type ScheduleValueRow,
 } from './model.ts';
 import { freezeDrawPaper, scheduleScope, scheduleValues } from './packet-values.ts';
+import { ownerContractAmounts } from './owner-items.ts';
 
 export { checkedAdd, checkedSum };
 
@@ -372,6 +373,8 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
     contract: finalBilling(contractCents, contractBilledCents),
     overall: finalBilling(checkedAdd(contractCents, costPlusTotals.estimateCents), billedToDate),
   } : undefined;
+  const ownerAmounts = book.ownerItemAdjustments?.length ? ownerContractAmounts(book) : null;
+  const includedAdjustments = book.acceptedPackets?.at(-1)?.ownerAdjustmentCount ?? 0;
   const packet: ReturnType<typeof buildDrawPacket> = {
     schema: 'draw-packet/v2',
     amountsIncludeTax: true,
@@ -391,6 +394,9 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
     pricing: book.pricing ?? 'fixed_price',
     costPlus,
     costs,
+    ...(ownerAmounts && { ownerAdjustments: { ...ownerAmounts, entries: book.ownerItemAdjustments!.map(({ owner, at, deltaCents }, index) => ({
+      label: owner.label, at, deltaCents, ...(index < includedAdjustments && { includedInAcceptance: true as const }),
+    })) } }),
     ...(book.amountsIncludeTax ? { paper: freezeDrawPaper(sections, meta.authorization,
       billedChangeOrders(changeOrders).length ? meta.changeOrderAuthorization : undefined, hadPool) } : {}),
     charges: totals.charges,
@@ -408,7 +414,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
         description: row.description,
         amountCents: row.amountCents,
         attributedLineId: row.attributedLineId,
-        attributedLabel: row.attributedLineId ? attributedDrawLine(book, row.attributedLineId)?.label ?? null : null,
+        attributedLabel: row.attributedLineId ? attributedDrawLabel(book, row.attributedLineId) : null,
         costCode: row.costCode,
       })),
     },

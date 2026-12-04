@@ -202,7 +202,7 @@ test('Estimate owner items use the same revisioned write in the app, HTTP, CLI a
     const draft = deriveDraft(template, jobId);
     const line = draft.lines[0]!;
     api.store.createJob(jobId, { jobId, customerName: 'Synthetic Customer', customerPhone: '', siteLabel: '1 Synthetic Way', templateId: template.id,
-      documents: [], draft: { ...draft, taxRateBps: 0, lines: [
+      documents: [], draft: { ...draft, taxRateBps: 0, items: draft.items.filter(({ itemId }) => itemId === line.itemId), lines: [
         { ...line, name: 'Fixture', quantityThousandths: 1000, unitCostCents: 20000, markupBps: 2500 },
       ] } });
     const operation = 'estimate.set_owner_item';
@@ -228,6 +228,34 @@ test('Estimate owner items use the same revisioned write in the app, HTTP, CLI a
     const summary = ok(await callDrawsOperation('estimate.read', { jobId }, api.appFetch));
     assert.equal((summary.amounts as { totalCents: number }).totalCents, 25000);
     assert.equal(api.store.readJob(jobId)?.revision, 3);
+
+    ok(await callDrawsOperation('estimate.accept', { jobId, requestId: 'accept', estimateRevision: 3 }, api.appFetch));
+    const target = { jobId, lineId: line.lineId, action: 'mark' };
+    const { baseRevision, estimateRevision, packetDigest, signedCents, deltaCents } =
+      ok(await callDrawsOperation('draws.owner_item_quote', target, api.appFetch));
+    assert.equal(deltaCents, -25000);
+    const adjustment = { ...target, baseRevision, estimateRevision, packetDigest, signedCents, deltaCents, requestId: 'accepted-mark' };
+    const saved = ok(await callDrawsOperation('draws.adjust_owner_item', adjustment, api.appFetch));
+    assert.equal(saved.revision, 2);
+    const readback = await api.appFetch('/api/operations/draws.adjust_owner_item', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ actor: { kind: 'person' }, input: adjustment }) });
+    assert.equal(ok(await readback.json()).replayed, true);
+    const returnTarget = { ...target, action: 'return' };
+    const returnQuote = await client.callTool({ name: 'draws_owner_item_quote', arguments: returnTarget });
+    assert.notEqual(returnQuote.isError, true);
+    const returnBasis = ok(returnQuote.structuredContent as OperationAnswer);
+    const restoreAdjustment = { ...returnTarget, baseRevision: returnBasis.baseRevision, estimateRevision, packetDigest, signedCents,
+      deltaCents: returnBasis.deltaCents, requestId: 'accepted-return' };
+    assert.equal(restoreAdjustment.deltaCents, 25000);
+    const restoredCli = await runProjects(['draws.adjust_owner_item', '--input', JSON.stringify(restoreAdjustment)],
+      { PROJECTS_API: api.api, PROJECTS_ACTOR_LABEL: 'Synthetic Owner Agent' });
+    assert.equal(restoredCli.code, 0, restoredCli.stderr);
+    const restored = ok(JSON.parse(restoredCli.stdout));
+    const restoredMcp = await client.callTool({ name: 'draws_adjust_owner_item', arguments: restoreAdjustment });
+    const replayed = ok(restoredMcp.structuredContent as OperationAnswer);
+    assert.equal(replayed.replayed, true);
+    assert.deepEqual(replayed.data, restored.data);
+    assert.deepEqual(replayed.book, restored.book);
   } finally {
     await client.close();
     await api.close();

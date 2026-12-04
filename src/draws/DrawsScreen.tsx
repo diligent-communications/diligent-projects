@@ -45,6 +45,8 @@ import { SheetChoice, SheetChoices, SheetCount, SheetFilter } from '../grid/Shee
 import { ViewHead } from '../shell/AppShell.tsx';
 import { HelperPane } from '../shell/HelperPane.tsx';
 import { FormDialog } from '../shell/FormDialog.tsx';
+import { OwnerContractFacts, OwnerItemChangeLog } from './OwnerItemAdjustment.tsx';
+import { ownerContractAmounts, workingDrawAllocationLabel } from './owner-items.ts';
 import { useDocumentTitle } from '../ui/document-title.ts';
 import { contingencyLedger, drawHelperRows, drawTotals, issueBlockers, issuedDraws, lineFinishTransferCents, type DrawHelperRow } from './engine.ts';
 import { errorMessage, formatMoney, localBusinessDate, messageForCode, parseMoney, type Actor, type BillDocument, type Draw, type DrawBook } from './model.ts';
@@ -704,6 +706,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   );
 
   const issueTotals = activeConfirm && draw && !locked ? drawTotals(book, draw.drawId) : null;
+  const ownerAmounts = book.ownerItemAdjustments?.length ? ownerContractAmounts(book) : null;
   const finalDraft = Boolean(draw?.final && !locked);
 
   function markFinal(target: Draw, final: boolean) {
@@ -883,7 +886,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         ) : null}
 
         <div className="draws-job-summary no-print" role="group" aria-label="Draws job summary">
-          <span>Contract <strong className="money">{summary.contractCents == null ? '—' : sheetMoney(summary.contractCents)}</strong></span>
+          <span>{ownerAmounts ? workingDrawAllocationLabel : 'Contract'} <strong className="money">{summary.contractCents == null ? '—' : sheetMoney(summary.contractCents)}</strong></span>
           <span>Billed <strong className="money">{sheetMoney(summary.billedCents)}</strong>{billedPercent === null ? '' : ` (${billedPercent}%)`}</span>
           <span>Left <strong className="money">{summary.leftCents == null ? '—' : sheetMoney(summary.leftCents)}</strong></span>
           <button
@@ -896,6 +899,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
             {ledger.label} <span className="money">{ledger.allocatedCents == null ? 'not funded' : `${sheetMoney(ledger.remainingCents ?? 0)} left`}</span>
           </button>
         </div>
+        {view === 'sheet' && ownerAmounts && <OwnerContractFacts amounts={ownerAmounts} />}
         <CustomerDraws book={book} revision={state.revision ?? 0} owner={owner} blocked={issueDisabledReason} busy={busy}
           apply={apply} visible={view === 'sheet'} queuedPurchase={queuedCustomerPurchase} />
         {view === 'sheet' && Boolean(book.ownerItems?.length) && <section className="customer-draws" aria-label="Owner items">
@@ -906,6 +910,9 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
             </li>)}
           </ul>
         </section>}
+        {view === 'sheet' && <OwnerItemChangeLog book={book} revision={state.revision ?? 0}
+          canAttach={owner && serverMode && state.revision !== null && !busy && !issueDisabledReason}
+          onReload={reloadNow} />}
         {!draw ? (
           <p className="draws-empty">No Draws yet.</p>
         ) : view === 'packet' ? (

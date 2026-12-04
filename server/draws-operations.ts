@@ -21,11 +21,14 @@ import { findChangeOrder, readChangeOrders } from '../src/draws/change-orders.ts
 import { acceptedDrawTaxRate, activeLineRelease, assertBookComputable, bookLineTaxChoices, contingencyLedger, costPlusEntries, customerDrawUsage, drawHelperRows, drawTotals, entryCents, findDraw, findLine, issueBlockers, lineFinishTransferCents, parseNewBook } from '../src/draws/engine.ts';
 import { customerDrawSources } from '../src/draws/customer-draws.ts';
 import { errorMessage } from '../src/draws/model.ts';
-import { changeOrdersCategoryId, drawItemFields, DrawsError, drawsIdPattern, formatMoney, isDrawsId, localBusinessDate, maxBillDocumentBytes, maxChangeOrderScopeLength, maxLineNoteLength, messageForCode, type AcceptedEstimatePacket, type Actor, type BillDocument, type DrawAuthorization, type DrawBook, type DrawGroup, type DrawPricing } from '../src/draws/model.ts';
-import { buildDraftPacketPreview, reprintPacket, sha256Hex, sha256HexBytes } from '../src/draws/packet.ts';
+import { changeOrdersCategoryId, checkedAdd, drawItemFields, DrawsError, drawsIdPattern, formatMoney, isDrawsId, localBusinessDate, maxBillDocumentBytes, maxChangeOrderScopeLength, maxLineNoteLength, messageForCode, type AcceptedEstimatePacket, type Actor, type BillDocument, type DrawAuthorization, type DrawBook, type DrawGroup, type DrawPricing, type DrawLine, type OwnerItemAdjustment } from '../src/draws/model.ts';
+import { buildDraftPacketPreview, reprintPacket, sha256Hex, sha256HexBytes, verifyPacket } from '../src/draws/packet.ts';
+import { checkedContractDocument } from '../src/draws/contract.ts';
+import { applyOwnerItemAdjustment, ownerContractAmounts } from '../src/draws/owner-items.ts';
 import { drawJobSummary, lineFinish, wholeJobFigures } from '../src/draws/sheet-figures.ts';
 import { lookupBills, preflightBill, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
-import { effectiveMarkup, emptyAllowanceItems, formatCents, groupedEstimateAmounts, maxUnlockReasonLength, projectLine, readEstimateDraft } from '../src/estimate/model.ts';
+import { effectiveMarkup, emptyAllowanceItems, estimateProjectCost, estimateRows, formatCents, groupedEstimateAmounts, maxUnlockReasonLength, projectLine, readEstimateDraft, type StructuredEstimate } from '../src/estimate/model.ts';
+import { canonicalJson } from '../src/jobs/revision.ts';
 import { buildPacket, estimatePacketDigest, groupedEstimateEntries, ownerEstimateItems, type Packet } from '../src/jobs/packet.ts';
 import { documentProblem, schedulePhaseTasks, scheduleTaskStatus, type IsoDate, type ScheduleTask } from '../src/schedule/model.ts';
 import {
@@ -36,6 +39,7 @@ import {
   readJobOrThrow,
   requestHash,
   requestIdField,
+  writeFields,
   type FieldSchema,
   type OperationContext,
   type OperationDefinition,
@@ -44,7 +48,7 @@ import {
 import { templates } from '../src/estimate/templates.ts';
 import { estimateLockState } from './estimate-lock.ts';
 import type { JobStore, StoredJob } from './job-store.ts';
-import { drawsStoreFor, sha256Bytes, type DrawsApplyResult, type DrawsChange, type DrawsRecord, type DrawsStore } from './draws-store.ts';
+import { drawsStoreFor, revisionBook, sha256Bytes, type DrawsApplyResult, type DrawsChange, type DrawsRecord, type DrawsStore } from './draws-store.ts';
 import { billingStoreFor, type BillingStore } from './billing-store.ts';
 import { checkDrawIssue, drawInvoiceFacts, drawInvoiceFactsFor, drawInvoiceId, finishPendingDrawInvoices, issueDrawInvoice, prepareDrawInvoice, requireVoidDrawInvoice } from './draw-invoices.ts';
 import { keepDrawPaper, paperProfile, stageDrawInvoicePaper, stageAcceptedProposalPaper, finishJobProposalPapers } from './paper-operations.ts';
@@ -830,7 +834,7 @@ function freezeAcceptedEstimatePacket(
  * starts empty: estimate cost is a price basis, not a recorded cost.
  * Every line must have a calculated charge; a missing quantity is refused, never billed as $0.
  */
-function bookFromEstimate(job: StoredJob, contingencyCents: number | null, pricing: DrawPricing, costPlusIds: ReadonlySet<string>) {
+function bookFromEstimate(job: Pick<StoredJob, 'snapshot'>, contingencyCents: number | null, pricing: DrawPricing, costPlusIds: ReadonlySet<string>) {
   const { snapshot } = job;
   const { jobId } = snapshot;
   const draft = snapshot.draft && readEstimateDraft(snapshot.draft);
@@ -1040,6 +1044,266 @@ function mergeAcceptedBook(
   };
 }
 
+function scopeOwnerDraft(draft: StructuredEstimate, lineId: string, ownerSupplied: boolean) {
+  const groups = groupedEstimateEntries(draft);
+  const group = [...groups.values()].find((item) => item.id === lineId);
+  const child = draft.lines.find((line) => line.lineId === lineId);
+  const ids = new Set(group?.children.map((line) => line.lineId) ?? (child && !groups.has(child.itemId) ? [child.lineId] : []));
+  if (!ids.size) throw new DrawsError('owner_item_target');
+  return { ...draft, lines: draft.lines.map((line) => {
+    if (!ids.has(line.lineId)) return line;
+    const { ownerSupplied: _owner, ...basis } = line;
+    return ownerSupplied ? { ...basis, ownerSupplied: true as const } : basis;
+  }) };
+}
+
+/** Existing owner adjustments survive an ordinary re-acceptance of unrelated Estimate work. */
+function carryOwnerAdjustments(current: DrawBook, proposed: DrawBook, previous: StructuredEstimate | null | undefined, draft: StructuredEstimate) {
+  if (!current.ownerItemAdjustments?.length) return proposed;
+  if (!previous) throw new DrawsError('owner_item_unverified');
+  const originallyOwned = new Set(ownerEstimateItems(previous).map(({ lineId }) => lineId));
+  const last = new Map(current.ownerItemAdjustments.map((receipt) => [receipt.line.lineId, receipt]));
+  let lines = proposed.lines;
+  let ownerItems = proposed.ownerItems ?? [];
+  for (const [lineId, receipt] of last) {
+    const originalOwner = originallyOwned.has(lineId);
+    const incoming = lines.find((line) => line.lineId === lineId);
+    const incomingOwner = ownerItems.find((item) => item.lineId === lineId);
+    const children = (line: DrawLine) => canonicalJson(line.group?.children.map((child) => child.lineId).sort() ?? []);
+    if (originalOwner ? !incomingOwner || incoming : !incoming || incomingOwner || incoming.itemId !== receipt.line.itemId ||
+        incoming.approvedCents !== receipt.line.approvedCents || incoming.taxable !== receipt.line.taxable ||
+        incoming.group?.taxableGrossCents !== receipt.line.group?.taxableGrossCents || children(incoming) !== children(receipt.line)) {
+      throw new DrawsError('owner_item_basis_changed', { lineId });
+    }
+    if (receipt.line.taxable && acceptedDrawTaxRate(current) !== acceptedDrawTaxRate(proposed)) throw new DrawsError('owner_item_basis_changed', { lineId });
+    if (receipt.action === 'mark' && !originalOwner) {
+      const owner = ownerEstimateItems(scopeOwnerDraft(draft, lineId, true)).find((item) => item.lineId === lineId);
+      if (!owner) throw new DrawsError('owner_item_unverified');
+      lines = lines.filter((line) => line.lineId !== lineId);
+      ownerItems = [...ownerItems, owner];
+    } else if (receipt.action === 'return' && originalOwner) {
+      const live = current.lines.find((line) => line.lineId === lineId);
+      if (!live) throw new DrawsError('owner_item_unverified');
+      lines = [...lines, { ...live, label: incomingOwner!.label }];
+      ownerItems = ownerItems.filter((item) => item.lineId !== lineId);
+    }
+  }
+  return { ...proposed, lines, ownerItems };
+}
+
+function checkOwnerIssuedHistory(record: DrawsRecord, targetIds: Set<string>) {
+  if (record.history.length !== record.revision || record.history.some((entry, index) => entry.revision !== index + 1)) {
+    throw new DrawsError('owner_item_unverified');
+  }
+  const verified = new Set<string>();
+  for (const { requestId, operation, revision } of record.history) {
+    if (operation !== 'draws.issue_draw') continue;
+    const snapshot = revisionBook(record, revision);
+    const draw = snapshot?.draws.find((item) => item.status === 'issued' && item.issue?.requestId === requestId);
+    if (!draw?.issue || !verifyPacket(draw.issue.snapshot)) throw new DrawsError('owner_item_unverified');
+    verified.add(requestId);
+    if (draw.entries.some((entry) => targetIds.has(entry.lineId) && entry.currentCents !== 0) ||
+        draw.issue.snapshot.groups.some((group) => group.lines.some((line) => targetIds.has(line.lineId) && line.currentCents !== 0))) {
+      throw new DrawsError('owner_item_issued', { drawId: draw.drawId });
+    }
+  }
+  if (Object.entries(record.journal).some(([requestId, entry]) => entry.operation === 'draws.issue_draw' && !verified.has(requestId))) {
+    throw new DrawsError('owner_item_unverified');
+  }
+  for (const draw of record.book.draws) {
+    if ((draw.status === 'issued' && (!draw.issue || !verified.has(draw.issue.requestId))) ||
+        draw.priorIssues?.some(({ requestId }) => !verified.has(requestId))) throw new DrawsError('owner_item_unverified');
+  }
+}
+
+function firstOwnerReturn(jobs: JobStore, job: Pick<StoredJob, 'snapshot'>, record: DrawsRecord, lineId: string) {
+  const initial = record.history.find(({ operation }) => operation === 'estimate.accept');
+  const firstBook = initial && revisionBook(record, initial.revision);
+  const frozen = readAcceptedEstimatePacket(firstBook || null, firstBook?.acceptedPackets?.[0]?.estimateRevision ?? null);
+  const first = frozen && jobs.readRevision(record.book.jobId, frozen.estimateRevision);
+  const firstOwner = firstBook?.ownerItems?.find((item) => item.lineId === lineId);
+  if (!first?.snapshot.draft || !firstOwner?.dormant) throw new DrawsError('owner_item_unverified');
+  const draft = readEstimateDraft(first.snapshot.draft);
+  const owner = ownerEstimateItems(draft).find((item) => item.lineId === lineId);
+  if (!owner || canonicalJson(owner) !== canonicalJson(firstOwner)) throw new DrawsError('owner_item_unverified');
+  const restored = bookFromEstimate({ ...job, snapshot: { ...first.snapshot, draft: scopeOwnerDraft(draft, lineId, false) } }, null, 'fixed_price', new Set());
+  const line = restored.lines.find((item) => item.lineId === lineId);
+  if (!line || line.approvedCents !== firstOwner.dormant.contractorCents) throw new DrawsError('owner_item_unverified');
+  return { line, index: restored.lines.indexOf(line), firstOwner, taxRateBps: restored.taxRateBps, draft };
+}
+
+/** Project the receipt scope into a new paper without changing the saved Estimate. */
+function ownerAcceptanceJob<T extends Pick<StoredJob, 'snapshot'>>(jobs: JobStore, job: T, record: DrawsRecord, count: number): T {
+  if (!count || !job.snapshot.draft) return job;
+  const source = readEstimateDraft(job.snapshot.draft);
+  const receipts = record.book.ownerItemAdjustments!.slice(0, count);
+  const last = new Map(receipts.map((receipt) => [receipt.line.lineId, receipt]));
+  let draft = source;
+  for (const [lineId, receipt] of last) {
+    const originallyOwner = source.lines.some((line) => line.ownerSupplied &&
+      (line.lineId === lineId || receipt.line.group?.children.some((child) => child.lineId === line.lineId)));
+    if (receipt.action === 'mark') {
+      draft = scopeOwnerDraft(draft, lineId, true);
+    } else if (originallyOwner) {
+      // Owner budgets may have changed before return. The billable price comes from the first verified dormant basis.
+      const first = firstOwnerReturn(jobs, job, record, lineId).draft;
+      const ids = new Set(receipt.owner.children.map((child) => child.lineId));
+      const frozen = new Map(first.lines.filter((line) => ids.has(line.lineId)).map((line) => [line.lineId, line]));
+      draft = scopeOwnerDraft(draft, lineId, false);
+      draft = { ...draft, lines: draft.lines.map((line) => {
+        const previous = frozen.get(line.lineId);
+        if (!previous) return line;
+        const { unit, quantityThousandths, unitCostCents, manualCostCents, link, taxable } = previous;
+        return { ...line, unit, quantityThousandths, unitCostCents, manualCostCents, link, taxable,
+          markupBps: previous.markupBps ?? first.defaultMarkupBps };
+      }) };
+    }
+  }
+  return { ...job, snapshot: { ...job.snapshot, draft } };
+}
+
+function ownerItemPlan(jobs: JobStore, record: DrawsRecord, lineId: string, action: OwnerItemAdjustment['action']) {
+  const { book } = record;
+  const job = readJobOrThrow(jobs, book.jobId);
+  const { locked, acceptedRevision } = estimateLockState(jobs, record, job);
+  const frozen = locked && readAcceptedEstimatePacket(book, acceptedRevision);
+  const amounts = ownerContractAmounts(book);
+  if (!frozen || !amounts || frozen.packet.schema !== 'estimate-packet/v2' || book.pricing !== 'fixed_price' ||
+      frozen.packet.contract.terms.costPlusLines.length || !book.amountsIncludeTax || acceptedDrawTaxRate(book) !== frozen.packet.taxRateBps) {
+    throw new DrawsError('owner_item_unverified');
+  }
+  const source = jobs.readRevision(book.jobId, frozen.estimateRevision)?.snapshot.draft;
+  if (!source) throw new DrawsError('owner_item_unverified');
+  const draft = readEstimateDraft(source);
+  const prior = book.ownerItemAdjustments?.slice().reverse().find((item) => item.line.lineId === lineId);
+  const currentOwner = book.ownerItems?.find((item) => item.lineId === lineId);
+  let line: DrawLine | undefined;
+  let index: number;
+  let owner = currentOwner;
+  if (action === 'mark') {
+    line = book.lines.find((item) => item.lineId === lineId);
+    if (!line || currentOwner || line.changeOrderId || line.pricing === 'cost_plus') throw new DrawsError('owner_item_target');
+    index = book.lines.indexOf(line);
+    const original = frozen.packet.lines.find((item) => item.id === lineId);
+    if (prior?.action === 'return'
+      ? prior.line.approvedCents !== line.approvedCents || prior.line.taxable !== line.taxable ||
+        prior.line.group?.taxableGrossCents !== line.group?.taxableGrossCents
+      : original?.totalCents !== line.approvedCents || original.taxable !== line.taxable) {
+      throw new DrawsError('owner_item_unverified');
+    }
+    const projected = ownerEstimateItems(scopeOwnerDraft(draft, lineId, true)).find((item) => item.lineId === lineId);
+    if (!projected) throw new DrawsError('owner_item_unverified');
+    owner = { ...projected, label: line.label, dormant: prior ? prior.owner.dormant : projected.dormant };
+  } else {
+    if (!owner || book.lines.some((item) => item.lineId === lineId)) throw new DrawsError('owner_item_target');
+    if (prior?.action === 'mark') ({ line, index } = prior);
+    else {
+      const initial = firstOwnerReturn(jobs, job, record, lineId);
+      if (canonicalJson(owner.dormant) !== canonicalJson(initial.firstOwner.dormant) ||
+          (initial.line.taxable && acceptedDrawTaxRate(book) !== initial.taxRateBps)) throw new DrawsError('owner_item_unverified');
+      ({ line, index } = initial);
+    }
+  }
+  if (!line || !owner) throw new DrawsError('owner_item_unverified');
+  const targetIds = new Set([lineId, ...owner.children.map((child) => child.lineId)]);
+  const billableIds = new Set([lineId, ...(line.group?.children.map((child) => child.lineId) ?? [])]);
+  if (targetIds.size !== billableIds.size || [...targetIds].some((id) => !billableIds.has(id)) ||
+      !book.categories.some(({ categoryId }) => categoryId === line.categoryId)) throw new DrawsError('owner_item_unverified');
+  checkOwnerIssuedHistory(record, targetIds);
+  if ([...targetIds].some((id) => customerDrawUsage(book, id) > 0)) throw new DrawsError('owner_item_customer_use');
+  if ([...targetIds].some((id) => activeLineRelease(book, id))) throw new DrawsError('owner_item_finished');
+  const cleared = action === 'mark' ? book.draws.flatMap((draw) => draw.status === 'draft' ? draw.entries.flatMap((entry) =>
+    targetIds.has(entry.lineId) && (entry.currentCents !== 0 || entry.percentCompleteBps !== null)
+      ? [{ drawId: draw.drawId, currentCents: entry.currentCents, percentCompleteBps: entry.percentCompleteBps }] : [],
+  ) : []) : [];
+  const deltaCents = action === 'mark' ? -line.approvedCents : line.approvedCents;
+  return { estimateRevision: frozen.estimateRevision, packetDigest: frozen.packet.digest, signedCents: amounts.signedCents, basis: amounts.basis,
+    operativeCents: checkedAdd(amounts.operativeCents, deltaCents), deltaCents, line: { ...line, label: owner.label }, owner, index, cleared, action };
+}
+
+const ownerTargetFields = {
+  lineId: lineIdField,
+  action: { type: 'string', enum: ['mark', 'return'], description: 'Move the entire target to owner items or return its original terms to billing.' },
+} satisfies Record<string, FieldSchema>;
+
+const ownerAgreementFields = {
+  adjustmentId: id('Request ID of the saved owner-item adjustment.'),
+  documentBase64: { type: 'string', description: 'Agreement copy bytes in base64, from 1 byte to 8 MB.' },
+  document: { type: 'object', description: 'Agreement copy fileName and mediaType. Size and digest come from its bytes.' },
+} satisfies Record<string, FieldSchema>;
+
+function requireOwner(context: OperationContext) {
+  if (context.owner !== true) throw new DrawsRefusal('forbidden');
+}
+
+const ownerItemOperations: OperationDefinition[] = [
+  {
+    name: 'draws.owner_item_quote', tool: 'draws_owner_item_quote', title: 'Quote an accepted owner-item adjustment',
+    description: 'Read the exact price change and saved identities to confirm before changing an accepted fixed-price item.',
+    access: 'read', revisioned: false, idempotent: true, destructive: false, subject: 'Draw book', app: 'Estimate: review owner-item adjustment', appRoutes: [],
+    input: { properties: { jobId: jobIdField, ...ownerTargetFields }, required: ['jobId', 'lineId', 'action'] },
+    run(context, input) {
+      requireOwner(context);
+      const record = readRecord(context.store, drawsStoreFor(context.store), input.jobId as string);
+      try {
+        return { baseRevision: record.revision, lineId: input.lineId, ...ownerItemPlan(context.store, record, input.lineId as string, input.action as OwnerItemAdjustment['action']) };
+      } catch (error) { return drawsFailure(error); }
+    },
+  }, {
+    name: 'draws.adjust_owner_item', tool: 'draws_adjust_owner_item', title: 'Record an accepted owner-item adjustment',
+    description: 'Confirm the saved quote and record one signed change to the working contract amount. Keeps the accepted packet and past papers.',
+    access: 'write', revisioned: true, idempotent: true, destructive: false, subject: 'Draw book', app: 'Estimate: record owner-item adjustment', appRoutes: [],
+    input: { properties: writeFields(baseRevisionField, { ...ownerTargetFields,
+      estimateRevision: { type: 'integer', minimum: 1, description: 'Accepted Estimate revision from the quote.' },
+      packetDigest: { type: 'string', pattern: '^[a-f0-9]{64}$', description: 'Accepted packet digest from the quote.' },
+      signedCents: cents('Original accepted contract cents from the quote.'),
+      deltaCents: { type: 'integer', description: 'Exact signed change in cents from the quote.' },
+    }), required: ['jobId', 'baseRevision', 'requestId', 'lineId', 'action', 'estimateRevision', 'packetDigest', 'signedCents', 'deltaCents'] },
+    run(context, input) {
+      requireOwner(context);
+      const draws = drawsContext(context);
+      const now = context.now();
+      return revisionedWrite(context.store, { ...draws, now: () => now }, 'draws.adjust_owner_item', input, (book) => {
+        const record = readRecord(context.store, draws.store, book.jobId);
+        const { operativeCents: _operative, basis: _basis, ...plan } = ownerItemPlan(context.store, record, input.lineId as string, input.action as OwnerItemAdjustment['action']);
+        if (plan.estimateRevision !== input.estimateRevision || plan.packetDigest !== input.packetDigest ||
+            plan.signedCents !== input.signedCents || plan.deltaCents !== input.deltaCents) throw new DrawsError('estimate_revision_changed');
+        const adjustment = { ...plan, at: now, actor: context.actor, requestId: input.requestId as string };
+        const next = applyOwnerItemAdjustment(book, adjustment);
+        assertBookComputable(next);
+        return { book: next, data: adjustment };
+      });
+    },
+  }, {
+    name: 'draws.attach_owner_item_agreement', tool: 'draws_attach_owner_item_agreement', title: 'Keep an owner-item agreement',
+    description: 'Attach the first verified agreement copy to one saved adjustment, without changing pricing.',
+    access: 'write', revisioned: true, idempotent: true, destructive: false, subject: 'Draw book', app: 'Draws: owner-item change log', appRoutes: [],
+    input: { properties: writeFields(baseRevisionField, ownerAgreementFields), required: ['jobId', 'baseRevision', 'requestId', 'adjustmentId', 'documentBase64', 'document'] },
+    run(context, input) {
+      requireOwner(context);
+      const draws = drawsContext(context);
+      return revisionedWrite(context.store, draws, 'draws.attach_owner_item_agreement', input, (book) => {
+        const adjustmentId = input.adjustmentId as string;
+        if (!book.ownerItemAdjustments?.some((item) => item.requestId === adjustmentId)) throw new DrawsError('owner_item_target');
+        if (book.ownerItemAgreements?.some((item) => item.adjustmentId === adjustmentId)) throw new DrawsError('owner_item_agreement_exists');
+        const metadata = strictObject(input.document, 'document', ['fileName', 'mediaType']);
+        const bytes = decodeBillDocument(input.documentBase64 as string);
+        const document = checkedContractDocument({ fileName: metadata.fileName as string, mediaType: metadata.mediaType as string,
+          byteLength: bytes.byteLength, sha256: sha256Bytes(bytes) });
+        storeBillBytes(draws, book.jobId, bytes);
+        const receipt = { adjustmentId, document, actor: context.actor, at: context.now(), requestId: input.requestId as string };
+        return { book: { ...book, ownerItemAgreements: [...(book.ownerItemAgreements ?? []), receipt] }, data: receipt };
+      });
+    },
+  }, readOperation('draws.read_owner_item_agreement', 'Read a kept owner-item agreement', 'Read an agreement copy and verify its digest.',
+    'Draws: owner-item change log', { adjustmentId: ownerAgreementFields.adjustmentId }, (record, input, context) => {
+      const agreement = record.book.ownerItemAgreements?.find((item) => item.adjustmentId === input.adjustmentId);
+      const bytes = agreement && context.store.readBillDocument(record.book.jobId, agreement.document.sha256);
+      if (!agreement || !bytes || bytes.byteLength !== agreement.document.byteLength) throw new DrawsError('unknown_document');
+      return { document: agreement.document, sha256: agreement.document.sha256, bytesBase64: Buffer.from(bytes).toString('base64') };
+    }),
+];
+
 const acceptEstimate: OperationDefinition = {
   name: 'estimate.accept',
   tool: 'estimate_accept',
@@ -1092,7 +1356,8 @@ const acceptEstimate: OperationDefinition = {
         previousNames.set(id, item.name);
         priorPrices.set(id, groupedEstimateAmounts(previousDraft, children).afterMarkupCents);
       }
-      const book = existing && current ? mergeAcceptedBook({ ...existing, book: current }, proposed, previousNames, prices, priorPrices) : proposed;
+      const effective = current ? carryOwnerAdjustments(current, proposed, previousDraft, readEstimateDraft(job.snapshot.draft!)) : proposed;
+      const book = existing && current ? mergeAcceptedBook({ ...existing, book: current }, effective, previousNames, prices, priorPrices) : effective;
       const acceptedAt = request.meta.at;
       const acceptance = { kind: 'accepted' as const, estimateRevision: job.revision, actor: context.actor, at: acceptedAt };
       const acceptedPackets = previousBook?.acceptedPackets ?? [];
@@ -1108,7 +1373,8 @@ const acceptEstimate: OperationDefinition = {
         : previousPacket.packet.schema === 'estimate-packet/v1';
       if (previousPacket?.packet.schema === 'estimate-packet/v2') {
         // Schedule has its own revisions. Compare against the facts kept with this estimate acceptance.
-        const rebuilt = freezeAcceptedEstimatePacket(job, book, settings, previousPacket.acceptedAt, previousPacket.packet.datedSchedule);
+        const keptJob = existing ? ownerAcceptanceJob(operationContext.store, job, existing, previousPacket.ownerAdjustmentCount ?? 0) : job;
+        const rebuilt = freezeAcceptedEstimatePacket(keptJob, book, settings, previousPacket.acceptedAt, previousPacket.packet.datedSchedule);
         // Compare only the facts that were covered by a verified pre-category packet.
         const { categories: _categories, ...preCategoryContent } = rebuilt;
         const comparisonDigest = previousPacket.packet.categories === undefined
@@ -1119,7 +1385,9 @@ const acceptEstimate: OperationDefinition = {
       const datedSchedule = unchanged ? undefined : readDatedProposalSchedule(operationContext.store, jobId);
       let nextAcceptedPackets = acceptedPackets;
       if (!unchanged) {
-        const frozenPacket = freezeAcceptedEstimatePacket(job, book, settings, acceptedAt, datedSchedule);
+        const ownerAdjustmentCount = book.ownerItemAdjustments?.length ?? 0;
+        const acceptedJob = existing ? ownerAcceptanceJob(operationContext.store, job, existing, ownerAdjustmentCount) : job;
+        const frozenPacket = freezeAcceptedEstimatePacket(acceptedJob, book, settings, acceptedAt, datedSchedule);
         const proposalSource: Packet = { ...frozenPacket, contract: null };
         const readiness = proposalPaperReadiness({ packet: proposalSource });
         if (!readiness.acceptable) {
@@ -1152,6 +1420,7 @@ const acceptEstimate: OperationDefinition = {
           {
             estimateRevision: job.revision,
             acceptedAt,
+            ...(ownerAdjustmentCount > 0 && { ownerAdjustmentCount }),
             packet: frozenPacket,
             proposalPaper: proposalPaperRef,
             proposalPaperStaged: true,
@@ -1242,12 +1511,18 @@ const readEstimateLock: OperationDefinition = {
     const template = templates.find((item) => item.id === saved?.snapshot.templateId);
     const frozen = readAcceptedEstimatePacket(record?.book ?? null, lock.acceptedRevision);
     const packet = frozen?.packet ?? (saved?.snapshot.draft && template ? buildPacket(saved.snapshot, saved.revision, template) : null);
+    const rawDraft = saved?.snapshot.draft;
+    const projected = record && saved && frozen?.ownerAdjustmentCount
+      ? ownerAcceptanceJob(context.store, saved, record, frozen.ownerAdjustmentCount) : saved;
     return {
       ...lock,
       canSetOwnerItems: context.owner === true && record === null,
+      canAdjustOwnerItems: context.owner === true && lock.locked && frozen?.packet.schema === 'estimate-packet/v2'
+        && frozen.packet.contract.terms.pricing === 'fixed_price' && !frozen.packet.contract.terms.costPlusLines.length,
       drawRevision: record?.revision ?? null,
       contingencyCents: record?.book.contingency.fundedCents ?? null,
-      acceptedDraft: saved?.snapshot.draft ?? null,
+      acceptedDraft: projected?.snapshot.draft ?? null,
+      ...(rawDraft && projected !== saved && { acceptedProjectCostCents: estimateProjectCost(estimateRows(null, rawDraft), rawDraft).cents }),
       packet,
       proposalPaper: lock.locked ? (frozen?.proposalPaper ?? null) : null,
       contractPaper: lock.locked ? (frozen?.contractPaper ?? null) : null,
@@ -1377,6 +1652,7 @@ const finishInvoice: OperationDefinition = {
 };
 
 export const drawsOperations: readonly OperationDefinition[] = [
+  ...ownerItemOperations,
   acceptEstimate,
   unlockEstimate,
   readEstimateLock,
@@ -1406,6 +1682,7 @@ export const drawsOperations: readonly OperationDefinition[] = [
     {},
     (record, _input, context) => ({
       book: bookView(record.book),
+      ...(record.book.ownerItemAdjustments?.length ? { ownerContract: ownerContractAmounts(record.book) } : {}),
       costEntries: costPlusEntries(record.book),
       summary: drawJobSummary(record.book),
       customerDrawSources: context.lineTransferOwner ? customerDrawSources(record.book) : [],

@@ -102,6 +102,7 @@ import { hashBytes, isDocumentId, isStorageId, maxDocumentIdLength, type ApplyRe
 import { checkAcceptedOwnerItems, checkEstimateGrouping, checkEstimateLock, estimateLockState, requireEstimateUnlocked } from './estimate-lock.ts';
 import { readAcceptedEstimatePacket, readDatedProposalSchedule } from './draws-operations.ts';
 import { drawsStoreFor } from './draws-store.ts';
+import { ownerContractAmounts } from '../src/draws/owner-items.ts';
 import { billingStoreFor } from './billing-store.ts';
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1466,7 +1467,9 @@ export const estimateOperations: readonly OperationDefinition[] = [
     run(context, input) {
       const found = savedRevision(context.store, input.jobId as string, input.revision);
       const draft = requireDraft(found.snapshot);
-      return estimateView(estimateTemplate(draft.templateId) ?? starterTemplate, found.snapshot, found.revision);
+      const projection = estimateView(estimateTemplate(draft.templateId) ?? starterTemplate, found.snapshot, found.revision);
+      const book = input.revision === undefined ? drawsStoreFor(context.store).read(found.snapshot.jobId)?.book : undefined;
+      return book?.ownerItemAdjustments?.length ? { ...projection, ownerContract: ownerContractAmounts(book) } : projection;
     },
   },
   {

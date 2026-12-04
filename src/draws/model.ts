@@ -252,6 +252,8 @@ export type ContractSigning = {
 export type AcceptedEstimatePacket = {
   estimateRevision: number;
   acceptedAt: string;
+  /** Receipt prefix already represented by this accepted packet's scope. */
+  ownerAdjustmentCount?: number;
   packet: Omit<import('../jobs/packet.ts').Packet, 'contract'> & {
     digest: string;
     contract: Omit<NonNullable<import('../jobs/packet.ts').Packet['contract']>, 'terms'> & {
@@ -270,15 +272,37 @@ export type AcceptedEstimatePacket = {
   contractKeptAt?: string;
 };
 
+export type OwnerItem = {
+  lineId: string;
+  label: string;
+  costCents: number | null;
+  dormant: { contractorCents: number; taxCents: number; taxableGrossCents: number } | null;
+  children: { lineId: string; costCents: number | null }[];
+};
+
+export type OwnerItemAdjustment = {
+  requestId: string;
+  actor: Actor;
+  at: string;
+  action: 'mark' | 'return';
+  estimateRevision: number;
+  packetDigest: string;
+  signedCents: number;
+  deltaCents: number;
+  /** Contractor allocation and raw owner budget as they stood at the confirmed change. */
+  line: DrawLine;
+  owner: OwnerItem;
+  index: number;
+  cleared: { drawId: string; currentCents: number; percentCompleteBps: number | null }[];
+};
+
+export type OwnerContractAmounts = { signedCents: number; operativeCents: number; adjustmentCents: number; basis: 'accepted' | 'signed' };
+
 export type DrawBook = {
-  /** Owner-supplied scope from first acceptance, outside working contractor billing. */
-  ownerItems?: {
-    lineId: string;
-    label: string;
-    costCents: number | null;
-    dormant: { contractorCents: number; taxCents: number; taxableGrossCents: number } | null;
-    children: { lineId: string; costCents: number | null }[];
-  }[];
+  /** Current owner-supplied scope, outside working contractor billing. */
+  ownerItems?: OwnerItem[];
+  ownerItemAdjustments?: OwnerItemAdjustment[];
+  ownerItemAgreements?: { adjustmentId: string; document: BillDocument; actor: Actor; at: string; requestId: string }[];
   /** Owner purchases reserve working availability without becoming contractor billing. */
   customerDraws?: CustomerDraw[];
   /** Append-only transfers between the original bid allocations and Contingency. */
@@ -469,6 +493,10 @@ export type DrawPacketSnapshot = DrawPacketVersion & {
   invoiceCharges?: InvoiceCharge[];
   /** New issues freeze one net invoice line for each billed Schedule of Values row. */
   invoiceLines?: DrawInvoiceLine[];
+  ownerAdjustments?: Omit<OwnerContractAmounts, 'basis'> & {
+    basis?: OwnerContractAmounts['basis'];
+    entries: { label: string; at: string; deltaCents: number; includedInAcceptance?: true }[];
+  };
   groups: PacketGroup[];
   /**
    * Whether the Contingency pool was funded when the packet was built. Frozen and digested with the
@@ -708,6 +736,13 @@ const messages: Record<string, string> = {
   unknown_draw: 'That Draw does not exist.',
   unknown_line: 'That line does not exist.',
   owner_item_not_billable: 'Owner items cannot be billed on Draws.',
+  owner_item_unverified: 'The accepted owner-item pricing or issued history cannot be verified.',
+  owner_item_issued: 'This item has billing on an issued Draw.',
+  owner_item_customer_use: 'Reverse the customer draw on this item before marking it.',
+  owner_item_finished: 'Reopen this item and return its Contingency release before marking it.',
+  owner_item_target: 'Choose an accepted fixed-price line or its whole grouped item.',
+  owner_item_agreement_exists: 'An agreement has already been kept for this adjustment.',
+  owner_item_basis_changed: 'Keep the accepted pricing and grouping on items with owner adjustments.',
   unknown_bill: 'That vendor bill does not exist.',
   unknown_job: 'That job has no Draw book.',
   bill_already_attached: 'That bill is already counted on a line.',

@@ -3,6 +3,7 @@ import {
   type ContractAcceptance,
 } from '../src/draws/contract.ts';
 import { DrawsError, type DrawBook } from '../src/draws/model.ts';
+import { ownerContractAmounts } from '../src/draws/owner-items.ts';
 import {
   baseRevisionField, idPattern, jobIdField, OperationFailure, readJobOrThrow, writeFields,
   type FieldSchema, type OperationContext, type OperationDefinition, type Workflow,
@@ -88,7 +89,8 @@ function writeOperation(
 
 export const contractOperations: readonly OperationDefinition[] = [
   readOperation('contract.read', 'Read contract standing', 'Read the current contract status, accepted estimate revision, packet digest and signing history.', {},
-    (record, acceptance) => readContract(record?.book ?? null, acceptance)),
+    (record, acceptance) => ({ ...readContract(record?.book ?? null, acceptance),
+      ...(record?.book.ownerItemAdjustments?.length ? { ownerContract: ownerContractAmounts(record.book) } : {}) })),
   writeOperation('contract.record_signed', 'Record a contract signing', 'Record a customer’s signing of the latest accepted contract. Optionally bind exact packetDigest and contractPaperSha256 so a stale or damaged candidate cannot sign a different paper. A signed copy can be included now or attached later.', {
     signedBy: { type: 'string', description: 'Name of the customer who signed, up to 200 characters.' },
     signedOn: { type: 'string', description: 'Actual signing date (YYYY-MM-DD), today or earlier.' },

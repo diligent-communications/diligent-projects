@@ -43,6 +43,12 @@ export function attributedDrawLine(book: DrawBook, lineId: string): DrawLine | u
     ?? book.lines.find((line) => line.group?.children.some((child) => child.lineId === lineId));
 }
 
+/** Older charges can stay attributed to an owner item after it leaves contractor billing. */
+export function attributedDrawLabel(book: DrawBook, lineId: string): string | null {
+  return attributedDrawLine(book, lineId)?.label ?? book.ownerItems?.find((item) =>
+    item.lineId === lineId || item.children.some((child) => child.lineId === lineId))?.label ?? null;
+}
+
 /** The total that this row can bill across all Draws. */
 export function lineCeilingCents(book: DrawBook, line: DrawLine): number | null {
   if (line.pricing !== 'cost_plus') return line.approvedCents - (activeLineRelease(book, line.lineId)?.cents ?? 0);

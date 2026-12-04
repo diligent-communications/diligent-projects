@@ -3,7 +3,7 @@
  * reads the book and the frozen packets for the rest of the figures.
  */
 import type { SheetColumn } from '../grid/layout.ts';
-import { attributedDrawLine, type DrawHelperRow, type ProfitStatus } from './engine.ts';
+import { attributedDrawLabel, attributedDrawLine, type DrawHelperRow, type ProfitStatus } from './engine.ts';
 import { ownValue, type DrawInvoiceFact } from './client.ts';
 import { checkedSum, type ChangeOrder, type ContingencyRow, type Draw, type DrawBook } from './model.ts';
 import { groupLinesForPacket } from './packet.ts';
@@ -166,7 +166,7 @@ export function drawSheetRows(book: DrawBook, lines: readonly DrawHelperRow[], d
   const charges = sheetContingencyCharges(draws).map(({ drawId, row }) => ({
     row: {
       kind: 'contingency', key: contingencyKey(row.rowId), className: 'draws-contingency-row', drawId, row,
-      lineLabel: row.attributedLineId ? attributedDrawLine(book, row.attributedLineId)?.label ?? null : null,
+      lineLabel: row.attributedLineId ? attributedDrawLabel(book, row.attributedLineId) : null,
     } satisfies AttributableRow,
     parentId: row.attributedLineId,
   }));

@@ -87,11 +87,13 @@ export async function acceptEstimate(jobId: string, requestId: string, contingen
 export type EstimateLockStatus = {
   locked: boolean;
   canSetOwnerItems?: boolean;
+  canAdjustOwnerItems?: boolean;
   acceptedRevision: number | null;
   drawRevision: number | null;
   contingencyCents: number | null;
   history: EstimateLockEvent[];
   acceptedDraft: EstimateDraft | null;
+  acceptedProjectCostCents?: number | null;
   packet: Packet | null;
   proposalPaper?: { sha256: string; previewSha256: string } | null;
   contractPaper?: { sha256: string; previewSha256: string } | null;
