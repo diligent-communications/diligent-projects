@@ -131,8 +131,7 @@ const drawsRefusals: Record<string, number> = {
 /** Turn a Draws engine refusal into an operation refusal; anything else is thrown as it is. */
 function drawsFailure(error: unknown): never {
   if (error instanceof DrawsError) {
-    const message = error.code === 'owner_item_not_billable' ? 'Owner items cannot be billed on Draws.'
-      : error.code === 'final_other_drafts_open' && Array.isArray(error.details.drawIds)
+    const message = error.code === 'final_other_drafts_open' && Array.isArray(error.details.drawIds)
       ? `Issue or delete these drafts before issuing the Final Draw: ${error.details.drawIds.join(', ')}.`
       : errorMessage(error);
     throw new DrawsRefusal(error.code, message, Object.keys(error.details).length > 0 ? error.details : undefined);

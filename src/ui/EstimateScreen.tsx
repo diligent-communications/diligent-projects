@@ -1008,8 +1008,8 @@ export function EstimateScreen({
       // A row showing a refused value's line is taller; the class makes the grid lay the row out again.
       className: field.error || manualMessage || editMessages.some(Boolean) || actions ? `${row.className} has-cell-message` : row.className,
       values: {},
-      editable: narrow ? amountLocked ? [] : ['quantity'] : amountLocked ? ['item'] : line.ownerSupplied
-        ? ['item', 'quantity', 'unit', 'unitCost'] : ['item', 'quantity', 'unit', 'unitCost', 'markup', 'tax'],
+      editable: narrow ? amountLocked ? [] : ['quantity'] : amountLocked ? ['item'] : ['item', 'quantity', 'unit', 'unitCost',
+        ...(line.ownerSupplied ? [] : ['markup', 'tax'])],
       rowEnd: !amountLocked && !narrow ? 'helper' : undefined,
       cells: {
         item: (
