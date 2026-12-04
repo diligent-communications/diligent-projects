@@ -26,7 +26,7 @@ import {
 import { commitQuantityText, pendingQuantityCommits, quantityEditUnresolved, quantityFieldAfterTyping, reconcileManualCostField, reconcileQuantityField, refusedQuantityField, savePendingQuantities, visiblePendingEdits, withoutPendingLines, type PendingQuantitySave, type ManualCostField, type PendingEstimateEdits, type QuantityField } from '../estimate/quantity-input';
 import { applyEstimateEdit, estimateEditMessage, parseEstimatePercent, parseEstimateUnitCost, siblingPosition, type EstimateEdit } from '../estimate/estimate-input';
 import { CellInput, CellMessage, RowEndButton, SheetKeysContext } from '../grid/cells';
-import { TypedRevertMessage } from './TypedRevertMessage';
+import { RefusalRevertMessage, TypedRevertMessage } from './TypedRevertMessage';
 import { keyAction } from '../grid/keys';
 import { openRowsStore } from '../grid/open-rows';
 import { RowToggle } from '../grid/RowToggle';
@@ -169,6 +169,13 @@ function EstimateSortMenu({ sort, onChange }: { sort: EstimateSort; onChange: (s
   </>;
 }
 
+/**
+ * Each refused Manual cost message shown on this page gets its own number, across every mount of the Estimate screen,
+ * so a Revert read for one showing never removes a later one in the same words, even after the person leaves and
+ * comes back.
+ */
+let manualErrorShowings = 0;
+
 export function EstimateScreen({
   draft,
   amountLocked = false,
@@ -224,7 +231,15 @@ export function EstimateScreen({
   const furnishedSubmissions = useRef(new Set<string>());
   // Why a manual cost was refused, per line, against the manual cost and link it was refused over. It stays on the
   // line's row whichever line the pane is on, until that line's manual cost or link changes.
-  const [manualErrors, setManualErrors] = useState<Record<string, { message: string; baseline: number | null; link: string }>>({});
+  const [manualErrors, setManualErrors] = useState<Record<string, { message: string; baseline: number | null; link: string; shown: number }>>({});
+  // The messages as last rendered, and whether the screen is still mounted, for a paired page's agent Revert.
+  const manualErrorsRendered = useRef(manualErrors);
+  manualErrorsRendered.current = manualErrors;
+  const screenMounted = useRef(true);
+  useEffect(() => {
+    screenMounted.current = true;
+    return () => { screenMounted.current = false; };
+  }, []);
   const setQuantityFields = (recipe: (fields: Record<string, QuantityField>) => Record<string, QuantityField>) => {
     onPendingChange((current) => ({ ...current, quantityFields: recipe(current.quantityFields) }));
   };
@@ -311,17 +326,38 @@ export function EstimateScreen({
   }, []);
 
   function setManualError(row: LineTableRow, message: string) {
+    const shown = message ? ++manualErrorShowings : 0;
     setManualErrors((current) => {
       const next = { ...current };
-      if (message) next[row.lineId] = { message, baseline: manualCostBaseline(row.projection), link: row.projection.link };
+      if (message) next[row.lineId] = { message, baseline: manualCostBaseline(row.projection), link: row.projection.link, shown };
       else delete next[row.lineId];
       return next;
     });
   }
 
-  function manualErrorFor(row: LineTableRow): string {
+  function manualErrorEntry(row: LineTableRow) {
     const entry = manualErrors[row.lineId];
-    return entry && entry.baseline === manualCostBaseline(row.projection) && entry.link === row.projection.link ? entry.message : '';
+    return entry && entry.baseline === manualCostBaseline(row.projection) && entry.link === row.projection.link ? entry : undefined;
+  }
+
+  function manualErrorFor(row: LineTableRow): string {
+    return manualErrorEntry(row)?.message ?? '';
+  }
+
+  /** An agent's Revert of a refused Manual cost action: removes the line's message only while it is that showing. */
+  function dismissManualError(lineId: string, shown: number) {
+    setManualErrors((current) => {
+      if (current[lineId]?.shown !== shown) return current;
+      const next = { ...current };
+      delete next[lineId];
+      return next;
+    });
+  }
+
+  function renderedManualError(lineId: string) {
+    if (!screenMounted.current) return null;
+    const entry = manualErrorsRendered.current[lineId];
+    return entry && { message: entry.message, shown: entry.shown };
   }
 
   /** Revert under a line. With `expected` (an agent's Revert), only while the box still holds that text. */
@@ -1064,6 +1100,10 @@ export function EstimateScreen({
             {manualMessage && manualCostTextUnapplied(manualField.text, manualField.baseline)
               ? <TypedRevertMessage target={{ field: 'manual_cost', lineId: line.lineId, text: manualField.text, applied: manualField.baseline, message: manualMessage }}
                 onRevert={(expected) => revertManual(line, expected)}>{manualMessage}</TypedRevertMessage>
+              : manualMessage && manualErrorEntry(line) ? <RefusalRevertMessage
+                target={{ field: 'manual_cost_refusal', lineId: line.lineId, text: manualField.text, applied: manualField.baseline, message: manualMessage, shown: manualErrorEntry(line)!.shown }}
+                onRevert={() => revertManual(line)} onDismiss={(shown) => dismissManualError(line.lineId, shown)}
+                rendered={() => renderedManualError(line.lineId)}>{manualMessage}</RefusalRevertMessage>
               : manualMessage ? <CellMessage onRevert={() => revertManual(line)}>{manualMessage}</CellMessage> : null}
             {editMessages}{actions}
           </div>
