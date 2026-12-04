@@ -19,7 +19,7 @@ export type VerifiedPaperFile = {
 export type PaperVerifyOptions = {
   expectedSha256?: string;
   unexpectedSha256?: string;
-  expectedLayout?: 'invoice' | 'draw-invoice' | 'draw-packet';
+  expectedLayout?: 'invoice' | 'draw-invoice' | 'draw-packet' | 'unconditional-progress-waiver';
   expectedStatus?: 'issued' | 'void' | null;
   requirePreview?: boolean;
 };

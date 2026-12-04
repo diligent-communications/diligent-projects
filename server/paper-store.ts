@@ -224,6 +224,14 @@ export function paperStore(directory: string) {
     verifyStagedInvoice(reference: KeptDrawPaper) {
       verifyStaged('invoice', reference);
     },
+    /** A referenced stage needs publication only while the canonical file is absent and the stage verifies. */
+    awaitingInvoicePublication(reference: KeptDrawPaper) {
+      const { sha256 } = reference;
+      if (!/^[0-9a-f]{64}$/.test(sha256)) return damaged(sha256);
+      if (existsSync(join(folder, sha256)) || !existsSync(stagedPath('invoice', sha256))) return false;
+      verifyStaged('invoice', reference);
+      return true;
+    },
     /** Only a committed Billing record authorizes moving staged invoice files to their canonical path. */
     publishInvoice(reference: KeptDrawPaper) {
       publishStaged('invoice', reference);
