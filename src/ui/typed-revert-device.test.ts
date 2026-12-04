@@ -124,6 +124,12 @@ async function screen(t: TestContext, draft: EstimateDraft, pending: PendingEsti
     queuePending: (recipe: (current: PendingEstimateEdits) => PendingEstimateEdits) => setPending(recipe),
     /** Leave the Estimate screen, as Back or another screen does, without rendering it yet. */
     leaveScreen: () => setScreen(false),
+    /** Come back to the Estimate screen, which mounts it again with its own state fresh. */
+    returnToScreen: () => {
+      // The left screen's cells went with it; only the new screen's cells are the person's.
+      slots.length = 0;
+      setScreen(true);
+    },
     /** The Job page's copy of the job, and a change to it made while the page reads its stored copy. */
     job,
     /** Focus a cell as a person does, which opens its line in the Helper pane. */
@@ -617,4 +623,41 @@ test('a refusal Revert after the person already reverted the message is refused'
   assert.deepEqual(answers, []);
   assert.deepEqual(refusedChanged(outcome), changed);
   assert.equal(applied, 0);
+});
+
+test('a refusal Revert read before the Estimate screen was left and opened again is refused, though the same words show again', async (t) => {
+  const { page, pending } = await refusedReconnectScreen(t);
+  const scan = (await page.adapter!.scan())!;
+  const { reverts } = scan.value as { reverts: Array<{ action: string; lineId: string; shown?: number }> };
+  const offer = reverts.find((item) => item.lineId === 'exterior-doors')!;
+  // The person goes to another screen and back, then presses Reconnect again: the same words and values, a new showing.
+  await act(async () => page.leaveScreen());
+  await page.settle();
+  await act(async () => page.returnToScreen());
+  await page.settle();
+  await page.openAll();
+  await act(async () => page.focus('Exterior doors quantity'));
+  await page.settle();
+  await act(async () => page.click('Reconnect'));
+  await page.settle();
+  assert.match(page.text(), /outside the range this estimate can store/);
+  const again = (await page.adapter!.scan())!;
+  assert.notEqual(again.version, scan.version, 'the new showing is a new version');
+  let applied = 0;
+  const outcome = await page.adapter!.run({ requestId: 'synthetic-refusal-remount', subject: scan.subject, version: scan.version, action: offer.action, token: 'synthetic', expiresAt: Date.now() + 60_000 },
+    () => { applied += 1; }, () => true);
+  assert.deepEqual(refusedChanged(outcome), changed);
+  assert.equal(applied, 0);
+  assert.match(page.text(), /outside the range this estimate can store/, 'the newer message stays');
+  assert.deepEqual(page.pending(), pending);
+  assert.equal(page.edits(), 0);
+
+  // A fresh read removes just that showing.
+  const fresh = await runRevert(page, 'manual_cost_refusal', 'exterior-doors', () => {});
+  assert.deepEqual(fresh.outcome, { status: 'applied_on_device' });
+  assert.equal(fresh.applied, 1);
+  assert.doesNotMatch(page.text(), /outside the range this estimate can store/);
+  assert.equal(page.input('Exterior doors manual cost').value, '1.00', 'the manual cost stays');
+  assert.deepEqual(page.pending(), pending, 'typed text stays');
+  assert.equal(page.edits(), 0);
 });

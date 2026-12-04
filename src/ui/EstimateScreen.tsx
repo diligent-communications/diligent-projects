@@ -169,6 +169,13 @@ function EstimateSortMenu({ sort, onChange }: { sort: EstimateSort; onChange: (s
   </>;
 }
 
+/**
+ * Each refused Manual cost message shown on this page gets its own number, across every mount of the Estimate screen,
+ * so a Revert read for one showing never removes a later one in the same words, even after the person leaves and
+ * comes back.
+ */
+let manualErrorShowings = 0;
+
 export function EstimateScreen({
   draft,
   amountLocked = false,
@@ -225,8 +232,6 @@ export function EstimateScreen({
   // Why a manual cost was refused, per line, against the manual cost and link it was refused over. It stays on the
   // line's row whichever line the pane is on, until that line's manual cost or link changes.
   const [manualErrors, setManualErrors] = useState<Record<string, { message: string; baseline: number | null; link: string; shown: number }>>({});
-  // Each message shown gets its own number, so a Revert read for one showing never removes a later one in the same words.
-  const manualErrorShowings = useRef(0);
   // The messages as last rendered, and whether the screen is still mounted, for a paired page's agent Revert.
   const manualErrorsRendered = useRef(manualErrors);
   manualErrorsRendered.current = manualErrors;
@@ -321,7 +326,7 @@ export function EstimateScreen({
   }, []);
 
   function setManualError(row: LineTableRow, message: string) {
-    const shown = message ? ++manualErrorShowings.current : 0;
+    const shown = message ? ++manualErrorShowings : 0;
     setManualErrors((current) => {
       const next = { ...current };
       if (message) next[row.lineId] = { message, baseline: manualCostBaseline(row.projection), link: row.projection.link, shown };
