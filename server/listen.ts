@@ -133,8 +133,8 @@ server.listen(options.port, '127.0.0.1', () => {
   // The port alone does not make this the folder's only writer: another port can name the same folder, or the same
   // folder by another name. Claim the resolved folder first; a listener that cannot is stopped before any recovery,
   // catch-up or request, and the system drops the claim when this process ends, however it ends.
-  claimStore(store.directory, ownStore, (error) => {
-    const reason = error.code === 'EADDRINUSE'
+  claimStore(store.directory, ownStore, (error, inUse) => {
+    const reason = inUse
       ? `data folder ${store.directory} is open in another listener`
       : `data folder ${store.directory} could not be claimed: ${error.message}`;
     declineStart(new Error(reason));

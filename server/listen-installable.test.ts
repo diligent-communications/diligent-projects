@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { stageJobsDatabase } from './jobs-stage.ts';
 import { listenerOptions, listenerUsage } from './listen-options.ts';
+import { claimFileName, claimKind } from './store-owner.ts';
 
 const entry = fileURLToPath(new URL('./listen.ts', import.meta.url));
 const repo = fileURLToPath(new URL('../', import.meta.url));
@@ -95,8 +96,27 @@ function scratchRoot(t: TestContext) {
   return root;
 }
 
-function start(t: TestContext, cwd: string, args: string[]) {
-  const child = fork(entry, args, { cwd, silent: true, execArgv: ['--experimental-strip-types'] });
+/**
+ * `darwin` runs the listener as macOS would: only the platform it reads changes, so it takes the macOS claim. `boundPort`
+ * keeps a default start's origin at 5199 but binds another port, as server/listen.test.ts does, so the demo is not touched.
+ */
+type StartOptions = { darwin?: boolean; boundPort?: number };
+
+function preloadFor(options: StartOptions) {
+  const lines: string[] = [];
+  if (options.darwin) lines.push("Object.defineProperty(process, 'platform', { value: 'darwin' });");
+  if (options.boundPort) {
+    lines.push("import { Server } from 'node:http';", 'const listen = Server.prototype.listen;',
+      'Server.prototype.listen = function (port, host, ready) {',
+      "  if (port !== 5199) throw new Error('unexpected port');",
+      `  return listen.call(this, ${options.boundPort}, host, ready);`,
+      '};');
+  }
+  return lines.length ? ['--import', `data:text/javascript,${encodeURIComponent(lines.join('\n'))}`] : [];
+}
+
+function start(t: TestContext, cwd: string, args: string[], options: StartOptions = {}) {
+  const child = fork(entry, args, { cwd, silent: true, execArgv: ['--experimental-strip-types', ...preloadFor(options)] });
   let stdout = '';
   let stderr = '';
   let announce!: (line: string) => void;
@@ -222,23 +242,30 @@ async function refused(port: number) {
   }
 }
 
-test('one data folder has one listener: another port, or another name for the folder, is refused before any recovery', { timeout: 60000 }, async (t) => {
+for (const darwin of [false, true]) {
+const claim = darwin ? 'the macOS file claim' : `this host's ${claimKind()} claim`;
+
+test(`one data folder has one listener (${claim}): another port, or another name for the folder, is refused before any recovery`, { timeout: 60000 }, async (t) => {
   const root = scratchRoot(t);
   const store = join(root, 'stores', 'shared');
-  const [portA, portB, portC] = [await freePort(), await freePort(), await freePort()];
-  const first = start(t, root, ['--port', String(portA), '--data', 'stores/shared']);
+  // Each competing port is chosen just before its start: a port chosen early can be taken by a client connection meanwhile.
+  const portA = await freePort();
+  let portB = 0;
+  const first = start(t, root, ['--port', String(portA), '--data', 'stores/shared'], { darwin });
   await first.ready;
   const created = await operation(portA, 'job.create', { jobId: 'SYN-OWNER-1', customerName: 'Synthetic Customer', siteLabel: '3 Synthetic Way' });
   assert.ok(created.ok, JSON.stringify(created));
   // A save of the first listener's that is still in flight: a competing start must not settle it.
   const inFlight = stageJobsDatabase(store, '{"jobs":{}}\n');
   const before = snapshot(store);
+  assert.equal(before[claimFileName] === '', darwin, 'only the macOS claim is a file, and it stays empty');
 
   // The same folder by another name: a junction or link, and on Windows another casing.
   symlinkSync(join(root, 'stores'), join(root, 'alias'), process.platform === 'win32' ? 'junction' : 'dir');
   const names = ['stores/shared', 'stores/other/../shared', 'alias/shared', resolve(store), ...(process.platform === 'win32' ? ['STORES/Shared'] : [])];
   for (const name of names) {
-    const competing = start(t, root, ['--port', String(portB), '--data', name]);
+    portB = await freePort();
+    const competing = start(t, root, ['--port', String(portB), '--data', name], { darwin });
     const lost = await competing.outcome;
     if ('ready' in lost) {
       await competing.stop();
@@ -256,7 +283,8 @@ test('one data folder has one listener: another port, or another name for the fo
   // The first listener keeps the folder and still writes; another folder runs beside it.
   const started = await operation(portA, 'estimate.start', { jobId: 'SYN-OWNER-1', baseRevision: 1, requestId: 'synthetic-owner-start' });
   assert.ok(started.ok, JSON.stringify(started));
-  const other = start(t, root, ['--port', String(portC), '--data', 'stores/other']);
+  const portC = await freePort();
+  const other = start(t, root, ['--port', String(portC), '--data', 'stores/other'], { darwin });
   await other.ready;
   const otherJob = await operation(portC, 'job.create', { jobId: 'SYN-OTHER-1', customerName: 'Synthetic Customer', siteLabel: '4 Synthetic Way' });
   assert.ok(otherJob.ok, JSON.stringify(otherJob));
@@ -266,7 +294,8 @@ test('one data folder has one listener: another port, or another name for the fo
 
   // After an ordinary stop the folder opens again, here on the other port, and startup recovery runs.
   await first.stop();
-  const next = start(t, root, ['--port', String(portB), '--data', 'stores/shared']);
+  portB = await freePort();
+  const next = start(t, root, ['--port', String(portB), '--data', 'stores/shared'], { darwin });
   await next.ready;
   assert.equal(existsSync(inFlight.path), false, 'the new owner recovered the stage');
   assert.deepEqual(await operation(portB, 'job.read', { jobId: 'SYN-OWNER-1' }), owned);
@@ -274,11 +303,42 @@ test('one data folder has one listener: another port, or another name for the fo
   // An interrupted process leaves nothing behind that keeps the folder closed.
   next.kill();
   assert.notEqual((await next.exited).code, 0);
-  const again = start(t, root, ['--port', String(portA), '--data', 'alias/shared']);
+  const portD = await freePort();
+  const again = start(t, root, ['--port', String(portD), '--data', 'alias/shared'], { darwin });
   await again.ready;
-  assert.deepEqual(await operation(portA, 'job.read', { jobId: 'SYN-OWNER-1' }), owned);
+  assert.deepEqual(await operation(portD, 'job.read', { jobId: 'SYN-OWNER-1' }), owned);
   await again.stop();
 });
+
+test(`the default start keeps port 5199 and data/, with one listener for it (${claim})`, { timeout: 30000 }, async (t) => {
+  const root = scratchRoot(t);
+  const data = join(root, 'data');
+  const portA = await freePort();
+  let portB = await freePort();
+  const first = start(t, root, [], { darwin, boundPort: portA });
+  assert.match(await first.ready, /^local api pid \d+ http:\/\/127\.0\.0\.1:5199$/);
+  assert.equal(existsSync(join(data, claimFileName)), darwin);
+  const created = await operation(portA, 'job.create', { jobId: 'SYN-DEFAULT-1', customerName: 'Synthetic Customer', siteLabel: '5 Synthetic Way' });
+  assert.ok(created.ok, JSON.stringify(created));
+  const before = snapshot(data);
+
+  // A second default start in the same folder. Its port is free here, so only the claim can stop it.
+  const competing = start(t, root, [], { darwin, boundPort: portB });
+  const lost = await competing.outcome;
+  assert.ok(!('ready' in lost), 'a second default listener started on data/');
+  assert.equal(lost.code, 1);
+  assert.match(lost.stderr, /local api did not start on http:\/\/127\.0\.0\.1:5199: data folder .+ is open in another listener/);
+  assert.deepEqual(snapshot(data), before);
+
+  const read = await operation(portA, 'job.read', { jobId: 'SYN-DEFAULT-1' });
+  await first.stop();
+  portB = await freePort();
+  const restarted = start(t, root, [], { darwin, boundPort: portB });
+  await restarted.ready;
+  assert.deepEqual(await operation(portB, 'job.read', { jobId: 'SYN-DEFAULT-1' }), read, 'the same record after a restart');
+  await restarted.stop();
+});
+}
 
 test('a listener given a folder that is not a built app does not start', { timeout: 15000 }, async (t) => {
   const root = scratchRoot(t);
