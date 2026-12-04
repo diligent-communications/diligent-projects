@@ -85,6 +85,10 @@ export function attachContractCopy(book: DrawBook, acceptance: ContractAcceptanc
   const signing = liveContractSigning(book, acceptance);
   if (!signing) throw new DrawsError('contract_not_signed');
   if (signing.document) throw new DrawsError('contract_document_exists', { signingId: signing.signingId });
+  return replaceSigning(book, { ...signing, document: checkedContractDocument(document) });
+}
+
+export function checkedContractDocument(document: BillDocument): BillDocument {
   const { fileName, mediaType, byteLength, sha256 } = document;
   if (typeof fileName !== 'string' || !fileName.trim() || fileName.length > 255) throw new DrawsError('document_invalid', { field: 'fileName' });
   if (typeof mediaType !== 'string' || !mediaType.trim() || mediaType.length > 120) throw new DrawsError('document_invalid', { field: 'mediaType' });
@@ -92,7 +96,7 @@ export function attachContractCopy(book: DrawBook, acceptance: ContractAcceptanc
   if (byteLength === 0) throw new DrawsError('document_empty');
   if (byteLength > maxBillDocumentBytes) throw new DrawsError('document_too_large');
   if (!/^[a-f0-9]{64}$/.test(sha256)) throw new DrawsError('document_digest_invalid');
-  return replaceSigning(book, { ...signing, document: { ...document, fileName: fileName.trim(), mediaType: mediaType.trim() } });
+  return { ...document, fileName: fileName.trim(), mediaType: mediaType.trim() };
 }
 
 export function voidContractSigning(book: DrawBook, acceptance: ContractAcceptance, reason: string, context: SigningContext) {

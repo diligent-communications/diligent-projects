@@ -907,7 +907,8 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, initialRecord, writerI
       ) : <div className={onEstimate ? 'estimate-app estimate-shell' : 'estimate-app'}>
         {onEstimate ? (
           screenDraft ? <EstimateScreen draft={screenDraft} amountLocked={amountLocked} drawBook={drawsStanding?.kind === 'accepted' ? drawsStanding.state.book : undefined} onChange={updateDraft} pending={pendingEdits} onPendingChange={setPendingEdits} documents={record.snapshot.documents} onCustomerFurnishedEdit={updateCustomerFurnished}
-            onOwnerItem={estimateLock?.canSetOwnerItems ? updateOwnerItem : undefined} />
+            onOwnerItem={estimateLock?.canSetOwnerItems ? updateOwnerItem : undefined}
+            onOwnerAdjusted={estimateLock?.canAdjustOwnerItems && drawsStanding?.kind === 'accepted' && drawsStanding.source === 'server' ? reloadDraws : undefined} />
             : <p className="page-state">The accepted estimate is unavailable.</p>
         ) : (
           <JobPage record={record} standing={drawsStanding} stage={jobStage} schedule={schedule}

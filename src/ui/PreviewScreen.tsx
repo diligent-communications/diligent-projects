@@ -8,6 +8,7 @@ import { sameJobSnapshot, type LocalRecord } from '../jobs/revision';
 import { ViewHead } from '../shell/AppShell';
 import { ContractBar, type ContractKeepControls } from './ContractBar';
 import { keepContractPaper, readContractStanding, type ContractStanding } from './contract-transport';
+import { OwnerContractFacts } from '../draws/OwnerItemAdjustment.tsx';
 import { PacketPreview, type PacketView } from './PacketPreview';
 import { fetchPreviewPin, previewPacketDigest, previewPacketMatches, previewPinStep } from './preview-pin';
 import {
@@ -517,6 +518,7 @@ export function PreviewScreen({
         onRefreshPreview={() => setFocus((count) => count + 1)}
         draft={recordDraft} setDraft={setRecordDraft} />}
       <div className="estimate-app preview-shell">
+        {view === 'contract' && contractStanding?.data.ownerContract && <OwnerContractFacts amounts={contractStanding.data.ownerContract} />}
         {condensedProposal ? (
           proposalPaperError || displayedProposalPaper ? (
             <div className="draws-paper">

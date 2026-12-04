@@ -87,6 +87,7 @@ export async function acceptEstimate(jobId: string, requestId: string, contingen
 export type EstimateLockStatus = {
   locked: boolean;
   canSetOwnerItems?: boolean;
+  canAdjustOwnerItems?: boolean;
   acceptedRevision: number | null;
   drawRevision: number | null;
   contingencyCents: number | null;

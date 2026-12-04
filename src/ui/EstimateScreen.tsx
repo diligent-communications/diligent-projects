@@ -1,9 +1,13 @@
 import { useContext, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import type { DrawBook } from '../draws/model.ts';
+import type { DrawBook, OwnerItemAdjustment } from '../draws/model.ts';
+import { OwnerContractFacts, OwnerItemReview } from '../draws/OwnerItemAdjustment.tsx';
+import { ownerContractAmounts } from '../draws/owner-items.ts';
+import { groupedEstimateRowId } from '../jobs/packet.ts';
 import { starterTemplate as template } from '../estimate/templates';
 import {
   calculationText,
   estimatePendingTotal,
+  estimateProjectCost,
   estimateRows,
   EstimateInputError,
   formatCents,
@@ -174,6 +178,7 @@ export function EstimateScreen({
   documents,
   onCustomerFurnishedEdit,
   onOwnerItem,
+  onOwnerAdjusted,
 }: {
   draft: EstimateDraft;
   amountLocked?: boolean;
@@ -189,7 +194,9 @@ export function EstimateScreen({
    */
   onCustomerFurnishedEdit?: (recipe: (draft: EstimateDraft) => EstimateDraft) => Promise<string | null>;
   onOwnerItem?: (target: { lineId?: string; itemId?: string; ownerSupplied: boolean }) => Promise<string | null>;
+  onOwnerAdjusted?: () => void;
 }) {
+  const [ownerAdjustment, setOwnerAdjustment] = useState<{ lineId: string; action: OwnerItemAdjustment['action'] } | null>(null);
   const narrow = useNarrowScreen();
   // The line whose row has focus (a wide screen's pane follows it), and on a phone the line opened by a tap.
   const [focusedId, setFocusedId] = useState<string | null>(null);
@@ -668,8 +675,34 @@ export function EstimateScreen({
     </div>;
   }
 
+  function ownerAdjustmentTarget(row: EditableRow) {
+    if (!amountLocked || !onOwnerAdjusted || !drawBook || row.kind === 'category') return null;
+    if (row.kind === 'line' && structured.items.some(({ itemId, grouped }) => itemId === row.itemId && grouped)) return null;
+    const lineId = row.kind === 'line' ? row.line.lineId : row.grouped ? groupedEstimateRowId(row.itemId)
+      : row.lineCount === 1 ? row.lineIds[0] : undefined;
+    if (!lineId) return null;
+    const action = drawBook.ownerItems?.some((item) => item.lineId === lineId) ? 'return'
+      : drawBook.lines.some((line) => line.lineId === lineId) ? 'mark' : null;
+    return action ? { lineId, action } as const : null;
+  }
+
+  function workingOwnerItem(lineId: string, original = false) {
+    if (!amountLocked || !drawBook?.ownerItemAdjustments?.length) return original;
+    return Boolean(drawBook.ownerItems?.some((item) => item.lineId === lineId
+      || item.children.some((child) => child.lineId === lineId)));
+  }
+
   function menuButton(row: EditableRow, place: 'sheet' | 'pane') {
-    if (amountLocked) return null;
+    if (amountLocked) {
+      if (place === 'sheet' && narrow) return null;
+      const target = ownerAdjustmentTarget(row);
+      if (!target) return null;
+      const label = target.action === 'return' ? 'Return to billing' : 'Mark as owner item';
+      const onClick = () => setOwnerAdjustment(target);
+      return place === 'sheet' ? <RowEndButton row={row.key} className="button button-plain estimate-row-menu"
+        aria-label={`${label}: ${rowName(row)}`} title={label} onClick={onClick}>⋯</RowEndButton>
+        : <button type="button" className="button" onClick={onClick}>{label}</button>;
+    }
     const active = menu?.key === row.key && menu.place === place;
     const onClick = () => {
       setMenu(active ? null : { key: row.key, place, step: 'actions' });
@@ -937,7 +970,7 @@ export function EstimateScreen({
       return {
         key: row.key, className: messages.some(Boolean) ? `${row.className} has-cell-message` : row.className, values: {},
         editable: narrow ? [] : amountLocked ? ['item'] : row.lineCount > 0 && !row.ownerSupplied ? ['code', 'item', 'tax'] : ['code', 'item'],
-        rowEnd: !amountLocked && !narrow ? 'helper' : undefined,
+        rowEnd: !narrow && (!amountLocked || ownerAdjustmentTarget(row)) ? 'helper' : undefined,
         cells: {
           code: <div className="cell cell-text estimate-code">{amountLocked ? code : editField(row, 'code', `${row.name} code`, row.code)}</div>,
           item: <div className="cell cell-main">
@@ -946,7 +979,7 @@ export function EstimateScreen({
               {narrow ? <button type="button" className="row-title row-open" data-estimate-row-focus="" onClick={() => openPane(row)}>{row.name}</button>
                 : nameField}
               {row.grouped ? <span className="helper-word estimate-grouped-word">Grouped</span> : null}
-              {row.ownerSupplied ? <span className="helper-word estimate-owner-word">Owner item</span> : null}
+              {row.lineIds.length > 0 && row.lineIds.every((lineId) => workingOwnerItem(lineId, row.ownerSupplied)) ? <span className="helper-word estimate-owner-word">Owner item</span> : null}
               {row.allowance ? <span className="helper-word estimate-allowance-word">Allowance</span> : null}
             </div>
             <span className="row-narrow">{narrow && code ? <>{code} · </> : null}{lineLabel}{(partial || row.manualCount > 0) && <> · {status}</>}</span>
@@ -974,7 +1007,7 @@ export function EstimateScreen({
         cells: {
           [titleColumn]: (
             <div className="cell cell-main estimate-total-label" data-estimate-total={row.totalCents ?? 'unknown'} data-estimate-total-label={row.label}>
-              <span className="row-title" title={row.label}>{row.label}</span>
+              <span className="row-title">{drawBook?.ownerItemAdjustments?.length && amountLocked ? 'Accepted estimate total' : row.label}</span>
               <span className="row-narrow">Cost {row.costCents == null ? '—' : formatCents(row.costCents)}</span>
             </div>
           ),
@@ -1010,13 +1043,13 @@ export function EstimateScreen({
       values: {},
       editable: narrow ? amountLocked ? [] : ['quantity'] : amountLocked ? ['item'] : ['item', 'quantity', 'unit', 'unitCost',
         ...(line.ownerSupplied ? [] : ['markup', 'tax'])],
-      rowEnd: !amountLocked && !narrow ? 'helper' : undefined,
+      rowEnd: !narrow && (!amountLocked || ownerAdjustmentTarget(row)) ? 'helper' : undefined,
       cells: {
         item: (
           <div className="cell cell-main cell-indent" data-line-id={line.lineId}>
             {narrow ? <button type="button" className="row-title row-open" data-estimate-row-focus="" onClick={() => openPane(row)}>{line.name}</button>
               : nameField}
-            {line.ownerSupplied ? <span className="helper-word estimate-owner-word">Owner item</span> : null}
+            {workingOwnerItem(line.lineId, line.ownerSupplied) ? <span className="helper-word estimate-owner-word">Owner item</span> : null}
             <span className="row-narrow">{manualMessage
               ? <span className="cell-flag" data-cell-state={manualError ? 'refused' : 'pending'}><HelperWord overridden={row.overridden} manualLabel="Manual" /></span>
               : <HelperWord overridden={row.overridden} manualLabel="Manual" />} · {line.unit} · {money(line.projection.totalCents, line.projection.chargeStatus)}</span>
@@ -1105,8 +1138,12 @@ export function EstimateScreen({
     </div>;
   }
 
+  const ownerAmounts = drawBook?.ownerItemAdjustments?.length ? ownerContractAmounts(drawBook) : null;
   return (
     <section className="estimate-screen" ref={screen} onKeyDownCapture={moveByKey}>
+      {ownerAmounts && <OwnerContractFacts amounts={ownerAmounts} projectCost={estimateProjectCost(estimateRows(template, draft), structured).cents} />}
+      {ownerAdjustment && drawBook && onOwnerAdjusted && <OwnerItemReview jobId={drawBook.jobId} {...ownerAdjustment}
+        onSaved={onOwnerAdjusted} onClose={() => setOwnerAdjustment(null)} />}
       <SheetGrid
         table="estimate"
         label="Estimate lines"

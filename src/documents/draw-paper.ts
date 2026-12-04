@@ -34,6 +34,7 @@ export function drawPaper(packet: DrawPacketView, business: Business, logo?: Pap
     { label: 'Contractor signature / printed name', ...(signer ? { name: signer, date } : {}) },
   ];
   const overview = packet.paper.overview?.trim().slice(0, 1000).replace(/\s+/g, ' ');
+  const adjusted = packet.ownerAdjustments;
   const orders = billedChangeOrders(packet.changeOrders);
   const orderNames = orders.map(({ number }) => `Change Order ${number}`);
   const attachment = orders.length > 0
@@ -105,7 +106,7 @@ export function drawPaper(packet: DrawPacketView, business: Business, logo?: Pap
             right: { label: 'This Draw', value: formatMoney(cover.currentCents), detail: `${cover.rowCount} billed line ${cover.rowCount === 1 ? 'item' : 'items'}` },
           },
           { kind: 'metric-boxes', entries: [
-            { label: 'Approved contract', value: formatMoney(cover.approvedCents) },
+            { label: adjusted ? 'Operative Draw contract' : 'Approved contract', value: formatMoney(cover.approvedCents) },
             { label: 'Previously billed', value: formatMoney(cover.previousCents) },
             ...(split ? [
               { label: 'Remaining work', value: formatMoney(split.remainingWorkCents) },
@@ -144,6 +145,14 @@ export function drawPaper(packet: DrawPacketView, business: Business, logo?: Pap
         })),
         totals: { cells: ['Contract totals', ...totals], size: 8 },
       },
+      ...(adjusted ? [{
+        kind: 'flow' as const, sectionLabel: 'Owner item adjustments', continuationTitle: 'Owner item adjustments (continued)',
+        header: { title: 'Owner item adjustments' }, footer,
+        blocks: [
+          { kind: 'copy' as const, text: `Accepted contract ${formatMoney(adjusted.signedCents)}. Contract after owner adjustments ${formatMoney(adjusted.operativeCents)}.` },
+          ...adjusted.entries.map((entry) => ({ kind: 'copy' as const, text: `${entry.at.slice(0, 10)} · ${entry.label} · ${formatMoney(entry.deltaCents)}` })),
+        ],
+      }] : []),
       ...orderPages,
       ...(waiverPage ? [waiverPage] : []),
     ],

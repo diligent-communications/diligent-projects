@@ -10,6 +10,10 @@ import { deriveDraft, projectLine, putItem, readEstimateDraft, renameEstimateLin
 import { proposalContent, putProposalRow, removeProposalRow, setProposalPlans, setProposalScheduleTemplate } from '../src/estimate/proposal.ts';
 import { groupedEstimateRowId, pinSavedRevision, type Packet } from '../src/jobs/packet.ts';
 import type { DrawBook } from '../src/draws/model.ts';
+import { buildDraftPacketPreview } from '../src/draws/packet.ts';
+import { drawPaper } from '../src/documents/draw-paper.ts';
+import { drawsStoreFor } from './draws-store.ts';
+import { adoptNewerServer, enqueue, keepDeviceEdits, localFromServer, nextSend, shownBook } from '../src/draws/offline-draft.ts';
 import type { ProposalPaperDocument } from '../src/documents/proposal-paper.ts';
 import { syntheticContractBusiness, syntheticContractWording } from '../checks/contract-paper-fixture.ts';
 import { canonicalJson, readEstimateSnapshot, snapshotDifferences, type Actor, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
@@ -532,6 +536,237 @@ test('reaccepting owner items refreshes the Draw budget from the kept proposal w
   assert.deepEqual(ok(call('preview.read', { revision: firstRevision })).packet, firstPacket);
   assert.deepEqual((ok(call('contract.read')).data as { signings: unknown[] }).signings, firstSignings);
   assert.deepEqual(readPapers(), originals);
+}));
+
+function acceptedOwnerFixture(store: JobStore, jobId: string) {
+  const settings = caller(store);
+  const call = (name: string, input: Record<string, unknown> = {}) => settings(name, { jobId, ...input });
+  const record = () => drawsStoreFor(store).read(jobId)!;
+  const write = (name: string, requestId: string, input: Record<string, unknown> = {}) =>
+    call(name, { baseRevision: record().revision, requestId, ...input });
+  const quote = (action: 'mark' | 'return', lineId = 'fixture') => {
+    const { baseRevision, estimateRevision, packetDigest, signedCents, deltaCents } =
+      ok(call('draws.owner_item_quote', { lineId, action }));
+    return { baseRevision, estimateRevision, packetDigest, signedCents, deltaCents, lineId, action };
+  };
+  return { call, settings, record, write, quote };
+}
+
+test('accepted owner adjustment clears $25 once, returns exactly $250, and preserves signed and issued bytes', () => withStore((store) => {
+  const jobId = 'synthetic-accepted-owner';
+  seedOwnerEstimate(store, jobId, false);
+  const { call, settings, record, write, quote } = acceptedOwnerFixture(store, jobId);
+  ok(settings('billing.update_settings', { baseRevision: 1, requestId: 'business', business: syntheticContractBusiness }));
+  const { terms, defectNotice, customerNotice } = syntheticContractWording;
+  ok(settings('documents.load_wording', { baseRevision: 1, requestId: 'wording', pack: {
+    schema: 'wording-pack/v1', source: 'Synthetic legal pack', sample: false,
+    papers: {
+      'contract.terms': { body: terms.body },
+      'contract.defect_notice': { title: defectNotice.title, citation: defectNotice.citation, body: defectNotice.body },
+      'contract.customer_notice': { title: customerNotice.title, citation: customerNotice.citation, body: customerNotice.body, note: customerNotice.note },
+    },
+  } }));
+  const estimateRevision = 1;
+  ok(call('estimate.accept', { estimateRevision, requestId: 'accept' }));
+  const { digest: packetDigest } = ok(call('estimate.lock_status')).packet as Packet;
+  ok(write('contract.keep_paper', 'keep', { estimateRevision, packetDigest }));
+  const contractPaperSha256 = ok(call('paper.contract')).sha256;
+  const document = { fileName: 'synthetic.txt', mediaType: 'text/plain' };
+  const documentBase64 = Buffer.from('Synthetic signed copy').toString('base64');
+  ok(write('contract.record_signed', 'sign', { estimateRevision, packetDigest, contractPaperSha256,
+    signedBy: 'Synthetic Customer', signedOn: '2020-01-01', document, documentBase64 }));
+  ok(write('draws.create_draft', 'historical', { drawId: 'historical' }));
+  ok(write('draws.set_line_amount', 'older-amount', { drawId: 'historical', lineId: 'framing', currentCents: 1000 }));
+  const { invoice } = ok(write('draws.issue_draw', 'issue', { drawId: 'historical' }));
+  const { invoiceId } = invoice as { invoiceId: string };
+  const readHistory = () => {
+    const packet = ok(call('estimate.lock_status')).packet;
+    const { signings } = ok(call('contract.read')).data as { signings: unknown[] };
+    const copies = [
+      ok(call('paper.estimate', { revision: estimateRevision })), ok(call('paper.contract', { revision: estimateRevision })),
+      ok(call('paper.draw', { drawId: 'historical' })), ok(settings('paper.invoice', { invoiceId })),
+    ].map(({ sha256, bytesBase64 }) => {
+      assert.equal(createHash('sha256').update(Buffer.from(bytesBase64 as string, 'base64')).digest('hex'), sha256);
+      return { sha256, bytesBase64 };
+    });
+    const signedCopy = ok(call('contract.read_signed_copy')).data;
+    return { packet, signings, copies, signedCopy, historical: record().book.draws[0], estimate: store.readJob(jobId) };
+  };
+  const historical = readHistory();
+  const drawId = 'working';
+  ok(write('draws.create_draft', 'draft', { drawId }));
+  ok(write('draws.set_line_amount', 'fixture-amount', { drawId, lineId: 'fixture', currentCents: 2500 }));
+  const laterDraft = 'later-draft';
+  ok(write('draws.create_draft', 'later-draft', { drawId: laterDraft }));
+  ok(write('draws.set_line_amount', 'later-amount', { drawId: laterDraft, lineId: 'fixture', currentCents: 315 }));
+  const stale = quote('mark');
+  ok(write('draws.set_line_amount', 'framing-amount', { drawId, lineId: 'framing', currentCents: 500 }));
+  const before = record();
+  const marked = { ...quote('mark'), requestId: 'mark' };
+  const nonOwner = (name: string, input: Record<string, unknown>) => runOperation(store, name, { jobId, ...input }, person, undefined, undefined, false);
+  refused(nonOwner('draws.owner_item_quote', { lineId: 'fixture', action: 'mark' }), 'forbidden');
+  refused(nonOwner('draws.adjust_owner_item', marked), 'forbidden');
+  assert.equal((ok(nonOwner('estimate.lock_status', {}))).canAdjustOwnerItems, false);
+  refused(call('draws.adjust_owner_item', { ...stale, requestId: marked.requestId }), 'stale_base_revision');
+  refused(call('draws.adjust_owner_item', { ...marked, deltaCents: -1 }), 'estimate_revision_changed');
+  assert.deepEqual(record(), before);
+  const saved = ok(call('draws.adjust_owner_item', marked));
+  const book = record().book;
+  assert.equal(saved.revision, before.revision + 1);
+  const receipt = book.ownerItemAdjustments![0]!;
+  assert.deepEqual(receipt.cleared, [
+    { drawId, currentCents: 2500, percentCompleteBps: null },
+    { drawId: laterDraft, currentCents: 315, percentCompleteBps: null },
+  ]);
+  assert.deepEqual([receipt.signedCents, receipt.deltaCents, receipt.owner.costCents, receipt.actor, receipt.at],
+    [35000, -25000, 20000, agent, '2026-01-02T03:04:05.000Z']);
+  assert.deepEqual(book.draws[1]?.entries, before.book.draws[1]?.entries.filter(({ lineId }) => lineId !== 'fixture'));
+  assert.deepEqual(book.draws[2]?.entries, before.book.draws[2]?.entries.filter(({ lineId }) => lineId !== 'fixture'));
+  assert.deepEqual(book.lines.map(({ lineId }) => lineId), ['framing']);
+  const command = { type: 'set_line_amount', drawId, lineId: 'fixture', currentCents: 1700 } as const;
+  const local = enqueue(localFromServer(jobId, { book: before.book, revision: before.revision, invoices: {} }), command, () => 'offline-amount');
+  assert.ok(local.ok);
+  const recovered = keepDeviceEdits(adoptNewerServer(local.record, { book, revision: record().revision, invoices: {} }), () => 'reviewed-amount');
+  assert.deepEqual(shownBook(recovered).draws[1]?.entries, book.draws[1]?.entries);
+  const next = nextSend(recovered)!;
+  refused(call('draws.set_line_amount', { baseRevision: next.baseRevision, requestId: next.requestId, drawId, lineId: 'fixture', currentCents: 1700 }),
+    'owner_item_not_billable');
+  const reduced = { signedCents: 35000, operativeCents: 10000, adjustmentCents: -25000 };
+  assert.deepEqual(ok(call('estimate.read')).projectCost, { cents: 30000, incompleteCount: 0 });
+  assert.deepEqual(ok(call('estimate.read')).ownerContract, reduced);
+  assert.equal(ok(call('estimate.read', { revision: estimateRevision })).ownerContract, undefined);
+  for (const operation of ['draws.get_book', 'contract.read']) {
+    assert.deepEqual((ok(call(operation)).data as { ownerContract: unknown }).ownerContract, reduced);
+  }
+  const draftPacket = buildDraftPacketPreview(book, drawId);
+  assert.deepEqual(draftPacket.ownerAdjustments, { ...reduced, entries: [{ label: 'Fixture', at: receipt.at, deltaCents: -25000 }] });
+  assert.equal(draftPacket.totals.contractCents, 10000);
+  assert.deepEqual(draftPacket.invoiceLines?.map(({ lineId }) => lineId), ['framing']);
+  assert.match(JSON.stringify(drawPaper(draftPacket, syntheticContractBusiness)), /Owner item adjustments/);
+  assert.match(String(ok(call('paper.draw', { drawId })).sha256), /^[a-f0-9]{64}$/);
+  refused(write('draws.set_line_amount', 'bill-owner', { drawId, lineId: 'fixture', currentCents: 1 }), 'owner_item_not_billable');
+  assert.deepEqual(readHistory(), historical);
+
+  const agreement = { adjustmentId: 'mark', document, documentBase64: '' };
+  refused(write('draws.attach_owner_item_agreement', 'agreement', agreement), 'document_empty');
+  assert.equal(record().revision, saved.revision);
+  ok(write('draws.attach_owner_item_agreement', 'agreement', { ...agreement, documentBase64 }));
+  assert.deepEqual((ok(call('draws.read_owner_item_agreement', { adjustmentId: 'mark' })).data as { bytesBase64: string }).bytesBase64, documentBase64);
+  assert.deepEqual(record().book.ownerItemAdjustments, book.ownerItemAdjustments);
+
+  ok(call('draws.adjust_owner_item', { ...quote('return'), requestId: 'return' }));
+  const returned = record();
+  assert.deepEqual(returned.book.lines, before.book.lines);
+  assert.deepEqual(returned.book.draws[1]?.entries, book.draws[1]?.entries);
+  assert.deepEqual(returned.book.draws[2]?.entries, book.draws[2]?.entries);
+  assert.deepEqual(returned.book.ownerItemAdjustments?.map(({ deltaCents }) => deltaCents), [-25000, 25000]);
+  assert.deepEqual(ok(call('estimate.read')).ownerContract, { signedCents: 35000, operativeCents: 35000, adjustmentCents: 0 });
+  assert.equal(ok(call('draws.adjust_owner_item', marked)).replayed, true);
+  assert.deepEqual(record(), returned);
+  assert.deepEqual(readHistory(), historical);
+}));
+
+test('accepted owner adjustments use the exact taxable group and the first verified dormant basis', () => withStore((store) => {
+  for (const initiallyOwned of [false, true]) {
+    const jobId = initiallyOwned ? 'synthetic-dormant-owner' : 'synthetic-tax-owner';
+    seedOwnerEstimate(store, jobId, true);
+    const { call, quote, record } = acceptedOwnerFixture(store, jobId);
+    let revision = 1;
+    function edit(name: string, input: Record<string, unknown>) {
+      revision = revisionOf(call(name, { baseRevision: revision, requestId: `estimate-${revision}`, ...input }));
+    }
+    edit('estimate.set_taxable', { lineIds: ['framing'], taxable: false });
+    edit('estimate.set_tax_rate', { taxRateBps: 825 });
+    edit('estimate.put_line', { lineId: 'fixture', quantityThousandths: 1000, unitCostCents: 15000 });
+    edit('estimate.put_line', { lineId: 'fixture-2', quantityThousandths: 1000, unitCostCents: 5000 });
+    if (initiallyOwned) edit('estimate.set_owner_item', { itemId: 'fixture-item', ownerSupplied: true });
+    ok(call('estimate.accept', { estimateRevision: revision, requestId: 'accept' }));
+    const groupId = groupedEstimateRowId('fixture-item');
+    if (!initiallyOwned) {
+      refused(call('draws.owner_item_quote', { lineId: 'fixture-2', action: 'mark' }), 'owner_item_target');
+      const mark = quote('mark', groupId);
+      assert.equal(mark.deltaCents, -27063);
+      ok(call('draws.adjust_owner_item', { ...mark, requestId: 'mark' }));
+      assert.deepEqual(record().book.ownerItems?.[0]?.children, [{ lineId: 'fixture', costCents: 15000 }, { lineId: 'fixture-2', costCents: 5000 }]);
+    }
+    const returned = quote('return', groupId);
+    assert.equal(returned.deltaCents, 27063);
+    ok(call('draws.adjust_owner_item', { ...returned, requestId: 'return' }));
+    const group = record().book.lines.find(({ lineId }) => lineId === groupId)!;
+    assert.equal(group.approvedCents, 27063);
+    assert.equal(group.group?.taxableGrossCents, 27063);
+    assert.deepEqual(group.group?.children.map(({ lineId }) => lineId), ['fixture', 'fixture-2']);
+    assert.equal((ok(call('estimate.read')).ownerContract as { operativeCents: number }).operativeCents, 37063);
+  }
+}));
+
+test('accepted owner marking refuses issued billing even after void, reopen and draft removal', () => withStore((store) => {
+  const jobId = 'synthetic-owner-with-issued-billing';
+  seedOwnerEstimate(store, jobId, false);
+  const { call, settings, record, write } = acceptedOwnerFixture(store, jobId);
+  ok(call('estimate.accept', { estimateRevision: 1, requestId: 'accept' }));
+  ok(write('contract.record_signed', 'sign', { signedBy: 'Synthetic Customer', signedOn: '2020-01-01' }));
+  const drawId = 'issued-fixture';
+  ok(write('draws.create_draft', 'draft', { drawId }));
+  ok(write('draws.set_line_amount', 'fixture-amount', { drawId, lineId: 'fixture', currentCents: 2500 }));
+  const { invoice } = ok(write('draws.issue_draw', 'issue', { drawId }));
+  const { invoiceId } = invoice as { invoiceId: string };
+  const check = () => {
+    const before = record();
+    refused(call('draws.owner_item_quote', { lineId: 'fixture', action: 'mark' }), 'owner_item_issued');
+    assert.deepEqual(record(), before);
+  };
+  check();
+  const { revision: baseRevision } = ok(settings('billing.get_invoice', { invoiceId })).invoice as { revision: number };
+  ok(settings('billing.void_invoice', { invoiceId, baseRevision, requestId: 'void', reason: 'Synthetic correction' }));
+  ok(write('draws.reopen_draw', 'reopen', { drawId }));
+  check();
+  ok(write('draws.remove_draft', 'remove', { drawId }));
+  check();
+  const path = join(store.directory, 'draws.json');
+  const damaged = JSON.parse(readFileSync(path, 'utf8'));
+  const issueRevision = record().history.find(({ operation }) => operation === 'draws.issue_draw')!.revision;
+  delete damaged.jobs[jobId].snapshots[issueRevision];
+  writeFileSync(path, JSON.stringify(damaged));
+  refused(call('draws.owner_item_quote', { lineId: 'fixture', action: 'mark' }), 'owner_item_unverified');
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), damaged);
+}));
+
+test('accepted owner marking leaves customer purchases and the exact Contingency return to their own operations', () => withStore((store) => {
+  const jobId = 'synthetic-owner-interlocks';
+  seedOwnerEstimate(store, jobId, false);
+  const { call, record, write, quote } = acceptedOwnerFixture(store, jobId);
+  ok(call('estimate.accept', { estimateRevision: 1, requestId: 'accept', contingencyCents: 1000 }));
+  const drawId = 'working';
+  ok(write('draws.create_draft', 'draft', { drawId }));
+  ok(write('draws.set_line_amount', 'fixture-amount', { drawId, lineId: 'fixture', currentCents: 23723 }));
+  const purchase = (sourceLineId: string | null, amountCents: number, available: number, customerDrawId: string) =>
+    write('draws.record_customer_draw', customerDrawId, { sourceLineId, amountCents, customerDrawId,
+      confirmedRevision: record().revision, confirmedAvailableCents: available, date: '2025-12-30', description: 'Synthetic purchase' });
+  const reverse = (customerDrawId: string, amountCents: number) =>
+    write('draws.reverse_customer_draw', `reverse-${customerDrawId}`, { customerDrawId, confirmedCents: amountCents, confirmedRevision: record().revision });
+  ok(purchase('fixture', 100, 1277, 'fixture-purchase'));
+  refused(call('draws.owner_item_quote', { action: 'mark', lineId: 'fixture' }), 'owner_item_customer_use');
+  ok(reverse('fixture-purchase', 100));
+  ok(write('draws.finish_line', 'finish', { drawId, lineId: 'fixture', confirmedRevision: record().revision, confirmedCents: 1277 }));
+  refused(call('draws.owner_item_quote', { action: 'mark', lineId: 'fixture' }), 'owner_item_finished');
+  const charge = { rowId: 'charge', description: 'Synthetic contractor charge', amountCents: 600, taxable: false, attributedLineId: 'fixture' };
+  ok(write('draws.add_contingency_row', 'charge', { drawId, row: charge }));
+  ok(purchase(null, 450, 1677, 'pool-purchase'));
+  const reopen = () => write('draws.reopen_line', 'reopen', { drawId, lineId: 'fixture', confirmedRevision: record().revision, confirmedCents: 1277 });
+  const tooShort = refused(reopen(), 'contingency_return_shortfall');
+  assert.ok(!tooShort.ok);
+  assert.equal(tooShort.error.details?.shortfallCents, 50);
+  ok(reverse('pool-purchase', 450));
+  const reopened = ok(reopen());
+  const mark = quote('mark');
+  assert.equal(mark.baseRevision, reopened.revision);
+  ok(call('draws.adjust_owner_item', { ...mark, requestId: 'mark' }));
+  const { book } = record();
+  assert.deepEqual(book.lineFinishMovements?.map(({ kind, cents }) => [kind, cents]), [['release', 1277], ['return', 1277]]);
+  assert.equal(book.draws[0]?.contingencyRows[0]?.amountCents, 600);
+  assert.equal(buildDraftPacketPreview(book, drawId).contingency.rows[0]?.attributedLabel, 'Fixture');
+  assert.equal(book.ownerItemAdjustments?.[0]?.deltaCents, -25000);
 }));
 
 test('app snapshot writes preserve omitted item specifications and apply explicit edits and clears', () => withStore((store) => {
