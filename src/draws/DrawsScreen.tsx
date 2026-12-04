@@ -31,6 +31,8 @@ import {
 } from './client.ts';
 import type { DrawCommand, LineFinishCommand } from './commands.ts';
 import { DrawHelperPanel, sheetMoney } from './DrawHelperPanel.tsx';
+import { CustomerDraws } from './CustomerDraws.tsx';
+import type { RecordCustomerDraw } from './customer-draws.ts';
 import { ChangeOrderPane, changeOrderMessageRow, changeOrderSheetRows, useChangeOrderControls } from './ChangeOrderPane.tsx';
 import { ChangeOrderDetailsFields } from './ChangeOrderDetailsFields.tsx';
 import { parseChangeOrderDetails } from './change-orders.ts';
@@ -65,6 +67,8 @@ type Props = {
   /** Saved revision of the controlled book; sent with every command as its base revision. */
   baseRevision?: number | null;
   actor?: Actor;
+  /** The local workspace currently runs on its owner's behalf. A signed-in host can hide owner controls. */
+  owner?: boolean;
   /**
    * Sends each command (with its request id and base revision) to the shared operations. The screen
    * shows the book its host returns; a refusal leaves it unchanged and is shown in words.
@@ -92,6 +96,7 @@ type Props = {
   initialDrawId?: string | null;
   device?: { status: StatusItem; panel: ReactNode };
   issueDisabledReason?: string;
+  queuedCustomerPurchase?: RecordCustomerDraw;
 };
 
 type Run = (command: DrawCommand, options?: ApplyOptions) => Promise<CommandOutcome>;
@@ -172,7 +177,7 @@ export function DrawsScreen(props: Props) {
   return <DrawsScreenForJob key={startBook.jobId} {...props} />;
 }
 
-function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = null, actor = { kind: 'person' }, onCommand, onReload, onFinishInvoice, onReadBillDocument, onReadChangeOrderDocument, invoices: controlledInvoices, billing, initialDrawId = null, device, issueDisabledReason }: Props) {
+function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = null, actor = { kind: 'person' }, owner = true, onCommand, onReload, onFinishInvoice, onReadBillDocument, onReadChangeOrderDocument, invoices: controlledInvoices, billing, initialDrawId = null, device, issueDisabledReason, queuedCustomerPurchase }: Props) {
   const startBook = controlledBook ?? initialBook;
   if (!startBook) throw new Error('DrawsScreen needs a book or an initialBook.');
   const [state, setState] = useState<ScreenState>({ book: startBook, revision: controlledBook ? baseRevision : null, invoices: controlledInvoices });
@@ -891,6 +896,8 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
             {ledger.label} <span className="money">{ledger.allocatedCents == null ? 'not funded' : `${sheetMoney(ledger.remainingCents ?? 0)} left`}</span>
           </button>
         </div>
+        <CustomerDraws book={book} revision={state.revision ?? 0} owner={owner} blocked={issueDisabledReason} busy={busy}
+          apply={apply} visible={view === 'sheet'} queuedPurchase={queuedCustomerPurchase} />
         {!draw ? (
           <p className="draws-empty">No Draws yet.</p>
         ) : view === 'packet' ? (

@@ -23,6 +23,7 @@ import {
 } from './engine.ts';
 import { DrawsError, type Actor, type BillDocument, type ContingencyRow, type DrawBook } from './model.ts';
 import { issueDraw } from './packet.ts';
+import { changeCustomerDraw, type CustomerDrawCommand } from './customer-draws.ts';
 import {
   addChangeOrder,
   approveChangeOrder,
@@ -63,6 +64,7 @@ export type DrawCommand =
   | { type: 'apply_percent_complete'; drawId: string; lineId: string; percentCompleteBps: number }
   | { type: 'mark_line_done'; lineId: string; done: boolean }
   | LineFinishCommand
+  | CustomerDrawCommand
   | { type: 'set_manual_cost'; lineId: string; manualCostCents: number | null }
   | { type: 'set_cost_override'; lineId: string; overrideCostCents: number | null }
   | { type: 'set_markup'; lineId: string; markupBps: number | null }
@@ -108,6 +110,10 @@ export function isLineFinishCommand(command: DrawCommand): command is LineFinish
   return command.type === 'finish_line' || command.type === 'reopen_line';
 }
 
+export function needsSavedConfirmation(command: DrawCommand): boolean {
+  return isLineFinishCommand(command) || command.type === 'record_customer_draw' || command.type === 'reverse_customer_draw';
+}
+
 export const drawCommandTypes: readonly DrawCommandType[] = [
   'create_draft',
   'remove_draft',
@@ -121,6 +127,8 @@ export const drawCommandTypes: readonly DrawCommandType[] = [
   'mark_line_done',
   'finish_line',
   'reopen_line',
+  'record_customer_draw',
+  'reverse_customer_draw',
   'set_manual_cost',
   'set_cost_override',
   'set_markup',
@@ -198,6 +206,9 @@ function applyUnchecked(book: DrawBook, command: DrawCommand, context: CommandCo
     case 'finish_line':
     case 'reopen_line':
       return transferLineFinish(book, command, command.type === 'finish_line', context);
+    case 'record_customer_draw':
+    case 'reverse_customer_draw':
+      return changeCustomerDraw(book, command, context);
     case 'set_manual_cost':
       return setManualCost(book, command.lineId, command.manualCostCents);
     case 'set_cost_override':
@@ -286,6 +297,8 @@ export function parseDrawCommand(value: unknown): DrawCommand {
     mark_line_done: ['lineId'],
     finish_line: ['drawId', 'lineId'],
     reopen_line: ['drawId', 'lineId'],
+    record_customer_draw: ['customerDrawId', 'date', 'description'],
+    reverse_customer_draw: ['customerDrawId'],
     set_manual_cost: ['lineId'],
     set_cost_override: ['lineId'],
     set_markup: ['lineId'],
@@ -312,12 +325,17 @@ export function parseDrawCommand(value: unknown): DrawCommand {
   for (const field of strings[type] ?? []) {
     if (typeof record[field] !== 'string') throw new DrawsError('command_field_invalid', { field });
   }
+  if (type === 'record_customer_draw' && record.sourceLineId !== null && typeof record.sourceLineId !== 'string') {
+    throw new DrawsError('command_field_invalid', { field: 'sourceLineId' });
+  }
   const numbers: Record<string, [string, boolean][]> = {
     set_tax_rate: [['taxRateBps', true]],
     set_line_amount: [['currentCents', false]],
     apply_percent_complete: [['percentCompleteBps', false]],
     finish_line: [['confirmedRevision', false], ['confirmedCents', false]],
     reopen_line: [['confirmedRevision', false], ['confirmedCents', false]],
+    record_customer_draw: [['confirmedRevision', false], ['confirmedAvailableCents', false], ['amountCents', false]],
+    reverse_customer_draw: [['confirmedRevision', false], ['confirmedCents', false]],
     set_manual_cost: [['manualCostCents', true]],
     set_cost_override: [['overrideCostCents', true]],
     set_markup: [['markupBps', true]],

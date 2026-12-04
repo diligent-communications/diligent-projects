@@ -18,7 +18,8 @@
 import { wordingField } from '../src/billing/wording-fields.ts';
 import { applyDrawCommand, drawCommandTypes, parseDrawCommand, type DrawCommand, type DrawCommandType } from '../src/draws/commands.ts';
 import { findChangeOrder, readChangeOrders } from '../src/draws/change-orders.ts';
-import { acceptedDrawTaxRate, activeLineRelease, assertBookComputable, bookLineTaxChoices, contingencyLedger, costPlusEntries, drawHelperRows, drawTotals, entryCents, findDraw, findLine, issueBlockers, lineFinishTransferCents, parseNewBook } from '../src/draws/engine.ts';
+import { acceptedDrawTaxRate, activeLineRelease, assertBookComputable, bookLineTaxChoices, contingencyLedger, costPlusEntries, customerDrawUsage, drawHelperRows, drawTotals, entryCents, findDraw, findLine, issueBlockers, lineFinishTransferCents, parseNewBook } from '../src/draws/engine.ts';
+import { customerDrawSources } from '../src/draws/customer-draws.ts';
 import { errorMessage } from '../src/draws/model.ts';
 import { changeOrdersCategoryId, drawItemFields, DrawsError, drawsIdPattern, formatMoney, isDrawsId, localBusinessDate, maxBillDocumentBytes, maxChangeOrderScopeLength, maxLineNoteLength, messageForCode, type AcceptedEstimatePacket, type Actor, type BillDocument, type DrawAuthorization, type DrawBook, type DrawGroup, type DrawPricing } from '../src/draws/model.ts';
 import { buildDraftPacketPreview, reprintPacket, sha256Hex, sha256HexBytes } from '../src/draws/packet.ts';
@@ -81,6 +82,10 @@ const drawsRefusals: Record<string, number> = {
   draw_already_issued: 409,
   draw_issued_locked: 409,
   line_finish_owner_required: 403,
+  forbidden: 403,
+  customer_draw_confirmation_stale: 409,
+  customer_draw_exists: 409,
+  customer_draw_not_active: 409,
   line_finish_confirmation_stale: 409,
   line_finish_state_changed: 409,
   final_draw_exists: 409,
@@ -158,6 +163,10 @@ const lineFinishFields = {
   lineId: lineIdField,
   confirmedRevision: { ...baseRevisionField, description: 'The saved revision in the owner’s quote. Keep this unchanged on retries.' },
   confirmedCents: cents('The exact cents confirmed by the owner from draws.line_finish_quote.'),
+};
+const customerDrawFields = {
+  customerDrawId: id('Stable ID for this customer draw, retained on replay and used to reverse it.'),
+  confirmedRevision: lineFinishFields.confirmedRevision,
 };
 
 /**
@@ -431,6 +440,17 @@ const commandInputs: Record<DrawCommandType, { properties: Record<string, FieldS
   mark_line_done: { properties: { lineId: lineIdField, done: { type: 'boolean', description: 'Done for lines outside fixed-price transfers. False also reopens a legacy line with no recorded release.' } } },
   finish_line: { properties: lineFinishFields },
   reopen_line: { properties: lineFinishFields },
+  record_customer_draw: { properties: {
+    ...customerDrawFields,
+    sourceLineId: { type: 'string', pattern: drawsIdPattern.source, nullable: true, description: 'A source from draws.get_book customerDrawSources, or null for Contingency.' },
+    confirmedAvailableCents: cents('The displayed saved availability for the selected source.'),
+    amountCents: cents('The positive exact cents the owner confirmed.'),
+    description: { type: 'string', description: 'What the customer paid for, up to 160 characters.' },
+    date: { type: 'string', description: 'The customer purchase date, YYYY-MM-DD.' },
+  } },
+  reverse_customer_draw: { properties: {
+    ...customerDrawFields, confirmedCents: cents('The original customer draw amount the owner confirmed returning.'),
+  } },
   set_manual_cost: { properties: { lineId: lineIdField, manualCostCents: cents('Hand-entered cost to date in cents; null clears it.', true) } },
   set_cost_override: { properties: { lineId: lineIdField, overrideCostCents: cents('Cost basis for the Draw Helper target in cents; null goes back to recorded cost. Status and profit always use recorded cost.', true) } },
   set_markup: { properties: { lineId: lineIdField, markupBps: bps('Desired markup in basis points (2000 = 20%); null means not set.', 1_000_000, true) } },
@@ -547,6 +567,8 @@ const commandText: Record<DrawCommandType, { title: string; description: string;
   mark_line_done: { title: 'Set Done for a line outside fixed-price transfers', description: 'Set Done without moving money or reopen a legacy line with no release. For a fixed-price finish use draws.line_finish_quote and draws.finish_line.', app: 'Draws sheet: Done' },
   finish_line: { title: 'Finish a fixed-price line', description: 'With the owner’s confirmed quote, finish a line and release its unused amount to Contingency, preserving its original bid and saved billing.', app: 'Draws sheet: Line item finished' },
   reopen_line: { title: 'Reopen a finished fixed-price line', description: 'With the owner’s confirmed quote, return its exact release from available Contingency and reopen billing. A shortfall leaves the line finished.', app: 'Draws sheet: Reopen line' },
+  record_customer_draw: { title: 'Record a customer draw', description: 'With the owner’s confirmation from draws.get_book, reserve exact cents from a fixed-price bid line or Contingency for a customer purchase.', app: 'Draws: Customer draws, Add customer draw from' },
+  reverse_customer_draw: { title: 'Reverse a customer draw', description: 'Return the exact confirmed customer draw to working availability and retain its original receipt and reversal in history.', app: 'Draws: Customer draws, Reverse' },
   set_manual_cost: { title: 'Record hand-entered cost', description: 'Record hand-entered cost to date on a line (null clears it). Refused if Draws could not compute its target.', app: 'Draw Helper pane: Cost entered by hand' },
   set_cost_override: {
     title: 'Override the cost basis',
@@ -957,6 +979,10 @@ function mergeAcceptedBook(
     }
     const oldPrice = priorPrices.get(line.lineId) ?? (current.amountsIncludeTax ? null : line.approvedCents);
     const samePrice = Boolean(accepted.amountsIncludeTax && next && oldPrice === prices.get(line.lineId));
+    if (customerDrawUsage(current, line.lineId) > 0 && (!next || next.approvedCents !== line.approvedCents
+        || next.pricing === 'cost_plus' || accepted.pricing === 'cost_plus')) {
+      throw new DrawsRefusal('estimate_line_in_use', `Reverse the customer draws on ${line.label} before changing its allocation.`, { lineId: line.lineId });
+    }
     if (activeLineRelease(current, line.lineId) && (!next || next.approvedCents !== line.approvedCents
         || next.taxable !== line.taxable || next.group?.taxableGrossCents !== line.group?.taxableGrossCents
         || ((next.group?.taxableGrossCents ?? 0) > 0 || next.taxable) && accepted.taxRateBps !== current.taxRateBps)) {
@@ -1364,6 +1390,7 @@ export const drawsOperations: readonly OperationDefinition[] = [
       book: bookView(record.book),
       costEntries: costPlusEntries(record.book),
       summary: drawJobSummary(record.book),
+      customerDrawSources: context.lineTransferOwner ? customerDrawSources(record.book) : [],
       changeOrders: readChangeOrders(record.book),
       contingency: contingencyLedger(record.book),
       unresolved: unresolvedBills(record.book),

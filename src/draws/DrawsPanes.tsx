@@ -22,6 +22,7 @@ export function PoolPane({ ledger, apply }: { ledger: ReturnType<typeof continge
           <dt>Held by drafts</dt>
           <dd><Money cents={ledger.reservedDraftCents} /></dd>
         </div>
+        {ledger.customerUsedCents > 0 && <div><dt>Customer draws</dt><dd><Money cents={ledger.customerUsedCents} /></dd></div>}
         <div>
           <dt>Left</dt>
           <dd><Money cents={ledger.remainingCents} missing="Not funded" /></dd>

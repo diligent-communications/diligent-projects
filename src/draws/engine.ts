@@ -200,12 +200,34 @@ export type ContingencyLedger = {
   issuedCents: number;
   /** Contingency rows on every unissued draft, which hold pool money until issued or removed. */
   reservedDraftCents: number;
+  customerUsedCents: number;
   /**
-   * Live balance shown in Draws: funded − issued − reserved by drafts. This is also exactly what
+   * Live balance shown in Draws: allocated minus issued, draft reservations and customer use. This is what
    * any draft may still add, because its own rows are already counted as reserved.
    */
   remainingCents: number | null;
 };
+
+export function customerDrawUsage(book: DrawBook, sourceLineId?: string | null): number {
+  return checkedSum((book.customerDraws ?? []).filter((entry) => !entry.reversal
+    && (sourceLineId === undefined || entry.sourceLineId === sourceLineId)).map((entry) => entry.amountCents));
+}
+
+export function lineAvailability(book: DrawBook, line: DrawLine, replaceDraftId?: string) {
+  const allocatedCents = lineCeilingCents(book, line);
+  const issuedCents = priorBilledCents(book, line.lineId);
+  const reservedDraftCents = checkedSum(book.draws
+    .filter((draw) => draw.status === 'draft' && draw.drawId !== replaceDraftId)
+    .map((draw) => entryCents(draw, line.lineId)));
+  return { allocatedCents, issuedCents, reservedDraftCents,
+    ...workingAvailability(allocatedCents, issuedCents, reservedDraftCents, customerDrawUsage(book, line.lineId)) };
+}
+
+function workingAvailability(allocatedCents: number | null, issuedCents: number, reservedDraftCents: number, customerUsedCents: number) {
+  const workingCents = allocatedCents === null ? null : allocatedCents - customerUsedCents;
+  const remainingCents = workingCents === null ? null : workingCents - checkedAdd(issuedCents, reservedDraftCents);
+  return { customerUsedCents, workingCents, remainingCents };
+}
 
 export function contingencyLedger(book: DrawBook): ContingencyLedger {
   let issuedCents = 0;
@@ -230,7 +252,7 @@ export function contingencyLedger(book: DrawBook): ContingencyLedger {
     releasedCents,
     issuedCents,
     reservedDraftCents,
-    remainingCents: allocatedCents == null ? null : allocatedCents - issuedCents - reservedDraftCents,
+    ...workingAvailability(allocatedCents, issuedCents, reservedDraftCents, customerDrawUsage(book, null)),
   };
 }
 
@@ -294,6 +316,8 @@ export function percentCompleteIsStale(book: DrawBook, drawId: string, lineId: s
 export type DrawHelperRow = {
   transfersOnFinish: boolean;
   releasedCents: number | null;
+  customerUsedCents?: number;
+  workingCents?: number;
   group?: DrawLine['group'];
   costCode?: string | null;
   taxable: boolean | null;
@@ -365,7 +389,10 @@ export function drawHelperRow(book: DrawBook, drawId: string, lineId: string, ch
   const inclusive = draw.issue ? draw.issue.snapshot.amountsIncludeTax : book.amountsIncludeTax;
   const grossTarget = line.pricing === 'cost_plus' ? ceiling
     : target === null || !inclusive ? target : grossFromNetCents(target, taxable, rate);
-  const suggested = grossTarget == null || ceiling == null ? null : Math.max(0, Math.min(grossTarget, ceiling) - prior);
+  const availability = draw.status === 'draft' ? lineAvailability(book, line, drawId) : null;
+  const customerUsedCents = availability?.customerUsedCents ?? 0;
+  const availableForDraft = customerUsedCents > 0 ? availability?.remainingCents ?? 0 : (ceiling ?? 0) - prior;
+  const suggested = grossTarget == null || ceiling == null ? null : Math.max(0, Math.min(grossTarget - prior, availableForDraft));
   const lineTax = (cents: number) => {
     if (taxable === false) return 0;
     if (taxable !== true || rate === null) return null;
@@ -384,6 +411,7 @@ export function drawHelperRow(book: DrawBook, drawId: string, lineId: string, ch
   return {
     transfersOnFinish: usesLineFinishTransfer(book, line),
     releasedCents: release?.cents ?? null,
+    ...(customerUsedCents > 0 ? { customerUsedCents, workingCents: availability?.workingCents ?? 0 } : {}),
     ...(line.group ? { group: line.group, costCode: line.costCode } : {}),
     taxable,
     lineId,
@@ -398,7 +426,7 @@ export function drawHelperRow(book: DrawBook, drawId: string, lineId: string, ch
     priorBilledCents: prior,
     actualDrawCents: actual,
     toDateCents: toDate,
-    unusedAllowanceCents: release || ceiling == null ? 0 : ceiling - toDate,
+    unusedAllowanceCents: release || ceiling == null ? 0 : availableForDraft - actual,
     percentCompleteBps: entry?.percentCompleteBps ?? null,
     note: entry?.note ?? null,
     percentCompleteStale: percentCompleteIsStale(book, drawId, lineId),
@@ -655,15 +683,22 @@ export function markDrawFinal(book: DrawBook, drawId: string, final: boolean): D
 function lineAmountRefusal(book: DrawBook, draw: Draw, lineId: string, currentCents: number): DrawsError | null {
   if (currentCents === 0) return null;
   const line = findLine(book, lineId);
-  const prior = priorBilledCents(book, lineId);
+  const availability = lineAvailability(book, line, draw.drawId);
+  const prior = availability.issuedCents;
   const taxable = line.pricing === 'cost_plus' ? drawLineTaxChoices(book, draw).get(lineId) ?? null : null;
-  const ceiling = lineCeilingCents(book, line);
+  const ceiling = availability.allocatedCents;
   const terms = line.pricing === 'cost_plus' ? {
     recordedCostCents: recordedCostCents(book, lineId),
     markupBps: line.markupBps,
     ceilingCents: ceiling,
   } : {};
   if (ceiling === null) return missingCostPlusTerms(book, line, taxable);
+  if (availability.customerUsedCents > 0 && currentCents > (availability.remainingCents ?? 0)) {
+    return new DrawsError('line_customer_draw_limit', {
+      lineId, attemptedCents: currentCents, maxCurrentCents: Math.max(0, availability.remainingCents ?? 0),
+      customerUsedCents: availability.customerUsedCents, reservedDraftCents: availability.reservedDraftCents,
+    });
+  }
   if (currentCents > ceiling - prior) {
     return new DrawsError('line_ceiling_exceeded', {
       lineId,
@@ -744,6 +779,8 @@ export function billRemainder(book: DrawBook, drawId: string, lineId: string): D
   const draft = findDraft(book, drawId);
   const line = findLine(book, lineId);
   if (line.done) throw new DrawsError('line_finished', { lineId });
+  const availability = lineAvailability(book, line, drawId);
+  if (availability.customerUsedCents > 0) return setLineAmount(book, drawId, lineId, Math.max(0, availability.remainingCents ?? 0));
   if (line.pricing !== 'cost_plus') return applyPercentComplete(book, drawId, lineId, 10000);
   const taxable = drawLineTaxChoices(book, draft).get(lineId) ?? null;
   const ceiling = lineCeilingCents(book, line);
@@ -797,8 +834,7 @@ export function activeLineRelease(book: DrawBook, lineId: string) {
   return undefined;
 }
 
-/** Preview and save use the same saved Draw and ledger. Customer draws (#96) plug into this check
- * before a release and into the shared Contingency ledger before a return or charge. */
+/** Preview and save use the same saved Draw and ledger. */
 export function lineFinishTransferCents(book: DrawBook, drawId: string, lineId: string, finish: boolean): number {
   findDraft(book, drawId);
   const line = findLine(book, lineId);
@@ -806,10 +842,9 @@ export function lineFinishTransferCents(book: DrawBook, drawId: string, lineId: 
   if (line.done === finish) throw new DrawsError('line_finish_state_changed', { lineId });
   if (!finish) return activeLineRelease(book, lineId)?.cents ?? 0;
   if (!book.amountsIncludeTax) throw new DrawsError('line_finish_estimate_required', { lineId });
-  const billed = priorBilledCents(book, lineId);
-  const reserved = checkedSum(book.draws.filter((draw) => draw.status === 'draft').map((draw) => entryCents(draw, lineId)));
-  const cents = line.approvedCents - checkedAdd(billed, reserved);
-  if (!isWholeCents(cents)) throw new DrawsError('line_finish_ineligible', { lineId, billedCents: billed, reservedCents: reserved });
+  const { customerUsedCents, remainingCents: cents, issuedCents, reservedDraftCents } = lineAvailability(book, line);
+  if (customerUsedCents > 0) throw new DrawsError('line_finish_customer_draw_active', { lineId, customerUsedCents });
+  if (cents === null || !isWholeCents(cents)) throw new DrawsError('line_finish_ineligible', { lineId, billedCents: issuedCents, reservedCents: reservedDraftCents });
   return cents;
 }
 
@@ -920,7 +955,7 @@ export function renameLine(book: DrawBook, lineId: string, label: string): DrawB
 export function fundContingency(book: DrawBook, fundedCents: number | null): DrawBook {
   if (fundedCents !== null) requireCents(fundedCents);
   const ledger = contingencyLedger(book);
-  const used = ledger.issuedCents + ledger.reservedDraftCents;
+  const used = checkedAdd(ledger.issuedCents, ledger.reservedDraftCents, ledger.customerUsedCents);
   if (used > checkedAdd(fundedCents ?? 0, ledger.releasedCents)) {
     throw new DrawsError('contingency_funding_below_use', { usedCents: used });
   }
@@ -953,6 +988,7 @@ export function addContingencyRow(book: DrawBook, drawId: string, row: Contingen
       fundedCents: ledger.allocatedCents,
       issuedCents: ledger.issuedCents,
       reservedDraftCents: ledger.reservedDraftCents,
+      customerUsedCents: ledger.customerUsedCents,
       remainingCents: remaining,
       attemptedCents: amount,
     });
