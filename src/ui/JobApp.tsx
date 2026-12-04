@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import templateData from '../estimate/template.json';
 import { deriveDraft, freezeTemplate, readEstimateDraft, type EstimateDraft, type EstimateTemplate } from '../estimate/model';
 import { noPendingEstimateEdits, pendingEditsBlockPreview, prunePendingEdits, type PendingEstimateEdits } from '../estimate/quantity-input';
@@ -6,9 +6,12 @@ import { listJobRecords, loadFile, loadRecord, saveFile } from '../jobs/browser-
 import { readJobs, visibleJobs, type JobListEntry } from '../jobs/list';
 import { documentSizeError, isMediaType } from '../jobs/limits';
 import { customerFurnishedMovedText, editCustomerFurnished, reconcileSyncResult, recordAfterApiRefresh, recordAfterOnline, recordAfterOpenSave, recordAfterTabBroadcast, recordForOpenJob } from '../jobs/reconcile';
-import { adoptLatestApiCopy, broadcastStored, documentRemovalResult, fetchServerDocument, flushJob, jobBroadcastName, loadApiJob, persistRecord, readSavedCustomerFurnished, recordNeedsSync, refreshFromApi, removeSavedDocument, sha256Bytes } from '../jobs/sync';
+import { broadcastStored, documentRemovalResult, fetchServerDocument, flushJob, jobBroadcastName, loadApiJob, persistRecord, readSavedCustomerFurnished, recordNeedsSync, refreshFromApi, removeSavedDocument, sha256Bytes } from '../jobs/sync';
+import { isDevicePageOrigin } from '../offline/device-edits';
+import { registerDeviceAdapter } from '../offline/device-edits-bridge';
+import { createJobDeviceActions, keepThisCopy as keepJobCopy, retrySync as retryJobSync, storedJobAdapter, typedText, useOther as useOtherJobCopy, type JobWorkspace as JobWorkspaceHandle } from '../offline/job-device-edits';
 import { canPinPreview, detailsReady } from '../jobs/packet';
-import { keepBrowserCopy, keepTabCopy, recoveryPanel, shouldLoadBroadcast, snapshotDifferences, tabNoticeFor, useOtherTab, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
+import { recoveryPanel, shouldLoadBroadcast, snapshotDifferences, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
 import { EstimateHeaderFacts, EstimateScreen } from './EstimateScreen';
 import { httpScheduleTransport } from '../schedule/http-transport';
 import { jobSchedule, type JobScheduleFacts } from './job-facts';
@@ -184,6 +187,13 @@ export function JobApp() {
 
   const local = new Map(deviceRecords.map((record) => [record.snapshot.jobId, record]));
   for (const [jobId, record] of openRecords) local.set(jobId, record);
+  // Jobs this browser stores that no workspace on this tab holds open: an agent reads their stored copy.
+  const storedOnly = deviceRecords.map((record) => record.snapshot.jobId).filter((jobId) => !openRecords.has(jobId)).sort().join(' ');
+  useEffect(() => {
+    if (!storedOnly || !isDevicePageOrigin(location.origin) || !navigator.locks) return undefined;
+    const unregister = storedOnly.split(' ').map((jobId) => registerDeviceAdapter(storedJobAdapter(jobId, loadRecord)));
+    return () => unregister.forEach((remove) => remove());
+  }, [storedOnly]);
   const jobs = visibleJobs(savedJobs ?? [], local.values());
   const allJobs = jobs.length;
   const rootStage = { hasEstimate: false, accepted: false };
@@ -669,105 +679,50 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, initialRecord, writerI
     }
   }
 
-  function retrySync() {
-    const current = recordRef.current;
-    if (!current) return;
-    const next = { ...current, saveState: 'local' as const, syncError: undefined };
-    recordRef.current = next;
-    setRecord(next);
-    void flushJob(jobId, (flushed) => {
-      setRecord((live) => {
-        if (!live) return flushed;
-        const visible = reconcileSyncResult(live, flushed);
-        recordRef.current = visible;
-        return visible;
-      });
-    }).then((flushed) => {
-      if (!flushed) return;
-      setRecord((live) => {
-        if (!live) return flushed;
-        const visible = reconcileSyncResult(live, flushed);
-        recordRef.current = visible;
-        return visible;
-      });
+  const workspace = useMemo<JobWorkspaceHandle>(() => ({
+    jobId, writerId,
+    get: () => recordRef.current,
+    set: (next) => {
+      recordRef.current = next;
+      setRecord(next);
+    },
+    update: (recipe) => setRecord((live) => {
+      const visible = recipe(live);
+      if (visible !== live) recordRef.current = visible;
+      return visible;
+    }),
+    commit, load: loadRecord, broadcast: broadcastStored,
+    checking: () => checkingApiRef.current,
+    setChecking: (checking) => {
+      checkingApiRef.current = checking;
+      setCheckingApi(checking);
+    },
+    setError: setRecoveryError,
+  }), [jobId, writerId, commit]);
+  const screenOpenRef = useRef(false);
+  const pendingEditsRef = useRef(pendingEdits);
+  pendingEditsRef.current = pendingEdits;
+  const deviceChoices = useMemo(() => createJobDeviceActions({
+    workspace,
+    screenOpen: () => screenOpenRef.current,
+    typed: () => typedText(pendingEditsRef.current),
+  }), [workspace]);
+  const recordLoaded = record !== null;
+  useEffect(() => {
+    if (!recordLoaded || !isDevicePageOrigin(location.origin) || !navigator.locks) return undefined;
+    return registerDeviceAdapter(deviceChoices.adapter);
+  }, [deviceChoices, recordLoaded]);
+
+  /** A click acts only on the copy it was made on; a choice settled meanwhile, by an agent or another tab, wins. */
+  function chooseOnScreen(run: (workspace: JobWorkspaceHandle) => unknown) {
+    const seen = recordRef.current;
+    void deviceChoices.chooseHuman(async () => {
+      if (recordRef.current === seen) await run(workspace);
     });
   }
-
-  function keepThisCopy() {
-    const current = recordRef.current;
-    if (!current || checkingApiRef.current) return;
-    setRecoveryError('');
-    if (current.tabNotice) {
-      const compared = current.tabNotice.localRevision;
-      void commit({ ...keepTabCopy(current), expectedStoredRevision: compared }, 'resolution');
-      return;
-    }
-    const compared = current.expectedStoredRevision ?? current.localRevision;
-    void commit({ ...keepBrowserCopy(current), expectedStoredRevision: compared }, 'resolution');
-  }
-
-  async function useOther() {
-    const current = recordRef.current;
-    if (!current || checkingApiRef.current) return;
-    const stored = await loadRecord(jobId);
-    if (current.tabNotice && (!stored || stored.localRevision !== current.tabNotice.localRevision)) {
-      if (stored) {
-        const refreshed = {
-          ...current,
-          tabNotice: tabNoticeFor(stored),
-        };
-        recordRef.current = refreshed;
-        setRecord(refreshed);
-      }
-      return;
-    }
-    if (!current.tabNotice && current.conflict) {
-      // Read the API's current copy before using it; an outdated compared copy must not be recorded as synced.
-      setRecoveryError('');
-      checkingApiRef.current = true;
-      setCheckingApi(true);
-      let result: Awaited<ReturnType<typeof adoptLatestApiCopy>>;
-      try {
-        result = await adoptLatestApiCopy({ ...current, writerId });
-      } finally {
-        checkingApiRef.current = false;
-        setCheckingApi(false);
-      }
-      if (result.status === 'busy') return;
-      if (result.status === 'edited') {
-        // An edit landed during the check: keep it and compare it with the API copy just read.
-        const live = recordRef.current ?? result.record;
-        const visible = result.record.conflict ? { ...live, conflict: result.record.conflict, saveState: 'conflict' as const } : live;
-        recordRef.current = visible;
-        setRecord(visible);
-        if (visible.conflict) setRecoveryError(`This job changed while the API copy was being checked, so nothing was replaced. Your edit is kept. Compare it with API revision ${visible.conflict.serverRevision} below before you choose.`);
-        return;
-      }
-      if (result.status === 'unavailable') {
-        setRecoveryError(result.reason === 'unreachable'
-          ? 'The local API could not be reached, so its copy was not used. Both copies are still here. Try again when the local API is running.'
-          : 'The local API did not return its current copy, so nothing was replaced. Both copies are still here. Try again.');
-        return;
-      }
-      const visible = result.record;
-      recordRef.current = visible;
-      setRecord(visible);
-      broadcastStored(visible);
-      if (result.status === 'refreshed' && visible.conflict) {
-        setRecoveryError(`The local API has moved to revision ${visible.conflict.serverRevision} since these copies were compared. Compare the current API copy below before you choose.`);
-      }
-      return;
-    }
-    const next = useOtherTab(current, stored);
-    if (current.tabNotice) {
-      const adopted = { ...next, writerId };
-      recordRef.current = adopted;
-      setRecord(adopted);
-      return;
-    }
-    const compared = current.expectedStoredRevision ?? current.localRevision;
-    await commit({ ...next, expectedStoredRevision: compared }, 'resolution');
-  }
+  const retrySync = () => chooseOnScreen(retryJobSync);
+  const keepThisCopy = () => chooseOnScreen(keepJobCopy);
+  const useOther = () => chooseOnScreen(useOtherJobCopy);
 
   function startEstimate() {
     const current = recordRef.current;
@@ -785,6 +740,7 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, initialRecord, writerI
   const lockLabel = amountLocked ? 'Accepted estimate' : estimateLock ? 'Unlocked working copy' : 'Acceptance status unavailable';
   // The job record's item shows on the screens that show that record: the Job page, Estimate and Preview.
   const jobRecordOpen = screen === 'job' || screen === 'estimate' || screen === 'preview';
+  screenOpenRef.current = jobRecordOpen;
   useEffect(() => {
     if (!record || !jobRecordOpen) return;
     const status = estimateStatus(record, !jobPage && unsavedEdit, onEstimateScreen, retrySync, jobPage);
@@ -896,7 +852,7 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, initialRecord, writerI
           </ul>
           <div className="recovery-actions">
             <button type="button" className="button" onClick={keepThisCopy} disabled={checkingApi}>{recovery.keepLabel}</button>
-            <button type="button" className="button" onClick={() => void useOther()} disabled={checkingApi}>{checkingApi ? 'Checking API...' : recovery.otherLabel}</button>
+            <button type="button" className="button" onClick={useOther} disabled={checkingApi}>{checkingApi ? 'Checking API...' : recovery.otherLabel}</button>
           </div>
         </section>
       ) : null}
