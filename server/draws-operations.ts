@@ -1020,8 +1020,15 @@ function mergeAcceptedBook(
   });
   const knownCategories = new Set(current.categories.map((category) => category.categoryId));
   const acceptedCategories = new Map(accepted.categories.map((category) => [category.categoryId, category]));
+  const acceptedOwnerItems = new Map(accepted.ownerItems?.map((item) => [item.lineId, item]));
+  const ownerItems = current.ownerItems?.map((item) => {
+    const next = acceptedOwnerItems.get(item.lineId);
+    // Refresh the working budget from the accepted projection while retaining the first dormant pricing basis.
+    return next ? { ...item, label: next.label, costCents: next.costCents, children: next.children } : item;
+  });
   return {
     ...current,
+    ...(ownerItems ? { ownerItems } : {}),
     pricing: current.pricing ?? 'fixed_price',
     taxRateBps: accepted.taxRateBps,
     amountsIncludeTax: accepted.amountsIncludeTax,

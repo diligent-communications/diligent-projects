@@ -10,6 +10,8 @@ import { deriveDraft, projectLine, putItem, readEstimateDraft, renameEstimateLin
 import { proposalContent, putProposalRow, removeProposalRow, setProposalPlans, setProposalScheduleTemplate } from '../src/estimate/proposal.ts';
 import { groupedEstimateRowId, pinSavedRevision, type Packet } from '../src/jobs/packet.ts';
 import type { DrawBook } from '../src/draws/model.ts';
+import type { ProposalPaperDocument } from '../src/documents/proposal-paper.ts';
+import { syntheticContractBusiness, syntheticContractWording } from '../checks/contract-paper-fixture.ts';
 import { canonicalJson, readEstimateSnapshot, snapshotDifferences, type Actor, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
 import { createJobStore, type JobStore } from './job-store.ts';
 import { catalogView, checkAppCreate, estimateOperations, httpStatus, operations, OperationFailure, runOperation, saveAppSnapshot, storeDocument, type OperationAnswer } from './operations.ts';
@@ -444,6 +446,92 @@ test('owner marking uses the entire grouped row and keeps exact dormant cents an
   const accepted = ok(call('estimate.accept', { estimateRevision: 5, requestId: 'accept' })).book as DrawBook;
   assert.deepEqual(accepted.ownerItems?.[0], { lineId: groupedEstimateRowId('fixture-item'), label: 'Fixture', costCents: null,
     dormant: null, children: [{ lineId: 'fixture', costCents: 0 }, { lineId: 'fixture-2', costCents: null }] });
+}));
+
+test('reaccepting owner items refreshes the Draw budget from the kept proposal while preserving the first basis and papers', () => withStore((store) => {
+  const jobId = 'synthetic-owner-reaccept';
+  seedOwnerEstimate(store, jobId, true);
+  const call = (name: string, input: Record<string, unknown> = {}) => caller(store)(name, { jobId, ...input });
+  const settings = caller(store);
+  ok(settings('billing.update_settings', { baseRevision: 1, requestId: 'business', business: syntheticContractBusiness }));
+  const { terms, defectNotice, customerNotice } = syntheticContractWording;
+  ok(settings('documents.load_wording', { baseRevision: 1, requestId: 'wording', pack: {
+    schema: 'wording-pack/v1', source: 'Synthetic legal pack', sample: false,
+    papers: {
+      'contract.terms': { body: terms.body },
+      'contract.defect_notice': { title: defectNotice.title, citation: defectNotice.citation, body: defectNotice.body },
+      'contract.customer_notice': { title: customerNotice.title, citation: customerNotice.citation, body: customerNotice.body, note: customerNotice.note },
+    },
+  } }));
+  let estimateRevision = revisionOf(call('estimate.put_line', {
+    baseRevision: 1, requestId: 'price-fixture', lineId: 'fixture', quantityThousandths: 1000, unitCostCents: 15000,
+  }));
+  estimateRevision = revisionOf(call('estimate.put_line', {
+    baseRevision: estimateRevision, requestId: 'price-trim', lineId: 'fixture-2', quantityThousandths: 1000, unitCostCents: 5000,
+  }));
+  const firstRevision = revisionOf(call('estimate.set_owner_item', {
+    baseRevision: estimateRevision, requestId: 'mark', itemId: 'fixture-item', ownerSupplied: true,
+  }));
+  let drawRevision = revisionOf(call('estimate.accept', { estimateRevision: firstRevision, requestId: 'accept' }));
+  const firstPacket = ok(call('estimate.lock_status')).packet as Packet;
+  const firstBook = (ok(call('draws.get_book')).data as { book: DrawBook }).book;
+  const groupId = groupedEstimateRowId('fixture-item');
+  const dormant = { contractorCents: 25000, taxCents: 0, taxableGrossCents: 25000 };
+  assert.deepEqual(firstBook.ownerItems, [{ lineId: groupId, label: 'Fixture', costCents: 20000, dormant,
+    children: [{ lineId: 'fixture', costCents: 15000 }, { lineId: 'fixture-2', costCents: 5000 }] }]);
+  assert.equal(firstPacket.ownerPaid[0]?.costCents, 20000);
+  drawRevision = revisionOf(call('contract.keep_paper', {
+    baseRevision: drawRevision, requestId: 'keep-contract', estimateRevision: firstRevision, packetDigest: firstPacket.digest,
+  }));
+  const firstContract = ok(call('paper.contract', { revision: firstRevision }));
+  drawRevision = revisionOf(call('contract.record_signed', {
+    baseRevision: drawRevision, requestId: 'sign', signedBy: 'Synthetic Customer', signedOn: '2020-01-01',
+    estimateRevision: firstRevision, packetDigest: firstPacket.digest, contractPaperSha256: firstContract.sha256,
+  }));
+  const firstSignings = (ok(call('contract.read')).data as { signings: unknown[] }).signings;
+  assert.equal(firstSignings.length, 1);
+  const drawId = 'draw-1';
+  drawRevision = revisionOf(call('draws.create_draft', { baseRevision: drawRevision, requestId: 'draft', drawId }));
+  drawRevision = revisionOf(call('draws.set_line_amount', {
+    baseRevision: drawRevision, requestId: 'bill', drawId, lineId: 'framing', currentCents: 2500,
+  }));
+  const issued = ok(call('draws.issue_draw', { baseRevision: drawRevision, requestId: 'issue', drawId }));
+  const { invoiceId } = issued.invoice as { invoiceId: string };
+  const papers = [
+    ['paper.estimate', { revision: firstRevision }], ['paper.contract', { revision: firstRevision }],
+    ['paper.draw', { drawId }], ['paper.invoice', { invoiceId }],
+  ] as const;
+  const readPapers = () => papers.map(([operation, input]) => {
+    const { sha256, bytesBase64 } = ok(operation === 'paper.invoice' ? settings(operation, input) : call(operation, input));
+    assert.match(String(sha256), /^[a-f0-9]{64}$/);
+    assert.ok(typeof bytesBase64 === 'string' && bytesBase64.length > 0);
+    return { sha256, bytesBase64 };
+  });
+  const originals = readPapers();
+
+  ok(call('estimate.unlock', { baseRevision: issued.revision, requestId: 'unlock', reason: 'Revise the owner cost' }));
+  refused(call('estimate.set_owner_item', { baseRevision: firstRevision, requestId: 'return', itemId: 'fixture-item', ownerSupplied: false }), 'estimate_locked');
+  refused(call('estimate.put_item', { baseRevision: firstRevision, requestId: 'ungroup', itemId: 'fixture-item', grouped: false }), 'estimate_locked');
+  estimateRevision = revisionOf(call('estimate.put_line', { baseRevision: firstRevision, requestId: 'revise-cost', lineId: 'fixture', unitCostCents: 17345 }));
+  estimateRevision = revisionOf(call('estimate.rename_item', { baseRevision: estimateRevision, requestId: 'revise-label', itemId: 'fixture-item', name: 'Revised Fixture' }));
+  ok(call('estimate.accept', { estimateRevision, requestId: 'reaccept' }));
+
+  const revised = ok(call('estimate.lock_status')).packet as Packet;
+  assert.notEqual(revised.digest, firstPacket.digest);
+  assert.equal(revised.contractorChargeCents, 10000);
+  assert.deepEqual(revised.ownerPaid.map(({ text, costCents }) => ({ text, costCents })), [{ text: 'Revised Fixture', costCents: 22345 }]);
+  const { model } = ok(call('paper.estimate', { revision: estimateRevision, preview: true })).preview as ProposalPaperDocument;
+  assert.deepEqual(model.ownerSupplied, [{ text: 'Revised Fixture', amount: '$223.45', costCents: 22345 }]);
+  const contract = ok(call('paper.contract', { preview: true })).preview as { proposal: ProposalPaperDocument };
+  assert.deepEqual(contract.proposal.model.ownerSupplied, model.ownerSupplied);
+  const { book, summary } = ok(call('draws.get_book')).data as { book: DrawBook; summary: { contractCents: number } };
+  assert.deepEqual(book.lines.map(({ lineId, approvedCents }) => [lineId, approvedCents]), [['framing', 10000]]);
+  assert.equal(summary.contractCents, 10000);
+  assert.deepEqual(book.ownerItems, [{ lineId: groupId, label: 'Revised Fixture', costCents: 22345, dormant,
+    children: [{ lineId: 'fixture', costCents: 17345 }, { lineId: 'fixture-2', costCents: 5000 }] }]);
+  assert.deepEqual(ok(call('preview.read', { revision: firstRevision })).packet, firstPacket);
+  assert.deepEqual((ok(call('contract.read')).data as { signings: unknown[] }).signings, firstSignings);
+  assert.deepEqual(readPapers(), originals);
 }));
 
 test('app snapshot writes preserve omitted item specifications and apply explicit edits and clears', () => withStore((store) => {
