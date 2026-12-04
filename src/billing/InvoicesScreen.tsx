@@ -1,10 +1,12 @@
 import { displayDate } from '../ui/display-date.ts';
 /** Invoices: the register on the grid, with status chips, one search box and New invoice above it. */
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { BillingHeader, invoiceHref } from './BillingChrome.tsx';
 import { forText, formatMoney, statusText } from './display.ts';
-import { readBilling, type BillingWriter, type InvoiceRow, type InvoiceView } from './http-transport.ts';
+import { readBilling, type InvoiceRow } from './http-transport.ts';
 import { matchesInvoiceQuery } from './invoice-search.ts';
+import { NewInvoiceDialog } from './NewInvoiceDialog.tsx';
+import type { InvoiceDraftFields } from './new-invoice-state.ts';
 import { ReadGate, useBillingRead } from './ReadGate.tsx';
 import { useDocumentTitle } from '../ui/document-title.ts';
 import { SheetGrid, type SheetColumn, type SheetRow } from '../grid/SheetGrid.tsx';
@@ -23,34 +25,38 @@ export function filterRows(rows: readonly InvoiceRow[], filter: Filter, query: s
   return rows.filter((row) => (filter === 'all' || row.status === filter) && matchesInvoiceQuery(row, query));
 }
 
-export function InvoicesScreen({ send }: { send: BillingWriter }) {
+export function InvoicesScreen({ jobIds }: { jobIds: readonly string[] }) {
   useDocumentTitle('Invoices', 1);
   const { state, reload } = useBillingRead(() => readBilling<{ invoices: InvoiceRow[] }>('list_invoices'), []);
   const [filter, setFilter] = useState<Filter>('all');
   const [query, setQuery] = useState('');
-  const [creating, setCreating] = useState(false);
-  const [createError, setCreateError] = useState<string | null>(null);
-
-  async function newInvoice() {
-    setCreating(true);
-    setCreateError(null);
-    const outcome = await send<InvoiceView>('create_invoice', {});
-    setCreating(false);
-    if (!outcome.ok) {
-      setCreateError(outcome.message);
-      return;
-    }
-    window.location.hash = invoiceHref(outcome.data.invoice.invoiceId);
-  }
+  const [showCreate, setShowCreate] = useState(false);
+  const launcher = useRef<HTMLButtonElement>(null);
+  const reopen = useRef<InvoiceDraftFields>(undefined);
+  const restoreFocus = useRef(false);
+  useEffect(() => {
+    if (showCreate || !restoreFocus.current) return;
+    restoreFocus.current = false;
+    launcher.current?.focus();
+  }, [showCreate]);
 
   return (
     <section className="billing-page" aria-label="Invoices">
       <BillingHeader
         title="Invoices"
         current="invoices"
-        actions={<button type="button" className="button button-main" onClick={() => void newInvoice()} disabled={creating}>New invoice</button>}
+        actions={<button ref={launcher} type="button" className="button button-main" onClick={() => setShowCreate(true)}>New invoice</button>}
       />
-      {createError ? <p className="billing-error" role="alert">{createError}</p> : null}
+      {showCreate && <NewInvoiceDialog jobIds={jobIds} initial={reopen.current}
+        onClose={(draft) => {
+          reopen.current = draft;
+          restoreFocus.current = true;
+          setShowCreate(false);
+        }}
+        onCreated={({ invoice }) => {
+          setShowCreate(false);
+          window.location.hash = invoiceHref(invoice.invoiceId);
+        }} />}
       <div className="billing-toolbar">
         <div className="segmented" role="group" aria-label="Status">
           {filters.map((item) => (

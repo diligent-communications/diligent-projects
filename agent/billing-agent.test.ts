@@ -22,7 +22,7 @@ import { createJobStore } from '../server/job-store.ts';
 import { handleApi } from '../server/local-api.ts';
 import { billingOperations, type OperationAnswer } from '../server/operations.ts';
 import { forText } from '../src/billing/display.ts';
-import { createBillingWriter, createDocumentsWriter, readBilling, type InvoiceRow, type SettingsView } from '../src/billing/http-transport.ts';
+import { createBillingWriter, createDocumentsWriter, readBilling, sendStoredBillingWrite, type InvoiceRow, type InvoiceView, type SettingsView } from '../src/billing/http-transport.ts';
 import { exclusionsId, wordingFileLimit, type WordingStatus } from '../src/documents/wording.ts';
 import { drawsBillingReads, drawsScreenHooks, readDrawsStanding } from '../src/draws/http-transport.ts';
 
@@ -82,6 +82,89 @@ function refusedWith(answer: OperationAnswer, code: string) {
   if (!answer.ok) assert.equal(answer.error.code, code);
   return answer;
 }
+
+test('app transport, CLI and MCP create equivalent blank, existing-customer, staged-customer and corrected drafts', async () => {
+  const api = await startApi();
+  const client = new Client({ name: 'synthetic-invoice-create-test', version: '0.0.0' });
+  const env = { PROJECTS_API: api.api, PROJECTS_ACTOR_LABEL: 'Synthetic create' };
+  const appFetch: typeof fetch = (url, options) => fetch(`${api.api}${url}`, options);
+  const create = {
+    app: async (input: Record<string, unknown>) => {
+      const response = await sendStoredBillingWrite<InvoiceView>('create_invoice', JSON.stringify({ input, actor: { kind: 'person' } }), appFetch);
+      assert.ok(response.ok);
+      assert.equal(response.revision, 1);
+      return response.data;
+    },
+    cli: async (input: Record<string, unknown>) => {
+      const args = ['billing.create_invoice', '--input', JSON.stringify(input)];
+      const command = await runProjects(args, env);
+      assert.equal(command.code, 0, command.stderr || command.stdout);
+      const result = ok(JSON.parse(command.stdout));
+      assert.equal(result.revision, 1);
+      return result.data as InvoiceView;
+    },
+    mcp: async (input: Record<string, unknown>) => {
+      const reply = await client.callTool({ name: 'billing_create_invoice', arguments: input });
+      assert.equal(Boolean(reply.isError), false);
+      const result = ok(reply.structuredContent as OperationAnswer);
+      assert.equal(result.revision, 1);
+      return result.data as InvoiceView;
+    },
+  };
+  try {
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, args: ['--experimental-strip-types', 'agent/mcp-server.ts'], cwd: root, env,
+    }));
+    const tools = (await client.listTools()).tools;
+    const initial = tools.find(({ name }) => name === 'billing_create_invoice')?.inputSchema.properties?.initial;
+    assert.ok(initial && 'type' in initial && initial.type === 'object');
+    const existing = { customerId: 'buyer-syn', name: 'Synthetic Existing' };
+    ok(await api.personRead('billing.create_customer', { requestId: 'parity-existing', ...existing }));
+    const mixed = {
+      taxRateBps: 0, memo: 'Synthetic memo', lines: [
+        { lineId: 'manual', description: 'Manual work', amountCents: 10000 },
+        { lineId: 'priced', description: 'Priced work', quantityThousandths: 1500, unitPriceCents: 1 },
+        { lineId: 'free', description: 'Prerequisite', quantityThousandths: 1000, unitPriceCents: 0 },
+      ],
+    };
+    const staged = { name: 'Synthetic Staged', phone: '555-0102', email: 'billing@example.test', billingAddress: '2 Synthetic Ave' };
+    const record = async (view: InvoiceView) => {
+      const { draft, ...invoice } = view.invoice;
+      assert.equal(invoice.status, 'draft');
+      assert.equal(invoice.number, null);
+      assert.equal(invoice.revision, 1);
+      const readBack = await readBilling<InvoiceView>('get_invoice', { invoiceId: invoice.invoiceId }, appFetch);
+      assert.ok(readBack.ok);
+      assert.deepEqual(readBack.value.invoice, view.invoice);
+      const customer = draft.customerId ? ok(await api.personRead('billing.get_customer', { customerId: draft.customerId })).customer : null;
+      const { customerId: _id, ...fields } = customer ?? {};
+      return { ...draft, customerId: draft.customerId ? fields : null, totals: view.totals };
+    };
+    const records = [];
+    for (const [route, invoke] of Object.entries(create)) {
+      const blank = await invoke({ requestId: `${route}-blank` });
+      const selected = await invoke({ requestId: `${route}-existing`, customerId: existing.customerId, initial: { ...mixed, taxRateBps: null } });
+      const compounded = await invoke({ requestId: `${route}-staged`, initial: { ...mixed, newCustomer: staged } });
+      const source = await invoke({ requestId: `${route}-source`, customerId: existing.customerId, initial: mixed });
+      const invoiceId = source.invoice.invoiceId;
+      const issued = ok(await api.personRead('billing.issue_invoice', { requestId: `${route}-issue`, invoiceId, baseRevision: 1 }));
+      ok(await api.personRead('billing.void_invoice', { requestId: `${route}-void`, invoiceId, baseRevision: issued.revision, reason: 'Synthetic correction' }));
+      const corrected = await invoke({ requestId: `${route}-corrected`, replacesInvoiceId: invoiceId });
+      assert.equal(corrected.invoice.replacesInvoiceId, invoiceId);
+      assert.deepEqual(corrected.invoice.draft, source.invoice.draft);
+      records.push(await Promise.all([blank, selected, compounded, corrected].map(record)));
+    }
+    assert.deepEqual(records[1], records[0]);
+    assert.deepEqual(records[2], records[0]);
+    assert.equal(records[0]?.[0]?.taxRateBps, null);
+    assert.equal(records[0]?.[1]?.totals.totalCents, null);
+    assert.equal(records[0]?.[2]?.totals.totalCents, 10002);
+    assert.deepEqual(records[0]?.[2]?.lines.map(({ amountCents }) => amountCents), [10000, 2, 0]);
+  } finally {
+    await client.close();
+    await api.close();
+  }
+});
 
 test('app, Projects CLI and MCP edit the same guarded Washington notice settings', async () => {
   const api = await startApi();

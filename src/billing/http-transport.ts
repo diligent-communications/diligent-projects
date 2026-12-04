@@ -42,6 +42,25 @@ async function callOperation(operation: string, input: Record<string, unknown>, 
   }
 }
 
+/** A dialog keeps these bytes and sends them again unchanged if a write's answer is lost. */
+export async function sendStoredBillingWrite<T>(operation: string, body: string, fetcher: Fetcher = (...args) => fetch(...args)): Promise<WriteOutcome<T>> {
+  try {
+    const response = await fetcher(`/api/operations/billing.${operation}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body,
+      signal: AbortSignal.timeout(requestTimeoutMs),
+    });
+    const answer = await response.json() as BillingAnswer;
+    if (answer?.ok === true || (answer?.ok === false && typeof answer.error?.message === 'string')) {
+      return writeOutcome<T>(answer);
+    }
+  } catch {
+    // A connection failure, timeout or non-catalog reply leaves the saved result unknown.
+  }
+  return { ok: false, kind: 'unconfirmed', code: 'server_unreachable', details: {}, message: unreachable };
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Answer shapes (slice A)
 
