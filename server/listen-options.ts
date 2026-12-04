@@ -27,8 +27,9 @@ function sameFolder(a: string, b: string) {
 /**
  * Read the listener's arguments. With none, it is the default listener: port 5199 and `data/` under the working
  * folder, as `npm run api` has always been. `--port` and `--data` go together, so a second origin always names its
- * own store and the default store keeps the default port; the port binding is what makes a listener its store's only
- * writer. `--web` adds the built app on the same origin. Anything else is refused before any file is touched.
+ * own store and the default store keeps the default port. The listener's claim on the resolved folder
+ * (server/store-owner.ts), not the port, is what makes it the folder's only writer. `--web` adds the built app on the
+ * same origin. Anything else is refused before any file is touched.
  */
 export function listenerOptions(args: readonly string[], cwd: string): ListenerOptions {
   const values = new Map<string, string>();

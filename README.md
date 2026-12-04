@@ -29,7 +29,7 @@ npm run build
 node --experimental-strip-types server/listen.ts --port 24659 --data stores/synthetic-trial --web dist
 ```
 
-This is the same listener as `npm run api`, with the same startup recovery, idle recovery and catch-up, on `http://127.0.0.1:24659/`. `--port` and `--data` go together: another origin always names its own data folder, ports 5197 and 5199 and the default `data/` folder are refused, and the same port and folder after a restart open the same records. A port already in use stops the start before any data is touched. Run one listener per data folder. Without arguments the listener is unchanged: port 5199 and `data/`.
+This is the same listener as `npm run api`, with the same startup recovery, idle recovery and catch-up, on `http://127.0.0.1:24659/`. `--port` and `--data` go together: another origin always names its own data folder, ports 5197 and 5199 and the default `data/` folder are refused, and the same port and folder after a restart open the same records. A port already in use stops the start before any data is touched. One data folder has one listener: a start that names a folder another listener has open, on any port or by any other name for that folder, stops before any recovery or write, and the folder opens again as soon as that listener stops or its process ends. Without arguments the listener is unchanged: port 5199 and `data/`.
 
 Estimate charges round half-up to the nearest cent. That is the current synthetic default, not a final pricing policy.
 

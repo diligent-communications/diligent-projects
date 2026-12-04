@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { stageJobsDatabase } from './jobs-stage.ts';
 import { listenerOptions, listenerUsage } from './listen-options.ts';
 
@@ -82,6 +83,18 @@ function builtApp(root: string) {
   return web;
 }
 
+const running = new WeakMap<TestContext, (() => Promise<unknown>)[]>();
+
+/** A synthetic root whose listeners are all stopped before it is removed: Windows keeps a folder that is a live process's working folder. */
+function scratchRoot(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), 'projects-installable-'));
+  t.after(async () => {
+    await Promise.all((running.get(t) ?? []).map((stop) => stop()));
+    rmSync(root, { recursive: true, force: true });
+  });
+  return root;
+}
+
 function start(t: TestContext, cwd: string, args: string[]) {
   const child = fork(entry, args, { cwd, silent: true, execArgv: ['--experimental-strip-types'] });
   let stdout = '';
@@ -95,19 +108,29 @@ function start(t: TestContext, cwd: string, args: string[]) {
   });
   child.stderr!.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
   const exited = once(child, 'close').then(([code]) => ({ code: code as number | null, stdout, stderr }));
+  const live = () => child.exitCode === null && child.signalCode === null;
+  // Bounded: a listener that ignores the ordinary stop is ended outright, so teardown never waits on it.
   const stop = async () => {
-    if (child.exitCode === null && child.signalCode === null) child.kill();
-    return exited;
+    if (live()) child.kill();
+    const late = setTimeout(() => { if (live()) child.kill('SIGKILL'); }, 5000);
+    try {
+      return await exited;
+    } finally {
+      clearTimeout(late);
+    }
   };
-  t.after(stop);
+  running.set(t, [...(running.get(t) ?? []), stop]);
   const started = Promise.race([ready, exited.then((result) => assert.fail(`listener exited: ${JSON.stringify(result)}`))]);
-  started.catch(() => {}); // A start that is meant to fail is read through `exited` instead.
-  return { ready: started, exited, stop };
+  started.catch(() => {}); // A start that is meant to fail is read through `exited` or `outcome` instead.
+  // Whichever comes first: the readiness line, or the process ending.
+  const outcome = Promise.race([ready.then((line) => ({ ready: line })), exited]);
+  // An interrupted process: no shutdown path runs.
+  const kill = () => { child.kill('SIGKILL'); };
+  return { ready: started, exited, outcome, stop, kill };
 }
 
 test('a named origin serves the built app and the API, keeps its store through a restart, and a taken port starts nothing', { timeout: 30000 }, async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'projects-installable-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const root = scratchRoot(t);
   const web = builtApp(root);
   const store = join(root, 'stores', 'synthetic-trial');
   const port = await freePort();
@@ -180,9 +203,85 @@ test('a named origin serves the built app and the API, keeps its store through a
   await second.stop();
 });
 
+/** Every file under a store and its bytes, to show that a refused start changed nothing. */
+function snapshot(directory: string) {
+  const files: Record<string, string> = {};
+  for (const name of readdirSync(directory, { recursive: true }) as string[]) {
+    const path = join(directory, name);
+    if (statSync(path).isFile()) files[name] = readFileSync(path).toString('base64');
+  }
+  return files;
+}
+
+async function refused(port: number) {
+  try {
+    await send(port, '/api/jobs/none');
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ECONNREFUSED';
+  }
+}
+
+test('one data folder has one listener: another port, or another name for the folder, is refused before any recovery', { timeout: 60000 }, async (t) => {
+  const root = scratchRoot(t);
+  const store = join(root, 'stores', 'shared');
+  const [portA, portB, portC] = [await freePort(), await freePort(), await freePort()];
+  const first = start(t, root, ['--port', String(portA), '--data', 'stores/shared']);
+  await first.ready;
+  const created = await operation(portA, 'job.create', { jobId: 'SYN-OWNER-1', customerName: 'Synthetic Customer', siteLabel: '3 Synthetic Way' });
+  assert.ok(created.ok, JSON.stringify(created));
+  // A save of the first listener's that is still in flight: a competing start must not settle it.
+  const inFlight = stageJobsDatabase(store, '{"jobs":{}}\n');
+  const before = snapshot(store);
+
+  // The same folder by another name: a junction or link, and on Windows another casing.
+  symlinkSync(join(root, 'stores'), join(root, 'alias'), process.platform === 'win32' ? 'junction' : 'dir');
+  const names = ['stores/shared', 'stores/other/../shared', 'alias/shared', resolve(store), ...(process.platform === 'win32' ? ['STORES/Shared'] : [])];
+  for (const name of names) {
+    const competing = start(t, root, ['--port', String(portB), '--data', name]);
+    const lost = await competing.outcome;
+    if ('ready' in lost) {
+      await competing.stop();
+      const changed = isDeepStrictEqual(snapshot(store), before) ? 'unchanged' : 'changed';
+      assert.fail(`${name}: a second listener started on the open data folder (${lost.ready}); the in-flight stage is ${existsSync(inFlight.path) ? 'still there' : 'gone'} and the folder is ${changed}`);
+    }
+    assert.equal(lost.code, 1, name);
+    assert.match(lost.stderr, new RegExp(`local api did not start on http://127\\.0\\.0\\.1:${portB}: data folder .+ is open in another listener`), name);
+    assert.doesNotMatch(lost.stdout, /local api pid/, name);
+    assert.ok(await refused(portB), `nothing answers on ${portB} after ${name}`);
+    assert.deepEqual(snapshot(store), before, `${name}: no recovery and no write`);
+    assert.ok(existsSync(inFlight.path), name);
+  }
+
+  // The first listener keeps the folder and still writes; another folder runs beside it.
+  const started = await operation(portA, 'estimate.start', { jobId: 'SYN-OWNER-1', baseRevision: 1, requestId: 'synthetic-owner-start' });
+  assert.ok(started.ok, JSON.stringify(started));
+  const other = start(t, root, ['--port', String(portC), '--data', 'stores/other']);
+  await other.ready;
+  const otherJob = await operation(portC, 'job.create', { jobId: 'SYN-OTHER-1', customerName: 'Synthetic Customer', siteLabel: '4 Synthetic Way' });
+  assert.ok(otherJob.ok, JSON.stringify(otherJob));
+  assert.equal((await operation(portA, 'job.read', { jobId: 'SYN-OTHER-1' })).ok, false, 'the stores stay separate');
+  const owned = await operation(portA, 'job.read', { jobId: 'SYN-OWNER-1' });
+  await other.stop();
+
+  // After an ordinary stop the folder opens again, here on the other port, and startup recovery runs.
+  await first.stop();
+  const next = start(t, root, ['--port', String(portB), '--data', 'stores/shared']);
+  await next.ready;
+  assert.equal(existsSync(inFlight.path), false, 'the new owner recovered the stage');
+  assert.deepEqual(await operation(portB, 'job.read', { jobId: 'SYN-OWNER-1' }), owned);
+
+  // An interrupted process leaves nothing behind that keeps the folder closed.
+  next.kill();
+  assert.notEqual((await next.exited).code, 0);
+  const again = start(t, root, ['--port', String(portA), '--data', 'alias/shared']);
+  await again.ready;
+  assert.deepEqual(await operation(portA, 'job.read', { jobId: 'SYN-OWNER-1' }), owned);
+  await again.stop();
+});
+
 test('a listener given a folder that is not a built app does not start', { timeout: 15000 }, async (t) => {
-  const root = mkdtempSync(join(tmpdir(), 'projects-installable-'));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const root = scratchRoot(t);
   mkdirSync(join(root, 'empty'));
   const port = await freePort();
   const run = start(t, root, ['--port', String(port), '--data', 'stores/x', '--web', 'empty']);
