@@ -208,13 +208,12 @@
   column-gap: var(--base-size-8);
   align-items: center;
 }
-.draws-finished-item .row-narrow { grid-column: 1 / -1; }
-.draws-line-allocation {
+.draws-screen .draws-finished-item .row-narrow { grid-column: 1 / -1; }
+.draws-screen .draws-line-allocation {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: var(--base-text-size-xs);
-  color: var(--theme-text-muted);
   font-variant-numeric: tabular-nums;
 }
 
