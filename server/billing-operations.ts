@@ -212,7 +212,20 @@ function write(context: OperationContext, name: string, input: Record<string, un
   }
   if (name === 'billing.void_invoice') {
     const invoice = ownValue(store.read().invoices, input.invoiceId as string);
-    if (invoice?.status === 'issued') finishInvoicePaper(store, invoice);
+    // The issued PDF is finished before a void can be prepared from it. If that is refused (for example the stage is
+    // still held by another program) nothing is voided and no receipt is recorded, so the same request can be sent
+    // again. The committed invoice and its kept stage are unchanged; the original refusal stays as the cause.
+    if (invoice?.status === 'issued') {
+      try {
+        finishInvoicePaper(store, invoice);
+      } catch (error) {
+        if (!(error instanceof OperationFailure) || error.code !== 'paper_not_saved') throw error;
+        throw Object.assign(
+          new BillingRefusal('paper_not_saved', 'The invoice was not voided. Its issued PDF could not be finished first. Try the same void again shortly.', error.details),
+          { cause: error },
+        );
+      }
+    }
   }
   let applied: ReturnType<typeof store.write>;
   try {
