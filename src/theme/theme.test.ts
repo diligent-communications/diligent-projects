@@ -267,6 +267,8 @@ test('all retained colours resolve to the before values, even with the opposite 
   before[contractKeep + '.contract-keep-row | border-bottom'] = [['1px solid #d1d9e0', '1px solid #3d444d']];
   before[contractKeep + '.contract-keep-field | color'] = [['#59636e', '#9198a1']];
   before[contractKeep + '.contract-keep-note | color'] = [['#59636e', '#9198a1']];
+  // The phone category band's Add item keeps the light button face, so it takes the button text colour.
+  before['ui/job.css | @media (max-width: 600px) | .estimate-screen .estimate-category-title > button:nth-child(2) | color'] = [['#1f2328', '#f0f6fc']];
 
 
   const retired = Object.keys(before).filter((key) => !(key in after));
