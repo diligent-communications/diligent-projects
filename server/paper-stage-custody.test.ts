@@ -19,6 +19,7 @@ import { catchUpInvoicePapers } from './paper-operations.ts';
 import * as paperScratch from './paper-scratch.ts';
 import { recoverPaperScratch } from './paper-scratch.ts';
 import { paperStore } from './paper-store.ts';
+import { renameStoreFile } from './rename-store-file.ts';
 
 // A deterministic invoice or proposal stage `paper/.staging-<kind>-<sha256>/` is made inside a Billing or Draws write
 // before it commits. Its keep writes the stage record `paper/.staging-stage+<uuid>` before the rename, so the stage is
@@ -294,13 +295,14 @@ test('a changed, incomplete, extended, replaced or linked stage and a damaged re
     ['oversize record', (left) => writeFileSync(left.record, readFileSync(left.record, 'utf8').replace('}', `,"pad":"${'x'.repeat(5000)}"}`)), { recordStays: true }],
     // Not this record's folder any more: the record retires, and the folder at the stage name stays.
     ['stage replaced by another folder with the same files', (left) => {
-      renameSync(left.stage, `${left.stage}-moved`);
+      // Setup moves use the shared bounded retry: a scanner can briefly hold a folder just written under the temp folder.
+      renameStoreFile(left.stage, `${left.stage}-moved`);
       mkdirSync(left.stage);
       for (const child of ['file.pdf', 'file.json']) writeFileSync(join(left.stage, child), readFileSync(join(`${left.stage}-moved`, child)));
     }, { recordStays: false }],
     ['stage replaced by a junction to the same files', (left) => {
       const target = join(outside, basename(left.directory));
-      renameSync(left.stage, target);
+      renameStoreFile(left.stage, target);
       symlinkSync(target, left.stage, 'junction');
     }, { recordStays: false }],
   ];
@@ -323,7 +325,7 @@ test('a changed, incomplete, extended, replaced or linked stage and a damaged re
   // The paper folder is a junction: nothing inside it is read.
   const { directory, paper } = tempData(t);
   paperStore(directory).keep(Buffer.from('%PDF-1.4 synthetic behind a junction\n'), info, 'invoice');
-  renameSync(paper, join(outside, 'paper'));
+  renameStoreFile(paper, join(outside, 'paper'));
   symlinkSync(join(outside, 'paper'), paper, 'junction');
   assert.deepEqual(recover(directory), { removed: 0, kept: 0 });
   assert.equal(stageRecords(join(outside, 'paper')).length, 1);
@@ -407,7 +409,7 @@ test('a malformed container or reference that could carry a paper keeps every st
     ['a reference to another paper with no preview digest', 'invoice', () => ({ billing: { invoices: { a: { invoiceId: 'a', issue: { paper: { sha256: elsewhere }, paperStaged: true, invoiceLayout: 1 } } } } })],
     ['a reference to another paper with a short preview digest', 'invoice', () => ({ billing: { invoices: { a: { invoiceId: 'a', issue: { paper: { sha256: elsewhere, previewSha256: 'abc' }, paperStaged: true } } } } })],
     ['a Draw reference to another paper with no preview digest', 'invoice', () => ({ draws: { jobs: { J: { book: { draws: [issuedDraw({ sha256: elsewhere })] } } } } })],
-    ['an accepted proposal reference to another paper with an upper-case preview digest', 'proposal', () => ({ draws: { jobs: { J: { book: { acceptedPackets: [{ estimateRevision: 1, proposalPaper: { sha256: elsewhere, previewSha256: 'E'.repeat(64) }, proposalLayout: 1 }] } } } } })],
+    ['an accepted proposal reference to another paper with an upper-case preview digest', 'proposal', () => ({ draws: { jobs: { J: { book: { acceptedPackets: [{ estimateRevision: 1, proposalPaper: { sha256: elsewhere, previewSha256: 'E'.repeat(64) }, proposalLayout: 1 }], draws: [] } } } } })],
     ['a reference with an upper-case PDF digest', 'invoice', (sha256) => ({ billing: { invoices: { a: { invoiceId: 'a', issue: { paper: { sha256: sha256.toUpperCase(), previewSha256: 'e'.repeat(64) } } } } } })],
     ['a reference that is a string', 'invoice', (sha256) => ({ billing: { invoices: { a: { invoiceId: 'a', issue: { paper: sha256 } } } } })],
     ['a prepared Draw invoice not marked issued', 'invoice', (sha256) => ({ draws: { jobs: { J: { book: { draws: [{ ...issuedDraw(reference(sha256)), status: 'reopened' }] } } } } })],
@@ -455,18 +457,159 @@ test('a malformed container or reference that could carry a paper keeps every st
   assert.deepEqual(stageRecords(paper), []);
 });
 
-test('backup reads past a malformed Draw container as before, while removal keeps the stage it may name', (t) => {
+test('backup reads past a malformed Draw container, a missing draws list or an unresolved staged marker as before, while removal keeps the stage', (t) => {
+  const records: Array<[string, { billing?: unknown; draws: (sha256: string) => unknown }]> = [
+    ['acceptedPackets stored as an object', { draws: (sha256) => ({ jobs: { J: { revision: 1, book: { acceptedPackets: { 0: { estimateRevision: 1, proposalPaper: { sha256, previewSha256: 'e'.repeat(64) } } }, draws: [] } } } }) }],
+    ['a Draw book with no draws list', { draws: () => ({ jobs: { J: { revision: 1, book: { acceptedPackets: [] } } } }) }],
+    ['an accepted proposal staged marker without its reference', { draws: () => ({ jobs: { J: { revision: 1, book: { acceptedPackets: [{ estimateRevision: 1, proposalPaperStaged: true }], draws: [] } } } }) }],
+    ['a Billing issue staged marker without its reference', {
+      billing: { invoices: { a: { invoiceId: 'a', number: 'INV-0001', status: 'issued', issue: { issuedAt: '2041-04-07T12:00:00.000Z', paperStaged: true }, void: null } } },
+      draws: () => ({ jobs: { J: { revision: 1, book: { draws: [] } } } }),
+    }],
+  ];
+  for (const [name, written] of records) {
+    const { directory, paper } = tempData(t);
+    const kept = paperStore(directory).keep(Buffer.from(`%PDF-1.4 synthetic behind ${name}\n`), info, 'proposal');
+    if (written.billing !== undefined) writeFileSync(join(directory, 'billing.json'), JSON.stringify(written.billing));
+    writeFileSync(join(directory, 'draws.json'), JSON.stringify(written.draws(kept.sha256)));
+    const manifest = backup.backupManifest(directory, '2041-04-07T12:00:00.000Z');
+    assert.equal(manifest.counts.drawBooks, 1, name);
+    assert.ok(manifest.leftOut.includes(`paper/.staging-proposal-${kept.sha256}`), `${name}: the stage stays outside the backup`);
+    assert.equal(backup.committedPaperDigests(directory), undefined, `${name}: the removal inventory refuses the same record`);
+    assert.deepEqual(recover(directory), { removed: 0, kept: 1 }, name);
+    assert.deepEqual(readdirSync(join(paper, `.staging-proposal-${kept.sha256}`)).sort(), ['file.json', 'file.pdf'], name);
+  }
+});
+
+/** One data folder holding a genuinely partial moved stage (left by an interrupted pass) and a whole owned stage. */
+function partialAndWhole(t: TestContext, name: string, kind: 'invoice' | 'proposal') {
   const { directory, paper } = tempData(t);
-  const kept = paperStore(directory).keep(Buffer.from('%PDF-1.4 synthetic behind a malformed book\n'), info, 'proposal');
-  writeFileSync(join(directory, 'draws.json'), JSON.stringify({
-    jobs: { J: { revision: 1, book: { acceptedPackets: { 0: { estimateRevision: 1, proposalPaper: { sha256: kept.sha256, previewSha256: 'e'.repeat(64) } } }, draws: [] } } },
-  }));
-  const manifest = backup.backupManifest(directory, '2041-04-07T12:00:00.000Z');
-  assert.equal(manifest.counts.drawBooks, 1);
-  assert.ok(manifest.leftOut.includes(`paper/.staging-proposal-${kept.sha256}`), 'the stage stays outside the backup');
-  assert.equal(backup.committedPaperDigests(directory), undefined, 'the removal inventory refuses the same record');
-  assert.deepEqual(recover(directory), { removed: 0, kept: 1 });
-  assert.deepEqual(readdirSync(join(paper, `.staging-proposal-${kept.sha256}`)).sort(), ['file.json', 'file.pdf']);
+  paperStore(directory).keep(Buffer.from(`%PDF-1.4 synthetic partly removed beside ${name}\n`), info, 'invoice');
+  const removal = interruptSecondRemoval(t);
+  assert.deepEqual(recover(directory), { removed: 0, kept: 1 }, `${name}: the interrupted pass`);
+  removal.release();
+  const moved = assertGenuinelyPartial(paper, removal);
+  const whole = paperStore(directory).keep(Buffer.from(`%PDF-1.4 synthetic ${name}\n`), info, kind);
+  const stage = join(paper, `.staging-${kind}-${whole.sha256}`);
+  assert.equal(stageRecords(paper).length, 2);
+  return { directory, paper, moved, sha256: whole.sha256, stage };
+}
+
+/** Every record, stage and remaining file in the paper folder, by name and bytes. */
+function paperContents(paper: string) {
+  const entries: Record<string, string> = {};
+  for (const name of readdirSync(paper).sort()) {
+    const path = join(paper, name);
+    if (lstatSync(path).isDirectory()) {
+      for (const child of readdirSync(path).sort()) entries[`${name}/${child}`] = sha(readFileSync(join(path, child)));
+    } else {
+      entries[name] = sha(readFileSync(path));
+    }
+  }
+  return entries;
+}
+
+test('a missing required container, an unresolved staged marker, or a kept contract without its accepted proposal keeps every stage, remaining file and record', (t) => {
+  const reference = (sha256: string, previewSha256 = 'e'.repeat(64)) => ({ sha256, previewSha256 });
+  // Papers other than the whole stage, so only the strict read can keep it.
+  const elsewhere = 'd'.repeat(64);
+  const contract = 'c'.repeat(64);
+  const book = (fields: Record<string, unknown>) => ({ draws: { jobs: { J: { revision: 1, book: fields } } } });
+  const accepted = (fields: Record<string, unknown>) => book({ acceptedPackets: [{ estimateRevision: 1, acceptedAt: '2041-04-07T12:00:00.000Z', packet: { digest: 'p'.repeat(8) }, ...fields }], draws: [] });
+  const invoice = (fields: Record<string, unknown>) => ({ billing: { invoices: { a: { invoiceId: 'a', number: 'INV-0001', status: 'issued', void: null, ...fields } } } });
+  const cases: Array<[string, 'invoice' | 'proposal', (sha256: string) => { billing?: unknown; draws?: unknown }]> = [
+    // Required containers: the stores refuse these records as damaged (billing-store load, draws-store load, DrawBook).
+    ['billing.json with no invoices table', 'invoice', () => ({ billing: { schema: 'billing-store/v1' } })],
+    ['billing.json with a null invoices table', 'invoice', () => ({ billing: { invoices: null } })],
+    ['draws.json with no jobs table', 'invoice', () => ({ draws: { schema: 'draws-store/v1' } })],
+    ['draws.json with a null jobs table', 'invoice', () => ({ draws: { jobs: null } })],
+    ['a Draw book with no draws list', 'invoice', () => book({ acceptedPackets: [] })],
+    ['a Draw book with a null draws list', 'invoice', () => book({ draws: null })],
+    // Staged markers and layouts without their reference, and references without their layout.
+    ['a Billing issue staged marker without its reference or layout', 'invoice', () => invoice({ issue: { issuedAt: '2041-04-07T12:00:00.000Z', paperStaged: true } })],
+    ['a Billing void staged marker without its reference', 'invoice', () => invoice({ status: 'void', issue: { issuedAt: '2041-04-07T12:00:00.000Z' }, void: { reason: 'synthetic', paperStaged: true } })],
+    ['a Billing issue reference to another paper without its layout', 'invoice', () => invoice({ issue: { paper: reference(elsewhere), paperStaged: true } })],
+    ['a Billing issue reference to another paper with an unknown layout', 'invoice', () => invoice({ issue: { paper: reference(elsewhere), invoiceLayout: 2 } })],
+    ['a Billing issue staged marker that is not true', 'invoice', () => invoice({ issue: { paper: reference(elsewhere), paperStaged: 'yes', invoiceLayout: 1 } })],
+    ['an accepted proposal staged marker without its reference or layout', 'proposal', () => accepted({ proposalPaperStaged: true })],
+    ['an accepted proposal reference to another paper without its layout', 'proposal', () => accepted({ proposalPaper: reference(elsewhere), proposalPaperStaged: true })],
+    ['a prepared Draw invoice reference to another paper without its layout', 'invoice', () => book({ draws: [{ drawId: 'd1', status: 'issued', issue: { drawNumber: 1, preparedInvoice: { invoicePaper: reference(elsewhere) } } }] })],
+    // Kept contracts: verifyKeptContractPaper reads one only beside its accepted proposal, and the proposal it names is that one.
+    ['a kept contract whose accepted proposal reference and layout were lost', 'proposal', (sha256) => accepted({ contractPaper: reference(contract), contractLayout: 1, contractProposalPaper: reference(sha256) })],
+    ['a kept contract naming a proposal other than the accepted one', 'proposal', (sha256) => accepted({ proposalPaper: reference(elsewhere), proposalLayout: 1, contractPaper: reference(contract), contractLayout: 1, contractProposalPaper: reference(sha256) })],
+    ['a kept contract whose proposal preview differs from the accepted one', 'proposal', () => accepted({ proposalPaper: reference(elsewhere), proposalLayout: 1, contractPaper: reference(contract), contractLayout: 1, contractProposalPaper: reference(elsewhere, 'f'.repeat(64)) })],
+    ['a kept contract proposal reference without its contract', 'proposal', (sha256) => accepted({ proposalPaper: reference(elsewhere), proposalLayout: 1, contractProposalPaper: reference(sha256) })],
+    ['a kept contract without its layout', 'proposal', () => accepted({ proposalPaper: reference(elsewhere), proposalLayout: 1, contractPaper: reference(contract), contractProposalPaper: reference(elsewhere) })],
+  ];
+  // Every case runs before the assertion, so a failure names each case that would remove anything.
+  const outcomes: Record<string, unknown> = {};
+  for (const [name, kind, ledgers] of cases) {
+    const data = partialAndWhole(t, name, kind);
+    const written = ledgers(data.sha256);
+    if (written.billing !== undefined) writeFileSync(join(data.directory, 'billing.json'), JSON.stringify(written.billing));
+    if (written.draws !== undefined) writeFileSync(join(data.directory, 'draws.json'), JSON.stringify(written.draws));
+    const before = paperContents(data.paper);
+    outcomes[name] = {
+      inventory: backup.committedPaperDigests(data.directory) === undefined ? 'unavailable' : 'available',
+      result: recover(data.directory),
+      everyStageFileAndRecordStays: JSON.stringify(paperContents(data.paper)) === JSON.stringify(before),
+    };
+  }
+  const kept = { inventory: 'unavailable', result: { removed: 0, kept: 2 }, everyStageFileAndRecordStays: true };
+  assert.deepEqual(outcomes, Object.fromEntries(cases.map(([name]) => [name, kept])));
+});
+
+test('records that do not exist yet and historically optional fields are a complete inventory, so verified removal resumes', (t) => {
+  const reference = (sha256: string) => ({ sha256, previewSha256: 'e'.repeat(64) });
+  const other = 'c'.repeat(64);
+  const proposal = 'b'.repeat(64);
+  const states: Array<[string, { billing?: unknown; draws?: unknown }]> = [
+    ['neither record exists yet', {}],
+    ['only Billing exists, with no invoices yet', { billing: { schema: 'billing-store/v1', invoices: {} } }],
+    ['only Draws exists, with no jobs yet', { draws: { schema: 'draws-store/v1', jobs: {} } }],
+    ['records from before kept papers, and kept papers with every optional field absent or null', {
+      billing: {
+        invoices: {
+          draft: { invoiceId: 'draft', status: 'draft', draft: { lines: [] } },
+          drafted: { invoiceId: 'drafted', status: 'draft', issue: null, void: null },
+          before: { invoiceId: 'before', number: 'INV-0001', status: 'issued', issue: { issuedAt: '2026-01-01T00:00:00Z' }, void: null },
+          legacyDraw: { invoiceId: 'legacyDraw', number: 'INV-0002', status: 'void', packetPaper: reference(other), issue: { issuedAt: '2026-01-01T00:00:00Z' }, void: { reason: 'synthetic', packetPaper: reference(other) } },
+          published: { invoiceId: 'published', number: 'INV-0003', status: 'issued', issue: { paper: reference(other), invoiceLayout: 1 }, void: null },
+          staged: { invoiceId: 'staged', number: 'INV-0004', status: 'void', issue: { paper: reference(other), paperStaged: true, invoiceLayout: 1 }, void: { paper: reference(other), paperStaged: true } },
+        },
+      },
+      draws: {
+        jobs: {
+          old: { revision: 2, book: { draws: [{ drawId: 'd0', status: 'draft', issue: null }, { drawId: 'd1', status: 'issued', issue: { drawNumber: 1 } }] } },
+          pending: { revision: 2, book: { acceptedPackets: [], draws: [{ drawId: 'd1', status: 'issued', issue: { drawNumber: 1, paper: reference(other), preparedInvoice: { sequence: 1 } } }] } },
+          prepared: { revision: 2, book: { draws: [{ drawId: 'd1', status: 'issued', issue: { drawNumber: 1, preparedInvoice: { invoicePaper: reference(other), invoiceLayout: 1 } } }] } },
+          accepted: {
+            revision: 3,
+            book: {
+              draws: [],
+              acceptedPackets: [
+                { estimateRevision: 1, packet: {} },
+                { estimateRevision: 2, proposalPaper: reference(proposal), proposalPaperStaged: true, proposalLayout: 1 },
+                { estimateRevision: 3, proposalPaper: reference(proposal), proposalLayout: 1, contractPaper: reference(other), contractLayout: 1 },
+                { estimateRevision: 4, proposalPaper: reference(proposal), proposalLayout: 1, contractPaper: reference(other), contractLayout: 1, contractProposalPaper: reference(proposal) },
+              ],
+            },
+          },
+        },
+      },
+    }],
+  ];
+  for (const [name, written] of states) {
+    const data = partialAndWhole(t, name, 'invoice');
+    if (written.billing !== undefined) writeFileSync(join(data.directory, 'billing.json'), JSON.stringify(written.billing));
+    if (written.draws !== undefined) writeFileSync(join(data.directory, 'draws.json'), JSON.stringify(written.draws));
+    assert.notEqual(backup.committedPaperDigests(data.directory), undefined, name);
+    assert.deepEqual(recover(data.directory), { removed: 2, kept: 0 }, name);
+    assert.equal(existsSync(data.stage), false, `${name}: the whole stage`);
+    assert.equal(existsSync(data.moved.path), false, `${name}: the moved remainder`);
+    assert.deepEqual(stageRecords(data.paper), [], `${name}: both records retire`);
+    assert.deepEqual(reclaims(data.paper), [], name);
+  }
 });
 
 test('a restart after a partial removal keeps the rest while either ledger is unreadable, invalid or names it, then resumes once both are valid', (t) => {
@@ -486,7 +629,7 @@ test('a restart after a partial removal keeps the rest while either ledger is un
     ['Draws record cut short', { draws: '{"jobs":' }],
     ['Draws record that is an array', { draws: '[]' }],
     ['Draws record replaced by a folder', { drawsFolder: true }],
-    ['Draws book with a malformed acceptedPackets', { draws: JSON.stringify({ jobs: { J: { book: { acceptedPackets: 'x' } } } }) }],
+    ['Draws book with a malformed acceptedPackets', { draws: JSON.stringify({ jobs: { J: { book: { acceptedPackets: 'x', draws: [] } } } }) }],
     ['a reference to another paper with no preview digest', { billing: JSON.stringify({ invoices: { a: { invoiceId: 'a', issue: { paper: { sha256: 'd'.repeat(64) } } } } }) }],
     ['a current reference to the same digest', { billing: JSON.stringify({ invoices: { a: { invoiceId: 'a', issue: { paper: { sha256: kept.sha256, previewSha256: 'e'.repeat(64) }, invoiceLayout: 1 } } } }) }],
   ];
