@@ -1,0 +1,332 @@
+import type { PendingEstimateEdits } from '../estimate/quantity-input.ts';
+import { manualCostTextUnapplied } from '../estimate/model.ts';
+import { reconcileSyncResult } from '../jobs/reconcile.ts';
+import {
+  canonicalJson, createAttempts, keepBrowserCopy, keepTabCopy, recoveryPanel, sameJobSnapshot, saveStatusText,
+  showLocalApiRetry, snapshotDifferences, tabNoticeFor, useOtherTab, type LocalRecord,
+} from '../jobs/revision.ts';
+import { adoptLatestApiCopy, flushJob, type ApiCopyResult } from '../jobs/sync.ts';
+import { deviceRefusal, type DeviceOffer, type DeviceOutcome, type DeviceSnapshot } from './device-edits.ts';
+import { type DeviceAdapter, withDeviceSubjectLock } from './device-edits-bridge.ts';
+
+/**
+ * One job's copy as a tab holds it, with the screen's own state setters. The recovery panel and the status footer
+ * use the same choices below, so a person and an agent run one function.
+ */
+export type JobWorkspace = {
+  jobId: string;
+  writerId: string;
+  get: () => LocalRecord | null;
+  /** Show this record on the tab now. */
+  set: (record: LocalRecord) => void;
+  /** Show the record the recipe makes from the tab's latest copy. */
+  update: (recipe: (live: LocalRecord | null) => LocalRecord | null) => void;
+  commit: (next: LocalRecord, purpose: 'edit' | 'resolution') => Promise<LocalRecord>;
+  load: (jobId: string) => Promise<LocalRecord | null>;
+  broadcast: (record: LocalRecord) => void;
+  checking: () => boolean;
+  setChecking: (checking: boolean) => void;
+  setError: (text: string) => void;
+};
+
+export type UseOtherResult =
+  | { kind: 'none' }
+  | { kind: 'tab_moved' }
+  | { kind: 'tab_adopted'; record: LocalRecord }
+  | { kind: 'kept'; record: LocalRecord }
+  | { kind: 'api'; result: ApiCopyResult };
+
+/** "Keep this tab's copy" or "Keep this browser's copy". Resolves with the record the resolution save returned. */
+export function keepThisCopy(workspace: JobWorkspace): Promise<LocalRecord> | null {
+  const current = workspace.get();
+  if (!current || workspace.checking()) return null;
+  workspace.setError('');
+  if (current.tabNotice) {
+    const compared = current.tabNotice.localRevision;
+    return workspace.commit({ ...keepTabCopy(current), expectedStoredRevision: compared }, 'resolution');
+  }
+  const compared = current.expectedStoredRevision ?? current.localRevision;
+  return workspace.commit({ ...keepBrowserCopy(current), expectedStoredRevision: compared }, 'resolution');
+}
+
+/** "Use the other tab" or "Use the API copy". */
+export async function useOther(workspace: JobWorkspace): Promise<UseOtherResult> {
+  const { jobId, writerId } = workspace;
+  const current = workspace.get();
+  if (!current || workspace.checking()) return { kind: 'none' };
+  const stored = await workspace.load(jobId);
+  if (current.tabNotice && (!stored || stored.localRevision !== current.tabNotice.localRevision)) {
+    if (stored) workspace.set({ ...current, tabNotice: tabNoticeFor(stored) });
+    return { kind: 'tab_moved' };
+  }
+  if (!current.tabNotice && current.conflict) {
+    // Read the API's current copy before using it; an outdated compared copy must not be recorded as synced.
+    workspace.setError('');
+    workspace.setChecking(true);
+    let result: ApiCopyResult;
+    try {
+      result = await adoptLatestApiCopy({ ...current, writerId });
+    } finally {
+      workspace.setChecking(false);
+    }
+    if (result.status === 'busy') return { kind: 'api', result };
+    if (result.status === 'edited') {
+      // An edit landed during the check: keep it and compare it with the API copy just read.
+      const live = workspace.get() ?? result.record;
+      const visible = result.record.conflict ? { ...live, conflict: result.record.conflict, saveState: 'conflict' as const } : live;
+      workspace.set(visible);
+      if (visible.conflict) workspace.setError(`This job changed while the API copy was being checked, so nothing was replaced. Your edit is kept. Compare it with API revision ${visible.conflict.serverRevision} below before you choose.`);
+      return { kind: 'api', result };
+    }
+    if (result.status === 'unavailable') {
+      workspace.setError(apiCopyUnavailableText(result.reason));
+      return { kind: 'api', result };
+    }
+    workspace.set(result.record);
+    workspace.broadcast(result.record);
+    if (result.status === 'refreshed' && result.record.conflict) {
+      workspace.setError(`The local API has moved to revision ${result.record.conflict.serverRevision} since these copies were compared. Compare the current API copy below before you choose.`);
+    }
+    return { kind: 'api', result };
+  }
+  const next = useOtherTab(current, stored);
+  if (current.tabNotice) {
+    const adopted = { ...next, writerId };
+    workspace.set(adopted);
+    return { kind: 'tab_adopted', record: adopted };
+  }
+  const compared = current.expectedStoredRevision ?? current.localRevision;
+  return { kind: 'kept', record: await workspace.commit({ ...next, expectedStoredRevision: compared }, 'resolution') };
+}
+
+function apiCopyUnavailableText(reason: 'unreachable' | 'rejected') {
+  return reason === 'unreachable'
+    ? 'The local API could not be reached, so its copy was not used. Both copies are still here. Try again when the local API is running.'
+    : 'The local API did not return its current copy, so nothing was replaced. Both copies are still here. Try again.';
+}
+
+/** "Try the local API again" in the status footer: the same flush the screen runs on every change. */
+export function retrySync(workspace: JobWorkspace): Promise<LocalRecord | null> {
+  const current = workspace.get();
+  if (!current) return Promise.resolve(null);
+  workspace.set({ ...current, saveState: 'local', syncError: undefined, syncRefusal: undefined });
+  const apply = (flushed: LocalRecord) => workspace.update((live) => live ? reconcileSyncResult(live, flushed) : flushed);
+  return flushJob(workspace.jobId, apply).then((flushed) => {
+    if (flushed) apply(flushed);
+    return flushed;
+  });
+}
+
+export type JobChoice = 'keep_this_tab' | 'use_other_tab' | 'keep_browser_copy' | 'use_api_copy' | 'retry';
+
+/** The choices the recovery panel and the status footer show for this copy right now. */
+export function jobOffers(record: LocalRecord, screenOpen: boolean, checking: boolean): Array<DeviceOffer & { action: JobChoice }> {
+  if (!screenOpen) return [];
+  const offers: Array<DeviceOffer & { action: JobChoice }> = [];
+  const panel = recoveryPanel(record);
+  // The panel's buttons are disabled while the API copy is checked.
+  if (panel && !checking) {
+    offers.push(panel.mode === 'tab'
+      ? { action: 'keep_this_tab', label: panel.keepLabel }
+      : { action: 'keep_browser_copy', label: panel.keepLabel });
+    offers.push(panel.mode === 'tab'
+      ? { action: 'use_other_tab', label: panel.otherLabel }
+      : { action: 'use_api_copy', label: panel.otherLabel });
+  }
+  if (showLocalApiRetry(record)) offers.push({ action: 'retry', label: 'Try the local API again' });
+  return offers;
+}
+
+function uploadState(record: LocalRecord, documentId: string) {
+  const state = record.documentSync[documentId];
+  return state === 'browser' ? 'waiting' : state === 'missing' ? 'missing' : 'uploaded';
+}
+
+/** What a tab or this browser's storage holds for one job. File bytes are never included. */
+function recordValue(record: LocalRecord) {
+  const panel = recoveryPanel(record);
+  return {
+    jobId: record.snapshot.jobId,
+    saveState: record.saveState,
+    status: saveStatusText(record),
+    baseRevision: record.baseRevision,
+    localRevision: record.localRevision,
+    pending: record.pending && { opId: record.pending.opId, submitted: record.pending.submitted },
+    createAttempts: createAttempts(record).length,
+    syncError: record.syncError ?? null,
+    refusal: record.saveState === 'offline' && record.syncError === 'rejected' ? record.syncRefusal ?? null : null,
+    device: record.snapshot,
+    documents: record.snapshot.documents.map((document) => ({
+      ...document, upload: uploadState(record, document.id), bytesHere: record.documentLocal[document.id] === true,
+    })),
+    comparison: panel && {
+      kind: panel.mode,
+      revision: panel.mode === 'api' ? record.conflict!.serverRevision : record.tabNotice!.baseRevision ?? null,
+      other: panel.other,
+      differences: snapshotDifferences(record.snapshot, panel.other),
+    },
+  };
+}
+
+/** Text typed into the estimate that is not in the draft. It is shown beside the snapshot, never merged into it. */
+export function typedText(pending: PendingEstimateEdits) {
+  return [
+    ...Object.entries(pending.quantityFields).map(([lineId, field]) => ({ field: 'quantity', lineId, text: field.text, error: field.error || null })),
+    ...Object.entries(pending.manualCostFields)
+      .filter(([, field]) => manualCostTextUnapplied(field.text, field.baseline))
+      .map(([lineId, field]) => ({ field: 'manual_cost', lineId, text: field.text, appliedCents: field.baseline })),
+    ...Object.entries(pending.sheetFields ?? {}).map(([key, field]) => ({ field: 'cell', key, text: field.text, error: field.error ?? null })),
+  ];
+}
+
+async function versionOf(value: string) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+/** The lock a tab holds while a person or an agent settles one job, shared by every tab of this browser. */
+export function jobLockSubject(jobId: string) {
+  return `job/${jobId}`;
+}
+
+/** A job this tab does not hold open: its row from this browser's storage, read on every scan, with no actions. */
+export function storedJobAdapter(jobId: string, load: (jobId: string) => Promise<LocalRecord | null>): DeviceAdapter {
+  const subject = jobLockSubject(jobId);
+  return {
+    subject,
+    async scan() {
+      const stored = await load(jobId).catch(() => undefined);
+      if (stored === undefined) return null;
+      const value = { source: 'stored', jobId, ...(stored ? { ...recordValue(stored), writer: stored.writerId ?? null } : { saveState: 'absent' }) };
+      return { subject, version: await versionOf(canonicalJson(value)), value, actions: [] };
+    },
+    async run() {
+      return deviceRefusal('action_unavailable', 'This job is not open in this tab.');
+    },
+  };
+}
+
+const changed = () => deviceRefusal('device_state_changed', 'The job, its stored copy or its comparison changed. Read it again before choosing.');
+const unavailable = () => deviceRefusal('action_unavailable', 'This choice is no longer offered for this job.');
+const notLive = () => deviceRefusal('device_not_live', 'The job is no longer open on this tab.');
+const appliedOnDevice = { status: 'applied_on_device' } as const;
+const unknownAfterApply = { status: 'outcome_unknown', appliedOnDevice: true } as const;
+
+/** The outcome of a choice that queued a save: the confirmed revision, the save's refusal, or unknown. */
+function afterFlush(flushed: LocalRecord | null): DeviceOutcome {
+  if (!flushed || flushed.browserSaveError || !flushed.stored) return unknownAfterApply;
+  if (flushed.tabNotice || flushed.conflict) return changed();
+  if (flushed.saveState === 'damaged') return deviceRefusal('store_damaged', saveStatusText(flushed));
+  if (flushed.saveState === 'offline') {
+    if (flushed.syncError === 'rejected') {
+      return deviceRefusal(flushed.syncRefusal?.code ?? 'job_save_refused', flushed.syncRefusal?.message ?? saveStatusText(flushed));
+    }
+    return deviceRefusal('api_unreachable', saveStatusText(flushed));
+  }
+  if (flushed.saveState === 'synced' && !flushed.pending && flushed.baseRevision != null) {
+    return { status: 'saved', revision: flushed.baseRevision };
+  }
+  return unknownAfterApply;
+}
+
+/**
+ * The live adapter for one job open on this tab. Its subject carries the tab's writer ID, so a choice reaches the
+ * tab that shows it and no other.
+ */
+export function createJobDeviceActions(options: {
+  workspace: JobWorkspace;
+  /** True while this tab shows the job's Job, Estimate or Preview screen, where the choices are offered. */
+  screenOpen: () => boolean;
+  typed: () => ReturnType<typeof typedText>;
+  flush?: typeof flushJob;
+  lock?: typeof withDeviceSubjectLock;
+}) {
+  const { workspace } = options;
+  const { jobId, writerId } = workspace;
+  const subject = `job.${writerId}/${jobId}`;
+  const lock = options.lock ?? withDeviceSubjectLock;
+  const flush = options.flush ?? flushJob;
+
+  async function observe() {
+    const record = workspace.get();
+    if (!record) return null;
+    const stored = await workspace.load(jobId);
+    const actions = jobOffers(record, options.screenOpen(), workspace.checking());
+    const durable = record.stored && !record.browserSaveError;
+    const value = {
+      source: 'live', tab: writerId, ...recordValue(record),
+      durable,
+      storedCopy: stored && { localRevision: stored.localRevision, baseRevision: stored.baseRevision, saveState: stored.saveState, writer: stored.writerId ?? null },
+      notStored: stored && !sameJobSnapshot(stored.snapshot, record.snapshot) ? snapshotDifferences(record.snapshot, stored.snapshot) : [],
+      typedText: options.typed(),
+    };
+    const input = canonicalJson({ value, actions });
+    return { record, actions, value, input, version: await versionOf(input) };
+  }
+
+  async function choose(action: JobChoice, applied: () => void): Promise<DeviceOutcome> {
+    switch (action) {
+      case 'keep_this_tab':
+      case 'keep_browser_copy': {
+        const kept = await keepThisCopy(workspace);
+        if (!kept) return unavailable();
+        if (kept.tabNotice) return changed();
+        applied();
+        if (kept.browserSaveError || !kept.stored) return unknownAfterApply;
+        if (kept.conflict) return appliedOnDevice;
+        return afterFlush(await flush(jobId, (record) => workspace.update((live) => live ? reconcileSyncResult(live, record) : record)));
+      }
+      case 'use_other_tab': {
+        const result = await useOther(workspace);
+        if (result.kind === 'tab_moved') return changed();
+        if (result.kind !== 'tab_adopted') return unavailable();
+        applied();
+        return appliedOnDevice;
+      }
+      case 'use_api_copy': {
+        const result = await useOther(workspace);
+        if (result.kind !== 'api') return unavailable();
+        const { status } = result.result;
+        if (status === 'busy') return unavailable();
+        if (status === 'unavailable') return deviceRefusal('api_copy_unavailable', apiCopyUnavailableText(result.result.reason));
+        if (status !== 'adopted') return changed();
+        applied();
+        const { record } = result.result;
+        return record.stored && !record.browserSaveError ? appliedOnDevice : unknownAfterApply;
+      }
+      case 'retry': {
+        applied();
+        return afterFlush(await retrySync(workspace));
+      }
+    }
+  }
+
+  const adapter: DeviceAdapter = {
+    subject,
+    async scan(): Promise<DeviceSnapshot | null> {
+      const observed = await observe().catch(() => null);
+      if (!observed) return null;
+      const { value, actions, version } = observed;
+      return { subject, version, value, actions };
+    },
+    async run(command, applied, live) {
+      return lock(jobLockSubject(jobId), async () => {
+        if (!live()) return notLive();
+        const observed = await observe().catch(() => null);
+        if (!observed || observed.version !== command.version) return changed();
+        if (!live()) return notLive();
+        const offer = observed.actions.find(({ action }) => action === command.action);
+        if (!offer) return unavailable();
+        return choose(offer.action, applied);
+      });
+    },
+  };
+
+  /** A person's click on the panel or the footer takes the same lock, so it never interleaves with an agent's choice. */
+  function chooseHuman<T>(run: () => Promise<T> | T) {
+    return lock(jobLockSubject(jobId), async () => run());
+  }
+
+  return { adapter, chooseHuman };
+}
+
