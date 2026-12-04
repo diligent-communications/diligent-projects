@@ -329,7 +329,7 @@ test('a changed, incomplete, extended, replaced or linked stage and a damaged re
   assert.equal(stageRecords(join(outside, 'paper')).length, 1);
 });
 
-test('a held stage stays whole through a restart, and an interrupted removal leaves the stage name free for the same request, then finishes', (t) => {
+test('a held stage stays whole through a restart, and an interrupted removal leaves the stage name free for the same request, whose reference then keeps the rest', (t) => {
   const { directory, paper } = tempData(t);
   const left = abandonedIssue(t, directory, paper);
 
@@ -344,32 +344,172 @@ test('a held stage stays whole through a restart, and an interrupted removal lea
   assert.deepEqual(readFileSync(join(left.stagePath, 'file.pdf')), left.pdf);
   held = false;
 
-  // The stage moves out of its name in one rename; then removing its metadata is held, after the PDF went.
-  const stopRemoval = mockFs(t, 'unlinkSync', (real) => ((path: fs.PathLike) => {
-    if (reclaimPattern.test(basename(join(String(path), '..'))) && basename(String(path)) === 'file.pdf') {
-      throw Object.assign(new Error('EBUSY: synthetic hold during removal'), { code: 'EBUSY' });
-    }
-    return real(path);
-  }) as typeof fs.unlinkSync);
+  // The stage moves out of its name in one rename; the first file is removed, and removing the second is held.
+  const removed = interruptSecondRemoval(t);
   assert.deepEqual(recover(directory), { removed: 0, kept: 1 });
   assert.equal(existsSync(left.stagePath), false, 'no partial stage is left at the deterministic name');
-  const [reclaim] = reclaims(paper);
-  assert.ok(reclaim);
-  // Whatever was removed before the hold is gone; the held PDF stays in the moved folder.
-  assert.ok(readdirSync(join(paper, reclaim)).includes('file.pdf'));
+  const moved = assertGenuinelyPartial(paper, removed);
   assert.deepEqual(stageRecords(paper), [left.record], 'the record still owns the moved folder');
 
   // The same request finishes now, from a fresh stage with the same bytes.
   ok(left.call('billing.issue_invoice', left.issue));
   assertIssuedOnce(left, directory, left);
+  assert.deepEqual(stageRecords(paper), [left.record], 'the retry stage record retired at publication');
 
-  // The retry's stage was published and its record retired; a later pass (or a restart) finishes the removal.
-  assert.deepEqual(stageRecords(paper), [left.record]);
-  stopRemoval();
-  assert.deepEqual(recover(directory), { removed: 1, kept: 0 });
-  assert.deepEqual(reclaims(paper), []);
-  assert.deepEqual(stageRecords(paper), []);
+  // The committed issue now names the same digest, so no later pass removes what is left of the moved folder.
+  removed.release();
+  const recordBytes = readFileSync(join(paper, left.record));
+  for (let pass = 0; pass < 2; pass += 1) assert.deepEqual(recover(directory), { removed: 0, kept: 1 });
+  assert.deepEqual(readdirSync(moved.path), [moved.left]);
+  assert.deepEqual(readFileSync(join(moved.path, moved.left)), moved.bytes);
+  assert.deepEqual(readFileSync(join(paper, left.record)), recordBytes);
   assert.deepEqual(readFileSync(join(paper, left.sha256, 'file.pdf')), left.pdf);
+});
+
+/** Let the first unlink inside a moved stage through and refuse the next, as a hold that starts mid-removal does. */
+function interruptSecondRemoval(t: TestContext) {
+  const state = { first: undefined as string | undefined, release: () => {} };
+  state.release = mockFs(t, 'unlinkSync', (real) => ((path: fs.PathLike) => {
+    if (reclaimPattern.test(basename(join(String(path), '..')))) {
+      if (state.first !== undefined) throw Object.assign(new Error('EBUSY: synthetic hold during removal'), { code: 'EBUSY' });
+      state.first = basename(String(path));
+    }
+    return real(path);
+  }) as typeof fs.unlinkSync);
+  return state;
+}
+
+/** Exactly one recorded file is gone from the moved folder and the other is still there, byte for byte. */
+function assertGenuinelyPartial(paper: string, removed: { first: string | undefined }) {
+  const [reclaim] = reclaims(paper);
+  assert.ok(reclaim, 'the stage was moved aside');
+  const path = join(paper, reclaim);
+  assert.ok(removed.first === 'file.pdf' || removed.first === 'file.json', 'one recorded file was removed');
+  const left = removed.first === 'file.pdf' ? 'file.json' : 'file.pdf';
+  assert.deepEqual(readdirSync(path), [left], 'only the other file is left');
+  return { path, left, bytes: readFileSync(join(path, left)) };
+}
+
+test('a malformed container or reference that could carry a paper keeps every stage; legacy shapes still allow cleanup', (t) => {
+  const reference = (sha256: string) => ({ sha256, previewSha256: 'e'.repeat(64) });
+  const issuedDraw = (paperRef: unknown) => ({ drawId: 'd1', status: 'issued', issue: { drawNumber: 1, invoiceId: 'draw-invoice', preparedInvoice: { invoicePaper: paperRef, invoiceLayout: 1 } } });
+  // A paper other than the stage, so only the inventory's validation can keep the stage.
+  const elsewhere = 'd'.repeat(64);
+  const cases: Array<[string, 'invoice' | 'proposal', (sha256: string) => { billing?: unknown; draws?: unknown }]> = [
+    ['acceptedPackets stored as an object', 'proposal', (sha256) => ({ draws: { jobs: { J: { book: { acceptedPackets: { 0: { estimateRevision: 1, proposalPaper: reference(sha256), proposalPaperStaged: true, proposalLayout: 1 } }, draws: [] } } } } })],
+    ['draws stored as a string', 'invoice', () => ({ draws: { jobs: { J: { book: { acceptedPackets: [], draws: 'd1' } } } } })],
+    ['a job entry that is null', 'invoice', () => ({ draws: { jobs: { J: null } } })],
+    ['a job with no book', 'invoice', () => ({ draws: { jobs: { J: { revision: 1 } } } })],
+    ['a Draw issue that is a number', 'invoice', () => ({ draws: { jobs: { J: { book: { draws: [{ drawId: 'd1', status: 'issued', issue: 7 }] } } } } })],
+    ['a prepared invoice that is an array', 'invoice', () => ({ draws: { jobs: { J: { book: { draws: [{ drawId: 'd1', status: 'issued', issue: { preparedInvoice: [] } }] } } } } })],
+    ['invoices stored as an array', 'invoice', () => ({ billing: { invoices: [] } })],
+    ['an invoice void that is a string', 'invoice', () => ({ billing: { invoices: { a: { invoiceId: 'a', status: 'void', issue: {}, void: 'yes' } } } })],
+    ['a reference to another paper with no preview digest', 'invoice', () => ({ billing: { invoices: { a: { invoiceId: 'a', issue: { paper: { sha256: elsewhere }, paperStaged: true, invoiceLayout: 1 } } } } })],
+    ['a reference to another paper with a short preview digest', 'invoice', () => ({ billing: { invoices: { a: { invoiceId: 'a', issue: { paper: { sha256: elsewhere, previewSha256: 'abc' }, paperStaged: true } } } } })],
+    ['a Draw reference to another paper with no preview digest', 'invoice', () => ({ draws: { jobs: { J: { book: { draws: [issuedDraw({ sha256: elsewhere })] } } } } })],
+    ['an accepted proposal reference to another paper with an upper-case preview digest', 'proposal', () => ({ draws: { jobs: { J: { book: { acceptedPackets: [{ estimateRevision: 1, proposalPaper: { sha256: elsewhere, previewSha256: 'E'.repeat(64) }, proposalLayout: 1 }] } } } } })],
+    ['a reference with an upper-case PDF digest', 'invoice', (sha256) => ({ billing: { invoices: { a: { invoiceId: 'a', issue: { paper: { sha256: sha256.toUpperCase(), previewSha256: 'e'.repeat(64) } } } } } })],
+    ['a reference that is a string', 'invoice', (sha256) => ({ billing: { invoices: { a: { invoiceId: 'a', issue: { paper: sha256 } } } } })],
+    ['a prepared Draw invoice not marked issued', 'invoice', (sha256) => ({ draws: { jobs: { J: { book: { draws: [{ ...issuedDraw(reference(sha256)), status: 'reopened' }] } } } } })],
+  ];
+  // Every case runs before the assertion, so a failure names each case that would remove its stage.
+  const outcomes: Record<string, unknown> = {};
+  for (const [name, kind, ledgers] of cases) {
+    const { directory, paper } = tempData(t);
+    const kept = paperStore(directory).keep(Buffer.from(`%PDF-1.4 synthetic ${name}\n`), info, kind);
+    const written = ledgers(kept.sha256);
+    if (written.billing !== undefined) writeFileSync(join(directory, 'billing.json'), JSON.stringify(written.billing));
+    if (written.draws !== undefined) writeFileSync(join(directory, 'draws.json'), JSON.stringify(written.draws));
+    const before = readdirSync(paper).sort();
+    const result = recover(directory);
+    const stage = join(paper, `.staging-${kind}-${kept.sha256}`);
+    outcomes[name] = {
+      result,
+      stageAndRecordStay: readdirSync(paper).sort().join() === before.join(),
+      stageWhole: existsSync(stage) && readdirSync(stage).sort().join() === 'file.json,file.pdf',
+    };
+  }
+  const kept = { result: { removed: 0, kept: 1 }, stageAndRecordStay: true, stageWhole: true };
+  assert.deepEqual(outcomes, Object.fromEntries(cases.map(([name]) => [name, kept])));
+
+  // Valid records from earlier versions and legitimately absent or null optional fields are a complete inventory.
+  const { directory, paper } = tempData(t);
+  const abandoned = paperStore(directory).keep(Buffer.from('%PDF-1.4 synthetic abandoned beside legacy records\n'), info, 'invoice');
+  const other = 'c'.repeat(64);
+  writeFileSync(join(directory, 'billing.json'), JSON.stringify({
+    settings: { nextNumber: 3 },
+    invoices: {
+      draft: { invoiceId: 'draft', status: 'draft', draft: { lines: [] }, void: null },
+      before: { invoiceId: 'before', number: 'INV-0001', status: 'issued', issue: { issuedAt: '2026-01-01T00:00:00Z' }, void: null },
+      kept: { invoiceId: 'kept', number: 'INV-0002', status: 'void', issue: { paper: reference(other), invoiceLayout: 1 }, void: { paper: reference(other) } },
+    },
+  }));
+  writeFileSync(join(directory, 'draws.json'), JSON.stringify({
+    jobs: {
+      old: { revision: 2, book: { draws: [{ drawId: 'd0', status: 'draft' }, { drawId: 'd1', status: 'issued', issue: null }] } },
+      accepted: { revision: 3, book: { acceptedPackets: [{ estimateRevision: 1, packet: {} }, { estimateRevision: 2, proposalPaper: reference(other), proposalLayout: 1 }], draws: [issuedDraw(reference(other))] } },
+    },
+  }));
+  assert.deepEqual(recover(directory), { removed: 1, kept: 0 });
+  assert.equal(existsSync(join(paper, `.staging-invoice-${abandoned.sha256}`)), false);
+  assert.deepEqual(stageRecords(paper), []);
+});
+
+test('backup reads past a malformed Draw container as before, while removal keeps the stage it may name', (t) => {
+  const { directory, paper } = tempData(t);
+  const kept = paperStore(directory).keep(Buffer.from('%PDF-1.4 synthetic behind a malformed book\n'), info, 'proposal');
+  writeFileSync(join(directory, 'draws.json'), JSON.stringify({
+    jobs: { J: { revision: 1, book: { acceptedPackets: { 0: { estimateRevision: 1, proposalPaper: { sha256: kept.sha256, previewSha256: 'e'.repeat(64) } } }, draws: [] } } },
+  }));
+  const manifest = backup.backupManifest(directory, '2041-04-07T12:00:00.000Z');
+  assert.equal(manifest.counts.drawBooks, 1);
+  assert.ok(manifest.leftOut.includes(`paper/.staging-proposal-${kept.sha256}`), 'the stage stays outside the backup');
+  assert.equal(backup.committedPaperDigests(directory), undefined, 'the removal inventory refuses the same record');
+  assert.deepEqual(recover(directory), { removed: 0, kept: 1 });
+  assert.deepEqual(readdirSync(join(paper, `.staging-proposal-${kept.sha256}`)).sort(), ['file.json', 'file.pdf']);
+});
+
+test('a restart after a partial removal keeps the rest while either ledger is unreadable, invalid or names it, then resumes once both are valid', (t) => {
+  const { directory, paper } = tempData(t);
+  writeFileSync(join(directory, 'billing.json'), JSON.stringify({ invoices: {} }));
+  const kept = paperStore(directory).keep(Buffer.from('%PDF-1.4 synthetic partially removed\n'), info, 'invoice');
+  const [record] = stageRecords(paper);
+  const removed = interruptSecondRemoval(t);
+  assert.deepEqual(recover(directory), { removed: 0, kept: 1 });
+  removed.release();
+  const moved = assertGenuinelyPartial(paper, removed);
+  const recordBytes = readFileSync(join(paper, record!));
+
+  const valid = { billing: JSON.stringify({ invoices: {} }), draws: JSON.stringify({ jobs: {} }) };
+  const states: Array<[string, { billing?: string; draws?: string; drawsFolder?: boolean }]> = [
+    ['Billing ledger cut short', { billing: '{"invoices":' }],
+    ['Draws record cut short', { draws: '{"jobs":' }],
+    ['Draws record that is an array', { draws: '[]' }],
+    ['Draws record replaced by a folder', { drawsFolder: true }],
+    ['Draws book with a malformed acceptedPackets', { draws: JSON.stringify({ jobs: { J: { book: { acceptedPackets: 'x' } } } }) }],
+    ['a reference to another paper with no preview digest', { billing: JSON.stringify({ invoices: { a: { invoiceId: 'a', issue: { paper: { sha256: 'd'.repeat(64) } } } } }) }],
+    ['a current reference to the same digest', { billing: JSON.stringify({ invoices: { a: { invoiceId: 'a', issue: { paper: { sha256: kept.sha256, previewSha256: 'e'.repeat(64) }, invoiceLayout: 1 } } } }) }],
+  ];
+  for (const [name, state] of states) {
+    rmSync(join(directory, 'draws.json'), { recursive: true, force: true });
+    writeFileSync(join(directory, 'billing.json'), state.billing ?? valid.billing);
+    if (state.drawsFolder) mkdirSync(join(directory, 'draws.json'));
+    else writeFileSync(join(directory, 'draws.json'), state.draws ?? valid.draws);
+    // A new pass, as after a restart.
+    assert.deepEqual(recover(directory), { removed: 0, kept: 1 }, name);
+    assert.deepEqual(readdirSync(moved.path), [moved.left], `${name}: the remaining file stays`);
+    assert.deepEqual(readFileSync(join(moved.path, moved.left)), moved.bytes, `${name}: byte for byte`);
+    assert.deepEqual(readFileSync(join(paper, record!)), recordBytes, `${name}: the owner record is untouched`);
+  }
+
+  // Both ledgers readable, valid and naming no reference to it: the verified removal resumes and the record retires.
+  rmSync(join(directory, 'draws.json'), { recursive: true, force: true });
+  writeFileSync(join(directory, 'billing.json'), valid.billing);
+  writeFileSync(join(directory, 'draws.json'), valid.draws);
+  assert.deepEqual(recover(directory), { removed: 1, kept: 0 });
+  assert.equal(existsSync(moved.path), false);
+  assert.deepEqual(stageRecords(paper), []);
+  assert.deepEqual(reclaims(paper), []);
 });
 
 test('crash windows: before the rename, after it, and losing the stage name to another writer', (t) => {

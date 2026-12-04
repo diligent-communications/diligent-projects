@@ -25,9 +25,10 @@ import { join } from 'node:path';
 // the publisher retires the record once that folder is the record's own. The listening writer's passes reclaim an
 // owned stage that is whole and unchanged and that no committed reference names (its write was refused or stopped
 // first): one rename moves it to `paper/.staging-reclaim-<uuid>`, so the deterministic name is either the whole stage
-// or free for the same request's retry, and the files and folder are then removed as for scratch. A stage with no
-// record, including every stage made by earlier versions, and a referenced, held, changed or linked stage stay where
-// they are.
+// or free for the same request's retry, and the files and folder are then removed as for scratch. A moved folder that
+// an interrupted removal left behind is finished only under the same check: a readable, valid reference inventory that
+// names no reference to it. A stage with no record, including every stage made by earlier versions, and a referenced,
+// held, changed or linked stage stay where they are.
 //
 // Every name starts with `.staging-`, which backups leave out; none is ever a published paper name.
 
@@ -209,17 +210,21 @@ function holdsWholeStage(path: string, record: StageRecord) {
  */
 function reclaimStage(paper: string, record: StageRecord, committed: () => ReadonlySet<string> | undefined): boolean {
   if (!realFolder(paper)) return false;
-  // An earlier pass already moved this stage out of its deterministic name: only the removal is left.
+  // Every removal, including one an earlier pass started, needs a readable inventory that names no reference to it.
+  const unreferenced = () => {
+    const references = committed();
+    return !!references && !references.has(record.sha256);
+  };
+  // An earlier pass already moved this stage out of its deterministic name: only the removal is left. The move alone
+  // never authorizes it.
   const reclaim = join(paper, reclaimName(record.uuid));
-  if (stat(reclaim)) return removeRecordedFolder(reclaim, record);
+  if (stat(reclaim)) return unreferenced() && removeRecordedFolder(reclaim, record);
   const stage = join(paper, record.directory);
   const info = stat(stage);
   // The owned folder is not at its name: published under its digest, or never moved there. Whatever is there is not
   // this record's, and stays.
   if (!info || !info.isDirectory() || !sameIdentity(info, record.folder)) return true;
-  if (!holdsWholeStage(stage, record)) return false;
-  const references = committed();
-  if (!references || references.has(record.sha256)) return false;
+  if (!holdsWholeStage(stage, record) || !unreferenced()) return false;
   // One rename takes the whole stage out of its deterministic name, so a removal interrupted by a hold or a stop never
   // leaves a partial stage there for the same request's retry to read as damaged. Windows refuses the rename while a
   // file inside is held, and the stage then stays whole.

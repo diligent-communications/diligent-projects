@@ -146,20 +146,39 @@ type CommittedPaper = {
   verifyMetadata?: (metadata: PaperMetadata, reference: KeptDrawPaper) => boolean;
 };
 
+/** A Billing or Draws container that could hold a kept paper reference, present with the wrong shape. */
+class MalformedPaperRecord extends Error {}
+
 /**
  * Every kept PDF that the snapshotted Billing and Draws records commit to: each kept standalone or Draw composite
  * invoice, each Draw invoice's packet, the void copy of a voided one beside its original, each issued Draw's packet,
  * an issued Draw's prepared composite before Billing writes its invoice, and each accepted estimate's kept proposal PDF.
  * Records from before kept PDFs refer to none; a record promising a kept layout without a reference is incomplete.
+ *
+ * A backup reads past a container of the wrong shape, as it always has. `strict` is for removal: any container that
+ * could hold a paper reference and is present with the wrong shape throws `MalformedPaperRecord` instead, absent and
+ * null optional fields stay legitimate, and a Draw's prepared invoice counts whenever it is present.
  */
-function committedPapers(billing: Record<string, unknown>, draws: Record<string, unknown>): CommittedPaper[] {
+function committedPapers(billing: Record<string, unknown>, draws: Record<string, unknown>, strict = false): CommittedPaper[] {
   const papers: CommittedPaper[] = [];
-  const billingInvoices = table(billing.invoices);
+  const object = (value: unknown, where: string, required = false) => {
+    if (!strict) return table(value);
+    if (!required && (value === undefined || value === null)) return {};
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new MalformedPaperRecord(where);
+    return value as Record<string, unknown>;
+  };
+  const list = (value: unknown, where: string): unknown[] => {
+    if (!strict) return Array.isArray(value) ? value : [];
+    if (value === undefined || value === null) return [];
+    if (!Array.isArray(value)) throw new MalformedPaperRecord(where);
+    return value;
+  };
+  const billingInvoices = object(billing.invoices, 'invoices');
   for (const value of Object.values(billingInvoices)) {
-    const invoice = table(value);
+    const invoice = object(value, 'invoice', true);
     const named = { invoiceId: invoice.invoiceId, number: invoice.number };
-    const issue = table(invoice.issue);
-    const voided = table(invoice.void);
+    const issue = object(invoice.issue, 'invoice issue');
+    const voided = object(invoice.void, 'invoice void');
     if (invoice.packetPaper !== undefined) {
       papers.push({ reference: invoice.packetPaper, staged: false, stageKind: 'invoice', label: 'invoice ' + String(invoice.number), details: { ...named, paper: 'invoice' } });
     }
@@ -175,10 +194,10 @@ function committedPapers(billing: Record<string, unknown>, draws: Record<string,
       papers.push({ reference: voided.paper, staged: voided.paperStaged === true, stageKind: 'invoice', label: 'the void copy of invoice ' + String(invoice.number), details: { ...named, paper: 'void' } });
     }
   }
-  for (const [jobId, value] of Object.entries(table(draws.jobs))) {
-    const book = table(table(value).book);
-    for (const entry of Array.isArray(book.acceptedPackets) ? book.acceptedPackets : []) {
-      const accepted = table(entry);
+  for (const [jobId, value] of Object.entries(object(draws.jobs, 'jobs'))) {
+    const book = object(object(value, 'job', true).book, 'book', true);
+    for (const entry of list(book.acceptedPackets, 'acceptedPackets')) {
+      const accepted = object(entry, 'accepted packet', true);
       if (accepted.proposalPaper !== undefined || accepted.proposalLayout !== undefined) {
         papers.push({
           reference: accepted.proposalPaper,
@@ -222,15 +241,15 @@ function committedPapers(billing: Record<string, unknown>, draws: Record<string,
         });
       }
     }
-    for (const item of Array.isArray(book.draws) ? book.draws : []) {
-      const draw = table(item);
-      const issue = table(draw.issue);
+    for (const item of list(book.draws, 'draws')) {
+      const draw = object(item, 'draw', true);
+      const issue = object(draw.issue, 'draw issue');
       if (issue.paper !== undefined) {
         papers.push({ reference: issue.paper, staged: false, stageKind: 'invoice', label: 'Draw ' + String(issue.drawNumber) + ' of job ' + jobId, details: { jobId, drawId: draw.drawId, paper: 'draw' } });
       }
-      const prepared = table(issue.preparedInvoice);
+      const prepared = object(issue.preparedInvoice, 'prepared invoice');
       const inBilling = typeof issue.invoiceId === 'string' && Object.prototype.hasOwnProperty.call(billingInvoices, issue.invoiceId);
-      if (draw.status === 'issued' && !inBilling && (prepared.invoicePaper !== undefined || prepared.invoiceLayout !== undefined)) {
+      if ((strict || (draw.status === 'issued' && !inBilling)) && (prepared.invoicePaper !== undefined || prepared.invoiceLayout !== undefined)) {
         papers.push({
           reference: prepared.invoicePaper,
           staged: true,
@@ -295,18 +314,28 @@ function readCurrentRecord(directory: string, recordPath: string): Record<string
 }
 
 /**
- * The digest of every kept PDF the current Billing and Draws records commit to (the same inventory a backup checks),
- * staged or published, for the listener's paper stage recovery. Undefined, so nothing is reclaimed, when either record
- * cannot be read or any committed reference does not name a whole digest.
+ * The digest of every kept PDF the current Billing and Draws records commit to (the same inventory a backup checks,
+ * read strictly), staged or published, for the listener's paper stage recovery. Undefined, so nothing is reclaimed,
+ * when either record cannot be read, a container that could hold a reference has the wrong shape, or any committed
+ * reference is not an object with a whole PDF digest and a whole preview digest.
  */
 export function committedPaperDigests(directory: string): ReadonlySet<string> | undefined {
   const billing = readCurrentRecord(directory, billingBackupFiles.record);
   const draws = readCurrentRecord(directory, drawsBackupFiles.record);
   if (!billing || !draws) return undefined;
+  let papers: CommittedPaper[];
+  try {
+    papers = committedPapers(billing, draws, true);
+  } catch (error) {
+    if (error instanceof MalformedPaperRecord) return undefined;
+    throw error;
+  }
   const digests = new Set<string>();
-  for (const { reference } of committedPapers(billing, draws)) {
-    const { sha256 } = table(reference);
+  for (const { reference } of papers) {
+    if (!reference || typeof reference !== 'object' || Array.isArray(reference)) return undefined;
+    const { sha256, previewSha256 } = reference as Record<string, unknown>;
     if (typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)) return undefined;
+    if (typeof previewSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(previewSha256)) return undefined;
     digests.add(sha256);
   }
   return digests;
