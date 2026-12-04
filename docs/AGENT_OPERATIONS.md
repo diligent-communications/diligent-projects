@@ -162,14 +162,14 @@ A Schedule task marked complete stays where it is: changing the job start, its p
 
 | Schedule device parity | App choice | Agent route | Coverage |
 | --- | --- | --- | --- |
-| P09 | Keep my copy after a competing save | `device_edits.act` with `keep_device_copy` | Same on the mounted desktop Schedule |
-| A10 | Use saved copy after conflict or refusal | `device_edits.act` with `use_saved_copy` or `use_saved_after_refusal` | Same on the mounted desktop Schedule |
-| P11 | Send again after a definite refusal | `device_edits.act` with `send_again` | Same on the mounted desktop Schedule |
-| P12 | Check now after an unconfirmed save | `device_edits.act` with `check_now` | Same on the mounted desktop Schedule |
+| P09 | Keep my copy after a competing save | `device_edits.act` with `keep_device_copy` | Same on desktop Schedule, open or not |
+| A10 | Use saved copy after conflict or refusal | `device_edits.act` with `use_saved_copy` or `use_saved_after_refusal` | Same on desktop Schedule, open or not |
+| P11 | Send again after a definite refusal | `device_edits.act` with `send_again` | Same on desktop Schedule, open or not |
+| P12 | Check now after an unconfirmed save | `device_edits.act` with `check_now` | Same on desktop Schedule, open or not |
 
 ## Device edits
 
-The page on the local API computer publishes the Schedule or Draws currently mounted on its literal loopback origin, and its Jobs and Estimate copies. The browser keeps its draft and owns each transition. Phones and other origins do not participate. A closed workspace has no live actions. The mailbox is under the local API data folder, separate from business revision history.
+The page on the local API computer publishes the Schedule or Draws currently mounted on its literal loopback origin, every Schedule draft this browser keeps, and its Jobs and Estimate copies. The browser keeps its draft and owns each transition. Phones and other origins do not participate. A closed workspace has no live actions. The mailbox is under the local API data folder, separate from business revision history.
 
 | Operation | Access | In the app | HTTP API | CLI | MCP tool |
 | --- | --- | --- | --- | --- | --- |
@@ -181,6 +181,8 @@ The page on the local API computer publishes the Schedule or Draws currently mou
 A `fresh` mirror can be inspected and its offered choices can be requested. Read its exact subject, version, action and token. `last_seen` gives the last published values when the workspace closes or stops responding. `unknown` means the scan could not establish what the device currently holds. Both states omit action tokens. A list with `status: "unknown"` may still show previously observed subjects. If the API stops, CLI and MCP return `api_unreachable`; the page continues its ordinary offline behavior.
 
 An act takes a request ID. The same actor, ID and content return the same acceptance receipt. Changed content or actor is refused. Pass that request ID as `receiptId` to read the result and the requesting actor. `waiting` is queued, `claimed` means the named page reserved the request, and `applied_on_device` confirms the page ran the choice. `saved` includes the confirmed workflow revision. `refused` gives the cause, including the original message if a save was refused. `expired` means the request was unclaimed at its deadline. `outcome_unknown` means the mailbox could not confirm the final outcome. Read the device draft and saved record before trying another choice. Keep can undo changes in the latest saved revision. Use saved discards unsent edits on this device.
+
+A Schedule subject is named `<profile>/schedule/<jobId>`. Each Schedule draft this browser profile keeps is listed and can be settled while the person is on another screen: the same reads and the same choices as the open Schedule screen, and the person's screen does not move. One tab of the profile offers drafts whose Schedule is not open; while the Schedule for a job is open in any tab, only that tab offers it, and a choice through another tab's token is refused as `device_not_live`. Such a choice sends its save before it answers, so its result is `saved`, the save's refusal or `outcome_unknown`, and nothing waits to be sent when Schedule is next opened. If the Schedule screen opens in that tab while the save is in flight, the result is `outcome_unknown` and the screen checks the server's history before sending anything again. A draft this browser cannot read is listed with `saveState: "unreadable"` and no actions, and is left in place. Draws drafts are offered only while the Draws screen is open.
 
 A fresh Draws subject is named `<profile>/draws/<jobId>`. Its read includes the saved base, the book shown on this device, the ordered queue and request IDs, the competing saved revision and differences when known, and the refused head with its original cause and number of later edits. Visible percent choices have a matching entry in `value.cells` with the Draw and line IDs, field text, ceiling in cents and prior billed cents. Use the advertised action and token from the same version.
 

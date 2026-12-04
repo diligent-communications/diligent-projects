@@ -15,9 +15,16 @@ export type DeviceAdapter = {
 };
 
 type Lock = <T>(subject: string, action: () => Promise<T>) => Promise<T>;
+/**
+ * Adapters for persisted subjects no mounted screen of this page holds: read again before every scan, so the inventory
+ * follows the stored drafts. Null means the inventory could not be read, which makes the whole scan unknown.
+ */
+export type DeviceInventory = () => Promise<DeviceAdapter[] | null>;
 
 const profileKey = 'diligent.device-edits.profile.v1';
 const subjectLocks = 'diligent.device-edits/';
+/** Held in shared mode by every mounted screen of a subject, in any tab of this browser profile. */
+const screenLocks = 'diligent.device-edits.screen/';
 const pollMs = 650;
 /**
  * A finish that could not be delivered is sent again, unchanged, at the poll cadence: at most this many more times, and
@@ -28,11 +35,61 @@ const finishRetries = 8;
 const finishRetryWindowMs = 20_000;
 const adapters = new Map<string, DeviceAdapter>();
 
+const inventories = new Set<DeviceInventory>();
+
 export function registerDeviceAdapter(adapter: DeviceAdapter) {
   adapters.set(adapter.subject, adapter);
   return () => {
     if (adapters.get(adapter.subject) === adapter) adapters.delete(adapter.subject);
   };
+}
+
+/** Add a shell-level inventory of persisted subjects. A mounted screen's adapter for the same subject takes precedence. */
+export function registerDeviceInventory(inventory: DeviceInventory) {
+  inventories.add(inventory);
+  return () => void inventories.delete(inventory);
+}
+
+async function allInventories(): Promise<DeviceAdapter[] | null> {
+  const found = await Promise.all([...inventories].map((inventory) => inventory()));
+  return found.some((adapters) => adapters === null) ? null : found.flat() as DeviceAdapter[];
+}
+
+/**
+ * Mark a subject's screen as open for as long as it is mounted, so the shell's background owner in any tab leaves the
+ * subject to that screen. Returns the release.
+ */
+export function holdDeviceScreen(subject: string) {
+  if (typeof navigator === 'undefined' || !navigator.locks) return () => {};
+  const abort = new AbortController();
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  navigator.locks.request(screenLocks + subject, { mode: 'shared', signal: abort.signal }, () => held).catch(() => {});
+  return () => {
+    abort.abort();
+    release();
+  };
+}
+
+/** The subjects whose screen is open in some tab of this profile, or null when that cannot be read. */
+export async function openDeviceScreens(): Promise<ReadonlySet<string> | null> {
+  if (typeof navigator === 'undefined' || !navigator.locks) return null;
+  try {
+    const { held = [] } = await navigator.locks.query();
+    return new Set(held.filter((lock) => lock.mode === 'shared' && lock.name?.startsWith(screenLocks))
+      .map((lock) => lock.name!.slice(screenLocks.length)));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Run a background choice only while no screen of the subject is open in any tab, and keep one from being marked open
+ * until the choice ends. `held` is false when a screen is open: the choice belongs to that screen.
+ */
+export function withoutDeviceScreen<T>(subject: string, run: (held: boolean) => Promise<T>): Promise<T> {
+  if (typeof navigator === 'undefined' || !navigator.locks) return run(false);
+  return navigator.locks.request(screenLocks + subject, { mode: 'exclusive', ifAvailable: true }, (lock) => run(lock !== null));
 }
 
 export const withDeviceSubjectLock: Lock = async (subject, run) => {
@@ -48,6 +105,8 @@ export function createDeviceBridgeClient(options: {
   storage: KeyValueStorage;
   fetcher?: typeof fetch;
   adapters: ReadonlyMap<string, DeviceAdapter>;
+  /** Persisted subjects outside the mounted screens. Without it the page offers only its mounted adapters. */
+  inventory?: DeviceInventory;
   lock: Lock;
   /** Waits between finish deliveries; tests replace it. */
   wait?: (ms: number) => Promise<void>;
@@ -65,6 +124,10 @@ export function createDeviceBridgeClient(options: {
   let open = true;
   let scanning = false;
   let handling: Promise<void> | null = null;
+  /** The inventory's adapters from the latest scan, for subjects no mounted screen holds. */
+  let background = new Map<string, DeviceAdapter>();
+  /** One effective owner per subject: the mounted screen, else the shell's background adapter. */
+  const owner = (subject: string) => options.adapters.get(subject) ?? background.get(subject);
 
   const wait = options.wait ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 
@@ -128,8 +191,8 @@ export function createDeviceBridgeClient(options: {
       const claimSentAt = Date.now();
       const { claimed } = await post<{ claimed: boolean }>('claim', { requestId: command.requestId });
       if (!claimed) return;
-      const adapter = options.adapters.get(subject);
-      const owned = () => live() && adapter !== undefined && options.adapters.get(subject) === adapter;
+      const adapter = owner(subject);
+      const owned = () => live() && adapter !== undefined && owner(subject) === adapter;
       let applied = false;
       let checkpoint: Promise<unknown> | undefined;
       const markApplied = () => {
@@ -159,10 +222,12 @@ export function createDeviceBridgeClient(options: {
       try {
         let scan: DeviceScan = { status: 'unknown' };
         try {
-          const mounted = [...options.adapters.values()];
+          const stored = options.inventory ? await options.inventory() : [];
+          if (stored !== null) background = new Map(stored.filter((adapter) => !options.adapters.has(adapter.subject)).map((adapter) => [adapter.subject, adapter]));
+          const mounted = [...options.adapters.values(), ...background.values()];
           const subjects = await Promise.all(mounted.map((adapter) => adapter.scan()));
-          if (mounted.length > 0 && subjects.every((subject) => subject !== null)
-            && mounted.every((adapter) => options.adapters.get(adapter.subject) === adapter)) {
+          if (stored !== null && mounted.length > 0 && subjects.every((subject) => subject !== null)
+            && mounted.every((adapter) => owner(adapter.subject) === adapter)) {
             scan = { status: 'ready', subjects };
           }
         } catch {
@@ -196,7 +261,7 @@ export function startDeviceEdits() {
   const start = async () => {
     await navigator.locks.request(subjectLocks + 'profile', () => {
       if (!pageOpen) return;
-      client = createDeviceBridgeClient({ origin: location.origin, storage: localStorage, adapters, lock: withDeviceSubjectLock });
+      client = createDeviceBridgeClient({ origin: location.origin, storage: localStorage, adapters, inventory: allInventories, lock: withDeviceSubjectLock });
     });
     if (!pageOpen || !client) return;
     void client.tick();

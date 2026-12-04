@@ -39,7 +39,7 @@ import {
 import { defaultScheduleTemplateId } from './templates';
 import { StartScheduleDialog, type StartScheduleFields } from './StartScheduleDialog';
 import type { StartScheduleOutcome } from './start-schedule-form';
-import { registerDeviceAdapter, withDeviceSubjectLock } from '../offline/device-edits-bridge';
+import { holdDeviceScreen, registerDeviceAdapter, withDeviceSubjectLock } from '../offline/device-edits-bridge';
 import { createScheduleDeviceActions } from '../offline/schedule-device-edits';
 
 type Notice = ScheduleNotice;
@@ -303,9 +303,12 @@ export function ScheduleWorkspace({
   useEffect(() => {
     active.current = true;
     const unregister = registerDeviceAdapter(choices.adapter);
+    // While this screen is mounted it owns the job's draft in every tab: the shell's background owner leaves it alone.
+    const release = holdDeviceScreen(choices.adapter.subject);
     return () => {
       active.current = false;
       unregister();
+      release();
     };
   }, [choices]);
   const choose = (action: Parameters<typeof choices.choose>[1]) => {
