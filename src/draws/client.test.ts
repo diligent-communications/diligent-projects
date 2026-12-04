@@ -969,6 +969,17 @@ test('the book read carries each issued Draw\'s invoice facts, and a write answe
   assert.deepEqual(newerState(afterWrite, { book, revision: 5, invoices: voided }).invoices, voided, 'a read at the same revision brings the new facts (voided in Billing)');
 });
 
+test('the % column stays 48 px and its box gives the figure the cell padding, so 100 and 99.99 are not clipped', () => {
+  const sheet = readFileSync(new URL('./draws-sheet.ts', import.meta.url), 'utf8');
+  assert.match(sheet, /key: 'percent', title: '%', type: 'number' as const, width: 48,/, 'the column keeps its 48 px');
+  const css = readFileSync(new URL('./draws.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  // At 14 px, 99.99 is 34 px wide. The 47 px cell less 2 + 2 padding, the box's two 1 px borders and 4 px right padding leaves 37 px.
+  assert.match(css, /\.tabulator-cell\[tabulator-field="_b_percent"\]:has\(\.cell-edit\) \{\s*padding-inline: var\(--base-size-2\);\s*\}/);
+  assert.match(css, /\.tabulator-cell\[tabulator-field="_b_percent"\] \.cell-edit input \{\s*padding: 0 var\(--base-size-4\) 0 0;\s*\}/);
+  const shared = readFileSync(new URL('../design/sheet.css', import.meta.url), 'utf8');
+  assert.match(shared, /\.sheet-grid \.cell-edit input \{[^}]*padding: 0 var\(--base-size-6\);/, 'every other in-cell box keeps the shared padding');
+});
+
 test('the Draws screen is one column as wide as the screen, so an issued invoice on a phone reflows instead of widening the page', () => {
   const css = readFileSync(new URL('./draws.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
   const at = css.indexOf('\n.draws-screen {');
