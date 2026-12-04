@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { recoverAttachmentStages, type RecoveryResult } from './attachment-stage.ts';
+import { committedPaperDigests } from './backup.ts';
 import { recoverBillDocumentStages, type BillStageRecovery } from './bill-document-stage.ts';
 import { recoverLogoStages, type LogoStageRecovery } from './billing-logo.ts';
 import { billingStoreFor } from './billing-store.ts';
@@ -13,7 +14,7 @@ import {
 } from './jobs-stage.ts';
 import { handleApi } from './local-api.ts';
 import { catchUpInvoicePapers, catchUpProposalPapers } from './paper-operations.ts';
-import { recoverPaperScratch, type ScratchRecovery } from './paper-scratch.ts';
+import { recoverPaperScratch, recoverPaperStages, type ScratchRecovery } from './paper-scratch.ts';
 
 const store = createJobStore(resolve(process.cwd(), 'data'));
 /** How often the idle listener retries the attachment, logo, bill-document, paper keep and JSON save stages Windows held. */
@@ -64,12 +65,20 @@ function reportPaperScratch(result: ScratchRecovery) {
   if (result.kept > 0) process.stderr.write(`paper keep scratch kept for a later attempt: ${result.kept}\n`);
 }
 
-/** The idle pass: attachment stages first, then logo, bill-document, paper keep, Jobs, Draws, Billing, wording, theme and Schedule save stages and device mailbox stages, as at startup. */
+function reportPaperStages(result: ScratchRecovery) {
+  if (result.kept > 0) process.stderr.write(`paper stages kept: ${result.kept}\n`);
+}
+
+/** Owned invoice and proposal stages that no committed Billing or Draws reference names, read fresh in the same turn. */
+const recoverOwnedPaperStages = (directory: string) => recoverPaperStages(directory, () => committedPaperDigests(directory));
+
+/** The idle pass: attachment stages first, then logo, bill-document, paper keep scratch, abandoned paper stages, Jobs, Draws, Billing, wording, theme and Schedule save stages and device mailbox stages, as at startup. */
 function recoverStages(directory: string) {
   recoverAttachmentStages(directory);
   recoverLogoStages(directory);
   recoverBillDocumentStages(directory);
   recoverPaperScratch(directory);
+  recoverOwnedPaperStages(directory);
   recoverJobsStages(directory);
   recoverDrawsStages(directory);
   recoverBillingStages(directory);
@@ -94,6 +103,7 @@ server.listen(5199, '127.0.0.1', () => {
   reportLogoStages(recoverLogoStages(store.directory));
   reportBillDocumentStages(recoverBillDocumentStages(store.directory));
   reportPaperScratch(recoverPaperScratch(store.directory));
+  reportPaperStages(recoverOwnedPaperStages(store.directory));
   reportJobsStages(recoverJobsStages(store.directory));
   reportDrawsStages(recoverDrawsStages(store.directory));
   reportBillingStages(recoverBillingStages(store.directory));
