@@ -49,7 +49,8 @@ export type PaperDocumentBlock =
       fields: readonly { label: string; text: string }[]; notice?: string }
   | { kind: 'paired-details'; columns: readonly { label: string; lines: readonly PaperText[] }[] }
   | { kind: 'headed-rows'; textHeading: string; valueHeading: string;
-      rows: readonly { text: string; value: string; suffix?: string }[] }
+      detailColumns?: readonly { heading: string; width: number }[];
+      rows: readonly { text: string; value: string; suffix?: string; details?: readonly string[] }[] }
   | { kind: 'aligned-totals'; rows: readonly { label: string; value: string }[];
       total: { label: string; value: string }; note?: string }
   | { kind: 'document-copy'; heading?: string; text: string };
