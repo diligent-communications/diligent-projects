@@ -158,9 +158,11 @@ test('progress waiver refuses missing, sample, unconfirmed, stale, invalid, dama
   refusal(fixture.raw(keep, { ...request, confirmedPaid: false }), 'waiver_payment_unconfirmed');
   refusal(fixture.raw(keep, { ...request, amountCents: 12499 }), 'waiver_full_payment_required');
   refusal(fixture.raw(keep, { ...request, amountCents: 25000 }), 'waiver_full_payment_required');
+  refusal(fixture.raw(keep, { ...request, invoiceIds: [invoiceId, 'another-invoice'] }), 'invalid_input');
   refusal(fixture.raw(keep, { ...request, amountCents: 12500.5 }), 'invalid_input');
   refusal(fixture.raw(keep, { ...request, throughDate: '2026-11-31' }), 'invalid_input');
   refusal(fixture.raw(keep, { ...request, throughDate: '2026-12-05' }), 'invalid_input');
+  refusal(fixture.raw(keep, { ...request, executionDate: '2026-12-05' }), 'invalid_input');
   refusal(fixture.raw(keep, { ...request, payer: '   ' }), 'invalid_input');
   refusal(fixture.raw(keep, { ...request, propertyOwner: 'First\nSecond' }), 'invalid_input');
   refusal(fixture.raw(keep, { ...request, payer: 'Example 🌲' }), 'waiver_layout_invalid');
@@ -193,6 +195,7 @@ test('progress waiver refuses missing, sample, unconfirmed, stale, invalid, dama
   const billing = billingStoreFor(store);
   const finalId = fixture.issue('synthetic-final', 12500, true);
   refusal(fixture.raw(read, { invoiceId: finalId, offer: true }), 'waiver_source_ineligible');
+  refusal(fixture.raw(keep, { ...current, requestId: 'never-keep-final', invoiceId: finalId }), 'waiver_source_ineligible');
   for (const [suffix, update] of [
     ['draft', (candidate: typeof invoice) => { candidate.status = 'draft'; }],
     ['void', (candidate: typeof invoice) => { candidate.status = 'void'; }],
@@ -210,5 +213,6 @@ test('progress waiver refuses missing, sample, unconfirmed, stale, invalid, dama
       });
     }
     refusal(fixture.raw(read, { invoiceId, offer: true }), 'waiver_source_ineligible');
+    refusal(fixture.raw(keep, { ...current, requestId: 'never-keep-' + suffix }), 'waiver_source_ineligible');
   }
 });
