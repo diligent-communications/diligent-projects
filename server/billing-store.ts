@@ -176,10 +176,10 @@ export function createBillingStore(directory: string): BillingStore {
   }
 
   /**
-   * `markHeld` is set only by `write` and by `markInvoicePaperPublished`. Then a sharing-class error from the final
-   * rename, which the shared retry rethrows after its last attempt, is marked `billingSaveHeld` and rethrown as the same
-   * object, so the operation or paper boundary can answer with a retryable refusal. The temp write, any other error and
-   * the save that attaches a newly kept paper reference (`attachInvoicePaper`) are not marked.
+   * `markHeld` is set by `write`, by `attachInvoicePaper` and by `markInvoicePaperPublished`. Then a sharing-class error
+   * from the final rename, which the shared retry rethrows after its last attempt, is marked `billingSaveHeld` and
+   * rethrown as the same object, so the operation or paper boundary can answer with a retryable refusal. The temp write
+   * and any other error are not marked.
    */
   function save(database: BillingDatabase, markHeld = false) {
     // This save's own stage, owned by a record (see jobs-stage): never an earlier or unrecognized temp file.
@@ -223,7 +223,7 @@ export function createBillingStore(directory: string): BillingStore {
       if (invoice.issue.paper) return invoice.issue.paper;
       invoice.issue.paper = reference;
       invoice.issue.paperStaged = true;
-      save(database);
+      save(database, true);
       return reference;
     },
     markInvoicePaperPublished(invoiceId, record, sha256) {

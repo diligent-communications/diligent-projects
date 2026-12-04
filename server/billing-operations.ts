@@ -213,8 +213,8 @@ function write(context: OperationContext, name: string, input: Record<string, un
   if (name === 'billing.void_invoice') {
     const invoice = ownValue(store.read().invoices, input.invoiceId as string);
     // The issued PDF is finished before a void can be prepared from it. If that is refused (the stage, or billing.json
-    // while recording the PDF as finished, is still held by another program) nothing is voided and no receipt is
-    // recorded, so the same request can be sent again. The committed invoice, its kept PDF and the ledger are unchanged;
+    // while attaching the PDF or recording it as finished, is still held by another program) nothing is voided and no
+    // receipt is recorded, so the same request can be sent again. The committed invoice, its kept PDF and the ledger are unchanged;
     // the original refusal stays as the cause.
     if (invoice?.status === 'issued') {
       try {
@@ -222,10 +222,14 @@ function write(context: OperationContext, name: string, input: Record<string, un
       } catch (error) {
         if (!(error instanceof OperationFailure) || error.code !== 'paper_not_saved') throw error;
         const ledgerHeld = (error.cause as { billingSaveHeld?: unknown } | undefined)?.billingSaveHeld === true;
-        throw Object.assign(
-          new BillingRefusal('paper_not_saved', ledgerHeld
+        // Without a kept reference, the held ledger save was the one attaching the restaged PDF, not its finished status.
+        const message = !ledgerHeld
+          ? 'The invoice was not voided. Its issued PDF could not be finished first. Try the same void again shortly.'
+          : invoice.issue?.paper
             ? 'The invoice was not voided. Its issued PDF is saved, but its finished status could not be recorded because another program is still using the Billing file. Try the same void again shortly.'
-            : 'The invoice was not voided. Its issued PDF could not be finished first. Try the same void again shortly.', error.details),
+            : 'The invoice was not voided. Its issued PDF could not be attached because another program is still using the Billing file. Try the same void again shortly.';
+        throw Object.assign(
+          new BillingRefusal('paper_not_saved', message, error.details),
           { cause: error },
         );
       }
