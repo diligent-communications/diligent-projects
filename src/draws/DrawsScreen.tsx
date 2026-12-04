@@ -29,7 +29,7 @@ import {
   type PendingState,
   type ScreenState,
 } from './client.ts';
-import type { DrawCommand } from './commands.ts';
+import type { DrawCommand, LineFinishCommand } from './commands.ts';
 import { DrawHelperPanel, sheetMoney } from './DrawHelperPanel.tsx';
 import { ChangeOrderPane, changeOrderMessageRow, changeOrderSheetRows, useChangeOrderControls } from './ChangeOrderPane.tsx';
 import { ChangeOrderDetailsFields } from './ChangeOrderDetailsFields.tsx';
@@ -42,8 +42,9 @@ import { SheetGrid, useNarrowScreen, type SheetRow } from '../grid/SheetGrid.tsx
 import { SheetChoice, SheetChoices, SheetCount, SheetFilter } from '../grid/SheetBar.tsx';
 import { ViewHead } from '../shell/AppShell.tsx';
 import { HelperPane } from '../shell/HelperPane.tsx';
+import { FormDialog } from '../shell/FormDialog.tsx';
 import { useDocumentTitle } from '../ui/document-title.ts';
-import { contingencyLedger, drawHelperRows, drawTotals, issueBlockers, issuedDraws, type DrawHelperRow } from './engine.ts';
+import { contingencyLedger, drawHelperRows, drawTotals, issueBlockers, issuedDraws, lineFinishTransferCents, type DrawHelperRow } from './engine.ts';
 import { errorMessage, formatMoney, localBusinessDate, messageForCode, parseMoney, type Actor, type BillDocument, type Draw, type DrawBook } from './model.ts';
 import { groupLinesForPacket } from './packet.ts';
 import { drawsStatus, removeStatusItem, setStatusItem, type StatusItem } from '../shell/status.ts';
@@ -214,6 +215,8 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [unfinished, setUnfinished] = useState<UnfinishedIssue | null>(null);
   const [confirmReopen, setConfirmReopen] = useState(false);
+  const [lineFinish, setLineFinish] = useState<{ command: LineFinishCommand; book: DrawBook; label: string } | null>(null);
+  const lineFinishFocus = useRef<string | null>(null);
   const [issueConfirm, setIssueConfirm] = useState<IssueConfirm | null>(null);
   const issueConfirmSeq = useRef(0);
   const [issueError, setIssueError] = useState<{ drawId: string; message: string } | null>(null);
@@ -437,6 +440,52 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
     return outcome.ok ? null : (outcome.error ?? messageForCode(outcome.code ?? 'command_invalid'));
   };
 
+  function requestLineFinish(line: DrawHelperRow) {
+    if (!draw || locked || busy) return;
+    const current = stateRef.current;
+    const pendingBilling = current.book.draws.some(({ drawId: id }) =>
+      ['amount', 'percent'].some((field) => drafts[draftKey(field, id, line.lineId)]?.state != null));
+    if (issueDisabledReason || pendingBilling) {
+      setError(issueDisabledReason ?? 'Save or revert the pending billing for this line, then try again.');
+      return;
+    }
+    try {
+      setError(null);
+      setLineFinish({
+        book: current.book, label: line.label,
+        command: {
+          type: line.done ? 'reopen_line' : 'finish_line', drawId: draw.drawId, lineId: line.lineId,
+          confirmedRevision: current.revision ?? 0,
+          confirmedCents: lineFinishTransferCents(current.book, draw.drawId, line.lineId, !line.done),
+        },
+      });
+    } catch (error) {
+      setError(errorMessage(error));
+    }
+  }
+
+  const lineFinishStale = lineFinish && (lineFinish.command.drawId !== draw?.drawId || locked
+    || lineFinish.command.confirmedRevision !== (state.revision ?? 0)
+    || (state.revision === null && lineFinish.book !== book) || Boolean(issueDisabledReason));
+
+  useEffect(() => {
+    if (lineFinish) {
+      lineFinishFocus.current = lineFinish.command.lineId;
+      return;
+    }
+    const lineId = lineFinishFocus.current;
+    lineFinishFocus.current = null;
+    if (lineId && document.activeElement === document.body) {
+      document.querySelector<HTMLElement>(`[data-line-id="${CSS.escape(lineId)}"] > .row-open`)?.focus({ preventScroll: true });
+    }
+  }, [lineFinish]);
+
+  async function confirmLineFinish() {
+    if (!lineFinish || busy || lineFinishStale) return;
+    await run(lineFinish.command);
+    setLineFinish(null);
+  }
+
   function updateAddRow(key: AddRowKey, update: (current: AddRow | undefined) => AddRow | undefined) {
     setAddRows((current) => {
       if (current.drawId !== editableDrawId) return current;
@@ -615,6 +664,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
           form,
           apply,
           open: openRow,
+          requestLineFinish,
           editForm,
           add: () => void addRow(ADD),
           discard: () => discardAddRow(ADD),
@@ -662,7 +712,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
       row={paneLine}
       locked={locked}
       busy={busy}
-      lineFields={narrow ? <LineFields row={paneLine} drawId={draw.drawId} locked={locked} busy={busy} apply={apply} costPlusJob={costPlusJob} /> : null}
+      lineFields={narrow ? <LineFields row={paneLine} drawId={draw.drawId} locked={locked} busy={busy} apply={apply} costPlusJob={costPlusJob} requestLineFinish={requestLineFinish} /> : null}
       lineNote={<PanelNote {...drawNoteProps(draw, paneLine.lineId, locked, apply)} />}
       changeOrder={Boolean(paneOrder)}
       onUseSuggestion={(lineId) => apply({ type: 'apply_suggestion', drawId: draw.drawId, lineId })}
@@ -674,6 +724,23 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
 
   return (
     <DraftContext.Provider value={draftStore}>
+      {lineFinish && <FormDialog
+        title={lineFinish.command.type === 'finish_line' ? 'Finish line' : 'Reopen line'}
+        pending={busy} onClose={() => setLineFinish(null)} onSubmit={() => void confirmLineFinish()}
+        actions={<>
+          <button type="button" className="button" autoFocus disabled={busy} onClick={() => setLineFinish(null)}>Cancel</button>
+          <button type="submit" className="button button-main" disabled={busy || Boolean(lineFinishStale)}>
+            {lineFinish.command.type === 'finish_line' ? 'Finish line' : 'Reopen line'}
+          </button>
+        </>}>
+        <p><strong>{lineFinish.label}</strong></p>
+        {lineFinishStale ? <p role="status">{messageForCode('line_finish_confirmation_stale')}</p>
+          : lineFinish.command.type === 'finish_line'
+            ? <p>Move {formatMoney(lineFinish.command.confirmedCents)} to Contingency and finish this line. Its original bid amount and saved billing will stay on record.</p>
+            : <p>{lineFinish.command.confirmedCents > 0
+              ? `Return ${formatMoney(lineFinish.command.confirmedCents)} from Contingency and reopen this line for billing.`
+              : 'Reopen this line for billing. The Contingency balance stays the same.'}</p>}
+      </FormDialog>}
       <ViewHead
         title="Draws"
         meta={
@@ -821,7 +888,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
             data-remaining-cents={ledger.remainingCents ?? 'unfunded'}
             onClick={() => setPoolOpen((open) => !open)}
           >
-            {ledger.label} <span className="money">{ledger.fundedCents == null ? 'not funded' : `${sheetMoney(ledger.remainingCents ?? 0)} left`}</span>
+            {ledger.label} <span className="money">{ledger.allocatedCents == null ? 'not funded' : `${sheetMoney(ledger.remainingCents ?? 0)} left`}</span>
           </button>
         </div>
         {!draw ? (

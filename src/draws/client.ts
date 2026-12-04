@@ -119,6 +119,8 @@ export async function runScreenCommand(state: ScreenState, command: DrawCommand,
       actor: options.actor,
       requestId,
       now,
+      baseRevision: state.revision ?? 0,
+      lineTransferOwner: true,
       chargeId: `chg-local-${state.book.jobId}-${'drawId' in command ? command.drawId : 'none'}`,
     });
   } catch (caught) {

@@ -268,7 +268,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
       }
     } else {
       lines.push({
-        lineId, label, approvedCents, priorCents, currentCents, taxable, pricing: 'fixed_price' as const,
+        lineId, label, approvedCents: ceiling ?? approvedCents, priorCents, currentCents, taxable, pricing: 'fixed_price' as const,
         categoryId: line.categoryId, changeOrderId: line.changeOrderId, done: line.done,
         remainingCents: (ceiling ?? approvedCents) - checkedAdd(priorCents, currentCents),
         ...drawItemFields(line),
@@ -311,7 +311,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
     }));
   });
   const totals = drawTotals(book, drawId);
-  const funded = ledger.fundedCents ?? 0;
+  const funded = ledger.allocatedCents ?? 0;
   const remainingFunded = funded - checkedAdd(priorIssuedContingency, totals.contingencyCents);
   const sections: NonNullable<PacketVersion2['paper']>['sections'] = groupLinesForPacket(book, paperLines)
     .map(({ heading, code, lines }) => ({
@@ -331,7 +331,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
       };
     }),
   });
-  const hadPool = ledger.fundedCents != null || book.contingency.hadFunding || earlier.some((item) => {
+  const hadPool = ledger.allocatedCents != null || book.contingency.hadFunding || earlier.some((item) => {
     const { snapshot } = item.issue!;
     return snapshot.poolFunded === true || snapshot.contingency.fundedCents > 0;
   });
@@ -394,7 +394,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
     ...(book.amountsIncludeTax ? { paper: freezeDrawPaper(sections, meta.authorization,
       billedChangeOrders(changeOrders).length ? meta.changeOrderAuthorization : undefined, hadPool) } : {}),
     charges: totals.charges,
-    poolFunded: ledger.fundedCents != null,
+    poolFunded: ledger.allocatedCents != null,
     contingency: {
       label: book.contingency.label,
       fundedCents: funded,

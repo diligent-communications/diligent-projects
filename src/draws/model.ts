@@ -208,6 +208,15 @@ export type VendorBill = {
 
 export type ContingencyPool = { label: string; fundedCents: number | null; hadFunding?: true };
 
+export type LineFinishMovement = {
+  lineId: string;
+  drawId: string;
+  cents: number;
+  actor: Actor;
+  at: string;
+  requestId: string;
+} & ({ kind: 'release' } | { kind: 'return'; releaseRequestId: string });
+
 export type EstimateLockEvent =
   | { kind: 'accepted'; estimateRevision: number | null; actor: Actor; at: string }
   | { kind: 'unlocked'; reason: string; actor: Actor; at: string };
@@ -249,6 +258,8 @@ export type AcceptedEstimatePacket = {
 };
 
 export type DrawBook = {
+  /** Append-only transfers between the original bid allocations and Contingency. */
+  lineFinishMovements?: LineFinishMovement[];
   jobId: string;
   /** The accepted estimate supplied its tax-inclusive line totals. Absent on earlier books. */
   amountsIncludeTax?: true;
@@ -598,6 +609,17 @@ const messages: Record<string, string> = {
   percent_not_for_cost_plus: 'Enter an amount to bill on this Cost-Plus line.',
   suggestion_missing: 'No amount is suggested for this line yet.',
   line_finished: 'This line is marked finished, so no more can be billed on it. Reopen the line to bill it again.',
+  line_billing_locked: 'This line is finished. Reopen it to change its saved billing.',
+  line_finish_quote_required: 'Use Line item finished to review and confirm the amount. Agent callers use draws.line_finish_quote, then draws.finish_line.',
+  line_finish_confirmation_required: 'Confirm the amount to return from Contingency before reopening this line.',
+  line_finish_confirmation_stale: 'Draws changed since this amount was shown. Review the saved Draw and confirm again.',
+  line_finish_amount_changed: 'The unused line balance could not be verified. Review the saved Draw and confirm again.',
+  line_finish_ineligible: 'Finishing requires a fixed-price bid line with a verified unused balance.',
+  line_finish_estimate_required: 'Accept the estimate with its current tax terms before moving a line’s balance.',
+  line_finish_state_changed: 'The line’s finished status changed. Review the saved Draw and try again.',
+  line_finish_owner_required: 'Only the account owner can transfer a finished line’s balance.',
+  line_finish_draft_in_use: 'This draft has saved billing on a finished line. Reopen that line before deleting the draft.',
+  contingency_return_shortfall: 'Contingency has too little available to reopen this line.',
   contingency_overdraw: 'This would spend more Contingency than is left in the pool.',
   contingency_not_funded: 'Fund the Contingency category before adding Contingency rows.',
   contingency_funding_below_use: 'Contingency cannot be funded below what is already issued or reserved.',
@@ -724,6 +746,10 @@ export function hasMessage(code: string): boolean {
 
 
 export function errorMessage(error: unknown): string {
+  if (error instanceof DrawsError && error.code === 'contingency_return_shortfall'
+      && typeof error.details.shortfallCents === 'number') {
+    return `Contingency is short by ${formatMoney(error.details.shortfallCents)}. Free that amount in Contingency before reopening this line.`;
+  }
   if (error instanceof DrawsError) return messageForCode(error.code);
   return error instanceof Error ? error.message : String(error);
 }

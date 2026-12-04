@@ -217,7 +217,8 @@ test('review 3: an older or refused answer never replaces the newer book on scre
 
 test('review 3: a refused screen command is marked unconfirmed, so its captured state is never shown', async () => {
   const state: ScreenState = { book: draftBook(), revision: 3 };
-  const stale = await runScreenCommand(state, { type: 'mark_line_done', lineId: 'ln-walls', done: true }, {
+  const change = { type: 'rename_line', lineId: 'ln-walls', label: 'Synthetic walls' } as const;
+  const stale = await runScreenCommand(state, change, {
     actor: person,
     onCommand: () => ({ ok: false, code: 'stale_base_revision', serverRevision: 4 }),
   });
@@ -225,7 +226,7 @@ test('review 3: a refused screen command is marked unconfirmed, so its captured 
   assert.equal(stale.confirmed, false);
   const shown: ScreenState = { book: state.book, revision: 4 };
   assert.equal(nextScreenState(shown, stale), shown);
-  const down = await runScreenCommand(state, { type: 'mark_line_done', lineId: 'ln-walls', done: true }, {
+  const down = await runScreenCommand(state, change, {
     actor: person,
     onCommand: () => {
       throw new Error('offline');
@@ -727,7 +728,7 @@ test('a job switch closes that job’s writes: queued commands are never sent an
   const jobA = { ...draftBook(), jobId: 'job-a' };
   const jobB = { ...draftBook(), jobId: 'job-b' };
   // The same command for two jobs is two writes: the queue never joins B's change to A's running one.
-  const same: DrawCommand = { type: 'mark_line_done', lineId: 'ln-walls', done: true };
+  const same: DrawCommand = { type: 'rename_line', lineId: 'ln-walls', label: 'Synthetic walls' };
   assert.notEqual(commandKey('job-a', same), commandKey('job-b', same));
 
   const sent: string[] = [];

@@ -780,7 +780,13 @@ test('CLI and MCP share the app’s Draw suggestion, bill preflight, invoice sea
     const applied = await write('draws.apply_suggestion', 'apply', { drawId, lineId }, call);
     const expected = route === 'cli' ? 22_000 : 33_000;
     assert.equal(applied.book.draws[0].entries[0].currentCents, expected);
-    await write('draws.mark_line_done', 'done', { lineId, done: true });
+    if (route === 'cli') {
+      const quote = ok(await personRead('draws.line_finish_quote', { jobId, drawId, lineId }));
+      const { confirmedCents, confirmedRevision } = quote.data;
+      await write('draws.finish_line', 'done', { drawId, lineId, confirmedCents, confirmedRevision });
+    } else {
+      await write('draws.mark_line_done', 'done', { lineId, done: true });
+    }
     refusedWith(await call('draws.apply_suggestion', input('closed', { drawId, lineId })), 'line_finished');
 
     await write('draws.register_bill', 'register', {

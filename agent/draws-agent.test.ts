@@ -20,6 +20,7 @@ import { syntheticMixedTaxBook } from '../src/draws/fixtures.ts';
 import { handleApi } from '../server/local-api.ts';
 import { drawsOperations, type OperationAnswer } from '../server/operations.ts';
 import { readDrawsStanding, drawsScreenHooks, callDrawsOperation } from '../src/draws/http-transport.ts';
+import { runScreenCommand } from '../src/draws/client.ts';
 import type { DrawBook, DrawPacketSnapshot } from '../src/draws/model.ts';
 import type { InvoiceFace } from '../src/billing/model.ts';
 
@@ -90,6 +91,42 @@ test('CLI, MCP and the app share the gross Draw and the split of its taxable inv
     const face = (await cli('billing.reprint_invoice', { invoiceId })).face as InvoiceFace;
     assert.deepEqual(face.lines.map((line) => [line.amountCents, line.taxable ?? false]), [[60_000, true], [30_000, false]]);
     assert.equal(face.totalCents, totals.grossCents);
+
+    const next = 'draft-2';
+    await cli('draws.create_draft', { drawId: next, baseRevision: 5, requestId: 'next' });
+    await cli('draws.set_line_amount', {
+      drawId: next, lineId: 'ln-walls', currentCents: 28_723, baseRevision: 6, requestId: 'next-installation',
+    });
+    const target = { drawId: next, lineId: 'ln-walls' };
+    const quote = async (call: typeof cli) => {
+      const { data } = await call('draws.line_finish_quote', target);
+      return data as { action: string; confirmedCents: number; confirmedRevision: number };
+    };
+    const finish = await quote(cli);
+    assert.deepEqual(await quote(mcp), finish);
+    assert.deepEqual([finish.action, finish.confirmedCents], ['finish_line', 1_277]);
+    const finishRequest = {
+      ...target, confirmedCents: finish.confirmedCents, confirmedRevision: finish.confirmedRevision,
+      baseRevision: finish.confirmedRevision, requestId: 'finish-installation',
+    };
+    const finished = await mcp('draws.finish_line', finishRequest);
+    assert.equal((await mcp('draws.finish_line', finishRequest)).replayed, true);
+    assert.equal((finished.book as DrawBook).contingency.fundedCents, 0);
+    const reopen = await quote(cli);
+    assert.deepEqual([reopen.action, reopen.confirmedCents], ['reopen_line', 1_277]);
+    const hooks = drawsScreenHooks(jobId, api.appFetch);
+    const screen = await hooks.onReload();
+    assert.ok(screen);
+    const reopened = await runScreenCommand(screen, {
+      ...target, type: 'reopen_line', confirmedCents: reopen.confirmedCents, confirmedRevision: reopen.confirmedRevision,
+    }, { actor: { kind: 'person' }, onCommand: hooks.onCommand, requestId: 'reopen-installation' });
+    assert.ok(reopened.ok, reopened.error ?? '');
+    const { data: live } = await mcp('draws.get_book', {});
+    assert.deepEqual((live as { book: DrawBook }).book, reopened.state.book);
+    assert.deepEqual(reopened.state.book.lineFinishMovements?.map(({ kind, cents, actor }) => [kind, cents, actor.kind]), [
+      ['release', 1_277, 'agent'], ['return', 1_277, 'person'],
+    ]);
+    assert.deepEqual((await cli('draws.reprint_packet', { drawId })).data, invoice);
   } finally {
     await client.close();
     await api.close();
@@ -295,14 +332,21 @@ async function agentBillsADraw(call: Call, jobId: string, label: string) {
 
   // A finished line is closed: no more billing on it until it is reopened. The issued packet never changes.
   revision = ok(await call('draws.get_book', { jobId })).revision;
-  revision = ok(await call('draws.mark_line_done', { jobId, baseRevision: revision, requestId: `${jobId}-finish`, lineId: line.lineId, done: true })).revision;
   revision = ok(await call('draws.create_draft', { jobId, baseRevision: revision, requestId: `${jobId}-draft-2`, drawId: 'draw-2' })).revision;
+  const target = { drawId: 'draw-2', lineId: line.lineId };
+  const { data: quote } = ok(await call('draws.line_finish_quote', { jobId, ...target }));
+  const { confirmedCents } = quote as { confirmedCents: number };
+  revision = ok(await call('draws.finish_line', {
+    jobId, baseRevision: revision, requestId: `${jobId}-finish`, ...target, confirmedCents, confirmedRevision: revision,
+  })).revision;
   const closed = await call('draws.set_line_amount', { jobId, baseRevision: revision, requestId: `${jobId}-closed`, drawId: 'draw-2', lineId: line.lineId, currentCents: 100 });
-  refusedWith(closed, 'line_finished');
+  refusedWith(closed, 'line_billing_locked');
   refusedWith(await call('draws.bill_remainder', { ...remainderInput, baseRevision: revision, requestId: 'closed-remainder', drawId: 'draw-2' }), 'line_finished');
   if (!closed.ok) assert.match(closed.error.message, /reopen/i);
   assert.deepEqual(ok(await call('draws.reprint_packet', { jobId, drawId: 'draw-1' })).data, issue.snapshot);
-  revision = ok(await call('draws.mark_line_done', { jobId, baseRevision: revision, requestId: `${jobId}-reopen`, lineId: line.lineId, done: false })).revision;
+  revision = ok(await call('draws.reopen_line', {
+    jobId, baseRevision: revision, requestId: `${jobId}-reopen`, ...target, confirmedCents, confirmedRevision: revision,
+  })).revision;
   revision = ok(await call('draws.set_line_amount', { jobId, baseRevision: revision, requestId: `${jobId}-reopened`, drawId: 'draw-2', lineId: line.lineId, currentCents: 100 })).revision;
   ok(await call('draws.remove_draft', { jobId, baseRevision: revision, requestId: `${jobId}-drop-2`, drawId: 'draw-2' }));
   assert.deepEqual(ok(await call('draws.reprint_packet', { jobId, drawId: 'draw-1' })).data, issue.snapshot);
@@ -507,9 +551,9 @@ test('an agent accepts the estimate and bills a Draw through the CLI, and the ap
     await agentBillsCostPlus(call, 'SYN-COST-PLUS-CLI', api.appFetch, true);
 
     // Flags work too: a boolean flag, and a made-up requestId.
-    const book = ok(await call('draws.get_book', { jobId: 'SYN-JOB-DRAW-CLI' }));
+    const book = ok(await call('draws.get_book', { jobId: 'SYN-COST-PLUS-CLI' }));
     const lineId = ((book.data as { book: DrawBook }).book.lines[0]!).lineId;
-    const done = await runProjects(['draws.mark_line_done', '--jobId', 'SYN-JOB-DRAW-CLI', '--baseRevision', String(book.revision), '--lineId', lineId, '--done', 'true'], env);
+    const done = await runProjects(['draws.mark_line_done', '--jobId', 'SYN-COST-PLUS-CLI', '--baseRevision', String(book.revision), '--lineId', lineId, '--done', 'true'], env);
     assert.equal(done.code, 0, done.stdout);
     const doneBook = ok(JSON.parse(done.stdout) as OperationAnswer).book as DrawBook;
     assert.equal(doneBook.lines[0]?.done, true);

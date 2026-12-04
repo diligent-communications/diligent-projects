@@ -39,8 +39,9 @@ import { chargeIdFor, createDrawBook, drawsCommandChange, drawsOperations, draws
 import { createJobStore, type JobStore } from './job-store.ts';
 import { handleApi } from './local-api.ts';
 import { billingStoreFor } from './billing-store.ts';
+import { paperStore } from './paper-store.ts';
 import { catchUpDrawInvoices, issueDrawInvoice } from './draw-invoices.ts';
-import { OperationFailure, catalogView, httpStatus, runOperation, templates, validActor, type OperationAnswer } from './operations.ts';
+import { OperationFailure, catalogView, httpStatus, requestHash, runOperation, templates, validActor, type OperationAnswer } from './operations.ts';
 
 type DrawsOperationAnswer = OperationAnswer;
 const drawsHttpStatus = httpStatus;
@@ -125,6 +126,194 @@ function seeded(taxRateBps: number | null = 0): DrawsStore {
   ok(call(store, 'draws.create_book', { requestId: 'create-1', book: syntheticDrawBook(taxRateBps) }));
   return store;
 }
+
+function finishFixture(approvedCents: number, fundedCents: number | null, issuedCents: number, ...draftCents: number[]) {
+  const store = freshStore();
+  const book = syntheticDrawBook(825);
+  const lineId = 'ln-walls';
+  book.lines = [{ ...book.lines[1]!, label: 'Framing', approvedCents }];
+  book.contingency.fundedCents = fundedCents;
+  ok(call(store, 'draws.create_book', { requestId: 'fixture', book }));
+  const send = (command: string, input: Record<string, unknown> = {}) => ok(write(store, `draws.${command}`, input));
+  const add = (drawId: string, currentCents: number) => {
+    send('create_draft', { drawId });
+    send('set_line_amount', { drawId, lineId, currentCents });
+  };
+  add('issued', issuedCents);
+  send('issue_draw', { drawId: 'issued' });
+  for (const [index, cents] of draftCents.entries()) add(`draft-${index + 1}`, cents);
+  const read = () => store.read(book.jobId)!;
+  const quote = (drawId = 'draft-1') => ok(call(store, 'draws.line_finish_quote', { drawId, lineId })).data as {
+    drawId: string; lineId: string; confirmedRevision: number; confirmedCents: number;
+  };
+  const confirm = (drawId?: string) => {
+    const { confirmedRevision, confirmedCents } = quote(drawId);
+    return { baseRevision: confirmedRevision, confirmedRevision, confirmedCents, drawId: drawId ?? 'draft-1', lineId };
+  };
+  return { store, lineId, send, read, quote, confirm };
+}
+
+function finishSavedLine(store: DrawsStore, drawId: string, lineId: string, actor: Actor = person) {
+  const { data, revision } = ok(call(store, 'draws.line_finish_quote', { drawId, lineId }, actor));
+  const { confirmedCents } = data as { confirmedCents: number };
+  return ok(write(store, 'draws.finish_line', { drawId, lineId, confirmedCents, confirmedRevision: revision }, actor));
+}
+
+test('finish releases the exact unused cents after issued billing and all drafts, preserving issued bytes', async () => {
+  const single = finishFixture(1_250_000, 500_000, 800_000, 275_027);
+  const fixture = finishFixture(1_250_000, 500_000, 800_000, 175_027, 100_000);
+  for (const { store, lineId, send, read, confirm } of [single, fixture]) {
+    const before = read();
+    const issued = before.book.draws[0]!.issue!;
+    const exact = { ...confirm(), requestId: 'finish-framing' };
+    assert.equal(exact.confirmedCents, 174_973);
+    const { paper, preparedInvoice } = issued;
+    assert.ok(paper && preparedInvoice?.invoicePaper);
+    const paperFiles = paperStore(store.directory);
+    const priorPacket = paperFiles.read(paper.sha256);
+    const priorInvoice = paperFiles.read(preparedInvoice.invoicePaper.sha256);
+    const outcome = await runScreenCommand({ book: before.book, revision: before.revision }, {
+      type: 'finish_line', drawId: exact.drawId, lineId, confirmedCents: exact.confirmedCents, confirmedRevision: exact.confirmedRevision,
+    }, { actor: agent, onCommand: serverHandler(store, agent), requestId: exact.requestId });
+    assert.ok(outcome.ok, outcome.error ?? '');
+    const next = read();
+    assert.equal(next.revision, before.revision + 1);
+    assert.deepEqual(next.book.draws, before.book.draws);
+    assert.equal(next.book.lines[0]!.approvedCents, 1_250_000);
+    assert.deepEqual(next.book.lineFinishMovements, [
+      { lineId, drawId: 'draft-1', requestId: exact.requestId, kind: 'release', cents: 174_973, at: now(), actor: agent },
+    ]);
+    assert.deepEqual(paperFiles.read(paper.sha256), priorPacket);
+    assert.deepEqual(paperFiles.read(preparedInvoice.invoicePaper.sha256), priorInvoice);
+    const result = ok(call(store, 'draws.finish_line', exact, agent));
+    assert.equal(result.replayed, true);
+    assert.equal(read().revision, next.revision);
+    assert.equal(contingencyLedger(next.book).remainingCents, 674_973);
+    const packet = buildDraftPacketPreview(next.book, 'draft-1');
+    const rows = packet.paper!.sections.flatMap((section) => section.rows);
+    assert.equal(rows.find((row) => row.name === 'Framing')?.values[0], 1_075_027);
+    assert.equal(rows.find((row) => row.name === 'Unallocated Contingency')?.values[0], 674_973);
+    assert.equal(packet.paper!.sections.length, 2);
+    assert.deepEqual(packet.invoiceLines, buildDraftPacketPreview(before.book, 'draft-1').invoiceLines);
+    for (const currentCents of [0, 275_028]) {
+      failure(write(store, 'draws.set_line_amount', { drawId: 'draft-1', lineId, currentCents }), 422, 'line_billing_locked');
+    }
+    failure(write(store, 'draws.remove_draft', { drawId: 'draft-1' }), 422, 'line_finish_draft_in_use');
+    failure(write(store, 'draws.mark_line_done', { lineId, done: false }), 422, 'line_finish_confirmation_required');
+    send('create_draft', { drawId: 'later' });
+    failure(write(store, 'draws.set_line_amount', { drawId: 'later', lineId, currentCents: 1 }), 422, 'line_billing_locked');
+    send('issue_draw', { drawId: 'draft-1' });
+  }
+});
+
+test('reopen returns the recorded cents once, or refuses the exact charge-only shortfall', () => {
+  for (const funding of [5_000, 1_000]) {
+    const { store, lineId, send, read, confirm } = finishFixture(10_000, funding, 8_000, 723);
+    send('finish_line', confirm());
+    const release = read().book.lineFinishMovements![0]!;
+    assert.equal(release.cents, 1_277);
+    if (funding === 1_000) {
+      send('add_contingency_row', { drawId: 'draft-1', row: {
+        rowId: 'charge', description: 'Synthetic charge', amountCents: 1_050, taxable: false, attributedLineId: null, costCode: null,
+      } });
+      const before = read();
+      const refusal = failure(write(store, 'draws.reopen_line', confirm()), 422, 'contingency_return_shortfall');
+      assert.equal(refusal.details?.shortfallCents, 50);
+      assert.match(refusal.message, /short by \$0\.50/);
+      assert.deepEqual(read(), before);
+      send('remove_contingency_row', { drawId: 'draft-1', rowId: 'charge' });
+    }
+    const request = { ...confirm(), requestId: 'reopen-framing' };
+    assert.equal(request.confirmedCents, 1_277);
+    const before = read();
+    const result = send('reopen_line', request);
+    assert.equal(result.book.lines[0]!.done, false);
+    assert.equal(contingencyLedger(result.book).remainingCents, funding);
+    assert.deepEqual(result.book.draws, before.book.draws);
+    assert.deepEqual(result.book.lineFinishMovements?.at(-1), {
+      kind: 'return', cents: 1_277, actor: person, at: now(), drawId: 'draft-1', requestId: request.requestId,
+      lineId, releaseRequestId: release.requestId,
+    });
+    assert.equal(ok(call(store, 'draws.reopen_line', request)).replayed, true);
+    send('set_line_amount', { drawId: 'draft-1', lineId, currentCents: 2_000 });
+    assert.equal(ok(call(store, 'draws.reopen_line', request)).latestRevision, read().revision);
+    assert.equal(read().book.lineFinishMovements?.length, 2);
+  }
+});
+
+test('finish handles zero, first pool creation and old Done records without retroactive transfers', () => {
+  for (const [saved, released, funding] of [[275_027, 174_973, 0], [450_000, 0, null]] as const) {
+    const { store, lineId, send, read, confirm } = finishFixture(1_250_000, null, 800_000, saved);
+    const legacy = restoreLegacyDone(store, lineId, read().revision);
+    assert.equal(read().book.lineFinishMovements, undefined);
+    assert.equal(read().book.contingency.fundedCents, null);
+    assert.equal(read().book.lines[0]?.done, true);
+    send('mark_line_done', { lineId, done: false });
+    assert.equal(read().book.lineFinishMovements, undefined);
+    const replayed = ok(call(store, 'draws.mark_line_done', legacy));
+    assert.equal(replayed.replayed, true);
+    assert.equal(replayed.book.lines[0]?.done, true);
+    assert.equal(read().book.lines[0]?.done, false, 'replaying the old save does not close the current line');
+    const confirmation = confirm();
+    assert.equal(confirmation.confirmedCents, released);
+    send('finish_line', confirmation);
+    assert.equal(read().book.contingency.fundedCents, funding);
+    assert.equal(contingencyLedger(read().book).allocatedCents, released || null);
+    assert.equal(read().book.lineFinishMovements?.[0]?.cents, released);
+    const discarded = read();
+    failure(write(store, 'draws.finish_line', confirmation), 409, 'stale_base_revision');
+    assert.deepEqual(read(), discarded);
+  }
+});
+
+/** Restore a pre-release Done row and its original request the way an upgraded store reads them. */
+function restoreLegacyDone(store: DrawsStore, lineId: string, baseRevision: number) {
+  const jobId = 'job-synthetic-1';
+  const operation = 'draws.mark_line_done';
+  const input = { jobId, lineId, baseRevision, requestId: 'old-done', done: true };
+  const restored = store.apply(jobId, {
+    baseRevision, requestId: input.requestId, contentHash: requestHash(operation, input, person),
+    meta: { actor: person, at: now(), operation },
+  }, (book) => ({
+    book: { ...book, lines: book.lines.map((line) => line.lineId === lineId ? { ...line, done: true } : line) },
+    data: null,
+  }));
+  assert.equal(restored.status, 'accepted');
+  return input;
+}
+
+test('the shared Done operation refuses a new unconfirmed fixed-price finish without any write', () => {
+  const { store, lineId, send, read } = finishFixture(1_250_000, 500_000, 800_000, 275_027);
+  const oldRequest = { lineId, done: true, requestId: 'legacy-toggle', baseRevision: read().revision };
+  const before = read();
+  for (const actor of [person, agent]) {
+    const refused = failure(call(store, 'draws.mark_line_done', oldRequest, actor), 422, 'line_finish_quote_required');
+    assert.match(refused.message, /draws\.line_finish_quote.*draws\.finish_line/);
+    assert.deepEqual(read(), before);
+  }
+  send('add_change_order', { changeOrder: { changeOrderId: 'co', description: 'Synthetic change', amountCents: 100, taxable: false } });
+  send('approve_change_order', { changeOrderId: 'co', approvedBy: 'Synthetic Customer', approvedOn: '2026-11-30' });
+  const ordinaryDone = send('mark_line_done', { lineId: 'co', done: true });
+  assert.equal(ordinaryDone.book.lines.find((line) => line.lineId === 'co')?.done, true);
+  assert.equal(ordinaryDone.book.lineFinishMovements, undefined);
+});
+
+test('finish rejects changed, mismatched, overused, issued and unauthorized confirmations', () => {
+  const { store, lineId, send, read, confirm } = finishFixture(1_250_000, 500_000, 800_000, 275_027);
+  const old = confirm();
+  failure(write(store, 'draws.finish_line', { ...old, confirmedCents: 174_974 }), 422, 'line_finish_amount_changed');
+  failure(write(store, 'draws.finish_line', { ...old, drawId: 'issued' }), 409, 'draw_issued_locked');
+  assert.throws(() => drawsCommandChange('finish_line', read().book, { ...old, requestId: 'unauthorized' },
+    { store, actor: person, now, lineTransferOwner: false }), { code: 'line_finish_owner_required' });
+  send('set_line_note', { drawId: 'draft-1', lineId, note: 'Keep this note' });
+  const before = read();
+  failure(write(store, 'draws.finish_line', old), 409, 'stale_base_revision');
+  failure(write(store, 'draws.finish_line', { ...old, baseRevision: before.revision }), 409, 'line_finish_confirmation_stale');
+  assert.deepEqual(read(), before);
+  const overused = finishFixture(1_250_000, 500_000, 800_000, 300_000, 150_001);
+  failure(call(overused.store, 'draws.line_finish_quote', { drawId: 'draft-1', lineId }), 422, 'line_finish_ineligible');
+  assert.equal(overused.read().book.lineFinishMovements, undefined);
+});
 
 test('change orders bill from their own limits and freeze their paperwork across issue, reopen and reissue', () => {
   const store = seeded(825);
@@ -237,7 +426,7 @@ test('change orders bill from their own limits and freeze their paperwork across
   const copy = ok(call(store, 'draws.read_change_order_document', { changeOrderId: 'co-1' })).data as { bytesBase64: string; sha256: string };
   assert.equal(copy.bytesBase64, documentInput.documentBase64);
   assert.equal(copy.sha256, sha256HexBytes(bytes));
-  send('mark_line_done', { lineId: 'ln-foundation', done: true });
+  finishSavedLine(store, 'd2', 'ln-foundation');
   send('set_line_amount', bill('d2', 'co-1', 35_000));
   const second = send('issue_draw', { drawId: 'd2' });
   const d2Invoice = (second as WriteResult & { invoice: { invoiceId: string } }).invoice.invoiceId;
@@ -535,7 +724,7 @@ test('the Draws screen in server mode keeps the request id and base revision, an
   };
 
   // Someone else saves first, so the screen's base revision is stale.
-  ok(write(store, 'draws.mark_line_done', { lineId: 'ln-grading', done: true }, agent));
+  finishSavedLine(store, 'd1', 'ln-grading', agent);
   const refused = await runScreenCommand(state, { type: 'issue_draw', drawId: 'd1' }, { actor: person, onCommand: recording, requestId: 'issue-from-screen' });
   assert.equal(refused.ok, false);
   assert.equal(refused.code, 'stale_base_revision');
@@ -594,8 +783,7 @@ test('review 3: overlapping screen writes run in order against the newest revisi
       return outcome;
     });
   const results = await Promise.all([
-    // A different line from the one billed below: a finished line refuses billing (line_finished).
-    send({ type: 'mark_line_done', lineId: 'ln-paint-a', done: true }),
+    send({ type: 'rename_line', lineId: 'ln-paint-a', label: 'Synthetic paint' }),
     send({ type: 'set_line_note', drawId: 'd1', lineId: 'ln-foundation', note: 'Synthetic note' }),
     send({ type: 'set_line_note', drawId: 'd1', lineId: 'ln-foundation', note: 'Synthetic note' }), // Enter followed by blur
     send({ type: 'set_line_amount', drawId: 'd1', lineId: 'ln-walls', currentCents: 50_000 }),
@@ -609,13 +797,14 @@ test('review 3: overlapping screen writes run in order against the newest revisi
   // Someone else writes; the next screen write is stale and changes nothing on screen.
   ok(write(store, 'draws.set_markup', { lineId: 'ln-walls', markupBps: 1500 }, agent));
   const before = shown;
-  const stale = await send({ type: 'mark_line_done', lineId: 'ln-grading', done: true });
+  const rename = { type: 'rename_line', lineId: 'ln-grading', label: 'Synthetic site grading' } as const;
+  const stale = await send(rename);
   assert.equal(stale.code, 'stale_base_revision');
   assert.equal(shown, before, 'the old captured state is never put back, and nothing newer is lost');
   // Reload reads the current book; the same change then goes through.
   shown = newerState(shown, readState(store));
   assert.equal(shown.revision, 6);
-  const retried = await send({ type: 'mark_line_done', lineId: 'ln-grading', done: true });
+  const retried = await send(rename);
   assert.equal(retried.ok, true, retried.error ?? '');
   assert.equal(shown.revision, 7);
 });
@@ -732,7 +921,7 @@ test('review 9: a replay returns the book its original write saved, and the scre
   const noteInput = { requestId: 'note-1', baseRevision: base, drawId: 'd1', lineId: 'ln-foundation', note: 'Synthetic note' };
   const first = ok(call(store, 'draws.set_line_note', noteInput));
   // Another write lands before the retry.
-  ok(write(store, 'draws.mark_line_done', { lineId: 'ln-walls', done: true }, agent));
+  finishSavedLine(store, 'd1', 'ln-walls', agent);
   const replay = ok(call(store, 'draws.set_line_note', noteInput)) as WriteResult & { bookRevision: number };
   assert.equal(replay.replayed, true);
   assert.equal(replay.revision, first.revision);
@@ -755,7 +944,7 @@ test('review 9: a replay returns the book its original write saved, and the scre
   // After the reload the next write is based on the newest revision and is not falsely stale.
   const reloaded = readState(store);
   assert.equal(reloaded.revision, first.revision + 1);
-  const next = await runScreenCommand(reloaded, { type: 'mark_line_done', lineId: 'ln-grading', done: true }, { actor: person, onCommand: serverHandler(store, person) });
+  const next = await runScreenCommand(reloaded, { type: 'rename_line', lineId: 'ln-grading', label: 'Synthetic grading' }, { actor: person, onCommand: serverHandler(store, person) });
   assert.equal(next.ok, true, next.error ?? '');
   assert.equal(next.needsReload, false);
 });
@@ -999,6 +1188,46 @@ test('estimate reacceptance adds and refreshes item facts by line ID while keepi
   }
   assert.equal(JSON.stringify(run('draws.reprint_packet', { drawId }).data), packet);
 });
+
+for (const amendment of ['reprice', 'remove'] as const) {
+  test(`estimate reacceptance refuses to ${amendment} an unbilled line with a release and preserves its kept paper`, () => {
+    const store = freshStore();
+    const jobs = jobStoreOf(store);
+    const jobId = 'job-synthetic-1';
+    const template = templates[0]!;
+    const lineId = 'exterior-doors';
+    const drawId = 'chosen-draft';
+    jobs.createJob(jobId, {
+      jobId, customerName: 'Synthetic Customer', customerPhone: '', siteLabel: '1 Synthetic Way', templateId: template.id,
+      draft: { ...setQuantity(deriveDraft(template, jobId), lineId, 3), taxRateBps: 0 }, documents: [],
+    });
+    const accepted = ok(call(store, 'estimate.accept', { requestId: 'accepted', estimateRevision: 1 }));
+    const paper = store.read(jobId)?.book.acceptedPackets?.[0]?.proposalPaper;
+    assert.ok(paper);
+    const files = paperStore(store.directory);
+    const originalPaper = files.read(paper.sha256);
+    const cents = accepted.book.lines.find((line) => line.lineId === lineId)!.approvedCents;
+    assert.ok(cents > 0);
+    const draft = ok(write(store, 'draws.create_draft', { drawId }));
+    ok(write(store, 'draws.finish_line', { drawId, lineId, confirmedCents: cents, confirmedRevision: draft.revision }));
+    // This zero-billing draft can be deleted. The release is now the only use of the line.
+    ok(write(store, 'draws.remove_draft', { drawId }));
+    const unlocked = ok(write(store, 'estimate.unlock', { reason: 'Synthetic scope amendment' }));
+    assert.deepEqual(unlocked.book.draws, []);
+    assert.equal(unlocked.book.lineFinishMovements?.[0]?.cents, cents);
+    const command = amendment === 'reprice' ? 'estimate.set_quantity' : 'estimate.remove_line';
+    const edited = ok(call(store, command, {
+      lineId, baseRevision: 1, requestId: 'amend', ...(amendment === 'reprice' ? { quantity: 4 } : {}),
+    }));
+    const before = store.read(jobId);
+    const refusal = failure(call(store, 'estimate.accept', { requestId: 'reaccept', estimateRevision: edited.revision }),
+      409, 'estimate_line_in_use');
+    assert.match(refusal.message, /Reopen .* before changing its accepted amount or tax/);
+    assert.deepEqual(refusal.details, { lineId });
+    assert.deepEqual(store.read(jobId), before);
+    assert.deepEqual(files.read(paper.sha256), originalPaper);
+  });
+}
 
 test('Cost-Plus job and row pricing are fixed when an estimate is reaccepted', () => {
   const store = freshStore();

@@ -1,5 +1,5 @@
 import type { DrawInvoiceFact } from './client.ts';
-import { applyDrawCommand, type DrawCommand } from './commands.ts';
+import { applyDrawCommand, isLineFinishCommand, type DrawCommand } from './commands.ts';
 import { DrawsError, errorMessage, formatMoney, formatRate, taxChoiceText, type DrawBook } from './model.ts';
 
 const offlineKinds = [
@@ -7,6 +7,7 @@ const offlineKinds = [
   'apply_percent_complete', 'add_contingency_row', 'remove_contingency_row', 'mark_line_done',
   'set_manual_cost', 'set_cost_override', 'set_markup',
   'bill_remainder', 'set_line_note',
+  'finish_line', 'reopen_line',
 ] as const;
 
 export type OfflineDrawCommand = Extract<DrawCommand, { type: typeof offlineKinds[number] }>;
@@ -46,6 +47,8 @@ const previewContext = { actor: { kind: 'person' } as const, now: '', chargeId: 
 export function shownBook(record: LocalDraws): DrawBook {
   let book = record.base.book;
   for (const { command } of record.queue) {
+    // A confirmed transfer changes displayed allocations only after the saved receipt arrives.
+    if (isLineFinishCommand(command)) continue;
     try {
       book = applyDrawCommand(book, command, previewContext);
     } catch (error) {
@@ -84,12 +87,17 @@ export function enqueue(record: LocalDraws, command: DrawCommand, newId: NewId =
   if (!worksOffline(command)) {
     return { ok: false, record, code: 'online_only', message: 'This action needs a connection and no unsent Draws edits.' };
   }
+  if (isLineFinishCommand(command) && !canRunOnline(record)) {
+    return { ok: false, record, code: 'draws_edits_unsent', message: 'Send or resolve the Draws edits on this device first.' };
+  }
   const last = record.queue.at(-1);
   const cell = cellKey(command);
   const replacesLast = cell !== null && last?.sentBaseRevision === null && cellKey(last.command) === cell;
   const queue = replacesLast ? record.queue.slice(0, -1) : record.queue;
   try {
-    applyDrawCommand(shownBook(record), command, previewContext);
+    applyDrawCommand(shownBook(record), command, {
+      ...previewContext, baseRevision: record.base.revision, lineTransferOwner: true,
+    });
     // Coalescing must leave the same edit valid on the book without the prior value.
     if (replacesLast) applyDrawCommand(shownBook({ ...record, queue }), command, previewContext);
   } catch (error) {

@@ -1,12 +1,12 @@
-import { contingencyCents, drawTotals, issuedDraws, issuedTaxCredits, lineCeilingCents, lineContractCents, priorBilledCents, recordedCostCents, type DrawHelperRow } from './engine.ts';
+import { contingencyCents, contingencyLedger, drawTotals, issuedDraws, issuedTaxCredits, lineCeilingCents, lineContractCents, priorBilledCents, recordedCostCents, type DrawHelperRow } from './engine.ts';
 import { legacyTaxCredits } from './line-tax.ts';
 import { checkedSum, type Draw, type DrawBook } from './model.ts';
 
 /** The contract and billed amounts cover the same work as the Schedule of Values. */
 export function drawJobSummary(book: DrawBook) {
   const lineAmounts = book.lines.map((line) => line.pricing === 'cost_plus'
-    ? lineContractCents(line, recordedCostCents(book, line.lineId), lineCeilingCents(book, line)) : line.approvedCents);
-  const contractCents = sumKnown([book.contingency.fundedCents ?? 0, ...lineAmounts]);
+    ? lineContractCents(line, recordedCostCents(book, line.lineId), lineCeilingCents(book, line)) : lineCeilingCents(book, line));
+  const contractCents = sumKnown([contingencyLedger(book).allocatedCents ?? 0, ...lineAmounts]);
   const billedCents = checkedSum([
     ...book.lines.map((line) => priorBilledCents(book, line.lineId)),
     ...issuedDraws(book).map((draw) => contingencyCents(book, draw)),
@@ -54,7 +54,7 @@ export function sheetContingencyCharges(draws: readonly Draw[]) {
 }
 
 export function wholeJobFigures(book: DrawBook, lines: readonly DrawHelperRow[]) {
-  const funded = book.contingency.fundedCents ?? 0;
+  const funded = contingencyLedger(book).allocatedCents ?? 0;
   const approvedCents = sumKnown([funded, ...lines.map((line) => line.approvedCents)]);
   const limits = lines.map((line) => lineLimitCell(line, book.pricing === 'cost_plus'));
   const contingencyTotal = checkedSum(book.draws.map((draw) => contingencyCents(book, draw)));

@@ -134,13 +134,26 @@ test('grouping changes the billable unit, with one frozen paper and cumulative i
   const first = finish('first', [1182, 2400, 792, 1117, 65]);
   assert.equal(first.paper.groups[0]?.lines[0]?.note, 'Synthetic note');
   write('draws.create_draft', 'next', { drawId: 'next' });
+  write('draws.set_line_amount', 'partial', { drawId: 'next', lineId, currentCents: 1_200 });
+  const draftTax = () => ok<{ data: { invoiceLines: unknown; totals: unknown } }>('draws.get_draw', { drawId: 'next' }).data;
+  const beforeFinish = draftTax();
+  const signed = getBook().contract?.signings;
+  assert.ok(signed?.length);
+  write('draws.finish_line', 'release', { drawId: 'next', lineId, confirmedRevision: revision, confirmedCents: 1_200 });
+  const afterFinish = draftTax();
+  assert.deepEqual(afterFinish.invoiceLines, beforeFinish.invoiceLines);
+  assert.deepEqual(afterFinish.totals, beforeFinish.totals);
+  assert.equal(getBook().lines[0]?.group?.taxableGrossCents, 2598);
+  write('draws.reopen_line', 'return', { drawId: 'next', lineId, confirmedRevision: revision, confirmedCents: 1_200 });
+  assert.deepEqual(getBook().contract?.signings, signed);
+  assert.deepEqual(ok<{ data: DrawPacketSnapshot }>('draws.reprint_packet', { drawId: 'first' }).data, first.paper);
   write('draws.bill_remainder', 'remainder', { drawId: 'next', lineId });
   const next = finish('next', [2400, 0, 1608, 2267, 133]);
   assert.equal(first.face.taxCents + next.face.taxCents, 198);
-  write('draws.mark_line_done', 'done', { lineId, done: true });
+  write('draws.create_draft', 'attribution', { drawId: 'attribution' });
+  write('draws.finish_line', 'done', { drawId: 'attribution', lineId, confirmedRevision: revision, confirmedCents: 0 });
   assert.equal(getBook().lines[0]?.done, true);
 
-  write('draws.create_draft', 'attribution', { drawId: 'attribution' });
   write('draws.add_change_order', 'order', { changeOrder: { changeOrderId: 'order', description: 'Synthetic order',
     amountCents: 50, taxable: false, attributedLineId: 'install' } });
   write('draws.add_contingency_row', 'charge', { drawId: 'attribution', row: { rowId: 'charge', description: 'Synthetic charge',
