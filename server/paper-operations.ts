@@ -206,13 +206,30 @@ export function finishInvoicePaper(billing: BillingStore, invoice: StoredInvoice
     if (!invoice.packetPaper) throw new OperationFailure('paper_file_damaged', 'The kept Draw packet PDF is missing.', { invoiceId });
     return bindDrawInvoicePacket(face, files.readPreview(invoice.packetPaper), false, issue.invoiceLayout ?? 1);
   }
+  /**
+   * Publish a committed record's verified stage. When Windows still holds it after the paper store's bounded retry, the
+   * record, its reference and the stage stay exactly as they are for the next read or listener start, and the answer
+   * is a path-free retryable refusal with the rename error kept as its cause. Any other error is thrown as it is.
+   */
+  function publish(record: 'issue' | 'void', reference: KeptDrawPaper) {
+    try {
+      files.publishInvoice(reference);
+    } catch (error) {
+      if (!isSharingError(error)) throw error;
+      const reason = (error as NodeJS.ErrnoException).code;
+      const message = record === 'issue'
+        ? 'The invoice is recorded. Its kept PDF could not be finished because another program is still using the file. Try reading the invoice again shortly.'
+        : 'The void is recorded. Its kept VOID PDF could not be finished because another program is still using the file. Try reading the invoice again shortly.';
+      throw Object.assign(new OperationFailure('paper_not_saved', message, { invoiceId, ...(reason ? { reason } : {}) }), { cause: error });
+    }
+    billing.markInvoicePaperPublished(invoiceId, record, reference.sha256);
+  }
   if ((!reference && issue.invoiceLayout) || issue.paperStaged) {
     if (!reference || !files.hasInvoicePaper(reference)) {
       const staged = stage(restoreIssuePaper, issuedAt, reference);
       reference ??= billing.attachInvoicePaper(invoiceId, staged);
     }
-    files.publishInvoice(reference);
-    billing.markInvoicePaperPublished(invoiceId, 'issue', reference.sha256);
+    publish('issue', reference);
   }
   const voided = invoice.void;
   if (reference && voided?.paper && voided.paperStaged) {
@@ -220,8 +237,7 @@ export function finishInvoicePaper(billing: BillingStore, invoice: StoredInvoice
       const original = files.readPreview(reference);
       stage(() => ({ ...original, mark: 'VOID' }), voided.voidedAt, voided.paper);
     }
-    files.publishInvoice(voided.paper);
-    billing.markInvoicePaperPublished(invoiceId, 'void', voided.paper.sha256);
+    publish('void', voided.paper);
   }
   return reference;
 }
