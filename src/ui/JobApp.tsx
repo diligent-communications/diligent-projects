@@ -10,7 +10,7 @@ import { broadcastStored, documentRemovalResult, fetchServerDocument, flushJob, 
 import { isDevicePageOrigin } from '../offline/device-edits';
 import { registerDeviceAdapter } from '../offline/device-edits-bridge';
 import { TypedRevertChoices } from './TypedRevertMessage';
-import { createJobDeviceActions, keepThisCopy as keepJobCopy, retrySync as retryJobSync, storedJobAdapter, typedText, useOther as useOtherJobCopy, type JobWorkspace as JobWorkspaceHandle } from '../offline/job-device-edits';
+import { createJobDeviceActions, keepThisCopy as keepJobCopy, retrySync as retryJobSync, storedJobAdapter, useOther as useOtherJobCopy, type JobWorkspace as JobWorkspaceHandle } from '../offline/job-device-edits';
 import { canPinPreview, detailsReady } from '../jobs/packet';
 import { recoveryPanel, shouldLoadBroadcast, snapshotDifferences, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
 import { EstimateHeaderFacts, EstimateScreen } from './EstimateScreen';
@@ -706,7 +706,7 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, initialRecord, writerI
   const deviceChoices = useMemo(() => createJobDeviceActions({
     workspace,
     screenOpen: () => screenOpenRef.current,
-    typed: () => typedText(pendingEditsRef.current),
+    pending: () => pendingEditsRef.current,
   }), [workspace]);
   const recordLoaded = record !== null;
   const devicePage = isDevicePageOrigin(window.location.origin) && typeof navigator !== 'undefined' && Boolean(navigator.locks);

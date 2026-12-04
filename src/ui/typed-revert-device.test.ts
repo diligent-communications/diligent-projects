@@ -6,10 +6,10 @@ import { Window } from 'happy-dom';
 import { act, createElement, useState } from 'react';
 import { createServer } from 'vite';
 import { deriveDraft, freezeTemplate, setManualCost, setQuantity, type EstimateDraft, type EstimateTemplate } from '../estimate/model.ts';
-import { noPendingEstimateEdits, pendingQuantityMessage, quantityFieldAfterTyping, type PendingEstimateEdits } from '../estimate/quantity-input.ts';
+import { noPendingEstimateEdits, pendingQuantityMessage, prunePendingEdits, quantityFieldAfterTyping, type PendingEstimateEdits } from '../estimate/quantity-input.ts';
 import type { LocalRecord } from '../jobs/revision.ts';
 import type { DeviceOutcome } from '../offline/device-edits.ts';
-import { createJobDeviceActions, typedText, type JobWorkspace, type TypedRevertChoice } from '../offline/job-device-edits.ts';
+import { createJobDeviceActions, type JobWorkspace, type TypedRevertChoice } from '../offline/job-device-edits.ts';
 
 const template = freezeTemplate(JSON.parse(readFileSync(new URL('../estimate/template.json', import.meta.url), 'utf8')) as EstimateTemplate);
 
@@ -56,10 +56,11 @@ async function screen(t: TestContext, draft: EstimateDraft, pending: PendingEsti
   let held = pending;
   let edits = 0;
   // With `device`, the paired desktop page's own adapter takes the links, reading typed text as the Job page commits it.
+  const job = syncedWorkspace(draft);
   const device = options.device ? createJobDeviceActions({
-    workspace: syncedWorkspace(draft),
+    workspace: job.workspace,
     screenOpen: () => true,
-    typed: () => typedText(held),
+    pending: () => held,
     lock: async (_subject, run) => run(),
   }) : null;
   // Each answer a mounted link gives the adapter, in order, so a test can tell when the action has asked the screen.
@@ -84,13 +85,17 @@ async function screen(t: TestContext, draft: EstimateDraft, pending: PendingEsti
   const pane = document.createElement('div');
   document.body.append(pane);
   let setPending: (recipe: (current: PendingEstimateEdits) => PendingEstimateEdits) => void = () => {};
+  let setScreen: (open: boolean) => void = () => {};
+  // As on the Job page, the pending text outlives the Estimate screen.
   function Harness() {
     const [shown, setShown] = useState(pending);
+    const [screenOpen, setScreenOpen] = useState(true);
     held = shown;
     setPending = setShown;
+    setScreen = setScreenOpen;
     return createElement(HelperSlotContext.Provider, { value: { node: pane as unknown as HTMLElement, setOpen: () => {}, visible: true } },
       createElement(TypedRevertChoices.Provider, { value: options.paired === false ? null : register },
-        createElement(EstimateScreen, {
+        screenOpen && createElement(EstimateScreen, {
           draft, pending: shown, onPendingChange: setShown, documents: [], amountLocked: options.amountLocked,
           // As the Job page does, the screen's change runs now against the draft; a refused one throws and changes nothing.
           onChange: (recipe: (current: EstimateDraft) => EstimateDraft) => { recipe(draft); edits += 1; },
@@ -117,6 +122,10 @@ async function screen(t: TestContext, draft: EstimateDraft, pending: PendingEsti
     answers,
     /** Queue a change to the Job page's pending text, as the screen's own handlers make it, without rendering it yet. */
     queuePending: (recipe: (current: PendingEstimateEdits) => PendingEstimateEdits) => setPending(recipe),
+    /** Leave the Estimate screen, as Back or another screen does, without rendering it yet. */
+    leaveScreen: () => setScreen(false),
+    /** The Job page's copy of the job, and a change to it made while the page reads its stored copy. */
+    job,
     /** Focus a cell as a person does, which opens its line in the Helper pane. */
     focus: (label: string) => {
       const input = [container, pane, ...slots].map((root) => root.querySelectorAll(`input[aria-label="${label}"]`)[0]).find(Boolean) as unknown as HTMLInputElement;
@@ -148,15 +157,31 @@ async function screen(t: TestContext, draft: EstimateDraft, pending: PendingEsti
 }
 
 /** The Job page's copy of a job saved at revision 4, as a paired tab holds it. */
-function syncedWorkspace(draft: EstimateDraft): JobWorkspace {
-  const record: LocalRecord = {
+function syncedWorkspace(draft: EstimateDraft) {
+  let record: LocalRecord = {
     snapshot: { jobId: draft.jobId, customerName: 'Synthetic customer', customerPhone: '', siteLabel: 'Synthetic site', templateId: draft.templateId, draft, documents: [] },
     baseRevision: 4, pending: null, conflict: null, tabNotice: null, saveState: 'synced', documentSync: {}, documentLocal: {},
     pinnedPreview: null, localRevision: 4, stored: true, browserSaveError: false, writerId: 'tab-a',
   };
-  return {
+  let duringLoad: (() => void) | undefined;
+  const workspace: JobWorkspace = {
     jobId: draft.jobId, writerId: 'tab-a', get: () => record, set: () => {}, update: () => {}, commit: async (next) => next,
-    load: async () => record, broadcast: () => {}, checking: () => false, setChecking: () => {}, setError: () => {},
+    load: async () => {
+      // The stored copy is read first; the change lands before the page finishes this read.
+      const stored = record;
+      const change = duringLoad;
+      duringLoad = undefined;
+      change?.();
+      return stored;
+    },
+    broadcast: () => {}, checking: () => false, setChecking: () => {}, setError: () => {},
+  };
+  return {
+    workspace,
+    /** Run `change` once the page has read its stored copy, before it finishes that read. */
+    duringLoad: (change: () => void) => { duringLoad = change; },
+    /** Another tab's or the API's newer draft reaches the Job page. */
+    receiveDraft: (next: EstimateDraft) => { record = { ...record, snapshot: { ...record.snapshot, draft: next } }; },
   };
 }
 
@@ -235,7 +260,8 @@ test('an unpaired page still shows the person the Revert link, with no agent cho
 const changed = { status: 'refused', cause: { code: 'device_state_changed' } };
 
 /** The advertised Revert for one cell, run as the bridge runs a claimed command, with the screen's other updates queued first. */
-async function runRevert(page: Awaited<ReturnType<typeof screen>>, field: string, lineId: string, queue: () => void) {
+async function runRevert(page: Awaited<ReturnType<typeof screen>>, field: string, lineId: string, queue: () => void,
+  options: { afterAnswer?: () => void; holdRender?: boolean } = {}) {
   const adapter = page.adapter!;
   const scan = (await adapter.scan())!;
   const { reverts } = scan.value as { reverts: { action: string; field: string; lineId: string }[] };
@@ -251,6 +277,10 @@ async function runRevert(page: Awaited<ReturnType<typeof screen>>, field: string
     running = adapter.run({ requestId: 'synthetic-revert-1', subject: scan.subject, version: scan.version, action: offer.action, token: 'synthetic', expiresAt: Date.now() + 60_000 },
       () => { applied += 1; }, () => true);
     await Promise.race([asked, running]);
+    // Anything a person or the page does after the link answered and before React renders its drop.
+    options.afterAnswer?.();
+    // With nothing rendered before the action's wait ends.
+    if (options.holdRender) await running;
   });
   const outcome = await running;
   await page.settle();
@@ -343,5 +373,120 @@ test('a Reconnect refusal clicked before the production Revert decides is commit
   assert.equal(applied, 0);
   assert.deepEqual(page.pending().manualCostFields, pending.manualCostFields, 'the typed text stays');
   assert.match(page.text(), /The calculated cost is outside the range this estimate can store/, 'the newer message stays');
+  assert.equal(page.edits(), 0);
+});
+
+const notConfirmed = { status: 'outcome_unknown', appliedOnDevice: false };
+
+test('a Revert whose drop has not rendered when its wait ends is unknown, claims no application, and never posts the applied checkpoint', async (t) => {
+  const { draft, pending } = fixture();
+  const page = await screen(t, draft, pending, { device: true });
+  await page.openAll();
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { outcome, applied, answers } = await runRevert(page, 'quantity', 'materials', () => {}, {
+    afterAnswer: () => t.mock.timers.tick(2_001), holdRender: true,
+  });
+  assert.deepEqual(answers, [true]);
+  assert.deepEqual(outcome, notConfirmed);
+  assert.equal(applied, 0, 'the applied checkpoint is not posted');
+  // The queued drop may still render later, and then it drops only that cell.
+  assert.deepEqual(page.pending().quantityFields, {});
+  assert.deepEqual(page.pending().manualCostFields, pending.manualCostFields);
+  assert.equal(page.edits(), 0);
+});
+
+test('a newer draft that prunes the cell while the page reads its stored copy is not reported as this Revert', async (t) => {
+  const { draft, pending } = fixture();
+  const page = await screen(t, draft, pending, { device: true });
+  await page.openAll();
+  // Another tab saves a new Materials quantity. The Job page takes its draft and prunes text typed against the old one.
+  const newer = setQuantity(draft, 'materials', 12_000);
+  const { outcome, applied, answers } = await runRevert(page, 'quantity', 'materials', () => page.job.duringLoad(() => {
+    page.job.receiveDraft(newer);
+    page.queuePending((current) => prunePendingEdits(current, template, newer));
+  }));
+  assert.deepEqual(answers, [true], 'the link still showed the text that was read');
+  assert.deepEqual(outcome, notConfirmed);
+  assert.equal(applied, 0);
+  assert.deepEqual(page.pending().quantityFields, {});
+  assert.deepEqual(page.pending().manualCostFields, pending.manualCostFields);
+});
+
+test('a Manual cost retyped to its applied value after the link answered is the person\'s text, not this Revert', async (t) => {
+  const { draft, pending } = fixture();
+  const page = await screen(t, draft, pending, { device: true });
+  await page.openAll();
+  await act(async () => page.focus('Carpet quantity'));
+  await page.settle();
+  const { outcome, applied, answers } = await runRevert(page, 'manual_cost', 'carpet', () => {}, {
+    afterAnswer: () => typeInto(page.window, page.input('Carpet manual cost'), '275.00'),
+  });
+  assert.deepEqual(answers, [true]);
+  assert.deepEqual(refusedChanged(outcome), changed);
+  assert.equal(applied, 0);
+  assert.deepEqual(page.pending().manualCostFields.carpet, { text: '275.00', baseline: 27_500 }, 'the person\'s text stays');
+  assert.equal(page.pending().quantityFields.materials?.text, '12x');
+  assert.equal(page.edits(), 0);
+});
+
+test('a person\'s own Revert click after the link answered leaves this Revert\'s drop first in React\'s order, so it is reported once', async (t) => {
+  const { draft, pending } = fixture();
+  const page = await screen(t, draft, pending, { device: true });
+  await page.openAll();
+  const { outcome, applied, answers } = await runRevert(page, 'quantity', 'materials', () => {}, {
+    afterAnswer: () => page.click('Revert'),
+  });
+  assert.deepEqual(answers, [true]);
+  assert.deepEqual(outcome, { status: 'applied_on_device' });
+  assert.equal(applied, 1);
+  assert.deepEqual(page.pending().quantityFields, {});
+  assert.deepEqual(page.pending().manualCostFields, pending.manualCostFields);
+  assert.equal(page.edits(), 0);
+});
+
+test('a later keystroke in the same cell after the link answered keeps the person\'s text, and the action does not report applied', async (t) => {
+  const { draft, pending } = fixture();
+  const page = await screen(t, draft, pending, { device: true });
+  await page.openAll();
+  const { outcome, applied, answers } = await runRevert(page, 'quantity', 'materials', () => {}, {
+    afterAnswer: () => typeInto(page.window, page.input('Materials quantity'), '12xy'),
+  });
+  assert.deepEqual(answers, [true]);
+  assert.deepEqual(refusedChanged(outcome), changed);
+  assert.equal(applied, 0);
+  assert.equal(page.pending().quantityFields.materials?.text, '12xy');
+  assert.deepEqual(page.pending().manualCostFields, pending.manualCostFields);
+});
+
+test('typing in another cell after the link answered keeps that text, and this Revert still drops its own cell', async (t) => {
+  const { draft, pending } = fixture();
+  const page = await screen(t, draft, pending, { device: true });
+  await page.openAll();
+  await act(async () => page.focus('Carpet quantity'));
+  await page.settle();
+  const { outcome, applied, answers } = await runRevert(page, 'quantity', 'materials', () => {}, {
+    afterAnswer: () => typeInto(page.window, page.input('Carpet manual cost'), '300.00'),
+  });
+  assert.deepEqual(answers, [true]);
+  assert.deepEqual(outcome, { status: 'applied_on_device' });
+  assert.equal(applied, 1);
+  assert.deepEqual(page.pending().quantityFields, {});
+  assert.deepEqual(page.pending().manualCostFields.carpet, { text: '300.00', baseline: 27_500 });
+  assert.equal(page.edits(), 0);
+});
+
+test('leaving the Estimate screen after the link answered still drops only that cell on the Job page, and reports it once', async (t) => {
+  const { draft, pending } = fixture();
+  const page = await screen(t, draft, pending, { device: true });
+  await page.openAll();
+  const { outcome, applied, answers } = await runRevert(page, 'quantity', 'materials', () => {}, {
+    afterAnswer: () => page.leaveScreen(),
+  });
+  assert.deepEqual(answers, [true]);
+  assert.deepEqual(outcome, { status: 'applied_on_device' });
+  assert.equal(applied, 1);
+  assert.deepEqual(page.pending().quantityFields, {});
+  assert.deepEqual(page.pending().manualCostFields, pending.manualCostFields, 'the other typed text stays on the Job page');
+  assert.equal(page.reverts().length, 0, 'the screen and its links are gone');
   assert.equal(page.edits(), 0);
 });

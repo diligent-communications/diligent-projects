@@ -232,6 +232,8 @@ const unavailable = () => deviceRefusal('action_unavailable', 'This choice is no
 const notLive = () => deviceRefusal('device_not_live', 'The job is no longer open on this tab.');
 const appliedOnDevice = { status: 'applied_on_device' } as const;
 const unknownAfterApply = { status: 'outcome_unknown', appliedOnDevice: true } as const;
+/** A queued change the page has not been seen to make: it may still run, so nothing is claimed. */
+const unknownNotConfirmed = { status: 'outcome_unknown', appliedOnDevice: false } as const;
 /** How long a typed Revert waits for the page to render its queued drop before its outcome is unknown. */
 const revertSettleMs = 2000;
 
@@ -260,7 +262,8 @@ export function createJobDeviceActions(options: {
   workspace: JobWorkspace;
   /** True while this tab shows the job's Job, Estimate or Preview screen, where the choices are offered. */
   screenOpen: () => boolean;
-  typed: () => ReturnType<typeof typedText>;
+  /** The Job page's typed text as it last rendered. */
+  pending: () => PendingEstimateEdits;
   flush?: typeof flushJob;
   lock?: typeof withDeviceSubjectLock;
 }) {
@@ -310,27 +313,32 @@ export function createJobDeviceActions(options: {
       durable,
       storedCopy: stored && { localRevision: stored.localRevision, baseRevision: stored.baseRevision, saveState: stored.saveState, writer: stored.writerId ?? null },
       notStored: stored && !sameJobSnapshot(stored.snapshot, record.snapshot) ? snapshotDifferences(record.snapshot, stored.snapshot) : [],
-      typedText: options.typed(),
+      typedText: typedText(options.pending()),
       reverts: reverts.map(({ action, target }) => ({ action, ...target })),
     };
     const input = canonicalJson({ value, actions });
     return { record, actions, value, input, version: await versionOf(input) };
   }
 
-  /** The cell's typed text as the Job page last rendered it, or undefined once the cell holds none. */
+  /** The cell's typed text as the Job page last rendered it, even text equal to the applied value; undefined once it holds none. */
   function renderedText({ field, lineId }: TypedRevertTarget) {
-    return options.typed().find((item) => item.field === field && 'lineId' in item && item.lineId === lineId)?.text;
+    const pending = options.pending();
+    return (field === 'quantity' ? pending.quantityFields[lineId] : pending.manualCostFields[lineId])?.text;
   }
 
   /**
    * Revert one cell's typed text exactly as the screen's link does, for the cell, text and applied value that were
    * read. The link must still be mounted with the same target now, after every awaited read.
    *
-   * The link only queues the screen's guarded drop, and a newer value queued before it renders first. So the outcome
-   * is the text the page renders once the drop has been decided: none left means this text was discarded; other text
-   * means a newer value came first and nothing was discarded.
+   * The link only queues the screen's guarded drop, and React applies queued updates in the order they were made. So
+   * the outcome is the cell the page renders once the drop has been decided:
+   * - other text: a newer value came first, or a person typed after it, so the person's text stands;
+   * - no text, on the draft that was read: only this drop removes it there, since a person's own Revert or Enter made
+   *   after the link answered is ordered after it, and applying a value changes the draft;
+   * - no text on a changed draft: the page may have pruned or applied it, so this drop is not claimed;
+   * - the drop not rendered within the wait: it may still run, so nothing is claimed.
    */
-  async function revertTyped(action: string, observed: TypedRevertTarget, applied: () => void): Promise<DeviceOutcome> {
+  async function revertTyped(action: string, observed: TypedRevertTarget, draft: LocalRecord['snapshot']['draft'], applied: () => void): Promise<DeviceOutcome> {
     const current = typedReverts().find((item) => item.action === action);
     if (!current || canonicalJson(current.target) !== canonicalJson(observed)) return changed();
     if (!current.choice.revert(observed.text)) return changed();
@@ -339,11 +347,12 @@ export function createJobDeviceActions(options: {
     // While the cell still shows the observed text the guarded drop has not rendered: it drops that exact text.
     while (text === observed.text) {
       // The drop is still queued and may yet run.
-      if (Date.now() > deadline) return unknownAfterApply;
+      if (Date.now() > deadline) return unknownNotConfirmed;
       await new Promise((resolve) => setTimeout(resolve, 0));
       text = renderedText(observed);
     }
     if (text !== undefined) return changed();
+    if (workspace.get()?.snapshot.draft !== draft) return unknownNotConfirmed;
     applied();
     return appliedOnDevice;
   }
@@ -404,7 +413,7 @@ export function createJobDeviceActions(options: {
         const typed = observed.value.reverts.find(({ action }) => action === offer.action);
         if (typed) {
           const { action, ...target } = typed;
-          return revertTyped(action, target, applied);
+          return revertTyped(action, target, observed.record.snapshot.draft, applied);
         }
         return choose(offer.action as JobChoice, applied);
       });

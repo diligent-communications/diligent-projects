@@ -188,6 +188,8 @@ async function fixture(t: TestContext) {
     // The Estimate screen's typed text per job, and the Revert links it shows for that text, as EstimateScreen mounts them.
     const pending = new Map<string, PendingEstimateEdits>();
     const links = new Map<string, () => void>();
+    // While set, a link answers for its text but its drop waits here, as a queued React update waits for its render.
+    let queuedDrops: Array<() => void> | null = null;
     const typedOf = (jobId: string) => pending.get(jobId) ?? noPendingEstimateEdits;
     function drop(jobId: string, field: TypedRevertTarget['field'], lineId: string) {
       const current = typedOf(jobId);
@@ -213,7 +215,7 @@ async function fixture(t: TestContext) {
         records.set(jobId, { ...loaded, writerId });
         const space = workspace(jobId);
         spaces.set(jobId, space);
-        const actions = createJobDeviceActions({ workspace: space, screenOpen: () => screenOpen, typed: () => typedText(typedOf(jobId)), lock });
+        const actions = createJobDeviceActions({ workspace: space, screenOpen: () => screenOpen, pending: () => typedOf(jobId), lock });
         choices.set(jobId, actions);
         adapters.set(actions.adapter.subject, actions.adapter);
         return space;
@@ -237,12 +239,22 @@ async function fixture(t: TestContext) {
           field, lineId, text, applied, message,
           revert: (expected) => {
             if (textOf(jobId, field, lineId) !== expected) return false;
-            drop(jobId, field, lineId);
+            const run = () => { if (textOf(jobId, field, lineId) === expected) drop(jobId, field, lineId); };
+            if (queuedDrops) queuedDrops.push(run);
+            else run();
             return true;
           },
         }));
       },
       typed: (jobId: string) => typedText(typedOf(jobId)),
+      /** Hold each answered link's drop unrendered until `renderDrops`, as a page that has not rendered yet. */
+      holdDrops() { queuedDrops = []; },
+      heldDrops: () => queuedDrops?.length ?? 0,
+      renderDrops() {
+        const held = queuedDrops ?? [];
+        queuedDrops = null;
+        for (const run of held) run();
+      },
       /** The Estimate screen unmounts its Revert links, as when the tab leaves the Estimate screen. */
       hideLinks() {
         for (const unregister of links.values()) unregister();
@@ -717,4 +729,66 @@ test('Revert drops exactly one typed Quantity or Manual cost value through the C
   assert.equal(fx.revision(jobId), savedRevision);
   assert.deepEqual(ok<{ revision: number; snapshot: JobSnapshot }>(await fx.mcp('job.read', { jobId })), savedJob);
   assert.deepEqual(a.record(jobId), tabRecord);
+});
+
+test('a Revert whose drop has not rendered within its wait is unknown and never claims application, through the CLI, MCP and a closed tab', async (t) => {
+  const fx = await fixture(t);
+  const a = fx.tab('a');
+  const jobId = 'synthetic-revert-unrendered';
+  fx.seed('job.create', { jobId, ...details });
+  fx.seed('estimate.start', { jobId, baseRevision: 1, requestId: 'unrendered-start' });
+  const savedJob = ok<{ revision: number; snapshot: JobSnapshot }>(await fx.cli('job.read', { jobId }));
+  await a.open(jobId);
+  const quantity = (lineId: string, text: string) =>
+    ({ field: 'quantity', lineId, text, applied: '10', message: pendingQuantityMessage(10_000) }) as const;
+  a.type(jobId, quantity('materials', '12x'));
+  a.type(jobId, quantity('exterior-doors', '3 doors'));
+  const tabRecord = structuredClone(a.record(jobId));
+  await a.settle();
+  /** Wait, in real time, until the page has claimed the act and its link has answered. */
+  const answered = async () => {
+    for (let tries = 0; a.heldDrops() === 0; tries += 1) {
+      assert.ok(tries < 2_000, 'the page claimed the act and the link answered');
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+  };
+
+  // The link answers, but the page renders nothing before the wait ends.
+  a.holdDrops();
+  const shown = await fx.read(fx.mcp, a.subject(jobId));
+  const input = fx.request(shown, shown.value.reverts!.find(({ lineId }) => lineId === 'materials')!.action);
+  const accepted = ok(await fx.cli('device_edits.act', input));
+  const settling = a.settle();
+  await answered();
+  t.mock.timers.tick(2_001);
+  await settling;
+  const unknown = ['outcome_unknown', false];
+  const outcome = (receipt: Receipt) => [receipt.status, receipt.appliedOnDevice];
+  assert.deepEqual(outcome(await fx.result(fx.cli, input.requestId)), unknown);
+  assert.deepEqual(outcome(await fx.result(fx.mcp, input.requestId)), unknown);
+
+  // The same request again is the same receipt and never runs again. The page's later render still drops only that
+  // cell; the receipt does not change to claim it.
+  assert.deepEqual(ok(await fx.mcp('device_edits.act', input)), accepted);
+  await a.settle();
+  assert.equal(a.heldDrops(), 1);
+  a.renderDrops();
+  assert.deepEqual(a.typed(jobId).map((entry) => 'lineId' in entry && entry.lineId), ['exterior-doors']);
+  assert.deepEqual(outcome(await fx.result(fx.cli, input.requestId)), unknown);
+  await a.settle();
+
+  // The tab closes while its drop waits: the receipt is unknown and does not claim application either.
+  a.holdDrops();
+  const before = await fx.read(fx.cli, a.subject(jobId));
+  const closing = fx.request(before, 'revert_quantity_1');
+  ok(await fx.mcp('device_edits.act', closing));
+  const closingSettle = a.settle();
+  await answered();
+  const closed = a.page.close();
+  t.mock.timers.tick(2_001);
+  await Promise.all([closingSettle, closed]);
+  assert.deepEqual(outcome(await fx.result(fx.mcp, closing.requestId)), unknown);
+
+  assert.deepEqual(a.record(jobId), tabRecord, 'the tab copy and its revisions are untouched');
+  assert.deepEqual(ok<{ revision: number; snapshot: JobSnapshot }>(await fx.cli('job.read', { jobId })), savedJob);
 });
