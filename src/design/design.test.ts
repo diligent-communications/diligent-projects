@@ -147,7 +147,7 @@ test("the page's rules: _headers is as written, the preview server sends it, and
   const headers = read('public/_headers', repo).replaceAll('\r\n', '\n');
   assert.equal(headers, [
     '/*',
-    "  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    "  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
     '  X-Content-Type-Options: nosniff',
     '  Referrer-Policy: no-referrer',
     '  Cache-Control: no-cache',
@@ -177,8 +177,44 @@ test("the page's rules: _headers is as written, the preview server sends it, and
 
 test('the service worker caches the grid and theme files, under a new cache name', () => {
   const worker = read('public/sw.js', repo);
-  assert.match(worker, /const CACHE = 'estimate-shell-v7';/);
+  assert.match(worker, /const CACHE = 'estimate-shell-v8';/);
   assert.match(worker, /path\.startsWith\('\/assets\/'\) \|\| path\.startsWith\('\/grid\/'\) \|\| path\.startsWith\('\/theme\/'\)/);
+});
+
+test('the page links its web app manifest, and the service worker keeps the manifest and every icon it names', async () => {
+  const page = read('index.html', repo);
+  assert.match(page, /<link rel="manifest" href="\/manifest\.webmanifest" \/>/);
+  assert.match(page, /<link rel="icon" href="\/icons\/projects\.svg" type="image\/svg\+xml" \/>/);
+  const manifest = JSON.parse(read('public/manifest.webmanifest', repo));
+  assert.equal(manifest.id, '/', 'a stable identity on its origin');
+  assert.equal(manifest.start_url, '/');
+  assert.equal(manifest.scope, '/', 'every hash route is in scope');
+  assert.equal(manifest.display, 'standalone');
+  assert.equal(manifest.name, 'Diligent Projects');
+  assert.equal(manifest.short_name, 'Projects');
+  const worker = read('public/sw.js', repo);
+  const kept = JSON.parse(/const APP_FILES = (\[[^\]]*\]);/.exec(worker)![1]!.replaceAll("'", '"'));
+  assert.deepEqual([...kept].sort(), ['/manifest.webmanifest', ...manifest.icons.map((icon: { src: string }) => icon.src)].sort());
+  assert.match(worker, /new Set\(\['\/', '\/sw\.js', \.\.\.APP_FILES\]\)/);
+
+  // Each icon is the shell's home mark drawn again from checks/app-icons.ts, at the size the manifest gives it.
+  const { inflateSync } = await import('node:zlib');
+  const { iconPixels, iconSvg, pngSizes } = await import('../../checks/app-icons.ts');
+  assert.equal(read('public/icons/projects.svg', repo), iconSvg());
+  for (const size of pngSizes) {
+    const icon = manifest.icons.find((item: { src: string }) => item.src === `/icons/projects-${size}.png`);
+    assert.deepEqual(icon, { src: `/icons/projects-${size}.png`, sizes: `${size}x${size}`, type: 'image/png', purpose: 'any' });
+    const png = readFileSync(new URL(`public/icons/projects-${size}.png`, repo));
+    assert.equal(png.readUInt32BE(16), size);
+    assert.equal(png.readUInt32BE(20), size);
+    assert.equal(png.subarray(12, 16).toString('latin1'), 'IHDR');
+    const idat = png.subarray(41, 41 + png.readUInt32BE(33));
+    assert.equal(png.subarray(37, 41).toString('latin1'), 'IDAT');
+    const rows = inflateSync(idat);
+    const pixels = Buffer.alloc(size * size * 4);
+    for (let row = 0; row < size; row++) rows.copy(pixels, row * size * 4, row * (size * 4 + 1) + 1, (row + 1) * (size * 4 + 1));
+    assert.ok(pixels.equals(Buffer.from(iconPixels(size))), `projects-${size}.png is the drawn mark`);
+  }
 });
 
 test('paper text is dark on a white page in both themes: the fence sets the text and page colour itself', () => {
