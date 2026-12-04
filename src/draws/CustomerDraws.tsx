@@ -30,6 +30,7 @@ export function CustomerDraws({ book, revision, owner, blocked, busy, apply, vis
   const [submittedId, setSubmittedId] = useState<string | null>(queuedPurchase?.customerDrawId ?? null);
   const [error, setError] = useState<string | null>(null);
   const selector = useRef<HTMLSelectElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
   const focusBack = useRef<HTMLElement | null>(null);
   const entries = book.customerDraws ?? [];
   const sources = customerDrawSources(book);
@@ -46,12 +47,13 @@ export function CustomerDraws({ book, revision, owner, blocked, busy, apply, vis
 
   const dialogOpen = editing || review !== null;
   useEffect(() => {
-    if (dialogOpen || focusBack.current === null) return;
+    if (dialogOpen || blocked || busy || focusBack.current === null) return;
     const previous = focusBack.current;
     focusBack.current = null;
+    if (document.activeElement !== document.body && document.activeElement !== previous) return;
     if (previous.isConnected && !previous.matches(':disabled')) previous.focus();
-    else selector.current?.focus();
-  }, [dialogOpen]);
+    else (selector.current ?? heading.current)?.focus();
+  }, [blocked, busy, dialogOpen]);
 
   if (!visible || (!customerDrawsActive(book) && entries.length === 0)) return null;
 
@@ -107,7 +109,7 @@ export function CustomerDraws({ book, revision, owner, blocked, busy, apply, vis
 
   return <section className="customer-draws no-print" aria-label="Customer draws">
     <div className="customer-draws-toolbar">
-      <h2>Customer draws</h2>
+      <h2 ref={heading} tabIndex={-1}>Customer draws</h2>
       <span>Used <strong>{formatMoney(customerDrawUsage(book))}</strong></span>
       {owner && sources.length > 0 && <select ref={selector} className="button" aria-label="Add customer draw from"
         value="" disabled={busy || Boolean(blocked)} title={blocked} onChange={(event) => {
