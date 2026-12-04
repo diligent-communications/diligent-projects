@@ -207,22 +207,33 @@ export function finishInvoicePaper(billing: BillingStore, invoice: StoredInvoice
     return bindDrawInvoicePacket(face, files.readPreview(invoice.packetPaper), false, issue.invoiceLayout ?? 1);
   }
   /**
-   * Publish a committed record's verified stage. When Windows still holds it after the paper store's bounded retry, the
-   * record, its reference and the stage stay exactly as they are for the next read or listener start, and the answer
-   * is a path-free retryable refusal with the rename error kept as its cause. Any other error is thrown as it is.
+   * Publish a committed record's verified stage, then record it as finished. When Windows still holds the stage after
+   * the paper store's bounded retry, or holds billing.json through the Billing store's bounded retry while recording it
+   * (the store marks that error `billingSaveHeld`), the record, its reference and the ledger stay exactly as they are
+   * for the next read or listener start, and the answer is a path-free retryable refusal with the rename error kept as
+   * its cause. A PDF already published stays published. Any other error is thrown as it is.
    */
   function publish(record: 'issue' | 'void', reference: KeptDrawPaper) {
+    const held = (error: unknown, message: string) => {
+      const reason = (error as NodeJS.ErrnoException).code;
+      return Object.assign(new OperationFailure('paper_not_saved', message, { invoiceId, ...(reason ? { reason } : {}) }), { cause: error });
+    };
     try {
       files.publishInvoice(reference);
     } catch (error) {
       if (!isSharingError(error)) throw error;
-      const reason = (error as NodeJS.ErrnoException).code;
-      const message = record === 'issue'
+      throw held(error, record === 'issue'
         ? 'The invoice is recorded. Its kept PDF could not be finished because another program is still using the file. Try reading the invoice again shortly.'
-        : 'The void is recorded. Its kept VOID PDF could not be finished because another program is still using the file. Try reading the invoice again shortly.';
-      throw Object.assign(new OperationFailure('paper_not_saved', message, { invoiceId, ...(reason ? { reason } : {}) }), { cause: error });
+        : 'The void is recorded. Its kept VOID PDF could not be finished because another program is still using the file. Try reading the invoice again shortly.');
     }
-    billing.markInvoicePaperPublished(invoiceId, record, reference.sha256);
+    try {
+      billing.markInvoicePaperPublished(invoiceId, record, reference.sha256);
+    } catch (error) {
+      if ((error as { billingSaveHeld?: unknown } | null)?.billingSaveHeld !== true) throw error;
+      throw held(error, record === 'issue'
+        ? 'The invoice is recorded and its kept PDF is saved. Its finished status could not be recorded because another program is still using the Billing file. Try reading the invoice again shortly.'
+        : 'The void is recorded and its kept VOID PDF is saved. Its finished status could not be recorded because another program is still using the Billing file. Try reading the invoice again shortly.');
+    }
   }
   if ((!reference && issue.invoiceLayout) || issue.paperStaged) {
     if (!reference || !files.hasInvoicePaper(reference)) {
