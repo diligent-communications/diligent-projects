@@ -1,0 +1,544 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { createJobStore } from '../server/job-store.ts';
+import { handleApi } from '../server/local-api.ts';
+import { type OperationAnswer, runOperation } from '../server/operations.ts';
+import { setQuantity } from '../src/estimate/model.ts';
+import { createMemoryStore } from '../src/jobs/memory-store.ts';
+import { recordAfterTabBroadcast } from '../src/jobs/reconcile.ts';
+import { withLocalSnapshot, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
+import { flushJob, loadApiJob, persistRecord, resetSyncForTests, sha256Bytes, useJobStorage } from '../src/jobs/sync.ts';
+import { createDeviceBridgeClient, type DeviceAdapter } from '../src/offline/device-edits-bridge.ts';
+import { createJobDeviceActions, storedJobAdapter, type JobWorkspace } from '../src/offline/job-device-edits.ts';
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+const actor = { kind: 'agent', label: 'Synthetic Job agent' } as const;
+const fakeTime = Date.parse('2026-12-03T12:00:00Z');
+
+type Call = (operation: string, input?: Record<string, unknown>) => Promise<OperationAnswer>;
+type Mirror = {
+  subject: string;
+  version: string;
+  availability: 'fresh' | 'last_seen' | 'unknown';
+  actions: Array<{ action: string; label: string; token: string }>;
+  value: {
+    source: 'live' | 'stored';
+    tab?: string;
+    jobId: string;
+    saveState: string;
+    status: string;
+    baseRevision: number | null;
+    durable?: boolean;
+    storedCopy?: { localRevision: number; baseRevision: number | null } | null;
+    createAttempts: number;
+    syncError: string | null;
+    refusal: { code: string; message: string } | null;
+    device: JobSnapshot;
+    documents: Array<{ id: string; sha256: string; upload: string; bytesHere: boolean }>;
+    comparison: { kind: 'tab' | 'api'; revision: number | null; other: JobSnapshot; differences: string[] } | null;
+    typedText?: unknown[];
+  };
+};
+type Receipt = { status: string; revision?: number; appliedOnDevice?: boolean; cause?: { code: string; message: string } };
+
+function ok<T = Record<string, unknown>>(answer: OperationAnswer) {
+  if (!answer.ok) assert.fail(`${answer.operation} refused: ${answer.error.code} ${answer.error.message}`);
+  return answer.result as T;
+}
+
+function refused(answer: OperationAnswer, code: string) {
+  if (answer.ok) assert.fail(`${answer.operation} unexpectedly succeeded`);
+  assert.equal(answer.error.code, code, answer.error.message);
+  return answer.error.message;
+}
+
+async function fixture(t: TestContext) {
+  t.mock.timers.enable({ apis: ['Date'], now: fakeTime });
+  const directory = mkdtempSync(join(tmpdir(), 'projects-job-device-'));
+  const jobs = createJobStore(directory);
+  const server = createServer((req, res) => {
+    void handleApi(jobs, req, res).catch((error) => {
+      res.writeHead(500, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: String(error) }));
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const api = `http://127.0.0.1:${address.port}`;
+
+  // The page's job sync uses relative URLs. It reaches this API, and the test can cut it or lose one answer.
+  const realFetch = globalThis.fetch;
+  let cut = false;
+  let loseCreateAnswer = false;
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    if (typeof url !== 'string' || !url.startsWith('/')) return realFetch(url, init);
+    if (cut) throw new TypeError('fetch failed');
+    const response = await realFetch(`${api}${url}`, init);
+    if (loseCreateAnswer && init?.method === 'POST' && url === '/api/jobs') {
+      loseCreateAnswer = false;
+      throw new TypeError('The create answer was lost');
+    }
+    return response;
+  }) as typeof fetch;
+  const memory = createMemoryStore();
+  resetSyncForTests();
+  useJobStorage(memory.store);
+
+  const mcpClient = new Client({ name: 'synthetic-job-device-agent', version: '0.0.0' });
+  t.after(async () => {
+    globalThis.fetch = realFetch;
+    resetSyncForTests();
+    await mcpClient.close();
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    rmSync(directory, { recursive: true, force: true });
+  });
+  await mcpClient.connect(new StdioClientTransport({
+    command: process.execPath, cwd: root, stderr: 'pipe',
+    args: ['--experimental-strip-types', '--no-warnings', 'agent/mcp-server.ts', '--api', api, '--actor-label', actor.label],
+  }));
+  const cli: Call = (operation, input = {}) => new Promise((resolve, reject) => {
+    execFile(process.execPath, ['--experimental-strip-types', '--no-warnings', 'agent/projects.ts', operation, '--input', JSON.stringify(input)], {
+      cwd: root, env: { ...process.env, PROJECTS_API: api, PROJECTS_ACTOR_LABEL: actor.label }, timeout: 30_000,
+    }, (error, stdout) => {
+      try {
+        const answer = JSON.parse(stdout) as OperationAnswer;
+        assert.equal(error?.code ?? 0, answer.ok ? 0 : 1);
+        resolve(answer);
+      } catch (failure) {
+        reject(failure);
+      }
+    });
+  });
+  const mcp: Call = async (operation, input = {}) => {
+    const reply = await mcpClient.callTool({ name: operation.replaceAll('.', '_'), arguments: input });
+    const answer = reply.structuredContent as OperationAnswer;
+    assert.equal(reply.isError === true, !answer.ok);
+    return answer;
+  };
+  const seed = (operation: string, input: Record<string, unknown>) => ok(runOperation(jobs, operation, input, actor, () => new Date().toISOString()));
+  const revision = (jobId: string) => jobs.readJob(jobId)!.revision;
+
+  // One browser profile: tabs share its local storage (the profile ID) and its job store, each with its own page session.
+  const values = new Map<string, string>();
+  const backing = {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => void values.set(key, value),
+    removeItem: (key: string) => void values.delete(key),
+  };
+  const pendingLocks = new Map<string, Promise<unknown>>();
+  const lock = <T>(subject: string, run: () => Promise<T>) => {
+    const work = (pendingLocks.get(subject) ?? Promise.resolve()).then(run);
+    pendingLocks.set(subject, work.catch(() => {}));
+    return work;
+  };
+  const bridge = (adapters: Map<string, DeviceAdapter>, origin = api) => createDeviceBridgeClient({
+    origin, storage: backing, adapters, lock,
+    fetcher: (url, init) => realFetch(`${api}${url}`, { ...init, headers: { ...init?.headers, origin, 'sec-fetch-site': 'same-origin' } }),
+  });
+
+  /** A tab of the desktop app: its open jobs as JobApp holds them, with the same commit as the screen. */
+  function tab(name: string) {
+    const writerId = `tab-${name}`;
+    const adapters = new Map<string, DeviceAdapter>();
+    const page = bridge(adapters);
+    assert.ok(page);
+    const records = new Map<string, LocalRecord | null>();
+    let screenOpen = true;
+    const errors: string[] = [];
+    function workspace(jobId: string): JobWorkspace {
+      let checking = false;
+      const get = () => records.get(jobId) ?? null;
+      const set = (record: LocalRecord) => void records.set(jobId, record);
+      return {
+        jobId, writerId, get, set,
+        update: (recipe) => {
+          const next = recipe(get());
+          if (next) set(next);
+        },
+        async commit(next, purpose) {
+          const stamped = { ...next, writerId };
+          set(stamped);
+          const saved = await persistRecord(stamped, purpose);
+          const visible = saved.browserSaveError ? { ...stamped, stored: false, browserSaveError: true } : saved;
+          set(visible);
+          return visible;
+        },
+        load: (id) => memory.store.loadRecord(id),
+        broadcast: () => {},
+        checking: () => checking,
+        setChecking: (value) => { checking = value; },
+        setError: (text) => { if (text) errors.push(text); },
+      };
+    }
+    const spaces = new Map<string, JobWorkspace>();
+    return {
+      writerId, page, errors,
+      subject: (jobId: string) => `job.${writerId}/${jobId}`,
+      record: (jobId: string) => records.get(jobId) ?? null,
+      showScreen: (value: boolean) => { screenOpen = value; },
+      /** Open a job as the Job page does: this browser's stored copy, else the API's copy. */
+      async open(jobId: string, record?: LocalRecord) {
+        const loaded = record ?? await memory.store.loadRecord(jobId) ?? await loadApiJob(jobId, writerId);
+        assert.ok(loaded && typeof loaded === 'object');
+        records.set(jobId, { ...loaded, writerId });
+        const space = workspace(jobId);
+        spaces.set(jobId, space);
+        const actions = createJobDeviceActions({ workspace: space, screenOpen: () => screenOpen, typed: () => [], lock });
+        adapters.set(actions.adapter.subject, actions.adapter);
+        return space;
+      },
+      /** A job in this browser's storage that this tab does not hold open. */
+      shelve(jobId: string) {
+        const adapter = storedJobAdapter(jobId, (id) => memory.store.loadRecord(id));
+        adapters.set(adapter.subject, adapter);
+      },
+      /** A person's edit on this tab, committed as the screen commits it. */
+      edit(jobId: string, change: Partial<JobSnapshot>) {
+        const space = spaces.get(jobId)!;
+        const current = space.get()!;
+        return space.commit(withLocalSnapshot(current, { ...current.snapshot, ...change }), 'edit');
+      },
+      /** Another tab's broadcast reaches this one: the comparison shows that tab's newest copy. */
+      async hear(jobId: string) {
+        const stored = await memory.store.loadRecord(jobId);
+        assert.ok(stored);
+        records.set(jobId, recordAfterTabBroadcast(records.get(jobId)!, stored, false));
+      },
+      /** The screen's own flush after a change. */
+      async flush(jobId: string) {
+        const flushed = await flushJob(jobId);
+        if (flushed) records.set(jobId, { ...flushed, writerId });
+        return flushed;
+      },
+      async settle() {
+        await page.tick();
+        await page.settled();
+        await page.tick();
+      },
+    };
+  }
+
+  const read = async (call: Call, subject: string) => {
+    const list = ok<{ status: string; subjects: Array<{ subject: string }> }>(await call('device_edits.list'));
+    const found = list.subjects.find((item) => item.subject.endsWith(`/${subject}`));
+    assert.ok(found, `${subject} in ${JSON.stringify(list.subjects.map((item) => item.subject))}`);
+    return ok<Mirror>(await call('device_edits.read', { subject: found.subject }));
+  };
+  let serial = 0;
+  const request = (mirror: Mirror, action: string, requestId = `job-choice-${++serial}`) => {
+    const offer = mirror.actions.find((item) => item.action === action);
+    assert.ok(offer, `${action} in ${JSON.stringify(mirror.actions)}`);
+    return { subject: mirror.subject, version: mirror.version, action: offer.action, token: offer.token, requestId };
+  };
+  const result = async (call: Call, receiptId: string) => ok<Receipt>(await call('device_edits.result', { receiptId }));
+  const act = async (call: Call, mirror: Mirror, action: string, settle: () => Promise<void>) => {
+    const input = request(mirror, action);
+    ok(await call('device_edits.act', input));
+    await settle();
+    return result(call, input.requestId);
+  };
+
+  return {
+    api, cli, mcp, seed, revision, memory, tab, bridge, read, request, result, act, values,
+    cut: (value: boolean) => { cut = value; },
+    loseCreateAnswer: () => { loseCreateAnswer = true; },
+  };
+}
+
+const details = { customerName: 'Sample Customer', customerPhone: '555-0100', siteLabel: '100 Synthetic Street' };
+
+test('a job only this browser has, with a file waiting to upload, survives a lost create answer and Retry sends it with its original hash', async (t) => {
+  const fx = await fixture(t);
+  const jobId = 'synthetic-local-job';
+  const a = fx.tab('a');
+  const b = fx.tab('b');
+  const space = await a.open(jobId, {
+    snapshot: { jobId, ...details, templateId: 'rough-bid-starter', draft: null, documents: [] },
+    baseRevision: null, pending: null, conflict: null, tabNotice: null, saveState: 'local',
+    documentSync: {}, documentLocal: {}, pinnedPreview: null, localRevision: 0, stored: false, browserSaveError: false,
+  });
+  await space.commit(space.get()!, 'edit');
+  const bytes = new TextEncoder().encode('synthetic plan bytes for a job not sent yet').buffer;
+  const document = { id: 'doc-synthetic-plan', name: 'synthetic-plan.txt', mediaType: 'text/plain', byteLength: bytes.byteLength, sha256: await sha256Bytes(bytes) };
+  await fx.memory.store.saveFile(jobId, document.id, bytes);
+  const attached = withLocalSnapshot(space.get()!, { ...space.get()!.snapshot, documents: [document] });
+  attached.documentSync = { [document.id]: 'browser' };
+  attached.documentLocal = { [document.id]: true };
+  await space.commit(attached, 'edit');
+  fx.cut(true);
+  assert.equal((await a.flush(jobId))?.saveState, 'offline');
+  fx.cut(false);
+  b.shelve(jobId);
+  await a.settle();
+  await b.settle();
+
+  const local = await fx.read(fx.mcp, a.subject(jobId));
+  assert.equal(local.availability, 'fresh');
+  assert.equal(local.value.source, 'live');
+  assert.equal(local.value.baseRevision, null);
+  assert.equal(local.value.status, 'Saved in this browser. The local API is unreachable.');
+  assert.deepEqual(local.value.documents.map(({ id, upload, bytesHere, sha256 }) => ({ id, upload, bytesHere, sha256 })),
+    [{ id: document.id, upload: 'waiting', bytesHere: true, sha256: document.sha256 }]);
+  assert.deepEqual(local.actions.map(({ action, label }) => [action, label]), [['retry', 'Try the local API again']]);
+  assert.equal(JSON.stringify(local).includes(Buffer.from(bytes).toString('base64')), false, 'file bytes are never published');
+  const stored = await fx.read(fx.cli, `job/${jobId}`);
+  assert.deepEqual([stored.value.source, stored.value.baseRevision, stored.actions], ['stored', null, []]);
+  const saved = ok<{ jobs: Array<{ jobId: string }> }>(await fx.cli('job.list'));
+  assert.equal(saved.jobs.some((job) => job.jobId === jobId), false, 'the API has not seen this job');
+
+  // The create reaches the API, but its answer is lost on the way back.
+  fx.loseCreateAnswer();
+  const lost = await fx.act(fx.mcp, local, 'retry', a.settle);
+  assert.equal(lost.status, 'refused');
+  assert.equal(lost.cause?.code, 'api_unreachable');
+  assert.equal(fx.revision(jobId), 1);
+  const unknown = await fx.read(fx.mcp, a.subject(jobId));
+  assert.deepEqual([unknown.value.baseRevision, unknown.value.createAttempts], [null, 1]);
+
+  const retried = await fx.act(fx.cli, unknown, 'retry', a.settle);
+  assert.deepEqual([retried.status, retried.revision], ['saved', 2]);
+  assert.equal(fx.revision(jobId), 2, 'the lost create was recognized, not made again');
+  const job = ok<{ revision: number; snapshot: JobSnapshot }>(await fx.mcp('job.read', { jobId }));
+  assert.deepEqual(job.snapshot.documents, [document]);
+  const read = ok<{ document: { sha256: string }; sha256Verified: boolean; bytesBase64: string }>(await fx.cli('document.read', { jobId, documentId: document.id }));
+  assert.deepEqual([read.document.sha256, read.sha256Verified], [document.sha256, true]);
+  assert.equal(read.bytesBase64, Buffer.from(bytes).toString('base64'));
+  const after = await fx.read(fx.mcp, a.subject(jobId));
+  assert.deepEqual([after.value.saveState, after.value.baseRevision, after.value.documents[0]?.upload, after.actions], ['synced', 2, 'uploaded', []]);
+});
+
+test('two tabs: only the tab showing the comparison offers it, Keep this tab saves once through the CLI, and Use the other tab works through MCP', async (t) => {
+  const fx = await fixture(t);
+  const a = fx.tab('a');
+  const b = fx.tab('b');
+  const competing = async (jobId: string) => {
+    fx.seed('job.create', { jobId, ...details });
+    await a.open(jobId);
+    await b.open(jobId);
+    await b.edit(jobId, { customerPhone: '555-0199' });
+    const kept = await a.edit(jobId, { siteLabel: '200 Sample Avenue' });
+    assert.ok(kept.tabNotice, 'the later tab meets the other tab\'s save');
+    await a.settle();
+    await b.settle();
+  };
+
+  const keepId = 'synthetic-two-tabs';
+  await competing(keepId);
+  const other = await fx.read(fx.mcp, b.subject(keepId));
+  assert.deepEqual(other.actions, [], 'the tab that saved has nothing to choose');
+  const shown = await fx.read(fx.mcp, a.subject(keepId));
+  assert.equal(shown.value.comparison?.kind, 'tab');
+  assert.deepEqual(shown.value.comparison?.differences, [
+    'Phone: this tab has "555-0100", the other copy has "555-0199".',
+    'Site: this tab has "200 Sample Avenue", the other copy has "100 Synthetic Street".',
+  ]);
+  assert.deepEqual(shown.actions.map(({ action, label }) => [action, label]),
+    [['keep_this_tab', "Keep this tab's copy"], ['use_other_tab', 'Use the other tab']]);
+
+  // A's token never settles B's subject.
+  refused(await fx.cli('device_edits.act', { ...fx.request(shown, 'keep_this_tab'), subject: other.subject }), 'wrong_session');
+
+  // B saves again: the version A's choice named is gone.
+  await b.edit(keepId, { customerPhone: '555-0177' });
+  await a.settle();
+  refused(await fx.cli('device_edits.act', fx.request(shown, 'keep_this_tab')), 'device_state_changed');
+
+  // B moves between the accepted choice and the page claiming it: the page refuses it and keeps both copies.
+  await a.hear(keepId);
+  await a.settle();
+  const fresh = await fx.read(fx.cli, a.subject(keepId));
+  const raced = fx.request(fresh, 'keep_this_tab');
+  ok(await fx.cli('device_edits.act', raced));
+  await b.edit(keepId, { customerPhone: '555-0155' });
+  await a.settle();
+  const racedResult = await fx.result(fx.mcp, raced.requestId);
+  assert.deepEqual([racedResult.status, racedResult.cause?.code], ['refused', 'device_state_changed']);
+  assert.equal(a.record(keepId)?.snapshot.siteLabel, '200 Sample Avenue');
+  assert.equal(fx.revision(keepId), 1);
+
+  await a.hear(keepId);
+  await a.settle();
+  const current = await fx.read(fx.cli, a.subject(keepId));
+  const keep = fx.request(current, 'keep_this_tab');
+  const accepted = ok(await fx.cli('device_edits.act', keep));
+  // The same request from the other client is the same receipt; a second agent's choice is refused while it runs.
+  assert.deepEqual(ok(await fx.mcp('device_edits.act', keep)), accepted);
+  refused(await fx.mcp('device_edits.act', { ...keep, requestId: 'second-agent' }), 'action_unavailable');
+  await a.settle();
+  const saved = await fx.result(fx.cli, keep.requestId);
+  assert.deepEqual([saved.status, saved.revision], ['saved', 2]);
+  assert.equal(fx.revision(keepId), 2, 'one revision for the confirmed save');
+  const job = ok<{ snapshot: JobSnapshot }>(await fx.mcp('job.read', { jobId: keepId }));
+  assert.deepEqual([job.snapshot.siteLabel, job.snapshot.customerPhone], ['200 Sample Avenue', '555-0100']);
+  assert.deepEqual((await fx.read(fx.mcp, a.subject(keepId))).actions, []);
+
+  const useId = 'synthetic-two-tabs-other';
+  await competing(useId);
+  const used = await fx.act(fx.mcp, await fx.read(fx.cli, a.subject(useId)), 'use_other_tab', a.settle);
+  assert.equal(used.status, 'applied_on_device');
+  assert.deepEqual([a.record(useId)?.snapshot.siteLabel, a.record(useId)?.snapshot.customerPhone, a.record(useId)?.tabNotice],
+    [details.siteLabel, '555-0199', null]);
+  assert.equal(fx.revision(useId), 1, 'using the other tab saves nothing by itself');
+  await b.flush(useId);
+  const after = ok<{ snapshot: JobSnapshot }>(await fx.cli('job.read', { jobId: useId }));
+  assert.deepEqual([fx.revision(useId), after.snapshot.customerPhone], [2, '555-0199']);
+});
+
+test('an API comparison: a newer API revision is compared again, Keep this browser keeps the estimate, plans and file, and Use the API copy adopts it', async (t) => {
+  const fx = await fixture(t);
+  const a = fx.tab('a');
+  const planBytes = Buffer.from('synthetic plan sheet');
+  const estimated = (jobId: string) => {
+    fx.seed('job.create', { jobId, ...details });
+    fx.seed('estimate.start', { jobId, baseRevision: 1, requestId: `${jobId}-start` });
+    fx.seed('estimate.set_manual_cost', { jobId, baseRevision: 2, requestId: `${jobId}-cost`, lineId: 'carpet', manualCostCents: 200_500 });
+    fx.seed('document.attach', { jobId, baseRevision: 3, requestId: `${jobId}-plan`, documentId: 'doc-plan', name: 'synthetic-plan.txt', mediaType: 'text/plain', bytesBase64: planBytes.toString('base64') });
+    fx.seed('proposal.set_plans', { jobId, baseRevision: 4, requestId: `${jobId}-plans`, plans: { documentIds: ['doc-plan'] } });
+    return fx.revision(jobId);
+  };
+  const compared = async (jobId: string) => {
+    const base = estimated(jobId);
+    await a.open(jobId);
+    await a.edit(jobId, { customerPhone: '555-0142' });
+    ok(await fx.cli('job.update_details', { jobId, baseRevision: base, requestId: `${jobId}-elsewhere`, siteLabel: '300 Example Road' }));
+    const flushed = await a.flush(jobId);
+    assert.equal(flushed?.saveState, 'conflict');
+    await a.settle();
+    return base + 1;
+  };
+  const moveApi = async (jobId: string, siteLabel: string) => {
+    ok(await fx.mcp('job.update_details', { jobId, baseRevision: fx.revision(jobId), requestId: `${jobId}-${siteLabel.length}`, siteLabel }));
+  };
+
+  const keepId = 'synthetic-api-keep';
+  const apiRevision = await compared(keepId);
+  const shown = await fx.read(fx.mcp, a.subject(keepId));
+  assert.deepEqual([shown.value.comparison?.kind, shown.value.comparison?.revision], ['api', apiRevision]);
+  assert.deepEqual(shown.value.comparison?.differences, [
+    'Phone: this tab has "555-0142", the other copy has "555-0100".',
+    'Site: this tab has "100 Synthetic Street", the other copy has "300 Example Road".',
+  ]);
+  assert.deepEqual(shown.actions.map(({ action, label }) => [action, label]),
+    [['keep_browser_copy', "Keep this browser's copy"], ['use_api_copy', 'Use the API copy']]);
+
+  // The API moves after the read: the kept copy is not written over it, and the next comparison names the new revision.
+  await moveApi(keepId, '400 Example Road');
+  const stale = await fx.act(fx.mcp, shown, 'keep_browser_copy', a.settle);
+  assert.deepEqual([stale.status, stale.cause?.code], ['refused', 'device_state_changed']);
+  assert.equal(fx.revision(keepId), apiRevision + 1);
+  const again = await fx.read(fx.cli, a.subject(keepId));
+  assert.equal(again.value.comparison?.revision, apiRevision + 1);
+
+  const kept = await fx.act(fx.mcp, again, 'keep_browser_copy', a.settle);
+  assert.deepEqual([kept.status, kept.revision], ['saved', apiRevision + 2]);
+  const job = ok<{ snapshot: JobSnapshot }>(await fx.cli('job.read', { jobId: keepId }));
+  assert.equal(job.snapshot.customerPhone, '555-0142');
+  assert.equal(job.snapshot.draft?.lines.find((line) => line.lineId === 'carpet')?.manualCostCents, 200_500, 'the previous amount is kept to the cent');
+  assert.deepEqual(job.snapshot.draft?.proposal?.planDocumentIds, ['doc-plan'], 'the plan link is kept');
+  const plan = ok<{ document: { sha256: string }; bytesBase64: string }>(await fx.mcp('document.read', { jobId: keepId, documentId: 'doc-plan' }));
+  assert.equal(plan.bytesBase64, planBytes.toString('base64'));
+  assert.equal(plan.document.sha256, await sha256Bytes(planBytes.buffer.slice(planBytes.byteOffset, planBytes.byteOffset + planBytes.byteLength)));
+
+  const useId = 'synthetic-api-use';
+  const useRevision = await compared(useId);
+  const before = await fx.read(fx.cli, a.subject(useId));
+  await moveApi(useId, '500 Example Road');
+  const moved = await fx.act(fx.cli, before, 'use_api_copy', a.settle);
+  assert.deepEqual([moved.status, moved.cause?.code], ['refused', 'device_state_changed']);
+  assert.equal(a.record(useId)?.snapshot.customerPhone, '555-0142', 'nothing was replaced');
+  const refreshed = await fx.read(fx.mcp, a.subject(useId));
+  assert.equal(refreshed.value.comparison?.revision, useRevision + 1);
+  const adopted = await fx.act(fx.cli, refreshed, 'use_api_copy', a.settle);
+  assert.equal(adopted.status, 'applied_on_device');
+  const record = a.record(useId)!;
+  assert.deepEqual([record.saveState, record.baseRevision, record.snapshot.siteLabel, record.snapshot.customerPhone, record.conflict],
+    ['synced', useRevision + 1, '500 Example Road', '555-0100', null]);
+  assert.equal(fx.revision(useId), useRevision + 1, 'using the API copy writes no revision');
+  assert.deepEqual((await fx.read(fx.mcp, a.subject(useId))).actions, []);
+});
+
+test('a locked estimate refuses the sync by name, Retry keeps that refusal, and the accepted amount stays', async (t) => {
+  const fx = await fixture(t);
+  const a = fx.tab('a');
+  const jobId = 'synthetic-locked-job';
+  fx.seed('job.create', { jobId, ...details });
+  fx.seed('estimate.start', { jobId, baseRevision: 1, requestId: 'locked-start' });
+  fx.seed('estimate.set_manual_cost', { jobId, baseRevision: 2, requestId: 'locked-cost', lineId: 'carpet', manualCostCents: 20_000 });
+  fx.seed('estimate.set_quantity', { jobId, baseRevision: 3, requestId: 'locked-quantity', lineId: 'exterior-doors', quantity: 1 });
+  fx.seed('estimate.set_tax_rate', { jobId, baseRevision: 4, requestId: 'locked-tax', taxRateBps: 0 });
+  fx.seed('estimate.accept', { jobId, requestId: 'locked-accept', contingencyCents: 100_000 });
+  const accepted = fx.revision(jobId);
+  const space = await a.open(jobId);
+  const draft = space.get()!.snapshot.draft!;
+  await a.edit(jobId, { draft: setQuantity(draft, 'exterior-doors', 3) });
+  const flushed = await a.flush(jobId);
+  assert.deepEqual([flushed?.saveState, flushed?.syncError], ['offline', 'rejected']);
+  await a.settle();
+
+  const shown = await fx.read(fx.mcp, a.subject(jobId));
+  assert.equal(shown.value.refusal?.code, 'estimate_locked');
+  assert.deepEqual(shown.actions.map(({ action }) => action), ['retry']);
+  const retried = await fx.act(fx.cli, shown, 'retry', a.settle);
+  assert.deepEqual([retried.status, retried.cause?.code], ['refused', 'estimate_locked']);
+  assert.equal(fx.revision(jobId), accepted);
+  const job = ok<{ snapshot: JobSnapshot }>(await fx.mcp('job.read', { jobId }));
+  assert.equal(job.snapshot.draft?.lines.find((line) => line.lineId === 'exterior-doors')?.quantityThousandths, 1000);
+});
+
+test('a volatile save is unknown, failed storage reads are unknown, a closed tab is last seen, and an unpaired page never registers', async (t) => {
+  const fx = await fixture(t);
+  const a = fx.tab('a');
+  const b = fx.tab('b');
+  const jobId = 'synthetic-device-limits';
+  fx.seed('job.create', { jobId, ...details });
+  await a.open(jobId);
+  await b.open(jobId);
+  await b.edit(jobId, { customerPhone: '555-0199' });
+  await a.edit(jobId, { siteLabel: '200 Sample Avenue' });
+
+  // Off the Job, Estimate and Preview screens the comparison is published without choices.
+  a.showScreen(false);
+  await a.settle();
+  const hidden = await fx.read(fx.mcp, a.subject(jobId));
+  assert.equal(hidden.value.comparison?.kind, 'tab');
+  assert.deepEqual(hidden.actions, []);
+  a.showScreen(true);
+  await a.settle();
+
+  // This browser cannot store the kept copy: it stays on the tab only, and the outcome is not claimed.
+  fx.memory.setFailSaves(true);
+  const offered = await fx.read(fx.cli, a.subject(jobId));
+  const volatile = await fx.act(fx.cli, offered, 'keep_this_tab', a.settle);
+  assert.deepEqual([volatile.status, volatile.appliedOnDevice], ['outcome_unknown', true]);
+  fx.memory.setFailSaves(false);
+  const memoryOnly = await fx.read(fx.mcp, a.subject(jobId));
+  assert.equal(memoryOnly.value.durable, false);
+  assert.equal(fx.revision(jobId), 1);
+
+  // A storage read that fails makes the scan unknown, never an empty inventory.
+  const load = fx.memory.store.loadRecord;
+  fx.memory.store.loadRecord = async () => { throw new Error('browser_store_unreadable'); };
+  await a.settle();
+  const unknown = ok<{ status: string }>(await fx.mcp('device_edits.list'));
+  assert.equal(unknown.status, 'unknown');
+  assert.equal((await fx.read(fx.cli, a.subject(jobId))).availability, 'unknown');
+  fx.memory.store.loadRecord = load;
+
+  assert.equal(fx.bridge(new Map(), 'http://192.0.2.1:55000'), null, 'a page on another origin, such as a phone, has no bridge');
+  await a.page.close();
+  await b.page.close();
+  const closed = await fx.read(fx.mcp, a.subject(jobId));
+  assert.deepEqual([closed.availability, closed.actions], ['last_seen', []]);
+  refused(await fx.cli('device_edits.act', fx.request(offered, 'use_other_tab', 'after-close')), 'device_not_live');
+});

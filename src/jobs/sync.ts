@@ -31,9 +31,13 @@ const flushListeners = new Map<string, (record: LocalRecord) => void>();
 const requestTimeoutMs = 8000;
 
 class ApiRejected extends Error {
-  constructor(message: string) {
+  /** The API's own code and wording when it refused the content of a sync write. */
+  refusal?: { code: string; message: string };
+
+  constructor(message: string, refusal?: { code: string; message: string }) {
     super(message);
     this.name = 'ApiRejected';
+    this.refusal = refusal;
   }
 }
 
@@ -555,6 +559,7 @@ async function flushBody(jobId: string): Promise<LocalRecord | null> {
       ...latest,
       saveState: damaged ? 'damaged' as const : 'offline' as const,
       syncError: damaged ? undefined : error instanceof ApiRejected ? 'rejected' as const : 'unreachable' as const,
+      syncRefusal: error instanceof ApiRejected ? error.refusal : undefined,
     };
     try {
       return await rememberSync(next);
@@ -604,6 +609,8 @@ async function submitPending(current: LocalRecord): Promise<LocalRecord> {
       saveState: 'offline',
       syncError: 'rejected',
     });
+    const code = typeof result.code === 'string' ? result.code : reason;
+    throw new ApiRejected(reason, { code, message: typeof result.reason === 'string' ? result.reason : reason });
   }
   throw new ApiRejected(reason);
 }
