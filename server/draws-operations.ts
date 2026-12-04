@@ -27,7 +27,7 @@ import { checkedContractDocument } from '../src/draws/contract.ts';
 import { applyOwnerItemAdjustment, ownerContractAmounts } from '../src/draws/owner-items.ts';
 import { drawJobSummary, lineFinish, wholeJobFigures } from '../src/draws/sheet-figures.ts';
 import { lookupBills, preflightBill, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
-import { effectiveMarkup, emptyAllowanceItems, formatCents, groupedEstimateAmounts, maxUnlockReasonLength, projectLine, readEstimateDraft, type StructuredEstimate } from '../src/estimate/model.ts';
+import { effectiveMarkup, emptyAllowanceItems, estimateProjectCost, estimateRows, formatCents, groupedEstimateAmounts, maxUnlockReasonLength, projectLine, readEstimateDraft, type StructuredEstimate } from '../src/estimate/model.ts';
 import { canonicalJson } from '../src/jobs/revision.ts';
 import { buildPacket, estimatePacketDigest, groupedEstimateEntries, ownerEstimateItems, type Packet } from '../src/jobs/packet.ts';
 import { documentProblem, schedulePhaseTasks, scheduleTaskStatus, type IsoDate, type ScheduleTask } from '../src/schedule/model.ts';
@@ -834,7 +834,7 @@ function freezeAcceptedEstimatePacket(
  * starts empty: estimate cost is a price basis, not a recorded cost.
  * Every line must have a calculated charge; a missing quantity is refused, never billed as $0.
  */
-function bookFromEstimate(job: StoredJob, contingencyCents: number | null, pricing: DrawPricing, costPlusIds: ReadonlySet<string>) {
+function bookFromEstimate(job: Pick<StoredJob, 'snapshot'>, contingencyCents: number | null, pricing: DrawPricing, costPlusIds: ReadonlySet<string>) {
   const { snapshot } = job;
   const { jobId } = snapshot;
   const draft = snapshot.draft && readEstimateDraft(snapshot.draft);
@@ -1116,7 +1116,7 @@ function checkOwnerIssuedHistory(record: DrawsRecord, targetIds: Set<string>) {
   }
 }
 
-function firstOwnerReturn(jobs: JobStore, job: StoredJob, record: DrawsRecord, lineId: string) {
+function firstOwnerReturn(jobs: JobStore, job: Pick<StoredJob, 'snapshot'>, record: DrawsRecord, lineId: string) {
   const initial = record.history.find(({ operation }) => operation === 'estimate.accept');
   const firstBook = initial && revisionBook(record, initial.revision);
   const frozen = readAcceptedEstimatePacket(firstBook || null, firstBook?.acceptedPackets?.[0]?.estimateRevision ?? null);
@@ -1129,7 +1129,37 @@ function firstOwnerReturn(jobs: JobStore, job: StoredJob, record: DrawsRecord, l
   const restored = bookFromEstimate({ ...job, snapshot: { ...first.snapshot, draft: scopeOwnerDraft(draft, lineId, false) } }, null, 'fixed_price', new Set());
   const line = restored.lines.find((item) => item.lineId === lineId);
   if (!line || line.approvedCents !== firstOwner.dormant.contractorCents) throw new DrawsError('owner_item_unverified');
-  return { line, index: restored.lines.indexOf(line), firstOwner, taxRateBps: restored.taxRateBps };
+  return { line, index: restored.lines.indexOf(line), firstOwner, taxRateBps: restored.taxRateBps, draft };
+}
+
+/** Project the receipt scope into a new paper without changing the saved Estimate. */
+function ownerAcceptanceJob<T extends Pick<StoredJob, 'snapshot'>>(jobs: JobStore, job: T, record: DrawsRecord, count: number): T {
+  if (!count || !job.snapshot.draft) return job;
+  const source = readEstimateDraft(job.snapshot.draft);
+  const receipts = record.book.ownerItemAdjustments!.slice(0, count);
+  const last = new Map(receipts.map((receipt) => [receipt.line.lineId, receipt]));
+  let draft = source;
+  for (const [lineId, receipt] of last) {
+    const originallyOwner = source.lines.some((line) => line.ownerSupplied &&
+      (line.lineId === lineId || receipt.line.group?.children.some((child) => child.lineId === line.lineId)));
+    if (receipt.action === 'mark') {
+      draft = scopeOwnerDraft(draft, lineId, true);
+    } else if (originallyOwner) {
+      // Owner budgets may have changed before return. The billable price comes from the first verified dormant basis.
+      const first = firstOwnerReturn(jobs, job, record, lineId).draft;
+      const ids = new Set(receipt.owner.children.map((child) => child.lineId));
+      const frozen = new Map(first.lines.filter((line) => ids.has(line.lineId)).map((line) => [line.lineId, line]));
+      draft = scopeOwnerDraft(draft, lineId, false);
+      draft = { ...draft, lines: draft.lines.map((line) => {
+        const previous = frozen.get(line.lineId);
+        if (!previous) return line;
+        const { unit, quantityThousandths, unitCostCents, manualCostCents, link, taxable } = previous;
+        return { ...line, unit, quantityThousandths, unitCostCents, manualCostCents, link, taxable,
+          markupBps: previous.markupBps ?? first.defaultMarkupBps };
+      }) };
+    }
+  }
+  return { ...job, snapshot: { ...job.snapshot, draft } };
 }
 
 function ownerItemPlan(jobs: JobStore, record: DrawsRecord, lineId: string, action: OwnerItemAdjustment['action']) {
@@ -1187,7 +1217,7 @@ function ownerItemPlan(jobs: JobStore, record: DrawsRecord, lineId: string, acti
       ? [{ drawId: draw.drawId, currentCents: entry.currentCents, percentCompleteBps: entry.percentCompleteBps }] : [],
   ) : []) : [];
   const deltaCents = action === 'mark' ? -line.approvedCents : line.approvedCents;
-  return { estimateRevision: frozen.estimateRevision, packetDigest: frozen.packet.digest, signedCents: amounts.signedCents,
+  return { estimateRevision: frozen.estimateRevision, packetDigest: frozen.packet.digest, signedCents: amounts.signedCents, basis: amounts.basis,
     operativeCents: checkedAdd(amounts.operativeCents, deltaCents), deltaCents, line: { ...line, label: owner.label }, owner, index, cleared, action };
 }
 
@@ -1235,7 +1265,7 @@ const ownerItemOperations: OperationDefinition[] = [
       const now = context.now();
       return revisionedWrite(context.store, { ...draws, now: () => now }, 'draws.adjust_owner_item', input, (book) => {
         const record = readRecord(context.store, draws.store, book.jobId);
-        const { operativeCents: _operative, ...plan } = ownerItemPlan(context.store, record, input.lineId as string, input.action as OwnerItemAdjustment['action']);
+        const { operativeCents: _operative, basis: _basis, ...plan } = ownerItemPlan(context.store, record, input.lineId as string, input.action as OwnerItemAdjustment['action']);
         if (plan.estimateRevision !== input.estimateRevision || plan.packetDigest !== input.packetDigest ||
             plan.signedCents !== input.signedCents || plan.deltaCents !== input.deltaCents) throw new DrawsError('estimate_revision_changed');
         const adjustment = { ...plan, at: now, actor: context.actor, requestId: input.requestId as string };
@@ -1343,7 +1373,8 @@ const acceptEstimate: OperationDefinition = {
         : previousPacket.packet.schema === 'estimate-packet/v1';
       if (previousPacket?.packet.schema === 'estimate-packet/v2') {
         // Schedule has its own revisions. Compare against the facts kept with this estimate acceptance.
-        const rebuilt = freezeAcceptedEstimatePacket(job, book, settings, previousPacket.acceptedAt, previousPacket.packet.datedSchedule);
+        const keptJob = existing ? ownerAcceptanceJob(operationContext.store, job, existing, previousPacket.ownerAdjustmentCount ?? 0) : job;
+        const rebuilt = freezeAcceptedEstimatePacket(keptJob, book, settings, previousPacket.acceptedAt, previousPacket.packet.datedSchedule);
         // Compare only the facts that were covered by a verified pre-category packet.
         const { categories: _categories, ...preCategoryContent } = rebuilt;
         const comparisonDigest = previousPacket.packet.categories === undefined
@@ -1354,7 +1385,9 @@ const acceptEstimate: OperationDefinition = {
       const datedSchedule = unchanged ? undefined : readDatedProposalSchedule(operationContext.store, jobId);
       let nextAcceptedPackets = acceptedPackets;
       if (!unchanged) {
-        const frozenPacket = freezeAcceptedEstimatePacket(job, book, settings, acceptedAt, datedSchedule);
+        const ownerAdjustmentCount = book.ownerItemAdjustments?.length ?? 0;
+        const acceptedJob = existing ? ownerAcceptanceJob(operationContext.store, job, existing, ownerAdjustmentCount) : job;
+        const frozenPacket = freezeAcceptedEstimatePacket(acceptedJob, book, settings, acceptedAt, datedSchedule);
         const proposalSource: Packet = { ...frozenPacket, contract: null };
         const readiness = proposalPaperReadiness({ packet: proposalSource });
         if (!readiness.acceptable) {
@@ -1387,6 +1420,7 @@ const acceptEstimate: OperationDefinition = {
           {
             estimateRevision: job.revision,
             acceptedAt,
+            ...(ownerAdjustmentCount > 0 && { ownerAdjustmentCount }),
             packet: frozenPacket,
             proposalPaper: proposalPaperRef,
             proposalPaperStaged: true,
@@ -1477,6 +1511,9 @@ const readEstimateLock: OperationDefinition = {
     const template = templates.find((item) => item.id === saved?.snapshot.templateId);
     const frozen = readAcceptedEstimatePacket(record?.book ?? null, lock.acceptedRevision);
     const packet = frozen?.packet ?? (saved?.snapshot.draft && template ? buildPacket(saved.snapshot, saved.revision, template) : null);
+    const rawDraft = saved?.snapshot.draft;
+    const projected = record && saved && frozen?.ownerAdjustmentCount
+      ? ownerAcceptanceJob(context.store, saved, record, frozen.ownerAdjustmentCount) : saved;
     return {
       ...lock,
       canSetOwnerItems: context.owner === true && record === null,
@@ -1484,7 +1521,8 @@ const readEstimateLock: OperationDefinition = {
         && frozen.packet.contract.terms.pricing === 'fixed_price' && !frozen.packet.contract.terms.costPlusLines.length,
       drawRevision: record?.revision ?? null,
       contingencyCents: record?.book.contingency.fundedCents ?? null,
-      acceptedDraft: saved?.snapshot.draft ?? null,
+      acceptedDraft: projected?.snapshot.draft ?? null,
+      ...(rawDraft && projected !== saved && { acceptedProjectCostCents: estimateProjectCost(estimateRows(null, rawDraft), rawDraft).cents }),
       packet,
       proposalPaper: lock.locked ? (frozen?.proposalPaper ?? null) : null,
       contractPaper: lock.locked ? (frozen?.contractPaper ?? null) : null,

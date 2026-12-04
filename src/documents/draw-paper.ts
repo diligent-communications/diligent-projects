@@ -2,6 +2,7 @@ import type { Business } from '../billing/model.ts';
 import type { InvoiceWaiver } from '../billing/waiver.ts';
 import { scheduleImpactText } from '../draws/change-orders.ts';
 import { DrawsError, formatMoney, type DrawPaperFacts } from '../draws/model.ts';
+import { operativeContractLabel, ownerContractLabel, workingDrawAllocationLabel } from '../draws/owner-items.ts';
 import { billedChangeOrders, sha256Hex, type DrawPacketView } from '../draws/packet.ts';
 import type { FixedTableColumn, PaperDescription, PaperIdentity, PaperLogo, PaperSection, PaperText } from './paper.ts';
 
@@ -35,6 +36,7 @@ export function drawPaper(packet: DrawPacketView, business: Business, logo?: Pap
   ];
   const overview = packet.paper.overview?.trim().slice(0, 1000).replace(/\s+/g, ' ');
   const adjusted = packet.ownerAdjustments;
+  const allocationLabel = adjusted ? workingDrawAllocationLabel : 'Approved contract';
   const orders = billedChangeOrders(packet.changeOrders);
   const orderNames = orders.map(({ number }) => `Change Order ${number}`);
   const attachment = orders.length > 0
@@ -105,8 +107,12 @@ export function drawPaper(packet: DrawPacketView, business: Business, logo?: Pap
             left: { label: 'PROJECT', value: packet.jobLabel, detail: draft ? date : `Submitted ${date}` },
             right: { label: 'This Draw', value: formatMoney(cover.currentCents), detail: `${cover.rowCount} billed line ${cover.rowCount === 1 ? 'item' : 'items'}` },
           },
+          ...(adjusted ? [{ kind: 'metric-boxes' as const, entries: [
+            { label: ownerContractLabel(adjusted.basis), value: formatMoney(adjusted.signedCents) },
+            { label: operativeContractLabel, value: formatMoney(adjusted.operativeCents) },
+          ] }] : []),
           { kind: 'metric-boxes', entries: [
-            { label: adjusted ? 'Operative Draw contract' : 'Approved contract', value: formatMoney(cover.approvedCents) },
+            { label: allocationLabel, value: formatMoney(cover.approvedCents) },
             { label: 'Previously billed', value: formatMoney(cover.previousCents) },
             ...(split ? [
               { label: 'Remaining work', value: formatMoney(split.remainingWorkCents) },
@@ -114,7 +120,7 @@ export function drawPaper(packet: DrawPacketView, business: Business, logo?: Pap
             ] : [{ label: 'Balance after this draw', value: formatMoney(cover.balanceCents) }]),
           ] },
           { kind: 'progress', portion: cover.billedTenths == null ? null : cover.billedTenths / 1000,
-            detail: `${percent == null ? '' : `${percent}% ${split ? 'of approved contract ' : ''}billed through ${drawName}  •  `}${formatMoney(cover.billedCents)} total billed`,
+            detail: `${percent == null ? '' : `${percent}% ${split ? `of ${allocationLabel.toLowerCase()} ` : ''}billed through ${drawName}  •  `}${formatMoney(cover.billedCents)} total billed`,
           },
           { kind: 'work-list', heading: 'Work included in this draw',
             entries: billed.slice(0, 8).map((row) => ({ name: row.name, amount: formatMoney(row.values[2]), detail: row.coverDetail })),
@@ -143,14 +149,14 @@ export function drawPaper(packet: DrawPacketView, business: Business, logo?: Pap
             return { cells: [scope, ...values], shaded: values[2] !== 0, detail };
           }),
         })),
-        totals: { cells: ['Contract totals', ...totals], size: 8 },
+        totals: { cells: [adjusted ? workingDrawAllocationLabel : 'Contract totals', ...totals], size: 8 },
       },
       ...(adjusted ? [{
         kind: 'flow' as const, sectionLabel: 'Owner item adjustments', continuationTitle: 'Owner item adjustments (continued)',
         header: { title: 'Owner item adjustments' }, footer,
         blocks: [
-          { kind: 'copy' as const, text: `Accepted contract ${formatMoney(adjusted.signedCents)}. Contract after owner adjustments ${formatMoney(adjusted.operativeCents)}.` },
-          ...adjusted.entries.map((entry) => ({ kind: 'copy' as const, text: `${entry.at.slice(0, 10)} · ${entry.label} · ${formatMoney(entry.deltaCents)}` })),
+          { kind: 'copy' as const, text: `${ownerContractLabel(adjusted.basis)} ${formatMoney(adjusted.signedCents)}. ${operativeContractLabel} ${formatMoney(adjusted.operativeCents)}.` },
+          ...adjusted.entries.map((entry) => ({ kind: 'copy' as const, text: `${entry.at.slice(0, 10)} · ${entry.label} · ${formatMoney(entry.deltaCents)}${entry.includedInAcceptance ? ' · Included in acceptance' : ''}` })),
         ],
       }] : []),
       ...orderPages,

@@ -1,11 +1,20 @@
 import { checkedAdd, checkedSum, type DrawBook, type OwnerContractAmounts, type OwnerItemAdjustment } from './model.ts';
+import { liveContractSigning } from './contract.ts';
+
+export const operativeContractLabel = 'Operative contract';
+export const workingDrawAllocationLabel = 'Working Draw allocation';
+
+export function ownerContractLabel(basis?: OwnerContractAmounts['basis']) {
+  return basis === 'signed' ? 'Signed contract' : 'Accepted contract';
+}
 
 export function ownerContractAmounts(book: DrawBook | null): OwnerContractAmounts | null {
-  const packet = book?.acceptedPackets?.at(-1)?.packet;
-  const signedCents = packet?.contractorChargeCents;
-  if (!packet || signedCents == null || packet.contract.terms.pricing !== 'fixed_price') return null;
-  const adjustmentCents = checkedSum((book?.ownerItemAdjustments ?? []).map(({ deltaCents }) => deltaCents));
-  return { signedCents, adjustmentCents, operativeCents: checkedAdd(signedCents, adjustmentCents) };
+  const accepted = book?.acceptedPackets?.at(-1);
+  const signedCents = accepted?.packet.contractorChargeCents;
+  if (!accepted || signedCents == null || accepted.packet.contract.terms.pricing !== 'fixed_price') return null;
+  const adjustmentCents = checkedSum((book?.ownerItemAdjustments ?? []).slice(accepted.ownerAdjustmentCount ?? 0).map(({ deltaCents }) => deltaCents));
+  const signing = liveContractSigning(book, { acceptedRevision: accepted.estimateRevision, packetDigest: accepted.packet.digest, locked: true });
+  return { signedCents, adjustmentCents, operativeCents: checkedAdd(signedCents, adjustmentCents), basis: signing ? 'signed' : 'accepted' };
 }
 
 export function applyOwnerItemAdjustment(book: DrawBook, adjustment: OwnerItemAdjustment): DrawBook {

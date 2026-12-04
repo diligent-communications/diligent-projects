@@ -46,7 +46,7 @@ import { ViewHead } from '../shell/AppShell.tsx';
 import { HelperPane } from '../shell/HelperPane.tsx';
 import { FormDialog } from '../shell/FormDialog.tsx';
 import { OwnerContractFacts, OwnerItemChangeLog } from './OwnerItemAdjustment.tsx';
-import { ownerContractAmounts } from './owner-items.ts';
+import { ownerContractAmounts, workingDrawAllocationLabel } from './owner-items.ts';
 import { useDocumentTitle } from '../ui/document-title.ts';
 import { contingencyLedger, drawHelperRows, drawTotals, issueBlockers, issuedDraws, lineFinishTransferCents, type DrawHelperRow } from './engine.ts';
 import { errorMessage, formatMoney, localBusinessDate, messageForCode, parseMoney, type Actor, type BillDocument, type Draw, type DrawBook } from './model.ts';
@@ -886,7 +886,7 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         ) : null}
 
         <div className="draws-job-summary no-print" role="group" aria-label="Draws job summary">
-          <span>{ownerAmounts ? 'Working allocation' : 'Contract'} <strong className="money">{summary.contractCents == null ? '—' : sheetMoney(summary.contractCents)}</strong></span>
+          <span>{ownerAmounts ? workingDrawAllocationLabel : 'Contract'} <strong className="money">{summary.contractCents == null ? '—' : sheetMoney(summary.contractCents)}</strong></span>
           <span>Billed <strong className="money">{sheetMoney(summary.billedCents)}</strong>{billedPercent === null ? '' : ` (${billedPercent}%)`}</span>
           <span>Left <strong className="money">{summary.leftCents == null ? '—' : sheetMoney(summary.leftCents)}</strong></span>
           <button

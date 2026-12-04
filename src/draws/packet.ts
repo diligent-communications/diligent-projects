@@ -374,6 +374,7 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
     overall: finalBilling(checkedAdd(contractCents, costPlusTotals.estimateCents), billedToDate),
   } : undefined;
   const ownerAmounts = book.ownerItemAdjustments?.length ? ownerContractAmounts(book) : null;
+  const includedAdjustments = book.acceptedPackets?.at(-1)?.ownerAdjustmentCount ?? 0;
   const packet: ReturnType<typeof buildDrawPacket> = {
     schema: 'draw-packet/v2',
     amountsIncludeTax: true,
@@ -393,7 +394,9 @@ export function buildDrawPacket(book: DrawBook, drawId: string, meta: PacketMeta
     pricing: book.pricing ?? 'fixed_price',
     costPlus,
     costs,
-    ...(ownerAmounts && { ownerAdjustments: { ...ownerAmounts, entries: book.ownerItemAdjustments!.map(({ owner, at, deltaCents }) => ({ label: owner.label, at, deltaCents })) } }),
+    ...(ownerAmounts && { ownerAdjustments: { ...ownerAmounts, entries: book.ownerItemAdjustments!.map(({ owner, at, deltaCents }, index) => ({
+      label: owner.label, at, deltaCents, ...(index < includedAdjustments && { includedInAcceptance: true as const }),
+    })) } }),
     ...(book.amountsIncludeTax ? { paper: freezeDrawPaper(sections, meta.authorization,
       billedChangeOrders(changeOrders).length ? meta.changeOrderAuthorization : undefined, hadPool) } : {}),
     charges: totals.charges,

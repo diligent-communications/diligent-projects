@@ -1,6 +1,7 @@
 import type { MouseEvent, ReactNode } from 'react';
 import { sheetMoney } from '../draws/DrawHelperPanel';
 import type { DrawsStanding } from '../draws/http-transport';
+import { operativeContractLabel, ownerContractAmounts, ownerContractLabel, workingDrawAllocationLabel } from '../draws/owner-items.ts';
 import type { JobListEntry } from '../jobs/list';
 import { maxDetailLength, maxJobNotesLength } from '../jobs/limits';
 import type { JobDocument, JobSnapshot, LocalRecord } from '../jobs/revision';
@@ -56,12 +57,18 @@ function JobFacts({ snapshot, standing, stage, schedule, onStart }: {
   const figures = jobMoney(snapshot, standing, stage);
   const contract = figures.kind === 'contract';
   const summary = contract ? figures.summary : null;
+  const book = standing?.kind === 'accepted' ? standing.state.book : null;
+  const ownerAmounts = book?.ownerItemAdjustments?.length ? ownerContractAmounts(book) : null;
   const status = typeof schedule === 'object' ? schedule : null;
   const next = status?.next;
   return <nav className="job-facts no-print" aria-label="Job facts">
     <Fact label="Stage" href={contract ? drawsHref : estimateHref}>{stageText(stage) ?? 'Unavailable'}</Fact>
     {contract ? <>
-      <Fact label="Contract" href={drawsHref}>{money(summary?.contractCents)}</Fact>
+      {ownerAmounts && <>
+        <Fact label={ownerContractLabel(ownerAmounts.basis)} href={jobHref(jobId, 'preview')}>{money(ownerAmounts.signedCents)}</Fact>
+        <Fact label={operativeContractLabel} href={drawsHref}>{money(ownerAmounts.operativeCents)}</Fact>
+      </>}
+      <Fact label={ownerAmounts ? workingDrawAllocationLabel : 'Contract'} href={drawsHref}>{money(summary?.contractCents)}</Fact>
       <Fact label="Billed" href={drawsHref}>{money(summary?.billedCents)}
         {summary?.contractCents != null && summary.contractCents > 0 ? ` (${Math.round(summary.billedCents / summary.contractCents * 100)}%)` : ''}
       </Fact>

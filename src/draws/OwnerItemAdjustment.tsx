@@ -4,18 +4,19 @@ import { billDocumentFromReadAnswer, bytesToBase64, newRequestId } from './clien
 import { readChosenFile, showDocument } from './draws-documents.ts';
 import { callDrawsOperation } from './http-transport.ts';
 import { checkedSum, formatMoney, type DrawBook, type OwnerContractAmounts, type OwnerItemAdjustment } from './model.ts';
+import { operativeContractLabel, ownerContractLabel } from './owner-items.ts';
 import { sha256HexBytes } from './packet.ts';
 
 type AdjustmentTarget = { lineId: string; action: OwnerItemAdjustment['action'] };
 type Quote = Pick<OwnerItemAdjustment, 'estimateRevision' | 'packetDigest' | 'signedCents' | 'deltaCents' | 'line' | 'cleared'> &
-  { baseRevision: number; operativeCents: number };
+  Pick<OwnerContractAmounts, 'basis' | 'operativeCents'> & { baseRevision: number };
 const actionLabel = (action: AdjustmentTarget['action']) => action === 'mark' ? 'Mark as owner item' : 'Return to billing';
 const signedChange = (cents: number) => `${cents > 0 ? '+' : ''}${formatMoney(cents)}`;
 
 export function OwnerContractFacts({ amounts, projectCost }: { amounts: OwnerContractAmounts; projectCost?: number | null }) {
   return <div className="estimate-head-figures head-figure no-print" role="group" aria-label="Owner-item contract amounts">
-    <span>Signed contract <strong className="money">{formatMoney(amounts.signedCents)}</strong></span>
-    <span>Operative contract <strong className="money">{formatMoney(amounts.operativeCents)}</strong></span>
+    <span>{ownerContractLabel(amounts.basis)} <strong className="money">{formatMoney(amounts.signedCents)}</strong></span>
+    <span>{operativeContractLabel} <strong className="money">{formatMoney(amounts.operativeCents)}</strong></span>
     {projectCost !== undefined && <span>Project cost <strong className="money">{formatMoney(projectCost)}</strong></span>}
   </div>;
 }
@@ -61,7 +62,7 @@ export function OwnerItemReview({ jobId, lineId, action, onClose, onSaved }: Adj
     {quote ? <>
       <p><strong>{quote.line.label}</strong></p>
       <dl className="helper-rows">
-        <div><dt>Signed contract</dt><dd>{formatMoney(quote.signedCents)}</dd></div>
+        <div><dt>{ownerContractLabel(quote.basis)}</dt><dd>{formatMoney(quote.signedCents)}</dd></div>
         <div><dt>Adjustment</dt><dd>{signedChange(quote.deltaCents)}</dd></div>
         <div><dt>New operative contract</dt><dd><strong>{formatMoney(quote.operativeCents)}</strong></dd></div>
       </dl>

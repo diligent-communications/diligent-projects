@@ -93,6 +93,7 @@ export type EstimateLockStatus = {
   contingencyCents: number | null;
   history: EstimateLockEvent[];
   acceptedDraft: EstimateDraft | null;
+  acceptedProjectCostCents?: number | null;
   packet: Packet | null;
   proposalPaper?: { sha256: string; previewSha256: string } | null;
   contractPaper?: { sha256: string; previewSha256: string } | null;

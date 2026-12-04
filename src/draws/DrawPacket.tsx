@@ -7,6 +7,7 @@
  * implies a payment balance, because the invoice above it carries the charge.
  */
 import { checkedAdd, checkedSum, drawChargeLabels, drawTaxLabel, formatMoney, formatRate, type FinalBilling } from './model.ts';
+import { operativeContractLabel, ownerContractLabel, workingDrawAllocationLabel } from './owner-items.ts';
 import { approvedContingencyText, formatVariance, packetChangeOrderLabel, packetIssueDateText, remainingContingencyText, type DrawPacketView } from './packet.ts';
 
 function BillingHeadings({ final }: { final: boolean }) {
@@ -33,6 +34,7 @@ function CloseoutRows({ total, funded = true }: { total: FinalBilling; funded?: 
 
 export function DrawPacket({ packet, preview = false, supporting = false }: { packet: DrawPacketView; preview?: boolean; supporting?: boolean }) {
   const { totals, contingency } = packet;
+  const adjusted = packet.schema === 'draw-packet/v2' ? packet.ownerAdjustments : undefined;
   const final = packet.final ? totals.final : undefined;
   const inclusive = packet.amountsIncludeTax === true;
   const costPlus = packet.schema === 'draw-packet/v2' ? packet.costPlus ?? [] : [];
@@ -72,8 +74,12 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
       <section className="packet-contract" aria-label="Contract summary">
         <h3>Contract summary</h3>
         <dl className="draw-totals">
+          {adjusted && <>
+            <div><dt>{ownerContractLabel(adjusted.basis)}</dt><dd>{formatMoney(adjusted.signedCents)}</dd></div>
+            <div><dt>{operativeContractLabel}</dt><dd>{formatMoney(adjusted.operativeCents)}</dd></div>
+          </>}
           <div>
-            <dt>Fixed-price contract</dt>
+            <dt>{adjusted ? 'Fixed-price Draw lines' : 'Fixed-price contract'}</dt>
             <dd>{formatMoney(totals.fixedPrice.approvedCents)}</dd>
           </div>
           {packet.schema === 'draw-packet/v2' && packet.changeOrders.length > 0 ? (
@@ -87,7 +93,7 @@ export function DrawPacket({ packet, preview = false, supporting = false }: { pa
             <dd>{approvedContingencyText(packet)}</dd>
           </div>
           <div className="is-total">
-            <dt>Contract total</dt>
+            <dt>{adjusted ? workingDrawAllocationLabel : 'Contract total'}</dt>
             <dd data-contract-cents={totals.contractCents}>{formatMoney(totals.contractCents)}</dd>
           </div>
           <div>

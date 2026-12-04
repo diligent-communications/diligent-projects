@@ -171,6 +171,7 @@ function EstimateSortMenu({ sort, onChange }: { sort: EstimateSort; onChange: (s
 export function EstimateScreen({
   draft,
   amountLocked = false,
+  acceptedProjectCostCents,
   drawBook,
   onChange,
   pending,
@@ -182,6 +183,7 @@ export function EstimateScreen({
 }: {
   draft: EstimateDraft;
   amountLocked?: boolean;
+  acceptedProjectCostCents?: number | null;
   drawBook?: DrawBook;
   onChange: (recipe: (draft: EstimateDraft) => EstimateDraft) => void;
   /** Typed quantity and manual cost text not yet in the draft. The job screen holds it so it survives switching screens. */
@@ -1141,7 +1143,8 @@ export function EstimateScreen({
   const ownerAmounts = drawBook?.ownerItemAdjustments?.length ? ownerContractAmounts(drawBook) : null;
   return (
     <section className="estimate-screen" ref={screen} onKeyDownCapture={moveByKey}>
-      {ownerAmounts && <OwnerContractFacts amounts={ownerAmounts} projectCost={estimateProjectCost(estimateRows(template, draft), structured).cents} />}
+      {ownerAmounts && <OwnerContractFacts amounts={ownerAmounts} projectCost={acceptedProjectCostCents !== undefined
+        ? acceptedProjectCostCents : estimateProjectCost(estimateRows(template, draft), structured).cents} />}
       {ownerAdjustment && drawBook && onOwnerAdjusted && <OwnerItemReview jobId={drawBook.jobId} {...ownerAdjustment}
         onSaved={onOwnerAdjusted} onClose={() => setOwnerAdjustment(null)} />}
       <SheetGrid

@@ -252,6 +252,8 @@ export type ContractSigning = {
 export type AcceptedEstimatePacket = {
   estimateRevision: number;
   acceptedAt: string;
+  /** Receipt prefix already represented by this accepted packet's scope. */
+  ownerAdjustmentCount?: number;
   packet: Omit<import('../jobs/packet.ts').Packet, 'contract'> & {
     digest: string;
     contract: Omit<NonNullable<import('../jobs/packet.ts').Packet['contract']>, 'terms'> & {
@@ -294,7 +296,7 @@ export type OwnerItemAdjustment = {
   cleared: { drawId: string; currentCents: number; percentCompleteBps: number | null }[];
 };
 
-export type OwnerContractAmounts = { signedCents: number; operativeCents: number; adjustmentCents: number };
+export type OwnerContractAmounts = { signedCents: number; operativeCents: number; adjustmentCents: number; basis: 'accepted' | 'signed' };
 
 export type DrawBook = {
   /** Current owner-supplied scope, outside working contractor billing. */
@@ -491,7 +493,10 @@ export type DrawPacketSnapshot = DrawPacketVersion & {
   invoiceCharges?: InvoiceCharge[];
   /** New issues freeze one net invoice line for each billed Schedule of Values row. */
   invoiceLines?: DrawInvoiceLine[];
-  ownerAdjustments?: OwnerContractAmounts & { entries: { label: string; at: string; deltaCents: number }[] };
+  ownerAdjustments?: Omit<OwnerContractAmounts, 'basis'> & {
+    basis?: OwnerContractAmounts['basis'];
+    entries: { label: string; at: string; deltaCents: number; includedInAcceptance?: true }[];
+  };
   groups: PacketGroup[];
   /**
    * Whether the Contingency pool was funded when the packet was built. Frozen and digested with the

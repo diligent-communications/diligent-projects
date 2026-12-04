@@ -567,7 +567,7 @@ test('accepted owner adjustment clears $25 once, returns exactly $250, and prese
     },
   } }));
   const estimateRevision = 1;
-  ok(call('estimate.accept', { estimateRevision, requestId: 'accept' }));
+  ok(call('estimate.accept', { estimateRevision, requestId: 'accept', contingencyCents: 5000 }));
   const { digest: packetDigest } = ok(call('estimate.lock_status')).packet as Packet;
   ok(write('contract.keep_paper', 'keep', { estimateRevision, packetDigest }));
   const contractPaperSha256 = ok(call('paper.contract')).sha256;
@@ -589,10 +589,14 @@ test('accepted owner adjustment clears $25 once, returns exactly $250, and prese
       assert.equal(createHash('sha256').update(Buffer.from(bytesBase64 as string, 'base64')).digest('hex'), sha256);
       return { sha256, bytesBase64 };
     });
-    const signedCopy = ok(call('contract.read_signed_copy')).data;
+    const signedCopy = ok(call('contract.read_signed_copy', { signingId: 'sign' })).data;
     return { packet, signings, copies, signedCopy, historical: record().book.draws[0], estimate: store.readJob(jobId) };
   };
   const historical = readHistory();
+  ok(write('draws.add_change_order', 'change', { changeOrder: {
+    changeOrderId: 'change', description: 'Synthetic added work', amountCents: 2500, taxable: false,
+  } }));
+  ok(write('draws.approve_change_order', 'approve-change', { changeOrderId: 'change', approvedBy: 'Synthetic Customer', approvedOn: '2020-01-01' }));
   const drawId = 'working';
   ok(write('draws.create_draft', 'draft', { drawId }));
   ok(write('draws.set_line_amount', 'fixture-amount', { drawId, lineId: 'fixture', currentCents: 2500 }));
@@ -622,7 +626,7 @@ test('accepted owner adjustment clears $25 once, returns exactly $250, and prese
     [35000, -25000, 20000, agent, '2026-01-02T03:04:05.000Z']);
   assert.deepEqual(book.draws[1]?.entries, before.book.draws[1]?.entries.filter(({ lineId }) => lineId !== 'fixture'));
   assert.deepEqual(book.draws[2]?.entries, before.book.draws[2]?.entries.filter(({ lineId }) => lineId !== 'fixture'));
-  assert.deepEqual(book.lines.map(({ lineId }) => lineId), ['framing']);
+  assert.deepEqual(book.lines.map(({ lineId }) => lineId), ['framing', 'change']);
   const command = { type: 'set_line_amount', drawId, lineId: 'fixture', currentCents: 1700 } as const;
   const local = enqueue(localFromServer(jobId, { book: before.book, revision: before.revision, invoices: {} }), command, () => 'offline-amount');
   assert.ok(local.ok);
@@ -631,7 +635,7 @@ test('accepted owner adjustment clears $25 once, returns exactly $250, and prese
   const next = nextSend(recovered)!;
   refused(call('draws.set_line_amount', { baseRevision: next.baseRevision, requestId: next.requestId, drawId, lineId: 'fixture', currentCents: 1700 }),
     'owner_item_not_billable');
-  const reduced = { signedCents: 35000, operativeCents: 10000, adjustmentCents: -25000 };
+  const reduced = { signedCents: 35000, operativeCents: 10000, adjustmentCents: -25000, basis: 'signed' };
   assert.deepEqual(ok(call('estimate.read')).projectCost, { cents: 30000, incompleteCount: 0 });
   assert.deepEqual(ok(call('estimate.read')).ownerContract, reduced);
   assert.equal(ok(call('estimate.read', { revision: estimateRevision })).ownerContract, undefined);
@@ -640,9 +644,17 @@ test('accepted owner adjustment clears $25 once, returns exactly $250, and prese
   }
   const draftPacket = buildDraftPacketPreview(book, drawId);
   assert.deepEqual(draftPacket.ownerAdjustments, { ...reduced, entries: [{ label: 'Fixture', at: receipt.at, deltaCents: -25000 }] });
-  assert.equal(draftPacket.totals.contractCents, 10000);
+  assert.equal(draftPacket.totals.contractCents, 17500);
   assert.deepEqual(draftPacket.invoiceLines?.map(({ lineId }) => lineId), ['framing']);
-  assert.match(JSON.stringify(drawPaper(draftPacket, syntheticContractBusiness)), /Owner item adjustments/);
+  const draftPaper = drawPaper(draftPacket, syntheticContractBusiness);
+  const cover = draftPaper.sections?.[0];
+  assert.ok(cover?.kind === 'page');
+  const contractMetrics = cover.blocks.flatMap((block) => block.kind === 'metric-boxes' ? block.entries : []);
+  assert.deepEqual(contractMetrics.slice(0, 3), [
+    { label: 'Signed contract', value: '$350.00' }, { label: 'Operative contract', value: '$100.00' },
+    { label: 'Working Draw allocation', value: '$175.00' },
+  ]);
+  assert.match(JSON.stringify(draftPaper), /Owner item adjustments/);
   assert.match(String(ok(call('paper.draw', { drawId })).sha256), /^[a-f0-9]{64}$/);
   refused(write('draws.set_line_amount', 'bill-owner', { drawId, lineId: 'fixture', currentCents: 1 }), 'owner_item_not_billable');
   assert.deepEqual(readHistory(), historical);
@@ -660,10 +672,46 @@ test('accepted owner adjustment clears $25 once, returns exactly $250, and prese
   assert.deepEqual(returned.book.draws[1]?.entries, book.draws[1]?.entries);
   assert.deepEqual(returned.book.draws[2]?.entries, book.draws[2]?.entries);
   assert.deepEqual(returned.book.ownerItemAdjustments?.map(({ deltaCents }) => deltaCents), [-25000, 25000]);
-  assert.deepEqual(ok(call('estimate.read')).ownerContract, { signedCents: 35000, operativeCents: 35000, adjustmentCents: 0 });
+  assert.deepEqual(ok(call('estimate.read')).ownerContract, { signedCents: 35000, operativeCents: 35000, adjustmentCents: 0, basis: 'signed' });
   assert.equal(ok(call('draws.adjust_owner_item', marked)).replayed, true);
   assert.deepEqual(record(), returned);
   assert.deepEqual(readHistory(), historical);
+
+  ok(call('draws.adjust_owner_item', { ...quote('mark'), requestId: 'mark-for-reacceptance' }));
+  ok(write('estimate.unlock', 'unlock-without-edit', { reason: 'Synthetic check without editing the estimate' }));
+  ok(call('estimate.accept', { estimateRevision, requestId: 'accept-without-edit' }));
+  assert.equal((ok(call('estimate.lock_status')).packet as Packet).digest, packetDigest);
+  assert.deepEqual(ok(call('estimate.read')).ownerContract, reduced);
+  ok(write('estimate.unlock', 'unlock', { reason: 'Update unrelated proposal wording' }));
+  const revised = revisionOf(call('proposal.set_overview', { baseRevision: estimateRevision, requestId: 'revise-overview', overview: 'Revised synthetic overview.' }));
+  ok(call('estimate.accept', { estimateRevision: revised, requestId: 'accept-revised' }));
+  const newLock = ok(call('estimate.lock_status'));
+  const latest = newLock.packet as Packet;
+  assert.deepEqual(latest.lines.map(({ id }) => id), ['framing'], 'new acceptance lists only contractor scope');
+  assert.equal(latest.contractorChargeCents, 10000);
+  assert.deepEqual(latest.ownerPaid.map(({ text, costCents }) => [text, costCents]), [['Fixture', 20000]]);
+  assert.equal(readEstimateDraft(newLock.acceptedDraft as NonNullable<JobSnapshot['draft']>).lines.find(({ lineId }) => lineId === 'fixture')?.ownerSupplied, true);
+  assert.equal(newLock.acceptedProjectCostCents, 30000);
+  assert.equal((ok(call('paper.estimate', { revision: revised, preview: true })).preview as ProposalPaperDocument).model.ownerSupplied[0]?.text, 'Fixture');
+  const composed = ok(call('paper.contract', { revision: revised, preview: true })).preview as { proposal: ProposalPaperDocument };
+  assert.equal(composed.proposal.model.ownerSupplied[0]?.text, 'Fixture');
+  assert.equal((ok(call('draws.get_book')).data as { summary: { contractCents: number } }).summary.contractCents, 17500);
+  assert.equal((ok(call('estimate.read')).ownerContract as { operativeCents: number }).operativeCents, 10000);
+  const newStanding = ok(call('contract.read')).data as { status: string; ownerContract: { signedCents: number; operativeCents: number }; signings: unknown[] };
+  assert.equal(newStanding.status, 'needs_signature');
+  assert.deepEqual(newStanding.ownerContract, { signedCents: 10000, operativeCents: 10000, adjustmentCents: 0, basis: 'accepted' });
+  const newDraw = buildDraftPacketPreview(record().book, drawId);
+  assert.equal(newDraw.ownerAdjustments?.basis, 'accepted');
+  assert.ok(newDraw.ownerAdjustments?.entries.every((entry) => entry.includedInAcceptance));
+  assert.match(JSON.stringify(drawPaper(newDraw, syntheticContractBusiness)), /Included in acceptance/);
+  assert.deepEqual(newStanding.signings, historical.signings);
+  assert.equal((ok(call('preview.read', { revision: estimateRevision })).packet as Packet).digest, packetDigest);
+  assert.deepEqual(readHistory().copies, historical.copies);
+  assert.deepEqual(ok(call('contract.read_signed_copy', { signingId: 'sign' })).data, historical.signedCopy);
+  assert.equal(quote('return').deltaCents, 25000);
+  ok(call('draws.adjust_owner_item', { ...quote('return'), requestId: 'return-after-reacceptance' }));
+  assert.equal((ok(call('estimate.read')).ownerContract as { operativeCents: number }).operativeCents, 35000);
+  assert.deepEqual(record().book.draws[1]?.entries, book.draws[1]?.entries);
 }));
 
 test('accepted owner adjustments use the exact taxable group and the first verified dormant basis', () => withStore((store) => {
@@ -697,6 +745,17 @@ test('accepted owner adjustments use the exact taxable group and the first verif
     assert.equal(group.group?.taxableGrossCents, 27063);
     assert.deepEqual(group.group?.children.map(({ lineId }) => lineId), ['fixture', 'fixture-2']);
     assert.equal((ok(call('estimate.read')).ownerContract as { operativeCents: number }).operativeCents, 37063);
+    if (initiallyOwned) {
+      ok(call('estimate.unlock', { baseRevision: record().revision, requestId: 'revise-owner-budget', reason: 'Synthetic owner cost update' }));
+      edit('estimate.put_line', { lineId: 'fixture', unitCostCents: 17500 });
+      ok(call('estimate.accept', { estimateRevision: revision, requestId: 'accept-revised-budget' }));
+      const lock = ok(call('estimate.lock_status'));
+      const packet = lock.packet as Packet;
+      assert.equal(packet.ownerPaid.length, 0, 'return stays in contractor scope on the new acceptance');
+      assert.equal(packet.contractorChargeCents, 37063, 'the accepted contractor price uses its original dormant terms');
+      assert.equal(lock.acceptedProjectCostCents, 32500, 'the revised raw project cost stays visible');
+      assert.equal((ok(call('estimate.read')).ownerContract as { operativeCents: number }).operativeCents, 37063);
+    }
   }
 }));
 
