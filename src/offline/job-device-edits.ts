@@ -119,6 +119,27 @@ export function retrySync(workspace: JobWorkspace): Promise<LocalRecord | null> 
 
 export type JobChoice = 'keep_this_tab' | 'use_other_tab' | 'keep_browser_copy' | 'use_api_copy' | 'retry';
 
+/** The cell a mounted Revert link belongs to, with what it holds as shown on the screen. */
+export type TypedRevertTarget = {
+  field: 'quantity' | 'manual_cost';
+  lineId: string;
+  /** The typed text that is not applied. */
+  text: string;
+  /** The applied value the text was typed against: the Qty cell's text, or the manual cost in cents. */
+  applied: string | number | null;
+  /** The message beside the Revert link. */
+  message: string;
+};
+
+/**
+ * A Revert link the Estimate screen shows for typed Quantity or Manual cost text. `revert` drops that text only while
+ * the cell still holds `expected`, and reports whether it did; newer typing is never discarded.
+ */
+export type TypedRevertChoice = TypedRevertTarget & { revert: (expected: string) => boolean };
+
+const revertKey = ({ field, lineId }: Pick<TypedRevertTarget, 'field' | 'lineId'>) => `${field}/${lineId}`;
+const revertDetails = ({ field, lineId, text, applied, message }: TypedRevertTarget): TypedRevertTarget => ({ field, lineId, text, applied, message });
+
 /** The choices the recovery panel and the status footer show for this copy right now. */
 export function jobOffers(record: LocalRecord, screenOpen: boolean, checking: boolean): Array<DeviceOffer & { action: JobChoice }> {
   if (!screenOpen) return [];
@@ -211,6 +232,10 @@ const unavailable = () => deviceRefusal('action_unavailable', 'This choice is no
 const notLive = () => deviceRefusal('device_not_live', 'The job is no longer open on this tab.');
 const appliedOnDevice = { status: 'applied_on_device' } as const;
 const unknownAfterApply = { status: 'outcome_unknown', appliedOnDevice: true } as const;
+/** A queued change the page has not been seen to make: it may still run, so nothing is claimed. */
+const unknownNotConfirmed = { status: 'outcome_unknown', appliedOnDevice: false } as const;
+/** How long a typed Revert waits for the page to render its queued drop before its outcome is unknown. */
+const revertSettleMs = 2000;
 
 /** The outcome of a choice that queued a save: the confirmed revision, the save's refusal, or unknown. */
 function afterFlush(flushed: LocalRecord | null): DeviceOutcome {
@@ -237,7 +262,8 @@ export function createJobDeviceActions(options: {
   workspace: JobWorkspace;
   /** True while this tab shows the job's Job, Estimate or Preview screen, where the choices are offered. */
   screenOpen: () => boolean;
-  typed: () => ReturnType<typeof typedText>;
+  /** The Job page's typed text as it last rendered. */
+  pending: () => PendingEstimateEdits;
   flush?: typeof flushJob;
   lock?: typeof withDeviceSubjectLock;
 }) {
@@ -246,22 +272,89 @@ export function createJobDeviceActions(options: {
   const subject = `job.${writerId}/${jobId}`;
   const lock = options.lock ?? withDeviceSubjectLock;
   const flush = options.flush ?? flushJob;
+  // Each mounted Revert link for this job, by cell. The sheet row and the pane can show the same cell's link at once.
+  const mountedReverts = new Map<string, TypedRevertChoice[]>();
+
+  /** Called by a mounted Revert link; the returned function is called when the link goes away. */
+  function registerRevert(choice: TypedRevertChoice) {
+    const key = revertKey(choice);
+    mountedReverts.set(key, [...mountedReverts.get(key) ?? [], choice]);
+    return () => {
+      const left = (mountedReverts.get(key) ?? []).filter((item) => item !== choice);
+      if (left.length) mountedReverts.set(key, left);
+      else mountedReverts.delete(key);
+    };
+  }
+
+  /** The Revert links the screen shows now, one per cell, each with its action name. Empty off the job's screens. */
+  function typedReverts() {
+    if (!options.screenOpen()) return [];
+    const shown = [...mountedReverts.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, choices]) => choices.at(-1)!);
+    const counts = { quantity: 0, manual_cost: 0 };
+    return shown.map((choice) => ({
+      action: `revert_${choice.field}_${++counts[choice.field]}`,
+      target: revertDetails(choice),
+      choice,
+    }));
+  }
 
   async function observe() {
     const record = workspace.get();
     if (!record) return null;
     const stored = await workspace.load(jobId);
-    const actions = jobOffers(record, options.screenOpen(), workspace.checking());
+    const reverts = typedReverts();
+    const actions: DeviceOffer[] = [
+      ...jobOffers(record, options.screenOpen(), workspace.checking()),
+      ...reverts.map(({ action }) => ({ action, label: 'Revert' })),
+    ];
     const durable = record.stored && !record.browserSaveError;
     const value = {
       source: 'live', tab: writerId, ...recordValue(record),
       durable,
       storedCopy: stored && { localRevision: stored.localRevision, baseRevision: stored.baseRevision, saveState: stored.saveState, writer: stored.writerId ?? null },
       notStored: stored && !sameJobSnapshot(stored.snapshot, record.snapshot) ? snapshotDifferences(record.snapshot, stored.snapshot) : [],
-      typedText: options.typed(),
+      typedText: typedText(options.pending()),
+      reverts: reverts.map(({ action, target }) => ({ action, ...target })),
     };
     const input = canonicalJson({ value, actions });
     return { record, actions, value, input, version: await versionOf(input) };
+  }
+
+  /** The cell's typed text as the Job page last rendered it, even text equal to the applied value; undefined once it holds none. */
+  function renderedText({ field, lineId }: TypedRevertTarget) {
+    const pending = options.pending();
+    return (field === 'quantity' ? pending.quantityFields[lineId] : pending.manualCostFields[lineId])?.text;
+  }
+
+  /**
+   * Revert one cell's typed text exactly as the screen's link does, for the cell, text and applied value that were
+   * read. The link must still be mounted with the same target now, after every awaited read.
+   *
+   * The link only queues the screen's guarded drop, and React applies queued updates in the order they were made. So
+   * the outcome is the cell the page renders once the drop has been decided:
+   * - other text: a newer value came first, or a person typed after it, so the person's text stands;
+   * - no text, on the draft that was read: only this drop removes it there, since a person's own Revert or Enter made
+   *   after the link answered is ordered after it, and applying a value changes the draft;
+   * - no text on a changed draft: the page may have pruned or applied it, so this drop is not claimed;
+   * - the drop not rendered within the wait: it may still run, so nothing is claimed.
+   */
+  async function revertTyped(action: string, observed: TypedRevertTarget, draft: LocalRecord['snapshot']['draft'], applied: () => void): Promise<DeviceOutcome> {
+    const current = typedReverts().find((item) => item.action === action);
+    if (!current || canonicalJson(current.target) !== canonicalJson(observed)) return changed();
+    if (!current.choice.revert(observed.text)) return changed();
+    const deadline = Date.now() + revertSettleMs;
+    let text = renderedText(observed);
+    // While the cell still shows the observed text the guarded drop has not rendered: it drops that exact text.
+    while (text === observed.text) {
+      // The drop is still queued and may yet run.
+      if (Date.now() > deadline) return unknownNotConfirmed;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      text = renderedText(observed);
+    }
+    if (text !== undefined) return changed();
+    if (workspace.get()?.snapshot.draft !== draft) return unknownNotConfirmed;
+    applied();
+    return appliedOnDevice;
   }
 
   async function choose(action: JobChoice, applied: () => void): Promise<DeviceOutcome> {
@@ -317,7 +410,12 @@ export function createJobDeviceActions(options: {
         if (!live()) return notLive();
         const offer = observed.actions.find(({ action }) => action === command.action);
         if (!offer) return unavailable();
-        return choose(offer.action, applied);
+        const typed = observed.value.reverts.find(({ action }) => action === offer.action);
+        if (typed) {
+          const { action, ...target } = typed;
+          return revertTyped(action, target, observed.record.snapshot.draft, applied);
+        }
+        return choose(offer.action as JobChoice, applied);
       });
     },
   };
@@ -327,6 +425,6 @@ export function createJobDeviceActions(options: {
     return lock(jobLockSubject(jobId), async () => run());
   }
 
-  return { adapter, chooseHuman };
+  return { adapter, chooseHuman, registerRevert };
 }
 
