@@ -1,18 +1,19 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { registerDeviceAdapter } from '../offline/device-edits-bridge.ts';
+import { holdDeviceScreen, registerDeviceAdapter } from '../offline/device-edits-bridge.ts';
 import { isDevicePageOrigin } from '../offline/device-edits.ts';
 import { createDrawsDeviceActions, type DrawsQueueChoice } from '../offline/draws-device-edits.ts';
-import { createSyncController, type SyncController } from '../offline/sync-controller.ts';
+import type { SyncController } from '../offline/sync-controller.ts';
+import { ViewHead } from '../shell/AppShell.tsx';
 import { drawsDeviceStatus, removeStatusItem, setStatusItem } from '../shell/status.ts';
 import type { CommandHandler } from './client.ts';
 import { browserDrawsDraftStorage, peekDrawsDraft } from './draft-storage.ts';
-import { drawsDraftTransport, syncDrawsOnce } from './draft-sync.ts';
+import { createDrawsSyncController, drawsDraftTransport } from './draft-sync.ts';
 import { DrawsScreen } from './DrawsScreen.tsx';
 import { drawsBillingReads, drawsScreenHooks } from './http-transport.ts';
 import { formatMoney, formatRate } from './model.ts';
 import {
   adoptNewerServer, canRunOnline, drawsDifferences, enqueue, localFromServer,
-  recoverStaleSending, shownBook, worksOffline, type DrawsBase, type LocalDraws, type OfflineDrawCommand,
+  shownBook, worksOffline, type DrawsBase, type LocalDraws, type OfflineDrawCommand,
 } from './offline-draft.ts';
 import { DrawsDeviceChoices } from './useDraft.ts';
 
@@ -105,7 +106,23 @@ function ResolutionStrip({ record, check, choose }: {
   );
 }
 
-export function DrawsWorkspace({ jobId, base, source, initialDrawId }: { jobId: string; base: DrawsBase; source: 'server' | 'device'; initialDrawId: string | null }) {
+type WorkspaceProps = { jobId: string; base: DrawsBase; source: 'server' | 'device'; initialDrawId: string | null };
+
+/**
+ * Draws for one job, once this tab holds the job's Draws screen. On a paired desktop, the shell's background owner in
+ * any tab may be running an agent's choice on the same stored draft; until it ends, the screen stays on its opening line
+ * and neither loads, edits, syncs nor saves the draft. Then it opens on the draft the choice left. Other jobs open at
+ * once, and off the paired origin there is nothing to wait for.
+ */
+export function DrawsWorkspace(props: WorkspaceProps) {
+  const { jobId } = props;
+  const [owned, setOwned] = useState<string | null>(null);
+  useEffect(() => holdDeviceScreen(`draws/${jobId}`, () => setOwned(jobId)), [jobId]);
+  if (owned !== jobId) return <><ViewHead title="Draws" /><p className="page-state" role="status">Opening Draws…</p></>;
+  return <OwnedDrawsWorkspace {...props} />;
+}
+
+function OwnedDrawsWorkspace({ jobId, base, source, initialDrawId }: WorkspaceProps) {
   const storage = useMemo(browserDrawsDraftStorage, []);
   const transport = useMemo(() => drawsDraftTransport(), []);
   const hooks = useMemo(() => drawsScreenHooks(jobId), [jobId]);
@@ -143,43 +160,7 @@ export function DrawsWorkspace({ jobId, base, source, initialDrawId }: { jobId: 
   }), [jobId, storage]);
 
   useEffect(() => {
-    // An unreadable API before any write leaves the edits Not sent. Once a write starts, only its
-    // idempotent replay can settle an unknown answer. Probe once for each drain, before its first write.
-    let checkedRevision: number | null = null;
-    let live = true;
-    const sync = createSyncController({ get: () => recordRef.current, set: setRecord }, {
-      needsWork: (current) => current.saveState === 'local' || current.saveState === 'uncertain'
-        || (current.saveState === 'conflict' && !current.conflict),
-      async step(access, options) {
-        const before = access.get();
-        if (before.saveState === 'local' && checkedRevision !== before.base.revision) {
-          let saved;
-          try {
-            saved = await transport.read(jobId);
-          } catch {
-            return 'unreachable';
-          }
-          const current = access.get();
-          if (!live || current.saveState !== 'local' || current.base.revision !== before.base.revision) return 'idle';
-          const next = adoptNewerServer(current, saved);
-          if (next !== current) {
-            access.set(next);
-            if (next.saveState !== 'local') return 'checked';
-          }
-        }
-        const outcome = await syncDrawsOnce(access, transport, options);
-        const latest = access.get();
-        checkedRevision = outcome === 'sent' && latest.saveState === 'local' ? latest.base.revision : null;
-        return outcome;
-      },
-      isSending: (current) => current.saveState === 'sending',
-      sendingAt: (current) => current.sendingAt,
-      recoverStaleSending,
-      refresh: (access, current) => current.saveState === 'synced' && transport.read(jobId).then(
-        (saved) => access.set(adoptNewerServer(access.get(), saved)),
-        () => {},
-      ),
-    });
+    const sync = createDrawsSyncController(jobId, { get: () => recordRef.current, set: setRecord }, transport);
     controller.current = sync;
     const check = () => void sync.checkNow();
     const visible = () => { if (document.visibilityState === 'visible') check(); };
@@ -187,7 +168,6 @@ export function DrawsWorkspace({ jobId, base, source, initialDrawId }: { jobId: 
     window.addEventListener('focus', check);
     document.addEventListener('visibilitychange', visible);
     return () => {
-      live = false;
       sync.dispose();
       controller.current = null;
       window.removeEventListener('online', check);

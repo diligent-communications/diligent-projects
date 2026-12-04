@@ -11,17 +11,10 @@
  *   sends its save before it answers: nothing is queued to surprise the person when they open Schedule later. If a
  *   screen opens in this tab meanwhile, the background stops writing and the screen settles the send from storage.
  */
-import { httpScheduleTransport } from '../schedule/http-transport.ts';
-import { browserScheduleDraftStorage, scheduleDraftKey, type ScheduleDraftStorage } from '../schedule/storage.ts';
+import { scheduleDraftKey, type ScheduleDraftStorage } from '../schedule/storage.ts';
 import { createScheduleSyncController, type ScheduleSyncController, type ScheduleTransport } from '../schedule/sync.ts';
-import { deviceRefusal, isDevicePageOrigin } from './device-edits.ts';
-import {
-  openDeviceScreens,
-  registerDeviceInventory,
-  withoutDeviceScreen,
-  type DeviceAdapter,
-  type DeviceInventory,
-} from './device-edits-bridge.ts';
+import { deviceRefusal } from './device-edits.ts';
+import type { DeviceAdapter, DeviceInventory } from './device-edits-bridge.ts';
 import { createScheduleDeviceActions } from './schedule-device-edits.ts';
 
 const draftPrefix = scheduleDraftKey('');
@@ -140,50 +133,4 @@ export function createScheduleProfile(options: ScheduleProfileOptions): DeviceIn
       return owner;
     });
   };
-}
-
-const shellLock = 'diligent.device-edits.shell';
-
-/**
- * Elect one tab of this profile as the shell owner and run the Schedule inventory there. When that tab closes, the
- * next waiting tab takes over. Pages off the paired loopback origin, or without Web Locks, do nothing.
- */
-export function startScheduleProfile() {
-  if (!isDevicePageOrigin(location.origin) || !navigator.locks) return;
-  const profile = createScheduleProfile({
-    storage: browserScheduleDraftStorage(),
-    transport: httpScheduleTransport(),
-    openScreens: openDeviceScreens,
-    withoutScreen: withoutDeviceScreen,
-    keys: () => {
-      const keys: string[] = [];
-      for (let index = 0; index < localStorage.length; index += 1) {
-        const key = localStorage.key(index);
-        if (key !== null) keys.push(key);
-      }
-      return keys;
-    },
-  });
-  let elected = false;
-  let resign = () => {};
-  const stand = () => {
-    const abort = new AbortController();
-    const term = new Promise<void>((resolve) => {
-      resign = () => {
-        abort.abort();
-        resolve();
-      };
-    });
-    navigator.locks.request(shellLock, { signal: abort.signal }, async () => {
-      elected = true;
-      await term;
-      elected = false;
-    }).catch(() => {});
-  };
-  registerDeviceInventory(() => elected ? profile() : Promise.resolve([]));
-  stand();
-  window.addEventListener('pagehide', () => resign());
-  window.addEventListener('pageshow', (event) => {
-    if (event.persisted) stand();
-  });
 }

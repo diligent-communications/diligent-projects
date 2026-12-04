@@ -3,8 +3,9 @@ import { callDrawsOperation } from './http-transport.ts';
 import { messageForCode } from './model.ts';
 import {
   adoptNewerServer, applyAccepted, applyRefused, applyStale, applyUnknown, canRunOnline, markSending, nextSend,
-  type DrawsBase, type DrawsSend, type LocalDraws,
+  recoverStaleSending, type DrawsBase, type DrawsSend, type LocalDraws,
 } from './offline-draft.ts';
+import { createSyncController, type SyncController, type SyncControllerOptions } from '../offline/sync-controller.ts';
 
 export type DrawsTransport = {
   send: (request: DrawsSend) => Promise<CommandResult>;
@@ -98,6 +99,61 @@ export function drawsDraftTransport(fetcher?: typeof fetch): DrawsTransport {
       const state = stateFromReadAnswer(await callDrawsOperation(name, input, fetcher));
       if (!state || state.revision === null || !Number.isSafeInteger(state.revision)) throw new Error('The saved Draw book could not be read.');
       return { book: state.book, revision: state.revision, invoices: state.invoices ?? {} };
+    },
+  };
+}
+
+/**
+ * The Draws sync controller for one job's device record: the open Draws screen and the shell's background owner drive
+ * the same record with it. An unreadable API before any write leaves the edits Not sent. Once a write starts, only its
+ * idempotent replay can settle an unknown answer. It probes once for each drain, before that drain's first write.
+ */
+export function createDrawsSyncController(
+  jobId: string,
+  access: { get: () => LocalDraws; set: (record: LocalDraws) => void },
+  transport: DrawsTransport,
+  options?: SyncControllerOptions,
+): SyncController {
+  let checkedRevision: number | null = null;
+  let live = true;
+  const sync = createSyncController(access, {
+    needsWork: (current) => current.saveState === 'local' || current.saveState === 'uncertain'
+      || (current.saveState === 'conflict' && !current.conflict),
+    async step(steps, stepOptions) {
+      const before = steps.get();
+      if (before.saveState === 'local' && checkedRevision !== before.base.revision) {
+        let saved;
+        try {
+          saved = await transport.read(jobId);
+        } catch {
+          return 'unreachable';
+        }
+        const current = steps.get();
+        if (!live || current.saveState !== 'local' || current.base.revision !== before.base.revision) return 'idle';
+        const next = adoptNewerServer(current, saved);
+        if (next !== current) {
+          steps.set(next);
+          if (next.saveState !== 'local') return 'checked';
+        }
+      }
+      const outcome = await syncDrawsOnce(steps, transport, stepOptions);
+      const latest = steps.get();
+      checkedRevision = outcome === 'sent' && latest.saveState === 'local' ? latest.base.revision : null;
+      return outcome;
+    },
+    isSending: (current) => current.saveState === 'sending',
+    sendingAt: (current) => current.sendingAt,
+    recoverStaleSending,
+    refresh: (steps, current) => current.saveState === 'synced' && transport.read(jobId).then(
+      (saved) => steps.set(adoptNewerServer(steps.get(), saved)),
+      () => {},
+    ),
+  }, options);
+  return {
+    ...sync,
+    dispose() {
+      live = false;
+      sync.dispose();
     },
   };
 }
