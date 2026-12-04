@@ -26,7 +26,7 @@ import { buildDraftPacketPreview, reprintPacket, sha256Hex, sha256HexBytes } fro
 import { drawJobSummary, lineFinish, wholeJobFigures } from '../src/draws/sheet-figures.ts';
 import { lookupBills, preflightBill, suggestMatches, unresolvedBills } from '../src/draws/vendor-bills.ts';
 import { effectiveMarkup, emptyAllowanceItems, formatCents, groupedEstimateAmounts, maxUnlockReasonLength, projectLine, readEstimateDraft } from '../src/estimate/model.ts';
-import { buildPacket, estimatePacketDigest, groupedEstimateEntries, type Packet } from '../src/jobs/packet.ts';
+import { buildPacket, estimatePacketDigest, groupedEstimateEntries, ownerEstimateItems, type Packet } from '../src/jobs/packet.ts';
 import { documentProblem, schedulePhaseTasks, scheduleTaskStatus, type IsoDate, type ScheduleTask } from '../src/schedule/model.ts';
 import {
   OperationFailure,
@@ -74,6 +74,7 @@ export class DrawsRefusal extends OperationFailure {
 const drawsRefusals: Record<string, number> = {
   unknown_draw: 404,
   unknown_line: 404,
+  owner_item_not_billable: 409,
   unknown_bill: 404,
   unknown_contingency_row: 404,
   unknown_change_order: 404,
@@ -130,7 +131,8 @@ const drawsRefusals: Record<string, number> = {
 /** Turn a Draws engine refusal into an operation refusal; anything else is thrown as it is. */
 function drawsFailure(error: unknown): never {
   if (error instanceof DrawsError) {
-    const message = error.code === 'final_other_drafts_open' && Array.isArray(error.details.drawIds)
+    const message = error.code === 'owner_item_not_billable' ? 'Owner items cannot be billed on Draws.'
+      : error.code === 'final_other_drafts_open' && Array.isArray(error.details.drawIds)
       ? `Issue or delete these drafts before issuing the Final Draw: ${error.details.drawIds.join(', ')}.`
       : errorMessage(error);
     throw new DrawsRefusal(error.code, message, Object.keys(error.details).length > 0 ? error.details : undefined);
@@ -841,7 +843,13 @@ function bookFromEstimate(job: StoredJob, contingencyCents: number | null, prici
   if (!customerLabel || !jobLabel) {
     throw new DrawsRefusal('estimate_incomplete', 'Enter the customer name and site before accepting the estimate; the Draw packets print them.', { jobId });
   }
-  const projected = draft.lines.map((line) => ({ line, amounts: projectLine(line, draft.defaultMarkupBps, draft.taxRateBps) }));
+  const ownerItems = ownerEstimateItems(draft);
+  const billable = draft.lines.filter((line) => !line.ownerSupplied);
+  if (!billable.length) throw new DrawsRefusal('estimate_incomplete', 'Keep at least one contractor line before accepting the estimate.');
+  if (ownerItems.length && pricing === 'cost_plus') {
+    throw new DrawsRefusal('owner_item_not_billable', 'Owner items in this estimate require Fixed-Price terms.');
+  }
+  const projected = billable.map((line) => ({ line, amounts: projectLine(line, draft.defaultMarkupBps, draft.taxRateBps) }));
   if (draft.taxRateBps === null && projected.some(({ line, amounts }) => line.taxable && amounts.chargeStatus === 'ready')) {
     throw new DrawsRefusal('tax_rate_missing', 'Choose a tax rate, including 0%, before accepting an estimate with taxable prices.');
   }
@@ -865,7 +873,9 @@ function bookFromEstimate(job: StoredJob, contingencyCents: number | null, prici
     throw new DrawsRefusal('estimate_reserved_id');
   }
   const estimateIds = new Set(draft.lines.map((line) => line.lineId));
+  const ownerIds = new Set(ownerItems.flatMap(({ lineId, children }) => [lineId, ...children.map((child) => child.lineId)]));
   for (const lineId of costPlusIds) {
+    if (ownerIds.has(lineId)) throw new DrawsRefusal('owner_item_not_billable', 'Owner items cannot be billed on Draws.', { lineId });
     if (!estimateIds.has(lineId)) throw new DrawsRefusal('unknown_line', undefined, { lineId });
   }
   for (const { item, id, children } of groups.values()) {
@@ -918,6 +928,7 @@ function bookFromEstimate(job: StoredJob, contingencyCents: number | null, prici
   });
   return {
     ...book,
+    ...(ownerItems.length ? { ownerItems } : {}),
     categories: book.categories.map((category) => {
       const source = estimateCategories.get(category.categoryId);
       return source ? { ...category, code: source.code } : category;
@@ -1227,6 +1238,7 @@ const readEstimateLock: OperationDefinition = {
     const packet = frozen?.packet ?? (saved?.snapshot.draft && template ? buildPacket(saved.snapshot, saved.revision, template) : null);
     return {
       ...lock,
+      canSetOwnerItems: context.owner === true && record === null,
       drawRevision: record?.revision ?? null,
       contingencyCents: record?.book.contingency.fundedCents ?? null,
       acceptedDraft: saved?.snapshot.draft ?? null,

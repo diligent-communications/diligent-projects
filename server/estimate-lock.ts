@@ -94,6 +94,23 @@ export function checkEstimateGrouping(store: JobStore, before: JobSnapshot, afte
   }
 }
 
+/** Unlocking accepted pricing does not open the owner-item adjustment path. */
+export function checkAcceptedOwnerItems(store: JobStore, before: JobSnapshot, after: JobSnapshot) {
+  if (before.draft === after.draft) return;
+  function identities(snapshot: JobSnapshot) {
+    const draft = readEstimateSnapshot(snapshot).draft;
+    const groups = new Set(draft?.items.filter(({ grouped }) => grouped).map(({ itemId }) => itemId));
+    return new Map(draft?.lines.filter(({ ownerSupplied }) => ownerSupplied).map(({ lineId, itemId }) =>
+      [lineId, JSON.stringify([itemId, groups.has(itemId)])]));
+  }
+  const prior = identities(before);
+  const next = identities(after);
+  if (prior.size === next.size && [...prior].every(([id, value]) => next.get(id) === value)) return;
+  if (drawsStoreFor(store).read(before.jobId)) {
+    throw new OperationFailure('estimate_locked', 'Owner items can only be changed on an estimate that has never been accepted.');
+  }
+}
+
 function lockedFields(draft: StructuredEstimate) {
   return [
     draft.templateId,
@@ -104,7 +121,7 @@ function lockedFields(draft: StructuredEstimate) {
     draft.categories.map(({ categoryId, code }) => [categoryId, code]),
     draft.items.map(({ itemId, categoryId, code, grouped, allowance, specification }) => [itemId, categoryId, code, grouped ?? false, allowance ?? false, specification ?? null]),
     draft.lines.map((line) => [
-      line.lineId, line.categoryId, line.itemId, line.unit, line.quantityThousandths, line.unitCostCents, line.markupBps, line.manualCostCents, line.link, line.taxable,
+      line.lineId, line.categoryId, line.itemId, line.unit, line.quantityThousandths, line.unitCostCents, line.markupBps, line.manualCostCents, line.link, line.taxable, line.ownerSupplied === true,
     ]),
   ];
 }

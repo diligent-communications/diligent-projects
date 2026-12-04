@@ -14,6 +14,8 @@ import {
   estimatePendingTotal,
   estimateRows,
   estimateTotalLabel,
+  estimateProjectCost,
+  setEstimateOwnerItem,
   formatCents,
   hasEstimateItems,
   isEstimateTaxRate,
@@ -97,7 +99,7 @@ import {
   type Workflow,
 } from './catalog.ts';
 import { hashBytes, isDocumentId, isStorageId, maxDocumentIdLength, type ApplyResult, type JobStore, type StagedDocument } from './job-store.ts';
-import { checkEstimateGrouping, checkEstimateLock, estimateLockState, requireEstimateUnlocked } from './estimate-lock.ts';
+import { checkAcceptedOwnerItems, checkEstimateGrouping, checkEstimateLock, estimateLockState, requireEstimateUnlocked } from './estimate-lock.ts';
 import { readAcceptedEstimatePacket, readDatedProposalSchedule } from './draws-operations.ts';
 import { drawsStoreFor } from './draws-store.ts';
 import { billingStoreFor } from './billing-store.ts';
@@ -182,7 +184,7 @@ function wholeNonNegative(value: unknown) {
 const snapshotKeys = ['jobId', 'customerName', 'customerEmail', 'customerPhone', 'siteLabel', 'notes', 'templateId', 'draft', 'documents'];
 const documentKeys = ['id', 'name', 'mediaType', 'byteLength', 'sha256'];
 const draftKeys = ['jobId', 'templateId', 'templateName', 'taxApplied', 'taxRateBps', 'categories', 'items', 'lines', 'proposal', 'defaultMarkupBps'];
-const lineFields = ['lineId', 'categoryId', 'itemId', 'name', 'unit', 'note', 'unitCostCents', 'markupBps', 'manualCostCents', 'link', 'taxable'];
+const lineFields = ['lineId', 'categoryId', 'itemId', 'name', 'unit', 'note', 'unitCostCents', 'markupBps', 'manualCostCents', 'link', 'taxable', 'ownerSupplied'];
 
 function unknownKey(value: Record<string, unknown>, allowed: string[]) {
   return Object.keys(value).find((key) => !allowed.includes(key)) ?? null;
@@ -315,6 +317,7 @@ export function snapshotProblem(jobId: string, value: unknown): string | null {
     const extraLineKey = unknownKey(line, lineKeys);
     if (extraLineKey) return `line ${line.lineId} ${extraLineKey} is not a line field`;
     if (Object.hasOwn(line, 'taxable') && typeof line.taxable !== 'boolean') return `line ${line.lineId} taxable must be true or false`;
+    if (Object.hasOwn(line, 'ownerSupplied') && line.ownerSupplied !== true) return `line ${line.lineId} ownerSupplied must be true or absent`;
     for (const key of ['categoryId', 'name', 'unit', 'note'] as const) {
       if (typeof line[key] !== 'string') return `line ${line.lineId} ${key} must be a string`;
     }
@@ -445,6 +448,14 @@ export function checkSnapshotTransition(
       return restored;
     }) } };
   }
+  if (next.draft) {
+    const savedOwnerIds = new Set(previousDraft?.lines.filter(({ ownerSupplied }) => ownerSupplied).map(({ lineId }) => lineId));
+    next = { ...next, draft: { ...next.draft, lines: next.draft.lines.map((line) => {
+      if (savedOwnerIds.has(line.lineId)) return line.ownerSupplied ? line : { ...line, ownerSupplied: true };
+      if (line.ownerSupplied) badSnapshot('Use estimate.set_owner_item to change who supplies an estimate line.');
+      return line;
+    }) } };
+  }
   const savedFurnished = previousDraft?.proposal?.customerFurnished;
   if (next.draft?.proposal && savedFurnished && !Object.hasOwn(next.draft.proposal, 'customerFurnished')) {
     // Older clients save the proposal without Customer to furnish. Keep the saved rows; an explicit empty list clears them.
@@ -453,6 +464,7 @@ export function checkSnapshotTransition(
   if (previous) {
     checkEstimateLock(store, previous, next);
     checkEstimateGrouping(store, previous, next);
+    checkAcceptedOwnerItems(store, previous, next);
   }
   if (next.draft) {
     try {
@@ -735,6 +747,7 @@ function revisionedWrite(
         }
         checkEstimateLock(context.store, current, next);
         checkEstimateGrouping(context.store, current, next);
+        checkAcceptedOwnerItems(context.store, current, next);
         const upgraded = upgradeForSave(next, current);
         checkSnapshotSize(upgraded);
         return upgraded;
@@ -817,6 +830,7 @@ function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revisio
     taxApplied: false,
     taxRateBps: draft.taxRateBps,
     amounts,
+    projectCost: estimateProjectCost(rows, draft),
     proposal: proposalContent(draft),
     categories: [...categories.values()].map((category) => ({
       ...category,
@@ -837,6 +851,7 @@ function estimateView(template: EstimateTemplate, snapshot: JobSnapshot, revisio
       : {
           kind: row.kind, lineId: row.lineId, categoryId: row.categoryId, name: row.name, unit: row.unit, note: row.note,
           unitCostCents: row.unitCostCents, markupBps: row.markupBps, markupSource: row.markupSource, taxable: row.taxable, projection: row.projection,
+          ...(row.ownerSupplied ? { ownerSupplied: true } : {}),
           quantityThousandths: row.projection.quantityThousandths,
           helper: row.projection.link === 'overridden' ? 'disconnected' : 'connected',
           calculation: calculationText(row),
@@ -1103,6 +1118,30 @@ export function resolvePreviewRead(
 }
 
 export const estimateOperations: readonly OperationDefinition[] = [
+  {
+    name: 'estimate.set_owner_item', tool: 'estimate_set_owner_item',
+    title: 'Change who supplies an estimate item',
+    description: 'Mark or return a line or a whole grouped item on an estimate that has never been accepted.',
+    access: 'write', subject: 'job', revisioned: true, idempotent: true, destructive: false,
+    app: 'Estimate sheet: Mark as owner item or Return to billing', appRoutes: [],
+    input: { properties: writeFields({
+      lineId: { type: 'string', minLength: 1, description: 'Stable ID of an ungrouped estimate line.' },
+      itemId: { type: 'string', minLength: 1, description: 'Stable ID of the entire grouped estimate item.' },
+      ownerSupplied: { type: 'boolean', description: 'True for owner-supplied or false to return to contractor billing.' },
+    }), required: ['jobId', 'baseRevision', 'requestId', 'ownerSupplied'] },
+    run(context, input) {
+      if (context.owner !== true) throw new OperationFailure('forbidden', 'Only the owner can change who supplies an estimate item.');
+      return revisionedWrite(context, 'estimate.set_owner_item', input, (current) => {
+        if (drawsStoreFor(context.store).read(current.jobId)) {
+          throw new OperationFailure('estimate_locked', 'Owner items can only be changed on an estimate that has never been accepted.');
+        }
+        return { ...current, draft: setEstimateOwnerItem(requireDraft(current), {
+          lineId: input.lineId as string | undefined, itemId: input.itemId as string | undefined,
+          ownerSupplied: input.ownerSupplied as boolean,
+        }) };
+      });
+    },
+  },
   {
     name: 'template.read',
     tool: 'template_read',

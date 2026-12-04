@@ -24,12 +24,13 @@ export function contingencyCents(text: string): number | null | 'invalid' {
  * The header's Accept estimate button and its dialog. `blocked` says why the estimate cannot be accepted yet (unsaved
  * edits must reach the local API first); the button is off then, with the reason as its title.
  */
-export function AcceptEstimateAction({ jobId, blocked, estimateRevision, lines, groupedItems = [], existingBook, onAccepted }: {
+export function AcceptEstimateAction({ jobId, blocked, estimateRevision, lines, groupedItems = [], hasOwnerItems, existingBook, onAccepted }: {
   jobId: string;
   blocked: string | null;
   estimateRevision: number | null;
   lines: readonly EstimateLineChoice[];
   groupedItems?: readonly { itemId: string }[];
+  hasOwnerItems?: boolean;
   existingBook?: DrawBook;
   onAccepted: () => void;
 }) {
@@ -46,7 +47,7 @@ export function AcceptEstimateAction({ jobId, blocked, estimateRevision, lines, 
   const cents = existingBook ? existingBook.contingency.fundedCents : contingencyCents(contingency);
   const groupedIds = new Set(groupedItems.map((item) => item.itemId));
   const eligibleLines = lines.filter((line) => line.itemId === undefined || !groupedIds.has(line.itemId));
-  const acceptedPricing = existingBook?.pricing ?? (existingBook || groupedIds.size ? 'fixed_price' : pricing);
+  const acceptedPricing = existingBook?.pricing ?? (existingBook || groupedIds.size || hasOwnerItems ? 'fixed_price' : pricing);
   const pricingLabel = acceptedPricing === 'cost_plus' ? 'Cost-Plus' : 'Fixed-Price';
   const selectedLines = acceptedPricing === 'fixed_price'
     ? existingBook
@@ -114,7 +115,7 @@ export function AcceptEstimateAction({ jobId, blocked, estimateRevision, lines, 
                   setRequestId(newRequestId('accept'));
                 }}>
                   <option value="fixed_price">Fixed-Price</option>
-                  <option value="cost_plus" disabled={groupedIds.size > 0}>Cost-Plus</option>
+                  <option value="cost_plus" disabled={groupedIds.size > 0 || hasOwnerItems}>Cost-Plus</option>
                 </select>
               </label>
             )}

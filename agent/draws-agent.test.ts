@@ -193,6 +193,47 @@ test('CLI, MCP and Draws HTTP share customer draw identity, confirmed cents and 
   }
 });
 
+test('Estimate owner items use the same revisioned write in the app, HTTP, CLI and MCP', async () => {
+  const api = await startApi();
+  const client = new Client({ name: 'synthetic-owner-items', version: '1' });
+  const jobId = 'SYN-ESTIMATE-OWNER';
+  try {
+    const template = templates[0]!;
+    const draft = deriveDraft(template, jobId);
+    const line = draft.lines[0]!;
+    api.store.createJob(jobId, { jobId, customerName: 'Synthetic Customer', customerPhone: '', siteLabel: '1 Synthetic Way', templateId: template.id,
+      documents: [], draft: { ...draft, taxRateBps: 0, lines: [
+        { ...line, name: 'Fixture', quantityThousandths: 1000, unitCostCents: 20000, markupBps: 2500 },
+      ] } });
+    const operation = 'estimate.set_owner_item';
+    const mark = { jobId, lineId: line.lineId, requestId: 'mark', baseRevision: 1, ownerSupplied: true };
+    const app = ok(await callDrawsOperation(operation, mark, api.appFetch));
+    assert.equal(app.revision, 2);
+    assert.deepEqual((app.history as { actor: unknown }).actor, { kind: 'person' });
+    const http = await api.appFetch(`/api/operations/${operation}`, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ actor: { kind: 'person' }, input: mark }) });
+    assert.equal(ok(await http.json()).replayed, true);
+    await client.connect(new StdioClientTransport({ command: process.execPath,
+      args: ['--experimental-strip-types', 'agent/mcp-server.ts', '--api', api.api, '--actor-label', 'Synthetic Owner Agent'], cwd: root, stderr: 'pipe' }));
+    const restore = { ...mark, baseRevision: 2, requestId: 'restore', ownerSupplied: false };
+    const cli = await runProjects([operation, '--input', JSON.stringify(restore)], { PROJECTS_API: api.api, PROJECTS_ACTOR_LABEL: 'Synthetic Owner Agent' });
+    assert.equal(cli.code, 0, cli.stderr);
+    const returned = ok(JSON.parse(cli.stdout));
+    assert.equal(returned.revision, 3);
+    const mcp = await client.callTool({ name: 'estimate_set_owner_item', arguments: restore });
+    assert.notEqual(mcp.isError, true);
+    const replay = ok(mcp.structuredContent as OperationAnswer);
+    assert.equal(replay.replayed, true);
+    assert.deepEqual(replay.snapshot, returned.snapshot);
+    const summary = ok(await callDrawsOperation('estimate.read', { jobId }, api.appFetch));
+    assert.equal((summary.amounts as { totalCents: number }).totalCents, 25000);
+    assert.equal(api.store.readJob(jobId)?.revision, 3);
+  } finally {
+    await client.close();
+    await api.close();
+  }
+});
+
 function runProjects(args: string[], env: Record<string, string>): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     execFile(process.execPath, ['--experimental-strip-types', '--no-warnings', 'agent/projects.ts', ...args], { cwd: root, env: { ...process.env, ...env }, timeout: 30_000 }, (error, stdout, stderr) => {

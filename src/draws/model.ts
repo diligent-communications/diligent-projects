@@ -271,6 +271,14 @@ export type AcceptedEstimatePacket = {
 };
 
 export type DrawBook = {
+  /** Owner-supplied scope from first acceptance, outside working contractor billing. */
+  ownerItems?: {
+    lineId: string;
+    label: string;
+    costCents: number | null;
+    dormant: { contractorCents: number; taxCents: number; taxableGrossCents: number } | null;
+    children: { lineId: string; costCents: number | null }[];
+  }[];
   /** Owner purchases reserve working availability without becoming contractor billing. */
   customerDraws?: CustomerDraw[];
   /** Append-only transfers between the original bid allocations and Contingency. */

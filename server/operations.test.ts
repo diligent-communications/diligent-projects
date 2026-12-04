@@ -8,7 +8,8 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { deriveDraft, projectLine, putItem, readEstimateDraft, renameEstimateLine, setQuantity, type EstimateTemplate } from '../src/estimate/model.ts';
 import { proposalContent, putProposalRow, removeProposalRow, setProposalPlans, setProposalScheduleTemplate } from '../src/estimate/proposal.ts';
-import { pinSavedRevision, type Packet } from '../src/jobs/packet.ts';
+import { groupedEstimateRowId, pinSavedRevision, type Packet } from '../src/jobs/packet.ts';
+import type { DrawBook } from '../src/draws/model.ts';
 import { canonicalJson, readEstimateSnapshot, snapshotDifferences, type Actor, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
 import { createJobStore, type JobStore } from './job-store.ts';
 import { catalogView, checkAppCreate, estimateOperations, httpStatus, operations, OperationFailure, runOperation, saveAppSnapshot, storeDocument, type OperationAnswer } from './operations.ts';
@@ -98,7 +99,7 @@ test('the catalog lists every operation once, with its CLI command, MCP tool, HT
     'document.attach', 'document.read', 'document.remove', 'estimate.move_category', 'estimate.move_item', 'estimate.move_line',
     'estimate.put_category', 'estimate.put_item', 'estimate.put_line', 'estimate.read', 'estimate.reconnect', 'estimate.remove_category',
     'estimate.remove_item', 'estimate.remove_line', 'estimate.rename_category', 'estimate.rename_item', 'estimate.rename_line',
-    'estimate.set_default_markup', 'estimate.set_manual_cost', 'estimate.set_quantity', 'estimate.set_tax_rate', 'estimate.set_taxable',
+    'estimate.set_default_markup', 'estimate.set_manual_cost', 'estimate.set_owner_item', 'estimate.set_quantity', 'estimate.set_tax_rate', 'estimate.set_taxable',
     'estimate.start', 'job.create', 'job.read', 'job.update_details',
     'preview.read', 'proposal.put_row', 'proposal.remove_row', 'proposal.set_overview', 'proposal.set_plans', 'proposal.set_schedule_template',
     'revision.read', 'template.read',
@@ -351,6 +352,99 @@ function appRefusal(run: () => unknown, code: string, reason?: RegExp) {
   }
   assert.fail(`expected ${code}`);
 }
+
+function seedOwnerEstimate(store: JobStore, jobId: string, grouped: boolean) {
+  const draft = deriveDraft(templateOnDisk, jobId);
+  const base = draft.lines[0]!;
+  return store.createJob(jobId, {
+    jobId, customerName: 'Synthetic Customer', customerPhone: '', siteLabel: '1 Synthetic Way', templateId: draft.templateId, documents: [],
+    draft: { ...draft, taxRateBps: 0, categories: draft.categories.filter(({ categoryId }) => categoryId === base.categoryId),
+      items: [{ itemId: 'framing-item', categoryId: base.categoryId, name: 'Framing', code: '' },
+        { itemId: 'fixture-item', categoryId: base.categoryId, name: 'Fixture', code: '', grouped }],
+      lines: [{ ...base, itemId: 'framing-item', lineId: 'framing', name: 'Framing', quantityThousandths: 1000, unitCostCents: 10000, markupBps: 0 },
+        { ...base, itemId: 'fixture-item', lineId: 'fixture', name: 'Fixture', quantityThousandths: grouped ? 333 : 1000, unitCostCents: grouped ? 1 : 20000, markupBps: 2500 },
+        ...(grouped ? [{ ...base, itemId: 'fixture-item', lineId: 'fixture-2', name: 'Fixture trim', quantityThousandths: 333, unitCostCents: 1, markupBps: 2500 }] : []),
+      ],
+    },
+  });
+}
+
+test('owner marking preserves project cost, old snapshots, exact pricing on return and first acceptance history', () => withStore((store) => {
+  const jobId = 'synthetic-owner-items';
+  seedOwnerEstimate(store, jobId, false);
+  const call = (name: string, input: Record<string, unknown> = {}) => caller(store)(name, { jobId, ...input });
+  const mark = { lineId: 'fixture', ownerSupplied: true, requestId: 'mark', baseRevision: 1 };
+  const before = ok(call('estimate.read'));
+  assert.equal((before.amounts as { totalCents: number }).totalCents, 35000);
+  refused(runOperation(store, 'estimate.set_owner_item', { jobId, ...mark }, person, undefined, undefined, false), 'forbidden');
+  assert.equal(store.readJob(jobId)?.revision, 1);
+  const saved = ok(call('estimate.set_owner_item', mark));
+  assert.equal(saved.revision, 2);
+  assert.equal(ok(call('estimate.set_owner_item', mark)).replayed, true);
+  refused(call('estimate.set_owner_item', { ...mark, ownerSupplied: false }), 'request_id_reused');
+  assert.deepEqual(ok(call('estimate.read')).projectCost, { cents: 30000, incompleteCount: 0 });
+  const working = ok(call('preview.read')).packet as Packet;
+  assert.equal(working.contractorChargeCents, 10000);
+  assert.deepEqual(working.ownerPaid, [{ id: 'estimate:fixture', text: 'Fixture', costCents: 20000, responsibility: 'Owner', contractorChargeCents: 0 }]);
+  const cached = structuredClone(store.readJob(jobId)!.snapshot);
+  for (const row of cached.draft!.lines) delete row.ownerSupplied;
+  cached.notes = 'Old browser revision with an unrelated edit';
+  appSave(store, jobId, 'old-cache', 2, cached);
+  assert.equal(store.readJob(jobId)?.snapshot.draft?.lines[1]?.ownerSupplied, true);
+  const returned = ok(call('estimate.set_owner_item', { ...mark, ownerSupplied: false, requestId: 'return', baseRevision: 3 }));
+  assert.deepEqual((returned.snapshot as JobSnapshot).draft?.lines, store.readRevision(jobId, 1)?.snapshot.draft?.lines);
+  assert.equal((ok(call('preview.read')).packet as Packet).contractorChargeCents, 35000);
+  ok(call('estimate.set_owner_item', { ...mark, requestId: 'mark-again', baseRevision: 4 }));
+  const accepted = ok(call('estimate.accept', { estimateRevision: 5, requestId: 'accept' }));
+  const book = accepted.book as DrawBook;
+  assert.deepEqual(book.lines.map(({ lineId, approvedCents }) => [lineId, approvedCents]), [['framing', 10000]]);
+  assert.deepEqual(book.ownerItems, [{ lineId: 'fixture', label: 'Fixture', costCents: 20000,
+    dormant: { contractorCents: 25000, taxCents: 0, taxableGrossCents: 25000 }, children: [{ lineId: 'fixture', costCents: 20000 }] }]);
+  const packet = ok(call('estimate.lock_status')).packet as Packet;
+  const keptBefore = ok(call('paper.estimate', { revision: 5 })).sha256;
+  assert.match(String(keptBefore), /^[a-f0-9]{64}$/);
+  let revision = revisionOf(call('contract.record_signed', { baseRevision: accepted.revision, requestId: 'sign', signedBy: 'Synthetic Customer', signedOn: '2020-01-01' }));
+  const signings = (ok(call('contract.read')).data as { signings: unknown[] }).signings;
+  assert.equal(signings.length, 1);
+  revision = revisionOf(call('draws.create_draft', { baseRevision: revision, requestId: 'create-draw', drawId: 'draw-1' }));
+  const drawWrite = { baseRevision: revision, drawId: 'draw-1' };
+  refused(call('draws.set_line_amount', { ...drawWrite, requestId: 'bill-owner', lineId: 'fixture', currentCents: 1 }), 'owner_item_not_billable');
+  revision = revisionOf(call('draws.set_line_amount', { ...drawWrite, requestId: 'bill-contract', lineId: 'framing', currentCents: 2500 }));
+  revision = revisionOf(call('draws.issue_draw', { ...drawWrite, baseRevision: revision, requestId: 'issue' }));
+  const issued = ok(call('paper.draw', { drawId: 'draw-1' }));
+  assert.match(String(issued.sha256), /^[a-f0-9]{64}$/);
+  refused(call('estimate.set_owner_item', { ...mark, ownerSupplied: false, requestId: 'locked', baseRevision: 5 }), 'estimate_locked');
+  const refusedUnlock = call('estimate.unlock', { baseRevision: revision, requestId: 'unlock', reason: 'Synthetic check' });
+  ok(refusedUnlock);
+  refused(call('estimate.set_owner_item', { ...mark, ownerSupplied: false, requestId: 'unlocked', baseRevision: 5 }), 'estimate_locked');
+  assert.equal((ok(call('preview.read', { revision: 5 })).packet as Packet).digest, packet.digest);
+  assert.equal(ok(call('paper.estimate', { revision: 5 })).sha256, keptBefore);
+  assert.deepEqual((ok(call('contract.read')).data as { signings: unknown[] }).signings, signings);
+  assert.deepEqual(ok(call('paper.draw', { drawId: 'draw-1' })).sha256, issued.sha256);
+}));
+
+test('owner marking uses the entire grouped row and keeps exact dormant cents and missing raw cost', () => withStore((store) => {
+  const jobId = 'synthetic-owner-group';
+  seedOwnerEstimate(store, jobId, true);
+  const call = (name: string, input: Record<string, unknown> = {}) => caller(store)(name, { jobId, ...input });
+  const inputs = { baseRevision: 1, requestId: 'group-owner', ownerSupplied: true };
+  refused(call('estimate.set_owner_item', { ...inputs, lineId: 'fixture' }), 'invalid_input');
+  const before = ok(call('preview.read')).packet as Packet;
+  assert.equal(before.lines.find(({ id }) => id === groupedEstimateRowId('fixture-item'))?.chargeCents, 1);
+  ok(call('estimate.set_owner_item', { ...inputs, itemId: 'fixture-item' }));
+  refused(call('estimate.move_line', { lineId: 'framing', itemId: 'fixture-item', baseRevision: 2, requestId: 'mix', beforeLineId: null }), 'invalid_input');
+  const returned = ok(call('estimate.set_owner_item', { ...inputs, ownerSupplied: false, itemId: 'fixture-item', baseRevision: 2, requestId: 'return' }));
+  assert.equal(returned.revision, 3);
+  assert.deepEqual((ok(call('preview.read')).packet as Packet).lines, before.lines);
+  ok(call('estimate.set_owner_item', { ...inputs, itemId: 'fixture-item', baseRevision: 3, requestId: 'mark-again' }));
+  ok(call('estimate.set_quantity', { lineId: 'fixture-2', quantityThousandths: null, baseRevision: 4, requestId: 'missing-cost' }));
+  const packet = ok(call('preview.read')).packet as Packet;
+  assert.equal(packet.ownerPaid[0]?.costCents, null);
+  assert.equal(packet.ownerPaidUnknownCount, 1);
+  const accepted = ok(call('estimate.accept', { estimateRevision: 5, requestId: 'accept' })).book as DrawBook;
+  assert.deepEqual(accepted.ownerItems?.[0], { lineId: groupedEstimateRowId('fixture-item'), label: 'Fixture', costCents: null,
+    dormant: null, children: [{ lineId: 'fixture', costCents: 0 }, { lineId: 'fixture-2', costCents: null }] });
+}));
 
 test('app snapshot writes preserve omitted item specifications and apply explicit edits and clears', () => withStore((store) => {
   const jobId = 'synthetic-proposal-snapshot';

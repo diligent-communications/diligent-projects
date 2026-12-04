@@ -16,7 +16,7 @@ import { JobPage, inlinePreview, type DocumentPreview } from './JobPage';
 import { ScheduleRoute } from '../schedule/ScheduleRoute';
 import { DrawsRoute } from '../draws/DrawsRoute';
 import { AcceptEstimateAction } from './AcceptEstimateDialog';
-import { readDrawsStanding, type DrawsStanding } from '../draws/http-transport';
+import { callDrawsOperation, readDrawsStanding, type DrawsStanding } from '../draws/http-transport';
 import { EstimateUnlockSettings } from './EstimateUnlockSettings';
 import { useEstimateLock } from './estimate-lock-read';
 import type { PacketView } from './PacketPreview';
@@ -528,6 +528,33 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, initialRecord, writerI
     });
   }
 
+  const ownerItemRetry = useRef<{ key: string; input: Record<string, unknown> } | null>(null);
+  async function updateOwnerItem(target: { lineId?: string; itemId?: string; ownerSupplied: boolean }) {
+    const current = recordRef.current;
+    if (!current || !canPinPreview(current, false)) return 'Let this estimate save before changing who supplies the item.';
+    const key = JSON.stringify(target);
+    const earlier = ownerItemRetry.current;
+    if (earlier && earlier.key !== key) return 'Retry the previous owner item change to confirm its result first.';
+    const input = earlier?.input ?? { ...target, jobId, baseRevision: current.baseRevision, requestId: crypto.randomUUID() };
+    ownerItemRetry.current = { key, input };
+    const outcome = await callDrawsOperation('estimate.set_owner_item', input);
+    if (!outcome.ok) {
+      if (!['server_unreachable', 'job_save_busy'].includes(outcome.error.code)) ownerItemRetry.current = null;
+      return outcome.error.message;
+    }
+    ownerItemRetry.current = null;
+    const refreshed = await refreshFromApi(jobId, { hold: () => recordRef.current !== current });
+    if (recordRef.current !== current || refreshed.status === 'skipped') return 'Owner item saved. Finish your other edits to refresh this estimate.';
+    if (refreshed.status === 'unavailable') return 'Owner item saved. Reopen the estimate to see the latest sheet.';
+    const visible = recordAfterApiRefresh(current, refreshed);
+    if (visible !== current) {
+      recordRef.current = visible;
+      setRecord(visible);
+      broadcastStored(visible);
+    }
+    return null;
+  }
+
   /** A Customer to furnish edit lands on the rows saved at this copy's revision, read first when the copy lacks them. */
   function updateCustomerFurnished(recipe: (draft: EstimateDraft) => EstimateDraft) {
     const jobId = recordRef.current?.snapshot.jobId;
@@ -836,8 +863,9 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, initialRecord, writerI
         <AcceptEstimateAction
           jobId={jobId}
           estimateRevision={record.baseRevision}
-          lines={workingDraft?.lines ?? []}
+          lines={workingDraft?.lines.filter((line) => !line.ownerSupplied) ?? []}
           groupedItems={workingNames?.items.filter((item) => item.grouped)}
+          hasOwnerItems={workingDraft?.lines.some((line) => line.ownerSupplied)}
           existingBook={drawsStanding?.kind === 'accepted' ? drawsStanding.state.book : undefined}
           blocked={estimateLock.drawRevision !== null && drawsStanding?.kind !== 'accepted'
             ? 'The saved Draw book is unavailable.'
@@ -878,7 +906,8 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, initialRecord, writerI
           view={packetView} onViewChange={setPacketView} />
       ) : <div className={onEstimate ? 'estimate-app estimate-shell' : 'estimate-app'}>
         {onEstimate ? (
-          screenDraft ? <EstimateScreen draft={screenDraft} amountLocked={amountLocked} drawBook={drawsStanding?.kind === 'accepted' ? drawsStanding.state.book : undefined} onChange={updateDraft} pending={pendingEdits} onPendingChange={setPendingEdits} documents={record.snapshot.documents} onCustomerFurnishedEdit={updateCustomerFurnished} />
+          screenDraft ? <EstimateScreen draft={screenDraft} amountLocked={amountLocked} drawBook={drawsStanding?.kind === 'accepted' ? drawsStanding.state.book : undefined} onChange={updateDraft} pending={pendingEdits} onPendingChange={setPendingEdits} documents={record.snapshot.documents} onCustomerFurnishedEdit={updateCustomerFurnished}
+            onOwnerItem={estimateLock?.canSetOwnerItems ? updateOwnerItem : undefined} />
             : <p className="page-state">The accepted estimate is unavailable.</p>
         ) : (
           <JobPage record={record} standing={drawsStanding} stage={jobStage} schedule={schedule}

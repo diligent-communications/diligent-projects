@@ -173,6 +173,7 @@ export function EstimateScreen({
   onPendingChange,
   documents,
   onCustomerFurnishedEdit,
+  onOwnerItem,
 }: {
   draft: EstimateDraft;
   amountLocked?: boolean;
@@ -187,6 +188,7 @@ export function EstimateScreen({
    * does not have them. Resolves to a refusal message when nothing changed.
    */
   onCustomerFurnishedEdit?: (recipe: (draft: EstimateDraft) => EstimateDraft) => Promise<string | null>;
+  onOwnerItem?: (target: { lineId?: string; itemId?: string; ownerSupplied: boolean }) => Promise<string | null>;
 }) {
   const narrow = useNarrowScreen();
   // The line whose row has focus (a wide screen's pane follows it), and on a phone the line opened by a tap.
@@ -204,6 +206,7 @@ export function EstimateScreen({
   const addButton = useRef<HTMLButtonElement>(null);
   const [categoryEditor, setCategoryEditor] = useState<string | null>(null);
   const [menu, setMenu] = useState<{ key: string; place: 'sheet' | 'pane'; step: 'actions' | 'destination' | 'remove'; error?: string } | null>(null);
+  const [ownerItemBusy, setOwnerItemBusy] = useState(false);
   const [focusRequest, setFocusRequest] = useState<{ key: string; column?: string; scroll?: boolean; pane?: boolean } | null>(null);
   const screen = useRef<HTMLElement>(null);
   const [proposalFields, setProposalFields] = useState<Record<string, ProposalField>>({});
@@ -624,6 +627,11 @@ export function EstimateScreen({
         : structured.items.filter(({ itemId }) => itemId !== row.itemId)
           .map(({ itemId, name, code }) => ({ id: itemId, name: code ? `${code} — ${name}` : name }));
     const name = rowName(row);
+    const ownerTarget = row.kind === 'item' && row.grouped && row.lineCount > 0 ? { itemId: row.itemId, ownerSupplied: !row.ownerSupplied }
+      : row.kind === 'item' && row.lineCount === 1 ? { lineId: row.lineIds[0]!, ownerSupplied: !row.ownerSupplied }
+      : row.kind === 'line' && !structured.items.find(({ itemId }) => itemId === row.itemId)?.grouped
+        ? { lineId: row.line.lineId, ownerSupplied: !row.line.ownerSupplied }
+        : null;
     const button = (label: string, action: () => void, disabled = false) =>
       <button type="button" className="button" onClick={action} disabled={disabled}>{label}</button>;
     return <div className="estimate-row-actions inline-confirm" role="group" aria-label={menu.step === 'remove' ? `Remove ${name}?` : `${name} row actions`}
@@ -643,6 +651,14 @@ export function EstimateScreen({
         {row.kind === 'category' ? button('End', () => moveRow(row, null), down === undefined) : null}
         {button('Back', () => setMenu({ ...menu, step: 'actions' }))}
       </> : <>
+        {onOwnerItem && ownerTarget ? button(ownerTarget.ownerSupplied ? 'Mark as owner item' : 'Return to billing', () => {
+          setOwnerItemBusy(true);
+          void onOwnerItem(ownerTarget).then((error) => {
+            setOwnerItemBusy(false);
+            setMenu((current) => current?.key === row.key ? error ? { ...current, error } : null : current);
+            if (!error) setFocusRequest({ key: row.key });
+          });
+        }, ownerItemBusy) : null}
         {button('Move up', () => { if (up !== undefined) moveRow(row, up); }, moveBlocked || up === undefined)}
         {button('Move down', () => { if (down !== undefined) moveRow(row, down); }, moveBlocked || down === undefined)}
         {button('Move to…', () => setMenu({ ...menu, step: 'destination' }), moveBlocked || !destinations.length)}
@@ -664,7 +680,7 @@ export function EstimateScreen({
     };
     return place === 'sheet' ? <RowEndButton row={row.key} className="button button-plain estimate-row-menu"
       aria-label={`${rowName(row)} row menu`} aria-expanded={active} onClick={onClick}>⋯</RowEndButton>
-      : <button type="button" className="button" aria-expanded={active} onClick={onClick}>Move or remove</button>;
+      : <button type="button" className="button" aria-expanded={active} onClick={onClick}>{onOwnerItem ? 'Item actions' : 'Move or remove'}</button>;
   }
 
   function openPane(row: EditableRow) {
@@ -857,6 +873,13 @@ export function EstimateScreen({
     const sideValue = estimatePhoneValue(row);
     const totalColumn = narrow && sideValue === 'charge' ? estimateNarrow.side : 'charge';
     if (row.kind === 'add') return addRow(row);
+    if (row.kind === 'project-cost' || row.kind === 'proposal-estimate-owner') {
+      const total = row.kind === 'project-cost';
+      return { key: row.key, className: row.className, values: {}, cells: {
+        [total ? titleColumn : 'item']: <div className={total ? 'cell cell-main estimate-total-label' : 'cell cell-main'}><span className="row-title">{row.label}</span></div>,
+        [narrow ? estimateNarrow.side : 'cost']: <div className="cell cell-money">{money(row.costCents)}</div>,
+      }, fallback: <>{row.label} · {money(row.costCents)}</> };
+    }
     if (row.kind === 'category') {
       const editing = !narrow && categoryEditor === row.key;
       const title = row.code ? `${row.code} — ${row.name}` : row.name;
@@ -906,14 +929,14 @@ export function EstimateScreen({
       const { itemId } = row;
       const lineLabel = `${row.lineCount} ${row.lineCount === 1 ? 'line' : 'lines'}`;
       const code = row.code && <span className="estimate-code">{row.code}</span>;
-      const total = row.pricePending && row.totalCents === null ? <span className="status-text tone-yellow">Price pending</span> : money(row.totalCents);
+      const total = !row.ownerSupplied && row.pricePending && row.totalCents === null ? <span className="status-text tone-yellow">Price pending</span> : money(row.totalCents);
       const partial = row.pricePending && row.totalCents !== null;
       const status = <span className={row.manualCount ? 'status-text tone-red' : !partial && row.helperLabel === 'Calculated' ? 'visually-hidden' : 'helper-word'}>{partial ? 'Partial' : row.helperLabel}</span>;
       const nameField = editField(row, 'item', `${row.name} name`, row.name);
       const messages = [fieldMessage(row.key, 'code'), fieldMessage(row.key, 'item'), fieldMessage(row.key, 'tax'), rowActions(row, 'sheet')];
       return {
         key: row.key, className: messages.some(Boolean) ? `${row.className} has-cell-message` : row.className, values: {},
-        editable: narrow ? [] : amountLocked ? ['item'] : row.lineCount > 0 ? ['code', 'item', 'tax'] : ['code', 'item'],
+        editable: narrow ? [] : amountLocked ? ['item'] : row.lineCount > 0 && !row.ownerSupplied ? ['code', 'item', 'tax'] : ['code', 'item'],
         rowEnd: !amountLocked && !narrow ? 'helper' : undefined,
         cells: {
           code: <div className="cell cell-text estimate-code">{amountLocked ? code : editField(row, 'code', `${row.name} code`, row.code)}</div>,
@@ -923,6 +946,7 @@ export function EstimateScreen({
               {narrow ? <button type="button" className="row-title row-open" data-estimate-row-focus="" onClick={() => openPane(row)}>{row.name}</button>
                 : nameField}
               {row.grouped ? <span className="helper-word estimate-grouped-word">Grouped</span> : null}
+              {row.ownerSupplied ? <span className="helper-word estimate-owner-word">Owner item</span> : null}
               {row.allowance ? <span className="helper-word estimate-allowance-word">Allowance</span> : null}
             </div>
             <span className="row-narrow">{narrow && code ? <>{code} · </> : null}{lineLabel}{(partial || row.manualCount > 0) && <> · {status}</>}</span>
@@ -931,10 +955,10 @@ export function EstimateScreen({
           lines: <div className="cell cell-money">{row.lineCount}</div>,
           cost: <div className="cell cell-money">{money(row.costCents)}</div>,
           markup: <div className="cell cell-money">{money(row.markupCents)}</div>,
-          tax: row.lineCount > 0 ? <div className="cell estimate-tax-cell">
+          tax: row.lineCount > 0 && !row.ownerSupplied ? <div className="cell estimate-tax-cell">
             <EstimateTaxTick row={row.key} label={`Tax for ${row.name} lines`} locked={amountLocked} item
-              checked={row.taxableLineCount === 0 ? false : row.taxableLineCount === row.lineCount ? true : 'mixed'}
-              toggle={() => saveTaxTick(row.key, row.lineIds, row.taxableLineCount !== row.lineCount)} />
+              checked={row.taxableLineCount === 0 ? false : row.taxableLineCount === row.contractorLineIds.length ? true : 'mixed'}
+              toggle={() => saveTaxTick(row.key, row.contractorLineIds, row.taxableLineCount !== row.contractorLineIds.length)} />
           </div> : undefined,
           [totalColumn]: <div className="cell cell-money cell-side">{total}</div>,
           helper: <div className="cell estimate-menu-cell">{status}{menuButton(row, 'sheet')}</div>,
@@ -984,13 +1008,15 @@ export function EstimateScreen({
       // A row showing a refused value's line is taller; the class makes the grid lay the row out again.
       className: field.error || manualMessage || editMessages.some(Boolean) || actions ? `${row.className} has-cell-message` : row.className,
       values: {},
-      editable: narrow ? amountLocked ? [] : ['quantity'] : amountLocked ? ['item'] : ['item', 'quantity', 'unit', 'unitCost', 'markup', 'tax'],
+      editable: narrow ? amountLocked ? [] : ['quantity'] : amountLocked ? ['item'] : line.ownerSupplied
+        ? ['item', 'quantity', 'unit', 'unitCost'] : ['item', 'quantity', 'unit', 'unitCost', 'markup', 'tax'],
       rowEnd: !amountLocked && !narrow ? 'helper' : undefined,
       cells: {
         item: (
           <div className="cell cell-main cell-indent" data-line-id={line.lineId}>
             {narrow ? <button type="button" className="row-title row-open" data-estimate-row-focus="" onClick={() => openPane(row)}>{line.name}</button>
               : nameField}
+            {line.ownerSupplied ? <span className="helper-word estimate-owner-word">Owner item</span> : null}
             <span className="row-narrow">{manualMessage
               ? <span className="cell-flag" data-cell-state={manualError ? 'refused' : 'pending'}><HelperWord overridden={row.overridden} manualLabel="Manual" /></span>
               : <HelperWord overridden={row.overridden} manualLabel="Manual" />} · {line.unit} · {money(line.projection.totalCents, line.projection.chargeStatus)}</span>
@@ -1007,10 +1033,10 @@ export function EstimateScreen({
         unit: <div className="cell cell-text">{amountLocked ? line.unit : editField(row, 'unit', `${line.name} unit`, line.unit)}</div>,
         unitCost: <div className="cell cell-money">{amountLocked ? money(line.unitCostCents) : editField(row, 'unitCost', `${line.name} unit cost`, unitCost)}</div>,
         cost: <div className="cell cell-money">{money(line.projection.usedCostCents)}</div>,
-        markup: <div className="cell cell-money">{amountLocked
+        markup: line.ownerSupplied ? undefined : <div className="cell cell-money">{amountLocked
           ? <span className={row.lineMarkupBps === null ? 'helper-word' : undefined}>{markup || effectiveMarkup}</span>
           : editField(row, 'markup', `${line.name} markup`, markup, effectiveMarkup)}</div>,
-        tax: <div className="cell estimate-tax-cell"><EstimateTaxTick row={row.key} label={`${line.name} Tax`} checked={line.taxable}
+        tax: line.ownerSupplied ? undefined : <div className="cell estimate-tax-cell"><EstimateTaxTick row={row.key} label={`${line.name} Tax`} checked={line.taxable}
           locked={amountLocked} toggle={() => saveTaxTick(row.key, [line.lineId], !line.taxable)} /></div>,
         charge: <div className="cell cell-money">{money(line.projection.totalCents, line.projection.chargeStatus)}</div>,
         helper: (
@@ -1153,16 +1179,18 @@ export function EstimateScreen({
                 </CellMessage> : null}
                 {paneField(paneLine, 'unit', 'Unit', paneLine.line.unit)}
                 {paneField(paneLine, 'unitCost', 'Unit cost', paneLine.line.unitCostCents === null ? '' : formatCents(paneLine.line.unitCostCents))}
-                {paneField(paneLine, 'markup', 'Markup', paneLine.lineMarkupBps === null ? '' : formatMarkup(paneLine.lineMarkupBps), formatMarkup(paneLine.defaultMarkupBps))}
-                <button type="button" className="button" aria-pressed={paneLine.lineMarkupBps === null} onClick={() => {
-                  const key = fieldKey(paneLine.key, 'markup');
-                  try {
-                    if (paneLine.lineMarkupBps !== null) saveEdit(fieldEdit(paneLine, 'markup', ''));
-                    setField(key);
-                  } catch (error) { setField(key, { text: '', error: estimateEditMessage(error) }); }
-                }}>Follow the default</button>
+                {!paneLine.line.ownerSupplied && <>
+                  {paneField(paneLine, 'markup', 'Markup', paneLine.lineMarkupBps === null ? '' : formatMarkup(paneLine.lineMarkupBps), formatMarkup(paneLine.defaultMarkupBps))}
+                  <button type="button" className="button" aria-pressed={paneLine.lineMarkupBps === null} onClick={() => {
+                    const key = fieldKey(paneLine.key, 'markup');
+                    try {
+                      if (paneLine.lineMarkupBps !== null) saveEdit(fieldEdit(paneLine, 'markup', ''));
+                      setField(key);
+                    } catch (error) { setField(key, { text: '', error: estimateEditMessage(error) }); }
+                  }}>Follow the default</button>
+                </>}
               </> : null}
-              {narrow && <><label className="helper-field estimate-tax-panel">Tax
+              {narrow && !paneLine.line.ownerSupplied && <><label className="helper-field estimate-tax-panel">Tax
                 <EstimateTaxTick label="Tax" checked={paneLine.line.taxable} locked={amountLocked}
                   toggle={() => saveTaxTick(paneLine.key, [paneLine.line.lineId], !paneLine.line.taxable)} />
               </label>{fieldMessage(paneLine.key, 'tax')}</>}
