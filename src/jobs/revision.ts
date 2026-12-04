@@ -133,6 +133,8 @@ export type LocalRecord = {
   createOrigin?: JobSnapshot | JobSnapshot[] | null;
   /** Set when a flush stops. A rejection is an API response; unreachable means the request never completed. */
   syncError?: 'unreachable' | 'rejected';
+  /** The local API's code and wording when it refused the content of the last sync write. */
+  syncRefusal?: { code: string; message: string };
 };
 
 export function documentFlagsForSnapshot(snapshot: JobSnapshot, ...sources: Array<Record<string, true> | undefined>): Record<string, true> {
