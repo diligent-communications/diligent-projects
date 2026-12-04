@@ -701,6 +701,22 @@
     display: none;
   }
 
+  /* The phone sheet sizes its two columns once, from the room it finds; reserve the scroll bar's gutter first so
+     that room is final and the Confirmed column stays inside the sheet. A phone's overlay scroll bar takes none. */
+  .app-shell:has(.schedule-shell) {
+    scrollbar-gutter: stable;
+  }
+
+  /* "Confirmed" over the 64 px toggle column: the narrow side padding lets the word fit whole. */
+  .sheet-grid[data-sheet="schedule"] .tabulator .tabulator-header .dg-col-confirm .tabulator-col-content {
+    padding-inline: var(--base-size-2);
+  }
+
+  .sheet-grid[data-sheet="schedule"] .tabulator .tabulator-header .dg-col-confirm .tabulator-col-title {
+    overflow: visible;
+    text-overflow: clip;
+  }
+
   /* Later details wrap out of the visible line as complete spans. The first gets the full line if necessary. */
   .sheet-grid .schedule-row-detail {
     display: flex;

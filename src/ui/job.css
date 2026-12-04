@@ -774,13 +774,17 @@
   .estimate-percent-fact .button, .estimate-screen .estimate-category-title .button,
   .estimate-screen .estimate-add button { min-width: var(--base-size-44); min-height: var(--base-size-44); }
   .estimate-screen .estimate-category-title:has(> .button:nth-child(2)) { display: flex; gap: var(--base-size-4); }
+  /* A block, not the centred flex box of .button: a long label keeps its leading code and ends in an ellipsis. */
   .estimate-screen .estimate-category-title > button:first-child {
+    display: block;
     min-width: 0;
+    text-align: start;
     white-space: nowrap;
     text-overflow: ellipsis;
     overflow: hidden;
   }
-  .estimate-screen .estimate-category-title > button:nth-child(2) { flex: 0 0 auto; padding-inline: var(--base-size-4); }
+  /* Add item keeps the light button face, so it takes the button's own text colour, not the dark band's. */
+  .estimate-screen .estimate-category-title > button:nth-child(2) { flex: 0 0 auto; padding-inline: var(--base-size-4); color: var(--theme-text); }
   .estimate-screen .estimate-item-label .row-toggle { width: var(--base-size-44); min-width: var(--base-size-44); justify-content: center; }
   .estimate-screen .estimate-item-label .row-open { width: 100%; min-height: var(--base-size-44); text-align: start; }
   .estimate-screen .estimate-add-fields:has(input:nth-of-type(2)) { display: grid; grid-template-columns: 5ch minmax(0, 1fr); }
