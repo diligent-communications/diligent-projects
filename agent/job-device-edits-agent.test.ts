@@ -18,7 +18,8 @@ import { recordAfterTabBroadcast } from '../src/jobs/reconcile.ts';
 import { withLocalSnapshot, type JobSnapshot, type LocalRecord } from '../src/jobs/revision.ts';
 import { flushJob, loadApiJob, persistRecord, resetSyncForTests, sha256Bytes, useJobStorage } from '../src/jobs/sync.ts';
 import { createDeviceBridgeClient, type DeviceAdapter } from '../src/offline/device-edits-bridge.ts';
-import { createJobDeviceActions, storedJobAdapter, type JobWorkspace } from '../src/offline/job-device-edits.ts';
+import { createJobDeviceActions, storedJobAdapter, typedText, type JobWorkspace, type TypedRevertTarget } from '../src/offline/job-device-edits.ts';
+import { noPendingEstimateEdits, pendingQuantityMessage, type PendingEstimateEdits } from '../src/estimate/quantity-input.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const actor = { kind: 'agent', label: 'Synthetic Job agent' } as const;
@@ -46,6 +47,7 @@ type Mirror = {
     documents: Array<{ id: string; sha256: string; upload: string; bytesHere: boolean }>;
     comparison: { kind: 'tab' | 'api'; revision: number | null; other: JobSnapshot; differences: string[] } | null;
     typedText?: unknown[];
+    reverts?: Array<TypedRevertTarget & { action: string }>;
   };
 };
 type Receipt = { status: string; revision?: number; appliedOnDevice?: boolean; cause?: { code: string; message: string } };
@@ -182,6 +184,23 @@ async function fixture(t: TestContext) {
       };
     }
     const spaces = new Map<string, JobWorkspace>();
+    const choices = new Map<string, ReturnType<typeof createJobDeviceActions>>();
+    // The Estimate screen's typed text per job, and the Revert links it shows for that text, as EstimateScreen mounts them.
+    const pending = new Map<string, PendingEstimateEdits>();
+    const links = new Map<string, () => void>();
+    const typedOf = (jobId: string) => pending.get(jobId) ?? noPendingEstimateEdits;
+    function drop(jobId: string, field: TypedRevertTarget['field'], lineId: string) {
+      const current = typedOf(jobId);
+      const key = field === 'quantity' ? 'quantityFields' : 'manualCostFields';
+      const { [lineId]: _dropped, ...rest } = current[key] as Record<string, unknown>;
+      pending.set(jobId, { ...current, [key]: rest });
+      links.get(`${jobId}/${field}/${lineId}`)?.();
+      links.delete(`${jobId}/${field}/${lineId}`);
+    }
+    function textOf(jobId: string, field: TypedRevertTarget['field'], lineId: string) {
+      const current = typedOf(jobId);
+      return (field === 'quantity' ? current.quantityFields[lineId] : current.manualCostFields[lineId])?.text;
+    }
     return {
       writerId, page, errors,
       subject: (jobId: string) => `job.${writerId}/${jobId}`,
@@ -194,9 +213,40 @@ async function fixture(t: TestContext) {
         records.set(jobId, { ...loaded, writerId });
         const space = workspace(jobId);
         spaces.set(jobId, space);
-        const actions = createJobDeviceActions({ workspace: space, screenOpen: () => screenOpen, typed: () => [], lock });
+        const actions = createJobDeviceActions({ workspace: space, screenOpen: () => screenOpen, typed: () => typedText(typedOf(jobId)), lock });
+        choices.set(jobId, actions);
         adapters.set(actions.adapter.subject, actions.adapter);
         return space;
+      },
+      /**
+       * Text typed into a Quantity or Manual cost cell and not applied. With a message, the cell's row shows it with its
+       * Revert link, which (like the screen's) drops the text only while the cell still holds the text it was offered for.
+       */
+      type(jobId: string, target: TypedRevertTarget | (Omit<TypedRevertTarget, 'message'> & { message: null })) {
+        const current = typedOf(jobId);
+        const { field, lineId, text, applied } = target;
+        pending.set(jobId, field === 'quantity'
+          ? { ...current, quantityFields: { ...current.quantityFields, [lineId]: { text, error: target.message ?? '', quantity: 0, committed: 0 } } }
+          : { ...current, manualCostFields: { ...current.manualCostFields, [lineId]: { text, baseline: applied as number | null } } });
+        const key = `${jobId}/${field}/${lineId}`;
+        links.get(key)?.();
+        links.delete(key);
+        if (target.message === null) return;
+        const { message } = target;
+        links.set(key, choices.get(jobId)!.registerRevert({
+          field, lineId, text, applied, message,
+          revert: (expected) => {
+            if (textOf(jobId, field, lineId) !== expected) return false;
+            drop(jobId, field, lineId);
+            return true;
+          },
+        }));
+      },
+      typed: (jobId: string) => typedText(typedOf(jobId)),
+      /** The Estimate screen unmounts its Revert links, as when the tab leaves the Estimate screen. */
+      hideLinks() {
+        for (const unregister of links.values()) unregister();
+        links.clear();
       },
       /** A job in this browser's storage that this tab does not hold open. */
       shelve(jobId: string) {
@@ -541,4 +591,130 @@ test('a volatile save is unknown, failed storage reads are unknown, a closed tab
   const closed = await fx.read(fx.mcp, a.subject(jobId));
   assert.deepEqual([closed.availability, closed.actions], ['last_seen', []]);
   refused(await fx.cli('device_edits.act', fx.request(offered, 'use_other_tab', 'after-close')), 'device_not_live');
+});
+
+test('Revert drops exactly one typed Quantity or Manual cost value through the CLI and MCP, on the tab that shows it, and nothing else', async (t) => {
+  const fx = await fixture(t);
+  const a = fx.tab('a');
+  const b = fx.tab('b');
+  const jobId = 'synthetic-typed-revert';
+  fx.seed('job.create', { jobId, ...details });
+  fx.seed('estimate.start', { jobId, baseRevision: 1, requestId: 'revert-start' });
+  fx.seed('estimate.set_manual_cost', { jobId, baseRevision: 2, requestId: 'revert-cost', lineId: 'carpet', manualCostCents: 27_500 });
+  const savedRevision = fx.revision(jobId);
+  const savedJob = ok<{ revision: number; snapshot: JobSnapshot }>(await fx.cli('job.read', { jobId }));
+  await a.open(jobId);
+  await b.open(jobId);
+  const quantity = (lineId: string, text: string, applied: string) =>
+    ({ field: 'quantity', lineId, text, applied, message: pendingQuantityMessage(applied === '' ? null : Number(applied) * 1000) }) as const;
+  const cells = () => a.typed(jobId).map((entry) => [entry.field, 'lineId' in entry ? entry.lineId : entry.key, entry.text]);
+  const holds = (lineId: string, text: string) => cells().some(([, id, typed]) => id === lineId && typed === text);
+  const manual = (text: string) => ({ field: 'manual_cost', lineId: 'carpet', text, applied: 27_500, message: `Manual cost ${text} not applied` }) as const;
+  a.type(jobId, quantity('materials', '12x', '10'));
+  a.type(jobId, manual('290.00'));
+  a.type(jobId, quantity('exterior-doors', '3 doors', ''));
+  const tabRecord = structuredClone(a.record(jobId));
+  await a.settle();
+  await b.settle();
+
+  // Each Revert link on tab A is one action, bound to its cell, text and applied value. Tab B shows none.
+  const shown = await fx.read(fx.mcp, a.subject(jobId));
+  assert.deepEqual(shown.value.reverts, [
+    { action: 'revert_manual_cost_1', ...manual('290.00') },
+    { action: 'revert_quantity_1', ...quantity('exterior-doors', '3 doors', '') },
+    { action: 'revert_quantity_2', ...quantity('materials', '12x', '10') },
+  ]);
+  assert.deepEqual(shown.actions.map(({ action, label }) => [action, label]),
+    [['revert_manual_cost_1', 'Revert'], ['revert_quantity_1', 'Revert'], ['revert_quantity_2', 'Revert']]);
+  const other = await fx.read(fx.mcp, b.subject(jobId));
+  assert.deepEqual([other.actions, other.value.reverts], [[], []]);
+  refused(await fx.cli('device_edits.act', { ...fx.request(shown, 'revert_quantity_2'), subject: other.subject }), 'wrong_session');
+
+  // Quantity through the CLI: only the materials text goes; the saved estimate, the tab's copy and other typed text stay.
+  const first = fx.request(shown, 'revert_quantity_2');
+  const accepted = ok(await fx.cli('device_edits.act', first));
+  await a.settle();
+  assert.equal((await fx.result(fx.mcp, first.requestId)).status, 'applied_on_device');
+  assert.deepEqual(cells(), [['quantity', 'exterior-doors', '3 doors'], ['manual_cost', 'carpet', '290.00']]);
+  assert.deepEqual(a.record(jobId), tabRecord, 'the tab\'s copy, revisions and documents are untouched');
+  const reverted = await fx.read(fx.cli, a.subject(jobId));
+  assert.deepEqual(reverted.value.reverts?.map(({ action, lineId }) => [action, lineId]),
+    [['revert_manual_cost_1', 'carpet'], ['revert_quantity_1', 'exterior-doors']]);
+
+  // The person types new text in the same cell. The same request again, from either client, is the same receipt and
+  // never runs again, so the newer text stays.
+  a.type(jobId, quantity('materials', '15x', '10'));
+  assert.deepEqual(ok(await fx.mcp('device_edits.act', first)), accepted);
+  await a.settle();
+  assert.equal((await fx.result(fx.cli, first.requestId)).status, 'applied_on_device');
+  assert.ok(holds('materials', '15x'));
+
+  // The typed text changes between the read and the act: the page refuses, and keeps the newer text.
+  const beforeChange = await fx.read(fx.mcp, a.subject(jobId));
+  const stale = fx.request(beforeChange, 'revert_manual_cost_1');
+  a.type(jobId, manual('295.00'));
+  ok(await fx.mcp('device_edits.act', stale));
+  await a.settle();
+  const staleResult = await fx.result(fx.mcp, stale.requestId);
+  assert.deepEqual([staleResult.status, staleResult.cause?.code], ['refused', 'device_state_changed']);
+  assert.ok(holds('carpet', '295.00'));
+
+  // Typing that lands while the page re-reads the job also changes what was read.
+  const raceRead = await fx.read(fx.cli, a.subject(jobId));
+  const raced = fx.request(raceRead, 'revert_manual_cost_1');
+  ok(await fx.cli('device_edits.act', raced));
+  const load = fx.memory.store.loadRecord;
+  let typedDuringRead = false;
+  fx.memory.store.loadRecord = async (id) => {
+    if (!typedDuringRead) {
+      typedDuringRead = true;
+      a.type(jobId, manual('296.00'));
+    }
+    return load(id);
+  };
+  await a.settle();
+  fx.memory.store.loadRecord = load;
+  const racedResult = await fx.result(fx.cli, raced.requestId);
+  assert.deepEqual([racedResult.status, racedResult.cause?.code], ['refused', 'device_state_changed']);
+  assert.ok(holds('carpet', '296.00'));
+
+  // Manual cost through MCP on a fresh read.
+  const fresh = await fx.read(fx.mcp, a.subject(jobId));
+  assert.deepEqual(fresh.value.reverts?.find(({ field }) => field === 'manual_cost'), { action: 'revert_manual_cost_1', ...manual('296.00') });
+  const manualReverted = await fx.act(fx.mcp, fresh, 'revert_manual_cost_1', a.settle);
+  assert.equal(manualReverted.status, 'applied_on_device');
+  assert.deepEqual(cells(), [['quantity', 'exterior-doors', '3 doors'], ['quantity', 'materials', '15x']]);
+
+  // The Revert link goes away between the act and the page claiming it: nothing is dropped.
+  const beforeHide = await fx.read(fx.cli, a.subject(jobId));
+  const gone = fx.request(beforeHide, 'revert_quantity_1');
+  ok(await fx.cli('device_edits.act', gone));
+  a.hideLinks();
+  await a.settle();
+  const goneResult = await fx.result(fx.mcp, gone.requestId);
+  assert.deepEqual([goneResult.status, goneResult.cause?.code], ['refused', 'device_state_changed']);
+  assert.equal(a.typed(jobId).length, 2);
+
+  // Off the Estimate screen the typed text is still listed, with no Revert.
+  a.type(jobId, quantity('materials', '15x', '10'));
+  a.showScreen(false);
+  await a.settle();
+  const offScreen = await fx.read(fx.mcp, a.subject(jobId));
+  assert.deepEqual([offScreen.actions, offScreen.value.reverts, offScreen.value.typedText?.length], [[], [], 2]);
+  a.showScreen(true);
+  await a.settle();
+  const onScreen = await fx.read(fx.cli, a.subject(jobId));
+  assert.deepEqual(onScreen.actions.map(({ action }) => action), ['revert_quantity_1']);
+
+  // A closed tab offers nothing, and its last Revert is refused.
+  await a.page.close();
+  await b.page.close();
+  const closed = await fx.read(fx.mcp, a.subject(jobId));
+  assert.deepEqual([closed.availability, closed.actions], ['last_seen', []]);
+  refused(await fx.cli('device_edits.act', fx.request(onScreen, 'revert_quantity_1', 'revert-after-close')), 'device_not_live');
+
+  // Saved amounts and revisions never moved.
+  assert.equal(fx.revision(jobId), savedRevision);
+  assert.deepEqual(ok<{ revision: number; snapshot: JobSnapshot }>(await fx.mcp('job.read', { jobId })), savedJob);
+  assert.deepEqual(a.record(jobId), tabRecord);
 });

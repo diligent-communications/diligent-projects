@@ -9,6 +9,7 @@ import { customerFurnishedMovedText, editCustomerFurnished, reconcileSyncResult,
 import { broadcastStored, documentRemovalResult, fetchServerDocument, flushJob, jobBroadcastName, loadApiJob, persistRecord, readSavedCustomerFurnished, recordNeedsSync, refreshFromApi, removeSavedDocument, sha256Bytes } from '../jobs/sync';
 import { isDevicePageOrigin } from '../offline/device-edits';
 import { registerDeviceAdapter } from '../offline/device-edits-bridge';
+import { TypedRevertChoices } from './TypedRevertMessage';
 import { createJobDeviceActions, keepThisCopy as keepJobCopy, retrySync as retryJobSync, storedJobAdapter, typedText, useOther as useOtherJobCopy, type JobWorkspace as JobWorkspaceHandle } from '../offline/job-device-edits';
 import { canPinPreview, detailsReady } from '../jobs/packet';
 import { recoveryPanel, shouldLoadBroadcast, snapshotDifferences, withLocalSnapshot, type JobDocument, type JobSnapshot, type LocalRecord } from '../jobs/revision';
@@ -708,10 +709,11 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, initialRecord, writerI
     typed: () => typedText(pendingEditsRef.current),
   }), [workspace]);
   const recordLoaded = record !== null;
+  const devicePage = isDevicePageOrigin(window.location.origin) && typeof navigator !== 'undefined' && Boolean(navigator.locks);
   useEffect(() => {
-    if (!recordLoaded || !isDevicePageOrigin(location.origin) || !navigator.locks) return undefined;
+    if (!recordLoaded || !devicePage) return undefined;
     return registerDeviceAdapter(deviceChoices.adapter);
-  }, [deviceChoices, recordLoaded]);
+  }, [deviceChoices, recordLoaded, devicePage]);
 
   /** A click acts only on the copy it was made on; a choice settled meanwhile, by an agent or another tab, wins. */
   function chooseOnScreen(run: (workspace: JobWorkspaceHandle) => unknown) {
@@ -862,10 +864,10 @@ function JobWorkspace({ jobId, route, jobCount, jobStage, initialRecord, writerI
           view={packetView} onViewChange={setPacketView} />
       ) : <div className={onEstimate ? 'estimate-app estimate-shell' : 'estimate-app'}>
         {onEstimate ? (
-          screenDraft ? <EstimateScreen draft={screenDraft} amountLocked={amountLocked} drawBook={drawsStanding?.kind === 'accepted' ? drawsStanding.state.book : undefined} onChange={updateDraft} pending={pendingEdits} onPendingChange={setPendingEdits} documents={record.snapshot.documents} onCustomerFurnishedEdit={updateCustomerFurnished}
+          screenDraft ? <TypedRevertChoices.Provider value={devicePage ? deviceChoices.registerRevert : null}><EstimateScreen draft={screenDraft} amountLocked={amountLocked} drawBook={drawsStanding?.kind === 'accepted' ? drawsStanding.state.book : undefined} onChange={updateDraft} pending={pendingEdits} onPendingChange={setPendingEdits} documents={record.snapshot.documents} onCustomerFurnishedEdit={updateCustomerFurnished}
             acceptedProjectCostCents={estimateLock?.acceptedProjectCostCents}
             onOwnerItem={estimateLock?.canSetOwnerItems ? updateOwnerItem : undefined}
-            onOwnerAdjusted={estimateLock?.canAdjustOwnerItems && drawsStanding?.kind === 'accepted' && drawsStanding.source === 'server' ? reloadDraws : undefined} />
+            onOwnerAdjusted={estimateLock?.canAdjustOwnerItems && drawsStanding?.kind === 'accepted' && drawsStanding.source === 'server' ? reloadDraws : undefined} /></TypedRevertChoices.Provider>
             : <p className="page-state">The accepted estimate is unavailable.</p>
         ) : (
           <JobPage record={record} standing={drawsStanding} stage={jobStage} schedule={schedule}

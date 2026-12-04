@@ -119,6 +119,27 @@ export function retrySync(workspace: JobWorkspace): Promise<LocalRecord | null> 
 
 export type JobChoice = 'keep_this_tab' | 'use_other_tab' | 'keep_browser_copy' | 'use_api_copy' | 'retry';
 
+/** The cell a mounted Revert link belongs to, with what it holds as shown on the screen. */
+export type TypedRevertTarget = {
+  field: 'quantity' | 'manual_cost';
+  lineId: string;
+  /** The typed text that is not applied. */
+  text: string;
+  /** The applied value the text was typed against: the Qty cell's text, or the manual cost in cents. */
+  applied: string | number | null;
+  /** The message beside the Revert link. */
+  message: string;
+};
+
+/**
+ * A Revert link the Estimate screen shows for typed Quantity or Manual cost text. `revert` drops that text only while
+ * the cell still holds `expected`, and reports whether it did; newer typing is never discarded.
+ */
+export type TypedRevertChoice = TypedRevertTarget & { revert: (expected: string) => boolean };
+
+const revertKey = ({ field, lineId }: Pick<TypedRevertTarget, 'field' | 'lineId'>) => `${field}/${lineId}`;
+const revertDetails = ({ field, lineId, text, applied, message }: TypedRevertTarget): TypedRevertTarget => ({ field, lineId, text, applied, message });
+
 /** The choices the recovery panel and the status footer show for this copy right now. */
 export function jobOffers(record: LocalRecord, screenOpen: boolean, checking: boolean): Array<DeviceOffer & { action: JobChoice }> {
   if (!screenOpen) return [];
@@ -246,12 +267,41 @@ export function createJobDeviceActions(options: {
   const subject = `job.${writerId}/${jobId}`;
   const lock = options.lock ?? withDeviceSubjectLock;
   const flush = options.flush ?? flushJob;
+  // Each mounted Revert link for this job, by cell. The sheet row and the pane can show the same cell's link at once.
+  const mountedReverts = new Map<string, TypedRevertChoice[]>();
+
+  /** Called by a mounted Revert link; the returned function is called when the link goes away. */
+  function registerRevert(choice: TypedRevertChoice) {
+    const key = revertKey(choice);
+    mountedReverts.set(key, [...mountedReverts.get(key) ?? [], choice]);
+    return () => {
+      const left = (mountedReverts.get(key) ?? []).filter((item) => item !== choice);
+      if (left.length) mountedReverts.set(key, left);
+      else mountedReverts.delete(key);
+    };
+  }
+
+  /** The Revert links the screen shows now, one per cell, each with its action name. Empty off the job's screens. */
+  function typedReverts() {
+    if (!options.screenOpen()) return [];
+    const shown = [...mountedReverts.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, choices]) => choices.at(-1)!);
+    const counts = { quantity: 0, manual_cost: 0 };
+    return shown.map((choice) => ({
+      action: `revert_${choice.field}_${++counts[choice.field]}`,
+      target: revertDetails(choice),
+      choice,
+    }));
+  }
 
   async function observe() {
     const record = workspace.get();
     if (!record) return null;
     const stored = await workspace.load(jobId);
-    const actions = jobOffers(record, options.screenOpen(), workspace.checking());
+    const reverts = typedReverts();
+    const actions: DeviceOffer[] = [
+      ...jobOffers(record, options.screenOpen(), workspace.checking()),
+      ...reverts.map(({ action }) => ({ action, label: 'Revert' })),
+    ];
     const durable = record.stored && !record.browserSaveError;
     const value = {
       source: 'live', tab: writerId, ...recordValue(record),
@@ -259,9 +309,22 @@ export function createJobDeviceActions(options: {
       storedCopy: stored && { localRevision: stored.localRevision, baseRevision: stored.baseRevision, saveState: stored.saveState, writer: stored.writerId ?? null },
       notStored: stored && !sameJobSnapshot(stored.snapshot, record.snapshot) ? snapshotDifferences(record.snapshot, stored.snapshot) : [],
       typedText: options.typed(),
+      reverts: reverts.map(({ action, target }) => ({ action, ...target })),
     };
     const input = canonicalJson({ value, actions });
     return { record, actions, value, input, version: await versionOf(input) };
+  }
+
+  /**
+   * Revert one cell's typed text exactly as the screen's link does, for the cell, text and applied value that were
+   * read. The link must still be mounted with the same target now, after every awaited read.
+   */
+  function revertTyped(action: string, observed: TypedRevertTarget, applied: () => void): DeviceOutcome {
+    const current = typedReverts().find((item) => item.action === action);
+    if (!current || canonicalJson(current.target) !== canonicalJson(observed)) return changed();
+    if (!current.choice.revert(observed.text)) return changed();
+    applied();
+    return appliedOnDevice;
   }
 
   async function choose(action: JobChoice, applied: () => void): Promise<DeviceOutcome> {
@@ -317,7 +380,12 @@ export function createJobDeviceActions(options: {
         if (!live()) return notLive();
         const offer = observed.actions.find(({ action }) => action === command.action);
         if (!offer) return unavailable();
-        return choose(offer.action, applied);
+        const typed = observed.value.reverts.find(({ action }) => action === offer.action);
+        if (typed) {
+          const { action, ...target } = typed;
+          return revertTyped(action, target, applied);
+        }
+        return choose(offer.action as JobChoice, applied);
       });
     },
   };
@@ -327,6 +395,6 @@ export function createJobDeviceActions(options: {
     return lock(jobLockSubject(jobId), async () => run());
   }
 
-  return { adapter, chooseHuman };
+  return { adapter, chooseHuman, registerRevert };
 }
 

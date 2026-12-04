@@ -26,6 +26,7 @@ import {
 import { commitQuantityText, pendingQuantityCommits, quantityEditUnresolved, quantityFieldAfterTyping, reconcileManualCostField, reconcileQuantityField, refusedQuantityField, savePendingQuantities, visiblePendingEdits, withoutPendingLines, type PendingQuantitySave, type ManualCostField, type PendingEstimateEdits, type QuantityField } from '../estimate/quantity-input';
 import { applyEstimateEdit, estimateEditMessage, parseEstimatePercent, parseEstimateUnitCost, siblingPosition, type EstimateEdit } from '../estimate/estimate-input';
 import { CellInput, CellMessage, RowEndButton, SheetKeysContext } from '../grid/cells';
+import { TypedRevertMessage } from './TypedRevertMessage';
 import { keyAction } from '../grid/keys';
 import { openRowsStore } from '../grid/open-rows';
 import { RowToggle } from '../grid/RowToggle';
@@ -323,8 +324,11 @@ export function EstimateScreen({
     return entry && entry.baseline === manualCostBaseline(row.projection) && entry.link === row.projection.link ? entry.message : '';
   }
 
-  function revertManual(row: LineTableRow) {
-    dropManualText(row.lineId);
+  /** Revert under a line. With `expected` (an agent's Revert), only while the box still holds that text. */
+  function revertManual(row: LineTableRow, expected?: string) {
+    onPendingChange((current) => expected === undefined || current.manualCostFields[row.lineId]?.text === expected
+      ? { ...current, manualCostFields: withoutPendingLines(current.manualCostFields, [row.lineId]) }
+      : current);
     setManualError(row, '');
   }
 
@@ -362,8 +366,8 @@ export function EstimateScreen({
     }
   }
 
-  function revertQuantity(lineId: string) {
-    setQuantityFields((fields) => withoutPendingLines(fields, [lineId]));
+  function revertQuantity(lineId: string, expected?: string) {
+    setQuantityFields((fields) => expected === undefined || fields[lineId]?.text === expected ? withoutPendingLines(fields, [lineId]) : fields);
   }
 
   function applyManual(lineId: string, raw: string) {
@@ -1055,8 +1059,12 @@ export function EstimateScreen({
             <span className="row-narrow">{manualMessage
               ? <span className="cell-flag" data-cell-state={manualError ? 'refused' : 'pending'}><HelperWord overridden={row.overridden} manualLabel="Manual" /></span>
               : <HelperWord overridden={row.overridden} manualLabel="Manual" />} · {line.unit} · {money(line.projection.totalCents, line.projection.chargeStatus)}</span>
-            {field.error ? <CellMessage onRevert={() => revertQuantity(line.lineId)}>{field.error}</CellMessage> : null}
-            {manualMessage ? <CellMessage onRevert={() => revertManual(line)}>{manualMessage}</CellMessage> : null}
+            {field.error ? <TypedRevertMessage target={{ field: 'quantity', lineId: line.lineId, text: field.text, applied: saved, message: field.error }}
+              onRevert={(expected) => revertQuantity(line.lineId, expected)}>{field.error}</TypedRevertMessage> : null}
+            {manualMessage && manualCostTextUnapplied(manualField.text, manualField.baseline)
+              ? <TypedRevertMessage target={{ field: 'manual_cost', lineId: line.lineId, text: manualField.text, applied: manualField.baseline, message: manualMessage }}
+                onRevert={(expected) => revertManual(line, expected)}>{manualMessage}</TypedRevertMessage>
+              : manualMessage ? <CellMessage onRevert={() => revertManual(line)}>{manualMessage}</CellMessage> : null}
             {editMessages}{actions}
           </div>
         ),
@@ -1214,9 +1222,12 @@ export function EstimateScreen({
               {paneField(paneLine, 'item', 'Line name', paneLine.line.name)}
               {!amountLocked ? <>
                 <label className="helper-field" data-estimate-pane-quantity="">Qty{quantityInput(paneLine)}</label>
-                {visibleQuantities[paneLine.line.lineId]?.error ? <CellMessage onRevert={() => revertQuantity(paneLine.line.lineId)}>
+                {visibleQuantities[paneLine.line.lineId]?.error ? <TypedRevertMessage target={{
+                  field: 'quantity', lineId: paneLine.line.lineId, text: visibleQuantities[paneLine.line.lineId]!.text,
+                  applied: formatQuantity(paneLine.line.projection.quantityThousandths), message: visibleQuantities[paneLine.line.lineId]!.error,
+                }} onRevert={(expected) => revertQuantity(paneLine.line.lineId, expected)}>
                   {visibleQuantities[paneLine.line.lineId]?.error}
-                </CellMessage> : null}
+                </TypedRevertMessage> : null}
                 {paneField(paneLine, 'unit', 'Unit', paneLine.line.unit)}
                 {paneField(paneLine, 'unitCost', 'Unit cost', paneLine.line.unitCostCents === null ? '' : formatCents(paneLine.line.unitCostCents))}
                 {!paneLine.line.ownerSupplied && <>
