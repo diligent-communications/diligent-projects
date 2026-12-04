@@ -68,7 +68,12 @@ test('local staging preserves the invoice and only the final Create sends a requ
   const empty = transitionInvoice(customer, { type: 'submit' });
   assert.equal(invoiceDialogView(empty).problem?.field, 'name');
   customer = transitionInvoice(empty, { type: 'customer-field', field: 'name', value: staged.name });
-  assert.strictEqual(transitionInvoice(customer, { type: 'back' }).draft, original.draft);
+  const back = transitionInvoice(customer, { type: 'back' });
+  assert.strictEqual(back.draft, original.draft);
+  assert.equal(back.draft.customerId, 'existing');
+  const revisit = transitionInvoice(back, { type: 'open-customer' });
+  assert.ok(revisit.phase.kind === 'customer');
+  assert.deepEqual(revisit.phase.fields, staged);
   const next = transitionInvoice(customer, { type: 'submit' });
   assert.equal(invoiceWrite(customer, next), null);
   assert.equal(next.draft.customerId, stagedCustomerId);

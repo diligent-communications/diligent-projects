@@ -28,7 +28,7 @@ type Phase =
   | { kind: 'done' }
   | { kind: 'closed' };
 
-export type InvoiceDialogState = { draft: InvoiceDraftFields; requestId?: string; phase: Phase };
+export type InvoiceDialogState = { draft: InvoiceDraftFields; customerInput?: CustomerFields; requestId?: string; phase: Phase };
 export type InvoiceDialogEvent =
   | { type: 'field'; field: InvoiceField; value: string }
   | { type: 'add-line'; lineId: string }
@@ -95,7 +95,7 @@ export function transitionInvoice(state: InvoiceDialogState, event: InvoiceDialo
   if (event.type === 'retry') return phase.kind === 'unconfirmed'
     ? { ...state, phase: { kind: 'sending', body: phase.body, retry: true } } : state;
   if (phase.kind === 'customer') {
-    if (event.type === 'back') return { ...state, phase: { kind: 'editing' } };
+    if (event.type === 'back') return { ...state, customerInput: phase.fields, phase: { kind: 'editing' } };
     if (event.type === 'customer-field') {
       const { field, value } = event;
       return { ...state, phase: {
@@ -106,7 +106,7 @@ export function transitionInvoice(state: InvoiceDialogState, event: InvoiceDialo
       if (!phase.fields.name.trim()) {
         return { ...state, phase: { ...phase, problem: { field: 'name', message: 'Enter a customer name.' } } };
       }
-      return { ...state, draft: { ...draft, customer: phase.fields, customerId: stagedCustomerId }, phase: { kind: 'editing' } };
+      return { ...state, customerInput: undefined, draft: { ...draft, customer: phase.fields, customerId: stagedCustomerId }, phase: { kind: 'editing' } };
     }
     return state;
   }
@@ -128,7 +128,7 @@ export function transitionInvoice(state: InvoiceDialogState, event: InvoiceDialo
       return { ...state, draft: { ...draft, lines: draft.lines.filter((line) => line.lineId !== event.lineId) },
         phase: phase.problem?.field?.startsWith(`${event.lineId}-`) ? { kind: 'editing' } : phase };
     case 'open-customer':
-      return { ...state, phase: { kind: 'customer', fields: draft.customer } };
+      return { ...state, phase: { kind: 'customer', fields: state.customerInput ?? draft.customer } };
     case 'submit': {
       const requestId = state.requestId ?? event.requestId;
       if (!requestId) return state;
