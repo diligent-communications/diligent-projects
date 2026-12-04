@@ -194,6 +194,12 @@ function committedPapers(billing: Record<string, unknown>, draws: Record<string,
     const voided = object(invoice.void, 'invoice void');
     holds(marked(issue.paperStaged, issue.paper) && laidOut(issue.paper, issue.invoiceLayout), 'invoice issue paper');
     holds(marked(voided.paperStaged, voided.paper), 'invoice void paper');
+    if (invoice.progressWaiver !== undefined) {
+      const waiver = object(invoice.progressWaiver, 'progress waiver', true);
+      papers.push({ reference: waiver.paper, staged: true, stageKind: 'invoice', label: 'progress waiver for invoice ' + String(invoice.number),
+        details: { ...named, paper: 'progress waiver' }, verifyMetadata: (metadata) =>
+          metadata.layout.name === 'unconditional-progress-waiver' && metadata.layout.version === 1 });
+    }
     if (invoice.packetPaper !== undefined) {
       papers.push({ reference: invoice.packetPaper, staged: false, stageKind: 'invoice', label: 'invoice ' + String(invoice.number), details: { ...named, paper: 'invoice' } });
     }

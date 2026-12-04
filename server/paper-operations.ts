@@ -42,6 +42,8 @@ import { resolvePreviewRead } from './estimate-operations.ts';
 import type { JobStore } from './job-store.ts';
 import { paperStore, previewDigest, type ContractPaperBinding } from './paper-store.ts';
 import { isSharingError } from './rename-store-file.ts';
+import { finishProgressWaiver, progressWaiverOperations } from './progress-waiver-operations.ts';
+import { frameProgressWaiver, ProgressWaiverLayoutError } from '../src/documents/progress-waiver-paper.ts';
 
 const load = createRequire(import.meta.url);
 let font: Uint8Array | undefined;
@@ -274,6 +276,7 @@ export function catchUpInvoicePapers(billing: BillingStore, onFailure: (invoiceI
   for (const invoice of Object.values(billing.read().invoices)) {
     try {
       finishInvoicePaper(billing, invoice);
+      if (invoice.progressWaiver) finishProgressWaiver(billing.directory, invoice.progressWaiver);
     } catch (error) {
       onFailure(invoice.invoiceId, error);
     }
@@ -691,6 +694,21 @@ export function catchUpProposalPapers(
   }
 }
 
+const standaloneWaiverOperations = progressWaiverOperations((facts, slots, business, invoiceNumber, drawNumber, bindingDigest, madeAt, logo) => {
+  try {
+    const engine = load('jspdf') as { jsPDF: typeof jsPDF };
+    const renderer = load('../src/documents/render-paper.ts') as typeof import('../src/documents/render-paper.ts');
+    font ??= readFileSync(new URL('../src/documents/fonts/AlexBrush-Regular.ttf', import.meta.url));
+    const frame = frameProgressWaiver(facts, slots, business, invoiceNumber, drawNumber, logo);
+    return Buffer.from(renderer.renderPaperFrame(engine.jsPDF, frame, { id: bindingDigest.slice(0, 32), creationDate: madeAt }, font, logo, readFallbackFont));
+  } catch (error) {
+    if (error instanceof UnsupportedPaperText || error instanceof ProgressWaiverLayoutError) {
+      throw new OperationFailure('waiver_layout_invalid', 'The approved waiver could not fit or print the supplied text.', { field: error.field });
+    }
+    throw new OperationFailure('paper_render_failed', 'The progress waiver PDF could not be made.');
+  }
+});
+
 export const paperWorkflow: Workflow = {
   name: 'paper',
   refusals: {
@@ -701,8 +719,12 @@ export const paperWorkflow: Workflow = {
     cost_plus_fee_missing: 422, cost_plus_fee_ambiguous: 422, cost_plus_lines_mismatch: 422, allowance_mismatch: 422,
     proposal_damaged: 422, proposal_mismatch: 422, logo_conflict: 422, wording_invalid: 422, acceptance_invalid: 422,
     composed_document_invalid: 422, details_required: 409, estimate_not_started: 409, accepted_revision_unavailable: 409,
+    forbidden: 403, billing_save_busy: 423, wording_not_loaded: 409, wording_is_sample: 409,
+    waiver_confirmation_changed: 409, waiver_already_kept: 409, waiver_receipt_changed: 409,
+    waiver_source_damaged: 503, waiver_source_ineligible: 422, waiver_payment_unconfirmed: 422,
+    waiver_full_payment_required: 422, waiver_layout_invalid: 422, unknown_document: 404, document_integrity_mismatch: 503,
   },
-  operations: [{
+  operations: [...standaloneWaiverOperations, {
     name: 'paper.letterhead', tool: 'paper_letterhead', title: 'Make a letterhead check PDF',
     description: 'Return the sample letterhead and signature as a one-page PDF from the current business profile.',
     access: 'read', revisioned: false, idempotent: true, destructive: false,
