@@ -232,6 +232,8 @@ const unavailable = () => deviceRefusal('action_unavailable', 'This choice is no
 const notLive = () => deviceRefusal('device_not_live', 'The job is no longer open on this tab.');
 const appliedOnDevice = { status: 'applied_on_device' } as const;
 const unknownAfterApply = { status: 'outcome_unknown', appliedOnDevice: true } as const;
+/** How long a typed Revert waits for the page to render its queued drop before its outcome is unknown. */
+const revertSettleMs = 2000;
 
 /** The outcome of a choice that queued a save: the confirmed revision, the save's refusal, or unknown. */
 function afterFlush(flushed: LocalRecord | null): DeviceOutcome {
@@ -315,14 +317,33 @@ export function createJobDeviceActions(options: {
     return { record, actions, value, input, version: await versionOf(input) };
   }
 
+  /** The cell's typed text as the Job page last rendered it, or undefined once the cell holds none. */
+  function renderedText({ field, lineId }: TypedRevertTarget) {
+    return options.typed().find((item) => item.field === field && 'lineId' in item && item.lineId === lineId)?.text;
+  }
+
   /**
    * Revert one cell's typed text exactly as the screen's link does, for the cell, text and applied value that were
    * read. The link must still be mounted with the same target now, after every awaited read.
+   *
+   * The link only queues the screen's guarded drop, and a newer value queued before it renders first. So the outcome
+   * is the text the page renders once the drop has been decided: none left means this text was discarded; other text
+   * means a newer value came first and nothing was discarded.
    */
-  function revertTyped(action: string, observed: TypedRevertTarget, applied: () => void): DeviceOutcome {
+  async function revertTyped(action: string, observed: TypedRevertTarget, applied: () => void): Promise<DeviceOutcome> {
     const current = typedReverts().find((item) => item.action === action);
     if (!current || canonicalJson(current.target) !== canonicalJson(observed)) return changed();
     if (!current.choice.revert(observed.text)) return changed();
+    const deadline = Date.now() + revertSettleMs;
+    let text = renderedText(observed);
+    // While the cell still shows the observed text the guarded drop has not rendered: it drops that exact text.
+    while (text === observed.text) {
+      // The drop is still queued and may yet run.
+      if (Date.now() > deadline) return unknownAfterApply;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      text = renderedText(observed);
+    }
+    if (text !== undefined) return changed();
     applied();
     return appliedOnDevice;
   }
