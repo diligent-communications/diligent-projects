@@ -101,7 +101,13 @@ function source(context: OperationContext, invoice: StoredInvoice) {
   };
   const files = paperStore(context.store.directory);
   let logo: PaperLogo | undefined;
-  for (const [ref, name] of [[composite, 'draw-invoice'], [keptPacket, 'draw-packet']] as const) {
+  for (const [ref, name] of [[keptPacket, 'draw-packet'], [composite, 'draw-invoice']] as const) {
+    if (name === 'draw-invoice' && invoice.issue.paperStaged && files.awaitingInvoicePublication(ref)) {
+      // The ordinary invoice read or startup owns publication and the Billing flag. This refusal writes neither.
+      throw new OperationFailure('paper_not_saved',
+        'The invoice is recorded and its kept PDF is awaiting publication. Read the invoice again, then retry the waiver.',
+        { invoiceId: invoice.invoiceId });
+    }
     const file = files.read(ref.sha256);
     const preview = files.readPreview(ref);
     if (file.layout.name !== name || preview.layout.name !== name || preview.mark === 'VOID') {

@@ -30,7 +30,7 @@ export function setWaiverFixtureWording(store: JobStore, state: 'ready' | 'sampl
   }, fixtureActor, fixtureClock, () => fixtureDay));
 }
 
-export function buildWaiverFixture(store: JobStore) {
+export function buildWaiverFixture(store: JobStore, { readComposite = true } = {}) {
   const raw = (name: string, input: Record<string, unknown>, owner = true) =>
     runOperation(store, name, input, fixtureActor, fixtureClock, () => fixtureDay, owner);
   const call = <T = { revision: number }>(name: string, input: Record<string, unknown>) => waiverResult<T>(raw(name, input));
@@ -70,7 +70,7 @@ export function buildWaiverFixture(store: JobStore) {
     const invoiceId = drawsStoreFor(store).read(jobId)!.book.draws.find((draw) => draw.drawId === drawId)!.issue?.invoiceId;
     assert.ok(invoiceId);
     // Finish the ordinary invoice-paper publication before offering it as a source.
-    call('paper.invoice', { invoiceId });
+    if (readComposite) call('paper.invoice', { invoiceId });
     return invoiceId;
   }
 

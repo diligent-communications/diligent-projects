@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
+import fs from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -14,10 +16,12 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { buildWaiverFixture, fixtureActor, fixtureClock, fixtureFacts, setWaiverFixtureWording, waiverResult } from '../checks/progress-waiver-fixture.ts';
 import { backupManifest } from '../server/backup.ts';
 import { billingStoreFor } from '../server/billing-store.ts';
+import { drawsStoreFor } from '../server/draws-store.ts';
 import { createJobStore } from '../server/job-store.ts';
 import { handleApi } from '../server/local-api.ts';
 import { httpStatus, type OperationAnswer } from '../server/operations.ts';
-import { keptPaperPaths, stagedInvoicePaperPaths } from '../server/paper-store.ts';
+import { catchUpInvoicePapers } from '../server/paper-operations.ts';
+import { keptPaperPaths, paperStore, stagedInvoicePaperPaths } from '../server/paper-store.ts';
 import type { PaperFile } from '../src/documents/paper.ts';
 import { frameProgressWaiver } from '../src/documents/progress-waiver-paper.ts';
 
@@ -215,4 +219,127 @@ test('progress waiver refuses missing, sample, unconfirmed, stale, invalid, dama
     refusal(fixture.raw(read, { invoiceId, offer: true }), 'waiver_source_ineligible');
     refusal(fixture.raw(keep, { ...current, requestId: 'never-keep-' + suffix }), 'waiver_source_ineligible');
   }
+});
+
+test('a verified held Draw invoice stage refuses waiver confirmation as retryable without writing and replays exactly after recovery', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'projects-waiver-held-composite-'));
+  let store = createJobStore(directory);
+  const rename = fs.renameSync;
+  let attempts = 0;
+  fs.renameSync = (from, to) => {
+    if (typeof from === 'string' && typeof to === 'string' && dirname(from) === join(directory, 'paper')
+        && basename(from).startsWith('.staging-invoice-') && /^[a-f0-9]{64}$/.test(basename(to))) {
+      attempts += 1;
+      throw Object.assign(new Error('Synthetic held invoice publication'), { code: 'EBUSY' });
+    }
+    return rename(from, to);
+  };
+  syncBuiltinESMExports();
+  const release = () => { fs.renameSync = rename; syncBuiltinESMExports(); };
+  t.after(release);
+  const fixture = buildWaiverFixture(store, { readComposite: false });
+  setWaiverFixtureWording(store, 'ready');
+  assert.ok(attempts > 0, 'ordinary issue tried to publish the committed invoice stage');
+  const { invoiceId, drawId, jobId } = fixture;
+  const invoice = billingStoreFor(store).read().invoices[invoiceId]!;
+  const source = invoice.issue!;
+  assert.equal(source.paperStaged, true);
+  const composite = source.paper!;
+  const book = drawsStoreFor(store).read(jobId)!;
+  const draw = book.book.draws.find((entry) => entry.drawId === drawId)!;
+  const packet = draw.issue!.paper!;
+  const seededWording = billingStoreFor(store).wording.read(fixtureClock()).papers['waiver.unconditional_progress']!;
+  const request = {
+    invoiceId, drawId, jobId, baseRevision: invoice.revision, drawRevision: book.revision,
+    faceDigest: source.digest, packetDigest: draw.issue!.snapshot.digest, invoiceSha256: composite.sha256, packetSha256: packet.sha256,
+    ...fixtureFacts, confirmedPaid: true, wordingSha256: seededWording.sha256, requestId: 'held-then-retry',
+  };
+  const staged = stagedInvoicePaperPaths(composite.sha256);
+  const stagePdf = join(directory, staged.pdf);
+  const stageMeta = join(directory, staged.metadata);
+  const stageBytes = await readFile(stagePdf);
+  const metadata = await readFile(stageMeta);
+  const ledger = await readFile(join(directory, 'billing.json'));
+  const drawLedger = await readFile(join(directory, 'draws.json'));
+  const packetPath = join(directory, keptPaperPaths(packet.sha256).pdf);
+  const packetBytes = await readFile(packetPath);
+  assert.equal(hash(stageBytes), composite.sha256);
+  paperStore(directory).verifyStagedInvoice(composite);
+
+  const server = createServer((req, res) => { void handleApi(store, req, res).catch(() => res.writeHead(500).end()); });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  const base = 'http://127.0.0.1:' + address.port;
+  const mcp = new Client({ name: 'held-waiver-test', version: '0.0.0' });
+  t.after(async () => {
+    await mcp.close();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await rm(directory, { force: true, recursive: true });
+  });
+
+  const post = async (method: string, input: object) => {
+    const response = await fetch(base + '/api/operations/' + method, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ actor: fixtureActor, input }),
+    });
+    const answer = await response.json() as OperationAnswer;
+    assert.equal(response.status, httpStatus(answer));
+    return answer;
+  };
+  for (const [name, input] of [[read, { invoiceId, offer: true }], [keep, request], ['paper.invoice', { invoiceId }]] as const) {
+    const refused = await post(name, input);
+    refusal(refused, 'paper_not_saved', 503);
+    assert.ok(!refused.ok && !refused.error.message.includes(directory));
+  }
+  assert.deepEqual(await readFile(stagePdf), stageBytes);
+  assert.deepEqual(await readFile(stageMeta), metadata);
+  assert.deepEqual(await readFile(join(directory, 'billing.json')), ledger);
+  assert.deepEqual(await readFile(join(directory, 'draws.json')), drawLedger);
+  assert.deepEqual(await readFile(packetPath), packetBytes);
+  assert.equal(billingStoreFor(store).read().requests[request.requestId], undefined);
+  assert.equal(billingStoreFor(store).read().invoices[invoiceId]!.progressWaiver, undefined);
+
+  await writeFile(stagePdf, 'Damaged synthetic stage');
+  refusal(await post(read, { invoiceId, offer: true }), 'paper_file_damaged', 500);
+  refusal(await post(keep, request), 'paper_file_damaged', 500);
+  await rm(stagePdf);
+  refusal(await post(read, { invoiceId, offer: true }), 'paper_file_damaged', 500);
+  refusal(await post(keep, request), 'paper_file_damaged', 500);
+  await writeFile(stagePdf, stageBytes);
+  assert.deepEqual(await readFile(join(directory, 'billing.json')), ledger);
+
+  release();
+  store = createJobStore(directory);
+  const failures: unknown[] = [];
+  catchUpInvoicePapers(billingStoreFor(store), (_invoiceId, error) => failures.push(error));
+  assert.deepEqual(failures, []);
+  const published = await readFile(join(directory, keptPaperPaths(composite.sha256).pdf));
+  assert.deepEqual(published, stageBytes);
+  assert.deepEqual(await readFile(packetPath), packetBytes);
+  const ready = waiverResult<{ selection: { invoiceSha256: string; baseRevision: number } }>(await post(read, { invoiceId, offer: true }));
+  assert.equal(ready.selection.invoiceSha256, composite.sha256);
+  assert.equal(ready.selection.baseRevision, invoice.revision);
+  type KeptAnswer = { replayed: boolean; data: { paper: { sha256: string } } };
+  const kept = waiverResult<KeptAnswer>(await post(keep, request));
+  assert.equal(kept.replayed, false);
+  const replay = waiverResult<KeptAnswer>(await post(keep, request));
+  assert.equal(replay.replayed, true);
+  assert.deepEqual(replay.data, kept.data);
+
+  const out = join(directory, 'held-waiver.pdf');
+  const cli = await exec(process.execPath, ['--experimental-strip-types', 'agent/projects.ts', read, '--api', base,
+    '--invoiceId', invoiceId, '--out', out], { cwd: root });
+  assert.equal(waiverResult<PaperFile>(JSON.parse(cli.stdout)).sha256, kept.data.paper.sha256);
+  await mcp.connect(new StdioClientTransport({ command: process.execPath, cwd: root, stderr: 'pipe',
+    args: ['--experimental-strip-types', 'agent/mcp-server.ts', '--api', base, '--actor-label', fixtureActor.label] }));
+  const mcpReplay = await mcp.callTool({ name: 'paper_keep_progress_waiver', arguments: request });
+  assert.deepEqual(waiverResult(mcpReplay.structuredContent as OperationAnswer), replay);
+  const mcpRead = await mcp.callTool({ name: 'paper_progress_waiver', arguments: { invoiceId } });
+  const bytes = Buffer.from(waiverResult<PaperFile>(mcpRead.structuredContent as OperationAnswer).bytesBase64, 'base64');
+  assert.equal(hash(bytes), kept.data.paper.sha256);
+  assert.deepEqual(bytes, await readFile(out));
+  assert.deepEqual(await readFile(join(directory, keptPaperPaths(composite.sha256).pdf)), stageBytes);
+  assert.deepEqual(await readFile(packetPath), packetBytes);
 });
