@@ -55,8 +55,8 @@ test('derive the shown book from its saved revision and reload without storing a
 
 test('only the named kinds can queue and a separate online operation waits until the queue is empty', () => {
   assert.deepEqual(drawCommandTypes.filter((type) => worksOffline({ type } as DrawCommand)).sort(), [
-    'add_contingency_row', 'apply_percent_complete', 'apply_suggestion', 'bill_remainder', 'create_draft', 'mark_draw_final', 'mark_line_done', 'remove_contingency_row',
-    'remove_draft', 'set_cost_override', 'set_line_amount', 'set_line_note', 'set_manual_cost', 'set_markup', 'set_tax_rate',
+    'add_contingency_row', 'apply_percent_complete', 'apply_suggestion', 'bill_remainder', 'create_draft', 'finish_line', 'mark_draw_final', 'mark_line_done', 'remove_contingency_row',
+    'remove_draft', 'reopen_line', 'set_cost_override', 'set_line_amount', 'set_line_note', 'set_manual_cost', 'set_markup', 'set_tax_rate',
   ]);
   const clean = record();
   assert.equal(canRunOnline(clean), true);
@@ -68,6 +68,25 @@ test('only the named kinds can queue and a separate online operation waits until
     assert.equal(result.code, 'online_only');
     assert.equal(result.record, local);
   }
+});
+
+test('a confirmed finish is kept for exact retry without moving money in the device copy', () => {
+  const saved = record();
+  const command = { type: 'finish_line', drawId: '1', lineId: 'ln-foundation', confirmedCents: 1_000_000, confirmedRevision: 3 } as const;
+  const withPending = add(saved, amount(100), 'pending');
+  const refused = enqueue(withPending, command, () => assert.fail('an unsaved basis cannot queue a finish'));
+  assert.equal(refused.ok, false);
+  assert.equal(refused.record, withPending);
+  assert.equal(entryCents(findDraw(shownBook(withPending), '1'), 'ln-foundation'), 100);
+
+  const confirmed = add(saved, command, 'confirmed');
+  const furtherEdit = add(confirmed, { type: 'set_line_note', drawId: '1', lineId: 'ln-walls', note: 'New edit' }, 'pending');
+  const recovered = recoverAfterReload(JSON.parse(JSON.stringify(markSending(furtherEdit, 100))) as LocalDraws);
+  assert.equal(shownBook(recovered).lineFinishMovements, undefined);
+  assert.equal(findDraw(shownBook(recovered), '1').entries.find(({ lineId }) => lineId === 'ln-walls')?.note, 'New edit');
+  assert.deepEqual(nextSend(recovered), {
+    jobId: saved.jobId, baseRevision: 3, requestId: 'confirmed', command,
+  });
 });
 
 test('only adjacent unsent edits to the same cell coalesce and a refused edit never queues', () => {

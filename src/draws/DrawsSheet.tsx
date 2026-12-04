@@ -24,6 +24,7 @@ export type RowContext = {
   editForm: (patch: Partial<ContingencyForm>) => void;
   add: () => void;
   discard: () => void;
+  requestLineFinish?: (line: DrawHelperRow) => void;
 };
 
 export function drawAmountCells(draws: Iterable<string>, value: (drawId: string) => ReactNode, hasNote?: (drawId: string) => boolean) {
@@ -201,19 +202,20 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
   if (row.kind !== 'line') throw new Error('Expected a Draw line');
   const line = row.line;
   const costPlusLine = line.pricing === 'cost_plus';
+  const billingLocked = locked || line.releasedCents != null;
   const { finalCents, differenceCents } = lineFinish(line);
   const selectedAmount = amounts.get(draw.drawId)?.lines.get(line.lineId) ?? 0;
   return {
     key: row.key,
     className: row.className,
     values: {},
-    editable: editableDrawLineColumns(draw, costPlusLine || costPlusJob),
+    editable: billingLocked ? (locked ? [] : ['note']) : editableDrawLineColumns(draw, costPlusLine || costPlusJob),
     cells: {
       item: <LineItemCell row={line} rowKey={row.key} drawId={draw.drawId} locked={locked} indented={row.indented} apply={context.apply} open={context.open} />,
       approved: <div className="cell cell-money"><Money cents={line.approvedCents} /></div>,
       prior: <div className="cell cell-money"><Money cents={line.priorBilledCents} /></div>,
-      ...drawAmountCells(amounts.keys(), (drawId) => !locked && drawId === draw.drawId
-        ? <AmountCell key={drawId} row={line} rowKey={row.key} drawId={drawId} apply={context.apply} />
+      ...drawAmountCells(amounts.keys(), (drawId) => !billingLocked && drawId === draw.drawId
+        ? <AmountCell key={drawId} row={line} rowKey={row.key} drawId={drawId} apply={context.apply} requestLineFinish={context.requestLineFinish} />
         : (() => {
           const cents = amounts.get(drawId)?.lines.get(line.lineId) ?? 0;
           const issued = cents === 0 ? context.book.draws.find((entry) => entry.drawId === drawId)?.issue : undefined;
@@ -224,7 +226,7 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
       (drawId) => drawId === draw.drawId && Boolean(line.note)),
       percent: (
         <div className="cell cell-money">
-          {costPlusLine ? 'Cost+' : locked ? (line.percentCompleteBps == null ? <span className="money-missing">—</span> : formatRate(line.percentCompleteBps)) : <PercentCell row={line} rowKey={row.key} drawId={draw.drawId} apply={context.apply} />}
+          {costPlusLine ? 'Cost+' : billingLocked ? (line.percentCompleteBps == null ? <span className="money-missing">—</span> : formatRate(line.percentCompleteBps)) : <PercentCell row={line} rowKey={row.key} drawId={draw.drawId} apply={context.apply} />}
         </div>
       ),
       note: <NoteCell rowKey={row.key} lineId={line.lineId} label={line.label} drawId={draw.drawId} saved={line.note ?? ''} locked={locked} apply={context.apply} />,
@@ -235,10 +237,14 @@ function sheetRowFor(row: DrawSheetRow, context: RowContext): SheetRow {
         <div className="cell draws-done">
           <input
             type="checkbox"
-            aria-label={`${line.label} done`}
+            aria-label={line.transfersOnFinish ? `${line.done ? 'Reopen' : 'Finish'} ${line.label}` : `${line.label} done`}
+            title={line.transfersOnFinish ? (line.done ? 'Reopen line' : 'Line item finished') : undefined}
             checked={line.done}
             disabled={locked || context.busy}
-            onChange={(event) => void context.apply({ type: 'mark_line_done', lineId: line.lineId, done: event.target.checked })}
+            onChange={(event) => {
+              if (line.transfersOnFinish && context.requestLineFinish) context.requestLineFinish(line);
+              else void context.apply({ type: 'mark_line_done', lineId: line.lineId, done: event.target.checked });
+            }}
           />
         </div>
       ),
@@ -316,7 +322,7 @@ function cellState(field: { error: string | null; state: PendingState | null }, 
   return field.error ? 'refused' : field.state != null || flagged ? 'pending' : 'saved';
 }
 
-function AmountCell({ row, rowKey, drawId, apply }: LineCellProps) {
+function AmountCell({ row, rowKey, drawId, apply, requestLineFinish }: LineCellProps & { requestLineFinish?: RowContext['requestLineFinish'] }) {
   const { amount, commitAmount } = useLineFields({ row, drawId, apply });
   const root = useRef<HTMLDivElement>(null);
   const menu = useRef<HTMLDivElement>(null);
@@ -348,7 +354,8 @@ function AmountCell({ row, rowKey, drawId, apply }: LineCellProps) {
 
   function finish() {
     closeMenu();
-    void finishDrawLine(commitAmount, row.lineId, apply);
+    if (row.transfersOnFinish && requestLineFinish) requestLineFinish(row);
+    else void finishDrawLine(commitAmount, row.lineId, apply);
   }
 
   function menuKeys(event: KeyboardEvent<HTMLDivElement>) {
@@ -409,7 +416,7 @@ function AmountCell({ row, rowKey, drawId, apply }: LineCellProps) {
             <button type="button" role="menuitem" className="button button-plain" key={percent}
               onClick={() => choose({ kind: 'percent', bps: percent * 100 })}>{percent}%</button>
           ))}
-          <button type="button" role="menuitem" className="button button-plain" onClick={finish}>Line finished</button>
+          <button type="button" role="menuitem" className="button button-plain" onClick={finish}>{row.transfersOnFinish && requestLineFinish ? 'Line item finished' : 'Line finished'}</button>
         </div>
       </>}
     </div>
@@ -495,9 +502,12 @@ function LineItemCell({ row, rowKey, drawId, locked, indented, apply, open }: Li
   const amountState = locked ? null : amount.state;
   const flag = locked ? 'saved' : amount.error || percent.error || note.error ? 'refused'
     : amountState != null || percent.state != null || note.state != null || row.percentCompleteStale ? 'pending' : 'saved';
+  const allocation = row.releasedCents == null ? null
+    : `Bid ${formatMoney(row.acceptedCents)} · Released ${formatMoney(row.releasedCents)}`;
   return (
-    <div className={`cell cell-main${indented ? ' cell-indent' : ''}`} data-line-id={row.lineId}>
+    <div className={`cell cell-main${indented ? ' cell-indent' : ''}${row.releasedCents == null ? '' : ' draws-finished-item'}`} data-line-id={row.lineId}>
       <button type="button" className="row-title row-open" onClick={() => open(rowKey)}>{row.group && row.costCode ? `${row.costCode} — ` : ''}{row.label}</button>
+      {allocation && <span className="draws-line-allocation" title={allocation}>{allocation}</span>}
       <span className="row-narrow">
         {flag === 'saved' ? <StatusWord row={row} /> : <span className="cell-flag" data-cell-state={flag}><StatusWord row={row} /></span>}
         {row.done ? ' · Closed' : ''}
@@ -546,7 +556,7 @@ function LineMessageCell({ row, drawId, busy, apply }: { row: DrawHelperRow; dra
 }
 
 /** On a phone the pane carries the rest of the line: Approved, Prior, percent complete, Left and Done. */
-export function LineFields({ row, drawId, locked, busy, apply, costPlusJob }: { row: DrawHelperRow; drawId: string; locked: boolean; busy: boolean; apply: Apply; costPlusJob: boolean }) {
+export function LineFields({ row, drawId, locked, busy, apply, costPlusJob, requestLineFinish }: { row: DrawHelperRow; drawId: string; locked: boolean; busy: boolean; apply: Apply; costPlusJob: boolean; requestLineFinish: RowContext['requestLineFinish'] }) {
   const { percent, commitPercent } = useLineFields({ row, drawId, apply });
   return (
     <>
@@ -567,7 +577,7 @@ export function LineFields({ row, drawId, locked, busy, apply, costPlusJob }: { 
         {!costPlusJob && row.pricing === 'cost_plus' ? <div><dt>%</dt><dd>Cost+</dd></div> : null}
       </dl>
       <div className="helper-fields">
-        {locked || costPlusJob || row.pricing === 'cost_plus' ? null : (
+        {locked || row.releasedCents != null || costPlusJob || row.pricing === 'cost_plus' ? null : (
           <label className="helper-field">
             % complete
             <input
@@ -583,10 +593,12 @@ export function LineFields({ row, drawId, locked, busy, apply, costPlusJob }: { 
             <FieldNote field={percent} />
           </label>
         )}
-        <label className="helper-check">
+        {row.transfersOnFinish && requestLineFinish ? (
+          !locked && <button type="button" className="button" disabled={busy} onClick={() => requestLineFinish(row)}>{row.done ? 'Reopen line' : 'Line item finished'}</button>
+        ) : <label className="helper-check">
           <input type="checkbox" checked={row.done} disabled={locked || busy} onChange={(event) => void apply({ type: 'mark_line_done', lineId: row.lineId, done: event.target.checked })} />
           Done
-        </label>
+        </label>}
       </div>
     </>
   );

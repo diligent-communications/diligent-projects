@@ -39,6 +39,7 @@ import { chargeIdFor, createDrawBook, drawsCommandChange, drawsOperations, draws
 import { createJobStore, type JobStore } from './job-store.ts';
 import { handleApi } from './local-api.ts';
 import { billingStoreFor } from './billing-store.ts';
+import { paperStore } from './paper-store.ts';
 import { catchUpDrawInvoices, issueDrawInvoice } from './draw-invoices.ts';
 import { OperationFailure, catalogView, httpStatus, runOperation, templates, validActor, type OperationAnswer } from './operations.ts';
 
@@ -125,6 +126,151 @@ function seeded(taxRateBps: number | null = 0): DrawsStore {
   ok(call(store, 'draws.create_book', { requestId: 'create-1', book: syntheticDrawBook(taxRateBps) }));
   return store;
 }
+
+function finishFixture(approvedCents: number, fundedCents: number | null, issuedCents: number, ...draftCents: number[]) {
+  const store = freshStore();
+  const book = syntheticDrawBook(825);
+  const lineId = 'ln-walls';
+  book.lines = [{ ...book.lines[1]!, label: 'Framing', approvedCents }];
+  book.contingency.fundedCents = fundedCents;
+  ok(call(store, 'draws.create_book', { requestId: 'fixture', book }));
+  const send = (command: string, input: Record<string, unknown> = {}) => ok(write(store, `draws.${command}`, input));
+  const add = (drawId: string, currentCents: number) => {
+    send('create_draft', { drawId });
+    send('set_line_amount', { drawId, lineId, currentCents });
+  };
+  add('issued', issuedCents);
+  send('issue_draw', { drawId: 'issued' });
+  for (const [index, cents] of draftCents.entries()) add(`draft-${index + 1}`, cents);
+  const read = () => store.read(book.jobId)!;
+  const quote = (drawId = 'draft-1') => ok(call(store, 'draws.line_finish_quote', { drawId, lineId })).data as {
+    drawId: string; lineId: string; confirmedRevision: number; confirmedCents: number;
+  };
+  const confirm = (drawId?: string) => {
+    const { confirmedRevision, confirmedCents } = quote(drawId);
+    return { baseRevision: confirmedRevision, confirmedRevision, confirmedCents, drawId: drawId ?? 'draft-1', lineId };
+  };
+  return { store, lineId, send, read, quote, confirm };
+}
+
+test('finish releases the exact unused cents after issued billing and all drafts, preserving issued bytes', async () => {
+  const single = finishFixture(1_250_000, 500_000, 800_000, 275_027);
+  const fixture = finishFixture(1_250_000, 500_000, 800_000, 175_027, 100_000);
+  for (const { store, lineId, send, read, confirm } of [single, fixture]) {
+    const before = read();
+    const issued = before.book.draws[0]!.issue!;
+    const exact = { ...confirm(), requestId: 'finish-framing' };
+    assert.equal(exact.confirmedCents, 174_973);
+    const { paper, preparedInvoice } = issued;
+    assert.ok(paper && preparedInvoice?.invoicePaper);
+    const paperFiles = paperStore(store.directory);
+    const priorPacket = paperFiles.read(paper.sha256);
+    const priorInvoice = paperFiles.read(preparedInvoice.invoicePaper.sha256);
+    const outcome = await runScreenCommand({ book: before.book, revision: before.revision }, {
+      type: 'finish_line', drawId: exact.drawId, lineId, confirmedCents: exact.confirmedCents, confirmedRevision: exact.confirmedRevision,
+    }, { actor: agent, onCommand: serverHandler(store, agent), requestId: exact.requestId });
+    assert.ok(outcome.ok, outcome.error ?? '');
+    const next = read();
+    assert.equal(next.revision, before.revision + 1);
+    assert.deepEqual(next.book.draws, before.book.draws);
+    assert.equal(next.book.lines[0]!.approvedCents, 1_250_000);
+    assert.deepEqual(next.book.lineFinishMovements, [
+      { lineId, drawId: 'draft-1', requestId: exact.requestId, kind: 'release', cents: 174_973, at: now(), actor: agent },
+    ]);
+    assert.deepEqual(paperFiles.read(paper.sha256), priorPacket);
+    assert.deepEqual(paperFiles.read(preparedInvoice.invoicePaper.sha256), priorInvoice);
+    const result = ok(call(store, 'draws.finish_line', exact, agent));
+    assert.equal(result.replayed, true);
+    assert.equal(read().revision, next.revision);
+    assert.equal(contingencyLedger(next.book).remainingCents, 674_973);
+    const packet = buildDraftPacketPreview(next.book, 'draft-1');
+    const rows = packet.paper!.sections.flatMap((section) => section.rows);
+    assert.equal(rows.find((row) => row.name === 'Framing')?.values[0], 1_075_027);
+    assert.equal(rows.find((row) => row.name === 'Unallocated Contingency')?.values[0], 674_973);
+    assert.equal(packet.paper!.sections.length, 2);
+    assert.deepEqual(packet.invoiceLines, buildDraftPacketPreview(before.book, 'draft-1').invoiceLines);
+    for (const currentCents of [0, 275_028]) {
+      failure(write(store, 'draws.set_line_amount', { drawId: 'draft-1', lineId, currentCents }), 422, 'line_billing_locked');
+    }
+    failure(write(store, 'draws.remove_draft', { drawId: 'draft-1' }), 422, 'line_finish_draft_in_use');
+    failure(write(store, 'draws.mark_line_done', { lineId, done: false }), 422, 'line_finish_confirmation_required');
+    send('create_draft', { drawId: 'later' });
+    failure(write(store, 'draws.set_line_amount', { drawId: 'later', lineId, currentCents: 1 }), 422, 'line_billing_locked');
+    send('issue_draw', { drawId: 'draft-1' });
+  }
+});
+
+test('reopen returns the recorded cents once, or refuses the exact charge-only shortfall', () => {
+  for (const funding of [5_000, 1_000]) {
+    const { store, lineId, send, read, confirm } = finishFixture(10_000, funding, 8_000, 723);
+    send('finish_line', confirm());
+    const release = read().book.lineFinishMovements![0]!;
+    assert.equal(release.cents, 1_277);
+    if (funding === 1_000) {
+      send('add_contingency_row', { drawId: 'draft-1', row: {
+        rowId: 'charge', description: 'Synthetic charge', amountCents: 1_050, taxable: false, attributedLineId: null, costCode: null,
+      } });
+      const before = read();
+      const refusal = failure(write(store, 'draws.reopen_line', confirm()), 422, 'contingency_return_shortfall');
+      assert.equal(refusal.details?.shortfallCents, 50);
+      assert.match(refusal.message, /short by \$0\.50/);
+      assert.deepEqual(read(), before);
+      send('remove_contingency_row', { drawId: 'draft-1', rowId: 'charge' });
+    }
+    const request = { ...confirm(), requestId: 'reopen-framing' };
+    assert.equal(request.confirmedCents, 1_277);
+    const before = read();
+    const result = send('reopen_line', request);
+    assert.equal(result.book.lines[0]!.done, false);
+    assert.equal(contingencyLedger(result.book).remainingCents, funding);
+    assert.deepEqual(result.book.draws, before.book.draws);
+    assert.deepEqual(result.book.lineFinishMovements?.at(-1), {
+      kind: 'return', cents: 1_277, actor: person, at: now(), drawId: 'draft-1', requestId: request.requestId,
+      lineId, releaseRequestId: release.requestId,
+    });
+    assert.equal(ok(call(store, 'draws.reopen_line', request)).replayed, true);
+    send('set_line_amount', { drawId: 'draft-1', lineId, currentCents: 2_000 });
+    assert.equal(ok(call(store, 'draws.reopen_line', request)).latestRevision, read().revision);
+    assert.equal(read().book.lineFinishMovements?.length, 2);
+  }
+});
+
+test('finish handles zero, first pool creation and old Done records without retroactive transfers', () => {
+  for (const [saved, released, funding] of [[275_027, 174_973, 0], [450_000, 0, null]] as const) {
+    const { store, lineId, send, read, confirm } = finishFixture(1_250_000, null, 800_000, saved);
+    send('mark_line_done', { lineId, done: true });
+    assert.equal(read().book.lineFinishMovements, undefined);
+    assert.equal(read().book.contingency.fundedCents, null);
+    send('reopen_line', confirm());
+    assert.equal(read().book.lineFinishMovements, undefined);
+    const confirmation = confirm();
+    assert.equal(confirmation.confirmedCents, released);
+    send('finish_line', confirmation);
+    assert.equal(read().book.contingency.fundedCents, funding);
+    assert.equal(contingencyLedger(read().book).allocatedCents, released || null);
+    assert.equal(read().book.lineFinishMovements?.[0]?.cents, released);
+    const discarded = read();
+    failure(write(store, 'draws.finish_line', confirmation), 409, 'stale_base_revision');
+    assert.deepEqual(read(), discarded);
+  }
+});
+
+test('finish rejects changed, mismatched, overused, issued and unauthorized confirmations', () => {
+  const { store, lineId, send, read, confirm } = finishFixture(1_250_000, 500_000, 800_000, 275_027);
+  const old = confirm();
+  failure(write(store, 'draws.finish_line', { ...old, confirmedCents: 174_974 }), 422, 'line_finish_amount_changed');
+  failure(write(store, 'draws.finish_line', { ...old, drawId: 'issued' }), 409, 'draw_issued_locked');
+  assert.throws(() => drawsCommandChange('finish_line', read().book, { ...old, requestId: 'unauthorized' },
+    { store, actor: person, now, lineTransferOwner: false }), { code: 'line_finish_owner_required' });
+  send('set_line_note', { drawId: 'draft-1', lineId, note: 'Keep this note' });
+  const before = read();
+  failure(write(store, 'draws.finish_line', old), 409, 'stale_base_revision');
+  failure(write(store, 'draws.finish_line', { ...old, baseRevision: before.revision }), 409, 'line_finish_confirmation_stale');
+  assert.deepEqual(read(), before);
+  const overused = finishFixture(1_250_000, 500_000, 800_000, 300_000, 150_001);
+  failure(call(overused.store, 'draws.line_finish_quote', { drawId: 'draft-1', lineId }), 422, 'line_finish_ineligible');
+  assert.equal(overused.read().book.lineFinishMovements, undefined);
+});
 
 test('change orders bill from their own limits and freeze their paperwork across issue, reopen and reissue', () => {
   const store = seeded(825);

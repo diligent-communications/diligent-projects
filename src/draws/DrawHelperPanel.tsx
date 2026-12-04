@@ -60,6 +60,12 @@ export function DrawHelperPanel({ row, locked, busy = false, lineFields, lineNot
         {row.done ? <span className="status-text tone-gray"> · Closed</span> : null}
       </p>
       {lineFields}
+      {row.releasedCents != null && (
+        <dl className="helper-rows">
+          <div><dt>Original bid</dt><dd><Money cents={row.acceptedCents} /></dd></div>
+          <div><dt>Released to Contingency</dt><dd><Money cents={row.releasedCents} /></dd></div>
+        </dl>
+      )}
       <h3>This Draw</h3>
       <dl className="helper-rows" data-helper-figures="draw">
         <div>

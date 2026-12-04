@@ -18,7 +18,8 @@
 import { wordingField } from '../src/billing/wording-fields.ts';
 import { applyDrawCommand, drawCommandTypes, parseDrawCommand, type DrawCommand, type DrawCommandType } from '../src/draws/commands.ts';
 import { findChangeOrder, readChangeOrders } from '../src/draws/change-orders.ts';
-import { acceptedDrawTaxRate, assertBookComputable, bookLineTaxChoices, contingencyLedger, costPlusEntries, drawHelperRows, drawTotals, entryCents, findDraw, issueBlockers, parseNewBook } from '../src/draws/engine.ts';
+import { acceptedDrawTaxRate, activeLineRelease, assertBookComputable, bookLineTaxChoices, contingencyLedger, costPlusEntries, drawHelperRows, drawTotals, entryCents, findDraw, findLine, issueBlockers, lineFinishTransferCents, parseNewBook } from '../src/draws/engine.ts';
+import { errorMessage } from '../src/draws/model.ts';
 import { changeOrdersCategoryId, drawItemFields, DrawsError, drawsIdPattern, formatMoney, isDrawsId, localBusinessDate, maxBillDocumentBytes, maxChangeOrderScopeLength, maxLineNoteLength, messageForCode, type AcceptedEstimatePacket, type Actor, type BillDocument, type DrawAuthorization, type DrawBook, type DrawGroup, type DrawPricing } from '../src/draws/model.ts';
 import { buildDraftPacketPreview, reprintPacket, sha256Hex, sha256HexBytes } from '../src/draws/packet.ts';
 import { drawJobSummary, lineFinish, wholeJobFigures } from '../src/draws/sheet-figures.ts';
@@ -79,6 +80,9 @@ const drawsRefusals: Record<string, number> = {
   book_exists: 409,
   draw_already_issued: 409,
   draw_issued_locked: 409,
+  line_finish_owner_required: 403,
+  line_finish_confirmation_stale: 409,
+  line_finish_state_changed: 409,
   final_draw_exists: 409,
   final_draw_issued: 409,
   final_other_drafts_open: 409,
@@ -123,7 +127,7 @@ function drawsFailure(error: unknown): never {
   if (error instanceof DrawsError) {
     const message = error.code === 'final_other_drafts_open' && Array.isArray(error.details.drawIds)
       ? `Issue or delete these drafts before issuing the Final Draw: ${error.details.drawIds.join(', ')}.`
-      : messageForCode(error.code);
+      : errorMessage(error);
     throw new DrawsRefusal(error.code, message, Object.keys(error.details).length > 0 ? error.details : undefined);
   }
   throw error;
@@ -149,6 +153,12 @@ const lineIdField = id('Draw line ID (the estimate line ID or approved change or
 const billIdField = id('Vendor bill ID.');
 const changeOrderIdField = id('Change order ID.');
 const taxChoiceField: FieldSchema = { type: 'boolean', description: 'True means Taxable; false means Not taxable.' };
+const lineFinishFields = {
+  drawId: drawIdField,
+  lineId: lineIdField,
+  confirmedRevision: { ...baseRevisionField, description: 'The saved revision in the owner’s quote. Keep this unchanged on retries.' },
+  confirmedCents: cents('The exact cents confirmed by the owner from draws.line_finish_quote.'),
+};
 
 /**
  * Nested objects are strict too: an unknown or misspelled field (say `fundedCent`) is refused with
@@ -211,11 +221,12 @@ function checkTaxable(value: Record<string, unknown>, field: string, required: b
  */
 export type DrawsContext = {
   store: DrawsStore; actor: Actor; now: () => string; billing?: BillingStore; invoiceId?: string;
-  authorization?: DrawAuthorization; changeOrderAuthorization?: DrawAuthorization;
+  authorization?: DrawAuthorization; changeOrderAuthorization?: DrawAuthorization; lineTransferOwner?: boolean;
 };
 
 function drawsContext(context: OperationContext): DrawsContext {
-  return { store: drawsStoreFor(context.store), actor: context.actor, now: context.now, billing: billingStoreFor(context.store) };
+  // This local catalog runs on the account owner's behalf. Actor identifies who recorded the action.
+  return { store: drawsStoreFor(context.store), actor: context.actor, now: context.now, billing: billingStoreFor(context.store), lineTransferOwner: true };
 }
 
 /** The single charge id for a Draw. A replayed or concurrent issue can never produce a second one. */
@@ -417,7 +428,9 @@ const commandInputs: Record<DrawCommandType, { properties: Record<string, FieldS
   apply_percent_complete: {
     properties: { drawId: drawIdField, lineId: lineIdField, percentCompleteBps: bps('Percent complete in basis points (5000 = 50%). Bills approved × percent − prior billing.', 10000) },
   },
-  mark_line_done: { properties: { lineId: lineIdField, done: { type: 'boolean', description: 'True marks the line finished, which closes it to billing until it is reopened with false. Its approved amount and unused allowance are kept.' } } },
+  mark_line_done: { properties: { lineId: lineIdField, done: { type: 'boolean', description: 'Legacy Done flag. Use finish_line or reopen_line for a fixed-price transfer.' } } },
+  finish_line: { properties: lineFinishFields },
+  reopen_line: { properties: lineFinishFields },
   set_manual_cost: { properties: { lineId: lineIdField, manualCostCents: cents('Hand-entered cost to date in cents; null clears it.', true) } },
   set_cost_override: { properties: { lineId: lineIdField, overrideCostCents: cents('Cost basis for the Draw Helper target in cents; null goes back to recorded cost. Status and profit always use recorded cost.', true) } },
   set_markup: { properties: { lineId: lineIdField, markupBps: bps('Desired markup in basis points (2000 = 20%); null means not set.', 1_000_000, true) } },
@@ -531,7 +544,9 @@ const commandText: Record<DrawCommandType, { title: string; description: string;
   bill_remainder: { title: 'Bill the remainder', description: 'Set this draft’s amount to the line’s billing limit less prior billing. On a fixed-price line this sets 100% complete.', app: 'Draws sheet: This Draw menu, Remainder' },
   set_line_note: { title: 'Set a Draw line note', description: 'Set or clear the note on one line of a draft Draw. Charged lines carry the note into the issued packet.', app: 'Draws sheet: Note, or the line panel on a phone' },
   apply_percent_complete: { title: 'Bill by percent complete', description: 'Bill a fixed-price line by percent complete: approved × percent − prior billing. Cost-Plus lines take an amount.', app: 'Draws sheet: %' },
-  mark_line_done: { title: 'Mark a line finished', description: 'Mark a line finished (closed: no more billing on it, refused with line_finished) or reopen it; its approved amount, prior billing and unused allowance are kept, and issued Draws never change.', app: 'Draws sheet: Done' },
+  mark_line_done: { title: 'Set the legacy Done flag', description: 'Set Done without moving money. For a fixed-price bid line use draws.line_finish_quote and draws.finish_line or draws.reopen_line.', app: 'Draws sheet: Done' },
+  finish_line: { title: 'Finish a fixed-price line', description: 'With the owner’s confirmed quote, finish a line and release its unused amount to Contingency, preserving its original bid and saved billing.', app: 'Draws sheet: Line item finished' },
+  reopen_line: { title: 'Reopen a finished fixed-price line', description: 'With the owner’s confirmed quote, return its exact release from available Contingency and reopen billing. A shortfall leaves the line finished.', app: 'Draws sheet: Reopen line' },
   set_manual_cost: { title: 'Record hand-entered cost', description: 'Record hand-entered cost to date on a line (null clears it). Refused if Draws could not compute its target.', app: 'Draw Helper pane: Cost entered by hand' },
   set_cost_override: {
     title: 'Override the cost basis',
@@ -693,7 +708,11 @@ export function drawsCommandChange(type: DrawCommandType, book: DrawBook, values
     }
   }
   const chargeId = command.type === 'issue_draw' ? chargeIdFor(book.jobId, command.drawId) : '';
-  const next = applyDrawCommand(book, command, commandContext(context, values.requestId as string, chargeId));
+  const next = applyDrawCommand(book, command, {
+    ...commandContext(context, values.requestId as string, chargeId),
+    baseRevision: values.baseRevision as number,
+    lineTransferOwner: context.lineTransferOwner,
+  });
   if (command.type === 'issue_draw') {
     const issue = findDraw(next, command.drawId).issue;
     return {
@@ -938,6 +957,11 @@ function mergeAcceptedBook(
     }
     const oldPrice = priorPrices.get(line.lineId) ?? (current.amountsIncludeTax ? null : line.approvedCents);
     const samePrice = Boolean(accepted.amountsIncludeTax && next && oldPrice === prices.get(line.lineId));
+    if (activeLineRelease(current, line.lineId) && (!next || next.approvedCents !== line.approvedCents
+        || next.taxable !== line.taxable || next.group?.taxableGrossCents !== line.group?.taxableGrossCents
+        || ((next.group?.taxableGrossCents ?? 0) > 0 || next.taxable) && accepted.taxRateBps !== current.taxRateBps)) {
+      throw new DrawsRefusal('estimate_line_in_use', `Reopen ${line.label} before changing its accepted amount or tax.`, { lineId: line.lineId });
+    }
     if (billed.has(line.lineId) && line.group && (next?.approvedCents !== line.approvedCents
         || next.group?.taxableGrossCents !== line.group.taxableGrossCents
         || (line.group.taxableGrossCents > 0 && accepted.taxRateBps !== current.taxRateBps))) {
@@ -1314,6 +1338,22 @@ export const drawsOperations: readonly OperationDefinition[] = [
   readEstimateLock,
   ...commandOperations,
   finishInvoice,
+  readOperation(
+    'draws.line_finish_quote',
+    'Quote a line finish or reopen',
+    'Read the exact cents and saved revision to show the owner before sending draws.finish_line or draws.reopen_line.',
+    'Draws sheet: Line item finished or Reopen line',
+    { drawId: drawIdField, lineId: lineIdField },
+    (record, input) => {
+      const drawId = input.drawId as string;
+      const line = findLine(record.book, input.lineId as string);
+      return {
+        drawId, lineId: line.lineId, label: line.label,
+        action: line.done ? 'reopen_line' : 'finish_line', confirmedRevision: record.revision,
+        confirmedCents: lineFinishTransferCents(record.book, drawId, line.lineId, !line.done),
+      };
+    },
+  ),
   readOperation(
     'draws.get_book',
     'Read the Draw book',

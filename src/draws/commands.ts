@@ -19,6 +19,7 @@ import {
   setLineNote,
   setManualCost,
   setMarkup,
+  transferLineFinish,
 } from './engine.ts';
 import { DrawsError, type Actor, type BillDocument, type ContingencyRow, type DrawBook } from './model.ts';
 import { issueDraw } from './packet.ts';
@@ -61,6 +62,7 @@ export type DrawCommand =
   | { type: 'set_line_note'; drawId: string; lineId: string; note: string }
   | { type: 'apply_percent_complete'; drawId: string; lineId: string; percentCompleteBps: number }
   | { type: 'mark_line_done'; lineId: string; done: boolean }
+  | LineFinishCommand
   | { type: 'set_manual_cost'; lineId: string; manualCostCents: number | null }
   | { type: 'set_cost_override'; lineId: string; overrideCostCents: number | null }
   | { type: 'set_markup'; lineId: string; markupBps: number | null }
@@ -94,6 +96,18 @@ export type DrawCommand =
 
 export type DrawCommandType = DrawCommand['type'];
 
+export type LineFinishCommand = {
+  type: 'finish_line' | 'reopen_line';
+  drawId: string;
+  lineId: string;
+  confirmedRevision: number;
+  confirmedCents: number;
+};
+
+export function isLineFinishCommand(command: DrawCommand): command is LineFinishCommand {
+  return command.type === 'finish_line' || command.type === 'reopen_line';
+}
+
 export const drawCommandTypes: readonly DrawCommandType[] = [
   'create_draft',
   'remove_draft',
@@ -105,6 +119,8 @@ export const drawCommandTypes: readonly DrawCommandType[] = [
   'apply_suggestion',
   'apply_percent_complete',
   'mark_line_done',
+  'finish_line',
+  'reopen_line',
   'set_manual_cost',
   'set_cost_override',
   'set_markup',
@@ -138,6 +154,8 @@ export type CommandContext = {
   requestId: string;
   now: string;
   chargeId: string;
+  baseRevision?: number;
+  lineTransferOwner?: boolean;
   /** The Billing invoice ID the server derives for an issue. The browser's local preview has none. */
   invoiceId?: string;
   authorization?: import('./model.ts').DrawAuthorization;
@@ -177,6 +195,9 @@ function applyUnchecked(book: DrawBook, command: DrawCommand, context: CommandCo
       return applyPercentComplete(book, command.drawId, command.lineId, command.percentCompleteBps);
     case 'mark_line_done':
       return markLineDone(book, command.lineId, command.done === true);
+    case 'finish_line':
+    case 'reopen_line':
+      return transferLineFinish(book, command, command.type === 'finish_line', context);
     case 'set_manual_cost':
       return setManualCost(book, command.lineId, command.manualCostCents);
     case 'set_cost_override':
@@ -263,6 +284,8 @@ export function parseDrawCommand(value: unknown): DrawCommand {
     apply_suggestion: ['drawId', 'lineId'],
     apply_percent_complete: ['drawId', 'lineId'],
     mark_line_done: ['lineId'],
+    finish_line: ['drawId', 'lineId'],
+    reopen_line: ['drawId', 'lineId'],
     set_manual_cost: ['lineId'],
     set_cost_override: ['lineId'],
     set_markup: ['lineId'],
@@ -293,6 +316,8 @@ export function parseDrawCommand(value: unknown): DrawCommand {
     set_tax_rate: [['taxRateBps', true]],
     set_line_amount: [['currentCents', false]],
     apply_percent_complete: [['percentCompleteBps', false]],
+    finish_line: [['confirmedRevision', false], ['confirmedCents', false]],
+    reopen_line: [['confirmedRevision', false], ['confirmedCents', false]],
     set_manual_cost: [['manualCostCents', true]],
     set_cost_override: [['overrideCostCents', true]],
     set_markup: [['markupBps', true]],

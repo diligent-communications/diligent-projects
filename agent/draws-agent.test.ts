@@ -20,6 +20,7 @@ import { syntheticMixedTaxBook } from '../src/draws/fixtures.ts';
 import { handleApi } from '../server/local-api.ts';
 import { drawsOperations, type OperationAnswer } from '../server/operations.ts';
 import { readDrawsStanding, drawsScreenHooks, callDrawsOperation } from '../src/draws/http-transport.ts';
+import { runScreenCommand } from '../src/draws/client.ts';
 import type { DrawBook, DrawPacketSnapshot } from '../src/draws/model.ts';
 import type { InvoiceFace } from '../src/billing/model.ts';
 
@@ -90,6 +91,42 @@ test('CLI, MCP and the app share the gross Draw and the split of its taxable inv
     const face = (await cli('billing.reprint_invoice', { invoiceId })).face as InvoiceFace;
     assert.deepEqual(face.lines.map((line) => [line.amountCents, line.taxable ?? false]), [[60_000, true], [30_000, false]]);
     assert.equal(face.totalCents, totals.grossCents);
+
+    const next = 'draft-2';
+    await cli('draws.create_draft', { drawId: next, baseRevision: 5, requestId: 'next' });
+    await cli('draws.set_line_amount', {
+      drawId: next, lineId: 'ln-walls', currentCents: 28_723, baseRevision: 6, requestId: 'next-installation',
+    });
+    const target = { drawId: next, lineId: 'ln-walls' };
+    const quote = async (call: typeof cli) => {
+      const { data } = await call('draws.line_finish_quote', target);
+      return data as { action: string; confirmedCents: number; confirmedRevision: number };
+    };
+    const finish = await quote(cli);
+    assert.deepEqual(await quote(mcp), finish);
+    assert.deepEqual([finish.action, finish.confirmedCents], ['finish_line', 1_277]);
+    const finishRequest = {
+      ...target, confirmedCents: finish.confirmedCents, confirmedRevision: finish.confirmedRevision,
+      baseRevision: finish.confirmedRevision, requestId: 'finish-installation',
+    };
+    const finished = await mcp('draws.finish_line', finishRequest);
+    assert.equal((await mcp('draws.finish_line', finishRequest)).replayed, true);
+    assert.equal((finished.book as DrawBook).contingency.fundedCents, 0);
+    const reopen = await quote(cli);
+    assert.deepEqual([reopen.action, reopen.confirmedCents], ['reopen_line', 1_277]);
+    const hooks = drawsScreenHooks(jobId, api.appFetch);
+    const screen = await hooks.onReload();
+    assert.ok(screen);
+    const reopened = await runScreenCommand(screen, {
+      ...target, type: 'reopen_line', confirmedCents: reopen.confirmedCents, confirmedRevision: reopen.confirmedRevision,
+    }, { actor: { kind: 'person' }, onCommand: hooks.onCommand, requestId: 'reopen-installation' });
+    assert.ok(reopened.ok, reopened.error ?? '');
+    const { data: live } = await mcp('draws.get_book', {});
+    assert.deepEqual((live as { book: DrawBook }).book, reopened.state.book);
+    assert.deepEqual(reopened.state.book.lineFinishMovements?.map(({ kind, cents, actor }) => [kind, cents, actor.kind]), [
+      ['release', 1_277, 'agent'], ['return', 1_277, 'person'],
+    ]);
+    assert.deepEqual((await cli('draws.reprint_packet', { drawId })).data, invoice);
   } finally {
     await client.close();
     await api.close();

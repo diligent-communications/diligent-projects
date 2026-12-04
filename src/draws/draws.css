@@ -202,6 +202,21 @@
 
 .draws-screen .sheet-grid .draws-done { justify-content: center; }
 .draws-screen .sheet-grid .draws-done input { width: var(--base-size-16); height: var(--base-size-16); margin: 0; }
+.draws-screen .sheet-grid .draws-finished-item {
+  display: grid;
+  grid-template-columns: minmax(0, max-content) minmax(0, 1fr);
+  column-gap: var(--base-size-8);
+  align-items: center;
+}
+.draws-finished-item .row-narrow { grid-column: 1 / -1; }
+.draws-line-allocation {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--base-text-size-xs);
+  color: var(--theme-text-muted);
+  font-variant-numeric: tabular-nums;
+}
 
 @media screen and (max-width: 600px), screen and (pointer: coarse) {
   .draws-screen .sheet-grid .draws-done input[type="checkbox"] {

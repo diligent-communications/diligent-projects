@@ -10,9 +10,10 @@ export function PoolPane({ ledger, apply }: { ledger: ReturnType<typeof continge
     <div className="draws-pool-detail" data-remaining-cents={ledger.remainingCents ?? 'unfunded'}>
       <dl className="helper-rows">
         <div>
-          <dt>Funded</dt>
-          <dd><Money cents={ledger.fundedCents} missing="Not funded" /></dd>
+          <dt>Amount</dt>
+          <dd><Money cents={ledger.allocatedCents} missing="Not funded" /></dd>
         </div>
+        {ledger.releasedCents > 0 && <div><dt>Released from finished lines</dt><dd><Money cents={ledger.releasedCents} /></dd></div>}
         <div>
           <dt>Issued</dt>
           <dd><Money cents={ledger.issuedCents} /></dd>
