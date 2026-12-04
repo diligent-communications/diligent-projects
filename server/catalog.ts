@@ -196,6 +196,8 @@ export function validateInput(definition: OperationDefinition, raw: unknown): Re
 export type OperationContext = {
   store: JobStore;
   actor: Actor;
+  /** Authority of the local caller, supplied by the server and never taken from operation input. */
+  owner?: boolean;
   now: () => string;
   today: () => string;
 };

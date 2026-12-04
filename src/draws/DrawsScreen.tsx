@@ -898,6 +898,14 @@ function DrawsScreenForJob({ initialBook, book: controlledBook, baseRevision = n
         </div>
         <CustomerDraws book={book} revision={state.revision ?? 0} owner={owner} blocked={issueDisabledReason} busy={busy}
           apply={apply} visible={view === 'sheet'} queuedPurchase={queuedCustomerPurchase} />
+        {view === 'sheet' && Boolean(book.ownerItems?.length) && <section className="customer-draws" aria-label="Owner items">
+          <div className="customer-draws-toolbar"><h2>Owner items</h2><span>Project cost</span></div>
+          <ul className="customer-draws-entries">
+            {book.ownerItems?.map(({ lineId, label, costCents }) => <li key={lineId}>
+              <span>{label}</span><strong className="money">{formatMoney(costCents)}</strong>
+            </li>)}
+          </ul>
+        </section>}
         {!draw ? (
           <p className="draws-empty">No Draws yet.</p>
         ) : view === 'packet' ? (

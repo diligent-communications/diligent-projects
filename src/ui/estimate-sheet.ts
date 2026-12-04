@@ -1,4 +1,5 @@
-import { estimatePendingTotal, estimateTotalLabel, parseManualCostCents, type EstimateAmounts, type EstimateDraft, type EstimateTableRow, type LineTableRow, type StructuredEstimate } from '../estimate/model.ts';
+import { estimatePendingTotal, estimateProjectCost, estimateTotalLabel, parseManualCostCents, type EstimateAmounts, type EstimateDraft, type EstimateTableRow, type LineTableRow, type StructuredEstimate } from '../estimate/model.ts';
+import { ownerEstimateItems } from '../jobs/packet.ts';
 import { proposalContent, proposalRows, putProposalRow, removeProposalRow, type ProposalList, type ProposalRow, type ProposalCostRow } from '../estimate/proposal.ts';
 import { quantityEditUnresolved, type QuantityField } from '../estimate/quantity-input.ts';
 import type { SheetColumn } from '../grid/layout.ts';
@@ -45,10 +46,12 @@ export type EstimateSheetRow =
     totalCents: number | null; partial: boolean; empty: boolean }
   | { kind: 'add'; key: string; className: 'estimate-add'; entry: 'category' | 'item' | 'line'; parentId?: string }
   | ({ kind: 'item'; key: string; className: string; itemId: string; categoryId: string; code: string; name: string; lineCount: number;
-    grouped?: boolean; allowance?: boolean; specification?: string | null; expanded: boolean; forcedOpen?: boolean; pricePending: boolean; helperLabel: string; manualCount: number; taxableLineCount: number; lineIds: string[] } & SheetAmounts)
+    grouped?: boolean; allowance?: boolean; specification?: string | null; expanded: boolean; forcedOpen?: boolean; pricePending: boolean; helperLabel: string; manualCount: number; taxableLineCount: number; lineIds: string[]; contractorLineIds: string[]; ownerSupplied: boolean } & SheetAmounts)
   | { kind: 'line'; key: string; className: string; line: LineTableRow; itemId: string; overridden: boolean;
     lineMarkupBps: number | null; defaultMarkupBps: number }
   | ({ kind: 'total'; key: 'total'; className: 'row-total'; label: string; complete: boolean } & SheetAmounts)
+  | { kind: 'project-cost'; key: string; label: string; costCents: number | null; className: 'row-total' }
+  | { kind: 'proposal-estimate-owner'; key: string; label: string; costCents: number | null; className: 'proposal-row' }
   | ProposalSheetRow;
 
 type ProposalEntry = { list: ProposalList; label: string; hasCost: boolean };
@@ -170,6 +173,8 @@ export function estimateSheetRows(rows: readonly EstimateTableRow[], draft: Stru
     for (const item of items) {
       const details = itemLines.get(item.itemId) ?? [];
       const total = estimateTotalLabel(details);
+      const ownerSupplied = details.length > 0 && details.every((line) => line.ownerSupplied);
+      const contractor = details.filter((line) => !line.ownerSupplied);
       const pricePending = details.length === 0 || total.incompleteCount > 0;
       const manual = details.filter((line) => line.projection.link === 'overridden');
       const manualCount = manual.length;
@@ -183,10 +188,11 @@ export function estimateSheetRows(rows: readonly EstimateTableRow[], draft: Stru
       const forcedOpen = matches.length > 0 || show === 'Manual';
       const expanded = forcedOpen || Boolean(open?.has(item.itemId));
       const row: ItemSheetRow = { ...item, kind: 'item', key: `item:${item.itemId}`,
-        className: manualCount ? 'row-item tone-red' : 'row-item', expanded, pricePending, manualCount,
+        className: manualCount ? 'row-item tone-red' : 'row-item', expanded, pricePending, manualCount, ownerSupplied,
         ...(forcedOpen ? { forcedOpen } : {}),
         helperLabel: manualCount ? `${manualCount} manual` : needsQuantity ? 'Needs a quantity' : needsUnitCost ? 'Needs a unit cost' : 'Calculated',
-        lineCount: details.length, taxableLineCount: details.filter((line) => line.taxable).length, lineIds: details.map((line) => line.lineId),
+        lineCount: details.length, taxableLineCount: contractor.filter((line) => line.taxable).length,
+        lineIds: details.map((line) => line.lineId), contractorLineIds: contractor.map((line) => line.lineId),
         ...sheetAmounts(total.amounts),
         // Keep the two pre-tax columns blank until all of the item's prices are known.
         ...(pricePending ? { costCents: null, markupCents: null } : {}) };
@@ -215,12 +221,20 @@ export function estimateSheetRows(rows: readonly EstimateTableRow[], draft: Stru
   const total = estimatePendingTotal(rows, draft);
   sheet.push({ kind: 'total', key: 'total', className: 'row-total', label: total.label, ...sheetAmounts(total.amounts), complete: total.incompleteCount === 0 });
   const proposal = proposalContent(draft);
+  const ownerRows = ownerEstimateItems(draft);
+  if (ownerRows.length) {
+    const project = estimateProjectCost(rows, draft);
+    sheet.push({ kind: 'project-cost', key: 'project-cost', className: 'row-total', label: project.incompleteCount ? 'Partial project cost' : 'Project cost', costCents: project.cents });
+  }
   sheet.push({ kind: 'band', key: 'proposal', className: 'row-band-category', name: 'Proposal' });
   sheet.push({ kind: 'proposal-overview', key: 'proposal:overview', className: 'proposal-row', label: 'Project overview' });
   for (const { name, ...entry } of proposalSections) {
     sheet.push({ kind: 'band', key: `proposal:band:${entry.list}`, className: 'row-band-sub', name });
     for (const row of proposalRows(proposal, entry.list)) {
       sheet.push({ ...entry, kind: 'proposal-row', key: `proposal:row:${entry.list}:${row.id}`, className: 'proposal-row', row });
+    }
+    if (entry.list === 'owner_paid') for (const { lineId, label, costCents } of ownerRows) {
+      sheet.push({ kind: 'proposal-estimate-owner', key: `proposal:estimate-owner:${lineId}`, className: 'proposal-row', label, costCents });
     }
     if (!locked) sheet.push({ ...entry, kind: 'proposal-add', key: `proposal:add:${entry.list}`, className: 'proposal-add' });
   }

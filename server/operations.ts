@@ -105,6 +105,7 @@ export function runOperation(
   actor: Actor,
   now: () => string = () => new Date().toISOString(),
   today: () => string = () => localToday(),
+  owner = true,
 ): OperationAnswer {
   const definition = findOperation(name);
   if (!definition) {
@@ -120,7 +121,7 @@ export function runOperation(
   }
   try {
     const input = validateInput(definition, rawInput ?? {});
-    return { ok: true, operation: definition.name, result: definition.run({ store, actor: checkedActor, now, today }, input) };
+    return { ok: true, operation: definition.name, result: definition.run({ store, actor: checkedActor, now, today, owner }, input) };
   } catch (error) {
     if (error instanceof OperationFailure) {
       const refusal: OperationRefusal = { code: error.code, message: error.message };

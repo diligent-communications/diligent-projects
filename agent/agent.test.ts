@@ -242,6 +242,12 @@ async function syntheticProposal(call: Call, api: string, jobId: string, used: S
     baseRevision++;
   }
 
+  await edit('estimate.set_owner_item', { lineId: 'materials', ownerSupplied: true });
+  const ownerMarked = await appPreview(api, jobId);
+  assert.equal(ownerMarked.job.snapshot.draft?.lines.find(({ lineId }) => lineId === 'materials')?.ownerSupplied, true);
+  assert.equal(ownerMarked.packet?.ownerPaid.some(({ id }) => id === 'estimate:materials'), true);
+  await edit('estimate.set_owner_item', { lineId: 'materials', ownerSupplied: false });
+
   await edit('proposal.set_overview', { overview: 'Synthetic renovation overview.' });
   await edit('estimate.put_item', { itemId: 'framing', specification: 'Fit the synthetic frame.', allowance: true });
   await edit('proposal.put_row', { list: 'specifications', rowId: 'finish', text: 'Use the listed finish.' });

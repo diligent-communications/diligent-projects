@@ -125,6 +125,37 @@ export function groupedEstimateEntries(draft: StructuredEstimate) {
   return groups;
 }
 
+/** The same owner rows feed the proposal and the first Draw book. Their former pricing basis is kept separately. */
+export function ownerEstimateItems(draft: StructuredEstimate) {
+  const groups = groupedEstimateEntries(draft);
+  const seen = new Set<string>();
+  return draft.lines.flatMap((line) => {
+    if (!line.ownerSupplied) return [];
+    const group = groups.get(line.itemId);
+    const id = group?.id ?? line.lineId;
+    if (seen.has(id)) return [];
+    seen.add(id);
+    const children = (group?.children ?? [line]).map((child) => {
+      const amounts = projectLine(child, draft.defaultMarkupBps, draft.taxRateBps);
+      return { lineId: child.lineId, costCents: amounts.usedCostCents, priced: amounts.chargeStatus === 'ready', amounts };
+    });
+    const cost = children.every((child) => child.costCents !== null)
+      ? children.reduce((sum, child) => sum + child.costCents!, 0) : null;
+    const basis = group ? groupedEstimateAmounts(draft, group.children) : null;
+    const lineAmounts = children[0]!.amounts;
+    const taxPending = draft.taxRateBps === null && (group?.children ?? [line]).some((child) => child.taxable);
+    const dormant = {
+      contractorCents: basis ? basis.totalCents! : lineAmounts.totalCents!,
+      taxCents: basis ? basis.taxCents! : lineAmounts.taxCents!,
+      taxableGrossCents: basis ? basis.taxableGrossCents! : line.taxable ? lineAmounts.totalCents! : 0,
+    };
+    const completeBasis = !taxPending && children.every((child) => child.priced) && Object.values(dormant).every(Number.isSafeInteger);
+    return [{ lineId: id, label: group?.item.name ?? line.name, costCents: Number.isSafeInteger(cost) ? cost : null,
+      dormant: completeBasis ? dormant : null,
+      children: children.map(({ lineId, costCents }) => ({ lineId, costCents })) }];
+  });
+}
+
 function missingPriceReason(projection: ProjectedLine) {
   if (projection.chargeStatus === 'out_of_range') return 'The amount is outside the range this estimate can store.';
   return projection.quantityStatus === 'missing' ? 'Quantity is missing.' : 'Unit cost is missing.';
@@ -200,6 +231,7 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
   const groups = groupedEstimateEntries(draft);
   const includedGroups = new Set<string>();
   for (const [index, line] of draft.lines.entries()) {
+    if (line.ownerSupplied) continue;
     const group = groups.get(line.itemId);
     if (group) {
       if (includedGroups.has(group.id)) continue;
@@ -250,7 +282,8 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
   const customerFurnished = proposalRows(proposal, 'customer_furnished').map(({ id, text }) => ({ id, text }));
   let ownerPaidKnownCents = 0;
   let ownerPaidUnknownCount = 0;
-  const ownerPaid = proposal.ownerPaid.map((row): PacketOwnerCost => {
+  const estimateOwnerRows = ownerEstimateItems(draft).map(({ lineId, label, costCents }) => ({ id: `estimate:${lineId}`, text: label, costCents }));
+  const ownerPaid = [...proposal.ownerPaid, ...estimateOwnerRows].map((row): PacketOwnerCost => {
     if (row.costCents === null) ownerPaidUnknownCount += 1;
     else ownerPaidKnownCents += row.costCents;
     return { ...row, responsibility: 'Owner', contractorChargeCents: 0 };
@@ -272,7 +305,14 @@ export function buildPacket(snapshot: JobSnapshot, revision: number, template: E
     estimateRevision: String(revision),
   };
 
-  const categories = packetCategories(draft, rows, byLineId, groups);
+  const billableIds = new Set(draft.lines.filter((line) => !line.ownerSupplied).map(({ itemId }) => itemId));
+  const ownerIds = new Set(draft.lines.filter((line) => line.ownerSupplied).map(({ itemId }) => itemId));
+  const billableDraft = ownerIds.size ? {
+    ...draft,
+    lines: draft.lines.filter((line) => !line.ownerSupplied),
+    items: draft.items.filter(({ itemId }) => !ownerIds.has(itemId) || billableIds.has(itemId)),
+  } : draft;
+  const categories = packetCategories(billableDraft, rows.filter((row) => row.kind === 'category' || !row.ownerSupplied), byLineId, groups);
   const allowances: PacketAllowance[] = categories.flatMap((category) => category.items.flatMap((item) => {
     if (!item.allowance) return [];
     const incomplete = item.incomplete || item.pricedTotalCents === null;

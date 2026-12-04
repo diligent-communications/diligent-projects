@@ -28,8 +28,13 @@ import {
 
 export function findLine(book: DrawBook, lineId: string): DrawLine {
   const line = book.lines.find((item) => item.lineId === lineId);
+  if (!line && isOwnerItemId(book, lineId)) throw new DrawsError('owner_item_not_billable', { lineId });
   if (!line) throw new DrawsError('unknown_line', { lineId });
   return line;
+}
+
+export function isOwnerItemId(book: DrawBook, lineId: string) {
+  return book.ownerItems?.some((item) => item.lineId === lineId || item.children.some((child) => child.lineId === lineId)) ?? false;
 }
 
 /** Attribution may name an estimate child. Billing edits still use the actual Draw row ID. */

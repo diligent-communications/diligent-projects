@@ -1,4 +1,4 @@
-import { attributedDrawLine, entryCents, findLine, lineCeilingCents, priorBilledCents, requireId } from './engine.ts';
+import { attributedDrawLine, entryCents, findLine, isOwnerItemId, lineCeilingCents, priorBilledCents, requireId } from './engine.ts';
 import {
   changeOrdersCategoryId,
   checkedAdd,
@@ -107,7 +107,7 @@ export function addChangeOrder(book: DrawBook, input: ChangeOrderInput): DrawBoo
   if (
     changeOrderId === changeOrdersCategoryId ||
     book.changeOrders?.some((order) => order.changeOrderId === changeOrderId) ||
-    book.lines.some((line) => line.lineId === changeOrderId)
+    book.lines.some((line) => line.lineId === changeOrderId) || isOwnerItemId(book, changeOrderId)
   ) throw new DrawsError('change_order_exists', { changeOrderId });
   if (input.pricing !== undefined && input.pricing !== 'fixed_price') throw new DrawsError('command_field_invalid', { field: 'pricing' });
   if (typeof input.taxable !== 'boolean') throw new DrawsError('taxable_required', { field: 'changeOrder.taxable' });

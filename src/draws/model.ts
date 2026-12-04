@@ -271,6 +271,14 @@ export type AcceptedEstimatePacket = {
 };
 
 export type DrawBook = {
+  /** Owner-supplied scope from first acceptance, outside working contractor billing. */
+  ownerItems?: {
+    lineId: string;
+    label: string;
+    costCents: number | null;
+    dormant: { contractorCents: number; taxCents: number; taxableGrossCents: number } | null;
+    children: { lineId: string; costCents: number | null }[];
+  }[];
   /** Owner purchases reserve working availability without becoming contractor billing. */
   customerDraws?: CustomerDraw[];
   /** Append-only transfers between the original bid allocations and Contingency. */
@@ -699,6 +707,7 @@ const messages: Record<string, string> = {
   pending_edits: 'Finish or fix the highlighted edits before issuing.',
   unknown_draw: 'That Draw does not exist.',
   unknown_line: 'That line does not exist.',
+  owner_item_not_billable: 'Owner items cannot be billed on Draws.',
   unknown_bill: 'That vendor bill does not exist.',
   unknown_job: 'That job has no Draw book.',
   bill_already_attached: 'That bill is already counted on a line.',

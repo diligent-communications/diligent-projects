@@ -1,4 +1,4 @@
-import { proposalDetailProblem, type EstimateProposal } from './proposal.ts';
+import { proposalContent, proposalDetailProblem, type EstimateProposal } from './proposal.ts';
 import { estimateTemplate } from './templates.ts';
 export { freezeTemplate } from './templates.ts';
 
@@ -46,6 +46,7 @@ type LineFields = {
   manualCostCents: number | null;
   link: LineLink;
   taxable?: boolean;
+  ownerSupplied?: true;
 };
 
 export type LegacyDraftLine = LineFields & {
@@ -136,6 +137,7 @@ export type LineTableRow = {
   markupSource: 'default' | 'line';
   taxable: boolean;
   projection: ProjectedLine;
+  ownerSupplied?: true;
   groupedBilling?: EstimateAmounts | null;
 };
 
@@ -392,7 +394,27 @@ export function putLine(draft: StructuredEstimate, { lineId, itemId, name, unit,
     manualCostCents: current?.manualCostCents ?? null, link: current?.link ?? 'calculated',
     taxable: taxable ?? current?.taxable ?? true,
   };
+  if (current?.ownerSupplied) next.ownerSupplied = true;
   return assertEstimateAmounts({ ...draft, lines: put(draft.lines, current, next) });
+}
+
+export function setEstimateOwnerItem(draft: StructuredEstimate, target: { lineId?: string; itemId?: string; ownerSupplied: boolean }): StructuredEstimate {
+  if ((target.lineId === undefined) === (target.itemId === undefined)) {
+    throw new EstimateInputError('invalid_input:Choose one line or grouped item.');
+  }
+  const line = target.lineId === undefined ? undefined : entry(draft.lines, 'lineId', target.lineId, 'line');
+  const item = entry(draft.items, 'itemId', target.itemId ?? line!.itemId, 'item');
+  if (Boolean(item.grouped) !== (line === undefined)) {
+    throw new EstimateInputError('invalid_input:Change an entire grouped item, or choose an individual ungrouped line.');
+  }
+  const members = line ? [line] : draft.lines.filter(({ itemId }) => itemId === item.itemId);
+  if (!members.length) throw new EstimateInputError('invalid_input:Add a line before marking this grouped item.');
+  const ids = new Set(members.map(({ lineId }) => lineId));
+  return assertEstimateAmounts({ ...draft, lines: draft.lines.map((current) => {
+    if (!ids.has(current.lineId)) return current;
+    const { ownerSupplied: _, ...rest } = current;
+    return target.ownerSupplied ? { ...rest, ownerSupplied: true } : rest;
+  }) });
 }
 
 export function moveLine(draft: StructuredEstimate, lineId: string, itemId: string | undefined, beforeLineId: string | null): StructuredEstimate {
@@ -401,7 +423,7 @@ export function moveLine(draft: StructuredEstimate, lineId: string, itemId: stri
   const before = beforeLineId === null ? null : entry(draft.lines, 'lineId', beforeLineId, 'line');
   if (before && before.itemId !== parent.itemId) throw new EstimateInputError('invalid_input:beforeLineId must be in the destination item');
   const next = { ...current, itemId: parent.itemId, categoryId: parent.categoryId };
-  return { ...draft, lines: move(draft.lines, current, next, before) };
+  return assertEstimateAmounts({ ...draft, lines: move(draft.lines, current, next, before) });
 }
 
 export function removeLine(draft: StructuredEstimate, lineId: string): StructuredEstimate {
@@ -511,6 +533,17 @@ export function projectLine(line: DraftLine, defaultMarkupBps: number, taxRateBp
 }
 
 export function assertEstimateAmounts(draft: StructuredEstimate): StructuredEstimate {
+  const groupIds = new Set(draft.items.filter((item) => item.grouped).map((item) => item.itemId));
+  const responsibilities = new Map<string, boolean>();
+  for (const { itemId, ownerSupplied } of draft.lines) {
+    if (!groupIds.has(itemId)) continue;
+    const owner = ownerSupplied === true;
+    const prior = responsibilities.get(itemId);
+    if (prior !== undefined && prior !== owner) {
+      throw new EstimateInputError('invalid_input:A grouped item must be entirely contractor-billed or owner-supplied.');
+    }
+    responsibilities.set(itemId, owner);
+  }
   const hasGroups = draft.items.some((item) => item.grouped);
   let total = 0;
   let hasPrice = false;
@@ -519,6 +552,7 @@ export function assertEstimateAmounts(draft: StructuredEstimate): StructuredEsti
     if (projection.chargeStatus === 'out_of_range') {
       throw new EstimateInputError('amount_out_of_range', `line ${line.lineId} amount is outside the range this estimate can store`);
     }
+    if (line.ownerSupplied) continue;
     if (projection.chargeStatus === 'ready') hasPrice = true;
     total += projection.totalCents ?? 0;
     if (!hasGroups && !Number.isSafeInteger(total)) {
@@ -532,6 +566,7 @@ export function assertEstimateAmounts(draft: StructuredEstimate): StructuredEsti
 }
 
 function lineRow(line: TaxableDraftLine, defaultMarkupBps: number, taxRateBps: number | null): LineTableRow {
+  const projection = projectLine(line, defaultMarkupBps, taxRateBps);
   return {
     kind: 'line',
     lineId: line.lineId,
@@ -543,7 +578,8 @@ function lineRow(line: TaxableDraftLine, defaultMarkupBps: number, taxRateBps: n
     markupBps: effectiveMarkup(line, defaultMarkupBps),
     markupSource: line.markupBps === null ? 'default' : 'line',
     taxable: line.taxable,
-    projection: projectLine(line, defaultMarkupBps, taxRateBps),
+    ...(line.ownerSupplied ? { ownerSupplied: true as const } : {}),
+    projection: line.ownerSupplied ? { ...projection, chargeBeforeTaxCents: 0, taxCents: 0, totalCents: 0 } : projection,
   };
 }
 
@@ -561,7 +597,7 @@ export function estimateRows(_template: EstimateTemplate | null, draft: Estimate
     const lines = linesByItem.get(item.itemId);
     if (!lines) continue;
     const categoryLines = linesByCategory.get(item.categoryId) ?? [];
-    const billing = item.grouped ? groupedEstimateAmounts(estimate, lines) : undefined;
+    const billing = item.grouped && !lines[0]!.ownerSupplied ? groupedEstimateAmounts(estimate, lines) : undefined;
     lines.forEach((line, index) => {
       const row = lineRow(line, estimate.defaultMarkupBps, estimate.taxRateBps);
       if (billing !== undefined) row.groupedBilling = index === 0 ? billing : null;
@@ -636,7 +672,7 @@ function sumEstimateAmounts(entries: Iterable<EstimateAmounts>) {
 export function estimateTotalLabel(rows: readonly EstimateTableRow[]) {
   let incompleteCount = 0;
   const amounts = sumEstimateAmounts(rows.flatMap((row) => {
-    if (row.kind !== 'line') return [];
+    if (row.kind !== 'line' || row.ownerSupplied) return [];
     const { usedCostCents: costCents, chargeBeforeTaxCents: afterMarkupCents, taxCents, totalCents } = row.projection;
     if (totalCents === null) incompleteCount += 1;
     if (row.groupedBilling === null) return [];
@@ -649,6 +685,17 @@ export function estimateTotalLabel(rows: readonly EstimateTableRow[]) {
     incompleteCount,
     label: incompleteCount === 0 ? 'Estimate total' : `Partial estimate total (${incompleteCount} incomplete ${noun})`,
   };
+}
+
+/** Each raw line counts once, including owner lines. Typed owner-paid costs are separate project costs. */
+export function estimateProjectCost(rows: readonly EstimateTableRow[], draft: EstimateDraft) {
+  const costs = [
+    ...rows.flatMap((row) => row.kind === 'line' ? [row.projection.usedCostCents] : []),
+    ...proposalContent(draft).ownerPaid.map(({ costCents }) => costCents),
+  ];
+  const known = costs.filter((cost): cost is number => cost !== null);
+  const cents = known.reduce((sum, cost) => sum + cost, 0);
+  return { cents: known.length && Number.isSafeInteger(cents) ? cents : null, incompleteCount: costs.length - known.length };
 }
 
 /** Allowance items with no lines have no priced budget yet and keep the estimate pending. */
@@ -721,6 +768,8 @@ export function manualCostBaseline(projection: { link: string; manualCostCents: 
 export function calculationText(row: LineTableRow): string {
   const projection = row.projection;
   if (projection.chargeStatus === 'out_of_range') return 'This amount is outside the range this estimate can store.';
+  if (row.ownerSupplied) return projection.usedCostCents === null
+    ? 'Owner item. Project cost is unknown.' : `Owner item. ${formatCents(projection.usedCostCents)} in project cost.`;
   if (projection.quantityStatus === 'missing' || projection.proposedCostCents == null) {
     if (projection.link === 'overridden' && projection.usedCostCents != null && projection.chargeBeforeTaxCents != null) {
       return `Manual cost ${formatCents(projection.usedCostCents)} plus ${formatMarkup(row.markupBps)} markup = ${formatCents(projection.chargeBeforeTaxCents)} charge.`;
